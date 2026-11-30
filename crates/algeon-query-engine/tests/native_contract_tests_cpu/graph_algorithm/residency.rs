@@ -369,6 +369,30 @@ fn graph_residency_descriptor_bypasses_unstable_identity_and_scan_limit() {
     );
 }
 
+/// Source predicate placement leaves a scan's predicate in a filter directly
+/// above the source, and that rowset keys as the source with the predicate in
+/// its reader does.
+#[test]
+fn graph_residency_descriptor_keys_a_filter_over_a_source_as_its_reader_predicate() {
+    let spec = graph_residency_bfs_spec(GraphEdgeColumnBindings::new("src", "dst", None::<String>));
+    let predicate = Expr::binary(Expr::column("src"), BinaryOp::Gt, Expr::literal(LiteralValue::Int64(0)));
+
+    let mut builder = QueryPlanBuilder::new();
+    let source = builder.add_source(SourceNode::LocalParquet(graph_local_parquet_source(&["src", "dst"])));
+    let filter = builder.add_filter(source, predicate.clone()).unwrap();
+    let filtered_plan = builder.finish_gpu_resident(filter).unwrap();
+    let reader_plan = graph_edge_source_plan_from_source(
+        graph_local_parquet_source(&["src", "dst"]).with_reader_predicate(predicate),
+        None,
+    );
+    let unfiltered_plan = graph_edge_source_plan_from_source(graph_local_parquet_source(&["src", "dst"]), None);
+
+    let filtered = graph_residency_descriptor_for_edge_plan(&filtered_plan, &spec);
+    let filtered = filtered.descriptor().expect("a filter over a source is keyable");
+    assert_eq!(Some(filtered), graph_residency_descriptor_for_edge_plan(&reader_plan, &spec).descriptor());
+    assert_ne!(Some(filtered), graph_residency_descriptor_for_edge_plan(&unfiltered_plan, &spec).descriptor());
+}
+
 #[test]
 fn graph_residency_descriptor_bypasses_transforms_and_gpu_inputs() {
     let spec = graph_residency_bfs_spec(GraphEdgeColumnBindings::new("src", "dst", None::<String>));
@@ -377,9 +401,10 @@ fn graph_residency_descriptor_bypasses_transforms_and_gpu_inputs() {
     let mut builder = QueryPlanBuilder::new();
     let source = builder.add_source(SourceNode::LocalParquet(local_source));
     let filter = builder.add_filter(source, Expr::literal(LiteralValue::Boolean(true))).unwrap();
-    let filtered_plan = builder.finish_gpu_resident(filter).unwrap();
+    let refilter = builder.add_filter(filter, Expr::literal(LiteralValue::Boolean(true))).unwrap();
+    let refiltered_plan = builder.finish_gpu_resident(refilter).unwrap();
     assert_eq!(
-        graph_residency_descriptor_for_edge_plan(&filtered_plan, &spec).bypass_reason(),
+        graph_residency_descriptor_for_edge_plan(&refiltered_plan, &spec).bypass_reason(),
         Some(GraphSourceFingerprintBypassReason::UnsupportedTransformedInput),
     );
 

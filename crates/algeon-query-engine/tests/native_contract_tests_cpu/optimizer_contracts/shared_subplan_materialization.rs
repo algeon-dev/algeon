@@ -3,13 +3,22 @@ use query_planning::optimizer::extract_shared_resident_fragments;
 
 use super::*;
 
+/// The materialization rule's output as the pass table leaves it, before
+/// source predicate placement moves widened reader predicates into filters.
+fn options_before_placement() -> NativeOptimizerOptions {
+    NativeOptimizerOptions {
+        source_predicate_placement: SourcePredicatePlacementOptions::disabled(),
+        ..NativeOptimizerOptions::default()
+    }
+}
+
 #[test]
 fn native_optimizer_discovers_repeated_grouped_aggregate_materialization_family() {
     let plan = repeated_grouped_aggregate_materialization_plan();
 
     let result = optimize_query_plan(
         plan.clone(),
-        &NativeOptimizerOptions::default(),
+        &options_before_placement(),
         rapids_analysis_context(PlanningPolicy::default()),
         local_dimension_pruning_resolver(),
     )
@@ -147,7 +156,7 @@ fn native_optimizer_materializes_grouped_aggregates_with_equivalent_projected_ar
 
     let result = optimize_query_plan(
         plan.clone(),
-        &NativeOptimizerOptions::default(),
+        &options_before_placement(),
         rapids_analysis_context(PlanningPolicy::default()),
         local_dimension_pruning_resolver(),
     )
@@ -218,7 +227,7 @@ fn native_optimizer_combines_repeated_scalar_count_branches_with_filtered_aggreg
 
     let result = optimize_query_plan(
         plan.clone(),
-        &NativeOptimizerOptions::default(),
+        &options_before_placement(),
         rapids_analysis_context(PlanningPolicy::default()),
         local_dimension_pruning_resolver(),
     )
@@ -348,7 +357,7 @@ fn native_optimizer_lifts_reader_predicate_filters_for_scalar_count_materializat
 
     let result = optimize_query_plan(
         plan.clone(),
-        &NativeOptimizerOptions::default(),
+        &options_before_placement(),
         rapids_analysis_context(PlanningPolicy::default()),
         local_dimension_pruning_resolver(),
     )
@@ -1402,7 +1411,7 @@ fn disabled_shared_subplan_materialization_emits_no_diagnostics() {
     let plan = repeated_grouped_aggregate_materialization_plan();
     let options = NativeOptimizerOptions {
         shared_subplan_materialization: SharedSubplanMaterializationOptions::disabled(),
-        ..NativeOptimizerOptions::default()
+        ..options_before_placement()
     };
 
     let result = optimize_query_plan(

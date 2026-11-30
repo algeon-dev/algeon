@@ -37,6 +37,7 @@ mod rewrite;
 mod shared_resident_extraction;
 mod shared_subplan_materialization;
 mod single_distinct_aggregate_split;
+mod source_predicate_placement;
 mod source_target_policy;
 mod stream_fanout_replay;
 
@@ -121,6 +122,7 @@ pub use single_distinct_aggregate_split::{
     SingleDistinctAggregateSplitDiagnostics, SingleDistinctAggregateSplitOptions,
     SingleDistinctAggregateSplitRejectedReason,
 };
+pub use source_predicate_placement::SourcePredicatePlacementOptions;
 pub use stream_fanout_replay::{
     STREAM_FANOUT_REPLAY_RULE_NAME, StreamFanoutReplayCandidateDiagnostics, StreamFanoutReplayDiagnostics,
     StreamFanoutReplayOptions, StreamFanoutReplayRejectedReason,
@@ -158,6 +160,9 @@ pub struct NativeOptimizerOptions {
     pub shared_subplan_materialization: SharedSubplanMaterializationOptions,
     /// Options for discovering native dynamic-filter producer/consumer routes.
     pub dynamic_filter_route_discovery: DynamicFilterRouteDiscoveryOptions,
+    /// Options for moving source reader predicates into native filters after
+    /// the pass table.
+    pub source_predicate_placement: SourcePredicatePlacementOptions,
 }
 
 impl NativeOptimizerOptions {
@@ -177,6 +182,7 @@ impl NativeOptimizerOptions {
             local_parquet_source_reuse: LocalParquetSourceReuseOptions::disabled(),
             shared_subplan_materialization: SharedSubplanMaterializationOptions::disabled(),
             dynamic_filter_route_discovery: DynamicFilterRouteDiscoveryOptions::disabled(),
+            source_predicate_placement: SourcePredicatePlacementOptions::disabled(),
         }
     }
 
@@ -215,8 +221,8 @@ pub struct NativeOptimizerResult {
     /// Closed repeated fragments extracted behind resident sources.
     #[doc(hidden)]
     pub shared_resident_producers: Vec<SharedResidentProducerPlan>,
-    /// Whether any pass changed the plan, or shared-resident extraction produced
-    /// at least one producer.
+    /// Whether any pass changed the plan, placement moved a reader predicate,
+    /// or shared-resident extraction produced at least one producer.
     pub change: NativeOptimizerChange,
     /// Rule diagnostics collected while optimizing.
     pub diagnostics: NativeOptimizerDiagnostics,
@@ -332,9 +338,11 @@ enum When {
 /// build-side and null-rejection opportunities, so those passes run again
 /// after either changes the plan. The single-distinct split runs before count
 /// pruning, which can turn a global `COUNT(column)` into a literal count-star
-/// argument that a grouped partial aggregate cannot read. Shared-resident
-/// extraction runs after the table: it splits the plan into producers and a
-/// consumer.
+/// argument that a grouped partial aggregate cannot read. Every pass reads a
+/// local Parquet source's static row selection as its reader predicate. After
+/// the table, source predicate placement moves each such predicate into a
+/// filter above its source, and shared-resident extraction then splits the plan
+/// into producers and a consumer.
 const STEPS: [(Pass, When); 18] = [
     (Pass::ProjectionSimplification, When::Always),
     (Pass::SemijoinReduction, When::Always),
@@ -362,9 +370,15 @@ const STEPS: [(Pass, When); 18] = [
 /// first. An `Err` means a rule built a node list that fails the plan
 /// invariants or `resolver` failed, and no partially optimized plan is
 /// returned. `options` are not validated here; see
-/// [`NativeOptimizerOptions::validate`]. Shared-resident extraction runs after
-/// the pass table and may split the plan into producers and a consumer, which
-/// counts as a change even when no pass changed anything.
+/// [`NativeOptimizerOptions::validate`]. Two stages run after the pass table.
+/// Source predicate placement, when enabled, moves each local Parquet
+/// source's reader predicate into a native filter above the source, except
+/// where the reader has to evaluate it
+/// ([`LocalParquetSource::reader_predicate_runs_in_reader`]). Shared-resident
+/// extraction, which always runs, may then split the plan into producers and
+/// a consumer. Either counts as a change even when no pass changed anything.
+///
+/// [`LocalParquetSource::reader_predicate_runs_in_reader`]: crate::source::LocalParquetSource::reader_predicate_runs_in_reader
 pub fn optimize_query_plan(
     plan: QueryPlan,
     options: &NativeOptimizerOptions,
@@ -386,6 +400,9 @@ pub fn optimize_query_plan(
         changed |= change.changed();
         latest_change.insert(pass, change.changed());
     }
+    let (plan, placement) =
+        source_predicate_placement::place_source_reader_predicates(plan, &options.source_predicate_placement)?;
+    changed |= placement.changed();
     let shared_resident = shared_resident_extraction::optimize_shared_resident_extraction(plan)?;
     changed |= !shared_resident.producers.is_empty();
     diagnostics.shared_resident_extraction = shared_resident.diagnostics;

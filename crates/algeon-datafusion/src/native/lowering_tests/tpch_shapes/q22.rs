@@ -107,20 +107,19 @@ async fn tpch_q22_lowers_scalar_avg_anti_join_conditional_join_and_final_groupin
         .expect("q22 scalar subquery should lower to a global AVG aggregate");
     assert_eq!(scalar_avg.spec.aggr_exprs[0].expr.to_string(), "c_acctbal");
     let scalar_avg_input = skip_projection_nodes(plan, scalar_avg.input);
-    let scalar_avg_filter_node = plan.node(scalar_avg_input).expect("q22 scalar AVG input should exist");
-    let PlanNode::Filter(scalar_avg_filter) = &scalar_avg_filter_node.kind else {
-        panic!("q22 scalar AVG should read from a filtered customer source");
-    };
-    assert!(scalar_avg_filter.predicate.to_string().contains("c_acctbal"));
-    assert!(scalar_avg_filter.predicate.to_string().contains("SUBSTRING(c_phone FROM 1 FOR 2)"));
-    let scalar_avg_source_node = plan.node(scalar_avg_filter.input).expect("q22 scalar AVG source should exist");
+    let scalar_avg_source_node = plan.node(scalar_avg_input).expect("q22 scalar AVG input should exist");
     let PlanNode::Source(scalar_avg_source) = &scalar_avg_source_node.kind else {
-        panic!("q22 scalar AVG filter input should be a source");
+        panic!("q22 scalar AVG should read a customer source");
     };
-    assert!(matches!(
-        scalar_avg_source.as_ref(),
-        SourceNode::LocalParquet(source) if local_parquet_source_table(source) == Some("customer")
-    ));
+    let SourceNode::LocalParquet(scalar_avg_source) = scalar_avg_source.as_ref() else {
+        panic!("q22 scalar AVG should read a local Parquet source");
+    };
+    assert_eq!(local_parquet_source_table(scalar_avg_source), Some("customer"));
+    // The prefix test `SUBSTRING(c_phone FROM 1 FOR 2) IN (...)` becomes
+    // string ranges the reader predicate can carry.
+    let predicate = scalar_avg_source.reader_predicate.as_ref().expect("the customer scan predicate").to_string();
+    assert!(predicate.contains("c_acctbal"), "{predicate}");
+    assert!(predicate.contains("c_phone >= \"13\""), "{predicate}");
 
     let joins = native_joins(plan);
     assert_eq!(joins.len(), 2, "q22 should lower to the anti join plus the scalar comparison join");

@@ -677,8 +677,11 @@ fn bounded_native_query_applies_residual_equality_dynamic_filter_before_downstre
         )
         .unwrap();
     let plan = builder.finish_with_host_sink(root).unwrap();
+    // Placement would renumber the sources the route and metric assertions
+    // name, and the reader evaluates d2's predicate with the route's payload.
     let optimizer_options = NativeOptimizerOptions {
         join_build_side_selection: JoinBuildSideSelectionOptions::disabled(),
+        source_predicate_placement: SourcePredicatePlacementOptions::disabled(),
         ..NativeOptimizerOptions::default()
     };
     let optimized = optimize_query_plan(

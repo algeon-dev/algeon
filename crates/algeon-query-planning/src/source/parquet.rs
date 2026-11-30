@@ -455,6 +455,66 @@ impl LocalParquetSource {
         self.refresh_diagnostics();
     }
 
+    /// Whether the cuDF reader has to evaluate the reader predicate because the
+    /// source applies something after it: a scan limit keeps the first rows the
+    /// predicate admits, and a zero-column count or count-star probe source
+    /// emits row-count weights, which carry no column a filter could read.
+    pub fn reader_predicate_runs_in_reader(&self) -> bool {
+        self.reader_predicate.is_some()
+            && (self.scan_limit.is_some() || self.count_star_probe || self.is_zero_column_count_source())
+    }
+
+    /// Removes the reader predicate for a native filter directly above the
+    /// source to evaluate, or returns `None` when the source has none or
+    /// [`Self::reader_predicate_runs_in_reader`].
+    ///
+    /// Every column the predicate reads becomes an emitted filter-only column
+    /// when the source did not already emit it. `max_rows` was proven from the
+    /// predicate and is cleared. The predicate disposition becomes
+    /// `PruningOnly`: the predicate selected the source's row groups at
+    /// planning, and the filter evaluates its rows.
+    pub(crate) fn take_reader_predicate_for_filter(&mut self) -> Option<Expr> {
+        if self.reader_predicate_runs_in_reader() {
+            return None;
+        }
+        let predicate = self.reader_predicate.take()?;
+        if let Some(output_schema) = &self.output_schema_override {
+            let missing = predicate
+                .columns()
+                .map(|column| column.name().to_string())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|column| output_schema.field_with_name(column).is_err())
+                .filter_map(|column| Some((self.schema.field_with_name(&column).ok()?.clone(), column)))
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                let mut fields = output_schema.fields().iter().map(|field| field.as_ref().clone()).collect::<Vec<_>>();
+                for (field, column) in missing {
+                    let source_ref = self.source_column_ref(&column);
+                    self.pure_filter_columns.push(column);
+                    self.pure_filter_column_source_refs.extend(source_ref);
+                    fields.push(field);
+                }
+                self.output_schema_override = Some(Arc::new(Schema::new(fields)));
+                self.diagnostics.pure_filter_column_count = self.pure_filter_columns.len();
+            }
+        }
+        self.max_rows = None;
+        self.diagnostics.predicate_disposition = PredicateDisposition::PruningOnly;
+        Some(predicate)
+    }
+
+    /// The diagnostics the source reports after source predicate placement,
+    /// which reports a reader predicate that a native filter evaluates as
+    /// `PruningOnly` (see [`Self::reader_predicate_runs_in_reader`]).
+    pub fn placed_diagnostics(&self) -> SourceDiagnostics {
+        let mut diagnostics = self.diagnostics.clone();
+        if self.reader_predicate.is_some() && !self.reader_predicate_runs_in_reader() {
+            diagnostics.predicate_disposition = PredicateDisposition::PruningOnly;
+        }
+        diagnostics
+    }
+
     /// Sets a reader-level Parquet predicate.
     ///
     /// Callers should only set predicates for expressions accepted by
@@ -497,12 +557,18 @@ impl LocalParquetSource {
     }
 
     /// Recomputes source diagnostics from current files and column roles,
-    /// preserving reader-predicate and metadata-only count dispositions.
+    /// preserving the predicate and metadata-only count dispositions. A source
+    /// with a reader predicate reports `ReaderPushdown`; one without keeps the
+    /// disposition its frontend or source predicate placement recorded, unless
+    /// that was `ReaderPushdown`.
     pub fn refresh_diagnostics(&mut self) {
         let zero_column_count_represented = self.is_zero_column_count_source();
+        let predicate_disposition = self.diagnostics.predicate_disposition;
         self.diagnostics = SourceDiagnostics::for_local_parquet_files(&self.files, self.diagnostic_columns());
         if self.reader_predicate.is_some() {
             self.diagnostics.predicate_disposition = PredicateDisposition::ReaderPushdown;
+        } else if predicate_disposition != PredicateDisposition::ReaderPushdown {
+            self.diagnostics.predicate_disposition = predicate_disposition;
         }
         if zero_column_count_represented {
             self.mark_zero_column_count_represented();

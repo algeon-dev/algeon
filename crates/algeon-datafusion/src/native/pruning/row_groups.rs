@@ -13,7 +13,8 @@ use super::{
     Literal, Operator, ParquetSource, PartitionedFile, PhysicalExpr, ScalarValue, SchemaRef, Statistics,
     and_may_satisfy, coalesced_local_parquet_scan_files, float_range_may_satisfy, in_list_may_satisfy,
     is_not_null_may_satisfy, is_null_may_satisfy, object_parquet_footer, or_may_satisfy, ordered_range_may_satisfy,
-    range_comparison_from_operator, validate_pruning_only_parquet_predicate,
+    range_comparison_from_operator, scan_predicate_without_dynamic_filter_hints,
+    validate_pruning_only_parquet_predicate,
 };
 use crate::native::source::native_physical_file_schema;
 
@@ -35,15 +36,23 @@ pub(in crate::native) fn metadata_row_group_selections(
     {
         return None;
     }
-    if parquet_source.filter().is_some()
-        && validate_pruning_only_parquet_predicate(parquet_source, filter, source_schema).is_err()
-    {
-        return None;
-    }
+    // The filter above the scan selects the rows; without one, the scan
+    // predicate does, as DataFusion plans it with Parquet filter pushdown on.
+    let row_predicate = match filter {
+        Some(filter) => {
+            if parquet_source.filter().is_some()
+                && validate_pruning_only_parquet_predicate(parquet_source, Some(filter), source_schema).is_err()
+            {
+                return None;
+            }
+            Arc::clone(filter.predicate())
+        },
+        None => scan_predicate_without_dynamic_filter_hints(&parquet_source.filter()?)?,
+    };
     // Footer statistics are addressed by physical column position, which the
     // footer schema gives; DataFusion's file schema may order columns otherwise.
     let physical_schema = native_physical_file_schema(file_scan).ok()?;
-    let predicate = row_group_pruning_expr(filter?.predicate(), &physical_schema)?;
+    let predicate = row_group_pruning_expr(&row_predicate, &physical_schema)?;
     let selections = files
         .iter()
         .map(|file| metadata_row_group_selection(&file_scan.object_store_url, file, predicate.clone()))

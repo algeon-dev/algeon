@@ -363,7 +363,10 @@ pub(super) fn parquet_predicate_disposition(
             NativePredicateDisposition::Absent
         };
     }
-    if validate_pruning_only_parquet_predicate(parquet_source, filter, source_schema).is_ok() {
+    // Without a filter above the scan, the scan predicate is the scan's row
+    // predicate. It prunes row groups, and lowering filters its rows after the
+    // read as it does for a filter whose predicate the scan repeats.
+    if filter.is_none() || validate_pruning_only_parquet_predicate(parquet_source, filter, source_schema).is_ok() {
         NativePredicateDisposition::PruningOnly
     } else {
         NativePredicateDisposition::NativePostScanOnly

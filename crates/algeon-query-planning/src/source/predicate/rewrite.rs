@@ -40,11 +40,26 @@ fn rewrite_fixed_prefix_substring_in_list(expr: &Expr, list: &[Expr], negated: b
         ranges.push(fixed_ascii_prefix_range((**input).clone(), prefix)?);
     }
 
-    let mut ranges = ranges.into_iter();
-    let first = ranges.next()?;
-    let combined =
-        ranges.fold(first, |left, right| Expr::binary_with_output_type(left, BinaryOp::Or, right, DataType::Boolean));
+    let combined = balanced_or(ranges)?;
     Some(if negated { Expr::logical_not(combined) } else { combined })
+}
+
+/// `OR` of `terms` as a balanced tree. A list of hundreds of prefixes, such as
+/// the zip codes of TPC-DS q08, would otherwise nest that deep, and every
+/// recursive walk over the predicate would recurse as deep.
+fn balanced_or(mut terms: Vec<Expr>) -> Option<Expr> {
+    while terms.len() > 1 {
+        let mut pairs = terms.into_iter();
+        let mut next = Vec::with_capacity(pairs.len().div_ceil(2));
+        while let Some(left) = pairs.next() {
+            next.push(match pairs.next() {
+                Some(right) => Expr::binary_with_output_type(left, BinaryOp::Or, right, DataType::Boolean),
+                None => left,
+            });
+        }
+        terms = next;
+    }
+    terms.pop()
 }
 
 fn fixed_ascii_prefix_literal(expr: &Expr, length: usize) -> Option<&str> {

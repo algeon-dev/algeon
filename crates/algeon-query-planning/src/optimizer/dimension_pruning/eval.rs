@@ -238,8 +238,10 @@ fn observe_i64_expr_range_batch(
     Some(())
 }
 
+/// One evaluated value. A string borrows from the batch column or the
+/// expression literal it came from, so evaluating a row allocates nothing.
 #[derive(Debug, Clone, PartialEq)]
-enum Scalar {
+enum Scalar<'a> {
     Boolean(bool),
     /// An integer and the type of the column, literal or cast that produced
     /// it. `i128` holds every supported integer type exactly.
@@ -248,7 +250,7 @@ enum Scalar {
         data_type: IntegerType,
     },
     Float64(f64),
-    String(String),
+    String(&'a str),
     Null,
 }
 
@@ -341,7 +343,7 @@ impl IntegerType {
     }
 }
 
-fn integer(value: impl Into<i128>, data_type: IntegerType) -> Scalar {
+fn integer<'a>(value: impl Into<i128>, data_type: IntegerType) -> Scalar<'a> {
     Scalar::Integer { value: value.into(), data_type }
 }
 
@@ -354,14 +356,25 @@ pub(super) fn eval_bool(expr: &Expr, batch: &RecordBatch, row: usize) -> Option<
     }
 }
 
-fn eval_scalar(expr: &Expr, batch: &RecordBatch, row: usize) -> Option<Scalar> {
+fn eval_scalar<'a>(expr: &'a Expr, batch: &'a RecordBatch, row: usize) -> Option<Scalar<'a>> {
     match expr {
-        Expr::Column(column) => array_scalar(batch.column(batch.schema().index_of(column.name()).ok()?).as_ref(), row),
+        Expr::Column(column) => {
+            array_scalar(batch.column(batch.schema_ref().index_of(column.name()).ok()?).as_ref(), row)
+        },
         Expr::Literal(value) => literal_scalar(value),
         Expr::Alias { expr, .. } => eval_scalar(expr, batch, row),
         Expr::Cast { expr, target_type } => cast_scalar(eval_scalar(expr, batch, row)?, target_type),
         Expr::Binary { left, op, right, output_type } => {
-            eval_binary(eval_scalar(left, batch, row)?, *op, eval_scalar(right, batch, row)?, output_type.as_ref())
+            let left = eval_scalar(left, batch, row)?;
+            // The left operand decides `FALSE AND r` and `TRUE OR r` whatever
+            // `r` is, and the row's key enters the filter only when the whole
+            // predicate is true, so skipping `r` changes no derived key.
+            match (op, &left) {
+                (BinaryOp::And, Scalar::Boolean(false)) => return Some(Scalar::Boolean(false)),
+                (BinaryOp::Or, Scalar::Boolean(true)) => return Some(Scalar::Boolean(true)),
+                _ => {},
+            }
+            eval_binary(left, *op, eval_scalar(right, batch, row)?, output_type.as_ref())
         },
         Expr::Not(inner) => match eval_scalar(inner, batch, row)? {
             Scalar::Boolean(value) => Some(Scalar::Boolean(!value)),
@@ -388,7 +401,7 @@ fn eval_scalar(expr: &Expr, batch: &RecordBatch, row: usize) -> Option<Scalar> {
         },
         Expr::Like { expr, pattern, escape, negated } => match eval_scalar(expr, batch, row)? {
             Scalar::String(value) => {
-                let matched = like_matches(&value, pattern, escape.as_deref())?;
+                let matched = like_matches(value, pattern, escape.as_deref())?;
                 Some(Scalar::Boolean(if *negated { !matched } else { matched }))
             },
             Scalar::Null => Some(Scalar::Null),
@@ -418,7 +431,7 @@ fn eval_scalar(expr: &Expr, batch: &RecordBatch, row: usize) -> Option<Scalar> {
     }
 }
 
-fn array_scalar(array: &dyn Array, row: usize) -> Option<Scalar> {
+fn array_scalar(array: &dyn Array, row: usize) -> Option<Scalar<'_>> {
     if array.is_null(row) {
         return Some(Scalar::Null);
     }
@@ -439,13 +452,9 @@ fn array_scalar(array: &dyn Array, row: usize) -> Option<Scalar> {
             Some(Scalar::Float64(f64::from(array.as_any().downcast_ref::<Float32Array>()?.value(row))))
         },
         DataType::Float64 => Some(Scalar::Float64(array.as_any().downcast_ref::<Float64Array>()?.value(row))),
-        DataType::Utf8 => Some(Scalar::String(array.as_any().downcast_ref::<StringArray>()?.value(row).to_string())),
-        DataType::LargeUtf8 => {
-            Some(Scalar::String(array.as_any().downcast_ref::<LargeStringArray>()?.value(row).to_string()))
-        },
-        DataType::Utf8View => {
-            Some(Scalar::String(array.as_any().downcast_ref::<StringViewArray>()?.value(row).to_string()))
-        },
+        DataType::Utf8 => Some(Scalar::String(array.as_any().downcast_ref::<StringArray>()?.value(row))),
+        DataType::LargeUtf8 => Some(Scalar::String(array.as_any().downcast_ref::<LargeStringArray>()?.value(row))),
+        DataType::Utf8View => Some(Scalar::String(array.as_any().downcast_ref::<StringViewArray>()?.value(row))),
         _ => None,
     }
 }
@@ -464,7 +473,7 @@ pub(super) fn array_i64_value(array: &dyn Array, row: usize) -> Option<Option<i6
     }
 }
 
-fn literal_scalar(value: &LiteralValue) -> Option<Scalar> {
+fn literal_scalar(value: &LiteralValue) -> Option<Scalar<'_>> {
     match value {
         LiteralValue::Boolean(value) => Some(Scalar::Boolean(*value)),
         LiteralValue::Int8(value) => Some(integer(*value, IntegerType::Int8)),
@@ -479,7 +488,7 @@ fn literal_scalar(value: &LiteralValue) -> Option<Scalar> {
         LiteralValue::UInt64(value) => Some(integer(*value, IntegerType::UInt64)),
         LiteralValue::Float32(value) => Some(Scalar::Float64(f64::from(*value))),
         LiteralValue::Float64(value) => Some(Scalar::Float64(*value)),
-        LiteralValue::Utf8(value) | LiteralValue::LargeUtf8(value) => Some(Scalar::String(value.clone())),
+        LiteralValue::Utf8(value) | LiteralValue::LargeUtf8(value) => Some(Scalar::String(value.as_str())),
         LiteralValue::Null(_) => Some(Scalar::Null),
         LiteralValue::Decimal128 { .. }
         | LiteralValue::Time32 { .. }
@@ -493,7 +502,7 @@ fn literal_scalar(value: &LiteralValue) -> Option<Scalar> {
 /// Casts that keep the value exact. An integer target takes only values in
 /// its range and floats with no fractional part, because the executor fails
 /// or truncates on the others.
-fn cast_scalar(value: Scalar, target_type: &DataType) -> Option<Scalar> {
+fn cast_scalar<'a>(value: Scalar<'a>, target_type: &DataType) -> Option<Scalar<'a>> {
     if matches!(value, Scalar::Null) {
         return Some(Scalar::Null);
     }
@@ -525,7 +534,12 @@ fn cast_scalar(value: Scalar, target_type: &DataType) -> Option<Scalar> {
     }
 }
 
-fn eval_binary(left: Scalar, op: BinaryOp, right: Scalar, output_type: Option<&DataType>) -> Option<Scalar> {
+fn eval_binary<'a>(
+    left: Scalar<'a>,
+    op: BinaryOp,
+    right: Scalar<'a>,
+    output_type: Option<&DataType>,
+) -> Option<Scalar<'a>> {
     if matches!(op, BinaryOp::And | BinaryOp::Or) {
         return eval_boolean_binary(left, op, right);
     }
@@ -558,12 +572,12 @@ fn eval_binary(left: Scalar, op: BinaryOp, right: Scalar, output_type: Option<&D
 /// kernel computes in at least that width before narrowing, so the low bits
 /// are the exact result's. `i128` wrapping keeps the low 128 bits, which
 /// reduces to the same value at 64 bits or less.
-fn eval_wrapping_integer_binary(
-    left: Scalar,
-    right: Scalar,
+fn eval_wrapping_integer_binary<'a>(
+    left: Scalar<'a>,
+    right: Scalar<'a>,
     output_type: Option<&DataType>,
     op: fn(i128, i128) -> i128,
-) -> Option<Scalar> {
+) -> Option<Scalar<'a>> {
     let (
         Scalar::Integer { value: left, data_type: left_type },
         Scalar::Integer { value: right, data_type: right_type },
@@ -581,7 +595,7 @@ fn eval_wrapping_integer_binary(
 
 /// SQL `AND`/`OR`: a NULL operand yields NULL unless the other operand
 /// decides the result (`FALSE AND NULL` is FALSE, `TRUE OR NULL` is TRUE).
-fn eval_boolean_binary(left: Scalar, op: BinaryOp, right: Scalar) -> Option<Scalar> {
+fn eval_boolean_binary<'a>(left: Scalar<'a>, op: BinaryOp, right: Scalar<'a>) -> Option<Scalar<'a>> {
     let sql_boolean = |value: Scalar| match value {
         Scalar::Boolean(value) => Some(Some(value)),
         Scalar::Null => Some(None),
@@ -605,7 +619,7 @@ fn eval_boolean_binary(left: Scalar, op: BinaryOp, right: Scalar) -> Option<Scal
 }
 
 /// Equality of two non-null scalars; `None` when either is NULL.
-fn scalar_eq(left: &Scalar, right: &Scalar) -> Option<bool> {
+fn scalar_eq(left: &Scalar<'_>, right: &Scalar<'_>) -> Option<bool> {
     if let (Scalar::String(left), Scalar::String(right)) = (left, right) {
         return Some(left == right);
     }
@@ -615,14 +629,14 @@ fn scalar_eq(left: &Scalar, right: &Scalar) -> Option<bool> {
 /// Order of two non-null numeric scalars. Integers compare exactly; an
 /// integer against a float compares as `f64`, the type the comparison
 /// coerces to. `None` for NaN, NULL and non-numeric operands.
-fn scalar_cmp(left: &Scalar, right: &Scalar) -> Option<Ordering> {
+fn scalar_cmp(left: &Scalar<'_>, right: &Scalar<'_>) -> Option<Ordering> {
     if let (Scalar::Integer { value: left, .. }, Scalar::Integer { value: right, .. }) = (left, right) {
         return Some(left.cmp(right));
     }
     scalar_to_f64(left)?.partial_cmp(&scalar_to_f64(right)?)
 }
 
-fn scalar_to_i64(value: &Scalar) -> Option<i64> {
+fn scalar_to_i64(value: &Scalar<'_>) -> Option<i64> {
     match value {
         Scalar::Integer { value, .. } => i64::try_from(*value).ok(),
         Scalar::Float64(value) => exact_i128_from_f64(*value).and_then(|value| i64::try_from(value).ok()),
@@ -642,7 +656,7 @@ fn exact_i128_from_f64(value: f64) -> Option<i128> {
     ((converted as f64) == value).then_some(converted)
 }
 
-fn scalar_to_f64(value: &Scalar) -> Option<f64> {
+fn scalar_to_f64(value: &Scalar<'_>) -> Option<f64> {
     match value {
         Scalar::Integer { value, .. } => Some(*value as f64),
         Scalar::Float64(value) => Some(*value),

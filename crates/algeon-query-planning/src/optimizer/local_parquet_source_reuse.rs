@@ -796,7 +796,10 @@ impl<'a> LocalParquetSourceReuseRewriter<'a> {
         {
             let output_schema = Arc::clone(self.nodes[current.index()].output_schema());
             current = self.push_node(
-                PlanNode::Filter(FilterNode { input: current, predicate: branch_replay_predicate(predicate) }),
+                PlanNode::Filter(FilterNode {
+                    input: current,
+                    predicate: reader_predicate_as_filter_predicate(predicate),
+                }),
                 PlanFacts::new(output_schema),
             );
         }
@@ -830,70 +833,83 @@ impl<'a> LocalParquetSourceReuseRewriter<'a> {
 /// Rebuilds a reader predicate as a filter predicate. Plan validation admits a
 /// declared `output_type` on a binary expression only for a decimal division,
 /// so every other declared type is dropped and the backend infers it.
-fn branch_replay_predicate(predicate: Expr) -> Expr {
+pub(super) fn reader_predicate_as_filter_predicate(predicate: Expr) -> Expr {
     match predicate {
         Expr::Binary { left, op, right, output_type } => {
             let keep_output_type = matches!(op, BinaryOp::Divide)
                 && output_type.as_ref().is_some_and(|data_type| matches!(data_type, DataType::Decimal128(_, _)));
             Expr::Binary {
-                left: Box::new(branch_replay_predicate(*left)),
+                left: Box::new(reader_predicate_as_filter_predicate(*left)),
                 op,
-                right: Box::new(branch_replay_predicate(*right)),
+                right: Box::new(reader_predicate_as_filter_predicate(*right)),
                 output_type: keep_output_type.then_some(output_type).flatten(),
             }
         },
-        Expr::Not(expr) => Expr::logical_not(branch_replay_predicate(*expr)),
-        Expr::IsNull(expr) => Expr::is_null(branch_replay_predicate(*expr)),
-        Expr::IsNotNull(expr) => Expr::is_not_null(branch_replay_predicate(*expr)),
-        Expr::Cast { expr, target_type } => Expr::cast(branch_replay_predicate(*expr), target_type),
-        Expr::TryCast { expr, target_type } => Expr::try_cast(branch_replay_predicate(*expr), target_type),
+        Expr::Not(expr) => Expr::logical_not(reader_predicate_as_filter_predicate(*expr)),
+        Expr::IsNull(expr) => Expr::is_null(reader_predicate_as_filter_predicate(*expr)),
+        Expr::IsNotNull(expr) => Expr::is_not_null(reader_predicate_as_filter_predicate(*expr)),
+        Expr::Cast { expr, target_type } => Expr::cast(reader_predicate_as_filter_predicate(*expr), target_type),
+        Expr::TryCast { expr, target_type } => Expr::try_cast(reader_predicate_as_filter_predicate(*expr), target_type),
         Expr::Like { expr, pattern, escape, negated } => {
-            Expr::Like { expr: Box::new(branch_replay_predicate(*expr)), pattern, escape, negated }
+            Expr::Like { expr: Box::new(reader_predicate_as_filter_predicate(*expr)), pattern, escape, negated }
         },
-        Expr::Substring { expr, start, length } => Expr::substring(branch_replay_predicate(*expr), start, length),
-        Expr::Lower(expr) => Expr::lower(branch_replay_predicate(*expr)),
-        Expr::Upper(expr) => Expr::upper(branch_replay_predicate(*expr)),
-        Expr::Trim { expr, trim_chars } => Expr::trim(branch_replay_predicate(*expr), trim_chars),
-        Expr::LTrim { expr, trim_chars } => Expr::ltrim(branch_replay_predicate(*expr), trim_chars),
-        Expr::RTrim { expr, trim_chars } => Expr::rtrim(branch_replay_predicate(*expr), trim_chars),
-        Expr::StringContains { expr, pattern } => Expr::string_contains(branch_replay_predicate(*expr), pattern),
-        Expr::StartsWith { expr, prefix } => Expr::starts_with(branch_replay_predicate(*expr), prefix),
-        Expr::EndsWith { expr, suffix } => Expr::ends_with(branch_replay_predicate(*expr), suffix),
+        Expr::Substring { expr, start, length } => {
+            Expr::substring(reader_predicate_as_filter_predicate(*expr), start, length)
+        },
+        Expr::Lower(expr) => Expr::lower(reader_predicate_as_filter_predicate(*expr)),
+        Expr::Upper(expr) => Expr::upper(reader_predicate_as_filter_predicate(*expr)),
+        Expr::Trim { expr, trim_chars } => Expr::trim(reader_predicate_as_filter_predicate(*expr), trim_chars),
+        Expr::LTrim { expr, trim_chars } => Expr::ltrim(reader_predicate_as_filter_predicate(*expr), trim_chars),
+        Expr::RTrim { expr, trim_chars } => Expr::rtrim(reader_predicate_as_filter_predicate(*expr), trim_chars),
+        Expr::StringContains { expr, pattern } => {
+            Expr::string_contains(reader_predicate_as_filter_predicate(*expr), pattern)
+        },
+        Expr::StartsWith { expr, prefix } => Expr::starts_with(reader_predicate_as_filter_predicate(*expr), prefix),
+        Expr::EndsWith { expr, suffix } => Expr::ends_with(reader_predicate_as_filter_predicate(*expr), suffix),
         Expr::StringLength { expr, unit, output_type } => {
-            Expr::StringLength { expr: Box::new(branch_replay_predicate(*expr)), unit, output_type }
+            Expr::StringLength { expr: Box::new(reader_predicate_as_filter_predicate(*expr)), unit, output_type }
         },
         Expr::RegexpReplace { expr, pattern, replacement, output_type } => {
-            Expr::regexp_replace(branch_replay_predicate(*expr), pattern, replacement, output_type)
+            Expr::regexp_replace(reader_predicate_as_filter_predicate(*expr), pattern, replacement, output_type)
         },
-        Expr::Concat(exprs) => Expr::concat(exprs.into_iter().map(branch_replay_predicate).collect()),
-        Expr::Abs(expr) => Expr::abs(branch_replay_predicate(*expr)),
-        Expr::UnaryMath { op, expr, output_type } => Expr::unary_math(op, branch_replay_predicate(*expr), output_type),
+        Expr::Concat(exprs) => Expr::concat(exprs.into_iter().map(reader_predicate_as_filter_predicate).collect()),
+        Expr::Abs(expr) => Expr::abs(reader_predicate_as_filter_predicate(*expr)),
+        Expr::UnaryMath { op, expr, output_type } => {
+            Expr::unary_math(op, reader_predicate_as_filter_predicate(*expr), output_type)
+        },
         Expr::Round { expr, decimal_places, output_type } => {
-            Expr::round(branch_replay_predicate(*expr), decimal_places, output_type)
+            Expr::round(reader_predicate_as_filter_predicate(*expr), decimal_places, output_type)
         },
         Expr::InList { expr, list, negated } => Expr::InList {
-            expr: Box::new(branch_replay_predicate(*expr)),
-            list: list.into_iter().map(branch_replay_predicate).collect(),
+            expr: Box::new(reader_predicate_as_filter_predicate(*expr)),
+            list: list.into_iter().map(reader_predicate_as_filter_predicate).collect(),
             negated,
         },
-        Expr::IsDistinctFrom { left, right } => {
-            Expr::is_distinct_from(branch_replay_predicate(*left), branch_replay_predicate(*right))
-        },
-        Expr::IsNotDistinctFrom { left, right } => {
-            Expr::is_not_distinct_from(branch_replay_predicate(*left), branch_replay_predicate(*right))
-        },
+        Expr::IsDistinctFrom { left, right } => Expr::is_distinct_from(
+            reader_predicate_as_filter_predicate(*left),
+            reader_predicate_as_filter_predicate(*right),
+        ),
+        Expr::IsNotDistinctFrom { left, right } => Expr::is_not_distinct_from(
+            reader_predicate_as_filter_predicate(*left),
+            reader_predicate_as_filter_predicate(*right),
+        ),
         Expr::Case { branches, else_expr } => Expr::case(
             branches
                 .into_iter()
-                .map(|branch| CaseWhen::new(branch_replay_predicate(branch.when), branch_replay_predicate(branch.then)))
+                .map(|branch| {
+                    CaseWhen::new(
+                        reader_predicate_as_filter_predicate(branch.when),
+                        reader_predicate_as_filter_predicate(branch.then),
+                    )
+                })
                 .collect(),
-            branch_replay_predicate(*else_expr),
+            reader_predicate_as_filter_predicate(*else_expr),
         ),
-        Expr::Extract { field, expr } => Expr::extract(field, branch_replay_predicate(*expr)),
+        Expr::Extract { field, expr } => Expr::extract(field, reader_predicate_as_filter_predicate(*expr)),
         Expr::DateTrunc { field, expr, output_type } => {
-            Expr::date_trunc(field, branch_replay_predicate(*expr), output_type)
+            Expr::date_trunc(field, reader_predicate_as_filter_predicate(*expr), output_type)
         },
-        Expr::Alias { expr, alias } => branch_replay_predicate(*expr).alias(alias),
+        Expr::Alias { expr, alias } => reader_predicate_as_filter_predicate(*expr).alias(alias),
         Expr::Column(_) | Expr::Literal(_) => predicate,
     }
 }

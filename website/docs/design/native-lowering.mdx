@@ -89,7 +89,9 @@ The
 [distributed aggregate lowering tests](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-datafusion/src/native/lowering_tests/sql_aggregate_shapes/default_distributed.rs)
 cover partial/final reconstruction, and the
 [native IR goldens](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-datafusion/src/native/lowering_tests/goldens/representative_query_plans.txt)
-show scan, filter, aggregate and projection nodes for related queries.
+show the scan, aggregate and projection nodes lowering produces for related
+queries, before the optimizer moves a scan's predicate into a filter
+([Scan predicates](#scan-predicates)).
 
 </details>
 
@@ -112,6 +114,41 @@ A native join expands into build, probe and materialization tasks, with a
 build-before-probe barrier. The
 [pipeline compiler](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-planning/src/pipeline/compile.rs)
 owns these task and resource relationships.
+
+### Scan predicates {/* #scan-predicates */}
+
+A `WHERE` predicate over a Parquet scan selects rows in two steps. Lowering
+compares it with footer statistics to choose the row groups the source
+reads, and the GPU evaluates it on the rows of those groups. Lowering
+attaches the predicate to the native source as its reader predicate when the
+reader can evaluate it. DataFusion keeps a `FilterExec` above the scan when
+`datafusion.execution.parquet.pushdown_filters` is off, its default, and
+moves the predicate into the scan when the option is on; both plans lower to
+the same native plan. The conjuncts the reader cannot evaluate stay in a
+`Filter` above the source.
+
+The optimizer rules read a source's row selection from its reader predicate.
+Shared-subplan materialization folds aggregates that select different rows
+of one scan into one scan with the union of their predicates, and
+dimension-derived pruning reads the key range of a filtered dimension scan.
+Source reuse and dynamic-filter route discovery compare and route sources
+by their predicates too. After these rules, and before
+[shared-resident extraction](#shared-resident-subplans), source predicate
+placement moves each reader predicate into a `Filter` directly above its
+source. The source then reads its row groups without a reader predicate, and
+the native filter operator evaluates the rows. A `Filter` that already reads
+the source and holds every conjunct, as when the reader could evaluate only
+part of the `WHERE` predicate, evaluates it without a second filter. When the predicate reads a
+column the source no longer emits, the source emits it again and a
+projection above the filter restores the source's output. `EXPLAIN` shows
+the filter, and the source reports the predicate as `pruning_only`.
+
+The cuDF reader applies a predicate to the row groups it has decoded, after
+its statistics and Bloom filters, and planning has already pruned row groups
+by those statistics. A source keeps its reader predicate only when it applies something
+after the predicate: a scan limit, which keeps the first rows the predicate
+admits, or a row count that it emits in place of columns. Dynamic filters
+reach the reader at run time ([Runtime dynamic filters](./gpu-execution.mdx#runtime-dynamic-filters)).
 
 ### Shared probe inputs {/* #shared-probe-inputs */}
 
@@ -183,8 +220,9 @@ Copies of one aggregate can also differ in what their Parquet sources select.
 DataFusion pushes each reader's `WHERE` clause into its copy of a CTE, and
 row-group pruning then selects different row groups for each copy. A source's
 selection predicate is its reader predicate together with the filter directly
-above it. When the copies agree everywhere else, they share one producer under
-two conditions:
+above it, which holds the predicate once [placement](#scan-predicates) has
+moved it there. When the copies agree everywhere else, they share one
+producer under two conditions:
 
 - For every source, one copy's selected row groups contain those of every
   other copy, file by file, and that copy's reader predicate holds only
