@@ -1824,7 +1824,6 @@ pub fn query_runtime::runtime::ExecutionCancellation::default() -> Self
 pub struct query_runtime::runtime::ExecutionContext
 impl query_runtime::runtime::ExecutionContext
 pub fn query_runtime::runtime::ExecutionContext::acquire_io_lease(&self, &'static str) -> query_planning::error::Result<core::option::Option<query_runtime::runtime::io_lifecycle::IoLifecycleLease>>
-pub fn query_runtime::runtime::ExecutionContext::aggregate_strategy_execution_options(&self) -> query_planning::capability::aggregate::AggregateStrategyExecutionOptions
 pub fn query_runtime::runtime::ExecutionContext::attempt_allocation_domain_id(&self) -> core::option::Option<u64>
 pub fn query_runtime::runtime::ExecutionContext::attempt_allocation_domain_usage(&self) -> query_planning::error::Result<core::option::Option<cudf::core::memory::usage::QueryMemoryDomainUsage>>
 pub fn query_runtime::runtime::ExecutionContext::cancellation(&self) -> &query_runtime::runtime::ExecutionCancellation
@@ -2032,7 +2031,6 @@ pub fn query_runtime::runtime::QueryAdmissionRequest::with_query_cap_bytes(self,
 pub fn query_runtime::runtime::QueryAdmissionRequest::with_query_plan_capability_evidence(self, query_planning::admission::evidence::AttemptCapabilityEvidence) -> Self
 pub fn query_runtime::runtime::QueryAdmissionRequest::with_queue_deadline(self, std::time::Instant) -> Self
 pub struct query_runtime::runtime::QueryExecutionConfig
-pub query_runtime::runtime::QueryExecutionConfig::aggregate_strategy_execution_options: query_planning::capability::aggregate::AggregateStrategyExecutionOptions
 pub query_runtime::runtime::QueryExecutionConfig::lakehouse_cache_fill: query_runtime::runtime::LakehouseCacheFillConfig
 pub query_runtime::runtime::QueryExecutionConfig::max_retry_attempts: usize
 pub query_runtime::runtime::QueryExecutionConfig::max_row_groups_per_chunk: usize
@@ -2055,7 +2053,6 @@ pub fn query_runtime::runtime::QueryHandle::admission_request_id(&self) -> query
 pub fn query_runtime::runtime::QueryHandle::admission_sequence(&self) -> u64
 pub fn query_runtime::runtime::QueryHandle::admission_wait(&self) -> core::time::Duration
 pub fn query_runtime::runtime::QueryHandle::admission_wait_fact(&self) -> core::option::Option<query_runtime::observability::AttemptAdmissionWaitFact>
-pub fn query_runtime::runtime::QueryHandle::aggregate_strategy_execution_options(&self) -> query_planning::capability::aggregate::AggregateStrategyExecutionOptions
 pub fn query_runtime::runtime::QueryHandle::device_budget_bytes(&self) -> u64
 pub fn query_runtime::runtime::QueryHandle::device_ordinal(&self) -> usize
 pub fn query_runtime::runtime::QueryHandle::gpu_executor(&self) -> query_planning::error::Result<query_runtime::runtime::GpuExecutorLease>

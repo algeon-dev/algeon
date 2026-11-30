@@ -41,7 +41,7 @@ mod rejection;
 
 pub use aggregate::{
     AggregateExecutionStage, AggregateExecutionStrategy, AggregateStateContract, AggregateStrategyCandidateRejection,
-    AggregateStrategyCapabilityDecision, AggregateStrategyExecutionOptions, aggregate_strategy_capability_decision,
+    AggregateStrategyCapabilityDecision, aggregate_strategy_capability_decision,
 };
 pub(crate) use edge::input_role;
 pub(crate) use expr::{

@@ -50,7 +50,6 @@ pub query_planning::capability::AggregateExecutionStage::Single
 impl query_planning::capability::AggregateExecutionStage
 pub const fn query_planning::capability::AggregateExecutionStage::as_str(self) -> &'static str
 pub enum query_planning::capability::AggregateExecutionStrategy
-pub query_planning::capability::AggregateExecutionStrategy::EncodedKeyPartial
 pub query_planning::capability::AggregateExecutionStrategy::LibcudfGroupby
 pub query_planning::capability::AggregateExecutionStrategy::PartitionedMerge
 impl query_planning::capability::AggregateExecutionStrategy
@@ -298,15 +297,6 @@ pub query_planning::capability::AggregateStrategyCapabilityDecision::rejected_ca
 pub query_planning::capability::AggregateStrategyCapabilityDecision::selected_strategy: query_planning::capability::AggregateExecutionStrategy
 impl query_planning::capability::AggregateStrategyCapabilityDecision
 pub fn query_planning::capability::AggregateStrategyCapabilityDecision::rejected_candidate_summary(&self) -> alloc::string::String
-#[non_exhaustive] pub struct query_planning::capability::AggregateStrategyExecutionOptions
-impl query_planning::capability::AggregateStrategyExecutionOptions
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::encoded_key_partial_low_cardinality_threshold_ppm(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::encoded_key_partial_min_input_rows(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::validate(&self) -> query_planning::error::Result<()>
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::with_encoded_key_partial_low_cardinality_threshold_ppm(self, u64) -> Self
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::with_encoded_key_partial_min_input_rows(self, u64) -> Self
-impl core::default::Default for query_planning::capability::AggregateStrategyExecutionOptions
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::default() -> Self
 pub struct query_planning::capability::CapabilityAnalysis
 pub query_planning::capability::CapabilityAnalysis::edges: alloc::vec::Vec<query_planning::capability::EdgeContract>
 pub query_planning::capability::CapabilityAnalysis::invariants: alloc::vec::Vec<query_planning::capability::SubgraphInvariant>

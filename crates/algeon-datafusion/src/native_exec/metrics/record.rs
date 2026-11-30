@@ -1187,43 +1187,6 @@ impl AlgeonNativeMetrics {
                 .with_new_label("groupby_elapsed_ns", aggregate_fact(facts, "groupby_elapsed_ns"))
                 .with_new_label("decode_elapsed_ns", aggregate_fact(facts, "decode_elapsed_ns"))
                 .with_new_label("strategy_operator_elapsed_ns", aggregate_fact(facts, "strategy_operator_elapsed_ns"))
-                .with_new_label("aggregate_structural_key", aggregate_fact(facts, "aggregate_structural_key"))
-                .with_new_label(
-                    "prior_cardinality_evidence_scope",
-                    aggregate_fact(facts, "prior_cardinality_evidence_scope"),
-                )
-                .with_new_label(
-                    "aggregate_encoded_key_partial_low_cardinality_threshold_ppm",
-                    aggregate_fact(facts, "aggregate_encoded_key_partial_low_cardinality_threshold_ppm"),
-                )
-                .with_new_label(
-                    "aggregate_encoded_key_partial_min_input_rows",
-                    aggregate_fact(facts, "aggregate_encoded_key_partial_min_input_rows"),
-                )
-                .with_new_label(
-                    "encoded_key_partial_cost_model",
-                    aggregate_fact(facts, "encoded_key_partial_cost_model"),
-                )
-                .with_new_label(
-                    "encoded_key_partial_cost_model_status",
-                    aggregate_fact(facts, "encoded_key_partial_cost_model_status"),
-                )
-                .with_new_label(
-                    "encoded_key_partial_selection_reason",
-                    aggregate_fact(facts, "encoded_key_partial_selection_reason"),
-                )
-                .with_new_label(
-                    "encoded_key_partial_reduction_ratio_threshold_ppm",
-                    aggregate_fact(facts, "encoded_key_partial_reduction_ratio_threshold_ppm"),
-                )
-                .with_new_label(
-                    "encoded_key_partial_prior_reduction_ratio_ppm",
-                    aggregate_fact(facts, "encoded_key_partial_prior_reduction_ratio_ppm"),
-                )
-                .with_new_label(
-                    "encoded_key_partial_prior_strategy",
-                    aggregate_fact(facts, "encoded_key_partial_prior_strategy"),
-                )
                 .with_new_label("rejected_candidate_strategies", aggregate_fact(facts, "rejected_candidate_strategies"))
                 .global_counter(metric_name::native_aggregate_strategy_rows())
                 .add(1);

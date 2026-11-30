@@ -1,149 +1,22 @@
-//! Cost-model selection among grouped partial-aggregate strategies.
+//! Grouped aggregate strategy decision rows.
 //!
 //! Capability validation in query-planning (`aggregate_strategy_capability_decision`)
-//! decides which strategies an aggregate shape admits. This module applies the
-//! runtime cost model on top of that decision. `LibcudfGroupby` stays selected
-//! unless completed partial evidence for the same structural key shows a
-//! reduction ratio low enough for `EncodedKeyPartial`. No cardinality probe runs
-//! on this path.
+//! decides the strategy of a grouped aggregate stage: partitioned merge for a
+//! final merge that admits it, otherwise the libcudf groupby. This module adds
+//! the runtime facts of one execution to that decision and records it.
 //!
-//! Every selection and rejection writes its reason into `decision.facts`. Those
-//! keys feed the aggregate strategy TSV family and are a public contract: a new
-//! branch must write the same keys as the existing ones, with a new value.
+//! The recorded fact keys feed the aggregate strategy TSV family and are a
+//! public contract.
 
 use std::{collections::BTreeMap, time::Duration};
 
-use arrow::datatypes::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
-use query_planning::{
-    capability::{AggregateStrategyExecutionOptions, aggregate_strategy_capability_decision},
-    source::parquet_source_path_fact,
-    util::fnv1a64,
-};
+use arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use query_planning::{capability::aggregate_strategy_capability_decision, source::parquet_source_path_fact};
 
 use super::{
-    AggregateExecutionStage, AggregateExecutionStrategy, AggregateFunction, AggregateSpec,
-    AggregateStrategyCandidateRejection, AggregateStrategyCapabilityDecision, ExecutionMetrics, Expr, NodeId,
+    AggregateExecutionStage, AggregateSpec, AggregateStrategyCapabilityDecision, ExecutionMetrics,
     PartialAggregateInputEvidence, SourceChunk,
 };
-use crate::exec::execution_metrics::PriorEvidenceScope;
-
-#[cfg(test)]
-pub(super) fn select_partial_aggregate_strategy_decision(
-    decision: AggregateStrategyCapabilityDecision,
-    node_id: Option<NodeId>,
-    spec: &AggregateSpec,
-    input_schema: &ArrowSchema,
-    input_rows: u64,
-    input_evidence: Option<PartialAggregateInputEvidence>,
-    metrics: &ExecutionMetrics,
-) -> AggregateStrategyCapabilityDecision {
-    select_partial_aggregate_strategy_decision_with_options(
-        decision,
-        node_id,
-        spec,
-        input_schema,
-        input_rows,
-        input_evidence,
-        AggregateStrategyExecutionOptions::default(),
-        metrics,
-    )
-}
-
-/// Applies the cost model to a capability decision for one partial aggregate.
-///
-/// The capability decision names the admissible strategies through the
-/// `*_contract_status` facts; a shape without an available encoded-key
-/// contract keeps its capability selection. Selection then proceeds in order:
-/// an input below the encoded-key minimum keeps libcudf groupby; without
-/// completed prior evidence for the structural key, encoded-key is rejected;
-/// with evidence, a reduction ratio at or below the encoded-key threshold
-/// selects encoded-key, else libcudf. Prior evidence is the latest
-/// completed partial with the same structural key, preferring the same node and
-/// falling back to any node (`ExecutionMetrics::prior_partial_aggregate_cardinality`).
-///
-/// `input_evidence` is also part of the structural key, so source-adjacent
-/// partials reuse evidence only across the same chunk set and partition shape;
-/// partials without chunk evidence share one key per aggregate shape.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "aggregate occurrence inputs (spec, schemas, token, evidence) are distinct domain values"
-)]
-pub(super) fn select_partial_aggregate_strategy_decision_with_options(
-    mut decision: AggregateStrategyCapabilityDecision,
-    node_id: Option<NodeId>,
-    spec: &AggregateSpec,
-    input_schema: &ArrowSchema,
-    input_rows: u64,
-    input_evidence: Option<PartialAggregateInputEvidence>,
-    options: AggregateStrategyExecutionOptions,
-    metrics: &ExecutionMetrics,
-) -> AggregateStrategyCapabilityDecision {
-    add_aggregate_strategy_execution_option_facts(&mut decision.facts, options);
-    decision.facts.insert("encoded_key_partial_cost_model", "prior_partial_reduction_ratio".to_string());
-    decision.facts.insert(
-        "encoded_key_partial_reduction_ratio_threshold_ppm",
-        options.encoded_key_partial_low_cardinality_threshold_ppm().to_string(),
-    );
-    decision.facts.insert("encoded_key_partial_current_input_rows", input_rows.to_string());
-    add_partial_aggregate_input_evidence_facts(&mut decision.facts, input_evidence);
-    let structural_key = aggregate_structural_key(spec, input_schema, input_evidence);
-    decision.facts.insert("aggregate_structural_key", structural_key.clone());
-    decision.facts.insert("prior_cardinality_evidence_scope", "absent".to_string());
-    if !encoded_key_partial_contract_available(&decision) {
-        decision.facts.insert("encoded_key_partial_cost_model_status", "not_applicable".to_string());
-        decision.facts.insert("encoded_key_partial_selection_reason", "capability_rejected".to_string());
-        return decision;
-    }
-
-    if input_rows < options.encoded_key_partial_min_input_rows() {
-        return reject_encoded_key_partial_for_cost_model(
-            decision,
-            "encoded_key_partial_cost_model_small_input",
-            "input_rows_below_encoded_key_partial_minimum",
-            None,
-        );
-    }
-
-    // An encoded-key candidate has a string group key, and this input passed the row minimum,
-    // so an unseen shape is always a large variable-width input.
-    let Some(evidence) = prior_partial_cardinality_evidence(metrics, node_id, &structural_key) else {
-        return reject_encoded_key_partial_for_cost_model(
-            decision,
-            "encoded_key_partial_cost_model_no_prior_cardinality_evidence",
-            "completed_cardinality_evidence_required_for_large_variable_width",
-            None,
-        );
-    };
-    add_encoded_key_prior_cardinality_facts(&mut decision, &evidence);
-    if evidence.reduction_ratio_ppm <= options.encoded_key_partial_low_cardinality_threshold_ppm() {
-        decision.facts.insert("encoded_key_partial_cost_model_status", "selected_low_cardinality".to_string());
-        decision
-            .facts
-            .insert("encoded_key_partial_selection_reason", "prior_reduction_ratio_at_or_below_threshold".to_string());
-        return decision;
-    }
-
-    reject_encoded_key_partial_for_cost_model(
-        decision,
-        "encoded_key_partial_cost_model_high_cardinality",
-        "prior_reduction_ratio_above_threshold",
-        Some(evidence),
-    )
-}
-
-pub(in crate::exec::operators::aggregate) fn add_aggregate_strategy_execution_option_facts(
-    facts: &mut BTreeMap<&'static str, String>,
-    options: AggregateStrategyExecutionOptions,
-) {
-    facts.insert(
-        "aggregate_encoded_key_partial_low_cardinality_threshold_ppm",
-        options.encoded_key_partial_low_cardinality_threshold_ppm().to_string(),
-    );
-    facts.insert(
-        "aggregate_encoded_key_partial_min_input_rows",
-        options.encoded_key_partial_min_input_rows().to_string(),
-    );
-}
 
 pub(super) fn add_partial_aggregate_input_evidence_facts(
     facts: &mut BTreeMap<&'static str, String>,
@@ -151,7 +24,6 @@ pub(super) fn add_partial_aggregate_input_evidence_facts(
 ) {
     let Some(input_evidence) = input_evidence else {
         facts.insert("source_adjacent_partial", "unknown".to_string());
-        facts.insert("source_chunk_fingerprint", "unknown".to_string());
         facts.insert("source_chunk_row_group_count", "unknown".to_string());
         facts.insert("source_chunk_reads_all_row_groups", "unknown".to_string());
         facts.insert("source_chunk_known_row_count", "unknown".to_string());
@@ -165,12 +37,6 @@ pub(super) fn add_partial_aggregate_input_evidence_facts(
         return;
     };
     facts.insert("source_adjacent_partial", input_evidence.source_adjacent_partial.to_string());
-    facts.insert(
-        "source_chunk_fingerprint",
-        input_evidence
-            .source_chunk_fingerprint
-            .map_or_else(|| "unknown".to_string(), |fingerprint| format!("{fingerprint:016x}")),
-    );
     facts.insert("source_chunk_row_group_count", input_evidence.source_chunk_row_group_count.to_string());
     facts.insert("source_chunk_reads_all_row_groups", input_evidence.source_chunk_reads_all_row_groups.to_string());
     facts.insert(
@@ -205,85 +71,6 @@ fn optional_strategy_fact_u64(value: Option<u64>) -> String {
     value.map_or_else(|| "unknown".to_string(), |value| value.to_string())
 }
 
-/// A completed partial's cardinality, read back from the facts an earlier
-/// `record_grouped_aggregate_strategy_decision` call stored.
-#[derive(Debug, Clone)]
-struct PriorAggregateCardinalityEvidence {
-    input_rows: u64,
-    output_group_count: u64,
-    reduction_ratio_ppm: u64,
-    selected_strategy: String,
-    evidence_scope: &'static str,
-}
-
-fn prior_partial_cardinality_evidence(
-    metrics: &ExecutionMetrics,
-    node_id: Option<NodeId>,
-    structural_key: &str,
-) -> Option<PriorAggregateCardinalityEvidence> {
-    let node_id = node_id.map(|node_id| node_id.to_string());
-    let (evidence, scope) = metrics.prior_partial_aggregate_cardinality(node_id.as_deref(), structural_key)?;
-    Some(PriorAggregateCardinalityEvidence {
-        input_rows: evidence.input_rows,
-        output_group_count: evidence.output_group_count,
-        reduction_ratio_ppm: evidence.reduction_ratio_ppm,
-        selected_strategy: evidence.selected_strategy,
-        evidence_scope: match scope {
-            PriorEvidenceScope::ExactNode => "exact_node",
-            PriorEvidenceScope::StructuralReused => "structural_reused",
-        },
-    })
-}
-
-fn encoded_key_partial_contract_available(decision: &AggregateStrategyCapabilityDecision) -> bool {
-    decision.facts.get("encoded_key_partial_contract_status").map(String::as_str) == Some("available")
-}
-
-fn reject_encoded_key_partial_for_cost_model(
-    mut decision: AggregateStrategyCapabilityDecision,
-    reason: &'static str,
-    selection_reason: &'static str,
-    evidence: Option<PriorAggregateCardinalityEvidence>,
-) -> AggregateStrategyCapabilityDecision {
-    decision.selected_strategy = AggregateExecutionStrategy::LibcudfGroupby;
-    decision.facts.insert("selected_strategy", AggregateExecutionStrategy::LibcudfGroupby.as_str().to_string());
-    decision.facts.insert("encoded_key_partial_rejected_reason", reason.to_string());
-    decision.facts.insert("encoded_key_partial_cost_model_status", "rejected_by_cost_model".to_string());
-    decision.facts.insert("encoded_key_partial_selection_reason", selection_reason.to_string());
-    if let Some(evidence) = evidence {
-        add_encoded_key_prior_cardinality_facts(&mut decision, &evidence);
-    }
-    decision.rejected_candidates.insert(
-        0,
-        AggregateStrategyCandidateRejection { strategy: AggregateExecutionStrategy::EncodedKeyPartial, reason },
-    );
-    update_rejected_candidate_summary(&mut decision);
-    decision
-}
-
-fn add_encoded_key_prior_cardinality_facts(
-    decision: &mut AggregateStrategyCapabilityDecision,
-    evidence: &PriorAggregateCardinalityEvidence,
-) {
-    decision.facts.insert("encoded_key_partial_prior_input_rows", evidence.input_rows.to_string());
-    decision.facts.insert("encoded_key_partial_prior_output_group_count", evidence.output_group_count.to_string());
-    decision.facts.insert("encoded_key_partial_prior_reduction_ratio_ppm", evidence.reduction_ratio_ppm.to_string());
-    decision.facts.insert("encoded_key_partial_prior_strategy", evidence.selected_strategy.clone());
-    decision.facts.insert("prior_cardinality_evidence_scope", evidence.evidence_scope.to_string());
-}
-
-fn update_rejected_candidate_summary(decision: &mut AggregateStrategyCapabilityDecision) {
-    decision.facts.insert(
-        "rejected_candidate_strategies",
-        decision
-            .rejected_candidates
-            .iter()
-            .map(|rejection| format!("{}:{}", rejection.strategy.as_str(), rejection.reason))
-            .collect::<Vec<_>>()
-            .join(";"),
-    );
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "strategy-decision facts are reported individually; grouping them would be a metrics DTO"
@@ -292,7 +79,6 @@ pub(in crate::exec) fn record_default_grouped_aggregate_strategy_decision(
     metrics: &ExecutionMetrics,
     node_id: Option<String>,
     stage: AggregateExecutionStage,
-    aggregate_strategy_options: AggregateStrategyExecutionOptions,
     spec: &AggregateSpec,
     input_schema: &ArrowSchemaRef,
     input_rows: u64,
@@ -304,9 +90,6 @@ pub(in crate::exec) fn record_default_grouped_aggregate_strategy_decision(
         metrics,
         node_id,
         stage,
-        aggregate_strategy_options,
-        spec,
-        input_schema,
         input_rows,
         output_rows,
         decision,
@@ -321,12 +104,7 @@ pub(in crate::exec) fn record_default_grouped_aggregate_strategy_decision(
 
 /// Publishes one grouped aggregate's strategy decision with its runtime facts.
 ///
-/// Recording a `Partial` stage row is also what creates prior evidence: the
-/// metrics store parses `aggregate_structural_key`, `input_rows`,
-/// `output_group_count`, `reduction_ratio_ppm` and `selected_strategy` back out
-/// of these facts for later selections, so those keys must stay present and
-/// numeric. `chunk_row_count` is the partial's input rows and zero for the
-/// other stages.
+/// `chunk_row_count` is the partial's input rows and zero for the other stages.
 #[expect(
     clippy::too_many_arguments,
     reason = "strategy-decision facts are reported individually; grouping them would be a projection DTO"
@@ -335,9 +113,6 @@ pub(in crate::exec) fn record_grouped_aggregate_strategy_decision(
     metrics: &ExecutionMetrics,
     node_id: Option<String>,
     stage: AggregateExecutionStage,
-    aggregate_strategy_options: AggregateStrategyExecutionOptions,
-    spec: &AggregateSpec,
-    input_schema: &ArrowSchemaRef,
     input_rows: u64,
     output_rows: u64,
     decision: AggregateStrategyCapabilityDecision,
@@ -349,11 +124,7 @@ pub(in crate::exec) fn record_grouped_aggregate_strategy_decision(
     input_evidence: Option<PartialAggregateInputEvidence>,
 ) {
     let mut facts = decision.facts;
-    add_aggregate_strategy_execution_option_facts(&mut facts, aggregate_strategy_options);
     add_partial_aggregate_input_evidence_facts(&mut facts, input_evidence);
-    facts
-        .entry("aggregate_structural_key")
-        .or_insert_with(|| aggregate_structural_key(spec, input_schema.as_ref(), input_evidence));
     facts.insert("input_rows", input_rows.to_string());
     facts.insert("chunk_row_count", if stage == AggregateExecutionStage::Partial { input_rows } else { 0 }.to_string());
     let progress = metrics.progress();
@@ -370,8 +141,7 @@ pub(in crate::exec) fn record_grouped_aggregate_strategy_decision(
         .record_aggregate_strategy_decision(node_id.unwrap_or_else(|| format!("aggregate.{}", stage.as_str())), &facts);
 }
 
-/// Output groups per million input rows; zero for an empty input, which the
-/// evidence store also refuses to retain.
+/// Output groups per million input rows; zero for an empty input.
 pub(super) fn reduction_ratio_ppm(input_rows: u64, output_rows: u64) -> u64 {
     if input_rows == 0 {
         return 0;
@@ -381,98 +151,6 @@ pub(super) fn reduction_ratio_ppm(input_rows: u64, output_rows: u64) -> u64 {
 
 fn duration_ns(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
-}
-
-/// Identity under which partial cardinality evidence is reused.
-///
-/// The key hashes the group and aggregate expressions with their input dtypes,
-/// the full input schema, and the source-chunk evidence. Including the chunk
-/// evidence keeps a reduction ratio measured on one chunk set from steering a
-/// partial over a differently shaped input; the trade-off is that evidence
-/// rarely carries across chunks of a source-adjacent aggregate unless the
-/// chunk fingerprint and partition shape repeat.
-pub(super) fn aggregate_structural_key(
-    spec: &AggregateSpec,
-    input_schema: &ArrowSchema,
-    input_evidence: Option<PartialAggregateInputEvidence>,
-) -> String {
-    let group_exprs = spec
-        .group_exprs
-        .iter()
-        .map(|expr| aggregate_expr_structural_part(expr, input_schema))
-        .collect::<Vec<_>>()
-        .join(",");
-    let aggregate_exprs = spec
-        .aggr_exprs
-        .iter()
-        .map(|expr| {
-            format!(
-                "fn={};distinct={};arg={};filter={}",
-                aggregate_function_structural_name(expr.function),
-                expr.distinct,
-                aggregate_expr_structural_part(&expr.expr, input_schema),
-                expr.filter
-                    .as_ref()
-                    .map(|filter| aggregate_expr_structural_part(filter, input_schema))
-                    .unwrap_or_else(|| "none".to_string())
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let input_fields = input_schema
-        .fields()
-        .iter()
-        .map(|field| format!("{}:{:?}:nullable={}", field.name(), field.data_type(), field.is_nullable()))
-        .collect::<Vec<_>>()
-        .join(",");
-    let input_evidence = aggregate_input_evidence_structural_part(input_evidence);
-    let signature = format!(
-        "groups=[{}];aggr=[{}];input=[{}];evidence=[{}]",
-        group_exprs, aggregate_exprs, input_fields, input_evidence
-    );
-    format!("agg-v1-fnv64-{:016x}", fnv1a64(signature.as_bytes()))
-}
-
-fn aggregate_function_structural_name(function: AggregateFunction) -> &'static str {
-    function.as_str()
-}
-
-fn aggregate_expr_structural_part(expr: &Expr, input_schema: &ArrowSchema) -> String {
-    match expr {
-        Expr::Column(column) => {
-            let dtype = input_schema
-                .field_with_name(column.name())
-                .map(|field| format!("{:?}:nullable={}", field.data_type(), field.is_nullable()))
-                .unwrap_or_else(|_| "missing".to_string());
-            format!("column:{}:{}", column.name(), dtype)
-        },
-        Expr::Alias { expr, .. } => aggregate_expr_structural_part(expr, input_schema),
-        Expr::Literal(value) => format!("literal:{value:?}"),
-        _ => format!("expr:{expr}"),
-    }
-}
-
-fn aggregate_input_evidence_structural_part(input_evidence: Option<PartialAggregateInputEvidence>) -> String {
-    let Some(input_evidence) = input_evidence else {
-        return "unknown".to_string();
-    };
-    format!(
-        "source_fingerprint={};source_adjacent={};row_groups={};reads_all={};rows={};bytes={};estimate_based={};partition_strategy={};partition_count={};non_empty_partitions={};partition_key_count={};max_partition_fan_in={}",
-        input_evidence
-            .source_chunk_fingerprint
-            .map_or_else(|| "unknown".to_string(), |fingerprint| format!("{fingerprint:016x}")),
-        input_evidence.source_adjacent_partial,
-        input_evidence.source_chunk_row_group_count,
-        input_evidence.source_chunk_reads_all_row_groups,
-        optional_strategy_fact_u64(input_evidence.source_chunk_known_row_count),
-        optional_strategy_fact_u64(input_evidence.source_chunk_estimated_source_read_bytes),
-        input_evidence.source_chunk_size_estimate_based,
-        input_evidence.source_adjacent_partition_strategy,
-        optional_strategy_fact_u64(input_evidence.source_adjacent_partition_count),
-        optional_strategy_fact_u64(input_evidence.source_adjacent_non_empty_partition_count),
-        optional_strategy_fact_u64(input_evidence.source_adjacent_partition_key_count),
-        optional_strategy_fact_u64(input_evidence.source_adjacent_max_partition_fan_in)
-    )
 }
 
 pub(super) fn source_chunk_structural_part(chunk: &SourceChunk) -> String {

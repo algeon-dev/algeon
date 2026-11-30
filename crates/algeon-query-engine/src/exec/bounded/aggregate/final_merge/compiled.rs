@@ -267,7 +267,6 @@ fn execute_compiled_partitioned_final_aggregate_merge(
     let elapsed = timer.elapsed();
     let output_rows = merged.frame.num_rows() as u64;
     record_compiled_partitioned_final_merge_strategy(
-        execution.context(),
         node_id,
         aggregate,
         input_schema,
@@ -458,7 +457,6 @@ fn merge_compiled_partitioned_final_aggregate_partials_consuming(
 /// non-empty partition count and the largest partition fan-in. The top-k facts are zeroed, because
 /// this merge does no per-partition pruning; `extra_facts` adds caller-specific entries.
 pub(super) fn record_compiled_partitioned_final_merge_strategy(
-    context: &ExecutionContext,
     node_id: NodeId,
     aggregate: &AggregateNode,
     input_schema: &ArrowSchemaRef,
@@ -489,9 +487,6 @@ pub(super) fn record_compiled_partitioned_final_merge_strategy(
         metrics,
         Some(node_id.to_string()),
         AggregateExecutionStage::FinalMerge,
-        context.aggregate_strategy_execution_options(),
-        &aggregate.spec,
-        input_schema,
         input_rows,
         output_rows,
         decision,
@@ -1128,7 +1123,6 @@ fn execute_final_aggregate_for_plan(
             metrics,
             Some(bounded.node_id.to_string()),
             AggregateExecutionStage::FinalMerge,
-            context.aggregate_strategy_execution_options(),
             &bounded.aggregate.spec,
             bounded.input_schema,
             input_rows,

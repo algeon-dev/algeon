@@ -102,7 +102,6 @@ binary(/_cpu$/)
     | runtime::query_service::tests::config_resources::query_service_admission_test_config_can_record_non_default_device_without_runtime_resources
     | runtime::query_service::tests::config_resources::query_service_rejects_inconsistent_dynamic_filter_execution_policy
     | runtime::query_service::tests::config_resources::query_service_rejects_inconsistent_keyed_hash_join_strategy_policy
-    | runtime::query_service::tests::config_resources::query_service_rejects_invalid_aggregate_strategy_execution_policy
     | runtime::query_service::tests::config_resources::query_service_rejects_invalid_source_chunk_planning_policy
     | runtime::query_service::tests::config_resources::controller_honors_per_device_active_attempt_limit
     | runtime::query_service::tests::contexts::absolute_shutdown_deadline_includes_admission_close_lock_contention
@@ -276,11 +275,8 @@ binary(/_cpu$/)
     | nvtx::tests
     | operators::(tests
     | projection::tests
-    | aggregate::((filtered_segment_policy
-    | grouping_sets)::tests
-    | tests::(prior_evidence
-    | runtime_probe
-    | source_adjacent)))
+    | aggregate::(filtered_segment_policy
+    | grouping_sets)::tests)
     | bounded::((partition_row_policy
     | partition_target_policy
     | source_batching_policy

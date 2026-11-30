@@ -622,15 +622,6 @@ impl NativeDataFusionExecutionMetrics {
         NativeDynamicFilterPostDecodeReductionStage::Unknown
     }
 
-    /// Total elapsed nanoseconds for encoded-key partial aggregate rows.
-    pub fn aggregate_encoded_key_partial_elapsed_ns(&self) -> usize {
-        self.aggregate_strategy_rows
-            .iter()
-            .filter(|row| row.selected_strategy == "encoded_key_partial")
-            .map(|row| row.strategy_operator_elapsed_ns)
-            .sum()
-    }
-
     /// Merges aggregate strategy rows by aggregate site and keeps stable sort order.
     fn merge_aggregate_strategy_rows(&mut self, rows: Vec<NativeAggregateStrategyMetricRow>) {
         for row in rows {

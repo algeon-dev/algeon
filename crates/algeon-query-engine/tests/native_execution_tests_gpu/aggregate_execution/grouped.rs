@@ -1,71 +1,12 @@
 use std::{collections::BTreeMap, fs::File, path::Path, sync::Arc};
 
-use cudf::Exec;
 use query_planning::expr::CaseWhen;
 
 use super::*;
 
-fn encoded_key_partial_contract_decodes_grouped_string_keys_before_merge() {
-    let context = backend_context();
-    let runtime = Arc::new(context.runtime().unwrap());
-    let input = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![
-            Field::new("key", DataType::Utf8, true),
-            Field::new("value", DataType::Int64, true),
-        ])),
-        vec![
-            Arc::new(StringArray::from(vec![
-                Some("segment-alpha-long"),
-                None,
-                Some("segment-alpha-long"),
-                Some("segment-beta-long"),
-                Some("segment-beta-long"),
-                Some("segment-beta-long"),
-                None,
-            ])),
-            Arc::new(Int64Array::from(vec![Some(10), Some(20), Some(30), Some(40), None, Some(50), Some(5)])),
-        ],
-    )
-    .unwrap();
-    let frame = DataFrame::from_record_batch(&runtime, &input).unwrap();
-    let groupby_options = cudf::GroupByOptions::builder().include_null_keys(true).build();
-    let aggregate_specs = [
-        cudf::AggSpec::new("value", cudf::GroupByAgg::Sum).with_alias("sum_value"),
-        cudf::AggSpec::new("value", cudf::GroupByAgg::Count { include_nulls: false }).with_alias("count_value"),
-    ];
-
-    let direct =
-        frame.groupby(["key"]).options(groupby_options.clone()).on(Exec::RETAINED).agg(&aggregate_specs).unwrap();
-
-    let codebook = frame.on(Exec::RETAINED).codebook("key").unwrap();
-    let encoded = frame.on(Exec::RETAINED).with_encoded_column("__encoded_key", "key", &codebook).unwrap();
-    let encoded_grouped =
-        encoded.groupby(["__encoded_key"]).options(groupby_options).on(Exec::RETAINED).agg(&aggregate_specs).unwrap();
-    let encoded_grouped_batch = encoded_grouped.to_record_batch().unwrap();
-    assert!(
-        (0..encoded_grouped_batch.num_rows()).any(|row| encoded_grouped_batch.column(0).is_null(row)),
-        "encoded groupby must retain a null-code group when include_null_keys=true"
-    );
-
-    let decoded = encoded_grouped
-        .on(Exec::RETAINED)
-        .with_decoded_column("key", "__encoded_key", &codebook)
-        .unwrap()
-        .select(["key", "sum_value", "count_value"])
-        .unwrap();
-
-    assert_eq!(direct.column_names(), vec!["key", "sum_value", "count_value"]);
-    assert_eq!(decoded.column_names(), vec!["key", "sum_value", "count_value"]);
-    assert_eq!(grouped_string_rows(&decoded), grouped_string_rows(&direct));
-}
-
 #[test]
 fn grouped_cases_policy_1_1() {
     run_named_cases(&[
-        (
-            "aggregate_execution::grouped::encoded_key_partial_contract_decodes_grouped_string_keys_before_merge",
-            encoded_key_partial_contract_decodes_grouped_string_keys_before_merge,
-        ),
         (
             "aggregate_execution::grouped::bounded_single_grouped_aggregate_uses_libcudf_groupby",
             bounded_single_grouped_aggregate_uses_libcudf_groupby,
@@ -346,9 +287,7 @@ fn bounded_native_query_executes_chunked_grouped_sum_and_final_merge() {
         assert_eq!(partial_strategy.facts.get("decode_elapsed_ns").map(String::as_str), Some("0"));
         assert_eq!(
             partial_strategy.facts.get("rejected_candidate_strategies").map(String::as_str),
-            Some(
-                "encoded_key_partial:encoded_key_partial_requires_string_group_key;partitioned_merge:partitioned_merge_requires_final_merge_stage"
-            )
+            Some("partitioned_merge:partitioned_merge_requires_final_merge_stage")
         );
         assert!(
             partial_strategy
@@ -885,13 +824,11 @@ fn bounded_native_query_uses_group_key_source_adjacent_partitions_for_string_key
             && decision.facts.get("source_chunk_row_group_count").map(String::as_str) == Some("3")
             && decision.facts.get("source_chunk_known_row_count").map(String::as_str) == Some("120")
     }));
-    // Later identical partitions may reuse completed prior evidence for encoded-key partial.
-    assert!(partial_strategy_rows.iter().all(|decision| {
-        matches!(
-            decision.facts.get("selected_strategy").map(String::as_str),
-            Some("libcudf_groupby") | Some("encoded_key_partial")
-        )
-    }));
+    assert!(
+        partial_strategy_rows
+            .iter()
+            .all(|decision| decision.facts.get("selected_strategy").map(String::as_str) == Some("libcudf_groupby"))
+    );
 
     let final_strategy = metrics
         .aggregate_strategy_decisions
@@ -1248,7 +1185,6 @@ fn bounded_native_query_keeps_unseen_low_cardinality_source_adjacent_partial_on_
     assert_eq!(partial.facts.get("source_adjacent_partition_strategy").map(String::as_str), Some("group_key"));
     assert_eq!(partial.facts.get("source_chunk_row_group_count").map(String::as_str), Some("4"));
     assert_eq!(partial.facts.get("source_chunk_known_row_count").map(String::as_str), Some("240000"));
-    // The first recorded partial completed before any other, so no prior evidence existed for it.
     assert_eq!(
         partial.facts.get("selected_strategy").map(String::as_str),
         Some("libcudf_groupby"),
@@ -1525,7 +1461,7 @@ fn bounded_native_query_orders_partitioned_final_merge_by_a_computed_projection_
 }
 
 fn bounded_native_query_keeps_small_nullable_string_partials_on_libcudf_before_final_merge() {
-    let dir = unique_temp_dir("query-engine-bounded-encoded-string-aggregate");
+    let dir = unique_temp_dir("query-engine-bounded-nullable-string-aggregate");
     let path = dir.join("input.parquet");
     let context = backend_context();
     let input_schema = write_nullable_string_grouped_aggregate_parquet(&path);
@@ -1577,18 +1513,6 @@ fn bounded_native_query_keeps_small_nullable_string_partials_on_libcudf_before_f
         assert_eq!(decision.facts.get("source_adjacent_partial").map(String::as_str), Some("false"));
         assert_eq!(decision.facts.get("source_chunk_row_group_count").map(String::as_str), Some("1"));
         assert_eq!(decision.facts.get("source_chunk_known_row_count").map(String::as_str), Some("40"));
-        assert_eq!(
-            decision.facts.get("encoded_key_partial_rejected_reason").map(String::as_str),
-            Some("encoded_key_partial_cost_model_small_input")
-        );
-        assert_eq!(
-            decision.facts.get("encoded_key_partial_selection_reason").map(String::as_str),
-            Some("input_rows_below_encoded_key_partial_minimum")
-        );
-        assert_eq!(
-            decision.facts.get("encoded_key_partial_cost_model_status").map(String::as_str),
-            Some("rejected_by_cost_model")
-        );
         assert_eq!(decision.facts.get("encode_elapsed_ns").map(String::as_str), Some("0"));
         assert!(
             decision
@@ -1691,24 +1615,6 @@ fn write_high_cardinality_url_count_parquet(path: &Path) -> Arc<Schema> {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     schema
-}
-
-fn grouped_string_rows(frame: &DataFrame) -> Vec<(Option<String>, Option<i64>, i32)> {
-    let batch = frame.to_record_batch().unwrap();
-    let keys = string_array(&batch, 0);
-    let sums = int64_array(&batch, 1);
-    let counts = int32_array(&batch, 2);
-    let mut rows = (0..batch.num_rows())
-        .map(|row| {
-            (
-                (!keys.is_null(row)).then(|| keys.value(row).to_string()),
-                (!sums.is_null(row)).then(|| sums.value(row)),
-                counts.value(row),
-            )
-        })
-        .collect::<Vec<_>>();
-    rows.sort();
-    rows
 }
 
 fn grouped_string_rows_from_batch(batch: &RecordBatch) -> Vec<(Option<String>, Option<i64>, i64)> {

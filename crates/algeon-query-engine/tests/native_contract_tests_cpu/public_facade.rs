@@ -2,7 +2,6 @@ use arrow::datatypes::SchemaRef;
 use query_planning::{
     admission::{AdmissionDecision, admit},
     backend::AnalysisContext,
-    capability::AggregateStrategyExecutionOptions,
     error::Result,
     expr::Expr,
     mode::StatisticalAggregateExecutionMode,
@@ -38,7 +37,6 @@ fn canonical_engine_paths_expose_intentional_contract_groups() {
         GpuResultHandle::new;
     let _optimizer = NativeOptimizerOptions::default();
     let _pipeline_kind = PipelineTaskKind::SourceRead;
-    let _aggregate = AggregateStrategyExecutionOptions::default();
     let _triage = TriageSummary::healthy();
     let _bounded_decision: fn(
         &QueryPlan,

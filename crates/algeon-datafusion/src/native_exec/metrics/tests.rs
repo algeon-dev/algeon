@@ -118,29 +118,6 @@ fn aggregate_strategy_rows_bridge_statistical_contract_labels() {
 }
 
 #[test]
-fn aggregate_strategy_rows_bridge_strategy_execution_option_labels() {
-    let metrics_set = ExecutionPlanMetricsSet::new();
-    let native_metrics = AlgeonNativeMetrics::new(&metrics_set, 0);
-    let mut query_metrics = QueryMetrics::default();
-    let facts = BTreeMap::from([
-        ("selected_strategy", "libcudf_groupby".to_string()),
-        ("execution_stage", "partial".to_string()),
-        ("aggregate_encoded_key_partial_low_cardinality_threshold_ppm", "175000".to_string()),
-        ("aggregate_encoded_key_partial_min_input_rows", "123".to_string()),
-    ]);
-
-    query_metrics.record_aggregate_strategy_decision("n13", &facts);
-    native_metrics.record_query_metrics(&query_metrics);
-
-    let metrics = NativeDataFusionExecutionMetrics::from_metrics(&metrics_set.clone_inner());
-    assert_eq!(metrics.aggregate_strategy_rows.len(), 1);
-    let row = &metrics.aggregate_strategy_rows[0];
-    assert_eq!(row.node_id, "n13");
-    assert_eq!(row.aggregate_encoded_key_partial_low_cardinality_threshold_ppm, 175_000);
-    assert_eq!(row.aggregate_encoded_key_partial_min_input_rows, 123);
-}
-
-#[test]
 fn aggregate_strategy_rows_bridge_filtered_global_materialization_labels() {
     let metrics_set = ExecutionPlanMetricsSet::new();
     let native_metrics = AlgeonNativeMetrics::new(&metrics_set, 0);

@@ -198,18 +198,8 @@ fn benchmark_report_accepted_rows_include_bounded_status_contract_rows_and_resou
                 groupby_elapsed_ns: 123456789,
                 decode_elapsed_ns: 0,
                 strategy_operator_elapsed_ns: 123456789,
-                aggregate_structural_key: "agg-v1-fnv64-0123456789abcdef".to_string(),
-                prior_cardinality_evidence_scope: "absent".to_string(),
-                encoded_key_partial_cost_model: "prior_partial_reduction_ratio".to_string(),
-                encoded_key_partial_cost_model_status: "rejected_by_cost_model".to_string(),
-                encoded_key_partial_selection_reason: "no_prior_cardinality_evidence".to_string(),
-                encoded_key_partial_reduction_ratio_threshold_ppm: 100000,
-                encoded_key_partial_prior_reduction_ratio_ppm: 0,
-                encoded_key_partial_prior_strategy: "".to_string(),
-                rejected_candidate_strategies:
-                    "encoded_key_partial:encoded_key_partial_cost_model_no_prior_cardinality_evidence;partitioned_merge:partitioned_merge_requires_final_merge_stage"
-                        .to_string(),
-                ..NativeAggregateStrategyMetricRow::default()
+                rejected_candidate_strategies: "partitioned_merge:partitioned_merge_requires_final_merge_stage"
+                    .to_string(),
             }],
             join_strategy_rows: vec![NativeJoinStrategyMetricRow {
                 node_id: "n7".to_string(),
@@ -295,7 +285,6 @@ fn benchmark_report_accepted_rows_include_bounded_status_contract_rows_and_resou
     assert_eq!(fields[header_index(&header_fields, "aggregate_merge_status")], "thresholded");
     assert_eq!(fields[header_index(&header_fields, "row_groups_planned")], "35");
     assert_eq!(fields[header_index(&header_fields, "row_groups_committed")], "36");
-    assert_eq!(fields[header_index(&header_fields, "aggregate_encoded_key_partial_elapsed_ns")], "0");
     assert!(
         fields[header_index(&header_fields, "task_high_water_rows")]
             .contains("operator_class=source,task_count=3,max_observed_peak_bytes=65,max_retained_bytes=66")
@@ -318,10 +307,6 @@ fn benchmark_report_accepted_rows_include_bounded_status_contract_rows_and_resou
     );
     assert!(
         fields[header_index(&header_fields, "aggregate_strategy_rows")].contains("filtered_grouped_rows_per_chunk=0")
-    );
-    assert!(
-        fields[header_index(&header_fields, "aggregate_strategy_rows")]
-            .contains("encoded_key_partial_cost_model=prior_partial_reduction_ratio")
     );
     assert!(text.contains("\tnode_id=n7,join_strategy=one_shot_equi,execution_strategy=bounded_one_shot_equi_join"));
     assert!(text.contains("\t1.000\t2.000\t3.000\t9.000\t10.000\t11.000\t12.000\t13.000\n"));

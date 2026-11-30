@@ -436,7 +436,6 @@ impl<'a> CompiledIncrementalPartitionedMerge<'a> {
         let elapsed = self.merge_time.saturating_add(timer.elapsed());
         let output_rows = partitions.iter().map(|partial| partial.frame.num_rows() as u64).sum();
         record_compiled_partitioned_final_merge_strategy(
-            execution.context(),
             self.node_id,
             self.aggregate,
             self.input_schema,

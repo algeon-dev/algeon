@@ -1,29 +1,5 @@
 use super::*;
 
-pub(super) fn multi_key_sum_spec() -> (Schema, AggregateSpec) {
-    let schema = Schema::new(vec![
-        Field::new("county", DataType::Utf8View, true),
-        Field::new("quarter", DataType::Int32, false),
-        Field::new("year", DataType::Int32, false),
-        Field::new("sales", DataType::Decimal128(17, 2), true),
-    ]);
-    let spec = AggregateSpec::new(
-        vec![Expr::column("county"), Expr::column("quarter"), Expr::column("year")],
-        vec![AggregateExpr::new(AggregateFunction::Sum, Expr::column("sales"), "sum_sales")],
-    );
-    (schema, spec)
-}
-
-pub(super) fn simple_string_sum_spec() -> (Schema, AggregateSpec) {
-    let schema =
-        Schema::new(vec![Field::new("county", DataType::Utf8View, true), Field::new("sales", DataType::Int64, true)]);
-    let spec = AggregateSpec::new(
-        vec![Expr::column("county")],
-        vec![AggregateExpr::new(AggregateFunction::Sum, Expr::column("sales"), "sum_sales")],
-    );
-    (schema, spec)
-}
-
 pub(super) fn filtered_global_q09_like_spec(filter_count: usize) -> (Arc<Schema>, AggregateSpec) {
     let schema = Arc::new(Schema::new(vec![
         Field::new("quantity", DataType::Int64, true),
@@ -125,69 +101,11 @@ pub(super) fn filtered_grouped_q09_like_spec(filter_count: usize) -> (Arc<Schema
     (schema, AggregateSpec::new(vec![Expr::column("key")], aggr_exprs))
 }
 
-pub(super) fn partial_strategy_for_multi_key_sum(input_rows: u64) -> AggregateStrategyCapabilityDecision {
-    let (schema, spec) = multi_key_sum_spec();
-    let decision = aggregate_strategy_capability_decision(&spec, &schema, AggregateExecutionStage::Partial);
-    select_partial_aggregate_strategy_decision(
-        decision,
-        None,
-        &spec,
-        &schema,
-        input_rows,
-        None,
-        &ExecutionMetrics::detached("aggregate-test"),
-    )
-}
-
-pub(super) fn metrics_with_prior_partial_decision(
-    node_id: NodeId,
-    spec: &AggregateSpec,
-    schema: &Schema,
-    input_evidence: Option<PartialAggregateInputEvidence>,
-    input_rows: u64,
-    output_group_count: u64,
-    selected_strategy: &'static str,
-) -> ExecutionMetrics {
-    let metrics = ExecutionMetrics::detached("aggregate-test");
-    let facts = BTreeMap::from([
-        ("execution_stage", "partial".to_string()),
-        ("aggregate_structural_key", aggregate_structural_key(spec, schema, input_evidence)),
-        ("input_rows", input_rows.to_string()),
-        ("output_group_count", output_group_count.to_string()),
-        ("reduction_ratio_ppm", reduction_ratio_ppm(input_rows, output_group_count).to_string()),
-        ("selected_strategy", selected_strategy.to_string()),
-    ]);
-    metrics.record_aggregate_strategy_decision(node_id, &facts);
-    metrics
-}
-
-pub(super) fn metrics_with_prior_partial_structural_decision(
-    node_id: NodeId,
-    spec: &AggregateSpec,
-    schema: &Schema,
-    input_rows: u64,
-    output_group_count: u64,
-    selected_strategy: &'static str,
-) -> ExecutionMetrics {
-    let metrics = ExecutionMetrics::detached("aggregate-test");
-    let facts = BTreeMap::from([
-        ("execution_stage", "partial".to_string()),
-        ("aggregate_structural_key", aggregate_structural_key(spec, schema, None)),
-        ("input_rows", input_rows.to_string()),
-        ("output_group_count", output_group_count.to_string()),
-        ("reduction_ratio_ppm", reduction_ratio_ppm(input_rows, output_group_count).to_string()),
-        ("selected_strategy", selected_strategy.to_string()),
-    ]);
-    metrics.record_aggregate_strategy_decision(node_id, &facts);
-    metrics
-}
-
 pub(super) fn source_adjacent_group_key_evidence(
     row_group_count: u64,
     max_partition_fan_in: u64,
 ) -> PartialAggregateInputEvidence {
     PartialAggregateInputEvidence {
-        source_chunk_fingerprint: Some(0xabc),
         source_adjacent_partial: true,
         source_chunk_row_group_count: row_group_count,
         source_chunk_reads_all_row_groups: false,

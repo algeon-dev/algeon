@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     ops::Deref,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -32,7 +32,6 @@ pub struct ExecutionMetrics {
 
 #[derive(Debug, Default)]
 struct ExecutionEvidence {
-    partial_aggregates: PartialAggregateEvidence,
     // Null edge rows dropped per filtered node, summed over its occurrences.
     null_edge_rows_dropped: HashMap<String, u64>,
 }
@@ -81,30 +80,6 @@ impl ExecutionMetrics {
         PlanMetrics::new(self.recorder.clone(), QueryId::default(), None).snapshot()
     }
 
-    /// Records one aggregate strategy decision and keeps the cardinality
-    /// evidence a completed partial aggregate carries.
-    pub(crate) fn record_aggregate_strategy_decision(
-        &self,
-        node_id: impl ToString,
-        facts: &BTreeMap<&'static str, String>,
-    ) {
-        let node_id = node_id.to_string();
-        if let Some((structural_key, evidence)) = PartialAggregateCardinality::from_facts(facts) {
-            self.evidence().partial_aggregates.insert(&node_id, structural_key, evidence);
-        }
-        self.recorder.record_aggregate_strategy_decision(node_id, facts);
-    }
-
-    /// The latest completed partial aggregate evidence for a structural key:
-    /// the same node's first, then any node's.
-    pub(in crate::exec) fn prior_partial_aggregate_cardinality(
-        &self,
-        node_id: Option<&str>,
-        structural_key: &str,
-    ) -> Option<(PartialAggregateCardinality, PriorEvidenceScope)> {
-        self.evidence().partial_aggregates.get(node_id, structural_key)
-    }
-
     /// Records edge rows a node's null filter dropped.
     pub(in crate::exec) fn record_null_edge_rows_dropped(&self, node_id: NodeId, rows: u64) {
         let mut evidence = self.evidence();
@@ -128,71 +103,5 @@ impl Deref for ExecutionMetrics {
 
     fn deref(&self) -> &MetricsRecorder {
         &self.recorder
-    }
-}
-
-/// Where prior evidence came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::exec) enum PriorEvidenceScope {
-    ExactNode,
-    StructuralReused,
-}
-
-/// Cardinality a completed partial aggregate observed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::exec) struct PartialAggregateCardinality {
-    pub(in crate::exec) input_rows: u64,
-    pub(in crate::exec) output_group_count: u64,
-    pub(in crate::exec) reduction_ratio_ppm: u64,
-    pub(in crate::exec) selected_strategy: String,
-}
-
-impl PartialAggregateCardinality {
-    fn from_facts<'a>(facts: &'a BTreeMap<&'static str, String>) -> Option<(&'a str, Self)> {
-        if facts.get("execution_stage").map(String::as_str) != Some("partial") {
-            return None;
-        }
-        let structural_key = facts.get("aggregate_structural_key")?;
-        let input_rows = facts.get("input_rows")?.parse::<u64>().ok()?;
-        if input_rows == 0 {
-            return None;
-        }
-        Some((
-            structural_key,
-            Self {
-                input_rows,
-                output_group_count: facts.get("output_group_count")?.parse().ok()?,
-                reduction_ratio_ppm: facts.get("reduction_ratio_ppm")?.parse().ok()?,
-                selected_strategy: facts.get("selected_strategy")?.clone(),
-            },
-        ))
-    }
-}
-
-/// Latest valid evidence per (node, structural key) and per structural key;
-/// a later insert replaces the earlier entry for the same key.
-#[derive(Debug, Default)]
-struct PartialAggregateEvidence {
-    by_node: HashMap<(String, String), PartialAggregateCardinality>,
-    by_structure: HashMap<String, PartialAggregateCardinality>,
-}
-
-impl PartialAggregateEvidence {
-    fn insert(&mut self, node_id: &str, structural_key: &str, evidence: PartialAggregateCardinality) {
-        self.by_node.insert((node_id.to_string(), structural_key.to_string()), evidence.clone());
-        self.by_structure.insert(structural_key.to_string(), evidence);
-    }
-
-    fn get(
-        &self,
-        node_id: Option<&str>,
-        structural_key: &str,
-    ) -> Option<(PartialAggregateCardinality, PriorEvidenceScope)> {
-        if let Some(node_id) = node_id
-            && let Some(evidence) = self.by_node.get(&(node_id.to_string(), structural_key.to_string()))
-        {
-            return Some((evidence.clone(), PriorEvidenceScope::ExactNode));
-        }
-        self.by_structure.get(structural_key).map(|evidence| (evidence.clone(), PriorEvidenceScope::StructuralReused))
     }
 }

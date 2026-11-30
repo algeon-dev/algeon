@@ -22,7 +22,6 @@ use arrow::datatypes::SchemaRef;
 use cudf::{DeviceId, Error as CudfError, Runtime as CudfRuntime, io::parquet::ParquetFooterCache};
 use query_planning::{
     admission::AttemptCapabilityEvidence,
-    capability::AggregateStrategyExecutionOptions,
     chunk::SourceChunkPlanningOptions,
     correlation::{QueryId, TraceId},
     error::{QueryError, QueryErrorCode, Result},
@@ -710,11 +709,6 @@ impl ExecutionContext {
     /// Attaches the per-query DataFusion exact-order scope to this context clone.
     pub fn with_datafusion_order_tracking(self, enabled: bool) -> Self {
         self.with_plan(|plan| plan.datafusion_order_tracking = enabled)
-    }
-
-    /// Returns grouped aggregate strategy execution policy.
-    pub fn aggregate_strategy_execution_options(&self) -> AggregateStrategyExecutionOptions {
-        self.device.aggregate_strategy_execution_options
     }
 
     /// Join and dynamic-filter thresholds a plan executed without an

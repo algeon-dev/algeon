@@ -26,9 +26,9 @@ use query_planning::{
 
 use super::{
     AggregateExecutionStage, AggregateExpr, AggregateFunction, AggregateSpec, AggregateStrategyCapabilityDecision,
-    AggregateStrategyExecutionOptions, ArrowDataType, ArrowSchemaRef, AvgStateAliases, BinaryOp, CaseWhen, CudfAggSpec,
-    DataFrame, ExecutionBudgetToken, ExecutionContext, ExecutionMetrics, Expr, GpuDataFrame, GroupByAgg, LiteralValue,
-    LoweredAggregate, NodeId, QueryError, QueryErrorCode, Result, StatisticalAggregateExecutionMode,
+    ArrowDataType, ArrowSchemaRef, AvgStateAliases, BinaryOp, CaseWhen, CudfAggSpec, DataFrame, ExecutionBudgetToken,
+    ExecutionContext, ExecutionMetrics, Expr, GpuDataFrame, GroupByAgg, LiteralValue, LoweredAggregate, NodeId,
+    QueryError, QueryErrorCode, Result, StatisticalAggregateExecutionMode,
     add_floating_statistical_aggregate_contract_facts, aggregate_spec_has_distinct, aggregate_spec_has_filters,
     aggregate_spec_has_floating_statistical_aggregate, aggregate_strategy_capability_decision, budgeted_value,
     cast_count_output_columns, cast_count_output_columns_with_budget, cast_reduction_output_columns,
@@ -37,7 +37,6 @@ use super::{
     finalize_avg_output_columns_with_budget, lower_aggregate_function, lower_aggregate_spec_keys, lower_column_expr,
     lower_expr, record_grouped_aggregate_strategy_decision,
     record_single_grouped_aggregate_strategy_decision_with_metrics,
-    select_partial_aggregate_strategy_decision_with_options,
 };
 use crate::prepared::lower_avg_state_aggregations;
 
@@ -111,15 +110,8 @@ pub(super) fn execute_gpu_native_statistical_aggregate(
     let plan = lower_gpu_native_statistical_aggregate_plan(&frame, &spec, output_schema)?;
     let input_rows = frame.num_rows() as u64;
     let selection_timer = Instant::now();
-    let decision = gpu_native_statistical_decision(
-        node_id,
-        &spec,
-        prepared_input_schema.as_ref(),
-        input_rows,
-        AggregateExecutionStage::Single,
-        context.aggregate_strategy_execution_options(),
-        metrics,
-    );
+    let decision =
+        gpu_native_statistical_decision(&spec, prepared_input_schema.as_ref(), AggregateExecutionStage::Single);
     let selection_elapsed = selection_timer.elapsed();
     let total_timer = Instant::now();
     let exec_runtime = context.runtime()?;
@@ -179,7 +171,6 @@ pub(super) fn execute_gpu_native_statistical_aggregate(
         context,
         node_id,
         &spec,
-        &prepared_input_schema,
         input_rows,
         output_rows,
         decision,
@@ -209,15 +200,8 @@ pub(super) fn execute_gpu_native_statistical_aggregate_with_budget(
     let plan = lower_gpu_native_statistical_aggregate_plan(&frame, &spec, output_schema)?;
     let input_rows = frame.num_rows() as u64;
     let selection_timer = Instant::now();
-    let decision = gpu_native_statistical_decision(
-        node_id,
-        &spec,
-        prepared_input_schema.as_ref(),
-        input_rows,
-        AggregateExecutionStage::Single,
-        context.aggregate_strategy_execution_options(),
-        metrics,
-    );
+    let decision =
+        gpu_native_statistical_decision(&spec, prepared_input_schema.as_ref(), AggregateExecutionStage::Single);
     let selection_elapsed = selection_timer.elapsed();
     let total_timer = Instant::now();
     let overrides = token.exec();
@@ -292,7 +276,6 @@ pub(super) fn execute_gpu_native_statistical_aggregate_with_budget(
         context,
         node_id,
         &spec,
-        &prepared_input_schema,
         input_rows,
         output_rows,
         decision,
@@ -321,15 +304,7 @@ pub(in crate::exec) fn execute_gpu_native_statistical_partial_aggregate_with_bud
     let plan = lower_gpu_native_statistical_partial_aggregate_plan(&frame, spec, &input_names)?;
     let input_rows = frame.num_rows() as u64;
     let selection_timer = Instant::now();
-    let mut decision = gpu_native_statistical_decision(
-        node_id,
-        spec,
-        input_schema.as_ref(),
-        input_rows,
-        AggregateExecutionStage::Partial,
-        context.aggregate_strategy_execution_options(),
-        metrics,
-    );
+    let mut decision = gpu_native_statistical_decision(spec, input_schema.as_ref(), AggregateExecutionStage::Partial);
     decision.facts.insert("selected_strategy", "floating_statistical_gpu_native_tolerant_partial_moments".to_string());
     let selection_elapsed = selection_timer.elapsed();
     let total_timer = Instant::now();
@@ -375,9 +350,6 @@ pub(in crate::exec) fn execute_gpu_native_statistical_partial_aggregate_with_bud
         metrics,
         node_id.map(|id| id.to_string()),
         AggregateExecutionStage::Partial,
-        context.aggregate_strategy_execution_options(),
-        spec,
-        input_schema,
         input_rows,
         output_rows,
         decision,
@@ -413,15 +385,8 @@ pub(in crate::exec) fn execute_gpu_native_statistical_final_merge_with_budget(
     let plan = lower_gpu_native_statistical_final_merge_plan(spec, output_schema, &input_names)?;
     let input_rows = frame.num_rows() as u64;
     let selection_timer = Instant::now();
-    let mut decision = gpu_native_statistical_decision(
-        node_id,
-        spec,
-        original_input_schema.as_ref(),
-        input_rows,
-        AggregateExecutionStage::FinalMerge,
-        context.aggregate_strategy_execution_options(),
-        metrics,
-    );
+    let mut decision =
+        gpu_native_statistical_decision(spec, original_input_schema.as_ref(), AggregateExecutionStage::FinalMerge);
     decision.facts.insert("selected_strategy", "floating_statistical_gpu_native_tolerant_final_moments".to_string());
     let selection_elapsed = selection_timer.elapsed();
     let total_timer = Instant::now();
@@ -474,9 +439,6 @@ pub(in crate::exec) fn execute_gpu_native_statistical_final_merge_with_budget(
         metrics,
         node_id.map(|id| id.to_string()),
         AggregateExecutionStage::FinalMerge,
-        context.aggregate_strategy_execution_options(),
-        spec,
-        original_input_schema,
         input_rows,
         output_rows,
         decision,
@@ -491,24 +453,11 @@ pub(in crate::exec) fn execute_gpu_native_statistical_final_merge_with_budget(
 }
 
 fn gpu_native_statistical_decision(
-    node_id: Option<NodeId>,
     spec: &AggregateSpec,
     input_schema: &ArrowSchema,
-    input_rows: u64,
     stage: AggregateExecutionStage,
-    aggregate_strategy_options: AggregateStrategyExecutionOptions,
-    metrics: &ExecutionMetrics,
 ) -> AggregateStrategyCapabilityDecision {
-    let mut decision = select_partial_aggregate_strategy_decision_with_options(
-        aggregate_strategy_capability_decision(spec, input_schema, stage),
-        node_id,
-        spec,
-        input_schema,
-        input_rows,
-        None,
-        aggregate_strategy_options,
-        metrics,
-    );
+    let mut decision = aggregate_strategy_capability_decision(spec, input_schema, stage);
     decision.facts.insert("statistical_aggregate_gpu_native_formula", STATISTICAL_MOMENTS_FACT.to_string());
     add_floating_statistical_aggregate_contract_facts(
         &mut decision.facts,
@@ -527,7 +476,6 @@ fn record_gpu_native_statistical_decision(
     context: &ExecutionContext,
     node_id: Option<NodeId>,
     spec: &AggregateSpec,
-    input_schema: &ArrowSchemaRef,
     input_rows: u64,
     output_rows: u64,
     decision: AggregateStrategyCapabilityDecision,
@@ -542,7 +490,6 @@ fn record_gpu_native_statistical_decision(
         context,
         node_id.map(|id| id.to_string()),
         spec,
-        input_schema,
         input_rows,
         output_rows,
         decision,

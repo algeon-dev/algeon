@@ -12,7 +12,6 @@ use arrow::datatypes::{DataType, Schema};
 
 use crate::{
     datatypes::is_arrow_fixed_width,
-    error::{QueryError, QueryErrorCode, Result as QueryResult},
     expr::{AggregateExpr, AggregateFunction, AggregateSpec, Expr},
 };
 
@@ -91,8 +90,6 @@ impl AggregateExecutionStage {
 pub enum AggregateExecutionStrategy {
     /// Existing default path using libcudf groupby directly on group keys.
     LibcudfGroupby,
-    /// Candidate path that dictionary/factor encodes eligible group keys.
-    EncodedKeyPartial,
     /// Candidate path that partitions partial outputs before grouped merge.
     PartitionedMerge,
 }
@@ -102,94 +99,7 @@ impl AggregateExecutionStrategy {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::LibcudfGroupby => "libcudf_groupby",
-            Self::EncodedKeyPartial => "encoded_key_partial",
             Self::PartitionedMerge => "partitioned_merge",
-        }
-    }
-}
-
-/// Runtime threshold policy for grouped aggregate strategy selection.
-///
-/// These thresholds choose between the default libcudf groupby path and
-/// encoded-key partial aggregation. This is an expert Rust surface only; keep
-/// it out of server/session/user-facing configuration until the tuning model
-/// has a reviewed production contract.
-///
-/// Thresholds suffixed `_ppm` are ratios of distinct groups to input rows in
-/// parts per million; `_rows` thresholds are absolute bounds.
-/// [`Self::validate`] accepts zero for both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct AggregateStrategyExecutionOptions {
-    encoded_key_partial_low_cardinality_threshold_ppm: u64,
-    encoded_key_partial_min_input_rows: u64,
-}
-
-impl AggregateStrategyExecutionOptions {
-    const MAX_RATIO_PPM: u64 = 1_000_000;
-
-    pub(crate) const DEFAULT_ENCODED_KEY_PARTIAL_LOW_CARDINALITY_THRESHOLD_PPM: u64 = 100_000;
-    pub(crate) const DEFAULT_ENCODED_KEY_PARTIAL_MIN_INPUT_ROWS: u64 = 100_000;
-
-    /// Maximum distinct-group/input-row ratio, in parts per million, for the
-    /// encoded-key partial aggregation strategy.
-    pub fn encoded_key_partial_low_cardinality_threshold_ppm(&self) -> u64 {
-        self.encoded_key_partial_low_cardinality_threshold_ppm
-    }
-
-    /// Minimum input row count for considering encoded-key partial aggregation.
-    pub fn encoded_key_partial_min_input_rows(&self) -> u64 {
-        self.encoded_key_partial_min_input_rows
-    }
-
-    /// Validates aggregate strategy policy values.
-    ///
-    /// Zero-valued thresholds remain accepted because this is an expert Rust
-    /// surface. The check rejects a ratio above one hundred percent so strategy
-    /// facts remain interpretable.
-    pub fn validate(&self) -> QueryResult<()> {
-        validate_aggregate_strategy_execution_ppm(
-            "encoded_key_partial_low_cardinality_threshold_ppm",
-            self.encoded_key_partial_low_cardinality_threshold_ppm,
-        )
-    }
-
-    /// Sets the distinct-group/input-row ratio limit in parts per million.
-    /// [`Self::validate`] rejects values above 1,000,000.
-    pub fn with_encoded_key_partial_low_cardinality_threshold_ppm(mut self, threshold_ppm: u64) -> Self {
-        self.encoded_key_partial_low_cardinality_threshold_ppm = threshold_ppm;
-        self
-    }
-
-    /// Sets the minimum input rows for encoded-key partial aggregation.
-    /// This setter retains the supplied threshold without validation.
-    pub fn with_encoded_key_partial_min_input_rows(mut self, rows: u64) -> Self {
-        self.encoded_key_partial_min_input_rows = rows;
-        self
-    }
-}
-
-fn validate_aggregate_strategy_execution_ppm(field: &'static str, value: u64) -> QueryResult<()> {
-    if value > AggregateStrategyExecutionOptions::MAX_RATIO_PPM {
-        return Err(QueryError::new(
-            QueryErrorCode::InvalidConfiguration,
-            "query_engine.aggregate_strategy_execution_options.validate",
-            "aggregate strategy execution ratio threshold exceeds one hundred percent",
-        )
-        .with_fact("field", field)
-        .with_fact("value", value)
-        .with_fact("max_value", AggregateStrategyExecutionOptions::MAX_RATIO_PPM)
-        .with_fact("reason", "ratio_ppm_above_one_hundred_percent"));
-    }
-    Ok(())
-}
-
-impl Default for AggregateStrategyExecutionOptions {
-    fn default() -> Self {
-        Self {
-            encoded_key_partial_low_cardinality_threshold_ppm:
-                Self::DEFAULT_ENCODED_KEY_PARTIAL_LOW_CARDINALITY_THRESHOLD_PPM,
-            encoded_key_partial_min_input_rows: Self::DEFAULT_ENCODED_KEY_PARTIAL_MIN_INPUT_ROWS,
         }
     }
 }
@@ -230,8 +140,8 @@ impl AggregateStrategyCapabilityDecision {
 
 /// Returns the aggregate-strategy capability decision for an aggregate stage.
 ///
-/// Selection order is fixed: partitioned merge when the stage and spec allow
-/// it, otherwise encoded-key partial, otherwise the libcudf groupby default.
+/// Partitioned merge is selected when the stage and spec allow it, otherwise
+/// the libcudf groupby default.
 /// The `facts` keys and every reason string are report contracts read by TSV
 /// consumers.
 pub fn aggregate_strategy_capability_decision(
@@ -239,22 +149,13 @@ pub fn aggregate_strategy_capability_decision(
     input_schema: &Schema,
     stage: AggregateExecutionStage,
 ) -> AggregateStrategyCapabilityDecision {
-    let encoded_key_partial_reason = encoded_key_partial_rejected_reason(spec, input_schema, stage);
     let partitioned_merge_rejected_reason = partitioned_merge_rejected_reason(spec, stage);
     let selected_strategy = if partitioned_merge_rejected_reason.is_none() {
         AggregateExecutionStrategy::PartitionedMerge
-    } else if encoded_key_partial_reason.is_none() {
-        AggregateExecutionStrategy::EncodedKeyPartial
     } else {
         AggregateExecutionStrategy::LibcudfGroupby
     };
     let mut rejected_candidates = Vec::new();
-    if let Some(reason) = encoded_key_partial_reason {
-        rejected_candidates.push(AggregateStrategyCandidateRejection {
-            strategy: AggregateExecutionStrategy::EncodedKeyPartial,
-            reason,
-        });
-    }
     if let Some(reason) = partitioned_merge_rejected_reason {
         rejected_candidates.push(AggregateStrategyCandidateRejection {
             strategy: AggregateExecutionStrategy::PartitionedMerge,
@@ -275,14 +176,7 @@ pub fn aggregate_strategy_capability_decision(
         ("plain_column_group_keys", spec.group_exprs.iter().all(is_plain_column_expr).to_string()),
         ("string_group_key_count", string_group_key_count(spec, input_schema).to_string()),
         ("fixed_width_group_key_count", fixed_width_group_key_count(spec, input_schema).to_string()),
-        ("unsupported_group_key_dtypes", unsupported_group_key_dtypes(spec, input_schema)),
         ("hidden_host_preparation", "false".to_string()),
-        ("encoded_key_partial_rejected_reason", encoded_key_partial_reason.unwrap_or("none").to_string()),
-        (
-            "encoded_key_partial_contract_status",
-            if encoded_key_partial_reason.is_none() { "available" } else { "blocked_by_shape_or_stage" }.to_string(),
-        ),
-        ("encoded_key_partial_required_contract", "encoded_key_partial_execution_contract".to_string()),
         ("partitioned_merge_rejected_reason", partitioned_merge_rejected_reason.unwrap_or("none").to_string()),
         (
             "partitioned_merge_contract_status",
@@ -301,52 +195,6 @@ pub fn aggregate_strategy_capability_decision(
             .join(";"),
     );
     AggregateStrategyCapabilityDecision { selected_strategy, rejected_candidates, facts }
-}
-
-/// First shape or stage reason the encoded-key partial path cannot run `spec`,
-/// or `None`. The check order fixes which reason a spec with several defects
-/// reports.
-fn encoded_key_partial_rejected_reason(
-    spec: &AggregateSpec,
-    input_schema: &Schema,
-    stage: AggregateExecutionStage,
-) -> Option<&'static str> {
-    if stage != AggregateExecutionStage::Partial {
-        return Some("encoded_key_partial_requires_partial_stage");
-    }
-    if spec.grouping_sets.is_some() {
-        return Some("encoded_key_partial_grouping_sets_unsupported");
-    }
-    if spec.group_exprs.is_empty() {
-        return Some("encoded_key_partial_requires_grouped_aggregate");
-    }
-    if !spec.group_exprs.iter().all(is_plain_column_expr) {
-        return Some("encoded_key_partial_requires_plain_column_group_keys");
-    }
-    if aggregate_filter_count(spec) > 0 {
-        return Some("encoded_key_partial_aggregate_filter_unsupported");
-    }
-    if aggregate_spec_has_median(spec) {
-        return Some("encoded_key_partial_median_unsupported");
-    }
-    if distinct_aggregate_count(spec) > 0 {
-        return Some("encoded_key_partial_distinct_aggregate_unsupported");
-    }
-    let mut saw_string_key = false;
-    for expr in &spec.group_exprs {
-        let Some(data_type) = plain_column_group_key_dtype(expr, input_schema) else {
-            return Some("encoded_key_partial_group_key_column_missing");
-        };
-        if aggregate_encoded_key_string_dtype(data_type) {
-            saw_string_key = true;
-        } else if !aggregate_encoded_key_companion_dtype(data_type) {
-            return Some("encoded_key_partial_group_key_dtype_unsupported");
-        }
-    }
-    if !saw_string_key {
-        return Some("encoded_key_partial_requires_string_group_key");
-    }
-    None
 }
 
 /// First reason the partitioned merge cannot run `spec` at `stage`, or `None`.
@@ -418,30 +266,15 @@ fn aggregate_grouping_mode(spec: &AggregateSpec) -> &'static str {
 fn string_group_key_count(spec: &AggregateSpec, input_schema: &Schema) -> usize {
     spec.group_exprs
         .iter()
-        .filter(|expr| plain_column_group_key_dtype(expr, input_schema).is_some_and(aggregate_encoded_key_string_dtype))
+        .filter(|expr| plain_column_group_key_dtype(expr, input_schema).is_some_and(aggregate_string_key_dtype))
         .count()
 }
 
 fn fixed_width_group_key_count(spec: &AggregateSpec, input_schema: &Schema) -> usize {
     spec.group_exprs
         .iter()
-        .filter(|expr| {
-            plain_column_group_key_dtype(expr, input_schema).is_some_and(aggregate_encoded_key_companion_dtype)
-        })
+        .filter(|expr| plain_column_group_key_dtype(expr, input_schema).is_some_and(aggregate_fixed_width_key_dtype))
         .count()
-}
-
-fn unsupported_group_key_dtypes(spec: &AggregateSpec, input_schema: &Schema) -> String {
-    let dtypes = spec
-        .group_exprs
-        .iter()
-        .filter_map(|expr| {
-            let dtype = plain_column_group_key_dtype(expr, input_schema)?;
-            (!aggregate_encoded_key_string_dtype(dtype) && !aggregate_encoded_key_companion_dtype(dtype))
-                .then(|| format!("{dtype:?}"))
-        })
-        .collect::<Vec<_>>();
-    if dtypes.is_empty() { "none".to_string() } else { dtypes.join(",") }
 }
 
 fn plain_column_group_key_dtype<'a>(expr: &Expr, input_schema: &'a Schema) -> Option<&'a DataType> {
@@ -489,37 +322,10 @@ fn distinct_aggregate_count(spec: &AggregateSpec) -> usize {
     spec.aggr_exprs.iter().filter(|expr| aggregate_expr_is_exact_distinct_count(expr)).count()
 }
 
-fn aggregate_encoded_key_string_dtype(data_type: &DataType) -> bool {
+fn aggregate_string_key_dtype(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
 }
 
-fn aggregate_encoded_key_companion_dtype(data_type: &DataType) -> bool {
+fn aggregate_fixed_width_key_dtype(data_type: &DataType) -> bool {
     is_arrow_fixed_width(data_type) || matches!(data_type, DataType::Float16)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aggregate_strategy_execution_options_reject_ratio_above_one_hundred_percent() {
-        let error = AggregateStrategyExecutionOptions::default()
-            .with_encoded_key_partial_low_cardinality_threshold_ppm(1_000_001)
-            .validate()
-            .unwrap_err();
-
-        assert_eq!(error.code(), QueryErrorCode::InvalidConfiguration);
-        assert_eq!(error.fact_value("field"), Some("encoded_key_partial_low_cardinality_threshold_ppm"));
-        assert_eq!(error.fact_value("max_value"), Some("1000000"));
-        assert_eq!(error.fact_value("reason"), Some("ratio_ppm_above_one_hundred_percent"));
-    }
-
-    #[test]
-    fn aggregate_strategy_execution_options_accept_zero_threshold_overrides() {
-        AggregateStrategyExecutionOptions::default()
-            .with_encoded_key_partial_low_cardinality_threshold_ppm(0)
-            .with_encoded_key_partial_min_input_rows(0)
-            .validate()
-            .unwrap();
-    }
 }

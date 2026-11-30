@@ -322,20 +322,6 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_strategy_rows_format_strategy_execution_options() {
-        let row = NativeAggregateStrategyMetricRow {
-            aggregate_encoded_key_partial_low_cardinality_threshold_ppm: 175_000,
-            aggregate_encoded_key_partial_min_input_rows: 123,
-            ..NativeAggregateStrategyMetricRow::default()
-        };
-
-        let formatted = format_aggregate_strategy_rows(&[row]);
-
-        assert!(formatted.contains("aggregate_encoded_key_partial_low_cardinality_threshold_ppm=175000"));
-        assert!(formatted.contains("aggregate_encoded_key_partial_min_input_rows=123"));
-    }
-
-    #[test]
     fn nested_metric_row_formatters_escape_delimiters_sort_rows_and_cover_empty_rows() {
         assert_eq!(format_graph_runtime_rows(&[]), "none");
         assert_eq!(format_task_operator_rows(&[]), "none");

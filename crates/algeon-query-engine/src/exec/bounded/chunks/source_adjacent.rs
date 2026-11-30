@@ -10,9 +10,8 @@ use super::{
     execute_filter_with_budget, execute_partial_aggregate_with_budget, execute_projection_with_budget,
     execute_projection_with_budget_and_prepared, execution::read_bounded_chunk_source,
     execution_budget_token_for_boundary, is_retryable_chunk_error, is_source_adjacent_grouped_aggregate,
-    observe_device_memory_bytes, partial_aggregate_source_chunk_fingerprint, plan_source_chunk_batches,
-    projection_regexp_replace_prepare, read_local_parquet_chunk_batch_required_only_no_commit,
-    record_chunk_retry_error,
+    observe_device_memory_bytes, plan_source_chunk_batches, projection_regexp_replace_prepare,
+    read_local_parquet_chunk_batch_required_only_no_commit, record_chunk_retry_error,
 };
 use crate::{
     exec::retry::{RetryLimits, backoff_before_retry},
@@ -215,7 +214,6 @@ fn execute_source_adjacent_batch_operator_uncommitted(
 
     let partial_input_rows = frame.num_rows() as u64;
     let input_evidence = PartialAggregateInputEvidence {
-        source_chunk_fingerprint: partial_aggregate_source_chunk_fingerprint(&batch.chunks),
         source_adjacent_partial: !batch.is_singleton() || bounded.has_source_adjacent_stages(),
         source_chunk_row_group_count: row_groups,
         source_chunk_reads_all_row_groups: batch.chunks.iter().all(|chunk| chunk.reads_all_row_groups),

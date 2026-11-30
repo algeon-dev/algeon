@@ -11,7 +11,6 @@ use std::sync::{
 
 use cudf::{QueryMemoryDomain, Runtime as CudfRuntime, StreamReservationLease, io::parquet::ParquetFooterCache};
 use query_planning::{
-    capability::AggregateStrategyExecutionOptions,
     chunk::SourceChunkPlanningOptions,
     correlation::{QueryId, TraceId},
     error::{QueryError, QueryErrorCode, Result},
@@ -72,7 +71,6 @@ pub(in crate::runtime) struct DeviceRuntime {
     pub(in crate::runtime) source_chunk_planning_mode: SourceChunkPlanningMode,
     pub(in crate::runtime) source_chunk_planning_options: SourceChunkPlanningOptions,
     pub(in crate::runtime) statistical_aggregate_execution_mode: StatisticalAggregateExecutionMode,
-    pub(in crate::runtime) aggregate_strategy_execution_options: AggregateStrategyExecutionOptions,
     pub(in crate::runtime) planning_policy: PlanningPolicy,
 }
 

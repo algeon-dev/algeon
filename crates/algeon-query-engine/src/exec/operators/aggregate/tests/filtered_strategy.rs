@@ -242,17 +242,6 @@ fn filtered_global_segmented_failure_records_error_budget_progress_and_partial_e
         Some("filtered_global_segmented_state")
     );
 
-    let context = ExecutionContext::standalone(StandaloneConfig {
-        memory_control_policy: MemoryControlPolicy {
-            device_budget_bytes: 32 * 1024 * 1024,
-            max_source_chunk_bytes: 8 * 1024 * 1024,
-            max_row_groups_per_chunk: 1,
-            max_retry_attempts: 1,
-            min_retry_chunk_row_groups: 1,
-        },
-        ..StandaloneConfig::default()
-    })
-    .expect("execution context builds");
     let metrics = ExecutionMetrics::detached("aggregate-test");
     let node_id = NodeId::from_index_for_test(7);
     let stats = FilteredGlobalSegmentRuntimeStats {
@@ -285,11 +274,8 @@ fn filtered_global_segmented_failure_records_error_budget_progress_and_partial_e
 
     record_filtered_global_segmented_failure(
         &metrics,
-        &context,
         Some(node_id),
         AggregateExecutionStage::Partial,
-        &spec,
-        &schema,
         60_000_000,
         input_evidence,
         decision,

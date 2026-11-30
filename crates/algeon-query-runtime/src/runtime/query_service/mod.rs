@@ -18,7 +18,6 @@ use std::sync::Mutex;
 
 use query_planning::{
     admission::AttemptCapabilityEvidence,
-    capability::AggregateStrategyExecutionOptions,
     chunk::SourceChunkPlanningOptions,
     correlation::QueryId,
     error::{QueryError, Result},

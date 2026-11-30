@@ -11,7 +11,6 @@ const NATIVE_REPORT_DESCRIPTOR_NAMES: &[&str] = &[
     "admission_wait_time",
     "admission_wait_time_observed",
     "attempt_report_rows",
-    "aggregate_encoded_key_partial_elapsed_ns",
     "aggregate_strategy_rows",
     "allocator_high_water_bytes",
     "allocator_high_water_bytes_observed",

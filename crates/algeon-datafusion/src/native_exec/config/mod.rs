@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use datafusion::execution::context::TaskContext;
 use query_planning::{
-    capability::{AggregateStrategyExecutionOptions, KeyedHashJoinStrategyOptions},
+    capability::KeyedHashJoinStrategyOptions,
     chunk::SourceChunkPlanningOptions,
     correlation::{QueryId, TraceId},
     dynamic_filter::DynamicFilterExecutionOptions,
@@ -58,7 +58,6 @@ pub struct AlgeonNativeExecutionConfig {
     pub(super) io_lifecycle: Option<IoLifecycle>,
     pub(super) statistical_aggregate_execution_mode: StatisticalAggregateExecutionMode,
     pub(super) planning_policy: PlanningPolicy,
-    pub(super) aggregate_strategy_execution_options: AggregateStrategyExecutionOptions,
     pub(super) source_chunk_planning_options: SourceChunkPlanningOptions,
     pub(super) s3_storage: Option<S3SourceStorageProfile>,
     pub(super) lakehouse_byte_cache: Option<LakehouseByteCache>,
@@ -118,7 +117,6 @@ impl AlgeonNativeExecutionConfig {
             io_lifecycle: None,
             statistical_aggregate_execution_mode: StatisticalAggregateExecutionMode::default(),
             planning_policy: PlanningPolicy::default(),
-            aggregate_strategy_execution_options: AggregateStrategyExecutionOptions::default(),
             source_chunk_planning_options: SourceChunkPlanningOptions::default(),
             s3_storage: None,
             lakehouse_byte_cache: None,
@@ -274,17 +272,6 @@ impl AlgeonNativeExecutionConfig {
         self
     }
 
-    /// Set native grouped aggregate strategy execution policy.
-    ///
-    /// This policy is copied into native execution contexts so runtime
-    /// aggregate strategy selection, exact-cardinality probes, and strategy
-    /// metric rows share one threshold set. It is intentionally not exposed as
-    /// a session/server setting until the expert surface is reviewed.
-    pub fn with_aggregate_strategy_execution_options(mut self, options: AggregateStrategyExecutionOptions) -> Self {
-        self.aggregate_strategy_execution_options = options;
-        self
-    }
-
     /// Set expert throughput source chunk planning policy.
     ///
     /// This policy is intentionally Rust-only; public source chunk settings remain
@@ -375,11 +362,6 @@ impl AlgeonNativeExecutionConfig {
         self.planning_policy
     }
 
-    /// Grouped aggregate strategy execution policy copied into native contexts.
-    pub fn aggregate_strategy_execution_options(&self) -> AggregateStrategyExecutionOptions {
-        self.aggregate_strategy_execution_options
-    }
-
     /// Expert throughput source chunk planning policy copied into native contexts.
     pub fn source_chunk_planning_options(&self) -> SourceChunkPlanningOptions {
         self.source_chunk_planning_options
@@ -398,13 +380,6 @@ impl AlgeonNativeExecutionConfig {
             Error::from_native(
                 "algeon_datafusion.native_exec.config.validate",
                 "invalid native keyed hash-join strategy policy",
-                self.stamp_native_error_correlation(error),
-            )
-        })?;
-        self.aggregate_strategy_execution_options.validate().map_err(|error| {
-            Error::from_native(
-                "algeon_datafusion.native_exec.config.validate",
-                "invalid native aggregate strategy execution policy",
                 self.stamp_native_error_correlation(error),
             )
         })?;
