@@ -20,7 +20,7 @@ succeeds. A row with a null operand never fails.
 | Integer `+`, `-`, `*`, unary minus | Never. | Wraps on overflow, as DataFusion does for column values. |
 | Integer `/`, `%` | The divisor is zero, or the dividend is the minimum signed value and the divisor is `-1` for `/`. | `x % -1` is `0`. |
 | Floating-point `%` | Never. | IEEE `fmod`: the sign of the dividend, and `NaN` for a zero divisor or an infinite dividend. |
-| Decimal `/` | The divisor is zero, or scaling the dividend leaves the `i128` range. | DataFusion computes `dividend * 10^k / divisor` in checked `i128` arithmetic, where the result scale is the dividend scale plus 4, capped at 38. A quotient with more digits than the result precision is not an error. Decimal `%` is not native. |
+| Decimal `/` | The divisor is zero, or scaling the dividend leaves the `i128` range. | DataFusion computes `dividend * 10^k / divisor` in checked `i128` arithmetic, where the result scale is the dividend scale plus 4, capped at 38, and the result precision is the digit count of `dividend * 10^k`, capped at 38. A quotient with more digits than the result precision is not an error. Decimal `%` is not native. |
 | `CAST` to an integer type | A valid value is outside the target range, or a float is `NaN` or infinite. | Floats and decimals truncate toward zero first. |
 | `CAST` to `Decimal128(p, s)` | A valid value does not fit precision `p` after rescaling, or a float is `NaN` or infinite. | Rounds half away from zero where it drops digits. A float is rounded as `round(10^s * value)` in `Float64`. |
 | `CAST` of a timestamp or duration to a finer unit | The stored count times the unit ratio leaves `Int64`. | `TIMESTAMP(0)` to `TIMESTAMP(9)` fails beyond 9,223,372,036 seconds from the epoch, about 292 years. A `DATE` fails at microsecond and nanosecond resolution the same way, from 106,752 days at nanosecond resolution. |
@@ -50,8 +50,8 @@ WHERE n <> 0 AND total / n > 1          -- never divides by zero
 WHERE n >= 0 AND total / n > 1          -- fails on a row with n = 0, as on DataFusion
 ```
 
-- A decimal `/` and a timestamp `+` or `-` are always guarded, because any
-  pair of operands can overflow. A literal integer divisor other than `0` and
+- A decimal `/` and a timestamp `+` or `-` are always guarded, whatever
+  the operands. A literal integer divisor other than `0` and
   `-1`, and a cast whose target holds every value of the source type, cannot
   fail and are evaluated as they are.
 - A nested `CASE` applies the restrictions of every enclosing branch.
@@ -100,9 +100,12 @@ run in the AST, so the join stays on DataFusion.
 
 The native optimizer derives filters from a join condition and applies them
 to one input before the join, and it computes some aggregates below a join.
-Neither contains a checked operation. When copies of an aggregate that select
-different rows share one computation, a checked operation in it runs only
-on rows, and pairs of joined rows, that some copy runs it on.
+Neither contains a checked operation that can fail. A decimal `/` whose
+divisor is a nonzero literal of scale 0 or more cannot fail when its result
+precision is below 38, because the scaled dividend then has at most 37
+digits. When copies of an aggregate that select different rows share one
+computation, a checked operation in it that can fail runs only on rows, and
+pairs of joined rows, that some copy runs it on.
 
 <div className="fineprint">
 
