@@ -1,6 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use algeon_datafusion::{
+    backend::AlgeonGpuBackend,
     native_exec::{AlgeonNativeExecutionConfig, SourceChunking, below_native_admission},
     native_report::{
         NativeDataFusionExecutionWorkloadInput, NativeDataFusionExecutionWorkloadItem,
@@ -12,24 +13,29 @@ use algeon_datafusion::{
 use arrow::record_batch::RecordBatch;
 use datafusion::{
     common::utils::memory::get_record_batch_memory_size,
+    error::DataFusionError,
     execution::{SessionStateBuilder, context::TaskContext},
     physical_plan::{ExecutionPlan, collect},
     prelude::{SessionConfig, SessionContext},
 };
 use query_planning::execution_contracts::SourceChunkPlanningMode;
+use query_runtime::runtime::GpuDeviceMemoryLimit;
 use workloads::clickbench::{
-    CLICKBENCH_QUERIES, ClickbenchQuery, WorkloadResult, discover_clickbench_layout, register_clickbench_table,
+    CLICKBENCH_QUERIES, ClickbenchLayout, ClickbenchQuery, WorkloadResult, discover_clickbench_layout,
+    register_clickbench_table,
 };
 
 use super::{datafusion_planning_workload_item, fallback_pressure_workload_item};
-use crate::gpu_backend::DEFAULT_NATIVE_DEVICE_BUDGET_BYTES;
+use crate::gpu_backend::{DEFAULT_NATIVE_DEVICE_BUDGET_BYTES, build_report_gpu_backend, close_report_gpu_backend};
 
 /// Device-byte budget for bounded native ClickBench execution.
 ///
-/// When unset, the selected native profile supplies the budget. The
-/// conservative profile uses the bounded planning fallback. Deployments that
-/// need per-device capacity install a backend; this profile never derives all
-/// devices' budgets from GPU 0. Invalid values panic during profile construction.
+/// When set, it is the explicit memory limit of the backend that native
+/// ClickBench reports and benchmarks execute on. When unset, that backend
+/// uses CUDA/cudf inventory total memory minus 500 MiB, with a 256 MiB
+/// fallback if GPU memory cannot be detected, and the selected profile's
+/// budget is recorded but not applied. Invalid values panic during profile
+/// construction.
 pub const ALGEON_CLICKBENCH_NATIVE_DEVICE_BUDGET_BYTES_ENV: &str = "ALGEON_CLICKBENCH_NATIVE_DEVICE_BUDGET_BYTES";
 /// Named native memory/source profile used by ClickBench benchmark/report
 /// surfaces. Accepts `conservative` (default) or `clickbench_gpu_throughput`;
@@ -190,13 +196,27 @@ pub fn clickbench_native_optimizer_config_with_profile_settings(
 /// either base. If those final values match a named profile, the
 /// resolved `profile_name` is that profile; otherwise it is `custom`.
 pub fn clickbench_native_profile_settings_from_env() -> ClickbenchNativeProfileSettings {
-    clickbench_native_profile_settings_with_env(|name| std::env::var(name).ok())
+    clickbench_native_profile_settings_and_device_memory_limit_from_env().0
 }
 
 /// Resolves ClickBench native profile settings using an injected env reader.
 pub fn clickbench_native_profile_settings_with_env(
-    mut get: impl FnMut(&'static str) -> Option<String>,
+    get: impl FnMut(&'static str) -> Option<String>,
 ) -> ClickbenchNativeProfileSettings {
+    clickbench_native_profile_settings_and_device_memory_limit_with_env(get).0
+}
+
+/// Resolves the ClickBench native profile together with the memory limit of
+/// the backend it executes on. The limit is explicit only when
+/// [`ALGEON_CLICKBENCH_NATIVE_DEVICE_BUDGET_BYTES_ENV`] is set.
+pub fn clickbench_native_profile_settings_and_device_memory_limit_from_env()
+-> (ClickbenchNativeProfileSettings, GpuDeviceMemoryLimit) {
+    clickbench_native_profile_settings_and_device_memory_limit_with_env(|name| std::env::var(name).ok())
+}
+
+fn clickbench_native_profile_settings_and_device_memory_limit_with_env(
+    mut get: impl FnMut(&'static str) -> Option<String>,
+) -> (ClickbenchNativeProfileSettings, GpuDeviceMemoryLimit) {
     let requested_profile = get(ALGEON_CLICKBENCH_NATIVE_PROFILE_ENV).map(|value| value.trim().to_ascii_lowercase());
     let base = native_profile_base(requested_profile.as_deref());
     let mut resolved = ClickbenchNativeProfileSettings::from_base(base);
@@ -206,7 +226,8 @@ pub fn clickbench_native_profile_settings_with_env(
     let max_retry_attempts = get(ALGEON_CLICKBENCH_NATIVE_MAX_RETRY_ATTEMPTS_ENV);
     let min_retry_chunk_row_groups = get(ALGEON_CLICKBENCH_NATIVE_MIN_RETRY_CHUNK_ROW_GROUPS_ENV);
     let source_chunk_planning_mode = get(ALGEON_CLICKBENCH_NATIVE_SOURCE_CHUNK_PLANNING_MODE_ENV);
-    let had_override = device_budget_bytes.is_some()
+    let device_budget_overridden = device_budget_bytes.is_some();
+    let had_override = device_budget_overridden
         || max_source_chunk_bytes.is_some()
         || max_row_groups_per_chunk.is_some()
         || max_retry_attempts.is_some()
@@ -260,7 +281,12 @@ pub fn clickbench_native_profile_settings_with_env(
         resolved.profile_name = CLICKBENCH_NATIVE_PROFILE_CUSTOM;
         resolved.profile_source = "custom_overrides";
     }
-    resolved
+    let device_memory_limit = if device_budget_overridden {
+        GpuDeviceMemoryLimit::Explicit { limit_bytes: resolved.device_budget_bytes }
+    } else {
+        GpuDeviceMemoryLimit::default()
+    };
+    (resolved, device_memory_limit)
 }
 
 fn validate_clickbench_native_profile_settings(profile: &ClickbenchNativeProfileSettings) {
@@ -404,10 +430,14 @@ pub async fn clickbench_datafusion_execution_workload_items(
     root: &Path,
     session_config: SessionConfig,
 ) -> WorkloadResult<Vec<NativeDataFusionExecutionWorkloadItem>> {
-    clickbench_datafusion_execution_workload_items_with_optimizer_config(
+    let (profile, device_memory_limit) = clickbench_native_profile_settings_and_device_memory_limit_from_env();
+    clickbench_datafusion_execution_workload_items_filtered(
         root,
         session_config,
-        clickbench_native_optimizer_config(),
+        clickbench_native_optimizer_config_with_profile_settings(&profile),
+        device_memory_limit,
+        None,
+        None,
     )
     .await
 }
@@ -420,7 +450,15 @@ pub async fn clickbench_datafusion_execution_workload_items_with_optimizer_confi
     session_config: SessionConfig,
     optimizer_config: AlgeonNativeOptimizerConfig,
 ) -> WorkloadResult<Vec<NativeDataFusionExecutionWorkloadItem>> {
-    clickbench_datafusion_execution_workload_items_filtered(root, session_config, optimizer_config, None, None).await
+    clickbench_datafusion_execution_workload_items_filtered(
+        root,
+        session_config,
+        optimizer_config,
+        GpuDeviceMemoryLimit::default(),
+        None,
+        None,
+    )
+    .await
 }
 
 /// Per-query lifecycle events emitted by the filtered ClickBench execution
@@ -458,21 +496,54 @@ pub enum ClickbenchExecutionProgressEvent<'a> {
 /// selected-query order. Each selected query gets one start event followed by
 /// one finish event. Duplicate requested ids do not duplicate output. Runtime
 /// outcome strings are `planning_failure`, `not_started`, `succeeded`,
-/// `failed`, `cancelled`, `dropped`, or `panicked`.
+/// `failed`, `cancelled`, `dropped`, or `panicked`. Queries execute on a
+/// report backend limited to `device_memory_limit`, which is closed before
+/// this returns.
 pub async fn clickbench_datafusion_execution_workload_items_filtered(
     root: &Path,
     session_config: SessionConfig,
     optimizer_config: AlgeonNativeOptimizerConfig,
+    device_memory_limit: GpuDeviceMemoryLimit,
+    query_ids: Option<&[&str]>,
+    progress: Option<&mut dyn FnMut(ClickbenchExecutionProgressEvent<'_>)>,
+) -> WorkloadResult<Vec<NativeDataFusionExecutionWorkloadItem>> {
+    let backend = build_report_gpu_backend(optimizer_config, device_memory_limit)?;
+    let items = clickbench_execution_workload_items_on(&backend, root, session_config, query_ids, progress).await;
+    match items {
+        Ok(items) => {
+            close_report_gpu_backend(backend)?;
+            Ok(items)
+        },
+        Err(error) => {
+            let _ = close_report_gpu_backend(backend);
+            Err(error)
+        },
+    }
+}
+
+/// Registers the ClickBench table in a session that plans and executes
+/// natively through `backend`.
+pub(crate) async fn clickbench_native_session_context(
+    backend: &AlgeonGpuBackend,
+    session_config: SessionConfig,
+    layout: &ClickbenchLayout,
+) -> WorkloadResult<SessionContext> {
+    let builder = SessionStateBuilder::new_with_default_features().with_config(session_config);
+    let builder = backend.install_on(builder).map_err(|error| DataFusionError::External(Box::new(error)))?;
+    let ctx = SessionContext::new_with_state(builder.build());
+    register_clickbench_table(&ctx, layout).await?;
+    Ok(ctx)
+}
+
+async fn clickbench_execution_workload_items_on(
+    backend: &AlgeonGpuBackend,
+    root: &Path,
+    session_config: SessionConfig,
     query_ids: Option<&[&str]>,
     mut progress: Option<&mut dyn FnMut(ClickbenchExecutionProgressEvent<'_>)>,
 ) -> WorkloadResult<Vec<NativeDataFusionExecutionWorkloadItem>> {
-    let state = SessionStateBuilder::new_with_default_features()
-        .with_config(session_config)
-        .with_algeon_native(optimizer_config)
-        .build();
-    let ctx = SessionContext::new_with_state(state);
     let layout = discover_clickbench_layout(root)?;
-    register_clickbench_table(&ctx, &layout).await?;
+    let ctx = clickbench_native_session_context(backend, session_config, &layout).await?;
 
     let selected: Vec<&ClickbenchQuery> = match query_ids {
         Some(ids) => CLICKBENCH_QUERIES.iter().filter(|q| ids.iter().any(|id| id == &q.id)).collect(),

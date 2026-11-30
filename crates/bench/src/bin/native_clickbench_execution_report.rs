@@ -10,8 +10,8 @@ use bench::{
         RelationalExecutionSelection,
         clickbench::{
             ClickbenchExecutionProgressEvent, clickbench_datafusion_execution_workload_items_filtered,
-            clickbench_native_optimizer_config, clickbench_native_profile_settings_from_env,
-            clickbench_report_session_config,
+            clickbench_native_optimizer_config_with_profile_settings,
+            clickbench_native_profile_settings_and_device_memory_limit_from_env, clickbench_report_session_config,
         },
     },
 };
@@ -39,7 +39,7 @@ async fn main() -> ExitCode {
 
 async fn clickbench_report() -> WorkloadResult<ClickbenchExecutionReport> {
     let relational_execution = RelationalExecutionSelection::native();
-    let native_profile = clickbench_native_profile_settings_from_env();
+    let (native_profile, device_memory_limit) = clickbench_native_profile_settings_and_device_memory_limit_from_env();
     eprintln!(
         "[native_clickbench_execution_report] stage=run_config relational_execution={} native_profile={} device_budget_bytes={} max_source_chunk_bytes={} max_row_groups_per_chunk={} source_chunk_planning_mode={}",
         relational_execution.as_str(),
@@ -57,7 +57,7 @@ async fn clickbench_report() -> WorkloadResult<ClickbenchExecutionReport> {
         )
     })?;
     let optimizer_config = relational_execution
-        .configure_native_optimizer(clickbench_native_optimizer_config())
+        .configure_native_optimizer(clickbench_native_optimizer_config_with_profile_settings(&native_profile))
         .expect("native execution report installs the native rule");
     let query_filter = query_filter_from_env();
     let progress_enabled = progress_enabled_from_env();
@@ -91,6 +91,7 @@ async fn clickbench_report() -> WorkloadResult<ClickbenchExecutionReport> {
         &root,
         clickbench_report_session_config(),
         optimizer_config,
+        device_memory_limit,
         query_ids.as_deref(),
         progress,
     )
