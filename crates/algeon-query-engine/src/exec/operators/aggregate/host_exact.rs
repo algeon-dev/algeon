@@ -633,22 +633,7 @@ fn record_datafusion_exact_floating_statistical_aggregate_strategy_decision(
         ("encoded_key_partial_reduction_ratio_threshold_ppm", "0".to_string()),
         ("encoded_key_partial_prior_reduction_ratio_ppm", "0".to_string()),
         ("encoded_key_partial_prior_strategy", "none".to_string()),
-        (
-            "prepared_sort_groupby_rejected_reason",
-            "prepared_sort_groupby_floating_statistical_aggregate_unsupported".to_string(),
-        ),
-        ("prepared_sort_groupby_contract_status", "blocked_by_shape_or_stage".to_string()),
-        ("prepared_sort_groupby_required_contract", "prepared_sort_groupby_execution_contract".to_string()),
-        ("prepared_sort_groupby_cost_model", "exact_grouped_key_facts_required".to_string()),
-        ("prepared_sort_groupby_cost_model_status", "not_applicable".to_string()),
-        ("prepared_sort_groupby_selection_reason", "capability_rejected".to_string()),
-        ("prepared_sort_groupby_num_groups", "unknown".to_string()),
-        ("prepared_sort_groupby_grouped_key_output_bytes", "unknown".to_string()),
-        ("prepared_sort_groupby_max_group_size", "unknown".to_string()),
-        (
-            "rejected_candidate_strategies",
-            "prepared_sort_groupby:prepared_sort_groupby_floating_statistical_aggregate_unsupported".to_string(),
-        ),
+        ("rejected_candidate_strategies", "none".to_string()),
     ]);
     add_floating_statistical_aggregate_contract_facts(
         &mut facts,

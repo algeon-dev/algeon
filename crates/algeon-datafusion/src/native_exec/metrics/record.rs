@@ -1201,50 +1201,6 @@ impl AlgeonNativeMetrics {
                     aggregate_fact(facts, "aggregate_encoded_key_partial_min_input_rows"),
                 )
                 .with_new_label(
-                    "aggregate_exact_grouped_key_cardinality_probe_max_key_columns",
-                    aggregate_fact(facts, "aggregate_exact_grouped_key_cardinality_probe_max_key_columns"),
-                )
-                .with_new_label(
-                    "aggregate_exact_single_string_avg_cardinality_probe_min_input_rows",
-                    aggregate_fact(facts, "aggregate_exact_single_string_avg_cardinality_probe_min_input_rows"),
-                )
-                .with_new_label(
-                    "aggregate_exact_single_key_cardinality_probe_min_input_rows",
-                    aggregate_fact(facts, "aggregate_exact_single_key_cardinality_probe_min_input_rows"),
-                )
-                .with_new_label(
-                    "aggregate_exact_grouped_key_cardinality_probe_min_input_rows",
-                    aggregate_fact(facts, "aggregate_exact_grouped_key_cardinality_probe_min_input_rows"),
-                )
-                .with_new_label(
-                    "aggregate_exact_single_string_key_prepared_max_groups",
-                    aggregate_fact(facts, "aggregate_exact_single_string_key_prepared_max_groups"),
-                )
-                .with_new_label(
-                    "aggregate_exact_three_key_cardinality_probe_max_input_rows",
-                    aggregate_fact(facts, "aggregate_exact_three_key_cardinality_probe_max_input_rows"),
-                )
-                .with_new_label(
-                    "aggregate_exact_five_key_cardinality_probe_max_input_rows",
-                    aggregate_fact(facts, "aggregate_exact_five_key_cardinality_probe_max_input_rows"),
-                )
-                .with_new_label(
-                    "aggregate_prepared_sort_groupby_low_cardinality_threshold_ppm",
-                    aggregate_fact(facts, "aggregate_prepared_sort_groupby_low_cardinality_threshold_ppm"),
-                )
-                .with_new_label(
-                    "aggregate_source_adjacent_prepared_sort_groupby_max_row_groups",
-                    aggregate_fact(facts, "aggregate_source_adjacent_prepared_sort_groupby_max_row_groups"),
-                )
-                .with_new_label(
-                    "aggregate_source_adjacent_prepared_sort_groupby_max_source_read_bytes",
-                    aggregate_fact(facts, "aggregate_source_adjacent_prepared_sort_groupby_max_source_read_bytes"),
-                )
-                .with_new_label(
-                    "aggregate_source_adjacent_prepared_sort_groupby_max_fan_in",
-                    aggregate_fact(facts, "aggregate_source_adjacent_prepared_sort_groupby_max_fan_in"),
-                )
-                .with_new_label(
                     "encoded_key_partial_cost_model",
                     aggregate_fact(facts, "encoded_key_partial_cost_model"),
                 )
@@ -1267,71 +1223,6 @@ impl AlgeonNativeMetrics {
                 .with_new_label(
                     "encoded_key_partial_prior_strategy",
                     aggregate_fact(facts, "encoded_key_partial_prior_strategy"),
-                )
-                .with_new_label(
-                    "exact_cardinality_probe_status",
-                    aggregate_fact(facts, "exact_cardinality_probe_status"),
-                )
-                .with_new_label("exact_cardinality_probe_key", aggregate_fact(facts, "exact_cardinality_probe_key"))
-                .with_new_label(
-                    "exact_cardinality_probe_input_rows",
-                    aggregate_fact(facts, "exact_cardinality_probe_input_rows"),
-                )
-                .with_new_label(
-                    "exact_cardinality_probe_non_null_distinct_count",
-                    aggregate_fact(facts, "exact_cardinality_probe_non_null_distinct_count"),
-                )
-                .with_new_label(
-                    "exact_cardinality_probe_null_count",
-                    aggregate_fact(facts, "exact_cardinality_probe_null_count"),
-                )
-                .with_new_label(
-                    "exact_cardinality_probe_num_groups",
-                    aggregate_fact(facts, "exact_cardinality_probe_num_groups"),
-                )
-                .with_new_label(
-                    "exact_cardinality_probe_reduction_ratio_ppm",
-                    aggregate_fact(facts, "exact_cardinality_probe_reduction_ratio_ppm"),
-                )
-                .with_new_label(
-                    "exact_cardinality_probe_elapsed_ns",
-                    aggregate_fact(facts, "exact_cardinality_probe_elapsed_ns"),
-                )
-                .with_new_label(
-                    "prepared_sort_groupby_rejected_reason",
-                    aggregate_fact(facts, "prepared_sort_groupby_rejected_reason"),
-                )
-                .with_new_label(
-                    "prepared_sort_groupby_contract_status",
-                    aggregate_fact(facts, "prepared_sort_groupby_contract_status"),
-                )
-                .with_new_label(
-                    "prepared_sort_groupby_required_contract",
-                    aggregate_fact(facts, "prepared_sort_groupby_required_contract"),
-                )
-                .with_new_label(
-                    "prepared_sort_groupby_cost_model",
-                    aggregate_fact(facts, "prepared_sort_groupby_cost_model"),
-                )
-                .with_new_label(
-                    "prepared_sort_groupby_cost_model_status",
-                    aggregate_fact(facts, "prepared_sort_groupby_cost_model_status"),
-                )
-                .with_new_label(
-                    "prepared_sort_groupby_selection_reason",
-                    aggregate_fact(facts, "prepared_sort_groupby_selection_reason"),
-                )
-                .with_new_label(
-                    "prepared_sort_groupby_num_groups",
-                    aggregate_fact(facts, "prepared_sort_groupby_num_groups"),
-                )
-                .with_new_label(
-                    "prepared_sort_groupby_grouped_key_output_bytes",
-                    aggregate_fact(facts, "prepared_sort_groupby_grouped_key_output_bytes"),
-                )
-                .with_new_label(
-                    "prepared_sort_groupby_max_group_size",
-                    aggregate_fact(facts, "prepared_sort_groupby_max_group_size"),
                 )
                 .with_new_label("rejected_candidate_strategies", aggregate_fact(facts, "rejected_candidate_strategies"))
                 .global_counter(metric_name::native_aggregate_strategy_rows())

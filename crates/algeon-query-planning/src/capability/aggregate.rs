@@ -93,8 +93,6 @@ pub enum AggregateExecutionStrategy {
     LibcudfGroupby,
     /// Candidate path that dictionary/factor encodes eligible group keys.
     EncodedKeyPartial,
-    /// Candidate path using cuDF's prepared sort-backed groupby state.
-    PreparedSortGroupby,
     /// Candidate path that partitions partial outputs before grouped merge.
     PartitionedMerge,
 }
@@ -105,7 +103,6 @@ impl AggregateExecutionStrategy {
         match self {
             Self::LibcudfGroupby => "libcudf_groupby",
             Self::EncodedKeyPartial => "encoded_key_partial",
-            Self::PreparedSortGroupby => "prepared_sort_groupby",
             Self::PartitionedMerge => "partitioned_merge",
         }
     }
@@ -113,32 +110,19 @@ impl AggregateExecutionStrategy {
 
 /// Runtime threshold policy for grouped aggregate strategy selection.
 ///
-/// These thresholds choose between the default libcudf groupby path, encoded
-/// key partial aggregation, prepared sort-backed groupby, and exact
-/// cardinality probes. This is an expert Rust surface only; keep it out of
-/// server/session/user-facing configuration until the tuning model has a
-/// reviewed production contract.
+/// These thresholds choose between the default libcudf groupby path and
+/// encoded-key partial aggregation. This is an expert Rust surface only; keep
+/// it out of server/session/user-facing configuration until the tuning model
+/// has a reviewed production contract.
 ///
 /// Thresholds suffixed `_ppm` are ratios of distinct groups to input rows in
-/// parts per million; `_rows`, `_bytes`, `_row_groups`, `_fan_in` and
-/// `_key_columns` are absolute bounds. Zero disables the branch a threshold
-/// guards, which is why [`Self::validate`] accepts it.
+/// parts per million; `_rows` thresholds are absolute bounds.
+/// [`Self::validate`] accepts zero for both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AggregateStrategyExecutionOptions {
     encoded_key_partial_low_cardinality_threshold_ppm: u64,
     encoded_key_partial_min_input_rows: u64,
-    exact_grouped_key_cardinality_probe_max_key_columns: usize,
-    exact_single_string_avg_cardinality_probe_min_input_rows: u64,
-    exact_single_key_cardinality_probe_min_input_rows: u64,
-    exact_grouped_key_cardinality_probe_min_input_rows: u64,
-    exact_single_string_key_prepared_max_groups: u64,
-    exact_three_key_cardinality_probe_max_input_rows: u64,
-    exact_five_key_cardinality_probe_max_input_rows: u64,
-    prepared_sort_groupby_low_cardinality_threshold_ppm: u64,
-    source_adjacent_prepared_sort_groupby_max_row_groups: u64,
-    source_adjacent_prepared_sort_groupby_max_source_read_bytes: u64,
-    source_adjacent_prepared_sort_groupby_max_fan_in: u64,
 }
 
 impl AggregateStrategyExecutionOptions {
@@ -146,20 +130,6 @@ impl AggregateStrategyExecutionOptions {
 
     pub(crate) const DEFAULT_ENCODED_KEY_PARTIAL_LOW_CARDINALITY_THRESHOLD_PPM: u64 = 100_000;
     pub(crate) const DEFAULT_ENCODED_KEY_PARTIAL_MIN_INPUT_ROWS: u64 = 100_000;
-    pub(crate) const DEFAULT_EXACT_GROUPED_KEY_CARDINALITY_PROBE_MAX_KEY_COLUMNS: usize = 5;
-    pub(crate) const DEFAULT_EXACT_SINGLE_STRING_AVG_CARDINALITY_PROBE_MIN_INPUT_ROWS: u64 = 100_000;
-    pub(crate) const DEFAULT_EXACT_SINGLE_KEY_CARDINALITY_PROBE_MIN_INPUT_ROWS: u64 = 500_000;
-    pub(crate) const DEFAULT_EXACT_GROUPED_KEY_CARDINALITY_PROBE_MIN_INPUT_ROWS: u64 = 500_000;
-    pub(crate) const DEFAULT_EXACT_SINGLE_STRING_KEY_PREPARED_MAX_GROUPS: u64 = 4_096;
-    pub(crate) const DEFAULT_EXACT_THREE_KEY_CARDINALITY_PROBE_MAX_INPUT_ROWS: u64 = 10_000_000;
-    pub(crate) const DEFAULT_EXACT_FIVE_KEY_CARDINALITY_PROBE_MAX_INPUT_ROWS: u64 = 7_000_000;
-    pub(crate) const DEFAULT_PREPARED_SORT_GROUPBY_LOW_CARDINALITY_THRESHOLD_PPM: u64 = 100_000;
-    /// Default maximum selected row groups for source-adjacent prepared sort grouping.
-    pub const DEFAULT_SOURCE_ADJACENT_PREPARED_SORT_GROUPBY_MAX_ROW_GROUPS: u64 = 64;
-    /// Default maximum source-read bytes for source-adjacent prepared sort grouping.
-    pub const DEFAULT_SOURCE_ADJACENT_PREPARED_SORT_GROUPBY_MAX_SOURCE_READ_BYTES: u64 = 384 * 1024 * 1024;
-    /// Default maximum chunk fan-in for source-adjacent prepared sort grouping.
-    pub const DEFAULT_SOURCE_ADJACENT_PREPARED_SORT_GROUPBY_MAX_FAN_IN: u64 = 64;
 
     /// Maximum distinct-group/input-row ratio, in parts per million, for the
     /// encoded-key partial aggregation strategy.
@@ -172,99 +142,16 @@ impl AggregateStrategyExecutionOptions {
         self.encoded_key_partial_min_input_rows
     }
 
-    /// Maximum number of grouping columns admitted to the exact cardinality probe.
-    pub fn exact_grouped_key_cardinality_probe_max_key_columns(&self) -> usize {
-        self.exact_grouped_key_cardinality_probe_max_key_columns
-    }
-
-    /// Minimum input row count for probing a single string key with AVG state.
-    pub fn exact_single_string_avg_cardinality_probe_min_input_rows(&self) -> u64 {
-        self.exact_single_string_avg_cardinality_probe_min_input_rows
-    }
-
-    /// Minimum input row count for the general single-key cardinality probe.
-    pub fn exact_single_key_cardinality_probe_min_input_rows(&self) -> u64 {
-        self.exact_single_key_cardinality_probe_min_input_rows
-    }
-
-    /// Minimum input row count for the multi-column grouping cardinality probe.
-    pub fn exact_grouped_key_cardinality_probe_min_input_rows(&self) -> u64 {
-        self.exact_grouped_key_cardinality_probe_min_input_rows
-    }
-
-    /// Maximum distinct string-key groups admitted to the prepared strategy.
-    pub fn exact_single_string_key_prepared_max_groups(&self) -> u64 {
-        self.exact_single_string_key_prepared_max_groups
-    }
-
-    /// Maximum input row count for an exact three-column grouping probe.
-    pub fn exact_three_key_cardinality_probe_max_input_rows(&self) -> u64 {
-        self.exact_three_key_cardinality_probe_max_input_rows
-    }
-
-    /// Maximum input row count for an exact five-column grouping probe.
-    pub fn exact_five_key_cardinality_probe_max_input_rows(&self) -> u64 {
-        self.exact_five_key_cardinality_probe_max_input_rows
-    }
-
-    /// Maximum distinct-group/input-row ratio, in parts per million, for
-    /// prepared sort grouping.
-    pub fn prepared_sort_groupby_low_cardinality_threshold_ppm(&self) -> u64 {
-        self.prepared_sort_groupby_low_cardinality_threshold_ppm
-    }
-
-    /// Maximum selected row groups for source-adjacent prepared sort grouping.
-    pub fn source_adjacent_prepared_sort_groupby_max_row_groups(&self) -> u64 {
-        self.source_adjacent_prepared_sort_groupby_max_row_groups
-    }
-
-    /// Maximum source-read bytes for source-adjacent prepared sort grouping.
-    pub fn source_adjacent_prepared_sort_groupby_max_source_read_bytes(&self) -> u64 {
-        self.source_adjacent_prepared_sort_groupby_max_source_read_bytes
-    }
-
-    /// Maximum chunk fan-in for source-adjacent prepared sort grouping.
-    pub fn source_adjacent_prepared_sort_groupby_max_fan_in(&self) -> u64 {
-        self.source_adjacent_prepared_sort_groupby_max_fan_in
-    }
-
     /// Validates aggregate strategy policy values.
     ///
     /// Zero-valued thresholds remain accepted because this is an expert Rust
-    /// surface and callers may use zero to disable narrow strategy branches.
-    /// The checks here reject ratios above one hundred percent and contradictory
-    /// nonzero probe bounds so strategy facts remain interpretable.
+    /// surface. The check rejects a ratio above one hundred percent so strategy
+    /// facts remain interpretable.
     pub fn validate(&self) -> QueryResult<()> {
         validate_aggregate_strategy_execution_ppm(
             "encoded_key_partial_low_cardinality_threshold_ppm",
             self.encoded_key_partial_low_cardinality_threshold_ppm,
-        )?;
-        validate_aggregate_strategy_execution_ppm(
-            "prepared_sort_groupby_low_cardinality_threshold_ppm",
-            self.prepared_sort_groupby_low_cardinality_threshold_ppm,
-        )?;
-        validate_aggregate_strategy_execution_min_lte_max(
-            "exact_grouped_key_cardinality_probe_min_input_rows",
-            self.exact_grouped_key_cardinality_probe_min_input_rows,
-            "exact_three_key_cardinality_probe_max_input_rows",
-            self.exact_three_key_cardinality_probe_max_input_rows,
-            "three_key_probe_max_input_rows_below_grouped_probe_min_input_rows",
-        )?;
-        validate_aggregate_strategy_execution_min_lte_max(
-            "exact_grouped_key_cardinality_probe_min_input_rows",
-            self.exact_grouped_key_cardinality_probe_min_input_rows,
-            "exact_five_key_cardinality_probe_max_input_rows",
-            self.exact_five_key_cardinality_probe_max_input_rows,
-            "five_key_probe_max_input_rows_below_grouped_probe_min_input_rows",
-        )?;
-        validate_aggregate_strategy_execution_min_lte_max(
-            "exact_single_string_avg_cardinality_probe_min_input_rows",
-            self.exact_single_string_avg_cardinality_probe_min_input_rows,
-            "exact_single_key_cardinality_probe_min_input_rows",
-            self.exact_single_key_cardinality_probe_min_input_rows,
-            "single_string_avg_probe_min_input_rows_above_general_single_key_min_input_rows",
-        )?;
-        Ok(())
+        )
     }
 
     /// Sets the distinct-group/input-row ratio limit in parts per million.
@@ -278,44 +165,6 @@ impl AggregateStrategyExecutionOptions {
     /// This setter retains the supplied threshold without validation.
     pub fn with_encoded_key_partial_min_input_rows(mut self, rows: u64) -> Self {
         self.encoded_key_partial_min_input_rows = rows;
-        self
-    }
-
-    #[cfg(test)]
-    pub fn with_exact_grouped_key_cardinality_probe_min_input_rows(mut self, rows: u64) -> Self {
-        self.exact_grouped_key_cardinality_probe_min_input_rows = rows;
-        self
-    }
-
-    #[cfg(test)]
-    pub fn with_exact_three_key_cardinality_probe_max_input_rows(mut self, rows: u64) -> Self {
-        self.exact_three_key_cardinality_probe_max_input_rows = rows;
-        self
-    }
-
-    /// Sets the distinct-group/input-row ratio limit for prepared sort grouping
-    /// in parts per million. [`Self::validate`] rejects values above 1,000,000.
-    pub fn with_prepared_sort_groupby_low_cardinality_threshold_ppm(mut self, threshold_ppm: u64) -> Self {
-        self.prepared_sort_groupby_low_cardinality_threshold_ppm = threshold_ppm;
-        self
-    }
-
-    /// Sets the selected-row-group bound for source-adjacent prepared sort
-    /// grouping. Zero disables that strategy branch.
-    pub fn with_source_adjacent_prepared_sort_groupby_max_row_groups(mut self, row_groups: u64) -> Self {
-        self.source_adjacent_prepared_sort_groupby_max_row_groups = row_groups;
-        self
-    }
-
-    #[cfg(test)]
-    pub fn with_source_adjacent_prepared_sort_groupby_max_source_read_bytes(mut self, bytes: u64) -> Self {
-        self.source_adjacent_prepared_sort_groupby_max_source_read_bytes = bytes;
-        self
-    }
-
-    #[cfg(test)]
-    pub fn with_source_adjacent_prepared_sort_groupby_max_fan_in(mut self, fan_in: u64) -> Self {
-        self.source_adjacent_prepared_sort_groupby_max_fan_in = fan_in;
         self
     }
 }
@@ -335,55 +184,12 @@ fn validate_aggregate_strategy_execution_ppm(field: &'static str, value: u64) ->
     Ok(())
 }
 
-fn validate_aggregate_strategy_execution_min_lte_max(
-    min_field: &'static str,
-    min_value: u64,
-    max_field: &'static str,
-    max_value: u64,
-    reason: &'static str,
-) -> QueryResult<()> {
-    if min_value != 0 && max_value != 0 && min_value > max_value {
-        return Err(QueryError::new(
-            QueryErrorCode::InvalidConfiguration,
-            "query_engine.aggregate_strategy_execution_options.validate",
-            "aggregate strategy execution threshold ordering is inconsistent",
-        )
-        .with_fact("field", min_field)
-        .with_fact("value", min_value)
-        .with_fact("bound_field", max_field)
-        .with_fact("bound_value", max_value)
-        .with_fact("reason", reason));
-    }
-    Ok(())
-}
-
 impl Default for AggregateStrategyExecutionOptions {
     fn default() -> Self {
         Self {
             encoded_key_partial_low_cardinality_threshold_ppm:
                 Self::DEFAULT_ENCODED_KEY_PARTIAL_LOW_CARDINALITY_THRESHOLD_PPM,
             encoded_key_partial_min_input_rows: Self::DEFAULT_ENCODED_KEY_PARTIAL_MIN_INPUT_ROWS,
-            exact_grouped_key_cardinality_probe_max_key_columns:
-                Self::DEFAULT_EXACT_GROUPED_KEY_CARDINALITY_PROBE_MAX_KEY_COLUMNS,
-            exact_single_string_avg_cardinality_probe_min_input_rows:
-                Self::DEFAULT_EXACT_SINGLE_STRING_AVG_CARDINALITY_PROBE_MIN_INPUT_ROWS,
-            exact_single_key_cardinality_probe_min_input_rows:
-                Self::DEFAULT_EXACT_SINGLE_KEY_CARDINALITY_PROBE_MIN_INPUT_ROWS,
-            exact_grouped_key_cardinality_probe_min_input_rows:
-                Self::DEFAULT_EXACT_GROUPED_KEY_CARDINALITY_PROBE_MIN_INPUT_ROWS,
-            exact_single_string_key_prepared_max_groups: Self::DEFAULT_EXACT_SINGLE_STRING_KEY_PREPARED_MAX_GROUPS,
-            exact_three_key_cardinality_probe_max_input_rows:
-                Self::DEFAULT_EXACT_THREE_KEY_CARDINALITY_PROBE_MAX_INPUT_ROWS,
-            exact_five_key_cardinality_probe_max_input_rows:
-                Self::DEFAULT_EXACT_FIVE_KEY_CARDINALITY_PROBE_MAX_INPUT_ROWS,
-            prepared_sort_groupby_low_cardinality_threshold_ppm:
-                Self::DEFAULT_PREPARED_SORT_GROUPBY_LOW_CARDINALITY_THRESHOLD_PPM,
-            source_adjacent_prepared_sort_groupby_max_row_groups:
-                Self::DEFAULT_SOURCE_ADJACENT_PREPARED_SORT_GROUPBY_MAX_ROW_GROUPS,
-            source_adjacent_prepared_sort_groupby_max_source_read_bytes:
-                Self::DEFAULT_SOURCE_ADJACENT_PREPARED_SORT_GROUPBY_MAX_SOURCE_READ_BYTES,
-            source_adjacent_prepared_sort_groupby_max_fan_in:
-                Self::DEFAULT_SOURCE_ADJACENT_PREPARED_SORT_GROUPBY_MAX_FAN_IN,
         }
     }
 }
@@ -426,18 +232,14 @@ impl AggregateStrategyCapabilityDecision {
 ///
 /// Selection order is fixed: partitioned merge when the stage and spec allow
 /// it, otherwise encoded-key partial, otherwise the libcudf groupby default.
-/// Prepared sort groupby is never selected here because it needs grouped key
-/// cardinality the executor measures at runtime; it is always listed among the
-/// rejected candidates, with the shape reason when the shape rules it out and
-/// the runtime-evidence reason otherwise. The `facts` keys and every reason
-/// string are report contracts read by TSV consumers.
+/// The `facts` keys and every reason string are report contracts read by TSV
+/// consumers.
 pub fn aggregate_strategy_capability_decision(
     spec: &AggregateSpec,
     input_schema: &Schema,
     stage: AggregateExecutionStage,
 ) -> AggregateStrategyCapabilityDecision {
     let encoded_key_partial_reason = encoded_key_partial_rejected_reason(spec, input_schema, stage);
-    let prepared_sort_groupby_reason = prepared_sort_groupby_rejected_reason(spec, input_schema, stage);
     let partitioned_merge_rejected_reason = partitioned_merge_rejected_reason(spec, stage);
     let selected_strategy = if partitioned_merge_rejected_reason.is_none() {
         AggregateExecutionStrategy::PartitionedMerge
@@ -453,10 +255,6 @@ pub fn aggregate_strategy_capability_decision(
             reason,
         });
     }
-    rejected_candidates.push(AggregateStrategyCandidateRejection {
-        strategy: AggregateExecutionStrategy::PreparedSortGroupby,
-        reason: prepared_sort_groupby_reason.unwrap_or("prepared_sort_groupby_requires_runtime_cardinality_evidence"),
-    });
     if let Some(reason) = partitioned_merge_rejected_reason {
         rejected_candidates.push(AggregateStrategyCandidateRejection {
             strategy: AggregateExecutionStrategy::PartitionedMerge,
@@ -485,35 +283,6 @@ pub fn aggregate_strategy_capability_decision(
             if encoded_key_partial_reason.is_none() { "available" } else { "blocked_by_shape_or_stage" }.to_string(),
         ),
         ("encoded_key_partial_required_contract", "encoded_key_partial_execution_contract".to_string()),
-        (
-            "prepared_sort_groupby_rejected_reason",
-            prepared_sort_groupby_reason
-                .unwrap_or("prepared_sort_groupby_requires_runtime_cardinality_evidence")
-                .to_string(),
-        ),
-        (
-            "prepared_sort_groupby_contract_status",
-            if prepared_sort_groupby_reason.is_none() { "available" } else { "blocked_by_shape_or_stage" }.to_string(),
-        ),
-        ("prepared_sort_groupby_required_contract", "prepared_sort_groupby_execution_contract".to_string()),
-        ("prepared_sort_groupby_cost_model", "exact_grouped_key_facts_required".to_string()),
-        (
-            "prepared_sort_groupby_cost_model_status",
-            if prepared_sort_groupby_reason.is_none() { "pending_runtime_evidence" } else { "not_applicable" }
-                .to_string(),
-        ),
-        (
-            "prepared_sort_groupby_selection_reason",
-            if prepared_sort_groupby_reason.is_none() {
-                "runtime_cardinality_evidence_required"
-            } else {
-                "capability_rejected"
-            }
-            .to_string(),
-        ),
-        ("prepared_sort_groupby_num_groups", "unknown".to_string()),
-        ("prepared_sort_groupby_grouped_key_output_bytes", "unknown".to_string()),
-        ("prepared_sort_groupby_max_group_size", "unknown".to_string()),
         ("partitioned_merge_rejected_reason", partitioned_merge_rejected_reason.unwrap_or("none").to_string()),
         (
             "partitioned_merge_contract_status",
@@ -576,47 +345,6 @@ fn encoded_key_partial_rejected_reason(
     }
     if !saw_string_key {
         return Some("encoded_key_partial_requires_string_group_key");
-    }
-    None
-}
-
-/// First shape or stage reason prepared sort groupby cannot run `spec`, or
-/// `None`. `None` does not select it; the executor still needs runtime
-/// cardinality evidence.
-fn prepared_sort_groupby_rejected_reason(
-    spec: &AggregateSpec,
-    input_schema: &Schema,
-    stage: AggregateExecutionStage,
-) -> Option<&'static str> {
-    if !matches!(stage, AggregateExecutionStage::Partial | AggregateExecutionStage::Single) {
-        return Some("prepared_sort_groupby_requires_partial_or_single_stage");
-    }
-    if spec.grouping_sets.is_some() {
-        return Some("prepared_sort_groupby_grouping_sets_unsupported");
-    }
-    if spec.group_exprs.is_empty() {
-        return Some("prepared_sort_groupby_requires_grouped_aggregate");
-    }
-    if spec.aggr_exprs.is_empty() {
-        return Some("prepared_sort_groupby_requires_aggregate_expressions");
-    }
-    if !spec.group_exprs.iter().all(is_plain_column_expr) {
-        return Some("prepared_sort_groupby_requires_plain_column_group_keys");
-    }
-    if aggregate_filter_count(spec) > 0 {
-        return Some("prepared_sort_groupby_aggregate_filter_unsupported");
-    }
-    if stage != AggregateExecutionStage::Single && aggregate_spec_has_median(spec) {
-        return Some("prepared_sort_groupby_median_requires_single_stage");
-    }
-    if distinct_aggregate_count(spec) > 0 {
-        return Some("prepared_sort_groupby_distinct_aggregate_unsupported");
-    }
-    if aggregate_spec_has_floating_statistical_aggregate(spec) {
-        return Some("prepared_sort_groupby_floating_statistical_aggregate_unsupported");
-    }
-    if spec.group_exprs.iter().any(|expr| plain_column_group_key_dtype(expr, input_schema).is_none()) {
-        return Some("prepared_sort_groupby_group_key_column_missing");
     }
     None
 }
@@ -776,43 +504,21 @@ mod tests {
     #[test]
     fn aggregate_strategy_execution_options_reject_ratio_above_one_hundred_percent() {
         let error = AggregateStrategyExecutionOptions::default()
-            .with_prepared_sort_groupby_low_cardinality_threshold_ppm(1_000_001)
+            .with_encoded_key_partial_low_cardinality_threshold_ppm(1_000_001)
             .validate()
             .unwrap_err();
 
         assert_eq!(error.code(), QueryErrorCode::InvalidConfiguration);
-        assert_eq!(error.fact_value("field"), Some("prepared_sort_groupby_low_cardinality_threshold_ppm"));
+        assert_eq!(error.fact_value("field"), Some("encoded_key_partial_low_cardinality_threshold_ppm"));
         assert_eq!(error.fact_value("max_value"), Some("1000000"));
         assert_eq!(error.fact_value("reason"), Some("ratio_ppm_above_one_hundred_percent"));
-    }
-
-    #[test]
-    fn aggregate_strategy_execution_options_reject_contradictory_probe_bounds() {
-        let error = AggregateStrategyExecutionOptions::default()
-            .with_exact_grouped_key_cardinality_probe_min_input_rows(10)
-            .with_exact_three_key_cardinality_probe_max_input_rows(9)
-            .validate()
-            .unwrap_err();
-
-        assert_eq!(error.code(), QueryErrorCode::InvalidConfiguration);
-        assert_eq!(error.fact_value("field"), Some("exact_grouped_key_cardinality_probe_min_input_rows"));
-        assert_eq!(error.fact_value("bound_field"), Some("exact_three_key_cardinality_probe_max_input_rows"));
-        assert_eq!(
-            error.fact_value("reason"),
-            Some("three_key_probe_max_input_rows_below_grouped_probe_min_input_rows")
-        );
     }
 
     #[test]
     fn aggregate_strategy_execution_options_accept_zero_threshold_overrides() {
         AggregateStrategyExecutionOptions::default()
             .with_encoded_key_partial_low_cardinality_threshold_ppm(0)
-            .with_prepared_sort_groupby_low_cardinality_threshold_ppm(0)
-            .with_exact_grouped_key_cardinality_probe_min_input_rows(0)
-            .with_exact_three_key_cardinality_probe_max_input_rows(0)
-            .with_source_adjacent_prepared_sort_groupby_max_row_groups(0)
-            .with_source_adjacent_prepared_sort_groupby_max_source_read_bytes(0)
-            .with_source_adjacent_prepared_sort_groupby_max_fan_in(0)
+            .with_encoded_key_partial_min_input_rows(0)
             .validate()
             .unwrap();
     }

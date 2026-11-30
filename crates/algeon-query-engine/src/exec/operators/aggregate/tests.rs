@@ -12,9 +12,8 @@ use query_runtime::{
 };
 use support::{
     filtered_global_q09_like_spec, filtered_global_tpcds_q09_sf100_spec, filtered_grouped_q09_like_spec,
-    fixed_width_sum_spec, metrics_with_prior_partial_decision, metrics_with_prior_partial_structural_decision,
-    multi_key_sum_spec, partial_strategy_for_multi_key_sum, simple_string_avg_spec, simple_string_sum_spec,
-    source_adjacent_group_key_evidence, source_adjacent_unpartitioned_evidence,
+    metrics_with_prior_partial_decision, metrics_with_prior_partial_structural_decision, multi_key_sum_spec,
+    partial_strategy_for_multi_key_sum, simple_string_sum_spec, source_adjacent_group_key_evidence,
 };
 
 use super::{
@@ -24,16 +23,13 @@ use super::{
     },
     filtered_grouped::select_filtered_grouped_aggregate_strategy,
     partial_strategy::{
-        aggregate_structural_key, prepared_sort_groupby_should_select_for_runtime_facts, reduction_ratio_ppm,
-        reject_prepared_sort_groupby_for_runtime_facts, select_partial_aggregate_strategy_decision,
-        select_partial_aggregate_strategy_decision_with_options, select_prepared_sort_groupby_for_runtime_facts,
-        source_adjacent_prepared_sort_groupby_runtime_candidate,
+        aggregate_structural_key, reduction_ratio_ppm, select_partial_aggregate_strategy_decision,
+        select_partial_aggregate_strategy_decision_with_options,
     },
     *,
 };
 
 mod filtered_strategy;
 mod prior_evidence;
-mod runtime_probe;
 mod source_adjacent;
 mod support;

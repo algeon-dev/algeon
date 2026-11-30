@@ -127,17 +127,6 @@ fn aggregate_strategy_rows_bridge_strategy_execution_option_labels() {
         ("execution_stage", "partial".to_string()),
         ("aggregate_encoded_key_partial_low_cardinality_threshold_ppm", "175000".to_string()),
         ("aggregate_encoded_key_partial_min_input_rows", "123".to_string()),
-        ("aggregate_exact_grouped_key_cardinality_probe_max_key_columns", "4".to_string()),
-        ("aggregate_exact_single_string_avg_cardinality_probe_min_input_rows", "101".to_string()),
-        ("aggregate_exact_single_key_cardinality_probe_min_input_rows", "202".to_string()),
-        ("aggregate_exact_grouped_key_cardinality_probe_min_input_rows", "303".to_string()),
-        ("aggregate_exact_single_string_key_prepared_max_groups", "404".to_string()),
-        ("aggregate_exact_three_key_cardinality_probe_max_input_rows", "505".to_string()),
-        ("aggregate_exact_five_key_cardinality_probe_max_input_rows", "606".to_string()),
-        ("aggregate_prepared_sort_groupby_low_cardinality_threshold_ppm", "200000".to_string()),
-        ("aggregate_source_adjacent_prepared_sort_groupby_max_row_groups", "65".to_string()),
-        ("aggregate_source_adjacent_prepared_sort_groupby_max_source_read_bytes", "4096".to_string()),
-        ("aggregate_source_adjacent_prepared_sort_groupby_max_fan_in", "7".to_string()),
     ]);
 
     query_metrics.record_aggregate_strategy_decision("n13", &facts);
@@ -149,17 +138,6 @@ fn aggregate_strategy_rows_bridge_strategy_execution_option_labels() {
     assert_eq!(row.node_id, "n13");
     assert_eq!(row.aggregate_encoded_key_partial_low_cardinality_threshold_ppm, 175_000);
     assert_eq!(row.aggregate_encoded_key_partial_min_input_rows, 123);
-    assert_eq!(row.aggregate_exact_grouped_key_cardinality_probe_max_key_columns, 4);
-    assert_eq!(row.aggregate_exact_single_string_avg_cardinality_probe_min_input_rows, 101);
-    assert_eq!(row.aggregate_exact_single_key_cardinality_probe_min_input_rows, 202);
-    assert_eq!(row.aggregate_exact_grouped_key_cardinality_probe_min_input_rows, 303);
-    assert_eq!(row.aggregate_exact_single_string_key_prepared_max_groups, 404);
-    assert_eq!(row.aggregate_exact_three_key_cardinality_probe_max_input_rows, 505);
-    assert_eq!(row.aggregate_exact_five_key_cardinality_probe_max_input_rows, 606);
-    assert_eq!(row.aggregate_prepared_sort_groupby_low_cardinality_threshold_ppm, 200_000);
-    assert_eq!(row.aggregate_source_adjacent_prepared_sort_groupby_max_row_groups, 65);
-    assert_eq!(row.aggregate_source_adjacent_prepared_sort_groupby_max_source_read_bytes, 4096);
-    assert_eq!(row.aggregate_source_adjacent_prepared_sort_groupby_max_fan_in, 7);
 }
 
 #[test]

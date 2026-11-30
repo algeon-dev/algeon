@@ -14,35 +14,12 @@ pub(super) fn multi_key_sum_spec() -> (Schema, AggregateSpec) {
     (schema, spec)
 }
 
-pub(super) fn fixed_width_sum_spec() -> (Schema, AggregateSpec) {
-    let schema = Schema::new(vec![
-        Field::new("quarter", DataType::Int32, false),
-        Field::new("year", DataType::Int32, false),
-        Field::new("sales", DataType::Int64, true),
-    ]);
-    let spec = AggregateSpec::new(
-        vec![Expr::column("quarter"), Expr::column("year")],
-        vec![AggregateExpr::new(AggregateFunction::Sum, Expr::column("sales"), "sum_sales")],
-    );
-    (schema, spec)
-}
-
 pub(super) fn simple_string_sum_spec() -> (Schema, AggregateSpec) {
     let schema =
         Schema::new(vec![Field::new("county", DataType::Utf8View, true), Field::new("sales", DataType::Int64, true)]);
     let spec = AggregateSpec::new(
         vec![Expr::column("county")],
         vec![AggregateExpr::new(AggregateFunction::Sum, Expr::column("sales"), "sum_sales")],
-    );
-    (schema, spec)
-}
-
-pub(super) fn simple_string_avg_spec() -> (Schema, AggregateSpec) {
-    let schema =
-        Schema::new(vec![Field::new("category", DataType::Utf8, true), Field::new("price", DataType::Float64, true)]);
-    let spec = AggregateSpec::new(
-        vec![Expr::column("category")],
-        vec![AggregateExpr::new(AggregateFunction::Avg, Expr::column("price"), "avg_price")],
     );
     (schema, spec)
 }
@@ -209,18 +186,6 @@ pub(super) fn source_adjacent_group_key_evidence(
     row_group_count: u64,
     max_partition_fan_in: u64,
 ) -> PartialAggregateInputEvidence {
-    source_adjacent_evidence("group_key", row_group_count, Some(max_partition_fan_in))
-}
-
-pub(super) fn source_adjacent_unpartitioned_evidence(row_group_count: u64) -> PartialAggregateInputEvidence {
-    source_adjacent_evidence("none", row_group_count, None)
-}
-
-fn source_adjacent_evidence(
-    partition_strategy: &'static str,
-    row_group_count: u64,
-    max_partition_fan_in: Option<u64>,
-) -> PartialAggregateInputEvidence {
     PartialAggregateInputEvidence {
         source_chunk_fingerprint: Some(0xabc),
         source_adjacent_partial: true,
@@ -229,10 +194,10 @@ fn source_adjacent_evidence(
         source_chunk_known_row_count: Some(row_group_count.saturating_mul(1_000_000)),
         source_chunk_estimated_source_read_bytes: Some(row_group_count.saturating_mul(16 * 1024 * 1024)),
         source_chunk_size_estimate_based: false,
-        source_adjacent_partition_strategy: partition_strategy,
-        source_adjacent_partition_count: (partition_strategy != "none").then_some(32),
-        source_adjacent_non_empty_partition_count: (partition_strategy != "none").then_some(4),
-        source_adjacent_partition_key_count: (partition_strategy == "group_key").then_some(2),
-        source_adjacent_max_partition_fan_in: max_partition_fan_in,
+        source_adjacent_partition_strategy: "group_key",
+        source_adjacent_partition_count: Some(32),
+        source_adjacent_non_empty_partition_count: Some(4),
+        source_adjacent_partition_key_count: Some(2),
+        source_adjacent_max_partition_fan_in: Some(max_partition_fan_in),
     }
 }

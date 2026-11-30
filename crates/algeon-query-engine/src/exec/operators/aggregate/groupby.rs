@@ -114,7 +114,7 @@ pub(in crate::exec) fn execute_groupby_aggregate_with_budget_observed(
 
 /// Renames the key columns of a groupby output from their input names to the aggregate's
 /// `output_key_names`.
-pub(super) fn rename_groupby_key_columns(
+fn rename_groupby_key_columns(
     output: &mut DataFrame,
     aggregate: &LoweredAggregate,
     operation: &'static str,

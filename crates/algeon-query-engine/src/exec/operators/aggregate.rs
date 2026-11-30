@@ -54,7 +54,6 @@ use super::{
 };
 use crate::{
     chunk::SourceChunk,
-    exec::retry::is_retryable_resource_error,
     materialization_sizing::{PER_COLUMN_ALIGNMENT_PADDING_BYTES, STRING_OFFSET_BYTES_CONSERVATIVE},
 };
 
@@ -92,19 +91,11 @@ pub(in crate::exec) use host_exact::{
     execute_datafusion_exact_host_aggregate_batch, materialize_datafusion_exact_host_aggregate_input,
     prepare_datafusion_exact_host_aggregate_input_frame, upload_datafusion_exact_host_aggregate_output,
 };
-use partial_execute::{
-    execute_encoded_key_partial_aggregate_with_budget, execute_prepared_sort_groupby_partial_aggregate_with_budget,
-    execute_prepared_sort_groupby_single_aggregate_with_budget, prepare_prepared_sort_groupby_with_budget,
-};
-use partial_strategy::{
-    add_prepared_sort_groupby_facts, prepared_sort_groupby_should_select_for_runtime_facts,
-    reject_prepared_sort_groupby_for_runtime_facts, select_partial_aggregate_strategy_decision_with_options,
-    select_prepared_sort_groupby_for_runtime_facts, source_adjacent_prepared_sort_groupby_runtime_candidate,
-    source_chunk_structural_part,
-};
+use partial_execute::execute_encoded_key_partial_aggregate_with_budget;
 pub(in crate::exec) use partial_strategy::{
     record_default_grouped_aggregate_strategy_decision, record_grouped_aggregate_strategy_decision,
 };
+use partial_strategy::{select_partial_aggregate_strategy_decision_with_options, source_chunk_structural_part};
 use statistical::{
     execute_gpu_native_statistical_aggregate, execute_gpu_native_statistical_aggregate_with_budget,
     should_execute_gpu_native_statistical_aggregate,
@@ -300,8 +291,8 @@ pub(in crate::exec) fn execute_aggregate_with_budget(
 /// (`filtered_global.rs`, `filtered_grouped.rs`) and this function returns from that branch.
 /// Otherwise the single-pass decision is kept and recorded with the later strategy facts, also
 /// when input preparation or the groupby fails. A grouped aggregate without grouping sets then
-/// selects a groupby strategy; `PreparedSortGroupby` returns early and every other choice runs
-/// the libcudf groupby here. `node_id` ties the recorded decisions to the plan node.
+/// records a strategy decision and runs the libcudf groupby here. `node_id` ties the recorded
+/// decisions to the plan node.
 #[expect(
     clippy::too_many_arguments,
     reason = "aggregate occurrence inputs (spec, schemas, token, evidence) are distinct domain values"
@@ -571,22 +562,6 @@ pub(in crate::exec) fn execute_aggregate_with_budget_for_node(
         metrics,
     );
     let selection_elapsed = selection_timer.elapsed();
-    if decision.selected_strategy == AggregateExecutionStrategy::PreparedSortGroupby {
-        return execute_prepared_sort_groupby_single_aggregate_with_budget(
-            context,
-            node_id,
-            frame,
-            spec,
-            prepared_input_schema,
-            output_schema,
-            aggregate,
-            expected_output_names,
-            decision,
-            selection_elapsed,
-            token,
-            metrics,
-        );
-    }
     let timer = Instant::now();
     let mut output = match execute_groupby_aggregate_with_budget_observed(
         Some(context),
@@ -894,8 +869,8 @@ pub(in crate::exec) fn execute_partial_aggregate_with_budget(
 ///
 /// The prepared spec takes the first matching branch: global partial state when there are no
 /// group keys, the grouping-sets partial, and otherwise a strategy chosen from the capability
-/// decision and `input_evidence`. `EncodedKeyPartial` and `PreparedSortGroupby` return early;
-/// the default runs the libcudf groupby. `filtered_grouped_strategy` is the single-pass decision
+/// decision and `input_evidence`. `EncodedKeyPartial` returns early; the default runs the
+/// libcudf groupby. `filtered_grouped_strategy` is the single-pass decision
 /// of a grouped filtered aggregate and is recorded on the failure paths that precede a
 /// strategy record.
 #[expect(
@@ -997,7 +972,7 @@ fn execute_partial_aggregate_with_budget_single_pass(
         apply_filtered_grouped_materialization_facts(&mut capability_decision, filtered_grouped_strategy);
     }
     let aggregate_strategy_options = context.aggregate_strategy_execution_options();
-    let mut decision = select_partial_aggregate_strategy_decision_with_options(
+    let decision = select_partial_aggregate_strategy_decision_with_options(
         capability_decision,
         node_id,
         &spec,
@@ -1008,61 +983,6 @@ fn execute_partial_aggregate_with_budget_single_pass(
         metrics,
     );
     let selection_elapsed = selection_timer.elapsed();
-    let mut prepared_partial_input = None;
-    let mut prepared_preflight_elapsed = Duration::ZERO;
-    // Strategy selection kept the default groupby for a source-adjacent chunk partitioned by group
-    // key. Prepared sort groupby can still pay off, depending on the group count, which only the
-    // prepared sort reveals. The preflight prepares it once under the token; a selected strategy
-    // reuses that prepared state and a rejected one drops it.
-    if source_adjacent_prepared_sort_groupby_runtime_candidate(
-        &decision,
-        input_rows,
-        input_evidence,
-        aggregate_strategy_options,
-    ) {
-        let preflight_timer = Instant::now();
-        match prepare_prepared_sort_groupby_with_budget(
-            context,
-            &frame,
-            &aggregate,
-            token,
-            metrics,
-            "query_engine.aggregate.prepare_partial.prepared_sort_groupby_runtime_preflight",
-        ) {
-            Ok((prepared, preflight_elapsed)) => {
-                let facts = prepared.prepared_facts();
-                add_prepared_sort_groupby_facts(
-                    &mut decision,
-                    facts.num_groups,
-                    facts.grouped_key_output_bytes,
-                    facts.max_group_size,
-                );
-                if prepared_sort_groupby_should_select_for_runtime_facts(
-                    &decision,
-                    input_rows,
-                    facts.num_groups,
-                    aggregate_strategy_options,
-                ) {
-                    decision = select_prepared_sort_groupby_for_runtime_facts(decision);
-                    prepared_partial_input = Some((prepared, preflight_elapsed));
-                } else {
-                    decision = reject_prepared_sort_groupby_for_runtime_facts(decision);
-                    prepared_preflight_elapsed = preflight_elapsed;
-                }
-            },
-            Err(error) => {
-                // Only a retryable resource failure declines the strategy, and the chunk then
-                // continues on the default groupby. Any other error fails the chunk.
-                let Some(declined) =
-                    decline_prepared_sort_groupby_runtime_preflight_for_resource_error(decision, &error)
-                else {
-                    return Err(error);
-                };
-                decision = declined;
-                prepared_preflight_elapsed = preflight_timer.elapsed();
-            },
-        }
-    }
     if decision.selected_strategy == AggregateExecutionStrategy::EncodedKeyPartial {
         return execute_encoded_key_partial_aggregate_with_budget(
             context,
@@ -1076,23 +996,6 @@ fn execute_partial_aggregate_with_budget_single_pass(
             decision,
             selection_elapsed,
             input_evidence,
-            token,
-            metrics,
-        );
-    }
-    if decision.selected_strategy == AggregateExecutionStrategy::PreparedSortGroupby {
-        return execute_prepared_sort_groupby_partial_aggregate_with_budget(
-            context,
-            node_id,
-            frame,
-            spec,
-            prepared_input_schema,
-            aggregate_output_schema,
-            aggregate,
-            decision,
-            selection_elapsed,
-            input_evidence,
-            prepared_partial_input,
             token,
             metrics,
         );
@@ -1113,8 +1016,8 @@ fn execute_partial_aggregate_with_budget_single_pass(
     ) {
         Ok(output) => output,
         Err(error) => {
-            let elapsed = timer.elapsed().saturating_add(prepared_preflight_elapsed);
-            let groupby_elapsed = groupby_timer.elapsed().saturating_add(prepared_preflight_elapsed);
+            let elapsed = timer.elapsed();
+            let groupby_elapsed = groupby_timer.elapsed();
             record_grouped_aggregate_strategy_decision(
                 metrics,
                 node_id.map(|id| id.to_string()),
@@ -1124,7 +1027,7 @@ fn execute_partial_aggregate_with_budget_single_pass(
                 &prepared_input_schema,
                 input_rows,
                 0,
-                decision.clone(),
+                decision,
                 selection_elapsed,
                 Duration::ZERO,
                 groupby_elapsed,
@@ -1143,8 +1046,8 @@ fn execute_partial_aggregate_with_budget_single_pass(
             error,
         )
     })?;
-    let elapsed = timer.elapsed().saturating_add(prepared_preflight_elapsed);
-    let groupby_elapsed = groupby_timer.elapsed().saturating_add(prepared_preflight_elapsed);
+    let elapsed = timer.elapsed();
+    let groupby_elapsed = groupby_timer.elapsed();
     let output_rows = output.num_rows() as u64;
     metrics.add_operator_time(elapsed);
     record_grouped_aggregate_strategy_decision(
@@ -1165,19 +1068,4 @@ fn execute_partial_aggregate_with_budget_single_pass(
         input_evidence,
     );
     Ok(GpuDataFrame::new(output))
-}
-
-/// Marks the runtime preflight of prepared sort groupby as `declined_resource_error` when
-/// `error` is a retryable resource failure, and returns `None` for any other error. The decision
-/// keeps its `selected_strategy`, so the caller continues with the default groupby.
-fn decline_prepared_sort_groupby_runtime_preflight_for_resource_error(
-    mut decision: AggregateStrategyCapabilityDecision,
-    error: &QueryError,
-) -> Option<AggregateStrategyCapabilityDecision> {
-    if !is_retryable_resource_error(error) {
-        return None;
-    }
-    decision.facts.insert("prepared_sort_groupby_runtime_preflight_status", "declined_resource_error".to_string());
-    decision.facts.insert("prepared_sort_groupby_runtime_preflight_error_code", error.code().as_str().to_string());
-    Some(decision)
 }

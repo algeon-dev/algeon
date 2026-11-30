@@ -53,7 +53,6 @@ pub enum query_planning::capability::AggregateExecutionStrategy
 pub query_planning::capability::AggregateExecutionStrategy::EncodedKeyPartial
 pub query_planning::capability::AggregateExecutionStrategy::LibcudfGroupby
 pub query_planning::capability::AggregateExecutionStrategy::PartitionedMerge
-pub query_planning::capability::AggregateExecutionStrategy::PreparedSortGroupby
 impl query_planning::capability::AggregateExecutionStrategy
 pub const fn query_planning::capability::AggregateExecutionStrategy::as_str(self) -> &'static str
 pub enum query_planning::capability::AggregateGrouping
@@ -301,27 +300,11 @@ impl query_planning::capability::AggregateStrategyCapabilityDecision
 pub fn query_planning::capability::AggregateStrategyCapabilityDecision::rejected_candidate_summary(&self) -> alloc::string::String
 #[non_exhaustive] pub struct query_planning::capability::AggregateStrategyExecutionOptions
 impl query_planning::capability::AggregateStrategyExecutionOptions
-pub const query_planning::capability::AggregateStrategyExecutionOptions::DEFAULT_SOURCE_ADJACENT_PREPARED_SORT_GROUPBY_MAX_FAN_IN: u64
-pub const query_planning::capability::AggregateStrategyExecutionOptions::DEFAULT_SOURCE_ADJACENT_PREPARED_SORT_GROUPBY_MAX_ROW_GROUPS: u64
-pub const query_planning::capability::AggregateStrategyExecutionOptions::DEFAULT_SOURCE_ADJACENT_PREPARED_SORT_GROUPBY_MAX_SOURCE_READ_BYTES: u64
 pub fn query_planning::capability::AggregateStrategyExecutionOptions::encoded_key_partial_low_cardinality_threshold_ppm(&self) -> u64
 pub fn query_planning::capability::AggregateStrategyExecutionOptions::encoded_key_partial_min_input_rows(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_five_key_cardinality_probe_max_input_rows(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_grouped_key_cardinality_probe_max_key_columns(&self) -> usize
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_grouped_key_cardinality_probe_min_input_rows(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_single_key_cardinality_probe_min_input_rows(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_single_string_avg_cardinality_probe_min_input_rows(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_single_string_key_prepared_max_groups(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_three_key_cardinality_probe_max_input_rows(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::prepared_sort_groupby_low_cardinality_threshold_ppm(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::source_adjacent_prepared_sort_groupby_max_fan_in(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::source_adjacent_prepared_sort_groupby_max_row_groups(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::source_adjacent_prepared_sort_groupby_max_source_read_bytes(&self) -> u64
 pub fn query_planning::capability::AggregateStrategyExecutionOptions::validate(&self) -> query_planning::error::Result<()>
 pub fn query_planning::capability::AggregateStrategyExecutionOptions::with_encoded_key_partial_low_cardinality_threshold_ppm(self, u64) -> Self
 pub fn query_planning::capability::AggregateStrategyExecutionOptions::with_encoded_key_partial_min_input_rows(self, u64) -> Self
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::with_prepared_sort_groupby_low_cardinality_threshold_ppm(self, u64) -> Self
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::with_source_adjacent_prepared_sort_groupby_max_row_groups(self, u64) -> Self
 impl core::default::Default for query_planning::capability::AggregateStrategyExecutionOptions
 pub fn query_planning::capability::AggregateStrategyExecutionOptions::default() -> Self
 pub struct query_planning::capability::CapabilityAnalysis

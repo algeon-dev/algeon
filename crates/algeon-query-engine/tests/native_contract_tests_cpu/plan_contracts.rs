@@ -80,19 +80,7 @@ fn aggregate_strategy_capability_selects_encoded_key_partial_after_contract_proo
         decision.facts.get("partitioned_merge_rejected_reason").map(String::as_str),
         Some("partitioned_merge_requires_final_merge_stage")
     );
-    assert_eq!(
-        decision.facts.get("prepared_sort_groupby_rejected_reason").map(String::as_str),
-        Some("prepared_sort_groupby_requires_runtime_cardinality_evidence")
-    );
-    assert_eq!(decision.facts.get("prepared_sort_groupby_contract_status").map(String::as_str), Some("available"));
-    assert_eq!(
-        decision.facts.get("prepared_sort_groupby_cost_model_status").map(String::as_str),
-        Some("pending_runtime_evidence")
-    );
-    assert_eq!(
-        decision.rejected_candidate_summary(),
-        "prepared_sort_groupby:prepared_sort_groupby_requires_runtime_cardinality_evidence;partitioned_merge:partitioned_merge_requires_final_merge_stage"
-    );
+    assert_eq!(decision.rejected_candidate_summary(), "partitioned_merge:partitioned_merge_requires_final_merge_stage");
 }
 
 #[test]
@@ -119,8 +107,8 @@ fn t_agg_strategy_cases() {
             aggregate_strategy_capability_treats_median_as_single_stage_only,
         ),
         (
-            "plan_contracts::aggregate_strategy_capability_admits_single_stage_prepared_sort_groupby",
-            aggregate_strategy_capability_admits_single_stage_prepared_sort_groupby,
+            "plan_contracts::aggregate_strategy_capability_keeps_libcudf_groupby_for_single_stage",
+            aggregate_strategy_capability_keeps_libcudf_groupby_for_single_stage,
         ),
         (
             "plan_contracts::aggregate_strategy_capability_rejects_partitioned_merge_for_unsupported_final_merge_shapes",
@@ -152,14 +140,7 @@ fn aggregate_strategy_capability_selects_partitioned_merge_for_final_merge_stage
         decision.facts.get("encoded_key_partial_rejected_reason").map(String::as_str),
         Some("encoded_key_partial_requires_partial_stage")
     );
-    assert_eq!(
-        decision.facts.get("prepared_sort_groupby_rejected_reason").map(String::as_str),
-        Some("prepared_sort_groupby_requires_partial_or_single_stage")
-    );
-    assert_eq!(
-        decision.rejected_candidate_summary(),
-        "encoded_key_partial:encoded_key_partial_requires_partial_stage;prepared_sort_groupby:prepared_sort_groupby_requires_partial_or_single_stage"
-    );
+    assert_eq!(decision.rejected_candidate_summary(), "encoded_key_partial:encoded_key_partial_requires_partial_stage");
 }
 
 fn aggregate_strategy_capability_rejects_encoded_key_for_non_string_keys_locally() {
@@ -180,7 +161,7 @@ fn aggregate_strategy_capability_rejects_encoded_key_for_non_string_keys_locally
     assert_eq!(
         decision.facts.get("rejected_candidate_strategies").map(String::as_str),
         Some(
-            "encoded_key_partial:encoded_key_partial_requires_string_group_key;prepared_sort_groupby:prepared_sort_groupby_requires_runtime_cardinality_evidence;partitioned_merge:partitioned_merge_requires_final_merge_stage"
+            "encoded_key_partial:encoded_key_partial_requires_string_group_key;partitioned_merge:partitioned_merge_requires_final_merge_stage"
         )
     );
 }
@@ -237,10 +218,6 @@ fn aggregate_strategy_capability_treats_median_as_single_stage_only() {
         Some("encoded_key_partial_median_unsupported")
     );
     assert_eq!(
-        partial.facts.get("prepared_sort_groupby_rejected_reason").map(String::as_str),
-        Some("prepared_sort_groupby_median_requires_single_stage")
-    );
-    assert_eq!(
         partial.facts.get("partitioned_merge_rejected_reason").map(String::as_str),
         Some("partitioned_merge_requires_final_merge_stage")
     );
@@ -251,10 +228,6 @@ fn aggregate_strategy_capability_treats_median_as_single_stage_only() {
     assert_eq!(
         final_merge.facts.get("encoded_key_partial_rejected_reason").map(String::as_str),
         Some("encoded_key_partial_requires_partial_stage")
-    );
-    assert_eq!(
-        final_merge.facts.get("prepared_sort_groupby_rejected_reason").map(String::as_str),
-        Some("prepared_sort_groupby_requires_partial_or_single_stage")
     );
     assert_eq!(
         final_merge.facts.get("partitioned_merge_rejected_reason").map(String::as_str),
@@ -316,7 +289,7 @@ fn aggregate_node_capability_rejects_decimal_median_input_type() {
     assert_eq!(facts.get("data_type").map(String::as_str), Some("Decimal128(15, 2)"));
 }
 
-fn aggregate_strategy_capability_admits_single_stage_prepared_sort_groupby() {
+fn aggregate_strategy_capability_keeps_libcudf_groupby_for_single_stage() {
     let input_schema =
         Schema::new(vec![Field::new("key", DataType::Utf8, false), Field::new("value", DataType::Int64, false)]);
     let aggregate = AggregateSpec::new(
@@ -334,15 +307,6 @@ fn aggregate_strategy_capability_admits_single_stage_prepared_sort_groupby() {
     assert_eq!(
         decision.facts.get("partitioned_merge_rejected_reason").map(String::as_str),
         Some("partitioned_merge_requires_final_merge_stage")
-    );
-    assert_eq!(
-        decision.facts.get("prepared_sort_groupby_rejected_reason").map(String::as_str),
-        Some("prepared_sort_groupby_requires_runtime_cardinality_evidence")
-    );
-    assert_eq!(decision.facts.get("prepared_sort_groupby_contract_status").map(String::as_str), Some("available"));
-    assert_eq!(
-        decision.facts.get("prepared_sort_groupby_cost_model_status").map(String::as_str),
-        Some("pending_runtime_evidence")
     );
 }
 

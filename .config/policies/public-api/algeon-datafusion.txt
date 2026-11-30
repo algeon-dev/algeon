@@ -1163,19 +1163,8 @@ pub const fn algeon_datafusion::gpu_coverage::FinalPlanCoverage::native_fragment
 pub struct algeon_datafusion::native_report::NativeAggregateStrategyMetricRow
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_encoded_key_partial_low_cardinality_threshold_ppm: usize
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_encoded_key_partial_min_input_rows: usize
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_exact_five_key_cardinality_probe_max_input_rows: usize
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_exact_grouped_key_cardinality_probe_max_key_columns: usize
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_exact_grouped_key_cardinality_probe_min_input_rows: usize
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_exact_single_key_cardinality_probe_min_input_rows: usize
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_exact_single_string_avg_cardinality_probe_min_input_rows: usize
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_exact_single_string_key_prepared_max_groups: usize
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_exact_three_key_cardinality_probe_max_input_rows: usize
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_filter_count: usize
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_functions: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_prepared_sort_groupby_low_cardinality_threshold_ppm: usize
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_source_adjacent_prepared_sort_groupby_max_fan_in: usize
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_source_adjacent_prepared_sort_groupby_max_row_groups: usize
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_source_adjacent_prepared_sort_groupby_max_source_read_bytes: usize
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::aggregate_structural_key: alloc::string::String
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::chunk_count: usize
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::chunk_row_count: usize
@@ -1188,14 +1177,6 @@ pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::encoded_
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::encoded_key_partial_prior_strategy: alloc::string::String
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::encoded_key_partial_reduction_ratio_threshold_ppm: usize
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::encoded_key_partial_selection_reason: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::exact_cardinality_probe_elapsed_ns: usize
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::exact_cardinality_probe_input_rows: usize
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::exact_cardinality_probe_key: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::exact_cardinality_probe_non_null_distinct_count: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::exact_cardinality_probe_null_count: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::exact_cardinality_probe_num_groups: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::exact_cardinality_probe_reduction_ratio_ppm: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::exact_cardinality_probe_status: alloc::string::String
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::execution_stage: alloc::string::String
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::filtered_global_actual_chunk_count: usize
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::filtered_global_actual_segment_count: usize
@@ -1232,15 +1213,6 @@ pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::partial_
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::partitioned_merge_max_partition_fan_in: alloc::string::String
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::partitioned_merge_non_empty_partition_count: alloc::string::String
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::partitioned_merge_partition_count: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::prepared_sort_groupby_contract_status: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::prepared_sort_groupby_cost_model: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::prepared_sort_groupby_cost_model_status: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::prepared_sort_groupby_grouped_key_output_bytes: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::prepared_sort_groupby_max_group_size: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::prepared_sort_groupby_num_groups: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::prepared_sort_groupby_rejected_reason: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::prepared_sort_groupby_required_contract: alloc::string::String
-pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::prepared_sort_groupby_selection_reason: alloc::string::String
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::prior_cardinality_evidence_scope: alloc::string::String
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::reduction_ratio_ppm: usize
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::rejected_candidate_strategies: alloc::string::String
@@ -1263,8 +1235,6 @@ pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::statisti
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::statistical_aggregate_tolerance_contract: alloc::string::String
 pub algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::strategy_operator_elapsed_ns: usize
 impl algeon_datafusion::native_report::NativeAggregateStrategyMetricRow
-pub fn algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::has_exact_cardinality_probe(&self) -> bool
-pub fn algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::is_libcudf_runtime_probe(&self) -> bool
 pub fn algeon_datafusion::native_report::NativeAggregateStrategyMetricRow::to_stable_kv_row(&self) -> alloc::string::String
 pub struct algeon_datafusion::native_report::NativeDataFusionExecutionMetrics
 pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::admission_sequence: core::option::Option<usize>
@@ -1344,13 +1314,6 @@ pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::task_ope
 pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::task_runtime_rows: alloc::vec::Vec<algeon_datafusion::native_report::NativeTaskRuntimeMetricRow>
 impl algeon_datafusion::native_report::NativeDataFusionExecutionMetrics
 pub fn algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::aggregate_encoded_key_partial_elapsed_ns(&self) -> usize
-pub fn algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::aggregate_exact_cardinality_probe_count(&self) -> usize
-pub fn algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::aggregate_exact_cardinality_probe_elapsed_ns(&self) -> usize
-pub fn algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::aggregate_exact_cardinality_probe_input_rows(&self) -> usize
-pub fn algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::aggregate_libcudf_runtime_probe_count(&self) -> usize
-pub fn algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::aggregate_libcudf_runtime_probe_elapsed_ns(&self) -> usize
-pub fn algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::aggregate_libcudf_runtime_probe_input_rows(&self) -> usize
-pub fn algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::aggregate_prepared_sort_groupby_elapsed_ns(&self) -> usize
 pub fn algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::dynamic_filter_measured_reduction_status(&self) -> algeon_datafusion::native_report::NativeDynamicFilterMeasuredReductionStatus
 pub fn algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::dynamic_filter_post_decode_reduction_stage(&self) -> algeon_datafusion::native_report::NativeDynamicFilterPostDecodeReductionStage
 pub fn algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::dynamic_filter_work_avoidance_status(&self) -> algeon_datafusion::native_report::NativeDynamicFilterWorkAvoidanceStatus

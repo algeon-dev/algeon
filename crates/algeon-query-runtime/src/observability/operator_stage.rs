@@ -514,7 +514,7 @@ mod tests {
                 handle.clone(),
                 Some(PlanExecutionId::new("plan-panic")),
                 None,
-                RuntimeOperatorStageKind::PreparedGroupbyPrepare,
+                RuntimeOperatorStageKind::LibcudfGroupby,
                 RuntimeOperatorStageIdentity::new(),
             );
             panic!("force unwind");

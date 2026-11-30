@@ -326,8 +326,6 @@ mod tests {
         let row = NativeAggregateStrategyMetricRow {
             aggregate_encoded_key_partial_low_cardinality_threshold_ppm: 175_000,
             aggregate_encoded_key_partial_min_input_rows: 123,
-            aggregate_prepared_sort_groupby_low_cardinality_threshold_ppm: 200_000,
-            aggregate_source_adjacent_prepared_sort_groupby_max_row_groups: 65,
             ..NativeAggregateStrategyMetricRow::default()
         };
 
@@ -335,8 +333,6 @@ mod tests {
 
         assert!(formatted.contains("aggregate_encoded_key_partial_low_cardinality_threshold_ppm=175000"));
         assert!(formatted.contains("aggregate_encoded_key_partial_min_input_rows=123"));
-        assert!(formatted.contains("aggregate_prepared_sort_groupby_low_cardinality_threshold_ppm=200000"));
-        assert!(formatted.contains("aggregate_source_adjacent_prepared_sort_groupby_max_row_groups=65"));
     }
 
     #[test]

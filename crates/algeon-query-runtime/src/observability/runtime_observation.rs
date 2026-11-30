@@ -785,10 +785,6 @@ pub enum RuntimeOperatorStageKind {
     RegexReplaceExecute,
     /// Native exact-cardinality measurement used for strategy selection.
     ExactCardinalityProbe,
-    /// Preparation of reusable groupby state.
-    PreparedGroupbyPrepare,
-    /// Aggregation using prepared groupby state.
-    PreparedGroupbyAggregate,
     /// Direct libcudf groupby execution.
     LibcudfGroupby,
     /// Hash partitioning of a native frame.
@@ -822,8 +818,6 @@ impl RuntimeOperatorStageKind {
             Self::RegexReplacePreflight => "regex_replace_preflight",
             Self::RegexReplaceExecute => "regex_replace_execute",
             Self::ExactCardinalityProbe => "exact_cardinality_probe",
-            Self::PreparedGroupbyPrepare => "prepared_groupby_prepare",
-            Self::PreparedGroupbyAggregate => "prepared_groupby_aggregate",
             Self::LibcudfGroupby => "libcudf_groupby",
             Self::HashPartition => "hash_partition",
             Self::PartialAggregate => "partial_aggregate",

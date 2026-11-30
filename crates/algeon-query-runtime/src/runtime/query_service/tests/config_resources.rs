@@ -90,14 +90,14 @@ fn query_service_rejects_inconsistent_keyed_hash_join_strategy_policy() {
 fn query_service_rejects_invalid_aggregate_strategy_execution_policy() {
     let config = QueryExecutionConfig {
         aggregate_strategy_execution_options: AggregateStrategyExecutionOptions::default()
-            .with_prepared_sort_groupby_low_cardinality_threshold_ppm(1_000_001),
+            .with_encoded_key_partial_low_cardinality_threshold_ppm(1_000_001),
         ..QueryExecutionConfig::default()
     };
 
     let error = config.validate().unwrap_err();
 
     assert_eq!(error.code(), QueryErrorCode::InvalidConfiguration);
-    assert_eq!(error.fact_value("field"), Some("prepared_sort_groupby_low_cardinality_threshold_ppm"));
+    assert_eq!(error.fact_value("field"), Some("encoded_key_partial_low_cardinality_threshold_ppm"));
     assert_eq!(error.fact_value("reason"), Some("ratio_ppm_above_one_hundred_percent"));
 }
 #[test]

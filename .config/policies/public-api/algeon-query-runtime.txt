@@ -726,8 +726,6 @@ pub query_runtime::observability::RuntimeOperatorStageKind::MlNative
 pub query_runtime::observability::RuntimeOperatorStageKind::MlPack
 pub query_runtime::observability::RuntimeOperatorStageKind::PartialAggregate
 pub query_runtime::observability::RuntimeOperatorStageKind::PartitionLocalTopK
-pub query_runtime::observability::RuntimeOperatorStageKind::PreparedGroupbyAggregate
-pub query_runtime::observability::RuntimeOperatorStageKind::PreparedGroupbyPrepare
 pub query_runtime::observability::RuntimeOperatorStageKind::RegexReplaceExecute
 pub query_runtime::observability::RuntimeOperatorStageKind::RegexReplacePreflight
 pub query_runtime::observability::RuntimeOperatorStageKind::VectorAssemble
