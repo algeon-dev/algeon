@@ -22,21 +22,12 @@ import {
   medianAfterWarmups,
 } from '@site/src/data/merrecAlgorithmBenchmark';
 
-export const relationalRevision = (() => {
-  const revisions = [...new Set([
-    tpchBenchmark.environment.sourceRevision,
-    tpcdsSf100Benchmark.environment.sourceRevision,
-    serverLoadBenchmark.environment.sourceRevision,
-  ])];
-  if (revisions.length !== 1) {
-    throw new Error(`TPC-H, TPC-DS and server load data record different sourceRevision values: ${revisions.join(', ')}`);
+export const tpcdsRevision = (() => {
+  if (tpcdsSf100Benchmark.environment.sourceRevision !== serverLoadBenchmark.environment.sourceRevision) {
+    throw new Error('TPC-DS and server load data record different sourceRevision values');
   }
-  return revisions[0].slice(0, 9);
+  return tpcdsSf100Benchmark.environment.sourceRevision.slice(0, 9);
 })();
-export const relationalDates = [...new Set([
-  tpchBenchmark.environment.measuredAtUtcDate,
-  tpcdsSf100Benchmark.environment.measuredAtUtcDate,
-])].join(' and ');
 export const gpuSeries = (active) =>
   serverLoadBenchmark.series.find((s) => s.executionMode === 'native_required' && s.maxActiveAttempts === active);
 export const cpuSeries = serverLoadBenchmark.series.find((s) => s.executionMode === 'functions_only');
@@ -307,8 +298,10 @@ PageRank call.
 
 The TPC-H suite at scale factors 100 and 500 and the TPC-DS suite at scale
 factor 100, CPU path against GPU path, on an AWS EC2 **g7e.8xlarge**.
-Both suites were measured on {relationalDates} at revision
-<code>{relationalRevision}</code>, the build of the server load runs below.
+The TPC-H suite was measured on {tpchBenchmark.environment.measuredAtUtcDate} at revision
+<code>{tpchBenchmark.environment.sourceRevision.slice(0, 9)}</code>. The TPC-DS suite
+was measured on {tpcdsSf100Benchmark.environment.measuredAtUtcDate} at revision
+<code>{tpcdsRevision}</code>, the build of the server load runs below.
 These runs are derived from the TPC-H and TPC-DS benchmarks. They are not
 audited TPC results and are not comparable to published TPC results. TPC-H
 and TPC-DS are trademarks of the Transaction Processing Performance Council.
@@ -484,9 +477,9 @@ The datasets were generated with these recorded commands:
 <CodeBlock language="bash">{tpchDatasets.map((dataset) => dataset.generationCommand).join('\n')}</CodeBlock>
 
 [`scripts/dev/relational_benchmarks_driver.py`](https://github.com/algeon-dev/algeon/blob/main/scripts/dev/relational_benchmarks_driver.py)
-measured every number in the TPC-H, TPC-DS and server load sections from one
-build. Its module docstring lists the prerequisites, the host-facts file and
-the stage directories.
+measured the numbers in the TPC-H, TPC-DS and server load sections, each
+section from one build. Its module docstring lists the prerequisites, the
+host-facts file and the stage directories.
 
 ```bash
 python3 scripts/dev/relational_benchmarks_driver.py \
@@ -504,6 +497,8 @@ worktree stayed clean and the binaries unchanged, every TPC-H row ran on the
 GPU path with matched results and {timing.iterations} samples, the TPC-DS parity report has no mismatch,
 every measured TPC-DS iteration succeeded, `describe_layout` found no difference
 between a manifest and its footers, and no server-load run stopped.
+`website --only tpch` checks the build and TPC-H stages alone and writes only
+the TPC-H data file; the TPC-H section was refreshed that way.
 
 The `tpcds` stage sets these CPU and GPU settings and runs the parity report
 before the CPU and GPU timing runs:

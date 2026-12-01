@@ -4,6 +4,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -50,6 +51,17 @@ class CheckTests(unittest.TestCase):
             (directory / f"{query}.tsv").write_text(tpch_tsv(query, **overrides.get(query, {})))
         (directory / "layout.json").write_text(json.dumps({"generation": manifest}))
         return directory
+
+    def test_a_tpch_only_check_ignores_the_other_suites(self):
+        DRIVER.stage_dir("build").mkdir(parents=True)
+        (DRIVER.stage_dir("build") / "DONE").write_text("")
+        for dataset_id, scale_factor in DRIVER.TPCH_DATASETS.items():
+            directory = self.write_dataset(dataset_id, manifest={**TPCHGEN_MANIFEST, "scale_factor": scale_factor})
+            (directory / "DONE").write_text("")
+        with mock.patch.object(DRIVER, "load_build", return_value={}), \
+                mock.patch.object(DRIVER, "build_drift", return_value=[]):
+            self.assertEqual(DRIVER.check_all(only="tpch"), [])
+            self.assertEqual(DRIVER.check_all(), ["tpcds has not finished", "server-load has not finished"])
 
     def test_a_clean_dataset_passes(self):
         self.write_dataset("sf100")

@@ -47,7 +47,9 @@ Commands (global options first, then the command)
   server-load     server_load_driver.py stage and run-all on the sf100 directory,
                   then server_load_analyze.py; stops when any run directory holds STOP
   check           the release gate below, printed as a list of reasons; exit 1 when any
-  website         check, environment.json, then the three website generators
+  website         check, environment.json, then the three website generators; with
+                  `website --only tpch` only the build and TPC-H stages are checked and only
+                  the TPC-H data file is written, so TPC-DS and server load keep their data
   run-all         build, tpch sf100, tpcds, tpch sf500, check, server-load, website
 
 Release gate (a violated condition writes STOP and publishes no data file)
@@ -432,8 +434,11 @@ def check_server_load(directory):
     return [f'{stop.parent} holds STOP' for stop in stops]
 
 
-def check_all():
-    """Every release-gate reason over the run directory; empty when the data may be published."""
+def check_all(only=None):
+    """Every release-gate reason over the run directory; empty when the data may be published.
+
+    `only='tpch'` checks the build and TPC-H stages alone, for a run that refreshes only
+    the TPC-H data."""
     reasons = []
     if not stage_dir('build', 'DONE').exists():
         return ['the build stage has not finished']
@@ -443,6 +448,8 @@ def check_all():
             reasons.append(f'tpch/{dataset_id} has not finished')
             continue
         reasons += check_tpch_dataset(dataset_id)
+    if only == 'tpch':
+        return reasons
     if stage_dir('tpcds', 'DONE').exists():
         reasons += check_tpcds(stage_dir('tpcds'))
     else:
@@ -624,8 +631,10 @@ def hardware_mismatches(facts, probe):
     return reasons
 
 
-def measured_date():
-    stages = [stage_dir('tpch', dataset_id) for dataset_id in TPCH_DATASETS] + [stage_dir('tpcds')]
+def measured_date(only=None):
+    stages = [stage_dir('tpch', dataset_id) for dataset_id in TPCH_DATASETS]
+    if only != 'tpch':
+        stages.append(stage_dir('tpcds'))
     return min((stage / 'STARTED').read_text().strip() for stage in stages)[:10]
 
 
@@ -663,12 +672,12 @@ def generator_commands(environment_path, server_environment_path, data_dir):
     ]
 
 
-def cmd_website(host_facts_path):
+def cmd_website(host_facts_path, only=None):
     facts = load_host_facts(host_facts_path)
     directory = stage_dir('website')
     if not begin(directory):
         return
-    reasons = check_all()
+    reasons = check_all(only)
     if reasons:
         finish(directory, reasons)
     build = load_build()
@@ -676,13 +685,17 @@ def cmd_website(host_facts_path):
     if reasons:
         finish(directory, reasons)
     environment = {**facts, 'sourceRevision': build['head'], 'cudfRevision': build['cudfRevision'], 'treeHash': build['treeHash'],
-                   'measuredAtUtcDate': measured_date(), 'worktreeChanges': False,
+                   'measuredAtUtcDate': measured_date(only), 'worktreeChanges': False,
                    'binarySha256': build['binarySha256'], 'nativeLibSha256': build['nativeLibSha256']}
     environment_path = OUT / 'environment.json'
     environment_path.write_text(json.dumps(environment, indent=1))
     server_environment_path = OUT / 'server-load-environment.json'
-    server_environment_path.write_text(json.dumps(server_load_environment(facts, environment), indent=1))
-    for cmd in generator_commands(environment_path, server_environment_path, ROOT / 'website/src/data'):
+    commands = generator_commands(environment_path, server_environment_path, ROOT / 'website/src/data')
+    if only == 'tpch':
+        commands = commands[:1]
+    else:
+        server_environment_path.write_text(json.dumps(server_load_environment(facts, environment), indent=1))
+    for cmd in commands:
         log(' '.join(cmd))
         rc = subprocess.run(cmd, cwd=ROOT).returncode
         if rc != 0:
@@ -717,9 +730,10 @@ def main():
                        ('tpcds', 'parity report and the CPU and GPU runs of all 99 queries'),
                        ('server-load', 'server_load_driver.py stage and run-all, then server_load_analyze.py'),
                        ('check', 'print every release-gate reason; exit 1 when any'),
-                       ('website', 'check, write environment.json and run the three website generators'),
                        ('run-all', 'build, the three dataset stages, check, server-load and website')):
         sub.add_parser(name, help=text)
+    w = sub.add_parser('website', help='check, write environment.json and run the three website generators')
+    w.add_argument('--only', choices=['tpch'], help='check and publish only the build and TPC-H stages')
     t = sub.add_parser('tpch', help='TPC-H, one query per process')
     t.add_argument('dataset', choices=sorted(TPCH_DATASETS))
     a = ap.parse_args()
@@ -735,7 +749,7 @@ def main():
     elif a.cmd == 'check':
         cmd_check()
     elif a.cmd == 'website':
-        cmd_website(a.host_facts)
+        cmd_website(a.host_facts, a.only)
     elif a.cmd == 'run-all':
         missing = [name for name, path in (*DATA.items(), ('host_facts', a.host_facts)) if not path]
         if missing:
