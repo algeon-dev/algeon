@@ -40,11 +40,19 @@ fn source_task_memory_model_derives_chunk_target_from_live_budget_slots() {
     assert_eq!(aggregate.max_row_groups_per_chunk, 512);
 
     // Two chunks of one aggregate running at once on execution lanes keep both
-    // chunks' regions live, which halves the target.
+    // chunks' regions live, which halves the target while each chunk keeps at
+    // least 2 GiB. A budget too small for that runs one chunk at a time.
     let lane_aggregate_model = SourceTaskMemoryModel::aggregate_pipeline(true).with_concurrent_chunks(2);
     assert_eq!(lane_aggregate_model.live_slot_count(), 14);
-    let lane_aggregate = SourceChunkPlanningPolicy::for_source_task(memory_policy, lane_aggregate_model);
-    assert_eq!(lane_aggregate.max_source_chunk_bytes, Some(142));
+    let small_budget_lanes = SourceChunkPlanningPolicy::for_source_task(memory_policy, lane_aggregate_model);
+    assert_eq!(small_budget_lanes.max_source_chunk_bytes, Some(285));
+    assert_eq!(small_budget_lanes.concurrent_chunks(), 1);
+    let lane_budget = 32 * 1024 * 1024 * 1024;
+    let lane_policy =
+        MemoryControlPolicy { device_budget_bytes: lane_budget, max_source_chunk_bytes: lane_budget, ..memory_policy };
+    let lane_aggregate = SourceChunkPlanningPolicy::for_source_task(lane_policy, lane_aggregate_model);
+    assert_eq!(lane_aggregate.max_source_chunk_bytes, Some(lane_budget / 14));
+    assert_eq!(lane_aggregate.concurrent_chunks(), 2);
 
     let join_model = SourceTaskMemoryModel::join_leaf_stream(true);
     assert_eq!(join_model.source_read_slots(), 1);
