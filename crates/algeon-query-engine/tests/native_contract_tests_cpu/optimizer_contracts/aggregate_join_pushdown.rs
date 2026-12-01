@@ -1380,11 +1380,21 @@ fn aggregate_join_pushdown_still_preaggregates_grouping_sets_below_left_semi_on_
     assert!(preaggregate.spec.grouping_sets.is_none());
 }
 
-/// `SUM(amount / qty)` over `fact(dk, grp, amount, qty)` joined on `dk` with
+/// `SUM(quotient)` over `fact(dk, grp, amount, qty)` joined on `dk` with
 /// `dim(dk, region)`: an inner join grouped by `region`, or a semi join
-/// grouped by `grp`. `measure_type` types `amount`, `qty` and the quotient.
-fn quotient_sum_over_join_plan(join_type: JoinType, measure_type: DataType) -> QueryPlan {
-    let sum_type = if measure_type.is_floating() { DataType::Float64 } else { DataType::Int64 };
+/// grouped by `grp`. `measure_type` types `amount` and `qty`, and
+/// `quotient_type` the quotient, which reads them.
+fn quotient_sum_over_join_plan(
+    join_type: JoinType,
+    measure_type: DataType,
+    quotient: Expr,
+    quotient_type: DataType,
+) -> QueryPlan {
+    let sum_type = match quotient_type {
+        DataType::Decimal128(precision, scale) => DataType::Decimal128((precision + 10).min(38), scale),
+        ref floating if floating.is_floating() => DataType::Float64,
+        _ => DataType::Int64,
+    };
     let fact_schema = Arc::new(Schema::new(vec![
         Field::new("dk", DataType::Int64, false),
         Field::new("grp", DataType::Int64, false),
@@ -1402,11 +1412,11 @@ fn quotient_sum_over_join_plan(join_type: JoinType, measure_type: DataType) -> Q
     let join_schema = Arc::new(Schema::new(vec![
         Field::new(group, DataType::Int64, false),
         Field::new("amount", measure_type.clone(), false),
-        Field::new("qty", measure_type.clone(), false),
+        Field::new("qty", measure_type, false),
     ]));
     let aggregate_input_schema = Arc::new(Schema::new(vec![
         Field::new(group, DataType::Int64, false),
-        Field::new("__algeon_native_aggregate_arg_0", measure_type, false),
+        Field::new("__algeon_native_aggregate_arg_0", quotient_type, false),
     ]));
     let aggregate_schema =
         Arc::new(Schema::new(vec![Field::new(group, DataType::Int64, false), Field::new("s", sum_type, true)]));
@@ -1439,11 +1449,7 @@ fn quotient_sum_over_join_plan(join_type: JoinType, measure_type: DataType) -> Q
         .add_projection(
             join,
             projection_outputs(
-                vec![
-                    Expr::column(group),
-                    Expr::binary(Expr::column("amount"), BinaryOp::Divide, Expr::column("qty"))
-                        .alias("__algeon_native_aggregate_arg_0"),
-                ],
+                vec![Expr::column(group), quotient.alias("__algeon_native_aggregate_arg_0")],
                 aggregate_input_schema,
             ),
         )
@@ -1461,11 +1467,15 @@ fn quotient_sum_over_join_plan(join_type: JoinType, measure_type: DataType) -> Q
     builder.finish_with_host_sink(aggregate).unwrap()
 }
 
+fn column_quotient() -> Expr {
+    Expr::binary(Expr::column("amount"), BinaryOp::Divide, Expr::column("qty"))
+}
+
 #[test]
 fn aggregate_join_pushdown_keeps_a_measure_that_can_fail_on_joined_rows() {
-    let optimize = |join_type: &JoinType, measure_type: DataType| {
+    let optimize = |join_type: &JoinType, measure_type: DataType, quotient: Expr, quotient_type: DataType| {
         optimize_query_plan(
-            quotient_sum_over_join_plan(join_type.clone(), measure_type),
+            quotient_sum_over_join_plan(join_type.clone(), measure_type, quotient, quotient_type),
             &NativeOptimizerOptions::default(),
             rapids_analysis_context(PlanningPolicy::default()),
             local_dimension_pruning_resolver(),
@@ -1477,7 +1487,7 @@ fn aggregate_join_pushdown_keeps_a_measure_that_can_fail_on_joined_rows() {
     for join_type in [JoinType::Inner, JoinType::LeftSemi] {
         // An integer `qty` of zero on a fact row that matches no `dim` key
         // divides by zero only in a pre-aggregate below the join.
-        let integer = optimize(&join_type, DataType::Int64);
+        let integer = optimize(&join_type, DataType::Int64, column_quotient(), DataType::Int64);
         assert_eq!(integer.applied_count, 0, "{join_type}: {integer:?}");
         assert_eq!(
             integer.candidates[0].rejected_reason,
@@ -1485,7 +1495,28 @@ fn aggregate_join_pushdown_keeps_a_measure_that_can_fail_on_joined_rows() {
             "{join_type}"
         );
 
-        let float = optimize(&join_type, DataType::Float64);
+        let float = optimize(&join_type, DataType::Float64, column_quotient(), DataType::Float64);
         assert_eq!(float.applied_count, 1, "{join_type}: {float:?}");
+
+        // A decimal `amount / qty` can fail on a zero `qty`. DataFusion types
+        // `amount / 2` over `Decimal128(10, 2)` as `Decimal128(14, 6)`, so no
+        // dividend overflows when scaled and the literal divisor is not zero.
+        let decimal = DataType::Decimal128(10, 2);
+        let decimal_quotient = |divisor: Expr, quotient_type: DataType| {
+            Expr::binary_with_output_type(Expr::column("amount"), BinaryOp::Divide, divisor, quotient_type)
+        };
+        let by_column = DataType::Decimal128(16, 6);
+        let column_divisor =
+            optimize(&join_type, decimal.clone(), decimal_quotient(Expr::column("qty"), by_column.clone()), by_column);
+        assert_eq!(
+            column_divisor.candidates[0].rejected_reason,
+            Some(AggregateJoinPushdownRejectedReason::MeasureCanFail),
+            "{join_type}: {column_divisor:?}"
+        );
+        let by_literal = DataType::Decimal128(14, 6);
+        // The `Int64` literal 2 as DataFusion coerces it and lowering emits it.
+        let two = Expr::literal(LiteralValue::Decimal128 { raw: 2, precision: 20, scale: 0 });
+        let literal_divisor = optimize(&join_type, decimal, decimal_quotient(two, by_literal.clone()), by_literal);
+        assert_eq!(literal_divisor.applied_count, 1, "{join_type}: {literal_divisor:?}");
     }
 }

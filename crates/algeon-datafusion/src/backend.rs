@@ -648,7 +648,6 @@ fn backend_query_execution_config(execution_config: &AlgeonNativeExecutionConfig
         source_chunk_planning_mode: execution_config.source_chunk_planning_mode(),
         statistical_aggregate_execution_mode: execution_config.statistical_aggregate_execution_mode(),
         planning_policy: execution_config.planning_policy(),
-        aggregate_strategy_execution_options: execution_config.aggregate_strategy_execution_options(),
         source_chunk_planning_options: execution_config.source_chunk_planning_options(),
         max_source_chunk_bytes: max_source_chunk_bytes.get(),
         max_row_groups_per_chunk: max_row_groups_per_chunk.get(),

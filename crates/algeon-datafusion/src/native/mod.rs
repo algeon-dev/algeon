@@ -586,12 +586,14 @@ fn render_ordering(ordering: &LexOrdering) -> String {
         .join(", ")
 }
 
+/// Diagnostics of the lowered local Parquet sources as native execution reads
+/// them, after source predicate placement.
 fn source_diagnostics_for_native_plan(plan: &NativeQueryPlan) -> Vec<NativeSourceDiagnostics> {
     plan.nodes()
         .iter()
         .filter_map(|node| match &node.kind {
             NativePlanNode::Source(source) => match source.as_ref() {
-                NativeSourceNode::LocalParquet(source) => Some(source.diagnostics.clone()),
+                NativeSourceNode::LocalParquet(source) => Some(source.placed_diagnostics()),
                 NativeSourceNode::GpuResident(_) => None,
                 NativeSourceNode::LiteralBatch(_) => None,
             },

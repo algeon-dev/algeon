@@ -249,10 +249,7 @@ pub(super) fn execute_segmented_filtered_global_aggregate_with_budget(
         Ok((output, output_rows, partial_rows)) => {
             record_segmented_filtered_global_aggregate_strategy(
                 metrics,
-                context,
                 node_id,
-                spec,
-                input_schema,
                 input_rows,
                 output_rows,
                 partial_rows,
@@ -266,11 +263,8 @@ pub(super) fn execute_segmented_filtered_global_aggregate_with_budget(
         Err(error) => {
             record_filtered_global_segmented_failure(
                 metrics,
-                context,
                 node_id,
                 AggregateExecutionStage::Single,
-                spec,
-                input_schema,
                 input_rows,
                 None,
                 decision,
@@ -336,10 +330,7 @@ pub(super) fn execute_segmented_filtered_global_partial_aggregate_with_budget(
         Ok((output, output_rows, partial_rows)) => {
             record_segmented_filtered_global_partial_strategy(
                 metrics,
-                context,
                 node_id,
-                spec,
-                input_schema,
                 input_rows,
                 output_rows,
                 partial_rows,
@@ -353,11 +344,8 @@ pub(super) fn execute_segmented_filtered_global_partial_aggregate_with_budget(
         Err(error) => {
             record_filtered_global_segmented_failure(
                 metrics,
-                context,
                 node_id,
                 AggregateExecutionStage::Partial,
-                spec,
-                input_schema,
                 input_rows,
                 input_evidence,
                 decision,
@@ -370,16 +358,9 @@ pub(super) fn execute_segmented_filtered_global_partial_aggregate_with_budget(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "strategy-decision facts are reported individually; grouping them would be a metrics DTO"
-)]
 pub(super) fn record_filtered_global_partial_single_pass(
     metrics: &ExecutionMetrics,
-    context: &ExecutionContext,
     node_id: Option<NodeId>,
-    spec: &AggregateSpec,
-    input_schema: &ArrowSchemaRef,
     output_rows: u64,
     input_evidence: Option<PartialAggregateInputEvidence>,
     decision: FilteredGlobalAggregateStrategyDecision,
@@ -394,9 +375,6 @@ pub(super) fn record_filtered_global_partial_single_pass(
         metrics,
         node_id.map(|id| id.to_string()),
         AggregateExecutionStage::Partial,
-        context.aggregate_strategy_execution_options(),
-        spec,
-        input_schema,
         input_rows,
         output_rows,
         decision.decision,
@@ -409,16 +387,9 @@ pub(super) fn record_filtered_global_partial_single_pass(
     );
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "strategy-decision facts are reported individually; grouping them would be a metrics DTO"
-)]
 pub(super) fn record_filtered_global_aggregate_single_pass(
     metrics: &ExecutionMetrics,
-    context: &ExecutionContext,
     node_id: Option<NodeId>,
-    spec: &AggregateSpec,
-    input_schema: &ArrowSchemaRef,
     input_rows: u64,
     output_rows: u64,
     decision: FilteredGlobalAggregateStrategyDecision,
@@ -427,9 +398,6 @@ pub(super) fn record_filtered_global_aggregate_single_pass(
         metrics,
         node_id.map(|id| id.to_string()),
         AggregateExecutionStage::Single,
-        context.aggregate_strategy_execution_options(),
-        spec,
-        input_schema,
         input_rows,
         output_rows,
         decision.decision,
@@ -451,11 +419,8 @@ pub(super) fn record_filtered_global_aggregate_single_pass(
 )]
 pub(super) fn record_filtered_global_segmented_failure(
     metrics: &ExecutionMetrics,
-    context: &ExecutionContext,
     node_id: Option<NodeId>,
     stage: AggregateExecutionStage,
-    spec: &AggregateSpec,
-    input_schema: &ArrowSchemaRef,
     input_rows: u64,
     input_evidence: Option<PartialAggregateInputEvidence>,
     mut decision: FilteredGlobalAggregateStrategyDecision,
@@ -470,9 +435,6 @@ pub(super) fn record_filtered_global_segmented_failure(
         metrics,
         node_id.map(|id| id.to_string()),
         stage,
-        context.aggregate_strategy_execution_options(),
-        spec,
-        input_schema,
         input_rows,
         0,
         decision.decision,
@@ -957,10 +919,7 @@ fn concat_partial_state_frames(
 )]
 fn record_segmented_filtered_global_aggregate_strategy(
     metrics: &ExecutionMetrics,
-    context: &ExecutionContext,
     node_id: Option<NodeId>,
-    spec: &AggregateSpec,
-    input_schema: &ArrowSchemaRef,
     input_rows: u64,
     output_rows: u64,
     partial_rows: u64,
@@ -974,9 +933,6 @@ fn record_segmented_filtered_global_aggregate_strategy(
         metrics,
         node_id.map(|id| id.to_string()),
         AggregateExecutionStage::Single,
-        context.aggregate_strategy_execution_options(),
-        spec,
-        input_schema,
         input_rows,
         output_rows,
         decision.decision,
@@ -995,10 +951,7 @@ fn record_segmented_filtered_global_aggregate_strategy(
 )]
 fn record_segmented_filtered_global_partial_strategy(
     metrics: &ExecutionMetrics,
-    context: &ExecutionContext,
     node_id: Option<NodeId>,
-    spec: &AggregateSpec,
-    input_schema: &ArrowSchemaRef,
     input_rows: u64,
     output_rows: u64,
     partial_rows: u64,
@@ -1012,9 +965,6 @@ fn record_segmented_filtered_global_partial_strategy(
         metrics,
         node_id.map(|id| id.to_string()),
         AggregateExecutionStage::Partial,
-        context.aggregate_strategy_execution_options(),
-        spec,
-        input_schema,
         input_rows,
         output_rows,
         decision.decision,

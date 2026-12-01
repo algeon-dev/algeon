@@ -10,26 +10,28 @@ use std::{
     time::Instant,
 };
 
-use algeon_datafusion::{planner::plan_with_native_diagnostics, session::AlgeonSessionStateBuilderExt};
+use algeon_datafusion::{backend::AlgeonGpuBackend, planner::plan_with_native_diagnostics};
 use arrow::{array::RecordBatch, error::ArrowError, util::display::array_value_to_string};
 use datafusion::{
     common::utils::memory::get_record_batch_memory_size,
-    execution::SessionStateBuilder,
     physical_plan::{ExecutionPlan, collect},
     prelude::{SessionConfig, SessionContext},
 };
-use query_runtime::runtime::KvikioProcessConfig;
+use query_runtime::runtime::{GpuDeviceMemoryLimit, KvikioProcessConfig};
 use workloads::clickbench::{
     CLICKBENCH_QUERIES, ClickbenchDatasetMetadata, ClickbenchLayout, ClickbenchQuery, WorkloadError, WorkloadResult,
     discover_clickbench_layout, prepare_clickbench_report_dataset, register_clickbench_table,
 };
 
-use crate::report_workload::{
-    RelationalExecutionSelection,
-    clickbench::{
-        ClickbenchNativeProfileSettings, clickbench_native_optimizer_config_with_profile_settings,
-        clickbench_native_profile_settings_from_env, clickbench_report_session_config,
-        clickbench_tuned_cpu_session_config,
+use crate::{
+    gpu_backend::{build_report_gpu_backend, close_report_gpu_backend},
+    report_workload::{
+        RelationalExecutionSelection,
+        clickbench::{
+            ClickbenchNativeProfileSettings, clickbench_native_optimizer_config_with_profile_settings,
+            clickbench_native_profile_settings_and_device_memory_limit_from_env, clickbench_native_session_context,
+            clickbench_report_session_config, clickbench_tuned_cpu_session_config,
+        },
     },
 };
 const TSV_COLUMNS: &[&str] = &[
@@ -171,6 +173,7 @@ struct BenchmarkConfig {
     cpu_profile: CpuProfile,
     native_execution: RelationalExecutionSelection,
     native_profile: ClickbenchNativeProfileSettings,
+    native_device_memory_limit: GpuDeviceMemoryLimit,
     progress: bool,
     dump_rows_dir: Option<PathBuf>,
 }
@@ -220,7 +223,8 @@ impl BenchmarkConfig {
                 )));
             },
         };
-        let native_profile = clickbench_native_profile_settings_from_env();
+        let (native_profile, native_device_memory_limit) =
+            clickbench_native_profile_settings_and_device_memory_limit_from_env();
         let query_ids = query_ids_from_env(QUERY_IDS_ENV)?;
         Ok(Self {
             query_ids,
@@ -231,6 +235,7 @@ impl BenchmarkConfig {
             cpu_profile,
             native_execution: RelationalExecutionSelection::strict_native(),
             native_profile,
+            native_device_memory_limit,
             progress: env_truthy(PROGRESS_ENV),
             dump_rows_dir: env_path(DUMP_ROWS_DIR_ENV),
         })
@@ -255,9 +260,43 @@ async fn run_benchmark(
             WorkloadError::InvalidDataset(format!("failed to create {DUMP_ROWS_DIR_ENV} {}: {error}", dir.display()))
         })?;
     }
+    let backend = if config.skip_native {
+        None
+    } else {
+        let optimizer_config = config
+            .native_execution
+            .configure_native_optimizer(clickbench_native_optimizer_config_with_profile_settings(
+                &config.native_profile,
+            ))
+            .expect("native ClickBench session installs the native rule");
+        Some(build_report_gpu_backend(optimizer_config, config.native_device_memory_limit)?)
+    };
+    let rows = measure_queries(config, layout, backend.as_ref()).await;
+    let kvikio = backend.as_ref().and_then(AlgeonGpuBackend::kvikio_process_config);
+    if let Some(backend) = backend {
+        match &rows {
+            Ok(_) => close_report_gpu_backend(backend)?,
+            Err(_) => {
+                let _ = close_report_gpu_backend(backend);
+            },
+        }
+    }
+    Ok(BenchmarkReport { config: config.clone(), metadata: metadata.clone(), kvikio, rows: rows? })
+}
+
+async fn measure_queries(
+    config: &BenchmarkConfig,
+    layout: &ClickbenchLayout,
+    backend: Option<&AlgeonGpuBackend>,
+) -> WorkloadResult<Vec<BenchmarkRow>> {
     let queries = config.selected_queries();
     let cpu_ctx = if config.skip_cpu { None } else { Some(build_cpu_ctx(config, layout).await?) };
-    let native_ctx = if config.skip_native { None } else { Some(build_native_ctx(config, layout).await?) };
+    let native_ctx = match backend {
+        Some(backend) => {
+            Some(clickbench_native_session_context(backend, clickbench_report_session_config(), layout).await?)
+        },
+        None => None,
+    };
     let total = queries.len();
     let mut stderr = io::stderr().lock();
     let mut rows = Vec::with_capacity(total);
@@ -273,27 +312,11 @@ async fn run_benchmark(
         };
         rows.push(BenchmarkRow::build(query.id, cpu, native));
     }
-    // The native session runs without an installed GPU backend, the only
-    // source of the effective KvikIO settings this report records.
-    Ok(BenchmarkReport { config: config.clone(), metadata: metadata.clone(), kvikio: None, rows })
+    Ok(rows)
 }
 
 async fn build_cpu_ctx(config: &BenchmarkConfig, layout: &ClickbenchLayout) -> WorkloadResult<SessionContext> {
     let ctx = SessionContext::new_with_config(config.cpu_profile.session_config());
-    register_clickbench_table(&ctx, layout).await?;
-    Ok(ctx)
-}
-
-async fn build_native_ctx(config: &BenchmarkConfig, layout: &ClickbenchLayout) -> WorkloadResult<SessionContext> {
-    let optimizer_config = config
-        .native_execution
-        .configure_native_optimizer(clickbench_native_optimizer_config_with_profile_settings(&config.native_profile))
-        .expect("native ClickBench session installs the native rule");
-    let state = SessionStateBuilder::new_with_default_features()
-        .with_config(clickbench_report_session_config())
-        .with_algeon_native(optimizer_config)
-        .build();
-    let ctx = SessionContext::new_with_state(state);
     register_clickbench_table(&ctx, layout).await?;
     Ok(ctx)
 }
@@ -769,6 +792,8 @@ impl BenchmarkRow {
 struct BenchmarkReport {
     config: BenchmarkConfig,
     metadata: ClickbenchDatasetMetadata,
+    /// KvikIO settings the native backend applied. `None`, written as
+    /// `unknown`, when the native engine is skipped or the build has no KvikIO.
     kvikio: Option<KvikioProcessConfig>,
     rows: Vec<BenchmarkRow>,
 }
@@ -1092,6 +1117,7 @@ mod tests {
                 min_retry_chunk_row_groups: SourceChunking::DEFAULT_MIN_RETRY_CHUNK_ROW_GROUPS.get(),
                 source_chunk_planning_mode: SourceChunkPlanningMode::ParquetThroughput,
             },
+            native_device_memory_limit: GpuDeviceMemoryLimit::default(),
             progress: false,
             dump_rows_dir: None,
         }
@@ -1112,6 +1138,101 @@ mod tests {
             row_group_bytes: Vec::new(),
             metadata_fingerprint: "metadata-fnv1a64:test".to_string(),
             content_fingerprint: None,
+        }
+    }
+
+    mod gpu_exclusive {
+        use std::{
+            fs::{self, File},
+            path::Path,
+            sync::Arc,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        use algeon_datafusion::native_report::{NativeDataFusionExecutionWorkloadInput, NativeDataFusionRuntime};
+        use arrow::{
+            array::{Int16Array, RecordBatch, UInt16Array},
+            datatypes::{DataType, Field, Schema},
+        };
+        use parquet::arrow::ArrowWriter;
+        use query_runtime::runtime::GpuDeviceMemoryLimit;
+        use workloads::clickbench::discover_clickbench_layout;
+
+        use super::{test_config, test_metadata};
+        use crate::{
+            clickbench_benchmark::{BenchmarkConfig, RunOutcome, run_benchmark},
+            report_workload::clickbench::{
+                clickbench_datafusion_execution_workload_items_filtered,
+                clickbench_native_optimizer_config_with_profile_settings, clickbench_native_profile_settings_with_env,
+                clickbench_report_session_config,
+            },
+        };
+
+        #[tokio::test]
+        async fn benchmark_and_execution_report_run_clickbench_on_an_installed_backend() {
+            let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let root = std::env::temp_dir().join(format!("algeon-clickbench-backend-{id}"));
+            fs::create_dir_all(&root).unwrap();
+            write_tiny_hits(&root.join("hits.parquet"));
+            let layout = discover_clickbench_layout(&root).unwrap();
+            let device_memory_limit = GpuDeviceMemoryLimit::Explicit { limit_bytes: 512 * 1024 * 1024 };
+            let config = BenchmarkConfig {
+                query_ids: vec!["q03".to_string()],
+                skip_cpu: true,
+                native_profile: clickbench_native_profile_settings_with_env(|_| None),
+                native_device_memory_limit: device_memory_limit,
+                ..test_config()
+            };
+
+            let benchmark = run_benchmark(&config, &test_metadata(), &layout).await.unwrap();
+            let optimizer_config = config
+                .native_execution
+                .configure_native_optimizer(clickbench_native_optimizer_config_with_profile_settings(
+                    &config.native_profile,
+                ))
+                .unwrap();
+            let report_items = clickbench_datafusion_execution_workload_items_filtered(
+                &root,
+                clickbench_report_session_config(),
+                optimizer_config,
+                device_memory_limit,
+                Some(&["q03"]),
+                None,
+            )
+            .await
+            .unwrap();
+            fs::remove_dir_all(&root).unwrap();
+
+            let native = benchmark.rows[0].native.as_ref().unwrap();
+            assert_eq!(native.outcome, RunOutcome::Succeeded, "{:?}", native.failure);
+            assert_eq!(native.native_rewritten, Some(true));
+            assert_eq!(native.output_rows, Some(1));
+            let NativeDataFusionExecutionWorkloadInput::Planned { runtime, .. } = &report_items[0].input else {
+                panic!("q03 failed to plan: {:?}", report_items[0].input);
+            };
+            assert!(matches!(runtime, NativeDataFusionRuntime::Succeeded { output_rows: 1, .. }), "{runtime:?}");
+        }
+
+        /// The `hits` columns q03 reads, plus the `EventDate` the registered
+        /// view casts.
+        fn write_tiny_hits(path: &Path) {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("AdvEngineID", DataType::Int16, false),
+                Field::new("ResolutionWidth", DataType::Int16, false),
+                Field::new("EventDate", DataType::UInt16, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int16Array::from(vec![0, 2, 3])),
+                    Arc::new(Int16Array::from(vec![1024, 1280, 1920])),
+                    Arc::new(UInt16Array::from(vec![15_887, 15_888, 15_889])),
+                ],
+            )
+            .unwrap();
+            let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
         }
     }
 }

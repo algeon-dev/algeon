@@ -9,7 +9,7 @@
 //! A guard inside the expression does not make it safe to move, because the
 //! guard can be true on the added rows.
 
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DataType, Schema};
 
 use super::{BinaryOp, ColumnQualifier, ColumnRef, Expr, LiteralValue};
 use crate::{
@@ -75,9 +75,9 @@ impl Expr {
             Self::Cast { expr, target_type } => expr
                 .data_type(column_type)
                 .is_none_or(|source_type| cast_can_fail_at_runtime(&source_type, target_type)),
-            Self::Binary { left, op: BinaryOp::Divide | BinaryOp::Modulo, right, output_type } => {
-                if matches!(output_type, Some(DataType::Decimal128(_, _))) {
-                    return true;
+            Self::Binary { left, op: op @ (BinaryOp::Divide | BinaryOp::Modulo), right, output_type } => {
+                if let Some(DataType::Decimal128(result_precision, _)) = output_type {
+                    return *op == BinaryOp::Modulo || decimal_division_can_fail(*result_precision, right);
                 }
                 match (left.data_type(column_type), right.data_type(column_type)) {
                     (Some(dividend), Some(divisor)) if dividend.is_floating() && divisor.is_floating() => false,
@@ -185,6 +185,22 @@ fn is_infallible_integral_divisor(divisor: &Expr) -> bool {
     value != 0 && value != -1
 }
 
+/// Whether a decimal `/` declared as `Decimal128(result_precision, _)` can
+/// fail on a row.
+///
+/// DataFusion scales the dividend by `10^k` in checked `i128` arithmetic, with
+/// `k >= 0` for a divisor of scale `0` or more, and declares the digits of the
+/// scaled dividend's type as the result precision, capped at 38. Below the cap,
+/// every dividend its type allows stays under `10^37` after scaling, the same
+/// premise under which Arrow skips the range check of a widening cast. A
+/// nonzero literal divisor then leaves nothing to fail.
+fn decimal_division_can_fail(result_precision: u8, divisor: &Expr) -> bool {
+    let Expr::Literal(LiteralValue::Decimal128 { raw, scale, .. }) = divisor else {
+        return true;
+    };
+    *raw == 0 || *scale < 0 || result_precision >= DECIMAL128_MAX_PRECISION
+}
+
 #[cfg(test)]
 mod tests {
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
@@ -196,6 +212,7 @@ mod tests {
             Field::new("i", DataType::Int32, true),
             Field::new("f", DataType::Float64, true),
             Field::new("t", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+            Field::new("d", DataType::Decimal128(10, 2), true),
         ]);
         expr.can_fail(&|column: &ColumnRef| input_column_type(&[&schema], column))
     }
@@ -226,5 +243,47 @@ mod tests {
         // An operand of unknown type counts as one that can fail.
         assert!(can_fail(&Expr::cast(Expr::column("missing"), DataType::Int64)));
         assert!(can_fail(&Expr::binary(Expr::column("missing"), BinaryOp::Add, Expr::column("i"))));
+    }
+
+    #[test]
+    fn decimal_division_can_fail_unless_a_nonzero_literal_divides_below_the_precision_cap() {
+        // DataFusion coerces an `Int64` literal divisor to `Decimal128(20, 0)`,
+        // and lowering emits it as a bare decimal literal of that type.
+        let decimal = |raw: i128, scale: i8| Expr::literal(LiteralValue::Decimal128 { raw, precision: 20, scale });
+        // DataFusion declares `d / 2` over `Decimal128(10, 2)` as
+        // `Decimal128(14, 6)`, so the dividend scaled by `10^4` keeps 14 digits.
+        let quotient = |divisor: Expr, result_precision: u8| {
+            Expr::binary_with_output_type(
+                Expr::column("d"),
+                BinaryOp::Divide,
+                divisor,
+                DataType::Decimal128(result_precision, 6),
+            )
+        };
+        assert!(!can_fail(&quotient(decimal(2, 0), 14)));
+        assert!(!can_fail(&quotient(decimal(-250, 2), 16)));
+        assert!(can_fail(&quotient(decimal(0, 0), 14)));
+        assert!(can_fail(&quotient(Expr::column("d"), 16)));
+        // A result precision at the cap may hide a scaled dividend wider than
+        // `i128`, and a negative divisor scale scales the divisor instead.
+        assert!(can_fail(&quotient(decimal(2, 0), 38)));
+        assert!(can_fail(&quotient(decimal(2, -1), 13)));
+        // A dividend that can fail still fails whatever the divisor.
+        let checked_dividend = Expr::binary_with_output_type(
+            Expr::cast(Expr::column("f"), DataType::Decimal128(10, 2)),
+            BinaryOp::Divide,
+            decimal(2, 0),
+            DataType::Decimal128(14, 6),
+        );
+        assert!(can_fail(&checked_dividend));
+        // The proof covers `/` only. Decimal `%` rescales both operands to a
+        // common scale, so its result precision bounds no scaled dividend.
+        let remainder = Expr::binary_with_output_type(
+            Expr::column("d"),
+            BinaryOp::Modulo,
+            decimal(2, 0),
+            DataType::Decimal128(10, 2),
+        );
+        assert!(can_fail(&remainder));
     }
 }

@@ -29,7 +29,7 @@ use query_engine::exec::admit_query_plan;
 #[cfg(test)]
 use query_planning::{admission::AdmittedPlan, plan::QueryPlan};
 pub use query_planning::{
-    capability::{AggregateStrategyExecutionOptions, KeyedHashJoinStrategyOptions},
+    capability::KeyedHashJoinStrategyOptions,
     chunk::SourceChunkPlanningOptions,
     correlation::{QueryId, TraceId},
     dynamic_filter::DynamicFilterExecutionOptions,

@@ -21,7 +21,7 @@ use grant_requests::explicit_sink_plan;
 use observation::observed_attempt;
 use query_planning::{
     admission::{AttemptCapabilityEvidence, ExecutionCapability},
-    capability::{AggregateStrategyExecutionOptions, KeyedHashJoinStrategyOptions},
+    capability::KeyedHashJoinStrategyOptions,
     chunk::SourceChunkPlanningOptions,
     dynamic_filter::DynamicFilterExecutionOptions,
     error::{AttemptFailureCode, QueryErrorKind, QueryErrorStatus},

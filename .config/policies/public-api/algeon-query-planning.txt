@@ -50,10 +50,8 @@ pub query_planning::capability::AggregateExecutionStage::Single
 impl query_planning::capability::AggregateExecutionStage
 pub const fn query_planning::capability::AggregateExecutionStage::as_str(self) -> &'static str
 pub enum query_planning::capability::AggregateExecutionStrategy
-pub query_planning::capability::AggregateExecutionStrategy::EncodedKeyPartial
 pub query_planning::capability::AggregateExecutionStrategy::LibcudfGroupby
 pub query_planning::capability::AggregateExecutionStrategy::PartitionedMerge
-pub query_planning::capability::AggregateExecutionStrategy::PreparedSortGroupby
 impl query_planning::capability::AggregateExecutionStrategy
 pub const fn query_planning::capability::AggregateExecutionStrategy::as_str(self) -> &'static str
 pub enum query_planning::capability::AggregateGrouping
@@ -299,31 +297,6 @@ pub query_planning::capability::AggregateStrategyCapabilityDecision::rejected_ca
 pub query_planning::capability::AggregateStrategyCapabilityDecision::selected_strategy: query_planning::capability::AggregateExecutionStrategy
 impl query_planning::capability::AggregateStrategyCapabilityDecision
 pub fn query_planning::capability::AggregateStrategyCapabilityDecision::rejected_candidate_summary(&self) -> alloc::string::String
-#[non_exhaustive] pub struct query_planning::capability::AggregateStrategyExecutionOptions
-impl query_planning::capability::AggregateStrategyExecutionOptions
-pub const query_planning::capability::AggregateStrategyExecutionOptions::DEFAULT_SOURCE_ADJACENT_PREPARED_SORT_GROUPBY_MAX_FAN_IN: u64
-pub const query_planning::capability::AggregateStrategyExecutionOptions::DEFAULT_SOURCE_ADJACENT_PREPARED_SORT_GROUPBY_MAX_ROW_GROUPS: u64
-pub const query_planning::capability::AggregateStrategyExecutionOptions::DEFAULT_SOURCE_ADJACENT_PREPARED_SORT_GROUPBY_MAX_SOURCE_READ_BYTES: u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::encoded_key_partial_low_cardinality_threshold_ppm(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::encoded_key_partial_min_input_rows(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_five_key_cardinality_probe_max_input_rows(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_grouped_key_cardinality_probe_max_key_columns(&self) -> usize
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_grouped_key_cardinality_probe_min_input_rows(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_single_key_cardinality_probe_min_input_rows(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_single_string_avg_cardinality_probe_min_input_rows(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_single_string_key_prepared_max_groups(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::exact_three_key_cardinality_probe_max_input_rows(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::prepared_sort_groupby_low_cardinality_threshold_ppm(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::source_adjacent_prepared_sort_groupby_max_fan_in(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::source_adjacent_prepared_sort_groupby_max_row_groups(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::source_adjacent_prepared_sort_groupby_max_source_read_bytes(&self) -> u64
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::validate(&self) -> query_planning::error::Result<()>
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::with_encoded_key_partial_low_cardinality_threshold_ppm(self, u64) -> Self
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::with_encoded_key_partial_min_input_rows(self, u64) -> Self
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::with_prepared_sort_groupby_low_cardinality_threshold_ppm(self, u64) -> Self
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::with_source_adjacent_prepared_sort_groupby_max_row_groups(self, u64) -> Self
-impl core::default::Default for query_planning::capability::AggregateStrategyExecutionOptions
-pub fn query_planning::capability::AggregateStrategyExecutionOptions::default() -> Self
 pub struct query_planning::capability::CapabilityAnalysis
 pub query_planning::capability::CapabilityAnalysis::edges: alloc::vec::Vec<query_planning::capability::EdgeContract>
 pub query_planning::capability::CapabilityAnalysis::invariants: alloc::vec::Vec<query_planning::capability::SubgraphInvariant>
@@ -1612,6 +1585,7 @@ pub query_planning::optimizer::NativeOptimizerOptions::projection_simplification
 pub query_planning::optimizer::NativeOptimizerOptions::semijoin_reduction: query_planning::optimizer::SemijoinReductionOptions
 pub query_planning::optimizer::NativeOptimizerOptions::shared_subplan_materialization: query_planning::optimizer::SharedSubplanMaterializationOptions
 pub query_planning::optimizer::NativeOptimizerOptions::single_distinct_aggregate_split: query_planning::optimizer::SingleDistinctAggregateSplitOptions
+pub query_planning::optimizer::NativeOptimizerOptions::source_predicate_placement: query_planning::optimizer::SourcePredicatePlacementOptions
 pub query_planning::optimizer::NativeOptimizerOptions::stream_fanout_replay: query_planning::optimizer::StreamFanoutReplayOptions
 impl query_planning::optimizer::NativeOptimizerOptions
 pub fn query_planning::optimizer::NativeOptimizerOptions::disabled() -> Self
@@ -1735,6 +1709,12 @@ impl query_planning::optimizer::SingleDistinctAggregateSplitOptions
 pub fn query_planning::optimizer::SingleDistinctAggregateSplitOptions::disabled() -> Self
 impl core::default::Default for query_planning::optimizer::SingleDistinctAggregateSplitOptions
 pub fn query_planning::optimizer::SingleDistinctAggregateSplitOptions::default() -> Self
+pub struct query_planning::optimizer::SourcePredicatePlacementOptions
+pub query_planning::optimizer::SourcePredicatePlacementOptions::enabled: bool
+impl query_planning::optimizer::SourcePredicatePlacementOptions
+pub fn query_planning::optimizer::SourcePredicatePlacementOptions::disabled() -> Self
+impl core::default::Default for query_planning::optimizer::SourcePredicatePlacementOptions
+pub fn query_planning::optimizer::SourcePredicatePlacementOptions::default() -> Self
 pub struct query_planning::optimizer::StreamFanoutReplayCandidateDiagnostics
 pub query_planning::optimizer::StreamFanoutReplayCandidateDiagnostics::applied: bool
 pub query_planning::optimizer::StreamFanoutReplayCandidateDiagnostics::consumer_count: usize
@@ -3531,11 +3511,13 @@ pub fn query_planning::source::LocalParquetSource::is_zero_column_count_source(&
 pub fn query_planning::source::LocalParquetSource::new(impl core::convert::Into<std::path::PathBuf>, arrow_schema::schema::SchemaRef, alloc::vec::Vec<alloc::string::String>) -> Self
 pub fn query_planning::source::LocalParquetSource::output_schema(&self) -> &arrow_schema::schema::SchemaRef
 pub fn query_planning::source::LocalParquetSource::partition_column_count(&self) -> usize
+pub fn query_planning::source::LocalParquetSource::placed_diagnostics(&self) -> query_planning::source::SourceDiagnostics
 pub fn query_planning::source::LocalParquetSource::projected_output_column_count(&self) -> usize
 pub fn query_planning::source::LocalParquetSource::pure_filter_column_count(&self) -> usize
 pub fn query_planning::source::LocalParquetSource::read_column_count(&self) -> usize
 pub fn query_planning::source::LocalParquetSource::reader_predicate_is_supported(&self, &query_planning::expr::Expr, query_planning::backend::AnalysisContext<'_>) -> bool
 pub fn query_planning::source::LocalParquetSource::reader_predicate_requires_source_contract(&self, &query_planning::expr::Expr) -> bool
+pub fn query_planning::source::LocalParquetSource::reader_predicate_runs_in_reader(&self) -> bool
 pub fn query_planning::source::LocalParquetSource::reader_predicate_supported_expression(&self, &query_planning::expr::Expr, query_planning::backend::AnalysisContext<'_>) -> core::option::Option<query_planning::expr::Expr>
 pub fn query_planning::source::LocalParquetSource::refresh_diagnostics(&mut self)
 pub fn query_planning::source::LocalParquetSource::selected_row_group_count(&self) -> usize

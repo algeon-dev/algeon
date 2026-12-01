@@ -228,17 +228,10 @@ pub(super) fn apply_filtered_grouped_materialization_facts(
 /// Records the decision row of a failed row-chunked run with zero output rows. The chunk
 /// counters and observed peaks of the failed run are not carried over, so the row holds the
 /// planned sizes and zero actuals.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "strategy-decision facts are reported individually; grouping them would be a metrics DTO"
-)]
 pub(super) fn record_filtered_grouped_segmented_failure(
     metrics: &ExecutionMetrics,
-    context: &ExecutionContext,
     node_id: Option<NodeId>,
     stage: AggregateExecutionStage,
-    spec: &AggregateSpec,
-    input_schema: &ArrowSchemaRef,
     input_rows: u64,
     input_evidence: Option<PartialAggregateInputEvidence>,
     decision: FilteredGroupedAggregateStrategyDecision,
@@ -246,11 +239,8 @@ pub(super) fn record_filtered_grouped_segmented_failure(
     let stats = FilteredGroupedSegmentRuntimeStats::default();
     record_segmented_filtered_grouped_strategy(
         metrics,
-        context,
         node_id,
         stage,
-        spec,
-        input_schema,
         input_rows,
         0,
         0,
@@ -261,17 +251,10 @@ pub(super) fn record_filtered_grouped_segmented_failure(
     );
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "strategy-decision facts are reported individually; grouping them would be a metrics DTO"
-)]
 pub(super) fn record_filtered_grouped_single_pass(
     metrics: &ExecutionMetrics,
-    context: &ExecutionContext,
     node_id: Option<NodeId>,
     stage: AggregateExecutionStage,
-    spec: &AggregateSpec,
-    input_schema: &ArrowSchemaRef,
     input_rows: u64,
     output_rows: u64,
     input_evidence: Option<PartialAggregateInputEvidence>,
@@ -281,9 +264,6 @@ pub(super) fn record_filtered_grouped_single_pass(
         metrics,
         node_id.map(|id| id.to_string()),
         stage,
-        context.aggregate_strategy_execution_options(),
-        spec,
-        input_schema,
         input_rows,
         output_rows,
         decision.decision,
@@ -353,11 +333,8 @@ pub(super) fn execute_segmented_filtered_grouped_aggregate_with_budget(
     );
     record_segmented_filtered_grouped_strategy(
         metrics,
-        context,
         node_id,
         AggregateExecutionStage::Single,
-        spec,
-        input_schema,
         input_rows,
         output.num_rows() as u64,
         partial_rows,
@@ -377,7 +354,6 @@ pub(super) fn execute_segmented_filtered_grouped_aggregate_with_budget(
     reason = "aggregate occurrence inputs (spec, schemas, token, evidence) are distinct domain values"
 )]
 pub(super) fn execute_segmented_filtered_grouped_partial_aggregate_with_budget(
-    context: &ExecutionContext,
     node_id: Option<NodeId>,
     spec: &AggregateSpec,
     input_schema: &ArrowSchemaRef,
@@ -410,11 +386,8 @@ pub(super) fn execute_segmented_filtered_grouped_partial_aggregate_with_budget(
     );
     record_segmented_filtered_grouped_strategy(
         metrics,
-        context,
         node_id,
         AggregateExecutionStage::Partial,
-        spec,
-        input_schema,
         input_rows,
         output_rows,
         output_rows,
@@ -793,11 +766,8 @@ fn concat_partial_state_frames(
 )]
 fn record_segmented_filtered_grouped_strategy(
     metrics: &ExecutionMetrics,
-    context: &ExecutionContext,
     node_id: Option<NodeId>,
     stage: AggregateExecutionStage,
-    spec: &AggregateSpec,
-    input_schema: &ArrowSchemaRef,
     input_rows: u64,
     output_rows: u64,
     partial_rows: u64,
@@ -811,9 +781,6 @@ fn record_segmented_filtered_grouped_strategy(
         metrics,
         node_id.map(|id| id.to_string()),
         stage,
-        context.aggregate_strategy_execution_options(),
-        spec,
-        input_schema,
         input_rows,
         output_rows,
         decision.decision,

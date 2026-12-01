@@ -1872,7 +1872,6 @@ fn source_adjacent_partitioned_aggregate_input_evidence(
         .flatten()
         .collect::<Vec<_>>();
     PartialAggregateInputEvidence {
-        source_chunk_fingerprint: partial_aggregate_source_chunk_fingerprint(&chunks),
         source_adjacent_partial: !chunks.is_empty(),
         source_chunk_row_group_count: origins.iter().map(PartitionedInputOrigin::source_row_group_count).sum(),
         source_chunk_reads_all_row_groups: !chunks.is_empty() && chunks.iter().all(|chunk| chunk.reads_all_row_groups),

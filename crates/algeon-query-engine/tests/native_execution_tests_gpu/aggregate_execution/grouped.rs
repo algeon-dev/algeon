@@ -1,78 +1,19 @@
 use std::{collections::BTreeMap, fs::File, path::Path, sync::Arc};
 
-use cudf::Exec;
 use query_planning::expr::CaseWhen;
 
 use super::*;
-
-fn encoded_key_partial_contract_decodes_grouped_string_keys_before_merge() {
-    let context = backend_context();
-    let runtime = Arc::new(context.runtime().unwrap());
-    let input = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![
-            Field::new("key", DataType::Utf8, true),
-            Field::new("value", DataType::Int64, true),
-        ])),
-        vec![
-            Arc::new(StringArray::from(vec![
-                Some("segment-alpha-long"),
-                None,
-                Some("segment-alpha-long"),
-                Some("segment-beta-long"),
-                Some("segment-beta-long"),
-                Some("segment-beta-long"),
-                None,
-            ])),
-            Arc::new(Int64Array::from(vec![Some(10), Some(20), Some(30), Some(40), None, Some(50), Some(5)])),
-        ],
-    )
-    .unwrap();
-    let frame = DataFrame::from_record_batch(&runtime, &input).unwrap();
-    let groupby_options = cudf::GroupByOptions::builder().include_null_keys(true).build();
-    let aggregate_specs = [
-        cudf::AggSpec::new("value", cudf::GroupByAgg::Sum).with_alias("sum_value"),
-        cudf::AggSpec::new("value", cudf::GroupByAgg::Count { include_nulls: false }).with_alias("count_value"),
-    ];
-
-    let direct =
-        frame.groupby(["key"]).options(groupby_options.clone()).on(Exec::RETAINED).agg(&aggregate_specs).unwrap();
-
-    let codebook = frame.on(Exec::RETAINED).codebook("key").unwrap();
-    let encoded = frame.on(Exec::RETAINED).with_encoded_column("__encoded_key", "key", &codebook).unwrap();
-    let encoded_grouped =
-        encoded.groupby(["__encoded_key"]).options(groupby_options).on(Exec::RETAINED).agg(&aggregate_specs).unwrap();
-    let encoded_grouped_batch = encoded_grouped.to_record_batch().unwrap();
-    assert!(
-        (0..encoded_grouped_batch.num_rows()).any(|row| encoded_grouped_batch.column(0).is_null(row)),
-        "encoded groupby must retain a null-code group when include_null_keys=true"
-    );
-
-    let decoded = encoded_grouped
-        .on(Exec::RETAINED)
-        .with_decoded_column("key", "__encoded_key", &codebook)
-        .unwrap()
-        .select(["key", "sum_value", "count_value"])
-        .unwrap();
-
-    assert_eq!(direct.column_names(), vec!["key", "sum_value", "count_value"]);
-    assert_eq!(decoded.column_names(), vec!["key", "sum_value", "count_value"]);
-    assert_eq!(grouped_string_rows(&decoded), grouped_string_rows(&direct));
-}
 
 #[test]
 fn grouped_cases_policy_1_1() {
     run_named_cases(&[
         (
-            "aggregate_execution::grouped::encoded_key_partial_contract_decodes_grouped_string_keys_before_merge",
-            encoded_key_partial_contract_decodes_grouped_string_keys_before_merge,
+            "aggregate_execution::grouped::bounded_single_grouped_aggregate_uses_libcudf_groupby",
+            bounded_single_grouped_aggregate_uses_libcudf_groupby,
         ),
         (
-            "aggregate_execution::grouped::bounded_single_grouped_aggregate_uses_libcudf_without_exact_cardinality_probe",
-            bounded_single_grouped_aggregate_uses_libcudf_without_exact_cardinality_probe,
-        ),
-        (
-            "aggregate_execution::grouped::bounded_medium_single_string_avg_uses_libcudf_without_exact_cardinality_probe",
-            bounded_medium_single_string_avg_uses_libcudf_without_exact_cardinality_probe,
+            "aggregate_execution::grouped::bounded_medium_single_string_avg_uses_libcudf_groupby",
+            bounded_medium_single_string_avg_uses_libcudf_groupby,
         ),
         (
             "aggregate_execution::grouped::bounded_native_query_executes_chunked_grouped_sum_and_final_merge",
@@ -85,7 +26,7 @@ fn grouped_cases_policy_1_1() {
     ]);
 }
 
-fn bounded_single_grouped_aggregate_uses_libcudf_without_exact_cardinality_probe() {
+fn bounded_single_grouped_aggregate_uses_libcudf_groupby() {
     let context = backend_context();
     let row_count = 600_000usize;
     let groups = ["13", "31", "23", "29", "30", "18", "17"];
@@ -140,19 +81,6 @@ fn bounded_single_grouped_aggregate_uses_libcudf_without_exact_cardinality_probe
         .expect("single aggregate should record a strategy decision");
     assert_eq!(single_strategy.node_id, aggregate.to_string());
     assert_eq!(single_strategy.facts.get("selected_strategy").map(String::as_str), Some("libcudf_groupby"));
-    assert_eq!(
-        single_strategy.facts.get("exact_cardinality_probe_status").map(String::as_str),
-        Some("disabled_non_reusable_probe")
-    );
-    assert_ne!(
-        single_strategy.facts.get("prepared_sort_groupby_cost_model_status").map(String::as_str),
-        Some("selected_exact_cardinality_low_cardinality")
-    );
-
-    let probe_events = budgeted_events(metrics, "query_engine.aggregate.exact_single_key_cardinality_probe.nunique");
-    assert!(probe_events.is_empty(), "hot path must not launch throwaway exact-cardinality probes");
-    let prepare_events = budgeted_events(metrics, "query_engine.aggregate.prepare_single.prepared_sort_groupby");
-    assert!(prepare_events.is_empty(), "unseen single aggregates must not select prepared sort-groupby");
 
     let QueryOutput::HostArrow(batch) = result.output() else {
         panic!("host sink should materialize one RecordBatch");
@@ -174,7 +102,7 @@ fn bounded_single_grouped_aggregate_uses_libcudf_without_exact_cardinality_probe
     admitted.finish();
 }
 
-fn bounded_medium_single_string_avg_uses_libcudf_without_exact_cardinality_probe() {
+fn bounded_medium_single_string_avg_uses_libcudf_groupby() {
     let context = backend_context();
     let row_count = 204_000usize;
     let groups =
@@ -226,15 +154,7 @@ fn bounded_medium_single_string_avg_uses_libcudf_without_exact_cardinality_probe
         .expect("single aggregate should record a strategy decision");
     assert_eq!(single_strategy.node_id, aggregate.to_string());
     assert_eq!(single_strategy.facts.get("selected_strategy").map(String::as_str), Some("libcudf_groupby"));
-    assert_eq!(
-        single_strategy.facts.get("exact_cardinality_probe_status").map(String::as_str),
-        Some("disabled_non_reusable_probe")
-    );
 
-    let probe_events = budgeted_events(metrics, "query_engine.aggregate.exact_single_key_cardinality_probe.nunique");
-    assert!(probe_events.is_empty(), "hot path must not launch throwaway exact-cardinality probes");
-    let prepare_events = budgeted_events(metrics, "query_engine.aggregate.prepare_single.prepared_sort_groupby");
-    assert!(prepare_events.is_empty(), "unseen single aggregates must not select prepared sort-groupby");
     let avg_events = budgeted_events(metrics, "query_engine.aggregate.finalize_avg");
     assert!(!avg_events.is_empty(), "AVG should record AVG finalization");
 
@@ -367,9 +287,7 @@ fn bounded_native_query_executes_chunked_grouped_sum_and_final_merge() {
         assert_eq!(partial_strategy.facts.get("decode_elapsed_ns").map(String::as_str), Some("0"));
         assert_eq!(
             partial_strategy.facts.get("rejected_candidate_strategies").map(String::as_str),
-            Some(
-                "encoded_key_partial:encoded_key_partial_requires_string_group_key;prepared_sort_groupby:prepared_sort_groupby_cost_model_small_input;partitioned_merge:partitioned_merge_requires_final_merge_stage"
-            )
+            Some("partitioned_merge:partitioned_merge_requires_final_merge_stage")
         );
         assert!(
             partial_strategy
@@ -906,26 +824,11 @@ fn bounded_native_query_uses_group_key_source_adjacent_partitions_for_string_key
             && decision.facts.get("source_chunk_row_group_count").map(String::as_str) == Some("3")
             && decision.facts.get("source_chunk_known_row_count").map(String::as_str) == Some("120")
     }));
-    // Source-adjacent envelope alone must not force prepared sort on the first partial.
-    assert_ne!(
-        first_partial.facts.get("prepared_sort_groupby_cost_model_status").map(String::as_str),
-        Some("selected_source_adjacent_execution")
+    assert!(
+        partial_strategy_rows
+            .iter()
+            .all(|decision| decision.facts.get("selected_strategy").map(String::as_str) == Some("libcudf_groupby"))
     );
-    assert_ne!(
-        first_partial
-            .facts
-            .get("selected_strategy")
-            .map(String::as_str)
-            .zip(first_partial.facts.get("prepared_sort_groupby_selection_reason").map(String::as_str),),
-        Some(("prepared_sort_groupby", "source_adjacent_partial_prepared_execution"))
-    );
-    // Allow subsequent identical partitions to reuse completed prior evidence for prepared/encoded.
-    assert!(partial_strategy_rows.iter().all(|decision| {
-        matches!(
-            decision.facts.get("selected_strategy").map(String::as_str),
-            Some("libcudf_groupby") | Some("encoded_key_partial") | Some("prepared_sort_groupby")
-        )
-    }));
 
     let final_strategy = metrics
         .aggregate_strategy_decisions
@@ -1215,8 +1118,8 @@ fn bounded_native_query_aggregates_each_source_adjacent_partition_once_across_wi
 }
 
 #[test]
-fn bounded_native_query_reuses_source_adjacent_preflight_handle_for_low_cardinality_avg_sum_count() {
-    let dir = unique_temp_dir("query-engine-bounded-source-adjacent-preflight-handle");
+fn bounded_native_query_keeps_unseen_low_cardinality_source_adjacent_partial_on_libcudf() {
+    let dir = unique_temp_dir("query-engine-bounded-source-adjacent-low-cardinality");
     let path = dir.join("input.parquet");
     let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
         device_budget_bytes: 8 * 1024 * 1024 * 1024,
@@ -1225,7 +1128,7 @@ fn bounded_native_query_reuses_source_adjacent_preflight_handle_for_low_cardinal
         max_retry_attempts: 3,
         min_retry_chunk_row_groups: 1,
     });
-    let input_schema = write_runtime_preflight_q01_like_parquet(&path);
+    let input_schema = write_low_cardinality_q01_like_parquet(&path);
 
     let projected_schema = Arc::new(Schema::new(vec![
         Field::new("l_returnflag", DataType::Utf8, true),
@@ -1284,44 +1187,9 @@ fn bounded_native_query_reuses_source_adjacent_preflight_handle_for_low_cardinal
     assert_eq!(partial.facts.get("source_chunk_known_row_count").map(String::as_str), Some("240000"));
     assert_eq!(
         partial.facts.get("selected_strategy").map(String::as_str),
-        Some("prepared_sort_groupby"),
+        Some("libcudf_groupby"),
         "unexpected source-adjacent strategy facts: {:?}",
         partial.facts
-    );
-    assert_eq!(
-        partial.facts.get("prepared_sort_groupby_cost_model_status").map(String::as_str),
-        Some("selected_runtime_prepared_groupby")
-    );
-    assert_eq!(
-        partial.facts.get("prepared_sort_groupby_selection_reason").map(String::as_str),
-        Some("runtime_preflight_exact_grouped_key_facts")
-    );
-    // A partial selected by its own preflight reuses that prepared handle;
-    // only a partial selected from earlier evidence prepares separately.
-    let selected_by_preflight = partials
-        .iter()
-        .filter(|decision| {
-            decision.facts.get("prepared_sort_groupby_selection_reason").map(String::as_str)
-                == Some("runtime_preflight_exact_grouped_key_facts")
-        })
-        .count();
-    let prepared_from_evidence = partials
-        .iter()
-        .filter(|decision| {
-            decision.facts.get("selected_strategy").map(String::as_str) == Some("prepared_sort_groupby")
-                && decision.facts.get("prepared_sort_groupby_selection_reason").map(String::as_str)
-                    != Some("runtime_preflight_exact_grouped_key_facts")
-        })
-        .count();
-    assert_eq!(
-        budgeted_events(metrics, "query_engine.aggregate.prepare_partial.prepared_sort_groupby_runtime_preflight")
-            .len(),
-        selected_by_preflight
-    );
-    assert_eq!(
-        budgeted_events(metrics, "query_engine.aggregate.prepare_partial.prepared_sort_groupby").len(),
-        prepared_from_evidence,
-        "the preflight prepared handle must be reused by aggregate execution"
     );
     assert_eq!(metrics.source_chunks_retried, 0);
 
@@ -1346,14 +1214,14 @@ fn bounded_native_query_reuses_source_adjacent_preflight_handle_for_low_cardinal
         })
         .collect::<Vec<_>>();
     actual.sort_by(|left, right| (left.0.as_str(), left.1.as_str()).cmp(&(right.0.as_str(), right.1.as_str())));
-    let rows_per_group = RUNTIME_PREFLIGHT_ROWS / RUNTIME_PREFLIGHT_GROUPS;
-    let expected = (0..RUNTIME_PREFLIGHT_GROUPS)
+    let rows_per_group = LOW_CARDINALITY_ROWS / LOW_CARDINALITY_GROUPS;
+    let expected = (0..LOW_CARDINALITY_GROUPS)
         .map(|group| {
-            let flag = if group < RUNTIME_PREFLIGHT_GROUPS / 2 { "A" } else { "R" };
+            let flag = if group < LOW_CARDINALITY_GROUPS / 2 { "A" } else { "R" };
             let value = i64::try_from(group + 1).unwrap();
             (
                 flag.to_string(),
-                format!("S{:03}", group % (RUNTIME_PREFLIGHT_GROUPS / 2)),
+                format!("S{:03}", group % (LOW_CARDINALITY_GROUPS / 2)),
                 value * i64::try_from(rows_per_group).unwrap(),
                 value as f64,
                 i64::try_from(rows_per_group).unwrap(),
@@ -1593,7 +1461,7 @@ fn bounded_native_query_orders_partitioned_final_merge_by_a_computed_projection_
 }
 
 fn bounded_native_query_keeps_small_nullable_string_partials_on_libcudf_before_final_merge() {
-    let dir = unique_temp_dir("query-engine-bounded-encoded-string-aggregate");
+    let dir = unique_temp_dir("query-engine-bounded-nullable-string-aggregate");
     let path = dir.join("input.parquet");
     let context = backend_context();
     let input_schema = write_nullable_string_grouped_aggregate_parquet(&path);
@@ -1645,18 +1513,6 @@ fn bounded_native_query_keeps_small_nullable_string_partials_on_libcudf_before_f
         assert_eq!(decision.facts.get("source_adjacent_partial").map(String::as_str), Some("false"));
         assert_eq!(decision.facts.get("source_chunk_row_group_count").map(String::as_str), Some("1"));
         assert_eq!(decision.facts.get("source_chunk_known_row_count").map(String::as_str), Some("40"));
-        assert_eq!(
-            decision.facts.get("encoded_key_partial_rejected_reason").map(String::as_str),
-            Some("encoded_key_partial_cost_model_small_input")
-        );
-        assert_eq!(
-            decision.facts.get("encoded_key_partial_selection_reason").map(String::as_str),
-            Some("input_rows_below_encoded_key_partial_minimum")
-        );
-        assert_eq!(
-            decision.facts.get("encoded_key_partial_cost_model_status").map(String::as_str),
-            Some("rejected_by_cost_model")
-        );
         assert_eq!(decision.facts.get("encode_elapsed_ns").map(String::as_str), Some("0"));
         assert!(
             decision
@@ -1716,26 +1572,23 @@ fn write_many_row_group_q01_like_parquet(path: &Path, row_group_count: usize) ->
     schema
 }
 
-/// Groups of [`write_runtime_preflight_q01_like_parquet`]: 1,250 groups per
-/// million rows, above the source-adjacent local-reduction threshold and below
-/// the prepared sort-groupby threshold.
-const RUNTIME_PREFLIGHT_GROUPS: usize = 300;
-const RUNTIME_PREFLIGHT_ROWS: usize = 240_000;
+/// Groups of [`write_low_cardinality_q01_like_parquet`]: 1,250 groups per
+/// million rows, above the source-adjacent local-reduction threshold.
+const LOW_CARDINALITY_GROUPS: usize = 300;
+const LOW_CARDINALITY_ROWS: usize = 240_000;
 
-/// Row `r` belongs to group `g = r % RUNTIME_PREFLIGHT_GROUPS`, keyed by flag
+/// Row `r` belongs to group `g = r % LOW_CARDINALITY_GROUPS`, keyed by flag
 /// `A` or `R` and status `S{g % 150}`, with value `g + 1`.
-fn write_runtime_preflight_q01_like_parquet(path: &Path) -> Arc<Schema> {
+fn write_low_cardinality_q01_like_parquet(path: &Path) -> Arc<Schema> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("flag", DataType::Utf8, false),
         Field::new("status", DataType::Utf8, false),
         Field::new("value", DataType::Int64, false),
     ]));
-    let group = |row: usize| row % RUNTIME_PREFLIGHT_GROUPS;
-    let flags =
-        (0..RUNTIME_PREFLIGHT_ROWS).map(|row| if group(row) < RUNTIME_PREFLIGHT_GROUPS / 2 { "A" } else { "R" });
-    let statuses =
-        (0..RUNTIME_PREFLIGHT_ROWS).map(|row| format!("S{:03}", group(row) % (RUNTIME_PREFLIGHT_GROUPS / 2)));
-    let values = (0..RUNTIME_PREFLIGHT_ROWS).map(|row| i64::try_from(group(row) + 1).unwrap());
+    let group = |row: usize| row % LOW_CARDINALITY_GROUPS;
+    let flags = (0..LOW_CARDINALITY_ROWS).map(|row| if group(row) < LOW_CARDINALITY_GROUPS / 2 { "A" } else { "R" });
+    let statuses = (0..LOW_CARDINALITY_ROWS).map(|row| format!("S{:03}", group(row) % (LOW_CARDINALITY_GROUPS / 2)));
+    let values = (0..LOW_CARDINALITY_ROWS).map(|row| i64::try_from(group(row) + 1).unwrap());
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
@@ -1762,24 +1615,6 @@ fn write_high_cardinality_url_count_parquet(path: &Path) -> Arc<Schema> {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     schema
-}
-
-fn grouped_string_rows(frame: &DataFrame) -> Vec<(Option<String>, Option<i64>, i32)> {
-    let batch = frame.to_record_batch().unwrap();
-    let keys = string_array(&batch, 0);
-    let sums = int64_array(&batch, 1);
-    let counts = int32_array(&batch, 2);
-    let mut rows = (0..batch.num_rows())
-        .map(|row| {
-            (
-                (!keys.is_null(row)).then(|| keys.value(row).to_string()),
-                (!sums.is_null(row)).then(|| sums.value(row)),
-                counts.value(row),
-            )
-        })
-        .collect::<Vec<_>>();
-    rows.sort();
-    rows
 }
 
 fn grouped_string_rows_from_batch(batch: &RecordBatch) -> Vec<(Option<String>, Option<i64>, i64)> {

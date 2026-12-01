@@ -35,7 +35,7 @@ fn pushed_down_parquet_predicate_with_filter_is_reader_pushdown() {
     assert!(matches!(result.report.outcomes()[0], CandidateOutcome::Selected { .. }));
     assert_eq!(result.source_diagnostics.len(), 1);
     assert!(result.source_diagnostics[0].direct_device_read);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "reader_pushdown");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert!(result.source_diagnostics[0].rejected_features.is_empty());
     let source = native_local_parquet_source(result.selected_plan());
     assert!(source.reader_predicate.is_some());
@@ -61,7 +61,7 @@ fn reader_pushdown_covered_filter_keeps_frontend_projection_order_after_reordere
     assert_eq!(result.selected_count(), 1, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.not_selected_count(), 0, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.source_diagnostics.len(), 1);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "reader_pushdown");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     let source = native_local_parquet_source(result.selected_plan());
     assert_eq!(source.read_columns, vec!["dst".to_string(), "src".to_string(), "weight".to_string()]);
     assert_eq!(source.projected_output_columns, vec!["src".to_string(), "dst".to_string(), "weight".to_string()]);
@@ -84,7 +84,7 @@ fn reader_pushdown_covered_filter_keeps_frontend_projection_order_after_reordere
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn pushed_down_parquet_predicate_subset_of_filter_is_reader_pushdown_with_native_verification() {
+fn pushed_down_parquet_predicate_subset_of_filter_lowers_the_whole_filter_as_reader_predicate() {
     let dir = unique_temp_dir("algeon-datafusion-native-lowering-pushed-predicate-subset");
     let path = dir.join("input.parquet");
     write_numeric_parquet_file(&path);
@@ -106,11 +106,14 @@ fn pushed_down_parquet_predicate_subset_of_filter_is_reader_pushdown_with_native
     assert!(matches!(result.report.outcomes()[0], CandidateOutcome::Selected { .. }));
     assert_eq!(result.source_diagnostics.len(), 1);
     assert!(result.source_diagnostics[0].direct_device_read);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "reader_pushdown");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert!(result.source_diagnostics[0].rejected_features.is_empty());
+    // The filter selects the rows; the scan predicate it implies prunes row
+    // groups. The reader predicate carries both of the filter's conjuncts.
     let source = native_local_parquet_source(result.selected_plan());
-    assert!(source.reader_predicate.is_some());
-    assert_eq!(native_filter_exprs(result.selected_plan()).len(), 1);
+    let reader_predicate = source.reader_predicate.as_ref().expect("the filter's predicate").to_string();
+    assert!(reader_predicate.contains("payload") && reader_predicate.contains("key"), "{reader_predicate}");
+    assert!(native_filter_exprs(result.selected_plan()).is_empty());
 
     fs::remove_dir_all(dir).unwrap();
 }
@@ -136,7 +139,7 @@ fn pushed_down_parquet_predicate_uses_filter_input_schema_for_validation() {
     assert_eq!(result.not_selected_count(), 0, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.source_diagnostics.len(), 1);
     assert!(result.source_diagnostics[0].direct_device_read);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "reader_pushdown");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert!(result.source_diagnostics[0].rejected_features.is_empty());
     let source = native_local_parquet_source(result.selected_plan());
     assert!(source.reader_predicate.is_some());
@@ -157,7 +160,7 @@ fn pushed_down_substring_prefix_predicate_is_rewritten_to_reader_pushdown_ranges
     assert_eq!(result.selected_count(), 1, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.not_selected_count(), 0, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.source_diagnostics.len(), 1);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "reader_pushdown");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert!(result.source_diagnostics[0].rejected_features.is_empty());
     let source = native_local_parquet_source(result.selected_plan());
     let reader_predicate = source.reader_predicate.as_ref().expect("prefix predicate should be pushed to the reader");
@@ -186,7 +189,7 @@ fn pushed_down_parquet_predicate_without_filter_is_reader_pushdown() {
     assert!(matches!(result.report.outcomes()[0], CandidateOutcome::Selected { .. }));
     assert_eq!(result.source_diagnostics.len(), 1);
     assert!(result.source_diagnostics[0].direct_device_read);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "reader_pushdown");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert!(result.source_diagnostics[0].rejected_features.is_empty());
     let source = native_local_parquet_source(result.selected_plan());
     assert!(source.reader_predicate.is_some());
@@ -207,7 +210,7 @@ fn pushed_down_parquet_predicate_with_source_limit_lowers_limit_after_reader_pre
     assert_eq!(result.selected_count(), 1, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.not_selected_count(), 0, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.source_diagnostics.len(), 1);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "reader_pushdown");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert!(result.source_diagnostics[0].rejected_features.is_empty());
     let source = native_local_parquet_source(result.selected_plan());
     assert_eq!(source.scan_limit, None, "pushed predicates must be applied before the scan limit");
@@ -245,7 +248,7 @@ fn pushed_down_post_scan_predicate_with_source_limit_lowers_filter_then_limit() 
     assert_eq!(result.selected_count(), 1, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.not_selected_count(), 0, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.source_diagnostics.len(), 1);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "native_post_scan_only");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert!(result.source_diagnostics[0].rejected_features.is_empty());
     let source = native_local_parquet_source(result.selected_plan());
     assert_eq!(source.scan_limit, None, "pushed predicates must be applied before the scan limit");
@@ -448,7 +451,7 @@ fn pushed_down_scan_only_decimal_predicate_uses_reader_pushdown() {
     assert_eq!(result.not_selected_count(), 0, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.source_diagnostics.len(), 1);
     assert!(result.source_diagnostics[0].direct_device_read);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "reader_pushdown");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert!(result.source_diagnostics[0].rejected_features.is_empty());
     let source = native_local_parquet_source(result.selected_plan());
     assert!(source.reader_predicate.is_some());
@@ -486,8 +489,8 @@ fn source_contracts_tc_pred_cases_1() {
             pushed_down_decimal_in_list_predicate_uses_reader_pushdown,
         ),
         (
-            "pushed_down_parquet_predicate_subset_of_filter_is_reader_pushdown_with_native_verification",
-            pushed_down_parquet_predicate_subset_of_filter_is_reader_pushdown_with_native_verification,
+            "pushed_down_parquet_predicate_subset_of_filter_lowers_the_whole_filter_as_reader_predicate",
+            pushed_down_parquet_predicate_subset_of_filter_lowers_the_whole_filter_as_reader_predicate,
         ),
         (
             "pushed_down_parquet_predicate_uses_filter_input_schema_for_validation",
@@ -525,7 +528,7 @@ fn pushed_down_decimal_equality_predicate_uses_reader_pushdown() {
     assert_eq!(result.not_selected_count(), 0, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.source_diagnostics.len(), 1);
     assert!(result.source_diagnostics[0].direct_device_read);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "reader_pushdown");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert!(result.source_diagnostics[0].rejected_features.is_empty());
     let source = native_local_parquet_source(result.selected_plan());
     assert!(source.reader_predicate.is_some());
@@ -548,7 +551,7 @@ fn pushed_down_decimal_in_list_predicate_uses_reader_pushdown() {
     assert_eq!(result.not_selected_count(), 0, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.source_diagnostics.len(), 1);
     assert!(result.source_diagnostics[0].direct_device_read);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "reader_pushdown");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert!(result.source_diagnostics[0].rejected_features.is_empty());
     let source = native_local_parquet_source(result.selected_plan());
     assert!(source.reader_predicate.is_some());
@@ -571,7 +574,7 @@ fn pushed_down_case_decimal_divide_predicate_uses_native_post_scan_filter() {
     assert_eq!(result.not_selected_count(), 0, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.source_diagnostics.len(), 1);
     assert!(result.source_diagnostics[0].direct_device_read);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "native_post_scan_only");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert!(result.source_diagnostics[0].rejected_features.is_empty());
     let source = native_local_parquet_source(result.selected_plan());
     assert!(source.reader_predicate.is_none());
@@ -594,7 +597,7 @@ fn pushed_down_integer_divide_predicate_stays_a_native_post_scan_filter() {
     assert_eq!(result.selected_count(), 1, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.not_selected_count(), 0, "outcomes={:?}", result.report.outcomes());
     assert_eq!(result.source_diagnostics.len(), 1);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "native_post_scan_only");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     let source = native_local_parquet_source(result.selected_plan());
     assert!(source.reader_predicate.is_none());
     assert_eq!(native_filter_exprs(result.selected_plan()).len(), 1);

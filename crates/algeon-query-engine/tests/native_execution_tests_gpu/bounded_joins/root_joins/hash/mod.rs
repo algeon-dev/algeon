@@ -10,7 +10,8 @@ use query_planning::{
     },
     expr::{CaseWhen, ColumnRef},
     optimizer::{
-        DynamicFilterRouteDiscoveryOptions, JoinBuildSideSelectionOptions, NativeOptimizerOptions, optimize_query_plan,
+        DynamicFilterRouteDiscoveryOptions, JoinBuildSideSelectionOptions, NativeOptimizerOptions,
+        SourcePredicatePlacementOptions, optimize_query_plan,
     },
     pipeline::{PipelineTaskKind, compile_pipeline},
 };

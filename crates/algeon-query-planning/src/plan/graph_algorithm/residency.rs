@@ -455,8 +455,21 @@ fn graph_residency_descriptor_for_edge_node(
             let mapped = bindings.try_map_columns(|column| projection_source_column(projection, column))?;
             graph_residency_descriptor_for_edge_node(plan, projection.input, &mapped)
         },
-        PlanNode::Filter(_)
-        | PlanNode::Aggregate(_)
+        // A filter directly over a source selects that source's rows, as a
+        // reader predicate does, and keys the rowset the same way. Source
+        // predicate placement leaves a source's static row predicate in such
+        // a filter.
+        PlanNode::Filter(filter) => match plan.node(filter.input).map(|input| &input.kind) {
+            Some(PlanNode::Source(source)) => match source.as_ref() {
+                SourceNode::LocalParquet(source) if source.reader_predicate.is_none() => {
+                    let selected = source.clone().with_reader_predicate(filter.predicate.clone());
+                    graph_residency_descriptor_for_local_parquet_source_with_bindings(&selected, bindings)
+                },
+                _ => Err(GraphSourceFingerprintBypassReason::UnsupportedTransformedInput),
+            },
+            _ => Err(GraphSourceFingerprintBypassReason::UnsupportedTransformedInput),
+        },
+        PlanNode::Aggregate(_)
         | PlanNode::Window(_)
         | PlanNode::Sort(_)
         | PlanNode::Limit(_)

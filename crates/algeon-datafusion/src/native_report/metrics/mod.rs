@@ -622,67 +622,6 @@ impl NativeDataFusionExecutionMetrics {
         NativeDynamicFilterPostDecodeReductionStage::Unknown
     }
 
-    /// Counts partial aggregate strategy rows that used libcudf groupby only
-    /// because no prior cardinality evidence was available.
-    pub fn aggregate_libcudf_runtime_probe_count(&self) -> usize {
-        self.aggregate_strategy_rows.iter().filter(|row| row.is_libcudf_runtime_probe()).count()
-    }
-
-    /// Total elapsed nanoseconds for libcudf runtime-probe aggregate rows.
-    pub fn aggregate_libcudf_runtime_probe_elapsed_ns(&self) -> usize {
-        self.aggregate_strategy_rows
-            .iter()
-            .filter(|row| row.is_libcudf_runtime_probe())
-            .map(|row| row.strategy_operator_elapsed_ns)
-            .sum()
-    }
-
-    /// Input rows consumed by libcudf runtime-probe aggregate rows.
-    pub fn aggregate_libcudf_runtime_probe_input_rows(&self) -> usize {
-        self.aggregate_strategy_rows.iter().filter(|row| row.is_libcudf_runtime_probe()).map(|row| row.input_rows).sum()
-    }
-
-    /// Counts partial aggregate strategy rows that measured exact single-key cardinality.
-    pub fn aggregate_exact_cardinality_probe_count(&self) -> usize {
-        self.aggregate_strategy_rows.iter().filter(|row| row.has_exact_cardinality_probe()).count()
-    }
-
-    /// Total elapsed nanoseconds for exact single-key cardinality probes.
-    pub fn aggregate_exact_cardinality_probe_elapsed_ns(&self) -> usize {
-        self.aggregate_strategy_rows
-            .iter()
-            .filter(|row| row.has_exact_cardinality_probe())
-            .map(|row| row.exact_cardinality_probe_elapsed_ns)
-            .sum()
-    }
-
-    /// Input rows consumed by exact single-key cardinality probes.
-    pub fn aggregate_exact_cardinality_probe_input_rows(&self) -> usize {
-        self.aggregate_strategy_rows
-            .iter()
-            .filter(|row| row.has_exact_cardinality_probe())
-            .map(|row| row.exact_cardinality_probe_input_rows)
-            .sum()
-    }
-
-    /// Total elapsed nanoseconds for prepared sort-groupby aggregate rows.
-    pub fn aggregate_prepared_sort_groupby_elapsed_ns(&self) -> usize {
-        self.aggregate_strategy_rows
-            .iter()
-            .filter(|row| row.selected_strategy == "prepared_sort_groupby")
-            .map(|row| row.strategy_operator_elapsed_ns)
-            .sum()
-    }
-
-    /// Total elapsed nanoseconds for encoded-key partial aggregate rows.
-    pub fn aggregate_encoded_key_partial_elapsed_ns(&self) -> usize {
-        self.aggregate_strategy_rows
-            .iter()
-            .filter(|row| row.selected_strategy == "encoded_key_partial")
-            .map(|row| row.strategy_operator_elapsed_ns)
-            .sum()
-    }
-
     /// Merges aggregate strategy rows by aggregate site and keeps stable sort order.
     fn merge_aggregate_strategy_rows(&mut self, rows: Vec<NativeAggregateStrategyMetricRow>) {
         for row in rows {

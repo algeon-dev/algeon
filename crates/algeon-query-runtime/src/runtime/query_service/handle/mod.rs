@@ -15,12 +15,11 @@ use query_planning::{correlation::TraceId, error::QueryErrorCode};
 #[cfg(any(test, feature = "test-hooks"))]
 use super::RuntimeTerminalOutcome;
 use super::{
-    AdmissionRequestId, AdmittedAttempt, AggregateStrategyExecutionOptions, AttemptCapabilityEvidence,
-    ExecutionCancellation, ExecutionContext, GpuExecutionJobKind, GpuExecutionPool, MemoryControlPolicy, PlanScope,
-    QueryError, QueryExecutionConfig, QueryId, QueryService, QueryServiceInner, QueueBounds, Result,
-    SourceChunkPlanningMode, SourceChunkPlanningOptions, SourceSchedulerPolicy, StatisticalAggregateExecutionMode,
-    StreamBinding, memory_control_policy_for_grant, resources::QueryServiceResources,
-    validate_service_stream_pool_device,
+    AdmissionRequestId, AdmittedAttempt, AttemptCapabilityEvidence, ExecutionCancellation, ExecutionContext,
+    GpuExecutionJobKind, GpuExecutionPool, MemoryControlPolicy, PlanScope, QueryError, QueryExecutionConfig, QueryId,
+    QueryService, QueryServiceInner, QueueBounds, Result, SourceChunkPlanningMode, SourceChunkPlanningOptions,
+    SourceSchedulerPolicy, StatisticalAggregateExecutionMode, StreamBinding, memory_control_policy_for_grant,
+    resources::QueryServiceResources, validate_service_stream_pool_device,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::attempt::AttemptOwner;
@@ -172,11 +171,6 @@ impl QueryHandle {
     #[cfg(test)]
     pub(crate) fn planning_policy(&self) -> PlanningPolicy {
         self.config.planning_policy
-    }
-
-    /// Grouped aggregate strategy execution policy assigned to this admitted query.
-    pub fn aggregate_strategy_execution_options(&self) -> AggregateStrategyExecutionOptions {
-        self.config.aggregate_strategy_execution_options
     }
 
     /// Expert source chunk planning policy assigned to this admitted query.

@@ -8,23 +8,27 @@
 //! This is the object-store counterpart of the local pass in
 //! `dimension_pruning`, with the same two rewrites: static reader predicates
 //! narrow their own source's row groups, then dimension-derived key ranges
-//! narrow fact sources. Both are refined-source rewrites, so the plan's nodes
-//! and dynamic-filter routes keep their identity. Every outcome is reported as
+//! narrow fact sources. The plan it receives is optimized, so source predicate
+//! placement has moved most static predicates into filters above their
+//! sources; both rewrites read them through a view that puts them back on the
+//! sources. Only the narrowed row groups reach the returned plan. Both are
+//! refined-source rewrites, so the plan's nodes and dynamic-filter routes keep
+//! their identity. Every outcome is reported as
 //! a [`LakehouseFooterPruningEvent`]; its reason strings are report contracts.
 //! A resolver error for one candidate is recorded and the next candidate still
 //! runs; only a `QueryPlan::rewrite` failure propagates as `Err`.
 
 use super::{
     DimensionDerivedPruningRequest, DimensionKeyFilter, KeyRange, LocalParquetRowGroupSelection,
-    apply_dimension_derived_pruning_with_stats, apply_local_parquet_row_group_selections,
-    discover_dimension_derived_pruning_requests, local_parquet_source, reader_projection_indices,
-    seed_dimension_derived_reader_predicates,
+    access::mutable_local_parquet_source, apply_dimension_derived_pruning_with_stats,
+    apply_local_parquet_row_group_selections, discover_dimension_derived_pruning_requests, local_parquet_source,
+    reader_projection_indices, rewrite, seed_dimension_derived_reader_predicates,
 };
 use crate::{
     backend::AnalysisContext,
     error::Result,
     expr::Expr,
-    plan::{NodeId, PlanNode, QueryPlan},
+    plan::{NodeId, PlanNode, QueryPlan, RewrittenNodes},
     source::{LocalParquetSource, ParquetSourceLocation, SourceColumnRef, SourceNode},
 };
 
@@ -143,7 +147,7 @@ where
     R: LakehouseFooterPruningResolver + ?Sized,
 {
     let original_plan = plan.clone();
-    let mut plan = seed_dimension_derived_reader_predicates(plan, ctx)?;
+    let mut plan = seed_dimension_derived_reader_predicates(source_selection_view(&original_plan, ctx)?, ctx)?;
     let mut any_applied = false;
     let mut events = Vec::new();
 
@@ -225,7 +229,7 @@ where
                 options.max_target_files
             ),
         });
-        return Ok(LakehouseFooterPruningResult { plan: if any_applied { plan } else { original_plan }, events });
+        return Ok(LakehouseFooterPruningResult { plan: pruned_plan(original_plan, &plan, any_applied)?, events });
     }
 
     // Each request resolves against the latest plan so narrowings of one fact
@@ -252,7 +256,60 @@ where
         }
     }
 
-    Ok(LakehouseFooterPruningResult { plan: if any_applied { plan } else { original_plan }, events })
+    Ok(LakehouseFooterPruningResult { plan: pruned_plan(original_plan, &plan, any_applied)?, events })
+}
+
+/// `plan` with each source's static row predicate on the source: a filter
+/// that is a source's only consumer, over a source without a reader
+/// predicate, lends the source its predicate when the source accepts it as a
+/// reader predicate. Source predicate placement leaves each placed predicate
+/// in such a filter. The filters stay, and node ids are unchanged, so the
+/// view only answers reads.
+fn source_selection_view(plan: &QueryPlan, ctx: AnalysisContext<'_>) -> Result<QueryPlan> {
+    let parent_counts = rewrite::parent_counts(plan);
+    let mut nodes = plan.nodes().to_vec();
+    let mut lent = false;
+    for node in plan.nodes() {
+        let PlanNode::Filter(filter) = &node.kind else {
+            continue;
+        };
+        if parent_counts[filter.input.index()] != 1 {
+            continue;
+        }
+        let Some(source) = mutable_local_parquet_source(&mut nodes, filter.input) else {
+            continue;
+        };
+        if source.reader_predicate.is_none() && source.reader_predicate_is_supported(&filter.predicate, ctx) {
+            source.reader_predicate = Some(filter.predicate.clone());
+            lent = true;
+        }
+    }
+    if !lent {
+        return Ok(plan.clone());
+    }
+    plan.rewrite(RewrittenNodes::refined_sources(nodes, plan.root_id()))
+}
+
+/// The executed plan after pruning: `original` with the row groups each
+/// source of the pruned `view` selects. The predicates the view lent or
+/// seeded to sources stay out of it.
+fn pruned_plan(original: QueryPlan, view: &QueryPlan, applied: bool) -> Result<QueryPlan> {
+    if !applied {
+        return Ok(original);
+    }
+    let mut nodes = original.nodes().to_vec();
+    for node in view.nodes() {
+        let Some(pruned) = local_parquet_source(view, node.id) else {
+            continue;
+        };
+        if let Some(source) = mutable_local_parquet_source(&mut nodes, node.id)
+            && source.files != pruned.files
+        {
+            source.files.clone_from(&pruned.files);
+            source.refresh_diagnostics();
+        }
+    }
+    original.rewrite(RewrittenNodes::refined_sources(nodes, original.root_id()))
 }
 
 /// Sources whose every file is an object-store URI and which carry a reader

@@ -117,9 +117,10 @@ struct NativeProfileBase {
 /// Session config used by TPC-DS native report surfaces.
 ///
 /// Uses one target partition and disables DataFusion repartitioning, dynamic
-/// filter pushdown and row-level Parquet filter pushdown, so a scan predicate
-/// stays a filter above the scan as it does in server sessions. The base
-/// config remains compatible with the CPU DataFusion oracle; native-only
+/// filter pushdown and row-level Parquet filter pushdown, as server sessions
+/// do. The native plan is the same with row-level filter pushdown on, since
+/// lowering attaches a scan predicate to the native source either way. The
+/// base config remains compatible with the CPU DataFusion oracle; native-only
 /// planner guards are applied by [`tpcds_native_report_session_config`].
 pub fn tpcds_report_session_config() -> SessionConfig {
     let mut config = SessionConfig::new()

@@ -23,8 +23,6 @@ fn query_service_handle_exposes_configured_execution_policies() {
         keyed_hash_join: KeyedHashJoinStrategyOptions::default().with_small_reusable_hash_build_row_threshold(11),
         dynamic_filter: DynamicFilterExecutionOptions::default().with_max_build_rows(10_000),
     };
-    let aggregate_strategy_execution_options =
-        AggregateStrategyExecutionOptions::default().with_encoded_key_partial_min_input_rows(22);
     let source_chunk_planning_options =
         SourceChunkPlanningOptions::default().with_parquet_throughput_max_row_groups_per_chunk(33);
     let config = QueryExecutionConfig {
@@ -32,7 +30,6 @@ fn query_service_handle_exposes_configured_execution_policies() {
         source_chunk_planning_mode: SourceChunkPlanningMode::Conservative,
         statistical_aggregate_execution_mode: StatisticalAggregateExecutionMode::GpuNativeTolerant,
         planning_policy,
-        aggregate_strategy_execution_options,
         source_chunk_planning_options,
         ..QueryExecutionConfig::default()
     };
@@ -46,7 +43,6 @@ fn query_service_handle_exposes_configured_execution_policies() {
     assert_eq!(handle.source_chunk_planning_mode(), SourceChunkPlanningMode::Conservative);
     assert_eq!(handle.statistical_aggregate_execution_mode(), StatisticalAggregateExecutionMode::GpuNativeTolerant);
     assert_eq!(handle.planning_policy(), planning_policy);
-    assert_eq!(handle.aggregate_strategy_execution_options(), aggregate_strategy_execution_options);
     assert_eq!(handle.source_chunk_planning_options(), source_chunk_planning_options);
     handle.end_test_attempt();
 }
@@ -85,20 +81,6 @@ fn query_service_rejects_inconsistent_keyed_hash_join_strategy_policy() {
     assert_eq!(error.fact_value("large_field"), Some("large_keyed_hash_build_row_threshold"));
     assert_eq!(error.fact_value("small_field"), Some("small_reusable_hash_build_row_threshold"));
     assert_eq!(error.fact_value("reason"), Some("large_threshold_below_small_threshold"));
-}
-#[test]
-fn query_service_rejects_invalid_aggregate_strategy_execution_policy() {
-    let config = QueryExecutionConfig {
-        aggregate_strategy_execution_options: AggregateStrategyExecutionOptions::default()
-            .with_prepared_sort_groupby_low_cardinality_threshold_ppm(1_000_001),
-        ..QueryExecutionConfig::default()
-    };
-
-    let error = config.validate().unwrap_err();
-
-    assert_eq!(error.code(), QueryErrorCode::InvalidConfiguration);
-    assert_eq!(error.fact_value("field"), Some("prepared_sort_groupby_low_cardinality_threshold_ppm"));
-    assert_eq!(error.fact_value("reason"), Some("ratio_ppm_above_one_hundred_percent"));
 }
 #[test]
 fn query_service_rejects_invalid_source_chunk_planning_policy() {

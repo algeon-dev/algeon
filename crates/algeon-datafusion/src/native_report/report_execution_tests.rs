@@ -26,9 +26,9 @@ use query_planning::{
 
 use super::{
     CandidateOutcomeKind, FinalPlanDisposition, NATIVE_DATAFUSION_EXECUTION_TSV_HEADER,
-    NativeAggregateStrategyMetricRow, NativeDataFusionExecutionMetrics, NativeDataFusionExecutionReport,
-    NativeDataFusionExecutionWorkloadItem, NativeDataFusionPlanningReport, NativeDataFusionPlanningWorkloadItem,
-    NativeDataFusionRuntime, NativeDataFusionRuntimeOutcome, NativeDynamicFilterRuntimeMetricRow,
+    NativeDataFusionExecutionMetrics, NativeDataFusionExecutionReport, NativeDataFusionExecutionWorkloadItem,
+    NativeDataFusionPlanningReport, NativeDataFusionPlanningWorkloadItem, NativeDataFusionRuntime,
+    NativeDataFusionRuntimeOutcome, NativeDynamicFilterRuntimeMetricRow,
 };
 use crate::{
     capability::CapabilityReason,
@@ -175,33 +175,6 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     assert_eq!(row.metrics.aggregate_strategy_rows[0].source_chunk_row_group_count, "1");
     assert_eq!(row.metrics.aggregate_strategy_rows[0].source_chunk_known_row_count, "6001215");
     assert_eq!(row.metrics.aggregate_strategy_rows[0].groupby_elapsed_ns, 123456789);
-    assert_eq!(row.metrics.aggregate_strategy_rows[0].aggregate_structural_key, "agg-v1-fnv64-0123456789abcdef");
-    assert_eq!(row.metrics.aggregate_strategy_rows[0].prior_cardinality_evidence_scope, "absent");
-    assert_eq!(row.metrics.aggregate_strategy_rows[0].encoded_key_partial_cost_model, "prior_partial_reduction_ratio");
-    assert_eq!(row.metrics.aggregate_strategy_rows[0].encoded_key_partial_cost_model_status, "rejected_by_cost_model");
-    assert_eq!(
-        row.metrics.aggregate_strategy_rows[0].encoded_key_partial_selection_reason,
-        "no_prior_cardinality_evidence"
-    );
-    assert_eq!(row.metrics.aggregate_strategy_rows[0].prepared_sort_groupby_rejected_reason, "none");
-    assert_eq!(row.metrics.aggregate_strategy_rows[0].prepared_sort_groupby_contract_status, "available");
-    assert_eq!(
-        row.metrics.aggregate_strategy_rows[0].prepared_sort_groupby_cost_model_status,
-        "selected_libcudf_runtime_probe"
-    );
-    assert_eq!(
-        row.metrics.aggregate_strategy_rows[0].prepared_sort_groupby_selection_reason,
-        "runtime_cardinality_probe_required"
-    );
-    assert_eq!(row.metrics.aggregate_strategy_rows[0].prepared_sort_groupby_num_groups, "unknown");
-    assert_eq!(row.metrics.aggregate_libcudf_runtime_probe_count(), 1);
-    assert_eq!(row.metrics.aggregate_libcudf_runtime_probe_elapsed_ns(), 123456789);
-    assert_eq!(row.metrics.aggregate_libcudf_runtime_probe_input_rows(), 6001215);
-    assert_eq!(row.metrics.aggregate_exact_cardinality_probe_count(), 0);
-    assert_eq!(row.metrics.aggregate_exact_cardinality_probe_elapsed_ns(), 0);
-    assert_eq!(row.metrics.aggregate_exact_cardinality_probe_input_rows(), 0);
-    assert_eq!(row.metrics.aggregate_prepared_sort_groupby_elapsed_ns(), 0);
-    assert_eq!(row.metrics.aggregate_encoded_key_partial_elapsed_ns(), 0);
     assert_eq!(row.metrics.lakehouse_cache_fill_event_snapshot_rows.len(), 1);
     assert_eq!(row.metrics.lakehouse_cache_fill_event_snapshot_rows[0].outcome, "completed");
     assert_eq!(row.metrics.lakehouse_cache_fill_event_snapshot_rows[0].bytes, Some(4096));
@@ -218,7 +191,7 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     assert_eq!(row.metrics.join_strategy_rows[0].build_key_uniqueness_probe_status.as_deref(), Some("measured"));
     assert_eq!(row.metrics.join_strategy_rows[0].build_key_uniqueness_probe_error_code, None);
     let text = report.to_tsv();
-    assert_eq!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.split('\t').count(), 106);
+    assert_eq!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.split('\t').count(), 98);
     assert!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.starts_with("query_id\t"));
     assert!(text.contains("\nq01\t"));
     assert!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.contains(
@@ -241,14 +214,7 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     assert!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.contains(
         "\tdynamic_filter_post_decode_rows_before\tdynamic_filter_post_decode_rows_after\tdynamic_filter_post_decode_rows_filtered\tdynamic_filter_source_post_decode_rows_filtered\tdynamic_filter_filter_post_decode_rows_filtered\tdynamic_filter_join_probe_post_decode_rows_filtered\tdynamic_filter_post_decode_reduction_stage\t"
     ));
-    assert!(
-        NATIVE_DATAFUSION_EXECUTION_TSV_HEADER
-            .contains("\taggregate_libcudf_runtime_probe_count\taggregate_libcudf_runtime_probe_elapsed_ns\t")
-    );
-    assert!(
-        NATIVE_DATAFUSION_EXECUTION_TSV_HEADER
-            .contains("\taggregate_exact_cardinality_probe_count\taggregate_exact_cardinality_probe_elapsed_ns\t")
-    );
+    assert!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.contains("\tfinal_merge_max_fan_in\tretry_count\t"));
     assert!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.contains("\taggregate_strategy_rows\tjoin_strategy_rows\t"));
     for removed in [
         "source_cache_hits",
@@ -296,14 +262,6 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     let header_fields = header.split('\t').collect::<Vec<_>>();
     let data_fields = data.split('\t').collect::<Vec<_>>();
     assert_eq!(header_fields.len(), data_fields.len());
-    assert_eq!(data_fields[header_index(&header_fields, "aggregate_libcudf_runtime_probe_count")], "1");
-    assert_eq!(data_fields[header_index(&header_fields, "aggregate_libcudf_runtime_probe_elapsed_ns")], "123456789");
-    assert_eq!(data_fields[header_index(&header_fields, "aggregate_libcudf_runtime_probe_input_rows")], "6001215");
-    assert_eq!(data_fields[header_index(&header_fields, "aggregate_exact_cardinality_probe_count")], "0");
-    assert_eq!(data_fields[header_index(&header_fields, "aggregate_exact_cardinality_probe_elapsed_ns")], "0");
-    assert_eq!(data_fields[header_index(&header_fields, "aggregate_exact_cardinality_probe_input_rows")], "0");
-    assert_eq!(data_fields[header_index(&header_fields, "aggregate_prepared_sort_groupby_elapsed_ns")], "0");
-    assert_eq!(data_fields[header_index(&header_fields, "aggregate_encoded_key_partial_elapsed_ns")], "0");
     let fill_rows = data_fields[header_index(&header_fields, "lakehouse_cache_fill_event_snapshot_rows")];
     assert!(fill_rows.contains("outcome=completed,bytes=4096,elapsed_ns=9000000"));
     assert!(fill_rows.contains("cache_path_hash=cache123,stable_id_hash=stable456"));
@@ -319,67 +277,6 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     assert!(text.contains(
         "\tAlgeonNativeExec\tnative\t1\t0\tfalse\tnone\tnone\tnone\tnone\ttrue\tsucceeded\tnone\t1\t4\t256\t"
     ));
-}
-
-#[test]
-fn aggregate_runtime_probe_summary_uses_selection_evidence_not_strategy_name_alone() {
-    let metrics = NativeDataFusionExecutionMetrics {
-        aggregate_strategy_rows: vec![
-            aggregate_strategy_row(
-                "libcudf_groupby",
-                "partial",
-                "selected_libcudf_runtime_probe",
-                "runtime_cardinality_probe_required",
-                100,
-                11,
-            ),
-            aggregate_strategy_row(
-                "libcudf_groupby",
-                "partial",
-                "selected_libcudf_runtime_probe",
-                "runtime_cardinality_probe_required",
-                200,
-                22,
-            ),
-            aggregate_strategy_row(
-                "libcudf_groupby",
-                "single",
-                "selected_libcudf_runtime_probe",
-                "runtime_cardinality_probe_required",
-                300,
-                33,
-            ),
-            aggregate_strategy_row(
-                "libcudf_groupby",
-                "partial",
-                "rejected_by_cost_model",
-                "no_prior_cardinality_evidence",
-                400,
-                44,
-            ),
-            aggregate_strategy_row("prepared_sort_groupby", "partial", "selected", "selected", 500, 55),
-            aggregate_strategy_row("encoded_key_partial", "partial", "selected", "selected", 600, 66),
-            NativeAggregateStrategyMetricRow {
-                selected_strategy: "prepared_sort_groupby".to_string(),
-                execution_stage: "partial".to_string(),
-                exact_cardinality_probe_status: "measured".to_string(),
-                exact_cardinality_probe_input_rows: 700,
-                exact_cardinality_probe_elapsed_ns: 77,
-                strategy_operator_elapsed_ns: 88,
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    };
-
-    assert_eq!(metrics.aggregate_libcudf_runtime_probe_count(), 2);
-    assert_eq!(metrics.aggregate_libcudf_runtime_probe_elapsed_ns(), 33);
-    assert_eq!(metrics.aggregate_libcudf_runtime_probe_input_rows(), 300);
-    assert_eq!(metrics.aggregate_exact_cardinality_probe_count(), 1);
-    assert_eq!(metrics.aggregate_exact_cardinality_probe_elapsed_ns(), 77);
-    assert_eq!(metrics.aggregate_exact_cardinality_probe_input_rows(), 700);
-    assert_eq!(metrics.aggregate_prepared_sort_groupby_elapsed_ns(), 143);
-    assert_eq!(metrics.aggregate_encoded_key_partial_elapsed_ns(), 66);
 }
 
 #[test]
@@ -511,25 +408,6 @@ fn dynamic_filter_measured_reduction_status_uses_measured_counters_not_applied_c
 
 fn header_index(header_fields: &[&str], name: &str) -> usize {
     header_fields.iter().position(|field| *field == name).unwrap_or_else(|| panic!("missing TSV column {name}"))
-}
-
-fn aggregate_strategy_row(
-    selected_strategy: &str,
-    execution_stage: &str,
-    prepared_sort_groupby_cost_model_status: &str,
-    prepared_sort_groupby_selection_reason: &str,
-    input_rows: usize,
-    strategy_operator_elapsed_ns: usize,
-) -> NativeAggregateStrategyMetricRow {
-    NativeAggregateStrategyMetricRow {
-        selected_strategy: selected_strategy.to_string(),
-        execution_stage: execution_stage.to_string(),
-        prepared_sort_groupby_cost_model_status: prepared_sort_groupby_cost_model_status.to_string(),
-        prepared_sort_groupby_selection_reason: prepared_sort_groupby_selection_reason.to_string(),
-        input_rows,
-        strategy_operator_elapsed_ns,
-        ..Default::default()
-    }
 }
 
 #[test]
@@ -1455,26 +1333,9 @@ fn native_execution_metrics_set() -> MetricsSet {
         .with_new_label("groupby_elapsed_ns", "123456789")
         .with_new_label("decode_elapsed_ns", "0")
         .with_new_label("strategy_operator_elapsed_ns", "123456789")
-        .with_new_label("aggregate_structural_key", "agg-v1-fnv64-0123456789abcdef")
-        .with_new_label("prior_cardinality_evidence_scope", "absent")
-        .with_new_label("encoded_key_partial_cost_model", "prior_partial_reduction_ratio")
-        .with_new_label("encoded_key_partial_cost_model_status", "rejected_by_cost_model")
-        .with_new_label("encoded_key_partial_selection_reason", "no_prior_cardinality_evidence")
-        .with_new_label("encoded_key_partial_reduction_ratio_threshold_ppm", "100000")
-        .with_new_label("encoded_key_partial_prior_reduction_ratio_ppm", "0")
-        .with_new_label("encoded_key_partial_prior_strategy", "")
-        .with_new_label("prepared_sort_groupby_rejected_reason", "none")
-        .with_new_label("prepared_sort_groupby_contract_status", "available")
-        .with_new_label("prepared_sort_groupby_required_contract", "prepared_sort_groupby_execution_contract")
-        .with_new_label("prepared_sort_groupby_cost_model", "exact_grouped_key_facts_required")
-        .with_new_label("prepared_sort_groupby_cost_model_status", "selected_libcudf_runtime_probe")
-        .with_new_label("prepared_sort_groupby_selection_reason", "runtime_cardinality_probe_required")
-        .with_new_label("prepared_sort_groupby_num_groups", "unknown")
-        .with_new_label("prepared_sort_groupby_grouped_key_output_bytes", "unknown")
-        .with_new_label("prepared_sort_groupby_max_group_size", "unknown")
         .with_new_label(
             "rejected_candidate_strategies",
-            "encoded_key_partial:encoded_key_partial_cost_model_no_prior_cardinality_evidence;partitioned_merge:partitioned_merge_requires_final_merge_stage",
+            "partitioned_merge:partitioned_merge_requires_final_merge_stage",
         )
         .global_counter("native_aggregate_strategy_rows")
         .add(1);

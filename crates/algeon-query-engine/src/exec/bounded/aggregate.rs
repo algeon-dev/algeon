@@ -357,7 +357,6 @@ fn execute_compiled_bounded_exact_host_aggregate_from_frame(
         };
 
     let output_batch = execute_datafusion_exact_host_aggregate_batch(
-        execution.context(),
         Some(node_id),
         &spec,
         &batch,

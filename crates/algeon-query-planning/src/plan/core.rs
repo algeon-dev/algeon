@@ -16,7 +16,7 @@ use super::{
     uniqueness::partial_plan_node_is_unique_on,
 };
 use crate::{
-    dynamic_filter::{DynamicFilterConsumer, DynamicFilterProducer, DynamicFilterRoute},
+    dynamic_filter::{DynamicFilterConsumer, DynamicFilterConsumerLowering, DynamicFilterProducer, DynamicFilterRoute},
     error::{QueryError, QueryErrorCode, Result},
 };
 
@@ -75,6 +75,12 @@ enum RewriteOrigin {
     RefinedSources,
     /// Source node id to the id of its image in the new list.
     Rebuilt(NodeRemap),
+    /// Every source node has an image that reads the images of its inputs,
+    /// except that each placed source's consumers read the filter (or the
+    /// projection above it) that evaluates the reader predicate the source
+    /// gave up. `readers` maps each source node to the node its consumers
+    /// read now; `placed` maps each placed source to its own image.
+    PlacedSourcePredicates { readers: NodeRemap, placed: BTreeMap<NodeId, NodeId> },
 }
 
 impl RewrittenNodes {
@@ -104,6 +110,17 @@ impl RewrittenNodes {
         // discards that state.
         let origin = origin.into_iter().filter(|(_, image)| sources_per_image[image] == 1).collect();
         Self { nodes, root, origin: RewriteOrigin::Rebuilt(NodeRemap::new(origin)) }
+    }
+
+    /// Nodes rebuilt by moving source reader predicates into filters above
+    /// their sources; see `RewriteOrigin::PlacedSourcePredicates`.
+    pub(crate) fn placed_source_predicates(
+        nodes: Vec<QueryNode>,
+        root: NodeId,
+        readers: BTreeMap<NodeId, NodeId>,
+        placed: BTreeMap<NodeId, NodeId>,
+    ) -> Self {
+        Self { nodes, root, origin: RewriteOrigin::PlacedSourcePredicates { readers: NodeRemap::new(readers), placed } }
     }
 }
 
@@ -153,25 +170,34 @@ impl QueryPlan {
     /// Side state follows the composed source-to-result node mapping: a
     /// dynamic-filter route survives only when every endpoint maps to an
     /// unchanged node (route discovery runs late and finds rewritten ones
-    /// again), except that narrowing what a source reads keeps its routes; an
-    /// advisory binding moves with its node and is invalidated when that node
-    /// or any dependency changed. The sink keeps its kind and host contract at
-    /// the new root.
+    /// again), except that narrowing what a source reads keeps its routes, and
+    /// placing a source's reader predicate in a filter above it keeps the
+    /// routes into the source and the routes built from it; an advisory
+    /// binding moves with its node and is invalidated when that node or any
+    /// dependency changed. The sink keeps its kind and host contract at the new
+    /// root.
     ///
     /// The rewritten node list is checked before compaction reads it by id,
     /// and the result is checked like any other plan.
     pub(crate) fn rewrite(&self, rewritten: RewrittenNodes) -> Result<Self> {
         let RewrittenNodes { nodes, root, origin } = rewritten;
         let sink = |root| self.sink.with_input(root);
+        let unplaced = BTreeMap::new();
         match origin {
-            RewriteOrigin::InPlace => self.rebuilt(nodes, root, &NodeRemap::identity(self.node_count()), sink),
+            RewriteOrigin::InPlace => {
+                self.rebuilt(nodes, root, &NodeRemap::identity(self.node_count()), &unplaced, sink)
+            },
             RewriteOrigin::RefinedSources => {
                 debug_assert_eq!(nodes.len(), self.node_count(), "refining sources keeps every node");
-                let mut refined = self.rebuilt(nodes, root, &NodeRemap::identity(self.node_count()), sink)?;
+                let mut refined =
+                    self.rebuilt(nodes, root, &NodeRemap::identity(self.node_count()), &unplaced, sink)?;
                 refined.annotations.dynamic_filter_routes.clone_from(&self.annotations.dynamic_filter_routes);
                 Ok(refined)
             },
-            RewriteOrigin::Rebuilt(origin) => self.rebuilt(nodes, root, &origin, sink),
+            RewriteOrigin::Rebuilt(origin) => self.rebuilt(nodes, root, &origin, &unplaced, sink),
+            RewriteOrigin::PlacedSourcePredicates { readers, placed } => {
+                self.rebuilt(nodes, root, &readers, &placed, sink)
+            },
         }
     }
 
@@ -179,7 +205,7 @@ impl QueryPlan {
     /// side state of the nodes it keeps.
     pub(crate) fn resident_subplan(&self, root: NodeId) -> Result<Self> {
         let origin = NodeRemap::identity(self.node_count());
-        self.rebuilt(self.nodes.clone(), root, &origin, |input| ResultSink::GpuResident { input })
+        self.rebuilt(self.nodes.clone(), root, &origin, &BTreeMap::new(), |input| ResultSink::GpuResident { input })
     }
 
     /// Shared tail of every rewrite: checks the new node list, compacts it to
@@ -188,39 +214,61 @@ impl QueryPlan {
     /// with the compaction. `check_node_order` runs first because compaction
     /// indexes the list by id and would follow the wrong node for an id that
     /// is out of position.
+    ///
+    /// `placed` maps each source whose reader predicate moved into a filter to
+    /// its own image, while `origin` maps it to the node its consumers read.
+    /// Neither image matches the source, and both carry its side state: a
+    /// route into the source moves to the source image, a route built from it
+    /// and an advisory binding on it move to the reader image.
     fn rebuilt(
         &self,
         nodes: Vec<QueryNode>,
         root: NodeId,
         origin: &NodeRemap,
+        placed: &BTreeMap<NodeId, NodeId>,
         sink: impl FnOnce(NodeId) -> ResultSink,
     ) -> Result<Self> {
         check_node_order(&nodes, root)?;
         let (nodes, root, compaction) = compact_reachable_nodes(nodes, root);
         let remap = origin.then(&compaction);
+        let placed = placed
+            .iter()
+            .filter_map(|(old, image)| Some((*old, compaction.remap(*image)?)))
+            .collect::<BTreeMap<_, _>>();
         let mut rewritten = Self::from_parts(nodes, sink(root), Annotations::default())?;
+        let endpoints = RouteEndpoints { remap: &remap, placed: &placed, source: self, rewritten: &rewritten };
         rewritten.annotations.dynamic_filter_routes = self
             .annotations
             .dynamic_filter_routes
             .iter()
             .filter_map(|route| {
-                let producer = remap_route_producer(&route.producer, &remap, self, &rewritten)?;
-                let consumer = remap_route_consumer(&route.consumer, &remap, self, &rewritten)?;
-                Some(DynamicFilterRoute { producer, consumer, ..route.clone() })
+                let producer = endpoints.producer(&route.producer)?;
+                let consumer = endpoints.consumer(&route.consumer)?;
+                let consumer_lowering = endpoints.consumer_lowering(&route.consumer, route.consumer_lowering);
+                Some(DynamicFilterRoute { producer, consumer, consumer_lowering, ..route.clone() })
             })
             .collect();
-        rewritten.annotations.advisory = self.remapped_advisory_outputs(&rewritten, &remap);
+        rewritten.annotations.advisory = self.remapped_advisory_outputs(&rewritten, &remap, &placed);
         Ok(rewritten)
     }
 
     /// Moves each advisory binding to its node's image and invalidates it
     /// when that node or any dependency changed. A binding whose node has no
-    /// image is dropped.
-    fn remapped_advisory_outputs(&self, rewritten: &Self, remap: &NodeRemap) -> Vec<super::AdvisoryOutputBinding> {
+    /// image is dropped. The node that reads in place of a placed source emits
+    /// the rows the source emitted and counts as unchanged.
+    fn remapped_advisory_outputs(
+        &self,
+        rewritten: &Self,
+        remap: &NodeRemap,
+        placed: &BTreeMap<NodeId, NodeId>,
+    ) -> Vec<super::AdvisoryOutputBinding> {
         let mut unchanged = vec![false; rewritten.node_count()];
         for node in rewritten.nodes() {
             unchanged[node.id.index()] =
                 remap.old_id(node.id).and_then(|old_id| self.node(old_id)).is_some_and(|old_node| {
+                    if placed.contains_key(&old_node.id) {
+                        return true;
+                    }
                     remap.try_translate_inputs(&old_node.kind).as_ref() == Some(&node.kind)
                         && old_node.facts == node.facts
                         && node.input_ids().iter().all(|input| unchanged[input.index()])
@@ -537,66 +585,89 @@ impl PlanNode {
     }
 }
 
-/// Translates one route endpoint through a renumbering rewrite.
-///
-/// Returns the new id only when the node is kept and still matches its source
-/// occurrence; anything else drops the route.
-fn remapped_route_endpoint(
-    old: NodeId,
-    remap: &NodeRemap,
-    source: &QueryPlan,
-    rewritten: &QueryPlan,
-) -> Option<NodeId> {
-    let new = remap.remap(old)?;
-    let (Some(old_node), Some(new_node)) = (source.node(old), rewritten.node(new)) else {
-        return None;
-    };
-    (remap.try_translate_inputs(&old_node.kind).as_ref() == Some(&new_node.kind) && old_node.facts == new_node.facts)
-        .then_some(new)
+/// Translates route endpoints through a renumbering rewrite.
+struct RouteEndpoints<'a> {
+    remap: &'a NodeRemap,
+    /// Each placed source to its own image; `remap` maps it to the node its
+    /// consumers read.
+    placed: &'a BTreeMap<NodeId, NodeId>,
+    source: &'a QueryPlan,
+    rewritten: &'a QueryPlan,
 }
 
-fn remap_route_producer(
-    producer: &DynamicFilterProducer,
-    remap: &NodeRemap,
-    source: &QueryPlan,
-    rewritten: &QueryPlan,
-) -> Option<DynamicFilterProducer> {
-    match producer {
-        DynamicFilterProducer::HashJoinBuild { join_node_id, build_side, build_input } => {
-            Some(DynamicFilterProducer::HashJoinBuild {
-                join_node_id: remapped_route_endpoint(*join_node_id, remap, source, rewritten)?,
-                build_side: *build_side,
-                build_input: remapped_route_endpoint(*build_input, remap, source, rewritten)?,
-            })
-        },
-        DynamicFilterProducer::AggregateGroupKeys { aggregate_node_id } => {
-            Some(DynamicFilterProducer::AggregateGroupKeys {
-                aggregate_node_id: remapped_route_endpoint(*aggregate_node_id, remap, source, rewritten)?,
-            })
-        },
+impl RouteEndpoints<'_> {
+    /// Returns the new id only when the node is kept and still matches its
+    /// source occurrence; anything else drops the route.
+    fn endpoint(&self, old: NodeId) -> Option<NodeId> {
+        let new = self.remap.remap(old)?;
+        let (Some(old_node), Some(new_node)) = (self.source.node(old), self.rewritten.node(new)) else {
+            return None;
+        };
+        (self.remap.try_translate_inputs(&old_node.kind).as_ref() == Some(&new_node.kind)
+            && old_node.facts == new_node.facts)
+            .then_some(new)
     }
-}
 
-fn remap_route_consumer(
-    consumer: &DynamicFilterConsumer,
-    remap: &NodeRemap,
-    source: &QueryPlan,
-    rewritten: &QueryPlan,
-) -> Option<DynamicFilterConsumer> {
-    match consumer {
-        DynamicFilterConsumer::LocalParquetSource { source_node_id } => {
-            Some(DynamicFilterConsumer::LocalParquetSource {
-                source_node_id: remapped_route_endpoint(*source_node_id, remap, source, rewritten)?,
-            })
-        },
-        DynamicFilterConsumer::HashJoinProbe { join_node_id, probe_side } => {
-            Some(DynamicFilterConsumer::HashJoinProbe {
-                join_node_id: remapped_route_endpoint(*join_node_id, remap, source, rewritten)?,
-                probe_side: *probe_side,
-            })
-        },
-        DynamicFilterConsumer::Filter { filter_node_id } => Some(DynamicFilterConsumer::Filter {
-            filter_node_id: remapped_route_endpoint(*filter_node_id, remap, source, rewritten)?,
-        }),
+    /// A join input: the node a placed source's consumers read, which emits
+    /// the rows the source emitted.
+    fn input_endpoint(&self, old: NodeId) -> Option<NodeId> {
+        if self.placed.contains_key(&old) { self.remap.remap(old) } else { self.endpoint(old) }
+    }
+
+    fn producer(&self, producer: &DynamicFilterProducer) -> Option<DynamicFilterProducer> {
+        match producer {
+            DynamicFilterProducer::HashJoinBuild { join_node_id, build_side, build_input } => {
+                Some(DynamicFilterProducer::HashJoinBuild {
+                    join_node_id: self.endpoint(*join_node_id)?,
+                    build_side: *build_side,
+                    build_input: self.input_endpoint(*build_input)?,
+                })
+            },
+            DynamicFilterProducer::AggregateGroupKeys { aggregate_node_id } => {
+                Some(DynamicFilterProducer::AggregateGroupKeys {
+                    aggregate_node_id: self.endpoint(*aggregate_node_id)?,
+                })
+            },
+        }
+    }
+
+    fn consumer(&self, consumer: &DynamicFilterConsumer) -> Option<DynamicFilterConsumer> {
+        match consumer {
+            DynamicFilterConsumer::LocalParquetSource { source_node_id } => {
+                let source_node_id = match self.placed.get(source_node_id) {
+                    Some(image) => *image,
+                    None => self.endpoint(*source_node_id)?,
+                };
+                Some(DynamicFilterConsumer::LocalParquetSource { source_node_id })
+            },
+            DynamicFilterConsumer::HashJoinProbe { join_node_id, probe_side } => {
+                Some(DynamicFilterConsumer::HashJoinProbe {
+                    join_node_id: self.endpoint(*join_node_id)?,
+                    probe_side: *probe_side,
+                })
+            },
+            DynamicFilterConsumer::Filter { filter_node_id } => {
+                Some(DynamicFilterConsumer::Filter { filter_node_id: self.endpoint(*filter_node_id)? })
+            },
+        }
+    }
+
+    /// A placed source's reader holds no static predicate, so a payload that
+    /// would have merged with it, or stayed out of the reader because of it,
+    /// becomes the reader's whole predicate, as route discovery lowers a
+    /// route into a source without one.
+    fn consumer_lowering(
+        &self,
+        consumer: &DynamicFilterConsumer,
+        lowering: DynamicFilterConsumerLowering,
+    ) -> DynamicFilterConsumerLowering {
+        match (consumer, lowering) {
+            (
+                DynamicFilterConsumer::LocalParquetSource { source_node_id },
+                DynamicFilterConsumerLowering::MergedReaderPredicate
+                | DynamicFilterConsumerLowering::SkippedUnsupportedStaticPredicateMix,
+            ) if self.placed.contains_key(source_node_id) => DynamicFilterConsumerLowering::ReaderPredicate,
+            _ => lowering,
+        }
     }
 }

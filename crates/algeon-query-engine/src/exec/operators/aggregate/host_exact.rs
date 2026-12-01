@@ -40,14 +40,12 @@ use arrow::{
 use cudf::hash::{FastHashMap, fast_hash_map_with_capacity};
 
 use super::{
-    AggregateExecutionStage, AggregateExpr, AggregateFunction, AggregateSpec, AggregateStrategyExecutionOptions,
-    ArrowDataType, DataFrame, ExecutionContext, ExecutionMetrics, Expr, GpuDataFrame, GpuResultHandle, LiteralValue,
-    NodeId, QueryError, QueryErrorCode, RecordBatch, Result, StatisticalAggregateExecutionMode,
+    AggregateExecutionStage, AggregateExpr, AggregateFunction, AggregateSpec, ArrowDataType, DataFrame,
+    ExecutionContext, ExecutionMetrics, Expr, GpuDataFrame, GpuResultHandle, LiteralValue, NodeId, QueryError,
+    QueryErrorCode, RecordBatch, Result, StatisticalAggregateExecutionMode,
     add_floating_statistical_aggregate_contract_facts, cudf_query_error, global_count_star_expr,
     lower_named_column_expr,
-    partial_strategy::{
-        add_aggregate_strategy_execution_option_facts, add_partial_aggregate_input_evidence_facts, reduction_ratio_ppm,
-    },
+    partial_strategy::{add_partial_aggregate_input_evidence_facts, reduction_ratio_ppm},
     schema_with_datafusion_order_columns, sort_by_datafusion_order_if_present,
 };
 use crate::prepared::{
@@ -365,7 +363,6 @@ pub(super) fn execute_datafusion_exact_host_aggregate(
     let (frame, schema) = prepare_datafusion_exact_host_aggregate_input_frame(context, input, input_schema, metrics)?;
     let batch = materialize_datafusion_exact_host_aggregate_input(context, frame, schema)?;
     let output_batch = execute_datafusion_exact_host_aggregate_batch(
-        context,
         node_id,
         spec,
         &batch,
@@ -410,7 +407,6 @@ pub(in crate::exec) fn materialize_datafusion_exact_host_aggregate_input(
 /// when a group key type or an aggregate has no exact accumulator, and `UnsupportedExpression`
 /// when an aggregate argument is neither a prepared column nor a literal.
 pub(in crate::exec) fn execute_datafusion_exact_host_aggregate_batch(
-    context: &ExecutionContext,
     node_id: Option<NodeId>,
     spec: &AggregateSpec,
     batch: &RecordBatch,
@@ -543,7 +539,6 @@ pub(in crate::exec) fn execute_datafusion_exact_host_aggregate_batch(
     record_datafusion_exact_floating_statistical_aggregate_strategy_decision(
         metrics,
         node_id.map(|id| id.to_string()),
-        context.aggregate_strategy_execution_options(),
         spec,
         batch.schema().as_ref(),
         row_count as u64,
@@ -578,14 +573,9 @@ pub(in crate::exec) fn upload_datafusion_exact_host_aggregate_output(
 /// Records the strategy row for the host path. Fields that describe GPU strategy choices carry
 /// fixed placeholders (`unknown`, `none`, `not_applicable`) because this path selects no GPU
 /// strategy.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "strategy-decision facts are reported individually; grouping them would be a metrics DTO"
-)]
 fn record_datafusion_exact_floating_statistical_aggregate_strategy_decision(
     metrics: &ExecutionMetrics,
     node_id: Option<String>,
-    aggregate_strategy_options: AggregateStrategyExecutionOptions,
     spec: &AggregateSpec,
     input_schema: &ArrowSchema,
     input_rows: u64,
@@ -627,35 +617,13 @@ fn record_datafusion_exact_floating_statistical_aggregate_strategy_decision(
         ("groupby_elapsed_ns", "0".to_string()),
         ("decode_elapsed_ns", "0".to_string()),
         ("strategy_operator_elapsed_ns", "0".to_string()),
-        ("encoded_key_partial_cost_model", "none".to_string()),
-        ("encoded_key_partial_cost_model_status", "not_applicable".to_string()),
-        ("encoded_key_partial_selection_reason", "floating_statistical_exact_host_path".to_string()),
-        ("encoded_key_partial_reduction_ratio_threshold_ppm", "0".to_string()),
-        ("encoded_key_partial_prior_reduction_ratio_ppm", "0".to_string()),
-        ("encoded_key_partial_prior_strategy", "none".to_string()),
-        (
-            "prepared_sort_groupby_rejected_reason",
-            "prepared_sort_groupby_floating_statistical_aggregate_unsupported".to_string(),
-        ),
-        ("prepared_sort_groupby_contract_status", "blocked_by_shape_or_stage".to_string()),
-        ("prepared_sort_groupby_required_contract", "prepared_sort_groupby_execution_contract".to_string()),
-        ("prepared_sort_groupby_cost_model", "exact_grouped_key_facts_required".to_string()),
-        ("prepared_sort_groupby_cost_model_status", "not_applicable".to_string()),
-        ("prepared_sort_groupby_selection_reason", "capability_rejected".to_string()),
-        ("prepared_sort_groupby_num_groups", "unknown".to_string()),
-        ("prepared_sort_groupby_grouped_key_output_bytes", "unknown".to_string()),
-        ("prepared_sort_groupby_max_group_size", "unknown".to_string()),
-        (
-            "rejected_candidate_strategies",
-            "prepared_sort_groupby:prepared_sort_groupby_floating_statistical_aggregate_unsupported".to_string(),
-        ),
+        ("rejected_candidate_strategies", "none".to_string()),
     ]);
     add_floating_statistical_aggregate_contract_facts(
         &mut facts,
         spec,
         StatisticalAggregateExecutionMode::DataFusionExactHostWelford,
     );
-    add_aggregate_strategy_execution_option_facts(&mut facts, aggregate_strategy_options);
     if let Some(extra_strategy_facts) = extra_strategy_facts {
         add_filtered_materialization_facts(&mut facts, extra_strategy_facts);
     }
@@ -701,7 +669,6 @@ fn add_filtered_materialization_facts(
 #[cfg(test)]
 mod tests {
     use arrow::datatypes::{Field, Schema};
-    use query_runtime::runtime::StandaloneConfig;
 
     use super::*;
 
@@ -728,10 +695,9 @@ mod tests {
     }
 
     fn run_exact_host_aggregate(spec: &AggregateSpec, batch: &RecordBatch, output_fields: Vec<Field>) -> RecordBatch {
-        let context = ExecutionContext::standalone(StandaloneConfig::default()).expect("execution context builds");
         let output_schema = Arc::new(Schema::new(output_fields));
         let metrics = ExecutionMetrics::detached("exact-host-aggregate");
-        execute_datafusion_exact_host_aggregate_batch(&context, None, spec, batch, &output_schema, &metrics, None)
+        execute_datafusion_exact_host_aggregate_batch(None, spec, batch, &output_schema, &metrics, None)
             .expect("exact host aggregate executes")
     }
 

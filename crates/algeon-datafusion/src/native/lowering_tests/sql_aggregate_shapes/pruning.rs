@@ -22,7 +22,7 @@ async fn default_sql_pushed_predicate_prunes_native_row_groups_from_metadata() {
     assert!(result.source_diagnostics[0].selected_row_groups.unwrap() < total_row_groups);
 
     let source = native_local_parquet_source(result.selected_plan());
-    assert!(source.reader_predicate.is_none());
+    assert!(source.reader_predicate.is_some());
     assert_eq!(source.files[0].row_groups.as_deref(), Some(&[2, 3][..]));
     assert_eq!(source.diagnostics.selected_row_groups, Some(2));
     assert_eq!(source.selected_row_group_count(), 2);
@@ -156,10 +156,10 @@ async fn direct_friendly_sql_date_conjunction_prunes_native_row_groups_from_meta
     assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert_eq!(result.source_diagnostics[0].selected_row_groups, Some(3));
     let source = native_local_parquet_source(result.selected_plan());
-    assert!(source.reader_predicate.is_none());
+    assert!(source.reader_predicate.is_some());
     assert_eq!(source.files[0].row_groups.as_deref(), Some(&[0, 1, 2][..]));
     assert_eq!(source.selected_row_group_count(), 3);
-    assert_eq!(native_filter_exprs(result.selected_plan()).len(), 1);
+    assert!(native_filter_exprs(result.selected_plan()).is_empty(), "the reader predicate covers the filter");
 
     fs::remove_dir_all(dir).unwrap();
 }

@@ -126,19 +126,19 @@ fn native_runtime_pruning_cases_1() {
                 .expect("case runtime")
                 .block_on(native_runtime_median_aggregate_matches_cpu_single_stage_bounded_without_partials())
         }),
-        ("native_runtime_reader_pushdown_reduces_source_rows_and_retained_bytes", || {
+        ("native_runtime_selective_filter_reads_the_same_rows_with_filter_pushdown", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("case runtime")
-                .block_on(native_runtime_reader_pushdown_reduces_source_rows_and_retained_bytes())
+                .block_on(native_runtime_selective_filter_reads_the_same_rows_with_filter_pushdown())
         }),
-        ("native_runtime_decimal32_reader_pushdown_matches_post_scan", || {
+        ("native_runtime_decimal32_filter_reads_the_same_rows_with_filter_pushdown", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("case runtime")
-                .block_on(native_runtime_decimal32_reader_pushdown_matches_post_scan())
+                .block_on(native_runtime_decimal32_filter_reads_the_same_rows_with_filter_pushdown())
         }),
     ]);
 }
@@ -146,12 +146,12 @@ fn native_runtime_pruning_cases_1() {
 #[test]
 fn native_runtime_pruning_cases_2() {
     testing::run_named_cases(&[
-        ("native_runtime_decimal32_equality_reader_pushdown_matches_post_scan", || {
+        ("native_runtime_decimal32_equality_filter_reads_the_same_rows_with_filter_pushdown", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("case runtime")
-                .block_on(native_runtime_decimal32_equality_reader_pushdown_matches_post_scan())
+                .block_on(native_runtime_decimal32_equality_filter_reads_the_same_rows_with_filter_pushdown())
         }),
         ("native_runtime_pushed_predicate_source_limit_matches_cpu", || {
             TestRuntimeBuilder::new_current_thread()
@@ -422,89 +422,52 @@ async fn native_runtime_median_aggregate_matches_cpu_single_stage_bounded_withou
     fs::remove_dir_all(dir).unwrap();
 }
 
-async fn native_runtime_reader_pushdown_reduces_source_rows_and_retained_bytes() {
-    let dir = unique_temp_dir("algeon-datafusion-native-runtime-reader-pushdown-selective");
+async fn native_runtime_selective_filter_reads_the_same_rows_with_filter_pushdown() {
+    let dir = unique_temp_dir("algeon-datafusion-native-runtime-selective-filter");
     let path = dir.join("input.parquet");
     write_reader_pushdown_selective_parquet_file(&path);
 
-    let mut post_scan_config = SessionConfig::new();
-    post_scan_config.options_mut().execution.parquet.pushdown_filters = false;
-    let post_scan = execute_sql_native_query(&path, post_scan_config, SQL_SELECTIVE_READER_PUSHDOWN_QUERY).await;
-    let mut reader_pushdown_config = SessionConfig::new();
-    reader_pushdown_config.options_mut().execution.parquet.pushdown_filters = true;
-    let reader_pushdown =
-        execute_sql_native_query(&path, reader_pushdown_config, SQL_SELECTIVE_READER_PUSHDOWN_QUERY).await;
-
-    assert_batches_equal(&post_scan.output, &reader_pushdown.output);
-    assert_eq!(post_scan.predicate_disposition, "pruning_only");
-    assert_eq!(reader_pushdown.predicate_disposition, "reader_pushdown");
-    assert!(
-        reader_pushdown.input_rows < post_scan.input_rows,
-        "reader pushdown should reduce source rows: reader={} post_scan={}",
-        reader_pushdown.input_rows,
-        post_scan.input_rows
-    );
-    assert!(
-        reader_pushdown.max_task_retained_bytes < post_scan.max_task_retained_bytes,
-        "reader pushdown should reduce retained source bytes: reader={} post_scan={}",
-        reader_pushdown.max_task_retained_bytes,
-        post_scan.max_task_retained_bytes
-    );
+    assert_filter_pushdown_reads_the_same_rows(&path, SQL_SELECTIVE_READER_PUSHDOWN_QUERY).await;
 
     fs::remove_dir_all(dir).unwrap();
 }
 
-async fn native_runtime_decimal32_reader_pushdown_matches_post_scan() {
-    let dir = unique_temp_dir("algeon-datafusion-native-runtime-decimal32-reader-pushdown");
+async fn native_runtime_decimal32_filter_reads_the_same_rows_with_filter_pushdown() {
+    let dir = unique_temp_dir("algeon-datafusion-native-runtime-decimal32-filter");
     let path = dir.join("input.parquet");
     write_decimal32_reader_pushdown_parquet_file(&path);
 
-    let mut post_scan_config = SessionConfig::new();
-    post_scan_config.options_mut().execution.parquet.pushdown_filters = false;
-    let post_scan = execute_sql_native_query(&path, post_scan_config, SQL_DECIMAL32_READER_PUSHDOWN_QUERY).await;
-    let mut reader_pushdown_config = SessionConfig::new();
-    reader_pushdown_config.options_mut().execution.parquet.pushdown_filters = true;
-    let reader_pushdown =
-        execute_sql_native_query(&path, reader_pushdown_config, SQL_DECIMAL32_READER_PUSHDOWN_QUERY).await;
-
-    assert_batches_equal(&post_scan.output, &reader_pushdown.output);
-    assert_eq!(post_scan.predicate_disposition, "pruning_only");
-    assert_eq!(reader_pushdown.predicate_disposition, "reader_pushdown");
-    assert!(
-        reader_pushdown.input_rows < post_scan.input_rows,
-        "Decimal32-backed reader pushdown should reduce source rows: reader={} post_scan={}",
-        reader_pushdown.input_rows,
-        post_scan.input_rows
-    );
+    assert_filter_pushdown_reads_the_same_rows(&path, SQL_DECIMAL32_READER_PUSHDOWN_QUERY).await;
 
     fs::remove_dir_all(dir).unwrap();
 }
 
-async fn native_runtime_decimal32_equality_reader_pushdown_matches_post_scan() {
-    let dir = unique_temp_dir("algeon-datafusion-native-runtime-decimal32-equality-reader-pushdown");
+async fn native_runtime_decimal32_equality_filter_reads_the_same_rows_with_filter_pushdown() {
+    let dir = unique_temp_dir("algeon-datafusion-native-runtime-decimal32-equality-filter");
     let path = dir.join("input.parquet");
     write_decimal32_reader_pushdown_parquet_file(&path);
 
-    let mut post_scan_config = SessionConfig::new();
-    post_scan_config.options_mut().execution.parquet.pushdown_filters = false;
-    let post_scan =
-        execute_sql_native_query(&path, post_scan_config, SQL_DECIMAL32_EQUALITY_READER_PUSHDOWN_QUERY).await;
-    let mut reader_pushdown_config = SessionConfig::new();
-    reader_pushdown_config.options_mut().execution.parquet.pushdown_filters = true;
-    let reader_pushdown =
-        execute_sql_native_query(&path, reader_pushdown_config, SQL_DECIMAL32_EQUALITY_READER_PUSHDOWN_QUERY).await;
-
-    assert_batches_equal(&post_scan.output, &reader_pushdown.output);
-    assert_eq!(post_scan.predicate_disposition, "pruning_only");
-    assert_eq!(reader_pushdown.predicate_disposition, "reader_pushdown");
-    assert!(
-        reader_pushdown.input_rows < post_scan.input_rows,
-        "Decimal32-backed equality reader pushdown should reduce source rows: reader={} post_scan={}",
-        reader_pushdown.input_rows,
-        post_scan.input_rows
-    );
+    assert_filter_pushdown_reads_the_same_rows(&path, SQL_DECIMAL32_EQUALITY_READER_PUSHDOWN_QUERY).await;
 
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// A scan predicate runs in a native filter above the source whether
+/// DataFusion keeps its `FilterExec` (`pushdown_filters` off) or moves the
+/// predicate into the scan (on), so both sessions decode the same rows and
+/// return the same result.
+async fn assert_filter_pushdown_reads_the_same_rows(path: &std::path::Path, sql: &str) {
+    let mut observations = Vec::with_capacity(2);
+    for pushdown_filters in [false, true] {
+        let mut config = SessionConfig::new();
+        config.options_mut().execution.parquet.pushdown_filters = pushdown_filters;
+        observations.push(execute_sql_native_query(path, config, sql).await);
+    }
+    let [off, on] = observations.as_slice() else { unreachable!("two sessions ran") };
+    assert_batches_equal(&off.output, &on.output);
+    assert_eq!(off.predicate_disposition, "pruning_only");
+    assert_eq!(on.predicate_disposition, "pruning_only");
+    assert_eq!(off.input_rows, on.input_rows, "both sessions decode the same rows");
 }
 
 async fn native_runtime_pushed_predicate_source_limit_matches_cpu() {
@@ -520,7 +483,7 @@ async fn native_runtime_pushed_predicate_source_limit_matches_cpu() {
     let optimization = optimize_with_pruning_template(scan);
     assert_eq!(optimization.report.selected_count(), 1, "outcomes={:?}", optimization.report.outcomes());
     assert_eq!(optimization.report.not_selected_count(), 0, "outcomes={:?}", optimization.report.outcomes());
-    assert_eq!(optimization.source_diagnostics[0].predicate_disposition.as_str(), "reader_pushdown");
+    assert_eq!(optimization.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert!(optimization.source_diagnostics[0].rejected_features.is_empty());
     assert_algeon_native_exec(&optimization.plan, "pushed-predicate plan must rewrite to AlgeonNativeExec");
 
@@ -603,7 +566,7 @@ async fn native_runtime_bare_boolean_filter_stays_post_decode() {
     let optimization = optimize_with_pruning_template(native_physical_plan);
     assert_eq!(optimization.report.selected_count(), 1, "outcomes={:?}", optimization.report.outcomes());
     assert_eq!(optimization.report.not_selected_count(), 0, "outcomes={:?}", optimization.report.outcomes());
-    assert_eq!(optimization.source_diagnostics[0].predicate_disposition.as_str(), "native_post_scan_only");
+    assert_eq!(optimization.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert_algeon_native_exec(&optimization.plan, "bare-boolean plan must rewrite to AlgeonNativeExec");
 
     let native_batches = collect(Arc::clone(&optimization.plan), Arc::new(TaskContext::default())).await.unwrap();
@@ -620,7 +583,6 @@ struct NativeQueryObservation {
     output: Vec<RecordBatch>,
     predicate_disposition: String,
     input_rows: u64,
-    max_task_retained_bytes: u64,
 }
 
 async fn execute_sql_native_query(path: &std::path::Path, config: SessionConfig, sql: &str) -> NativeQueryObservation {
@@ -640,7 +602,6 @@ async fn execute_sql_native_query(path: &std::path::Path, config: SessionConfig,
         output,
         predicate_disposition: optimization.source_diagnostics[0].predicate_disposition.as_str().to_string(),
         input_rows: metric_usize(&metrics, "input_rows") as u64,
-        max_task_retained_bytes: metric_usize(&metrics, "max_task_retained_bytes") as u64,
     }
 }
 

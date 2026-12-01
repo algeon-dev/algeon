@@ -507,17 +507,6 @@ fn assert_grouped_high_cardinality_mixed_avg(context: &BackendQueryContext, grou
             && decision.facts.get("encode_elapsed_ns").map(String::as_str) == Some("0")
             && decision.facts.get("decode_elapsed_ns").map(String::as_str) == Some("0")
     }));
-    assert_eq!(
-        partial_strategy_rows[0].facts.get("encoded_key_partial_rejected_reason").map(String::as_str),
-        Some("encoded_key_partial_cost_model_small_input")
-    );
-    assert!(partial_strategy_rows[1..].iter().all(|decision| {
-        matches!(
-            decision.facts.get("encoded_key_partial_rejected_reason").map(String::as_str),
-            Some("encoded_key_partial_cost_model_small_input")
-                | Some("encoded_key_partial_cost_model_high_cardinality")
-        )
-    }));
     let QueryOutput::HostArrow(batch) = result.output() else {
         panic!("host sink should materialize one RecordBatch");
     };

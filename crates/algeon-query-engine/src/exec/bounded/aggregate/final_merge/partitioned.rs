@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use super::{
     AggregateExecutionStage, BoundedExecutionAttempt, BoundedPlan, CommittedPartial,
-    CompiledIncrementalPartitionedMerge, ExecutionContext, ExecutionMetrics, Instant, PartitionedFinalMergeTopKStats,
-    Result, aggregate_strategy_capability_decision, apply_partitioned_final_merge_topk,
+    CompiledIncrementalPartitionedMerge, ExecutionMetrics, Instant, PartitionedFinalMergeTopKStats, Result,
+    aggregate_strategy_capability_decision, apply_partitioned_final_merge_topk,
     concatenate_partitioned_final_merge_outputs, execute_compiled_bounded_aggregate_from_empty_input,
     execute_final_aggregate_projection, observe_device_memory_bytes, partitioned_final_merge_topk_candidate,
     record_grouped_aggregate_strategy_decision,
@@ -78,7 +78,6 @@ pub(in crate::exec::bounded::aggregate) fn execute_incremental_source_adjacent_f
         ]);
     }
     record_partitioned_final_merge_strategy(
-        execution.context(),
         bounded,
         states.input_rows,
         output_rows,
@@ -100,7 +99,6 @@ pub(in crate::exec::bounded::aggregate) fn execute_incremental_source_adjacent_f
     reason = "strategy-decision facts are reported individually; grouping them would be a metrics DTO"
 )]
 fn record_partitioned_final_merge_strategy(
-    context: &ExecutionContext,
     bounded: &BoundedPlan<'_>,
     input_rows: u64,
     output_rows: u64,
@@ -133,9 +131,6 @@ fn record_partitioned_final_merge_strategy(
         metrics,
         Some(bounded.aggregate_id.to_string()),
         AggregateExecutionStage::FinalMerge,
-        context.aggregate_strategy_execution_options(),
-        &bounded.aggregate.0.spec,
-        bounded.aggregate_input_schema,
         input_rows,
         output_rows,
         decision,

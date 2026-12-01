@@ -44,7 +44,7 @@ use crate::exec::{
     },
     operators::{
         PartialAggregateInputEvidence, execute_gpu_native_statistical_final_merge_with_budget,
-        execute_gpu_native_statistical_partial_aggregate_with_budget, partial_aggregate_source_chunk_fingerprint,
+        execute_gpu_native_statistical_partial_aggregate_with_budget,
         should_execute_gpu_native_statistical_partial_aggregate,
     },
     retry::RetryLimits,
@@ -343,7 +343,6 @@ pub(in crate::exec::bounded) fn execute_compiled_source_aggregate_chunk(
     let mut partials = Vec::new();
     let source_row_groups = stream.execute_chunk(execution, chunk, &mut |chunk, attempt, input, execution| {
         let evidence = PartialAggregateInputEvidence {
-            source_chunk_fingerprint: partial_aggregate_source_chunk_fingerprint(std::slice::from_ref(chunk)),
             source_adjacent_partial: stream.has_stages(),
             source_chunk_row_group_count: observed_chunk_row_group_count(chunk)
                 .unwrap_or_else(|| chunk.row_group_count()) as u64,

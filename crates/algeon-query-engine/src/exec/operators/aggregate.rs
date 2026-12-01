@@ -29,8 +29,7 @@ use std::{
 use arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use query_planning::{
     capability::{
-        AggregateExecutionStage, AggregateExecutionStrategy, AggregateStrategyCandidateRejection,
-        AggregateStrategyCapabilityDecision, AggregateStrategyExecutionOptions, aggregate_strategy_capability_decision,
+        AggregateExecutionStage, AggregateStrategyCapabilityDecision, aggregate_strategy_capability_decision,
     },
     mode::StatisticalAggregateExecutionMode,
     util::fnv1a64,
@@ -54,7 +53,6 @@ use super::{
 };
 use crate::{
     chunk::SourceChunk,
-    exec::retry::is_retryable_resource_error,
     materialization_sizing::{PER_COLUMN_ALIGNMENT_PADDING_BYTES, STRING_OFFSET_BYTES_CONSERVATIVE},
 };
 
@@ -66,7 +64,6 @@ mod filtered_segment_policy;
 mod groupby;
 mod grouping_sets;
 mod host_exact;
-mod partial_execute;
 mod partial_strategy;
 mod statistical;
 #[cfg(test)]
@@ -92,16 +89,7 @@ pub(in crate::exec) use host_exact::{
     execute_datafusion_exact_host_aggregate_batch, materialize_datafusion_exact_host_aggregate_input,
     prepare_datafusion_exact_host_aggregate_input_frame, upload_datafusion_exact_host_aggregate_output,
 };
-use partial_execute::{
-    execute_encoded_key_partial_aggregate_with_budget, execute_prepared_sort_groupby_partial_aggregate_with_budget,
-    execute_prepared_sort_groupby_single_aggregate_with_budget, prepare_prepared_sort_groupby_with_budget,
-};
-use partial_strategy::{
-    add_prepared_sort_groupby_facts, prepared_sort_groupby_should_select_for_runtime_facts,
-    reject_prepared_sort_groupby_for_runtime_facts, select_partial_aggregate_strategy_decision_with_options,
-    select_prepared_sort_groupby_for_runtime_facts, source_adjacent_prepared_sort_groupby_runtime_candidate,
-    source_chunk_structural_part,
-};
+use partial_strategy::source_chunk_structural_part;
 pub(in crate::exec) use partial_strategy::{
     record_default_grouped_aggregate_strategy_decision, record_grouped_aggregate_strategy_decision,
 };
@@ -118,8 +106,6 @@ pub(in crate::exec) use statistical::{
 /// Source/chunk evidence available at a partial aggregate strategy decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::exec) struct PartialAggregateInputEvidence {
-    /// Stable fingerprint of the source chunks that fed this partial aggregate.
-    pub(in crate::exec) source_chunk_fingerprint: Option<u64>,
     /// True when this partial aggregate consumes output from source-local stages.
     pub(in crate::exec) source_adjacent_partial: bool,
     pub(in crate::exec) source_chunk_row_group_count: u64,
@@ -145,8 +131,7 @@ pub(in crate::exec) struct PartialAggregateInputEvidence {
 }
 
 /// Hashes the identity and read shape of `chunks` (source node, file, row groups, read columns
-/// and size estimates, in order) into the `source_chunk_fingerprint` strategy fact. `None` for
-/// an empty slice.
+/// and size estimates, in order). `None` for an empty slice.
 pub(in crate::exec) fn partial_aggregate_source_chunk_fingerprint(chunks: &[SourceChunk]) -> Option<u64> {
     if chunks.is_empty() {
         return None;
@@ -269,7 +254,6 @@ pub(in crate::exec) fn execute_aggregate(
         context,
         None,
         &spec,
-        &prepared_input_schema,
         input_rows,
         output_rows,
         aggregate_strategy_capability_decision(&spec, prepared_input_schema.as_ref(), AggregateExecutionStage::Single),
@@ -300,8 +284,8 @@ pub(in crate::exec) fn execute_aggregate_with_budget(
 /// (`filtered_global.rs`, `filtered_grouped.rs`) and this function returns from that branch.
 /// Otherwise the single-pass decision is kept and recorded with the later strategy facts, also
 /// when input preparation or the groupby fails. A grouped aggregate without grouping sets then
-/// selects a groupby strategy; `PreparedSortGroupby` returns early and every other choice runs
-/// the libcudf groupby here. `node_id` ties the recorded decisions to the plan node.
+/// records a strategy decision and runs the libcudf groupby here. `node_id` ties the recorded
+/// decisions to the plan node.
 #[expect(
     clippy::too_many_arguments,
     reason = "aggregate occurrence inputs (spec, schemas, token, evidence) are distinct domain values"
@@ -370,11 +354,8 @@ pub(in crate::exec) fn execute_aggregate_with_budget_for_node(
                 Err(error) => {
                     record_filtered_grouped_segmented_failure(
                         metrics,
-                        context,
                         node_id,
                         AggregateExecutionStage::Single,
-                        &node.spec,
-                        input_schema,
                         input_rows,
                         None,
                         failure_decision,
@@ -402,25 +383,13 @@ pub(in crate::exec) fn execute_aggregate_with_budget_for_node(
         Ok(prepared) => prepared,
         Err(error) => {
             if let Some(decision) = filtered_global_strategy {
-                record_filtered_global_aggregate_single_pass(
-                    metrics,
-                    context,
-                    node_id,
-                    &node.spec,
-                    input_schema,
-                    input_rows,
-                    0,
-                    decision,
-                );
+                record_filtered_global_aggregate_single_pass(metrics, node_id, input_rows, 0, decision);
             }
             if let Some(decision) = filtered_grouped_strategy {
                 record_filtered_grouped_single_pass(
                     metrics,
-                    context,
                     node_id,
                     AggregateExecutionStage::Single,
-                    &node.spec,
-                    input_schema,
                     input_rows,
                     0,
                     None,
@@ -444,16 +413,7 @@ pub(in crate::exec) fn execute_aggregate_with_budget_for_node(
             Ok(output) => output,
             Err(error) => {
                 if filtered_global_exact_host && let Some(decision) = filtered_global_strategy {
-                    record_filtered_global_aggregate_single_pass(
-                        metrics,
-                        context,
-                        node_id,
-                        &node.spec,
-                        input_schema,
-                        input_rows,
-                        0,
-                        decision,
-                    );
+                    record_filtered_global_aggregate_single_pass(metrics, node_id, input_rows, 0, decision);
                 }
                 return Err(error);
             },
@@ -484,16 +444,7 @@ pub(in crate::exec) fn execute_aggregate_with_budget_for_node(
             Ok(output) => output,
             Err(error) => {
                 if let Some(decision) = filtered_global_strategy {
-                    record_filtered_global_aggregate_single_pass(
-                        metrics,
-                        context,
-                        node_id,
-                        &node.spec,
-                        input_schema,
-                        input_rows,
-                        0,
-                        decision,
-                    );
+                    record_filtered_global_aggregate_single_pass(metrics, node_id, input_rows, 0, decision);
                 }
                 return Err(error);
             },
@@ -501,10 +452,7 @@ pub(in crate::exec) fn execute_aggregate_with_budget_for_node(
         if let Some(decision) = filtered_global_strategy {
             record_filtered_global_aggregate_single_pass(
                 metrics,
-                context,
                 node_id,
-                &node.spec,
-                input_schema,
                 input_rows,
                 output.num_rows() as u64,
                 decision,
@@ -531,11 +479,8 @@ pub(in crate::exec) fn execute_aggregate_with_budget_for_node(
             if let Some(decision) = filtered_grouped_strategy {
                 record_filtered_grouped_single_pass(
                     metrics,
-                    context,
                     node_id,
                     AggregateExecutionStage::Single,
-                    &node.spec,
-                    input_schema,
                     input_rows,
                     0,
                     None,
@@ -554,39 +499,12 @@ pub(in crate::exec) fn execute_aggregate_with_budget_for_node(
     let overrides = exec_runtime.exec();
     let input_rows = frame.num_rows() as u64;
     let selection_timer = Instant::now();
-    let mut capability_decision =
+    let mut decision =
         aggregate_strategy_capability_decision(&spec, prepared_input_schema.as_ref(), AggregateExecutionStage::Single);
     if let Some(filtered_grouped_strategy) = &filtered_grouped_strategy {
-        apply_filtered_grouped_materialization_facts(&mut capability_decision, filtered_grouped_strategy);
+        apply_filtered_grouped_materialization_facts(&mut decision, filtered_grouped_strategy);
     }
-    let aggregate_strategy_options = context.aggregate_strategy_execution_options();
-    let decision = select_partial_aggregate_strategy_decision_with_options(
-        capability_decision,
-        node_id,
-        &spec,
-        prepared_input_schema.as_ref(),
-        input_rows,
-        None,
-        aggregate_strategy_options,
-        metrics,
-    );
     let selection_elapsed = selection_timer.elapsed();
-    if decision.selected_strategy == AggregateExecutionStrategy::PreparedSortGroupby {
-        return execute_prepared_sort_groupby_single_aggregate_with_budget(
-            context,
-            node_id,
-            frame,
-            spec,
-            prepared_input_schema,
-            output_schema,
-            aggregate,
-            expected_output_names,
-            decision,
-            selection_elapsed,
-            token,
-            metrics,
-        );
-    }
     let timer = Instant::now();
     let mut output = match execute_groupby_aggregate_with_budget_observed(
         Some(context),
@@ -605,7 +523,6 @@ pub(in crate::exec) fn execute_aggregate_with_budget_for_node(
                 context,
                 node_id.map(|id| id.to_string()),
                 &spec,
-                &prepared_input_schema,
                 input_rows,
                 0,
                 decision,
@@ -633,7 +550,6 @@ pub(in crate::exec) fn execute_aggregate_with_budget_for_node(
         context,
         node_id.map(|id| id.to_string()),
         &spec,
-        &prepared_input_schema,
         input_rows,
         output_rows,
         decision,
@@ -663,7 +579,6 @@ fn record_single_grouped_aggregate_strategy_decision(
     context: &ExecutionContext,
     node_id: Option<String>,
     spec: &AggregateSpec,
-    input_schema: &ArrowSchemaRef,
     input_rows: u64,
     output_rows: u64,
     decision: AggregateStrategyCapabilityDecision,
@@ -675,7 +590,6 @@ fn record_single_grouped_aggregate_strategy_decision(
         context,
         node_id,
         spec,
-        input_schema,
         input_rows,
         output_rows,
         decision,
@@ -700,7 +614,6 @@ pub(in crate::exec::operators::aggregate) fn record_single_grouped_aggregate_str
     context: &ExecutionContext,
     node_id: Option<String>,
     spec: &AggregateSpec,
-    input_schema: &ArrowSchemaRef,
     input_rows: u64,
     output_rows: u64,
     mut decision: AggregateStrategyCapabilityDecision,
@@ -729,9 +642,6 @@ pub(in crate::exec::operators::aggregate) fn record_single_grouped_aggregate_str
         metrics,
         node_id,
         AggregateExecutionStage::Single,
-        context.aggregate_strategy_execution_options(),
-        spec,
-        input_schema,
         input_rows,
         output_rows,
         decision,
@@ -805,25 +715,13 @@ pub(in crate::exec) fn execute_partial_aggregate_with_budget(
         ) {
             Ok(output) => output,
             Err(error) => {
-                record_filtered_global_partial_single_pass(
-                    metrics,
-                    context,
-                    node_id,
-                    &node.spec,
-                    input_schema,
-                    0,
-                    input_evidence,
-                    decision,
-                );
+                record_filtered_global_partial_single_pass(metrics, node_id, 0, input_evidence, decision);
                 return Err(error);
             },
         };
         record_filtered_global_partial_single_pass(
             metrics,
-            context,
             node_id,
-            &node.spec,
-            input_schema,
             output.num_rows() as u64,
             input_evidence,
             decision,
@@ -844,7 +742,6 @@ pub(in crate::exec) fn execute_partial_aggregate_with_budget(
         if decision.use_segmented {
             let failure_decision = decision.clone();
             return match execute_segmented_filtered_grouped_partial_aggregate_with_budget(
-                context,
                 node_id,
                 &node.spec,
                 input_schema,
@@ -859,11 +756,8 @@ pub(in crate::exec) fn execute_partial_aggregate_with_budget(
                 Err(error) => {
                     record_filtered_grouped_segmented_failure(
                         metrics,
-                        context,
                         node_id,
                         AggregateExecutionStage::Partial,
-                        &node.spec,
-                        input_schema,
                         input_rows,
                         input_evidence,
                         failure_decision,
@@ -893,9 +787,8 @@ pub(in crate::exec) fn execute_partial_aggregate_with_budget(
 /// Partial aggregate of one chunk without row chunking.
 ///
 /// The prepared spec takes the first matching branch: global partial state when there are no
-/// group keys, the grouping-sets partial, and otherwise a strategy chosen from the capability
-/// decision and `input_evidence`. `EncodedKeyPartial` and `PreparedSortGroupby` return early;
-/// the default runs the libcudf groupby. `filtered_grouped_strategy` is the single-pass decision
+/// group keys, the grouping-sets partial, and otherwise the libcudf groupby, recorded with its
+/// capability decision and `input_evidence`. `filtered_grouped_strategy` is the single-pass decision
 /// of a grouped filtered aggregate and is recorded on the failure paths that precede a
 /// strategy record.
 #[expect(
@@ -928,11 +821,8 @@ fn execute_partial_aggregate_with_budget_single_pass(
             if let Some(decision) = filtered_grouped_strategy.cloned() {
                 record_filtered_grouped_single_pass(
                     metrics,
-                    context,
                     node_id,
                     AggregateExecutionStage::Partial,
-                    &node.spec,
-                    input_schema,
                     original_input_rows,
                     0,
                     input_evidence,
@@ -974,11 +864,8 @@ fn execute_partial_aggregate_with_budget_single_pass(
             if let Some(decision) = filtered_grouped_strategy.cloned() {
                 record_filtered_grouped_single_pass(
                     metrics,
-                    context,
                     node_id,
                     AggregateExecutionStage::Partial,
-                    &node.spec,
-                    input_schema,
                     original_input_rows,
                     0,
                     input_evidence,
@@ -991,112 +878,12 @@ fn execute_partial_aggregate_with_budget_single_pass(
     let expected_output_names = aggregate.output_names.clone();
     let input_rows = frame.num_rows() as u64;
     let selection_timer = Instant::now();
-    let mut capability_decision =
+    let mut decision =
         aggregate_strategy_capability_decision(&spec, prepared_input_schema.as_ref(), AggregateExecutionStage::Partial);
     if let Some(filtered_grouped_strategy) = filtered_grouped_strategy {
-        apply_filtered_grouped_materialization_facts(&mut capability_decision, filtered_grouped_strategy);
+        apply_filtered_grouped_materialization_facts(&mut decision, filtered_grouped_strategy);
     }
-    let aggregate_strategy_options = context.aggregate_strategy_execution_options();
-    let mut decision = select_partial_aggregate_strategy_decision_with_options(
-        capability_decision,
-        node_id,
-        &spec,
-        prepared_input_schema.as_ref(),
-        input_rows,
-        input_evidence,
-        aggregate_strategy_options,
-        metrics,
-    );
     let selection_elapsed = selection_timer.elapsed();
-    let mut prepared_partial_input = None;
-    let mut prepared_preflight_elapsed = Duration::ZERO;
-    // Strategy selection kept the default groupby for a source-adjacent chunk partitioned by group
-    // key. Prepared sort groupby can still pay off, depending on the group count, which only the
-    // prepared sort reveals. The preflight prepares it once under the token; a selected strategy
-    // reuses that prepared state and a rejected one drops it.
-    if source_adjacent_prepared_sort_groupby_runtime_candidate(
-        &decision,
-        input_rows,
-        input_evidence,
-        aggregate_strategy_options,
-    ) {
-        let preflight_timer = Instant::now();
-        match prepare_prepared_sort_groupby_with_budget(
-            context,
-            &frame,
-            &aggregate,
-            token,
-            metrics,
-            "query_engine.aggregate.prepare_partial.prepared_sort_groupby_runtime_preflight",
-        ) {
-            Ok((prepared, preflight_elapsed)) => {
-                let facts = prepared.prepared_facts();
-                add_prepared_sort_groupby_facts(
-                    &mut decision,
-                    facts.num_groups,
-                    facts.grouped_key_output_bytes,
-                    facts.max_group_size,
-                );
-                if prepared_sort_groupby_should_select_for_runtime_facts(
-                    &decision,
-                    input_rows,
-                    facts.num_groups,
-                    aggregate_strategy_options,
-                ) {
-                    decision = select_prepared_sort_groupby_for_runtime_facts(decision);
-                    prepared_partial_input = Some((prepared, preflight_elapsed));
-                } else {
-                    decision = reject_prepared_sort_groupby_for_runtime_facts(decision);
-                    prepared_preflight_elapsed = preflight_elapsed;
-                }
-            },
-            Err(error) => {
-                // Only a retryable resource failure declines the strategy, and the chunk then
-                // continues on the default groupby. Any other error fails the chunk.
-                let Some(declined) =
-                    decline_prepared_sort_groupby_runtime_preflight_for_resource_error(decision, &error)
-                else {
-                    return Err(error);
-                };
-                decision = declined;
-                prepared_preflight_elapsed = preflight_timer.elapsed();
-            },
-        }
-    }
-    if decision.selected_strategy == AggregateExecutionStrategy::EncodedKeyPartial {
-        return execute_encoded_key_partial_aggregate_with_budget(
-            context,
-            node_id,
-            frame,
-            spec,
-            prepared_input_schema,
-            aggregate_output_schema,
-            aggregate,
-            expected_output_names,
-            decision,
-            selection_elapsed,
-            input_evidence,
-            token,
-            metrics,
-        );
-    }
-    if decision.selected_strategy == AggregateExecutionStrategy::PreparedSortGroupby {
-        return execute_prepared_sort_groupby_partial_aggregate_with_budget(
-            context,
-            node_id,
-            frame,
-            spec,
-            prepared_input_schema,
-            aggregate_output_schema,
-            aggregate,
-            decision,
-            selection_elapsed,
-            input_evidence,
-            prepared_partial_input,
-            token,
-            metrics,
-        );
-    }
     let exec_runtime = context.runtime()?;
     let overrides = exec_runtime.exec();
     let timer = Instant::now();
@@ -1113,18 +900,15 @@ fn execute_partial_aggregate_with_budget_single_pass(
     ) {
         Ok(output) => output,
         Err(error) => {
-            let elapsed = timer.elapsed().saturating_add(prepared_preflight_elapsed);
-            let groupby_elapsed = groupby_timer.elapsed().saturating_add(prepared_preflight_elapsed);
+            let elapsed = timer.elapsed();
+            let groupby_elapsed = groupby_timer.elapsed();
             record_grouped_aggregate_strategy_decision(
                 metrics,
                 node_id.map(|id| id.to_string()),
                 AggregateExecutionStage::Partial,
-                context.aggregate_strategy_execution_options(),
-                &spec,
-                &prepared_input_schema,
                 input_rows,
                 0,
-                decision.clone(),
+                decision,
                 selection_elapsed,
                 Duration::ZERO,
                 groupby_elapsed,
@@ -1143,17 +927,14 @@ fn execute_partial_aggregate_with_budget_single_pass(
             error,
         )
     })?;
-    let elapsed = timer.elapsed().saturating_add(prepared_preflight_elapsed);
-    let groupby_elapsed = groupby_timer.elapsed().saturating_add(prepared_preflight_elapsed);
+    let elapsed = timer.elapsed();
+    let groupby_elapsed = groupby_timer.elapsed();
     let output_rows = output.num_rows() as u64;
     metrics.add_operator_time(elapsed);
     record_grouped_aggregate_strategy_decision(
         metrics,
         node_id.map(|id| id.to_string()),
         AggregateExecutionStage::Partial,
-        context.aggregate_strategy_execution_options(),
-        &spec,
-        &prepared_input_schema,
         input_rows,
         output_rows,
         decision,
@@ -1165,19 +946,4 @@ fn execute_partial_aggregate_with_budget_single_pass(
         input_evidence,
     );
     Ok(GpuDataFrame::new(output))
-}
-
-/// Marks the runtime preflight of prepared sort groupby as `declined_resource_error` when
-/// `error` is a retryable resource failure, and returns `None` for any other error. The decision
-/// keeps its `selected_strategy`, so the caller continues with the default groupby.
-fn decline_prepared_sort_groupby_runtime_preflight_for_resource_error(
-    mut decision: AggregateStrategyCapabilityDecision,
-    error: &QueryError,
-) -> Option<AggregateStrategyCapabilityDecision> {
-    if !is_retryable_resource_error(error) {
-        return None;
-    }
-    decision.facts.insert("prepared_sort_groupby_runtime_preflight_status", "declined_resource_error".to_string());
-    decision.facts.insert("prepared_sort_groupby_runtime_preflight_error_code", error.code().as_str().to_string());
-    Some(decision)
 }
