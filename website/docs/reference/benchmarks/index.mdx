@@ -487,6 +487,9 @@ device allocations. This benchmark profile sets its row-group cap directly.
 The server's [default chunk policy](../../integration/configuration.mdx#native-settings)
 derives its byte target from the admitted grant. Statistical aggregates use
 [`gpu_native_tolerant`](../../integration/configuration.mdx#native-settings).
+Each query runs as the only attempt, with the whole device as its grant and
+two source lanes taken from the profile's `max_source_reads_in_flight`; the
+server defaults to two attempts and `source_work_per_attempt = 1`.
 
 The datasets were generated with these recorded commands:
 
