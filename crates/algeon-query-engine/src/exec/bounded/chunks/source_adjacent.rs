@@ -54,6 +54,7 @@ pub(in crate::exec::bounded) fn bounded_source_adjacent_chunk_batches_for_work_w
     let max_batch_source_read_bytes = batching_policy.source_adjacent_raw_source_batch_target_bytes(
         context.memory_control_policy(),
         is_source_adjacent_grouped_aggregate(bounded),
+        work_width,
     );
     let batches = plan_source_chunk_batches(chunks, max_batch_source_read_bytes);
     if work_width <= 1 || batches.len() >= work_width {

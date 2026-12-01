@@ -334,12 +334,10 @@ void* query_domain_resource::allocate_impl(
                                    alignment};
   }
 
-  void* ptr = nullptr;
+  void* ptr                  = nullptr;
+  std::uint32_t trim_retries = 0;
   try {
-    if (cudf::rust::test_support::take_query_domain_allocation_failure(domain_id_)) {
-      throw rmm::out_of_memory{"injected query-domain physical allocation failure"};
-    }
-    ptr = view_.allocate(stream, bytes, alignment);
+    ptr = allocate_physical(stream, bytes, alignment, trim_retries);
   } catch (rmm::out_of_memory const&) {
     if (manager_allocation_limit_ != nullptr) { manager_allocation_limit_->release(aligned_bytes); }
     current_aligned_bytes_.fetch_sub(aligned_bytes);
@@ -351,7 +349,9 @@ void* query_domain_resource::allocate_impl(
                                    failure_identity(member),
                                    view_.pool_handle(),
                                    bytes,
-                                   alignment};
+                                   alignment,
+                                   -1,
+                                   trim_retries};
   } catch (...) {
     if (manager_allocation_limit_ != nullptr) { manager_allocation_limit_->release(aligned_bytes); }
     current_aligned_bytes_.fetch_sub(aligned_bytes);
@@ -382,6 +382,36 @@ void* query_domain_resource::allocate_impl(
   total_bytes_.fetch_add(bytes, std::memory_order_relaxed);
   total_allocations_.fetch_add(1, std::memory_order_relaxed);
   return ptr;
+}
+
+// The ledger has already admitted these bytes, so a pool failure means the
+// device's physical pages are held by the pool rather than by live
+// allocations: frees still ordered behind work on other streams, or free
+// blocks the pool cannot combine into one range of `bytes`. Several streams
+// of one query, or several queries, leave such blocks when their sizes differ.
+// A reclaim completes every pending free on the device and returns the
+// unused reservation, after which the pool can map the request. It runs at
+// most once per allocation and only on this failure path, because the device
+// synchronization stalls every stream on the device.
+void* query_domain_resource::allocate_physical(rmm::cuda_stream_view stream,
+                                               std::size_t bytes,
+                                               std::size_t alignment,
+                                               std::uint32_t& trim_retries)
+{
+  // An injected failure stands for physical exhaustion that a reclaim cannot
+  // cure, so it fails the retry as well.
+  bool const injected = cudf::rust::test_support::take_query_domain_allocation_failure(domain_id_);
+  try {
+    if (injected) { throw rmm::out_of_memory{"injected query-domain physical allocation failure"}; }
+    return view_.allocate(stream, bytes, alignment);
+  } catch (rmm::out_of_memory const&) {
+    // Fall through to one reclaim.
+  }
+  trim_retries = 1;
+  CUDF_CUDA_TRY(cudaDeviceSynchronize());
+  CUDF_CUDA_TRY(cudaMemPoolTrimTo(view_.pool_handle(), 0));
+  if (injected) { throw rmm::out_of_memory{"injected query-domain physical allocation failure"}; }
+  return view_.allocate(stream, bytes, alignment);
 }
 
 void query_domain_resource::deallocate_impl(

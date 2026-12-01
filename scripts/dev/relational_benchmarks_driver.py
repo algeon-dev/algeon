@@ -2,9 +2,8 @@
 """Relational benchmark driver behind the website's TPC-H, TPC-DS and server-load numbers.
 
 One run directory holds one build and every measurement the benchmarks page shows:
-TPC-H at SF100 on the sorted layout, SF100 in dbgen order (tpchgen's generation order,
-unsorted), SF500 on the sorted layout, TPC-DS SF100, and the server load matrix. Each
-stage writes DONE on success or STOP (with reasons) and the driver then exits non-zero.
+TPC-H at SF100 and SF500, TPC-DS SF100, and the server load matrix. Each stage writes
+DONE on success or STOP (with reasons) and the driver then exits non-zero.
 Re-running a stage skips a stage directory that holds DONE and refuses one that exists
 without it, except `server-load`, which resumes through server_load_driver.py.
 
@@ -18,10 +17,10 @@ RUNPATH names and the recorded library hashes are the ones the measurements load
 Prerequisites
   * A clean worktree: the build stage and every measurement stage stop on `git status
     --porcelain` output, on a HEAD change and on a binary or native library sha256 change.
-  * The four Parquet directories written by fixture/tpc-h/generate.py and
+  * The three Parquet directories written by fixture/tpc-h/generate.py and
     fixture/tpc-ds/generate.py, each with its _generation.json, one table per file:
-    --tpch-sf100-sorted, --tpch-sf100-dbgen-order (generated with --unsorted),
-    --tpch-sf500-sorted and --tpcds-sf100.
+    --tpch-sf100 and --tpch-sf500, written by tpcgen-cli as it generates them
+    (generate.py --variant raw --row-group-bytes 134217728), and --tpcds-sf100.
   * --host-facts: a JSON file with the hardware description and the TPC-DS `cpuSettings`
     (instanceType, cpu, cpuThreads, memoryGiB, gpu, gpuMemoryGB, gpuDriver, cudaToolkit,
     dataFusionVersion, cpuSettings, and any other fixed fact for the page). It must not
@@ -33,36 +32,35 @@ Prerequisites
 
 Commands (global options first, then the command)
   python3 scripts/dev/relational_benchmarks_driver.py --out-dir target/relational-benchmarks/RUN \\
-      --tpch-sf100-sorted DIR --tpch-sf100-dbgen-order DIR --tpch-sf500-sorted DIR \\
-      --tpcds-sf100 DIR --host-facts FILE run-all
+      --tpch-sf100 DIR --tpch-sf500 DIR --tpcds-sf100 DIR --host-facts FILE run-all
 
   build           clean-worktree check, release build of the three bench binaries,
                   algeon_server and algeon_tools; records HEAD, tree hash, cuDF revision,
                   binary sha256, the sha256 of libcudf.so and libcudf_rust.so as the bench
                   binary's RUNPATH resolves them, and a hardware probe
-  tpch ID         ID is sf100_sorted, sf100_dbgen_order or sf500_sorted; evicts the other
+  tpch ID         ID is sf100 or sf500; evicts the other
                   datasets from the page cache, runs the 22 queries one process each with
                   1 warm-up and 5 measured iterations, checks every row as it lands, then
                   writes layout.json (describe_layout) and page-cache.json
   tpcds           parity report, then the CPU and GPU runs of all 99 queries (1 warm-up,
                   5 measured iterations), layout.json and page-cache.json
-  server-load     server_load_driver.py stage and run-all on the sf100_sorted directory,
+  server-load     server_load_driver.py stage and run-all on the sf100 directory,
                   then server_load_analyze.py; stops when any run directory holds STOP
   check           the release gate below, printed as a list of reasons; exit 1 when any
-  website         check, environment.json, then the three website generators
-  run-all         build, tpch sf100_sorted, tpch sf100_dbgen_order, tpcds, tpch
-                  sf500_sorted, check, server-load, website (about 6.5 hours of GPU time)
+  website         check, environment.json, then the three website generators; with
+                  `website --only tpch` only the build and TPC-H stages are checked and only
+                  the TPC-H data file is written, so TPC-DS and server load keep their data
+  run-all         build, tpch sf100, tpcds, tpch sf500, check, server-load, website
 
 Release gate (a violated condition writes STOP and publishes no data file)
   * The worktree is not clean at the start or end of a stage, or HEAD or a binary sha256
     changed during the run.
   * A TPC-H row has planning_outcome other than selected, runtime_outcome other than
     succeeded, parity_status other than matched, or a sample count other than 5.
-  * An output_fingerprint or output row count differs between sf100_sorted and
-    sf100_dbgen_order.
   * A TPC-DS parity row is not matched, or a measured timing row did not succeed.
   * describe_layout finds a manifest and footer mismatch, or the manifest is not the
-    expected layout and scale factor.
+    expected layout and scale factor; a TPC-H manifest must also name the tpchgen-rs
+    writer and the 134217728 row-group bytes of the recorded generation command.
   * A server-load run directory holds STOP.
   * `git diff X HEAD` is not empty over crates, components, fixture, scripts, Cargo.toml
     and Cargo.lock, where X is the measured revision. Any code change means a full re-run.
@@ -76,8 +74,8 @@ Output layout under --out-dir
   server-load-environment.json written by `website` for the server-load generator
 
 Every option except the command also reads an environment variable (RELATIONAL_BENCH_OUT,
-RELATIONAL_BENCH_TPCH_SF100_SORTED, RELATIONAL_BENCH_TPCH_SF100_DBGEN_ORDER,
-RELATIONAL_BENCH_TPCH_SF500_SORTED, RELATIONAL_BENCH_TPCDS_SF100, RELATIONAL_BENCH_HOST_FACTS).
+RELATIONAL_BENCH_TPCH_SF100, RELATIONAL_BENCH_TPCH_SF500, RELATIONAL_BENCH_TPCDS_SF100,
+RELATIONAL_BENCH_HOST_FACTS).
 """
 import argparse, datetime, hashlib, json, os, signal, subprocess, sys
 from pathlib import Path
@@ -101,12 +99,14 @@ CODE_PATHS = ('crates', 'components', 'fixture', 'scripts', 'Cargo.toml', 'Cargo
 WARMUPS = 1
 ITERATIONS = 5
 TPCH_QUERIES = [f'q{i:02d}' for i in range(1, 23)]
-# id: (scale factor, expected manifest layout, extra generate.py flags)
-TPCH_DATASETS = {
-    'sf100_sorted': (100, 'single_file_per_table_sorted_row_groups', ''),
-    'sf100_dbgen_order': (100, 'single_file_per_table_unsorted', ' --unsorted'),
-    'sf500_sorted': (500, 'single_file_per_table_sorted_row_groups', ''),
-}
+# id: scale factor
+TPCH_DATASETS = {'sf100': 100, 'sf500': 500}
+# The generate.py flags of both TPC-H datasets and the manifest fields describe_layout must
+# report for them. tpcgen-cli keeps generation order and writes every column REQUIRED;
+# --row-group-bytes is its approximate uncompressed row-group size.
+TPCH_ROW_GROUP_BYTES = 128 * 1024 * 1024
+TPCH_GENERATION_FLAGS = f'--variant raw --row-group-bytes {TPCH_ROW_GROUP_BYTES}'
+TPCH_MANIFEST = {'layout': 'single_file_per_table_unsorted', 'writer': 'tpchgen-rs', 'row_group_bytes': TPCH_ROW_GROUP_BYTES}
 TPCDS_LAYOUT = 'single_file_per_table_sorted_row_groups'
 TPCDS_QUERY_COUNT = 99
 QUERY_TIMEOUT_SECONDS = 3 * 3600
@@ -352,12 +352,12 @@ def sample_count(text):
 
 
 def check_tpch_query(path, query):
-    """Reasons a TPC-H qNN.tsv cannot be published; the row is returned for later checks."""
+    """Reasons a TPC-H qNN.tsv cannot be published."""
     if not Path(path).exists():
-        return [f'{path} is missing'], None
+        return [f'{path} is missing']
     meta, rows = read_tsv(path)
     if len(rows) != 1 or rows[0].get('query_id') != query:
-        return [f'{path} holds {len(rows)} rows, expected one row for {query}'], None
+        return [f'{path} holds {len(rows)} rows, expected one row for {query}']
     row = rows[0]
     reasons = []
     for key, wanted in (('tpch_benchmark_wall_time_boundary', 'sql_planning_and_collect'),
@@ -373,44 +373,28 @@ def check_tpch_query(path, query):
     for column in ('cpu_wall_ms_samples', 'native_wall_ms_samples'):
         if sample_count(row.get(column)) != ITERATIONS:
             reasons.append(f'{query}: {column} holds {sample_count(row.get(column))} samples, expected {ITERATIONS}')
-    return reasons, row
+    return reasons
 
 
 def check_tpch_dataset(dataset_id):
     directory = stage_dir('tpch', dataset_id)
-    reasons, rows = [], {}
+    reasons = []
     for query in TPCH_QUERIES:
-        query_reasons, row = check_tpch_query(directory / f'{query}.tsv', query)
-        reasons += query_reasons
-        if row is not None:
-            rows[query] = row
-    scale, layout_name, _ = TPCH_DATASETS[dataset_id]
-    reasons += check_layout_file(directory / 'layout.json', layout_name, scale)
-    return reasons, rows
+        reasons += check_tpch_query(directory / f'{query}.tsv', query)
+    return reasons + check_layout_file(directory / 'layout.json', tpch_manifest(dataset_id))
 
 
-def check_layout_file(path, layout_name, scale):
+def tpch_manifest(dataset_id):
+    return {**TPCH_MANIFEST, 'scale_factor': TPCH_DATASETS[dataset_id]}
+
+
+def check_layout_file(path, expected):
+    """Reasons the `_generation.json` manifest in a layout.json differs from the `expected` fields."""
     if not Path(path).exists():
         return [f'{path} is missing']
     generation = json.loads(Path(path).read_text())['generation']
-    reasons = []
-    if generation.get('layout') != layout_name:
-        reasons.append(f'{path}: manifest layout {generation.get("layout")}, expected {layout_name}')
-    if scale is not None and generation.get('scale_factor') != scale:
-        reasons.append(f'{path}: manifest scale_factor {generation.get("scale_factor")}, expected {scale}')
-    return reasons
-
-
-def check_dbgen_order_matches_sorted(sorted_rows, dbgen_rows):
-    reasons = []
-    for query in TPCH_QUERIES:
-        a, b = sorted_rows.get(query), dbgen_rows.get(query)
-        if a is None or b is None:
-            continue
-        for column in ('output_fingerprint', 'cpu_output_rows', 'native_output_rows'):
-            if a.get(column) != b.get(column):
-                reasons.append(f'{query}: {column} differs between sf100_sorted ({a.get(column)}) and sf100_dbgen_order ({b.get(column)})')
-    return reasons
+    return [f'{path}: manifest {key} {generation.get(key)}, expected {value}'
+            for key, value in expected.items() if generation.get(key) != value]
 
 
 def check_tpcds(directory):
@@ -442,7 +426,7 @@ def check_tpcds(directory):
             for row in query_rows:
                 if row.get('outcome') != 'succeeded':
                     reasons.append(f'{name} {query} iteration {row.get("iteration")}: outcome={row.get("outcome")}')
-    return reasons + check_layout_file(directory / 'layout.json', TPCDS_LAYOUT, None)
+    return reasons + check_layout_file(directory / 'layout.json', {'layout': TPCDS_LAYOUT})
 
 
 def check_server_load(directory):
@@ -450,21 +434,22 @@ def check_server_load(directory):
     return [f'{stop.parent} holds STOP' for stop in stops]
 
 
-def check_all():
-    """Every release-gate reason over the run directory; empty when the data may be published."""
+def check_all(only=None):
+    """Every release-gate reason over the run directory; empty when the data may be published.
+
+    `only='tpch'` checks the build and TPC-H stages alone, for a run that refreshes only
+    the TPC-H data."""
     reasons = []
     if not stage_dir('build', 'DONE').exists():
         return ['the build stage has not finished']
     reasons += build_drift(load_build(), strict=False)
-    rows = {}
     for dataset_id in TPCH_DATASETS:
         if not stage_dir('tpch', dataset_id, 'DONE').exists():
             reasons.append(f'tpch/{dataset_id} has not finished')
             continue
-        dataset_reasons, rows[dataset_id] = check_tpch_dataset(dataset_id)
-        reasons += dataset_reasons
-    if 'sf100_sorted' in rows and 'sf100_dbgen_order' in rows:
-        reasons += check_dbgen_order_matches_sorted(rows['sf100_sorted'], rows['sf100_dbgen_order'])
+        reasons += check_tpch_dataset(dataset_id)
+    if only == 'tpch':
+        return reasons
     if stage_dir('tpcds', 'DONE').exists():
         reasons += check_tpcds(stage_dir('tpcds'))
     else:
@@ -526,10 +511,10 @@ def bench_env(extra):
 
 
 def cmd_tpch(dataset_id):
-    scale, _, flags = TPCH_DATASETS[dataset_id]
+    scale = TPCH_DATASETS[dataset_id]
     data = DATA[dataset_id]
     if data is None:
-        raise SystemExit(f'--tpch-{dataset_id.replace("_", "-")} is required for tpch {dataset_id}')
+        raise SystemExit(f'--tpch-{dataset_id} is required for tpch {dataset_id}')
     directory = stage_dir('tpch', dataset_id)
     if not begin(directory):
         return
@@ -539,7 +524,7 @@ def cmd_tpch(dataset_id):
         **TPCH_ENV,
         'ALGEON_TPCH_BENCH_ARTIFACT_DIR': str(directory / 'artifacts'),
         'ALGEON_TPCH_SCALE_FACTOR': f'sf{scale}',
-        'ALGEON_TPCH_GENERATION_COMMAND': f'python3 fixture/tpc-h/generate.py --scale {scale}{flags} --out {data}',
+        'ALGEON_TPCH_GENERATION_COMMAND': f'python3 fixture/tpc-h/generate.py --scale {scale} {TPCH_GENERATION_FLAGS} --out {data}',
     })
     (directory / 'artifacts').mkdir()
 
@@ -552,14 +537,14 @@ def cmd_tpch(dataset_id):
             rc = run_logged(cmd, directory / 'logs' / f'{query}.log', env=env, timeout=QUERY_TIMEOUT_SECONDS)
             if rc != 0:
                 finish(directory, [f'{query}: bench_one.sh returned {rc}; see {directory / "logs" / f"{query}.log"}'])
-            reasons, _ = check_tpch_query(tsv, query)
+            reasons = check_tpch_query(tsv, query)
             if reasons:
                 finish(directory, reasons)
 
     measure_page_cache(directory, data, body)
     reasons = write_layout(directory, data)
     if not reasons:
-        reasons = check_layout_file(directory / 'layout.json', TPCH_DATASETS[dataset_id][1], scale)
+        reasons = check_layout_file(directory / 'layout.json', tpch_manifest(dataset_id))
     finish(directory, reasons + build_drift(load_build(), strict=True))
 
 
@@ -604,9 +589,9 @@ def cmd_tpcds():
 
 
 def cmd_server_load():
-    data = DATA['sf100_sorted']
+    data = DATA['sf100']
     if data is None:
-        raise SystemExit('--tpch-sf100-sorted is required for server-load')
+        raise SystemExit('--tpch-sf100 is required for server-load')
     directory = stage_dir('server-load')
     if not begin(directory, resumable=True):
         return
@@ -646,8 +631,10 @@ def hardware_mismatches(facts, probe):
     return reasons
 
 
-def measured_date():
-    stages = [stage_dir('tpch', dataset_id) for dataset_id in TPCH_DATASETS] + [stage_dir('tpcds')]
+def measured_date(only=None):
+    stages = [stage_dir('tpch', dataset_id) for dataset_id in TPCH_DATASETS]
+    if only != 'tpch':
+        stages.append(stage_dir('tpcds'))
     return min((stage / 'STARTED').read_text().strip() for stage in stages)[:10]
 
 
@@ -685,12 +672,12 @@ def generator_commands(environment_path, server_environment_path, data_dir):
     ]
 
 
-def cmd_website(host_facts_path):
+def cmd_website(host_facts_path, only=None):
     facts = load_host_facts(host_facts_path)
     directory = stage_dir('website')
     if not begin(directory):
         return
-    reasons = check_all()
+    reasons = check_all(only)
     if reasons:
         finish(directory, reasons)
     build = load_build()
@@ -698,13 +685,17 @@ def cmd_website(host_facts_path):
     if reasons:
         finish(directory, reasons)
     environment = {**facts, 'sourceRevision': build['head'], 'cudfRevision': build['cudfRevision'], 'treeHash': build['treeHash'],
-                   'measuredAtUtcDate': measured_date(), 'worktreeChanges': False,
+                   'measuredAtUtcDate': measured_date(only), 'worktreeChanges': False,
                    'binarySha256': build['binarySha256'], 'nativeLibSha256': build['nativeLibSha256']}
     environment_path = OUT / 'environment.json'
     environment_path.write_text(json.dumps(environment, indent=1))
     server_environment_path = OUT / 'server-load-environment.json'
-    server_environment_path.write_text(json.dumps(server_load_environment(facts, environment), indent=1))
-    for cmd in generator_commands(environment_path, server_environment_path, ROOT / 'website/src/data'):
+    commands = generator_commands(environment_path, server_environment_path, ROOT / 'website/src/data')
+    if only == 'tpch':
+        commands = commands[:1]
+    else:
+        server_environment_path.write_text(json.dumps(server_load_environment(facts, environment), indent=1))
+    for cmd in commands:
         log(' '.join(cmd))
         rc = subprocess.run(cmd, cwd=ROOT).returncode
         if rc != 0:
@@ -721,18 +712,17 @@ def env_default(name, default=None):
 def configure(args):
     global OUT, DATA
     OUT = Path(args.out_dir).resolve()
-    DATA = {'sf100_sorted': args.tpch_sf100_sorted, 'sf100_dbgen_order': args.tpch_sf100_dbgen_order,
-            'sf500_sorted': args.tpch_sf500_sorted, 'tpcds_sf100': args.tpcds_sf100}
+    DATA = {'sf100': args.tpch_sf100, 'sf500': args.tpch_sf500, 'tpcds_sf100': args.tpcds_sf100}
     DATA = {key: (Path(value).absolute() if value else None) for key, value in DATA.items()}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--out-dir', default=env_default('RELATIONAL_BENCH_OUT', DEFAULT_OUT), help='run directory (default: %(default)s)')
-    ap.add_argument('--tpch-sf100-sorted', default=env_default('RELATIONAL_BENCH_TPCH_SF100_SORTED'), help='TPC-H SF100 sorted Parquet directory')
-    ap.add_argument('--tpch-sf100-dbgen-order', default=env_default('RELATIONAL_BENCH_TPCH_SF100_DBGEN_ORDER'),
-                    help='TPC-H SF100 Parquet directory in dbgen order (generated with --unsorted)')
-    ap.add_argument('--tpch-sf500-sorted', default=env_default('RELATIONAL_BENCH_TPCH_SF500_SORTED'), help='TPC-H SF500 sorted Parquet directory')
+    ap.add_argument('--tpch-sf100', default=env_default('RELATIONAL_BENCH_TPCH_SF100'),
+                    help=f'TPC-H SF100 Parquet directory (generate.py {TPCH_GENERATION_FLAGS})')
+    ap.add_argument('--tpch-sf500', default=env_default('RELATIONAL_BENCH_TPCH_SF500'),
+                    help=f'TPC-H SF500 Parquet directory (generate.py {TPCH_GENERATION_FLAGS})')
     ap.add_argument('--tpcds-sf100', default=env_default('RELATIONAL_BENCH_TPCDS_SF100'), help='TPC-DS SF100 Parquet directory')
     ap.add_argument('--host-facts', default=env_default('RELATIONAL_BENCH_HOST_FACTS'), help='JSON file with the hardware description and cpuSettings')
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -740,9 +730,10 @@ def main():
                        ('tpcds', 'parity report and the CPU and GPU runs of all 99 queries'),
                        ('server-load', 'server_load_driver.py stage and run-all, then server_load_analyze.py'),
                        ('check', 'print every release-gate reason; exit 1 when any'),
-                       ('website', 'check, write environment.json and run the three website generators'),
-                       ('run-all', 'build, the four dataset stages, check, server-load and website')):
+                       ('run-all', 'build, the three dataset stages, check, server-load and website')):
         sub.add_parser(name, help=text)
+    w = sub.add_parser('website', help='check, write environment.json and run the three website generators')
+    w.add_argument('--only', choices=['tpch'], help='check and publish only the build and TPC-H stages')
     t = sub.add_parser('tpch', help='TPC-H, one query per process')
     t.add_argument('dataset', choices=sorted(TPCH_DATASETS))
     a = ap.parse_args()
@@ -758,17 +749,16 @@ def main():
     elif a.cmd == 'check':
         cmd_check()
     elif a.cmd == 'website':
-        cmd_website(a.host_facts)
+        cmd_website(a.host_facts, a.only)
     elif a.cmd == 'run-all':
         missing = [name for name, path in (*DATA.items(), ('host_facts', a.host_facts)) if not path]
         if missing:
             raise SystemExit(f'run-all needs all dataset directories and --host-facts; missing {missing}')
         load_host_facts(a.host_facts)
         cmd_build()
-        for dataset_id in ('sf100_sorted', 'sf100_dbgen_order'):
-            cmd_tpch(dataset_id)
+        cmd_tpch('sf100')
         cmd_tpcds()
-        cmd_tpch('sf500_sorted')
+        cmd_tpch('sf500')
         cmd_server_load()
         cmd_website(a.host_facts)
         log('ALL_DONE')

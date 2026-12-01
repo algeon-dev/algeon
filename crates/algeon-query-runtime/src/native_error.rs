@@ -114,12 +114,14 @@ pub fn query_error_code_for_cudf_error(error: &cudf::Error) -> QueryErrorCode {
 }
 
 /// Converts the budget scope a cuDF error passed through into planning's
-/// backend-neutral memory context.
+/// backend-neutral memory context. The usage is the query memory domain's:
+/// the grant and the bytes every stream of the query held, which is what the
+/// grant bounds when execution lanes allocate at once.
 pub fn memory_failure(detail: &cudf::BudgetExhaustionDetail) -> MemoryFailure {
     MemoryFailure {
         boundary: Cow::Owned(detail.boundary().to_owned()),
         operation: Cow::Borrowed(detail.operation()),
-        usage: detail.usage().map(|usage| MemoryUsage {
+        usage: detail.query_usage().map(|usage| MemoryUsage {
             limit_bytes: usage.allocation_limit_bytes,
             peak_bytes: usage.peak_bytes,
             peak_aligned_bytes: usage.peak_aligned_bytes,

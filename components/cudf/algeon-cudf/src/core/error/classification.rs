@@ -182,7 +182,7 @@ mod allocation_attribution_tests {
     }
 
     fn budget_annotation_for_test() -> BudgetExhaustionDetail {
-        BudgetExhaustionDetail::new("test_boundary", TEST_OPERATION, None)
+        BudgetExhaustionDetail::new("test_boundary", TEST_OPERATION, None, None)
     }
 
     fn annotated(error: Error) -> Error {

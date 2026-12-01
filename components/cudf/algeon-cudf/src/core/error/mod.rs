@@ -11,7 +11,10 @@ use std::{borrow::Cow, error::Error as StdError, ffi::CStr, fmt, ptr::NonNull};
 
 use rapids_interop::{InteropError, InteropErrorKind};
 
-use crate::{core::memory::ReservationUsage, runtime};
+use crate::{
+    core::memory::{QueryMemoryDomainUsage, ReservationUsage},
+    runtime,
+};
 
 mod ffi;
 
@@ -57,14 +60,17 @@ struct ErrorInner {
 /// Budget scope an operation ran in when it failed, attached by budget-token
 /// execution.
 ///
-/// The member usage is a snapshot of the scope the error passed through; it
-/// does not prove that the query cap rejected an allocation. `usage` is absent
-/// when the scope could not be sampled.
+/// The usages are snapshots of the scope the error passed through; they do
+/// not prove that the query cap rejected an allocation. `usage` covers the
+/// stream member the operation ran on and `query_usage` the query memory
+/// domain, every member of the query together. Either is absent when it could
+/// not be sampled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetExhaustionDetail {
     boundary: Cow<'static, str>,
     operation: &'static str,
     usage: Option<ReservationUsage>,
+    query_usage: Option<QueryMemoryDomainUsage>,
 }
 
 impl BudgetExhaustionDetail {
@@ -72,8 +78,9 @@ impl BudgetExhaustionDetail {
         boundary: impl Into<Cow<'static, str>>,
         operation: &'static str,
         usage: Option<ReservationUsage>,
+        query_usage: Option<QueryMemoryDomainUsage>,
     ) -> Self {
-        Self { boundary: boundary.into(), operation, usage }
+        Self { boundary: boundary.into(), operation, usage, query_usage }
     }
 
     /// Stage boundary label of the budget request.
@@ -89,6 +96,12 @@ impl BudgetExhaustionDetail {
     /// Member counters, including the allocation limit the allocator enforced.
     pub fn usage(&self) -> Option<&ReservationUsage> {
         self.usage.as_ref()
+    }
+
+    /// Query memory domain counters: the grant and the bytes held by all of
+    /// the query's members, which share it.
+    pub fn query_usage(&self) -> Option<&QueryMemoryDomainUsage> {
+        self.query_usage.as_ref()
     }
 }
 

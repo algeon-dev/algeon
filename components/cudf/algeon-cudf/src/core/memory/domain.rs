@@ -362,6 +362,18 @@ impl StreamReservationLease {
         Ok(usage.into())
     }
 
+    /// Snapshot usage counters for the query memory domain this member
+    /// belongs to, across all of its members.
+    pub fn query_domain_usage(&self) -> Result<QueryMemoryDomainUsage> {
+        let _guard = DeviceGuard::new(self.manager.device())?;
+        let mut usage = cudf_sys::cudf_memory_resource_usage_t::default();
+        error::check_status_in(
+            unsafe { cudf_sys::cudf_reservation_query_domain_usage(self.reservation.raw(), &mut usage) },
+            "memory::stream_reservation_lease::query_domain_usage",
+        )?;
+        Ok(usage.into())
+    }
+
     /// Attach a sibling raw CUDA stream to the same query memory domain.
     ///
     /// `raw_stream` must be a live non-default CUDA stream on the manager device.

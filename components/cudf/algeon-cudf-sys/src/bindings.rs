@@ -2796,6 +2796,11 @@ unsafe extern "C" {
         reservation: cudf_reservation_handle,
         out: *mut cudf_memory_resource_usage_t,
     ) -> cudf_status_t;
+    #[doc = " Usage of the query memory domain the member belongs to, across all of the\n domain's members."]
+    pub fn cudf_reservation_query_domain_usage(
+        reservation: cudf_reservation_handle,
+        out: *mut cudf_memory_resource_usage_t,
+    ) -> cudf_status_t;
     pub fn cudf_reservation_detach(reservation: cudf_reservation_handle) -> cudf_status_t;
     #[doc = " Create a domain with an immutable grant and pool ceiling."]
     pub fn cudf_memory_manager_create_query_memory_domain(

@@ -253,8 +253,13 @@ parameter of libcudf does. Temporaries that libcudf allocates through the
 current resource reach the adaptor, which routes them by stream to the attached
 member and charges them to the query cap. Budgeting therefore attaches a stream
 reservation and does not rely on the output resource. An allocation above the
-cap fails at its source with the failure source `RESERVATION_LIMIT`, a pool
-failure reports `PHYSICAL`, and Rust keeps no second ledger.
+cap fails at its source with the failure source `RESERVATION_LIMIT`, and Rust
+keeps no second ledger. When the pool cannot map an allocation the cap
+admitted, its pages are held by frees still ordered behind work on other
+streams or by its unused reservation. The domain then synchronizes the device,
+trims the pool and retries once; a second failure reports `PHYSICAL` with a
+`trim_retry_count` of 1. The device synchronization stalls every stream, so
+the reclaim runs only on that failure path.
 
 Size facts are computed without allocating. The shim's `cudf_*_payload_size_ex`
 entry points use checked arithmetic, and an overflow returns

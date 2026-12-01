@@ -47,14 +47,16 @@ class attributed_out_of_memory final : public rmm::out_of_memory {
                            cudaMemPool_t pool = nullptr,
                            std::size_t requested_bytes = 0,
                            std::size_t alignment       = 0,
-                           std::int32_t cuda_error     = -1)
+                           std::int32_t cuda_error     = -1,
+                           std::uint32_t trim_retries  = 0)
     : rmm::out_of_memory{message},
       source_{source},
       identity_{identity},
       pool_{pool},
       requested_bytes_{requested_bytes},
       alignment_{alignment},
-      cuda_error_{cuda_error}
+      cuda_error_{cuda_error},
+      trim_retries_{trim_retries}
   {
   }
 
@@ -64,6 +66,8 @@ class attributed_out_of_memory final : public rmm::out_of_memory {
   [[nodiscard]] std::size_t requested_bytes() const noexcept { return requested_bytes_; }
   [[nodiscard]] std::size_t alignment() const noexcept { return alignment_; }
   [[nodiscard]] std::int32_t cuda_error() const noexcept { return cuda_error_; }
+  /// Pool reclaims attempted before this failure was reported.
+  [[nodiscard]] std::uint32_t trim_retries() const noexcept { return trim_retries_; }
 
  private:
   cudf_memory_failure_source_t source_;
@@ -72,6 +76,7 @@ class attributed_out_of_memory final : public rmm::out_of_memory {
   std::size_t requested_bytes_;
   std::size_t alignment_;
   std::int32_t cuda_error_;
+  std::uint32_t trim_retries_;
 };
 
 }  // namespace cudf::rust::memory

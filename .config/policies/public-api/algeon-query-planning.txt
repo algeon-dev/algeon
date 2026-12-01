@@ -421,6 +421,7 @@ pub struct query_planning::chunk::SourceChunkPlanningPolicy
 pub query_planning::chunk::SourceChunkPlanningPolicy::max_row_groups_per_chunk: usize
 pub query_planning::chunk::SourceChunkPlanningPolicy::max_source_chunk_bytes: core::option::Option<u64>
 impl query_planning::chunk::SourceChunkPlanningPolicy
+pub fn query_planning::chunk::SourceChunkPlanningPolicy::concurrent_chunks(self) -> usize
 pub fn query_planning::chunk::SourceChunkPlanningPolicy::for_source_task(query_planning::execution_contracts::MemoryControlPolicy, query_planning::chunk::SourceTaskMemoryModel) -> Self
 pub fn query_planning::chunk::SourceChunkPlanningPolicy::for_source_task_with_mode_and_options(&query_planning::source::LocalParquetSource, &[core::option::Option<RowGroupMetadata>], query_planning::execution_contracts::MemoryControlPolicy, query_planning::chunk::SourceTaskMemoryModel, query_planning::execution_contracts::SourceChunkPlanningMode, query_planning::chunk::SourceChunkPlanningOptions) -> Self
 pub fn query_planning::chunk::SourceChunkPlanningPolicy::from_memory_policy_with_mode(&query_planning::source::LocalParquetSource, &[core::option::Option<RowGroupMetadata>], query_planning::execution_contracts::MemoryControlPolicy, query_planning::execution_contracts::SourceChunkPlanningMode) -> Self
@@ -450,11 +451,13 @@ pub const fn query_planning::chunk::SourceReadSizing<'a>::new(&'a dyn query_plan
 pub struct query_planning::chunk::SourceTaskMemoryModel
 impl query_planning::chunk::SourceTaskMemoryModel
 pub const fn query_planning::chunk::SourceTaskMemoryModel::aggregate_pipeline(bool) -> Self
+pub const fn query_planning::chunk::SourceTaskMemoryModel::concurrent_chunks(self) -> u64
 pub const fn query_planning::chunk::SourceTaskMemoryModel::downstream_operator_slots(self) -> u64
 pub const fn query_planning::chunk::SourceTaskMemoryModel::join_leaf_stream(bool) -> Self
 pub const fn query_planning::chunk::SourceTaskMemoryModel::live_slot_count(self) -> u64
 pub const fn query_planning::chunk::SourceTaskMemoryModel::retained_output_slots(self) -> u64
 pub const fn query_planning::chunk::SourceTaskMemoryModel::shared_join_aggregate_stream(bool) -> Self
+pub const fn query_planning::chunk::SourceTaskMemoryModel::slots_per_chunk(self) -> u64
 pub const fn query_planning::chunk::SourceTaskMemoryModel::source_adjacent_operator_slots(self) -> u64
 pub const fn query_planning::chunk::SourceTaskMemoryModel::source_read_preflight_slack_slots(self) -> u64
 pub const fn query_planning::chunk::SourceTaskMemoryModel::source_read_slots(self) -> u64

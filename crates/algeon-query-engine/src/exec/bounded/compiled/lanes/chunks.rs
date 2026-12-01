@@ -186,6 +186,14 @@ impl AggregateLaneDispatch {
         !self.lanes.is_empty()
     }
 
+    /// This dispatch restricted to `chunks` lanes, for a source stream whose
+    /// chunk target was sized for that many concurrent chunks. Fewer than two
+    /// lanes run inline on the coordinator, as a run without lanes does.
+    pub(in crate::exec::bounded) fn limited_to(&self, chunks: usize) -> Self {
+        let lanes = if chunks >= 2 { self.lanes.iter().take(chunks).cloned().collect() } else { Vec::new() };
+        Self { lanes, ..self.clone() }
+    }
+
     pub(super) fn new(
         support: &LaneDispatchSupport,
         lanes: &[LaneWorkLease],

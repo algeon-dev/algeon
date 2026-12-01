@@ -399,6 +399,22 @@ cudf_status_t cudf_reservation_usage(cudf_reservation_handle reservation,
   CUDF_RUST_CATCH
 }
 
+cudf_status_t cudf_reservation_query_domain_usage(cudf_reservation_handle reservation,
+                                                  cudf_memory_resource_usage_t* out)
+{
+  CUDF_RUST_NULL_CHECK(out, "out is null");
+  *out = {};
+  CUDF_RUST_NULL_CHECK(reservation, "reservation is null");
+  CUDF_RUST_TRY
+  {
+    auto& state   = *reinterpret_cast<reservation_handle_state*>(reservation);
+    auto* adaptor = state.manager->owner->reservation_adaptor;
+    *out          = adaptor->query_domain_usage(state.query_domain_member->domain);
+    return CUDF_SUCCESS;
+  }
+  CUDF_RUST_CATCH
+}
+
 cudf_status_t cudf_reservation_detach(cudf_reservation_handle reservation)
 {
   CUDF_RUST_NULL_CHECK(reservation, "reservation is null");

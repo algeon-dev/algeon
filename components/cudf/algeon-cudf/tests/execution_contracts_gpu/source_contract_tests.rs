@@ -169,6 +169,7 @@ const SAFE_LAYER_NON_EXECUTION_FFI_ALLOWLIST: &[(&str, &str)] = &[
     ("cudf_query_memory_domain_usage", "metadata-only query-memory-domain accounting"),
     ("cudf_reservation_detach", "runtime stream-reservation lifecycle"),
     ("cudf_reservation_usage", "metadata-only stream-reservation accounting"),
+    ("cudf_reservation_query_domain_usage", "metadata-only query-domain accounting through a stream reservation"),
     ("cudf_mixed_join_size_data_destroy", "provenance-bound lifecycle"),
     ("cudf_mixed_join_size_data_device_allocated_size", "metadata-only cached join planning accessor"),
     ("cudf_mixed_join_size_data_gather_map_size", "metadata-only cached join planning accessor"),

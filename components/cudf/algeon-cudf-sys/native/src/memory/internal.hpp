@@ -325,6 +325,11 @@ class query_domain_resource final : public rmm::mr::device_memory_resource {
   [[nodiscard]] memory_failure_domain_identity failure_identity(
     std::shared_ptr<query_domain_member_counters> const& member) const noexcept;
 
+  void* allocate_physical(rmm::cuda_stream_view stream,
+                          std::size_t bytes,
+                          std::size_t alignment,
+                          std::uint32_t& trim_retries);
+
   void* allocate_impl(std::shared_ptr<query_domain_member_counters> const& member,
                       rmm::cuda_stream_view stream,
                       std::size_t bytes,

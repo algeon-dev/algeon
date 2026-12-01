@@ -44,8 +44,11 @@ Cross-stream dependencies use completion fences such as CUDA events. Buffer
 ownership lasts through final consumption, and all lanes allocate within
 [one query memory cap](./admission.mdx). An aggregate's source chunks on
 separate lanes are live at the same time, so its chunk target divides the
-grant by the regions one chunk keeps live times the run's lane width; two
-lanes halve the target a serial run plans. Within composed island executions,
+grant by the regions one chunk keeps live times the number of chunks it runs
+at once; two lanes halve the target a serial run plans. That number is the
+run's lane width, lowered while a chunk's target would fall below 2 GiB,
+because each reader call has a fixed cost that small calls repeat. The
+aggregate then uses only that many of the run's lanes. Within composed island executions,
 shared execution scopes coordinate multi-reader lifecycles, retaining resident
 handles until the final reader completes.
 

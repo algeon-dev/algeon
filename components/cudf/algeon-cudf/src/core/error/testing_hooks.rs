@@ -3,7 +3,11 @@ use std::{ffi::c_void, io};
 use rapids_interop::InteropError;
 
 use super::{BudgetExhaustionDetail, CudfErrorDetail, Error, ErrorCode};
-use crate::core::{Result, memory::ReservationUsage, types::TypeId};
+use crate::core::{
+    Result,
+    memory::{QueryMemoryDomainUsage, ReservationUsage},
+    types::TypeId,
+};
 
 pub(crate) fn new_with_for_test(code: ErrorCode, operation: &'static str, message: impl Into<String>) -> Error {
     Error::new_with(code, operation, message)
@@ -16,7 +20,8 @@ pub(crate) fn with_ffi_detail_for_test(error: Error, detail: CudfErrorDetail) ->
 }
 
 /// Testing-only: build the budget scope a token's `annotate_error` attaches,
-/// with member counters that are zero unless named here.
+/// with member and query domain counters that are zero unless named here. The
+/// named counters stand for a query with one member, so both carry them.
 pub(crate) fn budget_exhaustion_detail_for_test(
     member_limit_bytes: u64,
     peak_bytes: u64,
@@ -45,7 +50,24 @@ pub(crate) fn budget_exhaustion_detail_for_test(
         failed_allocation_count,
         largest_failed_allocation_bytes,
     };
-    BudgetExhaustionDetail::new(boundary, operation, Some(usage))
+    let query_usage = QueryMemoryDomainUsage {
+        domain_id: 0,
+        active: true,
+        active_members: 1,
+        ceiling_bytes: member_limit_bytes,
+        allocation_limit_bytes: member_limit_bytes,
+        current_bytes,
+        peak_bytes,
+        total_bytes: 0,
+        current_aligned_bytes,
+        peak_aligned_bytes,
+        total_allocations: 0,
+        current_allocations: 0,
+        peak_allocations: 0,
+        failed_allocation_count,
+        largest_failed_allocation_bytes,
+    };
+    BudgetExhaustionDetail::new(boundary, operation, Some(usage), Some(query_usage))
 }
 
 /// Testing-only: attach typed budget-exhaustion counters, mirroring the

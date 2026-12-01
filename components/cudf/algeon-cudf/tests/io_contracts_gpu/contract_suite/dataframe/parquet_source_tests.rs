@@ -1473,6 +1473,74 @@ fn read_parquet_source_chunk_from_host_buffer_honors_row_groups_and_reader_predi
     assert_eq!(df.series("id").unwrap().to_vec_strict::<i32>().unwrap(), vec![4]);
 }
 
+fn pass_read_limit_counts_only_the_columns_a_read_selects() {
+    const ROWS_PER_ROW_GROUP: usize = 2_000_000;
+    const MEMBER_LIMIT: usize = 64 * 1024 * 1024;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wide_unread_column.parquet");
+    let rt = sample_runtime();
+
+    // Each row group's unread `wide` column compresses to about 16 MB, more
+    // than libcudf's compressed share of the pass read limit (30% of 32 MiB);
+    // the constant `id` column of both row groups fits it many times over.
+    let rows = 2 * ROWS_PER_ROW_GROUP;
+    let wide = (0..rows as i64).map(|row| row.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64)).collect::<Vec<_>>();
+    write_parquet_df(
+        &path,
+        &["id", "wide"],
+        vec![column_from_slice(&vec![0i32; rows]).unwrap(), column_from_slice(&wide).unwrap()],
+        ROWS_PER_ROW_GROUP as i32,
+    );
+    let source = LocalParquetSource::data(
+        [LocalParquetFile::new(&path, "wide", [])
+            .unwrap()
+            .with_row_group_metadata(vec![16 << 20; 2], vec![ROWS_PER_ROW_GROUP as u64; 2])
+            .unwrap()],
+        SourceSchema::new([
+            SourceColumn::new("id", dtype(TypeId::Int32), false).unwrap(),
+            SourceColumn::new("wide", dtype(TypeId::Int64), false).unwrap(),
+        ])
+        .unwrap(),
+        ["id"],
+        [SourceOutputColumn::new("id", SourceColumnRef::ReadColumn(0)).unwrap()],
+        [],
+        [],
+    )
+    .unwrap();
+    let plan = plan_local_parquet_source_chunks(&source, Default::default()).unwrap();
+    assert_eq!(plan.chunks().len(), 1);
+    let manager = DeviceMemoryManager::for_device(rt.device()).unwrap();
+    let domain = manager
+        .query_memory_domain(60_011, QueryMemoryDomainOptions::new(MEMBER_LIMIT).with_ceiling_bytes(MEMBER_LIMIT))
+        .unwrap();
+    let lease = domain.reserve_stream(rt.stream(), 60_012, MEMBER_LIMIT).unwrap();
+    let token = ExecutionBudgetToken::from_shared_lease(
+        &rt,
+        ExecutionBudgetRequest::new(MEMBER_LIMIT).with_boundary("source_read"),
+        lease,
+    );
+
+    reset_exec_observation();
+    let outcome = token
+        .run("dataframe::read_parquet_source", |exec| {
+            DataFrame::read_parquet_source(
+                SourceRead::new(&source, slice::from_ref(&plan.chunks()[0]), SourceReadMode::FinalOutput)
+                    .with_pass_read_limit_for_budget(token.member_limit_bytes()?),
+                &rt,
+                exec,
+            )
+        })
+        .map(|outcome| outcome.map(ParquetSourceChunkReadOutput::into_frame))
+        .unwrap();
+    let mut chunks = 0;
+    assert_eq!(
+        unsafe { test_support::cudf_test_exec_last_parquet_chunked_read_chunks(&mut chunks) },
+        cudf_sys::CUDF_SUCCESS
+    );
+    assert_eq!(chunks, 1, "both row groups' selected columns fit one pass");
+    assert_eq!(outcome.value().num_rows(), rows);
+}
+
 fn read_parquet_source_chunk_with_budget_uses_token_allocator_and_reports_observed_output() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("budgeted_source.parquet");
@@ -2664,6 +2732,10 @@ fn parquet_source_tests_cases() {
         (
             "read_parquet_source_chunk_with_budget_uses_token_allocator_and_reports_observed_output",
             read_parquet_source_chunk_with_budget_uses_token_allocator_and_reports_observed_output,
+        ),
+        (
+            "pass_read_limit_counts_only_the_columns_a_read_selects",
+            pass_read_limit_counts_only_the_columns_a_read_selects,
         ),
         (
             "read_parquet_source_chunk_with_budget_from_host_buffer_uses_token_allocator",
