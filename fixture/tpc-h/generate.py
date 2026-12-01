@@ -14,13 +14,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tpc"))
 
 from parquet_layout import (
     DEFAULT_ROW_GROUP_BYTES,
-    TPCHGEN_WRITER,
     TableLayout,
     check_spark_writer,
     optimize_layout,
     parse_scales,
     print_summary,
-    record_tpchgen_layout,
     replace_with_empty_dir,
     resolve_output_dir,
     run,
@@ -56,11 +54,7 @@ def main() -> None:
     parser.add_argument("--out-root", type=Path, help="Root containing sfN/parquet output directories")
     parser.add_argument("--variant", choices=("raw", "optimized", "both"), default="optimized")
     parser.add_argument("--force", action="store_true", help="Replace existing output directories")
-    parser.add_argument(
-        "--no-verify",
-        action="store_true",
-        help="Skip Parquet metadata verification; --variant raw output then has no _generation.json",
-    )
+    parser.add_argument("--no-verify", action="store_true", help="Skip Parquet metadata verification")
     parser.add_argument("--row-group-bytes", type=int, default=DEFAULT_ROW_GROUP_BYTES)
     parser.add_argument("--compression", default="SNAPPY")
     parser.add_argument("--tpchgen-root", type=Path, default=Path.home() / "code" / "tpchgen-rs")
@@ -145,14 +139,6 @@ def main() -> None:
                     compression=args.compression,
                     require_sorted=False,
                     expected_rows=TPCH_EXPECTED_ROWS.get(scale_label(scale)),
-                    writer=TPCHGEN_WRITER,
-                )
-                record_tpchgen_layout(
-                    output_dir=output_dir,
-                    layouts=TPCH_TABLES,
-                    row_group_bytes=args.row_group_bytes,
-                    compression=args.compression,
-                    scale=scale,
                 )
             generated_outputs.append(output_dir)
             continue

@@ -87,7 +87,7 @@ def configure(out, data, server_cpus, client_cpus):
     global OUT, BIN_SERVER, BIN_TOOLS, DATA, INIT_SQL, REFERENCE, LIB_PATH, SERVER_CPUS, CLIENT_CPUS
     OUT, DATA = Path(out).resolve(), Path(data).absolute()
     BIN_SERVER, BIN_TOOLS = OUT / 'bin/algeon_server', OUT / 'bin/algeon_tools'
-    INIT_SQL = OUT / 'configs/tpch-sf100-init.sql'
+    INIT_SQL = OUT / 'configs/tpch-sf100-spark-init.sql'
     REFERENCE = OUT / 'reference/arrow'
     # The binaries' RUNPATH names target/release/build/.../out/lib, which a later build can
     # replace, and an environment that puts target/native/cudf-install/lib first can supply an
@@ -134,9 +134,9 @@ def base_env(kind):
 def write_configs():
     d = OUT / 'configs'; d.mkdir(exist_ok=True)
     init = (FIXTURES / 'tpch-sf100-init.sql').read_text()
-    run_init = init.replace("'fixture/tpc-h/data/sf100/parquet/", f"'{DATA}/")
-    assert run_init.count(str(DATA)) == 8
-    INIT_SQL.write_text(run_init)
+    spark_init = init.replace("'fixture/tpc-h/data/sf100/parquet/", f"'{DATA}/")
+    assert spark_init.count(str(DATA)) == 8
+    INIT_SQL.write_text(spark_init)
     shipped_text = (FIXTURES / 'tpch-sf100-server.toml').read_text()
     shipped = shipped_text.replace('init_sql = "crates/tools/fixtures/stress/tpch-sf100-init.sql"', f'init_sql = "{INIT_SQL}"')
     assert shipped != shipped_text

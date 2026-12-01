@@ -1135,69 +1135,13 @@ class FixtureGeneratorCompatibilityTests(unittest.TestCase):
             self.assertEqual(described["partitioning"], {"kind": "single_file_per_table", "fileCount": 1, "hiveKeys": []})
             self.assertEqual((described["tables"]["t"]["dataPages"], described["tables"]["t"]["pageSource"]), (12, "page_headers"))
 
-            for changed in (
-                {"compression": "ZSTD"},
-                {"writer": "spark", "parquet_java_version": "1.15.2"},
-                {"writer": "tpchgen-rs", "parquet_rs_version": "59.3.0"},
-            ):
+            for changed in ({"compression": "ZSTD"}, {"writer": "spark", "parquet_java_version": "1.15.2"}):
                 (out_dir / "_generation.json").write_text(json.dumps({**manifest, **changed}))
                 with self.assertRaises(RuntimeError):
                     layout_module.describe_layout(out_dir)
             (out_dir / "_generation.json").write_text(json.dumps(manifest))
             pq.write_table(pa.table({"id": [1]}), out_dir / "extra.parquet")
             with self.assertRaisesRegex(RuntimeError, "the manifest lists one file for each of"):
-                layout_module.describe_layout(out_dir)
-
-    def test_tpchgen_manifest_matches_describe_layout_and_requires_non_null_columns(self) -> None:
-        layout_module = load_script_module("tpc_parquet_layout_tpchgen", TPC_PARQUET_LAYOUT)
-        layouts = (layout_module.TableLayout("t", ("id",)),)
-        with tempfile.TemporaryDirectory(prefix="algeon_tpchgen_manifest.") as tmp:
-            out_dir = Path(tmp)
-            file = out_dir / "t.parquet"
-
-            def write(*, nullable: bool) -> None:
-                schema = pa.schema([pa.field("id", pa.int64(), nullable=nullable), pa.field("s", pa.string(), nullable=False)])
-                pq.write_table(pa.table({"id": range(100), "s": [f"v{i}" for i in range(100)]}, schema=schema), file,
-                               row_group_size=50, compression="snappy")
-                # pyarrow cannot set created_by. The footer gets the parquet-rs string tpcgen-cli
-                # writes, padded to the original length so the footer stays a valid Thrift struct.
-                written = f"parquet-cpp-arrow version {pa.__version__}".encode()
-                base = b"parquet-rs version 59.3.0 ("
-                self.assertGreater(len(written), len(base))
-                data = file.read_bytes()
-                self.assertEqual(data.count(written), 1)
-                file.write_bytes(data.replace(written, base + b"x" * (len(written) - len(base) - 1) + b")"))
-
-            write(nullable=False)
-            layout_module.verify_layout(output_dir=out_dir, layouts=layouts, compression="SNAPPY", require_sorted=False,
-                                        expected_rows={"t": 100}, writer="tpchgen-rs")
-            layout_module.record_tpchgen_layout(output_dir=out_dir, layouts=layouts, row_group_bytes=128 * 1024 * 1024,
-                                                compression="SNAPPY", scale=100.0)
-            manifest = json.loads((out_dir / "_generation.json").read_text())
-            self.assertEqual(
-                {key: manifest[key] for key in ("layout", "scale_factor", "writer", "parquet_rs_version", "row_group_bytes", "compression")},
-                {
-                    "layout": "single_file_per_table_unsorted",
-                    "scale_factor": 100,
-                    "writer": "tpchgen-rs",
-                    "parquet_rs_version": "59.3.0",
-                    "row_group_bytes": 128 * 1024 * 1024,
-                    "compression": "SNAPPY",
-                },
-            )
-            self.assertEqual(manifest["tables"][0]["sort_keys"], [])
-            self.assertEqual(layout_module.describe_layout(out_dir)["generation"], manifest)
-
-            (out_dir / "_generation.json").write_text(json.dumps({**manifest, "parquet_rs_version": "58.0.0"}))
-            with self.assertRaisesRegex(RuntimeError, "manifest says 58.0.0"):
-                layout_module.describe_layout(out_dir)
-
-            (out_dir / "_generation.json").write_text(json.dumps(manifest))
-            write(nullable=True)
-            with self.assertRaisesRegex(RuntimeError, r"OPTIONAL columns \['id'\]"):
-                layout_module.verify_layout(output_dir=out_dir, layouts=layouts, compression="SNAPPY", require_sorted=False,
-                                            writer="tpchgen-rs")
-            with self.assertRaisesRegex(RuntimeError, r"OPTIONAL columns \['id'\]"):
                 layout_module.describe_layout(out_dir)
 
     def test_verify_layout_rejects_files_past_the_row_group_limit(self) -> None:

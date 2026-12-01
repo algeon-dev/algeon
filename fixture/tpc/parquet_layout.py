@@ -35,9 +35,6 @@ SORT_MEMORY_FRACTION = 0.5
 SORT_SLICE_MEMORY_SHARE = 0.5
 # "spark" sorts with DuckDB and writes the final file with parquet-java through Spark.
 OptimizeEngine = Literal["duckdb", "pyarrow", "spark"]
-# The writer of TPC-H files kept as tpcgen-cli wrote them with parquet-rs.
-TPCHGEN_WRITER = "tpchgen-rs"
-LayoutWriter = Literal["duckdb", "pyarrow", "spark", "tpchgen-rs"]
 
 # The Spark writer uses the Spark and parquet-java defaults below, set explicitly so
 # a site configuration cannot change them; only the single output file is non-default.
@@ -530,32 +527,12 @@ def java_major_version(banner: str) -> int | None:
     return None
 
 
-def created_by_version(file: Path, library: str) -> str:
-    """Version of `library` in the footer's `created_by`, which must read `<library> version <V>`."""
-    created_by = pq.ParquetFile(file).metadata.created_by or ""
-    prefix = f"{library} version "
-    if not created_by.startswith(prefix):
-        raise RuntimeError(f"{file} was written by {created_by!r}, expected {library}")
-    return created_by[len(prefix) :].split(" ", 1)[0]
-
-
 def parquet_java_version(file: Path) -> str:
-    return created_by_version(file, "parquet-mr")
-
-
-def parquet_rs_version(file: Path) -> str:
-    return created_by_version(file, "parquet-rs")
-
-
-def verify_required_columns(file: Path, metadata: pq.FileMetaData) -> None:
-    """Check that every column is REQUIRED, as tpcgen-cli writes the NOT NULL TPC-H columns."""
-    optional = [
-        metadata.schema.column(index).path
-        for index in range(metadata.num_columns)
-        if metadata.schema.column(index).max_definition_level > 0
-    ]
-    if optional:
-        raise RuntimeError(f"{file} has OPTIONAL columns {optional}; tpcgen-cli writes every TPC-H column as REQUIRED")
+    created_by = pq.ParquetFile(file).metadata.created_by or ""
+    prefix = "parquet-mr version "
+    if not created_by.startswith(prefix):
+        raise RuntimeError(f"{file} was written by {created_by!r}, expected parquet-mr")
+    return created_by[len(prefix) :].split(" ", 1)[0]
 
 
 def write_table_with_spark(
@@ -615,65 +592,6 @@ def write_table_with_spark(
         return json.loads((work_dir / "result.json").read_text())["spark_version"]
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
-
-
-def write_generation_manifest(
-    directory: Path,
-    *,
-    layouts: Sequence[TableLayout],
-    sort_rows: bool,
-    scale: float,
-    writer: LayoutWriter,
-    writer_settings: dict[str, object],
-    compression: str,
-) -> None:
-    """Write the `_generation.json` manifest that `describe_layout` checks the files against."""
-    manifest = {
-        "layout": "single_file_per_table_sorted_row_groups" if sort_rows else "single_file_per_table_unsorted",
-        "scale_factor": int(scale) if scale.is_integer() else scale,
-        "writer": writer,
-        **writer_settings,
-        "compression": compression.upper(),
-        "parquet_sorting_columns_metadata": False,
-        "tables": [
-            {
-                "name": layout.name,
-                "sort_keys": list(layout.sort_keys) if sort_rows else [],
-                "field_renames": list(layout.field_renames),
-                "field_casts": list(layout.field_casts),
-            }
-            for layout in layouts
-        ],
-    }
-    (directory / "_generation.json").write_text(json.dumps(manifest, indent=2) + "\n")
-
-
-def record_tpchgen_layout(
-    *,
-    output_dir: Path,
-    layouts: Sequence[TableLayout],
-    row_group_bytes: int,
-    compression: str,
-    scale: float,
-) -> None:
-    """Write the manifest of tpcgen-cli output kept as written, one file per table in generation order.
-
-    `row_group_bytes` is the `--row-group-bytes` value passed to tpcgen-cli, which sizes row
-    groups by their approximate uncompressed bytes. The parquet-rs version comes from the
-    footers and must be the same in every table.
-    """
-    versions = {parquet_rs_version(output_dir / f"{layout.name}.parquet") for layout in layouts}
-    if len(versions) != 1:
-        raise RuntimeError(f"the tables in {output_dir} were written by parquet-rs {sorted(versions)}")
-    write_generation_manifest(
-        output_dir,
-        layouts=layouts,
-        sort_rows=False,
-        scale=scale,
-        writer=TPCHGEN_WRITER,
-        writer_settings={"parquet_rs_version": versions.pop(), "row_group_bytes": row_group_bytes},
-        compression=compression,
-    )
 
 
 def optimize_layout(
@@ -765,15 +683,24 @@ def optimize_layout(
             }
         else:
             writer_settings = {"row_group_bytes": row_group_bytes}
-        write_generation_manifest(
-            temp_dir,
-            layouts=layouts,
-            sort_rows=sort_rows,
-            scale=scale,
-            writer=engine,
-            writer_settings=writer_settings,
-            compression=compression,
-        )
+        manifest = {
+            "layout": "single_file_per_table_sorted_row_groups" if sort_rows else "single_file_per_table_unsorted",
+            "scale_factor": int(scale) if scale.is_integer() else scale,
+            "writer": engine,
+            **writer_settings,
+            "compression": compression.upper(),
+            "parquet_sorting_columns_metadata": False,
+            "tables": [
+                {
+                    "name": layout.name,
+                    "sort_keys": list(layout.sort_keys) if sort_rows else [],
+                    "field_renames": list(layout.field_renames),
+                    "field_casts": list(layout.field_casts),
+                }
+                for layout in layouts
+            ],
+        }
+        (temp_dir / "_generation.json").write_text(json.dumps(manifest, indent=2) + "\n")
         replace_with_empty_dir(output_dir, force=force)
         shutil.rmtree(output_dir)
         os.replace(temp_dir, output_dir)
@@ -790,7 +717,7 @@ def verify_layout(
     compression: str,
     require_sorted: bool,
     expected_rows: dict[str, int] | None = None,
-    writer: LayoutWriter | None = None,
+    writer: OptimizeEngine | None = None,
 ) -> None:
     """Check the files under `output_dir`; `writer` adds the checks of the writer that made them."""
     expected = {layout.name for layout in layouts}
@@ -819,9 +746,6 @@ def verify_layout(
         if writer == "spark":
             parquet_java_version(file)
             verify_page_row_limit(file, SPARK_PARQUET_PAGE_ROW_COUNT_LIMIT)
-        elif writer == TPCHGEN_WRITER:
-            parquet_rs_version(file)
-            verify_required_columns(file, metadata)
         if require_sorted:
             verify_sorted_row_groups(file, metadata, layout.sort_keys)
     print(f"verified {len(layouts)} tables, {total_rows} rows, {total_row_groups} row groups in {output_dir}", file=sys.stderr)
@@ -1108,13 +1032,12 @@ def describe_table_file(file: Path) -> dict[str, object]:
 
 
 def describe_layout(parquet_dir: Path) -> dict[str, object]:
-    """Describe a fixture directory with a `_generation.json` manifest and check it against the manifest.
+    """Describe a fixture directory written by `optimize_layout` and check it against its manifest.
 
-    `optimize_layout` and `record_tpchgen_layout` write the manifest. The result carries
-    the manifest text, the partitioning derived from the directory contents, and the
-    measurements of each table file. A mismatch between the manifest and the footers
-    (table set, files per table, codec, writer version, page row limit, REQUIRED columns
-    of tpcgen-cli output, sort order) raises RuntimeError.
+    The result carries the manifest text of `_generation.json`, the partitioning derived
+    from the directory contents, and the measurements of each table file. A mismatch
+    between the manifest and the footers (table set, files per table, codec, writer
+    version, page row limit, sort order) raises RuntimeError.
     """
     manifest = json.loads((parquet_dir / "_generation.json").read_text())
     expected_tables = [table["name"] for table in manifest["tables"]]
@@ -1138,10 +1061,6 @@ def describe_layout(parquet_dir: Path) -> dict[str, object]:
             limit = manifest["parquet_page_row_count_limit"]
             if measured["pageSource"] != "offset_index" or measured["rowsPerPage"]["max"] > limit:
                 raise RuntimeError(f"{file} has pages of up to {measured['rowsPerPage']['max']} rows, manifest limit is {limit}")
-        elif manifest.get("writer") == TPCHGEN_WRITER:
-            if parquet_rs_version(file) != manifest["parquet_rs_version"]:
-                raise RuntimeError(f"{file} was written by parquet-rs {parquet_rs_version(file)}, manifest says {manifest['parquet_rs_version']}")
-            verify_required_columns(file, pq.ParquetFile(file).metadata)
         if sorted_layout:
             verify_sorted_row_groups(file, pq.ParquetFile(file).metadata, table["sort_keys"])
     return {

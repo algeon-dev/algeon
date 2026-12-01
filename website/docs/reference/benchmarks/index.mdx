@@ -99,10 +99,12 @@ export const unpartitioned = (() => {
   return true;
 })();
 export const layoutColumns = (datasets) => datasets.map((dataset) => ({label: dataset.label, layout: dataset.layout}));
+export const disjointColumns = (dataset) => dataset.layout.tables.lineitem.nonOverlappingColumns.join(', ');
 export const percent = (fraction) => `${(fraction * 100).toFixed(fraction < 0.1 ? 1 : 0)}%`;
 export const residency = (pageCache) =>
   `${percent(pageCache.residentFractionBefore)} before the first query and ${percent(pageCache.residentFractionAfter)} after the last`;
 export const seconds = (ms) => `${(ms / 1000).toFixed(1)} s`;
+export const relative = (from, to) => `${Math.round(Math.abs(to / from - 1) * 100)}% ${to >= from ? 'longer' : 'shorter'}`;
 export const formatOperations = (queries, datasetRows) => {
   const ops = queries * datasetRows;
   if (ops >= 1e9) {
@@ -305,8 +307,8 @@ PageRank call.
 
 ## Relational path
 
-The TPC-H suite at scale factors 100 and 500 and the TPC-DS suite at scale
-factor 100, CPU path against GPU path, on an AWS EC2 **g7e.8xlarge**.
+The TPC-H suite on three datasets and the TPC-DS suite at scale factor 100,
+CPU path against GPU path, on an AWS EC2 **g7e.8xlarge**.
 Both suites were measured on {relationalDates} at revision
 <code>{relationalRevision}</code>, the build of the server load runs below.
 These runs are derived from the TPC-H and TPC-DS benchmarks. They are not
@@ -336,7 +338,7 @@ dataset ran, the other datasets' files were evicted from the cache, and the
 resident share of the dataset's own files, by bytes, was recorded:
 {tpchDatasets.map((dataset) => `${dataset.label} ${residency(dataset.pageCache)}`).join('; ')};
 TPC-DS {residency(tpcdsSf100Benchmark.pageCache)}. The SF500 files total
-{gib(tpchDataset('sf500').pageCache.totalBytes)} GiB on a host with 256 GiB of memory,
+{gib(tpchDataset('sf500_sorted').pageCache.totalBytes)} GiB on a host with 256 GiB of memory,
 which also holds the CPU path's working set. No cold-storage run was measured.
 The GPU keeps no data between queries (`cache_cap_bytes = 0`), so each measured
 iteration reads the column pages again, copies them to the device and decodes
@@ -349,17 +351,14 @@ path](../../design/data-path.mdx#caches) describes what each layer holds.
 
 ### TPC-H
 
-TPC-H ran at SF100 and SF500. Both datasets are the Parquet files that
-tpchgen-rs writes when
-[`fixture/tpc-h/generate.py`](https://github.com/algeon-dev/algeon/blob/main/fixture/tpc-h/generate.py)
-runs it with `--variant raw`, with no rewrite step. Each table is one file
-with Snappy compression and row groups sized by tpchgen's `--row-group-bytes`,
-an approximate uncompressed size. Rows stay in the order tpchgen generates them,
-ascending by the leading primary-key column (`l_orderkey` for `lineitem`,
-`o_orderkey` for `orders`) and not sorted by date. Every column is REQUIRED in
-the Parquet schema, matching the NOT NULL columns of the TPC-H DDL, and
-`fixture/tpc/describe_layout.py` rejects a file with an OPTIONAL column. The
-TPC-DS files are written by DuckDB.
+TPC-H ran on three datasets. SF100 sorted and SF500 sorted come from
+[`fixture/tpc-h/generate.py`](https://github.com/algeon-dev/algeon/blob/main/fixture/tpc-h/generate.py):
+DuckDB sorts each table by its pruning keys, `l_shipdate` first for
+`lineitem`, and Spark writes one Parquet file per table with parquet-java.
+SF100 dbgen order (unsorted) holds the same SF100 rows through the same
+writer in tpchgen's generation order, which is primary keys ascending and not
+sorted by date. The sections below call it dbgen order. The TPC-DS files are
+written by DuckDB.
 
 The benchmark compares the measured CPU and GPU outputs of each query value
 by value, with the ordering rules of the TPC-DS check below.
@@ -406,9 +405,22 @@ each directory's `_generation.json`.
 <ParquetLayoutTable columns={layoutColumns(tpchDatasets)} />
 
 No dataset is partitioned. Each table is one Parquet file in one directory,
-with no Hive partition keys. tpchgen sets no dictionary option and parquet-rs
-applies its default; the table counts the column chunks that carry a
-dictionary page.
+with no Hive partition keys. The generator sets no dictionary option, so
+parquet-java's default applies, and the table counts the column chunks that
+carry a dictionary page.
+
+Both SF100 datasets returned the same output fingerprint and row count for all
+{tpchBenchmark.dbgenOrderComparison.identicalOutputQueryCount} queries; the data generator refuses to
+publish otherwise. In `lineitem`, the row-group value ranges are disjoint on
+<code>{disjointColumns(tpchDataset('sf100_sorted'))}</code> in the sorted files and on
+<code>{disjointColumns(tpchDataset('sf100_dbgen_order'))}</code> in dbgen order. Against the sorted
+files, the dbgen-order files took
+{relative(tpchDataset('sf100_sorted').summary.cpuTotalMs, tpchDataset('sf100_dbgen_order').summary.cpuTotalMs)}
+in total on the CPU path ({seconds(tpchDataset('sf100_sorted').summary.cpuTotalMs)} and
+{seconds(tpchDataset('sf100_dbgen_order').summary.cpuTotalMs)}) and
+{relative(tpchDataset('sf100_sorted').summary.gpuTotalMs, tpchDataset('sf100_dbgen_order').summary.gpuTotalMs)}
+on the GPU path ({seconds(tpchDataset('sf100_sorted').summary.gpuTotalMs)} and
+{seconds(tpchDataset('sf100_dbgen_order').summary.gpuTotalMs)}).
 
 ### TPC-DS SF100
 
@@ -488,17 +500,19 @@ the stage directories.
 ```bash
 python3 scripts/dev/relational_benchmarks_driver.py \
   --out-dir target/relational-benchmarks/RUN \
-  --tpch-sf100 "$TPCH_SF100" \
-  --tpch-sf500 "$TPCH_SF500" \
+  --tpch-sf100-sorted "$TPCH_SF100_SORTED" \
+  --tpch-sf100-dbgen-order "$TPCH_SF100_DBGEN_ORDER" \
+  --tpch-sf500-sorted "$TPCH_SF500_SORTED" \
   --tpcds-sf100 "$TPCDS_SF100" \
   --host-facts host-facts.json run-all
 ```
 
-`run-all` runs the stages `build`, `tpch sf100`, `tpcds`, `tpch sf500`,
-`server-load` and `website` in order. Each stage writes `DONE` or `STOP` with
-its reasons. The `website` stage writes the three data files only when the
-worktree stayed clean and the binaries unchanged, every TPC-H row ran on the
-GPU path with matched results and {timing.iterations} samples, the TPC-DS parity report has no mismatch,
+`run-all` runs the stages `build`, `tpch sf100_sorted`, `tpch sf100_dbgen_order`,
+`tpcds`, `tpch sf500_sorted`, `server-load` and `website` in order. Each stage
+writes `DONE` or `STOP` with its reasons. The `website` stage writes the three
+data files only when the worktree stayed clean and the binaries unchanged, every
+TPC-H row ran on the GPU path with matched results and {timing.iterations} samples, the two SF100
+datasets returned identical outputs, the TPC-DS parity report has no mismatch,
 every measured TPC-DS iteration succeeded, `describe_layout` found no difference
 between a manifest and its footers, and no server-load run stopped.
 
@@ -621,7 +635,7 @@ reported no active queries and no remaining memory grants.
   The server runs a release build configured by
   [`tpch-sf100-server.toml`](https://github.com/algeon-dev/algeon/blob/main/crates/tools/fixtures/stress/tpch-sf100-server.toml),
   which sets only `native_required` and the table registrations. The run's
-  copy registers the files of the TPC-H SF100 dataset above. A=1 and A=3
+  copy registers the Spark-written files of the TPC-H SF100 run. A=1 and A=3
   add one `[[admission.device_profiles]]` entry. The CPU path ran with
   `datafusion.execution.target_partitions = 32` and
   `datafusion.execution.batch_size = 32768`.

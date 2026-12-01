@@ -1,6 +1,5 @@
 import importlib.util
 import json
-import shutil
 import sys
 import tempfile
 import unittest
@@ -14,12 +13,8 @@ DRIVER = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(DRIVER)
 
-TPCHGEN_MANIFEST = {
-    "layout": "single_file_per_table_unsorted",
-    "writer": "tpchgen-rs",
-    "row_group_bytes": 134217728,
-    "scale_factor": 100,
-}
+SORTED_LAYOUT = "single_file_per_table_sorted_row_groups"
+UNSORTED_LAYOUT = "single_file_per_table_unsorted"
 
 
 def tpch_tsv(query, *, parity="matched", samples=5, fingerprint="output-fnv1a64:1", rows=10):
@@ -43,47 +38,58 @@ class CheckTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         DRIVER.OUT = Path(self.tmp.name)
 
-    def write_dataset(self, dataset_id, *, manifest=TPCHGEN_MANIFEST, **overrides):
+    def write_dataset(self, dataset_id, *, layout, scale, **overrides):
         directory = DRIVER.stage_dir("tpch", dataset_id)
         directory.mkdir(parents=True)
         for query in DRIVER.TPCH_QUERIES:
             (directory / f"{query}.tsv").write_text(tpch_tsv(query, **overrides.get(query, {})))
-        (directory / "layout.json").write_text(json.dumps({"generation": manifest}))
+        (directory / "layout.json").write_text(json.dumps({"generation": {"layout": layout, "scale_factor": scale}}))
         return directory
 
     def test_a_clean_dataset_passes(self):
-        self.write_dataset("sf100")
-        self.assertEqual(DRIVER.check_tpch_dataset("sf100"), [])
+        self.write_dataset("sf100_sorted", layout=SORTED_LAYOUT, scale=100)
+        reasons, rows = DRIVER.check_tpch_dataset("sf100_sorted")
+        self.assertEqual(reasons, [])
+        self.assertEqual(len(rows), 22)
 
     def test_a_mismatched_row_blocks_publication(self):
-        self.write_dataset("sf100", q09={"parity": "mismatched"})
-        self.assertEqual(DRIVER.check_tpch_dataset("sf100"), ["q09: parity_status=mismatched, expected matched"])
+        self.write_dataset("sf100_sorted", layout=SORTED_LAYOUT, scale=100, q09={"parity": "mismatched"})
+        reasons, _ = DRIVER.check_tpch_dataset("sf100_sorted")
+        self.assertEqual(reasons, ["q09: parity_status=mismatched, expected matched"])
 
     def test_a_sample_count_other_than_five_blocks_publication(self):
-        self.write_dataset("sf100", q03={"samples": 4})
+        self.write_dataset("sf100_sorted", layout=SORTED_LAYOUT, scale=100, q03={"samples": 4})
+        reasons, _ = DRIVER.check_tpch_dataset("sf100_sorted")
         self.assertEqual(
-            DRIVER.check_tpch_dataset("sf100"),
+            reasons,
             ["q03: cpu_wall_ms_samples holds 4 samples, expected 5", "q03: native_wall_ms_samples holds 4 samples, expected 5"],
         )
 
     def test_a_bench_binary_without_the_planning_boundary_blocks_publication(self):
-        directory = self.write_dataset("sf100")
+        directory = self.write_dataset("sf100_sorted", layout=SORTED_LAYOUT, scale=100)
         text = (directory / "q01.tsv").read_text().replace("sql_planning_and_collect", "collect")
         (directory / "q01.tsv").write_text(text)
-        reasons = DRIVER.check_tpch_dataset("sf100")
+        reasons, _ = DRIVER.check_tpch_dataset("sf100_sorted")
         self.assertEqual(len(reasons), 1)
         self.assertIn("predates the planning boundary", reasons[0])
 
-    def test_a_manifest_other_than_tpchgen_output_blocks_publication(self):
-        # A Spark rewrite of tpchgen's rows keeps the unsorted layout name but changes the writer.
-        for field, value in (("layout", "single_file_per_table_sorted_row_groups"), ("writer", "spark"),
-                             ("row_group_bytes", 8 * 1024 * 1024), ("scale_factor", 500)):
-            with self.subTest(field=field):
-                directory = self.write_dataset("sf100", manifest={**TPCHGEN_MANIFEST, field: value})
-                reasons = DRIVER.check_tpch_dataset("sf100")
-                self.assertEqual(len(reasons), 1)
-                self.assertIn(f"manifest {field} {value}, expected {TPCHGEN_MANIFEST[field]}", reasons[0])
-                shutil.rmtree(directory)
+    def test_a_manifest_that_is_not_the_expected_layout_blocks_publication(self):
+        self.write_dataset("sf100_dbgen_order", layout=SORTED_LAYOUT, scale=100)
+        reasons, _ = DRIVER.check_tpch_dataset("sf100_dbgen_order")
+        self.assertEqual(len(reasons), 1)
+        self.assertIn(f"expected {UNSORTED_LAYOUT}", reasons[0])
+
+    def test_different_fingerprints_between_sorted_and_dbgen_order_block_publication(self):
+        self.write_dataset("sf100_sorted", layout=SORTED_LAYOUT, scale=100)
+        self.write_dataset("sf100_dbgen_order", layout=UNSORTED_LAYOUT, scale=100,
+                           q18={"fingerprint": "output-fnv1a64:2", "rows": 11})
+        _, sorted_rows = DRIVER.check_tpch_dataset("sf100_sorted")
+        _, dbgen_rows = DRIVER.check_tpch_dataset("sf100_dbgen_order")
+        reasons = DRIVER.check_dbgen_order_matches_sorted(sorted_rows, dbgen_rows)
+        self.assertEqual(sorted(reason.split(":")[1].split()[0] for reason in reasons),
+                         ["cpu_output_rows", "native_output_rows", "output_fingerprint"])
+        self.assertTrue(all(reason.startswith("q18:") for reason in reasons))
+        self.assertEqual(DRIVER.check_dbgen_order_matches_sorted(sorted_rows, sorted_rows), [])
 
 
 class HostFactsTests(unittest.TestCase):

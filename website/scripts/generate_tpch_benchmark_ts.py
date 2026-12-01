@@ -7,13 +7,14 @@ Usage:
     --out website/src/data/tpchBenchmark.ts
 
 The run directory comes from scripts/dev/relational_benchmarks_driver.py. For each of the
-datasets sf100 and sf500 it holds tpch/ID/q01.tsv to q22.tsv (one bench process per
-query), layout.json (fixture/tpc/describe_layout.py) and page-cache.json, and it holds
-environment.json once for the whole run.
+datasets sf100_sorted, sf100_dbgen_order and sf500_sorted it holds tpch/ID/q01.tsv to
+q22.tsv (one bench process per query), layout.json (fixture/tpc/describe_layout.py) and
+page-cache.json, and it holds environment.json once for the whole run.
 
 The generator refuses a TSV from a bench binary that predates the planning boundary, a
 preamble that differs between the 22 files of a dataset, a config that differs between
-datasets, and a layout that disagrees with the TSV's dataset metadata.
+datasets, a layout that disagrees with the TSV's dataset metadata, and sorted and dbgen
+order outputs whose fingerprints differ.
 """
 from __future__ import annotations
 
@@ -24,8 +25,9 @@ from pathlib import Path
 
 DATASETS = (
     # id, scale factor, label
-    ("sf100", "sf100", "SF100"),
-    ("sf500", "sf500", "SF500"),
+    ("sf100_sorted", "sf100", "SF100 sorted"),
+    ("sf100_dbgen_order", "sf100", "SF100 dbgen order"),
+    ("sf500_sorted", "sf500", "SF500 sorted"),
 )
 QUERY_IDS = [f"q{i:02d}" for i in range(1, 23)]
 WALL_TIME_BOUNDARY = "sql_planning_and_collect"
@@ -292,9 +294,10 @@ def main() -> None:
     args = ap.parse_args()
 
     environment = json.loads((args.run_dir / "environment.json").read_text())
-    datasets, configs = [], {}
+    datasets, configs, loaded = [], {}, {}
     for dataset_id, scale, label in DATASETS:
         meta, rows, layout, page_cache = load_dataset(args.run_dir, dataset_id, scale)
+        loaded[dataset_id] = rows
         path = args.run_dir / "tpch" / dataset_id
         configs[dataset_id] = build_config({k: v for k, v in meta.items() if k not in PER_DATASET_KEYS}, path)
         website_rows = [website_row(r, path / f"{r['query_id']}.tsv") for r in rows]
@@ -316,7 +319,21 @@ def main() -> None:
             differing = sorted(k for k in config if config[k] != configs[first][k])
             fail(f"config of {dataset_id} differs from {first} in {differing}")
 
-    payload = {"environment": environment, "config": configs[first], "datasets": datasets}
+    mismatched = [
+        q["query_id"]
+        for q, d in zip(loaded["sf100_sorted"], loaded["sf100_dbgen_order"])
+        if (q["output_fingerprint"], q["cpu_output_rows"], q["native_output_rows"])
+        != (d["output_fingerprint"], d["cpu_output_rows"], d["native_output_rows"])
+    ]
+    if mismatched:
+        fail(f"sf100_sorted and sf100_dbgen_order differ in output fingerprint or row count for {mismatched}")
+
+    payload = {
+        "environment": environment,
+        "config": configs[first],
+        "datasets": datasets,
+        "dbgenOrderComparison": {"identicalOutputQueryCount": len(QUERY_IDS)},
+    }
     body = json.dumps(payload, indent=2)
     text = (
         f"// Generated from {args.run_dir.name}/tpch/*/q*.tsv, layout.json and page-cache.json.\n"

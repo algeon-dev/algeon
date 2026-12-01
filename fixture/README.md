@@ -80,34 +80,13 @@ are nullable. The files deliberately omit
 Parquet footer sorting-column metadata: physical ordering is for pruning
 statistics, not an output-ordering promise to DataFusion.
 
-Each optimized directory, and each verified raw TPC-H directory (below), holds
-a `_generation.json` manifest with `layout`, `scale_factor` (a number),
-`writer` (`spark`, `duckdb`, `pyarrow` or `tpchgen-rs`), `compression`, and
-per table its `sort_keys` (empty when unsorted), field renames and casts. The
-DuckDB and pyarrow writers add `row_group_bytes`; the Spark writer adds
-`spark_version`, `parquet_java_version` (read from the written files'
-`created_by`), `parquet_block_size`, `parquet_page_size` and
+Each optimized directory holds a `_generation.json` manifest with `layout`,
+`scale_factor` (a number), `writer` (`spark`, `duckdb` or `pyarrow`),
+`compression`, and per table its `sort_keys` (empty when unsorted), field
+renames and casts. The DuckDB and pyarrow writers add `row_group_bytes`; the
+Spark writer adds `spark_version`, `parquet_java_version` (read from the
+written files' `created_by`), `parquet_block_size`, `parquet_page_size` and
 `parquet_page_row_count_limit`.
-`fixture/tpc/describe_layout.py` measures a directory with a manifest and
-rejects one whose footers disagree with it.
-
-### TPC-H files as tpchgen writes them
-
-`tpc-h/generate.py --variant raw` keeps the files `tpcgen-cli` writes with
-parquet-rs: one file per table, rows in generation order, every column
-REQUIRED as in the TPC-H DDL, and row groups sized by `--row-group-bytes`, an
-approximate uncompressed size. The website's TPC-H benchmark uses this layout:
-
-```bash
-fixture/tpc-h/generate.py --scale 100 --variant raw --row-group-bytes 134217728 --out "$ALGEON_FIXTURE_ROOT/tpch/sf100/parquet" --force
-```
-
-For raw output, verification also requires a parquet-rs `created_by` and
-REQUIRED columns, and the generator then writes the manifest with layout
-`single_file_per_table_unsorted`, writer `tpchgen-rs`, `parquet_rs_version`
-(read from the footers), the requested `row_group_bytes` and empty
-`sort_keys`. `--no-verify` skips both, so raw output generated with it has no
-manifest. `--parts` output is not one file per table and fails verification.
 
 ### TPC-H Spark writer
 

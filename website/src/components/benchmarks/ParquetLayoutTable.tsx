@@ -25,9 +25,7 @@ type ParquetLayoutFile = {
 export type ParquetLayout = {
   readonly generation: {
     readonly layout: string;
-    readonly writer?: string;
     readonly compression: string;
-    readonly parquet_rs_version?: string;
     readonly spark_version?: string;
     readonly parquet_java_version?: string;
     readonly parquet_block_size?: number;
@@ -60,25 +58,20 @@ function describeColumn({layout}: ParquetLayoutColumn): string[] {
   const sorted = generation.layout.endsWith('sorted_row_groups');
   const sortKeys = generation.tables.find((table) => table.name === largestName)?.sort_keys ?? [];
   const duckdbVersion = /^DuckDB version (v[\d.]+)/.exec(largest.createdBy)?.[1];
-  const tpchgen = generation.writer === 'tpchgen-rs';
   const writer = generation.spark_version
     ? `Spark ${generation.spark_version}, parquet-java ${generation.parquet_java_version}`
-    : tpchgen
-      ? `tpchgen-rs, parquet-rs ${generation.parquet_rs_version}`
-      : duckdbVersion
-        ? `DuckDB ${duckdbVersion}`
-        : largest.createdBy;
+    : duckdbVersion
+      ? `DuckDB ${duckdbVersion}`
+      : largest.createdBy;
   const rowGroupTarget = generation.parquet_block_size
     ? `${mib(generation.parquet_block_size)} (parquet.block.size)`
-    : tpchgen
-      ? `${mib(generation.row_group_bytes ?? 0)} uncompressed (tpcgen-cli --row-group-bytes)`
-      : `${mib(generation.row_group_bytes ?? 0)} (row_group_bytes)`;
+    : `${mib(generation.row_group_bytes ?? 0)} (row_group_bytes)`;
   const dictionary = `${formatNumber(sum(files.map((f) => f.dictionaryChunks)))} of ${formatNumber(
     sum(files.map((f) => f.columnChunks)),
   )} column chunks`;
   return [
     writer,
-    sorted ? `Sorted by ${sortKeys.join(', ')} (${largestName})` : 'Generation order, no sort',
+    sorted ? `Sorted by ${sortKeys.join(', ')} (${largestName})` : 'dbgen order, no sort',
     rowGroupTarget,
     `${formatNumber(largest.rowGroups)} row groups, median ${formatNumber(largest.rowGroupRows.median)} rows ` +
       `(${formatNumber(largest.rowGroupRows.min)} to ${formatNumber(largest.rowGroupRows.max)}), ` +
