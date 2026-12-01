@@ -1176,7 +1176,9 @@ struct HeldInputs<'a> {
 /// A locally reduced input's partials are returned as they are. A partitioned input's slices join
 /// the held partition inputs; then every partition is aggregated when the retained-state ledger
 /// refuses to hold the slices and unstaged frames past the partition batch byte limit, and
-/// otherwise the partitions the readiness rules release. The hold is sized again to what stays.
+/// otherwise the partitions the readiness rules release. A lane attempt has no ledger charge, so
+/// it releases only ready partitions and hands the rest to the coordinator, whose charge decides.
+/// The hold is sized again to what stays.
 /// The sample also records the released partials.
 fn accumulate_staged_raw_input(
     execution: &mut BoundedExecutionAttempt<'_>,
@@ -1205,7 +1207,10 @@ fn accumulate_staged_raw_input(
         }
     }
     let mut outputs = Vec::new();
-    let flush_all = !source_adjacent_hold_pending_partitions(execution.context(), inputs, unstaged_frame_bytes, hold);
+    // A lane holds no retained-state charge: its slices return to the
+    // coordinator, whose charge decides whether every partition is aggregated.
+    let flush_all = hold.is_some()
+        && !source_adjacent_hold_pending_partitions(execution.context(), inputs, unstaged_frame_bytes, hold);
     for (partition_index, partition_inputs) in inputs.iter_mut().enumerate() {
         if partition_inputs.is_empty()
             || (!flush_all && !source_adjacent_partition_batch_ready(execution.context(), partition_inputs))
