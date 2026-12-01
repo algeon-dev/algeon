@@ -60,6 +60,7 @@ struct DeviceMemoryFailureTrackerInner {
     allocation_failure_count: AtomicU64,
     total_failed_allocation_bytes: AtomicU64,
     largest_failed_allocation_bytes: AtomicU64,
+    trim_retry_count: AtomicU64,
     pool_usage_observation_count: AtomicU64,
     last_failed_allocation_bytes: AtomicU64,
     last_pool_reserved_current_bytes: AtomicU64,
@@ -81,7 +82,10 @@ pub struct DeviceMemoryFailureReport {
     pub total_failed_allocation_bytes: u64,
     /// Largest failed allocation request size in bytes; zero before any failure.
     pub largest_failed_allocation_bytes: u64,
-    /// Always zero because this memory-manager callback declines allocator retries.
+    /// Pool reclaims that preceded the counted failures. A physical failure
+    /// is reported only after the query domain synchronized the device,
+    /// trimmed the pool and retried once; reclaims that let the retry
+    /// succeed are not counted.
     pub trim_retry_count: u64,
     /// Failure callbacks carrying a CUDA async-pool usage sample.
     pub pool_usage_observation_count: u64,
@@ -107,6 +111,7 @@ impl DeviceMemoryFailureTracker {
                 allocation_failure_count: AtomicU64::new(0),
                 total_failed_allocation_bytes: AtomicU64::new(0),
                 largest_failed_allocation_bytes: AtomicU64::new(0),
+                trim_retry_count: AtomicU64::new(0),
                 pool_usage_observation_count: AtomicU64::new(0),
                 last_failed_allocation_bytes: AtomicU64::new(0),
                 last_pool_reserved_current_bytes: AtomicU64::new(0),
@@ -352,7 +357,7 @@ impl DeviceMemoryFailureTracker {
             if info.source != DeviceMemoryFailureSource::Physical {
                 return;
             }
-            tracker.record_allocation_failure(info.requested_bytes, info.pool_usage);
+            tracker.record_allocation_failure(info.requested_bytes, info.trim_retry_count, info.pool_usage);
         })
     }
 
@@ -366,8 +371,9 @@ impl DeviceMemoryFailureTracker {
         self.inner.callback_install_unavailable.store(true, Ordering::Release);
     }
 
-    fn record_allocation_failure(&self, bytes: u64, pool_usage: Option<DeviceMemoryPoolUsage>) {
+    fn record_allocation_failure(&self, bytes: u64, trim_retries: u32, pool_usage: Option<DeviceMemoryPoolUsage>) {
         self.inner.allocation_failure_count.fetch_add(1, Ordering::Relaxed);
+        self.inner.trim_retry_count.fetch_add(u64::from(trim_retries), Ordering::Relaxed);
         self.inner.total_failed_allocation_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.inner.last_failed_allocation_bytes.store(bytes, Ordering::Relaxed);
         update_max(&self.inner.largest_failed_allocation_bytes, bytes);
@@ -386,7 +392,7 @@ impl DeviceMemoryFailureTracker {
             allocation_failure_count: self.inner.allocation_failure_count.load(Ordering::Acquire),
             total_failed_allocation_bytes: self.inner.total_failed_allocation_bytes.load(Ordering::Acquire),
             largest_failed_allocation_bytes: self.inner.largest_failed_allocation_bytes.load(Ordering::Acquire),
-            trim_retry_count: 0,
+            trim_retry_count: self.inner.trim_retry_count.load(Ordering::Acquire),
             pool_usage_observation_count: self.inner.pool_usage_observation_count.load(Ordering::Acquire),
             last_failed_allocation_bytes: self.inner.last_failed_allocation_bytes.load(Ordering::Acquire),
             last_pool_reserved_current_bytes: self.inner.last_pool_reserved_current_bytes.load(Ordering::Acquire),
@@ -425,9 +431,10 @@ mod tests {
     fn failure_callback_records_counters_and_declines_retry() {
         let tracker = DeviceMemoryFailureTracker::new(3);
 
-        tracker.record_allocation_failure(10, None);
+        tracker.record_allocation_failure(10, 0, None);
         tracker.record_allocation_failure(
             40,
+            1,
             Some(DeviceMemoryPoolUsage {
                 reserved_current_bytes: 400,
                 reserved_high_bytes: 800,
@@ -435,7 +442,7 @@ mod tests {
                 used_high_bytes: 700,
             }),
         );
-        tracker.record_allocation_failure(20, None);
+        tracker.record_allocation_failure(20, 0, None);
 
         let report = tracker.report();
         assert_eq!(report.device_ordinal, 3);
@@ -443,7 +450,7 @@ mod tests {
         assert_eq!(report.allocation_failure_count, 3);
         assert_eq!(report.total_failed_allocation_bytes, 70);
         assert_eq!(report.largest_failed_allocation_bytes, 40);
-        assert_eq!(report.trim_retry_count, 0);
+        assert_eq!(report.trim_retry_count, 1);
         assert_eq!(report.pool_usage_observation_count, 1);
         assert_eq!(report.last_failed_allocation_bytes, 20);
         assert_eq!(report.last_pool_reserved_current_bytes, 400);
@@ -487,7 +494,7 @@ mod tests {
             allocation_domain: None,
             requested_bytes: 10,
             callback_attempt: 0,
-            trim_retry_count: 0,
+            trim_retry_count: 1,
             pool_usage: Some(DeviceMemoryPoolUsage {
                 reserved_current_bytes: 1_000,
                 reserved_high_bytes: 1_000,
@@ -498,7 +505,7 @@ mod tests {
 
         let report = tracker.report();
         assert_eq!(report.allocation_failure_count, 1);
-        assert_eq!(report.trim_retry_count, 0);
+        assert_eq!(report.trim_retry_count, 1);
         assert_eq!(report.pool_usage_observation_count, 1);
         assert_eq!(report.last_failed_allocation_bytes, 10);
     }

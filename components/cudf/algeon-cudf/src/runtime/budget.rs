@@ -344,10 +344,15 @@ impl ExecutionBudgetToken {
         }
     }
 
-    /// The budget scope this token gives `operation`, with a member usage
-    /// snapshot when sampling succeeds.
+    /// The budget scope this token gives `operation`, with member and query
+    /// domain usage snapshots when sampling succeeds.
     pub fn budget_detail(&self, operation: &'static str) -> BudgetExhaustionDetail {
-        BudgetExhaustionDetail::new(self.request.boundary.clone(), operation, self.lease.usage().ok())
+        BudgetExhaustionDetail::new(
+            self.request.boundary.clone(),
+            operation,
+            self.lease.usage().ok(),
+            self.lease.query_domain_usage().ok(),
+        )
     }
 
     pub(crate) fn annotate_error(&self, err: Error, operation: &'static str) -> Error {

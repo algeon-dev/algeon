@@ -272,6 +272,10 @@ commit and enabled features.
   regions the consuming task keeps live sets the source-byte target. An
   explicit value up to the grant lowers that target, and a larger one replaces
   it. The startup log prints `auto` for an unset value.
+- With `source_work_per_attempt` above 1, an aggregate's chunks that run at
+  once share that target, and so do batched reads that run at once. An
+  aggregate runs fewer chunks at once rather than plan a default target below
+  2 GiB.
 - Both targets bound a chunk's decoded size, estimated from the Parquet
   footer. A dictionary-encoded string column counts at its decoded width, not
   its encoded size.

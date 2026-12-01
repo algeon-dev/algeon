@@ -326,9 +326,16 @@ class bounded_failure_callback_resource_adaptor final : public rmm::mr::device_m
       auto const failure_pool = attributed_error != nullptr && attributed_error->pool() != nullptr
                                   ? attributed_error->pool()
                                   : pool_;
+      auto const trim_retries = attributed_error == nullptr ? 0U : attributed_error->trim_retries();
       cudf_memory_failure_info_t info{};
-      fill_failure_info(
-        info, device_ordinal_, bytes, failure_pool, failure_source, failure_identity, 0, 0);
+      fill_failure_info(info,
+                        device_ordinal_,
+                        bytes,
+                        failure_pool,
+                        failure_source,
+                        failure_identity,
+                        0,
+                        trim_retries);
       static_cast<void>(callback_(&info, callback_arg_));
       if (allocator_events_ != nullptr) {
         allocator_events_->record(info, failure_identity, CUDF_MEMORY_FAILURE_ACTION_DECLINE);

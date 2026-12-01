@@ -108,13 +108,22 @@ impl SourceTaskMemoryModel {
         self
     }
 
-    /// Returns the live slots of every concurrent chunk together.
-    pub const fn live_slot_count(self) -> u64 {
-        (self.source_read_slots
+    /// Returns the number of chunks the consumer asked to run at once.
+    pub const fn concurrent_chunks(self) -> u64 {
+        self.concurrent_chunks
+    }
+
+    /// Returns the live slots one chunk keeps.
+    pub const fn slots_per_chunk(self) -> u64 {
+        self.source_read_slots
             + self.source_adjacent_operator_slots
             + self.downstream_operator_slots
             + self.retained_output_slots
-            + self.source_read_preflight_slack_slots)
-            * self.concurrent_chunks
+            + self.source_read_preflight_slack_slots
+    }
+
+    /// Returns the live slots of every concurrent chunk together.
+    pub const fn live_slot_count(self) -> u64 {
+        self.slots_per_chunk() * self.concurrent_chunks
     }
 }

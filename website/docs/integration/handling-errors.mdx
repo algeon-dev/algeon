@@ -199,9 +199,9 @@ itself or elsewhere in the query keeps the message above.
 | --- | --- |
 | `native_operation`, `budget_operation` | Code identifier of the failing operation. |
 | `requested_allocation_bytes` | The allocation that failed. |
-| `budget_peak_bytes` | The highest byte count recorded for the failing scope, including the failing operation's working set. |
+| `budget_peak_bytes` | The query's highest allocated byte count, summed over all of its execution lanes and including the failing operation's working set. |
 | `budget_bytes` | The query grant. |
-| `budget_current_bytes` | Usage sampled after the failing operation released its working set, kept out of the message. |
+| `budget_current_bytes` | The query's usage sampled after the failing operation released its working set, kept out of the message. |
 
 ### Column element limit {/* #column-element-limit */}
 

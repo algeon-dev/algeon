@@ -16,6 +16,10 @@ cudf_status_t cudf_memory_manager_route_current_resource_raw(cudf_memory_manager
                                                               cudf_current_resource_route_handle* out);
 cudf_status_t cudf_reservation_usage(cudf_reservation_handle reservation,
                                      cudf_memory_resource_usage_t* out);
+/// Usage of the query memory domain the member belongs to, across all of the
+/// domain's members.
+cudf_status_t cudf_reservation_query_domain_usage(cudf_reservation_handle reservation,
+                                                  cudf_memory_resource_usage_t* out);
 cudf_status_t cudf_reservation_detach(cudf_reservation_handle reservation);
 
 #ifdef __cplusplus

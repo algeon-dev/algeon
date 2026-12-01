@@ -86,6 +86,10 @@ name = "public_api_smoke_gpu"
 required-features = ["test-hooks"]
 
 [[test]]
+name = "query_memory_domain_physical_reclaim_gpu_exclusive"
+required-features = ["test-hooks"]
+
+[[test]]
 name = "query_memory_manager_contracts_gpu"
 required-features = ["test-hooks"]
 

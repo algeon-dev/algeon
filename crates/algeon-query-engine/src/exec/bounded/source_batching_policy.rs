@@ -122,16 +122,20 @@ impl BoundedSourceBatchingPolicy {
     /// stays unaggregated until the source-adjacent filter and projections have
     /// run. The policy's `max_source_chunk_bytes` remains an upper bound; the
     /// working-set share below can only lower it.
+    ///
+    /// `concurrent_batches` raw batches that run at once each keep their own
+    /// working set live, so they divide the share one batch may use.
     pub(in crate::exec::bounded) fn source_adjacent_raw_source_batch_target_bytes(
         self,
         memory_policy: MemoryControlPolicy,
         source_adjacent_grouped_aggregate: bool,
+        concurrent_batches: usize,
     ) -> Option<u64> {
         let target = self.source_adjacent_raw_source_batch_max_bytes(
             memory_policy.device_budget_bytes,
             source_adjacent_grouped_aggregate,
-        );
-        Some(memory_policy.max_source_chunk_bytes.min(target))
+        ) / concurrent_batches.max(1) as u64;
+        Some(memory_policy.max_source_chunk_bytes.min(target.max(1)))
     }
 
     /// The raw batch's working-set share divided by the copies that can be
@@ -345,7 +349,17 @@ mod tests {
                 max_retry_attempts: 3,
                 min_retry_chunk_row_groups: 1,
             };
-            assert_eq!(policy.source_adjacent_raw_source_batch_target_bytes(explicit, true), Some(16 * 1024 * 1024));
+            assert_eq!(policy.source_adjacent_raw_source_batch_target_bytes(explicit, true, 1), Some(16 * 1024 * 1024));
+            let default_target = MemoryControlPolicy {
+                max_source_chunk_bytes: MemoryControlPolicy::DEFAULT_MAX_SOURCE_CHUNK_BYTES,
+                ..explicit
+            };
+            assert_eq!(policy.source_adjacent_raw_source_batch_target_bytes(default_target, false, 1), Some(grant / 4));
+            assert_eq!(
+                policy.source_adjacent_raw_source_batch_target_bytes(default_target, false, 4),
+                Some(grant / 16),
+                "four concurrent batches share one batch's working set"
+            );
         }
     }
 

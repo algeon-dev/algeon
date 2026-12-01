@@ -240,6 +240,11 @@ impl BoundedJoinLeafLocalParquetSourceStream {
         execute_uncommitted_source_chunk(execution, self, chunk, 1, consume)
     }
 
+    /// Number of chunks the chunk target was sized to run at once.
+    pub(in crate::exec::bounded) fn planned_concurrent_chunks(&self) -> usize {
+        self.planning_policy.concurrent_chunks()
+    }
+
     pub(in crate::exec::bounded) fn chunk_count(&self) -> usize {
         self.chunks.len()
     }

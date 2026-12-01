@@ -1006,6 +1006,43 @@ fn query_domain_member_limit_is_independent_from_domain_grant() {
     assert_eq!(large.reservation_usage().unwrap().failed_allocation_count, 0);
 }
 
+fn budget_detail_reports_query_domain_usage_across_members() {
+    const GRANT: usize = 16 * 1024 * 1024;
+    let holding = Runtime::builder().with_device_memory_manager().build().unwrap();
+    let failing = Runtime::builder().with_device_memory_manager().build().unwrap();
+    let manager = holding.device_memory_manager().unwrap();
+    let domain =
+        manager.query_memory_domain(40_031, QueryMemoryDomainOptions::new(GRANT).with_ceiling_bytes(GRANT)).unwrap();
+    let holder = execution_budget_token_in_domain(
+        &holding,
+        ExecutionBudgetRequest::new(GRANT).with_boundary("holding_member"),
+        &domain,
+    )
+    .unwrap();
+    let rejected = execution_budget_token_in_domain(
+        &failing,
+        ExecutionBudgetRequest::new(GRANT).with_boundary("failing_member"),
+        &domain,
+    )
+    .unwrap();
+
+    let held =
+        holder.run("runtime::series_from_value", |exec| holding.on(exec)?.series_from_value(1i64, 1_000_000)).unwrap();
+    let held_bytes = held.value().device_allocated_size_bytes().unwrap() as u64;
+    let err = rejected
+        .run("runtime::series_from_value", |exec| failing.on(exec)?.series_from_value(2i64, 1_500_000))
+        .unwrap_err();
+
+    assert_eq!(err.kind(), ErrorKind::ResourceExhausted);
+    let detail = err.budget_exhaustion().expect("budget scope");
+    assert_eq!(detail.usage().expect("member usage").current_bytes, 0, "the failing member holds nothing");
+    let query = detail.query_usage().expect("query domain usage");
+    assert_eq!(query.allocation_limit_bytes, GRANT as u64);
+    assert!(query.current_bytes >= held_bytes, "the query usage counts the other member's bytes: {query:?}");
+    assert!(query.peak_bytes >= held_bytes);
+    drop(held);
+}
+
 fn query_domain_budget_output_uses_direct_member_resource_without_stream_route() {
     let runtime = Runtime::builder().with_device_memory_manager().build().unwrap();
     let manager = runtime.device_memory_manager().unwrap();
@@ -1933,6 +1970,10 @@ fn manager_cases() {
         (
             "query_domain_member_limit_is_independent_from_domain_grant",
             query_domain_member_limit_is_independent_from_domain_grant,
+        ),
+        (
+            "budget_detail_reports_query_domain_usage_across_members",
+            budget_detail_reports_query_domain_usage_across_members,
         ),
         ("failure_callback_memory_resource_catches_rust_panics", failure_callback_memory_resource_catches_rust_panics),
         (

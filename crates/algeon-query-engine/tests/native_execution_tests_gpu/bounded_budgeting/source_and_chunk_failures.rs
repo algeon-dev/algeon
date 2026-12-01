@@ -187,12 +187,14 @@ fn bounded_native_query_uses_exact_source_owner_instead_of_spurious_chunk_retrie
 }
 
 /// Two execution lanes can run two of the aggregate's chunks at once, so each
-/// chunk gets an eighth of the grant instead of the quarter one lane leaves
-/// it: the three 40 MiB row groups fit one 128 MiB chunk but need one 64 MiB
-/// chunk each.
+/// chunk gets an eighth of the planning budget instead of the quarter one lane
+/// leaves it. With a 16 GiB budget the eighth is 2 GiB, the smallest target
+/// lanes may divide down to: the three 1.5 GiB row groups (by their declared
+/// decoded size) pair up under a 4 GiB target but need one 2 GiB chunk each.
 #[test]
 fn lane_dispatched_aggregate_sizes_source_chunks_for_concurrent_lanes() {
-    const ROW_GROUP_DECODED_BYTES: u64 = 40 * 1024 * 1024;
+    const ROW_GROUP_DECODED_BYTES: u64 = 1536 * 1024 * 1024;
+    const PLANNING_BUDGET_BYTES: u64 = 16 * 1024 * 1024 * 1024;
     let dir = unique_temp_dir("query-engine-lane-aggregate-chunk-target");
     let path = dir.join("input.parquet");
     let input_schema = write_row_grouped_input_parquet(&path);
@@ -220,8 +222,8 @@ fn lane_dispatched_aggregate_sizes_source_chunks_for_concurrent_lanes() {
     let aggregate = builder.add_aggregate(source_id, aggregate, aggregated_schema).unwrap();
     let plan = builder.finish_with_host_sink(aggregate).unwrap().clone_with_gpu_resident_sink();
     let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
-        device_budget_bytes: NATIVE_EXECUTION_TEST_QUERY_LIMIT_BYTES,
-        max_source_chunk_bytes: NATIVE_EXECUTION_TEST_QUERY_LIMIT_BYTES,
+        device_budget_bytes: PLANNING_BUDGET_BYTES,
+        max_source_chunk_bytes: PLANNING_BUDGET_BYTES,
         max_row_groups_per_chunk: 3,
         max_retry_attempts: 1,
         min_retry_chunk_row_groups: 1,

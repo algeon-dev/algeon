@@ -219,6 +219,8 @@ pub(in crate::exec::bounded) fn execute_compiled_bounded_aggregate_from_source_s
     dispatch: Option<&AggregateLaneDispatch>,
     topk: Option<&super::SourceAggregateTopK<'_>>,
 ) -> Result<CompiledGpuResource> {
+    let planned_dispatch = dispatch.map(|dispatch| dispatch.limited_to(stream.planned_concurrent_chunks()));
+    let dispatch = planned_dispatch.as_ref();
     if aggregate_spec_requires_whole_input(&aggregate.spec) {
         // Whole-input consumers use the same source-owned pull cursor. They
         // must not start nested prefetch workers while the compiled run owns

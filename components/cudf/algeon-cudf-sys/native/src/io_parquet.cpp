@@ -132,6 +132,7 @@ cudf::io::table_with_metadata collect_chunked_parquet_reader(cudf::io::chunked_p
     }
     chunks.push_back(std::move(chunk.tbl));
   }
+  cudf::rust::test_support::record_parquet_chunked_read_chunks(chunks.size());
 
   if (chunks.empty()) {
     return cudf::io::table_with_metadata{std::make_unique<cudf::table>(), std::move(metadata)};

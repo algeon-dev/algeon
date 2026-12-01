@@ -594,8 +594,8 @@ impl SourceAdjacentRawBatchFeedback {
 /// reads and partitions it, flushes the partitions the batching policy marks
 /// ready, then records the batch's samples. The first raw input fixes the
 /// partition count (`accumulation_partition_count`); with lanes, the first
-/// batch is its first chunk alone, and a later batch wider than one chunk per
-/// lane is split across lanes, which all use that count. Retained
+/// batch is its first chunk alone, and a later batch of several chunks is
+/// split across up to one lane per chunk, which all use that count. Retained
 /// partition inputs stay on the coordinator at all times. Source commits are
 /// counted as outputs are accepted and recorded once before the final merge.
 fn execute_partitioned_source_adjacent_aggregate(
@@ -630,13 +630,14 @@ fn execute_partitioned_source_adjacent_aggregate(
             execution.context().attempt_allocation_domain_usage()?.map_or(0, |usage| usage.current_bytes);
         let row_cap =
             feedback.next_batch_row_cap(batching_policy, device_budget_bytes, retained_device_bytes, remaining_chunks);
+        let lane_width = dispatch.map_or(1, AggregateLaneDispatch::width);
         let mut batch = source_adjacent_next_raw_source_batch(
             execution.context().memory_control_policy(),
             bounded,
             remaining_chunks,
             row_cap,
+            lane_width,
         );
-        let lane_width = dispatch.map_or(1, AggregateLaneDispatch::width);
         // The first raw input fixes the partition count, and lanes that each staged a first input
         // could fix different counts. With lanes, the first batch is cut to its first chunk, which
         // runs alone; the next batch is split across lanes with the count known.
@@ -1015,7 +1016,7 @@ fn push_aligned_partials(
 /// every lane reads a share. A batch with fewer chunks than lanes stays whole;
 /// the sub-batches keep consecutive batch indexes for the source read rows.
 fn split_partitioned_raw_batch_for_lanes(batch: SourceChunkBatch, width: usize) -> Vec<SourceChunkBatch> {
-    if width < 2 || batch.chunk_count() < width {
+    if width < 2 || batch.chunk_count() < 2 {
         return vec![batch];
     }
     let chunks_per_batch = batch.chunk_count().div_ceil(width);
@@ -1805,8 +1806,10 @@ fn source_adjacent_next_raw_source_batch(
     bounded: &BoundedPlan<'_>,
     remaining_chunks: &[SourceChunk],
     max_batch_rows: Option<u64>,
+    lane_width: usize,
 ) -> SourceChunkBatch {
-    let mut batches = source_adjacent_raw_source_batches(memory_policy, bounded, remaining_chunks, max_batch_rows);
+    let mut batches =
+        source_adjacent_raw_source_batches(memory_policy, bounded, remaining_chunks, max_batch_rows, lane_width);
     batches.truncate(1);
     batches.pop().expect("non-empty remaining chunks plan at least one batch")
 }
@@ -1815,11 +1818,17 @@ fn source_adjacent_next_raw_source_batch(
 /// columns, a scan limit, and a reader predicate cuDF cannot evaluate over a
 /// multi-source read each force singleton batches, because the batched reader
 /// path cannot reproduce them per file.
+///
+/// With `lane_width` lanes the target admits that many of the largest chunk.
+/// The planner sized each chunk to be live beside `lane_width - 1` others, so
+/// such a batch holds what one chunk holds without lanes, and splitting it
+/// gives every lane a chunk.
 fn source_adjacent_raw_source_batches(
     memory_policy: MemoryControlPolicy,
     bounded: &BoundedPlan<'_>,
     chunks: &[SourceChunk],
     max_batch_rows: Option<u64>,
+    lane_width: usize,
 ) -> Vec<SourceChunkBatch> {
     if !bounded.source.partition_columns.is_empty()
         || bounded.source.scan_limit.is_some()
@@ -1831,9 +1840,15 @@ fn source_adjacent_raw_source_batches(
     }
     // The working-set row target accounts for decoded input and partition copies;
     // the source-byte target also scales with this attempt's immutable grant.
+    // One raw batch runs at a time; lanes split it rather than run several.
     let grouped = is_source_adjacent_grouped_aggregate(bounded);
-    let max_batch_source_read_bytes =
-        BoundedSourceBatchingPolicy::default().source_adjacent_raw_source_batch_target_bytes(memory_policy, grouped);
+    let working_set_target =
+        BoundedSourceBatchingPolicy::default().source_adjacent_raw_source_batch_target_bytes(memory_policy, grouped, 1);
+    let lane_chunks_bytes = (lane_width > 1)
+        .then(|| chunks.iter().filter_map(SourceChunk::planning_bytes).max())
+        .flatten()
+        .map(|largest| largest.saturating_mul(lane_width as u64));
+    let max_batch_source_read_bytes = working_set_target.map(|target| target.max(lane_chunks_bytes.unwrap_or(0)));
     plan_source_chunk_batches_with_row_cap(chunks, max_batch_source_read_bytes, max_batch_rows)
 }
 
@@ -2723,6 +2738,7 @@ mod tests {
             &plan_with_group_exprs(&source, &filter, &grouped, &schema),
             &chunks,
             None,
+            1,
         );
         assert_eq!(grouped_batches.len(), 1);
         for batch in &grouped_batches {
@@ -2738,6 +2754,7 @@ mod tests {
             &plan_with_group_exprs(&source, &filter, &ungrouped, &schema),
             &chunks,
             None,
+            1,
         );
         assert_eq!(ungrouped_batches.len(), 1);
 
@@ -2747,6 +2764,7 @@ mod tests {
             &plan_with_group_exprs(&source, &filter, &grouped, &schema),
             &chunks,
             None,
+            1,
         );
         assert_eq!(explicitly_limited.len(), chunks.len());
 
@@ -2789,6 +2807,7 @@ mod tests {
             &plan_with_group_exprs(&source, &filter, &ungrouped, &schema),
             &chunks,
             Some(3),
+            1,
         );
         assert_eq!(row_capped_batches.iter().map(SourceChunkBatch::chunk_count).collect::<Vec<_>>(), vec![3, 3, 2]);
         let mut unknown_rows = chunks;
@@ -2798,7 +2817,25 @@ mod tests {
             &plan_with_group_exprs(&source, &filter, &ungrouped, &schema),
             &unknown_rows,
             Some(3),
+            1,
         );
         assert_eq!(unknown_row_batches.iter().map(SourceChunkBatch::chunk_count).collect::<Vec<_>>(), vec![1, 1, 3, 3]);
+
+        // Chunks planned for two lanes (seven slots each) are each more than
+        // half the grouped target, so without lanes they stay singletons. Two
+        // lanes admit two of them per batch, one for each lane.
+        let lane_chunks: Vec<SourceChunk> =
+            (0..8).map(|index| batchable_chunk(index, policy.device_budget_bytes / 14)).collect();
+        let grouped_plan = plan_with_group_exprs(&source, &filter, &grouped, &schema);
+        let serial = source_adjacent_raw_source_batches(policy, &grouped_plan, &lane_chunks, None, 1);
+        assert_eq!(serial.iter().map(SourceChunkBatch::chunk_count).collect::<Vec<_>>(), vec![1; 8]);
+        let two_lanes = source_adjacent_raw_source_batches(policy, &grouped_plan, &lane_chunks, None, 2);
+        assert_eq!(two_lanes.iter().map(SourceChunkBatch::chunk_count).collect::<Vec<_>>(), vec![2; 4]);
+
+        // A batch with fewer chunks than lanes still gives each chunk a lane.
+        let three_chunks = row_capped_batches.into_iter().next().unwrap();
+        assert_eq!(three_chunks.chunk_count(), 3);
+        let split = split_partitioned_raw_batch_for_lanes(three_chunks, 4);
+        assert_eq!(split.iter().map(SourceChunkBatch::chunk_count).collect::<Vec<_>>(), vec![1, 1, 1]);
     }
 }

@@ -70,6 +70,18 @@ fn source_chunk_planning_zero_error(field: &'static str, value: impl std::fmt::D
     .with_fact("reason", "zero")
 }
 
+/// Smallest default chunk target, in decoded bytes, that dividing the grant
+/// among concurrent chunks may produce. Below it the planner runs fewer chunks
+/// at once instead of smaller ones.
+///
+/// Every reader call pays a fixed cost before its decode throughput matters;
+/// on the TPC-H tpchgen SF500 files it is about 10 ms per call, mostly the
+/// decompression of the largest page. A `SUM` over four `lineitem` columns
+/// with the whole-device grant took 1.09 s as 8 concurrent calls of about
+/// 3.2 GB each, 1.27 s as 16 calls of 1.6 GB and 1.79 s as 32 calls of 0.8 GB.
+/// The floor lies between the fastest call size and the first slower one.
+const MIN_CONCURRENT_SOURCE_CHUNK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Policy that controls how a local Parquet source is split into chunks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceChunkPlanningPolicy {
@@ -87,6 +99,7 @@ pub struct SourceChunkPlanningPolicy {
     pub max_row_groups_per_chunk: usize,
     source_chunk_planning_mode: SourceChunkPlanningMode,
     source_chunk_planning_reason: &'static str,
+    concurrent_chunks: usize,
 }
 
 impl SourceChunkPlanningPolicy {
@@ -96,7 +109,14 @@ impl SourceChunkPlanningPolicy {
             max_row_groups_per_chunk,
             source_chunk_planning_mode: SourceChunkPlanningMode::Conservative,
             source_chunk_planning_reason: "explicit_policy",
+            concurrent_chunks: 1,
         }
+    }
+
+    /// Number of chunks the target was sized to run at once. The consumer
+    /// runs at most this many; it is never more than the model asked for.
+    pub fn concurrent_chunks(self) -> usize {
+        self.concurrent_chunks
     }
 
     pub(crate) fn source_chunk_planning_mode(self) -> SourceChunkPlanningMode {
@@ -118,18 +138,28 @@ impl SourceChunkPlanningPolicy {
     /// below the grant are bounded by the same live-slot target. An explicit
     /// target above the grant remains available for allocation retry. Both
     /// targets bound the same decoded estimate.
+    ///
+    /// When the model runs several chunks at once, the planned concurrency is
+    /// lowered until each chunk's default target is at least 2 GiB, and never
+    /// below one chunk.
     pub fn for_source_task(memory_policy: MemoryControlPolicy, model: SourceTaskMemoryModel) -> Self {
         let base = Self::from(memory_policy);
         let MemoryControlPolicy { device_budget_bytes, max_source_chunk_bytes, max_row_groups_per_chunk, .. } =
             memory_policy;
+        let requested_chunks = model.concurrent_chunks();
         if max_source_chunk_bytes > device_budget_bytes
             && max_source_chunk_bytes != MemoryControlPolicy::DEFAULT_MAX_SOURCE_CHUNK_BYTES
         {
-            return base;
+            return Self { concurrent_chunks: usize::try_from(requested_chunks).unwrap_or(usize::MAX), ..base };
         }
-        let budget_target = device_budget_bytes / model.live_slot_count().max(1);
+        let slots_per_chunk = model.slots_per_chunk().max(1);
+        let chunks_above_floor =
+            (device_budget_bytes / slots_per_chunk.saturating_mul(MIN_CONCURRENT_SOURCE_CHUNK_BYTES)).max(1);
+        let concurrent_chunks = requested_chunks.clamp(1, chunks_above_floor);
+        let budget_target = device_budget_bytes / slots_per_chunk.saturating_mul(concurrent_chunks);
         let task_target = max_source_chunk_bytes.min(budget_target.max(1));
         let mut policy = Self::new(Some(task_target), max_row_groups_per_chunk);
+        policy.concurrent_chunks = usize::try_from(concurrent_chunks).unwrap_or(usize::MAX);
         policy.source_chunk_planning_reason =
             if task_target < max_source_chunk_bytes { "memory_cap" } else { "configured_policy" };
         policy
@@ -218,6 +248,7 @@ impl Default for SourceChunkPlanningPolicy {
             max_row_groups_per_chunk: usize::MAX,
             source_chunk_planning_mode: SourceChunkPlanningMode::Conservative,
             source_chunk_planning_reason: "unbounded_policy",
+            concurrent_chunks: 1,
         }
     }
 }
@@ -331,6 +362,36 @@ mod tests {
         let resolved =
             ResolvedParquetSource::remote_kvikio("s3://bucket/table/part-0.parquet", CredentialMode::SharedProcessEnv);
         LocalParquetFile::from_resolved_parquet_source(resolved).unwrap().with_stable_id("part-0")
+    }
+
+    fn default_target_policy(device_budget_bytes: u64) -> MemoryControlPolicy {
+        MemoryControlPolicy {
+            device_budget_bytes,
+            max_source_chunk_bytes: MemoryControlPolicy::DEFAULT_MAX_SOURCE_CHUNK_BYTES,
+            max_row_groups_per_chunk: 1,
+            max_retry_attempts: 3,
+            min_retry_chunk_row_groups: 1,
+        }
+    }
+
+    #[test]
+    fn concurrent_chunks_shrink_only_until_each_target_reaches_the_floor() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // An aggregate pipeline without source-adjacent stages keeps four slots per chunk.
+        let model = |chunks| SourceTaskMemoryModel::aggregate_pipeline(false).with_concurrent_chunks(chunks);
+        let cases = [
+            // grant, requested chunks, planned chunks, target per chunk
+            (64 * GIB, 4, 4, 4 * GIB),
+            (64 * GIB, 8, 8, 2 * GIB),
+            (64 * GIB, 16, 8, 2 * GIB),
+            (12 * GIB, 8, 1, 3 * GIB),
+            (4 * GIB, 8, 1, GIB),
+        ];
+        for (grant, requested, planned, target) in cases {
+            let policy = SourceChunkPlanningPolicy::for_source_task(default_target_policy(grant), model(requested));
+            assert_eq!(policy.concurrent_chunks(), planned, "grant {grant}, {requested} chunks requested");
+            assert_eq!(policy.max_source_chunk_bytes, Some(target), "grant {grant}, {requested} chunks requested");
+        }
     }
 
     #[test]
