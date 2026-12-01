@@ -652,7 +652,8 @@ fn execute_partitioned_source_adjacent_aggregate(
             source_adjacent_aggregate_task_id(bounded.aggregate_id, "source_adjacent_raw_batch", batch_ordinal);
         batch_ordinal += 1;
         let budget_window = execution.metrics().open_budget_window();
-        let lane_batches = split_partitioned_raw_batch_for_lanes(batch, lane_width);
+        let planned_batch_chunks = batch.chunk_count() as u64;
+        let lane_batches = split_partitioned_raw_batch_for_lanes(batch, lane_width, partition_count.is_some());
         if lane_batches.len() > 1 {
             let dispatch = dispatch.expect("multiple raw batches require aggregate lanes");
             let worker_owned = Arc::clone(owned.as_ref().expect("lane dispatch owns its source descriptor"));
@@ -701,14 +702,16 @@ fn execute_partitioned_source_adjacent_aggregate(
                         }
                     }
                     final_merge.accept(execution, output.outputs)?;
-                    let (chunk_count, row_group_count) = output.commit;
-                    committed_source_chunks = committed_source_chunks.saturating_add(chunk_count);
+                    // Pieces of a chunk split for lanes commit their row groups;
+                    // the batch's planned chunks are counted once below.
+                    let (_, row_group_count) = output.commit;
                     committed_row_groups = committed_row_groups.saturating_add(row_group_count);
                     samples.extend(output.samples);
                     Ok(())
                 },
             );
             result?;
+            committed_source_chunks = committed_source_chunks.saturating_add(planned_batch_chunks);
             if let Some(inputs) = &mut partition_inputs {
                 let flush_all = !source_adjacent_hold_pending_partitions(execution.context(), inputs, 0, &mut hold);
                 let ready = inputs
@@ -1015,8 +1018,35 @@ fn push_aligned_partials(
 /// Splits one planned raw batch into up to `width` sub-batches by chunk so
 /// every lane reads a share. A batch with fewer chunks than lanes stays whole;
 /// the sub-batches keep consecutive batch indexes for the source read rows.
-fn split_partitioned_raw_batch_for_lanes(batch: SourceChunkBatch, width: usize) -> Vec<SourceChunkBatch> {
-    if width < 2 || batch.chunk_count() < 2 {
+/// Splits one raw batch into at most `width` lane batches in file order.
+///
+/// With `split_chunks`, a batch with fewer chunks than lanes first has its
+/// largest chunks halved by row group until every lane has a piece or no
+/// piece has two row groups, so a batch the row cap holds to one chunk still
+/// runs on several lanes. The pieces together are the batch, so the working
+/// set the cap bounds does not grow.
+fn split_partitioned_raw_batch_for_lanes(
+    batch: SourceChunkBatch,
+    width: usize,
+    split_chunks: bool,
+) -> Vec<SourceChunkBatch> {
+    if width < 2 {
+        return vec![batch];
+    }
+    let mut batch = batch;
+    while split_chunks && batch.chunks.len() < width {
+        let Some(index) = (0..batch.chunks.len())
+            .filter(|&index| !batch.chunks[index].reads_all_row_groups)
+            .max_by_key(|&index| batch.chunks[index].row_group_indexes.len())
+        else {
+            break;
+        };
+        let Some((left, right)) = split_retryable_chunk(&batch.chunks[index], 1) else {
+            break;
+        };
+        batch.chunks.splice(index..=index, [left, right]);
+    }
+    if batch.chunk_count() < 2 {
         return vec![batch];
     }
     let chunks_per_batch = batch.chunk_count().div_ceil(width);
@@ -2638,7 +2668,7 @@ mod tests {
 
     #[test]
     fn grouped_aggregate_raw_batches_respect_grouped_target() {
-        use std::sync::Arc;
+        use std::{slice, sync::Arc};
 
         use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
         use query_planning::{
@@ -2835,7 +2865,36 @@ mod tests {
         // A batch with fewer chunks than lanes still gives each chunk a lane.
         let three_chunks = row_capped_batches.into_iter().next().unwrap();
         assert_eq!(three_chunks.chunk_count(), 3);
-        let split = split_partitioned_raw_batch_for_lanes(three_chunks, 4);
+        let split = split_partitioned_raw_batch_for_lanes(three_chunks, 4, false);
         assert_eq!(split.iter().map(SourceChunkBatch::chunk_count).collect::<Vec<_>>(), vec![1, 1, 1]);
+
+        // A batch the row cap holds to one four-row-group chunk is halved by
+        // row group until each lane has a piece, but not before the partition
+        // count is known.
+        let mut wide_chunk = batchable_chunk(0, 4 * CHUNK_BYTES);
+        wide_chunk.row_group_indexes = vec![0, 1, 2, 3];
+        let one_chunk = || {
+            source_adjacent_raw_source_batches(policy, &grouped_plan, slice::from_ref(&wide_chunk), None, 1)
+                .pop()
+                .unwrap()
+        };
+        let row_groups = |batches: Vec<SourceChunkBatch>| {
+            batches
+                .iter()
+                .map(|batch| batch.chunks.iter().map(|chunk| chunk.row_group_indexes.clone()).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            row_groups(split_partitioned_raw_batch_for_lanes(one_chunk(), 2, false)),
+            vec![vec![vec![0, 1, 2, 3]]]
+        );
+        assert_eq!(
+            row_groups(split_partitioned_raw_batch_for_lanes(one_chunk(), 2, true)),
+            vec![vec![vec![0, 1]], vec![vec![2, 3]]]
+        );
+        assert_eq!(
+            row_groups(split_partitioned_raw_batch_for_lanes(one_chunk(), 4, true)),
+            vec![vec![vec![0]], vec![vec![1]], vec![vec![2]], vec![vec![3]]]
+        );
     }
 }

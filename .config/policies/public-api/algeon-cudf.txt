@@ -359,6 +359,7 @@ pub struct cudf::core::error::BudgetExhaustionDetail
 impl cudf::core::error::BudgetExhaustionDetail
 pub fn cudf::core::error::BudgetExhaustionDetail::boundary(&self) -> &str
 pub fn cudf::core::error::BudgetExhaustionDetail::operation(&self) -> &'static str
+pub fn cudf::core::error::BudgetExhaustionDetail::query_usage(&self) -> core::option::Option<&cudf::QueryMemoryDomainUsage>
 pub fn cudf::core::error::BudgetExhaustionDetail::usage(&self) -> core::option::Option<&cudf::ReservationUsage>
 pub struct cudf::core::error::CudfErrorDetail
 pub cudf::core::error::CudfErrorDetail::alignment: u64
@@ -694,6 +695,7 @@ pub unsafe fn cudf::StreamReservationLease::attach_sibling_raw_stream(&self, *mu
 pub fn cudf::StreamReservationLease::exec(&self) -> cudf::runtime::execution_context::Exec<'_>
 pub fn cudf::StreamReservationLease::manager(&self) -> &cudf::DeviceMemoryManager
 pub fn cudf::StreamReservationLease::memory_resource(&self) -> &cudf::DeviceMemoryResource
+pub fn cudf::StreamReservationLease::query_domain_usage(&self) -> cudf::core::error::Result<cudf::QueryMemoryDomainUsage>
 pub fn cudf::StreamReservationLease::stream(&self) -> &cudf::runtime::stream::CudaStream
 pub fn cudf::StreamReservationLease::usage(&self) -> cudf::core::error::Result<cudf::ReservationUsage>
 pub mod cudf::core::scalar
@@ -4909,6 +4911,7 @@ pub struct cudf::BudgetExhaustionDetail
 impl cudf::core::error::BudgetExhaustionDetail
 pub fn cudf::core::error::BudgetExhaustionDetail::boundary(&self) -> &str
 pub fn cudf::core::error::BudgetExhaustionDetail::operation(&self) -> &'static str
+pub fn cudf::core::error::BudgetExhaustionDetail::query_usage(&self) -> core::option::Option<&cudf::QueryMemoryDomainUsage>
 pub fn cudf::core::error::BudgetExhaustionDetail::usage(&self) -> core::option::Option<&cudf::ReservationUsage>
 pub struct cudf::BudgetedExecutionOutcome<T>
 impl<T> cudf::BudgetedExecutionOutcome<T>
@@ -5996,6 +5999,7 @@ pub unsafe fn cudf::StreamReservationLease::attach_sibling_raw_stream(&self, *mu
 pub fn cudf::StreamReservationLease::exec(&self) -> cudf::runtime::execution_context::Exec<'_>
 pub fn cudf::StreamReservationLease::manager(&self) -> &cudf::DeviceMemoryManager
 pub fn cudf::StreamReservationLease::memory_resource(&self) -> &cudf::DeviceMemoryResource
+pub fn cudf::StreamReservationLease::query_domain_usage(&self) -> cudf::core::error::Result<cudf::QueryMemoryDomainUsage>
 pub fn cudf::StreamReservationLease::stream(&self) -> &cudf::runtime::stream::CudaStream
 pub fn cudf::StreamReservationLease::usage(&self) -> cudf::core::error::Result<cudf::ReservationUsage>
 pub struct cudf::StringSliceOptions
