@@ -600,7 +600,7 @@ mod enabled {
                     assert_eq!(stage.ml_algorithm.as_deref(), Some(algorithm.as_str()));
                     assert_eq!(
                         (stage.native_version_major, stage.native_version_minor, stage.native_version_patch),
-                        (Some(26), Some(8), Some(0))
+                        (Some(26), Some(12), Some(0))
                     );
                     assert_eq!(stage.input_rows, Some(8));
                     assert_eq!(stage.vector_dimension, Some(3));

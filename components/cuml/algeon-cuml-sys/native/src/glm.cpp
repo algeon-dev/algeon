@@ -78,7 +78,7 @@ extern "C" cuml_status_t cuml_glm_qn_fit(
     auto const width = static_cast<size_t>(columns) + (p.fit_intercept ? 1U : 0U);
     auto const targets = loss == ML::GLM::QN_LOSS_LOGISTIC ? 1U : static_cast<size_t>(classes);
     auto const count = width * targets;
-    auto const memset_status = cudaMemsetAsync(coefficients, 0, count * sizeof(float), raft_handle.get_stream());
+    auto const memset_status = cudaMemsetAsync(coefficients, 0, count * sizeof(float), raft_handle.get_stream().get());
     if (memset_status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(memset_status));
     float f = 0;
     int num_iters = 0;

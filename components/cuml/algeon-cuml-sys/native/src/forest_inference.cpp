@@ -5,7 +5,6 @@
 #include <nvforest/detail/exceptions.hpp>
 #include <nvforest/exceptions.hpp>
 #include <nvforest/forest_model.hpp>
-#include <nvforest/handle.hpp>
 #include <nvforest/treelite_importer.hpp>
 #include <nvforest/version_config.hpp>
 #include <raft/core/handle.hpp>
@@ -48,6 +47,24 @@ void check_treelite(int status, char const* operation)
   }
 }
 
+// nvForest 26.12 imports multi-target regressors, but forest inference
+// publishes one score column or one score vector per class, so a parsed model
+// must have exactly one target before nvForest sees it.
+void check_single_target(TreeliteModelHandle model)
+{
+  TreelitePyBufferFrame frame{};
+  check_treelite(TreeliteGetHeaderField(model, "num_target", &frame), "Treelite num_target query");
+  if (frame.buf == nullptr || frame.itemsize != sizeof(std::int32_t) || frame.nitem != 1) {
+    throw std::runtime_error("Treelite num_target field is not one int32");
+  }
+  std::int32_t num_target = 0;
+  std::memcpy(&num_target, frame.buf, sizeof(num_target));
+  if (num_target != 1) {
+    throw std::invalid_argument("multi-target forest models are not supported (num_target = " +
+                                std::to_string(num_target) + ")");
+  }
+}
+
 cuml_treelite_model load_source(std::uint8_t const* bytes, std::size_t len, cuml_forest_format_t format)
 {
   auto const* chars = reinterpret_cast<char const*>(bytes);
@@ -77,7 +94,9 @@ cuml_treelite_model load_source(std::uint8_t const* bytes, std::size_t len, cuml
       break;
     default: throw std::invalid_argument("forest model format is unsupported");
   }
-  return cuml_treelite_model{raw};
+  auto model = cuml_treelite_model{raw};
+  check_single_target(model.get());
+  return model;
 }
 
 // nvForest exceptions derive from std::exception only; translate them into
@@ -125,10 +144,11 @@ cuml_forest_model_t cuml_forest_import_treelite(cuml_handle_t handle, TreeliteMo
   int device = 0;
   auto const device_status = cudaGetDevice(&device);
   if (device_status != cudaSuccess) throw rmm::cuda_error(cudaGetErrorString(device_status));
-  auto stream = cuml_handle_raft(handle).get_stream().value();
+  auto const stream = cuml_handle_raft(handle).get_stream().get();
   auto result = std::make_unique<cuml_forest_model>();
-  // Native precision keeps double thresholds exact; nvForest's device owning
-  // buffers allocate through the current RMM resource on this stream.
+  // Native precision keeps double thresholds exact. nvForest's device owning
+  // buffers allocate through the current RMM resource on this stream only with
+  // scripts/build/patches/nvforest-device-buffer-rmm.patch applied.
   result->forest = nvforest_call([&] {
     return nvforest::import_from_treelite_handle(model, nvforest::tree_layout::breadth_first, k_gpu_align_bytes,
                                                  std::nullopt, nvforest::device_type::gpu, device, stream);
@@ -158,8 +178,8 @@ extern "C" cuml_status_t cuml_forest_inspect(const uint8_t* bytes, size_t len, c
   CUML_RUST_TRY {
     if (len == 0) throw std::invalid_argument("forest model bytes are empty");
     auto model = load_source(bytes, len, format);
-    // A host import is the capability proof: it rejects multi-target models,
-    // invalid class assignments, and unknown postprocessors before any device work.
+    // A host import is the capability proof: it rejects invalid class
+    // assignments and unknown postprocessors before any device work.
     auto forest = nvforest_call([&] {
       return nvforest::import_from_treelite_handle(model.get(), nvforest::tree_layout::breadth_first);
     });
@@ -222,14 +242,14 @@ extern "C" cuml_status_t cuml_forest_predict(cuml_handle_t handle, cuml_forest_m
         row_count * static_cast<std::uint64_t>(metadata.num_outputs) > k_max_elements) {
       throw std::invalid_argument("forest prediction elements exceed nvForest 32-bit indexing");
     }
-    auto const forest_handle = nvforest::handle_t{cuml_handle_raft(handle)};
+    auto const stream = cuml_handle_raft(handle).get_stream().get();
     auto const gpu = nvforest::device_type::gpu;
     nvforest_call([&] {
       if (metadata.precision == CUML_FOREST_PRECISION_FLOAT64) {
-        model->forest.predict(forest_handle, static_cast<double*>(output),
+        model->forest.predict(stream, static_cast<double*>(output),
                               const_cast<double*>(static_cast<double const*>(input)), row_count, gpu, gpu);
       } else {
-        model->forest.predict(forest_handle, static_cast<float*>(output),
+        model->forest.predict(stream, static_cast<float*>(output),
                               const_cast<float*>(static_cast<float const*>(input)), row_count, gpu, gpu);
       }
     });

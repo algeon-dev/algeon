@@ -110,7 +110,7 @@ extern "C" cuml_status_t cuml_pca_transform(cuml_handle_t handle, const float* i
     auto const elements = row_count * column_count;
     rmm::device_uvector<float> scratch(elements, raft_handle.get_stream());
     auto const status = cudaMemcpyAsync(scratch.data(), input, elements * sizeof(float),
-                                        cudaMemcpyDeviceToDevice, raft_handle.get_stream());
+                                        cudaMemcpyDeviceToDevice, raft_handle.get_stream().get());
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     // Pinned RAFT PCA centers its transform input in place and restores it with float arithmetic.
     ML::pcaTransform(raft_handle, scratch.data(),

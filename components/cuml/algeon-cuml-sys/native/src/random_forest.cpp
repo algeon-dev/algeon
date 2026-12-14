@@ -151,7 +151,7 @@ extern "C" cuml_status_t cuml_rf_training_streams_raw(
     if (!streams->pool || index < 0 || static_cast<std::size_t>(index) >= streams->pool->get_pool_size()) {
       throw std::invalid_argument("training stream index is out of range");
     }
-    *out_stream = streams->pool->get_stream(static_cast<std::size_t>(index)).value();
+    *out_stream = streams->pool->get_stream(static_cast<std::size_t>(index)).get();
     return CUML_SUCCESS;
   } CUML_RUST_CATCH
 }
@@ -261,9 +261,9 @@ extern "C" cuml_status_t cuml_rf_forest_destroy(cuml_rf_forest_t forest)
   if (forest == nullptr) return CUML_SUCCESS;
   try {
     if (forest->type == cuml_rf_forest::kind::classifier) {
-      ML::delete_rf_metadata(forest->model.classifier);
+      delete forest->model.classifier;
     } else {
-      ML::delete_rf_metadata(forest->model.regressor);
+      delete forest->model.regressor;
     }
     delete forest;
     return CUML_SUCCESS;
