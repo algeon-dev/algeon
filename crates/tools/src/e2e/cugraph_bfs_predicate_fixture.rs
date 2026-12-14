@@ -14,20 +14,19 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::{
-    cugraph_sql::{CugraphSqlConfig, bench_support::handle_cugraph_python_oracle_unavailable},
-    planner::AlgeonNativeOptimizerConfig,
-    session::AlgeonSessionStateBuilderExt,
+use algeon_datafusion::cugraph_sql::bench_support::{
+    backend_cugraph_sql_context, handle_cugraph_python_oracle_unavailable,
 };
 use arrow::{
     array::{Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray},
+    compute::cast,
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
 };
 use datafusion::{
     execution::SessionStateBuilder,
     parquet::{arrow::ArrowWriter, file::properties::WriterProperties},
-    prelude::{ParquetReadOptions, SessionConfig, SessionContext},
+    prelude::{ParquetReadOptions, SessionConfig},
 };
 
 const DEFAULT_VERTEX_COUNT: i64 = 12_000;
@@ -47,14 +46,8 @@ pub async fn run_numeric_include_edges_acceptance() {
         .with_repartition_aggregations(false)
         .with_repartition_sorts(false);
     config.options_mut().optimizer.enable_dynamic_filter_pushdown = false;
-    let state = SessionStateBuilder::new()
-        .with_config(config)
-        .with_default_features()
-        .with_algeon_native(AlgeonNativeOptimizerConfig::default())
-        .try_with_cugraph_sql(CugraphSqlConfig::default())
-        .expect("install cuGraph SQL")
-        .build();
-    let ctx = SessionContext::new_with_state(state);
+    let (_backend, ctx) =
+        backend_cugraph_sql_context(SessionStateBuilder::new().with_config(config).with_default_features());
     ctx.register_parquet("bfs_raw_edges", fixture.raw_edges.to_str().unwrap(), ParquetReadOptions::default())
         .await
         .unwrap();
@@ -128,14 +121,8 @@ pub async fn run_utf8_include_edges_acceptance() {
         .with_repartition_aggregations(false)
         .with_repartition_sorts(false);
     config.options_mut().optimizer.enable_dynamic_filter_pushdown = false;
-    let state = SessionStateBuilder::new()
-        .with_config(config)
-        .with_default_features()
-        .with_algeon_native(AlgeonNativeOptimizerConfig::default())
-        .try_with_cugraph_sql(CugraphSqlConfig::default())
-        .expect("install cuGraph SQL")
-        .build();
-    let ctx = SessionContext::new_with_state(state);
+    let (_backend, ctx) =
+        backend_cugraph_sql_context(SessionStateBuilder::new().with_config(config).with_default_features());
     ctx.register_parquet("bfs_utf8_raw_edges", fixture.raw_edges.to_str().unwrap(), ParquetReadOptions::default())
         .await
         .unwrap();
@@ -213,14 +200,8 @@ pub async fn run_utf8_path_acceptance() {
         .with_repartition_aggregations(false)
         .with_repartition_sorts(false);
     config.options_mut().optimizer.enable_dynamic_filter_pushdown = false;
-    let state = SessionStateBuilder::new()
-        .with_config(config)
-        .with_default_features()
-        .with_algeon_native(AlgeonNativeOptimizerConfig::default())
-        .try_with_cugraph_sql(CugraphSqlConfig::default())
-        .expect("install cuGraph SQL")
-        .build();
-    let ctx = SessionContext::new_with_state(state);
+    let (_backend, ctx) =
+        backend_cugraph_sql_context(SessionStateBuilder::new().with_config(config).with_default_features());
     ctx.register_parquet("bfs_utf8_raw_edges", fixture.raw_edges.to_str().unwrap(), ParquetReadOptions::default())
         .await
         .unwrap();
@@ -295,14 +276,8 @@ pub async fn run_utf8_vertex_predicates_acceptance() {
         .with_repartition_aggregations(false)
         .with_repartition_sorts(false);
     config.options_mut().optimizer.enable_dynamic_filter_pushdown = false;
-    let state = SessionStateBuilder::new()
-        .with_config(config)
-        .with_default_features()
-        .with_algeon_native(AlgeonNativeOptimizerConfig::default())
-        .try_with_cugraph_sql(CugraphSqlConfig::default())
-        .expect("install cuGraph SQL")
-        .build();
-    let ctx = SessionContext::new_with_state(state);
+    let (_backend, ctx) =
+        backend_cugraph_sql_context(SessionStateBuilder::new().with_config(config).with_default_features());
     ctx.register_parquet("bfs_utf8_raw_edges", fixture.raw_edges.to_str().unwrap(), ParquetReadOptions::default())
         .await
         .unwrap();
@@ -1187,7 +1162,9 @@ fn normalized_utf8_bfs_rows(batches: &[RecordBatch]) -> (Vec<StringBfsRow>, Vec<
 fn normalized_utf8_bfs_reachability_rows(batches: &[RecordBatch]) -> Vec<StringBfsReachabilityRow> {
     let mut rows = Vec::new();
     for batch in batches {
-        let vertices = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        // The target case projects the vertex from a Parquet scan, which DataFusion reads as Utf8View.
+        let vertices = cast(batch.column(0), &DataType::Utf8).unwrap();
+        let vertices = vertices.as_any().downcast_ref::<StringArray>().unwrap();
         let distances = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
         let reachable_column = batch.column(2).as_any().downcast_ref::<BooleanArray>().unwrap();
         for row in 0..batch.num_rows() {
