@@ -23,5 +23,4 @@ Third-party content in this repository
 - EMBER2024 (website/static/data/ember2024-*.json): Apache License 2.0,
   FutureComputing4AI.
 - cuDF, cuGraph, cuVS and cuML sources are tracked as submodules of forks of
-  the NVIDIA RAPIDS projects, Apache License 2.0; patches under
-  scripts/build/patches keep their upstream authorship.
+  the NVIDIA RAPIDS projects, Apache License 2.0.

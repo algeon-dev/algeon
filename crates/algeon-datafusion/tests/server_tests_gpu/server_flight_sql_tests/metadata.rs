@@ -345,7 +345,9 @@ async fn strict_flight_sql_metadata_domain_uses_cpu_without_attempt_or_user_scan
         .unwrap();
     let server = tokio::spawn(async move { server.serve().await });
     let mut client = connect_with_retry(addr).await;
-    let attempts_before = backend.attempt_counters_snapshot();
+    // The registration DDL above runs as one attempt whose report publishes
+    // after `collect` returns, so only the begin counter is stable here.
+    let attempts_before = backend.attempt_counters_snapshot().attempts_begun;
     let admission_before = backend.diagnostics().unwrap().admission;
 
     let get_tables = client
@@ -474,7 +476,7 @@ async fn strict_flight_sql_metadata_domain_uses_cpu_without_attempt_or_user_scan
 
     assert!(!scan_probe.scan_called(), "metadata discovery must not call the user table provider's scan method");
     assert_eq!(
-        backend.attempt_counters_snapshot(),
+        backend.attempt_counters_snapshot().attempts_begun,
         attempts_before,
         "metadata execution must not begin Algeon attempts"
     );
@@ -511,7 +513,7 @@ async fn strict_flight_sql_metadata_domain_uses_cpu_without_attempt_or_user_scan
     controlled_rewrite.set_enabled(false);
     assert_error_metadata(&proof_rejection_status, "invalid_request", "invalid_input", "permanent");
     assert_eq!(
-        backend.attempt_counters_snapshot(),
+        backend.attempt_counters_snapshot().attempts_begun,
         attempts_before,
         "a retained metadata ticket must fail instead of retrying through the data domain"
     );
@@ -531,7 +533,7 @@ async fn strict_flight_sql_metadata_domain_uses_cpu_without_attempt_or_user_scan
     }
     assert_eq!(
         backend.attempt_counters_snapshot().attempts_begun,
-        attempts_before.attempts_begun + 3,
+        attempts_before + 3,
         "mixed and user-table statements must retain data-domain attempt ownership"
     );
 

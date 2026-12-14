@@ -35,7 +35,7 @@ validate_cache_identity() {
                 exit 1
                 ;;
         esac
-    done < <(sed -n -E '/^(CCCL_DIR|fmt_DIR|nvtx3_DIR|rapids_logger_DIR|rmm_DIR|spdlog_DIR):PATH=/p' "${cache_file}")
+    done < <(sed -n -E '/^(CCCL_DIR|nvtx3_DIR|rapids_logger_DIR|rmm_DIR|spdlog_DIR):PATH=/p' "${cache_file}")
 }
 
 if [[ -f "${cache_file}" ]]; then
