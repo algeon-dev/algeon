@@ -2655,7 +2655,6 @@ async fn repeated_similarity_cte_executes_once_per_attempt_across_graph_inputs()
 /// algorithm that runs successfully but cannot feed its following COUNT/SUM
 /// aggregation is not a qualifying workload.
 #[tokio::test]
-#[ignore = "requires a CUDA-capable cuGraph runtime; run under the repository GPU lock"]
 async fn force_atlas2_count_and_coordinate_sums_execute_natively() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("edges.parquet");
