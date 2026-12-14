@@ -305,9 +305,10 @@ static_assert(sizeof(cudf_null_equality_t) == sizeof(int32_t), "cudf_null_equali
 static_assert(CUDF_NULL_EQUALITY_EQUAL == static_cast<int>(cudf::null_equality::EQUAL));
 static_assert(CUDF_NULL_EQUALITY_UNEQUAL == static_cast<int>(cudf::null_equality::UNEQUAL));
 
+// cudf::nullable_join is `enum class : bool {YES = true, NO = false}`, so the
+// C values (YES = 0, NO = 1) cannot mirror it; join_common.hpp maps them by
+// enumerator name.
 static_assert(sizeof(cudf_nullable_join_t) == sizeof(int32_t), "cudf_nullable_join_t must be 32-bit");
-static_assert(CUDF_NULLABLE_JOIN_YES == static_cast<int>(cudf::nullable_join::YES));
-static_assert(CUDF_NULLABLE_JOIN_NO == static_cast<int>(cudf::nullable_join::NO));
 
 static_assert(sizeof(cudf_join_kind_t) == sizeof(int32_t), "cudf_join_kind_t must be 32-bit");
 static_assert(CUDF_JOIN_KIND_INNER_JOIN == static_cast<int>(cudf::join_kind::INNER_JOIN));

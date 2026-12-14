@@ -40,7 +40,7 @@ void copy_matrix(cudf::column& output,
                  int32_t rows,
                  int32_t columns,
                  int32_t column_major,
-                 rmm::cuda_stream_view stream)
+                 cuda::stream_ref stream)
 {
   auto* output_data = output.mutable_view().data<T>();
   if (column_major == 0) {
@@ -48,12 +48,12 @@ void copy_matrix(cudf::column& output,
                                   input,
                                   static_cast<std::size_t>(element_count) * sizeof(T),
                                   cudaMemcpyDeviceToDevice,
-                                  stream.value()));
+                                  stream.get()));
   } else {
     constexpr int32_t threads = 256;
     auto const count = static_cast<std::uint64_t>(element_count);
     auto const blocks = static_cast<std::uint32_t>((count + threads - 1) / threads);
-    matrix_pack_column_major<<<blocks, threads, 0, stream.value()>>>(
+    matrix_pack_column_major<<<blocks, threads, 0, stream.get()>>>(
       output_data, static_cast<T const*>(input), count, rows, columns);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
@@ -100,7 +100,7 @@ cudf_status_t pack_borrowed_matrix(void const* input,
                                                 element_count,
                                                 cudf::mask_state::UNALLOCATED,
                                                 exec->stream,
-                                                *exec->mr);
+                                                exec_mrs(*exec));
     switch (element) {
       case cudf::type_id::FLOAT32:
         copy_matrix<float>(*output, input, element_count, rows, columns, column_major, exec->stream);

@@ -2,11 +2,10 @@
 #define CUDF_RUST_MEMORY_RESOURCE_COMPAT_HPP
 
 #include <rmm/aligned.hpp>
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/detail/export.hpp>
 
 #include <cuda/memory_resource>
-#include <cuda/stream_ref>
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <cstddef>
@@ -29,7 +28,7 @@ class device_memory_resource {
                  std::size_t bytes,
                  std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
   {
-    return do_allocate(bytes, rmm::cuda_stream_view{stream}, alignment);
+    return do_allocate(bytes, stream, alignment);
   }
 
   void deallocate(cuda::stream_ref stream,
@@ -37,7 +36,7 @@ class device_memory_resource {
                   std::size_t bytes,
                   std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
   {
-    do_deallocate(ptr, bytes, rmm::cuda_stream_view{stream}, alignment);
+    do_deallocate(ptr, bytes, stream, alignment);
   }
 
   [[nodiscard]] bool operator==(device_memory_resource const& other) const noexcept
@@ -53,13 +52,11 @@ class device_memory_resource {
   friend void get_property(device_memory_resource const&, cuda::mr::device_accessible) noexcept {}
 
  protected:
-  virtual void* do_allocate(std::size_t bytes,
-                            rmm::cuda_stream_view stream,
-                            std::size_t alignment) = 0;
+  virtual void* do_allocate(std::size_t bytes, cuda::stream_ref stream, std::size_t alignment) = 0;
 
   virtual void do_deallocate(void* ptr,
                              std::size_t bytes,
-                             rmm::cuda_stream_view stream,
+                             cuda::stream_ref stream,
                              std::size_t alignment) noexcept = 0;
 
   [[nodiscard]] virtual bool do_is_equal(device_memory_resource const& other) const noexcept = 0;
@@ -136,14 +133,14 @@ class device_memory_resource_box final : public device_memory_resource {
   [[nodiscard]] Resource const& resource() const noexcept { return resource_; }
 
  private:
-  void* do_allocate(std::size_t bytes, rmm::cuda_stream_view stream, std::size_t alignment) override
+  void* do_allocate(std::size_t bytes, cuda::stream_ref stream, std::size_t alignment) override
   {
     return resource_.allocate(stream, bytes, alignment);
   }
 
   void do_deallocate(void* ptr,
                      std::size_t bytes,
-                     rmm::cuda_stream_view stream,
+                     cuda::stream_ref stream,
                      std::size_t alignment) noexcept override
   {
     resource_.deallocate(stream, ptr, bytes, alignment);

@@ -12,10 +12,10 @@ use std::{
 };
 
 use cudf::{
-    CudfErrorFailureSource, DataFrame, DataType, DeviceId, DeviceMemoryFailureAllocationDomain,
+    AggSpec, CudfErrorFailureSource, DataFrame, DataType, DeviceId, DeviceMemoryFailureAllocationDomain,
     DeviceMemoryFailureSource, DeviceMemoryManager, DeviceMemoryManagerBase, DeviceMemoryManagerOptions,
     DeviceMemoryResource, ErrorCode, ErrorKind, ErrorStatus, Exec, ExecutionBudgetEnforcement, ExecutionBudgetRequest,
-    InstallSpec, QueryMemoryDomainOptions, Result, Runtime, SortOptions, StreamReservationLease, TypeId,
+    GroupByAgg, InstallSpec, QueryMemoryDomainOptions, Result, Runtime, SortOptions, StreamReservationLease, TypeId,
     core::DeviceBuffer,
     ops::expr::col,
     runtime::CudaStream,
@@ -1833,6 +1833,41 @@ fn explicit_output_memory_resource_routing_survives_lock_removal() {
     );
 }
 
+/// An `Exec` output resource receives only outputs. The call's temporaries
+/// still reach the device adaptor and charge the stream's query member.
+fn exec_output_resource_leaves_temporaries_on_stream_member() {
+    let _pool_state = shared_device_pool_guard();
+    const ROWS: usize = 1 << 20;
+    const GROUPS: i32 = 1000;
+
+    let runtime = Runtime::builder().with_device_memory_manager().build().unwrap();
+    let keys: Vec<i32> = (0..ROWS as i32).map(|row| row % GROUPS).collect();
+    let values: Vec<i64> = (0..ROWS as i64).collect();
+    let frame =
+        DataFrame::from_series([("key", runtime.series(&keys).unwrap()), ("value", runtime.series(&values).unwrap())])
+            .unwrap();
+    let output_mr = DeviceMemoryResource::cuda_async_on(runtime.device(), None, None).unwrap();
+    let lease = query_domain_member(&runtime, 9303, 256 * 1024 * 1024).unwrap();
+
+    let grouped = frame
+        .groupby(["key"])
+        .on(Exec::RETAINED.with_memory_resource(&output_mr))
+        .agg(&[AggSpec::new("value", GroupByAgg::Sum)])
+        .unwrap();
+    assert_eq!(grouped.num_rows(), GROUPS as usize);
+    runtime.synchronize().unwrap();
+
+    // The output holds 1,000 groups (12 KB), while the hash aggregation's
+    // working set scales with the 2^20 input rows.
+    let output_usage = output_mr.pool_usage().unwrap();
+    assert!(
+        output_usage.used_high_bytes < ROWS as u64,
+        "the output resource must receive only the grouped columns: {output_usage:?}"
+    );
+    let usage = lease.usage().unwrap();
+    assert!(usage.peak_bytes >= ROWS as u64, "groupby temporaries were not charged to the stream's member: {usage:?}");
+}
+
 fn shared_member_lease_keeps_member_attached_until_last_clone_drops() {
     let runtime = Runtime::builder().with_device_memory_manager().build().unwrap();
     let manager = runtime.device_memory_manager().unwrap();
@@ -1950,6 +1985,10 @@ fn manager_cases() {
         (
             "explicit_output_memory_resource_routing_survives_lock_removal",
             explicit_output_memory_resource_routing_survives_lock_removal,
+        ),
+        (
+            "exec_output_resource_leaves_temporaries_on_stream_member",
+            exec_output_resource_leaves_temporaries_on_stream_member,
         ),
         (
             "query_domain_counts_retained_allocations_after_member_detach",

@@ -81,7 +81,7 @@ cudf_status_t cudf_hash_partition_ex(cudf_table_view_handle input,
                                   cudf::hash_id::HASH_MURMUR3,
                                   cudf::DEFAULT_HASH_SEED,
                                   exec->stream,
-                                  *exec->mr);
+                                  exec_mrs(*exec));
     }();
     auto const& offsets = partitioned.second;
     if (offsets.size() != required_offsets) {

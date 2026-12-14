@@ -346,6 +346,16 @@ target_link_options(
     "-Wl,--no-undefined"
     "-Wl,--version-script=${CUDF_RUST_VERSION_SCRIPT}"
 )
+if(NOT CMAKE_NM)
+  message(FATAL_ERROR "nm is required to check libcudf_rust for a private RMM resource map")
+endif()
+add_custom_command(
+  TARGET cudf_rust
+  POST_BUILD
+  COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}" "-DLIBRARY=$<TARGET_FILE:cudf_rust>" -P
+          "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check-rmm-resource-map.cmake"
+  VERBATIM
+)
 
 target_link_libraries(cudf_rust PUBLIC cudf::cudf PRIVATE cudf_rust_rmm_interop)
 if(TARGET kvikio::kvikio)

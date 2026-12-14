@@ -16,18 +16,22 @@ fn fork_stream_provider_contract_has_upstream_fallback_and_ordering_boundary() {
     assert!(STREAM_POOL_HEADER.contains("using stream_provider_fn"));
     assert!(STREAM_POOL_HEADER.contains("void install_stream_provider"));
     assert!(STREAM_POOL_SOURCE.contains("provider != nullptr ? provider(stream, count)"));
-    assert!(STREAM_POOL_SOURCE.contains("global_cuda_stream_pool().get_streams(count)"));
-    assert!(STREAM_POOL_SOURCE.contains("cudaEventRecord(event, stream)"));
-    assert!(STREAM_POOL_SOURCE.contains("cudaStreamWaitEvent(strm, event, 0)"));
+    assert!(STREAM_POOL_SOURCE.contains("current_cuda_stream_pool().get_streams(count)"));
+    assert!(STREAM_POOL_SOURCE.contains("cudaEventRecord(event, stream.get())"));
+    assert!(STREAM_POOL_SOURCE.contains("cudaStreamWaitEvent(strm.get(), event, 0)"));
     assert!(STREAM_POOL_SOURCE.contains("void join_streams"));
 }
 
 #[test]
 fn audited_backend_helpers_do_not_use_bare_global_stream_pool() {
-    assert!(!DATASOURCE_SOURCE.contains("global_cuda_stream_pool().get_stream"));
-    assert!(!HOST_MEMORY_SOURCE.contains("global_cuda_stream_pool().get_stream"));
+    for source in [DATASOURCE_SOURCE, HOST_MEMORY_SOURCE] {
+        assert!(!source.contains("global_cuda_stream_pool()"));
+        assert!(!source.contains("current_cuda_stream_pool()"));
+    }
     assert!(DATASOURCE_SOURCE.contains("cudf::get_default_stream()"));
-    assert!(HOST_MEMORY_SOURCE.contains("cudf::get_default_stream()"));
+    // Since rapidsai/cudf#23672 the pinned host resource keeps no pool stream;
+    // its synchronous allocations run on the CUDA default stream.
+    assert!(HOST_MEMORY_SOURCE.contains("cuda::stream_ref{cudaStream_t{cudaStreamDefault}}"));
     assert!(Path::new(env!("CARGO_MANIFEST_DIR")).join("native/include/cudf_rust/stream.h").is_file());
 }
 

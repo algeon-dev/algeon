@@ -96,7 +96,7 @@ cudf_status_t cudf_device_guard::activate(int32_t target)
 }
 
 cudf_exec_context::cudf_exec_context(
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   std::shared_ptr<void> stream_lifetime,
   std::shared_ptr<cuda::mr::any_resource<cuda::mr::device_accessible>> mr,
   rmm::mr::device_memory_resource* mr_raw,
@@ -119,6 +119,7 @@ cudf_exec_context::cudf_exec_context(cudf_exec_context&& other) noexcept
     mr(std::move(other.mr)),
     mr_raw(other.mr_raw),
     mr_lifetime(std::move(other.mr_lifetime)),
+    temporary_mr(std::move(other.temporary_mr)),
     device(other.device),
     current_resource_route(std::exchange(other.current_resource_route, nullptr)),
     stream_provider_execution_scope(std::exchange(other.stream_provider_execution_scope, false)),
@@ -138,12 +139,15 @@ cudf_exec_context cudf_make_exec_context()
 {
   auto* mr_raw = cudf_tracked_current_device_resource_raw();
   auto mr_ref  = make_exec_mr_ref(mr_raw);
-  return {cudf::get_default_stream(),
-          {},
-          mr_ref,
-          mr_raw,
-          make_exec_mr_lifetime(cudf_memory_resource_lifetime_from_raw(mr_raw), mr_ref),
-          0};
+  cudf_exec_context exec{
+    cudf::get_default_stream(),
+    {},
+    mr_ref,
+    mr_raw,
+    make_exec_mr_lifetime(cudf_memory_resource_lifetime_from_raw(mr_raw), mr_ref),
+    0};
+  exec.temporary_mr = std::move(mr_ref);
+  return exec;
 }
 
 cudf_status_t cudf_resolve_exec_options(cudf_exec_options_t const* options, cudf_exec_context* out)
@@ -166,8 +170,9 @@ cudf_status_t cudf_resolve_exec_options(cudf_exec_options_t const* options, cudf
     out->mr              = make_exec_mr_ref(out->mr_raw);
     out->mr_lifetime =
       make_exec_mr_lifetime(cudf_memory_resource_lifetime_from_raw(out->mr_raw), out->mr);
+    out->temporary_mr = out->mr;
     cudf::rust::test_support::record_exec_context(
-      reinterpret_cast<std::uintptr_t>(out->stream.value()), out->mr_raw);
+      reinterpret_cast<std::uintptr_t>(out->stream.get()), out->mr_raw);
     return CUDF_SUCCESS;
   }
 
@@ -204,6 +209,7 @@ cudf_status_t cudf_resolve_exec_options(cudf_exec_options_t const* options, cudf
   out->mr     = make_exec_mr_ref(out->mr_raw);
   out->mr_lifetime =
     make_exec_mr_lifetime(cudf_memory_resource_lifetime_from_raw(out->mr_raw), out->mr);
+  out->temporary_mr = out->mr;
 
   if (options->stream != nullptr) {
     out->stream          = cudf_stream_view_from_handle(options->stream);
@@ -216,8 +222,8 @@ cudf_status_t cudf_resolve_exec_options(cudf_exec_options_t const* options, cudf
       make_exec_mr_lifetime(cudf_memory_resource_lifetime_from_handle(options->mr), out->mr);
   }
 
-  cudf::rust::test_support::record_exec_context(
-    reinterpret_cast<std::uintptr_t>(out->stream.value()), out->mr_raw);
+  cudf::rust::test_support::record_exec_context(reinterpret_cast<std::uintptr_t>(out->stream.get()),
+                                                out->mr_raw);
   return CUDF_SUCCESS;
 }
 
@@ -299,6 +305,7 @@ cudf_status_t cudf_resolve_required_exec_options(cudf_exec_options_t const* opti
     out->reset();
     return route_status;
   }
+  (*out)->temporary_mr = make_exec_mr_ref(cudf_tracked_current_device_resource_raw());
   try {
     cudf_stream_provider_enter_execution((*out)->stream);
     (*out)->stream_provider_execution_scope = true;
@@ -308,12 +315,12 @@ cudf_status_t cudf_resolve_required_exec_options(cudf_exec_options_t const* opti
   }
 
   cudf::rust::test_support::record_exec_context(
-    reinterpret_cast<std::uintptr_t>((*out)->stream.value()), (*out)->mr_raw);
+    reinterpret_cast<std::uintptr_t>((*out)->stream.get()), (*out)->mr_raw);
   return CUDF_SUCCESS;
 }
 
-void cudf_record_synchronized_stream(rmm::cuda_stream_view stream)
+void cudf_record_synchronized_stream(cuda::stream_ref stream)
 {
   cudf::rust::test_support::record_synchronized_stream(
-    reinterpret_cast<std::uintptr_t>(stream.value()));
+    reinterpret_cast<std::uintptr_t>(stream.get()));
 }

@@ -855,9 +855,10 @@ pub struct DataFrameConditionalFullJoinSizeData<'a> {
 
 /// Retained DataFrame-level mixed join size data for pair-output joins.
 ///
-/// This state owns libcudf's retained size-data buffer and retains both input
-/// DataFrames so copied table views inside the lower-level handle continue to
-/// point at live device columns. The lifetime keeps AST literal owners alive.
+/// This state owns the retained size data (libcudf's per-row match counts for
+/// inner and left joins, the finalized gather maps for a full join) and
+/// retains both input DataFrames so copied table views inside the lower-level
+/// handle continue to point at live device columns. The lifetime keeps AST literal owners alive.
 /// It materializes left/right gather-map pairs for mixed inner, left, and full
 /// joins.
 #[derive(Debug)]
@@ -1022,7 +1023,9 @@ impl DataFrameMixedJoinSizeData<'_> {
         self.state.output_size()
     }
 
-    /// Returns bytes retained by libcudf's mixed join size-data buffer.
+    /// Returns bytes retained by this size data: the per-row match counts for an
+    /// inner or left join, and the finalized gather maps for a full join, whose
+    /// allocations include libcudf's spare capacity beyond the output rows.
     pub fn device_allocated_size_bytes(&self) -> Result<usize> {
         self.state
             .device_allocated_size_bytes()

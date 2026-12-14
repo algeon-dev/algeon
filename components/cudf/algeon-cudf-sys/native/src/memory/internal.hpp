@@ -297,14 +297,14 @@ class query_domain_resource final : public rmm::mr::device_memory_resource {
   bool pool_usage(cudf_memory_pool_usage_t& out) const noexcept;
 
   void* allocate_for_member(std::shared_ptr<query_domain_member_counters> const& member,
-                            rmm::cuda_stream_view stream,
+                            cuda::stream_ref stream,
                             std::size_t bytes,
                             std::size_t alignment,
                             bool require_attached = true);
 
   void deallocate_from_adaptor(void* ptr,
                                std::shared_ptr<query_domain_member_counters> const& member,
-                               rmm::cuda_stream_view stream,
+                               cuda::stream_ref stream,
                                std::size_t bytes,
                                std::size_t alignment) noexcept;
 
@@ -325,30 +325,28 @@ class query_domain_resource final : public rmm::mr::device_memory_resource {
   [[nodiscard]] memory_failure_domain_identity failure_identity(
     std::shared_ptr<query_domain_member_counters> const& member) const noexcept;
 
-  void* allocate_physical(rmm::cuda_stream_view stream,
+  void* allocate_physical(cuda::stream_ref stream,
                           std::size_t bytes,
                           std::size_t alignment,
                           std::uint32_t& trim_retries);
 
   void* allocate_impl(std::shared_ptr<query_domain_member_counters> const& member,
-                      rmm::cuda_stream_view stream,
+                      cuda::stream_ref stream,
                       std::size_t bytes,
                       std::size_t alignment,
                       bool require_attached = true);
 
   void deallocate_impl(void* ptr,
                        std::shared_ptr<query_domain_member_counters> const& member,
-                       rmm::cuda_stream_view stream,
+                       cuda::stream_ref stream,
                        std::size_t bytes,
                        std::size_t alignment) noexcept;
 
-  void* do_allocate(std::size_t bytes,
-                    rmm::cuda_stream_view stream,
-                    std::size_t alignment) override;
+  void* do_allocate(std::size_t bytes, cuda::stream_ref stream, std::size_t alignment) override;
 
   void do_deallocate(void* ptr,
                      std::size_t bytes,
-                     rmm::cuda_stream_view stream,
+                     cuda::stream_ref stream,
                      std::size_t alignment) noexcept override;
 
   [[nodiscard]] bool do_is_equal(
@@ -403,7 +401,7 @@ class query_domain_member_resource final : public rmm::mr::device_memory_resourc
                                std::shared_ptr<query_domain_allocation_registry> allocations,
                                cleanup_callback cleanup);
 
-  void* allocate_routed(rmm::cuda_stream_view stream, std::size_t bytes, std::size_t alignment);
+  void* allocate_routed(cuda::stream_ref stream, std::size_t bytes, std::size_t alignment);
 
   void reserve_routed_allocation() noexcept;
 
@@ -416,13 +414,11 @@ class query_domain_member_resource final : public rmm::mr::device_memory_resourc
   void detach() noexcept;
 
  private:
-  void* do_allocate(std::size_t bytes,
-                    rmm::cuda_stream_view stream,
-                    std::size_t alignment) override;
+  void* do_allocate(std::size_t bytes, cuda::stream_ref stream, std::size_t alignment) override;
 
   void do_deallocate(void* ptr,
                      std::size_t bytes,
-                     rmm::cuda_stream_view stream,
+                     cuda::stream_ref stream,
                      std::size_t alignment) noexcept override;
 
   [[nodiscard]] bool do_is_equal(
@@ -440,13 +436,11 @@ class shared_query_domain_member_resource final : public rmm::mr::device_memory_
     std::shared_ptr<query_domain_member_resource> resource);
 
  private:
-  void* do_allocate(std::size_t bytes,
-                    rmm::cuda_stream_view stream,
-                    std::size_t alignment) override;
+  void* do_allocate(std::size_t bytes, cuda::stream_ref stream, std::size_t alignment) override;
 
   void do_deallocate(void* ptr,
                      std::size_t bytes,
-                     rmm::cuda_stream_view stream,
+                     cuda::stream_ref stream,
                      std::size_t alignment) noexcept override;
 
   [[nodiscard]] bool do_is_equal(
@@ -471,13 +465,13 @@ class reservation_aware_resource_adaptor final : public rmm::mr::device_memory_r
 
   std::shared_ptr<query_domain_member_state> attach_query_domain(
     std::shared_ptr<query_domain_state> const& domain,
-    rmm::cuda_stream_view stream,
+    cuda::stream_ref stream,
     std::uint64_t reservation_id,
     std::size_t limit_bytes,
     std::string& error);
 
   std::shared_ptr<struct current_resource_route_state> attach_current_resource_route(
-    rmm::cuda_stream_view stream,
+    cuda::stream_ref stream,
     std::shared_ptr<struct memory_resource_owner> target_owner,
     bool routes_to_manager_upstream,
     std::string& error);
@@ -503,7 +497,7 @@ class reservation_aware_resource_adaptor final : public rmm::mr::device_memory_r
     std::shared_ptr<query_domain_member_state> const& state);
 
   [[nodiscard]] std::optional<std::size_t> query_domain_effective_device_memory(
-    rmm::cuda_stream_view stream);
+    cuda::stream_ref stream);
 
  private:
   struct query_domain_member_route {
@@ -511,13 +505,13 @@ class reservation_aware_resource_adaptor final : public rmm::mr::device_memory_r
     query_domain_resource::operation_guard operation;
   };
 
-  static void* stream_key(rmm::cuda_stream_view stream);
+  static void* stream_key(cuda::stream_ref stream);
 
-  std::optional<query_domain_member_route> query_domain_member_for_stream(
-    rmm::cuda_stream_view stream, std::size_t bytes);
+  std::optional<query_domain_member_route> query_domain_member_for_stream(cuda::stream_ref stream,
+                                                                          std::size_t bytes);
 
   std::shared_ptr<struct current_resource_route_state> current_resource_route_for_stream(
-    rmm::cuda_stream_view stream);
+    cuda::stream_ref stream);
 
   std::shared_ptr<struct current_resource_allocation_record> current_resource_route_for_deallocation(
     void* ptr);
@@ -527,13 +521,11 @@ class reservation_aware_resource_adaptor final : public rmm::mr::device_memory_r
   void cleanup_retired_query_domain_member(
     std::shared_ptr<query_domain_member_state> const& member);
 
-  void* do_allocate(std::size_t bytes,
-                    rmm::cuda_stream_view stream,
-                    std::size_t alignment) override;
+  void* do_allocate(std::size_t bytes, cuda::stream_ref stream, std::size_t alignment) override;
 
   void do_deallocate(void* ptr,
                      std::size_t bytes,
-                     rmm::cuda_stream_view stream,
+                     cuda::stream_ref stream,
                      std::size_t alignment) noexcept override;
 
   [[nodiscard]] bool do_is_equal(

@@ -577,7 +577,9 @@ impl MixedJoinSizeData<'_> {
         self.output_size
     }
 
-    /// Returns bytes retained by libcudf's mixed join size-data buffer.
+    /// Returns bytes retained by this size data: the per-row match counts for an
+    /// inner or left join, and the finalized gather maps for a full join, whose
+    /// allocations include libcudf's spare capacity beyond the output rows.
     pub(crate) fn device_allocated_size_bytes(&self) -> Result<usize> {
         let mut out = 0usize;
         error::check_status_in(

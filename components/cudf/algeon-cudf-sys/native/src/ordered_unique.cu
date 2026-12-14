@@ -108,13 +108,13 @@ extern "C" cudf_status_t cudf_ordered_unique_indices_ex(cudf_table_view_handle i
     auto const status = cudf_resolve_required_exec_options(options, &exec);
     if (status != CUDF_SUCCESS) { return status; }
     if (view.num_rows() == 0 || view.num_columns() == 0 || num_keys == 0) {
-      auto result = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32}, 0, cudf::mask_state::UNALLOCATED, exec->stream, *exec->mr);
+      auto result = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32}, 0, cudf::mask_state::UNALLOCATED, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
       return CUDF_SUCCESS;
     }
     auto const key_view = view.select(std::vector<cudf::size_type>(keys, keys + num_keys));
     auto comparator = cudf::detail::row::equality::self_comparator(
-      cudf::detail::row::equality::preprocessed_table::create(key_view, exec->stream, *exec->mr));
+      cudf::detail::row::equality::preprocessed_table::create(key_view, exec->stream, exec_mrs(*exec)));
     auto selected = rmm::device_uvector<cudf::size_type>(order.size(), exec->stream, *exec->mr);
     auto const select = [&](auto equal) {
       auto const end = thrust::copy_if(
@@ -130,7 +130,8 @@ extern "C" cudf_status_t cudf_ordered_unique_indices_ex(cudf_table_view_handle i
       ? select(comparator.equal_to<true>(cudf::nullate::DYNAMIC{cudf::has_nested_nulls(key_view)}, cudf::null_equality::EQUAL))
       : select(comparator.equal_to<false>(cudf::nullate::DYNAMIC{cudf::has_nested_nulls(key_view)}, cudf::null_equality::EQUAL));
     auto result = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32}, selected_size,
-                                                std::move(selected).release(), rmm::device_buffer{}, 0);
+                                                std::move(selected).release(),
+                                                cudf_empty_null_mask(exec->stream, *exec->mr), 0);
     *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     return CUDF_SUCCESS;
   }
@@ -182,17 +183,17 @@ extern "C" cudf_status_t cudf_ordered_unique_indices_by_value_ex(cudf_table_view
                                               0,
                                               cudf::mask_state::UNALLOCATED,
                                               exec->stream,
-                                              *exec->mr);
+                                              exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
       return CUDF_SUCCESS;
     }
     auto const key_view       = view.select(std::vector<cudf::size_type>(keys, keys + num_keys));
     auto const key_comparator = cudf::detail::row::equality::self_comparator(
-      cudf::detail::row::equality::preprocessed_table::create(key_view, exec->stream, *exec->mr));
+      cudf::detail::row::equality::preprocessed_table::create(key_view, exec->stream, exec_mrs(*exec)));
     auto const value_order      = std::vector{cudf::order::ASCENDING};
     auto const value_null_order = std::vector{cudf::null_order::AFTER};
     auto const value_comparator = cudf::detail::row::lexicographic::self_comparator(
-      value_view, value_order, value_null_order, exec->stream, *exec->mr);
+      value_view, value_order, value_null_order, exec->stream, exec_mrs(*exec));
     auto const less =
       value_comparator.less<false>(cudf::nullate::DYNAMIC{cudf::has_nested_nulls(value_view)});
     auto selected     = rmm::device_uvector<cudf::size_type>(order.size(), exec->stream, *exec->mr);
@@ -217,7 +218,7 @@ extern "C" cudf_status_t cudf_ordered_unique_indices_by_value_ex(cudf_table_view
     auto result = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
                                                  selected_size,
                                                  std::move(selected).release(),
-                                                 rmm::device_buffer{},
+                                                 cudf_empty_null_mask(exec->stream, *exec->mr),
                                                  0);
     *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     return CUDF_SUCCESS;

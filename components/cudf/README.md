@@ -13,6 +13,6 @@ domains, and
 [SAFETY.md](https://github.com/algeon-dev/algeon/blob/main/components/cudf/algeon-cudf-sys/SAFETY.md)
 holds the rules for code that touches raw handles.
 
-The crate builds against Algeon's fork of cuDF, upstream `v26.08.00` plus the
+The crate builds against Algeon's fork of cuDF, upstream `v26.12.00` plus the
 changes listed under [Fork changes](https://algeon.dev/reference/forks#cudf).
 `algeon-cudf-sys` holds the raw C ABI.

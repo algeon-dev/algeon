@@ -219,7 +219,7 @@ static cudf_status_t cudf_groupby_aggregate_from_groupby(
   int32_t* out_total_columns,
   cudf_exec_context const& exec)
 {
-  auto [result_keys, result_values] = gb.aggregate(requests, exec.stream, *exec.mr);
+  auto [result_keys, result_values] = gb.aggregate(requests, exec.stream, exec_mrs(exec));
 
   if (cudf::rust::test_support::take_groupby_negative_total_columns_failure()) {
     *out_keys          = cudf_release_table_handle(std::move(result_keys));
@@ -396,7 +396,7 @@ cudf_status_t cudf_prepared_groupby_prepare_groups_ex(cudf_prepared_groupby_hand
 
     auto* prepared = reinterpret_cast<prepared_groupby_owner*>(groupby);
     {
-      auto groups = prepared->groupby->get_groups({}, exec->stream, *exec->mr);
+      auto groups = prepared->groupby->get_groups({}, exec->stream, exec_mrs(*exec));
       if (groups.keys != nullptr) { *out_grouped_key_output_bytes = groups.keys->alloc_size(); }
       if (groups.offsets.empty()) {
         *out_num_groups = 0;
@@ -585,7 +585,7 @@ cudf_status_t cudf_groupby_scan_ex(cudf_table_view_handle keys,
         requests.push_back(std::move(req));
       }
 
-      auto [result_keys, result_values] = gb.scan(requests, exec->stream, *exec->mr);
+      auto [result_keys, result_values] = gb.scan(requests, exec->stream, exec_mrs(*exec));
 
       int32_t total = 0;
       for (auto& [results] : result_values) {
@@ -683,7 +683,7 @@ cudf_status_t cudf_groupby_shift_ex(cudf_table_view_handle keys,
                  std::span<cudf::size_type const>{offsets_host.data(), offsets_host.size()},
                  fill_refs,
                  exec->stream,
-                 *exec->mr);
+                 exec_mrs(*exec));
 
       // Publish both handles only after both releases succeed so a host
       // allocation failure on the second handle does not leave Rust without

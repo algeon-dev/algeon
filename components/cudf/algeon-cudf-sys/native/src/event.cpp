@@ -3,13 +3,12 @@
 #include "shim_common.h"
 #include "test_support_internal.hpp"
 
-#include <rmm/cuda_stream_view.hpp>
-
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <string>
 
-rmm::cuda_stream_view cudf_stream_view_from_handle(cudf_stream_handle handle);
+cuda::stream_ref cudf_stream_view_from_handle(cudf_stream_handle handle);
 
 namespace {
 cudaEvent_t event_from_handle(cudf_event_handle handle)
@@ -67,7 +66,7 @@ cudf_status_t cudf_event_record(cudf_event_handle event, cudf_stream_handle stre
   CUDF_RUST_TRY
   {
     auto err =
-      cudaEventRecord(event_from_handle(event), cudf_stream_view_from_handle(stream).value());
+      cudaEventRecord(event_from_handle(event), cudf_stream_view_from_handle(stream).get());
     return cuda_error_status(err, "cudaEventRecord");
   }
   CUDF_RUST_CATCH
@@ -119,11 +118,11 @@ cudf_status_t cudf_stream_wait_event(cudf_stream_handle stream, cudf_event_handl
   CUDF_RUST_TRY
   {
     auto const stream_raw =
-      reinterpret_cast<std::uintptr_t>(cudf_stream_view_from_handle(stream).value());
+      reinterpret_cast<std::uintptr_t>(cudf_stream_view_from_handle(stream).get());
     auto const event_raw = reinterpret_cast<std::uintptr_t>(event_from_handle(event));
     cudf::rust::test_support::record_stream_wait(stream_raw, event_raw);
-    auto err = cudaStreamWaitEvent(
-      cudf_stream_view_from_handle(stream).value(), event_from_handle(event), 0);
+    auto err =
+      cudaStreamWaitEvent(cudf_stream_view_from_handle(stream).get(), event_from_handle(event), 0);
     return cuda_error_status(err, "cudaStreamWaitEvent");
   }
   CUDF_RUST_CATCH

@@ -52,8 +52,7 @@ cudf_status_t cudf_gather_ex(cudf_table_view_handle input,
     }
 
     {
-      auto result =
-          cudf::gather(*view, *map_view, policy, exec->stream, *exec->mr);
+      auto result = cudf::gather(*view, *map_view, policy, exec->stream, exec_mrs(*exec));
       *out = cudf_release_table_handle(std::move(result),
                                        cudf_capture_exec_provenance(*exec));
     }
@@ -85,8 +84,8 @@ cudf_status_t cudf_scatter_ex(cudf_table_view_handle source,
     }
 
     {
-      auto result = cudf::scatter(*source_view, *map_view, *target_view,
-                                  exec->stream, *exec->mr);
+      auto result =
+        cudf::scatter(*source_view, *map_view, *target_view, exec->stream, exec_mrs(*exec));
       *out = cudf_release_table_handle(std::move(result),
                                        cudf_capture_exec_provenance(*exec));
     }
@@ -117,8 +116,8 @@ cudf_status_t cudf_copy_if_else_vv_ex(cudf_column_view_handle lhs,
     }
 
     {
-      auto result = cudf::copy_if_else(*lhs_view, *rhs_view, *mask_view,
-                                       exec->stream, *exec->mr);
+      auto result =
+        cudf::copy_if_else(*lhs_view, *rhs_view, *mask_view, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result),
                                         cudf_capture_exec_provenance(*exec));
     }
@@ -147,9 +146,11 @@ cudf_status_t cudf_shift_ex(cudf_column_view_handle input, int32_t offset,
     }
 
     {
-      auto result =
-          cudf::shift(*input_view, static_cast<cudf::size_type>(offset),
-                      fill_scalar, exec->stream, *exec->mr);
+      auto result = cudf::shift(*input_view,
+                                static_cast<cudf::size_type>(offset),
+                                fill_scalar,
+                                exec->stream,
+                                exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result),
                                         cudf_capture_exec_provenance(*exec));
     }

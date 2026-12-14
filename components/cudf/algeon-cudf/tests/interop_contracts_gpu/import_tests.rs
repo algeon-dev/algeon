@@ -81,6 +81,29 @@ fn assert_table_imported_into_runtime(imported: &Table, runtime: &Runtime) {
     assert_exec_observation_matches_runtime(runtime);
 }
 
+/// Runs a prepared host import inside a fresh exec observation and checks that
+/// the shim synchronized the destination stream before the call returned. RMM
+/// reads a host copy source in stream order, and the host-export lease completes
+/// without a stream wait (`CompletionAuthority::SynchronousByReturn`), so only
+/// the shim's host-source guard can produce this observation.
+fn import_host_export_synchronized<T>(runtime: &Runtime, import: impl FnOnce() -> T) -> T {
+    let imported = reset_exec_observation(|| {
+        let before = common::last_sync_sequence();
+        let imported = import();
+        assert!(
+            common::last_sync_sequence() > before,
+            "prepared host import must synchronize before returning its borrowed host bytes"
+        );
+        imported
+    });
+    assert_eq!(
+        common::last_sync_stream_value(),
+        runtime.stream().testing_raw_handle_value(),
+        "prepared host import must synchronize the exec stream its host-to-device copies ran on"
+    );
+    imported
+}
+
 fn assert_binding_equivalent(source: &BufferBinding<'_>, imported: &BufferBinding<'_>) {
     assert_eq!(source.placement(), imported.placement());
     assert_eq!(binding_bytes(source), binding_bytes(imported));
@@ -347,8 +370,9 @@ mod column_import_contracts {
         let sliced = source.testing_slice_view(1, 2).unwrap();
         let export = sliced.try_prepare_host_column_export().unwrap();
         let destination_runtime = common::sample_runtime();
+        let _event_lock = common::lock_event_observation();
 
-        let imported = reset_exec_observation(|| {
+        let imported = import_host_export_synchronized(&destination_runtime, || {
             Column::try_import_from_prepared_column_export_into_runtime(&export, &destination_runtime).unwrap()
         });
 
@@ -558,8 +582,9 @@ mod table_import_contracts {
         let (source, _names) = frame.try_into_table().unwrap();
         let export = source.try_prepare_host_table_export().unwrap();
         let destination_runtime = common::sample_runtime();
+        let _event_lock = common::lock_event_observation();
 
-        let imported = reset_exec_observation(|| {
+        let imported = import_host_export_synchronized(&destination_runtime, || {
             Table::try_import_from_prepared_table_export_into_runtime(&export, &destination_runtime).unwrap()
         });
 

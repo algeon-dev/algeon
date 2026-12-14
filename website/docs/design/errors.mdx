@@ -216,6 +216,15 @@ message and query stats.
 
 ### Memory failure facts {/* #memory-failure-facts */}
 
+- A query-domain allocation failure reaches Rust with status
+  `CUDF_ERROR_OUT_OF_MEMORY`, its failure source (`RESERVATION_LIMIT` or
+  `PHYSICAL`), the domain and member identity, and the requested bytes. libcudf
+  calls that allocate through CUB's environment API receive the failure as
+  `cudaErrorMemoryAllocation` and rethrow it as a CUDA error
+  ([NVIDIA/cudf#25993](https://github.com/NVIDIA/cudf/issues/25993)). The cuDF
+  shim records each attributed failure for the calling thread and reports such
+  a CUDA error with the recorded attribution.
+
 - The allocation peak is the highest byte count the allocator recorded for the
   failing scope, including the working set of the failing operation. A request
   that failed against the grant did not fit beside it.

@@ -79,6 +79,13 @@ class attributed_out_of_memory final : public rmm::out_of_memory {
   std::uint32_t trim_retries_;
 };
 
+/// Records `error` as the calling thread's pending allocation failure and
+/// throws it. The query domain raises every attributed allocation failure
+/// through this, so the FFI boundary can restore the attribution when a
+/// library between the allocator and the boundary reports the failure as a
+/// CUDA status.
+[[noreturn]] void throw_attributed_out_of_memory(attributed_out_of_memory const& error);
+
 }  // namespace cudf::rust::memory
 
 #endif  // CUDF_RUST_MEMORY_ERROR_BOUNDARY_HPP

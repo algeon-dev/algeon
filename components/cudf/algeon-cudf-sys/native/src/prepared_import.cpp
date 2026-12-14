@@ -286,12 +286,15 @@ cudf::size_type required_host_null_count(cudf_interop_semantic_column_t const& c
   throw cudf::logic_error("prepared host import validity kind is unsupported");
 }
 
-rmm::device_buffer build_prepared_host_null_mask(cudf_interop_semantic_column_t const& column,
-                                                 binding_index_t const& bind_index,
-                                                 cudf::size_type size,
-                                                 cudf_exec_context const& exec)
+cuda::device_buffer<cudf::bitmask_type> build_prepared_host_null_mask(
+  cudf_interop_semantic_column_t const& column,
+  binding_index_t const& bind_index,
+  cudf::size_type size,
+  cudf_exec_context const& exec)
 {
-  if (column.validity_kind == CUDF_INTEROP_VALIDITY_NONE) { return rmm::device_buffer{}; }
+  if (column.validity_kind == CUDF_INTEROP_VALIDITY_NONE) {
+    return cudf_empty_null_mask(exec.stream, *exec.mr);
+  }
   if (column.validity_kind != CUDF_INTEROP_VALIDITY_MASK) {
     throw cudf::logic_error("prepared host import validity kind is unsupported");
   }
@@ -308,20 +311,18 @@ rmm::device_buffer build_prepared_host_null_mask(cudf_interop_semantic_column_t 
                               "prepared host import requires host-visible validity bindings");
   CUDF_EXPECTS(actual_bytes == compact_bytes || actual_bytes == alloc_bytes,
                "prepared host import validity binding size mismatch");
-  if (alloc_bytes == 0) { return rmm::device_buffer{}; }
+  if (alloc_bytes == 0) { return cudf_empty_null_mask(exec.stream, *exec.mr); }
 
   auto const* host_mask = static_cast<uint8_t const*>(
     require_host_binding_ptr(bind_index,
                              column.validity_buffer_id,
                              "prepared host import referenced a missing validity binding",
                              "prepared host import requires host-visible validity bindings"));
-  if (actual_bytes == alloc_bytes) {
-    return rmm::device_buffer(host_mask, alloc_bytes, exec.stream, *exec.mr);
-  }
+  if (actual_bytes == alloc_bytes) { return cudf_copy_host_null_mask(host_mask, size, exec); }
 
   std::vector<uint8_t> padded_mask(alloc_bytes, 0);
   if (compact_bytes > 0) { std::memcpy(padded_mask.data(), host_mask, compact_bytes); }
-  return rmm::device_buffer(padded_mask.data(), alloc_bytes, exec.stream, *exec.mr);
+  return cudf_copy_host_null_mask(padded_mask.data(), size, exec);
 }
 
 std::unique_ptr<cudf::column> build_prepared_host_column(uint32_t root_column_id,
@@ -396,7 +397,7 @@ std::unique_ptr<cudf::column> build_prepared_host_column(uint32_t root_column_id
                                       "prepared host import binary-like offsets binding exceeds "
                                       "cudf::size_type"),
         std::move(offsets_data),
-        rmm::device_buffer{},
+        cudf_empty_null_mask(exec.stream, *exec.mr),
         0);
 
       auto chars = copy_host_binding_to_device(
@@ -433,7 +434,7 @@ std::unique_ptr<cudf::column> build_prepared_host_column(uint32_t root_column_id
                                       "prepared host import list offsets "
                                       "binding exceeds cudf::size_type"),
         std::move(offsets_data),
-        rmm::device_buffer{},
+        cudf_empty_null_mask(exec.stream, *exec.mr),
         0);
       auto child = build_prepared_host_column(column->child_column_id, col_index, bind_index, exec);
       return cudf::make_lists_column(
@@ -452,7 +453,7 @@ std::unique_ptr<cudf::column> build_prepared_host_column(uint32_t root_column_id
           build_prepared_host_column(column->child_column_ids[index], col_index, bind_index, exec));
       }
       return cudf::make_structs_column(
-        size, std::move(children), null_count, std::move(null_mask), exec.stream, *exec.mr);
+        size, std::move(children), null_count, std::move(null_mask), exec.stream, exec_mrs(exec));
     }
 
     case CUDF_INTEROP_LAYOUT_DICTIONARY: {
@@ -482,7 +483,7 @@ std::unique_ptr<cudf::column> build_prepared_host_column(uint32_t root_column_id
                                       "prepared host import dictionary indices "
                                       "binding exceeds cudf::size_type"),
         std::move(indices_data),
-        rmm::device_buffer{},
+        cudf_empty_null_mask(exec.stream, *exec.mr),
         0);
       auto keys = build_prepared_host_column(column->keys_column_id, col_index, bind_index, exec);
       return cudf::make_dictionary_column(
@@ -526,7 +527,7 @@ cudf_status_t cudf_column_copy_from_prepared_device_export_ex(
     auto const bind_index = build_binding_index(bindings, num_bindings);
     auto const view       = build_prepared_column_view(root_column_id, col_index, bind_index);
     {
-      auto copy = std::make_unique<cudf::column>(view, exec->stream, *exec->mr);
+      auto copy = std::make_unique<cudf::column>(view, exec->stream, exec_mrs(*exec));
       *out      = cudf_release_column_handle(std::move(copy), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -591,7 +592,7 @@ cudf_status_t cudf_table_copy_from_prepared_device_export_ex(
       auto copy = std::make_unique<cudf::table>(
         cudf::table_view(columns, static_cast<cudf::size_type>(table->num_rows)),
         exec->stream,
-        *exec->mr);
+        exec_mrs(*exec));
       *out = cudf_release_table_handle(std::move(copy), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -628,7 +629,13 @@ cudf_status_t cudf_column_copy_from_prepared_host_export_ex(
 
     auto const col_index  = build_column_index(semantic_columns, num_semantic_columns);
     auto const bind_index = build_binding_index(bindings, num_bindings);
+    // The caller's lease completes when this call returns, and RMM reads a
+    // host copy source in stream order, so the host bindings stay borrowed
+    // until the exec stream has consumed them.
+    cudf_host_source_copy_sync_guard host_copy_guard{exec->stream};
+    host_copy_guard.mark_copy_may_be_pending();
     auto column = build_prepared_host_column(root_column_id, col_index, bind_index, *exec);
+    host_copy_guard.synchronize_and_release();
     *out = cudf_release_column_handle(std::move(column), cudf_capture_exec_provenance(*exec));
     return CUDF_SUCCESS;
   }
@@ -681,12 +688,16 @@ cudf_status_t cudf_table_copy_from_prepared_host_export_ex(
 
     auto const col_index  = build_column_index(semantic_columns, num_semantic_columns);
     auto const bind_index = build_binding_index(bindings, num_bindings);
+    // Same host-binding lifetime as the column import above.
+    cudf_host_source_copy_sync_guard host_copy_guard{exec->stream};
+    host_copy_guard.mark_copy_may_be_pending();
     std::vector<std::unique_ptr<cudf::column>> columns;
     columns.reserve(static_cast<size_t>(table->num_columns));
     for (int32_t index = 0; index < table->num_columns; ++index) {
       columns.emplace_back(
         build_prepared_host_column(table->column_ids[index], col_index, bind_index, *exec));
     }
+    host_copy_guard.synchronize_and_release();
 
     auto owned = std::make_unique<cudf::table>(std::move(columns),
                                                static_cast<cudf::size_type>(table->num_rows));

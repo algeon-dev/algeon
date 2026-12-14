@@ -10,8 +10,10 @@
 #include <cstring>
 #include <ios>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -24,8 +26,17 @@ struct thread_error_state {
 
 thread_local thread_error_state g_error;
 
+// The attributed failure the calling thread raised most recently in this FFI
+// call. Device allocations run on the calling thread: libcudf's host worker
+// pool and KvikIO's threads read, parse and decompress into host memory or
+// into device buffers the caller allocated. A stream can serve FFI calls from
+// several threads at once, which rules out a record keyed by stream.
+thread_local std::optional<cudf::rust::memory::attributed_out_of_memory>
+  g_pending_attributed_out_of_memory;
+
 void reset_error_detail() noexcept
 {
+  g_pending_attributed_out_of_memory.reset();
   g_error.detail                 = {};
   g_error.detail.status          = CUDF_ERROR_UNKNOWN;
   g_error.detail.failure_source = CUDF_ERROR_FAILURE_SOURCE_UNKNOWN;
@@ -117,6 +128,20 @@ void set_attributed_exception_detail(cudf::rust::memory::attributed_out_of_memor
 
 }  // namespace
 
+namespace cudf::rust::memory {
+
+void throw_attributed_out_of_memory(attributed_out_of_memory const& error)
+{
+  try {
+    g_pending_attributed_out_of_memory.emplace(error);
+  } catch (...) {
+    g_pending_attributed_out_of_memory.reset();
+  }
+  throw error;
+}
+
+}  // namespace cudf::rust::memory
+
 void set_error(std::string const& msg)
 {
   // Explicit validation paths do not pass their return status through this
@@ -163,13 +188,20 @@ void cudf_clear_error(void)
 }  // extern "C"
 
 namespace {
+cudf_status_t translate_attributed_exception(
+  cudf::rust::memory::attributed_out_of_memory const& error) noexcept
+{
+  set_attributed_exception_detail(error);
+  return CUDF_ERROR_OUT_OF_MEMORY;
+}
+
 cudf_status_t translate_exception_impl(cudf_status_t runtime_error_status)
 {
+  auto pending = std::exchange(g_pending_attributed_out_of_memory, std::nullopt);
   try {
     throw;
   } catch (cudf::rust::memory::attributed_out_of_memory const& e) {
-    set_attributed_exception_detail(e);
-    return CUDF_ERROR_OUT_OF_MEMORY;
+    return translate_attributed_exception(e);
   } catch (cudf::rust::invariant_error const& e) {
     set_exception_detail(CUDF_ERROR_INVARIANT_VIOLATION, e.what());
     return CUDF_ERROR_INVARIANT_VIOLATION;
@@ -194,6 +226,12 @@ cudf_status_t translate_exception_impl(cudf_status_t runtime_error_status)
                          static_cast<std::int32_t>(e.error_code()));
     return CUDF_ERROR_FATAL_CUDA;
   } catch (cudf::cuda_error const& e) {
+    // CUB's environment API converts every exception from the memory resource
+    // into cudaErrorMemoryAllocation (NVIDIA/cudf#25993), so the attributed
+    // failure raised on this thread is the cause.
+    if (e.error_code() == cudaErrorMemoryAllocation && pending.has_value()) {
+      return translate_attributed_exception(*pending);
+    }
     set_exception_detail(CUDF_ERROR_CUDA,
                          e.what(),
                          CUDF_ERROR_FAILURE_SOURCE_UNKNOWN,

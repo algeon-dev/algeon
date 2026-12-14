@@ -180,7 +180,7 @@ cudf_status_t cudf_reduce_ex(cudf_column_view_handle input,
     auto* dtype      = reinterpret_cast<cudf::data_type*>(output_type);
 
     {
-      auto result = cudf::reduce(*view, *reduce_agg, *dtype, exec->stream, *exec->mr);
+      auto result = cudf::reduce(*view, *reduce_agg, *dtype, exec->stream, exec_mrs(*exec));
       *out = cudf_release_scalar_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -215,8 +215,8 @@ cudf_status_t cudf_scan_ex(cudf_column_view_handle input,
     auto* scan_agg = reinterpret_cast<cudf::scan_aggregation*>(agg);
 
     {
-      auto result =
-        cudf::scan(*view, *scan_agg, cudf_scan_type, cudf_null_policy, exec->stream, *exec->mr);
+      auto result = cudf::scan(
+        *view, *scan_agg, cudf_scan_type, cudf_null_policy, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -243,7 +243,7 @@ cudf_status_t cudf_minmax_ex(cudf_column_view_handle input,
     auto* view = reinterpret_cast<cudf::column_view*>(input);
 
     {
-      auto [min_scalar, max_scalar] = cudf::minmax(*view, exec->stream, *exec->mr);
+      auto [min_scalar, max_scalar] = cudf::minmax(*view, exec->stream, exec_mrs(*exec));
       *out_min =
         cudf_release_scalar_handle(std::move(min_scalar), cudf_capture_exec_provenance(*exec));
       *out_max =

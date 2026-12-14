@@ -248,18 +248,30 @@ for the process lifetime. Operations do not swap it. A `QueryMemoryDomain` has
 an immutable cap; each stream of a query attaches one `StreamReservationLease`,
 and the final clone of that lease detaches the member.
 
-The memory resource selected through `Exec` governs outputs only, as the `mr`
-parameter of libcudf does. Temporaries that libcudf allocates through the
-current resource reach the adaptor, which routes them by stream to the attached
-member and charges them to the query cap. Budgeting therefore attaches a stream
-reservation and does not rely on the output resource. An allocation above the
-cap fails at its source with the failure source `RESERVATION_LIMIT`, and Rust
-keeps no second ledger. When the pool cannot map an allocation the cap
-admitted, its pages are held by frees still ordered behind work on other
-streams or by its unused reservation. The domain then synchronizes the device,
-trims the pool and retries once; a second failure reports `PHYSICAL` with a
-`trim_retry_count` of 1. The device synchronization stalls every stream, so
-the reclaim runs only on that failure path.
+The memory resource selected through `Exec` governs outputs only. libcudf takes
+a `cudf::memory_resources` pair, and the shim fills its output slot with the
+`Exec` resource and its temporary slot with the device's tracked current
+resource, which is the device domain's adaptor. The adaptor routes temporaries
+by stream to the attached member and charges them to the query cap. Budgeting
+therefore attaches a stream reservation and does not rely on the output
+resource. Join size data and probe states put a statistics observer in the
+output slot, so the retained bytes they report exclude the call's temporaries.
+An allocation above the cap fails at its source with the failure source
+`RESERVATION_LIMIT`, and Rust keeps no second ledger. When the pool cannot map
+an allocation the cap admitted, its pages are held by frees still ordered
+behind work on other streams or by its unused reservation. The domain then
+synchronizes the device, trims the pool and retries once; a second failure
+reports `PHYSICAL` with a `trim_retry_count` of 1. The device synchronization
+stalls every stream, so the reclaim runs only on that failure path.
+
+libcudf calls that allocate through CUB's environment API receive an
+allocation failure as `cudaErrorMemoryAllocation` and rethrow it as a CUDA
+error ([NVIDIA/cudf#25993](https://github.com/NVIDIA/cudf/issues/25993)). The
+query domain records each attributed failure for the calling thread, and the
+shim's exception boundary reports such a CUDA error with the record's status,
+failure source and domain identity. The record is cleared when an FFI call
+resets the thread's error state and whenever the boundary translates an
+exception.
 
 Size facts are computed without allocating. The shim's `cudf_*_payload_size_ex`
 entry points use checked arithmetic, and an overflow returns
@@ -314,12 +326,18 @@ declared signatures. `c_header_smoke.c` compiles the umbrella header as C and
 checks the declared function pointer types.
 
 The shim links with a version script that exports `cudf_*` symbols only, and it
-installs with `RUNPATH` set to `$ORIGIN`, so the dynamic loader resolves
-libcudf and RMM from the same prefix. The production shim excludes the
-`cudf_test_*` entry points; those live in a separate header behind the
-`test-hooks` feature, and `native_abi_contract_cpu` inspects the production
-shim built without hooks. `CUDF_RUST_CLANG_LINT=1` runs clang-format and
-clang-tidy over the shim during the Cargo build.
+installs with `RUNPATH` set to `$ORIGIN`, so the dynamic loader resolves libcudf
+and RMM from the same prefix. The version script also keeps any copy of RMM's
+per-device resource map that the shim instantiates local, and that copy never
+sees the device adaptor installed through `libcudf_rust_rmm_interop`. Shim calls
+into libcudf and RMM therefore pass their stream and resource explicitly rather
+than taking the defaulted current resource, and a post-link step
+(`native/cmake/check-rmm-resource-map.cmake`) fails the build when the linked
+shim holds such a copy. The production shim excludes the `cudf_test_*` entry
+points; those live in a separate header behind the `test-hooks` feature, and
+`native_abi_contract_cpu` inspects the production shim built without hooks.
+`CUDF_RUST_CLANG_LINT=1` runs clang-format and clang-tidy over the shim during
+the Cargo build.
 
 ## Costs the design avoids
 

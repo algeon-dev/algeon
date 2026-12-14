@@ -61,7 +61,7 @@ std::size_t checked_size_mul(std::size_t left, std::size_t right, char const* co
 }
 
 std::size_t cudf_column_view_payload_size_bytes(cudf::column_view const& column,
-                                                rmm::cuda_stream_view stream)
+                                                cuda::stream_ref stream)
 {
   std::size_t total = 0;
 
@@ -108,13 +108,13 @@ class native_column_handle_state final : public cudf_column_handle_state {
 
   [[nodiscard]] cudf::column_view view() const override { return _column->view(); }
 
-  [[nodiscard]] std::unique_ptr<cudf::column> deep_copy(
-    rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const override
+  [[nodiscard]] std::unique_ptr<cudf::column> deep_copy(cuda::stream_ref stream,
+                                                        cudf::memory_resources mr) const override
   {
     return std::make_unique<cudf::column>(*_column, stream, mr);
   }
 
-  [[nodiscard]] std::size_t payload_size(rmm::cuda_stream_view stream) const override
+  [[nodiscard]] std::size_t payload_size(cuda::stream_ref stream) const override
   {
     return cudf_column_view_payload_size_bytes(_column->view(), stream);
   }
@@ -148,13 +148,13 @@ class native_table_handle_state final : public cudf_table_handle_state {
 
   [[nodiscard]] cudf::table_view view() const override { return _table->view(); }
 
-  [[nodiscard]] std::unique_ptr<cudf::table> deep_copy(
-    rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const override
+  [[nodiscard]] std::unique_ptr<cudf::table> deep_copy(cuda::stream_ref stream,
+                                                       cudf::memory_resources mr) const override
   {
     return std::make_unique<cudf::table>(_table->view(), stream, mr);
   }
 
-  [[nodiscard]] std::size_t payload_size(rmm::cuda_stream_view stream) const override
+  [[nodiscard]] std::size_t payload_size(cuda::stream_ref stream) const override
   {
     std::size_t total = 0;
     for (auto const& column : _table->view()) {
@@ -246,14 +246,14 @@ class column_state_table_handle_state final : public cudf_table_handle_state {
     return cudf::table_view{views, _num_rows};
   }
 
-  [[nodiscard]] std::unique_ptr<cudf::table> deep_copy(
-    rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const override
+  [[nodiscard]] std::unique_ptr<cudf::table> deep_copy(cuda::stream_ref stream,
+                                                       cudf::memory_resources mr) const override
   {
     auto table_view = view();
     return std::make_unique<cudf::table>(table_view, stream, mr);
   }
 
-  [[nodiscard]] std::size_t payload_size(rmm::cuda_stream_view stream) const override
+  [[nodiscard]] std::size_t payload_size(cuda::stream_ref stream) const override
   {
     std::size_t total = 0;
     for (auto const& column : _columns) {

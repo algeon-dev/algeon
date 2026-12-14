@@ -9,9 +9,9 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/resource_ref.hpp>
+#include <cuda/stream>
 
 #include <memory>
 #include <new>
@@ -42,9 +42,9 @@ struct cudf_column_handle_state {
   [[nodiscard]] virtual cudf::column_view view() const = 0;
 
   [[nodiscard]] virtual std::unique_ptr<cudf::column> deep_copy(
-    rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const = 0;
+    cuda::stream_ref stream, cudf::memory_resources mr) const = 0;
 
-  [[nodiscard]] virtual std::size_t payload_size(rmm::cuda_stream_view stream) const = 0;
+  [[nodiscard]] virtual std::size_t payload_size(cuda::stream_ref stream) const = 0;
 
   [[nodiscard]] virtual std::size_t device_allocated_size() const = 0;
 
@@ -66,10 +66,10 @@ struct cudf_table_handle_state {
 
   [[nodiscard]] virtual cudf::table_view view() const = 0;
 
-  [[nodiscard]] virtual std::unique_ptr<cudf::table> deep_copy(
-    rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const = 0;
+  [[nodiscard]] virtual std::unique_ptr<cudf::table> deep_copy(cuda::stream_ref stream,
+                                                               cudf::memory_resources mr) const = 0;
 
-  [[nodiscard]] virtual std::size_t payload_size(rmm::cuda_stream_view stream) const = 0;
+  [[nodiscard]] virtual std::size_t payload_size(cuda::stream_ref stream) const = 0;
 
   [[nodiscard]] virtual std::size_t device_allocated_size() const = 0;
 

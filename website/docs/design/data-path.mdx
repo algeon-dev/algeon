@@ -104,7 +104,7 @@ them once, while `AlgeonGpuBackend::build()` builds the backend and before any
 source read runs. The server, library embedders and the benchmark binaries all
 build their backend through that call. The defaults are compatibility mode
 `ON` (also
-[libcudf's default](https://github.com/algeon-dev/cudf/blob/algeon-26.08/cpp/src/io/utilities/config_utils.cpp#L19-L33)),
+[libcudf's default](https://github.com/algeon-dev/cudf/blob/algeon-26.12/cpp/src/io/utilities/config_utils.cpp#L22-L47)),
 64 I/O threads and a 4 MiB task size. KvikIO's environment variables
 `KVIKIO_COMPAT_MODE`, `KVIKIO_NTHREADS` and `KVIKIO_TASK_SIZE` override their
 fields; a field whose variable is unset keeps the Algeon default. At startup the
