@@ -648,8 +648,9 @@ fn compiled_cagra_build_allocation_failure_records_task_and_releases_attempt() {
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
-            Arc::new(Int64Array::from((0..128_i64).collect::<Vec<_>>())),
-            Arc::new(Float32Array::from((0..128).map(|value| value as f32).collect::<Vec<_>>())),
+            // The IVF-PQ graph build of one-dimension rows needs 256 rows for its 8-bit codebook.
+            Arc::new(Int64Array::from((0..256_i64).collect::<Vec<_>>())),
+            Arc::new(Float32Array::from((0..256).map(|value| value as f32).collect::<Vec<_>>())),
         ],
     )
     .unwrap();

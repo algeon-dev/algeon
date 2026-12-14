@@ -10,7 +10,7 @@ returns. Applications reach these algorithms as
 SQL table functions through [`algeon-datafusion`](https://docs.rs/algeon-datafusion);
 the [cuVS reference](https://algeon.dev/cuvs) lists them.
 
-The crate builds against Algeon's fork of cuVS, upstream `v26.08.01` plus the
+The crate builds against Algeon's fork of cuVS, upstream `v26.12.00` plus the
 changes listed under [Fork changes](https://algeon.dev/reference/forks#cuvs).
 `algeon-cuvs-sys` declares the C API and checks two parameter struct layouts
 at build time.

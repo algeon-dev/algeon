@@ -262,28 +262,60 @@ async fn ivf_flat_sql_matches_exact_search_and_omits_missing_neighbors() {
 async fn ivf_pq_sql_executes_and_omits_missing_neighbors() {
     let (backend, ctx) = cuvs_bounded_context();
     register_tables(&ctx);
+    // Two separated groups of 16 rows. Half of the 32 rows trains the 16 entries of a 4-bit codebook.
+    let rows = 32;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("item_id", DataType::Int64, false),
+        Field::new("d0", DataType::Float32, false),
+        Field::new("d1", DataType::Float32, false),
+    ]));
+    let offset = |row: i64| (row % 16) as f32 * 0.01;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..rows)) as ArrayRef,
+            Arc::new(Float32Array::from_iter_values(
+                (0..rows).map(|row| offset(row) + if row < 16 { 1.0 } else { 0.1 }),
+            )),
+            Arc::new(Float32Array::from_iter_values(
+                (0..rows).map(|row| offset(row) + if row < 16 { 0.1 } else { 1.0 }),
+            )),
+        ],
+    )
+    .unwrap();
+    ctx.register_table("ivf_pq_vectors", Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap())).unwrap();
     let sql = "SELECT query_id, neighbor_id, rank FROM cuvs_ivf_pq(\
-        dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
+        dataset => (SELECT item_id AS id, d0, d1 FROM ivf_pq_vectors), \
         queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-        k => 1, metric => 'l2_expanded', n_lists => 2, n_probes => 2, pq_dim => 2)";
+        k => 1, metric => 'l2_expanded', n_lists => 2, n_probes => 2, pq_dim => 2, pq_bits => 4)";
     let batches = collect(plan_sql(&ctx, sql).await, ctx.task_ctx()).await.expect("IVF-PQ SQL");
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let partial = "SELECT query_ordinal, rank, neighbor_id FROM cuvs_ivf_pq(\
-        dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
+        dataset => (SELECT item_id AS id, d0, d1 FROM ivf_pq_vectors), \
         queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-        k => 4, metric => 'l2_expanded', n_lists => 2, n_probes => 1, pq_dim => 2)";
+        k => 32, metric => 'l2_expanded', n_lists => 2, n_probes => 1, pq_dim => 2, pq_bits => 4)";
     let batches = collect(plan_sql(&ctx, partial).await, ctx.task_ctx()).await.expect("IVF-PQ sentinel omission");
-    let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-    assert!((1..4).contains(&rows), "one probed list has fewer than four dataset rows");
+    let returned = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+    assert!((1..32).contains(&returned), "one probed list has fewer than 32 dataset rows, got {returned}");
     let cosine = "SELECT neighbor_id, distance FROM cuvs_ivf_pq(\
-        dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
-        queries => (SELECT item_id AS id, d0, d1 FROM dataset_vectors WHERE item_id = 1), \
-        k => 1, metric => 'cosine', n_lists => 2, n_probes => 2, pq_dim => 2)";
+        dataset => (SELECT item_id AS id, d0, d1 FROM ivf_pq_vectors), \
+        queries => (SELECT item_id AS id, d0, d1 FROM ivf_pq_vectors WHERE item_id = 1), \
+        k => 1, metric => 'cosine', n_lists => 2, n_probes => 2, pq_dim => 2, pq_bits => 4)";
     let cosine = collect(plan_sql(&ctx, cosine).await, ctx.task_ctx()).await.expect("IVF-PQ cosine SQL");
     assert_eq!(cosine.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let row = &cosine[0];
     let distance = row.column(1).as_any().downcast_ref::<Float32Array>().unwrap().value(0);
     assert!((0.0..=2.0).contains(&distance), "cosine distance must be nonnegative, got {distance}");
+    // Four rows cannot train the 16 entries of the smallest, 4-bit, codebook.
+    let undertrained = "SELECT neighbor_id FROM cuvs_ivf_pq(\
+        dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
+        queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
+        k => 1, metric => 'l2_expanded', n_lists => 2, n_probes => 2, pq_dim => 2, pq_bits => 4)";
+    let error = collect(plan_sql(&ctx, undertrained).await, ctx.task_ctx())
+        .await
+        .expect_err("IVF-PQ codebook training needs as many training rows as codebook entries");
+    let typed = error.find_algeon_error().unwrap_or_else(|| panic!("typed error expected: {error:?}"));
+    assert_eq!(typed.code(), ErrorCode::RapidsInvalidInput, "{error}");
     close_cuvs_test_backend(backend, ctx);
 }
 

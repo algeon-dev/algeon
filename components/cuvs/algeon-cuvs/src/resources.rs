@@ -74,10 +74,12 @@ impl Drop for NativeResources {
 
 /// One serialized cuVS resource generation for an exact cudf runtime binding.
 ///
-/// cuVS 26.08 supports stream selection but no memory-resource setter. The bridge
-/// requires runtimes configured with the process-lifetime current
-/// [`cudf::DeviceMemoryManager`] resource. Stream reservations remain supported by
-/// routing allocations by stream through that manager resource.
+/// cuVS 26.12 selects a stream per resources handle but no handle-local memory
+/// resource; its `cuvsResourcesSetMemoryPool` replaces the process-wide per-device
+/// resource, and this bridge never calls it. The bridge requires runtimes
+/// configured with the process-lifetime current [`cudf::DeviceMemoryManager`]
+/// resource. Stream reservations remain supported by routing allocations by
+/// stream through that manager resource.
 pub struct CuvsResources {
     runtime: Arc<Runtime>,
     native: BindingExtensionLease<NativeResources>,
@@ -122,7 +124,7 @@ impl CuvsResources {
         if memory_resource != current_memory_resource {
             return Err(unsupported(
                 CREATE_OPERATION,
-                "cuVS 26.08 cannot bind an arbitrary runtime memory resource; use the device memory manager resource and stream reservations",
+                "cuVS 26.12 cannot bind an arbitrary runtime memory resource; use the device memory manager resource and stream reservations",
             )
             .with_context("runtime_memory_resource", format!("0x{memory_resource:x}"))
             .with_context("current_memory_resource", format!("0x{current_memory_resource:x}")));

@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result};
 use cmake_package::{Error as CmakeError, Version, VersionError, find_package};
 
-pub(crate) const NATIVE_CUVS_VERSION: &str = "26.8.1";
+pub(crate) const NATIVE_CUVS_VERSION: &str = "26.12.0";
 const CUVS_COMPONENT: &str = "c_api";
 const CUVS_C_API_TARGET: &str = "cuvs::c_api";
 const CUVS_SUBMODULE_PATH: &str = "components/cuvs/cuvs";
@@ -34,7 +34,7 @@ pub(crate) struct CuvsMetadata {
 
 fn unavailable_error() -> anyhow::Error {
     anyhow::anyhow!(
-        "CMake is unavailable or too old to inspect cuVS. Install CMake, then set CUVS_ROOT to the canonical cuVS 26.08 install prefix"
+        "CMake is unavailable or too old to inspect cuVS. Install CMake, then set CUVS_ROOT to the canonical cuVS 26.12 install prefix"
     )
 }
 
