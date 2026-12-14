@@ -15,6 +15,10 @@
 #      build tree where it could shadow the canonical one through stale rpaths.
 #   3. One cuVS per process: configure cuGraph with the canonical external
 #      cuVS prefix and prove libcugraph resolves that exact libcuvs.so.
+#   4. No ambient Python prefixes: cuGraph's configure otherwise appends the
+#      cmake.prefix entry points of RAPIDS wheels installed for the first
+#      python3 on PATH, which would let a wheel's RAFT, NCCL or other packages
+#      replace the CPM and Algeon-prefix copies.
 #
 # Env:
 #   CUDF_INSTALL_DIR          cudf install prefix (default: target/native/cudf-install)
@@ -154,6 +158,7 @@ extra_cmake_args=(
     "-U" "FETCHCONTENT_UPDATES_DISCONNECTED_CUVS"
     "-DCMAKE_FIND_PACKAGE_PREFER_CONFIG=ON"
     "-DCMAKE_PREFIX_PATH=${cudf_install_dir};${cuvs_install_dir}"
+    "-DCMAKE_DISABLE_FIND_PACKAGE_Python=ON"
     "-Dcuvs_ROOT=${cuvs_install_dir}"
 )
 extra_cmake_args+=("-DCMAKE_CUDA_ARCHITECTURES=${cuda_architectures}")

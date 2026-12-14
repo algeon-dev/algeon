@@ -17,6 +17,7 @@
 
 #include <cuda/std/algorithm>
 #include <cuda/std/tuple>
+#include <cuda/stream>
 
 #include <algorithm>
 #include <cstring>
@@ -46,7 +47,7 @@ struct logical_count_summary {
 
 template <typename vertex_t>
 cugraph_error_code_t count_logical_edges(
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   DeviceResource mr,
   vertex_t const* source_data,
   vertex_t const* destination_data,
@@ -112,10 +113,10 @@ cugraph_error_code_t count_logical_edges(
     vertex_t source;
     vertex_t destination;
     RMM_CUDA_TRY(cudaMemcpyAsync(&source, sources.data() + summary.invalid_group, sizeof(vertex_t),
-                                  cudaMemcpyDeviceToHost, stream.value()));
+                                  cudaMemcpyDeviceToHost, stream.get()));
     RMM_CUDA_TRY(cudaMemcpyAsync(&destination, destinations.data() + summary.invalid_group, sizeof(vertex_t),
-                                  cudaMemcpyDeviceToHost, stream.value()));
-    stream.synchronize();
+                                  cudaMemcpyDeviceToHost, stream.get()));
+    stream.sync();
     result->source = source;
     result->destination = destination;
     result->multiplicity = summary.multiplicity;
@@ -156,7 +157,7 @@ extern "C" cugraph_error_code_t cugraph_rs_count_logical_edges(
     if (dtype != cugraph_type_erased_device_array_view_type(destinations)) {
       return record_error(error, CUGRAPH_INVALID_STATE, "decompressed edgelist source/destination vertex dtypes differ");
     }
-    auto const stream = rmm::cuda_stream_view{reinterpret_cast<cudaStream_t>(cuda_stream)};
+    auto const stream = cuda::stream_ref{reinterpret_cast<cudaStream_t>(cuda_stream)};
     auto mr = rmm::mr::any_device_resource_from_raw(
       reinterpret_cast<rmm::mr::device_memory_resource*>(device_memory_resource));
     auto const* source_data = cugraph_type_erased_device_array_view_pointer(sources);

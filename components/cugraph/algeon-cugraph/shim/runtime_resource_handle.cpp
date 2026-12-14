@@ -13,9 +13,9 @@
 #include <cugraph_c/graph_functions.h>
 #include <cugraph_c/random.h>
 #include <raft/core/handle.hpp>
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <memory>
@@ -54,8 +54,7 @@ struct cugraph_rs_runtime_resource_handle {
   cugraph_rs_runtime_resource_handle(void *cuda_stream,
                                      void *device_memory_resource,
                                      void *memory_resource_owner) {
-    auto stream =
-        rmm::cuda_stream_view{reinterpret_cast<cudaStream_t>(cuda_stream)};
+    auto stream = cuda::stream_ref{reinterpret_cast<cudaStream_t>(cuda_stream)};
     auto *mr = reinterpret_cast<rmm::mr::device_memory_resource *>(
         device_memory_resource);
     auto owner = reinterpret_cast<cudf_memory_resource_handle>(
