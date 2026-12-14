@@ -31,7 +31,7 @@ cudf_status_t cudf_replace_nulls_scalar_ex(cudf_column_view_handle input,
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
 
     {
-      auto result = cudf::replace_nulls(*view, scalar, exec->stream, *exec->mr);
+      auto result = cudf::replace_nulls(*view, scalar, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -57,7 +57,8 @@ cudf_status_t cudf_replace_nulls_column_ex(cudf_column_view_handle input,
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
 
     {
-      auto result = cudf::replace_nulls(*view_input, *view_replacement, exec->stream, *exec->mr);
+      auto result =
+        cudf::replace_nulls(*view_input, *view_replacement, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -89,7 +90,7 @@ cudf_status_t cudf_replace_nulls_policy_ex(cudf_column_view_handle input,
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
 
     {
-      auto result = cudf::replace_nulls(*view, rp, exec->stream, *exec->mr);
+      auto result = cudf::replace_nulls(*view, rp, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;

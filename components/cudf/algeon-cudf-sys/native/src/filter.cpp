@@ -138,8 +138,8 @@ namespace {
 // A mask whose rows are all valid and true selects every input row, so the
 // caller can keep the input columns instead of receiving a copy of them.
 [[nodiscard]] bool mask_keeps_every_row(cudf::column_view const& mask,
-                                        rmm::cuda_stream_view stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cuda::stream_ref stream,
+                                        cudf::memory_resources mr)
 {
   if (mask.is_empty()) { return true; }
   if (mask.has_nulls()) { return false; }
@@ -157,11 +157,11 @@ void filter_by_mask_unless_all_rows_pass(cudf::table_view const& input,
                                          cudf_table_handle* out,
                                          int32_t* out_all_rows_pass)
 {
-  if (mask_keeps_every_row(mask, exec.stream, *exec.mr)) {
+  if (mask_keeps_every_row(mask, exec.stream, exec_mrs(exec))) {
     *out_all_rows_pass = 1;
     return;
   }
-  auto result = cudf::apply_boolean_mask(input, mask, exec.stream, *exec.mr);
+  auto result = cudf::apply_retention_mask(input, mask, exec.stream, exec_mrs(exec));
   *out        = cudf_release_table_handle(std::move(result), cudf_capture_exec_provenance(exec));
 }
 }  // namespace
@@ -279,8 +279,8 @@ cudf_status_t cudf_filter_rows_by_predicate_ex(cudf_table_view_handle input,
     {
       cudf::rust::test_support::record_row_predicate_filter();
       cudf::rust::test_support::record_row_predicate_compute_mask();
-      auto mask =
-        cudf::compute_column(*view, resolve_operand(lowered, root_index), exec->stream, *exec->mr);
+      auto mask = cudf::compute_column(
+        *view, resolve_operand(lowered, root_index), exec->stream, exec_mrs(*exec));
       if (mask->type().id() != cudf::type_id::BOOL8) {
         set_error("row predicate must evaluate to Bool8");
         return CUDF_ERROR_TYPE;

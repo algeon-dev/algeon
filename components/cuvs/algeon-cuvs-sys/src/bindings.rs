@@ -196,7 +196,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " @brief Create an opaque C handle for C++ type `raft::resources` whose memory\n        allocations are tracked and written as CSV samples from a background\n        thread.\n\n The returned handle wraps all reachable memory resources (host, pinned,\n managed, device, workspace, large_workspace) with allocation-tracking\n adaptors and replaces the global host and device memory resources for the\n lifetime of the handle. It is otherwise indistinguishable from a handle\n created by ::cuvsResourcesCreate and can be used wherever a\n ::cuvsResources_t is accepted. The CSV reporter is stopped and the global\n memory resources are restored when the handle is destroyed via\n ::cuvsResourcesDestroy.\n\n @param[out] res                 cuvsResources_t opaque C handle\n @param[in]  csv_path            Path to the output CSV file\n                                 (created/truncated). Must be a non-empty,\n                                 null-terminated UTF-8 string.\n @param[in]  sample_interval_ms  Minimum time in milliseconds between\n                                 successive CSV samples. Pass 10 to match the\n                                 C++ default.\n @return cuvsError_t"]
+    #[doc = " @brief Create an opaque C handle for C++ type `raft::resources` whose memory\n        allocations are tracked and written as CSV samples from a background\n        thread.\n\n The returned handle wraps all reachable memory resources (host, pinned,\n managed, device, workspace, large_workspace) with allocation-tracking\n adaptors and replaces the global host and device memory resources for the\n lifetime of the handle. It can be used with single-GPU operations that\n accept a ::cuvsResources_t, except ::cuvsResourcesSetMemoryPool. The CSV\n reporter is stopped and the global memory resources are restored when the\n handle is destroyed via ::cuvsResourcesDestroy.\n\n @param[out] res                 cuvsResources_t opaque C handle\n @param[in]  csv_path            Path to the output CSV file\n                                 (created/truncated). Must be a non-empty,\n                                 null-terminated UTF-8 string.\n @param[in]  sample_interval_ms  Minimum time in milliseconds between\n                                 successive CSV samples. Pass 10 to match the\n                                 C++ default.\n @return cuvsError_t"]
     pub fn cuvsResourcesCreateWithMemoryTracking(
         res: *mut cuvsResources_t,
         csv_path: *const ::std::os::raw::c_char,
@@ -207,6 +207,33 @@ unsafe extern "C" {
     #[must_use]
     #[doc = " @brief Destroy and de-allocate opaque C handle for C++ type `raft::resources`\n\n @param[in] res cuvsResources_t opaque C handle\n @return cuvsError_t"]
     pub fn cuvsResourcesDestroy(res: cuvsResources_t) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Set a memory pool on the device used by these resources\n\n Call before the handle's first operation that configures or uses a workspace\n or large workspace resource. RAFT captures the allocator when either resource\n is registered, so later device pool changes are rejected. Only handles\n created by ::cuvsResourcesCreate are supported. Passing a handle created by\n ::cuvsResourcesCreateWithMemoryTracking returns CUVS_ERROR.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] percent_of_free_memory Percentage of free device memory to allocate for the pool\n @return cuvsError_t"]
+    pub fn cuvsResourcesSetMemoryPool(
+        res: cuvsResources_t,
+        percent_of_free_memory: ::std::os::raw::c_int,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Set a CUDA stream pool on these resources\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] num_streams Number of non-blocking CUDA streams in the pool\n @return cuvsError_t"]
+    pub fn cuvsResourcesSetStreamPool(res: cuvsResources_t, num_streams: usize) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Get the number of streams in a resources handle's RAFT CUDA stream pool.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[out] pool_size Pool size, or 0 if no pool is installed\n @return cuvsError_t"]
+    pub fn cuvsResourcesGetStreamPoolSize(res: cuvsResources_t, pool_size: *mut usize) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Borrow a CUDA stream from a resources handle's RAFT CUDA stream pool.\n\n The pool owns the returned stream for the lifetime of res or until the pool is replaced.\n RAFT algorithms may issue work and device allocations on it. Index must be less than the\n pool size reported by ::cuvsResourcesGetStreamPoolSize.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] index Zero-based pool stream index\n @param[out] stream Borrowed CUDA stream\n @return cuvsError_t"]
+    pub fn cuvsResourcesGetStreamPoolStream(
+        res: cuvsResources_t,
+        index: usize,
+        stream: *mut cudaStream_t,
+    ) -> cuvsError_t;
 }
 unsafe extern "C" {
     #[must_use]
@@ -235,25 +262,6 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " @brief Install a RAFT CUDA stream pool on a resources handle, replacing any existing pool.\n\n The pool owns its streams for the lifetime of res or until the pool is replaced. RAFT\n algorithms may issue work and device allocations on these streams. Synchronize work and\n retire any external stream attachments before replacing the pool or destroying res.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] pool_size Number of streams to create; must be at least 1\n @return cuvsError_t"]
-    pub fn cuvsResourcesSetStreamPool(res: cuvsResources_t, pool_size: usize) -> cuvsError_t;
-}
-unsafe extern "C" {
-    #[must_use]
-    #[doc = " @brief Get the number of streams in a resources handle's RAFT CUDA stream pool.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[out] pool_size Pool size, or 0 if no pool is installed\n @return cuvsError_t"]
-    pub fn cuvsResourcesGetStreamPoolSize(res: cuvsResources_t, pool_size: *mut usize) -> cuvsError_t;
-}
-unsafe extern "C" {
-    #[must_use]
-    #[doc = " @brief Borrow a CUDA stream from a resources handle's RAFT CUDA stream pool.\n\n The pool owns the returned stream for the lifetime of res or until the pool is replaced.\n RAFT algorithms may issue work and device allocations on it. Index must be less than the\n pool size reported by ::cuvsResourcesGetStreamPoolSize.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] index Zero-based pool stream index\n @param[out] stream Borrowed CUDA stream\n @return cuvsError_t"]
-    pub fn cuvsResourcesGetStreamPoolStream(
-        res: cuvsResources_t,
-        index: usize,
-        stream: *mut cudaStream_t,
-    ) -> cuvsError_t;
-}
-unsafe extern "C" {
-    #[must_use]
     #[doc = " @brief Create an Initialized opaque C handle for C++ type `raft::device_resources_snmg`\n        for multi-GPU operations\n\n @param[in] res cuvsResources_t opaque C handle\n @return cuvsError_t"]
     pub fn cuvsMultiGpuResourcesCreate(res: *mut cuvsResources_t) -> cuvsError_t;
 }
@@ -272,11 +280,16 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " @brief Set a memory pool on all devices managed by the multi-GPU resources\n\n @param[in] res cuvsResources_t opaque C handle for multi-GPU resources\n @param[in] percent_of_free_memory Percent of free memory to allocate for the pool\n @return cuvsError_t"]
+    #[doc = " @brief Set a memory pool on all devices managed by the multi-GPU resources\n\n Call before the first operation that configures or uses a workspace or large\n workspace resource on the handle or any managed device. RAFT captures the\n allocator when either resource is registered, so later pool changes are rejected.\n\n @param[in] res cuvsResources_t opaque C handle for multi-GPU resources\n @param[in] percent_of_free_memory Percent of free memory to allocate for the pool\n @return cuvsError_t"]
     pub fn cuvsMultiGpuResourcesSetMemoryPool(
         res: cuvsResources_t,
         percent_of_free_memory: ::std::os::raw::c_int,
     ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Set a CUDA stream pool on all devices managed by the multi-GPU resources\n\n @param[in] res cuvsResources_t opaque C handle for multi-GPU resources\n @param[in] num_streams Number of CUDA streams in each device's pool\n @return cuvsError_t"]
+    pub fn cuvsMultiGpuResourcesSetStreamPool(res: cuvsResources_t, num_streams: usize) -> cuvsError_t;
 }
 unsafe extern "C" {
     #[must_use]
@@ -344,6 +357,8 @@ unsafe extern "C" {
 pub enum cuvsDatasetLayout_t {
     CUVS_DATASET_LAYOUT_STANDARD = 0,
     CUVS_DATASET_LAYOUT_PADDED = 1,
+    CUVS_DATASET_LAYOUT_PQ = 2,
+    CUVS_DATASET_LAYOUT_BBQ = 3,
 }
 #[repr(u32)]
 #[doc = " @brief Memory space holding a C API dataset handle's data."]
@@ -375,6 +390,21 @@ const _: () = {
     ["Offset of field: cuvsDataset::is_owning"][::std::mem::offset_of!(cuvsDataset, is_owning) - 28usize];
 };
 pub type cuvsDataset_t = *mut cuvsDataset;
+#[doc = " Parameters for PQ dataset compression.\n\n The `cuvsCagraCompressionParams` name is retained for ABI compatibility and is planned for\n removal in the 27.02 ABI-breaking release. Use `cuvsPqParams` in new code."]
+pub type cuvsPqParams = cuvsCagraCompressionParams;
+pub type cuvsPqParams_t = *mut cuvsPqParams;
+#[doc = " @brief Compatibility name for PQ dataset parameters; planned for removal in the 27.02 ABI-breaking release.\n\n Use `cuvsPqParams_t` in new code."]
+pub type cuvsCagraCompressionParams_t = *mut cuvsCagraCompressionParams;
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " Allocate generic PQ dataset parameters with default values."]
+    pub fn cuvsPqParamsCreate(params: *mut cuvsPqParams_t) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " De-allocate generic PQ dataset parameters."]
+    pub fn cuvsPqParamsDestroy(params: cuvsPqParams_t) -> cuvsError_t;
+}
 unsafe extern "C" {
     #[must_use]
     #[doc = " @brief Create an empty owning dataset handle.\n\n The dataset storage, memory type, layout, and dtype are populated by the operation that fills\n this handle."]
@@ -388,6 +418,17 @@ unsafe extern "C" {
         dataset: *mut DLManagedTensor,
         target_mem_type: cuvsDatasetMemType_t,
         padded_dataset: *mut cuvsDataset_t,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Compress a dense dataset into a device PQ dataset.\n\n Only device output is currently supported."]
+    pub fn cuvsDatasetMakePQ(
+        res: cuvsResources_t,
+        params: cuvsPqParams_t,
+        dataset: cuvsDataset_t,
+        target_mem_type: cuvsDatasetMemType_t,
+        pq_dataset: *mut cuvsDataset_t,
     ) -> cuvsError_t;
 }
 unsafe extern "C" {
@@ -479,6 +520,8 @@ pub enum cuvsDistanceType {
     DiceExpanded = 19,
     #[doc = " Bitstring Hamming distance"]
     BitwiseHamming = 20,
+    #[doc = " Bitstring Jaccard distance"]
+    BitwiseJaccard = 21,
     #[doc = " Precomputed (special value)"]
     Precomputed = 100,
 }
@@ -518,7 +561,7 @@ pub struct cuvsKMeansParams {
     pub hierarchical: bool,
     #[doc = " For hierarchical k-means , defines the number of training iterations"]
     pub hierarchical_n_iters: ::std::os::raw::c_int,
-    #[doc = " Number of samples to process per GPU batch for the batched (host-data) API.\n When set to 0, defaults to n_samples (process all at once)."]
+    #[doc = " Number of samples to process per GPU batch for the batched (host-data) API.\n Default: 0, which uses n_samples (process all at once). For a single host\n input matrix, this creates one full-dataset input buffer on the GPU, even\n when a stream pool is configured. Set a positive value less than n_samples\n to stream that matrix in smaller batches.\n Multiple batches use one input buffer without a stream pool and two when\n an auxiliary stream enables transfer/compute overlap. No stream pool is\n configured by default, so transfers and compute are serialized. Call\n cuvsResourcesSetStreamPool(res, 1) to enable overlap for multiple batches.\n Each input buffer uses about\n device_buffer_samples * n_features * sizeof(value_type) bytes (substitute\n n_samples when device_buffer_samples is 0), excluding algorithm workspaces\n and optional sample-weight buffers."]
     pub device_buffer_samples: i64,
     #[doc = " Number of samples to draw for KMeansPlusPlus initialization.\n When set to 0, uses heuristic min(3 * n_clusters, n_samples) for host data,\n or n_samples for device data."]
     pub init_size: i64,
@@ -567,7 +610,7 @@ pub enum cuvsKMeansType {
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " @brief Find clusters with k-means algorithm.\n\n   Initial centroids are chosen with k-means++ algorithm. Empty\n   clusters are reinitialized by choosing new centroids with\n   k-means++ algorithm.\n\n   X may reside on either host (CPU) or device (GPU) memory.\n   When X is on the host the data is buffered to the GPU in\n   batches controlled by params->device_buffer_samples.\n\n @param[in]     res           opaque C handle\n @param[in]     params        Parameters for KMeans model.\n @param[in]     X             Training instances to cluster. The data must\n                              be in row-major format. May be on host or\n                              device memory.\n                              [dim = n_samples x n_features]\n @param[in]     sample_weight Optional weights for each observation in X.\n                              Must be on the same memory space as X.\n                              [len = n_samples]\n @param[inout]  centroids     [in] When init is InitMethod::Array, use\n                              centroids as the initial cluster centers.\n                              [out] The generated centroids from the\n                              kmeans algorithm are stored at the address\n                              pointed by 'centroids'. Must be on device.\n                              [dim = n_clusters x n_features]\n @param[out]    inertia       Sum of squared distances of samples to their\n                              closest cluster center.\n @param[out]    n_iter        Number of iterations run."]
+    #[doc = " @brief Find clusters with k-means algorithm.\n\n   Initial centroids are chosen with k-means++ algorithm. Empty\n   clusters are reinitialized by choosing new centroids with\n   k-means++ algorithm.\n\n   X may reside on either host (CPU) or device (GPU) memory.\n   When X is on the host the data is buffered to the GPU in\n   batches controlled by params->device_buffer_samples.\n   Multiple batches use one input buffer by default. For transfer/compute\n   overlap, call cuvsResourcesSetStreamPool(res, 1); this enables\n   double-buffering. Without it the result is unchanged, but transfers and\n   compute are serialized. Pinned host memory (for example, from\n   cuvsRMMHostAlloc) is crucial for OOC performance; pageable or unregistered\n   mmap-backed input degrades throughput rapidly.\n\n   A memory pool is optional but recommended, especially for repeated fits:\n @code{.c}\n   cuvsResourcesSetMemoryPool(res, 80);\n   cuvsResourcesSetStreamPool(res, 1);\n   cuvsKMeansFit(res, params, X, sample_weight, centroids, &inertia, &n_iter);\n @endcode\n\n @param[in]     res           opaque C handle\n @param[in]     params        Parameters for KMeans model.\n @param[in]     X             Training instances to cluster. The data must\n                              be in row-major format. May be on host or\n                              device memory.\n                              [dim = n_samples x n_features]\n @param[in]     sample_weight Optional weights for each observation in X.\n                              Must be on the same memory space as X.\n                              [len = n_samples]\n @param[inout]  centroids     [in] When init is InitMethod::Array, use\n                              centroids as the initial cluster centers.\n                              [out] The generated centroids from the\n                              kmeans algorithm are stored at the address\n                              pointed by 'centroids'. Must be on device.\n                              [dim = n_clusters x n_features]\n @param[out]    inertia       Sum of squared distances of samples to their\n                              closest cluster center.\n @param[out]    n_iter        Number of iterations run."]
     pub fn cuvsKMeansFit(
         res: cuvsResources_t,
         params: cuvsKMeansParams_t,
@@ -932,7 +975,7 @@ pub enum cuvsNNDescentDistCompDtype {
     NND_DIST_COMP_FP32 = 1,
     NND_DIST_COMP_FP16 = 2,
 }
-#[doc = " @defgroup nn_descent_c_index_params The nn-descent algorithm parameters.\n @{\n/\n/**\n @brief Parameters used to build an nn-descent index\n\n `metric`: The distance metric to use\n `metric_arg`: The argument used by distance metrics like Minkowskidistance\n `graph_degree`: For an input dataset of dimensions (N, D),\n determines the final dimensions of the all-neighbors knn graph\n which turns out to be of dimensions (N, graph_degree)\n `intermediate_graph_degree`: Internally, nn-descent builds an\n all-neighbors knn graph of dimensions (N, intermediate_graph_degree)\n before selecting the final `graph_degree` neighbors. It's recommended\n that `intermediate_graph_degree` >= 1.5 * graph_degree\n `max_iterations`: The number of iterations that nn-descent will refine\n the graph for. More iterations produce a better quality graph at cost of performance\n `termination_threshold`: The delta at which nn-descent will terminate its iterations\n `return_distances`: Boolean to decide whether to return distances array\n `dist_comp_dtype`: dtype to use for distance computation. Defaults to `NND_DIST_COMP_AUTO` which automatically determines the best dtype for distance computation based on the dataset dimensions. Use `NND_DIST_COMP_FP32` for better precision at the cost of performance and memory usage. This option is only valid when data type is fp32. Use `NND_DIST_COMP_FP16` for better performance and memory usage at the cost of precision."]
+#[doc = " @defgroup nn_descent_c_index_params The nn-descent algorithm parameters.\n @{\n/\n/**\n @brief Parameters used to build an nn-descent index\n\n `metric`: The distance metric to use\n `metric_arg`: The argument used by distance metrics like Minkowskidistance\n `graph_degree`: For an input dataset of dimensions (N, D),\n determines the final dimensions of the all-neighbors knn graph\n which turns out to be of dimensions (N, graph_degree)\n `intermediate_graph_degree`: Internally, nn-descent builds an\n all-neighbors knn graph of dimensions (N, intermediate_graph_degree)\n before selecting the final `graph_degree` neighbors. It's recommended\n that `intermediate_graph_degree` >= 1.5 * graph_degree\n `max_iterations`: The number of iterations that nn-descent will refine\n the graph for. More iterations produce a better quality graph at cost of performance\n `termination_threshold`: NN-descent terminates when the number of graph updates in an iteration\n is less than `termination_threshold * internal_graph_degree * dataset_size`, where\n `internal_graph_degree` is the expanded and padded working degree derived from `graph_degree`.\n Set to `0.0` to disable early termination. Defaults to `0.001`.\n `return_distances`: Boolean to decide whether to return distances array\n `dist_comp_dtype`: dtype to use for distance computation. Defaults to `NND_DIST_COMP_AUTO` which automatically determines the best dtype for distance computation based on the dataset dimensions. Use `NND_DIST_COMP_FP32` for better precision at the cost of performance and memory usage. This option is only valid when data type is fp32. Use `NND_DIST_COMP_FP16` for better performance and memory usage at the cost of precision."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct cuvsNNDescentIndexParams {
@@ -1212,16 +1255,16 @@ pub enum cuvsCagraGraphBuildAlgo {
 #[doc = " @brief A strategy for selecting the graph build parameters based on similar HNSW index\n parameters.\n\n Define how cuvsCagraIndexParamsFromHnswParams should construct a graph to construct a graph\n that is to be converted to (used by) a CPU HNSW index."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum cuvsCagraHnswHeuristicType {
-    #[doc = " Create a graph that is very similar to an HNSW graph in\n terms of the number of nodes and search performance. Since HNSW produces a variable-degree\n graph (2M being the max graph degree) and CAGRA produces a fixed-degree graph, there's always a\n difference in the performance of the two.\n\n This function attempts to produce such a graph that the QPS and recall of the two graphs being\n searched by HNSW are close for any search parameter combination. The CAGRA-produced graph tends\n to have a \"longer tail\" on the low recall side (that is being slightly faster and less\n precise).\n"]
+    #[doc = " Create a graph that is very similar to an HNSW graph in terms of the number of nodes and\n search performance.\n Unlike HNSW, the maximum degree of the graph is not fixed to 2*M, but is decided according\n the internal logic (smaller than 2*M). The edge selection criteria of the\n two algorithms also differ, so there's always a difference in the performance of the two.\n\n This function attempts to produce such a graph that the QPS and recall of the two graphs being\n searched by HNSW are close for any search parameter combination. The CAGRA-produced graph tends\n to have a \"longer tail\" on the low recall side (that is being slightly faster and less\n precise).\n"]
     CUVS_CAGRA_HEURISTIC_SIMILAR_SEARCH_PERFORMANCE = 0,
     #[doc = " Create a graph that has the same binary size as an HNSW graph with the given parameters\n (graph_degree = 2 * M) while trying to match the search performance as closely as possible.\n\n The reference HNSW index and the corresponding from-CAGRA generated HNSW index will NOT produce\n the same recalls and QPS for the same parameter ef. The graphs are different internally. For\n the same ef, the from-CAGRA index likely has a slightly higher recall and slightly lower QPS.\n However, the Recall-QPS curves should be similar (i.e. the points are just shifted along the\n curve)."]
     CUVS_CAGRA_HEURISTIC_SAME_GRAPH_FOOTPRINT = 1,
 }
-#[doc = " Parameters for VPQ compression."]
+#[doc = " Parameters for PQ dataset compression.\n\n The `cuvsCagraCompressionParams` name is retained for ABI compatibility and is planned for\n removal in the 27.02 ABI-breaking release. Use `cuvsPqParams` in new code."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct cuvsCagraCompressionParams {
-    #[doc = " The bit length of the vector element after compression by PQ.\n\n Possible values: [4, 5, 6, 7, 8].\n\n Hint: the smaller the 'pq_bits', the smaller the index size and the better the search\n performance, but the lower the recall."]
+    #[doc = " The bit length of the vector element after compression by PQ.\n\n Possible values: [4, 5, 6, 7, 8].\n\n Hint: the smaller the `pq_bits`, the smaller the index size and the better the search\n performance, but the lower the recall."]
     pub pq_bits: u32,
     #[doc = " The dimensionality of the vector after compression by PQ.\n When zero, an optimal value is selected using a heuristic.\n\n TODO: at the moment `dim` must be a multiple `pq_dim`."]
     pub pq_dim: u32,
@@ -1251,7 +1294,6 @@ const _: () = {
     ["Offset of field: cuvsCagraCompressionParams::pq_kmeans_trainset_fraction"]
         [::std::mem::offset_of!(cuvsCagraCompressionParams, pq_kmeans_trainset_fraction) - 24usize];
 };
-pub type cuvsCagraCompressionParams_t = *mut cuvsCagraCompressionParams;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct cuvsIvfPqParams {
@@ -1279,7 +1321,7 @@ pub struct cuvsAceParams {
     pub npartitions: usize,
     #[doc = " The index quality for the ACE build.\n\n Bigger values increase the index quality. At some point, increasing this will no longer\n improve the quality."]
     pub ef_construction: usize,
-    #[doc = " Directory to store ACE build artifacts (e.g., KNN graph, optimized graph).\n\n Used when `use_disk` is true or when the graph does not fit in host and GPU\n memory. This should be the fastest disk in the system and hold enough space\n for twice the dataset, final graph, and label mapping."]
+    #[doc = " Directory to store ACE build artifacts (e.g., KNN graph, optimized graph).\n\n Used when `use_disk` is true or when the graph does not fit in host and GPU\n memory. This should be the fastest disk in the system and hold enough space\n for twice the dataset, final graph, and label mapping. The directory may\n already exist, but ACE's named artifacts must not already exist. Simultaneous\n builds must use different directories. On failure, ACE removes only artifacts\n it created and never deletes unrelated directory contents."]
     pub build_dir: *const ::std::os::raw::c_char,
     #[doc = " Whether to use disk-based storage for ACE build.\n\n When true, enables disk-based operations for memory-efficient graph construction."]
     pub use_disk: bool,
@@ -1319,10 +1361,14 @@ pub struct cuvsCagraIndexParams {
     pub nn_descent_niter: usize,
     #[doc = " Optional: specify graph build params based on build_algo\n - IVF_PQ: cuvsIvfPqParams_t\n - ACE: cuvsAceParams_t\n - Others: nullptr"]
     pub graph_build_params: *mut ::std::os::raw::c_void,
+    #[doc = " Fraction of `graph_degree` to define the minimum output graph degree, allowing\n variable-degree neighbor graphs.\n\n Must be in [0, 1]. The default value of 1.0 disables the variable-degree logic (normal CAGRA\n behavior). Values < 1.0 enable variable-degree graphs: the optimize step finds the minimum\n detour threshold that covers at least ceil(graph_degree * fraction) edges per node, then lets\n reverse edges expand the degree further. Unused slots are filled with an invalid-neighbor\n sentinel (all bits set, i.e. `UINT32_MAX` for the 32-bit graph indices).\n\n This is intended for the CAGRA-to-HNSW conversion pipeline (see\n `cuvsCagraIndexParamsFromHnswParams`). Do not use this with CAGRA's native GPU search."]
+    pub variable_graph_degree_fraction: f64,
+    #[doc = " Whether to use MST optimization to guarantee graph connectivity.\n\n When true, the optimize step keeps the edges of an approximate, degree-constrained minimum\n spanning tree of the kNN graph in the output graph. If the kNN graph itself is disconnected, for\n example for well separated clusters, nodes outside its largest component are also linked to\n that component. Default: false."]
+    pub guarantee_connectivity: bool,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of cuvsCagraIndexParams"][::std::mem::size_of::<cuvsCagraIndexParams>() - 48usize];
+    ["Size of cuvsCagraIndexParams"][::std::mem::size_of::<cuvsCagraIndexParams>() - 64usize];
     ["Alignment of cuvsCagraIndexParams"][::std::mem::align_of::<cuvsCagraIndexParams>() - 8usize];
     ["Offset of field: cuvsCagraIndexParams::metric"][::std::mem::offset_of!(cuvsCagraIndexParams, metric) - 0usize];
     ["Offset of field: cuvsCagraIndexParams::intermediate_graph_degree"]
@@ -1335,8 +1381,53 @@ const _: () = {
         [::std::mem::offset_of!(cuvsCagraIndexParams, nn_descent_niter) - 32usize];
     ["Offset of field: cuvsCagraIndexParams::graph_build_params"]
         [::std::mem::offset_of!(cuvsCagraIndexParams, graph_build_params) - 40usize];
+    ["Offset of field: cuvsCagraIndexParams::variable_graph_degree_fraction"]
+        [::std::mem::offset_of!(cuvsCagraIndexParams, variable_graph_degree_fraction) - 48usize];
+    ["Offset of field: cuvsCagraIndexParams::guarantee_connectivity"]
+        [::std::mem::offset_of!(cuvsCagraIndexParams, guarantee_connectivity) - 56usize];
 };
 pub type cuvsCagraIndexParams_t = *mut cuvsCagraIndexParams;
+#[repr(u32)]
+#[doc = " Algorithm used to merge physical CAGRA indices."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum cuvsCagraMergeAlgo {
+    CUVS_CAGRA_MERGE_AUTO = 0,
+    CUVS_CAGRA_MERGE_FASTENER = 1,
+    CUVS_CAGRA_MERGE_REBUILD = 2,
+}
+#[doc = " Parameters controlling how physical CAGRA indices are merged."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cuvsCagraMergeParams {
+    pub algo: cuvsCagraMergeAlgo,
+    pub levels: u32,
+    pub root_fanout: u32,
+    pub lower_fanout: u32,
+    pub leader_fraction: f64,
+    pub max_leaders: u32,
+    pub leaf_size: u32,
+    pub leaf_degree: u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of cuvsCagraMergeParams"][::std::mem::size_of::<cuvsCagraMergeParams>() - 40usize];
+    ["Alignment of cuvsCagraMergeParams"][::std::mem::align_of::<cuvsCagraMergeParams>() - 8usize];
+    ["Offset of field: cuvsCagraMergeParams::algo"][::std::mem::offset_of!(cuvsCagraMergeParams, algo) - 0usize];
+    ["Offset of field: cuvsCagraMergeParams::levels"][::std::mem::offset_of!(cuvsCagraMergeParams, levels) - 4usize];
+    ["Offset of field: cuvsCagraMergeParams::root_fanout"]
+        [::std::mem::offset_of!(cuvsCagraMergeParams, root_fanout) - 8usize];
+    ["Offset of field: cuvsCagraMergeParams::lower_fanout"]
+        [::std::mem::offset_of!(cuvsCagraMergeParams, lower_fanout) - 12usize];
+    ["Offset of field: cuvsCagraMergeParams::leader_fraction"]
+        [::std::mem::offset_of!(cuvsCagraMergeParams, leader_fraction) - 16usize];
+    ["Offset of field: cuvsCagraMergeParams::max_leaders"]
+        [::std::mem::offset_of!(cuvsCagraMergeParams, max_leaders) - 24usize];
+    ["Offset of field: cuvsCagraMergeParams::leaf_size"]
+        [::std::mem::offset_of!(cuvsCagraMergeParams, leaf_size) - 28usize];
+    ["Offset of field: cuvsCagraMergeParams::leaf_degree"]
+        [::std::mem::offset_of!(cuvsCagraMergeParams, leaf_degree) - 32usize];
+};
+pub type cuvsCagraMergeParams_t = *mut cuvsCagraMergeParams;
 unsafe extern "C" {
     #[must_use]
     #[doc = " @brief Allocate CAGRA Index params, and populate with default values\n\n @param[in] params cuvsCagraIndexParams_t to allocate\n @return cuvsError_t"]
@@ -1349,12 +1440,22 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " @brief Allocate CAGRA Compression params, and populate with default values\n\n @param[in] params cuvsCagraCompressionParams_t to allocate\n @return cuvsError_t"]
+    #[doc = " Allocate CAGRA merge params and populate them with AUTO defaults."]
+    pub fn cuvsCagraMergeParamsCreate(params: *mut cuvsCagraMergeParams_t) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " De-allocate CAGRA merge params."]
+    pub fn cuvsCagraMergeParamsDestroy(params: cuvsCagraMergeParams_t) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Allocate CAGRA Compression params, and populate with default values.\n\n Deprecated: Use `cuvsPqParamsCreate`. This compatibility API is planned for removal in\n the 27.02 ABI-breaking release.\n\n @param[in] params cuvsCagraCompressionParams_t to allocate\n @return cuvsError_t"]
     pub fn cuvsCagraCompressionParamsCreate(params: *mut cuvsCagraCompressionParams_t) -> cuvsError_t;
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " @brief De-allocate CAGRA Compression params\n\n @param[in] params\n @return cuvsError_t"]
+    #[doc = " @brief De-allocate CAGRA Compression params.\n\n Deprecated: Use `cuvsPqParamsDestroy`. This compatibility API is planned for removal in\n the 27.02 ABI-breaking release.\n\n @param[in] params\n @return cuvsError_t"]
     pub fn cuvsCagraCompressionParamsDestroy(params: cuvsCagraCompressionParams_t) -> cuvsError_t;
 }
 unsafe extern "C" {
@@ -1574,16 +1675,13 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " @brief Update a CAGRA index with a device-padded dataset.\n\n This is the centralized dataset update operation for C callers. If \\p index\n is already device-padded, its dataset view is replaced in place. Otherwise,\n the index is converted and its opaque handle is rebound to a search-ready\n device-padded index. Caller retains ownership of\n \\p device_padded_dataset and must keep it alive while \\p index uses it.\n\n @param[in] res             cuvsResources_t opaque C handle\n @param[in] device_padded_dataset owning or non-owning device-padded dataset handle\n @param[inout] index        CAGRA index handle\n @return cuvsError_t"]
-    pub fn cuvsCagraUpdateDataset(
-        res: cuvsResources_t,
-        device_padded_dataset: cuvsDataset_t,
-        index: cuvsCagraIndex_t,
-    ) -> cuvsError_t;
+    #[doc = " @brief Update a CAGRA index with a device-padded or device-PQ dataset.\n\n This is the centralized dataset update operation for C callers. The index's opaque handle is\n rebound to an index over the supplied dataset layout. Device-padded and device-PQ datasets can\n be attached to any supported index layout. The caller retains ownership of \\p dataset and must\n keep it alive while \\p index uses it.\n\n @param[in] res      cuvsResources_t opaque C handle\n @param[in] dataset  owning or non-owning device-padded or device-PQ dataset handle\n @param[inout] index CAGRA index handle\n @return cuvsError_t"]
+    pub fn cuvsCagraUpdateDataset(res: cuvsResources_t, dataset: cuvsDataset_t, index: cuvsCagraIndex_t)
+    -> cuvsError_t;
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " @brief Build a CAGRA index from a dataset handle. Acceptable underlying\n        types are:\n        1. `kDLDataType.code == kDLFloat` and `kDLDataType.bits = 32`\n        2. `kDLDataType.code == kDLFloat` and `kDLDataType.bits = 16`\n        3. `kDLDataType.code == kDLInt` and `kDLDataType.bits = 8`\n        4. `kDLDataType.code == kDLUInt` and `kDLDataType.bits = 8`\n\n The memory space and layout \\p dataset was constructed with select the C++ build overload.\n Build the handle with an owning factory or the matching dataset view factory\n (`cuvsDatasetMakePaddedView` / `cuvsDatasetMakeStandardView`).\n\n Note that a dataset residing in host memory produces a host-backed index, which\n must be made search-ready with `cuvsCagraUpdateDataset` (using a device-padded\n dataset) before calling `cuvsCagraSearch`.\n\n @code {.c}\n #include <cuvs/core/c_api.h>\n #include <cuvs/neighbors/cagra.h>\n\n // Create cuvsResources_t\n cuvsResources_t res;\n cuvsError_t res_create_status = cuvsResourcesCreate(&res);\n\n // Assume a populated `DLManagedTensor` type here holding a device padded dataset\n DLManagedTensor dataset;\n\n // Wrap it in a non-owning dataset handle\n cuvsDataset_t dataset_view;\n cuvsError_t view_create_status = cuvsDatasetMakePaddedView(res, &dataset, &dataset_view);\n\n // Create default index params\n cuvsCagraIndexParams_t params;\n cuvsError_t params_create_status = cuvsCagraIndexParamsCreate(&params);\n\n // Create CAGRA index\n cuvsCagraIndex_t index;\n cuvsError_t index_create_status = cuvsCagraIndexCreate(&index);\n\n // Build the CAGRA Index\n cuvsError_t build_status = cuvsCagraBuild(res, params, dataset_view, index);\n\n // de-allocate `dataset_view`, `params`, `index` and `res`\n cuvsError_t view_destroy_status = cuvsDatasetDestroy(dataset_view);\n cuvsError_t params_destroy_status = cuvsCagraIndexParamsDestroy(params);\n cuvsError_t index_destroy_status = cuvsCagraIndexDestroy(index);\n cuvsError_t res_destroy_status = cuvsResourcesDestroy(res);\n @endcode\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] params cuvsCagraIndexParams_t used to build CAGRA index\n @param[in] dataset cuvsDataset_t training dataset or dataset view\n @param[inout] index cuvsCagraIndex_t Newly built CAGRA index. This index needs to be already\n                                      created with cuvsCagraIndexCreate.\n @return cuvsError_t"]
+    #[doc = " @brief Build a CAGRA index from a dataset handle. Acceptable underlying\n        types are:\n        1. `kDLDataType.code == kDLFloat` and `kDLDataType.bits = 32`\n        2. `kDLDataType.code == kDLFloat` and `kDLDataType.bits = 16`\n        3. `kDLDataType.code == kDLInt` and `kDLDataType.bits = 8`\n        4. `kDLDataType.code == kDLUInt` and `kDLDataType.bits = 8`\n\n The memory space and layout \\p dataset was constructed with select the C++ build overload.\n Build the handle with an owning factory or the matching dataset view factory\n (`cuvsDatasetMakePaddedView`, `cuvsDatasetMakeStandardView`, or\n `cuvsDatasetMakeBbqView`).\n\n Note that a dataset residing in host memory produces a host-backed index, which\n must be made search-ready with `cuvsCagraUpdateDataset` (using a device-padded\n dataset) before calling `cuvsCagraSearch`.\n\n @code {.c}\n #include <cuvs/core/c_api.h>\n #include <cuvs/neighbors/cagra.h>\n\n // Create cuvsResources_t\n cuvsResources_t res;\n cuvsError_t res_create_status = cuvsResourcesCreate(&res);\n\n // Assume a populated `DLManagedTensor` type here holding a device padded dataset\n DLManagedTensor dataset;\n\n // Wrap it in a non-owning dataset handle\n cuvsDataset_t dataset_view;\n cuvsError_t view_create_status = cuvsDatasetMakePaddedView(res, &dataset, &dataset_view);\n\n // Create default index params\n cuvsCagraIndexParams_t params;\n cuvsError_t params_create_status = cuvsCagraIndexParamsCreate(&params);\n\n // Create CAGRA index\n cuvsCagraIndex_t index;\n cuvsError_t index_create_status = cuvsCagraIndexCreate(&index);\n\n // Build the CAGRA Index\n cuvsError_t build_status = cuvsCagraBuild(res, params, dataset_view, index);\n\n // de-allocate `dataset_view`, `params`, `index` and `res`\n cuvsError_t view_destroy_status = cuvsDatasetDestroy(dataset_view);\n cuvsError_t params_destroy_status = cuvsCagraIndexParamsDestroy(params);\n cuvsError_t index_destroy_status = cuvsCagraIndexDestroy(index);\n cuvsError_t res_destroy_status = cuvsResourcesDestroy(res);\n @endcode\n\n A `CUVS_DATASET_LAYOUT_PQ` dataset created by `cuvsDatasetMakePQ` builds an iterative CAGRA-Q\n index. VPQ input requires `L2Expanded` and `ITERATIVE_CAGRA_SEARCH` (or `AUTO_SELECT`), and the\n VPQ dataset must outlive the index because the index stores a non-owning view.\n A `CUVS_DATASET_LAYOUT_BBQ` dataset builds a graph-only index; attach a searchable dataset with\n `cuvsCagraUpdateDataset` before search.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] params cuvsCagraIndexParams_t used to build CAGRA index\n @param[in] dataset cuvsDataset_t training dataset or dataset view\n @param[inout] index cuvsCagraIndex_t Newly built CAGRA index. This index needs to be already\n                                      created with cuvsCagraIndexCreate.\n @return cuvsError_t"]
     pub fn cuvsCagraBuild(
         res: cuvsResources_t,
         params: cuvsCagraIndexParams_t,
@@ -1632,7 +1730,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " @defgroup cagra_c_index_serialize CAGRA C-API serialize functions\n @{\n/\n/**\n Save the CAGRA graph to file without its dataset.\n\n Experimental, both the API and the serialization format are subject to change.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] filename the file name for saving the graph\n @param[in] index CAGRA index"]
+    #[doc = " @defgroup cagra_c_index_serialize CAGRA C-API serialize functions\n @{\n/\n/**\n Save the CAGRA graph to file without its dataset.\n\n This supports dense, PQ-backed, and BBQ-built indexes. The serialized file does not contain\n vector data. After deserialization the index cannot be searched until a compatible dataset is\n attached with `cuvsCagraUpdateDataset`.\n\n Experimental, both the API and the serialization format are subject to change.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] filename the file name for saving the graph\n @param[in] index CAGRA index"]
     pub fn cuvsCagraSerializeGraph(
         res: cuvsResources_t,
         filename: *const ::std::os::raw::c_char,
@@ -1641,7 +1739,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " Save the CAGRA graph and its attached dataset to file.\n\n The index stores a non-owning dataset view. The caller must keep the dataset backing that view\n alive while this function runs. Returns CUVS_ERROR without modifying the destination file if\n the index has no attached dataset.\n\n Experimental, both the API and the serialization format are subject to change.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] filename the file name for saving the graph and dataset\n @param[in] index CAGRA index with an attached host or device dataset"]
+    #[doc = " Save the CAGRA graph and its attached dataset to file.\n\n The index stores a non-owning dataset view. The caller must keep the memory of the dataset\n backing that view alive while this function runs. Returns CUVS_ERROR without modifying the\n destination file if the index has no attached dataset. PQ and BBQ datasets are not serialized\n by this function.\n\n Experimental, both the API and the serialization format are subject to change.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] filename the file name for saving the graph and dataset\n @param[in] index CAGRA index with an attached host or device dataset"]
     pub fn cuvsCagraSerializeGraphAndDataset(
         res: cuvsResources_t,
         filename: *const ::std::os::raw::c_char,
@@ -1659,7 +1757,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " Load the CAGRA graph from file without retaining a serialized dataset.\n\n This succeeds whether or not the file contains a dataset. Use cuvsCagraUpdateDataset to attach a\n caller-owned device-padded dataset view before searching the graph-only index.\n\n Experimental, both the API and the serialization format are subject to change.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] filename the name of the file that stores the index\n @param[inout] index pre-created CAGRA index populated on success and unchanged on failure"]
+    #[doc = " Load the CAGRA graph from file without retaining a serialized dataset.\n\n This succeeds whether or not the file contains a dataset. Use cuvsCagraUpdateDataset to attach a\n caller-owned device-padded or device-PQ dataset before searching the graph-only index.\n\n Experimental, both the API and the serialization format are subject to change.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] filename the name of the file that stores the index\n @param[inout] index pre-created CAGRA index populated on success and unchanged on failure"]
     pub fn cuvsCagraDeserializeGraph(
         res: cuvsResources_t,
         filename: *const ::std::os::raw::c_char,
@@ -1689,10 +1787,24 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " @brief Merge multiple CAGRA indices into a single CAGRA index.\n\n All input indices must have been built with the same data type (`index.dtype`) and\n have the same dimensionality (`index.dims`). The merged index uses the output\n parameters specified in `cuvsCagraIndexParams`.\n\n Input indices must have:\n  - `index.dtype.code` and `index.dtype.bits` matching across all indices.\n  - Supported data types for indices:\n      a. `kDLFloat` with `bits = 32`\n      b. `kDLFloat` with `bits = 16`\n      c. `kDLInt` with `bits = 8`\n      d. `kDLUInt` with `bits = 8`\n\n The resulting output index will have the same data type as the input indices.\n\n Example:\n @code{.c}\n #include <cuvs/core/c_api.h>\n #include <cuvs/neighbors/cagra.h>\n\n cuvsResources_t res;\n cuvsError_t res_create_status = cuvsResourcesCreate(&res);\n\n cuvsCagraIndex_t index1, index2, merged_index;\n cuvsCagraIndexCreate(&index1);\n cuvsCagraIndexCreate(&index2);\n cuvsCagraIndexCreate(&merged_index);\n\n // Assume index1 and index2 have device datasets and were built using cuvsCagraBuild.\n\n cuvsCagraIndexParams_t merge_params;\n cuvsError_t params_create_status = cuvsCagraIndexParamsCreate(&merge_params);\n\n cuvsDataset_t merged_dataset;\n cuvsDatasetCreate(&merged_dataset);\n cuvsFilter filter = {.type = NO_FILTER, .addr = 0};\n\n cuvsError_t merge_status = cuvsCagraMerge(res, merge_params, (cuvsCagraIndex_t[]){index1,\n index2}, 2, filter, merged_dataset, merged_index);\n\n // Use merged_index for search operations\n\n cuvsCagraIndexDestroy(merged_index);\n cuvsDatasetDestroy(merged_dataset);\n cuvsError_t params_destroy_status = cuvsCagraIndexParamsDestroy(merge_params);\n cuvsError_t res_destroy_status = cuvsResourcesDestroy(res);\n @endcode\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] params cuvsCagraIndexParams_t parameters controlling merge behavior\n @param[in] indices Array of input cuvsCagraIndex_t handles to merge\n @param[in] num_indices Number of input indices\n @param[in] filter Filter that can be used to filter out vectors from the merged index\n @param[out] merged_dataset Empty owning dataset handle. Merge first attempts to allocate and\n                            populate device storage with the same layout as the input indices. For\n                            an unfiltered merge, if device allocation fails, it falls back to host\n                            storage and returns a host-backed output index. Keep this dataset alive\n                            while using \\p output_index. A host-backed output index must be updated\n                            with `cuvsCagraUpdateDataset` before device search.\n @param[out] output_index Output handle that will store the merged index.\n                          Must be initialized using `cuvsCagraIndexCreate` before use."]
+    #[doc = " @brief Merge multiple CAGRA indices into a single CAGRA index.\n\n All input indices must have been built with the same data type (`index.dtype`) and\n have the same dimensionality (`index.dims`). The merged index uses the output\n parameters specified in `cuvsCagraIndexParams`. The merge algorithm is selected automatically.\n\n Input indices must have:\n  - `index.dtype.code` and `index.dtype.bits` matching across all indices.\n  - Supported data types for indices:\n      a. `kDLFloat` with `bits = 32`\n      b. `kDLFloat` with `bits = 16`\n      c. `kDLInt` with `bits = 8`\n      d. `kDLUInt` with `bits = 8`\n\n The resulting output index will have the same data type as the input indices.\n\n Example:\n @code{.c}\n #include <cuvs/core/c_api.h>\n #include <cuvs/neighbors/cagra.h>\n\n cuvsResources_t res;\n cuvsError_t res_create_status = cuvsResourcesCreate(&res);\n\n cuvsCagraIndex_t index1, index2, merged_index;\n cuvsCagraIndexCreate(&index1);\n cuvsCagraIndexCreate(&index2);\n cuvsCagraIndexCreate(&merged_index);\n\n // Assume index1 and index2 have device datasets and were built using cuvsCagraBuild.\n\n cuvsCagraIndexParams_t merge_params;\n cuvsError_t params_create_status = cuvsCagraIndexParamsCreate(&merge_params);\n\n cuvsDataset_t merged_dataset;\n cuvsDatasetCreate(&merged_dataset);\n cuvsFilter filter = {.type = NO_FILTER, .addr = 0};\n\n cuvsError_t merge_status = cuvsCagraMerge(res, merge_params, (cuvsCagraIndex_t[]){index1,\n index2}, 2, filter, merged_dataset, merged_index);\n\n // Use merged_index for search operations\n\n cuvsCagraIndexDestroy(merged_index);\n cuvsDatasetDestroy(merged_dataset);\n cuvsError_t params_destroy_status = cuvsCagraIndexParamsDestroy(merge_params);\n cuvsError_t res_destroy_status = cuvsResourcesDestroy(res);\n @endcode\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] params cuvsCagraIndexParams_t parameters for the output index\n @param[in] indices Array of input cuvsCagraIndex_t handles to merge\n @param[in] num_indices Number of input indices\n @param[in] filter Filter that can be used to filter out vectors from the merged index\n @param[out] merged_dataset Empty owning dataset handle. Merge first attempts to allocate and\n                            populate device storage with the same layout as the input indices. For\n                            an unfiltered merge, if device allocation fails, it falls back to host\n                            storage and returns a host-backed output index. Keep this dataset alive\n                            while using \\p output_index. A host-backed output index must be updated\n                            with `cuvsCagraUpdateDataset` before device search.\n @param[out] output_index Output handle that will store the merged index.\n                          Must be initialized using `cuvsCagraIndexCreate` before use."]
     pub fn cuvsCagraMerge(
         res: cuvsResources_t,
         params: cuvsCagraIndexParams_t,
+        indices: *mut cuvsCagraIndex_t,
+        num_indices: usize,
+        filter: cuvsFilter,
+        merged_dataset: cuvsDataset_t,
+        output_index: cuvsCagraIndex_t,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Merge multiple CAGRA indices with explicit merge parameters.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] params cuvsCagraIndexParams_t parameters for the output index\n @param[in] merge_params cuvsCagraMergeParams_t parameters controlling the merge algorithm, or\n                         NULL to use AUTO defaults\n @param[in] indices Array of input cuvsCagraIndex_t handles to merge\n @param[in] num_indices Number of input indices\n @param[in] filter Filter that can be used to filter out vectors from the merged index\n @param[out] merged_dataset Empty owning dataset handle. Merge first attempts to allocate and\n                            populate device storage with the same layout as the input indices. For\n                            an unfiltered merge, AUTO and REBUILD can fall back to host storage if\n                            device allocation fails; explicit FASTENER reports the allocation\n                            failure instead. Keep this dataset alive while using `output_index`.\n                            A host-backed output index must be updated with\n                            `cuvsCagraUpdateDataset` before device search.\n @param[out] output_index Output handle initialized with `cuvsCagraIndexCreate`"]
+    pub fn cuvsCagraMergeWithParams(
+        res: cuvsResources_t,
+        params: cuvsCagraIndexParams_t,
+        merge_params: cuvsCagraMergeParams_t,
         indices: *mut cuvsCagraIndex_t,
         num_indices: usize,
         filter: cuvsFilter,
@@ -2262,7 +2374,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " @brief Build Vamana index\n\n Build the index from the dataset for efficient DiskANN search.\n\n The build uses the Vamana insertion-based algorithm to create the graph. The algorithm\n starts with an empty graph and iteratively inserts batches of nodes. Each batch involves\n performing a greedy search for each vector to be inserted, and inserting it with edges to\n all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied\n to improve graph quality. The index_params struct controls the degree of the final graph.\n\n The following distance metrics are supported:\n - L2\n\n Usage example:\n @code{.c}\n   // Create cuvsResources_t\n   cuvsResources_t res;\n   cuvsResourcesCreate(&res);\n\n   // Assume a row-major dataset [n_rows, n_cols] is defined as `float* dataset`\n   cuvsVamanaIndexParams_t index_params;\n   cuvsVamanaIndexParamsCreate(&index_params);\n   index_params->metric = L2Expanded; // set distance metric\n   cuvsVamanaIndex_t index;\n   cuvsVamanaIndexCreate(&index);\n   cuvsVamanaBuild(res, index_params, dataset, index);\n @endcode\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] params cuvsVamanaIndexParams_t used to build Vamana index\n @param[in] dataset DLManagedTensor* training dataset\n @param[out] index cuvsVamanaIndex_t Vamana index\n @return cuvsError_t"]
+    #[doc = " @brief Build Vamana index\n\n Build the index from the dataset for efficient DiskANN search.\n\n The build uses the Vamana insertion-based algorithm to create the graph. The algorithm\n starts with an empty graph and iteratively inserts batches of nodes. Each batch involves\n performing a greedy search for each vector to be inserted, and inserting it with edges to\n all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied\n to improve graph quality. The index_params struct controls the degree of the final graph.\n\n The following distance metrics are supported:\n - L2Expanded (sqeuclidean)\n - L2SqrtExpanded (l2 / euclidean distance)\n\n Usage example:\n @code{.c}\n   // Create cuvsResources_t\n   cuvsResources_t res;\n   cuvsResourcesCreate(&res);\n\n   // Assume a row-major dataset [n_rows, n_cols] is defined as `float* dataset`\n   cuvsVamanaIndexParams_t index_params;\n   cuvsVamanaIndexParamsCreate(&index_params);\n   index_params->metric = L2Expanded; // set distance metric\n   cuvsVamanaIndex_t index;\n   cuvsVamanaIndexCreate(&index);\n   cuvsVamanaBuild(res, index_params, dataset, index);\n @endcode\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] params cuvsVamanaIndexParams_t used to build Vamana index\n @param[in] dataset DLManagedTensor* training dataset\n @param[out] index cuvsVamanaIndex_t Vamana index\n @return cuvsError_t"]
     pub fn cuvsVamanaBuild(
         res: cuvsResources_t,
         params: cuvsVamanaIndexParams_t,
@@ -2294,7 +2406,7 @@ pub enum cuvsHnswHierarchy {
 pub struct cuvsHnswAceParams {
     #[doc = " Number of partitions for ACE partitioned build.\n\n When set to 0 (default), the number of partitions is automatically derived\n based on available host and GPU memory to maximize partition size while\n ensuring the build fits in memory.\n\n Small values might improve recall but potentially degrade performance and\n increase memory usage. The partition size is on average 2 * (n_rows /\n npartitions) * dim * sizeof(T). 2 is because of the core and augmented\n vectors. Please account for imbalance in the partition sizes (up to 3x in\n our tests).\n\n If the specified number of partitions results in partitions that exceed\n available memory, the value will be automatically increased to fit memory\n constraints and a warning will be issued."]
     pub npartitions: usize,
-    #[doc = " Directory to store ACE build artifacts (e.g., KNN graph, optimized graph).\n Used when `use_disk` is true or when the graph does not fit in memory."]
+    #[doc = " Directory to store ACE build artifacts (e.g., KNN graph, optimized graph).\n Used when `use_disk` is true or when the graph does not fit in memory. The\n directory may already exist, but ACE's named artifacts and `hnsw_index.bin`\n must not already exist. Simultaneous builds must use different directories.\n On failure, ACE removes only its uncommitted CAGRA artifacts; a completed\n CAGRA stage is retained if creating the HNSW index fails."]
     pub build_dir: *const ::std::os::raw::c_char,
     #[doc = " Whether to use disk-based storage for ACE build.\n When true, enables disk-based operations for memory-efficient graph construction."]
     pub use_disk: bool,
@@ -2331,15 +2443,15 @@ unsafe extern "C" {
 #[derive(Debug, Copy, Clone)]
 pub struct cuvsHnswIndexParams {
     pub hierarchy: cuvsHnswHierarchy,
-    #[doc = " Size of the candidate list during hierarchy construction when hierarchy is `CPU`"]
+    #[doc = " Maximum candidate list size used during index construction."]
     pub ef_construction: ::std::os::raw::c_int,
     #[doc = " Number of host threads to use to construct hierarchy when hierarchy is `CPU` or `GPU`.\nWhen the value is 0, the number of threads is automatically determined to the\nmaximum number of threads available.\nNOTE: When hierarchy is `GPU`, while the majority of the work is done on the GPU,\ninitialization of the HNSW index itself and some other work\nis parallelized with the help of CPU threads."]
     pub num_threads: ::std::os::raw::c_int,
-    #[doc = " HNSW M parameter: number of bi-directional links per node (used when building with ACE).\n  graph_degree = m * 2, intermediate_graph_degree = m * 3."]
+    #[doc = " HNSW M parameter: number of bi-directional links per node. When the graph is built on the GPU,\n  this parameter is used to derive the internal CAGRA graph build parameters."]
     pub M: usize,
     #[doc = " Distance type for the index."]
     pub metric: cuvsDistanceType,
-    #[doc = " Optional: specify ACE parameters for building HNSW index using ACE algorithm.\n Set to nullptr for default behavior (from_cagra conversion)."]
+    #[doc = " Optional ACE parameters for out-of-core graph construction.\n Set to nullptr to select the graph build algorithm automatically."]
     pub ace_params: cuvsHnswAceParams_t,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
@@ -2440,7 +2552,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    #[doc = " @brief Build an HNSW index using ACE (Augmented Core Extraction) algorithm.\n\n ACE enables building HNSW indexes for datasets too large to fit in GPU memory by:\n 1. Partitioning the dataset using balanced k-means into core and augmented partitions\n 2. Building sub-indexes for each partition independently\n 3. Concatenating sub-graphs into a final unified index\n\n NOTE: This function requires CUDA to be available at runtime.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] params cuvsHnswIndexParams_t with ACE parameters configured\n @param[in] dataset DLManagedTensor* host dataset to build index from\n @param[out] index cuvsHnswIndex_t to return the built HNSW index\n\n @return cuvsError_t\n\n @code{.c}\n #include <cuvs/core/c_api.h>\n #include <cuvs/neighbors/hnsw.h>\n\n // Create cuvsResources_t\n cuvsResources_t res;\n cuvsResourcesCreate(&res);\n\n // Create ACE parameters\n cuvsHnswAceParams_t ace_params;\n cuvsHnswAceParamsCreate(&ace_params);\n ace_params->npartitions = 4;\n ace_params->use_disk = true;\n ace_params->build_dir = \"/tmp/hnsw_ace_build\";\n\n // Create index parameters\n cuvsHnswIndexParams_t params;\n cuvsHnswIndexParamsCreate(&params);\n params->hierarchy = GPU;\n params->ace_params = ace_params;\n params->M = 32;\n params->ef_construction = 120;\n\n // Create HNSW index\n cuvsHnswIndex_t hnsw_index;\n cuvsHnswIndexCreate(&hnsw_index);\n\n // Assume dataset is a populated DLManagedTensor with host data\n DLManagedTensor dataset;\n\n // Build the index\n cuvsHnswBuild(res, params, &dataset, hnsw_index);\n\n // Clean up\n cuvsHnswAceParamsDestroy(ace_params);\n cuvsHnswIndexParamsDestroy(params);\n cuvsHnswIndexDestroy(hnsw_index);\n cuvsResourcesDestroy(res);\n @endcode"]
+    #[doc = " @brief Build an HNSW index from HNSW parameters.\n\n The graph is built on the GPU and converted to an HNSW index that can be searched on the CPU.\n The graph build algorithm is selected automatically unless explicit ACE parameters are provided.\n\n NOTE: This function requires CUDA to be available at runtime.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] params cuvsHnswIndexParams_t with HNSW build parameters\n @param[in] dataset DLManagedTensor* host dataset to build index from\n @param[out] index cuvsHnswIndex_t to return the built HNSW index\n\n @return cuvsError_t\n\n @code{.c}\n #include <cuvs/core/c_api.h>\n #include <cuvs/neighbors/hnsw.h>\n\n // Create cuvsResources_t\n cuvsResources_t res;\n cuvsResourcesCreate(&res);\n\n // Create index parameters\n cuvsHnswIndexParams_t params;\n cuvsHnswIndexParamsCreate(&params);\n params->hierarchy = GPU;\n params->M = 32;\n params->ef_construction = 120;\n\n // Create HNSW index\n cuvsHnswIndex_t hnsw_index;\n cuvsHnswIndexCreate(&hnsw_index);\n\n // Assume dataset is a populated DLManagedTensor with host data\n DLManagedTensor dataset;\n\n // Build the index\n cuvsHnswBuild(res, params, &dataset, hnsw_index);\n\n // Clean up\n cuvsHnswIndexParamsDestroy(params);\n cuvsHnswIndexDestroy(hnsw_index);\n cuvsResourcesDestroy(res);\n @endcode"]
     pub fn cuvsHnswBuild(
         res: cuvsResources_t,
         params: cuvsHnswIndexParams_t,
@@ -2713,6 +2825,127 @@ unsafe extern "C" {
         out: *mut DLManagedTensor,
     ) -> cuvsError_t;
 }
+#[repr(u32)]
+#[doc = " Storage layout of BBQ/OSQ quantized component codes in each dataset row.\n CUVS_BBQ_CODE_LAYOUT_PACKED_1B: Each dimension is quantized to a single bit and packed into bytes. Reflects\n Lucene's OptimizedScalarQuantizer.packAsBinary.\n CUVS_BBQ_CODE_LAYOUT_TRANSPOSED_2B: Each dimension is quantized to 2 bits, stored as 2 bitplanes.\n Reflects Lucene's OptimizedScalarQuantizer.transposeDibit. SIMT popc path only\n (paired with a transposed_4b or packed_1b operand);\n CUVS_BBQ_CODE_LAYOUT_TRANSPOSED_4B: Each dimension is quantized to 4 bits, optimized for bitwise operations.\n Reflects Lucene's OptimizedScalarQuantizer.transposeHalfByte. the first bit of\n every dimension is in the first set dimensions bits, or (dimensions/8)\n bytes. The second, third, and fourth bits are in the second, third, and\n fourth set of dimensions bits, respectively. Format used for queries.\n CUVS_BBQ_CODE_LAYOUT_PACKED_4B: Each dimension is quantized to 4 bits, two values are packed into each output\n byte.\n CUVS_BBQ_CODE_LAYOUT_PACKED_7B: Each dimension is quantized to 7 bits and treated as a signed value.\n CUVS_BBQ_CODE_LAYOUT_PACKED_8B: Each dimension is quantized to 8 bits and treated as an unsigned value."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum cuvsBbqCodeLayout_t {
+    CUVS_BBQ_CODE_LAYOUT_PACKED_1B = 0,
+    CUVS_BBQ_CODE_LAYOUT_TRANSPOSED_2B = 1,
+    CUVS_BBQ_CODE_LAYOUT_TRANSPOSED_4B = 2,
+    CUVS_BBQ_CODE_LAYOUT_PACKED_4B = 3,
+    CUVS_BBQ_CODE_LAYOUT_PACKED_7B = 4,
+    CUVS_BBQ_CODE_LAYOUT_PACKED_8B = 5,
+}
+#[doc = " @brief Better Binary Quantization\n ([BBQ](https://www.elastic.co/search-labs/blog/better-binary-quantization-lucene-elasticsearch))\n is a vector-quantization approach used in Elasticsearch and Apache Lucene. It builds on ideas\n introduced in RaBitQ([Gao and Long](https://arxiv.org/pdf/2405.12497, [Gao et\n al.](https://arxiv.org/pdf/2409.09913)): residual binary codes around a centroid, corrective\n factors, and efficient bitwise comparison of codes at different bit widths. Lucene implements\n this as optimized scalar quantization (OSQ) with packed and bit-plane layouts; Elasticsearch\n exposes it as BBQ.\n\n BBQ in cuVS designed to be compatible with the Lucene/Elasticsearch dataset: a single shared\n centroid, no random rotation, and OSQ codes.\n\n RaBitQ and BBQ in cuVS both compress centroid-relative vectors to low-bit codes and retain\n additional per-vector information so search is better than naïve sign-bit comparison. They differ\n in transformation and scale representation. RaBitQ commonly separates residual magnitude from\n direction, then applies a random orthogonal rotation before binary coding; BBQ uses per-vector\n scalar intervals to interpret the compressed residual codes."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cuvsBbqQuantizer {
+    pub addr: usize,
+    pub destroy_addr: ::std::option::Option<unsafe extern "C" fn(arg1: *mut ::std::os::raw::c_void)>,
+    pub dtype: DLDataType,
+    pub is_owning: bool,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of cuvsBbqQuantizer"][::std::mem::size_of::<cuvsBbqQuantizer>() - 24usize];
+    ["Alignment of cuvsBbqQuantizer"][::std::mem::align_of::<cuvsBbqQuantizer>() - 8usize];
+    ["Offset of field: cuvsBbqQuantizer::addr"][::std::mem::offset_of!(cuvsBbqQuantizer, addr) - 0usize];
+    ["Offset of field: cuvsBbqQuantizer::destroy_addr"]
+        [::std::mem::offset_of!(cuvsBbqQuantizer, destroy_addr) - 8usize];
+    ["Offset of field: cuvsBbqQuantizer::dtype"][::std::mem::offset_of!(cuvsBbqQuantizer, dtype) - 16usize];
+    ["Offset of field: cuvsBbqQuantizer::is_owning"][::std::mem::offset_of!(cuvsBbqQuantizer, is_owning) - 20usize];
+};
+pub type cuvsBbqQuantizer_t = *mut cuvsBbqQuantizer;
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Create a BBQ quantizer view from caller-owned device tensors.\n\n Tensors are not copied and must remain valid while a derived dataset is in use.\n `centroid_norm_sq` is copied to device memory owned by the quantizer handle, and datasets and\n indexes derived from the handle refer to that copy. The handle must therefore not be destroyed\n while any dataset or index derived from it is in use.\n\n @code{.c}\n cuvsBbqQuantizer_t quantizer;\n cuvsBbqQuantizerCreateView(&codes, &lower, &upper, &corrections, &sums, &centroid, &delta,\n                            &sum_delta, &row_norm, CUVS_BBQ_CODE_LAYOUT_PACKED_1B, InnerProduct,\n                            centroid_norm_sq, &quantizer);\n cuvsDataset_t dataset;\n cuvsDatasetMakeBbqView(res, &quantizer, 1, &dataset);\n cuvsCagraIndex_t index;\n cuvsCagraIndexCreate(&index);\n cuvsCagraBuild(res, index_params, dataset, index);  // builds a graph-only index\n // Attach a device padded or PQ dataset before searching.\n cuvsCagraUpdateDataset(res, search_dataset, index);\n cuvsCagraSearch(res, search_params, index, &queries, &neighbors, &distances, filter);\n cuvsCagraIndexDestroy(index);\n cuvsDatasetDestroy(dataset);         // destroy derived datasets and indexes first,\n cuvsBbqQuantizerDestroy(quantizer);  // then the quantizer, then the tensors\n @endcode\n\n @param[in] codes uint8 device matrix containing encoded rows\n @param[in] lower_intervals float32 device vector with one lower interval per row\n @param[in] upper_intervals float32 device vector with one upper interval per row\n @param[in] additional_corrections float32 device vector with one correction per row\n @param[in] quantized_component_sums int32 device vector with one component sum per row\n @param[in] centroid device vector containing the dataset centroid\n @param[in] dequant_delta float32 device vector with one dequantization delta per row\n @param[in] dequant_sum_delta float32 device vector with one delta-times-sum value per row\n @param[in] row_norm float32 device vector with one original-space squared norm per row\n @param[in] layout encoded code layout\n @param[in] metric distance metric associated with the encoded dataset\n @param[in] centroid_norm_sq squared norm of the centroid\n @param[out] quantizer newly allocated non-owning quantizer handle\n @return cuvsError_t"]
+    pub fn cuvsBbqQuantizerCreateView(
+        codes: *mut DLManagedTensor,
+        lower_intervals: *mut DLManagedTensor,
+        upper_intervals: *mut DLManagedTensor,
+        additional_corrections: *mut DLManagedTensor,
+        quantized_component_sums: *mut DLManagedTensor,
+        centroid: *mut DLManagedTensor,
+        dequant_delta: *mut DLManagedTensor,
+        dequant_sum_delta: *mut DLManagedTensor,
+        row_norm: *mut DLManagedTensor,
+        layout: cuvsBbqCodeLayout_t,
+        metric: cuvsDistanceType,
+        centroid_norm_sq: f32,
+        quantizer: *mut cuvsBbqQuantizer_t,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Destroy a BBQ quantizer without destroying its caller-owned tensors.\n\n Frees the quantizer's device copy of `centroid_norm_sq`. Datasets and indexes derived from the\n quantizer must be destroyed first.\n\n @param[in] quantizer quantizer handle to destroy\n @return cuvsError_t"]
+    pub fn cuvsBbqQuantizerDestroy(quantizer: cuvsBbqQuantizer_t) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Create a non-owning device BBQ dataset view.\n\n Accepts one symmetric quantizer or two compatible asymmetric quantizers. Both asymmetric\n quantizers must encode the same rows, in the same order, against the same centroid. The dataset,\n and any index built from it, refers to the quantizers' data, so the quantizer handles must\n outlive them.\n\n @param[in] res cuVS resources\n @param[in] quantizers array containing one or two BBQ quantizer handles\n @param[in] num_quantizers number of elements in `quantizers`\n @param[out] dataset newly allocated non-owning BBQ dataset handle\n @return cuvsError_t"]
+    pub fn cuvsDatasetMakeBbqView(
+        res: cuvsResources_t,
+        quantizers: *mut cuvsBbqQuantizer_t,
+        num_quantizers: usize,
+        dataset: *mut cuvsDataset_t,
+    ) -> cuvsError_t;
+}
+#[doc = " @brief Parameters for encoding a dataset with `cuvsBbqQuantizerTransform`."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cuvsBbqQuantizerParams {
+    #[doc = " Code layout of the encoded rows."]
+    pub layout: cuvsBbqCodeLayout_t,
+    #[doc = " Selects the per-row additional correction: ||x - c||^2 for L2, x.c otherwise."]
+    pub metric: cuvsDistanceType,
+    #[doc = " Relative interval weight of the quantization error against the norm-preserving term of the\n loss."]
+    pub lambda: f32,
+    #[doc = " Coordinate descent iterations per row."]
+    pub iters: ::std::os::raw::c_int,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of cuvsBbqQuantizerParams"][::std::mem::size_of::<cuvsBbqQuantizerParams>() - 16usize];
+    ["Alignment of cuvsBbqQuantizerParams"][::std::mem::align_of::<cuvsBbqQuantizerParams>() - 4usize];
+    ["Offset of field: cuvsBbqQuantizerParams::layout"]
+        [::std::mem::offset_of!(cuvsBbqQuantizerParams, layout) - 0usize];
+    ["Offset of field: cuvsBbqQuantizerParams::metric"]
+        [::std::mem::offset_of!(cuvsBbqQuantizerParams, metric) - 4usize];
+    ["Offset of field: cuvsBbqQuantizerParams::lambda"]
+        [::std::mem::offset_of!(cuvsBbqQuantizerParams, lambda) - 8usize];
+    ["Offset of field: cuvsBbqQuantizerParams::iters"][::std::mem::offset_of!(cuvsBbqQuantizerParams, iters) - 12usize];
+};
+pub type cuvsBbqQuantizerParams_t = *mut cuvsBbqQuantizerParams;
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Allocate BBQ quantizer params, and populate with default values\n\n Defaults: `CUVS_BBQ_CODE_LAYOUT_PACKED_1B`, `L2Expanded`, `lambda` 0.1 and 5 `iters`.\n\n @param[out] params cuvsBbqQuantizerParams_t to allocate\n @return cuvsError_t"]
+    pub fn cuvsBbqQuantizerParamsCreate(params: *mut cuvsBbqQuantizerParams_t) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief De-allocate BBQ quantizer params\n\n @param[in] params cuvsBbqQuantizerParams_t to de-allocate\n @return cuvsError_t"]
+    pub fn cuvsBbqQuantizerParamsDestroy(params: cuvsBbqQuantizerParams_t) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Build a BBQ quantizer from a dataset: computes the centroid shared by every row.\n\n The returned handle owns the centroid and its squared norm, and only serves to encode datasets\n with `cuvsBbqQuantizerTransform`: it holds no encoded rows, so `cuvsDatasetMakeBbqView` rejects\n it. Destroy it with `cuvsBbqQuantizerDestroy`.\n\n @code{.c}\n cuvsBbqQuantizerParams_t params;\n cuvsBbqQuantizerParamsCreate(&params);\n cuvsBbqQuantizer_t quantizer;\n cuvsBbqQuantizerBuild(res, &dataset, &quantizer);\n cuvsDataset_t bbq_dataset;\n cuvsBbqQuantizerTransform(res, params, quantizer, &dataset, &bbq_dataset);\n cuvsBbqQuantizerDestroy(quantizer);  // `bbq_dataset` holds its own copy of the centroid\n cuvsCagraBuild(res, index_params, bbq_dataset, index);\n @endcode\n\n @param[in] res cuVS resources\n @param[in] dataset float32 row-major device matrix\n @param[out] quantizer newly allocated owning quantizer handle\n @return cuvsError_t"]
+    pub fn cuvsBbqQuantizerBuild(
+        res: cuvsResources_t,
+        dataset: *mut DLManagedTensor,
+        quantizer: *mut cuvsBbqQuantizer_t,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Encode a dataset against the centroid of a BBQ quantizer into an owning BBQ dataset.\n\n The dataset holds the rows encoded in `params->layout` and its own copy of the centroid, so it\n does not depend on `quantizer` or `dataset` once returned. `quantizer` is either built by\n `cuvsBbqQuantizerBuild`, or a float32 view from `cuvsBbqQuantizerCreateView`, whose centroid is\n then reused. Destroy the result with `cuvsDatasetDestroy`.\n\n @param[in] res cuVS resources\n @param[in] params encoding parameters\n @param[in] quantizer BBQ quantizer whose centroid the rows are encoded against\n @param[in] in_dataset float32 row-major device matrix with the quantizer's dimension\n @param[out] bbq_dataset newly allocated owning `CUVS_DATASET_LAYOUT_BBQ` device dataset handle\n @return cuvsError_t"]
+    pub fn cuvsBbqQuantizerTransform(
+        res: cuvsResources_t,
+        params: cuvsBbqQuantizerParams_t,
+        quantizer: cuvsBbqQuantizer_t,
+        in_dataset: *mut DLManagedTensor,
+        bbq_dataset: *mut cuvsDataset_t,
+    ) -> cuvsError_t;
+}
 #[doc = " @defgroup preprocessing_c_pq C API for Product Quantizer\n @{\n/\n/**\n @brief Product quantizer parameters."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -2862,6 +3095,253 @@ unsafe extern "C" {
     #[must_use]
     #[doc = " @brief Get whether VQ is used.\n\n @param[in] quantizer product quantizer\n @param[out] use_vq whether VQ is used"]
     pub fn cuvsProductQuantizerGetUseVq(quantizer: cuvsProductQuantizer_t, use_vq: *mut bool) -> cuvsError_t;
+}
+#[repr(u32)]
+#[doc = " @brief Random-rotation implementation used before quantization.\n\n Both kinds produce an orthogonal transform of the padded working dimension;\n they differ only in cost and in the amount of state they carry."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum cuvsRabitqRotatorKind {
+    #[doc = " Dense `padded_dim x padded_dim` random orthogonal matrix (cuBLAS GEMM), O(n * dim^2)."]
+    CUVS_RABITQ_ROTATOR_KIND_MATMUL = 0,
+    #[doc = " Fast Hadamard Transform combined with Kac's walk, O(n * dim * log(dim))."]
+    CUVS_RABITQ_ROTATOR_KIND_FHT_KAC = 1,
+}
+#[repr(u32)]
+#[doc = " @brief Rule used to derive the per-vector reconstruction scale `delta`.\n\n Only relevant for cuvsRabitqTransform / cuvsRabitqTransformResiduals, which\n emit `(codes, delta, vl)`; the full-factor entry points emit\n `(f_add, f_rescale, f_error)` instead and ignore this setting.\n\n In the formulas below, `code` means the signed levels `c - (2^ex_bits - 0.5)` of the stored\n code values `c`, not `c` itself.\n\n - `CUVS_RABITQ_DELTA_KIND_RECONSTRUCTION`: `delta = (|residual| / |code|) * cos(residual, code)`;\n   minimizes reconstruction error.\n - `CUVS_RABITQ_DELTA_KIND_UNBIASED`: `delta = (|residual| / |code|) / cos(residual, code)`;\n   unbiased inner-product estimate.\n - `CUVS_RABITQ_DELTA_KIND_PLAIN`: `delta = |residual| / |code|`; preserves the residual norm,\n   no angular correction."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum cuvsRabitqDeltaKind {
+    CUVS_RABITQ_DELTA_KIND_RECONSTRUCTION = 0,
+    CUVS_RABITQ_DELTA_KIND_UNBIASED = 1,
+    CUVS_RABITQ_DELTA_KIND_PLAIN = 2,
+}
+#[doc = " @brief RaBitQ quantizer parameters.\n\n These parameters fully describe both the rotator and the encoder: RaBitQ is\n data-oblivious, so none of them are learned from a dataset. This is why the\n factories below take a `dim` instead of a training dataset."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cuvsRabitqQuantizerParams {
+    #[doc = " Number of *extended* bits per dimension. The total code width is\n `ex_bits + 1` bits (one sign bit plus `ex_bits` magnitude bits), so\n `ex_bits = 0` is plain 1-bit RaBitQ and `ex_bits = 3` is the common\n 4-bit configuration. `ex_bits = 8` needs `uint16` codes; `uint8` codes are\n rejected.\n\n Possible value range: [0, 8]."]
+    pub ex_bits: u32,
+    #[doc = " Random-rotation implementation."]
+    pub rotator: cuvsRabitqRotatorKind,
+    #[doc = " Seed for the RNGs that draw the rotation state and the random probe\n vectors used to estimate the constant scaling factor."]
+    pub seed: u64,
+    #[doc = " Rule used to derive the per-vector `delta` / `vl` pair."]
+    pub delta_mode: cuvsRabitqDeltaKind,
+    #[doc = " When true, every vector is quantized with a single pre-estimated scaling\n factor (see cuvsRabitqEncoderGetConstScalingFactor) instead of running\n the per-vector rescale search. This is substantially faster and is the\n recommended setting; disable it to trade build throughput for slightly\n tighter codes."]
+    pub use_fast: bool,
+    #[doc = " Number of samples in the coarse stage of the per-vector rescale search."]
+    pub coarse_samples: u32,
+    #[doc = " Number of samples in the refinement stage of the per-vector rescale search."]
+    pub fine_samples: u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of cuvsRabitqQuantizerParams"][::std::mem::size_of::<cuvsRabitqQuantizerParams>() - 32usize];
+    ["Alignment of cuvsRabitqQuantizerParams"][::std::mem::align_of::<cuvsRabitqQuantizerParams>() - 8usize];
+    ["Offset of field: cuvsRabitqQuantizerParams::ex_bits"]
+        [::std::mem::offset_of!(cuvsRabitqQuantizerParams, ex_bits) - 0usize];
+    ["Offset of field: cuvsRabitqQuantizerParams::rotator"]
+        [::std::mem::offset_of!(cuvsRabitqQuantizerParams, rotator) - 4usize];
+    ["Offset of field: cuvsRabitqQuantizerParams::seed"]
+        [::std::mem::offset_of!(cuvsRabitqQuantizerParams, seed) - 8usize];
+    ["Offset of field: cuvsRabitqQuantizerParams::delta_mode"]
+        [::std::mem::offset_of!(cuvsRabitqQuantizerParams, delta_mode) - 16usize];
+    ["Offset of field: cuvsRabitqQuantizerParams::use_fast"]
+        [::std::mem::offset_of!(cuvsRabitqQuantizerParams, use_fast) - 20usize];
+    ["Offset of field: cuvsRabitqQuantizerParams::coarse_samples"]
+        [::std::mem::offset_of!(cuvsRabitqQuantizerParams, coarse_samples) - 24usize];
+    ["Offset of field: cuvsRabitqQuantizerParams::fine_samples"]
+        [::std::mem::offset_of!(cuvsRabitqQuantizerParams, fine_samples) - 28usize];
+};
+pub type cuvsRabitqQuantizerParams_t = *mut cuvsRabitqQuantizerParams;
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Allocate RaBitQ quantizer params, and populate with default values\n\n @param[in] params cuvsRabitqQuantizerParams_t to allocate\n @return cuvsError_t"]
+    pub fn cuvsRabitqQuantizerParamsCreate(params: *mut cuvsRabitqQuantizerParams_t) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief De-allocate RaBitQ quantizer params\n\n @param[in] params\n @return cuvsError_t"]
+    pub fn cuvsRabitqQuantizerParamsDestroy(params: cuvsRabitqQuantizerParams_t) -> cuvsError_t;
+}
+#[doc = " @brief Opaque handle to the random rotation applied before quantization.\n\n The rotator carries no learned information - its state is drawn from\n cuvsRabitqQuantizerParams::seed - but it *is* part of the code\n representation: codes produced with one rotator are only comparable to\n queries transformed by the very same rotator. There is deliberately no\n serialization API, so the caller owns this handle and is responsible for\n keeping it alongside the codes, by copying the buffers returned by\n cuvsRabitqRotatorGetState into its own index format and restoring them with\n cuvsRabitqRotatorMakeFromState. Re-running cuvsRabitqRotatorMake with the\n same params reproduces them only on the same GPU model and library version.\n\n A rotator is an independent peer of the encoder: neither contains the\n other, and a single rotator may be shared by several encoders."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cuvsRabitqRotator {
+    pub addr: usize,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of cuvsRabitqRotator"][::std::mem::size_of::<cuvsRabitqRotator>() - 8usize];
+    ["Alignment of cuvsRabitqRotator"][::std::mem::align_of::<cuvsRabitqRotator>() - 8usize];
+    ["Offset of field: cuvsRabitqRotator::addr"][::std::mem::offset_of!(cuvsRabitqRotator, addr) - 0usize];
+};
+pub type cuvsRabitqRotator_t = *mut cuvsRabitqRotator;
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Allocate a RaBitQ rotator handle\n\n The handle starts out empty; populate it with cuvsRabitqRotatorMake,\n cuvsRabitqRotatorMakeFromState or cuvsRabitqQuantizerMake before use.\n\n @param[in] rotator cuvsRabitqRotator_t to allocate\n @return cuvsError_t"]
+    pub fn cuvsRabitqRotatorCreate(rotator: *mut cuvsRabitqRotator_t) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief De-allocate a RaBitQ rotator, freeing its device buffers\n\n Invalidates every tensor previously filled in by cuvsRabitqRotatorGetState.\n\n @param[in] rotator\n @return cuvsError_t"]
+    pub fn cuvsRabitqRotatorDestroy(rotator: cuvsRabitqRotator_t) -> cuvsError_t;
+}
+#[doc = " @brief Opaque handle to the (data-independent) configuration used to quantize\n rotated residuals.\n\n RaBitQ needs no training data, so this is plain metadata plus the single\n scalar estimated at init time. Like the rotator it is owned by the caller and\n has no serialization API - it is cheap to rebuild from the params and `dim`."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cuvsRabitqEncoder {
+    pub addr: usize,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of cuvsRabitqEncoder"][::std::mem::size_of::<cuvsRabitqEncoder>() - 8usize];
+    ["Alignment of cuvsRabitqEncoder"][::std::mem::align_of::<cuvsRabitqEncoder>() - 8usize];
+    ["Offset of field: cuvsRabitqEncoder::addr"][::std::mem::offset_of!(cuvsRabitqEncoder, addr) - 0usize];
+};
+pub type cuvsRabitqEncoder_t = *mut cuvsRabitqEncoder;
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Allocate a RaBitQ encoder handle\n\n The handle starts out empty; populate it with cuvsRabitqEncoderMake or\n cuvsRabitqQuantizerMake before use.\n\n @param[in] encoder cuvsRabitqEncoder_t to allocate\n @return cuvsError_t"]
+    pub fn cuvsRabitqEncoderCreate(encoder: *mut cuvsRabitqEncoder_t) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief De-allocate a RaBitQ encoder\n\n @param[in] encoder\n @return cuvsError_t"]
+    pub fn cuvsRabitqEncoderDestroy(encoder: cuvsRabitqEncoder_t) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Initializes a RaBitQ rotator.\n\n No training data is required: the rotation is drawn from\n cuvsRabitqQuantizerParams::seed alone, which is why this takes a `dim`\n rather than a dataset. The rotator owns its device buffers; keep it alive for\n as long as the codes it produced are in use.\n\n @param[in] res raft resource\n @param[in] params configure the rotator, e.g. kind and seed\n @param[in] dim dimensionality of the un-rotated input vectors\n @param[out] rotator an allocated rotator handle to initialize\n @return cuvsError_t"]
+    pub fn cuvsRabitqRotatorMake(
+        res: cuvsResources_t,
+        params: cuvsRabitqQuantizerParams_t,
+        dim: i64,
+        rotator: cuvsRabitqRotator_t,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Initializes a RaBitQ rotator from saved state.\n\n The inverse of cuvsRabitqRotatorGetKind + cuvsRabitqRotatorGetState: restores\n a rotator persisted next to the codes it produced. `state` must have the\n shape and dtype cuvsRabitqRotatorGetState documents for `kind`, and the\n padded dimension is taken from it. It is copied, so it may live in device or\n host memory and may be freed once this returns.\n\n @param[in] res raft resource\n @param[in] kind the rotation implementation `state` belongs to\n @param[in] state the saved rotator state\n @param[out] rotator an allocated rotator handle to initialize\n @return cuvsError_t"]
+    pub fn cuvsRabitqRotatorMakeFromState(
+        res: cuvsResources_t,
+        kind: cuvsRabitqRotatorKind,
+        state: *mut DLManagedTensor,
+        rotator: cuvsRabitqRotator_t,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Initializes a RaBitQ encoder.\n\n No training data is required, which is why this takes a `dim` rather than a\n dataset. When cuvsRabitqQuantizerParams::use_fast is set, this estimates the\n constant scaling factor on the GPU, which is the only non-trivial work\n performed here.\n\n @param[in] res raft resource\n @param[in] params configure the encoder, e.g. ex_bits\n @param[in] dim dimensionality of the un-rotated input vectors\n @param[out] encoder an allocated encoder handle to initialize\n @return cuvsError_t"]
+    pub fn cuvsRabitqEncoderMake(
+        res: cuvsResources_t,
+        params: cuvsRabitqQuantizerParams_t,
+        dim: i64,
+        encoder: cuvsRabitqEncoder_t,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Initializes a RaBitQ quantizer: a rotator and an encoder from the same parameters.\n\n Equivalent to calling cuvsRabitqRotatorMake and cuvsRabitqEncoderMake with\n the same arguments. No training data is required.\n\n There is deliberately no opaque quantizer handle: the C++ `quantizer` struct\n is only a composition of the two independent peers - it adds no state and no\n behaviour of its own - so two out-parameters are the honest C spelling of it.\n\n @param[in] res raft resource\n @param[in] params configure both components\n @param[in] dim dimensionality of the un-rotated input vectors\n @param[out] rotator an allocated rotator handle to initialize\n @param[out] encoder an allocated encoder handle to initialize\n @return cuvsError_t"]
+    pub fn cuvsRabitqQuantizerMake(
+        res: cuvsResources_t,
+        params: cuvsRabitqQuantizerParams_t,
+        dim: i64,
+        rotator: cuvsRabitqRotator_t,
+        encoder: cuvsRabitqEncoder_t,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Applies the random rotation to already-padded rows.\n\n Both `in` and `out` must be `n_rows x padded_dim` row-major float32 device\n matrices (see cuvsRabitqRotatorGetPaddedDim); this entry point does not pad.\n In-place operation (`in` and `out` pointing at the same buffer) is supported\n by ::CUVS_RABITQ_ROTATOR_KIND_FHT_KAC only.\n\n Use this to rotate queries or externally computed centroids so that they live\n in the same rotated space as the codes.\n\n @param[in] res raft resource\n @param[in] rotator a RaBitQ rotator\n @param[in] in a row-major `n_rows x padded_dim` float32 device matrix\n @param[out] out a row-major `n_rows x padded_dim` float32 device matrix\n @return cuvsError_t"]
+    pub fn cuvsRabitqRotate(
+        res: cuvsResources_t,
+        rotator: cuvsRabitqRotator_t,
+        in_: *mut DLManagedTensor,
+        out: *mut DLManagedTensor,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Quantizes a raw dataset, emitting per-vector `(delta, vl)` factors.\n\n Performs the whole chain: zero-pad `dim -> padded_dim`, rotate, optionally\n subtract the rotated centroid, then quantize the residuals. One code element\n is written per padded dimension; each holds an unsigned\n `cuvsRabitqQuantizerParams::ex_bits + 1` bit value, so `codes` must be\n `n_rows x padded_dim`.\n\n Rows are processed in internal batches. A temporary float buffer is used\n internally to store the rotated residuals. This is allocated from the workspace\n resource. (A pool workspace resource is recommended.)\n\n `dataset` may also be in host memory (kDLCPU). Its rows are then copied to the\n device one batch at a time, and are no longer read once the call returns.\n Pinned (kDLCUDAHost) and managed tensors are device-accessible and are read in\n place. `centroid` and the outputs must be on device.\n\n @param[in] res raft resource\n @param[in] encoder a RaBitQ encoder\n @param[in] rotator the rotator whose padded dim matches the encoder\n @param[in] dataset a row-major `n_rows x dim` float32 host or device matrix\n @param[in] centroid optional un-rotated `dim` float32 device vector; when non-NULL, codes are\n            computed on the residuals w.r.t. this centroid. Pass NULL to skip centering.\n @param[out] codes a row-major `n_rows x padded_dim` device matrix of uint8 or uint16 codes\n @param[out] delta per-vector scale, an `n_rows` float32 device vector\n @param[out] vl per-vector offset (`delta * -(2^ex_bits - 0.5)`), an `n_rows` float32 device\n             vector\n @return cuvsError_t"]
+    pub fn cuvsRabitqTransform(
+        res: cuvsResources_t,
+        encoder: cuvsRabitqEncoder_t,
+        rotator: cuvsRabitqRotator_t,
+        dataset: *mut DLManagedTensor,
+        centroid: *mut DLManagedTensor,
+        codes: *mut DLManagedTensor,
+        delta: *mut DLManagedTensor,
+        vl: *mut DLManagedTensor,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Quantizes a raw dataset, emitting the full `(f_add, f_rescale, f_error)` factor triplet.\n\n Same chain as cuvsRabitqTransform, but the per-vector factors are the ones\n used for approximate-distance estimation during search:\n `factors[i] = { f_add, f_rescale, f_error }`.\n\n Rows are processed in internal batches. A temporary float buffer is used\n internally to store the rotated residuals. This is allocated from the workspace\n resource. (A pool workspace resource is recommended.)\n As for cuvsRabitqTransform, `dataset` may also be in host memory.\n\n The rotated centroid is an internal temporary as well. A search\n implementation that needs it can reproduce it exactly by zero-padding\n `centroid` to `padded_dim` and calling cuvsRabitqRotate with the same\n rotator.\n\n @param[in] res raft resource\n @param[in] encoder a RaBitQ encoder\n @param[in] rotator the rotator whose padded dim matches the encoder\n @param[in] dataset a row-major `n_rows x dim` float32 host or device matrix\n @param[in] centroid optional un-rotated `dim` float32 device vector; treated as zero when NULL\n @param[out] codes a row-major `n_rows x padded_dim` device matrix of uint8 or uint16 codes\n @param[out] factors a row-major `n_rows x 3` float32 device matrix\n @return cuvsError_t"]
+    pub fn cuvsRabitqTransformFull(
+        res: cuvsResources_t,
+        encoder: cuvsRabitqEncoder_t,
+        rotator: cuvsRabitqRotator_t,
+        dataset: *mut DLManagedTensor,
+        centroid: *mut DLManagedTensor,
+        codes: *mut DLManagedTensor,
+        factors: *mut DLManagedTensor,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Quantizes pre-rotated residuals, emitting per-vector `(delta, vl)` factors.\n\n The rotator is not needed here: `residuals` must already be rotated, padded\n to the encoder's padded dim and centered (centroid subtracted). Use this\n when the residuals are produced elsewhere, e.g. by an IVF build that has\n already rotated its data, or by cuvsRabitqRotate plus a subtraction of your\n own.\n\n @param[in] res raft resource\n @param[in] encoder a RaBitQ encoder\n @param[in] residuals a row-major `n_rows x padded_dim` float32 device matrix, rotated and\n            centered\n @param[out] codes a row-major `n_rows x padded_dim` device matrix of uint8 or uint16 codes\n @param[out] delta per-vector scale, an `n_rows` float32 device vector\n @param[out] vl per-vector offset (`delta * -(2^ex_bits - 0.5)`), an `n_rows` float32 device\n             vector\n @return cuvsError_t"]
+    pub fn cuvsRabitqTransformResiduals(
+        res: cuvsResources_t,
+        encoder: cuvsRabitqEncoder_t,
+        residuals: *mut DLManagedTensor,
+        codes: *mut DLManagedTensor,
+        delta: *mut DLManagedTensor,
+        vl: *mut DLManagedTensor,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Quantizes pre-rotated residuals, emitting the full factor triplet.\n\n As above, `residuals` must already be rotated, padded to the encoder's\n padded dim and centered. The full-factor formula also reads the centroid,\n which must be supplied *in the rotated, padded space* (run cuvsRabitqRotate\n on it with the same rotator that produced the residuals); pass NULL to treat\n it as zero.\n\n @param[in] res raft resource\n @param[in] encoder a RaBitQ encoder\n @param[in] residuals a row-major `n_rows x padded_dim` float32 device matrix, rotated and\n            centered\n @param[in] rotated_centroid optional rotated, padded centroid (a `padded_dim` float32 device\n            vector); treated as zero when NULL\n @param[out] codes a row-major `n_rows x padded_dim` device matrix of uint8 or uint16 codes\n @param[out] factors a row-major `n_rows x 3` float32 device matrix\n @return cuvsError_t"]
+    pub fn cuvsRabitqTransformResidualsFull(
+        res: cuvsResources_t,
+        encoder: cuvsRabitqEncoder_t,
+        residuals: *mut DLManagedTensor,
+        rotated_centroid: *mut DLManagedTensor,
+        codes: *mut DLManagedTensor,
+        factors: *mut DLManagedTensor,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Get which random-rotation implementation a rotator uses.\n\n Together with cuvsRabitqRotatorGetPaddedDim and cuvsRabitqRotatorGetState\n this is the rotator's full identity. Because RaBitQ has no serialization API,\n reading these three back out is how a C caller persists the rotator next to\n the codes it produced; cuvsRabitqRotatorMakeFromState restores it.\n\n @param[in] rotator a RaBitQ rotator\n @param[out] kind the rotation implementation\n @return cuvsError_t"]
+    pub fn cuvsRabitqRotatorGetKind(rotator: cuvsRabitqRotator_t, kind: *mut cuvsRabitqRotatorKind) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Get the working dimension of a rotator: `dim` rounded up to a multiple of 32.\n\n Both transforms operate purely on the padded width, so the original unpadded\n `dim` is not part of the rotator.\n\n @param[in] rotator a RaBitQ rotator\n @param[out] padded_dim the working dimension\n @return cuvsError_t"]
+    pub fn cuvsRabitqRotatorGetPaddedDim(rotator: cuvsRabitqRotator_t, padded_dim: *mut i64) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Get the device-side state of a rotator.\n\n The shape and dtype depend on cuvsRabitqRotatorGetKind:\n - ::CUVS_RABITQ_ROTATOR_KIND_MATMUL fills in the `padded_dim x padded_dim`\n   row-major float32 rotation matrix `R`; cuvsRabitqRotate maps each row `x`\n   to `R x`.\n - ::CUVS_RABITQ_ROTATOR_KIND_FHT_KAC fills in the packed sign bits of the four\n   Kac's-walk passes, a `4 * padded_dim / 8` element uint8 vector.\n\n The returned DLManagedTensor is a **non-owning view**: the device buffer stays\n owned by `rotator` and becomes dangling once cuvsRabitqRotatorDestroy is\n called on it. Copy the contents out if you need them to outlive the rotator.\n Only the tensor's own shape/stride metadata is allocated here, and it is\n released by invoking the tensor's `deleter`.\n\n @param[in] rotator a RaBitQ rotator\n @param[out] state a view of the rotator's device state\n @return cuvsError_t"]
+    pub fn cuvsRabitqRotatorGetState(rotator: cuvsRabitqRotator_t, state: *mut DLManagedTensor) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Get the dimensionality of the un-rotated input vectors an encoder expects.\n\n @param[in] encoder a RaBitQ encoder\n @param[out] dim dimensionality of the un-rotated input vectors\n @return cuvsError_t"]
+    pub fn cuvsRabitqEncoderGetDim(encoder: cuvsRabitqEncoder_t, dim: *mut i64) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Get the working dimension of an encoder: `dim` rounded up to a multiple of 32.\n\n This is the number of code elements emitted per vector, i.e. the second\n extent that the `codes` tensor must have.\n\n @param[in] encoder a RaBitQ encoder\n @param[out] padded_dim the working dimension\n @return cuvsError_t"]
+    pub fn cuvsRabitqEncoderGetPaddedDim(encoder: cuvsRabitqEncoder_t, padded_dim: *mut i64) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    #[doc = " @brief Get the scaling factor shared by all vectors on the fast path.\n\n Estimated from random Gaussian probe vectors when the encoder was made.\n Left at 1.0 (and unused) when cuvsRabitqQuantizerParams::use_fast is false.\n\n @param[in] encoder a RaBitQ encoder\n @param[out] const_scaling_factor the shared scaling factor\n @return cuvsError_t"]
+    pub fn cuvsRabitqEncoderGetConstScalingFactor(
+        encoder: cuvsRabitqEncoder_t,
+        const_scaling_factor: *mut f32,
+    ) -> cuvsError_t;
 }
 #[doc = " @defgroup preprocessing_c_scalar C API for Scalar Quantizer\n @{\n/\n/**\n @brief Scalar quantizer parameters."]
 #[repr(C)]

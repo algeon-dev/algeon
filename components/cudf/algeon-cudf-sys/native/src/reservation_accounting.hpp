@@ -55,7 +55,7 @@ class statistics_resource_adaptor final : public rmm::mr::device_memory_resource
            !peak.compare_exchange_weak(observed, value, std::memory_order_relaxed)) {}
   }
 
-  void* do_allocate(std::size_t bytes, rmm::cuda_stream_view stream, std::size_t alignment) override
+  void* do_allocate(std::size_t bytes, cuda::stream_ref stream, std::size_t alignment) override
   {
     auto* ptr                = upstream_.allocate(stream, bytes, alignment);
     auto const aligned       = allocation_charge(bytes, alignment);
@@ -69,7 +69,7 @@ class statistics_resource_adaptor final : public rmm::mr::device_memory_resource
 
   void do_deallocate(void* ptr,
                      std::size_t bytes,
-                     rmm::cuda_stream_view stream,
+                     cuda::stream_ref stream,
                      std::size_t alignment) noexcept override
   {
     upstream_.deallocate(stream, ptr, bytes, alignment);

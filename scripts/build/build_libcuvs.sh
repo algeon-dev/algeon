@@ -42,6 +42,49 @@ done
     exit 1
 }
 
+# cuVS configures with one Python interpreter. It exports the cuTile kernels with that
+# interpreter's cuda.tile, and it prepends every `cmake.prefix` entry point of its environment to
+# CMAKE_PREFIX_PATH, where an installed RAPIDS wheel would replace the pinned KvikIO or RAFT
+# sources. cuda.tile also prefers a pip-installed tileiras over the CUDA toolkit's, so the
+# environment must not contain one.
+cutile_python="${CUTILE_PYTHON:-}"
+[[ -n "${cutile_python}" ]] || {
+    echo "error: CUTILE_PYTHON is not set. Point it at the python of an environment that holds" >&2
+    echo "only cuda-tile, as described in website/docs/build/prerequisites.md." >&2
+    exit 1
+}
+[[ "${cutile_python}" == /* && -x "${cutile_python}" ]] || {
+    echo "error: CUTILE_PYTHON must be an absolute path to an executable interpreter: ${cutile_python}" >&2
+    exit 1
+}
+if ! cuda_tile_version="$("${cutile_python}" - <<'PY'
+import sys
+from importlib import metadata
+
+try:
+    import cuda.tile  # noqa: F401
+except ImportError as error:
+    sys.exit(f"error: {sys.executable} cannot import cuda.tile: {error}")
+prefixes = sorted(f"{entry.name} = {entry.value}" for entry in metadata.entry_points(group="cmake.prefix"))
+if prefixes:
+    sys.exit(f"error: {sys.executable} exposes cmake.prefix entry points: {', '.join(prefixes)}")
+try:
+    tileiras = metadata.version("nvidia-cuda-tileiras")
+except metadata.PackageNotFoundError:
+    pass
+else:
+    sys.exit(f"error: {sys.executable} has nvidia-cuda-tileiras {tileiras}, which cuda.tile uses instead of the CUDA toolkit's tileiras")
+try:
+    print(metadata.version("cuda-tile"))
+except metadata.PackageNotFoundError:
+    sys.exit(f"error: {sys.executable} imports cuda.tile without a cuda-tile distribution")
+PY
+)"; then
+    echo "CUTILE_PYTHON must name an environment that contains cuda-tile without the [tileiras] extra" >&2
+    echo "and no RAPIDS or NVIDIA wheels; see website/docs/build/prerequisites.md." >&2
+    exit 1
+fi
+
 [[ -f "${cudf_install_dir}/lib/cmake/rmm/rmm-config.cmake" ]] || {
     echo "error: canonical cuDF/RMM prefix does not export rmm: ${cudf_install_dir}" >&2
     echo "Build/install cuDF from components/cudf/cudf first or set CUDF_INSTALL_DIR." >&2
@@ -63,6 +106,7 @@ cmake -S "${source_dir}/cpp" -B "${build_dir}" -G Ninja \
     -DCMAKE_INSTALL_PREFIX="${install_dir}" \
     -DCMAKE_CUDA_ARCHITECTURES="${cuda_architectures}" \
     -DCMAKE_PREFIX_PATH="${cudf_install_dir}" \
+    -DPython_EXECUTABLE="${cutile_python}" \
     -Drmm_ROOT="${cudf_install_dir}" \
     -Drapids_logger_ROOT="${cudf_install_dir}" \
     -DBUILD_SHARED_LIBS=ON \
@@ -102,7 +146,14 @@ done
     echo "error: install did not produce both libcuvs.so and libcuvs_c.so under ${install_dir}/{lib,lib64}" >&2
     exit 1
 }
-[[ -f "${install_dir}/lib/cmake/cuvs/cuvs-config.cmake" || -f "${install_dir}/lib64/cmake/cuvs/cuvs-config.cmake" ]] || {
+cmake_package_dir=""
+for candidate in "${install_dir}/lib/cmake/cuvs" "${install_dir}/lib64/cmake/cuvs"; do
+    if [[ -f "${candidate}/cuvs-config.cmake" ]]; then
+        cmake_package_dir="${candidate}"
+        break
+    fi
+done
+[[ -n "${cmake_package_dir}" ]] || {
     echo "error: install did not produce the cuVS CMake package under ${install_dir}" >&2
     exit 1
 }
@@ -135,6 +186,28 @@ static_runtime_symbol="$(nm --defined-only "${canonical_cuvs}" 2>/dev/null | awk
     exit 1
 }
 
+# The fork links a static KvikIO into libcuvs.so with its symbols hidden. libcudf.so exports
+# its own KvikIO, and the cuGraph and cuML configures cannot satisfy a KvikIO package dependency.
+for library in "${lib_dir}/libcuvs.so" "${lib_dir}/libcuvs_c.so"; do
+    if readelf -d "${library}" | grep -Eq 'Shared library: \[libkvikio'; then
+        echo "error: ${library} needs a shared libkvikio" >&2
+        exit 1
+    fi
+    # Match the kvikio namespace only; libcuvs.so also exports its own cuvs::util::kvikio_* classes.
+    kvikio_symbols="$(nm -D -C "${library}" | grep -E '(^|[^[:alnum:]_:])kvikio::' || true)"
+    [[ -z "${kvikio_symbols}" ]] || {
+        echo "error: ${library} has KvikIO symbols in its dynamic symbol table:" >&2
+        head -n 20 <<<"${kvikio_symbols}" >&2
+        exit 1
+    }
+done
+kvikio_package_references="$(grep -il kvikio "${cmake_package_dir}"/*.cmake || true)"
+[[ -z "${kvikio_package_references}" ]] || {
+    echo "error: the installed cuVS CMake package references KvikIO:" >&2
+    printf '%s\n' "${kvikio_package_references}" >&2
+    exit 1
+}
+
 cudf_lib_dir="$(realpath -e -- "${cudf_lib_dir}")"
 for library in "${lib_dir}/libcuvs.so" "${lib_dir}/libcuvs_c.so"; do
     algeon_bind_install_runpath "${library}" "\$ORIGIN:${cudf_lib_dir}"
@@ -145,6 +218,7 @@ mkdir -p "${marker_dir}"
 printf '%s\n' "${source_revision}" >"${marker_dir}/source-revision"
 printf '%s\n' "${native_version}" >"${marker_dir}/native-version"
 printf '%s\n' "${canonical_rmm}" >"${marker_dir}/rmm-runtime-lib"
+printf '%s\n' "${cuda_tile_version}" >"${marker_dir}/cuda-tile-version"
 
 loader_path="${lib_dir}:${cudf_lib_dir}"
 if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
@@ -180,4 +254,5 @@ algeon_cuda_require_matching_contracts \
 echo "canonical cuVS prefix ready: ${install_dir}"
 echo "source revision: ${source_revision}"
 echo "native version: ${native_version}"
+echo "cuda-tile: ${cuda_tile_version} (${cutile_python})"
 echo "CUDA architectures: requested=${cuda_architectures}, real=$(algeon_cuda_read_contract_value "${architecture_contract}" real)"

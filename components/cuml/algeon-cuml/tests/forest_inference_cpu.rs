@@ -54,9 +54,9 @@ fn output_kind_follows_the_requested_output_and_stride() {
 }
 
 #[test]
-fn inspect_rejects_models_the_importer_cannot_execute() {
+fn inspect_rejects_multi_target_malformed_and_mislabeled_models() {
     let multi_target = inspect_forest_model(&fixture("xgb_multi_target.json"), ForestModelFormat::XgboostJson)
-        .expect_err("nvForest rejects multi-target models");
+        .expect_err("multi-target models are outside the forest inference contract");
     assert_eq!(multi_target.code(), ErrorCode::ForeignInvalidArgument);
     assert!(multi_target.message().contains("multi-target"), "{multi_target}");
 

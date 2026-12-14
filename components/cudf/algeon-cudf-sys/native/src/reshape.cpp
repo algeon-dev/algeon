@@ -53,7 +53,7 @@ cudf_status_t cudf_interleave_columns_ex(cudf_column_view_handle const* columns,
     cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
 
-    auto result = cudf::interleave_columns(cudf::table_view{views}, exec->stream, *exec->mr);
+    auto result = cudf::interleave_columns(cudf::table_view{views}, exec->stream, exec_mrs(*exec));
     *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     return CUDF_SUCCESS;
   }

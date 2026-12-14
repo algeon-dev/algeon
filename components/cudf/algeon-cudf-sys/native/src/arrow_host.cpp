@@ -29,7 +29,7 @@ cudf_status_t cudf_arrow_host_column_import_ex(void const* schema,
 
     cudf_host_source_copy_sync_guard host_copy_guard{exec->stream};
     host_copy_guard.mark_copy_may_be_pending();
-    auto column = cudf::from_arrow_column(schema_ptr, array_ptr, exec->stream, *exec->mr);
+    auto column = cudf::from_arrow_column(schema_ptr, array_ptr, exec->stream, exec_mrs(*exec));
     host_copy_guard.synchronize_and_release();
 
     *out = cudf_release_column_handle(std::move(column), cudf_capture_exec_provenance(*exec));

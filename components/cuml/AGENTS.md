@@ -8,6 +8,13 @@ nvForest patch the native build applies, and
 [Building from source](../../website/docs/build/from-source.md#build-cuml)
 the native build.
 
+cuML fetches nvForest from its moving `release/<major.minor>` branch. The
+configure hook `scripts/build/cmake/nvforest_device_buffer_rmm.cmake` stops
+when `scripts/build/patches/nvforest-device-buffer-rmm.patch` no longer
+applies; rebase the patch onto the fetched revision instead of dropping the
+hook. `scripts/build/build_libcuml.sh` requires `libnvforest.so` to export
+RMM's per-device resource map, which only the patched allocation references.
+
 After a change to the shim headers under `algeon-cuml-sys/native`, regenerate
 the checked-in bindings with `scripts/dev/bindings.sh cuml`. Generated files
 are not edited by hand, and no crate build runs bindgen.

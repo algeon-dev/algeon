@@ -41,7 +41,7 @@ cudf_status_t cudf_concatenate_columns_ex(cudf_column_view_handle const* columns
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
 
     {
-      auto result = cudf::concatenate(views, exec->stream, *exec->mr);
+      auto result = cudf::concatenate(views, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -76,7 +76,7 @@ cudf_status_t cudf_concatenate_tables_ex(cudf_table_view_handle const* tables,
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
 
     {
-      auto result = cudf::concatenate(views, exec->stream, *exec->mr);
+      auto result = cudf::concatenate(views, exec->stream, exec_mrs(*exec));
       *out = cudf_release_table_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;

@@ -29,7 +29,7 @@ cudf_status_t cudf_contains_ex(cudf_column_view_handle haystack,
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
 
     {
-      auto result = cudf::contains(*haystack_view, *needles_view, exec->stream, *exec->mr);
+      auto result = cudf::contains(*haystack_view, *needles_view, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;

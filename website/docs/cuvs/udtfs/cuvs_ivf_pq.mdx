@@ -98,4 +98,5 @@ import Examples from '../_examples/cuvs_ivf_pq.mdx';
 - Product quantization is lossy even when all lists are probed. Missing neighbors are omitted and valid ranks remain contiguous.
 - The dataset must be non-empty; k and n_lists must not exceed its row count, and n_probes must not exceed n_lists.
 - Dataset and query dimensions and element types must match. Cosine requires at least two dimensions. Nonzero pq_dim * pq_bits must be divisible by 8; dimensions are padded when needed.
+- Each codebook has 2^pq_bits entries and needs at least as many training vectors. per_subspace needs 2^pq_bits k-means training rows (about dataset rows times kmeans_trainset_fraction, and at least n_lists); the default pq_bits 8 needs 256. per_cluster needs 2^pq_bits / pq_dim training rows, rounded up, in every non-empty list.
 - Neighbors and distances can differ slightly between runs, because index training accumulates k-means centroid sums with floating-point atomics; there is no seed option.

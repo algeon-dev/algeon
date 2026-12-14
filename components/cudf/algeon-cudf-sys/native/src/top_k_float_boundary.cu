@@ -73,7 +73,7 @@ boundary(cudf::column_view const &input, cudf::size_type k, cudf::order order,
   auto const stream = exec.stream;
   bool const descending = order == cudf::order::DESCENDING;
   auto const device_input =
-      cudf::column_device_view::create_with_mr(input, stream, *exec.mr);
+      cudf::column_device_view::create(input, stream, exec_mrs(exec));
   auto const keys = cuda::make_transform_iterator(
       cuda::counting_iterator<cudf::size_type>{0},
       float_rank_key<T>{*device_input,
@@ -85,8 +85,7 @@ boundary(cudf::column_view const &input, cudf::size_type k, cudf::order order,
   auto const requirements =
       cuda::execution::require(cuda::execution::determinism::not_guaranteed,
                                cuda::execution::output_ordering::unsorted);
-  auto const env = cuda::std::execution::env{cuda::stream_ref{stream.value()},
-                                             requirements};
+  auto const env = cuda::std::execution::env{stream, requirements};
   auto const select = [&](void *storage, std::size_t &bytes) {
     return descending ? cub::DeviceTopK::MaxKeys(storage, bytes, keys,
                                                  selected.begin(), input.size(),
@@ -107,9 +106,9 @@ boundary(cudf::column_view const &input, cudf::size_type k, cudf::order order,
   auto const reduce = [&](void *storage, std::size_t &bytes) {
     return descending
                ? cub::DeviceReduce::Min(storage, bytes, selected.begin(),
-                                        worst.data(), k, stream.value())
+                                        worst.data(), k, stream.get())
                : cub::DeviceReduce::Max(storage, bytes, selected.begin(),
-                                        worst.data(), k, stream.value());
+                                        worst.data(), k, stream.get());
   };
   std::size_t reduce_bytes = 0;
   CUDF_CUDA_TRY(reduce(nullptr, reduce_bytes));
@@ -118,7 +117,7 @@ boundary(cudf::column_view const &input, cudf::size_type k, cudf::order order,
     CUDF_CUDA_TRY(reduce(reduce_storage.data(), reduce_bytes));
   }
   return std::make_unique<cudf::numeric_scalar<T>>(
-      float_from_rank_key<T>(worst.value(stream)), true, stream, *exec.mr);
+      float_from_rank_key<T>(worst.value(stream)), true, stream, exec_mrs(exec));
 }
 
 } // namespace

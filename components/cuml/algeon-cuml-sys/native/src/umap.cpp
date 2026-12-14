@@ -119,7 +119,7 @@ extern "C" cuml_status_t cuml_umap_fit_params(cuml_handle_t handle,
                                         native_embedding->data(),
                                         bytes,
                                         cudaMemcpyDeviceToDevice,
-                                        raft_handle->get_stream());
+                                        raft_handle->get_stream().get());
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     raft_handle->sync_stream();
     return CUML_SUCCESS;
@@ -151,7 +151,7 @@ extern "C" cuml_status_t cuml_umap_transform_params(cuml_handle_t handle,
     auto* raft_handle = cuml_internal_raft_handle(handle);
     if (raft_handle == nullptr) throw std::logic_error("cuML handle has no RAFT handle");
     ML::UMAP::find_ab(*raft_handle, &params);
-    auto const zero_status = cudaMemsetAsync(output, 0, matrix_bytes(rows, source->n_components), raft_handle->get_stream());
+    auto const zero_status = cudaMemsetAsync(output, 0, matrix_bytes(rows, source->n_components), raft_handle->get_stream().get());
     if (zero_status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(zero_status));
     ML::UMAP::transform(*raft_handle,
                         const_cast<float*>(input),

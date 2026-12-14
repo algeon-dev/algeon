@@ -12,7 +12,7 @@ fn remote_parquet_device_read_orders_external_device_write_after_requested_strea
     assert!(
         source_contract_support::contains_normalized(
             async_body,
-            "stream.synchronize(); cudf_record_synchronized_stream(stream); return handle_.pread(dst, read_size, offset, read_size);"
+            "stream.sync(); cudf_record_synchronized_stream(stream); return handle_.pread(dst, read_size, offset, read_size);"
         ),
         "remote Parquet device_read_async must wait for prior requested-stream work before KvikIO writes into the supplied device pointer"
     );

@@ -52,7 +52,7 @@ impl Default for CagraSearchParams {
     }
 }
 
-// cagra.cpp:1959-1994 allocates IVF-PQ graph params on create but destroys them
+// cagra.cpp:2283-2323 allocates IVF-PQ graph params on create but destroys them
 // according to the current build_algo. NN-descent must restore IVF_PQ on every exit.
 unsafe extern "C" fn destroy_index_params(params: *mut cuvs_sys::cuvsCagraIndexParams) -> cuvs_sys::cuvsError_t {
     unsafe {
@@ -73,7 +73,7 @@ impl Drop for DatasetHandle {
 
 /// Query-local CAGRA index with a device-padded dataset. Rows already aligned
 /// to 16 bytes use a borrowed padded view; other rows use an owning padded copy.
-/// Native search requires a device-padded index (components/cuvs/cuvs/c/src/neighbors/cagra.cpp:1843).
+/// Native search requires a device-padded index (components/cuvs/cuvs/c/src/neighbors/cagra.cpp:2134).
 pub struct CagraIndex<'data, T: CagraElement> {
     raw: Option<NonNull<cuvs_sys::cuvsCagraIndex>>,
     dataset: DatasetHandle,
@@ -84,6 +84,10 @@ pub struct CagraIndex<'data, T: CagraElement> {
 }
 
 impl<'data, T: CagraElement> CagraIndex<'data, T> {
+    /// With [`CagraBuildAlgo::IvfPq`], fails with
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) before the
+    /// native build when the dataset has fewer rows than the IVF-PQ codebook
+    /// entries: 256 for up to 32 dimensions, 16 above.
     pub fn build(
         resources: &CuvsResources,
         dataset: &ValidatedDeviceTensor<'data, T>,
@@ -117,6 +121,22 @@ impl<'data, T: CagraElement> CagraIndex<'data, T> {
         {
             return Err(invalid_input(operation, "unsupported CAGRA metric and build algorithm combination"));
         }
+        if params.build_algo == CagraBuildAlgo::IvfPq {
+            // The IVF-PQ graph parameters of ivf_pq.hpp:3405-3436 use 8-bit codes up to 32
+            // dimensions and 4-bit codes above, and train on every row below 100,000 rows. Balanced
+            // k-means rejects more codebook entries than training rows
+            // (kmeans_balanced_build_clusters_impl.cuh:53).
+            let codebook_size = if columns <= 32 { 256 } else { 16 };
+            if rows < codebook_size {
+                return Err(invalid_input(
+                    operation,
+                    format!(
+                        "IVF-PQ graph build of {columns}-dimension rows trains {codebook_size}-entry codebooks and \
+                         needs at least {codebook_size} dataset rows, got {rows}; use NN-descent for smaller datasets"
+                    ),
+                ));
+            }
+        }
         let parts = dataset.as_tensor().parts();
         let row_pitch_aligned = columns.is_multiple_of(16 / mem::size_of::<T>());
         let effective_address = parts.data.as_ptr().wrapping_byte_add(parts.byte_offset).addr();
@@ -146,7 +166,7 @@ impl<'data, T: CagraElement> CagraIndex<'data, T> {
             }
             let mut tensor = DlpackTensor::from_const(dataset.as_tensor());
             let mut padded = ptr::null_mut();
-            // common.hpp:1068-1078,1157-1165 rejects an owning copy when the
+            // common.hpp:634-644,784-792 rejects an owning copy when the
             // device row width already has the required 16-byte alignment.
             unsafe {
                 if row_pitch_aligned {

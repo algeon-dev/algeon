@@ -1,4 +1,4 @@
-//! Generated raw FFI bindings to the pinned cuVS 26.08 C API.
+//! Generated raw FFI bindings to the pinned cuVS 26.12 C API.
 //!
 //! Published as an Algeon implementation dependency. Applications use
 //! [`algeon-datafusion`](https://docs.rs/algeon-datafusion); workspace code
@@ -12,7 +12,7 @@ use std::{
     fmt,
 };
 
-pub const EXPECTED_CUVS_VERSION: (u16, u16, u16) = (26, 8, 1);
+pub const EXPECTED_CUVS_VERSION: (u16, u16, u16) = (26, 12, 0);
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -48,6 +48,7 @@ impl cudaDataType_t {
     non_camel_case_types,
     non_snake_case,
     unused_attributes,
+    rustdoc::bare_urls,
     rustdoc::broken_intra_doc_links,
     rustdoc::invalid_html_tags
 )]

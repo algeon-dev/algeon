@@ -366,6 +366,13 @@ impl Graph<Forward> {
     }
 
     /// Sample homogeneous temporal neighborhoods uniformly from explicit start vertices.
+    ///
+    /// `starting_vertex_times` gives each seed's hop-0 time and also bounds
+    /// the walk on that side. Eligible edge times are at least the seed time
+    /// for increasing comparisons and at most the seed time for decreasing
+    /// ones. The graph must carry edge start times and
+    /// `params.options.disjoint_sampling` must be `true`; cuGraph returns
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) otherwise.
     pub fn homogeneous_uniform_temporal_neighbor_sample<V, Tm>(
         &mut self,
         handle: &EnteredContext<'_>,
@@ -393,6 +400,13 @@ impl Graph<Forward> {
     }
 
     /// Sample homogeneous temporal neighborhoods with biased sampling from explicit start vertices.
+    ///
+    /// `starting_vertex_times` gives each seed's hop-0 time and also bounds
+    /// the walk on that side. Eligible edge times are at least the seed time
+    /// for increasing comparisons and at most the seed time for decreasing
+    /// ones. The graph must carry edge start times and
+    /// `params.options.disjoint_sampling` must be `true`; cuGraph returns
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) otherwise.
     pub fn homogeneous_biased_temporal_neighbor_sample<V, Tm>(
         &mut self,
         handle: &EnteredContext<'_>,

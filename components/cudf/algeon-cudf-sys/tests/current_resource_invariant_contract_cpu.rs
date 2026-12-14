@@ -144,7 +144,11 @@ fn rmm_device_stream_allocations_use_explicit_memory_resource() {
         let lines: Vec<_> = source.lines().collect();
         for (index, line) in lines.iter().enumerate() {
             let device_vector_allocation = line.contains("rmm::device_uvector") && !line.contains("const&");
-            if !line.contains("rmm::device_buffer") && !device_vector_allocation {
+            // A reference or pointer to an existing buffer allocates nothing.
+            let device_buffer_allocation = line.contains("rmm::device_buffer")
+                && !line.contains("rmm::device_buffer&")
+                && !line.contains("rmm::device_buffer*");
+            if !device_buffer_allocation && !device_vector_allocation {
                 continue;
             }
             let statement = statement_from(&lines, index);

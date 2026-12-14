@@ -12,7 +12,7 @@ these algorithms, except PCA, as SQL table functions through
 [cuML reference](https://algeon.dev/cuml) lists them, and SQL PCA runs
 through cuVS.
 
-The crate builds against upstream cuML `v26.08.00`, pinned without a fork;
-[Fork changes](https://algeon.dev/reference/forks) records the one nvForest
+The crate builds against upstream cuML `v26.12.00`, pinned without a fork;
+[Fork changes](https://algeon.dev/reference/forks#cuml) records the one nvForest
 patch the native build applies. `algeon-cuml-sys` declares the C ABI of the
 shim and links it.

@@ -16,6 +16,7 @@
 #include <cudf/join/hash_join.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/join/mixed_join.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/reshape.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
@@ -89,8 +90,8 @@ inline std::unique_ptr<cudf::table> projected_cross_join_table(
   cudf::table_view const* right_selected,
   std::size_t left_num_rows,
   std::size_t right_num_rows,
-  rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   auto const left_rows_i32 =
     checked_projected_cross_join_rows(left_num_rows, "left projected cross join row count");
@@ -138,8 +139,8 @@ inline std::unique_ptr<cudf::table> gather_table(
   cudf::table_view const& source,
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> const& map,
   cudf::out_of_bounds_policy oob_policy,
-  rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   cudf::column_view map_view(cudf::data_type{cudf::type_id::INT32},
                              static_cast<cudf::size_type>(map->size()),
@@ -181,9 +182,10 @@ inline cudf_status_t to_join_kind(cudf_join_kind_t input, cudf::join_kind* out)
 }
 
 inline std::unique_ptr<cudf::column> release_join_index_column(
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> indices)
+  std::unique_ptr<rmm::device_uvector<cudf::size_type>> indices, cudf_exec_context const& exec)
 {
-  return std::make_unique<cudf::column>(std::move(*indices), rmm::device_buffer{}, 0);
+  return std::make_unique<cudf::column>(
+    std::move(*indices), cudf_empty_null_mask(exec.stream, *exec.mr), 0);
 }
 
 using join_index_pair = std::pair<std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
@@ -270,7 +272,9 @@ struct mixed_join_size_data_owner {
   // buffers capture a ref to this object, so it must outlive the size data.
   std::shared_ptr<cuda::mr::any_resource<cuda::mr::device_accessible>> observed_mr_ref_storage;
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> matches_per_row;
-  std::unique_ptr<cudf::mixed_full_join_size_data> full_size_data;
+  // Finalized FULL join gather maps, allocated through `observed_mr` on
+  // `stream` and copied out by materialization.
+  join_index_pair full_indices;
   std::unique_ptr<cudf::mixed_left_semi_anti_join_size_data> single_size_data;
   std::optional<cudf::table_view> left_equality;
   std::optional<cudf::table_view> right_equality;
@@ -280,6 +284,7 @@ struct mixed_join_size_data_owner {
   cudf::null_equality null_equality       = cudf::null_equality::EQUAL;
   mixed_join_size_kind kind               = mixed_join_size_kind::inner;
   rmm::mr::device_memory_resource* mr_raw = nullptr;
+  cudaStream_t stream                     = nullptr;
   std::size_t output_size                 = 0;
   std::size_t device_allocated_size_bytes = 0;
   int32_t device                          = 0;
@@ -307,10 +312,11 @@ inline unique_column_handle make_unique_column_handle(std::unique_ptr<cudf::colu
 inline void release_join_index_pair(join_index_pair indices,
                                     cudf_column_handle* out_left_indices,
                                     cudf_column_handle* out_right_indices,
-                                    cudf_handle_provenance const& provenance)
+                                    cudf_exec_context const& exec)
 {
-  auto left_column  = release_join_index_column(std::move(indices.first));
-  auto right_column = release_join_index_column(std::move(indices.second));
+  auto const provenance = cudf_capture_exec_provenance(exec);
+  auto left_column      = release_join_index_column(std::move(indices.first), exec);
+  auto right_column     = release_join_index_column(std::move(indices.second), exec);
 
   auto left_handle  = make_unique_column_handle(std::move(left_column), provenance);
   auto right_handle = make_unique_column_handle(std::move(right_column), provenance);
@@ -350,21 +356,18 @@ inline cudf_status_t conditional_pair_join_indices_impl(cudf_table_view_handle l
       switch (kind) {
         case pair_join_kind::inner:
           indices = cudf::conditional_inner_join(
-            *left_view, *right_view, pred, output_size, exec->stream, *exec->mr);
+            *left_view, *right_view, pred, output_size, exec->stream, exec_mrs(*exec));
           break;
         case pair_join_kind::left:
           indices = cudf::conditional_left_join(
-            *left_view, *right_view, pred, output_size, exec->stream, *exec->mr);
+            *left_view, *right_view, pred, output_size, exec->stream, exec_mrs(*exec));
           break;
         case pair_join_kind::full:
-          indices =
-            cudf::conditional_full_join(*left_view, *right_view, pred, exec->stream, *exec->mr);
+          indices = cudf::conditional_full_join(
+            *left_view, *right_view, pred, exec->stream, exec_mrs(*exec));
           break;
       }
-      release_join_index_pair(std::move(indices),
-                              out_left_indices,
-                              out_right_indices,
-                              cudf_capture_exec_provenance(*exec));
+      release_join_index_pair(std::move(indices), out_left_indices, out_right_indices, *exec);
     }
     return CUDF_SUCCESS;
   }
@@ -400,15 +403,15 @@ inline cudf_status_t conditional_single_side_join_indices_impl(
       switch (kind) {
         case single_side_join_kind::semi:
           indices = cudf::conditional_left_semi_join(
-            *left_view, *right_view, pred, output_size, exec->stream, *exec->mr);
+            *left_view, *right_view, pred, output_size, exec->stream, exec_mrs(*exec));
           break;
         case single_side_join_kind::anti:
           indices = cudf::conditional_left_anti_join(
-            *left_view, *right_view, pred, output_size, exec->stream, *exec->mr);
+            *left_view, *right_view, pred, output_size, exec->stream, exec_mrs(*exec));
           break;
       }
-      *out_indices = cudf_release_column_handle(release_join_index_column(std::move(indices)),
-                                                cudf_capture_exec_provenance(*exec));
+      *out_indices = cudf_release_column_handle(
+        release_join_index_column(std::move(indices), *exec), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
   }
@@ -441,19 +444,19 @@ inline cudf_status_t conditional_join_size_impl(cudf_table_view_handle left,
       switch (kind) {
         case conditional_join_size_kind::inner:
           *out = cudf::conditional_inner_join_size(
-            *left_view, *right_view, pred, exec->stream, *exec->mr);
+            *left_view, *right_view, pred, exec->stream, exec_mrs(*exec));
           break;
         case conditional_join_size_kind::left:
           *out = cudf::conditional_left_join_size(
-            *left_view, *right_view, pred, exec->stream, *exec->mr);
+            *left_view, *right_view, pred, exec->stream, exec_mrs(*exec));
           break;
         case conditional_join_size_kind::semi:
           *out = cudf::conditional_left_semi_join_size(
-            *left_view, *right_view, pred, exec->stream, *exec->mr);
+            *left_view, *right_view, pred, exec->stream, exec_mrs(*exec));
           break;
         case conditional_join_size_kind::anti:
           *out = cudf::conditional_left_anti_join_size(
-            *left_view, *right_view, pred, exec->stream, *exec->mr);
+            *left_view, *right_view, pred, exec->stream, exec_mrs(*exec));
           break;
       }
     }
@@ -501,22 +504,19 @@ inline cudf_status_t mixed_pair_join_indices_impl(cudf_table_view_handle left_eq
       join_index_pair indices;
       switch (kind) {
         case pair_join_kind::inner:
-          indices =
-            cudf::mixed_inner_join(*le, *re, *lc, *rc, pred, null_eq, {}, exec->stream, *exec->mr);
+          indices = cudf::mixed_inner_join(
+            *le, *re, *lc, *rc, pred, null_eq, {}, exec->stream, exec_mrs(*exec));
           break;
         case pair_join_kind::left:
-          indices =
-            cudf::mixed_left_join(*le, *re, *lc, *rc, pred, null_eq, {}, exec->stream, *exec->mr);
+          indices = cudf::mixed_left_join(
+            *le, *re, *lc, *rc, pred, null_eq, {}, exec->stream, exec_mrs(*exec));
           break;
         case pair_join_kind::full:
-          indices =
-            cudf::mixed_full_join(*le, *re, *lc, *rc, pred, null_eq, {}, exec->stream, *exec->mr);
+          indices = cudf::mixed_full_join(
+            *le, *re, *lc, *rc, pred, null_eq, {}, exec->stream, exec_mrs(*exec));
           break;
       }
-      release_join_index_pair(std::move(indices),
-                              out_left_indices,
-                              out_right_indices,
-                              cudf_capture_exec_provenance(*exec));
+      release_join_index_pair(std::move(indices), out_left_indices, out_right_indices, *exec);
     }
     return CUDF_SUCCESS;
   }
@@ -558,11 +558,15 @@ inline cudf_status_t conditional_full_join_size_data_impl(
       std::make_shared<cuda::mr::any_resource<cuda::mr::device_accessible>>(
         rmm::mr::any_device_resource_from_raw(owner->observed_mr.get()));
     {
-      // Route the retained size-data allocation through the statistics box
-      // explicitly so its byte counter observes it (device-domain invariant:
+      // Only the retained size data goes through the statistics box, so its
+      // byte counter excludes the call's temporaries (device-domain invariant:
       // the per-device current resource is never swapped per operation).
       owner->size_data = cudf::conditional_full_join_size(
-        *left_view, *right_view, pred, exec->stream, *owner->observed_mr_ref_storage);
+        *left_view,
+        *right_view,
+        pred,
+        exec->stream,
+        cudf::memory_resources{*owner->observed_mr_ref_storage, *exec->temporary_mr});
       owner->output_size                 = owner->size_data->output_size();
       auto const bytes                   = owner->observed_mr->resource().get_bytes_counter().value;
       owner->device_allocated_size_bytes = bytes > 0 ? static_cast<std::size_t>(bytes) : 0;
@@ -595,11 +599,8 @@ inline cudf_status_t conditional_full_join_size_data_materialize_indices_impl(
                  "conditional full join size data must be materialized on its creation device");
     CUDF_EXPECTS(owner->size_data != nullptr, "conditional full join size data missing state");
     {
-      auto indices = owner->size_data->materialize_indices(exec->stream, *exec->mr);
-      release_join_index_pair(std::move(indices),
-                              out_left_indices,
-                              out_right_indices,
-                              cudf_capture_exec_provenance(*exec));
+      auto indices = owner->size_data->materialize_indices(exec->stream, exec_mrs(*exec));
+      release_join_index_pair(std::move(indices), out_left_indices, out_right_indices, *exec);
     }
     return CUDF_SUCCESS;
   }
@@ -642,16 +643,16 @@ inline cudf_status_t mixed_single_side_join_indices_impl(cudf_table_view_handle 
       std::unique_ptr<rmm::device_uvector<cudf::size_type>> indices;
       switch (kind) {
         case single_side_join_kind::semi:
-          indices =
-            cudf::mixed_left_semi_join(*le, *re, *lc, *rc, pred, null_eq, exec->stream, *exec->mr);
+          indices = cudf::mixed_left_semi_join(
+            *le, *re, *lc, *rc, pred, null_eq, exec->stream, exec_mrs(*exec));
           break;
         case single_side_join_kind::anti:
-          indices =
-            cudf::mixed_left_anti_join(*le, *re, *lc, *rc, pred, null_eq, exec->stream, *exec->mr);
+          indices = cudf::mixed_left_anti_join(
+            *le, *re, *lc, *rc, pred, null_eq, exec->stream, exec_mrs(*exec));
           break;
       }
-      *out_indices = cudf_release_column_handle(release_join_index_column(std::move(indices)),
-                                                cudf_capture_exec_provenance(*exec));
+      *out_indices = cudf_release_column_handle(
+        release_join_index_column(std::move(indices), *exec), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
   }
@@ -701,6 +702,7 @@ inline cudf_status_t mixed_join_size_data_impl(cudf_table_view_handle left_equal
     owner->predicate            = cudf_ast_expression_owner_ref_from_handle(predicate);
     owner->null_equality        = null_eq;
     owner->kind                 = kind;
+    owner->stream               = exec->stream.get();
     owner->observed_mr          = std::make_unique<statistics_resource_box>(
       cuda::mr::any_resource<cuda::mr::device_accessible>{*exec->mr});
     owner->mr_raw = owner->observed_mr.get();
@@ -708,37 +710,42 @@ inline cudf_status_t mixed_join_size_data_impl(cudf_table_view_handle left_equal
       std::make_shared<cuda::mr::any_resource<cuda::mr::device_accessible>>(
         rmm::mr::any_device_resource_from_raw(owner->observed_mr.get()));
     {
-      // Route retained size-data allocations through the statistics box
-      // explicitly (the per-device current resource is never swapped).
-      auto& observed_mr_ref = *owner->observed_mr_ref_storage;
+      // Only retained size data goes through the statistics box, so its byte
+      // counter excludes the call's temporaries (the per-device current
+      // resource is never swapped).
+      auto const retained_mrs =
+        cudf::memory_resources{*owner->observed_mr_ref_storage, *exec->temporary_mr};
       switch (kind) {
         case mixed_join_size_kind::inner: {
           auto size_data = cudf::mixed_inner_join_size(
-            *le, *re, *lc, *rc, pred, null_eq, exec->stream, observed_mr_ref);
+            *le, *re, *lc, *rc, pred, null_eq, exec->stream, retained_mrs);
           owner->output_size     = size_data.first;
           owner->matches_per_row = std::move(size_data.second);
           break;
         }
         case mixed_join_size_kind::left: {
           auto size_data = cudf::mixed_left_join_size(
-            *le, *re, *lc, *rc, pred, null_eq, exec->stream, observed_mr_ref);
+            *le, *re, *lc, *rc, pred, null_eq, exec->stream, retained_mrs);
           owner->output_size     = size_data.first;
           owner->matches_per_row = std::move(size_data.second);
           break;
         }
         case mixed_join_size_kind::full:
-          owner->full_size_data = cudf::mixed_full_join_size(
-            *le, *re, *lc, *rc, pred, null_eq, exec->stream, observed_mr_ref);
-          owner->output_size = owner->full_size_data->output_size();
+          // libcudf has no FULL size-only pass, so the size state retains the
+          // finalized gather maps and the counter includes them even when an
+          // input side is empty.
+          owner->full_indices = cudf::mixed_full_join(
+            *le, *re, *lc, *rc, pred, null_eq, {}, exec->stream, retained_mrs);
+          owner->output_size = owner->full_indices.first->size();
           break;
         case mixed_join_size_kind::semi:
           owner->single_size_data = cudf::mixed_left_semi_join_size(
-            *le, *re, *lc, *rc, pred, null_eq, exec->stream, observed_mr_ref);
+            *le, *re, *lc, *rc, pred, null_eq, exec->stream, retained_mrs);
           owner->output_size = owner->single_size_data->output_size();
           break;
         case mixed_join_size_kind::anti:
           owner->single_size_data = cudf::mixed_left_anti_join_size(
-            *le, *re, *lc, *rc, pred, null_eq, exec->stream, observed_mr_ref);
+            *le, *re, *lc, *rc, pred, null_eq, exec->stream, retained_mrs);
           owner->output_size = owner->single_size_data->output_size();
           break;
       }
@@ -800,7 +807,7 @@ inline cudf_status_t mixed_join_size_data_materialize_indices_impl(
                                                owner->null_equality,
                                                output_size_data,
                                                exec->stream,
-                                               *exec->mr)
+                                               exec_mrs(*exec))
                                                            : cudf::mixed_left_join(*owner->left_equality,
                                               *owner->right_equality,
                                               *owner->left_conditional,
@@ -809,21 +816,28 @@ inline cudf_status_t mixed_join_size_data_materialize_indices_impl(
                                               owner->null_equality,
                                               output_size_data,
                                               exec->stream,
-                                              *exec->mr);
+                                              exec_mrs(*exec));
           break;
         }
         case mixed_join_size_kind::full:
-          CUDF_EXPECTS(owner->full_size_data != nullptr, "mixed full join size data missing state");
-          indices = owner->full_size_data->materialize_indices(exec->stream, *exec->mr);
+          CUDF_EXPECTS(
+            owner->full_indices.first != nullptr && owner->full_indices.second != nullptr,
+            "mixed full join size data missing state");
+          // The retained maps are stream-ordered on the creation stream; a copy
+          // on another stream could read them before they are written.
+          CUDF_EXPECTS(exec->stream.get() == owner->stream,
+                       "mixed full join retained state must be materialized on the stream "
+                       "used to create it");
+          indices = join_index_pair{std::make_unique<rmm::device_uvector<cudf::size_type>>(
+                                      *owner->full_indices.first, exec->stream, *exec->mr),
+                                    std::make_unique<rmm::device_uvector<cudf::size_type>>(
+                                      *owner->full_indices.second, exec->stream, *exec->mr)};
           break;
         case mixed_join_size_kind::semi:
         case mixed_join_size_kind::anti:
           CUDF_FAIL("mixed semi/anti join size data materializes a single index column");
       }
-      release_join_index_pair(std::move(indices),
-                              out_left_indices,
-                              out_right_indices,
-                              cudf_capture_exec_provenance(*exec));
+      release_join_index_pair(std::move(indices), out_left_indices, out_right_indices, *exec);
     }
     return CUDF_SUCCESS;
   }
@@ -853,9 +867,9 @@ inline cudf_status_t mixed_join_size_data_materialize_single_indices_impl(
     CUDF_EXPECTS(owner->single_size_data != nullptr,
                  "mixed semi/anti join size data missing state");
     {
-      auto indices = owner->single_size_data->materialize_indices(exec->stream, *exec->mr);
-      *out_indices = cudf_release_column_handle(release_join_index_column(std::move(indices)),
-                                                cudf_capture_exec_provenance(*exec));
+      auto indices = owner->single_size_data->materialize_indices(exec->stream, exec_mrs(*exec));
+      *out_indices = cudf_release_column_handle(
+        release_join_index_column(std::move(indices), *exec), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
   }
@@ -918,12 +932,16 @@ inline cudf_status_t filter_join_indices_impl(cudf_table_view_handle left,
       static_cast<std::size_t>(right_indices_view->size())};
 
     {
-      auto indices = cudf::filter_join_indices(
-        *left_view, *right_view, left_span, right_span, pred, kind, exec->stream, *exec->mr);
-      release_join_index_pair(std::move(indices),
-                              out_left_indices,
-                              out_right_indices,
-                              cudf_capture_exec_provenance(*exec));
+      auto indices = cudf::filter_join_indices(*left_view,
+                                               *right_view,
+                                               left_span,
+                                               right_span,
+                                               pred,
+                                               kind,
+                                               std::nullopt,
+                                               exec->stream,
+                                               exec_mrs(*exec));
+      release_join_index_pair(std::move(indices), out_left_indices, out_right_indices, *exec);
     }
     return CUDF_SUCCESS;
   }
@@ -959,7 +977,7 @@ inline cudf_status_t hash_join_size_impl(cudf_hash_join_handle join,
           *out = hash_join->left_join_size(*probe_view, exec->stream);
           break;
         case hash_join_probe_kind::full:
-          *out = hash_join->full_join_size(*probe_view, exec->stream, *exec->mr);
+          *out = hash_join->full_join_size(*probe_view, exec->stream, exec_mrs(*exec));
           break;
       }
     }
@@ -1025,8 +1043,8 @@ inline cudf_status_t filtered_join_size_impl(cudf_filtered_join_handle join,
     auto* probe_view = reinterpret_cast<cudf::table_view*>(probe);
     {
       auto indices = kind == filtered_join_probe_kind::semi
-                       ? owner->join->semi_join(*probe_view, exec->stream, *exec->mr)
-                       : owner->join->anti_join(*probe_view, exec->stream, *exec->mr);
+                       ? owner->join->semi_join(*probe_view, exec->stream, exec_mrs(*exec))
+                       : owner->join->anti_join(*probe_view, exec->stream, exec_mrs(*exec));
       *out         = indices->size();
     }
     return CUDF_SUCCESS;
@@ -1055,13 +1073,13 @@ inline cudf_status_t filtered_join_indices_with_output_size_impl(cudf_filtered_j
     auto* probe_view = reinterpret_cast<cudf::table_view*>(probe);
     {
       auto indices = kind == filtered_join_probe_kind::semi
-                       ? owner->join->semi_join(*probe_view, exec->stream, *exec->mr)
-                       : owner->join->anti_join(*probe_view, exec->stream, *exec->mr);
+                       ? owner->join->semi_join(*probe_view, exec->stream, exec_mrs(*exec))
+                       : owner->join->anti_join(*probe_view, exec->stream, exec_mrs(*exec));
       CUDF_EXPECTS(indices->size() == output_size,
                    "filtered join output_size does not match produced index count",
                    std::invalid_argument);
-      *out_indices = cudf_release_column_handle(release_join_index_column(std::move(indices)),
-                                                cudf_capture_exec_provenance(*exec));
+      *out_indices = cudf_release_column_handle(
+        release_join_index_column(std::move(indices), *exec), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
   }
@@ -1097,13 +1115,15 @@ inline cudf_status_t filtered_join_begin_probe_impl(cudf_filtered_join_handle jo
       std::make_shared<cuda::mr::any_resource<cuda::mr::device_accessible>>(
         rmm::mr::any_device_resource_from_raw(probe_owner->observed_mr.get()));
     {
-      // Route retained probe-state allocations through the statistics box
-      // explicitly (the per-device current resource is never swapped).
-      auto& observed_mr_ref = *probe_owner->observed_mr_ref_storage;
+      // Only retained probe state goes through the statistics box, so its
+      // byte counter excludes the probe's temporaries (the per-device current
+      // resource is never swapped).
+      auto const retained_mrs =
+        cudf::memory_resources{*probe_owner->observed_mr_ref_storage, *exec->temporary_mr};
       probe_owner->probe =
         kind == filtered_join_probe_kind::semi
-          ? owner->join->begin_left_semi_probe(*probe_view, exec->stream, observed_mr_ref)
-          : owner->join->begin_left_anti_probe(*probe_view, exec->stream, observed_mr_ref);
+          ? owner->join->begin_left_semi_probe(*probe_view, exec->stream, retained_mrs)
+          : owner->join->begin_left_anti_probe(*probe_view, exec->stream, retained_mrs);
       auto const bytes = probe_owner->observed_mr->resource().get_bytes_counter().value;
       probe_owner->device_allocated_size_bytes = bytes > 0 ? static_cast<std::size_t>(bytes) : 0;
     }
@@ -1129,9 +1149,9 @@ inline cudf_status_t filtered_join_probe_materialize_indices_impl(
 
     auto* owner = reinterpret_cast<filtered_join_probe_owner*>(handle);
     {
-      auto indices = owner->probe->materialize_indices(exec->stream, *exec->mr);
-      *out_indices = cudf_release_column_handle(release_join_index_column(std::move(indices)),
-                                                cudf_capture_exec_provenance(*exec));
+      auto indices = owner->probe->materialize_indices(exec->stream, exec_mrs(*exec));
+      *out_indices = cudf_release_column_handle(
+        release_join_index_column(std::move(indices), *exec), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
   }

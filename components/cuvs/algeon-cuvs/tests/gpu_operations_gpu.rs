@@ -640,6 +640,53 @@ fn ivf_flat_marks_unprobed_slots_and_rejects_foreign_bindings() {
     index.close().unwrap();
 }
 
+// IVF-Flat and IVF-PQ build their lists by assigning rows to the trained centers through the
+// cuTile fused 1-NN kernels for Float32 L2 and cosine data, while search picks the probed list with
+// a GEMM. A one-probe search for a dataset row finds that row only when both choose the same list.
+fn ivf_single_probe_search_finds_each_wide_row_in_its_blob_list() {
+    let (runtime, resources, _reservation) = resources();
+    let blobs = 4;
+    let rows_per_blob = 80;
+    let rows = blobs * rows_per_blob;
+    let features = 32;
+    let k = 4;
+    let points = separated_blob_rows(blobs, rows_per_blob, features);
+    let data = DeviceBuffer::from_slice(&resources, &points).unwrap();
+    let matrix = data.as_validated_matrix(&resources, rows, features).unwrap();
+    let assert_rows_found = |name: &str, metric: DistanceMetric, ids: Vec<i64>, self_first: bool| {
+        for (row, neighbors) in ids.chunks_exact(k).enumerate() {
+            let blob = row / rows_per_blob;
+            assert!(
+                neighbors.iter().all(|&id| id != i64::MAX && id as usize / rows_per_blob == blob),
+                "{name} {metric:?} row {row} of blob {blob}: neighbors {neighbors:?}"
+            );
+            if self_first {
+                assert_eq!(neighbors[0], row as i64, "{name} {metric:?} row {row}: neighbors {neighbors:?}");
+            } else {
+                assert!(neighbors.contains(&(row as i64)), "{name} {metric:?} row {row}: neighbors {neighbors:?}");
+            }
+        }
+    };
+    for metric in [DistanceMetric::L2Expanded, DistanceMetric::CosineExpanded] {
+        let flat = IvfFlatIndex::build(&resources, &matrix, IvfFlatIndexParams::new(metric, blobs as u32)).unwrap();
+        let mut ids = DeviceBuffer::<i64>::new(&resources, rows * k).unwrap();
+        let mut distances = DeviceBuffer::<f32>::new(&resources, rows * k).unwrap();
+        flat.search_into(&matrix, k, IvfFlatSearchParams { n_probes: 1 }, &mut ids, &mut distances).unwrap();
+        assert_rows_found("IVF-Flat", metric, i64_to_host(&runtime, ids), true);
+        flat.close().unwrap();
+
+        let mut params = IvfPqIndexParams::new(metric, blobs as u32);
+        params.pq_dim = features as u32;
+        params.kmeans_trainset_fraction = 1.0;
+        let pq = IvfPqIndex::build(&resources, &matrix, params).unwrap();
+        let mut ids = DeviceBuffer::<i64>::new(&resources, rows * k).unwrap();
+        let mut distances = DeviceBuffer::<f32>::new(&resources, rows * k).unwrap();
+        pq.search_into(&matrix, k, IvfPqSearchParams { n_probes: 1 }, &mut ids, &mut distances).unwrap();
+        assert_rows_found("IVF-PQ", metric, i64_to_host(&runtime, ids), false);
+        pq.close().unwrap();
+    }
+}
+
 #[test]
 fn ivf_pq_metrics_recall_against_brute_force_and_mark_missing_slots() {
     let (runtime, resources, _reservation) = resources();
@@ -688,6 +735,7 @@ fn ivf_pq_metrics_recall_against_brute_force_and_mark_missing_slots() {
         brute.close().unwrap();
         let mut params = IvfPqIndexParams::new(metric, 8);
         params.pq_dim = 8;
+        params.kmeans_trainset_fraction = 1.0;
         let index = IvfPqIndex::build(&resources, &matrix, params).unwrap();
         let mut ids = DeviceBuffer::<i64>::new(&resources, 8 * k).unwrap();
         let mut distances = DeviceBuffer::<f32>::new(&resources, 8 * k).unwrap();
@@ -743,6 +791,10 @@ fn ivf_pq_metrics_recall_against_brute_force_and_mark_missing_slots() {
     }
     let mut params = IvfPqIndexParams::new(DistanceMetric::CosineExpanded, 8);
     params.pq_dim = 8;
+    params.kmeans_trainset_fraction = 0.5;
+    // Half of 320 rows trains 160 vectors per subspace, fewer than the 256 entries of an 8-bit codebook.
+    assert_eq!(IvfPqIndex::build(&resources, &matrix, params).unwrap_err().kind(), ErrorKind::InvalidInput);
+    params.kmeans_trainset_fraction = 1.0;
     let index = IvfPqIndex::build(&resources, &matrix, params).unwrap();
     let mut ids = DeviceBuffer::<i64>::new(&resources, 640).unwrap();
     let mut distances = DeviceBuffer::<f32>::new(&resources, 640).unwrap();
@@ -1161,6 +1213,83 @@ fn float64_kmeans_matches_float32_partition_for_both_metrics() {
     }
 }
 
+/// Row-major rows of `blobs` separated blobs: rows `b * rows_per_blob..` lie in blob `b`, which is
+/// 3.0 on every feature `f` with `f % blobs == b`, plus hashed noise in [-0.5, 0.5] on every feature.
+fn separated_blob_rows(blobs: usize, rows_per_blob: usize, features: usize) -> Vec<f32> {
+    (0..blobs * rows_per_blob)
+        .flat_map(|row| {
+            (0..features).map(move |feature| {
+                let mut hash =
+                    (row as u32 + 1).wrapping_mul(0x9e37_79b9) ^ (feature as u32 + 1).wrapping_mul(0x85eb_ca6b);
+                hash ^= hash >> 16;
+                hash = hash.wrapping_mul(0x7feb_352d);
+                hash ^= hash >> 15;
+                let noise = (hash % 1001) as f32 / 1000.0 - 0.5;
+                if feature % blobs == row / rows_per_blob { 3.0 + noise } else { noise }
+            })
+        })
+        .collect()
+}
+
+// cuVS assigns Float32 L2 rows through its cuTile fused 1-NN kernels on devices with embedded cuTile
+// cubins, and computes the fit cost through them only from 16 features on. 18 features use the
+// relaxed cuTile layout and 32 the strict one.
+fn kmeans_wide_float32_labels_and_inertia_match_host_oracle() {
+    let (runtime, resources, _reservation) = resources();
+    let blobs = 4;
+    let rows_per_blob = 32;
+    let rows = blobs * rows_per_blob;
+    for features in [18, 32] {
+        let points = separated_blob_rows(blobs, rows_per_blob, features);
+        let mut means = vec![0.0_f32; blobs * features];
+        for (row, values) in points.chunks_exact(features).enumerate() {
+            let blob = row / rows_per_blob;
+            for (mean, value) in means[blob * features..(blob + 1) * features].iter_mut().zip(values) {
+                *mean += value / rows_per_blob as f32;
+            }
+        }
+        let mut expected_labels = Vec::with_capacity(rows);
+        let mut expected_inertia = 0.0_f64;
+        for values in points.chunks_exact(features) {
+            let (label, distance) = means
+                .chunks_exact(features)
+                .map(|mean| squared_l2_oracle(values, mean))
+                .enumerate()
+                .min_by(|left, right| left.1.total_cmp(&right.1))
+                .expect("at least one centroid");
+            expected_labels.push(label as i32);
+            expected_inertia += distance;
+        }
+
+        let data = DeviceBuffer::from_slice(&resources, &points).unwrap();
+        let matrix = data.as_validated_matrix(&resources, rows, features).unwrap();
+        let initial = DeviceBuffer::from_slice(&resources, &means).unwrap();
+        let mut params = KMeansParams::new(blobs);
+        params.init = KMeansInit::Array;
+        let model = KMeansModel::fit(&resources, &matrix, params, Some(initial)).unwrap();
+        let mut labels = DeviceBuffer::<i32>::new(&resources, rows).unwrap();
+        let prediction = model.predict_into(&matrix, &mut labels).unwrap();
+        assert_eq!(i32_to_host(&runtime, labels), expected_labels, "{features} features");
+        let fit_error = (model.fit_result().inertia - expected_inertia).abs() / expected_inertia;
+        let predict_error = (prediction.inertia - expected_inertia).abs() / expected_inertia;
+        eprintln!(
+            "KMeans Float32 {features} features: labels {rows}/{rows} match the host oracle, inertia relative \
+             error fit {fit_error:e}, predict {predict_error:e}"
+        );
+        // Fit refines the cost in FP32; prediction reports the TF32 assignment distances.
+        assert!(
+            fit_error < 1e-3,
+            "{features} features: fit inertia {} vs {expected_inertia}",
+            model.fit_result().inertia
+        );
+        assert!(
+            predict_error < 1e-2,
+            "{features} features: predict inertia {} vs {expected_inertia}",
+            prediction.inertia
+        );
+    }
+}
+
 fn integer_distance(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
     let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
     let squared = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>();
@@ -1368,16 +1497,20 @@ fn integer_ann_evidence<T>(
 
 fn integer_cagra_unaligned<T: CagraElement>(convert: impl Fn(i16) -> T + Copy) {
     let (runtime, resources, _reservation) = resources();
-    let rows = 128;
+    // IVF-PQ graph build trains 256-entry codebooks for up to 32 dimensions.
+    let rows = 256;
     let dimensions = 15;
     let points = (0..rows)
         .flat_map(|row| (0..dimensions).map(move |dim| convert((1 + (row * 7 + dim * 13) % 97) as i16)))
         .collect::<Vec<_>>();
-    let data = DeviceBuffer::from_slice(&resources, &points).unwrap();
-    let matrix = data.as_validated_matrix(&resources, rows, dimensions).unwrap();
     let mut build = CagraIndexParams::new(DistanceMetric::L2Expanded);
     build.graph_degree = 16;
     build.intermediate_graph_degree = 32;
+    let short = DeviceBuffer::from_slice(&resources, &points[..(rows - 1) * dimensions]).unwrap();
+    let short_matrix = short.as_validated_matrix(&resources, rows - 1, dimensions).unwrap();
+    assert_eq!(CagraIndex::build(&resources, &short_matrix, build).unwrap_err().kind(), ErrorKind::InvalidInput);
+    let data = DeviceBuffer::from_slice(&resources, &points).unwrap();
+    let matrix = data.as_validated_matrix(&resources, rows, dimensions).unwrap();
     let index = CagraIndex::build(&resources, &matrix, build).unwrap();
     let mut neighbors = DeviceBuffer::<i64>::new(&resources, 1).unwrap();
     let mut distances = DeviceBuffer::<f32>::new(&resources, 1).unwrap();
@@ -1467,6 +1600,10 @@ fn ann_search_cases() {
             "ivf_flat_marks_unprobed_slots_and_rejects_foreign_bindings",
             ivf_flat_marks_unprobed_slots_and_rejects_foreign_bindings,
         ),
+        (
+            "ivf_single_probe_search_finds_each_wide_row_in_its_blob_list",
+            ivf_single_probe_search_finds_each_wide_row_in_its_blob_list,
+        ),
         ("cagra_metrics_and_nn_descent_search_a_padded_dataset", cagra_metrics_and_nn_descent_search_a_padded_dataset),
         ("cagra_owns_a_padded_copy_for_unaligned_device_rows", cagra_owns_a_padded_copy_for_unaligned_device_rows),
     ];
@@ -1504,6 +1641,10 @@ fn distance_kmeans_pca_cases() {
         (
             "float64_kmeans_matches_float32_partition_for_both_metrics",
             float64_kmeans_matches_float32_partition_for_both_metrics,
+        ),
+        (
+            "kmeans_wide_float32_labels_and_inertia_match_host_oracle",
+            kmeans_wide_float32_labels_and_inertia_match_host_oracle,
         ),
     ];
     run_named_cases(cases);

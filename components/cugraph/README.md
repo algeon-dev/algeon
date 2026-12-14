@@ -10,6 +10,6 @@ as SQL table functions
 through [`algeon-datafusion`](https://docs.rs/algeon-datafusion); the
 [cuGraph reference](https://algeon.dev/cugraph) lists them.
 
-The crate builds against Algeon's fork of cuGraph, upstream `v26.08.00` plus
+The crate builds against Algeon's fork of cuGraph, upstream `v26.12.00` plus
 the changes listed under [Fork changes](https://algeon.dev/reference/forks#cugraph).
 `algeon-cugraph-sys` holds the raw bindings.

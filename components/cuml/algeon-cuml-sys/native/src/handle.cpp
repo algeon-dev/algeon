@@ -3,9 +3,9 @@
 #include "memory_resource_compat.hpp"
 
 #include <raft/core/handle.hpp>
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <memory>
@@ -29,7 +29,7 @@ struct cuml_handle {
     if (!cudf_rust_rmm_current_device_resource_is(mr)) {
       throw std::logic_error("cuML handle memory resource is not the current RMM resource");
     }
-    auto cuda_stream = rmm::cuda_stream_view{reinterpret_cast<cudaStream_t>(stream)};
+    auto cuda_stream = cuda::stream_ref{reinterpret_cast<cudaStream_t>(stream)};
     raft = std::make_unique<raft::handle_t>(cuda_stream,
       std::shared_ptr<rmm::cuda_stream_pool>{},
       raft::mr::device_resource{rmm::mr::any_device_resource_from_raw(mr)});

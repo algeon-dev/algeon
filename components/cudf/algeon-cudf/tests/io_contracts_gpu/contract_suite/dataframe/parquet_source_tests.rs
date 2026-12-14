@@ -637,7 +637,9 @@ fn parquet_reader_predicate_bare_boolean_column_root_does_not_crash() {
     assert_eq!(output.frame().series("id").unwrap().to_vec_strict::<i32>().unwrap(), vec![1, 3, 5]);
     assert_eq!(output.frame().series("flag").unwrap().to_vec_strict::<bool>().unwrap(), vec![true, true, true]);
     assert!(pruning.input_row_groups > 0);
-    assert_eq!(pruning.row_groups_after_stats_filter, None);
+    // Statistics cannot filter with this predicate, so cuDF reports every input row group as
+    // surviving the statistics stage.
+    assert_eq!(pruning.row_groups_after_stats_filter, Some(pruning.input_row_groups));
 }
 
 fn parquet_reader_predicate_bare_boolean_literal_root_does_not_crash() {
@@ -654,7 +656,9 @@ fn parquet_reader_predicate_bare_boolean_literal_root_does_not_crash() {
 
     assert_eq!(output.frame().series("id").unwrap().to_vec_strict::<i32>().unwrap(), vec![1, 2, 3]);
     assert!(pruning.input_row_groups > 0);
-    assert_eq!(pruning.row_groups_after_stats_filter, None);
+    // Statistics cannot filter with this predicate, so cuDF reports every input row group as
+    // surviving the statistics stage.
+    assert_eq!(pruning.row_groups_after_stats_filter, Some(pruning.input_row_groups));
 }
 
 fn parquet_reader_predicate_bare_boolean_false_literal_root_filters_all_rows() {
@@ -671,7 +675,9 @@ fn parquet_reader_predicate_bare_boolean_false_literal_root_filters_all_rows() {
 
     assert_eq!(output.frame().num_rows(), 0);
     assert!(pruning.input_row_groups > 0);
-    assert_eq!(pruning.row_groups_after_stats_filter, None);
+    // Statistics cannot filter with this predicate, so cuDF reports every input row group as
+    // surviving the statistics stage.
+    assert_eq!(pruning.row_groups_after_stats_filter, Some(pruning.input_row_groups));
 }
 
 fn parquet_read_evidence_reports_bloom_pruned_row_groups() {
@@ -700,9 +706,9 @@ fn parquet_read_evidence_reports_bloom_pruned_row_groups() {
 
     assert_eq!(output.frame().num_rows(), 2);
     assert_eq!(pruning.input_row_groups, 5);
-    // The fixture carries no usable row-group statistics, so 26.08 skips the stats stage
-    // (upstream #22664) and reports no survivor count for it.
-    assert_eq!(pruning.row_groups_after_stats_filter, None);
+    // The fixture carries no usable row-group statistics, so cuDF skips the stats stage
+    // (upstream #22664) and reports every input row group as surviving it.
+    assert_eq!(pruning.row_groups_after_stats_filter, Some(pruning.input_row_groups));
     assert!(pruning.row_groups_after_bloom_filter.is_some_and(|after| after < pruning.input_row_groups));
 }
 

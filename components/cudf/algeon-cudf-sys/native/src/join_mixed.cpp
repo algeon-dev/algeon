@@ -310,9 +310,9 @@ struct mixed_left_state_owner {
 
 void validate_mixed_left_context(mixed_left_state_owner const& owner, cudf_exec_context const& exec)
 {
-  CUDF_EXPECTS(owner.device == exec.device && owner.stream == exec.stream.value() &&
-                 owner.mr_raw == exec.mr_raw,
-               "mixed left state requires its original device, stream and memory resource");
+  CUDF_EXPECTS(
+    owner.device == exec.device && owner.stream == exec.stream.get() && owner.mr_raw == exec.mr_raw,
+    "mixed left state requires its original device, stream and memory resource");
 }
 }  // namespace
 
@@ -336,7 +336,7 @@ cudf_status_t cudf_mixed_left_join_state_create_ex(
     if (status != CUDF_SUCCESS) { return status; }
     auto owner = std::make_unique<mixed_left_state_owner>();
     owner->device = exec->device;
-    owner->stream = exec->stream.value();
+    owner->stream               = exec->stream.get();
     owner->mr_raw = exec->mr_raw;
     owner->upstream_mr_lifetime = exec->mr_lifetime;
     owner->stream_lifetime = exec->stream_lifetime;
@@ -345,9 +345,12 @@ cudf_status_t cudf_mixed_left_join_state_create_ex(
     owner->observed_mr_ref = std::make_shared<cuda::mr::any_resource<cuda::mr::device_accessible>>(
       rmm::mr::any_device_resource_from_raw(owner->observed_mr.get()));
     owner->predicate = cudf_ast_expression_owner_ref_from_handle(predicate);
-    owner->state = std::make_unique<cudf::mixed_left_join_state>(
+    owner->state     = std::make_unique<cudf::mixed_left_join_state>(
       *reinterpret_cast<cudf::table_view*>(left_equality),
-      *reinterpret_cast<cudf::table_view*>(left_conditional), nulls, exec->stream, *owner->observed_mr_ref);
+      *reinterpret_cast<cudf::table_view*>(left_conditional),
+      nulls,
+      exec->stream,
+      cudf::memory_resources{*owner->observed_mr_ref, *exec->temporary_mr});
     *out = reinterpret_cast<cudf_mixed_left_join_state_handle>(owner.release());
     return CUDF_SUCCESS;
   } CUDF_RUST_CATCH
@@ -368,7 +371,9 @@ cudf_status_t cudf_mixed_left_join_state_consume_ex(
     validate_mixed_left_context(owner, *exec);
     owner.state->consume(*reinterpret_cast<cudf::table_view*>(right_equality),
                          *reinterpret_cast<cudf::table_view*>(right_conditional),
-                         *owner.predicate->expression, exec->stream, *owner.observed_mr_ref);
+                         *owner.predicate->expression,
+                         exec->stream,
+                         cudf::memory_resources{*owner.observed_mr_ref, *exec->temporary_mr});
     return CUDF_SUCCESS;
   } CUDF_RUST_CATCH
 }
@@ -385,7 +390,9 @@ cudf_status_t cudf_mixed_left_join_state_seal_ex(
     if (status != CUDF_SUCCESS) { return status; }
     auto& owner = *reinterpret_cast<mixed_left_state_owner*>(state);
     validate_mixed_left_context(owner, *exec);
-    owner.state->seal(kind == CUDF_JOIN_KIND_LEFT_ANTI_JOIN, exec->stream, *owner.observed_mr_ref);
+    owner.state->seal(kind == CUDF_JOIN_KIND_LEFT_ANTI_JOIN,
+                      exec->stream,
+                      cudf::memory_resources{*owner.observed_mr_ref, *exec->temporary_mr});
     return CUDF_SUCCESS;
   } CUDF_RUST_CATCH
 }
@@ -424,8 +431,8 @@ cudf_status_t cudf_mixed_left_join_state_materialize_indices_ex(
     if (status != CUDF_SUCCESS) { return status; }
     auto& owner = *reinterpret_cast<mixed_left_state_owner*>(state);
     validate_mixed_left_context(owner, *exec);
-    auto indices = owner.state->materialize_indices(exec->stream, *exec->mr);
-    *out = cudf_release_column_handle(release_join_index_column(std::move(indices)),
+    auto indices = owner.state->materialize_indices(exec->stream, exec_mrs(*exec));
+    *out         = cudf_release_column_handle(release_join_index_column(std::move(indices), *exec),
                                       cudf_capture_exec_provenance(*exec));
     return CUDF_SUCCESS;
   } CUDF_RUST_CATCH

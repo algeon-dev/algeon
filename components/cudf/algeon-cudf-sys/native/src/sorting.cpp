@@ -19,8 +19,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/traits.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/resource_ref.hpp>
+#include <cuda/stream>
 
 #include <cmath>
 #include <memory>
@@ -116,15 +115,17 @@ cudf_status_t is_sorted_impl(cudf_table_view_handle input,
   CUDF_RUST_CATCH
 }
 
-std::unique_ptr<cudf::column>
-constant_bool_column(cudf::size_type rows, bool value,
-                     rmm::cuda_stream_view stream,
-                     rmm::device_async_resource_ref mr) {
-  auto const fill = cudf::numeric_scalar<bool>(value, true, stream);
+std::unique_ptr<cudf::column> constant_bool_column(cudf::size_type rows,
+                                                   bool value,
+                                                   cuda::stream_ref stream,
+                                                   cudf::memory_resources mr)
+{
+  auto const fill = cudf::numeric_scalar<bool>(value, true, stream, mr);
   return cudf::make_column_from_scalar(fill, rows, stream, mr);
 }
 
-bool scalar_is_nan(cudf::scalar const &value, rmm::cuda_stream_view stream) {
+bool scalar_is_nan(cudf::scalar const& value, cuda::stream_ref stream)
+{
   switch (value.type().id()) {
   case cudf::type_id::FLOAT32:
     return std::isnan(
@@ -141,11 +142,12 @@ bool scalar_is_nan(cudf::scalar const &value, rmm::cuda_stream_view stream) {
 // cuDF's sort semantics for floating point: every NaN equals every other NaN
 // and sorts after all other values, and -0.0 equals 0.0. Null rows are null or
 // false.
-std::unique_ptr<cudf::column>
-not_after_boundary(cudf::column_view const &input,
-                   cudf::scalar const &boundary, cudf::order order,
-                   rmm::cuda_stream_view stream,
-                   rmm::device_async_resource_ref mr) {
+std::unique_ptr<cudf::column> not_after_boundary(cudf::column_view const& input,
+                                                 cudf::scalar const& boundary,
+                                                 cudf::order order,
+                                                 cuda::stream_ref stream,
+                                                 cudf::memory_resources mr)
+{
   auto const bool_type = cudf::data_type{cudf::type_id::BOOL8};
   bool const descending = order == cudf::order::DESCENDING;
   auto const comparison = descending ? cudf::binary_operator::GREATER_EQUAL
@@ -175,10 +177,12 @@ not_after_boundary(cudf::column_view const &input,
 // one-key sort in `order`; requires 0 < k <= the non-null row count. Floating
 // point goes to `float_top_k_boundary`: libcudf's `top_k` keeps its
 // `cub::DeviceTopK` path to non-floating types and sorts every row otherwise.
-std::unique_ptr<cudf::scalar>
-integral_top_k_boundary(cudf::column_view const &input, cudf::size_type k,
-                        cudf::order order, rmm::cuda_stream_view stream,
-                        rmm::device_async_resource_ref mr) {
+std::unique_ptr<cudf::scalar> integral_top_k_boundary(cudf::column_view const& input,
+                                                      cudf::size_type k,
+                                                      cudf::order order,
+                                                      cuda::stream_ref stream,
+                                                      cudf::memory_resources mr)
+{
   auto valid_storage = std::unique_ptr<cudf::table>{};
   auto valid = input;
   if (input.null_count() > 0) {
@@ -202,7 +206,7 @@ top_k_with_ties_mask(cudf::column_view const &input, cudf::size_type k,
                      cudf::order order, cudf::null_order null_order,
                      cudf_exec_context const &exec) {
   auto const stream = exec.stream;
-  rmm::device_async_resource_ref const mr = *exec.mr;
+  auto const mr     = exec_mrs(exec);
   CUDF_EXPECTS(k >= 0, "k must be non-negative", std::invalid_argument);
   CUDF_EXPECTS(cudf::is_fixed_width(input.type()),
                "top_k_with_ties_mask requires a fixed-width column",
@@ -292,8 +296,7 @@ cudf_status_t cudf_sort_ex(cudf_table_view_handle input,
     }
 
     {
-      auto result =
-          cudf::sort(*view, orders, null_orders, exec->stream, *exec->mr);
+      auto result = cudf::sort(*view, orders, null_orders, exec->stream, exec_mrs(*exec));
       *out = cudf_release_table_handle(std::move(result),
                                        cudf_capture_exec_provenance(*exec));
     }
@@ -341,8 +344,7 @@ cudf_status_t cudf_stable_sort_ex(cudf_table_view_handle input,
     }
 
     {
-      auto result = cudf::stable_sort(*view, orders, null_orders, exec->stream,
-                                      *exec->mr);
+      auto result = cudf::stable_sort(*view, orders, null_orders, exec->stream, exec_mrs(*exec));
       *out = cudf_release_table_handle(std::move(result),
                                        cudf_capture_exec_provenance(*exec));
     }
@@ -395,8 +397,8 @@ cudf_status_t cudf_sort_by_key_ex(cudf_table_view_handle values,
     }
 
     {
-      auto result = cudf::sort_by_key(*vals, *ks, orders, null_orders,
-                                      exec->stream, *exec->mr);
+      auto result =
+        cudf::sort_by_key(*vals, *ks, orders, null_orders, exec->stream, exec_mrs(*exec));
       *out = cudf_release_table_handle(std::move(result),
                                        cudf_capture_exec_provenance(*exec));
     }
@@ -447,8 +449,8 @@ cudf_status_t cudf_stable_sort_by_key_ex(
     }
 
     {
-      auto result = cudf::stable_sort_by_key(*vals, *ks, orders, null_orders,
-                                             exec->stream, *exec->mr);
+      auto result =
+        cudf::stable_sort_by_key(*vals, *ks, orders, null_orders, exec->stream, exec_mrs(*exec));
       *out = cudf_release_table_handle(std::move(result),
                                        cudf_capture_exec_provenance(*exec));
     }
@@ -496,11 +498,10 @@ cudf_status_t cudf_sorted_order_ex(cudf_table_view_handle input,
     }
 
     {
-      auto result = stable != 0
-                        ? cudf::stable_sorted_order(*view, orders, null_orders,
-                                                    exec->stream, *exec->mr)
-                        : cudf::sorted_order(*view, orders, null_orders,
-                                             exec->stream, *exec->mr);
+      auto result =
+        stable != 0
+          ? cudf::stable_sorted_order(*view, orders, null_orders, exec->stream, exec_mrs(*exec))
+          : cudf::sorted_order(*view, orders, null_orders, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result),
                                         cudf_capture_exec_provenance(*exec));
     }

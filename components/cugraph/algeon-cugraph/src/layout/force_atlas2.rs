@@ -22,10 +22,7 @@ use crate::{
     handle::{EnteredContext, ResourceHandleLease},
     params::{ClosedUnitF64, IterationCount, NonNegativeF64, PositiveF64, defaults},
     random::RngState,
-    structure::{
-        VertexSelection,
-        typed_results::{ScoreValues, VertexIds},
-    },
+    structure::typed_results::{ScoreValues, VertexIds},
     types::{CugraphElement, DataType, to_bool_t},
 };
 
@@ -285,12 +282,6 @@ fn validate_force_atlas2_value_helper_dtype<T, W: CugraphElement>(
     Ok(())
 }
 
-fn graph_vertex_count<T: Transposition>(handle: &EnteredContext<'_>, graph: &mut Graph<T>) -> Result<usize> {
-    let degrees = graph.out_degrees(handle, VertexSelection::<i32>::All)?;
-    let vertex_ids = degrees.vertex_ids()?;
-    Ok(vertex_ids.len())
-}
-
 /// Compute a Force Atlas 2 layout for a graph.
 ///
 /// Prefer using [`Graph::force_atlas2`](crate::graph::Graph::force_atlas2),
@@ -304,7 +295,7 @@ pub(crate) fn force_atlas2<T: Transposition, V: CugraphElement, W: CugraphElemen
     initial_pos: Option<&InitialPositions<'_, V, W>>,
 ) -> Result<LayoutResult> {
     let graph_vertex_count =
-        if initial_pos.is_some() || vertex_attrs.is_some() { Some(graph_vertex_count(handle, graph)?) } else { None };
+        if initial_pos.is_some() || vertex_attrs.is_some() { Some(graph.vertex_count()?) } else { None };
 
     if let Some(pos) = initial_pos {
         let graph_vertex_count = graph_vertex_count.expect("graph vertex count should exist for initial positions");

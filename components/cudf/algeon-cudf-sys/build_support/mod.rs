@@ -83,6 +83,7 @@ pub(crate) fn emit_build_fingerprints(manifest_dir: &Path, native_dir: &Path, cl
     for path in [
         native_dir.join("CMakeLists.txt"),
         native_dir.join("cmake/cargo-link.txt.in"),
+        native_dir.join("cmake/check-rmm-resource-map.cmake"),
         native_dir.join("cmake/cudf-discovery.cmake"),
         native_dir.join("cmake/cudf-rust.map"),
         native_dir.join(".clang-tidy"),

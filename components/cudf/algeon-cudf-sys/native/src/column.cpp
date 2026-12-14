@@ -60,7 +60,7 @@ void maybe_inject_import_fault(bool injected, char const* message)
 }
 
 cudf_status_t resolve_column_view_null_count(cudf::column_view const& view,
-                                             rmm::cuda_stream_view stream,
+                                             cuda::stream_ref stream,
                                              int32_t* out)
 {
   auto const stored = view.null_count();
@@ -81,7 +81,8 @@ cudf_status_t resolve_column_view_null_count(cudf::column_view const& view,
 // INT32 offsets child before its element child, and no level owns a buffer.
 std::unique_ptr<cudf::column> make_empty_column_from_type_tree(cudf_column_type_node_t const* nodes,
                                                                int32_t num_nodes,
-                                                               int32_t& cursor)
+                                                               int32_t& cursor,
+                                                               cudf_exec_context const& exec)
 {
   CUDF_EXPECTS(cursor < num_nodes,
                "type tree ends before every declared child is described",
@@ -98,13 +99,13 @@ std::unique_ptr<cudf::column> make_empty_column_from_type_tree(cudf_column_type_
     CUDF_EXPECTS(
       node.num_children == 1, "type tree LIST node requires exactly one child", std::invalid_argument);
     children.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32}));
-    children.push_back(make_empty_column_from_type_tree(nodes, num_nodes, cursor));
+    children.push_back(make_empty_column_from_type_tree(nodes, num_nodes, cursor, exec));
   } else if (node.type_id == CUDF_TYPE_STRUCT) {
     CUDF_EXPECTS(
       node.num_children > 0, "type tree STRUCT node requires at least one child", std::invalid_argument);
     children.reserve(static_cast<size_t>(node.num_children));
     for (int32_t child = 0; child < node.num_children; ++child) {
-      children.push_back(make_empty_column_from_type_tree(nodes, num_nodes, cursor));
+      children.push_back(make_empty_column_from_type_tree(nodes, num_nodes, cursor, exec));
     }
   } else {
     CUDF_EXPECTS(node.num_children == 0, "type tree leaf node must have no children", std::invalid_argument);
@@ -113,7 +114,7 @@ std::unique_ptr<cudf::column> make_empty_column_from_type_tree(cudf_column_type_
   return std::make_unique<cudf::column>(cudf::data_type{to_cudf_type_id(node.type_id)},
                                         0,
                                         rmm::device_buffer{},
-                                        rmm::device_buffer{},
+                                        cudf_empty_null_mask(exec.stream, *exec.mr),
                                         0,
                                         std::move(children));
 }
@@ -152,14 +153,17 @@ static cudf_status_t create_column_from_device_data_impl(cudf_type_id_t type_id,
 
     rmm::device_buffer dev_data(data_bytes, exec->stream, *exec->mr);
     CUDF_CUDA_TRY(cudaMemcpyAsync(
-      dev_data.data(), device_data, data_bytes, cudaMemcpyDeviceToDevice, exec->stream.value()));
+      dev_data.data(), device_data, data_bytes, cudaMemcpyDeviceToDevice, exec->stream.get()));
     if (synchronize_before_return) {
-      exec->stream.synchronize();
+      exec->stream.sync();
       cudf_record_synchronized_stream(exec->stream);
     }
 
-    auto col = std::make_unique<cudf::column>(
-      dtype, static_cast<cudf::size_type>(size), std::move(dev_data), rmm::device_buffer{}, 0);
+    auto col = std::make_unique<cudf::column>(dtype,
+                                              static_cast<cudf::size_type>(size),
+                                              std::move(dev_data),
+                                              cudf_empty_null_mask(exec->stream, *exec->mr),
+                                              0);
 
     *out = cudf_release_column_handle(std::move(col), cudf_capture_exec_provenance(*exec));
     return CUDF_SUCCESS;
@@ -209,7 +213,7 @@ cudf_status_t cudf_column_create_empty_from_type_tree_ex(cudf_column_type_node_t
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
 
     int32_t cursor = 0;
-    auto col       = make_empty_column_from_type_tree(nodes, num_nodes, cursor);
+    auto col       = make_empty_column_from_type_tree(nodes, num_nodes, cursor, *exec);
     CUDF_EXPECTS(cursor == num_nodes,
                  "type tree has nodes after the root subtree",
                  std::invalid_argument);
@@ -250,7 +254,7 @@ cudf_status_t cudf_column_create_numeric_ex(cudf_type_id_t type_id,
     size_t data_bytes = static_cast<size_t>(size) * elem_size;
 
     std::optional<rmm::device_buffer> dev_data;
-    std::optional<rmm::device_buffer> dev_null_mask;
+    std::optional<cuda::device_buffer<cudf::bitmask_type>> dev_null_mask;
     cudf_host_source_copy_sync_guard host_copy_guard{exec->stream};
     if (data_bytes > 0) { host_copy_guard.mark_copy_may_be_pending(); }
     dev_data.emplace(data, data_bytes, exec->stream, *exec->mr);
@@ -261,12 +265,13 @@ cudf_status_t cudf_column_create_numeric_ex(cudf_type_id_t type_id,
       // Rust passes packed bits zero-padded to the cudf mask allocation size.
       // The device buffer takes the full allocation size.
       if (mask_bytes > 0) { host_copy_guard.mark_copy_may_be_pending(); }
-      dev_null_mask.emplace(null_mask, mask_bytes, exec->stream, *exec->mr);
+      dev_null_mask.emplace(
+        cudf_copy_host_null_mask(null_mask, static_cast<cudf::size_type>(size), *exec));
     }
 
     host_copy_guard.synchronize_and_release();
 
-    rmm::device_buffer null_mask_buffer{};
+    auto null_mask_buffer = cudf_empty_null_mask(exec->stream, *exec->mr);
     if (dev_null_mask.has_value()) { null_mask_buffer = std::move(*dev_null_mask); }
     auto col = std::make_unique<cudf::column>(dtype,
                                               static_cast<cudf::size_type>(size),
@@ -323,7 +328,7 @@ cudf_status_t cudf_column_create_fixed_width_from_host_ex(cudf_type_id_t type_id
     auto const data_bytes = static_cast<size_t>(size) * elem_size;
     std::vector<uint8_t> padded_mask;
     std::optional<rmm::device_buffer> dev_data;
-    std::optional<rmm::device_buffer> dev_null_mask;
+    std::optional<cuda::device_buffer<cudf::bitmask_type>> dev_null_mask;
     cudf_host_source_copy_sync_guard host_copy_guard{exec->stream};
     if (data_bytes > 0) { host_copy_guard.mark_copy_may_be_pending(); }
     dev_data.emplace(data, data_bytes, exec->stream, *exec->mr);
@@ -338,7 +343,8 @@ cudf_status_t cudf_column_create_fixed_width_from_host_ex(cudf_type_id_t type_id
       padded_mask.assign(alloc_mask_bytes, 0);
       std::memcpy(padded_mask.data(), null_mask, compact_mask_bytes);
       if (alloc_mask_bytes > 0) { host_copy_guard.mark_copy_may_be_pending(); }
-      dev_null_mask.emplace(padded_mask.data(), alloc_mask_bytes, exec->stream, *exec->mr);
+      dev_null_mask.emplace(
+        cudf_copy_host_null_mask(padded_mask.data(), static_cast<cudf::size_type>(size), *exec));
       maybe_inject_import_fault(
         cudf::rust::test_support::take_fixed_width_host_import_after_null_mask_copy(),
         "test fixed-width host import failure after null mask copy");
@@ -346,7 +352,7 @@ cudf_status_t cudf_column_create_fixed_width_from_host_ex(cudf_type_id_t type_id
 
     host_copy_guard.synchronize_and_release();
 
-    rmm::device_buffer null_mask_buffer{};
+    auto null_mask_buffer = cudf_empty_null_mask(exec->stream, *exec->mr);
     if (dev_null_mask.has_value()) { null_mask_buffer = std::move(*dev_null_mask); }
     auto col = std::make_unique<cudf::column>(dtype,
                                               static_cast<cudf::size_type>(size),
@@ -383,8 +389,11 @@ cudf_status_t cudf_column_create_sequence_ex(cudf_scalar_handle init,
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
 
     {
-      auto col = cudf::sequence(
-        static_cast<cudf::size_type>(size), init_scalar, step_scalar, exec->stream, *exec->mr);
+      auto col = cudf::sequence(static_cast<cudf::size_type>(size),
+                                init_scalar,
+                                step_scalar,
+                                exec->stream,
+                                exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(col), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -406,7 +415,7 @@ cudf_status_t cudf_column_copy_ex(cudf_column_handle src,
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
 
     {
-      auto copy = cudf_column_state_from_handle(src).deep_copy(exec->stream, *exec->mr);
+      auto copy = cudf_column_state_from_handle(src).deep_copy(exec->stream, exec_mrs(*exec));
       *out      = cudf_release_column_handle(std::move(copy), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -429,7 +438,7 @@ cudf_status_t cudf_column_copy_from_view_ex(cudf_column_view_handle src,
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
 
     {
-      auto copy = std::make_unique<cudf::column>(view, exec->stream, *exec->mr);
+      auto copy = std::make_unique<cudf::column>(view, exec->stream, exec_mrs(*exec));
       *out      = cudf_release_column_handle(std::move(copy), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -878,9 +887,9 @@ cudf_status_t cudf_column_view_to_host_ex(cudf_column_view_handle handle,
     // compute the sliced start from head() with the real element size.
     auto const* src = view->head<uint8_t>() + static_cast<size_t>(view->offset()) * elem_size;
     CUDF_CUDA_TRY(
-      cudaMemcpyAsync(host_buf, src, needed, cudaMemcpyDeviceToHost, exec->stream.value()));
+      cudaMemcpyAsync(host_buf, src, needed, cudaMemcpyDeviceToHost, exec->stream.get()));
     // The caller's host buffer is populated on return.
-    exec->stream.synchronize();
+    exec->stream.sync();
     cudf_record_synchronized_stream(exec->stream);
     return CUDF_SUCCESS;
   }
@@ -917,17 +926,17 @@ cudf_status_t cudf_column_view_null_mask_to_host_ex(cudf_column_view_handle hand
     // to cuDF's 64-byte bitmask alignment) are deterministically zero.
     std::memset(host_buf, 0, mask_bytes);
     size_t compact_mask_bytes = (static_cast<size_t>(view->size()) + 7) / 8;
-    std::optional<rmm::device_buffer> normalized_mask;
+    std::optional<cuda::device_buffer<cudf::bitmask_type>> normalized_mask;
     {
-      normalized_mask.emplace(cudf::copy_bitmask(*view, exec->stream, *exec->mr));
+      normalized_mask.emplace(cudf::copy_bitmask(*view, exec->stream, exec_mrs(*exec)));
     }
     CUDF_CUDA_TRY(cudaMemcpyAsync(host_buf,
                                   normalized_mask->data(),
                                   compact_mask_bytes,
                                   cudaMemcpyDeviceToHost,
-                                  exec->stream.value()));
+                                  exec->stream.get()));
     // The caller's host buffer is populated on return.
-    exec->stream.synchronize();
+    exec->stream.sync();
     if ((view->size() % 8) != 0) {
       auto const last_byte_mask = static_cast<uint8_t>((1u << (view->size() % 8)) - 1u);
       host_buf[compact_mask_bytes - 1] &= last_byte_mask;
@@ -1026,7 +1035,7 @@ cudf_status_t cudf_column_create_strings_ex(char const** strings,
     std::vector<uint8_t> padded_mask;
     std::optional<rmm::device_buffer> dev_offsets;
     std::optional<rmm::device_buffer> dev_chars;
-    std::optional<rmm::device_buffer> dev_null_mask;
+    std::optional<cuda::device_buffer<cudf::bitmask_type>> dev_null_mask;
     cudf_host_source_copy_sync_guard host_copy_guard{exec->stream};
 
     auto const offsets_count = num_strings_size + 1;
@@ -1050,7 +1059,8 @@ cudf_status_t cudf_column_create_strings_ex(char const** strings,
       padded_mask.assign(alloc_mask_bytes, 0);
       std::memcpy(padded_mask.data(), null_mask, compact_mask_bytes);
       if (alloc_mask_bytes > 0) { host_copy_guard.mark_copy_may_be_pending(); }
-      dev_null_mask.emplace(padded_mask.data(), alloc_mask_bytes, exec->stream, *exec->mr);
+      dev_null_mask.emplace(cudf_copy_host_null_mask(
+        padded_mask.data(), static_cast<cudf::size_type>(num_strings), *exec));
       maybe_inject_import_fault(
         cudf::rust::test_support::take_strings_host_import_after_null_mask_copy(),
         "test strings host import failure after null mask copy");
@@ -1064,10 +1074,10 @@ cudf_status_t cudf_column_create_strings_ex(char const** strings,
     auto offsets_col = std::make_unique<cudf::column>(cudf::data_type(cudf::type_id::INT32),
                                                       static_cast<cudf::size_type>(offsets_count),
                                                       std::move(*dev_offsets),
-                                                      rmm::device_buffer{},
+                                                      cudf_empty_null_mask(exec->stream, *exec->mr),
                                                       0);
 
-    rmm::device_buffer null_mask_buffer{};
+    auto null_mask_buffer = cudf_empty_null_mask(exec->stream, *exec->mr);
     if (dev_null_mask.has_value()) { null_mask_buffer = std::move(*dev_null_mask); }
     std::unique_ptr<cudf::column> col;
     {
@@ -1149,8 +1159,8 @@ cudf_status_t cudf_column_view_strings_to_host_ex(cudf_column_view_handle handle
                                     offsets_data,
                                     offsets_count_size * sizeof(int32_t),
                                     cudaMemcpyDeviceToHost,
-                                    exec->stream.value()));
-      exec->stream.synchronize();
+                                    exec->stream.get()));
+      exec->stream.sync();
       cudf_record_synchronized_stream(exec->stream);
       for (size_t i = 0; i < offsets_count_size; ++i) {
         host_offsets[i] = raw_offsets[i];
@@ -1161,8 +1171,8 @@ cudf_status_t cudf_column_view_strings_to_host_ex(cudf_column_view_handle handle
                                     offsets_data,
                                     offsets_count_size * sizeof(int64_t),
                                     cudaMemcpyDeviceToHost,
-                                    exec->stream.value()));
-      exec->stream.synchronize();
+                                    exec->stream.get()));
+      exec->stream.sync();
       cudf_record_synchronized_stream(exec->stream);
     } else {
       set_error("string offsets child must be INT32 or INT64");
@@ -1200,9 +1210,9 @@ cudf_status_t cudf_column_view_strings_to_host_ex(cudf_column_view_handle handle
                                       chars_ptr + char_begin,
                                       total_chars,
                                       cudaMemcpyDeviceToHost,
-                                      exec->stream.value()));
+                                      exec->stream.get()));
         // The caller's chars buffer is populated on return.
-        exec->stream.synchronize();
+        exec->stream.sync();
         cudf_record_synchronized_stream(exec->stream);
       }
     }
@@ -1242,12 +1252,8 @@ cudf_status_t cudf_column_from_scalar_ex(cudf_scalar_handle scalar,
     cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
     {
-      // libcudf's LIST scalar broadcast path still allocates nested
-      // temporaries from RMM's current resource despite receiving an explicit
-      // memory_resource_ref. Keep current aligned with the explicit MR for
-      // this allocation boundary.
       auto col = cudf::make_column_from_scalar(
-        sc, static_cast<cudf::size_type>(size), exec->stream, *exec->mr);
+        sc, static_cast<cudf::size_type>(size), exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(col), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;

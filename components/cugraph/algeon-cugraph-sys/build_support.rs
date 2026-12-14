@@ -1350,12 +1350,13 @@ file(GENERATE OUTPUT "${{CMAKE_BINARY_DIR}}/includes.txt" CONTENT "$<JOIN:$<TARG
 "#,
         build_dir = cmake_build_dir.display(),
     );
-    // Probe representative cugraph_c/RAFT/RMM headers. per_device_resource.hpp
-    // exists in both RMM 26.04 and 26.06, unlike the removed polymorphic
-    // device_memory_resource.hpp.
+    // Probe representative cugraph_c/RAFT/RMM/CCCL headers. RMM 26.12 removed
+    // rmm/cuda_stream_view.hpp, and RAFT now takes the CCCL cuda::stream_ref
+    // from <cuda/stream>; per_device_resource.hpp is still installed, unlike
+    // the removed polymorphic device_memory_resource.hpp.
     let probe_cpp = r#"#include <cugraph_c/resource_handle.h>
 #include <raft/core/handle.hpp>
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 #include <rmm/mr/per_device_resource.hpp>
 #include <cuda_runtime_api.h>
 int main() { return 0; }

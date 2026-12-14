@@ -24,7 +24,7 @@ use cugraph_sys::{
     cugraph_sampling_set_renumber_results, cugraph_sampling_set_retain_seeds, cugraph_sampling_set_return_hops,
     cugraph_sampling_set_temporal_sampling_comparison, cugraph_sampling_set_with_replacement,
     cugraph_select_random_vertices, cugraph_temporal_sampling_comparison_t,
-    cugraph_temporal_sampling_comparison_t_LAST, cugraph_temporal_sampling_comparison_t_MONOTONICALLY_DECREASING,
+    cugraph_temporal_sampling_comparison_t_MONOTONICALLY_DECREASING,
     cugraph_temporal_sampling_comparison_t_MONOTONICALLY_INCREASING,
     cugraph_temporal_sampling_comparison_t_STRICTLY_DECREASING,
     cugraph_temporal_sampling_comparison_t_STRICTLY_INCREASING, cugraph_type_erased_device_array_t,
@@ -132,7 +132,6 @@ pub enum TemporalSamplingComparison {
     MonotonicallyIncreasing,
     StrictlyDecreasing,
     MonotonicallyDecreasing,
-    Last,
 }
 
 impl TemporalSamplingComparison {
@@ -142,7 +141,17 @@ impl TemporalSamplingComparison {
             Self::MonotonicallyIncreasing => cugraph_temporal_sampling_comparison_t_MONOTONICALLY_INCREASING,
             Self::StrictlyDecreasing => cugraph_temporal_sampling_comparison_t_STRICTLY_DECREASING,
             Self::MonotonicallyDecreasing => cugraph_temporal_sampling_comparison_t_MONOTONICALLY_DECREASING,
-            Self::Last => cugraph_temporal_sampling_comparison_t_LAST,
+        }
+    }
+
+    /// Splits per-seed times into cuGraph's `(start_times, end_times)` window
+    /// arguments. cuGraph starts the hop-0 frontier of an increasing walk at
+    /// the window start and of a decreasing walk at the window end, so the
+    /// seed time fills that side and the other side stays unbounded.
+    fn seed_time_window<T>(self, times: *mut T) -> (*mut T, *mut T) {
+        match self {
+            Self::StrictlyIncreasing | Self::MonotonicallyIncreasing => (times, ptr::null_mut()),
+            Self::StrictlyDecreasing | Self::MonotonicallyDecreasing => (ptr::null_mut(), times),
         }
     }
 }
@@ -159,7 +168,10 @@ pub struct SamplingOptions {
     pub compression: SamplingCompression,
     pub prior_sources_behavior: PriorSourcesBehavior,
     pub dedupe_sources: bool,
+    /// Edge-time direction for the temporal entry points; the non-temporal
+    /// entry points ignore it.
     pub temporal_sampling_comparison: TemporalSamplingComparison,
+    /// Temporal entry points require `true`; cuGraph rejects them otherwise.
     pub disjoint_sampling: bool,
 }
 
@@ -191,6 +203,7 @@ struct NativeSamplingOptions {
 }
 
 impl NativeSamplingOptions {
+    /// Options with temporal sampling left disabled.
     fn new(options: &SamplingOptions) -> Result<Self> {
         let mut raw: *mut cugraph_sampling_options_t = ptr::null_mut();
         let mut error: *mut cugraph_error_t = ptr::null_mut();
@@ -213,11 +226,24 @@ impl NativeSamplingOptions {
             cugraph_sampling_set_compression_type(raw, options.compression.to_c());
             cugraph_sampling_set_prior_sources_behavior(raw, options.prior_sources_behavior.to_c());
             cugraph_sampling_set_dedupe_sources(raw, to_bool_t(options.dedupe_sources));
-            cugraph_sampling_set_temporal_sampling_comparison(raw, options.temporal_sampling_comparison.to_c());
             cugraph_sampling_set_disjoint_sampling(raw, to_bool_t(options.disjoint_sampling));
         }
 
         Ok(Self { raw, _nosend_nosync: std::marker::PhantomData })
+    }
+
+    /// Options for the temporal entry points.
+    ///
+    /// Setting the comparison also switches cuGraph into temporal mode, which
+    /// requires edge start times on the graph, so only temporal calls set it.
+    fn new_temporal(options: &SamplingOptions) -> Result<Self> {
+        let native = Self::new(options)?;
+        // SAFETY: `native.raw` is a live sampling-options object owned by
+        // `native`, and the setter only mutates that object.
+        unsafe {
+            cugraph_sampling_set_temporal_sampling_comparison(native.raw, options.temporal_sampling_comparison.to_c());
+        }
+        Ok(native)
     }
 
     fn as_ptr(&self) -> *const cugraph_sampling_options_t {
@@ -790,10 +816,13 @@ where
             .with_message("temporal_property_name must not contain a NUL byte")
     })?;
     let fan_out = fan_out_view(params)?;
-    let options = NativeSamplingOptions::new(&params.options)?;
+    let options = NativeSamplingOptions::new_temporal(&params.options)?;
     let mut result: *mut cugraph_sample_result_t = ptr::null_mut();
     let mut error: *mut cugraph_error_t = ptr::null_mut();
-    let times = starting_vertex_times.map(|v| v.as_ptr()).unwrap_or(ptr::null_mut());
+    let (start_times, end_times) = params
+        .options
+        .temporal_sampling_comparison
+        .seed_time_window(starting_vertex_times.map(|v| v.as_ptr()).unwrap_or(ptr::null_mut()));
     let label_offsets = starting_vertex_label_offsets.map(|v| v.as_ptr()).unwrap_or(ptr::null_mut());
     let graph_ptr = graph.as_ptr(handle, "homogeneous_uniform_temporal_neighbor_sample")?;
 
@@ -807,7 +836,8 @@ where
             graph_ptr,
             temporal_property_name.as_ptr(),
             start_vertices.as_ptr(),
-            times,
+            start_times,
+            end_times,
             label_offsets,
             fan_out.as_ptr(),
             options.as_ptr(),
@@ -855,10 +885,13 @@ where
             .with_message("temporal_property_name must not contain a NUL byte")
     })?;
     let fan_out = fan_out_view(params)?;
-    let options = NativeSamplingOptions::new(&params.options)?;
+    let options = NativeSamplingOptions::new_temporal(&params.options)?;
     let mut result: *mut cugraph_sample_result_t = ptr::null_mut();
     let mut error: *mut cugraph_error_t = ptr::null_mut();
-    let times = starting_vertex_times.map(|v| v.as_ptr()).unwrap_or(ptr::null_mut());
+    let (start_times, end_times) = params
+        .options
+        .temporal_sampling_comparison
+        .seed_time_window(starting_vertex_times.map(|v| v.as_ptr()).unwrap_or(ptr::null_mut()));
     let label_offsets = starting_vertex_label_offsets.map(|v| v.as_ptr()).unwrap_or(ptr::null_mut());
     let graph_ptr = graph.as_ptr(handle, "homogeneous_biased_temporal_neighbor_sample")?;
 
@@ -874,7 +907,8 @@ where
             temporal_property_name.as_ptr(),
             ptr::null(),
             start_vertices.as_ptr(),
-            times,
+            start_times,
+            end_times,
             label_offsets,
             fan_out.as_ptr(),
             options.as_ptr(),

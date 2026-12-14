@@ -16,7 +16,7 @@ cuda_architectures="$(algeon_cuda_architectures)"
 "${repo_root}/scripts/ci/check_native_sources.sh" cuml
 if [[ ! -x "${upstream_build}" ]]; then
     echo "error: upstream cuML build script '${upstream_build}' not found." >&2
-    echo "Initialize components/cuml/cuml at the root-registered v26.08.00 pin." >&2
+    echo "Initialize components/cuml/cuml at the root-registered v26.12.00 pin." >&2
     exit 1
 fi
 
@@ -74,11 +74,16 @@ extra_cmake_args=(
     "-Drapids_logger_ROOT=${cudf_install_dir}"
     "-Dcuvs_ROOT=${cuvs_install_dir}"
     "-DCMAKE_FIND_PACKAGE_PREFER_CONFIG=ON"
+    # cuML, nvForest and RAFT look up Python only to add the cmake.prefix entry
+    # points of installed RAPIDS wheels to CMAKE_PREFIX_PATH (nvForest
+    # prepends them), which would let a wheel's RAFT, Treelite or CCCL replace
+    # the pinned copies.
+    "-DCMAKE_DISABLE_FIND_PACKAGE_Python=ON"
     "-DCUML_USE_CUVS_STATIC=OFF"
     "-DCUML_USE_TREELITE_STATIC=OFF"
     "-DDISABLE_OPENMP=ON"
     "-DCMAKE_PROJECT_treelite_INCLUDE=${repo_root}/scripts/build/cmake/treelite_disable_openmp.cmake"
-    "-DCMAKE_PROJECT_NVForest_INCLUDE=${repo_root}/scripts/build/cmake/nvforest_backport_196.cmake"
+    "-DCMAKE_PROJECT_NVForest_INCLUDE=${repo_root}/scripts/build/cmake/nvforest_device_buffer_rmm.cmake"
     "-DCPM_DOWNLOAD_Treelite=ON"
     "-DCPM_DOWNLOAD_nvforest=ON"
     "-U" "Treelite_DIR"
@@ -252,17 +257,6 @@ check_needed_allowlist() {
     fi
 }
 check_needed_allowlist "${install_dir}/lib/libtreelite.so" ''
-# The shim instantiates nvForest's importer from these headers; a copy in these
-# initializers allocates on the legacy default stream, which the query domain
-# refuses (nvForest #196 backport, scripts/build/patches/).
-for expected in \
-    "include/nvforest/decision_forest.hpp:nodes_{std::move(nodes)}" \
-    "include/nvforest/forest_model.hpp:decision_forest_{std::move(forest)}"; do
-    if ! grep -Fq "${expected#*:}" "${install_dir}/${expected%%:*}"; then
-        echo "error: ${expected%%:*} copies forest buffers instead of moving them (nvForest #196 backport missing)." >&2
-        exit 1
-    fi
-done
 check_needed_allowlist "${install_dir}/lib/libnvforest.so" 'librmm[.]so'
 
 crate_version="$(python3 - "${repo_root}/Cargo.toml" <<'PY'
@@ -381,7 +375,9 @@ if [[ -n "${shim_cuda_runtime}" ]]; then
 fi
 # RMM's per-device resource map is a STB_GNU_UNIQUE header singleton. A private
 # copy in a DSO that allocates through the default resource bypasses the query
-# domain's memory manager.
+# domain's memory manager. Stock nvForest 26.12 no longer references the map,
+# so its unique export in libnvforest.so also shows that
+# nvforest-device-buffer-rmm.patch was compiled in.
 for library in "${shim_library}" "${install_dir}/lib/libnvforest.so"; do
     dynamic_symbols="$(readelf --dyn-syms -W "${library}")"
     if ! grep -Eq 'OBJECT[[:space:]]+UNIQUE[[:space:]]+DEFAULT.*_ZGVZN3rmm[^ ]*get_ref_mapEvE' <<<"${dynamic_symbols}"; then

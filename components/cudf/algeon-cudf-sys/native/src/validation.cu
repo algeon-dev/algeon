@@ -113,7 +113,7 @@ int32_t count_invalid_values(cudf::size_type element_count,
                                                    cuda::std::plus<int32_t>{},
                                                    transform,
                                                    int32_t{0},
-                                                   exec.stream.value()));
+                                                   exec.stream.get()));
   rmm::device_buffer temporary(temporary_bytes, exec.stream, *exec.mr);
   CUDF_CUDA_TRY(cub::DeviceReduce::TransformReduce(temporary.data(),
                                                    temporary_bytes,
@@ -123,7 +123,7 @@ int32_t count_invalid_values(cudf::size_type element_count,
                                                    cuda::std::plus<int32_t>{},
                                                    transform,
                                                    int32_t{0},
-                                                   exec.stream.value()));
+                                                   exec.stream.get()));
 
   return result.value(exec.stream);
 }
@@ -158,7 +158,7 @@ cudf_status_t cudf_float32_non_finite_count_ex(cudf_column_view_handle input,
       return CUDF_ERROR_TYPE;
     }
 
-    auto device_view = cudf::column_device_view::create_with_mr(*view, exec->stream, *exec->mr);
+    auto device_view = cudf::column_device_view::create(*view, exec->stream, exec_mrs(*exec));
     // The factory's owning pointer is host-resident; copy the device view into
     // the kernel transform. Device code does not receive that pointer.
     auto const transform = column_non_finite_count_transform<float>{*device_view};
@@ -187,7 +187,7 @@ cudf_status_t cudf_float64_non_finite_count_ex(cudf_column_view_handle input,
       set_error("finite validation requires FLOAT64 input");
       return CUDF_ERROR_TYPE;
     }
-    auto device_view = cudf::column_device_view::create_with_mr(*view, exec->stream, *exec->mr);
+    auto device_view = cudf::column_device_view::create(*view, exec->stream, exec_mrs(*exec));
     auto const transform = column_non_finite_count_transform<double>{*device_view};
     *out_non_finite_count = count_invalid_values(view->size(), transform, *exec);
     cudf_record_synchronized_stream(exec->stream);
@@ -299,7 +299,7 @@ cudf_status_t cudf_float32_buffer_add_scalar_ex(float* values,
     if (element_count != 0) {
       constexpr std::size_t threads = 256;
       auto const blocks = static_cast<std::uint32_t>((element_count + threads - 1) / threads);
-      float32_buffer_add_scalar<<<blocks, threads, 0, exec->stream.value()>>>(values, element_count, scalar);
+      float32_buffer_add_scalar<<<blocks, threads, 0, exec->stream.get()>>>(values, element_count, scalar);
       CUDF_CUDA_TRY(cudaGetLastError());
     }
     return CUDF_SUCCESS;
@@ -324,7 +324,7 @@ cudf_status_t cudf_int64_buffer_fill_where_float32_infinite_ex(int64_t* values,
     if (element_count != 0) {
       constexpr std::size_t threads = 256;
       auto const blocks = static_cast<std::uint32_t>((element_count + threads - 1) / threads);
-      int64_buffer_fill_where_float32_infinite<<<blocks, threads, 0, exec->stream.value()>>>(values, paired_values, element_count, fill_value);
+      int64_buffer_fill_where_float32_infinite<<<blocks, threads, 0, exec->stream.get()>>>(values, paired_values, element_count, fill_value);
       CUDF_CUDA_TRY(cudaGetLastError());
     }
     return CUDF_SUCCESS;
@@ -353,7 +353,7 @@ cudf_status_t cudf_int64_float32_buffer_replace_value_and_set_paired_infinite_ex
     if (element_count != 0) {
       constexpr std::size_t threads = 256;
       auto const blocks = static_cast<std::uint32_t>((element_count + threads - 1) / threads);
-      int64_float32_buffer_replace_value_and_set_paired_infinite<<<blocks, threads, 0, exec->stream.value()>>>(
+      int64_float32_buffer_replace_value_and_set_paired_infinite<<<blocks, threads, 0, exec->stream.get()>>>(
         values, paired_values, element_count, from, to);
       CUDF_CUDA_TRY(cudaGetLastError());
     }

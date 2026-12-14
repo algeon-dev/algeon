@@ -1,0 +1,43 @@
+Allocate nvForest GPU forest buffers through the per-device RMM resource
+
+nvForest 26.12 (rapidsai/nvforest#219) allocates owning device buffers from
+cuda::device_default_memory_pool, outside the RMM resource that Algeon
+installs for the query domain. Forest import then bypasses the stream
+reservation, and an allocation failure surfaces as cuda::cuda_error instead
+of a typed RMM out-of-memory error. Allocate from the RMM resource of the
+import device with RMM's default 256-byte alignment, as nvForest 26.08 did
+through rmm::device_buffer. The buffer keeps a copy of that resource handle
+and deallocates through it on the allocation stream.
+
+diff --git a/cpp/src/detail/device_buffer.cu b/cpp/src/detail/device_buffer.cu
+index 87fb5dd..1cfb474 100644
+--- a/cpp/src/detail/device_buffer.cu
++++ b/cpp/src/detail/device_buffer.cu
+@@ -6,6 +6,10 @@
+ #include <nvforest/detail/device_setter/gpu.hpp>
+ #include <nvforest/detail/owning_buffer/gpu.hpp>
+ 
++#include <rmm/aligned.hpp>
++#include <rmm/cuda_device.hpp>
++#include <rmm/mr/per_device_resource.hpp>
++
+ #include <cuda/buffer>
+ #include <cuda/memory_resource>
+ #include <cuda/stream>
+@@ -17,11 +21,11 @@ namespace nvforest::detail {
+ 
+ struct owning_device_buffer_type_erased_impl {
+   owning_device_buffer_type_erased_impl(int device_id, std::size_t size, cuda::stream_ref stream)
+-    : buffer_{[&stream, device_id, size]() {
+-        auto device = cuda::device_ref{device_id};
+-        auto mr     = cuda::device_default_memory_pool(device);
+-        return cuda::make_buffer<std::byte>(stream, mr, size, cuda::no_init);
+-      }()}
++    : buffer_{stream,
++              rmm::mr::get_per_device_resource_ref(rmm::cuda_device_id{device_id}),
++              size,
++              cuda::no_init,
++              cuda::std::execution::prop{cuda::allocation_alignment, rmm::CUDA_ALLOCATION_ALIGNMENT}}
+   {
+   }
+ 

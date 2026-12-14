@@ -14,8 +14,9 @@ Before you start:
 
 - [Prerequisites](./prerequisites.md) are installed: CUDA toolkit with `nvcc`,
   a RAPIDS-compatible host compiler, CMake, Ninja, `clang`, `mold`, `patchelf`
-  (the native install scripts bind each library's RUNPATH with it), and Rust.
-  Step 5 also needs the
+  (the native install scripts bind each library's RUNPATH with it), the
+  [cuTile Python environment](./prerequisites.md#cutile-python-environment)
+  for cuVS, and Rust. Step 5 also needs the
   [contributor gate tools](./prerequisites.md#rust-toolchain-and-test-runner).
 - The build host has the GPU the artifacts will run on, or you have chosen an
   explicit architecture list ([Choosing CUDA architectures](#choosing-cuda-architectures)).
@@ -84,6 +85,9 @@ export CUDAHOSTCXX=/usr/bin/g++-14
 export CMAKE_CUDA_ARCHITECTURES=NATIVE
 unset CUDF_CMAKE_CUDA_ARCHITECTURES
 
+# Interpreter of the cuda-tile environment that the cuVS build configures with.
+export CUTILE_PYTHON=/absolute/path/to/cutile-venv/bin/python
+
 # Native selectors default to this checkout's target/native/ prefixes. Clearing
 # them keeps another checkout's libraries out and gives every shell the same
 # build fingerprint. Repository binaries receive native rpath arguments from
@@ -101,6 +105,8 @@ unset LD_LIBRARY_PATH
 ```
 
 Edit the CUDA and compiler lines if your toolkit or compiler lives elsewhere.
+Point `CUTILE_PYTHON` at the interpreter of the environment created in
+[cuTile Python environment](./prerequisites.md#cutile-python-environment).
 
 Also write the CUDA and compiler lines once into a Cargo `[env]` table outside
 the checkout, as described in
@@ -138,7 +144,7 @@ bash scripts/build/build_libcudf.sh
 The script drives `components/cudf/cudf`, keeps its CMake cache under
 `target/native/cudf-build`, installs cuDF and shared RMM under
 `target/native/cudf-install`, and completes the exported RMM dependency
-closure (`rapids_logger`, `nvtx3`, `fmt`, `spdlog`) that cuVS and cuGraph
+closure (`rapids_logger`, `nvtx3`, `spdlog`) that cuVS and cuGraph
 need. It then builds and installs the production Rust shim and its crate-version
 marker into the same prefix. After the script finishes, these paths exist:
 
@@ -147,7 +153,7 @@ ls "$ALGEON_ROOT"/target/native/cudf-install/lib/libcudf.so \
    "$ALGEON_ROOT"/target/native/cudf-install/lib/librmm.so
 ls "$ALGEON_ROOT"/target/native/cudf-install/lib/libcudf_rust.so \
    "$ALGEON_ROOT"/target/native/cudf-install/share/cudf_rust/{cargo-link.txt,crate-version}
-ls -d "$ALGEON_ROOT"/target/native/cudf-install/lib/cmake/{cudf,rmm,rapids_logger,nvtx3,fmt,spdlog}
+ls -d "$ALGEON_ROOT"/target/native/cudf-install/lib/cmake/{cudf,rmm,rapids_logger,nvtx3,spdlog}
 ```
 
 ### Build cuVS
@@ -158,7 +164,11 @@ bash scripts/build/build_libcuvs.sh
 
 The script builds `components/cuvs/cuvs` against the RMM in
 `target/native/cudf-install` and installs the C++ and C libraries into
-`target/native/cuvs-install`. Check the install prefix with:
+`target/native/cuvs-install`. It configures cuVS with the interpreter named by
+`CUTILE_PYTHON` and stops before configuring when the variable is unset or
+that environment fails the checks listed in
+[cuTile Python environment](./prerequisites.md#cutile-python-environment).
+Check the install prefix with:
 
 ```bash
 ls "$ALGEON_ROOT"/target/native/cuvs-install/lib/libcuvs.so \
@@ -186,10 +196,6 @@ ls "$ALGEON_ROOT"/target/native/cugraph-install/lib/libcugraph.so \
    "$ALGEON_ROOT"/target/native/cugraph-install/include/cugraph_c/algorithms.h \
    "$ALGEON_ROOT"/target/native/cugraph-install/share/algeon-cugraph/crate-version
 ```
-
-On Blackwell (`sm_120`), the pinned cuGraph fork carries the required
-single-GPU strongly-connected-components compatibility path. Building a
-different upstream checkout bypasses that contract.
 
 ### Build cuML
 

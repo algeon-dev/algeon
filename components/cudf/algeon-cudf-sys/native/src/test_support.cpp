@@ -574,7 +574,7 @@ cudf_status_t cudf_test_exec_last_device(int32_t* out)
 cudf_status_t cudf_test_default_stream_value(uintptr_t* out)
 {
   CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = reinterpret_cast<uintptr_t>(cudf::get_default_stream().value());
+  *out = reinterpret_cast<uintptr_t>(cudf::get_default_stream().get());
   return CUDF_SUCCESS;
 }
 

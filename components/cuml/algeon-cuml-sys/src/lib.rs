@@ -8,7 +8,7 @@
 
 include!("bindings.rs");
 
-pub const EXPECTED_CUML_VERSION: (u16, u16, u16) = (26, 8, 0);
+pub const EXPECTED_CUML_VERSION: (u16, u16, u16) = (26, 12, 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeVersionError {

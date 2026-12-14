@@ -221,7 +221,7 @@ class budget_tracking_resource_adaptor final : public rmm::mr::device_memory_res
     update_atomic_peak(largest_failed_allocation_bytes_, bytes);
   }
 
-  void* do_allocate(std::size_t bytes, rmm::cuda_stream_view stream, std::size_t alignment) override
+  void* do_allocate(std::size_t bytes, cuda::stream_ref stream, std::size_t alignment) override
   {
     auto const aligned_bytes = cudf::rust::reservation::allocation_charge(bytes, alignment);
     auto old_aligned         = current_aligned_bytes_.load(std::memory_order_relaxed);
@@ -262,7 +262,7 @@ class budget_tracking_resource_adaptor final : public rmm::mr::device_memory_res
 
   void do_deallocate(void* ptr,
                      std::size_t bytes,
-                     rmm::cuda_stream_view stream,
+                     cuda::stream_ref stream,
                      std::size_t alignment) noexcept override
   {
     auto const aligned_bytes = cudf::rust::reservation::allocation_charge(bytes, alignment);
@@ -312,7 +312,7 @@ class bounded_failure_callback_resource_adaptor final : public rmm::mr::device_m
   }
 
  private:
-  void* do_allocate(std::size_t bytes, rmm::cuda_stream_view stream, std::size_t alignment) override
+  void* do_allocate(std::size_t bytes, cuda::stream_ref stream, std::size_t alignment) override
   {
     try {
       return upstream_.allocate(stream, bytes, alignment);
@@ -346,7 +346,7 @@ class bounded_failure_callback_resource_adaptor final : public rmm::mr::device_m
 
   void do_deallocate(void* ptr,
                      std::size_t bytes,
-                     rmm::cuda_stream_view stream,
+                     cuda::stream_ref stream,
                      std::size_t alignment) noexcept override
   {
     upstream_.deallocate(stream, ptr, bytes, alignment);
@@ -619,7 +619,7 @@ cudf_status_t cudf_memory_resource_effective_device_memory(
     }
     if (owner.reservation_adaptor != nullptr) {
       auto const available = owner.reservation_adaptor->query_domain_effective_device_memory(
-        rmm::cuda_stream_view{reinterpret_cast<cudaStream_t>(cuda_stream)});
+        cuda::stream_ref{reinterpret_cast<cudaStream_t>(cuda_stream)});
       if (!available.has_value()) {
         set_error("memory resource stream has no query-domain allocation cap");
         return CUDF_ERROR_UNSUPPORTED;

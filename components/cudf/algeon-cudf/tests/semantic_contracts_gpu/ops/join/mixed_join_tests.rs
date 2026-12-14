@@ -323,7 +323,10 @@ fn filter_join_indices_full_matches_mixed_full_join_indices() {
     assert_eq!(sorted_dataframe_join_index_pairs(&filtered), sorted_dataframe_join_index_pairs(&mixed));
 }
 
-fn filter_join_indices_full_uses_raw_pair_semantics_for_duplicate_matches() {
+fn filter_join_indices_full_emits_one_unmatched_row_per_row_without_passing_duplicate_match() {
+    // Duplicate equality keys give left rows 1 and 3 and right rows 0, 2 and 3 failing
+    // candidates. Only left row 3 has no passing candidate, and every right row except 4 has one
+    // (rapidsai/cudf#24146).
     let (left, right) = dataframe_mixed_inputs();
     let equality = left.on(Exec::RETAINED).full_join_indices(&right, DataFrameJoinOptions::new().on(["id"])).unwrap();
 
@@ -331,21 +334,7 @@ fn filter_join_indices_full_uses_raw_pair_semantics_for_duplicate_matches() {
 
     assert_eq!(
         sorted_dataframe_join_index_pairs(&filtered),
-        vec![
-            (JOIN_NO_MATCH, 0),
-            (JOIN_NO_MATCH, 2),
-            (JOIN_NO_MATCH, 3),
-            (JOIN_NO_MATCH, 4),
-            (0, 0),
-            (0, 1),
-            (1, JOIN_NO_MATCH),
-            (1, 1),
-            (2, 2),
-            (2, 3),
-            (3, JOIN_NO_MATCH),
-            (3, JOIN_NO_MATCH),
-            (4, JOIN_NO_MATCH),
-        ]
+        vec![(JOIN_NO_MATCH, 4), (0, 0), (0, 1), (1, 1), (2, 2), (2, 3), (3, JOIN_NO_MATCH), (4, JOIN_NO_MATCH)]
     );
 }
 
@@ -560,9 +549,9 @@ fn dataframe_mixed_full_join_size_data_materializes_existing_indices_contract() 
 }
 
 fn dataframe_mixed_full_join_size_data_begin_and_materialize_in_use_borrowed_handles() {
-    // libcudf binds mixed full join retained size data to the stream that built it
-    // (cpp/src/join/mixed_join.cu), so begin and materialize must share the same
-    // execution context. The override still has to flow through both calls and
+    // The cudf-sys shim binds mixed full join retained size data to the stream that
+    // built it (native/src/join_common.hpp), so begin and materialize must share the
+    // same execution context. The override still has to flow through both calls and
     // surface on the materialized indices.
     let _event_guard = lock_event_observation();
     let (left, right) = dataframe_mixed_inputs();
@@ -598,9 +587,9 @@ fn dataframe_mixed_full_join_size_data_begin_and_materialize_in_use_borrowed_han
 }
 
 fn dataframe_mixed_full_join_size_data_materialize_indices_in_rejects_foreign_stream() {
-    // Cross-stream materialization of mixed full join retained size data is a hard
-    // upstream error. The binding surfaces it with the ForeignInvalidArgument code,
-    // and the stream-identity check stays visible to callers.
+    // The cudf-sys shim rejects cross-stream materialization of mixed full join
+    // retained size data. The binding surfaces it with the ForeignInvalidArgument
+    // code, and the stream-identity check stays visible to callers.
     let (left, right) = dataframe_mixed_inputs();
     let predicate = left_less_than_right();
     let options = dataframe_mixed_join_options();
@@ -875,8 +864,8 @@ pub(super) const CASES: &[(&str, fn())] = &[
         filter_join_indices_full_matches_mixed_full_join_indices,
     ),
     (
-        "mixed_join_tests::filter_join_indices_full_uses_raw_pair_semantics_for_duplicate_matches",
-        filter_join_indices_full_uses_raw_pair_semantics_for_duplicate_matches,
+        "mixed_join_tests::filter_join_indices_full_emits_one_unmatched_row_per_row_without_passing_duplicate_match",
+        filter_join_indices_full_emits_one_unmatched_row_per_row_without_passing_duplicate_match,
     ),
     (
         "mixed_join_tests::mixed_left_join_indices_preserves_unmatched_left_rows",

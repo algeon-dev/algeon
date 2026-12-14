@@ -1,80 +1,73 @@
 ---
 unlisted: true
 title: Fork changes
-description: What Algeon's pinned cuDF, cuGraph and cuVS forks add to upstream 26.08, and which of those changes upstream 26.10 already contains.
+description: What Algeon's pinned cuDF, cuGraph and cuVS forks add to upstream 26.12, and the nvForest build patch applied with the unforked cuML pin.
 ---
 
 # Fork changes
 
-Algeon pins cuDF, cuGraph and cuVS as Git submodules of its own forks. The
-generic bug fixes are proposed upstream so each fork can shrink, and each
-section records which changes upstream 26.10 already contains. cuML has no
-fork. Its submodule pins upstream `v26.08.00`, and the native build applies
-`scripts/build/patches/nvforest-196-move-buffers.patch` to the nvForest sources
-that cuML's CPM build fetches.
+Algeon pins cuDF, cuGraph and cuVS as Git submodules of its own forks, each
+on an `algeon-26.12` branch over upstream `v26.12.00`. The generic bug fixes
+are proposed upstream so each fork can shrink. cuML has no fork. Its
+submodule pins upstream `v26.12.00`, and the native build patches the nvForest
+sources that cuML's CPM build fetches.
 
 ## cuDF
 
-The pinned fork is upstream `v26.08.00` plus the changes below on branch
-`algeon-26.08`. Upstream `v26.10.00` supersedes the memory-resource parameters
-on the device-view factories, row preprocessing, `sizes_to_offsets` and gather
-temporaries, and the pinned-pool stream change; every other change is still
-absent upstream and is re-applied on the 26.10 HashCSR hash join, per-thread
-stream pool and reworked Parquet pruning code. Five preflight commits that the
-fork later reverted are not carried.
+The pinned fork is upstream `v26.12.00` plus the changes below on branch
+[`algeon-26.12`](https://github.com/algeon-dev/cudf/compare/v26.12.00...algeon-dev:cudf:algeon-26.12).
+Upstream 26.12 contains the Parquet predicate pushdown fixes
+(NVIDIA/cudf#24320, #24388, #23992), the `read_parquet_footers` footer move and
+the chunked reader's input pass sizing (#23795, #24496, #23446), the batched
+copy overlap flag limit (#23675) and the worker future drain guard (#24791),
+and it removed the sort-based groupby backend (#24251). The fork no longer
+carries those changes.
 
 Features:
 
 - Retained join state with exact output sizing and delayed materialization:
-  `hash_join::pre_build_reservation_size`, `filtered_join` pre-build sizing
-  with `begin_left_semi_probe` and `begin_left_anti_probe`,
-  `conditional_full_join_size`, `mixed_left_semi_join_size`,
-  `mixed_left_anti_join_size`, `mixed_full_join_size`, and
+  `hash_join::pre_build_reservation_size`,
+  `filtered_join::pre_build_reservation_size` with `begin_left_semi_probe` and
+  `begin_left_anti_probe`, `conditional_full_join_size`,
+  `mixed_left_semi_join_size`, `mixed_left_anti_join_size`, and
   `mixed_left_join_state` for a chunked right side. Admission reserves the
-  exact bytes before a build and materializes at most the admitted size.
-- An explicit memory resource reaches join temporaries, gather, lexicographic
-  sort scratch and row-operator preprocessing; their scratch allocations are
-  charged to the query reservation.
-- Prepared regex backreference replacement,
-  `replace_with_backrefs_output_size` and `replace_with_backrefs_prepared`:
-  size first, then execute from retained state.
+  exact bytes before a build and materializes at most the admitted size. The
+  fork has no mixed FULL join state. Algeon's cuDF shim sizes that join by
+  calling the public `cudf::mixed_full_join` and keeping its gather maps.
+- Prepared regex backreference replacement:
+  `prepare_replace_with_backrefs` runs the size pass and
+  `get_replace_with_backrefs_prepared_output_size_facts` reports the output,
+  retained-state and execute workspace bytes. `execute_replace_with_backrefs`
+  then runs only the write pass from the retained state.
 - Stream routing: `cudf::detail::install_stream_provider` lets libcudf's
   internal `fork_streams` use attempt-owned streams, and the device-buffer
-  datasource stops using a global pool stream.
-- Worker future drain guard (`drain_futures`, `future_drain_guard`) in the
-  Parquet, CSV and compression paths. A failing worker leaves no future
-  unjoined.
+  datasource stops using a pool stream.
 - Remote Parquet byte ranges are coalesced across gaps up to
   `LIBCUDF_PARQUET_REMOTE_COALESCE_GAP_BYTES` (64 KiB by default) to reduce
   the number of remote reads.
 
 Bug fixes:
 
-- Parquet predicate pushdown: a bare boolean column or literal used as the
-  reader filter no longer crashes, the stats survivor count is reported only
-  when the stats stage ran, the decimal literal type check honors scale, and
-  decimal fixed-length dictionary values are decoded big-endian.
-- Sort-based groupby: after NUNIQUE, MEDIAN or a quantile on a column,
-  ARGMIN, ARGMAX, NTH_ELEMENT and COLLECT_LIST on the same column read the
-  within-group sorted values in place of the grouped values. ARGMIN and
-  ARGMAX, and with them MIN and MAX of a string column, returned another row
-  of the group. Grouped values now always keep the key sort order.
-- `read_parquet_footers` moves the footers it parsed out of its temporary
-  reader metadata. Upstream copies them, which for a file with thousands of
-  row groups takes about as long as the parse.
-- The chunked Parquet reader sizes decompression scratch space by deciding
-  each codec's decompressor once per read. Upstream decides it again for
-  every page, reading about seven environment variables and formatting a
-  discarded log line each time; with a pass read limit set, a file with
-  20,000-row pages spent about 1.6 us per page on that with the GPU idle.
-- Backport of upstream NVIDIA/cudf#23675 (v26.10.00): batched device copies
-  use `cudaMemcpyFlagPreferOverlapWithCompute` only when every copy is at most
-  128 KiB. With the flag on large copies, `cudf::concatenate` of multi-GiB
-  frames ran on the copy engine at about 116 GB/s instead of about 730 GB/s.
-- cuco exception safety, applied as a build-time patch: temporary storage is
-  neither leaked nor double-freed when an allocation throws.
-- A GCC 14.2 internal compiler error in `make_datasources` is avoided by
-  naming the lambda parameter type.
+- `hash_join` and `filtered_join` allocate their retained build-side
+  preprocessing from the constructor's memory resource. A
+  `statistics_resource_adaptor` passed to the constructor then observes
+  exactly the bytes `pre_build_reservation_size` reports. Construction
+  temporaries still come from the current device resource, as upstream.
+- Semi and anti joins on keys whose only nulls are inside list elements, a
+  port of NVIDIA/cudf#25654, which merged after `v26.12.00`. With
+  `null_equality::UNEQUAL`, upstream `v26.12.00` crashes in the
+  `filtered_join` constructor on such keys, and `mark_join` and the list set
+  operations fail an internal check. The port builds the row bitmask from
+  column and struct-field masks only, so those rows are inserted and match
+  nothing. The fork drops it at the first base that contains #25654.
+- The chunked Parquet reader sizes decompression scratch space by resolving
+  each codec's decompressor once per read. Upstream resolves it again for
+  every page and reads `LIBCUDF_HOST_DECOMPRESSION` and
+  `LIBCUDF_NVCOMP_POLICY` each time.
+- cuco exception safety, applied as a build-time patch: temporary storage in
+  `open_addressing_impl::size()` and `retrieve_all()` is neither leaked nor
+  double-freed when an allocation throws. The configure fails when a newer
+  cuco revision no longer matches the patch.
 
 Build:
 
@@ -84,10 +77,9 @@ Build:
 
 ## cuGraph
 
-The pinned fork is upstream `v26.08.00` plus the changes below on branch
-`algeon-26.08`. Upstream `v26.10.00` supersedes none of them; every change
-cherry-picks onto 26.10 without conflicts, and only the fork's BFS test needs
-rework for the RMM 26.10 `device_scalar` constructor.
+The pinned fork is upstream `v26.12.00` plus the changes below on branch
+[`algeon-26.12`](https://github.com/algeon-dev/cugraph/compare/v26.12.00...algeon-dev:cugraph:algeon-26.12).
+Upstream 26.12 contains none of them.
 
 Features:
 
@@ -118,6 +110,10 @@ Bug fixes:
 
 - SSSP on an unweighted graph uses unit weights instead of dereferencing a
   null weight property.
+- `cugraph_extract_paths` follows SSSP predecessor chains on the device. It
+  previously read weighted SSSP distances as hop counts.
+- PageRank and personalized PageRank return the failure status before reading
+  a result.
 - Cosine similarity normalizes over full neighborhoods and guards a zero
   denominator.
 - Multisource betweenness stays exact under source batching and accumulates
@@ -138,32 +134,54 @@ Build:
 
 ## cuVS
 
-The pinned fork is upstream `v26.08.01` plus the commits below on branch
-`algeon-26.08`. Upstream `v26.10.00` contains none of them. All five carry
-forward; the stream pool getters and the Lanczos patch need rework against the
-26.10 RAFT headers.
+The pinned fork is upstream `v26.12.00` plus the changes below on branch
+[`algeon-26.12`](https://github.com/algeon-dev/cuvs/compare/v26.12.00...algeon-dev:cuvs:algeon-26.12).
+Upstream 26.12 adds `cuvsResourcesSetStreamPool` (NVIDIA/cuvs#2642) and the
+expanded L2 self-pair clamp fix (NVIDIA/cuvs#2841), which the 26.08 fork
+carried; the fork no longer carries either.
 
 Features (C API):
 
 - Batched `select_k` with min or max selection, `cuvsSelectKBatched`. SQL
   top-k needs both directions; upstream `cuvsSelectK` selects smallest only.
-- Stream pool accessors: `cuvsResourcesSetStreamPool`,
-  `cuvsResourcesGetStreamPoolSize` and `cuvsResourcesGetStreamPoolStream`.
+- Stream pool getters `cuvsResourcesGetStreamPoolSize` and
+  `cuvsResourcesGetStreamPoolStream`, beside the upstream setter.
   `CuvsResources` attaches each pool stream to the query's stream
   reservation; RAFT allocations on pool streams are then charged to the query
-  cap. Upstream `main` after 26.10 adds the setter only; the fork keeps the
-  two getters from 26.12 on.
+  cap.
 - Typed out-of-memory errors, `cuvsGetLastErrorKind` and `cuvsErrorKind_t`.
   Device OOM maps to `ErrorKind::OutOfMemory` without parsing message text.
 
 Bug fixes:
 
-- L2 expanded distance: the self-pair clamp is bounded by `k * eps * norms`.
-  The upstream clamp zeroed distances up to 1e-3 between distinct rows with
-  equal norms and misranked near-unit-norm embeddings in brute-force kNN,
-  pairwise distance and fused L2 kNN.
 - RAFT Lanczos restart at an invariant-subspace breakdown, carried as
   `cpp/cmake/patches/raft-lanczos-invariant-subspace.diff` and applied by
-  `get_raft.cmake` at configure time. Before the patch, spectral clustering
-  through cuGraph returned arbitrary partitions or failed to converge on
-  graphs with few distinct eigenvalues.
+  `get_raft.cmake` at configure time. `get_raft.cmake` pins RAFT to the
+  `v26.12.00` tag the patch was generated against. Before the patch, spectral
+  clustering through cuGraph returned arbitrary partitions or failed to
+  converge on graphs with few distinct eigenvalues.
+
+Build:
+
+- KvikIO is linked statically into `libcuvs.so` with its symbols hidden and
+  is left out of the cuVS export set. The cuGraph and cuML configures then
+  need no KvikIO package, and `libcudf.so` remains the only library that
+  exports KvikIO symbols. Only the shared-library build is supported.
+- cuTile kernels for `sm_90` are built only with CUDA 13.3 or newer, the
+  first `tileiras` with an `sm_90` target. With an older toolkit, fused 1-NN
+  on `sm_90` uses the kernels without cuTile.
+
+## cuML
+
+`components/cuml/cuml` pins upstream `v26.12.00`. `scripts/build/build_libcuml.sh`
+injects two CMake hooks into the CPM-fetched dependencies:
+
+- `scripts/build/cmake/nvforest_device_buffer_rmm.cmake` applies
+  `scripts/build/patches/nvforest-device-buffer-rmm.patch` to nvForest. The
+  patch allocates GPU forest buffers from the per-device RMM resource in place
+  of the CUDA default memory pool, so forest model import draws on the query
+  domain's reservation and an allocation failure is a typed RMM out-of-memory
+  error. The configure fails if the patch does not apply to the fetched
+  nvForest revision.
+- `scripts/build/cmake/treelite_disable_openmp.cmake` builds Treelite without
+  OpenMP.

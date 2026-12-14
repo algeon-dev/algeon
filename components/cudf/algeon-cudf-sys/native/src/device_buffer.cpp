@@ -1,6 +1,7 @@
 #include "cudf_rust/device_buffer.h"
 
 #include "cudf_rust/device.h"
+#include "cudf_rust/error_boundary.hpp"
 #include "execution_context_internal.hpp"
 #include "handle_provenance.hpp"
 #include "owning_handle.hpp"
@@ -15,6 +16,13 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/buffer>
+#include <cuda/memory_resource>
+#include <cuda/stream>
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -43,6 +51,95 @@ cudf_device_buffer_owner& device_buffer_owner_from_handle(cudf_device_buffer_han
 rmm::device_buffer& device_buffer_from_handle(cudf_device_buffer_handle handle)
 {
   return device_buffer_owner_from_handle(handle).buffer;
+}
+
+/// Serves the allocation an `rmm::device_buffer` already owns to one
+/// `cuda::device_buffer`, so a released column owns an adopted null mask as a
+/// typed bitmask without a device copy.
+///
+/// The source buffer stays with its handle until `take_ownership`, which the
+/// caller runs only after the typed buffer is constructed; a failed
+/// construction therefore leaves the handle intact. Deallocation releases the
+/// adopted buffer through the resource that allocated it, ordered on the
+/// stream the typed buffer passes.
+class adopted_allocation_resource {
+ public:
+  explicit adopted_allocation_resource(rmm::device_buffer& source)
+    : state_{std::make_shared<state>(source)}
+  {
+  }
+
+  void* allocate(cuda::stream_ref, std::size_t bytes, std::size_t alignment)
+  {
+    auto& state = *state_;
+    if (state.source == nullptr || state.served) {
+      throw cudf::rust::invariant_error{
+        "adopted allocation is served once, before ownership moves"};
+    }
+    auto* data = state.source->data();
+    if (bytes > state.source->size() || reinterpret_cast<std::uintptr_t>(data) % alignment != 0) {
+      throw cudf::rust::invariant_error{
+        "adopted allocation does not cover the requested size or alignment"};
+    }
+    state.served = true;
+    return data;
+  }
+
+  void deallocate(cuda::stream_ref stream, void*, std::size_t, std::size_t) noexcept
+  {
+    auto& owned = state_->owned;
+    owned.set_stream(stream);
+    rmm::device_buffer released{std::move(owned)};
+  }
+
+  void* allocate_sync(std::size_t bytes, std::size_t alignment)
+  {
+    return allocate(cuda::stream_ref{cudaStream_t{nullptr}}, bytes, alignment);
+  }
+
+  void deallocate_sync(void* ptr, std::size_t bytes, std::size_t alignment) noexcept
+  {
+    auto const stream = state_->owned.stream();
+    deallocate(stream, ptr, bytes, alignment);
+    static_cast<void>(cudaStreamSynchronize(stream.get()));
+  }
+
+  /// Moves the source buffer into the resource. Runs after the typed buffer
+  /// that received the served allocation has been constructed.
+  void take_ownership() noexcept
+  {
+    state_->owned  = std::move(*state_->source);
+    state_->source = nullptr;
+  }
+
+  [[nodiscard]] bool operator==(adopted_allocation_resource const& other) const noexcept
+  {
+    return state_ == other.state_;
+  }
+
+  friend void get_property(adopted_allocation_resource const&, cuda::mr::device_accessible) noexcept
+  {
+  }
+
+ private:
+  struct state {
+    explicit state(rmm::device_buffer& source_buffer) : source{&source_buffer} {}
+
+    rmm::device_buffer* source;
+    rmm::device_buffer owned;
+    bool served = false;
+  };
+
+  std::shared_ptr<state> state_;
+};
+
+/// Typed null mask holding the first `words` words of `mask`'s allocation.
+cuda::device_buffer<cudf::bitmask_type> adopt_null_mask(rmm::device_buffer& mask, std::size_t words)
+{
+  auto resource = adopted_allocation_resource{mask};
+  cuda::device_buffer<cudf::bitmask_type> typed(mask.stream(), resource, words, cuda::no_init);
+  resource.take_ownership();
+  return typed;
 }
 
 class adopted_device_buffer_column_handle_state final : public cudf_column_handle_state {
@@ -85,13 +182,13 @@ class adopted_device_buffer_column_handle_state final : public cudf_column_handl
     return cudf::column_view(_dtype, _size, data_buffer.data(), null_mask, _null_count);
   }
 
-  [[nodiscard]] std::unique_ptr<cudf::column> deep_copy(
-    rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const override
+  [[nodiscard]] std::unique_ptr<cudf::column> deep_copy(cuda::stream_ref stream,
+                                                        cudf::memory_resources mr) const override
   {
     return std::make_unique<cudf::column>(view(), stream, mr);
   }
 
-  [[nodiscard]] std::size_t payload_size(rmm::cuda_stream_view) const override
+  [[nodiscard]] std::size_t payload_size(cuda::stream_ref) const override
   {
     auto total = static_cast<std::size_t>(_size) * cudf::size_of(_dtype);
     if (null_mask_owner() != nullptr) {
@@ -115,12 +212,15 @@ class adopted_device_buffer_column_handle_state final : public cudf_column_handl
 
   std::unique_ptr<cudf::column> release_native_column() override
   {
+    auto* const mask_owner = null_mask_owner();
+    auto const words =
+      mask_owner == nullptr ? 0 : mask_owner->buffer.size() / sizeof(cudf::bitmask_type);
+    auto null_mask =
+      words == 0 ? cudf_empty_null_mask(data_owner().buffer.stream(),
+                                        rmm::mr::any_device_resource_from_raw(_provenance.mr_raw))
+                 : adopt_null_mask(mask_owner->buffer, words);
     auto column = std::make_unique<cudf::column>(
-      _dtype,
-      _size,
-      std::move(data_owner().buffer),
-      null_mask_owner() == nullptr ? rmm::device_buffer{} : std::move(null_mask_owner()->buffer),
-      _null_count);
+      _dtype, _size, std::move(data_owner().buffer), std::move(null_mask), _null_count);
     _null_mask_owner.reset();
     _data_owner.reset();
     return column;
@@ -235,8 +335,8 @@ cudf_status_t cudf_device_buffer_copy_from_host_ex(cudf_device_buffer_handle han
     }
 
     CUDF_CUDA_TRY(
-      cudaMemcpyAsync(buf.data(), host_data, size, cudaMemcpyHostToDevice, exec->stream.value()));
-    exec->stream.synchronize();
+      cudaMemcpyAsync(buf.data(), host_data, size, cudaMemcpyHostToDevice, exec->stream.get()));
+    exec->stream.sync();
     cudf_record_synchronized_stream(exec->stream);
     return CUDF_SUCCESS;
   }
@@ -272,7 +372,7 @@ cudf_status_t cudf_device_buffer_copy_from_host_range_async_ex(cudf_device_buffe
                                   host_data,
                                   size,
                                   cudaMemcpyHostToDevice,
-                                  exec->stream.value()));
+                                  exec->stream.get()));
     return CUDF_SUCCESS;
   }
   CUDF_RUST_CATCH

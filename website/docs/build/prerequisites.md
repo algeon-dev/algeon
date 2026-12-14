@@ -54,19 +54,25 @@ file. It takes the target from `.config/policies/cpu-packaging.toml`, and the
 The recursive checkout builds its pinned `libcudf`, `libcuvs`, `libcuml`,
 and `libcugraph` sources locally. Before continuing, use the RAPIDS guidance to
 install a compatible NVIDIA driver, CUDA toolkit, host compiler, CMake, and
-Ninja. `nvcc` must be available from the CUDA installation you intend to use.
+Ninja.
+
+The pinned RAPIDS 26.12 sources support CUDA Toolkit 12.2 through 13.4. CMake
+detects their CUDA language through `nvcc`, so the `bin` directory of the
+toolkit you intend to use must be on `PATH`.
 
 Install the checkout-specific host tools:
 
 ```bash
-sudo apt-get install -y build-essential git clang mold patchelf gcc-14 g++-14 ninja-build
+sudo apt-get install -y build-essential git clang mold patchelf gcc-14 g++-14 ninja-build python3-venv
 ```
 
 The root [`.cargo/config.toml`](https://github.com/algeon-dev/algeon/blob/main/.cargo/config.toml)
 selects `clang` and `mold` for normal source builds.
 
-The pinned cuDF and cuVS sources declare `cmake_minimum_required(VERSION 4.0)`.
-Ubuntu 24.04 ships CMake 3.28 in its own repositories, so install CMake from
+The pinned cuDF, cuVS, cuGraph and cuML sources declare
+`cmake_minimum_required(VERSION 4.0)`, and their `dependencies.yaml` files
+require `cmake>=4.0,<4.5`. Ubuntu 24.04 ships CMake 3.28 in its own
+repositories, so install a 4.x release below 4.5 from
 [Kitware's APT repository](https://apt.kitware.com/) instead. That package
 installs `/usr/bin/cmake`.
 
@@ -84,6 +90,44 @@ which RAPIDS-compatible host compiler you will substitute in that block:
 ```bash
 ls /usr/bin/gcc-14 /usr/bin/g++-14
 ```
+
+### cuTile Python environment
+
+From CUDA 13.1 on, the cuVS configure fails unless it can build its cuTile
+kernels. It needs the toolkit's `bin2c` and `tileiras` and a Python interpreter
+that imports `cuda.tile`. `scripts/build/build_libcuvs.sh` passes the
+interpreter named by `CUTILE_PYTHON` to CMake and requires that variable with
+every toolkit version. Create a dedicated environment with Python 3.12 or newer
+and only the `cuda-tile` package:
+
+```bash
+python3 -m venv /absolute/path/to/cutile-venv
+/absolute/path/to/cutile-venv/bin/pip install 'cuda-tile==1.8.1'
+```
+
+With CUDA 13.1 or newer, confirm that the toolkit provides both tools:
+
+```bash
+ls /usr/local/cuda/bin/bin2c /usr/local/cuda/bin/tileiras
+```
+
+Before configuring, the script rejects an environment that:
+
+- cannot import `cuda.tile`,
+- contains `nvidia-cuda-tileiras`, which the `cuda-tile[tileiras]` extra
+  installs and which `cuda.tile` runs in place of the toolkit's `tileiras`,
+- exposes `cmake.prefix` entry points, as RAPIDS and other NVIDIA wheels do.
+  cuVS adds each one to `CMAKE_PREFIX_PATH`, where a wheel's KvikIO or RAFT
+  would replace the pinned sources.
+
+CUDA 13.1 cannot build cuVS this way. Its `tileiras` has no `sm_80` or
+`sm_86` target, and cuVS builds those kernels with every toolkit from 13.1 on.
+Use 13.2 or newer, or a 12.x toolkit, where cuVS builds no cuTile kernels.
+
+The script records the installed `cuda-tile` version in
+`share/algeon-cuvs/cuda-tile-version` under the cuVS prefix. The CUDA 13.2
+`tileiras` has no `sm_90` target, so a 13.2 build leaves the `sm_90` cuTile
+kernels out and fused 1-NN on `sm_90` devices uses the kernels without cuTile.
 
 ### Pin the toolchain in Cargo `[env]`
 
@@ -178,6 +222,7 @@ sudo apt-get install -y python3-yaml
 | `bindgen-cli` | `package.metadata.bindgen-cli` in each `-sys` crate (currently 0.73.2) | The checked-bindings phase, which reports a version mismatch |
 | PyYAML (`python3-yaml`) | Distribution package | Policy scripts such as `scripts/ci/check_prose_slop.sh` |
 | Python | 3.11 or newer, for `tomllib` | Policy scripts and the native build scripts |
+| cuTile Python environment | Python 3.12 or newer with only `cuda-tile` 1.8.1 ([cuTile Python environment](#cutile-python-environment)) | The cuVS native build, through `CUTILE_PYTHON` |
 
 Manual nightly commands name the pin the same way, for example
 `cargo +"$(cat .config/policies/nightly-toolchain.txt)" fmt --all --check`.

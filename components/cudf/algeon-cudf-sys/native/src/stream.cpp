@@ -10,8 +10,8 @@
 #include <cudf/utilities/error.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/cuda_stream_view.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
@@ -87,25 +87,25 @@ cudaStream_t resolve_fork_stream(attempt_stream_route const& route, cudaStream_t
   return route.fork_streams[route.reserved_fork_index()];
 }
 
-std::vector<rmm::cuda_stream_view> attempt_stream_provider_fork(rmm::cuda_stream_view parent,
-                                                                std::size_t count)
+std::vector<cuda::stream_ref> attempt_stream_provider_fork(cuda::stream_ref parent,
+                                                           std::size_t count)
 {
   cudaStream_t served = nullptr;
   {
     std::lock_guard<std::mutex> const lock(attempt_stream_routes_mutex);
-    auto const it = attempt_stream_routes.find(parent.value());
+    auto const it = attempt_stream_routes.find(parent.get());
     if (it == attempt_stream_routes.end()) {
       throw cudf::rust::invariant_error{
         "stream routing invariant: fork parent is not attached to an admitted attempt"};
     }
-    served = resolve_fork_stream(*it->second.route, parent.value());
+    served = resolve_fork_stream(*it->second.route, parent.get());
   }
 
   if (served == nullptr) {
     throw cudf::rust::invariant_error{
       "stream routing invariant: admitted attempt has no auxiliary streams"};
   }
-  std::vector<rmm::cuda_stream_view> result;
+  std::vector<cuda::stream_ref> result;
   result.reserve(count);
   for (std::size_t index = 0; index < count; ++index) {
     result.emplace_back(served);
@@ -177,28 +177,28 @@ void register_attempt_stream_route(void* parent_stream,
   }
 }
 
-void enter_execution_stream_route(rmm::cuda_stream_view parent)
+void enter_execution_stream_route(cuda::stream_ref parent)
 {
   install_attempt_stream_provider();
   std::lock_guard<std::mutex> const lock(attempt_stream_routes_mutex);
-  auto const existing = attempt_stream_routes.find(parent.value());
+  auto const existing = attempt_stream_routes.find(parent.get());
   if (existing != attempt_stream_routes.end()) {
     existing->second.route->execution_scopes += 1;
     return;
   }
 
   auto route                     = std::make_shared<attempt_stream_route>();
-  route->fork_streams            = {parent.value()};
-  route->canonical_streams       = {parent.value()};
+  route->fork_streams            = {parent.get()};
+  route->canonical_streams       = {parent.get()};
   route->execution_scopes        = 1;
   route->persistent_registration = false;
-  attempt_stream_routes.emplace(parent.value(), attempt_stream_route_entry{std::move(route)});
+  attempt_stream_routes.emplace(parent.get(), attempt_stream_route_entry{std::move(route)});
 }
 
-void exit_execution_stream_route(rmm::cuda_stream_view parent) noexcept
+void exit_execution_stream_route(cuda::stream_ref parent) noexcept
 {
   std::lock_guard<std::mutex> const lock(attempt_stream_routes_mutex);
-  auto const found = attempt_stream_routes.find(parent.value());
+  auto const found = attempt_stream_routes.find(parent.get());
   if (found == attempt_stream_routes.end()) { return; }
   auto const route = found->second.route;
   if (route->execution_scopes != 0) { route->execution_scopes -= 1; }
@@ -316,19 +316,19 @@ stream_handle_state& cudf_stream_state_from_handle(cudf_stream_handle handle)
 }
 }  // namespace
 
-void cudf_stream_provider_enter_execution(rmm::cuda_stream_view parent)
+void cudf_stream_provider_enter_execution(cuda::stream_ref parent)
 {
   enter_execution_stream_route(parent);
 }
 
-void cudf_stream_provider_exit_execution(rmm::cuda_stream_view parent) noexcept
+void cudf_stream_provider_exit_execution(cuda::stream_ref parent) noexcept
 {
   exit_execution_stream_route(parent);
 }
 
-rmm::cuda_stream_view cudf_stream_view_from_handle(cudf_stream_handle handle)
+cuda::stream_ref cudf_stream_view_from_handle(cudf_stream_handle handle)
 {
-  return cudf_stream_state_from_handle(handle).owner->stream.view();
+  return cudf_stream_state_from_handle(handle).owner->stream;
 }
 
 int32_t cudf_stream_device_from_handle(cudf_stream_handle handle)
@@ -384,7 +384,7 @@ cudf_status_t cudf_stream_synchronize(cudf_stream_handle handle)
       return CUDF_ERROR_CUDA;
     }
     cudf::rust::test_support::wait_for_stream_synchronize_release();
-    stream.synchronize();
+    stream.sync();
     cudf_record_synchronized_stream(stream);
     return CUDF_SUCCESS;
   }
@@ -397,14 +397,14 @@ cudf_status_t cudf_raw_cuda_stream_synchronize(void* raw_stream)
   CUDF_RUST_NULL_CHECK(raw_stream, "raw_stream is null");
   CUDF_RUST_TRY
   {
-    auto stream = rmm::cuda_stream_view{reinterpret_cast<cudaStream_t>(raw_stream)};
+    auto stream = cuda::stream_ref{reinterpret_cast<cudaStream_t>(raw_stream)};
     cudf::rust::test_support::record_stream_synchronize();
     if (cudf::rust::test_support::stream_synchronize_should_fail()) {
       set_error("forced raw stream synchronization failure for tests");
       return CUDF_ERROR_CUDA;
     }
     cudf::rust::test_support::wait_for_stream_synchronize_release();
-    stream.synchronize();
+    stream.sync();
     cudf_record_synchronized_stream(stream);
     return CUDF_SUCCESS;
   }
@@ -421,7 +421,7 @@ cudf_status_t cudf_stream_is_ready(cudf_stream_handle handle, int32_t* out)
   CUDF_RUST_TRY
   {
     auto stream     = cudf_stream_view_from_handle(handle);
-    cudaError_t err = cudaStreamQuery(stream.value());
+    cudaError_t err = cudaStreamQuery(stream.get());
     if (err == cudaSuccess) {
       *out = 1;
 
@@ -445,7 +445,7 @@ cudf_status_t cudf_stream_raw(cudf_stream_handle handle, void** out)
   CUDF_RUST_NULL_CHECK(handle, "handle is null");
   CUDF_RUST_TRY
   {
-    *out = reinterpret_cast<void*>(cudf_stream_view_from_handle(handle).value());
+    *out = reinterpret_cast<void*>(cudf_stream_view_from_handle(handle).get());
     return CUDF_SUCCESS;
   }
   CUDF_RUST_CATCH
@@ -524,10 +524,10 @@ cudf_status_t cudf_rust_test_support_stream_provider_fork(void* stream,
   CUDF_RUST_NULL_CHECK(stream, "stream is null");
   CUDF_RUST_TRY
   {
-    auto const forks = attempt_stream_provider_fork(
-      rmm::cuda_stream_view{reinterpret_cast<cudaStream_t>(stream)}, count);
+    auto const forks =
+      attempt_stream_provider_fork(cuda::stream_ref{reinterpret_cast<cudaStream_t>(stream)}, count);
     for (std::size_t index = 0; index < count; ++index) {
-      out_forks[index] = reinterpret_cast<void*>(forks[index].value());
+      out_forks[index] = reinterpret_cast<void*>(forks[index].get());
     }
     return CUDF_SUCCESS;
   }

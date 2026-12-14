@@ -368,17 +368,17 @@ pub(super) fn source_read_parquet_evidence_metrics(
 
 /// Classifies Bloom-filter pruning from the stage counts cuDF reported.
 ///
-/// `bloom_pruned` when the Bloom stage left fewer row groups than the stage before it (the
-/// statistics stage, or the input when statistics did not report). `bloom_not_pruned` when the
-/// Bloom stage reported and removed nothing. `bloom_not_reported` when only the statistics stage
-/// reported. `no_reader_predicate` when pruning evidence exists but neither stage reported; the
-/// stage counts are documented as present only for a read with a predicate. `None` when no
-/// pruning evidence exists.
+/// `bloom_pruned` when the Bloom stage left fewer row groups than the statistics stage.
+/// `bloom_not_pruned` when the Bloom stage reported and removed nothing. `bloom_not_reported`
+/// when only the statistics stage reported. `no_reader_predicate` when pruning evidence exists
+/// but neither stage reported; the stage counts are documented as present only for a read with a
+/// predicate. `None` when no pruning evidence exists. cuDF reports a statistics count for every
+/// read with a predicate, the input count when statistics could not filter, so a Bloom count
+/// always follows a statistics count.
 pub(super) fn bloom_pruning_status(pruning: Option<ParquetPruningEvidence>) -> Option<&'static str> {
     let pruning = pruning?;
     match (pruning.row_groups_after_stats_filter, pruning.row_groups_after_bloom_filter) {
         (Some(after_stats), Some(after_bloom)) if after_bloom < after_stats => Some("bloom_pruned"),
-        (None, Some(after_bloom)) if after_bloom < pruning.input_row_groups => Some("bloom_pruned"),
         (_, Some(_)) => Some("bloom_not_pruned"),
         (Some(_), None) => Some("bloom_not_reported"),
         (None, None) => Some("no_reader_predicate"),

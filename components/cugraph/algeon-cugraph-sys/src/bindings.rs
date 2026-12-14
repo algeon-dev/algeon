@@ -489,8 +489,45 @@ unsafe extern "C" {
     ) -> cugraph_error_code_t;
 }
 unsafe extern "C" {
+    #[doc = " @brief      Get the number of vertices in a graph\n\n Returns the global number of vertices.  For multi-GPU graphs this value is\n identical on all ranks.\n\n @param [in]  graph   Pointer to graph\n @param [out] result  Where to store the number of vertices\n @param [out] error   Pointer to an error object storing details of any error.  Will\n                      be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
+    pub fn cugraph_graph_number_of_vertices(
+        graph: *mut cugraph_graph_t,
+        result: *mut usize,
+        error: *mut *mut cugraph_error_t,
+    ) -> cugraph_error_code_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief      Get the number of edges in a graph\n\n Returns the total number of edges in the graph.  For multi-GPU graphs this is the\n global edge count, identical on all ranks.\n\n @param [in]  handle  Handle for accessing resources\n @param [in]  graph   Pointer to graph\n @param [out] result  Where to store the number of edges\n @param [out] error   Pointer to an error object storing details of any error.  Will\n                      be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
+    pub fn cugraph_graph_number_of_edges(
+        handle: *const cugraph_resource_handle_t,
+        graph: *mut cugraph_graph_t,
+        result: *mut usize,
+        error: *mut *mut cugraph_error_t,
+    ) -> cugraph_error_code_t;
+}
+unsafe extern "C" {
     #[doc = " @brief     Destroy an graph\n\n @param [in]  graph  A pointer to the graph object to destroy"]
     pub fn cugraph_graph_free(graph: *mut cugraph_graph_t);
+}
+unsafe extern "C" {
+    #[doc = " @brief     Return whether the graph was created with per-edge weights\n\n @param [in]  graph  Pointer to graph (may be NULL)\n @return TRUE if edge weights are stored on the graph, else FALSE"]
+    pub fn cugraph_graph_has_edge_weights(graph: *mut cugraph_graph_t) -> bool_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief     Return whether the graph was created with per-edge IDs\n\n @param [in]  graph  Pointer to graph (may be NULL)\n @return TRUE if edge IDs are stored on the graph, else FALSE"]
+    pub fn cugraph_graph_has_edge_ids(graph: *mut cugraph_graph_t) -> bool_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief     Return whether the graph was created with per-edge type IDs\n\n @param [in]  graph  Pointer to graph (may be NULL)\n @return TRUE if edge type IDs are stored on the graph, else FALSE"]
+    pub fn cugraph_graph_has_edge_types(graph: *mut cugraph_graph_t) -> bool_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief     Return whether the graph was created with per-edge start times\n\n @param [in]  graph  Pointer to graph (may be NULL)\n @return TRUE if edge start times are stored on the graph, else FALSE"]
+    pub fn cugraph_graph_has_edge_start_times(graph: *mut cugraph_graph_t) -> bool_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief     Return whether the graph was created with per-edge end times\n\n @param [in]  graph  Pointer to graph (may be NULL)\n @return TRUE if edge end times are stored on the graph, else FALSE"]
+    pub fn cugraph_graph_has_edge_end_times(graph: *mut cugraph_graph_t) -> bool_t;
 }
 unsafe extern "C" {
     #[doc = " @brief     Create a data mask\n\n @param [in]  handle          Handle for accessing resources\n @param [in]  vertex_bit_mask Device array containing vertex bit mask\n @param [in]  edge_bit_mask   Device array containing edge bit mask\n @param [in]  complement      If true, a 0 in one of the bit masks implies\n                              the vertex/edge should be included and a 1 should\n                              be excluded.  If false a 1 in one of the bit masks\n                              implies the vertex/edge should be included and a 0\n                              should be excluded.\n @param [out] mask            An opaque pointer to the constructed mask object\n @param [out] error           Pointer to an error object storing details of any error.  Will\n                              be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
@@ -1404,6 +1441,100 @@ unsafe extern "C" {
     #[doc = " @brief     Free a clustering result\n\n @param [in] result     The result from a sampling algorithm"]
     pub fn cugraph_clustering_result_free(result: *mut cugraph_clustering_result_t);
 }
+#[doc = " @brief     Opaque labeling result type"]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct cugraph_labeling_result_t {
+    pub align_: i32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of cugraph_labeling_result_t"][::std::mem::size_of::<cugraph_labeling_result_t>() - 4usize];
+    ["Alignment of cugraph_labeling_result_t"][::std::mem::align_of::<cugraph_labeling_result_t>() - 4usize];
+    ["Offset of field: cugraph_labeling_result_t::align_"]
+        [::std::mem::offset_of!(cugraph_labeling_result_t, align_) - 0usize];
+};
+unsafe extern "C" {
+    #[doc = " @ingroup components\n @brief     Get the vertex ids from the labeling result\n\n @param [in]   result   The result from a labeling algorithm\n @return type erased array of vertex ids"]
+    pub fn cugraph_labeling_result_get_vertices(
+        result: *mut cugraph_labeling_result_t,
+    ) -> *mut cugraph_type_erased_device_array_view_t;
+}
+unsafe extern "C" {
+    #[doc = " @ingroup components\n @brief     Get the label values from the labeling result\n\n @param [in]   result   The result from a labeling algorithm\n @return type erased array of label values"]
+    pub fn cugraph_labeling_result_get_labels(
+        result: *mut cugraph_labeling_result_t,
+    ) -> *mut cugraph_type_erased_device_array_view_t;
+}
+unsafe extern "C" {
+    #[doc = " @ingroup components\n @brief     Free labeling result\n\n @param [in]   result   The result from a labeling algorithm"]
+    pub fn cugraph_labeling_result_free(result: *mut cugraph_labeling_result_t);
+}
+unsafe extern "C" {
+    #[doc = " @brief Labels each vertex in the input graph with its (weakly-connected-)component ID\n\n The input graph must be symmetric. Component IDs can be arbitrary integers (they can be\n non-consecutive and are not ordered by component size or any other criterion).\n\n @param [in]  handle      Handle for accessing resources\n @param [in]  graph       Pointer to graph\n @param [in]  do_expensive_check A flag to run expensive checks for input arguments (if set to\n `true`).\n @param [out] result      Opaque pointer to labeling results\n @param [out] error       Pointer to an error object storing details of any error.  Will\n                          be populated if error code is not CUGRAPH_SUCCESS"]
+    pub fn cugraph_weakly_connected_components(
+        handle: *const cugraph_resource_handle_t,
+        graph: *mut cugraph_graph_t,
+        do_expensive_check: bool_t,
+        result: *mut *mut cugraph_labeling_result_t,
+        error: *mut *mut cugraph_error_t,
+    ) -> cugraph_error_code_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Labels each vertex in the input graph with its (strongly-connected-)component ID\n\n The input graph may be asymmetric. Component IDs can be arbitrary integers (they can be\n non-consecutive and are not ordered by component size or any other criterion).\n\n @param [in]  handle      Handle for accessing resources\n @param [in]  graph       Pointer to graph\n @param [in]  do_expensive_check A flag to run expensive checks for input arguments (if set to\n `true`).\n @param [out] result      Opaque pointer to labeling results\n @param [out] error       Pointer to an error object storing details of any error.  Will\n                          be populated if error code is not CUGRAPH_SUCCESS"]
+    pub fn cugraph_strongly_connected_components(
+        handle: *const cugraph_resource_handle_t,
+        graph: *mut cugraph_graph_t,
+        do_expensive_check: bool_t,
+        result: *mut *mut cugraph_labeling_result_t,
+        error: *mut *mut cugraph_error_t,
+    ) -> cugraph_error_code_t;
+}
+#[doc = " @brief     Opaque simple cycles result type"]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct cugraph_simple_cycles_result_t {
+    pub align_: i32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of cugraph_simple_cycles_result_t"][::std::mem::size_of::<cugraph_simple_cycles_result_t>() - 4usize];
+    ["Alignment of cugraph_simple_cycles_result_t"][::std::mem::align_of::<cugraph_simple_cycles_result_t>() - 4usize];
+    ["Offset of field: cugraph_simple_cycles_result_t::align_"]
+        [::std::mem::offset_of!(cugraph_simple_cycles_result_t, align_) - 0usize];
+};
+unsafe extern "C" {
+    #[doc = " @ingroup components\n @brief     Get the flat concatenation of cycle vertex sequences\n\n Vertices of cycle @p i occupy\n [cycle_offsets[i], cycle_offsets[i + 1]) in this array, listed in cyclic order.\n Vertex ids are in user/external id space.\n\n @param [in]   result   The result from cugraph_simple_cycles\n @return type erased array of cycle vertex ids"]
+    pub fn cugraph_simple_cycles_result_get_cycle_vertices(
+        result: *mut cugraph_simple_cycles_result_t,
+    ) -> *mut cugraph_type_erased_device_array_view_t;
+}
+unsafe extern "C" {
+    #[doc = " @ingroup components\n @brief     Get CSR-style offsets into the cycle vertex array\n\n Device array of type SIZE_T with length (number of cycles on this GPU) + 1.\n\n @param [in]   result   The result from cugraph_simple_cycles\n @return type erased array of cycle offsets"]
+    pub fn cugraph_simple_cycles_result_get_cycle_offsets(
+        result: *mut cugraph_simple_cycles_result_t,
+    ) -> *mut cugraph_type_erased_device_array_view_t;
+}
+unsafe extern "C" {
+    #[doc = " @ingroup components\n @brief     Get the number of simple cycles stored on this GPU\n\n @param [in]   result   The result from cugraph_simple_cycles\n @return number of cycles on this GPU"]
+    pub fn cugraph_simple_cycles_result_get_num_cycles(result: *mut cugraph_simple_cycles_result_t) -> usize;
+}
+unsafe extern "C" {
+    #[doc = " @ingroup components\n @brief     Free simple cycles result\n\n @param [in]   result   The result from cugraph_simple_cycles"]
+    pub fn cugraph_simple_cycles_result_free(result: *mut cugraph_simple_cycles_result_t);
+}
+unsafe extern "C" {
+    #[doc = " @brief Enumerate simple cycles (elementary circuits) in a directed graph\n\n The algorithm is defined for directed (asymmetric) graphs. Symmetric graphs are not supported\n and are not rejected at the API boundary; results may be incorrect.\n\n This function is intended for small to moderate @p length_bound values (for example, no larger\n than 10).\n\n @param [in]  handle      Handle for accessing resources\n @param [in]  graph       Pointer to graph. NOTE: Graph storage may be transposed if required.\n @param [in]  seed_vertices Optional device array of seed vertex ids in user/external id space.\n                          Order does not matter. If NULL, all simple cycles with length <=\n                          @p length_bound are returned. If non-NULL, only cycles that contain at\n                          least one seed are returned. Multi-GPU: if any rank uses seed filtering,\n                          every rank must pass a non-NULL array; ranks with no local seeds pass\n                          an empty array (size 0), not NULL.\n @param [in]  length_bound Maximum cycle length (must be > 0).\n @param [in]  do_expensive_check A flag to run expensive checks for input arguments (if set to\n `true`).\n @param [out] result      Opaque pointer to simple cycles results\n @param [out] error       Pointer to an error object storing details of any error.  Will\n                          be populated if error code is not CUGRAPH_SUCCESS"]
+    pub fn cugraph_simple_cycles(
+        handle: *const cugraph_resource_handle_t,
+        graph: *mut cugraph_graph_t,
+        seed_vertices: *const cugraph_type_erased_device_array_view_t,
+        length_bound: usize,
+        do_expensive_check: bool_t,
+        result: *mut *mut cugraph_simple_cycles_result_t,
+        error: *mut *mut cugraph_error_t,
+    ) -> cugraph_error_code_t;
+}
 #[doc = " @brief       Opaque core number result type"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
@@ -1505,55 +1636,6 @@ unsafe extern "C" {
         core_result: *const cugraph_core_result_t,
         do_expensive_check: bool_t,
         result: *mut *mut cugraph_k_core_result_t,
-        error: *mut *mut cugraph_error_t,
-    ) -> cugraph_error_code_t;
-}
-#[doc = " @brief     Opaque labeling result type"]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub struct cugraph_labeling_result_t {
-    pub align_: i32,
-}
-#[allow(clippy::unnecessary_operation, clippy::identity_op)]
-const _: () = {
-    ["Size of cugraph_labeling_result_t"][::std::mem::size_of::<cugraph_labeling_result_t>() - 4usize];
-    ["Alignment of cugraph_labeling_result_t"][::std::mem::align_of::<cugraph_labeling_result_t>() - 4usize];
-    ["Offset of field: cugraph_labeling_result_t::align_"]
-        [::std::mem::offset_of!(cugraph_labeling_result_t, align_) - 0usize];
-};
-unsafe extern "C" {
-    #[doc = " @ingroup labeling\n @brief     Get the vertex ids from the labeling result\n\n @param [in]   result   The result from a labeling algorithm\n @return type erased array of vertex ids"]
-    pub fn cugraph_labeling_result_get_vertices(
-        result: *mut cugraph_labeling_result_t,
-    ) -> *mut cugraph_type_erased_device_array_view_t;
-}
-unsafe extern "C" {
-    #[doc = " @ingroup labeling\n @brief     Get the label values from the labeling result\n\n @param [in]   result   The result from a labeling algorithm\n @return type erased array of label values"]
-    pub fn cugraph_labeling_result_get_labels(
-        result: *mut cugraph_labeling_result_t,
-    ) -> *mut cugraph_type_erased_device_array_view_t;
-}
-unsafe extern "C" {
-    #[doc = " @ingroup labeling\n @brief     Free labeling result\n\n @param [in]   result   The result from a labeling algorithm"]
-    pub fn cugraph_labeling_result_free(result: *mut cugraph_labeling_result_t);
-}
-unsafe extern "C" {
-    #[doc = " @brief Labels each vertex in the input graph with its (weakly-connected-)component ID\n\n The input graph must be symmetric. Component IDs can be arbitrary integers (they can be\n non-consecutive and are not ordered by component size or any other criterion).\n\n @param [in]  handle      Handle for accessing resources\n @param [in]  graph       Pointer to graph\n @param [in]  do_expensive_check A flag to run expensive checks for input arguments (if set to\n `true`).\n @param [out] result      Opaque pointer to labeling results\n @param [out] error       Pointer to an error object storing details of any error.  Will\n                          be populated if error code is not CUGRAPH_SUCCESS"]
-    pub fn cugraph_weakly_connected_components(
-        handle: *const cugraph_resource_handle_t,
-        graph: *mut cugraph_graph_t,
-        do_expensive_check: bool_t,
-        result: *mut *mut cugraph_labeling_result_t,
-        error: *mut *mut cugraph_error_t,
-    ) -> cugraph_error_code_t;
-}
-unsafe extern "C" {
-    #[doc = " @brief Labels each vertex in the input graph with its (strongly-connected-)component ID\n\n The input graph may be asymmetric. Component IDs can be arbitrary integers (they can be\n non-consecutive and are not ordered by component size or any other criterion).\n\n @param [in]  handle      Handle for accessing resources\n @param [in]  graph       Pointer to graph\n @param [in]  do_expensive_check A flag to run expensive checks for input arguments (if set to\n `true`).\n @param [out] result      Opaque pointer to labeling results\n @param [out] error       Pointer to an error object storing details of any error.  Will\n                          be populated if error code is not CUGRAPH_SUCCESS"]
-    pub fn cugraph_strongly_connected_components(
-        handle: *const cugraph_resource_handle_t,
-        graph: *mut cugraph_graph_t,
-        do_expensive_check: bool_t,
-        result: *mut *mut cugraph_labeling_result_t,
         error: *mut *mut cugraph_error_t,
     ) -> cugraph_error_code_t;
 }
@@ -1865,6 +1947,11 @@ pub const cugraph_temporal_sampling_comparison_t_MONOTONICALLY_DECREASING: cugra
 pub const cugraph_temporal_sampling_comparison_t_LAST: cugraph_temporal_sampling_comparison_t = 4;
 #[doc = " @brief   Enumeration for temporal comparison options"]
 pub type cugraph_temporal_sampling_comparison_t = ::std::os::raw::c_uint;
+pub const cugraph_neighbor_selection_t_CUGRAPH_NEIGHBOR_SELECTION_RANDOM: cugraph_neighbor_selection_t = 0;
+#[doc = " Uniform without biases, biased with biases"]
+pub const cugraph_neighbor_selection_t_CUGRAPH_NEIGHBOR_SELECTION_LAST: cugraph_neighbor_selection_t = 1;
+#[doc = " @brief Selects neighbors from the set that satisfies the sampling filters."]
+pub type cugraph_neighbor_selection_t = ::std::os::raw::c_uint;
 pub const cugraph_compression_type_t_COO: cugraph_compression_type_t = 0;
 #[doc = " Outputs in COO format.  Default."]
 pub const cugraph_compression_type_t_CSR: cugraph_compression_type_t = 1;
@@ -1922,22 +2009,61 @@ unsafe extern "C" {
     pub fn cugraph_sampling_set_dedupe_sources(options: *mut cugraph_sampling_options_t, value: bool_t);
 }
 unsafe extern "C" {
-    #[doc = " @ingroup samplingC\n @brief Set temporal sampling to use associated comparision.\n\n @param options - opaque pointer to the sampling options\n @param comparison - Comparison value to assign to the option"]
+    #[doc = " @ingroup samplingC\n @brief Set temporal sampling comparison (increasing vs decreasing).\n\n Enables temporal sampling. Direction (strict vs monotonic, increasing vs decreasing)\n is independent of cugraph_sampling_set_fixed_window.\n\n @param options - opaque pointer to the sampling options\n @param comparison - Comparison value to assign to the option"]
     pub fn cugraph_sampling_set_temporal_sampling_comparison(
         options: *mut cugraph_sampling_options_t,
         comparison: cugraph_temporal_sampling_comparison_t,
     );
 }
 unsafe extern "C" {
+    #[doc = " @ingroup samplingC\n @brief Clear temporal sampling comparison, disabling temporal sampling.\n\n @param options - opaque pointer to the sampling options"]
+    pub fn cugraph_sampling_clear_temporal_sampling_comparison(options: *mut cugraph_sampling_options_t);
+}
+unsafe extern "C" {
+    #[doc = " @ingroup samplingC\n @brief Set neighbor selection mode.\n\n @param options - opaque pointer to the sampling options\n @param selection - RANDOM or LAST"]
+    pub fn cugraph_sampling_set_neighbor_selection(
+        options: *mut cugraph_sampling_options_t,
+        selection: cugraph_neighbor_selection_t,
+    );
+}
+unsafe extern "C" {
+    #[doc = " @ingroup samplingC\n @brief Keep each seed's original time window at every hop (temporal only).\n\n When TRUE, sampled edge times are not used as the next hop's frontier bound.\n Orthogonal to cugraph_sampling_set_temporal_sampling_comparison (increasing vs\n decreasing). Default is FALSE.\n\n @param options - opaque pointer to the sampling options\n @param value - Boolean value to assign to the option"]
+    pub fn cugraph_sampling_set_fixed_window(options: *mut cugraph_sampling_options_t, value: bool_t);
+}
+unsafe extern "C" {
     #[doc = " @ingroup samplingC\n @brief   Set flag to perform disjoint sampling\n\n Note: This flag is not supported in the current implementation.\n\n @param options - opaque pointer to the sampling options\n @param value - Boolean value to assign to the option"]
     pub fn cugraph_sampling_set_disjoint_sampling(options: *mut cugraph_sampling_options_t, value: bool_t);
+}
+unsafe extern "C" {
+    #[doc = " @ingroup samplingC\n @brief When TRUE and edge_biases is NULL, biased sampling uses graph edge weights as biases.\n\n When FALSE (default), a NULL edge_biases argument means uniform RANDOM selection.\n Ignored when a non-NULL edge_biases view is provided to cugraph_neighbor_sample.\n\n @param options - opaque pointer to the sampling options\n @param value - Boolean value to assign to the option"]
+    pub fn cugraph_sampling_set_use_edge_weights_as_biases(options: *mut cugraph_sampling_options_t, value: bool_t);
 }
 unsafe extern "C" {
     #[doc = " @ingroup samplingC\n @brief     Free sampling options object\n\n @param [in]   options   Opaque pointer to sampling object"]
     pub fn cugraph_sampling_options_free(options: *mut cugraph_sampling_options_t);
 }
 unsafe extern "C" {
-    #[doc = " @brief     Homogeneous Uniform Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n  * @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
+    #[doc = " @brief Unified homogeneous/heterogeneous and temporal/non-temporal neighborhood sampling.\n\n RANDOM selection samples according to @p edge_biases when provided. If @p edge_biases is NULL,\n sampling is uniform unless cugraph_sampling_set_use_edge_weights_as_biases has been set, in which\n case graph edge weights are used as biases (the graph must be weighted). LAST (PyG\n temporal_strategy='last') selects the last-n temporally eligible edges\n along the walk order: later times for increasing comparisons, earlier times (last in\n decreasing order) for decreasing comparisons. An edge start time equal to\n numeric_limits<time_stamp_t>::lowest() is ranked by a uniform key in [1, 2) instead, so an edge\n type stored entirely as that sentinel is a uniform sample of its fanout. An edge type must\n not mix that sentinel with real timestamps. When do_expensive_check is true, heterogeneous\n LAST sampling rejects a type that does. LAST requires\n temporal sampling, ignores edge biases, and rejects with-replacement. int32 start times\n rank exactly over the full signed range; int64 ranks exactly on [-2^52, 2^52 - 1] (typical unix\n seconds/milliseconds/microseconds). Beyond that, int64 ordering is preserved but values\n may tie, so fanout edges are still returned yet the chosen set may be wrong when more\n than fanout K eligible edges on one source share the same rank. Equal timestamps always\n tie.\n\n Sampling is non-temporal unless cugraph_sampling_set_temporal_sampling_comparison has been\n called on @p sampling_options; all temporal arguments must then be NULL. When temporal, an edge\n start time equal to numeric_limits<time_stamp_t>::lowest() means the\n edge has no time: it passes the temporal filter, and unless fixed_window is set the next\n frontier bound stays at the source's current bound instead of adopting that sentinel.\n cugraph_sampling_set_fixed_window(TRUE) reapplies each seed's original window at every hop\n instead of propagating sampled edge times; it is orthogonal to increasing vs decreasing.\n Sampling is homogeneous when @p num_edge_types is 1; otherwise @p fan_out contains one value per\n (hop, edge type). When @p vertex_type_offsets is NULL, all vertices are treated as a single\n vertex type.\n\n @param [in] handle Handle for accessing resources.\n @param [in,out] rng_state State of the random number generator, updated for RANDOM selection.\n @param [in] graph Graph to sample. It may be transposed internally.\n @param [in] edge_biases Optional edge biases. NULL means uniform RANDOM selection unless\n cugraph_sampling_set_use_edge_weights_as_biases is TRUE.\n @param [in] start_vertices Device array of starting vertices.\n @param [in] starting_vertex_start_times Optional per-seed lower time-window bounds.\n @param [in] starting_vertex_end_times Optional per-seed upper time-window bounds.\n @param [in] starting_vertex_label_offsets Optional offsets defining labels in the seed list.\n @param [in] vertex_type_offsets Optional vertex-type offsets, required for heterogeneous output\n processing.\n @param [in] fan_out Host array defining fanout per hop (and per edge type when heterogeneous).\n @param [in] num_edge_types Number of edge types. Use 1 for homogeneous sampling.\n @param [in] sampling_options Sampling options. Temporal sampling is enabled by\n cugraph_sampling_set_temporal_sampling_comparison; neighbor selection defaults to RANDOM and may\n be set with cugraph_sampling_set_neighbor_selection; fixed_window defaults to FALSE and may be\n set with cugraph_sampling_set_fixed_window.\n @param [in] do_expensive_check Whether to perform expensive input validation.\n @param [out] result Sampling result.\n @param [out] error Error details on failure.\n @return Error code."]
+    pub fn cugraph_neighbor_sample(
+        handle: *const cugraph_resource_handle_t,
+        rng_state: *mut cugraph_rng_state_t,
+        graph: *mut cugraph_graph_t,
+        edge_biases: *const cugraph_edge_property_view_t,
+        start_vertices: *const cugraph_type_erased_device_array_view_t,
+        starting_vertex_start_times: *const cugraph_type_erased_device_array_view_t,
+        starting_vertex_end_times: *const cugraph_type_erased_device_array_view_t,
+        starting_vertex_label_offsets: *const cugraph_type_erased_device_array_view_t,
+        vertex_type_offsets: *const cugraph_type_erased_device_array_view_t,
+        fan_out: *const cugraph_type_erased_host_array_view_t,
+        num_edge_types: ::std::os::raw::c_int,
+        sampling_options: *const cugraph_sampling_options_t,
+        do_expensive_check: bool_t,
+        result: *mut *mut cugraph_sample_result_t,
+        error: *mut *mut cugraph_error_t,
+    ) -> cugraph_error_code_t;
+}
+unsafe extern "C" {
+    #[doc = " @deprecated Use cugraph_neighbor_sample instead.\n @brief     Homogeneous Uniform Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n  * @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
     pub fn cugraph_homogeneous_uniform_neighbor_sample(
         handle: *const cugraph_resource_handle_t,
         rng_state: *mut cugraph_rng_state_t,
@@ -1952,7 +2078,7 @@ unsafe extern "C" {
     ) -> cugraph_error_code_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief     Homogeneous Biased Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n  * @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  edge_biases  Device array of edge biases to use for sampling.  If NULL\n use the edge weight as the bias. If set to NULL, edges will be sampled uniformly.\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
+    #[doc = " @deprecated Use cugraph_neighbor_sample instead.\n @brief     Homogeneous Biased Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n  * @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  edge_biases  Device array of edge biases to use for sampling.  If NULL\n use the edge weight as the bias. If set to NULL, edges will be sampled uniformly.\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
     pub fn cugraph_homogeneous_biased_neighbor_sample(
         handle: *const cugraph_resource_handle_t,
         rng_state: *mut cugraph_rng_state_t,
@@ -1968,7 +2094,7 @@ unsafe extern "C" {
     ) -> cugraph_error_code_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief     Heterogeneous Uniform Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n  * @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  vertex_type_offsets Device array of the offsets for each vertex type in the\n graph.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  num_edge_types Number of edge types where a value of 1 translates to homogeneous\n neighbor sample whereas a value greater than 1 translates to heterogeneous neighbor sample.\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
+    #[doc = " @deprecated Use cugraph_neighbor_sample instead.\n @brief     Heterogeneous Uniform Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n  * @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  vertex_type_offsets Device array of the offsets for each vertex type in the\n graph.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  num_edge_types Number of edge types where a value of 1 translates to homogeneous\n neighbor sample whereas a value greater than 1 translates to heterogeneous neighbor sample.\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
     pub fn cugraph_heterogeneous_uniform_neighbor_sample(
         handle: *const cugraph_resource_handle_t,
         rng_state: *mut cugraph_rng_state_t,
@@ -1985,7 +2111,7 @@ unsafe extern "C" {
     ) -> cugraph_error_code_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief     Heterogeneous Biased Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n  * @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  edge_biases  Device array of edge biases to use for sampling.  If NULL\n use the edge weight as the bias. If set to NULL, edges will be sampled uniformly.\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  vertex_type_offsets Device array of the offsets for each vertex type in the\n graph.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  num_edge_types Number of edge types where a value of 1 translates to homogeneous\n neighbor sample whereas a value greater than 1 translates to heterogeneous neighbor sample.\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
+    #[doc = " @deprecated Use cugraph_neighbor_sample instead.\n @brief     Heterogeneous Biased Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n  * @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  edge_biases  Device array of edge biases to use for sampling.  If NULL\n use the edge weight as the bias. If set to NULL, edges will be sampled uniformly.\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  vertex_type_offsets Device array of the offsets for each vertex type in the\n graph.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  num_edge_types Number of edge types where a value of 1 translates to homogeneous\n neighbor sample whereas a value greater than 1 translates to heterogeneous neighbor sample.\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
     pub fn cugraph_heterogeneous_biased_neighbor_sample(
         handle: *const cugraph_resource_handle_t,
         rng_state: *mut cugraph_rng_state_t,
@@ -2003,14 +2129,15 @@ unsafe extern "C" {
     ) -> cugraph_error_code_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief     Homogeneous Uniform Temporal Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n\n Temporal sampling considers the time associated with the edges.  For example, if we start at\n vertex v1 and sample an edge that takes us to vertex v2 at time t1, when we sample in the next\n hop from vertex v2, we want to consider only edges that occur after time t1.\n\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  temporal_property_name Name associated with the edge property in the graph that\n should be used as the time.  Currently unused.\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_times Optional device span of times associated with each starting\n vertex for the sampling.\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
+    #[doc = " @deprecated Use cugraph_neighbor_sample instead.\n @brief     Homogeneous Uniform Temporal Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n\n Temporal sampling considers the time associated with the edges. For increasing walks, if we\n start at vertex v1 and sample an edge that takes us to vertex v2 at time t1, when we sample in\n the next hop from vertex v2 we consider only edges that occur after time t1; for decreasing\n walks the restriction is to edges that occur before time t1.\n\n Each seed may also supply an optional closed time window via @p starting_vertex_start_times and\n @p starting_vertex_end_times. Eligible edge times must lie in that window for the entire walk.\n The window bounds additionally determine the hop-0 frontier: increasing walks begin at the\n start bound (or -inf if omitted), while decreasing walks begin at the end bound (or +inf if\n omitted). See the parameter docs below for details.\n\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  temporal_property_name Name associated with the edge property in the graph that\n should be used as the time.  Currently unused.\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_start_times Optional device array of per-seed lower bounds of the\n time window. Edge times must be >= this value when present. Either or both of\n @p starting_vertex_start_times and @p starting_vertex_end_times may be NULL (unbounded on that\n side). When both are provided, each start time must be <= the corresponding end time.\n\n For increasing walks (STRICTLY_INCREASING / MONOTONICALLY_INCREASING), the hop-0 frontier\n originates at this time (or is unbounded below if NULL), so this array is both the window's\n lower bound and the initial frontier time.\n\n For decreasing walks (STRICTLY_DECREASING / MONOTONICALLY_DECREASING), the hop-0 frontier\n originates at @p starting_vertex_end_times instead (or is unbounded above if that is NULL), and\n this array remains only the window's lower bound (a floor on eligible edge times). Providing\n only @p starting_vertex_start_times on a decreasing walk therefore yields a window [start, +inf)\n whose frontier begins at +inf.\n @param [in]  starting_vertex_end_times Optional device array of per-seed upper bounds of the\n time window. Edge times must be <= this value when present. See @p starting_vertex_start_times\n for optionality and the increasing/decreasing role reversal: for decreasing walks this array is\n both the window's upper bound and the hop-0 frontier time; for increasing walks it is only the\n upper bound (a ceiling).\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
     pub fn cugraph_homogeneous_uniform_temporal_neighbor_sample(
         handle: *const cugraph_resource_handle_t,
         rng_state: *mut cugraph_rng_state_t,
         graph: *mut cugraph_graph_t,
         temporal_property_name: *const ::std::os::raw::c_char,
         start_vertices: *const cugraph_type_erased_device_array_view_t,
-        starting_vertex_times: *const cugraph_type_erased_device_array_view_t,
+        starting_vertex_start_times: *const cugraph_type_erased_device_array_view_t,
+        starting_vertex_end_times: *const cugraph_type_erased_device_array_view_t,
         starting_vertex_label_offsets: *const cugraph_type_erased_device_array_view_t,
         fan_out: *const cugraph_type_erased_host_array_view_t,
         sampling_options: *const cugraph_sampling_options_t,
@@ -2020,7 +2147,7 @@ unsafe extern "C" {
     ) -> cugraph_error_code_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief     Homogeneous Biased Temporal Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n\n Temporal sampling considers the time associated with the edges.  For example, if we start at\n vertex v1 and sample an edge that takes us to vertex v2 at time t1, when we sample in the next\n hop from vertex v2, we want to consider only edges that occur after time t1.\n\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  temporal_property_name Name associated with the edge property in the graph that\n should be used as the time.  Currently unused.\n @param [in]  edge_biases  Device array of edge biases to use for sampling.  If NULL\n use the edge weight as the bias. If set to NULL, edges will be sampled uniformly.\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_times Optional device span of times associated with each starting\n vertex for the sampling.\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
+    #[doc = " @deprecated Use cugraph_neighbor_sample instead.\n @brief     Homogeneous Biased Temporal Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n\n Temporal sampling considers the time associated with the edges. For increasing walks, if we\n start at vertex v1 and sample an edge that takes us to vertex v2 at time t1, when we sample in\n the next hop from vertex v2 we consider only edges that occur after time t1; for decreasing\n walks the restriction is to edges that occur before time t1.\n\n Each seed may also supply an optional closed time window via @p starting_vertex_start_times and\n @p starting_vertex_end_times. Eligible edge times must lie in that window for the entire walk.\n The window bounds additionally determine the hop-0 frontier: increasing walks begin at the\n start bound (or -inf if omitted), while decreasing walks begin at the end bound (or +inf if\n omitted). See the parameter docs below for details.\n\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  temporal_property_name Name associated with the edge property in the graph that\n should be used as the time.  Currently unused.\n @param [in]  edge_biases  Device array of edge biases to use for sampling.  If NULL\n use the edge weight as the bias. If set to NULL, edges will be sampled uniformly.\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_start_times Optional device array of per-seed lower bounds of the\n time window. Edge times must be >= this value when present. Either or both of\n @p starting_vertex_start_times and @p starting_vertex_end_times may be NULL (unbounded on that\n side). When both are provided, each start time must be <= the corresponding end time.\n\n For increasing walks (STRICTLY_INCREASING / MONOTONICALLY_INCREASING), the hop-0 frontier\n originates at this time (or is unbounded below if NULL), so this array is both the window's\n lower bound and the initial frontier time.\n\n For decreasing walks (STRICTLY_DECREASING / MONOTONICALLY_DECREASING), the hop-0 frontier\n originates at @p starting_vertex_end_times instead (or is unbounded above if that is NULL), and\n this array remains only the window's lower bound (a floor on eligible edge times). Providing\n only @p starting_vertex_start_times on a decreasing walk therefore yields a window [start, +inf)\n whose frontier begins at +inf.\n @param [in]  starting_vertex_end_times Optional device array of per-seed upper bounds of the\n time window. Edge times must be <= this value when present. See @p starting_vertex_start_times\n for optionality and the increasing/decreasing role reversal: for decreasing walks this array is\n both the window's upper bound and the hop-0 frontier time; for increasing walks it is only the\n upper bound (a ceiling).\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
     pub fn cugraph_homogeneous_biased_temporal_neighbor_sample(
         handle: *const cugraph_resource_handle_t,
         rng_state: *mut cugraph_rng_state_t,
@@ -2028,7 +2155,8 @@ unsafe extern "C" {
         temporal_property_name: *const ::std::os::raw::c_char,
         edge_biases: *const cugraph_edge_property_view_t,
         start_vertices: *const cugraph_type_erased_device_array_view_t,
-        starting_vertex_times: *const cugraph_type_erased_device_array_view_t,
+        starting_vertex_start_times: *const cugraph_type_erased_device_array_view_t,
+        starting_vertex_end_times: *const cugraph_type_erased_device_array_view_t,
         starting_vertex_label_offsets: *const cugraph_type_erased_device_array_view_t,
         fan_out: *const cugraph_type_erased_host_array_view_t,
         sampling_options: *const cugraph_sampling_options_t,
@@ -2038,14 +2166,15 @@ unsafe extern "C" {
     ) -> cugraph_error_code_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief     Heterogeneous Uniform Temporal Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n\n Temporal sampling considers the time associated with the edges.  For example, if we start at\n vertex v1 and sample an edge that takes us to vertex v2 at time t1, when we sample in the next\n hop from vertex v2, we want to consider only edges that occur after time t1.\n\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  temporal_property_name Name associated with the edge property in the graph that\n should be used as the time.  Currently unused.\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_times Optional device span of times associated with each starting\n vertex for the sampling.\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  vertex_type_offsets Device array of the offsets for each vertex type in the\n graph.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  num_edge_types Number of edge types where a value of 1 translates to homogeneous\n neighbor sample whereas a value greater than 1 translates to heterogeneous neighbor sample.\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
+    #[doc = " @deprecated Use cugraph_neighbor_sample instead.\n @brief     Heterogeneous Uniform Temporal Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n\n Temporal sampling considers the time associated with the edges. For increasing walks, if we\n start at vertex v1 and sample an edge that takes us to vertex v2 at time t1, when we sample in\n the next hop from vertex v2 we consider only edges that occur after time t1; for decreasing\n walks the restriction is to edges that occur before time t1.\n\n Each seed may also supply an optional closed time window via @p starting_vertex_start_times and\n @p starting_vertex_end_times. Eligible edge times must lie in that window for the entire walk.\n The window bounds additionally determine the hop-0 frontier: increasing walks begin at the\n start bound (or -inf if omitted), while decreasing walks begin at the end bound (or +inf if\n omitted). See the parameter docs below for details.\n\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  temporal_property_name Name associated with the edge property in the graph that\n should be used as the time.  Currently unused.\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_start_times Optional device array of per-seed lower bounds of the\n time window. Edge times must be >= this value when present. Either or both of\n @p starting_vertex_start_times and @p starting_vertex_end_times may be NULL (unbounded on that\n side). When both are provided, each start time must be <= the corresponding end time.\n\n For increasing walks (STRICTLY_INCREASING / MONOTONICALLY_INCREASING), the hop-0 frontier\n originates at this time (or is unbounded below if NULL), so this array is both the window's\n lower bound and the initial frontier time.\n\n For decreasing walks (STRICTLY_DECREASING / MONOTONICALLY_DECREASING), the hop-0 frontier\n originates at @p starting_vertex_end_times instead (or is unbounded above if that is NULL), and\n this array remains only the window's lower bound (a floor on eligible edge times). Providing\n only @p starting_vertex_start_times on a decreasing walk therefore yields a window [start, +inf)\n whose frontier begins at +inf.\n @param [in]  starting_vertex_end_times Optional device array of per-seed upper bounds of the\n time window. Edge times must be <= this value when present. See @p starting_vertex_start_times\n for optionality and the increasing/decreasing role reversal: for decreasing walks this array is\n both the window's upper bound and the hop-0 frontier time; for increasing walks it is only the\n upper bound (a ceiling).\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  vertex_type_offsets Device array of the offsets for each vertex type in the\n graph.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  num_edge_types Number of edge types where a value of 1 translates to homogeneous\n neighbor sample whereas a value greater than 1 translates to heterogeneous neighbor sample.\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
     pub fn cugraph_heterogeneous_uniform_temporal_neighbor_sample(
         handle: *const cugraph_resource_handle_t,
         rng_state: *mut cugraph_rng_state_t,
         graph: *mut cugraph_graph_t,
         temporal_property_name: *const ::std::os::raw::c_char,
         start_vertices: *const cugraph_type_erased_device_array_view_t,
-        starting_vertex_times: *const cugraph_type_erased_device_array_view_t,
+        starting_vertex_start_times: *const cugraph_type_erased_device_array_view_t,
+        starting_vertex_end_times: *const cugraph_type_erased_device_array_view_t,
         starting_vertex_label_offsets: *const cugraph_type_erased_device_array_view_t,
         vertex_type_offsets: *const cugraph_type_erased_device_array_view_t,
         fan_out: *const cugraph_type_erased_host_array_view_t,
@@ -2057,7 +2186,7 @@ unsafe extern "C" {
     ) -> cugraph_error_code_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief     Heterogeneous Biased Temporal Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n\n Temporal sampling considers the time associated with the edges.  For example, if we start at\n vertex v1 and sample an edge that takes us to vertex v2 at time t1, when we sample in the next\n hop from vertex v2, we want to consider only edges that occur after time t1.\n\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  temporal_property_name Name associated with the edge property in the graph that\n should be used as the time.  Currently unused.\n @param [in]  edge_biases  Device array of edge biases to use for sampling.  If NULL\n use the edge weight as the bias. If set to NULL, edges will be sampled uniformly.\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_times Optional device span of times associated with each starting\n vertex for the sampling.\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  vertex_type_offsets Device array of the offsets for each vertex type in the\n graph.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  num_edge_types Number of edge types where a value of 1 translates to homogeneous\n neighbor sample whereas a value greater than 1 translates to heterogeneous neighbor sample.\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
+    #[doc = " @deprecated Use cugraph_neighbor_sample instead.\n @brief     Heterogeneous Biased Temporal Neighborhood Sampling\n\n Returns a sample of the neighborhood around specified start vertices and fan_out.\n The neighborhood is sampled uniformly.\n\n Temporal sampling considers the time associated with the edges. For increasing walks, if we\n start at vertex v1 and sample an edge that takes us to vertex v2 at time t1, when we sample in\n the next hop from vertex v2 we consider only edges that occur after time t1; for decreasing\n walks the restriction is to edges that occur before time t1.\n\n Each seed may also supply an optional closed time window via @p starting_vertex_start_times and\n @p starting_vertex_end_times. Eligible edge times must lie in that window for the entire walk.\n The window bounds additionally determine the hop-0 frontier: increasing walks begin at the\n start bound (or -inf if omitted), while decreasing walks begin at the end bound (or +inf if\n omitted). See the parameter docs below for details.\n\n Optionally, each start vertex can be associated with a label, allowing the caller to specify\n multiple batches of sampling requests in the same function call - which should improve GPU\n utilization.\n\n If label is NULL then all start vertices will be considered part of the same batch and the\n return value will not have a label column.\n\n @param [in]  handle       Handle for accessing resources\n @param [in,out] rng_state State of the random number generator, updated with each call\n @param [in]  graph        Pointer to graph.  NOTE: Graph might be modified if the storage\n                           needs to be transposed\n @param [in]  temporal_property_name Name associated with the edge property in the graph that\n should be used as the time.  Currently unused.\n @param [in]  edge_biases  Device array of edge biases to use for sampling.  If NULL\n use the edge weight as the bias. If set to NULL, edges will be sampled uniformly.\n @param [in]  start_vertices Device array of start vertices for the sampling\n @param [in]  starting_vertex_start_times Optional device array of per-seed lower bounds of the\n time window. Edge times must be >= this value when present. Either or both of\n @p starting_vertex_start_times and @p starting_vertex_end_times may be NULL (unbounded on that\n side). When both are provided, each start time must be <= the corresponding end time.\n\n For increasing walks (STRICTLY_INCREASING / MONOTONICALLY_INCREASING), the hop-0 frontier\n originates at this time (or is unbounded below if NULL), so this array is both the window's\n lower bound and the initial frontier time.\n\n For decreasing walks (STRICTLY_DECREASING / MONOTONICALLY_DECREASING), the hop-0 frontier\n originates at @p starting_vertex_end_times instead (or is unbounded above if that is NULL), and\n this array remains only the window's lower bound (a floor on eligible edge times). Providing\n only @p starting_vertex_start_times on a decreasing walk therefore yields a window [start, +inf)\n whose frontier begins at +inf.\n @param [in]  starting_vertex_end_times Optional device array of per-seed upper bounds of the\n time window. Edge times must be <= this value when present. See @p starting_vertex_start_times\n for optionality and the increasing/decreasing role reversal: for decreasing walks this array is\n both the window's upper bound and the hop-0 frontier time; for increasing walks it is only the\n upper bound (a ceiling).\n @param [in]  starting_vertex_label_offsets Device array of the offsets for each label in\n the seed list. This parameter is only used with the retain_seeds option.\n @param [in]  vertex_type_offsets Device array of the offsets for each vertex type in the\n graph.\n @param [in]  fan_out       Host array defining the fan out at each step in the sampling\n algorithm. We only support fan_out values of type INT32\n @param [in]  num_edge_types Number of edge types where a value of 1 translates to homogeneous\n neighbor sample whereas a value greater than 1 translates to heterogeneous neighbor sample.\n @param [in]  sampling_options\n                           Opaque pointer defining the sampling options.\n @param [in]  do_expensive_check\n                           A flag to run expensive checks for input arguments (if set to true)\n @param [out]  result      Output from the uniform_neighbor_sample call\n @param [out] error        Pointer to an error object storing details of any error.  Will\n                           be populated if error code is not CUGRAPH_SUCCESS\n @return error code"]
     pub fn cugraph_heterogeneous_biased_temporal_neighbor_sample(
         handle: *const cugraph_resource_handle_t,
         rng_state: *mut cugraph_rng_state_t,
@@ -2065,7 +2194,8 @@ unsafe extern "C" {
         temporal_property_name: *const ::std::os::raw::c_char,
         edge_biases: *const cugraph_edge_property_view_t,
         start_vertices: *const cugraph_type_erased_device_array_view_t,
-        starting_vertex_times: *const cugraph_type_erased_device_array_view_t,
+        starting_vertex_start_times: *const cugraph_type_erased_device_array_view_t,
+        starting_vertex_end_times: *const cugraph_type_erased_device_array_view_t,
         starting_vertex_label_offsets: *const cugraph_type_erased_device_array_view_t,
         vertex_type_offsets: *const cugraph_type_erased_device_array_view_t,
         fan_out: *const cugraph_type_erased_host_array_view_t,

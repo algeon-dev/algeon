@@ -5,7 +5,6 @@
 #include <cuda/iterator>
 #include <thrust/copy.h>
 #include <thrust/count.h>
-#include <thrust/iterator/constant_iterator.h>
 #include <thrust/scatter.h>
 
 using namespace cudf_rust::join;
@@ -37,7 +36,7 @@ struct equals_flag {
 void validate_hash_left_match_context(hash_left_match_state_owner const& owner,
                                       cudf_exec_context const& exec)
 {
-  CUDF_EXPECTS(owner.device == exec.device && owner.stream == exec.stream.value() &&
+  CUDF_EXPECTS(owner.device == exec.device && owner.stream == exec.stream.get() &&
                  owner.mr_raw == exec.mr_raw,
                "hash left match state requires its original device, stream and memory resource");
 }
@@ -63,7 +62,7 @@ cudf_status_t cudf_hash_left_match_state_create_ex(cudf_table_view_handle left_k
     auto const& left            = *reinterpret_cast<cudf::table_view*>(left_keys);
     auto owner                  = std::make_unique<hash_left_match_state_owner>();
     owner->device               = exec->device;
-    owner->stream               = exec->stream.value();
+    owner->stream               = exec->stream.get();
     owner->mr_raw               = exec->mr_raw;
     owner->upstream_mr_lifetime = exec->mr_lifetime;
     owner->stream_lifetime      = exec->stream_lifetime;
@@ -77,7 +76,7 @@ cudf_status_t cudf_hash_left_match_state_create_ex(cudf_table_view_handle left_k
       static_cast<std::size_t>(left.num_rows()), exec->stream, *owner->observed_mr_ref);
     if (!owner->matched->is_empty()) {
       CUDF_CUDA_TRY(cudaMemsetAsync(
-        owner->matched->data(), 0, owner->matched->size() * sizeof(bool), exec->stream.value()));
+        owner->matched->data(), 0, owner->matched->size() * sizeof(bool), exec->stream.get()));
     }
     *out = reinterpret_cast<cudf_hash_left_match_state_handle>(owner.release());
     return CUDF_SUCCESS;
@@ -103,11 +102,11 @@ cudf_status_t cudf_hash_left_match_state_consume_ex(cudf_hash_left_match_state_h
     if (right.num_rows() == 0 || owner.matched->is_empty()) { return CUDF_SUCCESS; }
     // The pair's second map holds build (left) row indices; both maps are
     // freed on this stream after the scatter is ordered behind them.
-    auto const indices = owner.join->inner_join(right, std::nullopt, exec->stream, *exec->mr);
+    auto const indices = owner.join->inner_join(right, std::nullopt, exec->stream, exec_mrs(*exec));
     auto const& left_indices = *indices.second;
     thrust::scatter(rmm::exec_policy_nosync(exec->stream, *exec->mr),
-                    thrust::make_constant_iterator(true),
-                    thrust::make_constant_iterator(true) + left_indices.size(),
+                    cuda::make_constant_iterator(true),
+                    cuda::make_constant_iterator(true) + left_indices.size(),
                     left_indices.begin(),
                     owner.matched->begin());
     return CUDF_SUCCESS;
@@ -203,7 +202,7 @@ cudf_status_t cudf_hash_left_match_state_materialize_indices_ex(
                       indices->begin(),
                       equals_flag{!*owner.sealed_anti});
     }
-    *out = cudf_release_column_handle(release_join_index_column(std::move(indices)),
+    *out = cudf_release_column_handle(release_join_index_column(std::move(indices), *exec),
                                       cudf_capture_exec_provenance(*exec));
     return CUDF_SUCCESS;
   }

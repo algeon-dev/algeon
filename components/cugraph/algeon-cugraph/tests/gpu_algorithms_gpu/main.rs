@@ -144,6 +144,14 @@ fn gpu_cases_1() {
             "temporal_neighbor_sampling_rejects_start_time_length_mismatch",
             temporal_neighbor_sampling_rejects_start_time_length_mismatch,
         ),
+        (
+            "neighbor_sampling_on_graph_without_edge_times_stays_non_temporal",
+            neighbor_sampling_on_graph_without_edge_times_stays_non_temporal,
+        ),
+        (
+            "temporal_neighbor_sampling_walks_away_from_the_seed_time",
+            temporal_neighbor_sampling_walks_away_from_the_seed_time,
+        ),
         ("bfs_rejects_vertex_selection_all", bfs_rejects_vertex_selection_all),
     ]);
 }
@@ -887,7 +895,8 @@ fn temporal_neighbor_sampling_is_callable_with_start_times() {
     let _guard = common::cudf::cuda_test_serial_guard();
     let handle = test_handle();
     let entered = handle.enter("temporal_neighbor_sampling_is_callable_with_start_times").expect("entered");
-    let params = neighbor_sampling_params();
+    let mut params = neighbor_sampling_params();
+    params.options.disjoint_sampling = true;
 
     let (mut graph, starts, vertex_times) = neighbor_sampling_fixture(&entered);
     let starts_view = starts.view().expect("starts_view");
@@ -949,6 +958,93 @@ fn temporal_neighbor_sampling_rejects_start_time_length_mismatch() {
 
     assert_eq!(err.kind(), cugraph::ErrorKind::InvalidInput);
     assert_eq!(err.operation(), "homogeneous_uniform_temporal_neighbor_sample");
+}
+
+fn neighbor_sampling_on_graph_without_edge_times_stays_non_temporal() {
+    let _guard = common::cudf::cuda_test_serial_guard();
+    let handle = test_handle();
+    let entered = handle.enter("neighbor_sampling_on_graph_without_edge_times_stays_non_temporal").expect("entered");
+    let src = DeviceArray::from_slice(&entered, &[0i32, 0, 1]).expect("src");
+    let dst = DeviceArray::from_slice(&entered, &[1i32, 2, 2]).expect("dst");
+    let weights = DeviceArray::from_slice(&entered, &[1.0f32, 2.0, 3.0]).expect("weights");
+    let starts = DeviceArray::from_slice(&entered, &[0i32]).expect("starts");
+    let src_view = src.view().expect("src_view");
+    let dst_view = dst.view().expect("dst_view");
+    let weights_view = weights.view().expect("weights_view");
+    let starts_view = starts.view().expect("starts_view");
+    let mut graph = GraphBuilder::new(&src_view, &dst_view)
+        .weights(&weights_view)
+        .renumber()
+        .build::<Forward>(&entered)
+        .expect("graph");
+    // cuGraph 26.12 enables temporal sampling whenever the comparison is set
+    // on the options; a temporal call on this graph fails for the missing
+    // edge start times and for the default non-disjoint options.
+    let params = NeighborSamplingParams::new(vec![2]);
+    let mut rng = RngState::new(&entered, 0).expect("rng");
+
+    let uniform = graph
+        .homogeneous_uniform_neighbor_sample(&entered, &mut rng, &starts_view, None, &params)
+        .expect("uniform neighbor sample");
+    let biased = graph
+        .homogeneous_biased_neighbor_sample(&entered, &mut rng, &starts_view, None, &params)
+        .expect("biased neighbor sample");
+
+    for result in [&uniform, &biased] {
+        let mut minors = result.minors().expect("minors").to_vec_i32(&entered).expect("minor copy");
+        minors.sort_unstable();
+        assert_eq!(minors, [1, 2]);
+        assert!(result.edge_start_times().expect("edge_start_times").is_none());
+    }
+}
+
+fn temporal_neighbor_sampling_walks_away_from_the_seed_time() {
+    let _guard = common::cudf::cuda_test_serial_guard();
+    let handle = test_handle();
+    let entered = handle.enter("temporal_neighbor_sampling_walks_away_from_the_seed_time").expect("entered");
+    let src = DeviceArray::from_slice(&entered, &[0i32, 0]).expect("src");
+    let dst = DeviceArray::from_slice(&entered, &[1i32, 2]).expect("dst");
+    let edge_times = DeviceArray::from_slice(&entered, &[5i32, 15]).expect("edge_times");
+    let starts = DeviceArray::from_slice(&entered, &[0i32]).expect("starts");
+    let seed_times = DeviceArray::from_slice(&entered, &[10i32]).expect("seed_times");
+    let src_view = src.view().expect("src_view");
+    let dst_view = dst.view().expect("dst_view");
+    let edge_times_view = edge_times.view().expect("edge_times_view");
+    let starts_view = starts.view().expect("starts_view");
+    let seed_times_view = seed_times.view().expect("seed_times_view");
+
+    // The seed at time 10 sits between the edges at 5 and 15. Passing the
+    // seed time as the wrong window bound starts the walk at the opposite
+    // infinity and selects the other edge.
+    for (comparison, expected_minor) in
+        [(TemporalSamplingComparison::StrictlyIncreasing, 2), (TemporalSamplingComparison::StrictlyDecreasing, 1)]
+    {
+        let mut params = NeighborSamplingParams::new(vec![2]);
+        params.options.temporal_sampling_comparison = comparison;
+        params.options.disjoint_sampling = true;
+        let mut graph = GraphBuilder::new(&src_view, &dst_view)
+            .edge_start_time_ids(&edge_times_view)
+            .edge_end_time_ids(&edge_times_view)
+            .renumber()
+            .build::<Forward>(&entered)
+            .expect("graph");
+        let mut rng = RngState::new(&entered, 0).expect("rng");
+
+        let result = graph
+            .homogeneous_uniform_temporal_neighbor_sample(
+                &entered,
+                &mut rng,
+                "edge_start_time",
+                &starts_view,
+                Some(&seed_times_view),
+                None,
+                &params,
+            )
+            .expect("uniform temporal neighbor sample");
+
+        let minors = result.minors().expect("minors").to_vec_i32(&entered).expect("minor copy");
+        assert_eq!(minors, [expected_minor], "{comparison:?}");
+    }
 }
 
 fn bfs_rejects_vertex_selection_all() {

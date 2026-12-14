@@ -146,7 +146,7 @@ cudf::io::table_with_metadata collect_chunked_parquet_reader(cudf::io::chunked_p
   for (auto const& chunk : chunks) {
     views.push_back(chunk->view());
   }
-  auto combined = cudf::concatenate(views, exec.stream, *exec.mr);
+  auto combined = cudf::concatenate(views, exec.stream, exec_mrs(exec));
   return cudf::io::table_with_metadata{std::move(combined), std::move(metadata)};
 }
 
@@ -171,7 +171,7 @@ cudf::io::table_with_metadata read_parquet_bounded(
   cudf::rust::test_support::record_parquet_pass_read_limit(exec.parquet_pass_read_limit);
   if (exec.parquet_pass_read_limit == 0) {
     return cudf::io::read_parquet(
-      std::move(sources), std::move(footers), options, exec.stream, *exec.mr);
+      std::move(sources), std::move(footers), options, exec.stream, exec_mrs(exec));
   }
 
   cudf::io::chunked_parquet_reader reader(/*chunk_read_limit=*/0,
@@ -180,7 +180,7 @@ cudf::io::table_with_metadata read_parquet_bounded(
                                           std::move(footers),
                                           options,
                                           exec.stream,
-                                          *exec.mr);
+                                          exec_mrs(exec));
   return collect_chunked_parquet_reader(reader, exec);
 }
 
@@ -591,7 +591,7 @@ class counted_remote_parquet_source final : public cudf::io::datasource {
   std::future<size_t> device_read_async(size_t offset,
                                         size_t size,
                                         uint8_t* dst,
-                                        rmm::cuda_stream_view stream) override
+                                        cuda::stream_ref stream) override
   {
     auto const read_size = clamped_read_size(offset, size);
     counters_.record_device(read_size);
@@ -600,22 +600,17 @@ class counted_remote_parquet_source final : public cudf::io::datasource {
     }
     // KvikIO's device write is not ordered by libcudf's datasource stream
     // contract, so wait for prior stream work before writing into `dst`.
-    stream.synchronize();
+    stream.sync();
     cudf_record_synchronized_stream(stream);
     return handle_.pread(dst, read_size, offset, read_size);
   }
 
-  size_t device_read(size_t offset,
-                     size_t size,
-                     uint8_t* dst,
-                     rmm::cuda_stream_view stream) override
+  size_t device_read(size_t offset, size_t size, uint8_t* dst, cuda::stream_ref stream) override
   {
     return device_read_async(offset, size, dst, stream).get();
   }
 
-  std::unique_ptr<buffer> device_read(size_t offset,
-                                      size_t size,
-                                      rmm::cuda_stream_view stream) override
+  std::unique_ptr<buffer> device_read(size_t offset, size_t size, cuda::stream_ref stream) override
   {
     auto const read_size = clamped_read_size(offset, size);
     rmm::device_buffer out(read_size, stream, *mr_);

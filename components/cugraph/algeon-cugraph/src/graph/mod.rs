@@ -48,12 +48,15 @@ use cudf::{
     interop::contract::{InteropError, LeaseCompletion},
     runtime::{CudaEvent, ExecutionBindingId},
 };
-use cugraph_sys::{cugraph_decompress_to_edgelist, cugraph_edgelist_t, cugraph_error_t, cugraph_graph_t};
+use cugraph_sys::{
+    cugraph_decompress_to_edgelist, cugraph_edgelist_t, cugraph_error_t, cugraph_graph_number_of_vertices,
+    cugraph_graph_t,
+};
 
 use crate::{
     array::{DeviceArray, DeviceArrayView},
     cuda::{DeviceGuard, DeviceResourceKind, drop_device_resource},
-    error::{Error, ErrorKind, Result, check_error},
+    error::{Error, ErrorKind, Result, check_error, check_host_error},
     handle::{EnteredContext, ResourceHandleLease},
     random::RngState,
     sampling::select_random_vertices,
@@ -499,6 +502,23 @@ impl<T> Graph<T> {
     /// This has the same counting semantics as [`edge_count`](Self::edge_count).
     pub fn edge_count_checked(&mut self, handle: &EnteredContext<'_>, do_expensive_check: bool) -> Result<usize> {
         self.edge_count_impl(handle, do_expensive_check, "Graph::edge_count_checked")
+    }
+
+    /// Number of vertices cuGraph holds for this graph, which is the length
+    /// of every per-vertex input and result.
+    ///
+    /// Reads host-side graph metadata and enqueues no device work.
+    pub(crate) fn vertex_count(&self) -> Result<usize> {
+        let mut count = 0usize;
+        let mut error: *mut cugraph_error_t = ptr::null_mut();
+
+        // SAFETY: `self.raw` is a live cuGraph graph handle and
+        // `count`/`error` are valid out-pointers for the C API.
+        unsafe {
+            let code = cugraph_graph_number_of_vertices(self.raw, &mut count, &mut error);
+            check_host_error(code, error, "Graph::vertex_count")?;
+        }
+        Ok(count)
     }
 
     /// Select random vertices from this graph.

@@ -56,7 +56,7 @@ class fail_first_allocation_resource_adaptor final : public rmm::mr::device_memo
   }
 
  private:
-  void* do_allocate(std::size_t bytes, rmm::cuda_stream_view stream, std::size_t alignment) override
+  void* do_allocate(std::size_t bytes, cuda::stream_ref stream, std::size_t alignment) override
   {
     if (!failed_once_.exchange(true, std::memory_order_acq_rel)) {
       throw rmm::out_of_memory{"test memory resource forced first allocation failure"};
@@ -66,7 +66,7 @@ class fail_first_allocation_resource_adaptor final : public rmm::mr::device_memo
 
   void do_deallocate(void* ptr,
                      std::size_t bytes,
-                     rmm::cuda_stream_view stream,
+                     cuda::stream_ref stream,
                      std::size_t alignment) noexcept override
   {
     upstream_.deallocate(stream, ptr, bytes, alignment);

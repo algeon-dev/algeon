@@ -32,7 +32,7 @@ cudf_status_t cudf_dictionary_encode_ex(cudf_column_view_handle input,
     cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
     {
-      auto result = cudf::dictionary::encode(*view, indices_type, exec->stream, *exec->mr);
+      auto result = cudf::dictionary::encode(*view, indices_type, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -55,7 +55,7 @@ cudf_status_t cudf_dictionary_decode_ex(cudf_column_view_handle dict_column,
     cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
     {
-      auto result = cudf::dictionary::decode(dict_view, exec->stream, *exec->mr);
+      auto result = cudf::dictionary::decode(dict_view, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -115,7 +115,8 @@ cudf_status_t cudf_dictionary_set_keys_ex(cudf_column_view_handle dict_column,
     cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
     {
-      auto result = cudf::dictionary::set_keys(dict_view, *keys_view, exec->stream, *exec->mr);
+      auto result =
+        cudf::dictionary::set_keys(dict_view, *keys_view, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -152,7 +153,7 @@ cudf_status_t cudf_dictionary_match_dictionaries_ex(cudf_column_view_handle cons
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
     std::vector<std::unique_ptr<cudf::column>> results;
     {
-      results = cudf::dictionary::match_dictionaries(dict_views, exec->stream, *exec->mr);
+      results = cudf::dictionary::match_dictionaries(dict_views, exec->stream, exec_mrs(*exec));
     }
 
     auto* columns = new (std::nothrow) cudf_column_handle[num_columns];

@@ -160,7 +160,7 @@ cudf_status_t cudf_table_copy_ex(cudf_table_handle src,
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
 
     {
-      auto copy = cudf_table_state_from_handle(src).deep_copy(exec->stream, *exec->mr);
+      auto copy = cudf_table_state_from_handle(src).deep_copy(exec->stream, exec_mrs(*exec));
       *out      = cudf_release_table_handle(std::move(copy), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;

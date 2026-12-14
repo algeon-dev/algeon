@@ -199,7 +199,7 @@ bool query_domain_resource::pool_usage(cudf_memory_pool_usage_t& out) const noex
 
 void* query_domain_resource::allocate_for_member(
   std::shared_ptr<query_domain_member_counters> const& member,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   std::size_t bytes,
   std::size_t alignment,
   bool require_attached)
@@ -218,7 +218,7 @@ void* query_domain_resource::allocate_for_member(
 void query_domain_resource::deallocate_from_adaptor(
   void* ptr,
   std::shared_ptr<query_domain_member_counters> const& member,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   std::size_t bytes,
   std::size_t alignment) noexcept
 {
@@ -274,7 +274,7 @@ bool query_domain_resource::reserve_domain_aligned_bytes(std::size_t aligned_byt
 
 void* query_domain_resource::allocate_impl(
   std::shared_ptr<query_domain_member_counters> const& member,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   std::size_t bytes,
   std::size_t alignment,
   bool require_attached)
@@ -299,12 +299,13 @@ void* query_domain_resource::allocate_impl(
                                                   aligned_bytes,
                                                   member_reserved_total)) {
     record_member_failed_allocation(member, bytes);
-    throw attributed_out_of_memory{"query memory domain member limit exceeded",
-                                   CUDF_MEMORY_FAILURE_SOURCE_RESERVATION_LIMIT,
-                                   failure_identity(member),
-                                   view_.pool_handle(),
-                                   bytes,
-                                   alignment};
+    throw_attributed_out_of_memory(
+      attributed_out_of_memory{"query memory domain member limit exceeded",
+                               CUDF_MEMORY_FAILURE_SOURCE_RESERVATION_LIMIT,
+                               failure_identity(member),
+                               view_.pool_handle(),
+                               bytes,
+                               alignment});
   }
 
   std::size_t domain_reserved_total = 0;
@@ -312,12 +313,13 @@ void* query_domain_resource::allocate_impl(
     if (member != nullptr) { member->current_aligned_bytes.fetch_sub(aligned_bytes); }
     record_failed_allocation(bytes);
     record_member_failed_allocation(member, bytes);
-    throw attributed_out_of_memory{"query memory domain grant exceeded",
-                                   CUDF_MEMORY_FAILURE_SOURCE_RESERVATION_LIMIT,
-                                   failure_identity(member),
-                                   view_.pool_handle(),
-                                   bytes,
-                                   alignment};
+    throw_attributed_out_of_memory(
+      attributed_out_of_memory{"query memory domain grant exceeded",
+                               CUDF_MEMORY_FAILURE_SOURCE_RESERVATION_LIMIT,
+                               failure_identity(member),
+                               view_.pool_handle(),
+                               bytes,
+                               alignment});
   }
 
   if (manager_allocation_limit_ != nullptr &&
@@ -326,12 +328,13 @@ void* query_domain_resource::allocate_impl(
     if (member != nullptr) { member->current_aligned_bytes.fetch_sub(aligned_bytes); }
     record_failed_allocation(bytes);
     record_member_failed_allocation(member, bytes);
-    throw attributed_out_of_memory{"manager allocation limit exceeded",
-                                   CUDF_MEMORY_FAILURE_SOURCE_RESERVATION_LIMIT,
-                                   failure_identity(member),
-                                   view_.pool_handle(),
-                                   bytes,
-                                   alignment};
+    throw_attributed_out_of_memory(
+      attributed_out_of_memory{"manager allocation limit exceeded",
+                               CUDF_MEMORY_FAILURE_SOURCE_RESERVATION_LIMIT,
+                               failure_identity(member),
+                               view_.pool_handle(),
+                               bytes,
+                               alignment});
   }
 
   void* ptr                  = nullptr;
@@ -344,14 +347,15 @@ void* query_domain_resource::allocate_impl(
     if (member != nullptr) { member->current_aligned_bytes.fetch_sub(aligned_bytes); }
     record_failed_allocation(bytes);
     record_member_failed_allocation(member, bytes);
-    throw attributed_out_of_memory{"query memory domain physical allocation failed",
-                                   CUDF_MEMORY_FAILURE_SOURCE_PHYSICAL,
-                                   failure_identity(member),
-                                   view_.pool_handle(),
-                                   bytes,
-                                   alignment,
-                                   -1,
-                                   trim_retries};
+    throw_attributed_out_of_memory(
+      attributed_out_of_memory{"query memory domain physical allocation failed",
+                               CUDF_MEMORY_FAILURE_SOURCE_PHYSICAL,
+                               failure_identity(member),
+                               view_.pool_handle(),
+                               bytes,
+                               alignment,
+                               -1,
+                               trim_retries});
   } catch (...) {
     if (manager_allocation_limit_ != nullptr) { manager_allocation_limit_->release(aligned_bytes); }
     current_aligned_bytes_.fetch_sub(aligned_bytes);
@@ -393,7 +397,7 @@ void* query_domain_resource::allocate_impl(
 // unused reservation, after which the pool can map the request. It runs at
 // most once per allocation and only on this failure path, because the device
 // synchronization stalls every stream on the device.
-void* query_domain_resource::allocate_physical(rmm::cuda_stream_view stream,
+void* query_domain_resource::allocate_physical(cuda::stream_ref stream,
                                                std::size_t bytes,
                                                std::size_t alignment,
                                                std::uint32_t& trim_retries)
@@ -417,7 +421,7 @@ void* query_domain_resource::allocate_physical(rmm::cuda_stream_view stream,
 void query_domain_resource::deallocate_impl(
   void* ptr,
   std::shared_ptr<query_domain_member_counters> const& member,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   std::size_t bytes,
   std::size_t alignment) noexcept
 {
@@ -440,7 +444,7 @@ void query_domain_resource::deallocate_impl(
 }
 
 void* query_domain_resource::do_allocate(std::size_t bytes,
-                                         rmm::cuda_stream_view stream,
+                                         cuda::stream_ref stream,
                                          std::size_t alignment)
 {
   return allocate_impl({}, stream, bytes, alignment);
@@ -448,7 +452,7 @@ void* query_domain_resource::do_allocate(std::size_t bytes,
 
 void query_domain_resource::do_deallocate(void* ptr,
                                           std::size_t bytes,
-                                          rmm::cuda_stream_view stream,
+                                          cuda::stream_ref stream,
                                           std::size_t alignment) noexcept
 {
   deallocate_impl(ptr, {}, stream, bytes, alignment);
@@ -472,7 +476,7 @@ query_domain_member_resource::query_domain_member_resource(
 {
 }
 
-void* query_domain_member_resource::allocate_routed(rmm::cuda_stream_view stream,
+void* query_domain_member_resource::allocate_routed(cuda::stream_ref stream,
                                                     std::size_t bytes,
                                                     std::size_t alignment)
 {
@@ -481,15 +485,15 @@ void* query_domain_member_resource::allocate_routed(rmm::cuda_stream_view stream
   try {
     ptr = domain_->resource->allocate_for_member(counters_, stream, bytes, alignment, false);
     if (bytes != 0) {
-      allocations_->insert(ptr,
-                           query_domain_allocation_record{domain_,
-                                                          counters_,
-                                                          bytes,
-                                                          cudf::rust::reservation::allocation_charge(
-                                                            bytes, alignment),
-                                                          alignment,
-                                                          reinterpret_cast<void*>(stream.value()),
-                                                          true});
+      allocations_->insert(
+        ptr,
+        query_domain_allocation_record{domain_,
+                                       counters_,
+                                       bytes,
+                                       cudf::rust::reservation::allocation_charge(bytes, alignment),
+                                       alignment,
+                                       reinterpret_cast<void*>(stream.get()),
+                                       true});
     }
     return ptr;
   } catch (...) {
@@ -532,22 +536,22 @@ void query_domain_member_resource::detach() noexcept
 }
 
 void* query_domain_member_resource::do_allocate(std::size_t bytes,
-                                                rmm::cuda_stream_view stream,
+                                                cuda::stream_ref stream,
                                                 std::size_t alignment)
 {
   allocations_->throw_if_invariant_violated();
   auto* ptr = domain_->resource->allocate_for_member(counters_, stream, bytes, alignment);
   if (bytes != 0) {
     try {
-      allocations_->insert(ptr,
-                           query_domain_allocation_record{domain_,
-                                                          counters_,
-                                                          bytes,
-                                                          cudf::rust::reservation::allocation_charge(
-                                                            bytes, alignment),
-                                                          alignment,
-                                                          reinterpret_cast<void*>(stream.value()),
-                                                          false});
+      allocations_->insert(
+        ptr,
+        query_domain_allocation_record{domain_,
+                                       counters_,
+                                       bytes,
+                                       cudf::rust::reservation::allocation_charge(bytes, alignment),
+                                       alignment,
+                                       reinterpret_cast<void*>(stream.get()),
+                                       false});
     } catch (...) {
       domain_->resource->deallocate_from_adaptor(ptr, counters_, stream, bytes, alignment);
       throw;
@@ -559,7 +563,7 @@ void* query_domain_member_resource::do_allocate(std::size_t bytes,
 
 void query_domain_member_resource::do_deallocate(void* ptr,
                                                  std::size_t bytes,
-                                                 rmm::cuda_stream_view stream,
+                                                 cuda::stream_ref stream,
                                                  std::size_t alignment) noexcept
 {
   // A zero-byte allocation is never registered, so it owns no counters and its
@@ -599,7 +603,7 @@ shared_query_domain_member_resource::shared_query_domain_member_resource(
 }
 
 void* shared_query_domain_member_resource::do_allocate(std::size_t bytes,
-                                                       rmm::cuda_stream_view stream,
+                                                       cuda::stream_ref stream,
                                                        std::size_t alignment)
 {
   return upstream_.allocate(stream, bytes, alignment);
@@ -607,7 +611,7 @@ void* shared_query_domain_member_resource::do_allocate(std::size_t bytes,
 
 void shared_query_domain_member_resource::do_deallocate(void* ptr,
                                                         std::size_t bytes,
-                                                        rmm::cuda_stream_view stream,
+                                                        cuda::stream_ref stream,
                                                         std::size_t alignment) noexcept
 {
   upstream_.deallocate(stream, ptr, bytes, alignment);
@@ -661,7 +665,7 @@ std::shared_ptr<query_domain_state> reservation_aware_resource_adaptor::create_q
 
 std::shared_ptr<query_domain_member_state> reservation_aware_resource_adaptor::attach_query_domain(
   std::shared_ptr<query_domain_state> const& domain,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   std::uint64_t reservation_id,
   std::size_t limit_bytes,
   std::string& error)
@@ -798,8 +802,7 @@ cudf_memory_resource_usage_t reservation_aware_resource_adaptor::query_domain_me
 }
 
 [[nodiscard]] std::optional<std::size_t>
-reservation_aware_resource_adaptor::query_domain_effective_device_memory(
-  rmm::cuda_stream_view stream)
+reservation_aware_resource_adaptor::query_domain_effective_device_memory(cuda::stream_ref stream)
 {
   std::shared_lock lock{query_domain_mutex_};
   auto const it = query_domain_members_by_stream_.find(stream_key(stream));
@@ -811,7 +814,7 @@ reservation_aware_resource_adaptor::query_domain_effective_device_memory(
 }
 
 std::optional<reservation_aware_resource_adaptor::query_domain_member_route>
-reservation_aware_resource_adaptor::query_domain_member_for_stream(rmm::cuda_stream_view stream,
+reservation_aware_resource_adaptor::query_domain_member_for_stream(cuda::stream_ref stream,
                                                                    std::size_t bytes)
 {
   if (query_domain_member_count_.load(std::memory_order_relaxed) == 0) { return {}; }
@@ -1025,11 +1028,12 @@ cudf_status_t cudf_query_memory_domain_attach_raw_stream(cudf_query_memory_domai
     }
     auto* adaptor = domain_state.manager->owner->reservation_adaptor;
     std::string attach_error;
-    auto member = adaptor->attach_query_domain(domain_state.domain,
-                                               rmm::cuda_stream_view{reinterpret_cast<cudaStream_t>(raw_stream)},
-                                               reservation_id,
-                                               limit_bytes,
-                                               attach_error);
+    auto member =
+      adaptor->attach_query_domain(domain_state.domain,
+                                   cuda::stream_ref{reinterpret_cast<cudaStream_t>(raw_stream)},
+                                   reservation_id,
+                                   limit_bytes,
+                                   attach_error);
     if (member == nullptr) {
       set_error(attach_error);
       return CUDF_ERROR_INVALID_OPERATION;

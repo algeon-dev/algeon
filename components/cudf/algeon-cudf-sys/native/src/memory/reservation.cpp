@@ -17,7 +17,7 @@ reservation_aware_resource_adaptor::reservation_aware_resource_adaptor(
 
 std::shared_ptr<current_resource_route_state>
 reservation_aware_resource_adaptor::attach_current_resource_route(
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   std::shared_ptr<memory_resource_owner> target_owner,
   bool routes_to_manager_upstream,
   std::string& error)
@@ -70,13 +70,13 @@ void reservation_aware_resource_adaptor::detach_current_resource_route(
   }
 }
 
-void* reservation_aware_resource_adaptor::stream_key(rmm::cuda_stream_view stream)
+void* reservation_aware_resource_adaptor::stream_key(cuda::stream_ref stream)
 {
-  return reinterpret_cast<void*>(stream.value());
+  return reinterpret_cast<void*>(stream.get());
 }
 
 std::shared_ptr<current_resource_route_state>
-reservation_aware_resource_adaptor::current_resource_route_for_stream(rmm::cuda_stream_view stream)
+reservation_aware_resource_adaptor::current_resource_route_for_stream(cuda::stream_ref stream)
 {
   auto const key = stream_key(stream);
   std::scoped_lock lock{current_resource_route_mutex_};
@@ -103,7 +103,7 @@ reservation_aware_resource_adaptor::current_resource_route_for_deallocation(void
 }
 
 void* reservation_aware_resource_adaptor::do_allocate(std::size_t bytes,
-                                                      rmm::cuda_stream_view stream,
+                                                      cuda::stream_ref stream,
                                                       std::size_t alignment)
 {
   query_domain_allocations_->throw_if_invariant_violated();
@@ -163,7 +163,7 @@ void* reservation_aware_resource_adaptor::do_allocate(std::size_t bytes,
 
 void reservation_aware_resource_adaptor::do_deallocate(void* ptr,
                                                        std::size_t bytes,
-                                                       rmm::cuda_stream_view stream,
+                                                       cuda::stream_ref stream,
                                                        std::size_t alignment) noexcept
 {
   auto current_resource_route = current_resource_route_for_deallocation(ptr);
@@ -357,7 +357,7 @@ cudf_status_t cudf_memory_manager_route_current_resource_raw(
       return CUDF_ERROR_INVALID_OPERATION;
     }
     auto route = adaptor->attach_current_resource_route(
-      rmm::cuda_stream_view{reinterpret_cast<cudaStream_t>(raw_stream)},
+      cuda::stream_ref{reinterpret_cast<cudaStream_t>(raw_stream)},
       resource_state.owner,
       routes_to_manager_upstream,
       attach_error);

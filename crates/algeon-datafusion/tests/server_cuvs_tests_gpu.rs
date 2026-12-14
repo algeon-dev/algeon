@@ -97,9 +97,9 @@ async fn bounded_flight_sql_lists_and_executes_all_cuvs_operations() {
     let ivf_pq = execute_batches(
         &mut client,
         "SELECT query_id, neighbor_id, rank FROM cuvs_ivf_pq(\
-             dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
+             dataset => (SELECT item_id AS id, d0, d1 FROM ivf_pq_vectors), \
              queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-             k => 1, metric => 'l2_expanded', n_lists => 2, n_probes => 2, pq_dim => 2) \
+             k => 1, metric => 'l2_expanded', n_lists => 2, n_probes => 2, pq_dim => 2, pq_bits => 4) \
          ORDER BY query_ordinal, rank",
     )
     .await;
@@ -229,6 +229,20 @@ async fn register_vector_views(client: &mut FlightSqlServiceClient<Channel>) {
          UNION ALL SELECT CAST(3 AS BIGINT), CAST(10.0 AS REAL), CAST(10.2 AS REAL)",
     )
     .await;
+    // Half of these 32 rows trains the 16 entries of a 4-bit IVF-PQ codebook.
+    let ivf_pq_rows = (0..32)
+        .map(|row| {
+            let (d0, d1) = if row < 16 { (0.0, 0.0) } else { (10.0, 10.0) };
+            let offset = f64::from(row % 16) * 0.01;
+            format!(
+                "SELECT CAST({row} AS BIGINT) AS item_id, CAST({} AS REAL) AS d0, CAST({} AS REAL) AS d1",
+                d0 + offset,
+                d1 + offset
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    execute_batches(client, &format!("CREATE VIEW ivf_pq_vectors AS {ivf_pq_rows}")).await;
     execute_batches(
         client,
         "CREATE VIEW query_vectors AS \

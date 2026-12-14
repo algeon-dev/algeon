@@ -43,7 +43,7 @@ cudf_status_t cudf_drop_nulls_ex(cudf_table_view_handle input,
     if (num_keys > 0) { key_vec.assign(keys, keys + num_keys); }
 
     {
-      auto result = cudf::drop_nulls(*view, key_vec, keep_threshold, exec->stream, *exec->mr);
+      auto result = cudf::drop_nulls(*view, key_vec, keep_threshold, exec->stream, exec_mrs(*exec));
       *out = cudf_release_table_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -115,7 +115,7 @@ cudf_status_t cudf_distinct_ex(cudf_table_view_handle input,
 
     {
       auto result =
-        cudf::distinct(*view, key_vec, keep_opt, nulls_eq, nans_eq, exec->stream, *exec->mr);
+        cudf::distinct(*view, key_vec, keep_opt, nulls_eq, nans_eq, exec->stream, exec_mrs(*exec));
       *out = cudf_release_table_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -176,7 +176,7 @@ cudf_status_t cudf_unique_ex(cudf_table_view_handle input,
     if (num_keys > 0) { key_vec.assign(keys, keys + num_keys); }
 
     {
-      auto result = cudf::unique(*view, key_vec, keep_opt, nulls_eq, exec->stream, *exec->mr);
+      auto result = cudf::unique(*view, key_vec, keep_opt, nulls_eq, exec->stream, exec_mrs(*exec));
       *out = cudf_release_table_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;

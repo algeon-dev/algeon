@@ -60,6 +60,10 @@ install_generated() {
   local temporary=$1
   local output=$2
   chmod 0644 "${temporary}"
+  # bindgen runs rustfmt once, and one pass is not a fixed point for every
+  # declaration. `cargo fmt --check` compares against the workspace
+  # configuration, so the installed file has to be stable under it.
+  "${RUSTFMT}" --edition 2024 --config-path "${repo_root}/rustfmt.toml" "${temporary}"
   if ((check)); then
     if ! cmp -s "${temporary}" "${output}"; then
       printf 'error: %s is stale; run scripts/dev/bindings.sh %s\n' "${output}" "${component}" >&2

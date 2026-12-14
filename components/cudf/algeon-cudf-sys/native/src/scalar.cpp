@@ -26,8 +26,8 @@ namespace {
 template <typename T>
 std::unique_ptr<cudf::scalar> make_numeric_scalar(void const* value,
                                                   bool is_valid,
-                                                  rmm::cuda_stream_view stream,
-                                                  rmm::device_async_resource_ref mr)
+                                                  cuda::stream_ref stream,
+                                                  cudf::memory_resources mr)
 {
   T val{};
   if (value != nullptr) { std::memcpy(&val, value, sizeof(T)); }
@@ -46,8 +46,8 @@ template <typename T>
 std::unique_ptr<cudf::scalar> make_decimal_scalar(void const* value,
                                                   int32_t scale,
                                                   bool is_valid,
-                                                  rmm::cuda_stream_view stream,
-                                                  rmm::device_async_resource_ref mr)
+                                                  cuda::stream_ref stream,
+                                                  cudf::memory_resources mr)
 {
   auto val = read_optional_value<typename T::rep>(value);
   return std::make_unique<cudf::fixed_point_scalar<T>>(
@@ -72,8 +72,8 @@ cudf_status_t raw_i64_to_chrono_rep(int64_t value, typename Duration::rep* out)
 template <typename Timestamp>
 cudf_status_t make_timestamp_scalar(int64_t value,
                                     bool is_valid,
-                                    rmm::cuda_stream_view stream,
-                                    rmm::device_async_resource_ref mr,
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr,
                                     std::unique_ptr<cudf::scalar>* out)
 {
   using duration_type = typename Timestamp::duration;
@@ -88,8 +88,8 @@ cudf_status_t make_timestamp_scalar(int64_t value,
 template <typename Duration>
 cudf_status_t make_duration_scalar(int64_t value,
                                    bool is_valid,
-                                   rmm::cuda_stream_view stream,
-                                   rmm::device_async_resource_ref mr,
+                                   cuda::stream_ref stream,
+                                   cudf::memory_resources mr,
                                    std::unique_ptr<cudf::scalar>* out)
 {
   typename Duration::rep raw{};
@@ -121,37 +121,37 @@ cudf_status_t cudf_scalar_create_numeric_ex(cudf_type_id_t type_id,
     {
       switch (to_cudf_type_id(type_id)) {
         case cudf::type_id::INT8:
-          s = make_numeric_scalar<int8_t>(value, valid, exec->stream, *exec->mr);
+          s = make_numeric_scalar<int8_t>(value, valid, exec->stream, exec_mrs(*exec));
           break;
         case cudf::type_id::INT16:
-          s = make_numeric_scalar<int16_t>(value, valid, exec->stream, *exec->mr);
+          s = make_numeric_scalar<int16_t>(value, valid, exec->stream, exec_mrs(*exec));
           break;
         case cudf::type_id::INT32:
-          s = make_numeric_scalar<int32_t>(value, valid, exec->stream, *exec->mr);
+          s = make_numeric_scalar<int32_t>(value, valid, exec->stream, exec_mrs(*exec));
           break;
         case cudf::type_id::INT64:
-          s = make_numeric_scalar<int64_t>(value, valid, exec->stream, *exec->mr);
+          s = make_numeric_scalar<int64_t>(value, valid, exec->stream, exec_mrs(*exec));
           break;
         case cudf::type_id::UINT8:
-          s = make_numeric_scalar<uint8_t>(value, valid, exec->stream, *exec->mr);
+          s = make_numeric_scalar<uint8_t>(value, valid, exec->stream, exec_mrs(*exec));
           break;
         case cudf::type_id::UINT16:
-          s = make_numeric_scalar<uint16_t>(value, valid, exec->stream, *exec->mr);
+          s = make_numeric_scalar<uint16_t>(value, valid, exec->stream, exec_mrs(*exec));
           break;
         case cudf::type_id::UINT32:
-          s = make_numeric_scalar<uint32_t>(value, valid, exec->stream, *exec->mr);
+          s = make_numeric_scalar<uint32_t>(value, valid, exec->stream, exec_mrs(*exec));
           break;
         case cudf::type_id::UINT64:
-          s = make_numeric_scalar<uint64_t>(value, valid, exec->stream, *exec->mr);
+          s = make_numeric_scalar<uint64_t>(value, valid, exec->stream, exec_mrs(*exec));
           break;
         case cudf::type_id::FLOAT32:
-          s = make_numeric_scalar<float>(value, valid, exec->stream, *exec->mr);
+          s = make_numeric_scalar<float>(value, valid, exec->stream, exec_mrs(*exec));
           break;
         case cudf::type_id::FLOAT64:
-          s = make_numeric_scalar<double>(value, valid, exec->stream, *exec->mr);
+          s = make_numeric_scalar<double>(value, valid, exec->stream, exec_mrs(*exec));
           break;
         case cudf::type_id::BOOL8:
-          s = make_numeric_scalar<bool>(value, valid, exec->stream, *exec->mr);
+          s = make_numeric_scalar<bool>(value, valid, exec->stream, exec_mrs(*exec));
           break;
         default: set_error("Unsupported type for numeric scalar"); return CUDF_ERROR_TYPE;
       }
@@ -183,14 +183,16 @@ cudf_status_t cudf_scalar_create_decimal_raw_ex(cudf_type_id_t type_id,
     {
       switch (to_cudf_type_id(type_id)) {
         case cudf::type_id::DECIMAL32:
-          s = make_decimal_scalar<numeric::decimal32>(value, scale, valid, exec->stream, *exec->mr);
+          s = make_decimal_scalar<numeric::decimal32>(
+            value, scale, valid, exec->stream, exec_mrs(*exec));
           break;
         case cudf::type_id::DECIMAL64:
-          s = make_decimal_scalar<numeric::decimal64>(value, scale, valid, exec->stream, *exec->mr);
+          s = make_decimal_scalar<numeric::decimal64>(
+            value, scale, valid, exec->stream, exec_mrs(*exec));
           break;
         case cudf::type_id::DECIMAL128:
-          s =
-            make_decimal_scalar<numeric::decimal128>(value, scale, valid, exec->stream, *exec->mr);
+          s = make_decimal_scalar<numeric::decimal128>(
+            value, scale, valid, exec->stream, exec_mrs(*exec));
           break;
         default: set_error("Unsupported type for decimal scalar"); return CUDF_ERROR_TYPE;
       }
@@ -221,24 +223,24 @@ cudf_status_t cudf_scalar_create_timestamp_raw_ex(cudf_type_id_t type_id,
     {
       switch (to_cudf_type_id(type_id)) {
         case cudf::type_id::TIMESTAMP_DAYS:
-          status =
-            make_timestamp_scalar<cudf::timestamp_D>(value, valid, exec->stream, *exec->mr, &s);
+          status = make_timestamp_scalar<cudf::timestamp_D>(
+            value, valid, exec->stream, exec_mrs(*exec), &s);
           break;
         case cudf::type_id::TIMESTAMP_SECONDS:
-          status =
-            make_timestamp_scalar<cudf::timestamp_s>(value, valid, exec->stream, *exec->mr, &s);
+          status = make_timestamp_scalar<cudf::timestamp_s>(
+            value, valid, exec->stream, exec_mrs(*exec), &s);
           break;
         case cudf::type_id::TIMESTAMP_MILLISECONDS:
-          status =
-            make_timestamp_scalar<cudf::timestamp_ms>(value, valid, exec->stream, *exec->mr, &s);
+          status = make_timestamp_scalar<cudf::timestamp_ms>(
+            value, valid, exec->stream, exec_mrs(*exec), &s);
           break;
         case cudf::type_id::TIMESTAMP_MICROSECONDS:
-          status =
-            make_timestamp_scalar<cudf::timestamp_us>(value, valid, exec->stream, *exec->mr, &s);
+          status = make_timestamp_scalar<cudf::timestamp_us>(
+            value, valid, exec->stream, exec_mrs(*exec), &s);
           break;
         case cudf::type_id::TIMESTAMP_NANOSECONDS:
-          status =
-            make_timestamp_scalar<cudf::timestamp_ns>(value, valid, exec->stream, *exec->mr, &s);
+          status = make_timestamp_scalar<cudf::timestamp_ns>(
+            value, valid, exec->stream, exec_mrs(*exec), &s);
           break;
         default: set_error("Unsupported type for timestamp scalar"); return CUDF_ERROR_TYPE;
       }
@@ -271,23 +273,23 @@ cudf_status_t cudf_scalar_create_duration_raw_ex(cudf_type_id_t type_id,
       switch (to_cudf_type_id(type_id)) {
         case cudf::type_id::DURATION_DAYS:
           status =
-            make_duration_scalar<cudf::duration_D>(value, valid, exec->stream, *exec->mr, &s);
+            make_duration_scalar<cudf::duration_D>(value, valid, exec->stream, exec_mrs(*exec), &s);
           break;
         case cudf::type_id::DURATION_SECONDS:
           status =
-            make_duration_scalar<cudf::duration_s>(value, valid, exec->stream, *exec->mr, &s);
+            make_duration_scalar<cudf::duration_s>(value, valid, exec->stream, exec_mrs(*exec), &s);
           break;
         case cudf::type_id::DURATION_MILLISECONDS:
-          status =
-            make_duration_scalar<cudf::duration_ms>(value, valid, exec->stream, *exec->mr, &s);
+          status = make_duration_scalar<cudf::duration_ms>(
+            value, valid, exec->stream, exec_mrs(*exec), &s);
           break;
         case cudf::type_id::DURATION_MICROSECONDS:
-          status =
-            make_duration_scalar<cudf::duration_us>(value, valid, exec->stream, *exec->mr, &s);
+          status = make_duration_scalar<cudf::duration_us>(
+            value, valid, exec->stream, exec_mrs(*exec), &s);
           break;
         case cudf::type_id::DURATION_NANOSECONDS:
-          status =
-            make_duration_scalar<cudf::duration_ns>(value, valid, exec->stream, *exec->mr, &s);
+          status = make_duration_scalar<cudf::duration_ns>(
+            value, valid, exec->stream, exec_mrs(*exec), &s);
           break;
         default: set_error("Unsupported type for duration scalar"); return CUDF_ERROR_TYPE;
       }
@@ -316,9 +318,10 @@ cudf_status_t cudf_scalar_create_string_ex(char const* value,
     std::string str_val = (value != nullptr) ? std::string(value) : std::string();
     std::unique_ptr<cudf::string_scalar> s;
     {
-      s = std::make_unique<cudf::string_scalar>(str_val, is_valid != 0, exec->stream, *exec->mr);
+      s = std::make_unique<cudf::string_scalar>(
+        str_val, is_valid != 0, exec->stream, exec_mrs(*exec));
     }
-    exec->stream.synchronize();
+    exec->stream.sync();
     cudf_record_synchronized_stream(exec->stream);
     *out = cudf_release_scalar_handle(std::move(s), cudf_capture_exec_provenance(*exec));
     return CUDF_SUCCESS;
@@ -344,10 +347,10 @@ cudf_status_t cudf_scalar_copy_ex(cudf_scalar_handle src,
 
     {
       switch (s.type().id()) {
-#define CUDF_COPY_NUMERIC(ENUM, TYPE)                                              \
-  case cudf::type_id::ENUM:                                                        \
-    copy = std::make_unique<cudf::numeric_scalar<TYPE>>(                           \
-      static_cast<cudf::numeric_scalar<TYPE> const&>(s), exec->stream, *exec->mr); \
+#define CUDF_COPY_NUMERIC(ENUM, TYPE)                                                    \
+  case cudf::type_id::ENUM:                                                              \
+    copy = std::make_unique<cudf::numeric_scalar<TYPE>>(                                 \
+      static_cast<cudf::numeric_scalar<TYPE> const&>(s), exec->stream, exec_mrs(*exec)); \
     break;
         CUDF_COPY_NUMERIC(INT8, int8_t)
         CUDF_COPY_NUMERIC(INT16, int16_t)
@@ -362,10 +365,10 @@ cudf_status_t cudf_scalar_copy_ex(cudf_scalar_handle src,
         CUDF_COPY_NUMERIC(BOOL8, bool)
 #undef CUDF_COPY_NUMERIC
 
-#define CUDF_COPY_TIMESTAMP(ENUM, TYPE)                                              \
-  case cudf::type_id::ENUM:                                                          \
-    copy = std::make_unique<cudf::timestamp_scalar<TYPE>>(                           \
-      static_cast<cudf::timestamp_scalar<TYPE> const&>(s), exec->stream, *exec->mr); \
+#define CUDF_COPY_TIMESTAMP(ENUM, TYPE)                                                    \
+  case cudf::type_id::ENUM:                                                                \
+    copy = std::make_unique<cudf::timestamp_scalar<TYPE>>(                                 \
+      static_cast<cudf::timestamp_scalar<TYPE> const&>(s), exec->stream, exec_mrs(*exec)); \
     break;
         CUDF_COPY_TIMESTAMP(TIMESTAMP_DAYS, cudf::timestamp_D)
         CUDF_COPY_TIMESTAMP(TIMESTAMP_SECONDS, cudf::timestamp_s)
@@ -374,10 +377,10 @@ cudf_status_t cudf_scalar_copy_ex(cudf_scalar_handle src,
         CUDF_COPY_TIMESTAMP(TIMESTAMP_NANOSECONDS, cudf::timestamp_ns)
 #undef CUDF_COPY_TIMESTAMP
 
-#define CUDF_COPY_DURATION(ENUM, TYPE)                                              \
-  case cudf::type_id::ENUM:                                                         \
-    copy = std::make_unique<cudf::duration_scalar<TYPE>>(                           \
-      static_cast<cudf::duration_scalar<TYPE> const&>(s), exec->stream, *exec->mr); \
+#define CUDF_COPY_DURATION(ENUM, TYPE)                                                    \
+  case cudf::type_id::ENUM:                                                               \
+    copy = std::make_unique<cudf::duration_scalar<TYPE>>(                                 \
+      static_cast<cudf::duration_scalar<TYPE> const&>(s), exec->stream, exec_mrs(*exec)); \
     break;
         CUDF_COPY_DURATION(DURATION_DAYS, cudf::duration_D)
         CUDF_COPY_DURATION(DURATION_SECONDS, cudf::duration_s)
@@ -388,36 +391,36 @@ cudf_status_t cudf_scalar_copy_ex(cudf_scalar_handle src,
 
         case cudf::type_id::STRING:
           copy = std::make_unique<cudf::string_scalar>(
-            static_cast<cudf::string_scalar const&>(s), exec->stream, *exec->mr);
+            static_cast<cudf::string_scalar const&>(s), exec->stream, exec_mrs(*exec));
           break;
 
         case cudf::type_id::DECIMAL32:
           copy = std::make_unique<cudf::fixed_point_scalar<numeric::decimal32>>(
             static_cast<cudf::fixed_point_scalar<numeric::decimal32> const&>(s),
             exec->stream,
-            *exec->mr);
+            exec_mrs(*exec));
           break;
         case cudf::type_id::DECIMAL64:
           copy = std::make_unique<cudf::fixed_point_scalar<numeric::decimal64>>(
             static_cast<cudf::fixed_point_scalar<numeric::decimal64> const&>(s),
             exec->stream,
-            *exec->mr);
+            exec_mrs(*exec));
           break;
         case cudf::type_id::DECIMAL128:
           copy = std::make_unique<cudf::fixed_point_scalar<numeric::decimal128>>(
             static_cast<cudf::fixed_point_scalar<numeric::decimal128> const&>(s),
             exec->stream,
-            *exec->mr);
+            exec_mrs(*exec));
           break;
 
         case cudf::type_id::LIST:
           copy = std::make_unique<cudf::list_scalar>(
-            static_cast<cudf::list_scalar const&>(s), exec->stream, *exec->mr);
+            static_cast<cudf::list_scalar const&>(s), exec->stream, exec_mrs(*exec));
           break;
 
         case cudf::type_id::STRUCT:
           copy = std::make_unique<cudf::struct_scalar>(
-            static_cast<cudf::struct_scalar const&>(s), exec->stream, *exec->mr);
+            static_cast<cudf::struct_scalar const&>(s), exec->stream, exec_mrs(*exec));
           break;
 
         default: set_error("Unsupported type for scalar copy"); return CUDF_ERROR_TYPE;

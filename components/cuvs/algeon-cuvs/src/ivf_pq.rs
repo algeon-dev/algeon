@@ -65,7 +65,62 @@ pub struct IvfPqIndex<T: IvfElement> {
     _element: PhantomData<T>,
 }
 
+/// cuVS trains each `2^pq_bits`-entry codebook by balanced k-means, which rejects
+/// more centers than training rows (kmeans_balanced_build_clusters_impl.cuh:53).
+/// Per-subspace codebooks train on the whole k-means training set; per-cluster
+/// codebooks train on one list's rows times `pq_dim` subvectors.
+fn validate_codebook_training_rows(
+    rows: usize,
+    columns: usize,
+    params: &IvfPqIndexParams,
+    operation: &'static str,
+) -> Result<()> {
+    let codebook_size = 1_usize << params.pq_bits;
+    let training_rows = ivf_pq_training_rows(rows, params.kmeans_trainset_fraction, params.n_lists);
+    let available = match params.codebook_kind {
+        IvfPqCodebookKind::PerSubspace => training_rows,
+        IvfPqCodebookKind::PerCluster => {
+            let pq_dim = if params.pq_dim == 0 { automatic_pq_dim(columns) } else { params.pq_dim as usize };
+            training_rows.saturating_mul(pq_dim)
+        },
+    };
+    if available < codebook_size {
+        return Err(invalid_input(
+            operation,
+            format!(
+                "pq_bits {} trains {codebook_size}-entry codebooks, but {:?} codebook training has {available} \
+                 training vectors ({training_rows} k-means training rows from {rows} dataset rows, \
+                 kmeans_trainset_fraction {}, n_lists {})",
+                params.pq_bits, params.codebook_kind, params.kmeans_trainset_fraction, params.n_lists
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Mirrors the training-set size of ivf_pq_build.cuh:1277-1280, including its
+/// truncating `double` to `size_t` conversion.
+fn ivf_pq_training_rows(rows: usize, trainset_fraction: f64, n_lists: u32) -> usize {
+    let sampled = ((trainset_fraction * rows as f64) as usize).max(n_lists as usize);
+    rows / (rows / sampled).max(1)
+}
+
+/// Mirrors `index::calculate_pq_dim` (ivf_pq_index.cu:612-622).
+fn automatic_pq_dim(columns: usize) -> usize {
+    let dim = if columns >= 128 { columns / 2 } else { columns };
+    let multiple_of_32 = dim / 32 * 32;
+    if multiple_of_32 > 0 { multiple_of_32 } else { 1 << dim.checked_ilog2().unwrap_or(0) }
+}
+
 impl<T: IvfElement> IvfPqIndex<T> {
+    /// Fails with [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)
+    /// before the native build when a `2^pq_bits`-entry codebook would have
+    /// fewer training vectors than entries. Per-subspace codebooks need
+    /// `2^pq_bits` k-means training rows; cuVS trains on about
+    /// `rows * kmeans_trainset_fraction` rows, and on at least `n_lists`. A
+    /// per-cluster build also fails, from the native build, when any
+    /// non-empty list has fewer than `2^pq_bits / pq_dim` training rows,
+    /// rounded up.
     pub fn build(
         resources: &CuvsResources,
         dataset: &ValidatedDeviceTensor<'_, T>,
@@ -102,10 +157,11 @@ impl<T: IvfElement> IvfPqIndex<T> {
                 "pq_bits must be in 4..=8 and pq_dim * pq_bits must be a multiple of 8",
             ));
         }
+        validate_codebook_training_rows(rows, columns, &params, operation)?;
         if params.metric == DistanceMetric::CosineExpanded && columns < 2 {
             return Err(invalid_input(operation, "cosine IVF-PQ requires at least two dimensions"));
         }
-        // ivf_pq_search.cuh:658-665 skips integer cosine score rescaling.
+        // ivf_pq_search.cuh:657-664 skips integer cosine score rescaling.
         if params.metric == DistanceMetric::CosineExpanded && T::TYPE_ID != TypeId::Float32 {
             return Err(unsupported(
                 operation,
@@ -241,7 +297,7 @@ impl<T: IvfElement> IvfPqIndex<T> {
         let indexed_rows =
             i64::try_from(self.rows).map_err(|_| invalid_input(operation, "indexed row count exceeds Int64"))?;
         if self.metric == DistanceMetric::CosineExpanded {
-            // ivf_pq_search.cuh:658-665 leaves negative cosine scores unconverted; 1 + score is cosine distance.
+            // ivf_pq_search.cuh:657-664 leaves negative cosine scores unconverted; 1 + score is cosine distance.
             distances.inner_mut().add_scalar_to_float32(1.0).map_err(|error| from_cudf(operation, error))?;
         }
         // cuVS may return an in-range placeholder ID with an infinite distance for a missing slot.

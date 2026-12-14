@@ -857,7 +857,6 @@ pub cugraph::sampling::SamplingCompression::Csr
 pub cugraph::sampling::SamplingCompression::Dcsc
 pub cugraph::sampling::SamplingCompression::Dcsr
 pub enum cugraph::sampling::TemporalSamplingComparison
-pub cugraph::sampling::TemporalSamplingComparison::Last
 pub cugraph::sampling::TemporalSamplingComparison::MonotonicallyDecreasing
 pub cugraph::sampling::TemporalSamplingComparison::MonotonicallyIncreasing
 pub cugraph::sampling::TemporalSamplingComparison::StrictlyDecreasing

@@ -3,9 +3,9 @@
 #
 # cuGraph configures against the cudf install prefix and does a real
 # `find_package(rmm)`. rmm-dependencies.cmake then `find_dependency(nvtx3)` and
-# `find_dependency(rapids_logger)` (which in turn needs fmt + spdlog). The
+# `find_dependency(rapids_logger)` (which in turn needs spdlog). The
 # upstream libcudf install only ships cudf + rmm + cccl + gtest; it does NOT
-# install nvtx3 / rapids_logger / fmt / spdlog, so a downstream consumer using
+# install nvtx3 / rapids_logger / spdlog, so a downstream consumer using
 # the installed prefix cannot satisfy rmm's dependency closure. cudf never
 # hits this because cudf-sys links the .so files directly without a CMake
 # configure.
@@ -69,21 +69,21 @@ else
     install_from_build nvtx3-build
 fi
 
-# rapids_logger (+ fmt + spdlog): rapids_logger's install script also installs
-# fmt and spdlog (its CMake config find_dependency()s both). A clean cudf build
-# may have removed the small static archives; rebuild any that are missing so the
-# install step does not fail on a missing libfmt.a / libspdlog.a.
+# rapids_logger (+ spdlog): rapids_logger's install script also installs spdlog
+# (its CMake config find_dependency()s it). A clean cudf build may have removed
+# the small static archives; rebuild any that are missing so the install step
+# does not fail on a missing libspdlog.a.
 if package_present rapids_logger rapids_logger-config.cmake; then
     echo "rapids_logger: already present"
 else
     require_deps_dir
-    for static_lib in fmt-build/libfmt.a spdlog-build/libspdlog.a rapids_logger-build/librapids_logger.a; do
+    for static_lib in spdlog-build/libspdlog.a rapids_logger-build/librapids_logger.a; do
         if [[ ! -f "${deps_dir}/${static_lib}" && -f "${deps_dir}/$(dirname "${static_lib}")/cmake_install.cmake" ]]; then
             echo "rapids_logger: rebuilding missing ${static_lib}"
             cmake --build "${deps_dir}/$(dirname "${static_lib}")" >/dev/null
         fi
     done
-    echo "rapids_logger (+ fmt, spdlog): installing into ${cudf_install_dir}"
+    echo "rapids_logger (+ spdlog): installing into ${cudf_install_dir}"
     install_from_build rapids_logger-build
 fi
 
@@ -93,7 +93,6 @@ for entry in \
     "rmm/rmm-config.cmake" \
     "nvtx3/nvtx3-config.cmake" \
     "rapids_logger/rapids_logger-config.cmake" \
-    "fmt/fmt-config.cmake" \
     "spdlog/spdlogConfig.cmake"; do
     if [[ ! -f "${cudf_install_dir}/lib/cmake/${entry}" ]]; then
         echo "error: expected CMake package missing after bootstrap: lib/cmake/${entry}" >&2
