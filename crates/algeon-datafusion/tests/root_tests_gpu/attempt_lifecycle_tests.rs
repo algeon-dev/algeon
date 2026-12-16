@@ -268,11 +268,13 @@ async fn reused_plans_mint_fresh_attempts_and_never_observe_plan_lifetime_attemp
         "retry advice cannot appear in DataFusion metrics before the attempt seals"
     );
 
+    // A report published while no receiver exists goes to the abandoned queue read below.
+    let completion = planner.completion();
     let mut stream = planner.execute_physical_plan(std::sync::Arc::clone(&plan), &ctx).unwrap();
     while let Some(batch) = stream.next().await {
         batch.unwrap();
     }
-    let report = planner.completion().await;
+    let report = completion.await;
     assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
     let metrics = below_native_admission(&plan).metrics().expect("native root exposes DataFusion metrics");
     let execution = planner.sealed_native_execution_snapshot().expect("sealed native execution snapshot");
@@ -306,11 +308,12 @@ async fn reused_plans_mint_fresh_attempts_and_never_observe_plan_lifetime_attemp
     let second = backend.begin_attempt(AttemptOptions::default()).unwrap();
     let second_id = second.attempt_id();
     assert_ne!(planner_id, second_id);
+    let completion = second.completion();
     let mut stream = second.execute_physical_plan(std::sync::Arc::clone(&plan), &ctx).unwrap();
     while let Some(batch) = stream.next().await {
         batch.unwrap();
     }
-    let report = second.completion().await;
+    let report = completion.await;
     assert_eq!(report.attempt_id, second_id);
     assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
     assert!(report.admission.is_some(), "reused plan admits under the new attempt");
