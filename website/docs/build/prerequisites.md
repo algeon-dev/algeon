@@ -56,9 +56,11 @@ and `libcugraph` sources locally. Before continuing, use the RAPIDS guidance to
 install a compatible NVIDIA driver, CUDA toolkit, host compiler, CMake, and
 Ninja.
 
-The pinned RAPIDS 26.12 sources support CUDA Toolkit 12.2 through 13.4. CMake
-detects their CUDA language through `nvcc`, so the `bin` directory of the
-toolkit you intend to use must be on `PATH`.
+Algeon builds with CUDA Toolkit 12.9 through 13.4. The lower bound is Algeon's
+own; the pinned RAPIDS 26.12 sources also accept 12.2 through 12.8, and the
+Algeon native libraries reject those versions when CMake configures them. CMake
+detects the CUDA language through `nvcc`, so the `bin` directory of the toolkit
+you intend to use must be on `PATH`.
 
 Install the checkout-specific host tools:
 
