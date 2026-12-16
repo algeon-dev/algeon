@@ -106,7 +106,7 @@ pub(super) fn validate_slice1_parquet_scan(
 /// sequential read of several runs does not reproduce whatever the parent
 /// reads; without a limit, file order matters only to a parent that reads it.
 pub(super) fn native_preserve_order_scan_is_supported(file_scan: &FileScanConfig, ordered: bool) -> bool {
-    !file_scan.preserve_order
+    !file_scan.preserves_file_order()
         || native_scan_read_order_matches_file_groups(file_scan)
         || !ordered && file_scan.limit.is_none()
 }
@@ -149,7 +149,7 @@ pub(super) fn native_parquet_file_reader_factory_is_supported(parquet_source: &P
     // rejected because they may change bytes, metadata, caching, credentials,
     // or IO semantics in ways the native source IR cannot represent.
     //
-    // `ParquetFileReaderFactory` in DataFusion 55 has no `Any` supertrait; the
+    // `ParquetFileReaderFactory` in DataFusion 56 has no `Any` supertrait; the
     // concrete type is unreachable. The derived `Debug` of the two stock
     // factories opens with `Name { store: `. Requiring that full opening rejects
     // wrappers such as `DefaultParquetFileReaderFactoryProxy` and same-named

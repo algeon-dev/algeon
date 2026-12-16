@@ -381,6 +381,7 @@ fn unary_helpers_require_explicit_execution_options() {
         "cudf_sys::cudf_is_null_ex",
         "cudf_sys::cudf_is_valid_ex",
         "cudf_sys::cudf_cast_ex",
+        "cudf_sys::cudf_decimal_to_floating_ex",
         "cudf_sys::cudf_is_nan_ex",
         "cudf_sys::cudf_is_not_nan_ex",
     ] {

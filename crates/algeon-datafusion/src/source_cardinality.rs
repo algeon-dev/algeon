@@ -5,9 +5,9 @@
 //! `max_rows = 1`. Evidence that does not flow with the scan, such as a
 //! process-global path registry, risks truncating data.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
-use arrow::datatypes::Schema;
+use arrow::datatypes::{Metadata, Schema};
 use query_planning::expr::{BinaryOp, Expr, LiteralValue};
 
 /// Arrow schema/field metadata key carrying a JSON array of source unique-key
@@ -76,7 +76,7 @@ fn encode_source_unique_keys(unique_keys: &[&[&str]]) -> String {
     serde_json::to_string(&unique_keys).expect("string-array JSON serialization cannot fail")
 }
 
-fn source_unique_keys_from_metadata(metadata: &HashMap<String, String>) -> Vec<Vec<String>> {
+fn source_unique_keys_from_metadata(metadata: &Metadata) -> Vec<Vec<String>> {
     let Some(value) = metadata.get(SOURCE_UNIQUE_KEYS_METADATA_KEY) else {
         return Vec::new();
     };
@@ -200,7 +200,7 @@ mod tests {
         for value in ["not json", r#"["id"]"#, "[[]]"] {
             let schema = Schema::new_with_metadata(
                 vec![Field::new("id", DataType::Int32, false)],
-                HashMap::from([(SOURCE_UNIQUE_KEYS_METADATA_KEY.to_string(), value.to_string())]),
+                Metadata::from([(SOURCE_UNIQUE_KEYS_METADATA_KEY, value)]),
             );
 
             assert!(!reader_predicate_proves_source_at_most_one_row(&[&schema], &predicate));
@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn source_unique_key_metadata_decodes_field_metadata() {
         let field = Field::new("id", DataType::Int32, false)
-            .with_metadata(HashMap::from([(SOURCE_UNIQUE_KEYS_METADATA_KEY.to_string(), r#"[["id"]]"#.to_string())]));
+            .with_metadata(Metadata::from([(SOURCE_UNIQUE_KEYS_METADATA_KEY, r#"[["id"]]"#)]));
         let schema = Schema::new(vec![field]);
         let predicate = Expr::binary(Expr::column("id"), BinaryOp::Eq, Expr::literal(LiteralValue::Int32(7)));
 

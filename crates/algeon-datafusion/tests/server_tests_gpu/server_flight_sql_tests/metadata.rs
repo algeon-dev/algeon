@@ -345,8 +345,9 @@ async fn strict_flight_sql_metadata_domain_uses_cpu_without_attempt_or_user_scan
         .unwrap();
     let server = tokio::spawn(async move { server.serve().await });
     let mut client = connect_with_retry(addr).await;
-    // The registration DDL above runs as one attempt whose report publishes
-    // after `collect` returns, so only the begin counter is stable here.
+    // The registration DDL above runs as one attempt that releases its grant
+    // after `collect` returns.
+    wait_for_empty_gpu_ledger(&backend).await;
     let attempts_before = backend.attempt_counters_snapshot().attempts_begun;
     let admission_before = backend.diagnostics().unwrap().admission;
 

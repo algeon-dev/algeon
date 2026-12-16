@@ -1,5 +1,6 @@
-use std::{collections::HashMap, hash::Hasher};
+use std::hash::Hasher;
 
+use arrow::datatypes::Metadata;
 use fnv::FnvHasher;
 
 /// Incremental 64-bit FNV-1a hasher whose output depends only on the bytes
@@ -12,8 +13,7 @@ use fnv::FnvHasher;
 /// separator byte `0xff`. That byte never occurs in UTF-8, so `("ab", "c")`
 /// and `("a", "bc")` hash differently.
 /// [`update_metadata`](Self::update_metadata) hashes the entry count and then
-/// the entries in key order, which makes the result independent of `HashMap`
-/// iteration order.
+/// the entries in ascending key order.
 ///
 /// Not collision resistant.
 #[derive(Debug, Clone)]
@@ -41,13 +41,11 @@ impl StableFnv1a64 {
         self.state = hasher.finish();
     }
 
-    pub fn update_metadata(&mut self, metadata: &HashMap<String, String>) {
+    pub fn update_metadata(&mut self, metadata: &Metadata) {
         self.update_field(&metadata.len().to_string());
-        let mut keys = metadata.keys().collect::<Vec<_>>();
-        keys.sort();
-        for key in keys {
+        for (key, value) in metadata {
             self.update_field(key);
-            self.update_field(metadata.get(key).expect("metadata key collected from map must exist"));
+            self.update_field(value);
         }
     }
 
@@ -104,6 +102,8 @@ pub fn escape_kv_delimited(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use arrow::datatypes::Metadata;
+
     use super::{StableFnv1a64, comma_separated_usize, escape_kv_delimited};
 
     #[test]
@@ -124,9 +124,7 @@ mod tests {
 
     #[test]
     fn stable_fnv1a64_metadata_is_key_sorted() {
-        let mut metadata = std::collections::HashMap::new();
-        metadata.insert("b".to_string(), "2".to_string());
-        metadata.insert("a".to_string(), "1".to_string());
+        let metadata = Metadata::new().with("b", "2").with("a", "1");
 
         let mut hasher = StableFnv1a64::new();
         hasher.update_metadata(&metadata);

@@ -10,13 +10,14 @@
 //! | [`AlgeonSessionStateBuilderExt::try_with_cugraph_sql`] | cuGraph planner, metadata, function family | [`CugraphSqlConfig`] | equal config is a no-op; conflicts error | no |
 //!
 //! The native physical optimizer uses two insertion points. A count-only probe
-//! precedes DataFusion aggregate statistics, and the final native rewrite runs
-//! after existing optimizer rules and immediately before DataFusion final
-//! validation. This ordering ensures both the native CPU policy and the
-//! final validation check evaluate the completed physical plan. Rules added
-//! to a builder after installation run after that check. Embedded applications
-//! should use a backend entry point; the raw extension methods are for
-//! planning, coverage, and controlled composition.
+//! precedes DataFusion aggregate statistics, and the final native rewrite is
+//! appended after the optimizer rules the builder holds, so the native CPU
+//! policy evaluates their output. DataFusion's physical planner checks the
+//! plan's sanity after the last rule, so that check also covers the native
+//! rewrite. Rules added to a builder after installation run after the native
+//! rewrite and before the planner's check. Embedded applications should use a
+//! backend entry point; the raw extension methods are for planning, coverage,
+//! and controlled composition.
 //!
 //! Installation never replaces a caller's `RuntimeEnv`. An embedded session
 //! that plans over large Parquet files sets its own metadata cache limit; see
@@ -71,7 +72,6 @@ pub const ALGEON_NATIVE_COUNT_ONLY_PHYSICAL_OPTIMIZER_RULE_NAME: &str = "algeon_
 /// before [`AlgeonGpuBackend::install_on`](crate::backend::AlgeonGpuBackend::install_on).
 pub const RECOMMENDED_METADATA_CACHE_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 const DATAFUSION_AGGREGATE_STATISTICS_RULE_NAME: &str = "aggregate_statistics";
-const DATAFUSION_FINAL_VALIDATION_RULE_NAME: &str = "SanityCheckPlan";
 #[cfg(feature = "cugraph")]
 const DATAFUSION_POST_OPTIMIZATION_FILTER_PUSHDOWN_RULE_NAME: &str = "FilterPushdown(Post)";
 
@@ -79,8 +79,8 @@ type PhysicalOptimizerRules = Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>;
 
 /// Extension methods for adding native GPU planning to a DataFusion session.
 pub trait AlgeonSessionStateBuilderExt {
-    /// Registers algeon native rewriting before DataFusion's final physical-plan
-    /// validation rule, on the planning and coverage path. This method does not
+    /// Registers algeon native rewriting after the physical optimizer rules the
+    /// builder holds, on the planning and coverage path. This method does not
     /// create or own a GPU admission source, although a config obtained from
     /// [`AlgeonGpuBackend::optimizer_config`](crate::backend::AlgeonGpuBackend::optimizer_config)
     /// can already be bound to its backend. For canonical production
@@ -384,8 +384,7 @@ fn take_physical_optimizer_rules(builder: &mut SessionStateBuilder) -> PhysicalO
 
 /// Orders Algeon physical optimizer rules in the pipeline. The count-only probe
 /// runs before DataFusion aggregate statistics; the final rewrite, whose last
-/// step enforces the DataFusion CPU policy, runs after existing rules in `rules`
-/// and immediately before DataFusion final validation.
+/// step enforces the DataFusion CPU policy, runs after every rule in `rules`.
 fn install_algeon_native_rules(
     rules: &mut PhysicalOptimizerRules,
     native_rule: Arc<AlgeonNativePhysicalOptimizerRule>,
@@ -398,14 +397,7 @@ fn install_algeon_native_rules(
     let insertion_position =
         rules.iter().position(|existing| existing.name() == DATAFUSION_AGGREGATE_STATISTICS_RULE_NAME).unwrap_or(0);
     rules.insert(insertion_position, count_only_rule);
-    let final_validation = rules
-        .iter()
-        .rposition(|existing| existing.name() == DATAFUSION_FINAL_VALIDATION_RULE_NAME)
-        .map(|position| rules.remove(position));
     rules.push(native_rule);
-    if let Some(final_validation) = final_validation {
-        rules.push(final_validation);
-    }
 }
 
 #[cfg(all(test, feature = "cugraph"))]
@@ -565,12 +557,8 @@ mod tests {
             .build();
         let rule_names = state.physical_optimizers().iter().map(|rule| rule.name()).collect::<Vec<_>>();
         assert_eq!(
-            rule_names[rule_names.len() - 3..],
-            [
-                "replace_with_cpu_union",
-                ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME,
-                DATAFUSION_FINAL_VALIDATION_RULE_NAME
-            ]
+            rule_names[rule_names.len() - 2..],
+            ["replace_with_cpu_union", ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME]
         );
 
         let failure = SessionContext::new_with_state(state)

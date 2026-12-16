@@ -238,7 +238,7 @@ fn find_algeon_error_in<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailedStatement {
     /// `DROP TABLE` or `DROP VIEW`. Neither reads table data, and DataFusion
-    /// 55 reports every failure of both, including a catalog that cannot
+    /// 56 reports every failure of both, including a catalog that cannot
     /// deregister the object, as its missing-object `Execution` error.
     DropTableOrView,
     /// Any other statement, or a failure before a statement was planned.

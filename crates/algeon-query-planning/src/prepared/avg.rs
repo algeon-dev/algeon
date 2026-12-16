@@ -3,7 +3,7 @@
 //! Native execution never averages partial averages. Partial aggregation
 //! computes `SUM(arg)` and the non-null `COUNT(arg)`, merging sums both, and
 //! the final value divides the merged sum by the merged count. Each rule
-//! follows DataFusion 55 `avg`:
+//! follows DataFusion 56 `avg`:
 //!
 //! - DataFusion casts integer and floating arguments to Float64 before
 //!   accumulating, so the sum state of a floating output is Float64 and the

@@ -27,9 +27,8 @@ use crate::{
         LoweringRejection,
         expression_contract::{
             MAX_ACTIVATION_NODES, ResolvedColumn, ScalarFunctionKind, SupportedBinaryOperator, ValidatedPhysicalExpr,
-            contains_fallible_operation, declared_decimal_divide_output_type, fallible_operand,
-            is_decimal128_to_float32_cast_via_float64, is_list_carry_type, oversized_activation_rejection,
-            physical_expr_data_type, resolve_column, validate_physical_expr_contract,
+            contains_fallible_operation, declared_decimal_divide_output_type, fallible_operand, is_list_carry_type,
+            oversized_activation_rejection, physical_expr_data_type, resolve_column, validate_physical_expr_contract,
         },
         literal::{NativeLiteralContext, literal_i32, literal_string, native_literal_value, parse_yyyy_mm_dd_date32},
         lowering::FieldBinding,
@@ -263,11 +262,6 @@ fn lower_validated_physical_expr(
         }
         if source_type == *cast.cast_type() && is_list_carry_type(&source_type) {
             return lower_validated_child_expr(cast.expr(), validated, scope);
-        }
-        if is_decimal128_to_float32_cast_via_float64(&source_type, cast.cast_type()) {
-            let as_float64 =
-                NativeExpr::cast(lower_validated_child_expr(cast.expr(), validated, scope)?, ArrowDataType::Float64);
-            return Ok(NativeExpr::cast(as_float64, ArrowDataType::Float32));
         }
         let mut input = lower_validated_child_expr(cast.expr(), validated, scope)?;
         if fallible_operand(expr, input_schema).is_some() {

@@ -52,8 +52,8 @@ SPARK_INSTALL_HINT = (
     "and pass --spark-python or set ALGEON_SPARK_PYTHON to that interpreter"
 )
 SPARK_WRITE_SCRIPT = Path(__file__).resolve().with_name("spark_write.py")
-# parquet 59.3, which DataFusion 55 uses, stores each row-group ordinal as a Thrift
-# i16 while decoding the footer and rejects a file with more row groups.
+# The Parquet footer stores each row-group ordinal as a Thrift i16, and parquet-rs
+# before 60 rejects a file with more row groups while decoding the footer.
 MAX_ROW_GROUPS_PER_FILE = 32_767
 
 
@@ -810,8 +810,8 @@ def verify_layout(
                 raise RuntimeError(f"{file} has rows={metadata.num_rows}, expected={expected_table_rows}")
         if metadata.num_row_groups > MAX_ROW_GROUPS_PER_FILE:
             raise RuntimeError(
-                f"{file} has {metadata.num_row_groups} row groups; the parquet 59 footer decoder that DataFusion 55 "
-                f"links reads at most {MAX_ROW_GROUPS_PER_FILE}"
+                f"{file} has {metadata.num_row_groups} row groups; the i16 row-group ordinal of the Parquet footer "
+                f"numbers at most {MAX_ROW_GROUPS_PER_FILE}"
             )
         total_rows += metadata.num_rows
         total_row_groups += metadata.num_row_groups

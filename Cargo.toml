@@ -89,9 +89,9 @@ rapids-build-support = { package = "algeon-build-support", path = "components/al
 rapids-interop = { package = "algeon-interop", path = "components/algeon-interop", version = "=0.1.4" }
 ahash = "0.8"
 anyhow = "1"
-arrow = { version = "59.3", default-features = false, features = ["ipc"] }
-arrow-flight = { version = "59.3", features = ["flight-sql-experimental"] }
-arrow-json = "59.3"
+arrow = { version = "60.2", default-features = false, features = ["ipc"] }
+arrow-flight = { version = "60.2", features = ["flight-sql"] }
+arrow-json = "60.2"
 async-trait = "0.1"
 axum = "0.8"
 blake3 = "1.8"
@@ -100,25 +100,26 @@ bytes = "1"
 cc = "1.2"
 cmake = "0.1"
 cmake-package = "0.2.0"
-datafusion = "55.1"
+datafusion = "56.0"
 fnv = "1"
 futures = "0.3"
 getrandom = "0.4"
 # Pinned to the revision apache/datafusion-iceberg pins: the first iceberg-rust
-# tree on Arrow 59. Only the unpublished `algeon-iceberg` crate depends on it.
-iceberg = { git = "https://github.com/apache/iceberg-rust.git", rev = "5b82ab99aeaf50bf4f5b3b776ac9cd6380a5f3e3" }
-iceberg-catalog-glue = { git = "https://github.com/apache/iceberg-rust.git", rev = "5b82ab99aeaf50bf4f5b3b776ac9cd6380a5f3e3" }
-iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust.git", rev = "5b82ab99aeaf50bf4f5b3b776ac9cd6380a5f3e3" }
-iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust.git", rev = "5b82ab99aeaf50bf4f5b3b776ac9cd6380a5f3e3" }
+# tree on Arrow 60. Only the unpublished `algeon-iceberg` crate depends on it.
+iceberg = { git = "https://github.com/apache/iceberg-rust.git", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }
+iceberg-catalog-glue = { git = "https://github.com/apache/iceberg-rust.git", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }
+iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust.git", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }
+iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust.git", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }
 indexmap = "2"
 libc = "0.2"
-object_store = { version = "0.13", default-features = false, features = ["aws"] }
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
 opentelemetry = { version = "0.32.0", default-features = false, features = ["metrics"] }
 opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["gen-tonic-messages", "metrics", "gen-tonic"] }
-parquet = { version = "59.3", default-features = false, features = ["async", "object_store"] }
+parquet = { version = "60.2", default-features = false, features = ["async", "object_store"] }
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1.0"
+# The JSON that Algeon emits, such as cuGraph function specs, keeps its written key order.
+serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.11"
 smallvec = "1.15"
 static_assertions = "1"

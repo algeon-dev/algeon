@@ -439,7 +439,9 @@ fn function_arg_expr_mentions_coverage_table_function(arg: &FunctionArgExpr) -> 
 fn function_arg_clause_mentions_coverage_table_function(clause: &FunctionArgumentClause) -> bool {
     match clause {
         FunctionArgumentClause::OrderBy(exprs) => exprs.iter().any(order_by_expr_mentions_coverage_table_function),
-        FunctionArgumentClause::Limit(expr) => expr_mentions_coverage_table_function(expr),
+        FunctionArgumentClause::Limit(expr) | FunctionArgumentClause::Where(expr) => {
+            expr_mentions_coverage_table_function(expr)
+        },
         FunctionArgumentClause::Having(bound) => expr_mentions_coverage_table_function(&bound.1),
         FunctionArgumentClause::IgnoreOrRespectNulls(_)
         | FunctionArgumentClause::OnOverflow(_)

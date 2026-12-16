@@ -1078,17 +1078,16 @@ fn native_optimizer_rule_rewrites_precision_sensitive_stddev_sort_subtree_after_
 }
 
 #[test]
-fn native_optimizer_rule_is_inserted_before_final_validation() {
+fn native_optimizer_rule_is_the_last_physical_optimizer_rule() {
     let rules = installed_physical_optimizer_rules(AlgeonNativeOptimizerConfig::default());
     let names = rules.iter().map(|rule| rule.name()).collect::<Vec<_>>();
 
     let count_only_position = names.iter().position(|name| *name == "algeon_datafusion_native_count_only").unwrap();
     let aggregate_statistics_position = names.iter().position(|name| *name == "aggregate_statistics").unwrap();
     let native_position = names.iter().position(|name| *name == "algeon_datafusion_native").unwrap();
-    let sanity_position = names.iter().position(|name| *name == "SanityCheckPlan").unwrap();
     assert!(count_only_position < aggregate_statistics_position);
     assert!(aggregate_statistics_position < native_position);
-    assert!(native_position < sanity_position);
+    assert_eq!(native_position, names.len() - 1, "{names:?}");
 
     let default_rules = installed_physical_optimizer_rules(AlgeonNativeOptimizerConfig::default());
     let default_names = default_rules.iter().map(|rule| rule.name()).collect::<Vec<_>>();
@@ -1178,10 +1177,9 @@ fn native_optimizer_rule_executes_try_cast_string_to_integer_with_null_on_failur
 }
 
 /// Native `CAST(Decimal128 AS REAL)` and `CAST(DOUBLE AS REAL)` must equal
-/// Arrow's CPU casts bit for bit. Arrow rounds a decimal to `Float64` and then
-/// to `Float32`; the first two decimals sit within half a `Float64` ulp of a
-/// `Float32` midpoint, so a single correctly rounded cast to `Float32` picks
-/// the other neighbor.
+/// Arrow's CPU casts bit for bit. Arrow rounds a decimal to `Float32` once. The
+/// first two decimals sit within half a `Float64` ulp of a `Float32` midpoint,
+/// so a cast through `Float64` picks the other neighbor.
 fn native_float32_casts_match_arrow_cpu_casts_bit_for_bit() {
     let decimals: Vec<i128> = [16_777_217_000_000_001, 16_777_218_999_999_999, -16_777_217_000_000_001]
         .into_iter()
@@ -1248,7 +1246,7 @@ fn native_float32_casts_match_arrow_cpu_casts_bit_for_bit() {
             f32::from_bits(cpu.1)
         );
     }
-    assert_eq!(f32::from_bits(cpu_bits[0].0), 16_777_216.0, "Arrow double-rounds the first decimal");
+    assert_eq!(f32::from_bits(cpu_bits[0].0), 16_777_218.0, "Arrow rounds the first decimal once");
 
     fs::remove_dir_all(dir).unwrap();
 }
@@ -1435,6 +1433,7 @@ fn sort_by_keys_outside_the_output_matches_datafusion_row_order() {
         "SELECT x FROM input ORDER BY p, o, x",
         "SELECT x + 0 AS k FROM input ORDER BY x DESC, p, o",
         "SELECT x FROM input ORDER BY p DESC, o, x OFFSET 19000",
+        "SELECT SUM(x) FROM (SELECT x FROM input ORDER BY p DESC, o, x OFFSET 19000) t",
         "SELECT p FROM input GROUP BY p ORDER BY SUM(x), p",
         "SELECT a.x FROM input a JOIN (SELECT p, MAX(o) AS m FROM input GROUP BY p) b ON a.p = b.p \
          ORDER BY b.m, a.p, a.o, a.x",

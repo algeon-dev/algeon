@@ -1,3 +1,7 @@
+use std::{fs::File, path::Path};
+
+use arrow::compute::concat_batches;
+use datafusion::parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
 use query_engine::{dimension_pruning::local_dimension_pruning_resolver, rapids_backend::rapids_analysis_context};
 use query_planning::{
     admission::{admit, bounded_join_modeled_facts, bounded_join_unsupported_shape_facts},
@@ -87,6 +91,9 @@ fn replace_after(text: &str, prefix: &str, limit: usize, keep: impl Fn(char) -> 
 async fn tpch_recent_bounded_topologies_expose_modeled_facts() {
     let dir = unique_temp_dir("algeon-datafusion-native-lowering-tpch-recent-topologies");
     write_tiny_tpch_parquet_dataset(&dir).unwrap();
+    for (table, times) in [("supplier", 100), ("part", 2_000), ("partsupp", 8_000)] {
+        repeat_parquet_rows(&dir.join(format!("{table}.parquet")), times);
+    }
     let items = tpch_fallback_pressure_workload_items(&dir, tpch_report_session_config()).await.unwrap();
 
     let q2 = items.iter().find(|item| item.query_id == "q02").expect("TPC-H workload should include q02");
@@ -458,6 +465,18 @@ fn assert_q02_reassociated_supplier_filter_precedes_partsupp_join(plan: &QueryPl
         }),
         "q02 should join partsupp only after supplier has been filtered by nation/region:\n{plan}"
     );
+}
+
+/// Rewrites a Parquet file with its rows repeated. The tiny dataset has fewer
+/// suppliers than nations, while TPC-H scales `part` to 20 and `partsupp` to 80
+/// rows per supplier and keeps 25 nations.
+fn repeat_parquet_rows(path: &Path, times: usize) {
+    let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap()).unwrap().build().unwrap();
+    let batch = reader.next().expect("a non-empty table").unwrap();
+    let repeated = concat_batches(&batch.schema(), std::iter::repeat_n(&batch, times)).unwrap();
+    let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&repeated).unwrap();
+    writer.close().unwrap();
 }
 
 /// Supplier joins `nation ⋈ region` in the outer query and in the correlated

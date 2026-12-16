@@ -586,7 +586,7 @@ mod tests {
         }
 
         async fn list_with_delimiter(&self, _prefix: Option<&ObjectStorePath>) -> object_store::Result<ListResult> {
-            Ok(ListResult { common_prefixes: Vec::new(), objects: Vec::new() })
+            Ok(ListResult { common_prefixes: Vec::new(), objects: Vec::new(), extensions: Default::default() })
         }
 
         async fn copy_opts(

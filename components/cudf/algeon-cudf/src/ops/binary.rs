@@ -531,13 +531,19 @@ pub(crate) fn binary_operation_vv_impl(
     let guarded_divisor;
     let guarded_divisor_view;
     let rhs = match CheckedDivision::new(lhs, rhs, op, output_type, output_domain, exec_options, operation)? {
-        Some(division) => match division.checked_divisor()? {
-            Some(column) => {
-                guarded_divisor = column;
-                guarded_divisor_view = guarded_divisor.view()?;
-                &guarded_divisor_view
-            },
-            None => rhs,
+        Some(division) => {
+            division.reject_zero_divisor()?;
+            if let Some(digits) = division.overflowing_dividend_scaling()? {
+                return division.divide_scaled(digits, output_type);
+            }
+            match division.checked_divisor()? {
+                Some(column) => {
+                    guarded_divisor = column;
+                    guarded_divisor_view = guarded_divisor.view()?;
+                    &guarded_divisor_view
+                },
+                None => rhs,
+            }
         },
         None => rhs,
     };
@@ -898,14 +904,17 @@ pub(crate) fn binary_operation_vs_impl(
 ///
 /// Arrow evaluates only rows that are valid in both operands. A zero divisor in
 /// such a row fails, a signed `MIN / -1` overflows, and `x % -1` is 0. Decimal
-/// `/` computes `lhs * 10^k / rhs` in checked `i128` arithmetic, so it also
-/// fails where scaling the dividend by `10^k` overflows the storage type. It
-/// does not validate that the quotient fits the declared result precision.
+/// `/` computes `lhs * 10^k / rhs` and fails where the quotient overflows the
+/// storage type, but not where only the scaled dividend does. It does not
+/// validate that the quotient fits the declared result precision.
+///
 /// libcudf divides every row, including null rows whose values under the mask
 /// are arbitrary, defines no result for a zero divisor or `MIN / -1`, and
 /// wraps a decimal rescaling cast on overflow. The checks run before the
-/// division, and the divisor handed to libcudf is replaced by 1 in rows whose
-/// result is null and in `%` rows with divisor -1.
+/// division. A decimal column with a dividend that overflows once scaled is
+/// divided by the shim instead of libcudf. Otherwise the divisor handed to
+/// libcudf is replaced by 1 in rows whose result is null and in `%` rows with
+/// divisor -1.
 struct CheckedDivision<'a> {
     lhs: &'a ColumnView<'a>,
     rhs: &'a ColumnView<'a>,
@@ -994,10 +1003,7 @@ impl<'a> CheckedDivision<'a> {
         Ok(divisor == 0 || (rhs_type.is_signed_int() && divisor == -1))
     }
 
-    /// Fails on a zero divisor or an overflowing quotient in a valid row, then
-    /// returns the divisor to use in place of `rhs`, or `None` when `rhs` is
-    /// already safe.
-    fn checked_divisor(&self) -> Result<Option<Column>> {
+    fn reject_zero_divisor(&self) -> Result<()> {
         let zero = self.equals(self.rhs, 0)?;
         if self.any_in_valid_rows(&zero.view()?)? {
             return Err(Error::new_with(
@@ -1008,10 +1014,12 @@ impl<'a> CheckedDivision<'a> {
             .with_detail("operator", self.op.name())
             .with_detail("divisor_type_id", self.rhs_type.id().to_string()));
         }
-        if let Some(dividend) = &self.decimal_dividend {
-            self.check_decimal_dividend_scaling(dividend)?;
-        }
+        Ok(())
+    }
 
+    /// Fails on a `MIN / -1` overflow in a valid row, then returns the divisor
+    /// to use in place of `rhs`, or `None` when `rhs` is already safe.
+    fn checked_divisor(&self) -> Result<Option<Column>> {
         let rhs_is_signed = self.rhs_type.id().is_signed_int() || self.rhs_type.id().is_decimal();
         let minus_one = if rhs_is_signed { Some(self.equals(self.rhs, -1)?) } else { None };
         if let Some(minimum) = self.overflowing_minimum_dividend()
@@ -1099,16 +1107,18 @@ impl<'a> CheckedDivision<'a> {
         self.lhs_type.scale() - dividend.scale()
     }
 
-    /// Fails where a valid dividend times `10^k` leaves the range of the
-    /// dividend type, which arrow reports as an arithmetic overflow and the
-    /// libcudf rescaling cast wraps.
-    fn check_decimal_dividend_scaling(&self, dividend: &DataType) -> Result<()> {
-        let shift = self.lhs_scale_shift(dividend);
-        let Ok(exponent) = u32::try_from(shift) else {
-            return Ok(());
+    /// The exponent `k` by which a decimal division scales its dividend, when a
+    /// valid dividend times `10^k` leaves the range of the dividend type. The
+    /// libcudf rescaling cast wraps there.
+    fn overflowing_dividend_scaling(&self) -> Result<Option<u32>> {
+        let Some(dividend) = &self.decimal_dividend else {
+            return Ok(None);
+        };
+        let Ok(exponent) = u32::try_from(self.lhs_scale_shift(dividend)) else {
+            return Ok(None);
         };
         if exponent == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let (storage_min, storage_max) = decimal_storage_range(dividend.id());
         // Dividends outside `[lowest, highest]` overflow. Truncating division
@@ -1136,18 +1146,64 @@ impl<'a> CheckedDivision<'a> {
                 self.operation,
             )?;
             if self.any_in_valid_rows(&exceeds.view()?)? {
-                return Err(Error::new_with(
-                    ErrorCode::ValueOutOfRange,
-                    self.operation,
-                    "decimal division overflows: the dividend scaled to the result scale exceeds the storage range",
-                )
-                .with_detail("reason", "overflow")
-                .with_detail("operator", self.op.name())
-                .with_detail("dividend_type_id", self.lhs_type.id().to_string())
-                .with_detail("dividend_scale_shift", shift.to_string()));
+                return Ok(Some(exponent));
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Computes `lhs * 10^digits / rhs` where a scaled dividend does not fit its
+    /// type, and fails where a valid quotient does not fit the output type. Like
+    /// Arrow, it also fails for a factor that `i128` cannot hold.
+    fn divide_scaled(&self, digits: u32, output_type: &DataType) -> Result<Column> {
+        let overflow = || {
+            Error::new_with(
+                ErrorCode::ValueOutOfRange,
+                self.operation,
+                "decimal division overflows: the quotient at the result scale exceeds the storage range",
+            )
+            .with_detail("reason", "overflow")
+            .with_detail("operator", self.op.name())
+            .with_detail("dividend_type_id", self.lhs_type.id().to_string())
+            .with_detail("dividend_scale_shift", digits.to_string())
+        };
+        let scale_shift = match i32::try_from(digits) {
+            Ok(shift) if 10i128.checked_pow(digits).is_some() => shift,
+            _ => return Err(overflow()),
+        };
+        let dtype_handle = output_type.to_raw_handle_for(self.operation)?;
+        let mut overflowed = 0;
+        let mut out = ptr::null_mut();
+        // SAFETY: lhs and rhs handles are valid (NonNull). dtype_handle was
+        // returned by a successful to_raw_handle_for call.
+        let status = unsafe {
+            cudf_sys::cudf_decimal_scaled_divide_ex(
+                self.lhs.raw_handle(),
+                self.rhs.raw_handle(),
+                scale_shift,
+                dtype_handle,
+                &mut overflowed,
+                &mut out,
+                self.exec_options,
+            )
+        };
+        // SAFETY: dtype_handle is a valid handle that must be destroyed.
+        unsafe { cudf_sys::cudf_data_type_destroy(dtype_handle) };
+        error::check_status_in_with_details(
+            status,
+            self.operation,
+            [
+                ("operator", self.op.name().to_string()),
+                ("output_type_id", output_type.id().to_string()),
+                ("output_type_scale", output_type.scale().to_string()),
+                ("execution_authority", "retained_domain".to_string()),
+            ],
+        )?;
+        if overflowed != 0 {
+            return Err(overflow());
+        }
+        // SAFETY: out was returned by a successful FFI call, transferring ownership.
+        unsafe { Column::from_raw_with_domain(out, Arc::clone(self.domain)) }
     }
 
     fn equals(&self, column: &ColumnView<'_>, value: i128) -> Result<Column> {

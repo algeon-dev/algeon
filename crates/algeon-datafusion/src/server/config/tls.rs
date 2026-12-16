@@ -1,15 +1,15 @@
-use rustls::crypto::ring;
+use rustls::crypto::aws_lc_rs;
 use tonic::transport::{Certificate, Identity};
 
 use super::{ConfigSources, Path, Result, ServerTlsConfig, file::ServerTlsFileConfig, fs};
 
-/// Installs ring as rustls's process-wide crypto provider unless the process
-/// already installed one. tonic builds its TLS acceptor from that provider,
-/// and rustls selects none by itself when the build enables both its `ring`
-/// and `aws-lc-rs` backends.
+/// Installs aws-lc-rs as rustls's process-wide crypto provider unless the
+/// process already installed one. tonic builds its TLS acceptor from that
+/// provider, and rustls selects none by itself when the build enables both
+/// its `ring` and `aws-lc-rs` backends.
 pub(in crate::server) fn install_rustls_crypto_provider() {
     // An error means another provider is installed, and tonic uses that one.
-    let _ = ring::default_provider().install_default();
+    let _ = aws_lc_rs::default_provider().install_default();
 }
 
 /// Reads the `[tls]` PEM files into the listener's tonic config. Only file

@@ -223,6 +223,9 @@ pub(crate) fn cast_impl(
             operation,
         );
     }
+    if input_type.id().is_decimal() && output_type.id().is_float() {
+        return decimal_to_floating_cast(input, &input_type, output_type, output_domain, exec_options, operation);
+    }
     validate_integral_target_cast_input(input, &input_type, output_type, output_domain, exec_options, operation)?;
     libcudf_cast(input, &input_type, output_type, output_domain, exec_options, operation)
 }
@@ -325,6 +328,39 @@ fn libcudf_cast(
     // SAFETY: dtype_handle is a valid handle that must be destroyed.
     unsafe { cudf_sys::cudf_data_type_destroy(dtype_handle) };
     status_result?;
+    // SAFETY: out was returned by a successful FFI call, transferring ownership.
+    unsafe { Column::from_raw_with_domain(out, Arc::clone(output_domain)) }
+}
+
+/// Rounds each decimal once to the nearest value of the target type, with ties
+/// to even, as Arrow does. libcudf drops a division remainder before it rounds,
+/// which can send a value next to a midpoint the other way.
+fn decimal_to_floating_cast(
+    input: &ColumnView<'_>,
+    input_type: &DataType,
+    output_type: &DataType,
+    output_domain: &Arc<ExecutionDomain>,
+    exec_options: &cudf_sys::cudf_exec_options_t,
+    operation: &'static str,
+) -> Result<Column> {
+    let dtype_handle = output_type.to_raw_handle_for(operation)?;
+    let mut out = ptr::null_mut();
+    // SAFETY: input handle is valid (NonNull). dtype_handle was returned by
+    // a successful to_raw_handle_for call.
+    let status =
+        unsafe { cudf_sys::cudf_decimal_to_floating_ex(input.raw_handle(), dtype_handle, &mut out, exec_options) };
+    // SAFETY: dtype_handle is a valid handle that must be destroyed.
+    unsafe { cudf_sys::cudf_data_type_destroy(dtype_handle) };
+    error::check_status_in_with_details(
+        status,
+        operation,
+        [
+            ("input_type_id", format!("{:?}", input_type.id()).to_lowercase()),
+            ("input_type_scale", input_type.scale().to_string()),
+            ("output_type_id", format!("{:?}", output_type.id()).to_lowercase()),
+            ("execution_authority", "retained_domain".to_string()),
+        ],
+    )?;
     // SAFETY: out was returned by a successful FFI call, transferring ownership.
     unsafe { Column::from_raw_with_domain(out, Arc::clone(output_domain)) }
 }

@@ -81,6 +81,23 @@ cudf_status_t cudf_binary_operation_sv_ex(cudf_scalar_handle lhs,
                                           cudf_column_handle* out,
                                           cudf_exec_options_t const* options);
 
+/// Divides the raw values of two decimal columns as
+/// `lhs * 10^digits / rhs`, truncated toward zero, where the scaled dividend may
+/// exceed every decimal storage type. `digits` is between 0 and 38. The result
+/// is labeled with the scale of `output_type`, whatever the operand scales are.
+/// A row is null where either operand is null.
+/// Sets `out_overflow` to 1 and returns no column when a valid row has a zero
+/// divisor or a quotient outside the storage type of `output_type`.
+/// `options` must name an explicit valid device and non-NULL stream/MR.
+/// `options->mr` must outlive the returned column.
+cudf_status_t cudf_decimal_scaled_divide_ex(cudf_column_view_handle lhs,
+                                            cudf_column_view_handle rhs,
+                                            int32_t digits,
+                                            cudf_data_type_handle output_type,
+                                            int32_t* out_overflow,
+                                            cudf_column_handle* out,
+                                            cudf_exec_options_t const* options);
+
 #ifdef __cplusplus
 }
 #endif

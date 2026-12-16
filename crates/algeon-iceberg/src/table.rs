@@ -116,7 +116,7 @@ impl IcebergTableProvider {
     async fn scan_plan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -214,7 +214,7 @@ impl IcebergTableProvider {
         let config = FileScanConfigBuilder::new(store_url, source)
             .with_file_groups(file_groups)
             .with_statistics(statistics)
-            .with_projection_indices(projection.cloned())?
+            .with_projection_indices(projection.map(ToOwned::to_owned))?
             .with_limit(limit)
             .build();
         format.create_physical_plan(state, config).await
@@ -401,7 +401,7 @@ impl TableProvider for IcebergTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {

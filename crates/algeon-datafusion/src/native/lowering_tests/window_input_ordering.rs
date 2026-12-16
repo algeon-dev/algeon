@@ -200,9 +200,9 @@ async fn sort_by_keys_outside_the_output_stays_in_the_native_plan() {
 }
 
 /// An aggregate does not read row order, but the `OFFSET` below it keeps the
-/// rows after the first ones in sort order. DataFusion 55 drops such a sort
-/// itself (apache/datafusion#26488); from 56 on it keeps the sort below a
-/// projection that hides its key, which is the plan built here.
+/// rows after the first ones in sort order. DataFusion keeps that sort below
+/// a projection that hides its key (apache/datafusion#26488), which is the
+/// plan built here.
 #[tokio::test]
 async fn offset_below_an_aggregate_keeps_its_sort_by_hidden_keys() {
     let dir = unique_temp_dir("algeon-datafusion-native-lowering-offset-below-aggregate");

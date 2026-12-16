@@ -188,12 +188,13 @@ fn is_infallible_integral_divisor(divisor: &Expr) -> bool {
 /// Whether a decimal `/` declared as `Decimal128(result_precision, _)` can
 /// fail on a row.
 ///
-/// DataFusion scales the dividend by `10^k` in checked `i128` arithmetic, with
-/// `k >= 0` for a divisor of scale `0` or more, and declares the digits of the
-/// scaled dividend's type as the result precision, capped at 38. Below the cap,
-/// every dividend its type allows stays under `10^37` after scaling, the same
-/// premise under which Arrow skips the range check of a widening cast. A
-/// nonzero literal divisor then leaves nothing to fail.
+/// DataFusion computes `dividend * 10^k / divisor` and fails when the quotient
+/// leaves `i128`. It has `k >= 0` for a divisor of scale `0` or more, and
+/// declares the digits of the scaled dividend's type as the result precision,
+/// capped at 38. Below the cap, every dividend its type allows stays under
+/// `10^37` after scaling, the same premise under which Arrow skips the range
+/// check of a widening cast. A nonzero literal divisor then leaves nothing to
+/// fail.
 fn decimal_division_can_fail(result_precision: u8, divisor: &Expr) -> bool {
     let Expr::Literal(LiteralValue::Decimal128 { raw, scale, .. }) = divisor else {
         return true;
@@ -264,7 +265,7 @@ mod tests {
         assert!(!can_fail(&quotient(decimal(-250, 2), 16)));
         assert!(can_fail(&quotient(decimal(0, 0), 14)));
         assert!(can_fail(&quotient(Expr::column("d"), 16)));
-        // A result precision at the cap may hide a scaled dividend wider than
+        // A result precision at the cap may hide a quotient wider than
         // `i128`, and a negative divisor scale scales the divisor instead.
         assert!(can_fail(&quotient(decimal(2, 0), 38)));
         assert!(can_fail(&quotient(decimal(2, -1), 13)));

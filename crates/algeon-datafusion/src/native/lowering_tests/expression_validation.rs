@@ -804,7 +804,7 @@ fn expression_validation_tc_cast_cases_1() {
             "non_numeric_cast_targets_are_rejected_during_native_planning",
             non_numeric_cast_targets_are_rejected_during_native_planning,
         ),
-        ("decimal_to_float32_cast_lowers_through_float64", decimal_to_float32_cast_lowers_through_float64),
+        ("decimal_to_float32_cast_lowers_as_one_cast", decimal_to_float32_cast_lowers_as_one_cast),
         ("integer_to_string_cast_lowers_during_native_planning", integer_to_string_cast_lowers_during_native_planning),
     ]);
 }
@@ -852,7 +852,7 @@ fn explicit_numeric_to_decimal_cast_lowers_during_native_planning() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn decimal_to_float32_cast_lowers_through_float64() {
+fn decimal_to_float32_cast_lowers_as_one_cast() {
     let dir = unique_temp_dir("algeon-datafusion-native-lowering-decimal-float32-cast");
     let path = dir.join("input.parquet");
     write_numeric_parquet_file(&path);
@@ -867,7 +867,7 @@ fn decimal_to_float32_cast_lowers_through_float64() {
 
     assert_eq!(result.selected_count(), 1, "outcomes={:?}", result.report.outcomes());
     let native = result.plan.as_ref().expect("decimal cast should lower to a native plan").to_string();
-    assert!(native.contains("CAST(CAST(CAST(payload AS Decimal128(10, 0)) AS Float64) AS Float32)"), "{native}");
+    assert!(native.contains("CAST(CAST(payload AS Decimal128(10, 0)) AS Float32)"), "{native}");
 
     fs::remove_dir_all(dir).unwrap();
 }
