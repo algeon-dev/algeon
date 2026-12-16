@@ -79,6 +79,7 @@ static int cudf_rust_c_header_smoke(void) {
   SMOKE_CHECK_FN(cudf_status_t, cudf_column_create_from_device_data_ex, cudf_type_id_t, void const*, int32_t, cudf_exec_options_t const*, cudf_column_handle*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_column_copy_ex, cudf_column_handle, cudf_exec_options_t const*, cudf_column_handle*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_column_copy_from_view_ex, cudf_column_view_handle, cudf_exec_options_t const*, cudf_column_handle*);
+  SMOKE_CHECK_FN(cudf_status_t, cudf_column_rebind_stream_ex, cudf_column_handle, cudf_exec_options_t const*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_column_payload_size_ex, cudf_column_handle, cudf_exec_options_t const*, size_t*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_column_device_allocated_size, cudf_column_handle, size_t*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_column_view_to_host_ex, cudf_column_view_handle, void*, size_t, cudf_exec_options_t const*);

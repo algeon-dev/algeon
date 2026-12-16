@@ -214,6 +214,16 @@ Structural operations that keep incoming columns unchanged, `with_column` and
 first. Inputs on different devices fail with `RuntimeBindingMismatch`; the
 binding does not move data between GPUs on its own.
 
+`DataFrame::move_into_runtime` hands a frame to another runtime on the same
+device without copying. The target stream first waits on an event recorded on
+the frame's stream; readers on third streams already made that stream wait for
+their completion through the reverse fence above. Each column the frame owns
+alone is then rebound in place (`cudf_column_rebind_stream_ex`): its buffers
+release on the target stream, stay allocated from the resource that allocated
+them, and keep that resource alive. A column shared with another owner is
+deep-copied, as `try_into_table` does, because rebinding it would change the
+release stream under that owner.
+
 `DeviceEntryGuard` is `!Send` and `!Sync` because the current CUDA device
 belongs to the host thread. The guard enters the owner device; the shim's own
 guard repeats the check and is a no-op when the device already matches. A

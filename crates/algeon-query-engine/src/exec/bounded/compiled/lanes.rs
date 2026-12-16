@@ -1,8 +1,10 @@
 //! Resident pipeline chunk work on borrowed attempt lanes.
 //!
 //! The serial scheduler executes the compiled DAG. Aggregate source chunks
-//! and fused top-k candidates may use auxiliary lanes whose leases stay live
-//! through the resident output handoff.
+//! and fused top-k candidates may use auxiliary lanes. Each committed lane
+//! output moves onto the coordinator's runtime (`LaneOutput`), so no
+//! coordinator state keeps a column bound to a lane stream after its lease
+//! returns.
 //!
 //! The pool contract this module relies on is the one described in
 //! `website/docs/design/gpu-execution.mdx#cuda-streams-and-dependencies`.
@@ -17,6 +19,7 @@
 
 use std::sync::Arc;
 
+use cudf::runtime::CudaStream;
 use query_planning::{
     admission::pipeline_tasks_within_migrated_contract,
     error::Result,
@@ -38,7 +41,9 @@ use crate::exec::ExecutionMetrics;
 mod chunks;
 #[cfg(test)]
 mod gpu;
+mod handoff;
 pub(in crate::exec::bounded) use chunks::AggregateLaneDispatch;
+pub(in crate::exec::bounded) use handoff::{LaneHandoff, LaneOutput};
 
 const OPERATION: &str = "query_engine.exec.bounded.compiled.lane";
 
@@ -56,11 +61,10 @@ pub(in crate::exec::bounded) fn is_resident_aggregate_lane_pipeline(pipeline: &C
 
 /// A resident pipeline whose fused top-k may borrow lanes for its local
 /// sort candidates; the compiled DAG, the bounded merge, and the sink still
-/// execute on the root coordinator, and the sink adopts lane-backed frames
-/// onto the root runtime with lane leases held through the handoff.
+/// execute on the root coordinator.
 ///
 /// Full sorts never borrow lanes: chunk-local sorts cannot replace a global
-/// sort, so they keep the pure serial path without the adoption copy.
+/// sort, so they keep the pure serial path.
 /// Already-resident inputs are one frame with no chunk expansion behind
 /// them, so they stay out for the same reason.
 pub(in crate::exec::bounded) fn is_resident_sort_lane_pipeline(pipeline: &CompiledPipeline) -> bool {
@@ -155,8 +159,10 @@ pub(crate) type AggregateChunkCompletionGate = Arc<dyn Fn(usize, usize, Option<u
 struct LaneWorkLease {
     /// Shared between the run's lease table and every dispatch clone that
     /// executors hold. The permit and stream return to the attempt when the
-    /// last clone drops, which happens after the sink adopted lane output.
+    /// last clone drops.
     lease: Arc<AttemptWorkLease>,
+    /// The lease's stream, which identifies the frames this lane produced.
+    stream: CudaStream,
 }
 
 impl LaneWorkLease {
@@ -181,7 +187,10 @@ impl LaneWorkLease {
                 error.with_fact("execution_lane", lane).with_fact("execution_lane_count", requested_lanes)
             })?;
             match acquired {
-                Some(lease) => leases.push(Self { lease: Arc::new(lease) }),
+                Some(lease) => {
+                    let stream = lease.context().runtime()?.stream().clone();
+                    leases.push(Self { lease: Arc::new(lease), stream });
+                },
                 None => break,
             }
         }
@@ -193,10 +202,6 @@ impl LaneWorkLease {
 /// source chunks and fused top-k sort candidates borrow the run's lanes.
 /// Only tasks that expand owned lane work use the dispatcher; every other
 /// task runs the same interpreter on the coordinator.
-///
-/// Keep lane leases through the resident sink handoff so any lane-backed
-/// columns can be copied to the root runtime while their producer streams
-/// are still alive.
 pub fn run_resident_lane_borrow(
     scheduler: &CompiledPipelineScheduler,
     observation_scope: Option<&RuntimeExecutionObservationScope>,
@@ -208,15 +213,11 @@ pub fn run_resident_lane_borrow(
     } else {
         Vec::new()
     };
-    // A single lane would add a stream, a permit and the sink adoption copy
-    // without any overlap, so the run executes inline instead and returns the
+    // A single lane would add a stream and a permit without any overlap, so the run executes inline instead and returns the
     // lease to the envelope.
     if lanes.len() < 2 {
         lanes.clear();
     }
-    // `lanes` is declared before `executor`, so the executor (and the dispatch
-    // clones inside it) drops first and the leases last, after
-    // `take_gpu_output` has copied lane-backed columns onto the root runtime.
     let dispatch = AggregateLaneDispatch::new(support, &lanes, observation_scope);
     let mut executor = CompiledGpuTaskExecutor::new(
         &support.context,

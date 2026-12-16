@@ -168,6 +168,46 @@ impl GpuDataFrame {
         Ok(output)
     }
 
+    /// Moves the frame into `runtime` through [`DataFrame::move_into_runtime`]
+    /// and keeps the lifetimes it carries.
+    ///
+    /// A column moved without a copy keeps its memory identity, so the source
+    /// owners that cover it still do. A column that was copied no longer
+    /// aliases a source owner's memory, and those owners stop covering it.
+    pub fn move_into_runtime(self, runtime: &cudf::Runtime) -> Result<Self> {
+        let Self {
+            frame,
+            placement: _,
+            resident_owner,
+            retained_source_owners,
+            retained_normalization_source,
+            source_cache_pin,
+            graph_residency,
+            producer_execution_scope,
+        } = self;
+        let frame = frame.move_into_runtime(runtime).map_err(|error| {
+            cudf_query_error(
+                "query_engine.gpu_dataframe.move_into_runtime",
+                "failed to move GPU dataframe into the target runtime",
+                error,
+            )
+        })?;
+        let output_identities = source_column_memory_identities(&frame);
+        Ok(Self {
+            placement: frame.placement(),
+            frame,
+            resident_owner,
+            retained_source_owners: retained_source_owners
+                .iter()
+                .filter_map(|owner| owner.retain_for(&output_identities))
+                .collect(),
+            retained_normalization_source,
+            source_cache_pin,
+            graph_residency,
+            producer_execution_scope,
+        })
+    }
+
     /// Marks every retained owner as read on `stream`, so each owner's final
     /// release waits for the work `stream` has enqueued when this frame and
     /// its derivatives drop.

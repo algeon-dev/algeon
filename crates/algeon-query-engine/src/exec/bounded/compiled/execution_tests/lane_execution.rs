@@ -229,9 +229,35 @@ fn lane_dispatch_scan_filter_aggregate_widths_preserve_rows_and_overlap_partials
                 assert!(observed.len() >= 2, "two partial workers must reach completion before either can return");
             }));
         }
+        let copies_before = device_copy::device_to_device_copy_count_for_test();
         let (completed, output) =
             run_resident_lane_borrow(&scheduler, None, &support).expect("resident aggregate chunks should complete");
         assert_eq!(completed, pipeline.tasks().len());
+        assert_eq!(
+            device_copy::device_to_device_copy_count_for_test(),
+            copies_before,
+            "width {width}: lane outputs reach the resident sink without a device copy"
+        );
+        assert_eq!(
+            output.frame().placement().stream_debug,
+            output.runtime().placement().stream_debug,
+            "width {width}: the resident output releases on the root stream"
+        );
+        // The run returned its lanes. Lease every permit again and run work on
+        // the leased streams while the output is alive.
+        let mut leases = Vec::new();
+        while let Some(lease) =
+            test_context.try_acquire_attempt_work_lease(|| None).expect("lane lease reports no error")
+        {
+            leases.push(lease);
+        }
+        assert_eq!(leases.len(), route.lane_capacity(), "width {width}: the run returned every lane permit");
+        for lease in &leases {
+            let lane_runtime = lease.context().runtime().expect("leased lane runtime");
+            let scratch = lane_runtime.series(&vec![-1_i64; 1 << 20]).expect("leased lane stream runs work");
+            assert_eq!(scratch.len(), 1 << 20);
+        }
+        drop(leases);
         let batch = materialize_gpu_result_to_host(output, &mut QueryMetrics::default())
             .expect("resident aggregate output remains readable after lane release");
         let counts = int64_values(&batch, 0);
@@ -374,10 +400,12 @@ fn lane_dispatch_scan_filter_aggregate_widths_preserve_rows_and_overlap_partials
     let QueryOutput::GpuResident(handle) = single_result.output() else {
         panic!("single chunk aggregate retains its output");
     };
+    // The output keeps the resource that allocated it; only its release
+    // stream must be the root stream once the lanes return.
     assert_eq!(
-        (handle.frame().placement().stream_debug, handle.frame().placement().memory_resource_debug),
-        (handle.runtime().placement().stream_debug, handle.runtime().placement().memory_resource_debug),
-        "a lane-produced resident frame must be adopted onto the root runtime"
+        handle.frame().placement().stream_debug,
+        handle.runtime().placement().stream_debug,
+        "a lane-produced resident frame releases on the root stream"
     );
     let handle = handle.clone();
     drop(single_result);
@@ -1330,8 +1358,8 @@ fn serial_compiled_join_preserves_dynamic_filter_pruning() {
     );
 }
 
-/// A resident join with an aggregate retains coordinator-owned join state.
-/// Its chunk lanes stay alive through output adoption onto the root runtime.
+/// A resident join with an aggregate retains coordinator-owned join state, and
+/// its output releases on the root runtime after the chunk lanes return.
 fn resident_sink_join_with_aggregate_routes_through_resident_lanes() {
     let runtime = suite_backend::Runtime::new().expect("compiled GPU execution test requires a CUDA runtime");
     let dir = unique_temp_dir("query-engine-resident-join-lanes");
@@ -1397,10 +1425,12 @@ fn resident_sink_join_with_aggregate_routes_through_resident_lanes() {
     let QueryOutput::GpuResident(handle) = result.output() else {
         panic!("resident join retains its output");
     };
+    // The output keeps the resource that allocated it; only its release
+    // stream must be the root stream once the lanes return.
     assert_eq!(
-        (handle.frame().placement().stream_debug, handle.frame().placement().memory_resource_debug),
-        (handle.runtime().placement().stream_debug, handle.runtime().placement().memory_resource_debug),
-        "a resident join output is adopted onto the root runtime"
+        handle.frame().placement().stream_debug,
+        handle.runtime().placement().stream_debug,
+        "a resident join output releases on the root stream"
     );
     let handle = handle.clone();
     drop(result);
@@ -1410,10 +1440,10 @@ fn resident_sink_join_with_aggregate_routes_through_resident_lanes() {
 }
 
 /// A resident aggregate run that obtains no second lane executes every chunk on
-/// the root context, so its sink returns the aggregate frame as produced. Root
-/// adoption would copy the whole output device-to-device into the root runtime.
+/// the root context, and its sink returns the aggregate frame without a
+/// device-to-device copy.
 #[test]
-fn resident_aggregate_without_lanes_skips_root_adoption_copy() {
+fn resident_aggregate_without_lanes_returns_output_without_copy() {
     let runtime = suite_backend::Runtime::new().expect("compiled GPU execution test requires a CUDA runtime");
     let dir = unique_temp_dir("query-engine-resident-aggregate-no-lanes");
     let input_schema =

@@ -32,6 +32,11 @@ work executes inline. The coordinator merges lane outputs in dispatch order
 under the required SQL semantics; DataFusion CPU partitions do not dictate
 lane allocation or stream width. A lane's stream lease remains held for the
 entire run, while chunk jobs may execute on any blocking-lane thread.
+When the coordinator takes a lane output, the root stream waits on an event
+recorded on the lane stream, and the output's columns then release on the root
+stream. Their buffers are not copied; a column that another owner still shares
+is copied instead. Committed results therefore stay valid after the lane's
+stream returns to the pool and serves another attempt.
 
 Related terms distinguish lane scopes:
 

@@ -39,7 +39,10 @@ use super::{
 use crate::exec::{
     bounded::{
         chunks::bounded_source_adjacent_chunk_batching_enabled,
-        compiled::{CompiledGpuResource, lanes::AggregateLaneDispatch},
+        compiled::{
+            CompiledGpuResource,
+            lanes::{AggregateLaneDispatch, LaneHandoff, LaneOutput},
+        },
         join::bounded_join_leaf_local_parquet_source_frame_stream,
     },
     operators::{
@@ -326,6 +329,12 @@ pub(in crate::exec::bounded) fn execute_compiled_bounded_aggregate_from_source_s
 pub(in crate::exec::bounded) struct AggregateChunkOutput {
     pub(in crate::exec::bounded) partials: Vec<CommittedPartial>,
     pub(in crate::exec::bounded) source_row_groups: u64,
+}
+
+impl LaneOutput for AggregateChunkOutput {
+    fn move_to_coordinator(self, handoff: &LaneHandoff<'_>) -> Result<Self> {
+        Ok(Self { partials: self.partials.move_to_coordinator(handoff)?, ..self })
+    }
 }
 
 /// Computes the committed partials of one source chunk.

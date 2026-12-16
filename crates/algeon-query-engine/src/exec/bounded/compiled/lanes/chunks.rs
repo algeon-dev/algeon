@@ -36,7 +36,7 @@ use query_runtime::{
     runtime::{ExecutionContext, GpuExecutionJobKind, PoolBlockingWork},
 };
 
-use super::{LaneDispatchSupport, LaneWorkLease, OPERATION};
+use super::{LaneDispatchSupport, LaneHandoff, LaneOutput, LaneWorkLease, OPERATION};
 use crate::exec::{
     ExecutionMetrics,
     bounded::{
@@ -179,13 +179,6 @@ impl AggregateLaneDispatch {
         self.lanes.len().max(1)
     }
 
-    /// Reports whether this run acquired worker lanes. Empty dispatches run
-    /// every chunk inline on the coordinator, so the sink output already
-    /// lives on the root context and needs no root adoption.
-    pub(in crate::exec::bounded) fn has_lanes(&self) -> bool {
-        !self.lanes.is_empty()
-    }
-
     /// This dispatch restricted to `chunks` lanes, for a source stream whose
     /// chunk target was sized for that many concurrent chunks. Fewer than two
     /// lanes run inline on the coordinator, as a run without lanes does.
@@ -296,7 +289,7 @@ impl AggregateLaneDispatch {
     /// context, and must not touch coordinator state. Commit order equals
     /// dispatch order. Blocks until every dispatched job has been joined, on
     /// every exit path; the returned error is the first failure observed.
-    pub(in crate::exec::bounded) fn execute_work<S, W: Send + 'static, O: Send + 'static>(
+    pub(in crate::exec::bounded) fn execute_work<S, W: Send + 'static, O: LaneOutput + Send + 'static>(
         &self,
         execution: &mut BoundedExecutionAttempt<'_>,
         state: &mut S,
@@ -458,13 +451,27 @@ impl AggregateLaneDispatch {
                     drain_ready_on_abort(ready, self.observation_scope.as_ref());
                     return Err(error);
                 }
-                if let Err(error) = commit(state, execution, ready_output.output.output) {
+                let output = self.move_to_coordinator(execution, ready_output.lane, ready_output.output.output);
+                if let Err(error) = output.and_then(|output| commit(state, execution, output)) {
                     drain_ready_on_abort(ready, self.observation_scope.as_ref());
                     return Err(error);
                 }
                 committed += 1;
             }
         }
+    }
+
+    /// Moves a completed lane output's lane frames onto the coordinator's
+    /// stream. Runs after the output's readiness was observed and before it
+    /// enters coordinator state, while the lane lease is held.
+    fn move_to_coordinator<O: LaneOutput>(
+        &self,
+        execution: &BoundedExecutionAttempt<'_>,
+        lane: usize,
+        output: O,
+    ) -> Result<O> {
+        let coordinator = execution.context().runtime()?;
+        output.move_to_coordinator(&LaneHandoff { lane: &self.lanes[lane].stream, coordinator: &coordinator })
     }
 
     fn finish_work<O>(&self, execution: &BoundedExecutionAttempt<'_>, result: Result<O>) -> Result<O> {

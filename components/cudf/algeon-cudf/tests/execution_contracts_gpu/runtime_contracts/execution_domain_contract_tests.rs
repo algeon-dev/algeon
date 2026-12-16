@@ -5,14 +5,21 @@
 //! contracts without locking the library into an API-by-API matrix.
 use std::sync::Arc;
 
+use arrow::{
+    array::{Array, Int32Array, Int64Array, ListArray, StringArray},
+    datatypes::{DataType as ArrowDataType, Field, Int32Type, Schema},
+    record_batch::RecordBatch,
+};
 use cudf::{
-    AggSpec, DataFrame, ErrorCode, ErrorKind, Exec, GroupByAgg, MergeOptions, Runtime, Series, SortOptions,
+    AggSpec, DataFrame, ErrorCode, ErrorKind, Exec, GroupByAgg, MergeOptions, QueryMemoryDomainOptions, Runtime,
+    Series, SortOptions, TypeId,
     core::{
         Column, Table,
         error::{FactKeyName, FactValue},
         memory::DeviceMemoryResource,
     },
-    testing::{prelude::*, run_named_cases},
+    runtime::CudaStream,
+    testing::{device_copy::device_to_device_copy_count_for_test, prelude::*, run_named_cases},
 };
 use tempfile::TempDir;
 
@@ -478,6 +485,147 @@ fn replace_family_uses_input_domain_and_orders_replacement_domain() {
     assert_eq!(last_sync_stream_value(), input_stream);
 }
 
+/// Fixed-width, nullable, string and list columns, so a rebind covers child
+/// columns and null masks.
+fn mixed_layout_batch() -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", ArrowDataType::Int32, false),
+        Field::new("score", ArrowDataType::Int64, true),
+        Field::new("name", ArrowDataType::Utf8, true),
+        Field::new("tags", ArrowDataType::List(Arc::new(Field::new_list_field(ArrowDataType::Int32, true))), true),
+    ]));
+    let tags = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+        Some(vec![Some(1), None, Some(3)]),
+        None,
+        Some(vec![]),
+        Some(vec![Some(4)]),
+    ]);
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as Arc<dyn Array>,
+            Arc::new(Int64Array::from(vec![Some(10), None, Some(30), Some(40)])),
+            Arc::new(StringArray::from(vec![Some("a"), Some("bb"), None, Some("dddd")])),
+            Arc::new(tags),
+        ],
+    )
+    .unwrap()
+}
+
+fn column_ptr(frame: &DataFrame, name: &str) -> *const std::ffi::c_void {
+    frame.series(name).unwrap().as_column().device_data_ptr().unwrap()
+}
+
+fn assert_record_batches_equal(actual: &RecordBatch, expected: &RecordBatch) {
+    assert_eq!(actual.num_columns(), expected.num_columns());
+    for index in 0..expected.num_columns() {
+        assert_eq!(actual.column(index).as_ref(), expected.column(index).as_ref(), "column {index}");
+    }
+}
+
+fn move_into_runtime_rebinds_owned_columns_without_copying() {
+    let source = sample_runtime();
+    let target = sample_runtime();
+    let base = DataFrame::from_record_batch(&source, &mixed_layout_batch()).unwrap();
+    let mask = {
+        let mut words = vec![0u32; 16];
+        words[0] = 0b101;
+        source.device_buffer_from_host_data(&words).unwrap()
+    };
+    let adopted = source
+        .column_from_device_buffer_nullable(
+            source.device_buffer_from_host_data(&[7i64, 8, 9, 10]).unwrap(),
+            mask,
+            2,
+            4,
+            TypeId::Int64,
+        )
+        .unwrap();
+    let frame = base.with_column("adopted", Series::from_column(adopted).unwrap()).unwrap();
+    // `with_column` shares the base frame's columns; the moved frame must own them alone.
+    drop(base);
+    let expected = frame.to_record_batch().unwrap();
+    let pointers = ["id", "score", "adopted"].map(|name| (name, column_ptr(&frame, name)));
+    let copies = device_to_device_copy_count_for_test();
+
+    let moved = frame.move_into_runtime(&target).unwrap();
+
+    assert_eq!(device_to_device_copy_count_for_test(), copies, "a frame owned alone moves without a device copy");
+    for (name, pointer) in pointers {
+        assert_eq!(column_ptr(&moved, name), pointer, "column {name} keeps its device buffer");
+    }
+    assert_eq!(moved.placement().stream_debug, target.stream().testing_raw_handle_value());
+    let target_series = target.series(&[0i32]).unwrap();
+    for name in ["id", "score", "name", "tags", "adopted"] {
+        assert!(moved.series(name).unwrap().same_provenance(&target_series), "column {name} joins the target");
+    }
+    // The columns keep the source pool's buffers, so the source runtime's
+    // teardown must wait for them.
+    drop(source);
+    assert_record_batches_equal(&moved.to_record_batch().unwrap(), &expected);
+}
+
+fn move_into_runtime_copies_columns_shared_with_other_owners() {
+    let source = sample_runtime();
+    let target = sample_runtime();
+    let shared = source.series(&[1i32, 2, 3]).unwrap();
+    let aliased = source.series(&[4i32, 5, 6]).unwrap();
+    let frame =
+        DataFrame::from_series([("shared", shared.clone()), ("left", aliased.clone()), ("right", aliased)]).unwrap();
+    let shared_pointer = column_ptr(&frame, "shared");
+    let aliased_pointer = column_ptr(&frame, "left");
+    let copies = device_to_device_copy_count_for_test();
+
+    let moved = frame.move_into_runtime(&target).unwrap();
+
+    assert_eq!(device_to_device_copy_count_for_test(), copies + 1, "only the shared column is copied");
+    assert_ne!(column_ptr(&moved, "shared"), shared_pointer);
+    assert_eq!(column_ptr(&moved, "left"), aliased_pointer, "two names for one column are one owner");
+    assert_eq!(column_ptr(&moved, "right"), aliased_pointer);
+    assert_eq!(moved.series("shared").unwrap().to_vec_strict::<i32>().unwrap(), vec![1, 2, 3]);
+    assert_eq!(moved.series("right").unwrap().to_vec_strict::<i32>().unwrap(), vec![4, 5, 6]);
+    assert_eq!(shared.placement().stream_debug, source.stream().testing_raw_handle_value());
+    assert_eq!(shared.to_vec_strict::<i32>().unwrap(), vec![1, 2, 3]);
+
+    let moved_shared_pointer = column_ptr(&moved, "shared");
+    let unchanged = moved.move_into_runtime(&target).unwrap();
+    assert_eq!(device_to_device_copy_count_for_test(), copies + 1, "a frame already in the target is unchanged");
+    assert_eq!(column_ptr(&unchanged, "shared"), moved_shared_pointer);
+}
+
+/// A frame moved off a query-domain member's stream stays readable after
+/// the member, its runtime and the stream are gone and after the stream
+/// served other work, and its release credits the domain.
+fn moved_frame_outlives_its_source_member_and_stream() {
+    let stream = CudaStream::new().unwrap();
+    let base = Runtime::builder().with_stream(stream.clone()).with_device_memory_manager().build().unwrap();
+    let manager = base.device_memory_manager().unwrap();
+    let domain = manager.query_memory_domain(61_001, QueryMemoryDomainOptions::new(64 * 1024 * 1024)).unwrap();
+    let member = domain.reserve_stream(base.stream(), 61_101, 64 * 1024 * 1024).unwrap();
+    let source = base.with_memory_resource_override(member.manager().resource(), "test.move_source").unwrap();
+    let frame = DataFrame::from_record_batch(&source, &mixed_layout_batch()).unwrap();
+    let expected = frame.to_record_batch().unwrap();
+    assert!(domain.usage().unwrap().current_bytes > 0, "the frame is charged to the source member's domain");
+    let target = Runtime::builder().with_device_memory_manager().build().unwrap();
+
+    let moved = frame.move_into_runtime(&target).unwrap();
+    drop(source);
+    drop(member);
+    drop(base);
+
+    let reused = Runtime::builder().with_stream(stream).with_device_memory_manager().build().unwrap();
+    let scratch = reused.series(&vec![-1i64; 1 << 20]).unwrap();
+    drop(scratch);
+    drop(reused);
+
+    assert_record_batches_equal(&moved.to_record_batch().unwrap(), &expected);
+    let while_alive = domain.usage().unwrap();
+    assert_eq!(while_alive.active_members, 0);
+    assert!(while_alive.current_bytes > 0, "the moved frame stays charged to the domain that allocated it");
+    drop(moved);
+    assert_eq!(domain.usage().unwrap().current_bytes, 0, "the moved frame's release credits its domain");
+}
+
 #[test]
 fn execution_domain_contract_tests_cases() {
     run_named_cases(&[
@@ -535,5 +683,14 @@ fn execution_domain_contract_tests_cases() {
             "replace_family_uses_input_domain_and_orders_replacement_domain",
             replace_family_uses_input_domain_and_orders_replacement_domain,
         ),
+        (
+            "move_into_runtime_rebinds_owned_columns_without_copying",
+            move_into_runtime_rebinds_owned_columns_without_copying,
+        ),
+        (
+            "move_into_runtime_copies_columns_shared_with_other_owners",
+            move_into_runtime_copies_columns_shared_with_other_owners,
+        ),
+        ("moved_frame_outlives_its_source_member_and_stream", moved_frame_outlives_its_source_member_and_stream),
     ]);
 }

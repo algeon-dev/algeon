@@ -42,7 +42,11 @@ use super::{
     compiled_keyed_equality_hash_join_options, cudf_query_error, join_keys_for_side, observe_device_memory_bytes,
 };
 use crate::exec::{
-    bounded::{RetainedJoinTableCharge, RetentionCharge, join::hash::build_bounded_hash_join},
+    bounded::{
+        RetainedJoinTableCharge, RetentionCharge,
+        compiled::lanes::{LaneHandoff, LaneOutput},
+        join::hash::build_bounded_hash_join,
+    },
     retry::{is_retryable_resource_error, record_retryable_resource_error},
 };
 
@@ -166,6 +170,22 @@ impl PartitionedJoinHashTables {
 /// copy of one probe piece's rows of that partition, so the piece itself can be released.
 pub(super) struct DeferredProbeSlices {
     partitions: Vec<Vec<BoundedJoinSideFrame>>,
+}
+
+impl LaneOutput for DeferredProbeSlices {
+    fn move_to_coordinator(self, handoff: &LaneHandoff<'_>) -> Result<Self> {
+        let partitions = self
+            .partitions
+            .into_iter()
+            .map(|slices| {
+                slices
+                    .into_iter()
+                    .map(|slice| Ok(BoundedJoinSideFrame { frame: handoff.data_frame(slice.frame)?, ..slice }))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { partitions })
+    }
 }
 
 impl DeferredProbeSlices {

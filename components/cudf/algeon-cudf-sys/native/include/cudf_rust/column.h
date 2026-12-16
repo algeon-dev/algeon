@@ -159,6 +159,23 @@ cudf_status_t cudf_column_copy_ex(cudf_column_handle src,
                                   cudf_exec_options_t const* options,
                                   cudf_column_handle* out);
 
+/// Rebind an owning column in place so that its buffers, those of its
+/// children included, release on `options->stream`.
+///
+/// No device memory is copied and no work is enqueued. The buffers keep the
+/// memory resource that allocated them, and the handle keeps that resource
+/// alive; `options->mr` is validated and not used. The handle retains
+/// `options->stream` in place of its previous stream. `options` must be
+/// non-NULL and must name the column's device, a non-NULL stream created on
+/// that device, and a non-NULL memory resource. A stream or device that does
+/// not match the column fails with `CUDF_ERROR_RUNTIME_BINDING_MISMATCH`.
+///
+/// The call inserts no cross-stream ordering. Before it, the caller must order
+/// every stream that may still read or write the column ahead of
+/// `options->stream`. On failure the handle is unchanged.
+cudf_status_t cudf_column_rebind_stream_ex(cudf_column_handle handle,
+                                           cudf_exec_options_t const* options);
+
 /// Deep-copy a column from a column_view with explicit execution options.
 ///
 /// Works for all types including strings and nested types. `options` must be

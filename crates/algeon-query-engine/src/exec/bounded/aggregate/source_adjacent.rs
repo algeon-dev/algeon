@@ -98,7 +98,10 @@ use crate::{
                 bounded_source_adjacent_chunk_batches_for_work_width, bounded_source_adjacent_chunk_batching_enabled,
                 chunk_retry_facts, execute_source_adjacent_batch_uncommitted, split_retryable_chunk,
             },
-            compiled::{CompiledGpuResource, ResidentFrameStreamPayload, lanes::AggregateLaneDispatch},
+            compiled::{
+                CompiledGpuResource, ResidentFrameStreamPayload,
+                lanes::{AggregateLaneDispatch, LaneHandoff, LaneOutput},
+            },
         },
         retry::{RetryLimits, backoff_before_retry},
     },
@@ -334,6 +337,28 @@ struct SourceAdjacentAlignedPartial {
     partition_count: usize,
     key_columns: Vec<String>,
     partial: CommittedPartial,
+}
+
+impl LaneOutput for SourceAdjacentPartitionInput {
+    fn move_to_coordinator(self, handoff: &LaneHandoff<'_>) -> Result<Self> {
+        Ok(Self { partial: handoff.resident(self.partial)?, ..self })
+    }
+}
+
+impl LaneOutput for PartitionedSourceBatchOutput {
+    fn move_to_coordinator(self, handoff: &LaneHandoff<'_>) -> Result<Self> {
+        Ok(Self {
+            pending: self.pending.move_to_coordinator(handoff)?,
+            outputs: self.outputs.move_to_coordinator(handoff)?,
+            ..self
+        })
+    }
+}
+
+impl LaneOutput for SourceAdjacentAlignedPartial {
+    fn move_to_coordinator(self, handoff: &LaneHandoff<'_>) -> Result<Self> {
+        Ok(Self { partial: handoff.resident(self.partial)?, ..self })
+    }
 }
 
 /// Final merge sink of the partitioned path.

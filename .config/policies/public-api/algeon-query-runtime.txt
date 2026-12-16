@@ -1521,6 +1521,7 @@ pub fn query_runtime::runtime::resident::GpuDataFrame::device_allocated_size_byt
 pub fn query_runtime::runtime::resident::GpuDataFrame::frame(&self) -> &cudf::frame::dataframe::owned::DataFrame
 pub fn query_runtime::runtime::resident::GpuDataFrame::graph_residency(&self) -> core::option::Option<&query_planning::plan::graph_algorithm::residency::GraphResidencyDescriptor>
 pub fn query_runtime::runtime::resident::GpuDataFrame::into_frame(self) -> cudf::frame::dataframe::owned::DataFrame
+pub fn query_runtime::runtime::resident::GpuDataFrame::move_into_runtime(self, &cudf::runtime::owner::Runtime) -> query_planning::error::Result<Self>
 pub fn query_runtime::runtime::resident::GpuDataFrame::new(cudf::frame::dataframe::owned::DataFrame) -> Self
 pub fn query_runtime::runtime::resident::GpuDataFrame::num_columns(&self) -> usize
 pub fn query_runtime::runtime::resident::GpuDataFrame::num_rows(&self) -> usize

@@ -14,7 +14,10 @@ use super::{
     read_local_parquet_chunk_batch_required_only_no_commit, record_chunk_retry_error,
 };
 use crate::{
-    exec::retry::{RetryLimits, backoff_before_retry},
+    exec::{
+        bounded::compiled::lanes::{LaneHandoff, LaneOutput},
+        retry::{RetryLimits, backoff_before_retry},
+    },
     rapids_backend::rapids_analysis_context,
 };
 
@@ -80,6 +83,12 @@ pub(in crate::exec::bounded) struct SourceAdjacentBatchOutput {
     /// commit counts the planned batch once.
     pub(in crate::exec::bounded) chunk_count: u64,
     pub(in crate::exec::bounded) row_groups: u64,
+}
+
+impl LaneOutput for SourceAdjacentBatchOutput {
+    fn move_to_coordinator(self, handoff: &LaneHandoff<'_>) -> Result<Self> {
+        Ok(Self { partials: self.partials.move_to_coordinator(handoff)?, ..self })
+    }
 }
 
 /// Keeps all retry outputs private until the coordinator commits the batch.

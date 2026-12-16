@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cudf::runtime::event::CudaEvent;
+use cudf::{Runtime as CudfRuntime, runtime::event::CudaEvent};
 use query_runtime::{
     observability::{
         CleanupFailurePhase, CleanupFailureSummary, MetricsRecorder, RuntimeEventContext, RuntimeObservationHandle,
@@ -60,10 +60,11 @@ enum ScheduledLocalParquetReadState {
     /// A leased worker read scheduled from the attempt's root context.
     ///
     /// `source_read_lease` keeps the worker's stream and auxiliary permit held until the
-    /// consumer has joined the worker.
+    /// consumer has joined the worker and the frame has moved into `consumer`.
     Running {
         worker: SupervisedWorker<ScheduledLocalParquetReadResult>,
         source_read_lease: Box<AttemptWorkLease>,
+        consumer: CudfRuntime,
         observation: Option<Arc<SourceReadObservation>>,
     },
     /// A read that already ran on the caller's context and stream, either an
@@ -479,6 +480,7 @@ impl ScheduledLocalParquetRead {
         {
             return Self::submit_on_lease(
                 lease,
+                context.runtime()?,
                 observation,
                 metrics,
                 source,
@@ -524,7 +526,18 @@ impl ScheduledLocalParquetRead {
         let Some((lease, observation)) = try_acquire_source_read_lease(&context, &chunk, attempt)? else {
             return Ok(None);
         };
-        Self::submit_on_lease(lease, observation, metrics, source, chunk, budget_bytes, budget_boundary, true).map(Some)
+        Self::submit_on_lease(
+            lease,
+            context.runtime()?,
+            observation,
+            metrics,
+            source,
+            chunk,
+            budget_bytes,
+            budget_boundary,
+            true,
+        )
+        .map(Some)
     }
 
     // A read issued from an attempt work lease already holds that attempt's auxiliary permit,
@@ -564,6 +577,7 @@ impl ScheduledLocalParquetRead {
     )]
     fn submit_on_lease(
         source_read_lease: AttemptWorkLease,
+        consumer: CudfRuntime,
         observation: Option<Arc<SourceReadObservation>>,
         metrics: ExecutionMetrics,
         source: LocalParquetSource,
@@ -595,6 +609,7 @@ impl ScheduledLocalParquetRead {
             state: ScheduledLocalParquetReadState::Running {
                 worker,
                 source_read_lease: Box::new(source_read_lease),
+                consumer,
                 observation,
             },
             prefetch,
@@ -610,10 +625,11 @@ impl ScheduledLocalParquetRead {
     /// Blocks the calling thread until the worker returns, then until the readiness event fires.
     /// A worker panic maps to `QueryErrorCode::Internal` and a worker lost to shutdown to
     /// `QueryErrorCode::Cancelled`; every error carries the chunk's path, index and row-group
-    /// facts. The attempt work lease is released before this returns, on success and on error.
+    /// facts. A frame decoded on a leased worker stream moves into the consumer's runtime, and
+    /// the attempt work lease is released before this returns, on success and on error.
     pub(in crate::exec) fn finish(self) -> Result<ScheduledLocalParquetReadOutput> {
         let ScheduledLocalParquetRead { chunk, state, .. } = self;
-        let result = match state {
+        let (result, handoff) = match state {
             ScheduledLocalParquetReadState::Inline { result, observation } => {
                 // The inline read already completed on the caller's stream;
                 // record the degenerate join interval so the source-read
@@ -622,9 +638,9 @@ impl ScheduledLocalParquetRead {
                     observation.record(SourceReadLifecycleState::ConsumerJoinStarted);
                     observation.record(SourceReadLifecycleState::ConsumerJoinFinished { join_duration_ns: 0 });
                 }
-                *result
+                (*result, None)
             },
-            ScheduledLocalParquetReadState::Running { worker, source_read_lease, observation } => {
+            ScheduledLocalParquetReadState::Running { worker, source_read_lease, consumer, observation } => {
                 if let Some(observation) = &observation {
                     observation.record(SourceReadLifecycleState::ConsumerJoinStarted);
                 }
@@ -666,10 +682,7 @@ impl ScheduledLocalParquetRead {
                         ));
                     },
                 };
-                // The lease held the worker's stream registered through the
-                // join above; it releases at the end of this arm.
-                let _source_read_lease = source_read_lease;
-                result
+                (result, Some((source_read_lease, consumer)))
             },
         };
         let (frame, readiness) = result.frame?;
@@ -679,6 +692,14 @@ impl ScheduledLocalParquetRead {
         if let Some(readiness) = readiness {
             readiness.synchronize_for_commit(&chunk)?;
         }
+        // The worker's stream returns to the pool with the lease and may then serve another
+        // attempt, so the frame stops releasing on it first.
+        let frame = match handoff {
+            Some((_source_read_lease, consumer)) => {
+                frame.move_into_runtime(&consumer).map_err(|error| attach_row_group_facts(error, &chunk))?
+            },
+            None => frame,
+        };
         Ok(ScheduledLocalParquetReadOutput {
             chunk,
             frame,
