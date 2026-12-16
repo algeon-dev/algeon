@@ -2,15 +2,14 @@
 //!
 //! `partial_aggregate_work_reservation_upper_bound_bytes` bounds the partial-state frame that an
 //! aggregate over one input frame can produce, from column types and row counts alone, without
-//! running the aggregate. It has two callers, `stream.rs` and `source_adjacent.rs`. Each compares
-//! the bound with the attempt's device budget (the immutable cap, a batching input) and, when the
-//! bound is larger and retry budget remains, splits the input frame in halves before the partial
-//! runs. The bound is neither a reservation nor an admission check. The query allocator alone
-//! enforces the grant, and a frame that is not split but still does not fit fails at its
-//! allocation like any other. `None` means the byte model cannot bound the state (a median, or a
-//! dtype the model does not cover), and the frame runs whole. `source_adjacent.rs` also compares
-//! the bound with `aggregate_input_upper_bound_bytes`, the same model applied to the input frame
-//! itself, to size the partitions of its accumulation.
+//! running the aggregate. `accumulation/staging.rs` uses it twice. Before a partial aggregate runs,
+//! the bound is compared with the attempt's device budget (the immutable cap, a batching input), and
+//! an input frame with a larger bound is halved while split attempts remain. The first input also
+//! compares the bound with `aggregate_input_upper_bound_bytes`, the same model applied to the input
+//! frame itself, to size the partitions of the accumulation. The bound is neither a reservation nor
+//! an admission check. The query allocator alone enforces the grant, and a frame that is not split
+//! but still does not fit fails at its allocation like any other. `None` means the byte model cannot
+//! bound the state (a median, or a dtype the model does not cover), and the frame runs whole.
 //!
 //! The bound applies the per-column formula of `crate::materialization_sizing` (shared with join
 //! output sizing) to the partial-state schema with the right row count:
@@ -65,16 +64,18 @@ pub(super) fn partial_aggregate_work_reservation_upper_bound_bytes(
 
 /// Upper bound on the bytes of `input` itself under the byte model and row count of
 /// `partial_aggregate_work_reservation_upper_bound_bytes`, so the two bounds compare row for row.
-/// Every column of `input_schema` contributes its descriptor, and string columns are measured
-/// like string state. A group-only aggregate's state columns are a subset of these descriptors,
-/// so its state bound never exceeds this one.
+/// Every column that `input` holds contributes its descriptor, and string columns are measured
+/// like string state. `input_schema` can also name source columns that were not read. A group-only
+/// aggregate's state columns are a subset of these descriptors, so its state bound never exceeds
+/// this one.
 pub(super) fn aggregate_input_upper_bound_bytes(
     execution: &mut BoundedExecutionAttempt<'_>,
     input_schema: &ArrowSchemaRef,
     input: &GpuDataFrame,
 ) -> Result<Option<u64>> {
-    let mut columns = Vec::with_capacity(input_schema.fields().len());
-    for field in input_schema.fields() {
+    let held = input.frame().column_names();
+    let mut columns = Vec::with_capacity(held.len());
+    for field in input_schema.fields().iter().filter(|field| held.contains(&field.name().as_str())) {
         columns.push(partial_column_for_field_and_input_column(execution, field, field.name(), input)?);
     }
     partial_aggregate_upper_bound_bytes(

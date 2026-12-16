@@ -1,0 +1,690 @@
+//! Cases for the accumulation over resident frames and for the merges of its states.
+//!
+//! Frames are staged in order on the calling thread, so partition counts, partial aggregates and
+//! merges are exact here. The source driver has the same accumulation behind execution lanes and
+//! is covered by the native execution tests.
+
+use arrow::{
+    array::{ArrayRef, Float64Array, Int32Array, Int64Array, UInt8Array},
+    datatypes::{DataType as ArrowDataType, Field, Schema},
+    record_batch::RecordBatch,
+};
+use cudf::testing::run_named_cases;
+use query_planning::expr::{AggregateExpr, AggregateFunction, AggregateSpec, Expr, GroupingSetsSpec};
+use query_runtime::runtime::StandaloneConfig;
+
+use super::*;
+use crate::exec::bounded::{
+    BoundedPartitionTargetPolicy, DataFrame, ExecutionContext, ExecutionMetrics, GpuDataFrame, MemoryControlPolicy,
+    aggregate::{
+        execute_compiled_bounded_aggregate_from_frame, execute_compiled_bounded_aggregate_from_stream,
+        final_merge::finalize_merged_state,
+    },
+    compiled::{ResidentFrameStreamPayload, ResidentFrameStreamSource},
+    observe_device_memory_bytes,
+};
+
+const MERGE_AGGREGATE_OPERATION: &str = "query_engine.final_merge.aggregate";
+const MIB: u64 = 1 << 20;
+/// Every budget up to this one gives the smallest aggregate partition target, 128 MiB.
+const DEVICE_BUDGET_BYTES: u64 = 4096 * MIB;
+const FRAME_ROWS: i64 = 1_000_000;
+
+struct Fixture {
+    context: ExecutionContext,
+    metrics: ExecutionMetrics,
+    device_budget_bytes: u64,
+}
+
+impl Fixture {
+    fn new(device_budget_bytes: u64) -> Self {
+        let memory_control_policy =
+            MemoryControlPolicy { device_budget_bytes, ..StandaloneConfig::default().memory_control_policy };
+        let config = StandaloneConfig { memory_control_policy, ..StandaloneConfig::default() };
+        Self {
+            context: ExecutionContext::standalone(config).expect("standalone execution context"),
+            metrics: ExecutionMetrics::detached("aggregate_accumulation_tests"),
+            device_budget_bytes,
+        }
+    }
+
+    fn attempt(&self) -> BoundedExecutionAttempt<'_> {
+        BoundedExecutionAttempt::new(&self.context, self.device_budget_bytes, &self.metrics)
+    }
+
+    fn upload(&self, batch: &RecordBatch) -> ResidentGpuFrame {
+        upload(&self.context, &self.metrics, batch).expect("frame upload")
+    }
+
+    fn merge_aggregate_count(&self) -> usize {
+        self.metrics
+            .snapshot()
+            .budgeted_execution_events
+            .iter()
+            .filter(|event| event.operation == MERGE_AGGREGATE_OPERATION)
+            .count()
+    }
+
+    /// Values of `fact` in the recorded strategy decisions whose partition strategy is `strategy`.
+    fn partial_facts(&self, strategy: &str, fact: &str) -> Vec<String> {
+        self.metrics
+            .snapshot()
+            .aggregate_strategy_decisions
+            .iter()
+            .filter(|decision| {
+                decision.facts.get("source_adjacent_partition_strategy").map(String::as_str) == Some(strategy)
+            })
+            .filter_map(|decision| decision.facts.get(fact).cloned())
+            .collect()
+    }
+}
+
+fn upload(context: &ExecutionContext, metrics: &ExecutionMetrics, batch: &RecordBatch) -> Result<ResidentGpuFrame> {
+    let runtime = context.runtime()?;
+    let frame = GpuDataFrame::new(DataFrame::from_record_batch(&runtime, batch).expect("frame upload"));
+    let bytes = observe_device_memory_bytes(&frame, metrics)?;
+    Ok(ResidentGpuFrame::with_device_bytes(frame, bytes))
+}
+
+/// An aggregate over nullable Int64 columns, with SUM, COUNT, MIN and MAX as Int64 and AVG as
+/// Float64.
+struct Case {
+    aggregate: AggregateNode,
+    input_schema: ArrowSchemaRef,
+    output_schema: ArrowSchemaRef,
+}
+
+impl Case {
+    /// Every key and every `(function, argument, alias)` argument is an input column.
+    fn new(input: &[&str], keys: &[&str], aggregates: &[(AggregateFunction, &str, &str)]) -> Self {
+        let int64 = |name: &str| Field::new(name, ArrowDataType::Int64, true);
+        let output = keys.iter().map(|key| int64(key)).chain(aggregates.iter().map(|(function, _, alias)| {
+            let data_type =
+                if *function == AggregateFunction::Avg { ArrowDataType::Float64 } else { ArrowDataType::Int64 };
+            Field::new(*alias, data_type, true)
+        }));
+        let spec = AggregateSpec::new(
+            keys.iter().map(|key| Expr::column(*key)).collect(),
+            aggregates
+                .iter()
+                .map(|(function, argument, alias)| AggregateExpr::new(*function, Expr::column(*argument), *alias))
+                .collect(),
+        );
+        Self {
+            aggregate: AggregateNode { input: NodeId::from_index_for_test(0), spec },
+            input_schema: Arc::new(Schema::new(input.iter().map(|name| int64(name)).collect::<Vec<_>>())),
+            output_schema: Arc::new(Schema::new(output.collect::<Vec<_>>())),
+        }
+    }
+
+    /// `SELECT DISTINCT src, dst`.
+    fn distinct_pairs() -> Self {
+        Self::new(&["src", "dst"], &["src", "dst"], &[])
+    }
+
+    /// SUM, MIN, MAX and COUNT of `v` per `k`, whose partial states are all integers.
+    fn states() -> Self {
+        Self::new(
+            &["k", "v"],
+            &["k"],
+            &[
+                (AggregateFunction::Sum, "v", "total"),
+                (AggregateFunction::Min, "v", "low"),
+                (AggregateFunction::Max, "v", "high"),
+                (AggregateFunction::Count, "v", "n"),
+            ],
+        )
+    }
+
+    fn target(&self) -> Arc<AggregateTarget> {
+        AggregateTarget::new(NodeId::from_index_for_test(1), &self.aggregate, &self.input_schema, &self.output_schema)
+            .expect("aggregate target")
+    }
+
+    fn batch(&self, columns: Vec<ArrayRef>) -> RecordBatch {
+        RecordBatch::try_new(Arc::clone(&self.input_schema), columns).expect("input batch")
+    }
+
+    /// Aggregates `batches`, uploaded one per pull, from a producer that declares `declared_rows`.
+    fn aggregate_stream(
+        &self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+        batches: Vec<RecordBatch>,
+        declared_rows: i64,
+    ) -> Vec<RecordBatch> {
+        let inputs = ResidentFrameStreamPayload::from_producer(
+            None,
+            None,
+            declared_rows as u64,
+            self.input_schema.fields().len(),
+            Box::new(UploadedFrames(batches.into_iter())),
+        );
+        let output = execute_compiled_bounded_aggregate_from_stream(
+            execution,
+            NodeId::from_index_for_test(1),
+            &self.aggregate,
+            &self.input_schema,
+            &self.output_schema,
+            inputs,
+            false,
+        )
+        .expect("aggregate");
+        download(execution, output)
+    }
+}
+
+struct UploadedFrames(std::vec::IntoIter<RecordBatch>);
+
+impl ResidentFrameStreamSource for UploadedFrames {
+    fn next_frame(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Option<Result<ResidentGpuFrame>> {
+        let batch = self.0.next()?;
+        Some(upload(execution.context(), execution.metrics(), &batch))
+    }
+}
+
+fn download(execution: &mut BoundedExecutionAttempt<'_>, output: CompiledGpuResource) -> Vec<RecordBatch> {
+    output
+        .into_resident_frames(execution)
+        .expect("output frames")
+        .into_iter()
+        .map(|frame| frame.frame.frame().to_record_batch().expect("output download"))
+        .collect()
+}
+
+fn int64(values: impl Iterator<Item = i64>) -> ArrayRef {
+    Arc::new(Int64Array::from_iter_values(values))
+}
+
+/// Rows of the Int64 columns `names`, in the order of `batch`. NULL reads as `None`.
+fn rows_in_order(batch: &RecordBatch, names: &[&str]) -> Vec<Vec<Option<i64>>> {
+    let columns = names
+        .iter()
+        .map(|name| {
+            let column = batch.column_by_name(name).expect("output column");
+            column.as_any().downcast_ref::<Int64Array>().expect("int64 output").iter().collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    (0..batch.num_rows()).map(|row| columns.iter().map(|column| column[row]).collect()).collect()
+}
+
+fn sorted_rows(batches: &[RecordBatch], names: &[&str]) -> Vec<Vec<Option<i64>>> {
+    let mut rows = batches.iter().flat_map(|batch| rows_in_order(batch, names)).collect::<Vec<_>>();
+    rows.sort_unstable();
+    rows
+}
+
+/// Sorted values of one Int64 column without NULLs.
+fn values(batches: &[RecordBatch], name: &str) -> Vec<i64> {
+    let mut values = batches
+        .iter()
+        .flat_map(|batch| {
+            let column = batch.column_by_name(name).expect("output column");
+            column.as_any().downcast_ref::<Int64Array>().expect("int64 output").values().to_vec()
+        })
+        .collect::<Vec<_>>();
+    values.sort_unstable();
+    values
+}
+
+/// Frame `index` of a pair stream in which every frame holds the same `FRAME_ROWS` pairs, 16 MB.
+/// Only an aggregate across frames removes the copies.
+fn pair_frame(case: &Case) -> RecordBatch {
+    case.batch(vec![int64(0..FRAME_ROWS), int64((0..FRAME_ROWS).map(|row| row + 1_000_000_000))])
+}
+
+fn assert_each_pair_once(batches: &[RecordBatch]) {
+    assert_eq!(values(batches, "src"), (0..FRAME_ROWS).collect::<Vec<_>>());
+    assert_eq!(values(batches, "dst"), (1_000_000_000..1_000_000_000 + FRAME_ROWS).collect::<Vec<_>>());
+}
+
+/// Twelve 16 MB frames are pulled before the first one is cut, and need two partitions of the
+/// 128 MiB target. Each partition is aggregated once, over the slices of all frames, so the partial
+/// states already are the result and no merge aggregate runs.
+fn distinct_keys_are_cut_for_the_whole_input_and_aggregated_once_per_partition() {
+    let case = Case::distinct_pairs();
+    let fixture = Fixture::new(DEVICE_BUDGET_BYTES);
+    let mut execution = fixture.attempt();
+    let frames = 12;
+    let batches = vec![pair_frame(&case); frames];
+    let output = case.aggregate_stream(&mut execution, batches, frames as i64 * FRAME_ROWS);
+    assert_each_pair_once(&output);
+
+    assert_eq!(fixture.partial_facts("group_key", "source_adjacent_partition_count"), ["2", "2"]);
+    assert_eq!(fixture.partial_facts("group_key", "source_adjacent_max_partition_fan_in"), ["12", "12"]);
+    let metrics = fixture.metrics.snapshot();
+    assert_eq!(metrics.partial_aggregate_input_rows, frames as u64 * FRAME_ROWS as u64);
+    assert_eq!(metrics.partial_aggregate_rows, FRAME_ROWS as u64);
+    assert_eq!(fixture.merge_aggregate_count(), 0);
+    let usage = execution.batches().expect("coordinator attempt").usage();
+    assert_eq!((usage.batches, usage.stored_bytes, usage.retained_state_bytes), (0, 0, 0));
+}
+
+/// Waiting slices may hold 128 MiB of a 1 GiB grant uncharged. With the retained-state share taken
+/// by another holder, the ninth 16 MB frame therefore aggregates a partition early. The result
+/// does not change, and the copies that two partial aggregates of one partition keep are merged.
+fn waiting_slices_are_aggregated_early_when_the_share_refuses_them() {
+    let case = Case::distinct_pairs();
+    let budget = 1024 * MIB;
+    for (share_taken, partials) in [(false, 2), (true, 3)] {
+        let fixture = Fixture::new(budget);
+        let mut execution = fixture.attempt();
+        let mut other_holder = execution.batches().expect("coordinator attempt").charge(HoldShare::RetainedState);
+        if share_taken {
+            assert!(other_holder.try_resize(other_holder.limit_bytes()));
+        }
+        let frames = 12;
+        let output = case.aggregate_stream(&mut execution, vec![pair_frame(&case); frames], frames as i64 * FRAME_ROWS);
+        assert_each_pair_once(&output);
+        assert_eq!(fixture.metrics.snapshot().partial_aggregate_count, partials, "share taken: {share_taken}");
+    }
+}
+
+/// Six 16 MB frames of unique keys fit one 128 MiB partition, but four SUMs beside each key make
+/// their partial state about 2.5 times as large, which needs two.
+fn partitions_are_sized_for_the_wider_of_input_and_partial_state() {
+    let sums = ["s0", "s1", "s2", "s3"];
+    let case = Case::new(&["k", "v"], &["k"], &sums.map(|alias| (AggregateFunction::Sum, "v", alias)));
+    let fixture = Fixture::new(DEVICE_BUDGET_BYTES);
+    let frames = 6;
+    let batches = (0..frames)
+        .map(|index| {
+            let rows = index * FRAME_ROWS..(index + 1) * FRAME_ROWS;
+            case.batch(vec![int64(rows.clone()), int64(rows)])
+        })
+        .collect();
+    let output = case.aggregate_stream(&mut fixture.attempt(), batches, frames * FRAME_ROWS);
+    assert_eq!(fixture.partial_facts("group_key", "source_adjacent_partition_count"), ["2", "2"]);
+    let keys = (0..frames * FRAME_ROWS).collect::<Vec<_>>();
+    for column in ["k", "s0", "s3"] {
+        assert_eq!(values(&output, column), keys);
+    }
+}
+
+/// A join declares its probe rows and can return far fewer. The frames that may wait uncharged,
+/// 128 MiB of a 1 GiB grant, are pulled before the first one is cut, and their bytes size the
+/// partitions.
+fn pulled_frames_size_the_partitions_whatever_rows_the_producer_declares() {
+    let case = Case::distinct_pairs();
+    for (frames, partitions) in [(4, "1"), (12, "2")] {
+        let fixture = Fixture::new(1024 * MIB);
+        let batches = vec![pair_frame(&case); frames];
+        let output = case.aggregate_stream(&mut fixture.attempt(), batches, 1000 * FRAME_ROWS);
+        assert_each_pair_once(&output);
+        let counts = fixture.partial_facts("group_key", "source_adjacent_partition_count");
+        assert!(!counts.is_empty() && counts.iter().all(|count| count == partitions), "{counts:?}");
+    }
+}
+
+/// Frames whose four keys repeat are each reduced to one partial state, and the states merge.
+fn repeated_keys_are_reduced_per_frame_and_merged() {
+    let case =
+        Case::new(&["k", "v"], &["k"], &[(AggregateFunction::Sum, "v", "total"), (AggregateFunction::Count, "v", "n")]);
+    let fixture = Fixture::new(DEVICE_BUDGET_BYTES);
+    let frames = 3;
+    let all_rows = frames * FRAME_ROWS;
+    let batches = (0..frames)
+        .map(|index| {
+            let rows = index * FRAME_ROWS..(index + 1) * FRAME_ROWS;
+            case.batch(vec![int64(rows.clone().map(|row| row % 4)), int64(rows)])
+        })
+        .collect();
+    let output = case.aggregate_stream(&mut fixture.attempt(), batches, all_rows);
+    let expected = (0..4)
+        .map(|key| {
+            let group = (0..all_rows).filter(|row| row % 4 == key);
+            vec![Some(key), Some(group.clone().sum()), Some(group.count() as i64)]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sorted_rows(&output, &["k", "total", "n"]), expected);
+    assert_eq!(fixture.partial_facts("local_reduction", "output_group_count"), ["4", "4", "4"]);
+    assert_eq!(fixture.merge_aggregate_count(), 1);
+}
+
+/// A rolled-up key belongs to several input partitions, so each partition's states are cut again
+/// by the state keys, which include the grouping id. NULL keys of the input stay apart from the
+/// NULLs a grouping set writes.
+fn grouping_sets_merge_rolled_up_groups_across_input_partitions() {
+    let mut case = Case::new(
+        &["k", "tag", "v"],
+        &["k", "tag"],
+        &[
+            (AggregateFunction::Sum, "v", "total"),
+            (AggregateFunction::Count, "v", "n"),
+            (AggregateFunction::Avg, "v", "mean"),
+        ],
+    );
+    // GROUPING SETS ((k, tag), (tag), ()).
+    let masks = vec![vec![false, false], vec![true, false], vec![true, true]];
+    case.aggregate.spec = case.aggregate.spec.with_grouping_sets(GroupingSetsSpec::new(masks, "__grouping_id"));
+    let mut fields = case.output_schema.fields().iter().map(|field| field.as_ref().clone()).collect::<Vec<_>>();
+    fields.insert(2, Field::new("__grouping_id", ArrowDataType::UInt8, false));
+    case.output_schema = Arc::new(Schema::new(fields));
+
+    let fixture = Fixture::new(DEVICE_BUDGET_BYTES);
+    let frames = 3;
+    let frame = case.batch(vec![
+        int64(0..FRAME_ROWS),
+        Arc::new(Int64Array::from_iter((0..FRAME_ROWS).map(|row| (row % 3 > 0).then_some(row % 3)))),
+        int64((0..FRAME_ROWS).map(|row| row % 5)),
+    ]);
+    let output = case.aggregate_stream(&mut fixture.attempt(), vec![frame; frames as usize], frames * FRAME_ROWS);
+    // A grouping-sets partial records no strategy facts, so the counts come from the merge.
+    let snapshot = fixture.metrics.snapshot();
+    let merge = &snapshot.aggregate_strategy_decisions.first().expect("merge facts").facts;
+    let merge_fact = |name: &str| merge.get(name).map(String::as_str);
+    assert_eq!(merge_fact("partitioned_merge_partition_count"), Some("3"));
+    assert_eq!(merge_fact("partitioned_merge_max_partition_fan_in"), Some("3"));
+
+    let mut rolled_up = Vec::new();
+    let mut detail_rows = 0;
+    for batch in &output {
+        let ids = batch.column_by_name("__grouping_id").expect("grouping id");
+        let ids = ids.as_any().downcast_ref::<UInt8Array>().expect("uint8 grouping id").clone();
+        let means = batch.column_by_name("mean").expect("mean");
+        let means = means.as_any().downcast_ref::<Float64Array>().expect("float64 mean").clone();
+        let columns = rows_in_order(batch, &["k", "tag", "total", "n"]);
+        for (row, columns) in columns.into_iter().enumerate() {
+            let [k, tag, total, n] = columns[..] else { panic!("four columns") };
+            let (total, n) = (total.expect("sum"), n.expect("count"));
+            assert_eq!(means.value(row), total as f64 / n as f64);
+            if ids.value(row) == 0 {
+                let k = k.expect("detail key");
+                assert_eq!((tag, total, n), ((k % 3 > 0).then_some(k % 3), frames * (k % 5), frames));
+                detail_rows += 1;
+            } else {
+                assert_eq!(k, None);
+                rolled_up.push((ids.value(row), tag, total, n));
+            }
+        }
+    }
+    assert_eq!(detail_rows, FRAME_ROWS);
+    rolled_up.sort_unstable();
+    let group = |keep: &dyn Fn(i64) -> bool| {
+        let rows = (0..FRAME_ROWS).filter(|row| keep(*row));
+        (frames * rows.clone().map(|row| row % 5).sum::<i64>(), frames * rows.count() as i64)
+    };
+    let by_tag = |tag: i64| group(&|row| row % 3 == tag);
+    let all = group(&|_| true);
+    let expected = vec![
+        (rolled_up[0].0, None, by_tag(0).0, by_tag(0).1),
+        (rolled_up[0].0, Some(1), by_tag(1).0, by_tag(1).1),
+        (rolled_up[0].0, Some(2), by_tag(2).0, by_tag(2).1),
+        (rolled_up[3].0, None, all.0, all.1),
+    ];
+    assert_eq!(rolled_up, expected);
+    assert_ne!(rolled_up[0].0, rolled_up[3].0);
+}
+
+/// A resident frame larger than one partition target is cut by its keys. Each partition's partial
+/// state holds every row of its groups, so no merge aggregate runs.
+fn a_large_frame_is_aggregated_by_partition_without_a_merge() {
+    // 9M rows of two Int64 columns are 144 MB, two partitions of the 128 MiB target.
+    let (input_rows, distinct_keys) = (9_000_000i64, 6_000_000i64);
+    let case = Case::new(&["k", "v"], &["k"], &[]);
+    let fixture = Fixture::new(DEVICE_BUDGET_BYTES);
+    let mut execution = fixture.attempt();
+    let input =
+        fixture.upload(&case.batch(vec![int64((0..input_rows).map(|row| row % distinct_keys)), int64(0..input_rows)]));
+    let output = execute_compiled_bounded_aggregate_from_frame(
+        &mut execution,
+        NodeId::from_index_for_test(1),
+        &case.aggregate,
+        &case.input_schema,
+        &case.output_schema,
+        input,
+        false,
+    )
+    .expect("partitioned aggregate");
+    let output = download(&mut execution, output);
+    assert_eq!(values(&output, "k"), (0..distinct_keys).collect::<Vec<_>>());
+    assert_eq!(fixture.partial_facts("group_key", "source_adjacent_partition_count"), ["2", "2"]);
+    assert_eq!(fixture.merge_aggregate_count(), 0);
+}
+
+/// Partial state with one row per key: total = low = high = key, and n = 1.
+fn partial_state(keys: impl IntoIterator<Item = i64>) -> RecordBatch {
+    let keys = keys.into_iter().collect::<Vec<_>>();
+    let counts = Arc::new(Int32Array::from(vec![1; keys.len()])) as ArrayRef;
+    let key = int64(keys.into_iter());
+    let columns = ["k", "total", "low", "high"].map(|name| (name, Arc::clone(&key)));
+    RecordBatch::try_from_iter(columns.into_iter().chain([("n", counts)])).expect("partial state")
+}
+
+/// States of `case` over `partition_count` partitions, driven without an accumulation.
+struct StateMerge<'a> {
+    case: Case,
+    fixture: &'a Fixture,
+    execution: BoundedExecutionAttempt<'a>,
+    states: PartitionStates,
+    /// Every slice is cut for the planned count, as on a lane that took it before the count grew.
+    planned_partition_count: usize,
+}
+
+impl<'a> StateMerge<'a> {
+    fn new(fixture: &'a Fixture, partition_count: usize) -> Self {
+        let case = Case::states();
+        let execution = fixture.attempt();
+        let store = execution.batches().expect("coordinator attempt").clone();
+        let states = PartitionStates::new(&execution, case.target(), store, partition_count);
+        Self { case, fixture, execution, states, planned_partition_count: partition_count }
+    }
+
+    fn push(&mut self, partition: usize, state: &RecordBatch) {
+        let slices = vec![PartitionRows { partition, frame: self.fixture.upload(state) }];
+        let states = PartitionSlices { partition_count: self.planned_partition_count, slices };
+        self.states.push(&mut self.execution, states).expect("state slice");
+    }
+
+    /// `(partition, sorted rows)` of every merged and finalized partition.
+    fn finish(mut self) -> Vec<(usize, Vec<Vec<Option<i64>>>)> {
+        let merged = self.states.into_merged(&mut self.execution).expect("merged states");
+        let target = self.case.target();
+        merged
+            .partitions
+            .into_iter()
+            .map(|(partition, state)| {
+                let output = finalize_merged_state(&mut self.execution, &target, state.take()).expect("output rows");
+                let batch = output.frame.frame().to_record_batch().expect("output download");
+                (partition, sorted_rows(&[batch], &["k", "total", "low", "high", "n"]))
+            })
+            .collect()
+    }
+}
+
+fn merged_row(key: i64, copies: i64) -> Vec<Option<i64>> {
+    [key, key * copies, key, key, copies].map(Some).to_vec()
+}
+
+/// A lone slice of a partition has unique keys and needs no merge aggregate. Two slices of one
+/// partition can share a key and need one.
+fn only_partitions_with_several_slices_run_a_merge_aggregate() {
+    let fixture = Fixture::new(DEVICE_BUDGET_BYTES);
+    let mut merge = StateMerge::new(&fixture, 3);
+    merge.push(0, &partial_state([1, 3]));
+    merge.push(2, &partial_state([2, 4]));
+    merge.push(2, &partial_state([4, 6]));
+    assert_eq!(
+        merge.finish(),
+        vec![
+            (0, vec![merged_row(1, 1), merged_row(3, 1)]),
+            (2, vec![merged_row(2, 1), merged_row(4, 2), merged_row(6, 1)]),
+        ]
+    );
+    assert_eq!(fixture.merge_aggregate_count(), 1);
+}
+
+/// Three overlapping 21 MB slices stay below one 128 MiB partition target and merge once, when the
+/// input ends. They pass the 16 MiB that slices may hold without a charge, so with the share taken
+/// the partition folds before the end, and its merged state is aggregated again.
+fn slices_below_one_target_fold_once_while_the_share_holds_them() {
+    let (slice_rows, half) = (600_000i64, 300_000i64);
+    for (share_taken, merge_aggregates) in [(false, 1), (true, 2)] {
+        let fixture = Fixture::new(DEVICE_BUDGET_BYTES);
+        let mut merge = StateMerge::new(&fixture, 1);
+        let mut other_holder = merge.execution.batches().expect("coordinator attempt").charge(HoldShare::RetainedState);
+        if share_taken {
+            assert!(other_holder.try_resize(other_holder.limit_bytes()));
+        }
+        for start in [0, half, 2 * half] {
+            merge.push(0, &partial_state(start..start + slice_rows));
+        }
+        let expected = (0..4 * half)
+            .map(|key| merged_row(key, if (half..3 * half).contains(&key) { 2 } else { 1 }))
+            .collect::<Vec<_>>();
+        assert!(merge.finish() == vec![(0, expected)], "share taken: {share_taken}");
+        assert_eq!(fixture.merge_aggregate_count(), merge_aggregates, "share taken: {share_taken}");
+    }
+}
+
+/// One partition was planned and the states outgrow it: after two folds its merged state passes
+/// twice the 128 MiB target. The count rises, and the slice that had not been stored yet, the
+/// merged state and the later slices are cut for the new count.
+fn a_partition_that_outgrows_its_target_is_cut_again() {
+    let fixture = Fixture::new(DEVICE_BUDGET_BYTES);
+    let target = BoundedPartitionTargetPolicy::default().aggregate_partition_target_bytes(DEVICE_BUDGET_BYTES);
+    // A partial state row has 36 bytes, so each slice alone fills the target.
+    let slice_rows = (target / 36 + 1) as i64;
+    let mut merge = StateMerge::new(&fixture, 1);
+    for slice in 0..3 {
+        merge.push(0, &partial_state(slice * slice_rows..(slice + 1) * slice_rows));
+    }
+    let partition_count = merge.states.partition_count();
+    assert!(partition_count > 1);
+    // Keys of every earlier slice come back, so states cut before and after the growth must meet.
+    merge.push(0, &partial_state((0..3 * slice_rows).step_by(1000)));
+
+    let merged = merge.finish();
+    assert!(merged.iter().all(|(partition, _)| *partition < partition_count));
+    let mut merged = merged.into_iter().flat_map(|(_, rows)| rows).collect::<Vec<_>>();
+    merged.sort_unstable();
+    let expected =
+        (0..3 * slice_rows).map(|key| merged_row(key, if key % 1000 == 0 { 2 } else { 1 })).collect::<Vec<_>>();
+    assert!(merged == expected, "{} merged groups of {}", merged.len(), expected.len());
+}
+
+/// Lanes stage several pieces before the first one is committed. The first commit fixes three
+/// partitions, and the pieces that proposed a single one are cut for them, whether they were
+/// reduced or not.
+fn pieces_staged_before_the_first_commit_are_cut_for_its_counts() {
+    let case = Case::distinct_pairs();
+    let fixture = Fixture::new(DEVICE_BUDGET_BYTES);
+    let mut execution = fixture.attempt();
+    let target = case.target();
+    let pieces = [(InputTreatment::Partition, 20), (InputTreatment::Partition, 1), (InputTreatment::Reduce, 1)].map(
+        |(treatment, whole)| {
+            let piece = InputPiece { rows: fixture.upload(&pair_frame(&case)), source: None };
+            let counts = CountSource::Open(InputShare { part: 1, whole });
+            stage_piece(&mut execution, &target, piece, treatment, counts).expect("staged piece").expect("rows")
+        },
+    );
+    let mut accumulation = AggregateAccumulation::new(&execution, &target).expect("accumulation");
+    for piece in pieces {
+        accumulation.commit_piece(&mut execution, piece).expect("committed piece");
+        assert_eq!(accumulation.counts(), Some(PartitionCounts { inputs: 3, states: 3 }));
+    }
+    let output = accumulation.finish(&mut execution, None, false).expect("aggregate");
+    assert_each_pair_once(&download(&mut execution, output));
+}
+
+/// An accumulation that is dropped before it finishes, as after a failure or a cancellation,
+/// leaves no batch and no charge in the attempt.
+fn an_abandoned_accumulation_leaves_the_store_empty() {
+    let case = Case::distinct_pairs();
+    let fixture = Fixture::new(1024 * MIB);
+    let mut execution = fixture.attempt();
+    let store = execution.batches().expect("coordinator attempt").clone();
+    let mut accumulation = AggregateAccumulation::new(&execution, &case.target()).expect("accumulation");
+    for _ in 0..10 {
+        let frame = fixture.upload(&pair_frame(&case));
+        let share = InputShare { part: 1, whole: 10 };
+        accumulation.push_frame(&mut execution, frame, share).expect("pushed frame");
+    }
+    let usage = store.usage();
+    assert!(usage.stored_bytes > 128 * MIB && usage.retained_state_bytes > 0, "{usage:?}");
+    drop(accumulation);
+    let usage = store.usage();
+    assert_eq!((usage.batches, usage.stored_bytes, usage.retained_state_bytes), (0, 0, 0));
+}
+
+#[test]
+fn accumulation_cases() {
+    run_named_cases(&[
+        (
+            "exec::bounded::aggregate::accumulation::tests::distinct_keys_are_cut_for_the_whole_input_and_aggregated_once_per_partition",
+            distinct_keys_are_cut_for_the_whole_input_and_aggregated_once_per_partition,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::waiting_slices_are_aggregated_early_when_the_share_refuses_them",
+            waiting_slices_are_aggregated_early_when_the_share_refuses_them,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::partitions_are_sized_for_the_wider_of_input_and_partial_state",
+            partitions_are_sized_for_the_wider_of_input_and_partial_state,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::pulled_frames_size_the_partitions_whatever_rows_the_producer_declares",
+            pulled_frames_size_the_partitions_whatever_rows_the_producer_declares,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::repeated_keys_are_reduced_per_frame_and_merged",
+            repeated_keys_are_reduced_per_frame_and_merged,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::grouping_sets_merge_rolled_up_groups_across_input_partitions",
+            grouping_sets_merge_rolled_up_groups_across_input_partitions,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::a_large_frame_is_aggregated_by_partition_without_a_merge",
+            a_large_frame_is_aggregated_by_partition_without_a_merge,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::only_partitions_with_several_slices_run_a_merge_aggregate",
+            only_partitions_with_several_slices_run_a_merge_aggregate,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::slices_below_one_target_fold_once_while_the_share_holds_them",
+            slices_below_one_target_fold_once_while_the_share_holds_them,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::a_partition_that_outgrows_its_target_is_cut_again",
+            a_partition_that_outgrows_its_target_is_cut_again,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::pieces_staged_before_the_first_commit_are_cut_for_its_counts",
+            pieces_staged_before_the_first_commit_are_cut_for_its_counts,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::an_abandoned_accumulation_leaves_the_store_empty",
+            an_abandoned_accumulation_leaves_the_store_empty,
+        ),
+    ]);
+}
+
+/// Pieces keep being reduced while each at least halves its rows. After samples chose
+/// partitioning, the pieces between two samples double.
+#[test]
+fn samples_of_unrepeated_keys_grow_rarer_and_reductions_speak_for_themselves() {
+    let no_slices = || PartitionSlices { partition_count: 1, slices: Vec::new() };
+    let reduced = |state_rows| StagedRows::Reduced { input_rows: 100, state_rows, states: no_slices() };
+    let partitioned = |sampled| StagedRows::Partitioned { rows: no_slices(), source: None, sampled };
+
+    let mut history = TreatmentHistory::new();
+    let mut pieces_between_samples = Vec::new();
+    for _ in 0..4 {
+        assert_eq!(history.next(), InputTreatment::Sample);
+        history.observe(&partitioned(true));
+        let mut pieces = 0;
+        while history.pieces_until_sample > 0 {
+            assert_eq!(history.next(), InputTreatment::Partition);
+            history.observe(&partitioned(false));
+            pieces += 1;
+        }
+        pieces_between_samples.push(pieces);
+    }
+    assert_eq!(pieces_between_samples, [1, 2, 4, 8]);
+
+    history.observe(&reduced(50));
+    assert_eq!(history.next(), InputTreatment::Reduce);
+    history.observe(&reduced(51));
+    assert_eq!(history.next(), InputTreatment::Sample);
+}

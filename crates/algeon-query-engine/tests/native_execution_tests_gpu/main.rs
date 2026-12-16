@@ -268,6 +268,18 @@ fn backend_context_with_memory_control_policy(policy: MemoryControlPolicy) -> Ba
     )
 }
 
+/// A context whose aggregates read row groups of similar size as one source batch each, because two
+/// of them exceed the one-byte batch target. A batch always takes one chunk.
+fn backend_context_with_single_row_group_batches() -> BackendQueryContext {
+    backend_context_with_memory_control_policy(MemoryControlPolicy {
+        device_budget_bytes: 8 * 1024 * 1024 * 1024,
+        max_source_chunk_bytes: 1,
+        max_row_groups_per_chunk: 1,
+        max_retry_attempts: 1,
+        min_retry_chunk_row_groups: 1,
+    })
+}
+
 fn backend_context_with_memory_control_policy_and_statistical_aggregate_mode(
     policy: MemoryControlPolicy,
     statistical_aggregate_execution_mode: StatisticalAggregateExecutionMode,

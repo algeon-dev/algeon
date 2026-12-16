@@ -9,7 +9,7 @@ use query_planning::{
 use super::{CompiledGpuResource, CompiledGpuTaskExecutor, CompiledPipelineState};
 use crate::exec::{
     bounded::{
-        BoundedUnaryStage, ResidentGpuFrame, SourceAggregateTopK,
+        BoundedUnaryStage, SourceAggregateTopK,
         compiled::{
             helpers::{
                 attach_task_facts, invalid, limit_node, plan_node, single_input_resource, single_output_resource,
@@ -84,19 +84,15 @@ impl CompiledGpuTaskExecutor<'_> {
                     )
                 })
             },
-            CompiledGpuResourcePayload::ResidentFrame { frame, .. } => {
-                let ResidentGpuFrame { frame: input_frame, device_bytes: input_device_bytes } = *frame;
-                execute_compiled_bounded_aggregate_from_frame(
-                    &mut self.execution,
-                    node_id,
-                    aggregate,
-                    input_schema,
-                    node.output_schema(),
-                    input_frame,
-                    input_device_bytes,
-                )
-                .map(CompiledGpuResource::new)
-            },
+            CompiledGpuResourcePayload::ResidentFrame { frame, .. } => execute_compiled_bounded_aggregate_from_frame(
+                &mut self.execution,
+                node_id,
+                aggregate,
+                input_schema,
+                node.output_schema(),
+                *frame,
+                preserve_output_stream,
+            ),
             payload => Err(self.reject_task_input(task, input, payload)?),
         }
         .map_err(|error| attach_task_facts(error, task, node_id))?;

@@ -64,8 +64,7 @@ fn bounded_native_query_executes_root_hash_join_under_aggregate_with_ordered_res
     assert!(metrics.compiled_pipeline_tasks_executed > 0);
     assert_eq!(metrics.compiled_pipeline_host_arrow_sinks, 1);
     assert_eq!(metrics.partial_aggregate_count, 1);
-    // The lone partial reaches the aligned final merge as one slice and is converted, not grouped
-    // again.
+    // The lone partial state is converted to the output. It is not grouped again.
     assert_eq!(final_merge_fact(metrics, "partitioned_merge_max_partition_fan_in"), Some("1"));
     assert_eq!(metrics.boundary.device_to_host_materializations, 1);
     let join_metrics =
@@ -714,9 +713,8 @@ fn final_merge_fact<'a>(metrics: &'a QueryMetrics, fact: &str) -> Option<&'a str
         .map(String::as_str)
 }
 
-/// A probe chunk that joins to no rows still yields a zero-row partial. It
-/// must not reach the final merge as a second partial, which would group the
-/// single partial's partition again instead of converting it.
+/// A probe chunk that joins to no rows leaves no partial state. The state of the
+/// other chunk is then the only one and is converted without a merge.
 #[test]
 fn bounded_join_aggregate_projects_a_single_partial_when_another_probe_chunk_joins_no_rows() {
     let dir = unique_temp_dir("query-engine-bounded-join-aggregate-empty-partial");
@@ -737,8 +735,8 @@ fn bounded_join_aggregate_projects_a_single_partial_when_another_probe_chunk_joi
 
     let result = execute_query_plan(&context, &plan).unwrap();
     let metrics = result.metrics();
-    assert_eq!(metrics.partial_aggregate_count, 2, "each probe batch yields a partial");
-    assert_eq!(final_merge_fact(metrics, "partitioned_merge_incremental_partials"), Some("1"));
+    assert_eq!(metrics.partial_aggregate_count, 1);
+    assert_eq!(final_merge_fact(metrics, "partitioned_merge_partials"), Some("1"));
     assert_eq!(final_merge_fact(metrics, "partitioned_merge_max_partition_fan_in"), Some("1"));
 
     let QueryOutput::HostArrow(batch) = result.output() else {
@@ -754,8 +752,7 @@ fn bounded_join_aggregate_projects_a_single_partial_when_another_probe_chunk_joi
 /// declares its 1,048,576 probe rows, but only 1,024 rows match. Scaling the
 /// first streamed frame to the declared rows, with the 2 KiB partial state of
 /// its 256 SUMs, would select 17 partitions of the 128 MiB target. The whole
-/// stream fits the aggregate's hold before any frame is staged, so its
-/// measured bytes select one.
+/// stream fits the bytes that may wait uncut, so its measured rows select one.
 #[test]
 fn bounded_join_aggregate_sizes_partitions_from_its_measured_input_not_probe_rows() {
     let dir = unique_temp_dir("query-engine-bounded-join-aggregate-selective-partition-count");

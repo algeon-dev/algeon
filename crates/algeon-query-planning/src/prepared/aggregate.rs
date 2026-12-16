@@ -9,7 +9,7 @@ pub fn aggregate_spec_has_floating_statistical_aggregate(spec: &AggregateSpec) -
     spec.aggr_exprs.iter().any(|expr| expr.function.is_floating_statistical())
 }
 
-pub fn aggregate_spec_has_median(spec: &AggregateSpec) -> bool {
+fn aggregate_spec_has_median(spec: &AggregateSpec) -> bool {
     spec.aggr_exprs.iter().any(|expr| expr.function == AggregateFunction::Median)
 }
 

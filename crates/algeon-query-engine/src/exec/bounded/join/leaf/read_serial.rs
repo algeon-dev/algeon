@@ -87,36 +87,48 @@ pub(super) fn read_join_leaf_source_batches_serial(
     )
 }
 
-/// One read of a batch: records an attempt per chunk, decodes, observes device bytes, and
-/// records the commit for all chunks of the batch at once.
+/// One read of a batch that records the commit of all its chunks once the decode succeeds.
 pub(super) fn read_join_leaf_source_batch_attempt(
     execution: &mut BoundedExecutionAttempt<'_>,
     source: &LocalParquetSource,
     batch: &SourceChunkBatch,
     reader_dynamic_filters: &[BoundedJoinLeafSourceStreamDynamicFilterStage],
 ) -> Result<(GpuDataFrame, u64)> {
+    let output = read_join_leaf_source_batch_attempt_uncommitted(
+        execution,
+        source,
+        batch,
+        reader_dynamic_filters,
+        "join_source_read",
+    )?;
+    execution.metrics().record_source_chunk_commit_count(batch.chunk_count() as u64, batch.row_group_count() as u64);
+    Ok(output)
+}
+
+/// One read of a batch that leaves the commit to the caller: records an attempt per chunk, decodes
+/// under a budget token labeled `budget_boundary`, and observes device bytes.
+pub(super) fn read_join_leaf_source_batch_attempt_uncommitted(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    source: &LocalParquetSource,
+    batch: &SourceChunkBatch,
+    reader_dynamic_filters: &[BoundedJoinLeafSourceStreamDynamicFilterStage],
+    budget_boundary: &'static str,
+) -> Result<(GpuDataFrame, u64)> {
     execution.context().check_cancellation("query_engine.exec.bounded.join_leaf_source_chunk_batch")?;
     for _chunk in &batch.chunks {
         execution.metrics().record_source_chunk_attempt();
     }
-    let source_token_budget = execution.device_budget_bytes();
-    let frame = match read_local_parquet_chunk_batch(
+    let frame = read_local_parquet_chunk_batch(
         execution.context(),
         source,
         batch,
-        source_token_budget,
-        "join_source_read",
+        execution.device_budget_bytes(),
+        budget_boundary,
         reader_dynamic_filters.len(),
         execution.metrics(),
-    ) {
-        Ok(frame) => frame,
-        Err(error) => {
-            return Err(error);
-        },
-    };
+    )?;
     let observed_bytes = observe_device_memory_bytes(&frame, execution.metrics())?;
     record_dynamic_filter_reader_predicate_batch_rows(reader_dynamic_filters, batch, &frame, execution.metrics());
-    execution.metrics().record_source_chunk_commit_count(batch.chunk_count() as u64, batch.row_group_count() as u64);
     Ok((frame, observed_bytes))
 }
 

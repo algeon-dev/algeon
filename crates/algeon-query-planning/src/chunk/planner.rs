@@ -48,92 +48,72 @@ pub fn plan_source_chunk_batches(
     chunks: &[SourceChunk],
     max_batch_source_read_bytes: Option<u64>,
 ) -> Vec<SourceChunkBatch> {
-    plan_source_chunk_batches_with_row_cap(chunks, max_batch_source_read_bytes, None)
-}
-
-/// Groups compatible adjacent chunks like [`plan_source_chunk_batches`] and
-/// additionally caps each batch's known row count.
-///
-/// A row cap lets a consumer bound the working set it observed on earlier
-/// batches, which can exceed the decoded estimate after stages run. Chunks without a
-/// known row count stay singleton batches while a row cap is in effect.
-pub fn plan_source_chunk_batches_with_row_cap(
-    chunks: &[SourceChunk],
-    max_batch_source_read_bytes: Option<u64>,
-    max_batch_rows: Option<u64>,
-) -> Vec<SourceChunkBatch> {
     let mut batches = Vec::new();
-    let mut current = Vec::new();
-    let mut current_bytes: Option<u64> = Some(0);
-    let mut current_planning_bytes: Option<u64> = Some(0);
-    let mut current_rows: Option<u64> = Some(0);
-    let mut current_column_elements: Option<u64> = Some(0);
-    let mut current_reason: Option<&'static str> = None;
-
-    for chunk in chunks {
-        let chunk_bytes = batchable_chunk_source_read_bytes(chunk);
-        let chunk_planning_bytes = chunk.planning_bytes();
-        let extension_rejection = current.last().and_then(|previous| {
-            source_chunk_batch_extension_rejection(
-                previous,
-                current_planning_bytes,
-                chunk,
-                chunk_planning_bytes,
-                max_batch_source_read_bytes,
-            )
-            .or_else(|| source_chunk_batch_row_extension_rejection(current_rows, chunk, max_batch_rows))
-            .or_else(|| source_chunk_batch_column_element_extension_rejection(current_column_elements, previous, chunk))
-        });
-        let can_extend = current.last().is_some() && extension_rejection.is_none();
-        if !current.is_empty() && !can_extend {
-            if current.len() == 1 && current_reason.is_none() {
-                current_reason = extension_rejection;
-            }
-            push_source_chunk_batch(&mut batches, &mut current, current_bytes, current_reason);
-            current_bytes = Some(0);
-            current_planning_bytes = Some(0);
-            current_rows = Some(0);
-            current_column_elements = Some(0);
-            current_reason = None;
-        }
-
-        if let Some(reason) = chunk_multi_source_batch_rejection(chunk) {
-            current_bytes = None;
-            current_planning_bytes = None;
-            current_reason.get_or_insert(reason);
-        } else {
-            current_bytes = current_bytes.and_then(|total| chunk_bytes.and_then(|bytes| total.checked_add(bytes)));
-            current_planning_bytes = current_planning_bytes
-                .and_then(|total| chunk_planning_bytes.and_then(|bytes| total.checked_add(bytes)));
-        }
-        current_rows = current_rows.and_then(|total| chunk.known_row_count.and_then(|rows| total.checked_add(rows)));
-        current_column_elements = current_column_elements
-            .and_then(|total| chunk.estimated_column_elements.and_then(|elements| total.checked_add(elements)));
-        current.push(chunk.clone());
-    }
-
-    if !current.is_empty() {
-        push_source_chunk_batch(&mut batches, &mut current, current_bytes, current_reason);
+    let mut remaining = chunks;
+    while let Some(batch) = next_source_chunk_batch(remaining, max_batch_source_read_bytes, None) {
+        remaining = &remaining[batch.chunks.len()..];
+        batches.push(SourceChunkBatch { batch_index: batches.len(), ..batch });
     }
     batches
 }
 
-fn push_source_chunk_batch(
-    batches: &mut Vec<SourceChunkBatch>,
-    current: &mut Vec<SourceChunk>,
-    estimated_source_read_bytes: Option<u64>,
-    reason: Option<&'static str>,
-) {
-    if current.is_empty() {
-        return;
+/// Takes the first batch of `chunks` under the rules of [`plan_source_chunk_batches`], with at most
+/// `max_batch_rows` known rows. `None` when `chunks` is empty.
+///
+/// A consumer that sizes each batch from what it observed on earlier ones plans one batch at a
+/// time. The row cap bounds a working set that can exceed the decoded estimate after stages run.
+/// Chunks without a known row count stay singleton batches while a row cap is in effect. The
+/// first chunk is taken even when it exceeds a cap alone. The batch has index zero.
+pub fn next_source_chunk_batch(
+    chunks: &[SourceChunk],
+    max_batch_source_read_bytes: Option<u64>,
+    max_batch_rows: Option<u64>,
+) -> Option<SourceChunkBatch> {
+    let mut batched: Vec<SourceChunk> = Vec::new();
+    let mut source_read_bytes = Some(0u64);
+    let mut planning_bytes = Some(0u64);
+    let mut rows = Some(0u64);
+    let mut column_elements = Some(0u64);
+    let mut singleton_reason = None;
+    for chunk in chunks {
+        let chunk_planning_bytes = chunk.planning_bytes();
+        if let Some(previous) = batched.last()
+            && let Some(rejection) = source_chunk_batch_extension_rejection(
+                previous,
+                planning_bytes,
+                chunk,
+                chunk_planning_bytes,
+                max_batch_source_read_bytes,
+            )
+            .or_else(|| source_chunk_batch_row_extension_rejection(rows, chunk, max_batch_rows))
+            .or_else(|| source_chunk_batch_column_element_extension_rejection(column_elements, previous, chunk))
+        {
+            singleton_reason.get_or_insert(rejection);
+            break;
+        }
+        if let Some(rejection) = chunk_multi_source_batch_rejection(chunk) {
+            source_read_bytes = None;
+            planning_bytes = None;
+            singleton_reason.get_or_insert(rejection);
+        } else {
+            let sum = |total: Option<u64>, bytes: Option<u64>| total?.checked_add(bytes?);
+            source_read_bytes = sum(source_read_bytes, batchable_chunk_source_read_bytes(chunk));
+            planning_bytes = sum(planning_bytes, chunk_planning_bytes);
+        }
+        rows = rows.and_then(|total| total.checked_add(chunk.known_row_count?));
+        column_elements = column_elements.and_then(|total| total.checked_add(chunk.estimated_column_elements?));
+        batched.push(chunk.clone());
     }
-    let source_batching_reason = if current.len() > 1 { "batched" } else { reason.unwrap_or("trailing_singleton") };
-    batches.push(SourceChunkBatch {
-        batch_index: batches.len(),
-        chunks: std::mem::take(current),
-        estimated_source_read_bytes,
-        source_batching_reason: source_batching_reason.to_string(),
-    });
+    if batched.is_empty() {
+        return None;
+    }
+    let reason = if batched.len() > 1 { "batched" } else { singleton_reason.unwrap_or("trailing_singleton") };
+    Some(SourceChunkBatch {
+        batch_index: 0,
+        chunks: batched,
+        estimated_source_read_bytes: source_read_bytes,
+        source_batching_reason: reason.to_string(),
+    })
 }
 
 fn chunk_multi_source_batch_rejection(chunk: &SourceChunk) -> Option<&'static str> {

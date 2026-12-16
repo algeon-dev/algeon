@@ -185,10 +185,10 @@ fn benchmark_report_accepted_rows_include_bounded_status_contract_rows_and_resou
                 source_chunk_known_row_count: "6001215".to_string(),
                 source_chunk_estimated_source_read_bytes: "123456".to_string(),
                 source_chunk_size_estimate_based: "false".to_string(),
-                source_adjacent_partition_strategy: "row_balanced".to_string(),
+                source_adjacent_partition_strategy: "group_key".to_string(),
                 source_adjacent_partition_count: "32".to_string(),
                 source_adjacent_non_empty_partition_count: "32".to_string(),
-                source_adjacent_partition_key_count: "0".to_string(),
+                source_adjacent_partition_key_count: "1".to_string(),
                 source_adjacent_max_partition_fan_in: "17".to_string(),
                 partitioned_merge_partition_count: "unknown".to_string(),
                 partitioned_merge_non_empty_partition_count: "unknown".to_string(),
@@ -299,7 +299,7 @@ fn benchmark_report_accepted_rows_include_bounded_status_contract_rows_and_resou
     );
     assert!(
         fields[header_index(&header_fields, "aggregate_strategy_rows")]
-            .contains("source_adjacent_partition_strategy=row_balanced")
+            .contains("source_adjacent_partition_strategy=group_key")
     );
     assert!(
         fields[header_index(&header_fields, "aggregate_strategy_rows")]

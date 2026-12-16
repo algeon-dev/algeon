@@ -160,7 +160,6 @@ query_planning::prepared::aggregate_spec_has_avg	cross-crate	query-planning prep
 query_planning::prepared::aggregate_spec_has_distinct	cross-crate	query-planning prepared	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::prepared::aggregate_spec_has_filters	cross-crate	query-planning prepared	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::prepared::aggregate_spec_has_floating_statistical_aggregate	cross-crate	query-planning prepared	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::prepared::aggregate_spec_has_median	cross-crate	query-planning prepared	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::prepared::aggregate_spec_requires_whole_input	cross-crate	query-planning prepared	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::prepared::avg::AvgStateAliases::count	cross-crate	query-planning prepared::avg	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::prepared::avg::AvgStateAliases::count_expr	cross-crate	query-planning prepared::avg	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
@@ -198,7 +197,6 @@ query_planning::util::StableFnv1a64	cross-crate	query-planning util	prod: algeon
 query_planning::util::comma_separated_usize	cross-crate	query-planning util	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::util::escape_kv_delimited	cross-crate	query-planning util	prod: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
 query_planning::util::fnv1a64	cross-crate	query-planning util	prod: algeon-datafusion, algeon-query-engine, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::util::sum_optional_u64	cross-crate	query-planning util	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::validation	cross-crate	query-planning crate root	prod: algeon-datafusion, algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::validation::AggregateArgumentUse	cross-crate	query-planning validation	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
 query_planning::validation::global_count_star_expr	cross-crate	query-planning validation	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it

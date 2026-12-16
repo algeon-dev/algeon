@@ -16,8 +16,8 @@ fn grouped_cases_policy_1_1() {
             bounded_medium_single_string_avg_uses_libcudf_groupby,
         ),
         (
-            "aggregate_execution::grouped::bounded_native_query_executes_chunked_grouped_sum_and_final_merge",
-            bounded_native_query_executes_chunked_grouped_sum_and_final_merge,
+            "aggregate_execution::grouped::bounded_native_query_aggregates_chunks_of_distinct_keys_once",
+            bounded_native_query_aggregates_chunks_of_distinct_keys_once,
         ),
         (
             "aggregate_execution::grouped::bounded_native_query_batches_source_adjacent_grouped_aggregate_files",
@@ -176,7 +176,7 @@ fn bounded_medium_single_string_avg_uses_libcudf_groupby() {
     admitted.finish();
 }
 
-fn bounded_native_query_executes_chunked_grouped_sum_and_final_merge() {
+fn bounded_native_query_aggregates_chunks_of_distinct_keys_once() {
     let dir = unique_temp_dir("query-engine-bounded-native-execution");
     let path = dir.join("input.parquet");
     let device_budget_bytes = 8 * 1024 * 1024 * 1024;
@@ -236,20 +236,20 @@ fn bounded_native_query_executes_chunked_grouped_sum_and_final_merge() {
     assert_eq!(metrics.source_read_prefetches_abandoned, 0);
     assert_eq!(metrics.row_groups_planned, 3);
     assert_eq!(metrics.row_groups_committed, 3);
-    assert_eq!(metrics.partial_aggregate_count, 3);
+    // The keys of each two-row chunk differ, so the chunks wait for one partial aggregate of the
+    // single partition.
+    assert_eq!(metrics.partial_aggregate_count, 1);
     assert_eq!(metrics.partial_aggregate_input_rows, 5);
-    assert!(metrics.partial_aggregate_rows >= 3);
+    assert_eq!(metrics.partial_aggregate_rows, 3);
     assert!(metrics.partial_aggregate_retained_bytes > 0);
     assert!(metrics.chunk_operator_time.as_nanos() > 0);
-    assert_eq!(metrics.final_merge_attempts, 1);
-    assert_eq!(metrics.final_merge_levels, 1);
-    assert!(metrics.final_merge_max_fan_in >= 1);
+    assert_eq!(metrics.final_merge_attempts, 0, "one partial state needs no merge");
     let partial_strategy_rows = metrics
         .aggregate_strategy_decisions
         .iter()
         .filter(|decision| decision.facts.get("execution_stage").map(String::as_str) == Some("partial"))
         .collect::<Vec<_>>();
-    assert_eq!(partial_strategy_rows.len(), 3);
+    assert_eq!(partial_strategy_rows.len(), 1);
     let mut diagnostic_input_rows = 0u64;
     for partial_strategy in &partial_strategy_rows {
         assert_eq!(partial_strategy.node_id, aggregate.to_string());
@@ -305,9 +305,9 @@ fn bounded_native_query_executes_chunked_grouped_sum_and_final_merge() {
         .expect("group-key source-adjacent aggregate should record final merge strategy");
     assert_eq!(final_strategy.node_id, aggregate.to_string());
     assert_eq!(final_strategy.facts.get("selected_strategy").map(String::as_str), Some("partitioned_merge"));
-    assert_eq!(final_strategy.facts.get("partial_aggregate_count").map(String::as_str), Some("3"));
+    assert_eq!(final_strategy.facts.get("partial_aggregate_count").map(String::as_str), Some("1"));
     assert_eq!(final_strategy.facts.get("partitioned_merge_contract_status").map(String::as_str), Some("available"));
-    assert_eq!(final_strategy.facts.get("partitioned_merge_rehash_skipped").map(String::as_str), Some("true"));
+    assert_eq!(final_strategy.facts.get("partitioned_merge_partition_count").map(String::as_str), Some("1"));
     assert_eq!(metrics.parquet_files, 1);
     assert_eq!(metrics.row_groups_selected, 3);
     assert_eq!(metrics.read_columns, 4);
@@ -414,7 +414,7 @@ fn bounded_native_query_batches_source_adjacent_grouped_aggregate_files() {
 }
 
 #[test]
-fn bounded_native_query_routes_many_string_morsels_away_from_source_adjacent_partitions() {
+fn bounded_native_query_aggregates_many_one_row_string_chunks() {
     let dir = unique_temp_dir("query-engine-bounded-source-adjacent-many-string-morsels");
     let path = dir.join("input.parquet");
     let context = backend_context();
@@ -472,11 +472,8 @@ fn bounded_native_query_routes_many_string_morsels_away_from_source_adjacent_par
         .filter(|decision| decision.facts.get("execution_stage").map(String::as_str) == Some("partial"))
         .collect::<Vec<_>>();
     assert!(!partial_strategy_rows.is_empty());
-    // Variable-width group keys take the group-key hash partition path even when
-    // the source chunk count exceeds 64, as with the 65 row groups written here.
-    // Admission is live-set based.
-    // Later batches may reduce locally once the first batch proved strong
-    // reduction, but none is demoted to row-balanced streaming.
+    // The 65 source chunks hold four string keys. A batch is partitioned by key or reduced whole,
+    // whatever the number of chunks.
     assert!(partial_strategy_rows.iter().all(|decision| {
         matches!(
             decision.facts.get("source_adjacent_partition_strategy").map(String::as_str),
@@ -492,7 +489,7 @@ fn bounded_native_query_routes_many_string_morsels_away_from_source_adjacent_par
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn bounded_native_query_streams_source_adjacent_grouped_chunks_when_partition_retention_exceeds_budget() {
+fn bounded_native_query_sizes_partitions_from_rows_when_declared_chunks_exceed_the_grant() {
     let dir = unique_temp_dir("query-engine-bounded-source-adjacent-retention-budget");
     let path = dir.join("input.parquet");
     let device_budget_bytes = 8 * 1024 * 1024 * 1024;
@@ -535,7 +532,9 @@ fn bounded_native_query_streams_source_adjacent_grouped_chunks_when_partition_re
     let result = execute_query_plan(&context, &plan).unwrap();
     let metrics = result.metrics();
     assert_eq!(metrics.source_chunks_planned, 3);
-    assert_eq!(metrics.partial_aggregate_count, 3);
+    // The declared 12 GiB exceed the grant. The partition count comes from the rows of the first
+    // chunk, so the six rows share one partition and one partial aggregate.
+    assert_eq!(metrics.partial_aggregate_count, 1);
 
     let QueryOutput::HostArrow(batch) = result.output() else {
         panic!("host sink should materialize one RecordBatch");
@@ -549,16 +548,16 @@ fn bounded_native_query_streams_source_adjacent_grouped_chunks_when_partition_re
 fn grouped_cases_policy_1_2() {
     run_named_cases(&[
         (
-            "aggregate_execution::grouped::bounded_native_query_streams_source_adjacent_grouped_chunks_when_partition_retention_exceeds_budget",
-            bounded_native_query_streams_source_adjacent_grouped_chunks_when_partition_retention_exceeds_budget,
+            "aggregate_execution::grouped::bounded_native_query_sizes_partitions_from_rows_when_declared_chunks_exceed_the_grant",
+            bounded_native_query_sizes_partitions_from_rows_when_declared_chunks_exceed_the_grant,
         ),
         (
-            "aggregate_execution::grouped::bounded_native_query_uses_group_key_source_adjacent_partitions_for_string_keys",
-            bounded_native_query_uses_group_key_source_adjacent_partitions_for_string_keys,
+            "aggregate_execution::grouped::bounded_native_query_reduces_repeated_nullable_string_keys_before_partitioning",
+            bounded_native_query_reduces_repeated_nullable_string_keys_before_partitioning,
         ),
         (
-            "aggregate_execution::grouped::bounded_native_query_does_not_force_group_key_partitions_from_large_source_estimates",
-            bounded_native_query_does_not_force_group_key_partitions_from_large_source_estimates,
+            "aggregate_execution::grouped::bounded_native_query_reduces_repeated_keys_whatever_the_source_estimates",
+            bounded_native_query_reduces_repeated_keys_whatever_the_source_estimates,
         ),
         (
             "aggregate_execution::grouped::bounded_native_query_prunes_partitioned_final_merge_outputs_with_topk",
@@ -569,123 +568,24 @@ fn grouped_cases_policy_1_2() {
             bounded_native_query_orders_partitioned_final_merge_by_a_computed_projection_with_topk,
         ),
         (
-            "aggregate_execution::grouped::bounded_native_query_keeps_small_nullable_string_partials_on_libcudf_before_final_merge",
-            bounded_native_query_keeps_small_nullable_string_partials_on_libcudf_before_final_merge,
+            "aggregate_execution::grouped::bounded_native_query_executes_min_max_count_across_source_chunks",
+            bounded_native_query_executes_min_max_count_across_source_chunks,
         ),
         (
-            "aggregate_execution::grouped::bounded_native_query_executes_min_max_count_and_final_merge",
-            bounded_native_query_executes_min_max_count_and_final_merge,
-        ),
-        (
-            "aggregate_execution::grouped::bounded_native_query_returns_no_groups_when_row_balanced_source_adjacent_partials_are_all_empty",
-            bounded_native_query_returns_no_groups_when_row_balanced_source_adjacent_partials_are_all_empty,
+            "aggregate_execution::grouped::bounded_native_query_returns_no_groups_when_the_filter_rejects_every_source_row",
+            bounded_native_query_returns_no_groups_when_the_filter_rejects_every_source_row,
         ),
     ]);
 }
 
-#[test]
-fn bounded_native_query_executes_source_adjacent_grouped_sum_with_empty_partitions() {
-    let dir = unique_temp_dir("query-engine-bounded-source-adjacent-empty-partitions");
-    let path = dir.join("input.parquet");
-    let context = backend_context_with_memory_and_scheduler_policy(
-        MemoryControlPolicy {
-            device_budget_bytes: 8 * 1024 * 1024 * 1024,
-            max_source_chunk_bytes: 1024 * 1024,
-            max_row_groups_per_chunk: 1,
-            max_retry_attempts: 1,
-            min_retry_chunk_row_groups: 1,
-        },
-        SourceSchedulerPolicy::new(3),
-    );
-    let input_schema = write_row_grouped_input_parquet(&path);
-
-    let projected_schema = Arc::new(Schema::new(vec![
-        Field::new("key", DataType::Int32, false),
-        Field::new("x00", DataType::Int64, false),
-    ]));
-    let aggregated_schema = Arc::new(Schema::new(vec![
-        Field::new("key", DataType::Int32, false),
-        Field::new("sum_x00", DataType::Int64, true),
-    ]));
-
-    let large_row_group_bytes = 900 * 1024 * 1024;
-    let source = LocalParquetSource::from_files(
-        vec![
-            LocalParquetFile::new(&path)
-                .with_file_size_bytes(fs::metadata(&path).unwrap().len())
-                .with_row_group_bytes(vec![large_row_group_bytes; 3])
-                .with_projected_row_group_bytes(vec![large_row_group_bytes; 3], vec![large_row_group_bytes; 3])
-                .with_row_group_rows(vec![2, 2, 2]),
-        ],
-        Arc::clone(&input_schema),
-        vec!["key".to_string(), "m00".to_string(), "m01".to_string(), "payload".to_string()],
-    );
-    let filter = Expr::binary(Expr::column("payload"), BinaryOp::GtEq, Expr::literal(LiteralValue::Int64(10)));
-    let projection =
-        vec![Expr::column("key"), Expr::binary(Expr::column("m00"), BinaryOp::Add, Expr::column("m01")).alias("x00")];
-    let aggregate = AggregateSpec::new(
-        vec![Expr::column("key")],
-        vec![AggregateExpr::new(AggregateFunction::Sum, Expr::column("x00"), "sum_x00")],
-    );
-    let sort = SortSpec::new(vec![
-        SortExpr::new(Expr::column("sum_x00"), true, false),
-        SortExpr::new(Expr::column("key"), false, false),
-    ]);
-
-    let mut builder = QueryPlanBuilder::new();
-    let source = builder.add_source(SourceNode::LocalParquet(source));
-    let filter = builder.add_filter(source, filter).unwrap();
-    let projection = builder.add_projection(filter, projection_outputs(projection, projected_schema)).unwrap();
-    let aggregate = builder.add_aggregate(projection, aggregate, Arc::clone(&aggregated_schema)).unwrap();
-    let sort = builder.add_sort(aggregate, sort).unwrap();
-    let limit = builder.add_limit(sort, LimitSpec::fetch(3)).unwrap();
-    let plan = builder.finish_with_host_sink(limit).unwrap();
-
-    let result = execute_query_plan(&context, &plan).unwrap();
-    let metrics = result.metrics();
-    assert_eq!(metrics.source_chunks_planned, 3);
-    assert_eq!(metrics.source_chunks_committed, 3);
-    assert!(
-        metrics.partial_aggregate_count <= metrics.partial_aggregate_input_rows + 1,
-        "group-key partitioning should omit empty partitions except the schema carrier"
-    );
-    assert_eq!(metrics.final_merge_attempts, 1);
-    assert!(metrics.final_merge_max_fan_in >= 1);
-
-    let partial_strategy_rows = metrics
-        .aggregate_strategy_decisions
-        .iter()
-        .filter(|decision| decision.facts.get("execution_stage").map(String::as_str) == Some("partial"))
-        .collect::<Vec<_>>();
-    assert_eq!(partial_strategy_rows.len(), metrics.partial_aggregate_count as usize);
-    let final_strategy = metrics
-        .aggregate_strategy_decisions
-        .iter()
-        .find(|decision| decision.facts.get("execution_stage").map(String::as_str) == Some("final_merge"))
-        .expect("multi-partition source-adjacent aggregate should record final merge strategy");
-    assert_eq!(final_strategy.node_id, aggregate.to_string());
-    assert_eq!(final_strategy.facts.get("selected_strategy").map(String::as_str), Some("partitioned_merge"));
-    assert_eq!(final_strategy.facts.get("partitioned_merge_contract_status").map(String::as_str), Some("available"));
-
-    let QueryOutput::HostArrow(batch) = result.output() else {
-        panic!("host sink should materialize one RecordBatch");
-    };
-    assert_eq!(batch.num_rows(), 3);
-    assert_eq!(int32_array(batch, 0).values().as_ref(), &[2, 1, 3]);
-    assert_eq!(int64_array(batch, 1).values().as_ref(), &[707, 404, 404]);
-
-    fs::remove_dir_all(dir).unwrap();
-}
-
-/// Every chunk's filter rejects all rows, so each row-balanced partition yields only a zero-row
-/// partial and the unaligned incremental merge finishes without ever seeing a row.
-fn bounded_native_query_returns_no_groups_when_row_balanced_source_adjacent_partials_are_all_empty() {
-    let dir = unique_temp_dir("query-engine-bounded-source-adjacent-row-balanced-all-empty");
+/// The filter rejects every source row, so no chunk fixes a partition count and the aggregate ends
+/// without a partial state.
+fn bounded_native_query_returns_no_groups_when_the_filter_rejects_every_source_row() {
+    let dir = unique_temp_dir("query-engine-bounded-source-adjacent-all-rows-rejected");
     let path = dir.join("input.parquet");
     let context = backend_context_with_grant(8 * 1024 * 1024 * 1024);
     let input_schema = write_row_grouped_input_parquet(&path);
 
-    // A Float64 key is outside the group-key partitioner's integer and string key contract.
     let projected_schema = Arc::new(Schema::new(vec![
         Field::new("fkey", DataType::Float64, false),
         Field::new("x00", DataType::Int64, false),
@@ -727,15 +627,6 @@ fn bounded_native_query_returns_no_groups_when_row_balanced_source_adjacent_part
     let metrics = result.metrics();
     assert_eq!(metrics.source_chunks_planned, 3);
     assert_eq!(metrics.source_chunks_committed, 3);
-    let partial_strategies = metrics
-        .aggregate_strategy_decisions
-        .iter()
-        .filter(|decision| decision.facts.get("execution_stage").map(String::as_str) == Some("partial"))
-        .filter_map(|decision| decision.facts.get("source_adjacent_partition_strategy").map(String::as_str))
-        .collect::<Vec<_>>();
-    assert!(!partial_strategies.is_empty(), "the partitioned source-adjacent path must run");
-    assert!(partial_strategies.iter().all(|strategy| *strategy == "row_balanced"), "{partial_strategies:?}");
-
     let QueryOutput::HostArrow(batch) = result.output() else {
         panic!("host sink should materialize one RecordBatch");
     };
@@ -745,8 +636,8 @@ fn bounded_native_query_returns_no_groups_when_row_balanced_source_adjacent_part
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn bounded_native_query_uses_group_key_source_adjacent_partitions_for_string_keys() {
-    let dir = unique_temp_dir("query-engine-bounded-source-adjacent-group-key-partitions");
+fn bounded_native_query_reduces_repeated_nullable_string_keys_before_partitioning() {
+    let dir = unique_temp_dir("query-engine-bounded-source-adjacent-repeated-string-keys");
     let path = dir.join("input.parquet");
     let context = backend_context();
     let input_schema = write_nullable_string_grouped_aggregate_parquet(&path);
@@ -795,40 +686,22 @@ fn bounded_native_query_uses_group_key_source_adjacent_partitions_for_string_key
     let metrics = result.metrics();
     assert_eq!(metrics.source_chunks_planned, 3);
     assert_eq!(metrics.source_chunks_committed, 3);
-    assert!(metrics.partial_aggregate_count > 0);
 
+    // The 120 rows hold three keys, so the batch is aggregated whole and only its state is
+    // partitioned.
     let partial_strategy_rows = metrics
         .aggregate_strategy_decisions
         .iter()
         .filter(|decision| decision.facts.get("execution_stage").map(String::as_str) == Some("partial"))
         .collect::<Vec<_>>();
-    assert_eq!(partial_strategy_rows.len(), metrics.partial_aggregate_count as usize);
-    let first_partial = partial_strategy_rows.first().expect("group-key partitioned partial strategy rows");
-    assert_eq!(first_partial.node_id, aggregate.to_string());
-    assert_eq!(first_partial.facts.get("source_adjacent_partition_strategy").map(String::as_str), Some("group_key"));
-    assert_eq!(first_partial.facts.get("source_adjacent_partition_key_count").map(String::as_str), Some("1"));
-    let planned_partitions = first_partial
-        .facts
-        .get("source_adjacent_partition_count")
-        .and_then(|value| value.parse::<u64>().ok())
-        .expect("partition count fact");
-    let non_empty_partitions = first_partial
-        .facts
-        .get("source_adjacent_non_empty_partition_count")
-        .and_then(|value| value.parse::<u64>().ok())
-        .expect("non-empty partition count fact");
-    assert!(planned_partitions >= metrics.partial_aggregate_count);
-    assert!(non_empty_partitions <= metrics.partial_aggregate_count);
-    assert!(partial_strategy_rows.iter().all(|decision| {
-        decision.facts.get("source_adjacent_partition_strategy").map(String::as_str) == Some("group_key")
-            && decision.facts.get("source_chunk_row_group_count").map(String::as_str) == Some("3")
-            && decision.facts.get("source_chunk_known_row_count").map(String::as_str) == Some("120")
-    }));
-    assert!(
-        partial_strategy_rows
-            .iter()
-            .all(|decision| decision.facts.get("selected_strategy").map(String::as_str) == Some("libcudf_groupby"))
-    );
+    assert_eq!(metrics.partial_aggregate_count, 1);
+    assert_eq!(partial_strategy_rows.len(), 1);
+    let partial = partial_strategy_rows[0];
+    assert_eq!(partial.node_id, aggregate.to_string());
+    assert_eq!(partial.facts.get("source_adjacent_partition_strategy").map(String::as_str), Some("local_reduction"));
+    assert_eq!(partial.facts.get("source_chunk_row_group_count").map(String::as_str), Some("3"));
+    assert_eq!(partial.facts.get("source_chunk_known_row_count").map(String::as_str), Some("120"));
+    assert_eq!(partial.facts.get("selected_strategy").map(String::as_str), Some("libcudf_groupby"));
 
     let final_strategy = metrics
         .aggregate_strategy_decisions
@@ -837,11 +710,7 @@ fn bounded_native_query_uses_group_key_source_adjacent_partitions_for_string_key
         .expect("group-key source-adjacent aggregate should record final merge strategy");
     assert_eq!(final_strategy.node_id, aggregate.to_string());
     assert_eq!(final_strategy.facts.get("selected_strategy").map(String::as_str), Some("partitioned_merge"));
-    assert_eq!(final_strategy.facts.get("partitioned_merge_rehash_skipped").map(String::as_str), Some("true"));
-    assert_eq!(
-        final_strategy.facts.get("partitioned_merge_aligned_input").map(String::as_str),
-        Some("group_key_source_adjacent")
-    );
+    assert_eq!(final_strategy.facts.get("partitioned_merge_partition_count").map(String::as_str), Some("1"));
 
     let QueryOutput::HostArrow(batch) = result.output() else {
         panic!("host sink should materialize one RecordBatch");
@@ -886,12 +755,14 @@ fn assert_bounded_native_query_combines_nullable_integer_groups_across_source_la
     let mut expected = BTreeMap::new();
     for row in 0..row_groups * rows_per_group {
         let position = row % rows_per_group;
+        // Eight consecutive row groups repeat few keys, and the next eight hold the same keys.
+        let half_row = row % (row_groups / 2 * rows_per_group);
         let key = match position {
             0..=15 => None,
             16 => Some(i64::MIN),
             17 => Some(i64::MAX),
-            18..=319 => Some(0),
-            _ => Some(position as i64 - 400),
+            18..=63 => Some(0),
+            _ => Some(half_row as i64 - 400),
         };
         let kind = (position % 5 != 0).then_some(u64::MAX - (position % 3) as u64);
         let value = (position % 7 != 0).then_some((row % 23) as i64 - 11);
@@ -993,8 +864,7 @@ fn assert_bounded_native_query_combines_nullable_integer_groups_across_source_la
     assert_eq!(metrics.source_chunks_committed, row_groups as u64);
     assert_eq!(metrics.row_groups_committed, row_groups as u64);
     assert_eq!(metrics.source_chunks_retried, 0);
-    // Repeated keys from separate batches and lanes must enter one partial
-    // group, with the aligned final merge retaining their partition identity.
+    // Rows of one key from separate batches and lanes enter one partial group.
     assert_eq!(metrics.partial_aggregate_rows, expected.len() as u64);
     assert!(metrics.aggregate_strategy_decisions.iter().any(|decision| {
         decision.facts.get("source_adjacent_partition_strategy").map(String::as_str) == Some("group_key")
@@ -1003,9 +873,6 @@ fn assert_bounded_native_query_combines_nullable_integer_groups_across_source_la
                 .get("source_adjacent_max_partition_fan_in")
                 .and_then(|value| value.parse::<usize>().ok())
                 .is_some_and(|fan_in| fan_in >= 8)
-    }));
-    assert!(metrics.aggregate_strategy_decisions.iter().any(|decision| {
-        decision.facts.get("partitioned_merge_rehash_skipped").map(String::as_str) == Some("true")
     }));
     let QueryOutput::HostArrow(batch) = result.output() else {
         panic!("host sink should materialize one RecordBatch");
@@ -1180,11 +1047,12 @@ fn bounded_native_query_keeps_unseen_low_cardinality_source_adjacent_partial_on_
         .iter()
         .filter(|decision| decision.facts.get("execution_stage").map(String::as_str) == Some("partial"))
         .collect::<Vec<_>>();
-    let partial = partials.first().expect("source-adjacent partial should record strategy facts");
     assert_eq!(metrics.source_chunks_planned, 2);
-    assert_eq!(partial.facts.get("source_adjacent_partition_strategy").map(String::as_str), Some("group_key"));
-    assert_eq!(partial.facts.get("source_chunk_row_group_count").map(String::as_str), Some("4"));
-    assert_eq!(partial.facts.get("source_chunk_known_row_count").map(String::as_str), Some("240000"));
+    assert_eq!(partials.len(), 2, "each chunk of two row groups fills one source batch");
+    let partial = partials[0];
+    assert_eq!(partial.facts.get("source_adjacent_partition_strategy").map(String::as_str), Some("local_reduction"));
+    assert_eq!(partial.facts.get("source_chunk_row_group_count").map(String::as_str), Some("2"));
+    assert_eq!(partial.facts.get("source_chunk_known_row_count").map(String::as_str), Some("120000"));
     assert_eq!(
         partial.facts.get("selected_strategy").map(String::as_str),
         Some("libcudf_groupby"),
@@ -1233,7 +1101,7 @@ fn bounded_native_query_keeps_unseen_low_cardinality_source_adjacent_partial_on_
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn bounded_native_query_does_not_force_group_key_partitions_from_large_source_estimates() {
+fn bounded_native_query_reduces_repeated_keys_whatever_the_source_estimates() {
     let dir = unique_temp_dir("query-engine-bounded-source-adjacent-large-string-group-key");
     let path = dir.join("input.parquet");
     let context = backend_context();
@@ -1284,8 +1152,17 @@ fn bounded_native_query_does_not_force_group_key_partitions_from_large_source_es
         .aggregate_strategy_decisions
         .iter()
         .find(|decision| decision.facts.get("execution_stage").map(String::as_str) == Some("partial"))
-        .expect("row-balanced partial strategy row");
-    assert_eq!(partial_strategy.facts.get("source_adjacent_partition_strategy").map(String::as_str), Some("none"));
+        .expect("partial strategy row");
+    assert_eq!(
+        partial_strategy.facts.get("source_adjacent_partition_strategy").map(String::as_str),
+        Some("local_reduction")
+    );
+    let final_strategy = metrics
+        .aggregate_strategy_decisions
+        .iter()
+        .find(|decision| decision.facts.get("execution_stage").map(String::as_str) == Some("final_merge"))
+        .expect("final merge strategy row");
+    assert_eq!(final_strategy.facts.get("partitioned_merge_partition_count").map(String::as_str), Some("1"));
 
     let QueryOutput::HostArrow(batch) = result.output() else {
         panic!("host sink should materialize one RecordBatch");
@@ -1460,10 +1337,11 @@ fn bounded_native_query_orders_partitioned_final_merge_by_a_computed_projection_
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
 fn bounded_native_query_keeps_small_nullable_string_partials_on_libcudf_before_final_merge() {
     let dir = unique_temp_dir("query-engine-bounded-nullable-string-aggregate");
     let path = dir.join("input.parquet");
-    let context = backend_context();
+    let context = backend_context_with_single_row_group_batches();
     let input_schema = write_nullable_string_grouped_aggregate_parquet(&path);
 
     let aggregated_schema = Arc::new(Schema::new(vec![
@@ -1572,8 +1450,7 @@ fn write_many_row_group_q01_like_parquet(path: &Path, row_group_count: usize) ->
     schema
 }
 
-/// Groups of [`write_low_cardinality_q01_like_parquet`]: 1,250 groups per
-/// million rows, above the source-adjacent local-reduction threshold.
+/// Groups of [`write_low_cardinality_q01_like_parquet`], 800 rows each.
 const LOW_CARDINALITY_GROUPS: usize = 300;
 const LOW_CARDINALITY_ROWS: usize = 240_000;
 
@@ -1655,7 +1532,7 @@ fn grouped_string_sum_count_min_max_rows(batch: &RecordBatch) -> Vec<GroupedStri
     rows
 }
 
-fn bounded_native_query_executes_min_max_count_and_final_merge() {
+fn bounded_native_query_executes_min_max_count_across_source_chunks() {
     let dir = unique_temp_dir("query-engine-bounded-native-aggregate-parity");
     let path = dir.join("input.parquet");
     let context = backend_context();
@@ -1703,12 +1580,11 @@ fn bounded_native_query_executes_min_max_count_and_final_merge() {
     let metrics = result.metrics();
     assert_eq!(metrics.source_chunks_planned, 3);
     assert_eq!(metrics.source_chunks_committed, 3);
-    assert_eq!(metrics.partial_aggregate_count, 3);
+    assert_eq!(metrics.partial_aggregate_count, 1);
     assert_eq!(metrics.partial_aggregate_input_rows, 5);
-    assert!(metrics.partial_aggregate_rows >= 3);
+    assert_eq!(metrics.partial_aggregate_rows, 3);
     assert!(metrics.partial_aggregate_retained_bytes > 0);
-    assert_eq!(metrics.final_merge_attempts, 1);
-    assert!(metrics.final_merge_max_fan_in >= 1);
+    assert_eq!(metrics.final_merge_attempts, 0);
     assert_eq!(metrics.boundary.host_to_device_uploads, 0);
     assert_eq!(metrics.boundary.device_to_host_materializations, 1);
 
@@ -1989,12 +1865,11 @@ fn bounded_native_query_sizes_source_adjacent_raw_batches_from_decoded_bytes_and
         .iter()
         .find(|decision| decision.facts.get("execution_stage").map(String::as_str) == Some("final_merge"))
         .expect("multi-batch grouped aggregate final merge");
-    assert_eq!(final_strategy.facts.get("partitioned_merge_incremental").map(String::as_str), Some("true"));
     let max_pending_partials = final_strategy
         .facts
-        .get("partitioned_merge_incremental_max_pending_partials")
+        .get("partitioned_merge_max_pending_partials")
         .and_then(|value| value.parse::<usize>().ok())
-        .expect("incremental merge reports retained partial bound");
+        .expect("final merge reports its waiting states");
     assert!((1..=16).contains(&max_pending_partials));
 
     // No batch precedes the first one, so its key sample decides: two keys
@@ -2015,9 +1890,9 @@ fn bounded_native_query_sizes_source_adjacent_raw_batches_from_decoded_bytes_and
         assert_eq!(sums.value(row), expected, "sum for key {}", keys.value(row));
     }
 
-    // A distinct key per row keeps the first batch on group-key partitions.
+    // A distinct key per row keeps the first of several batches on group-key partitions.
     let distinct_path = dir.join("distinct.parquet");
-    let distinct_row_groups = 8;
+    let distinct_row_groups = 32;
     let distinct_schema =
         write_cardinality_shift_string_key_parquet(&distinct_path, distinct_row_groups, rows_per_row_group, 0);
     let result = execute_query_plan(&context, &string_key_sum_plan(&distinct_path, distinct_schema)).unwrap();
@@ -2078,14 +1953,7 @@ fn assert_bounded_native_query_leaves_local_reduction_when_a_later_batch_stops_r
     let aggregate = builder.add_aggregate(projection, aggregate, aggregated_schema).unwrap();
     let plan = builder.finish_with_host_sink(aggregate).unwrap();
 
-    let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
-        device_budget_bytes: 256 * 1024 * 1024,
-        max_source_chunk_bytes: 64 * 1024 * 1024,
-        max_row_groups_per_chunk: 1,
-        max_retry_attempts: 4,
-        min_retry_chunk_row_groups: 1,
-    })
-    .with_source_work_per_attempt(source_work_per_attempt);
+    let context = backend_context_with_single_row_group_batches().with_source_work_per_attempt(source_work_per_attempt);
     let result = execute_query_plan(&context, &plan).unwrap();
     let metrics = result.metrics();
     assert_eq!(metrics.row_groups_committed, row_groups as u64);
@@ -2095,9 +1963,8 @@ fn assert_bounded_native_query_leaves_local_reduction_when_a_later_batch_stops_r
         .filter(|decision| decision.facts.get("execution_stage").map(String::as_str) == Some("partial"))
         .map(|decision| decision.facts.get("source_adjacent_partition_strategy").cloned().unwrap_or_default())
         .collect::<Vec<_>>();
-    // The two-key half proves strong reduction, the distinct-key half must
-    // stop the local reduction once a batch's partial stops shrinking, and the
-    // observation must never demote the plan to row-balanced streaming.
+    // The two-key half is reduced batch by batch. In the distinct-key half one
+    // batch's partial stops shrinking, and the batches after it are partitioned.
     assert!(partial_strategies.iter().any(|strategy| strategy == "local_reduction"), "{partial_strategies:?}");
     let last_local_reduction =
         partial_strategies.iter().rposition(|strategy| strategy == "local_reduction").expect("local reduction ran");
@@ -2132,13 +1999,12 @@ fn assert_bounded_native_query_leaves_local_reduction_when_a_later_batch_stops_r
 const DICTIONARY_LABEL_ROW_GROUPS: usize = 8;
 const DICTIONARY_LABEL_ROWS_PER_ROW_GROUP: usize = 131_072;
 const DICTIONARY_LABEL_KEY_COUNT: usize = 65_536;
-const DICTIONARY_LABEL_BYTES: usize = 200;
 
 /// Two dictionary-label files read by `key`, three `CASE WHEN label = ...`
 /// indicators and a literal, then summed per `key`. Decoding a label costs
-/// about 200 bytes per row while its footer bytes stay near zero, and the
+/// `label_bytes` per row while its footer bytes stay near zero, and the
 /// projection keeps five Int64 columns per row.
-fn dictionary_label_indicator_plan(dir: &Path, column_statistics: bool) -> QueryPlan {
+pub(crate) fn dictionary_label_indicator_plan(dir: &Path, label_bytes: usize, column_statistics: bool) -> QueryPlan {
     let paths = (0..2).map(|file| dir.join(format!("part-{file}.parquet"))).collect::<Vec<_>>();
     let mut input_schema = None;
     for path in &paths {
@@ -2147,7 +2013,7 @@ fn dictionary_label_indicator_plan(dir: &Path, column_statistics: bool) -> Query
             DICTIONARY_LABEL_ROW_GROUPS,
             DICTIONARY_LABEL_ROWS_PER_ROW_GROUP,
             DICTIONARY_LABEL_KEY_COUNT,
-            DICTIONARY_LABEL_BYTES,
+            label_bytes,
             column_statistics,
         ));
     }
@@ -2156,7 +2022,7 @@ fn dictionary_label_indicator_plan(dir: &Path, column_statistics: bool) -> Query
         input_schema.expect("two fixture files"),
         vec!["key".to_string(), "label".to_string()],
     );
-    let labels = dictionary_labels(DICTIONARY_LABEL_BYTES);
+    let labels = dictionary_labels(label_bytes);
     let indicator = |label: &str| {
         Expr::case(
             vec![CaseWhen::new(
@@ -2219,14 +2085,15 @@ fn assert_dictionary_label_indicator_sums(result: &QueryExecutionResult) {
 }
 
 #[test]
-fn bounded_native_query_splits_a_singleton_partitioned_raw_chunk_by_row_group_after_query_cap_rejection() {
+fn bounded_native_query_splits_an_underestimated_source_batch_after_query_cap_rejection() {
     let dir = unique_temp_dir("query-engine-partitioned-raw-chunk-split-retry");
-    let plan = dictionary_label_indicator_plan(&dir, false);
+    let plan = dictionary_label_indicator_plan(&dir, 800, false);
     // One chunk per file: the explicit byte target exceeds the grant, so only
-    // the row-group cap sizes chunks. A whole file decodes to about 210 MB and
-    // stages 42 MB more under this 192 MiB grant; half a file fits.
+    // the row-group cap sizes chunks. Without size statistics the footer does
+    // not show the 800-byte labels, and the first batch takes more than the two
+    // row groups, 212 MB decoded, that this 384 MiB grant could hold twice.
     let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
-        device_budget_bytes: 192 * 1024 * 1024,
+        device_budget_bytes: 384 * 1024 * 1024,
         max_source_chunk_bytes: 1 << 40,
         max_row_groups_per_chunk: DICTIONARY_LABEL_ROW_GROUPS,
         max_retry_attempts: 3,
@@ -2237,15 +2104,8 @@ fn bounded_native_query_splits_a_singleton_partitioned_raw_chunk_by_row_group_af
     assert_eq!(metrics.source_chunks_planned, 2);
     assert_eq!(metrics.source_chunks_committed, 2, "a split chunk commits once");
     assert_eq!(metrics.row_groups_committed, 2 * DICTIONARY_LABEL_ROW_GROUPS as u64);
-    assert!(metrics.source_chunks_retried >= 1, "the first whole-file read must split: {metrics:?}");
+    assert!(metrics.source_chunks_retried >= 1, "the first read must split: {metrics:?}");
     assert!(metrics.retry_resource_exhausted_count >= 1);
-    let partial_strategies = metrics
-        .aggregate_strategy_decisions
-        .iter()
-        .filter(|decision| decision.facts.get("execution_stage").map(String::as_str) == Some("partial"))
-        .filter_map(|decision| decision.facts.get("source_adjacent_partition_strategy").cloned())
-        .collect::<Vec<_>>();
-    assert!(partial_strategies.iter().any(|strategy| strategy == "group_key"), "{partial_strategies:?}");
     assert_dictionary_label_indicator_sums(&result);
 
     fs::remove_dir_all(dir).unwrap();
@@ -2254,7 +2114,7 @@ fn bounded_native_query_splits_a_singleton_partitioned_raw_chunk_by_row_group_af
 #[test]
 fn bounded_native_query_sizes_throughput_chunks_by_decoded_dictionary_strings() {
     let dir = unique_temp_dir("query-engine-throughput-decoded-chunk-target");
-    let plan = dictionary_label_indicator_plan(&dir, true);
+    let plan = dictionary_label_indicator_plan(&dir, 200, true);
     // Footer size statistics report the 200-byte labels. A row group decodes
     // to about 28 MB against a 33 MB decoded target (224 MiB over seven
     // slots), while its footer bytes would admit a whole file per chunk.

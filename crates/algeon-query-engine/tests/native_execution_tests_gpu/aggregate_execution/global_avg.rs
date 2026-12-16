@@ -5,13 +5,7 @@ use super::*;
 fn bounded_native_query_executes_global_avg_from_sum_count_state() {
     let dir = unique_temp_dir("query-engine-bounded-native-global-avg");
     let path = dir.join("input.parquet");
-    let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
-        device_budget_bytes: 8 * 1024 * 1024 * 1024,
-        max_source_chunk_bytes: 1024 * 1024,
-        max_row_groups_per_chunk: 1,
-        max_retry_attempts: 1,
-        min_retry_chunk_row_groups: 1,
-    });
+    let context = backend_context_with_single_row_group_batches();
     let input_schema = write_uneven_global_avg_input_parquet(&path);
 
     let aggregated_schema = Arc::new(Schema::new(vec![Field::new("avg_m00", DataType::Float64, true)]));
@@ -82,13 +76,7 @@ fn global_avg_cases() {
 fn bounded_native_query_executes_global_avg_with_wide_sum_state_for_narrow_integer_input() {
     let dir = unique_temp_dir("query-engine-bounded-native-global-avg-int8");
     let path = dir.join("input.parquet");
-    let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
-        device_budget_bytes: 8 * 1024 * 1024 * 1024,
-        max_source_chunk_bytes: 1024 * 1024,
-        max_row_groups_per_chunk: 1,
-        max_retry_attempts: 1,
-        min_retry_chunk_row_groups: 1,
-    });
+    let context = backend_context_with_single_row_group_batches();
     let input_schema = write_narrow_global_avg_input_parquet(&path);
 
     let aggregated_schema = Arc::new(Schema::new(vec![Field::new("avg_m00", DataType::Float64, true)]));
@@ -124,13 +112,7 @@ fn bounded_native_query_executes_global_avg_with_wide_sum_state_for_narrow_integ
 fn bounded_native_query_executes_global_null_on_empty_sum_avg_for_all_null_input() {
     let dir = unique_temp_dir("query-engine-bounded-native-global-all-null");
     let path = dir.join("input.parquet");
-    let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
-        device_budget_bytes: 8 * 1024 * 1024 * 1024,
-        max_source_chunk_bytes: 1024 * 1024,
-        max_row_groups_per_chunk: 1,
-        max_retry_attempts: 1,
-        min_retry_chunk_row_groups: 1,
-    });
+    let context = backend_context_with_single_row_group_batches();
     let input_schema = write_nullable_global_aggregate_input_parquet(&path);
 
     let plan = nullable_global_aggregate_plan(&path, Arc::clone(&input_schema), None);
@@ -164,13 +146,7 @@ fn bounded_native_query_executes_global_null_on_empty_sum_avg_for_all_null_input
 fn bounded_native_query_executes_global_null_on_empty_sum_avg_for_filtered_empty_input() {
     let dir = unique_temp_dir("query-engine-bounded-native-global-filtered-empty");
     let path = dir.join("input.parquet");
-    let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
-        device_budget_bytes: 8 * 1024 * 1024 * 1024,
-        max_source_chunk_bytes: 1024 * 1024,
-        max_row_groups_per_chunk: 1,
-        max_retry_attempts: 1,
-        min_retry_chunk_row_groups: 1,
-    });
+    let context = backend_context_with_single_row_group_batches();
     let input_schema = write_nullable_global_aggregate_input_parquet(&path);
     let filter = Expr::binary(Expr::column("payload"), BinaryOp::Gt, Expr::literal(LiteralValue::Int64(100)));
 
@@ -179,13 +155,13 @@ fn bounded_native_query_executes_global_null_on_empty_sum_avg_for_filtered_empty
     let metrics = result.metrics();
     assert_eq!(metrics.source_chunks_planned, 2);
     assert_eq!(metrics.source_chunks_committed, 2);
-    assert_eq!(metrics.partial_aggregate_count, 1);
+    assert_eq!(metrics.partial_aggregate_count, 0, "no source batch leaves a row to aggregate");
     assert_eq!(metrics.final_merge_attempts, 0);
     assert_budgeted_success_event_with_boundary(
         metrics,
         "query_engine.global_aggregate.null_output",
         1,
-        "chunk_operator",
+        "compiled_aggregate",
     );
 
     let QueryOutput::HostArrow(batch) = result.output() else {
@@ -205,13 +181,7 @@ fn bounded_native_query_executes_global_null_on_empty_sum_avg_for_filtered_empty
 fn bounded_native_query_executes_decimal_global_avg_from_sum_count_state() {
     let dir = unique_temp_dir("query-engine-bounded-native-decimal-global-avg");
     let path = dir.join("input.parquet");
-    let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
-        device_budget_bytes: 8 * 1024 * 1024 * 1024,
-        max_source_chunk_bytes: 1024 * 1024,
-        max_row_groups_per_chunk: 1,
-        max_retry_attempts: 1,
-        min_retry_chunk_row_groups: 1,
-    });
+    let context = backend_context_with_single_row_group_batches();
     let input_schema = write_decimal_avg_input_parquet(&path);
 
     let aggregated_schema = Arc::new(Schema::new(vec![Field::new("avg_amount", DataType::Decimal128(19, 6), true)]));
@@ -252,13 +222,7 @@ fn bounded_native_query_executes_decimal_global_avg_from_sum_count_state() {
 fn bounded_native_query_executes_fractional_decimal_global_avg_at_output_scale() {
     let dir = unique_temp_dir("query-engine-bounded-native-fractional-decimal-global-avg");
     let path = dir.join("input.parquet");
-    let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
-        device_budget_bytes: 8 * 1024 * 1024 * 1024,
-        max_source_chunk_bytes: 1024 * 1024,
-        max_row_groups_per_chunk: 1,
-        max_retry_attempts: 1,
-        min_retry_chunk_row_groups: 1,
-    });
+    let context = backend_context_with_single_row_group_batches();
     let input_schema = write_fractional_decimal_avg_input_parquet(&path);
 
     let aggregated_schema = Arc::new(Schema::new(vec![Field::new("avg_amount", DataType::Decimal128(19, 6), true)]));
