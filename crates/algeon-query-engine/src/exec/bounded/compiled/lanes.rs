@@ -213,8 +213,8 @@ pub fn run_resident_lane_borrow(
     } else {
         Vec::new()
     };
-    // A single lane would add a stream and a permit without any overlap, so the run executes inline instead and returns the
-    // lease to the envelope.
+    // A single lane would add a stream and a permit without any overlap, so the run executes
+    // inline instead and returns the lease to the envelope.
     if lanes.len() < 2 {
         lanes.clear();
     }

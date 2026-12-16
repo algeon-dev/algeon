@@ -1,16 +1,105 @@
 use std::sync::Arc;
 
 use query_planning::chunk::assembly::proportional_bytes;
+use query_runtime::observability::SourceReadFact;
 
-use super::{BoundedExecutionAttempt, ExecutionMetrics, QueryError, RetryFacts, SourceChunk};
-use crate::exec::retry::{is_retryable_resource_error, record_retryable_resource_error};
+use super::{BoundedExecutionAttempt, QueryError, Result, RetryFacts, SourceChunk, SourceChunkBatch};
+use crate::exec::retry::{RetryLimits, is_retryable_resource_error};
 
 pub(in crate::exec::bounded) fn is_retryable_chunk_error(error: &QueryError) -> bool {
     is_retryable_resource_error(error)
 }
 
-pub(in crate::exec) fn record_chunk_retry_error(error: &QueryError, metrics: &ExecutionMetrics) {
-    record_retryable_resource_error(error, metrics);
+/// One unit of a serial source read: a multi-chunk batch, or one chunk at its retry attempt.
+///
+/// A batch splits into smaller batches first and only a single chunk splits by row group, so a
+/// chunk starts at attempt 1 when a batch degrades to single chunks: batch splitting shrinks the
+/// read without consuming the chunk's own retry budget.
+pub(in crate::exec::bounded) enum SourceReadUnit {
+    Batch(SourceChunkBatch),
+    Chunk { chunk: Box<SourceChunk>, attempt: usize },
+}
+
+impl SourceReadUnit {
+    pub(in crate::exec::bounded) fn of(batch: SourceChunkBatch) -> Self {
+        if batch.is_singleton() {
+            let chunk = batch.chunks.into_iter().next().expect("singleton source batch has one chunk");
+            return Self::Chunk { chunk: Box::new(chunk), attempt: 1 };
+        }
+        Self::Batch(batch)
+    }
+
+    /// The units that replace this one after a query-cap rejection. A batch halves by chunk
+    /// and records `SourceReadFact::ChunkRetried`; a chunk shrinks as [`shrink_source_chunk`]
+    /// describes.
+    pub(in crate::exec::bounded) fn shrink(
+        self,
+        execution: &BoundedExecutionAttempt<'_>,
+        error: QueryError,
+        limits: RetryLimits,
+    ) -> Result<Vec<Self>> {
+        match self {
+            Self::Batch(batch) => {
+                let (left, right) = batch.split_for_retry().expect("a multi-chunk source batch splits in two");
+                execution.record_source_read(SourceReadFact::ChunkRetried);
+                Ok(vec![Self::of(left), Self::of(right)])
+            },
+            Self::Chunk { chunk, attempt } => Ok(shrink_source_chunk(execution, &chunk, attempt, error, limits)?
+                .map(|(chunk, attempt)| Self::Chunk { chunk: Box::new(chunk), attempt })
+                .into()),
+        }
+    }
+}
+
+/// The pieces that replace a source batch read in one retry scope with the operator stages
+/// after it. A multi-chunk batch halves by chunk with the attempt reset to 1, recording
+/// `SourceReadFact::ChunkRetried`; a singleton batch shrinks its chunk as
+/// [`shrink_source_chunk`] describes, each half wrapped in a one-chunk batch labeled
+/// `retry_split`.
+pub(in crate::exec::bounded) fn shrink_source_batch(
+    execution: &BoundedExecutionAttempt<'_>,
+    batch: SourceChunkBatch,
+    attempt: usize,
+    error: QueryError,
+    limits: RetryLimits,
+) -> Result<Vec<(SourceChunkBatch, usize)>> {
+    if !batch.is_singleton() {
+        let (left, right) = batch.split_for_retry().expect("a multi-chunk source batch splits in two");
+        execution.record_source_read(SourceReadFact::ChunkRetried);
+        return Ok(vec![(left, 1), (right, 1)]);
+    }
+    let halves = shrink_source_chunk(execution, &batch.chunks[0], attempt, error, limits)?;
+    Ok(halves
+        .into_iter()
+        .map(|(chunk, attempt)| {
+            let child = SourceChunkBatch {
+                batch_index: batch.batch_index,
+                chunks: vec![chunk],
+                estimated_source_read_bytes: None,
+                source_batching_reason: "retry_split".to_string(),
+            };
+            (child, attempt)
+        })
+        .collect())
+}
+
+/// The two row-group halves that replace `chunk` at `attempt + 1` after a query-cap rejection,
+/// with `SourceReadFact::ChunkRetried` recorded. A chunk at `max_attempts` or at the minimum
+/// row groups fails with `error` and `chunk_retry_facts` instead.
+pub(in crate::exec::bounded) fn shrink_source_chunk(
+    execution: &BoundedExecutionAttempt<'_>,
+    chunk: &SourceChunk,
+    attempt: usize,
+    error: QueryError,
+    limits: RetryLimits,
+) -> Result<[(SourceChunk, usize); 2]> {
+    if attempt < limits.max_attempts
+        && let Some((left, right)) = split_retryable_chunk(chunk, limits.min_split_row_groups)
+    {
+        execution.record_source_read(SourceReadFact::ChunkRetried);
+        return Ok([(left, attempt + 1), (right, attempt + 1)]);
+    }
+    Err(chunk_retry_facts(chunk, execution).attach_to_error(error))
 }
 
 /// Halves a chunk by row group for a retry after a resource failure.
@@ -187,10 +276,7 @@ fn checked_row_group_sum(values: Option<&[u64]>, row_group_indexes: &[usize]) ->
 /// Facts for a chunk that failed with a retryable error and will not be
 /// retried: either it was already at minimum size or the attempt budget ran
 /// out. The committed counts tell a reader how much of the source survived.
-pub(in crate::exec::bounded) fn chunk_retry_facts(
-    chunk: &SourceChunk,
-    execution: &BoundedExecutionAttempt<'_>,
-) -> RetryFacts {
+fn chunk_retry_facts(chunk: &SourceChunk, execution: &BoundedExecutionAttempt<'_>) -> RetryFacts {
     let retry_action = if chunk.reads_all_row_groups || chunk.row_group_indexes.len() <= 1 {
         "fail_min_chunk"
     } else {

@@ -33,6 +33,8 @@ fn query_metrics_count_retries_attempts_and_commits_separately() {
     metrics.record_source_chunk_attempt();
     metrics.record_source_chunk_commit(2);
     metrics.record_retry_resource_exhausted();
+    metrics.record_retry_resource_exhausted();
+    metrics.record_unit_shrink();
 
     assert_eq!(metrics.source_chunks_planned, 1);
     assert_eq!(metrics.row_groups_planned, 4);
@@ -41,7 +43,7 @@ fn query_metrics_count_retries_attempts_and_commits_separately() {
     assert_eq!(metrics.source_chunks_committed, 1);
     assert_eq!(metrics.row_groups_committed, 2);
     assert_eq!(metrics.retry_count, 1);
-    assert_eq!(metrics.retry_resource_exhausted_count, 1);
+    assert_eq!(metrics.retry_resource_exhausted_count, 2);
 }
 
 #[test]

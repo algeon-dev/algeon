@@ -142,9 +142,12 @@ pub struct QueryMetrics {
     pub final_merge_levels: u64,
     /// Largest fan-in observed across final-merge levels.
     pub final_merge_max_fan_in: u64,
-    /// Bounded native execution retries recorded by their owning operators.
+    /// Failed units of work that bounded operators replaced with smaller units
+    /// and retried.
     pub retry_count: u64,
-    /// Retries caused by lower-level resource exhaustion.
+    /// Query-cap rejections that reached a bounded retry boundary, whether or
+    /// not the boundary could retry. A rejection that an inner boundary could
+    /// not recover from counts again at each enclosing boundary.
     pub retry_resource_exhausted_count: u64,
     /// Number of cuDF hash-join tables built during this query: one per
     /// reusable hash join, and one per partition table a partitioned hash join

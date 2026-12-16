@@ -4,17 +4,12 @@ use super::{
     BoundedExecutionAttempt, BoundedJoinSideFrame, BoundedRootHashJoinBuildState, BoundedRootHashJoinProbeState,
     CommittedPartial, Exec, GpuDataFrame, Instant, JoinNode, JoinSide, NodeId, ResidentFrameStreamPayload,
     ResidentGpuFrame, Result, cudf_query_error, join_side_output_upper_bound_bytes, materialize_join_output_projection,
-    observe_device_memory_bytes,
-    probe::reusable_hash_join_execution_strategy,
+    observe_device_memory_bytes, probe::reusable_hash_join_execution_strategy,
     projected_output_columns_for_retained_sizing, release_bounded_root_hash_join_build_state,
-    reusable_hash_join_stream_target_output_bytes, side_metric,
-    state::validate_root_hash_join,
-    stream::{
-        RootHashJoinMaterializeStreamSource, is_retryable_join_stream_slice_error, record_join_stream_slice_retry_error,
-    },
-    sum_bounds,
+    reusable_hash_join_stream_target_output_bytes, side_metric, state::validate_root_hash_join,
+    stream::RootHashJoinMaterializeStreamSource, sum_bounds,
 };
-use crate::exec::retry::backoff_before_retry;
+use crate::exec::retry::RetryWork;
 
 /// Gathers the whole probe result into one frame and releases the build state.
 ///
@@ -206,13 +201,13 @@ pub(in crate::exec::bounded::join::hash) struct RootHashJoinStreamChunkOutput {
 /// the query cap rejects an allocation.
 ///
 /// Only `QueryMemoryLimitExceeded` shrinks the work (`resource_failure_recovery`). The slice
-/// is halved after a backoff and each half is retried recursively until a one-row slice
-/// fails. Physical device exhaustion and other errors return at once. There is no attempt
-/// limit: depth is bounded by the slice length, and the policy's `max_retry_attempts` does
-/// not apply here. A retry re-slices the borrowed gather maps, which are unchanged, and
-/// recomputes nothing upstream. When a later half fails, the frames of earlier halves are
-/// dropped and the call returns no frames. A successful call returns the halves in row
-/// order and holds more than one frame only after a split.
+/// is halved and each half is retried until a one-row slice fails. Physical device exhaustion
+/// and other errors return at once. There is no attempt limit: depth is bounded by the slice
+/// length, and the policy's `max_retry_attempts` does not apply here. A retry re-slices the
+/// borrowed gather maps, which are unchanged, and recomputes nothing upstream. When a later
+/// half fails, the frames of earlier halves are dropped and the call returns no frames. A
+/// successful call returns the halves in row order and holds more than one frame only after a
+/// split.
 #[expect(
     clippy::too_many_arguments,
     reason = "bounded execution passes operator-occurrence inputs explicitly beside the attempt state"
@@ -229,25 +224,10 @@ pub(in crate::exec::bounded::join::hash) fn materialize_bounded_root_hash_join_i
     len: usize,
     overrides: Exec<'_>,
 ) -> Result<Vec<RootHashJoinStreamChunkOutput>> {
-    match materialize_bounded_root_hash_join_index_slice_once(
+    RetryWork::new("query_engine.exec.bounded.hash_join_slice_retry", [(offset, len)]).run_to_end(
         execution,
-        node_id,
-        node,
-        left,
-        right,
-        left_indices,
-        right_indices,
-        offset,
-        len,
-        overrides,
-    ) {
-        Ok(output) => Ok(vec![output]),
-        Err(error) if len > 1 && is_retryable_join_stream_slice_error(&error) => {
-            record_join_stream_slice_retry_error(&error, execution.metrics());
-            backoff_before_retry(execution.context(), "query_engine.exec.bounded.hash_join_slice_retry")?;
-            let left_len = len / 2;
-            let right_len = len - left_len;
-            let mut outputs = materialize_bounded_root_hash_join_index_slice(
+        |execution, &(offset, len)| {
+            materialize_bounded_root_hash_join_index_slice_once(
                 execution,
                 node_id,
                 node,
@@ -256,33 +236,18 @@ pub(in crate::exec::bounded::join::hash) fn materialize_bounded_root_hash_join_i
                 left_indices,
                 right_indices,
                 offset,
-                left_len,
+                len,
                 overrides,
-            )?;
-            match materialize_bounded_root_hash_join_index_slice(
-                execution,
-                node_id,
-                node,
-                left,
-                right,
-                left_indices,
-                right_indices,
-                offset + left_len,
-                right_len,
-                overrides,
-            ) {
-                Ok(mut right_outputs) => {
-                    outputs.append(&mut right_outputs);
-                    Ok(outputs)
-                },
-                Err(error) => {
-                    release_root_hash_join_stream_outputs(outputs.into_iter().map(|output| output.frame).collect());
-                    Err(error)
-                },
-            }
+            )
         },
-        Err(error) => Err(error),
-    }
+        |_, (offset, len), error| {
+            if len <= 1 {
+                return Err(error);
+            }
+            let left_len = len / 2;
+            Ok(vec![(offset, left_len), (offset + left_len, len - left_len)])
+        },
+    )
 }
 
 /// One attempt at a slice, without retry: slices both gather maps, bounds the output for

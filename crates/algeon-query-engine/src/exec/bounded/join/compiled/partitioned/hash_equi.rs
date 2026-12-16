@@ -1018,7 +1018,10 @@ impl PartitionedHashEquiJoinProbeStreamSource {
             match pending.next_partitioned(execution, plan, &self.probe_keys) {
                 Ok(Some(output)) => output,
                 Ok(None) => unreachable!("a drained probe chunk is released after its final partitioning result"),
-                Err(error) => return Some(Err(error)),
+                Err(error) => {
+                    self.pending_probe_chunk = None;
+                    return Some(Err(error));
+                },
             };
         if pending.is_drained() {
             self.pending_probe_chunk = None;

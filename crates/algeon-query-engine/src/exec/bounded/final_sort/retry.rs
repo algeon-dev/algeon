@@ -1,15 +1,4 @@
-use super::{ExecutionMetrics, QueryError, RetryFacts};
-use crate::exec::retry::{is_retryable_resource_error, record_retryable_resource_error};
-
-/// Final sort retries share the resource-failure classification of `exec::retry`: only a
-/// query-cap rejection is retryable.
-pub(super) fn is_retryable_final_sort_error(error: &QueryError) -> bool {
-    is_retryable_resource_error(error)
-}
-
-pub(super) fn record_final_sort_retry_error(error: &QueryError, metrics: &ExecutionMetrics) {
-    record_retryable_resource_error(error, metrics);
-}
+use super::{ExecutionMetrics, RetryFacts};
 
 /// Retry facts for the final sort stage: the action taken and the chunks and partials
 /// committed before the failure.

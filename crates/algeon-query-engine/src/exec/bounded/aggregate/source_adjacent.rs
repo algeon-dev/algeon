@@ -82,11 +82,11 @@ use super::{
     execute_incremental_source_adjacent_final_aggregate_merge, execute_partial_aggregate_with_budget,
     execution_budget_token_for_boundary,
     final_merge::{first_batch_estimated_total_bytes, partition_final_merge_partial},
-    is_retryable_chunk_error, is_source_adjacent_grouped_aggregate, lower_aggregate_spec_keys,
-    lower_final_aggregate_spec, observe_device_memory_bytes, partial_aggregate_source_chunk_fingerprint,
+    is_source_adjacent_grouped_aggregate, lower_aggregate_spec_keys, lower_final_aggregate_spec,
+    observe_device_memory_bytes, partial_aggregate_source_chunk_fingerprint,
     partial_aggregate_work_reservation_upper_bound_bytes,
     partitioned::partitioned_aggregate_partition_count,
-    partitioned_accumulation_accepts, plan_source_chunk_batches_with_row_cap, record_chunk_retry_error,
+    partitioned_accumulation_accepts, plan_source_chunk_batches_with_row_cap,
     should_execute_incremental_partitioned_final_aggregate_merge,
     sizing::aggregate_input_upper_bound_bytes,
 };
@@ -96,14 +96,14 @@ use crate::{
             RetentionCharge,
             chunks::{
                 bounded_source_adjacent_chunk_batches_for_work_width, bounded_source_adjacent_chunk_batching_enabled,
-                chunk_retry_facts, execute_source_adjacent_batch_uncommitted, split_retryable_chunk,
+                execute_source_adjacent_batch_uncommitted, shrink_source_batch, split_retryable_chunk,
             },
             compiled::{
                 CompiledGpuResource, ResidentFrameStreamPayload,
                 lanes::{AggregateLaneDispatch, LaneHandoff, LaneOutput},
             },
         },
-        retry::{RetryLimits, backoff_before_retry},
+        retry::{RetryLimits, RetryWork},
     },
     rapids_backend::rapids_analysis_context,
 };
@@ -1157,7 +1157,7 @@ fn process_partitioned_source_adjacent_batch(
         },
         partitioner,
     };
-    let pieces = execute_source_adjacent_raw_source_batch(execution, bounded, batch, 1, &mut staging)?;
+    let pieces = execute_source_adjacent_raw_source_batch(execution, bounded, batch, &mut staging)?;
     let AccumulationPartitionCount::Fixed(current_partition_count) = staging.partition_count else {
         return Err(bounded_invariant_violation(
             "a staged raw batch left the accumulation's partition count unset",
@@ -1561,72 +1561,39 @@ enum SourceAdjacentRawStaged {
 /// locally reduces the result, all in one retry scope.
 ///
 /// A retryable resource failure anywhere in that scope drops the scope's
-/// frames and splits the input: a multi-chunk batch by chunk, with `attempt`
-/// reset to 1, and a singleton batch by row group while `attempt` is below
-/// `max_retry_attempts` and the chunk holds more than
-/// `min_retry_chunk_row_groups` row groups. Pieces return in file order and
-/// stay private to the caller, which commits the planned batch once. Partial
-/// aggregate metrics count executed work, so a local reduction that ran in a
-/// failed attempt stays counted next to its retried pieces.
+/// frames and splits the input as `shrink_source_batch` describes. Pieces
+/// return in file order and stay private to the caller, which commits the
+/// planned batch once. Partial aggregate metrics count executed work, so a
+/// local reduction that ran in a failed attempt stays counted next to its
+/// retried pieces.
 fn execute_source_adjacent_raw_source_batch(
     execution: &mut BoundedExecutionAttempt<'_>,
     bounded: &BoundedPlan<'_>,
     batch: SourceChunkBatch,
-    attempt: usize,
     staging: &mut SourceAdjacentRawStaging<'_>,
 ) -> Result<Vec<SourceAdjacentRawPiece>> {
-    execution.context().check_cancellation("query_engine.exec.bounded.source_adjacent_raw_source_batch_retry")?;
-    let RetryLimits { max_attempts, min_split_row_groups } = RetryLimits::of(execution.context());
-    let raw = if batch.is_singleton() {
-        execute_bounded_raw_source_chunk(execution, bounded, &batch.chunks[0], attempt, max_attempts)
-    } else {
-        execute_bounded_raw_source_chunk_batch(execution, bounded, &batch)
-    };
-    let error = match raw.and_then(|raw| {
-        let raw = PartitionedRawInput {
-            origin: PartitionedInputOrigin::Source {
-                chunks: batch.chunks.clone().into(),
-                row_group_count: raw.source_row_group_count,
-            },
-            rows: raw.source_rows,
-            decoded_bytes: raw.source_bytes,
-            frame: raw.partial,
-        };
-        stage_source_adjacent_raw_input(execution, PartitionedAggregate::of_plan(bounded), raw, staging)
-    }) {
-        Ok(piece) => return Ok(vec![piece]),
-        Err(error) if is_retryable_chunk_error(&error) => error,
-        Err(error) => return Err(error),
-    };
-    record_chunk_retry_error(&error, execution.metrics());
-    let children = if batch.is_singleton() {
-        let chunk = &batch.chunks[0];
-        let split = (attempt < max_attempts).then(|| split_retryable_chunk(chunk, min_split_row_groups)).flatten();
-        let Some((left, right)) = split else {
-            return Err(chunk_retry_facts(chunk, execution).attach_to_error(error));
-        };
-        let child = |chunk| SourceChunkBatch {
-            batch_index: batch.batch_index,
-            chunks: vec![chunk],
-            estimated_source_read_bytes: None,
-            source_batching_reason: "retry_split".to_string(),
-        };
-        (child(left), child(right), attempt + 1)
-    } else {
-        let Some((left, right)) = batch.split_for_retry() else {
-            return Err(error);
-        };
-        (left, right, 1)
-    };
-    let (left, right, next_attempt) = children;
-    execution.metrics().record_source_chunk_retry();
-    backoff_before_retry(
-        execution.context(),
-        "query_engine.exec.bounded.source_adjacent_raw_source_batch_split_retry",
-    )?;
-    let mut pieces = execute_source_adjacent_raw_source_batch(execution, bounded, left, next_attempt, staging)?;
-    pieces.append(&mut execute_source_adjacent_raw_source_batch(execution, bounded, right, next_attempt, staging)?);
-    Ok(pieces)
+    let limits = RetryLimits::of(execution.context());
+    RetryWork::new("query_engine.exec.bounded.source_adjacent_raw_source_batch_retry", [(batch, 1)]).run_to_end(
+        execution,
+        |execution, (batch, attempt)| {
+            let raw = if batch.is_singleton() {
+                execute_bounded_raw_source_chunk(execution, bounded, &batch.chunks[0], *attempt, limits.max_attempts)
+            } else {
+                execute_bounded_raw_source_chunk_batch(execution, bounded, batch)
+            }?;
+            let raw = PartitionedRawInput {
+                origin: PartitionedInputOrigin::Source {
+                    chunks: batch.chunks.clone().into(),
+                    row_group_count: raw.source_row_group_count,
+                },
+                rows: raw.source_rows,
+                decoded_bytes: raw.source_bytes,
+                frame: raw.partial,
+            };
+            stage_source_adjacent_raw_input(execution, PartitionedAggregate::of_plan(bounded), raw, staging)
+        },
+        |execution, (batch, attempt), error| shrink_source_batch(execution, batch, attempt, error, limits),
+    )
 }
 
 /// Partitions or locally reduces one raw input, a staged source batch or a resident frame. A
@@ -2392,7 +2359,7 @@ fn execute_source_adjacent_partition_aggregate_with_retry(
         execution.device_budget_bytes(),
     ) {
         // A proactive split has no allocation failure behind it: no retry
-        // counter, no backoff, only the cancellation boundary.
+        // counter, no wait for other jobs, only the cancellation boundary.
         if let Err(error) = execution
             .context()
             .check_cancellation("query_engine.exec.bounded.source_adjacent_partition_aggregate_split")

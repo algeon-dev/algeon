@@ -142,7 +142,11 @@ binary(/_cpu$/)
     | runtime::tests::gpu_inventory_fake_drives_pool_size_and_budget_math_without_gpu
     | runtime::tests::default_lakehouse_cache_fill_budget_is_capped
     | runtime::tests::cache_fill_byte_budget_tracks_acquire_grow_and_release
-    | runtime::tests::execution_cancellation_sleep_ends_at_cancellation_or_deadline
+    | runtime::context::job_activity::tests::a_waiter_without_running_peers_returns_at_once
+    | runtime::context::job_activity::tests::the_end_of_a_running_peer_wakes_the_waiter
+    | runtime::context::job_activity::tests::jobs_failing_together_do_not_wait_for_each_other
+    | runtime::context::job_activity::tests::cancellation_and_the_deadline_end_the_wait
+    | runtime::context::job_activity::tests::a_panicking_job_releases_its_count_and_wakes_the_waiter
     | runtime::tests::cache_fill_byte_budget_grow_reports_saturation_without_waiting
     | runtime::tests::cache_fill_byte_budget_two_holders_growing_past_the_remainder_never_deadlock
     | runtime::tests::cache_fill_byte_budget_rejects_oversized_fetches

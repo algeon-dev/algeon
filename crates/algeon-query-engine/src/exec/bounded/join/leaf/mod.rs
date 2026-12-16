@@ -35,11 +35,11 @@ use query_runtime::metrics::DynamicFilterSourceSnapshot;
 use super::{
     BoundedExecutionAttempt, BoundedSourceBatchingPolicy, ExecutionContext, ExecutionMetrics, FilterNode, GpuDataFrame,
     Instant, LocalParquetSource, MemoryControlPolicy, NodeId, ProjectionNode, QueryError, ResidentGpuFrame, Result,
-    SourceChunk, SourceChunkBatch, SourceChunkPlanningPolicy, SourceTaskMemoryModel,
-    annotate_source_chunk_batching_reasons, apply_source_adjacent_aggregate_chunk_caps, chunk_retry_facts,
-    cudf_query_error, execute_projection_with_budget, is_retryable_chunk_error, join_leaf_prefetch_admitted,
-    observe_device_memory_bytes, plan_source_chunk_batches, record_bounded_parquet_source_metrics,
-    record_chunk_retry_error, split_retryable_chunk, validate_local_parquet_source,
+    SourceChunk, SourceChunkBatch, SourceChunkPlanningPolicy, SourceReadUnit, SourceTaskMemoryModel,
+    annotate_source_chunk_batching_reasons, apply_source_adjacent_aggregate_chunk_caps, cudf_query_error,
+    execute_projection_with_budget, is_retryable_chunk_error, join_leaf_prefetch_admitted, observe_device_memory_bytes,
+    plan_source_chunk_batches, record_bounded_parquet_source_metrics, shrink_source_chunk,
+    validate_local_parquet_source,
 };
 use crate::{
     chunk::{plan_local_parquet_source_chunks_with_metadata_cache_and_context, source_footer_metadata},

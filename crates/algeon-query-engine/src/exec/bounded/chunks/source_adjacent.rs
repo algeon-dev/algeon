@@ -1,7 +1,6 @@
 use std::time::Instant;
 
 use query_planning::util::sum_optional_u64;
-use query_runtime::observability::SourceReadFact;
 
 use super::{
     BoundedExecutionAttempt, BoundedPlan, BoundedSourceBatchingPolicy, CommittedPartial, ExecutionBudgetToken,
@@ -9,14 +8,14 @@ use super::{
     ScheduledLocalParquetReadOutput, SourceChunk, SourceChunkBatch, attach_chunk_resource_facts,
     execute_filter_with_budget, execute_partial_aggregate_with_budget, execute_projection_with_budget,
     execute_projection_with_budget_and_prepared, execution::read_bounded_chunk_source,
-    execution_budget_token_for_boundary, is_retryable_chunk_error, is_source_adjacent_grouped_aggregate,
-    observe_device_memory_bytes, plan_source_chunk_batches, projection_regexp_replace_prepare,
-    read_local_parquet_chunk_batch_required_only_no_commit, record_chunk_retry_error,
+    execution_budget_token_for_boundary, is_source_adjacent_grouped_aggregate, observe_device_memory_bytes,
+    plan_source_chunk_batches, projection_regexp_replace_prepare,
+    read_local_parquet_chunk_batch_required_only_no_commit, shrink_source_batch,
 };
 use crate::{
     exec::{
         bounded::compiled::lanes::{LaneHandoff, LaneOutput},
-        retry::{RetryLimits, backoff_before_retry},
+        retry::{RetryLimits, RetryWork},
     },
     rapids_backend::rapids_analysis_context,
 };
@@ -91,32 +90,42 @@ impl LaneOutput for SourceAdjacentBatchOutput {
     }
 }
 
-/// Keeps all retry outputs private until the coordinator commits the batch.
+/// Reads, filters and partially aggregates one batch, keeping every retry output private until
+/// the coordinator commits the batch.
+///
+/// The read and the operator share one retry scope, so a resource failure in the partial
+/// aggregate also shrinks the input and the batch is retried at the smaller size. A multi-chunk
+/// batch splits into batches with the attempt reset to 1; a singleton splits its chunk by row
+/// group while its attempt is below the limit. Partials of the pieces are concatenated in file
+/// order, and the planned `chunk_count` is kept so the caller commits the batch once.
 pub(in crate::exec::bounded) fn execute_source_adjacent_batch_uncommitted(
     execution: &mut BoundedExecutionAttempt<'_>,
     bounded: &BoundedPlan<'_>,
     batch: SourceChunkBatch,
 ) -> Result<SourceAdjacentBatchOutput> {
-    execute_source_adjacent_batch_retry(execution, bounded, batch, 1)
+    let limits = RetryLimits::of(execution.context());
+    let chunk_count = batch.chunk_count() as u64;
+    let pieces = RetryWork::new("query_engine.exec.bounded.source_adjacent_chunk_batch_split_retry", [(batch, 1)])
+        .run_to_end(
+            execution,
+            |execution, (batch, attempt)| execute_source_adjacent_batch_once(execution, bounded, batch, *attempt),
+            |execution, (batch, attempt), error| shrink_source_batch(execution, batch, attempt, error, limits),
+        )?;
+    let mut output = SourceAdjacentBatchOutput { partials: Vec::new(), chunk_count, row_groups: 0 };
+    for piece in pieces {
+        output.partials.extend(piece.partials);
+        output.row_groups = output.row_groups.saturating_add(piece.row_groups);
+    }
+    Ok(output)
 }
 
-/// Reads, filters and partially aggregates one batch, splitting on a
-/// retryable failure.
-///
-/// The read and the operator share one retry scope, so a resource failure in
-/// the partial aggregate also shrinks the input and the batch is retried at
-/// the smaller size. A multi-chunk batch splits into batches with `attempt` reset to 1;
-/// a singleton splits its chunk by row group while `attempt` is below the
-/// limit. Partials from the halves are concatenated in file order, and the
-/// planned `chunk_count` is restored so the caller commits the batch once.
-fn execute_source_adjacent_batch_retry(
+fn execute_source_adjacent_batch_once(
     execution: &mut BoundedExecutionAttempt<'_>,
     bounded: &BoundedPlan<'_>,
-    batch: SourceChunkBatch,
+    batch: &SourceChunkBatch,
     attempt: usize,
 ) -> Result<SourceAdjacentBatchOutput> {
-    execution.context().check_cancellation("query_engine.exec.bounded.source_adjacent_chunk_batch_retry")?;
-    let RetryLimits { max_attempts, min_split_row_groups } = RetryLimits::of(execution.context());
+    let RetryLimits { max_attempts, .. } = RetryLimits::of(execution.context());
     let source = if batch.is_singleton() {
         read_bounded_chunk_source(execution, bounded.source, &batch.chunks[0]).map_err(|error| {
             attach_chunk_resource_facts(
@@ -129,60 +138,11 @@ fn execute_source_adjacent_batch_retry(
             )
         })
     } else {
-        read_local_parquet_chunk_batch_required_only_no_commit(execution, bounded.source, &batch, "source_chunk_read")
+        read_local_parquet_chunk_batch_required_only_no_commit(execution, bounded.source, batch, "source_chunk_read")
     };
-    let result = source.and_then(|source| {
-        execute_source_adjacent_batch_operator_uncommitted(execution, bounded, &batch, source, attempt, max_attempts)
-    });
-    match result {
-        Ok(output) => Ok(output),
-        Err(error) if is_retryable_chunk_error(&error) => {
-            record_chunk_retry_error(&error, execution.metrics());
-            let chunk_count = batch.chunk_count() as u64;
-            let error = if batch.is_singleton() {
-                super::chunk_retry_facts(&batch.chunks[0], execution).attach_to_error(error)
-            } else {
-                error
-            };
-            let children = if batch.is_singleton() {
-                if attempt < max_attempts {
-                    super::split_retryable_chunk(&batch.chunks[0], min_split_row_groups).map(|(left, right)| {
-                        let child = |chunk| SourceChunkBatch {
-                            batch_index: batch.batch_index,
-                            chunks: vec![chunk],
-                            estimated_source_read_bytes: None,
-                            source_batching_reason: "retry_split".to_string(),
-                        };
-                        (child(left), child(right), attempt + 1)
-                    })
-                } else {
-                    None
-                }
-            } else {
-                batch.split_for_retry().map(|(left, right)| (left, right, 1))
-            };
-            let Some((left, right, next_attempt)) = children else {
-                return Err(error);
-            };
-            execution.record_source_read(SourceReadFact::ChunkRetried);
-            backoff_before_retry(
-                execution.context(),
-                "query_engine.exec.bounded.source_adjacent_chunk_batch_split_retry",
-            )?;
-            let mut output = execute_source_adjacent_batch_retry(execution, bounded, left, next_attempt)?;
-            let right = match execute_source_adjacent_batch_retry(execution, bounded, right, next_attempt) {
-                Ok(right) => right,
-                Err(error) => {
-                    return Err(error);
-                },
-            };
-            output.partials.extend(right.partials);
-            output.chunk_count = chunk_count;
-            output.row_groups = output.row_groups.saturating_add(right.row_groups);
-            Ok(output)
-        },
-        Err(error) => Err(error),
-    }
+    source.and_then(|source| {
+        execute_source_adjacent_batch_operator_uncommitted(execution, bounded, batch, source, attempt, max_attempts)
+    })
 }
 
 fn execute_source_adjacent_batch_operator_uncommitted(

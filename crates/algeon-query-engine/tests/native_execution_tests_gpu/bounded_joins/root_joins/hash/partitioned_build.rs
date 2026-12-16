@@ -547,7 +547,7 @@ fn bounded_native_query_reports_typed_failure_when_a_skewed_build_partition_cann
 }
 
 #[test]
-fn bounded_native_query_releases_build_partitions_when_cancelled_during_build_recovery() {
+fn bounded_native_query_releases_attempt_memory_when_cancelled_during_build_recovery() {
     let row_groups = 32;
     let row_groups_per_chunk = 8;
     let (policy, _) =
@@ -593,12 +593,13 @@ fn bounded_native_query_releases_build_partitions_when_cancelled_during_build_re
     };
     assert_eq!(batch.num_rows(), 2 * 8 * rows_per_row_group);
 
-    // Every 8-row-group chunk is 4 MiB decoded. The first chunk, its
-    // partitioned copy, and its slices fit; each later chunk must halve at
-    // least once beside the accumulated partitions, with a backoff between
-    // halvings, so the deadline elapses inside the recovery tree while build
-    // partitions are resident.
-    let cancellation = ExecutionCancellation::with_deadline(Some(Instant::now() + Duration::from_millis(150)));
+    // Every 8-row-group chunk is 4 MiB decoded, so under a 14 MiB cap a build
+    // chunk halves beside the scheduled reads. The job held below is a running
+    // peer of the attempt that never ends, so the first retry after a halving
+    // waits until the deadline. Release of committed build partitions on a
+    // failed build is covered by
+    // `bounded_native_query_reports_typed_failure_when_a_skewed_build_partition_cannot_shrink`.
+    let cancellation = ExecutionCancellation::with_deadline(Some(Instant::now() + Duration::from_secs(2)));
     let context =
         backend_context_with_memory_control_policy(build_recovery_policy(14 * 1024 * 1024, row_groups_per_chunk));
     let evidence = capability_evidence_for_fixture_plan(&plan).unwrap();
@@ -611,6 +612,7 @@ fn bounded_native_query_releases_build_partitions_when_cancelled_during_build_re
         )
         .unwrap();
     let admitted = handle.acquire_context_with_cancellation(cancellation).unwrap();
+    let peer_job = admitted.context().begin_attempt_job();
     let admitted_plan = admit_query_plan(
         &plan,
         admitted.context().statistical_aggregate_execution_mode(),
@@ -630,19 +632,15 @@ fn bounded_native_query_releases_build_partitions_when_cancelled_during_build_re
         metrics.source_chunks_retried >= 1,
         "cancellation must land inside the build recovery tree: {error:?} {metrics:#?}"
     );
-    assert!(
-        metrics.source_chunks_committed >= 1,
-        "at least one build chunk must be partitioned before cancellation: {metrics:#?}"
-    );
-    assert!(partitioned_build_decision(&metrics, "n2").facts.contains_key("partition_count"));
     let usage = admitted
         .context()
         .attempt_allocation_domain_usage()
         .expect("allocation-domain usage samples")
         .expect("admitted context owns one allocation domain");
-    assert_eq!(usage.current_bytes, 0, "cancelled build partitions must be released: {usage:?}");
-    assert_eq!(usage.current_allocations, 0, "no build partition may outlive the cancelled build: {usage:?}");
+    assert_eq!(usage.current_bytes, 0, "the cancelled build must release its device memory: {usage:?}");
+    assert_eq!(usage.current_allocations, 0, "no build allocation may outlive the cancelled build: {usage:?}");
 
+    drop(peer_job);
     drop(admitted);
     handle.end_test_attempt();
     drop(handle);

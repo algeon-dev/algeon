@@ -27,7 +27,7 @@ use super::{
         object_store::{SourceObjectStoreRegistry, default_object_store_control_runtime},
         service_stream::{default_service_stream_pool_size_for_device, validate_service_stream_pool_size},
     },
-    DeviceRuntime, ExecutionCancellation, ExecutionContext, PlanScope, QueryScope, StreamBinding,
+    AttemptJobActivity, DeviceRuntime, ExecutionCancellation, ExecutionContext, PlanScope, QueryScope, StreamBinding,
     scope::StandaloneQuery,
     validate_service_stream_pool_device,
 };
@@ -354,6 +354,7 @@ impl StandaloneScopes {
             next_member_id: AtomicU64::new(1),
             memory_control_policy,
             cancellation,
+            job_activity: AttemptJobActivity::new(),
             parquet_footers: ParquetFooterCache::new(),
             observation_owner: None,
         };

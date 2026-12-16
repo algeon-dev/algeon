@@ -58,7 +58,7 @@ use crate::exec::{
         BoundedPartitionTargetPolicy, ResidentGpuFrame, RetentionCharge,
         compiled::{ResidentFrameStreamPayload, ResidentFrameStreamSource},
     },
-    retry::{RetryLimits, backoff_before_retry, is_retryable_resource_error, record_retryable_resource_error},
+    retry::{RetryLimits, RetryWork},
 };
 
 /// Whether a compiled aggregate over a partial stream should merge its partials
@@ -641,29 +641,17 @@ impl<'a> CompiledIncrementalPartitionedMerge<'a> {
             MergeInputs::PendingSlices => self.pending[partition_index].len(),
             MergeInputs::MergedStates => self.merged[partition_index].len(),
         };
-        let mut fan_in = available;
-        let mut attempt = 1;
-        loop {
-            match self.merge_prefix(execution, partition_index, inputs, fan_in.min(available)) {
-                Ok(()) => return Ok(()),
-                Err(error) if is_retryable_resource_error(&error) => {
-                    record_retryable_resource_error(&error, execution.metrics());
-                    if attempt < self.max_attempts
-                        && let Some(reduced) = reduce_merge_fan_in(fan_in)
-                    {
-                        fan_in = reduced;
-                        attempt += 1;
-                        backoff_before_retry(
-                            execution.context(),
-                            "query_engine.exec.bounded.compiled_incremental_merge_fan_in_retry",
-                        )?;
-                        continue;
-                    }
-                    return Err(attach_incremental_merge_facts(error, partition_index, fan_in, attempt));
+        let max_attempts = self.max_attempts;
+        RetryWork::new("query_engine.exec.bounded.compiled_incremental_merge_fan_in_retry", [(available, 1)])
+            .next(
+                execution,
+                |execution, &(fan_in, _)| self.merge_prefix(execution, partition_index, inputs, fan_in.min(available)),
+                |_, (fan_in, attempt), error| match reduce_merge_fan_in(fan_in) {
+                    Some(reduced) if attempt < max_attempts => Ok(vec![(reduced, attempt + 1)]),
+                    _ => Err(attach_incremental_merge_facts(error, partition_index, fan_in, attempt)),
                 },
-                Err(error) => return Err(error),
-            }
-        }
+            )
+            .expect("an incremental merge holds a unit")
     }
 
     /// Merges the first `take` inputs of one kind into a new merged state; the

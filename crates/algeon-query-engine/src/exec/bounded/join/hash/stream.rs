@@ -4,14 +4,13 @@ use query_runtime::metrics::{JoinOperatorMetrics, OperatorMetrics};
 
 use super::{
     BoundedExecutionAttempt, BoundedJoinSideFrame, BoundedPartitionTargetPolicy, BoundedRootHashJoinBuildState,
-    BoundedRootHashJoinProbeState, ExecutionContext, ExecutionMetrics, Instant, JoinNode, JoinSide, NodeId, QueryError,
-    ResidentFrameStreamSource, ResidentGpuFrame, Result, join_side_output_upper_bound_bytes,
+    BoundedRootHashJoinProbeState, ExecutionContext, Instant, JoinNode, JoinSide, NodeId, ResidentFrameStreamSource,
+    ResidentGpuFrame, Result, join_side_output_upper_bound_bytes,
     materialize::{materialize_bounded_root_hash_join_index_slice, release_root_hash_join_stream_outputs},
     probe::reusable_hash_join_execution_strategy,
     projected_output_columns_for_retained_sizing, release_bounded_join_side_frame,
     release_bounded_root_hash_join_build_state, side_metric, sum_bounds,
 };
-use crate::exec::retry::{is_retryable_resource_error, record_retryable_resource_error};
 
 /// Gathers one probe chunk's output as a list of slice frames and records the join
 /// operator metrics once for the chunk.
@@ -398,19 +397,6 @@ impl ResidentFrameStreamSource for RootHashJoinMaterializeStreamSource {
     fn release(&mut self, _execution: &mut BoundedExecutionAttempt<'_>) {
         self.release_owned();
     }
-}
-
-/// Slice retry uses the shared resource-failure classification: only a query-cap rejection
-/// shrinks the slice.
-pub(in crate::exec::bounded::join::hash) fn is_retryable_join_stream_slice_error(error: &QueryError) -> bool {
-    is_retryable_resource_error(error)
-}
-
-pub(in crate::exec::bounded::join::hash) fn record_join_stream_slice_retry_error(
-    error: &QueryError,
-    metrics: &ExecutionMetrics,
-) {
-    record_retryable_resource_error(error, metrics);
 }
 
 /// Output rows per slice. A join whose output has no byte bound, or fits the

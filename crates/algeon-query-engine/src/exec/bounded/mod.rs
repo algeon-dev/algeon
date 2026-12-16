@@ -72,9 +72,9 @@ use aggregate::{
 pub(in crate::exec) use attempt::BoundedExecutionAttempt;
 pub(in crate::exec::bounded) use attempt::{RetainedJoinTableCharge, RetentionCharge};
 use chunks::{
-    chunk_retry_facts, concatenate_source_read_outputs, execute_bounded_raw_source_chunk,
+    SourceReadUnit, concatenate_source_read_outputs, execute_bounded_raw_source_chunk,
     execute_bounded_raw_source_chunk_batch, is_retryable_chunk_error, join_leaf_prefetch_admitted,
-    read_local_parquet_chunks_required_only, record_chunk_retry_error, split_retryable_chunk,
+    read_local_parquet_chunks_required_only, shrink_source_chunk,
 };
 pub(in crate::exec) use facts::RuntimeResourceFacts;
 use facts::{attach_chunk_resource_facts, attach_source_batch_resource_facts};

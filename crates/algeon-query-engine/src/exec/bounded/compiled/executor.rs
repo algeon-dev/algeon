@@ -24,11 +24,13 @@ use query_planning::{
     policy::PlanningPolicy,
     source::SourceNode,
 };
+#[cfg(any(feature = "cuvs", feature = "cuml"))]
+use query_runtime::runtime::resident::GpuDataFrame;
 use query_runtime::{
     native_error::cudf_query_error,
     runtime::{
         ExecutionContext,
-        resident::{GpuDataFrame, GpuResidentInputMap, GpuResultHandle},
+        resident::{GpuResidentInputMap, GpuResultHandle},
     },
 };
 

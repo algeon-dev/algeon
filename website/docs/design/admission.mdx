@@ -128,8 +128,13 @@ other lanes' frees have not run on the device yet, waits for the device and
 retries once after the pool releases its unused memory. Chunking can reduce live intermediates. When the cap rejects an
 allocation while a source chunk is read, staged through the filters and
 projections that run on it, or partitioned for an aggregate, the chunk splits
-in half by row group and runs again, up to the configured retry attempts. An
-input, hash table or result that cannot fit can still fail. A projection of a
+in half by row group and runs again, up to the configured retry attempts.
+Join output slices, top-k merges and final merges shrink the same way. Before
+the smaller unit runs, the operator waits until another lane or scheduled
+source read of the same attempt finishes, when one is running, because within
+one attempt only finished work returns memory to the grant. With none running,
+it retries at once. An input, hash table or result that cannot fit can still
+fail. A projection of a
 source larger than the cap fails at the last chunk read, because the device
 result is complete before egress copies it to the client. Native execution
 does not provide general disk spilling.

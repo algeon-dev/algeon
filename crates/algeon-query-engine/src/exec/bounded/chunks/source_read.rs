@@ -5,15 +5,14 @@ use query_runtime::observability::SourceReadFact;
 
 use super::{
     BoundedExecutionAttempt, BoundedSourceBatchingPolicy, ExecutionContext, GpuDataFrame, LocalParquetSource, NodeId,
-    QueryError, ResidentGpuFrame, Result, ScheduledLocalParquetReadOutput, SourceChunk, chunk_retry_facts,
+    QueryError, ResidentGpuFrame, Result, ScheduledLocalParquetReadOutput, SourceChunk, SourceReadUnit,
     cudf_query_error,
     execution::{reported_source_chunk_read_row_groups, source_chunk_batch_static_read_row_groups},
-    is_retryable_chunk_error, observe_device_memory_bytes, plan_source_chunk_batches, read_local_parquet_chunk,
-    read_local_parquet_chunk_batch, record_chunk_retry_error, split_retryable_chunk,
+    observe_device_memory_bytes, plan_source_chunk_batches, read_local_parquet_chunk, read_local_parquet_chunk_batch,
 };
 use crate::{
     chunk::SourceChunkBatch,
-    exec::retry::{RetryLimits, backoff_before_retry},
+    exec::retry::{RetryLimits, RetryWork},
     rapids_backend::rapids_analysis_context,
 };
 
@@ -80,124 +79,30 @@ fn read_local_parquet_chunks_serial(
     memory_boundary: &'static str,
 ) -> Result<Vec<ScheduledLocalParquetReadOutput>> {
     let batches = generic_source_chunk_batches(execution.context(), source, chunks);
-    let mut outputs = Vec::with_capacity(batches.len());
-    for batch in batches {
-        execution.context().check_cancellation("query_engine.exec.bounded.serial_source_chunk")?;
-        match read_local_parquet_source_batch_or_split(execution, source, batch, memory_boundary) {
-            Ok(mut batch_outputs) => outputs.append(&mut batch_outputs),
-            Err(error) => {
-                return Err(error);
-            },
-        }
-    }
-    Ok(outputs)
-}
-
-/// Reads one batch, or on a retryable failure splits it and reads the halves.
-///
-/// A batch splits into smaller batches first and only a singleton batch
-/// splits its chunk by row group. The chunk attempt counter therefore starts
-/// at 1 when a batch degrades to single chunks; batch splitting shrinks the
-/// read without consuming the chunk's own retry budget. A batch that cannot
-/// split returns the original error.
-fn read_local_parquet_source_batch_or_split(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    source: &LocalParquetSource,
-    batch: SourceChunkBatch,
-    memory_boundary: &'static str,
-) -> Result<Vec<ScheduledLocalParquetReadOutput>> {
-    execution.context().check_cancellation("query_engine.exec.bounded.serial_source_chunk_batch_retry")?;
-    let RetryLimits { max_attempts, min_split_row_groups: min_retry_chunk_row_groups } =
-        RetryLimits::of(execution.context());
-    if batch.is_singleton() {
-        let chunk = batch.chunks.first().expect("singleton source batch has one chunk").clone();
-        return read_local_parquet_chunk_required_only_or_split(
+    let limits = RetryLimits::of(execution.context());
+    RetryWork::new("query_engine.exec.bounded.serial_source_chunk_retry", batches.into_iter().map(SourceReadUnit::of))
+        .run_to_end(
             execution,
-            source,
-            chunk,
-            memory_boundary,
-            1,
-            max_attempts,
-            min_retry_chunk_row_groups,
-        );
-    }
-    match read_local_parquet_chunk_batch_required_only_no_commit(execution, source, &batch, memory_boundary) {
-        Ok(output) => {
-            execution.record_source_read(SourceReadFact::ChunkCommitted {
-                chunk_count: batch.chunk_count() as u64,
-                row_groups: batch.row_group_count() as u64,
-            });
-            Ok(vec![output])
-        },
-        Err(error) if is_retryable_chunk_error(&error) => {
-            record_chunk_retry_error(&error, execution.metrics());
-            execution.record_source_read(SourceReadFact::ChunkRetried);
-            let Some((left, right)) = batch.split_for_retry() else {
-                return Err(error);
-            };
-            backoff_before_retry(execution.context(), "query_engine.exec.bounded.source_read_batch_split_retry")?;
-            let mut outputs = read_local_parquet_source_batch_or_split(execution, source, left, memory_boundary)?;
-            match read_local_parquet_source_batch_or_split(execution, source, right, memory_boundary) {
-                Ok(mut right_outputs) => {
-                    outputs.append(&mut right_outputs);
-                    Ok(outputs)
+            |execution, unit| match unit {
+                SourceReadUnit::Batch(batch) => {
+                    let output = read_local_parquet_chunk_batch_required_only_no_commit(
+                        execution,
+                        source,
+                        batch,
+                        memory_boundary,
+                    )?;
+                    execution.record_source_read(SourceReadFact::ChunkCommitted {
+                        chunk_count: batch.chunk_count() as u64,
+                        row_groups: batch.row_group_count() as u64,
+                    });
+                    Ok(output)
                 },
-                Err(error) => Err(error),
-            }
-        },
-        Err(error) => Err(error),
-    }
-}
-
-fn read_local_parquet_chunk_required_only_or_split(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    source: &LocalParquetSource,
-    chunk: SourceChunk,
-    memory_boundary: &'static str,
-    attempt: usize,
-    max_attempts: usize,
-    min_retry_chunk_row_groups: usize,
-) -> Result<Vec<ScheduledLocalParquetReadOutput>> {
-    execution.context().check_cancellation("query_engine.exec.bounded.serial_source_chunk_retry")?;
-    match read_local_parquet_chunk_required_only(execution, source, &chunk, memory_boundary) {
-        Ok(output) => Ok(vec![output]),
-        Err(error) if is_retryable_chunk_error(&error) => {
-            record_chunk_retry_error(&error, execution.metrics());
-            if attempt < max_attempts
-                && let Some((left, right)) = split_retryable_chunk(&chunk, min_retry_chunk_row_groups)
-            {
-                execution.record_source_read(SourceReadFact::ChunkRetried);
-                backoff_before_retry(execution.context(), "query_engine.exec.bounded.serial_source_chunk_split_retry")?;
-                let mut outputs = read_local_parquet_chunk_required_only_or_split(
-                    execution,
-                    source,
-                    left,
-                    memory_boundary,
-                    attempt + 1,
-                    max_attempts,
-                    min_retry_chunk_row_groups,
-                )?;
-                match read_local_parquet_chunk_required_only_or_split(
-                    execution,
-                    source,
-                    right,
-                    memory_boundary,
-                    attempt + 1,
-                    max_attempts,
-                    min_retry_chunk_row_groups,
-                ) {
-                    Ok(mut right_outputs) => {
-                        outputs.append(&mut right_outputs);
-                        Ok(outputs)
-                    },
-                    Err(error) => Err(error),
-                }
-            } else {
-                Err(chunk_retry_facts(&chunk, execution).attach_to_error(error))
-            }
-        },
-        Err(error) => Err(error),
-    }
+                SourceReadUnit::Chunk { chunk, .. } => {
+                    read_local_parquet_chunk_required_only(execution, source, chunk, memory_boundary)
+                },
+            },
+            |execution, unit, error| unit.shrink(execution, error, limits),
+        )
 }
 
 fn read_local_parquet_chunk_required_only(

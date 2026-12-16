@@ -36,9 +36,7 @@ use super::{
     record_default_grouped_aggregate_strategy_decision, record_grouped_aggregate_strategy_decision,
     reduce_merge_fan_in, validate_aggregate_output_names,
 };
-use crate::exec::retry::{
-    RetryLimits, backoff_before_retry, is_retryable_resource_error, record_retryable_resource_error,
-};
+use crate::exec::retry::{RetryLimits, RetryWork};
 
 /// Merges all partials of one aggregate into its final output frame.
 ///
@@ -117,45 +115,30 @@ pub(in crate::exec::bounded) fn execute_compiled_bounded_final_aggregate_merge(
     }
 
     while partials.len() > 1 {
-        let mut merge_fan_in = initial_compiled_final_merge_fan_in(execution.context(), &partials);
-        let mut attempt = 1;
-
-        loop {
-            match execute_compiled_final_merge_level_attempt(
-                execution,
-                node_id,
-                aggregate,
-                input_schema,
-                output_schema,
-                &partials,
-                merge_fan_in,
-            ) {
-                Ok(level_output) => {
-                    execution.metrics().record_final_merge_level();
-                    partials = commit_compiled_final_merge_level(partials, level_output);
-                    break;
-                },
-                Err(error) if is_retryable_compiled_final_merge_error(&error) => {
-                    record_compiled_final_merge_retry_error(&error, execution.metrics());
-                    if attempt < max_attempts
-                        && let Some(reduced_fan_in) = reduce_merge_fan_in(merge_fan_in)
-                    {
-                        merge_fan_in = reduced_fan_in;
-                        attempt += 1;
-                        backoff_before_retry(
-                            execution.context(),
-                            "query_engine.exec.bounded.compiled_final_merge_fan_in_retry",
-                        )?;
-                        continue;
-                    }
-
-                    return Err(error);
-                },
-                Err(error) => {
-                    return Err(error);
-                },
-            }
-        }
+        let merge_fan_in = initial_compiled_final_merge_fan_in(execution.context(), &partials);
+        let level_output =
+            RetryWork::new("query_engine.exec.bounded.compiled_final_merge_fan_in_retry", [(merge_fan_in, 1)])
+                .next(
+                    execution,
+                    |execution, &(merge_fan_in, _)| {
+                        execute_compiled_final_merge_level_attempt(
+                            execution,
+                            node_id,
+                            aggregate,
+                            input_schema,
+                            output_schema,
+                            &partials,
+                            merge_fan_in,
+                        )
+                    },
+                    |_, (merge_fan_in, attempt), error| match reduce_merge_fan_in(merge_fan_in) {
+                        Some(reduced_fan_in) if attempt < max_attempts => Ok(vec![(reduced_fan_in, attempt + 1)]),
+                        _ => Err(error),
+                    },
+                )
+                .expect("a final merge level holds a unit")?;
+        execution.metrics().record_final_merge_level();
+        partials = commit_compiled_final_merge_level(partials, level_output);
     }
 
     // The last level had at least two inputs, so its single output is a merged state.
@@ -689,14 +672,6 @@ fn commit_compiled_final_merge_level(
     }
 
     next_partials
-}
-
-fn is_retryable_compiled_final_merge_error(error: &QueryError) -> bool {
-    is_retryable_resource_error(error)
-}
-
-fn record_compiled_final_merge_retry_error(error: &QueryError, metrics: &ExecutionMetrics) {
-    record_retryable_resource_error(error, metrics);
 }
 
 /// Normalizes a raw partial into merge state without finalizing AVG. Raw

@@ -1,20 +1,18 @@
-//! Classification of resource failures and shared limits for the bounded retry boundaries.
+//! Classification of resource failures and the retry loop of the bounded operators.
 //!
 //! Chunk reads, join output slices, top-k merges and final merges each shrink their own
 //! working set when they see a retryable failure. This module owns what counts as retryable
-//! and how long a boundary waits, and every boundary uses these definitions. The class comes
-//! from the error code alone: only `QueryMemoryLimitExceeded`, raised when the query-domain
-//! allocator rejects an allocation against the attempt's cap, permits a smaller retry under
-//! the same grant. Physical device exhaustion is terminal for the working set and is left to
-//! the caller's whole-attempt retry.
+//! and runs every boundary's units through [`RetryWork`]; a boundary supplies only how a unit
+//! runs and how a failed unit shrinks. The class comes from the error code alone: only
+//! `QueryMemoryLimitExceeded`, raised when the query-domain allocator rejects an allocation
+//! against the attempt's cap, permits a smaller retry under the same grant. Physical device
+//! exhaustion is terminal for the working set and is left to the caller's whole-attempt retry.
 
-use std::time::Duration;
+use std::collections::VecDeque;
 
 use query_planning::execution_contracts::MemoryControlPolicy;
 
-use super::{ExecutionContext, ExecutionMetrics, QueryError, QueryErrorCode, Result};
-
-const BOUNDED_RETRY_BACKOFF: Duration = Duration::from_millis(50);
+use super::{ExecutionContext, ExecutionMetrics, QueryError, QueryErrorCode, Result, bounded::BoundedExecutionAttempt};
 
 /// What a bounded retry boundary may do after one typed resource failure.
 ///
@@ -52,23 +50,106 @@ pub(in crate::exec) fn is_retryable_resource_error(error: &QueryError) -> bool {
     resource_failure_recovery(error) == ResourceFailureRecovery::ShrinkWorkingSet
 }
 
-/// Counts one retry-eligible failure. Boundaries call it when they see the failure, before
-/// checking their attempt limits; the counter counts failures eligible to shrink the working
-/// set, whether or not a retry followed. Other error classes are not counted.
+/// Counts one query-cap rejection at a boundary that recovers without running a unit again,
+/// such as a partitioned join that stops keeping hash tables. [`RetryWork`] counts the
+/// rejections of the units it runs. Other error classes are not counted.
 pub(in crate::exec) fn record_retryable_resource_error(error: &QueryError, metrics: &ExecutionMetrics) {
     if is_retryable_resource_error(error) {
         metrics.record_retry_resource_exhausted();
     }
 }
 
-/// Waits before a retry. Cancellation or the deadline ends the wait at once.
+/// The pending units of one bounded retry boundary, in output order.
 ///
-/// Blocks the calling thread for a fixed 50 ms between two cancellation checks. Returns the
-/// cancellation or deadline error with `stage` as its operation.
-pub(in crate::exec) fn backoff_before_retry(context: &ExecutionContext, stage: &'static str) -> Result<()> {
-    context.check_cancellation(stage)?;
-    context.cancellation().sleep(BOUNDED_RETRY_BACKOFF, stage)?;
-    context.check_cancellation(stage)
+/// A unit that fails with a query-cap rejection goes to the boundary's `shrink`, which returns
+/// the smaller units that replace it, in order, or the terminal error with its retry facts. The
+/// replacements run before the units queued behind the failed one. Any other error, a terminal
+/// shrink and a cancellation end the work: the pending units drop and later pulls return
+/// `None`. Attempt counts and minimum sizes live in the units, because each boundary bounds its
+/// retries differently.
+///
+/// Before a replacement runs, the boundary waits for another lane or source-read job of the
+/// attempt to end, when one is running, because only work of the same attempt returns memory to
+/// its cap. Each query-cap rejection counts in `retry_resource_exhausted_count`, and each unit that
+/// `shrink` replaced counts in `retry_count`.
+pub(in crate::exec) struct RetryWork<U> {
+    /// Operation named by a cancellation error from this boundary.
+    stage: &'static str,
+    pending: VecDeque<U>,
+}
+
+impl<U> RetryWork<U> {
+    pub(in crate::exec) fn new(stage: &'static str, units: impl IntoIterator<Item = U>) -> Self {
+        Self { stage, pending: units.into_iter().collect() }
+    }
+
+    pub(in crate::exec) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Drops every pending unit.
+    pub(in crate::exec) fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Queues `units`, in order, before the pending ones, for a unit whose output is further
+    /// work rather than a result. This is not a shrink: nothing is counted and nothing waits.
+    pub(in crate::exec) fn push_front(&mut self, units: impl IntoIterator<Item = U, IntoIter: DoubleEndedIterator>) {
+        for unit in units.into_iter().rev() {
+            self.pending.push_front(unit);
+        }
+    }
+
+    /// Runs pending units until one produces an output, and returns it. A replacement stays
+    /// pending, not yet run, until a later call asks for it. `None` means no unit is pending.
+    pub(in crate::exec) fn next<T>(
+        &mut self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+        mut run: impl FnMut(&mut BoundedExecutionAttempt<'_>, &U) -> Result<T>,
+        mut shrink: impl FnMut(&mut BoundedExecutionAttempt<'_>, U, QueryError) -> Result<Vec<U>>,
+    ) -> Option<Result<T>> {
+        let result = loop {
+            let unit = self.pending.pop_front()?;
+            if let Err(error) = execution.context().check_cancellation(self.stage) {
+                break Err(error);
+            }
+            let error = match run(execution, &unit) {
+                Ok(output) => return Some(Ok(output)),
+                Err(error) => error,
+            };
+            if !is_retryable_resource_error(&error) {
+                break Err(error);
+            }
+            execution.metrics().record_retry_resource_exhausted();
+            let replacements = match shrink(execution, unit, error) {
+                Ok(replacements) => replacements,
+                Err(error) => break Err(error),
+            };
+            debug_assert!(!replacements.is_empty(), "a shrunk unit is replaced by at least one unit");
+            execution.metrics().record_unit_shrink();
+            self.push_front(replacements);
+            if let Err(error) = execution.wait_for_attempt_job_end(self.stage) {
+                break Err(error);
+            }
+        };
+        self.pending.clear();
+        Some(result)
+    }
+
+    /// Runs every pending unit and returns the outputs in order. The first error that ends the
+    /// work drops the outputs produced so far.
+    pub(in crate::exec) fn run_to_end<T>(
+        mut self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+        mut run: impl FnMut(&mut BoundedExecutionAttempt<'_>, &U) -> Result<T>,
+        mut shrink: impl FnMut(&mut BoundedExecutionAttempt<'_>, U, QueryError) -> Result<Vec<U>>,
+    ) -> Result<Vec<T>> {
+        let mut outputs = Vec::with_capacity(self.pending.len());
+        while let Some(output) = self.next(execution, &mut run, &mut shrink) {
+            outputs.push(output?);
+        }
+        Ok(outputs)
+    }
 }
 
 /// How far a bounded retry boundary may go: at most `max_attempts` tries of
@@ -125,5 +206,188 @@ mod tests {
         record_retryable_resource_error(&error(QueryErrorCode::DeviceOutOfMemory), &metrics);
         record_retryable_resource_error(&error(QueryErrorCode::DeviceAllocationFailed), &metrics);
         assert_eq!(metrics.snapshot().retry_resource_exhausted_count, 1);
+    }
+}
+
+#[cfg(test)]
+mod work_tests {
+    use cudf::testing::run_named_cases;
+    use query_runtime::runtime::StandaloneConfig;
+
+    use super::*;
+
+    const STAGE: &str = "query_engine.retry.work_test";
+
+    fn cap_rejection(size: u32) -> QueryError {
+        QueryError::new(QueryErrorCode::QueryMemoryLimitExceeded, STAGE, "query cap rejected the unit")
+            .with_fact("size", size)
+    }
+
+    /// Runs `units` where a unit larger than 1 is rejected at the query cap and shrinks by halving,
+    /// an odd unit first losing one, and records every run in order.
+    struct Halving {
+        runs: Vec<u32>,
+    }
+
+    impl Halving {
+        fn run(&mut self, size: u32) -> Result<u32> {
+            self.runs.push(size);
+            if size > 1 { Err(cap_rejection(size)) } else { Ok(size) }
+        }
+
+        fn shrink(size: u32) -> Vec<u32> {
+            if size % 2 == 1 { vec![size - 1] } else { vec![size / 2, size / 2] }
+        }
+    }
+
+    fn context() -> ExecutionContext {
+        ExecutionContext::standalone(StandaloneConfig::default()).expect("standalone execution context")
+    }
+
+    fn replacements_run_in_order_before_the_units_behind_them() {
+        let context = context();
+        let metrics = ExecutionMetrics::detached("retry-work-order");
+        let mut execution = BoundedExecutionAttempt::new(&context, context.device_budget_bytes(), &metrics);
+        let mut halving = Halving { runs: Vec::new() };
+        let mut next_label = 0;
+        let outputs = RetryWork::new(STAGE, [3, 1])
+            .run_to_end(
+                &mut execution,
+                |_, &size| {
+                    halving.run(size).map(|size| {
+                        next_label += 1;
+                        (next_label, size)
+                    })
+                },
+                |_, size, _| Ok(Halving::shrink(size)),
+            )
+            .expect("every unit shrinks to a size that runs");
+
+        assert_eq!(halving.runs, [3, 2, 1, 1, 1], "a one-unit and a two-unit shrink run before the queued unit");
+        assert_eq!(outputs, [(1, 1), (2, 1), (3, 1)]);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.retry_resource_exhausted_count, 2);
+        assert_eq!(snapshot.retry_count, 2);
+    }
+
+    fn a_pull_runs_no_replacement_before_the_previous_output_is_taken() {
+        let context = context();
+        let metrics = ExecutionMetrics::detached("retry-work-pull");
+        let mut execution = BoundedExecutionAttempt::new(&context, context.device_budget_bytes(), &metrics);
+        let mut work = RetryWork::new(STAGE, [2]);
+        let mut runs = Vec::new();
+        let mut pull = |work: &mut RetryWork<u32>, execution: &mut BoundedExecutionAttempt<'_>| {
+            work.next(
+                execution,
+                |_, &size| {
+                    runs.push(size);
+                    if size > 1 { Err(cap_rejection(size)) } else { Ok(runs.len()) }
+                },
+                |_, size, _| Ok(Halving::shrink(size)),
+            )
+        };
+
+        assert_eq!(pull(&mut work, &mut execution).expect("a unit is pending").expect("the first half runs"), 2);
+        assert!(!work.is_empty(), "the second half stays pending");
+        assert_eq!(pull(&mut work, &mut execution).expect("a unit is pending").expect("the second half runs"), 3);
+        assert!(pull(&mut work, &mut execution).is_none());
+        assert_eq!(runs, [2, 1, 1]);
+    }
+
+    fn a_terminal_shrink_drops_the_pending_units() {
+        let context = context();
+        let metrics = ExecutionMetrics::detached("retry-work-terminal");
+        let mut execution = BoundedExecutionAttempt::new(&context, context.device_budget_bytes(), &metrics);
+        let mut work = RetryWork::new(STAGE, [2, 1]);
+        let mut runs = Vec::new();
+        let error = work
+            .next(
+                &mut execution,
+                |_, &size| {
+                    runs.push(size);
+                    if size > 1 { Err(cap_rejection(size)) } else { Ok(size) }
+                },
+                |_, _, error| Err(error.with_fact("retry_action", "test_floor")),
+            )
+            .expect("a unit is pending")
+            .expect_err("the shrink ends the work");
+
+        assert_eq!(error.code(), QueryErrorCode::QueryMemoryLimitExceeded);
+        assert_eq!(error.fact_value("retry_action"), Some("test_floor"));
+        assert!(work.is_empty(), "the unit queued behind the failure is dropped");
+        assert_eq!(runs, [2]);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.retry_resource_exhausted_count, 1);
+        assert_eq!(snapshot.retry_count, 0);
+    }
+
+    fn other_errors_and_device_exhaustion_end_the_work_without_a_shrink() {
+        for code in
+            [QueryErrorCode::DeviceOutOfMemory, QueryErrorCode::DeviceAllocationFailed, QueryErrorCode::InvalidPlan]
+        {
+            let context = context();
+            let metrics = ExecutionMetrics::detached("retry-work-terminal-class");
+            let mut execution = BoundedExecutionAttempt::new(&context, context.device_budget_bytes(), &metrics);
+            let mut work = RetryWork::new(STAGE, [2, 1]);
+            let error = work
+                .next(
+                    &mut execution,
+                    |_, _| -> Result<u32> { Err(QueryError::new(code, STAGE, "not a query-cap rejection")) },
+                    |_, _, _| panic!("{code:?} must not shrink the unit"),
+                )
+                .expect("a unit is pending")
+                .expect_err("the error ends the work");
+
+            assert_eq!(error.code(), code);
+            assert!(work.is_empty(), "{code:?} drops the pending units");
+            assert_eq!(metrics.snapshot().retry_resource_exhausted_count, 0, "{code:?} is no retry evidence");
+        }
+    }
+
+    fn cancellation_ends_the_work_before_the_next_unit() {
+        let context = context();
+        let metrics = ExecutionMetrics::detached("retry-work-cancel");
+        let mut execution = BoundedExecutionAttempt::new(&context, context.device_budget_bytes(), &metrics);
+        let mut runs = Vec::new();
+        let error = RetryWork::new(STAGE, [1, 1])
+            .run_to_end(
+                &mut execution,
+                |execution, &size| {
+                    runs.push(size);
+                    execution.context().cancellation().cancel();
+                    Ok(size)
+                },
+                |_, _, _| panic!("no unit fails"),
+            )
+            .expect_err("the cancellation ends the work");
+
+        assert_eq!(error.code(), QueryErrorCode::Cancelled);
+        assert_eq!(runs, [1], "the unit after the cancellation does not run");
+    }
+
+    #[test]
+    fn retry_work_cases() {
+        run_named_cases(&[
+            (
+                "exec::retry::work_tests::replacements_run_in_order_before_the_units_behind_them",
+                replacements_run_in_order_before_the_units_behind_them,
+            ),
+            (
+                "exec::retry::work_tests::a_pull_runs_no_replacement_before_the_previous_output_is_taken",
+                a_pull_runs_no_replacement_before_the_previous_output_is_taken,
+            ),
+            (
+                "exec::retry::work_tests::a_terminal_shrink_drops_the_pending_units",
+                a_terminal_shrink_drops_the_pending_units,
+            ),
+            (
+                "exec::retry::work_tests::other_errors_and_device_exhaustion_end_the_work_without_a_shrink",
+                other_errors_and_device_exhaustion_end_the_work_without_a_shrink,
+            ),
+            (
+                "exec::retry::work_tests::cancellation_ends_the_work_before_the_next_unit",
+                cancellation_ends_the_work_before_the_next_unit,
+            ),
+        ]);
     }
 }

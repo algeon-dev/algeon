@@ -590,19 +590,26 @@ impl ScheduledLocalParquetRead {
         let thread_context = source_read_lease.context().clone();
         let worker_cancellation = thread_context.cancellation().clone();
         let worker_executor = thread_context.gpu_executor()?;
+        let job_context = thread_context.clone();
+        let read = read_local_parquet_chunk_worker(
+            thread_context,
+            source,
+            chunk.clone(),
+            budget_bytes,
+            budget_boundary,
+            metrics,
+        );
         let worker = spawn_registered_source_read_worker(
             queue_start,
             observation.clone(),
             worker_cancellation,
             &worker_executor,
-            read_local_parquet_chunk_worker(
-                thread_context,
-                source,
-                chunk.clone(),
-                budget_bytes,
-                budget_boundary,
-                metrics,
-            ),
+            move |queue_wait, observation| {
+                // Counted from the start of the read, not from submission: a queued read may
+                // wait for a pool slot that a retry waiter holds.
+                let _job = job_context.begin_attempt_job();
+                read(queue_wait, observation)
+            },
         )?;
         Ok(Self {
             chunk,

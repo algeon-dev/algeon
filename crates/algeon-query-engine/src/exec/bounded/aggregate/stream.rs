@@ -874,8 +874,8 @@ fn execute_compiled_bounded_partial_aggregate_from_frame_with_retry(
 /// Splits `input` in halves while its partial-state upper bound exceeds the device budget and
 /// `retry_budget` remains, then computes the partial of each piece.
 ///
-/// The sizing bound alone triggers the split, with no allocation failure, retry counter or backoff
-/// involved (see `sizing.rs`). Each level of splitting spends one unit of `retry_budget`, and a
+/// The sizing bound alone triggers the split, with no allocation failure, retry counter or retry
+/// wait involved (see `sizing.rs`). Each level of splitting spends one unit of `retry_budget`, and a
 /// frame with no bound runs whole. Partials come back in input row order. An error from either half
 /// drops the partials already produced for the other.
 #[expect(clippy::too_many_arguments, reason = "partial work preserves its source evidence through split retries")]
@@ -903,7 +903,7 @@ fn execute_compiled_bounded_partial_aggregate_from_frame_with_retry_budget(
     };
     if should_split_compiled_aggregate_stream_frame(execution, &input, upper_bound_bytes, retry_budget) {
         // A proactive split has no allocation failure behind it: no retry
-        // counter, no backoff, only the cancellation boundary.
+        // counter, no wait for other jobs, only the cancellation boundary.
         execution.context().check_cancellation("query_engine.exec.bounded.compiled_aggregate_stream_frame_split")?;
         let (left, right) = split_compiled_aggregate_stream_frame(execution, node_id, input)?;
         let mut partials = match execute_compiled_bounded_partial_aggregate_from_frame_with_retry_budget(

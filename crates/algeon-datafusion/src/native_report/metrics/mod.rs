@@ -127,9 +127,9 @@ pub struct NativeDataFusionExecutionMetrics {
     pub final_merge_levels: usize,
     /// Largest final-merge fan-in.
     pub final_merge_max_fan_in: usize,
-    /// Total retry count.
+    /// Failed units of work that bounded operators retried as smaller units.
     pub retry_count: usize,
-    /// Retries caused by lower-level resource exhaustion.
+    /// Query-cap rejections seen by bounded retry boundaries, retried or not.
     pub retry_resource_exhausted_count: usize,
     /// Dynamic-filter payloads successfully produced.
     pub dynamic_filter_produced_count: usize,
