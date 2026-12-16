@@ -320,12 +320,14 @@ fn ddl_object_name(ddl: &DdlStatement) -> Option<String> {
         DdlStatement::CreateView(view) => Some(view.name.to_string()),
         DdlStatement::CreateCatalogSchema(schema) => Some(schema.schema_name.clone()),
         DdlStatement::CreateCatalog(catalog) => Some(catalog.catalog_name.clone()),
+        DdlStatement::CreateExternalCatalog(catalog) => Some(catalog.catalog_name.clone()),
         DdlStatement::CreateFunction(function) => Some(function.name.clone()),
         DdlStatement::DropTable(table) => Some(table.name.to_string()),
         DdlStatement::DropView(view) => Some(view.name.to_string()),
         DdlStatement::DropFunction(function) => Some(function.name.clone()),
         DdlStatement::CreateIndex(index) => index.name.clone(),
         DdlStatement::DropCatalogSchema(_) => None,
+        DdlStatement::DropCatalog(catalog) => Some(catalog.name.clone()),
     }
 }
 

@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-
+use arrow::datatypes::Metadata;
 use query_planning::util::StableFnv1a64;
 
 use super::{CanonicalField, DataType, RecordBatch, Schema, collect_canonical_rows};
@@ -62,7 +61,7 @@ fn comparison_data_type_key(data_type: &DataType) -> String {
     }
 }
 
-pub(super) fn hash_metadata(hasher: &mut StableFnv1a64, metadata: &HashMap<String, String>) {
+pub(super) fn hash_metadata(hasher: &mut StableFnv1a64, metadata: &Metadata) {
     hasher.update_metadata(metadata);
 }
 

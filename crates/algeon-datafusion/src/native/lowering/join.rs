@@ -111,11 +111,21 @@ impl CanonicalJoin {
         self.kind
     }
 
-    /// The native join type with its type-specific state. DataFusion marks
-    /// only anti joins null-aware, and a mark join always names its mark
-    /// column in the lowered output.
-    fn native_join_type(self, null_aware: bool, mark_column: Option<&str>) -> Result<NativeJoinType, LoweringFailure> {
-        if null_aware && self.kind != CanonicalJoinKind::LeftAnti {
+    /// The native join type with its type-specific state. A mark join always
+    /// names its mark column in the lowered output.
+    ///
+    /// Native null-aware execution implements a scalar `NOT IN`, an anti
+    /// join over one key. DataFusion also marks mark joins null-aware, and
+    /// plans a multi-column or correlated `NOT IN` as a null-aware join whose
+    /// value and correlation keys share `on`. Those decide NULL comparisons
+    /// per row and stay on DataFusion.
+    fn native_join_type(
+        self,
+        null_aware: bool,
+        key_count: usize,
+        mark_column: Option<&str>,
+    ) -> Result<NativeJoinType, LoweringFailure> {
+        if null_aware && (self.kind != CanonicalJoinKind::LeftAnti || key_count != 1) {
             return Err(CapabilityReason::UnsupportedOperator.into());
         }
         Ok(match self.kind {
@@ -416,7 +426,11 @@ pub(super) fn lower_hash_join_input(
     // key and residual materializations, then orders the inputs for the native spec.
     let canonical = canonical_join(join.join.join_type())?;
     let output_requests = hash_join_output_requests(join, required_output_fields)?;
-    let join_type = canonical.native_join_type(join.join.null_aware, output_requests.mark_column_name.as_deref())?;
+    let join_type = canonical.native_join_type(
+        join.join.null_aware,
+        join.join.on().len(),
+        output_requests.mark_column_name.as_deref(),
+    )?;
     let build_side = native_join_build_side(canonical, join.join.on().len(), join.join.filter().is_some());
     let residual = join
         .join
@@ -617,7 +631,7 @@ pub(super) fn lower_nested_loop_join_input(
     };
     let (native_left, native_right) = canonical.order_inputs(left, right);
     let build_side = native_join_build_side(canonical, 0, residual.is_some());
-    let join_type = canonical.native_join_type(false, output_columns.mark_column_name.as_deref())?;
+    let join_type = canonical.native_join_type(false, 0, output_columns.mark_column_name.as_deref())?;
     let mut spec = NativeJoinSpec::new(join_type, Vec::new())
         .with_output_projection(output_columns.projection)
         .with_build_side(build_side);

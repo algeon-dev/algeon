@@ -30,8 +30,7 @@ pub(in crate::native) fn metadata_row_group_selections(
     if files.is_empty()
         || file_scan.expr_adapter_factory.is_some()
         || file_scan.limit.is_some()
-        || file_scan.preserve_order
-        || !file_scan.output_ordering.is_empty()
+        || file_scan.preserves_file_order()
         || files.iter().any(|file| !file.extensions.is_empty() || file.ordering.is_some())
     {
         return None;

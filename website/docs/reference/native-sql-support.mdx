@@ -51,7 +51,7 @@ states those rows, and how `CASE`, `AND` and `OR` limit them.
 | Any integer type | Any integer type, `Utf8`, `LargeUtf8`, `Utf8View`, `Decimal128`, or a timestamp. |
 | `Float32`, `Float64` | Any integer type or `Decimal128`. |
 | `Decimal128(p, 0)` | Any integer type. |
-| `Decimal128` | `Decimal128` of another precision or scale. |
+| `Decimal128` | `Decimal128` of another precision or scale, `Float32`, or `Float64`. |
 | Timestamp without a time zone | Another resolution, `DATE`, or `BIGINT`. |
 | `Duration` | Another resolution or `BIGINT`. |
 | `DATE` | A timestamp. |

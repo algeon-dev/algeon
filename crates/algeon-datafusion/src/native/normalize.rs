@@ -377,8 +377,9 @@ fn normalize_native_input(
     }
     if let Some(limit) = plan.downcast_ref::<GlobalLimitExec>() {
         // Below an aggregate or a join, which read no row order, only
-        // `input_ordered` keeps the sort an offset depends on. DataFusion 55
-        // removes that sort itself (apache/datafusion#26488); 56 keeps it.
+        // `input_ordered` keeps the sort an offset depends on. DataFusion
+        // plans that sort even when a projection hides its keys
+        // (apache/datafusion#26488).
         let input = normalize_native_input(limit.input().as_ref(), candidate, false)?;
         return Ok(with_limit(
             "GlobalLimitExec",

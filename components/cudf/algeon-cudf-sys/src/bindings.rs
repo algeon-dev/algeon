@@ -1326,6 +1326,16 @@ unsafe extern "C" {
         out: *mut cudf_column_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
+    #[doc = " Divides the raw values of two decimal columns as\n `lhs * 10^digits / rhs`, truncated toward zero, where the scaled dividend may\n exceed every decimal storage type. `digits` is between 0 and 38. The result\n is labeled with the scale of `output_type`, whatever the operand scales are.\n A row is null where either operand is null.\n Sets `out_overflow` to 1 and returns no column when a valid row has a zero\n divisor or a quotient outside the storage type of `output_type`.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_decimal_scaled_divide_ex(
+        lhs: cudf_column_view_handle,
+        rhs: cudf_column_view_handle,
+        digits: i32,
+        output_type: cudf_data_type_handle,
+        out_overflow: *mut i32,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
     #[doc = " Create a table from an array of column handles.\n\n On success, all input column handles are consumed and moved into the\n returned table. The caller must NOT destroy any of the consumed column\n handles after a successful call.\n\n On failure, no input columns are consumed. The caller retains ownership of\n every input column handle and remains responsible for destroying them."]
     pub fn cudf_table_create(
         columns: *mut cudf_column_handle,
@@ -1642,6 +1652,13 @@ unsafe extern "C" {
     ) -> cudf_status_t;
     #[doc = " Cast a column.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
     pub fn cudf_cast_ex(
+        input: cudf_column_view_handle,
+        output_type: cudf_data_type_handle,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Cast a decimal column to FLOAT32 or FLOAT64, rounding each value once to the\n nearest representable value, with ties to even. cudf_cast_ex can round a\n value next to a midpoint the other way.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_decimal_to_floating_ex(
         input: cudf_column_view_handle,
         output_type: cudf_data_type_handle,
         out: *mut cudf_column_handle,

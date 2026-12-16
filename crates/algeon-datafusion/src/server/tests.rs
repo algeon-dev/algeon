@@ -633,6 +633,16 @@ async fn init_sql_applies_the_flight_ddl_policy() {
     assert_eq!(error.fact_value("statement_index"), Some("1"));
     assert!(error.message().contains("CREATE TABLE AS SELECT"), "{}", error.message());
     assert!(!ctx.table_exist("seeded").expect("catalog lookup"));
+
+    for sql in ["CREATE EXTERNAL CATALOG seeded STORED AS ICEBERG;\n", "DROP CATALOG datafusion;\n"] {
+        std::fs::write(&path, sql).expect("write init_sql");
+
+        let error = session::run_init_sql(&ctx, &path).await.expect_err("catalogs come from the server configuration");
+
+        assert_eq!(error.fact_value("reason"), Some("init_sql_statement_rejected"), "{error}");
+        assert!(error.message().contains("[[iceberg.catalogs]]"), "{}", error.message());
+    }
+    assert_eq!(ctx.catalog_names(), vec!["datafusion".to_string()]);
 }
 
 #[tokio::test]

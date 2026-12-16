@@ -2,7 +2,11 @@ use std::sync::Arc;
 
 use arrow::array::{Int32Array, Int64Array};
 use cudf::testing;
-use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use datafusion::{
+    common::JoinType,
+    physical_plan::joins::HashJoinExec,
+    prelude::{ParquetReadOptions, SessionContext},
+};
 use futures::executor::block_on;
 use query_planning::{
     optimizer::{
@@ -178,6 +182,14 @@ fn bounded_join_cases_1() {
             native_optimizer_rule_executes_null_aware_left_anti_join_keeps_null_left_key_when_right_is_empty_at_runtime,
         ),
         (
+            "native_optimizer_rule_leaves_unsupported_not_in_shapes_on_datafusion",
+            native_optimizer_rule_leaves_unsupported_not_in_shapes_on_datafusion,
+        ),
+        (
+            "native_optimizer_rule_executes_not_in_that_builds_the_subquery",
+            native_optimizer_rule_executes_not_in_that_builds_the_subquery,
+        ),
+        (
             "native_optimizer_rule_rewrites_and_executes_bounded_left_semi_join_plan",
             native_optimizer_rule_rewrites_and_executes_bounded_left_semi_join_plan,
         ),
@@ -306,6 +318,152 @@ fn native_optimizer_rule_executes_null_aware_left_anti_join_keeps_null_left_key_
         plan,
         vec![(None, 30), (Some(1), 10), (Some(2), 20), (Some(4), 40)],
     );
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The null-aware hash joins of a plan, each with its key count and whether it
+/// evaluates a filter.
+fn null_aware_joins(plan: &Arc<dyn ExecutionPlan>) -> Vec<(JoinType, usize, bool)> {
+    let mut joins = plan
+        .downcast_ref::<HashJoinExec>()
+        .filter(|join| join.null_aware)
+        .map(|join| (*join.join_type(), join.on().len(), join.filter().is_some()))
+        .into_iter()
+        .collect::<Vec<_>>();
+    for child in plan.children() {
+        joins.extend(null_aware_joins(child));
+    }
+    joins
+}
+
+fn sorted_row_ids(plan: Arc<dyn ExecutionPlan>) -> Vec<i32> {
+    let batches = block_on(collect(plan, Arc::new(TaskContext::default()))).unwrap();
+    let mut rows = batches.iter().flat_map(|batch| int32_array(batch, 0).values().to_vec()).collect::<Vec<_>>();
+    rows.sort_unstable();
+    rows
+}
+
+/// DataFusion plans a multi-column or correlated `NOT IN` as a null-aware anti
+/// join over every tuple element, with a non-equality correlation as a filter.
+/// A NULL element makes a comparison UNKNOWN only when no other element is a
+/// definite mismatch, so the join decides each row on its own. Native
+/// null-aware execution implements the form with one key and no filter, so
+/// under `NativePreferred` these joins stay on DataFusion with its
+/// three-valued rows.
+fn native_optimizer_rule_leaves_unsupported_not_in_shapes_on_datafusion() {
+    let dir = unique_temp_dir("algeon-datafusion-native-exec-unsupported-not-in");
+    let outer = dir.join("outer.parquet");
+    let inner = dir.join("inner.parquet");
+    let outer_schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("b", DataType::Int32, true),
+        Field::new("row_id", DataType::Int32, false),
+    ]));
+    write_batch(
+        &outer,
+        Arc::clone(&outer_schema),
+        RecordBatch::try_new(
+            outer_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(1), Some(2), None, Some(3), Some(4)])),
+                Arc::new(Int32Array::from(vec![Some(1), Some(2), Some(5), Some(9), Some(3), Some(4)])),
+                Arc::new(Int32Array::from((0..6).collect::<Vec<_>>())),
+            ],
+        )
+        .unwrap(),
+    );
+    let inner_schema =
+        Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true), Field::new("y", DataType::Int32, true)]));
+    write_batch(
+        &inner,
+        Arc::clone(&inner_schema),
+        RecordBatch::try_new(
+            inner_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(1), None])),
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])),
+            ],
+        )
+        .unwrap(),
+    );
+
+    // `(a, b)` and the correlated equality: row 2 mismatches every inner tuple on a non-NULL element, and row 5
+    // shares no value with any of them. The equality leaves an empty subquery where no `y` equals `b`, which keeps
+    // rows 1 to 3 as well. `y < b` is never true for row 0, whose subquery is then empty, and leaves only `x = 1` for
+    // row 4, whose `a` is 3.
+    for (name, condition, key_count, has_filter, expected) in [
+        ("multi-column", "(a, b) NOT IN (SELECT x, y FROM inner_rows)", 2, false, vec![2, 5]),
+        ("correlated-equality", "a NOT IN (SELECT x FROM inner_rows WHERE y = b)", 2, false, vec![1, 2, 3, 5]),
+        ("correlated-inequality", "a NOT IN (SELECT x FROM inner_rows WHERE y < b)", 1, true, vec![0, 4]),
+    ] {
+        let sql = format!("SELECT row_id FROM outer_rows WHERE {condition}");
+        let plan =
+            single_partition_sql_plan_with_parquet_tables(&[("outer_rows", &outer), ("inner_rows", &inner)], &sql);
+        let shape = |plan: &Arc<dyn ExecutionPlan>| {
+            null_aware_joins(plan).into_iter().map(|(_, keys, filter)| (keys, filter)).collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&plan), [(key_count, has_filter)], "{name}: {}", displayable(plan.as_ref()).indent(false));
+
+        let rule = AlgeonNativePhysicalOptimizerRule::new(native_optimizer_config());
+        let (optimized, _diagnostics) =
+            rule.optimize_with_diagnostics(Arc::clone(&plan), &ConfigOptions::default()).expect(name);
+        assert_eq!(shape(&optimized), [(key_count, has_filter)], "{name}");
+
+        let cpu = sorted_row_ids(plan);
+        assert_eq!(cpu, expected, "{name}");
+        assert_eq!(sorted_row_ids(optimized), cpu, "{name}");
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// DataFusion builds the smaller input of a single-key `NOT IN`. When that is
+/// the subquery, the plan holds a null-aware `RightAnti` join.
+fn native_optimizer_rule_executes_not_in_that_builds_the_subquery() {
+    let dir = unique_temp_dir("algeon-datafusion-native-exec-not-in-subquery-build");
+    let outer = dir.join("outer.parquet");
+    let inner = dir.join("inner.parquet");
+    let outer_schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("row_id", DataType::Int32, false),
+    ]));
+    write_batch(
+        &outer,
+        Arc::clone(&outer_schema),
+        RecordBatch::try_new(
+            outer_schema,
+            vec![
+                Arc::new(Int32Array::from_iter((0..1_000).map(|row| (row % 97 != 0).then_some(row % 10)))),
+                Arc::new(Int32Array::from_iter_values(0..1_000)),
+            ],
+        )
+        .unwrap(),
+    );
+    let inner_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+    let sql = "SELECT row_id FROM outer_rows WHERE a NOT IN (SELECT x FROM inner_rows)";
+    let unmatched = (0..1_000).filter(|row| row % 97 != 0 && row % 10 >= 2).collect::<Vec<_>>();
+    for (name, values, expected) in
+        [("without-null", vec![Some(0), Some(1)], unmatched), ("with-null", vec![Some(0), Some(1), None], Vec::new())]
+    {
+        write_batch(
+            &inner,
+            Arc::clone(&inner_schema),
+            RecordBatch::try_new(Arc::clone(&inner_schema), vec![Arc::new(Int32Array::from(values))]).unwrap(),
+        );
+        let plan =
+            single_partition_sql_plan_with_parquet_tables(&[("outer_rows", &outer), ("inner_rows", &inner)], sql);
+        assert_eq!(null_aware_joins(&plan), [(JoinType::RightAnti, 1, false)], "{name}");
+
+        let rule = AlgeonNativePhysicalOptimizerRule::new(native_optimizer_config());
+        let (optimized, _diagnostics) =
+            rule.optimize_with_diagnostics(Arc::clone(&plan), &ConfigOptions::default()).expect(name);
+        assert!(null_aware_joins(&optimized).is_empty(), "{name}: the join must run natively");
+
+        let cpu = sorted_row_ids(plan);
+        assert_eq!(cpu, expected, "{name}");
+        assert_eq!(sorted_row_ids(optimized), cpu, "{name}");
+    }
 
     fs::remove_dir_all(dir).unwrap();
 }

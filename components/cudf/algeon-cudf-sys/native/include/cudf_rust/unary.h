@@ -78,6 +78,16 @@ cudf_status_t cudf_cast_ex(cudf_column_view_handle input,
                            cudf_column_handle* out,
                            cudf_exec_options_t const* options);
 
+/// Cast a decimal column to FLOAT32 or FLOAT64, rounding each value once to the
+/// nearest representable value, with ties to even. cudf_cast_ex can round a
+/// value next to a midpoint the other way.
+/// `options` must name an explicit valid device and non-NULL stream/MR.
+/// `options->mr` must outlive the returned column.
+cudf_status_t cudf_decimal_to_floating_ex(cudf_column_view_handle input,
+                                          cudf_data_type_handle output_type,
+                                          cudf_column_handle* out,
+                                          cudf_exec_options_t const* options);
+
 /// Check whether a cast between two data types is supported.
 cudf_status_t cudf_is_supported_cast(cudf_data_type_handle from_type,
                                      cudf_data_type_handle to_type,

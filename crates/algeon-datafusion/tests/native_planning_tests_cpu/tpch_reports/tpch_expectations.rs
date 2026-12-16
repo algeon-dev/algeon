@@ -43,7 +43,7 @@ pub(super) fn expected_tpch_native_candidate_shape(query_id: &str) -> &'static s
             "ProjectionExec(AggregateExec(ProjectionExec(HashJoinExec(FilterExec(LocalParquetScan),LocalParquetScan))))"
         },
         "q13" => {
-            "ProjectionExec(SortExec(AggregateExec(ProjectionExec(AggregateExec(HashJoinExec(FilterExec(LocalParquetScan),LocalParquetScan))))))"
+            "ProjectionExec(SortExec(AggregateExec(ProjectionExec(AggregateExec(HashJoinExec(LocalParquetScan,FilterExec(LocalParquetScan)))))))"
         },
         "q16" => {
             "ProjectionExec(SortExec(AggregateExec(AggregateExec(HashJoinExec(HashJoinExec(FilterExec(LocalParquetScan),LocalParquetScan),FilterExec(LocalParquetScan))))))"

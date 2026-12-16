@@ -604,10 +604,18 @@ async fn metadata_logical_proof_rejects_user_sources_and_source_free_queries() {
     let information_schema =
         ctx.state().create_logical_plan("SELECT table_name FROM information_schema.tables").await.unwrap();
     service.verify_metadata_logical_plan(&information_schema, "algeon_datafusion.test.metadata_proof").unwrap();
-    let describe = ctx.state().create_logical_plan("DESCRIBE user_table").await.unwrap();
-    service.verify_metadata_logical_plan(&describe, "algeon_datafusion.test.metadata_proof").unwrap();
-    let show_create = ctx.state().create_logical_plan("SHOW CREATE TABLE user_table").await.unwrap();
-    service.verify_metadata_logical_plan(&show_create, "algeon_datafusion.test.metadata_proof").unwrap();
+    for sql in [
+        "DESCRIBE user_table",
+        "DESCRIBE SELECT id FROM user_table",
+        "SHOW TABLES",
+        "SHOW COLUMNS FROM user_table",
+        "SHOW CREATE TABLE user_table",
+    ] {
+        let plan = ctx.state().create_logical_plan(sql).await.unwrap();
+        service
+            .verify_metadata_logical_plan(&plan, "algeon_datafusion.test.metadata_proof")
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
 
     let spoofed_provider = Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]]).unwrap());
     let spoofed_plan = LogicalPlanBuilder::scan(
@@ -623,7 +631,12 @@ async fn metadata_logical_proof_rejects_user_sources_and_source_free_queries() {
         .expect_err("a same-name user provider must not satisfy the metadata proof");
     assert_eq!(error.code(), ErrorCode::InvalidRequest);
 
-    for sql in ["SELECT 1", "SELECT i.table_name FROM information_schema.tables i JOIN user_table u ON true"] {
+    for sql in [
+        "SELECT 1",
+        "SELECT i.table_name FROM information_schema.tables i JOIN user_table u ON true",
+        "SHOW FUNCTIONS",
+        "SHOW ALL",
+    ] {
         let plan = ctx.state().create_logical_plan(sql).await.unwrap();
         let error = service
             .verify_metadata_logical_plan(&plan, "algeon_datafusion.test.metadata_proof")
@@ -903,6 +916,48 @@ async fn set_and_reset_are_rejected_on_every_endpoint() {
     }
 
     assert_eq!(time_zone_setting().await, before);
+}
+
+/// Catalogs come from the server configuration. No endpoint lets a client
+/// create one or drop a configured one.
+#[tokio::test]
+async fn catalog_ddl_is_rejected_on_every_endpoint() {
+    const MESSAGE: &str = "CREATE EXTERNAL CATALOG and DROP CATALOG are not supported; configure catalogs with [[iceberg.catalogs]] in the server configuration";
+    let ctx = Arc::new(SessionContext::new());
+    let service = DatafusionAlgeonFlightSqlService::new(
+        Arc::clone(&ctx),
+        Arc::new(QueryAdmission::new_for_tests()),
+        Duration::from_secs(30),
+    );
+
+    for sql in ["CREATE EXTERNAL CATALOG probe STORED AS ICEBERG", "DROP CATALOG datafusion"] {
+        let statement = service
+            .get_flight_info_statement(
+                CommandStatementQuery { query: sql.to_string(), transaction_id: None },
+                Request::new(FlightDescriptor::new_cmd(Vec::<u8>::new())),
+            )
+            .await
+            .expect_err("the statement endpoint rejects catalog DDL");
+        let prepared = service
+            .do_action_create_prepared_statement(
+                ActionCreatePreparedStatementRequest { query: sql.to_string(), transaction_id: None },
+                Request::new(arrow_flight::Action { r#type: String::new(), body: Default::default() }),
+            )
+            .await
+            .expect_err("the prepared endpoint rejects catalog DDL");
+        let planning_lease = service.register_query(format!("update-{sql}"), sql.to_string(), None).unwrap();
+        let update = service
+            .execute_update_sql(planning_lease, sql.to_string(), None, UpdateStatementKind::Statement, None)
+            .await
+            .expect_err("the update endpoint rejects catalog DDL");
+        for status in [statement, prepared, update] {
+            assert_eq!(status.code(), Code::Unimplemented, "{sql}: {status:?}");
+            assert_eq!(status.message(), MESSAGE, "{sql}");
+            assert_status_metadata(&status, "unsupported_operator", "unsupported", "permanent");
+        }
+    }
+
+    assert_eq!(ctx.catalog_names(), vec!["datafusion".to_string()]);
 }
 
 /// SQL from the update and prepared paths reaches INFO logs only after

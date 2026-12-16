@@ -306,7 +306,7 @@ fn validate_case_expr(case: &CaseExpr, input_schema: &SchemaRef) -> Result<(), E
 /// other than 0 and -1, the divisor of a decimal `/`, the right operand of a
 /// timestamp `+` or `-`, and the input of a cast for which
 /// `cast_can_fail_at_runtime` holds. A decimal `/` can fail on any
-/// divisor, because scaling the dividend to the result scale can overflow. The
+/// divisor, because the quotient at the result scale can overflow. The
 /// checks skip rows where the operand is NULL, so a lowering that must keep a
 /// row from failing nulls the operand on that row.
 pub(in crate::native) fn fallible_operand<'a>(

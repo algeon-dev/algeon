@@ -5,6 +5,7 @@ use datafusion::{
         Result as DataFusionResult, TableReference,
         tree_node::{TreeNode, TreeNodeRecursion},
     },
+    logical_expr::{Show, ShowKind},
     sql::{
         parser::Statement as DataFusionSqlStatement,
         sqlparser::ast::{
@@ -81,12 +82,22 @@ impl DatafusionAlgeonFlightSqlService {
         plan: &LogicalPlan,
         operation: &'static str,
     ) -> AdapterResult<()> {
-        if matches!(plan, LogicalPlan::DescribeTable(_)) {
-            return Ok(());
-        }
-
+        // DataFusion plans these statements as a source-free `Show` node that
+        // reads only catalog metadata. The accepted kinds are the statements
+        // `classify_statement_candidate` admits.
+        let mut rejection = match plan {
+            LogicalPlan::Show(Show { kind, .. }) => match kind {
+                ShowKind::Describe { .. }
+                | ShowKind::Tables
+                | ShowKind::Columns { .. }
+                | ShowKind::CreateTable { .. } => {
+                    return Ok(());
+                },
+                ShowKind::Variables { .. } | ShowKind::Functions { .. } => Some("unsupported_show"),
+            },
+            _ => None,
+        };
         let mut saw_metadata_scan = false;
-        let mut rejection = None;
         plan.apply(|node| {
             match node {
                 LogicalPlan::TableScan(scan)

@@ -370,8 +370,8 @@ impl PhysicalOptimizerRule for AlgeonNativePhysicalOptimizerRule {
         let (plan, report) = rewritten?;
         // The last step of the final stage, on the plan and report of this
         // rewrite. `crate::session` installs this stage after every other rule
-        // already in the pipeline and immediately before DataFusion's sanity
-        // check.
+        // already in the pipeline; DataFusion's physical planner runs its
+        // sanity check on the plan this stage returns.
         if self.ends_planning_pass() && self.config.execution_mode().rejects_datafusion_cpu() {
             // A plan this rule already selected recorded its report in the
             // earlier stage that selected it.

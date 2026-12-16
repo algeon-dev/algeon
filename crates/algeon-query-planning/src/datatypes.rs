@@ -5,11 +5,9 @@
 //! execution backends is resolved separately through
 //! [`crate::backend::BackendCapabilities::supports_type`].
 
-use std::collections::HashMap;
-
 use arrow::datatypes::{
     DECIMAL128_MAX_SCALE, DataType as ArrowDataType, Decimal32Type, Decimal64Type, Decimal128Type, Field, FieldRef,
-    Fields, TimeUnit, validate_decimal_precision_and_scale,
+    Fields, Metadata, TimeUnit, validate_decimal_precision_and_scale,
 };
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
@@ -199,13 +197,9 @@ fn is_supported_fixed_size_list_child(field: &FieldRef) -> bool {
     )
 }
 
-pub(crate) fn arrow_field_metadata_matches_except_parquet_field_id(
-    left: &HashMap<String, String>,
-    right: &HashMap<String, String>,
-) -> bool {
-    let visible_len = |metadata: &HashMap<String, String>| {
-        metadata.keys().filter(|key| key.as_str() != PARQUET_FIELD_ID_META_KEY).count()
-    };
+pub(crate) fn arrow_field_metadata_matches_except_parquet_field_id(left: &Metadata, right: &Metadata) -> bool {
+    let visible_len =
+        |metadata: &Metadata| metadata.keys().filter(|key| key.as_str() != PARQUET_FIELD_ID_META_KEY).count();
     visible_len(left) == visible_len(right)
         && left
             .iter()
@@ -231,7 +225,7 @@ pub fn is_supported_arrow_cast(
     !is_narrow_decimal_carry_type(source_type)
         && !is_narrow_decimal_carry_type(target_type)
         && (is_supported_arrow_implicit_cast(source_type, target_type, backend)
-            || is_supported_decimal_to_float64_cast(source_type, target_type)
+            || is_supported_decimal_to_floating_cast(source_type, target_type)
             || is_supported_numeric_to_decimal_cast(source_type, target_type)
             || is_supported_decimal_to_integral_cast(source_type, target_type)
             || is_supported_range_checked_integral_cast(source_type, target_type)
@@ -413,11 +407,12 @@ pub(crate) fn is_supported_numeric_widening_cast(source_type: &ArrowDataType, ta
     )
 }
 
-fn is_supported_decimal_to_float64_cast(source_type: &ArrowDataType, target_type: &ArrowDataType) -> bool {
+fn is_supported_decimal_to_floating_cast(source_type: &ArrowDataType, target_type: &ArrowDataType) -> bool {
     match (source_type, target_type) {
-        (ArrowDataType::Decimal128(source_precision, source_scale), ArrowDataType::Float64) => {
-            is_supported_decimal128(*source_precision, *source_scale)
-        },
+        (
+            ArrowDataType::Decimal128(source_precision, source_scale),
+            ArrowDataType::Float32 | ArrowDataType::Float64,
+        ) => is_supported_decimal128(*source_precision, *source_scale),
         _ => false,
     }
 }

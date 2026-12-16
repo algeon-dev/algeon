@@ -73,7 +73,7 @@ Verification checks the expected tables, row counts for the scales in each
 generator's expected-row table (for TPC-H, `tpc-h/expected_rows.json`, which
 the TPC-H benchmark's dataset validation also reads), row groups, compression,
 and monotonic row-group statistics, and rejects a file with more than 32,767 row groups
-(the most the parquet 59 footer decoder in DataFusion 55 reads). Use DuckDB
+(the most the i16 row-group ordinal of the Parquet footer numbers). Use DuckDB
 1.5.x: 1.2.0 writes string statistics that pyarrow
 cannot read, and 2.0.0 writes every column as NOT NULL where the other scales
 are nullable. The files deliberately omit

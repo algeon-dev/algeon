@@ -1,5 +1,7 @@
 //! DataFusion contracts shared by dense-relation SQL families.
 
+use std::collections::BTreeMap;
+
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::{
     catalog::Session,
@@ -598,9 +600,9 @@ pub(crate) fn schema_json(schema: &SchemaRef) -> Value {
             "name": field.name(),
             "data_type": format!("{:?}", field.data_type()),
             "nullable": field.is_nullable(),
-            "metadata": field.metadata(),
+            "metadata": field.metadata().iter().collect::<BTreeMap<_, _>>(),
         })).collect::<Vec<_>>(),
-        "metadata": schema.metadata(),
+        "metadata": schema.metadata().iter().collect::<BTreeMap<_, _>>(),
     })
 }
 

@@ -106,6 +106,9 @@ pub(super) fn flight_result_schema(state: &SessionState, plan: &LogicalPlan) -> 
 
 pub(super) fn verify_statement_query_plan(plan: &LogicalPlan) -> Result<()> {
     match plan {
+        LogicalPlan::Ddl(DdlStatement::CreateExternalCatalog(_) | DdlStatement::DropCatalog(_)) => {
+            Err(catalog_ddl_unsupported_error("algeon_datafusion.server.flight.get_flight_info_statement.verify_plan"))
+        },
         LogicalPlan::Dml(_) | LogicalPlan::Copy(_) => Err(Error::new(
             ErrorCode::UnsupportedOperator,
             "algeon_datafusion.server.flight.get_flight_info_statement.verify_plan",
@@ -191,6 +194,20 @@ pub(super) fn session_statement_unsupported_error(operation: &'static str) -> Er
     )
 }
 
+/// Catalogs come from the server configuration. The statement endpoint, which
+/// otherwise runs any DDL, refuses these as well, because a client
+/// `DROP CATALOG` could remove a catalog the operator configured.
+fn catalog_ddl_unsupported_error(operation: &'static str) -> Error {
+    Error::new(
+        ErrorCode::UnsupportedOperator,
+        operation,
+        "CREATE EXTERNAL CATALOG and DROP CATALOG are not supported; configure catalogs with [[iceberg.catalogs]] in the server configuration",
+    )
+}
+
+/// Admits the DDL a Flight SQL client or `init_sql` may run. Every variant is
+/// listed so that a DDL statement added by a DataFusion upgrade needs an
+/// explicit decision here before the server compiles.
 pub(in crate::server) fn verify_update_ddl(ddl: &DdlStatement, operation: &'static str) -> Result<()> {
     match ddl {
         DdlStatement::CreateMemoryTable(_) | DdlStatement::CreateIndex(_) => Err(Error::new(
@@ -198,7 +215,18 @@ pub(in crate::server) fn verify_update_ddl(ddl: &DdlStatement, operation: &'stat
             operation,
             "query-producing DDL such as CREATE TABLE AS SELECT is not supported; register data with CREATE EXTERNAL TABLE or CREATE VIEW",
         )),
-        _ => Ok(()),
+        DdlStatement::CreateExternalCatalog(_) | DdlStatement::DropCatalog(_) => {
+            Err(catalog_ddl_unsupported_error(operation))
+        },
+        DdlStatement::CreateExternalTable(_)
+        | DdlStatement::CreateView(_)
+        | DdlStatement::CreateCatalogSchema(_)
+        | DdlStatement::CreateCatalog(_)
+        | DdlStatement::DropTable(_)
+        | DdlStatement::DropView(_)
+        | DdlStatement::DropCatalogSchema(_)
+        | DdlStatement::CreateFunction(_)
+        | DdlStatement::DropFunction(_) => Ok(()),
     }
 }
 

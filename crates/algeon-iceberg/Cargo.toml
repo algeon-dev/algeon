@@ -28,10 +28,10 @@ iceberg-storage-opendal = { workspace = true }
 # Names the credential source of the `[s3]` storage profile.
 query-runtime = { workspace = true }
 # Typed cause of Iceberg FileIO errors, read by error classification.
-opendal = { version = "0.58", default-features = false }
+opendal = { version = "0.59", default-features = false }
 parquet = { workspace = true, features = ["arrow"] }
 # iceberg-rust builds reqwest without TLS; REST catalogs behind HTTPS need it.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 
 [dev-dependencies]

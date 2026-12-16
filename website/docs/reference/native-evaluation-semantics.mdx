@@ -20,8 +20,9 @@ succeeds. A row with a null operand never fails.
 | Integer `+`, `-`, `*`, unary minus | Never. | Wraps on overflow, as DataFusion does for column values. |
 | Integer `/`, `%` | The divisor is zero, or the dividend is the minimum signed value and the divisor is `-1` for `/`. | `x % -1` is `0`. |
 | Floating-point `%` | Never. | IEEE `fmod`: the sign of the dividend, and `NaN` for a zero divisor or an infinite dividend. |
-| Decimal `/` | The divisor is zero, or scaling the dividend leaves the `i128` range. | DataFusion computes `dividend * 10^k / divisor` in checked `i128` arithmetic, where the result scale is the dividend scale plus 4, capped at 38, and the result precision is the digit count of `dividend * 10^k`, capped at 38. A quotient with more digits than the result precision is not an error. Decimal `%` is not native. |
+| Decimal `/` | The divisor is zero, or the quotient leaves the `i128` range. | DataFusion computes `dividend * 10^k / divisor`, truncated toward zero, where the result scale is the dividend scale plus 4, capped at 38, and the result precision is the digit count of `dividend * 10^k`, capped at 38. A scaled dividend beyond `i128` is not an error while the quotient fits, and neither is a quotient with more digits than the result precision. Decimal `%` is not native. |
 | `CAST` to an integer type | A valid value is outside the target range, or a float is `NaN` or infinite. | Floats and decimals truncate toward zero first. |
+| `CAST` of `Decimal128` to `Float32` or `Float64` | Never. | Rounds once to the nearest value, with ties to even, as DataFusion does. In a join condition that cuDF evaluates while matching, a `Float64` from a precision above 27 or a scale above 10 can differ in the last bit. |
 | `CAST` to `Decimal128(p, s)` | A valid value does not fit precision `p` after rescaling, or a float is `NaN` or infinite. | Rounds half away from zero where it drops digits. A float is rounded as `round(10^s * value)` in `Float64`. |
 | `CAST` of a timestamp or duration to a finer unit | The stored count times the unit ratio leaves `Int64`. | `TIMESTAMP(0)` to `TIMESTAMP(9)` fails beyond 9,223,372,036 seconds from the epoch, about 292 years. A `DATE` fails at microsecond and nanosecond resolution the same way, from 106,752 days at nanosecond resolution. |
 | `CAST` of a timestamp or duration to a coarser unit | Never. | Divides and truncates toward zero: `-1500` milliseconds is `-1` second, `-1` nanosecond is `0` seconds. A timestamp cast to `DATE` floors to the calendar date, so `-1` nanosecond is the day before the epoch. |
@@ -63,12 +64,10 @@ WHERE n >= 0 AND total / n > 1          -- fails on a row with n = 0, as on Data
 - An aggregate's `FILTER (WHERE …)` limits where its argument is checked in
   the same way, to the rows where the filter is true, so
   `SUM(total / n) FILTER (WHERE n <> 0)` never divides by zero.
-- Native evaluation is more permissive in two cases. DataFusion skips the
+- Native evaluation is more permissive in one case. DataFusion skips the
   right operand only on some batches, and when it evaluates a decided row that
   fails, DataFusion fails the query while native evaluation returns the
-  result. With `GROUP BY`, DataFusion evaluates an aggregate argument on every
-  row, including rows its filter drops, and fails the query where native
-  evaluation does not.
+  result.
 
 ## Where checked operations are not evaluated
 

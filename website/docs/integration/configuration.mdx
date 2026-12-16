@@ -639,8 +639,10 @@ CREATE VIEW recent_lineitem AS SELECT * FROM lineitem WHERE l_shipdate >= DATE '
   created.
 - Each statement must be DDL that a Flight SQL client may also send:
   `CREATE [OR REPLACE] EXTERNAL TABLE`, `CREATE VIEW`, `CREATE SCHEMA` and
-  their `DROP` forms. `CREATE TABLE`, `CREATE TABLE AS SELECT`, a query,
-  `INSERT`, `SET` or any other statement stops startup.
+  their `DROP` forms. `CREATE TABLE`, `CREATE TABLE AS SELECT`,
+  `CREATE EXTERNAL CATALOG`, `DROP CATALOG`, a query, `INSERT`, `SET` or any
+  other statement stops startup. Catalogs come from
+  [`[[iceberg.catalogs]]`](#iceberg-catalogs).
 - A parse error, a rejected statement or a failing statement stops startup
   with `invalid_configuration`. The message names `init_sql`, the 1-based
   statement number and the first 120 characters of the statement, with

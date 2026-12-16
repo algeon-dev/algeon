@@ -1,7 +1,7 @@
 use datafusion::sql::sqlparser::{
     ast::{
-        Expr as SqlExpr, Ident, OrderByKind, Query as SqlQuery, Select, SelectItem, SetExpr, Statement, TableFactor,
-        Value, ValueWithSpan,
+        Expr as SqlExpr, Ident, OrderByKind, OrderBySort, Query as SqlQuery, Select, SelectItem, SetExpr, Statement,
+        TableFactor, Value, ValueWithSpan,
     },
     dialect::GenericDialect,
     parser::Parser,
@@ -400,8 +400,12 @@ fn order_by_keys(query: &SqlQuery, schema: &Schema) -> Option<Vec<ParitySortKey>
             if key.with_fill.is_some() {
                 return None;
             }
-            resolve_order_by_column(&key.expr, query, schema)
-                .map(|column| ParitySortKey { column, descending: !key.options.asc.unwrap_or(true) })
+            let descending = match &key.options.sort {
+                None | Some(OrderBySort::Asc) => false,
+                Some(OrderBySort::Desc) => true,
+                Some(OrderBySort::Using(_)) => return None,
+            };
+            resolve_order_by_column(&key.expr, query, schema).map(|column| ParitySortKey { column, descending })
         })
         .collect()
 }

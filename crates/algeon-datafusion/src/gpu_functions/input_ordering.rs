@@ -13,7 +13,8 @@ use datafusion::{
     sql::{
         planner::NullOrdering,
         sqlparser::ast::{
-            Expr as SqlExpr, OrderByExpr, OrderByKind, OrderByOptions, Query as SqlQuery, Value, ValueWithSpan,
+            Expr as SqlExpr, OrderByExpr, OrderByKind, OrderByOptions, OrderBySort, Query as SqlQuery, Value,
+            ValueWithSpan,
         },
     },
 };
@@ -60,8 +61,13 @@ fn resolve_key(
     context: &mut dyn RelationPlannerContext,
     null_ordering: NullOrdering,
 ) -> Option<SortExpr> {
-    let OrderByExpr { expr, options: OrderByOptions { asc, nulls_first }, with_fill: None } = key else {
+    let OrderByExpr { expr, options: OrderByOptions { sort, nulls_first }, with_fill: None } = key else {
         return None;
+    };
+    let asc = match sort {
+        None | Some(OrderBySort::Asc) => true,
+        Some(OrderBySort::Desc) => false,
+        Some(OrderBySort::Using(_)) => return None,
     };
     let schema = planned.schema();
     let index = match expr {
@@ -74,7 +80,6 @@ fn resolve_key(
         },
     };
     let column = Expr::Column(schema.qualified_field(index).into());
-    let asc = asc.unwrap_or(true);
     Some(SortExpr::new(column, asc, nulls_first.unwrap_or_else(|| null_ordering.nulls_first(asc))))
 }
 

@@ -94,6 +94,41 @@ fn test_cast_decimal64_to_f64_uses_decimal_scale() {
     assert_eq!(result.to_vec_strict::<f64>().unwrap(), vec![123.45, -6.78]);
 }
 
+// Arrow rounds each decimal once, to nearest with ties to even. The values sit on and next to the midpoints of both
+// float types, where a dropped remainder or a second rounding picks the other neighbor.
+fn test_cast_decimal128_to_floating_rounds_once_like_arrow() {
+    for scale in [-38_i8, -11, -3, 0, 2, 9, 10, 11, 22, 23, 37, 38] {
+        let power = 10_i128.pow(u32::from(scale.unsigned_abs()));
+        let midpoints = [(1_i128 << 24) + 1, (1 << 24) + 3, (1 << 53) + 1, (1 << 53) + 3].into_iter().flat_map(|odd| {
+            let scaled = if scale > 0 { odd.checked_mul(power).unwrap_or(odd) } else { odd };
+            [scaled - 1, scaled, scaled + 1]
+        });
+        let values = midpoints
+            .chain([0, 1, 9, (1 << 24) - 1, 1 << 24, (1 << 53) - 1, 1 << 53, 10_i128.pow(38) - 1])
+            .chain((1..400_i128).map(|i| (i * 7_919 + 1) * 1_000_003_i128.pow((i % 5) as u32)))
+            .filter(|value| *value < 10_i128.pow(38))
+            .flat_map(|value| [Some(value), Some(-value)])
+            .chain([None])
+            .collect::<Vec<_>>();
+        let arrow = Decimal128Array::from(values.clone()).with_precision_and_scale(38, scale).unwrap();
+        let input = decimal128_series_from_arrow(values.clone(), 38, scale);
+
+        let float64 = input.on(Exec::RETAINED).astype(TypeId::Float64).unwrap().to_optional_vec::<f64>().unwrap();
+        let expected = cast(&arrow, &ArrowDataType::Float64).unwrap();
+        let expected = expected.as_any().downcast_ref::<Float64Array>().unwrap();
+        for ((value, actual), expected) in values.iter().zip(float64).zip(expected) {
+            assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits), "{value:?} at scale {scale} to f64");
+        }
+
+        let float32 = input.on(Exec::RETAINED).astype(TypeId::Float32).unwrap().to_optional_vec::<f32>().unwrap();
+        let expected = cast(&arrow, &ArrowDataType::Float32).unwrap();
+        let expected = expected.as_any().downcast_ref::<Float32Array>().unwrap();
+        for ((value, actual), expected) in values.iter().zip(float32).zip(expected) {
+            assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits), "{value:?} at scale {scale} to f32");
+        }
+    }
+}
+
 fn test_cast_f64_to_decimal128_uses_target_scale_and_preserves_nulls() {
     let s = nullable_series::<f64>("x", &[123.45, 0.0, -6.78], &[true, false, true]).unwrap();
 
@@ -972,6 +1007,10 @@ pub(super) const CASES: &[(&str, fn())] = &[
     (
         "cast_spec_tests::test_cast_decimal128_to_f64_uses_decimal_scale_and_preserves_nulls",
         test_cast_decimal128_to_f64_uses_decimal_scale_and_preserves_nulls,
+    ),
+    (
+        "cast_spec_tests::test_cast_decimal128_to_floating_rounds_once_like_arrow",
+        test_cast_decimal128_to_floating_rounds_once_like_arrow,
     ),
     ("cast_spec_tests::test_cast_decimal64_to_f64_uses_decimal_scale", test_cast_decimal64_to_f64_uses_decimal_scale),
     (

@@ -1213,7 +1213,7 @@ class FixtureGeneratorCompatibilityTests(unittest.TestCase):
             }
             layout_module.verify_layout(**verify)
             with patch.object(layout_module, "MAX_ROW_GROUPS_PER_FILE", 2):
-                with self.assertRaisesRegex(RuntimeError, "has 3 row groups; the parquet 59 footer decoder"):
+                with self.assertRaisesRegex(RuntimeError, "has 3 row groups; the i16 row-group ordinal"):
                     layout_module.verify_layout(**verify)
 
     def test_spark_engine_without_pyspark_fails_before_generation(self) -> None:

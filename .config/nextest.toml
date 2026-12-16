@@ -231,7 +231,7 @@ binary(/_cpu$/)
     | cugraph_sql_tests::planning::cugraph_relation_projections_preserve_exact_camel_case_columns
     | cugraph_sql_tests::planning::cugraph_sql_planning_schema_contracts_are_exact)$
   /))
-| (binary_id(algeon-datafusion::native_exec_tests_gpu) & test(/^(native_optimizer_rule_is_inserted_before_final_validation|native_optimizer_rule_uses_configured_optimizer_config_at_optimize_time)$/))
+| (binary_id(algeon-datafusion::native_exec_tests_gpu) & test(/^(native_optimizer_rule_is_the_last_physical_optimizer_rule|native_optimizer_rule_uses_configured_optimizer_config_at_optimize_time)$/))
 | (binary_id(algeon-query-engine::native_execution_tests_gpu) & test(/(?x)
     ^(aggregate_execution::global_state::native_query_rejects_global_valid_count_reserved_state_alias_collision_before_source_read
     | bounded_budgeting::validation::bounded_native_query_rejects_unsupported_expression_before_source_read

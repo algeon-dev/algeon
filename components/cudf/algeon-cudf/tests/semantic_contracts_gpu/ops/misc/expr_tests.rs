@@ -8,6 +8,7 @@ use std::sync::Arc;
 use arrow::{
     array::{Decimal64Array, Decimal128Array},
     buffer::{NullBuffer, ScalarBuffer},
+    compute::kernels::numeric,
     datatypes::{DataType as ArrowDataType, Field, Schema},
     record_batch::RecordBatch,
 };
@@ -475,8 +476,8 @@ fn with_columns_with_budget_decimal128_div_with_explicit_type_materializes_fract
     assert_arrow_decimal128_column(result, "ratio", &[25_000_000, 50_000_000], 8);
 }
 
-// Decimal division follows arrow-arith, which DataFusion uses: `lhs * 10^k / rhs` in checked i128 arithmetic over
-// the rows that are valid in both operands. Decimal128(38, 8) / Decimal128(38, 8) has the arrow result type
+// Decimal division follows arrow-arith, which DataFusion uses: `lhs * 10^k / rhs` over the rows that are valid in
+// both operands, failing where the quotient leaves i128. Decimal128(38, 8) / Decimal128(38, 8) has the arrow result type
 // Decimal128(38, 12), so `k` is 12.
 const DECIMAL_DIV_FACTOR: i128 = 1_000_000_000_000;
 
@@ -535,32 +536,46 @@ fn binary_expr_decimal128_div_fails_on_a_zero_divisor_in_a_valid_row() {
     assert!(error.detail_value("divisor_type_id").is_some());
 }
 
-fn binary_expr_decimal128_div_fails_when_scaling_a_valid_dividend_overflows_i128() {
+fn binary_expr_decimal128_div_matches_arrow_where_the_scaled_dividend_overflows_i128() {
     let highest = i128::MAX / DECIMAL_DIV_FACTOR;
-    let lowest = i128::MIN / DECIMAL_DIV_FACTOR;
     let one = 100_000_000;
+    let largest = 10_i128.pow(38) - 1;
+    let magnitudes = [1, 3, one, highest, highest + 1, 2 * highest, 10_i128.pow(37) + 7, largest / 3, largest];
+    let values = magnitudes.into_iter().flat_map(|value| [value, -value]).collect::<Vec<_>>();
+    let column = |value: i128| Decimal128Array::from(vec![value]).with_precision_and_scale(38, 8).unwrap();
 
-    let at_the_bounds = decimal128_pair_df_with_masked_raw_values(
-        &[(highest, true), (lowest, true), (i128::MAX, false)],
-        &[(one, true), (one, true), (one, true)],
-        38,
-        8,
-    );
-    assert_eq!(
-        decimal128_raw_options(decimal128_div_expr().eval(&at_the_bounds).unwrap()),
-        vec![Some(highest * DECIMAL_DIV_FACTOR / one), Some(lowest * DECIMAL_DIV_FACTOR / one), None]
-    );
-
-    for (label, dividend) in [("above", highest + 1), ("below", lowest - 1)] {
-        let df = decimal128_pair_df_with_masked_raw_values(
-            &[(1, true), (dividend, true)],
-            &[(one, true), (one, true)],
-            38,
-            8,
-        );
-        let error = decimal_div_error_with_code(decimal128_div_expr().eval(&df), ErrorCode::ValueOutOfRange);
-        assert_eq!(error.detail_value("reason"), Some("overflow"), "{label}");
+    let mut quotients = Vec::new();
+    for &dividend in &values {
+        for &divisor in &values {
+            match numeric::div(&column(dividend), &column(divisor)) {
+                Ok(quotient) => quotients.push((
+                    (dividend, true),
+                    (divisor, true),
+                    Some(quotient.as_any().downcast_ref::<Decimal128Array>().unwrap().value(0)),
+                )),
+                Err(arrow_error) => {
+                    let df = decimal128_pair_df_with_masked_raw_values(
+                        &[(1, true), (dividend, true)],
+                        &[(one, true), (divisor, true)],
+                        38,
+                        8,
+                    );
+                    let error =
+                        decimal_div_error_with_code(decimal128_div_expr().eval(&df), ErrorCode::ValueOutOfRange);
+                    assert_eq!(error.detail_value("reason"), Some("overflow"), "{arrow_error}");
+                },
+            }
+        }
     }
+    assert!(quotients.iter().any(|((dividend, _), ..)| dividend.abs() > highest), "a scaled dividend must overflow");
+    assert!(quotients.len() < values.len() * values.len(), "a quotient must overflow");
+    // Null rows are never evaluated, whatever their masked values are.
+    quotients.extend([((largest, true), (0, false), None), ((largest, false), (1, true), None)]);
+
+    let (dividends, divisors): (Vec<_>, Vec<_>) = quotients.iter().map(|(lhs, rhs, _)| (*lhs, *rhs)).unzip();
+    let df = decimal128_pair_df_with_masked_raw_values(&dividends, &divisors, 38, 8);
+    let expected = quotients.iter().map(|(.., quotient)| *quotient).collect::<Vec<_>>();
+    assert_eq!(decimal128_raw_options(decimal128_div_expr().eval(&df).unwrap()), expected);
 
     let null_divisor = decimal128_pair_df_with_masked_raw_values(&[(highest + 1, true)], &[(0, false)], 38, 8);
     assert_eq!(decimal128_raw_options(decimal128_div_expr().eval(&null_divisor).unwrap()), vec![None]);
@@ -581,7 +596,7 @@ fn binary_expr_decimal128_div_fails_on_the_minimum_value_divided_by_minus_one() 
     assert_eq!(decimal128_raw_options(quotient().eval(&safe).unwrap()), vec![Some(i128::MIN / -2), None, Some(-6)]);
 }
 
-fn binary_expr_decimal64_div_checks_zero_divisors_and_dividend_scaling_in_its_storage_width() {
+fn binary_expr_decimal64_div_checks_zero_divisors_and_quotients_in_its_storage_width() {
     let decimal64_df = |a: Vec<i64>, b: Vec<i64>| {
         let column = |values: Vec<i64>| Arc::new(Decimal64Array::from(values).with_precision_and_scale(18, 2).unwrap());
         let schema = Schema::new(vec![
@@ -599,10 +614,10 @@ fn binary_expr_decimal64_div_checks_zero_divisors_and_dividend_scaling_in_its_st
     let output_type = DataType::fixed_point(TypeId::Decimal64, -4).unwrap();
     let divide = || col("a").binary_op_with_type(col("b"), BinaryOperator::Div, output_type);
     let highest = i64::MAX / 10_000;
-    let at_the_bound = divide().eval(&decimal64_df(vec![highest], vec![100])).unwrap();
-    assert_eq!(host_export_i64_values(&at_the_bound), vec![highest * 10_000 / 100]);
+    let around_the_bound = divide().eval(&decimal64_df(vec![highest, highest + 1], vec![100, -100])).unwrap();
+    assert_eq!(host_export_i64_values(&around_the_bound), vec![highest * 100, -(highest + 1) * 100]);
     let error = decimal_div_error_with_code(
-        divide().eval(&decimal64_df(vec![highest + 1], vec![100])),
+        divide().eval(&decimal64_df(vec![highest + 1], vec![1])),
         ErrorCode::ValueOutOfRange,
     );
     assert_eq!(error.detail_value("reason"), Some("overflow"));
@@ -1562,16 +1577,16 @@ pub(super) const CASES: &[(&str, fn())] = &[
         binary_expr_decimal128_div_fails_on_a_zero_divisor_in_a_valid_row,
     ),
     (
-        "expr_tests::binary_expr_decimal128_div_fails_when_scaling_a_valid_dividend_overflows_i128",
-        binary_expr_decimal128_div_fails_when_scaling_a_valid_dividend_overflows_i128,
+        "expr_tests::binary_expr_decimal128_div_matches_arrow_where_the_scaled_dividend_overflows_i128",
+        binary_expr_decimal128_div_matches_arrow_where_the_scaled_dividend_overflows_i128,
     ),
     (
         "expr_tests::binary_expr_decimal128_div_fails_on_the_minimum_value_divided_by_minus_one",
         binary_expr_decimal128_div_fails_on_the_minimum_value_divided_by_minus_one,
     ),
     (
-        "expr_tests::binary_expr_decimal64_div_checks_zero_divisors_and_dividend_scaling_in_its_storage_width",
-        binary_expr_decimal64_div_checks_zero_divisors_and_dividend_scaling_in_its_storage_width,
+        "expr_tests::binary_expr_decimal64_div_checks_zero_divisors_and_quotients_in_its_storage_width",
+        binary_expr_decimal64_div_checks_zero_divisors_and_quotients_in_its_storage_width,
     ),
     ("expr_tests::rem_col_lit", rem_col_lit),
     (

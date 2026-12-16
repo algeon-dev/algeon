@@ -862,7 +862,7 @@ async fn native_runtime_case_branches_fail_the_query_like_cpu_when_an_active_row
 
 async fn native_runtime_aggregate_filters_limit_where_arguments_are_checked() {
     // Row 2 has a zero divisor and rows 2, 5 and 6 a `big` outside the Int32 range, beside rows the same filter
-    // keeps. Without GROUP BY, DataFusion evaluates an aggregate argument only on the rows its filter keeps.
+    // keeps. DataFusion evaluates an aggregate argument only on the rows its filter keeps.
     let dir = unique_temp_dir("algeon-datafusion-native-runtime-aggregate-filters");
     let path = dir.join("input.parquet");
     write_case_branch_input_parquet(&path);
@@ -874,27 +874,17 @@ async fn native_runtime_aggregate_filters_limit_where_arguments_are_checked() {
             "SELECT SUM(CAST(big AS INT)) FILTER (WHERE big BETWEEN -2147483648 AND 2147483647) AS s FROM bench",
         ),
         (
+            "grouped-divisor-guarded-by-filter",
+            "SELECT ok, SUM(num / den) FILTER (WHERE den <> 0) AS s, COUNT(*) AS n FROM bench \
+             GROUP BY ok ORDER BY ok",
+        ),
+        (
             "case-in-a-filtered-argument",
             "SELECT SUM(CASE WHEN ok THEN num / den ELSE 0 END) FILTER (WHERE den <> 0) AS s FROM bench",
         ),
     ] {
         assert_native_matches_cpu(&path, name, sql).await;
     }
-
-    // With GROUP BY, DataFusion evaluates the argument on every row and fails on row 2. Native evaluation applies
-    // the filter as it does without GROUP BY, which the CPU side spells as a CASE.
-    let grouped = "SELECT ok, SUM(num / den) FILTER (WHERE den <> 0) AS s, COUNT(*) AS n FROM bench \
-                   GROUP BY ok ORDER BY ok";
-    let cpu_plan = sql_plan(&path, SessionConfig::new(), grouped).await;
-    collect(cpu_plan, Arc::new(TaskContext::default())).await.expect_err("DataFusion divides on every grouped row");
-    assert_native_matches_cpu_of(
-        &path,
-        "grouped-divisor-guarded-by-filter",
-        grouped,
-        "SELECT ok, SUM(CASE WHEN den <> 0 THEN num / den END) FILTER (WHERE den <> 0) AS s, COUNT(*) AS n \
-         FROM bench GROUP BY ok ORDER BY ok",
-    )
-    .await;
 
     for (name, sql) in [
         ("kept-zero-divisor", "SELECT SUM(num / den) FILTER (WHERE row_id <= 2) AS s FROM bench"),
@@ -1553,9 +1543,10 @@ async fn native_runtime_decimal_division_matches_cpu() {
         ),
         (
             "case-guarded-literal-divisor",
-            "SELECT row_id, CASE WHEN row_id <> 4 THEN big_over / CAST(3 AS DECIMAL(3, 2)) END AS q FROM bench ORDER BY row_id",
+            "SELECT row_id, CASE WHEN row_id <> 4 THEN big_over / CAST(0.01 AS DECIMAL(3, 2)) END AS q FROM bench ORDER BY row_id",
         ),
         ("dividend-scaling-at-the-i128-limit", "SELECT row_id, big_ok / rate_nonzero AS q FROM bench ORDER BY row_id"),
+        ("dividend-scaling-beyond-i128", "SELECT row_id, big_over / rate_nonzero AS q FROM bench ORDER BY row_id"),
         (
             "overflowing-dividend-under-a-null-divisor",
             "SELECT row_id, big_over / rate_null AS q FROM bench ORDER BY row_id",
@@ -1592,15 +1583,20 @@ async fn native_runtime_decimal_join_residuals_match_cpu_without_host_boundaries
              ORDER BY l.row_id",
         ),
         (
-            "cross-input-case-guards-scaling-overflow",
+            "cross-input-case-guards-quotient-overflow",
             "SELECT l.row_id FROM bench l JOIN bench r ON l.row_id = r.row_id \
-             AND CASE WHEN r.row_id <> 4 THEN l.big_over / r.rate_nonzero END > 0 \
+             AND CASE WHEN r.row_id <> 4 THEN l.big_over / (r.rate_nonzero / r.rate_nonzero / 1000) END > 0 \
              ORDER BY l.row_id",
         ),
         (
-            "unmatched-overflowing-dividend",
+            "scaled-dividend-beyond-i128",
             "SELECT l.row_id FROM bench l JOIN bench r ON l.row_id = r.row_id \
-             AND r.row_id <> 4 AND l.big_over / r.rate_nonzero > 0 ORDER BY l.row_id",
+             AND l.big_over / r.rate_nonzero < 0 ORDER BY l.row_id",
+        ),
+        (
+            "unmatched-overflowing-quotient",
+            "SELECT l.row_id FROM bench l JOIN bench r ON l.row_id = r.row_id \
+             AND r.row_id <> 4 AND l.big_over / (r.rate_nonzero / r.rate_nonzero / 1000) > 0 ORDER BY l.row_id",
         ),
     ] {
         let cpu = cpu_sql_output(&path, sql).await;
@@ -1619,9 +1615,9 @@ async fn native_runtime_decimal_join_residuals_match_cpu_without_host_boundaries
              AND l.amount / r.rate_zero > 0",
         ),
         (
-            "active-scaling-overflow",
+            "active-quotient-overflow",
             "SELECT l.row_id FROM bench l JOIN bench r ON l.row_id = r.row_id \
-             AND CASE WHEN r.row_id > 0 THEN l.big_over / r.rate_nonzero END > 0",
+             AND CASE WHEN r.row_id > 0 THEN l.big_over / (r.rate_nonzero / r.rate_nonzero / 1000) END > 0",
         ),
     ] {
         assert_native_fails_like_cpu(&path, name, sql).await;
@@ -1887,10 +1883,10 @@ async fn native_runtime_decimal_division_failures_fail_the_query_like_cpu() {
             "zero-divisor-in-an-active-case-branch",
             "SELECT row_id, CASE WHEN row_id >= 2 THEN amount / rate_zero END AS q FROM bench",
         ),
-        ("dividend-scaling-overflow", "SELECT row_id, big_over / rate_nonzero AS q FROM bench"),
+        ("quotient-overflow", "SELECT row_id, big_over / CAST(0.01 AS DECIMAL(12, 2)) AS q FROM bench"),
         (
-            "dividend-scaling-overflow-in-an-active-case-branch",
-            "SELECT row_id, CASE WHEN row_id >= 4 THEN big_over / CAST(3 AS DECIMAL(3, 2)) END AS q FROM bench",
+            "quotient-overflow-in-an-active-case-branch",
+            "SELECT row_id, CASE WHEN row_id >= 4 THEN big_over / CAST(0.01 AS DECIMAL(12, 2)) END AS q FROM bench",
         ),
     ] {
         assert_native_fails_like_cpu(&path, name, sql).await;

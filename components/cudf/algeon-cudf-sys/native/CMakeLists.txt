@@ -269,6 +269,7 @@ add_library(
   src/join_left_match.cu
   src/unary.cpp
   src/binary.cpp
+  src/decimal_arithmetic.cu
   src/reduction.cpp
   src/concatenate.cpp
   src/reshape.cpp

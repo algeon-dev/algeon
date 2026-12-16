@@ -144,7 +144,7 @@ parquet = { workspace = true, features = ["arrow"] }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, optional = true }
 prost = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["json"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json"], optional = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
