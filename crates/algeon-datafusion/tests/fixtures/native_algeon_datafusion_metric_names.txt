@@ -59,6 +59,9 @@ row_groups_selected
 read_columns
 retry_count
 retry_resource_exhausted_count
+host_spilled_batches
+host_spilled_bytes
+host_restored_bytes
 dynamic_filter_produced_count
 dynamic_filter_skipped_count
 dynamic_filter_applied_count
@@ -95,5 +98,8 @@ chunk_operator_time
 final_merge_time
 final_sort_time
 materialization_time
+host_spill_time
+host_restore_time
+host_pin_time
 native_plan_task_mapping_rows
 attempt_report_rows

@@ -33,6 +33,7 @@ pub(super) fn write_native_memory_policy_metadata(
         profile_name,
         profile_source,
         device_budget,
+        host_spill_limit_bytes,
         max_source_chunk_bytes,
         max_row_groups_per_chunk,
         max_retry_attempts,
@@ -45,6 +46,7 @@ pub(super) fn write_native_memory_policy_metadata(
     let device_budget_bytes =
         resolved_device_capacity_bytes.map_or_else(|| device_budget.to_string(), |bytes| bytes.to_string());
     push_line(output, format_args!("# tpch_benchmark_native_device_budget_bytes={device_budget_bytes}"));
+    push_line(output, format_args!("# tpch_benchmark_native_host_spill_limit_bytes={host_spill_limit_bytes}"));
     push_line(output, format_args!("# tpch_benchmark_native_max_source_chunk_bytes={max_source_chunk_bytes}"));
     push_line(output, format_args!("# tpch_benchmark_native_max_row_groups_per_chunk={max_row_groups_per_chunk}"));
     push_line(output, format_args!("# tpch_benchmark_native_max_retry_attempts={max_retry_attempts}"));

@@ -214,7 +214,7 @@ pub async fn tpch_datafusion_execution_workload_items_with_optimizer_config(
     session_config: SessionConfig,
     optimizer_config: AlgeonNativeOptimizerConfig,
 ) -> WorkloadResult<Vec<NativeDataFusionExecutionWorkloadItem>> {
-    let backend = build_report_gpu_backend(optimizer_config, GpuDeviceMemoryLimit::default())?;
+    let backend = build_report_gpu_backend(optimizer_config, GpuDeviceMemoryLimit::default(), 0)?;
     let items: WorkloadResult<Vec<NativeDataFusionExecutionWorkloadItem>> = async {
         let builder = SessionStateBuilder::new_with_default_features().with_config(session_config);
         let builder = backend.install_on(builder).map_err(|error| DataFusionError::External(Box::new(error)))?;

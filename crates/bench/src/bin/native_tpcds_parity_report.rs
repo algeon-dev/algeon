@@ -68,6 +68,7 @@ async fn write_parity_report(dir: &std::path::Path, output: &mut impl Write) -> 
         tpcds_native_report_session_config(),
         optimizer_config,
         device_memory_limit,
+        profile.host_spill_limit_bytes,
         query_filter.as_deref(),
         external_oracles,
         tolerance,

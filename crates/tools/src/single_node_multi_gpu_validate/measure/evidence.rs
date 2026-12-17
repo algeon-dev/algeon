@@ -242,6 +242,7 @@ pub(super) fn device_configurations(backend: &AlgeonGpuBackend) -> Vec<DeviceCon
             physical_total_bytes: record.physical_total_bytes,
             capacity_bytes: record.capacity_bytes,
             cache_cap_bytes: record.resource_profile.cache_cap_bytes,
+            host_spill_limit_bytes: record.resource_profile.host_spill_limit_bytes,
             install_telemetry: record.install_telemetry,
             max_active_attempts: record.max_active_attempts,
             stream_pool_size: record.stream_pool_size,

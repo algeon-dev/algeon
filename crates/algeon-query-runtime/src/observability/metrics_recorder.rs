@@ -528,6 +528,17 @@ impl MetricsRecorder {
         self.apply(QueryMetrics::record_retry_resource_exhausted);
     }
 
+    /// Records one batch moved from device memory to pinned host memory; see
+    /// [`QueryMetrics::record_host_spill`].
+    pub fn record_host_spill(&self, bytes: u64, copy_time: Duration, pin_time: Duration) {
+        self.apply(|metrics| metrics.record_host_spill(bytes, copy_time, pin_time));
+    }
+
+    /// Records one batch copied from pinned host memory back to device memory.
+    pub fn record_host_restore(&self, bytes: u64, elapsed: Duration) {
+        self.apply(|metrics| metrics.record_host_restore(bytes, elapsed));
+    }
+
     /// Records one failed unit of work that a bounded retry boundary replaced
     /// with smaller units.
     pub fn record_unit_shrink(&self) {

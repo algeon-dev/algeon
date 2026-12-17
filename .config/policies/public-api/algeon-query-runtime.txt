@@ -308,6 +308,12 @@ pub query_runtime::metrics::QueryMetrics::graph_algorithm_runtime_rows: alloc::v
 pub query_runtime::metrics::QueryMetrics::graph_claim_calibration_rows: alloc::vec::Vec<query_runtime::observability::graph_observation::GraphMeasuredPeakRow>
 pub query_runtime::metrics::QueryMetrics::hash_join_build_count: u64
 pub query_runtime::metrics::QueryMetrics::hash_join_hash_table_bytes: u64
+pub query_runtime::metrics::QueryMetrics::host_pin_time: core::time::Duration
+pub query_runtime::metrics::QueryMetrics::host_restore_time: core::time::Duration
+pub query_runtime::metrics::QueryMetrics::host_restored_bytes: u64
+pub query_runtime::metrics::QueryMetrics::host_spill_time: core::time::Duration
+pub query_runtime::metrics::QueryMetrics::host_spilled_batches: u64
+pub query_runtime::metrics::QueryMetrics::host_spilled_bytes: u64
 pub query_runtime::metrics::QueryMetrics::input_batches: u64
 pub query_runtime::metrics::QueryMetrics::input_rows: u64
 pub query_runtime::metrics::QueryMetrics::join_gather_map_bytes: u64
@@ -394,6 +400,8 @@ pub fn query_runtime::metrics::QueryMetrics::record_compiled_pipeline_host_arrow
 pub fn query_runtime::metrics::QueryMetrics::record_compiled_pipeline_task_execution(&mut self, impl alloc::string::ToString, impl core::convert::Into<alloc::string::String>)
 pub fn query_runtime::metrics::QueryMetrics::record_compiled_pipeline_task_mapping(&mut self, impl alloc::string::ToString, impl core::convert::Into<alloc::string::String>, core::option::Option<impl core::convert::Into<query_planning::correlation::PlanNodeId>>)
 pub fn query_runtime::metrics::QueryMetrics::record_compiled_pipeline_tasks_executed(&mut self, u64)
+pub fn query_runtime::metrics::QueryMetrics::record_host_restore(&mut self, u64, core::time::Duration)
+pub fn query_runtime::metrics::QueryMetrics::record_host_spill(&mut self, u64, core::time::Duration, core::time::Duration)
 pub fn query_runtime::metrics::QueryMetrics::record_retry_resource_exhausted(&mut self)
 pub fn query_runtime::metrics::QueryMetrics::record_task_elapsed(&mut self, impl alloc::string::ToString, impl core::convert::Into<alloc::string::String>, core::time::Duration)
 pub fn query_runtime::metrics::QueryMetrics::record_unit_shrink(&mut self)
@@ -1037,6 +1045,8 @@ pub fn query_runtime::observability::MetricsRecorder::record_graph_claim_calibra
 pub fn query_runtime::observability::MetricsRecorder::record_graph_claim_calibration_measurement(&self, query_planning::plan::core::NodeId, query_planning::plan::graph_algorithm::definition::GraphAlgorithm, core::option::Option<u64>, query_runtime::observability::graph_observation::GraphMeasuredPeakProvenance)
 pub fn query_runtime::observability::MetricsRecorder::record_hash_join_build(&self)
 pub fn query_runtime::observability::MetricsRecorder::record_hash_join_hash_table_bytes(&self, u64)
+pub fn query_runtime::observability::MetricsRecorder::record_host_restore(&self, u64, core::time::Duration)
+pub fn query_runtime::observability::MetricsRecorder::record_host_spill(&self, u64, core::time::Duration, core::time::Duration)
 pub fn query_runtime::observability::MetricsRecorder::record_host_to_device_upload(&self, u64, u64)
 pub fn query_runtime::observability::MetricsRecorder::record_input_batch(&self, u64)
 pub fn query_runtime::observability::MetricsRecorder::record_join_strategy_decision(&self, impl alloc::string::ToString, &alloc::collections::btree::map::BTreeMap<&'static str, alloc::string::String>)
@@ -1793,6 +1803,7 @@ pub query_runtime::runtime::DeviceResourceProfile::cache_cap_bytes: u64
 pub query_runtime::runtime::DeviceResourceProfile::default_query_limit_bytes: u64
 pub query_runtime::runtime::DeviceResourceProfile::device_capabilities: query_runtime::runtime::DeviceCapabilities
 pub query_runtime::runtime::DeviceResourceProfile::device_ordinal: usize
+pub query_runtime::runtime::DeviceResourceProfile::host_spill_limit_bytes: u64
 pub query_runtime::runtime::DeviceResourceProfile::managed_capacity_bytes: u64
 pub query_runtime::runtime::DeviceResourceProfile::max_active_attempts: usize
 pub query_runtime::runtime::DeviceResourceProfile::root_lane_count: usize
@@ -1801,6 +1812,7 @@ pub query_runtime::runtime::DeviceResourceProfile::source_work_per_attempt: usiz
 pub query_runtime::runtime::DeviceResourceProfile::stream_pool_size: usize
 pub query_runtime::runtime::DeviceResourceProfile::worker_job_capacity: usize
 impl query_runtime::runtime::DeviceResourceProfile
+pub fn query_runtime::runtime::DeviceResourceProfile::host_spill_attempt_limit_bytes(&self) -> u64
 pub fn query_runtime::runtime::DeviceResourceProfile::query_share_bytes(&self) -> u64
 pub struct query_runtime::runtime::DeviceTelemetrySnapshot
 pub query_runtime::runtime::DeviceTelemetrySnapshot::cuda_free_bytes: core::option::Option<u64>
@@ -1905,6 +1917,7 @@ pub fn query_runtime::runtime::GpuBackendDeviceConfig::default_query_limit_bytes
 pub fn query_runtime::runtime::GpuBackendDeviceConfig::device_capabilities(&self) -> &query_runtime::runtime::DeviceCapabilities
 pub fn query_runtime::runtime::GpuBackendDeviceConfig::device_ordinal(&self) -> usize
 pub fn query_runtime::runtime::GpuBackendDeviceConfig::homogeneous(impl core::iter::traits::collect::IntoIterator<Item = usize>, &query_runtime::runtime::GpuBackendDeviceProfile, query_runtime::runtime::GpuMemoryOwnership) -> alloc::vec::Vec<Self>
+pub fn query_runtime::runtime::GpuBackendDeviceConfig::host_spill_limit_bytes(&self) -> u64
 pub fn query_runtime::runtime::GpuBackendDeviceConfig::install_telemetry(&self) -> bool
 pub fn query_runtime::runtime::GpuBackendDeviceConfig::max_active_attempts(&self) -> usize
 pub fn query_runtime::runtime::GpuBackendDeviceConfig::memory_limit(&self) -> query_runtime::runtime::GpuDeviceMemoryLimit
@@ -1926,6 +1939,7 @@ pub fn query_runtime::runtime::GpuBackendDeviceProfile::default_query_limit_byte
 pub fn query_runtime::runtime::GpuBackendDeviceProfile::derived_installation_bounds(&self) -> query_planning::error::Result<query_runtime::runtime::GpuBackendDeviceInstallationBounds>
 pub fn query_runtime::runtime::GpuBackendDeviceProfile::device_capabilities(&self) -> &query_runtime::runtime::DeviceCapabilities
 pub fn query_runtime::runtime::GpuBackendDeviceProfile::device_ordinal(&self) -> usize
+pub fn query_runtime::runtime::GpuBackendDeviceProfile::host_spill_limit_bytes(&self) -> u64
 pub fn query_runtime::runtime::GpuBackendDeviceProfile::install_telemetry(&self) -> bool
 pub fn query_runtime::runtime::GpuBackendDeviceProfile::installation_bounds(&self) -> core::option::Option<query_runtime::runtime::GpuBackendDeviceInstallationBounds>
 pub fn query_runtime::runtime::GpuBackendDeviceProfile::max_active_attempts(&self) -> usize
@@ -1937,6 +1951,7 @@ pub fn query_runtime::runtime::GpuBackendDeviceProfile::with_cache_cap_bytes(sel
 pub fn query_runtime::runtime::GpuBackendDeviceProfile::with_default_query_limit_bytes(self, u64) -> Self
 pub fn query_runtime::runtime::GpuBackendDeviceProfile::with_derived_installation_bounds(self, usize) -> Self
 pub fn query_runtime::runtime::GpuBackendDeviceProfile::with_device_capabilities(self, query_runtime::runtime::DeviceCapabilities) -> Self
+pub fn query_runtime::runtime::GpuBackendDeviceProfile::with_host_spill_limit_bytes(self, u64) -> Self
 pub fn query_runtime::runtime::GpuBackendDeviceProfile::with_installation_bounds(self, query_runtime::runtime::GpuBackendDeviceInstallationBounds) -> Self
 pub fn query_runtime::runtime::GpuBackendDeviceProfile::with_max_active_attempts(self, usize) -> Self
 pub fn query_runtime::runtime::GpuBackendDeviceProfile::with_memory_limit(self, query_runtime::runtime::GpuDeviceMemoryLimit) -> Self

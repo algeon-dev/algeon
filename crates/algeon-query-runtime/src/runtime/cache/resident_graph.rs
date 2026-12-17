@@ -1255,6 +1255,7 @@ mod tests {
             worker_job_capacity: 2,
             device_capabilities: DeviceCapabilities::default(),
             cache_cap_bytes: CACHE_CAP_BYTES,
+            host_spill_limit_bytes: 0,
         })
         .expect("cache test profile must resolve");
         let ledger = DeviceLedger::new(profile);
@@ -1401,6 +1402,7 @@ mod tests {
             worker_job_capacity: 2,
             device_capabilities: DeviceCapabilities::default(),
             cache_cap_bytes: CACHE_CAP_BYTES,
+            host_spill_limit_bytes: 0,
         })
         .expect("shared cache test profile must resolve");
         let ledger = DeviceLedger::new(profile);

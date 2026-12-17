@@ -45,7 +45,7 @@ fn run_start_line_renders_unobservable_facts_as_unknown_not_defaults() {
     assert!(line.contains(" kvikio_compat_mode=unknown kvikio_threads=unknown kvikio_task_size_bytes=unknown "));
     assert!(line.contains(" dataset_mode=sf100_external query_count=2 warmups=1 iterations=3 "));
     assert!(line.contains(
-        " native_profile=custom profile_source=direct_config device_budget=15032385536 query_cap_bytes=15032385536 "
+        " native_profile=custom profile_source=direct_config device_budget=15032385536 query_cap_bytes=15032385536 host_spill_limit_bytes=0 "
     ));
     assert!(line.contains(" max_source_chunk_bytes=536870912 max_row_groups_per_chunk=1 "));
     assert!(line.contains(" source_chunk_planning_mode=conservative max_source_reads_in_flight=2"));

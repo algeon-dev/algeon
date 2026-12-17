@@ -463,6 +463,7 @@ impl DeviceLedger {
             stream_pool_size: slots,
             worker_job_capacity: slots,
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
         })
         .expect("test ledger profile must resolve");
         Self::new(profile)
@@ -1759,6 +1760,7 @@ mod tests {
             stream_pool_size: slots,
             worker_job_capacity: slots,
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
         })
         .expect("test profile must resolve")
     }
@@ -1783,6 +1785,7 @@ mod tests {
             stream_pool_size: slots,
             worker_job_capacity: slots,
             cache_cap_bytes,
+            host_spill_limit_bytes: 0,
         })
         .expect("test profile must resolve")
     }

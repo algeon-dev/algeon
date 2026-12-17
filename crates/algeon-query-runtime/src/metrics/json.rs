@@ -141,6 +141,9 @@ impl QueryMetrics {
             "read_columns" => json!(self.read_columns),
             "retry_count" => json!(self.retry_count),
             "retry_resource_exhausted_count" => json!(self.retry_resource_exhausted_count),
+            "host_spilled_batches" => json!(self.host_spilled_batches),
+            "host_spilled_bytes" => json!(self.host_spilled_bytes),
+            "host_restored_bytes" => json!(self.host_restored_bytes),
             "dynamic_filter_produced_count" => json!(self.dynamic_filter_produced_count),
             "dynamic_filter_skipped_count" => json!(self.dynamic_filter_skipped_count),
             "dynamic_filter_applied_count" => json!(self.dynamic_filter_applied_count),
@@ -189,6 +192,9 @@ impl QueryMetrics {
             "final_merge_time" => json!(duration_ns(self.final_merge_time)),
             "final_sort_time" => json!(duration_ns(self.final_sort_time)),
             "materialization_time" => json!(duration_ns(self.materialization_time)),
+            "host_spill_time" => json!(duration_ns(self.host_spill_time)),
+            "host_restore_time" => json!(duration_ns(self.host_restore_time)),
+            "host_pin_time" => json!(duration_ns(self.host_pin_time)),
             _ => return None,
         })
     }

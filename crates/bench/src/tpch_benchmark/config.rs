@@ -18,6 +18,9 @@ use crate::{gpu_backend::build_installed_gpu_backend, report_workload::Relationa
 pub(super) const ALGEON_TPCH_BENCH_NATIVE_PROFILE_ENV: &str = "ALGEON_TPCH_BENCH_NATIVE_PROFILE";
 pub(super) const ALGEON_TPCH_BENCH_NATIVE_DEVICE_BUDGET_BYTES_ENV: &str =
     "ALGEON_TPCH_BENCH_NATIVE_DEVICE_BUDGET_BYTES";
+/// Device profile `host_spill_limit_bytes` of the benchmark backend; unset keeps 0.
+pub(super) const ALGEON_TPCH_BENCH_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV: &str =
+    "ALGEON_TPCH_BENCH_NATIVE_HOST_SPILL_LIMIT_BYTES";
 pub(super) const ALGEON_TPCH_BENCH_NATIVE_MAX_SOURCE_CHUNK_BYTES_ENV: &str =
     "ALGEON_TPCH_BENCH_NATIVE_MAX_SOURCE_CHUNK_BYTES";
 pub(super) const ALGEON_TPCH_BENCH_NATIVE_MAX_ROW_GROUPS_PER_CHUNK_ENV: &str =
@@ -209,6 +212,7 @@ impl NativeTpchBenchmarkConfig {
         let backend = build_installed_gpu_backend(
             optimizer_config,
             self.native_memory_policy.device_budget.memory_limit(),
+            self.native_memory_policy.host_spill_limit_bytes,
             self.max_source_reads_in_flight,
             NATIVE_MAX_ACTIVE_ATTEMPTS,
             AlgeonGpuExecutionMode::NativeRequired,
@@ -360,6 +364,7 @@ pub(super) struct NativeTpchMemoryPolicy {
     pub(super) profile_name: &'static str,
     pub(super) profile_source: &'static str,
     pub(super) device_budget: NativeTpchDeviceBudget,
+    pub(super) host_spill_limit_bytes: u64,
     pub(super) max_source_chunk_bytes: u64,
     pub(super) max_row_groups_per_chunk: usize,
     pub(super) max_retry_attempts: usize,
@@ -381,6 +386,7 @@ impl NativeTpchMemoryPolicy {
             profile_name: TPCH_NATIVE_PROFILE_CUSTOM,
             profile_source: "direct_config",
             device_budget,
+            host_spill_limit_bytes: 0,
             max_source_chunk_bytes,
             max_row_groups_per_chunk,
             max_retry_attempts,
@@ -394,6 +400,7 @@ impl NativeTpchMemoryPolicy {
             profile_name: profile.profile_name,
             profile_source: profile.profile_source,
             device_budget: profile.device_budget,
+            host_spill_limit_bytes: profile.host_spill_limit_bytes,
             max_source_chunk_bytes: profile.max_source_chunk_bytes,
             max_row_groups_per_chunk: profile.max_row_groups_per_chunk,
             max_retry_attempts: profile.max_retry_attempts,
@@ -422,6 +429,7 @@ impl Default for NativeTpchMemoryPolicy {
             profile_name: TPCH_NATIVE_PROFILE_CONSERVATIVE,
             profile_source: "default",
             device_budget: NativeTpchDeviceBudget::Automatic,
+            host_spill_limit_bytes: 0,
             max_source_chunk_bytes: DEFAULT_NATIVE_MAX_SOURCE_CHUNK_BYTES,
             max_row_groups_per_chunk: DEFAULT_NATIVE_MAX_ROW_GROUPS_PER_CHUNK,
             max_retry_attempts: DEFAULT_NATIVE_MAX_RETRY_ATTEMPTS,
@@ -436,6 +444,7 @@ pub(super) struct NativeTpchProfileSettings {
     pub(super) profile_name: &'static str,
     pub(super) profile_source: &'static str,
     pub(super) device_budget: NativeTpchDeviceBudget,
+    pub(super) host_spill_limit_bytes: u64,
     pub(super) max_source_chunk_bytes: u64,
     pub(super) max_row_groups_per_chunk: usize,
     pub(super) max_retry_attempts: usize,
@@ -449,6 +458,7 @@ impl NativeTpchProfileSettings {
             profile_name: base.name,
             profile_source: base.source,
             device_budget: base.device_budget,
+            host_spill_limit_bytes: base.host_spill_limit_bytes,
             max_source_chunk_bytes: base.max_source_chunk_bytes,
             max_row_groups_per_chunk: base.max_row_groups_per_chunk,
             max_retry_attempts: base.max_retry_attempts,
@@ -463,6 +473,7 @@ struct NativeTpchProfileBase {
     name: &'static str,
     source: &'static str,
     device_budget: NativeTpchDeviceBudget,
+    host_spill_limit_bytes: u64,
     max_source_chunk_bytes: u64,
     max_row_groups_per_chunk: usize,
     max_retry_attempts: usize,
@@ -483,12 +494,14 @@ pub(super) fn native_tpch_profile_settings_with_env(
     let base = native_tpch_profile_base(requested_profile.as_deref())?;
     let mut resolved = NativeTpchProfileSettings::from_base(base);
     let device_budget_bytes = get(ALGEON_TPCH_BENCH_NATIVE_DEVICE_BUDGET_BYTES_ENV);
+    let host_spill_limit_bytes = get(ALGEON_TPCH_BENCH_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV);
     let max_source_chunk_bytes = get(ALGEON_TPCH_BENCH_NATIVE_MAX_SOURCE_CHUNK_BYTES_ENV);
     let max_row_groups_per_chunk = get(ALGEON_TPCH_BENCH_NATIVE_MAX_ROW_GROUPS_PER_CHUNK_ENV);
     let max_retry_attempts = get(ALGEON_TPCH_BENCH_NATIVE_MAX_RETRY_ATTEMPTS_ENV);
     let min_retry_chunk_row_groups = get(ALGEON_TPCH_BENCH_NATIVE_MIN_RETRY_CHUNK_ROW_GROUPS_ENV);
     let source_chunk_planning_mode = get(ALGEON_TPCH_BENCH_NATIVE_SOURCE_CHUNK_PLANNING_MODE_ENV);
     let had_override = device_budget_bytes.is_some()
+        || host_spill_limit_bytes.is_some()
         || max_source_chunk_bytes.is_some()
         || max_row_groups_per_chunk.is_some()
         || max_retry_attempts.is_some()
@@ -499,6 +512,10 @@ pub(super) fn native_tpch_profile_settings_with_env(
         resolved.device_budget = NativeTpchDeviceBudget::Explicit {
             bytes: parse_env_u64_value(ALGEON_TPCH_BENCH_NATIVE_DEVICE_BUDGET_BYTES_ENV, value)?,
         };
+    }
+    if let Some(value) = host_spill_limit_bytes {
+        resolved.host_spill_limit_bytes =
+            parse_env_u64_value(ALGEON_TPCH_BENCH_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV, value)?;
     }
     if let Some(value) = max_source_chunk_bytes {
         resolved.max_source_chunk_bytes =
@@ -565,6 +582,7 @@ fn native_tpch_profile_base(profile: Option<&str>) -> DataFusionResult<NativeTpc
             name: TPCH_NATIVE_PROFILE_CONSERVATIVE,
             source: "default",
             device_budget: NativeTpchDeviceBudget::Automatic,
+            host_spill_limit_bytes: 0,
             max_source_chunk_bytes: DEFAULT_NATIVE_MAX_SOURCE_CHUNK_BYTES,
             max_row_groups_per_chunk: DEFAULT_NATIVE_MAX_ROW_GROUPS_PER_CHUNK,
             max_retry_attempts: DEFAULT_NATIVE_MAX_RETRY_ATTEMPTS,
@@ -575,6 +593,7 @@ fn native_tpch_profile_base(profile: Option<&str>) -> DataFusionResult<NativeTpc
             name: TPCH_NATIVE_PROFILE_SF100_GPU_THROUGHPUT,
             source: "env_profile",
             device_budget: NativeTpchDeviceBudget::Automatic,
+            host_spill_limit_bytes: 0,
             max_source_chunk_bytes: TPCH_SF100_GPU_THROUGHPUT_MAX_SOURCE_CHUNK_BYTES,
             max_row_groups_per_chunk: TPCH_SF100_GPU_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK,
             max_retry_attempts: DEFAULT_NATIVE_MAX_RETRY_ATTEMPTS,
@@ -589,6 +608,7 @@ fn native_tpch_profile_base(profile: Option<&str>) -> DataFusionResult<NativeTpc
 
 fn same_tpch_profile_values(profile: &NativeTpchProfileSettings, base: NativeTpchProfileBase) -> bool {
     profile.device_budget == base.device_budget
+        && profile.host_spill_limit_bytes == base.host_spill_limit_bytes
         && profile.max_source_chunk_bytes == base.max_source_chunk_bytes
         && profile.max_row_groups_per_chunk == base.max_row_groups_per_chunk
         && profile.max_retry_attempts == base.max_retry_attempts

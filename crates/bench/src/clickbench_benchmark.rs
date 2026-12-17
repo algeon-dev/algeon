@@ -269,7 +269,11 @@ async fn run_benchmark(
                 &config.native_profile,
             ))
             .expect("native ClickBench session installs the native rule");
-        Some(build_report_gpu_backend(optimizer_config, config.native_device_memory_limit)?)
+        Some(build_report_gpu_backend(
+            optimizer_config,
+            config.native_device_memory_limit,
+            config.native_profile.host_spill_limit_bytes,
+        )?)
     };
     let rows = measure_queries(config, layout, backend.as_ref()).await;
     let kvikio = backend.as_ref().and_then(AlgeonGpuBackend::kvikio_process_config);
@@ -836,6 +840,12 @@ impl BenchmarkReport {
         .unwrap();
         writeln!(
             output,
+            "# clickbench_benchmark_native_host_spill_limit_bytes={}",
+            self.config.native_profile.host_spill_limit_bytes
+        )
+        .unwrap();
+        writeln!(
+            output,
             "# clickbench_benchmark_native_max_source_chunk_bytes={}",
             self.config.native_profile.max_source_chunk_bytes
         )
@@ -1111,6 +1121,7 @@ mod tests {
                 profile_name: CLICKBENCH_NATIVE_PROFILE_GPU_THROUGHPUT,
                 profile_source: "env_profile",
                 device_budget_bytes: CLICKBENCH_GPU_THROUGHPUT_DEVICE_BUDGET_BYTES,
+                host_spill_limit_bytes: 0,
                 max_source_chunk_bytes: CLICKBENCH_GPU_THROUGHPUT_MAX_SOURCE_CHUNK_BYTES,
                 max_row_groups_per_chunk: CLICKBENCH_GPU_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK,
                 max_retry_attempts: SourceChunking::DEFAULT_MAX_RETRY_ATTEMPTS.get(),
@@ -1196,6 +1207,7 @@ mod tests {
                 clickbench_report_session_config(),
                 optimizer_config,
                 device_memory_limit,
+                config.native_profile.host_spill_limit_bytes,
                 Some(&["q03"]),
                 None,
             )

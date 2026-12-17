@@ -21,7 +21,7 @@ BASE_COLUMNS = [
     "speedup_vs_cpu", "resident_dataframe_peak_bytes", "allocator_high_water_bytes",
     "max_task_observed_peak_bytes", "max_task_retained_bytes",
     "runtime_operator_class", "retry_count", "retry_resource_exhausted_count",
-    "source_read_time_ms", "operator_time_ms", "final_merge_time_ms",
+    "host_spilled_bytes", "source_read_time_ms", "operator_time_ms", "final_merge_time_ms",
     "final_sort_time_ms", "materialization_time_ms",
 ]
 
@@ -34,7 +34,8 @@ DEFAULTS = {
     "resident_dataframe_peak_bytes": "none", "allocator_high_water_bytes": "none",
     "max_task_observed_peak_bytes": "none", "max_task_retained_bytes": "none",
     "runtime_operator_class": "source", "retry_count": "0",
-    "retry_resource_exhausted_count": "0", "source_read_time_ms": "none",
+    "retry_resource_exhausted_count": "0", "host_spilled_bytes": "0",
+    "source_read_time_ms": "none",
     "operator_time_ms": "none", "final_merge_time_ms": "none",
     "final_sort_time_ms": "none", "materialization_time_ms": "none",
     "planning_outcome": "selected", "post_native_execution_path": "native",
@@ -267,6 +268,15 @@ class TpchBenchReviewTest(unittest.TestCase):
         records, _ = module.summarize({}, rows, 2.0)
         self.assertEqual((records[0]["plan"], records[0]["exec"]), (1.5, 3.5))
         self.assertIn("plan=1.5ms exec=3.5ms", module.flagged_detail_text(records[0]))
+
+    def test_flagged_detail_reports_host_spilled_bytes(self) -> None:
+        module = load_module()
+        rows = [
+            make_row(query_id="q01", parity_status="mismatched", cpu_wall_ms="20", native_wall_ms="5",
+                     speedup_vs_cpu="4", host_spilled_bytes=str(3 * 1024 ** 3)),
+        ]
+        records, _ = module.summarize({}, rows, 2.0)
+        self.assertIn("host_spilled=3.00GiB", module.flagged_detail_text(records[0]))
 
     def test_tsv_without_planning_boundary_or_split_columns_is_rejected(self) -> None:
         rows = [make_row(query_id="q01", cpu_wall_ms="20", native_wall_ms="5", speedup_vs_cpu="4")]

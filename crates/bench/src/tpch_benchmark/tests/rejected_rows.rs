@@ -41,6 +41,7 @@ fn benchmark_report_header_and_not_selected_rows_are_stable() {
     assert!(text.contains("# tpch_benchmark_native_profile_source=default\n"));
     assert!(text.contains("# tpch_benchmark_native_device_budget_policy=automatic\n"));
     assert!(text.contains("# tpch_benchmark_native_device_budget_bytes=automatic\n"));
+    assert!(text.contains("# tpch_benchmark_native_host_spill_limit_bytes=0\n"));
     assert!(text.contains("# tpch_benchmark_native_max_source_chunk_bytes=536870912\n"));
     assert!(text.contains("# tpch_benchmark_native_source_chunk_planning_mode=conservative\n"));
     assert!(text.contains("# tpch_benchmark_native_max_source_reads_in_flight=2\n"));

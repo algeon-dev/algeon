@@ -83,7 +83,7 @@ impl RunProvenance {
 pub(super) fn run_start_line(config: &NativeTpchBenchmarkConfig, provenance: &RunProvenance) -> String {
     let policy = config.native_memory_policy;
     let mut line = format!(
-        "[native_tpch_benchmark] stage=run_start revision={} worktree_dirty={} cudf_source_revision={} cudf_source_dirty={} cudf_install_lib_mtime_unix={} rust_profile={} driver_version={} cpu_model={} cpu_logical={} cpu_profile={} cpu_target_partitions={} native_target_partitions={} fd_soft_limit={} kvikio_compat_mode={} kvikio_threads={} kvikio_task_size_bytes={} dataset_mode={} query_count={} warmups={} iterations={} native_profile={} profile_source={} device_budget={} query_cap_bytes={} max_source_chunk_bytes={} max_row_groups_per_chunk={} source_chunk_planning_mode={} max_source_reads_in_flight={} max_active_attempts={}",
+        "[native_tpch_benchmark] stage=run_start revision={} worktree_dirty={} cudf_source_revision={} cudf_source_dirty={} cudf_install_lib_mtime_unix={} rust_profile={} driver_version={} cpu_model={} cpu_logical={} cpu_profile={} cpu_target_partitions={} native_target_partitions={} fd_soft_limit={} kvikio_compat_mode={} kvikio_threads={} kvikio_task_size_bytes={} dataset_mode={} query_count={} warmups={} iterations={} native_profile={} profile_source={} device_budget={} query_cap_bytes={} host_spill_limit_bytes={} max_source_chunk_bytes={} max_row_groups_per_chunk={} source_chunk_planning_mode={} max_source_reads_in_flight={} max_active_attempts={}",
         unknown_or(provenance.revision.as_deref()),
         unknown_or(provenance.worktree_dirty.map(|dirty| dirty.to_string()).as_deref()),
         unknown_or(provenance.cudf_source_revision.as_deref()),
@@ -108,6 +108,7 @@ pub(super) fn run_start_line(config: &NativeTpchBenchmarkConfig, provenance: &Ru
         policy.profile_source,
         policy.device_budget,
         unknown_or(provenance.query_cap_bytes(policy.device_budget).map(|bytes| bytes.to_string()).as_deref()),
+        policy.host_spill_limit_bytes,
         policy.max_source_chunk_bytes,
         policy.max_row_groups_per_chunk,
         policy.source_chunk_planning_mode.as_str(),

@@ -256,6 +256,9 @@ pub(super) struct DeviceConfiguration {
     /// Immutable aggregate resident-cache cap for this ordinal. A zero cap
     /// means no cache domain exists on the device.
     pub(super) cache_cap_bytes: u64,
+    /// Pinned host bytes this ordinal's attempts may fill with spilled
+    /// batches. It never participates in admission.
+    pub(super) host_spill_limit_bytes: u64,
     /// Whether the resolved backend installed diagnostic telemetry for this
     /// ordinal. It never participates in admission.
     pub(super) install_telemetry: bool,
@@ -1868,6 +1871,7 @@ mod tests {
             physical_total_bytes: Some(46_068 * 1024 * 1024),
             capacity_bytes,
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
             install_telemetry: true,
             max_active_attempts,
             stream_pool_size: 8,

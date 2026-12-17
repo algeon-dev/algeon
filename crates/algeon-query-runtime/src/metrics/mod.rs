@@ -149,6 +149,12 @@ pub struct QueryMetrics {
     /// not the boundary could retry. A rejection that an inner boundary could
     /// not recover from counts again at each enclosing boundary.
     pub retry_resource_exhausted_count: u64,
+    /// Batches moved from device memory to pinned host memory.
+    pub host_spilled_batches: u64,
+    /// Bytes copied from device memory to pinned host memory by those moves.
+    pub host_spilled_bytes: u64,
+    /// Bytes copied from pinned host memory back to device memory.
+    pub host_restored_bytes: u64,
     /// Number of cuDF hash-join tables built during this query: one per
     /// reusable hash join, and one per partition table a partitioned hash join
     /// builds, whether it keeps the table or drops it after one probe piece.
@@ -206,6 +212,14 @@ pub struct QueryMetrics {
     pub final_sort_time: Duration,
     /// Time spent materializing final outputs.
     pub materialization_time: Duration,
+    /// Time spent copying batches to pinned host memory, from the first copy
+    /// until the device buffers could be released. Excludes
+    /// [`Self::host_pin_time`].
+    pub host_spill_time: Duration,
+    /// Time spent copying batches from pinned host memory back to device memory.
+    pub host_restore_time: Duration,
+    /// Time spent pinning new host memory for moved batches.
+    pub host_pin_time: Duration,
     /// Bounded queries whose capability-admitted graph was accepted by the
     /// compiled-pipeline executor before execution started.
     pub compiled_pipeline_attempts: u64,
@@ -463,6 +477,9 @@ impl QueryMetrics {
         self.retry_count = self.retry_count.saturating_add(other.retry_count);
         self.retry_resource_exhausted_count =
             self.retry_resource_exhausted_count.saturating_add(other.retry_resource_exhausted_count);
+        self.host_spilled_batches = self.host_spilled_batches.saturating_add(other.host_spilled_batches);
+        self.host_spilled_bytes = self.host_spilled_bytes.saturating_add(other.host_spilled_bytes);
+        self.host_restored_bytes = self.host_restored_bytes.saturating_add(other.host_restored_bytes);
         self.hash_join_build_count = self.hash_join_build_count.saturating_add(other.hash_join_build_count);
         self.filtered_join_build_count = self.filtered_join_build_count.saturating_add(other.filtered_join_build_count);
         self.one_shot_join_count = self.one_shot_join_count.saturating_add(other.one_shot_join_count);
@@ -492,6 +509,9 @@ impl QueryMetrics {
         self.final_merge_time += other.final_merge_time;
         self.final_sort_time += other.final_sort_time;
         self.materialization_time += other.materialization_time;
+        self.host_spill_time = self.host_spill_time.saturating_add(other.host_spill_time);
+        self.host_restore_time = self.host_restore_time.saturating_add(other.host_restore_time);
+        self.host_pin_time = self.host_pin_time.saturating_add(other.host_pin_time);
         self.compiled_pipeline_attempts =
             self.compiled_pipeline_attempts.saturating_add(other.compiled_pipeline_attempts);
         self.compiled_pipeline_tasks_executed =

@@ -124,6 +124,9 @@ fn benchmark_report_accepted_rows_include_bounded_status_contract_rows_and_resou
             final_merge_max_fan_in: 43,
             retry_count: 44,
             retry_resource_exhausted_count: 43,
+            host_spilled_batches: 45,
+            host_spilled_bytes: 46,
+            host_restored_bytes: 47,
             hash_join_build_count: 51,
             filtered_join_build_count: 52,
             one_shot_join_count: 53,
@@ -254,6 +257,9 @@ fn benchmark_report_accepted_rows_include_bounded_status_contract_rows_and_resou
             final_merge_time_ms: Some(11.0),
             final_sort_time_ms: Some(12.0),
             materialization_time_ms: Some(13.0),
+            host_spill_time_ms: Some(14.0),
+            host_restore_time_ms: Some(15.0),
+            host_pin_time_ms: Some(16.0),
         },
     };
     let report =
@@ -309,7 +315,8 @@ fn benchmark_report_accepted_rows_include_bounded_status_contract_rows_and_resou
         fields[header_index(&header_fields, "aggregate_strategy_rows")].contains("filtered_grouped_rows_per_chunk=0")
     );
     assert!(text.contains("\tnode_id=n7,join_strategy=one_shot_equi,execution_strategy=bounded_one_shot_equi_join"));
-    assert!(text.contains("\t1.000\t2.000\t3.000\t9.000\t10.000\t11.000\t12.000\t13.000\n"));
+    assert!(text.contains("\t44\t43\t45\t46\t47\t51\t"));
+    assert!(text.contains("\t1.000\t2.000\t3.000\t9.000\t10.000\t11.000\t12.000\t13.000\t14.000\t15.000\t16.000\n"));
 }
 
 #[test]

@@ -28,6 +28,9 @@ fn ordered_descriptors_drive_names_registration_and_legacy_categories() {
         "final_merge_time",
         "final_sort_time",
         "materialization_time",
+        "host_spill_time",
+        "host_restore_time",
+        "host_pin_time",
     ];
 
     let descriptor_names =

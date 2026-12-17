@@ -258,6 +258,7 @@ fn device_registry_config(config: &ValidatedGpuBackendConfig) -> DeviceRegistryC
                 capacity_policy,
                 backend_reserve_bytes: profile.backend_reserve_bytes(),
                 cache_cap_bytes: profile.cache_cap_bytes(),
+                host_spill_limit_bytes: profile.host_spill_limit_bytes(),
                 default_query_limit_bytes: profile.default_query_limit_bytes(),
                 source_work_per_attempt: profile.source_work_per_attempt(),
                 // Logical worker job-slot capacity follows the frozen
@@ -332,6 +333,7 @@ mod construction_tests {
             capacity_policy: DeviceRegistryCapacityPolicy::Explicit { limit_bytes },
             backend_reserve_bytes: 0,
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
             default_query_limit_bytes,
             source_work_per_attempt: 1,
             worker_job_capacity: 2,

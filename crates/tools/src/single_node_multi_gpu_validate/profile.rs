@@ -266,6 +266,7 @@ pub(super) struct DeviceProfile {
     pub(super) memory_limit_bytes: u64,
     pub(super) backend_reserve_bytes: u64,
     pub(super) cache_cap_bytes: u64,
+    pub(super) host_spill_limit_bytes: u64,
     pub(super) default_query_limit_bytes: u64,
     pub(super) source_work_per_attempt: usize,
     pub(super) max_active_attempts: usize,

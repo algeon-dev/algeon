@@ -37,6 +37,9 @@ use crate::gpu_backend::{DEFAULT_NATIVE_DEVICE_BUDGET_BYTES, build_report_gpu_ba
 /// budget is recorded but not applied. Invalid values panic during profile
 /// construction.
 pub const ALGEON_CLICKBENCH_NATIVE_DEVICE_BUDGET_BYTES_ENV: &str = "ALGEON_CLICKBENCH_NATIVE_DEVICE_BUDGET_BYTES";
+/// Device profile `host_spill_limit_bytes` of the ClickBench report and
+/// benchmark backend; unset keeps 0.
+pub const ALGEON_CLICKBENCH_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV: &str = "ALGEON_CLICKBENCH_NATIVE_HOST_SPILL_LIMIT_BYTES";
 /// Named native memory/source profile used by ClickBench benchmark/report
 /// surfaces. Accepts `conservative` (default) or `clickbench_gpu_throughput`;
 /// individual `ALGEON_CLICKBENCH_NATIVE_*` settings may still override the profile.
@@ -76,6 +79,7 @@ pub struct ClickbenchNativeProfileSettings {
     pub profile_name: &'static str,
     pub profile_source: &'static str,
     pub device_budget_bytes: u64,
+    pub host_spill_limit_bytes: u64,
     pub max_source_chunk_bytes: u64,
     pub max_row_groups_per_chunk: usize,
     pub max_retry_attempts: usize,
@@ -89,6 +93,7 @@ impl ClickbenchNativeProfileSettings {
             profile_name: base.name,
             profile_source: base.source,
             device_budget_bytes: base.device_budget_bytes,
+            host_spill_limit_bytes: base.host_spill_limit_bytes,
             max_source_chunk_bytes: base.max_source_chunk_bytes,
             max_row_groups_per_chunk: base.max_row_groups_per_chunk,
             max_retry_attempts: base.max_retry_attempts,
@@ -103,6 +108,7 @@ struct NativeProfileBase {
     name: &'static str,
     source: &'static str,
     device_budget_bytes: u64,
+    host_spill_limit_bytes: u64,
     max_source_chunk_bytes: u64,
     max_row_groups_per_chunk: usize,
     max_retry_attempts: usize,
@@ -221,6 +227,7 @@ fn clickbench_native_profile_settings_and_device_memory_limit_with_env(
     let base = native_profile_base(requested_profile.as_deref());
     let mut resolved = ClickbenchNativeProfileSettings::from_base(base);
     let device_budget_bytes = get(ALGEON_CLICKBENCH_NATIVE_DEVICE_BUDGET_BYTES_ENV);
+    let host_spill_limit_bytes = get(ALGEON_CLICKBENCH_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV);
     let max_source_chunk_bytes = get(ALGEON_CLICKBENCH_NATIVE_MAX_SOURCE_CHUNK_BYTES_ENV);
     let max_row_groups_per_chunk = get(ALGEON_CLICKBENCH_NATIVE_MAX_ROW_GROUPS_PER_CHUNK_ENV);
     let max_retry_attempts = get(ALGEON_CLICKBENCH_NATIVE_MAX_RETRY_ATTEMPTS_ENV);
@@ -228,6 +235,7 @@ fn clickbench_native_profile_settings_and_device_memory_limit_with_env(
     let source_chunk_planning_mode = get(ALGEON_CLICKBENCH_NATIVE_SOURCE_CHUNK_PLANNING_MODE_ENV);
     let device_budget_overridden = device_budget_bytes.is_some();
     let had_override = device_budget_overridden
+        || host_spill_limit_bytes.is_some()
         || max_source_chunk_bytes.is_some()
         || max_row_groups_per_chunk.is_some()
         || max_retry_attempts.is_some()
@@ -236,6 +244,9 @@ fn clickbench_native_profile_settings_and_device_memory_limit_with_env(
 
     if let Some(value) = device_budget_bytes {
         resolved.device_budget_bytes = parse_env_u64(ALGEON_CLICKBENCH_NATIVE_DEVICE_BUDGET_BYTES_ENV, value);
+    }
+    if let Some(value) = host_spill_limit_bytes {
+        resolved.host_spill_limit_bytes = parse_env_u64(ALGEON_CLICKBENCH_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV, value);
     }
     if let Some(value) = max_source_chunk_bytes {
         resolved.max_source_chunk_bytes = parse_env_u64(ALGEON_CLICKBENCH_NATIVE_MAX_SOURCE_CHUNK_BYTES_ENV, value);
@@ -309,6 +320,7 @@ fn native_profile_base(profile: Option<&str>) -> NativeProfileBase {
             name: CLICKBENCH_NATIVE_PROFILE_CONSERVATIVE,
             source: "default",
             device_budget_bytes: DEFAULT_NATIVE_DEVICE_BUDGET_BYTES,
+            host_spill_limit_bytes: 0,
             max_source_chunk_bytes: SourceChunking::DEFAULT_MAX_SOURCE_CHUNK_BYTES.get(),
             max_row_groups_per_chunk: SourceChunking::DEFAULT_MAX_ROW_GROUPS_PER_CHUNK.get(),
             max_retry_attempts: SourceChunking::DEFAULT_MAX_RETRY_ATTEMPTS.get(),
@@ -319,6 +331,7 @@ fn native_profile_base(profile: Option<&str>) -> NativeProfileBase {
             name: CLICKBENCH_NATIVE_PROFILE_GPU_THROUGHPUT,
             source: "env_profile",
             device_budget_bytes: CLICKBENCH_GPU_THROUGHPUT_DEVICE_BUDGET_BYTES,
+            host_spill_limit_bytes: 0,
             max_source_chunk_bytes: CLICKBENCH_GPU_THROUGHPUT_MAX_SOURCE_CHUNK_BYTES,
             max_row_groups_per_chunk: CLICKBENCH_GPU_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK,
             max_retry_attempts: SourceChunking::DEFAULT_MAX_RETRY_ATTEMPTS.get(),
@@ -333,6 +346,7 @@ fn native_profile_base(profile: Option<&str>) -> NativeProfileBase {
 
 fn same_profile_values(profile: &ClickbenchNativeProfileSettings, base: NativeProfileBase) -> bool {
     profile.device_budget_bytes == base.device_budget_bytes
+        && profile.host_spill_limit_bytes == base.host_spill_limit_bytes
         && profile.max_source_chunk_bytes == base.max_source_chunk_bytes
         && profile.max_row_groups_per_chunk == base.max_row_groups_per_chunk
         && profile.max_retry_attempts == base.max_retry_attempts
@@ -436,6 +450,7 @@ pub async fn clickbench_datafusion_execution_workload_items(
         session_config,
         clickbench_native_optimizer_config_with_profile_settings(&profile),
         device_memory_limit,
+        profile.host_spill_limit_bytes,
         None,
         None,
     )
@@ -455,6 +470,7 @@ pub async fn clickbench_datafusion_execution_workload_items_with_optimizer_confi
         session_config,
         optimizer_config,
         GpuDeviceMemoryLimit::default(),
+        0,
         None,
         None,
     )
@@ -497,17 +513,18 @@ pub enum ClickbenchExecutionProgressEvent<'a> {
 /// one finish event. Duplicate requested ids do not duplicate output. Runtime
 /// outcome strings are `planning_failure`, `not_started`, `succeeded`,
 /// `failed`, `cancelled`, `dropped`, or `panicked`. Queries execute on a
-/// report backend limited to `device_memory_limit`, which is closed before
-/// this returns.
+/// report backend limited to `device_memory_limit` with device profile
+/// `host_spill_limit_bytes`, which is closed before this returns.
 pub async fn clickbench_datafusion_execution_workload_items_filtered(
     root: &Path,
     session_config: SessionConfig,
     optimizer_config: AlgeonNativeOptimizerConfig,
     device_memory_limit: GpuDeviceMemoryLimit,
+    host_spill_limit_bytes: u64,
     query_ids: Option<&[&str]>,
     progress: Option<&mut dyn FnMut(ClickbenchExecutionProgressEvent<'_>)>,
 ) -> WorkloadResult<Vec<NativeDataFusionExecutionWorkloadItem>> {
-    let backend = build_report_gpu_backend(optimizer_config, device_memory_limit)?;
+    let backend = build_report_gpu_backend(optimizer_config, device_memory_limit, host_spill_limit_bytes)?;
     let items = clickbench_execution_workload_items_on(&backend, root, session_config, query_ids, progress).await;
     match items {
         Ok(items) => {

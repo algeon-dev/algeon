@@ -74,6 +74,7 @@ async fn tpcds_report(dir: &std::path::Path) -> WorkloadResult<TpcdsExecutionRep
         tpcds_report_session_config(),
         optimizer_config,
         device_memory_limit,
+        profile.host_spill_limit_bytes,
         query_ids.as_deref(),
         progress,
     )

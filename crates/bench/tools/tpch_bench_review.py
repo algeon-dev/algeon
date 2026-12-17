@@ -368,6 +368,7 @@ def summarize(meta, rows, slow_threshold):
             "resident_peak": f(r.get("resident_dataframe_peak_bytes")),
             "retry": r.get("retry_count", "0"),
             "retry_rx": r.get("retry_resource_exhausted_count", "0"),
+            "host_spilled": f(r.get("host_spilled_bytes")),
             "planning_outcome": r.get("planning_outcome", ""),
             "rejected": r.get("rejected_before_execution", ""),
             "native_runtime_started": r.get("native_runtime_started", ""),
@@ -421,7 +422,8 @@ def flagged_detail_text(rec):
             f"parity={rec['parity']} rt={rec['rt']} cpu={c_ms(rec['cpu'])} gpu={c_ms(rec['gpu'])} "
             f"cpu_1st={c_ms(rec['cpu_first'])} cpu_med2+={c_ms(rec['cpu_rest'])} "
             f"gpu_1st={c_ms(rec['gpu_first'])} gpu_med2+={c_ms(rec['gpu_rest'])} "
-            f"{timing_breakdown_text(rec)} retry={rec['retry']} retry_rx={rec['retry_rx']}")
+            f"{timing_breakdown_text(rec)} retry={rec['retry']} retry_rx={rec['retry_rx']} "
+            f"host_spilled={c_gib(rec['host_spilled'])}")
     if rec["detail"]:
         text += f" detail={rec['detail']}"
     return text

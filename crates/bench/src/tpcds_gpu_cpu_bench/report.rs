@@ -116,6 +116,7 @@ pub(super) fn print_metadata(cfg: &BenchConfig) {
     println!("# tpcds_benchmark_native_profile_source={}", cfg.native_profile.profile_source);
     println!("# tpcds_benchmark_relational_execution={}", cfg.relational_execution.as_str());
     println!("# tpcds_benchmark_native_device_budget_bytes={}", cfg.native_profile.device_budget_bytes);
+    println!("# tpcds_benchmark_native_host_spill_limit_bytes={}", cfg.native_profile.host_spill_limit_bytes);
     println!("# tpcds_benchmark_native_max_source_chunk_bytes={}", cfg.native_profile.max_source_chunk_bytes);
     println!("# tpcds_benchmark_native_max_row_groups_per_chunk={}", cfg.native_profile.max_row_groups_per_chunk);
     println!("# tpcds_benchmark_native_max_retry_attempts={}", cfg.native_profile.max_retry_attempts);

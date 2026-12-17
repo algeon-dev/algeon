@@ -9,6 +9,7 @@
         "memory_limit_bytes": 8589934592,
         "backend_reserve_bytes": 536870912,
         "cache_cap_bytes": 0,
+        "host_spill_limit_bytes": 0,
         "default_query_limit_bytes": 268435456,
         "source_work_per_attempt": 2,
         "max_active_attempts": 1,

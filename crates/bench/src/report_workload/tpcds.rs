@@ -41,6 +41,9 @@ pub use parity::{
 /// 500 MiB, with a 256 MiB fallback if GPU memory cannot be detected. Invalid
 /// values panic during config construction.
 pub const ALGEON_TPCDS_NATIVE_DEVICE_BUDGET_BYTES_ENV: &str = "ALGEON_TPCDS_NATIVE_DEVICE_BUDGET_BYTES";
+/// Device profile `host_spill_limit_bytes` of the TPC-DS report backend;
+/// unset keeps 0.
+pub const ALGEON_TPCDS_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV: &str = "ALGEON_TPCDS_NATIVE_HOST_SPILL_LIMIT_BYTES";
 /// Named native memory/source profile used by TPC-DS benchmark/report
 /// surfaces. Accepts `conservative` (default) or `sf100_gpu_throughput`;
 /// individual `ALGEON_TPCDS_NATIVE_*` settings may still override the profile.
@@ -80,6 +83,7 @@ pub struct TpcdsNativeProfileSettings {
     pub profile_name: &'static str,
     pub profile_source: &'static str,
     pub device_budget_bytes: u64,
+    pub host_spill_limit_bytes: u64,
     pub max_source_chunk_bytes: u64,
     pub max_row_groups_per_chunk: usize,
     pub max_retry_attempts: usize,
@@ -93,6 +97,7 @@ impl TpcdsNativeProfileSettings {
             profile_name: base.name,
             profile_source: base.source,
             device_budget_bytes: base.device_budget_bytes,
+            host_spill_limit_bytes: base.host_spill_limit_bytes,
             max_source_chunk_bytes: base.max_source_chunk_bytes,
             max_row_groups_per_chunk: base.max_row_groups_per_chunk,
             max_retry_attempts: base.max_retry_attempts,
@@ -107,6 +112,7 @@ struct NativeProfileBase {
     name: &'static str,
     source: &'static str,
     device_budget_bytes: u64,
+    host_spill_limit_bytes: u64,
     max_source_chunk_bytes: u64,
     max_row_groups_per_chunk: usize,
     max_retry_attempts: usize,
@@ -293,6 +299,7 @@ fn tpcds_native_profile_settings_and_device_memory_limit_with_env(
     let base = native_profile_base(requested_profile.as_deref());
     let mut resolved = TpcdsNativeProfileSettings::from_base(base);
     let device_budget_bytes = get(ALGEON_TPCDS_NATIVE_DEVICE_BUDGET_BYTES_ENV);
+    let host_spill_limit_bytes = get(ALGEON_TPCDS_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV);
     let max_source_chunk_bytes = get(ALGEON_TPCDS_NATIVE_MAX_SOURCE_CHUNK_BYTES_ENV);
     let max_row_groups_per_chunk = get(ALGEON_TPCDS_NATIVE_MAX_ROW_GROUPS_PER_CHUNK_ENV);
     let max_retry_attempts = get(ALGEON_TPCDS_NATIVE_MAX_RETRY_ATTEMPTS_ENV);
@@ -300,6 +307,7 @@ fn tpcds_native_profile_settings_and_device_memory_limit_with_env(
     let source_chunk_planning_mode = get(ALGEON_TPCDS_NATIVE_SOURCE_CHUNK_PLANNING_MODE_ENV);
     let device_budget_overridden = device_budget_bytes.is_some();
     let had_override = device_budget_overridden
+        || host_spill_limit_bytes.is_some()
         || max_source_chunk_bytes.is_some()
         || max_row_groups_per_chunk.is_some()
         || max_retry_attempts.is_some()
@@ -308,6 +316,9 @@ fn tpcds_native_profile_settings_and_device_memory_limit_with_env(
 
     if let Some(value) = device_budget_bytes {
         resolved.device_budget_bytes = parse_env_u64(ALGEON_TPCDS_NATIVE_DEVICE_BUDGET_BYTES_ENV, value);
+    }
+    if let Some(value) = host_spill_limit_bytes {
+        resolved.host_spill_limit_bytes = parse_env_u64(ALGEON_TPCDS_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV, value);
     }
     if let Some(value) = max_source_chunk_bytes {
         resolved.max_source_chunk_bytes = parse_env_u64(ALGEON_TPCDS_NATIVE_MAX_SOURCE_CHUNK_BYTES_ENV, value);
@@ -380,6 +391,7 @@ fn native_profile_base(profile: Option<&str>) -> NativeProfileBase {
             name: TPCDS_NATIVE_PROFILE_CONSERVATIVE,
             source: "default",
             device_budget_bytes: DEFAULT_NATIVE_DEVICE_BUDGET_BYTES,
+            host_spill_limit_bytes: 0,
             max_source_chunk_bytes: SourceChunking::DEFAULT_MAX_SOURCE_CHUNK_BYTES.get(),
             max_row_groups_per_chunk: SourceChunking::DEFAULT_MAX_ROW_GROUPS_PER_CHUNK.get(),
             max_retry_attempts: SourceChunking::DEFAULT_MAX_RETRY_ATTEMPTS.get(),
@@ -393,6 +405,7 @@ fn native_profile_base(profile: Option<&str>) -> NativeProfileBase {
             // still resolves from the installed device so a same-series card
             // with slightly less CUDA-visible memory can initialize.
             device_budget_bytes: DEFAULT_NATIVE_DEVICE_BUDGET_BYTES,
+            host_spill_limit_bytes: 0,
             max_source_chunk_bytes: TPCDS_SF100_GPU_THROUGHPUT_MAX_SOURCE_CHUNK_BYTES,
             max_row_groups_per_chunk: TPCDS_SF100_GPU_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK,
             max_retry_attempts: SourceChunking::DEFAULT_MAX_RETRY_ATTEMPTS.get(),
@@ -407,6 +420,7 @@ fn native_profile_base(profile: Option<&str>) -> NativeProfileBase {
 
 fn same_profile_values(profile: &TpcdsNativeProfileSettings, base: NativeProfileBase) -> bool {
     profile.device_budget_bytes == base.device_budget_bytes
+        && profile.host_spill_limit_bytes == base.host_spill_limit_bytes
         && profile.max_source_chunk_bytes == base.max_source_chunk_bytes
         && profile.max_row_groups_per_chunk == base.max_row_groups_per_chunk
         && profile.max_retry_attempts == base.max_retry_attempts
@@ -518,6 +532,7 @@ pub async fn tpcds_datafusion_execution_workload_items(
         session_config,
         tpcds_native_optimizer_config_with_profile_settings(&profile),
         device_memory_limit,
+        profile.host_spill_limit_bytes,
         None,
         None,
     )
@@ -537,6 +552,7 @@ pub async fn tpcds_datafusion_execution_workload_items_with_optimizer_config(
         session_config,
         optimizer_config,
         GpuDeviceMemoryLimit::default(),
+        0,
         None,
         None,
     )
@@ -588,6 +604,7 @@ pub async fn tpcds_datafusion_execution_workload_items_filtered(
         session_config,
         optimizer_config,
         GpuDeviceMemoryLimit::default(),
+        0,
         query_ids,
         progress,
     )
@@ -599,10 +616,11 @@ pub async fn tpcds_datafusion_execution_workload_items_filtered_with_device_memo
     session_config: SessionConfig,
     optimizer_config: AlgeonNativeOptimizerConfig,
     device_memory_limit: GpuDeviceMemoryLimit,
+    host_spill_limit_bytes: u64,
     query_ids: Option<&[&str]>,
     mut progress: Option<&mut dyn FnMut(TpcdsExecutionProgressEvent<'_>)>,
 ) -> WorkloadResult<Vec<NativeDataFusionExecutionWorkloadItem>> {
-    let backend = build_report_gpu_backend(optimizer_config, device_memory_limit)?;
+    let backend = build_report_gpu_backend(optimizer_config, device_memory_limit, host_spill_limit_bytes)?;
     let items = async {
         let builder =
             SessionStateBuilder::new_with_default_features().with_config(native_tpcds_session_config(session_config));
@@ -771,6 +789,20 @@ mod tests {
             (name == ALGEON_TPCDS_NATIVE_DEVICE_BUDGET_BYTES_ENV).then(|| explicit_budget.to_string())
         });
         assert_eq!(overridden_limit, GpuDeviceMemoryLimit::Explicit { limit_bytes: explicit_budget });
+    }
+
+    #[test]
+    fn tpcds_host_spill_limit_override_is_custom_and_keeps_the_automatic_memory_limit() {
+        let (default_profile, _) = tpcds_native_profile_settings_and_device_memory_limit_with_env(|_| None);
+        assert_eq!(default_profile.host_spill_limit_bytes, 0);
+
+        let (profile, limit) = tpcds_native_profile_settings_and_device_memory_limit_with_env(|name| {
+            (name == ALGEON_TPCDS_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV).then(|| "8388608".to_string())
+        });
+        assert_eq!(profile.host_spill_limit_bytes, 8_388_608);
+        assert_eq!(profile.profile_name, TPCDS_NATIVE_PROFILE_CUSTOM);
+        assert_eq!(profile.profile_source, "custom_overrides");
+        assert_eq!(limit, GpuDeviceMemoryLimit::default());
     }
 
     #[tokio::test]
