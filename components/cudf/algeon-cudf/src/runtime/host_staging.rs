@@ -200,7 +200,7 @@ impl PinnedSlabPool {
     }
 
     /// Number of slabs that hold `bytes`.
-    pub fn slabs_for(&self, bytes: usize) -> usize {
+    pub(crate) fn slabs_for(&self, bytes: usize) -> usize {
         bytes.div_ceil(self.inner.slab_bytes)
     }
 
@@ -224,7 +224,7 @@ impl PinnedSlabPool {
     ///
     /// A failed `cudaHostAlloc`. The slabs this call had taken return to the
     /// pool, and regions it pinned before the failure stay in the pool.
-    pub fn try_acquire(&self, slabs: usize) -> Result<Option<PinnedSlabLease>> {
+    pub(crate) fn try_acquire(&self, slabs: usize) -> Result<Option<PinnedSlabLease>> {
         let operation = "host_staging::try_acquire";
         let mut state = self.inner.lock(operation)?;
         let Some(pending) = self.reserve(&mut state, slabs) else {
@@ -353,7 +353,7 @@ pub(crate) struct HostSegment {
 }
 
 /// Slabs leased from a [`PinnedSlabPool`]. Dropping the lease returns them.
-pub struct PinnedSlabLease {
+pub(crate) struct PinnedSlabLease {
     pool: Arc<PoolInner>,
     slabs: Vec<SlabId>,
     segments: Vec<HostSegment>,
@@ -379,12 +379,12 @@ impl std::fmt::Debug for PinnedSlabLease {
 
 impl PinnedSlabLease {
     /// Bytes of the leased slabs.
-    pub fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.segments.iter().map(|segment| segment.bytes).sum()
     }
 
     /// Time the acquire spent pinning new regions; zero when it reused slabs.
-    pub fn pin_time(&self) -> Duration {
+    pub(crate) fn pin_time(&self) -> Duration {
         self.pin_time
     }
 

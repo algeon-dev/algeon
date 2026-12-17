@@ -275,6 +275,6 @@ pub use runtime::{
     AttemptStreamProviderAlias, AttemptStreamProviderRegistration, BudgetedExecutionOutcome, BudgetedOutput,
     CacheAllocationDomain, CacheAllocationDomainId, CacheAllocationLease, CacheAllocationScope, CacheAllocationScopeId,
     CacheAllocationScopeIdentity, DenseMatrixLayout, DeviceId, Exec, ExecutionBudgetEnforcement, ExecutionBudgetReport,
-    ExecutionBudgetRequest, ExecutionBudgetToken, ExecutionPlacement, PackedMatrix, PinnedSlabLease, PinnedSlabPool,
+    ExecutionBudgetRequest, ExecutionBudgetToken, ExecutionPlacement, PackedMatrix, PinnedSlabPool,
     PinnedSlabPoolUsage, Runtime, RuntimeBuilder, StreamDependencyOutcome, ValidatedPackedMatrix,
 };

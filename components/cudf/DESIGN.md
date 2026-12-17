@@ -173,7 +173,7 @@ owner and borrowed-token rows at compile time.
 | --- | --- | --- | --- |
 | `Column`, `Table`, `Scalar`, `DeviceBuffer` | yes | yes | immutable after construction; observers create their own view handles |
 | `Series`, `DataFrame`, `Runtime` | yes | yes | reference-counted owners over the types above |
-| `HostDataFrame`, `PinnedSlabPool`, `PinnedSlabLease` | yes | yes | pinned host memory has no thread affinity; a host frame's slabs are only read once its move has completed |
+| `HostDataFrame`, `PinnedSlabPool` | yes | yes | pinned host memory has no thread affinity; a host frame's slabs are only read once its move has completed |
 | `CudaStream`, `CudaEvent`, `DeviceMemoryResource` | yes | yes | CUDA handles and RMM resources accept concurrent use |
 | `ColumnView`, `TableView` | no | no | hold a raw native view handle bound to the owner's lifetime |
 | `DataFrameMixedLeftJoinState`, `DataFrameHashLeftMatchState` | yes | no | mutation requires exclusive access |
@@ -325,11 +325,10 @@ frame and after the reads that other streams fenced back into it.
 A `PinnedSlabPool` hands out fixed-size slabs carved from larger pinned
 regions. It pins a region, outside its lock, only when its free slabs do not
 cover an acquire and its capacity allows, and keeps every region until the
-pool and all of its leases are gone. `try_acquire` takes all requested slabs
-or none and never waits; the process-wide upload pool, one slab per region,
-waits for a free slab instead. Neighboring slabs of one region form one copy
-range. A lease reports the time spent pinning, so callers can separate pin
-time from copy time.
+pool and every host frame that holds its slabs are gone. A move takes all the
+slabs it needs or none and never waits; the process-wide upload pool, one slab
+per region, waits for a free slab instead. Neighboring slabs of one region
+form one copy range. A host frame reports pin time and copy time separately.
 
 When the completion of a submitted copy cannot be proven, because a copy
 submission or the stream synchronization fails, the device is quarantined
