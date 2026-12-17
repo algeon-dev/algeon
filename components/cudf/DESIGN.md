@@ -173,6 +173,7 @@ owner and borrowed-token rows at compile time.
 | --- | --- | --- | --- |
 | `Column`, `Table`, `Scalar`, `DeviceBuffer` | yes | yes | immutable after construction; observers create their own view handles |
 | `Series`, `DataFrame`, `Runtime` | yes | yes | reference-counted owners over the types above |
+| `HostDataFrame`, `PinnedSlabPool`, `PinnedSlabLease` | yes | yes | pinned host memory has no thread affinity; a host frame's slabs are only read once its move has completed |
 | `CudaStream`, `CudaEvent`, `DeviceMemoryResource` | yes | yes | CUDA handles and RMM resources accept concurrent use |
 | `ColumnView`, `TableView` | no | no | hold a raw native view handle bound to the owner's lifetime |
 | `DataFrameMixedLeftJoinState`, `DataFrameHashLeftMatchState` | yes | no | mutation requires exclusive access |
@@ -290,6 +291,53 @@ bounds a materialized table from row counts and string payload evidence.
 Admission in the query engine consumes these facts; see [Memory and query
 lifetime](https://algeon.dev/design/admission#allocation-enforcement).
 
+## Host residency
+
+`DataFrame::move_to_host` moves a frame's buffers into pinned host slabs and
+releases its device memory; `HostDataFrame::to_device` allocates them again.
+The caller decides when to move and when to restore; a refused move returns
+the frame unchanged.
+
+```
+  move_to_host(self, pool)                     to_device(&self)
+  ------------------------------------------   ------------------------------------------
+  every column held by this frame alone,       allocate every buffer through the frame
+    else Refused { frame }                       domain's memory resource; a refusal is
+  lease all slabs at once,                       a query-limit OutOfMemory and no copy
+    else Refused { frame }                       is pending
+  describe each buffer (data, null mask,       enqueue host-to-device copies on the
+    children) at its own size                    frame's stream
+  enqueue device-to-host copies on the         synchronize the stream
+    frame's stream; no device allocation       return the frame; the host frame is
+  synchronize the stream                         unchanged and can restore again
+  release the device buffers
+```
+
+Each buffer is copied as it is, at the size of its allocation, so type,
+scale, size, null count, the presence of a null mask, children and empty
+children survive the trip; `cudf::pack` is not used because it allocates
+device memory. One column under several names is copied once and restored as
+one column. The host frame keeps the frame's execution domain: the restore
+allocates through that domain's memory resource and is charged to its query
+cap, and both copies run on its stream, after the work that produced the
+frame and after the reads that other streams fenced back into it.
+
+A `PinnedSlabPool` hands out fixed-size slabs carved from larger pinned
+regions. It pins a region, outside its lock, only when its free slabs do not
+cover an acquire and its capacity allows, and keeps every region until the
+pool and all of its leases are gone. `try_acquire` takes all requested slabs
+or none and never waits; the process-wide upload pool, one slab per region,
+waits for a free slab instead. Neighboring slabs of one region form one copy
+range. A lease reports the time spent pinning, so callers can separate pin
+time from copy time.
+
+When the completion of a submitted copy cannot be proven, because a copy
+submission or the stream synchronization fails, the device is quarantined
+through `quarantine_device_resource`, the device buffers the copy reads or
+writes are leaked, and the slabs are quarantined: a quarantined slab is never reused and
+its region is never freed. Quarantined bytes stop counting against the pool's
+capacity.
+
 ## Errors
 
 The shim translates each C++ exception at the boundary:
@@ -394,7 +442,8 @@ The safe crate tests the owner contracts. `allocation_failure_sweep_gpu`,
 and `interop_contracts_gpu` cover provenance, teardown and leases;
 `multi_gpu_contracts_gpu_exclusive` needs more than one GPU;
 `semantic_contracts_cpu` and `semantic_contracts_gpu` hold the operation
-tables.
+tables, host residency included; the quarantine of an unproven host copy is
+in `execution_contracts_gpu`.
 
 The `test-hooks` feature builds the `cudf_test_*` ABI, which injects faults at
 exact points: the next provenance destroy returns a chosen status, a strings

@@ -243,6 +243,7 @@ add_library(
   src/types.cpp
   src/owning_handle.cpp
   src/column.cpp
+  src/column_host_layout.cpp
   src/prepared_import.cpp
   src/device_buffer.cpp
   src/table.cpp

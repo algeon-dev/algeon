@@ -95,6 +95,55 @@ std::size_t cudf_column_view_payload_size_bytes(cudf::column_view const& column,
   return total;
 }
 
+std::size_t count_host_layout_nodes(cudf::column_view const& column)
+{
+  std::size_t count = 1;
+  for (cudf::size_type index = 0; index < column.num_children(); ++index) {
+    count += count_host_layout_nodes(column.child(index));
+  }
+  return count;
+}
+
+// `cudf::column` exposes its buffer sizes only through `release()`. Each level
+// is released, described and rebuilt in place from the same buffers, as
+// `cudf::rebind_stream` does; the rebuilt column has the same type, size,
+// null count, buffers and children.
+std::size_t describe_native_column_host_layout(cudf::column& column,
+                                               cudf_column_host_node_t* nodes,
+                                               cudf_column_device_buffers_t* buffers) noexcept
+{
+  auto const dtype      = column.type();
+  auto const size       = column.size();
+  auto const null_count = column.null_count();
+  auto contents         = column.release();
+  nodes[0]              = cudf_column_host_node_t{
+                 contents.data->size(),
+                 contents.null_mask->size() * sizeof(cudf::bitmask_type),
+                 static_cast<cudf_type_id_t>(dtype.id()),
+                 dtype.scale(),
+                 size,
+                 null_count,
+                 static_cast<int32_t>(contents.children.size()),
+  };
+  buffers[0] = cudf_column_device_buffers_t{
+    nodes[0].data_bytes == 0 ? nullptr : contents.data->data(),
+    nodes[0].null_mask_bytes == 0 ? nullptr : contents.null_mask->data(),
+  };
+  std::size_t written = 1;
+  for (auto& child : contents.children) {
+    written += describe_native_column_host_layout(*child, nodes + written, buffers + written);
+  }
+  std::destroy_at(&column);
+  std::construct_at(&column,
+                    dtype,
+                    size,
+                    std::move(*contents.data),
+                    std::move(*contents.null_mask),
+                    null_count,
+                    std::move(contents.children));
+  return written;
+}
+
 class native_column_handle_state final : public cudf_column_handle_state {
  public:
   native_column_handle_state(std::unique_ptr<cudf::column> column,
@@ -135,6 +184,12 @@ class native_column_handle_state final : public cudf_column_handle_state {
   {
     _column                     = cudf::rebind_stream(std::move(*_column), stream);
     _provenance.stream_lifetime = std::move(stream_lifetime);
+  }
+
+  std::size_t describe_host_layout(cudf_column_host_node_t* nodes,
+                                   cudf_column_device_buffers_t* buffers) noexcept override
+  {
+    return describe_native_column_host_layout(*_column, nodes, buffers);
   }
 
   std::unique_ptr<cudf::column> release_native_column() override { return std::move(_column); }
@@ -318,6 +373,11 @@ std::vector<void*> cudf_column_handle_state::backing_allocation_pointers() const
   std::sort(pointers.begin(), pointers.end());
   pointers.erase(std::unique(pointers.begin(), pointers.end()), pointers.end());
   return pointers;
+}
+
+std::size_t cudf_column_handle_state::host_layout_node_count() const
+{
+  return count_host_layout_nodes(view());
 }
 
 std::unique_ptr<cudf::column> cudf_column_handle_state::release_native_column()

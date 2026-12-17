@@ -50,6 +50,7 @@ pub use device_health::{
 };
 pub use event::CudaEvent;
 pub use execution_context::Exec;
+pub use host_staging::{PinnedSlabLease, PinnedSlabPool, PinnedSlabPoolUsage};
 pub(crate) use matrix::matrix_element_bytes;
 pub use matrix::{DenseMatrixLayout, PackedMatrix, ValidatedPackedMatrix};
 pub use owner::{Runtime, RuntimeBuilder, StreamDependencyOutcome};

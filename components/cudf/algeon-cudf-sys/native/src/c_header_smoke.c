@@ -80,6 +80,9 @@ static int cudf_rust_c_header_smoke(void) {
   SMOKE_CHECK_FN(cudf_status_t, cudf_column_copy_ex, cudf_column_handle, cudf_exec_options_t const*, cudf_column_handle*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_column_copy_from_view_ex, cudf_column_view_handle, cudf_exec_options_t const*, cudf_column_handle*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_column_rebind_stream_ex, cudf_column_handle, cudf_exec_options_t const*);
+  SMOKE_CHECK_FN(cudf_status_t, cudf_columns_host_layout, cudf_column_handle const*, int32_t, cudf_column_host_node_t*, cudf_column_device_buffers_t*, size_t, size_t*, size_t*);
+  SMOKE_CHECK_FN(cudf_status_t, cudf_column_host_layout_copy_to_host_ex, cudf_column_host_node_t const*, cudf_column_device_buffers_t const*, size_t, cudf_host_span_t const*, size_t, cudf_exec_options_t const*, int32_t*);
+  SMOKE_CHECK_FN(cudf_status_t, cudf_columns_from_host_layout_ex, cudf_column_host_node_t const*, size_t, cudf_host_span_t const*, size_t, cudf_exec_options_t const*, cudf_column_handle*, int32_t, int32_t*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_column_payload_size_ex, cudf_column_handle, cudf_exec_options_t const*, size_t*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_column_device_allocated_size, cudf_column_handle, size_t*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_column_view_to_host_ex, cudf_column_view_handle, void*, size_t, cudf_exec_options_t const*);

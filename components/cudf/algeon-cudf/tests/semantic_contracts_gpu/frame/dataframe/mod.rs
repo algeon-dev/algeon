@@ -9,6 +9,7 @@ mod construction_contract_tests;
 mod gather_tests;
 mod high_level_d3_tests;
 mod high_level_entrypoint_contract_tests;
+mod host_move_tests;
 mod info_tests;
 mod metadata_ops_tests;
 mod series_bridge_tests;
@@ -28,4 +29,5 @@ pub(crate) const TABLES: &[&[NamedCase]] = &[
     high_level_d3_tests::CASES,
     high_level_entrypoint_contract_tests::CASES,
     construction_contract_tests::CASES,
+    host_move_tests::CASES,
 ];

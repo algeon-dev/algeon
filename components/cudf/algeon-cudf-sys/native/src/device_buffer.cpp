@@ -222,6 +222,26 @@ class adopted_device_buffer_column_handle_state final : public cudf_column_handl
     _provenance.stream_lifetime = std::move(stream_lifetime);
   }
 
+  std::size_t describe_host_layout(cudf_column_host_node_t* nodes,
+                                   cudf_column_device_buffers_t* buffers) noexcept override
+  {
+    auto const& data       = data_owner().buffer;
+    auto const* mask_owner = null_mask_owner();
+    auto const mask_bytes  = mask_owner == nullptr ? std::size_t{0} : mask_owner->buffer.size();
+    nodes[0]               = cudf_column_host_node_t{data.size(),
+                                                     mask_bytes,
+                                                     static_cast<cudf_type_id_t>(_dtype.id()),
+                                                     _dtype.scale(),
+                                                     _size,
+                                                     _null_count,
+                                                     0};
+    buffers[0]             = cudf_column_device_buffers_t{
+      data.size() == 0 ? nullptr : data.data(),
+      mask_bytes == 0 ? nullptr : mask_owner->buffer.data(),
+    };
+    return 1;
+  }
+
   std::unique_ptr<cudf::column> release_native_column() override
   {
     auto* const mask_owner = null_mask_owner();

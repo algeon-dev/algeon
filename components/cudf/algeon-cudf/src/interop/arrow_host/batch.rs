@@ -475,7 +475,7 @@ fn staged_fixed_width_column(
                     fill = 0;
                 }
                 let take = (slab_capacity - fill).min(slice.len() - consumed);
-                slabs[current].lease.slab().write_at(fill, &slice[consumed..consumed + take]);
+                slabs[current].lease.write_at(fill, &slice[consumed..consumed + take]);
                 fill += take;
                 consumed += take;
             }
@@ -526,13 +526,12 @@ impl<'a> StagingSlab<'a> {
     }
 
     fn flush(&mut self, device_buffer: &mut DeviceBuffer, fill: usize, dst_offset: &mut usize) -> Result<()> {
-        let slab = self.lease.slab();
         // A failed copy or event record may follow submission. Teardown must
         // prove stream completion before the pinned source returns to the pool.
         self.pending = true;
         // SAFETY: `write_at` initialized `fill` bytes; this owner retains the
         // lease until event completion or quarantines it on teardown failure.
-        let staged = unsafe { slice::from_raw_parts(slab.as_ptr(), fill) };
+        let staged = unsafe { slice::from_raw_parts(self.lease.as_ptr(), fill) };
         device_buffer.copy_from_host_range_async(*dst_offset, staged)?;
         self.event.record(self.stream)?;
         *dst_offset += fill;
@@ -612,7 +611,7 @@ mod tests {
     fn staged_import_fences_pinned_sources_after_event_failure() {
         let runtime = Runtime::new().unwrap();
         let pool = pinned_staging_pool();
-        let leases_before = pool.leased_count();
+        let leases_before = pool.usage().leased_bytes;
         unsafe {
             test_support::cudf_test_stream_synchronize_reset();
             test_support::cudf_test_stream_block_synchronize();
@@ -631,12 +630,12 @@ mod tests {
         }
         // Read while teardown is blocked. A lease returned before the fence
         // would permit another upload to overwrite the pending CUDA source.
-        let retained = pool.leased_count();
+        let retained = pool.usage().leased_bytes;
         unsafe { test_support::cudf_test_stream_unblock_synchronize() };
         let (runtime, count) = upload.join().unwrap();
         drop(failure);
         assert!(retained > leases_before, "a pending CUDA source lease must remain retained through the fence");
-        assert_eq!(pool.leased_count(), leases_before);
+        assert_eq!(pool.usage().leased_bytes, leases_before);
         assert_eq!(count, 1, "failed event completion requires a stream fence before slab reuse");
         let batch =
             RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(vec![4, 5, 6])) as ArrayRef)]).unwrap();

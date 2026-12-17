@@ -596,6 +596,12 @@ impl Column {
         Ok(out)
     }
 
+    /// The owning native handle. Calls through it must respect the handle's
+    /// sharing: a call that mutates the column needs the only reference.
+    pub(crate) fn raw_handle(&self) -> cudf_sys::cudf_column_handle {
+        self.handle.as_ptr()
+    }
+
     pub(crate) fn device_allocated_size_bytes(&self) -> Result<usize> {
         let mut out = 0usize;
         error::check_status_in(
