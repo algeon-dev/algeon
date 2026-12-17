@@ -498,7 +498,7 @@ impl<'a> StateMerge<'a> {
             .partitions
             .into_iter()
             .map(|(partition, state)| {
-                let state = state.pin().expect("pinned state").frame().clone();
+                let state = state.pin(self.execution.metrics()).expect("pinned state").frame().clone();
                 let output = finalize_merged_state(&mut self.execution, &target, state).expect("output rows");
                 let batch = output.frame.frame().to_record_batch().expect("output download");
                 (partition, sorted_rows(&[batch], &["k", "total", "low", "high", "n"]))

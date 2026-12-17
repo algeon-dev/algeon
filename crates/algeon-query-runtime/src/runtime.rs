@@ -38,7 +38,9 @@ mod supervised_worker;
 mod tests;
 
 #[doc(hidden)]
-pub use attempt_batches::{AttemptBatchStore, AttemptBatchUsage, BatchPin, HoldCharge, HoldShare, StoredBatch};
+pub use attempt_batches::{
+    AttemptBatchStore, AttemptBatchUsage, BatchPin, HoldCharge, HoldShare, NextUse, PinEpoch, StoredBatch,
+};
 #[doc(hidden)]
 pub use attempt_domain::AttemptStreamProviderRoute;
 #[cfg(feature = "qualification")]

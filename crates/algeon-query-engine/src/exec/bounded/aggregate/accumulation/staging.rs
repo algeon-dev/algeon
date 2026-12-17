@@ -446,7 +446,7 @@ fn concatenate_slices(
         return execution.stored_frame(slice, CONCATENATE_STAGE);
     }
     run_step(execution, CONCATENATE_STAGE, |execution| {
-        let pins = slices.iter().map(StoredBatch::pin).collect::<Result<Vec<_>>>()?;
+        let pins = slices.iter().map(|slice| slice.pin(execution.metrics())).collect::<Result<Vec<_>>>()?;
         let slices = pins.iter().map(|pin| pin.frame().clone()).collect::<Vec<_>>();
         concatenate_rows(execution, target.node_id, "source_adjacent_aggregate_partition_concat", &slices)
     })

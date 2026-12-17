@@ -28,7 +28,7 @@
 use std::{fmt::Display, sync::Arc};
 
 use arrow::datatypes::SchemaRef as ArrowSchemaRef;
-use query_runtime::runtime::{AttemptBatchStore, HoldCharge, HoldShare, StoredBatch};
+use query_runtime::runtime::{AttemptBatchStore, HoldCharge, HoldShare, NextUse, StoredBatch};
 
 use super::{
     AggregateNode, BoundedExecutionAttempt, BoundedSourceBatchingPolicy, NodeId, ResidentGpuFrame, Result,
@@ -197,6 +197,24 @@ impl SourceFacts {
     }
 }
 
+/// The kinds of stored batches of an accumulation, in the order they are read: input frames pulled
+/// ahead are cut first, an input partition goes to its partial aggregate before its partial states
+/// merge, and merged states are read last, by the final merges and the streamed output.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum BatchKind {
+    InputFrame,
+    InputSlice,
+    PartialState,
+    MergedState,
+}
+
+/// When the batch of `kind` at `order` is read, for the eviction order of the batch store. The order
+/// of a frame pulled ahead is its place in the input, and that of a slice or state its partition,
+/// because the final merges and the streamed output go through the partitions in ascending order.
+pub(super) fn next_use(kind: BatchKind, order: usize) -> NextUse {
+    NextUse::new(kind as u8, order as u64)
+}
+
 /// Input slices that wait for one partial aggregate.
 #[derive(Default)]
 struct WaitingPartition {
@@ -286,7 +304,7 @@ impl AggregateAccumulation {
         for PartitionRows { partition, frame } in rows.slices {
             let bytes = frame.device_bytes();
             let waiting = &mut self.inputs[partition];
-            waiting.slices.push(self.store.insert(frame.frame, bytes));
+            waiting.slices.push(self.store.insert(frame.frame, bytes, next_use(BatchKind::InputSlice, partition)));
             waiting.bytes += bytes;
             waiting.source = match (waiting.source, source) {
                 (Some(earlier), Some(source)) => Some(earlier.joined(source)),

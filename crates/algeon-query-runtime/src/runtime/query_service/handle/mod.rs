@@ -472,7 +472,11 @@ impl QueryHandle {
             auxiliary_slots: Arc::clone(&self.lifetime.attempt_auxiliary_slots),
             job_activity: AttemptJobActivity::new(),
             parquet_footers: ParquetFooterCache::new(),
-            batches: AttemptBatchStore::for_device_budget(memory_control_policy.device_budget_bytes),
+            batches: AttemptBatchStore::new(
+                memory_control_policy.device_budget_bytes,
+                device_runtime.host_spill_pool.clone(),
+                device_runtime.host_spill_attempt_bytes,
+            ),
             allocation_domain,
             memory_grant,
         };

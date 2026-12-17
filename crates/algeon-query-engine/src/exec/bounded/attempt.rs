@@ -122,7 +122,7 @@ impl<'a> BoundedExecutionAttempt<'a> {
         batch: &StoredBatch,
         stage: &'static str,
     ) -> Result<ResidentGpuFrame> {
-        let frame = run_step(self, stage, |_| Ok(batch.pin()?.frame().clone()))?;
+        let frame = run_step(self, stage, |execution| Ok(batch.pin(execution.metrics())?.frame().clone()))?;
         Ok(ResidentGpuFrame::with_device_bytes(frame, batch.device_bytes()))
     }
 }

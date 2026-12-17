@@ -31,7 +31,7 @@ use std::{
 use query_runtime::runtime::{AttemptBatchStore, HoldCharge, HoldShare, StoredBatch};
 
 use super::{
-    AggregateTarget,
+    AggregateTarget, BatchKind, next_use,
     staging::{PartitionSlices, cut_states},
 };
 use crate::exec::{
@@ -113,6 +113,15 @@ pub(super) struct MergedStates {
 enum MergeInputs {
     Partials,
     MergedStates,
+}
+
+impl MergeInputs {
+    fn kind(self) -> BatchKind {
+        match self {
+            Self::Partials => BatchKind::PartialState,
+            Self::MergedStates => BatchKind::MergedState,
+        }
+    }
 }
 
 /// One unit of a partition's merge, with its attempt. Each smaller one follows a query-cap
@@ -211,7 +220,7 @@ impl PartitionStates {
             self.facts.partials += 1;
             let state = &mut self.partitions[partition];
             let bytes = frame.device_bytes();
-            state.partials.push(self.store.insert(frame.frame, bytes));
+            state.partials.push(self.store.insert(frame.frame, bytes, next_use(BatchKind::PartialState, partition)));
             self.facts.max_pending_partials = self.facts.max_pending_partials.max(state.partials.len());
             if self.must_fold(partition) && self.fold_and_grow(execution, partition)? {
                 return self.push(execution, PartitionSlices { partition_count, slices: slices.collect() });
@@ -312,9 +321,8 @@ impl PartitionStates {
             execution,
             |execution, work| {
                 let &MergeWork::Merge { fan_in, .. } = work else { return Ok(None) };
-                let pins = run_step(execution, MERGE_PIN_STAGE, |_| {
-                    batches[..fan_in].iter().map(StoredBatch::pin).collect::<Result<Vec<_>>>()
-                })?;
+                let pins =
+                    batches[..fan_in].iter().map(|batch| batch.pin(execution.metrics())).collect::<Result<Vec<_>>>()?;
                 let frames = pins.iter().map(|pin| pin.frame().clone()).collect::<Vec<_>>();
                 let state = match (inputs, frames.as_slice()) {
                     (MergeInputs::Partials, [partial]) => {
@@ -346,7 +354,7 @@ impl PartitionStates {
         let state = &mut self.partitions[partition];
         state.inputs_mut(inputs).drain(..fan_in).for_each(drop);
         let bytes = merged.device_bytes();
-        state.merged.push(self.store.insert(merged.frame, bytes));
+        state.merged.push(self.store.insert(merged.frame, bytes, next_use(BatchKind::MergedState, partition)));
         let held_bytes = state.held_bytes.min(state.partial_bytes());
         self.resize_hold(partition, held_bytes);
         self.facts.folds += 1;
@@ -404,11 +412,11 @@ impl PartitionStates {
                 },
                 RecutBatch::State { inputs, state } => {
                     let (rows, offsets) = run_step(execution, HASH_PARTITION_STAGE, |execution| {
-                        let pin = state.pin()?;
+                        let pin = state.pin(execution.metrics())?;
                         let keys = &target.state_key_columns;
                         hash_partition(execution, target.node_id, RECUT_BOUNDARY, pin.frame(), keys, partition_count)
                     })?;
-                    let rows = store.insert(rows.frame, rows.device_bytes);
+                    let rows = store.insert(rows.frame, rows.device_bytes, next_use(inputs.kind(), 0));
                     *batch = RecutBatch::Partitioned { inputs: *inputs, rows, offsets, next: 0 };
                 },
                 RecutBatch::Partitioned { inputs, rows, offsets, next } => {
@@ -417,11 +425,12 @@ impl PartitionStates {
                         continue;
                     };
                     let PartitionRows { frame, .. } = run_step(execution, HASH_PARTITION_STAGE, |execution| {
-                        let pin = rows.pin()?;
+                        let pin = rows.pin(execution.metrics())?;
                         offsets.copy(execution, target.node_id, RECUT_BOUNDARY, pin.frame(), partition)
                     })?;
                     let bytes = frame.device_bytes();
-                    partitions[partition].inputs_mut(*inputs).push(store.insert(frame.frame, bytes));
+                    let stored = store.insert(frame.frame, bytes, next_use(inputs.kind(), partition));
+                    partitions[partition].inputs_mut(*inputs).push(stored);
                     *next = partition + 1;
                 },
             }
@@ -447,8 +456,6 @@ impl PartitionStates {
 
 /// Budget label of the cuts of stored states for a higher partition count.
 const RECUT_BOUNDARY: &str = "final_aggregate_hash_partition";
-/// Operation of a wait between runs of the pins of a merge's inputs.
-const MERGE_PIN_STAGE: &str = "query_engine.exec.bounded.aggregate_merge_pin_step";
 
 fn empty_partitions(count: usize) -> Vec<PartitionState> {
     (0..count).map(|_| PartitionState::default()).collect()

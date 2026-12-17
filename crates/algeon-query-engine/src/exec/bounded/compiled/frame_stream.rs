@@ -121,10 +121,12 @@ impl<'a> GroupKeyState<'a> {
     ) -> Result<GroupKeyFrames<'a>> {
         match self {
             Self::Frames(frames) => Ok(GroupKeyFrames::Held(frames.clone())),
-            Self::Stored(batches) => run_step(execution, "query_engine.exec.bounded.group_key_state_pin", |_| {
-                batches.iter().map(|batch| batch.pin()).collect::<Result<Vec<_>>>()
-            })
-            .map(GroupKeyFrames::Pinned),
+            Self::Stored(batches) => {
+                run_step(execution, "query_engine.exec.bounded.group_key_state_pin", |execution| {
+                    batches.iter().map(|batch| batch.pin(execution.metrics())).collect::<Result<Vec<_>>>()
+                })
+                .map(GroupKeyFrames::Pinned)
+            },
         }
     }
 }

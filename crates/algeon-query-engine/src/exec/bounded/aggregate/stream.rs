@@ -12,7 +12,7 @@ use query_runtime::runtime::StoredBatch;
 use super::{
     AggregateNode, BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, NodeId,
     ResidentFrameStreamPayload, ResidentGpuFrame, Result, SourceAggregateTopK,
-    accumulation::{AggregateAccumulation, AggregateTarget, InputShare},
+    accumulation::{AggregateAccumulation, AggregateTarget, BatchKind, InputShare, next_use},
     aggregate_spec_requires_whole_input,
     source::accumulate_source,
     whole_input::{aggregate_statistical_partials, aggregate_whole_input},
@@ -116,7 +116,8 @@ impl<'a> InputFrames<'a> {
             let frame_bytes = frame.device_bytes();
             bytes += frame_bytes;
             frames.whole_rows += frame.frame.num_rows() as u64;
-            frames.first.push_back(execution.batches()?.insert(frame.frame, frame_bytes));
+            let next_use = next_use(BatchKind::InputFrame, frames.first.len());
+            frames.first.push_back(execution.batches()?.insert(frame.frame, frame_bytes, next_use));
         }
         frames.whole_rows = frames.whole_rows.max(held_rows);
         Ok(frames)

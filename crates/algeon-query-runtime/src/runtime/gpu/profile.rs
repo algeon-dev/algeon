@@ -2,10 +2,13 @@
 
 use std::fmt;
 
+use cudf::PinnedSlabPool;
 use query_planning::{
     admission::ExecutionCapability,
     error::{QueryError, QueryErrorCode, Result, bytes_with_gib},
 };
+
+use crate::native_error::cudf_query_error;
 
 const OPERATION: &str = "query_engine.gpu.resource_profile";
 
@@ -13,6 +16,18 @@ const OPERATION: &str = "query_engine.gpu.resource_profile";
 /// occupies whole slabs, so an attempt's HOST share below one slab could hold
 /// no batch.
 pub(crate) const HOST_SPILL_SLAB_BYTES: u64 = 1 << 20;
+
+/// Size of one pinned region of a HOST spill pool. The pool pins a region only when its leased
+/// slabs need more, so a pool that no batch reaches pins nothing.
+const HOST_SPILL_REGION_BYTES: u64 = 64 << 20;
+
+/// The pinned HOST spill pool of one device, or of one standalone query, holding at most
+/// `capacity_bytes`.
+pub(crate) fn host_spill_pool(capacity_bytes: u64) -> Result<PinnedSlabPool> {
+    let bytes = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    PinnedSlabPool::new(bytes(HOST_SPILL_SLAB_BYTES), bytes(HOST_SPILL_REGION_BYTES), bytes(capacity_bytes))
+        .map_err(|error| cudf_query_error(OPERATION, "failed to create the HOST spill pool", error))
+}
 
 /// Stable identity of one device-execution capability required by a native
 /// attempt.

@@ -9,7 +9,9 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use cudf::{QueryMemoryDomain, Runtime as CudfRuntime, StreamReservationLease, io::parquet::ParquetFooterCache};
+use cudf::{
+    PinnedSlabPool, QueryMemoryDomain, Runtime as CudfRuntime, StreamReservationLease, io::parquet::ParquetFooterCache,
+};
 use query_planning::{
     chunk::SourceChunkPlanningOptions,
     correlation::{QueryId, TraceId},
@@ -72,6 +74,10 @@ pub(in crate::runtime) struct DeviceRuntime {
     pub(in crate::runtime) source_chunk_planning_options: SourceChunkPlanningOptions,
     pub(in crate::runtime) statistical_aggregate_execution_mode: StatisticalAggregateExecutionMode,
     pub(in crate::runtime) planning_policy: PlanningPolicy,
+    /// Pinned host pool that the device's attempts move waiting batches into.
+    pub(in crate::runtime) host_spill_pool: PinnedSlabPool,
+    /// Bytes of `host_spill_pool` one attempt's batches may occupy.
+    pub(in crate::runtime) host_spill_attempt_bytes: u64,
 }
 
 /// Query scope representing either a standalone query or an admitted attempt

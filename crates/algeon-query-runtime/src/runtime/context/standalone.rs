@@ -23,6 +23,7 @@ use super::{
         AttemptBatchStore, CacheFillByteBudget, GpuExecutionPool, LakehouseCacheFillConfig, MemoryResourcePolicy,
         QueryExecutionConfig, ServiceStreamPool, SourceSchedulerPolicy, SourceStorageProfile,
         cache_fill::{CacheFillConcurrencyGate, default_lakehouse_cache_fill_budget_bytes},
+        gpu::profile::host_spill_pool,
         gpu_execution_pool::RESERVED_LIFECYCLE_WORKERS,
         object_store::{SourceObjectStoreRegistry, default_object_store_control_runtime},
         service_stream::{default_service_stream_pool_size_for_device, validate_service_stream_pool_size},
@@ -77,6 +78,9 @@ pub struct StandaloneConfig {
     /// Background lakehouse cache-fill byte budget, operation cap, and acquire timeout.
     pub lakehouse_cache_fill: LakehouseCacheFillConfig,
     pub cancellation: ExecutionCancellation,
+    /// Pinned host bytes the query's waiting batches may occupy. Zero keeps every batch in
+    /// device memory.
+    pub host_spill_limit_bytes: u64,
     /// Query-wide diagnostic correlation id.
     pub query_id: Option<QueryId>,
     /// Parent trace id.
@@ -104,6 +108,7 @@ impl Default for StandaloneConfig {
             service_stream_pool_size: None,
             lakehouse_cache_fill: LakehouseCacheFillConfig::default(),
             cancellation: ExecutionCancellation::default(),
+            host_spill_limit_bytes: 0,
             query_id: None,
             trace_id: None,
         }
@@ -295,6 +300,7 @@ impl StandaloneScopes {
             service_stream_pool_size,
             lakehouse_cache_fill: lakehouse_cache_fill_config,
             cancellation,
+            host_spill_limit_bytes,
             query_id,
             trace_id,
         } = config;
@@ -333,6 +339,7 @@ impl StandaloneScopes {
             runtime.device().ordinal(),
             service_stream_pool.pool_size() + RESERVED_LIFECYCLE_WORKERS,
         )?;
+        let host_spill_pool = host_spill_pool(host_spill_limit_bytes)?;
         let operation = "query_engine.runtime.standalone.create_domain";
         let cap = usize::try_from(memory_control_policy.device_budget_bytes).map_err(|_| {
             QueryError::new(QueryErrorCode::InvalidPlan, operation, "standalone query cap exceeds usize")
@@ -350,7 +357,11 @@ impl StandaloneScopes {
             })
             .map_err(|error| cudf_query_error(operation, "failed to create standalone query domain", error))?;
         let query = StandaloneQuery {
-            batches: AttemptBatchStore::for_device_budget(memory_control_policy.device_budget_bytes),
+            batches: AttemptBatchStore::new(
+                memory_control_policy.device_budget_bytes,
+                host_spill_pool.clone(),
+                host_spill_limit_bytes,
+            ),
             allocation_domain: domain,
             next_member_id: AtomicU64::new(1),
             memory_control_policy,
@@ -377,6 +388,8 @@ impl StandaloneScopes {
                 source_chunk_planning_options,
                 statistical_aggregate_execution_mode: Default::default(),
                 planning_policy: Default::default(),
+                host_spill_pool,
+                host_spill_attempt_bytes: host_spill_limit_bytes,
             },
             query,
             stream,

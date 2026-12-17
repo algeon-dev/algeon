@@ -116,7 +116,7 @@ fn finalize_stored_state(
     state: &StoredBatch,
 ) -> Result<ResidentGpuFrame> {
     run_step(execution, FINALIZE_STAGE, |execution| {
-        let pin = state.pin()?;
+        let pin = state.pin(execution.metrics())?;
         finalize_merged_state(execution, target, pin.frame().clone())
     })
 }
