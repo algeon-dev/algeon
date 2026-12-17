@@ -67,12 +67,12 @@ pub(in crate::exec) fn record_retryable_resource_error(error: &QueryError, metri
 /// The pending units of one bounded retry boundary, in output order.
 ///
 /// A unit that fails with a query-cap rejection first runs again unchanged as long as moving
-/// stored batches to host memory frees memory ([`make_room`]). Then it goes to the boundary's
+/// stored batches to host memory frees memory ([`RoomMaking`]). Then it goes to the boundary's
 /// `shrink`, which returns the smaller units that replace it, in order, or the terminal error with
-/// its retry facts. The replacements run before the units queued behind the failed one. Any other error, a terminal
-/// shrink and a cancellation end the work: the pending units drop and later pulls return
-/// `None`. Attempt counts and minimum sizes live in the units, because each boundary bounds its
-/// retries differently.
+/// its retry facts. The replacements run before the units queued behind the failed one. Any other
+/// error, a terminal shrink and a cancellation end the work: the pending units drop and later
+/// pulls return `None`. Attempt counts and minimum sizes live in the units, because each boundary
+/// bounds its retries differently.
 ///
 /// Before a replacement runs, the boundary waits for another lane or source-read job of the
 /// attempt to end, when one is running, because only work of the same attempt returns memory to
@@ -168,7 +168,7 @@ impl<U> RetryWork<U> {
 
 /// Runs one step of a bounded operator, and runs it again after a query-cap rejection when memory
 /// was freed or may have returned to the cap: when moving stored batches to host memory freed some
-/// ([`make_room`]), when another lane or source-read job of the attempt ended since the run began,
+/// ([`RoomMaking`]), when another lane or source-read job of the attempt ended since the run began,
 /// at once, or else when a running one ends. With nothing freed, no other job running and none
 /// ended, the rejection is returned. Any other error is returned at once.
 ///
