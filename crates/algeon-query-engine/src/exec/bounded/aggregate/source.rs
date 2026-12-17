@@ -20,7 +20,7 @@ use super::{
     SourceAggregateTopK, SourceChunk, SourceChunkBatch,
     accumulation::{
         AggregateAccumulation, AggregateTarget, CountSource, InputPartition, InputPiece, InputShare, InputTreatment,
-        PartitionCounts, PartitionSlices, SourceFacts, StagedPiece, reduce_partition, stage_piece,
+        PartitionCounts, PartitionSlices, SourceFacts, StagedPiece, StoredBytes, reduce_partition, stage_piece,
     },
 };
 use crate::{
@@ -62,7 +62,10 @@ pub(super) fn accumulate_source(
     dispatch.execute_work(
         execution,
         &mut run,
-        |run, _| Ok(run.accumulation.take_ready_partition().map(SourceWork::Partition).or_else(|| run.next_batch())),
+        |run, execution| match run.accumulation.take_ready_partition() {
+            Some(partition) => Ok(Some(SourceWork::Partition(partition))),
+            None => run.next_batch(execution),
+        },
         work.clone(),
         SourceRun::commit,
     )?;
@@ -129,14 +132,18 @@ impl LaneOutput for SourceOutput {
 }
 
 impl SourceRun {
-    fn next_batch(&mut self) -> Option<SourceWork> {
+    /// The next source batch, after moving stored batches to host memory until it fits the grant.
+    fn next_batch(&mut self, execution: &BoundedExecutionAttempt<'_>) -> Result<Option<SourceWork>> {
         if self.queue.is_empty() {
-            return None;
+            return Ok(None);
         }
         let counts = self.accumulation.counts();
         let treatment = self.accumulation.next_treatment();
-        let batch = self.queue.next_batch(self.accumulation.stored_bytes(), treatment)?;
-        Some(SourceWork::Batch(BatchWork { batch, treatment, counts, measure: self.queue.measure }))
+        let Some((batch, room_bytes)) = self.queue.next_batch(self.accumulation.stored_bytes(), treatment) else {
+            return Ok(None);
+        };
+        execution.evict(room_bytes, execution.pin_epoch())?;
+        Ok(Some(SourceWork::Batch(BatchWork { batch, treatment, counts, measure: self.queue.measure })))
     }
 
     fn commit(&mut self, execution: &mut BoundedExecutionAttempt<'_>, output: SourceOutput) -> Result<()> {
@@ -248,6 +255,11 @@ fn planned_bytes(chunks: &[SourceChunk]) -> Option<u64> {
 ///
 /// A chunk is cut only when that model says its working set cannot fit in one lane's share of the
 /// free bytes. Every read has a fixed cost, so a chunk that merely passes the target is read whole.
+///
+/// Stored batches that could move to host memory count as free. Before a batch is dispatched, the
+/// coordinator moves as many as it takes for the batches that stay on the device, what the attempt
+/// held at the start and the working sets of all lanes, each at the size of this batch, to fit the
+/// grant.
 struct SourceQueue {
     chunks: VecDeque<SourceChunk>,
     /// Why every batch holds one chunk, when the reader cannot combine chunks.
@@ -293,17 +305,17 @@ impl SourceQueue {
         self.chunks.is_empty()
     }
 
-    /// The next batch while the attempt stores `stored_bytes`.
-    fn next_batch(&mut self, stored_bytes: u64, treatment: InputTreatment) -> Option<SourceChunkBatch> {
+    /// The next batch while the attempt stores `stored`, and the stored bytes to move to host
+    /// memory before it runs.
+    fn next_batch(&mut self, stored: StoredBytes, treatment: InputTreatment) -> Option<(SourceChunkBatch, u64)> {
         let hash_partitioned = treatment != InputTreatment::Reduce;
         let max_bytes = self
             .policy
             .source_adjacent_raw_source_batch_target_bytes(self.memory_policy, hash_partitioned, self.lanes)
             .max(self.largest_chunk_bytes);
-        let free_bytes = self
-            .memory_policy
-            .device_budget_bytes
-            .saturating_sub(self.held_bytes_at_start.saturating_add(stored_bytes));
+        let budget_bytes = self.memory_policy.device_budget_bytes;
+        let held_bytes = self.held_bytes_at_start.saturating_add(stored.device);
+        let free_bytes = budget_bytes.saturating_sub(held_bytes.saturating_sub(stored.movable));
         let row_bytes = self.working_set_bytes_per_row(hash_partitioned);
         let rows_within = |bytes: u64| row_bytes.map(|row_bytes| (bytes / self.lanes as u64 / row_bytes).max(1));
         let max_rows = rows_within(self.policy.source_adjacent_raw_batch_working_set_target_bytes(free_bytes));
@@ -325,7 +337,12 @@ impl SourceQueue {
         self.chunks.drain(..batch.chunks.len());
         let batch_index = self.batches;
         self.batches += 1;
-        Some(SourceChunkBatch { batch_index, ..batch })
+        let batch_rows = batch.chunks.iter().map(|chunk| chunk.known_row_count).sum::<Option<u64>>();
+        let lanes_bytes = row_bytes
+            .zip(batch_rows)
+            .map(|(row_bytes, rows)| rows.saturating_mul(row_bytes).saturating_mul(self.lanes as u64));
+        let room_bytes = lanes_bytes.map_or(0, |bytes| held_bytes.saturating_add(bytes).saturating_sub(budget_bytes));
+        Some((SourceChunkBatch { batch_index, ..batch }, room_bytes))
     }
 
     /// `None` when neither an observation nor a planned chunk says how wide a row is.

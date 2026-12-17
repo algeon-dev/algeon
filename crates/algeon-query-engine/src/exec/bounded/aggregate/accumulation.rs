@@ -215,6 +215,14 @@ pub(super) fn next_use(kind: BatchKind, order: usize) -> NextUse {
     NextUse::new(kind as u8, order as u64)
 }
 
+/// Device bytes of the attempt's stored batches when a source batch is sized.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct StoredBytes {
+    pub(super) device: u64,
+    /// The part of `device` that moving batches to the attempt's HOST share could free.
+    pub(super) movable: u64,
+}
+
 /// Input slices that wait for one partial aggregate.
 #[derive(Default)]
 struct WaitingPartition {
@@ -256,9 +264,10 @@ impl AggregateAccumulation {
         Some(PartitionCounts { inputs: self.inputs.len(), states })
     }
 
-    /// Device bytes of the batches that wait in the attempt, in every fragment and on every lane.
-    pub(super) fn stored_bytes(&self) -> u64 {
-        self.store.usage().stored_bytes
+    /// Device bytes of the batches that wait in the attempt, in every fragment and on every lane,
+    /// and the part of them that could move to host memory now.
+    pub(super) fn stored_bytes(&self) -> StoredBytes {
+        StoredBytes { device: self.store.usage().stored_bytes, movable: self.store.movable_bytes() }
     }
 
     /// Bytes of input that may wait in the attempt without a charge on the retained-state share.
@@ -349,10 +358,13 @@ impl AggregateAccumulation {
             .max_by_key(|&partition| (self.inputs[partition].bytes, std::cmp::Reverse(partition)))
     }
 
-    /// Sizes the charge of the waiting slices and returns whether they may keep waiting.
+    /// Sizes the charge of the waiting slices and returns whether they may keep waiting. While the
+    /// attempt's HOST share could hold every batch that may move, the slices carry no charge,
+    /// because they can wait in host memory.
     fn hold_inputs(&mut self) -> bool {
         let bytes = self.inputs.iter().map(|waiting| waiting.bytes).sum::<u64>();
-        self.input_hold.try_resize(if bytes > self.uncharged_input_bytes() { bytes } else { 0 })
+        let charged = bytes > self.uncharged_input_bytes() && !self.store.host_covers(0);
+        self.input_hold.try_resize(if charged { bytes } else { 0 })
     }
 
     fn take_partition(&mut self, partition: usize) -> InputPartition {

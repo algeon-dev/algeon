@@ -33,7 +33,7 @@ use super::report_commit::{QueryHandleReportCommit, project_pool_usage};
 use crate::{
     observability::AttemptTimedDomainUsage,
     runtime::{
-        AttemptStreamProviderRoute,
+        AttemptBatchUsage, AttemptStreamProviderRoute,
         allocator_correlation::AttemptCacheScopeAllocatorCorrelation,
         query_service::{
             AdmissionRequestId, AttemptCapabilityEvidence, ExecutionContext, Mutex, QueryCompletion,
@@ -184,7 +184,7 @@ impl QueryHandleRelease {
             let root_context = root_context.expect("root context with a stream lease is present");
             let stream_provider_route = self.attempt_stream_provider_route.take();
             let external_completion = self.take_external_completion();
-            let commit = self.prepare_report_commit();
+            let commit = self.prepare_report_commit(Some(root_context.attempt_batches().usage()));
             let terminal_outcome = self.terminal_outcome.clone();
             let internal_cleanup = QueryHandleReleaseGuard::new(mem::replace(self, Self::empty_recovered_release()));
             // The health commit, usage sample, and observation seal run before
@@ -218,13 +218,14 @@ impl QueryHandleRelease {
             drop_recovering(Some(root_context), "root execution context");
             return;
         }
+        let batch_usage = root_context.as_ref().map(|context| context.attempt_batches().usage());
         // A root context without its stream lease still references the
         // attempt domain; it must be gone before `release_unconsumed_physical`
         // destroys that domain below.
         drop(root_context);
         // Fence accounting on root-stream cleanup; publishing from the GPU job can
         // deadlock reentrant backend close.
-        let commit = self.prepare_report_commit();
+        let commit = self.prepare_report_commit(batch_usage);
         if let Some(stream_lease) = self.envelope.as_mut().and_then(|envelope| envelope.release_unconsumed_physical()) {
             let external_completion = self.take_external_completion();
             let terminal_outcome = self.terminal_outcome.clone();
@@ -294,8 +295,10 @@ impl QueryHandleRelease {
 
     /// Captures everything the report commit needs after GPU cleanup
     /// completes: the service for health commits, the device, and the
-    /// attempt domain clone for the final usage sample.
-    fn prepare_report_commit(&mut self) -> QueryHandleReportCommit {
+    /// attempt domain clone for the final usage sample. `batch_usage` is what
+    /// the attempt's batch store holds once every context of the attempt is
+    /// done.
+    fn prepare_report_commit(&mut self, batch_usage: Option<AttemptBatchUsage>) -> QueryHandleReportCommit {
         let (domain, memory_grant, allocator_domain_attempt) =
             self.envelope.as_mut().map_or((None, None, None), |envelope| {
                 let domain = envelope.domain().cloned();
@@ -319,6 +322,7 @@ impl QueryHandleRelease {
             #[cfg(test)]
             release_commit_gate: self.release_commit_gate.take(),
             terminal_domain_usage: self.terminal_domain_usage.take(),
+            batch_usage,
         }
     }
 
@@ -411,7 +415,8 @@ impl Drop for QueryHandleRelease {
         // it invokes its body: cleanup completion is unproven and fault
         // isolation is unknown, so the commit marks the backend unhealthy
         // before the seal and only then releases capacity.
-        let commit = self.prepare_report_commit();
+        let batch_usage = self.root_context.as_ref().map(|context| context.attempt_batches().usage());
+        let commit = self.prepare_report_commit(batch_usage);
         let activity_tail = commit.run(
             self.take_external_completion(),
             self.terminal_outcome.clone(),

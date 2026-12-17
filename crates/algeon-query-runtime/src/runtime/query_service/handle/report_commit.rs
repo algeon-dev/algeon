@@ -23,6 +23,7 @@ use crate::{
         has_proven_device_local_fault_evidence,
     },
     runtime::{
+        AttemptBatchUsage,
         allocator_correlation::{
             AllocatorDomainAttempt, AllocatorEventEvidenceRead, AttemptCacheScopeAllocatorCorrelation,
             discard_admitted_domain, retire_admitted_domain,
@@ -73,6 +74,8 @@ pub(super) struct QueryHandleReportCommit {
     #[cfg(test)]
     pub(super) release_commit_gate: Option<Arc<ReleaseCommitGate>>,
     pub(super) terminal_domain_usage: Option<cudf::QueryMemoryDomainUsage>,
+    /// What the attempt's batch store held when the release began.
+    pub(super) batch_usage: Option<AttemptBatchUsage>,
 }
 
 /// Outcome of freezing a domain whose outputs stay resident. A failure keeps
@@ -218,7 +221,8 @@ impl QueryHandleReportCommit {
                 decide_capacity_commit(self.device_ordinal, self.domain.as_ref(), evidence, self.terminal_domain_usage)
             },
         };
-        let CapacityCommitDecision { disposition, usage, native_fault_evidence } = decision;
+        let CapacityCommitDecision { disposition, usage, native_fault_evidence } =
+            self.quarantine_stored_leftover(decision);
         if let Some(usage) = usage.as_ref() {
             debug_assert_eq!(
                 usage.domain_id,
@@ -234,6 +238,27 @@ impl QueryHandleReportCommit {
             allocator_event_evidence,
             resident_cleanup_failure,
         }
+    }
+
+    /// A batch left in the attempt's store after every context of the attempt is done holds
+    /// device memory or pinned host slabs that no owner releases. Like residual domain usage, it
+    /// keeps the device out of admission.
+    fn quarantine_stored_leftover(&self, mut decision: CapacityCommitDecision) -> CapacityCommitDecision {
+        let Some(usage) = self.batch_usage else { return decision };
+        let reusable = matches!(
+            decision.disposition,
+            CapacityCommitDisposition::HealthyReuse | CapacityCommitDisposition::FrozenResident { .. }
+        );
+        if reusable && (usage.batches != 0 || usage.host_bytes != 0) {
+            decision.disposition = CapacityCommitDisposition::DeviceQuarantine {
+                reason: format!(
+                    "residual attempt batch store after terminal cleanup on device {} \
+                     (batches={}, stored_bytes={}, host_bytes={})",
+                    self.device_ordinal, usage.batches, usage.stored_bytes, usage.host_bytes
+                ),
+            };
+        }
+        decision
     }
 
     fn record_terminal_cleanup_failure(

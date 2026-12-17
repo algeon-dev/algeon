@@ -239,7 +239,7 @@ impl PartitionStates {
             incoming_bytes,
             self.partition_target_bytes,
         );
-        self.resolve_fold(fold, partition, partial_bytes + incoming_bytes)
+        self.resolve_fold(fold, partition, partial_bytes + incoming_bytes, incoming_bytes)
     }
 
     fn must_fold(&mut self, partition: usize) -> bool {
@@ -251,12 +251,20 @@ impl PartitionStates {
             state.merged_bytes(),
             self.partition_target_bytes,
         );
-        self.resolve_fold(fold, partition, partial_bytes)
+        self.resolve_fold(fold, partition, partial_bytes, 0)
     }
 
-    fn resolve_fold(&mut self, fold: PartitionFold, partition: usize, bytes: u64) -> bool {
+    /// Whether `partition`, whose partials come to `bytes` with the `incoming_bytes` about to be
+    /// stored, folds now. Partials past the uncharged amount fold unless the retained-state share
+    /// holds them, or the attempt's HOST share could hold every batch that may move and the
+    /// incoming one, in which case they carry no charge.
+    fn resolve_fold(&mut self, fold: PartitionFold, partition: usize, bytes: u64, incoming_bytes: u64) -> bool {
         match fold {
             PartitionFold::Fold => true,
+            PartitionFold::FoldUnlessHeld if self.store.host_covers(incoming_bytes) => {
+                self.resize_hold(partition, 0);
+                false
+            },
             PartitionFold::FoldUnlessHeld => !self.resize_hold(partition, bytes),
             PartitionFold::Keep => false,
         }

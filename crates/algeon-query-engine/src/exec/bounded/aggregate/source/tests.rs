@@ -76,7 +76,9 @@ fn queue(chunks: &[SourceChunk], lanes: usize, budget_mib: u64) -> SourceQueue {
 
 /// The batches of hash-partitioned rows the queue hands out while nothing is stored.
 fn partitioned_batches(queue: &mut SourceQueue) -> Vec<SourceChunkBatch> {
-    std::iter::from_fn(|| queue.next_batch(0, InputTreatment::Partition)).collect()
+    std::iter::from_fn(|| queue.next_batch(StoredBytes::default(), InputTreatment::Partition))
+        .map(|(batch, _)| batch)
+        .collect()
 }
 
 fn chunk_counts(batches: &[SourceChunkBatch]) -> Vec<usize> {
@@ -105,7 +107,10 @@ fn batches_fill_a_lane_by_planned_bytes_and_keep_every_chunk_once() {
     );
 
     let mut reduced = queue(&chunks, 2, 1200);
-    assert_eq!(reduced.next_batch(0, InputTreatment::Reduce).expect("first batch").chunk_count(), 5);
+    assert_eq!(
+        reduced.next_batch(StoredBytes::default(), InputTreatment::Reduce).expect("first batch").0.chunk_count(),
+        5
+    );
 
     let mut singletons = queue(&chunks, 2, 1200);
     singletons.singleton_reason = Some("partition_columns");
@@ -123,7 +128,8 @@ fn the_widest_observed_rows_and_the_held_bytes_bound_a_batch() {
         queue.held_bytes_at_start = held_mib / 2 * MIB;
         queue.observe(&read_of(10, 10 * KIB, 10 * KIB));
         queue.observe(&read_of(1_000, 1_000, 1_000));
-        std::iter::from_fn(|| queue.next_batch(held_mib / 2 * MIB, treatment)).collect::<Vec<_>>()
+        let stored = StoredBytes { device: held_mib / 2 * MIB, movable: 0 };
+        std::iter::from_fn(|| queue.next_batch(stored, treatment)).map(|(batch, _)| batch).collect::<Vec<_>>()
     };
 
     // Half of 768 MiB holds 128 Ki partitioned rows or 192 Ki reduced ones.
@@ -138,6 +144,28 @@ fn the_widest_observed_rows_and_the_held_bytes_bound_a_batch() {
     assert_eq!(large.iter().map(|batch| row_groups(batch).len()).collect::<Vec<_>>(), [5; 8]);
     let cut = batches(InputTreatment::Partition, 384, 200 * KIB, 5);
     assert_eq!(cut[..3].iter().map(|batch| row_groups(batch).len()).collect::<Vec<_>>(), [3, 2, 3]);
+}
+
+/// Stored batches that could move to host memory count as free. With 512 MiB of a 768 MiB grant
+/// stored and all of it movable, the queue cuts the batches it cuts with nothing stored, and before
+/// each one asks to move what its 384 MiB working set needs beyond the rest of the grant. With none
+/// movable, the 256 MiB left bound the batches and nothing has to move.
+#[test]
+fn movable_stored_batches_count_as_free_and_move_before_a_batch() {
+    const KIB: u64 = 1 << 10;
+    let chunks = (0..8).map(|index| chunk(index, 1, MIB, Some(32 * KIB))).collect::<Vec<_>>();
+    let batches = |movable_mib: u64| {
+        let mut queue = queue(&chunks, 1, 768);
+        queue.observe(&read_of(10, 10 * KIB, 10 * KIB));
+        queue.observe(&read_of(1_000, 1_000, 1_000));
+        let stored = StoredBytes { device: 512 * MIB, movable: movable_mib * MIB };
+        let batches = std::iter::from_fn(|| queue.next_batch(stored, InputTreatment::Partition)).collect::<Vec<_>>();
+        let rooms = batches.iter().map(|(_, room)| room / MIB).collect::<Vec<_>>();
+        (chunk_counts(&batches.into_iter().map(|(batch, _)| batch).collect::<Vec<_>>()), rooms)
+    };
+
+    assert_eq!(batches(512), (vec![4, 4], vec![128, 128]));
+    assert_eq!(batches(0), (vec![1; 8], vec![0; 8]));
 }
 
 #[test]

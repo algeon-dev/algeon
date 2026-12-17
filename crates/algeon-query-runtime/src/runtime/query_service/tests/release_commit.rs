@@ -5,6 +5,10 @@
 use query_planning::error::QueryErrorCode;
 
 use super::*;
+use crate::{
+    observability::MetricsRecorder,
+    runtime::{GpuBackendDeviceConfig, GpuDeviceMemoryLimit, GpuMemoryOwnership, NextUse},
+};
 
 fn wait_until(deadline: Instant, mut condition: impl FnMut() -> bool, what: &str) {
     while !condition() {
@@ -967,6 +971,69 @@ fn residual_terminal_domain_usage_quarantines_before_report_and_capacity_release
         || device.ledger().snapshot().map(|snapshot| snapshot.active_attempts == 0).unwrap_or(false),
         "quarantined attempt releases its held capacity after report publication",
     );
+}
+
+/// A stored batch left in host memory after every context of the attempt is done closes device
+/// admission, although the attempt domain holds none of its bytes.
+#[test]
+fn a_stored_batch_left_in_host_memory_quarantines_the_device() {
+    const CAPACITY_BYTES: u64 = 64 << 20;
+    let profile = GpuBackendDeviceProfile::new(0)
+        .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: CAPACITY_BYTES })
+        .with_default_query_limit_bytes(CAPACITY_BYTES / 8)
+        .with_source_work_per_attempt(2)
+        .with_max_active_attempts(1)
+        .with_host_spill_limit_bytes(4 << 20)
+        .with_installation_bounds(GpuBackendDeviceInstallationBounds::new(3, 1 + RESERVED_LIFECYCLE_WORKERS, 1));
+    let service = runtime_test_service_with_profiles(
+        QueryExecutionConfig::default(),
+        QueueBounds { max_waiters: 8, max_wait: Duration::from_millis(500) },
+        vec![GpuBackendDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive)],
+    )
+    .expect("runtime-backed service with a HOST spill limit");
+    let device = service.inner.resources.devices.context_by_ordinal(0).expect("device context");
+    let backend_lifecycle = BackendLifecycle::new();
+    let attempt = AttemptOwner::begin(
+        BeginAttemptRequest {
+            observation: RuntimeObservationConfig::bounded(32, 32 * 1024),
+            ..BeginAttemptRequest::default()
+        },
+        backend_lifecycle.try_begin_observation().expect("attempt observation permit"),
+        Arc::new(AttemptBackendCounters::default()),
+        None,
+    );
+    let attempt_owner = attempt.owner;
+    let completion = attempt.completion.completion();
+    let attempt_handle = attempt_owner.handle();
+    attempt_handle.record_planning_started().expect("planning starts");
+    attempt_handle.record_planning_finished().expect("planning finishes");
+    attempt_handle.set_disposition(AttemptDisposition::Native).expect("native disposition");
+    let admitted = service
+        .admit_query_with_request(QueryAdmissionRequest::new(attempt_owner.admission_binding()))
+        .expect("admission");
+    let context = admitted.acquire_context().expect("attempt context");
+    attempt_handle.record_physical_execution_started().expect("physical execution starts");
+    attempt_handle.record_gpu_execution_started().expect("GPU execution starts");
+    let runtime = context.context().shared_runtime().expect("attempt runtime");
+    let values = (0..1_000i64).collect::<Vec<_>>();
+    let frame = DataFrame::from_series([("v", runtime.series(&values).expect("upload"))]).expect("frame");
+    let store = context.context().attempt_batches();
+    let batch = store.insert(GpuDataFrame::new(frame), 8_000, NextUse::new(0, 0));
+    let metrics = MetricsRecorder::new(RuntimeObservationHandle::disabled(), PlanExecutionId::new("leak"));
+    assert_eq!(store.evict(1, None, &metrics).expect("the batch moves"), 8_000);
+    // A handle that is never dropped stands for an owner that leaked the batch.
+    std::mem::forget(batch);
+    drop(context);
+    attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("outcome commits");
+    drop(admitted);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_until(deadline, || completion.is_ready(), "the leaking attempt publishes its report");
+    let health = device.ledger().snapshot().expect("device ledger snapshot").health;
+    let DeviceAdmissionHealth::Closed { reason, .. } = health else {
+        panic!("a batch left in the store must close device admission: {health:?}");
+    };
+    assert!(reason.contains("batches=1") && reason.contains("host_bytes=1048576"), "{reason}");
 }
 
 /// Owner attestation must reject a residual the allocation registry still

@@ -43,9 +43,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(device_budget_bytes: u64) -> Self {
+        Self::with_host_spill_limit(device_budget_bytes, 0)
+    }
+
+    /// A fixture whose stored batches may take `host_spill_limit_bytes` of host memory.
+    fn with_host_spill_limit(device_budget_bytes: u64, host_spill_limit_bytes: u64) -> Self {
         let memory_control_policy =
             MemoryControlPolicy { device_budget_bytes, ..StandaloneConfig::default().memory_control_policy };
-        let config = StandaloneConfig { memory_control_policy, ..StandaloneConfig::default() };
+        let config = StandaloneConfig { memory_control_policy, host_spill_limit_bytes, ..StandaloneConfig::default() };
         Self {
             context: ExecutionContext::standalone(config).expect("standalone execution context"),
             metrics: ExecutionMetrics::detached("aggregate_accumulation_tests"),
@@ -268,11 +273,19 @@ fn distinct_keys_are_cut_for_the_whole_input_and_aggregated_once_per_partition()
 /// by another holder, the ninth 16 MB frame therefore aggregates a partition early. The result
 /// does not change, and the copies that two partial aggregates of one partition keep are merged.
 /// The share belongs to the attempt, so a holder in another fragment of it takes the same share.
+/// While a HOST share could hold every stored batch, the slices carry no charge and nothing is
+/// aggregated early; a HOST share they outgrow leaves the charge as it is without one.
 fn waiting_slices_are_aggregated_early_when_the_share_refuses_them() {
     let case = Case::distinct_pairs();
     let budget = 1024 * MIB;
-    for (holder, partials) in [(None, 2), (Some(ShareHolder::SameFragment), 3), (Some(ShareHolder::OtherFragment), 3)] {
-        let fixture = Fixture::new(budget);
+    for (holder, host_spill_limit, partials) in [
+        (None, 0, 2),
+        (Some(ShareHolder::SameFragment), 0, 3),
+        (Some(ShareHolder::OtherFragment), 0, 3),
+        (Some(ShareHolder::SameFragment), 1024 * MIB, 2),
+        (Some(ShareHolder::SameFragment), 64 * MIB, 3),
+    ] {
+        let fixture = Fixture::with_host_spill_limit(budget, host_spill_limit);
         let mut execution = fixture.attempt();
         let lease = fixture.context.try_acquire_attempt_work_lease(|| None).expect("work lease").expect("lease");
         let other_fragment = BoundedExecutionAttempt::new(lease.context(), budget, &fixture.metrics);
@@ -284,7 +297,10 @@ fn waiting_slices_are_aggregated_early_when_the_share_refuses_them() {
         let frames = 12;
         let output = case.aggregate_stream(&mut execution, vec![pair_frame(&case); frames], frames as i64 * FRAME_ROWS);
         assert_each_pair_once(&output);
-        assert_eq!(fixture.metrics.snapshot().partial_aggregate_count, partials, "holder: {holder:?}");
+        let metrics = fixture.metrics.snapshot();
+        let case = format!("holder: {holder:?}, HOST limit: {host_spill_limit}");
+        assert_eq!(metrics.partial_aggregate_count, partials, "{case}");
+        assert_eq!(metrics.host_spilled_batches, 0, "{case}: a 1 GiB grant holds every batch");
     }
 }
 
@@ -531,11 +547,14 @@ fn only_partitions_with_several_slices_run_a_merge_aggregate() {
 
 /// Three overlapping 21 MB slices stay below one 128 MiB partition target and merge once, when the
 /// input ends. They pass the 16 MiB that slices may hold without a charge, so with the share taken
-/// the partition folds before the end, and its merged state is aggregated again.
+/// the partition folds before the end, and its merged state is aggregated again. A HOST share that
+/// could hold the slices waives their charge, and one they outgrow does not.
 fn slices_below_one_target_fold_once_while_the_share_holds_them() {
     let (slice_rows, half) = (600_000i64, 300_000i64);
-    for (share_taken, merge_aggregates) in [(false, 1), (true, 2)] {
-        let fixture = Fixture::new(DEVICE_BUDGET_BYTES);
+    for (share_taken, host_spill_limit, merge_aggregates) in
+        [(false, 0, 1), (true, 0, 2), (true, 1024 * MIB, 1), (true, 32 * MIB, 2)]
+    {
+        let fixture = Fixture::with_host_spill_limit(DEVICE_BUDGET_BYTES, host_spill_limit);
         let mut merge = StateMerge::new(&fixture, 1);
         let mut other_holder = merge.execution.batches().expect("coordinator attempt").charge(HoldShare::RetainedState);
         if share_taken {
@@ -547,9 +566,43 @@ fn slices_below_one_target_fold_once_while_the_share_holds_them() {
         let expected = (0..4 * half)
             .map(|key| merged_row(key, if (half..3 * half).contains(&key) { 2 } else { 1 }))
             .collect::<Vec<_>>();
-        assert!(merge.finish() == vec![(0, expected)], "share taken: {share_taken}");
-        assert_eq!(fixture.merge_aggregate_count(), merge_aggregates, "share taken: {share_taken}");
+        let case = format!("share taken: {share_taken}, HOST limit: {host_spill_limit}");
+        assert!(merge.finish() == vec![(0, expected)], "{case}");
+        assert_eq!(fixture.merge_aggregate_count(), merge_aggregates, "{case}");
+        assert_eq!(fixture.metrics.snapshot().host_spilled_batches, 0, "{case}");
     }
+}
+
+/// Four partitions of three overlapping 21 MB partial states nearly fill a 288 MiB grant, so the
+/// merge of each partition is rejected by the query cap. The rejection moves states of the
+/// partitions merged later to host memory, the merge runs again, and every state comes back when
+/// its merge or its finalization reads it. No partition is cut again, and the output is exact.
+fn states_that_outgrow_the_grant_wait_in_host_memory_and_come_back() {
+    let (slice_rows, half) = (600_000i64, 300_000i64);
+    let fixture = Fixture::with_host_spill_limit(288 * MIB, 1024 * MIB);
+    let partitions = 4;
+    let mut merge = StateMerge::new(&fixture, partitions);
+    for partition in 0..partitions {
+        let first = partition as i64 * 4 * half;
+        for start in [first, first + half, first + 2 * half] {
+            merge.push(partition, &partial_state(start..start + slice_rows));
+        }
+    }
+    let expected = (0..partitions)
+        .map(|partition| {
+            let first = partition as i64 * 4 * half;
+            let rows = (first..first + 4 * half)
+                .map(|key| merged_row(key, if (first + half..first + 3 * half).contains(&key) { 2 } else { 1 }))
+                .collect::<Vec<_>>();
+            (partition, rows)
+        })
+        .collect::<Vec<_>>();
+
+    assert!(merge.finish() == expected);
+    let metrics = fixture.metrics.snapshot();
+    assert!(metrics.host_spilled_bytes > 0 && metrics.host_restored_bytes > 0, "{metrics:?}");
+    let usage = fixture.context.attempt_batches().usage();
+    assert_eq!((usage.batches, usage.stored_bytes, usage.host_bytes), (0, 0, 0));
 }
 
 /// One partition was planned and the states outgrow it: after two folds its merged state passes
@@ -647,7 +700,7 @@ enum InputEnd {
     Panic,
 }
 
-/// Uploads its frames, then ends as `end` says.
+/// Uploads its frames, moves every stored batch it can to host memory, then ends as `end` says.
 struct FailingFrames {
     frames: std::vec::IntoIter<RecordBatch>,
     end: InputEnd,
@@ -659,6 +712,10 @@ impl ResidentFrameStreamSource for FailingFrames {
             return Some(upload(execution.context(), execution.metrics(), &batch));
         }
         let operation = "query_engine.aggregate.accumulation_test_input";
+        let store = execution.context().attempt_batches();
+        if let Err(error) = store.evict(u64::MAX, None, execution.metrics()) {
+            return Some(Err(error));
+        }
         Some(match self.end {
             InputEnd::Error => Err(QueryError::new(QueryErrorCode::InvalidPlan, operation, "the input failed")),
             InputEnd::Cancellation => {
@@ -671,11 +728,12 @@ impl ResidentFrameStreamSource for FailingFrames {
 }
 
 /// An aggregate whose input fails, is cancelled or panics after ten 16 MB frames, more than wait
-/// uncharged, leaves no batch and no charge in the attempt's store.
+/// uncharged, leaves no batch, no charge and no host bytes in the attempt's store, also when
+/// batches wait in host memory.
 fn a_failed_aggregate_leaves_the_store_empty() {
     let case = Case::distinct_pairs();
     for end in [InputEnd::Error, InputEnd::Cancellation, InputEnd::Panic] {
-        let fixture = Fixture::new(1024 * MIB);
+        let fixture = Fixture::with_host_spill_limit(1024 * MIB, 1024 * MIB);
         let frames = 10;
         let result = catch_unwind(AssertUnwindSafe(|| {
             let mut execution = fixture.attempt();
@@ -700,7 +758,9 @@ fn a_failed_aggregate_leaves_the_store_empty() {
         assert!(!matches!(result, Ok(Ok(()))), "{end:?} ends the aggregate");
         let usage = fixture.context.attempt_batches().usage();
         assert!(usage.pins > 0, "{end:?}: the frames were stored and read");
-        assert_eq!((usage.batches, usage.stored_bytes, usage.retained_state_bytes), (0, 0, 0), "{end:?}");
+        assert!(fixture.metrics.snapshot().host_spilled_batches > 0, "{end:?}: batches waited in host memory");
+        let left = (usage.batches, usage.stored_bytes, usage.host_bytes, usage.retained_state_bytes);
+        assert_eq!(left, (0, 0, 0, 0), "{end:?}");
     }
 }
 
@@ -746,6 +806,10 @@ fn accumulation_cases() {
         (
             "exec::bounded::aggregate::accumulation::tests::a_partition_that_outgrows_its_target_is_cut_again",
             a_partition_that_outgrows_its_target_is_cut_again,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::states_that_outgrow_the_grant_wait_in_host_memory_and_come_back",
+            states_that_outgrow_the_grant_wait_in_host_memory_and_come_back,
         ),
         (
             "exec::bounded::aggregate::accumulation::tests::a_failed_cut_leaves_every_state_stored",
