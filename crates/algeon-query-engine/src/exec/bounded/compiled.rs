@@ -18,7 +18,7 @@ mod state;
 
 // These unit tests use private admission hooks owned by compiled execution.
 #[cfg(test)]
-mod execution_tests;
+pub(in crate::exec::bounded) mod execution_tests;
 
 use executor::CompiledGpuTaskExecutor;
 pub(in crate::exec::bounded) use frame_stream::{GroupKeyState, ResidentFrameStreamPayload, ResidentFrameStreamSource};

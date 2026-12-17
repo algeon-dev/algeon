@@ -2,9 +2,14 @@
 //!
 //! Frames are staged in order on the calling thread, so partition counts, partial aggregates and
 //! merges are exact here. The source driver has the same accumulation behind execution lanes and
-//! is covered by the native execution tests.
+//! is covered by the native execution tests; the cases here that read a Parquet source check only
+//! which states it moves to host memory ahead of a batch.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{
+    fs::File,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+};
 
 use arrow::{
     array::{ArrayRef, Float64Array, Int32Array, Int64Array, UInt8Array},
@@ -12,9 +17,15 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use cudf::testing::run_named_cases;
+use parquet::{
+    arrow::ArrowWriter,
+    file::properties::{EnabledStatistics, WriterProperties},
+};
 use query_planning::{
     error::{QueryError, QueryErrorCode},
     expr::{AggregateExpr, AggregateFunction, AggregateSpec, Expr, GroupingSetsSpec},
+    pipeline::AggregateInputHints,
+    source::LocalParquetSource,
 };
 use query_runtime::runtime::StandaloneConfig;
 
@@ -22,11 +33,14 @@ use super::*;
 use crate::exec::bounded::{
     BoundedPartitionTargetPolicy, DataFrame, ExecutionContext, ExecutionMetrics, GpuDataFrame, MemoryControlPolicy,
     aggregate::{
-        execute_compiled_bounded_aggregate_from_frame, execute_compiled_bounded_aggregate_from_stream,
-        final_merge::finalize_merged_state,
+        execute_compiled_bounded_aggregate_from_frame, execute_compiled_bounded_aggregate_from_source_stream,
+        execute_compiled_bounded_aggregate_from_stream, final_merge::finalize_merged_state,
     },
-    compiled::{ResidentFrameStreamPayload, ResidentFrameStreamSource},
-    observe_device_memory_bytes,
+    compiled::{
+        ResidentFrameStreamPayload, ResidentFrameStreamSource,
+        execution_tests::fixtures_parquet::fixture_local_parquet_file,
+    },
+    observe_device_memory_bytes, plan_bounded_aggregate_input_local_parquet_source_stream,
 };
 
 const MERGE_AGGREGATE_OPERATION: &str = "query_engine.final_merge.aggregate";
@@ -825,7 +839,105 @@ fn accumulation_cases() {
             "exec::bounded::aggregate::accumulation::tests::an_abandoned_accumulation_leaves_the_store_empty",
             an_abandoned_accumulation_leaves_the_store_empty,
         ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::the_states_of_partitions_that_fold_again_stay_on_the_device",
+            the_states_of_partitions_that_fold_again_stay_on_the_device,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::states_read_after_the_input_move_ahead_of_a_batch",
+            states_read_after_the_input_move_ahead_of_a_batch,
+        ),
     ]);
+}
+
+/// Writes `repeats` runs of `keys` rows of `k` and `v` to `path`, in row groups of 1 Mi rows, and
+/// returns the source over the file. Row `r` of a run has the key `r` and every value is 1.
+fn repeated_keys_source(path: &Path, schema: &ArrowSchemaRef, keys: usize, repeats: usize) -> LocalParquetSource {
+    const ROW_GROUP_ROWS: usize = 1 << 20;
+    // Plain, uncompressed pages keep the write of tens of millions of rows short in a debug build.
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .build();
+    let file = File::create(path).expect("source file");
+    let mut writer = ArrowWriter::try_new(file, Arc::clone(schema), Some(properties)).expect("parquet writer");
+    let groups = (0..keys)
+        .step_by(ROW_GROUP_ROWS)
+        .map(|start| {
+            let rows = start as i64..(start + ROW_GROUP_ROWS).min(keys) as i64;
+            let values = Int64Array::from_iter_values(rows.clone().map(|_| 1));
+            let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(rows)), Arc::new(values)];
+            RecordBatch::try_new(Arc::clone(schema), columns).expect("batch")
+        })
+        .collect::<Vec<_>>();
+    for group in std::iter::repeat_n(&groups, repeats).flatten() {
+        writer.write(group).expect("parquet write");
+        writer.flush().expect("row group");
+    }
+    writer.close().expect("parquet close");
+    let read_columns = schema.fields().iter().map(|field| field.name().clone()).collect();
+    LocalParquetSource::from_files(vec![fixture_local_parquet_file(path)], Arc::clone(schema), read_columns)
+}
+
+/// SUM(`v`) per `k` over `keys` keys that each appear once in every `keys` rows and `repeats`
+/// times in all, read in source batches under a grant of `budget_mib` whose stored batches may take
+/// 4 GiB of host memory.
+fn aggregate_repeated_keys(keys: usize, repeats: usize, budget_mib: u64) -> Fixture {
+    let case = Case::new(&["k", "v"], &["k"], &[(AggregateFunction::Sum, "v", "total")]);
+    let path = std::env::temp_dir().join(format!("query-engine-repeated-keys-{}-{keys}.parquet", std::process::id()));
+    let source = repeated_keys_source(&path, &case.input_schema, keys, repeats);
+    let fixture = Fixture::with_host_spill_limit(budget_mib * MIB, 4096 * MIB);
+    // Source reads record their facts in the scope of a plan execution.
+    let context = fixture.metrics.scope_context(&fixture.context).expect("metrics scope");
+    let mut execution = BoundedExecutionAttempt::new(&context, fixture.device_budget_bytes, &fixture.metrics);
+    let stream = plan_bounded_aggregate_input_local_parquet_source_stream(
+        &context,
+        &source,
+        NodeId::from_index_for_test(0),
+        false,
+        AggregateInputHints { adjacent_stages: false, grouped_string_key: false },
+        1,
+        &fixture.metrics,
+    )
+    .expect("source plan");
+    let output = execute_compiled_bounded_aggregate_from_source_stream(
+        &mut execution,
+        NodeId::from_index_for_test(1),
+        &case.aggregate,
+        &case.input_schema,
+        &case.output_schema,
+        stream,
+        true,
+        None,
+        None,
+    )
+    .expect("aggregate");
+    let output = download(&mut execution, output);
+    std::fs::remove_file(&path).expect("source file removal");
+    assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), keys);
+    assert!(values(&output, "total").iter().all(|total| *total == repeats as i64));
+    fixture
+}
+
+/// 16 Mi keys repeat four times across 64 Mi rows, and each of the partitions folds again before
+/// the input ends. Moving its states ahead of a batch would copy them back for that fold, so the
+/// source cuts its chunks instead and nothing moves to host memory.
+fn the_states_of_partitions_that_fold_again_stay_on_the_device() {
+    let fixture = aggregate_repeated_keys(16 << 20, 4, 1024);
+    let metrics = fixture.metrics.snapshot();
+    assert_eq!((metrics.retry_resource_exhausted_count, metrics.host_spilled_batches), (0, 0), "{metrics:?}");
+}
+
+/// 6 Mi keys repeat six times across 36 Mi rows, too few states for any of the partitions to fold
+/// again before the input ends. Their states move to host memory ahead of a batch, without a
+/// rejection, and nothing reads them before the input ends, so each moves once and comes back once.
+fn states_read_after_the_input_move_ahead_of_a_batch() {
+    let fixture = aggregate_repeated_keys(6 << 20, 6, 512);
+    let metrics = fixture.metrics.snapshot();
+    assert_eq!(metrics.retry_resource_exhausted_count, 0, "{metrics:?}");
+    assert!(metrics.host_spilled_batches > 0, "{metrics:?}");
+    assert_eq!(metrics.host_restored_bytes, metrics.host_spilled_bytes, "{metrics:?}");
 }
 
 /// Pieces keep being reduced while each at least halves its rows. After samples chose

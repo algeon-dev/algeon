@@ -2,7 +2,7 @@ use parquet::file::reader::{FileReader, SerializedFileReader};
 
 use super::*;
 
-pub(super) fn fixture_local_parquet_file(path: &Path) -> LocalParquetFile {
+pub(in crate::exec::bounded) fn fixture_local_parquet_file(path: &Path) -> LocalParquetFile {
     let mut file = LocalParquetFile::new(path);
     let reader = SerializedFileReader::try_from(path).unwrap_or_else(|error| {
         panic!("written pipeline fixture must be readable as Parquet: {}: {error}", path.display())

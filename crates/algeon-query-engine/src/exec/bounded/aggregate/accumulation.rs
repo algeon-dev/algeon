@@ -222,10 +222,15 @@ pub(super) const fn next_use(kind: BatchKind, order: usize) -> NextUse {
     NextUse::new(kind as u8, order as u64)
 }
 
-/// The batches that stay when room is made ahead of a source batch: input frames and waiting
-/// slices, which the next partial aggregates read, so moving them out ahead of time would copy
-/// them back within the same pass. A query-cap rejection may still move them.
-pub(super) const SPARED_AHEAD: Spare = Spare::UsedBefore(next_use(BatchKind::RunningFoldState, 0));
+/// What room made ahead of a source batch leaves on the device: the input and the states of
+/// partitions that fold again before the input ends. Moving such a state ahead of a batch copies it
+/// back at the next fold, for every batch, while a state read only after the input ended is copied
+/// once and every later batch gains the room.
+pub(super) const SPARE_RUNNING_FOLDS: Spare = Spare::UsedBefore(next_use(BatchKind::LastFoldState, 0));
+
+/// What room made for a batch that cutting cannot shrink further leaves on the device: input
+/// frames and waiting slices, which the next partial aggregates read.
+pub(super) const SPARE_INPUT: Spare = Spare::UsedBefore(next_use(BatchKind::RunningFoldState, 0));
 
 /// What the committed pieces showed of the whole input, from which the accumulation predicts the
 /// folds that are still to come.
@@ -261,9 +266,11 @@ impl InputProgress {
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct StoredBytes {
     pub(super) device: u64,
-    /// The part of `device` that moving partial and merged states to the attempt's HOST share
-    /// could free.
-    pub(super) movable: u64,
+    /// The part of `device` that moving the states read only after the input ended to the
+    /// attempt's HOST share could free.
+    pub(super) after_input: u64,
+    /// The part of `device` that moving every state could free.
+    pub(super) states: u64,
 }
 
 /// Input slices that wait for one partial aggregate.
@@ -330,9 +337,13 @@ impl AggregateAccumulation {
     }
 
     /// Device bytes of the batches that wait in the attempt, in every fragment and on every lane,
-    /// and the part of them that room made ahead of a source batch could move to host memory now.
+    /// and the parts of them that room made ahead of a source batch could move to host memory now.
     pub(super) fn stored_bytes(&self) -> StoredBytes {
-        StoredBytes { device: self.store.usage().stored_bytes, movable: self.store.movable_bytes(SPARED_AHEAD) }
+        StoredBytes {
+            device: self.store.usage().stored_bytes,
+            after_input: self.store.movable_bytes(SPARE_RUNNING_FOLDS),
+            states: self.store.movable_bytes(SPARE_INPUT),
+        }
     }
 
     /// Bytes of input that may wait in the attempt without a charge on the retained-state share.

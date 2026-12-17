@@ -14,14 +14,15 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use query_planning::execution_contracts::MemoryControlPolicy;
+use query_runtime::runtime::Spare;
 
 use super::{
     BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, BoundedSourceBatchingPolicy, Result,
     SourceAggregateTopK, SourceChunk, SourceChunkBatch,
     accumulation::{
         AggregateAccumulation, AggregateTarget, CountSource, InputPartition, InputPiece, InputShare, InputTreatment,
-        PartitionCounts, ReducedPartition, SPARED_AHEAD, SourceFacts, StagedPiece, StoredBytes, reduce_partition,
-        stage_piece,
+        PartitionCounts, ReducedPartition, SPARE_INPUT, SPARE_RUNNING_FOLDS, SourceFacts, StagedPiece, StoredBytes,
+        reduce_partition, stage_piece,
     },
 };
 use crate::{
@@ -150,10 +151,10 @@ impl SourceRun {
         let counts = self.accumulation.counts();
         let treatment = self.accumulation.next_treatment();
         self.accumulation.refresh_next_uses();
-        let Some((batch, room_bytes)) = self.queue.next_batch(self.accumulation.stored_bytes(), treatment) else {
+        let Some((batch, room)) = self.queue.next_batch(self.accumulation.stored_bytes(), treatment) else {
             return Ok(None);
         };
-        execution.evict(room_bytes, SPARED_AHEAD)?;
+        execution.evict(room.bytes, room.spare)?;
         let share = self.queue.measure.share_of(&batch.chunks);
         Ok(Some(SourceWork::Batch(BatchWork { batch, treatment, counts, measure: self.queue.measure, share })))
     }
@@ -257,6 +258,13 @@ fn planned_bytes(chunks: &[SourceChunk]) -> Option<u64> {
     chunks.iter().map(SourceChunk::planning_bytes).sum()
 }
 
+/// Device bytes to free before a source batch runs, and the stored batches that stay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Room {
+    bytes: u64,
+    spare: Spare,
+}
+
 /// The chunks not read yet, and what sizes the next batch.
 ///
 /// The planner sized each chunk to be live on every lane at once, so a lane gets at least one. Two
@@ -269,10 +277,14 @@ fn planned_bytes(chunks: &[SourceChunk]) -> Option<u64> {
 /// A chunk is cut only when that model says its working set cannot fit in one lane's share of the
 /// free bytes. Every read has a fixed cost, so a chunk that merely passes the target is read whole.
 ///
-/// Stored batches that could move to host memory count as free. Before a batch is dispatched, the
-/// coordinator moves as many as it takes for the batches that stay on the device, what the attempt
-/// held at the start and the working sets of all lanes, each at the size of this batch, to fit the
-/// grant.
+/// States that only the last folds and the output read count as free, because they move to host
+/// memory once and stay there until the input has ended. The states of partitions that fold again
+/// before the input ends do not count, since each would be copied back for that fold, and a
+/// further read of a smaller chunk costs less than the copy. When even one row group of the front
+/// chunk on every lane does not fit, cutting cannot help, so every state counts as free for that
+/// batch. Before a batch is dispatched, the coordinator moves the states counted as free until the
+/// batches that stay on the device, what the attempt held at the start and the working sets of all
+/// lanes, each at the size of this batch, fit the grant.
 struct SourceQueue {
     chunks: VecDeque<SourceChunk>,
     /// Why every batch holds one chunk, when the reader cannot combine chunks.
@@ -318,9 +330,9 @@ impl SourceQueue {
         self.chunks.is_empty()
     }
 
-    /// The next batch while the attempt stores `stored`, and the stored bytes to move to host
-    /// memory before it runs.
-    fn next_batch(&mut self, stored: StoredBytes, treatment: InputTreatment) -> Option<(SourceChunkBatch, u64)> {
+    /// The next batch while the attempt stores `stored`, and the room to make on the device before
+    /// it runs.
+    fn next_batch(&mut self, stored: StoredBytes, treatment: InputTreatment) -> Option<(SourceChunkBatch, Room)> {
         let hash_partitioned = treatment != InputTreatment::Reduce;
         let max_bytes = self
             .policy
@@ -328,8 +340,15 @@ impl SourceQueue {
             .max(self.largest_chunk_bytes);
         let budget_bytes = self.memory_policy.device_budget_bytes;
         let held_bytes = self.held_bytes_at_start.saturating_add(stored.device);
-        let free_bytes = budget_bytes.saturating_sub(held_bytes.saturating_sub(stored.movable));
+        let free_beside = |movable: u64| budget_bytes.saturating_sub(held_bytes.saturating_sub(movable));
         let row_bytes = self.working_set_bytes_per_row(hash_partitioned);
+        let row_group_bytes = row_bytes
+            .zip(self.front_row_group_rows())
+            .map(|(row_bytes, rows)| rows.saturating_mul(row_bytes).saturating_mul(self.lanes as u64));
+        let (free_bytes, spare) = match free_beside(stored.after_input) {
+            free if row_group_bytes.is_some_and(|bytes| bytes > free) => (free_beside(stored.states), SPARE_INPUT),
+            free => (free, SPARE_RUNNING_FOLDS),
+        };
         let rows_within = |bytes: u64| row_bytes.map(|row_bytes| (bytes / self.lanes as u64 / row_bytes).max(1));
         let max_rows = rows_within(self.policy.source_adjacent_raw_batch_working_set_target_bytes(free_bytes));
         if let Some(fitting_rows) = rows_within(free_bytes) {
@@ -354,8 +373,15 @@ impl SourceQueue {
         let lanes_bytes = row_bytes
             .zip(batch_rows)
             .map(|(row_bytes, rows)| rows.saturating_mul(row_bytes).saturating_mul(self.lanes as u64));
-        let room_bytes = lanes_bytes.map_or(0, |bytes| held_bytes.saturating_add(bytes).saturating_sub(budget_bytes));
-        Some((SourceChunkBatch { batch_index, ..batch }, room_bytes))
+        let bytes = lanes_bytes.map_or(0, |bytes| held_bytes.saturating_add(bytes).saturating_sub(budget_bytes));
+        Some((SourceChunkBatch { batch_index, ..batch }, Room { bytes, spare }))
+    }
+
+    /// Rows of one row group of the front chunk, at the chunk's mean.
+    fn front_row_group_rows(&self) -> Option<u64> {
+        let front = self.chunks.front()?;
+        let row_groups = front.known_read_row_group_count()?.max(1) as u64;
+        front.known_row_count.map(|rows| rows.div_ceil(row_groups))
     }
 
     /// `None` when neither an observation nor a planned chunk says how wide a row is.
