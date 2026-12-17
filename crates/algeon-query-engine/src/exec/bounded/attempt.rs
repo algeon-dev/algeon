@@ -1,7 +1,9 @@
 use query_planning::error::Result;
 use query_runtime::{
     observability::SourceReadFact,
-    runtime::{AttemptBatchStore, AttemptJob, AttemptJobsEnded, HoldCharge, HoldShare, PinEpoch, StoredBatch},
+    runtime::{
+        AttemptBatchStore, AttemptJob, AttemptJobsEnded, Eviction, HoldCharge, HoldShare, PinEpoch, StoredBatch,
+    },
 };
 
 use super::{ExecutionContext, ExecutionMetrics, ResidentGpuFrame, bounded_invariant_violation};
@@ -115,9 +117,9 @@ impl<'a> BoundedExecutionAttempt<'a> {
     }
 
     /// Moves stored batches of the attempt to host memory until `bytes` of device memory are free
-    /// or nothing more can move, sparing the batches pinned at or after `since`, and returns the
-    /// bytes freed. Lanes may evict, and the moves count in this attempt's metrics.
-    pub(in crate::exec) fn evict(&self, bytes: u64, since: PinEpoch) -> Result<u64> {
+    /// or nothing more can move, sparing the batches pinned at or after `since`. Lanes may evict,
+    /// and the moves count in this attempt's metrics.
+    pub(in crate::exec) fn evict(&self, bytes: u64, since: PinEpoch) -> Result<Eviction> {
         self.context.attempt_batches().evict(bytes, Some(since), self.metrics)
     }
 

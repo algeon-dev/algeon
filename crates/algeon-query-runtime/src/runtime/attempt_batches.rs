@@ -99,9 +99,9 @@ struct StoreState {
     pin_clock: u64,
     retained_state: ShareLedger,
     deferred_join_probes: ShareLedger,
-    /// Pins waiting for a move to settle.
+    /// Pins and evictions waiting for a move to settle.
     #[cfg(test)]
-    waiting_pins: usize,
+    waiting: usize,
 }
 
 struct ShareLedger {
@@ -173,6 +173,16 @@ pub struct AttemptBatchUsage {
     pub deferred_join_probe_bytes: u64,
 }
 
+/// What one [`AttemptBatchStore::evict`] did.
+#[derive(Debug, Default)]
+pub struct Eviction {
+    /// Device bytes freed, those of moves that other threads finished while the eviction waited
+    /// included.
+    pub freed_bytes: u64,
+    /// The failure of a move that could not pin host memory. The eviction tried no further move.
+    pub pin_failure: Option<QueryError>,
+}
+
 impl StoreShared {
     fn state(&self) -> MutexGuard<'_, StoreState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -181,12 +191,12 @@ impl StoreShared {
     fn wait<'a>(&self, mut state: MutexGuard<'a, StoreState>) -> MutexGuard<'a, StoreState> {
         #[cfg(test)]
         {
-            state.waiting_pins += 1;
+            state.waiting += 1;
         }
         state = self.settled.wait(state).unwrap_or_else(PoisonError::into_inner);
         #[cfg(test)]
         {
-            state.waiting_pins -= 1;
+            state.waiting -= 1;
         }
         state
     }
@@ -353,6 +363,8 @@ impl Drop for MoveInGuard<'_> {
 thread_local! {
     /// Runs on the evicting thread once a batch is marked as moving out, before its copy.
     static BEFORE_MOVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Runs on the unpinning thread once a pin count is returned.
+    static AFTER_UNPIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 impl AttemptBatchStore {
@@ -387,7 +399,7 @@ impl AttemptBatchStore {
             retained_state: ledger(retained_state_cap_bytes),
             deferred_join_probes: ledger(deferred_join_probe_cap_bytes),
             #[cfg(test)]
-            waiting_pins: 0,
+            waiting: 0,
         };
         let shared = StoreShared { state: Mutex::new(state), settled: Condvar::new(), host_pool, host_share_bytes };
         Self { shared: Arc::new(shared) }
@@ -464,21 +476,31 @@ impl AttemptBatchStore {
     }
 
     /// Moves batches to host memory until at least `bytes` of device memory are free, or no batch
-    /// that can move is left, and returns the device bytes freed. Batches a reader holds, batches
-    /// pinned at or after `since`, batches whose columns another frame shares and batches the HOST
-    /// share cannot hold stay. Each move is recorded in `metrics`.
+    /// that can move is left. Batches a reader holds, batches pinned at or after `since`, batches
+    /// whose columns another frame shares and batches the HOST share cannot hold stay. Each move
+    /// is recorded in `metrics`.
+    ///
+    /// When no batch can move and nothing was freed while other threads are moving batches out,
+    /// the eviction waits for those moves and reports the bytes they freed, so that two units
+    /// rejected at once do not both shrink while one move is about to free memory.
     ///
     /// # Errors
     ///
     /// A move whose copy could not be proven quarantines the device; the batch is lost and the
     /// fault is returned.
-    pub fn evict(&self, bytes: u64, since: Option<PinEpoch>, metrics: &MetricsRecorder) -> Result<u64> {
-        let mut freed = 0;
+    pub fn evict(&self, bytes: u64, since: Option<PinEpoch>, metrics: &MetricsRecorder) -> Result<Eviction> {
+        let mut eviction = Eviction::default();
+        if self.shared.host_share_bytes == 0 {
+            return Ok(eviction);
+        }
         let mut refused = HashSet::new();
-        while freed < bytes {
+        while eviction.freed_bytes < bytes {
             let Some(Victim { batch, device_bytes, reserved, frame }) =
-                self.take_victim(bytes - freed, since, &mut refused)
+                self.take_victim(bytes - eviction.freed_bytes, since, &mut refused)
             else {
+                if eviction.freed_bytes == 0 && eviction.pin_failure.is_none() {
+                    eviction.freed_bytes = self.wait_for_moves_out();
+                }
                 break;
             };
             let guard = MoveOutGuard { shared: &self.shared, batch, reserved, armed: true };
@@ -489,16 +511,21 @@ impl AttemptBatchStore {
             match frame.into_frame().move_to_host(&self.shared.host_pool) {
                 Ok(host) => {
                     metrics.record_host_spill(host.host_bytes() as u64, host.copy_time(), host.pin_time());
-                    freed += device_bytes;
+                    eviction.freed_bytes += device_bytes;
                     guard.settle(MoveOutcome::Moved(host));
                 },
                 Err(HostMoveError::Refused { frame, .. }) => {
                     refused.insert(batch);
                     guard.settle(MoveOutcome::Kept(GpuDataFrame::new(*frame)));
                 },
-                Err(HostMoveError::Failed { frame, .. }) => {
+                Err(HostMoveError::Failed { frame, error }) => {
                     // Host memory could not be pinned; no further move would succeed.
                     guard.settle(MoveOutcome::Kept(GpuDataFrame::new(*frame)));
+                    eviction.pin_failure = Some(cudf_query_error(
+                        "query_engine.runtime.attempt_batches.pin_host_memory",
+                        "failed to pin host memory for a stored batch",
+                        error,
+                    ));
                     break;
                 },
                 Err(HostMoveError::Quarantined(error)) => {
@@ -512,7 +539,29 @@ impl AttemptBatchStore {
                 },
             }
         }
-        Ok(freed)
+        Ok(eviction)
+    }
+
+    /// Waits until the batches that other threads are moving out have settled, and returns the
+    /// device bytes of those that left the device.
+    fn wait_for_moves_out(&self) -> u64 {
+        let mut state = self.shared.state();
+        let moving = state
+            .batches
+            .iter()
+            .filter(|(_, stored)| matches!(stored.residence, Residence::MovingOut))
+            .map(|(&batch, stored)| (batch, stored.device_bytes))
+            .collect::<Vec<_>>();
+        let still_moving = |state: &StoreState, batch: &u64| {
+            state.batches.get(batch).is_some_and(|stored| matches!(stored.residence, Residence::MovingOut))
+        };
+        while moving.iter().any(|(batch, _)| still_moving(&state, batch)) {
+            state = self.shared.wait(state);
+        }
+        let left_device = |batch: &u64| {
+            state.batches.get(batch).is_none_or(|stored| !matches!(stored.residence, Residence::Device(_)))
+        };
+        moving.iter().filter(|(batch, _)| left_device(batch)).map(|(_, bytes)| bytes).sum()
     }
 
     /// Marks the batch to move next as moving and takes its frame, or returns `None` when no batch
@@ -521,6 +570,9 @@ impl AttemptBatchStore {
         let mut state = self.shared.state();
         loop {
             let left = self.shared.host_share_bytes.saturating_sub(state.host_bytes);
+            if left == 0 {
+                return None;
+            }
             let candidates = state
                 .batches
                 .iter()
@@ -605,7 +657,7 @@ impl StoredBatch {
                     entry.last_pin = clock;
                     state.pins += 1;
                     state.pin_clock += 1;
-                    return Ok(BatchPin { batch: self, frame });
+                    return Ok(BatchPin { frame, _pin: PinCount { batch: self } });
                 },
                 Residence::Lost(error) => return Err(error.clone()),
                 Residence::MovingOut | Residence::MovingIn => state = self.shared.wait(state),
@@ -618,7 +670,7 @@ impl StoredBatch {
             }
         };
         drop(state); // The copy back runs without the store lock.
-        self.restore(host, metrics).map(|frame| BatchPin { batch: self, frame })
+        self.restore(host, metrics).map(|frame| BatchPin { frame, _pin: PinCount { batch: self } })
     }
 
     /// Copies `host` back to the device and returns the batch pinned.
@@ -674,8 +726,10 @@ impl Drop for StoredBatch {
 /// A read of one stored batch. It borrows the handle, so the batch stays on the device while the
 /// pin lives, and the frame it lends shares the batch's device buffers.
 pub struct BatchPin<'a> {
-    batch: &'a StoredBatch,
+    // Fields drop in declaration order: the lent frame goes before the pin count, so an eviction
+    // never finds the batch unpinned while this frame still shares its columns.
     frame: GpuDataFrame,
+    _pin: PinCount<'a>,
 }
 
 impl BatchPin<'_> {
@@ -685,9 +739,18 @@ impl BatchPin<'_> {
     }
 }
 
-impl Drop for BatchPin<'_> {
+/// The pin a [`BatchPin`] holds, returned when it drops.
+struct PinCount<'a> {
+    batch: &'a StoredBatch,
+}
+
+impl Drop for PinCount<'_> {
     fn drop(&mut self) {
         self.batch.shared.state().entry(self.batch.batch).pins -= 1;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_UNPIN.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
     }
 }
 
@@ -730,7 +793,9 @@ impl Drop for HoldCharge {
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::Cell,
         panic::{AssertUnwindSafe, catch_unwind},
+        rc::Rc,
         sync::mpsc,
         thread,
     };
@@ -808,7 +873,7 @@ mod tests {
         let metrics = metrics();
         let batch = insert(&store, frame(&runtime, 0, 10_000), NextUse::new(0, 0));
 
-        assert_eq!(store.evict(1, None, &metrics).unwrap(), batch.device_bytes());
+        assert_eq!(store.evict(1, None, &metrics).unwrap().freed_bytes, batch.device_bytes());
         let usage = store.usage();
         assert_eq!((usage.stored_bytes, usage.host_bytes), (0, 2 * SLAB as u64));
         let pin = batch.pin(&metrics).unwrap();
@@ -817,7 +882,11 @@ mod tests {
         assert_eq!((usage.stored_bytes, usage.host_bytes), (batch.device_bytes(), 0));
         assert_eq!(pool.usage().leased_bytes, 0, "a restored batch keeps no slab");
         drop(pin);
-        assert_eq!(store.evict(1, None, &metrics).unwrap(), batch.device_bytes(), "a restored batch moves again");
+        assert_eq!(
+            store.evict(1, None, &metrics).unwrap().freed_bytes,
+            batch.device_bytes(),
+            "a restored batch moves again"
+        );
         drop(batch);
         assert_eq!((store.usage().batches, store.usage().host_bytes, pool.usage().leased_bytes), (0, 0, 0));
     }
@@ -835,19 +904,19 @@ mod tests {
         let pin = later_pinned.pin(&metrics).unwrap();
 
         // Among the latest key, the smallest batch that covers one byte goes.
-        assert_eq!(store.evict(1, None, &metrics).unwrap(), late_small.device_bytes());
+        assert_eq!(store.evict(1, None, &metrics).unwrap().freed_bytes, late_small.device_bytes());
         assert!(on_host(&late_small) && !on_host(&late_large), "a pinned batch never moves");
         late_small.pin(&metrics).unwrap();
         // Nothing of that key covers more than the largest, so the largest goes.
         let missing = late_large.device_bytes() + 1;
-        let freed = store.evict(missing, None, &metrics).unwrap();
+        let freed = store.evict(missing, None, &metrics).unwrap().freed_bytes;
         assert!(on_host(&late_large));
         assert!(freed >= missing && !on_host(&soon) && !on_host(&later_pinned));
 
         drop(pin);
         let since = store.pin_epoch();
         middle.pin(&metrics).unwrap();
-        let freed = store.evict(u64::MAX, Some(since), &metrics).unwrap();
+        let freed = store.evict(u64::MAX, Some(since), &metrics).unwrap().freed_bytes;
         assert!(freed > 0 && on_host(&later_pinned) && on_host(&soon));
         assert!(!on_host(&middle), "a batch pinned since the epoch stays");
     }
@@ -868,7 +937,7 @@ mod tests {
             insert(&store, frame(&runtime, 0, 100).with_retained_normalization_source(owner), NextUse::new(1, 0));
         let oversized = insert(&store, frame(&runtime, 0, 100_000), NextUse::new(1, 0));
 
-        assert_eq!(store.evict(u64::MAX, None, &metrics).unwrap(), 0);
+        assert_eq!(store.evict(u64::MAX, None, &metrics).unwrap().freed_bytes, 0);
         assert!(!on_host(&leased) && !on_host(&oversized));
         assert_eq!(store.usage().host_bytes, 0);
         assert_eq!(store.movable_bytes(), 0);
@@ -891,11 +960,11 @@ mod tests {
                         on_release.recv().unwrap();
                     }));
                 });
-                store.evict(1, None, &metrics).unwrap()
+                store.evict(1, None, &metrics).unwrap().freed_bytes
             });
             on_marked.recv().unwrap();
             let reader = scope.spawn(|| values(&batch.pin(&metrics).unwrap()));
-            while store.shared.state().waiting_pins == 0 && !reader.is_finished() {
+            while store.shared.state().waiting == 0 && !reader.is_finished() {
                 thread::yield_now();
             }
             release.send(()).unwrap();
@@ -904,6 +973,78 @@ mod tests {
         });
         let usage = store.usage();
         assert_eq!((usage.stored_bytes, usage.host_bytes), (batch.device_bytes(), 0), "the reader restored it");
+    }
+
+    /// A pin returns its count only after the frame it lent has dropped, so an eviction that runs
+    /// as soon as the batch is unpinned finds its columns unshared and moves it.
+    #[test]
+    fn a_batch_can_move_as_soon_as_its_last_pin_drops() {
+        let runtime = Runtime::new().unwrap();
+        let store = AttemptBatchStore::with_caps(0, 0, pool(1 << 20), 1 << 20);
+        let batch = insert(&store, frame(&runtime, 0, 1_000), NextUse::new(0, 0));
+        let freed = Rc::new(Cell::new(0));
+        let freed_by_hook = Rc::clone(&freed);
+        AFTER_UNPIN.with(|hook| {
+            *hook.borrow_mut() =
+                Some(Box::new(move || freed_by_hook.set(store.evict(1, None, &metrics()).unwrap().freed_bytes)));
+        });
+
+        drop(batch.pin(&metrics()).unwrap());
+        assert_eq!(freed.get(), batch.device_bytes());
+    }
+
+    /// Two threads evict at once and only one batch can move. The thread that finds nothing to
+    /// move waits for the other thread's move and reports the bytes it freed.
+    #[test]
+    fn an_eviction_with_nothing_to_move_waits_for_a_move_on_another_thread() {
+        let runtime = Runtime::new().unwrap();
+        let store = AttemptBatchStore::with_caps(0, 0, pool(1 << 20), 1 << 20);
+        let metrics = metrics();
+        let batch = insert(&store, frame(&runtime, 0, 1_000), NextUse::new(0, 0));
+        let (marked, on_marked) = mpsc::channel();
+        let (release, on_release) = mpsc::channel::<()>();
+
+        thread::scope(|scope| {
+            let mover = scope.spawn(|| {
+                BEFORE_MOVE.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        marked.send(()).unwrap();
+                        on_release.recv().unwrap();
+                    }));
+                });
+                store.evict(1, None, &metrics).unwrap().freed_bytes
+            });
+            on_marked.recv().unwrap();
+            let second = scope.spawn(|| store.evict(1, None, &metrics).unwrap().freed_bytes);
+            while store.shared.state().waiting == 0 && !second.is_finished() {
+                thread::yield_now();
+            }
+            release.send(()).unwrap();
+            assert_eq!(mover.join().unwrap(), batch.device_bytes());
+            assert_eq!(
+                second.join().unwrap(),
+                batch.device_bytes(),
+                "the second eviction counts the move it waited for"
+            );
+        });
+    }
+
+    /// A pool whose first region cannot be pinned keeps the batch on the device, and the eviction
+    /// returns the failure instead of dropping it.
+    #[test]
+    fn an_eviction_returns_the_failure_to_pin_host_memory() {
+        let runtime = Runtime::new().unwrap();
+        // A 1 PiB region exceeds the process's address space, so pinning it fails at once.
+        let unpinnable = PinnedSlabPool::new(1 << 20, 1 << 50, 1 << 50).unwrap();
+        let store = AttemptBatchStore::with_caps(0, 0, unpinnable, 1 << 50);
+        let metrics = metrics();
+        let batch = insert(&store, frame(&runtime, 0, 1_000), NextUse::new(0, 0));
+
+        let eviction = store.evict(1, None, &metrics).unwrap();
+        assert_eq!(eviction.freed_bytes, 0);
+        assert!(eviction.pin_failure.is_some(), "{eviction:?}");
+        let usage = store.usage();
+        assert_eq!((usage.stored_bytes, usage.host_bytes), (batch.device_bytes(), 0));
     }
 
     #[test]
@@ -915,7 +1056,7 @@ mod tests {
         let batch = insert(&store, frame(&runtime, 0, 1_000), NextUse::new(0, 0));
         BEFORE_MOVE.with(|hook| *hook.borrow_mut() = Some(Box::new(move || drop(batch))));
 
-        assert!(store.evict(1, None, &metrics).unwrap() > 0);
+        assert!(store.evict(1, None, &metrics).unwrap().freed_bytes > 0);
         let usage = store.usage();
         assert_eq!((usage.batches, usage.stored_bytes, usage.host_bytes), (0, 0, 0));
         assert_eq!(pool.usage().leased_bytes, 0);

@@ -49,6 +49,7 @@ query_runtime::observability::recorder::session::RuntimeObservationSession::with
 query_runtime::runtime::AttemptBatchStore	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::AttemptBatchUsage	cross-crate	query-runtime runtime	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::BatchPin	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_runtime::runtime::Eviction	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::AttemptJob	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::AttemptJobsEnded	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::AttemptStreamProviderRoute	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it

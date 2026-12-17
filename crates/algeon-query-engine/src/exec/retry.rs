@@ -116,8 +116,7 @@ impl<U> RetryWork<U> {
     ) -> Option<Result<T>> {
         let result = 'work: loop {
             let unit = self.pending.pop_front()?;
-            let since = execution.pin_epoch();
-            let mut rejections = 0;
+            let mut room = RoomMaking::new(execution);
             let error = loop {
                 if let Err(error) = execution.context().check_cancellation(self.stage) {
                     break 'work Err(error);
@@ -130,9 +129,9 @@ impl<U> RetryWork<U> {
                     break 'work Err(error);
                 }
                 execution.metrics().record_retry_resource_exhausted();
-                match make_room(execution, &error, rejections, since) {
-                    Ok(true) => rejections += 1,
-                    Ok(false) => break error,
+                match room.after(execution, &error) {
+                    Ok(true) => {},
+                    Ok(false) => break room.annotate(error),
                     Err(error) => break 'work Err(error),
                 }
             };
@@ -183,8 +182,7 @@ pub(in crate::exec) fn run_step<T>(
     stage: &'static str,
     mut step: impl FnMut(&mut BoundedExecutionAttempt<'_>) -> Result<T>,
 ) -> Result<T> {
-    let pinned_since = execution.pin_epoch();
-    let mut rejections = 0;
+    let mut room = RoomMaking::new(execution);
     loop {
         let since = execution.attempt_jobs_ended();
         let error = match step(execution) {
@@ -195,28 +193,57 @@ pub(in crate::exec) fn run_step<T>(
             return Err(error);
         }
         execution.metrics().record_retry_resource_exhausted();
-        if make_room(execution, &error, rejections, pinned_since)? {
-            rejections += 1;
-        } else if !execution.wait_for_attempt_job_end(Some(since), stage)? {
-            return Err(error);
+        if !room.after(execution, &error)? && !execution.wait_for_attempt_job_end(Some(since), stage)? {
+            return Err(room.annotate(error));
         }
     }
 }
 
-/// Moves stored batches of the attempt to host memory after the query-cap rejection `error`, the
-/// `rejections`-th earlier one of the same work: the bytes the rejected allocation asked for,
-/// doubled for each earlier rejection. The batches pinned since `since` stay, because the rejected
-/// work read them. Returns whether any memory was freed. A rejection that names no request size
-/// frees nothing.
-fn make_room(
-    execution: &BoundedExecutionAttempt<'_>,
-    error: &QueryError,
-    rejections: u32,
+/// Moving stored batches of the attempt to host memory for one unit or step after its query-cap
+/// rejections.
+///
+/// Each rejection asks for the bytes the rejected allocation asked for, doubled for each earlier
+/// request, and at most the grant. Once a request for the whole grant was made, a further
+/// rejection moves nothing, so two units that evict each other's inputs in turn cannot run again
+/// without end. The batches pinned since the work began stay, because the work read them.
+struct RoomMaking {
     since: PinEpoch,
-) -> Result<bool> {
-    let requested = error.context().failed_allocation_bytes.unwrap_or(0);
-    let bytes = requested.saturating_mul(1u64.checked_shl(rejections).unwrap_or(u64::MAX));
-    Ok(execution.evict(bytes, since)? > 0)
+    requests: u32,
+    asked_for_grant: bool,
+    pin_failure: Option<QueryError>,
+}
+
+impl RoomMaking {
+    fn new(execution: &BoundedExecutionAttempt<'_>) -> Self {
+        Self { since: execution.pin_epoch(), requests: 0, asked_for_grant: false, pin_failure: None }
+    }
+
+    /// Moves batches after the rejection `error` and returns whether that freed memory. A
+    /// rejection that names no request size frees nothing.
+    fn after(&mut self, execution: &BoundedExecutionAttempt<'_>, error: &QueryError) -> Result<bool> {
+        if self.asked_for_grant {
+            return Ok(false);
+        }
+        let requested = error.context().failed_allocation_bytes.unwrap_or(0);
+        let grant = execution.device_budget_bytes();
+        let bytes = requested.saturating_mul(1u64.checked_shl(self.requests).unwrap_or(u64::MAX)).min(grant);
+        self.asked_for_grant = bytes == grant;
+        self.requests += 1;
+        let eviction = execution.evict(bytes, self.since)?;
+        if self.pin_failure.is_none() {
+            self.pin_failure = eviction.pin_failure;
+        }
+        Ok(eviction.freed_bytes > 0)
+    }
+
+    /// `error`, which ends the room making, with the failure to pin host memory that kept stored
+    /// batches on the device, so that a host that cannot pin its HOST limit is visible.
+    fn annotate(&self, error: QueryError) -> QueryError {
+        match &self.pin_failure {
+            Some(failure) => error.with_fact_if_absent("host_spill_pin_failure", failure.message()),
+            None => error,
+        }
+    }
 }
 
 /// How far a bounded retry boundary may go: at most `max_attempts` tries of
@@ -528,6 +555,30 @@ mod work_tests {
         assert_eq!(metrics.snapshot().retry_resource_exhausted_count, 2);
     }
 
+    /// Each run of a step stores a new batch, as another lane would, and the query cap rejects the
+    /// step every time, so each eviction frees memory. The requests double from one batch's bytes
+    /// to the 8-batch grant, and the rejection after that request goes to the wait, which fails
+    /// with no peer running.
+    fn reruns_after_evictions_end_once_the_whole_grant_was_requested() {
+        let context = spilling_context();
+        let metrics = ExecutionMetrics::detached("retry-step-bound");
+        let (first, bytes) = store_batch(&context, NextUse::new(0, 0));
+        let mut execution = BoundedExecutionAttempt::new(&context, 8 * bytes, &metrics);
+        let mut stored = vec![first];
+        let mut runs = 0;
+        let outcome = run_step(&mut execution, STAGE, |_| {
+            runs += 1;
+            if runs == 20 {
+                return Ok(runs);
+            }
+            stored.push(store_batch(&context, NextUse::new(0, 0)).0);
+            Err(cap_rejection(1).with_failed_allocation_bytes(bytes))
+        });
+
+        assert_eq!(outcome.err().map(|error| error.code()), Some(QueryErrorCode::QueryMemoryLimitExceeded));
+        assert_eq!(runs, 5, "requests of 1, 2, 4 and 8 batches, then the wait");
+    }
+
     fn a_rejected_step_without_a_peer_fails_at_once() {
         let context = context();
         let metrics = ExecutionMetrics::detached("retry-step-alone");
@@ -558,6 +609,10 @@ mod work_tests {
             (
                 "exec::retry::work_tests::a_rejected_step_runs_again_once_a_stored_batch_moved",
                 a_rejected_step_runs_again_once_a_stored_batch_moved,
+            ),
+            (
+                "exec::retry::work_tests::reruns_after_evictions_end_once_the_whole_grant_was_requested",
+                reruns_after_evictions_end_once_the_whole_grant_was_requested,
             ),
             (
                 "exec::retry::work_tests::a_rejected_unit_on_a_lane_moves_other_batches_and_runs_again_unchanged",

@@ -266,10 +266,15 @@ working sets of all lanes fit the grant. The batch is sized with the movable
 batches counted as free, up to the HOST bytes the attempt has left. After a
 query-cap rejection, a retry unit or step moves batches worth the bytes the
 rejected allocation asked for, twice as many on each further rejection of the
-same work, and runs the work again. The batches that work read stay. Once the
+same work up to the grant, and runs the work again. The batches that work read
+stay. After a request for the whole grant, the next rejection of that work
+moves nothing. An eviction that finds nothing to move while another thread
+moves a batch out waits for that move and counts the bytes it frees. Once the
 HOST share is used up, nothing more moves. A rejected unit then shrinks or
 waits, and the retained-state charges and the folds they cause work as without the
-pool.
+pool. When host memory cannot be pinned, the batch stays on the device, and the
+rejection that the work ends with carries the failure as the
+`host_spill_pin_failure` fact.
 
 The batch whose next use is furthest moves first: merged states, then partial
 states, then waiting slices, then pulled frames, and within each kind the
