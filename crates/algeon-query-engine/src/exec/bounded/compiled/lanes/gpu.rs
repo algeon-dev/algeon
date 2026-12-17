@@ -27,7 +27,7 @@ use query_planning::{
     pipeline::{CompiledPipeline, PipelineTaskKind, ResidentDataForm},
     plan::{JoinKey, JoinOutputColumn, JoinSide, JoinSpec, JoinType, ProjectionOutput, QueryPlan, QueryPlanBuilder},
     policy::PlanningPolicy,
-    source::{LiteralBatchSource, LocalParquetSource, SourceNode},
+    source::{LiteralBatchSource, LocalParquetFile, LocalParquetSource, SourceNode},
 };
 use query_runtime::{
     attempt::{AttemptOwner, BeginAttemptRequest},
@@ -1110,8 +1110,16 @@ fn row_grouped_count_plan(path: &Path, schema: &Arc<Schema>) -> QueryPlan {
     use query_planning::expr::{AggregateExpr, AggregateFunction, AggregateSpec};
     let count_schema = Arc::new(Schema::new(vec![Field::new("rows", DataType::Int64, false)]));
     let mut builder = QueryPlanBuilder::new();
-    let scan = builder.add_source(SourceNode::LocalParquet(LocalParquetSource::new(
-        path,
+    // A row group declared larger than any batch target is read as its own batch.
+    let row_groups = 4;
+    let file = LocalParquetFile::new(path)
+        .with_file_size_bytes(std::fs::metadata(path).unwrap().len())
+        .with_row_group_bytes(vec![1 << 40; row_groups])
+        .with_projected_row_group_bytes(vec![1 << 40; row_groups], vec![1 << 40; row_groups])
+        .with_row_group_decoded_bytes(vec![1 << 40; row_groups])
+        .with_row_group_rows(vec![200; row_groups]);
+    let scan = builder.add_source(SourceNode::LocalParquet(LocalParquetSource::from_files(
+        vec![file],
         Arc::clone(schema),
         vec!["k".into(), "v".into()],
     )));

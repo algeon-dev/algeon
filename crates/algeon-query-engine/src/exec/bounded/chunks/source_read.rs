@@ -6,13 +6,15 @@ use query_runtime::observability::SourceReadFact;
 use super::{
     BoundedExecutionAttempt, BoundedSourceBatchingPolicy, ExecutionContext, GpuDataFrame, LocalParquetSource, NodeId,
     QueryError, ResidentGpuFrame, Result, ScheduledLocalParquetReadOutput, SourceChunk, SourceReadUnit,
-    cudf_query_error,
-    execution::{reported_source_chunk_read_row_groups, source_chunk_batch_static_read_row_groups},
-    observe_device_memory_bytes, plan_source_chunk_batches, read_local_parquet_chunk, read_local_parquet_chunk_batch,
+    cudf_query_error, observe_device_memory_bytes, plan_source_chunk_batches, read_local_parquet_chunk,
+    read_local_parquet_chunk_batch,
 };
 use crate::{
     chunk::SourceChunkBatch,
-    exec::retry::{RetryLimits, RetryWork},
+    exec::{
+        retry::{RetryLimits, RetryWork},
+        source::observed_chunk_row_group_count,
+    },
     rapids_backend::rapids_analysis_context,
 };
 
@@ -85,17 +87,7 @@ fn read_local_parquet_chunks_serial(
             execution,
             |execution, unit| match unit {
                 SourceReadUnit::Batch(batch) => {
-                    let output = read_local_parquet_chunk_batch_required_only_no_commit(
-                        execution,
-                        source,
-                        batch,
-                        memory_boundary,
-                    )?;
-                    execution.record_source_read(SourceReadFact::ChunkCommitted {
-                        chunk_count: batch.chunk_count() as u64,
-                        row_groups: batch.row_group_count() as u64,
-                    });
-                    Ok(output)
+                    read_local_parquet_chunk_batch_required_only(execution, source, batch, memory_boundary)
                 },
                 SourceReadUnit::Chunk { chunk, .. } => {
                     read_local_parquet_chunk_required_only(execution, source, chunk, memory_boundary)
@@ -124,16 +116,14 @@ fn read_local_parquet_chunk_required_only(
     let observed_bytes = observe_device_memory_bytes(&frame, execution.metrics())?;
     let output =
         ScheduledLocalParquetReadOutput { chunk: chunk.clone(), frame, observed_bytes, observed_row_group_count: None };
-    let committed_row_groups = reported_source_chunk_read_row_groups(chunk, None);
+    let committed_row_groups = observed_chunk_row_group_count(chunk).unwrap_or_else(|| chunk.row_group_count()) as u64;
     execution.record_source_read(SourceReadFact::ChunkCommitted { chunk_count: 1, row_groups: committed_row_groups });
     Ok(output)
 }
 
-/// Decodes a whole batch in one reader call without recording a commit.
-/// Callers that may still split or retry the batch record the commit
-/// themselves once the output is final. The returned output is attributed to
-/// the batch's first chunk, the one the retry facts name.
-pub(in crate::exec::bounded) fn read_local_parquet_chunk_batch_required_only_no_commit(
+/// Decodes a whole batch in one reader call and records its commit. The returned output is
+/// attributed to the batch's first chunk, the one the retry facts name.
+fn read_local_parquet_chunk_batch_required_only(
     execution: &mut BoundedExecutionAttempt<'_>,
     source: &LocalParquetSource,
     batch: &SourceChunkBatch,
@@ -142,28 +132,26 @@ pub(in crate::exec::bounded) fn read_local_parquet_chunk_batch_required_only_no_
     for _chunk in &batch.chunks {
         execution.record_source_read(SourceReadFact::ChunkAttempted);
     }
-    let source_token_budget = execution.device_budget_bytes();
-    let frame = match read_local_parquet_chunk_batch(
+    let frame = read_local_parquet_chunk_batch(
         execution.context(),
         source,
         batch,
-        source_token_budget,
+        execution.device_budget_bytes(),
         memory_boundary,
         0,
         execution.metrics(),
-    ) {
-        Ok(frame) => frame,
-        Err(error) => {
-            return Err(error);
-        },
-    };
+    )?;
     let observed_bytes = observe_device_memory_bytes(&frame, execution.metrics())?;
-    let first_chunk = batch.chunks.first().expect("source chunk batch is non-empty");
+    execution.record_source_read(SourceReadFact::ChunkCommitted {
+        chunk_count: batch.chunk_count() as u64,
+        row_groups: batch.row_group_count() as u64,
+    });
+    let observed_row_groups = batch.chunks.iter().map(observed_chunk_row_group_count).sum::<Option<usize>>();
     Ok(ScheduledLocalParquetReadOutput {
-        chunk: first_chunk.clone(),
+        chunk: batch.chunks.first().expect("source chunk batch is non-empty").clone(),
         frame,
         observed_bytes,
-        observed_row_group_count: source_chunk_batch_static_read_row_groups(batch),
+        observed_row_group_count: observed_row_groups.map(|count| count as u64),
     })
 }
 

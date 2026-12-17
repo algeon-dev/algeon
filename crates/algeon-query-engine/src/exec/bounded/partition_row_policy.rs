@@ -1,4 +1,4 @@
-//! Row-count partitioning bounds for bounded joins and source-adjacent aggregates.
+//! Row-count partitioning bounds for bounded joins.
 //!
 //! Byte targets (`partition_target_policy`) size a partition by its input bytes.
 //! Some cuDF operations allocate per input row or per key match, and a byte target does
@@ -10,9 +10,9 @@ use query_planning::execution_contracts::MemoryControlPolicy;
 
 /// Internal row-count policy for bounded partitioned work.
 ///
-/// This policy covers cardinality-driven partitioning decisions for joins and
-/// source-adjacent aggregates. Keep it separate from byte-target sizing so
-/// row-count heuristics do not look like user-facing memory controls.
+/// This policy covers cardinality-driven partitioning decisions for joins. Keep
+/// it separate from byte-target sizing so row-count heuristics do not look like
+/// user-facing memory controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::exec::bounded) struct BoundedPartitionRowPolicy {
     mixed_join_min_target_rows: u64,
@@ -20,8 +20,6 @@ pub(in crate::exec::bounded) struct BoundedPartitionRowPolicy {
     mixed_join_target_rows_budget_byte_divisor: u64,
     mixed_join_max_partitions: usize,
     hash_frame_stream_min_partitions: usize,
-    source_adjacent_partitioned_aggregate_min_partitions: usize,
-    source_adjacent_partitioned_aggregate_max_min_partitions: usize,
 }
 
 impl BoundedPartitionRowPolicy {
@@ -30,8 +28,6 @@ impl BoundedPartitionRowPolicy {
     pub(in crate::exec::bounded) const DEFAULT_MIXED_JOIN_TARGET_ROWS_BUDGET_BYTE_DIVISOR: u64 = 8 * 1024;
     pub(in crate::exec::bounded) const DEFAULT_MIXED_JOIN_MAX_PARTITIONS: usize = 1024;
     pub(in crate::exec::bounded) const DEFAULT_HASH_FRAME_STREAM_MIN_PARTITIONS: usize = 2;
-    pub(in crate::exec::bounded) const DEFAULT_SOURCE_ADJACENT_PARTITIONED_AGGREGATE_MIN_PARTITIONS: usize = 1;
-    pub(in crate::exec::bounded) const DEFAULT_SOURCE_ADJACENT_PARTITIONED_AGGREGATE_MAX_MIN_PARTITIONS: usize = 32;
 
     /// Rows of the larger input that one partition of a mixed join (equality
     /// keys plus a residual predicate) may hold.
@@ -74,21 +70,6 @@ impl BoundedPartitionRowPolicy {
     pub(in crate::exec::bounded) fn hash_frame_stream_min_partitions(self) -> usize {
         self.hash_frame_stream_min_partitions
     }
-
-    /// Floor for the group-key partition count of a source-adjacent aggregate.
-    /// It follows the chunk count so a many-chunk input spreads its retained
-    /// partials over more partitions than small per-chunk byte estimates would
-    /// pick, and it is capped so partition bookkeeping does not grow with
-    /// every chunk.
-    pub(in crate::exec::bounded) fn source_adjacent_partitioned_aggregate_min_partition_count(
-        self,
-        chunk_count: usize,
-    ) -> usize {
-        chunk_count.clamp(
-            self.source_adjacent_partitioned_aggregate_min_partitions,
-            self.source_adjacent_partitioned_aggregate_max_min_partitions,
-        )
-    }
 }
 
 impl Default for BoundedPartitionRowPolicy {
@@ -99,10 +80,6 @@ impl Default for BoundedPartitionRowPolicy {
             mixed_join_target_rows_budget_byte_divisor: Self::DEFAULT_MIXED_JOIN_TARGET_ROWS_BUDGET_BYTE_DIVISOR,
             mixed_join_max_partitions: Self::DEFAULT_MIXED_JOIN_MAX_PARTITIONS,
             hash_frame_stream_min_partitions: Self::DEFAULT_HASH_FRAME_STREAM_MIN_PARTITIONS,
-            source_adjacent_partitioned_aggregate_min_partitions:
-                Self::DEFAULT_SOURCE_ADJACENT_PARTITIONED_AGGREGATE_MIN_PARTITIONS,
-            source_adjacent_partitioned_aggregate_max_min_partitions:
-                Self::DEFAULT_SOURCE_ADJACENT_PARTITIONED_AGGREGATE_MAX_MIN_PARTITIONS,
         }
     }
 }

@@ -24,12 +24,8 @@ use std::{
     sync::{Arc, mpsc},
 };
 
-use arrow::datatypes::SchemaRef;
 use cudf::{Error as CudfError, runtime::event::CudaEvent};
-use query_planning::{
-    error::{QueryError, QueryErrorCode, Result},
-    plan::{AggregateNode, NodeId},
-};
+use query_planning::error::{QueryError, QueryErrorCode, Result};
 use query_runtime::{
     native_error::cudf_query_error,
     observability::{CleanupFailurePhase, RuntimeExecutionObservationScope},
@@ -39,10 +35,7 @@ use query_runtime::{
 use super::{LaneDispatchSupport, LaneHandoff, LaneOutput, LaneWorkLease, OPERATION};
 use crate::exec::{
     ExecutionMetrics,
-    bounded::{
-        BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, CommittedPartial,
-        compiled::scheduler::record_cleanup_failure, execute_compiled_source_aggregate_chunk,
-    },
+    bounded::{BoundedExecutionAttempt, compiled::scheduler::record_cleanup_failure},
 };
 
 /// Owns a share of the compiled run's lanes: expanded work never acquires
@@ -238,45 +231,6 @@ impl AggregateLaneDispatch {
             completion_gate: None,
         };
         run(&dispatcher, execution)
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "chunk execution carries its aggregate occurrence and schemas")]
-    pub(in crate::exec::bounded) fn execute_chunks(
-        &self,
-        execution: &mut BoundedExecutionAttempt<'_>,
-        node_id: NodeId,
-        aggregate: &AggregateNode,
-        input_schema: &SchemaRef,
-        output_schema: &SchemaRef,
-        stream: BoundedJoinLeafLocalParquetSourceStream,
-        mut consume: impl FnMut(&mut BoundedExecutionAttempt<'_>, Vec<CommittedPartial>) -> Result<()>,
-    ) -> Result<()> {
-        let stream = Arc::new(stream);
-        let aggregate = aggregate.clone();
-        let input_schema = Arc::clone(input_schema);
-        let output_schema = Arc::clone(output_schema);
-        let mut chunks = stream.chunks().to_vec().into_iter();
-        self.execute_work(
-            execution,
-            &mut chunks,
-            |chunks, _| Ok(chunks.next()),
-            move |execution, chunk| {
-                execute_compiled_source_aggregate_chunk(
-                    execution,
-                    node_id,
-                    &aggregate,
-                    &input_schema,
-                    &output_schema,
-                    &stream,
-                    chunk,
-                )
-            },
-            |_, execution, output| {
-                consume(execution, output.partials)?;
-                execution.metrics().record_source_chunk_commit(output.source_row_groups);
-                Ok(())
-            },
-        )
     }
 
     /// Drives source-owned work through this compiled run's lane window.

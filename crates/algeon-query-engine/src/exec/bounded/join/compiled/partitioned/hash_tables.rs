@@ -34,7 +34,7 @@
 
 use std::sync::Arc;
 
-use query_runtime::runtime::resident::GpuHashJoinBuildHandle;
+use query_runtime::runtime::{HoldCharge, resident::GpuHashJoinBuildHandle};
 
 use super::{
     BoundedExecutionAttempt, BoundedJoinSideFrame, GpuDataFrame, JoinNode, JoinSide, PartitionedJoinPartitionOutput,
@@ -43,7 +43,6 @@ use super::{
 };
 use crate::exec::{
     bounded::{
-        RetainedJoinTableCharge, RetentionCharge,
         compiled::lanes::{LaneHandoff, LaneOutput},
         join::hash::build_bounded_hash_join,
     },
@@ -54,7 +53,7 @@ use crate::exec::{
 /// retained share. Undecided until the first probe piece; after that the set does not change.
 pub(in crate::exec::bounded::join::compiled) struct PartitionedJoinHashTables {
     tables: Option<RetainedPartitionHashTables>,
-    charges: Vec<RetainedJoinTableCharge>,
+    charges: Vec<HoldCharge>,
 }
 
 /// Read-only view of the kept tables, indexed by build partition. `None` marks a partition joined
@@ -216,7 +215,7 @@ impl DeferredProbeSlices {
 /// attempt's deferred total.
 pub(super) struct DeferredProbePartitions {
     held: DeferredProbeSlices,
-    charge: RetentionCharge,
+    charge: HoldCharge,
 }
 
 /// Arriving slices whose batches `DeferredProbePartitions::admit` joined, to be committed once the

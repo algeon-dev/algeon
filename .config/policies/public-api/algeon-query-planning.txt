@@ -465,8 +465,8 @@ pub const fn query_planning::chunk::SourceTaskMemoryModel::unary_chain_frame() -
 pub const fn query_planning::chunk::SourceTaskMemoryModel::with_concurrent_chunks(self, usize) -> Self
 pub const query_planning::chunk::PARQUET_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK: usize
 pub fn query_planning::chunk::annotate_source_chunk_batching_reasons(&mut [query_planning::chunk::SourceChunk], core::option::Option<&'static str>, core::option::Option<u64>)
+pub fn query_planning::chunk::next_source_chunk_batch(&[query_planning::chunk::SourceChunk], core::option::Option<u64>, core::option::Option<u64>) -> core::option::Option<query_planning::chunk::SourceChunkBatch>
 pub fn query_planning::chunk::plan_source_chunk_batches(&[query_planning::chunk::SourceChunk], core::option::Option<u64>) -> alloc::vec::Vec<query_planning::chunk::SourceChunkBatch>
-pub fn query_planning::chunk::plan_source_chunk_batches_with_row_cap(&[query_planning::chunk::SourceChunk], core::option::Option<u64>, core::option::Option<u64>) -> alloc::vec::Vec<query_planning::chunk::SourceChunkBatch>
 pub mod query_planning::contract_report
 pub enum query_planning::contract_report::CapabilityDecisionStatus
 pub query_planning::contract_report::CapabilityDecisionStatus::Rejected

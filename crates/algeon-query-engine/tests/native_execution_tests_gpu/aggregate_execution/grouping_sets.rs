@@ -1,6 +1,6 @@
 use std::{fs::File, path::Path, sync::Arc};
 
-use arrow::record_batch::RecordBatchOptions;
+use arrow::{compute::concat_batches, record_batch::RecordBatchOptions};
 use query_planning::expr::ColumnRef;
 
 use super::*;
@@ -233,21 +233,18 @@ fn prefix_rollup_count_levels_concatenate_with_per_set_output_types() {
 fn bounded_prefix_rollup_count_partials_concatenate_with_per_set_output_types() {
     let dir = unique_temp_dir("query-engine-bounded-prefix-rollup-count-partials");
     let path = dir.join("input.parquet");
-    // One two-row row group per chunk gives the aggregate several partial frames.
-    let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
-        device_budget_bytes: 8 * 1024 * 1024 * 1024,
-        max_source_chunk_bytes: 1,
-        max_row_groups_per_chunk: 1,
-        max_retry_attempts: 1,
-        min_retry_chunk_row_groups: 1,
-    });
+    let context = backend_context_with_single_row_group_batches();
     let input_schema = prefix_rollup_count_input_schema();
     let output_schema = prefix_rollup_count_output_schema();
+    // Each of two row groups holds the input twice. The repeated keys give every source batch its own
+    // partial state.
+    let copies = 4;
+    let input = prefix_rollup_count_input_batch(&input_schema);
     write_record_batch_with_row_group_rows(
         &path,
         Arc::clone(&input_schema),
-        prefix_rollup_count_input_batch(&input_schema),
-        2,
+        concat_batches(&input_schema, vec![&input; copies]).unwrap(),
+        2 * input.num_rows(),
     );
     let source = LocalParquetSource::from_files(
         vec![LocalParquetFile::new(&path).with_file_size_bytes(fs::metadata(&path).unwrap().len())],
@@ -257,15 +254,19 @@ fn bounded_prefix_rollup_count_partials_concatenate_with_per_set_output_types() 
     let plan = prefix_rollup_count_plan(SourceNode::LocalParquet(source), &output_schema);
 
     let result = execute_query_plan(&context, &plan).unwrap();
-    assert!(
-        result.metrics().partial_aggregate_count >= 2,
-        "the input should reach the aggregate as more than one partial"
-    );
+    assert_eq!(result.metrics().partial_aggregate_count, 2);
     let QueryOutput::HostArrow(batch) = result.output() else {
         panic!("host sink should materialize one RecordBatch");
     };
     assert_prefix_rollup_count_schema(batch, &output_schema);
-    assert_eq!(prefix_rollup_count_rows(batch), expected_prefix_rollup_count_rows());
+    let expected = expected_prefix_rollup_count_rows()
+        .into_iter()
+        .map(|(a, b, id, count_a, count_y, sum, min, max)| {
+            let copies = copies as i64;
+            (a, b, id, copies * count_a, copies * count_y, sum.map(|sum| copies * sum), min, max)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(prefix_rollup_count_rows(batch), expected);
 
     fs::remove_dir_all(dir).unwrap();
 }

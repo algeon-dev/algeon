@@ -1077,8 +1077,7 @@ fn bounded_native_query_consumes_partitioned_join_stream_directly_in_grouped_agg
         metrics.partial_aggregate_input_rows >= metrics.partial_aggregate_rows,
         "partial aggregate metrics should distinguish input rows from retained state rows"
     );
-    assert_eq!(metrics.final_merge_attempts, 1);
-    assert_eq!(metrics.final_merge_levels, 1);
+    assert_eq!(metrics.final_merge_attempts, 0);
     assert_partitioned_final_merge_strategy(metrics);
     assert!(
         metrics.partial_aggregate_count <= metrics.source_chunks_committed.saturating_mul(2),
@@ -1219,8 +1218,8 @@ fn bounded_native_query_preserves_partitioned_join_stream_through_filtered_join_
             .is_some_and(|fan_in| fan_in > 1)),
         "the aggregate should take a slice of each streamed join frame into its partitions: {partial_decisions:?}"
     );
-    // Three joined rows fit in one hold, so each partition is aggregated once
-    // when the stream ends and one merge level combines the aligned partials.
+    // Three joined rows wait until the stream ends, so each partition is
+    // aggregated once and its only partial state needs no merge.
     let partition_count = partial_decisions
         .iter()
         .find_map(|decision| decision.facts.get("source_adjacent_partition_count")?.parse::<u64>().ok())
@@ -1231,8 +1230,7 @@ fn bounded_native_query_preserves_partitioned_join_stream_through_filtered_join_
         metrics.partial_aggregate_count
     );
     assert_eq!(metrics.partial_aggregate_input_rows, 3);
-    assert_eq!(metrics.final_merge_attempts, 1);
-    assert_eq!(metrics.final_merge_levels, 1);
+    assert_eq!(metrics.final_merge_attempts, 0);
     assert_partitioned_final_merge_strategy(metrics);
 
     let QueryOutput::HostArrow(batch) = result.output() else {

@@ -199,9 +199,6 @@ pub fn aggregate_strategy_capability_decision(
 
 /// First reason the partitioned merge cannot run `spec` at `stage`, or `None`.
 fn partitioned_merge_rejected_reason(spec: &AggregateSpec, stage: AggregateExecutionStage) -> Option<&'static str> {
-    if spec.grouping_sets.is_some() {
-        return Some("partitioned_merge_grouping_sets_unsupported");
-    }
     if spec.group_exprs.is_empty() {
         return Some("partitioned_merge_requires_grouped_aggregate");
     }

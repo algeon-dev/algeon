@@ -1,10 +1,10 @@
 use query_planning::dynamic_filter::DynamicFilterConsumer;
 
 use super::{
-    BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, BoundedJoinLeafSourceStreamStage, NodeId,
-    ProjectionNode, ResidentGpuFrame, Result, execute_projection_with_budget,
+    BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, BoundedJoinLeafSourceStreamStage,
+    ResidentGpuFrame, Result,
 };
-use crate::exec::bounded::run_budgeted;
+use crate::exec::bounded::{execute_bounded_projection, run_budgeted};
 
 /// Runs the stream's post-decode filter and projection stages on `input` in order on the
 /// calling thread, each under a budget token labeled `join_source_filter` or
@@ -53,20 +53,9 @@ pub(super) fn apply_join_leaf_source_stream_stages(
                 Ok(output)
             },
             BoundedJoinLeafSourceStreamStage::Projection { node_id, node } => {
-                execute_join_leaf_source_stream_projection(execution, *node_id, "join_source_projection", node, input)
+                execute_bounded_projection(execution, *node_id, "join_source_projection", node, input)
             },
         }?;
     }
     Ok(input)
-}
-pub(super) fn execute_join_leaf_source_stream_projection(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    stage: &'static str,
-    projection: &ProjectionNode,
-    input: ResidentGpuFrame,
-) -> Result<ResidentGpuFrame> {
-    run_budgeted(execution, node_id, stage, input.frame, |context, input, token, metrics| {
-        execute_projection_with_budget(context, projection, input, token, metrics)
-    })
 }

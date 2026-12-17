@@ -26,10 +26,15 @@ use std::collections::VecDeque;
 use super::{
     BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, ResidentGpuFrame, Result, SourceChunk,
     SourceChunkBatch, SourceReadUnit, abandon_join_leaf_reads, apply_join_leaf_source_stream_stages,
-    attach_join_source_read_resource_facts, fill_optional_join_leaf_reads, is_retryable_chunk_error,
-    join_leaf_source_chunk_batches_for_execution, observe_device_memory_bytes, read_join_leaf_source_batch_attempt,
-    read_join_leaf_source_chunk_attempt, record_dynamic_filter_reader_predicate_rows, shrink_source_chunk,
-    source_chunk_batch_target_bytes, source_chunk_batches, start_next_required_join_leaf_read,
+    attach_join_source_read_resource_facts, attach_source_batch_resource_facts, fill_optional_join_leaf_reads,
+    is_retryable_chunk_error, join_leaf_source_chunk_batches_for_execution, observe_device_memory_bytes,
+    read_join_leaf_source_batch_attempt, read_join_leaf_source_chunk_attempt,
+    read_serial::{
+        committed_join_source_chunk_row_groups, read_join_leaf_source_batch_attempt_uncommitted,
+        read_join_leaf_source_chunk_attempt_uncommitted,
+    },
+    record_dynamic_filter_reader_predicate_rows, source_chunk_batch_target_bytes, source_chunk_batches,
+    start_next_required_join_leaf_read,
 };
 use crate::exec::{
     bounded::compiled::{ResidentFrameStreamPayload, ResidentFrameStreamSource},
@@ -148,22 +153,17 @@ where
                 let output = read_join_leaf_source_batch_with_stages(execution, stream, batch)?;
                 consume(output, execution)
             },
-            SourceReadUnit::Chunk { chunk, attempt } => execute_source_chunk_with_consumer(
-                execution,
-                stream,
-                chunk,
-                *attempt,
-                &mut |_, _, frame, execution| consume(frame, execution),
-                true,
-            )
-            .map(|_| ()),
+            SourceReadUnit::Chunk { chunk, attempt } => {
+                let output = read_join_leaf_source_chunk_with_stages(execution, stream, chunk, *attempt)?;
+                consume(output, execution)
+            },
         },
         |execution, unit, error| unit.shrink(execution, error, limits),
     )?;
     Ok(())
 }
 
-fn stream_retry_limits(stream: &BoundedJoinLeafLocalParquetSourceStream) -> RetryLimits {
+pub(super) fn stream_retry_limits(stream: &BoundedJoinLeafLocalParquetSourceStream) -> RetryLimits {
     RetryLimits { max_attempts: stream.max_attempts, min_split_row_groups: stream.min_retry_chunk_row_groups }
 }
 
@@ -178,116 +178,63 @@ fn read_join_leaf_source_batch_with_stages(
     apply_join_leaf_source_stream_stages(execution, stream, input)
 }
 
-/// Retry stays inside this private work boundary. A successful decode does
-/// not publish source commitment before its consumer has produced output.
-///
-/// `consume` receives each chunk piece with its attempt number. Returns the row groups the
-/// pieces cover, summed across any retry split, for the caller to commit once its own
-/// partials are committed. An error means no piece may be treated as committed; pieces that
-/// `consume` already accepted before a later piece failed are the consumer's to discard.
-pub(super) fn execute_uncommitted_source_chunk<F>(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    stream: &BoundedJoinLeafLocalParquetSourceStream,
-    chunk: SourceChunk,
-    attempt: usize,
-    consume: &mut F,
-) -> Result<u64>
-where
-    F: FnMut(&SourceChunk, usize, ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
-{
-    execute_source_chunk_with_consumer_retry(execution, stream, chunk, attempt, consume, false)
+/// One uncommitted read of a source batch after the stream's stages.
+pub(in crate::exec::bounded) struct UncommittedSourceRead {
+    pub(in crate::exec::bounded) rows: ResidentGpuFrame,
+    /// Rows and device bytes the reader produced, before the stages.
+    pub(in crate::exec::bounded) decoded_rows: u64,
+    pub(in crate::exec::bounded) decoded_bytes: u64,
+    pub(in crate::exec::bounded) row_groups: u64,
 }
 
-/// Runs `chunk` through [`execute_source_chunk_with_consumer`], splitting it by row group on a
-/// query-cap rejection and running the halves in order at `attempt + 1`. Returns the row groups
-/// of every piece. With no split left, the error gains `chunk_retry_facts`.
-fn execute_source_chunk_with_consumer_retry<F>(
+/// Reads `batch` and applies the stages. The caller records the source commit once the output of
+/// its own work is committed, because a batch that fails later is read again.
+pub(super) fn read_uncommitted_source_batch(
     execution: &mut BoundedExecutionAttempt<'_>,
     stream: &BoundedJoinLeafLocalParquetSourceStream,
-    chunk: SourceChunk,
+    batch: &SourceChunkBatch,
     attempt: usize,
-    consume: &mut F,
-    commit_decode: bool,
-) -> Result<u64>
-where
-    F: FnMut(&SourceChunk, usize, ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
-{
-    let limits = stream_retry_limits(stream);
-    let row_groups = RetryWork::new("query_engine.exec.bounded.join_leaf_stream_split_retry", [(chunk, attempt)])
-        .run_to_end(
+) -> Result<UncommittedSourceRead> {
+    const READ_BOUNDARY: &str = "source_chunk_read";
+    let read = match batch.chunks.as_slice() {
+        [chunk] => read_join_leaf_source_chunk_attempt_uncommitted(
             execution,
-            |execution, (chunk, attempt)| {
-                execute_source_chunk_with_consumer(execution, stream, chunk, *attempt, consume, commit_decode)
-            },
-            |execution, (chunk, attempt), error| {
-                Ok(shrink_source_chunk(execution, &chunk, attempt, error, limits)?.into())
-            },
-        )?;
-    Ok(row_groups.into_iter().fold(0, u64::saturating_add))
+            &stream.source,
+            stream.node_id,
+            chunk,
+            &stream.reader_dynamic_filters,
+            attempt,
+            stream.max_attempts,
+            READ_BOUNDARY,
+        ),
+        _ => read_join_leaf_source_batch_attempt_uncommitted(
+            execution,
+            &stream.source,
+            batch,
+            &stream.reader_dynamic_filters,
+            READ_BOUNDARY,
+        ),
+    };
+    read.and_then(|(frame, decoded_bytes)| {
+        let decoded_rows = frame.num_rows() as u64;
+        let row_groups = batch.chunks.iter().map(committed_join_source_chunk_row_groups).sum();
+        let input = ResidentGpuFrame::with_device_bytes(frame, decoded_bytes);
+        let rows = apply_join_leaf_source_stream_stages(execution, stream, input)?;
+        Ok(UncommittedSourceRead { rows, decoded_rows, decoded_bytes, row_groups })
+    })
+    .map_err(|error| {
+        attach_source_batch_resource_facts(
+            error,
+            batch,
+            READ_BOUNDARY,
+            attempt,
+            stream.max_attempts,
+            execution.metrics(),
+        )
+    })
 }
 
-/// Reads `chunk`, applies the stages and calls `consume`, and returns the chunk's row groups.
-///
-/// `commit_decode` chooses who records the source chunk commit. When true, the commit is
-/// recorded right after the decode, before the stages and `consume` run; a retry of that
-/// piece records its row groups again. When false the caller records the commit after
-/// its own partials are committed.
-fn execute_source_chunk_with_consumer<F>(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    stream: &BoundedJoinLeafLocalParquetSourceStream,
-    chunk: &SourceChunk,
-    attempt: usize,
-    consume: &mut F,
-    commit_decode: bool,
-) -> Result<u64>
-where
-    F: FnMut(&SourceChunk, usize, ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
-{
-    let (frame, bytes) = super::read_serial::read_join_leaf_source_chunk_attempt_uncommitted(
-        execution,
-        &stream.source,
-        stream.node_id,
-        chunk,
-        &stream.reader_dynamic_filters,
-        attempt,
-        stream.max_attempts,
-        if commit_decode { "join_source_read" } else { "source_chunk_read" },
-    )?;
-    let row_groups = super::read_serial::committed_join_source_chunk_row_groups(chunk);
-    // Materialized/pull join callers commit each decoded retry piece;
-    // aggregate work defers this fact until its private partials commit.
-    if commit_decode {
-        execution.metrics().record_source_chunk_commit(row_groups);
-    }
-    let frame =
-        apply_join_leaf_source_stream_stages(execution, stream, ResidentGpuFrame::with_device_bytes(frame, bytes))?;
-    consume(chunk, attempt, frame, execution)?;
-    Ok(row_groups)
-}
-
-/// Single-chunk push with the split retry; the commit is recorded at decode time.
-pub(super) fn stream_join_leaf_source_chunk_with_consumer_retry<F>(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    stream: &BoundedJoinLeafLocalParquetSourceStream,
-    chunk: SourceChunk,
-    attempt: usize,
-    consume: &mut F,
-) -> Result<()>
-where
-    F: FnMut(ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
-{
-    execute_source_chunk_with_consumer_retry(
-        execution,
-        stream,
-        chunk,
-        attempt,
-        &mut |_, _, frame, execution| consume(frame, execution),
-        true,
-    )?;
-    Ok(())
-}
-
-/// One attempt at one chunk for the pull stream: cancellation check, read, then stages.
+/// One attempt at one chunk: cancellation check, read, then stages.
 /// The read records the source chunk commit; retry belongs to the caller.
 fn read_join_leaf_source_chunk_with_stages(
     execution: &mut BoundedExecutionAttempt<'_>,

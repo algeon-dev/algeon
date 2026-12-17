@@ -437,13 +437,21 @@ fn bounded_native_source_owner_preserves_row_group_order_without_spurious_retry(
 
 const CAP_RECOVERY_ROWS_PER_ROW_GROUP: usize = 65_536;
 
-fn cap_recovery_plan(path: &Path, input_schema: &Arc<Schema>) -> QueryPlan {
+/// The source declares one byte per row group, so the planned sizes never cut a read in advance and
+/// only the allocator shows that it does not fit.
+fn cap_recovery_plan(path: &Path, input_schema: &Arc<Schema>, row_groups: usize) -> QueryPlan {
     let aggregated_schema = Arc::new(Schema::new(vec![
         Field::new("key", DataType::Int32, false),
         Field::new("sum_value", DataType::Int64, true),
     ]));
     let source = LocalParquetSource::from_files(
-        vec![LocalParquetFile::new(path).with_file_size_bytes(fs::metadata(path).unwrap().len())],
+        vec![
+            LocalParquetFile::new(path)
+                .with_file_size_bytes(fs::metadata(path).unwrap().len())
+                .with_row_group_bytes(vec![1; row_groups])
+                .with_projected_row_group_bytes(vec![1; row_groups], vec![1; row_groups])
+                .with_row_group_decoded_bytes(vec![1; row_groups]),
+        ],
         Arc::clone(input_schema),
         vec!["key".to_string(), "value".to_string()],
     );
@@ -483,7 +491,7 @@ fn bounded_native_query_recovers_from_query_cap_rejection_by_splitting_source_ch
     let path = dir.join("input.parquet");
     let row_groups = 8;
     let input_schema = write_uncompressed_row_grouped_input_parquet(&path, row_groups, CAP_RECOVERY_ROWS_PER_ROW_GROUP);
-    let plan = cap_recovery_plan(&path, &input_schema);
+    let plan = cap_recovery_plan(&path, &input_schema, row_groups);
     // One 8-row-group chunk decodes to 6 MiB, which the reader cannot stage
     // under this cap; halves and quarters fit.
     let context = backend_context_with_memory_control_policy(cap_recovery_policy(5 * 1024 * 1024, row_groups));
@@ -508,7 +516,7 @@ fn bounded_native_query_fails_with_original_cap_cause_when_no_row_group_fits() {
     let path = dir.join("input.parquet");
     let row_groups = 8;
     let input_schema = write_uncompressed_row_grouped_input_parquet(&path, row_groups, CAP_RECOVERY_ROWS_PER_ROW_GROUP);
-    let plan = cap_recovery_plan(&path, &input_schema);
+    let plan = cap_recovery_plan(&path, &input_schema, row_groups);
     // A single row group decodes to 768 KiB; nothing fits under 256 KiB.
     let context = backend_context_with_memory_control_policy(cap_recovery_policy(256 * 1024, row_groups));
     let admitted = context.admit_plan(&plan).unwrap();
@@ -542,10 +550,10 @@ fn bounded_native_query_stops_recovery_at_the_next_cancellation_boundary() {
     let row_groups = 64;
     let rows_per_row_group = 16_384;
     let input_schema = write_uncompressed_row_grouped_input_parquet(&path, row_groups, rows_per_row_group);
-    let plan = cap_recovery_plan(&path, &input_schema);
+    let plan = cap_recovery_plan(&path, &input_schema, row_groups);
     let context = backend_context_with_memory_control_policy(cap_recovery_policy(1024 * 1024, row_groups));
-    // Warm the reader and kernels first. The deadline below then elapses inside
-    // the recovery tree, after first-use initialization has finished.
+    // Warm the reader and kernels first, so that first-use initialization does
+    // not use up the deadline below.
     let warm = backend_context_with_memory_control_policy(cap_recovery_policy(64 * 1024 * 1024, row_groups));
     let warm_result = execute_query_plan(&warm, &plan).unwrap();
     let QueryOutput::HostArrow(batch) = warm_result.output() else {
@@ -553,11 +561,12 @@ fn bounded_native_query_stops_recovery_at_the_next_cancellation_boundary() {
     };
     assert_cap_recovery_output(batch, row_groups * rows_per_row_group);
 
-    // Only one row group fits, so recovery needs six halvings with a backoff
-    // between each before the first read can succeed; the deadline elapses in
-    // that window and the next boundary must exit with the cancellation cause.
+    // The whole input is 12 MiB decoded under a 1 MiB cap, so its first read is
+    // rejected. The job held below is a running peer of the attempt that never
+    // ends, so the retry after the first halving waits until the deadline and
+    // must exit with the cancellation cause.
     let cancellation =
-        ExecutionCancellation::with_deadline(Some(std::time::Instant::now() + std::time::Duration::from_millis(200)));
+        ExecutionCancellation::with_deadline(Some(std::time::Instant::now() + std::time::Duration::from_secs(2)));
     let evidence = capability_evidence_for_fixture_plan(&plan).unwrap();
     let handle = suite_backend_with_policy(context.policy)
         .session_capability()
@@ -568,6 +577,7 @@ fn bounded_native_query_stops_recovery_at_the_next_cancellation_boundary() {
         )
         .unwrap();
     let admitted = handle.acquire_context_with_cancellation(cancellation).unwrap();
+    let peer_job = admitted.context().begin_attempt_job();
     let admitted_plan = admit_query_plan(
         &plan,
         admitted.context().statistical_aggregate_execution_mode(),
@@ -586,6 +596,7 @@ fn bounded_native_query_stops_recovery_at_the_next_cancellation_boundary() {
     assert!(metrics.retry_resource_exhausted_count >= 1, "cancellation must land inside the recovery tree");
     assert_attempt_domain_released(admitted.context());
 
+    drop(peer_job);
     drop(admitted);
     handle.end_test_attempt();
     drop(handle);

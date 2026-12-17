@@ -13,8 +13,7 @@ mod count;
 pub use aggregate::{
     DataFusionExactHostAccumulator, aggregate_expr_is_exact_nunique, aggregate_spec_has_avg,
     aggregate_spec_has_distinct, aggregate_spec_has_filters, aggregate_spec_has_floating_statistical_aggregate,
-    aggregate_spec_has_median, aggregate_spec_requires_whole_input, datafusion_exact_host_accumulator,
-    datafusion_exact_host_group_key_supported,
+    aggregate_spec_requires_whole_input, datafusion_exact_host_accumulator, datafusion_exact_host_group_key_supported,
 };
 #[doc(hidden)]
 pub use avg::{AVG_COUNT_STATE_TYPE, AvgStateAliases, avg_argument_cast_type, avg_final_expr, avg_sum_state_type};

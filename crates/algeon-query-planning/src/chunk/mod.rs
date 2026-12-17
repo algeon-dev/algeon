@@ -35,9 +35,7 @@ pub mod scan_limit;
 
 pub use memory::SourceTaskMemoryModel;
 pub use model::{SourceChunk, SourceChunkBatch, SourceChunkPlan, SourceFileRowGroupFacts};
-pub use planner::{
-    annotate_source_chunk_batching_reasons, plan_source_chunk_batches, plan_source_chunk_batches_with_row_cap,
-};
+pub use planner::{annotate_source_chunk_batching_reasons, next_source_chunk_batch, plan_source_chunk_batches};
 pub use policy::{PARQUET_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK, SourceChunkPlanningOptions, SourceChunkPlanningPolicy};
 
 /// What the execution backend contributes to exact source-read sizing.

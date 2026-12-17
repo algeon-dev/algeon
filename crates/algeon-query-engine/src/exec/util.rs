@@ -28,10 +28,6 @@ pub(super) fn observe_device_memory_bytes(frame: &GpuDataFrame, metrics: &Execut
     Ok(bytes as u64)
 }
 
-pub(super) fn record_device_memory_observation(frame: &GpuDataFrame, metrics: &ExecutionMetrics) -> Result<()> {
-    observe_device_memory_bytes(frame, metrics).map(|_| ())
-}
-
 pub(super) fn limit_slice(row_count: usize, spec: LimitSpec) -> Result<(usize, usize)> {
     let offset = spec.skip.min(row_count);
     let Some(fetch) = spec.fetch else {

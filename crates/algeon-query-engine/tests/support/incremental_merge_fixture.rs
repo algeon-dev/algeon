@@ -29,8 +29,8 @@ pub(crate) fn incremental_partitioned_merge_builder(
     grouped_join_aggregate_builder(dir, row_groups, rows_per_row_group, 1, source_from_files)
 }
 
-/// The same plan over a file whose `key` repeats on `rows_per_key` consecutive rows, so each
-/// group reduces `rows_per_key` input rows.
+/// The same plan over a file in which `rows_per_key` rows, spread evenly over it, share each `key`.
+/// A source batch then shows almost no repeated key, and each group reduces `rows_per_key` rows.
 pub(crate) fn grouped_join_aggregate_builder(
     dir: &Path,
     row_groups: usize,
@@ -98,7 +98,7 @@ pub(crate) fn grouped_join_aggregate_builder(
     (builder, aggregate, aggregated_schema)
 }
 
-/// Uncompressed row groups whose `key` repeats on `rows_per_key` consecutive rows. With one row
+/// Uncompressed row groups whose `key` cycles so that `rows_per_key` rows share it. With one row
 /// per key every partial aggregate keeps all of its input rows and merging never shrinks the
 /// retained state: the shape of a high-cardinality group by. `d` is a constant join key so a
 /// one-row dimension keeps every row.
@@ -114,7 +114,7 @@ fn write_row_grouped_parquet(
         Field::new("d", DataType::Int64, false),
     ]));
     let rows = row_groups * rows_per_row_group;
-    let keys = (0..rows).map(|row| (row / rows_per_key) as i64).collect::<Vec<_>>();
+    let keys = (0..rows).map(|row| (row % (rows / rows_per_key)) as i64).collect::<Vec<_>>();
     let values = (0..rows).map(|row| (row % 7) as i64).collect::<Vec<_>>();
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),

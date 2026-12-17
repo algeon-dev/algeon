@@ -7,6 +7,7 @@
 //! in coordination with reporting schemas.
 
 mod allocator_correlation;
+mod attempt_batches;
 mod attempt_domain;
 mod backend_close;
 mod backend_core;
@@ -36,6 +37,8 @@ mod supervised_worker;
 #[cfg(test)]
 mod tests;
 
+#[doc(hidden)]
+pub use attempt_batches::{AttemptBatchStore, AttemptBatchUsage, HoldCharge, HoldShare, StoredBatch};
 #[doc(hidden)]
 pub use attempt_domain::AttemptStreamProviderRoute;
 #[cfg(feature = "qualification")]

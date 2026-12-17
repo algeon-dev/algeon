@@ -86,7 +86,7 @@ pub(in crate::exec::bounded) fn shrink_source_batch(
 /// The two row-group halves that replace `chunk` at `attempt + 1` after a query-cap rejection,
 /// with `SourceReadFact::ChunkRetried` recorded. A chunk at `max_attempts` or at the minimum
 /// row groups fails with `error` and `chunk_retry_facts` instead.
-pub(in crate::exec::bounded) fn shrink_source_chunk(
+fn shrink_source_chunk(
     execution: &BoundedExecutionAttempt<'_>,
     chunk: &SourceChunk,
     attempt: usize,
@@ -109,23 +109,25 @@ pub(in crate::exec::bounded) fn shrink_source_chunk(
 /// row groups. The caller then fails with the original error and the retry
 /// facts. Both halves keep the parent's file order so the outputs can be
 /// concatenated in place of the parent.
-pub(in crate::exec::bounded) fn split_retryable_chunk(
+fn split_retryable_chunk(chunk: &SourceChunk, min_retry_chunk_row_groups: usize) -> Option<(SourceChunk, SourceChunk)> {
+    if chunk.row_group_indexes.len() <= min_retry_chunk_row_groups {
+        return None;
+    }
+    split_chunk_at(chunk, chunk.row_group_indexes.len() / 2)
+}
+
+/// Splits a chunk before its row group at position `split_at`, in file order. `None` when a part
+/// would be empty or when the chunk reads all row groups and has no list to split.
+pub(in crate::exec::bounded) fn split_chunk_at(
     chunk: &SourceChunk,
-    min_retry_chunk_row_groups: usize,
+    split_at: usize,
 ) -> Option<(SourceChunk, SourceChunk)> {
-    if chunk.reads_all_row_groups || chunk.row_group_indexes.len() <= min_retry_chunk_row_groups {
+    if chunk.reads_all_row_groups || split_at == 0 || split_at >= chunk.row_group_indexes.len() {
         return None;
     }
-
-    let split_at = chunk.row_group_indexes.len() / 2;
-    if split_at == 0 || split_at == chunk.row_group_indexes.len() {
-        return None;
-    }
-
-    let left_row_groups = chunk.row_group_indexes[..split_at].to_vec();
-    let right_row_groups = chunk.row_group_indexes[split_at..].to_vec();
-    let mut left = retry_child_chunk(chunk, left_row_groups);
-    let mut right = retry_child_chunk(chunk, right_row_groups);
+    let (left, right) = chunk.row_group_indexes.split_at(split_at);
+    let mut left = retry_child_chunk(chunk, left.to_vec());
+    let mut right = retry_child_chunk(chunk, right.to_vec());
     apply_parent_scan_limit_to_retry_children(chunk, &mut left, &mut right);
     Some((left, right))
 }

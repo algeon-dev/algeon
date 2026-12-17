@@ -136,18 +136,16 @@ use self::{
     },
     materialize::materialize_bounded_frame_to_host,
     operators::{
-        PartialAggregateInputEvidence, attach_budget_token_failure_facts, budgeted_value,
-        cast_count_output_columns_with_budget, execute_aggregate_with_budget, execute_aggregate_with_budget_for_node,
-        execute_datafusion_exact_host_aggregate_batch, execute_filter_with_budget,
+        attach_budget_token_failure_facts, budgeted_value, cast_count_output_columns_with_budget,
+        execute_aggregate_with_budget_for_node, execute_datafusion_exact_host_aggregate_batch,
         execute_global_aggregate_with_budget, execute_groupby_aggregate_with_budget_observed,
-        execute_partial_aggregate_with_budget, execute_projection_with_budget,
-        execute_projection_with_budget_and_prepared, execution_budget_token_for_boundary,
-        final_global_aggregate_state_output_schema, finalize_avg_output_columns_with_budget, limit_keeps_all_rows,
-        materialize_datafusion_exact_host_aggregate_input, partial_aggregate_source_chunk_fingerprint,
-        partial_global_aggregate_output_schema, prepare_aggregate_input_frame,
-        prepare_datafusion_exact_host_aggregate_input_frame, projection_regexp_replace_prepare,
-        record_default_grouped_aggregate_strategy_decision, record_grouped_aggregate_strategy_decision,
-        should_execute_datafusion_exact_floating_statistical_aggregate, upload_datafusion_exact_host_aggregate_output,
+        execute_projection_with_budget, execute_projection_with_budget_and_prepared,
+        execution_budget_token_for_boundary, final_global_aggregate_state_output_schema,
+        finalize_avg_output_columns_with_budget, limit_keeps_all_rows,
+        materialize_datafusion_exact_host_aggregate_input, partial_global_aggregate_output_schema,
+        prepare_aggregate_input_frame, prepare_datafusion_exact_host_aggregate_input_frame,
+        projection_regexp_replace_prepare, should_execute_datafusion_exact_floating_statistical_aggregate,
+        upload_datafusion_exact_host_aggregate_output,
     },
     order::{
         append_datafusion_join_order_columns, append_source_order_columns, datafusion_order_columns,
@@ -158,7 +156,7 @@ use self::{
     output::{PlanMetrics, QueryExecutionOutcome, QueryOutput as Output},
     util::{
         bounded_invariant_violation, comma_separated_usize, limit_slice, observe_device_memory_bytes,
-        record_batch_memory_size, record_device_memory_observation,
+        record_batch_memory_size,
     },
 };
 #[cfg(feature = "cuvs")]
@@ -167,7 +165,6 @@ use crate::{
     chunk::{
         SourceChunk, SourceChunkBatch, SourceChunkPlan, annotate_source_chunk_batching_reasons,
         plan_local_parquet_source_chunks_with_execution_context, plan_source_chunk_batches,
-        plan_source_chunk_batches_with_row_cap,
     },
     datatypes::timestamp_unit_to_cudf_resolution,
     native_error::{
@@ -176,10 +173,10 @@ use crate::{
     prepared::{
         AvgStateAliases, LoweredAggregate, aggregate_expr_is_exact_nunique, aggregate_spec_has_avg,
         aggregate_spec_has_distinct, aggregate_spec_has_filters, aggregate_spec_has_floating_statistical_aggregate,
-        aggregate_spec_has_median, aggregate_spec_requires_whole_input, lower_aggregate_function,
-        lower_aggregate_spec_keys, lower_column_expr, lower_expr, lower_filter_predicate_expr,
-        lower_final_aggregate_spec, lower_named_column_expr, lower_partial_aggregate_spec,
-        lower_projection_output_expr, lower_single_stage_grouped_aggregate_spec, lower_sort_spec,
+        aggregate_spec_requires_whole_input, lower_aggregate_function, lower_aggregate_spec_keys, lower_column_expr,
+        lower_expr, lower_filter_predicate_expr, lower_final_aggregate_spec, lower_named_column_expr,
+        lower_partial_aggregate_spec, lower_projection_output_expr, lower_single_stage_grouped_aggregate_spec,
+        lower_sort_spec,
     },
     rapids_backend::rapids_analysis_context,
 };
