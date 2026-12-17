@@ -1,7 +1,7 @@
 use query_planning::error::Result;
 use query_runtime::{
     observability::SourceReadFact,
-    runtime::{AttemptBatchStore, AttemptJob, AttemptJobsEnded, HoldCharge, HoldShare, StoredBatch},
+    runtime::{AttemptBatchStore, AttemptJob, AttemptJobsEnded, HoldCharge, HoldShare, PinEpoch, StoredBatch},
 };
 
 use super::{ExecutionContext, ExecutionMetrics, ResidentGpuFrame, bounded_invariant_violation};
@@ -42,7 +42,7 @@ impl<'a> BoundedExecutionAttempt<'a> {
     /// The attempt of one lane job. It reports into the coordinator's metrics, pins the stored
     /// batches its work names and inserts none, and cannot retain partitioned join hash tables,
     /// deferred probe slices or aggregate holds. The job counts as running until the attempt drops.
-    pub(in crate::exec::bounded) fn for_lane(
+    pub(in crate::exec) fn for_lane(
         context: &'a ExecutionContext,
         device_budget_bytes: u64,
         metrics: &'a ExecutionMetrics,
@@ -106,6 +106,19 @@ impl<'a> BoundedExecutionAttempt<'a> {
             ));
         }
         Ok(self.context.attempt_batches())
+    }
+
+    /// The current point in the order of the attempt's pins, which work records before it runs so
+    /// that an eviction after its failure spares what it read.
+    pub(in crate::exec) fn pin_epoch(&self) -> PinEpoch {
+        self.context.attempt_batches().pin_epoch()
+    }
+
+    /// Moves stored batches of the attempt to host memory until `bytes` of device memory are free
+    /// or nothing more can move, sparing the batches pinned at or after `since`, and returns the
+    /// bytes freed. Lanes may evict, and the moves count in this attempt's metrics.
+    pub(in crate::exec) fn evict(&self, bytes: u64, since: PinEpoch) -> Result<u64> {
+        self.context.attempt_batches().evict(bytes, Some(since), self.metrics)
     }
 
     /// An empty charge for the probe slices that one partitioned hash join

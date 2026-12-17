@@ -177,6 +177,9 @@ fn with_cudf_ffi_detail_facts(mut error: QueryError, source: &cudf::Error) -> Qu
     if detail.generation != 0 {
         error = error.with_fact("allocation_domain_generation", detail.generation);
     }
+    if detail.requested_bytes != 0 {
+        error = error.with_failed_allocation_bytes(detail.requested_bytes);
+    }
     error
 }
 
