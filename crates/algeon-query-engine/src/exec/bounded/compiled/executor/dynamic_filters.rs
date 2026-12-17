@@ -29,8 +29,8 @@ use crate::exec::{
     bounded::{
         BoundedJoinLeafLocalParquetSourceStream, ResidentGpuFrame,
         compiled::{
-            ResidentFrameStreamPayload, frame_stream::map_dynamic_filter_resident_frame_stream, helpers::invalid,
-            resource::CompiledGpuResourcePayload,
+            GroupKeyState, ResidentFrameStreamPayload, frame_stream::map_dynamic_filter_resident_frame_stream,
+            helpers::invalid, resource::CompiledGpuResourcePayload,
         },
         run_budgeted,
     },
@@ -113,11 +113,13 @@ impl CompiledGpuTaskExecutor<'_> {
     /// reads. It may be the finalized output or the merged partition states a
     /// lazily finalized output stream still retains; `None` means the output
     /// cannot answer for its whole scope, so every route completes unpublished.
+    /// The state is read only when a route needs it and its rows are within
+    /// the runtime limit.
     pub(super) fn produce_aggregate_group_key_dynamic_filters(
         &mut self,
         aggregate_node_id: NodeId,
         aggregate_schema: &ArrowSchemaRef,
-        group_key_state: Option<&[GpuDataFrame]>,
+        group_key_state: Option<GroupKeyState<'_>>,
     ) -> Result<()> {
         let routes = self
             .plan
@@ -143,13 +145,31 @@ impl CompiledGpuTaskExecutor<'_> {
             }
             return Ok(());
         };
-        let frames = group_key_state.iter().map(GpuDataFrame::frame).collect::<Vec<_>>();
+        if self.skip_routes_past_producer_row_limit(&routes, group_key_state.num_rows()) {
+            return Ok(());
+        }
+        let frames = group_key_state.read(&mut self.execution)?;
         self.produce_dynamic_filters_from_frames(
             &routes,
             aggregate_schema,
-            &frames,
+            &frames.frames(),
             "producer_key_not_in_aggregate_output",
         )
+    }
+
+    /// Completes every route unpublished and returns `true` when the producer
+    /// has more key rows than the runtime limit allows.
+    fn skip_routes_past_producer_row_limit(&mut self, routes: &[DynamicFilterRoute], producer_rows: usize) -> bool {
+        if producer_rows <= self.policy.dynamic_filter.max_build_rows {
+            return false;
+        }
+        for route in routes {
+            self.dynamic_filters.insert_skipped(route.id, "producer_key_row_count_exceeds_runtime_limit");
+            self.execution
+                .metrics()
+                .record_dynamic_filter_skipped(route, "producer_key_row_count_exceeds_runtime_limit");
+        }
+        true
     }
 
     /// Retains distinct non-null producer keys in the query memory domain.
@@ -168,13 +188,7 @@ impl CompiledGpuTaskExecutor<'_> {
 
         let options = self.policy.dynamic_filter;
         let producer_rows = producer_frames.iter().map(|frame| frame.num_rows()).sum::<usize>();
-        if producer_rows > options.max_build_rows {
-            for route in routes {
-                self.dynamic_filters.insert_skipped(route.id, "producer_key_row_count_exceeds_runtime_limit");
-                self.execution
-                    .metrics()
-                    .record_dynamic_filter_skipped(route, "producer_key_row_count_exceeds_runtime_limit");
-            }
+        if self.skip_routes_past_producer_row_limit(routes, producer_rows) {
             return Ok(());
         }
         if producer_rows > options.large_local_parquet_range_producer_rows

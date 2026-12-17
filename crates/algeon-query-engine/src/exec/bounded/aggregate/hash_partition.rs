@@ -9,7 +9,10 @@ use super::{
     ResidentGpuFrame, Result, attach_budget_token_failure_facts, budgeted_value, cudf_query_error,
     execution_budget_token_for_boundary, observe_device_memory_bytes,
 };
-use crate::exec::bounded::compiled::lanes::{LaneHandoff, LaneOutput};
+use crate::exec::{
+    bounded::compiled::lanes::{LaneHandoff, LaneOutput},
+    retry::run_step,
+};
 
 /// Most partitions an aggregate uses.
 pub(super) const MAX_AGGREGATE_PARTITIONS: usize = 1024;
@@ -39,9 +42,11 @@ pub(super) fn aggregate_partition_count(context: &ExecutionContext, bytes: u64) 
 /// values and `partition_count`, so rows partitioned in separate calls meet in the same partition.
 ///
 /// Consumes `rows`. The hash partition is a copy of it, and each returned partition is a copy of
-/// its range. One partition takes the rows as they are. `boundary` labels the budget token.
+/// its range. The hash partition and each copy are steps of their own ([`run_step`]), and `rows`
+/// drop after the first, before the copies allocate. One partition takes the rows as they are.
+/// `boundary` labels the budget tokens.
 pub(super) fn hash_partition_rows(
-    execution: &BoundedExecutionAttempt<'_>,
+    execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
     boundary: &'static str,
     rows: ResidentGpuFrame,
@@ -54,6 +59,33 @@ pub(super) fn hash_partition_rows(
     if partition_count == 1 {
         return Ok(vec![PartitionRows { partition: 0, frame: rows }]);
     }
+    let (partitioned, offsets) = run_step(execution, HASH_PARTITION_STAGE, |execution| {
+        hash_partition(execution, node_id, boundary, &rows.frame, key_columns, partition_count)
+    })?;
+    // The partitioned table is its own copy, and the copies below allocate beside it.
+    drop(rows);
+    let mut partitions = Vec::with_capacity(partition_count);
+    for partition in offsets.non_empty_partitions() {
+        partitions.push(run_step(execution, HASH_PARTITION_STAGE, |execution| {
+            offsets.copy(execution, node_id, boundary, &partitioned.frame, partition)
+        })?);
+    }
+    Ok(partitions)
+}
+
+/// Operation of a wait between runs of a hash-partition step.
+pub(super) const HASH_PARTITION_STAGE: &str = "query_engine.exec.bounded.aggregate_hash_partition_step";
+
+/// Returns a copy of `rows` reordered by the hash of `key_columns`, and where each of the
+/// `partition_count` partitions starts in it. `rows` stay with the caller and must not be empty.
+pub(super) fn hash_partition(
+    execution: &BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
+    boundary: &'static str,
+    rows: &GpuDataFrame,
+    key_columns: &[String],
+    partition_count: usize,
+) -> Result<(ResidentGpuFrame, PartitionOffsets)> {
     let token = execution_budget_token_for_boundary(
         execution.context(),
         execution.device_budget_bytes(),
@@ -61,7 +93,6 @@ pub(super) fn hash_partition_rows(
         "query_engine.bounded.aggregate.hash_partition.budget_token",
         "failed to create aggregate hash partition budget token",
     )?;
-    let rows = rows.frame.into_frame();
     let input_rows = rows.num_rows() as u64;
     let (observation, plan_execution_id, parent_span_id) = stage_context_from_execution(execution.context());
     let stage = RuntimeOperatorStageGuard::start(
@@ -72,6 +103,7 @@ pub(super) fn hash_partition_rows(
         RuntimeOperatorStageIdentity::new().with_node_id(node_id.to_string()).with_input_rows(input_rows),
     );
     let partitioned = rows
+        .frame()
         .on(token.exec())
         .hash_partition_by(key_columns.iter().map(String::as_str), partition_count)
         .map_err(|error| {
@@ -97,42 +129,62 @@ pub(super) fn hash_partition_rows(
             return Err(error);
         },
     };
-    // The partitioned table is its own copy, and the slices below allocate beside it.
-    drop(rows);
     let (partitioned, offsets) = partitioned.into_parts();
     let partitioned = GpuDataFrame::new(partitioned);
-    observe_device_memory_bytes(&partitioned, execution.metrics())?;
+    let bytes = observe_device_memory_bytes(&partitioned, execution.metrics())?;
+    Ok((ResidentGpuFrame::with_device_bytes(partitioned, bytes), PartitionOffsets(offsets)))
+}
 
-    let mut partitions = Vec::with_capacity(partition_count);
-    for (partition, range) in offsets.windows(2).enumerate() {
-        let (start, len) = (range[0], range[1] - range[0]);
-        if len == 0 {
-            continue;
-        }
-        let slice =
-            token.run("dataframe::slice", |exec| partitioned.frame().on(exec).slice(start, len)).map_err(|error| {
-                cudf_query_error(
-                    "query_engine.bounded.aggregate.hash_partition_slice",
-                    "failed to copy one aggregate hash partition",
-                    error,
-                )
-                .with_fact("node_id", node_id)
-                .with_fact("partition", partition)
-                .with_fact("partition_rows", len)
-            })?;
+/// Where each partition starts in rows that [`hash_partition`] reordered.
+pub(super) struct PartitionOffsets(Vec<usize>);
+
+impl PartitionOffsets {
+    /// The partitions that received rows, in order.
+    pub(super) fn non_empty_partitions(&self) -> impl Iterator<Item = usize> + use<'_> {
+        self.0.windows(2).enumerate().filter(|(_, range)| range[1] > range[0]).map(|(partition, _)| partition)
+    }
+
+    /// Copies the rows of one partition that received rows out of `rows`, the reordered rows these
+    /// offsets describe.
+    pub(super) fn copy(
+        &self,
+        execution: &BoundedExecutionAttempt<'_>,
+        node_id: NodeId,
+        boundary: &'static str,
+        rows: &GpuDataFrame,
+        partition: usize,
+    ) -> Result<PartitionRows> {
+        let (start, len) = (self.0[partition], self.0[partition + 1] - self.0[partition]);
+        let token = execution_budget_token_for_boundary(
+            execution.context(),
+            execution.device_budget_bytes(),
+            boundary,
+            "query_engine.bounded.aggregate.hash_partition.budget_token",
+            "failed to create aggregate hash partition budget token",
+        )?;
+        let slice = token.run("dataframe::slice", |exec| rows.frame().on(exec).slice(start, len)).map_err(|error| {
+            cudf_query_error(
+                "query_engine.bounded.aggregate.hash_partition_slice",
+                "failed to copy one aggregate hash partition",
+                error,
+            )
+            .with_fact("node_id", node_id)
+            .with_fact("partition", partition)
+            .with_fact("partition_rows", len)
+        })?;
         let slice = GpuDataFrame::new(budgeted_value(
             slice,
             execution.metrics(),
             "query_engine.bounded.aggregate.hash_partition_slice",
         ));
         let bytes = observe_device_memory_bytes(&slice, execution.metrics())?;
-        partitions.push(PartitionRows { partition, frame: ResidentGpuFrame::with_device_bytes(slice, bytes) });
+        Ok(PartitionRows { partition, frame: ResidentGpuFrame::with_device_bytes(slice, bytes) })
     }
-    Ok(partitions)
 }
 
 /// Concatenates `frames` in order. A single frame shares its buffers with the result. The caller
-/// keeps `frames`. `boundary` labels the budget token.
+/// keeps `frames`, so the concatenation can run as one step ([`run_step`]). `boundary` labels the
+/// budget token.
 pub(super) fn concatenate_rows(
     execution: &BoundedExecutionAttempt<'_>,
     node_id: NodeId,

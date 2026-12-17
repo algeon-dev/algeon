@@ -2,24 +2,32 @@
 //! consumes them.
 //!
 //! The store owns each waiting frame, and a [`StoredBatch`] names it. A batch leaves the store
-//! when its handle is taken or dropped, so an attempt that fails, is cancelled or unwinds leaves
-//! no batch behind once its operators are dropped. The allocator of the query domain remains the
-//! only enforcer of the attempt's grant; the store records what waits and for which consumer.
+//! when its handle drops, so an attempt that fails, is cancelled or unwinds leaves no batch behind
+//! once its operators are dropped. The allocator of the query domain remains the only enforcer of
+//! the attempt's grant; the store records what waits and for which consumer.
+//!
+//! A stored frame is read only under a pin ([`StoredBatch::pin`]), which keeps the batch in place
+//! while it lives. A step that takes a frame out pins it, keeps the lent frame and then drops the
+//! handle, so a failed pin leaves the batch stored.
 //!
 //! The store also owns the shares of the grant that bound what the attempt holds across input
 //! pieces ([`HoldShare`], `website/docs/design/admission.mdx#kept-join-tables`). Join hash tables
 //! are not frames and cannot enter the store, so their owners charge a share with [`HoldCharge`],
 //! as holders of stored batches do.
 //!
-//! Only the attempt's coordinator inserts batches. Execution lanes receive frames the coordinator
-//! took out of the store and return their outputs to it. The lock exists because a frame stream
-//! that owns batches is `Send` and can be dropped on another thread.
+//! An attempt has one store, which every fragment and execution lane of the attempt reaches
+//! through its execution context, so the shares bound the attempt as a whole. Coordinators insert
+//! batches. An execution lane pins the handles a coordinator gave it and inserts none. The lock
+//! exists because handles move to lanes and a frame stream that owns batches can be dropped on
+//! another thread.
 
 use std::{
     collections::BTreeMap,
-    mem,
+    fmt,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
+
+use query_planning::{error::Result, execution_contracts::MemoryControlPolicy};
 
 use crate::runtime::resident::GpuDataFrame;
 
@@ -46,6 +54,7 @@ struct StoreState {
     next_batch: u64,
     batches: BTreeMap<u64, StoredFrame>,
     stored_bytes: u64,
+    pins: u64,
     retained_state: ShareLedger,
     deferred_join_probes: ShareLedger,
 }
@@ -69,6 +78,12 @@ struct StoredFrame {
     device_bytes: u64,
 }
 
+impl fmt::Debug for AttemptBatchStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_tuple("AttemptBatchStore").field(&self.usage()).finish()
+    }
+}
+
 /// Batches and bytes the store holds, with the bytes charged to each share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttemptBatchUsage {
@@ -76,6 +91,8 @@ pub struct AttemptBatchUsage {
     pub batches: usize,
     /// Observed device bytes of those batches.
     pub stored_bytes: u64,
+    /// Pins taken since the attempt began. Each one is a read of a stored frame.
+    pub pins: u64,
     /// Bytes charged to [`HoldShare::RetainedState`].
     pub retained_state_bytes: u64,
     /// Bytes charged to [`HoldShare::DeferredJoinProbes`].
@@ -98,21 +115,30 @@ impl StoreShared {
 }
 
 impl AttemptBatchStore {
-    /// An empty store with the caps of its two shares.
-    pub fn new(retained_state_cap_bytes: u64, deferred_join_probe_cap_bytes: u64) -> Self {
+    /// An empty store for an attempt whose grant is `device_budget_bytes`. The retained-state
+    /// share is [`MemoryControlPolicy::retained_state_share_bytes`] of the grant and the
+    /// deferred-probe share [`MemoryControlPolicy::partitioned_join_target_bytes`].
+    pub(crate) fn for_device_budget(device_budget_bytes: u64) -> Self {
+        Self::with_caps(
+            MemoryControlPolicy::retained_state_share_bytes(device_budget_bytes),
+            MemoryControlPolicy::partitioned_join_target_bytes(device_budget_bytes),
+        )
+    }
+
+    fn with_caps(retained_state_cap_bytes: u64, deferred_join_probe_cap_bytes: u64) -> Self {
         let ledger = |cap_bytes| ShareLedger { cap_bytes, held_bytes: 0 };
         let state = StoreState {
             next_batch: 0,
             batches: BTreeMap::new(),
             stored_bytes: 0,
+            pins: 0,
             retained_state: ledger(retained_state_cap_bytes),
             deferred_join_probes: ledger(deferred_join_probe_cap_bytes),
         };
         Self { shared: Arc::new(StoreShared { state: Mutex::new(state) }) }
     }
 
-    /// Takes ownership of `frame`, observed at `device_bytes`, until the returned handle is taken
-    /// or dropped.
+    /// Takes ownership of `frame`, observed at `device_bytes`, until the returned handle drops.
     pub fn insert(&self, frame: GpuDataFrame, device_bytes: u64) -> StoredBatch {
         let rows = frame.num_rows();
         let mut state = self.shared.state();
@@ -134,6 +160,7 @@ impl AttemptBatchStore {
         AttemptBatchUsage {
             batches: state.batches.len(),
             stored_bytes: state.stored_bytes,
+            pins: state.pins,
             retained_state_bytes: state.retained_state.held_bytes,
             deferred_join_probe_bytes: state.deferred_join_probes.held_bytes,
         }
@@ -159,23 +186,33 @@ impl StoredBatch {
         self.device_bytes
     }
 
-    /// A frame sharing the batch's device buffers. The batch stays in the store, so a step that
-    /// fails while reading the frame can run again.
-    pub fn frame(&self) -> GpuDataFrame {
-        self.shared.state().batches.get(&self.batch).expect("a live handle names a stored batch").frame.clone()
-    }
-
-    /// Moves the frame out of the store.
-    pub fn take(self) -> GpuDataFrame {
-        self.shared.remove(self.batch).expect("a live handle names a stored batch").frame
+    /// Pins the batch for reading. A batch that cannot be made readable on the device fails the
+    /// pin and stays stored, so the step that asked for it can run again.
+    pub fn pin(&self) -> Result<BatchPin<'_>> {
+        let mut state = self.shared.state();
+        state.pins += 1;
+        let frame = state.batches.get(&self.batch).expect("a live handle names a stored batch").frame.clone();
+        Ok(BatchPin { _batch: self, frame })
     }
 }
 
 impl Drop for StoredBatch {
     fn drop(&mut self) {
-        // `take` has already removed the batch when it consumes the handle.
-        let released = self.shared.remove(self.batch);
-        mem::drop(released);
+        self.shared.remove(self.batch);
+    }
+}
+
+/// A read of one stored batch. It borrows the handle, so the batch stays stored while the pin
+/// lives, and the frame it lends shares the batch's device buffers.
+pub struct BatchPin<'a> {
+    _batch: &'a StoredBatch,
+    frame: GpuDataFrame,
+}
+
+impl BatchPin<'_> {
+    /// The pinned frame.
+    pub fn frame(&self) -> &GpuDataFrame {
+        &self.frame
     }
 }
 
@@ -221,7 +258,7 @@ mod tests {
 
     #[test]
     fn holders_of_one_share_compete_for_its_cap_and_return_it_on_drop() {
-        let store = AttemptBatchStore::new(100, 10);
+        let store = AttemptBatchStore::with_caps(100, 10);
         let mut tables = store.charge(HoldShare::RetainedState);
         let mut slices = store.charge(HoldShare::RetainedState);
         let mut probes = store.charge(HoldShare::DeferredJoinProbes);

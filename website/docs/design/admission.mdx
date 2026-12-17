@@ -133,8 +133,15 @@ Join output slices, top-k merges and final merges shrink the same way. Before
 the smaller unit runs, the operator waits until another lane or scheduled
 source read of the same attempt finishes, when one is running, because within
 one attempt only finished work returns memory to the grant. With none running,
-it retries at once. An input, hash table or result that cannot fit can still
-fail. A projection of a
+it retries at once. A step that cannot shrink runs again whole after such a
+rejection, once another job of the attempt has ended since the step began.
+These steps are the concatenation of aggregate input slices, each hash
+partition and each copy of one partition, a partial aggregate, the cut of a
+stored state, the finalization of a merged state, the concatenation of the
+finalized outputs and the read of stored batches. Each keeps its input until
+its output exists and releases it before the next step allocates. With no
+other job running and none ended, the rejection fails the query. An input,
+hash table or result that cannot fit can still fail. A projection of a
 source larger than the cap fails at the last chunk read, because the device
 result is complete before egress copies it to the client. Native execution
 does not provide general disk spilling.
@@ -146,7 +153,12 @@ its probe side keeps the hash table of each build partition from its first
 probe piece until the probe ends. The tables are allocations of the attempt's
 query domain and count against its grant like any other allocation. In
 addition, the tables an attempt keeps and the input its grouped aggregates
-hold total at most a quarter of its grant at one time. Each table is charged at
+hold total at most a quarter of its grant at one time, across every plan
+fragment of the attempt. One batch store per attempt holds the aggregate rows
+and states that wait and carries these charges. Coordinators store batches;
+execution lanes read the stored batches they are given and return their output
+to the coordinator. The store is empty once the attempt ends, whether it
+succeeds, fails, is cancelled or panics. Each table is charged at
 cuDF's pre-build size plus the key columns the table copies, before it is
 built. A partition whose charge does not fit keeps no table. When the allocator
 rejects a kept table, that partition and the ones after it keep none. The
@@ -184,7 +196,10 @@ scaled to the whole input. The final merge keeps each partition's partial
 states until they reach 16 partials or the larger of one target and the
 partition's merged state. When a merged state passes twice the target, or the
 cap still rejects a merge of the fewest states, the number of partitions rises
-and all states are partitioned again.
+and all states are partitioned again, one stored state at a time. The
+partitioned copy of a state replaces it in the store, and that copy leaves the
+store after its last partition is stored, so a cut that fails leaves every
+state stored.
 
 Waiting rows carry no charge up to the partition batch size, and the partial
 states of one partition carry none up to the larger of an eighth of the target

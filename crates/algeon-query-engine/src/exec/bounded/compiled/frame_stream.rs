@@ -11,17 +11,19 @@
 
 use std::collections::VecDeque;
 
+use cudf::DataFrame;
 use query_planning::{
     dynamic_filter::{DynamicFilter, DynamicFilterRoute},
     error::Result,
     plan::{FilterNode, NodeId, ProjectionNode},
 };
-use query_runtime::runtime::resident::GpuDataFrame;
+use query_runtime::runtime::{BatchPin, StoredBatch, resident::GpuDataFrame};
 
 use crate::exec::{
     ExecutionMetrics,
     bounded::{BoundedExecutionAttempt, ResidentGpuFrame, execute_bounded_projection, run_budgeted},
     operators::{PreparedDynamicFilter, execute_filter_with_budget},
+    retry::run_step,
 };
 
 /// Frames a compiled consumer pulls in order.
@@ -79,11 +81,60 @@ pub(in crate::exec::bounded) trait ResidentFrameStreamSource: Send {
     }
 
     /// Retained state carrying the stream's complete group-key set before any
-    /// per-frame finalization runs. Producers answer only when the retained
-    /// state already names the operator's output group-key columns; the
-    /// aggregate columns of those frames are still merge state.
-    fn complete_group_key_state(&self) -> Option<Vec<GpuDataFrame>> {
+    /// per-frame finalization runs, lent without reading it. Producers answer
+    /// only when the retained state already names the operator's output
+    /// group-key columns; the aggregate columns of those frames are still
+    /// merge state.
+    fn complete_group_key_state(&self) -> Option<GroupKeyState<'_>> {
         None
+    }
+}
+
+/// The frames that carry an aggregate output's complete group-key set. A
+/// consumer reads them only after it knows it needs the keys, because a read of
+/// a stored batch takes a pin.
+pub(in crate::exec::bounded) enum GroupKeyState<'a> {
+    /// Frames the output holds.
+    Frames(Vec<&'a GpuDataFrame>),
+    /// Batches of the attempt that a lazy producer retains.
+    Stored(Vec<&'a StoredBatch>),
+}
+
+/// The frames of a [`GroupKeyState`] while they are read.
+pub(in crate::exec::bounded) enum GroupKeyFrames<'a> {
+    Held(Vec<&'a GpuDataFrame>),
+    Pinned(Vec<BatchPin<'a>>),
+}
+
+impl<'a> GroupKeyState<'a> {
+    pub(in crate::exec::bounded) fn num_rows(&self) -> usize {
+        match self {
+            Self::Frames(frames) => frames.iter().map(|frame| frame.num_rows()).sum(),
+            Self::Stored(batches) => batches.iter().map(|batch| batch.num_rows()).sum(),
+        }
+    }
+
+    /// Reads the frames, pinning stored batches in one step ([`run_step`]).
+    pub(in crate::exec::bounded) fn read(
+        &self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+    ) -> Result<GroupKeyFrames<'a>> {
+        match self {
+            Self::Frames(frames) => Ok(GroupKeyFrames::Held(frames.clone())),
+            Self::Stored(batches) => run_step(execution, "query_engine.exec.bounded.group_key_state_pin", |_| {
+                batches.iter().map(|batch| batch.pin()).collect::<Result<Vec<_>>>()
+            })
+            .map(GroupKeyFrames::Pinned),
+        }
+    }
+}
+
+impl GroupKeyFrames<'_> {
+    pub(in crate::exec::bounded) fn frames(&self) -> Vec<&DataFrame> {
+        match self {
+            Self::Held(frames) => frames.iter().map(|frame| frame.frame()).collect(),
+            Self::Pinned(pins) => pins.iter().map(|pin| pin.frame().frame()).collect(),
+        }
     }
 }
 
@@ -163,10 +214,10 @@ impl ResidentFrameStreamPayload {
     /// pulled. Eager payloads answer with their already finalized frames; lazy
     /// payloads answer from producer-retained state, so a slow consumer never
     /// forces the whole output resident just to publish a key snapshot.
-    pub(in crate::exec::bounded) fn complete_group_key_state(&self) -> Option<Vec<GpuDataFrame>> {
+    pub(in crate::exec::bounded) fn complete_group_key_state(&self) -> Option<GroupKeyState<'_>> {
         match &self.producer {
             Some(producer) => producer.inner.as_ref()?.complete_group_key_state(),
-            None => Some(self.frames.iter().map(|frame| frame.frame.clone()).collect()),
+            None => Some(GroupKeyState::Frames(self.frames.iter().map(|frame| &frame.frame).collect())),
         }
     }
 

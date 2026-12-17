@@ -49,6 +49,13 @@ struct JobCounts {
     ended: u64,
 }
 
+/// A point in an attempt's record of ended jobs, from
+/// [`AttemptJobActivity::jobs_ended`]. A wait given this point returns at once
+/// when a job ended after it, so a job that returned memory while the caller
+/// ran a step is not missed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptJobsEnded(u64);
+
 /// Counts one lane or source-read job of an attempt as running until it drops.
 ///
 /// Dropping it ends the job, so a job that returns an error, panics or is
@@ -68,22 +75,33 @@ impl AttemptJobActivity {
         AttemptJob { activity: Arc::clone(self) }
     }
 
-    /// Blocks until a job other than `waiter` ends, or returns at once when no
-    /// other job is running. `waiter` is the caller's own job, if it runs as
-    /// one. Cancellation or the deadline ends the wait with the error
+    pub(crate) fn jobs_ended(&self) -> AttemptJobsEnded {
+        AttemptJobsEnded(self.counts().ended)
+    }
+
+    /// Returns whether a job other than `waiter` ended after `since`, or after
+    /// the call began without `since`. Returns `true` at once when one already
+    /// ended after `since` and `false` at once when none did and no other job
+    /// is running; otherwise blocks until a running job ends. `waiter` is the
+    /// caller's own job, if it runs as one, which cannot end while it waits.
+    /// Cancellation or the deadline ends the wait with the error
     /// [`ExecutionCancellation::check`] reports.
     pub(crate) fn wait_for_job_end(
         &self,
         waiter: Option<&AttemptJob>,
+        since: Option<AttemptJobsEnded>,
         cancellation: &ExecutionCancellation,
         operation: &'static str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         debug_assert!(waiter.is_none_or(|job| std::ptr::eq(Arc::as_ptr(&job.activity), self)));
         let own = usize::from(waiter.is_some());
         let seen = {
             let mut counts = self.counts();
+            if since.is_some_and(|AttemptJobsEnded(since)| counts.ended != since) {
+                return Ok(true);
+            }
             if counts.running <= own {
-                return Ok(());
+                return Ok(false);
             }
             counts.running -= own;
             counts.ended
@@ -92,7 +110,7 @@ impl AttemptJobActivity {
         loop {
             let ended = pin!(self.job_ended.notified());
             if self.counts().ended != seen {
-                return Ok(());
+                return Ok(true);
             }
             block_until(
                 async {
@@ -179,11 +197,32 @@ mod tests {
         // A wait would end with the cancellation error, so `Ok` shows that none started.
         let cancelled = ExecutionCancellation::new();
         cancelled.cancel();
-        activity.wait_for_job_end(None, &cancelled, OPERATION).expect("no job runs in this attempt");
+        let ended = activity.wait_for_job_end(None, None, &cancelled, OPERATION).expect("no job runs in this attempt");
+        assert!(!ended);
 
         let job = activity.begin();
-        activity.wait_for_job_end(Some(&job), &cancelled, OPERATION).expect("the last running job retries at once");
+        let ended = activity
+            .wait_for_job_end(Some(&job), None, &cancelled, OPERATION)
+            .expect("the last running job retries at once");
+        assert!(!ended);
         assert_eq!(running(&activity), 1);
+    }
+
+    #[test]
+    fn a_job_that_ended_after_the_given_point_answers_at_once() {
+        let activity = AttemptJobActivity::new();
+        let cancelled = ExecutionCancellation::new();
+        cancelled.cancel();
+        let peer = activity.begin();
+        let since = activity.jobs_ended();
+        drop(peer);
+        // No job runs any more, and a wait would end with the cancellation error.
+        let ended = activity.wait_for_job_end(None, Some(since), &cancelled, OPERATION).expect("a job already ended");
+        assert!(ended, "the peer ended after `since`");
+        let ended = activity
+            .wait_for_job_end(None, Some(activity.jobs_ended()), &cancelled, OPERATION)
+            .expect("no job runs in this attempt");
+        assert!(!ended, "no job ended after the later point");
     }
 
     #[test]
@@ -195,14 +234,14 @@ mod tests {
             let activity = Arc::clone(&activity);
             thread::spawn(move || {
                 let cancellation = guarded();
-                let result = activity.wait_for_job_end(Some(&waiter), &cancellation, OPERATION);
+                let result = activity.wait_for_job_end(Some(&waiter), None, &cancellation, OPERATION);
                 (result, waiter)
             })
         };
         wait_until_running(&activity, 1);
         drop(peer);
         let (result, waiter) = waiting.join().unwrap();
-        result.expect("the peer's end wakes the waiter before the deadline");
+        assert!(result.expect("the peer's end wakes the waiter before the deadline"));
         assert_eq!(running(&activity), 1, "the waiter counts as running again");
         drop(waiter);
         assert_eq!(running(&activity), 0);
@@ -218,7 +257,7 @@ mod tests {
             let activity = Arc::clone(&activity);
             thread::spawn(move || {
                 let cancellation = guarded();
-                let result = activity.wait_for_job_end(Some(&first), &cancellation, OPERATION);
+                let result = activity.wait_for_job_end(Some(&first), None, &cancellation, OPERATION);
                 resumed.send(()).unwrap();
                 result
             })
@@ -226,10 +265,13 @@ mod tests {
         wait_until_running(&activity, 1);
         // The first job waits on the second, so the second sees no running
         // peer and must not wait for the first.
-        activity.wait_for_job_end(Some(&second), &guarded(), OPERATION).expect("the second job retries at once");
+        let ended = activity
+            .wait_for_job_end(Some(&second), None, &guarded(), OPERATION)
+            .expect("the second job retries at once");
+        assert!(!ended);
         assert!(first_resumed.try_recv().is_err(), "the first job still waits for the second to end");
         drop(second);
-        waiting.join().unwrap().expect("the second job's end wakes the first");
+        assert!(waiting.join().unwrap().expect("the second job's end wakes the first"));
     }
 
     #[test]
@@ -241,7 +283,9 @@ mod tests {
         let waiting = {
             let activity = Arc::clone(&activity);
             let cancellation = cancellation.clone();
-            thread::spawn(move || activity.wait_for_job_end(Some(&waiter), &cancellation, OPERATION).map(|()| waiter))
+            thread::spawn(move || {
+                activity.wait_for_job_end(Some(&waiter), None, &cancellation, OPERATION).map(|_| waiter)
+            })
         };
         wait_until_running(&activity, 1);
         cancellation.cancel();
@@ -253,7 +297,8 @@ mod tests {
 
         let job = activity.begin();
         let expired = ExecutionCancellation::with_deadline(Some(Instant::now()));
-        let error = activity.wait_for_job_end(Some(&job), &expired, OPERATION).expect_err("the deadline has passed");
+        let error =
+            activity.wait_for_job_end(Some(&job), None, &expired, OPERATION).expect_err("the deadline has passed");
         assert_eq!(error.code(), QueryErrorCode::Cancelled);
         assert_eq!(error.fact_value("reason"), Some("deadline_expired"));
         assert_eq!(running(&activity), 2, "a job whose wait failed counts as running again");
@@ -281,7 +326,7 @@ mod tests {
             let activity = Arc::clone(&activity);
             thread::spawn(move || {
                 let cancellation = guarded();
-                let result = activity.wait_for_job_end(Some(&waiter), &cancellation, OPERATION);
+                let result = activity.wait_for_job_end(Some(&waiter), None, &cancellation, OPERATION);
                 (result, waiter)
             })
         };
@@ -289,7 +334,7 @@ mod tests {
         panic_now.send(()).unwrap();
         assert!(peer.join().unwrap().is_err());
         let (result, waiter) = waiting.join().unwrap();
-        result.expect("the panicking job's end wakes the waiter");
+        assert!(result.expect("the panicking job's end wakes the waiter"));
         drop(waiter);
         assert_eq!(running(&activity), 0);
     }

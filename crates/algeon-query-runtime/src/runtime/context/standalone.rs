@@ -20,8 +20,8 @@ use query_planning::{
 
 use super::{
     super::{
-        CacheFillByteBudget, GpuExecutionPool, LakehouseCacheFillConfig, MemoryResourcePolicy, QueryExecutionConfig,
-        ServiceStreamPool, SourceSchedulerPolicy, SourceStorageProfile,
+        AttemptBatchStore, CacheFillByteBudget, GpuExecutionPool, LakehouseCacheFillConfig, MemoryResourcePolicy,
+        QueryExecutionConfig, ServiceStreamPool, SourceSchedulerPolicy, SourceStorageProfile,
         cache_fill::{CacheFillConcurrencyGate, default_lakehouse_cache_fill_budget_bytes},
         gpu_execution_pool::RESERVED_LIFECYCLE_WORKERS,
         object_store::{SourceObjectStoreRegistry, default_object_store_control_runtime},
@@ -350,6 +350,7 @@ impl StandaloneScopes {
             })
             .map_err(|error| cudf_query_error(operation, "failed to create standalone query domain", error))?;
         let query = StandaloneQuery {
+            batches: AttemptBatchStore::for_device_budget(memory_control_policy.device_budget_bytes),
             allocation_domain: domain,
             next_member_id: AtomicU64::new(1),
             memory_control_policy,

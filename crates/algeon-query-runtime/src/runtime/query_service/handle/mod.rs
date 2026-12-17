@@ -26,7 +26,7 @@ use crate::attempt::AttemptOwner;
 use crate::{
     observability::{AttemptAdmissionWaitFact, RuntimeStreamLeaseScope},
     runtime::{
-        GpuExecutorLease, StreamPermitClass,
+        AttemptBatchStore, GpuExecutorLease, StreamPermitClass,
         context::{AttemptAuxiliaryPermit, AttemptJobActivity, QueryServiceResourceEpoch},
         gpu::{DeviceContext, GrantIdentity},
         gpu_execution_pool::GpuExecutionJobClass,
@@ -458,6 +458,7 @@ impl QueryHandle {
         );
         let query_id = self.lifetime.observation.query_id().map(|query_id| QueryId::new(query_id.as_str()));
         let trace_id = self.lifetime.observation.trace_id().map(|trace_id| TraceId::new(trace_id.as_str()));
+        let memory_control_policy = memory_control_policy_for_grant(self.memory_control_policy(), &memory_grant);
         let attempt = AdmittedAttempt {
             attempt_id: self.lifetime.attempt_id,
             service_epoch: service.service_epoch.clone(),
@@ -467,10 +468,11 @@ impl QueryHandle {
             #[cfg(feature = "cugraph")]
             cache_scope_allocator_correlation: self.lifetime.cache_scope_allocator_correlation(),
             plan_identities: Arc::clone(&self.lifetime.admitted_plan_identities),
-            memory_control_policy: memory_control_policy_for_grant(self.memory_control_policy(), &memory_grant),
+            memory_control_policy,
             auxiliary_slots: Arc::clone(&self.lifetime.attempt_auxiliary_slots),
             job_activity: AttemptJobActivity::new(),
             parquet_footers: ParquetFooterCache::new(),
+            batches: AttemptBatchStore::for_device_budget(memory_control_policy.device_budget_bytes),
             allocation_domain,
             memory_grant,
         };

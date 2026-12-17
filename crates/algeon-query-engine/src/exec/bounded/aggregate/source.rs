@@ -259,7 +259,8 @@ struct SourceQueue {
     largest_chunk_bytes: u64,
     decoded_bytes_per_row: u64,
     staged_bytes_per_row: u64,
-    /// Device bytes the attempt held when the accumulation started.
+    /// Device bytes the attempt held when the accumulation started, apart from its stored
+    /// batches. `next_batch` adds every stored batch of the attempt.
     held_bytes_at_start: u64,
     batches: usize,
 }
@@ -272,6 +273,7 @@ impl SourceQueue {
     ) -> Result<Self> {
         let chunks = stream.chunks();
         let held = execution.context().attempt_allocation_domain_usage()?;
+        let stored_bytes = execution.context().attempt_batches().usage().stored_bytes;
         Ok(Self {
             chunks: chunks.iter().cloned().collect(),
             singleton_reason: stream.batching_disabled_reason(),
@@ -282,7 +284,7 @@ impl SourceQueue {
             largest_chunk_bytes: chunks.iter().filter_map(SourceChunk::planning_bytes).max().unwrap_or(0),
             decoded_bytes_per_row: 0,
             staged_bytes_per_row: 0,
-            held_bytes_at_start: held.map_or(0, |usage| usage.current_bytes),
+            held_bytes_at_start: held.map_or(0, |usage| usage.current_bytes.saturating_sub(stored_bytes)),
             batches: 0,
         })
     }
@@ -291,7 +293,7 @@ impl SourceQueue {
         self.chunks.is_empty()
     }
 
-    /// The next batch while the accumulation holds `stored_bytes`.
+    /// The next batch while the attempt stores `stored_bytes`.
     fn next_batch(&mut self, stored_bytes: u64, treatment: InputTreatment) -> Option<SourceChunkBatch> {
         let hash_partitioned = treatment != InputTreatment::Reduce;
         let max_bytes = self

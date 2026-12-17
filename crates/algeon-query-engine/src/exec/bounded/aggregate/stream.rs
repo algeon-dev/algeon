@@ -123,9 +123,10 @@ impl<'a> InputFrames<'a> {
     }
 
     fn next(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Result<Option<ResidentGpuFrame>> {
-        let Some(frame) = self.first.pop_front() else { return self.pull(execution) };
-        let bytes = frame.device_bytes();
-        Ok(Some(ResidentGpuFrame::with_device_bytes(frame.take(), bytes)))
+        let Some(first) = self.first.front() else { return self.pull(execution) };
+        let frame = execution.stored_frame(first, "query_engine.exec.bounded.aggregate_frame_stream")?;
+        self.first.pop_front();
+        Ok(Some(frame))
     }
 
     fn pull(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Result<Option<ResidentGpuFrame>> {

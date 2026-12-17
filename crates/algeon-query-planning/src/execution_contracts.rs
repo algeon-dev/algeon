@@ -40,11 +40,36 @@ impl MemoryControlPolicy {
     /// resident while it streams other inputs past it. The other three
     /// quarters stay for the chunks, intermediates and outputs that stream.
     pub const RETAINED_STATE_BUDGET_DIVISOR: u64 = 4;
+    /// Divisor of the device budget that sizes one partitioned-join partition
+    /// and the probe rows an attempt's partitioned joins defer in total.
+    pub const PARTITIONED_JOIN_BUDGET_DIVISOR: u64 = 16;
+    /// Floor of [`Self::partitioned_join_target_bytes`].
+    pub const PARTITIONED_JOIN_MIN_TARGET_BYTES: u64 = 128 * 1024 * 1024;
+    /// Ceiling of [`Self::partitioned_join_target_bytes`].
+    pub const PARTITIONED_JOIN_MAX_TARGET_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
     /// Bytes of a `device_budget_bytes` budget that retained device state may
     /// occupy: one [`Self::RETAINED_STATE_BUDGET_DIVISOR`]th of it.
     pub const fn retained_state_share_bytes(device_budget_bytes: u64) -> u64 {
         device_budget_bytes / Self::RETAINED_STATE_BUDGET_DIVISOR
+    }
+
+    /// Bytes of the larger join input per partition of a partitioned hash
+    /// join, and the share of a `device_budget_bytes` budget that the probe
+    /// rows deferred by the attempt's partitioned joins may occupy in total,
+    /// so one batch of deferred probe rows is no larger than one partition:
+    /// one [`Self::PARTITIONED_JOIN_BUDGET_DIVISOR`]th of the budget, clamped
+    /// to [`Self::PARTITIONED_JOIN_MIN_TARGET_BYTES`] and
+    /// [`Self::PARTITIONED_JOIN_MAX_TARGET_BYTES`].
+    pub const fn partitioned_join_target_bytes(device_budget_bytes: u64) -> u64 {
+        let target = device_budget_bytes / Self::PARTITIONED_JOIN_BUDGET_DIVISOR;
+        if target < Self::PARTITIONED_JOIN_MIN_TARGET_BYTES {
+            Self::PARTITIONED_JOIN_MIN_TARGET_BYTES
+        } else if target > Self::PARTITIONED_JOIN_MAX_TARGET_BYTES {
+            Self::PARTITIONED_JOIN_MAX_TARGET_BYTES
+        } else {
+            target
+        }
     }
 
     /// Rejects a zero in any field; the error names the field in its `field`

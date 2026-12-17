@@ -16,8 +16,14 @@
 //!
 //! Partial and merged states differ in column shape for COUNT and AVG, so one merge never reads
 //! both. The inputs of a merge leave the store only after its output exists.
+//!
+//! A higher count cuts the stored states one at a time (`RecutBatch`). Each one is replaced in the
+//! store by its hash partition, whose partitions are then copied out one by one, and the partition
+//! leaves the store after its last copy is stored. A cut that fails therefore leaves every state
+//! stored, cut or not.
 
 use std::{
+    collections::VecDeque,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -34,11 +40,13 @@ use crate::exec::{
         aggregate::{
             final_merge::{merge_partial_states, merged_state_of_key_distinct_partial, reduce_merge_fan_in},
             final_merge_policy::{BoundedFinalMergePolicy, PartitionFold},
-            hash_partition::{MAX_AGGREGATE_PARTITIONS, PartitionRows},
+            hash_partition::{
+                HASH_PARTITION_STAGE, MAX_AGGREGATE_PARTITIONS, PartitionOffsets, PartitionRows, hash_partition,
+            },
         },
         observe_device_memory_bytes,
     },
-    retry::{RetryLimits, RetryWork},
+    retry::{RetryLimits, RetryWork, run_step},
 };
 
 /// A merged state this many times its partition target raises the partition count.
@@ -51,10 +59,28 @@ pub(super) struct PartitionStates {
     partition_target_bytes: u64,
     limits: RetryLimits,
     partitions: Vec<PartitionState>,
+    /// States cut for an earlier partition count, in their order, waiting to be cut for this one.
+    recut: VecDeque<RecutBatch>,
     /// How often a merge that did not fit has doubled the partition count.
     rejected_merge_splits: usize,
     hold: HoldCharge,
     facts: MergeFacts,
+}
+
+/// One stored state on its way to the current partition count.
+enum RecutBatch {
+    State {
+        inputs: MergeInputs,
+        state: StoredBatch,
+    },
+    /// The hash partition of a state, which replaced it in the store, and the next partition to
+    /// copy out of it.
+    Partitioned {
+        inputs: MergeInputs,
+        rows: StoredBatch,
+        offsets: PartitionOffsets,
+        next: usize,
+    },
 }
 
 #[derive(Default)]
@@ -97,7 +123,8 @@ enum MergeWork {
         fan_in: usize,
         attempt: usize,
     },
-    /// Split every partition into two.
+    /// Report that every partition must split into two. The split cuts stored states one at a
+    /// time and cannot run again as a whole, so it runs after the merge's retry boundary.
     SplitPartitions,
 }
 
@@ -143,6 +170,7 @@ impl PartitionStates {
                 .aggregate_partition_target_bytes(execution.device_budget_bytes()),
             limits: RetryLimits::of(execution.context()),
             partitions: empty_partitions(partition_count),
+            recut: VecDeque::new(),
             rejected_merge_splits: 0,
             hold: store.charge(HoldShare::RetainedState),
             store,
@@ -279,28 +307,25 @@ impl PartitionStates {
             && self.rejected_merge_splits + 1 < max_attempts;
         let timer = Instant::now();
         let work = [MergeWork::Merge { fan_in: available, attempt: 1 }];
+        let (target, batches) = (&self.target, self.partitions[partition].inputs(inputs));
         let merged = RetryWork::new("query_engine.exec.bounded.aggregate_merge_retry", work).next(
             execution,
             |execution, work| {
-                let &MergeWork::Merge { fan_in, .. } = work else {
-                    self.rejected_merge_splits += 1;
-                    return self.partition_again(execution, 2 * self.partition_count()).map(|()| None);
-                };
-                let frames = self.partitions[partition].inputs(inputs)[..fan_in]
-                    .iter()
-                    .map(StoredBatch::frame)
-                    .collect::<Vec<_>>();
+                let &MergeWork::Merge { fan_in, .. } = work else { return Ok(None) };
+                let pins = run_step(execution, MERGE_PIN_STAGE, |_| {
+                    batches[..fan_in].iter().map(StoredBatch::pin).collect::<Result<Vec<_>>>()
+                })?;
+                let frames = pins.iter().map(|pin| pin.frame().clone()).collect::<Vec<_>>();
                 let state = match (inputs, frames.as_slice()) {
                     (MergeInputs::Partials, [partial]) => {
-                        merged_state_of_key_distinct_partial(execution, &self.target, partition, partial)
+                        merged_state_of_key_distinct_partial(execution, target, partition, partial)
                     },
-                    _ => merge_partial_states(execution, &self.target, partition, &frames),
+                    _ => merge_partial_states(execution, target, partition, &frames),
                 }?;
                 let bytes = observe_device_memory_bytes(&state, execution.metrics())?;
                 Ok(Some((fan_in, ResidentGpuFrame::with_device_bytes(state, bytes))))
             },
             |_, work, error| {
-                // A split that the cap rejects has consumed part of the states.
                 let MergeWork::Merge { fan_in, attempt } = work else { return Err(error) };
                 match reduce_merge_fan_in(fan_in) {
                     Some(fan_in) if attempt < max_attempts => {
@@ -312,7 +337,11 @@ impl PartitionStates {
             },
         );
         self.facts.merge_time += timer.elapsed();
-        let Some((fan_in, merged)) = merged.expect("one merge is pending")? else { return Ok(true) };
+        let Some((fan_in, merged)) = merged.expect("one merge is pending")? else {
+            self.rejected_merge_splits += 1;
+            self.partition_again(execution, 2 * self.partition_count())?;
+            return Ok(true);
+        };
 
         let state = &mut self.partitions[partition];
         state.inputs_mut(inputs).drain(..fan_in).for_each(drop);
@@ -343,23 +372,58 @@ impl PartitionStates {
     }
 
     /// Cuts every stored state for `partition_count` partitions, within the limit on their number.
-    fn partition_again(&mut self, execution: &mut BoundedExecutionAttempt<'_>, partition_count: usize) -> Result<()> {
+    /// The states are cut one at a time, and a state leaves the store only after its slices are
+    /// stored, so an error leaves every state stored.
+    pub(super) fn partition_again(
+        &mut self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+        partition_count: usize,
+    ) -> Result<()> {
         let grown_count = partition_count.min(MAX_AGGREGATE_PARTITIONS);
         let grown = std::mem::replace(&mut self.partitions, empty_partitions(grown_count));
         // Each new partition decides again whether its partials need a charge.
         self.hold.try_resize(0);
         for PartitionState { partials, merged, .. } in grown {
             for (inputs, batches) in [(MergeInputs::Partials, partials), (MergeInputs::MergedStates, merged)] {
-                for batch in batches {
-                    let bytes = batch.device_bytes();
-                    let state = ResidentGpuFrame::with_device_bytes(batch.take(), bytes);
-                    let PartitionSlices { slices, .. } = cut_states(execution, &self.target, vec![state], grown_count)?;
-                    for PartitionRows { partition, frame } in slices {
-                        let bytes = frame.device_bytes();
-                        let batch = self.store.insert(frame.frame, bytes);
-                        self.partitions[partition].inputs_mut(inputs).push(batch);
-                    }
-                }
+                self.recut.extend(batches.into_iter().map(|state| RecutBatch::State { inputs, state }));
+            }
+        }
+        self.cut_again(execution)
+    }
+
+    /// Cuts the states that wait in `recut` for the current partition count, in order. Each step
+    /// keeps its input stored until its output is: the hash partition of a state replaces the
+    /// state, and each copy out of it is stored before the next one starts.
+    fn cut_again(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Result<()> {
+        let Self { target, store, partitions, recut, .. } = self;
+        let partition_count = partitions.len();
+        while let Some(batch) = recut.front_mut() {
+            match batch {
+                RecutBatch::State { state, .. } if state.num_rows() == 0 => {
+                    recut.pop_front();
+                },
+                RecutBatch::State { inputs, state } => {
+                    let (rows, offsets) = run_step(execution, HASH_PARTITION_STAGE, |execution| {
+                        let pin = state.pin()?;
+                        let keys = &target.state_key_columns;
+                        hash_partition(execution, target.node_id, RECUT_BOUNDARY, pin.frame(), keys, partition_count)
+                    })?;
+                    let rows = store.insert(rows.frame, rows.device_bytes);
+                    *batch = RecutBatch::Partitioned { inputs: *inputs, rows, offsets, next: 0 };
+                },
+                RecutBatch::Partitioned { inputs, rows, offsets, next } => {
+                    let Some(partition) = offsets.non_empty_partitions().find(|&partition| partition >= *next) else {
+                        recut.pop_front();
+                        continue;
+                    };
+                    let PartitionRows { frame, .. } = run_step(execution, HASH_PARTITION_STAGE, |execution| {
+                        let pin = rows.pin()?;
+                        offsets.copy(execution, target.node_id, RECUT_BOUNDARY, pin.frame(), partition)
+                    })?;
+                    let bytes = frame.device_bytes();
+                    partitions[partition].inputs_mut(*inputs).push(store.insert(frame.frame, bytes));
+                    *next = partition + 1;
+                },
             }
         }
         Ok(())
@@ -380,6 +444,11 @@ impl PartitionStates {
         Ok(MergedStates { partition_count, partitions, facts: self.facts })
     }
 }
+
+/// Budget label of the cuts of stored states for a higher partition count.
+const RECUT_BOUNDARY: &str = "final_aggregate_hash_partition";
+/// Operation of a wait between runs of the pins of a merge's inputs.
+const MERGE_PIN_STAGE: &str = "query_engine.exec.bounded.aggregate_merge_pin_step";
 
 fn empty_partitions(count: usize) -> Vec<PartitionState> {
     (0..count).map(|_| PartitionState::default()).collect()

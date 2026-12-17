@@ -4,13 +4,18 @@
 //! merges are exact here. The source driver has the same accumulation behind execution lanes and
 //! is covered by the native execution tests.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use arrow::{
     array::{ArrayRef, Float64Array, Int32Array, Int64Array, UInt8Array},
     datatypes::{DataType as ArrowDataType, Field, Schema},
     record_batch::RecordBatch,
 };
 use cudf::testing::run_named_cases;
-use query_planning::expr::{AggregateExpr, AggregateFunction, AggregateSpec, Expr, GroupingSetsSpec};
+use query_planning::{
+    error::{QueryError, QueryErrorCode},
+    expr::{AggregateExpr, AggregateFunction, AggregateSpec, Expr, GroupingSetsSpec},
+};
 use query_runtime::runtime::StandaloneConfig;
 
 use super::*;
@@ -262,21 +267,31 @@ fn distinct_keys_are_cut_for_the_whole_input_and_aggregated_once_per_partition()
 /// Waiting slices may hold 128 MiB of a 1 GiB grant uncharged. With the retained-state share taken
 /// by another holder, the ninth 16 MB frame therefore aggregates a partition early. The result
 /// does not change, and the copies that two partial aggregates of one partition keep are merged.
+/// The share belongs to the attempt, so a holder in another fragment of it takes the same share.
 fn waiting_slices_are_aggregated_early_when_the_share_refuses_them() {
     let case = Case::distinct_pairs();
     let budget = 1024 * MIB;
-    for (share_taken, partials) in [(false, 2), (true, 3)] {
+    for (holder, partials) in [(None, 2), (Some(ShareHolder::SameFragment), 3), (Some(ShareHolder::OtherFragment), 3)] {
         let fixture = Fixture::new(budget);
         let mut execution = fixture.attempt();
-        let mut other_holder = execution.batches().expect("coordinator attempt").charge(HoldShare::RetainedState);
-        if share_taken {
+        let lease = fixture.context.try_acquire_attempt_work_lease(|| None).expect("work lease").expect("lease");
+        let other_fragment = BoundedExecutionAttempt::new(lease.context(), budget, &fixture.metrics);
+        let holder_fragment = if holder == Some(ShareHolder::OtherFragment) { &other_fragment } else { &execution };
+        let mut other_holder = holder_fragment.batches().expect("coordinator attempt").charge(HoldShare::RetainedState);
+        if holder.is_some() {
             assert!(other_holder.try_resize(other_holder.limit_bytes()));
         }
         let frames = 12;
         let output = case.aggregate_stream(&mut execution, vec![pair_frame(&case); frames], frames as i64 * FRAME_ROWS);
         assert_each_pair_once(&output);
-        assert_eq!(fixture.metrics.snapshot().partial_aggregate_count, partials, "share taken: {share_taken}");
+        assert_eq!(fixture.metrics.snapshot().partial_aggregate_count, partials, "holder: {holder:?}");
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShareHolder {
+    SameFragment,
+    OtherFragment,
 }
 
 /// Six 16 MB frames of unique keys fit one 128 MiB partition, but four SUMs beside each key make
@@ -483,7 +498,8 @@ impl<'a> StateMerge<'a> {
             .partitions
             .into_iter()
             .map(|(partition, state)| {
-                let output = finalize_merged_state(&mut self.execution, &target, state.take()).expect("output rows");
+                let state = state.pin().expect("pinned state").frame().clone();
+                let output = finalize_merged_state(&mut self.execution, &target, state).expect("output rows");
                 let batch = output.frame.frame().to_record_batch().expect("output download");
                 (partition, sorted_rows(&[batch], &["k", "total", "low", "high", "n"]))
             })
@@ -562,6 +578,23 @@ fn a_partition_that_outgrows_its_target_is_cut_again() {
     assert!(merged == expected, "{} merged groups of {}", merged.len(), expected.len());
 }
 
+/// A cut for a higher partition count that fails leaves every state stored: here the first state
+/// lacks the key column, so its hash partition fails before any state was cut.
+fn a_failed_cut_leaves_every_state_stored() {
+    let fixture = Fixture::new(DEVICE_BUDGET_BYTES);
+    let mut merge = StateMerge::new(&fixture, 1);
+    let keyless = RecordBatch::try_from_iter([("other", int64(0..4))]).expect("keyless state");
+    merge.push(0, &keyless);
+    merge.push(0, &partial_state(0..4));
+    let store = merge.execution.batches().expect("coordinator attempt").clone();
+    let before = store.usage();
+    assert_eq!(before.batches, 2);
+
+    merge.states.partition_again(&mut merge.execution, 2).expect_err("the keyless state cannot be cut");
+    let after = store.usage();
+    assert_eq!((after.batches, after.stored_bytes), (before.batches, before.stored_bytes));
+}
+
 /// Lanes stage several pieces before the first one is committed. The first commit fixes three
 /// partitions, and the pieces that proposed a single one are cut for them, whether they were
 /// reduced or not.
@@ -606,6 +639,71 @@ fn an_abandoned_accumulation_leaves_the_store_empty() {
     assert_eq!((usage.batches, usage.stored_bytes, usage.retained_state_bytes), (0, 0, 0));
 }
 
+/// How an input stream ends after its frames.
+#[derive(Debug, Clone, Copy)]
+enum InputEnd {
+    Error,
+    Cancellation,
+    Panic,
+}
+
+/// Uploads its frames, then ends as `end` says.
+struct FailingFrames {
+    frames: std::vec::IntoIter<RecordBatch>,
+    end: InputEnd,
+}
+
+impl ResidentFrameStreamSource for FailingFrames {
+    fn next_frame(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Option<Result<ResidentGpuFrame>> {
+        if let Some(batch) = self.frames.next() {
+            return Some(upload(execution.context(), execution.metrics(), &batch));
+        }
+        let operation = "query_engine.aggregate.accumulation_test_input";
+        Some(match self.end {
+            InputEnd::Error => Err(QueryError::new(QueryErrorCode::InvalidPlan, operation, "the input failed")),
+            InputEnd::Cancellation => {
+                execution.context().cancellation().cancel();
+                Err(execution.context().check_cancellation(operation).expect_err("the query is cancelled"))
+            },
+            InputEnd::Panic => panic!("the input panicked"),
+        })
+    }
+}
+
+/// An aggregate whose input fails, is cancelled or panics after ten 16 MB frames, more than wait
+/// uncharged, leaves no batch and no charge in the attempt's store.
+fn a_failed_aggregate_leaves_the_store_empty() {
+    let case = Case::distinct_pairs();
+    for end in [InputEnd::Error, InputEnd::Cancellation, InputEnd::Panic] {
+        let fixture = Fixture::new(1024 * MIB);
+        let frames = 10;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut execution = fixture.attempt();
+            let inputs = ResidentFrameStreamPayload::from_producer(
+                None,
+                None,
+                (frames * FRAME_ROWS) as u64,
+                case.input_schema.fields().len(),
+                Box::new(FailingFrames { frames: vec![pair_frame(&case); frames as usize].into_iter(), end }),
+            );
+            execute_compiled_bounded_aggregate_from_stream(
+                &mut execution,
+                NodeId::from_index_for_test(1),
+                &case.aggregate,
+                &case.input_schema,
+                &case.output_schema,
+                inputs,
+                false,
+            )
+            .map(|_| ())
+        }));
+        assert!(!matches!(result, Ok(Ok(()))), "{end:?} ends the aggregate");
+        let usage = fixture.context.attempt_batches().usage();
+        assert!(usage.pins > 0, "{end:?}: the frames were stored and read");
+        assert_eq!((usage.batches, usage.stored_bytes, usage.retained_state_bytes), (0, 0, 0), "{end:?}");
+    }
+}
+
 #[test]
 fn accumulation_cases() {
     run_named_cases(&[
@@ -648,6 +746,14 @@ fn accumulation_cases() {
         (
             "exec::bounded::aggregate::accumulation::tests::a_partition_that_outgrows_its_target_is_cut_again",
             a_partition_that_outgrows_its_target_is_cut_again,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::a_failed_cut_leaves_every_state_stored",
+            a_failed_cut_leaves_every_state_stored,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::a_failed_aggregate_leaves_the_store_empty",
+            a_failed_aggregate_leaves_the_store_empty,
         ),
         (
             "exec::bounded::aggregate::accumulation::tests::pieces_staged_before_the_first_commit_are_cut_for_its_counts",

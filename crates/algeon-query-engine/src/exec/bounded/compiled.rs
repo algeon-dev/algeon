@@ -21,7 +21,7 @@ mod state;
 mod execution_tests;
 
 use executor::CompiledGpuTaskExecutor;
-pub(in crate::exec::bounded) use frame_stream::{ResidentFrameStreamPayload, ResidentFrameStreamSource};
+pub(in crate::exec::bounded) use frame_stream::{GroupKeyState, ResidentFrameStreamPayload, ResidentFrameStreamSource};
 use lanes::{
     LaneDispatchSupport, is_resident_aggregate_lane_pipeline, is_resident_sort_lane_pipeline, run_resident_lane_borrow,
 };

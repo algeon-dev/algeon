@@ -13,7 +13,8 @@
 //! lives in one partition.
 //!
 //! Waiting slices, partial states and merged states are batches of the attempt's
-//! `AttemptBatchStore`. Input slices up to the partition batch limit are uncharged. Past it they
+//! `AttemptBatchStore`, and an input partition goes to its partial aggregate as the handles of its
+//! slices. Input slices up to the partition batch limit are uncharged. Past it they
 //! are charged to the attempt's retained-state share, which kept join tables and waiting partial
 //! states also draw on. When the share refuses them, the partition that holds the most bytes is
 //! aggregated first, until the rest fits.
@@ -237,7 +238,7 @@ impl AggregateAccumulation {
         Some(PartitionCounts { inputs: self.inputs.len(), states })
     }
 
-    /// Device bytes of the batches that wait in the attempt.
+    /// Device bytes of the batches that wait in the attempt, in every fragment and on every lane.
     pub(super) fn stored_bytes(&self) -> u64 {
         self.store.usage().stored_bytes
     }
@@ -340,13 +341,6 @@ impl AggregateAccumulation {
         let counts = self.counts().expect("a waiting slice follows the piece that fixed the partition counts");
         let non_empty_partitions = self.inputs.iter().filter(|waiting| !waiting.slices.is_empty()).count();
         let WaitingPartition { slices, source, .. } = std::mem::take(&mut self.inputs[partition]);
-        let slices = slices
-            .into_iter()
-            .map(|slice| {
-                let bytes = slice.device_bytes();
-                ResidentGpuFrame::with_device_bytes(slice.take(), bytes)
-            })
-            .collect();
         InputPartition { partition, slices, source, counts, non_empty_partitions }
     }
 

@@ -3,7 +3,9 @@
 //! Chunk reads, join output slices, top-k merges and final merges each shrink their own
 //! working set when they see a retryable failure. This module owns what counts as retryable
 //! and runs every boundary's units through [`RetryWork`]; a boundary supplies only how a unit
-//! runs and how a failed unit shrinks. The class comes from the error code alone: only
+//! runs and how a failed unit shrinks. A step that cannot shrink but whose inputs outlive it, such
+//! as a concatenation or one hash partition, runs through [`run_step`] instead, which runs it
+//! again once memory may have returned to the cap. The class comes from the error code alone: only
 //! `QueryMemoryLimitExceeded`, raised when the query-domain allocator rejects an allocation
 //! against the attempt's cap, permits a smaller retry under the same grant. Physical device
 //! exhaustion is terminal for the working set and is left to the caller's whole-attempt retry.
@@ -128,7 +130,7 @@ impl<U> RetryWork<U> {
             debug_assert!(!replacements.is_empty(), "a shrunk unit is replaced by at least one unit");
             execution.metrics().record_unit_shrink();
             self.push_front(replacements);
-            if let Err(error) = execution.wait_for_attempt_job_end(self.stage) {
+            if let Err(error) = execution.wait_for_attempt_job_end(None, self.stage) {
                 break Err(error);
             }
         };
@@ -149,6 +151,37 @@ impl<U> RetryWork<U> {
             outputs.push(output?);
         }
         Ok(outputs)
+    }
+}
+
+/// Runs one step of a bounded operator, and runs it again after a query-cap rejection when memory
+/// may have returned to the cap: when another lane or source-read job of the attempt ended since
+/// the run began, at once, or else when a running one ends. With no other job running and none
+/// ended, the rejection is returned. Any other error is returned at once.
+///
+/// A step reads its inputs and owns only what it produces, so a rejected run leaves its inputs as
+/// they were. The caller releases the inputs after the step succeeds, before it starts the next
+/// one, so a sequence of steps holds no more memory at once than the same work without retries.
+/// Each query-cap rejection counts in `retry_resource_exhausted_count`. `stage` names the wait in a
+/// cancellation error.
+pub(in crate::exec) fn run_step<T>(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    stage: &'static str,
+    mut step: impl FnMut(&mut BoundedExecutionAttempt<'_>) -> Result<T>,
+) -> Result<T> {
+    loop {
+        let since = execution.attempt_jobs_ended();
+        let error = match step(execution) {
+            Ok(output) => return Ok(output),
+            Err(error) => error,
+        };
+        if !is_retryable_resource_error(&error) {
+            return Err(error);
+        }
+        execution.metrics().record_retry_resource_exhausted();
+        if !execution.wait_for_attempt_job_end(Some(since), stage)? {
+            return Err(error);
+        }
     }
 }
 
@@ -365,9 +398,54 @@ mod work_tests {
         assert_eq!(runs, [1], "the unit after the cancellation does not run");
     }
 
+    fn a_rejected_step_runs_again_after_a_peer_job_ends() {
+        let context = context();
+        let metrics = ExecutionMetrics::detached("retry-step-peer");
+        let mut execution = BoundedExecutionAttempt::new(&context, context.device_budget_bytes(), &metrics);
+        let mut peer = Some(context.begin_attempt_job());
+        let mut runs = 0;
+        let output = run_step(&mut execution, STAGE, |_| {
+            runs += 1;
+            if runs > 1 {
+                return Ok(runs);
+            }
+            // The peer ends while the step runs, before the wait starts, and must not be missed.
+            drop(peer.take());
+            Err(cap_rejection(1))
+        })
+        .expect("the second run fits");
+
+        assert_eq!(output, 2);
+        assert_eq!(metrics.snapshot().retry_resource_exhausted_count, 1);
+    }
+
+    fn a_rejected_step_without_a_peer_fails_at_once() {
+        let context = context();
+        let metrics = ExecutionMetrics::detached("retry-step-alone");
+        let mut execution = BoundedExecutionAttempt::new(&context, context.device_budget_bytes(), &metrics);
+        let mut runs = 0;
+        let error = run_step(&mut execution, STAGE, |_| -> Result<u32> {
+            runs += 1;
+            Err(cap_rejection(1))
+        })
+        .expect_err("no memory can return");
+
+        assert_eq!(error.code(), QueryErrorCode::QueryMemoryLimitExceeded);
+        assert_eq!(runs, 1);
+        assert_eq!(metrics.snapshot().retry_resource_exhausted_count, 1);
+    }
+
     #[test]
     fn retry_work_cases() {
         run_named_cases(&[
+            (
+                "exec::retry::work_tests::a_rejected_step_runs_again_after_a_peer_job_ends",
+                a_rejected_step_runs_again_after_a_peer_job_ends,
+            ),
+            (
+                "exec::retry::work_tests::a_rejected_step_without_a_peer_fails_at_once",
+                a_rejected_step_without_a_peer_fails_at_once,
+            ),
             (
                 "exec::retry::work_tests::replacements_run_in_order_before_the_units_behind_them",
                 replacements_run_in_order_before_the_units_behind_them,
