@@ -165,8 +165,10 @@ Algeon is a single-process engine for exploratory analysis. Today each
 query runs on one GPU, and the limits below follow from that.
 
 - Each query runs inside a fixed memory
-  [grant](./design/admission.mdx#device-profiles-and-grants) on its GPU,
-  with no spilling. Graph construction and algorithm scratch space count
+  [grant](./design/admission.mdx#device-profiles-and-grants) on its GPU.
+  Only the batches an aggregate stores can
+  [move to host memory](./design/admission.mdx#host-spill), and nothing
+  moves to disk. Graph construction and algorithm scratch space count
   toward the grant.
 - GPU scans read Parquet from local disk or S3-compatible storage, read-only,
   and cover a [subset of SQL](./reference/native-sql-support.mdx) and

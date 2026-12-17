@@ -218,7 +218,8 @@ value stops startup with `invalid_configuration`.
   run. The memory is pinned, so other processes cannot use it while the
   server runs. Algeon allocates it the first time a batch moves to host and
   keeps it until the backend closes. It does not count toward managed
-  capacity or admission.
+  capacity or admission. [Host memory for stored batches](../design/admission.mdx#host-spill)
+  says which batches move and when.
 - After the backend starts, the log prints one line per GPU with its managed
   capacity, effective `default_query_limit_bytes`, `max_active_attempts` and
   `worker_count`.

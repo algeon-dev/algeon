@@ -773,6 +773,7 @@ pub fn query_planning::error::Facts::iter(&self) -> impl core::iter::traits::ite
 pub query_planning::error::FailureContext::allocation_source: core::option::Option<query_planning::error::AllocationSource>
 pub query_planning::error::FailureContext::boundary: core::option::Option<query_planning::error::ResourceBoundary>
 pub query_planning::error::FailureContext::cleanup_deadline_elapsed: bool
+pub query_planning::error::FailureContext::failed_allocation_bytes: core::option::Option<u64>
 pub query_planning::error::FailureContext::graph_cache_scope_peak_bytes: core::option::Option<u64>
 pub query_planning::error::FailureContext::memory: core::option::Option<query_planning::error::MemoryFailure>
 pub struct query_planning::error::MemoryFailure

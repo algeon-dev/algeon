@@ -56,8 +56,10 @@ choice.
 
 ## Longer term
 
-- Spilling to disk through [cuCascade](https://github.com/NVIDIA/cuCascade),
-  so a working set larger than the memory grant does not fail.
+- Moving more state to [host memory](../design/admission.mdx#host-spill):
+  frame streams, shared sources and sinks, join partitions and sorts, so a
+  working set larger than the memory grant does not fail. Aggregates move
+  their stored batches today.
 - Development and testing on hardware with
   [GPUDirect Storage](https://docs.nvidia.com/gpudirect-storage/). Current
   runs go through KvikIO compatibility mode. The object-storage counterpart,

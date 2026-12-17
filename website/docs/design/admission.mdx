@@ -126,7 +126,10 @@ execution lanes. An allocation exceeding the cap returns a typed failure at
 its source. An allocation within the cap that the pool cannot map, because
 other lanes' frees have not run on the device yet, waits for the device and
 retries once after the pool releases its unused memory. Chunking can reduce live intermediates. When the cap rejects an
-allocation while a source chunk is read, staged through the filters and
+allocation and the attempt has stored batches that can wait in host memory,
+they [move there first](#host-spill) and the rejected work runs again
+unchanged. The steps below follow once nothing more can move. When the cap
+rejects an allocation while a source chunk is read, staged through the filters and
 projections that run on it, or partitioned for an aggregate, the chunk splits
 in half by row group and runs again, up to the configured retry attempts.
 Join output slices, top-k merges and final merges shrink the same way. Before
@@ -143,8 +146,8 @@ its output exists and releases it before the next step allocates. With no
 other job running and none ended, the rejection fails the query. An input,
 hash table or result that cannot fit can still fail. A projection of a
 source larger than the cap fails at the last chunk read, because the device
-result is complete before egress copies it to the client. Native execution
-does not provide general disk spilling.
+result is complete before egress copies it to the client. Nothing moves to
+disk.
 
 ### Kept join tables and held aggregate input {/* #kept-join-tables */}
 
@@ -208,7 +211,11 @@ When the quarter is full, the aggregate takes the partition with the most
 waiting bytes and reduces it, until the rest fits, and the final merge merges
 the partition that asked for more. The charge returns when a step consumes the
 batches, or when the aggregate fails or is dropped. The merged state is the
-aggregate's result and carries no charge.
+aggregate's result and carries no charge. While the attempt's
+[HOST share](#host-spill) has room for every stored batch that could move plus
+the one being stored, waiting rows and partial states carry no charge at all,
+and the quarter causes no early reduce and no early merge. When the HOST share
+is used up, the charges work as without it.
 
 The same quarter of the grant bounds the build chunks that a
 [streaming join build](./gpu-execution.mdx#partitioned-joins) holds whole while
@@ -234,6 +241,56 @@ the batch retries like any partition pair, by splitting its probe rows or
 repartitioning the pair. Held rows are released when their batch is joined, or
 with the probe state when the stream stops early or fails. Execution lanes keep
 no tables and hold no rows; they return their rows to the coordinator.
+
+### Host memory for stored batches {/* #host-spill */}
+
+A device whose `host_spill_limit_bytes` is above 0 owns one pool of pinned
+host memory of that size, pinned in 64 MiB regions of 1 MiB slabs when a batch
+first needs them. Each attempt may fill `host_spill_limit_bytes /
+max_active_attempts` of it, rounded down. The [configuration
+reference](../integration/configuration.mdx#admission) lists the setting. With
+0, no batch moves and execution is the same as without the pool.
+
+Only batches of the attempt's batch store move, and so far only aggregates
+store batches: the input frames they pull ahead, waiting input slices, partial
+states and merged states. A batch moves only while no step reads it, while its
+frame holds its columns alone, and while it carries no resident owner,
+retained source, source-cache pin, graph residency or shared execution scope.
+Kept join tables, held probe rows, resident results, cached source data and
+frames that share columns stay on the device.
+
+Batches move at two points. Before the coordinator dispatches a source batch
+of an aggregate, it moves batches until the stored batches that stay on the
+device, what the attempt held when the aggregate started and the estimated
+working sets of all lanes fit the grant. The batch is sized with the movable
+batches counted as free, up to the HOST bytes the attempt has left. After a
+query-cap rejection, a retry unit or step moves batches worth the bytes the
+rejected allocation asked for, twice as many on each further rejection of the
+same work, and runs the work again. The batches that work read stay. Once the
+HOST share is used up, nothing more moves. A rejected unit then shrinks or
+waits, and the retained-state charges and the folds they cause work as without the
+pool.
+
+The batch whose next use is furthest moves first: merged states, then partial
+states, then waiting slices, then pulled frames, and within each kind the
+highest partition or the latest pulled frame, because the final merges and the
+streamed output go through the partitions in ascending order. Among batches of
+the same kind and partition, the smallest one that frees the missing bytes
+moves, or else the largest. A read of a moved batch copies it back to the
+device on the reading thread, within the grant, and returns its slabs once the
+copy completes. When the cap rejects that copy, the batch stays in host memory
+and the read fails like any rejected allocation, so its unit or step moves
+other batches or shrinks. A merge of several states, and the partial aggregate
+of one partition's input slices, need all their batches on the device at once.
+
+A copy whose completion cannot be proven, in either direction, quarantines the
+device. The batch is then lost, and every later read of it reports the fault.
+When an attempt ends, its store holds no batch and no host bytes, whether it
+succeeded, failed, was cancelled or panicked. A batch left in the store
+quarantines the device, as residual attempt-domain bytes do. Each move counts
+in `host_spilled_batches`, `host_spilled_bytes`, `host_spill_time` and
+`host_pin_time`, and each copy back in `host_restored_bytes` and
+`host_restore_time`.
 
 ## Completion and resident data {/* #resident-handoff-and-release */}
 
