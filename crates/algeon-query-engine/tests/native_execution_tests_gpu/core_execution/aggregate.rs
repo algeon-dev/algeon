@@ -25,7 +25,7 @@ fn bounded_native_query_executes_group_only_aggregate_with_budgeted_distinct() {
     let result = execute_query_plan(&context, &plan).unwrap();
     let metrics = result.metrics();
     assert_eq!(metrics.source_chunks_committed, 3);
-    assert_eq!(metrics.final_merge_attempts, 1);
+    assert_eq!(metrics.partial_aggregate_count, 1);
 
     let QueryOutput::HostArrow(batch) = result.output() else {
         panic!("host sink should materialize one RecordBatch");

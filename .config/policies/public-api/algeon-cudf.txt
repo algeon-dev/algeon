@@ -1355,10 +1355,12 @@ pub fn cudf::DataFrame::device(&self) -> cudf::runtime::device::DeviceId
 pub fn cudf::DataFrame::from_series<I, S>(I) -> cudf::core::error::Result<Self> where I: core::iter::traits::collect::IntoIterator<Item = (S, cudf::Series)>, S: core::convert::Into<alloc::string::String>
 pub fn cudf::DataFrame::from_table(cudf::core::Table, alloc::vec::Vec<alloc::string::String>) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::groupby<I, S>(&self, I) -> cudf::GroupBy<'_> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
+pub fn cudf::DataFrame::move_into_runtime(self, &cudf::Runtime) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::num_columns(&self) -> usize
 pub fn cudf::DataFrame::num_rows(&self) -> usize
 pub fn cudf::DataFrame::placement(&self) -> cudf::ExecutionPlacement
 pub fn cudf::DataFrame::try_into_table(self) -> cudf::core::error::Result<(cudf::core::Table, alloc::vec::Vec<alloc::string::String>)>
+pub fn cudf::DataFrame::uses_stream(&self, &cudf::runtime::stream::CudaStream) -> bool
 impl cudf::DataFrame
 pub fn cudf::DataFrame::from_record_batch(&cudf::Runtime, &arrow_array::record_batch::RecordBatch) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::from_record_batches(&cudf::Runtime, &[arrow_array::record_batch::RecordBatch]) -> cudf::core::error::Result<Self>
@@ -2159,10 +2161,12 @@ pub fn cudf::DataFrame::device(&self) -> cudf::runtime::device::DeviceId
 pub fn cudf::DataFrame::from_series<I, S>(I) -> cudf::core::error::Result<Self> where I: core::iter::traits::collect::IntoIterator<Item = (S, cudf::Series)>, S: core::convert::Into<alloc::string::String>
 pub fn cudf::DataFrame::from_table(cudf::core::Table, alloc::vec::Vec<alloc::string::String>) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::groupby<I, S>(&self, I) -> cudf::GroupBy<'_> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
+pub fn cudf::DataFrame::move_into_runtime(self, &cudf::Runtime) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::num_columns(&self) -> usize
 pub fn cudf::DataFrame::num_rows(&self) -> usize
 pub fn cudf::DataFrame::placement(&self) -> cudf::ExecutionPlacement
 pub fn cudf::DataFrame::try_into_table(self) -> cudf::core::error::Result<(cudf::core::Table, alloc::vec::Vec<alloc::string::String>)>
+pub fn cudf::DataFrame::uses_stream(&self, &cudf::runtime::stream::CudaStream) -> bool
 impl cudf::DataFrame
 pub fn cudf::DataFrame::from_record_batch(&cudf::Runtime, &arrow_array::record_batch::RecordBatch) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::from_record_batches(&cudf::Runtime, &[arrow_array::record_batch::RecordBatch]) -> cudf::core::error::Result<Self>
@@ -5002,10 +5006,12 @@ pub fn cudf::DataFrame::device(&self) -> cudf::runtime::device::DeviceId
 pub fn cudf::DataFrame::from_series<I, S>(I) -> cudf::core::error::Result<Self> where I: core::iter::traits::collect::IntoIterator<Item = (S, cudf::Series)>, S: core::convert::Into<alloc::string::String>
 pub fn cudf::DataFrame::from_table(cudf::core::Table, alloc::vec::Vec<alloc::string::String>) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::groupby<I, S>(&self, I) -> cudf::GroupBy<'_> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
+pub fn cudf::DataFrame::move_into_runtime(self, &cudf::Runtime) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::num_columns(&self) -> usize
 pub fn cudf::DataFrame::num_rows(&self) -> usize
 pub fn cudf::DataFrame::placement(&self) -> cudf::ExecutionPlacement
 pub fn cudf::DataFrame::try_into_table(self) -> cudf::core::error::Result<(cudf::core::Table, alloc::vec::Vec<alloc::string::String>)>
+pub fn cudf::DataFrame::uses_stream(&self, &cudf::runtime::stream::CudaStream) -> bool
 impl cudf::DataFrame
 pub fn cudf::DataFrame::from_record_batch(&cudf::Runtime, &arrow_array::record_batch::RecordBatch) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::from_record_batches(&cudf::Runtime, &[arrow_array::record_batch::RecordBatch]) -> cudf::core::error::Result<Self>

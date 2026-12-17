@@ -24,25 +24,18 @@ use std::{
     sync::{Arc, mpsc},
 };
 
-use arrow::datatypes::SchemaRef;
 use cudf::{Error as CudfError, runtime::event::CudaEvent};
-use query_planning::{
-    error::{QueryError, QueryErrorCode, Result},
-    plan::{AggregateNode, NodeId},
-};
+use query_planning::error::{QueryError, QueryErrorCode, Result};
 use query_runtime::{
     native_error::cudf_query_error,
     observability::{CleanupFailurePhase, RuntimeExecutionObservationScope},
     runtime::{ExecutionContext, GpuExecutionJobKind, PoolBlockingWork},
 };
 
-use super::{LaneDispatchSupport, LaneWorkLease, OPERATION};
+use super::{LaneDispatchSupport, LaneHandoff, LaneOutput, LaneWorkLease, OPERATION};
 use crate::exec::{
     ExecutionMetrics,
-    bounded::{
-        BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, CommittedPartial,
-        compiled::scheduler::record_cleanup_failure, execute_compiled_source_aggregate_chunk,
-    },
+    bounded::{BoundedExecutionAttempt, compiled::scheduler::record_cleanup_failure},
 };
 
 /// Owns a share of the compiled run's lanes: expanded work never acquires
@@ -179,13 +172,6 @@ impl AggregateLaneDispatch {
         self.lanes.len().max(1)
     }
 
-    /// Reports whether this run acquired worker lanes. Empty dispatches run
-    /// every chunk inline on the coordinator, so the sink output already
-    /// lives on the root context and needs no root adoption.
-    pub(in crate::exec::bounded) fn has_lanes(&self) -> bool {
-        !self.lanes.is_empty()
-    }
-
     /// This dispatch restricted to `chunks` lanes, for a source stream whose
     /// chunk target was sized for that many concurrent chunks. Fewer than two
     /// lanes run inline on the coordinator, as a run without lanes does.
@@ -247,45 +233,6 @@ impl AggregateLaneDispatch {
         run(&dispatcher, execution)
     }
 
-    #[expect(clippy::too_many_arguments, reason = "chunk execution carries its aggregate occurrence and schemas")]
-    pub(in crate::exec::bounded) fn execute_chunks(
-        &self,
-        execution: &mut BoundedExecutionAttempt<'_>,
-        node_id: NodeId,
-        aggregate: &AggregateNode,
-        input_schema: &SchemaRef,
-        output_schema: &SchemaRef,
-        stream: BoundedJoinLeafLocalParquetSourceStream,
-        mut consume: impl FnMut(&mut BoundedExecutionAttempt<'_>, Vec<CommittedPartial>) -> Result<()>,
-    ) -> Result<()> {
-        let stream = Arc::new(stream);
-        let aggregate = aggregate.clone();
-        let input_schema = Arc::clone(input_schema);
-        let output_schema = Arc::clone(output_schema);
-        let mut chunks = stream.chunks().to_vec().into_iter();
-        self.execute_work(
-            execution,
-            &mut chunks,
-            |chunks, _| Ok(chunks.next()),
-            move |execution, chunk| {
-                execute_compiled_source_aggregate_chunk(
-                    execution,
-                    node_id,
-                    &aggregate,
-                    &input_schema,
-                    &output_schema,
-                    &stream,
-                    chunk,
-                )
-            },
-            |_, execution, output| {
-                consume(execution, output.partials)?;
-                execution.metrics().record_source_chunk_commit(output.source_row_groups);
-                Ok(())
-            },
-        )
-    }
-
     /// Drives source-owned work through this compiled run's lane window.
     /// Selection and commit share coordinator state; workers receive only
     /// owned work and return private outputs. Ready outputs consume capacity
@@ -296,7 +243,7 @@ impl AggregateLaneDispatch {
     /// context, and must not touch coordinator state. Commit order equals
     /// dispatch order. Blocks until every dispatched job has been joined, on
     /// every exit path; the returned error is the first failure observed.
-    pub(in crate::exec::bounded) fn execute_work<S, W: Send + 'static, O: Send + 'static>(
+    pub(in crate::exec::bounded) fn execute_work<S, W: Send + 'static, O: LaneOutput + Send + 'static>(
         &self,
         execution: &mut BoundedExecutionAttempt<'_>,
         state: &mut S,
@@ -458,13 +405,27 @@ impl AggregateLaneDispatch {
                     drain_ready_on_abort(ready, self.observation_scope.as_ref());
                     return Err(error);
                 }
-                if let Err(error) = commit(state, execution, ready_output.output.output) {
+                let output = self.move_to_coordinator(execution, ready_output.lane, ready_output.output.output);
+                if let Err(error) = output.and_then(|output| commit(state, execution, output)) {
                     drain_ready_on_abort(ready, self.observation_scope.as_ref());
                     return Err(error);
                 }
                 committed += 1;
             }
         }
+    }
+
+    /// Moves a completed lane output's lane frames onto the coordinator's
+    /// stream. Runs after the output's readiness was observed and before it
+    /// enters coordinator state, while the lane lease is held.
+    fn move_to_coordinator<O: LaneOutput>(
+        &self,
+        execution: &BoundedExecutionAttempt<'_>,
+        lane: usize,
+        output: O,
+    ) -> Result<O> {
+        let coordinator = execution.context().runtime()?;
+        output.move_to_coordinator(&LaneHandoff { lane: &self.lanes[lane].stream, coordinator: &coordinator })
     }
 
     fn finish_work<O>(&self, execution: &BoundedExecutionAttempt<'_>, result: Result<O>) -> Result<O> {

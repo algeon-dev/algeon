@@ -32,6 +32,11 @@ work executes inline. The coordinator merges lane outputs in dispatch order
 under the required SQL semantics; DataFusion CPU partitions do not dictate
 lane allocation or stream width. A lane's stream lease remains held for the
 entire run, while chunk jobs may execute on any blocking-lane thread.
+When the coordinator takes a lane output, the root stream waits on an event
+recorded on the lane stream, and the output's columns then release on the root
+stream. Their buffers are not copied; a column that another owner still shares
+is copied instead. Committed results therefore stay valid after the lane's
+stream returns to the pool and serves another attempt.
 
 Related terms distinguish lane scopes:
 
@@ -48,9 +53,11 @@ grant by the regions one chunk keeps live times the number of chunks it runs
 at once; two lanes halve the target a serial run plans. That number is the
 run's lane width, lowered while a chunk's target would fall below 2 GiB,
 because each reader call has a fixed cost that small calls repeat. The
-aggregate then uses only that many of the run's lanes. Within composed island executions,
-shared execution scopes coordinate multi-reader lifecycles, retaining resident
-handles until the final reader completes.
+aggregate then uses only that many of the run's lanes. A free lane takes a
+[partition whose rows are ready](./admission.mdx#kept-join-tables) to be
+aggregated, and the next source batch when there is none. Within composed
+island executions, shared execution scopes coordinate multi-reader lifecycles,
+retaining resident handles until the final reader completes.
 
 ## Partitioned joins {/* #partitioned-joins */}
 

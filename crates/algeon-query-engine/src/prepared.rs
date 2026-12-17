@@ -33,8 +33,8 @@ pub(crate) use aggregate::{
 pub(crate) use query_planning::prepared::{
     AvgStateAliases, DataFusionExactHostAccumulator, aggregate_expr_is_exact_nunique, aggregate_spec_has_avg,
     aggregate_spec_has_distinct, aggregate_spec_has_filters, aggregate_spec_has_floating_statistical_aggregate,
-    aggregate_spec_has_median, aggregate_spec_requires_whole_input, datafusion_exact_host_accumulator,
-    datafusion_exact_host_group_key_supported, lower_column_expr, lower_named_column_expr, lower_sort_spec,
+    aggregate_spec_requires_whole_input, datafusion_exact_host_accumulator, datafusion_exact_host_group_key_supported,
+    lower_column_expr, lower_named_column_expr, lower_sort_spec,
 };
 
 pub(crate) fn lower_expr(expr: &Expr) -> Result<CudfExpr> {

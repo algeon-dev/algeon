@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use cudf::testing::run_named_cases;
 use query_engine::rapids_backend::rapids_analysis_context;
-use query_planning::{capability::Reason, policy::PlanningPolicy};
+use query_planning::{capability::Reason, expr::GroupingSetsSpec, policy::PlanningPolicy};
 
 use super::*;
 
@@ -90,15 +90,19 @@ fn aggregate_strategy_capability_selects_partitioned_merge_for_final_merge_stage
         vec![AggregateExpr::new(AggregateFunction::Sum, Expr::column("quantity"), "sum_qty")],
     );
 
-    let decision =
-        aggregate_strategy_capability_decision(&aggregate, &input_schema, AggregateExecutionStage::FinalMerge);
+    let rollup = GroupingSetsSpec::new(vec![vec![false, false], vec![false, true], vec![true, true]], "__grouping_id");
 
-    assert_eq!(decision.selected_strategy, AggregateExecutionStrategy::PartitionedMerge);
-    assert_eq!(decision.facts.get("selected_strategy").map(String::as_str), Some("partitioned_merge"));
-    assert_eq!(decision.facts.get("execution_stage").map(String::as_str), Some("final_merge"));
-    assert_eq!(decision.facts.get("partitioned_merge_rejected_reason").map(String::as_str), Some("none"));
-    assert_eq!(decision.facts.get("partitioned_merge_contract_status").map(String::as_str), Some("available"));
-    assert_eq!(decision.rejected_candidate_summary(), "none");
+    for aggregate in [aggregate.clone(), aggregate.with_grouping_sets(rollup)] {
+        let decision =
+            aggregate_strategy_capability_decision(&aggregate, &input_schema, AggregateExecutionStage::FinalMerge);
+
+        assert_eq!(decision.selected_strategy, AggregateExecutionStrategy::PartitionedMerge);
+        assert_eq!(decision.facts.get("selected_strategy").map(String::as_str), Some("partitioned_merge"));
+        assert_eq!(decision.facts.get("execution_stage").map(String::as_str), Some("final_merge"));
+        assert_eq!(decision.facts.get("partitioned_merge_rejected_reason").map(String::as_str), Some("none"));
+        assert_eq!(decision.facts.get("partitioned_merge_contract_status").map(String::as_str), Some("available"));
+        assert_eq!(decision.rejected_candidate_summary(), "none");
+    }
 }
 
 fn aggregate_strategy_capability_treats_median_as_single_stage_only() {

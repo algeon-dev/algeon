@@ -4,11 +4,10 @@ use super::{
     TopKLevelItem, commit_topk_merge_level, concat_committed_frames_with_token, cudf_query_error,
     estimated_bytes_per_row, execute_limit_on_frame_with_token, execute_limit_spec_with_token,
     execute_limit_with_token, execute_sort_lane_candidate, final_sort_retry_facts, final_sort_rows_per_chunk,
-    final_sort_runtime_facts, final_sort_topk_retry_facts, is_retryable_final_sort_error,
-    record_final_sort_retry_error, reduce_merge_fan_in, sort_lane_fan_out, sort_lane_params,
+    final_sort_runtime_facts, final_sort_topk_retry_facts, reduce_merge_fan_in, sort_lane_fan_out, sort_lane_params,
     sort_topk_candidate_with_budget, split_sort_candidate_ranges, stream_candidate_chunk_hint, topk_candidate_rows,
 };
-use crate::exec::{operators::attach_budget_token_failure_facts, retry::backoff_before_retry};
+use crate::exec::{operators::attach_budget_token_failure_facts, retry::RetryWork};
 
 /// Candidate row range sizing for the serial first pass.
 #[derive(Clone, Copy)]
@@ -30,6 +29,13 @@ struct TopKMergeAttempt {
     keep_rows: usize,
     merge_fan_in: usize,
     attempt: usize,
+}
+
+/// How the first pass builds its candidates: on lanes over `ranges`, or serially on the
+/// coordinator at `attempt`.
+enum TopKInitialPass {
+    Lanes { ranges: Vec<(usize, usize)>, attempt: usize },
+    Serial { attempt: usize },
 }
 
 /// Coordinator state for a frame fan-out: the unassigned row ranges, a shared clone of the
@@ -69,7 +75,7 @@ impl FinalSortExecutor<'_, '_, '_> {
     /// after `input`. At `initial_attempt == 1` with two or more lanes and two or more
     /// ranges, the ranges run concurrently, each sized against a per-lane share of that
     /// remainder. If the fan-out fails with a query-cap rejection and `max_attempts` exceeds
-    /// 1, one backoff precedes a serial rerun of all ranges at attempt 2. A serial failure
+    /// 1, all ranges rerun serially at attempt 2. A serial failure
     /// has nothing narrower to try and returns with `hierarchical_topk_initial_failed` facts.
     ///
     /// Each merge level concatenates groups of `merge_fan_in` candidates on the coordinator,
@@ -132,73 +138,45 @@ impl FinalSortExecutor<'_, '_, '_> {
         } else {
             (ranges, rows_per_chunk)
         };
-        let initial: Result<Vec<CommittedPartial>> = if sort_lane_fan_out(self.dispatch, ranges.len(), initial_attempt)
-        {
-            let dispatch = self.dispatch.expect("sort lane fan-out requires a lane dispatcher");
-            match self.lane_frame_candidates(dispatch, &input, keep_rows, ranges, initial_attempt) {
-                Ok(candidates) => Ok(candidates),
-                // The frame input is intact (candidates borrowed it), so a
-                // retryable fan-out failure retries serially at attempt 2,
-                // which keeps one chunk live where the fan-out held `width`.
-                // A serial attempt-1 failure has nothing narrower to fall
-                // back to and fails directly through the shared wrapper below.
-                Err(error)
-                    if is_retryable_final_sort_error(&error) && initial_attempt <= 1 && self.max_attempts > 1 =>
-                {
-                    record_final_sort_retry_error(&error, self.execution.metrics());
-                    backoff_before_retry(self.execution.context(), "query_engine.exec.bounded.final_sort_lane_retry")?;
-                    self.initial_topk_candidates(&input, TopKCandidatePlan { keep_rows, rows_per_chunk }, 2)
-                },
-                Err(error) => Err(error),
-            }
+        let pass = if sort_lane_fan_out(self.dispatch, ranges.len(), initial_attempt) {
+            TopKInitialPass::Lanes { ranges, attempt: initial_attempt }
         } else {
-            self.initial_topk_candidates(&input, TopKCandidatePlan { keep_rows, rows_per_chunk }, initial_attempt)
+            TopKInitialPass::Serial { attempt: initial_attempt }
         };
-        let mut candidates = match initial {
-            Ok(candidates) => candidates,
-            Err(error) => {
-                record_final_sort_retry_error(&error, self.execution.metrics());
-                return Err(final_sort_retry_facts("hierarchical_topk_initial_failed", self.execution.metrics())
-                    .attach_to_error(error));
-            },
-        };
-
-        let mut merge_level = 1;
-        while candidates.len() > 1 {
-            let mut merge_fan_in = candidates.len();
-            let mut attempt = initial_attempt;
-
-            loop {
-                match self.topk_merge_level_attempt(&candidates, TopKMergeAttempt { keep_rows, merge_fan_in, attempt })
-                {
-                    Ok(level_output) => {
-                        candidates = commit_topk_merge_level(candidates, level_output);
-                        merge_level += 1;
-                        break;
+        let plan = TopKCandidatePlan { keep_rows, rows_per_chunk };
+        let max_attempts = self.max_attempts;
+        let candidates = self
+            .next_retry_unit(
+                &mut RetryWork::new("query_engine.exec.bounded.final_sort_lane_retry", [pass]),
+                |final_sort, pass| match pass {
+                    TopKInitialPass::Lanes { ranges, attempt } => {
+                        let dispatch = final_sort.dispatch.expect("sort lane fan-out requires a lane dispatcher");
+                        final_sort.lane_frame_candidates(dispatch, &input, keep_rows, ranges.clone(), *attempt)
                     },
-                    Err(error) if is_retryable_final_sort_error(&error) => {
-                        record_final_sort_retry_error(&error, self.execution.metrics());
-                        if attempt < self.max_attempts
-                            && let Some(reduced_fan_in) = reduce_merge_fan_in(merge_fan_in)
-                        {
-                            merge_fan_in = reduced_fan_in;
-                            attempt += 1;
-                            backoff_before_retry(
-                                self.execution.context(),
-                                "query_engine.exec.bounded.hierarchical_topk_merge_retry",
-                            )?;
-                            continue;
-                        }
+                    TopKInitialPass::Serial { attempt } => final_sort.initial_topk_candidates(&input, plan, *attempt),
+                },
+                // The frame input is intact (candidates borrowed it), so a retryable fan-out
+                // failure reruns serially at attempt 2, which keeps one chunk live where the
+                // fan-out held `width`. A serial failure has nothing narrower to try.
+                |_, pass, error| match pass {
+                    TopKInitialPass::Lanes { attempt, .. } if attempt <= 1 && max_attempts > 1 => {
+                        Ok(vec![TopKInitialPass::Serial { attempt: 2 }])
+                    },
+                    TopKInitialPass::Lanes { .. } | TopKInitialPass::Serial { .. } => Err(error),
+                },
+            )
+            .expect("the top-k first pass holds a unit")
+            .map_err(|error| {
+                final_sort_retry_facts("hierarchical_topk_initial_failed", self.execution.metrics())
+                    .attach_to_error(error)
+            })?;
 
-                        return Err(final_sort_topk_retry_facts(merge_level, merge_fan_in, self.execution.metrics())
-                            .attach_to_error(error));
-                    },
-                    Err(error) => {
-                        return Err(error);
-                    },
-                }
-            }
-        }
+        let mut candidates = self.merge_topk_candidates(
+            candidates,
+            keep_rows,
+            initial_attempt,
+            "query_engine.exec.bounded.hierarchical_topk_merge_retry",
+        )?;
 
         let candidate = candidates.pop().expect("hierarchical top-k leaves exactly one candidate");
         if limit.spec.skip == 0 && limit.spec.fetch.is_some_and(|fetch| candidate.frame.num_rows() <= fetch) {
@@ -391,7 +369,7 @@ impl FinalSortExecutor<'_, '_, '_> {
             }
             Ok(candidates)
         };
-        let mut candidates = match initial {
+        let candidates = match initial {
             Ok(candidates) => candidates,
             Err(error) => {
                 inputs.release_remaining_frames();
@@ -412,42 +390,12 @@ impl FinalSortExecutor<'_, '_, '_> {
             .with_fact("node_id", self.node_id));
         }
 
-        let mut merge_level = 1;
-        while candidates.len() > 1 {
-            let mut merge_fan_in = candidates.len();
-            let mut attempt = initial_attempt;
-
-            loop {
-                match self.topk_merge_level_attempt(&candidates, TopKMergeAttempt { keep_rows, merge_fan_in, attempt })
-                {
-                    Ok(level_output) => {
-                        candidates = commit_topk_merge_level(candidates, level_output);
-                        merge_level += 1;
-                        break;
-                    },
-                    Err(error) if is_retryable_final_sort_error(&error) => {
-                        record_final_sort_retry_error(&error, self.execution.metrics());
-                        if attempt < self.max_attempts
-                            && let Some(reduced_fan_in) = reduce_merge_fan_in(merge_fan_in)
-                        {
-                            merge_fan_in = reduced_fan_in;
-                            attempt += 1;
-                            backoff_before_retry(
-                                self.execution.context(),
-                                "query_engine.exec.bounded.hierarchical_topk_stream_merge_retry",
-                            )?;
-                            continue;
-                        }
-
-                        return Err(final_sort_topk_retry_facts(merge_level, merge_fan_in, self.execution.metrics())
-                            .attach_to_error(error));
-                    },
-                    Err(error) => {
-                        return Err(error);
-                    },
-                }
-            }
-        }
+        let mut candidates = self.merge_topk_candidates(
+            candidates,
+            keep_rows,
+            initial_attempt,
+            "query_engine.exec.bounded.hierarchical_topk_stream_merge_retry",
+        )?;
 
         let candidate = candidates.pop().expect("stream hierarchical top-k leaves exactly one candidate");
         if limit.spec.skip == 0 && limit.spec.fetch.is_some_and(|fetch| candidate.frame.num_rows() <= fetch) {
@@ -455,6 +403,48 @@ impl FinalSortExecutor<'_, '_, '_> {
         }
 
         self.apply_final_limit(candidate, limit, self.max_attempts)
+    }
+
+    /// Merges `candidates` level by level until one remains.
+    ///
+    /// Each level starts at a fan-in of all candidates and attempt `initial_attempt`. A
+    /// query-cap rejection with attempts left halves the fan-in (rounded up, floor 2) and
+    /// redoes the level from the same candidates; otherwise the error returns with
+    /// `final_sort_topk_retry_facts` naming the level and fan-in.
+    fn merge_topk_candidates(
+        &mut self,
+        mut candidates: Vec<CommittedPartial>,
+        keep_rows: usize,
+        initial_attempt: usize,
+        stage: &'static str,
+    ) -> Result<Vec<CommittedPartial>> {
+        let max_attempts = self.max_attempts;
+        let mut merge_level = 1;
+        while candidates.len() > 1 {
+            let merge = TopKMergeAttempt { keep_rows, merge_fan_in: candidates.len(), attempt: initial_attempt };
+            let level_output = self
+                .next_retry_unit(
+                    &mut RetryWork::new(stage, [merge]),
+                    |final_sort, merge| final_sort.topk_merge_level_attempt(&candidates, *merge),
+                    |final_sort, merge, error| {
+                        if merge.attempt < max_attempts
+                            && let Some(merge_fan_in) = reduce_merge_fan_in(merge.merge_fan_in)
+                        {
+                            return Ok(vec![TopKMergeAttempt { merge_fan_in, attempt: merge.attempt + 1, ..merge }]);
+                        }
+                        Err(final_sort_topk_retry_facts(
+                            merge_level,
+                            merge.merge_fan_in,
+                            final_sort.execution.metrics(),
+                        )
+                        .attach_to_error(error))
+                    },
+                )
+                .expect("a top-k merge level holds a unit")?;
+            candidates = commit_topk_merge_level(candidates, level_output);
+            merge_level += 1;
+        }
+        Ok(candidates)
     }
 
     /// A zero-row limit over a stream: limits the first frame to keep the output schema and

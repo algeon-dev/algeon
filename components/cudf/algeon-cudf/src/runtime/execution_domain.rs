@@ -302,6 +302,24 @@ impl ExecutionDomain {
         Ok(fence)
     }
 
+    /// Makes `target`'s stream wait for the work already enqueued on
+    /// `source`'s stream, with a CUDA event and without blocking the host.
+    pub(crate) fn wait_for_enqueued_work(
+        source: &Arc<Self>,
+        target: &Arc<Self>,
+        operation: &'static str,
+    ) -> Result<()> {
+        let decorate = |e: Error| {
+            e.reanchor(operation)
+                .with_detail("source_domain", source.debug_label())
+                .with_detail("target_domain", target.debug_label())
+        };
+        let _guard = DeviceGuard::new(source.device).map_err(decorate)?;
+        let barrier = CudaEvent::new_on(source.device).map_err(decorate)?;
+        barrier.record(source.stream.as_ref()).map_err(decorate)?;
+        target.stream.wait_event(&barrier).map_err(decorate)
+    }
+
     pub(crate) fn enter_execution(&self) -> Result<EnteredExecution> {
         let entry = DeviceGuard::enter(self.device, "execution_domain::enter")?;
         Ok(EnteredExecution {
@@ -323,6 +341,10 @@ impl ExecutionDomain {
 
     pub(crate) fn memory_resource(&self) -> &DeviceMemoryResource {
         self.mr.as_ref()
+    }
+
+    pub(crate) fn memory_resource_arc(&self) -> &Arc<DeviceMemoryResource> {
+        &self.mr
     }
 
     pub(crate) fn resolve_with_borrowed_override(
@@ -515,15 +537,7 @@ impl ConsumerCompletionFence {
             return Ok(());
         }
 
-        let decorate = |e: Error| {
-            e.reanchor(operation)
-                .with_detail("source_domain", input.debug_label())
-                .with_detail("target_domain", self.output.debug_label())
-        };
-        let _guard = DeviceGuard::new(input.device).map_err(decorate)?;
-        let barrier = CudaEvent::new_on(input.device).map_err(decorate)?;
-        barrier.record(input.stream.as_ref()).map_err(decorate)?;
-        self.output.stream.wait_event(&barrier).map_err(decorate)?;
+        ExecutionDomain::wait_for_enqueued_work(input, &self.output, operation)?;
 
         let cross_stream = input.stream.as_raw() != self.output.stream.as_raw();
         let already_registered = self.inputs.iter().any(|known| known.stream.as_raw() == input.stream.as_raw());

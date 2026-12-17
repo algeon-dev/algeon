@@ -523,9 +523,15 @@ impl MetricsRecorder {
         self.apply(|metrics| metrics.record_task_elapsed(task_id, operator_kind, elapsed));
     }
 
-    /// Records a resource-exhausted retry.
+    /// Records one query-cap rejection that reached a bounded retry boundary.
     pub fn record_retry_resource_exhausted(&self) {
         self.apply(QueryMetrics::record_retry_resource_exhausted);
+    }
+
+    /// Records one failed unit of work that a bounded retry boundary replaced
+    /// with smaller units.
+    pub fn record_unit_shrink(&self) {
+        self.apply(QueryMetrics::record_unit_shrink);
     }
 
     /// Records one compiled pipeline attempt.

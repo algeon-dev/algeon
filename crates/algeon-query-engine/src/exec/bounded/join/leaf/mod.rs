@@ -17,7 +17,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use cudf::Series;
 use query_planning::{
     dynamic_filter::{
@@ -27,7 +26,6 @@ use query_planning::{
         dynamic_filter_predicate_for_schema, dynamic_filter_reader_predicate_should_merge,
     },
     error::QueryErrorCode,
-    plan::AggregateNode,
     source::{ParquetReadStrategy, SourceFooterFacts},
 };
 use query_runtime::metrics::DynamicFilterSourceSnapshot;
@@ -35,17 +33,17 @@ use query_runtime::metrics::DynamicFilterSourceSnapshot;
 use super::{
     BoundedExecutionAttempt, BoundedSourceBatchingPolicy, ExecutionContext, ExecutionMetrics, FilterNode, GpuDataFrame,
     Instant, LocalParquetSource, MemoryControlPolicy, NodeId, ProjectionNode, QueryError, ResidentGpuFrame, Result,
-    SourceChunk, SourceChunkBatch, SourceChunkPlanningPolicy, SourceTaskMemoryModel,
-    annotate_source_chunk_batching_reasons, apply_source_adjacent_aggregate_chunk_caps, chunk_retry_facts,
-    cudf_query_error, execute_projection_with_budget, is_retryable_chunk_error, join_leaf_prefetch_admitted,
-    observe_device_memory_bytes, plan_source_chunk_batches, record_bounded_parquet_source_metrics,
-    record_chunk_retry_error, split_retryable_chunk, validate_local_parquet_source,
+    SourceChunk, SourceChunkBatch, SourceChunkPlanningPolicy, SourceReadUnit, SourceTaskMemoryModel,
+    annotate_source_chunk_batching_reasons, apply_source_adjacent_aggregate_chunk_caps, cudf_query_error,
+    is_retryable_chunk_error, join_leaf_prefetch_admitted, observe_device_memory_bytes, plan_source_chunk_batches,
+    record_bounded_parquet_source_metrics, validate_local_parquet_source,
 };
 use crate::{
     chunk::{plan_local_parquet_source_chunks_with_metadata_cache_and_context, source_footer_metadata},
     exec::{
-        bounded::BoundedPlan,
+        bounded::attach_source_batch_resource_facts,
         operators::PreparedDynamicFilter,
+        retry::RetryLimits,
         source::{
             ScheduledLocalParquetRead, attach_row_group_facts_if_absent, parquet_chunk_path_fact,
             read_local_parquet_chunk_batch, read_local_parquet_chunk_with_reader_dynamic_filter_count,
@@ -66,9 +64,9 @@ mod stages;
 mod stream;
 
 use batching::{
-    annotate_join_leaf_source_chunk_batching_reasons, join_leaf_source_chunk_batches_for_execution,
-    materialized_source_chunk_batches_for_execution, source_chunk_batch_target_bytes, source_chunk_batches,
-    stream_has_multi_source_batches,
+    annotate_join_leaf_source_chunk_batching_reasons, join_leaf_source_batching_disabled_reason,
+    join_leaf_source_chunk_batches_for_execution, materialized_source_chunk_batches_for_execution,
+    source_chunk_batch_target_bytes, source_chunk_batches, stream_has_multi_source_batches,
 };
 use concat::concatenate_join_source_chunks;
 use dynamic_filter::{
@@ -92,8 +90,8 @@ use scheduler::{
 use stages::apply_join_leaf_source_stream_stages;
 pub(in crate::exec::bounded) use stream::bounded_join_leaf_local_parquet_source_frame_stream;
 use stream::{
-    execute_uncommitted_source_chunk, stream_join_leaf_source_chunk_with_consumer_retry,
-    stream_join_leaf_source_chunks_serial, stream_join_leaf_source_chunks_with_scheduler,
+    UncommittedSourceRead, read_uncommitted_source_batch, stream_join_leaf_source_chunks_serial,
+    stream_join_leaf_source_chunks_with_scheduler, stream_retry_limits,
 };
 
 /// Names the join source read as the failing boundary so a resource error
@@ -174,70 +172,28 @@ struct BoundedJoinLeafSourceStreamDynamicFilterStage {
 }
 
 impl BoundedJoinLeafLocalParquetSourceStream {
-    /// Borrows the source-adjacent aggregate contract from this already
-    /// planned occurrence. Arbitrary unary chains and dynamic-filter routes
-    /// retain their stream interpreter when that contract cannot represent them.
-    pub(in crate::exec::bounded) fn aggregate_plan<'a>(
-        &'a self,
-        aggregate_id: NodeId,
-        aggregate: &'a AggregateNode,
-        input_schema: &'a ArrowSchemaRef,
-        output_schema: &'a ArrowSchemaRef,
-    ) -> Option<BoundedPlan<'a>> {
-        if !self.reader_dynamic_filters.is_empty() {
-            return None;
-        }
-        let mut pre_filter_projections = Vec::new();
-        let mut post_filter_projections = Vec::new();
-        let mut filter = None;
-        for stage in &self.stages {
-            match stage {
-                BoundedJoinLeafSourceStreamStage::Filter {
-                    node: PreparedDynamicFilter::Expression(node),
-                    dynamic_filter: None,
-                    ..
-                } if filter.is_none() => {
-                    filter = Some(node);
-                },
-                BoundedJoinLeafSourceStreamStage::Filter { .. } => return None,
-                BoundedJoinLeafSourceStreamStage::Projection { node, .. } => {
-                    let stages =
-                        if filter.is_some() { &mut post_filter_projections } else { &mut pre_filter_projections };
-                    stages.push((node, node.output_schema()));
-                },
-            }
-        }
-        Some(BoundedPlan {
-            source_id: self.node_id,
-            source: &self.source,
-            pre_filter_projections,
-            filter,
-            post_filter_projections,
-            aggregate_id,
-            aggregate_input_schema: input_schema,
-            aggregate: (aggregate, output_schema),
-            post_aggregate_stages: Vec::new(),
-            sort: None,
-            limit: None,
-        })
-    }
-
     pub(in crate::exec::bounded) fn chunks(&self) -> &[SourceChunk] {
         &self.chunks
     }
 
-    /// Executes one logical chunk, including source-owned split retries. The
-    /// consumer must keep outputs private until this call succeeds.
-    pub(in crate::exec::bounded) fn execute_chunk<F>(
+    /// Reads one batch of these chunks and applies the stages. The caller records the source commit
+    /// after its own output is committed, and splits the batch when the query cap rejects the read.
+    pub(in crate::exec::bounded) fn read_uncommitted_batch(
         &self,
         execution: &mut BoundedExecutionAttempt<'_>,
-        chunk: SourceChunk,
-        consume: &mut F,
-    ) -> Result<u64>
-    where
-        F: FnMut(&SourceChunk, usize, ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
-    {
-        execute_uncommitted_source_chunk(execution, self, chunk, 1, consume)
+        batch: &SourceChunkBatch,
+        attempt: usize,
+    ) -> Result<UncommittedSourceRead> {
+        read_uncommitted_source_batch(execution, self, batch, attempt)
+    }
+
+    pub(in crate::exec::bounded) fn retry_limits(&self) -> RetryLimits {
+        stream_retry_limits(self)
+    }
+
+    /// Why the reader must read each chunk alone, when it must.
+    pub(in crate::exec::bounded) fn batching_disabled_reason(&self) -> Option<&'static str> {
+        join_leaf_source_batching_disabled_reason(&self.source)
     }
 
     /// Number of chunks the chunk target was sized to run at once.
@@ -566,22 +522,6 @@ where
     } else {
         stream_join_leaf_source_chunks_serial(execution, &stream, &mut consume)
     }
-}
-
-/// Pushes chunks one at a time with the single-chunk split retry and no
-/// batching, for consumers whose retry contract is per chunk.
-pub(in crate::exec::bounded) fn stream_bounded_join_leaf_local_parquet_source_chunks<F>(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    stream: BoundedJoinLeafLocalParquetSourceStream,
-    mut consume: F,
-) -> Result<()>
-where
-    F: FnMut(ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
-{
-    for chunk in stream.chunks.clone() {
-        stream_join_leaf_source_chunk_with_consumer_retry(execution, &stream, chunk, 1, &mut consume)?;
-    }
-    Ok(())
 }
 
 pub(in crate::exec::bounded) fn stream_bounded_join_leaf_local_parquet_source_serial<F>(

@@ -1,62 +1,34 @@
-//! Partial-aggregate stage of the compiled aggregate, fed by a frame stream or a source stream.
+//! Aggregates over an input that arrives in pieces: resident frames or a deferred Parquet leaf.
 //!
-//! `execute_compiled_bounded_aggregate_from_stream` takes resident frames, such as a join output.
-//! `execute_compiled_bounded_aggregate_from_source_stream` takes a deferred Parquet leaf. Both pick
-//! one of these paths from the aggregate spec:
-//!
-//! - Aggregates that need all rows at once (median, floating statistical aggregates in
-//!   DataFusion-exact mode, DISTINCT) union their input and run one single-stage aggregate.
-//! - GPU-native statistical aggregates keep one statistical partial per frame and merge them in
-//!   one step.
-//! - A grouped frame stream whose keys partition by group key, lazy or of more than one frame,
-//!   goes through the partitioned accumulation of `source_adjacent.rs`, which stages every frame
-//!   like a raw source input and aggregates each group-key partition once where the held slices
-//!   allow it.
-//! - Everything else computes a partial per frame or chunk, with a proactive split when the
-//!   partial's size bound exceeds the device budget (`sizing.rs`). The partials enter a
-//!   `CompiledStreamPartials` accumulator, which merges them as described in `aggregate.rs`.
-//!
-//! A source stream whose plan has source-adjacent stages can instead go to `source_adjacent.rs`,
-//! which fuses the stages with group-key partitioning.
+//! An aggregate whose partial states merge accumulates them while the input arrives
+//! (`accumulation.rs`, `source.rs`). One that needs every row of a group at once waits for the
+//! whole input (`whole_input.rs`).
+
+use std::collections::VecDeque;
 
 use arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use query_runtime::runtime::StoredBatch;
 
 use super::{
-    AggregateNode, BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, CommittedPartial,
-    CompiledIncrementalPartitionedMerge, ExecutionContext, GpuDataFrame, NodeId, ResidentFrameStreamPayload,
-    ResidentGpuFrame, Result, SourceChunk, aggregate_spec_has_distinct,
-    aggregate_spec_has_floating_statistical_aggregate, aggregate_spec_has_median, aggregate_spec_requires_whole_input,
-    attach_budget_token_failure_facts, bounded_invariant_violation, cudf_query_error, execute_aggregate_with_budget,
-    execute_bounded_union, execute_compiled_bounded_aggregate_consuming_frame,
-    execute_compiled_bounded_aggregate_from_empty_input, execute_compiled_bounded_aggregate_from_frame,
-    execute_compiled_bounded_final_aggregate_merge, execute_partial_aggregate_with_budget,
-    execute_partitioned_frame_stream_aggregate, execution_budget_token_for_boundary,
-    final_merge::{execute_compiled_final_merge_group_attempt, normalize_compiled_aggregate_partial},
-    observe_device_memory_bytes, partial_aggregate_work_reservation_upper_bound_bytes, run_budgeted,
-    should_execute_incremental_partitioned_final_aggregate_merge, should_execute_partitioned_frame_stream_aggregate,
-    stream_bounded_join_leaf_local_parquet_source_chunks,
+    AggregateNode, BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, NodeId,
+    ResidentFrameStreamPayload, ResidentGpuFrame, Result, SourceAggregateTopK,
+    accumulation::{AggregateAccumulation, AggregateTarget, InputShare},
+    aggregate_spec_requires_whole_input,
+    source::accumulate_source,
+    whole_input::{aggregate_statistical_partials, aggregate_whole_input},
 };
 use crate::exec::{
     bounded::{
-        chunks::bounded_source_adjacent_chunk_batching_enabled,
         compiled::{CompiledGpuResource, lanes::AggregateLaneDispatch},
         join::bounded_join_leaf_local_parquet_source_frame_stream,
     },
-    operators::{
-        PartialAggregateInputEvidence, execute_gpu_native_statistical_final_merge_with_budget,
-        execute_gpu_native_statistical_partial_aggregate_with_budget,
-        should_execute_gpu_native_statistical_partial_aggregate,
-    },
-    retry::RetryLimits,
-    source::observed_chunk_row_group_count,
+    operators::should_execute_gpu_native_statistical_partial_aggregate,
 };
 
 /// Aggregates a stream of resident frames into the final output.
 ///
-/// Consumes the stream. The frame stream's producer is released on every path, and frames not yet
-/// pulled are released when a partial or a merge step fails. Dispatch tests, in order, for an empty
-/// input, GPU-native statistical partials, whole-input aggregates (median and floating statistical
-/// aggregates), DISTINCT, the partitioned accumulation, and finally the partial and merge path.
+/// Consumes the stream. Frames that were not pulled and whatever its producer retains are released
+/// on every path.
 pub(in crate::exec::bounded) fn execute_compiled_bounded_aggregate_from_stream(
     execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
@@ -66,148 +38,109 @@ pub(in crate::exec::bounded) fn execute_compiled_bounded_aggregate_from_stream(
     mut inputs: ResidentFrameStreamPayload,
     preserve_output_stream: bool,
 ) -> Result<CompiledGpuResource> {
-    let result = (|| -> Result<CompiledGpuResource> {
-        if inputs.is_empty() {
-            return execute_compiled_bounded_aggregate_from_empty_input(
-                execution,
-                node_id,
-                aggregate,
-                input_schema,
-                output_schema,
-            )
-            .map(CompiledGpuResource::new);
-        }
-        if should_execute_gpu_native_statistical_partial_aggregate(execution.context(), &aggregate.spec) {
-            return execute_compiled_bounded_statistical_aggregate_from_stream(
-                execution,
-                node_id,
-                aggregate,
-                input_schema,
-                output_schema,
-                &mut inputs,
-            )
-            .map(CompiledGpuResource::new);
-        }
-        if aggregate_spec_has_floating_statistical_aggregate(&aggregate.spec)
-            || aggregate_spec_has_median(&aggregate.spec)
-        {
-            let frames = inputs.collect_remaining_frames_owned(execution)?;
-            if frames.is_empty() {
-                return execute_compiled_bounded_aggregate_from_empty_input(
-                    execution,
-                    node_id,
-                    aggregate,
-                    input_schema,
-                    output_schema,
-                )
-                .map(CompiledGpuResource::new);
-            }
-            let input = execute_bounded_union(execution, node_id, frames)?;
-            return execute_compiled_bounded_aggregate_consuming_frame(
-                execution,
-                node_id,
-                aggregate,
-                input_schema,
-                output_schema,
-                input,
-            )
-            .map(CompiledGpuResource::new);
-        }
-        if aggregate_spec_has_distinct(&aggregate.spec) {
-            let frames = inputs.collect_remaining_frames_owned(execution)?;
-            if frames.is_empty() {
-                return execute_compiled_bounded_aggregate_from_empty_input(
-                    execution,
-                    node_id,
-                    aggregate,
-                    input_schema,
-                    output_schema,
-                )
-                .map(CompiledGpuResource::new);
-            }
-            return execute_compiled_bounded_distinct_aggregate_from_stream(
-                execution,
-                node_id,
-                aggregate,
-                input_schema,
-                output_schema,
-                frames,
-            )
-            .map(CompiledGpuResource::new);
-        }
-        if should_execute_partitioned_frame_stream_aggregate(node_id, aggregate, input_schema, output_schema, &inputs) {
-            let result = execute_partitioned_frame_stream_aggregate(
-                execution,
-                node_id,
-                aggregate,
-                input_schema,
-                output_schema,
-                &mut inputs,
-                preserve_output_stream,
-            );
-            if result.is_err() {
-                inputs.release_remaining_frames();
-            }
-            return result;
-        }
+    let output = aggregate_frames(
+        execution,
+        node_id,
+        aggregate,
+        input_schema,
+        output_schema,
+        &mut inputs,
+        preserve_output_stream,
+    );
+    inputs.release_all(execution);
+    output
+}
 
-        let mut partials = CompiledStreamPartials::new(
+fn aggregate_frames(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
+    aggregate: &AggregateNode,
+    input_schema: &ArrowSchemaRef,
+    output_schema: &ArrowSchemaRef,
+    inputs: &mut ResidentFrameStreamPayload,
+    preserve_output_stream: bool,
+) -> Result<CompiledGpuResource> {
+    if should_execute_gpu_native_statistical_partial_aggregate(execution.context(), &aggregate.spec) {
+        return aggregate_statistical_partials(execution, node_id, aggregate, input_schema, output_schema, inputs)
+            .map(CompiledGpuResource::new);
+    }
+    if aggregate_spec_requires_whole_input(&aggregate.spec) {
+        let frames = inputs.collect_remaining_frames_owned(execution)?;
+        return aggregate_whole_input(
             execution,
             node_id,
             aggregate,
             input_schema,
             output_schema,
-            inputs.len(),
-            Some(inputs.num_rows()),
-        )?;
-        while let Some(input) = inputs.next_frame(execution) {
-            let input = match input {
-                Ok(input) => input,
-                Err(error) => {
-                    return Err(error);
-                },
-            };
-            let chunk_partials = match execute_compiled_bounded_partial_aggregate_from_frame_with_retry(
-                execution,
-                node_id,
-                aggregate,
-                input_schema,
-                output_schema,
-                input,
-                None,
-            ) {
-                Ok(chunk_partials) => chunk_partials,
-                Err(error) => {
-                    inputs.release_remaining_frames();
-                    return Err(error);
-                },
-            };
-            if let Err(error) = partials.extend(execution, chunk_partials) {
-                inputs.release_remaining_frames();
-                return Err(error);
-            }
-        }
-
-        partials.finish(execution, preserve_output_stream)
-    })();
-    inputs.release_producer(execution);
-    result
+            frames,
+            preserve_output_stream,
+        );
+    }
+    let target = AggregateTarget::new(node_id, aggregate, input_schema, output_schema)?;
+    let mut accumulation = AggregateAccumulation::new(execution, &target)?;
+    // A global aggregate has one partition, whatever its input holds.
+    let uncut_bytes = if target.is_global() { None } else { Some(accumulation.uncharged_input_bytes()) };
+    let mut frames = InputFrames::pull_first(execution, inputs, uncut_bytes)?;
+    while let Some(frame) = frames.next(execution)? {
+        let share = InputShare { part: frame.frame.num_rows() as u64, whole: frames.whole_rows };
+        accumulation.push_frame(execution, frame, share)?;
+    }
+    accumulation.finish(execution, None, preserve_output_stream)
 }
 
-#[expect(clippy::too_many_arguments, reason = "compiled aggregate carries its source and borrowed run lanes")]
+/// The frames of a stream, with the first ones pulled before any of them is cut.
+///
+/// The partition counts come from the rows of the whole input. A payload that holds its frames
+/// knows them. A producer declares the rows of its own input, and a join returns fewer or more than
+/// that by any factor. The counts then come from as many frames as may wait without a charge, and a
+/// longer input raises the count of its state partitions when they outgrow their target.
+struct InputFrames<'a> {
+    first: VecDeque<StoredBatch>,
+    rest: &'a mut ResidentFrameStreamPayload,
+    /// Rows of the whole input, or of the frames pulled first when a producer makes the rest.
+    whole_rows: u64,
+}
+
+impl<'a> InputFrames<'a> {
+    /// Pulls frames until they pass `max_bytes` or the input ends. Pulls none without a limit.
+    fn pull_first(
+        execution: &mut BoundedExecutionAttempt<'_>,
+        rest: &'a mut ResidentFrameStreamPayload,
+        max_bytes: Option<u64>,
+    ) -> Result<Self> {
+        let held_rows = if rest.is_lazy() { 0 } else { rest.num_rows() };
+        let mut frames = Self { first: VecDeque::new(), rest, whole_rows: 0 };
+        let mut bytes = 0;
+        while max_bytes.is_some_and(|max| bytes <= max) {
+            let Some(frame) = frames.pull(execution)? else { return Ok(frames) };
+            let frame_bytes = frame.device_bytes();
+            bytes += frame_bytes;
+            frames.whole_rows += frame.frame.num_rows() as u64;
+            frames.first.push_back(execution.batches()?.insert(frame.frame, frame_bytes));
+        }
+        frames.whole_rows = frames.whole_rows.max(held_rows);
+        Ok(frames)
+    }
+
+    fn next(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Result<Option<ResidentGpuFrame>> {
+        let Some(frame) = self.first.pop_front() else { return self.pull(execution) };
+        let bytes = frame.device_bytes();
+        Ok(Some(ResidentGpuFrame::with_device_bytes(frame.take(), bytes)))
+    }
+
+    fn pull(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Result<Option<ResidentGpuFrame>> {
+        let Some(frame) = self.rest.next_frame(execution) else { return Ok(None) };
+        execution.context().check_cancellation("query_engine.exec.bounded.aggregate_frame_stream")?;
+        frame.map(Some)
+    }
+}
+
 /// Aggregates a deferred Parquet leaf into the final output.
 ///
-/// A spec that requires the whole input is tested first, which sends every floating statistical
-/// aggregate to the union path before the GPU-native statistical check runs, unlike the frame
-/// stream path above. Next, a plan with source-adjacent stages goes to `source_adjacent.rs` when it
-/// partitions by group key or chunk batching is enabled. The remaining case computes one partial
-/// per source chunk, across lanes through `dispatch` when one is given and the spec has no grouping
-/// sets, and serially otherwise.
-///
-/// On the serial path a merge failure ends the aggregate, because source work cannot be replayed
-/// after earlier partials were committed. `preserve_output_stream` asks the incremental merge
-/// for a lazy frame stream. Without it, the incremental merge concatenates its
-/// partitions into one frame.
+/// `dispatch` holds the lanes of the compiled run. Without one, the aggregate takes the lanes that
+/// are free. `preserve_output_stream` asks for one lazily finalized frame per partition instead of
+/// one frame. `topk` is the sort and limit that directly follow the aggregate.
+#[expect(clippy::too_many_arguments, reason = "compiled aggregate carries its source and borrowed run lanes")]
 pub(in crate::exec::bounded) fn execute_compiled_bounded_aggregate_from_source_stream(
     execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
@@ -217,859 +150,30 @@ pub(in crate::exec::bounded) fn execute_compiled_bounded_aggregate_from_source_s
     stream: BoundedJoinLeafLocalParquetSourceStream,
     preserve_output_stream: bool,
     dispatch: Option<&AggregateLaneDispatch>,
-    topk: Option<&super::SourceAggregateTopK<'_>>,
+    topk: Option<&SourceAggregateTopK<'_>>,
 ) -> Result<CompiledGpuResource> {
-    let planned_dispatch = dispatch.map(|dispatch| dispatch.limited_to(stream.planned_concurrent_chunks()));
-    let dispatch = planned_dispatch.as_ref();
     if aggregate_spec_requires_whole_input(&aggregate.spec) {
-        // Whole-input consumers use the same source-owned pull cursor. They
-        // must not start nested prefetch workers while the compiled run owns
-        // the attempt's lane leases.
-        let inputs = bounded_join_leaf_local_parquet_source_frame_stream(execution, stream)
+        // The pull stream reads on this thread. Prefetch workers would compete with the compiled
+        // run for the attempt's lane leases.
+        let frames = bounded_join_leaf_local_parquet_source_frame_stream(execution, stream)
             .into_remaining_frames_owned(execution)?;
-        if inputs.is_empty() {
-            return execute_compiled_bounded_aggregate_from_empty_input(
-                execution,
-                node_id,
-                aggregate,
-                input_schema,
-                output_schema,
-            )
-            .map(CompiledGpuResource::new);
-        }
-        let input = execute_bounded_union(execution, node_id, inputs)?;
-        return execute_compiled_bounded_aggregate_consuming_frame(
+        return aggregate_whole_input(
             execution,
             node_id,
             aggregate,
             input_schema,
             output_schema,
-            input,
-        )
-        .map(CompiledGpuResource::new);
-    }
-    if should_execute_gpu_native_statistical_partial_aggregate(execution.context(), &aggregate.spec) {
-        return execute_compiled_bounded_statistical_aggregate_from_source_stream(
-            execution,
-            node_id,
-            aggregate,
-            input_schema,
-            output_schema,
-            stream,
-        )
-        .map(CompiledGpuResource::new);
-    }
-
-    if let Some(mut bounded) = stream.aggregate_plan(node_id, aggregate, input_schema, output_schema) {
-        if let Some(topk) = topk {
-            bounded.post_aggregate_stages = topk.post_aggregate_stages.clone();
-            bounded.sort = Some(topk.sort);
-            bounded.limit = Some(topk.limit);
-        }
-        let partitioned = super::should_execute_partitioned_source_adjacent_grouped_aggregate(
-            execution.context(),
-            &bounded,
-            stream.chunks(),
-        );
-        if partitioned || bounded_source_adjacent_chunk_batching_enabled(execution.context(), &bounded, stream.chunks())
-        {
-            return super::execute_source_aggregate_with_dispatch(
-                execution,
-                &bounded,
-                stream.chunks(),
-                dispatch,
-                partitioned,
-            );
-        }
-    }
-
-    let mut partials = CompiledStreamPartials::new(
-        execution,
-        node_id,
-        aggregate,
-        input_schema,
-        output_schema,
-        stream.chunk_count(),
-        None,
-    )?;
-    if let Some(dispatch) = dispatch.filter(|_| aggregate.spec.grouping_sets.is_none()) {
-        dispatch.execute_chunks(
-            execution,
-            node_id,
-            aggregate,
-            input_schema,
-            output_schema,
-            stream,
-            |execution, chunk_partials| partials.extend(execution, chunk_partials),
-        )?;
-    } else {
-        for chunk in stream.chunks().iter().cloned() {
-            let chunk_partials = execute_compiled_source_aggregate_chunk(
-                execution,
-                node_id,
-                aggregate,
-                input_schema,
-                output_schema,
-                &stream,
-                chunk,
-            )?;
-            // Merge failure cannot replay source work after earlier partials committed.
-            partials.extend(execution, chunk_partials.partials)?;
-            execution.metrics().record_source_chunk_commit(chunk_partials.source_row_groups);
-        }
-    }
-    partials.finish(execution, preserve_output_stream)
-}
-
-/// A chunk's outputs stay private through decode/operator retries. Only the
-/// coordinator may insert the returned partials into final-merge state.
-pub(in crate::exec::bounded) struct AggregateChunkOutput {
-    pub(in crate::exec::bounded) partials: Vec<CommittedPartial>,
-    pub(in crate::exec::bounded) source_row_groups: u64,
-}
-
-/// Computes the committed partials of one source chunk.
-///
-/// The stream's chunk execution owns decode and operator retries. Each successful piece of the
-/// chunk adds its partials to the returned `AggregateChunkOutput`, and the caller inserts them into
-/// merge state. A stage record ties each piece's partial aggregate to the chunk index and attempt.
-pub(in crate::exec::bounded) fn execute_compiled_source_aggregate_chunk(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    aggregate: &AggregateNode,
-    input_schema: &ArrowSchemaRef,
-    output_schema: &ArrowSchemaRef,
-    stream: &BoundedJoinLeafLocalParquetSourceStream,
-    chunk: SourceChunk,
-) -> Result<AggregateChunkOutput> {
-    let mut partials = Vec::new();
-    let source_row_groups = stream.execute_chunk(execution, chunk, &mut |chunk, attempt, input, execution| {
-        let evidence = PartialAggregateInputEvidence {
-            source_adjacent_partial: stream.has_stages(),
-            source_chunk_row_group_count: observed_chunk_row_group_count(chunk)
-                .unwrap_or_else(|| chunk.row_group_count()) as u64,
-            source_chunk_reads_all_row_groups: chunk.reads_all_row_groups,
-            source_chunk_known_row_count: chunk.known_row_count,
-            source_chunk_estimated_source_read_bytes: chunk.estimated_source_read_bytes,
-            source_chunk_size_estimate_based: chunk.size_estimate_based,
-            source_adjacent_partition_strategy: "none",
-            source_adjacent_partition_count: None,
-            source_adjacent_non_empty_partition_count: None,
-            source_adjacent_partition_key_count: None,
-            source_adjacent_max_partition_fan_in: None,
-        };
-        let stage = super::start_aggregate_chunk_stage(
-            execution,
-            node_id,
-            chunk.chunk_index,
-            attempt,
-            input.frame.num_rows() as u64,
-        );
-        match execute_compiled_bounded_partial_aggregate_from_frame_with_retry(
-            execution,
-            node_id,
-            aggregate,
-            input_schema,
-            output_schema,
-            input,
-            Some(evidence),
-        ) {
-            Ok(outputs) => {
-                stage.finish(
-                    Some(outputs.iter().map(|partial| partial.frame.num_rows() as u64).sum()),
-                    Some(outputs.iter().map(CommittedPartial::device_bytes).sum()),
-                );
-                partials.extend(outputs);
-            },
-            Err(error) => {
-                stage.fail(&error);
-                return Err(error);
-            },
-        }
-        Ok(())
-    })?;
-    Ok(AggregateChunkOutput { partials, source_row_groups })
-}
-
-/// Partial-aggregate accumulator for one compiled aggregate stream.
-///
-/// Partitioned shapes retain their existing incremental owner. Other
-/// mergeable aggregates use a stable binary reduction, retaining at most one
-/// normalized state per level; grouping sets keep their existing final merge.
-/// Which accumulator holds the partials of the stream is fixed at construction (`new`):
-///
-/// - `Incremental` when the aggregate has no grouping sets and the capability decision selects
-///   the partitioned merge for the final stage.
-/// - `Folded` for other aggregates that either group by a key or expect more than eight partials.
-/// - `Retained` for a few global partials and for grouping sets.
-pub(in crate::exec::bounded::aggregate) enum CompiledStreamPartials<'a> {
-    Retained {
-        node_id: NodeId,
-        aggregate: &'a AggregateNode,
-        input_schema: &'a ArrowSchemaRef,
-        output_schema: &'a ArrowSchemaRef,
-        partials: Vec<CommittedPartial>,
-    },
-    Folded {
-        node_id: NodeId,
-        aggregate: &'a AggregateNode,
-        input_schema: &'a ArrowSchemaRef,
-        output_schema: &'a ArrowSchemaRef,
-        levels: Vec<Option<CommittedPartial>>,
-    },
-    Incremental(Box<CompiledIncrementalPartitionedMerge<'a>>),
-}
-
-impl<'a> CompiledStreamPartials<'a> {
-    /// Chooses the accumulator for a stream expected to yield `expected_partials` partials.
-    ///
-    /// `expected_input_rows` is the producer's declared row total when it has one. Only the
-    /// incremental merge reads either value, and only to size its first partition count.
-    pub(in crate::exec::bounded::aggregate) fn new(
-        execution: &BoundedExecutionAttempt<'_>,
-        node_id: NodeId,
-        aggregate: &'a AggregateNode,
-        input_schema: &'a ArrowSchemaRef,
-        output_schema: &'a ArrowSchemaRef,
-        expected_partials: usize,
-        expected_input_rows: Option<u64>,
-    ) -> Result<Self> {
-        if should_execute_incremental_partitioned_final_aggregate_merge(aggregate, input_schema) {
-            return CompiledIncrementalPartitionedMerge::new(
-                execution.context(),
-                node_id,
-                aggregate,
-                input_schema,
-                output_schema,
-                expected_partials,
-                expected_input_rows,
-            )
-            .map(|merge| Self::Incremental(Box::new(merge)));
-        }
-        // A few global states fit in a single bounded final merge. Keeping
-        // their original partials also preserves its one-attempt observation.
-        if aggregate.spec.grouping_sets.is_none() && (!aggregate.spec.group_exprs.is_empty() || expected_partials > 8) {
-            return Ok(Self::Folded { node_id, aggregate, input_schema, output_schema, levels: Vec::new() });
-        }
-        Ok(Self::Retained {
-            node_id,
-            aggregate,
-            input_schema,
-            output_schema,
-            partials: Vec::with_capacity(expected_partials),
-        })
-    }
-
-    /// Takes ownership of one chunk's partials and folds them into the accumulator.
-    ///
-    /// An error is terminal for the aggregate: earlier partials of the call may already be merged,
-    /// so the chunk cannot be replayed. In `Folded`, each partial is first normalized to merge
-    /// state so that raw partials and merged states never share a concatenation. Equal levels merge
-    /// as a binary carry. At most one state per level is retained, and the merge order follows the
-    /// order of `extend` calls, independent of lane completion order.
-    pub(in crate::exec::bounded::aggregate) fn extend(
-        &mut self,
-        execution: &mut BoundedExecutionAttempt<'_>,
-        chunk_partials: Vec<CommittedPartial>,
-    ) -> Result<()> {
-        match self {
-            Self::Folded { node_id, aggregate, input_schema, output_schema, levels } => {
-                for partial in chunk_partials {
-                    let mut state = normalize_compiled_aggregate_partial(
-                        execution,
-                        *node_id,
-                        aggregate,
-                        input_schema,
-                        output_schema,
-                        partial,
-                    )?;
-                    let mut level = 0;
-                    loop {
-                        if level == levels.len() {
-                            levels.push(Some(state));
-                            break;
-                        }
-                        let Some(earlier) = levels[level].take() else {
-                            levels[level] = Some(state);
-                            break;
-                        };
-                        execution.metrics().record_final_merge_attempt(2);
-                        state = execute_compiled_final_merge_group_attempt(
-                            execution,
-                            *node_id,
-                            aggregate,
-                            input_schema,
-                            output_schema,
-                            &[earlier, state],
-                        )?;
-                        execution.metrics().record_final_merge_level();
-                        level += 1;
-                    }
-                }
-                Ok(())
-            },
-            Self::Retained { partials, .. } => {
-                partials.extend(chunk_partials);
-                Ok(())
-            },
-            Self::Incremental(merge) => {
-                for partial in chunk_partials {
-                    merge.push(execution, partial)?;
-                }
-                Ok(())
-            },
-        }
-    }
-
-    /// Merges what remains and returns the final output.
-    ///
-    /// `Folded` merges its occupied levels, from the earliest input interval to the latest, in one
-    /// final merge. `Retained` merges every partial, or aggregates an empty input when none
-    /// arrived. `Incremental` finishes its partitions and either concatenates them or, when
-    /// `preserve_output_stream` is set, returns them as a lazy stream finalized one partition per
-    /// pull.
-    pub(in crate::exec::bounded::aggregate) fn finish(
-        self,
-        execution: &mut BoundedExecutionAttempt<'_>,
-        preserve_output_stream: bool,
-    ) -> Result<CompiledGpuResource> {
-        match self {
-            Self::Folded { node_id, aggregate, input_schema, output_schema, levels } => {
-                // Larger occupied levels contain the earliest input interval.
-                // The binary carry bounds retained state to one per usize bit
-                // and makes merge order independent of lane completion order.
-                let partials = levels.into_iter().rev().flatten().collect();
-                execute_compiled_bounded_final_aggregate_merge(
-                    execution,
-                    node_id,
-                    aggregate,
-                    input_schema,
-                    output_schema,
-                    partials,
-                )
-                .map(CompiledGpuResource::new)
-            },
-            Self::Retained { node_id, aggregate, input_schema, output_schema, partials } => {
-                if partials.is_empty() {
-                    return execute_compiled_bounded_aggregate_from_empty_input(
-                        execution,
-                        node_id,
-                        aggregate,
-                        input_schema,
-                        output_schema,
-                    )
-                    .map(CompiledGpuResource::new);
-                }
-                execute_compiled_bounded_final_aggregate_merge(
-                    execution,
-                    node_id,
-                    aggregate,
-                    input_schema,
-                    output_schema,
-                    partials,
-                )
-                .map(CompiledGpuResource::new)
-            },
-            Self::Incremental(merge) if preserve_output_stream => {
-                merge.finish_stream(execution).map(CompiledGpuResource::frame_stream_payload)
-            },
-            Self::Incremental(merge) => merge.finish(execution).map(CompiledGpuResource::new),
-        }
-    }
-}
-
-/// GPU-native statistical aggregate over resident frames: one statistical partial per frame, merged
-/// in one step by `execute_compiled_bounded_statistical_final_merge_from_partials`. All partials
-/// are retained until the stream ends. The stream's remaining frames are released if a partial
-/// fails.
-fn execute_compiled_bounded_statistical_aggregate_from_stream(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    aggregate: &AggregateNode,
-    input_schema: &ArrowSchemaRef,
-    output_schema: &ArrowSchemaRef,
-    inputs: &mut ResidentFrameStreamPayload,
-) -> Result<ResidentGpuFrame> {
-    let mut partials = Vec::with_capacity(inputs.len());
-    while let Some(input) = inputs.next_frame(execution) {
-        let input = match input {
-            Ok(input) => input,
-            Err(error) => {
-                return Err(error);
-            },
-        };
-        match execute_compiled_bounded_statistical_partial_from_frame(
-            execution,
-            node_id,
-            aggregate,
-            input_schema,
-            input,
-        ) {
-            Ok(partial) => partials.push(partial),
-            Err(error) => {
-                inputs.release_remaining_frames();
-                return Err(error);
-            },
-        }
-    }
-
-    if partials.is_empty() {
-        return execute_compiled_bounded_aggregate_from_empty_input(
-            execution,
-            node_id,
-            aggregate,
-            input_schema,
-            output_schema,
+            frames,
+            preserve_output_stream,
         );
     }
-
-    execute_compiled_bounded_statistical_final_merge_from_partials(
-        execution,
-        node_id,
-        aggregate,
-        input_schema,
-        output_schema,
-        partials,
-    )
-}
-
-/// GPU-native statistical aggregate over a source stream: one statistical partial per chunk through
-/// the chunk consumer, then the same single-step merge as the frame stream path.
-fn execute_compiled_bounded_statistical_aggregate_from_source_stream(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    aggregate: &AggregateNode,
-    input_schema: &ArrowSchemaRef,
-    output_schema: &ArrowSchemaRef,
-    stream: BoundedJoinLeafLocalParquetSourceStream,
-) -> Result<ResidentGpuFrame> {
-    let mut partials = Vec::with_capacity(stream.chunk_count());
-    let stream_result = stream_bounded_join_leaf_local_parquet_source_chunks(execution, stream, |input, execution| {
-        let partial = execute_compiled_bounded_statistical_partial_from_frame(
-            execution,
-            node_id,
-            aggregate,
-            input_schema,
-            input,
-        )?;
-        partials.push(partial);
-        Ok(())
-    });
-    stream_result?;
-
-    if partials.is_empty() {
-        return execute_compiled_bounded_aggregate_from_empty_input(
-            execution,
-            node_id,
-            aggregate,
-            input_schema,
-            output_schema,
-        );
+    let target = AggregateTarget::new(node_id, aggregate, input_schema, output_schema)?;
+    let accumulate = |dispatch: &AggregateLaneDispatch, execution: &mut BoundedExecutionAttempt<'_>| {
+        let dispatch = dispatch.limited_to(stream.planned_concurrent_chunks());
+        accumulate_source(execution, &target, stream, &dispatch, topk, preserve_output_stream)
+    };
+    match dispatch {
+        Some(dispatch) => accumulate(dispatch, execution),
+        None => AggregateLaneDispatch::with_available_lanes(execution, accumulate),
     }
-
-    execute_compiled_bounded_statistical_final_merge_from_partials(
-        execution,
-        node_id,
-        aggregate,
-        input_schema,
-        output_schema,
-        partials,
-    )
 }
-
-/// Unions the statistical partials into one frame and merges them under a budget token for
-/// `compiled_statistical_aggregate_final_merge`.
-fn execute_compiled_bounded_statistical_final_merge_from_partials(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    aggregate: &AggregateNode,
-    input_schema: &ArrowSchemaRef,
-    output_schema: &ArrowSchemaRef,
-    partials: Vec<CommittedPartial>,
-) -> Result<ResidentGpuFrame> {
-    let merged = execute_bounded_union(execution, node_id, partials)?;
-    run_budgeted(
-        execution,
-        node_id,
-        "compiled_statistical_aggregate_final_merge",
-        merged.frame,
-        |context, input, token, metrics| {
-            execute_gpu_native_statistical_final_merge_with_budget(
-                context,
-                Some(node_id),
-                input.into_frame(),
-                &aggregate.spec,
-                input_schema,
-                output_schema,
-                token,
-                metrics,
-            )
-        },
-    )
-}
-
-/// Computes the statistical partial (moment state) of one frame. Consumes `input`.
-fn execute_compiled_bounded_statistical_partial_from_frame(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    aggregate: &AggregateNode,
-    input_schema: &ArrowSchemaRef,
-    input: ResidentGpuFrame,
-) -> Result<CommittedPartial> {
-    let input_rows = input.frame.num_rows() as u64;
-    let input_frame = input.frame;
-    let token = match execution_budget_token_for_boundary(
-        execution.context(),
-        execution.device_budget_bytes(),
-        "compiled_statistical_aggregate_partial_state_work",
-        "query_engine.bounded.aggregate.statistical_partial.budget_token",
-        "failed to create bounded native statistical partial aggregate budget token",
-    ) {
-        Ok(token) => token,
-        Err(error) => {
-            return Err(error);
-        },
-    };
-    let output = execute_gpu_native_statistical_partial_aggregate_with_budget(
-        execution.context(),
-        Some(node_id),
-        input_frame.into_frame(),
-        &aggregate.spec,
-        input_schema,
-        &token,
-        execution.metrics(),
-    );
-    let frame = match output {
-        Ok(frame) => frame,
-        Err(error) => {
-            return Err(error);
-        },
-    };
-    let partial_bytes = match observe_device_memory_bytes(&frame, execution.metrics()) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return Err(error);
-        },
-    };
-    execution.metrics().record_partial_aggregate(input_rows, frame.num_rows() as u64, partial_bytes);
-    Ok(ResidentGpuFrame::with_device_bytes(frame, partial_bytes))
-}
-
-/// DISTINCT aggregates cannot merge per-chunk states. The frames are concatenated and aggregated in
-/// one stage. A single frame skips the concatenation.
-fn execute_compiled_bounded_distinct_aggregate_from_stream(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    aggregate: &AggregateNode,
-    input_schema: &ArrowSchemaRef,
-    output_schema: &ArrowSchemaRef,
-    inputs: Vec<ResidentGpuFrame>,
-) -> Result<ResidentGpuFrame> {
-    let mut frames = inputs;
-    if frames.len() == 1 {
-        let input = frames.pop().expect("single frame checked");
-        let input_bytes = input.device_bytes();
-        return execute_compiled_bounded_aggregate_from_frame(
-            execution,
-            node_id,
-            aggregate,
-            input_schema,
-            output_schema,
-            input.frame,
-            input_bytes,
-        );
-    }
-
-    let first = frames.remove(0);
-    let first_frame = first.frame.into_frame();
-    let concatenated = {
-        let token = match execution_budget_token_for_boundary(
-            execution.context(),
-            execution.device_budget_bytes(),
-            "compiled_aggregate_distinct_stream_concat",
-            "query_engine.bounded.aggregate.distinct_stream_concat.budget_token",
-            "failed to create bounded native distinct aggregate concat budget token",
-        ) {
-            Ok(token) => token,
-            Err(error) => {
-                return Err(error);
-            },
-        };
-        let other_frame_refs = frames.iter().map(|frame| frame.frame.frame()).collect::<Vec<_>>();
-        first_frame.on(token.exec()).concat_many(&other_frame_refs).map_err(|error| {
-            attach_budget_token_failure_facts(
-                cudf_query_error(
-                    "query_engine.bounded.aggregate.distinct_stream_concat",
-                    "failed to concatenate distinct aggregate stream inputs",
-                    error,
-                ),
-                &token,
-            )
-        })
-    };
-    // The distinct aggregate below allocates, so the concatenated inputs cannot wait for end of scope.
-    drop(frames);
-    let concatenated = concatenated.map(GpuDataFrame::new)?;
-    observe_device_memory_bytes(&concatenated, execution.metrics())?;
-    run_budgeted(execution, node_id, "compiled_aggregate_distinct", concatenated, |context, input, token, metrics| {
-        execute_aggregate_with_budget(context, aggregate, input_schema, input, output_schema, token, metrics)
-    })
-}
-
-/// Computes the partial state of one resident frame with no source evidence and no proactive split.
-/// Used for the partitions of a hash-partitioned input (`partitioned.rs`).
-pub(in crate::exec::bounded::aggregate) fn execute_compiled_bounded_partial_aggregate_from_frame(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    aggregate: &AggregateNode,
-    input_schema: &ArrowSchemaRef,
-    output_schema: &ArrowSchemaRef,
-    input: ResidentGpuFrame,
-) -> Result<CommittedPartial> {
-    execute_compiled_bounded_partial_aggregate_from_frame_with_evidence(
-        execution,
-        node_id,
-        aggregate,
-        input_schema,
-        output_schema,
-        input,
-        None,
-    )
-}
-
-/// Computes the partial state of one frame, as one or more committed partials.
-///
-/// A frame whose partial-state bound exceeds the device budget is split in halves first and can
-/// therefore yield more than one partial. The final merge treats them as extra chunks.
-fn execute_compiled_bounded_partial_aggregate_from_frame_with_retry(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    aggregate: &AggregateNode,
-    input_schema: &ArrowSchemaRef,
-    output_schema: &ArrowSchemaRef,
-    input: ResidentGpuFrame,
-    input_evidence: Option<PartialAggregateInputEvidence>,
-) -> Result<Vec<CommittedPartial>> {
-    execute_compiled_bounded_partial_aggregate_from_frame_with_retry_budget(
-        execution,
-        node_id,
-        aggregate,
-        input_schema,
-        output_schema,
-        input,
-        compiled_aggregate_frame_retry_budget(execution.context()),
-        input_evidence,
-    )
-}
-
-/// Splits `input` in halves while its partial-state upper bound exceeds the device budget and
-/// `retry_budget` remains, then computes the partial of each piece.
-///
-/// The sizing bound alone triggers the split, with no allocation failure, retry counter or backoff
-/// involved (see `sizing.rs`). Each level of splitting spends one unit of `retry_budget`, and a
-/// frame with no bound runs whole. Partials come back in input row order. An error from either half
-/// drops the partials already produced for the other.
-#[expect(clippy::too_many_arguments, reason = "partial work preserves its source evidence through split retries")]
-fn execute_compiled_bounded_partial_aggregate_from_frame_with_retry_budget(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    aggregate: &AggregateNode,
-    input_schema: &ArrowSchemaRef,
-    output_schema: &ArrowSchemaRef,
-    input: ResidentGpuFrame,
-    retry_budget: usize,
-    input_evidence: Option<PartialAggregateInputEvidence>,
-) -> Result<Vec<CommittedPartial>> {
-    let upper_bound_bytes = match partial_aggregate_work_reservation_upper_bound_bytes(
-        execution,
-        aggregate,
-        input_schema,
-        output_schema,
-        &input.frame,
-    ) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return Err(error);
-        },
-    };
-    if should_split_compiled_aggregate_stream_frame(execution, &input, upper_bound_bytes, retry_budget) {
-        // A proactive split has no allocation failure behind it: no retry
-        // counter, no backoff, only the cancellation boundary.
-        execution.context().check_cancellation("query_engine.exec.bounded.compiled_aggregate_stream_frame_split")?;
-        let (left, right) = split_compiled_aggregate_stream_frame(execution, node_id, input)?;
-        let mut partials = match execute_compiled_bounded_partial_aggregate_from_frame_with_retry_budget(
-            execution,
-            node_id,
-            aggregate,
-            input_schema,
-            output_schema,
-            left,
-            retry_budget.saturating_sub(1),
-            input_evidence,
-        ) {
-            Ok(partials) => partials,
-            Err(error) => {
-                return Err(error);
-            },
-        };
-        match execute_compiled_bounded_partial_aggregate_from_frame_with_retry_budget(
-            execution,
-            node_id,
-            aggregate,
-            input_schema,
-            output_schema,
-            right,
-            retry_budget.saturating_sub(1),
-            input_evidence,
-        ) {
-            Ok(right_partials) => {
-                partials.extend(right_partials);
-                return Ok(partials);
-            },
-            Err(error) => {
-                return Err(error);
-            },
-        }
-    }
-    execute_compiled_bounded_partial_aggregate_from_frame_with_evidence(
-        execution,
-        node_id,
-        aggregate,
-        input_schema,
-        output_schema,
-        input,
-        input_evidence,
-    )
-    .map(|partial| vec![partial])
-}
-
-/// One partial aggregate under a budget token, with partial-aggregate metrics (input rows, output
-/// rows, state bytes). `input_evidence` is present for source chunks and selects the
-/// `chunk_operator` token boundary; otherwise the boundary is
-/// `compiled_aggregate_partial_state_work`.
-fn execute_compiled_bounded_partial_aggregate_from_frame_with_evidence(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    aggregate: &AggregateNode,
-    input_schema: &ArrowSchemaRef,
-    output_schema: &ArrowSchemaRef,
-    input: ResidentGpuFrame,
-    input_evidence: Option<PartialAggregateInputEvidence>,
-) -> Result<CommittedPartial> {
-    let input_rows = input.frame.num_rows() as u64;
-    let token = match execution_budget_token_for_boundary(
-        execution.context(),
-        execution.device_budget_bytes(),
-        if input_evidence.is_some() { "chunk_operator" } else { "compiled_aggregate_partial_state_work" },
-        "query_engine.bounded.aggregate.compiled_stream_partial.budget_token",
-        "failed to create bounded native compiled stream aggregate budget token",
-    ) {
-        Ok(token) => token,
-        Err(error) => {
-            return Err(error);
-        },
-    };
-    let output = execute_partial_aggregate_with_budget(
-        execution.context(),
-        Some(node_id),
-        aggregate,
-        input_schema,
-        output_schema,
-        input.frame,
-        &token,
-        input_evidence,
-        execution.metrics(),
-    );
-    let frame = match output {
-        Ok(frame) => frame,
-        Err(error) => {
-            return Err(error);
-        },
-    };
-    let partial_bytes = match observe_device_memory_bytes(&frame, execution.metrics()) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return Err(error);
-        },
-    };
-    execution.metrics().record_partial_aggregate(input_rows, frame.num_rows() as u64, partial_bytes);
-    Ok(ResidentGpuFrame::with_device_bytes(frame, partial_bytes))
-}
-
-/// Splits a frame proactively when its partial state can outgrow the budget.
-/// Without a bound the frame runs whole, and a frame of one row never splits.
-fn should_split_compiled_aggregate_stream_frame(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    input: &ResidentGpuFrame,
-    upper_bound_bytes: Option<u64>,
-    retry_budget: usize,
-) -> bool {
-    retry_budget > 0
-        && input.frame.num_rows() > 1
-        && upper_bound_bytes.is_some_and(|bytes| bytes > execution.device_budget_bytes())
-}
-
-/// Levels of proactive splitting allowed: one less than the context's retry attempt limit.
-fn compiled_aggregate_frame_retry_budget(context: &ExecutionContext) -> usize {
-    RetryLimits::of(context).max_attempts - 1
-}
-
-/// Slices a frame at its row midpoint into two owned frames and observes their device bytes. The
-/// source frame is released when the call returns. A frame of fewer than two rows is an invariant
-/// violation.
-fn split_compiled_aggregate_stream_frame(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    input: ResidentGpuFrame,
-) -> Result<(ResidentGpuFrame, ResidentGpuFrame)> {
-    let rows = input.frame.num_rows();
-    let split_at = rows / 2;
-    if split_at == 0 || split_at == rows {
-        return Err(bounded_invariant_violation(
-            "compiled aggregate stream frame cannot be split further",
-            "compiled_aggregate_stream_frame_retry_unsplittable",
-        )
-        .with_fact("node_id", node_id)
-        .with_fact("input_rows", rows));
-    }
-    let source_frame = input.frame.into_frame();
-    let exec_runtime = execution.context().runtime()?;
-    let overrides = exec_runtime.exec();
-    let left = match source_frame.on(overrides).slice(0, split_at) {
-        Ok(left) => left,
-        Err(error) => {
-            return Err(cudf_query_error(
-                "query_engine.bounded.aggregate.stream_frame_split",
-                "failed to split compiled aggregate stream frame",
-                error,
-            )
-            .with_fact("node_id", node_id)
-            .with_fact("split_side", "left")
-            .with_fact("input_rows", rows)
-            .with_fact("split_at", split_at));
-        },
-    };
-    let right_len = rows.saturating_sub(split_at);
-    let right = match source_frame.on(overrides).slice(split_at, right_len) {
-        Ok(right) => right,
-        Err(error) => {
-            return Err(cudf_query_error(
-                "query_engine.bounded.aggregate.stream_frame_split",
-                "failed to split compiled aggregate stream frame",
-                error,
-            )
-            .with_fact("node_id", node_id)
-            .with_fact("split_side", "right")
-            .with_fact("input_rows", rows)
-            .with_fact("split_at", split_at));
-        },
-    };
-    let left = GpuDataFrame::new(left);
-    let right = GpuDataFrame::new(right);
-    let left_bytes = observe_device_memory_bytes(&left, execution.metrics())?;
-    let right_bytes = observe_device_memory_bytes(&right, execution.metrics())?;
-    Ok((ResidentGpuFrame::with_device_bytes(left, left_bytes), ResidentGpuFrame::with_device_bytes(right, right_bytes)))
-}
-
-#[cfg(test)]
-mod tests;

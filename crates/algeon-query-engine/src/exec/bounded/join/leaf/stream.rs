@@ -15,7 +15,7 @@
 //! Retry. A chunk error is retryable only when it is a query-cap rejection
 //! (`QueryMemoryLimitExceeded`, via `is_retryable_chunk_error`); physical device exhaustion and
 //! every other code return unchanged. A retryable failure of a single chunk splits it by row
-//! groups after a backoff, up to `max_attempts` and down to `min_retry_chunk_row_groups`;
+//! groups, up to `max_attempts` and down to `min_retry_chunk_row_groups`;
 //! when no split is left the error carries `chunk_retry_facts`. A multi-chunk batch splits in
 //! two without counting attempts. The retried unit includes the post-decode stages and, in
 //! the push loops, the consumer. A consumer can be called again with the frames of a split
@@ -25,15 +25,20 @@ use std::collections::VecDeque;
 
 use super::{
     BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, ResidentGpuFrame, Result, SourceChunk,
-    SourceChunkBatch, abandon_join_leaf_reads, apply_join_leaf_source_stream_stages,
-    attach_join_source_read_resource_facts, chunk_retry_facts, fill_optional_join_leaf_reads, is_retryable_chunk_error,
-    join_leaf_source_chunk_batches_for_execution, observe_device_memory_bytes, read_join_leaf_source_batch_attempt,
-    read_join_leaf_source_chunk_attempt, record_chunk_retry_error, record_dynamic_filter_reader_predicate_rows,
-    source_chunk_batch_target_bytes, source_chunk_batches, split_retryable_chunk, start_next_required_join_leaf_read,
+    SourceChunkBatch, SourceReadUnit, abandon_join_leaf_reads, apply_join_leaf_source_stream_stages,
+    attach_join_source_read_resource_facts, attach_source_batch_resource_facts, fill_optional_join_leaf_reads,
+    is_retryable_chunk_error, join_leaf_source_chunk_batches_for_execution, observe_device_memory_bytes,
+    read_join_leaf_source_batch_attempt, read_join_leaf_source_chunk_attempt,
+    read_serial::{
+        committed_join_source_chunk_row_groups, read_join_leaf_source_batch_attempt_uncommitted,
+        read_join_leaf_source_chunk_attempt_uncommitted,
+    },
+    record_dynamic_filter_reader_predicate_rows, source_chunk_batch_target_bytes, source_chunk_batches,
+    start_next_required_join_leaf_read,
 };
 use crate::exec::{
     bounded::compiled::{ResidentFrameStreamPayload, ResidentFrameStreamSource},
-    retry::backoff_before_retry,
+    retry::{RetryLimits, RetryWork},
 };
 
 /// Exposes a deferred Parquet leaf as a pull-based resident frame stream.
@@ -60,91 +65,47 @@ pub(in crate::exec::bounded) fn bounded_join_leaf_local_parquet_source_frame_str
         aggregate_num_rows,
         num_columns,
         Box::new(JoinLeafSourceFrameStreamSource {
+            limits: stream_retry_limits(&stream),
             stream,
-            batches: batches.into_iter().map(|batch| (batch, 1)).collect(),
+            work: RetryWork::new(
+                "query_engine.exec.bounded.join_leaf_stream_source_split_retry",
+                batches.into_iter().map(SourceReadUnit::of),
+            ),
         }),
     )
 }
 
 /// Pull source over the planned batches of one leaf stream.
 ///
-/// `batches` pairs each pending batch with its attempt number. A retry split pushes both
-/// children to the front. The next pull yields the first child, and its sibling is not
-/// read until the consumer asks again. The source owns no device frames: a yielded frame
-/// belongs to the consumer, and `release` only discards pending work.
+/// A retry split replaces a batch with its halves. The next pull yields the first half, and
+/// its sibling is not read until the consumer asks again. The source owns no device frames: a
+/// yielded frame belongs to the consumer, and `release` only discards pending work.
 struct JoinLeafSourceFrameStreamSource {
     stream: BoundedJoinLeafLocalParquetSourceStream,
-    batches: VecDeque<(SourceChunkBatch, usize)>,
+    limits: RetryLimits,
+    work: RetryWork<SourceReadUnit>,
 }
 
 impl ResidentFrameStreamSource for JoinLeafSourceFrameStreamSource {
     /// Reads, decodes and applies the stages for the next pending batch on the calling
     /// thread. `None` means every batch was yielded or an earlier pull failed.
-    ///
-    /// A retryable error splits the batch (a singleton chunk counts an attempt) and loops to
-    /// read the first child. A terminal error, or a singleton chunk with no split left,
-    /// clears the pending queue and returns the error; later pulls return `None`.
     fn next_frame(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Option<Result<ResidentGpuFrame>> {
-        loop {
-            let (batch, attempt) = self.batches.pop_front()?;
-            let output = if batch.is_singleton() {
-                read_join_leaf_source_chunk_with_stages(execution, &self.stream, &batch.chunks[0], attempt)
-            } else {
-                read_join_leaf_source_batch_with_stages(execution, &self.stream, &batch)
-            };
-            match output {
-                Ok(frame) => return Some(Ok(frame)),
-                Err(error) if is_retryable_chunk_error(&error) => {
-                    let (left, right, next_attempt) = if batch.is_singleton() {
-                        let chunk = &batch.chunks[0];
-                        record_chunk_retry_error(&error, execution.metrics());
-                        let children = if attempt < self.stream.max_attempts {
-                            split_retryable_chunk(chunk, self.stream.min_retry_chunk_row_groups)
-                        } else {
-                            None
-                        };
-                        let Some((left, right)) = children else {
-                            self.batches.clear();
-                            return Some(Err(chunk_retry_facts(chunk, execution).attach_to_error(error)));
-                        };
-                        (singleton_retry_batch(left), singleton_retry_batch(right), attempt + 1)
-                    } else {
-                        let (left, right) = batch.split_for_retry().expect("non-singleton source batch splits in two");
-                        (left, right, 1)
-                    };
-                    execution.metrics().record_source_chunk_retry();
-                    if let Err(error) = backoff_before_retry(
-                        execution.context(),
-                        "query_engine.exec.bounded.join_leaf_stream_source_split_retry",
-                    ) {
-                        self.batches.clear();
-                        return Some(Err(error));
-                    }
-                    // Retry children are pending work and hold no retained output. Yield one
-                    // before allocating its sibling.
-                    self.batches.push_front((right, next_attempt));
-                    self.batches.push_front((left, next_attempt));
+        let stream = &self.stream;
+        let limits = self.limits;
+        self.work.next(
+            execution,
+            |execution, unit| match unit {
+                SourceReadUnit::Batch(batch) => read_join_leaf_source_batch_with_stages(execution, stream, batch),
+                SourceReadUnit::Chunk { chunk, attempt } => {
+                    read_join_leaf_source_chunk_with_stages(execution, stream, chunk, *attempt)
                 },
-                Err(error) => {
-                    self.batches.clear();
-                    return Some(Err(error));
-                },
-            }
-        }
+            },
+            |execution, unit, error| unit.shrink(execution, error, limits),
+        )
     }
 
     fn release(&mut self, _execution: &mut BoundedExecutionAttempt<'_>) {
-        self.batches.clear();
-    }
-}
-
-/// Wraps a retry child chunk in a one-chunk batch labeled `retry_split` in the metrics.
-fn singleton_retry_batch(chunk: SourceChunk) -> SourceChunkBatch {
-    SourceChunkBatch {
-        batch_index: chunk.chunk_index,
-        estimated_source_read_bytes: chunk.estimated_source_read_bytes,
-        source_batching_reason: "retry_split".to_string(),
-        chunks: vec![chunk],
+        self.work.clear();
     }
 }
 
@@ -180,66 +141,30 @@ where
         &stream.reader_dynamic_filters,
         source_chunk_batch_target_bytes(execution.context().memory_control_policy()),
     );
-    for batch in batches {
-        if batch.is_singleton() {
-            let chunk = batch.chunks.into_iter().next().expect("singleton source batch has one chunk");
-            stream_join_leaf_source_chunk_with_consumer_retry(execution, stream, chunk, 1, consume)?;
-            continue;
-        }
-        match stream_join_leaf_source_batch_or_split_with_consumer(execution, stream, batch, consume) {
-            Ok(()) => {},
-            Err(error) => return Err(error),
-        }
-    }
+    let limits = stream_retry_limits(stream);
+    RetryWork::new(
+        "query_engine.exec.bounded.join_leaf_stream_split_retry",
+        batches.into_iter().map(SourceReadUnit::of),
+    )
+    .run_to_end(
+        execution,
+        |execution, unit| match unit {
+            SourceReadUnit::Batch(batch) => {
+                let output = read_join_leaf_source_batch_with_stages(execution, stream, batch)?;
+                consume(output, execution)
+            },
+            SourceReadUnit::Chunk { chunk, attempt } => {
+                let output = read_join_leaf_source_chunk_with_stages(execution, stream, chunk, *attempt)?;
+                consume(output, execution)
+            },
+        },
+        |execution, unit, error| unit.shrink(execution, error, limits),
+    )?;
     Ok(())
 }
 
-/// Reads one batch and calls `consume` with its frame, splitting the batch on a retryable
-/// error from the read, the stages or `consume` itself.
-///
-/// After a split the first half is read and consumed before the second; `consume` can see
-/// the first half's frame and then fail on the second half. A batch that cannot split
-/// returns its error without retry facts. A cancelled attempt ends the retry at the backoff.
-pub(super) fn stream_join_leaf_source_batch_or_split_with_consumer<F>(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    stream: &BoundedJoinLeafLocalParquetSourceStream,
-    batch: SourceChunkBatch,
-    consume: &mut F,
-) -> Result<()>
-where
-    F: FnMut(ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
-{
-    execution.context().check_cancellation("query_engine.exec.bounded.join_leaf_source_stream_batch_retry")?;
-    if batch.is_singleton() {
-        let chunk = batch.chunks.into_iter().next().expect("singleton source batch has one chunk");
-        return stream_join_leaf_source_chunk_with_consumer_retry(execution, stream, chunk, 1, consume);
-    }
-    match stream_join_leaf_source_batch_with_consumer(execution, stream, &batch, consume) {
-        Ok(()) => Ok(()),
-        Err(error) if is_retryable_chunk_error(&error) => {
-            execution.metrics().record_source_chunk_retry();
-            let Some((left, right)) = batch.split_for_retry() else {
-                return Err(error);
-            };
-            backoff_before_retry(execution.context(), "query_engine.exec.bounded.join_leaf_stream_batch_split_retry")?;
-            stream_join_leaf_source_batch_or_split_with_consumer(execution, stream, left, consume)?;
-            stream_join_leaf_source_batch_or_split_with_consumer(execution, stream, right, consume)
-        },
-        Err(error) => Err(error),
-    }
-}
-
-pub(super) fn stream_join_leaf_source_batch_with_consumer<F>(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    stream: &BoundedJoinLeafLocalParquetSourceStream,
-    batch: &SourceChunkBatch,
-    consume: &mut F,
-) -> Result<()>
-where
-    F: FnMut(ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
-{
-    let output = read_join_leaf_source_batch_with_stages(execution, stream, batch)?;
-    consume(output, execution)
+pub(super) fn stream_retry_limits(stream: &BoundedJoinLeafLocalParquetSourceStream) -> RetryLimits {
+    RetryLimits { max_attempts: stream.max_attempts, min_split_row_groups: stream.min_retry_chunk_row_groups }
 }
 
 fn read_join_leaf_source_batch_with_stages(
@@ -253,121 +178,63 @@ fn read_join_leaf_source_batch_with_stages(
     apply_join_leaf_source_stream_stages(execution, stream, input)
 }
 
-/// Retry stays inside this private work boundary. A successful decode does
-/// not publish source commitment before its consumer has produced output.
-///
-/// `consume` receives each chunk piece with its attempt number. Returns the row groups the
-/// pieces cover, summed across any retry split, for the caller to commit once its own
-/// partials are committed. An error means no piece may be treated as committed; pieces that
-/// `consume` already accepted before a later piece failed are the consumer's to discard.
-pub(super) fn execute_uncommitted_source_chunk<F>(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    stream: &BoundedJoinLeafLocalParquetSourceStream,
-    chunk: SourceChunk,
-    attempt: usize,
-    consume: &mut F,
-) -> Result<u64>
-where
-    F: FnMut(&SourceChunk, usize, ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
-{
-    execute_source_chunk_with_consumer_retry(execution, stream, chunk, attempt, consume, false)
+/// One uncommitted read of a source batch after the stream's stages.
+pub(in crate::exec::bounded) struct UncommittedSourceRead {
+    pub(in crate::exec::bounded) rows: ResidentGpuFrame,
+    /// Rows and device bytes the reader produced, before the stages.
+    pub(in crate::exec::bounded) decoded_rows: u64,
+    pub(in crate::exec::bounded) decoded_bytes: u64,
+    pub(in crate::exec::bounded) row_groups: u64,
 }
 
-/// Reads `chunk`, applies the stages and calls `consume`; on a retryable error splits the
-/// chunk and runs both halves through this function at `attempt + 1`.
-///
-/// `commit_decode` chooses who records the source chunk commit. When true, the commit is
-/// recorded right after each decode, before the stages and `consume` run; a retry of that
-/// piece records its row groups again. When false the caller records the commit after
-/// its own partials are committed. With no split left, the error gains `chunk_retry_facts`.
-fn execute_source_chunk_with_consumer_retry<F>(
+/// Reads `batch` and applies the stages. The caller records the source commit once the output of
+/// its own work is committed, because a batch that fails later is read again.
+pub(super) fn read_uncommitted_source_batch(
     execution: &mut BoundedExecutionAttempt<'_>,
     stream: &BoundedJoinLeafLocalParquetSourceStream,
-    chunk: SourceChunk,
+    batch: &SourceChunkBatch,
     attempt: usize,
-    consume: &mut F,
-    commit_decode: bool,
-) -> Result<u64>
-where
-    F: FnMut(&SourceChunk, usize, ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
-{
-    let result = super::read_serial::read_join_leaf_source_chunk_attempt_uncommitted(
-        execution,
-        &stream.source,
-        stream.node_id,
-        &chunk,
-        &stream.reader_dynamic_filters,
-        attempt,
-        stream.max_attempts,
-        if commit_decode { "join_source_read" } else { "source_chunk_read" },
-    )
-    .and_then(|(frame, bytes)| {
-        // Materialized/pull join callers commit each decoded retry piece;
-        // aggregate work defers this fact until its private partials commit.
-        if commit_decode {
-            execution
-                .metrics()
-                .record_source_chunk_commit(super::read_serial::committed_join_source_chunk_row_groups(&chunk));
-        }
-        apply_join_leaf_source_stream_stages(execution, stream, ResidentGpuFrame::with_device_bytes(frame, bytes))
+) -> Result<UncommittedSourceRead> {
+    const READ_BOUNDARY: &str = "source_chunk_read";
+    let read = match batch.chunks.as_slice() {
+        [chunk] => read_join_leaf_source_chunk_attempt_uncommitted(
+            execution,
+            &stream.source,
+            stream.node_id,
+            chunk,
+            &stream.reader_dynamic_filters,
+            attempt,
+            stream.max_attempts,
+            READ_BOUNDARY,
+        ),
+        _ => read_join_leaf_source_batch_attempt_uncommitted(
+            execution,
+            &stream.source,
+            batch,
+            &stream.reader_dynamic_filters,
+            READ_BOUNDARY,
+        ),
+    };
+    read.and_then(|(frame, decoded_bytes)| {
+        let decoded_rows = frame.num_rows() as u64;
+        let row_groups = batch.chunks.iter().map(committed_join_source_chunk_row_groups).sum();
+        let input = ResidentGpuFrame::with_device_bytes(frame, decoded_bytes);
+        let rows = apply_join_leaf_source_stream_stages(execution, stream, input)?;
+        Ok(UncommittedSourceRead { rows, decoded_rows, decoded_bytes, row_groups })
     })
-    .and_then(|frame| consume(&chunk, attempt, frame, execution));
-    match result {
-        Ok(()) => Ok(super::read_serial::committed_join_source_chunk_row_groups(&chunk)),
-        Err(error) if is_retryable_chunk_error(&error) => {
-            record_chunk_retry_error(&error, execution.metrics());
-            if attempt < stream.max_attempts
-                && let Some((left, right)) = split_retryable_chunk(&chunk, stream.min_retry_chunk_row_groups)
-            {
-                execution.metrics().record_source_chunk_retry();
-                backoff_before_retry(execution.context(), "query_engine.exec.bounded.join_leaf_stream_split_retry")?;
-                let left = execute_source_chunk_with_consumer_retry(
-                    execution,
-                    stream,
-                    left,
-                    attempt + 1,
-                    consume,
-                    commit_decode,
-                )?;
-                let right = execute_source_chunk_with_consumer_retry(
-                    execution,
-                    stream,
-                    right,
-                    attempt + 1,
-                    consume,
-                    commit_decode,
-                )?;
-                return Ok(left.saturating_add(right));
-            }
-            Err(chunk_retry_facts(&chunk, execution).attach_to_error(error))
-        },
-        Err(error) => Err(error),
-    }
+    .map_err(|error| {
+        attach_source_batch_resource_facts(
+            error,
+            batch,
+            READ_BOUNDARY,
+            attempt,
+            stream.max_attempts,
+            execution.metrics(),
+        )
+    })
 }
 
-/// Single-chunk push with the split retry; the commit is recorded at decode time.
-pub(super) fn stream_join_leaf_source_chunk_with_consumer_retry<F>(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    stream: &BoundedJoinLeafLocalParquetSourceStream,
-    chunk: SourceChunk,
-    attempt: usize,
-    consume: &mut F,
-) -> Result<()>
-where
-    F: FnMut(ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
-{
-    execute_source_chunk_with_consumer_retry(
-        execution,
-        stream,
-        chunk,
-        attempt,
-        &mut |_, _, frame, execution| consume(frame, execution),
-        true,
-    )?;
-    Ok(())
-}
-
-/// One attempt at one chunk for the pull stream: cancellation check, read, then stages.
+/// One attempt at one chunk: cancellation check, read, then stages.
 /// The read records the source chunk commit; retry belongs to the caller.
 fn read_join_leaf_source_chunk_with_stages(
     execution: &mut BoundedExecutionAttempt<'_>,

@@ -5,15 +5,16 @@ use query_runtime::observability::SourceReadFact;
 
 use super::{
     BoundedExecutionAttempt, BoundedSourceBatchingPolicy, ExecutionContext, GpuDataFrame, LocalParquetSource, NodeId,
-    QueryError, ResidentGpuFrame, Result, ScheduledLocalParquetReadOutput, SourceChunk, chunk_retry_facts,
-    cudf_query_error,
-    execution::{reported_source_chunk_read_row_groups, source_chunk_batch_static_read_row_groups},
-    is_retryable_chunk_error, observe_device_memory_bytes, plan_source_chunk_batches, read_local_parquet_chunk,
-    read_local_parquet_chunk_batch, record_chunk_retry_error, split_retryable_chunk,
+    QueryError, ResidentGpuFrame, Result, ScheduledLocalParquetReadOutput, SourceChunk, SourceReadUnit,
+    cudf_query_error, observe_device_memory_bytes, plan_source_chunk_batches, read_local_parquet_chunk,
+    read_local_parquet_chunk_batch,
 };
 use crate::{
     chunk::SourceChunkBatch,
-    exec::retry::{RetryLimits, backoff_before_retry},
+    exec::{
+        retry::{RetryLimits, RetryWork},
+        source::observed_chunk_row_group_count,
+    },
     rapids_backend::rapids_analysis_context,
 };
 
@@ -80,124 +81,20 @@ fn read_local_parquet_chunks_serial(
     memory_boundary: &'static str,
 ) -> Result<Vec<ScheduledLocalParquetReadOutput>> {
     let batches = generic_source_chunk_batches(execution.context(), source, chunks);
-    let mut outputs = Vec::with_capacity(batches.len());
-    for batch in batches {
-        execution.context().check_cancellation("query_engine.exec.bounded.serial_source_chunk")?;
-        match read_local_parquet_source_batch_or_split(execution, source, batch, memory_boundary) {
-            Ok(mut batch_outputs) => outputs.append(&mut batch_outputs),
-            Err(error) => {
-                return Err(error);
-            },
-        }
-    }
-    Ok(outputs)
-}
-
-/// Reads one batch, or on a retryable failure splits it and reads the halves.
-///
-/// A batch splits into smaller batches first and only a singleton batch
-/// splits its chunk by row group. The chunk attempt counter therefore starts
-/// at 1 when a batch degrades to single chunks; batch splitting shrinks the
-/// read without consuming the chunk's own retry budget. A batch that cannot
-/// split returns the original error.
-fn read_local_parquet_source_batch_or_split(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    source: &LocalParquetSource,
-    batch: SourceChunkBatch,
-    memory_boundary: &'static str,
-) -> Result<Vec<ScheduledLocalParquetReadOutput>> {
-    execution.context().check_cancellation("query_engine.exec.bounded.serial_source_chunk_batch_retry")?;
-    let RetryLimits { max_attempts, min_split_row_groups: min_retry_chunk_row_groups } =
-        RetryLimits::of(execution.context());
-    if batch.is_singleton() {
-        let chunk = batch.chunks.first().expect("singleton source batch has one chunk").clone();
-        return read_local_parquet_chunk_required_only_or_split(
+    let limits = RetryLimits::of(execution.context());
+    RetryWork::new("query_engine.exec.bounded.serial_source_chunk_retry", batches.into_iter().map(SourceReadUnit::of))
+        .run_to_end(
             execution,
-            source,
-            chunk,
-            memory_boundary,
-            1,
-            max_attempts,
-            min_retry_chunk_row_groups,
-        );
-    }
-    match read_local_parquet_chunk_batch_required_only_no_commit(execution, source, &batch, memory_boundary) {
-        Ok(output) => {
-            execution.record_source_read(SourceReadFact::ChunkCommitted {
-                chunk_count: batch.chunk_count() as u64,
-                row_groups: batch.row_group_count() as u64,
-            });
-            Ok(vec![output])
-        },
-        Err(error) if is_retryable_chunk_error(&error) => {
-            record_chunk_retry_error(&error, execution.metrics());
-            execution.record_source_read(SourceReadFact::ChunkRetried);
-            let Some((left, right)) = batch.split_for_retry() else {
-                return Err(error);
-            };
-            backoff_before_retry(execution.context(), "query_engine.exec.bounded.source_read_batch_split_retry")?;
-            let mut outputs = read_local_parquet_source_batch_or_split(execution, source, left, memory_boundary)?;
-            match read_local_parquet_source_batch_or_split(execution, source, right, memory_boundary) {
-                Ok(mut right_outputs) => {
-                    outputs.append(&mut right_outputs);
-                    Ok(outputs)
+            |execution, unit| match unit {
+                SourceReadUnit::Batch(batch) => {
+                    read_local_parquet_chunk_batch_required_only(execution, source, batch, memory_boundary)
                 },
-                Err(error) => Err(error),
-            }
-        },
-        Err(error) => Err(error),
-    }
-}
-
-fn read_local_parquet_chunk_required_only_or_split(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    source: &LocalParquetSource,
-    chunk: SourceChunk,
-    memory_boundary: &'static str,
-    attempt: usize,
-    max_attempts: usize,
-    min_retry_chunk_row_groups: usize,
-) -> Result<Vec<ScheduledLocalParquetReadOutput>> {
-    execution.context().check_cancellation("query_engine.exec.bounded.serial_source_chunk_retry")?;
-    match read_local_parquet_chunk_required_only(execution, source, &chunk, memory_boundary) {
-        Ok(output) => Ok(vec![output]),
-        Err(error) if is_retryable_chunk_error(&error) => {
-            record_chunk_retry_error(&error, execution.metrics());
-            if attempt < max_attempts
-                && let Some((left, right)) = split_retryable_chunk(&chunk, min_retry_chunk_row_groups)
-            {
-                execution.record_source_read(SourceReadFact::ChunkRetried);
-                backoff_before_retry(execution.context(), "query_engine.exec.bounded.serial_source_chunk_split_retry")?;
-                let mut outputs = read_local_parquet_chunk_required_only_or_split(
-                    execution,
-                    source,
-                    left,
-                    memory_boundary,
-                    attempt + 1,
-                    max_attempts,
-                    min_retry_chunk_row_groups,
-                )?;
-                match read_local_parquet_chunk_required_only_or_split(
-                    execution,
-                    source,
-                    right,
-                    memory_boundary,
-                    attempt + 1,
-                    max_attempts,
-                    min_retry_chunk_row_groups,
-                ) {
-                    Ok(mut right_outputs) => {
-                        outputs.append(&mut right_outputs);
-                        Ok(outputs)
-                    },
-                    Err(error) => Err(error),
-                }
-            } else {
-                Err(chunk_retry_facts(&chunk, execution).attach_to_error(error))
-            }
-        },
-        Err(error) => Err(error),
-    }
+                SourceReadUnit::Chunk { chunk, .. } => {
+                    read_local_parquet_chunk_required_only(execution, source, chunk, memory_boundary)
+                },
+            },
+            |execution, unit, error| unit.shrink(execution, error, limits),
+        )
 }
 
 fn read_local_parquet_chunk_required_only(
@@ -219,16 +116,14 @@ fn read_local_parquet_chunk_required_only(
     let observed_bytes = observe_device_memory_bytes(&frame, execution.metrics())?;
     let output =
         ScheduledLocalParquetReadOutput { chunk: chunk.clone(), frame, observed_bytes, observed_row_group_count: None };
-    let committed_row_groups = reported_source_chunk_read_row_groups(chunk, None);
+    let committed_row_groups = observed_chunk_row_group_count(chunk).unwrap_or_else(|| chunk.row_group_count()) as u64;
     execution.record_source_read(SourceReadFact::ChunkCommitted { chunk_count: 1, row_groups: committed_row_groups });
     Ok(output)
 }
 
-/// Decodes a whole batch in one reader call without recording a commit.
-/// Callers that may still split or retry the batch record the commit
-/// themselves once the output is final. The returned output is attributed to
-/// the batch's first chunk, the one the retry facts name.
-pub(in crate::exec::bounded) fn read_local_parquet_chunk_batch_required_only_no_commit(
+/// Decodes a whole batch in one reader call and records its commit. The returned output is
+/// attributed to the batch's first chunk, the one the retry facts name.
+fn read_local_parquet_chunk_batch_required_only(
     execution: &mut BoundedExecutionAttempt<'_>,
     source: &LocalParquetSource,
     batch: &SourceChunkBatch,
@@ -237,28 +132,26 @@ pub(in crate::exec::bounded) fn read_local_parquet_chunk_batch_required_only_no_
     for _chunk in &batch.chunks {
         execution.record_source_read(SourceReadFact::ChunkAttempted);
     }
-    let source_token_budget = execution.device_budget_bytes();
-    let frame = match read_local_parquet_chunk_batch(
+    let frame = read_local_parquet_chunk_batch(
         execution.context(),
         source,
         batch,
-        source_token_budget,
+        execution.device_budget_bytes(),
         memory_boundary,
         0,
         execution.metrics(),
-    ) {
-        Ok(frame) => frame,
-        Err(error) => {
-            return Err(error);
-        },
-    };
+    )?;
     let observed_bytes = observe_device_memory_bytes(&frame, execution.metrics())?;
-    let first_chunk = batch.chunks.first().expect("source chunk batch is non-empty");
+    execution.record_source_read(SourceReadFact::ChunkCommitted {
+        chunk_count: batch.chunk_count() as u64,
+        row_groups: batch.row_group_count() as u64,
+    });
+    let observed_row_groups = batch.chunks.iter().map(observed_chunk_row_group_count).sum::<Option<usize>>();
     Ok(ScheduledLocalParquetReadOutput {
-        chunk: first_chunk.clone(),
+        chunk: batch.chunks.first().expect("source chunk batch is non-empty").clone(),
         frame,
         observed_bytes,
-        observed_row_group_count: source_chunk_batch_static_read_row_groups(batch),
+        observed_row_group_count: observed_row_groups.map(|count| count as u64),
     })
 }
 

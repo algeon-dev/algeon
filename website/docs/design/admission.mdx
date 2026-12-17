@@ -128,8 +128,13 @@ other lanes' frees have not run on the device yet, waits for the device and
 retries once after the pool releases its unused memory. Chunking can reduce live intermediates. When the cap rejects an
 allocation while a source chunk is read, staged through the filters and
 projections that run on it, or partitioned for an aggregate, the chunk splits
-in half by row group and runs again, up to the configured retry attempts. An
-input, hash table or result that cannot fit can still fail. A projection of a
+in half by row group and runs again, up to the configured retry attempts.
+Join output slices, top-k merges and final merges shrink the same way. Before
+the smaller unit runs, the operator waits until another lane or scheduled
+source read of the same attempt finishes, when one is running, because within
+one attempt only finished work returns memory to the grant. With none running,
+it retries at once. An input, hash table or result that cannot fit can still
+fail. A projection of a
 source larger than the cap fails at the last chunk read, because the device
 result is complete before egress copies it to the client. Native execution
 does not provide general disk spilling.
@@ -148,32 +153,47 @@ rejects a kept table, that partition and the ones after it keep none. The
 tables are released with the build partitions when the probe stream ends,
 stops early or fails, and their charge returns to the attempt then.
 
-A grouped aggregate keeps input until a merge consumes it. When it partitions a
-Parquet source or a stream of resident frames by group key, it keeps each
-partition's slices until they reach the partition batch size, an eighth of the
-grant clamped to between 64 MiB and 1 GiB, and aggregates the remaining slices
-when its input ends. A stream whose frames are produced on demand is first held
-whole, frame by frame, until it ends or the quarter refuses the next frame, as
-a streaming join build holds whole chunks; the held frames then supply the
-input size and are partitioned in order. The number of partitions divides the
-estimated input by the aggregate partition target, a thirty-second of the grant
-clamped to between 128 MiB and 1 GiB. A stream that ended while held is
-measured; otherwise the held frames are scaled to the rows the producer
-declared. When the partial state of the first input's rows can be larger than
-those rows, for example COUNT or AVG state beside narrow keys, the estimate
-grows by that ratio, because a partition holds its input and produces that
-state. A group-only aggregate keeps the input estimate, and a first input that
-its aggregate reduces whole counts its partial instead. The final merge keeps
-each partition's partial results until they reach 16 partials or the larger of
-one target and the partition's merged state. Held input carries no charge up to
-a smaller amount. For the partitioned input, held frames and slices together,
-it is the partition batch size; for the final merge it is the larger of an
-eighth of the target and the merged state. Held input beyond that amount counts
-toward the quarter, and a staged frame's slices take the place of its bytes in
-that count. When the quarter is full, the partitioned input aggregates every
-partition and the final merge merges that partition at once. The charge returns
-when a merge consumes the held input, or when the aggregate fails or is
-dropped. The merged state is the aggregate's result and carries no charge.
+A grouped aggregate keeps input rows and partial states until a later step
+consumes them. It samples the group keys of a source batch or resident frame.
+When at most half of the sampled keys are distinct, it aggregates the batch
+whole and partitions the resulting state by key. Otherwise it partitions the
+rows themselves, and the slices of each partition wait until they reach the
+partition batch size, an eighth of the grant clamped to between 64 MiB and
+1 GiB, or until the input ends. Batches that shrink by half are followed by
+more whole aggregates without a sample. After a sample chose partitioning, the
+number of batches until the next sample doubles each time.
+
+The first batch with rows fixes how many partitions the input rows are cut
+into. The other lanes may already run by then, and the coordinator partitions
+what their first batches return. The count divides the estimated input by the aggregate partition target,
+a thirty-second of the grant clamped to between 128 MiB and 1 GiB, and stays
+within the full partition batches that the uncharged bytes and the quarter
+hold together. More partitions would only make each batch smaller. For a
+Parquet source, the estimate scales the first batch, measured after its filters
+and projections, to the planned bytes of the whole source. For a stream of
+resident frames, the aggregate first pulls frames up to one partition batch
+size and measures them, because the rows a join declares can differ from the
+rows it returns by any factor. When the partial state of the first rows can be
+larger than those rows, for example COUNT or AVG state beside narrow keys, the
+estimate grows by that ratio, because a partition holds its input and produces
+that state.
+
+Partial states start with as many partitions as the input rows, or, when the
+first batch was aggregated whole, with the count that its state gives when
+scaled to the whole input. The final merge keeps each partition's partial
+states until they reach 16 partials or the larger of one target and the
+partition's merged state. When a merged state passes twice the target, or the
+cap still rejects a merge of the fewest states, the number of partitions rises
+and all states are partitioned again.
+
+Waiting rows carry no charge up to the partition batch size, and the partial
+states of one partition carry none up to the larger of an eighth of the target
+and its merged state. What waits beyond that amount counts toward the quarter.
+When the quarter is full, the aggregate takes the partition with the most
+waiting bytes and reduces it, until the rest fits, and the final merge merges
+the partition that asked for more. The charge returns when a step consumes the
+batches, or when the aggregate fails or is dropped. The merged state is the
+aggregate's result and carries no charge.
 
 The same quarter of the grant bounds the build chunks that a
 [streaming join build](./gpu-execution.mdx#partitioned-joins) holds whole while

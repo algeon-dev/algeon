@@ -2,8 +2,8 @@
 
 pub(crate) use query_planning::chunk::{
     SourceChunk, SourceChunkBatch, SourceChunkPlan, annotate_source_chunk_batching_reasons,
-    decimal::object_store_decimal_reader_predicate_requires_footer_contract, plan_source_chunk_batches,
-    plan_source_chunk_batches_with_row_cap, source_file_for_chunk,
+    decimal::object_store_decimal_reader_predicate_requires_footer_contract, next_source_chunk_batch,
+    plan_source_chunk_batches, source_file_for_chunk,
 };
 
 #[cfg(any(test, feature = "test-hooks"))]

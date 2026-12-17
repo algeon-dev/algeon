@@ -62,7 +62,10 @@ use super::{
     slice_partition_join_side_range, split_partitioned_join_side, stream_bounded_join_leaf_local_parquet_source_serial,
     validate_partitioned_hash_equi_join, with_partition_side,
 };
-use crate::exec::bounded::{compiled::lanes::AggregateLaneDispatch, join::hash::build_bounded_hash_join};
+use crate::exec::bounded::{
+    compiled::lanes::{AggregateLaneDispatch, LaneHandoff, LaneOutput},
+    join::hash::build_bounded_hash_join,
+};
 
 /// Joins two resident sides partition by partition and concatenates the partition outputs into one
 /// frame.
@@ -1015,7 +1018,10 @@ impl PartitionedHashEquiJoinProbeStreamSource {
             match pending.next_partitioned(execution, plan, &self.probe_keys) {
                 Ok(Some(output)) => output,
                 Ok(None) => unreachable!("a drained probe chunk is released after its final partitioning result"),
-                Err(error) => return Some(Err(error)),
+                Err(error) => {
+                    self.pending_probe_chunk = None;
+                    return Some(Err(error));
+                },
             };
         if pending.is_drained() {
             self.pending_probe_chunk = None;
@@ -1170,6 +1176,13 @@ struct PartitionedProbeWorkState {
 /// One lane's chunk: its output frames, its counters, and the slices it deferred for the
 /// coordinator.
 type PartitionedProbeChunkOutput = (Vec<ResidentGpuFrame>, StreamedPartitionedJoinSummary, Option<DeferredProbeSlices>);
+
+impl LaneOutput for PartitionedProbeChunkOutput {
+    fn move_to_coordinator(self, handoff: &LaneHandoff<'_>) -> Result<Self> {
+        let (frames, summary, exported) = self;
+        Ok((frames.move_to_coordinator(handoff)?, summary, exported.move_to_coordinator(handoff)?))
+    }
+}
 
 /// Minimal Send+Sync view of a split partitioned build shared across lanes.
 ///

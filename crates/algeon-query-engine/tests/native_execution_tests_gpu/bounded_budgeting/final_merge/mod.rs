@@ -45,7 +45,7 @@ fn bounded_native_query_executes_global_final_merge_with_consistent_state_schema
 
     let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
         device_budget_bytes: 4_000_000,
-        max_source_chunk_bytes: 1024 * 1024,
+        max_source_chunk_bytes: 1,
         max_row_groups_per_chunk: 1,
         max_retry_attempts: 3,
         min_retry_chunk_row_groups: 1,
@@ -122,10 +122,8 @@ fn bounded_native_query_merges_high_cardinality_partials_incrementally_under_the
         .iter()
         .find(|decision| decision.facts.contains_key("partitioned_merge_partition_count"))
         .expect("partitioned final merge strategy row");
-    assert_eq!(final_merge.facts.get("partitioned_merge_incremental").map(String::as_str), Some("true"));
     assert!(
-        final_merge.facts.get("partitioned_merge_incremental_flushes").and_then(|value| value.parse::<u64>().ok())
-            > Some(1),
+        final_merge.facts.get("partitioned_merge_folds").and_then(|value| value.parse::<u64>().ok()) > Some(1),
         "{:?}",
         final_merge.facts
     );
@@ -201,19 +199,19 @@ fn bounded_native_query_merges_high_cardinality_partials_incrementally_under_the
     let (output, _, _) = outcome.into_parts();
     let error = output.err().expect("full final-output concatenation exceeds the same cap");
     assert_eq!(error.code(), QueryErrorCode::QueryMemoryLimitExceeded);
-    assert_eq!(error.operation(), "query_engine.final_merge.partitioned_output_concat");
+    let memory = error.context().memory.as_ref().expect("budget evidence of the failed concatenation");
+    assert_eq!(memory.boundary, "partitioned_final_aggregate_output_concat");
     assert_attempt_domain_released(admitted.context.context());
     admitted.finish();
 
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// A grouped aggregate over the streamed join output whose groups each reduce eight rows, above
-/// the local-reduction bound and below distinct input, holds the pulled frames and then raw
-/// partition slices. Under a cap whose quarter is smaller than the raw input, the retained-state
-/// ledger refuses the frame hold, the partition count comes from the held frames scaled to the
-/// declared rows, every partition is aggregated whenever a refused hold leaves no room, and the
-/// attempt stays under the cap with exact sums and counts.
+/// The groups of this streamed join output each reduce eight rows that lie far apart, so the frames
+/// are cut by their keys and the slices wait for their partition. The cap's quarter is smaller than
+/// the raw input. The retained-state share therefore refuses some of the waiting slices, their
+/// partitions are aggregated before the input ends, and the attempt stays under the cap with exact
+/// sums and counts.
 #[test]
 fn bounded_native_query_holds_reducing_partitions_within_the_retained_state_share() {
     let dir = unique_temp_dir("query-engine-bounded-reducing-partition-holds");
@@ -262,12 +260,10 @@ fn bounded_native_query_holds_reducing_partitions_within_the_retained_state_shar
                 .flatten()
         })
         .expect("group-key partition aggregates");
-    // The ledger refuses the frame hold before the stream ends. The held frames, scaled to the
-    // join's declared probe rows, estimate the whole 128 MiB input, and its SUM, COUNT and AVG
-    // state, about 2.5 times the rows, needs three 128 MiB partitions.
-    assert_eq!(partition_count, 3);
-    // A refused hold aggregates the partitions before the input ends, so some partition is
-    // aggregated more than once.
+    // The frames pulled first pass 64 MiB, and their SUM, COUNT and AVG state, about 2.5 times the
+    // rows, needs two 128 MiB partitions.
+    assert_eq!(partition_count, 2);
+    // Some partition is aggregated before the input ends and again at the end.
     assert!(metrics.partial_aggregate_count > partition_count, "{metrics:?}");
 
     let QueryOutput::HostArrow(batch) = output else { panic!("host output") };
@@ -276,8 +272,8 @@ fn bounded_native_query_holds_reducing_partitions_within_the_retained_state_shar
     let sums = int64_array(&batch, 1);
     let counts = int64_array(&batch, 2);
     assert!((0..batch.num_rows()).all(|row| {
-        let first = keys.value(row) * rows_per_key as i64;
-        let expected_sum = (first..first + rows_per_key as i64).map(|input_row| input_row % 7).sum::<i64>();
+        let groups = batch.num_rows() as i64;
+        let expected_sum = (0..rows_per_key as i64).map(|copy| (keys.value(row) + copy * groups) % 7).sum::<i64>();
         sums.value(row) == expected_sum && counts.value(row) == rows_per_key as i64
     }));
     admitted.finish();
@@ -329,7 +325,7 @@ fn bounded_grouped_aggregate_splits_wide_partials_without_resource_retries() {
     // groups keep the measured partials far below the cap.
     let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
         device_budget_bytes: 1_500_000,
-        max_source_chunk_bytes: 1024 * 1024,
+        max_source_chunk_bytes: 1,
         max_row_groups_per_chunk: 1,
         max_retry_attempts: 3,
         min_retry_chunk_row_groups: 1,

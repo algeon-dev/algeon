@@ -4,6 +4,7 @@
 #include "test_support_internal.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/column/column_stream.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
@@ -124,6 +125,16 @@ class native_column_handle_state final : public cudf_column_handle_state {
   [[nodiscard]] std::optional<cudf_handle_provenance> destroy_provenance() const noexcept override
   {
     return _provenance;
+  }
+
+  // `cudf::rebind_stream` releases the column's contents and rebuilds it, and
+  // `column::release()` already terminates when its host allocation fails.
+  // Running the rebuild noexcept extends that to the column objects the
+  // rebuild allocates, so no reported failure leaves `_column` half moved.
+  void rebind_stream(cuda::stream_ref stream, std::shared_ptr<void> stream_lifetime) noexcept override
+  {
+    _column                     = cudf::rebind_stream(std::move(*_column), stream);
+    _provenance.stream_lifetime = std::move(stream_lifetime);
   }
 
   std::unique_ptr<cudf::column> release_native_column() override { return std::move(_column); }

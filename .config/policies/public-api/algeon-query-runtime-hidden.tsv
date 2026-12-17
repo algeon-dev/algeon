@@ -46,8 +46,13 @@ query_runtime::observability::recorder::handle::RuntimeObservationHandle::record
 query_runtime::observability::recorder::handle::RuntimeObservationHandle::record_with_context_timestamped	cross-crate	query-runtime observability::recorder::handle	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::observability::recorder::owner::RuntimeObservationOwner::with_attempt_report_provider	test-hooks	query-runtime observability::recorder::owner	tests: algeon-datafusion	delete once no test or tool names it
 query_runtime::observability::recorder::session::RuntimeObservationSession::with_unavailable_source_location_test_key	test-hooks	query-runtime observability::recorder::session	tests: algeon-query-engine	delete once no test or tool names it
+query_runtime::runtime::AttemptBatchStore	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_runtime::runtime::AttemptBatchUsage	cross-crate	query-runtime runtime	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_runtime::runtime::AttemptJob	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::AttemptStreamProviderRoute	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::AttemptWorkLease	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_runtime::runtime::HoldCharge	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_runtime::runtime::HoldShare	cross-crate	query-runtime runtime	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::PoolBlockingWork	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::QueryService	test-hooks	query-runtime runtime	tests: algeon-query-engine, algeon-query-runtime	delete once no test or tool names it
 query_runtime::runtime::RetryFacts	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
@@ -55,6 +60,7 @@ query_runtime::runtime::RuntimeObservationBuildError	test-hooks	query-runtime ru
 query_runtime::runtime::RuntimeObservedExecutionContext	test-hooks	query-runtime runtime	tests: algeon-query-engine	delete once no test or tool names it
 query_runtime::runtime::S3ObjectStoreKey	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::StandaloneConfig	test-hooks	query-runtime runtime	tests: algeon-datafusion, algeon-query-engine	delete once no test or tool names it
+query_runtime::runtime::StoredBatch	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::SupervisedWorker	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::SupervisedWorkerJoin	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::allocator_correlation::CacheScopeCorrelationGuard::finish	cross-crate	query-runtime runtime::allocator_correlation	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
@@ -100,12 +106,14 @@ query_runtime::runtime::cache::resident_graph::GpuResidentGraphPreparationPin	cr
 query_runtime::runtime::cache::resident_graph::GpuResidentGraphTransposition	cross-crate	query-runtime runtime::cache::resident_graph	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::context::ExecutionContext::attempt_id	cross-crate	query-runtime runtime::context	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::context::ExecutionContext::attempt_stream_provider_route	cross-crate	query-runtime runtime::context	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_runtime::runtime::context::ExecutionContext::begin_attempt_job	cross-crate	query-runtime runtime::context	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::context::ExecutionContext::begin_cache_scope_allocator_correlation	cross-crate	query-runtime runtime::context	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::context::ExecutionContext::begin_runtime_execution_observation	cross-crate	query-runtime runtime::context	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::context::ExecutionContext::resident_graph_cache	cross-crate	query-runtime runtime::context	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::context::ExecutionContext::resident_source_cache	cross-crate	query-runtime runtime::context	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::context::ExecutionContext::retain_resident_output_owner	cross-crate	query-runtime runtime::context	prod: algeon-datafusion, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::context::ExecutionContext::synchronize_stream	cross-crate	query-runtime runtime::context	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_runtime::runtime::context::ExecutionContext::wait_for_attempt_job_end	cross-crate	query-runtime runtime::context	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::context::ExecutionContext::with_runtime_execution_scope	cross-crate	query-runtime runtime::context	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::context::ExecutionContext::with_runtime_observation_handle	cross-crate	query-runtime runtime::context	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::context::admitted::ExecutionContext::validate_admitted_plan_capabilities_with_gpu_inputs	cross-crate	query-runtime runtime::context::admitted	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it

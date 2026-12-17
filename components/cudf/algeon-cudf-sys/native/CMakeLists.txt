@@ -59,7 +59,7 @@ if(CUDF_RUST_ENABLE_CLANG_TIDY)
   endfunction()
 endif()
 
-rapids_find_package(CUDAToolkit REQUIRED)
+rapids_find_package(CUDAToolkit 12.9 REQUIRED)
 
 include(CheckCXXSourceCompiles)
 set(CMAKE_REQUIRED_LIBRARIES CUDA::cudart)

@@ -56,7 +56,7 @@ pub(in crate::exec) fn datafusion_order_columns(frame: &DataFrame) -> Vec<String
 /// constant and the row position from zero.
 ///
 /// Returns the frame unchanged when tracking is off or the columns already exist. Otherwise
-/// the frame is first relocated into the context's runtime. Failures map to
+/// the frame first moves into the context's runtime. Failures map to
 /// `query_engine.datafusion_order.source`; an ordinal beyond Int64 is `InvalidPlan`.
 pub(in crate::exec) fn append_source_order_columns(
     context: &ExecutionContext,
@@ -66,7 +66,7 @@ pub(in crate::exec) fn append_source_order_columns(
     if !context.datafusion_order_tracking() || frame.contains(SOURCE_ORDER_MAJOR_COLUMN) {
         return Ok(frame);
     }
-    let frame = frame.copy_into_runtime(&context.runtime()?).map_err(|error| {
+    let frame = frame.move_into_runtime(&context.runtime()?).map_err(|error| {
         cudf_query_error(
             "query_engine.datafusion_order.source",
             "failed to relocate native source frame before appending hidden order columns",

@@ -32,6 +32,12 @@ independent owning storage and copies the active view range and nested shape,
 including empty ranges. Cross-stream copies require source readiness before
 submission and source-stream ordering after the copy before storage release.
 
+`cudf_column_rebind_stream_ex` changes the stream an owning column releases
+on, in place and without a copy; the buffers keep their allocating resource.
+It enqueues no ordering. Before the call, order the work already submitted on
+the column's previous stream ahead of the new stream, and make sure no other
+holder reads the handle during the call.
+
 ## Execution and memory provenance
 
 Execution-sensitive production `_ex` calls require an explicit device, stream,

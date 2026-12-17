@@ -1105,6 +1105,11 @@ unsafe extern "C" {
         options: *const cudf_exec_options_t,
         out: *mut cudf_column_handle,
     ) -> cudf_status_t;
+    #[doc = " Rebind an owning column in place so that its buffers, those of its\n children included, release on `options->stream`.\n\n No device memory is copied and no work is enqueued. The buffers keep the\n memory resource that allocated them, and the handle keeps that resource\n alive; `options->mr` is validated and not used. The handle retains\n `options->stream` in place of its previous stream. `options` must be\n non-NULL and must name the column's device, a non-NULL stream created on\n that device, and a non-NULL memory resource. A stream or device that does\n not match the column fails with `CUDF_ERROR_RUNTIME_BINDING_MISMATCH`.\n\n The call inserts no cross-stream ordering. Before it, the caller must order\n every stream that may still read or write the column ahead of\n `options->stream`. On failure the handle is unchanged."]
+    pub fn cudf_column_rebind_stream_ex(
+        handle: cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
     #[doc = " Deep-copy a column from a column_view with explicit execution options.\n\n Works for all types including strings and nested types. `options` must be\n non-NULL and must name an explicit valid device, a non-NULL stream, and a\n non-NULL memory resource. `options->mr` must outlive the returned column."]
     pub fn cudf_column_copy_from_view_ex(
         src: cudf_column_view_handle,

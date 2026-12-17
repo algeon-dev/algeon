@@ -258,6 +258,44 @@ impl Column {
         Self::from_handle_with_domain(handle, domain)
     }
 
+    /// Moves this column into `target` without copying its buffers: they
+    /// release on `target`'s stream from now on and stay allocated from their
+    /// original memory resource.
+    ///
+    /// `&mut` access proves that no other owner reads the column while its
+    /// stream changes. Readers on third streams already ordered their
+    /// completion into this column's stream through their consumer fences, so
+    /// waiting on this stream orders them as well. On error the column keeps
+    /// its previous domain and native stream.
+    pub(crate) fn rebind_into_domain(&mut self, target: &Arc<ExecutionDomain>, operation: &'static str) -> Result<()> {
+        if ExecutionDomain::same_provenance(&self.domain, target) {
+            return Ok(());
+        }
+        ExecutionDomain::require_same_device_for_mixed_inputs(&self.domain, target, operation)?;
+        // The buffers still belong to the source resource. Retaining its owner
+        // keeps that resource's teardown, and the stream fence that precedes
+        // it, after this column's release.
+        let source_resource: Arc<dyn Send + Sync> = Arc::clone(self.domain.memory_resource_arc()) as _;
+        let rebound = ExecutionDomain::with_retained_lifetime(
+            &ExecutionDomain::inherit_retained_lifetime(target, &self.domain)?,
+            source_resource,
+        )?;
+        ExecutionDomain::wait_for_enqueued_work(&self.domain, target, operation)?;
+        let exec_options = target.enter_execution()?;
+        error::check_status_in(
+            // SAFETY: `&mut self` owns the handle, and the wait above orders all
+            // pending work on the column's stream before `target`'s stream.
+            unsafe { cudf_sys::cudf_column_rebind_stream_ex(self.handle.as_ptr(), exec_options.options()) },
+            operation,
+        )?;
+        // A private pool fences its registered streams before it releases its
+        // backing allocation, and this column's free is now enqueued on
+        // `target`'s stream.
+        self.domain.memory_resource().register_stream_for_retirement(target.stream());
+        self.domain = rebound;
+        Ok(())
+    }
+
     pub(crate) fn empty_in_domain(
         type_id: TypeId,
         domain: Arc<ExecutionDomain>,

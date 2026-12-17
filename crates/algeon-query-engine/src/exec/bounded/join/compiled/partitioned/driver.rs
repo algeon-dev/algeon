@@ -17,19 +17,19 @@
 //! partitions needed retries. Terminal retry errors carry `retry_action` and
 //! `resume_boundary` facts naming why refinement stopped.
 
+use std::rc::Rc;
+
 use query_runtime::metrics::{JoinOperatorMetrics, OperatorMetrics};
 
 use super::{
     BTreeMap, BoundedExecutionAttempt, BoundedJoinSideFrame, ExecutionContext, ExecutionMetrics, GpuDataFrame,
     JoinNode, JoinSide, JoinType, KeyedHashJoinStrategyOptions, NodeId, PartitionedJoinPartitionOutput,
-    PartitionedJoinRowRange, PartitionedJoinSide, QueryError, ResidentGpuFrame, Result, RetryFacts, VecDeque,
-    cudf_query_error, hash_partition_join_side, join_keys_for_side, observe_device_memory_bytes, partition_row_range,
+    PartitionedJoinRowRange, PartitionedJoinSide, QueryError, ResidentGpuFrame, Result, RetryFacts, cudf_query_error,
+    hash_partition_join_side, join_keys_for_side, observe_device_memory_bytes, partition_row_range,
     partitioned_join_reusable_rejected_reason, probe_side, release_bounded_join_side_frame,
     release_partitioned_join_side, side_metric, slice_partition_join_side_range, sum_bounds, with_partition_side,
 };
-use crate::exec::retry::{
-    RetryLimits, backoff_before_retry, is_retryable_resource_error, record_retryable_resource_error,
-};
+use crate::exec::retry::{RetryLimits, RetryWork};
 
 // Retry subdivision constants are deliberately fixed because they describe the
 // deterministic shape of already-admitted partitioned-join work. They add no
@@ -133,20 +133,18 @@ struct PartitionedJoinRetryPolicy {
 /// The chunk starts as a single row range. When hash-partitioning a range
 /// fails with a retryable resource error, the range is bisected and both
 /// halves are queued in order; the consumer sees the halves as separate
-/// partitioned inputs. The queue holds row ranges, and a range is sliced only
-/// when it is partitioned, so the chunk never owns more than one partitioned
-/// copy at a time.
+/// partitioned inputs. The queue holds row ranges with their attempt, and a
+/// range is sliced only when it is partitioned, so the chunk never owns more
+/// than one partitioned copy at a time.
 pub(super) struct PartitionedJoinProbeChunk {
     input: BoundedJoinSideFrame,
-    // Children stay as ranges until popped, so a recovered chunk can be
-    // consumed before its sibling needs device memory.
-    pending: VecDeque<(PartitionedJoinRowRange, usize)>,
+    pending: RetryWork<(PartitionedJoinRowRange, usize)>,
 }
 
 impl PartitionedJoinProbeChunk {
     pub(super) fn new(input: BoundedJoinSideFrame) -> Self {
         let range = PartitionedJoinRowRange { offset: 0, len: input.frame.num_rows() };
-        Self { input, pending: VecDeque::from([(range, 1)]) }
+        Self { input, pending: RetryWork::new("query_engine.exec.bounded.partitioned_join_probe_retry", [(range, 1)]) }
     }
 
     pub(super) fn is_drained(&self) -> bool {
@@ -156,11 +154,10 @@ impl PartitionedJoinProbeChunk {
     /// Hash-partitions the next queued range and returns it with its row and
     /// byte counts, or `None` once the chunk is drained.
     ///
-    /// A retryable failure splits the range and retries after the backoff; a
-    /// range at the minimum row count or past the attempt bound turns the failure into
-    /// a terminal error with `resume_boundary=partitioned_join_probe`. A
-    /// non-retryable error is returned as is. Cancellation is checked before
-    /// each range.
+    /// A retryable failure splits the range; a range at the minimum row count
+    /// or past the attempt bound turns the failure into a terminal error with
+    /// `resume_boundary=partitioned_join_probe`. A non-retryable error is
+    /// returned as is. Any error drains the chunk.
     pub(super) fn next_partitioned(
         &mut self,
         execution: &mut BoundedExecutionAttempt<'_>,
@@ -168,27 +165,21 @@ impl PartitionedJoinProbeChunk {
         keys: &[String],
     ) -> Result<Option<(PartitionedJoinSide, u64, u64)>> {
         let policy = partitioned_join_retry_policy(execution.context());
-        while let Some((range, attempt)) = self.pending.pop_front() {
-            execution.context().check_cancellation("query_engine.exec.bounded.partitioned_join_probe_retry")?;
-            match self.partition_range(execution, plan, keys, range) {
-                Ok(output) => return Ok(Some(output)),
-                Err(error) if is_retryable_resource_error(&error) => {
-                    record_partitioned_join_retry_error(&error, execution.metrics());
+        let input = &self.input;
+        self.pending
+            .next(
+                execution,
+                |execution, &(range, _)| partition_probe_range(execution, plan, keys, input, range),
+                |_, (range, attempt), error| {
                     let action = if attempt >= policy.max_attempts {
                         "retry_attempts_exhausted"
                     } else if let Some((first, second)) = split_partitioned_join_row_range(range, policy.min_probe_rows)
                     {
-                        backoff_before_retry(
-                            execution.context(),
-                            "query_engine.exec.bounded.partitioned_join_probe_partition_retry",
-                        )?;
-                        self.pending.push_front((second, attempt + 1));
-                        self.pending.push_front((first, attempt + 1));
-                        continue;
+                        return Ok(vec![(first, attempt + 1), (second, attempt + 1)]);
                     } else {
                         "probe_partition_min_rows_reached"
                     };
-                    return Err(RetryFacts::new()
+                    Err(RetryFacts::new()
                         .with_retry_action(action)
                         .with_resume_boundary("partitioned_join_probe")
                         .attach_to_error(error)
@@ -198,44 +189,42 @@ impl PartitionedJoinProbeChunk {
                         .with_fact_if_absent("max_retry_attempts", policy.max_attempts)
                         .with_fact_if_absent("probe_chunk_rows", range.len)
                         .with_fact_if_absent("probe_chunk_offset", range.offset)
-                        .with_fact_if_absent("min_retry_probe_rows", policy.min_probe_rows));
+                        .with_fact_if_absent("min_retry_probe_rows", policy.min_probe_rows))
                 },
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(None)
+            )
+            .transpose()
     }
+}
 
-    fn partition_range(
-        &self,
-        execution: &mut BoundedExecutionAttempt<'_>,
-        plan: PartitionedJoinDriverPlan<'_>,
-        keys: &[String],
-        range: PartitionedJoinRowRange,
-    ) -> Result<(PartitionedJoinSide, u64, u64)> {
-        let side = probe_side(plan.node.spec.build_side);
-        let exec_runtime = execution.context().runtime()?;
-        let overrides = exec_runtime.exec();
-        let frame = if range.offset == 0 && range.len == self.input.frame.num_rows() {
-            self.input.frame.clone()
-        } else {
-            self.input.frame.on(overrides).slice(range.offset, range.len).map_err(|error| {
-                with_partition_side(
-                    cudf_query_error(
-                        "query_engine.bounded.join.hash_partition_probe_slice",
-                        "failed to slice the hash-partition probe retry input",
-                        error,
-                    ),
-                    side,
-                    "join_probe_retry_slice",
-                )
-            })?
-        };
-        let bytes = observe_device_memory_bytes(&GpuDataFrame::new(frame.clone()), execution.metrics())?;
-        let input = BoundedJoinSideFrame { frame, rows: range.len as u64, bytes };
-        let partitioned = hash_partition_join_side(execution, side, input, keys, plan.partition_count, overrides)?;
-        Ok((partitioned, range.len as u64, bytes))
-    }
+fn partition_probe_range(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    plan: PartitionedJoinDriverPlan<'_>,
+    keys: &[String],
+    input: &BoundedJoinSideFrame,
+    range: PartitionedJoinRowRange,
+) -> Result<(PartitionedJoinSide, u64, u64)> {
+    let side = probe_side(plan.node.spec.build_side);
+    let exec_runtime = execution.context().runtime()?;
+    let overrides = exec_runtime.exec();
+    let frame = if range.offset == 0 && range.len == input.frame.num_rows() {
+        input.frame.clone()
+    } else {
+        input.frame.on(overrides).slice(range.offset, range.len).map_err(|error| {
+            with_partition_side(
+                cudf_query_error(
+                    "query_engine.bounded.join.hash_partition_probe_slice",
+                    "failed to slice the hash-partition probe retry input",
+                    error,
+                ),
+                side,
+                "join_probe_retry_slice",
+            )
+        })?
+    };
+    let bytes = observe_device_memory_bytes(&GpuDataFrame::new(frame.clone()), execution.metrics())?;
+    let input = BoundedJoinSideFrame { frame, rows: range.len as u64, bytes };
+    let partitioned = hash_partition_join_side(execution, side, input, keys, plan.partition_count, overrides)?;
+    Ok((partitioned, range.len as u64, bytes))
 }
 
 /// One unit of partition work in the retry tree.
@@ -345,6 +334,11 @@ where
 /// The callback's last argument is `Some(partition)` while the slice's build
 /// range is the whole stored partition, so a strategy may join it with a hash
 /// table kept over that partition; repartitioned retry children get `None`.
+///
+/// A failed slice is refined as `refine_partitioned_join_work` decides. A
+/// repartition that fails on a retryable resource error is reported as
+/// `partition_repartition_retry_failed`, so the report distinguishes it from a
+/// first failure.
 pub(super) fn materialize_partitioned_join_partition_with_retry<F>(
     execution: &mut BoundedExecutionAttempt<'_>,
     plan: PartitionedJoinDriverPlan<'_>,
@@ -371,65 +365,83 @@ where
         right: partition_row_range(right_partitioned, partition)?,
         whole_build_partition: Some(partition),
     };
-    materialize_partitioned_join_work_with_retry(
-        execution,
-        plan,
-        left_partitioned,
-        right_partitioned,
-        work,
-        partitioned_join_retry_policy(execution.context()),
-        1,
-        materialize_partition,
-    )
+    let policy = partitioned_join_retry_policy(execution.context());
+    let mut work = RetryWork::new(
+        "query_engine.exec.bounded.partitioned_join_retry",
+        [PartitionedJoinUnit::Join { work, attempt: 1, sides: None }],
+    );
+    let mut outputs = Vec::new();
+    let mut run = |execution: &mut BoundedExecutionAttempt<'_>, unit: &PartitionedJoinUnit| {
+        let (left, right) = unit.sides(left_partitioned, right_partitioned);
+        match *unit {
+            PartitionedJoinUnit::Join { work, .. } => {
+                materialize_partitioned_join_work_once(execution, plan, left, right, work, materialize_partition)
+                    .map(|output| PartitionedJoinStep::Output(Box::new(output)))
+            },
+            PartitionedJoinUnit::Repartition { work, attempt, .. } => {
+                let repartitioned = Rc::new(repartition_partitioned_join_work(execution, plan, left, right, work)?);
+                (0..PARTITIONED_JOIN_RETRY_REPARTITION_COUNT)
+                    .map(|partition| {
+                        let child =
+                            repartitioned_join_child_work(work, &repartitioned.left, &repartitioned.right, partition)?;
+                        Ok(PartitionedJoinUnit::Join { work: child, attempt, sides: Some(Rc::clone(&repartitioned)) })
+                    })
+                    .collect::<Result<Vec<_>>>()
+                    .map(PartitionedJoinStep::Children)
+            },
+        }
+    };
+    let mut shrink = |_: &mut BoundedExecutionAttempt<'_>, unit: PartitionedJoinUnit, error: QueryError| match unit {
+        PartitionedJoinUnit::Join { work, attempt, sides } => {
+            refine_partitioned_join_work(plan, work, attempt, sides, policy, error)
+        },
+        PartitionedJoinUnit::Repartition { work, attempt, .. } => Err(attach_partitioned_join_retry_error(
+            error,
+            plan,
+            work,
+            attempt,
+            policy,
+            "partition_repartition_retry_failed",
+        )),
+    };
+    while let Some(step) = work.next(execution, &mut run, &mut shrink) {
+        match step? {
+            PartitionedJoinStep::Output(output) => outputs.push(*output),
+            PartitionedJoinStep::Children(children) => work.push_front(children),
+        }
+    }
+    Ok(outputs)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bounded execution passes operator-occurrence inputs explicitly beside the attempt state"
-)]
-fn materialize_partitioned_join_work_with_retry<F>(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    plan: PartitionedJoinDriverPlan<'_>,
-    left_partitioned: &PartitionedJoinSide,
-    right_partitioned: &PartitionedJoinSide,
-    work: PartitionedJoinWorkSlice,
-    policy: PartitionedJoinRetryPolicy,
-    attempt: usize,
-    materialize_partition: &mut F,
-) -> Result<Vec<PartitionedJoinPartitionOutput>>
-where
-    F: FnMut(
-        &mut BoundedExecutionAttempt<'_>,
-        NodeId,
-        &JoinNode,
-        BoundedJoinSideFrame,
-        BoundedJoinSideFrame,
-        Option<usize>,
-    ) -> Result<PartitionedJoinPartitionOutput>,
-{
-    execution.context().check_cancellation("query_engine.exec.bounded.partitioned_join_retry")?;
-    match materialize_partitioned_join_work_once(
-        execution,
-        plan,
-        left_partitioned,
-        right_partitioned,
-        work,
-        materialize_partition,
-    ) {
-        Ok(output) => Ok(vec![output]),
-        Err(error) if is_retryable_resource_error(&error) => retry_partitioned_join_work_after_error(
-            execution,
-            plan,
-            left_partitioned,
-            right_partitioned,
-            work,
-            policy,
-            attempt,
-            error,
-            materialize_partition,
-        ),
-        Err(error) => Err(error),
+/// One unit of the partition retry tree: a join of a work slice, or a two-way repartition of a
+/// failed slice. `sides` holds the repartitioned copy the slice indexes; `None` means the
+/// partitioned sides of the whole join. A repartitioned copy is released with the last unit
+/// that holds it.
+enum PartitionedJoinUnit {
+    Join { work: PartitionedJoinWorkSlice, attempt: usize, sides: Option<Rc<PartitionedJoinSides>> },
+    Repartition { work: PartitionedJoinWorkSlice, attempt: usize, sides: Option<Rc<PartitionedJoinSides>> },
+}
+
+impl PartitionedJoinUnit {
+    fn sides<'s>(
+        &'s self,
+        left: &'s PartitionedJoinSide,
+        right: &'s PartitionedJoinSide,
+    ) -> (&'s PartitionedJoinSide, &'s PartitionedJoinSide) {
+        let (Self::Join { sides, .. } | Self::Repartition { sides, .. }) = self;
+        sides.as_deref().map_or((left, right), |sides| (&sides.left, &sides.right))
     }
+}
+
+/// What a partition unit produced: a joined slice, or the two children of a repartition.
+///
+/// A repartition runs as a unit of its own, after the retry wait that followed the failure,
+/// so its second resident copy is allocated once memory has been returned. Its children
+/// replace it in the same retry work without counting another shrink, and a failed child ends
+/// the work with its own facts, counted once.
+enum PartitionedJoinStep {
+    Output(Box<PartitionedJoinPartitionOutput>),
+    Children(Vec<PartitionedJoinUnit>),
 }
 
 /// Chooses the refinement after `work` failed with a retryable resource error.
@@ -438,36 +450,15 @@ where
 /// shape whose probe rows are independent bisects the probe range; any other
 /// failure repartitions the pair two ways while the logical ceiling and the
 /// minimum row count allow; otherwise the original error is returned with a
-/// `retry_action` naming the exhausted option. A repartition whose children
-/// fail again on a resource error is reported as `partition_repartition_retry_failed`
-/// so the report distinguishes it from a first failure. Every refinement
-/// waits `backoff_before_retry` first, which also observes cancellation.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bounded execution passes operator-occurrence inputs explicitly beside the attempt state"
-)]
-fn retry_partitioned_join_work_after_error<F>(
-    execution: &mut BoundedExecutionAttempt<'_>,
+/// `retry_action` naming the exhausted option.
+fn refine_partitioned_join_work(
     plan: PartitionedJoinDriverPlan<'_>,
-    left_partitioned: &PartitionedJoinSide,
-    right_partitioned: &PartitionedJoinSide,
     work: PartitionedJoinWorkSlice,
-    policy: PartitionedJoinRetryPolicy,
     attempt: usize,
+    sides: Option<Rc<PartitionedJoinSides>>,
+    policy: PartitionedJoinRetryPolicy,
     error: QueryError,
-    materialize_partition: &mut F,
-) -> Result<Vec<PartitionedJoinPartitionOutput>>
-where
-    F: FnMut(
-        &mut BoundedExecutionAttempt<'_>,
-        NodeId,
-        &JoinNode,
-        BoundedJoinSideFrame,
-        BoundedJoinSideFrame,
-        Option<usize>,
-    ) -> Result<PartitionedJoinPartitionOutput>,
-{
-    record_partitioned_join_retry_error(&error, execution.metrics());
+) -> Result<Vec<PartitionedJoinUnit>> {
     if attempt >= policy.max_attempts {
         return Err(attach_partitioned_join_retry_error(
             error,
@@ -483,45 +474,15 @@ where
         && partitioned_join_probe_split_supported(plan.node)
         && let Some((left_work, right_work)) = split_partitioned_join_probe_work(plan.node, work, policy.min_probe_rows)
     {
-        backoff_before_retry(execution.context(), "query_engine.exec.bounded.partitioned_join_probe_split_retry")?;
-        return materialize_partitioned_join_retry_children(
-            execution,
-            plan,
-            left_partitioned,
-            right_partitioned,
-            [left_work, right_work],
-            policy,
-            attempt + 1,
-            materialize_partition,
-        );
+        let attempt = attempt + 1;
+        return Ok(vec![
+            PartitionedJoinUnit::Join { work: left_work, attempt, sides: sides.clone() },
+            PartitionedJoinUnit::Join { work: right_work, attempt, sides },
+        ]);
     }
 
     if can_repartition_partitioned_join_work(work) {
-        backoff_before_retry(execution.context(), "query_engine.exec.bounded.partitioned_join_repartition_retry")?;
-        return materialize_repartitioned_join_work_with_retry(
-            execution,
-            plan,
-            left_partitioned,
-            right_partitioned,
-            work,
-            policy,
-            attempt + 1,
-            materialize_partition,
-        )
-        .map_err(|retry_error| {
-            if is_retryable_resource_error(&retry_error) {
-                attach_partitioned_join_retry_error(
-                    retry_error,
-                    plan,
-                    work,
-                    attempt + 1,
-                    policy,
-                    "partition_repartition_retry_failed",
-                )
-            } else {
-                retry_error
-            }
-        });
+        return Ok(vec![PartitionedJoinUnit::Repartition { work, attempt: attempt + 1, sides }]);
     }
 
     let retry_action = if partitioned_join_probe_split_supported(plan.node) {
@@ -530,117 +491,6 @@ where
         "join_probe_split_unsupported"
     };
     Err(attach_partitioned_join_retry_error(error, plan, work, attempt, policy, retry_action))
-}
-
-fn record_partitioned_join_retry_error(error: &QueryError, metrics: &ExecutionMetrics) {
-    record_retryable_resource_error(error, metrics);
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bounded execution passes operator-occurrence inputs explicitly beside the attempt state"
-)]
-fn materialize_partitioned_join_retry_children<F>(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    plan: PartitionedJoinDriverPlan<'_>,
-    left_partitioned: &PartitionedJoinSide,
-    right_partitioned: &PartitionedJoinSide,
-    children: [PartitionedJoinWorkSlice; 2],
-    policy: PartitionedJoinRetryPolicy,
-    attempt: usize,
-    materialize_partition: &mut F,
-) -> Result<Vec<PartitionedJoinPartitionOutput>>
-where
-    F: FnMut(
-        &mut BoundedExecutionAttempt<'_>,
-        NodeId,
-        &JoinNode,
-        BoundedJoinSideFrame,
-        BoundedJoinSideFrame,
-        Option<usize>,
-    ) -> Result<PartitionedJoinPartitionOutput>,
-{
-    let mut outputs = Vec::new();
-    for child in children {
-        match materialize_partitioned_join_work_with_retry(
-            execution,
-            plan,
-            left_partitioned,
-            right_partitioned,
-            child,
-            policy,
-            attempt,
-            materialize_partition,
-        ) {
-            Ok(mut child_outputs) => outputs.append(&mut child_outputs),
-            Err(error) => {
-                return Err(error);
-            },
-        }
-    }
-    Ok(outputs)
-}
-
-/// Re-partitions the failed slice two ways and joins the children in order.
-/// The repartitioned sides are a second resident copy of this slice only; they
-/// are released after both children, or at the first child failure.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bounded execution passes operator-occurrence inputs explicitly beside the attempt state"
-)]
-fn materialize_repartitioned_join_work_with_retry<F>(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    plan: PartitionedJoinDriverPlan<'_>,
-    left_partitioned: &PartitionedJoinSide,
-    right_partitioned: &PartitionedJoinSide,
-    work: PartitionedJoinWorkSlice,
-    policy: PartitionedJoinRetryPolicy,
-    attempt: usize,
-    materialize_partition: &mut F,
-) -> Result<Vec<PartitionedJoinPartitionOutput>>
-where
-    F: FnMut(
-        &mut BoundedExecutionAttempt<'_>,
-        NodeId,
-        &JoinNode,
-        BoundedJoinSideFrame,
-        BoundedJoinSideFrame,
-        Option<usize>,
-    ) -> Result<PartitionedJoinPartitionOutput>,
-{
-    let repartitioned = repartition_partitioned_join_work(execution, plan, left_partitioned, right_partitioned, work)?;
-    let PartitionedJoinSides { left: retry_left, right: retry_right } = repartitioned;
-    let mut outputs = Vec::new();
-    for partition in 0..PARTITIONED_JOIN_RETRY_REPARTITION_COUNT {
-        let child = match repartitioned_join_child_work(work, &retry_left, &retry_right, partition) {
-            Ok(child) => child,
-            Err(error) => {
-                release_partitioned_join_side(retry_left);
-                release_partitioned_join_side(retry_right);
-                return Err(error);
-            },
-        };
-        match materialize_partitioned_join_work_with_retry(
-            execution,
-            plan,
-            &retry_left,
-            &retry_right,
-            child,
-            policy,
-            attempt,
-            materialize_partition,
-        ) {
-            Ok(mut partition_outputs) => outputs.append(&mut partition_outputs),
-            Err(error) => {
-                release_partitioned_join_side(retry_left);
-                release_partitioned_join_side(retry_right);
-                return Err(error);
-            },
-        }
-    }
-    release_partitioned_join_side(retry_left);
-    release_partitioned_join_side(retry_right);
-    Ok(outputs)
 }
 
 fn repartition_partitioned_join_work(
@@ -1014,6 +864,7 @@ mod tests {
     use query_planning::plan::JoinSpec;
 
     use super::*;
+    use crate::exec::retry::is_retryable_resource_error;
 
     fn retry_join_node(join_type: JoinType, build_side: JoinSide) -> JoinNode {
         JoinNode {
@@ -1129,14 +980,5 @@ mod tests {
         assert!(can_repartition_partitioned_join_work(retry_work(1, 2, 8)));
         assert!(!can_repartition_partitioned_join_work(retry_work(1, 1, 8)));
         assert!(!can_repartition_partitioned_join_work(retry_work(100, 100, PARTITIONED_JOIN_MAX_LOGICAL_PARTITIONS)));
-    }
-
-    #[test]
-    fn retry_error_evidence_records_resource_exhaustion() {
-        let error = partition_failure(CudfErrorFailureSource::ReservationLimit, JoinSide::Right);
-        let metrics = ExecutionMetrics::detached("partitioned-join-retry");
-
-        record_partitioned_join_retry_error(&error, &metrics);
-        assert_eq!(metrics.snapshot().retry_resource_exhausted_count, 1);
     }
 }

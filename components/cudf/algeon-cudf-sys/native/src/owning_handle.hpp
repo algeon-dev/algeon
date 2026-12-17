@@ -52,6 +52,12 @@ struct cudf_column_handle_state {
 
   [[nodiscard]] virtual std::optional<cudf_handle_provenance> destroy_provenance() const noexcept;
 
+  /// Makes every buffer of this column, its children included, release on
+  /// `stream`, and makes the captured provenance retain `stream_lifetime` in
+  /// place of the previous stream. Buffers keep the resource that allocated
+  /// them, and the provenance keeps that resource's lifetime.
+  virtual void rebind_stream(cuda::stream_ref stream, std::shared_ptr<void> stream_lifetime) noexcept = 0;
+
   virtual std::unique_ptr<cudf::column> release_native_column();
 };
 

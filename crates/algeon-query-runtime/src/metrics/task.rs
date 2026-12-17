@@ -260,10 +260,15 @@ impl QueryMetrics {
         mappings.into_values().collect()
     }
 
-    /// Records one retry caused by resource exhaustion.
+    /// Records one query-cap rejection that reached a bounded retry boundary.
     pub fn record_retry_resource_exhausted(&mut self) {
-        self.retry_count = self.retry_count.saturating_add(1);
         self.retry_resource_exhausted_count = self.retry_resource_exhausted_count.saturating_add(1);
+    }
+
+    /// Records one failed unit of work that a bounded retry boundary replaced
+    /// with smaller units.
+    pub fn record_unit_shrink(&mut self) {
+        self.retry_count = self.retry_count.saturating_add(1);
     }
 
     /// Records one compiled-pipeline execution attempt.

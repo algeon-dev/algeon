@@ -32,11 +32,6 @@ pub(in crate::exec::bounded) struct BoundedSourceBatchingPolicy {
     source_adjacent_partitioned_aggregate_batch_budget_divisor: u64,
     source_adjacent_raw_batch_working_set_budget_divisor: u64,
     source_adjacent_raw_batch_stage_copy_factor: u64,
-    source_adjacent_local_reduction_max_output_rows_ppm: u64,
-    source_adjacent_local_reduction_max_partial_bytes_divisor: u64,
-    source_adjacent_local_reduction_min_partition_count: usize,
-    source_adjacent_local_reduction_max_partition_occupancy_divisor: usize,
-    source_adjacent_local_reduction_key_sample_rows: u64,
     remote_direct_materialized_join_source_batch_max_bytes: u64,
 }
 
@@ -54,26 +49,10 @@ impl BoundedSourceBatchingPolicy {
     /// One raw source batch's modeled working set (decoded input plus the
     /// stage, partition, and slice copies) may use this fraction of the cap.
     pub(in crate::exec::bounded) const DEFAULT_SOURCE_ADJACENT_RAW_BATCH_WORKING_SET_BUDGET_DIVISOR: u64 = 2;
-    /// Copies of the staged (filtered and projected) batch that can be live at
-    /// once: the stage output, its hash partition, and the partition slices.
-    pub(in crate::exec::bounded) const DEFAULT_SOURCE_ADJACENT_RAW_BATCH_STAGE_COPY_FACTOR: u64 = 3;
-    /// A batch whose partial aggregate keeps at most this many output rows per
-    /// million input rows is reduced locally and is not hash-partitioned.
-    pub(in crate::exec::bounded) const DEFAULT_SOURCE_ADJACENT_LOCAL_REDUCTION_MAX_OUTPUT_ROWS_PPM: u64 = 1_000;
-    /// Local reduction stays enabled only while one batch's partial output is
-    /// at most the working-set target divided by this value.
-    pub(in crate::exec::bounded) const DEFAULT_SOURCE_ADJACENT_LOCAL_REDUCTION_MAX_PARTIAL_BYTES_DIVISOR: u64 = 64;
-    /// Partition occupancy is evidence of low key cardinality only with at
-    /// least this many partitions.
-    pub(in crate::exec::bounded) const DEFAULT_SOURCE_ADJACENT_LOCAL_REDUCTION_MIN_PARTITION_COUNT: usize = 8;
-    /// A hash-partitioned batch that filled at most `partition_count / this`
-    /// partitions held few distinct keys.
-    pub(in crate::exec::bounded) const DEFAULT_SOURCE_ADJACENT_LOCAL_REDUCTION_MAX_PARTITION_OCCUPANCY_DIVISOR: usize =
-        4;
-    /// Rows of group-key columns a raw input without prior batch evidence
-    /// gathers to estimate its key cardinality. The cost of the sample is fixed
-    /// by this count, not by the batch size.
-    pub(in crate::exec::bounded) const DEFAULT_SOURCE_ADJACENT_LOCAL_REDUCTION_KEY_SAMPLE_ROWS: u64 = 1 << 20;
+    /// Copies of the staged (filtered and projected) rows of a hash-partitioned
+    /// batch that can be live at once: the hash partition beside the stage output
+    /// it reads, and then beside the slices copied from it.
+    pub(in crate::exec::bounded) const DEFAULT_SOURCE_ADJACENT_RAW_BATCH_STAGE_COPY_FACTOR: u64 = 2;
 
     /// Byte target for one generic (not source-adjacent) source batch.
     ///
@@ -125,31 +104,35 @@ impl BoundedSourceBatchingPolicy {
     ///
     /// `concurrent_batches` raw batches that run at once each keep their own
     /// working set live, so they divide the share one batch may use.
+    /// `hash_partitioned` says whether the batch's rows may be cut by their
+    /// group keys instead of being aggregated whole.
     pub(in crate::exec::bounded) fn source_adjacent_raw_source_batch_target_bytes(
         self,
         memory_policy: MemoryControlPolicy,
-        source_adjacent_grouped_aggregate: bool,
+        hash_partitioned: bool,
         concurrent_batches: usize,
-    ) -> Option<u64> {
-        let target = self.source_adjacent_raw_source_batch_max_bytes(
-            memory_policy.device_budget_bytes,
-            source_adjacent_grouped_aggregate,
-        ) / concurrent_batches.max(1) as u64;
-        Some(memory_policy.max_source_chunk_bytes.min(target.max(1)))
+    ) -> u64 {
+        let target = self
+            .source_adjacent_raw_source_batch_max_bytes(memory_policy.device_budget_bytes, hash_partitioned)
+            / concurrent_batches.max(1) as u64;
+        memory_policy.max_source_chunk_bytes.min(target.max(1))
     }
 
     /// The raw batch's working-set share divided by the copies that can be
-    /// live at once: the decoded input plus the staged copies counted by the
-    /// stage copy factor for a grouped aggregate, or the decoded input and one
-    /// partial otherwise.
+    /// live at once: the decoded input and the copies of its staged rows.
     pub(in crate::exec::bounded) fn source_adjacent_raw_source_batch_max_bytes(
         self,
         device_budget_bytes: u64,
-        source_adjacent_grouped_aggregate: bool,
+        hash_partitioned: bool,
     ) -> u64 {
-        let copies =
-            if source_adjacent_grouped_aggregate { 1 + self.source_adjacent_raw_batch_stage_copy_factor } else { 2 };
+        let copies = 1 + self.source_adjacent_raw_batch_staged_copies(hash_partitioned);
         (self.source_adjacent_raw_batch_working_set_target_bytes(device_budget_bytes) / copies).max(1)
+    }
+
+    /// Copies of a batch's staged rows that can be live at once. A batch that is
+    /// aggregated whole keeps the stage output only.
+    fn source_adjacent_raw_batch_staged_copies(self, hash_partitioned: bool) -> u64 {
+        if hash_partitioned { self.source_adjacent_raw_batch_stage_copy_factor } else { 1 }
     }
 
     /// Whether one group-key partition's pending inputs should be concatenated
@@ -172,9 +155,9 @@ impl BoundedSourceBatchingPolicy {
 
     /// Device-byte bound for one partition batch, a fixed share of the cap
     /// clamped to the min and max batch bytes. Up to the same bound, the
-    /// retained partitions together are kept without a charge; past it they
-    /// stay only as a hold on the attempt's retained-state ledger
-    /// (`source_adjacent_hold_pending_partitions`).
+    /// rows waiting in all partitions together carry no charge. Past it they
+    /// wait only while the attempt's retained-state share accepts them
+    /// (`HoldShare::RetainedState`).
     pub(in crate::exec::bounded) fn source_adjacent_partition_batch_byte_limit_for_budget(
         self,
         device_budget_bytes: u64,
@@ -184,6 +167,18 @@ impl BoundedSourceBatchingPolicy {
             self.source_adjacent_partitioned_aggregate_min_batch_bytes,
             self.source_adjacent_partitioned_aggregate_max_batch_bytes,
         )
+    }
+
+    /// Most partitions that waiting aggregate input is cut into.
+    ///
+    /// The rows of all partitions together wait within the uncharged bytes and
+    /// the attempt's retained-state share. With more partitions than the full
+    /// partition batches those bytes hold, every batch would be smaller, and
+    /// each batch is one partial aggregate.
+    pub(in crate::exec::bounded) fn source_adjacent_max_input_partitions(self, device_budget_bytes: u64) -> usize {
+        let batch_bytes = self.source_adjacent_partition_batch_byte_limit_for_budget(device_budget_bytes);
+        let waiting_bytes = batch_bytes + MemoryControlPolicy::retained_state_share_bytes(device_budget_bytes);
+        (waiting_bytes / batch_bytes) as usize
     }
 
     /// Byte target for a join leaf read entirely with remote-direct reads and
@@ -203,61 +198,16 @@ impl BoundedSourceBatchingPolicy {
         (device_budget_bytes / self.source_adjacent_raw_batch_working_set_budget_divisor).max(1)
     }
 
-    /// Modeled working-set bytes per row before any batch of this source has
-    /// been observed: the planner's decoded estimate per row, counted once for
-    /// the decoded input and once per staged copy.
-    pub(in crate::exec::bounded) fn source_adjacent_raw_batch_cold_working_set_bytes_per_row(
-        self,
-        decoded_bytes_per_row: u64,
-    ) -> u64 {
-        decoded_bytes_per_row.max(1).saturating_mul(1 + self.source_adjacent_raw_batch_stage_copy_factor)
-    }
-
-    /// Modeled working-set bytes per row from observed decoded and staged bytes.
-    pub(in crate::exec::bounded) fn source_adjacent_raw_batch_observed_working_set_bytes_per_row(
+    /// Modeled working-set bytes of one row in a raw source batch: its decoded bytes and one copy of
+    /// its staged bytes for each copy that can be live at once.
+    pub(in crate::exec::bounded) fn source_adjacent_raw_batch_working_set_bytes_per_row(
         self,
         decoded_bytes_per_row: u64,
         staged_bytes_per_row: u64,
+        hash_partitioned: bool,
     ) -> u64 {
-        decoded_bytes_per_row
-            .saturating_add(staged_bytes_per_row.saturating_mul(self.source_adjacent_raw_batch_stage_copy_factor))
-            .max(1)
-    }
-
-    /// Whether a hash-partitioned batch's occupancy proves few distinct keys.
-    pub(in crate::exec::bounded) fn source_adjacent_local_reduction_from_partition_occupancy(
-        self,
-        non_empty_partitions: usize,
-        partition_count: usize,
-    ) -> bool {
-        partition_count >= self.source_adjacent_local_reduction_min_partition_count
-            && non_empty_partitions
-                <= partition_count / self.source_adjacent_local_reduction_max_partition_occupancy_divisor
-    }
-
-    /// Upper bound on the rows of the group-key sample that decides local
-    /// reduction for a raw input before any batch has been observed.
-    pub(in crate::exec::bounded) fn source_adjacent_local_reduction_key_sample_rows(self) -> u64 {
-        self.source_adjacent_local_reduction_key_sample_rows
-    }
-
-    /// Whether one observed batch reduced strongly enough that the next batch
-    /// can be partially aggregated whole, without hash partitioning first.
-    /// Before any batch is observed, a raw input's group-key sample supplies
-    /// `input_rows` and `partial_rows` (its rows and distinct keys).
-    pub(in crate::exec::bounded) fn source_adjacent_local_reduction_effective(
-        self,
-        input_rows: u64,
-        partial_rows: u64,
-        partial_bytes: u64,
-        device_budget_bytes: u64,
-    ) -> bool {
-        let max_partial_bytes = self.source_adjacent_raw_batch_working_set_target_bytes(device_budget_bytes)
-            / self.source_adjacent_local_reduction_max_partial_bytes_divisor;
-        input_rows > 0
-            && u128::from(partial_rows) * 1_000_000
-                <= u128::from(input_rows) * u128::from(self.source_adjacent_local_reduction_max_output_rows_ppm)
-            && partial_bytes <= max_partial_bytes
+        let staged_copies = self.source_adjacent_raw_batch_staged_copies(hash_partitioned);
+        decoded_bytes_per_row.saturating_add(staged_bytes_per_row.saturating_mul(staged_copies)).max(1)
     }
 }
 
@@ -278,16 +228,6 @@ impl Default for BoundedSourceBatchingPolicy {
             source_adjacent_raw_batch_working_set_budget_divisor:
                 Self::DEFAULT_SOURCE_ADJACENT_RAW_BATCH_WORKING_SET_BUDGET_DIVISOR,
             source_adjacent_raw_batch_stage_copy_factor: Self::DEFAULT_SOURCE_ADJACENT_RAW_BATCH_STAGE_COPY_FACTOR,
-            source_adjacent_local_reduction_max_output_rows_ppm:
-                Self::DEFAULT_SOURCE_ADJACENT_LOCAL_REDUCTION_MAX_OUTPUT_ROWS_PPM,
-            source_adjacent_local_reduction_max_partial_bytes_divisor:
-                Self::DEFAULT_SOURCE_ADJACENT_LOCAL_REDUCTION_MAX_PARTIAL_BYTES_DIVISOR,
-            source_adjacent_local_reduction_min_partition_count:
-                Self::DEFAULT_SOURCE_ADJACENT_LOCAL_REDUCTION_MIN_PARTITION_COUNT,
-            source_adjacent_local_reduction_max_partition_occupancy_divisor:
-                Self::DEFAULT_SOURCE_ADJACENT_LOCAL_REDUCTION_MAX_PARTITION_OCCUPANCY_DIVISOR,
-            source_adjacent_local_reduction_key_sample_rows:
-                Self::DEFAULT_SOURCE_ADJACENT_LOCAL_REDUCTION_KEY_SAMPLE_ROWS,
             remote_direct_materialized_join_source_batch_max_bytes:
                 Self::DEFAULT_REMOTE_DIRECT_MATERIALIZED_JOIN_SOURCE_BATCH_MAX_BYTES,
         }
@@ -340,8 +280,15 @@ mod tests {
     fn source_adjacent_targets_scale_with_grant_and_preserve_explicit_limit() {
         let policy = BoundedSourceBatchingPolicy::default();
         for grant in [256 * 1024 * 1024, 8 * 1024 * 1024 * 1024, 64 * 1024 * 1024 * 1024] {
-            assert_eq!(policy.source_adjacent_raw_source_batch_max_bytes(grant, true), grant / 8);
+            assert_eq!(policy.source_adjacent_raw_source_batch_max_bytes(grant, true), grant / 2 / 3);
             assert_eq!(policy.source_adjacent_raw_source_batch_max_bytes(grant, false), grant / 4);
+            let partitions = policy.source_adjacent_max_input_partitions(grant) as u64;
+            let batch_bytes = policy.source_adjacent_partition_batch_byte_limit_for_budget(grant);
+            assert!(partitions >= 1);
+            assert!(
+                partitions * batch_bytes <= batch_bytes + MemoryControlPolicy::retained_state_share_bytes(grant),
+                "a full batch of every partition may wait under a grant of {grant} bytes"
+            );
             let explicit = MemoryControlPolicy {
                 device_budget_bytes: grant,
                 max_source_chunk_bytes: 16 * 1024 * 1024,
@@ -349,15 +296,15 @@ mod tests {
                 max_retry_attempts: 3,
                 min_retry_chunk_row_groups: 1,
             };
-            assert_eq!(policy.source_adjacent_raw_source_batch_target_bytes(explicit, true, 1), Some(16 * 1024 * 1024));
+            assert_eq!(policy.source_adjacent_raw_source_batch_target_bytes(explicit, true, 1), 16 * 1024 * 1024);
             let default_target = MemoryControlPolicy {
                 max_source_chunk_bytes: MemoryControlPolicy::DEFAULT_MAX_SOURCE_CHUNK_BYTES,
                 ..explicit
             };
-            assert_eq!(policy.source_adjacent_raw_source_batch_target_bytes(default_target, false, 1), Some(grant / 4));
+            assert_eq!(policy.source_adjacent_raw_source_batch_target_bytes(default_target, false, 1), grant / 4);
             assert_eq!(
                 policy.source_adjacent_raw_source_batch_target_bytes(default_target, false, 4),
-                Some(grant / 16),
+                grant / 16,
                 "four concurrent batches share one batch's working set"
             );
         }

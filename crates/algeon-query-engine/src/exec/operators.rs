@@ -45,13 +45,11 @@ mod dynamic_filter;
 mod global_aggregate;
 mod projection;
 pub(super) use aggregate::{
-    PartialAggregateInputEvidence, execute_aggregate, execute_aggregate_with_budget,
-    execute_aggregate_with_budget_for_node, execute_datafusion_exact_host_aggregate_batch,
-    execute_gpu_native_statistical_final_merge_with_budget,
+    PartialAggregateInputEvidence, execute_aggregate, execute_aggregate_with_budget_for_node,
+    execute_datafusion_exact_host_aggregate_batch, execute_gpu_native_statistical_final_merge_with_budget,
     execute_gpu_native_statistical_partial_aggregate_with_budget, execute_groupby_aggregate_with_budget_observed,
     execute_partial_aggregate_with_budget, materialize_datafusion_exact_host_aggregate_input,
-    partial_aggregate_source_chunk_fingerprint, prepare_aggregate_input_frame,
-    prepare_datafusion_exact_host_aggregate_input_frame, record_default_grouped_aggregate_strategy_decision,
+    prepare_aggregate_input_frame, prepare_datafusion_exact_host_aggregate_input_frame,
     record_grouped_aggregate_strategy_decision, should_execute_datafusion_exact_floating_statistical_aggregate,
     should_execute_gpu_native_statistical_partial_aggregate, upload_datafusion_exact_host_aggregate_output,
 };

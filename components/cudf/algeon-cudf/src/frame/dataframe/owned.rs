@@ -18,7 +18,7 @@ use crate::{
     hash::{FastIndexMap, fast_index_map, fast_index_map_with_capacity},
     internal::{reassemble::dataframe_from_table_and_names, resolve::validate_no_duplicate_names},
     ops::groupby,
-    runtime::{DeviceId, ExecutionPlacement, Runtime, execution_domain::ExecutionDomain},
+    runtime::{CudaStream, DeviceId, ExecutionPlacement, Runtime, execution_domain::ExecutionDomain},
 };
 
 /// Named, ordered collection of GPU columns.
@@ -360,6 +360,88 @@ impl DataFrame {
             testing_hooks::record_device_to_device_copy();
         }
         Ok(output)
+    }
+
+    /// Moves this frame into `runtime`, where its columns release their memory
+    /// on the runtime's stream.
+    ///
+    /// A column this frame owns alone keeps its device buffers and their
+    /// memory resource; only the stream that orders its later work and its
+    /// release changes. One column listed under several names counts as
+    /// owned alone. A column that another frame, series or export still
+    /// shares is deep-copied into `runtime`, the rule
+    /// [`try_into_table`](Self::try_into_table) applies, and the other owner
+    /// keeps the original. A frame already in the runtime's retained
+    /// provenance is returned unchanged.
+    ///
+    /// The runtime's stream waits for the work already enqueued on the
+    /// frame's stream before the move, and the host thread does not block.
+    ///
+    /// # Errors
+    ///
+    /// `CrossDeviceInputs` when the frame and `runtime` are on different
+    /// devices. An error from a later column drops the frame.
+    pub fn move_into_runtime(self, runtime: &Runtime) -> Result<Self> {
+        let operation = "dataframe::move_into_runtime";
+        let target = runtime.execution_domain();
+        ExecutionDomain::require_same_device_for_mixed_inputs(&self.domain, target, operation)?;
+        if ExecutionDomain::same_provenance(&self.domain, target) {
+            return Ok(self);
+        }
+        let Self { columns, row_count, domain } = self;
+        let mut names = Vec::with_capacity(columns.len());
+        let mut occurrences: FastIndexMap<*const Column, Vec<Arc<Column>>> = fast_index_map();
+        for (name, column) in columns {
+            let identity = Arc::as_ptr(&column);
+            names.push((name, identity));
+            occurrences.entry(identity).or_default().push(column);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        let mut copied = false;
+        let mut moved: FastIndexMap<*const Column, Arc<Column>> = fast_index_map_with_capacity(occurrences.len());
+        for (identity, mut arcs) in occurrences {
+            let mut column = arcs.pop().expect("every identity has at least one occurrence");
+            // The frame's other names for this column release their references,
+            // so a column the frame alone owns is uniquely referenced below.
+            drop(arcs);
+            let name = || names.iter().find(|(_, owner)| *owner == identity).map(|(name, _)| name.clone());
+            let column = match Arc::get_mut(&mut column) {
+                Some(owned) => {
+                    owned
+                        .rebind_into_domain(target, operation)
+                        .map_err(|e| e.with_column(name().unwrap_or_default()))?;
+                    column
+                },
+                None => {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        copied = true;
+                    }
+                    Arc::new(
+                        column
+                            .copy_into_domain(Arc::clone(target), operation)
+                            .map_err(|e| e.with_column(name().unwrap_or_default()))?,
+                    )
+                },
+            };
+            moved.insert(identity, column);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if copied {
+            testing_hooks::record_device_to_device_copy();
+        }
+        let columns = names
+            .into_iter()
+            .map(|(name, identity)| (name, Arc::clone(&moved[&identity])))
+            .collect::<FastIndexMap<_, _>>();
+        let domain = ExecutionDomain::inherit_retained_lifetime(target, &domain)?;
+        Ok(Self { columns, row_count, domain })
+    }
+
+    /// Reports whether this frame orders its work and the release of its
+    /// columns on `stream`.
+    pub fn uses_stream(&self, stream: &CudaStream) -> bool {
+        self.domain.stream().identity() == stream.identity()
     }
 
     /// This frame with its columns in `output_domain`: columns already there

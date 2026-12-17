@@ -34,7 +34,7 @@
 
 use std::sync::Arc;
 
-use query_runtime::runtime::resident::GpuHashJoinBuildHandle;
+use query_runtime::runtime::{HoldCharge, resident::GpuHashJoinBuildHandle};
 
 use super::{
     BoundedExecutionAttempt, BoundedJoinSideFrame, GpuDataFrame, JoinNode, JoinSide, PartitionedJoinPartitionOutput,
@@ -42,7 +42,10 @@ use super::{
     compiled_keyed_equality_hash_join_options, cudf_query_error, join_keys_for_side, observe_device_memory_bytes,
 };
 use crate::exec::{
-    bounded::{RetainedJoinTableCharge, RetentionCharge, join::hash::build_bounded_hash_join},
+    bounded::{
+        compiled::lanes::{LaneHandoff, LaneOutput},
+        join::hash::build_bounded_hash_join,
+    },
     retry::{is_retryable_resource_error, record_retryable_resource_error},
 };
 
@@ -50,7 +53,7 @@ use crate::exec::{
 /// retained share. Undecided until the first probe piece; after that the set does not change.
 pub(in crate::exec::bounded::join::compiled) struct PartitionedJoinHashTables {
     tables: Option<RetainedPartitionHashTables>,
-    charges: Vec<RetainedJoinTableCharge>,
+    charges: Vec<HoldCharge>,
 }
 
 /// Read-only view of the kept tables, indexed by build partition. `None` marks a partition joined
@@ -168,6 +171,22 @@ pub(super) struct DeferredProbeSlices {
     partitions: Vec<Vec<BoundedJoinSideFrame>>,
 }
 
+impl LaneOutput for DeferredProbeSlices {
+    fn move_to_coordinator(self, handoff: &LaneHandoff<'_>) -> Result<Self> {
+        let partitions = self
+            .partitions
+            .into_iter()
+            .map(|slices| {
+                slices
+                    .into_iter()
+                    .map(|slice| Ok(BoundedJoinSideFrame { frame: handoff.data_frame(slice.frame)?, ..slice }))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { partitions })
+    }
+}
+
 impl DeferredProbeSlices {
     pub(super) fn new(partition_count: usize) -> Self {
         Self { partitions: (0..partition_count).map(|_| Vec::new()).collect() }
@@ -196,7 +215,7 @@ impl DeferredProbeSlices {
 /// attempt's deferred total.
 pub(super) struct DeferredProbePartitions {
     held: DeferredProbeSlices,
-    charge: RetentionCharge,
+    charge: HoldCharge,
 }
 
 /// Arriving slices whose batches `DeferredProbePartitions::admit` joined, to be committed once the

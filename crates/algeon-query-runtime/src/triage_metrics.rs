@@ -9,7 +9,7 @@ impl QueryMetrics {
             signals.push(TriageSignal::new(
                 TriageSeverity::Warning,
                 TriageCode::ResourceExhausted,
-                format!("{} retry attempt(s) were caused by resource exhaustion", self.retry_resource_exhausted_count),
+                format!("{} allocation(s) were rejected at the query memory cap", self.retry_resource_exhausted_count),
             ));
         }
         let verdict = if signals.is_empty() { TriageVerdict::Healthy } else { TriageVerdict::Degraded };

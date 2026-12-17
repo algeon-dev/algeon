@@ -2,7 +2,7 @@ use std::{
     fs,
     sync::{Arc, Barrier},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use ::object_store::{ObjectStoreExt, memory::InMemory, path::Path};
@@ -280,23 +280,6 @@ fn cache_fill_byte_budget_tracks_acquire_grow_and_release() {
     let third = budget.try_acquire(512).unwrap().unwrap();
     drop(second);
     drop(third);
-}
-
-#[test]
-fn execution_cancellation_sleep_ends_at_cancellation_or_deadline() {
-    let cancellation = ExecutionCancellation::new();
-    let canceller = cancellation.clone();
-    let started = Instant::now();
-    let cancel = thread::spawn(move || canceller.cancel());
-    let error = cancellation.sleep(Duration::from_secs(600), "query_engine.test.sleep").unwrap_err();
-    cancel.join().unwrap();
-    assert_eq!(error.code(), QueryErrorCode::Cancelled);
-    assert!(started.elapsed() < Duration::from_secs(60));
-
-    let expiring = ExecutionCancellation::with_deadline(Some(Instant::now() + Duration::from_millis(10)));
-    let error = expiring.sleep(Duration::from_secs(600), "query_engine.test.sleep").unwrap_err();
-    assert_eq!(error.code(), QueryErrorCode::Cancelled);
-    assert!(started.elapsed() < Duration::from_secs(60));
 }
 
 #[test]

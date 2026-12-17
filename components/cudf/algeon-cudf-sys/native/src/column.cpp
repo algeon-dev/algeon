@@ -1,6 +1,7 @@
 #include "cudf_rust/column.h"
 
 #include "execution_context_internal.hpp"
+#include "handle_access.hpp"
 #include "owning_handle.hpp"
 #include "scalar_handle.hpp"
 #include "shim_common.h"
@@ -418,6 +419,30 @@ cudf_status_t cudf_column_copy_ex(cudf_column_handle src,
       auto copy = cudf_column_state_from_handle(src).deep_copy(exec->stream, exec_mrs(*exec));
       *out      = cudf_release_column_handle(std::move(copy), cudf_capture_exec_provenance(*exec));
     }
+    return CUDF_SUCCESS;
+  }
+  CUDF_RUST_CATCH
+}
+
+cudf_status_t cudf_column_rebind_stream_ex(cudf_column_handle handle,
+                                           cudf_exec_options_t const* options)
+{
+  CUDF_RUST_NULL_CHECK(handle, "handle is null");
+  CUDF_RUST_TRY
+  {
+    auto exec                       = std::unique_ptr<cudf_exec_context>{};
+    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
+    if (exec_status != CUDF_SUCCESS) { return exec_status; }
+
+    auto& state           = cudf_column_state_from_handle(handle);
+    auto const provenance = state.destroy_provenance();
+    if (!provenance.has_value() || provenance->device != exec->device ||
+        cudf_stream_device_from_handle(options->stream) != exec->device) {
+      set_error(CUDF_ERROR_RUNTIME_BINDING_MISMATCH,
+                "column stream rebind requires the column and the stream on the options device");
+      return CUDF_ERROR_RUNTIME_BINDING_MISMATCH;
+    }
+    state.rebind_stream(exec->stream, exec->stream_lifetime);
     return CUDF_SUCCESS;
   }
   CUDF_RUST_CATCH

@@ -35,7 +35,7 @@ use super::{
         object_store::SourceObjectStoreRegistry,
     },
     ActivatedDeferredResidentPhase, AdmittedPlanIdentities, AttemptAuxiliaryPermit, AttemptAuxiliarySlots,
-    ExecutionCancellation, QueryResourceAnchor, QueryResourceEpoch, QueryServiceEpoch,
+    AttemptJobActivity, ExecutionCancellation, QueryResourceAnchor, QueryResourceEpoch, QueryServiceEpoch,
 };
 use crate::{
     attempt::AttemptHandle,
@@ -98,6 +98,7 @@ pub(super) struct StandaloneQuery {
     pub(super) next_member_id: AtomicU64,
     pub(super) memory_control_policy: MemoryControlPolicy,
     pub(super) cancellation: ExecutionCancellation,
+    pub(super) job_activity: Arc<AttemptJobActivity>,
     pub(super) parquet_footers: ParquetFooterCache,
     /// Present when the standalone context owns its runtime observation; the
     /// context then terminalizes the query itself.
@@ -170,6 +171,9 @@ pub(in crate::runtime) struct AdmittedAttempt {
     /// Owned by the query handle lifetime and shared by every context of the
     /// attempt, so permits taken on any clone draw from the one `S_d`.
     pub(in crate::runtime) auxiliary_slots: Arc<AttemptAuxiliarySlots>,
+    /// The attempt's running lane and source-read jobs; a retry attempt
+    /// starts with none.
+    pub(in crate::runtime) job_activity: Arc<AttemptJobActivity>,
     /// Parquet footers the attempt's source reads share; a retry attempt
     /// starts empty.
     pub(in crate::runtime) parquet_footers: ParquetFooterCache,

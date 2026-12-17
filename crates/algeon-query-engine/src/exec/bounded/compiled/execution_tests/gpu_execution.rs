@@ -498,8 +498,9 @@ fn compiled_gpu_executor_streams_grouped_aggregate_join_build_input_source() {
     assert_eq!(state.live_resource_count(), 0);
     assert_eq!(int32_int64_pairs_sorted(&batch, 0, 1), vec![(Some(1), Some(15)), (Some(2), Some(20))]);
     assert_eq!(
-        metrics.partial_aggregate_count, 2,
-        "the aggregate input source has two row-group chunks and should be reduced as chunk-local partials"
+        (metrics.partial_aggregate_count, metrics.partial_aggregate_input_rows),
+        (1, 4),
+        "both row-group chunks of the aggregate's source are read as one batch"
     );
     assert_compiled_partial_aggregate_uses_work_reservation_transfer(&metrics);
     assert_compiled_final_merge_uses_partitioned_strategy(&metrics);
@@ -570,8 +571,9 @@ fn compiled_gpu_executor_streams_shared_source_for_join_build_and_grouped_aggreg
         vec![(Some(1), Some(15)), (Some(1), Some(15)), (Some(2), Some(20))]
     );
     assert_eq!(
-        metrics.partial_aggregate_count, 2,
-        "the shared aggregate branch should clone the deferred source stream and reduce both row-group chunks"
+        (metrics.partial_aggregate_count, metrics.partial_aggregate_input_rows),
+        (1, 4),
+        "the shared aggregate branch should clone the deferred source stream and read both row-group chunks"
     );
     let fact = pipeline
         .resources()

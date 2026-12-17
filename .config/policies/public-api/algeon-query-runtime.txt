@@ -396,6 +396,7 @@ pub fn query_runtime::metrics::QueryMetrics::record_compiled_pipeline_task_mappi
 pub fn query_runtime::metrics::QueryMetrics::record_compiled_pipeline_tasks_executed(&mut self, u64)
 pub fn query_runtime::metrics::QueryMetrics::record_retry_resource_exhausted(&mut self)
 pub fn query_runtime::metrics::QueryMetrics::record_task_elapsed(&mut self, impl alloc::string::ToString, impl core::convert::Into<alloc::string::String>, core::time::Duration)
+pub fn query_runtime::metrics::QueryMetrics::record_unit_shrink(&mut self)
 impl query_runtime::metrics::QueryMetrics
 pub fn query_runtime::metrics::QueryMetrics::record_aggregate_strategy_decision(&mut self, impl alloc::string::ToString, &alloc::collections::btree::map::BTreeMap<&'static str, alloc::string::String>)
 pub fn query_runtime::metrics::QueryMetrics::record_final_merge_attempt(&mut self, usize)
@@ -1060,6 +1061,7 @@ pub fn query_runtime::observability::MetricsRecorder::record_source_read_prefetc
 pub fn query_runtime::observability::MetricsRecorder::record_source_read_prefetch_started(&self)
 pub fn query_runtime::observability::MetricsRecorder::record_source_read_runtime(&self, query_runtime::metrics::SourceReadRuntimeMetrics)
 pub fn query_runtime::observability::MetricsRecorder::record_task_elapsed(&self, impl alloc::string::ToString, impl core::convert::Into<alloc::string::String>, core::time::Duration)
+pub fn query_runtime::observability::MetricsRecorder::record_unit_shrink(&self)
 pub fn query_runtime::observability::MetricsRecorder::take_budget_window(&self, query_runtime::observability::recorder::state::BudgetWindow) -> query_runtime::observability::BudgetWindowPeaks
 pub struct query_runtime::observability::ObservationSequence(_)
 impl query_runtime::observability::ObservationSequence
@@ -1521,6 +1523,7 @@ pub fn query_runtime::runtime::resident::GpuDataFrame::device_allocated_size_byt
 pub fn query_runtime::runtime::resident::GpuDataFrame::frame(&self) -> &cudf::frame::dataframe::owned::DataFrame
 pub fn query_runtime::runtime::resident::GpuDataFrame::graph_residency(&self) -> core::option::Option<&query_planning::plan::graph_algorithm::residency::GraphResidencyDescriptor>
 pub fn query_runtime::runtime::resident::GpuDataFrame::into_frame(self) -> cudf::frame::dataframe::owned::DataFrame
+pub fn query_runtime::runtime::resident::GpuDataFrame::move_into_runtime(self, &cudf::runtime::owner::Runtime) -> query_planning::error::Result<Self>
 pub fn query_runtime::runtime::resident::GpuDataFrame::new(cudf::frame::dataframe::owned::DataFrame) -> Self
 pub fn query_runtime::runtime::resident::GpuDataFrame::num_columns(&self) -> usize
 pub fn query_runtime::runtime::resident::GpuDataFrame::num_rows(&self) -> usize
@@ -1816,7 +1819,6 @@ pub fn query_runtime::runtime::ExecutionCancellation::deadline(&self) -> core::o
 pub fn query_runtime::runtime::ExecutionCancellation::is_cancelled(&self) -> bool
 pub fn query_runtime::runtime::ExecutionCancellation::is_expired(&self) -> bool
 pub fn query_runtime::runtime::ExecutionCancellation::new() -> Self
-pub fn query_runtime::runtime::ExecutionCancellation::sleep(&self, core::time::Duration, &'static str) -> query_planning::error::Result<()>
 pub async fn query_runtime::runtime::ExecutionCancellation::terminated(&self, &'static str) -> query_planning::error::QueryError
 pub fn query_runtime::runtime::ExecutionCancellation::with_deadline(core::option::Option<std::time::Instant>) -> Self
 impl core::default::Default for query_runtime::runtime::ExecutionCancellation

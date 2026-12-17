@@ -14,8 +14,9 @@
 //! reruns as a hierarchical top-k at attempt 2. Inside a top-k, a failed lane fan-out reruns
 //! its candidates serially, and a failed merge level halves its fan-in and redoes that level
 //! from the same candidates, down to a fan-in of 2. Candidate row ranges never shrink, and
-//! a serial first-attempt candidate failure has nothing narrower to try. Other error codes,
-//! including physical device exhaustion, return unchanged (`exec::retry`). The query
+//! a serial first-attempt candidate failure has nothing narrower to try. Each retry runs
+//! through `exec::retry::RetryWork`. Other error codes, including physical device
+//! exhaustion, return unchanged. The query
 //! allocator enforces the cap in every path; the budget tokens here only label stages.
 
 use std::time::Instant;
@@ -46,9 +47,7 @@ use limit::{
 use query_runtime::observability::{
     RuntimeOperatorStageGuard, RuntimeOperatorStageIdentity, RuntimeOperatorStageKind, stage_context_from_execution,
 };
-use retry::{
-    final_sort_retry_facts, final_sort_topk_retry_facts, is_retryable_final_sort_error, record_final_sort_retry_error,
-};
+use retry::{final_sort_retry_facts, final_sort_topk_retry_facts};
 use sizing::{estimate_rows_bytes, estimated_bytes_per_row, final_sort_retained_bytes, final_sort_rows_per_chunk};
 use sort_lane::{
     SortLaneCandidate, execute_sort_lane_candidate, sort_lane_fan_out, sort_lane_params, split_sort_candidate_ranges,
@@ -58,13 +57,16 @@ use topk_candidate::sort_topk_candidate_with_budget;
 use topk_level::{TopKLevelItem, commit_topk_merge_level};
 
 use super::compiled::lanes::AggregateLaneDispatch;
-use crate::exec::retry::{ResourceFailureRecovery, RetryLimits, backoff_before_retry, resource_failure_recovery};
+use crate::exec::retry::{
+    ResourceFailureRecovery, RetryLimits, RetryWork, is_retryable_resource_error, record_retryable_resource_error,
+    resource_failure_recovery,
+};
 
 /// Sorts a committed input globally and applies `limit`, if any.
 ///
 /// With a limit, `should_use_hierarchical_topk` chooses between a top-k at attempt 1 and a
 /// full sort. A full sort that fails with a query-cap rejection reruns as a top-k at
-/// attempt 2 after a backoff, when `max_attempts` allows and a limit exists. Without a limit,
+/// attempt 2, when `max_attempts` allows and a limit exists. Without a limit,
 /// or with a single attempt, the error returns with `retry_attempts_exhausted` retry facts.
 /// A top-k failure returns as it is, since the top-k carries its own retry. `limit` must
 /// carry a fetch bound for the top-k; planning does not fuse an offset-only limit into the
@@ -118,52 +120,51 @@ pub(super) fn execute_final_sort_node_with_retry(
         }
     }
 
-    let result = final_sort.full_sort_limit_attempt(limit, &input, 1);
-
+    // The top-k rerun runs after the work ends, so its own retry boundaries alone see and count
+    // its failures.
+    let result = final_sort
+        .next_retry_unit(
+            &mut RetryWork::new(
+                "query_engine.exec.bounded.final_sort_hierarchical_topk_retry",
+                [FinalSortUnit::FullSort],
+            ),
+            |final_sort, unit| match unit {
+                FinalSortUnit::FullSort => final_sort.full_sort_limit_attempt(limit, &input, 1).map(Some),
+                FinalSortUnit::TopK => Ok(None),
+            },
+            |final_sort, unit, error| match unit {
+                FinalSortUnit::FullSort if max_attempts > 1 && limit.is_some() => Ok(vec![FinalSortUnit::TopK]),
+                FinalSortUnit::FullSort | FinalSortUnit::TopK => {
+                    Err(final_sort_retry_facts("retry_attempts_exhausted", final_sort.execution.metrics())
+                        .attach_to_error(error))
+                },
+            },
+        )
+        .expect("the final sort work holds a unit")
+        .and_then(|output| match (output, limit) {
+            (Some(output), _) => Ok(output),
+            (None, Some(limit)) => final_sort.hierarchical_topk(limit, input, 2),
+            (None, None) => unreachable!("the top-k rerun is queued only with a limit"),
+        });
+    final_sort.execution.metrics().add_final_sort_time(timer.elapsed());
     match result {
         Ok(output) => {
-            final_sort.execution.metrics().add_final_sort_time(timer.elapsed());
             stage_guard.finish(Some(output.frame.num_rows() as u64), None);
             Ok(output)
         },
-        Err(error) if is_retryable_final_sort_error(&error) => {
-            record_final_sort_retry_error(&error, final_sort.execution.metrics());
-            if max_attempts > 1
-                && let Some(limit) = limit
-            {
-                if let Err(backoff_error) = backoff_before_retry(
-                    final_sort.execution.context(),
-                    "query_engine.exec.bounded.final_sort_hierarchical_topk_retry",
-                ) {
-                    stage_guard.fail(&backoff_error);
-                    return Err(backoff_error);
-                }
-                match final_sort.hierarchical_topk(limit, input, 2) {
-                    Ok(output) => {
-                        final_sort.execution.metrics().add_final_sort_time(timer.elapsed());
-                        stage_guard.finish(Some(output.frame.num_rows() as u64), None);
-                        Ok(output)
-                    },
-                    Err(error) => {
-                        final_sort.execution.metrics().add_final_sort_time(timer.elapsed());
-                        stage_guard.fail(&error);
-                        Err(error)
-                    },
-                }
-            } else {
-                final_sort.execution.metrics().add_final_sort_time(timer.elapsed());
-                let error = final_sort_retry_facts("retry_attempts_exhausted", final_sort.execution.metrics())
-                    .attach_to_error(error);
-                stage_guard.fail(&error);
-                Err(error)
-            }
-        },
         Err(error) => {
-            final_sort.execution.metrics().add_final_sort_time(timer.elapsed());
             stage_guard.fail(&error);
             Err(error)
         },
     }
+}
+
+/// The unit of a final sort retry: the full sort, or the marker that a top-k rerun replaces it
+/// after a query-cap rejection. Running the marker yields no output; the caller then runs the
+/// top-k at attempt 2.
+enum FinalSortUnit {
+    FullSort,
+    TopK,
 }
 
 /// `execute_final_sort_node_with_retry` for a resident frame that has not been committed as
@@ -202,8 +203,8 @@ pub(in crate::exec::bounded) fn execute_final_sort_node_from_frame_with_retry(
             final_sort.execution.metrics().add_final_sort_time(timer.elapsed());
             Ok(ResidentGpuFrame { frame: output.frame, device_bytes: output.device_bytes })
         },
-        Err(error) if is_retryable_final_sort_error(&error) => {
-            record_final_sort_retry_error(&error, final_sort.execution.metrics());
+        Err(error) if is_retryable_resource_error(&error) => {
+            record_retryable_resource_error(&error, final_sort.execution.metrics());
             final_sort.execution.metrics().add_final_sort_time(timer.elapsed());
             Err(final_sort_retry_facts("retry_attempts_exhausted", final_sort.execution.metrics())
                 .attach_to_error(error))
@@ -247,8 +248,28 @@ struct FinalSortExecutor<'a, 'e, 'd> {
     execution: &'a mut BoundedExecutionAttempt<'e>,
     dispatch: Option<&'d AggregateLaneDispatch>,
     node_id: NodeId,
-    sort: &'a SortNode,
+    sort: &'d SortNode,
     max_attempts: usize,
+}
+
+impl<'d> FinalSortExecutor<'_, '_, 'd> {
+    /// [`RetryWork::next`] on this executor's attempt. `run` and `shrink` get the executor
+    /// rebuilt over the attempt that the work lends them.
+    fn next_retry_unit<U, T>(
+        &mut self,
+        work: &mut RetryWork<U>,
+        mut run: impl FnMut(&mut FinalSortExecutor<'_, '_, 'd>, &U) -> Result<T>,
+        mut shrink: impl FnMut(&mut FinalSortExecutor<'_, '_, 'd>, U, QueryError) -> Result<Vec<U>>,
+    ) -> Option<Result<T>> {
+        let (dispatch, node_id, sort, max_attempts) = (self.dispatch, self.node_id, self.sort, self.max_attempts);
+        work.next(
+            self.execution,
+            |execution, unit| run(&mut FinalSortExecutor { execution, dispatch, node_id, sort, max_attempts }, unit),
+            |execution, unit, error| {
+                shrink(&mut FinalSortExecutor { execution, dispatch, node_id, sort, max_attempts }, unit, error)
+            },
+        )
+    }
 }
 
 /// Adds the final sort boundary, attempt numbers and committed-progress counts to a

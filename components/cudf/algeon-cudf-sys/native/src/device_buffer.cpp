@@ -210,6 +210,18 @@ class adopted_device_buffer_column_handle_state final : public cudf_column_handl
     return _provenance;
   }
 
+  void rebind_stream(cuda::stream_ref stream, std::shared_ptr<void> stream_lifetime) noexcept override
+  {
+    auto& data = data_owner();
+    data.buffer.set_stream(stream);
+    data.provenance.stream_lifetime = stream_lifetime;
+    if (auto* const mask = null_mask_owner(); mask != nullptr) {
+      mask->buffer.set_stream(stream);
+      mask->provenance.stream_lifetime = stream_lifetime;
+    }
+    _provenance.stream_lifetime = std::move(stream_lifetime);
+  }
+
   std::unique_ptr<cudf::column> release_native_column() override
   {
     auto* const mask_owner = null_mask_owner();

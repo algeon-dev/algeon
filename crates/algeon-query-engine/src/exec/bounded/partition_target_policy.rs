@@ -43,8 +43,8 @@ impl BoundedPartitionTargetPolicy {
 
     /// Input bytes one hash partition of a grouped aggregate should hold. Each
     /// partition is aggregated whole by libcudf groupby, whose hash table and
-    /// output scale with the partition, and the incremental final merge derives
-    /// its batch and flush thresholds from the same target.
+    /// output scale with the partition, and the merge of its partial states
+    /// derives its fold thresholds from the same target.
     pub(in crate::exec::bounded) fn aggregate_partition_target_bytes(self, device_budget_bytes: u64) -> u64 {
         (device_budget_bytes / self.aggregate_partition_budget_divisor)
             .clamp(self.aggregate_partition_min_target_bytes, self.aggregate_partition_max_target_bytes)
@@ -63,9 +63,8 @@ impl BoundedPartitionTargetPolicy {
     }
 
     /// Bytes of partition hash tables that the attempt's partitioned hash joins
-    /// may keep across probe pieces, in total, together with the slices
-    /// grouped aggregates hold on the same retained-state ledger
-    /// (`BoundedExecutionAttempt::retained_state_charge`). The rest of the cap
+    /// may keep across probe pieces, in total, together with what grouped
+    /// aggregates charge to the same share (`HoldShare::RetainedState`). The rest of the cap
     /// stays for the build partitions, the deferred probe slices, the probe piece and its
     /// gather maps and output; a partition whose table does not fit is joined
     /// with a table built for one batch of deferred probe slices and dropped

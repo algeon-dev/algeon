@@ -17,7 +17,7 @@ rapids_find_package(cuml REQUIRED)
 if(NOT EXISTS "${CUML_INSTALL_DIR}/share/algeon-cuml/openmp-disabled")
   message(FATAL_ERROR "CUML_INSTALL_DIR must contain share/algeon-cuml/openmp-disabled from the OpenMP-disabled cuML build")
 endif()
-rapids_find_package(CUDAToolkit REQUIRED)
+rapids_find_package(CUDAToolkit 12.9 REQUIRED)
 
 set(CUDF_INSTALL_DIR "$ENV{CUDF_INSTALL_DIR}" CACHE PATH "Canonical cuDF install prefix")
 find_path(CUDF_RUST_INCLUDE_DIR cudf_rust/error_boundary.hpp

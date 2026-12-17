@@ -24,11 +24,13 @@ use query_planning::{
     policy::PlanningPolicy,
     source::SourceNode,
 };
+#[cfg(any(feature = "cuvs", feature = "cuml"))]
+use query_runtime::runtime::resident::GpuDataFrame;
 use query_runtime::{
     native_error::cudf_query_error,
     runtime::{
         ExecutionContext,
-        resident::{GpuDataFrame, GpuResidentInputMap, GpuResultHandle},
+        resident::{GpuResidentInputMap, GpuResultHandle},
     },
 };
 
@@ -223,8 +225,9 @@ impl<'a> CompiledGpuTaskExecutor<'a> {
     /// Turns the sink-output resource into the handle the caller keeps after
     /// the run.
     ///
-    /// Must run while any lane leases are still held; `run_resident_lane_borrow`
-    /// guarantees that ordering. The output's device bytes are retained
+    /// Lane work hands its frames to the coordinator's runtime when it
+    /// commits, so the output keeps no column bound to a lane stream and this
+    /// takes the frame without a copy. The output's device bytes are retained
     /// against the attempt's grant through a resident owner lease so the
     /// result stays accounted after the attempt's own working set is gone.
     /// Succeeds once per run.
@@ -255,29 +258,6 @@ impl<'a> CompiledGpuTaskExecutor<'a> {
             },
         };
         let ResidentGpuFrame { frame, .. } = *frame;
-        let frame = match self.aggregate_dispatch.as_ref() {
-            Some(dispatch) if dispatch.has_lanes() => {
-                // Lane leases remain live through this handoff; the resident result
-                // must not retain columns backed by a leased worker stream. The
-                // adoption runs whenever the run owns lanes, even if this task
-                // fell back to serial work: lane-backed content can reach the
-                // sink through sibling tasks sharing the same run (join probe
-                // chunks, aggregate source chunks), and tracking every producer
-                // is more coupling than one output-sized copy. A lane-less run
-                // executes everything on the root context. It returns the frame as produced,
-                // and the adoption copy that would double device usage at the sink is skipped.
-                let root_runtime = self.execution.context().runtime()?;
-                let adopted = frame.frame().copy_into_runtime(&root_runtime).map_err(|error| {
-                    cudf_query_error(
-                        "query_engine.compiled_gpu_sink.root_adoption",
-                        "failed to adopt aggregate output onto the root query runtime",
-                        error,
-                    )
-                })?;
-                GpuDataFrame::try_new_with_source_residency(adopted, &frame)?
-            },
-            _ => frame,
-        };
         let output_bytes = frame.device_allocated_size_bytes()?;
         let resident_owner = self.execution.context().retain_resident_output_owner(output_bytes)?;
         let frame = frame.with_producer_execution_scope(self.plan.execution_fingerprint());

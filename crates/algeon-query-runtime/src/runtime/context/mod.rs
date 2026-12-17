@@ -52,6 +52,7 @@ mod admitted;
 mod auxiliary_slots;
 mod cancellation;
 mod epoch;
+mod job_activity;
 mod lakehouse;
 mod leases;
 mod scope;
@@ -65,6 +66,8 @@ pub use cancellation::ExecutionCancellation;
 pub(crate) use epoch::{
     QueryResourceAnchor, QueryResourceEpoch, QueryServiceEpoch, QueryServiceEpochUser, QueryServiceResourceEpoch,
 };
+pub use job_activity::AttemptJob;
+pub(crate) use job_activity::AttemptJobActivity;
 use scope::QueryScope;
 pub(in crate::runtime) use scope::{AdmittedAttempt, DeviceRuntime, PlanScope, StreamBinding};
 #[cfg(any(test, feature = "test-hooks"))]
@@ -579,6 +582,32 @@ impl ExecutionContext {
         match &self.query {
             QueryScope::Standalone(query) => &query.cancellation,
             QueryScope::Admitted(attempt) => &attempt.cancellation,
+        }
+    }
+
+    /// Counts a lane or source-read job of this context's attempt as running
+    /// until the returned guard drops. The job takes it when it starts to run
+    /// and holds it for its whole duration.
+    #[doc(hidden)]
+    pub fn begin_attempt_job(&self) -> AttemptJob {
+        self.job_activity().begin()
+    }
+
+    /// Blocks until a running job of this context's attempt other than
+    /// `waiter` ends, and returns at once when none is running. `waiter` is
+    /// the caller's own job, if it runs as one; it does not count as running
+    /// while it waits. Cancellation, a closed epoch or the deadline fails with
+    /// the error [`Self::check_cancellation`] reports.
+    #[doc(hidden)]
+    pub fn wait_for_attempt_job_end(&self, waiter: Option<&AttemptJob>, operation: &'static str) -> Result<()> {
+        self.job_activity().wait_for_job_end(waiter, self.cancellation(), operation)?;
+        self.check_cancellation(operation)
+    }
+
+    fn job_activity(&self) -> &Arc<AttemptJobActivity> {
+        match &self.query {
+            QueryScope::Standalone(query) => &query.job_activity,
+            QueryScope::Admitted(attempt) => &attempt.job_activity,
         }
     }
 

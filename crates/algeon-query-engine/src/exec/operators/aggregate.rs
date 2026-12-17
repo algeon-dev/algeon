@@ -32,7 +32,6 @@ use query_planning::{
         AggregateExecutionStage, AggregateStrategyCapabilityDecision, aggregate_strategy_capability_decision,
     },
     mode::StatisticalAggregateExecutionMode,
-    util::fnv1a64,
 };
 
 use super::{
@@ -51,10 +50,7 @@ use super::{
     lower_single_stage_grouped_aggregate_spec, partial_global_aggregate_output_schema, partial_global_aggregate_spec,
     schema_with_datafusion_order_columns, sort_by_datafusion_order_if_present, validate_avg_output_fields,
 };
-use crate::{
-    chunk::SourceChunk,
-    materialization_sizing::{PER_COLUMN_ALIGNMENT_PADDING_BYTES, STRING_OFFSET_BYTES_CONSERVATIVE},
-};
+use crate::materialization_sizing::{PER_COLUMN_ALIGNMENT_PADDING_BYTES, STRING_OFFSET_BYTES_CONSERVATIVE};
 
 mod filter_inputs;
 mod filtered_common;
@@ -89,10 +85,7 @@ pub(in crate::exec) use host_exact::{
     execute_datafusion_exact_host_aggregate_batch, materialize_datafusion_exact_host_aggregate_input,
     prepare_datafusion_exact_host_aggregate_input_frame, upload_datafusion_exact_host_aggregate_output,
 };
-use partial_strategy::source_chunk_structural_part;
-pub(in crate::exec) use partial_strategy::{
-    record_default_grouped_aggregate_strategy_decision, record_grouped_aggregate_strategy_decision,
-};
+pub(in crate::exec) use partial_strategy::record_grouped_aggregate_strategy_decision;
 use statistical::{
     execute_gpu_native_statistical_aggregate, execute_gpu_native_statistical_aggregate_with_budget,
     should_execute_gpu_native_statistical_aggregate,
@@ -128,16 +121,6 @@ pub(in crate::exec) struct PartialAggregateInputEvidence {
     pub(in crate::exec) source_adjacent_partition_key_count: Option<u64>,
     /// Largest number of raw-input slices (source batches or frames) feeding one partition.
     pub(in crate::exec) source_adjacent_max_partition_fan_in: Option<u64>,
-}
-
-/// Hashes the identity and read shape of `chunks` (source node, file, row groups, read columns
-/// and size estimates, in order). `None` for an empty slice.
-pub(in crate::exec) fn partial_aggregate_source_chunk_fingerprint(chunks: &[SourceChunk]) -> Option<u64> {
-    if chunks.is_empty() {
-        return None;
-    }
-    let signature = chunks.iter().map(source_chunk_structural_part).collect::<Vec<_>>().join("|");
-    Some(fnv1a64(signature.as_bytes()))
 }
 
 /// Adds the strategy facts that name the statistical contract behind a variance or stddev
@@ -261,18 +244,6 @@ pub(in crate::exec) fn execute_aggregate(
         elapsed,
     );
     Ok(GpuDataFrame::new(output))
-}
-
-pub(in crate::exec) fn execute_aggregate_with_budget(
-    context: &ExecutionContext,
-    node: &AggregateNode,
-    input_schema: &ArrowSchemaRef,
-    input: GpuDataFrame,
-    output_schema: &ArrowSchemaRef,
-    token: &ExecutionBudgetToken,
-    metrics: &ExecutionMetrics,
-) -> Result<GpuDataFrame> {
-    execute_aggregate_with_budget_for_node(context, None, node, input_schema, input, output_schema, token, metrics)
 }
 
 /// Single-stage aggregate under `token`, the bounded counterpart of `execute_aggregate`.
