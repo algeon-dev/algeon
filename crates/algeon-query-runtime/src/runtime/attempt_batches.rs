@@ -382,6 +382,8 @@ thread_local! {
     static BEFORE_MOVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Runs on the unpinning thread once a pin count is returned.
     static AFTER_UNPIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Runs on the evicting thread once it found nothing to move, before it waits for other moves.
+    static BEFORE_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 impl AttemptBatchStore {
@@ -524,14 +526,20 @@ impl AttemptBatchStore {
         }
         let mut refused = HashSet::new();
         while eviction.freed_bytes < bytes {
-            let Some(Victim { batch, device_bytes, reserved, frame }) =
-                self.take_victim(bytes - eviction.freed_bytes, spare, &mut refused)
-            else {
-                if eviction.freed_bytes == 0 && eviction.pin_failure.is_none() {
-                    eviction.freed_bytes = self.wait_for_moves_out();
-                }
-                break;
-            };
+            let Victim { batch, device_bytes, reserved, frame } =
+                match self.take_victim(bytes - eviction.freed_bytes, spare, &mut refused) {
+                    Pick::Victim(victim) => *victim,
+                    Pick::Nothing { moving_out } => {
+                        if eviction.freed_bytes == 0 && eviction.pin_failure.is_none() {
+                            #[cfg(test)]
+                            if let Some(hook) = BEFORE_WAIT.with(|hook| hook.borrow_mut().take()) {
+                                hook();
+                            }
+                            eviction.freed_bytes = self.wait_for_moves_out(&moving_out);
+                        }
+                        break;
+                    },
+                };
             let guard = MoveOutGuard { shared: &self.shared, batch, reserved, armed: true };
             #[cfg(test)]
             if let Some(hook) = BEFORE_MOVE.with(|hook| hook.borrow_mut().take()) {
@@ -571,16 +579,10 @@ impl AttemptBatchStore {
         Ok(eviction)
     }
 
-    /// Waits until the batches that other threads are moving out have settled, and returns the
-    /// device bytes of those that left the device.
-    fn wait_for_moves_out(&self) -> u64 {
+    /// Waits until the `moving` batches, which other threads were moving out, have settled, and
+    /// returns the device bytes of those that left the device.
+    fn wait_for_moves_out(&self, moving: &[(u64, u64)]) -> u64 {
         let mut state = self.shared.state();
-        let moving = state
-            .batches
-            .iter()
-            .filter(|(_, stored)| matches!(stored.residence, Residence::MovingOut))
-            .map(|(&batch, stored)| (batch, stored.device_bytes))
-            .collect::<Vec<_>>();
         let still_moving = |state: &StoreState, batch: &u64| {
             state.batches.get(batch).is_some_and(|stored| matches!(stored.residence, Residence::MovingOut))
         };
@@ -593,14 +595,24 @@ impl AttemptBatchStore {
         moving.iter().filter(|(batch, _)| left_device(batch)).map(|(_, bytes)| bytes).sum()
     }
 
-    /// Marks the batch to move next as moving and takes its frame, or returns `None` when no batch
-    /// can move. `missing` is the device memory still to free.
-    fn take_victim(&self, missing: u64, spare: Spare, refused: &mut HashSet<u64>) -> Option<Victim> {
+    /// Marks the batch to move next as moving and takes its frame. When no batch can move, returns
+    /// the batches that other threads are moving out, found under the same lock, so that a move
+    /// that settles before the caller waits still counts. `missing` is the device memory still to
+    /// free.
+    fn take_victim(&self, missing: u64, spare: Spare, refused: &mut HashSet<u64>) -> Pick {
         let mut state = self.shared.state();
         loop {
+            let nothing = |state: &StoreState| Pick::Nothing {
+                moving_out: state
+                    .batches
+                    .iter()
+                    .filter(|(_, stored)| matches!(stored.residence, Residence::MovingOut))
+                    .map(|(&batch, stored)| (batch, stored.device_bytes))
+                    .collect(),
+            };
             let left = self.shared.host_share_bytes.saturating_sub(state.host_bytes);
             if left == 0 {
-                return None;
+                return nothing(&state);
             }
             let candidates = state
                 .batches
@@ -613,11 +625,15 @@ impl AttemptBatchStore {
                 })
                 .map(|(&batch, stored)| (stored.next_use, stored.device_bytes, batch))
                 .collect::<Vec<_>>();
-            let furthest = candidates.iter().map(|(next_use, ..)| *next_use).max()?;
+            let Some(furthest) = candidates.iter().map(|(next_use, ..)| *next_use).max() else {
+                return nothing(&state);
+            };
             let at_furthest = candidates.iter().filter(|(next_use, ..)| *next_use == furthest);
             let covering =
                 at_furthest.clone().filter(|(_, bytes, _)| *bytes >= missing).min_by_key(|(_, bytes, _)| *bytes);
-            let (_, _, batch) = covering.or_else(|| at_furthest.max_by_key(|(_, bytes, _)| *bytes)).copied()?;
+            let (_, _, batch) = *covering
+                .or_else(|| at_furthest.max_by_key(|(_, bytes, _)| *bytes))
+                .expect("a candidate is at the furthest next use");
             let entry = state.entry(batch);
             let Residence::Device(frame) = &entry.residence else { unreachable!("the candidate is on the device") };
             let reserved = match frame.frame().host_slab_bytes(&self.shared.host_pool) {
@@ -633,9 +649,18 @@ impl AttemptBatchStore {
             entry.slab_bytes = reserved;
             let device_bytes = entry.device_bytes;
             state.host_bytes += reserved;
-            return Some(Victim { batch, device_bytes, reserved, frame });
+            return Pick::Victim(Box::new(Victim { batch, device_bytes, reserved, frame }));
         }
     }
+}
+
+/// What [`AttemptBatchStore::take_victim`] found.
+enum Pick {
+    Victim(Box<Victim>),
+    /// The batches, with their device bytes, that other threads were moving out.
+    Nothing {
+        moving_out: Vec<(u64, u64)>,
+    },
 }
 
 /// A batch marked as moving out, with the slab bytes reserved for it.
@@ -1084,6 +1109,44 @@ mod tests {
                 batch.device_bytes(),
                 "the second eviction counts the move it waited for"
             );
+        });
+    }
+
+    /// The other thread's move settles after the second eviction found nothing to move and before
+    /// it waits. The second eviction still counts the move it found in flight.
+    #[test]
+    fn an_eviction_counts_a_move_that_settles_before_it_waits() {
+        let runtime = Runtime::new().unwrap();
+        let store = AttemptBatchStore::with_caps(0, 0, pool(1 << 20), 1 << 20);
+        let metrics = metrics();
+        let batch = insert(&store, frame(&runtime, 0, 1_000), NextUse::new(0, 0));
+        let (marked, on_marked) = mpsc::channel();
+        let (release, on_release) = mpsc::channel::<()>();
+        let (settled, on_settled) = mpsc::channel::<()>();
+
+        thread::scope(|scope| {
+            let mover = scope.spawn(|| {
+                BEFORE_MOVE.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        marked.send(()).unwrap();
+                        on_release.recv().unwrap();
+                    }));
+                });
+                store.evict(1, ANY, &metrics).unwrap().freed_bytes
+            });
+            on_marked.recv().unwrap();
+            let second = scope.spawn(|| {
+                BEFORE_WAIT.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        release.send(()).unwrap();
+                        on_settled.recv().unwrap();
+                    }));
+                });
+                store.evict(1, ANY, &metrics).unwrap().freed_bytes
+            });
+            assert_eq!(mover.join().unwrap(), batch.device_bytes());
+            settled.send(()).unwrap();
+            assert_eq!(second.join().unwrap(), batch.device_bytes(), "the second eviction counts the settled move");
         });
     }
 
