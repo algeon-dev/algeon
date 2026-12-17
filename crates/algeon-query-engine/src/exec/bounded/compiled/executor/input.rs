@@ -1,14 +1,26 @@
 use query_planning::{
     error::{QueryError, Result},
-    pipeline::{PipelineTask, ResidentDataForm, ResidentResourceId, ResourceSharing},
+    pipeline::{PipelineTask, PipelineTaskKind, ResidentDataForm, ResidentResourceId, ResourceSharing},
+    plan::NodeId,
 };
 
 use super::{CompiledGpuResource, CompiledGpuTaskExecutor, CompiledPipelineState, CompiledTaskExecutor};
-use crate::exec::bounded::{
-    ResidentGpuFrame,
-    compiled::{helpers::invalid, resource::CompiledGpuResourcePayload},
-    materialize_bounded_join_leaf_local_parquet_source_stream,
+use crate::exec::{
+    bounded::{
+        BoundedExecutionAttempt, GpuDataFrame, ResidentGpuFrame, attach_budget_token_failure_facts,
+        compiled::{
+            ResidentFrameStreamPayload,
+            helpers::{invalid, plan_node},
+            resource::CompiledGpuResourcePayload,
+        },
+        cudf_query_error, execution_budget_token_for_boundary,
+        materialize_bounded_join_leaf_local_parquet_source_stream, observe_device_memory_bytes,
+    },
+    retry::run_step,
 };
+
+/// Operation of a wait between runs of a unary output concatenation.
+const UNARY_OUTPUT_STAGE: &str = "query_engine.exec.bounded.unary_output_concat_step";
 
 impl CompiledGpuTaskExecutor<'_> {
     /// Hands `task` one input under the resource's compiled sharing contract.
@@ -101,7 +113,10 @@ impl CompiledGpuTaskExecutor<'_> {
     /// A deferred source read the contract does not let consumers take as is
     /// is read once here into one resident frame, and a lazy stream that
     /// several consumers share immutably is collected once into its chunks.
-    /// Neither leaves a consumer to replay the producer.
+    /// Neither leaves a consumer to replay the producer. A unary task's frame
+    /// stream for a frame resource is pulled and concatenated in stream order;
+    /// a frame stream from any other task for a frame resource breaks the
+    /// contract.
     pub(super) fn settle_task_output(
         &mut self,
         task: &PipelineTask,
@@ -123,6 +138,12 @@ impl CompiledGpuTaskExecutor<'_> {
             {
                 prefetch.finish(&mut self.execution).map(CompiledGpuResource::new)
             },
+            CompiledGpuResourcePayload::ResidentFrameStream(stream)
+                if form == ResidentDataForm::Frame && task.kind() == PipelineTaskKind::Unary =>
+            {
+                let node_id = plan_node(task)?;
+                self.settle_unary_frame_stream(node_id, stream).map(CompiledGpuResource::new)
+            },
             CompiledGpuResourcePayload::ResidentFrameStream(stream) if form == ResidentDataForm::Frame => {
                 let output = CompiledGpuResource::frame_stream_payload(stream);
                 let error = invalid("compiled task produced a frame stream for a frame resource")
@@ -140,6 +161,78 @@ impl CompiledGpuTaskExecutor<'_> {
             payload => Ok(CompiledGpuResource { payload }),
         }
     }
+
+    /// Pulls every frame of a unary task's output stream and concatenates them in stream order.
+    /// The pulled frames stay until the concatenation succeeds, so a rejected concatenation runs
+    /// again as one step.
+    fn settle_unary_frame_stream(
+        &mut self,
+        node_id: NodeId,
+        stream: ResidentFrameStreamPayload,
+    ) -> Result<ResidentGpuFrame> {
+        let mut frames = stream.into_remaining_frames_owned(&mut self.execution)?;
+        match frames.len() {
+            0 => {
+                let schema = self
+                    .plan
+                    .node(node_id)
+                    .ok_or_else(|| {
+                        invalid("compiled unary task references a missing plan node").with_fact("plan_node_id", node_id)
+                    })?
+                    .output_schema();
+                let frame =
+                    self.execution.context().runtime()?.empty_dataframe_from_arrow_schema(schema).map_err(|error| {
+                        cudf_query_error(
+                            "query_engine.bounded.unary_output.empty",
+                            "failed to build the zero-row output of a unary stream",
+                            error,
+                        )
+                        .with_fact("node_id", node_id)
+                    })?;
+                let frame = GpuDataFrame::new(frame);
+                let bytes = observe_device_memory_bytes(&frame, self.execution.metrics())?;
+                Ok(ResidentGpuFrame::with_device_bytes(frame, bytes))
+            },
+            1 => Ok(frames.pop().expect("one frame checked")),
+            _ => {
+                let frames = frames.into_iter().map(|frame| frame.frame).collect::<Vec<_>>();
+                run_step(&mut self.execution, UNARY_OUTPUT_STAGE, |execution| {
+                    concatenate_unary_output(execution, node_id, &frames)
+                })
+            },
+        }
+    }
+}
+
+fn concatenate_unary_output(
+    execution: &BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
+    frames: &[GpuDataFrame],
+) -> Result<ResidentGpuFrame> {
+    let (first, rest) = frames.split_first().expect("a concatenation has an input");
+    let token = execution_budget_token_for_boundary(
+        execution.context(),
+        execution.device_budget_bytes(),
+        "unary_output_concat",
+        "query_engine.bounded.unary_output.concatenate.budget_token",
+        "failed to create unary output concatenation budget token",
+    )?;
+    let rest = rest.iter().map(GpuDataFrame::frame).collect::<Vec<_>>();
+    let output = first.frame().on(token.exec()).concat_many(&rest).map_err(|error| {
+        attach_budget_token_failure_facts(
+            cudf_query_error(
+                "query_engine.bounded.unary_output.concatenate",
+                "failed to concatenate the frames of a unary stream",
+                error,
+            )
+            .with_fact("node_id", node_id)
+            .with_fact("input_count", frames.len()),
+            &token,
+        )
+    })?;
+    let output = GpuDataFrame::new(output);
+    let bytes = observe_device_memory_bytes(&output, execution.metrics())?;
+    Ok(ResidentGpuFrame::with_device_bytes(output, bytes))
 }
 
 fn shared_input_error(

@@ -439,6 +439,54 @@ fn capability_admission_keeps_filtered_source_read_deferred_for_frame_only_consu
     }
 }
 
+/// A HAVING whose consumer takes one frame still pulls its aggregate's output frame by frame, so the
+/// aggregate never concatenates every group before the filter drops most of them. The filter's own
+/// output stays the frame its consumer takes.
+#[test]
+fn an_aggregate_under_a_having_streams_into_the_filter_whatever_reads_the_filter() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Int32, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let aggregate_schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Int32, false),
+        Field::new("total", DataType::Int64, true),
+    ]));
+    let mut builder = QueryPlanBuilder::new();
+    let source = builder.add_source(SourceNode::LocalParquet(LocalParquetSource::new(
+        "/tmp/capability-first-having.parquet",
+        Arc::clone(&schema),
+        schema.fields().iter().map(|field| field.name().clone()).collect(),
+    )));
+    let aggregate = builder
+        .add_aggregate(
+            source,
+            AggregateSpec::new(
+                vec![Expr::column("grp")],
+                vec![AggregateExpr::new(AggregateFunction::Sum, Expr::column("value"), "total")],
+            ),
+            aggregate_schema,
+        )
+        .unwrap();
+    let having = builder
+        .add_filter(
+            aggregate,
+            Expr::binary(Expr::column("total"), BinaryOp::Gt, Expr::literal(LiteralValue::Int64(300))),
+        )
+        .unwrap();
+    let sort = builder.add_sort(having, SortSpec::new(vec![SortExpr::new(Expr::column("grp"), false, false)])).unwrap();
+    let plan = builder.finish_with_host_sink(sort).unwrap();
+
+    let decision = admit_default(&plan).expect("admission should not error");
+    let pipeline = decision.admission().expect("the plan is admitted").pipeline();
+    let output_form = |kind| {
+        let producer = pipeline.tasks().iter().find(|task| task.kind() == kind).expect("compiled task").id();
+        pipeline.resources().iter().find(|resource| resource.producer() == producer).expect("output").data_form()
+    };
+    assert_eq!(output_form(PipelineTaskKind::Aggregate), ResidentDataForm::FrameStream);
+    assert_eq!(output_form(PipelineTaskKind::Unary), ResidentDataForm::Frame);
+}
+
 /// A row-number window over a literal source, ordered by `value` when `order_by`.
 fn literal_row_number_plan(order_by: bool) -> QueryPlan {
     let input_schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Int32, false)]));
