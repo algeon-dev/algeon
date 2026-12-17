@@ -7,7 +7,7 @@ use query_planning::error::QueryErrorCode;
 use super::*;
 use crate::{
     observability::MetricsRecorder,
-    runtime::{GpuBackendDeviceConfig, GpuDeviceMemoryLimit, GpuMemoryOwnership, NextUse},
+    runtime::{GpuBackendDeviceConfig, GpuDeviceMemoryLimit, GpuMemoryOwnership, NextUse, Spare},
 };
 
 fn wait_until(deadline: Instant, mut condition: impl FnMut() -> bool, what: &str) {
@@ -1020,7 +1020,10 @@ fn a_stored_batch_left_in_host_memory_quarantines_the_device() {
     let store = context.context().attempt_batches();
     let batch = store.insert(GpuDataFrame::new(frame), 8_000, NextUse::new(0, 0));
     let metrics = MetricsRecorder::new(RuntimeObservationHandle::disabled(), PlanExecutionId::new("leak"));
-    assert_eq!(store.evict(1, None, &metrics).expect("the batch moves").freed_bytes, 8_000);
+    assert_eq!(
+        store.evict(1, Spare::UsedBefore(NextUse::new(0, 0)), &metrics).expect("the batch moves").freed_bytes,
+        8_000
+    );
     // A handle that is never dropped stands for an owner that leaked the batch.
     std::mem::forget(batch);
     drop(context);

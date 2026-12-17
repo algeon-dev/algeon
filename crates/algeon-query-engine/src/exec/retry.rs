@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 
 use query_planning::execution_contracts::MemoryControlPolicy;
-use query_runtime::runtime::PinEpoch;
+use query_runtime::runtime::{PinEpoch, Spare};
 
 use super::{ExecutionContext, ExecutionMetrics, QueryError, QueryErrorCode, Result, bounded::BoundedExecutionAttempt};
 
@@ -229,7 +229,7 @@ impl RoomMaking {
         let bytes = requested.saturating_mul(1u64.checked_shl(self.requests).unwrap_or(u64::MAX)).min(grant);
         self.asked_for_grant = bytes == grant;
         self.requests += 1;
-        let eviction = execution.evict(bytes, self.since)?;
+        let eviction = execution.evict(bytes, Spare::PinnedSince(self.since))?;
         if self.pin_failure.is_none() {
             self.pin_failure = eviction.pin_failure;
         }

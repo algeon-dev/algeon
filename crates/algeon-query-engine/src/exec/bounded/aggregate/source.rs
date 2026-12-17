@@ -20,7 +20,8 @@ use super::{
     SourceAggregateTopK, SourceChunk, SourceChunkBatch,
     accumulation::{
         AggregateAccumulation, AggregateTarget, CountSource, InputPartition, InputPiece, InputShare, InputTreatment,
-        PartitionCounts, PartitionSlices, SourceFacts, StagedPiece, StoredBytes, reduce_partition, stage_piece,
+        PartitionCounts, PartitionSlices, SPARED_AHEAD, SourceFacts, StagedPiece, StoredBytes, reduce_partition,
+        stage_piece,
     },
 };
 use crate::{
@@ -142,7 +143,7 @@ impl SourceRun {
         let Some((batch, room_bytes)) = self.queue.next_batch(self.accumulation.stored_bytes(), treatment) else {
             return Ok(None);
         };
-        execution.evict(room_bytes, execution.pin_epoch())?;
+        execution.evict(room_bytes, SPARED_AHEAD)?;
         Ok(Some(SourceWork::Batch(BatchWork { batch, treatment, counts, measure: self.queue.measure })))
     }
 

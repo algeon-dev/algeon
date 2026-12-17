@@ -273,8 +273,7 @@ fn distinct_keys_are_cut_for_the_whole_input_and_aggregated_once_per_partition()
 /// by another holder, the ninth 16 MB frame therefore aggregates a partition early. The result
 /// does not change, and the copies that two partial aggregates of one partition keep are merged.
 /// The share belongs to the attempt, so a holder in another fragment of it takes the same share.
-/// While a HOST share could hold every stored batch, the slices carry no charge and nothing is
-/// aggregated early; a HOST share they outgrow leaves the charge as it is without one.
+/// A HOST share that could hold every stored batch leaves the charge as it is.
 fn waiting_slices_are_aggregated_early_when_the_share_refuses_them() {
     let case = Case::distinct_pairs();
     let budget = 1024 * MIB;
@@ -282,8 +281,7 @@ fn waiting_slices_are_aggregated_early_when_the_share_refuses_them() {
         (None, 0, 2),
         (Some(ShareHolder::SameFragment), 0, 3),
         (Some(ShareHolder::OtherFragment), 0, 3),
-        (Some(ShareHolder::SameFragment), 1024 * MIB, 2),
-        (Some(ShareHolder::SameFragment), 64 * MIB, 3),
+        (Some(ShareHolder::SameFragment), 1024 * MIB, 3),
     ] {
         let fixture = Fixture::with_host_spill_limit(budget, host_spill_limit);
         let mut execution = fixture.attempt();
@@ -713,7 +711,7 @@ impl ResidentFrameStreamSource for FailingFrames {
         }
         let operation = "query_engine.aggregate.accumulation_test_input";
         let store = execution.context().attempt_batches();
-        if let Err(error) = store.evict(u64::MAX, None, execution.metrics()) {
+        if let Err(error) = store.evict(u64::MAX, Spare::UsedBefore(NextUse::new(0, 0)), execution.metrics()) {
             return Some(Err(error));
         }
         Some(match self.end {

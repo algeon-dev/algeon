@@ -39,7 +39,8 @@ mod tests;
 
 #[doc(hidden)]
 pub use attempt_batches::{
-    AttemptBatchStore, AttemptBatchUsage, BatchPin, Eviction, HoldCharge, HoldShare, NextUse, PinEpoch, StoredBatch,
+    AttemptBatchStore, AttemptBatchUsage, BatchPin, Eviction, HoldCharge, HoldShare, NextUse, PinEpoch, Spare,
+    StoredBatch,
 };
 #[doc(hidden)]
 pub use attempt_domain::AttemptStreamProviderRoute;

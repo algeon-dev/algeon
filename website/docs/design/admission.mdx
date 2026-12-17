@@ -213,9 +213,9 @@ the partition that asked for more. The charge returns when a step consumes the
 batches, or when the aggregate fails or is dropped. The merged state is the
 aggregate's result and carries no charge. While the attempt's
 [HOST share](#host-spill) has room for every stored batch that could move plus
-the one being stored, waiting rows and partial states carry no charge at all,
-and the quarter causes no early reduce and no early merge. When the HOST share
-is used up, the charges work as without it.
+the one being stored, partial states carry no charge at all, and the quarter
+causes no early merge. When the HOST share is used up, the charges work as
+without it.
 
 The same quarter of the grant bounds the build chunks that a
 [streaming join build](./gpu-execution.mdx#partitioned-joins) holds whole while
@@ -260,12 +260,14 @@ Kept join tables, held probe rows, resident results, cached source data and
 frames that share columns stay on the device.
 
 Batches move at two points. Before the coordinator dispatches a source batch
-of an aggregate, it moves batches until the stored batches that stay on the
-device, what the attempt held when the aggregate started and the estimated
-working sets of all lanes fit the grant. The batch is sized with the movable
-batches counted as free, up to the HOST bytes the attempt has left. After a
-query-cap rejection, a retry unit or step moves batches worth the bytes the
-rejected allocation asked for, twice as many on each further rejection of the
+of an aggregate, it moves partial and merged states until the stored batches
+that stay on the device, what the attempt held when the aggregate started and
+the estimated working sets of all lanes fit the grant. The batch is sized with
+the movable partial and merged states counted as free, up to the HOST bytes the
+attempt has left. Pulled frames and waiting slices stay, because the next
+partial aggregates read them. After a query-cap rejection, a retry unit or step
+moves batches of any kind worth the bytes the rejected allocation asked for,
+twice as many on each further rejection of the
 same work up to the grant, and runs the work again. The batches that work read
 stay. After a request for the whole grant, the next rejection of that work
 moves nothing. An eviction that finds nothing to move while another thread

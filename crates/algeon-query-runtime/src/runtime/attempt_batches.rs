@@ -69,10 +69,27 @@ impl NextUse {
     }
 }
 
-/// A point in the order of the store's pins, from [`AttemptBatchStore::pin_epoch`]. Eviction
-/// leaves alone the batches pinned at or after it.
+/// A point in the order of the store's pins, from [`AttemptBatchStore::pin_epoch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PinEpoch(u64);
+
+/// The batches an eviction leaves on the device, besides those that cannot move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spare {
+    /// The batches pinned at or after the epoch, which the work that recorded it read.
+    PinnedSince(PinEpoch),
+    /// The batches whose next use comes before this one.
+    UsedBefore(NextUse),
+}
+
+impl Spare {
+    fn spares(self, stored: &StoredFrame) -> bool {
+        match self {
+            Self::PinnedSince(PinEpoch(since)) => stored.last_pin >= since,
+            Self::UsedBefore(next_use) => stored.next_use < next_use,
+        }
+    }
+}
 
 /// The batches of one attempt and the shares that bound what it holds.
 #[derive(Clone)]
@@ -450,12 +467,14 @@ impl AttemptBatchStore {
         PinEpoch(self.shared.state().pin_clock)
     }
 
-    /// Device bytes of the batches that could move to the host now, each of which the HOST share has
-    /// room for, up to the bytes the share has left.
-    pub fn movable_bytes(&self) -> u64 {
+    /// Device bytes of the batches that an eviction sparing `spare` could move to the host now,
+    /// each of which the HOST share has room for, up to the bytes the share has left.
+    pub fn movable_bytes(&self, spare: Spare) -> u64 {
         let state = self.shared.state();
         let left = self.shared.host_share_bytes.saturating_sub(state.host_bytes);
-        let movable = self.movable(&state).filter(|stored| self.shared.slab_bytes_for(stored.device_bytes) <= left);
+        let movable = self
+            .movable(&state)
+            .filter(|stored| !spare.spares(stored) && self.shared.slab_bytes_for(stored.device_bytes) <= left);
         movable.map(|stored| stored.device_bytes).sum::<u64>().min(left)
     }
 
@@ -476,9 +495,9 @@ impl AttemptBatchStore {
     }
 
     /// Moves batches to host memory until at least `bytes` of device memory are free, or no batch
-    /// that can move is left. Batches a reader holds, batches pinned at or after `since`, batches
-    /// whose columns another frame shares and batches the HOST share cannot hold stay. Each move
-    /// is recorded in `metrics`.
+    /// that can move is left. Batches a reader holds, batches that `spare` names, batches whose
+    /// columns another frame shares and batches the HOST share cannot hold stay. Each move is
+    /// recorded in `metrics`.
     ///
     /// When no batch can move and nothing was freed while other threads are moving batches out,
     /// the eviction waits for those moves and reports the bytes they freed, so that two units
@@ -488,7 +507,7 @@ impl AttemptBatchStore {
     ///
     /// A move whose copy could not be proven quarantines the device; the batch is lost and the
     /// fault is returned.
-    pub fn evict(&self, bytes: u64, since: Option<PinEpoch>, metrics: &MetricsRecorder) -> Result<Eviction> {
+    pub fn evict(&self, bytes: u64, spare: Spare, metrics: &MetricsRecorder) -> Result<Eviction> {
         let mut eviction = Eviction::default();
         if self.shared.host_share_bytes == 0 {
             return Ok(eviction);
@@ -496,7 +515,7 @@ impl AttemptBatchStore {
         let mut refused = HashSet::new();
         while eviction.freed_bytes < bytes {
             let Some(Victim { batch, device_bytes, reserved, frame }) =
-                self.take_victim(bytes - eviction.freed_bytes, since, &mut refused)
+                self.take_victim(bytes - eviction.freed_bytes, spare, &mut refused)
             else {
                 if eviction.freed_bytes == 0 && eviction.pin_failure.is_none() {
                     eviction.freed_bytes = self.wait_for_moves_out();
@@ -566,7 +585,7 @@ impl AttemptBatchStore {
 
     /// Marks the batch to move next as moving and takes its frame, or returns `None` when no batch
     /// can move. `missing` is the device memory still to free.
-    fn take_victim(&self, missing: u64, since: Option<PinEpoch>, refused: &mut HashSet<u64>) -> Option<Victim> {
+    fn take_victim(&self, missing: u64, spare: Spare, refused: &mut HashSet<u64>) -> Option<Victim> {
         let mut state = self.shared.state();
         loop {
             let left = self.shared.host_share_bytes.saturating_sub(state.host_bytes);
@@ -579,7 +598,7 @@ impl AttemptBatchStore {
                 .filter(|(batch, stored)| {
                     stored.pins == 0
                         && !refused.contains(*batch)
-                        && since.is_none_or(|PinEpoch(since)| stored.last_pin < since)
+                        && !spare.spares(stored)
                         && matches!(&stored.residence, Residence::Device(frame) if frame.is_host_movable())
                 })
                 .map(|(&batch, stored)| (stored.next_use, stored.device_bytes, batch))
@@ -811,6 +830,8 @@ mod tests {
     };
 
     const SLAB: usize = 64 * 1024;
+    /// Spares no batch: every next use comes at or after the first.
+    const ANY: Spare = Spare::UsedBefore(NextUse::new(0, 0));
 
     fn pool(capacity_bytes: usize) -> PinnedSlabPool {
         PinnedSlabPool::new(SLAB, SLAB, capacity_bytes).expect("pool")
@@ -873,7 +894,7 @@ mod tests {
         let metrics = metrics();
         let batch = insert(&store, frame(&runtime, 0, 10_000), NextUse::new(0, 0));
 
-        assert_eq!(store.evict(1, None, &metrics).unwrap().freed_bytes, batch.device_bytes());
+        assert_eq!(store.evict(1, ANY, &metrics).unwrap().freed_bytes, batch.device_bytes());
         let usage = store.usage();
         assert_eq!((usage.stored_bytes, usage.host_bytes), (0, 2 * SLAB as u64));
         let pin = batch.pin(&metrics).unwrap();
@@ -883,7 +904,7 @@ mod tests {
         assert_eq!(pool.usage().leased_bytes, 0, "a restored batch keeps no slab");
         drop(pin);
         assert_eq!(
-            store.evict(1, None, &metrics).unwrap().freed_bytes,
+            store.evict(1, ANY, &metrics).unwrap().freed_bytes,
             batch.device_bytes(),
             "a restored batch moves again"
         );
@@ -904,21 +925,35 @@ mod tests {
         let pin = later_pinned.pin(&metrics).unwrap();
 
         // Among the latest key, the smallest batch that covers one byte goes.
-        assert_eq!(store.evict(1, None, &metrics).unwrap().freed_bytes, late_small.device_bytes());
+        assert_eq!(store.evict(1, ANY, &metrics).unwrap().freed_bytes, late_small.device_bytes());
         assert!(on_host(&late_small) && !on_host(&late_large), "a pinned batch never moves");
         late_small.pin(&metrics).unwrap();
         // Nothing of that key covers more than the largest, so the largest goes.
         let missing = late_large.device_bytes() + 1;
-        let freed = store.evict(missing, None, &metrics).unwrap().freed_bytes;
+        let freed = store.evict(missing, ANY, &metrics).unwrap().freed_bytes;
         assert!(on_host(&late_large));
         assert!(freed >= missing && !on_host(&soon) && !on_host(&later_pinned));
 
         drop(pin);
         let since = store.pin_epoch();
         middle.pin(&metrics).unwrap();
-        let freed = store.evict(u64::MAX, Some(since), &metrics).unwrap().freed_bytes;
+        let freed = store.evict(u64::MAX, Spare::PinnedSince(since), &metrics).unwrap().freed_bytes;
         assert!(freed > 0 && on_host(&later_pinned) && on_host(&soon));
         assert!(!on_host(&middle), "a batch pinned since the epoch stays");
+    }
+
+    #[test]
+    fn an_eviction_spares_the_batches_used_before_a_point() {
+        let runtime = Runtime::new().unwrap();
+        let store = AttemptBatchStore::with_caps(0, 0, pool(16 << 20), 16 << 20);
+        let metrics = metrics();
+        let soon = insert(&store, frame(&runtime, 0, 50_000), NextUse::new(0, 3));
+        let late = insert(&store, frame(&runtime, 0, 1_000), NextUse::new(1, 0));
+        let spare = Spare::UsedBefore(NextUse::new(1, 0));
+
+        assert_eq!(store.movable_bytes(spare), late.device_bytes());
+        assert_eq!(store.evict(u64::MAX, spare, &metrics).unwrap().freed_bytes, late.device_bytes());
+        assert!(on_host(&late) && !on_host(&soon));
     }
 
     #[test]
@@ -937,10 +972,10 @@ mod tests {
             insert(&store, frame(&runtime, 0, 100).with_retained_normalization_source(owner), NextUse::new(1, 0));
         let oversized = insert(&store, frame(&runtime, 0, 100_000), NextUse::new(1, 0));
 
-        assert_eq!(store.evict(u64::MAX, None, &metrics).unwrap().freed_bytes, 0);
+        assert_eq!(store.evict(u64::MAX, ANY, &metrics).unwrap().freed_bytes, 0);
         assert!(!on_host(&leased) && !on_host(&oversized));
         assert_eq!(store.usage().host_bytes, 0);
-        assert_eq!(store.movable_bytes(), 0);
+        assert_eq!(store.movable_bytes(ANY), 0);
     }
 
     #[test]
@@ -960,7 +995,7 @@ mod tests {
                         on_release.recv().unwrap();
                     }));
                 });
-                store.evict(1, None, &metrics).unwrap().freed_bytes
+                store.evict(1, ANY, &metrics).unwrap().freed_bytes
             });
             on_marked.recv().unwrap();
             let reader = scope.spawn(|| values(&batch.pin(&metrics).unwrap()));
@@ -986,7 +1021,7 @@ mod tests {
         let freed_by_hook = Rc::clone(&freed);
         AFTER_UNPIN.with(|hook| {
             *hook.borrow_mut() =
-                Some(Box::new(move || freed_by_hook.set(store.evict(1, None, &metrics()).unwrap().freed_bytes)));
+                Some(Box::new(move || freed_by_hook.set(store.evict(1, ANY, &metrics()).unwrap().freed_bytes)));
         });
 
         drop(batch.pin(&metrics()).unwrap());
@@ -1012,10 +1047,10 @@ mod tests {
                         on_release.recv().unwrap();
                     }));
                 });
-                store.evict(1, None, &metrics).unwrap().freed_bytes
+                store.evict(1, ANY, &metrics).unwrap().freed_bytes
             });
             on_marked.recv().unwrap();
-            let second = scope.spawn(|| store.evict(1, None, &metrics).unwrap().freed_bytes);
+            let second = scope.spawn(|| store.evict(1, ANY, &metrics).unwrap().freed_bytes);
             while store.shared.state().waiting == 0 && !second.is_finished() {
                 thread::yield_now();
             }
@@ -1040,7 +1075,7 @@ mod tests {
         let metrics = metrics();
         let batch = insert(&store, frame(&runtime, 0, 1_000), NextUse::new(0, 0));
 
-        let eviction = store.evict(1, None, &metrics).unwrap();
+        let eviction = store.evict(1, ANY, &metrics).unwrap();
         assert_eq!(eviction.freed_bytes, 0);
         assert!(eviction.pin_failure.is_some(), "{eviction:?}");
         let usage = store.usage();
@@ -1056,7 +1091,7 @@ mod tests {
         let batch = insert(&store, frame(&runtime, 0, 1_000), NextUse::new(0, 0));
         BEFORE_MOVE.with(|hook| *hook.borrow_mut() = Some(Box::new(move || drop(batch))));
 
-        assert!(store.evict(1, None, &metrics).unwrap().freed_bytes > 0);
+        assert!(store.evict(1, ANY, &metrics).unwrap().freed_bytes > 0);
         let usage = store.usage();
         assert_eq!((usage.batches, usage.stored_bytes, usage.host_bytes), (0, 0, 0));
         assert_eq!(pool.usage().leased_bytes, 0);
@@ -1071,7 +1106,7 @@ mod tests {
         let batch = insert(&store, frame(&runtime, 0, 1_000), NextUse::new(0, 0));
         BEFORE_MOVE.with(|hook| *hook.borrow_mut() = Some(Box::new(|| panic!("injected unwind during a move"))));
 
-        catch_unwind(AssertUnwindSafe(|| store.evict(1, None, &metrics))).expect_err("the move unwinds");
+        catch_unwind(AssertUnwindSafe(|| store.evict(1, ANY, &metrics))).expect_err("the move unwinds");
         let usage = store.usage();
         assert_eq!((usage.batches, usage.stored_bytes, usage.host_bytes), (1, 0, 0));
         assert!(batch.pin(&metrics).is_err(), "a pin of a lost batch fails");
@@ -1089,7 +1124,7 @@ mod tests {
 
         // SAFETY: the shim's test hooks only toggle a process-wide flag.
         unsafe { cudf_test_stream_fail_synchronize() };
-        let moved = store.evict(1, None, &metrics);
+        let moved = store.evict(1, ANY, &metrics);
         unsafe { cudf_test_stream_allow_synchronize() };
         let error = moved.expect_err("an unproven copy fails the eviction");
         assert_eq!(scope.health_snapshot(runtime.device()).status(), DeviceHealthStatus::Unhealthy);

@@ -58,6 +58,7 @@ query_runtime::runtime::HoldCharge	cross-crate	query-runtime runtime	prod: algeo
 query_runtime::runtime::HoldShare	cross-crate	query-runtime runtime	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::NextUse	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::PinEpoch	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_runtime::runtime::Spare	cross-crate	query-runtime runtime	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::PoolBlockingWork	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_runtime::runtime::QueryService	test-hooks	query-runtime runtime	tests: algeon-query-engine, algeon-query-runtime	delete once no test or tool names it
 query_runtime::runtime::RetryFacts	cross-crate	query-runtime runtime	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it

@@ -28,7 +28,7 @@
 use std::{fmt::Display, sync::Arc};
 
 use arrow::datatypes::SchemaRef as ArrowSchemaRef;
-use query_runtime::runtime::{AttemptBatchStore, HoldCharge, HoldShare, NextUse, StoredBatch};
+use query_runtime::runtime::{AttemptBatchStore, HoldCharge, HoldShare, NextUse, Spare, StoredBatch};
 
 use super::{
     AggregateNode, BoundedExecutionAttempt, BoundedSourceBatchingPolicy, NodeId, ResidentGpuFrame, Result,
@@ -211,15 +211,21 @@ pub(super) enum BatchKind {
 /// When the batch of `kind` at `order` is read, for the eviction order of the batch store. The order
 /// of a frame pulled ahead is its place in the input, and that of a slice or state its partition,
 /// because the final merges and the streamed output go through the partitions in ascending order.
-pub(super) fn next_use(kind: BatchKind, order: usize) -> NextUse {
+pub(super) const fn next_use(kind: BatchKind, order: usize) -> NextUse {
     NextUse::new(kind as u8, order as u64)
 }
+
+/// The batches that stay when room is made ahead of a source batch: input frames and waiting
+/// slices, which the next partial aggregates read, so moving them out ahead of time would copy
+/// them back within the same pass. A query-cap rejection may still move them.
+pub(super) const SPARED_AHEAD: Spare = Spare::UsedBefore(next_use(BatchKind::PartialState, 0));
 
 /// Device bytes of the attempt's stored batches when a source batch is sized.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct StoredBytes {
     pub(super) device: u64,
-    /// The part of `device` that moving batches to the attempt's HOST share could free.
+    /// The part of `device` that moving partial and merged states to the attempt's HOST share
+    /// could free.
     pub(super) movable: u64,
 }
 
@@ -265,9 +271,9 @@ impl AggregateAccumulation {
     }
 
     /// Device bytes of the batches that wait in the attempt, in every fragment and on every lane,
-    /// and the part of them that could move to host memory now.
+    /// and the part of them that room made ahead of a source batch could move to host memory now.
     pub(super) fn stored_bytes(&self) -> StoredBytes {
-        StoredBytes { device: self.store.usage().stored_bytes, movable: self.store.movable_bytes() }
+        StoredBytes { device: self.store.usage().stored_bytes, movable: self.store.movable_bytes(SPARED_AHEAD) }
     }
 
     /// Bytes of input that may wait in the attempt without a charge on the retained-state share.
@@ -358,13 +364,10 @@ impl AggregateAccumulation {
             .max_by_key(|&partition| (self.inputs[partition].bytes, std::cmp::Reverse(partition)))
     }
 
-    /// Sizes the charge of the waiting slices and returns whether they may keep waiting. While the
-    /// attempt's HOST share could hold every batch that may move, the slices carry no charge,
-    /// because they can wait in host memory.
+    /// Sizes the charge of the waiting slices and returns whether they may keep waiting.
     fn hold_inputs(&mut self) -> bool {
         let bytes = self.inputs.iter().map(|waiting| waiting.bytes).sum::<u64>();
-        let charged = bytes > self.uncharged_input_bytes() && !self.store.host_covers(0);
-        self.input_hold.try_resize(if charged { bytes } else { 0 })
+        self.input_hold.try_resize(if bytes > self.uncharged_input_bytes() { bytes } else { 0 })
     }
 
     fn take_partition(&mut self, partition: usize) -> InputPartition {
