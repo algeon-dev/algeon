@@ -20,7 +20,7 @@ use super::{
     SourceAggregateTopK, SourceChunk, SourceChunkBatch,
     accumulation::{
         AggregateAccumulation, AggregateTarget, CountSource, InputPartition, InputPiece, InputShare, InputTreatment,
-        PartitionCounts, PartitionSlices, SPARED_AHEAD, SourceFacts, StagedPiece, StoredBytes, reduce_partition,
+        PartitionCounts, ReducedPartition, SPARED_AHEAD, SourceFacts, StagedPiece, StoredBytes, reduce_partition,
         stage_piece,
     },
 };
@@ -53,7 +53,10 @@ pub(super) fn accumulate_source(
     let work = {
         let (target, stream) = (Arc::clone(target), Arc::new(stream));
         move |execution: &mut BoundedExecutionAttempt<'_>, work: SourceWork| match work {
-            SourceWork::Batch(batch) => stage_batch(execution, &target, &stream, batch).map(SourceOutput::Batch),
+            SourceWork::Batch(batch) => {
+                let share = batch.share;
+                stage_batch(execution, &target, &stream, batch).map(|pieces| SourceOutput::Batch { pieces, share })
+            },
             SourceWork::Partition(partition) => {
                 reduce_partition(execution, &target, partition).map(SourceOutput::States)
             },
@@ -101,11 +104,17 @@ struct BatchWork {
     counts: Option<PartitionCounts>,
     /// Scales what the batch leaves to the whole source while `counts` is open.
     measure: InputMeasure,
+    /// The part of the source the batch covers.
+    share: InputShare,
 }
 
 enum SourceOutput {
-    Batch(Vec<BatchPiece>),
-    States(PartitionSlices),
+    /// The pieces of one source batch, which covers `share` of the source.
+    Batch {
+        pieces: Vec<BatchPiece>,
+        share: InputShare,
+    },
+    States(ReducedPartition),
 }
 
 /// One successful read of a batch or of a retried part of it.
@@ -126,7 +135,7 @@ impl LaneOutput for BatchPiece {
 impl LaneOutput for SourceOutput {
     fn move_to_coordinator(self, handoff: &LaneHandoff<'_>) -> Result<Self> {
         Ok(match self {
-            Self::Batch(pieces) => Self::Batch(pieces.move_to_coordinator(handoff)?),
+            Self::Batch { pieces, share } => Self::Batch { pieces: pieces.move_to_coordinator(handoff)?, share },
             Self::States(states) => Self::States(states.move_to_coordinator(handoff)?),
         })
     }
@@ -140,16 +149,19 @@ impl SourceRun {
         }
         let counts = self.accumulation.counts();
         let treatment = self.accumulation.next_treatment();
+        self.accumulation.refresh_next_uses();
         let Some((batch, room_bytes)) = self.queue.next_batch(self.accumulation.stored_bytes(), treatment) else {
             return Ok(None);
         };
         execution.evict(room_bytes, SPARED_AHEAD)?;
-        Ok(Some(SourceWork::Batch(BatchWork { batch, treatment, counts, measure: self.queue.measure })))
+        let share = self.queue.measure.share_of(&batch.chunks);
+        Ok(Some(SourceWork::Batch(BatchWork { batch, treatment, counts, measure: self.queue.measure, share })))
     }
 
     fn commit(&mut self, execution: &mut BoundedExecutionAttempt<'_>, output: SourceOutput) -> Result<()> {
         match output {
-            SourceOutput::Batch(pieces) => {
+            SourceOutput::Batch { pieces, share } => {
+                self.accumulation.observe_share(share);
                 for piece in pieces {
                     self.queue.observe(&piece);
                     self.committed_row_groups += piece.row_groups;
@@ -159,7 +171,7 @@ impl SourceRun {
                 }
                 Ok(())
             },
-            SourceOutput::States(states) => self.accumulation.commit_states(execution, states),
+            SourceOutput::States(states) => self.accumulation.commit_partition(execution, states),
         }
     }
 }
@@ -171,7 +183,7 @@ fn stage_batch(
     stream: &BoundedJoinLeafLocalParquetSourceStream,
     work: BatchWork,
 ) -> Result<Vec<BatchPiece>> {
-    let BatchWork { batch, treatment, counts, measure } = work;
+    let BatchWork { batch, treatment, counts, measure, .. } = work;
     let task_id = target.task_id("source_adjacent_raw_batch", batch.batch_index);
     let limits = stream.retry_limits();
     let window = execution.metrics().open_budget_window();

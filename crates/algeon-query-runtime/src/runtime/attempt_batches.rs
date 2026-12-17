@@ -443,6 +443,16 @@ impl AttemptBatchStore {
         StoredBatch { shared: Arc::clone(&self.shared), batch, rows, device_bytes }
     }
 
+    /// Changes when each of `batches` is read next, under one lock, so that an eviction sees the
+    /// order of one moment.
+    pub fn set_next_uses<'a>(&self, batches: impl IntoIterator<Item = (&'a StoredBatch, NextUse)>) {
+        let mut state = self.shared.state();
+        for (batch, next_use) in batches {
+            debug_assert!(Arc::ptr_eq(&batch.shared, &self.shared), "the batch belongs to this store");
+            state.entry(batch.batch).next_use = next_use;
+        }
+    }
+
     /// An empty charge against `share`.
     pub fn charge(&self, share: HoldShare) -> HoldCharge {
         HoldCharge { shared: Arc::clone(&self.shared), share, bytes: 0 }
@@ -954,6 +964,19 @@ mod tests {
         assert_eq!(store.movable_bytes(spare), late.device_bytes());
         assert_eq!(store.evict(u64::MAX, spare, &metrics).unwrap().freed_bytes, late.device_bytes());
         assert!(on_host(&late) && !on_host(&soon));
+    }
+
+    #[test]
+    fn a_changed_next_use_changes_what_moves_next() {
+        let runtime = Runtime::new().unwrap();
+        let store = AttemptBatchStore::with_caps(0, 0, pool(16 << 20), 16 << 20);
+        let metrics = metrics();
+        let soon = insert(&store, frame(&runtime, 0, 1_000), NextUse::new(0, 0));
+        let late = insert(&store, frame(&runtime, 0, 1_000), NextUse::new(1, 0));
+
+        store.set_next_uses([(&soon, NextUse::new(2, 0))]);
+        assert_eq!(store.evict(1, ANY, &metrics).unwrap().freed_bytes, soon.device_bytes());
+        assert!(on_host(&soon) && !on_host(&late));
     }
 
     #[test]

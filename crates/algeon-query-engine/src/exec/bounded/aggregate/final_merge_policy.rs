@@ -89,6 +89,27 @@ impl BoundedFinalMergePolicy {
         PartitionFold::Keep
     }
 
+    /// Whether a partition folds again before its input ends, when `incoming` more states of
+    /// `incoming_bytes` in all still join its `waiting` ones before that end. Only the fold that
+    /// `partition_fold` forces counts, as if the attempt could hold every waiting state, because a
+    /// partition whose states may be held waits for its last fold.
+    pub(in crate::exec::bounded) fn folds_before_input_ends(
+        self,
+        waiting: usize,
+        waiting_bytes: u64,
+        merged_bytes: u64,
+        incoming: usize,
+        incoming_bytes: u64,
+        partition_target_bytes: u64,
+    ) -> bool {
+        self.partition_fold(
+            waiting.saturating_add(incoming),
+            waiting_bytes.saturating_add(incoming_bytes),
+            merged_bytes,
+            partition_target_bytes,
+        ) == PartitionFold::Fold
+    }
+
     /// The same rule judged before a state of `incoming_bytes` joins the partition. The waiting
     /// states fold first when their count is full or when they and the incoming bytes would pass
     /// the larger of the target and the merged state, so one fold never reads more than that plus
@@ -140,5 +161,25 @@ mod tests {
         assert_eq!(policy.reduce_merge_fan_in(3), Some(2));
         assert_eq!(policy.reduce_merge_fan_in(4), Some(2));
         assert_eq!(policy.reduce_merge_fan_in(5), Some(3));
+    }
+
+    /// With a 100-byte target, one waiting state of 40 bytes and a merged state of 30 bytes, the
+    /// partition folds again once what still comes brings its waiting bytes to the target or its
+    /// waiting count to 16. A partition that receives nothing more does not fold again.
+    #[test]
+    fn a_partition_folds_before_its_input_ends_at_the_bounds_of_a_fold() {
+        let policy = BoundedFinalMergePolicy::default();
+        let folds = |incoming, incoming_bytes| policy.folds_before_input_ends(1, 40, 30, incoming, incoming_bytes, 100);
+
+        assert!(folds(1, 60));
+        assert!(!folds(1, 59));
+        assert!(folds(15, 15));
+        assert!(!folds(14, 14));
+        assert!(!folds(0, 0));
+        assert!(
+            policy.folds_before_input_ends(1, 40, 130, 1, 90, 100),
+            "a merged state larger than the target sets the bound"
+        );
+        assert!(!policy.folds_before_input_ends(1, 40, 130, 1, 89, 100));
     }
 }

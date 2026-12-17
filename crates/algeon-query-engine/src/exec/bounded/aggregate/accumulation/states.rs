@@ -31,7 +31,7 @@ use std::{
 use query_runtime::runtime::{AttemptBatchStore, HoldCharge, HoldShare, StoredBatch};
 
 use super::{
-    AggregateTarget, BatchKind, next_use,
+    AggregateTarget, BatchKind, InputProgress, next_use,
     staging::{PartitionSlices, cut_states},
 };
 use crate::exec::{
@@ -65,6 +65,12 @@ pub(super) struct PartitionStates {
     rejected_merge_splits: usize,
     hold: HoldCharge,
     facts: MergeFacts,
+    /// Bytes of every partial state slice pushed so far.
+    received_bytes: u64,
+    /// The progress of the input when the next uses were last refreshed.
+    progress: InputProgress,
+    /// Whether the input ended, so only the last folds and the output still read the states.
+    input_ended: bool,
 }
 
 /// One stored state on its way to the current partition count.
@@ -113,15 +119,6 @@ pub(super) struct MergedStates {
 enum MergeInputs {
     Partials,
     MergedStates,
-}
-
-impl MergeInputs {
-    fn kind(self) -> BatchKind {
-        match self {
-            Self::Partials => BatchKind::PartialState,
-            Self::MergedStates => BatchKind::MergedState,
-        }
-    }
 }
 
 /// One unit of a partition's merge, with its attempt. Each smaller one follows a query-cap
@@ -184,7 +181,77 @@ impl PartitionStates {
             hold: store.charge(HoldShare::RetainedState),
             store,
             facts: MergeFacts::default(),
+            received_bytes: 0,
+            progress: InputProgress::default(),
+            input_ended: false,
         }
+    }
+
+    /// The pass in which the states of `partition` are read next.
+    ///
+    /// Once the input ended, a partition with more than its merged state folds once more, and the
+    /// output alone reads the rest. Before, the partition is assumed to receive its even share of
+    /// the states still to come: what all partitions received so far, scaled from the rows already
+    /// aggregated to the rows still to come. It folds again before the input ends when that share
+    /// takes its waiting states to the bounds of a fold. Without an estimate of the rows to come,
+    /// the states count as read before the input ends, which moves none of them ahead of time.
+    fn pass(&self, partition: usize) -> BatchKind {
+        let state = &self.partitions[partition];
+        if self.input_ended {
+            return if state.is_unfolded() { BatchKind::LastFoldState } else { BatchKind::OutputState };
+        }
+        let Some((rows_to_come, aggregated_rows)) = self.progress.rows_to_come() else {
+            return BatchKind::RunningFoldState;
+        };
+        let share_to_come = |received: u64| {
+            let share = u128::from(received) * u128::from(rows_to_come)
+                / u128::from(aggregated_rows)
+                / self.partition_count() as u128;
+            u64::try_from(share).unwrap_or(u64::MAX)
+        };
+        let incoming_bytes = share_to_come(self.received_bytes);
+        let incoming = usize::try_from(share_to_come(self.facts.partials as u64)).unwrap_or(usize::MAX);
+        if self.policy.folds_before_input_ends(
+            state.partials.len(),
+            state.partial_bytes(),
+            state.merged_bytes(),
+            incoming,
+            incoming_bytes,
+            self.partition_target_bytes,
+        ) {
+            BatchKind::RunningFoldState
+        } else if incoming_bytes == 0 && !state.is_unfolded() {
+            BatchKind::OutputState
+        } else {
+            BatchKind::LastFoldState
+        }
+    }
+
+    /// Sets the next use of every stored state from `progress`, in one change of the store's order.
+    pub(super) fn refresh_next_uses(&mut self, progress: InputProgress) {
+        self.progress = progress;
+        self.set_next_uses(0..self.partition_count());
+    }
+
+    /// Sets the next use of the states of `partitions` from their pass.
+    fn set_next_uses(&self, partitions: impl Iterator<Item = usize>) {
+        let uses = partitions
+            .flat_map(|partition| {
+                let next_use = next_use(self.pass(partition), partition);
+                let state = &self.partitions[partition];
+                state.partials.iter().chain(&state.merged).map(move |batch| (batch, next_use))
+            })
+            .collect::<Vec<_>>();
+        self.store.set_next_uses(uses);
+    }
+
+    /// Stores `frame` as one of the `inputs` of `partition`. A changed partition may change its
+    /// pass, so all its states take the pass again.
+    fn store_state(&mut self, partition: usize, inputs: MergeInputs, frame: ResidentGpuFrame) {
+        let bytes = frame.device_bytes();
+        let stored = self.store.insert(frame.frame, bytes, next_use(BatchKind::RunningFoldState, partition));
+        self.partitions[partition].inputs_mut(inputs).push(stored);
+        self.set_next_uses(std::iter::once(partition));
     }
 
     pub(super) fn partition_count(&self) -> usize {
@@ -218,10 +285,10 @@ impl PartitionStates {
             }
             self.facts.input_rows += frame.frame.num_rows() as u64;
             self.facts.partials += 1;
-            let state = &mut self.partitions[partition];
-            let bytes = frame.device_bytes();
-            state.partials.push(self.store.insert(frame.frame, bytes, next_use(BatchKind::PartialState, partition)));
-            self.facts.max_pending_partials = self.facts.max_pending_partials.max(state.partials.len());
+            self.received_bytes += frame.device_bytes();
+            self.store_state(partition, MergeInputs::Partials, frame);
+            let waiting = self.partitions[partition].partials.len();
+            self.facts.max_pending_partials = self.facts.max_pending_partials.max(waiting);
             if self.must_fold(partition) && self.fold_and_grow(execution, partition)? {
                 return self.push(execution, PartitionSlices { partition_count, slices: slices.collect() });
             }
@@ -359,10 +426,9 @@ impl PartitionStates {
             return Ok(true);
         };
 
-        let state = &mut self.partitions[partition];
-        state.inputs_mut(inputs).drain(..fan_in).for_each(drop);
-        let bytes = merged.device_bytes();
-        state.merged.push(self.store.insert(merged.frame, bytes, next_use(BatchKind::MergedState, partition)));
+        self.partitions[partition].inputs_mut(inputs).drain(..fan_in).for_each(drop);
+        self.store_state(partition, MergeInputs::MergedStates, merged);
+        let state = &self.partitions[partition];
         let held_bytes = state.held_bytes.min(state.partial_bytes());
         self.resize_hold(partition, held_bytes);
         self.facts.folds += 1;
@@ -404,7 +470,10 @@ impl PartitionStates {
                 self.recut.extend(batches.into_iter().map(|state| RecutBatch::State { inputs, state }));
             }
         }
-        self.cut_again(execution)
+        // The cut reads every state now; the cut states take the pass of their new partition after.
+        self.cut_again(execution)?;
+        self.set_next_uses(0..self.partition_count());
+        Ok(())
     }
 
     /// Cuts the states that wait in `recut` for the current partition count, in order. Each step
@@ -424,7 +493,7 @@ impl PartitionStates {
                         let keys = &target.state_key_columns;
                         hash_partition(execution, target.node_id, RECUT_BOUNDARY, pin.frame(), keys, partition_count)
                     })?;
-                    let rows = store.insert(rows.frame, rows.device_bytes, next_use(inputs.kind(), 0));
+                    let rows = store.insert(rows.frame, rows.device_bytes, next_use(BatchKind::RunningFoldState, 0));
                     *batch = RecutBatch::Partitioned { inputs: *inputs, rows, offsets, next: 0 };
                 },
                 RecutBatch::Partitioned { inputs, rows, offsets, next } => {
@@ -437,7 +506,7 @@ impl PartitionStates {
                         offsets.copy(execution, target.node_id, RECUT_BOUNDARY, pin.frame(), partition)
                     })?;
                     let bytes = frame.device_bytes();
-                    let stored = store.insert(frame.frame, bytes, next_use(inputs.kind(), partition));
+                    let stored = store.insert(frame.frame, bytes, next_use(BatchKind::RunningFoldState, partition));
                     partitions[partition].inputs_mut(*inputs).push(stored);
                     *next = partition + 1;
                 },
@@ -448,6 +517,8 @@ impl PartitionStates {
 
     /// Folds every partition to its final merged state.
     pub(super) fn into_merged(mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Result<MergedStates> {
+        self.input_ended = true;
+        self.set_next_uses(0..self.partition_count());
         while let Some(partition) = self.partitions.iter().position(PartitionState::is_unfolded) {
             self.fold(execution, partition)?;
         }

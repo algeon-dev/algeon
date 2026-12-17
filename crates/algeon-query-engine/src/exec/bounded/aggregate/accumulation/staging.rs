@@ -187,15 +187,28 @@ pub(in crate::exec::bounded::aggregate) fn stage_piece(
     Ok(Some(StagedPiece { counts, rows: StagedRows::Reduced { input_rows, state_rows, states } }))
 }
 
+/// The partial states of one input partition, and the input rows they cover.
+pub(in crate::exec::bounded::aggregate) struct ReducedPartition {
+    pub(super) input_rows: u64,
+    pub(super) states: PartitionSlices,
+}
+
+impl LaneOutput for ReducedPartition {
+    fn move_to_coordinator(self, handoff: &LaneHandoff<'_>) -> Result<Self> {
+        Ok(Self { input_rows: self.input_rows, states: self.states.move_to_coordinator(handoff)? })
+    }
+}
+
 /// Computes the partial states of one input partition. Its groups belong to the state partition
 /// of the same index when the two cuts use the same keys and count.
 pub(in crate::exec::bounded::aggregate) fn reduce_partition(
     execution: &mut BoundedExecutionAttempt<'_>,
     target: &AggregateTarget,
     input: InputPartition,
-) -> Result<PartitionSlices> {
+) -> Result<ReducedPartition> {
     let InputPartition { partition, slices, source, counts, non_empty_partitions } = input;
     let fan_in = slices.len();
+    let input_rows = slices.iter().map(|slice| slice.num_rows() as u64).sum();
     let rows = concatenate_slices(execution, target, partition, slices)?;
     let evidence = PartialAggregateInputEvidence {
         source_adjacent_partition_strategy: "group_key",
@@ -211,11 +224,13 @@ pub(in crate::exec::bounded::aggregate) fn reduce_partition(
         source,
         evidence,
     )?;
-    if target.input_partitions_align_with_states() && counts.inputs == counts.states {
+    let states = if target.input_partitions_align_with_states() && counts.inputs == counts.states {
         let slices = states.into_iter().map(|frame| PartitionRows { partition, frame }).collect();
-        return Ok(PartitionSlices { partition_count: counts.states, slices });
-    }
-    cut_states(execution, target, states, counts.states)
+        PartitionSlices { partition_count: counts.states, slices }
+    } else {
+        cut_states(execution, target, states, counts.states)?
+    };
+    Ok(ReducedPartition { input_rows, states })
 }
 
 /// Cuts input rows into `partition_count` partitions by the group keys.

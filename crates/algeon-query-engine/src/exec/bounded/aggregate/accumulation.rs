@@ -45,7 +45,8 @@ mod states;
 mod tests;
 
 pub(super) use staging::{
-    CountSource, InputPartition, InputPiece, InputShare, PartitionSlices, StagedPiece, reduce_partition, stage_piece,
+    CountSource, InputPartition, InputPiece, InputShare, PartitionSlices, ReducedPartition, StagedPiece,
+    reduce_partition, stage_piece,
 };
 use staging::{StagedRows, cut_input_rows};
 use states::PartitionStates;
@@ -197,15 +198,21 @@ impl SourceFacts {
     }
 }
 
-/// The kinds of stored batches of an accumulation, in the order they are read: input frames pulled
-/// ahead are cut first, an input partition goes to its partial aggregate before its partial states
-/// merge, and merged states are read last, by the final merges and the streamed output.
-#[derive(Debug, Clone, Copy)]
+/// The passes in which the stored batches of an accumulation are read, in their order. A fold reads
+/// the partial and merged states of its partition together, so the partition's next fold decides
+/// when its states are read, whatever their kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BatchKind {
+    /// An input frame pulled ahead, read when it is cut.
     InputFrame,
+    /// An input slice, read by its input partition's partial aggregate.
     InputSlice,
-    PartialState,
-    MergedState,
+    /// A state of a partition that folds again before the input ends.
+    RunningFoldState,
+    /// A state of a partition that folds once more after the input ended.
+    LastFoldState,
+    /// A state that only the output still reads.
+    OutputState,
 }
 
 /// When the batch of `kind` at `order` is read, for the eviction order of the batch store. The order
@@ -218,7 +225,37 @@ pub(super) const fn next_use(kind: BatchKind, order: usize) -> NextUse {
 /// The batches that stay when room is made ahead of a source batch: input frames and waiting
 /// slices, which the next partial aggregates read, so moving them out ahead of time would copy
 /// them back within the same pass. A query-cap rejection may still move them.
-pub(super) const SPARED_AHEAD: Spare = Spare::UsedBefore(next_use(BatchKind::PartialState, 0));
+pub(super) const SPARED_AHEAD: Spare = Spare::UsedBefore(next_use(BatchKind::RunningFoldState, 0));
+
+/// What the committed pieces showed of the whole input, from which the accumulation predicts the
+/// folds that are still to come.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct InputProgress {
+    /// Rows the committed pieces left after the source stages.
+    staged_rows: u64,
+    /// The part of the input the committed pieces cover, out of `whole`.
+    covered: u64,
+    whole: u64,
+    /// No measure of the whole input exists, because a producer makes the rest of it.
+    end_unknown: bool,
+    /// Input rows whose partial states were committed.
+    aggregated_rows: u64,
+}
+
+impl InputProgress {
+    /// Input rows still to come and input rows already aggregated, or `None` while nothing was
+    /// aggregated or the end of the input is unknown. Waiting slices and pieces still running count
+    /// as still to come.
+    fn rows_to_come(self) -> Option<(u64, u64)> {
+        if self.end_unknown || self.covered == 0 || self.aggregated_rows == 0 {
+            return None;
+        }
+        let whole_rows =
+            u128::from(self.staged_rows) * u128::from(self.whole.max(self.covered)) / u128::from(self.covered);
+        let whole_rows = u64::try_from(whole_rows).unwrap_or(u64::MAX);
+        Some((whole_rows.saturating_sub(self.aggregated_rows), self.aggregated_rows))
+    }
+}
 
 /// Device bytes of the attempt's stored batches when a source batch is sized.
 #[derive(Debug, Clone, Copy, Default)]
@@ -245,6 +282,7 @@ pub(super) struct AggregateAccumulation {
     treatments: TreatmentHistory,
     inputs: Vec<WaitingPartition>,
     input_hold: HoldCharge,
+    progress: InputProgress,
     /// `None` until a piece with rows fixed the partition counts.
     states: Option<PartitionStates>,
 }
@@ -259,9 +297,30 @@ impl AggregateAccumulation {
             treatments: TreatmentHistory::new(),
             inputs: Vec::new(),
             input_hold: store.charge(HoldShare::RetainedState),
+            progress: InputProgress::default(),
             store,
             states: None,
         })
+    }
+
+    /// Records that the rest of the input is made by a producer, so no piece says how much of the
+    /// input it covers.
+    pub(super) fn input_end_is_unknown(&mut self) {
+        self.progress.end_unknown = true;
+    }
+
+    /// Records that a committed piece covered `share` of the input, whether or not it left rows.
+    pub(super) fn observe_share(&mut self, share: InputShare) {
+        self.progress.covered = self.progress.covered.saturating_add(share.part);
+        self.progress.whole = self.progress.whole.max(share.whole);
+    }
+
+    /// Sets the next use of every stored state from the folds predicted now, before a source batch
+    /// is sized and before an eviction reads that order.
+    pub(super) fn refresh_next_uses(&mut self) {
+        if let Some(states) = self.states.as_mut() {
+            states.refresh_next_uses(self.progress);
+        }
     }
 
     /// The partition counts, once the first piece with rows fixed them.
@@ -298,8 +357,14 @@ impl AggregateAccumulation {
         }
         self.treatments.observe(&rows);
         match rows {
-            StagedRows::Reduced { states, .. } => self.commit_states(execution, states),
+            StagedRows::Reduced { input_rows, states, .. } => {
+                self.progress.staged_rows += input_rows;
+                self.progress.aggregated_rows += input_rows;
+                self.commit_states(execution, states)
+            },
             StagedRows::Partitioned { rows, source, .. } => {
+                self.progress.staged_rows +=
+                    rows.slices.iter().map(|slice| slice.frame.frame.num_rows() as u64).sum::<u64>();
                 let partition_count = self.inputs.len();
                 if rows.partition_count == partition_count {
                     self.hold_rows(rows, source);
@@ -328,11 +393,17 @@ impl AggregateAccumulation {
         }
     }
 
-    pub(super) fn commit_states(
+    /// Commits the partial states of one input partition.
+    pub(super) fn commit_partition(
         &mut self,
         execution: &mut BoundedExecutionAttempt<'_>,
-        states: PartitionSlices,
+        partition: ReducedPartition,
     ) -> Result<()> {
+        self.progress.aggregated_rows += partition.input_rows;
+        self.commit_states(execution, partition.states)
+    }
+
+    fn commit_states(&mut self, execution: &mut BoundedExecutionAttempt<'_>, states: PartitionSlices) -> Result<()> {
         self.states.as_mut().expect("states follow the piece that fixed the partition counts").push(execution, states)
     }
 
@@ -385,6 +456,7 @@ impl AggregateAccumulation {
         frame: ResidentGpuFrame,
         share: InputShare,
     ) -> Result<()> {
+        self.observe_share(share);
         let counts = self.counts().map_or(CountSource::Open(share), CountSource::Fixed);
         let treatment = self.next_treatment();
         let target = Arc::clone(&self.target);
@@ -395,7 +467,7 @@ impl AggregateAccumulation {
         self.commit_piece(execution, piece)?;
         while let Some(partition) = self.take_ready_partition() {
             let states = reduce_partition(execution, &target, partition)?;
-            self.commit_states(execution, states)?;
+            self.commit_partition(execution, states)?;
         }
         Ok(())
     }
@@ -411,7 +483,7 @@ impl AggregateAccumulation {
     ) -> Result<CompiledGpuResource> {
         while let Some(partition) = self.take_waiting_partition() {
             let states = reduce_partition(execution, &self.target, partition)?;
-            self.commit_states(execution, states)?;
+            self.commit_partition(execution, states)?;
         }
         // The input no longer waits, and the merges below hold partial states on the same share.
         drop(self.input_hold);
