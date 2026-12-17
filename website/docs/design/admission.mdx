@@ -259,36 +259,51 @@ retained source, source-cache pin, graph residency or shared execution scope.
 Kept join tables, held probe rows, resident results, cached source data and
 frames that share columns stay on the device.
 
-Batches move at two points. Before the coordinator dispatches a source batch
-of an aggregate, it moves partial and merged states until the stored batches
-that stay on the device, what the attempt held when the aggregate started and
-the estimated working sets of all lanes fit the grant. The batch is sized with
-the movable partial and merged states counted as free, up to the HOST bytes the
-attempt has left. Pulled frames and waiting slices stay, because the next
-partial aggregates read them. After a query-cap rejection, a retry unit or step
-moves batches of any kind worth the bytes the rejected allocation asked for,
-twice as many on each further rejection of the
-same work up to the grant, and runs the work again. The batches that work read
-stay. After a request for the whole grant, the next rejection of that work
-moves nothing. An eviction that finds nothing to move while another thread
-moves a batch out waits for that move and counts the bytes it frees. Once the
-HOST share is used up, nothing more moves. A rejected unit then shrinks or
-waits, and the retained-state charges and the folds they cause work as without the
-pool. When host memory cannot be pinned, the batch stays on the device, and the
-rejection that the work ends with carries the failure as the
-`host_spill_pin_failure` fact.
+Batches move at two points. Before the coordinator dispatches a source batch of
+an aggregate, it moves the states that no fold reads before the input ends,
+until the stored batches that stay on the device, what the attempt held when
+the aggregate started and the estimated working sets of all lanes fit the
+grant. The batch is sized with those states counted as free, up to the HOST
+bytes the attempt has left. The states of a partition that folds again before
+the input ends stay and the batch is cut instead, because the copy out and back
+for that fold costs more than one more read call. When even one row group of
+the front chunk on every lane does not fit, every partial and merged state
+counts as free for that batch. Pulled frames and waiting slices stay, because
+the next partial aggregates read them. After a query-cap rejection, a retry
+unit or step moves batches of any kind worth the bytes the rejected allocation
+asked for, twice as many on each further rejection of the same work up to the
+grant, and runs the work again. The batches that work read stay. After a
+request for the whole grant, the next rejection of that work moves nothing. An
+eviction that finds nothing to move while another thread moves a batch out
+waits for that move and counts the bytes it frees. Once the HOST share is used
+up, nothing more moves. A rejected unit then shrinks or waits, and the
+retained-state charges and the folds they cause work as without the pool. When
+host memory cannot be pinned, the batch stays on the device, and the rejection
+that the work ends with carries the failure as the `host_spill_pin_failure`
+fact.
 
-The batch whose next use is furthest moves first: merged states, then partial
-states, then waiting slices, then pulled frames, and within each kind the
-highest partition or the latest pulled frame, because the final merges and the
-streamed output go through the partitions in ascending order. Among batches of
-the same kind and partition, the smallest one that frees the missing bytes
-moves, or else the largest. A read of a moved batch copies it back to the
-device on the reading thread, within the grant, and returns its slabs once the
-copy completes. When the cap rejects that copy, the batch stays in host memory
-and the read fails like any rejected allocation, so its unit or step moves
-other batches or shrinks. A merge of several states, and the partial aggregate
-of one partition's input slices, need all their batches on the device at once.
+The batch whose next use is furthest moves first. A fold reads the partial and
+merged states of its partition together, so a state is read at its partition's
+next fold, whatever its kind. In the order they move, the passes are the states
+that only the output reads, the states of partitions that fold once more after
+the input ended, the states of partitions that fold again before it ends,
+waiting slices and pulled frames. Within a pass the highest partition or the
+latest pulled frame moves first, because the final merges and the streamed
+output go through the partitions in ascending order. A partition folds again
+before the input ends when its waiting states and its even share of the states
+still to come reach the bounds of a fold. The states still to come are what all
+partitions received so far, scaled by the input rows still to come over the
+rows already aggregated, and the committed rows and the share of the input they
+cover estimate the rows of the whole input. With nothing aggregated yet, or a
+stream whose end is unknown, every state counts as read before the input ends.
+Among batches of the same pass and partition, the smallest one that frees the
+missing bytes moves, or else the largest. A read of a moved batch copies it
+back to the device on the reading thread, within the grant, and returns its
+slabs once the copy completes. When the cap rejects that copy, the batch stays
+in host memory and the read fails like any rejected allocation, so its unit or
+step moves other batches or shrinks. A merge of several states, and the partial
+aggregate of one partition's input slices, need all their batches on the device
+at once.
 
 A copy whose completion cannot be proven, in either direction, quarantines the
 device. The batch is then lost, and every later read of it reports the fault.

@@ -8,6 +8,13 @@
 //! are charged to the attempt's retained-state share, which kept join tables also draw on. When
 //! the share refuses them the partition folds at that threshold.
 //!
+//! The states of a partition are read next at its next fold. The partition is expected to receive
+//! an even share of the states that the input rows still to come bring, and its states are read
+//! before the input ends when that share and its waiting slices reach the bounds of a fold
+//! (`BoundedFinalMergePolicy::folds_before_input_ends`). Otherwise they are read at the fold after
+//! the input ended, or only by the output when the partition holds one merged state and nothing
+//! more arrives. The store's order is refreshed whenever a partition changes.
+//!
 //! The first input piece fixes a starting partition count. States it left are scaled to the whole
 //! input. Rows it left do not say how many groups they hold, so the count then equals that of the
 //! input partitions. Either start can be too low, for example when a filter drops most of the first

@@ -24,6 +24,12 @@
 //! committed piece with rows fixes both partition counts. Pieces that started before that commit
 //! arrive uncut, and the coordinator cuts them. States that were cut for another count are cut
 //! again when they are committed.
+//!
+//! Each stored batch carries the pass in which it is read next (`BatchKind`), and the store moves
+//! the batch read last to host memory first. A state's pass follows from its partition's next
+//! fold, which the accumulation predicts from what the committed pieces showed of the input
+//! (`InputProgress`). Room made ahead of a source batch moves only the states that no fold reads
+//! before the input ends (`SourceQueue`).
 
 use std::{fmt::Display, sync::Arc};
 

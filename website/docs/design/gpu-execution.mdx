@@ -56,9 +56,9 @@ because each reader call has a fixed cost that small calls repeat. The
 aggregate then uses only that many of the run's lanes. A free lane takes a
 [partition whose rows are ready](./admission.mdx#kept-join-tables) to be
 aggregated, and the next source batch when there is none. Before it hands
-out a source batch, the coordinator moves stored partial and merged states to
-[host memory](./admission.mdx#host-spill) until the batch's working set on
-every lane fits the grant. A filter or projection over an aggregate reads its
+out a source batch, the coordinator moves the stored states that no fold reads
+before the input ends to [host memory](./admission.mdx#host-spill) until the
+batch's working set on every lane fits the grant. A filter or projection over an aggregate reads its
 output one partition at a time. When the operator after the filter or
 projection needs one frame, the filter or projection concatenates its own
 outputs in partition order, so a `HAVING` never concatenates the groups it
