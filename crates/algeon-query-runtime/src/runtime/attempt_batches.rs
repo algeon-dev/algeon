@@ -252,6 +252,7 @@ impl StoreShared {
         let mut leftovers = Leftovers::default();
         let pinned = match outcome {
             RestoreOutcome::Restored { frame, host } => {
+                let frame = *frame;
                 leftovers._host = Some(host);
                 entry.slab_bytes = 0;
                 entry.residence = Residence::Device(frame.clone());
@@ -287,7 +288,7 @@ enum MoveOutcome {
 }
 
 enum RestoreOutcome {
-    Restored { frame: GpuDataFrame, host: HostDataFrame },
+    Restored { frame: Box<GpuDataFrame>, host: HostDataFrame },
     Kept(HostDataFrame),
     Lost { error: QueryError, host: HostDataFrame },
 }
@@ -628,7 +629,8 @@ impl StoredBatch {
             Ok(frame) => {
                 metrics.record_host_restore(guard.host().host_bytes() as u64, started.elapsed());
                 let frame = GpuDataFrame::new(frame);
-                let (pinned, _leftovers) = guard.settle(|host| RestoreOutcome::Restored { frame, host });
+                let (pinned, _leftovers) =
+                    guard.settle(|host| RestoreOutcome::Restored { frame: Box::new(frame), host });
                 Ok(pinned.expect("a restored batch comes back pinned"))
             },
             Err(error) => {
