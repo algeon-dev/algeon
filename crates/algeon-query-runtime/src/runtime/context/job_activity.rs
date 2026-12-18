@@ -49,10 +49,9 @@ struct JobCounts {
     ended: u64,
 }
 
-/// A point in an attempt's record of ended jobs, from
-/// [`AttemptJobActivity::jobs_ended`]. A wait given this point returns at once
-/// when a job ended after it, so a job that returned memory while the caller
-/// ran a step is not missed.
+/// A point in an attempt's record of ended jobs. A wait given this point
+/// returns at once when a job ended after it, so a job that returned memory
+/// while the caller ran a step is not missed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttemptJobsEnded(u64);
 
