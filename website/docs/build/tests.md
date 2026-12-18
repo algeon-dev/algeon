@@ -75,13 +75,14 @@ therefore relies on `cargo-nextest` for per-process isolation. The
 [test lanes](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#harness-internals) live in
 `.config/nextest.toml`.
 
-Formatting, lints, and docs match the gate's phases:
+Formatting, lints, and docs match the gate's phases. Scope `DOCS_RS` to the
+compile checks. The native test build needs the build scripts' link output.
 
 ```bash
 cargo +"$(cat .config/policies/nightly-toolchain.txt)" fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --keep-going
-bash scripts/ci/check_public_api_surface.sh check --all-features
+DOCS_RS=1 CARGO_TARGET_DIR=target/native-free cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+DOCS_RS=1 CARGO_TARGET_DIR=target/native-free RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --keep-going
+DOCS_RS=1 CARGO_TARGET_DIR=target/check-all/public-api bash scripts/ci/check_public_api_surface.sh check --all-features
 ```
 
 The public API check enforces the
@@ -98,9 +99,12 @@ bash scripts/ci/tests/check_public_api_surface_tests.sh
 
 `--fast` runs rustfmt, the native-source check, the policy self-test scripts,
 and the CPU nextest tests (`cargo nt -E 'not group(gpu) & not
-group(gpu-exclusive)'`). It skips `msrv-check`, feature-isolation, the
+group(gpu-exclusive)'`). It skips `msrv`, feature-isolation, the
 shipped-server clippy lane, all GPU tests, doctests, rustdoc, the public API
 snapshot, the hidden-API consumer probe, and clippy.
+The test wrapper hides CUDA devices from CPU tests in every mode. These
+tests still link native libraries, so use `--native-free` on a host without
+the native installs.
 
 ```bash
 bash scripts/check_all.sh --fast
@@ -139,7 +143,7 @@ bash scripts/check_all.sh
 ```
 
 For a run that outlives a terminal or tool call, launch it with `nohup` and
-poll `target/check-all/latest/summary.tsv`. With no arguments the script
+poll `summary.tsv` in the printed run directory. With no arguments the script
 starts policy checks and the `test-build` phase, which captures Cargo metadata
 and builds the test binaries once. The other groups start after that phase
 completes:
@@ -148,10 +152,14 @@ completes:
 | --- | --- | --- |
 | policy | rustfmt, native-source verification, checked bindings, and the policy self-test scripts | Independent, in parallel |
 | tests | `cargo nextest run -P gate` reusing that run's Cargo and binaries metadata, then doctests through the GPU lock wrapper | Doctests start after nextest finishes. A failed test build skips nextest execution and still runs doctests |
-| static | clippy with `-D warnings`, current-run orphan-source verification, strict rustdoc, then the public API snapshots and application documentation check | In sequence. Cargo and API checks use `nice -n 10` |
-| hygiene | seven feature-isolation shards and their union check, shipped-server clippy, `msrv`, the `DOCS_RS=1` workspace compile check, `docsrs-native-free` rustdoc over the packaged publication closure, the API consumer probe and publication policy | Independent after the test build. Compilation uses `nice -n 10` and separate target directories |
+| static | Locked workspace clippy with `-D warnings`, layout and source coverage, then strict rustdoc | Public API snapshots and application documentation checks run in parallel with this sequence |
+| hygiene | Feature matrix verification and seven shards, shipped-server clippy, `msrv`, packaged `docsrs-native-free` rustdoc, API consumer probe and publication policy | Independent after the test build. Static and hygiene compilation use `nice -n 10` and separate target directories |
 
 - A failed phase in any group fails the gate.
+- Tests, doctests and shipped-server clippy use native build scripts. The
+  [compile checks](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#native-builds-and-compile-checks)
+  use `DOCS_RS=1` to avoid compiling native shims in each target directory.
+  Workspace clippy includes the all-targets native-free compile check.
 - Nextest reuses the test build's Cargo and binaries metadata, which fix the
   same full-workspace, all-features graph as `cargo nt`.
 - Workspace Cargo phases normally use `--workspace --all-features`.
@@ -181,6 +189,19 @@ source-lockfile lanes. A focused `--features` or `--lane` rerun covers that
 selection; the default complete matrix establishes the archive consumer
 contract. Registry downloads without patches and hosted docs.rs results remain
 post-publication checks.
+
+### Investigate a slow run
+
+Compare the start times and durations in `summary.tsv`. Phases overlap;
+adding their durations overstates elapsed time. Check the longest sequence
+before changing the test suite.
+
+| Slow phase | Evidence |
+| --- | --- |
+| `test-build` or `doctests` | Inspect the phase log for build locks and native compilation. Check the printed toolchain and [architecture selection](./from-source.md#choosing-cuda-architectures). |
+| `tests` | Use the matching `target/nextest/gate/junit.xml` for case times. Look for GPU lock waits in failure output. A later gate overwrites this XML. |
+| `feature-isolation` | Compare `feature-isolation/shard-*.log` for the longest Cargo invocations. `union.txt` records the selected commands. |
+| `policy-scripts` | Read the elapsed seconds after each script in `policy-scripts.log`. |
 
 ### Passing run
 

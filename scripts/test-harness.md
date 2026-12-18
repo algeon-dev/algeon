@@ -40,14 +40,18 @@ conditional `cfg_attr(..., path = ...)` attributes fail closed. A unit-test
 module beside its owner uses `foo/tests.rs` with `#[cfg(test)] mod tests;` in
 `foo.rs`.
 
-Integration targets end in `_cpu`, `_gpu` or `_gpu_exclusive`. Their suffix selects the default nextest lane. CPU overrides also list lib
+Integration targets end in `_cpu`, `_gpu` or `_gpu_exclusive`. Their suffix
+selects the default nextest lane. CPU overrides also list lib
 and bin unit-test targets, audited CPU modules, and exact CPU case names in
 mixed targets. All tests selected by a CPU override must run without a
 device context or GPU operation. New unmatched cases in a mixed target stay
 in the GPU lane. Prefer a `_cpu` target for separable CPU modules. A target
 that requires a feature declares Cargo `required-features`; it must not
 replace that requirement with a crate-level `#![cfg(feature = ...)]` that
-produces an empty test binary when the feature is disabled.
+produces an empty test binary when the feature is disabled. Before replacing
+case names with a module selector, audit the entire module and compare the
+lists from `cargo nextest list --workspace --all-features -E 'group(gpu)'`,
+`group(gpu-exclusive)` and the CPU filter in [Tests](../website/docs/build/tests.md#targeted-edit-loops).
 
 GPU tests in separate processes repeat CUDA context initialization. Group at least five related
 cases taking less than three seconds each into a table, and split tables by
@@ -89,11 +93,12 @@ python3 scripts/ci/tests/check_test_layout_tests.py
 python3 scripts/ci/check_test_layout.py
 ```
 
-The full gate's `orphan-sources` phase compares tracked workspace Rust files
+In full and `--native-free` runs, `orphan-sources` checks layout and compares
+tracked workspace Rust files
 present in the working tree with dep-info for the compiler artifacts reported
 by that run's successful clippy commands. Pending deletions are excluded from
 source coverage. It follows no old dep-info through shared `target` caches.
-The main clippy command selects `--workspace --all-targets --all-features`;
+The main clippy command selects `--workspace --all-targets --all-features --locked`;
 a second command selects `algeon-query-engine` and `algeon-datafusion` with
 `--all-targets --no-default-features` to compile feature-off implementations
 and frontend tests that `--all-features` excludes. Both JSON artifact streams
@@ -134,6 +139,9 @@ Every test lands in one lane:
 
 - An unlisted binary or case defaults into `gpu`, so an omitted CPU override
   stays safe to schedule.
+- The wrapper sets `CUDA_VISIBLE_DEVICES` to an empty string only for CPU
+  tests. A misclassified test that requires a CUDA device then fails even on
+  a GPU host. Builds and GPU tests retain the caller's device selection.
 - The NVIDIA driver serializes CUDA context creation. On one GPU, test
   throughput peaks around 4-8 concurrent processes, and `gpu` caps at 8.
 - `gpu-exclusive` is reserved for binaries that observe or occupy an entire
@@ -166,12 +174,26 @@ building Rust or loading native libraries:
 python3 scripts/ci/tests/check_check_all_tests.py
 ```
 
+### Native builds and compile checks
+
+The full gate runs the test build and doctests with native linking. The
+test build exercises `test-hooks` and the separate production cuDF shim.
+`shipped-clippy` also runs native build scripts with the packaged feature set.
+These jobs retain separate Cargo outputs from checks that skip linking.
+
+For compile-only coverage, `DOCS_RS=1` skips RAPIDS discovery and shim builds.
+Workspace clippy and strict rustdoc share `target/native-free`. Locked clippy
+over all targets covers the workspace compile check in both modes. The nightly
+API snapshot job runs independently in `target/check-all/public-api`; the
+MSRV and feature jobs use their own targets. A Cargo check in these jobs
+establishes Rust feature compatibility only. Native library selection for
+external applications belongs to the [registry consumer](#doctests-and-build-support).
+
 `--native-free` is the subset GitHub Actions runs in
 `.github/workflows/ci.yml`. It exports `DOCS_RS=1` and
 `CARGO_TARGET_DIR=target/native-free` for every phase, and its compile phases
-run one at a time, which fits a hosted runner's four cores and 16 GB.
-Clippy over all targets replaces the full gate's separate `DOCS_RS=1`
-compile check. `scripts/ci/native_free_packages.py` reads that run's Cargo
+run one at a time to fit a hosted runner's four cores and 16 GB.
+`scripts/ci/native_free_packages.py` reads that run's Cargo
 metadata and selects the test packages. A workspace member with a `links` key
 owns a native library. A package qualifies when its own normal, build and dev
 dependencies, and the normal and build dependencies below them, reach no such
@@ -213,11 +235,11 @@ timeouts.
 ## Feature coverage
 
 The MSRV and feature-isolation phases compile without running tests, contacting
-external services or taking the GPU lock. `msrv-check` uses the workspace's
+external services or taking the GPU lock. `msrv` uses the workspace's
 declared Rust version:
 
 ```bash
-cargo hack check --workspace --all-features --locked --rust-version --workspace-behavior=cargo
+DOCS_RS=1 CARGO_TARGET_DIR=target/check-all/msrv cargo hack check --workspace --all-features --locked --rust-version --workspace-behavior=cargo
 ```
 
 Feature-isolation is the first repository-owned exception to the
@@ -225,13 +247,15 @@ all-features rule. It compiles every target in each package's no-feature and
 non-default feature configurations. It does not execute tests:
 
 ```bash
-cargo hack check --workspace --each-feature --exclude-features default --all-targets --locked --keep-going
+DOCS_RS=1 CARGO_TARGET_DIR=target/native-free cargo hack check --workspace --each-feature --exclude-features default --all-targets --locked --keep-going
 ```
 
 `scripts/check_all.sh` runs that matrix as seven package shards
-(`FEATURE_ISOLATION_SHARDS`), each in its own target directory. The phase
-fails closed unless the union of commands the shards ran matches the
-canonical command's own `--print-command-list` output.
+(`FEATURE_ISOLATION_SHARDS`), each in its own target directory. Before starting
+compilation it compares the sorted command lists, including duplicates, with
+the workspace `--print-command-list`. An enumeration error, empty workspace
+list or mismatch fails the phase. Inspect `feature-isolation/union.txt` and
+`feature-isolation/shard-*.log` under the run directory.
 
 The same phase runs `scripts/ci/check_nvml_opt_in.py`. For each workspace
 member's no-feature and single-feature selection, it resolves the normal and
@@ -260,8 +284,8 @@ cargo clippy --manifest-path crates/algeon-server/Cargo.toml --bin algeon_server
 ## Doctests and build support
 
 The full gate's `docsrs-native-free` phase checks the packaged publication
-closure separately from workspace rustdoc and the `DOCS_RS=1` workspace
-check. `scripts/ci/release_archives.py` reads the existing publication
+closure separately from workspace rustdoc and clippy.
+`scripts/ci/release_archives.py` reads the existing publication
 allowlist, packages it with explicit adapter features
 `cugraph,cuvs,cuml,server,nvml`, and checks normalized manifests, exact
 first-party dependency versions, docs.rs metadata, the workspace SPDX license
@@ -293,8 +317,10 @@ python3 scripts/ci/tests/check_release_archives_tests.py
 ```
 
 Use `--require-clean` on archive preparation for a frozen release source.
-The default permits dirty development sources. An external `--target-dir`
-on the docs.rs script reuses dependency compilation across preparations.
+The default permits dirty development sources. The full gate passes
+`--target-dir "${XDG_CACHE_HOME:-$HOME/.cache}/algeon/docsrs"` to reuse
+dependency compilation across preparations. Each run still builds fresh
+archives and checks its own Cargo messages and native link evidence.
 
 The separate release gate is `scripts/ci/check_registry_consumer.sh`, which
 invokes `scripts/ci/registry_consumer.py`. It copies the documented application
@@ -342,7 +368,7 @@ directory; the checker does not inspect older target artifacts.
 The extraction command disables only `rustdoc::broken_intra_doc_links`,
 `rustdoc::private_intra_doc_links` and `rustdoc::redundant_explicit_links`.
 Private link rendering is outside the documentation-presence check, and the
-preceding public rustdoc phase retains its strict flags. Feature and target
+independent public rustdoc phase retains its strict flags. Feature and target
 arguments match the snapshot invocation. The snapshot policy self-test runs
 the real-rustdoc regression suite, including a dependency documentation
 removal that fails while the signatures still match:
@@ -444,11 +470,11 @@ verify its claims against the implementation.
 
 ## Compile delay versus test delay
 
-A command that sits at `` Finished `test` profile ... target(s) in … `` before
-any `PASS`/`FAIL` is spending its time in Cargo compile or link, before
-nextest executes anything. Workspace `[profile.test]` is intentionally
-absent: tests inherit `[profile.dev]` with line-table debug information and
-unpacked split debuginfo. Expose the first dirty unit with:
+Cargo prints `` Finished `test` profile `` after compilation and linking.
+Nextest normally prints only failures and slow cases during execution. Check
+`test-build.log` and `tests.log` before diagnosing a rebuild. Tests inherit
+`[profile.dev]` with line-table debug information and unpacked split debuginfo.
+To identify a dirty Cargo unit without executing tests:
 
 ```bash
 CARGO_LOG=cargo::core::compiler::fingerprint=info \
@@ -457,13 +483,11 @@ CARGO_LOG=cargo::core::compiler::fingerprint=info \
 ```
 
 Fingerprint logs can contain full local environment values such as `PATH`;
-redact them before attaching to an issue. The live fingerprint matrix for
-`cudf-sys` is
-[`scripts/build/check_fingerprint_matrix.sh`](https://github.com/algeon-dev/algeon/blob/main/scripts/build/check_fingerprint_matrix.sh)
-(requires `CUDF_INSTALL_DIR`, `CC`, and `CXX`), and its static contract is:
+redact them before attaching to an issue. For cuDF, check the selected
+compiler, discovery prefix and CUDA architecture selection for both shims:
 
 ```bash
-cargo nt -E 'binary_id(algeon-cudf-sys::fingerprint_matrix_contract_cpu)'
+cargo nt -E 'binary_id(algeon-cudf-sys::build_link_contract_cpu)'
 ```
 
 ## Target artifact maintenance

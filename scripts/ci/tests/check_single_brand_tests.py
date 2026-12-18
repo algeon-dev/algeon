@@ -46,6 +46,10 @@ class SingleBrandTests(unittest.TestCase):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_unreadable_index_is_not_a_clean_scan(self):
+        (self.root / '.git/index').write_bytes(b'corrupt')
+        self.assertNotEqual(self.check().returncode, 0)
+
     def test_dirty_symlink_target_is_checked(self):
         self.file.symlink_to("algeon-target")
         subprocess.run(["git", "-C", str(self.root), "add", "source.rs"], check=True)

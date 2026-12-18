@@ -598,39 +598,13 @@ fn native_partition_values(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use parquet::{
-        file::metadata::KeyValue,
-        schema::{parser::parse_message_type, types::SchemaDescriptor},
-    };
-    use query_planning::parquet_stats::single_leaf_primitive_root_column_index;
+    use parquet::file::metadata::KeyValue;
 
     use super::{
         GRAPH_SIMPLE_DIRECTED_EDGE_TOPOLOGY_PARQUET_METADATA_KEY, GRAPH_VERTEX_UPPER_BOUND_PARQUET_METADATA_KEY,
         GraphSimpleDirectedEdgeTopology, graph_simple_directed_edge_topology_from_key_value_metadata,
         graph_vertex_upper_bound_from_key_value_metadata,
     };
-
-    #[test]
-    fn null_count_leaf_mapping_refuses_nested_roots_and_maps_later_primitives() {
-        let parquet_type = parse_message_type(
-            "
-            message schema {
-              optional group payload {
-                optional int32 x;
-                optional int32 y;
-              }
-              optional int32 fact_key;
-            }
-            ",
-        )
-        .expect("test Parquet schema should parse");
-        let schema = SchemaDescriptor::new(Arc::new(parquet_type));
-
-        assert_eq!(single_leaf_primitive_root_column_index(&schema, 0), None);
-        assert_eq!(single_leaf_primitive_root_column_index(&schema, 1), Some(2));
-    }
 
     #[test]
     fn graph_vertex_footer_metadata_accepts_one_valid_value_and_fails_closed_otherwise() {

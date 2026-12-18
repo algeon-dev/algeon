@@ -4,43 +4,44 @@
 set -euo pipefail
 
 ROOT=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
-legacy_brand=$(printf '%s%s' 'nex' 'us')
-status=0
+cd "${ROOT}"
+exec python3 - <<'PY'
+import os
+from pathlib import Path
+import subprocess
+import sys
 
-while IFS= read -r -d '' entry; do
-  metadata=${entry%%$'\t'*}
-  path=${entry#*$'\t'}
-  mode=${metadata%% *}
+legacy = b'nex' + b'us'
+errors = []
 
-  if [[ ${path,,} == *"${legacy_brand}"* ]]; then
-    echo "ERROR: tracked path contains the legacy brand: ${path}" >&2
-    status=1
-  fi
+def check(label, name, data):
+    if legacy in data.lower():
+        errors.append(f'ERROR: {label} contains the legacy brand: {os.fsdecode(name)}')
 
-  [[ ${mode} == 160000 ]] && continue
-
-  if git -C "${ROOT}" show ":${path}" | LC_ALL=C grep -a -i -q -m1 -- "${legacy_brand}"; then
-    echo "ERROR: tracked content contains the legacy brand: ${path}" >&2
-    status=1
-  fi
-
-  if [[ ! -e ${ROOT}/${path} && ! -L ${ROOT}/${path} ]]; then
-    # Pending deletions have no working-tree content; their indexed blob was
-    # still checked above, including unstaged deletions.
-    continue
-  elif [[ -L ${ROOT}/${path} ]]; then
-    target=$(readlink -- "${ROOT}/${path}")
-    if [[ ${target,,} == *"${legacy_brand}"* ]]; then
-      echo "ERROR: tracked symlink target contains the legacy brand: ${path}" >&2
-      status=1
-    fi
-  elif LC_ALL=C grep -a -i -q -m1 -- "${legacy_brand}" "${ROOT}/${path}"; then
-    echo "ERROR: worktree content contains the legacy brand: ${path}" >&2
-    status=1
-  fi
-done < <(git -C "${ROOT}" ls-files -s -z)
-
-if ((status == 0)); then
-  echo "single-brand policy: tracked paths and content use Algeon"
-fi
-exit "${status}"
+entries = subprocess.check_output(['git', 'ls-files', '--stage', '-z']).split(b'\0')
+with subprocess.Popen(['git', 'cat-file', '--batch'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as blobs:
+    for entry in filter(None, entries):
+        metadata, name = entry.split(b'\t', 1)
+        mode, oid, stage = metadata.split()
+        check('tracked path', name, name)
+        if mode == b'160000':
+            continue
+        blobs.stdin.write(oid + b'\n')
+        blobs.stdin.flush()
+        header = blobs.stdout.readline().split()
+        if len(header) != 3 or header[:2] != [oid, b'blob']:
+            sys.exit(f'ERROR: missing indexed blob: {os.fsdecode(name)}')
+        check('tracked content', name, blobs.stdout.read(int(header[2])))
+        if blobs.stdout.read(1) != b'\n':
+            sys.exit(f'ERROR: incomplete indexed blob: {os.fsdecode(name)}')
+        path = Path(os.fsdecode(name))
+        if path.is_symlink():
+            check('tracked symlink target', name, os.readlink(name))
+        elif path.is_file():
+            check('worktree content', name, path.read_bytes())
+if blobs.returncode:
+    sys.exit(blobs.returncode)
+if errors:
+    sys.exit('\n'.join(errors))
+print('single-brand policy: tracked paths and content use Algeon')
+PY

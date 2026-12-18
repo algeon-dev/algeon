@@ -73,10 +73,9 @@ if ! python3 -c 'import tomllib, yaml' 2>/dev/null; then
 fi
 
 if [[ "${mode}" == native-free ]]; then
-  # Every build script takes its DOCS_RS branch and skips native discovery and
-  # linking. A separate target directory keeps those build-script outputs from
-  # replacing the native ones in target/.
   export DOCS_RS=1 CARGO_TARGET_DIR="${ROOT}/target/native-free"
+else
+  unset DOCS_RS
 fi
 
 # The whole merged config, because `config get env` fails on a host whose
@@ -149,33 +148,37 @@ POLICY_SCRIPTS=(
   scripts/ci/tests/check_docker_scripts_tests.sh
   scripts/ci/check_docker_scripts.sh
   scripts/ci/tests/check_publish_image_tests.sh
+  scripts/ci/tests/check_check_all_tests.py
+  scripts/ci/tests/check_single_brand_tests.py
+  scripts/ci/tests/check_third_party_data_tests.py
+  scripts/ci/check_third_party_data.py
+  scripts/ci/tests/check_release_archives_tests.py
+  scripts/ci/tests/check_registry_consumer_tests.py
+  scripts/ci/tests/check_nvml_opt_in_tests.py
+  scripts/ci/tests/check_test_layout_tests.py
 )
 
 policy_scripts() {
-  local script status=0
+  local script runner status=0 start
+  if [[ "${mode}" == fast ]]; then
+    POLICY_SCRIPTS+=(scripts/ci/check_test_layout.py)
+  fi
   for script in "${POLICY_SCRIPTS[@]}"; do
+    runner=bash
+    [[ ${script} == *.py ]] && runner=python3
+    start=${SECONDS}
     echo "==> ${script}"
-    bash "${script}" || { echo "FAIL: ${script}"; status=1; }
+    "${runner}" "${script}" || { echo "FAIL: ${script}"; status=1; }
+    echo "<== ${script} $((SECONDS - start))s"
   done
-  python3 scripts/ci/tests/check_check_all_tests.py || status=1
-  python3 scripts/ci/tests/check_single_brand_tests.py || status=1
-  { python3 scripts/ci/tests/check_third_party_data_tests.py && python3 scripts/ci/check_third_party_data.py; } || status=1
-  python3 scripts/ci/tests/check_release_archives_tests.py || status=1
-  python3 scripts/ci/tests/check_registry_consumer_tests.py || status=1
-  python3 scripts/ci/tests/check_nvml_opt_in_tests.py || status=1
-  test_layout_policy || status=1
   return "${status}"
 }
 
-test_layout_policy() {
-  python3 scripts/ci/tests/check_test_layout_tests.py && python3 scripts/ci/check_test_layout.py "${ROOT}"
-}
-
 clippy() {
-  nice -n 10 cargo clippy --workspace --all-targets --all-features --message-format=json-render-diagnostics -- -D warnings \
+  nice -n 10 cargo clippy --workspace --all-targets --all-features --locked --message-format=json-render-diagnostics -- -D warnings \
     >"${LOG_DIR}/clippy-all-features.jsonl" || return $?
   # These owners have source files selected only when native features are off.
-  nice -n 10 cargo clippy -p algeon-query-engine -p algeon-datafusion --all-targets --no-default-features \
+  nice -n 10 cargo clippy -p algeon-query-engine -p algeon-datafusion --all-targets --no-default-features --locked \
     --message-format=json-render-diagnostics -- -D warnings >"${LOG_DIR}/clippy-feature-off.jsonl"
 }
 
@@ -213,16 +216,36 @@ FEATURE_ISOLATION_SHARDS=(
   "examples bench algeon-cugraph algeon-cuvs algeon-cuvs-sys"
 )
 
+feature_matrix() {
+  local selection=$1 pkg
+  local -a args=()
+  shift
+  if [[ ${selection} == --workspace ]]; then
+    args+=(--workspace)
+  else
+    for pkg in ${FEATURE_ISOLATION_SHARDS[selection]}; do args+=(-p "${pkg}"); done
+  fi
+  nice -n 10 cargo hack check "${args[@]}" --each-feature --exclude-features default --all-targets --locked --keep-going "$@"
+}
+
 feature_isolation() {
-  local shards="${LOG_DIR}/feature-isolation" index pkg status=0 expected
-  local -a pids=() args
+  local shards="${LOG_DIR}/feature-isolation" index status=0 expected
+  local -a pids=()
   mkdir -p "${shards}" || return 1
+  if ! expected=$(feature_matrix --workspace --print-command-list | LC_ALL=C sort) || [[ -z "${expected}" ]]; then
+    echo "FAIL: cannot enumerate the canonical feature-isolation checks"
+    return 1
+  fi
   for index in "${!FEATURE_ISOLATION_SHARDS[@]}"; do
-    args=()
-    for pkg in ${FEATURE_ISOLATION_SHARDS[index]}; do args+=(-p "${pkg}"); done
+    feature_matrix "${index}" --print-command-list || exit 1
+  done | LC_ALL=C sort >"${shards}/union.txt" || return 1
+  if ! diff <(printf '%s\n' "${expected}") "${shards}/union.txt"; then
+    echo "FAIL: sharded feature-isolation checks differ from the canonical command list"
+    return 1
+  fi
+  for index in "${!FEATURE_ISOLATION_SHARDS[@]}"; do
     CARGO_TARGET_DIR="${ROOT}/target/check-all/feature-isolation-shard-${index}" CARGO_BUILD_JOBS=6 \
-      nice -n 10 cargo hack check "${args[@]}" --each-feature --exclude-features default --all-targets --locked --keep-going \
-      >"${shards}/shard-${index}.log" 2>&1 &
+      feature_matrix "${index}" >"${shards}/shard-${index}.log" 2>&1 &
     pids+=($!)
   done
   for index in "${!pids[@]}"; do
@@ -231,24 +254,6 @@ feature_isolation() {
       status=1
     fi
   done
-  # Compare command lists in cargo-hack's own format: the shards' union must
-  # equal what the workspace-wide command would run.
-  expected=$(cargo hack check --workspace --each-feature --exclude-features default --all-targets --locked \
-    --keep-going --print-command-list 2>/dev/null | LC_ALL=C sort)
-  if [[ -z "${expected}" ]]; then
-    echo "FAIL: cannot enumerate the canonical feature-isolation checks"
-    return 1
-  fi
-  for index in "${!FEATURE_ISOLATION_SHARDS[@]}"; do
-    args=()
-    for pkg in ${FEATURE_ISOLATION_SHARDS[index]}; do args+=(-p "${pkg}"); done
-    cargo hack check "${args[@]}" --each-feature --exclude-features default --all-targets --locked --keep-going \
-      --print-command-list
-  done 2>/dev/null | LC_ALL=C sort >"${shards}/union.txt"
-  if ! diff <(printf '%s\n' "${expected}") "${shards}/union.txt"; then
-    echo "FAIL: sharded feature-isolation checks differ from the canonical command list"
-    status=1
-  fi
   # The same per-package selections must not resolve NVML unless they select nvml.
   python3 scripts/ci/check_nvml_opt_in.py || status=1
   return "${status}"
@@ -292,7 +297,7 @@ native_free_tests() {
 
 if [[ "${mode}" == full ]]; then
   PHASES=(gate rustfmt native-sources checked-bindings policy-scripts test-build tests doctests clippy orphan-sources rustdoc
-    public-api-surface feature-isolation shipped-clippy msrv native-free docsrs-native-free public-api-consumers publication-policy)
+    public-api-surface feature-isolation shipped-clippy msrv docsrs-native-free public-api-consumers publication-policy)
 elif [[ "${mode}" == native-free ]]; then
   PHASES=(gate rustfmt native-sources policy-scripts clippy orphan-sources rustdoc native-free-tests shipped-clippy msrv
     docsrs-native-free public-api-consumers publication-policy)
@@ -303,16 +308,17 @@ fi
 # Phases finish concurrently, so each owns a row file and summary.tsv is
 # re-rendered from all of them under a lock.
 record() {
-  local phase=$1 status=$2 started=$3 duration=$4 row
-  printf '%s\t%s\t%s\t%s\t%s\n' "${phase}" "${status}" "${started}" "${duration}" "${LOG_DIR}/${phase}.log" \
-    >"${LOG_DIR}/.${phase}.row"
+  local phase=$1 status=$2 started=$3 duration=$4
   {
     flock 9
+    printf '%s\t%s\t%s\t%s\t%s\n' "${phase}" "${status}" "${started}" "${duration}" "${LOG_DIR}/${phase}.log" \
+      >"${LOG_DIR}/.${phase}.row"
+    [[ "${status}" == PENDING ]] && return
     {
       printf 'phase\tstatus\tstarted\tduration\tlog\n'
-      for row in "${PHASES[@]}"; do cat "${LOG_DIR}/.${row}.row" 2>/dev/null; done
+      cat "${ROWS[@]}"
     } >"${LOG_DIR}/summary.tsv.tmp" && mv "${LOG_DIR}/summary.tsv.tmp" "${LOG_DIR}/summary.tsv"
-    if [[ "${phase}" != gate && "${status}" != PENDING ]]; then
+    if [[ "${phase}" != gate ]]; then
       printf 'check_all: phase=%s status=%s duration=%s log=%s\n' \
         "${phase}" "${status}" "${duration}" "${LOG_DIR}/${phase}.log"
     fi
@@ -320,7 +326,8 @@ record() {
 }
 
 run() {
-  local phase=$1 started=$(date +%T) start=${SECONDS} status
+  local phase=$1 started start=${SECONDS} status
+  started=$(date +%T)
   shift
   record "${phase}" RUNNING "${started}" -
   "$@" >"${LOG_DIR}/${phase}.log" 2>&1
@@ -329,7 +336,11 @@ run() {
   return "${status}"
 }
 
-for phase in "${PHASES[@]}"; do record "${phase}" PENDING - -; done
+ROWS=()
+for phase in "${PHASES[@]}"; do
+  ROWS+=("${LOG_DIR}/.${phase}.row")
+  record "${phase}" PENDING - -
+done
 gate_started=$(date +%T)
 gate_start=${SECONDS}
 record gate RUNNING "${gate_started}" -
@@ -350,14 +361,16 @@ if [[ "${mode}" == full ]]; then
     record tests 'SKIP(test-build-failed)' - -
     run doctests doctests &
   fi
-  { lint_and_docs
-    run public-api-surface nice -n 10 bash scripts/ci/check_public_api_surface.sh check --all-features; } &
-  run feature-isolation feature_isolation &
   CARGO_TARGET_DIR="${ROOT}/target/check-all/shipped-clippy" run shipped-clippy shipped_clippy &
+  export DOCS_RS=1 CARGO_TARGET_DIR="${ROOT}/target/native-free"
+  lint_and_docs &
+  CARGO_TARGET_DIR="${ROOT}/target/check-all/public-api" \
+    run public-api-surface nice -n 10 bash scripts/ci/check_public_api_surface.sh check --all-features &
+  run feature-isolation feature_isolation &
   CARGO_TARGET_DIR="${ROOT}/target/check-all/msrv" \
     run msrv nice -n 10 cargo hack check --workspace --all-features --locked --rust-version --workspace-behavior=cargo &
-  DOCS_RS=1 run native-free nice -n 10 cargo check --workspace --all-targets --all-features --locked --target-dir target/native-free-check &
-  run docsrs-native-free nice -n 10 bash scripts/ci/check_docsrs_native_free.sh &
+  run docsrs-native-free nice -n 10 bash scripts/ci/check_docsrs_native_free.sh \
+    --target-dir "${XDG_CACHE_HOME:-${HOME}/.cache}/algeon/docsrs" &
   run public-api-consumers nice -n 10 python3 scripts/ci/check_public_api_consumers.py "${ROOT}" .config/policies/public-api \
     target/check-all/public-api-consumers &
   run publication-policy python3 scripts/ci/check_workspace_publication.py &

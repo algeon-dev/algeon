@@ -8,7 +8,7 @@ shift
 case "${NEXTEST_TEST_GROUP:-}" in
   gpu) mode=--shared ;;
   gpu-exclusive) mode=--exclusive ;;
-  *) exec "$@" ;;
+  *) CUDA_VISIBLE_DEVICES='' exec "$@" ;;
 esac
 # An ancestor already holding the lock (`flock <lock> cargo nextest run ...`)
 # passes its descriptor down; locking again would self-deadlock.

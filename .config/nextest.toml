@@ -142,57 +142,21 @@ binary(/_cpu$/)
     | runtime::tests::gpu_inventory_fake_drives_pool_size_and_budget_math_without_gpu
     | runtime::tests::default_lakehouse_cache_fill_budget_is_capped
     | runtime::tests::cache_fill_byte_budget_tracks_acquire_grow_and_release
-    | runtime::context::job_activity::tests::a_waiter_without_running_peers_returns_at_once
-    | runtime::context::job_activity::tests::the_end_of_a_running_peer_wakes_the_waiter
-    | runtime::context::job_activity::tests::jobs_failing_together_do_not_wait_for_each_other
-    | runtime::context::job_activity::tests::cancellation_and_the_deadline_end_the_wait
-    | runtime::context::job_activity::tests::a_panicking_job_releases_its_count_and_wakes_the_waiter
     | runtime::tests::cache_fill_byte_budget_grow_reports_saturation_without_waiting
     | runtime::tests::cache_fill_byte_budget_two_holders_growing_past_the_remainder_never_deadlock
     | runtime::tests::cache_fill_byte_budget_rejects_oversized_fetches
     | runtime::tests::execution_context_rejects_invalid_source_chunk_planning_options
     | runtime::tests::lakehouse_cache_fill_config_rejects_zero_controls)$
   /))
+| (binary_id(algeon-query-runtime) & test(/^runtime::context::job_activity::tests::/))
 | (binary_id(algeon-datafusion::cugraph_tests_gpu) & test(/(?x)
-    ^(cugraph_parity::compare::tests::partition_comparison_ignores_label_renaming
-    | cugraph_parity::compare::tests::partition_comparison_reads_connected_component_ids
-    | cugraph_parity::compare::tests::ecg_quality_comparison_accepts_different_partition_at_the_same_quality
-    | cugraph_parity::compare::tests::ecg_quality_comparison_rejects_low_modularity_partition
-    | cugraph_parity::compare::tests::ecg_quality_comparison_accepts_higher_modularity_than_the_oracle
-    | cugraph_parity::compare::tests::ecg_quality_comparison_rejects_unreasonable_community_count
-    | cugraph_parity::compare::tests::ecg_quality_comparison_rejects_incomplete_vertex_coverage
-    | cugraph_parity::compare::tests::spectral_oracle_comparison_uses_partition_quality_not_exact_equality
-    | cugraph_parity::compare::tests::spectral_quality_comparison_accepts_equal_quality_partition
-    | cugraph_parity::compare::tests::spectral_quality_comparison_rejects_low_modularity_partition
-    | cugraph_parity::compare::tests::repeated_partition_quality_accepts_stable_replay_and_rejects_degradation
-    | cugraph_parity::compare::tests::repeated_partition_comparison_ignores_label_renaming_but_rejects_group_changes
-    | cugraph_parity::compare::tests::batch_conversion_preserves_null_integer_cells
-    | cugraph_parity::compare::tests::layout_structure_comparison_ignores_rigid_motion_and_rejects_scale_and_scrambled_layouts
-    | cugraph_parity::compare::tests::average_ranks_share_the_mean_rank_across_ties
-    | cugraph_parity::compare::tests::edge_comparison_ignores_undirected_orientation_and_duplicate_rows
-    | cugraph_parity::compare::tests::similarity_multiset_comparison_preserves_duplicates_orientation_and_self_pairs
-    | cugraph_parity::compare::tests::numeric_comparison_rejects_non_finite_gpu_values
-    | cugraph_parity::compare::tests::numeric_comparison_keeps_integer_columns_exact
-    | cugraph_parity::compare::tests::numeric_comparison_accepts_boundary_and_rejects_larger_delta
-    | cugraph_parity::compare::tests::edge_betweenness_comparison_keys_reordered_rows
-    | cugraph_parity::compare::tests::top_k_comparison_uses_vertex_set_under_score_ties
-    | cugraph_parity::compare::tests::bfs_comparison_accepts_alternate_valid_predecessor_tree
-    | cugraph_parity::parity_specs_declare_a_comparator_family
+    ^(cugraph_parity::compare::tests::|cugraph_sql_tests::binder::)
+    | ^(cugraph_parity::parity_specs_declare_a_comparator_family
     | cugraph_parity::parity_oracle_lookup_reports_missing_with_refresh_hint
     | cugraph_parity::parity_manifest_loads_and_dataset_checksums_match
     | cugraph_parity::parity_specs_reference_existing_datasets
     | cugraph_parity::parity_specs_cover_all_registered_algorithms
     | cugraph_parity::parity_oracle_inventory_exactly_matches_specs
-    | cugraph_sql_tests::binder::cugraph_named_relation_binder_requires_canonical_edge_columns
-    | cugraph_sql_tests::binder::cugraph_named_relation_planner_keeps_side_inputs_as_children
-    | cugraph_sql_tests::binder::cugraph_named_binder_rejects_conflicting_relations_and_values
-    | cugraph_sql_tests::binder::cugraph_named_binder_derives_canonical_edge_and_bfs_schema
-    | cugraph_sql_tests::binder::cugraph_force_atlas2_binds_both_optional_relations_as_children
-    | cugraph_sql_tests::binder::cugraph_named_relation_binder_rejects_ambiguous_contract_columns
-    | cugraph_sql_tests::binder::cugraph_named_binder_accepts_typed_literals_and_null_selectors
-    | cugraph_sql_tests::binder::cugraph_named_binder_applies_scalar_values
-    | cugraph_sql_tests::binder::cugraph_named_binder_is_order_independent
-    | cugraph_sql_tests::binder::cugraph_named_binder_rejects_unknown_duplicate_missing_null_and_range_arguments
     | cugraph_sql_tests::metadata::cugraph_descriptions_retain_graph_schemas_and_use_common_validation_api
     | cugraph_sql_tests::metadata::cugraph_examples_use_common_envelopes_with_flat_options
     | cugraph_sql_tests::metadata::cugraph_validation_uses_common_envelope_and_preserves_graph_facts
@@ -225,7 +189,7 @@ binary(/_cpu$/)
     | cugraph_sql_tests::planning::cugraph_bfs_path_mode_exposes_path_schema_through_canonical_function
     | cugraph_sql_tests::planning::cugraph_bfs_path_mode_requires_target_relation
     | cugraph_sql_tests::planning::cugraph_bfs_path_name_is_not_registered_or_aliased
-    | cugraph_sql_tests::planning::cugraph_bfs_normalized_output_mode_is_opt_in
+    | cugraph_sql_tests::planning::cugraph_bfs_default_and_explicit_vertices_share_the_nullable_schema
     | cugraph_sql_tests::planning::cugraph_sql_planning_exposes_stable_output_schemas
     | cugraph_sql_tests::planning::cugraph_bfs_table_function_scan_rejects_mixed_logical_vertex_domains
     | cugraph_sql_tests::planning::cugraph_bfs_relation_source_string_domain_exposes_utf8_logical_schema
@@ -286,7 +250,6 @@ binary(/_cpu$/)
     | source_batching_policy
     | facts)::tests
     | aggregate::(final_merge_policy::tests
-    | final_merge::tests
     | source_adjacent::tests
     | tests)
     | chunks::retry::tests
@@ -315,7 +278,7 @@ binary(/_cpu$/)
     | unavailable_runtime_artifact_action_emits_only_its_control_frame
     | stream_error_terminalizes_once_with_structured_adapter_metadata)
     | tests::(failed_statement_logs_omit_the_status_message_on_get_flight_info_and_do_get
-    | execution_terminal_log_includes_resolved_sql))$
+    | execution_terminal_log_names_the_query_without_its_sql))$
   /))
 | (binary_id(algeon-datafusion) & test(/(?x)
     ^(native::(lowering_tests
@@ -398,12 +361,11 @@ binary(/_cpu$/)
     | server::tests::builder_rejects_session_context_without_injected_backend
     | server::flight::tests::issuing_a_new_ticket_sweeps_abandoned_tickets_without_do_get
     | server::flight::tests::prepared_update_shutdown_promotion_preserves_operation_and_request_metadata
-    | server::flight::tests::statement_status_log_omits_sql_before_ticket_resolution
+    | server::flight::tests::statement_status_log_keeps_identity_fields_without_statement_text
     | server::flight::tests::get_tables_metadata_log_uses_the_same_collection_error_for_fields_and_cause
     | server::tests::supervisor_uses_captured_expired_plan_after_coordinator_finalization_clears_deadline
-    | server::flight::tests::statement_status_log_flattens_resolved_sql_and_keeps_all_fields
     | server::flight::tests::set_and_reset_are_rejected_on_every_endpoint
-    | server::flight::tests::statement_logs_mask_options_values_on_the_update_and_prepared_paths
+    | server::flight::tests::statement_logs_carry_no_options_values_on_the_update_and_prepared_paths
     | server::tests::distinct_librmm_mappings_counts_deleted_and_ignores_lookalikes
     | server::tests::builder_rejects_admission_bounds_the_coordinator_cannot_register
     | server::tests::distinct_librmm_mappings_dedupes_segments_and_matches_versioned_sonames
@@ -642,40 +604,8 @@ binary(/_cpu$/)
 | (binary_id(algeon-cudf::io_contracts_gpu) & test(/(?x)
     ^(contract_suite::dataframe::parquet_source_tests::parquet_source_chunk_preflight_rejects_stale_remote_contract_with_same_file_identity
     | contract_suite::dataframe::parquet_source_tests::parquet_source_chunk_exact_preflight_reports_fixed_width_output_bound
-    | contract_suite::dataframe::parquet_source_tests::parquet_source_chunk_exact_preflight_returns_none_for_variable_width_output
-    | contract_suite::source_contract_tests::zero_column_count_chunks_require_row_count_metadata_and_carry_known_counts
-    | contract_suite::source_contract_tests::row_group_and_row_count_execution_boundary_conversions_are_checked
-    | contract_suite::source_contract_tests::predicate_disposition_names_cover_reader_pushdown_contract
-    | contract_suite::source_contract_tests::data_source_reader_predicate_sets_reader_pushdown_diagnostics
-    | contract_suite::source_contract_tests::data_source_represents_missing_nullable_columns_as_schema_mapping
-    | contract_suite::source_contract_tests::data_source_rejects_non_nullable_missing_null_columns
-    | contract_suite::source_contract_tests::source_validation_rejects_duplicate_output_names
-    | contract_suite::source_contract_tests::source_validation_rejects_read_partition_name_collisions
-    | contract_suite::source_contract_tests::source_validation_checks_partition_value_count_type_and_supported_dtype
-    | contract_suite::source_contract_tests::source_validation_accepts_extended_partition_values_and_rejects_mismatches
-    | contract_suite::source_contract_tests::source_validation_checks_schema_refs_and_source_ref_bounds
-    | contract_suite::source_contract_tests::local_files_are_local_and_sources_must_have_files
-    | contract_suite::source_contract_tests::data_source_derives_diagnostics_and_read_column_refs_are_decoded_ordinals
-    | contract_suite::source_contract_tests::object_store_source_chunks_preserve_reader_uri
-    | contract_suite::source_contract_tests::typed_remote_parquet_source_reports_conservative_capability
-    | contract_suite::source_contract_tests::remote_parquet_datasource_probe_rejects_virtual_hosted_custom_endpoint_before_open
-    | contract_suite::source_contract_tests::remote_parquet_datasource_probe_rejects_secret_bearing_endpoint_without_echoing_it
-    | contract_suite::source_contract_tests::remote_parquet_datasource_probe_rejects_oversized_preferred_read_size_before_open
-    | contract_suite::source_contract_tests::object_store_file_preserves_typed_remote_profile_and_mode
-    | contract_suite::source_contract_tests::zero_column_count_constructor_builds_only_the_synthetic_count_shape
-    | contract_suite::source_contract_tests::metadata_shapes_are_checked
-    | contract_suite::source_contract_tests::local_files_preserve_row_group_selection_shape
-    | contract_suite::source_contract_tests::empty_data_read_projection_does_not_infer_metadata_count
-    | contract_suite::source_contract_tests::rejected_source_feature_names_are_neutral_source_vocabulary
-    | contract_suite::source_contract_tests::chunk_planning_preserves_none_row_groups_as_all_without_metadata
-    | contract_suite::source_contract_tests::chunk_planning_policy_rejects_zero_limits
-    | contract_suite::source_contract_tests::chunk_planning_skips_explicit_empty_row_group_selections_for_data_and_count
-    | contract_suite::source_contract_tests::chunk_planning_preserves_selected_row_group_order_and_file_facts
-    | contract_suite::source_contract_tests::empty_variable_width_payload_evidence_propagates_through_source_descriptor
-    | contract_suite::source_contract_tests::chunk_planning_expands_all_row_groups_and_honors_byte_policy_with_metadata
-    | contract_suite::source_contract_tests::chunk_planning_uses_projected_uncompressed_bytes_before_read_bytes
-    | contract_suite::source_contract_tests::chunk_planning_validates_selected_row_groups_against_metadata
-    | contract_suite::source_contract_tests::chunk_selection_validates_row_groups_against_byte_only_metadata)$
+    | contract_suite::dataframe::parquet_source_tests::parquet_source_chunk_exact_preflight_returns_none_for_variable_width_output)$
+    | ^contract_suite::source_contract_tests::
   /))
 | (binary_id(algeon-cuml) & test(/^(surface_tests::error_taxonomy_projects_leaf_codes)$/))
 | (binary_id(algeon-cuvs) & test(/(?x)

@@ -1,39 +1,39 @@
 ---
 name: algeon-validation
-description: Select focused checks for Algeon changes and diagnose validation failures. Use during development or when asked to run pre-merge validation.
+description: Select Algeon tests, investigate gate failures or slow phases, and verify pre-merge runs. Use for Rust, native, CI and documentation changes.
 ---
 
 # Algeon validation
 
-Use the [test guide](../../../website/docs/build/tests.md) for commands and
-[AGENTS.md](../../../AGENTS.md#validation) for when validation finishes.
+Inspect `git status --short` and the relevant diff. Match the affected
+contract to the smallest check below. See [Tests](../../../website/docs/build/tests.md)
+for the build shell, loader paths and exact commands.
 
-## Select checks
+| Change | First check |
+| --- | --- |
+| Review only | Read callers and owner contracts. No build. |
+| Docs or skills | Check links and examples. Run `bash scripts/ci/check_prose_slop.sh PATH...` on the edited files, including new files. |
+| Script or CI policy | Use the [script map](../../../scripts/README.md) to find its self-test. For scheduling run `python3 scripts/ci/tests/check_check_all_tests.py`. |
+| Rust | Run `cargo nt -E 'binary_id(PACKAGE::TARGET) & test(NAME)'` or `cargo nt -E 'package(PACKAGE)'`, then workspace formatting and clippy. |
+| Native boundary | Read the component guide. Verify the relevant binding or ABI check and exercise the real consumer with the configured native prefixes. |
 
-- Inspect the diff and select existing tests at the affected behavior boundary.
-  Use nextest filtersets from the test guide; keep the shared workspace build
-  configuration to avoid unnecessary recompilation.
-- For Rust changes, run the relevant behavior tests and formatting/lint checks.
-  For script changes, use the affected script's existing self-test. Prose-only
-  edits need a content/link review.
-- Expand coverage only for a concrete failure or an affected downstream
-  contract. `--fast` is not a routine follow-up to a passing focused check.
-- For a full-gate run, follow the test guide's launch and monitoring
-  instructions; inspect the run's summary and failing phase logs before
-  choosing a rerun.
+Use `cargo nt` filtersets to reuse the workspace all-features build. Use
+`rdeps(PACKAGE)` when callers are affected. For a named table, combine the
+table filter with `ALGEON_TEST_CASES` and clear it after the focused run.
+Stop at [the requested scope](../../../AGENTS.md#validation). `--fast` still
+links native binaries. `--native-free` runs the hosted subset.
 
-## Diagnose and report
+## Diagnose a run
 
-- Repeat the original nextest filterset when rerunning failures. Do not wrap
-  nextest or the full gate in an outer GPU lock.
-- For lock waits or compile delays, consult the relevant section of
-  [harness maintenance](../../../scripts/test-harness.md). Check the selected
-  native prefixes and loader paths before considering a native rebuild.
-- Report the commands run, their outcomes, and any unverified behavior.
-  Label focused, `--fast`, and failure-only runs as partial validation.
-  For native checks, include the selected prefixes, loader paths and GPU
-  environment. Report an unavailable dependency as a validation gap.
-
-When adding or moving tests, follow
-[Test layout](../../../scripts/test-harness.md#test-layout). Load the harness's lane
-and feature-coverage details only when changing those mechanisms.
+1. For pre-merge validation run `bash scripts/check_all.sh` once. Follow the
+   printed run directory, since `target/check-all/latest` can change. Read
+   `summary.tsv` and the failing phase log. Check the process before relaunching.
+2. For build delays inspect Cargo lock messages, compiler activity and native
+   selectors. For slow tests inspect `target/nextest/gate/junit.xml` from the
+   matching run. See [harness internals](../../../scripts/test-harness.md#harness-internals)
+   for GPU locking. Never wrap nextest or the gate in another GPU lock.
+3. Repeat the original filterset with `-R latest` for a recorded failure.
+   Report the command and result, including missing dependencies. Focused,
+   failure-only and subset runs are partial. Only a passing full run on the
+   final source qualifies. Include native prefixes, loader paths and GPU
+   environment for native runs.

@@ -92,6 +92,18 @@ fn cmake_cache_value_reads_typed_entries() {
 }
 
 #[test]
+fn both_shim_builds_use_the_selected_cuda_architectures() {
+    let requested = option_env!("CMAKE_CUDA_ARCHITECTURES").or(option_env!("CUDAARCHS")).unwrap_or("NATIVE");
+    let output = Path::new(env!("OUT_DIR"));
+    for path in [output.join("build/CMakeCache.txt"), output.join("production-out/build/CMakeCache.txt")] {
+        let cache = fs::read_to_string(&path).unwrap();
+        let configured = build_support::cmake::cmake_cache_value(&cache, "CMAKE_CUDA_ARCHITECTURES").unwrap();
+        let expected = if requested.is_empty() || requested == "native" { "NATIVE" } else { requested };
+        assert_eq!(configured, expected, "CUDA architecture selection in {}", path.display());
+    }
+}
+
+#[test]
 fn cached_cmake_compilers_reject_toolchain_transitions() {
     let cache = "\
 CMAKE_C_COMPILER:FILEPATH=/opt/gcc-14/bin/gcc\n\

@@ -46,7 +46,8 @@ NATIVE_FREE_METADATA = {
 
 
 class GateTests(unittest.TestCase):
-    def run_gate(self, build_status: int = 0, test_status: int = 0, metadata_status: int = 0, mode: str | None = None, cargo_env: bool = True) -> tuple[list[dict], str, dict[str, str]]:
+    def run_gate(self, build_status: int = 0, test_status: int = 0, metadata_status: int = 0,
+                 mode: str | None = None, cargo_env: bool = True, missing_shard: bool = False) -> tuple[list[dict], str, dict[str, str]]:
         with tempfile.TemporaryDirectory(prefix="algeon-check-all-") as temporary:
             root = Path(temporary)
             script = (ROOT / "scripts/check_all.sh").read_text()
@@ -66,6 +67,7 @@ class GateTests(unittest.TestCase):
             wrapper = root / "scripts/ci/nextest_gpu_lock.sh"
             wrapper.write_text('#!/usr/bin/env bash\nshift\nexec "$@"\n')
             wrapper.chmod(0o755)
+            (root / "scripts/ci/check_public_api_surface.sh").write_text('exec cargo public-api "$@"\n')
             bindir = root / "bin"
             bindir.mkdir()
             git = bindir / "git"
@@ -73,6 +75,8 @@ class GateTests(unittest.TestCase):
             git.chmod(0o755)
             packages = re.search(r"FEATURE_ISOLATION_SHARDS=\((.*?)\n\)", script, re.DOTALL)[1]
             packages = " ".join(re.findall(r'"([^"]+)"', packages)).split()
+            if missing_shard:
+                packages.append("new-workspace-member")
             mock = bindir / "cargo"
             mock.write_text('''#!/usr/bin/env python3
 import json, os, sys
@@ -161,7 +165,7 @@ elif args[:1] == ["nt"]:
             finally:
                 os.close(started_fd)
                 os.close(release_fd)
-            self.assertEqual(process.returncode, 1 if build_status or test_status or metadata_status else 0, output)
+            self.assertEqual(process.returncode, 1 if build_status or test_status or metadata_status or missing_shard else 0, output)
             events = [json.loads(line) for line in events_path.read_text().splitlines()]
             rows = {}
             for row in (root / "target/check-all/latest/summary.tsv").read_text().splitlines()[1:]:
@@ -192,6 +196,25 @@ elif args[:1] == ["nt"]:
         nightly = "+" + (ROOT / ".config/policies/nightly-toolchain.txt").read_text().strip()
         self.assertIn([nightly, "fmt", "--all", "--check"], [event["args"] for event in events])
         self.assertTrue(any(event["args"][:2] == [nightly, "-Z"] for event in events))
+        for event in events:
+            command = event["args"][0]
+            if "--version" in event["args"]:
+                continue
+            if command in ("nextest", "test") or "--bin" in event["args"]:
+                self.assertIsNone(event["docs_rs"], event)
+            elif command in ("clippy", "doc", "hack", "public-api"):
+                self.assertEqual(event["docs_rs"], "1", event)
+                self.assertTrue(event["target_dir"], event)
+        checks = [event["args"] for event in events
+                  if event["args"][0] in ("check", "clippy") and "--workspace" in event["args"]]
+        self.assertEqual(len(checks), 1)
+        self.assertTrue({"clippy", "--all-targets", "--all-features", "--locked"}.issubset(checks[0]))
+
+    def test_missing_feature_shard_fails_before_building_the_matrix(self):
+        events, _, rows = self.run_gate(missing_shard=True)
+        self.assertEqual(rows["feature-isolation"], "FAIL(1)")
+        self.assertFalse(any("--each-feature" in event["args"] and "--print-command-list" not in event["args"]
+                             for event in events))
 
     def test_compile_failure_skips_execution_and_continues_checks(self):
         events, _, rows = self.run_gate(build_status=7)
@@ -213,7 +236,7 @@ elif args[:1] == ["nt"]:
         self.assertEqual(rows["doctests"], "PASS")
 
     def test_native_free_mode_runs_docs_rs_checks_and_native_free_tests(self):
-        events, output, rows = self.run_gate(mode="--native-free")
+        events, output, rows = self.run_gate(mode="--native-free", cargo_env=False)
         self.assertEqual(set(rows), {"gate", "rustfmt", "native-sources", "policy-scripts", "clippy", "orphan-sources", "rustdoc",
                                      "native-free-tests", "shipped-clippy", "msrv", "docsrs-native-free",
                                      "public-api-consumers", "publication-policy"})
@@ -230,10 +253,6 @@ elif args[:1] == ["nt"]:
         self.assertEqual(len(runs), 1)
         selected = [runs[0][index + 1] for index, arg in enumerate(runs[0]) if arg == "-p"]
         self.assertEqual(selected, ["consumer", "plain"])
-
-    def test_native_free_mode_runs_without_cargo_env_config(self):
-        _, output, rows = self.run_gate(mode="--native-free", cargo_env=False)
-        self.assertEqual(rows["gate"], "PASS", output)
 
     def test_native_free_test_failure_fails_the_mode(self):
         _, output, rows = self.run_gate(test_status=9, mode="--native-free")

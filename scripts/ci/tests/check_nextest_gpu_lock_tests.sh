@@ -20,8 +20,8 @@ fail() {
 flock --close --exclusive "${lock}" sleep 30 &
 holder=$!
 until ! flock --nonblock --shared "${lock}" true; do :; done
-if ! NEXTEST_TEST_GROUP=@global timeout 5 "${wrapper}" "${lock}" true; then
-  fail "@global test waited for the GPU lock"
+if ! CUDA_VISIBLE_DEVICES=3 NEXTEST_TEST_GROUP=@global timeout 5 "${wrapper}" "${lock}" bash -c '[[ ${CUDA_VISIBLE_DEVICES-unset} == "" ]]'; then
+  fail "@global test waited for the GPU lock or saw CUDA devices"
 fi
 kill "${holder}"
 wait "${holder}" 2>/dev/null || true
@@ -32,6 +32,9 @@ if NEXTEST_TEST_GROUP=gpu timeout 5 "${wrapper}" "${lock}" flock --nonblock --ex
 fi
 if ! NEXTEST_TEST_GROUP=gpu timeout 5 "${wrapper}" "${lock}" flock --nonblock --shared "${lock}" true; then
   fail "gpu test excludes other shared GPU users"
+fi
+if ! CUDA_VISIBLE_DEVICES=3 NEXTEST_TEST_GROUP=gpu timeout 5 "${wrapper}" "${lock}" bash -c '[[ ${CUDA_VISIBLE_DEVICES} == 3 ]]'; then
+  fail "gpu test lost the caller's device selection"
 fi
 if NEXTEST_TEST_GROUP=gpu-exclusive timeout 5 "${wrapper}" "${lock}" flock --nonblock --shared "${lock}" true; then
   fail "gpu-exclusive test does not hold an exclusive lock"

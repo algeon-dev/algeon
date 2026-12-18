@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
-# Fast static check for AI writing slop (em-dashes and banned phrases)
-# and front matter YAML syntax.
-# Scans markdown / prose documentation for prohibited characters and tropes.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "${ROOT}"
 
-python3 - "$@" <<'PY'
+exec python3 - "$@" <<'PY'
+import argparse
 import os
 import re
 import subprocess
@@ -19,117 +17,50 @@ try:
 except ImportError:
     yaml = None
 
-USAGE = """Usage: check_prose_slop.sh [OPTIONS] [PATHS...]
-
-Checks markdown documentation for AI writing slop (em-dashes and banned phrases)
-and validates YAML front matter syntax.
-When no paths or git flags are given, defaults to scanning website/docs/.
-The gitignored docs/ and note/ trees are outside git and CI and are never
-scanned by default.
-
-Options:
-  --staged            Check files currently staged in git
-  --changed           Check files modified in working tree against HEAD
-  --exclude <regex>   Regex pattern of paths to exclude (can be repeated)
-  -h, --help          Show this help message
-"""
-
-DEFAULT_TARGETS = ["website/docs"]
+DEFAULT_TARGETS = ["website/docs", "AGENTS.md", "scripts/AGENTS.md", ".agents/skills",
+                   ".config/policies/algeon_domain_anti_slop.md", *Path("components").glob("*/AGENTS.md")]
 DOC_EXTENSIONS = {".md", ".mdx", ".markdown", ".txt"}
 
 BANNED_PATTERNS = [
     ("em-dash ('—')", re.compile(r"\u2014")),
-    ("banned phrase 'delve'", re.compile(r"\bdelve(?:s|d|ing)?\b", re.IGNORECASE)),
+    ("banned phrase 'delve'", re.compile(r"\bdelv(?:e[sd]?|ing)\b", re.IGNORECASE)),
     ("banned phrase 'seamlessly'", re.compile(r"\bseamlessly\b", re.IGNORECASE)),
     ("banned phrase 'pivotal'", re.compile(r"\bpivotal\b", re.IGNORECASE)),
     ("banned phrase 'testament to'", re.compile(r"\btestament to\b", re.IGNORECASE)),
     ("banned phrase 'robust and scalable'", re.compile(r"\brobust and scalable\b", re.IGNORECASE)),
     ("banned phrase 'in today\'s data landscape'", re.compile(r"\bin today['\u2019]s data landscape\b", re.IGNORECASE)),
-    ("banned phrase 'revolutionize'", re.compile(r"\brevolutionize(?:s|d|ing)?\b", re.IGNORECASE)),
+    ("banned phrase 'revolutionize'", re.compile(r"\brevolutioniz(?:e[sd]?|ing)\b", re.IGNORECASE)),
     ("banned phrase 'harness the power of'", re.compile(r"\bharness the power of\b", re.IGNORECASE)),
 ]
 
-def parse_args(argv):
-    targets = []
-    excludes = []
-    mode = "paths"
-    idx = 0
-    while idx < len(argv):
-        arg = argv[idx]
-        if arg in ("-h", "--help"):
-            print(USAGE)
-            sys.exit(0)
-        elif arg == "--staged":
-            mode = "staged"
-        elif arg == "--changed":
-            mode = "changed"
-        elif arg == "--exclude":
-            idx += 1
-            if idx >= len(argv):
-                sys.exit("error: --exclude requires an argument")
-            excludes.append(re.compile(argv[idx]))
-        elif arg.startswith("--exclude="):
-            excludes.append(re.compile(arg.split("=", 1)[1]))
-        elif arg.startswith("-"):
-            sys.exit(f"error: unknown option {arg}\n{USAGE}")
-        else:
-            targets.append(arg)
-        idx += 1
-    return mode, targets, excludes
-
-def get_git_files(diff_args):
-    try:
-        output = subprocess.check_output(
-            ["git", "diff", "--name-only", "--diff-filter=d"] + diff_args,
-            text=True
-        )
-        return [f.strip() for f in output.splitlines() if f.strip()]
-    except Exception as e:
-        sys.exit(f"error running git diff: {e}")
-
 def collect_files(mode, targets, excludes):
     files = []
-    if mode == "staged":
-        raw = get_git_files(["--cached"])
-        for f in raw:
-            p = Path(f)
-            if p.suffix.lower() in DOC_EXTENSIONS and p.is_file():
-                files.append(p)
-    elif mode == "changed":
-        raw = get_git_files(["HEAD"])
-        for f in raw:
-            p = Path(f)
-            if p.suffix.lower() in DOC_EXTENSIONS and p.is_file():
-                files.append(p)
+    if mode in ("staged", "changed"):
+        base = "--cached" if mode == "staged" else "HEAD"
+        output = subprocess.check_output(["git", "diff", "--name-only", "-z", "--diff-filter=d", base, "--", *targets])
+        for name in output.split(b"\0"):
+            path = Path(os.fsdecode(name))
+            if path.suffix.lower() in DOC_EXTENSIONS:
+                files.append(path)
     else:
         for target in targets or DEFAULT_TARGETS:
-            p = Path(target)
-            if p.is_file():
-                files.append(p)
-            elif p.is_dir():
-                for root, _, filenames in os.walk(p):
-                    for fn in filenames:
-                        fp = Path(root) / fn
-                        if fp.suffix.lower() in DOC_EXTENSIONS:
-                            files.append(fp)
+            path = Path(target)
+            if path.is_file():
+                files.append(path)
+            elif path.is_dir():
+                files.extend(item for item in path.rglob("*") if item.suffix.lower() in DOC_EXTENSIONS and item.is_file())
             else:
                 sys.exit(f"error: target path does not exist: {target}")
 
-    filtered = []
-    for f in sorted(set(files)):
-        rel = f.as_posix()
-        if any(exc.search(rel) for exc in excludes):
-            continue
-        filtered.append(f)
-    return filtered
+    return [path for path in sorted(set(files)) if not any(pattern.search(path.as_posix()) for pattern in excludes)]
 
-def scan_file(path):
+def scan_file(path, staged):
     violations = []
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
-    except Exception as err:
-        return [f"cannot read file: {err}"]
+        data = subprocess.check_output(["git", "show", f":{path}"]) if staged else path.read_bytes()
+        lines = data.decode("utf-8", errors="replace").splitlines(keepends=True)
+    except (OSError, subprocess.CalledProcessError) as err:
+        return [f"{path}: cannot read file: {err}"]
 
     # Validate YAML front matter on markdown documents starting with '---'
     if path.suffix.lower() in {".md", ".mdx", ".markdown"} and lines and lines[0].strip() == "---":
@@ -165,30 +96,23 @@ def scan_file(path):
                     f"{path}:1: invalid front matter YAML: {err}"
                 )
 
-    in_fence = False
     fence_tag = ""
 
     for line_idx, raw_line in enumerate(lines, 1):
         line = raw_line.rstrip("\r\n")
         stripped = line.strip()
 
-        # Track fenced code blocks (``` or ~~~)
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            tag = stripped[:3]
-            if not in_fence:
-                in_fence = True
-                fence_tag = tag
-                continue
-            elif stripped.startswith(fence_tag):
-                in_fence = False
+        if fence_tag:
+            if stripped.startswith(fence_tag) and not stripped.strip(fence_tag[0]):
                 fence_tag = ""
-                continue
-
-        if in_fence:
+            continue
+        fence = re.match(r"`{3,}|~{3,}", stripped)
+        if fence:
+            fence_tag = fence.group()
             continue
 
         # Strip inline code spans (e.g. `—`, `delve`) to avoid flagging definitions
-        prose_line = re.sub(r"`[^`\n]*`", " ", line)
+        prose_line = re.sub(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", " ", line)
 
         for label, pattern in BANNED_PATTERNS:
             match = pattern.search(prose_line)
@@ -203,14 +127,19 @@ def scan_file(path):
     return violations
 
 def main():
-    mode, targets, excludes = parse_args(sys.argv[1:])
-    files = collect_files(mode, targets, excludes)
-
-    total_violations = []
-    for f in files:
-        violations = scan_file(f)
-        if violations:
-            total_violations.extend(violations)
+    parser = argparse.ArgumentParser(prog="check_prose_slop.sh", allow_abbrev=False,
+        description="Check wording and YAML front matter. Defaults to website/docs and agent guidance.")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--staged", dest="mode", action="store_const", const="staged", help="Read changed documents from the index")
+    modes.add_argument("--changed", dest="mode", action="store_const", const="changed", help="Read tracked changes against HEAD")
+    parser.add_argument("--exclude", action="append", default=[], help="Exclude paths matching this regex (repeatable)")
+    parser.add_argument("paths", nargs="*")
+    args = parser.parse_args()
+    try:
+        files = collect_files(args.mode, args.paths, [re.compile(pattern) for pattern in args.exclude])
+    except (re.error, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+    total_violations = [issue for path in files for issue in scan_file(path, args.mode == "staged")]
 
     if total_violations:
         print("\n".join(total_violations), file=sys.stderr)

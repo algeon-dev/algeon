@@ -326,6 +326,12 @@ target, the `f` in a value such as `100f` selects the family-specific one, and
 `CUDF_CMAKE_CUDA_ARCHITECTURES` selector is rejected. The cuDF script maps the
 shared value to cuDF's upstream build interface internally.
 
+Cargo passes the same architecture selection to the cuDF shim, including
+the production copy built alongside `test-hooks`. The Cargo shim build uses
+`CUDAARCHS` only when `CMAKE_CUDA_ARCHITECTURES` is unset. With neither set
+it requests `NATIVE`. Set `CMAKE_CUDA_ARCHITECTURES` for the entire build
+shell to keep all components on the same targets.
+
 ### The architecture contract record
 
 Each native script records the requested `CMAKE_CUDA_ARCHITECTURES` value
