@@ -1045,6 +1045,7 @@ mod tests {
             worker_job_capacity: 2,
             device_capabilities: DeviceCapabilities::default(),
             cache_cap_bytes,
+            host_spill_limit_bytes: 0,
         })
         .expect("source-cache test ledger profile");
         DeviceLedger::new(profile)

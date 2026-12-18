@@ -3,7 +3,11 @@
 //! Chunk reads, join output slices, top-k merges and final merges each shrink their own
 //! working set when they see a retryable failure. This module owns what counts as retryable
 //! and runs every boundary's units through [`RetryWork`]; a boundary supplies only how a unit
-//! runs and how a failed unit shrinks. The class comes from the error code alone: only
+//! runs and how a failed unit shrinks. A step that cannot shrink but whose inputs outlive it, such
+//! as a concatenation or one hash partition, runs through [`run_step`] instead, which runs it
+//! again once memory may have returned to the cap. Both first move stored batches of the attempt
+//! to host memory and run the rejected work again unchanged while that frees memory. The class
+//! comes from the error code alone: only
 //! `QueryMemoryLimitExceeded`, raised when the query-domain allocator rejects an allocation
 //! against the attempt's cap, permits a smaller retry under the same grant. Physical device
 //! exhaustion is terminal for the working set and is left to the caller's whole-attempt retry.
@@ -11,6 +15,7 @@
 use std::collections::VecDeque;
 
 use query_planning::execution_contracts::MemoryControlPolicy;
+use query_runtime::runtime::{PinEpoch, Spare};
 
 use super::{ExecutionContext, ExecutionMetrics, QueryError, QueryErrorCode, Result, bounded::BoundedExecutionAttempt};
 
@@ -61,12 +66,13 @@ pub(in crate::exec) fn record_retryable_resource_error(error: &QueryError, metri
 
 /// The pending units of one bounded retry boundary, in output order.
 ///
-/// A unit that fails with a query-cap rejection goes to the boundary's `shrink`, which returns
-/// the smaller units that replace it, in order, or the terminal error with its retry facts. The
-/// replacements run before the units queued behind the failed one. Any other error, a terminal
-/// shrink and a cancellation end the work: the pending units drop and later pulls return
-/// `None`. Attempt counts and minimum sizes live in the units, because each boundary bounds its
-/// retries differently.
+/// A unit that fails with a query-cap rejection first runs again unchanged as long as moving
+/// stored batches to host memory frees memory ([`RoomMaking`]). Then it goes to the boundary's
+/// `shrink`, which returns the smaller units that replace it, in order, or the terminal error with
+/// its retry facts. The replacements run before the units queued behind the failed one. Any other
+/// error, a terminal shrink and a cancellation end the work: the pending units drop and later
+/// pulls return `None`. Attempt counts and minimum sizes live in the units, because each boundary
+/// bounds its retries differently.
 ///
 /// Before a replacement runs, the boundary waits for another lane or source-read job of the
 /// attempt to end, when one is running, because only work of the same attempt returns memory to
@@ -108,19 +114,27 @@ impl<U> RetryWork<U> {
         mut run: impl FnMut(&mut BoundedExecutionAttempt<'_>, &U) -> Result<T>,
         mut shrink: impl FnMut(&mut BoundedExecutionAttempt<'_>, U, QueryError) -> Result<Vec<U>>,
     ) -> Option<Result<T>> {
-        let result = loop {
+        let result = 'work: loop {
             let unit = self.pending.pop_front()?;
-            if let Err(error) = execution.context().check_cancellation(self.stage) {
-                break Err(error);
-            }
-            let error = match run(execution, &unit) {
-                Ok(output) => return Some(Ok(output)),
-                Err(error) => error,
+            let mut room = RoomMaking::new(execution);
+            let error = loop {
+                if let Err(error) = execution.context().check_cancellation(self.stage) {
+                    break 'work Err(error);
+                }
+                let error = match run(execution, &unit) {
+                    Ok(output) => return Some(Ok(output)),
+                    Err(error) => error,
+                };
+                if !is_retryable_resource_error(&error) {
+                    break 'work Err(error);
+                }
+                execution.metrics().record_retry_resource_exhausted();
+                match room.after(execution, &error) {
+                    Ok(true) => {},
+                    Ok(false) => break room.annotate(error),
+                    Err(error) => break 'work Err(error),
+                }
             };
-            if !is_retryable_resource_error(&error) {
-                break Err(error);
-            }
-            execution.metrics().record_retry_resource_exhausted();
             let replacements = match shrink(execution, unit, error) {
                 Ok(replacements) => replacements,
                 Err(error) => break Err(error),
@@ -128,7 +142,7 @@ impl<U> RetryWork<U> {
             debug_assert!(!replacements.is_empty(), "a shrunk unit is replaced by at least one unit");
             execution.metrics().record_unit_shrink();
             self.push_front(replacements);
-            if let Err(error) = execution.wait_for_attempt_job_end(self.stage) {
+            if let Err(error) = execution.wait_for_attempt_job_end(None, self.stage) {
                 break Err(error);
             }
         };
@@ -149,6 +163,86 @@ impl<U> RetryWork<U> {
             outputs.push(output?);
         }
         Ok(outputs)
+    }
+}
+
+/// Runs one step of a bounded operator, and runs it again after a query-cap rejection when memory
+/// was freed or may have returned to the cap: when moving stored batches to host memory freed some
+/// ([`RoomMaking`]), when another lane or source-read job of the attempt ended since the run began,
+/// at once, or else when a running one ends. With nothing freed, no other job running and none
+/// ended, the rejection is returned. Any other error is returned at once.
+///
+/// A step reads its inputs and owns only what it produces, so a rejected run leaves its inputs as
+/// they were. The caller releases the inputs after the step succeeds, before it starts the next
+/// one, so a sequence of steps holds no more memory at once than the same work without retries.
+/// Each query-cap rejection counts in `retry_resource_exhausted_count`. `stage` names the wait in a
+/// cancellation error.
+pub(in crate::exec) fn run_step<T>(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    stage: &'static str,
+    mut step: impl FnMut(&mut BoundedExecutionAttempt<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut room = RoomMaking::new(execution);
+    loop {
+        let since = execution.attempt_jobs_ended();
+        let error = match step(execution) {
+            Ok(output) => return Ok(output),
+            Err(error) => error,
+        };
+        if !is_retryable_resource_error(&error) {
+            return Err(error);
+        }
+        execution.metrics().record_retry_resource_exhausted();
+        if !room.after(execution, &error)? && !execution.wait_for_attempt_job_end(Some(since), stage)? {
+            return Err(room.annotate(error));
+        }
+    }
+}
+
+/// Moving stored batches of the attempt to host memory for one unit or step after its query-cap
+/// rejections.
+///
+/// Each rejection asks for the bytes the rejected allocation asked for, doubled for each earlier
+/// request, and at most the grant. Once a request for the whole grant was made, a further
+/// rejection moves nothing, so two units that evict each other's inputs in turn cannot run again
+/// without end. The batches pinned since the work began stay, because the work read them.
+struct RoomMaking {
+    since: PinEpoch,
+    requests: u32,
+    asked_for_grant: bool,
+    pin_failure: Option<QueryError>,
+}
+
+impl RoomMaking {
+    fn new(execution: &BoundedExecutionAttempt<'_>) -> Self {
+        Self { since: execution.pin_epoch(), requests: 0, asked_for_grant: false, pin_failure: None }
+    }
+
+    /// Moves batches after the rejection `error` and returns whether that freed memory. A
+    /// rejection that names no request size frees nothing.
+    fn after(&mut self, execution: &BoundedExecutionAttempt<'_>, error: &QueryError) -> Result<bool> {
+        if self.asked_for_grant {
+            return Ok(false);
+        }
+        let requested = error.context().failed_allocation_bytes.unwrap_or(0);
+        let grant = execution.device_budget_bytes();
+        let bytes = requested.saturating_mul(1u64.checked_shl(self.requests).unwrap_or(u64::MAX)).min(grant);
+        self.asked_for_grant = bytes == grant;
+        self.requests += 1;
+        let eviction = execution.evict(bytes, Spare::PinnedSince(self.since))?;
+        if self.pin_failure.is_none() {
+            self.pin_failure = eviction.pin_failure;
+        }
+        Ok(eviction.freed_bytes > 0)
+    }
+
+    /// `error`, which ends the room making, with the failure to pin host memory that kept stored
+    /// batches on the device, so that a host that cannot pin its HOST limit is visible.
+    fn annotate(&self, error: QueryError) -> QueryError {
+        match &self.pin_failure {
+            Some(failure) => error.with_fact_if_absent("host_spill_pin_failure", failure.message()),
+            None => error,
+        }
     }
 }
 
@@ -211,8 +305,8 @@ mod tests {
 
 #[cfg(test)]
 mod work_tests {
-    use cudf::testing::run_named_cases;
-    use query_runtime::runtime::StandaloneConfig;
+    use cudf::{DataFrame, testing::run_named_cases};
+    use query_runtime::runtime::{AttemptBatchStore, NextUse, StandaloneConfig, StoredBatch, resident::GpuDataFrame};
 
     use super::*;
 
@@ -242,6 +336,25 @@ mod work_tests {
 
     fn context() -> ExecutionContext {
         ExecutionContext::standalone(StandaloneConfig::default()).expect("standalone execution context")
+    }
+
+    /// A context whose stored batches may take 64 MiB of host memory.
+    fn spilling_context() -> ExecutionContext {
+        let config = StandaloneConfig { host_spill_limit_bytes: 64 << 20, ..StandaloneConfig::default() };
+        ExecutionContext::standalone(config).expect("standalone execution context")
+    }
+
+    /// Stores 1,000 Int64 values read at `next_use`, and returns the handle with its bytes.
+    fn store_batch(context: &ExecutionContext, next_use: NextUse) -> (StoredBatch, u64) {
+        let runtime = context.runtime().expect("context runtime");
+        let values = (0..1_000i64).collect::<Vec<_>>();
+        let frame = DataFrame::from_series([("v", runtime.series(&values).expect("upload"))]).expect("frame");
+        let bytes = frame.host_layout_bytes().expect("layout") as u64;
+        (context.attempt_batches().insert(GpuDataFrame::new(frame), bytes, next_use), bytes)
+    }
+
+    fn on_device(store: &AttemptBatchStore) -> u64 {
+        store.usage().stored_bytes
     }
 
     fn replacements_run_in_order_before_the_units_behind_them() {
@@ -365,9 +478,146 @@ mod work_tests {
         assert_eq!(runs, [1], "the unit after the cancellation does not run");
     }
 
+    fn a_rejected_step_runs_again_after_a_peer_job_ends() {
+        let context = context();
+        let metrics = ExecutionMetrics::detached("retry-step-peer");
+        let mut execution = BoundedExecutionAttempt::new(&context, context.device_budget_bytes(), &metrics);
+        let mut peer = Some(context.begin_attempt_job());
+        let mut runs = 0;
+        let output = run_step(&mut execution, STAGE, |_| {
+            runs += 1;
+            if runs > 1 {
+                return Ok(runs);
+            }
+            // The peer ends while the step runs, before the wait starts, and must not be missed.
+            drop(peer.take());
+            Err(cap_rejection(1))
+        })
+        .expect("the second run fits");
+
+        assert_eq!(output, 2);
+        assert_eq!(metrics.snapshot().retry_resource_exhausted_count, 1);
+    }
+
+    /// A unit on a lane reads one stored batch, which is read last, and the query cap rejects
+    /// it twice. Each rejection moves other batches to host memory, the second twice as many bytes
+    /// as the first, and the unit runs again unchanged. What it read stays on the device.
+    fn a_rejected_unit_on_a_lane_moves_other_batches_and_runs_again_unchanged() {
+        let context = spilling_context();
+        let metrics = ExecutionMetrics::detached("retry-work-evict");
+        let store = context.attempt_batches();
+        let (read, bytes) = store_batch(&context, NextUse::new(1, 0));
+        let waiting = (0..4).map(|_| store_batch(&context, NextUse::new(0, 0)).0).collect::<Vec<_>>();
+        let lease = context.try_acquire_attempt_work_lease(|| None).expect("work lease").expect("lease");
+        let mut lane = BoundedExecutionAttempt::for_lane(lease.context(), context.device_budget_bytes(), &metrics);
+        let mut device_bytes = Vec::new();
+        let outputs = RetryWork::new(STAGE, [2])
+            .run_to_end(
+                &mut lane,
+                |lane, &size| {
+                    let pin = read.pin(lane.metrics())?;
+                    device_bytes.push(on_device(store));
+                    if device_bytes.len() < 3 {
+                        return Err(cap_rejection(size).with_failed_allocation_bytes(bytes));
+                    }
+                    Ok(pin.frame().num_rows())
+                },
+                |_, _, _| panic!("a unit that eviction let through is not shrunk"),
+            )
+            .expect("the third run fits");
+
+        assert_eq!(outputs, [1_000]);
+        assert_eq!(device_bytes, [5 * bytes, 4 * bytes, 2 * bytes]);
+        let snapshot = metrics.snapshot();
+        assert_eq!((snapshot.retry_resource_exhausted_count, snapshot.retry_count), (2, 0));
+        assert_eq!(snapshot.host_spilled_batches, 3);
+        drop(waiting);
+        assert_eq!(store.usage().host_bytes, 0);
+    }
+
+    /// A step that the query cap rejects with no peer job running runs again once a stored batch
+    /// moved to host memory, and fails at once when nothing can move.
+    fn a_rejected_step_runs_again_once_a_stored_batch_moved() {
+        let context = spilling_context();
+        let metrics = ExecutionMetrics::detached("retry-step-evict");
+        let mut execution = BoundedExecutionAttempt::new(&context, context.device_budget_bytes(), &metrics);
+        let (_waiting, bytes) = store_batch(&context, NextUse::new(0, 0));
+        let mut runs = 0;
+        let error = run_step(&mut execution, STAGE, |_| -> Result<u32> {
+            runs += 1;
+            Err(cap_rejection(1).with_failed_allocation_bytes(bytes))
+        })
+        .expect_err("nothing more can move");
+
+        assert_eq!(error.code(), QueryErrorCode::QueryMemoryLimitExceeded);
+        assert_eq!(runs, 2, "the step runs again after the move and fails once nothing moves");
+        assert_eq!(on_device(context.attempt_batches()), 0);
+        assert_eq!(metrics.snapshot().retry_resource_exhausted_count, 2);
+    }
+
+    /// Each run of a step stores a new batch, as another lane would, and the query cap rejects the
+    /// step every time, so each eviction frees memory. The requests double from one batch's bytes
+    /// to the 8-batch grant, and the rejection after that request goes to the wait, which fails
+    /// with no peer running.
+    fn reruns_after_evictions_end_once_the_whole_grant_was_requested() {
+        let context = spilling_context();
+        let metrics = ExecutionMetrics::detached("retry-step-bound");
+        let (first, bytes) = store_batch(&context, NextUse::new(0, 0));
+        let mut execution = BoundedExecutionAttempt::new(&context, 8 * bytes, &metrics);
+        let mut stored = vec![first];
+        let mut runs = 0;
+        let outcome = run_step(&mut execution, STAGE, |_| {
+            runs += 1;
+            if runs == 20 {
+                return Ok(runs);
+            }
+            stored.push(store_batch(&context, NextUse::new(0, 0)).0);
+            Err(cap_rejection(1).with_failed_allocation_bytes(bytes))
+        });
+
+        assert_eq!(outcome.err().map(|error| error.code()), Some(QueryErrorCode::QueryMemoryLimitExceeded));
+        assert_eq!(runs, 5, "requests of 1, 2, 4 and 8 batches, then the wait");
+    }
+
+    fn a_rejected_step_without_a_peer_fails_at_once() {
+        let context = context();
+        let metrics = ExecutionMetrics::detached("retry-step-alone");
+        let mut execution = BoundedExecutionAttempt::new(&context, context.device_budget_bytes(), &metrics);
+        let mut runs = 0;
+        let error = run_step(&mut execution, STAGE, |_| -> Result<u32> {
+            runs += 1;
+            Err(cap_rejection(1))
+        })
+        .expect_err("no memory can return");
+
+        assert_eq!(error.code(), QueryErrorCode::QueryMemoryLimitExceeded);
+        assert_eq!(runs, 1);
+        assert_eq!(metrics.snapshot().retry_resource_exhausted_count, 1);
+    }
+
     #[test]
     fn retry_work_cases() {
         run_named_cases(&[
+            (
+                "exec::retry::work_tests::a_rejected_step_runs_again_after_a_peer_job_ends",
+                a_rejected_step_runs_again_after_a_peer_job_ends,
+            ),
+            (
+                "exec::retry::work_tests::a_rejected_step_without_a_peer_fails_at_once",
+                a_rejected_step_without_a_peer_fails_at_once,
+            ),
+            (
+                "exec::retry::work_tests::a_rejected_step_runs_again_once_a_stored_batch_moved",
+                a_rejected_step_runs_again_once_a_stored_batch_moved,
+            ),
+            (
+                "exec::retry::work_tests::reruns_after_evictions_end_once_the_whole_grant_was_requested",
+                reruns_after_evictions_end_once_the_whole_grant_was_requested,
+            ),
+            (
+                "exec::retry::work_tests::a_rejected_unit_on_a_lane_moves_other_batches_and_runs_again_unchanged",
+                a_rejected_unit_on_a_lane_moves_other_batches_and_runs_again_unchanged,
+            ),
             (
                 "exec::retry::work_tests::replacements_run_in_order_before_the_units_behind_them",
                 replacements_run_in_order_before_the_units_behind_them,

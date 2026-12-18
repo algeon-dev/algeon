@@ -104,6 +104,7 @@ fn project_profile(profile: &AlgeonGpuDeviceProfile) -> ServerAdmissionDevicePro
         },
         backend_reserve_bytes: Some(profile.backend_reserve_bytes()),
         cache_cap_bytes: Some(profile.cache_cap_bytes()),
+        host_spill_limit_bytes: Some(profile.host_spill_limit_bytes()),
         default_query_limit_bytes: profile.default_query_limit_bytes(),
         source_work_per_attempt: Some(profile.source_work_per_attempt()),
         max_active_attempts: Some(profile.max_active_attempts()),

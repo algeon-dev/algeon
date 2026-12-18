@@ -32,7 +32,7 @@ use query_planning::{
 };
 
 use super::{
-    GpuExecutionPool, GpuExecutorLease, MemoryGrant, ServiceStreamPool, SourceSchedulerPolicy,
+    AttemptBatchStore, GpuExecutionPool, GpuExecutorLease, MemoryGrant, ServiceStreamPool, SourceSchedulerPolicy,
     attempt_domain::AttemptStreamProviderRoute,
     cache::local_parquet::GpuLocalParquetSourceCache,
     gpu::{GrantIdentity, ledger::ResidentOwnerLease},
@@ -66,8 +66,8 @@ pub use cancellation::ExecutionCancellation;
 pub(crate) use epoch::{
     QueryResourceAnchor, QueryResourceEpoch, QueryServiceEpoch, QueryServiceEpochUser, QueryServiceResourceEpoch,
 };
-pub use job_activity::AttemptJob;
 pub(crate) use job_activity::AttemptJobActivity;
+pub use job_activity::{AttemptJob, AttemptJobsEnded};
 use scope::QueryScope;
 pub(in crate::runtime) use scope::{AdmittedAttempt, DeviceRuntime, PlanScope, StreamBinding};
 #[cfg(any(test, feature = "test-hooks"))]
@@ -593,15 +593,41 @@ impl ExecutionContext {
         self.job_activity().begin()
     }
 
-    /// Blocks until a running job of this context's attempt other than
-    /// `waiter` ends, and returns at once when none is running. `waiter` is
-    /// the caller's own job, if it runs as one; it does not count as running
-    /// while it waits. Cancellation, a closed epoch or the deadline fails with
-    /// the error [`Self::check_cancellation`] reports.
+    /// How many jobs of this context's attempt have ended so far, for a later
+    /// [`Self::wait_for_attempt_job_end`] that asks whether one ended since.
     #[doc(hidden)]
-    pub fn wait_for_attempt_job_end(&self, waiter: Option<&AttemptJob>, operation: &'static str) -> Result<()> {
-        self.job_activity().wait_for_job_end(waiter, self.cancellation(), operation)?;
-        self.check_cancellation(operation)
+    pub fn attempt_jobs_ended(&self) -> AttemptJobsEnded {
+        self.job_activity().jobs_ended()
+    }
+
+    /// Returns whether a job of this context's attempt other than `waiter`
+    /// ended after `since`, or, without `since`, after the call began. Returns
+    /// `true` at once when one already ended after `since`, `false` at once
+    /// when none did and no other job is running, and otherwise blocks until a
+    /// running job ends. `waiter` is the caller's own job, if it runs as one;
+    /// it does not count as running while it waits. Cancellation, a closed
+    /// epoch or the deadline fails with the error [`Self::check_cancellation`]
+    /// reports.
+    #[doc(hidden)]
+    pub fn wait_for_attempt_job_end(
+        &self,
+        waiter: Option<&AttemptJob>,
+        since: Option<AttemptJobsEnded>,
+        operation: &'static str,
+    ) -> Result<bool> {
+        let ended = self.job_activity().wait_for_job_end(waiter, since, self.cancellation(), operation)?;
+        self.check_cancellation(operation)?;
+        Ok(ended)
+    }
+
+    /// The batches that wait between steps of this context's attempt. Every
+    /// context of one attempt, of any fragment or lane, reaches the same store.
+    #[doc(hidden)]
+    pub fn attempt_batches(&self) -> &AttemptBatchStore {
+        match &self.query {
+            QueryScope::Standalone(query) => &query.batches,
+            QueryScope::Admitted(attempt) => &attempt.batches,
+        }
     }
 
     fn job_activity(&self) -> &Arc<AttemptJobActivity> {

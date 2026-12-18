@@ -773,6 +773,7 @@ pub fn query_planning::error::Facts::iter(&self) -> impl core::iter::traits::ite
 pub query_planning::error::FailureContext::allocation_source: core::option::Option<query_planning::error::AllocationSource>
 pub query_planning::error::FailureContext::boundary: core::option::Option<query_planning::error::ResourceBoundary>
 pub query_planning::error::FailureContext::cleanup_deadline_elapsed: bool
+pub query_planning::error::FailureContext::failed_allocation_bytes: core::option::Option<u64>
 pub query_planning::error::FailureContext::graph_cache_scope_peak_bytes: core::option::Option<u64>
 pub query_planning::error::FailureContext::memory: core::option::Option<query_planning::error::MemoryFailure>
 pub struct query_planning::error::MemoryFailure
@@ -852,7 +853,11 @@ pub const query_planning::execution_contracts::MemoryControlPolicy::DEFAULT_MAX_
 pub const query_planning::execution_contracts::MemoryControlPolicy::DEFAULT_MAX_ROW_GROUPS_PER_CHUNK: usize
 pub const query_planning::execution_contracts::MemoryControlPolicy::DEFAULT_MAX_SOURCE_CHUNK_BYTES: u64
 pub const query_planning::execution_contracts::MemoryControlPolicy::DEFAULT_MIN_RETRY_CHUNK_ROW_GROUPS: usize
+pub const query_planning::execution_contracts::MemoryControlPolicy::PARTITIONED_JOIN_BUDGET_DIVISOR: u64
+pub const query_planning::execution_contracts::MemoryControlPolicy::PARTITIONED_JOIN_MAX_TARGET_BYTES: u64
+pub const query_planning::execution_contracts::MemoryControlPolicy::PARTITIONED_JOIN_MIN_TARGET_BYTES: u64
 pub const query_planning::execution_contracts::MemoryControlPolicy::RETAINED_STATE_BUDGET_DIVISOR: u64
+pub const fn query_planning::execution_contracts::MemoryControlPolicy::partitioned_join_target_bytes(u64) -> u64
 pub const fn query_planning::execution_contracts::MemoryControlPolicy::retained_state_share_bytes(u64) -> u64
 pub fn query_planning::execution_contracts::MemoryControlPolicy::validate(self) -> query_planning::error::Result<()>
 impl core::convert::From<query_planning::execution_contracts::MemoryControlPolicy> for query_planning::chunk::SourceChunkPlanningPolicy

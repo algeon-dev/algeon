@@ -11,6 +11,7 @@ use crate::exec::{
     bounded::{
         BoundedUnaryStage, SourceAggregateTopK,
         compiled::{
+            GroupKeyState,
             helpers::{
                 attach_task_facts, invalid, limit_node, plan_node, single_input_resource, single_output_resource,
                 sort_node,
@@ -101,12 +102,14 @@ impl CompiledGpuTaskExecutor<'_> {
         // its routes ready. A source-stream payload has no key set yet and
         // leaves its routes unpublished.
         let group_key_state = match &frame.payload {
-            CompiledGpuResourcePayload::ResidentFrame { frame: resident, .. } => Some(vec![resident.frame.clone()]),
+            CompiledGpuResourcePayload::ResidentFrame { frame: resident, .. } => {
+                Some(GroupKeyState::Frames(vec![&resident.frame]))
+            },
             CompiledGpuResourcePayload::ResidentFrameStream(stream) => stream.complete_group_key_state(),
             CompiledGpuResourcePayload::JoinLeafLocalParquetSource(_)
             | CompiledGpuResourcePayload::PendingJoinLeafLocalParquetSource(_) => None,
         };
-        self.produce_aggregate_group_key_dynamic_filters(node_id, node.output_schema(), group_key_state.as_deref())?;
+        self.produce_aggregate_group_key_dynamic_filters(node_id, node.output_schema(), group_key_state)?;
         Ok(vec![(output, frame)])
     }
 

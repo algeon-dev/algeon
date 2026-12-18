@@ -141,6 +141,56 @@ fn compiled_final_aggregate_fanout_keeps_independent_consumers_and_releases_shar
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A HAVING over 4,194,304 groups keeps 100 of them. Their 128 MiB of finalized output does not
+/// fit twice in a 256 MiB cap, so a concatenation of every group before the filter is rejected.
+/// The filter pulls the aggregate's output partition by partition and concatenates only its
+/// matching rows, so the plan fits the cap, and the rows are exact.
+#[test]
+fn a_having_over_more_groups_than_the_cap_concatenates_keeps_only_its_rows() {
+    let runtime =
+        shared_runtime(suite_backend::Runtime::new().expect("compiled GPU execution test requires a CUDA runtime"));
+    let dir = unique_temp_dir("query-engine-having-stream");
+    let (mut builder, aggregate, _) = incremental_partitioned_merge_builder(&dir, 32, 131_072);
+    let having = builder
+        .add_filter(aggregate, Expr::binary(Expr::column("key"), BinaryOp::Lt, Expr::literal(LiteralValue::Int64(100))))
+        .unwrap();
+    let sort = builder.add_sort(having, SortSpec::new(vec![SortExpr::new(Expr::column("key"), false, false)])).unwrap();
+    let plan = builder.finish_with_host_sink(sort).unwrap();
+    let pipeline =
+        compile_pipeline(&plan, &plan.capability_analysis(rapids_analysis_context(PlanningPolicy::default()))).unwrap();
+    let scheduler = CompiledPipelineScheduler::new(&pipeline).unwrap();
+    let cap = 256 << 20;
+    let gpu_inputs = GpuResidentInputMap::new();
+
+    let context = capped_compiled_executor_context(Arc::clone(&runtime), &plan, cap);
+    let metrics_recorder = ExecutionMetrics::detached("having-stream");
+    let (state, batch) = {
+        let metrics_context = metrics_recorder.scope_context(&context).unwrap();
+        let mut executor = CompiledGpuTaskExecutor::new(
+            &metrics_context,
+            &plan,
+            PlanningPolicy::default(),
+            &pipeline,
+            &gpu_inputs,
+            &metrics_recorder,
+        )
+        .unwrap();
+        let state = scheduler.run(&mut executor).unwrap();
+        (state, executor.take_host_output().unwrap())
+    };
+    assert_eq!(state.live_resource_count(), 0);
+    let keys = int64_values(&batch, 0);
+    assert_eq!(keys, (0..100).map(Some).collect::<Vec<_>>());
+    assert_eq!(int64_values(&batch, 1), (0..100).map(|key| Some(key % 7)).collect::<Vec<_>>());
+    assert_eq!(int64_values(&batch, 2), vec![Some(1); 100]);
+    let averages = batch.column(3).as_any().downcast_ref::<Float64Array>().unwrap();
+    assert!((0..100).all(|row| averages.value(row) == (row % 7) as f64));
+    let usage = context.attempt_allocation_domain_usage().unwrap().unwrap();
+    assert!(usage.peak_bytes <= cap, "{usage:?}");
+    drop(context);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 struct CancelAfterFinalAggregateConsumer<'a, 'execution> {
     executor: &'a mut CompiledGpuTaskExecutor<'execution>,
     context: &'a ExecutionContext,

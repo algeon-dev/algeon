@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::{
@@ -127,6 +127,12 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     assert_eq!(row.metrics.final_merge_max_fan_in, 3);
     assert_eq!(row.metrics.retry_count, 3);
     assert_eq!(row.metrics.retry_resource_exhausted_count, 1);
+    assert_eq!(row.metrics.host_spilled_batches, 2);
+    assert_eq!(row.metrics.host_spilled_bytes, 3 * 1024 * 1024);
+    assert_eq!(row.metrics.host_restored_bytes, 1024 * 1024);
+    assert_eq!(row.metrics.host_spill_time_ns, 1_250_000);
+    assert_eq!(row.metrics.host_restore_time_ns, 500_000);
+    assert_eq!(row.metrics.host_pin_time_ns, 2_000_000);
     assert_eq!(row.metrics.dynamic_filter_produced_count, 1);
     assert_eq!(row.metrics.dynamic_filter_skipped_count, 1);
     assert_eq!(row.metrics.dynamic_filter_applied_count, 1);
@@ -191,7 +197,7 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     assert_eq!(row.metrics.join_strategy_rows[0].build_key_uniqueness_probe_status.as_deref(), Some("measured"));
     assert_eq!(row.metrics.join_strategy_rows[0].build_key_uniqueness_probe_error_code, None);
     let text = report.to_tsv();
-    assert_eq!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.split('\t').count(), 98);
+    assert_eq!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.split('\t').count(), 104);
     assert!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.starts_with("query_id\t"));
     assert!(text.contains("\nq01\t"));
     assert!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.contains(
@@ -265,6 +271,16 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     let fill_rows = data_fields[header_index(&header_fields, "lakehouse_cache_fill_event_snapshot_rows")];
     assert!(fill_rows.contains("outcome=completed,bytes=4096,elapsed_ns=9000000"));
     assert!(fill_rows.contains("cache_path_hash=cache123,stable_id_hash=stable456"));
+    for (column, value) in [
+        ("host_spilled_batches", "2"),
+        ("host_spilled_bytes", "3145728"),
+        ("host_restored_bytes", "1048576"),
+        ("host_spill_ms", "1.250"),
+        ("host_restore_ms", "0.500"),
+        ("host_pin_ms", "2.000"),
+    ] {
+        assert_eq!(data_fields[header_index(&header_fields, column)], value, "{column}");
+    }
     assert!(text.contains(
         "operator_kind=source_read,task_count=3,elapsed_ns=0,max_observed_peak_bytes=72,max_retained_bytes=48\t"
     ));
@@ -1187,6 +1203,9 @@ fn native_execution_metrics_set() -> MetricsSet {
         ("final_merge_max_fan_in", 3),
         ("retry_count", 3),
         ("retry_resource_exhausted_count", 1),
+        ("host_spilled_batches", 2),
+        ("host_spilled_bytes", 3 * 1024 * 1024),
+        ("host_restored_bytes", 1024 * 1024),
         ("dynamic_filter_produced_count", 1),
         ("dynamic_filter_skipped_count", 1),
         ("dynamic_filter_applied_count", 1),
@@ -1214,6 +1233,13 @@ fn native_execution_metrics_set() -> MetricsSet {
         ("join_gather_map_bytes", 2048),
     ] {
         MetricBuilder::new(&metrics).with_type(MetricType::Summary).counter(name, 0).add(value);
+    }
+    for (name, elapsed) in [
+        ("host_spill_time", Duration::from_micros(1_250)),
+        ("host_restore_time", Duration::from_micros(500)),
+        ("host_pin_time", Duration::from_micros(2_000)),
+    ] {
+        MetricBuilder::new(&metrics).with_type(MetricType::Summary).subset_time(name, 0).add_duration(elapsed);
     }
     MetricBuilder::new(&metrics)
         .with_type(MetricType::Summary)

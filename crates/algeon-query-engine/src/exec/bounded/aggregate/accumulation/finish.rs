@@ -28,12 +28,13 @@ use super::{
 };
 use crate::exec::{
     bounded::{
-        BoundedExecutionAttempt, BoundedUnaryStage, Expr, GpuDataFrame, LimitNode, ResidentGpuFrame, Result, SortNode,
+        BoundedExecutionAttempt, BoundedUnaryStage, Expr, LimitNode, ResidentGpuFrame, Result, SortNode,
         aggregate::{SourceAggregateTopK, final_merge::finalize_merged_state, hash_partition::concatenate_rows},
-        compiled::{CompiledGpuResource, ResidentFrameStreamPayload, ResidentFrameStreamSource},
+        compiled::{CompiledGpuResource, GroupKeyState, ResidentFrameStreamPayload, ResidentFrameStreamSource},
         execute_final_sort_node_with_retry, lower_column_expr, topk_candidate_rows,
     },
     operators::record_grouped_aggregate_strategy_decision,
+    retry::run_step,
 };
 
 /// Finalizes `merged` into one frame, or into a stream of one frame per partition when
@@ -77,7 +78,9 @@ pub(super) fn finish_merged_states(
     let mut pruned = PrunedRows::default();
     let mut outputs = Vec::with_capacity(non_empty_partition_count);
     for (partition, state) in partitions {
-        let output = finalize_merged_state(execution, target, state.take())?;
+        let output = finalize_stored_state(execution, target, &state)?;
+        // The state leaves the store before the top-k prune allocates.
+        drop(state);
         outputs.push(match &topk {
             Some(topk) => topk.prune(execution, target, partition, output, &mut pruned)?,
             None => output,
@@ -87,7 +90,9 @@ pub(super) fn finish_merged_states(
         outputs.remove(0)
     } else {
         let outputs = outputs.into_iter().map(|output| output.frame).collect::<Vec<_>>();
-        concatenate_rows(execution, target.node_id, "partitioned_final_aggregate_output_concat", &outputs)?
+        run_step(execution, FINALIZE_STAGE, |execution| {
+            concatenate_rows(execution, target.node_id, "partitioned_final_aggregate_output_concat", &outputs)
+        })?
     };
     let record = MergeRecord { partition_count, non_empty_partition_count, streamed, facts };
     record.write(
@@ -100,6 +105,22 @@ pub(super) fn finish_merged_states(
     Ok(CompiledGpuResource::new(output))
 }
 
+/// Operation of a wait between runs of a finalization step.
+const FINALIZE_STAGE: &str = "query_engine.exec.bounded.aggregate_finalize_step";
+
+/// The output rows of one stored merged state, finalized in one step under a pin. The state stays
+/// stored until the caller drops its handle.
+fn finalize_stored_state(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    target: &AggregateTarget,
+    state: &StoredBatch,
+) -> Result<ResidentGpuFrame> {
+    run_step(execution, FINALIZE_STAGE, |execution| {
+        let pin = state.pin(execution.metrics())?;
+        finalize_merged_state(execution, target, pin.frame().clone())
+    })
+}
+
 /// Finalizes one merged state per pull. Aliases share the states, and a state leaves the batch
 /// store when the last alias that still holds it lets go.
 struct MergedStateStream {
@@ -109,17 +130,16 @@ struct MergedStateStream {
 
 impl ResidentFrameStreamSource for MergedStateStream {
     fn next_frame(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Option<Result<ResidentGpuFrame>> {
-        let state = self.states.pop_front()?;
-        Some(
-            execution
-                .context()
-                .check_cancellation("query_engine.aggregate.final_partition")
-                .and_then(|()| {
-                    let state = Arc::try_unwrap(state).map_or_else(|shared| shared.frame(), StoredBatch::take);
-                    finalize_merged_state(execution, &self.target, state)
-                })
-                .map_err(|error| error.with_fact_if_absent("node_id", self.target.node_id)),
-        )
+        let state = self.states.front()?;
+        let output = execution
+            .context()
+            .check_cancellation("query_engine.aggregate.final_partition")
+            .and_then(|()| finalize_stored_state(execution, &self.target, state))
+            .map_err(|error| error.with_fact_if_absent("node_id", self.target.node_id));
+        if output.is_ok() {
+            self.states.pop_front();
+        }
+        Some(output)
     }
 
     fn release(&mut self, _execution: &mut BoundedExecutionAttempt<'_>) {
@@ -132,8 +152,8 @@ impl ResidentFrameStreamSource for MergedStateStream {
 
     /// The merge groups by the output's key names, so the merged states already carry every
     /// distinct key. Only their aggregate columns still change.
-    fn complete_group_key_state(&self) -> Option<Vec<GpuDataFrame>> {
-        Some(self.states.iter().map(|state| state.frame()).collect())
+    fn complete_group_key_state(&self) -> Option<GroupKeyState<'_>> {
+        Some(GroupKeyState::Stored(self.states.iter().map(|state| &**state).collect()))
     }
 }
 

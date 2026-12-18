@@ -11,6 +11,7 @@ mod display;
 mod fillna_ops;
 mod gpu_record_batch;
 pub(crate) mod group_keys;
+mod host_frame;
 mod info;
 mod io;
 mod join;
@@ -38,6 +39,7 @@ pub use gpu_record_batch::{
 pub(crate) use gpu_record_batch::{
     fixed_size_list_structural_proof_build_count_for_test, reset_fixed_size_list_structural_proof_build_count_for_test,
 };
+pub use host_frame::{HostDataFrame, HostMoveError, HostMoveRefusal};
 pub use info::{
     ColumnMemoryAccounting, ColumnMemoryIdentity, DataFrameColumnInfo, DataFrameColumnMemoryIdentity, DataFrameInfo,
     DataFrameMemoryAccounting, DataFrameMemoryIdentity, DataTypeCount, FrameColumnMemoryAlias, FrameMemoryEffect,

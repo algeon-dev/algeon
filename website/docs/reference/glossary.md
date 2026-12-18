@@ -30,7 +30,8 @@ DataFusion, Arrow and SQL terms are not defined here.
 | --- | --- | --- |
 | Admission | The runtime gate that turns a native plan into one bounded GPU execution. `EXPLAIN` never enters it. | [Admission](../design/admission.mdx#from-capability-validation-to-admission) |
 | Grant `MemoryGrant` | The fixed device-byte budget an attempt receives at admission. | [Capacity and allocation](../design/admission.mdx#device-profiles-and-grants) |
-| Bounded execution | A query runs inside its grant. An allocation beyond it returns a typed allocation error instead of spilling or replaying on CPU. | [The allocation path](../design/admission.mdx#allocation-enforcement) |
+| Bounded execution | A query runs inside its grant. An allocation beyond it returns a typed allocation error; the attempt may move stored batches to host memory and run the rejected work again, but it does not replay on CPU. | [The allocation path](../design/admission.mdx#allocation-enforcement) |
+| Host spill | Moving a stored batch that no step reads from device memory to the attempt's share of a pinned host pool, and back when a step reads it. | [Host memory for stored batches](../design/admission.mdx#host-spill) |
 | Attempt | One bounded native execution of one admitted query on one device. Its evidence is sealed into a `QueryAttemptReport`. | [Admission](../design/admission.mdx#from-capability-validation-to-admission) |
 | Admission ticket | An attempt's one lazy admission request, claimed when its first native stream is polled and reused by every later fragment. | [Admission](../design/admission.mdx#from-capability-validation-to-admission) |
 | Attempt capability evidence `AttemptCapabilityEvidence` | Planning-owned evidence of the device capabilities and plan scopes admitted for one attempt. It carries no memory estimate. | [Admission](../design/admission.mdx#from-capability-validation-to-admission) |

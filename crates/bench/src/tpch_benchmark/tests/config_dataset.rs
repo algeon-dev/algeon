@@ -7,12 +7,13 @@ use workloads::tpch::TpchScaleFactor;
 
 use super::*;
 use crate::tpch_benchmark::config::{
-    ALGEON_TPCH_BENCH_NATIVE_DEVICE_BUDGET_BYTES_ENV, ALGEON_TPCH_BENCH_NATIVE_MAX_RETRY_ATTEMPTS_ENV,
-    ALGEON_TPCH_BENCH_NATIVE_MAX_ROW_GROUPS_PER_CHUNK_ENV, ALGEON_TPCH_BENCH_NATIVE_MAX_SOURCE_CHUNK_BYTES_ENV,
-    ALGEON_TPCH_BENCH_NATIVE_MIN_RETRY_CHUNK_ROW_GROUPS_ENV, ALGEON_TPCH_BENCH_NATIVE_PROFILE_ENV,
-    ALGEON_TPCH_BENCH_NATIVE_SOURCE_CHUNK_PLANNING_MODE_ENV, DEFAULT_NATIVE_MAX_RETRY_ATTEMPTS,
-    DEFAULT_NATIVE_MIN_RETRY_CHUNK_ROW_GROUPS, TPCH_NATIVE_PROFILE_CUSTOM, TPCH_NATIVE_PROFILE_SF100_GPU_THROUGHPUT,
-    TPCH_SF100_GPU_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK, TPCH_SF100_GPU_THROUGHPUT_MAX_SOURCE_CHUNK_BYTES,
+    ALGEON_TPCH_BENCH_NATIVE_DEVICE_BUDGET_BYTES_ENV, ALGEON_TPCH_BENCH_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV,
+    ALGEON_TPCH_BENCH_NATIVE_MAX_RETRY_ATTEMPTS_ENV, ALGEON_TPCH_BENCH_NATIVE_MAX_ROW_GROUPS_PER_CHUNK_ENV,
+    ALGEON_TPCH_BENCH_NATIVE_MAX_SOURCE_CHUNK_BYTES_ENV, ALGEON_TPCH_BENCH_NATIVE_MIN_RETRY_CHUNK_ROW_GROUPS_ENV,
+    ALGEON_TPCH_BENCH_NATIVE_PROFILE_ENV, ALGEON_TPCH_BENCH_NATIVE_SOURCE_CHUNK_PLANNING_MODE_ENV,
+    DEFAULT_NATIVE_MAX_RETRY_ATTEMPTS, DEFAULT_NATIVE_MIN_RETRY_CHUNK_ROW_GROUPS, TPCH_NATIVE_PROFILE_CUSTOM,
+    TPCH_NATIVE_PROFILE_SF100_GPU_THROUGHPUT, TPCH_SF100_GPU_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK,
+    TPCH_SF100_GPU_THROUGHPUT_MAX_SOURCE_CHUNK_BYTES,
 };
 
 #[test]
@@ -74,6 +75,30 @@ fn explicit_device_budget_override_is_custom_and_explicit() {
     assert_eq!(profile.source_chunk_planning_mode, SourceChunkPlanningMode::ParquetThroughput);
 
     assert_eq!(NativeTpchDeviceBudget::Automatic.memory_limit(), GpuDeviceMemoryLimit::default());
+}
+
+#[test]
+fn host_spill_limit_override_is_custom_and_reported_beside_the_device_budget() {
+    let profile =
+        tpch_native_profile_settings_from([(ALGEON_TPCH_BENCH_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV, "8388608")]).unwrap();
+    assert_eq!(profile.profile_name, TPCH_NATIVE_PROFILE_CUSTOM);
+    assert_eq!(profile.profile_source, "custom_overrides");
+    assert_eq!(profile.host_spill_limit_bytes, 8_388_608);
+    assert_eq!(profile.device_budget, NativeTpchDeviceBudget::Automatic);
+
+    let report = NativeTpchBenchmarkReport {
+        metadata: benchmark_metadata(),
+        config: NativeTpchBenchmarkConfig {
+            native_memory_policy: NativeTpchMemoryPolicy::bounded_from_profile_settings(profile),
+            ..NativeTpchBenchmarkConfig::default()
+        },
+        devices: Vec::new(),
+        rows: Vec::new(),
+    };
+
+    assert!(report.to_tsv().contains(
+        "# tpch_benchmark_native_device_budget_bytes=automatic\n# tpch_benchmark_native_host_spill_limit_bytes=8388608\n"
+    ));
 }
 
 #[test]

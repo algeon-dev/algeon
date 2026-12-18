@@ -78,6 +78,9 @@ fn profile_from_file(raw: &ServerAdmissionDeviceProfileFileConfig) -> Result<Alg
     if let Some(cache_cap_bytes) = raw.cache_cap_bytes {
         profile = profile.with_cache_cap_bytes(cache_cap_bytes);
     }
+    if let Some(host_spill_limit_bytes) = raw.host_spill_limit_bytes {
+        profile = profile.with_host_spill_limit_bytes(host_spill_limit_bytes);
+    }
     if let Some(default_query_limit_bytes) = raw.default_query_limit_bytes {
         profile = profile.with_default_query_limit_bytes(default_query_limit_bytes);
     }

@@ -9,7 +9,9 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use cudf::{QueryMemoryDomain, Runtime as CudfRuntime, StreamReservationLease, io::parquet::ParquetFooterCache};
+use cudf::{
+    PinnedSlabPool, QueryMemoryDomain, Runtime as CudfRuntime, StreamReservationLease, io::parquet::ParquetFooterCache,
+};
 use query_planning::{
     chunk::SourceChunkPlanningOptions,
     correlation::{QueryId, TraceId},
@@ -26,8 +28,8 @@ use super::super::{
 };
 use super::{
     super::{
-        CacheFillByteBudget, GpuExecutionPool, LakehouseCacheFillConfig, MemoryGrant, ServiceStreamPool,
-        SourceSchedulerPolicy, StreamLease,
+        AttemptBatchStore, CacheFillByteBudget, GpuExecutionPool, LakehouseCacheFillConfig, MemoryGrant,
+        ServiceStreamPool, SourceSchedulerPolicy, StreamLease,
         attempt_domain::{AttemptAllocationDomain, AttemptStreamProviderRoute},
         cache::local_parquet::GpuLocalParquetSourceCache,
         cache_fill::CacheFillConcurrencyGate,
@@ -72,6 +74,10 @@ pub(in crate::runtime) struct DeviceRuntime {
     pub(in crate::runtime) source_chunk_planning_options: SourceChunkPlanningOptions,
     pub(in crate::runtime) statistical_aggregate_execution_mode: StatisticalAggregateExecutionMode,
     pub(in crate::runtime) planning_policy: PlanningPolicy,
+    /// Pinned host pool that the device's attempts move waiting batches into.
+    pub(in crate::runtime) host_spill_pool: PinnedSlabPool,
+    /// Bytes of `host_spill_pool` one attempt's batches may occupy.
+    pub(in crate::runtime) host_spill_attempt_bytes: u64,
 }
 
 /// Query scope representing either a standalone query or an admitted attempt
@@ -92,6 +98,9 @@ pub(super) enum QueryScope {
 /// A query that no service admitted, with its own immutable allocator domain.
 #[derive(Debug)]
 pub(super) struct StandaloneQuery {
+    /// Batches waiting between steps of the query. Declared first so its frames release into the
+    /// allocation domain before the domain drops.
+    pub(super) batches: AttemptBatchStore,
     pub(super) allocation_domain: QueryMemoryDomain,
     /// Member ids are unique within a domain. A standalone query mints them
     /// here because no admission envelope does it for it.
@@ -177,6 +186,10 @@ pub(in crate::runtime) struct AdmittedAttempt {
     /// Parquet footers the attempt's source reads share; a retry attempt
     /// starts empty.
     pub(in crate::runtime) parquet_footers: ParquetFooterCache,
+    /// Batches waiting between steps of any fragment of the attempt; a retry
+    /// attempt starts empty. Declared before the allocation domain so its
+    /// frames release into the domain before the domain drops.
+    pub(in crate::runtime) batches: AttemptBatchStore,
     pub(in crate::runtime) allocation_domain: AttemptAllocationDomain,
     /// Declared after the allocation domain so the domain's native resources
     /// release before this grant clone returns capacity to the ledger.

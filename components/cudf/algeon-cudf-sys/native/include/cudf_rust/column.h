@@ -176,6 +176,100 @@ cudf_status_t cudf_column_copy_ex(cudf_column_handle src,
 cudf_status_t cudf_column_rebind_stream_ex(cudf_column_handle handle,
                                            cudf_exec_options_t const* options);
 
+/// One column of a host layout. A set of columns is laid out in depth-first
+/// pre-order: the `num_children` nodes after a parent describe its children,
+/// each followed by its own subtree, and the next root follows the last node
+/// of the previous root's subtree.
+///
+/// `data_bytes` and `null_mask_bytes` are the sizes of the column's own
+/// buffers, not sizes derived from `size`. A `null_mask_bytes` of 0 means the
+/// column has no null mask; otherwise it is a multiple of
+/// `sizeof(cudf::bitmask_type)`. The layout's host bytes hold, node by node in
+/// that order, the data buffer and then the null mask, packed without padding.
+typedef struct cudf_column_host_node_t {
+  size_t data_bytes;
+  size_t null_mask_bytes;
+  cudf_type_id_t type_id;
+  int32_t scale;
+  int32_t size;
+  int32_t null_count;
+  int32_t num_children;
+} cudf_column_host_node_t;
+
+/// Device addresses of the buffers of one host layout node. A null address
+/// goes with a size of 0.
+typedef struct cudf_column_device_buffers_t {
+  void const* data;
+  void const* null_mask;
+} cudf_column_device_buffers_t;
+
+/// One contiguous host range. A layout's host bytes are spread over a list of
+/// ranges, filled in list order.
+typedef struct cudf_host_span_t {
+  void* data;
+  size_t bytes;
+} cudf_host_span_t;
+
+/// Describe the owning columns `columns[0..num_columns)` as one host layout.
+///
+/// `*num_nodes` receives the node count of the layout. When `capacity` is
+/// smaller, nothing else is written and the call succeeds; call again with
+/// arrays of that many entries. Otherwise `nodes` and `buffers` receive one
+/// entry per node and `*total_bytes` the layout's host byte count, which
+/// equals the sum of `cudf_column_device_allocated_size` over the columns.
+///
+/// No device memory is allocated and no work is enqueued. The caller must
+/// hold the only reference to every column for the call: a native column is
+/// released and rebuilt in place so that each buffer's own size can be read.
+/// The buffers do not move, and `buffers` stays valid while the columns live.
+cudf_status_t cudf_columns_host_layout(cudf_column_handle const* columns,
+                                       int32_t num_columns,
+                                       cudf_column_host_node_t* nodes,
+                                       cudf_column_device_buffers_t* buffers,
+                                       size_t capacity,
+                                       size_t* num_nodes,
+                                       size_t* total_bytes);
+
+/// Enqueue the copies of the buffers `buffers[0..num_nodes)` of the layout
+/// `nodes` into the host ranges `segments[0..num_segments)` on
+/// `options->stream`.
+///
+/// The ranges must hold at least the layout's host byte count, and their
+/// memory should be pinned for the copies to run asynchronously. No device
+/// memory is allocated; `options->mr` is validated and not used. The call
+/// returns once the copies are enqueued: synchronize the stream before the
+/// host bytes are read or the columns are released. `*copies_submitted` is
+/// set to 1 once a copy may have been enqueued, also when the call fails; on a
+/// failure with 0, no copy was enqueued.
+cudf_status_t cudf_column_host_layout_copy_to_host_ex(cudf_column_host_node_t const* nodes,
+                                                      cudf_column_device_buffers_t const* buffers,
+                                                      size_t num_nodes,
+                                                      cudf_host_span_t const* segments,
+                                                      size_t num_segments,
+                                                      cudf_exec_options_t const* options,
+                                                      int32_t* copies_submitted);
+
+/// Allocate the `num_columns` columns of the layout `nodes[0..num_nodes)`
+/// through `options->mr` and enqueue the copies of their buffers from the host
+/// ranges `segments[0..num_segments)` on `options->stream`.
+///
+/// Every buffer is allocated before the first copy is enqueued, so an
+/// allocation failure leaves no copy behind. On success `out[0..num_columns)`
+/// receives owning columns that record the options' execution provenance, and
+/// the caller must synchronize the stream before the host ranges are reused.
+/// `*copies_submitted` is set to 1 once a copy may have been enqueued. On a
+/// failure with 1, the allocated columns are leaked, because the pending
+/// copies may still write them, and no column is returned. A malformed layout
+/// fails with `CUDF_ERROR_INVALID_ARGUMENT`.
+cudf_status_t cudf_columns_from_host_layout_ex(cudf_column_host_node_t const* nodes,
+                                               size_t num_nodes,
+                                               cudf_host_span_t const* segments,
+                                               size_t num_segments,
+                                               cudf_exec_options_t const* options,
+                                               cudf_column_handle* out,
+                                               int32_t num_columns,
+                                               int32_t* copies_submitted);
+
 /// Deep-copy a column from a column_view with explicit execution options.
 ///
 /// Works for all types including strings and nested types. `options` must be

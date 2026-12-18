@@ -1,11 +1,12 @@
 use std::panic;
 
 use bench::report_workload::clickbench::{
-    ALGEON_CLICKBENCH_NATIVE_DEVICE_BUDGET_BYTES_ENV, ALGEON_CLICKBENCH_NATIVE_MAX_ROW_GROUPS_PER_CHUNK_ENV,
-    ALGEON_CLICKBENCH_NATIVE_MAX_SOURCE_CHUNK_BYTES_ENV, ALGEON_CLICKBENCH_NATIVE_PROFILE_ENV,
-    ALGEON_CLICKBENCH_NATIVE_SOURCE_CHUNK_PLANNING_MODE_ENV, CLICKBENCH_GPU_THROUGHPUT_DEVICE_BUDGET_BYTES,
-    CLICKBENCH_GPU_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK, CLICKBENCH_GPU_THROUGHPUT_MAX_SOURCE_CHUNK_BYTES,
-    CLICKBENCH_NATIVE_PROFILE_CUSTOM, CLICKBENCH_NATIVE_PROFILE_GPU_THROUGHPUT, ClickbenchNativeProfileSettings,
+    ALGEON_CLICKBENCH_NATIVE_DEVICE_BUDGET_BYTES_ENV, ALGEON_CLICKBENCH_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV,
+    ALGEON_CLICKBENCH_NATIVE_MAX_ROW_GROUPS_PER_CHUNK_ENV, ALGEON_CLICKBENCH_NATIVE_MAX_SOURCE_CHUNK_BYTES_ENV,
+    ALGEON_CLICKBENCH_NATIVE_PROFILE_ENV, ALGEON_CLICKBENCH_NATIVE_SOURCE_CHUNK_PLANNING_MODE_ENV,
+    CLICKBENCH_GPU_THROUGHPUT_DEVICE_BUDGET_BYTES, CLICKBENCH_GPU_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK,
+    CLICKBENCH_GPU_THROUGHPUT_MAX_SOURCE_CHUNK_BYTES, CLICKBENCH_NATIVE_PROFILE_CUSTOM,
+    CLICKBENCH_NATIVE_PROFILE_GPU_THROUGHPUT, ClickbenchNativeProfileSettings,
     clickbench_native_optimizer_config_with_profile_settings, clickbench_native_profile_settings_with_env,
 };
 use query_planning::execution_contracts::SourceChunkPlanningMode;
@@ -33,6 +34,21 @@ fn clickbench_native_profile_numeric_overrides_become_custom() {
     assert_eq!(profile.max_source_chunk_bytes, 268435456);
     assert_eq!(profile.max_row_groups_per_chunk, 8);
     assert_eq!(profile.source_chunk_planning_mode, SourceChunkPlanningMode::Conservative);
+}
+
+#[test]
+fn clickbench_native_profile_host_spill_limit_override_becomes_custom() {
+    assert_eq!(clickbench_native_profile_settings_from([]).host_spill_limit_bytes, 0);
+
+    let profile = clickbench_native_profile_settings_from([
+        (ALGEON_CLICKBENCH_NATIVE_PROFILE_ENV, "clickbench_gpu_throughput"),
+        (ALGEON_CLICKBENCH_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV, "8388608"),
+    ]);
+
+    assert_eq!(profile.profile_name, CLICKBENCH_NATIVE_PROFILE_CUSTOM);
+    assert_eq!(profile.profile_source, "custom_overrides");
+    assert_eq!(profile.host_spill_limit_bytes, 8_388_608);
+    assert_eq!(profile.device_budget_bytes, CLICKBENCH_GPU_THROUGHPUT_DEVICE_BUDGET_BYTES);
 }
 
 #[test]

@@ -28,6 +28,7 @@ use crate::runtime::{
     context::{DeviceRuntime, QueryServiceEpoch},
     gpu::{
         DeviceOwnerToken,
+        profile::host_spill_pool,
         registry::{
             DeviceRegistry, DeviceRegistryCapacityPolicy, DeviceRegistryConfig, DeviceRegistryInstallProfile,
             DeviceRegistryMemoryPartition, ResolvedDeviceInstallPlans,
@@ -180,6 +181,15 @@ impl QueryService {
             .iter()
             .map(|(&device_ordinal, gpu_execution_pool)| {
                 let device = devices.context_by_ordinal(device_ordinal)?;
+                let profile = devices.resource_profile(device_ordinal).ok_or_else(|| {
+                    QueryError::new(
+                        QueryErrorCode::Internal,
+                        "query_engine.query_service.build",
+                        "installed device has no frozen resource profile",
+                    )
+                    .with_fact("device_ordinal", device_ordinal)
+                    .with_fact("reason", "resource_profile_missing")
+                })?;
                 let device_runtime = DeviceRuntime {
                     gpu_execution_pool: gpu_execution_pool.clone(),
                     service_stream_pool: device.stream_pool().clone(),
@@ -196,6 +206,8 @@ impl QueryService {
                     source_chunk_planning_options: config.source_chunk_planning_options,
                     statistical_aggregate_execution_mode: config.statistical_aggregate_execution_mode,
                     planning_policy: config.planning_policy,
+                    host_spill_pool: host_spill_pool(profile.host_spill_limit_bytes)?,
+                    host_spill_attempt_bytes: profile.host_spill_attempt_limit_bytes(),
                 };
                 Ok((device_ordinal, Arc::new(device_runtime)))
             })
@@ -258,6 +270,7 @@ fn device_registry_config(config: &ValidatedGpuBackendConfig) -> DeviceRegistryC
                 capacity_policy,
                 backend_reserve_bytes: profile.backend_reserve_bytes(),
                 cache_cap_bytes: profile.cache_cap_bytes(),
+                host_spill_limit_bytes: profile.host_spill_limit_bytes(),
                 default_query_limit_bytes: profile.default_query_limit_bytes(),
                 source_work_per_attempt: profile.source_work_per_attempt(),
                 // Logical worker job-slot capacity follows the frozen
@@ -332,6 +345,7 @@ mod construction_tests {
             capacity_policy: DeviceRegistryCapacityPolicy::Explicit { limit_bytes },
             backend_reserve_bytes: 0,
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
             default_query_limit_bytes,
             source_work_per_attempt: 1,
             worker_job_capacity: 2,

@@ -76,7 +76,9 @@ fn queue(chunks: &[SourceChunk], lanes: usize, budget_mib: u64) -> SourceQueue {
 
 /// The batches of hash-partitioned rows the queue hands out while nothing is stored.
 fn partitioned_batches(queue: &mut SourceQueue) -> Vec<SourceChunkBatch> {
-    std::iter::from_fn(|| queue.next_batch(0, InputTreatment::Partition)).collect()
+    std::iter::from_fn(|| queue.next_batch(StoredBytes::default(), InputTreatment::Partition))
+        .map(|(batch, _)| batch)
+        .collect()
 }
 
 fn chunk_counts(batches: &[SourceChunkBatch]) -> Vec<usize> {
@@ -105,7 +107,10 @@ fn batches_fill_a_lane_by_planned_bytes_and_keep_every_chunk_once() {
     );
 
     let mut reduced = queue(&chunks, 2, 1200);
-    assert_eq!(reduced.next_batch(0, InputTreatment::Reduce).expect("first batch").chunk_count(), 5);
+    assert_eq!(
+        reduced.next_batch(StoredBytes::default(), InputTreatment::Reduce).expect("first batch").0.chunk_count(),
+        5
+    );
 
     let mut singletons = queue(&chunks, 2, 1200);
     singletons.singleton_reason = Some("partition_columns");
@@ -123,7 +128,8 @@ fn the_widest_observed_rows_and_the_held_bytes_bound_a_batch() {
         queue.held_bytes_at_start = held_mib / 2 * MIB;
         queue.observe(&read_of(10, 10 * KIB, 10 * KIB));
         queue.observe(&read_of(1_000, 1_000, 1_000));
-        std::iter::from_fn(|| queue.next_batch(held_mib / 2 * MIB, treatment)).collect::<Vec<_>>()
+        let stored = StoredBytes { device: held_mib / 2 * MIB, ..StoredBytes::default() };
+        std::iter::from_fn(|| queue.next_batch(stored, treatment)).map(|(batch, _)| batch).collect::<Vec<_>>()
     };
 
     // Half of 768 MiB holds 128 Ki partitioned rows or 192 Ki reduced ones.
@@ -138,6 +144,47 @@ fn the_widest_observed_rows_and_the_held_bytes_bound_a_batch() {
     assert_eq!(large.iter().map(|batch| row_groups(batch).len()).collect::<Vec<_>>(), [5; 8]);
     let cut = batches(InputTreatment::Partition, 384, 200 * KIB, 5);
     assert_eq!(cut[..3].iter().map(|batch| row_groups(batch).len()).collect::<Vec<_>>(), [3, 2, 3]);
+}
+
+/// The batches over `chunks` under a 768 MiB grant that stores 512 MiB of states, `after_input_mib`
+/// of them read only after the input ended, with rows whose working set is 3 KiB each: the row
+/// groups of each batch, and the room it asks for in MiB.
+fn batches_beside_states(chunks: &[SourceChunk], after_input_mib: u64) -> Vec<(usize, u64, Spare)> {
+    const KIB: u64 = 1 << 10;
+    let mut queue = queue(chunks, 1, 768);
+    queue.observe(&read_of(10, 10 * KIB, 10 * KIB));
+    queue.observe(&read_of(1_000, 1_000, 1_000));
+    let stored = StoredBytes { device: 512 * MIB, after_input: after_input_mib * MIB, states: 512 * MIB };
+    std::iter::from_fn(|| queue.next_batch(stored, InputTreatment::Partition))
+        .map(|(batch, room)| (row_groups(&batch).len(), room.bytes / MIB, room.spare))
+        .collect()
+}
+
+/// States read only after the input ended count as free. With 512 MiB of a 768 MiB grant stored
+/// and all of it read after the input, a chunk of four row groups and 200 Ki rows is read whole,
+/// and before it the queue asks to move what its 600 MiB working set needs beyond the rest of the
+/// grant.
+#[test]
+fn states_read_after_the_input_count_as_free_and_move_before_a_batch() {
+    let chunks = [chunk(0, 4, MIB, Some(200 << 10))];
+    assert_eq!(batches_beside_states(&chunks, 512), [(4, 344, SPARE_RUNNING_FOLDS)]);
+}
+
+/// The states of partitions that fold again before the input ends stay: the 256 MiB they leave
+/// fit one row group of the chunk at a time, so the chunk is cut and nothing has to move.
+#[test]
+fn the_states_of_running_folds_stay_and_the_chunk_is_cut() {
+    let chunks = [chunk(0, 4, MIB, Some(200 << 10))];
+    assert_eq!(batches_beside_states(&chunks, 0), [(1, 0, SPARE_RUNNING_FOLDS); 4]);
+}
+
+/// A single row group of 100 Ki rows needs 300 MiB, more than the 256 MiB beside the states of the
+/// running folds. Cutting cannot shrink it, so every state counts as free and the queue asks to
+/// move what the whole chunk needs.
+#[test]
+fn every_state_counts_as_free_when_one_row_group_does_not_fit() {
+    let chunks = [chunk(0, 1, MIB, Some(100 << 10)), chunk(1, 1, MIB, Some(100 << 10))];
+    assert_eq!(batches_beside_states(&chunks, 0), [(1, 44, SPARE_INPUT); 2]);
 }
 
 #[test]

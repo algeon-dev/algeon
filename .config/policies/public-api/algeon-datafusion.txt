@@ -1260,6 +1260,12 @@ pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::gpu_resi
 pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::graph_runtime_rows: alloc::vec::Vec<algeon_datafusion::native_report::NativeGraphRuntimeMetricRow>
 pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::hash_join_build_count: usize
 pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::hash_join_hash_table_bytes: usize
+pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::host_pin_time_ns: usize
+pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::host_restore_time_ns: usize
+pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::host_restored_bytes: usize
+pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::host_spill_time_ns: usize
+pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::host_spilled_batches: usize
+pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::host_spilled_bytes: usize
 pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::host_to_device_uploaded_bytes: usize
 pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::host_to_device_uploaded_rows: usize
 pub algeon_datafusion::native_report::NativeDataFusionExecutionMetrics::host_to_device_uploads: usize

@@ -209,6 +209,15 @@ static_assert(offsetof(cudf_column_type_node_t, scale) == sizeof(cudf_type_id_t)
 static_assert(offsetof(cudf_column_type_node_t, num_children) == offsetof(cudf_column_type_node_t, scale) + sizeof(int32_t), "cudf_column_type_node_t::num_children must follow scale");
 static_assert(sizeof(cudf_column_type_node_t) == 3 * sizeof(int32_t), "cudf_column_type_node_t must be three 32-bit fields");
 
+static_assert(std::is_standard_layout_v<cudf_column_host_node_t>, "cudf_column_host_node_t must be standard layout");
+static_assert(offsetof(cudf_column_host_node_t, data_bytes) == 0, "cudf_column_host_node_t::data_bytes must be the first field");
+static_assert(offsetof(cudf_column_host_node_t, null_mask_bytes) == sizeof(size_t), "cudf_column_host_node_t::null_mask_bytes must follow data_bytes");
+static_assert(offsetof(cudf_column_host_node_t, type_id) == 2 * sizeof(size_t), "cudf_column_host_node_t::type_id must follow the byte counts");
+static_assert(offsetof(cudf_column_host_node_t, num_children) == 2 * sizeof(size_t) + 4 * sizeof(int32_t), "cudf_column_host_node_t::num_children must be the last 32-bit field");
+static_assert(sizeof(cudf_column_host_node_t) == 2 * sizeof(size_t) + 6 * sizeof(int32_t), "cudf_column_host_node_t must be two byte counts and five 32-bit fields with tail padding");
+static_assert(std::is_standard_layout_v<cudf_column_device_buffers_t> && sizeof(cudf_column_device_buffers_t) == 2 * sizeof(void*), "cudf_column_device_buffers_t must be two addresses");
+static_assert(std::is_standard_layout_v<cudf_host_span_t> && offsetof(cudf_host_span_t, bytes) == sizeof(void*) && sizeof(cudf_host_span_t) == sizeof(void*) + sizeof(size_t), "cudf_host_span_t must be an address and a byte count");
+
 static_assert(std::is_standard_layout_v<cudf_row_predicate_node_t>, "cudf_row_predicate_node_t must be standard layout");
 static_assert(offsetof(cudf_row_predicate_node_t, kind) == 0, "cudf_row_predicate_node_t::kind must be the first field");
 static_assert(sizeof(static_cast<cudf_row_predicate_node_t*>(nullptr)->lhs_index) == sizeof(int32_t), "cudf_row_predicate_node_t::lhs_index must be 32-bit");

@@ -246,6 +246,20 @@ impl GpuDataFrame {
         &self.frame
     }
 
+    /// Whether the frame stands for its buffers alone: it holds every column by itself and carries
+    /// no resident owner, retained source owner, source-cache pin, graph residency or producer
+    /// scope. Only such a frame may move to host memory, because the move drops each column's
+    /// retained owner and a restored frame is a new frame.
+    pub(crate) fn is_host_movable(&self) -> bool {
+        self.resident_owner.is_none()
+            && self.retained_source_owners.is_empty()
+            && self.retained_normalization_source.is_none()
+            && self.source_cache_pin.is_none()
+            && self.graph_residency.is_none()
+            && self.producer_execution_scope.is_none()
+            && self.frame.owns_columns_exclusively()
+    }
+
     /// Consume the wrapper and return the underlying cuDF frame.
     pub fn into_frame(self) -> DataFrame {
         let (frame, _) = self.into_frame_and_resident_owner();

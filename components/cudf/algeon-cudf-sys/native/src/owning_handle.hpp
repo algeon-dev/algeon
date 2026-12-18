@@ -58,6 +58,16 @@ struct cudf_column_handle_state {
   /// them, and the provenance keeps that resource's lifetime.
   virtual void rebind_stream(cuda::stream_ref stream, std::shared_ptr<void> stream_lifetime) noexcept = 0;
 
+  /// Writes the host layout of this column, children included, in pre-order
+  /// to `nodes` and `buffers`, which hold `host_layout_node_count()` entries,
+  /// and returns the number written. The caller holds the only reference to
+  /// the handle: a native column is released and rebuilt in place to read
+  /// each buffer's own size, and its buffers do not move.
+  virtual std::size_t describe_host_layout(cudf_column_host_node_t* nodes,
+                                           cudf_column_device_buffers_t* buffers) noexcept = 0;
+
+  [[nodiscard]] std::size_t host_layout_node_count() const;
+
   virtual std::unique_ptr<cudf::column> release_native_column();
 };
 

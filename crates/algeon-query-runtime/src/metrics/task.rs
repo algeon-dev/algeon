@@ -265,6 +265,25 @@ impl QueryMetrics {
         self.retry_resource_exhausted_count = self.retry_resource_exhausted_count.saturating_add(1);
     }
 
+    /// Records one batch moved from device memory to pinned host memory.
+    ///
+    /// `copy_time` runs from the first copy until the device buffers can be
+    /// released. `pin_time` is the time spent pinning new host memory for the
+    /// batch and is not part of `copy_time`.
+    pub fn record_host_spill(&mut self, bytes: u64, copy_time: Duration, pin_time: Duration) {
+        self.host_spilled_batches = self.host_spilled_batches.saturating_add(1);
+        self.host_spilled_bytes = self.host_spilled_bytes.saturating_add(bytes);
+        self.host_spill_time = self.host_spill_time.saturating_add(copy_time);
+        self.host_pin_time = self.host_pin_time.saturating_add(pin_time);
+    }
+
+    /// Records one batch copied from pinned host memory back to device memory
+    /// in `elapsed`.
+    pub fn record_host_restore(&mut self, bytes: u64, elapsed: Duration) {
+        self.host_restored_bytes = self.host_restored_bytes.saturating_add(bytes);
+        self.host_restore_time = self.host_restore_time.saturating_add(elapsed);
+    }
+
     /// Records one failed unit of work that a bounded retry boundary replaced
     /// with smaller units.
     pub fn record_unit_shrink(&mut self) {

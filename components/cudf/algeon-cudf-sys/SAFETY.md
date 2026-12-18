@@ -38,6 +38,19 @@ It enqueues no ordering. Before the call, order the work already submitted on
 the column's previous stream ahead of the new stream, and make sure no other
 holder reads the handle during the call.
 
+`cudf_columns_host_layout` reads each buffer's own size by releasing and
+rebuilding a native column in place; the buffers do not move. Hold the only
+reference to every column for the call. The device addresses it returns stay
+valid while the columns live. `cudf_column_host_layout_copy_to_host_ex` and
+`cudf_columns_from_host_layout_ex` enqueue copies between those buffers and
+caller host ranges. Keep the host ranges, the source columns and the returned
+columns alive, and the host ranges unwritten by anyone else, until the stream
+is synchronized. When either call fails with `*copies_submitted` set to 1,
+copies may still be pending: synchronize the stream before releasing anything,
+or leak the host ranges and the columns when that synchronization fails.
+`cudf_columns_from_host_layout_ex` leaks the columns it allocated in that case
+itself.
+
 ## Execution and memory provenance
 
 Execution-sensitive production `_ex` calls require an explicit device, stream,

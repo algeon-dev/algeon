@@ -10,6 +10,7 @@ use query_planning::plan::{
 use query_planning::{
     admission::{bounded_join_modeled_facts, bounded_join_unsupported_shape_facts},
     error::QueryErrorCode,
+    optimizer::DynamicFilterRouteDiscoveryOptions,
     pipeline::SortStrategy,
     plan::{
         EdgeDedupStrategy, EdgeNormalizeSpec, EdgeWeightCombiner, GraphConstructionOptions, GraphEdgeColumnBindings,
@@ -447,7 +448,12 @@ fn execute_query_plan_applies_limit_offset_once_through_fused_topk() {
     assert_eq!(int32_values(&batch, 1), vec![Some(200)]);
 }
 
-fn compiled_gpu_executor_streams_grouped_aggregate_join_build_input_source() {
+/// Runs the grouped aggregate that feeds a join build input, and returns the output, the metrics
+/// and how often a stored batch was read.
+fn run_grouped_aggregate_join_build_input(
+    route_discovery: DynamicFilterRouteDiscoveryOptions,
+    policy: PlanningPolicy,
+) -> (RecordBatch, QueryMetrics, u64) {
     let runtime = suite_backend::Runtime::new().expect("compiled GPU execution test requires a CUDA runtime");
     let dir = unique_temp_dir("query-engine-compiled-aggregate-join-input-stream");
     let left_path = dir.join("left.parquet");
@@ -456,6 +462,7 @@ fn compiled_gpu_executor_streams_grouped_aggregate_join_build_input_source() {
 
     let optimizer_options = NativeOptimizerOptions {
         join_build_side_selection: JoinBuildSideSelectionOptions::disabled(),
+        dynamic_filter_route_discovery: route_discovery,
         ..NativeOptimizerOptions::default()
     };
     let plan = optimize_query_plan(
@@ -480,23 +487,26 @@ fn compiled_gpu_executor_streams_grouped_aggregate_join_build_input_source() {
     let gpu_inputs = GpuResidentInputMap::new();
 
     let (state, batch) = {
-        let mut executor = CompiledGpuTaskExecutor::new(
-            &metrics_context,
-            &plan,
-            PlanningPolicy::default(),
-            &pipeline,
-            &gpu_inputs,
-            &metrics_recorder,
-        )
-        .unwrap();
+        let mut executor =
+            CompiledGpuTaskExecutor::new(&metrics_context, &plan, policy, &pipeline, &gpu_inputs, &metrics_recorder)
+                .unwrap();
         let state = scheduler.run(&mut executor).expect("compiled aggregate join input should execute");
         let output = executor.take_host_output().expect("compiled host sink should materialize");
         (state, output)
     };
-    let metrics = metrics_recorder.snapshot();
-
     assert_eq!(state.live_resource_count(), 0);
     assert_eq!(int32_int64_pairs_sorted(&batch, 0, 1), vec![(Some(1), Some(15)), (Some(2), Some(20))]);
+    let batches = metrics_context.attempt_batches().usage();
+    assert_eq!((batches.batches, batches.stored_bytes), (0, 0));
+    (batch, metrics_recorder.snapshot(), batches.pins)
+}
+
+fn compiled_gpu_executor_streams_grouped_aggregate_join_build_input_source() {
+    let (_, metrics, pins) = run_grouped_aggregate_join_build_input(
+        DynamicFilterRouteDiscoveryOptions::default(),
+        PlanningPolicy::default(),
+    );
+
     assert_eq!(
         (metrics.partial_aggregate_count, metrics.partial_aggregate_input_rows),
         (1, 4),
@@ -528,6 +538,39 @@ fn compiled_gpu_executor_streams_grouped_aggregate_join_build_input_source() {
         (Some(3), Some(1), Some(3)),
         "the payload must cover every group key and carry real key values, not unfinalized merge state"
     );
+
+    // Without a route, or past the runtime row limit, each stored batch is read once: the one
+    // partial state by its merge and each merged state by its finalization. A route reads every
+    // merged state once more.
+    let merged_states = metrics
+        .aggregate_strategy_decisions
+        .iter()
+        .find_map(|decision| decision.facts.get("partitioned_merge_non_empty_partition_count"))
+        .expect("merge facts")
+        .parse::<u64>()
+        .expect("partition count");
+    let (_, unrouted, unrouted_pins) = run_grouped_aggregate_join_build_input(
+        DynamicFilterRouteDiscoveryOptions::disabled(),
+        PlanningPolicy::default(),
+    );
+    assert_eq!(unrouted.partial_aggregate_count, 1);
+    assert_eq!(unrouted_pins, 1 + merged_states, "an aggregate without a route reads no state early");
+    let over_limit = PlanningPolicy {
+        dynamic_filter: PlanningPolicy::default().dynamic_filter.with_max_build_rows(0),
+        ..PlanningPolicy::default()
+    };
+    let (_, limited, limited_pins) =
+        run_grouped_aggregate_join_build_input(DynamicFilterRouteDiscoveryOptions::default(), over_limit);
+    assert!(
+        limited
+            .dynamic_filter_runtime_rows
+            .iter()
+            .any(|row| row.skipped_reason.as_deref() == Some("producer_key_row_count_exceeds_runtime_limit")),
+        "{:?}",
+        limited.dynamic_filter_runtime_rows
+    );
+    assert_eq!(limited_pins, unrouted_pins, "the row limit is checked before the states are read");
+    assert_eq!(pins, unrouted_pins + merged_states);
 }
 
 fn compiled_gpu_executor_streams_shared_source_for_join_build_and_grouped_aggregate() {

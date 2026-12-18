@@ -129,7 +129,7 @@ fn values_record_their_source_and_errors_name_the_toml_path_and_the_variable() {
 #[test]
 fn effective_toml_prints_every_value_with_its_source() {
     let (_dir, mut env) = env_with_server_toml(
-        "[native]\nmax_retry_attempts = 5\n\n[[admission.device_profiles]]\ndevice_ordinal = 0\nmax_active_attempts = 3\n",
+        "[native]\nmax_retry_attempts = 5\n\n[[admission.device_profiles]]\ndevice_ordinal = 0\nmax_active_attempts = 3\nhost_spill_limit_bytes = 4194304\n",
     );
     env.insert("ALGEON_SERVER_NATIVE_EXECUTION_MODE", "native_preferred".to_string());
     let rendered = LoadedServerConfig::from_vars(env).unwrap().effective_toml();
@@ -141,6 +141,7 @@ fn effective_toml_prints_every_value_with_its_source() {
         "# max_source_chunk_bytes is unset  # source: default",
         "[[admission.device_profiles]]",
         "max_active_attempts = 3  # source: file",
+        "host_spill_limit_bytes = 4194304  # source: file",
     ] {
         assert!(rendered.contains(line), "missing `{line}` in\n{rendered}");
     }

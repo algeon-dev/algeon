@@ -304,6 +304,7 @@ pub struct GpuBackendDeviceProfile {
     memory_limit: GpuDeviceMemoryLimit,
     backend_reserve_bytes: u64,
     cache_cap_bytes: u64,
+    host_spill_limit_bytes: u64,
     default_query_limit_bytes: Option<u64>,
     source_work_per_attempt: usize,
     max_active_attempts: usize,
@@ -331,6 +332,7 @@ impl GpuBackendDeviceProfile {
             memory_limit: GpuDeviceMemoryLimit::default(),
             backend_reserve_bytes: 0,
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
             default_query_limit_bytes: Self::DEFAULT_QUERY_LIMIT_BYTES,
             source_work_per_attempt: Self::DEFAULT_SOURCE_WORK_PER_ATTEMPT,
             max_active_attempts: Self::DEFAULT_MAX_ACTIVE_ATTEMPTS,
@@ -372,6 +374,22 @@ impl GpuBackendDeviceProfile {
     /// Returns the accounted resident-cache ceiling in bytes. The default is zero.
     pub fn cache_cap_bytes(&self) -> u64 {
         self.cache_cap_bytes
+    }
+
+    /// Sets the pinned host memory, in bytes, that waiting batches of this
+    /// device's attempts may occupy. Each admitted attempt receives
+    /// `floor(host_spill_limit_bytes / max_active_attempts)` for its lifetime.
+    /// The limit takes no part in admission or device capacity. Validation
+    /// rejects a nonzero limit that gives an attempt less than 1 MiB.
+    pub fn with_host_spill_limit_bytes(mut self, host_spill_limit_bytes: u64) -> Self {
+        self.host_spill_limit_bytes = host_spill_limit_bytes;
+        self
+    }
+
+    /// Returns the pinned host spill limit in bytes. The default, zero, keeps
+    /// every batch in device memory.
+    pub fn host_spill_limit_bytes(&self) -> u64 {
+        self.host_spill_limit_bytes
     }
 
     /// Sets the immutable default memory limit for each query on this device.
@@ -575,6 +593,11 @@ impl GpuBackendDeviceConfig {
         self.profile.cache_cap_bytes
     }
 
+    /// Returns the pinned host spill limit in bytes. The default is zero.
+    pub fn host_spill_limit_bytes(&self) -> u64 {
+        self.profile.host_spill_limit_bytes
+    }
+
     /// Returns the explicit default query grant in bytes. `None` requests
     /// `floor((managed_capacity_bytes - cache_cap_bytes) / max_active_attempts)`
     /// after device capacity resolution.
@@ -748,6 +771,11 @@ fn validate_device_config(
                 .with_fact("reason", "zero"));
         }
     }
+    DeviceResourceProfile::validate_host_spill_limit_bytes(
+        device.profile.device_ordinal,
+        device.profile.host_spill_limit_bytes,
+        device.profile.max_active_attempts,
+    )?;
     if device.profile.default_query_limit_bytes == Some(0) {
         return Err(invalid_device_config(
             device.profile.device_ordinal,
@@ -2235,6 +2263,31 @@ mod tests {
 
         assert_eq!(error.fact_value("field"), Some("default_query_limit_bytes"));
         assert_eq!(error.fact_value("reason"), Some("zero"));
+    }
+
+    #[test]
+    fn pure_config_rejects_a_host_spill_share_below_one_slab_before_construction() {
+        let profile = |host_spill_limit_bytes| {
+            GpuBackendDeviceProfile::new(0)
+                .with_derived_installation_bounds(2)
+                .with_host_spill_limit_bytes(host_spill_limit_bytes)
+        };
+        let validate = |host_spill_limit_bytes| {
+            backend_config(vec![GpuBackendDeviceConfig::new(
+                profile(host_spill_limit_bytes),
+                GpuMemoryOwnership::WholeDeviceExclusive,
+            )])
+            .validate()
+        };
+
+        let error = validate(2 * 1024 * 1024 - 1).unwrap_err();
+
+        assert_eq!(error.code(), QueryErrorCode::InvalidConfiguration);
+        assert_eq!(error.fact_value("field"), Some("host_spill_limit_bytes"));
+        assert_eq!(error.fact_value("min_host_spill_limit_bytes"), Some("2097152"));
+        let accepted = validate(2 * 1024 * 1024).expect("one slab per attempt is accepted");
+        assert_eq!(accepted.devices().next().map(GpuBackendDeviceConfig::host_spill_limit_bytes), Some(2_097_152));
+        validate(0).expect("zero disables the HOST tier");
     }
 
     #[test]

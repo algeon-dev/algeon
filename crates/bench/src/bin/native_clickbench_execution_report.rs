@@ -41,10 +41,11 @@ async fn clickbench_report() -> WorkloadResult<ClickbenchExecutionReport> {
     let relational_execution = RelationalExecutionSelection::native();
     let (native_profile, device_memory_limit) = clickbench_native_profile_settings_and_device_memory_limit_from_env();
     eprintln!(
-        "[native_clickbench_execution_report] stage=run_config relational_execution={} native_profile={} device_budget_bytes={} max_source_chunk_bytes={} max_row_groups_per_chunk={} source_chunk_planning_mode={}",
+        "[native_clickbench_execution_report] stage=run_config relational_execution={} native_profile={} device_budget_bytes={} host_spill_limit_bytes={} max_source_chunk_bytes={} max_row_groups_per_chunk={} source_chunk_planning_mode={}",
         relational_execution.as_str(),
         native_profile.profile_name,
         native_profile.device_budget_bytes,
+        native_profile.host_spill_limit_bytes,
         native_profile.max_source_chunk_bytes,
         native_profile.max_row_groups_per_chunk,
         native_profile.source_chunk_planning_mode.as_str(),
@@ -92,6 +93,7 @@ async fn clickbench_report() -> WorkloadResult<ClickbenchExecutionReport> {
         clickbench_report_session_config(),
         optimizer_config,
         device_memory_limit,
+        native_profile.host_spill_limit_bytes,
         query_ids.as_deref(),
         progress,
     )

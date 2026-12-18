@@ -38,7 +38,10 @@ mod supervised_worker;
 mod tests;
 
 #[doc(hidden)]
-pub use attempt_batches::{AttemptBatchStore, AttemptBatchUsage, HoldCharge, HoldShare, StoredBatch};
+pub use attempt_batches::{
+    AttemptBatchStore, AttemptBatchUsage, BatchPin, Eviction, HoldCharge, HoldShare, NextUse, PinEpoch, Spare,
+    StoredBatch,
+};
 #[doc(hidden)]
 pub use attempt_domain::AttemptStreamProviderRoute;
 #[cfg(feature = "qualification")]
@@ -66,7 +69,7 @@ pub use cache::{
 pub(crate) use cache_fill::CacheFillByteBudget;
 pub use cache_fill::{CacheFillBytePermit, LakehouseCacheFillConfig};
 #[doc(hidden)]
-pub use context::AttemptJob;
+pub use context::{AttemptJob, AttemptJobsEnded};
 pub use context::{ExecutionCancellation, ExecutionContext};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]

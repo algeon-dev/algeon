@@ -415,6 +415,7 @@ pub(super) fn test_ledger_with_explicit_profile(
         worker_job_capacity: slots,
         device_capabilities,
         cache_cap_bytes: 0,
+        host_spill_limit_bytes: 0,
     })
     .expect("test ledger profile must resolve");
     DeviceLedger::new(profile)

@@ -70,6 +70,7 @@ const SAFE_LAYER_NON_EXECUTION_FFI_ALLOWLIST: &[(&str, &str)] = &[
     ("cudf_column_backing_allocation_pointers", "metadata-only backing allocation identity accessor"),
     ("cudf_column_destroy", "provenance-bound lifecycle"),
     ("cudf_column_device_allocated_size", "metadata-only allocation accounting"),
+    ("cudf_columns_host_layout", "metadata-only buffer layout of exclusively held columns"),
     ("cudf_column_view", "descriptor-only borrowed view construction"),
     ("cudf_column_view_child", "descriptor-only borrowed child view construction"),
     ("cudf_column_view_data_ptr", "raw-pointer-only accessor"),

@@ -25,6 +25,9 @@ pub struct FailureContext {
     /// High-water mark of a completed resident-graph cache scope, present only
     /// after that scope finished its fence and health proof. Not a wire fact.
     pub graph_cache_scope_peak_bytes: Option<u64>,
+    /// Size of the allocation request that failed, when the allocator reported it. Not a wire
+    /// fact; the native boundary reports the same size under `requested_allocation_bytes`.
+    pub failed_allocation_bytes: Option<u64>,
     /// An owner-reported cleanup wait reached its deadline.
     pub cleanup_deadline_elapsed: bool,
 }

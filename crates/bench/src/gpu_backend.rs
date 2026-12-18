@@ -19,6 +19,7 @@ pub(crate) const DEFAULT_NATIVE_DEVICE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) fn build_installed_gpu_backend(
     native_optimizer_config: AlgeonNativeOptimizerConfig,
     device_memory_limit: GpuDeviceMemoryLimit,
+    host_spill_limit_bytes: u64,
     source_work_per_attempt: usize,
     max_active_attempts: usize,
     execution_mode: AlgeonGpuExecutionMode,
@@ -27,6 +28,7 @@ pub(crate) fn build_installed_gpu_backend(
     let device_profile = AlgeonGpuDeviceProfile::new(0)
         .with_memory_limit(device_memory_limit)
         .with_cache_cap_bytes(0)
+        .with_host_spill_limit_bytes(host_spill_limit_bytes)
         .with_source_work_per_attempt(source_work_per_attempt)
         .with_derived_installation_bounds(max_active_attempts);
     let device_config = AlgeonGpuDeviceConfig::new(device_profile, GpuMemoryOwnership::WholeDeviceExclusive);
@@ -42,12 +44,20 @@ pub(crate) fn build_installed_gpu_backend(
 pub(crate) fn build_report_gpu_backend(
     optimizer_config: AlgeonNativeOptimizerConfig,
     device_memory_limit: GpuDeviceMemoryLimit,
+    host_spill_limit_bytes: u64,
 ) -> WorkloadResult<AlgeonGpuBackend> {
     let source_work_per_attempt =
         optimizer_config.native_execution_config().source_scheduler_policy().max_source_reads_in_flight();
     let execution_mode = optimizer_config.execution_mode();
-    build_installed_gpu_backend(optimizer_config, device_memory_limit, source_work_per_attempt, 1, execution_mode)
-        .map_err(|error| DataFusionError::External(Box::new(error)).into())
+    build_installed_gpu_backend(
+        optimizer_config,
+        device_memory_limit,
+        host_spill_limit_bytes,
+        source_work_per_attempt,
+        1,
+        execution_mode,
+    )
+    .map_err(|error| DataFusionError::External(Box::new(error)).into())
 }
 
 pub(crate) fn close_report_gpu_backend(backend: AlgeonGpuBackend) -> WorkloadResult<()> {
@@ -83,7 +93,7 @@ mod tests {
             let config =
                 AlgeonNativeOptimizerConfig::default().with_execution_mode(AlgeonGpuExecutionMode::NativeRequired);
             let backend =
-                build_report_gpu_backend(config, GpuDeviceMemoryLimit::Explicit { limit_bytes: 512 * 1024 * 1024 })
+                build_report_gpu_backend(config, GpuDeviceMemoryLimit::Explicit { limit_bytes: 512 * 1024 * 1024 }, 0)
                     .unwrap();
             let result = {
                 let state = backend.install_on(SessionStateBuilder::new_with_default_features()).unwrap().build();

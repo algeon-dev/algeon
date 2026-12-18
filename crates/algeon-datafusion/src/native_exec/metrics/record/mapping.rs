@@ -190,6 +190,9 @@ impl_query_count_recording! {
     read_columns => read_columns,
     retry_count => retry_count,
     retry_resource_exhausted_count => retry_resource_exhausted_count,
+    host_spilled_batches => host_spilled_batches,
+    host_spilled_bytes => host_spilled_bytes,
+    host_restored_bytes => host_restored_bytes,
     dynamic_filter_produced_count => dynamic_filter_produced_count,
     dynamic_filter_skipped_count => dynamic_filter_skipped_count,
     dynamic_filter_applied_count => dynamic_filter_applied_count,
@@ -241,6 +244,9 @@ impl_query_timer_recording! {
     final_merge_time => final_merge_time,
     final_sort_time => final_sort_time,
     materialization_time => materialization_time,
+    host_spill_time => host_spill_time,
+    host_restore_time => host_restore_time,
+    host_pin_time => host_pin_time,
 }
 
 impl_query_rows_recording! {

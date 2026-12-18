@@ -3,8 +3,15 @@
 //! These functions run on an execution lane or on the coordinator and touch no accumulation
 //! state. A piece either turns into partial states at once, cut by the state keys, or is cut by
 //! the group keys so that its rows join the rows other pieces hold for the same partition.
+//!
+//! The work is a sequence of steps ([`run_step`]): the concatenation of an input partition's
+//! slices, each hash partition and each of its copies, and each partial aggregate. A step keeps
+//! its input until its output exists, so a step the query cap rejects can run again, and the
+//! input drops before the next step allocates.
 
 use std::time::Instant;
+
+use query_runtime::runtime::StoredBatch;
 
 use super::{AggregateTarget, InputTreatment, PartitionCounts, SourceFacts, key_sample::sample_shows_reduction};
 use crate::exec::{
@@ -19,7 +26,7 @@ use crate::exec::{
         cudf_query_error, execution_budget_token_for_boundary, observe_device_memory_bytes,
     },
     operators::{PartialAggregateInputEvidence, execute_partial_aggregate_with_budget},
-    retry::RetryLimits,
+    retry::{RetryLimits, run_step},
 };
 
 /// The part of the whole input one piece covers, in one measure: planned source bytes or rows.
@@ -82,10 +89,11 @@ pub(super) enum StagedRows {
     },
 }
 
-/// One input partition taken out of the accumulation for its partial aggregate.
+/// One input partition handed out of the accumulation for its partial aggregate. Its slices stay
+/// in the attempt's batch store until they are concatenated.
 pub(in crate::exec::bounded::aggregate) struct InputPartition {
     pub(super) partition: usize,
-    pub(super) slices: Vec<ResidentGpuFrame>,
+    pub(super) slices: Vec<StoredBatch>,
     pub(super) source: Option<SourceFacts>,
     pub(super) counts: PartitionCounts,
     pub(super) non_empty_partitions: usize,
@@ -179,15 +187,28 @@ pub(in crate::exec::bounded::aggregate) fn stage_piece(
     Ok(Some(StagedPiece { counts, rows: StagedRows::Reduced { input_rows, state_rows, states } }))
 }
 
+/// The partial states of one input partition, and the input rows they cover.
+pub(in crate::exec::bounded::aggregate) struct ReducedPartition {
+    pub(super) input_rows: u64,
+    pub(super) states: PartitionSlices,
+}
+
+impl LaneOutput for ReducedPartition {
+    fn move_to_coordinator(self, handoff: &LaneHandoff<'_>) -> Result<Self> {
+        Ok(Self { input_rows: self.input_rows, states: self.states.move_to_coordinator(handoff)? })
+    }
+}
+
 /// Computes the partial states of one input partition. Its groups belong to the state partition
 /// of the same index when the two cuts use the same keys and count.
 pub(in crate::exec::bounded::aggregate) fn reduce_partition(
     execution: &mut BoundedExecutionAttempt<'_>,
     target: &AggregateTarget,
     input: InputPartition,
-) -> Result<PartitionSlices> {
+) -> Result<ReducedPartition> {
     let InputPartition { partition, slices, source, counts, non_empty_partitions } = input;
     let fan_in = slices.len();
+    let input_rows = slices.iter().map(|slice| slice.num_rows() as u64).sum();
     let rows = concatenate_slices(execution, target, partition, slices)?;
     let evidence = PartialAggregateInputEvidence {
         source_adjacent_partition_strategy: "group_key",
@@ -203,16 +224,18 @@ pub(in crate::exec::bounded::aggregate) fn reduce_partition(
         source,
         evidence,
     )?;
-    if target.input_partitions_align_with_states() && counts.inputs == counts.states {
+    let states = if target.input_partitions_align_with_states() && counts.inputs == counts.states {
         let slices = states.into_iter().map(|frame| PartitionRows { partition, frame }).collect();
-        return Ok(PartitionSlices { partition_count: counts.states, slices });
-    }
-    cut_states(execution, target, states, counts.states)
+        PartitionSlices { partition_count: counts.states, slices }
+    } else {
+        cut_states(execution, target, states, counts.states)?
+    };
+    Ok(ReducedPartition { input_rows, states })
 }
 
 /// Cuts input rows into `partition_count` partitions by the group keys.
 pub(super) fn cut_input_rows(
-    execution: &BoundedExecutionAttempt<'_>,
+    execution: &mut BoundedExecutionAttempt<'_>,
     target: &AggregateTarget,
     rows: ResidentGpuFrame,
     partition_count: usize,
@@ -230,7 +253,7 @@ pub(super) fn cut_input_rows(
 
 /// Cuts partial or merged states into `partition_count` partitions by the state keys.
 pub(super) fn cut_states(
-    execution: &BoundedExecutionAttempt<'_>,
+    execution: &mut BoundedExecutionAttempt<'_>,
     target: &AggregateTarget,
     states: Vec<ResidentGpuFrame>,
     partition_count: usize,
@@ -325,26 +348,32 @@ fn reduce_rows(
             pending.push((left, splits - 1));
             continue;
         }
-        states.push(
-            execute_partial_aggregate(execution, target, boundary, partition, rows, source, evidence).map_err(
-                |error| {
-                    error
-                        .with_fact_if_absent("node_id", target.node_id)
-                        .with_fact_if_absent("partition", partition)
-                        .with_fact_if_absent("stage", boundary)
-                },
-            )?,
-        );
+        // The kernel holds its input until it returns, so the rows kept for another run release
+        // only after the state's columns are cast and selected.
+        let state = run_step(execution, PARTIAL_AGGREGATE_STAGE, |execution| {
+            execute_partial_aggregate(execution, target, boundary, partition, &rows, source, evidence)
+        })
+        .map_err(|error| {
+            error
+                .with_fact_if_absent("node_id", target.node_id)
+                .with_fact_if_absent("partition", partition)
+                .with_fact_if_absent("stage", boundary)
+        })?;
+        states.push(state);
     }
     Ok(states)
 }
+
+/// Operations of the waits between runs of a step.
+const PARTIAL_AGGREGATE_STAGE: &str = "query_engine.exec.bounded.aggregate_partial_step";
+const CONCATENATE_STAGE: &str = "query_engine.exec.bounded.aggregate_partition_concat_step";
 
 fn execute_partial_aggregate(
     execution: &mut BoundedExecutionAttempt<'_>,
     target: &AggregateTarget,
     boundary: &'static str,
     partition: usize,
-    rows: ResidentGpuFrame,
+    rows: &ResidentGpuFrame,
     source: Option<SourceFacts>,
     evidence: PartialAggregateInputEvidence,
 ) -> Result<ResidentGpuFrame> {
@@ -368,7 +397,7 @@ fn execute_partial_aggregate(
             &target.aggregate,
             &target.input_schema,
             &target.output_schema,
-            rows.frame,
+            rows.frame.clone(),
             &token,
             Some(evidence),
             execution.metrics(),
@@ -420,18 +449,21 @@ fn halve_rows(
     Ok((slice(0, split_at)?, slice(split_at, frame.num_rows() - split_at)?))
 }
 
-/// Joins the slices of one input partition. The slices drop when this returns, before the partial
-/// aggregate allocates.
+/// Joins the slices of one input partition in one step. The slices leave the store when this
+/// returns, before the partial aggregate allocates.
 fn concatenate_slices(
-    execution: &BoundedExecutionAttempt<'_>,
+    execution: &mut BoundedExecutionAttempt<'_>,
     target: &AggregateTarget,
     partition: usize,
-    mut slices: Vec<ResidentGpuFrame>,
+    slices: Vec<StoredBatch>,
 ) -> Result<ResidentGpuFrame> {
-    if slices.len() == 1 {
-        return Ok(slices.remove(0));
+    if let [slice] = slices.as_slice() {
+        return execution.stored_frame(slice, CONCATENATE_STAGE);
     }
-    let slices = slices.into_iter().map(|slice| slice.frame).collect::<Vec<_>>();
-    concatenate_rows(execution, target.node_id, "source_adjacent_aggregate_partition_concat", &slices)
-        .map_err(|error| error.with_fact("partition", partition))
+    run_step(execution, CONCATENATE_STAGE, |execution| {
+        let pins = slices.iter().map(|slice| slice.pin(execution.metrics())).collect::<Result<Vec<_>>>()?;
+        let slices = pins.iter().map(|pin| pin.frame().clone()).collect::<Vec<_>>();
+        concatenate_rows(execution, target.node_id, "source_adjacent_aggregate_partition_concat", &slices)
+    })
+    .map_err(|error| error.with_fact("partition", partition))
 }

@@ -90,7 +90,11 @@ pub(super) async fn build_runtime(cfg: &BenchConfig) -> Result<BenchRuntime, Box
                     &cfg.native_profile,
                 ))
                 .expect("native GPU benchmark installs the native rule");
-            let backend = build_report_gpu_backend(optimizer_config, cfg.native_device_memory_limit)?;
+            let backend = build_report_gpu_backend(
+                optimizer_config,
+                cfg.native_device_memory_limit,
+                cfg.native_profile.host_spill_limit_bytes,
+            )?;
             let native = async {
                 let builder =
                     SessionStateBuilder::new_with_default_features().with_config(tpcds_native_report_session_config());

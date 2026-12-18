@@ -70,6 +70,7 @@ backend_reserve_bytes = 0                       # required with memory_limit_byt
 max_active_attempts = 2
 source_work_per_attempt = 1
 cache_cap_bytes = 0
+host_spill_limit_bytes = 0
 install_telemetry = true
 # worker_count = 3                              # set all three or none
 # stream_pool_size = 8
@@ -197,6 +198,7 @@ value stops startup with `invalid_configuration`.
 | `max_active_attempts` | `2` | Positive. |
 | `source_work_per_attempt` | `1` | Positive. |
 | `cache_cap_bytes` | `0` (no resident GPU cache) | Below managed capacity. |
+| `host_spill_limit_bytes` | `0` (no batch moves to host memory) | `0`, or at least 1 MiB (`1048576`) times `max_active_attempts`. |
 | `install_telemetry` | `true` | Optional boolean. |
 | `worker_count` | `max_active_attempts + 1` | At least `max_active_attempts + 1`. |
 | `stream_pool_size`, `lane_count` | Engine-derived | Set together with `worker_count`, or omit all three. |
@@ -210,6 +212,14 @@ value stops startup with `invalid_configuration`.
   is the CUDA-visible total, below the nominal card size.
 - `default_query_limit_bytes` is the immutable cap for a query whose embedding
   caller supplies none. Planner estimates do not resize it.
+- `host_spill_limit_bytes` bounds the host memory that holds this device's
+  waiting batches after they move out of GPU memory. Each query attempt gets
+  `host_spill_limit_bytes / max_active_attempts`, rounded down, for its whole
+  run. The memory is pinned, so other processes cannot use it while the
+  server runs. Algeon allocates it the first time a batch moves to host and
+  keeps it until the backend closes. It does not count toward managed
+  capacity or admission. [Host memory for stored batches](../design/admission.mdx#host-spill)
+  says which batches move and when.
 - After the backend starts, the log prints one line per GPU with its managed
   capacity, effective `default_query_limit_bytes`, `max_active_attempts` and
   `worker_count`.

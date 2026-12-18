@@ -243,8 +243,9 @@ pub use frame::{
         DataFrameHashJoinMaterialized, DataFrameHashJoinOptions, DataFrameHashJoinPairIndices, DataFrameJoinIndices,
         DataFrameJoinOptions, DataFrameJoinPairIndices, DataFrameMemoryIdentity, DataFrameMixedJoinOptions,
         DataFrameMixedJoinSizeData, DataFrameMixedSingleSideJoinSizeData, DataFramePredicateJoinOptions,
-        DataFramePreparedSort, DataFrameProjectedCrossJoinPlan, FrameMemoryEffect, FrameOps, MultiParquetReadOptions,
-        ParquetReadOptions, ParquetSourceChunkReadOutput, ParquetSourceReadPreflight, SourceRead, SourceReadInput,
+        DataFramePreparedSort, DataFrameProjectedCrossJoinPlan, FrameMemoryEffect, FrameOps, HostDataFrame,
+        HostMoveError, HostMoveRefusal, MultiParquetReadOptions, ParquetReadOptions, ParquetSourceChunkReadOutput,
+        ParquetSourceReadPreflight, SourceRead, SourceReadInput,
     },
     series::{
         IntoSeries, ScalarReductionOutput, ScalarReductionOutputShape, Series, SeriesDatetimeOps, SeriesOps,
@@ -274,6 +275,6 @@ pub use runtime::{
     AttemptStreamProviderAlias, AttemptStreamProviderRegistration, BudgetedExecutionOutcome, BudgetedOutput,
     CacheAllocationDomain, CacheAllocationDomainId, CacheAllocationLease, CacheAllocationScope, CacheAllocationScopeId,
     CacheAllocationScopeIdentity, DenseMatrixLayout, DeviceId, Exec, ExecutionBudgetEnforcement, ExecutionBudgetReport,
-    ExecutionBudgetRequest, ExecutionBudgetToken, ExecutionPlacement, PackedMatrix, Runtime, RuntimeBuilder,
-    StreamDependencyOutcome, ValidatedPackedMatrix,
+    ExecutionBudgetRequest, ExecutionBudgetToken, ExecutionPlacement, PackedMatrix, PinnedSlabPool,
+    PinnedSlabPoolUsage, Runtime, RuntimeBuilder, StreamDependencyOutcome, ValidatedPackedMatrix,
 };

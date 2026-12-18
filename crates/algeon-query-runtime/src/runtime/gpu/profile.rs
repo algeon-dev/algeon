@@ -2,12 +2,32 @@
 
 use std::fmt;
 
+use cudf::PinnedSlabPool;
 use query_planning::{
     admission::ExecutionCapability,
     error::{QueryError, QueryErrorCode, Result, bytes_with_gib},
 };
 
+use crate::native_error::cudf_query_error;
+
 const OPERATION: &str = "query_engine.gpu.resource_profile";
+
+/// Size of one slab of a device's pinned HOST spill pool. A spilled batch
+/// occupies whole slabs, so an attempt's HOST share below one slab could hold
+/// no batch.
+pub(crate) const HOST_SPILL_SLAB_BYTES: u64 = 1 << 20;
+
+/// Size of one pinned region of a HOST spill pool. The pool pins a region only when its leased
+/// slabs need more, so a pool that no batch reaches pins nothing.
+const HOST_SPILL_REGION_BYTES: u64 = 64 << 20;
+
+/// The pinned HOST spill pool of one device, or of one standalone query, holding at most
+/// `capacity_bytes`.
+pub(crate) fn host_spill_pool(capacity_bytes: u64) -> Result<PinnedSlabPool> {
+    let bytes = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    PinnedSlabPool::new(bytes(HOST_SPILL_SLAB_BYTES), bytes(HOST_SPILL_REGION_BYTES), bytes(capacity_bytes))
+        .map_err(|error| cudf_query_error(OPERATION, "failed to create the HOST spill pool", error))
+}
 
 /// Stable identity of one device-execution capability required by a native
 /// attempt.
@@ -104,6 +124,8 @@ impl DeviceCapabilities {
 /// from the managed capacity (`M`). Query grants and frozen residents share
 /// only the remaining query share (`Q = M - K`); query admission never
 /// promises the same bytes that back the cache share.
+///
+/// `host_spill_limit_bytes` bounds pinned host memory and is outside `M`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceResourceProfile {
     /// CUDA device whose ledger owns this resource profile.
@@ -137,6 +159,9 @@ pub struct DeviceResourceProfile {
     pub worker_job_capacity: usize,
     /// Cache share reserved from managed capacity in bytes.
     pub cache_cap_bytes: u64,
+    /// Pinned host bytes that waiting batches of this device's attempts may
+    /// occupy. Zero keeps every batch in device memory.
+    pub host_spill_limit_bytes: u64,
 }
 
 /// Immutable input contract for one device's resolved resource envelope.
@@ -176,6 +201,8 @@ pub(crate) struct DeviceResourceEnvelope {
     pub(crate) worker_job_capacity: usize,
     /// Bounded per-device cache share reserved alongside the default query limit.
     pub(crate) cache_cap_bytes: u64,
+    /// Pinned host bytes for spilled batches, divided among active attempts.
+    pub(crate) host_spill_limit_bytes: u64,
 }
 
 impl DeviceResourceProfile {
@@ -185,6 +212,46 @@ impl DeviceResourceProfile {
     /// admission and cache eviction cannot promise the same bytes.
     pub fn query_share_bytes(&self) -> u64 {
         self.managed_capacity_bytes.saturating_sub(self.cache_cap_bytes)
+    }
+
+    /// Pinned host bytes one admitted attempt may fill with spilled batches:
+    /// `floor(host_spill_limit_bytes / max_active_attempts)`.
+    ///
+    /// The share is fixed for the attempt's lifetime and does not depend on
+    /// how many attempts are active.
+    pub fn host_spill_attempt_limit_bytes(&self) -> u64 {
+        host_spill_attempt_share(self.host_spill_limit_bytes, self.max_active_attempts)
+    }
+
+    /// Rejects a nonzero `host_spill_limit_bytes` whose per-attempt share is
+    /// smaller than one HOST spill slab.
+    pub(crate) fn validate_host_spill_limit_bytes(
+        device_ordinal: usize,
+        host_spill_limit_bytes: u64,
+        max_active_attempts: usize,
+    ) -> Result<()> {
+        if host_spill_limit_bytes == 0
+            || host_spill_attempt_share(host_spill_limit_bytes, max_active_attempts) >= HOST_SPILL_SLAB_BYTES
+        {
+            return Ok(());
+        }
+        let smallest_accepted_bytes = u64::try_from(max_active_attempts)
+            .ok()
+            .and_then(|attempts| attempts.checked_mul(HOST_SPILL_SLAB_BYTES))
+            .unwrap_or(u64::MAX);
+        Err(invalid(
+            device_ordinal,
+            "host_spill_limit_bytes",
+            format!(
+                "is {}, less than one {HOST_SPILL_SLAB_BYTES}-byte HOST spill slab for each of {max_active_attempts} active attempts; set 0 or at least {}",
+                bytes_with_gib(host_spill_limit_bytes),
+                bytes_with_gib(smallest_accepted_bytes),
+            ),
+        )
+        .with_fact("reason", "host_spill_attempt_share_below_slab")
+        .with_fact("host_spill_limit_bytes", host_spill_limit_bytes)
+        .with_fact("max_active_attempts", max_active_attempts)
+        .with_fact("min_host_spill_limit_bytes", smallest_accepted_bytes))
     }
 
     /// Derives the default per-query grant from the service parallelism
@@ -248,6 +315,7 @@ impl DeviceResourceProfile {
             stream_pool_size,
             worker_job_capacity,
             cache_cap_bytes,
+            host_spill_limit_bytes,
         } = envelope;
         let usable_capacity_bytes = configured_limit_bytes.checked_sub(headroom_bytes).ok_or_else(|| {
             invalid(
@@ -314,6 +382,7 @@ impl DeviceResourceProfile {
             return Err(invalid(device_ordinal, "default_query_limit_bytes", "must be greater than zero")
                 .with_fact("reason", "zero"));
         }
+        Self::validate_host_spill_limit_bytes(device_ordinal, host_spill_limit_bytes, max_active_attempts)?;
         let query_share_bytes = managed_capacity_bytes.checked_sub(cache_cap_bytes).ok_or_else(|| {
             invalid(device_ordinal, "cache_cap_bytes", "cache cap and query share overflow capacity arithmetic")
                 .with_fact("reason", "cache_cap_overflow")
@@ -370,8 +439,13 @@ impl DeviceResourceProfile {
             stream_pool_size,
             worker_job_capacity,
             cache_cap_bytes,
+            host_spill_limit_bytes,
         })
     }
+}
+
+fn host_spill_attempt_share(host_spill_limit_bytes: u64, max_active_attempts: usize) -> u64 {
+    u64::try_from(max_active_attempts).map_or(0, |attempts| host_spill_limit_bytes.checked_div(attempts).unwrap_or(0))
 }
 
 fn invalid(device_ordinal: usize, field: &'static str, message: impl fmt::Display) -> QueryError {
@@ -404,6 +478,7 @@ mod tests {
             worker_job_capacity: 8,
             device_capabilities: DeviceCapabilities::default(),
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
         }).unwrap();
         let large = DeviceResourceProfile::resolve(DeviceResourceEnvelope {
             device_ordinal: 1,
@@ -417,6 +492,7 @@ mod tests {
             worker_job_capacity: 6,
             device_capabilities: DeviceCapabilities::default(),
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
         })
         .unwrap();
         assert_eq!((small.usable_capacity_bytes, small.managed_capacity_bytes), (900, 800));
@@ -443,6 +519,7 @@ mod tests {
                 worker_job_capacity: 2,
                 device_capabilities: DeviceCapabilities::default(),
                 cache_cap_bytes: 0,
+                host_spill_limit_bytes: 0,
             })
             .unwrap_err();
             assert_eq!(error.fact_value("device_ordinal"), Some("7"));
@@ -460,6 +537,7 @@ mod tests {
             worker_job_capacity: 4,
             device_capabilities: DeviceCapabilities::default(),
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
         })
         .unwrap_err();
         assert_eq!(error.fact_value("reason"), Some("default_query_limit_exceeds_managed_capacity"));
@@ -479,6 +557,7 @@ mod tests {
             worker_job_capacity: 4,
             device_capabilities: DeviceCapabilities::default(),
             cache_cap_bytes: 800,
+            host_spill_limit_bytes: 0,
         })
         .unwrap();
         assert_eq!(profile.cache_cap_bytes, 800);
@@ -494,6 +573,7 @@ mod tests {
             worker_job_capacity: 4,
             device_capabilities: DeviceCapabilities::default(),
             cache_cap_bytes: 1_001,
+            host_spill_limit_bytes: 0,
         })
         .unwrap_err();
         assert_eq!(error.fact_value("reason"), Some("cache_cap_exceeds_managed_capacity"));
@@ -513,6 +593,7 @@ mod tests {
             worker_job_capacity: 2,
             device_capabilities: DeviceCapabilities::default(),
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
         })
         .unwrap_err();
         assert_eq!(error.fact_value("field"), Some("default_query_limit_bytes"));
@@ -533,6 +614,7 @@ mod tests {
             worker_job_capacity: 4,
             device_capabilities: DeviceCapabilities::default(),
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
         })
         .unwrap_err();
         assert_eq!(query_limit.fact_value("reason"), Some("default_query_limit_exceeds_managed_capacity"));
@@ -548,6 +630,7 @@ mod tests {
             worker_job_capacity: 7,
             device_capabilities: DeviceCapabilities::default(),
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
         })
         .unwrap_err();
         assert_eq!(slots.fact_value("reason"), Some("below_required_slot_capacity"));
@@ -583,6 +666,39 @@ mod tests {
     }
 
     #[test]
+    fn host_spill_limit_splits_per_attempt_and_rejects_shares_below_one_slab() {
+        let envelope = |host_spill_limit_bytes| DeviceResourceEnvelope {
+            device_ordinal: 4,
+            configured_limit_bytes: 1_000,
+            headroom_bytes: 0,
+            backend_reserve_bytes: 0,
+            default_query_limit_bytes: 100,
+            max_active_attempts: 3,
+            source_work_per_attempt: 1,
+            stream_pool_size: 6,
+            worker_job_capacity: 6,
+            device_capabilities: DeviceCapabilities::default(),
+            cache_cap_bytes: 0,
+            host_spill_limit_bytes,
+        };
+        let disabled = DeviceResourceProfile::resolve(envelope(0)).unwrap();
+        assert_eq!(disabled.host_spill_attempt_limit_bytes(), 0);
+        let smallest = DeviceResourceProfile::resolve(envelope(3 * HOST_SPILL_SLAB_BYTES)).unwrap();
+        assert_eq!(smallest.host_spill_attempt_limit_bytes(), HOST_SPILL_SLAB_BYTES);
+        // 10 MiB + 1 is 3 * 3_495_253 + 2, so rounding up would give 3_495_254.
+        let rounded = DeviceResourceProfile::resolve(envelope(10 * HOST_SPILL_SLAB_BYTES + 1)).unwrap();
+        assert_eq!(rounded.host_spill_attempt_limit_bytes(), 3_495_253);
+        assert_eq!(rounded.managed_capacity_bytes, disabled.managed_capacity_bytes);
+        assert_eq!(rounded.default_query_limit_bytes, disabled.default_query_limit_bytes);
+
+        let error = DeviceResourceProfile::resolve(envelope(3 * HOST_SPILL_SLAB_BYTES - 1)).unwrap_err();
+        assert_eq!(error.fact_value("field"), Some("host_spill_limit_bytes"));
+        assert_eq!(error.fact_value("reason"), Some("host_spill_attempt_share_below_slab"));
+        assert_eq!(error.fact_value("min_host_spill_limit_bytes"), Some("3145728"));
+        assert!(error.message().contains("set 0 or at least 3145728 bytes"), "{}", error.message());
+    }
+
+    #[test]
     fn query_share_subtracts_the_cache_share() {
         let envelope = |cache_cap_bytes, default_query_limit_bytes| DeviceResourceEnvelope {
             device_ordinal: 0,
@@ -596,6 +712,7 @@ mod tests {
             worker_job_capacity: 4,
             device_capabilities: DeviceCapabilities::default(),
             cache_cap_bytes,
+            host_spill_limit_bytes: 0,
         };
         let profile = DeviceResourceProfile::resolve(envelope(300, 700)).unwrap();
         assert_eq!(profile.query_share_bytes(), 700);

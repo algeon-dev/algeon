@@ -1296,6 +1296,19 @@ pub cudf::frame::dataframe::FrameMemoryEffect::NewAllocation
 pub cudf::frame::dataframe::FrameMemoryEffect::NewAllocation::output: cudf::DataFrameMemoryIdentity
 impl cudf::FrameMemoryEffect
 pub fn cudf::FrameMemoryEffect::is_alias_of_input(&self) -> bool
+pub enum cudf::frame::dataframe::HostMoveError
+pub cudf::frame::dataframe::HostMoveError::Failed
+pub cudf::frame::dataframe::HostMoveError::Failed::error: cudf::core::error::Error
+pub cudf::frame::dataframe::HostMoveError::Failed::frame: alloc::boxed::Box<cudf::DataFrame>
+pub cudf::frame::dataframe::HostMoveError::Quarantined(cudf::core::error::Error)
+pub cudf::frame::dataframe::HostMoveError::Refused
+pub cudf::frame::dataframe::HostMoveError::Refused::frame: alloc::boxed::Box<cudf::DataFrame>
+pub cudf::frame::dataframe::HostMoveError::Refused::reason: cudf::HostMoveRefusal
+pub enum cudf::frame::dataframe::HostMoveRefusal
+pub cudf::frame::dataframe::HostMoveRefusal::PoolFull
+pub cudf::frame::dataframe::HostMoveRefusal::PoolFull::slab_bytes: usize
+pub cudf::frame::dataframe::HostMoveRefusal::SharedColumn
+pub cudf::frame::dataframe::HostMoveRefusal::SharedColumn::column: alloc::string::String
 pub enum cudf::frame::dataframe::ParquetDictionaryPolicy
 pub cudf::frame::dataframe::ParquetDictionaryPolicy::Adaptive
 pub cudf::frame::dataframe::ParquetDictionaryPolicy::Always
@@ -1365,6 +1378,11 @@ impl cudf::DataFrame
 pub fn cudf::DataFrame::from_record_batch(&cudf::Runtime, &arrow_array::record_batch::RecordBatch) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::from_record_batches(&cudf::Runtime, &[arrow_array::record_batch::RecordBatch]) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::to_record_batch(&self) -> cudf::core::error::Result<arrow_array::record_batch::RecordBatch>
+impl cudf::DataFrame
+pub fn cudf::DataFrame::host_layout_bytes(&self) -> cudf::core::error::Result<usize>
+pub fn cudf::DataFrame::host_slab_bytes(&self, &cudf::PinnedSlabPool) -> cudf::core::error::Result<usize>
+pub fn cudf::DataFrame::move_to_host(self, &cudf::PinnedSlabPool) -> core::result::Result<cudf::HostDataFrame, cudf::HostMoveError>
+pub fn cudf::DataFrame::owns_columns_exclusively(&self) -> bool
 impl cudf::DataFrame
 pub fn cudf::DataFrame::info(&self) -> cudf::core::error::Result<cudf::frame::dataframe::DataFrameInfo>
 pub fn cudf::DataFrame::info_with(&self, cudf::frame::dataframe::InfoDetail) -> cudf::core::error::Result<cudf::frame::dataframe::DataFrameInfo>
@@ -1751,6 +1769,21 @@ pub const cudf::frame::dataframe::HostBatchCursorConfig::DEFAULT_MAX_ROWS: usize
 pub const cudf::frame::dataframe::HostBatchCursorConfig::DEFAULT_TARGET_MATERIALIZATION_BYTES: usize
 impl core::default::Default for cudf::frame::dataframe::HostBatchCursorConfig
 pub fn cudf::frame::dataframe::HostBatchCursorConfig::default() -> Self
+pub struct cudf::frame::dataframe::HostDataFrame
+impl cudf::HostDataFrame
+pub fn cudf::HostDataFrame::column_names(&self) -> impl core::iter::traits::iterator::Iterator<Item = &str>
+pub fn cudf::HostDataFrame::copy_time(&self) -> core::time::Duration
+pub fn cudf::HostDataFrame::device(&self) -> cudf::runtime::device::DeviceId
+pub fn cudf::HostDataFrame::host_bytes(&self) -> usize
+pub fn cudf::HostDataFrame::num_columns(&self) -> usize
+pub fn cudf::HostDataFrame::num_rows(&self) -> usize
+pub fn cudf::HostDataFrame::pin_time(&self) -> core::time::Duration
+pub fn cudf::HostDataFrame::slab_bytes(&self) -> usize
+pub fn cudf::HostDataFrame::to_device(&self) -> cudf::core::error::Result<cudf::DataFrame>
+impl core::fmt::Debug for cudf::HostDataFrame
+pub fn cudf::HostDataFrame::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::ops::drop::Drop for cudf::HostDataFrame
+pub fn cudf::HostDataFrame::drop(&mut self)
 pub struct cudf::frame::dataframe::InfoDetail(_)
 impl cudf::frame::dataframe::InfoDetail
 pub const cudf::frame::dataframe::InfoDetail::ALL: Self
@@ -2171,6 +2204,11 @@ impl cudf::DataFrame
 pub fn cudf::DataFrame::from_record_batch(&cudf::Runtime, &arrow_array::record_batch::RecordBatch) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::from_record_batches(&cudf::Runtime, &[arrow_array::record_batch::RecordBatch]) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::to_record_batch(&self) -> cudf::core::error::Result<arrow_array::record_batch::RecordBatch>
+impl cudf::DataFrame
+pub fn cudf::DataFrame::host_layout_bytes(&self) -> cudf::core::error::Result<usize>
+pub fn cudf::DataFrame::host_slab_bytes(&self, &cudf::PinnedSlabPool) -> cudf::core::error::Result<usize>
+pub fn cudf::DataFrame::move_to_host(self, &cudf::PinnedSlabPool) -> core::result::Result<cudf::HostDataFrame, cudf::HostMoveError>
+pub fn cudf::DataFrame::owns_columns_exclusively(&self) -> bool
 impl cudf::DataFrame
 pub fn cudf::DataFrame::info(&self) -> cudf::core::error::Result<cudf::frame::dataframe::DataFrameInfo>
 pub fn cudf::DataFrame::info_with(&self, cudf::frame::dataframe::InfoDetail) -> cudf::core::error::Result<cudf::frame::dataframe::DataFrameInfo>
@@ -4160,6 +4198,18 @@ pub fn cudf::PackedMatrix::shape(&self) -> [usize; 2]
 pub fn cudf::PackedMatrix::validate(&self) -> cudf::core::error::Result<cudf::ValidatedPackedMatrix<'_>>
 impl core::fmt::Debug for cudf::PackedMatrix
 pub fn cudf::PackedMatrix::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct cudf::runtime::PinnedSlabPool
+impl cudf::PinnedSlabPool
+pub fn cudf::PinnedSlabPool::new(usize, usize, usize) -> cudf::core::error::Result<Self>
+pub fn cudf::PinnedSlabPool::slab_bytes(&self) -> usize
+pub fn cudf::PinnedSlabPool::usage(&self) -> cudf::PinnedSlabPoolUsage
+impl core::fmt::Debug for cudf::PinnedSlabPool
+pub fn cudf::PinnedSlabPool::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct cudf::runtime::PinnedSlabPoolUsage
+pub cudf::runtime::PinnedSlabPoolUsage::capacity_bytes: usize
+pub cudf::runtime::PinnedSlabPoolUsage::leased_bytes: usize
+pub cudf::runtime::PinnedSlabPoolUsage::pinned_bytes: usize
+pub cudf::runtime::PinnedSlabPoolUsage::quarantined_bytes: usize
 pub struct cudf::runtime::Runtime
 impl cudf::Runtime
 pub fn cudf::Runtime::binding_id(&self) -> cudf::runtime::ExecutionBindingId
@@ -4723,6 +4773,19 @@ pub cudf::GroupByAgg::Std::ddof: u32
 pub cudf::GroupByAgg::Sum
 pub cudf::GroupByAgg::Variance
 pub cudf::GroupByAgg::Variance::ddof: u32
+pub enum cudf::HostMoveError
+pub cudf::HostMoveError::Failed
+pub cudf::HostMoveError::Failed::error: cudf::core::error::Error
+pub cudf::HostMoveError::Failed::frame: alloc::boxed::Box<cudf::DataFrame>
+pub cudf::HostMoveError::Quarantined(cudf::core::error::Error)
+pub cudf::HostMoveError::Refused
+pub cudf::HostMoveError::Refused::frame: alloc::boxed::Box<cudf::DataFrame>
+pub cudf::HostMoveError::Refused::reason: cudf::HostMoveRefusal
+pub enum cudf::HostMoveRefusal
+pub cudf::HostMoveRefusal::PoolFull
+pub cudf::HostMoveRefusal::PoolFull::slab_bytes: usize
+pub cudf::HostMoveRefusal::SharedColumn
+pub cudf::HostMoveRefusal::SharedColumn::column: alloc::string::String
 pub enum cudf::JoinType
 pub cudf::JoinType::Full
 pub cudf::JoinType::Inner
@@ -5016,6 +5079,11 @@ impl cudf::DataFrame
 pub fn cudf::DataFrame::from_record_batch(&cudf::Runtime, &arrow_array::record_batch::RecordBatch) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::from_record_batches(&cudf::Runtime, &[arrow_array::record_batch::RecordBatch]) -> cudf::core::error::Result<Self>
 pub fn cudf::DataFrame::to_record_batch(&self) -> cudf::core::error::Result<arrow_array::record_batch::RecordBatch>
+impl cudf::DataFrame
+pub fn cudf::DataFrame::host_layout_bytes(&self) -> cudf::core::error::Result<usize>
+pub fn cudf::DataFrame::host_slab_bytes(&self, &cudf::PinnedSlabPool) -> cudf::core::error::Result<usize>
+pub fn cudf::DataFrame::move_to_host(self, &cudf::PinnedSlabPool) -> core::result::Result<cudf::HostDataFrame, cudf::HostMoveError>
+pub fn cudf::DataFrame::owns_columns_exclusively(&self) -> bool
 impl cudf::DataFrame
 pub fn cudf::DataFrame::info(&self) -> cudf::core::error::Result<cudf::frame::dataframe::DataFrameInfo>
 pub fn cudf::DataFrame::info_with(&self, cudf::frame::dataframe::InfoDetail) -> cudf::core::error::Result<cudf::frame::dataframe::DataFrameInfo>
@@ -5558,6 +5626,21 @@ pub fn cudf::GroupBy<'a>::prepare_sort_groupby_with_budget(&self, &cudf::Executi
 pub struct cudf::GroupByOptions
 impl core::default::Default for cudf::GroupByOptions
 pub fn cudf::GroupByOptions::default() -> Self
+pub struct cudf::HostDataFrame
+impl cudf::HostDataFrame
+pub fn cudf::HostDataFrame::column_names(&self) -> impl core::iter::traits::iterator::Iterator<Item = &str>
+pub fn cudf::HostDataFrame::copy_time(&self) -> core::time::Duration
+pub fn cudf::HostDataFrame::device(&self) -> cudf::runtime::device::DeviceId
+pub fn cudf::HostDataFrame::host_bytes(&self) -> usize
+pub fn cudf::HostDataFrame::num_columns(&self) -> usize
+pub fn cudf::HostDataFrame::num_rows(&self) -> usize
+pub fn cudf::HostDataFrame::pin_time(&self) -> core::time::Duration
+pub fn cudf::HostDataFrame::slab_bytes(&self) -> usize
+pub fn cudf::HostDataFrame::to_device(&self) -> cudf::core::error::Result<cudf::DataFrame>
+impl core::fmt::Debug for cudf::HostDataFrame
+pub fn cudf::HostDataFrame::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::ops::drop::Drop for cudf::HostDataFrame
+pub fn cudf::HostDataFrame::drop(&mut self)
 pub struct cudf::InstallSpec
 pub cudf::InstallSpec::on_failure: core::option::Option<alloc::sync::Arc<(dyn core::ops::function::Fn(cudf::DeviceMemoryFailureInfo) + core::marker::Send + core::marker::Sync + 'static)>>
 pub cudf::InstallSpec::options: cudf::DeviceMemoryManagerOptions
@@ -5614,6 +5697,18 @@ pub struct cudf::ParquetSourceReadPreflight
 impl cudf::ParquetSourceReadPreflight
 pub fn cudf::ParquetSourceReadPreflight::required_budget_bytes(&self) -> usize
 pub fn cudf::ParquetSourceReadPreflight::retained_output_bytes(&self) -> usize
+pub struct cudf::PinnedSlabPool
+impl cudf::PinnedSlabPool
+pub fn cudf::PinnedSlabPool::new(usize, usize, usize) -> cudf::core::error::Result<Self>
+pub fn cudf::PinnedSlabPool::slab_bytes(&self) -> usize
+pub fn cudf::PinnedSlabPool::usage(&self) -> cudf::PinnedSlabPoolUsage
+impl core::fmt::Debug for cudf::PinnedSlabPool
+pub fn cudf::PinnedSlabPool::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct cudf::PinnedSlabPoolUsage
+pub cudf::PinnedSlabPoolUsage::capacity_bytes: usize
+pub cudf::PinnedSlabPoolUsage::leased_bytes: usize
+pub cudf::PinnedSlabPoolUsage::pinned_bytes: usize
+pub cudf::PinnedSlabPoolUsage::quarantined_bytes: usize
 pub struct cudf::PreparedDataFrameGroupBy
 impl cudf::PreparedDataFrameGroupBy
 pub fn cudf::PreparedDataFrameGroupBy::agg(&self, &[cudf::AggSpec], cudf::runtime::execution_context::Exec<'_>) -> cudf::core::error::Result<cudf::DataFrame>

@@ -12,7 +12,7 @@ use query_runtime::runtime::StoredBatch;
 use super::{
     AggregateNode, BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, NodeId,
     ResidentFrameStreamPayload, ResidentGpuFrame, Result, SourceAggregateTopK,
-    accumulation::{AggregateAccumulation, AggregateTarget, InputShare},
+    accumulation::{AggregateAccumulation, AggregateTarget, BatchKind, InputShare, next_use},
     aggregate_spec_requires_whole_input,
     source::accumulate_source,
     whole_input::{aggregate_statistical_partials, aggregate_whole_input},
@@ -81,6 +81,9 @@ fn aggregate_frames(
     // A global aggregate has one partition, whatever its input holds.
     let uncut_bytes = if target.is_global() { None } else { Some(accumulation.uncharged_input_bytes()) };
     let mut frames = InputFrames::pull_first(execution, inputs, uncut_bytes)?;
+    if !frames.whole_known {
+        accumulation.input_end_is_unknown();
+    }
     while let Some(frame) = frames.next(execution)? {
         let share = InputShare { part: frame.frame.num_rows() as u64, whole: frames.whole_rows };
         accumulation.push_frame(execution, frame, share)?;
@@ -99,6 +102,8 @@ struct InputFrames<'a> {
     rest: &'a mut ResidentFrameStreamPayload,
     /// Rows of the whole input, or of the frames pulled first when a producer makes the rest.
     whole_rows: u64,
+    /// Whether `whole_rows` counts the whole input.
+    whole_known: bool,
 }
 
 impl<'a> InputFrames<'a> {
@@ -108,24 +113,30 @@ impl<'a> InputFrames<'a> {
         rest: &'a mut ResidentFrameStreamPayload,
         max_bytes: Option<u64>,
     ) -> Result<Self> {
-        let held_rows = if rest.is_lazy() { 0 } else { rest.num_rows() };
-        let mut frames = Self { first: VecDeque::new(), rest, whole_rows: 0 };
+        let whole_known = !rest.is_lazy();
+        let held_rows = if whole_known { rest.num_rows() } else { 0 };
+        let mut frames = Self { first: VecDeque::new(), rest, whole_rows: 0, whole_known };
         let mut bytes = 0;
         while max_bytes.is_some_and(|max| bytes <= max) {
-            let Some(frame) = frames.pull(execution)? else { return Ok(frames) };
+            let Some(frame) = frames.pull(execution)? else {
+                frames.whole_known = true;
+                return Ok(frames);
+            };
             let frame_bytes = frame.device_bytes();
             bytes += frame_bytes;
             frames.whole_rows += frame.frame.num_rows() as u64;
-            frames.first.push_back(execution.batches()?.insert(frame.frame, frame_bytes));
+            let next_use = next_use(BatchKind::InputFrame, frames.first.len());
+            frames.first.push_back(execution.batches()?.insert(frame.frame, frame_bytes, next_use));
         }
         frames.whole_rows = frames.whole_rows.max(held_rows);
         Ok(frames)
     }
 
     fn next(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Result<Option<ResidentGpuFrame>> {
-        let Some(frame) = self.first.pop_front() else { return self.pull(execution) };
-        let bytes = frame.device_bytes();
-        Ok(Some(ResidentGpuFrame::with_device_bytes(frame.take(), bytes)))
+        let Some(first) = self.first.front() else { return self.pull(execution) };
+        let frame = execution.stored_frame(first, "query_engine.exec.bounded.aggregate_frame_stream")?;
+        self.first.pop_front();
+        Ok(Some(frame))
     }
 
     fn pull(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Result<Option<ResidentGpuFrame>> {

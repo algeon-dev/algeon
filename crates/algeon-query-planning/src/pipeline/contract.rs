@@ -616,6 +616,11 @@ impl ContractGraph<'_> {
 
     /// Whether every consumer can pull this resource chunk by chunk.
     ///
+    /// A unary consumer maps the stream frame by frame whatever reads its own
+    /// output, as it does a source stream: when that output must be one frame,
+    /// the unary task concatenates its mapped frames in stream order, so a
+    /// filter keeps only its matching rows and never the whole input.
+    ///
     /// Join tasks accept every producer form, but keeping an upstream producer
     /// as a resident frame stream is narrowed to the strategies whose kernels
     /// consume probe chunks directly and to keyed-hash builds; every other
@@ -625,10 +630,7 @@ impl ContractGraph<'_> {
         !resource.consumers().is_empty()
             && resource.consumers().iter().all(|consumer| {
                 self.task(*consumer).is_some_and(|consumer| match consumer.kind() {
-                    PipelineTaskKind::Unary => self
-                        .single_output(consumer)
-                        .and_then(|output| self.resource(output))
-                        .is_some_and(|output| self.consumers_accept_frame_stream(output)),
+                    PipelineTaskKind::Unary => true,
                     PipelineTaskKind::JoinBuild => {
                         consumer.join_plan().is_some_and(|plan| plan.form() == JoinForm::KeyedEqui)
                     },

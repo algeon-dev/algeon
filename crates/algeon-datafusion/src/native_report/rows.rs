@@ -407,6 +407,12 @@ impl TsvRow for NativeDataFusionExecutionRow {
             self.metrics.final_merge_max_fan_in.to_string(),
             self.metrics.retry_count.to_string(),
             self.metrics.retry_resource_exhausted_count.to_string(),
+            self.metrics.host_spilled_batches.to_string(),
+            self.metrics.host_spilled_bytes.to_string(),
+            self.metrics.host_restored_bytes.to_string(),
+            duration_ms_text(self.metrics.host_spill_time_ns),
+            duration_ms_text(self.metrics.host_restore_time_ns),
+            duration_ms_text(self.metrics.host_pin_time_ns),
             self.metrics.hash_join_build_count.to_string(),
             self.metrics.filtered_join_build_count.to_string(),
             self.metrics.one_shot_join_count.to_string(),
@@ -428,7 +434,11 @@ impl TsvRow for NativeDataFusionExecutionRow {
 }
 
 fn optional_duration_ms_text(value: Option<usize>) -> String {
-    value.map_or_else(|| "none".to_string(), |value| format!("{:.3}", value as f64 / 1_000_000.0))
+    value.map_or_else(|| "none".to_string(), duration_ms_text)
+}
+
+fn duration_ms_text(nanos: usize) -> String {
+    format!("{:.3}", nanos as f64 / 1_000_000.0)
 }
 
 #[cfg(test)]
@@ -538,6 +548,7 @@ mod tests {
                 "runtime_outcome" => "not_started",
                 "output_batches" | "output_rows" | "output_bytes" => "not_run",
                 "dynamic_filter_measured_reduction_status" | "dynamic_filter_work_avoidance_status" => "unknown",
+                "host_spill_ms" | "host_restore_ms" | "host_pin_ms" => "0.000",
                 "native_candidate_shape"
                 | "native_candidate_shape_family"
                 | "capability_decision_rows"
@@ -647,6 +658,12 @@ mod tests {
                 final_merge_max_fan_in: 67,
                 retry_count: 68,
                 retry_resource_exhausted_count: 69,
+                host_spilled_batches: 70,
+                host_spilled_bytes: 71,
+                host_restored_bytes: 72,
+                host_spill_time_ns: 73_000_000,
+                host_restore_time_ns: 2_500_000,
+                host_pin_time_ns: 750_000,
                 hash_join_build_count: 77,
                 filtered_join_build_count: 78,
                 one_shot_join_count: 79,
@@ -686,7 +703,7 @@ mod tests {
                 "none\tnone\tnone\t32\t33\t34\t35\t36\t37\t38\t39\t40\t41\t42\t43\t44\t45\t",
                 "mixed_post_decode\tmeasured_source_pruned\tsource_read_pruned\tnone\t",
                 "46\t47\t48\t49\t50\t51\t52\t53\t59\t60\t61\t62\t63\t64\t65\t66\t67\t",
-                "68\t69\t77\t78\t79\t85\t86\t",
+                "68\t69\t70\t71\t72\t73.000\t2.500\t0.750\t77\t78\t79\t85\t86\t",
                 "87\t88\t89\t90\t91\t92\tnone\tnone\tnone\t",
                 "outcome=completed,bytes=4096,elapsed_ns=9000000,cache_path_hash=cache123,stable_id_hash=stable456,",
                 "file_index=0,chunk_index=2,error_code=none,error_kind=none,error_status=none,error_operation=none",

@@ -5,7 +5,9 @@
 
 use datafusion::physical_plan::metrics::MetricsSet;
 
-use super::tsv::{metric_count, optional_observed_metric_count, optional_observed_metric_duration_nanos};
+use super::tsv::{
+    metric_count, metric_duration_nanos, optional_observed_metric_count, optional_observed_metric_duration_nanos,
+};
 use crate::native_exec::SERVER_CAPTURE_LOSS_METRIC_NAME;
 
 mod dynamic_filter;
@@ -131,6 +133,19 @@ pub struct NativeDataFusionExecutionMetrics {
     pub retry_count: usize,
     /// Query-cap rejections seen by bounded retry boundaries, retried or not.
     pub retry_resource_exhausted_count: usize,
+    /// Batches moved from device memory to pinned host memory.
+    pub host_spilled_batches: usize,
+    /// Bytes copied from device memory to pinned host memory.
+    pub host_spilled_bytes: usize,
+    /// Bytes copied from pinned host memory back to device memory.
+    pub host_restored_bytes: usize,
+    /// Nanoseconds spent copying batches to pinned host memory, excluding
+    /// [`Self::host_pin_time_ns`].
+    pub host_spill_time_ns: usize,
+    /// Nanoseconds spent copying batches from pinned host memory back to device memory.
+    pub host_restore_time_ns: usize,
+    /// Nanoseconds spent pinning new host memory for moved batches.
+    pub host_pin_time_ns: usize,
     /// Dynamic-filter payloads successfully produced.
     pub dynamic_filter_produced_count: usize,
     /// Dynamic-filter routes whose producers completed without a usable payload.
@@ -258,6 +273,12 @@ impl NativeDataFusionExecutionMetrics {
             final_merge_max_fan_in: metric_count(metrics, "final_merge_max_fan_in"),
             retry_count: metric_count(metrics, "retry_count"),
             retry_resource_exhausted_count: metric_count(metrics, "retry_resource_exhausted_count"),
+            host_spilled_batches: metric_count(metrics, "host_spilled_batches"),
+            host_spilled_bytes: metric_count(metrics, "host_spilled_bytes"),
+            host_restored_bytes: metric_count(metrics, "host_restored_bytes"),
+            host_spill_time_ns: metric_duration_nanos(metrics, "host_spill_time"),
+            host_restore_time_ns: metric_duration_nanos(metrics, "host_restore_time"),
+            host_pin_time_ns: metric_duration_nanos(metrics, "host_pin_time"),
             dynamic_filter_produced_count: metric_count(metrics, "dynamic_filter_produced_count"),
             dynamic_filter_skipped_count: metric_count(metrics, "dynamic_filter_skipped_count"),
             dynamic_filter_applied_count: metric_count(metrics, "dynamic_filter_applied_count"),
@@ -362,6 +383,12 @@ impl NativeDataFusionExecutionMetrics {
             final_merge_max_fan_in,
             retry_count,
             retry_resource_exhausted_count,
+            host_spilled_batches,
+            host_spilled_bytes,
+            host_restored_bytes,
+            host_spill_time_ns,
+            host_restore_time_ns,
+            host_pin_time_ns,
             dynamic_filter_produced_count,
             dynamic_filter_skipped_count,
             dynamic_filter_applied_count,
@@ -460,6 +487,12 @@ impl NativeDataFusionExecutionMetrics {
         self.retry_count = self.retry_count.saturating_add(retry_count);
         self.retry_resource_exhausted_count =
             self.retry_resource_exhausted_count.saturating_add(retry_resource_exhausted_count);
+        self.host_spilled_batches = self.host_spilled_batches.saturating_add(host_spilled_batches);
+        self.host_spilled_bytes = self.host_spilled_bytes.saturating_add(host_spilled_bytes);
+        self.host_restored_bytes = self.host_restored_bytes.saturating_add(host_restored_bytes);
+        self.host_spill_time_ns = self.host_spill_time_ns.saturating_add(host_spill_time_ns);
+        self.host_restore_time_ns = self.host_restore_time_ns.saturating_add(host_restore_time_ns);
+        self.host_pin_time_ns = self.host_pin_time_ns.saturating_add(host_pin_time_ns);
         self.dynamic_filter_produced_count =
             self.dynamic_filter_produced_count.saturating_add(dynamic_filter_produced_count);
         self.dynamic_filter_skipped_count =

@@ -1025,6 +1025,7 @@ pub(super) fn build_backend(profile: &RunProfile) -> ToolResult<AlgeonGpuBackend
                 .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: device.memory_limit_bytes })
                 .with_backend_reserve_bytes(device.backend_reserve_bytes)
                 .with_cache_cap_bytes(device.cache_cap_bytes)
+                .with_host_spill_limit_bytes(device.host_spill_limit_bytes)
                 .with_default_query_limit_bytes(device.default_query_limit_bytes)
                 .with_source_work_per_attempt(device.source_work_per_attempt)
                 .with_max_active_attempts(device.max_active_attempts)

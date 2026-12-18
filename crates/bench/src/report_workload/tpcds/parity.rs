@@ -161,14 +161,21 @@ pub async fn tpcds_parity_report_rows_with_external_oracles_and_device_memory_li
     native_session_config: SessionConfig,
     optimizer_config: AlgeonNativeOptimizerConfig,
     device_memory_limit: GpuDeviceMemoryLimit,
+    host_spill_limit_bytes: u64,
     query_filter: Option<&[String]>,
     external_oracles: Option<TpcdsExternalOracleConfig>,
     float_tolerance: ParityFloatTolerance,
     mut progress: Option<&mut dyn FnMut(TpcdsParityProgressEvent<'_>)>,
 ) -> WorkloadResult<Vec<NativeTpcdsParityRow>> {
-    let runner =
-        TpcdsParityRunner::new(root, cpu_session_config, native_session_config, optimizer_config, device_memory_limit)
-            .await?;
+    let runner = TpcdsParityRunner::new(
+        root,
+        cpu_session_config,
+        native_session_config,
+        optimizer_config,
+        device_memory_limit,
+        host_spill_limit_bytes,
+    )
+    .await?;
     let selected: Vec<_> = TPCDS_QUERIES.iter().filter(|query| is_query_selected(query.id, query_filter)).collect();
     let total = selected.len();
     let mut rows = Vec::with_capacity(total);
@@ -198,9 +205,15 @@ async fn tpcds_parity_workload_items_with_session_configs_and_external_oracles(
     query_filter: Option<&[String]>,
     external_oracles: Option<TpcdsExternalOracleConfig>,
 ) -> WorkloadResult<Vec<NativeTpcdsParityWorkloadItem>> {
-    let runner =
-        TpcdsParityRunner::new(root, cpu_session_config, native_session_config, optimizer_config, device_memory_limit)
-            .await?;
+    let runner = TpcdsParityRunner::new(
+        root,
+        cpu_session_config,
+        native_session_config,
+        optimizer_config,
+        device_memory_limit,
+        0,
+    )
+    .await?;
     let mut items = Vec::with_capacity(TPCDS_QUERIES.len());
     for query in TPCDS_QUERIES {
         if !is_query_selected(query.id, query_filter) {
@@ -227,6 +240,7 @@ impl TpcdsParityRunner {
         native_session_config: SessionConfig,
         optimizer_config: AlgeonNativeOptimizerConfig,
         device_memory_limit: GpuDeviceMemoryLimit,
+        host_spill_limit_bytes: u64,
     ) -> WorkloadResult<Self> {
         let cpu_stats_fallback_ctx = if cpu_session_config.options().execution.collect_statistics {
             let mut fallback_config = cpu_session_config.clone();
@@ -241,7 +255,7 @@ impl TpcdsParityRunner {
         register_tpcds_tables_with_native_metadata(&cpu_ctx, root).await?;
         let cpu_contexts = (cpu_ctx, cpu_stats_fallback_ctx);
 
-        let backend = build_report_gpu_backend(optimizer_config, device_memory_limit)?;
+        let backend = build_report_gpu_backend(optimizer_config, device_memory_limit, host_spill_limit_bytes)?;
         let native = async {
             let builder = SessionStateBuilder::new_with_default_features()
                 .with_config(native_tpcds_session_config(native_session_config));

@@ -261,6 +261,7 @@ mod tests {
             worker_job_capacity: 2,
             device_capabilities: DeviceCapabilities::only(std::iter::empty::<DeviceCapability>()),
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
         })
         .unwrap();
         let capable = DeviceResourceProfile::resolve(DeviceResourceEnvelope {
@@ -275,6 +276,7 @@ mod tests {
             worker_job_capacity: 2,
             device_capabilities: DeviceCapabilities::only([DeviceCapability::new("test_operator")]),
             cache_cap_bytes: 0,
+            host_spill_limit_bytes: 0,
         })
         .unwrap();
 

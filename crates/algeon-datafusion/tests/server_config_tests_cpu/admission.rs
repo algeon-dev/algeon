@@ -143,6 +143,7 @@ memory_limit_bytes = 4096
 backend_reserve_bytes = 0
 default_query_limit_bytes = 512
 cache_cap_bytes = 0
+host_spill_limit_bytes = 0
 source_work_per_attempt = 2
 max_active_attempts = 2
 stream_pool_size = 6
@@ -156,6 +157,7 @@ memory_limit_bytes = 8192
 backend_reserve_bytes = 128
 default_query_limit_bytes = 1024
 cache_cap_bytes = 2048
+host_spill_limit_bytes = 8388608
 source_work_per_attempt = 1
 max_active_attempts = 1
 stream_pool_size = 2
@@ -175,6 +177,7 @@ install_telemetry = true
     assert_eq!(first.backend_reserve_bytes(), 0);
     assert_eq!(first.default_query_limit_bytes(), Some(512));
     assert_eq!(first.cache_cap_bytes(), 0);
+    assert_eq!(first.host_spill_limit_bytes(), 0);
     assert_eq!(first.source_work_per_attempt(), 2);
     assert_eq!(first.max_active_attempts(), 2);
     assert_eq!(first.installation_bounds().unwrap().stream_pool_size, 6);
@@ -185,6 +188,7 @@ install_telemetry = true
     assert_eq!(second.backend_reserve_bytes(), 128);
     assert_eq!(second.default_query_limit_bytes(), Some(1024));
     assert_eq!(second.cache_cap_bytes(), 2048);
+    assert_eq!(second.host_spill_limit_bytes(), 8_388_608);
     assert_eq!(second.source_work_per_attempt(), 1);
     assert_eq!(second.max_active_attempts(), 1);
     assert_eq!(second.installation_bounds().unwrap().stream_pool_size, 2);
@@ -213,6 +217,7 @@ fn shipped_stress_server_fixtures_parse_as_valid_server_config() {
         assert_eq!(serde_json::json!(limit_bytes), device["memory_limit_bytes"]);
         assert_eq!(serde_json::json!(server.backend_reserve_bytes()), device["backend_reserve_bytes"]);
         assert_eq!(serde_json::json!(server.cache_cap_bytes()), device["cache_cap_bytes"]);
+        assert_eq!(serde_json::json!(server.host_spill_limit_bytes()), device["host_spill_limit_bytes"]);
         assert_eq!(serde_json::json!(server.default_query_limit_bytes()), device["default_query_limit_bytes"]);
         assert_eq!(serde_json::json!(server.source_work_per_attempt()), device["source_work_per_attempt"]);
         assert_eq!(serde_json::json!(server.max_active_attempts()), device["max_active_attempts"]);

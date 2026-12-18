@@ -1109,6 +1109,7 @@ mod tests {
                 physical_total_bytes: None,
                 capacity_bytes: SIX_GIB.saturating_mul(2),
                 cache_cap_bytes: if enabled { SIX_GIB } else { Default::default() },
+                host_spill_limit_bytes: 0,
                 install_telemetry: true,
                 max_active_attempts: 1,
                 stream_pool_size: 1,

@@ -735,6 +735,15 @@ impl QueryError {
         self
     }
 
+    /// Retains the size of the allocation request that failed. The first size wins. It is typed
+    /// evidence for the memory a retry must find, never a wire fact.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn with_failed_allocation_bytes(mut self, bytes: u64) -> Self {
+        self.0.context.failed_allocation_bytes.get_or_insert(bytes);
+        self
+    }
+
     fn record_context_collisions(&mut self, candidate: &FailureContext) {
         let current = self.0.context.projection();
         for (key, value) in candidate.projection() {

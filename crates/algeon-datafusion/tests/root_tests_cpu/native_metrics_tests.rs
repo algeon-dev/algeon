@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 #[cfg(feature = "bench-support")]
 use algeon_datafusion::native_report::bench_support::NATIVE_TPCDS_PARITY_TSV_HEADER;
 use algeon_datafusion::{
@@ -44,6 +46,27 @@ fn query_metrics_count_retries_attempts_and_commits_separately() {
     assert_eq!(metrics.row_groups_committed, 2);
     assert_eq!(metrics.retry_count, 1);
     assert_eq!(metrics.retry_resource_exhausted_count, 2);
+}
+
+#[test]
+fn query_metrics_keep_host_pin_time_out_of_spill_time_and_sum_on_merge() {
+    let mut metrics = QueryMetrics::default();
+    metrics.record_host_spill(4096, Duration::from_millis(3), Duration::from_millis(40));
+    metrics.record_host_restore(1024, Duration::from_millis(2));
+    let mut other = QueryMetrics::default();
+    other.record_host_spill(2048, Duration::from_millis(1), Duration::ZERO);
+
+    metrics.merge_from(other);
+
+    assert_eq!(metrics.host_spilled_batches, 2);
+    assert_eq!(metrics.host_spilled_bytes, 6144);
+    assert_eq!(metrics.host_restored_bytes, 1024);
+    assert_eq!(metrics.host_spill_time, Duration::from_millis(4));
+    assert_eq!(metrics.host_restore_time, Duration::from_millis(2));
+    assert_eq!(metrics.host_pin_time, Duration::from_millis(40));
+    let json = metrics.to_json();
+    assert_eq!(json["metrics"]["host_spilled_bytes"]["value"], 6144);
+    assert_eq!(json["metrics"]["host_pin_time"]["value"], 40_000_000);
 }
 
 #[test]

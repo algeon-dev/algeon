@@ -28,7 +28,7 @@ use formatting::{
     write_native_memory_policy_metadata, write_tpch_dataset_metadata,
 };
 
-pub(super) const NATIVE_TPCH_BENCHMARK_TSV_HEADER: &str = "query_id\tplanning_outcome\tbounded_status\treason_code\tunsupported_category\tcapability_decision_rows\tcapability_compiled_graphs\tnative_candidate_shape_family\tpost_native_execution_path\trejected_before_execution\tcpu_runtime_started\tnative_runtime_started\truntime_outcome\tcpu_failure\tcpu_failure_code\tcpu_failure_kind\tcpu_failure_status\tcpu_failure_operation\tcpu_failure_facts\truntime_failure\truntime_failure_code\truntime_failure_kind\truntime_failure_status\truntime_failure_operation\truntime_failure_facts\tparity_status\tcpu_wall_ms\tnative_wall_ms\tcpu_planning_ms\tnative_planning_ms\tcpu_execution_ms\tnative_execution_ms\tcpu_wall_ms_samples\tnative_wall_ms_samples\tspeedup_vs_cpu\tcpu_output_batches\tnative_output_batches\tcpu_output_rows\tnative_output_rows\tcpu_output_bytes\tnative_output_bytes\tcpu_output_fingerprint\tnative_output_fingerprint\toutput_fingerprint\tgpu_resident_input_handoffs\thost_to_device_uploads\thost_to_device_uploaded_rows\thost_to_device_uploaded_bytes\tdevice_to_host_materializations\tdevice_to_host_materialized_rows\tdevice_to_host_materialized_bytes\tdevice_to_device_copies\tdevice_to_device_copied_bytes\tparquet_files\tparquet_bytes_known\trow_groups_selected\tread_columns\tresident_dataframe_peak_bytes\tallocator_high_water_bytes\tmax_task_observed_peak_bytes\tmax_task_retained_bytes\tgraph_runtime_rows\ttask_operator_rows\ttask_runtime_rows\tdynamic_filter_produced_count\tdynamic_filter_skipped_count\tdynamic_filter_applied_count\tdynamic_filter_row_groups_pruned\tdynamic_filter_source_bytes_pruned\tdynamic_filter_reader_predicate_rows_before\tdynamic_filter_reader_predicate_rows_after\tdynamic_filter_reader_predicate_rows_filtered\tdynamic_filter_post_decode_rows_before\tdynamic_filter_post_decode_rows_after\tdynamic_filter_post_decode_rows_filtered\tdynamic_filter_source_post_decode_rows_filtered\tdynamic_filter_filter_post_decode_rows_filtered\tdynamic_filter_join_probe_post_decode_rows_filtered\tdynamic_filter_post_decode_reduction_stage\tdynamic_filter_measured_reduction_status\tdynamic_filter_work_avoidance_status\tdynamic_filter_runtime_rows\ttask_high_water_rows\tpeak_memory_operator_class\tpeak_memory_operator_class_bytes\truntime_operator_class\truntime_operator_class_ms\tsource_predicate_pushdown_status\tpartitioned_join_count\tjoin_partitioning_status\taggregate_merge_status\tsource_chunks_planned\tsource_chunks_attempted\tsource_chunks_committed\tsource_chunks_retried\tsource_read_prefetches_started\tsource_read_prefetches_completed\tsource_read_prefetches_skipped\tsource_read_prefetches_abandoned\trow_groups_planned\trow_groups_committed\tpartial_aggregate_count\tpartial_aggregate_input_rows\tpartial_aggregate_rows\tpartial_aggregate_retained_bytes\tfinal_merge_attempts\tfinal_merge_levels\tfinal_merge_max_fan_in\tretry_count\tretry_resource_exhausted_count\thash_join_build_count\tfiltered_join_build_count\tone_shot_join_count\thash_join_hash_table_bytes\tfiltered_join_hash_table_bytes\tfiltered_join_probe_state_bytes\tmixed_join_size_data_bytes\tone_shot_join_index_bytes\tone_shot_join_materialization_bytes\tone_shot_join_output_bytes\tjoin_gather_map_bytes\taggregate_strategy_rows\tjoin_strategy_rows\tparquet_read_time_ms\tsource_read_time_ms\tsource_read_queue_wait_time_ms\toperator_time_ms\tchunk_operator_time_ms\tfinal_merge_time_ms\tfinal_sort_time_ms\tmaterialization_time_ms";
+pub(super) const NATIVE_TPCH_BENCHMARK_TSV_HEADER: &str = "query_id\tplanning_outcome\tbounded_status\treason_code\tunsupported_category\tcapability_decision_rows\tcapability_compiled_graphs\tnative_candidate_shape_family\tpost_native_execution_path\trejected_before_execution\tcpu_runtime_started\tnative_runtime_started\truntime_outcome\tcpu_failure\tcpu_failure_code\tcpu_failure_kind\tcpu_failure_status\tcpu_failure_operation\tcpu_failure_facts\truntime_failure\truntime_failure_code\truntime_failure_kind\truntime_failure_status\truntime_failure_operation\truntime_failure_facts\tparity_status\tcpu_wall_ms\tnative_wall_ms\tcpu_planning_ms\tnative_planning_ms\tcpu_execution_ms\tnative_execution_ms\tcpu_wall_ms_samples\tnative_wall_ms_samples\tspeedup_vs_cpu\tcpu_output_batches\tnative_output_batches\tcpu_output_rows\tnative_output_rows\tcpu_output_bytes\tnative_output_bytes\tcpu_output_fingerprint\tnative_output_fingerprint\toutput_fingerprint\tgpu_resident_input_handoffs\thost_to_device_uploads\thost_to_device_uploaded_rows\thost_to_device_uploaded_bytes\tdevice_to_host_materializations\tdevice_to_host_materialized_rows\tdevice_to_host_materialized_bytes\tdevice_to_device_copies\tdevice_to_device_copied_bytes\tparquet_files\tparquet_bytes_known\trow_groups_selected\tread_columns\tresident_dataframe_peak_bytes\tallocator_high_water_bytes\tmax_task_observed_peak_bytes\tmax_task_retained_bytes\tgraph_runtime_rows\ttask_operator_rows\ttask_runtime_rows\tdynamic_filter_produced_count\tdynamic_filter_skipped_count\tdynamic_filter_applied_count\tdynamic_filter_row_groups_pruned\tdynamic_filter_source_bytes_pruned\tdynamic_filter_reader_predicate_rows_before\tdynamic_filter_reader_predicate_rows_after\tdynamic_filter_reader_predicate_rows_filtered\tdynamic_filter_post_decode_rows_before\tdynamic_filter_post_decode_rows_after\tdynamic_filter_post_decode_rows_filtered\tdynamic_filter_source_post_decode_rows_filtered\tdynamic_filter_filter_post_decode_rows_filtered\tdynamic_filter_join_probe_post_decode_rows_filtered\tdynamic_filter_post_decode_reduction_stage\tdynamic_filter_measured_reduction_status\tdynamic_filter_work_avoidance_status\tdynamic_filter_runtime_rows\ttask_high_water_rows\tpeak_memory_operator_class\tpeak_memory_operator_class_bytes\truntime_operator_class\truntime_operator_class_ms\tsource_predicate_pushdown_status\tpartitioned_join_count\tjoin_partitioning_status\taggregate_merge_status\tsource_chunks_planned\tsource_chunks_attempted\tsource_chunks_committed\tsource_chunks_retried\tsource_read_prefetches_started\tsource_read_prefetches_completed\tsource_read_prefetches_skipped\tsource_read_prefetches_abandoned\trow_groups_planned\trow_groups_committed\tpartial_aggregate_count\tpartial_aggregate_input_rows\tpartial_aggregate_rows\tpartial_aggregate_retained_bytes\tfinal_merge_attempts\tfinal_merge_levels\tfinal_merge_max_fan_in\tretry_count\tretry_resource_exhausted_count\thost_spilled_batches\thost_spilled_bytes\thost_restored_bytes\thash_join_build_count\tfiltered_join_build_count\tone_shot_join_count\thash_join_hash_table_bytes\tfiltered_join_hash_table_bytes\tfiltered_join_probe_state_bytes\tmixed_join_size_data_bytes\tone_shot_join_index_bytes\tone_shot_join_materialization_bytes\tone_shot_join_output_bytes\tjoin_gather_map_bytes\taggregate_strategy_rows\tjoin_strategy_rows\tparquet_read_time_ms\tsource_read_time_ms\tsource_read_queue_wait_time_ms\toperator_time_ms\tchunk_operator_time_ms\tfinal_merge_time_ms\tfinal_sort_time_ms\tmaterialization_time_ms\thost_spill_time_ms\thost_restore_time_ms\thost_pin_time_ms";
 pub(super) const NATIVE_TPCH_BENCHMARK_TSV_COLUMNS: &[&str] = &[
     "query_id",
     "planning_outcome",
@@ -140,6 +140,9 @@ pub(super) const NATIVE_TPCH_BENCHMARK_TSV_COLUMNS: &[&str] = &[
     "final_merge_max_fan_in",
     "retry_count",
     "retry_resource_exhausted_count",
+    "host_spilled_batches",
+    "host_spilled_bytes",
+    "host_restored_bytes",
     "hash_join_build_count",
     "filtered_join_build_count",
     "one_shot_join_count",
@@ -161,6 +164,9 @@ pub(super) const NATIVE_TPCH_BENCHMARK_TSV_COLUMNS: &[&str] = &[
     "final_merge_time_ms",
     "final_sort_time_ms",
     "materialization_time_ms",
+    "host_spill_time_ms",
+    "host_restore_time_ms",
+    "host_pin_time_ms",
 ];
 
 #[derive(Debug, Clone)]
@@ -607,6 +613,9 @@ impl NativeTpchBenchmarkRow {
             self.metrics.final_merge_max_fan_in.to_string(),
             self.metrics.retry_count.to_string(),
             self.metrics.retry_resource_exhausted_count.to_string(),
+            self.metrics.host_spilled_batches.to_string(),
+            self.metrics.host_spilled_bytes.to_string(),
+            self.metrics.host_restored_bytes.to_string(),
             self.metrics.hash_join_build_count.to_string(),
             self.metrics.filtered_join_build_count.to_string(),
             self.metrics.one_shot_join_count.to_string(),
@@ -628,6 +637,9 @@ impl NativeTpchBenchmarkRow {
             optional_f64_text(self.timing_metrics.final_merge_time_ms),
             optional_f64_text(self.timing_metrics.final_sort_time_ms),
             optional_f64_text(self.timing_metrics.materialization_time_ms),
+            optional_f64_text(self.timing_metrics.host_spill_time_ms),
+            optional_f64_text(self.timing_metrics.host_restore_time_ms),
+            optional_f64_text(self.timing_metrics.host_pin_time_ms),
         ];
         fields.into_iter().collect()
     }
@@ -857,6 +869,9 @@ pub(super) struct NativeTpchTimingMetrics {
     pub(super) final_merge_time_ms: Option<f64>,
     pub(super) final_sort_time_ms: Option<f64>,
     pub(super) materialization_time_ms: Option<f64>,
+    pub(super) host_spill_time_ms: Option<f64>,
+    pub(super) host_restore_time_ms: Option<f64>,
+    pub(super) host_pin_time_ms: Option<f64>,
 }
 
 impl NativeTpchTimingMetrics {
@@ -870,6 +885,9 @@ impl NativeTpchTimingMetrics {
             final_merge_time_ms: metric_duration_ms(metrics, "final_merge_time"),
             final_sort_time_ms: metric_duration_ms(metrics, "final_sort_time"),
             materialization_time_ms: metric_duration_ms(metrics, "materialization_time"),
+            host_spill_time_ms: metric_duration_ms(metrics, "host_spill_time"),
+            host_restore_time_ms: metric_duration_ms(metrics, "host_restore_time"),
+            host_pin_time_ms: metric_duration_ms(metrics, "host_pin_time"),
         }
     }
 
@@ -886,6 +904,9 @@ impl NativeTpchTimingMetrics {
             final_merge_time_ms: mean_optional_f64(values.iter().map(|metrics| metrics.final_merge_time_ms)),
             final_sort_time_ms: mean_optional_f64(values.iter().map(|metrics| metrics.final_sort_time_ms)),
             materialization_time_ms: mean_optional_f64(values.iter().map(|metrics| metrics.materialization_time_ms)),
+            host_spill_time_ms: mean_optional_f64(values.iter().map(|metrics| metrics.host_spill_time_ms)),
+            host_restore_time_ms: mean_optional_f64(values.iter().map(|metrics| metrics.host_restore_time_ms)),
+            host_pin_time_ms: mean_optional_f64(values.iter().map(|metrics| metrics.host_pin_time_ms)),
         }
     }
 }

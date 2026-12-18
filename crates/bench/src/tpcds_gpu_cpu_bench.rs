@@ -52,7 +52,7 @@ use report::{NativeTimingMetrics, TSV_HEADER, print_metadata, print_progress, pr
 pub async fn run() -> Result<(), Box<dyn Error>> {
     let cfg = BenchConfig::from_env()?;
     eprintln!(
-        "[tpcds_gpu_cpu_bench] engine={} root={} queries={} warmups={} iterations={} native_profile={} native_device_budget_bytes={} native_max_source_chunk_bytes={} native_max_row_groups_per_chunk={} native_source_chunk_planning_mode={} relational_execution={}",
+        "[tpcds_gpu_cpu_bench] engine={} root={} queries={} warmups={} iterations={} native_profile={} native_device_budget_bytes={} native_host_spill_limit_bytes={} native_max_source_chunk_bytes={} native_max_row_groups_per_chunk={} native_source_chunk_planning_mode={} relational_execution={}",
         cfg.engine.as_str(),
         cfg.root.display(),
         cfg.queries.iter().map(|q| q.id).collect::<Vec<_>>().join(","),
@@ -60,6 +60,7 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         cfg.iterations,
         cfg.native_profile.profile_name,
         cfg.native_profile.device_budget_bytes,
+        cfg.native_profile.host_spill_limit_bytes,
         cfg.native_profile.max_source_chunk_bytes,
         cfg.native_profile.max_row_groups_per_chunk,
         cfg.native_profile.source_chunk_planning_mode.as_str(),

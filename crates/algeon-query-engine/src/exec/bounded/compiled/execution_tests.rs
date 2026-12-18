@@ -110,7 +110,7 @@ fn projection_outputs(expressions: Vec<Expr>, schema: Arc<Schema>) -> Vec<Projec
 }
 
 mod final_aggregate_fanout;
-mod fixtures_parquet;
+pub(in crate::exec::bounded) mod fixtures_parquet;
 #[expect(dead_code, reason = "fixture constructors cover more plan shapes than these cases use")]
 mod fixtures_plans;
 mod gpu_execution;
