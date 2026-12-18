@@ -84,8 +84,8 @@ enters a selection that does not name `nvml`. Its isolated suite is
 
 `ci/nextest_gpu_lock.sh` is the nextest run-wrapper that every test runs
 through (configured in `.config/nextest.toml`): it takes `/tmp/cudf-gpu.lock`
-shared for the `gpu` test group and exclusive for `gpu-exclusive`, and takes
-nothing for a CPU test. Its self-test is
+shared for the `gpu` test group and exclusive for `gpu-exclusive`. CPU tests
+run without the lock and with CUDA devices hidden. Its self-test is
 `ci/tests/check_nextest_gpu_lock_tests.sh`.
 
 `ci/check_third_party_data.py` runs in the policy phase. It confines the CC
@@ -96,11 +96,10 @@ or fixture trees. The contract lives in
 [Third-party data](test-harness.md#third-party-data); its fault-injection
 suite is `python3 scripts/ci/tests/check_third_party_data_tests.py`.
 
-`ci/check_test_layout.py` checks the test layout contract in the policy phase.
-The full gate repeats it in `orphan-sources` after clippy, using only the
-compiler artifacts named by that run's all-feature and feature-off JSON
-streams. It reports uncovered tracked workspace Rust files and missing
-current dep-info. Its fault-injection suite is
+`ci/check_test_layout.py` runs once. In `--fast` it checks layout during
+`policy-scripts`. In the other modes `orphan-sources` checks layout and
+source coverage together using the current clippy artifact streams. Missing
+dep-info and uncovered tracked Rust files fail the check. Its isolated suite is
 `python3 scripts/ci/tests/check_test_layout_tests.py`; the contract lives in
 [Test layout](test-harness.md#test-layout).
 
@@ -109,12 +108,14 @@ configuration such as `.config/nextest.toml` (the only test-lane source)
 remains at the location expected by that tool. When moving or adding a
 script, update this map and all callers in the same change.
 
-Duplicate-code and prose checks use two tools. Deslop provides advisory
-code-similarity queries through MCP and repository scans through its CLI;
-the authoring rules live in the root [AGENTS.md](../AGENTS.md#deslop).
-`ci/check_prose_slop.sh` checks prohibited wording, em dashes and Markdown
-front matter in the policy phase. Its self-test is
-`ci/tests/check_prose_slop_tests.sh`.
+Use [deslopify](../.agents/skills/deslopify/SKILL.md) for code and test
+reviews. It requires no external similarity service.
+`ci/check_prose_slop.sh` checks wording and Markdown front matter under
+`website/docs`, in agent instructions and skills, and in the
+[domain writing guide](../.config/policies/algeon_domain_anti_slop.md).
+Use `--staged` to read the index, `--changed` for tracked working-tree
+changes against HEAD, or pass paths to include new documents. Its self-test
+is `ci/tests/check_prose_slop_tests.sh`.
 
 `check_all.sh` runs the full pre-merge gate without arguments, or accepts
 `--fast` for a partial edit loop (policy checks, rustfmt, and CPU tests) or

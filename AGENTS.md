@@ -1,67 +1,25 @@
-# AGENTS.md
+# Working in Algeon
 
-Before editing, read the applicable `AGENTS.md` files along each target path,
-including nested guidance not loaded at startup. Each component's `AGENTS.md`
-under `components/` points to the documents that own its contracts. For
-build, CI, or packaging maintenance (including configuration outside
-`scripts/`), also read
-[scripts/AGENTS.md](scripts/AGENTS.md).
+Read the `AGENTS.md` files along each target path before editing. Component
+guides link to native and safety contracts. For build, CI or packaging work
+anywhere in the checkout, also read [scripts/AGENTS.md](scripts/AGENTS.md).
 
-## Working principles
-
-- Fix gaps in the owning abstraction or contract, including component runtime,
-  interop, FFI, and native discovery; avoid adapter or algorithm workarounds.
-- Preserve unrelated edits, submodule state, generated output, caches, native
-  build trees, public behavior, and contract tests unless the task changes them.
-  Avoid opportunistic cleanup and native rebuilds outside the task.
-- Start with the smallest working end-to-end version; add capabilities while
-  keeping the product working.
-- Prefer the smallest change that fully solves the requirement. Check existing
-  capabilities and types before adding dependencies or parallel paths. Reuse
-  or consolidate within scope, with one truth source; ask only for an
-  unrequested public-contract change or expansion of scope.
-- Add abstractions, configuration, or defensive branches only for supported
-  inputs, failure modes, or invariants. Remove redundant paths only after
-  confirming no supported caller or contract requires them.
-- Before adding an operator, identify its allocation, facts, lifetime,
-  diagnostics and test owners in existing code. Ask for clarification only
-  when unresolved ownership affects the contract.
-
-## Comments
-
-- Omit comments that only narrate code. Comment non-obvious rationale,
-  invariants, safety constraints, external quirks, or business rules the code
-  cannot express.
-- Public API documentation describes observable contracts, not incidental
-  implementation details.
-- An explicit `drop()` in production code needs a one-line comment on why the
-  value cannot wait until end of scope (lock window, re-entrancy, `RefCell`
-  re-borrow); otherwise delete the `drop()`. Test code is exempt.
-
-## Technical writing and anti-slop
-
-- Name specific conditions, hardware constraints, or user inputs; never
-  attribute human actions, consciousness, or feelings to algorithms, data, or
-  compilers.
-- Do not use em-dashes in comments or technical documentation, generic
-  adjective triplets, theatrical binary contrasts, or colon reveals.
-- Vary sentence length and shape.
-- Every paragraph must advance a concrete invariant, benchmark number,
-  architectural boundary, or API contract. Delete any sentence that functions
-  purely as ungrounded promotional uplift.
-- Omit conversational filler, flattery, and apologies. State changed files,
-  line ranges, non-obvious rationale, verification commands and outcomes, and
-  open technical decisions directly.
-- Before writing about the GPU query engine, physical optimization, or CUDA
-  memory allocation, read and follow
-  [`.config/policies/algeon_domain_anti_slop.md`](.config/policies/algeon_domain_anti_slop.md).
+- Trace the behavior from a caller to its owner. Fix runtime, interop, FFI
+  and discovery gaps there. Before adding an operator, locate the owners of
+  its allocation, facts, lifetime, diagnostics and tests.
+- Start with a working end-to-end change. Reuse existing capabilities before
+  adding dependencies, flags or fallback paths. Each branch needs a supported
+  input or failure mode. Check callers before deleting a path.
+- Preserve unrelated edits, submodule state, generated output and build
+  caches. Never clean or rebuild native trees as a troubleshooting shortcut.
+- Ask before expanding scope or changing an unrequested public contract.
+  Follow [AI-assisted contributions](CONTRIBUTING.md#ai-assisted-contributions)
+  when preparing changes for review.
 
 ## Contract sources
 
-Read the linked sections before changing the corresponding area. These linked
-sources own the design and behavior contracts; update the owner
-document, implementation and affected tests together when a contract changes.
-Keep other guidance as links to those definitions, without duplicate contracts.
+Read the rows that apply. Change the owner document, implementation and
+affected tests together. Link to a contract wherever else it is needed.
 
 | Task | Required source |
 | --- | --- |
@@ -79,7 +37,7 @@ Machine-readable configuration and owner-crate constants/rustdoc define exact
 values and API signatures. Reconcile discrepancies with the linked contracts
 before changing behavior; drafts, blog posts and examples are not normative.
 
-## Imports
+## Rust conventions
 
 - Place each import with the code that consumes it and gate it with that
   code's `cfg`. Production imports go in the file's top `use` block. Imports
@@ -96,32 +54,36 @@ before changing behavior; drafts, blog posts and examples are not normative.
 - Inline paths are otherwise limited to visibility qualifiers, attributes,
   doc links, calls through imported modules, sibling private modules and enum
   translation matches.
+- Explain non-obvious invariants, safety constraints and external quirks in
+  comments. Document observable behavior in public rustdoc. Each explicit
+  production `drop()` needs a line explaining why scope exit is too late.
+
+## Deslop
+
+Use [deslopify](.agents/skills/deslopify/SKILL.md) for simplification reviews,
+test consolidation or prose cleanup. A survey is read-only unless the request
+includes implementation. Keep technical claims tied to inputs and evidence.
+Avoid em dashes, slogans and human intentions attributed to software.
+For GPU execution, physical optimization or CUDA memory, read the
+[domain writing guide](.config/policies/algeon_domain_anti_slop.md).
 
 ## Validation
 
-Repository skills live under `.agents/skills/`. Use
-[algeon-validation](.agents/skills/algeon-validation/SKILL.md) to select
-checks, diagnose failures and report results. Ordinary implementation work
-finishes once the focused lint and behavior tests for the affected contracts
-pass. Run the full gate only for pre-merge validation or an explicit request.
-Read-only reviews and prose-only edits need no Cargo or GPU checks unless
-requested. `bash scripts/dev/clean_target_artifacts.sh` only reports
-removable build artifacts; cleanup is never implicit.
+Use [algeon-validation](.agents/skills/algeon-validation/SKILL.md) to select
+checks and diagnose failures. Stop after focused lint and behavior tests
+pass. Reserve the full gate for pre-merge validation or an explicit request.
+Reviews and prose-only changes need no Cargo or GPU checks unless requested.
+Report evidence, gaps and open decisions. Cleanup requires separate approval;
+`bash scripts/dev/clean_target_artifacts.sh` alone only reports candidates.
 
 ## Writing tests
 
-- Prefer extending existing coverage at the behavior boundary before creating
-  new tests.
-- Add tests for realistic observable regressions, non-trivial invariants or
-  boundaries, and concrete bugs. Code changing or coverage increasing is not
-  sufficient justification by itself.
-- Do not test what the type system guarantees or mirror literals, mappings,
-  obvious control flow, implementation details, or removed features unless
-  absence is itself a contract.
-- For concurrency, prefer deterministic coordination or controlled scheduling
-  over sleeps when practical.
-- A new test must fail when the code under test is reverted; if it does not,
-  delete it.
+- Extend the closest behavior test. Preserve distinct inputs, error kinds,
+  feature coverage and isolation when merging cases. Coordinate concurrent
+  tests with events or controlled scheduling where possible.
+- Require a concrete regression or invariant. Skip type guarantees, private
+  representations and literal copies of the implementation. Keep a new test
+  only if reverting the change makes it fail.
 
 ## Public contracts
 

@@ -7,12 +7,13 @@
 
 use std::{
     fs::File,
+    ops::Range,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
 };
 
 use arrow::{
-    array::{ArrayRef, Float64Array, Int32Array, Int64Array, UInt8Array},
+    array::{Array, ArrayRef, Float64Array, Int32Array, Int64Array, UInt8Array},
     datatypes::{DataType as ArrowDataType, Field, Schema},
     record_batch::RecordBatch,
 };
@@ -219,35 +220,46 @@ fn int64(values: impl Iterator<Item = i64>) -> ArrayRef {
     Arc::new(Int64Array::from_iter_values(values))
 }
 
-/// Rows of the Int64 columns `names`, in the order of `batch`. NULL reads as `None`.
-fn rows_in_order(batch: &RecordBatch, names: &[&str]) -> Vec<Vec<Option<i64>>> {
-    let columns = names
-        .iter()
-        .map(|name| {
-            let column = batch.column_by_name(name).expect("output column");
-            column.as_any().downcast_ref::<Int64Array>().expect("int64 output").iter().collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    (0..batch.num_rows()).map(|row| columns.iter().map(|column| column[row]).collect()).collect()
+fn int64_column<'batch>(batch: &'batch RecordBatch, name: &str) -> &'batch Int64Array {
+    let column = batch.column_by_name(name).expect("output column");
+    column.as_any().downcast_ref::<Int64Array>().expect("int64 output")
 }
 
-fn sorted_rows(batches: &[RecordBatch], names: &[&str]) -> Vec<Vec<Option<i64>>> {
-    let mut rows = batches.iter().flat_map(|batch| rows_in_order(batch, names)).collect::<Vec<_>>();
+fn non_null_rows<const WIDTH: usize>(batch: &RecordBatch, names: [&str; WIDTH]) -> impl Iterator<Item = [i64; WIDTH]> {
+    let columns = names.map(|name| {
+        let column = int64_column(batch, name);
+        assert_eq!(column.null_count(), 0, "NULL in {name}");
+        column.values()
+    });
+    (0..batch.num_rows()).map(move |row| columns.map(|column| column[row]))
+}
+
+fn sorted_rows<const WIDTH: usize>(batches: &[RecordBatch], names: [&str; WIDTH]) -> Vec<[i64; WIDTH]> {
+    let mut rows = batches.iter().flat_map(|batch| non_null_rows(batch, names)).collect::<Vec<_>>();
     rows.sort_unstable();
     rows
 }
 
-/// Sorted values of one Int64 column without NULLs.
-fn values(batches: &[RecordBatch], name: &str) -> Vec<i64> {
-    let mut values = batches
-        .iter()
-        .flat_map(|batch| {
-            let column = batch.column_by_name(name).expect("output column");
-            column.as_any().downcast_ref::<Int64Array>().expect("int64 output").values().to_vec()
-        })
-        .collect::<Vec<_>>();
-    values.sort_unstable();
-    values
+fn assert_dense_rows<'batch, const WIDTH: usize>(
+    batches: impl IntoIterator<Item = &'batch RecordBatch>,
+    names: [&str; WIDTH],
+    keys: Range<i64>,
+    expected: impl Fn(i64) -> [i64; WIDTH],
+) {
+    let mut seen = vec![false; (keys.end - keys.start) as usize];
+    for batch in batches {
+        for row in non_null_rows(batch, names) {
+            let key = row[0];
+            assert!(keys.contains(&key), "key {key} outside {keys:?}");
+            let present = &mut seen[(key - keys.start) as usize];
+            assert!(!*present, "duplicate key {key}");
+            *present = true;
+            assert_eq!(row, expected(key), "{names:?} at key {key}");
+        }
+    }
+    if let Some(missing) = seen.iter().position(|present| !present) {
+        panic!("missing key {}", keys.start + missing as i64);
+    }
 }
 
 /// Frame `index` of a pair stream in which every frame holds the same `FRAME_ROWS` pairs, 16 MB.
@@ -257,8 +269,7 @@ fn pair_frame(case: &Case) -> RecordBatch {
 }
 
 fn assert_each_pair_once(batches: &[RecordBatch]) {
-    assert_eq!(values(batches, "src"), (0..FRAME_ROWS).collect::<Vec<_>>());
-    assert_eq!(values(batches, "dst"), (1_000_000_000..1_000_000_000 + FRAME_ROWS).collect::<Vec<_>>());
+    assert_dense_rows(batches, ["src", "dst"], 0..FRAME_ROWS, |key| [key, key + 1_000_000_000]);
 }
 
 /// Twelve 16 MB frames are pulled before the first one is cut, and need two partitions of the
@@ -337,10 +348,7 @@ fn partitions_are_sized_for_the_wider_of_input_and_partial_state() {
         .collect();
     let output = case.aggregate_stream(&mut fixture.attempt(), batches, frames * FRAME_ROWS);
     assert_eq!(fixture.partial_facts("group_key", "source_adjacent_partition_count"), ["2", "2"]);
-    let keys = (0..frames * FRAME_ROWS).collect::<Vec<_>>();
-    for column in ["k", "s0", "s3"] {
-        assert_eq!(values(&output, column), keys);
-    }
+    assert_dense_rows(&output, ["k", "s0", "s1", "s2", "s3"], 0..frames * FRAME_ROWS, |key| [key; 5]);
 }
 
 /// A join declares its probe rows and can return far fewer. The frames that may wait uncharged,
@@ -375,10 +383,10 @@ fn repeated_keys_are_reduced_per_frame_and_merged() {
     let expected = (0..4)
         .map(|key| {
             let group = (0..all_rows).filter(|row| row % 4 == key);
-            vec![Some(key), Some(group.clone().sum()), Some(group.count() as i64)]
+            [key, group.clone().sum(), group.count() as i64]
         })
         .collect::<Vec<_>>();
-    assert_eq!(sorted_rows(&output, &["k", "total", "n"]), expected);
+    assert_eq!(sorted_rows(&output, ["k", "total", "n"]), expected);
     assert_eq!(fixture.partial_facts("local_reduction", "output_group_count"), ["4", "4", "4"]);
     assert_eq!(fixture.merge_aggregate_count(), 1);
 }
@@ -425,9 +433,9 @@ fn grouping_sets_merge_rolled_up_groups_across_input_partitions() {
         let ids = ids.as_any().downcast_ref::<UInt8Array>().expect("uint8 grouping id").clone();
         let means = batch.column_by_name("mean").expect("mean");
         let means = means.as_any().downcast_ref::<Float64Array>().expect("float64 mean").clone();
-        let columns = rows_in_order(batch, &["k", "tag", "total", "n"]);
-        for (row, columns) in columns.into_iter().enumerate() {
-            let [k, tag, total, n] = columns[..] else { panic!("four columns") };
+        let columns = ["k", "tag", "total", "n"].map(|name| int64_column(batch, name));
+        for row in 0..batch.num_rows() {
+            let [k, tag, total, n] = columns.map(|column| column.is_valid(row).then(|| column.value(row)));
             let (total, n) = (total.expect("sum"), n.expect("count"));
             assert_eq!(means.value(row), total as f64 / n as f64);
             if ids.value(row) == 0 {
@@ -479,7 +487,7 @@ fn a_large_frame_is_aggregated_by_partition_without_a_merge() {
     )
     .expect("partitioned aggregate");
     let output = download(&mut execution, output);
-    assert_eq!(values(&output, "k"), (0..distinct_keys).collect::<Vec<_>>());
+    assert_dense_rows(&output, ["k"], 0..distinct_keys, |key| [key]);
     assert_eq!(fixture.partial_facts("group_key", "source_adjacent_partition_count"), ["2", "2"]);
     assert_eq!(fixture.merge_aggregate_count(), 0);
 }
@@ -518,8 +526,7 @@ impl<'a> StateMerge<'a> {
         self.states.push(&mut self.execution, states).expect("state slice");
     }
 
-    /// `(partition, sorted rows)` of every merged and finalized partition.
-    fn finish(mut self) -> Vec<(usize, Vec<Vec<Option<i64>>>)> {
+    fn finish(mut self) -> Vec<(usize, RecordBatch)> {
         let merged = self.states.into_merged(&mut self.execution).expect("merged states");
         let target = self.case.target();
         merged
@@ -529,14 +536,28 @@ impl<'a> StateMerge<'a> {
                 let state = state.pin(self.execution.metrics()).expect("pinned state").frame().clone();
                 let output = finalize_merged_state(&mut self.execution, &target, state).expect("output rows");
                 let batch = output.frame.frame().to_record_batch().expect("output download");
-                (partition, sorted_rows(&[batch], &["k", "total", "low", "high", "n"]))
+                (partition, batch)
             })
             .collect()
     }
 }
 
-fn merged_row(key: i64, copies: i64) -> Vec<Option<i64>> {
-    [key, key * copies, key, key, copies].map(Some).to_vec()
+const STATE_COLUMNS: [&str; 5] = ["k", "total", "low", "high", "n"];
+
+fn merged_row(key: i64, copies: i64) -> [i64; 5] {
+    [key, key * copies, key, key, copies]
+}
+
+fn assert_overlapping_slices(merged: &[(usize, RecordBatch)], partitions: usize, half: i64) {
+    assert_eq!(merged.len(), partitions);
+    for (index, (partition, batch)) in merged.iter().enumerate() {
+        assert_eq!(*partition, index);
+        let first = index as i64 * 4 * half;
+        let overlap = first + half..first + 3 * half;
+        assert_dense_rows([batch], STATE_COLUMNS, first..first + 4 * half, |key| {
+            merged_row(key, if overlap.contains(&key) { 2 } else { 1 })
+        });
+    }
 }
 
 /// A lone slice of a partition has unique keys and needs no merge aggregate. Two slices of one
@@ -547,8 +568,13 @@ fn only_partitions_with_several_slices_run_a_merge_aggregate() {
     merge.push(0, &partial_state([1, 3]));
     merge.push(2, &partial_state([2, 4]));
     merge.push(2, &partial_state([4, 6]));
+    let merged = merge
+        .finish()
+        .into_iter()
+        .map(|(partition, batch)| (partition, sorted_rows(&[batch], STATE_COLUMNS)))
+        .collect::<Vec<_>>();
     assert_eq!(
-        merge.finish(),
+        merged,
         vec![
             (0, vec![merged_row(1, 1), merged_row(3, 1)]),
             (2, vec![merged_row(2, 1), merged_row(4, 2), merged_row(6, 1)]),
@@ -575,11 +601,8 @@ fn slices_below_one_target_fold_once_while_the_share_holds_them() {
         for start in [0, half, 2 * half] {
             merge.push(0, &partial_state(start..start + slice_rows));
         }
-        let expected = (0..4 * half)
-            .map(|key| merged_row(key, if (half..3 * half).contains(&key) { 2 } else { 1 }))
-            .collect::<Vec<_>>();
         let case = format!("share taken: {share_taken}, HOST limit: {host_spill_limit}");
-        assert!(merge.finish() == vec![(0, expected)], "{case}");
+        assert_overlapping_slices(&merge.finish(), 1, half);
         assert_eq!(fixture.merge_aggregate_count(), merge_aggregates, "{case}");
         assert_eq!(fixture.metrics.snapshot().host_spilled_batches, 0, "{case}");
     }
@@ -600,17 +623,7 @@ fn states_that_outgrow_the_grant_wait_in_host_memory_and_come_back() {
             merge.push(partition, &partial_state(start..start + slice_rows));
         }
     }
-    let expected = (0..partitions)
-        .map(|partition| {
-            let first = partition as i64 * 4 * half;
-            let rows = (first..first + 4 * half)
-                .map(|key| merged_row(key, if (first + half..first + 3 * half).contains(&key) { 2 } else { 1 }))
-                .collect::<Vec<_>>();
-            (partition, rows)
-        })
-        .collect::<Vec<_>>();
-
-    assert!(merge.finish() == expected);
+    assert_overlapping_slices(&merge.finish(), partitions, half);
     let metrics = fixture.metrics.snapshot();
     assert!(metrics.host_spilled_bytes > 0 && metrics.host_restored_bytes > 0, "{metrics:?}");
     let usage = fixture.context.attempt_batches().usage();
@@ -636,11 +649,10 @@ fn a_partition_that_outgrows_its_target_is_cut_again() {
 
     let merged = merge.finish();
     assert!(merged.iter().all(|(partition, _)| *partition < partition_count));
-    let mut merged = merged.into_iter().flat_map(|(_, rows)| rows).collect::<Vec<_>>();
-    merged.sort_unstable();
-    let expected =
-        (0..3 * slice_rows).map(|key| merged_row(key, if key % 1000 == 0 { 2 } else { 1 })).collect::<Vec<_>>();
-    assert!(merged == expected, "{} merged groups of {}", merged.len(), expected.len());
+    let batches = merged.iter().map(|(_, batch)| batch);
+    assert_dense_rows(batches, STATE_COLUMNS, 0..3 * slice_rows, |key| {
+        merged_row(key, if key % 1000 == 0 { 2 } else { 1 })
+    });
 }
 
 /// A cut for a higher partition count that fails leaves every state stored: here the first state
@@ -916,7 +928,11 @@ fn aggregate_repeated_keys(keys: usize, repeats: usize, budget_mib: u64) -> Fixt
     let output = download(&mut execution, output);
     std::fs::remove_file(&path).expect("source file removal");
     assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), keys);
-    assert!(values(&output, "total").iter().all(|total| *total == repeats as i64));
+    for batch in &output {
+        let totals = int64_column(batch, "total");
+        assert_eq!(totals.null_count(), 0);
+        assert!(totals.values().iter().all(|total| *total == repeats as i64));
+    }
     fixture
 }
 

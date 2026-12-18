@@ -170,8 +170,14 @@ fn build_production_shim(
 }
 
 /// Shared CMake configuration for the primary and any sibling production
-/// shim build: opt-in linting and the CUDA static runtime selection.
+/// shim build.
 fn configure_common(config: &mut cmake::Config, manifest_dir: &Path) {
+    let architectures = env::var("CMAKE_CUDA_ARCHITECTURES").or_else(|_| env::var("CUDAARCHS")).unwrap_or_default();
+    let architectures = match architectures.as_str() {
+        "" | "native" => "NATIVE",
+        selection => selection,
+    };
+    config.define("CMAKE_CUDA_ARCHITECTURES", architectures);
     let clang_lint = build_support::cmake::normalized_cmake_bool_from_env("CUDF_RUST_CLANG_LINT")
         .unwrap_or_else(|error| panic!("{error}"));
     config.define("CUDF_RUST_ENABLE_CLANG_TIDY", clang_lint.unwrap_or("OFF"));
