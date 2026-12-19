@@ -31,9 +31,17 @@ only when crossing a layer boundary.
 - Fix a missing classification at its owner. If a cuDF or cuGraph error lacks
   the typed information Algeon needs, extend the owning component crate. The
   adapter does not parse its message.
-- Ordinary DataFusion errors that carry no Algeon identity, and transport
-  errors below the server, keep their own policies. Nothing in the adapter or
-  server upgrades them to Algeon errors.
+- In-process, ordinary DataFusion errors carry no Algeon adapter identity:
+  `find_algeon_error()` and `QueryFailure::algeon_error()` return `None`, and
+  the original `DataFusionError` stays unchanged. At presentation boundaries
+  (`QueryFailure::code()` and the built-in Flight SQL server), Algeon
+  classifies ordinary DataFusion errors into public codes such as
+  `datafusion_planning` or `field_not_found`, and Flight emits
+  `x-algeon-error-*` metadata on the resulting gRPC status. Receiving
+  `x-algeon-error-code` therefore proves server classification, not that an
+  Algeon adapter error was in the original chain.
+- Transport errors below the server carry no `x-algeon-*` metadata and keep
+  the client's transport policy.
 - Protocol policy outside the built-in server belongs to the host application.
 
 A native candidate declined during standard physical planning is not an
@@ -89,10 +97,14 @@ There is deliberately no blanket conversion in the other direction.
 `QueryResult<T>` is for application code. `QueryFailure` accepts an adapter
 error through that same `External` conversion, or a DataFusion error unchanged.
 It projects a code for both using the existing classifier without Flight's DDL
-context. This does not give a foreign error an adapter identity. `Error::find`
-searches standard error chains and DataFusion collections with the same bounds
-as `find_algeon_error`. `Error::native_error` borrows the immediate native
-source without changing its classification.
+context. This does not give a foreign error an adapter identity
+(`algeon_error()` returns `None`). The built-in Flight SQL server applies the
+same classifier with DDL context when converting a plain `DataFusionError` to a
+gRPC status with `x-algeon-error-*` metadata, while keeping the `DataFusionError`
+as the internal source. `Error::find` searches standard error chains and
+DataFusion collections with the same bounds as `find_algeon_error`.
+`Error::native_error` borrows the immediate native source without changing its
+classification.
 
 Correlation validation names `query_id` or `trace_context` and the failed
 condition, including the UTF-8 byte limit for oversized values. The runtime
@@ -121,20 +133,32 @@ an active attempt cannot retroactively wait for admission queue capacity.
 The sealed `QueryAttemptReport::retry_advice` is the authoritative recovery
 signal for an attempted query. It is derived only after terminal outcome, GPU
 cleanup, capacity disposition, device health, native-fault isolation and
-resource evidence are committed.
+resource evidence are committed. Backend health checks (`BackendUnhealthy`,
+`Unknown` fault isolation, or a primary failure with reason `backend_unhealthy`)
+take precedence over the terminal outcome, including `Succeeded`, cancellation,
+drop, panic or other failures. Each `AttemptRetryRecovery` determines one
+canonical `AttemptRetryPrerequisite` (read through `recovery()` and
+`prerequisite()`); serialized projections still emit both fields and reject
+inconsistent pairs on deserialization.
 
 | Evidence in the sealed report | Advice it can give |
 | --- | --- |
-| Queue evidence | Back off. |
-| An exact reservation or allocation limit | Change the configuration. |
-| Proven device-local quarantine | Use another eligible device. |
-| Unknown isolation | Recover the backend. |
-| Missing evidence | Indeterminate. |
+| Admission queue full, queue wait elapsed or memory grant wait timed out (`ServiceOverloaded`) | `Backoff` (`CapacityAvailable`). |
+| An exact reservation or allocation limit | `ChangeConfiguration` (`ConfigurationChanged`). |
+| Proven device-local quarantine | `RetryAnotherEligibleDevice` (`QuarantinedDeviceAndEligibleAlternate`) when an alternate device is eligible, `DoNotRetry` when none is eligible, or `Indeterminate` when eligibility evidence is unavailable. |
+| Unknown isolation | `RecoverBackend` (`BackendRecovered`), including after a succeeded query whose cleanup isolation could not be established. |
+| Missing evidence | `Indeterminate` (`EvidenceUnavailable`). |
 
-The engine never retries from this advice. A caller satisfies the paired
-prerequisite and submits a new attempt. Cancellation, drop and panic do not
-become retries, and a transport delivery failure does not rewrite the sealed
-attempt outcome.
+If backend recovery is unnecessary, success yields `NoRetryNeeded` and
+cancellation, drop or panic yields `DoNotRetry`. A transport delivery failure
+does not change the sealed attempt outcome.
+
+The engine never retries from this advice. Before resubmitting a failed
+attempt, satisfy the paired prerequisite, account for any stream batches
+already delivered and verify idempotency for operations with side effects.
+A rejected start, setup failure or planning failure before an attempt starts
+produces no attempt report. Without that report, stop automatic resubmission
+even if `sealed=true` or `status=temporary`.
 
 ## Disclosure model {/* #disclosure-model */}
 
@@ -161,8 +185,9 @@ and tests compare each surface on its own terms, never as equal strings.
   operational classifications.
 - Native facts are raw at the adapter too, with two exceptions that
   `from_native` copies into the log-safe projection: the byte counts of a
-  memory failure, when they parse as integers, and `rapids_library`, whose
-  value each RAPIDS library wrapper writes from a closed vocabulary.
+  memory failure (carried as typed integers from `FailureContext`, or validated
+  once on ingestion for raw string facts) and `rapids_library`, whose value
+  each RAPIDS library wrapper writes from a closed vocabulary.
 - `Error::message()` never carries blocking text or caller column names.
   `blocking_kind` is a log-safe fact next to `reason`, and so is the `rule`
   of a plan-validation rejection.
@@ -205,8 +230,9 @@ error carries them:
 
 - Each key is the fact name with `x-algeon-` prepended and each `_` written as
   `-`, for example `x-algeon-requested-allocation-bytes`.
-- Operation values are code identifiers. Byte values are re-rendered from a
-  parsed integer, and a fact that is not a number is omitted.
+- Operation values are code identifiers. Byte values are formatted from the
+  adapter's typed memory diagnostics; a raw `with_fact` value that is not an
+  unsigned integer is rejected on ingestion and omitted.
 - `rule` names the planner check that refused a plan, such as
   `regexp_replace_replacement_must_not_be_empty`. Planning records a
   validator's own `reason` fact under that key in its rejection facts, so
@@ -245,11 +271,13 @@ message and query stats.
   a CUDA error with the recorded attribution.
 
 - The allocation peak is the highest byte count the allocator recorded for the
-  failing scope, including the working set of the failing operation. A request
-  that failed against the grant did not fit beside it.
-- An operation that runs under a budget token reports the peak of its stream's
-  allocator member. Any other operation reports the peak of the attempt's
-  allocation domain, whose limit is the grant.
+  query memory domain, including the working set of the failing operation. A
+  request that failed against the grant did not fit beside it.
+- Both paths report counters for the attempt's query memory domain (all stream
+  members of the query together, bounded by the attempt grant): an operation
+  running under a budget token captures `query_usage` inside the cuDF budget
+  scope, while any other operation samples `attempt_allocation_domain_usage` at
+  the engine boundary.
 - The message carries no current-usage figure, because a sample taken once the
   error is returned reflects the working set the failing operation has already
   released. A figure the error does not carry is left out of the message.
@@ -266,7 +294,12 @@ When adding an error:
 2. Update the code-to-kind and code-to-status mappings. Never infer either from
    the variant name.
 3. Map native codes exhaustively at the adapter boundary while preserving the
-   original native classification.
+   original native classification. For adapter codes that share native
+   semantics without translation (currently `query_memory_limit_exceeded`,
+   `device_out_of_memory` and `device_allocation_failed`), delegate the label,
+   `kind` and `status` directly to `QueryErrorCode` in `ErrorCode`; keep
+   protocol-kind translations, name conversions and many-to-one projections
+   explicit at the adapter boundary.
 4. Decide explicitly whether each fact is raw, log-safe, attempt-report-safe or
    Flight-visible. Each is a separate choice in the
    [disclosure model](#disclosure-model).

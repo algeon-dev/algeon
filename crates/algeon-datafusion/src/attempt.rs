@@ -837,7 +837,7 @@ fn commit_effective_cancellation(
 fn commit_adapter_error(owner: &AttemptOwner, error: &Error) {
     if error.code() == ErrorCode::Cancelled {
         let _ = owner.commit_terminal(RuntimeTerminalOutcome::Cancelled);
-    } else if let Some(native) = error.source_error().and_then(|source| source.downcast_ref::<QueryError>()) {
+    } else if let Some(native) = error.native_error() {
         let _ = owner.commit_query_error(native);
     } else {
         let _ = owner.commit_failure_summary(AttemptFailureSummary::datafusion_fallback());

@@ -25,8 +25,10 @@ pub struct FailureContext {
     /// High-water mark of a completed resident-graph cache scope, present only
     /// after that scope finished its fence and health proof. Not a wire fact.
     pub graph_cache_scope_peak_bytes: Option<u64>,
-    /// Size of the allocation request that failed, when the allocator reported it. Not a wire
-    /// fact; the native boundary reports the same size under `requested_allocation_bytes`.
+    /// Size of the allocation request reported by the allocator or FFI boundary,
+    /// including `Some(0)` when a lower layer reported zero bytes and `None` when
+    /// no request size was reported. Not a wire fact; the native boundary reports
+    /// the same size under `requested_allocation_bytes`.
     pub failed_allocation_bytes: Option<u64>,
     /// An owner-reported cleanup wait reached its deadline.
     pub cleanup_deadline_elapsed: bool,
@@ -42,24 +44,30 @@ pub struct MemoryFailure {
     pub boundary: Cow<'static, str>,
     /// Operation that ran under the budget scope.
     pub operation: Cow<'static, str>,
-    /// Allocator counters of the scope's member, when sampling succeeded.
+    /// Allocator counters of the query memory domain, when sampling succeeded.
     pub usage: Option<MemoryUsage>,
 }
 
-/// Allocator counters of one query-domain member.
+/// Allocator counters of a query memory domain.
+///
+/// The domain sums every stream member of one execution attempt under the
+/// attempt's grant, both when captured inside a cuDF budget scope
+/// (`query_usage`) and when sampled at the engine boundary
+/// (`attempt_allocation_domain_usage`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryUsage {
-    /// Allocation limit the allocator enforced for the member.
+    /// Allocation limit the allocator enforced for the query memory domain
+    /// (the attempt grant).
     pub limit_bytes: u64,
-    /// Highest requested bytes held concurrently by this member.
+    /// Highest requested bytes held concurrently across the query memory domain.
     pub peak_bytes: u64,
-    /// Highest allocator-aligned bytes held concurrently by this member.
+    /// Highest allocator-aligned bytes held concurrently across the query memory domain.
     pub peak_aligned_bytes: u64,
-    /// Requested allocation bytes still held at the snapshot.
+    /// Requested allocation bytes still held across the query memory domain at the snapshot.
     pub current_bytes: u64,
-    /// Aligned allocation bytes still held at the snapshot.
+    /// Aligned allocation bytes still held across the query memory domain at the snapshot.
     pub current_aligned_bytes: u64,
-    /// Number of rejected or failed allocations recorded for the member.
+    /// Number of rejected or failed allocations recorded for the query memory domain.
     pub failed_allocation_count: u64,
     /// Largest failed allocation request in bytes; zero when none was recorded.
     pub largest_failed_allocation_bytes: u64,

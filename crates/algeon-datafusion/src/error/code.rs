@@ -1,12 +1,32 @@
 use std::fmt;
 
-use query_planning::error::QueryErrorCode;
+use query_planning::error::{QueryErrorCode, QueryErrorKind, QueryErrorStatus};
 
-/// Declares [`ErrorCode`] from one list: each variant with its report label,
-/// [`ErrorKind`], and [`ErrorStatus`]. Every table derives from the list, so a
-/// new code cannot ship without all three.
+/// Declares [`ErrorCode`] from one list: each variant either delegates its
+/// report label, [`ErrorKind`], and [`ErrorStatus`] to a [`QueryErrorCode`]
+/// (`=> native NativeCode;`) or defines an adapter-owned or protocol-translated
+/// triple (`=> "label", Kind, Status;`). Every table derives from the list, so
+/// a new code cannot ship without all three.
 macro_rules! error_codes {
-    ($($(#[$doc:meta])* $code:ident => $label:literal, $kind:ident, $status:ident;)+) => {
+    (@label $label:literal) => {
+        $label
+    };
+    (@label native $native:ident) => {
+        QueryErrorCode::$native.as_str()
+    };
+    (@kind $kind:ident) => {
+        ErrorKind::$kind
+    };
+    (@kind native $native:ident) => {
+        const { kind_from_native(QueryErrorCode::$native.kind()) }
+    };
+    (@status $status:ident) => {
+        ErrorStatus::$status
+    };
+    (@status native $native:ident) => {
+        status_from_native(QueryErrorCode::$native.status())
+    };
+    ($($(#[$doc:meta])* $code:ident => $($label:literal, $kind:ident, $status:ident)? $(native $native:ident)?;)+) => {
         /// Stable, machine-readable adapter error codes.
         ///
         /// Codes describe the closest adapter-level cause. [`ErrorKind`] and
@@ -27,7 +47,7 @@ macro_rules! error_codes {
             /// Stable snake-case code label used in reports and error text.
             pub const fn as_str(self) -> &'static str {
                 match self {
-                    $(Self::$code => $label,)+
+                    $(Self::$code => error_codes!(@label $($label)? $(native $native)?),)+
                 }
             }
 
@@ -39,7 +59,7 @@ macro_rules! error_codes {
             /// every code variant.
             pub const fn kind(self) -> ErrorKind {
                 match self {
-                    $(Self::$code => ErrorKind::$kind,)+
+                    $(Self::$code => error_codes!(@kind $($kind)? $(native $native)?),)+
                 }
             }
 
@@ -53,7 +73,7 @@ macro_rules! error_codes {
             /// same operation can succeed.
             pub const fn status(self) -> ErrorStatus {
                 match self {
-                    $(Self::$code => ErrorStatus::$status,)+
+                    $(Self::$code => error_codes!(@status $($status)? $(native $native)?),)+
                 }
             }
         }
@@ -174,11 +194,11 @@ error_codes! {
     QueryBudgetUnavailable => "query_budget_unavailable", ResourceExhausted, Temporary;
     /// The query domain rejected an actual or exact-required allocation over
     /// the query's fixed memory cap.
-    QueryMemoryLimitExceeded => "query_memory_limit_exceeded", ResourceExhausted, Permanent;
+    QueryMemoryLimitExceeded => native QueryMemoryLimitExceeded;
     /// A device allocation failed with confirmed physical-memory provenance.
-    DeviceOutOfMemory => "device_out_of_memory", ResourceExhausted, Temporary;
+    DeviceOutOfMemory => native DeviceOutOfMemory;
     /// A device allocation failed without confirmed physical-memory provenance.
-    DeviceAllocationFailed => "device_allocation_failed", ResourceExhausted, Temporary;
+    DeviceAllocationFailed => native DeviceAllocationFailed;
     /// A persistent device or CUDA runtime fault made the affected device
     /// unavailable.
     DeviceFault => "device_fault", DependencyFailure, Persistent;
@@ -300,21 +320,79 @@ impl fmt::Display for ErrorStatus {
     }
 }
 
+/// Translates a native [`QueryErrorKind`] into its matching adapter
+/// [`ErrorKind`] when an adapter code reuses native classification directly.
+pub(super) const fn kind_from_native(kind: QueryErrorKind) -> ErrorKind {
+    match kind {
+        QueryErrorKind::Cancelled => ErrorKind::Cancelled,
+        QueryErrorKind::Planning => ErrorKind::Planning,
+        QueryErrorKind::InvalidInput => ErrorKind::InvalidInput,
+        QueryErrorKind::Unsupported => ErrorKind::Unsupported,
+        QueryErrorKind::ResourceExhausted => ErrorKind::ResourceExhausted,
+        QueryErrorKind::DependencyFailure => ErrorKind::DependencyFailure,
+        QueryErrorKind::InvariantViolation => ErrorKind::InvariantViolation,
+        QueryErrorKind::Internal => ErrorKind::Internal,
+        // `QueryErrorKind` is `#[non_exhaustive]` across crate boundaries.
+        // Delegated codes evaluate this in a `const` block, and the compile-time
+        // check below walks `QueryErrorCode::ALL`, so any unmapped native kind
+        // fails compilation rather than panicking at runtime.
+        _ => panic!("unmapped QueryErrorKind variant"),
+    }
+}
+
+const _: () = {
+    let mut index = 0;
+    while index < QueryErrorCode::ALL.len() {
+        let _ = kind_from_native(QueryErrorCode::ALL[index].kind());
+        index += 1;
+    }
+};
+
+/// Translates a native [`QueryErrorStatus`] into its identical adapter
+/// [`ErrorStatus`].
+pub(super) const fn status_from_native(status: QueryErrorStatus) -> ErrorStatus {
+    match status {
+        QueryErrorStatus::Permanent => ErrorStatus::Permanent,
+        QueryErrorStatus::Temporary => ErrorStatus::Temporary,
+        QueryErrorStatus::Persistent => ErrorStatus::Persistent,
+    }
+}
+
 /// Maps a native engine error code to the closest adapter code.
 ///
-/// The mapping is lossy at the top-level code: native
-/// `UnsupportedPipelineContract` becomes adapter `UnsupportedOperator` because
-/// the adapter has no pipeline-contract code. The exact native code remains
-/// available in the `native_code` fact attached by `Error::from_native`.
+/// Most native codes map 1:1 to the same-named adapter code. Explicit boundary
+/// translations remain visible here and in [`ErrorCode`] above:
+/// - **Protocol kind translations** (`SourceAccessDenied` -> `PermissionDenied`,
+///   `SourceUnauthenticated` -> `Unauthenticated`, `SourceObjectNotFound` ->
+///   `NotFound`) project native `DependencyFailure` into gRPC/Flight categories.
+/// - **Name conversions** (`InvalidPlan` -> `InvalidExecutionPlan`,
+///   `InvalidAttemptCorrelation` -> `InvalidRequest`) map native IR and
+///   correlation codes onto adapter-level codes.
+/// - **Many-to-one projection** (`UnsupportedPipelineContract` ->
+///   `UnsupportedOperator`) merges pipeline-contract rejections onto the public
+///   operator code because the adapter has no pipeline-contract code.
+///   `Error::from_native` preserves the exact native code in `native_code`.
 pub(crate) fn code_for_native_error(code: QueryErrorCode) -> ErrorCode {
     match code {
-        QueryErrorCode::Cancelled => ErrorCode::Cancelled,
+        // Explicit many-to-one projection (`native_code` preserves the exact native code).
         QueryErrorCode::UnsupportedPipelineContract => ErrorCode::UnsupportedOperator,
+        // Explicit name conversions onto adapter-level codes.
+        QueryErrorCode::InvalidPlan => ErrorCode::InvalidExecutionPlan,
+        QueryErrorCode::InvalidAttemptCorrelation => ErrorCode::InvalidRequest,
+        // Explicit protocol-kind translations (native `DependencyFailure` ->
+        // adapter `PermissionDenied` / `Unauthenticated` / `NotFound`).
+        QueryErrorCode::SourceAccessDenied => ErrorCode::SourceAccessDenied,
+        QueryErrorCode::SourceUnauthenticated => ErrorCode::SourceUnauthenticated,
+        QueryErrorCode::SourceObjectNotFound => ErrorCode::SourceObjectNotFound,
+        // Native memory codes whose label, kind, and status are delegated directly in `ErrorCode`.
+        QueryErrorCode::QueryMemoryLimitExceeded => ErrorCode::QueryMemoryLimitExceeded,
+        QueryErrorCode::DeviceOutOfMemory => ErrorCode::DeviceOutOfMemory,
+        QueryErrorCode::DeviceAllocationFailed => ErrorCode::DeviceAllocationFailed,
+        // 1:1 native-to-adapter mappings.
+        QueryErrorCode::Cancelled => ErrorCode::Cancelled,
         QueryErrorCode::UnsupportedOperator => ErrorCode::UnsupportedOperator,
         QueryErrorCode::UnsupportedExpression => ErrorCode::UnsupportedExpression,
         QueryErrorCode::UnsupportedType => ErrorCode::UnsupportedType,
-        QueryErrorCode::InvalidPlan => ErrorCode::InvalidExecutionPlan,
-        QueryErrorCode::InvalidAttemptCorrelation => ErrorCode::InvalidRequest,
         QueryErrorCode::InvalidConfiguration => ErrorCode::InvalidConfiguration,
         QueryErrorCode::GraphInputInvalid => ErrorCode::GraphInputInvalid,
         QueryErrorCode::RapidsInvalidInput => ErrorCode::RapidsInvalidInput,
@@ -325,18 +403,12 @@ pub(crate) fn code_for_native_error(code: QueryErrorCode) -> ErrorCode {
         QueryErrorCode::RapidsPersistentFailure => ErrorCode::RapidsPersistentFailure,
         QueryErrorCode::RapidsDependencyFailure => ErrorCode::RapidsDependencyFailure,
         QueryErrorCode::AlgorithmDidNotConverge => ErrorCode::AlgorithmDidNotConverge,
-        QueryErrorCode::SourceAccessDenied => ErrorCode::SourceAccessDenied,
-        QueryErrorCode::SourceUnauthenticated => ErrorCode::SourceUnauthenticated,
-        QueryErrorCode::SourceObjectNotFound => ErrorCode::SourceObjectNotFound,
         QueryErrorCode::SourceTemporaryFailure => ErrorCode::SourceTemporaryFailure,
         QueryErrorCode::SourceDependencyFailure => ErrorCode::SourceDependencyFailure,
         QueryErrorCode::RapidsInvariantViolation => ErrorCode::RapidsInvariantViolation,
         QueryErrorCode::MemoryReservationFailed => ErrorCode::MemoryReservationFailed,
         QueryErrorCode::ServiceOverloaded => ErrorCode::ServiceOverloaded,
         QueryErrorCode::QueryBudgetUnavailable => ErrorCode::QueryBudgetUnavailable,
-        QueryErrorCode::QueryMemoryLimitExceeded => ErrorCode::QueryMemoryLimitExceeded,
-        QueryErrorCode::DeviceOutOfMemory => ErrorCode::DeviceOutOfMemory,
-        QueryErrorCode::DeviceAllocationFailed => ErrorCode::DeviceAllocationFailed,
         QueryErrorCode::DeviceFault => ErrorCode::DeviceFault,
         QueryErrorCode::CleanupFailed => ErrorCode::CleanupFailed,
         QueryErrorCode::InternalInvariantViolation => ErrorCode::InternalInvariantViolation,
