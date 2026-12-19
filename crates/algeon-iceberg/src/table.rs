@@ -8,7 +8,7 @@ use algeon_datafusion::{
 };
 use async_trait::async_trait;
 use datafusion::{
-    arrow::datatypes::{Schema, SchemaRef},
+    arrow::datatypes::SchemaRef as ArrowSchemaRef,
     catalog::{Session, TableProvider},
     common::{DataFusionError, Result as DataFusionResult, Statistics, stats::Precision},
     datasource::{
@@ -47,8 +47,11 @@ const LOAD_OPERATION: &str = "algeon_iceberg.load_table";
 
 /// An Iceberg table that DataFusion scans as Parquet.
 ///
-/// Every [`TableProvider::scan`] loads the table again and plans the files
-/// of its current snapshot. The scan is a `DataSourceExec` over a stock
+/// Every [`TableProvider::scan`] reloads the table and plans the current
+/// snapshot against the table's current schema. If the schema has changed
+/// since name resolution, even just the field ids, the scan fails with
+/// [`ErrorCode::SourceTemporaryFailure`] so the caller can replan.
+/// The scan is a `DataSourceExec` over a stock
 /// `ParquetSource` with one file per Iceberg task, which Algeon's native
 /// lowering reads like a listing table. A snapshot whose files that reader
 /// would read incorrectly fails the scan with
@@ -58,7 +61,8 @@ pub struct IcebergTableProvider {
     catalog: Arc<dyn Catalog>,
     ident: TableIdent,
     storage: Option<S3SourceStorageProfile>,
-    schema: SchemaRef,
+    iceberg_schema: IcebergSchemaRef,
+    schema: ArrowSchemaRef,
 }
 
 impl fmt::Debug for IcebergTableProvider {
@@ -72,7 +76,7 @@ impl fmt::Debug for IcebergTableProvider {
 }
 
 impl IcebergTableProvider {
-    /// Loads `ident` from `catalog` and takes its schema.
+    /// Loads `ident` from `catalog` and takes its current table schema.
     ///
     /// `storage` is the S3 storage the session reads data files with. When
     /// set, a table whose FileIO properties name another endpoint, region or
@@ -84,10 +88,10 @@ impl IcebergTableProvider {
         ident: TableIdent,
         storage: Option<S3SourceStorageProfile>,
     ) -> Result<Self> {
-        let mut provider = Self { catalog, ident, storage, schema: Arc::new(Schema::empty()) };
-        let table = provider.load().await?;
-        provider.schema = table_arrow_schema(scan_schema(&table)?.as_ref())?;
-        Ok(provider)
+        let table = Self::load(catalog.as_ref(), &ident, storage.as_ref()).await?;
+        let iceberg_schema = Arc::clone(table.metadata().current_schema());
+        let schema = table_arrow_schema(&iceberg_schema)?;
+        Ok(Self { catalog, ident, storage, iceberg_schema, schema })
     }
 
     /// The table identifier in its catalog.
@@ -95,16 +99,20 @@ impl IcebergTableProvider {
         &self.ident
     }
 
-    async fn load(&self) -> Result<Table> {
-        let table = self.catalog.load_table(&self.ident).await.map_err(|source| {
-            iceberg_error(LOAD_OPERATION, "failed to load the Iceberg table", source).with_fact("table", &self.ident)
+    async fn load(
+        catalog: &dyn Catalog,
+        ident: &TableIdent,
+        storage: Option<&S3SourceStorageProfile>,
+    ) -> Result<Table> {
+        let table = catalog.load_table(ident).await.map_err(|source| {
+            iceberg_error(LOAD_OPERATION, "failed to load the Iceberg table", source).with_fact("table", ident)
         })?;
-        if let Some(storage) = &self.storage
+        if let Some(storage) = storage
             && let Some(property) = mismatched_property(table.file_io().config().props(), storage)
         {
             return Err(unsupported(
                 UnsupportedReason::StoragePropertiesMismatch,
-                &self.ident,
+                ident,
                 table.metadata().current_snapshot_id(),
                 format!("the Iceberg table's FileIO property `{property}` differs from the server's [s3] storage"),
             )
@@ -120,33 +128,34 @@ impl IcebergTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let projected_schema = match projection {
-            Some(indices) => Arc::new(self.schema.project(indices)?),
-            None => Arc::clone(&self.schema),
-        };
-        let table = self.load().await?;
-        let Some(snapshot) = table.metadata().current_snapshot() else {
-            return Ok(Arc::new(EmptyExec::new(projected_schema)));
-        };
-        let snapshot_id = snapshot.snapshot_id();
-        let iceberg_schema = scan_schema(&table)?;
-        if table_arrow_schema(&iceberg_schema)? != self.schema {
-            return Err(Error::new(
+        let table = Self::load(self.catalog.as_ref(), &self.ident, self.storage.as_ref()).await?;
+        let metadata = table.metadata();
+        if metadata.current_schema() != &self.iceberg_schema {
+            let mut error = Error::new(
                 ErrorCode::SourceTemporaryFailure,
                 SCAN_OPERATION,
                 "the Iceberg table schema changed after the query resolved the table; run the query again",
             )
-            .with_fact("table", &self.ident)
-            .with_fact("snapshot_id", snapshot_id)
-            .into());
+            .with_fact("table", &self.ident);
+            if let Some(snapshot_id) = metadata.current_snapshot_id() {
+                error = error.with_fact("snapshot_id", snapshot_id);
+            }
+            return Err(error.into());
         }
+        let projected_schema = match projection {
+            Some(indices) => Arc::new(self.schema.project(indices)?),
+            None => Arc::clone(&self.schema),
+        };
+        let Some(snapshot_id) = metadata.current_snapshot_id() else {
+            return Ok(Arc::new(EmptyExec::new(projected_schema)));
+        };
 
-        let mut scan = table.scan().snapshot_id(snapshot_id);
-        scan = match projection {
+        let scan = table.scan();
+        let mut scan = match projection {
             Some(indices) => scan.select(indices.iter().map(|index| self.schema.field(*index).name().clone())),
             None => scan.select_all(),
         };
-        if let Some(predicate) = filters_to_predicate(filters, &iceberg_schema) {
+        if let Some(predicate) = filters_to_predicate(filters, metadata.current_schema()) {
             scan = scan.with_filter(predicate);
         }
         let plan_error = |source| iceberg_error(SCAN_OPERATION, "failed to plan the Iceberg scan", source);
@@ -221,17 +230,6 @@ impl IcebergTableProvider {
     }
 }
 
-/// The schema `TableScan` binds against: the current snapshot's schema, or
-/// the table's current schema when it has no snapshot.
-fn scan_schema(table: &Table) -> Result<IcebergSchemaRef> {
-    match table.metadata().current_snapshot() {
-        Some(snapshot) => snapshot
-            .schema(table.metadata())
-            .map_err(|source| iceberg_error(LOAD_OPERATION, "the Iceberg snapshot names an unknown schema", source)),
-        None => Ok(Arc::clone(table.metadata().current_schema())),
-    }
-}
-
 fn table_name_mapping(table: &Table) -> Result<Option<NameMapping>> {
     table
         .metadata()
@@ -289,7 +287,7 @@ impl ScanContext<'_> {
         metadata_size_hint: Option<usize>,
         task: &FileScanTask,
         path: ObjectPath,
-        table_schema: &SchemaRef,
+        table_schema: &ArrowSchemaRef,
     ) -> DataFusionResult<PartitionedFile> {
         let object = store.head(&path).await.map_err(|error| DataFusionError::ObjectStore(Box::new(error)))?;
         if object.size != task.file_size_in_bytes() {
@@ -356,7 +354,11 @@ impl ScanContext<'_> {
     }
 }
 
-fn file_with_row_count(object: ObjectMeta, record_count: Option<u64>, table_schema: &SchemaRef) -> PartitionedFile {
+fn file_with_row_count(
+    object: ObjectMeta,
+    record_count: Option<u64>,
+    table_schema: &ArrowSchemaRef,
+) -> PartitionedFile {
     let num_rows = record_count.and_then(|rows| usize::try_from(rows).ok()).map_or(Precision::Absent, Precision::Exact);
     let statistics = Statistics { num_rows, ..Statistics::new_unknown(table_schema) };
     PartitionedFile::new_from_meta(object).with_statistics(Arc::new(statistics))
@@ -386,7 +388,7 @@ fn split_location(location: &str) -> Option<(ObjectStoreUrl, ObjectPath)> {
 
 #[async_trait]
 impl TableProvider for IcebergTableProvider {
-    fn schema(&self) -> SchemaRef {
+    fn schema(&self) -> ArrowSchemaRef {
         Arc::clone(&self.schema)
     }
 

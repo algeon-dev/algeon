@@ -47,8 +47,12 @@ If the FileIO endpoint differs from `[s3]`, the scan fails with
 path style when both sides set them. Algeon neither requests nor uses
 per-table credentials from the catalog.
 
-Access is read-only. Each scan reloads the current snapshot. A table without a
-snapshot reads as empty. Time travel and metadata tables are unsupported.
+Access is read-only. Queries resolve columns against the table's current
+schema, even when the latest schema change wrote no data. Each scan reloads
+the table and uses that schema for projection and pruning over the current
+snapshot. An append with no schema change is visible to the next scan. A
+table without a snapshot reads as empty. Time travel and metadata tables are
+unsupported.
 
 The server lists tables and single-level namespaces once at startup. You can
 query a new table by name before it appears in the listings.
@@ -75,7 +79,7 @@ they apply in every execution mode, and no CPU fallback exists.
 | `reason` | Raised when |
 | --- | --- |
 | `iceberg_delete_files` | A data file of the snapshot has delete files attached. |
-| `iceberg_field_id_mismatch` | In a file that carries field ids, a column's name and its field id select different file columns, as after a rename. |
+| `iceberg_field_id_mismatch` | In a file with field ids, a projected name and id do not select the same column. This includes renaming a field or dropping it and reusing its name with a new id while old files remain. |
 | `iceberg_missing_field_ids` | A file has no field ids and the table has no default name mapping, or the mapping resolves a column to another name than the file uses. |
 | `iceberg_partition_column_absent` | A file lacks an identity-partition column, whose value Iceberg keeps only in partition data. |
 | `iceberg_required_column_absent` | A file lacks a required column. A missing optional column reads as null. |
@@ -90,10 +94,11 @@ Catalog and storage failures keep the existing codes. A missing namespace or
 table is `object_not_found`. Credential and access failures from the catalog or
 metadata storage are `source_unauthenticated` or `source_access_denied`. A
 retryable failure is `source_temporary_failure`, and any other is
-`source_dependency_failure`. A table schema that changes between name
-resolution and the scan fails with `source_temporary_failure`; a data file
-whose size differs from its manifest entry fails with
-`source_dependency_failure`.
+`source_dependency_failure`. If the Iceberg schema changes between name
+resolution and the scan, replan the query after `source_temporary_failure`.
+This check includes field ids even when names and types match and applies
+before returning an empty result for a table without a snapshot. A data file
+whose size differs from its manifest entry fails with `source_dependency_failure`.
 
 ## Common flow
 

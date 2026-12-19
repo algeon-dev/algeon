@@ -1,7 +1,12 @@
 use std::{collections::HashMap, sync::Arc};
 
-use arrow::datatypes::DataType;
+use algeon_datafusion::error::{ErrorCode, QueryFailure};
+use arrow::{
+    array::{Int64Array, RecordBatch},
+    datatypes::{DataType, Schema as ArrowSchema},
+};
 use datafusion::{
+    assert_batches_sorted_eq,
     catalog::TableProvider,
     common::stats::Precision,
     datasource::{
@@ -12,25 +17,141 @@ use datafusion::{
     object_store::{ObjectStoreExt, PutPayload, memory::InMemory, path::Path as ObjectPath},
     physical_plan::empty::EmptyExec,
 };
-use iceberg::spec::DataFile;
+use iceberg::{
+    spec::{DataFile, NestedField, PrimitiveType, Schema as IcebergSchema, Type},
+    table::Table,
+};
 
 use crate::support::{
-    Warehouse, data_file, file_scan, people_arrow_schema, people_batch, people_schema, plan, sorted_ids, write_parquet,
-    write_parquet_bytes, write_people,
+    Warehouse, data_file, failure, file_scan, people_arrow_schema, people_batch, people_schema, plan, plan_failure,
+    sorted_ids, write_parquet, write_parquet_bytes, write_people,
 };
+
+fn long_schema(columns: &[(i32, &str)]) -> IcebergSchema {
+    IcebergSchema::builder()
+        .with_fields(
+            columns
+                .iter()
+                .map(|&(id, name)| Arc::new(NestedField::optional(id, name, Type::Primitive(PrimitiveType::Long)))),
+        )
+        .build()
+        .unwrap()
+}
+
+async fn events(warehouse: &Warehouse, name: &str) -> Table {
+    let schema = long_schema(&[(1, "event_id"), (2, "amount")]);
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::try_from(&schema).unwrap()),
+        vec![Arc::new(Int64Array::from(vec![1, 2])), Arc::new(Int64Array::from(vec![10, 20]))],
+    )
+    .unwrap();
+    let table = warehouse.create_table(name, schema, None, HashMap::new()).await;
+    let path = warehouse.local_path(&format!("{name}.parquet"));
+    let size = write_parquet(path.as_ref(), &batch);
+    warehouse.append(&table, vec![data_file(&format!("file://{path}"), size, 2).build().unwrap()]).await
+}
+
+#[tokio::test]
+async fn metadata_only_drop_and_readd_never_reads_the_old_field() {
+    let warehouse = Warehouse::new().await;
+    let table = events(&warehouse, "events").await;
+    let snapshot = table.metadata().current_snapshot_id().unwrap().to_string();
+    let ctx = warehouse.session().await;
+    let star = "SELECT * FROM iceberg.ns.events";
+    let sum = "SELECT SUM(amount) FROM iceberg.ns.events";
+    let resolved = ctx.sql(sum).await.unwrap();
+    assert_eq!(sorted_ids(&ctx, sum).await, [30]);
+    let rows = ctx.sql(star).await.unwrap().collect().await.unwrap();
+    assert_batches_sorted_eq!(
+        [
+            "+----------+--------+",
+            "| event_id | amount |",
+            "+----------+--------+",
+            "| 1        | 10     |",
+            "| 2        | 20     |",
+            "+----------+--------+",
+        ],
+        &rows
+    );
+
+    let dropped = warehouse.commit_schema(&table, long_schema(&[(1, "event_id")])).await;
+    let rows = ctx.sql(star).await.unwrap().collect().await.unwrap();
+    assert_batches_sorted_eq!(
+        ["+----------+", "| event_id |", "+----------+", "| 1        |", "| 2        |", "+----------+"],
+        &rows
+    );
+    assert_eq!(QueryFailure::from(ctx.sql(sum).await.unwrap_err()).code(), ErrorCode::FieldNotFound);
+
+    warehouse.commit_schema(&dropped, long_schema(&[(1, "event_id"), (3, "amount")])).await;
+    let stale = failure(&resolved.create_physical_plan().await.unwrap_err());
+    assert_eq!(stale.code, ErrorCode::SourceTemporaryFailure);
+    assert_eq!(stale.fact("snapshot_id"), Some(snapshot.as_str()));
+    for sql in [
+        star,
+        sum,
+        "SELECT COUNT(amount) FROM iceberg.ns.events",
+        "SELECT event_id FROM iceberg.ns.events WHERE amount > 0",
+    ] {
+        let rejected = plan_failure(&ctx, sql).await;
+        assert_eq!(rejected.code, ErrorCode::UnsupportedTableFeature);
+        assert_eq!(rejected.fact("reason"), Some("iceberg_field_id_mismatch"));
+        assert_eq!(rejected.fact("column"), Some("amount"));
+        assert_eq!(rejected.fact("snapshot_id"), Some(snapshot.as_str()));
+    }
+    assert_eq!(sorted_ids(&ctx, "SELECT event_id FROM iceberg.ns.events").await, [1, 2]);
+}
+
+#[tokio::test]
+async fn metadata_only_add_and_rename_bind_projection_and_filter_to_current_schema() {
+    let warehouse = Warehouse::new().await;
+    let added = events(&warehouse, "added").await;
+    let renamed = events(&warehouse, "renamed").await;
+    let ctx = warehouse.session().await;
+    warehouse.commit_schema(&added, long_schema(&[(1, "event_id"), (2, "amount"), (3, "bonus")])).await;
+    let sql = "SELECT event_id, bonus FROM iceberg.ns.added WHERE bonus IS NULL";
+    let rows = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    let schema = rows[0].schema();
+    let bonus = schema.field_with_name("bonus").unwrap();
+    assert_eq!(bonus.data_type(), &DataType::Int64);
+    assert!(bonus.is_nullable());
+    assert_batches_sorted_eq!(
+        [
+            "+----------+-------+",
+            "| event_id | bonus |",
+            "+----------+-------+",
+            "| 1        |       |",
+            "| 2        |       |",
+            "+----------+-------+",
+        ],
+        &rows
+    );
+
+    warehouse.commit_schema(&renamed, long_schema(&[(1, "event_id"), (2, "value_now")])).await;
+    let error = ctx.sql("SELECT amount FROM iceberg.ns.renamed").await.unwrap_err();
+    assert_eq!(QueryFailure::from(error).code(), ErrorCode::FieldNotFound);
+    let rejected = plan_failure(&ctx, "SELECT value_now FROM iceberg.ns.renamed").await;
+    assert_eq!(rejected.code, ErrorCode::UnsupportedTableFeature);
+    assert_eq!(rejected.fact("reason"), Some("iceberg_field_id_mismatch"));
+    assert_eq!(rejected.fact("column"), Some("value_now"));
+}
 
 #[tokio::test]
 async fn each_task_is_one_whole_file_with_manifest_size_and_row_count_and_a_cached_footer() {
     let warehouse = Warehouse::new().await;
     let table = warehouse.create_table("people", people_schema(), None, HashMap::new()).await;
-    let mut files = write_people(&table, &[1, 2, 3]).await;
-    files.extend(write_people(&table, &[101, 102]).await);
-    let manifest =
-        files.iter().map(|file| (file.file_path().to_string(), file.file_size_in_bytes())).collect::<HashMap<_, _>>();
-    warehouse.append(&table, files).await;
+    let first = write_people(&table, &[1, 2, 3]).await;
+    let second = write_people(&table, &[101, 102]).await;
+    let manifest = first
+        .iter()
+        .chain(&second)
+        .map(|file| (file.file_path().to_string(), file.file_size_in_bytes()))
+        .collect::<HashMap<_, _>>();
+    let table = warehouse.append(&table, first).await;
     let ctx = warehouse.session().await;
 
-    let plan = plan(&ctx, "SELECT id, name FROM iceberg.ns.people").await.unwrap();
+    let resolved = ctx.sql("SELECT id, name FROM iceberg.ns.people").await.unwrap();
+    warehouse.append(&table, second).await;
+    let plan = resolved.create_physical_plan().await.unwrap();
     let scan = file_scan(&plan);
     assert_eq!(scan.object_store_url, ObjectStoreUrl::local_filesystem());
     let scan_files = scan.file_groups.iter().flat_map(|group| group.files()).collect::<Vec<_>>();
@@ -68,15 +189,22 @@ async fn a_filter_prunes_data_files_by_manifest_bounds() {
 #[tokio::test]
 async fn a_table_without_a_snapshot_scans_no_rows() {
     let warehouse = Warehouse::new().await;
-    warehouse.create_table("empty", people_schema(), None, HashMap::new()).await;
+    let table = warehouse.create_table("empty", people_schema(), None, HashMap::new()).await;
     let ctx = warehouse.session().await;
 
-    let plan = plan(&ctx, "SELECT id, name FROM iceberg.ns.empty").await.unwrap();
+    let plan = plan(&ctx, "SELECT name, id FROM iceberg.ns.empty").await.unwrap();
+    assert_eq!(plan.schema().fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>(), ["name", "id"]);
     assert!(
         plan.downcast_ref::<EmptyExec>().is_some()
             || plan.children().iter().any(|child| child.downcast_ref::<EmptyExec>().is_some())
     );
     assert!(sorted_ids(&ctx, "SELECT id FROM iceberg.ns.empty").await.is_empty());
+
+    let resolved = ctx.sql("SELECT name FROM iceberg.ns.empty").await.unwrap();
+    warehouse.commit_schema(&table, long_schema(&[(1, "id")])).await;
+    let stale = failure(&resolved.create_physical_plan().await.unwrap_err());
+    assert_eq!(stale.code, ErrorCode::SourceTemporaryFailure);
+    assert_eq!(stale.fact("snapshot_id"), None);
 }
 
 #[tokio::test]

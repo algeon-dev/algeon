@@ -345,9 +345,11 @@ itself.
 - `iceberg-local-e2e` writes Iceberg tables through a REST catalog and a Glue
   catalog, serves both from an in-process Flight SQL server in
   `native_required` mode, and checks the Flight SQL catalog, schema and table
-  listings, a native aggregate over each catalog and the
-  `unsupported_table_feature` rejection of a snapshot with a position-delete
-  file. Its compose file adds the Iceberg REST fixture on
+  listings and a native aggregate over each catalog. On the same server it
+  drops a REST table column, checks `SELECT *`, then adds the name back with
+  a new field id. It expects `unsupported_table_feature` for the replacement
+  column and for a snapshot with a position-delete file, with distinct
+  reasons. Its compose file adds the Iceberg REST fixture on
   `http://127.0.0.1:8181` and moto as Glue on `http://127.0.0.1:5001` to the
   RustFS service below. Both compose files bind port 9000; stop one stack
   before starting the other.
