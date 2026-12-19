@@ -146,10 +146,18 @@ up to 256 requests in flight (`KVIKIO_REMOTE_IO_NUM_REACTORS`,
 instead, one thread per request. libcurl receives each request into a pinned
 bounce buffer, and KvikIO copies it to device VRAM. Under `MULTI_POLL` a
 request that targets device memory must fit in one bounce buffer, so a task
-size above `KVIKIO_BOUNCE_BUFFER_SIZE` (16 MiB) fails the read. Direct storage-to-VRAM
-transfers via cuObject RDMA are not supported. Footer reads and cache fills
-for `s3://` sources run on a process-wide `algeon-object-store-control` Tokio
-runtime ([Runtimes and threads](./index.mdx#runtimes-and-threads)).
+size above `KVIKIO_BOUNCE_BUFFER_SIZE` (16 MiB) fails the read. Direct
+storage-to-VRAM transfers via cuObject RDMA are not supported.
+
+The cuDF reader parses the footer of each object it reads. A read of several
+`s3://` objects first fetches the last 512 KiB of every object in one round
+of concurrent requests, and the reader takes each footer from that copy. A
+runtime dynamic filter that prunes the row groups of an `s3://` source needs
+the footers' statistics at execution and fetches the footers of all the
+source's files concurrently. The reader's requests go through KvikIO. The
+engine's footer reads and cache fills for `s3://` sources run on a
+process-wide `algeon-object-store-control` Tokio runtime
+([Runtimes and threads](./index.mdx#runtimes-and-threads)).
 
 A physical optimizer rule cannot wait on the network, so planning never reads
 a remote footer from the store. It reads the footer of an `s3://` object from

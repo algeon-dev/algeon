@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -626,6 +627,33 @@ class counted_remote_parquet_source final : public cudf::io::datasource {
 
   [[nodiscard]] remote_read_counters const& counters() const { return counters_; }
 
+  // A started read of the object's tail, which holds the Parquet footer.
+  struct tail_prefetch {
+    size_t offset;
+    std::vector<uint8_t> bytes;
+    std::future<size_t> read;
+  };
+
+  // Starts the tail read without waiting for it. Empty when the tail cache is
+  // disabled or the object is empty.
+  [[nodiscard]] std::optional<tail_prefetch> begin_tail_prefetch()
+  {
+    auto const tail_size = std::min(remote_parquet_tail_cache_bytes(), handle_.nbytes());
+    if (tail_size == 0) { return std::nullopt; }
+    tail_prefetch prefetch{handle_.nbytes() - tail_size, std::vector<uint8_t>(tail_size), {}};
+    prefetch.read = remote_pread(prefetch.bytes.data(), tail_size, prefetch.offset);
+    return prefetch;
+  }
+
+  // Waits for a started tail read and serves later footer reads from it.
+  void finish_tail_prefetch(tail_prefetch&& prefetch)
+  {
+    prefetch.read.get();
+    counters_.record_host(prefetch.bytes.size());
+    std::lock_guard const lock(tail_cache_mutex_);
+    tail_cache_ = tail_cache_entry{prefetch.offset, std::move(prefetch.bytes)};
+  }
+
  private:
   [[nodiscard]] size_t clamped_read_size(size_t offset, size_t size) const
   {
@@ -688,6 +716,36 @@ class counted_remote_parquet_source final : public cudf::io::datasource {
   std::mutex tail_cache_mutex_;
   std::optional<tail_cache_entry> tail_cache_;
 };
+
+// libcudf reads the footer of each source in turn while it builds a reader,
+// one blocking range request per object. Reading every tail first makes a
+// multi-file read wait for one round of requests.
+void prefetch_remote_tails(std::vector<counted_remote_parquet_source*> const& sources)
+{
+  std::vector<std::pair<counted_remote_parquet_source*, counted_remote_parquet_source::tail_prefetch>>
+    started;
+  started.reserve(sources.size());
+  std::exception_ptr failure;
+  try {
+    for (auto* source : sources) {
+      if (auto prefetch = source->begin_tail_prefetch()) {
+        started.emplace_back(source, std::move(*prefetch));
+      }
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  // A started request writes into its buffer, so each one is awaited even
+  // after another one failed.
+  for (auto& [source, prefetch] : started) {
+    try {
+      source->finish_tail_prefetch(std::move(prefetch));
+    } catch (...) {
+      if (failure == nullptr) { failure = std::current_exception(); }
+    }
+  }
+  if (failure != nullptr) { std::rethrow_exception(failure); }
+}
 
 std::string s3_path_style_url(std::string const& bucket,
                               std::string const& object,
@@ -1401,6 +1459,7 @@ cudf_status_t cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
         sources.push_back(cudf::io::datasource::create(std::string(filepaths[i])));
       }
     }
+    prefetch_remote_tails(evidence_sources);
 
     auto builder = cudf::io::parquet_reader_options::builder();
 

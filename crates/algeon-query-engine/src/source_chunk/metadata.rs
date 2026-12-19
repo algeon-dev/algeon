@@ -85,10 +85,24 @@ impl SourceMetadataCache {
         Ok(FooterMetadataLoad { metadata, load_time, load_count: 1 })
     }
 
+    /// Loads the footers that chunk planning needs and the cache does not
+    /// hold: those of files whose row-group facts are incomplete.
     pub(super) fn prefetch_footer_metadata_for_source(
         &mut self,
         source: &LocalParquetSource,
         context: Option<&ExecutionContext>,
+    ) -> Result<FooterMetadataLoad> {
+        self.prefetch_footer_metadata(source, context, FooterPrefetchScope::IncompleteFacts)
+    }
+
+    /// Loads the footers of `scope` that the cache does not hold. Object-store
+    /// footers are fetched concurrently, so the wait is one round of requests
+    /// for the source and not one per file.
+    fn prefetch_footer_metadata(
+        &mut self,
+        source: &LocalParquetSource,
+        context: Option<&ExecutionContext>,
+        scope: FooterPrefetchScope,
     ) -> Result<FooterMetadataLoad> {
         let Some(context) = context else {
             return Ok(FooterMetadataLoad { metadata: None, load_time: Duration::ZERO, load_count: 0 });
@@ -98,7 +112,7 @@ impl SourceMetadataCache {
         let mut pending = Vec::<PendingFooterMetadataFetch>::new();
 
         for file in &source.files {
-            if !source_file_needs_footer_metadata(source, file) {
+            if scope == FooterPrefetchScope::IncompleteFacts && !source_file_needs_footer_metadata(source, file) {
                 continue;
             }
             let key = SourceMetadataCacheKey::from_file(file);
@@ -288,6 +302,17 @@ struct FooterMetadataFetch {
     wait_started: Instant,
     handle: JoinHandle<()>,
     receiver: std::sync::mpsc::Receiver<Result<Arc<ParquetMetaData>>>,
+}
+
+/// Which files of a source a footer prefetch loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FooterPrefetchScope {
+    /// Files whose row-group facts chunk planning cannot derive without the
+    /// footer.
+    IncompleteFacts,
+    /// Every file, for a caller that reads row-group statistics from each
+    /// footer.
+    EveryFile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -619,12 +644,14 @@ pub(super) fn read_parquet_metadata(
 /// Reuses [`SourceMetadataCache::footer_metadata`] so this shares the same
 /// cache entries, requirement handling, and load-time accounting as ordinary
 /// chunk-planning footer loads. A footer that the cache already holds is
-/// returned without another load.
+/// returned without another load. Object-store footers that it does not hold
+/// are fetched concurrently before the slots are collected.
 pub(crate) fn source_footer_metadata(
     source: &LocalParquetSource,
     cache: &mut SourceMetadataCache,
     context: Option<&ExecutionContext>,
 ) -> Result<Vec<Option<Arc<ParquetMetaData>>>> {
+    cache.prefetch_footer_metadata(source, context, FooterPrefetchScope::EveryFile)?;
     source.files.iter().map(|file| Ok(cache.footer_metadata(source, file, context)?.metadata)).collect()
 }
 
