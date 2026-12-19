@@ -15,14 +15,14 @@ use query_planning::{
     error::{AttemptFailureCode, QueryErrorCode},
 };
 use query_runtime::observability::{
-    AttemptFailureStatus, DeterministicRuntimeObservationClock, ObservationSequence, PlanEdgeRow,
+    AttemptFailureStatus, AttemptOutcome, DeterministicRuntimeObservationClock, ObservationSequence, PlanEdgeRow,
     PlanExecutionBoundaryKind, PlanExecutionId, PlanNodeRow, QueryBoundaryKind, RUNTIME_OBSERVATION_JSONL_SCHEMA,
     RuntimeEventContext, RuntimeObservationConfig, RuntimeObservationExportErrorKind,
     RuntimeObservationExportErrorStatus, RuntimeObservationLossReason, RuntimeObservationPayload,
     RuntimeObservationRecord, RuntimeObservationRecordClass, RuntimeObservationRecordDisposition,
     RuntimeObservationSession, RuntimePlanNodeId, RuntimeQueryLifecycle, RuntimeResourceDomain, RuntimeResourceId,
-    RuntimeResourceRow, RuntimeSpanId, RuntimeTaskId, RuntimeTerminalOutcome, RuntimeTimelineEvent,
-    RuntimeTopologyRecord, TaskDefinitionRow, write_runtime_observation_jsonl,
+    RuntimeResourceRow, RuntimeSpanId, RuntimeTaskId, RuntimeTimelineEvent, RuntimeTopologyRecord, TaskDefinitionRow,
+    write_runtime_observation_jsonl,
 };
 
 const LARGE_BYTE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -61,9 +61,9 @@ fn is_query_terminal(payload: &RuntimeObservationPayload) -> bool {
 fn query_lifecycle_records_cleanup_before_exactly_one_success_terminal() {
     let (session, _) = test_session(RuntimeObservationConfig::bounded(16, LARGE_BYTE_LIMIT));
     let lifecycle = RuntimeQueryLifecycle::new(session, PlanExecutionId::new("plan-success"));
-    let snapshot = lifecycle.finish(RuntimeTerminalOutcome::Succeeded).expect("enabled lifecycle seals");
+    let snapshot = lifecycle.finish(AttemptOutcome::Succeeded).expect("enabled lifecycle seals");
 
-    assert_eq!(snapshot.footer().terminal, Some(RuntimeTerminalOutcome::Succeeded));
+    assert_eq!(snapshot.footer().terminal, Some(AttemptOutcome::Succeeded));
     assert_eq!(snapshot.events().iter().filter(|event| is_query_terminal(&event.payload)).count(), 1);
     let payloads = snapshot.events().iter().map(|event| &event.payload).collect::<Vec<_>>();
     let cleanup_finished = payloads
@@ -82,7 +82,7 @@ fn query_lifecycle_drop_and_panic_each_record_one_terminal() {
     let dropped_handle = dropped_session.handle();
     drop(RuntimeQueryLifecycle::new(dropped_session, PlanExecutionId::new("plan-drop")));
     let dropped = dropped_handle.sealed_snapshot().expect("drop seals");
-    assert_eq!(dropped.footer().terminal, Some(RuntimeTerminalOutcome::Dropped));
+    assert_eq!(dropped.footer().terminal, Some(AttemptOutcome::Dropped));
     assert_eq!(dropped.events().iter().filter(|event| is_query_terminal(&event.payload)).count(), 1);
 
     let (panic_session, _) = test_session(RuntimeObservationConfig::bounded(16, LARGE_BYTE_LIMIT));
@@ -93,7 +93,7 @@ fn query_lifecycle_drop_and_panic_each_record_one_terminal() {
     }));
     assert!(result.is_err());
     let panicked = panic_handle.sealed_snapshot().expect("unwind seals");
-    assert_eq!(panicked.footer().terminal, Some(RuntimeTerminalOutcome::Panicked));
+    assert_eq!(panicked.footer().terminal, Some(AttemptOutcome::Panicked));
     assert_eq!(panicked.events().iter().filter(|event| is_query_terminal(&event.payload)).count(), 1);
 }
 
@@ -161,7 +161,7 @@ fn record_cap_drops_whole_records_and_reports_loss() {
         other => panic!("third record must be dropped: {other:?}"),
     }
 
-    let snapshot = session.seal(RuntimeTerminalOutcome::Succeeded).expect("sealed snapshot");
+    let snapshot = session.seal(AttemptOutcome::Succeeded).expect("sealed snapshot");
     assert_eq!(snapshot.events().len(), 2);
     assert!(snapshot.footer().truncated);
     assert_eq!(snapshot.footer().first_dropped_sequence.map(ObservationSequence::get), Some(3));
@@ -190,7 +190,7 @@ fn byte_cap_distinguishes_oversize_from_accumulated_limit() {
         accumulated.record(query_started),
         RuntimeObservationRecordDisposition::Dropped { reason: RuntimeObservationLossReason::ByteLimit, .. }
     ));
-    let snapshot = accumulated.seal(RuntimeTerminalOutcome::Succeeded).expect("sealed snapshot");
+    let snapshot = accumulated.seal(AttemptOutcome::Succeeded).expect("sealed snapshot");
     assert_eq!(snapshot.footer().retained_bytes, logical_bytes);
     assert_eq!(snapshot.footer().dropped_by_reason[0].reason, RuntimeObservationLossReason::ByteLimit);
 }
@@ -203,15 +203,15 @@ fn first_terminal_wins_and_live_snapshots_remain_explicitly_incomplete() {
     assert!(!live.footer().complete);
     assert_eq!(live.footer().terminal, None);
 
-    let first = session.seal(RuntimeTerminalOutcome::Succeeded).expect("first seal succeeds");
+    let first = session.seal(AttemptOutcome::Succeeded).expect("first seal succeeds");
     let second = session
-        .seal(RuntimeTerminalOutcome::Failed {
+        .seal(AttemptOutcome::Failed {
             error_code: AttemptFailureCode::Query(QueryErrorCode::Internal),
             error_status: AttemptFailureStatus::Permanent,
         })
         .expect("subsequent seal returns winner");
     assert!(first.footer().complete);
-    assert_eq!(first.footer().terminal, Some(RuntimeTerminalOutcome::Succeeded));
+    assert_eq!(first.footer().terminal, Some(AttemptOutcome::Succeeded));
     assert_eq!(second.footer().terminal, first.footer().terminal);
     assert!(session.live_snapshot().is_none());
 
@@ -231,7 +231,7 @@ fn concurrent_authorized_terminal_race_returns_one_winner() {
     let (session, _) = test_session(RuntimeObservationConfig::bounded(8, LARGE_BYTE_LIMIT));
     let owner = Arc::new(session);
     let barrier = Arc::new(Barrier::new(2));
-    let handles = [RuntimeTerminalOutcome::Succeeded, RuntimeTerminalOutcome::Cancelled]
+    let handles = [AttemptOutcome::Succeeded, AttemptOutcome::Cancelled]
         .into_iter()
         .map(|outcome| {
             let owner = Arc::clone(&owner);
@@ -297,7 +297,7 @@ fn jsonl_is_schema_labeled_ordered_and_round_trips() {
     session.record_for_plan(execution, || RuntimeObservationPayload::PlanExecutionBoundary {
         boundary: PlanExecutionBoundaryKind::Started,
     });
-    let snapshot = session.seal(RuntimeTerminalOutcome::Succeeded).expect("sealed snapshot");
+    let snapshot = session.seal(AttemptOutcome::Succeeded).expect("sealed snapshot");
 
     let mut jsonl = Vec::new();
     write_runtime_observation_jsonl(&snapshot, &mut jsonl).expect("JSONL export succeeds");
@@ -377,7 +377,7 @@ fn jsonl_matches_fixed_golden_bytes() {
     clock.set_monotonic_ns(13);
     session.record(query_started);
     let snapshot = session
-        .seal(RuntimeTerminalOutcome::Failed {
+        .seal(AttemptOutcome::Failed {
             error_code: AttemptFailureCode::Query(QueryErrorCode::Internal),
             error_status: AttemptFailureStatus::Permanent,
         })
@@ -398,7 +398,7 @@ fn jsonl_matches_fixed_golden_bytes() {
 fn writer_failure_does_not_mutate_or_consume_snapshot() {
     let (session, _) = test_session(RuntimeObservationConfig::bounded(8, LARGE_BYTE_LIMIT));
     session.record(query_started);
-    let snapshot = session.seal(RuntimeTerminalOutcome::Succeeded).expect("sealed snapshot");
+    let snapshot = session.seal(AttemptOutcome::Succeeded).expect("sealed snapshot");
     let footer_before = snapshot.footer().clone();
 
     let mut failing = FailingWriter { remaining: 8 };

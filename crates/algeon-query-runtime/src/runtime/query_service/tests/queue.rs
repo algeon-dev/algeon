@@ -695,7 +695,7 @@ fn attempt_bound_queued_close_seals_one_terminal_report_without_admission() {
     assert_eq!(error.fact_value("reason"), Some("admission_closed"));
 
     let report = completion.wait_timeout(Duration::from_secs(2)).expect("queued close seals the bound attempt report");
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Cancelled));
+    assert!(matches!(report.outcome, AttemptOutcome::Cancelled));
     assert_eq!(report.disposition, AttemptDisposition::Native);
     assert!(report.timestamps.admission_requested_ns.is_some());
     assert!(report.timestamps.admitted_ns.is_none());

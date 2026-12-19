@@ -223,13 +223,13 @@ fn shared_owner_seals_only_after_admission_release_and_query_cleanup() {
         .expect("capacity admits query");
     let lifecycle = RuntimePlanExecutionLifecycle::from_attempt(&attempt.handle(), PlanExecutionId::new("shared-plan"));
 
-    lifecycle.finish(RuntimeTerminalOutcome::Succeeded);
+    lifecycle.finish(AttemptOutcome::Succeeded);
     assert!(observation.sealed_snapshot().is_none(), "plan completion must not seal a shared query owner");
 
-    attempt.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+    attempt.commit_terminal(AttemptOutcome::Succeeded).unwrap();
     drop(handle);
     let snapshot = wait_for_sealed_observation(&observation);
-    assert_eq!(snapshot.footer().terminal, Some(RuntimeTerminalOutcome::Succeeded));
+    assert_eq!(snapshot.footer().terminal, Some(AttemptOutcome::Succeeded));
     let released = snapshot
         .events()
         .iter()
@@ -313,7 +313,7 @@ fn queued_waiter_drop_recovers_a_poisoned_admission_guard_before_terminal_comple
     );
     assert!(matches!(
         &wait_for_sealed_observation(&observation).footer().terminal,
-        Some(RuntimeTerminalOutcome::Failed { error_code, .. }) if *error_code == AttemptFailureCode::Query(QueryErrorCode::Internal)
+        Some(AttemptOutcome::Failed { error_code, .. }) if *error_code == AttemptFailureCode::Query(QueryErrorCode::Internal)
     ));
 }
 
@@ -332,10 +332,7 @@ fn close_drains_queued_completion_from_a_poisoned_admission_guard() {
     assert_eq!(error.code(), QueryErrorCode::Internal);
     assert_eq!(error.fact_value("reason"), Some("admission_mutex_poisoned"));
     assert_eq!(service.queued_len_recovering_poison(), 0, "close drains queued completion despite poison");
-    assert!(matches!(
-        &wait_for_sealed_observation(&observation).footer().terminal,
-        Some(RuntimeTerminalOutcome::Cancelled)
-    ));
+    assert!(matches!(&wait_for_sealed_observation(&observation).footer().terminal, Some(AttemptOutcome::Cancelled)));
     drop(waiter);
 }
 
@@ -355,10 +352,7 @@ fn close_and_wait_quiesces_after_admission_poison() {
         .expect("the queue, preflight set, and lifecycle tickets stay valid after poison, so the drain quiesces");
 
     assert_eq!(service.queued_len_recovering_poison(), 0, "close-and-wait drains queued completion despite poison");
-    assert!(matches!(
-        &wait_for_sealed_observation(&observation).footer().terminal,
-        Some(RuntimeTerminalOutcome::Cancelled)
-    ));
+    assert!(matches!(&wait_for_sealed_observation(&observation).footer().terminal, Some(AttemptOutcome::Cancelled)));
     drop(waiter);
 }
 
@@ -467,7 +461,7 @@ fn sweep_finishes_timeout_after_waiter_consumes_terminal_error() {
     let sealed = observation.sealed_snapshot().expect("sweep finalizes the queued completion");
     assert!(matches!(
         &sealed.footer().terminal,
-        Some(RuntimeTerminalOutcome::Failed { error_code, .. }) if *error_code == AttemptFailureCode::Query(QueryErrorCode::ServiceOverloaded)
+        Some(AttemptOutcome::Failed { error_code, .. }) if *error_code == AttemptFailureCode::Query(QueryErrorCode::ServiceOverloaded)
     ));
     assert_eq!(
         observed_admission_events(&observation),
@@ -522,7 +516,7 @@ fn sweep_preserves_attempt_binding_primary_failure_after_waiter_consumes_timeout
         .expect("queue sweep seals the attempt report");
     assert!(matches!(
         &report.outcome,
-        RuntimeTerminalOutcome::Failed { error_code, .. } if *error_code == AttemptFailureCode::Query(QueryErrorCode::ServiceOverloaded)
+        AttemptOutcome::Failed { error_code, .. } if *error_code == AttemptFailureCode::Query(QueryErrorCode::ServiceOverloaded)
     ));
     let primary = report.primary_failure.as_ref().expect("queue sweep retains the borrowed primary failure");
     assert_eq!(primary.code(), AttemptFailureCode::Query(QueryErrorCode::ServiceOverloaded));
@@ -572,7 +566,7 @@ fn sweep_finishes_health_rejection_after_waiter_consumes_terminal_error() {
     let sealed = observation.sealed_snapshot().expect("sweep finalizes the health-rejected completion");
     assert!(matches!(
         &sealed.footer().terminal,
-        Some(RuntimeTerminalOutcome::Failed { error_code, .. }) if *error_code == AttemptFailureCode::Query(QueryErrorCode::DeviceFault)
+        Some(AttemptOutcome::Failed { error_code, .. }) if *error_code == AttemptFailureCode::Query(QueryErrorCode::DeviceFault)
     ));
     assert_eq!(
         observed_admission_events(&observation),
@@ -611,11 +605,11 @@ fn query_service_context_uses_pre_admission_observation_identity() {
     );
 
     drop(admitted_context);
-    attempt.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+    attempt.commit_terminal(AttemptOutcome::Succeeded).unwrap();
     drop(handle);
     service.wait_for_stream_pools_idle(Duration::from_secs(1)).expect("stream pool becomes idle");
     let snapshot = wait_for_sealed_observation(&observation);
-    assert_eq!(snapshot.footer().terminal, Some(RuntimeTerminalOutcome::Succeeded));
+    assert_eq!(snapshot.footer().terminal, Some(AttemptOutcome::Succeeded));
     let admission_released = snapshot
         .events()
         .iter()
@@ -682,7 +676,7 @@ fn blocked_stream_cleanup_delays_query_seal_and_service_quiescence() {
 
     let stream_pool = service.inner.resources.devices.context_by_ordinal(0).unwrap().stream_pool();
     let cleanup_blocker = block_stream_cleanup_thread_for_test(stream_pool);
-    attempt.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+    attempt.commit_terminal(AttemptOutcome::Succeeded).unwrap();
     drop(handle);
 
     assert!(observation.sealed_snapshot().is_none(), "blocked stream cleanup keeps observation live");
@@ -696,7 +690,7 @@ fn blocked_stream_cleanup_delays_query_seal_and_service_quiescence() {
         .expect("service quiescence completes only after blocked stream cleanup");
 
     let snapshot = wait_for_sealed_observation(&observation);
-    assert_eq!(snapshot.footer().terminal, Some(RuntimeTerminalOutcome::Succeeded));
+    assert_eq!(snapshot.footer().terminal, Some(AttemptOutcome::Succeeded));
     let stream_events = snapshot
         .events()
         .iter()

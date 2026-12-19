@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use query_planning::correlation::QueryId;
 use query_runtime::observability::{
-    AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptDisposition, AttemptId, AttemptQueryId,
-    AttemptRetryAdvice, AttemptTimestamps, QUERY_ATTEMPT_REPORT_SCHEMA, QueryAttemptReport, RuntimeObservationConfig,
-    RuntimeObservationOwner, RuntimeTerminalOutcome, SealedRuntimeObservationSnapshot,
+    AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptDisposition, AttemptId, AttemptOutcome,
+    AttemptQueryId, AttemptRetryAdvice, AttemptTimestamps, QUERY_ATTEMPT_REPORT_SCHEMA, QueryAttemptReport,
+    RuntimeObservationConfig, RuntimeObservationOwner, SealedRuntimeObservationSnapshot,
 };
 
 /// A succeeded, not-admitted attempt report for `query_id`.
@@ -17,7 +17,7 @@ pub(crate) fn cpu_attempt_report(query_id: &str) -> QueryAttemptReport {
         query_id: Some(AttemptQueryId::new(query_id).expect("test query id is a valid attempt correlation")),
         trace_context: None,
         disposition: AttemptDisposition::CpuFallback,
-        outcome: RuntimeTerminalOutcome::Succeeded,
+        outcome: AttemptOutcome::Succeeded,
         primary_failure: None,
         retry_advice: AttemptRetryAdvice::no_retry_needed(),
         device_ordinal: None,

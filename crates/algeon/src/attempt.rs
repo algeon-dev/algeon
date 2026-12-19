@@ -57,10 +57,9 @@ use query_runtime::{
 pub use query_runtime::{
     attempt::{AttemptBackendCountersSnapshot, AttemptCancellation, AttemptCompletion},
     observability::{
-        AttemptCleanupDisposition, AttemptDisposition, AttemptId, AttemptQueryId, AttemptRetryAdvice,
+        AttemptCleanupDisposition, AttemptDisposition, AttemptId, AttemptOutcome, AttemptQueryId, AttemptRetryAdvice,
         AttemptRetryPrerequisite, AttemptRetryRecovery, AttemptTraceContext, QueryAttemptReport,
-        RuntimeObservationConfig, RuntimeTerminalOutcome, SealedRuntimeObservationSnapshot,
-        graph_observation::GraphMeasuredPeakRow,
+        RuntimeObservationConfig, SealedRuntimeObservationSnapshot, graph_observation::GraphMeasuredPeakRow,
     },
 };
 
@@ -477,7 +476,7 @@ impl QueryAttempt {
     /// authority moved into a result stream this is a no-op; the stream is the
     /// only remaining committer, and the runtime refuses a second terminal
     /// commit regardless.
-    fn commit(&self, outcome: RuntimeTerminalOutcome) {
+    fn commit(&self, outcome: AttemptOutcome) {
         let owner = self.owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(owner) = owner.as_ref() {
             let _ = owner.commit_terminal(outcome);
@@ -638,7 +637,7 @@ impl QueryAttempt {
                 return Err(error);
             },
             Err(panic) => {
-                self.commit(RuntimeTerminalOutcome::Panicked);
+                self.commit(AttemptOutcome::Panicked);
                 resume_unwind(panic);
             },
         };
@@ -814,7 +813,7 @@ fn commit_effective_cancellation(
 /// reaches the report, and anything else commits the text-free fallback.
 fn commit_adapter_error(owner: &AttemptOwner, error: &Error) {
     if error.code() == ErrorCode::Cancelled {
-        let _ = owner.commit_terminal(RuntimeTerminalOutcome::Cancelled);
+        let _ = owner.commit_terminal(AttemptOutcome::Cancelled);
     } else if let Some(native) = error.native_error() {
         let _ = owner.commit_query_error(native);
     } else {
@@ -854,7 +853,7 @@ impl AttemptStream {
         self.state.sealed_graph_claim_calibration_snapshot()
     }
 
-    fn commit(&self, outcome: RuntimeTerminalOutcome) {
+    fn commit(&self, outcome: AttemptOutcome) {
         let _ = self.owner.commit_terminal(outcome);
     }
 
@@ -865,7 +864,7 @@ impl AttemptStream {
     /// Commits the outer terminal result before destroying the physical
     /// stream. The attempt's outcome is then the root stream's result, and the
     /// teardown of its inputs does not reach a terminal state first.
-    fn finish_terminal(&mut self, outcome: RuntimeTerminalOutcome) {
+    fn finish_terminal(&mut self, outcome: AttemptOutcome) {
         self.terminal = true;
         self.commit(outcome);
         // Free the physical stream at the terminal commit, because this wrapper can outlive it.
@@ -938,11 +937,11 @@ impl Stream for AttemptStream {
         }));
         match poll {
             Err(panic) => {
-                this.finish_terminal(RuntimeTerminalOutcome::Panicked);
+                this.finish_terminal(AttemptOutcome::Panicked);
                 resume_unwind(panic);
             },
             Ok(Poll::Ready(None)) => {
-                this.finish_terminal(RuntimeTerminalOutcome::Succeeded);
+                this.finish_terminal(AttemptOutcome::Succeeded);
                 Poll::Ready(None)
             },
             Ok(Poll::Ready(Some(Err(error)))) => {
@@ -967,7 +966,7 @@ impl Drop for AttemptStream {
             // the primary unwind outcome, and that cleanup cancellation does
             // not downgrade it to `Cancelled`.
             if std::thread::panicking() {
-                self.finish_terminal(RuntimeTerminalOutcome::Panicked);
+                self.finish_terminal(AttemptOutcome::Panicked);
             } else if self.state.cancellation.is_cancelled() || self.state.cancellation.is_expired() {
                 self.finish_cancelled();
             } else {
@@ -975,7 +974,7 @@ impl Drop for AttemptStream {
                 // cancellation. Cancel so native work still running stops at
                 // its next boundary, and record `Dropped` as the cause.
                 self.state.cancellation.cancel();
-                self.finish_terminal(RuntimeTerminalOutcome::Dropped);
+                self.finish_terminal(AttemptOutcome::Dropped);
             }
         }
     }
@@ -1055,14 +1054,14 @@ impl QueryAttempt {
     /// Cancels the attempt's cancellation token and commits `Cancelled`.
     pub(crate) fn cancel_before_stream(&self) {
         self.state.cancellation.cancel();
-        self.commit(RuntimeTerminalOutcome::Cancelled);
+        self.commit(AttemptOutcome::Cancelled);
     }
 
     /// Commits `Succeeded` for a request that finishes without a result
     /// stream, such as DDL. A CTAS input that ran during planning shares the
     /// attempt's grant, which the attempt releases once this outcome commits.
     pub(crate) fn complete_without_result_stream(&self) {
-        self.commit(RuntimeTerminalOutcome::Succeeded);
+        self.commit(AttemptOutcome::Succeeded);
     }
 }
 

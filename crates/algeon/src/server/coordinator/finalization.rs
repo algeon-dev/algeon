@@ -11,7 +11,7 @@ use std::{
 use query_runtime::{
     attempt::AttemptCancellation,
     observability::{
-        QueryAttemptReport, RuntimeTerminalOutcome, SealedRuntimeObservationSnapshot, write_runtime_observation_jsonl,
+        AttemptOutcome, QueryAttemptReport, SealedRuntimeObservationSnapshot, write_runtime_observation_jsonl,
     },
 };
 
@@ -35,7 +35,7 @@ pub(crate) struct FinalizationInputs {
     pub(crate) key: QueryKey,
     pub(crate) claim: u64,
     pub(crate) terminal_outcome: QueryTerminalOutcome,
-    pub(crate) attempt_outcome: Option<RuntimeTerminalOutcome>,
+    pub(crate) attempt_outcome: Option<AttemptOutcome>,
     /// `None` when the query registered without a capture.
     pub(crate) captured: Option<CapturedQuery>,
     pub(crate) attempt_owned: bool,
@@ -76,7 +76,7 @@ impl FinalizationFailureContext {
 pub(crate) struct ShutdownTimeoutSnapshot {
     pub(crate) key: QueryKey,
     pub(crate) captured: Option<ShutdownCaptureSnapshot>,
-    pub(crate) attempt_outcome: Option<RuntimeTerminalOutcome>,
+    pub(crate) attempt_outcome: Option<AttemptOutcome>,
     pub(crate) hot: QueryHotCounterSnapshot,
     pub(crate) artifact_max_bytes: u64,
     pub(crate) live_stats_cache: Arc<LiveStatsCache>,

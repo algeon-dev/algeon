@@ -4,7 +4,7 @@ use std::{
 };
 
 use futures::future::BoxFuture;
-use query_runtime::{attempt::AttemptCancellation, observability::RuntimeTerminalOutcome};
+use query_runtime::{attempt::AttemptCancellation, observability::AttemptOutcome};
 
 use super::{
     CancellationToken, CapturedError, ExplainGpuOutputMode, Notify, QueryCancellation, QueryCoordinatorError,
@@ -207,7 +207,7 @@ impl CoordinatorReportHandoffTerminal {
     pub(super) fn finish_attempt_report_delivery_failed(
         &self,
         error: QueryCoordinatorError,
-        attempt_outcome: Option<RuntimeTerminalOutcome>,
+        attempt_outcome: Option<AttemptOutcome>,
     ) {
         match self {
             Self::Planning(terminal) => terminal.finish_attempt_report_delivery_failed(attempt_outcome),
@@ -332,7 +332,7 @@ impl CoordinatorExecutionTerminal {
     pub(super) fn finish_attempt_report_delivery_failed(
         &self,
         error: QueryCoordinatorError,
-        attempt_outcome: Option<RuntimeTerminalOutcome>,
+        attempt_outcome: Option<AttemptOutcome>,
     ) {
         let (status, captured) = adapter_error_to_status_and_capture(
             error.adapter_error("algeon_datafusion.server.flight.attempt_report_handoff"),
@@ -443,7 +443,7 @@ impl CoordinatorExecutionTerminal {
         &self,
         mut lease: QueryExecutionLease,
         outcome: CoordinatorExecutionTerminalOutcome,
-        attempt_outcome: Option<RuntimeTerminalOutcome>,
+        attempt_outcome: Option<AttemptOutcome>,
     ) {
         match outcome {
             CoordinatorExecutionTerminalOutcome::Captured { stage, status, captured } => {

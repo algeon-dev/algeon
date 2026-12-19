@@ -47,7 +47,7 @@ use datafusion::{
 use futures::StreamExt as _;
 use parquet::arrow::ArrowWriter;
 use query_planning::util::StableFnv1a64;
-use query_runtime::observability::{AttemptCleanupDisposition, RuntimeTerminalOutcome};
+use query_runtime::observability::{AttemptCleanupDisposition, AttemptOutcome};
 use tokio::time::{sleep, timeout};
 
 const ENV_ROWS_PER_BRANCH: &str = "ALGEON_SORT_SWEEP_ROWS_PER_BRANCH";
@@ -576,7 +576,7 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                 "cancel\t2\tcancel\t{cancel_latency_ms:.3}\tNaN\t0\t{outcome_label}\t{:?}\t{:?}\n",
                 report.disposition, report.outcome
             ));
-            if !matches!(report.outcome, RuntimeTerminalOutcome::Cancelled) {
+            if !matches!(report.outcome, AttemptOutcome::Cancelled) {
                 let _ = outcome;
                 return Err(format!("cancel probe: expected Cancelled, saw {outcome_label}").into());
             }

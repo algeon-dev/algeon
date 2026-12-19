@@ -5,7 +5,7 @@ use std::fmt;
 use query_planning::correlation::{QueryId, TraceId};
 use serde::{Deserialize, Serialize};
 
-use super::attempt_report::{CleanupFailureSummary, QueryAttemptReport, RuntimeTerminalOutcome};
+use super::attempt_report::{AttemptOutcome, CleanupFailureSummary, QueryAttemptReport};
 use crate::observability::{RuntimeTaskId, TaskAttemptId};
 
 /// JSONL schema emitted by sealed runtime observation snapshots.
@@ -1228,7 +1228,7 @@ pub struct RuntimeObservationFooter {
     /// Whether the observation session sealed. Retention losses remain described separately.
     pub complete: bool,
     /// Committed query outcome, or `None` when no outcome was supplied at seal.
-    pub terminal: Option<RuntimeTerminalOutcome>,
+    pub terminal: Option<AttemptOutcome>,
     /// Retained topology rows, timeline events and bounded detail records.
     pub retained_records: u64,
     /// Deterministic logical bytes charged to retained records.

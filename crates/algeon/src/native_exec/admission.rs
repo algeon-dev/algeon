@@ -863,7 +863,7 @@ mod tests {
         source::{GpuResidentSource, SourceNode},
     };
     use query_runtime::{
-        observability::{QueryAttemptReport, RuntimeTerminalOutcome},
+        observability::{AttemptOutcome, QueryAttemptReport},
         runtime::{DeviceCapabilities, GpuDeviceMemoryLimit},
     };
     use tokio::{runtime::Builder as TestRuntimeBuilder, time::timeout};
@@ -1371,7 +1371,7 @@ mod tests {
 
         assert!(unwind.is_err(), "the inner panic must keep unwinding");
         drop(stream);
-        assert_eq!(sole_internal_attempt_report(&backend).outcome, RuntimeTerminalOutcome::Panicked);
+        assert_eq!(sole_internal_attempt_report(&backend).outcome, AttemptOutcome::Panicked);
     }
 
     fn panic_in_the_input_execute_reports_panicked_once() {
@@ -1385,7 +1385,7 @@ mod tests {
 
         assert!(unwind.is_err(), "the input panic must keep unwinding");
         drop(exec);
-        assert_eq!(sole_internal_attempt_report(&backend).outcome, RuntimeTerminalOutcome::Panicked);
+        assert_eq!(sole_internal_attempt_report(&backend).outcome, AttemptOutcome::Panicked);
     }
 
     #[test]
@@ -1506,7 +1506,7 @@ mod tests {
             observed_ticket.lock().expect("test ticket observation mutex").is_some(),
             "the internal attempt's ticket owns the execution round"
         );
-        assert_eq!(sole_internal_attempt_report(&backend).outcome, RuntimeTerminalOutcome::Succeeded);
+        assert_eq!(sole_internal_attempt_report(&backend).outcome, AttemptOutcome::Succeeded);
     }
 
     async fn ambient_attempt_ticket_owns_the_round_without_an_internal_attempt() {
@@ -1544,7 +1544,7 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.find_algeon_error().is_some(), "input failure remains typed at the DataFusion boundary");
-        assert!(matches!(sole_internal_attempt_report(&backend).outcome, RuntimeTerminalOutcome::Failed { .. }));
+        assert!(matches!(sole_internal_attempt_report(&backend).outcome, AttemptOutcome::Failed { .. }));
     }
 
     async fn internal_attempt_stream_error_reports_one_failure() {
@@ -1557,7 +1557,7 @@ mod tests {
         assert!(error.find_algeon_error().is_some());
         drop(stream);
 
-        assert!(matches!(sole_internal_attempt_report(&backend).outcome, RuntimeTerminalOutcome::Failed { .. }));
+        assert!(matches!(sole_internal_attempt_report(&backend).outcome, AttemptOutcome::Failed { .. }));
     }
 
     #[test]
@@ -1627,7 +1627,7 @@ mod tests {
         assert_eq!(error.find_algeon_error().expect("cancelled error remains typed").code(), ErrorCode::Cancelled);
         drop(stream);
 
-        assert_eq!(sole_internal_attempt_report(&backend).outcome, RuntimeTerminalOutcome::Cancelled);
+        assert_eq!(sole_internal_attempt_report(&backend).outcome, AttemptOutcome::Cancelled);
     }
 
     fn dropping_task_context_before_stream_does_not_end_the_internal_attempt() {
@@ -1642,7 +1642,7 @@ mod tests {
             "the stream owns the attempt after its task context is dropped"
         );
         drop(stream);
-        assert_eq!(sole_internal_attempt_report(&backend).outcome, RuntimeTerminalOutcome::Dropped);
+        assert_eq!(sole_internal_attempt_report(&backend).outcome, AttemptOutcome::Dropped);
     }
 
     fn dropping_stream_without_polling_reports_dropped_once() {
@@ -1651,6 +1651,6 @@ mod tests {
 
         let stream = exec.execute(0, Arc::new(TaskContext::default())).expect("synthetic stream starts");
         drop(stream);
-        assert_eq!(sole_internal_attempt_report(&backend).outcome, RuntimeTerminalOutcome::Dropped);
+        assert_eq!(sole_internal_attempt_report(&backend).outcome, AttemptOutcome::Dropped);
     }
 }

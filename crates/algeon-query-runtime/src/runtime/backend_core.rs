@@ -1893,7 +1893,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        observability::{RuntimeObservationConfig, RuntimeObservationOwner, RuntimeTerminalOutcome},
+        observability::{AttemptOutcome, RuntimeObservationConfig, RuntimeObservationOwner},
         runtime::{
             BACKEND_METRIC_DEVICE_CAPACITY, GpuExecutionJobKind, GpuExecutionPool, QueryActivityLease,
             SourceSchedulerPolicy, observation_completion::ObservationCompletionWorkerLane,
@@ -2016,7 +2016,7 @@ mod tests {
         let begin = backend.begin_attempt(BeginAttemptRequest::default()).expect("inert backend begins an attempt");
         begin.owner.register_sealed_report_sink(|_| panic!("injected peer sink panic"));
 
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
         let first = backend.backend_metrics_snapshot();
         assert_eq!(first.attempts.completed(BackendAttemptDisposition::Unplanned, BackendAttemptOutcome::Succeeded), 1,);
 
@@ -2093,7 +2093,7 @@ mod tests {
             sender.send((sync, until, asynchronous)).expect("test receives close rejections");
         });
 
-        owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded)).expect("test seals observation owner");
+        owner.finish_query(Some(AttemptOutcome::Succeeded)).expect("test seals observation owner");
         let (sync, until, asynchronous) = receiver.recv_timeout(Duration::from_secs(2)).expect("observer delivered");
         for error in [sync.unwrap_err(), until.unwrap_err(), asynchronous.unwrap_err()] {
             assert_eq!(error.code(), QueryErrorCode::Internal);
@@ -2743,13 +2743,13 @@ mod tests {
 
         // A CPU-only attempt terminalizes without GPU cleanup and publishes
         // its report; only then may observation quiescence complete.
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
         let report = begin
             .completion
             .completion()
             .wait_timeout(Duration::from_secs(5))
             .expect("the attempt publishes its report during close");
-        assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+        assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
         drop(begin);
         assert_eq!(session.attempt_counters_snapshot().reports_ready, 1);
         let close = backend.close_and_wait(Duration::from_secs(10)).unwrap();
@@ -2761,10 +2761,10 @@ mod tests {
         let backend = inert_backend_for_observation_delivery_test();
         let begin = backend.begin_attempt(BeginAttemptRequest::default()).expect("attempt begins before close");
 
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
         let completion = begin.completion.completion();
         let report = completion.wait_timeout(Duration::from_secs(2)).expect("report is ready before close");
-        assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+        assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
 
         assert!(backend.close());
         let close = backend
@@ -2804,13 +2804,13 @@ mod tests {
 
             let attempts_begun = match begin {
                 Ok(begin) => {
-                    begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+                    begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
                     let report = begin
                         .completion
                         .completion()
                         .wait_timeout(Duration::from_secs(2))
                         .expect("winning begin publishes");
-                    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+                    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
                     1
                 },
                 Err(error) => {
@@ -2842,12 +2842,12 @@ mod tests {
 
         let begin = session.begin_attempt(BeginAttemptRequest::default()).unwrap();
         drop(begin.completion);
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Dropped).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Dropped).unwrap();
         drop(begin.owner);
 
         let drained = session.take_abandoned_attempt_reports(8);
         assert_eq!(drained.len(), 1);
-        assert!(matches!(drained[0].outcome, RuntimeTerminalOutcome::Dropped));
+        assert!(matches!(drained[0].outcome, AttemptOutcome::Dropped));
         let counters = session.attempt_counters_snapshot();
         assert_eq!(counters.completion_queue_pushed, 1);
         assert_eq!(counters.completion_queue_overflowed, 0);

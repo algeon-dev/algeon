@@ -1367,8 +1367,8 @@ mod tests {
         metrics::QueryMetrics,
         observability::{
             AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptDisposition, AttemptHealthTransition,
-            AttemptId, AttemptRetryAdvice, RuntimeTerminalOutcome, SEALED_ATTEMPT_PROJECTION_SCHEMA,
-            SealedAttemptLabels, SealedAttemptProjection,
+            AttemptId, AttemptOutcome, AttemptRetryAdvice, SEALED_ATTEMPT_PROJECTION_SCHEMA, SealedAttemptLabels,
+            SealedAttemptProjection,
             graph_observation::{GraphClaimExecutionState, GraphMeasuredPeakProvenance, GraphMeasuredPeakRow},
         },
     };
@@ -1457,7 +1457,7 @@ mod tests {
             schema: SEALED_ATTEMPT_PROJECTION_SCHEMA,
             attempt_id: AttemptId::mint(),
             disposition: AttemptDisposition::Native,
-            outcome: RuntimeTerminalOutcome::Panicked,
+            outcome: AttemptOutcome::Panicked,
             cleanup_disposition: AttemptCleanupDisposition::CompletedWithFailures,
             cleanup_failure_count: 7,
             cleanup_failure_count_complete: false,

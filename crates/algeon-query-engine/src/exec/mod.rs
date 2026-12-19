@@ -98,8 +98,8 @@ use query_runtime::{
     metrics::SourceReadRuntimeMetrics,
     native_error::cudf_query_error,
     observability::{
-        PlanEdgeRow, PlanExecutionId, PlanNodeRow, RuntimeExecutionObservationScope, RuntimeObservationRecordClass,
-        RuntimePlanNodeId, RuntimeTerminalOutcome, RuntimeTopologyRecord,
+        AttemptOutcome, PlanEdgeRow, PlanExecutionId, PlanNodeRow, RuntimeExecutionObservationScope,
+        RuntimeObservationRecordClass, RuntimePlanNodeId, RuntimeTopologyRecord,
     },
     runtime::{
         ExecutionContext, RetryFacts,
@@ -316,8 +316,8 @@ fn execute_query_plan_with_observation(
         execution_metrics.record_allocator_high_water_bytes(usage.peak_bytes);
     }
     let terminal = match &result {
-        Ok(_) => RuntimeTerminalOutcome::Succeeded,
-        Err(error) => RuntimeTerminalOutcome::from_query_error(error),
+        Ok(_) => AttemptOutcome::Succeeded,
+        Err(error) => AttemptOutcome::from_query_error(error),
     };
     let snapshot = lifecycle.finish(terminal);
     let metrics = PlanMetrics::new(execution_metrics.recorder().clone(), query_id, trace_id);
@@ -488,7 +488,7 @@ mod tests {
         session
     }
 
-    fn assert_key_unavailable_evidence(outcome: &QueryExecutionOutcome, expected_terminal: RuntimeTerminalOutcome) {
+    fn assert_key_unavailable_evidence(outcome: &QueryExecutionOutcome, expected_terminal: AttemptOutcome) {
         let snapshot = outcome.observation().expect("key failure still returns sealed evidence");
         assert_eq!(snapshot.footer().terminal, Some(expected_terminal));
         assert!(snapshot.footer().degraded);
@@ -531,7 +531,7 @@ mod tests {
 
         let output = outcome.result().expect("source-location key failure must not fail the query");
         assert_eq!(output.as_host_arrow().expect("host sink returns Arrow").num_rows(), 1);
-        assert_key_unavailable_evidence(&outcome, RuntimeTerminalOutcome::Succeeded);
+        assert_key_unavailable_evidence(&outcome, AttemptOutcome::Succeeded);
     }
 
     #[test]
@@ -556,6 +556,6 @@ mod tests {
         .expect("literal plan admits");
         let cancelled = execute_query_plan(observed.context(), QueryExecutionRequest::admitted(&admitted));
         assert!(matches!(cancelled.result(), Err(error) if error.code() == QueryErrorCode::Cancelled));
-        assert_key_unavailable_evidence(&cancelled, RuntimeTerminalOutcome::Cancelled);
+        assert_key_unavailable_evidence(&cancelled, AttemptOutcome::Cancelled);
     }
 }

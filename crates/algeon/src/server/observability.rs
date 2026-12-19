@@ -11,7 +11,7 @@ use datafusion::{
     common::DataFusionError,
     physical_plan::{ExecutionPlan, displayable, metrics::MetricsSet},
 };
-use query_runtime::observability::{AttemptDisposition, QueryAttemptReport, RuntimeTerminalOutcome};
+use query_runtime::observability::{AttemptDisposition, AttemptOutcome, QueryAttemptReport};
 use tonic::metadata::MetadataMap;
 
 use crate::server::{
@@ -921,23 +921,23 @@ impl CapturedQuery {
             return NativeDataFusionRuntime::NotStarted;
         }
         match &report.outcome {
-            RuntimeTerminalOutcome::Succeeded => NativeDataFusionRuntime::Succeeded {
+            AttemptOutcome::Succeeded => NativeDataFusionRuntime::Succeeded {
                 output_batches: self.metrics.output_batches.unwrap_or(0),
                 output_rows: self.metrics.output_rows.unwrap_or(0),
                 output_bytes: self.metrics.output_bytes.unwrap_or(0),
                 metrics: MetricsSet::new(),
             },
-            RuntimeTerminalOutcome::Failed { .. } => {
+            AttemptOutcome::Failed { .. } => {
                 NativeDataFusionRuntime::Failed { message: attempt_failure_message(report), metrics: None }
             },
-            RuntimeTerminalOutcome::Cancelled => NativeDataFusionRuntime::Interrupted {
+            AttemptOutcome::Cancelled => NativeDataFusionRuntime::Interrupted {
                 outcome: NativeDataFusionRuntimeOutcome::Cancelled,
                 metrics: None,
             },
-            RuntimeTerminalOutcome::Dropped => {
+            AttemptOutcome::Dropped => {
                 NativeDataFusionRuntime::Interrupted { outcome: NativeDataFusionRuntimeOutcome::Dropped, metrics: None }
             },
-            RuntimeTerminalOutcome::Panicked => NativeDataFusionRuntime::Interrupted {
+            AttemptOutcome::Panicked => NativeDataFusionRuntime::Interrupted {
                 outcome: NativeDataFusionRuntimeOutcome::Panicked,
                 metrics: None,
             },
@@ -961,7 +961,7 @@ fn attempt_failure_message(report: &QueryAttemptReport) -> String {
 
 /// The server may retain a terminal outcome before it has the full sealed
 /// projection. Its label still comes from the engine's one closed mapping.
-pub(super) fn attempt_outcome_label(outcome: &RuntimeTerminalOutcome) -> &'static str {
+pub(super) fn attempt_outcome_label(outcome: &AttemptOutcome) -> &'static str {
     outcome.stable_label()
 }
 
@@ -1292,7 +1292,7 @@ mod tests {
             query_id: None,
             trace_context: None,
             disposition: AttemptDisposition::Native,
-            outcome: RuntimeTerminalOutcome::Cancelled,
+            outcome: AttemptOutcome::Cancelled,
             primary_failure: None,
             retry_advice: AttemptRetryAdvice::do_not_retry(),
             device_ordinal: Some(0),

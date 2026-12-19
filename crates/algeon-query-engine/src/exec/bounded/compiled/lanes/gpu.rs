@@ -33,9 +33,9 @@ use query_runtime::{
     attempt::{AttemptOwner, BeginAttemptRequest},
     metrics::QueryMetrics,
     observability::{
-        AttemptCleanupDisposition, AttemptDisposition, AttemptQueryId, PlanExecutionId, RuntimeObservationConfig,
-        RuntimeObservationOwner, RuntimeObservationPayload, RuntimePlanExecutionLifecycle, RuntimeTaskId,
-        RuntimeTerminalOutcome, RuntimeTimelineEvent, RuntimeWorkerId, StreamLeaseLifecycleState,
+        AttemptCleanupDisposition, AttemptDisposition, AttemptOutcome, AttemptQueryId, PlanExecutionId,
+        RuntimeObservationConfig, RuntimeObservationOwner, RuntimeObservationPayload, RuntimePlanExecutionLifecycle,
+        RuntimeTaskId, RuntimeTimelineEvent, RuntimeWorkerId, StreamLeaseLifecycleState,
     },
     runtime::{
         AdmittedQueryContext, ExecutionCancellation, ExecutionContext, GpuBackendConfig, GpuBackendCore,
@@ -583,7 +583,7 @@ fn resident_chunk_cancellation_drains_workers_without_committing() {
     canceller.join().expect("the cancelling thread joins");
     assert_eq!(error.code(), QueryErrorCode::Cancelled, "cancellation is typed");
     assert_eq!(metrics.snapshot().source_chunks_committed, 0, "cancelled chunk outputs never commit");
-    lifecycle.finish(RuntimeTerminalOutcome::Cancelled);
+    lifecycle.finish(AttemptOutcome::Cancelled);
 }
 
 /// A cancelled attempt whose terminal commit releases the query handle while
@@ -619,7 +619,7 @@ fn lane_work_failing_after_handle_release_records_no_cleanup_failure() {
         std::thread::spawn(move || {
             entered.wait();
             cancellation.cancel();
-            attempt.commit_terminal(RuntimeTerminalOutcome::Cancelled).expect("the cancel terminalizes the attempt");
+            attempt.commit_terminal(AttemptOutcome::Cancelled).expect("the cancel terminalizes the attempt");
             release.wait();
             attempt
         })
@@ -654,7 +654,7 @@ fn lane_work_failing_after_handle_release_records_no_cleanup_failure() {
     let attempt = canceller.join().expect("the cancelling thread joins");
     assert_eq!(error.code(), QueryErrorCode::Cancelled, "the first lane's cancellation is the primary error");
 
-    execution_lifecycle.finish(RuntimeTerminalOutcome::Cancelled);
+    execution_lifecycle.finish(AttemptOutcome::Cancelled);
     drop(context);
     drop(root);
     drop(admitted);
@@ -790,7 +790,7 @@ fn source_read_from_an_attempt_work_lease_runs_inline_instead_of_leasing_a_neste
         source_worker_leases, 0,
         "a read issued from a work lease runs inline on that lease instead of leasing a nested worker"
     );
-    lifecycle.finish(RuntimeTerminalOutcome::Succeeded);
+    lifecycle.finish(AttemptOutcome::Succeeded);
     drop(lane_lease);
 }
 

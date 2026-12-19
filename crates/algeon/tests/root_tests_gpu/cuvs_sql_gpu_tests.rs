@@ -13,7 +13,7 @@ use algeon::{
 };
 #[cfg(feature = "cugraph")]
 use algeon::{
-    attempt::RuntimeTerminalOutcome,
+    attempt::AttemptOutcome,
     cugraph_sql::CugraphSqlConfig,
     native_report::NativeDataFusionExecutionMetrics,
     planner::{FinalPlanDisposition, classify_final_plan},
@@ -698,7 +698,7 @@ async fn functions_only_executes_cugraph_through_cpu_join_into_cuvs_under_one_ad
         reports = backend.take_abandoned_attempt_reports(8);
     }
     assert_eq!(reports.len(), 1, "a plain collect of the mixed plan runs as one internal attempt");
-    assert!(matches!(reports[0].outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(reports[0].outcome, AttemptOutcome::Succeeded));
     assert!(reports[0].admission.is_some(), "both native fragments execute under the attempt's one grant");
     close_cuvs_test_backend(backend, ctx);
 }

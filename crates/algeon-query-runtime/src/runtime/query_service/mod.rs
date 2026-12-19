@@ -34,8 +34,8 @@ use super::{
     },
 };
 use crate::observability::{
-    AdmissionLifecycleState, AdmissionRequestId, RuntimeAdmissionObservation, RuntimeObservationHandle,
-    RuntimeObservationPayload, RuntimeTerminalOutcome,
+    AdmissionLifecycleState, AdmissionRequestId, AttemptOutcome, RuntimeAdmissionObservation, RuntimeObservationHandle,
+    RuntimeObservationPayload,
 };
 
 mod admission;

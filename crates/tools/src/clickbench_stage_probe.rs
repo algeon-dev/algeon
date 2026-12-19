@@ -37,8 +37,8 @@ use query_engine::exec::{QueryExecutionRequest, execute_query_plan, output::Quer
 use query_runtime::{
     attempt::{AttemptOwner, BeginAttemptRequest},
     observability::{
-        AttemptDisposition, AttemptQueryId, LiveRuntimeObservationSnapshot, RuntimeObservationConfig,
-        RuntimeObservationHandle, RuntimeObservationPayload, RuntimeOperatorStageState, RuntimeTerminalOutcome,
+        AttemptDisposition, AttemptOutcome, AttemptQueryId, LiveRuntimeObservationSnapshot, RuntimeObservationConfig,
+        RuntimeObservationHandle, RuntimeObservationPayload, RuntimeOperatorStageState,
         SealedRuntimeObservationSnapshot, write_runtime_observation_jsonl,
     },
     runtime::{
@@ -221,7 +221,7 @@ async fn probe_native_observed(
 
     let (result, _, _) = outcome.into_parts();
     match &result {
-        Ok(_) => attempt.commit_terminal(RuntimeTerminalOutcome::Succeeded)?,
+        Ok(_) => attempt.commit_terminal(AttemptOutcome::Succeeded)?,
         Err(error) => attempt.commit_query_error(error)?,
     }
     let cancelled = cancellation.is_cancelled();

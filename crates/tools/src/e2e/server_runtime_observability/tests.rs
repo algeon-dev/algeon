@@ -7,9 +7,8 @@ use std::{
 use arrow_flight::FlightData;
 use prost::Message as _;
 use query_runtime::observability::{
-    AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptDisposition, AttemptId, AttemptRetryAdvice,
-    RUNTIME_OBSERVATION_JSONL_SCHEMA, RuntimeTerminalOutcome, SEALED_ATTEMPT_PROJECTION_SCHEMA,
-    SealedAttemptProjection,
+    AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptDisposition, AttemptId, AttemptOutcome,
+    AttemptRetryAdvice, RUNTIME_OBSERVATION_JSONL_SCHEMA, SEALED_ATTEMPT_PROJECTION_SCHEMA, SealedAttemptProjection,
 };
 use serde_json::{Value, json};
 
@@ -49,7 +48,7 @@ fn attempt_projection() -> Value {
         schema: SEALED_ATTEMPT_PROJECTION_SCHEMA,
         attempt_id: AttemptId::mint(),
         disposition: AttemptDisposition::Native,
-        outcome: RuntimeTerminalOutcome::Succeeded,
+        outcome: AttemptOutcome::Succeeded,
         cleanup_disposition: AttemptCleanupDisposition::Completed,
         cleanup_failure_count: 0,
         cleanup_failure_count_complete: true,

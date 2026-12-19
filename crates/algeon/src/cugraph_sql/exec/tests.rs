@@ -44,9 +44,7 @@ use query_planning::{
     },
 };
 use query_runtime::{
-    observability::{
-        AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptDisposition, RuntimeTerminalOutcome,
-    },
+    observability::{AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptDisposition, AttemptOutcome},
     runtime::{ExecutionCancellation, QueryAdmissionRequest, StandaloneConfig},
 };
 use tokio::{runtime::Builder as TestRuntimeBuilder, task::yield_now, time::timeout};
@@ -2616,7 +2614,7 @@ async fn repeated_similarity_cte_executes_once_per_attempt_across_graph_inputs()
         let attempt = backend.backend().begin_attempt(AttemptOptions::default()).unwrap();
         let batches = attempt.sql(&ctx, sql).await.unwrap().try_collect::<Vec<_>>().await.unwrap();
         let report = attempt.completion().await;
-        assert_eq!(report.outcome, RuntimeTerminalOutcome::Succeeded, "{report:#?}");
+        assert_eq!(report.outcome, AttemptOutcome::Succeeded, "{report:#?}");
         assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::Completed, "{report:#?}");
         assert_eq!(
             report.capacity_disposition,
@@ -2695,7 +2693,7 @@ async fn force_atlas2_count_and_coordinate_sums_execute_natively() {
         report.disposition
     );
     assert!(
-        matches!(report.outcome, RuntimeTerminalOutcome::Succeeded),
+        matches!(report.outcome, AttemptOutcome::Succeeded),
         "ForceAtlas2 aggregate must seal a success: {:?}",
         report.outcome
     );

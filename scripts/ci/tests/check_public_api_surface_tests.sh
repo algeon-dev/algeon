@@ -317,28 +317,28 @@ assert_contains "${facade_output}" "PASS: 1 live owner types have unique approve
 echo "PASS: an approved selective re-export has a reachable facade path"
 
 printf '%s\n' \
-  'pub use algeon::attempt::RuntimeTerminalOutcome' \
+  'pub use algeon::attempt::AttemptOutcome' \
   >"${facade_snapshot}"
 printf '%s\n' \
   "${facade_header}" \
-  $'algeon::attempt::RuntimeTerminalOutcome\tquery_runtime::observability::attempt_report::RuntimeTerminalOutcome\tattempt observability\tRE-EXPORT\talgeon::attempt::RuntimeTerminalOutcome\tstable terminal outcome' \
+  $'algeon::attempt::AttemptOutcome\tquery_runtime::observability::attempt_report::AttemptOutcome\tattempt observability\tRE-EXPORT\talgeon::attempt::AttemptOutcome\tstable terminal outcome' \
   >"${facade_ledger}"
 python3 scripts/ci/check_public_api_facade.py "${facade_snapshot}" "${facade_ledger}" >"${facade_output}"
 assert_contains "${facade_output}" "PASS: 1 live owner types have unique approved facade reachability"
 echo "PASS: a pure facade re-export has a live disposition"
 
 printf '%s\n' \
-  'pub use algeon::attempt::RuntimeTerminalOutcome' \
+  'pub use algeon::attempt::AttemptOutcome' \
   >"${facade_snapshot}"
 printf '%s\n' \
   "${facade_header}" \
-  $'algeon::attempt::RuntimeTerminalOutcome\tquery_runtime::observability::attempt_report::RuntimeTerminalOutcome\tattempt observability\tHIDE\talgeon::attempt::RuntimeTerminalOutcome\tinternal terminal outcome' \
+  $'algeon::attempt::AttemptOutcome\tquery_runtime::observability::attempt_report::AttemptOutcome\tattempt observability\tHIDE\talgeon::attempt::AttemptOutcome\tinternal terminal outcome' \
   >"${facade_ledger}"
 if python3 scripts/ci/check_public_api_facade.py "${facade_snapshot}" "${facade_ledger}" >"${facade_output}" 2>&1; then
   echo "FAIL: a pure facade re-export with HIDE disposition passed the facade policy" >&2
   exit 1
 fi
-assert_contains "${facade_output}" "forbidden HIDE type reappeared in the live surface: query_runtime::observability::attempt_report::RuntimeTerminalOutcome"
+assert_contains "${facade_output}" "forbidden HIDE type reappeared in the live surface: query_runtime::observability::attempt_report::AttemptOutcome"
 echo "PASS: a pure facade re-export cannot bypass a HIDE disposition"
 
 printf '%s\n' \

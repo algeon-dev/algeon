@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use query_runtime::observability::{RuntimeObservationConfig, RuntimeTerminalOutcome};
+use query_runtime::observability::{AttemptOutcome, RuntimeObservationConfig};
 
 use super::{
     super::observability::CapturedError,
@@ -202,7 +202,7 @@ impl QueryPlanningReportDeliveryTerminal {
         &self.key
     }
 
-    pub(crate) fn finish_attempt_report_delivery_failed(&self, attempt_outcome: Option<RuntimeTerminalOutcome>) {
+    pub(crate) fn finish_attempt_report_delivery_failed(&self, attempt_outcome: Option<AttemptOutcome>) {
         if let Some(coordinator) = self.coordinator.upgrade() {
             coordinator.abandon_attempt_report_delivery(&self.key, attempt_outcome);
         }
@@ -364,7 +364,7 @@ impl QueryExecutionLease {
         stage: &'static str,
         status: &tonic::Status,
         error: CapturedError,
-        attempt_outcome: Option<RuntimeTerminalOutcome>,
+        attempt_outcome: Option<AttemptOutcome>,
     ) {
         if self.released {
             return;

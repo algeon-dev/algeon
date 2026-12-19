@@ -26,7 +26,7 @@ use futures::{StreamExt, stream::once};
 use query_planning::error::{AttemptFailureCode, QueryErrorCode};
 use query_runtime::observability::{
     AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptDisposition, AttemptFailureFactValue,
-    AttemptHealthTransition, QueryAttemptReport, RuntimeTerminalOutcome,
+    AttemptHealthTransition, AttemptOutcome, QueryAttemptReport,
 };
 use tokio::{sync::OwnedSemaphorePermit, time::sleep};
 
@@ -152,7 +152,7 @@ async fn query_errors_distinguish_rejected_starts_from_failed_planning() {
     let report = failure.report().unwrap();
     assert_eq!(report.query_id.as_ref().unwrap().as_str(), "request-1");
     assert_eq!(report.disposition, AttemptDisposition::Unplanned);
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Failed { .. }));
+    assert!(matches!(report.outcome, AttemptOutcome::Failed { .. }));
     assert_eq!(failure.retry_advice(), Some(report.retry_advice));
     assert_eq!(backend.attempt_counters_snapshot().attempts_begun, begun + 1);
     assert!(backend.take_abandoned_attempt_reports(4).is_empty());
@@ -173,11 +173,11 @@ async fn query_stream_seals_cancellation_and_early_finish_without_draining() -> 
     assert_eq!(Error::find(&failure).unwrap().code(), ErrorCode::Cancelled);
     assert!(stream.next().await.is_none());
     let report = stream.finish().await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Cancelled));
+    assert!(matches!(report.outcome, AttemptOutcome::Cancelled));
     assert!(std::sync::Arc::ptr_eq(&report, failure.report().unwrap()));
 
     let early = backend.sql(&ctx, "SELECT 1").stream().await?.finish().await;
-    assert!(matches!(early.outcome, RuntimeTerminalOutcome::Dropped));
+    assert!(matches!(early.outcome, AttemptOutcome::Dropped));
     Ok(())
 }
 
@@ -191,13 +191,13 @@ async fn query_collection_keeps_the_native_grant_and_report_on_success_and_drain
     assert_eq!(output.batches.iter().map(|batch| batch.num_rows()).sum::<usize>(), 2);
     assert_eq!(output.report.admission.as_ref().unwrap().grant_bytes, cap);
     assert_eq!(output.report.capacity_disposition, AttemptCapacityDisposition::Released);
-    assert!(matches!(output.report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(output.report.outcome, AttemptOutcome::Succeeded));
 
     let failure =
         backend.sql(&ctx, "SELECT to_timestamp(k), SUM(v) FROM native_rows GROUP BY k").collect().await.unwrap_err();
     let report = failure.report().unwrap();
     assert_ne!(report.attempt_id, output.report.attempt_id);
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Failed { .. }));
+    assert!(matches!(report.outcome, AttemptOutcome::Failed { .. }));
     assert_eq!(report.disposition, AttemptDisposition::PartialNative);
     assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
     assert!(backend.take_abandoned_attempt_reports(4).is_empty());
@@ -223,7 +223,7 @@ async fn correlation_is_bounded_and_cpu_attempt_waits_for_eof() {
     let report = attempt.completion().await;
     assert_eq!(report.attempt_id, first_id);
     assert_eq!(report.disposition, AttemptDisposition::CpuFallback);
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert!(report.timestamps.physical_execution_started_ns.is_some());
     assert!(report.admission.is_none());
 
@@ -240,13 +240,13 @@ async fn planning_failure_cancellation_drop_and_disabled_observation_publish_rep
     assert!(planning.sql(&ctx, "SELECT FROM").await.is_err());
     let planning_report = planning.completion().await;
     assert_eq!(planning_report.disposition, AttemptDisposition::Unplanned);
-    assert!(matches!(planning_report.outcome, RuntimeTerminalOutcome::Failed { .. }));
+    assert!(matches!(planning_report.outcome, AttemptOutcome::Failed { .. }));
     assert!(planning_report.timestamps.physical_execution_started_ns.is_none());
 
     let cancelled = backend.begin_attempt(AttemptOptions::default()).unwrap();
     cancelled.cancellation().cancel();
     assert!(cancelled.sql(&ctx, "SELECT 1").await.is_err());
-    assert!(matches!(cancelled.completion().await.outcome, RuntimeTerminalOutcome::Cancelled));
+    assert!(matches!(cancelled.completion().await.outcome, AttemptOutcome::Cancelled));
 
     let dropped = backend
         .begin_attempt(AttemptOptions { observation: RuntimeObservationConfig::disabled(), ..Default::default() })
@@ -254,7 +254,7 @@ async fn planning_failure_cancellation_drop_and_disabled_observation_publish_rep
     let stream = dropped.sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
     drop(stream);
     let report = dropped.completion().await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Dropped));
+    assert!(matches!(report.outcome, AttemptOutcome::Dropped));
     assert_eq!(report.disposition, AttemptDisposition::CpuFallback);
 }
 
@@ -316,7 +316,7 @@ async fn native_invocation_shares_one_admission_and_distinct_boundaries() {
         "native aggregate over parquet must execute natively: {:?}",
         report.disposition
     );
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert_eq!(report.device_ordinal, Some(0), "the admission assigns exactly one device");
     let admission = report.admission.as_ref().expect("native execution records admission facts");
     assert_eq!(admission.device_ordinal, 0);
@@ -359,7 +359,7 @@ async fn reused_plans_mint_fresh_attempts_and_never_observe_plan_lifetime_attemp
         batch.unwrap();
     }
     let report = completion.await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     let metrics = below_native_admission(&plan).metrics().expect("native root exposes DataFusion metrics");
     let execution = planner.sealed_native_execution_snapshot().expect("sealed native execution snapshot");
     assert_eq!(execution.attempt_id, planner_id);
@@ -399,7 +399,7 @@ async fn reused_plans_mint_fresh_attempts_and_never_observe_plan_lifetime_attemp
     }
     let report = completion.await;
     assert_eq!(report.attempt_id, second_id);
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert!(report.admission.is_some(), "reused plan admits under the new attempt");
     assert_eq!(
         below_native_admission(&plan).metrics().unwrap().sum_by_name("attempt_report_rows").unwrap().as_usize(),
@@ -425,7 +425,7 @@ async fn reused_plans_mint_fresh_attempts_and_never_observe_plan_lifetime_attemp
     drain(execute_stream(plan, raw_ctx.task_ctx()).expect("raw execution starts")).await;
     let report = sole_abandoned_report(&backend).await;
     assert!(![planner_id, second_id].contains(&report.attempt_id), "raw execution begins a fresh attempt");
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert!(report.admission.is_some(), "the internal attempt admits the raw execution");
 }
 
@@ -507,7 +507,7 @@ async fn panic_in_result_stream_is_terminal_exactly_once_and_unwinds() {
     assert!(caught.is_err(), "the panic unwinds through the algeon boundary");
     drop(stream);
     let report = completion.await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Panicked));
+    assert!(matches!(report.outcome, AttemptOutcome::Panicked));
     assert!(matches!(report.disposition, AttemptDisposition::CpuFallback));
 }
 
@@ -524,7 +524,7 @@ async fn abandoned_reports_are_best_effort_delivery_loss_only() {
         batch.unwrap();
     }
     let report = first.completion().await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
 
     let drained = backend.take_abandoned_attempt_reports(8);
     assert_eq!(drained.len(), 1);
@@ -565,10 +565,7 @@ async fn close_before_planning_seals_backend_closing_without_admission() {
     assert_eq!(algeon_error.fact_value("reason"), Some("backend_closing"));
 
     let report = completion.await;
-    assert!(matches!(
-        report.outcome,
-        RuntimeTerminalOutcome::Failed { error_code: AttemptFailureCode::BackendClosing, .. }
-    ));
+    assert!(matches!(report.outcome, AttemptOutcome::Failed { error_code: AttemptFailureCode::BackendClosing, .. }));
     assert_eq!(report.disposition, AttemptDisposition::Unplanned);
     assert!(report.admission.is_none());
     assert!(report.timestamps.planning_started_ns.is_none());
@@ -604,7 +601,7 @@ async fn close_during_cpu_result_drain_times_out_then_recovers_after_one_report(
         batch.expect("CPU result drain remains usable after close starts");
     }
     let report = completion.await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert_eq!(report.disposition, AttemptDisposition::CpuFallback);
     assert!(report.timestamps.physical_execution_started_ns.is_some());
     assert!(report.timestamps.report_ready_ns.is_some());
@@ -627,14 +624,14 @@ async fn idle_installed_context_does_not_block_close_and_reports_outlive_quiesce
         batch.unwrap();
     }
     let report = completion.await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
 
     // An idle installed SessionContext does not block close or quiescence:
     let close = backend.close_and_wait(std::time::Duration::from_secs(10)).expect("close completes");
     assert!(close.gpu_resource_quiescent);
     // The published report remains readable after GPU-resource quiescence.
     // Observation state never retains the device lease.
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert!(report.timestamps.cleanup_complete_ns.is_some());
 
     let error = backend.begin_attempt(AttemptOptions::default()).unwrap_err();
@@ -656,7 +653,7 @@ async fn cancellation_before_execute_and_mid_drain_are_cooperative() {
         Err(error) => error,
     };
     let report = planned.completion().await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Cancelled));
+    assert!(matches!(report.outcome, AttemptOutcome::Cancelled));
     assert_eq!(report.disposition, AttemptDisposition::CpuFallback);
     assert!(report.timestamps.physical_execution_started_ns.is_none());
 
@@ -669,7 +666,7 @@ async fn cancellation_before_execute_and_mid_drain_are_cooperative() {
     assert!(stream.next().await.is_none(), "the cancellation error exhausts the wrapper stream");
     assert!(stream.next().await.is_none(), "later polls must not re-enter the inner stream");
     let report = draining.completion().await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Cancelled));
+    assert!(matches!(report.outcome, AttemptOutcome::Cancelled));
 
     // Flight cancellation may discard the response stream before its next
     // poll. Once cancellation has propagated, `AttemptStream::drop` must
@@ -681,7 +678,7 @@ async fn cancellation_before_execute_and_mid_drain_are_cooperative() {
     cancelled_then_dropped.cancellation().cancel();
     drop(stream);
     let report = cancelled_then_dropped.completion().await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Cancelled));
+    assert!(matches!(report.outcome, AttemptOutcome::Cancelled));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -697,7 +694,7 @@ async fn dataframe_invocation_and_partial_drain_drop_terminalize() {
     }
     let report = attempt.completion().await;
     assert_eq!(report.disposition, AttemptDisposition::CpuFallback);
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert!(report.admission.is_none());
 
     // Dropping after a partial drain terminalizes as dropped exactly once.
@@ -707,7 +704,7 @@ async fn dataframe_invocation_and_partial_drain_drop_terminalize() {
     assert!(matches!(first, Some(Ok(_)) | None));
     drop(stream);
     let report = partial.completion().await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Dropped));
+    assert!(matches!(report.outcome, AttemptOutcome::Dropped));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -725,7 +722,7 @@ async fn deadline_expiry_cancels_planning_and_drain_with_typed_reason() {
     let algeon_error = DataFusionErrorExt::find_algeon_error(&error).expect("typed error");
     assert_eq!(algeon_error.fact_value("reason"), Some("deadline_expired"));
     let report = expired.completion().await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Cancelled));
+    assert!(matches!(report.outcome, AttemptOutcome::Cancelled));
     assert_eq!(
         report.primary_failure.as_ref().and_then(|summary| summary.facts().first()).map(|fact| fact.value()),
         Some(AttemptFailureFactValue::DeadlineExpired)
@@ -748,7 +745,7 @@ async fn deadline_expiry_cancels_planning_and_drain_with_typed_reason() {
     }
     let report = draining.completion().await;
     assert!(saw_error, "the drain surfaces the expired deadline");
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Cancelled));
+    assert!(matches!(report.outcome, AttemptOutcome::Cancelled));
     assert_eq!(
         report.primary_failure.as_ref().and_then(|summary| summary.facts().first()).map(|fact| fact.value()),
         Some(AttemptFailureFactValue::DeadlineExpired)
@@ -790,7 +787,7 @@ async fn admission_rejection_reports_the_typed_rejection_not_a_synthetic_drop() 
     assert!(
         matches!(
             &report.outcome,
-            RuntimeTerminalOutcome::Failed { error_code, .. } if *error_code == AttemptFailureCode::Query(QueryErrorCode::ServiceOverloaded)
+            AttemptOutcome::Failed { error_code, .. } if *error_code == AttemptFailureCode::Query(QueryErrorCode::ServiceOverloaded)
         ),
         "the report carries the typed rejection, not a synthetic drop: {:?}",
         report.outcome
@@ -824,7 +821,7 @@ async fn explain_inside_an_attempt_records_the_query_diagnostics_without_admissi
     assert_eq!(diagnostics.report.outcomes(), expected.report.outcomes());
 
     let report = attempt.completion().await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert!(report.admission.is_none());
 }
 
@@ -897,7 +894,7 @@ async fn plain_collect_runs_as_one_internal_attempt() {
     assert_eq!(batches.iter().map(|batch| batch.num_rows()).sum::<usize>(), 2);
     assert_eq!(backend.attempt_counters_snapshot().attempts_begun, begun + 1);
     let report = sole_abandoned_report(&backend).await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert_eq!(report.disposition, AttemptDisposition::Native);
     assert!(report.admission.is_some(), "the internal attempt admits the native plan once");
 }
@@ -937,7 +934,7 @@ async fn concurrent_plain_executions_on_one_context_run_one_attempt_each() {
     let reports = abandoned_reports(&backend, 2).await;
     assert_ne!(reports[0].attempt_id, reports[1].attempt_id);
     for report in &reports {
-        assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+        assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
         assert!(report.admission.is_some());
     }
 }
@@ -998,7 +995,7 @@ async fn native_fragments_under_datafusion_operators_share_the_attempts_one_gran
     assert_eq!(batches.iter().map(|batch| batch.num_rows()).sum::<usize>(), 2);
     assert_eq!(backend.attempt_counters_snapshot().attempts_begun, begun + 1);
     let report = sole_abandoned_report(&backend).await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded), "{:?}", report.outcome);
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded), "{:?}", report.outcome);
     assert_eq!(report.disposition, AttemptDisposition::PartialNative);
     assert!(report.admission.is_some(), "both fragments run under the attempt's one admission");
     assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
@@ -1022,7 +1019,7 @@ async fn failure_of_a_datafusion_operator_over_a_native_fragment_fails_the_attem
     assert!(failed, "the DataFusion operator's error ends the stream");
 
     let report = attempt.completion().await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Failed { .. }), "{:?}", report.outcome);
+    assert!(matches!(report.outcome, AttemptOutcome::Failed { .. }), "{:?}", report.outcome);
     assert_eq!(report.disposition, AttemptDisposition::PartialNative);
     assert!(report.admission.is_some(), "the native fragment ran under the attempt's grant");
     assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
@@ -1043,7 +1040,7 @@ async fn cancellation_of_datafusion_operators_over_native_fragments_releases_the
     assert!(stream.next().await.is_none());
 
     let report = attempt.completion().await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Cancelled), "{:?}", report.outcome);
+    assert!(matches!(report.outcome, AttemptOutcome::Cancelled), "{:?}", report.outcome);
     assert_eq!(report.disposition, AttemptDisposition::PartialNative);
     assert!(report.admission.is_some(), "a fragment ran before the cancellation");
     assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
@@ -1064,7 +1061,7 @@ async fn limit_over_a_native_fragment_stops_early_and_succeeds() {
     assert_eq!(rows, 1);
 
     let report = attempt.completion().await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded), "{:?}", report.outcome);
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded), "{:?}", report.outcome);
     assert_eq!(report.disposition, AttemptDisposition::PartialNative);
     assert!(report.admission.is_some());
     assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
@@ -1081,7 +1078,7 @@ async fn ctas_inner_plan_runs_inside_one_attempt() {
     ctx.sql(&format!("CREATE TABLE plain_totals AS {NATIVE_AGGREGATE_SQL}")).await.unwrap();
     assert_eq!(backend.attempt_counters_snapshot().attempts_begun, begun + 1);
     let report = sole_abandoned_report(&backend).await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert!(report.admission.is_some());
 
     // Planned inside an attempt, the inner plan admits under that attempt's
@@ -1098,7 +1095,7 @@ async fn ctas_inner_plan_runs_inside_one_attempt() {
     }
     drop(stream);
     let report = completion.await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert!(report.admission.is_some(), "the inner plan admits under the attempt");
     assert_eq!(backend.attempt_counters_snapshot().attempts_begun, begun + 2);
     assert!(backend.take_abandoned_attempt_reports(8).is_empty());
@@ -1115,7 +1112,7 @@ async fn ctas_inner_plan_runs_inside_one_attempt() {
     drop(error);
     drop(attempt);
     let report = completion.await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Cancelled), "{:?}", report.outcome);
+    assert!(matches!(report.outcome, AttemptOutcome::Cancelled), "{:?}", report.outcome);
     assert!(report.admission.is_some(), "the cancelled attempt had admitted its inner plan");
 }
 
@@ -1242,9 +1239,9 @@ async fn internal_attempt_holds_its_grant_until_the_root_stream_ends() {
         drop(stream);
         let report = sole_abandoned_report(&backend).await;
         if fail_after {
-            assert!(matches!(report.outcome, RuntimeTerminalOutcome::Failed { .. }), "{:?}", report.outcome);
+            assert!(matches!(report.outcome, AttemptOutcome::Failed { .. }), "{:?}", report.outcome);
         } else {
-            assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded), "{:?}", report.outcome);
+            assert!(matches!(report.outcome, AttemptOutcome::Succeeded), "{:?}", report.outcome);
         }
     }
 }
@@ -1272,7 +1269,7 @@ async fn native_required_ctas_result_joins_the_inner_plans_grant() {
     }
     drop(stream);
     let report = completion.await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded), "{:?}", report.outcome);
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded), "{:?}", report.outcome);
     assert!(report.admission.is_some(), "both plans run under the attempt's one admission");
     assert_eq!(backend.attempt_counters_snapshot().attempts_begun, begun + 1, "no plan begins an internal attempt");
     let rows = ctx.sql("SELECT COUNT(*) FROM required_totals").await.unwrap().collect().await.unwrap();

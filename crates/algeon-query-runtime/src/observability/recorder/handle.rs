@@ -13,14 +13,15 @@ use std::{
 use query_planning::correlation::{QueryId, TraceId};
 
 use super::{
-    AttemptReportSealProvider, BudgetWindow, BudgetWindowPeaks, CleanupFailureSummary, DeferredRuntimeObservationSeal,
-    LiveRuntimeObservationSnapshot, MetricsCaptureMode, MetricsCompleteness, PlanExecutionId, PlanExecutionMetrics,
-    QueryMetrics, QueryMetricsCheckpoint, RUNTIME_OBSERVATION_JSONL_SCHEMA, RuntimeClockDomain, RuntimeEventContext,
-    RuntimeObservationClock, RuntimeObservationConfig, RuntimeObservationHandle, RuntimeObservationLimits,
-    RuntimeObservationLossReason, RuntimeObservationManifest, RuntimeObservationPayload, RuntimeObservationRecordClass,
-    RuntimeObservationRecordDisposition, RuntimeObservationRecorderState, RuntimeObservationSealObserver,
-    RuntimeObservationSessionInner, RuntimeSourceLocationId, RuntimeTerminalOutcome, RuntimeTopologyRecord,
-    SealedRuntimeObservationSnapshot, SourceLocationDigestKey, SourceReadFact, SourceReadRuntimeMetrics,
+    AttemptOutcome, AttemptReportSealProvider, BudgetWindow, BudgetWindowPeaks, CleanupFailureSummary,
+    DeferredRuntimeObservationSeal, LiveRuntimeObservationSnapshot, MetricsCaptureMode, MetricsCompleteness,
+    PlanExecutionId, PlanExecutionMetrics, QueryMetrics, QueryMetricsCheckpoint, RUNTIME_OBSERVATION_JSONL_SCHEMA,
+    RuntimeClockDomain, RuntimeEventContext, RuntimeObservationClock, RuntimeObservationConfig,
+    RuntimeObservationHandle, RuntimeObservationLimits, RuntimeObservationLossReason, RuntimeObservationManifest,
+    RuntimeObservationPayload, RuntimeObservationRecordClass, RuntimeObservationRecordDisposition,
+    RuntimeObservationRecorderState, RuntimeObservationSealObserver, RuntimeObservationSessionInner,
+    RuntimeSourceLocationId, RuntimeTopologyRecord, SealedRuntimeObservationSnapshot, SourceLocationDigestKey,
+    SourceReadFact, SourceReadRuntimeMetrics,
 };
 use crate::{
     metrics::BoundaryMetrics,
@@ -246,13 +247,13 @@ impl RuntimeObservationHandle {
         Some(LiveRuntimeObservationSnapshot { data: Arc::new(inner.snapshot_data(&state, false, None)) })
     }
 
-    pub(super) fn seal_owned(&self, outcome: RuntimeTerminalOutcome) -> Option<SealedRuntimeObservationSnapshot> {
+    pub(super) fn seal_owned(&self, outcome: AttemptOutcome) -> Option<SealedRuntimeObservationSnapshot> {
         self.seal_owned_deferred(Some(outcome), None).invoke_observers()
     }
 
     pub(super) fn seal_owned_deferred(
         &self,
-        outcome: Option<RuntimeTerminalOutcome>,
+        outcome: Option<AttemptOutcome>,
         attempt_report_provider: Option<&AttemptReportSealProvider>,
     ) -> DeferredRuntimeObservationSeal {
         let Some(inner) = self.inner.as_ref() else {
@@ -284,7 +285,7 @@ impl RuntimeObservationHandle {
             Err(panic) => {
                 let mut state = inner.lock_state();
                 if state.sealed_snapshot.is_none() {
-                    let mut data = inner.take_sealed_snapshot_data(&mut state, Some(RuntimeTerminalOutcome::Panicked));
+                    let mut data = inner.take_sealed_snapshot_data(&mut state, Some(AttemptOutcome::Panicked));
                     data.footer.degraded = true;
                     state.sealed_snapshot = Some(SealedRuntimeObservationSnapshot { data: Arc::new(data) });
                 }
@@ -307,7 +308,7 @@ impl RuntimeObservationHandle {
         &self,
         inner: &'a RuntimeObservationSessionInner,
         mut state: MutexGuard<'a, RuntimeObservationRecorderState>,
-        outcome: Option<RuntimeTerminalOutcome>,
+        outcome: Option<AttemptOutcome>,
         attempt_report_provider: Option<&AttemptReportSealProvider>,
     ) -> DeferredRuntimeObservationSeal {
         settle_cache_fill_events(&mut state, inner.manifest.limits);
@@ -327,7 +328,7 @@ impl RuntimeObservationHandle {
                     data.footer.attempt_report = Some(report);
                 },
                 Err(panic) => {
-                    data.footer.terminal = Some(RuntimeTerminalOutcome::Panicked);
+                    data.footer.terminal = Some(AttemptOutcome::Panicked);
                     data.footer.degraded = true;
                     provider_panic = Some(panic);
                 },

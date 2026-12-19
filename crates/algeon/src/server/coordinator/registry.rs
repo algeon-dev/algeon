@@ -9,9 +9,7 @@ use std::{
 
 use query_runtime::{
     attempt::AttemptCancellation,
-    observability::{
-        QueryAttemptReport, RuntimeObservationConfig, RuntimeTerminalOutcome, SealedRuntimeObservationSnapshot,
-    },
+    observability::{AttemptOutcome, QueryAttemptReport, RuntimeObservationConfig, SealedRuntimeObservationSnapshot},
 };
 use uuid::Uuid;
 
@@ -56,7 +54,7 @@ pub(crate) struct QueryRecord {
     /// The canonical attempt outcome survives handoff of the full immutable
     /// report so unavailable and tombstone projections never reconstruct it
     /// from Flight delivery state.
-    pub(crate) attempt_outcome: Option<RuntimeTerminalOutcome>,
+    pub(crate) attempt_outcome: Option<AttemptOutcome>,
     /// The immutable snapshot sealed by the same attempt as
     /// `attempt_report`. This is retained only for artifact projection; the
     /// coordinator never receives observation-sealing authority.
@@ -399,11 +397,7 @@ impl QueryCoordinator {
     /// Stops awaiting an attempt report that sealed successfully but could not
     /// be retained by the coordinator. This records a delivery failure; it
     /// does not invent a coordinator-owned attempt outcome.
-    pub(crate) fn abandon_attempt_report_delivery(
-        &self,
-        key: &QueryKey,
-        attempt_outcome: Option<RuntimeTerminalOutcome>,
-    ) {
+    pub(crate) fn abandon_attempt_report_delivery(&self, key: &QueryKey, attempt_outcome: Option<AttemptOutcome>) {
         let should_finalize = {
             let mut state = self.lock_state();
             let Ok(record) = Self::record_mut(&mut state, key) else { return };

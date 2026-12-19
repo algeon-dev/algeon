@@ -16,8 +16,8 @@ use query_planning::{
     error::{QueryError, QueryErrorCode},
 };
 use query_runtime::observability::{
-    AttemptDisposition, AttemptFailureOperation, AttemptFailureSummary, AttemptRetryAdvice, AttemptRetryRecovery,
-    QueryAttemptReport, RuntimeObservationConfig, RuntimeObservationOwner, RuntimeTerminalOutcome,
+    AttemptDisposition, AttemptFailureOperation, AttemptFailureSummary, AttemptOutcome, AttemptRetryAdvice,
+    AttemptRetryRecovery, QueryAttemptReport, RuntimeObservationConfig, RuntimeObservationOwner,
     SealedRuntimeObservationSnapshot,
 };
 use tokio::{task::yield_now, time::timeout};
@@ -123,7 +123,7 @@ fn queue_backoff_attempt_report(query_id: &str) -> QueryAttemptReport {
         .with_fact("reason", "admission_queue_full"),
         AttemptFailureOperation::Admission,
     );
-    report.outcome = RuntimeTerminalOutcome::failed(&failure);
+    report.outcome = AttemptOutcome::failed(&failure);
     report.primary_failure = Some(failure);
     report.retry_advice = AttemptRetryAdvice::from_recovery(AttemptRetryRecovery::Backoff);
     report
@@ -131,7 +131,7 @@ fn queue_backoff_attempt_report(query_id: &str) -> QueryAttemptReport {
 
 fn cancelled_attempt_report_snapshot(query_id: &str) -> (QueryAttemptReport, SealedRuntimeObservationSnapshot) {
     let mut report = cpu_attempt_report(query_id);
-    report.outcome = RuntimeTerminalOutcome::Cancelled;
+    report.outcome = AttemptOutcome::Cancelled;
     report.retry_advice = AttemptRetryAdvice::do_not_retry();
     sealed_attempt_report_snapshot(report)
 }
@@ -166,11 +166,11 @@ fn attempt_owned_snapshot_is_retained_without_a_second_observation_owner() {
         RuntimeObservationOwner::new(QueryId::new(query_id.clone()), None, RuntimeObservationConfig::bounded(16, 4096))
             .with_attempt_report_provider(Arc::new(move || sealed_report.clone()));
     let snapshot = owner
-        .finish_query(Some(RuntimeTerminalOutcome::Succeeded))
+        .finish_query(Some(AttemptOutcome::Succeeded))
         .expect("attempt observation seals before its report is handed off");
     let report = snapshot.attempt_report().expect("snapshot carries its sealed attempt report").clone();
     assert_eq!(snapshot.attempt_report(), Some(&report));
-    assert_eq!(snapshot.footer().terminal.as_ref(), Some(&RuntimeTerminalOutcome::Succeeded));
+    assert_eq!(snapshot.footer().terminal.as_ref(), Some(&AttemptOutcome::Succeeded));
 
     coordinator
         .attach_attempt_report(planning.key(), Arc::new(report.clone()), Some(snapshot), None)
@@ -357,11 +357,11 @@ fn execution_tsv_projects_the_sealed_attempt_fact_matrix() {
                 _ => AttemptDisposition::Native,
             };
             report.outcome = match case.attempt {
-                AttemptCase::NativeSucceeded | AttemptCase::CpuFallback => RuntimeTerminalOutcome::Succeeded,
+                AttemptCase::NativeSucceeded | AttemptCase::CpuFallback => AttemptOutcome::Succeeded,
                 AttemptCase::NativeFailed => report.outcome,
-                AttemptCase::NativeCancelled => RuntimeTerminalOutcome::Cancelled,
-                AttemptCase::NativeDropped => RuntimeTerminalOutcome::Dropped,
-                AttemptCase::NativePanicked => RuntimeTerminalOutcome::Panicked,
+                AttemptCase::NativeCancelled => AttemptOutcome::Cancelled,
+                AttemptCase::NativeDropped => AttemptOutcome::Dropped,
+                AttemptCase::NativePanicked => AttemptOutcome::Panicked,
                 AttemptCase::Missing => unreachable!("missing report does not build an attempt"),
             };
             let (report, snapshot) = sealed_attempt_report_snapshot(report);
@@ -516,7 +516,7 @@ fn attempt_owned_snapshot_rejects_a_nonidentical_completion_report() {
     let owner = RuntimeObservationOwner::new(QueryId::new(query_id), None, RuntimeObservationConfig::bounded(16, 4096))
         .with_attempt_report_provider(Arc::new(move || sealed_report.clone()));
     let snapshot = owner
-        .finish_query(Some(RuntimeTerminalOutcome::Succeeded))
+        .finish_query(Some(AttemptOutcome::Succeeded))
         .expect("attempt observation seals before its report is handed off");
 
     let mut mismatched = snapshot.attempt_report().expect("snapshot carries its sealed attempt report").clone();
@@ -1591,7 +1591,7 @@ fn terminal_runtime_footer_preserves_structured_error_identity_after_capture_tru
         ),
         AttemptFailureOperation::Execution,
     );
-    report.outcome = RuntimeTerminalOutcome::failed(&failure);
+    report.outcome = AttemptOutcome::failed(&failure);
     report.primary_failure = Some(failure);
     let (report, snapshot) = sealed_attempt_report_snapshot(report);
     coordinator

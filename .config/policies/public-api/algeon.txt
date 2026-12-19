@@ -9,6 +9,7 @@ pub use algeon::attempt::AttemptCleanupDisposition
 pub use algeon::attempt::AttemptCompletion
 pub use algeon::attempt::AttemptDisposition
 pub use algeon::attempt::AttemptId
+pub use algeon::attempt::AttemptOutcome
 pub use algeon::attempt::AttemptQueryId
 pub use algeon::attempt::AttemptRetryAdvice
 pub use algeon::attempt::AttemptRetryPrerequisite
@@ -17,7 +18,6 @@ pub use algeon::attempt::AttemptTraceContext
 pub use algeon::attempt::GraphMeasuredPeakRow
 pub use algeon::attempt::QueryAttemptReport
 pub use algeon::attempt::RuntimeObservationConfig
-pub use algeon::attempt::RuntimeTerminalOutcome
 pub use algeon::attempt::SealedRuntimeObservationSnapshot
 pub enum algeon::attempt::GraphClaimCalibrationExecution
 pub algeon::attempt::GraphClaimCalibrationExecution::NonPhysical(algeon::attempt::GraphClaimCalibrationNonPhysicalReason)

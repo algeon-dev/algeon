@@ -798,9 +798,9 @@ mod tests {
         },
     };
     use query_runtime::observability::{
-        AttemptFailureOperation, AttemptFailureStatus, PlanExecutionId, RuntimeObservationConfig,
-        RuntimeObservationPayload, RuntimeObservationSession, RuntimeQueryLifecycle, RuntimeTerminalOutcome,
-        SealedRuntimeObservationSnapshot, TaskLifecycleState,
+        AttemptFailureOperation, AttemptFailureStatus, AttemptOutcome, PlanExecutionId, RuntimeObservationConfig,
+        RuntimeObservationPayload, RuntimeObservationSession, RuntimeQueryLifecycle, SealedRuntimeObservationSnapshot,
+        TaskLifecycleState,
     };
 
     use super::*;
@@ -939,7 +939,7 @@ mod tests {
         let error = scheduler.run_observed(&mut executor, &scope).expect_err("injected task failure propagates");
         assert_eq!(executor.released, [ResidentResourceId::new(0)]);
         assert_eq!(executor.cleanup_calls, 1);
-        let snapshot = lifecycle.finish(RuntimeTerminalOutcome::from_query_error(&error)).expect("observation seals");
+        let snapshot = lifecycle.finish(AttemptOutcome::from_query_error(&error)).expect("observation seals");
         let states = task_states(&snapshot);
         assert_eq!(
             states,
@@ -967,7 +967,7 @@ mod tests {
         assert_eq!(error.fact_value("primary_marker"), Some("retained"));
         assert_eq!(executor.released, [ResidentResourceId::new(0)]);
         assert_eq!(executor.cleanup_calls, 1, "uncommitted outputs drain exactly once");
-        let snapshot = lifecycle.finish(RuntimeTerminalOutcome::from_query_error(&error)).expect("report seals once");
+        let snapshot = lifecycle.finish(AttemptOutcome::from_query_error(&error)).expect("report seals once");
         let states = task_states(&snapshot);
         assert_eq!(
             states,
@@ -994,7 +994,7 @@ mod tests {
         assert!(panic.is_err());
         assert_eq!(executor.released, [ResidentResourceId::new(0)]);
         assert_eq!(executor.cleanup_calls, 1);
-        let snapshot = lifecycle.finish(RuntimeTerminalOutcome::Panicked).expect("observation seals");
+        let snapshot = lifecycle.finish(AttemptOutcome::Panicked).expect("observation seals");
         let t1_terminals = task_states(&snapshot)
             .into_iter()
             .filter(|(task, state)| task == "t1" && task_terminal(state))
@@ -1016,7 +1016,7 @@ mod tests {
         assert_eq!(error.status(), QueryErrorCode::Internal.status());
         assert_eq!(error.operation(), OPERATION);
         assert_eq!(error.fact_value("primary_marker"), Some("retained"));
-        let snapshot = lifecycle.finish(RuntimeTerminalOutcome::from_query_error(&error)).expect("observation seals");
+        let snapshot = lifecycle.finish(AttemptOutcome::from_query_error(&error)).expect("observation seals");
         let cleanup = snapshot
             .events()
             .iter()
@@ -1043,7 +1043,7 @@ mod tests {
         assert_eq!(error.code(), QueryErrorCode::Internal);
         assert_eq!(executor.released, [ResidentResourceId::new(0)]);
         assert_eq!(executor.cleanup_calls, 1);
-        let snapshot = lifecycle.finish(RuntimeTerminalOutcome::from_query_error(&error)).expect("observation seals");
+        let snapshot = lifecycle.finish(AttemptOutcome::from_query_error(&error)).expect("observation seals");
         let cleanup = snapshot
             .events()
             .iter()

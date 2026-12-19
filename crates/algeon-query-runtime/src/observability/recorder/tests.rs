@@ -94,13 +94,13 @@ fn concurrent_owner_finishers_wait_for_and_share_one_result_cell() {
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
                 barrier.wait();
-                owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded)).expect("enabled owner seals")
+                owner.finish_query(Some(AttemptOutcome::Succeeded)).expect("enabled owner seals")
             })
         })
         .collect::<Vec<_>>();
     let snapshots = threads.into_iter().map(|thread| thread.join().unwrap()).collect::<Vec<_>>();
     assert!(snapshots.iter().all(|snapshot| snapshot.is_same_snapshot(&snapshots[0])));
-    assert_eq!(snapshots[0].footer().terminal, Some(RuntimeTerminalOutcome::Succeeded));
+    assert_eq!(snapshots[0].footer().terminal, Some(AttemptOutcome::Succeeded));
 }
 
 #[test]
@@ -142,8 +142,7 @@ fn non_reentrant_finisher_waits_for_observer_delivery() {
     });
 
     let primary_owner = owner.clone();
-    let primary =
-        std::thread::spawn(move || primary_owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded)).unwrap());
+    let primary = std::thread::spawn(move || primary_owner.finish_query(Some(AttemptOutcome::Succeeded)).unwrap());
     entered_rx.recv().expect("blocking observer entered delivery");
     assert!(matches!(
         &*owner.lock_lifecycle(),
@@ -155,7 +154,7 @@ fn non_reentrant_finisher_waits_for_observer_delivery() {
     let secondary_owner = owner;
     let secondary_thread = std::thread::spawn(move || {
         started_tx.send(()).expect("test observes second finisher start");
-        let snapshot = secondary_owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded)).unwrap();
+        let snapshot = secondary_owner.finish_query(Some(AttemptOutcome::Succeeded)).unwrap();
         completed_tx.send(snapshot).expect("test receives second finisher result");
     });
     started_rx.recv().expect("second finisher started");
@@ -195,8 +194,7 @@ fn late_observer_registration_joins_the_delivery_fence() {
     });
 
     let primary_owner = owner.clone();
-    let primary =
-        std::thread::spawn(move || primary_owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded)).unwrap());
+    let primary = std::thread::spawn(move || primary_owner.finish_query(Some(AttemptOutcome::Succeeded)).unwrap());
     primary_entered_rx.recv().expect("primary observer entered delivery");
 
     let late_gate = Arc::new((Mutex::new(false), Condvar::new()));
@@ -223,7 +221,7 @@ fn late_observer_registration_joins_the_delivery_fence() {
     let secondary = std::thread::spawn(move || {
         started_tx.send(()).expect("test observes second finisher start");
         completed_tx
-            .send(secondary_owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded)).unwrap())
+            .send(secondary_owner.finish_query(Some(AttemptOutcome::Succeeded)).unwrap())
             .expect("test receives second finisher result");
     });
     started_rx.recv().expect("second finisher started");
@@ -263,15 +261,15 @@ fn seal_observer_can_reenter_owner_finish_after_result_publication() {
     owner.register_seal_observer(move |observed| {
         let in_delivery = in_runtime_observation_delivery();
         let reentered = callback_owner
-            .finish_query(Some(RuntimeTerminalOutcome::Succeeded))
+            .finish_query(Some(AttemptOutcome::Succeeded))
             .expect("reentrant finisher receives the published result");
         callback_tx.send((in_delivery, reentered.is_same_snapshot(&observed))).unwrap();
     });
 
-    let finisher = std::thread::spawn(move || owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded)).unwrap());
+    let finisher = std::thread::spawn(move || owner.finish_query(Some(AttemptOutcome::Succeeded)).unwrap());
     assert_eq!(callback_rx.recv_timeout(Duration::from_secs(2)).expect("observer must not deadlock"), (true, true));
     let snapshot = finisher.join().unwrap();
-    assert_eq!(snapshot.footer().terminal, Some(RuntimeTerminalOutcome::Succeeded));
+    assert_eq!(snapshot.footer().terminal, Some(AttemptOutcome::Succeeded));
 }
 
 #[test]
@@ -287,7 +285,7 @@ fn seal_observer_delivery_context_is_scoped_to_the_callback() {
         context_tx.send(in_runtime_observation_delivery()).expect("test receives delivery context");
     });
 
-    owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded)).expect("owner seals");
+    owner.finish_query(Some(AttemptOutcome::Succeeded)).expect("owner seals");
     assert!(context_rx.recv().expect("observer ran"));
     assert!(!in_runtime_observation_delivery());
 }
@@ -307,9 +305,9 @@ fn late_delivery_observer_panic_is_isolated_before_completion() {
     });
 
     let snapshot =
-        owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded)).expect("owner completes after late observer panic");
+        owner.finish_query(Some(AttemptOutcome::Succeeded)).expect("owner completes after late observer panic");
     registered_rx.recv().expect("initial observer registered a late observer");
-    assert_eq!(snapshot.footer().terminal, Some(RuntimeTerminalOutcome::Succeeded));
+    assert_eq!(snapshot.footer().terminal, Some(AttemptOutcome::Succeeded));
     assert!(matches!(&*owner.lock_lifecycle(), RuntimeObservationOwnerLifecycleState::Sealed(Some(_))));
 }
 
@@ -351,9 +349,7 @@ fn clock_panic_publishes_degraded_panicked_result_and_wakes_waiters() {
     let owner = RuntimeObservationOwner::from_session(session);
     let primary_owner = owner.clone();
     let primary = std::thread::spawn(move || {
-        std::panic::catch_unwind(AssertUnwindSafe(|| {
-            primary_owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded))
-        }))
+        std::panic::catch_unwind(AssertUnwindSafe(|| primary_owner.finish_query(Some(AttemptOutcome::Succeeded))))
     });
     clock.entered.wait();
 
@@ -361,7 +357,7 @@ fn clock_panic_publishes_degraded_panicked_result_and_wakes_waiters() {
         .map(|_| {
             let owner = owner.clone();
             std::thread::spawn(move || {
-                owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded)).expect("waiter receives recovered seal")
+                owner.finish_query(Some(AttemptOutcome::Succeeded)).expect("waiter receives recovered seal")
             })
         })
         .collect::<Vec<_>>();
@@ -370,7 +366,7 @@ fn clock_panic_publishes_degraded_panicked_result_and_wakes_waiters() {
     assert!(primary.join().unwrap().is_err(), "the injected clock panic still unwinds the winning finisher");
     let snapshots = waiters.into_iter().map(|waiter| waiter.join().unwrap()).collect::<Vec<_>>();
     assert!(snapshots.iter().all(|snapshot| snapshot.is_same_snapshot(&snapshots[0])));
-    assert_eq!(snapshots[0].footer().terminal, Some(RuntimeTerminalOutcome::Panicked));
+    assert_eq!(snapshots[0].footer().terminal, Some(AttemptOutcome::Panicked));
     assert!(snapshots[0].footer().degraded);
 }
 
@@ -409,7 +405,7 @@ fn sequence_saturation_is_truthfully_exported_in_the_footer() {
     let disposition =
         session.record(|| RuntimeObservationPayload::QueryBoundary { boundary: QueryBoundaryKind::Started });
     assert!(matches!(disposition, RuntimeObservationRecordDisposition::Retained { .. }));
-    let snapshot = session.seal(RuntimeTerminalOutcome::Succeeded).unwrap();
+    let snapshot = session.seal(AttemptOutcome::Succeeded).unwrap();
     assert!(snapshot.footer().counter_overflow);
     assert_eq!(snapshot.footer().last_attempted_sequence.map(ObservationSequence::get), Some(u64::MAX));
     assert_eq!(serde_json::to_value(snapshot.footer()).unwrap()["counter_overflow"], true);
@@ -483,7 +479,7 @@ fn seal_observers_receive_snapshot_identity_and_isolate_panics() {
     owner.register_seal_observer(move |snapshot| delivered_for_observer.lock().unwrap().push(snapshot));
     owner.register_seal_observer(|_| panic!("observer failure must be isolated"));
 
-    let sealed = owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded)).unwrap();
+    let sealed = owner.finish_query(Some(AttemptOutcome::Succeeded)).unwrap();
     let delivered = delivered.lock().unwrap();
     assert_eq!(delivered.len(), 1);
     assert!(delivered[0].is_same_snapshot(&sealed));
@@ -626,7 +622,7 @@ fn sealing_freezes_metrics_whether_or_not_trace_is_captured() {
         let handle = session.handle();
         handle.record_source_read(&plan(), SourceReadFact::ChunkAttempted);
 
-        let snapshot = session.seal(RuntimeTerminalOutcome::Succeeded);
+        let snapshot = session.seal(AttemptOutcome::Succeeded);
         assert_eq!(snapshot.is_some(), config.is_enabled(), "only a captured trace produces a sealed snapshot");
 
         handle.record_source_read(&plan(), SourceReadFact::ChunkAttempted);
@@ -716,7 +712,7 @@ fn a_frozen_plan_ignores_later_facts_and_seals_its_frozen_metrics() {
 
     assert_eq!(checkpoint.summary.source_read.input_rows, 3);
     assert_eq!(handle.metrics_checkpoint(&frozen).unwrap(), checkpoint, "a late fact leaves the frozen value");
-    let sealed = session.seal(RuntimeTerminalOutcome::Succeeded).unwrap();
+    let sealed = session.seal(AttemptOutcome::Succeeded).unwrap();
     let frozen_metrics = sealed.query_metrics(&frozen).expect("the seal carries the frozen plan");
     assert_eq!(frozen_metrics.input_rows, 3);
     assert!(frozen_metrics.source_read_runtime_rows.is_empty());
@@ -787,7 +783,7 @@ fn cache_fill_events_share_the_query_record_limit_and_count_their_loss() {
     let checkpoint = handle.freeze_plan_metrics(&plan).unwrap();
     let mut metrics = QueryMetrics::default();
     metrics.apply_owner_checkpoint(&checkpoint);
-    let sealed = session.seal(RuntimeTerminalOutcome::Succeeded).unwrap();
+    let sealed = session.seal(AttemptOutcome::Succeeded).unwrap();
 
     assert_eq!(metrics.lakehouse_cache_fill_events.len(), 1);
     assert_eq!(metrics.lakehouse_cache_fill_events[0].cache_path_hash, "kept-path");
@@ -814,7 +810,7 @@ fn cache_fill_events_no_plan_carries_are_lost_at_the_seal() {
     handle.record_lakehouse_cache_fill(&cache_fill_event("carried-path", None));
     let carried = handle.freeze_plan_metrics(&plan).unwrap();
     handle.record_lakehouse_cache_fill(&cache_fill_event("late-path", None));
-    let sealed = session.seal(RuntimeTerminalOutcome::Succeeded).unwrap();
+    let sealed = session.seal(AttemptOutcome::Succeeded).unwrap();
     let after_seal = handle.freeze_plan_metrics(&PlanExecutionId::new("after-seal")).unwrap();
 
     assert_eq!(carried.metrics.lakehouse_cache_fill_events.len(), 1);

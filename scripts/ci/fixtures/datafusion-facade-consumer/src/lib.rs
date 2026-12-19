@@ -1,9 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use algeon::{
-    attempt::{
-        AttemptOptions, QueryAttempt, QueryAttemptReport, RuntimeTerminalOutcome, SealedRuntimeObservationSnapshot,
-    },
+    attempt::{AttemptOptions, AttemptOutcome, QueryAttempt, QueryAttemptReport, SealedRuntimeObservationSnapshot},
     backend::{GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership},
     error::{
         Error, ErrorCode, ErrorStatus, Result,
@@ -29,7 +27,7 @@ pub fn attempt_contract(backend: &GpuBackend, options: AttemptOptions) -> Result
     Ok(attempt)
 }
 
-pub fn terminal_outcome_contract(outcome: RuntimeTerminalOutcome) -> &'static str {
+pub fn terminal_outcome_contract(outcome: AttemptOutcome) -> &'static str {
     outcome.stable_label()
 }
 

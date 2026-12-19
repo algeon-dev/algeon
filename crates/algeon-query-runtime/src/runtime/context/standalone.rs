@@ -35,8 +35,8 @@ use super::{
 use crate::{
     native_error::cudf_query_error,
     observability::{
-        RuntimeObservationHandle, RuntimeObservationOwner, RuntimeObservationSession, RuntimeStreamLeaseScope,
-        RuntimeTerminalOutcome,
+        AttemptOutcome, RuntimeObservationHandle, RuntimeObservationOwner, RuntimeObservationSession,
+        RuntimeStreamLeaseScope,
     },
 };
 
@@ -219,7 +219,7 @@ impl Drop for RuntimeObservationBuildError {
         // session's records; sealing as `Dropped` publishes them. The seal is
         // guarded because this drop may run during a panic unwind.
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _ = observation.seal(RuntimeTerminalOutcome::Dropped);
+            let _ = observation.seal(AttemptOutcome::Dropped);
         }));
     }
 }

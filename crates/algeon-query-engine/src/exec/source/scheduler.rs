@@ -763,8 +763,8 @@ mod observation_tests {
     };
 
     use query_runtime::observability::{
-        DeterministicRuntimeObservationClock, PlanExecutionId, RuntimeObservationConfig, RuntimeObservationOwner,
-        RuntimeObservationRecordClass, RuntimeObservationSession, RuntimeTerminalOutcome, RuntimeTopologyRecord,
+        AttemptOutcome, DeterministicRuntimeObservationClock, PlanExecutionId, RuntimeObservationConfig,
+        RuntimeObservationOwner, RuntimeObservationRecordClass, RuntimeObservationSession, RuntimeTopologyRecord,
         TaskDefinitionRow, WorkerDefinitionRow, assert_live_topology_references_resolve,
     };
 
@@ -885,6 +885,6 @@ mod observation_tests {
         assert!(
             snapshot.events().iter().all(|event| !matches!(&event.payload, RuntimeObservationPayload::SourceRead(_)))
         );
-        owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded));
+        owner.finish_query(Some(AttemptOutcome::Succeeded));
     }
 }

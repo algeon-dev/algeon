@@ -59,7 +59,7 @@ fn attempt_binding_identity_survives_request_placement_and_handle_commit() {
         .expect("attempt-bound request admits");
 
     assert_eq!(handle.grant_identity().attempt_id, attempt_id);
-    attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+    attempt_owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
     drop(handle);
     completion
         .wait_timeout(std::time::Duration::from_secs(1))

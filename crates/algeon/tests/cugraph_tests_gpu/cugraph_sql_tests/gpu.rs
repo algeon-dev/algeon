@@ -34,7 +34,7 @@ use datafusion::{
 };
 use futures::StreamExt;
 use query_planning::optimizer::SharedResidentExtractionDecision;
-use query_runtime::observability::{AttemptCapacityDisposition, AttemptCleanupDisposition, RuntimeTerminalOutcome};
+use query_runtime::observability::{AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptOutcome};
 use tokio::{
     runtime::Builder as TestRuntimeBuilder,
     sync::Barrier,
@@ -348,7 +348,7 @@ async fn cugraph_sql_keeps_native_inputs_device_resident_for_native_downstream()
         top_k_batches.push(batch.expect("BFS top-k must execute through the admitted composed schedule"));
     }
     let report = top_k_completion.await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert!(report.admission.is_some(), "BFS top-k must execute under one admitted fixed cap");
     assert_eq!(top_k_batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 100);
     let distances = top_k_batches
@@ -454,7 +454,7 @@ async fn cugraph_sql_native_required_composes_bipartite_aggregate_edges_and_resu
             batches.push(batch.unwrap());
         }
         let report = completion.await;
-        assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+        assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
         assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
         assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::Completed);
         assert!(report.admission.is_some());
@@ -625,7 +625,7 @@ async fn cugraph_edge_inputs_of_one_period_read_one_shared_distinct() {
         batches.push(batch.expect("both periods execute under one attempt"));
     }
     let report = completion.await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
     assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::Completed);
     let metrics = attempt.sealed_native_execution_snapshot().expect("sealed native execution snapshot").metrics;
@@ -703,7 +703,7 @@ async fn cugraph_sql_gpu_pagerank_forceatlas2_join_executes_as_one_scheduled_com
             top_k_batches.push(batch.expect("PageRank top-k must execute through the admitted composed schedule"));
         }
         let report = top_k_completion.await;
-        assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+        assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
         assert!(report.admission.is_some(), "PageRank top-k must execute under one admitted fixed cap");
         let rows = pagerank_rows(&top_k_batches);
         assert_eq!(rows.len(), 100);
@@ -799,7 +799,7 @@ async fn cugraph_sql_gpu_composed_attempt_retains_context_grant_and_gpu_results_
     );
 
     let report = completion.await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert_eq!(
         report.cleanup_disposition,
         AttemptCleanupDisposition::Completed,
@@ -886,7 +886,7 @@ async fn cugraph_sql_gpu_composed_attempt_returns_cache_checkouts_before_deferre
         batch.expect("the cache-primer attempt must complete");
     }
     let primer_report = primer_completion.await;
-    assert!(matches!(primer_report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(primer_report.outcome, AttemptOutcome::Succeeded));
 
     let primed_ledgers = backend.diagnostics().unwrap().ledgers;
     let [primed_ledger] = primed_ledgers.as_slice() else {
@@ -3573,7 +3573,7 @@ async fn cugraph_string_pagerank_and_bfs_bounded_metadata_joins_execute_natively
         batches.push(batch.expect("filtered two-alias role enrichment must execute"));
     }
     let report = completion.await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert!(report.admission.is_some(), "the retained filtered producers must execute under one admitted fixed cap");
     let batch = single_batch(&batches);
     assert_eq!(batch.num_rows(), 3, "duplicate role metadata must preserve left-join multiplicity");
@@ -3613,7 +3613,7 @@ async fn cugraph_string_pagerank_and_bfs_bounded_metadata_joins_execute_natively
         batches.push(batch.expect("ranked metadata enrichment must finish"));
     }
     let report = completion.await;
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert!(report.admission.is_some(), "shared graph Top-K must execute under one admitted fixed cap");
     let batch = single_batch(&batches);
     assert_eq!(batch.num_rows(), 5, "duplicate metadata must preserve LEFT JOIN multiplicity");

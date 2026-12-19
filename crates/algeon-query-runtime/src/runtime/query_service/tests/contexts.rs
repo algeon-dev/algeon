@@ -122,7 +122,7 @@ fn attempt_bound_context_carries_its_engine_identity_for_gpu_execution_annotatio
         context.context().attempt_allocation_grant_identity().unwrap()
     );
 
-    attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("attempt terminalizes");
+    attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("attempt terminalizes");
     drop(context);
     drop(handle);
     completion.wait_timeout(Duration::from_secs(10)).expect("attempt report publishes after cleanup");
@@ -1067,7 +1067,7 @@ async fn close_during_admitted_execution_waits_for_the_job_and_seals_before_quie
     assert_eq!(timeout.fact_value("reason"), Some("query_service_shutdown_timeout"));
     assert!(!completion.is_ready(), "no terminal report is published while execution still owns the query epoch");
 
-    attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("execution commits its terminal outcome");
+    attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("execution commits its terminal outcome");
     drop(context);
     drop(handle);
     assert!(!completion.is_ready(), "terminal outcome alone cannot release the running execution job");
@@ -1082,7 +1082,7 @@ async fn close_during_admitted_execution_waits_for_the_job_and_seals_before_quie
     drop(pool);
 
     let report = completion.wait_timeout(Duration::from_secs(10)).expect("post-cleanup attempt report seals");
-    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+    assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
     assert!(report.timestamps.admitted_ns.is_some());
     assert!(report.timestamps.physical_execution_started_ns.is_some());
     assert!(report.timestamps.cleanup_complete_ns.is_some());
