@@ -113,8 +113,8 @@ server logs one `source I/O ready` line, and its `kvikio_compat_mode`,
 `kvikio_threads` and `kvikio_task_size_bytes` fields give the effective values.
 
 KvikIO splits a local read into tasks no larger than the task size and runs
-them on its thread pool. A process has one such pool. Local `pread` tasks and
-`s3://` range reads share it, as do all devices of a multi-GPU backend. Each
+them on its thread pool. A process has one such pool, shared by all devices of
+a multi-GPU backend. Each
 compatibility-mode task borrows a 16 MiB pinned bounce buffer from a separate
 KvikIO buffer pool. With all threads busy, that buffer pool holds up to 16 MiB
 per thread, or 1 GiB at the default 64 threads. KvikIO keeps the buffers for
@@ -137,9 +137,16 @@ and the [GDS overview](https://docs.nvidia.com/gpudirect-storage/overview-guide/
 
 ### Object storage and libcurl
 
-Algeon's native S3 datasource uses KvikIO HTTP range reads executed on the
-shared thread pool. libcurl receives chunks into host memory; KvikIO stages
-them in pinned memory before copying to device VRAM. Direct storage-to-VRAM
+Algeon's native S3 datasource reads through KvikIO HTTP range requests.
+KvikIO splits each read into requests no larger than the task size. Its
+default remote backend, `MULTI_POLL`, runs them on 8 reactor threads that keep
+up to 256 requests in flight (`KVIKIO_REMOTE_IO_NUM_REACTORS`,
+`KVIKIO_REMOTE_IO_MAX_CONCURRENT_REQUESTS`). With
+`KVIKIO_REMOTE_IO_BACKEND=EASY_THREADPOOL` they run on the shared thread pool
+instead, one thread per request. libcurl receives each request into a pinned
+bounce buffer, and KvikIO copies it to device VRAM. Under `MULTI_POLL` a
+request that targets device memory must fit in one bounce buffer, so a task
+size above `KVIKIO_BOUNCE_BUFFER_SIZE` (16 MiB) fails the read. Direct storage-to-VRAM
 transfers via cuObject RDMA are not supported. Footer reads and cache fills
 for `s3://` sources run on a process-wide `algeon-object-store-control` Tokio
 runtime ([Runtimes and threads](./index.mdx#runtimes-and-threads)).

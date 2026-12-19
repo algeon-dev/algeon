@@ -555,7 +555,7 @@ class counted_remote_parquet_source final : public cudf::io::datasource {
     std::vector<uint8_t> out(read_size);
     if (read_size > 0) {
       if (!fill_tail_cache_for_read(offset, read_size, out)) {
-        handle_.pread(out.data(), read_size, offset, read_size).get();
+        remote_pread(out.data(), read_size, offset).get();
         counters_.record_host(read_size);
       }
     }
@@ -581,7 +581,7 @@ class counted_remote_parquet_source final : public cudf::io::datasource {
     if (read_size == 0) {
       return std::async(std::launch::deferred, [] { return size_t{0}; });
     }
-    return handle_.pread(dst, read_size, offset, read_size);
+    return remote_pread(dst, read_size, offset);
   }
 
   [[nodiscard]] bool supports_device_read() const override { return true; }
@@ -602,7 +602,7 @@ class counted_remote_parquet_source final : public cudf::io::datasource {
     // contract, so wait for prior stream work before writing into `dst`.
     stream.sync();
     cudf_record_synchronized_stream(stream);
-    return handle_.pread(dst, read_size, offset, read_size);
+    return remote_pread(dst, read_size, offset);
   }
 
   size_t device_read(size_t offset, size_t size, uint8_t* dst, cuda::stream_ref stream) override
@@ -633,6 +633,15 @@ class counted_remote_parquet_source final : public cudf::io::datasource {
     return std::min(size, handle_.nbytes() - offset);
   }
 
+  // One range request per KvikIO task, as libcudf's own remote datasource
+  // reads. A task larger than KvikIO's bounce buffer cannot target device
+  // memory under the reactor backend, so a read is never sent as one task of
+  // its own size.
+  std::future<size_t> remote_pread(void* dst, size_t size, size_t offset)
+  {
+    return handle_.pread(dst, size, offset, kvikio::defaults::task_size());
+  }
+
   std::unique_ptr<buffer> cached_tail_read(size_t offset, size_t size)
   {
     std::lock_guard const lock(tail_cache_mutex_);
@@ -655,7 +664,7 @@ class counted_remote_parquet_source final : public cudf::io::datasource {
     auto const tail_offset = handle_.nbytes() - tail_size;
     if (offset < tail_offset) { return false; }
     std::vector<uint8_t> tail(tail_size);
-    handle_.pread(tail.data(), tail_size, tail_offset, tail_size).get();
+    remote_pread(tail.data(), tail_size, tail_offset).get();
     counters_.record_host(tail_size);
 
     auto const cache_offset = offset - tail_offset;
