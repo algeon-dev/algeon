@@ -14,11 +14,19 @@ use datafusion::{
 use crate::support::{Warehouse, data_file, people_arrow_schema, people_batch, people_schema, write_parquet_bytes};
 
 fn native_required_session() -> SessionContext {
-    let config = SessionConfig::new().with_target_partitions(1);
+    let config = SessionConfig::new().with_target_partitions(4).with_repartition_file_min_size(1);
     let optimizer = AlgeonNativeOptimizerConfig::default().with_execution_mode(AlgeonGpuExecutionMode::NativeRequired);
     let state =
         SessionStateBuilder::new_with_default_features().with_config(config).with_algeon_native(optimizer).build();
     SessionContext::new_with_state(state)
+}
+
+async fn assert_native_scan(ctx: &SessionContext, sql: &str) {
+    let (state, logical) = ctx.sql(sql).await.unwrap().into_parts();
+    let (plan, _) = plan_with_native_diagnostics(&state, &logical).await.unwrap();
+    let rendered = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(rendered.starts_with("AlgeonNativeExec"), "{rendered}");
+    assert_eq!(rendered.lines().count(), 1, "{rendered}");
 }
 
 /// Native lowering reads the footers of a multi-file remote scan only from
@@ -39,15 +47,18 @@ async fn a_multi_file_s3_table_plans_as_one_native_exec_under_native_required() 
         store.put(&ObjectPath::from(key.as_str()), PutPayload::from(bytes)).await.unwrap();
         entries.push(data_file(&format!("s3://bucket/{key}"), size, 2).build().unwrap());
     }
-    warehouse.append(&table, entries).await;
+    let table = warehouse.append(&table, entries).await;
     let ctx = native_required_session();
-    ctx.register_object_store(ObjectStoreUrl::parse("s3://bucket").unwrap().as_ref(), store);
+    ctx.register_object_store(ObjectStoreUrl::parse("s3://bucket").unwrap().as_ref(), Arc::clone(&store) as _);
     warehouse.register(&ctx).await;
 
-    let sql = "SELECT name, count(*) FROM iceberg.ns.remote WHERE id > 1 GROUP BY name";
-    let (state, logical) = ctx.sql(sql).await.unwrap().into_parts();
-    let (plan, _) = plan_with_native_diagnostics(&state, &logical).await.unwrap();
-    let rendered = displayable(plan.as_ref()).indent(false).to_string();
-    assert!(rendered.starts_with("AlgeonNativeExec"), "{rendered}");
-    assert_eq!(rendered.lines().count(), 1, "{rendered}");
+    assert_native_scan(&ctx, "SELECT name, count(*) FROM iceberg.ns.remote WHERE id > 1 GROUP BY name").await;
+
+    let batch = people_batch(&people_arrow_schema(Some([1, 2, 3])), &[201, 202]).project(&[1, 0]).unwrap();
+    let bytes = write_parquet_bytes(&batch);
+    let size = bytes.len() as u64;
+    let key = "warehouse/remote/no-year.parquet";
+    store.put(&ObjectPath::from(key), PutPayload::from(bytes)).await.unwrap();
+    warehouse.append(&table, vec![data_file(&format!("s3://bucket/{key}"), size, 2).build().unwrap()]).await;
+    assert_native_scan(&ctx, "SELECT SUM(year) FROM iceberg.ns.remote").await;
 }

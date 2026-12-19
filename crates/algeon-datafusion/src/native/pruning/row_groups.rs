@@ -11,9 +11,9 @@ use query_planning::parquet_stats::{integer_statistics_range, leaf_column_chunk,
 use super::{
     BinaryExpr, CastExpr, Column, FileScanConfig, FileSource, FilterExec, InListExpr, IsNotNullExpr, IsNullExpr,
     Literal, Operator, ParquetSource, PartitionedFile, PhysicalExpr, ScalarValue, SchemaRef, Statistics,
-    and_may_satisfy, coalesced_local_parquet_scan_files, float_range_may_satisfy, in_list_may_satisfy,
-    is_not_null_may_satisfy, is_null_may_satisfy, object_parquet_footer, or_may_satisfy, ordered_range_may_satisfy,
-    range_comparison_from_operator, scan_predicate_without_dynamic_filter_hints,
+    and_may_satisfy, coalesced_local_parquet_scan_files, filter_on_scan_input, float_range_may_satisfy,
+    in_list_may_satisfy, is_not_null_may_satisfy, is_null_may_satisfy, object_parquet_footer, or_may_satisfy,
+    ordered_range_may_satisfy, range_comparison_from_operator, scan_predicate_without_dynamic_filter_hints,
     validate_pruning_only_parquet_predicate,
 };
 use crate::native::source::native_physical_file_schema;
@@ -44,7 +44,7 @@ pub(in crate::native) fn metadata_row_group_selections(
             {
                 return None;
             }
-            Arc::clone(filter.predicate())
+            filter_on_scan_input(parquet_source, filter)?
         },
         None => scan_predicate_without_dynamic_filter_hints(&parquet_source.filter()?)?,
     };

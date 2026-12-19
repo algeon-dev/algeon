@@ -191,7 +191,7 @@ async fn write_tables(
         return Err(format!("expected {} REST data files, wrote {}", REST_FILES.len(), files.len()).into());
     }
     let target = files[0].file_path().to_string();
-    let rest_events = append(rest, &rest_events, files).await?;
+    let rest_events = append(rest.as_ref(), &rest_events, files).await?;
     let deletes_ident = TableIdent::new(NamespaceIdent::new(namespace.to_string()), DELETES_TABLE.to_string());
     commit_position_delete(rest, &rest_events, &deletes_ident, &target).await?;
     written.tables.push((Arc::clone(rest), deletes_ident));
@@ -199,7 +199,7 @@ async fn write_tables(
 
     let glue_events = create_table(glue, namespace, written).await?;
     let files = write_events(&glue_events, "part-0", GLUE_IDS).await?;
-    append(glue, &glue_events, files).await?;
+    append(glue.as_ref(), &glue_events, files).await?;
     println!("glue table written: {TABLE} (1 data file)");
     Ok(())
 }
@@ -243,10 +243,10 @@ async fn write_events(table: &Table, prefix: &str, ids: std::ops::Range<i64>) ->
     Ok(writer.close().await?)
 }
 
-async fn append(catalog: &Arc<dyn Catalog>, table: &Table, files: Vec<DataFile>) -> E2eResult<Table> {
+async fn append(catalog: &dyn Catalog, table: &Table, files: Vec<DataFile>) -> E2eResult<Table> {
     let transaction = Transaction::new(table);
     let transaction = transaction.fast_append().add_data_files(files).apply(transaction)?;
-    Ok(transaction.commit(catalog.as_ref()).await?)
+    Ok(transaction.commit(catalog).await?)
 }
 
 /// Registers `ident` as `table` plus a snapshot whose delete manifest holds
@@ -508,8 +508,39 @@ async fn check_schema_changes(
     {
         return Err("expected metadata-only commits replacing val (field 3) with field 4".into());
     }
-    let query = format!("SELECT SUM(val) FROM {REST_CATALOG}.{namespace}.{TABLE}");
-    check_rejection(client, &query, "iceberg_field_id_mismatch").await
+    let query = format!(
+        "SELECT COUNT(*) AS n, COUNT(val) AS present, SUM(val) AS total FROM {REST_CATALOG}.{namespace}.{TABLE}"
+    );
+    let old_rows = REST_FILES.iter().map(|ids| ids.end - ids.start).sum::<i64>();
+    for (count, present, total) in [(old_rows, 0, None), (old_rows + 2, 2, Some(15_003))] {
+        if present != 0 {
+            let files = write_events(&replaced, "replacement", 2500..2502).await?;
+            append(rest, &replaced, files).await?;
+        }
+        let (path, reason, detail) = explain_gpu(client, &query).await?;
+        if path != "native" {
+            return Err(format!("{query} reports {path}, reason {reason}: {detail}").into());
+        }
+        let rows = execute(client, &query).await?;
+        let schema = rows.first().ok_or("no batches after replacing val")?.schema();
+        let expected = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("n", DataType::Int64, false),
+                Field::new("present", DataType::Int64, false),
+                Field::new("total", DataType::Int64, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![count])),
+                Arc::new(Int64Array::from(vec![present])),
+                Arc::new(Int64Array::from(vec![total])),
+            ],
+        )?;
+        if concat_batches(&schema, &rows)? != expected {
+            return Err(format!("{query} returned {rows:?}, expected {expected:?}").into());
+        }
+    }
+    println!("replacement column ok: native NULLs in old files and values in new files");
+    Ok(())
 }
 
 async fn check_rejection(client: &mut FlightSqlServiceClient<Channel>, query: &str, expected: &str) -> E2eResult<()> {

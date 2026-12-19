@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, fs::File, sync::Arc};
 
 use algeon_datafusion::error::{ErrorCode, QueryFailure};
 use arrow::{
@@ -21,10 +21,11 @@ use iceberg::{
     spec::{DataFile, NestedField, PrimitiveType, Schema as IcebergSchema, Type},
     table::Table,
 };
+use parquet::arrow::{ArrowSchemaConverter, ArrowWriter, arrow_writer::ArrowWriterOptions};
 
 use crate::support::{
-    Warehouse, data_file, failure, file_scan, people_arrow_schema, people_batch, people_schema, plan, plan_failure,
-    sorted_ids, write_parquet, write_parquet_bytes, write_people,
+    Warehouse, data_file, failure, file_scan, people_arrow_schema, people_batch, people_schema, plan, sorted_ids,
+    write_parquet, write_parquet_bytes, write_people,
 };
 
 fn long_schema(columns: &[(i32, &str)]) -> IcebergSchema {
@@ -86,18 +87,22 @@ async fn metadata_only_drop_and_readd_never_reads_the_old_field() {
     let stale = failure(&resolved.create_physical_plan().await.unwrap_err());
     assert_eq!(stale.code, ErrorCode::SourceTemporaryFailure);
     assert_eq!(stale.fact("snapshot_id"), Some(snapshot.as_str()));
-    for sql in [
-        star,
-        sum,
-        "SELECT COUNT(amount) FROM iceberg.ns.events",
-        "SELECT event_id FROM iceberg.ns.events WHERE amount > 0",
-    ] {
-        let rejected = plan_failure(&ctx, sql).await;
-        assert_eq!(rejected.code, ErrorCode::UnsupportedTableFeature);
-        assert_eq!(rejected.fact("reason"), Some("iceberg_field_id_mismatch"));
-        assert_eq!(rejected.fact("column"), Some("amount"));
-        assert_eq!(rejected.fact("snapshot_id"), Some(snapshot.as_str()));
-    }
+    let rows = ctx.sql(star).await.unwrap().collect().await.unwrap();
+    assert_batches_sorted_eq!(
+        [
+            "+----------+--------+",
+            "| event_id | amount |",
+            "+----------+--------+",
+            "| 1        |        |",
+            "| 2        |        |",
+            "+----------+--------+",
+        ],
+        &rows
+    );
+    let rows = ctx.sql(sum).await.unwrap().collect().await.unwrap();
+    assert_eq!(rows[0].column(0).null_count(), 1);
+    assert_eq!(sorted_ids(&ctx, "SELECT COUNT(amount) FROM iceberg.ns.events").await, [0]);
+    assert!(sorted_ids(&ctx, "SELECT event_id FROM iceberg.ns.events WHERE amount > 0").await.is_empty());
     assert_eq!(sorted_ids(&ctx, "SELECT event_id FROM iceberg.ns.events").await, [1, 2]);
 }
 
@@ -129,10 +134,42 @@ async fn metadata_only_add_and_rename_bind_projection_and_filter_to_current_sche
     warehouse.commit_schema(&renamed, long_schema(&[(1, "event_id"), (2, "value_now")])).await;
     let error = ctx.sql("SELECT amount FROM iceberg.ns.renamed").await.unwrap_err();
     assert_eq!(QueryFailure::from(error).code(), ErrorCode::FieldNotFound);
-    let rejected = plan_failure(&ctx, "SELECT value_now FROM iceberg.ns.renamed").await;
-    assert_eq!(rejected.code, ErrorCode::UnsupportedTableFeature);
-    assert_eq!(rejected.fact("reason"), Some("iceberg_field_id_mismatch"));
-    assert_eq!(rejected.fact("column"), Some("value_now"));
+    assert_eq!(sorted_ids(&ctx, "SELECT value_now FROM iceberg.ns.renamed").await, [10, 20]);
+    assert_eq!(sorted_ids(&ctx, "SELECT event_id FROM iceberg.ns.renamed WHERE value_now > 15").await, [2]);
+}
+
+#[tokio::test]
+async fn mixed_layouts_keep_nullable_values_and_filter_by_field_id_in_either_order() {
+    let warehouse = Warehouse::new().await;
+    let ctx = warehouse.session().await;
+    for (name, reverse) in [("forward", false), ("backward", true)] {
+        warehouse.mixed_layouts(name, reverse).await;
+        let sql = |query: &str| query.replace('@', &format!("iceberg.ns.{name}"));
+        let rows = ctx.sql(&sql("SELECT * FROM @")).await.unwrap().collect().await.unwrap();
+        for batch in &rows {
+            assert!(batch.schema().field(1).is_nullable());
+            assert!(batch.schema().field(2).is_nullable());
+        }
+        assert_batches_sorted_eq!(
+            [
+                "+-----+-----------+--------+",
+                "| id  | value_now | amount |",
+                "+-----+-----------+--------+",
+                "| 101 | 1         |        |",
+                "| 102 | 2         |        |",
+                "| 103 | 1         | 50     |",
+                "| 104 |           |        |",
+                "+-----+-----------+--------+",
+            ],
+            &rows
+        );
+        assert_eq!(sorted_ids(&ctx, &sql("SELECT id FROM @ WHERE value_now < 2")).await, [101, 103]);
+        assert_eq!(sorted_ids(&ctx, &sql("SELECT id FROM @ WHERE amount IS NULL")).await, [101, 102, 104]);
+        assert_eq!(
+            sorted_ids(&ctx, &sql("SELECT id FROM @ ORDER BY value_now DESC NULLS LAST, id LIMIT 2")).await,
+            [101, 102]
+        );
+    }
 }
 
 #[tokio::test]
@@ -230,13 +267,34 @@ async fn s3a_locations_read_through_the_s3_bucket_store() {
 }
 
 #[tokio::test]
+async fn parquet_ids_take_precedence_over_an_embedded_arrow_schema_without_ids() {
+    let warehouse = Warehouse::new().await;
+    let table = warehouse.create_table("physical_ids", people_schema(), None, HashMap::new()).await;
+    let path = warehouse.local_path("physical_ids.parquet");
+    let batch = people_batch(&people_arrow_schema(None), &[4, 5]);
+    let descriptor = ArrowSchemaConverter::new().convert(&people_arrow_schema(Some([1, 2, 3]))).unwrap();
+    let options = ArrowWriterOptions::new().with_parquet_schema(descriptor);
+    let file = File::create(&path).unwrap();
+    let mut writer = ArrowWriter::try_new_with_options(&file, batch.schema(), options).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let size = file.metadata().unwrap().len();
+    warehouse.append(&table, vec![data_file(&format!("file://{path}"), size, 2).build().unwrap()]).await;
+    let ctx = warehouse.session().await;
+    assert_eq!(sorted_ids(&ctx, "SELECT id FROM iceberg.ns.physical_ids").await, [4, 5]);
+}
+
+#[tokio::test]
 async fn files_without_field_ids_bind_through_the_table_name_mapping() {
     let warehouse = Warehouse::new().await;
-    let mapping = r#"[{"field-id":1,"names":["id"]},{"field-id":2,"names":["name"]},{"field-id":3,"names":["year"]}]"#;
+    let mapping = r#"[{"field-id":1,"names":["id","person_id"]},{"field-id":2,"names":["name"]},{"field-id":3,"names":["year"]}]"#;
     let properties = HashMap::from([("schema.name-mapping.default".to_string(), mapping.to_string())]);
     let table = warehouse.create_table("added", people_schema(), None, properties).await;
     let path = warehouse.local_path("added.parquet");
-    let size = write_parquet(path.as_ref(), &people_batch(&people_arrow_schema(None), &[4, 5, 6]));
+    let mut fields = people_arrow_schema(None).fields().to_vec();
+    fields[0] = Arc::new(fields[0].as_ref().clone().with_name("person_id"));
+    let batch = people_batch(&Arc::new(ArrowSchema::new(fields)), &[4, 5, 6]);
+    let size = write_parquet(path.as_ref(), &batch);
     warehouse.append(&table, vec![data_file(&format!("file://{path}"), size, 3).build().unwrap()]).await;
     let ctx = warehouse.session().await;
 

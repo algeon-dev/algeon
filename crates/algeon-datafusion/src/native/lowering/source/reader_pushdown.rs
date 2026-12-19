@@ -17,7 +17,7 @@ use crate::{
     native::{
         lowering::{expr::lower_physical_expr_with_bindings, source::source_bindings_for_schema},
         pruning::{
-            scan_predicate_is_dynamic_filter_hint, scan_predicate_without_dynamic_filter_hints,
+            filter_on_scan_input, scan_predicate_is_dynamic_filter_hint, scan_predicate_without_dynamic_filter_hints,
             validate_pruning_only_parquet_predicate,
         },
     },
@@ -42,7 +42,6 @@ pub(in crate::native::lowering) fn source_reader_pushdown_predicate(
     parquet_source: &ParquetSource,
     filter: Option<&FilterExec>,
     scan_limit: Option<usize>,
-    _scan_projection_requires_native: bool,
     source_output_schema: &SchemaRef,
     frontend_schema: SchemaRef,
     native_source: &NativeLocalParquetSource,
@@ -53,7 +52,6 @@ pub(in crate::native::lowering) fn source_reader_pushdown_predicate(
     if filter.is_none() && scan_predicate_is_dynamic_filter_hint(scan_predicate.as_ref()) {
         return Ok(None);
     }
-    let reader_scan_predicate = scan_predicate_without_dynamic_filter_hints(&scan_predicate);
     if scan_limit.is_some() {
         return if filter.is_some() { Ok(None) } else { Err(CapabilityReason::NativeSourcePushedDownParquetPredicate) };
     }
@@ -65,17 +63,15 @@ pub(in crate::native::lowering) fn source_reader_pushdown_predicate(
     // The filter above the scan selects the rows, and the scan predicate it
     // implies only prunes row groups. Without a filter, the scan predicate
     // selects them.
-    let predicate = if let Some(filter) = filter {
-        let bindings = source_bindings_for_schema(source_output_schema, frontend_schema);
-        lower_physical_expr_with_bindings(filter.predicate(), &filter.input().schema(), Some(&bindings))
-    } else {
-        let Some(reader_scan_predicate) = reader_scan_predicate.as_ref() else {
-            return Ok(None);
-        };
-        let bindings = source_bindings_for_schema(source_output_schema, Arc::clone(&frontend_schema));
-        lower_physical_expr_with_bindings(reader_scan_predicate, &frontend_schema, Some(&bindings))
+    let predicate = match filter {
+        Some(filter) => filter_on_scan_input(parquet_source, filter),
+        None => scan_predicate_without_dynamic_filter_hints(&scan_predicate),
     };
-    let Ok(predicate) = predicate else {
+    let Some(predicate) = predicate else {
+        return Ok(None);
+    };
+    let bindings = source_bindings_for_schema(source_output_schema, Arc::clone(&frontend_schema));
+    let Ok(predicate) = lower_physical_expr_with_bindings(&predicate, &frontend_schema, Some(&bindings)) else {
         return Ok(None);
     };
     Ok(supported_reader_pushdown_predicate(&predicate, native_source, |_| true).map(|predicate| {

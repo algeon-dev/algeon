@@ -1,17 +1,11 @@
-//! Checks that reading a data file by column name returns the Iceberg columns.
-//!
-//! Iceberg binds file columns by field id, falling back to the table's name
-//! mapping for files written without ids (PyIceberg `add_files` registers
-//! such files). DataFusion's Parquet reader and the native reader bind by
-//! name. A file is readable here only when both rules select the same file
-//! column for every projected field, level by level through structs, lists
-//! and maps. A field absent under both rules is read as null, which is
-//! correct only for an optional field whose value is not kept in partition
-//! data.
+//! Resolve Iceberg field ids to the physical names both Parquet readers use.
 
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-use arrow::datatypes::{DataType, Field, Fields};
+use arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use iceberg::spec::{MappedField, NestedField, PartitionSpec, Schema as IcebergSchema, Transform, Type};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
@@ -27,6 +21,7 @@ pub(crate) struct BindingRejection {
 
 /// The binding facts of one data file.
 pub(crate) struct FileBinding<'a> {
+    pub(crate) last_column_id: i32,
     /// Field ids of identity partition sources, whose values Iceberg keeps
     /// in partition data when the file lacks the column.
     pub(crate) identity_partition_sources: HashSet<i32>,
@@ -34,30 +29,84 @@ pub(crate) struct FileBinding<'a> {
     pub(crate) name_mapping: Option<&'a [MappedField]>,
 }
 
+pub(crate) struct BoundProjection {
+    pub(crate) schema: ArrowSchemaRef,
+    pub(crate) indices: Vec<usize>,
+}
+
 impl FileBinding<'_> {
-    /// Checks every field in `projected_field_ids` of `schema` against the
-    /// columns of the file's Arrow schema `file_fields`, as Parquet's Arrow
-    /// conversion produced it (with `PARQUET:field_id` metadata).
-    pub(crate) fn check(
+    /// Keep physical names and ordinals through pruning and decoding, but
+    /// expose the table's types and nullability even for required old files.
+    pub(crate) fn bind(
         &self,
         schema: &IcebergSchema,
-        projected_field_ids: &[i32],
+        projected: &Fields,
+        physical_fields: &Fields,
         file_fields: &Fields,
-    ) -> Result<(), BindingRejection> {
-        let has_field_ids = fields_have_ids(file_fields);
-        let checker = Checker { identity_partition_sources: &self.identity_partition_sources, has_field_ids };
-        for field_id in projected_field_ids {
-            let Some(field) = schema.as_struct().field_by_id(*field_id) else {
-                continue;
-            };
-            let mapping = match (has_field_ids, self.name_mapping) {
-                (true, _) => Vec::new(),
-                (false, Some(mapping)) => mapping.iter().collect(),
-                (false, None) => return Err(checker.rejection(UnsupportedReason::MissingFieldIds, &field.name)),
-            };
-            checker.check_struct_member(field, file_fields, &mapping, &field.name)?;
+    ) -> Result<BoundProjection, BindingRejection> {
+        if projected.is_empty() {
+            return Ok(BoundProjection {
+                schema: Arc::new(ArrowSchema::new(file_fields.clone())),
+                indices: Vec::new(),
+            });
         }
-        Ok(())
+        let has_field_ids = fields_have_ids(physical_fields);
+        let checker = Checker { identity_partition_sources: &self.identity_partition_sources, has_field_ids };
+        let mismatch =
+            if has_field_ids { UnsupportedReason::FieldIdMismatch } else { UnsupportedReason::MissingFieldIds };
+        let mut by_id = HashMap::new();
+        let mut by_name = HashMap::new();
+        for (index, physical) in physical_fields.iter().enumerate() {
+            let invalid = || checker.rejection(mismatch, physical.name());
+            let (id, mapped) = if has_field_ids {
+                (field_id(physical).ok_or_else(invalid)?, None)
+            } else {
+                let mut matches = self
+                    .name_mapping
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|entry| entry.names().iter().any(|name| name == physical.name()));
+                let entry = matches.next().ok_or_else(invalid)?;
+                if matches.next().is_some() {
+                    return Err(invalid());
+                }
+                (entry.field_id().ok_or_else(invalid)?, Some(entry))
+            };
+            if id <= 0 || by_name.insert(physical.name(), id).is_some() || by_id.insert(id, (index, mapped)).is_some() {
+                return Err(invalid());
+            }
+        }
+        let mut fields = file_fields.to_vec();
+        let mut indices = Vec::with_capacity(projected.len());
+        for logical in projected {
+            let field = schema
+                .as_struct()
+                .field_by_name(logical.name())
+                .ok_or_else(|| checker.rejection(mismatch, logical.name()))?;
+            if let Some(&(index, mapped)) = by_id.get(&field.id) {
+                let physical = &physical_fields[index];
+                checker.check_nested(&field.field_type, physical, &children(mapped), &field.name)?;
+                if !same_stored_type(logical.data_type(), file_fields[index].data_type()) {
+                    return Err(checker.rejection(UnsupportedReason::ColumnTypeMismatch, &field.name));
+                }
+                fields[index] = Arc::new(logical.as_ref().clone().with_name(physical.name()));
+                indices.push(index);
+            } else {
+                if by_name.get(&field.name).is_some_and(|id| *id > self.last_column_id) {
+                    return Err(checker.rejection(mismatch, &field.name));
+                }
+                checker.check_missing(field, &field.name)?;
+                // A dropped column can occupy the logical name. Both readers
+                // supply a typed null only for names absent from the file.
+                let mut name = field.name.clone();
+                while fields.iter().any(|physical| physical.name() == &name) {
+                    name.push('_');
+                }
+                indices.push(fields.len());
+                fields.push(Arc::new(logical.as_ref().clone().with_name(name)));
+            }
+        }
+        Ok(BoundProjection { schema: Arc::new(ArrowSchema::new(fields)), indices })
     }
 }
 
@@ -70,6 +119,16 @@ struct Checker<'a> {
 }
 
 impl Checker<'_> {
+    fn check_missing(&self, field: &NestedField, path: &str) -> Result<(), BindingRejection> {
+        if self.identity_partition_sources.contains(&field.id) {
+            Err(self.rejection(UnsupportedReason::PartitionColumnAbsent, path))
+        } else if field.required || field.initial_default.is_some() {
+            Err(self.rejection(UnsupportedReason::RequiredColumnAbsent, path))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Checks one struct member, found by name and by id among `file_fields`.
     fn check_struct_member(
         &self,
@@ -90,15 +149,7 @@ impl Checker<'_> {
         let mismatch =
             if self.has_field_ids { UnsupportedReason::FieldIdMismatch } else { UnsupportedReason::MissingFieldIds };
         match (by_name, by_id) {
-            (None, None) => {
-                if self.identity_partition_sources.contains(&field.id) {
-                    Err(self.rejection(UnsupportedReason::PartitionColumnAbsent, path))
-                } else if field.required {
-                    Err(self.rejection(UnsupportedReason::RequiredColumnAbsent, path))
-                } else {
-                    Ok(())
-                }
-            },
+            (None, None) => self.check_missing(field, path),
             (Some(by_name), Some(by_id)) if by_name == by_id => {
                 self.check_nested(&field.field_type, &file_fields[by_name], &children(mapped), path)
             },
@@ -149,7 +200,7 @@ impl Checker<'_> {
         mapping: &Mapping<'_>,
         path: &str,
     ) -> Result<(), BindingRejection> {
-        if self.has_field_ids && field_id(file_field).is_some_and(|id| id != field.id) {
+        if self.has_field_ids && field_id(file_field) != Some(field.id) {
             return Err(self.rejection(UnsupportedReason::FieldIdMismatch, path));
         }
         let mapped = mapping.iter().copied().find(|entry| entry.field_id() == Some(field.id));
@@ -189,28 +240,7 @@ fn data_type_has_ids(data_type: &DataType) -> bool {
     }
 }
 
-/// The first projected column that the file stores with another type than
-/// the table schema `table_fields` declares, as after Iceberg promotes `int`
-/// to `long` or widens a decimal. DataFusion's reader casts such a column,
-/// the native reader decodes the stored type, so the scan rejects the file.
-/// String and binary types compare by family, because Iceberg, Parquet
-/// writers and DataFusion choose different widths and view types for them;
-/// a dictionary compares by its value type. Columns absent from the file are
-/// the binding check's concern.
-pub(crate) fn column_with_stored_type_mismatch(
-    schema: &IcebergSchema,
-    projected_field_ids: &[i32],
-    table_fields: &Fields,
-    file_fields: &Fields,
-) -> Option<String> {
-    projected_field_ids.iter().find_map(|field_id| {
-        let name = &schema.as_struct().field_by_id(*field_id)?.name;
-        let table_field = table_fields.iter().find(|field| field.name() == name)?;
-        let file_field = file_fields.iter().find(|field| field.name() == name)?;
-        (!same_stored_type(table_field.data_type(), file_field.data_type())).then(|| name.clone())
-    })
-}
-
+/// Compare stored types before DataFusion can insert a cast that the native reader would not perform.
 fn same_stored_type(table: &DataType, file: &DataType) -> bool {
     match (table, file) {
         (_, DataType::Dictionary(_, value)) => same_stored_type(table, value),

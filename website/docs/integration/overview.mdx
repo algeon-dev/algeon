@@ -57,16 +57,20 @@ unsupported.
 The server lists tables and single-level namespaces once at startup. You can
 query a new table by name before it appears in the listings.
 
-Iceberg predicates prune manifests and data files. DataFusion keeps every
-filter in a `FilterExec` above the scan, so filters that cannot convert to
-Iceberg predicates still apply to the rows. The scan is a standard Parquet
-`DataSourceExec` with one whole-file entry per data file, the exact row count
-from the manifest, and each footer placed in the session's file metadata
-cache. Native lowering therefore sees a multi-object `s3://` Parquet scan (see
-[Object storage and libcurl](../design/data-path.mdx#object-storage-and-libcurl)).
-String and binary columns use the view types that a `ListingTable` infers.
-Columns bind by name, after a per-file check that name and Iceberg field id
-(or the table's name mapping) select the same column.
+Iceberg predicates prune manifests and data files. Every filter still applies
+to the rows. For each file the provider resolves top-level columns by Parquet
+field id. Only files without ids use `schema.name-mapping.default`. Renaming
+or reordering a column keeps its values. Dropping `amount` and adding a new
+optional `amount` with a different id and no default gives `NULL` for old
+rows, even when the file still contains the old `amount`.
+
+Files with the same layout and bindings share a standard Parquet scan. Each
+file contributes a whole-file entry, its manifest row count and a footer in
+the session's metadata cache. The scans use physical names and return columns
+in the requested order with current names, types and nullability before
+`UNION ALL` combines their rows. String and binary columns use the view types
+that a `ListingTable` infers. See [Parquet source schema](../design/native-lowering.mdx#parquet-source-schema)
+and [Object storage and libcurl](../design/data-path.mdx#object-storage-and-libcurl).
 
 ### Rejected table features {/* #iceberg-rejections */}
 
@@ -79,10 +83,10 @@ they apply in every execution mode, and no CPU fallback exists.
 | `reason` | Raised when |
 | --- | --- |
 | `iceberg_delete_files` | A data file of the snapshot has delete files attached. |
-| `iceberg_field_id_mismatch` | In a file with field ids, a projected name and id do not select the same column. This includes renaming a field or dropping it and reusing its name with a new id while old files remain. |
-| `iceberg_missing_field_ids` | A file has no field ids and the table has no default name mapping, or the mapping resolves a column to another name than the file uses. |
+| `iceberg_field_id_mismatch` | Top-level field ids are partial or duplicated, a name collision involves an id beyond the table's last assigned id, or a nested field cannot bind by both name and id. |
+| `iceberg_missing_field_ids` | A file without field ids has no default name mapping or the mapping cannot resolve its columns unambiguously. |
 | `iceberg_partition_column_absent` | A file lacks an identity-partition column, whose value Iceberg keeps only in partition data. |
-| `iceberg_required_column_absent` | A file lacks a required column. A missing optional column reads as null. |
+| `iceberg_required_column_absent` | A file lacks a required column or one with a non-null initial default. |
 | `iceberg_encrypted_file` | A data file has encryption key metadata. |
 | `iceberg_non_parquet_file` | A data file is not Parquet. |
 | `iceberg_multiple_buckets` | The data files left after pruning span more than one bucket. |

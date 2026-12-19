@@ -39,7 +39,7 @@ fn sorted_text(batches: &[RecordBatch]) -> String {
 
 async fn collect_native(backend: &AlgeonGpuBackend, ctx: &SessionContext, sql: &str) -> Vec<RecordBatch> {
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let plan = attempt.plan_sql(ctx, sql).await.unwrap();
+    let plan = attempt.plan_sql(ctx, sql).await.unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     let rendered = displayable(plan.as_ref()).indent(false).to_string();
     let operators = rendered.lines().map(|line| line.trim().split(':').next().unwrap()).collect::<Vec<_>>();
     assert_eq!(operators, ["NativeAdmissionExec", "AlgeonNativeExec"], "{rendered}");
@@ -66,7 +66,7 @@ async fn a_local_warehouse_table_executes_natively_with_listing_table_results() 
     let state = backend
         .install_on(
             SessionStateBuilder::new_with_default_features()
-                .with_config(SessionConfig::new().with_target_partitions(1)),
+                .with_config(SessionConfig::new().with_target_partitions(4).with_repartition_file_min_size(1)),
         )
         .unwrap()
         .build();
@@ -100,5 +100,37 @@ async fn a_local_warehouse_table_executes_natively_with_listing_table_results() 
     let ids = rows.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
     assert_eq!(ids, &Int64Array::from(vec![1, 2, 3, 101, 102, 103, 250]));
     assert_eq!(rows.column(1).null_count(), 7);
+    for (name, reverse) in [("forward", false), ("backward", true)] {
+        warehouse.mixed_layouts(name, reverse).await;
+        let table = format!("iceberg.ns.{name}");
+        let native = collect_native(&backend, &ctx, &format!("SELECT * FROM {table} ORDER BY id")).await;
+        let rows = concat_batches(&native[0].schema(), &native).unwrap();
+        for (name, values) in [
+            ("id", vec![Some(101), Some(102), Some(103), Some(104)]),
+            ("value_now", vec![Some(1), Some(2), Some(1), None]),
+            ("amount", vec![None, None, Some(50), None]),
+        ] {
+            let column = rows.column_by_name(name).unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(column, &Int64Array::from(values));
+            assert_eq!(rows.schema().field_with_name(name).unwrap().is_nullable(), name != "id");
+        }
+        for (sql, expected) in [
+            ("SELECT id FROM @ WHERE value_now = 1 ORDER BY id", vec![101, 103]),
+            ("SELECT id FROM @ WHERE amount IS NULL ORDER BY id", vec![101, 102, 104]),
+            ("SELECT id FROM @ ORDER BY value_now DESC NULLS LAST, id LIMIT 2", vec![102, 101]),
+            (
+                "SELECT a.id FROM @ a JOIN @ b ON a.value_now = b.value_now WHERE b.amount = 50 ORDER BY a.id",
+                vec![101, 103],
+            ),
+            ("SELECT SUM(amount) FROM @", vec![50]),
+            ("SELECT COUNT(amount) FROM @", vec![1]),
+            ("SELECT COUNT(*) FROM @", vec![4]),
+        ] {
+            let native = collect_native(&backend, &ctx, &sql.replace('@', &table)).await;
+            let rows = concat_batches(&native[0].schema(), &native).unwrap();
+            let actual = rows.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(actual, &Int64Array::from(expected), "{sql}");
+        }
+    }
     backend.close_and_wait(Duration::from_secs(10)).unwrap();
 }

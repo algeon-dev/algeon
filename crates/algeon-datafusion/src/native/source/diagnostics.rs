@@ -194,7 +194,10 @@ pub(in crate::native) fn local_parquet_source_diagnostics(
     let pure_filter_column_count = column_requirements.map_or(0, |requirements| requirements.pure_filter_columns.len());
     let zero_column_count_disposition =
         column_requirements.map_or(NativeZeroColumnCountDisposition::NotRequired, |requirements| {
-            if requirements.read_columns.is_empty() {
+            if requirements.read_columns.is_empty()
+                && requirements.missing_columns.is_empty()
+                && requirements.partition_columns.is_empty()
+            {
                 if zero_column_count_safe {
                     NativeZeroColumnCountDisposition::Represented
                 } else {

@@ -1,6 +1,6 @@
 //! [`IcebergTableProvider`]: an Iceberg table planned as a Parquet scan.
 
-use std::{fmt, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use algeon_datafusion::{
     error::{Error, ErrorCode, Result},
@@ -8,7 +8,7 @@ use algeon_datafusion::{
 };
 use async_trait::async_trait;
 use datafusion::{
-    arrow::datatypes::SchemaRef as ArrowSchemaRef,
+    arrow::datatypes::{Fields, SchemaRef as ArrowSchemaRef},
     catalog::{Session, TableProvider},
     common::{DataFusionError, Result as DataFusionResult, Statistics, stats::Precision},
     datasource::{
@@ -21,19 +21,20 @@ use datafusion::{
     execution::{cache::cache_manager::FileMetadataCache, object_store::ObjectStoreUrl},
     logical_expr::{Expr, TableProviderFilterPushDown},
     object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, path::Path as ObjectPath},
-    physical_plan::{ExecutionPlan, empty::EmptyExec},
+    physical_expr::{PhysicalExpr, expressions::Column},
+    physical_plan::{ExecutionPlan, empty::EmptyExec, projection::ProjectionExec, union::UnionExec},
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::{
     Catalog, TableIdent,
     scan::FileScanTask,
-    spec::{DataFileFormat, NameMapping, SchemaRef as IcebergSchemaRef},
+    spec::{DataFileFormat, SchemaRef as IcebergSchemaRef},
     table::Table,
 };
 use parquet::arrow::parquet_to_arrow_schema;
 
 use crate::{
-    binding::{FileBinding, column_with_stored_type_mismatch, identity_partition_sources},
+    binding::{BoundProjection, FileBinding, identity_partition_sources},
     error::{SCAN_OPERATION, UnsupportedReason, iceberg_error, unsupported},
     predicate::filters_to_predicate,
     schema::table_arrow_schema,
@@ -51,9 +52,9 @@ const LOAD_OPERATION: &str = "algeon_iceberg.load_table";
 /// snapshot against the table's current schema. If the schema has changed
 /// since name resolution, even just the field ids, the scan fails with
 /// [`ErrorCode::SourceTemporaryFailure`] so the caller can replan.
-/// The scan is a `DataSourceExec` over a stock
-/// `ParquetSource` with one file per Iceberg task, which Algeon's native
-/// lowering reads like a listing table. A snapshot whose files that reader
+/// Each physical layout and field binding scans through a stock
+/// `ParquetSource`. Projections restore current column names before a
+/// `UnionExec` combines layouts. A snapshot whose files that reader
 /// would read incorrectly fails the scan with
 /// [`ErrorCode::UnsupportedTableFeature`] in every execution mode; the
 /// `reason` fact names the feature.
@@ -169,7 +170,7 @@ impl IcebergTableProvider {
             .await
             .map_err(plan_error)?;
 
-        let context = ScanContext { ident: &self.ident, snapshot_id, name_mapping: table_name_mapping(&table)? };
+        let context = ScanContext { ident: &self.ident, snapshot_id, last_column_id: metadata.last_column_id() };
         let mut store_url = None;
         let mut located = Vec::with_capacity(tasks.len());
         for task in tasks {
@@ -196,52 +197,76 @@ impl IcebergTableProvider {
         let store = runtime_env.object_store(&store_url)?;
         let metadata_cache = runtime_env.cache_manager.get_file_metadata_cache();
         let metadata_size_hint = state.table_options().parquet.global.metadata_size_hint;
-        let files = stream::iter(located)
+        let mut files = stream::iter(located)
             .map(|(task, path)| {
                 let store = Arc::clone(&store);
                 let metadata_cache = Arc::clone(&metadata_cache);
                 let context = &context;
-                let table_schema = &self.schema;
+                let projected = projected_schema.fields();
                 async move {
                     context
-                        .partitioned_file(store.as_ref(), metadata_cache, metadata_size_hint, &task, path, table_schema)
+                        .partitioned_file(store.as_ref(), metadata_cache, metadata_size_hint, &task, path, projected)
                         .await
                 }
             })
-            .buffered(FOOTER_FETCH_CONCURRENCY)
-            .try_collect::<Vec<_>>()
-            .await?;
+            .buffered(FOOTER_FETCH_CONCURRENCY);
 
-        let total_rows = files
-            .iter()
-            .map(|file| file.statistics.as_ref().map_or(Precision::Absent, |stats| stats.num_rows))
-            .fold(Precision::Exact(0), |total, rows| total.add(&rows));
-        let statistics = Statistics { num_rows: total_rows, ..Statistics::new_unknown(&self.schema) };
-        let file_groups = FileGroup::new(files).split_files(state.config().target_partitions().max(1));
-        let format = ParquetFormat::default().with_options(state.table_options().parquet.clone());
-        let source = format.file_source(TableSchema::from(Arc::clone(&self.schema)));
-        let config = FileScanConfigBuilder::new(store_url, source)
-            .with_file_groups(file_groups)
-            .with_statistics(statistics)
-            .with_projection_indices(projection.map(ToOwned::to_owned))?
-            .with_limit(limit)
-            .build();
-        format.create_physical_plan(state, config).await
+        let mut layouts = HashMap::new();
+        let mut groups = Vec::new();
+        while let Some((physical, binding, file)) = files.try_next().await? {
+            let key = (physical, binding.indices.clone());
+            let index = *layouts.entry(key).or_insert_with(|| {
+                groups.push((binding, Vec::new()));
+                groups.len() - 1
+            });
+            groups[index].1.push(file);
+        }
+        let mut inputs = Vec::with_capacity(groups.len());
+        for (binding, files) in groups {
+            inputs.push(parquet_scan(state, store_url.clone(), binding, files, &projected_schema, limit).await?);
+        }
+        UnionExec::try_new(inputs)
     }
 }
 
-fn table_name_mapping(table: &Table) -> Result<Option<NameMapping>> {
-    table
-        .metadata()
-        .table_properties()
-        .default_name_mapping()
-        .map_err(|source| iceberg_error(SCAN_OPERATION, "the Iceberg table's name mapping is invalid", source))
+async fn parquet_scan(
+    state: &dyn Session,
+    store_url: ObjectStoreUrl,
+    binding: BoundProjection,
+    files: Vec<PartitionedFile>,
+    projected_schema: &ArrowSchemaRef,
+    limit: Option<usize>,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let format = ParquetFormat::default().with_options(state.table_options().parquet.clone());
+    let num_rows = files
+        .iter()
+        .map(|file| file.statistics.as_ref().map_or(Precision::Absent, |stats| stats.num_rows))
+        .fold(Precision::Exact(0), |total, rows| total.add(&rows));
+    let statistics = Statistics { num_rows, ..Statistics::new_unknown(&binding.schema) };
+    let file_groups = FileGroup::new(files).split_files(state.config().target_partitions().max(1));
+    let source = format.file_source(TableSchema::from(binding.schema));
+    let config = FileScanConfigBuilder::new(store_url, source)
+        .with_file_groups(file_groups)
+        .with_statistics(statistics)
+        .with_projection_indices(Some(binding.indices))?
+        .with_limit(limit)
+        .build();
+    let mut input = format.create_physical_plan(state, config).await?;
+    let schema = input.schema();
+    if &schema != projected_schema {
+        let aliases = projected_schema.fields().iter().enumerate().map(|(index, field)| {
+            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(schema.field(index).name(), index));
+            (column, field.name().clone())
+        });
+        input = Arc::new(ProjectionExec::try_new(aliases, input)?);
+    }
+    Ok(input)
 }
 
 struct ScanContext<'a> {
+    last_column_id: i32,
     ident: &'a TableIdent,
     snapshot_id: i64,
-    name_mapping: Option<NameMapping>,
 }
 
 impl ScanContext<'_> {
@@ -287,8 +312,8 @@ impl ScanContext<'_> {
         metadata_size_hint: Option<usize>,
         task: &FileScanTask,
         path: ObjectPath,
-        table_schema: &ArrowSchemaRef,
-    ) -> DataFusionResult<PartitionedFile> {
+        projected: &Fields,
+    ) -> DataFusionResult<(Fields, BoundProjection, PartitionedFile)> {
         let object = store.head(&path).await.map_err(|error| DataFusionError::ObjectStore(Box::new(error)))?;
         if object.size != task.file_size_in_bytes() {
             return Err(Error::new(
@@ -310,47 +335,38 @@ impl ScanContext<'_> {
             .await?;
         let file_metadata = footer.file_metadata();
         let file_schema = parquet_to_arrow_schema(file_metadata.schema_descr(), file_metadata.key_value_metadata())?;
+        // An embedded Arrow schema can replace Parquet field metadata. Resolve
+        // ids from the descriptor, but check types as the readers decode them.
+        let physical = parquet_to_arrow_schema(file_metadata.schema_descr(), None)?;
         let binding = FileBinding {
+            last_column_id: self.last_column_id,
             identity_partition_sources: task
                 .partition_spec()
                 .map(|spec| identity_partition_sources(spec))
                 .unwrap_or_default(),
-            name_mapping: task
-                .name_mapping()
-                .map(|mapping| mapping.fields())
-                .or_else(|| self.name_mapping.as_ref().map(NameMapping::fields)),
+            name_mapping: task.name_mapping().map(|mapping| mapping.fields()),
         };
-        binding.check(task.schema(), task.project_field_ids(), file_schema.fields()).map_err(|rejection| {
-            let message = match rejection.reason {
-                UnsupportedReason::FieldIdMismatch => "a data file binds a column by field id to another name",
-                UnsupportedReason::MissingFieldIds => {
-                    "a data file without field ids has no name mapping that resolves a column to its current name"
-                },
-                UnsupportedReason::PartitionColumnAbsent => {
-                    "a data file lacks an identity partition column, whose values are only in partition data"
-                },
-                _ => "a data file lacks a required column",
-            };
-            self.rejection(rejection.reason, message)
-                .with_fact("path", task.data_file_path())
-                .with_fact("column", rejection.field)
-        })?;
-        if let Some(column) = column_with_stored_type_mismatch(
-            task.schema(),
-            task.project_field_ids(),
-            table_schema.fields(),
-            file_schema.fields(),
-        ) {
-            return Err(self
-                .rejection(
-                    UnsupportedReason::ColumnTypeMismatch,
-                    "a data file stores a column with another type than the table schema declares",
-                )
-                .with_fact("path", task.data_file_path())
-                .with_fact("column", column)
-                .into());
-        }
-        Ok(file_with_row_count(object, task.record_count(), table_schema))
+        let bound =
+            binding.bind(task.schema(), projected, physical.fields(), file_schema.fields()).map_err(|rejection| {
+                let message = match rejection.reason {
+                    UnsupportedReason::FieldIdMismatch => "a data file has inconsistent field ids",
+                    UnsupportedReason::MissingFieldIds => {
+                        "a data file without field ids lacks an unambiguous name mapping"
+                    },
+                    UnsupportedReason::ColumnTypeMismatch => {
+                        "a data file stores a column with another type than the table schema declares"
+                    },
+                    UnsupportedReason::PartitionColumnAbsent => {
+                        "a data file lacks an identity partition column, whose values are only in partition data"
+                    },
+                    _ => "a data file lacks a column that requires a value",
+                };
+                self.rejection(rejection.reason, message)
+                    .with_fact("path", task.data_file_path())
+                    .with_fact("column", rejection.field)
+            })?;
+        let file = file_with_row_count(object, task.record_count(), &bound.schema);
+        Ok((file_schema.fields, bound, file))
     }
 }
 

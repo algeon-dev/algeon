@@ -122,6 +122,52 @@ impl Warehouse {
         updated
     }
 
+    /// Field 2 changed from required `amount` to optional `value_now`.
+    /// Only the second layout contains the new `amount` (field 3).
+    pub(crate) async fn mixed_layouts(&self, name: &str, reverse: bool) {
+        let long = Type::Primitive(PrimitiveType::Long);
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", long.clone()).into(),
+                NestedField::optional(2, "value_now", long.clone()).into(),
+                NestedField::optional(3, "amount", long).into(),
+            ])
+            .build()
+            .unwrap();
+        let table = self.create_table(name, schema, None, HashMap::new()).await;
+        let old = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                field_with_id("id", DataType::Int64, false, 1),
+                field_with_id("amount", DataType::Int64, false, 2),
+            ])),
+            vec![Arc::new(Int64Array::from(vec![101, 102])), Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .unwrap();
+        let new = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                field_with_id("amount", DataType::Int64, true, 3),
+                field_with_id("id", DataType::Int64, false, 1),
+                field_with_id("value_now", DataType::Int64, true, 2),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(50), None])),
+                Arc::new(Int64Array::from(vec![103, 104])),
+                Arc::new(Int64Array::from(vec![Some(1), None])),
+            ],
+        )
+        .unwrap();
+        let mut files = Vec::new();
+        for (index, batch) in [old, new].iter().enumerate() {
+            let path = self.local_path(&format!("{name}-{index}.parquet"));
+            let size = write_parquet(path.as_ref(), batch);
+            files.push(data_file(&format!("file://{path}"), size, 2).build().unwrap());
+        }
+        if reverse {
+            files.reverse();
+        }
+        self.append(&table, files).await;
+    }
+
     /// Registers table `name`: `table` plus a snapshot whose delete manifest
     /// holds one position delete for the data file at `target`. Iceberg's
     /// transactions cannot commit delete files, so the manifest, manifest
