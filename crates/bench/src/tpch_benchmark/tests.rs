@@ -12,7 +12,7 @@ use workloads::tpch::TpchTableMetadata;
 use super::*;
 use crate::tpch_benchmark::{
     config::{DEFAULT_PARITY_FLOAT_TOLERANCE, NativeTpchProfileSettings, native_tpch_profile_settings_with_env},
-    reports::{NATIVE_TPCH_BENCHMARK_TSV_COLUMNS, NATIVE_TPCH_BENCHMARK_TSV_HEADER},
+    reports::NATIVE_TPCH_BENCHMARK_TSV_HEADER,
 };
 
 mod config_dataset;
@@ -137,7 +137,6 @@ fn benchmark_report_schema_v4_rows_match_header_columns() {
     let header = lines.next().expect("benchmark report should contain a TSV header");
     let header_fields = header.split('\t').collect::<Vec<_>>();
     assert_eq!(header, NATIVE_TPCH_BENCHMARK_TSV_HEADER);
-    assert_eq!(NATIVE_TPCH_BENCHMARK_TSV_COLUMNS.join("\t"), NATIVE_TPCH_BENCHMARK_TSV_HEADER);
     let query_id_index = header_index(&header_fields, "query_id");
     let planning_outcome_index = header_index(&header_fields, "planning_outcome");
     let bounded_status_index = header_index(&header_fields, "bounded_status");
@@ -151,7 +150,6 @@ fn benchmark_report_schema_v4_rows_match_header_columns() {
     assert_eq!(rows.len(), 3);
     for row in rows {
         let fields = row.split('\t').collect::<Vec<_>>();
-        assert_eq!(fields.len(), NATIVE_TPCH_BENCHMARK_TSV_COLUMNS.len(), "row has wrong contract width: {row}");
         assert_eq!(fields.len(), header_fields.len(), "row has wrong schema width: {row}");
         match fields[query_id_index] {
             "q01" => {

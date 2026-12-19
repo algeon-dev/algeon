@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fmt::{self, Write},
-    ops::Deref,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -20,24 +19,21 @@ use query_planning::error::QueryError;
 use query_runtime::{
     metrics::{JoinOperatorMetrics, QueryMetrics},
     observability::{
-        AttemptId, LakehouseCacheFillEventSnapshot, QueryAttemptReport, RuntimeObservationConfig,
+        AttemptId, QueryAttemptReport, RuntimeObservationConfig,
         graph_observation::{GraphClaimExecutionState, GraphMeasuredPeakRow},
     },
 };
 
 use super::{
-    SERVER_CAPTURE_LOSS_METRIC_NAME, capture::NativeExecutionMetricsCapture, contract::metric_name,
+    SERVER_CAPTURE_LOSS_METRIC_NAME,
+    capture::NativeExecutionMetricsCapture,
+    contract::{for_each_native_algeon_metric, metric_name},
     registry::NativeMetricRegistry,
 };
 use crate::{
     native_exec::{admission::QueryAdmissionFacts, config::AlgeonNativeExecutionContext},
     native_report::NativeDataFusionExecutionMetrics,
 };
-
-mod mapping;
-
-#[cfg(test)]
-pub(super) use mapping::NATIVE_ALGEON_RECORDING_DESCRIPTORS;
 
 /// A root-native-wrapper target that can receive one attempt projection after
 /// its owner has sealed the immutable report. It does not retain the report,
@@ -463,14 +459,39 @@ impl fmt::Write for MetricRowSizeProbe {
     }
 }
 
-// Recorder methods use descriptor-generated field identifiers directly while the
-// registry retains ownership of all registered DataFusion metric handles.
-impl Deref for AlgeonNativeMetrics {
-    type Target = NativeMetricRegistry;
+macro_rules! record_query_metric {
+    ($target:ident, $metrics:ident, $field:ident: timer) => {
+        $target.registry.$field.add_duration($metrics.$field);
+    };
+    ($target:ident, $metrics:ident, $field:ident: $kind:ident) => {
+        $target.registry.$field.add(count($metrics.$field));
+    };
+    ($target:ident, $metrics:ident, $field:ident: $kind:ident(boundary)) => {
+        $target.registry.$field.add(count($metrics.boundary.$field));
+    };
+    ($target:ident, $metrics:ident, $field:ident: bytes(optional $($observed:ident)?)) => {
+        if let Some(value) = $metrics.$field {
+            $($target.registry.$observed.add(1);)?
+            $target.registry.$field.add(count(value));
+        }
+    };
+    ($target:ident, $metrics:ident, $field:ident: rows(len $source:ident)) => {
+        $target.registry.$field.add($metrics.$source.len());
+    };
+    ($target:ident, $metrics:ident, $field:ident: rows(labelled $method:ident)) => {
+        $target.$method($metrics);
+    };
+    ($target:ident, $metrics:ident, $field:ident: rows(observed)) => {};
+    ($target:ident, $metrics:ident, $field:ident: $kind:ident(admission)) => {};
+    ($target:ident, $metrics:ident, $field:ident: rows(attempt)) => {};
+}
 
-    fn deref(&self) -> &Self::Target {
-        &self.registry
-    }
+macro_rules! define_query_recorder {
+    ($( $field:ident: $kind:ident $(($($source:ident)+))?, )*) => {
+        fn record_descriptor_query_metrics(&self, metrics: &QueryMetrics) {
+            $(record_query_metric!(self, metrics, $field: $kind $(($($source)+))?);)*
+        }
+    };
 }
 
 impl AlgeonNativeMetrics {
@@ -547,8 +568,18 @@ impl AlgeonNativeMetrics {
     }
 
     pub(crate) fn record_admission_facts(&self, facts: QueryAdmissionFacts) {
-        self.record_descriptor_admission_facts(facts);
+        let registry = &self.registry;
+        registry.admission_sequence_observed.add(1);
+        registry.admission_sequence.add(count(facts.admission_sequence));
+        registry.admission_wait_time_observed.add(1);
+        registry.admission_wait_time.add_duration(facts.admission_wait);
+        registry.device_ordinal_observed.add(1);
+        registry.device_ordinal.add(facts.device_ordinal);
+        registry.query_grant_bytes_observed.add(1);
+        registry.query_grant_bytes.add(count(facts.query_grant_bytes));
     }
+
+    for_each_native_algeon_metric!(define_query_recorder);
 
     pub(crate) fn record_query_metrics(&self, metrics: &QueryMetrics) {
         if metrics.projection.as_ref().is_some_and(|projection| projection.completeness.truncated) {
@@ -590,8 +621,8 @@ impl AlgeonNativeMetrics {
         }
     }
 
-    fn record_lakehouse_cache_fill_event_rows(&self, events: &[LakehouseCacheFillEventSnapshot]) {
-        for event in events {
+    fn record_lakehouse_cache_fill_event_rows(&self, metrics: &QueryMetrics) {
+        for event in &metrics.lakehouse_cache_fill_events {
             if !self.admit_metric_row(event) {
                 continue;
             }
@@ -1190,7 +1221,7 @@ impl AlgeonNativeMetrics {
                 .with_new_label("rejected_candidate_strategies", aggregate_fact(facts, "rejected_candidate_strategies"))
                 .global_counter(metric_name::native_aggregate_strategy_rows())
                 .add(1);
-            self.native_aggregate_strategy_rows.add(1);
+            self.registry.native_aggregate_strategy_rows.add(1);
         }
     }
 }
@@ -1326,16 +1357,6 @@ fn join_runtime_counters(join: &JoinOperatorMetrics) -> JoinRuntimeCounters {
 
 fn count(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
-}
-
-fn add_optional_count(metric: &Count, observed: Option<&Count>, value: Option<u64>) {
-    if let Some(value) = value {
-        // `*_observed` distinguishes a real `Some(0)` sample from no observation at all.
-        if let Some(observed) = observed {
-            observed.add(1);
-        }
-        metric.add(count(value));
-    }
 }
 
 #[cfg(test)]

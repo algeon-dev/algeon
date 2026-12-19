@@ -10,10 +10,6 @@ use query_planning::{contract_report::CapabilityDecisionRow, optimizer::NativeOp
 
 use super::{
     metrics::NativeDataFusionExecutionMetrics,
-    schema::{
-        NATIVE_DATAFUSION_EXECUTION_TSV_COLUMNS, NATIVE_DATAFUSION_PLANNING_TSV_COLUMNS,
-        NATIVE_FALLBACK_PRESSURE_TSV_COLUMNS,
-    },
     tsv::{
         TsvRow, format_aggregate_strategy_rows, format_capability_compiled_graphs, format_capability_decision_rows,
         format_dynamic_filter_runtime_rows, format_graph_runtime_rows, format_join_diagnostics,
@@ -269,8 +265,6 @@ pub struct NativeSourceDiagnosticSummary {
 }
 
 impl TsvRow for NativeFallbackPressureRow {
-    const COLUMNS: &'static [&'static str] = NATIVE_FALLBACK_PRESSURE_TSV_COLUMNS;
-
     fn fields(&self) -> Vec<String> {
         vec![
             self.query_id.clone(),
@@ -289,8 +283,6 @@ impl TsvRow for NativeFallbackPressureRow {
 }
 
 impl TsvRow for NativeDataFusionPlanningRow {
-    const COLUMNS: &'static [&'static str] = NATIVE_DATAFUSION_PLANNING_TSV_COLUMNS;
-
     fn fields(&self) -> Vec<String> {
         vec![
             self.query_id.clone(),
@@ -317,8 +309,6 @@ impl TsvRow for NativeDataFusionPlanningRow {
 }
 
 impl TsvRow for NativeDataFusionExecutionRow {
-    const COLUMNS: &'static [&'static str] = NATIVE_DATAFUSION_EXECUTION_TSV_COLUMNS;
-
     fn fields(&self) -> Vec<String> {
         let mut plan_task_mapping_rows = self.metrics.plan_task_mapping_rows.clone();
         for row in &mut plan_task_mapping_rows {
@@ -443,21 +433,14 @@ fn duration_ms_text(nanos: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        super::schema::{
+    use super::*;
+    use crate::native_report::{
+        metrics::NativeLakehouseCacheFillEventMetricRow,
+        schema::{
             NATIVE_DATAFUSION_EXECUTION_TSV_HEADER, NATIVE_DATAFUSION_PLANNING_TSV_HEADER,
             NATIVE_FALLBACK_PRESSURE_TSV_HEADER,
         },
-        *,
     };
-    use crate::native_report::metrics::NativeLakehouseCacheFillEventMetricRow;
-
-    #[test]
-    fn native_report_row_contract_headers_match_public_constants() {
-        assert_eq!(NativeFallbackPressureRow::COLUMNS.join("\t"), NATIVE_FALLBACK_PRESSURE_TSV_HEADER);
-        assert_eq!(NativeDataFusionPlanningRow::COLUMNS.join("\t"), NATIVE_DATAFUSION_PLANNING_TSV_HEADER);
-        assert_eq!(NativeDataFusionExecutionRow::COLUMNS.join("\t"), NATIVE_DATAFUSION_EXECUTION_TSV_HEADER);
-    }
 
     #[test]
     fn native_report_row_field_counts_match_columns() {
@@ -474,7 +457,7 @@ mod tests {
             source_diagnostics: Vec::new(),
             rejected_before_execution: false,
         };
-        assert_eq!(fallback.fields().len(), NativeFallbackPressureRow::COLUMNS.len());
+        assert_eq!(fallback.fields().len(), NATIVE_FALLBACK_PRESSURE_TSV_HEADER.split('\t').count());
         assert_eq!(
             fallback.to_tsv_line(),
             "q\tRoot\tRoot(Source)\tnone\tnone\tnot_supported\tunsupported_operator\toperator_sort\tnone\tnone\tfalse"
@@ -501,7 +484,7 @@ mod tests {
             host_datafusion_boundary_count: Some(0),
             rejected_before_execution: false,
         };
-        assert_eq!(planning.fields().len(), NativeDataFusionPlanningRow::COLUMNS.len());
+        assert_eq!(planning.fields().len(), NATIVE_DATAFUSION_PLANNING_TSV_HEADER.split('\t').count());
         assert_eq!(
             planning.to_tsv_line(),
             "q\tRoot\tRoot(Source)\tnone\tnone\tnot_supported\tunsupported_operator\toperator_sort\tnone\tnone\tnone\tfalse\tnone\tnone\tRoot\tdatafusion\t0\t0\tfalse"
@@ -532,10 +515,9 @@ mod tests {
             output_bytes: None,
             metrics: NativeDataFusionExecutionMetrics::default(),
         };
-        assert_eq!(execution.fields().len(), NativeDataFusionExecutionRow::COLUMNS.len());
-        let expected_execution_fields = NativeDataFusionExecutionRow::COLUMNS
-            .iter()
-            .map(|column| match *column {
+        let expected_execution_fields = NATIVE_DATAFUSION_EXECUTION_TSV_HEADER
+            .split('\t')
+            .map(|column| match column {
                 "query_id" => "q",
                 "physical_root" | "post_native_plan_root" => "Root",
                 "physical_shape" => "Root(Source)",
@@ -692,7 +674,7 @@ mod tests {
             },
         };
 
-        assert_eq!(execution.fields().len(), NativeDataFusionExecutionRow::COLUMNS.len());
+        assert_eq!(execution.fields().len(), NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.split('\t').count());
         assert_eq!(
             execution.to_tsv_line(),
             concat!(

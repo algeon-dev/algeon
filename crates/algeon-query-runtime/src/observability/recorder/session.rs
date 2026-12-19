@@ -18,10 +18,8 @@ use super::{
     RuntimeObservationManifest, RuntimeObservationOwner, RuntimeObservationPayload, RuntimeObservationReasonLoss,
     RuntimeObservationRecordClass, RuntimeObservationRecordDisposition, RuntimeObservationRecorderState,
     RuntimeObservationSnapshotData, RuntimeTerminalOutcome, RuntimeTimelineEvent, RuntimeTopologyRecord,
-    SealedRuntimeObservationSnapshot, SourceLocationDigestKeyState, TraceId,
+    SealedRuntimeObservationSnapshot, SourceLocationDigestKey, SystemRuntimeObservationClock, TraceId,
 };
-#[cfg(any(test, feature = "test-hooks"))]
-use super::{SystemRuntimeObservationClock, TestSourceLocationDigestKeyProvider};
 
 /// Owner-only capability for one query observation lifetime.
 ///
@@ -46,7 +44,7 @@ pub(crate) type AttemptReportSealProvider =
 
 pub(super) struct RuntimeObservationSessionInner {
     pub(super) manifest: RuntimeObservationManifest,
-    pub(super) source_location_digest_key: SourceLocationDigestKeyState,
+    pub(super) source_location_digest_key: Option<SourceLocationDigestKey>,
     pub(super) clock: Arc<dyn RuntimeObservationClock>,
     pub(super) state: Mutex<RuntimeObservationRecorderState>,
     pub(super) sealed: AtomicBool,
@@ -148,7 +146,7 @@ impl fmt::Debug for RuntimeObservationSessionInner {
 impl RuntimeObservationSession {
     /// Creates an owner and recording handle using a system monotonic clock.
     pub fn new(query_id: impl Into<QueryId>, trace_id: Option<TraceId>, config: RuntimeObservationConfig) -> Self {
-        Self { handle: RuntimeObservationHandle::new(query_id, trace_id, config) }
+        Self::with_clock(query_id, trace_id, config, Arc::new(SystemRuntimeObservationClock::new()))
     }
 
     /// Creates an owner and recording handle using an injected clock.
@@ -158,7 +156,9 @@ impl RuntimeObservationSession {
         config: RuntimeObservationConfig,
         clock: Arc<dyn RuntimeObservationClock>,
     ) -> Self {
-        Self { handle: RuntimeObservationHandle::with_clock(query_id, trace_id, config, clock) }
+        Self {
+            handle: RuntimeObservationHandle::new(query_id, trace_id, config, clock, SourceLocationDigestKey::random()),
+        }
     }
 
     #[cfg(test)]
@@ -169,12 +169,12 @@ impl RuntimeObservationSession {
         key: [u8; blake3::KEY_LEN],
     ) -> Self {
         Self {
-            handle: RuntimeObservationHandle::with_clock_and_source_location_digest_key(
+            handle: RuntimeObservationHandle::new(
                 query_id,
                 trace_id,
                 config,
                 Arc::new(SystemRuntimeObservationClock::new()),
-                &TestSourceLocationDigestKeyProvider { key: Some(key) },
+                Some(SourceLocationDigestKey(key)),
             ),
         }
     }
@@ -187,12 +187,12 @@ impl RuntimeObservationSession {
         config: RuntimeObservationConfig,
     ) -> Self {
         Self {
-            handle: RuntimeObservationHandle::with_clock_and_source_location_digest_key(
+            handle: RuntimeObservationHandle::new(
                 query_id,
                 trace_id,
                 config,
                 Arc::new(SystemRuntimeObservationClock::new()),
-                &TestSourceLocationDigestKeyProvider { key: None },
+                None,
             ),
         }
     }

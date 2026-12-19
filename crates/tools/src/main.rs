@@ -6,7 +6,10 @@
 
 #![allow(clippy::allow_attributes)] // reason = "tool binary contains extensive multi-feature conditional compilation"
 
-use std::{env, error::Error};
+#[cfg(not(test))]
+use std::env;
+#[cfg(any(not(test), feature = "single-node-multi-gpu-validate"))]
+use std::error::Error;
 
 #[cfg(all(feature = "cugraph-oracle", not(test)))]
 use algeon_datafusion::cugraph_sql::bench_support::run_pagerank_filter_sort_limit_acceptance;
@@ -30,6 +33,7 @@ use e2e::server_runtime_observability;
 
 mod e2e;
 
+#[cfg(any(not(test), feature = "single-node-multi-gpu-validate"))]
 type ToolResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 /// Schema identifier for the single-node multi-GPU validator run artifact.
@@ -76,30 +80,58 @@ mod flight_sql_stress;
 mod single_node_multi_gpu_validate;
 mod split_mix64;
 #[cfg(feature = "validate-query")]
+#[cfg_attr(test, allow(dead_code))]
 mod validate_query;
+
+#[cfg(not(test))]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ToolResult<()> {
-    let command = env::args().nth(1);
+    let mut args = env::args().skip(1);
+    let command = args.next();
     match command.as_deref() {
-        Some("flight-sql-cugraph-smoke") => run_flight_sql_cugraph_smoke(env::args().nth(2)).await,
-        Some("flight-sql-query") => run_flight_sql_query(env::args().skip(2).collect()).await,
-        Some("flight-sql-stress") => run_flight_sql_stress(env::args().skip(2).collect()).await,
-        Some("server-runtime-observability-e2e") => {
-            run_server_runtime_observability_e2e(env::args().skip(2).collect()).await
-        },
-        Some("embedded-backend-e2e") => run_embedded_backend_e2e(env::args().skip(2).collect()).await,
-        Some("s3-parquet-e2e") => run_s3_parquet_e2e(env::args().skip(2).collect()).await,
-        Some("iceberg-local-e2e") => run_iceberg_local_e2e(env::args().skip(2).collect()).await,
-        Some("cugraph-fixture-e2e") => run_cugraph_fixture_e2e(env::args().nth(2)).await,
-        Some("validate-query") => run_validate_query(env::args().skip(2).collect()).await,
-        Some("clickbench-stage-probe") => run_clickbench_stage_probe(env::args().skip(2).collect()).await,
-        Some("shadow-estimate-report") => run_shadow_estimate_report(env::args().skip(2).collect()).await,
-        Some("datafusion-baseline-contract-validate") => {
-            run_datafusion_baseline_contract_validate(env::args().skip(2).collect()).await
-        },
-        Some("single-node-multi-gpu-validate") => {
-            run_single_node_multi_gpu_validate(env::args().skip(2).collect()).await
-        },
+        Some("flight-sql-cugraph-smoke") => flight_sql_cugraph_smoke::run(args.next()).await,
+        Some("flight-sql-query") => flight_sql_query::run(args.collect()).await,
+        Some("flight-sql-stress") => flight_sql_stress::run(args.collect()).await,
+        #[cfg(feature = "server-runtime-observability-e2e")]
+        Some("server-runtime-observability-e2e") => server_runtime_observability::run(args.collect()).await,
+        #[cfg(not(feature = "server-runtime-observability-e2e"))]
+        Some("server-runtime-observability-e2e") => Err("server-runtime-observability-e2e requires --features server-runtime-observability-e2e and normal cargo run execution".into()),
+        #[cfg(feature = "embedded-backend-e2e")]
+        Some("embedded-backend-e2e") => embedded_backend_e2e::run(args.collect()).await,
+        #[cfg(not(feature = "embedded-backend-e2e"))]
+        Some("embedded-backend-e2e") => Err("embedded-backend-e2e requires --features embedded-backend-e2e and normal cargo run execution".into()),
+        #[cfg(feature = "s3-parquet-e2e")]
+        Some("s3-parquet-e2e") => s3_parquet_e2e::run(args.collect()).await,
+        #[cfg(not(feature = "s3-parquet-e2e"))]
+        Some("s3-parquet-e2e") => Err("s3-parquet-e2e requires --features s3-parquet-e2e and normal cargo run execution".into()),
+        #[cfg(feature = "iceberg-local-e2e")]
+        Some("iceberg-local-e2e") => iceberg_local_e2e::run(args.collect()).await,
+        #[cfg(not(feature = "iceberg-local-e2e"))]
+        Some("iceberg-local-e2e") => Err("iceberg-local-e2e requires --features iceberg-local-e2e and normal cargo run execution".into()),
+        #[cfg(feature = "cugraph-oracle")]
+        Some("cugraph-fixture-e2e") => run_cugraph_fixture_e2e(args.next()).await,
+        #[cfg(not(feature = "cugraph-oracle"))]
+        Some("cugraph-fixture-e2e") => Err("cugraph-fixture-e2e requires --features cugraph-oracle and normal cargo run execution".into()),
+        #[cfg(feature = "validate-query")]
+        Some("validate-query") => validate_query::run(args.collect()).await,
+        #[cfg(not(feature = "validate-query"))]
+        Some("validate-query") => Err("validate-query requires --features validate-query".into()),
+        #[cfg(feature = "clickbench-stage-probe")]
+        Some("clickbench-stage-probe") => clickbench_stage_probe::run(args.collect()).await,
+        #[cfg(not(feature = "clickbench-stage-probe"))]
+        Some("clickbench-stage-probe") => Err("clickbench-stage-probe requires --features clickbench-stage-probe and normal cargo run execution".into()),
+        #[cfg(feature = "shadow-estimate-report")]
+        Some("shadow-estimate-report") => shadow_estimate_report::run(args.collect()).await,
+        #[cfg(not(feature = "shadow-estimate-report"))]
+        Some("shadow-estimate-report") => Err("shadow-estimate-report requires --features shadow-estimate-report and normal cargo run execution".into()),
+        #[cfg(feature = "datafusion-baseline-contract-validate")]
+        Some("datafusion-baseline-contract-validate") => datafusion_baseline_contract_validate::run(args.collect()).await,
+        #[cfg(not(feature = "datafusion-baseline-contract-validate"))]
+        Some("datafusion-baseline-contract-validate") => Err("datafusion-baseline-contract-validate requires --features datafusion-baseline-contract-validate and normal cargo run execution".into()),
+        #[cfg(feature = "single-node-multi-gpu-validate")]
+        Some("single-node-multi-gpu-validate") => single_node_multi_gpu_validate::run(args.collect()),
+        #[cfg(not(feature = "single-node-multi-gpu-validate"))]
+        Some("single-node-multi-gpu-validate") => Err("single-node-multi-gpu-validate requires --features single-node-multi-gpu-validate and normal cargo run execution".into()),
         Some("-h" | "--help") | None => {
             print_usage();
             if command.is_none() { Err("missing tool command".into()) } else { Ok(()) }
@@ -111,6 +143,7 @@ async fn main() -> ToolResult<()> {
     }
 }
 
+#[cfg(not(test))]
 fn print_usage() {
     eprintln!(
         "algeon_tools\n\
@@ -132,129 +165,6 @@ fn print_usage() {
     );
 }
 
-#[cfg(not(test))]
-async fn run_flight_sql_cugraph_smoke(url: Option<String>) -> ToolResult<()> {
-    flight_sql_cugraph_smoke::run(url).await
-}
-
-#[cfg(test)]
-async fn run_flight_sql_cugraph_smoke(_url: Option<String>) -> ToolResult<()> {
-    Err("flight-sql-cugraph-smoke requires normal cargo run execution".into())
-}
-
-#[cfg(not(test))]
-async fn run_flight_sql_query(args: Vec<String>) -> ToolResult<()> {
-    flight_sql_query::run(args).await
-}
-
-#[cfg(test)]
-async fn run_flight_sql_query(_args: Vec<String>) -> ToolResult<()> {
-    Err("flight-sql-query requires normal cargo run execution".into())
-}
-
-#[cfg(not(test))]
-async fn run_flight_sql_stress(args: Vec<String>) -> ToolResult<()> {
-    flight_sql_stress::run(args).await
-}
-
-#[cfg(test)]
-async fn run_flight_sql_stress(_args: Vec<String>) -> ToolResult<()> {
-    Err("flight-sql-stress requires normal cargo run execution".into())
-}
-
-#[cfg(feature = "validate-query")]
-async fn run_validate_query(args: Vec<String>) -> ToolResult<()> {
-    validate_query::run(args).await
-}
-
-#[cfg(not(feature = "validate-query"))]
-async fn run_validate_query(_args: Vec<String>) -> ToolResult<()> {
-    Err("validate-query requires --features validate-query".into())
-}
-
-#[cfg(all(feature = "datafusion-baseline-contract-validate", not(test)))]
-async fn run_datafusion_baseline_contract_validate(args: Vec<String>) -> ToolResult<()> {
-    datafusion_baseline_contract_validate::run(args).await
-}
-
-#[cfg(not(all(feature = "datafusion-baseline-contract-validate", not(test))))]
-async fn run_datafusion_baseline_contract_validate(_args: Vec<String>) -> ToolResult<()> {
-    Err(
-        "datafusion-baseline-contract-validate requires --features datafusion-baseline-contract-validate and normal cargo run execution"
-            .into(),
-    )
-}
-
-#[cfg(all(feature = "single-node-multi-gpu-validate", not(test)))]
-async fn run_single_node_multi_gpu_validate(args: Vec<String>) -> ToolResult<()> {
-    single_node_multi_gpu_validate::run(args)
-}
-
-#[cfg(not(all(feature = "single-node-multi-gpu-validate", not(test))))]
-async fn run_single_node_multi_gpu_validate(_args: Vec<String>) -> ToolResult<()> {
-    Err("single-node-multi-gpu-validate requires --features single-node-multi-gpu-validate and normal cargo run execution".into())
-}
-
-#[cfg(all(feature = "clickbench-stage-probe", not(test)))]
-async fn run_clickbench_stage_probe(args: Vec<String>) -> ToolResult<()> {
-    clickbench_stage_probe::run(args).await
-}
-
-#[cfg(not(all(feature = "clickbench-stage-probe", not(test))))]
-async fn run_clickbench_stage_probe(_args: Vec<String>) -> ToolResult<()> {
-    Err("clickbench-stage-probe requires --features clickbench-stage-probe and normal cargo run execution".into())
-}
-
-#[cfg(all(feature = "shadow-estimate-report", not(test)))]
-async fn run_shadow_estimate_report(args: Vec<String>) -> ToolResult<()> {
-    shadow_estimate_report::run(args).await
-}
-
-#[cfg(not(all(feature = "shadow-estimate-report", not(test))))]
-async fn run_shadow_estimate_report(_args: Vec<String>) -> ToolResult<()> {
-    Err("shadow-estimate-report requires --features shadow-estimate-report and normal cargo run execution".into())
-}
-
-#[cfg(all(feature = "server-runtime-observability-e2e", not(test)))]
-async fn run_server_runtime_observability_e2e(args: Vec<String>) -> ToolResult<()> {
-    server_runtime_observability::run(args).await
-}
-
-#[cfg(not(all(feature = "server-runtime-observability-e2e", not(test))))]
-async fn run_server_runtime_observability_e2e(_args: Vec<String>) -> ToolResult<()> {
-    Err("server-runtime-observability-e2e requires --features server-runtime-observability-e2e and normal cargo run execution".into())
-}
-
-#[cfg(all(feature = "embedded-backend-e2e", not(test)))]
-async fn run_embedded_backend_e2e(args: Vec<String>) -> ToolResult<()> {
-    embedded_backend_e2e::run(args).await
-}
-
-#[cfg(not(all(feature = "embedded-backend-e2e", not(test))))]
-async fn run_embedded_backend_e2e(_args: Vec<String>) -> ToolResult<()> {
-    Err("embedded-backend-e2e requires --features embedded-backend-e2e and normal cargo run execution".into())
-}
-
-#[cfg(all(feature = "s3-parquet-e2e", not(test)))]
-async fn run_s3_parquet_e2e(args: Vec<String>) -> ToolResult<()> {
-    s3_parquet_e2e::run(args).await
-}
-
-#[cfg(not(all(feature = "s3-parquet-e2e", not(test))))]
-async fn run_s3_parquet_e2e(_args: Vec<String>) -> ToolResult<()> {
-    Err("s3-parquet-e2e requires --features s3-parquet-e2e and normal cargo run execution".into())
-}
-
-#[cfg(all(feature = "iceberg-local-e2e", not(test)))]
-async fn run_iceberg_local_e2e(args: Vec<String>) -> ToolResult<()> {
-    iceberg_local_e2e::run(args).await
-}
-
-#[cfg(not(all(feature = "iceberg-local-e2e", not(test))))]
-async fn run_iceberg_local_e2e(_args: Vec<String>) -> ToolResult<()> {
-    Err("iceberg-local-e2e requires --features iceberg-local-e2e and normal cargo run execution".into())
-}
-
 #[cfg(all(feature = "cugraph-oracle", not(test)))]
 async fn run_cugraph_fixture_e2e(case: Option<String>) -> ToolResult<()> {
     match case.as_deref() {
@@ -273,9 +183,4 @@ async fn run_cugraph_fixture_e2e(case: Option<String>) -> ToolResult<()> {
         None => return Err("cugraph-fixture-e2e requires an acceptance case".into()),
     }
     Ok(())
-}
-
-#[cfg(not(all(feature = "cugraph-oracle", not(test))))]
-async fn run_cugraph_fixture_e2e(_case: Option<String>) -> ToolResult<()> {
-    Err("cugraph-fixture-e2e requires --features cugraph-oracle and normal cargo run execution".into())
 }

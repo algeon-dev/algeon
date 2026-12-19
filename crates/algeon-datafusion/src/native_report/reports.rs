@@ -88,7 +88,6 @@ impl NativeFallbackPressureReport {
     pub fn to_tsv(&self) -> String {
         let mut output = String::new();
         write_workload_dataset_metadata(&mut output, self.workload_dataset.as_ref());
-        debug_assert_eq!(NativeFallbackPressureRow::COLUMNS.join("\t"), NATIVE_FALLBACK_PRESSURE_TSV_HEADER);
         output.push_str(NATIVE_FALLBACK_PRESSURE_TSV_HEADER);
         output.push('\n');
         for row in &self.rows {
@@ -147,7 +146,6 @@ impl NativeDataFusionPlanningReport {
     pub fn to_tsv(&self) -> String {
         let mut output = String::new();
         write_workload_dataset_metadata(&mut output, self.workload_dataset.as_ref());
-        debug_assert_eq!(NativeDataFusionPlanningRow::COLUMNS.join("\t"), NATIVE_DATAFUSION_PLANNING_TSV_HEADER);
         output.push_str(NATIVE_DATAFUSION_PLANNING_TSV_HEADER);
         output.push('\n');
         for row in &self.rows {
@@ -218,7 +216,6 @@ impl NativeDataFusionExecutionReport {
         }
         write_workload_dataset_metadata(&mut output, self.workload_dataset.as_ref());
         write_metric_detail_completeness(&mut output, &self.rows);
-        debug_assert_eq!(NativeDataFusionExecutionRow::COLUMNS.join("\t"), NATIVE_DATAFUSION_EXECUTION_TSV_HEADER);
         output.push_str(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER);
         output.push('\n');
         for row in &self.rows {
@@ -260,7 +257,7 @@ impl NativeDataFusionExecutionTsvTemplate {
             .map(|row| {
                 let rejected_before_execution = row.rejected_before_execution;
                 let fields = row.fields();
-                debug_assert_eq!(fields.len(), NativeDataFusionExecutionRow::COLUMNS.len());
+                debug_assert_eq!(fields.len(), NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.split('\t').count());
                 let prefix = fields
                     .into_iter()
                     .take(Self::RUNTIME_FIELD_START)
