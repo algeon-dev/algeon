@@ -1,4 +1,4 @@
-//! Standalone Arrow Flight SQL server binary for `algeon-datafusion`.
+//! Standalone Arrow Flight SQL server binary for `algeon`.
 
 #[cfg(feature = "iceberg")]
 use std::sync::Arc;
@@ -10,8 +10,8 @@ use std::{
 };
 
 #[cfg(feature = "iceberg")]
-use algeon_datafusion::server::{backend_from_server_config, build_session_context_with_backend};
-use algeon_datafusion::{
+use algeon::server::{backend_from_server_config, build_session_context_with_backend};
+use algeon::{
     backend::GpuMemoryOwnership,
     build_info::build_info,
     error::ErrorLogDiagnostics,

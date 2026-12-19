@@ -13,13 +13,12 @@
 //! (`website/docs/design/index.mdx#runtimes-and-threads`), while standalone
 //! contexts execute it directly on the caller thread.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Instant,
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
+#[cfg(any(test, feature = "test-hooks"))]
+use std::time::Instant;
 
 use arrow::{
     array::Array,

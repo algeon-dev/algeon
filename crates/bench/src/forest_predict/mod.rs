@@ -42,13 +42,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::{
+use algeon::{
     attempt::AttemptOptions,
-    backend::{AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, GpuMemoryOwnership},
+    backend::{GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership},
     cuml_sql::{CumlModelStoreConfig, CumlSqlConfig},
-    native_exec::AlgeonNativeExecutionConfig,
+    native_exec::NativeExecutionConfig,
     native_report::NativeDataFusionExecutionMetrics,
-    planner::AlgeonGpuExecutionMode,
+    planner::GpuExecutionMode,
     session::AlgeonSessionStateBuilderExt,
 };
 use arrow::{
@@ -205,10 +205,10 @@ pub async fn run() -> BenchResult<()> {
         })
         .transpose()?;
 
-    let backend = AlgeonGpuBackend::builder()
-        .with_execution_mode(AlgeonGpuExecutionMode::NativePreferred)
-        .with_native_execution_config(AlgeonNativeExecutionConfig::default())
-        .devices([AlgeonGpuDeviceConfig::new(AlgeonGpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive)])
+    let backend = GpuBackend::builder()
+        .with_execution_mode(GpuExecutionMode::NativePreferred)
+        .with_native_execution_config(NativeExecutionConfig::default())
+        .devices([GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive)])
         .build()?;
     let state = backend
         .install_on(SessionStateBuilder::new().with_config(session_config()).with_default_features())?
@@ -387,7 +387,7 @@ impl CaseReport {
 
 async fn run_case(
     ctx: &SessionContext,
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     spec: &CaseSpec,
     options: &Options,
     device_idle_mib: Option<u64>,
@@ -458,7 +458,7 @@ async fn run_case(
 /// sealed observation, which its owner delivers after the report publishes.
 async fn run_once(
     ctx: &SessionContext,
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     spec: &CaseSpec,
     device_idle_mib: Option<u64>,
 ) -> BenchResult<(RunMeasurement, Vec<RecordBatch>, SealedRuntimeObservationSnapshot)> {

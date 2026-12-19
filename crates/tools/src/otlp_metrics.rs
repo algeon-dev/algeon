@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use algeon_datafusion::observability::{
+use algeon::observability::{
     BackendHistogramProjection, BackendMetricAttribute, BackendMetricAttributeValue, BackendMetricDescriptor,
     BackendMetricKind, BackendMetricSampleValue, BackendMetricsSnapshot, backend_metric_descriptors,
 };

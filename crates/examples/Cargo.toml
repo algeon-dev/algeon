@@ -13,11 +13,11 @@ workspace = true
 
 [features]
 default = []
-cugraph = ["dep:cugraph-sys", "algeon-datafusion/cugraph"]
-cuvs = ["dep:cuvs-sys", "algeon-datafusion/cuvs"]
+cugraph = ["dep:cugraph-sys", "algeon/cugraph"]
+cuvs = ["dep:cuvs-sys", "algeon/cuvs"]
 
 [dependencies]
-algeon-datafusion = { workspace = true }
+algeon = { workspace = true }
 anyhow = { workspace = true }
 arrow = { workspace = true }
 cudf-sys = { workspace = true }

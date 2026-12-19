@@ -192,7 +192,7 @@ def prepare(output: Path, require_clean: bool) -> None:
         command.append("--allow-dirty")
     for name in sorted(set(members) - PUBLISHED):
         command.extend(["--exclude", name])
-    command.extend(["--features", ",".join(f"algeon-datafusion/{feature}" for feature in RELEASE_FEATURES)])
+    command.extend(["--features", ",".join(f"algeon/{feature}" for feature in RELEASE_FEATURES)])
     env = dict(os.environ, CARGO_TARGET_DIR=str(output / "cargo-target"))
     run_logged(command, logs / "package.log", env=env)
     sources = output / "sources"

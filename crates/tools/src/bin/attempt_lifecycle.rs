@@ -4,13 +4,13 @@
 
 use std::{process::ExitCode, sync::Arc};
 
-use algeon_datafusion::{
-    attempt::{AlgeonAttempt, AttemptDisposition, AttemptOptions, QueryAttemptReport},
+use algeon::{
+    attempt::{AttemptDisposition, AttemptOptions, QueryAttempt, QueryAttemptReport},
     backend::{
-        AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceInstallationBounds, AlgeonGpuDeviceProfile,
-        GpuDeviceMemoryLimit, GpuMemoryOwnership,
+        GpuBackend, GpuDeviceConfig, GpuDeviceInstallationBounds, GpuDeviceMemoryLimit, GpuDeviceProfile,
+        GpuMemoryOwnership,
     },
-    native_exec::AlgeonNativeExecutionConfig,
+    native_exec::NativeExecutionConfig,
 };
 use anyhow::{Context, anyhow, ensure};
 use arrow::{
@@ -40,13 +40,13 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> anyhow::Result<()> {
-    let profile = AlgeonGpuDeviceProfile::new(0)
+    let profile = GpuDeviceProfile::new(0)
         .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: DEVICE_MEMORY_LIMIT_BYTES })
         .with_max_active_attempts(2)
-        .with_installation_bounds(AlgeonGpuDeviceInstallationBounds::new(8, 3, 2));
-    let device = AlgeonGpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = AlgeonGpuBackend::builder()
-        .with_native_execution_config(AlgeonNativeExecutionConfig::default())
+        .with_installation_bounds(GpuDeviceInstallationBounds::new(8, 3, 2));
+    let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
+    let backend = GpuBackend::builder()
+        .with_native_execution_config(NativeExecutionConfig::default())
         .devices([device])
         .build()
         .map_err(|error| anyhow!("no usable CUDA device 0 for this example: {error}"))?;
@@ -100,7 +100,7 @@ async fn run() -> anyhow::Result<()> {
 
 /// Executes two concurrent native cuDF attempts on the same explicitly owned device.
 async fn run_same_device_native_attempts(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     ctx_a: &SessionContext,
     ctx_b: &SessionContext,
 ) -> anyhow::Result<()> {
@@ -141,14 +141,14 @@ async fn run_same_device_native_attempts(
     Ok(())
 }
 
-async fn run_and_print(attempt: &AlgeonAttempt, ctx: &SessionContext, sql: &str) -> anyhow::Result<()> {
+async fn run_and_print(attempt: &QueryAttempt, ctx: &SessionContext, sql: &str) -> anyhow::Result<()> {
     let report = run_and_capture(attempt, ctx, sql).await?;
     print_report(report.as_ref());
     Ok(())
 }
 
 async fn run_and_capture(
-    attempt: &AlgeonAttempt,
+    attempt: &QueryAttempt,
     ctx: &SessionContext,
     sql: &str,
 ) -> anyhow::Result<Arc<QueryAttemptReport>> {

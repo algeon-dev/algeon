@@ -5,8 +5,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::{
-    native_exec::AlgeonNativeExecutionConfig,
+use algeon::{
+    native_exec::NativeExecutionConfig,
     native_report::{NativeFallbackPressureReport, NativeFallbackPressureWorkloadItem},
 };
 use arrow::{
@@ -62,7 +62,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         },
     };
 
-    let execution_config = AlgeonNativeExecutionConfig::default();
+    let execution_config = NativeExecutionConfig::default();
     let mut report = NativeFallbackPressureReport::collect_with_native_execution_config(items, &execution_config);
     if let Some(metadata) = workload_dataset {
         report = report.with_workload_dataset_metadata(metadata);

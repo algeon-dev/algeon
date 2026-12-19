@@ -2,7 +2,7 @@
 //!
 //! Scope includes canonical query ordering, Parquet dataset discovery and
 //! metadata, test fixture generation, and DataFusion table registration,
-//! with no dependency on the `algeon-datafusion` adapter or its report types.
+//! with no dependency on the `algeon` adapter or its report types.
 
 /// Explicit Parquet fixture root for the active workload.
 ///

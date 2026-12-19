@@ -1,4 +1,4 @@
-use algeon_datafusion::error::ErrorCode;
+use algeon::error::ErrorCode;
 
 use super::*;
 use crate::tpch_benchmark::{config::DEFAULT_PARITY_FLOAT_TOLERANCE, reports::bounded_status};

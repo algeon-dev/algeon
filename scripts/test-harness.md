@@ -77,7 +77,7 @@ private helper because depending on cuDF would create a dependency cycle.
 
 The `tools` package owns the BFS predicate fixtures under
 `fixture/data/cugraph/`. The PageRank runner and required-oracle failure
-policy are shared through `algeon_datafusion::cugraph_sql::bench_support`, and
+policy are shared through `algeon::cugraph_sql::bench_support`, and
 upstream parity datasets prepared by `fixture/graph/prepare_cugraph.py` remain
 in `fixture/graph/cugraph/`.
 
@@ -99,7 +99,7 @@ present in the working tree with dep-info for the compiler artifacts reported
 by that run's successful clippy commands. Pending deletions are excluded from
 source coverage. It follows no old dep-info through shared `target` caches.
 The main clippy command selects `--workspace --all-targets --all-features --locked`;
-a second command selects `algeon-query-engine` and `algeon-datafusion` with
+a second command selects `algeon-query-engine` and `algeon` with
 `--all-targets --no-default-features` to compile feature-off implementations
 and frontend tests that `--all-features` excludes. Both JSON artifact streams
 are saved in the run directory. Missing dep-info, a failed clippy stream, or
@@ -286,7 +286,7 @@ cargo clippy --manifest-path crates/algeon-server/Cargo.toml --bin algeon_server
 The full gate's `docsrs-native-free` phase checks the packaged publication
 closure separately from workspace rustdoc and clippy.
 `scripts/ci/release_archives.py` reads the existing publication
-allowlist, packages it with explicit adapter features
+allowlist, packages it with explicit `algeon` features
 `cugraph,cuvs,cuml,server,nvml`, and checks normalized manifests, exact
 first-party dependency versions, docs.rs metadata, the workspace SPDX license
 and full license text, and required native build inputs.
@@ -324,8 +324,9 @@ archives and checks its own Cargo messages and native link evidence.
 
 The separate release gate is `scripts/ci/check_registry_consumer.sh`, which
 invokes `scripts/ci/registry_consumer.py`. It copies the documented application
-fixture outside the checkout and patches only the extracted archives. Its
-default matrix covers the adapter's default, each algorithm family, the
+fixture outside the checkout and patches in the extracted archives. Each
+resolution must include the `algeon` archive. The default matrix covers
+`algeon` with no additional features, each algorithm family, the
 combined algorithm stack, `server`, `nvml` and all release features in both
 fresh-resolution and source-lockfile lanes. Each row's resolved graph contains
 `nvml-wrapper` only when the row selects `nvml`, and the application checks
@@ -387,11 +388,13 @@ bash scripts/build/check_build_support.sh
 
 ## Workspace and publication contracts
 
-Published packages use the `algeon-` prefix, and crate directory names match
-package names. `[workspace.dependencies]` retains bare dependency aliases
-through `package = "algeon-…"`. Rust imports and `dep:` features keep those
-identities. Refer to layers by their bare alias. Every renamed crate pins its
-`[lib] name` explicitly to preserve imports and public API snapshot names.
+The application package and library are named `algeon`. Published
+implementation packages use the `algeon-` prefix. Published crate directory
+names match package names. `[workspace.dependencies]` pins implementation
+dependencies to the exact workspace version and retains bare aliases through
+`package = "algeon-…"`. Refer to layers by their bare alias. Every library
+whose import name differs from its package name sets `[lib] name` explicitly
+so Rust imports, `dep:` features and public API snapshot names stay in sync.
 
 Each crate declares `publish` directly: `publish = ["crates-io"]` for the
 release closure and `publish = false` otherwise. Do not set
@@ -399,8 +402,8 @@ release closure and `publish = false` otherwise. Do not set
 [`check_workspace_publication.py`](ci/check_workspace_publication.py), which
 rejects undeclared or mismatched publication settings.
 
-The release closure includes the normal and build dependencies needed to
-install `algeon-datafusion` from crates.io. Published implementation packages
+The release closure includes the normal and build dependencies needed for a
+crates.io installation of `algeon`. Published implementation packages
 keep their owner APIs for workspace consumers. The
 [API documentation boundary](#api-documentation-boundary) determines which
 interfaces require application-facing rustdoc.
@@ -438,13 +441,13 @@ in NOTICE and an extension of the check.
 
 ## API documentation boundary
 
-`algeon-datafusion` is the application-facing Rust crate. The query and GPU
+`algeon` is the application-facing Rust crate. The query and GPU
 component crates, interop and build support are implementation dependencies
 published with it. Workspace code imports each contract from its owner;
 applications use the adapter and its re-exports. Query crates do not re-export
 another crate's modules as a facade. Public adapter signatures may use
 owner-crate types, with an adapter re-export for each exposed type; the
-[owner-type policy](../.config/policies/public-api/algeon-datafusion-owner-types.tsv)
+[owner-type policy](../.config/policies/public-api/algeon-owner-types.tsv)
 records that disposition.
 
 Visible adapter APIs require rustdoc, including public fields, enum variants

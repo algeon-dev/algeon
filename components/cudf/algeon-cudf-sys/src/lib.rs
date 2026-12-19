@@ -1,7 +1,7 @@
 //! Low-level FFI bindings to the cuDF C shim library (`libcudf_rust`).
 //!
 //! Published as an Algeon implementation dependency. Applications use
-//! [`algeon-datafusion`](https://docs.rs/algeon-datafusion); workspace code
+//! [`algeon`](https://docs.rs/algeon); workspace code
 //! uses this crate for its component contracts. See the
 //! [API documentation boundary](https://algeon.dev/design#api-documentation).
 //!

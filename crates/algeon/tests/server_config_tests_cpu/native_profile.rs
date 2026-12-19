@@ -1,0 +1,100 @@
+use super::*;
+
+#[test]
+fn server_config_accepts_bounded_native_profile() {
+    let env = BTreeMap::from([
+        ("ALGEON_SERVER_NATIVE_MAX_SOURCE_CHUNK_BYTES", "512".to_string()),
+        ("ALGEON_SERVER_NATIVE_MAX_ROW_GROUPS_PER_CHUNK", "8".to_string()),
+    ]);
+    let config = load(env).unwrap();
+    let native = config.native_optimizer_config.native_execution_config();
+    assert_eq!(config.gpu_device_profiles[0].memory_limit(), GpuDeviceMemoryLimit::default());
+    assert_eq!(native.source_chunking().max_source_chunk_bytes.get(), 512);
+    assert_eq!(native.source_chunking().max_row_groups_per_chunk.get(), 8);
+    assert_eq!(native.source_chunking().max_retry_attempts.get(), SourceChunking::DEFAULT_MAX_RETRY_ATTEMPTS.get());
+}
+
+#[test]
+fn server_config_accepts_independent_source_chunk_limits() {
+    let env = BTreeMap::from([("ALGEON_SERVER_NATIVE_MAX_SOURCE_CHUNK_BYTES", "512".to_string())]);
+    let config = load(env).unwrap();
+    let native = config.native_optimizer_config.native_execution_config();
+    assert_eq!(native.source_chunking().max_source_chunk_bytes.get(), 512);
+    assert_eq!(
+        native.source_chunking().max_row_groups_per_chunk.get(),
+        SourceChunking::DEFAULT_MAX_ROW_GROUPS_PER_CHUNK.get()
+    );
+}
+
+#[test]
+fn server_config_accepts_extended_native_query_knobs() {
+    let env = BTreeMap::from([
+        ("ALGEON_SERVER_NATIVE_MAX_SOURCE_CHUNK_BYTES", "512".to_string()),
+        ("ALGEON_SERVER_NATIVE_MAX_ROW_GROUPS_PER_CHUNK", "8".to_string()),
+        ("ALGEON_SERVER_NATIVE_MAX_RETRY_ATTEMPTS", "5".to_string()),
+        ("ALGEON_SERVER_NATIVE_MAX_SOURCE_READS_IN_FLIGHT", "4".to_string()),
+        ("ALGEON_SERVER_NATIVE_SOURCE_CHUNK_PLANNING_MODE", "conservative".to_string()),
+        ("ALGEON_SERVER_NATIVE_STATISTICAL_AGGREGATE_EXECUTION_MODE", "gpu_native_tolerant".to_string()),
+    ]);
+    let config = load(env).unwrap();
+    let native = config.native_optimizer_config.native_execution_config();
+    assert_eq!(native.source_scheduler_policy().max_source_reads_in_flight(), 4);
+    assert_eq!(native.source_chunk_planning_mode(), SourceChunkPlanningMode::Conservative);
+    assert_eq!(native.statistical_aggregate_execution_mode(), StatisticalAggregateExecutionMode::GpuNativeTolerant);
+}
+
+#[test]
+fn server_config_accepts_toml_native_and_resource_profiles() {
+    let (_dir, env) = env_with_server_toml(
+        r#"
+[admission]
+max_queued_attempts = 2
+
+[native]
+max_source_chunk_bytes = 512
+max_row_groups_per_chunk = 8
+max_retry_attempts = 5
+"#,
+    );
+    let config = ServerConfig::from_vars(env.clone()).unwrap();
+    assert_eq!(config.queue_policy.max_queued_attempts(), 2);
+    let native = config.native_optimizer_config.native_execution_config();
+    assert_eq!(native.source_chunking().max_source_chunk_bytes.get(), 512);
+    assert_eq!(native.source_chunking().max_row_groups_per_chunk.get(), 8);
+    assert_eq!(native.source_chunking().max_retry_attempts.get(), 5);
+}
+
+#[test]
+fn server_config_rejects_zero_extended_native_query_knobs() {
+    for name in [
+        "ALGEON_SERVER_NATIVE_MAX_RETRY_ATTEMPTS",
+        "ALGEON_SERVER_NATIVE_MAX_SOURCE_READS_IN_FLIGHT",
+        "ALGEON_SERVER_NATIVE_MAX_SOURCE_CHUNK_BYTES",
+        "ALGEON_SERVER_NATIVE_MAX_ROW_GROUPS_PER_CHUNK",
+    ] {
+        let env = BTreeMap::from([(name, "0".to_string())]);
+        let error = ServerConfig::from_vars(env.clone()).unwrap_err();
+        assert!(error.to_string().contains(name));
+    }
+}
+
+#[test]
+fn server_config_maps_execution_mode_from_env_and_toml() {
+    let env = BTreeMap::from([("ALGEON_SERVER_NATIVE_EXECUTION_MODE", "functions_only".to_string())]);
+    let config = load(env).unwrap();
+    assert_eq!(config.native_optimizer_config.execution_mode(), GpuExecutionMode::FunctionsOnly);
+
+    let (_dir, env) = env_with_server_toml("[native]\nexecution_mode = \"native_preferred\"\n");
+    let config = ServerConfig::from_vars(env.clone()).unwrap();
+    assert_eq!(config.native_optimizer_config.execution_mode(), GpuExecutionMode::NativePreferred);
+}
+
+#[test]
+fn server_config_rejects_malformed_remaining_native_execution_modes() {
+    let aggregate_env = BTreeMap::from([(
+        "ALGEON_SERVER_NATIVE_STATISTICAL_AGGREGATE_EXECUTION_MODE",
+        "bit_identical_gpu".to_string(),
+    )]);
+    let error = ServerConfig::from_vars(aggregate_env.clone()).unwrap_err();
+    assert!(error.to_string().contains("ALGEON_SERVER_NATIVE_STATISTICAL_AGGREGATE_EXECUTION_MODE"));
+}

@@ -10,13 +10,13 @@ use std::{
 };
 
 #[cfg(feature = "cugraph")]
-use algeon_datafusion::cugraph_sql::CugraphSqlConfig;
+use algeon::cugraph_sql::CugraphSqlConfig;
 #[cfg(any(feature = "cuvs", feature = "cugraph", feature = "cuml"))]
-use algeon_datafusion::session::AlgeonSessionStateBuilderExt;
-use algeon_datafusion::{
-    attempt::{AttemptDisposition, AttemptOptions},
-    backend::{AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, GpuMemoryOwnership},
-    planner::{AlgeonGpuExecutionMode, FinalPlanDisposition, classify_final_plan},
+use algeon::session::AlgeonSessionStateBuilderExt;
+use algeon::{
+    AttemptOptions, GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuExecutionMode, GpuMemoryOwnership,
+    attempt::AttemptDisposition,
+    planner::{FinalPlanDisposition, classify_final_plan},
 };
 #[cfg(any(feature = "cuvs", feature = "cuml"))]
 use datafusion::arrow::array::Float32Array;
@@ -36,9 +36,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let device = AlgeonGpuDeviceConfig::new(AlgeonGpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = AlgeonGpuBackend::builder()
-        .with_execution_mode(AlgeonGpuExecutionMode::NativeRequired)
+    let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
+    let backend = GpuBackend::builder()
+        .with_execution_mode(GpuExecutionMode::NativeRequired)
         .devices([device])
         .build()?;
 
@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
+async fn run(backend: &GpuBackend) -> Result<()> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let directory = env::temp_dir().join(format!("algeon-registry-consumer-{}-{nonce}", process::id()));
     fs::create_dir(&directory)?;
@@ -62,7 +62,7 @@ async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
     Ok(())
 }
 
-async fn run_session(backend: &AlgeonGpuBackend, directory: &Path) -> Result<()> {
+async fn run_session(backend: &GpuBackend, directory: &Path) -> Result<()> {
     let builder = backend.install_on(
         SessionStateBuilder::new_with_default_features().with_config(SessionConfig::new().with_target_partitions(1)),
     )?;
@@ -117,7 +117,7 @@ async fn run_session(backend: &AlgeonGpuBackend, directory: &Path) -> Result<()>
     Ok(())
 }
 
-async fn execute_native(backend: &AlgeonGpuBackend, ctx: &SessionContext, sql: &str) -> Result<Vec<RecordBatch>> {
+async fn execute_native(backend: &GpuBackend, ctx: &SessionContext, sql: &str) -> Result<Vec<RecordBatch>> {
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
     require(classify_final_plan(plan.as_ref()) == FinalPlanDisposition::Native, "query plan contains CPU execution")?;
 
@@ -134,14 +134,14 @@ async fn execute_native(backend: &AlgeonGpuBackend, ctx: &SessionContext, sql: &
     Ok(batches)
 }
 
-async fn check_relational(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> Result<()> {
+async fn check_relational(backend: &GpuBackend, ctx: &SessionContext) -> Result<()> {
     let batches = execute_native(backend, ctx, "SELECT SUM(amount) AS total FROM orders WHERE amount >= 20").await?;
     let totals = int64_values(&batches, 0)?;
     require(totals == vec![90], "relational SUM result differs from 90")
 }
 
 #[cfg(feature = "cuvs")]
-async fn check_cuvs(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> Result<()> {
+async fn check_cuvs(backend: &GpuBackend, ctx: &SessionContext) -> Result<()> {
     let batches = execute_native(
         backend,
         ctx,
@@ -160,7 +160,7 @@ async fn check_cuvs(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> Result<
 }
 
 #[cfg(feature = "cugraph")]
-async fn check_cugraph(backend: &AlgeonGpuBackend, ctx: &SessionContext, directory: &Path) -> Result<()> {
+async fn check_cugraph(backend: &GpuBackend, ctx: &SessionContext, directory: &Path) -> Result<()> {
     let edges = directory.join("edges.parquet");
     write_parquet(
         &edges,
@@ -180,7 +180,7 @@ async fn check_cugraph(backend: &AlgeonGpuBackend, ctx: &SessionContext, directo
 }
 
 #[cfg(feature = "cuml")]
-async fn check_cuml(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> Result<()> {
+async fn check_cuml(backend: &GpuBackend, ctx: &SessionContext) -> Result<()> {
     let batches = execute_native(
         backend,
         ctx,
@@ -204,10 +204,10 @@ async fn check_cuml(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> Result<
 }
 
 #[cfg(feature = "server")]
-async fn check_server(backend: &AlgeonGpuBackend, orders: &Path) -> Result<()> {
+async fn check_server(backend: &GpuBackend, orders: &Path) -> Result<()> {
     use std::iter;
 
-    use algeon_datafusion::server::{ServerConfig, build_session_context_with_backend};
+    use algeon::server::{ServerConfig, build_session_context_with_backend};
 
     let config = ServerConfig::from_vars(iter::empty::<(String, String)>())?;
     let ctx = build_session_context_with_backend(&config, backend).await?;
@@ -217,8 +217,8 @@ async fn check_server(backend: &AlgeonGpuBackend, orders: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_telemetry(backend: &AlgeonGpuBackend) -> Result<()> {
-    use algeon_datafusion::observability::DeviceTelemetryStatus;
+fn check_telemetry(backend: &GpuBackend) -> Result<()> {
+    use algeon::observability::DeviceTelemetryStatus;
 
     let snapshots = backend.device_telemetry_snapshots()?;
     require(snapshots.len() == 1 && snapshots[0].device_ordinal == 0, "telemetry did not sample CUDA device 0")?;

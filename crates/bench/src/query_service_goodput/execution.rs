@@ -4,9 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use algeon_datafusion::{
-    attempt::{AlgeonAttempt, AttemptOptions, QueryAttemptReport},
-    backend::AlgeonGpuBackend,
+use algeon::{
+    attempt::{AttemptOptions, QueryAttempt, QueryAttemptReport},
+    backend::GpuBackend,
     error::DataFusionErrorExt,
 };
 use arrow::{
@@ -46,7 +46,7 @@ pub(super) struct AttemptOutcome {
 /// Acquiring the completion receiver before planning ensures admission
 /// rejections yield an immutable attempt report alongside any client error.
 pub(super) async fn run_attempt(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     ctx: &SessionContext,
     config: &GoodputConfig,
     item: &WorkloadItem,
@@ -117,7 +117,7 @@ struct DrainedOutput {
 }
 
 async fn drain(
-    attempt: &AlgeonAttempt,
+    attempt: &QueryAttempt,
     ctx: &SessionContext,
     item: &WorkloadItem,
     config: &GoodputConfig,

@@ -5,7 +5,7 @@ description: Interpret error identity, Flight SQL status codes and metadata retu
 
 # Error Codes
 
-Look up the [adapter code definitions](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-datafusion/src/error/code.rs)
+Look up the [adapter code definitions](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/error/code.rs)
 for the complete set. See [Handling Errors](../integration/handling-errors.mdx)
 for resubmission decisions, [allocation failures](../integration/handling-errors.mdx#memory-failures)
 and [operator diagnostics](../integration/handling-errors.mdx#operator-diagnostics).
@@ -15,7 +15,7 @@ and [operator diagnostics](../integration/handling-errors.mdx#operator-diagnosti
 ```text
 cuDF / cuGraph / cuVS / cuML
   -> shared native QueryError taxonomy
-  -> algeon_datafusion::error::Error
+  -> algeon::error::Error
   -> DataFusionError::External
   -> QueryFailure or Flight SQL status
 ```

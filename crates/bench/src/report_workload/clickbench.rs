@@ -1,13 +1,13 @@
 use std::{path::Path, sync::Arc};
 
-use algeon_datafusion::{
-    backend::AlgeonGpuBackend,
-    native_exec::{AlgeonNativeExecutionConfig, SourceChunking, below_native_admission},
+use algeon::{
+    backend::GpuBackend,
+    native_exec::{NativeExecutionConfig, SourceChunking, below_native_admission},
     native_report::{
         NativeDataFusionExecutionWorkloadInput, NativeDataFusionExecutionWorkloadItem,
         NativeDataFusionPlanningWorkloadItem, NativeDataFusionRuntime, NativeFallbackPressureWorkloadItem,
     },
-    planner::{AlgeonGpuExecutionMode, AlgeonNativeOptimizerConfig, plan_with_native_diagnostics},
+    planner::{GpuExecutionMode, NativeOptimizerConfig, plan_with_native_diagnostics},
     session::AlgeonSessionStateBuilderExt,
 };
 use arrow::record_batch::RecordBatch;
@@ -169,17 +169,17 @@ pub fn clickbench_tuned_cpu_session_config() -> SessionConfig {
 /// source-byte ceiling, 1 row group) and the mode is `NativePreferred`;
 /// callers select normal or strict native execution when they install the
 /// resulting rule.
-pub fn clickbench_native_optimizer_config() -> AlgeonNativeOptimizerConfig {
+pub fn clickbench_native_optimizer_config() -> NativeOptimizerConfig {
     clickbench_native_optimizer_config_with_profile_settings(&clickbench_native_profile_settings_from_env())
 }
 
 /// Native optimizer config using an already-resolved ClickBench native profile.
 pub fn clickbench_native_optimizer_config_with_profile_settings(
     profile: &ClickbenchNativeProfileSettings,
-) -> AlgeonNativeOptimizerConfig {
-    AlgeonNativeOptimizerConfig::default()
+) -> NativeOptimizerConfig {
+    NativeOptimizerConfig::default()
         .with_native_execution_config(
-            AlgeonNativeExecutionConfig::new(
+            NativeExecutionConfig::new(
                 SourceChunking::try_new(
                     profile.max_source_chunk_bytes,
                     profile.max_row_groups_per_chunk,
@@ -190,7 +190,7 @@ pub fn clickbench_native_optimizer_config_with_profile_settings(
             )
             .with_source_chunk_planning_mode(profile.source_chunk_planning_mode),
         )
-        .with_execution_mode(AlgeonGpuExecutionMode::NativePreferred)
+        .with_execution_mode(GpuExecutionMode::NativePreferred)
 }
 
 /// Resolves the ClickBench native bounded memory/source profile from env.
@@ -419,7 +419,7 @@ pub async fn clickbench_datafusion_planning_workload_items(
 pub async fn clickbench_datafusion_planning_workload_items_with_optimizer_config(
     root: &Path,
     session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
 ) -> WorkloadResult<Vec<NativeDataFusionPlanningWorkloadItem>> {
     let state = SessionStateBuilder::new_with_default_features()
         .with_config(session_config)
@@ -463,7 +463,7 @@ pub async fn clickbench_datafusion_execution_workload_items(
 pub async fn clickbench_datafusion_execution_workload_items_with_optimizer_config(
     root: &Path,
     session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
 ) -> WorkloadResult<Vec<NativeDataFusionExecutionWorkloadItem>> {
     clickbench_datafusion_execution_workload_items_filtered(
         root,
@@ -518,7 +518,7 @@ pub enum ClickbenchExecutionProgressEvent<'a> {
 pub async fn clickbench_datafusion_execution_workload_items_filtered(
     root: &Path,
     session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
     device_memory_limit: GpuDeviceMemoryLimit,
     host_spill_limit_bytes: u64,
     query_ids: Option<&[&str]>,
@@ -541,7 +541,7 @@ pub async fn clickbench_datafusion_execution_workload_items_filtered(
 /// Registers the ClickBench table in a session that plans and executes
 /// natively through `backend`.
 pub(crate) async fn clickbench_native_session_context(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     session_config: SessionConfig,
     layout: &ClickbenchLayout,
 ) -> WorkloadResult<SessionContext> {
@@ -553,7 +553,7 @@ pub(crate) async fn clickbench_native_session_context(
 }
 
 async fn clickbench_execution_workload_items_on(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     root: &Path,
     session_config: SessionConfig,
     query_ids: Option<&[&str]>,

@@ -1,7 +1,7 @@
 //! Raw C bindings to the cuML native shim. Prefer the safe `cuml` crate.
 //!
 //! Published as an Algeon implementation dependency. Applications use
-//! [`algeon-datafusion`](https://docs.rs/algeon-datafusion); workspace code
+//! [`algeon`](https://docs.rs/algeon); workspace code
 //! uses this crate for its component contracts. See the
 //! [API documentation boundary](https://algeon.dev/design#api-documentation).
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals, clippy::all)]

@@ -22,7 +22,7 @@ mod table;
 
 use std::sync::Arc;
 
-use algeon_datafusion::{
+use algeon::{
     error::{Error, ErrorCode, Result},
     server::ServerConfig,
 };

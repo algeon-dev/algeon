@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-use algeon_datafusion::{backend::AlgeonGpuBackend, planner::plan_with_native_diagnostics};
+use algeon::{backend::GpuBackend, planner::plan_with_native_diagnostics};
 use arrow::{array::RecordBatch, error::ArrowError, util::display::array_value_to_string};
 use datafusion::{
     common::utils::memory::get_record_batch_memory_size,
@@ -276,7 +276,7 @@ async fn run_benchmark(
         )?)
     };
     let rows = measure_queries(config, layout, backend.as_ref()).await;
-    let kvikio = backend.as_ref().and_then(AlgeonGpuBackend::kvikio_process_config);
+    let kvikio = backend.as_ref().and_then(GpuBackend::kvikio_process_config);
     if let Some(backend) = backend {
         match &rows {
             Ok(_) => close_report_gpu_backend(backend)?,
@@ -291,7 +291,7 @@ async fn run_benchmark(
 async fn measure_queries(
     config: &BenchmarkConfig,
     layout: &ClickbenchLayout,
-    backend: Option<&AlgeonGpuBackend>,
+    backend: Option<&GpuBackend>,
 ) -> WorkloadResult<Vec<BenchmarkRow>> {
     let queries = config.selected_queries();
     let cpu_ctx = if config.skip_cpu { None } else { Some(build_cpu_ctx(config, layout).await?) };
@@ -1102,7 +1102,7 @@ mod tests {
     }
 
     fn test_config() -> BenchmarkConfig {
-        use algeon_datafusion::native_exec::SourceChunking;
+        use algeon::native_exec::SourceChunking;
 
         use crate::report_workload::clickbench::{
             CLICKBENCH_GPU_THROUGHPUT_DEVICE_BUDGET_BYTES, CLICKBENCH_GPU_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK,
@@ -1160,7 +1160,7 @@ mod tests {
             time::{SystemTime, UNIX_EPOCH},
         };
 
-        use algeon_datafusion::native_report::{NativeDataFusionExecutionWorkloadInput, NativeDataFusionRuntime};
+        use algeon::native_report::{NativeDataFusionExecutionWorkloadInput, NativeDataFusionRuntime};
         use arrow::{
             array::{Int16Array, RecordBatch, UInt16Array},
             datatypes::{DataType, Field, Schema},

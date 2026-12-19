@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ===========================================================================
-# algeon-datafusion: Arrow Flight SQL service  (GPU query engine)
+# Algeon Arrow Flight SQL server
 # ===========================================================================
 #
 # This image ships a Rust binary that links locally built RAPIDS C++ libraries

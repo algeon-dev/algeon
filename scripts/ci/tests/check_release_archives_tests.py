@@ -26,7 +26,7 @@ class ReleaseArchiveTests(unittest.TestCase):
         for name in sorted(release.PUBLISHED):
             path = self.output / "sources" / f"{name}-0.1.0"
             path.mkdir(parents=True)
-            features = ["server"] if name == "algeon-datafusion" else []
+            features = ["server"] if name == "algeon" else []
             manifest = (
                 f'[package]\nname = "{name}"\nversion = "0.1.0"\npublish = ["crates-io"]\nlicense = "Apache-2.0"\n'
                 '[package.metadata.docs.rs]\ndefault-target = "x86_64-unknown-linux-gnu"\ntargets = []\n'
@@ -169,8 +169,9 @@ if sys.argv[1] == "doc":
                 self.assertIn("--locked", event["args"])
                 self.assertEqual(event["env"]["CARGO_NET_OFFLINE"], "true")
                 self.assertEqual(event["env"]["RUSTDOCFLAGS"], "-D warnings")
-        adapter = next(event for event in events if event["args"][0] == "doc" and "algeon-datafusion-" in " ".join(event["args"]))
-        self.assertEqual(adapter["args"][adapter["args"].index("--features") + 1], "server")
+        manifest = str(self.output / "sources/algeon-0.1.0/Cargo.toml")
+        algeon_args = next(event["args"] for event in events if event["args"][0] == "doc" and manifest in event["args"])
+        self.assertEqual(algeon_args[algeon_args.index("--features") + 1], "server")
         self.assertTrue((self.output / "cargo-home/registry").is_symlink())
         evidence = json.loads((self.output / "logs/docsrs/native-free-evidence.json").read_text())
         self.assertEqual(set(evidence["sys_build_scripts"]), {name for name in release.PUBLISHED if name.endswith("-sys")})

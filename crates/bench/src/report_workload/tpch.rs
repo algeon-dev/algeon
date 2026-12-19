@@ -1,12 +1,12 @@
 use std::{path::Path, sync::Arc};
 
-use algeon_datafusion::{
-    native_exec::{AlgeonNativeExecutionConfig, below_native_admission},
+use algeon::{
+    native_exec::{NativeExecutionConfig, below_native_admission},
     native_report::{
         NativeDataFusionExecutionWorkloadItem, NativeDataFusionPlanningWorkloadItem, NativeDataFusionRuntime,
         NativeFallbackPressureWorkloadItem,
     },
-    planner::{AlgeonGpuExecutionMode, AlgeonNativeOptimizerConfig, plan_with_native_diagnostics},
+    planner::{GpuExecutionMode, NativeOptimizerConfig, plan_with_native_diagnostics},
     session::{AlgeonSessionStateBuilderExt, apply_algeon_option_overrides},
 };
 use arrow::record_batch::RecordBatch;
@@ -50,7 +50,7 @@ pub fn tpch_report_session_config() -> SessionConfig {
         .with_repartition_joins(false)
         .with_repartition_sorts(false)
         .with_target_partitions(1);
-    apply_algeon_option_overrides(config.options_mut(), AlgeonGpuExecutionMode::NativePreferred);
+    apply_algeon_option_overrides(config.options_mut(), GpuExecutionMode::NativePreferred);
     config.options_mut().optimizer.enable_topk_dynamic_filter_pushdown = false;
     config.options_mut().optimizer.enable_aggregate_dynamic_filter_pushdown = false;
     config.options_mut().optimizer.enable_dynamic_filter_pushdown = false;
@@ -93,10 +93,10 @@ pub const TPCH_NATIVE_DEVICE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 /// their own TPC-H env-var surface. The mode is `NativePreferred`, so a
 /// planning report records the candidates of a query that keeps CPU work
 /// instead of a final-plan rejection; execution reports set their own mode.
-pub fn tpch_native_optimizer_config() -> AlgeonNativeOptimizerConfig {
-    AlgeonNativeOptimizerConfig::default()
-        .with_native_execution_config(AlgeonNativeExecutionConfig::default())
-        .with_execution_mode(AlgeonGpuExecutionMode::NativePreferred)
+pub fn tpch_native_optimizer_config() -> NativeOptimizerConfig {
+    NativeOptimizerConfig::default()
+        .with_native_execution_config(NativeExecutionConfig::default())
+        .with_execution_mode(GpuExecutionMode::NativePreferred)
 }
 
 /// Builds fallback-pressure planning items for all TPC-H queries.
@@ -185,7 +185,7 @@ pub async fn tpch_datafusion_planning_workload_items(
 pub async fn tpch_datafusion_planning_workload_items_with_optimizer_config(
     root: &Path,
     session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
 ) -> WorkloadResult<Vec<NativeDataFusionPlanningWorkloadItem>> {
     let state = SessionStateBuilder::new_with_default_features()
         .with_config(session_config)
@@ -212,7 +212,7 @@ pub async fn tpch_datafusion_execution_workload_items(
 pub async fn tpch_datafusion_execution_workload_items_with_optimizer_config(
     root: &Path,
     session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
 ) -> WorkloadResult<Vec<NativeDataFusionExecutionWorkloadItem>> {
     let backend = build_report_gpu_backend(optimizer_config, GpuDeviceMemoryLimit::default(), 0)?;
     let items: WorkloadResult<Vec<NativeDataFusionExecutionWorkloadItem>> = async {
@@ -546,7 +546,7 @@ pub async fn analytical_olap_datafusion_planning_workload_items(
 pub async fn analytical_olap_datafusion_planning_workload_items_with_optimizer_config(
     root: &Path,
     session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
 ) -> WorkloadResult<Vec<NativeDataFusionPlanningWorkloadItem>> {
     let state = SessionStateBuilder::new_with_default_features()
         .with_config(session_config)

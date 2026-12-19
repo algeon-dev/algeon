@@ -1,16 +1,16 @@
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
-use algeon_datafusion::{
-    backend::AlgeonGpuBackend,
+use algeon::{
+    backend::GpuBackend,
     native_exec::{S3SourceStorageProfile, SourceChunking},
     native_report::bench_support::ParityFloatTolerance,
-    planner::{AlgeonGpuExecutionMode, AlgeonNativeOptimizerConfig},
+    planner::{GpuExecutionMode, NativeOptimizerConfig},
 };
 use query_planning::execution_contracts::SourceChunkPlanningMode;
 use query_runtime::runtime::{GpuDeviceMemoryLimit, SourceSchedulerPolicy};
 
 use super::{
-    ALGEON_PARQUET_DIR_ENV, AlgeonNativeExecutionConfig, DataFusionError, DataFusionResult, DeviceProvenance,
+    ALGEON_PARQUET_DIR_ENV, DataFusionError, DataFusionResult, DeviceProvenance, NativeExecutionConfig,
     SessionStateBuilder, TPCH_QUERIES, TpchQuery, plan_error,
 };
 use crate::{gpu_backend::build_installed_gpu_backend, report_workload::RelationalExecutionSelection};
@@ -85,7 +85,7 @@ pub(super) struct NativeTpchBenchmarkConfig {
 
 #[derive(Debug)]
 pub(super) struct NativeTpchRuntimeResources {
-    backend: Option<AlgeonGpuBackend>,
+    backend: Option<GpuBackend>,
 }
 
 impl NativeTpchRuntimeResources {
@@ -102,11 +102,11 @@ impl NativeTpchRuntimeResources {
         Ok(())
     }
 
-    pub(super) fn backend(&self) -> Option<&AlgeonGpuBackend> {
+    pub(super) fn backend(&self) -> Option<&GpuBackend> {
         self.backend.as_ref()
     }
 
-    pub(super) fn optimizer_config(&self) -> Option<AlgeonNativeOptimizerConfig> {
+    pub(super) fn optimizer_config(&self) -> Option<NativeOptimizerConfig> {
         self.backend.as_ref().map(|backend| backend.optimizer_config().clone())
     }
 
@@ -204,9 +204,9 @@ impl NativeTpchBenchmarkConfig {
     pub(super) fn native_execution_config_with_resources(
         &self,
         _resources: &NativeTpchRuntimeResources,
-    ) -> AlgeonNativeExecutionConfig {
+    ) -> NativeExecutionConfig {
         let policy = self.native_memory_policy;
-        AlgeonNativeExecutionConfig::new(
+        NativeExecutionConfig::new(
             SourceChunking::try_new(
                 policy.max_source_chunk_bytes,
                 policy.max_row_groups_per_chunk,
@@ -230,14 +230,14 @@ impl NativeTpchBenchmarkConfig {
         if let Some(storage) = s3_storage {
             execution_config = execution_config.with_s3_storage(storage.clone());
         }
-        let optimizer_config = AlgeonNativeOptimizerConfig::default().with_native_execution_config(execution_config);
+        let optimizer_config = NativeOptimizerConfig::default().with_native_execution_config(execution_config);
         let backend = build_installed_gpu_backend(
             optimizer_config,
             self.native_memory_policy.device_budget.memory_limit(),
             self.native_memory_policy.host_spill_limit_bytes,
             self.max_source_reads_in_flight,
             NATIVE_MAX_ACTIVE_ATTEMPTS,
-            AlgeonGpuExecutionMode::NativeRequired,
+            GpuExecutionMode::NativeRequired,
         )
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
         Ok(NativeTpchRuntimeResources { backend: Some(backend) })

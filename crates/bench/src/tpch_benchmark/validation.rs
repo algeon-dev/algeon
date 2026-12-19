@@ -1,4 +1,4 @@
-use algeon_datafusion::native_report::bench_support::{
+use algeon::native_report::bench_support::{
     ParityFloatTolerance, ParityRowOrdering, ParitySortKey, ParityStatus as AdapterParityStatus,
     compare_record_batches_with_ordering,
 };

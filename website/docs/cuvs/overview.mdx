@@ -70,7 +70,7 @@ To run a `cuvs_*` call:
    `try_with_cuvs_sql()` on a DataFusion `SessionStateBuilder`. See
    [DataFusion Session](../integration/datafusion-session.mdx#add-cugraph-and-cuvs-sql).
    The Flight SQL server registers cuVS in every session.
-3. Install an `AlgeonGpuBackend` to manage query admission and memory.
+3. Install a `GpuBackend` to manage query admission and memory.
 
 If a cuVS allocation exceeds the query's memory grant, the call returns a
 typed allocation error. cuVS inputs cannot spill to host memory.

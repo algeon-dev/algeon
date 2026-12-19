@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
-use algeon_datafusion::{
-    planner::{AlgeonGpuExecutionMode, AlgeonNativeOptimizerConfig, plan_with_native_diagnostics},
+use algeon::{
+    planner::{GpuExecutionMode, NativeOptimizerConfig, plan_with_native_diagnostics},
     session::AlgeonSessionStateBuilderExt,
 };
 use datafusion::{
@@ -15,7 +15,7 @@ use crate::support::{Warehouse, data_file, people_arrow_schema, people_batch, pe
 
 fn native_required_session() -> SessionContext {
     let config = SessionConfig::new().with_target_partitions(4).with_repartition_file_min_size(1);
-    let optimizer = AlgeonNativeOptimizerConfig::default().with_execution_mode(AlgeonGpuExecutionMode::NativeRequired);
+    let optimizer = NativeOptimizerConfig::default().with_execution_mode(GpuExecutionMode::NativeRequired);
     let state =
         SessionStateBuilder::new_with_default_features().with_config(config).with_algeon_native(optimizer).build();
     SessionContext::new_with_state(state)

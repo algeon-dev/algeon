@@ -1,6 +1,6 @@
 [package]
 name = "tools"
-description = "Developer, operator, and explicit E2E tools for algeon-datafusion."
+description = "Developer, operator, and explicit E2E tools for algeon."
 version = { workspace = true }
 edition = "2024"
 rust-version = { workspace = true }
@@ -13,23 +13,23 @@ workspace = true
 
 [features]
 default = []
-validate-query = ["dep:datafusion", "dep:algeon-datafusion"]
+validate-query = ["dep:datafusion", "dep:algeon"]
 datafusion-baseline-contract-validate = [
   "dep:cudf",
   "dep:datafusion",
-  "dep:algeon-datafusion",
+  "dep:algeon",
   "dep:query-engine",
-  "algeon-datafusion/bench-support",
+  "algeon/bench-support",
 ]
 clickbench-stage-probe = [
   "dep:cudf",
   "dep:datafusion",
-  "dep:algeon-datafusion",
+  "dep:algeon",
   "dep:bench",
   "dep:query-engine",
   "dep:query-planning",
   "dep:query-runtime",
-  "algeon-datafusion/bench-support",
+  "algeon/bench-support",
 ]
 shadow-estimate-report = [
   "dep:cudf",
@@ -37,26 +37,26 @@ shadow-estimate-report = [
   # tool binary cannot find libcudf.so at run time.
   "dep:cudf-sys",
   "dep:datafusion",
-  "dep:algeon-datafusion",
+  "dep:algeon",
   "dep:bench",
   "dep:query-engine",
   "dep:query-planning",
   "dep:query-runtime",
-  "algeon-datafusion/bench-support",
+  "algeon/bench-support",
 ]
 cugraph-oracle = [
   "dep:cudf",
   # The PageRank acceptance command checks host Arrow transfer counts.
   "cudf/test-hooks",
   "dep:datafusion",
-  "dep:algeon-datafusion",
-  "algeon-datafusion/cugraph",
-  "algeon-datafusion/bench-support",
+  "dep:algeon",
+  "algeon/cugraph",
+  "algeon/bench-support",
 ]
 # flight-sql-stress result checking with the TPC-DS parity comparator. The
 # base stress client stays CPU-only; this feature links cuDF through
-# algeon-datafusion, and cudf-sys is direct so build.rs bakes the native rpath.
-flight-sql-stress-check = ["dep:algeon-datafusion", "dep:cudf-sys", "algeon-datafusion/bench-support"]
+# algeon, and cudf-sys is direct so build.rs bakes the native rpath.
+flight-sql-stress-check = ["dep:algeon", "dep:cudf-sys", "algeon/bench-support"]
 # Explicit black-box E2E runners; each drives a child process over the network.
 # The runtime-observability runner reads only the runtime's JSONL schema
 # constant, to validate retained artifacts.
@@ -65,21 +65,21 @@ embedded-backend-e2e = ["dep:reqwest"]
 # `s3://` Parquet scans through one S3 configuration for DataFusion and native
 # reads, for a library and a server-configured backend, against real S3 or an
 # S3-compatible service.
-s3-parquet-e2e = ["dep:cudf-sys", "dep:datafusion", "dep:algeon-datafusion", "algeon-datafusion/server"]
+s3-parquet-e2e = ["dep:cudf-sys", "dep:datafusion", "dep:algeon", "algeon/server"]
 # Iceberg REST and Glue catalogs served by an in-process Flight SQL server,
 # against the local services of fixtures/iceberg-local.
 iceberg-local-e2e = [
-  "dep:cudf-sys", "dep:datafusion", "dep:algeon-datafusion", "algeon-datafusion/server",
+  "dep:cudf-sys", "dep:datafusion", "dep:algeon", "algeon/server",
   "dep:algeon-iceberg", "dep:iceberg", "dep:tokio-util",
 ]
 embedded-backend-fixture = [
-  "dep:algeon-datafusion", "algeon-datafusion/server", "algeon-datafusion/cugraph",
+  "dep:algeon", "algeon/server", "algeon/cugraph",
   "dep:cudf-sys", "dep:cugraph-sys", "dep:datafusion", "dep:anyhow",
   "dep:arrow-json", "dep:axum", "dep:tokio-util", "dep:tracing", "dep:tracing-subscriber",
   "tokio/signal",
 ]
-attempt-lifecycle-probe = ["dep:algeon-datafusion", "dep:cudf-sys", "dep:datafusion", "dep:anyhow", "dep:tempfile"]
-otlp-metrics = ["dep:algeon-datafusion", "dep:cudf-sys", "dep:anyhow", "dep:opentelemetry", "dep:opentelemetry-proto"]
+attempt-lifecycle-probe = ["dep:algeon", "dep:cudf-sys", "dep:datafusion", "dep:anyhow", "dep:tempfile"]
+otlp-metrics = ["dep:algeon", "dep:cudf-sys", "dep:anyhow", "dep:opentelemetry", "dep:opentelemetry-proto"]
 # The production-validation runner is intentionally opt-in. The base feature
 # stays CPU-only so profile parsing, arrival planning, aggregation, and artifact
 # writing are unit-testable without CUDA.
@@ -92,22 +92,22 @@ single-node-multi-gpu-validate-run = [
   "dep:cuvs-sys",
   "dep:cuml-sys",
   "dep:datafusion",
-  "dep:algeon-datafusion",
+  "dep:algeon",
   "dep:query-planning",
   "dep:query-runtime",
-  "algeon-datafusion/qualification",
+  "algeon/qualification",
 ]
 # Optional NVML device diagnostics (model, UUID, physical framebuffer and
 # utilization samples). Weak forwarding enables NVML only on backends another
 # selected feature already pulls in.
-nvml = ["algeon-datafusion?/nvml", "bench?/nvml"]
+nvml = ["algeon?/nvml", "bench?/nvml"]
 # The base run feature intentionally keeps `cugraph` off. It is the required
 # feature-off service cell, where graph UDTFs must reject structurally while the
 # relational load continues. Graph qualification opts in explicitly.
 single-node-multi-gpu-validate-run-cugraph = [
   "single-node-multi-gpu-validate-run",
   "dep:cugraph-sys",
-  "algeon-datafusion/cugraph",
+  "algeon/cugraph",
 ]
 # Retain the graph-enabled OTLP validation cell independently of the examples.
 single-node-multi-gpu-validate-run-otlp = [
@@ -130,7 +130,7 @@ cugraph-sys = { workspace = true, optional = true }
 cuvs-sys = { workspace = true, optional = true }
 cuml-sys = { workspace = true, optional = true }
 datafusion = { workspace = true, optional = true }
-algeon-datafusion = { workspace = true, optional = true }
+algeon = { workspace = true, optional = true }
 algeon-iceberg = { workspace = true, optional = true }
 bench = { path = "../bench", optional = true }
 # The Flight stress driver renders TPC-H catalog statements for a scale factor.

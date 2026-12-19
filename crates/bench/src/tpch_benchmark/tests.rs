@@ -1,8 +1,6 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use algeon_datafusion::{
-    native_report::bench_support::ParityRowOrdering, planner::NativeCapabilityCompiledGraphDiagnostics,
-};
+use algeon::{native_report::bench_support::ParityRowOrdering, planner::NativeCapabilityCompiledGraphDiagnostics};
 use arrow::{
     array::StringArray,
     datatypes::{DataType, Field, Schema},

@@ -5,7 +5,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::native_report::bench_support::{NativeTpcdsParityReport, ParityFloatTolerance};
+use algeon::native_report::bench_support::{NativeTpcdsParityReport, ParityFloatTolerance};
 use bench::{
     report_metadata::ReportDatasetMetadataExt,
     report_workload::{

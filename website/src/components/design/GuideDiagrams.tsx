@@ -83,7 +83,7 @@ export function GuideFigure({height, width = 800, maxWidth = 680, label, title, 
 
 export function QueryArchitecture() {
   return <GuideFigure title="Query flow and module boundaries" height={808}
-    label="Query flow and module boundaries. DataFusion plans SQL on the CPU. algeon-datafusion lowers the physical plan and invokes query-engine. Query-planning owns IR, capability proof and the compiled schedule. Query-runtime owns the attempt, device grant and cache. Query-engine submits GPU operations through RAPIDS, reading Parquet from local NVMe or S3 and returning host Arrow batches through the adapter and DataFusion. Dashed arrows show direct imports: the adapter imports DataFusion and all three query crates; the engine imports planning and runtime; runtime imports planning."
+    label="Query flow and module boundaries. DataFusion plans SQL on the CPU. algeon lowers the physical plan and invokes query-engine. Query-planning owns IR, capability proof and the compiled schedule. Query-runtime owns the attempt, device grant and cache. Query-engine submits GPU operations through RAPIDS, reading Parquet from local NVMe or S3 and returning host Arrow batches through the adapter and DataFusion. Dashed arrows show direct imports: the adapter imports DataFusion and all three query crates; the engine imports planning and runtime; runtime imports planning."
     caption="Follow the solid arrows from SQL to the result. Dashed arrows point to imported crates. The native query crates orchestrate GPU work from the CPU; RAPIDS operations run on the device.">
 
     <Region x={16} y={192} w={768} h={280} label="DataFusion-free query crates · CPU orchestration" labelOffset={192} tone="engine" />
@@ -106,7 +106,7 @@ export function QueryArchitecture() {
     <EdgeLabel x={372} y={684} text="device → host" />
     <Card x={40} y={40} w={256} h={88} name="DataFusion"
       note={['SQL / DataFrame', 'Physical plan on CPU']} tone="plan" />
-    <Card x={448} y={40} w={328} h={88} name="algeon-datafusion"
+    <Card x={448} y={40} w={328} h={88} name="algeon"
       note={['Lower the physical plan', 'Wrap execution and Arrow results']} tone="engine" />
     <Card x={40} y={240} w={256} h={88} name="query-planning"
       note={['IR and capability proof', 'Compiled GPU execution schedule']} tone="plan" />

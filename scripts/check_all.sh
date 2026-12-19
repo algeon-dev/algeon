@@ -178,7 +178,7 @@ clippy() {
   nice -n 10 cargo clippy --workspace --all-targets --all-features --locked --message-format=json-render-diagnostics -- -D warnings \
     >"${LOG_DIR}/clippy-all-features.jsonl" || return $?
   # These owners have source files selected only when native features are off.
-  nice -n 10 cargo clippy -p algeon-query-engine -p algeon-datafusion --all-targets --no-default-features --locked \
+  nice -n 10 cargo clippy -p algeon-query-engine -p algeon --all-targets --no-default-features --locked \
     --message-format=json-render-diagnostics -- -D warnings >"${LOG_DIR}/clippy-feature-off.jsonl"
 }
 
@@ -208,7 +208,7 @@ doctests() {
 # no shard.
 FEATURE_ISOLATION_SHARDS=(
   "tools"
-  "algeon-datafusion workloads datafusion-facade-consumer algeon-interop"
+  "algeon workloads datafusion-facade-consumer algeon-interop"
   "algeon-query-runtime algeon-query-planning"
   "algeon-query-engine algeon-cudf algeon-cudf-sys algeon-build-support"
   "algeon-cuml algeon-cuml-sys"

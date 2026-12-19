@@ -1,11 +1,11 @@
 //! REST and Flight server fixture for `embedded-backend-e2e`.
 //!
-//! Creates one shared `AlgeonGpuBackend`, serves the example HTTP API on
+//! Creates one shared `GpuBackend`, serves the example HTTP API on
 //! `EXAMPLE_REST_BIND`, and serves Flight SQL on `ALGEON_SERVER_BIND`.
 
 use std::{env, io, net::SocketAddr, process::ExitCode, sync::Arc};
 
-use algeon_datafusion::{
+use algeon::{
     backend::GpuMemoryOwnership,
     server::{
         ALGEON_SERVER_LOG_ENV, FlightSqlServer, Result as ServerResult, ServerConfig, backend_from_server_config,
@@ -59,7 +59,7 @@ async fn run() -> anyhow::Result<()> {
     tracing::info!(
         rest_addr = %rest_addr,
         flight_addr = flight_addr.map(|addr| addr.to_string()).unwrap_or_else(|| "configured".to_string()),
-        "starting embedded algeon-datafusion backend"
+        "starting embedded Algeon backend"
     );
 
     serve_frontends(rest_router, rest_addr, flight_server, shutdown).await.context("embedded frontends failed")

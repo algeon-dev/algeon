@@ -67,97 +67,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "algeon-build-support"
-version = "0.1.4"
-
-[[package]]
-name = "algeon-cudf"
-version = "0.1.4"
-dependencies = [
- "ahash",
- "algeon-cudf-sys",
- "algeon-interop",
- "arrow",
- "bitflags 2.11.1",
- "indexmap 2.14.0",
- "parquet",
- "smallvec",
- "static_assertions",
- "tempfile",
- "tokio",
- "typed-builder 0.23.2",
-]
-
-[[package]]
-name = "algeon-cudf-sys"
-version = "0.1.4"
-dependencies = [
- "algeon-build-support",
- "cmake",
- "static_assertions",
-]
-
-[[package]]
-name = "algeon-cugraph"
-version = "0.1.4"
-dependencies = [
- "algeon-cudf",
- "algeon-cudf-sys",
- "algeon-cugraph-sys",
- "anyhow",
- "cc",
- "static_assertions",
-]
-
-[[package]]
-name = "algeon-cugraph-sys"
-version = "0.1.4"
-dependencies = [
- "algeon-build-support",
-]
-
-[[package]]
-name = "algeon-cuml"
-version = "0.1.4"
-dependencies = [
- "algeon-cudf",
- "algeon-cuml-sys",
- "algeon-interop",
- "static_assertions",
-]
-
-[[package]]
-name = "algeon-cuml-sys"
-version = "0.1.4"
-dependencies = [
- "algeon-build-support",
- "cmake",
-]
-
-[[package]]
-name = "algeon-cuvs"
-version = "0.1.4"
-dependencies = [
- "algeon-cudf",
- "algeon-cuvs-sys",
- "arrow",
- "static_assertions",
-]
-
-[[package]]
-name = "algeon-cuvs-sys"
-version = "0.1.4"
-dependencies = [
- "algeon-build-support",
- "anyhow",
- "cc",
- "cmake-package",
- "static_assertions",
-]
-
-[[package]]
-name = "algeon-datafusion"
-version = "0.1.4"
+name = "algeon"
+version = "0.2.0"
 dependencies = [
  "algeon-build-support",
  "algeon-cudf",
@@ -204,12 +115,101 @@ dependencies = [
 ]
 
 [[package]]
-name = "algeon-iceberg"
-version = "0.1.4"
+name = "algeon-build-support"
+version = "0.2.0"
+
+[[package]]
+name = "algeon-cudf"
+version = "0.2.0"
+dependencies = [
+ "ahash",
+ "algeon-cudf-sys",
+ "algeon-interop",
+ "arrow",
+ "bitflags 2.11.1",
+ "indexmap 2.14.0",
+ "parquet",
+ "smallvec",
+ "static_assertions",
+ "tempfile",
+ "tokio",
+ "typed-builder 0.23.2",
+]
+
+[[package]]
+name = "algeon-cudf-sys"
+version = "0.2.0"
 dependencies = [
  "algeon-build-support",
+ "cmake",
+ "static_assertions",
+]
+
+[[package]]
+name = "algeon-cugraph"
+version = "0.2.0"
+dependencies = [
+ "algeon-cudf",
  "algeon-cudf-sys",
- "algeon-datafusion",
+ "algeon-cugraph-sys",
+ "anyhow",
+ "cc",
+ "static_assertions",
+]
+
+[[package]]
+name = "algeon-cugraph-sys"
+version = "0.2.0"
+dependencies = [
+ "algeon-build-support",
+]
+
+[[package]]
+name = "algeon-cuml"
+version = "0.2.0"
+dependencies = [
+ "algeon-cudf",
+ "algeon-cuml-sys",
+ "algeon-interop",
+ "static_assertions",
+]
+
+[[package]]
+name = "algeon-cuml-sys"
+version = "0.2.0"
+dependencies = [
+ "algeon-build-support",
+ "cmake",
+]
+
+[[package]]
+name = "algeon-cuvs"
+version = "0.2.0"
+dependencies = [
+ "algeon-cudf",
+ "algeon-cuvs-sys",
+ "arrow",
+ "static_assertions",
+]
+
+[[package]]
+name = "algeon-cuvs-sys"
+version = "0.2.0"
+dependencies = [
+ "algeon-build-support",
+ "anyhow",
+ "cc",
+ "cmake-package",
+ "static_assertions",
+]
+
+[[package]]
+name = "algeon-iceberg"
+version = "0.2.0"
+dependencies = [
+ "algeon",
+ "algeon-build-support",
+ "algeon-cudf-sys",
  "algeon-query-runtime",
  "arrow",
  "async-trait",
@@ -228,14 +228,14 @@ dependencies = [
 
 [[package]]
 name = "algeon-interop"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "static_assertions",
 ]
 
 [[package]]
 name = "algeon-query-engine"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "algeon-build-support",
  "algeon-cudf",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "algeon-query-planning"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "arrow",
  "blake3",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "algeon-query-runtime"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "algeon-cudf",
  "algeon-cudf-sys",
@@ -295,14 +295,14 @@ dependencies = [
 
 [[package]]
 name = "algeon-server"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
+ "algeon",
  "algeon-build-support",
  "algeon-cudf-sys",
  "algeon-cugraph-sys",
  "algeon-cuml-sys",
  "algeon-cuvs-sys",
- "algeon-datafusion",
  "algeon-iceberg",
  "tokio",
  "tracing",
@@ -1334,8 +1334,9 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bench"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
+ "algeon",
  "algeon-build-support",
  "algeon-cudf",
  "algeon-cudf-sys",
@@ -1343,7 +1344,6 @@ dependencies = [
  "algeon-cugraph-sys",
  "algeon-cuml-sys",
  "algeon-cuvs-sys",
- "algeon-datafusion",
  "algeon-iceberg",
  "algeon-query-engine",
  "algeon-query-planning",
@@ -2385,7 +2385,7 @@ dependencies = [
 name = "datafusion-facade-consumer"
 version = "0.0.0"
 dependencies = [
- "algeon-datafusion",
+ "algeon",
 ]
 
 [[package]]
@@ -2919,13 +2919,13 @@ dependencies = [
 
 [[package]]
 name = "examples"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
+ "algeon",
  "algeon-build-support",
  "algeon-cudf-sys",
  "algeon-cugraph-sys",
  "algeon-cuvs-sys",
- "algeon-datafusion",
  "anyhow",
  "arrow",
  "datafusion",
@@ -6291,15 +6291,15 @@ dependencies = [
 
 [[package]]
 name = "tools"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
+ "algeon",
  "algeon-build-support",
  "algeon-cudf",
  "algeon-cudf-sys",
  "algeon-cugraph-sys",
  "algeon-cuml-sys",
  "algeon-cuvs-sys",
- "algeon-datafusion",
  "algeon-iceberg",
  "algeon-query-engine",
  "algeon-query-planning",
@@ -7178,7 +7178,7 @@ dependencies = [
 
 [[package]]
 name = "workloads"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "arrow",
  "datafusion",

@@ -12,8 +12,8 @@ use futures::StreamExt;
 use tokio::{task::JoinHandle, time::sleep};
 
 use super::{
-    AlgeonGpuBackend, ArrivalPlan, AttemptObservation, AttemptOptions, CancellationBarrierEvidence, DataFusionErrorExt,
-    DrivenRun, FEATURE_OFF_CUGRAPH_OPERATION, FEATURE_OFF_CUGRAPH_QUERY_LABEL, FeatureOffCugraphSourceError,
+    ArrivalPlan, AttemptObservation, AttemptOptions, CancellationBarrierEvidence, DataFusionErrorExt, DrivenRun,
+    FEATURE_OFF_CUGRAPH_OPERATION, FEATURE_OFF_CUGRAPH_QUERY_LABEL, FeatureOffCugraphSourceError, GpuBackend,
     GraphClaimCalibrationSnapshot, PendingCancellationBarrier, PhysicalAllocatorPressureBarrier,
     PhysicalPressureLeaseFacts, QueryAttemptReport, RateOverrunPolicy, RunProfile, RunTiming, SchedulePhase,
     SelectedQuery, SessionPool, StormKnobs, ToolResult, drive, feature_off_cugraph_sql, observe,
@@ -86,7 +86,7 @@ pub(in crate::single_node_multi_gpu_validate) fn validate_cugraph_runner_mode(
 /// static partition. This driver deliberately reuses ordinary submission and
 /// drain logic. No runner-created error substitutes for allocator evidence.
 pub(super) async fn drive_domain_exhaustion_probe(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     plan: &ArrivalPlan,
@@ -107,7 +107,7 @@ pub(super) async fn drive_domain_exhaustion_probe(
 /// two SQL attempts otherwise use the ordinary public attempt API; no runner
 /// error, allocator callback, or backend mode substitutes for their reports.
 pub(super) async fn drive_physical_allocator_pressure(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     plan: &ArrivalPlan,
@@ -256,7 +256,7 @@ pub(super) type AttemptTask = JoinHandle<(ScheduledArrival, SelectedQuery, Arc<Q
 /// relational arrival; no result or error evidence is synthesized here.
 #[expect(clippy::too_many_arguments, reason = "probe-harness expansion; parameters are the independent probe axes")]
 pub(super) fn spawn_feature_off_cugraph_probes(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     probe: FeatureOffCugraphProbeSchedule,
@@ -309,7 +309,7 @@ pub(super) fn spawn_feature_off_cugraph_probes(
 /// run; only the placement of the controller acknowledgement differs.
 #[expect(clippy::too_many_arguments, reason = "probe-harness expansion; parameters are the independent probe axes")]
 pub(super) fn spawn_attempt_task(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     arrival: ScheduledArrival,
@@ -343,7 +343,7 @@ pub(super) fn spawn_attempt_task(
 /// BFS-coordinator observations without retaining the raw id in the artifact.
 #[expect(clippy::too_many_arguments, reason = "probe-harness expansion; parameters are the independent probe axes")]
 pub(super) fn spawn_attempt_task_with_query_id(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     mut arrival: ScheduledArrival,

@@ -7,7 +7,7 @@ device, stream and memory resource. cuGraph sizes its temporary buffers from
 that resource's query budget, and an allocation failure reports the requested
 bytes and the reservation that refused it. Applications reach these algorithms
 as SQL table functions
-through [`algeon-datafusion`](https://docs.rs/algeon-datafusion); the
+through [`algeon`](https://algeon.dev/integration/datafusion-session); the
 [cuGraph reference](https://algeon.dev/cugraph) lists them.
 
 The crate builds against Algeon's fork of cuGraph, upstream `v26.12.00` plus

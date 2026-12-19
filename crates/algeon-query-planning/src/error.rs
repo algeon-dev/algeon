@@ -1,7 +1,7 @@
 //! Error taxonomy for the native query engine.
 //!
 //! Native errors stop at the `query-engine` API boundary as [`QueryError`].
-//! The DataFusion adapter wraps them in its own `algeon_datafusion::Error` so it
+//! The DataFusion adapter wraps them in its own `algeon::Error` so it
 //! can preserve native classification facts while exposing adapter-level
 //! planning and execution categories to DataFusion.
 

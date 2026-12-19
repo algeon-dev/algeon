@@ -8,7 +8,7 @@ cd "${ROOT}"
 
 HELPER="${ROOT}/scripts/build/cpu_packaging_policy.py"
 POLICY="${ROOT}/.config/policies/cpu-packaging.toml"
-tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/algeon-datafusion-cpu-policy.XXXXXX")
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/algeon-cpu-policy.XXXXXX")
 trap 'rm -rf "${tmp_dir}"' EXIT
 mkdir -p "${tmp_dir}/bin" "${tmp_dir}/home"
 
@@ -569,7 +569,7 @@ SH
 chmod +x "${tmp_dir}/bin/patchelf" "${tmp_dir}/bin/readelf" "${tmp_dir}/bin/ldd"
 
 FAKE_DOCKER_ARGS="${tmp_dir}/docker.args" \
-IMAGE_REPOSITORY=algeon-datafusion-test \
+IMAGE_REPOSITORY=algeon-test \
 CPU_PACKAGE_TARGET_ROOT="${target_root}" \
 CPU_PACKAGE_DIST_DIR="${tmp_dir}/docker-dist" \
 FEATURES=nvml \
@@ -697,7 +697,7 @@ mv "${tmp_dir}/cuda-architectures.env" "${tmp_dir}/cudf/share/algeon-native/cuda
 echo "PASS: the image records the cuDF CUDA architecture contract or refuses to stage"
 [[ ! -e "${tmp_dir}/docker-dist/lib/librapids_logger.so" ]] \
   || fail "static/absorbed logger package staged an unneeded shared logger"
-lean_tag="algeon-datafusion-test:${workspace_version}-x86-64-v3-nvml"
+lean_tag="algeon-test:${workspace_version}-x86-64-v3-nvml"
 grep -Fq "==> SUCCESS: Docker image built: ${lean_tag}" "${tmp_dir}/build-image.output" \
   || fail "image builder omitted its success status for ${lean_tag}"
 manifest_sha=$(sha256sum "${tmp_dir}/docker-dist/payload-manifest.json" | awk '{print $1}')
@@ -866,14 +866,14 @@ for library in libcuml.so libcuml_rust.so libtreelite.so libnvforest.so; do
 done
 shipped_features=$(python3 "${HELPER}" shipped-features)
 build_fake_variant "${shipped_features}"
-FAKE_DOCKER_ARGS="${tmp_dir}/docker-shipped.args" IMAGE_REPOSITORY=algeon-datafusion-test \
+FAKE_DOCKER_ARGS="${tmp_dir}/docker-shipped.args" IMAGE_REPOSITORY=algeon-test \
 CPU_PACKAGE_TARGET_ROOT="${target_root}" CPU_PACKAGE_DIST_DIR="${tmp_dir}/docker-dist-shipped" \
 SKIP_CARGO_BUILD=1 NO_STRIP=1 \
 ALGEON_NATIVE_DIR="${tmp_dir}/native" \
 FAKE_GRAPH_CUVS_REALPATH="${tmp_dir}/cuvs/lib/libcuvs.so" FAKE_CLOSURE_HAS_CUVS=1 \
 PATH="${tmp_dir}/bin:${PATH}" \
   bash docker/build-image.sh >"${tmp_dir}/shipped-stage.output"
-grep -Fxq -- "algeon-datafusion-test:${workspace_version}-x86-64-v3" "${tmp_dir}/docker-shipped.args" \
+grep -Fxq -- "algeon-test:${workspace_version}-x86-64-v3" "${tmp_dir}/docker-shipped.args" \
   || fail "the shipped feature set did not get the plain <version>-<baseline> tag"
 grep -Fxq -- "ALGEON_FEATURES=${shipped_features}" "${tmp_dir}/docker-shipped.args" \
   || fail "the default image did not record the shipped feature list"
@@ -909,18 +909,18 @@ python3 "${HELPER}" verify-build --features 'nvml' --binary "${binary}" --record
   >"${tmp_dir}/empty-record-nvml.output" 2>&1 || status=$?
 [[ "${status}" -eq 2 ]] || fail "an empty-feature artifact was reused for an nvml selection"
 grep -Fq 'features mismatch' "${tmp_dir}/empty-record-nvml.output" || fail "missing feature mismatch diagnostic"
-FAKE_DOCKER_ARGS="${tmp_dir}/docker-cudf.args" IMAGE_REPOSITORY=algeon-datafusion-test \
+FAKE_DOCKER_ARGS="${tmp_dir}/docker-cudf.args" IMAGE_REPOSITORY=algeon-test \
 CPU_PACKAGE_TARGET_ROOT="${target_root}" CPU_PACKAGE_DIST_DIR="${tmp_dir}/docker-dist-cudf" \
 FEATURES='' SKIP_CARGO_BUILD=1 NO_STRIP=1 \
 ALGEON_NATIVE_DIR="${tmp_dir}/native" \
 PATH="${tmp_dir}/bin:${PATH}" \
   bash docker/build-image.sh >"${tmp_dir}/cudf-stage.output"
-cudf_tag="algeon-datafusion-test:${workspace_version}-x86-64-v3-cudf"
+cudf_tag="algeon-test:${workspace_version}-x86-64-v3-cudf"
 grep -Fxq -- "${cudf_tag}" "${tmp_dir}/docker-cudf.args" \
   || fail "the empty feature list did not get the -cudf tag"
 grep -Fxq -- "ALGEON_FEATURES=" "${tmp_dir}/docker-cudf.args" \
   || fail "the empty feature list did not reach the Docker build arguments"
-for tag in "algeon-datafusion-test:${workspace_version}-x86-64-v3" "${lean_tag}"; do
+for tag in "algeon-test:${workspace_version}-x86-64-v3" "${lean_tag}"; do
   ! grep -Fxq -- "${tag}" "${tmp_dir}/docker-cudf.args" || fail "the cuDF-only image reused tag ${tag}"
 done
 for library in libcuvs.so libcugraph.so libcuml.so; do

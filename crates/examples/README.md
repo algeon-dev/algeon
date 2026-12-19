@@ -1,7 +1,7 @@
 # Algeon examples
 
 Three standalone programs demonstrate relational SQL, graph analysis and vector
-search through `algeon-datafusion`. Each creates a small dataset locally, prints
+search through `algeon`. Each creates a small dataset locally, prints
 its result and attempt status, then closes the GPU backend. No dataset downloads
 or running services are needed.
 

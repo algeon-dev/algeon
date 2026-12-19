@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use algeon_datafusion::native_exec::S3SourceStorageProfile;
+use algeon::native_exec::S3SourceStorageProfile;
 use iceberg::io::{
     CLIENT_REGION, S3_ACCESS_KEY_ID, S3_ALLOW_ANONYMOUS, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION,
     S3_SECRET_ACCESS_KEY, S3_SESSION_TOKEN,
@@ -79,7 +79,7 @@ pub(crate) fn mismatched_property(
 mod tests {
     use std::collections::HashMap;
 
-    use algeon_datafusion::native_exec::S3SourceStorageProfile;
+    use algeon::native_exec::S3SourceStorageProfile;
 
     use super::{file_io_properties, mismatched_property};
 

@@ -1,10 +1,10 @@
 use std::{error::Error, path::PathBuf};
 
-use algeon_datafusion::{
+use algeon::{
     gpu_coverage::{
         QueryGpuCandidateOutcome, QueryGpuCoverage, QueryGpuPlanningOutcome, QueryGpuPlanningRejection, validate_query,
     },
-    planner::AlgeonNativeOptimizerConfig,
+    planner::NativeOptimizerConfig,
     session::AlgeonSessionStateBuilderExt,
 };
 use datafusion::{
@@ -50,9 +50,8 @@ pub async fn run(args: Vec<String>) -> ValidateResult<()> {
 }
 
 async fn build_context(config: &Config) -> ValidateResult<SessionContext> {
-    let state = SessionStateBuilder::new_with_default_features()
-        .with_algeon_native(AlgeonNativeOptimizerConfig::default())
-        .build();
+    let state =
+        SessionStateBuilder::new_with_default_features().with_algeon_native(NativeOptimizerConfig::default()).build();
     let ctx = SessionContext::new_with_state(state);
     for table in &config.parquet_tables {
         ctx.register_parquet(&table.table, path_str(&table.path)?, ParquetReadOptions::default()).await?;

@@ -7,8 +7,8 @@ use std::{
     sync::Arc,
 };
 
-use algeon_datafusion::{
-    backend::AlgeonGpuBackend,
+use algeon::{
+    backend::GpuBackend,
     native_exec::below_native_admission,
     native_report::{
         NativePlanningFailure,
@@ -18,7 +18,7 @@ use algeon_datafusion::{
             ParityFloatTolerance,
         },
     },
-    planner::{AlgeonNativeOptimizerConfig, plan_with_native_diagnostics},
+    planner::{NativeOptimizerConfig, plan_with_native_diagnostics},
 };
 use datafusion::{
     error::DataFusionError,
@@ -85,7 +85,7 @@ pub enum TpcdsParityProgressEvent<'a> {
 pub async fn tpcds_parity_workload_items(
     root: &Path,
     session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
     query_filter: Option<&[String]>,
 ) -> WorkloadResult<Vec<NativeTpcdsParityWorkloadItem>> {
     tpcds_parity_workload_items_with_session_configs_and_external_oracles(
@@ -108,7 +108,7 @@ pub async fn tpcds_parity_workload_items_with_session_configs(
     root: &Path,
     cpu_session_config: SessionConfig,
     native_session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
     query_filter: Option<&[String]>,
 ) -> WorkloadResult<Vec<NativeTpcdsParityWorkloadItem>> {
     tpcds_parity_workload_items_with_session_configs_and_external_oracles(
@@ -132,7 +132,7 @@ pub async fn tpcds_parity_workload_items_with_session_configs(
 pub async fn tpcds_parity_workload_items_with_external_oracles(
     root: &Path,
     session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
     query_filter: Option<&[String]>,
     external_oracles: Option<TpcdsExternalOracleConfig>,
 ) -> WorkloadResult<Vec<NativeTpcdsParityWorkloadItem>> {
@@ -159,7 +159,7 @@ pub async fn tpcds_parity_report_rows_with_external_oracles_and_device_memory_li
     root: &Path,
     cpu_session_config: SessionConfig,
     native_session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
     device_memory_limit: GpuDeviceMemoryLimit,
     host_spill_limit_bytes: u64,
     query_filter: Option<&[String]>,
@@ -200,7 +200,7 @@ async fn tpcds_parity_workload_items_with_session_configs_and_external_oracles(
     root: &Path,
     cpu_session_config: SessionConfig,
     native_session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
     device_memory_limit: GpuDeviceMemoryLimit,
     query_filter: Option<&[String]>,
     external_oracles: Option<TpcdsExternalOracleConfig>,
@@ -230,7 +230,7 @@ struct TpcdsParityRunner {
     cpu_ctx: SessionContext,
     cpu_stats_fallback_ctx: Option<SessionContext>,
     native_ctx: SessionContext,
-    backend: AlgeonGpuBackend,
+    backend: GpuBackend,
 }
 
 impl TpcdsParityRunner {
@@ -238,7 +238,7 @@ impl TpcdsParityRunner {
         root: &Path,
         cpu_session_config: SessionConfig,
         native_session_config: SessionConfig,
-        optimizer_config: AlgeonNativeOptimizerConfig,
+        optimizer_config: NativeOptimizerConfig,
         device_memory_limit: GpuDeviceMemoryLimit,
         host_spill_limit_bytes: u64,
     ) -> WorkloadResult<Self> {

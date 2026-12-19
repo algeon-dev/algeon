@@ -1,4 +1,4 @@
-//! Benchmark, report, triage, and stress applications for `algeon-datafusion`.
+//! Benchmark, report, triage, and stress applications for `algeon`.
 //!
 //! Workload catalogs and fixtures reside in the sibling `workloads` crate, while
 //! adapter-specific orchestration and application harnesses live in this crate

@@ -9,7 +9,7 @@ crate builds only on Linux.
 
 [`algeon-cugraph`](https://docs.rs/algeon-cugraph) owns the graph and result
 handles declared here and maps native status codes to typed errors;
-applications use [`algeon-datafusion`](https://docs.rs/algeon-datafusion).
+applications use [`algeon`](https://algeon.dev/integration/datafusion-session).
 
 The build script takes an installed cuGraph from `cugraph-install` under
 `ALGEON_NATIVE_DIR`, with the matching cuDF prefix from `CUDF_INSTALL_DIR` or

@@ -1,10 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
-use algeon_datafusion::{
+use algeon::{
     attempt::{
-        AlgeonAttempt, AttemptOptions, QueryAttemptReport, RuntimeTerminalOutcome, SealedRuntimeObservationSnapshot,
+        AttemptOptions, QueryAttempt, QueryAttemptReport, RuntimeTerminalOutcome, SealedRuntimeObservationSnapshot,
     },
-    backend::{AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, GpuMemoryOwnership},
+    backend::{GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership},
     error::{
         Error, ErrorCode, ErrorStatus, Result,
         native::{QueryError, QueryErrorCode},
@@ -13,12 +13,12 @@ use algeon_datafusion::{
     report::PlanningReport,
 };
 
-pub fn backend_contract() -> Result<AlgeonGpuBackend> {
-    let device = AlgeonGpuDeviceConfig::new(AlgeonGpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-    AlgeonGpuBackend::builder().devices([device]).build()
+pub fn backend_contract() -> Result<GpuBackend> {
+    let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
+    GpuBackend::builder().devices([device]).build()
 }
 
-pub fn attempt_contract(backend: &AlgeonGpuBackend, options: AttemptOptions) -> Result<AlgeonAttempt> {
+pub fn attempt_contract(backend: &GpuBackend, options: AttemptOptions) -> Result<QueryAttempt> {
     let attempt = backend.begin_attempt(options)?;
     let _ = attempt.attempt_id();
     let _ = attempt.cancellation();
@@ -53,6 +53,6 @@ pub fn metrics_contract(snapshot: &BackendMetricsSnapshot) -> usize {
         .sum()
 }
 
-pub fn close_contract(backend: &AlgeonGpuBackend) -> Result<()> {
+pub fn close_contract(backend: &GpuBackend) -> Result<()> {
     backend.close_and_wait(Duration::from_secs(30)).map(|_| ())
 }

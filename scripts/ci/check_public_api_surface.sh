@@ -42,7 +42,7 @@ NIGHTLY_TOOLCHAIN=$(<.config/policies/nightly-toolchain.txt)
 
 # crate name -> snapshot file basename
 CRATES=(
-  "algeon-datafusion"
+  "algeon"
   "algeon-query-engine"
   "algeon-query-planning"
   "algeon-query-runtime"
@@ -116,7 +116,7 @@ if ! command -v cargo-public-api >/dev/null 2>&1; then
 fi
 
 status=0
-work_dir=$(mktemp -d "${TMPDIR:-/tmp}/algeon-datafusion-public-api.XXXXXX")
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/algeon-public-api.XXXXXX")
 trap 'rm -rf "${work_dir}"' EXIT
 
 current_identity=$(current_toolchain_identity) || exit 2
@@ -209,8 +209,8 @@ if [[ "${PUBLIC_API_SKIP_NATIVE_COMPONENT_POLICY:-0}" != "1" ]]; then
 fi
 
 if [[ "${PUBLIC_API_SKIP_FACADE_POLICY:-0}" != "1" ]]; then
-  ledger="${SNAPSHOT_DIR}/algeon-datafusion-owner-types.tsv"
-  if ! python3 scripts/ci/check_public_api_facade.py "${SNAPSHOT_DIR}/algeon-datafusion.txt" "${ledger}"; then
+  ledger="${SNAPSHOT_DIR}/algeon-owner-types.tsv"
+  if ! python3 scripts/ci/check_public_api_facade.py "${SNAPSHOT_DIR}/algeon.txt" "${ledger}"; then
     status=1
   fi
   if ! bash scripts/ci/check_public_api_facade_consumer.sh; then
@@ -223,7 +223,7 @@ fi
 # Each entry is: package, source directory, library root module (`[lib] name`).
 HIDDEN_LEDGER_CRATES=(
   "algeon-cudf components/cudf/algeon-cudf/src cudf"
-  "algeon-datafusion crates/algeon-datafusion/src algeon_datafusion"
+  "algeon crates/algeon/src algeon"
   "algeon-query-engine crates/algeon-query-engine/src query_engine"
   "algeon-query-planning crates/algeon-query-planning/src query_planning"
   "algeon-query-runtime crates/algeon-query-runtime/src query_runtime"

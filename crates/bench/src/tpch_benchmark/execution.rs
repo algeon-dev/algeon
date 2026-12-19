@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use algeon_datafusion::{
+use algeon::{
     attempt::AttemptOptions, native_exec::below_native_admission, native_report::bench_support::ParityRowOrdering,
 };
 use arrow::datatypes::SchemaRef;
@@ -13,13 +13,12 @@ use futures::TryStreamExt;
 use query_runtime::observability::SealedRuntimeObservationSnapshot;
 
 use super::{
-    AdapterError, AlgeonNativeOptimizerConfig, AlgeonSessionStateBuilderExt, CandidateOutcomeKind, DataFusionError,
-    DataFusionErrorExt, DataFusionResult, ExecutionPlan, FinalPlanDisposition, MetricsSet,
-    NativeDataFusionExecutionMetrics, NativeDataFusionPlanningReport, NativeDataFusionPlanningRow,
-    NativeDataFusionPlanningWorkloadItem, NativeTpchBenchmarkConfig, NativeTpchRuntimeResources,
-    NativeTpchTimingMetrics, RecordBatch, SessionConfig, SessionContext, SessionStateBuilder, TaskContext, TpchQuery,
-    collect, dataset::BenchmarkTables, get_record_batch_memory_size, plan_error, plan_with_native_diagnostics,
-    tpch_report_session_config, validation,
+    AdapterError, AlgeonSessionStateBuilderExt, CandidateOutcomeKind, DataFusionError, DataFusionErrorExt,
+    DataFusionResult, ExecutionPlan, FinalPlanDisposition, MetricsSet, NativeDataFusionExecutionMetrics,
+    NativeDataFusionPlanningReport, NativeDataFusionPlanningRow, NativeDataFusionPlanningWorkloadItem,
+    NativeOptimizerConfig, NativeTpchBenchmarkConfig, NativeTpchRuntimeResources, NativeTpchTimingMetrics, RecordBatch,
+    SessionConfig, SessionContext, SessionStateBuilder, TaskContext, TpchQuery, collect, dataset::BenchmarkTables,
+    get_record_batch_memory_size, plan_error, plan_with_native_diagnostics, tpch_report_session_config, validation,
 };
 use crate::report_workload::tpch::tpch_tuned_cpu_session_config;
 
@@ -179,9 +178,9 @@ pub(super) async fn plan_native_query(
 pub(super) fn native_optimizer_config(
     config: &NativeTpchBenchmarkConfig,
     resources: &NativeTpchRuntimeResources,
-) -> AlgeonNativeOptimizerConfig {
+) -> NativeOptimizerConfig {
     let base = resources.optimizer_config().unwrap_or_else(|| {
-        AlgeonNativeOptimizerConfig::default()
+        NativeOptimizerConfig::default()
             .with_native_execution_config(config.native_execution_config_with_resources(resources))
     });
     config.native_execution.configure_native_optimizer(base).expect("native TPC-H benchmark installs the native rule")

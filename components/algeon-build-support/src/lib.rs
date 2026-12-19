@@ -1,7 +1,7 @@
 //! Shared Cargo build-script support for RAPIDS runtime libraries.
 //!
 //! Published as an Algeon implementation dependency. Applications use
-//! [`algeon-datafusion`](https://docs.rs/algeon-datafusion). See the
+//! [`algeon`](https://docs.rs/algeon). See the
 //! [API documentation boundary](https://algeon.dev/design#api-documentation).
 //!
 //! Every Algeon package whose build script links RAPIDS native libraries depends

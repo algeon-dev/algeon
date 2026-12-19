@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use algeon_datafusion::{AlgeonGpuBackend, AlgeonGpuExecutionMode};
+use algeon::{GpuBackend, GpuExecutionMode};
 use anyhow::{Result, ensure};
 use arrow::util::pretty::print_batches;
 use futures::TryStreamExt;
@@ -20,17 +20,15 @@ const SQL: &str = "
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let backend = AlgeonGpuBackend::builder()
-        .with_exclusive_device(0)
-        .with_execution_mode(AlgeonGpuExecutionMode::FunctionsOnly)
-        .build()?;
+    let backend =
+        GpuBackend::builder().with_exclusive_device(0).with_execution_mode(GpuExecutionMode::FunctionsOnly).build()?;
 
     let result = run(&backend).await;
     backend.close_and_wait_async(Duration::from_secs(30)).await?;
     result
 }
 
-async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
+async fn run(backend: &GpuBackend) -> Result<()> {
     let ctx = backend.session_builder().with_cuvs_sql().build()?;
     // The UDTF input contains an Int64 id followed by equally typed vector dimensions.
     ctx.register_table(

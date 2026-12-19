@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, time::Duration};
 
-use algeon_datafusion::native_report::{
+use algeon::native_report::{
     format_native_aggregate_strategy_metric_rows, format_native_dynamic_filter_runtime_metric_rows,
     format_native_join_strategy_metric_rows, format_native_task_operator_metric_rows,
     format_native_task_runtime_metric_rows,

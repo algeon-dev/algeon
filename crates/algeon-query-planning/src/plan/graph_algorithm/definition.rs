@@ -881,7 +881,7 @@ impl Default for GraphConstructionOptions {
 /// Graph construction policy understood by the native IR.
 ///
 /// Mirrors `cugraph::cudf_interop::GraphConstructionPolicy`. See
-/// `algeon_datafusion::CugraphGraphConstructionPolicy` for the SQL-level
+/// `algeon::CugraphGraphConstructionPolicy` for the SQL-level
 /// semantics and trade-offs between the two variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GraphConstructionPolicy {

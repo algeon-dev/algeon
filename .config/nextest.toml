@@ -149,7 +149,7 @@ binary(/_cpu$/)
     | runtime::tests::lakehouse_cache_fill_config_rejects_zero_controls)$
   /))
 | (binary_id(algeon-query-runtime) & test(/^runtime::context::job_activity::tests::/))
-| (binary_id(algeon-datafusion::cugraph_tests_gpu) & test(/(?x)
+| (binary_id(algeon::cugraph_tests_gpu) & test(/(?x)
     ^(cugraph_parity::compare::tests::|cugraph_sql_tests::binder::)
     | ^(cugraph_parity::parity_specs_declare_a_comparator_family
     | cugraph_parity::parity_oracle_lookup_reports_missing_with_refresh_hint
@@ -199,7 +199,7 @@ binary(/_cpu$/)
     | cugraph_sql_tests::planning::cugraph_relation_projections_preserve_exact_camel_case_columns
     | cugraph_sql_tests::planning::cugraph_sql_planning_schema_contracts_are_exact)$
   /))
-| (binary_id(algeon-datafusion::native_exec_tests_gpu) & test(/^(native_optimizer_rule_is_the_last_physical_optimizer_rule|native_optimizer_rule_uses_configured_optimizer_config_at_optimize_time)$/))
+| (binary_id(algeon::native_exec_tests_gpu) & test(/^(native_optimizer_rule_is_the_last_physical_optimizer_rule|native_optimizer_rule_uses_configured_optimizer_config_at_optimize_time)$/))
 | (binary_id(algeon-query-engine::native_execution_tests_gpu) & test(/(?x)
     ^(aggregate_execution::global_state::native_query_rejects_global_valid_count_reserved_state_alias_collision_before_source_read
     | bounded_budgeting::validation::bounded_native_query_rejects_unsupported_expression_before_source_read
@@ -269,9 +269,9 @@ binary(/_cpu$/)
     | lakehouse_cache::(cache
     | policy)::tests)))::
   /))
-| (binary_id(algeon-datafusion) & test(/^cugraph_sql::exec::singleflight::tests::singleflight_tests::requests_with_different_sources_or_output_caps_never_form_a_leader_follower_group$/))
-| (binary_id(algeon-datafusion) & test(/^server::(auth|coordinator|diagnostics|error|io_lifecycle|observability|session|workspace)::|^server::flight::(frame_limiter|metadata|ownership|prepared|status)::/))
-| (binary_id(algeon-datafusion) & test(/(?x)
+| (binary_id(algeon) & test(/^cugraph_sql::exec::singleflight::tests::singleflight_tests::requests_with_different_sources_or_output_caps_never_form_a_leader_follower_group$/))
+| (binary_id(algeon) & test(/^server::(auth|coordinator|diagnostics|error|io_lifecycle|observability|session|workspace)::|^server::flight::(frame_limiter|metadata|ownership|prepared|status)::/))
+| (binary_id(algeon) & test(/(?x)
     ^server::flight::(correlation::correlation_tests::(dropping_runtime_artifact_action_stream_releases_egress_lease
     | get_query_stats_action_waits_for_another_render_off_the_tokio_worker
     | get_query_runtime_artifact_action_returns_atomic_sanitized_frames
@@ -280,7 +280,7 @@ binary(/_cpu$/)
     | tests::(failed_statement_logs_omit_the_status_message_on_get_flight_info_and_do_get
     | execution_terminal_log_names_the_query_without_its_sql))$
   /))
-| (binary_id(algeon-datafusion) & test(/(?x)
+| (binary_id(algeon) & test(/(?x)
     ^(native::(lowering_tests
     | expression_contract
     | source
@@ -294,7 +294,7 @@ binary(/_cpu$/)
     | common
     | relation_function))::
   /))
-| (binary_id(algeon-datafusion) & test(/(?x)
+| (binary_id(algeon) & test(/(?x)
     ^(error
     | native_report
     | source_cardinality
@@ -349,7 +349,7 @@ binary(/_cpu$/)
     | tests::(grant_requests
     | queue)))::
   /))
-| (binary_id(algeon-datafusion) & test(/(?x)
+| (binary_id(algeon) & test(/(?x)
     ^(server::flight::correlation::correlation_tests::request_correlation_id_accepts_server_key_and_alias
     | server::tests::shutdown_supervisor_reports_coordinator_deadline_expiry_as_error
     | server::admission::tests::server_backend_preserves_multi_gpu_device_subset

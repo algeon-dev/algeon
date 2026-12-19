@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cuGraph oracle driver for the algeon-datafusion parity harness.
+"""cuGraph oracle driver for the algeon parity harness.
 
 Produces deterministic JSON output for a single (dataset, algorithm,
 params) triple by running RAPIDS Python cuGraph on a local CSV fixture

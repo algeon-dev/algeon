@@ -11,7 +11,7 @@
 #
 # The script:
 #   1. Resolves DuckDB binary + version.
-#   2. Captures algeon-datafusion git rev + working-tree state.
+#   2. Captures algeon git rev + working-tree state.
 #   3. Runs DuckDB's tpcds extension to dump query_nr 1..99 to per-query files.
 #   4. Assembles crates/workloads/src/tpcds/catalog.rs with a provenance header.
 #

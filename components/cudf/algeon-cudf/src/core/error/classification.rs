@@ -1,6 +1,6 @@
 //! Coarse classification and allocation attribution policy for `cudf::Error`.
 //!
-//! Downstream crates (`algeon-datafusion` and `query-engine`) project these
+//! Downstream crates (`algeon` and `query-engine`) project these
 //! classifications into local error structures rather than duplicating the
 //! mapping precedence.
 

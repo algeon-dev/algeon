@@ -170,7 +170,7 @@ described in [Building from Source](./from-source.md#choosing-cuda-architectures
 
 ## Registry application build environment
 
-An application using `algeon-datafusion` from crates.io still needs the
+An application using packaged `algeon` still needs the
 [feature-selected native installations](./rust-dependency.md#2-build-the-required-native-libraries),
 a CUDA toolkit and a compatible host toolchain. The `cuvs` dependency, also
 required by `cugraph` and `cuml`, uses CMake package discovery and compiles a C

@@ -11,14 +11,14 @@ export PUBLIC_API_SKIP_NATIVE_COMPONENT_POLICY=1
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "${ROOT}"
 
-tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/algeon-datafusion-public-api-surface-tests.XXXXXX")
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/algeon-public-api-surface-tests.XXXXXX")
 trap 'rm -rf "${tmp_dir}"' EXIT
 mkdir -p "${tmp_dir}/bin" "${tmp_dir}/snapshots"
 
 # A deterministic, tiny fake "public API" per crate, independent of the real
 # crates in this repository.
-baseline_algeon_datafusion='pub fn algeon_datafusion::backend::AlgeonGpuBackend::builder() -> algeon_datafusion::backend::AlgeonGpuBackendBuilder
-pub struct algeon_datafusion::backend::AlgeonGpuBackend'
+baseline_algeon='pub fn algeon::backend::GpuBackend::builder() -> algeon::backend::GpuBackendBuilder
+pub struct algeon::backend::GpuBackend'
 baseline_query_engine='pub fn query_engine::runtime::GpuBackendSession::admit_query(&self) -> query_engine::error::Result<query_engine::runtime::QueryHandle>'
 baseline_query_planning='pub struct query_planning::plan::QueryPlan'
 baseline_query_runtime='pub struct query_runtime::runtime::GpuBackendSession'
@@ -83,7 +83,7 @@ if [[ "\${crate}" == "\${FAKE_TOOL_FAILS_FOR:-}" ]]; then
 fi
 
 case "\${crate}" in
-  algeon-datafusion) printf '%s\n' "\${FAKE_DATAFUSION_ALGEON:-${baseline_algeon_datafusion}}" ;;
+  algeon) printf '%s\n' "\${FAKE_ALGEON:-${baseline_algeon}}" ;;
   algeon-query-engine) printf '%s\n' "\${FAKE_ALGEON_QUERY_ENGINE:-${baseline_query_engine}}" ;;
   algeon-query-planning) printf '%s\n' "\${FAKE_ALGEON_QUERY_PLANNING:-${baseline_query_planning}}" ;;
   algeon-query-runtime) printf '%s\n' "\${FAKE_ALGEON_QUERY_RUNTIME:-${baseline_query_runtime}}" ;;
@@ -105,7 +105,7 @@ write_clean_snapshots() {
   local dir=$1
   mkdir -p "${dir}"
   printf '%s\n' "${baseline_toolchain_file}" >"${dir}/TOOLCHAIN.txt"
-  printf '%s\n' "${baseline_algeon_datafusion}" >"${dir}/algeon-datafusion.txt"
+  printf '%s\n' "${baseline_algeon}" >"${dir}/algeon.txt"
   printf '%s\n' "${baseline_query_engine}" >"${dir}/algeon-query-engine.txt"
   printf '%s\n' "${baseline_query_planning}" >"${dir}/algeon-query-planning.txt"
   printf '%s\n' "${baseline_query_runtime}" >"${dir}/algeon-query-runtime.txt"
@@ -172,7 +172,7 @@ clean_dir="${tmp_dir}/snapshots/clean"
 write_clean_snapshots "${clean_dir}"
 run_check clean "${clean_dir}" "${CHECK_SCRIPT}" check --all-features
 assert_status clean 0
-assert_contains "${tmp_dir}/clean.output" "PASS: algeon-datafusion public API matches"
+assert_contains "${tmp_dir}/clean.output" "PASS: algeon public API matches"
 assert_contains "${tmp_dir}/clean.output" "PASS: algeon-query-engine public API matches"
 assert_contains "${tmp_dir}/clean.output" "PASS: algeon-query-planning public API matches"
 assert_contains "${tmp_dir}/clean.output" "PASS: algeon-query-runtime public API matches"
@@ -182,7 +182,7 @@ assert_contains "${tmp_dir}/clean.output" "PASS: algeon-cudf public API matches"
 assert_contains "${tmp_dir}/clean.output" "PASS: algeon-cugraph public API matches"
 assert_contains "${tmp_dir}/clean.output" "PASS: algeon-cuvs public API matches"
 assert_contains "${tmp_dir}/clean.output" "PASS: algeon-cuml public API matches"
-for hidden_ledger in algeon-cudf algeon-datafusion algeon-query-engine algeon-query-planning algeon-query-runtime; do
+for hidden_ledger in algeon-cudf algeon algeon-query-engine algeon-query-planning algeon-query-runtime; do
   assert_contains "${tmp_dir}/clean.output" "hidden symbols license-checked against ${hidden_ledger}-hidden.tsv"
 done
 echo "PASS: clean snapshot matches for all ten independently snapshotted crates and five hidden ledgers"
@@ -200,7 +200,7 @@ assert_status drift 1
 assert_contains "${tmp_dir}/drift.output" "ERROR: public API of 'algeon-interop' drifted from the checked-in snapshot"
 assert_contains "${tmp_dir}/drift.output" "+pub fn rapids_interop::forbidden_reintroduced_contract()"
 assert_contains "${tmp_dir}/drift.output" "bash scripts/ci/check_public_api_surface.sh write --all-features"
-assert_contains "${tmp_dir}/drift.output" "PASS: algeon-datafusion public API matches"
+assert_contains "${tmp_dir}/drift.output" "PASS: algeon public API matches"
 echo "PASS: a reintroduced interop item fails closed with a useful diagnostic, without masking other crates' results"
 
 # 3. Missing snapshot file: the check prints an error with the write command for
@@ -232,7 +232,7 @@ mkdir -p "${write_dir}"
 cp .config/policies/public-api/*-hidden.tsv "${write_dir}/"
 run_check write_mode "${write_dir}" "${CHECK_SCRIPT}" write --all-features
 assert_status write_mode 0
-assert_contains "${tmp_dir}/write_mode.output" "WROTE: ${write_dir}/algeon-datafusion.txt"
+assert_contains "${tmp_dir}/write_mode.output" "WROTE: ${write_dir}/algeon.txt"
 assert_contains "${tmp_dir}/write_mode.output" "WROTE: ${write_dir}/algeon-interop.txt"
 assert_contains "${tmp_dir}/write_mode.output" "WROTE: ${write_dir}/TOOLCHAIN.txt"
 diff -u "${write_dir}/bench.txt" <(printf '%s\n' "${baseline_bench}")
@@ -299,40 +299,40 @@ echo "PASS: an unknown or missing mode argument is a usage error"
 
 facade_dir="${tmp_dir}/facade_policy"
 mkdir -p "${facade_dir}"
-facade_snapshot="${facade_dir}/algeon-datafusion.txt"
-facade_ledger="${facade_dir}/algeon-datafusion-owner-types.tsv"
+facade_snapshot="${facade_dir}/algeon.txt"
+facade_ledger="${facade_dir}/algeon-owner-types.tsv"
 facade_output="${facade_dir}/output"
 facade_header=$'public_symbol\towner_type\tconsumer\tdecision\tfacade_path\treason'
 facade_owner_type='query_runtime::observability::schedule_projection::AttemptId'
 printf '%s\n' \
-  'pub use algeon_datafusion::attempt::AttemptId' \
-  "pub fn algeon_datafusion::attempt::id() -> ${facade_owner_type}" \
+  'pub use algeon::attempt::AttemptId' \
+  "pub fn algeon::attempt::id() -> ${facade_owner_type}" \
   >"${facade_snapshot}"
 printf '%s\n' \
   "${facade_header}" \
-  $'algeon_datafusion::attempt::AttemptId\tquery_runtime::observability::schedule_projection::AttemptId\tattempt lifecycle\tRE-EXPORT\talgeon_datafusion::attempt::AttemptId\tstable immutable attempt identity' \
+  $'algeon::attempt::AttemptId\tquery_runtime::observability::schedule_projection::AttemptId\tattempt lifecycle\tRE-EXPORT\talgeon::attempt::AttemptId\tstable immutable attempt identity' \
   >"${facade_ledger}"
 python3 scripts/ci/check_public_api_facade.py "${facade_snapshot}" "${facade_ledger}" >"${facade_output}"
 assert_contains "${facade_output}" "PASS: 1 live owner types have unique approved facade reachability"
 echo "PASS: an approved selective re-export has a reachable facade path"
 
 printf '%s\n' \
-  'pub use algeon_datafusion::attempt::RuntimeTerminalOutcome' \
+  'pub use algeon::attempt::RuntimeTerminalOutcome' \
   >"${facade_snapshot}"
 printf '%s\n' \
   "${facade_header}" \
-  $'algeon_datafusion::attempt::RuntimeTerminalOutcome\tquery_runtime::observability::attempt_report::RuntimeTerminalOutcome\tattempt observability\tRE-EXPORT\talgeon_datafusion::attempt::RuntimeTerminalOutcome\tstable terminal outcome' \
+  $'algeon::attempt::RuntimeTerminalOutcome\tquery_runtime::observability::attempt_report::RuntimeTerminalOutcome\tattempt observability\tRE-EXPORT\talgeon::attempt::RuntimeTerminalOutcome\tstable terminal outcome' \
   >"${facade_ledger}"
 python3 scripts/ci/check_public_api_facade.py "${facade_snapshot}" "${facade_ledger}" >"${facade_output}"
 assert_contains "${facade_output}" "PASS: 1 live owner types have unique approved facade reachability"
 echo "PASS: a pure facade re-export has a live disposition"
 
 printf '%s\n' \
-  'pub use algeon_datafusion::attempt::RuntimeTerminalOutcome' \
+  'pub use algeon::attempt::RuntimeTerminalOutcome' \
   >"${facade_snapshot}"
 printf '%s\n' \
   "${facade_header}" \
-  $'algeon_datafusion::attempt::RuntimeTerminalOutcome\tquery_runtime::observability::attempt_report::RuntimeTerminalOutcome\tattempt observability\tHIDE\talgeon_datafusion::attempt::RuntimeTerminalOutcome\tinternal terminal outcome' \
+  $'algeon::attempt::RuntimeTerminalOutcome\tquery_runtime::observability::attempt_report::RuntimeTerminalOutcome\tattempt observability\tHIDE\talgeon::attempt::RuntimeTerminalOutcome\tinternal terminal outcome' \
   >"${facade_ledger}"
 if python3 scripts/ci/check_public_api_facade.py "${facade_snapshot}" "${facade_ledger}" >"${facade_output}" 2>&1; then
   echo "FAIL: a pure facade re-export with HIDE disposition passed the facade policy" >&2
@@ -342,9 +342,9 @@ assert_contains "${facade_output}" "forbidden HIDE type reappeared in the live s
 echo "PASS: a pure facade re-export cannot bypass a HIDE disposition"
 
 printf '%s\n' \
-  'pub use algeon_datafusion::attempt::AttemptId' \
-  "pub fn algeon_datafusion::attempt::id() -> ${facade_owner_type}" \
-  'pub fn algeon_datafusion::native::plan() -> query_planning::plan::core::QueryPlan' \
+  'pub use algeon::attempt::AttemptId' \
+  "pub fn algeon::attempt::id() -> ${facade_owner_type}" \
+  'pub fn algeon::native::plan() -> query_planning::plan::core::QueryPlan' \
   >"${facade_snapshot}"
 if python3 scripts/ci/check_public_api_facade.py "${facade_snapshot}" "${facade_ledger}" >"${facade_output}" 2>&1; then
   echo "FAIL: an unclassified live owner type passed the facade policy" >&2
@@ -355,8 +355,8 @@ echo "PASS: an unclassified live owner type fails closed"
 
 printf '%s\n' \
   "${facade_header}" \
-  $'algeon_datafusion::attempt::AttemptId\tquery_runtime::observability::schedule_projection::AttemptId\tattempt lifecycle\tRE-EXPORT\talgeon_datafusion::attempt::AttemptId\tstable immutable attempt identity' \
-  $'algeon_datafusion::native::plan\tquery_planning::plan::core::QueryPlan\tnative IR\tHIDE\talgeon_datafusion::report::PlanningReport\traw IR stays planning-owned' \
+  $'algeon::attempt::AttemptId\tquery_runtime::observability::schedule_projection::AttemptId\tattempt lifecycle\tRE-EXPORT\talgeon::attempt::AttemptId\tstable immutable attempt identity' \
+  $'algeon::native::plan\tquery_planning::plan::core::QueryPlan\tnative IR\tHIDE\talgeon::report::PlanningReport\traw IR stays planning-owned' \
   >"${facade_ledger}"
 if python3 scripts/ci/check_public_api_facade.py "${facade_snapshot}" "${facade_ledger}" >"${facade_output}" 2>&1; then
   echo "FAIL: a live HIDE owner type passed the facade policy" >&2

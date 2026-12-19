@@ -21,22 +21,29 @@ class RegistryConsumerTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.output = Path(temporary.name)
         self.app = self.output / "app"
-        self.archive = self.output / "sources/algeon-datafusion-0.1.0"
+        self.archive = self.output / "sources/algeon-0.2.0"
         self.app.mkdir()
         self.archive.mkdir(parents=True)
-        self.packages = [{"name": "algeon-datafusion", "path": str(self.archive)}]
+        self.packages = [{"name": "algeon", "path": str(self.archive)}]
+        app_id = f"path+{self.app.as_uri()}#registry-consumer@0.0.0"
+        archive_id = f"path+{self.archive.as_uri()}#algeon@0.2.0"
         self.metadata = {
             "packages": [
-                {"name": "registry-consumer", "source": None, "manifest_path": str(self.app / "Cargo.toml")},
-                {"name": "algeon-datafusion", "source": None, "manifest_path": str(self.archive / "Cargo.toml")},
+                {"id": app_id, "name": "registry-consumer", "source": None, "manifest_path": str(self.app / "Cargo.toml")},
+                {"id": archive_id, "name": "algeon", "source": None, "manifest_path": str(self.archive / "Cargo.toml")},
             ],
-            "resolve": {"nodes": [{"id": "path+file:///archives/algeon-datafusion#0.1.0", "features": []}]},
+            "resolve": {"nodes": [{"id": archive_id, "features": []}, {"id": app_id, "features": []}]},
         }
 
     def test_rejects_workspace_source_instead_of_extracted_archive(self):
         consumer.verify_resolution(self.metadata, self.packages, self.app, None)
-        self.metadata["packages"][1]["manifest_path"] = str(ROOT / "crates/algeon-datafusion/Cargo.toml")
+        self.metadata["packages"][1]["manifest_path"] = str(ROOT / "crates/algeon/Cargo.toml")
         with self.assertRaisesRegex(RuntimeError, "outside the extracted release archives"):
+            consumer.verify_resolution(self.metadata, self.packages, self.app, None)
+
+    def test_rejects_resolution_that_omits_the_application_archive(self):
+        self.metadata["resolve"]["nodes"].pop(0)
+        with self.assertRaisesRegex(RuntimeError, "did not resolve the extracted algeon archive"):
             consumer.verify_resolution(self.metadata, self.packages, self.app, None)
 
     def test_rejects_extra_path_dependency(self):
@@ -73,14 +80,14 @@ class RegistryConsumerTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "release lock resolution changed"):
                     consumer.verify_resolution(self.metadata, self.packages, self.app, release_lock)
 
-    def test_rejects_test_hooks_in_release_resolution(self):
-        self.metadata["resolve"]["nodes"][0]["features"] = ["test-hooks"]
-        with self.assertRaisesRegex(RuntimeError, "non-release feature enabled"):
-            consumer.verify_resolution(self.metadata, self.packages, self.app, None)
+    def test_rejects_non_release_features_on_the_application_archive(self):
+        for feature in ("test-hooks", "qualification"):
+            with self.subTest(feature=feature):
+                self.metadata["resolve"]["nodes"][0]["features"] = [feature]
+                with self.assertRaisesRegex(RuntimeError, "non-release feature enabled"):
+                    consumer.verify_resolution(self.metadata, self.packages, self.app, None)
 
     def test_nvml_packages_resolve_only_for_rows_that_select_nvml(self):
-        for package in self.metadata["packages"]:
-            package["id"] = f"path+file:///{package['name']}#0.1.0"
         nvml = [{"id": f"registry#{name}@1", "name": name} for name in consumer.NVML_PACKAGES]
         consumer.verify_nvml_selection(self.metadata, "")
         consumer.verify_nvml_selection(self.metadata, "cugraph,cuvs,cuml,server")
@@ -117,7 +124,7 @@ class RegistryConsumerTests(unittest.TestCase):
     def test_quickstart_rejects_drift_and_missing_snippet(self):
         fixture = self.output / "fixture"
         (fixture / "src").mkdir(parents=True)
-        (fixture / "Cargo.toml").write_text('[dependencies]\nalgeon-datafusion = "=0.1.0"\n')
+        (fixture / "Cargo.toml").write_text('[dependencies]\nalgeon = "=0.2.0"\n')
         (fixture / "src/main.rs").write_text("fn main() {}\n")
         document = self.output / "website/docs/build/rust-dependency.md"
         document.parent.mkdir(parents=True)
@@ -130,7 +137,7 @@ class RegistryConsumerTests(unittest.TestCase):
             document.write_text(matching)
             consumer.check_quickstart()
             for changed in (
-                matching.replace('"=0.1.0"', '"=0.2.0"'),
+                matching.replace('"=0.2.0"', '"=0.3.0"'),
                 matching.replace("registry-consumer:src/main.rs", "untracked-example:src/main.rs"),
             ):
                 document.write_text(changed)

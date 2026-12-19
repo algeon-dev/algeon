@@ -7,12 +7,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::{
-    backend::{AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, GpuMemoryOwnership},
+use algeon::{
+    backend::{GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership},
     cugraph_sql::CugraphSqlConfig,
-    native_exec::{AlgeonNativeExecutionConfig, SourceChunking},
+    native_exec::{NativeExecutionConfig, SourceChunking},
     native_report::NativeDataFusionExecutionMetrics,
-    planner::AlgeonGpuExecutionMode,
+    planner::GpuExecutionMode,
     session::AlgeonSessionStateBuilderExt,
 };
 use arrow::{
@@ -71,8 +71,8 @@ async fn run_report(dir: &Path, rows: usize) -> Result<(), Box<dyn Error>> {
 
     let execution_mode = env_execution_mode()?;
     let config = direct_friendly_session_config();
-    let device = AlgeonGpuDeviceConfig::new(AlgeonGpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = AlgeonGpuBackend::builder()
+    let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
+    let backend = GpuBackend::builder()
         .with_execution_mode(execution_mode)
         .with_native_execution_config(native_execution_config()?)
         .devices([device])
@@ -130,7 +130,7 @@ struct Variant {
     sql: &'static str,
 }
 
-fn variants(execution_mode: AlgeonGpuExecutionMode) -> [Variant; 5] {
+fn variants(execution_mode: GpuExecutionMode) -> [Variant; 5] {
     [
         Variant {
             label: "ordinary_sql_cpu_aggregate",
@@ -157,7 +157,7 @@ fn variants(execution_mode: AlgeonGpuExecutionMode) -> [Variant; 5] {
         Variant {
             label: "precanonical_default",
             sql_construction_policy: "python_cugraph",
-            expected_edge_normalize_inserted: matches!(execution_mode, AlgeonGpuExecutionMode::FunctionsOnly),
+            expected_edge_normalize_inserted: matches!(execution_mode, GpuExecutionMode::FunctionsOnly),
             expected_graph_occurrences: 1,
             validate_construction_markers: true,
             sql: "SELECT vertex, community \
@@ -410,8 +410,8 @@ fn direct_friendly_session_config() -> SessionConfig {
     config
 }
 
-fn native_execution_config() -> Result<AlgeonNativeExecutionConfig, Box<dyn Error>> {
-    Ok(AlgeonNativeExecutionConfig::new(SourceChunking::try_new(
+fn native_execution_config() -> Result<NativeExecutionConfig, Box<dyn Error>> {
+    Ok(NativeExecutionConfig::new(SourceChunking::try_new(
         env_u64(MAX_SOURCE_CHUNK_BYTES_ENV, SourceChunking::DEFAULT_MAX_SOURCE_CHUNK_BYTES.get()),
         1024,
         3,
@@ -471,11 +471,11 @@ fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
 }
 
-fn env_execution_mode() -> Result<AlgeonGpuExecutionMode, Box<dyn Error>> {
+fn env_execution_mode() -> Result<GpuExecutionMode, Box<dyn Error>> {
     match std::env::var(EXECUTION_MODE_ENV).unwrap_or_else(|_| "native_preferred".to_string()).as_str() {
-        "functions_only" => Ok(AlgeonGpuExecutionMode::FunctionsOnly),
-        "native_preferred" => Ok(AlgeonGpuExecutionMode::NativePreferred),
-        "native_required" => Ok(AlgeonGpuExecutionMode::NativeRequired),
+        "functions_only" => Ok(GpuExecutionMode::FunctionsOnly),
+        "native_preferred" => Ok(GpuExecutionMode::NativePreferred),
+        "native_required" => Ok(GpuExecutionMode::NativeRequired),
         value => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{EXECUTION_MODE_ENV} must be functions_only, native_preferred, or native_required; got {value}"),
@@ -484,11 +484,11 @@ fn env_execution_mode() -> Result<AlgeonGpuExecutionMode, Box<dyn Error>> {
     }
 }
 
-fn execution_mode_label(mode: AlgeonGpuExecutionMode) -> &'static str {
+fn execution_mode_label(mode: GpuExecutionMode) -> &'static str {
     match mode {
-        AlgeonGpuExecutionMode::FunctionsOnly => "functions_only",
-        AlgeonGpuExecutionMode::NativePreferred => "native_preferred",
-        AlgeonGpuExecutionMode::NativeRequired => "native_required",
+        GpuExecutionMode::FunctionsOnly => "functions_only",
+        GpuExecutionMode::NativePreferred => "native_preferred",
+        GpuExecutionMode::NativeRequired => "native_required",
         _ => "unknown",
     }
 }
@@ -524,8 +524,7 @@ mod tests {
 
     #[test]
     fn report_tsv_row_contract_matches_columns() {
-        let row =
-            ReportRow::failed(variants(AlgeonGpuExecutionMode::NativePreferred)[0], 10, "bad\tfailure".to_string());
+        let row = ReportRow::failed(variants(GpuExecutionMode::NativePreferred)[0], 10, "bad\tfailure".to_string());
         assert_eq!(COLUMNS.first(), Some(&"variant"));
         assert_eq!(COLUMNS.last(), Some(&"failure"));
         assert_eq!(row.to_tsv().split('\t').count(), COLUMNS.len());

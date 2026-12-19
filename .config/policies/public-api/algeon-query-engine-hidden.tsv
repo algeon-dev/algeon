@@ -20,7 +20,7 @@ query_engine::exec::materialize_gpu_result_to_host	test-hooks	query-engine exec	
 query_engine::exec::output::QueryExecutionResult	test-hooks	query-engine exec::output	tests: algeon-query-engine	delete once no test or tool names it
 query_engine::exec::output::QueryOutput::as_gpu_resident	test-hooks	query-engine exec::output::QueryOutput	tests: algeon-query-engine	delete once no test or tool names it
 query_engine::exec::output::QueryOutput::as_host_arrow	test-hooks	query-engine exec::output::QueryOutput	tests: algeon-query-engine	delete once no test or tool names it
-query_engine::exec::sanitize_cache_component	cross-crate	query-engine exec	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
+query_engine::exec::sanitize_cache_component	cross-crate	query-engine exec	prod: algeon	narrow to pub(crate) once no other workspace crate names it
 query_engine::exec::set_forest_after_import_hook_for_tests	test-hooks	query-engine exec	tests: algeon-query-engine	delete once no test or tool names it
 query_engine::exec::set_forest_batch_element_limit_for_tests	test-hooks	query-engine exec	tests: algeon-query-engine	delete once no test or tool names it
 query_engine::exec::set_vector_after_index_build_hook_for_tests	test-hooks	query-engine exec	tests: algeon-query-engine	delete once no test or tool names it

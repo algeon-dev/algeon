@@ -5,7 +5,7 @@
 
 use std::{net::SocketAddr, sync::Arc};
 
-use algeon_datafusion::backend::AlgeonGpuBackend;
+use algeon::backend::GpuBackend;
 use datafusion::prelude::SessionContext;
 
 pub mod flight;
@@ -15,12 +15,12 @@ pub mod rest;
 #[derive(Clone)]
 pub struct AppState {
     pub ctx: Arc<SessionContext>,
-    pub backend: AlgeonGpuBackend,
+    pub backend: GpuBackend,
     pub pipelines: pipelines::PipelineRegistry,
 }
 
 impl AppState {
-    pub fn new(ctx: Arc<SessionContext>, backend: AlgeonGpuBackend) -> Self {
+    pub fn new(ctx: Arc<SessionContext>, backend: GpuBackend) -> Self {
         Self { ctx, backend, pipelines: pipelines::PipelineRegistry::default() }
     }
 }

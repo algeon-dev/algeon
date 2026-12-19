@@ -1,6 +1,6 @@
 use std::{error::Error, fmt::Write as _, fs, path::Path};
 
-use algeon_datafusion::attempt::AttemptBackendCountersSnapshot;
+use algeon::attempt::AttemptBackendCountersSnapshot;
 
 use super::{
     calibration::CalibrationIdentity,

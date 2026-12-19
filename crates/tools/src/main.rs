@@ -12,7 +12,7 @@ use std::env;
 use std::error::Error;
 
 #[cfg(all(feature = "cugraph-oracle", not(test)))]
-use algeon_datafusion::cugraph_sql::bench_support::run_pagerank_filter_sort_limit_acceptance;
+use algeon::cugraph_sql::bench_support::run_pagerank_filter_sort_limit_acceptance;
 #[cfg(all(feature = "cugraph-oracle", not(test)))]
 use cudf::testing::arrow::{
     arrow_host_export_call_count_for_test, arrow_host_import_call_count_for_test,

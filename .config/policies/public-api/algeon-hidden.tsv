@@ -1,0 +1,31 @@
+# Per-symbol allowlist for algeon's `#[doc(hidden)] pub` surface.
+# `cargo public-api` omits hidden items, so scripts/ci/check_public_api_hidden.py
+# checks this ledger against the source instead of a snapshot. Every hidden
+# symbol has its own row: methods as `Type::method`, trait impl methods as
+# `<Type as Trait>::method`, fields as `Type.field`, and `pub use` leaves by the
+# name they introduce. A test-hooks or bench-support module row also covers its
+# unattributed children. `feature` is derived from the item's cfg; `cross-crate`
+# means it needs none of the seam features. `consumer` is what
+# scripts/ci/check_public_api_consumers.py measures, as
+# `prod: …; tools: …; tests: …`: `prod` is library and server code, `tools` is
+# bench, examples, tools, and workloads code, and `tests` is test targets,
+# cfg(test) code, and code that compiles only with test-hooks. A symbol no crate
+# names records `exposed-by: <public symbols>` that reach it through a signature
+# or struct-update construction.
+symbol	feature	owner	consumer	removal_condition
+algeon::cugraph_sql::parity	bench-support	root adapter cuGraph SQL	tools: tools; tests: algeon, tools	oracle refresh workflow and registry-driven parity harness are deleted
+algeon::cugraph_sql::parity::CUGRAPH_PARITY_SPECS	bench-support	root adapter cuGraph SQL	tools: tools; tests: algeon, tools	same as algeon::cugraph_sql::parity
+algeon::cugraph_sql::parity::OracleLookup	bench-support	root adapter cuGraph SQL	tests: algeon	same as algeon::cugraph_sql::parity
+algeon::cugraph_sql::parity::ParityComparator	bench-support	root adapter cuGraph SQL	tests: algeon	same as algeon::cugraph_sql::parity
+algeon::cugraph_sql::parity::ParityDataset	bench-support	root adapter cuGraph SQL	tests: algeon	same as algeon::cugraph_sql::parity
+algeon::cugraph_sql::parity::ParityManifest	bench-support	root adapter cuGraph SQL	tests: algeon	same as algeon::cugraph_sql::parity
+algeon::cugraph_sql::parity::ParityManifestError	bench-support	root adapter cuGraph SQL	tests: algeon	same as algeon::cugraph_sql::parity
+algeon::cugraph_sql::parity::ParityReference	bench-support	root adapter cuGraph SQL	tests: algeon	same as algeon::cugraph_sql::parity
+algeon::cugraph_sql::parity::ParitySpec	bench-support	root adapter cuGraph SQL	tools: tools; tests: algeon, tools	same as algeon::cugraph_sql::parity
+algeon::cugraph_sql::parity::ParityTolerance	bench-support	root adapter cuGraph SQL	tests: algeon	same as algeon::cugraph_sql::parity
+algeon::cugraph_sql::parity::ParityTruthSource	bench-support	root adapter cuGraph SQL	tools: tools; tests: algeon	same as algeon::cugraph_sql::parity
+algeon::cugraph_sql::parity::RefCsvError	bench-support	root adapter cuGraph SQL	exposed-by: algeon::cugraph_sql::parity::load_ref_csv_vertex_list	same as algeon::cugraph_sql::parity
+algeon::native_exec::fragment::AlgeonNativeExec::admitted_plan_for_internal_consumer	bench-support	root adapter native execution	tools: bench, tools	bench and tools stop reading the admitted artifact of host native units
+algeon::native_report::bench_support	bench-support	root adapter native reports	tools: bench, tools; tests: algeon, bench	benchmark report package stops consuming parity comparison rows
+algeon::session::apply_algeon_option_overrides	cross-crate	root adapter session	tools: bench; tests: algeon	narrow to pub(crate) once no other workspace crate names it
+algeon::cugraph_sql::bench_support	bench-support	adapter cuGraph acceptance fixtures	tools: tools; tests: algeon	Python-cuGraph acceptance commands and shared SQL fixture consumers are deleted

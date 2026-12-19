@@ -1,4 +1,4 @@
-// Minimal benchmark runner for TPC-DS used to compare algeon-datafusion native
+// Minimal benchmark runner for TPC-DS used to compare algeon native
 // GPU execution against tuned CPU DataFusion.
 //
 // Run one invocation per engine: native_gpu or cpu_datafusion. Each invocation
@@ -13,8 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use algeon_datafusion::{
-    backend::AlgeonGpuBackend,
+use algeon::{
+    backend::GpuBackend,
     native_exec::{AlgeonNativeExec, NATIVE_ALGEON_DATAFUSION_METRIC_NAMES},
     native_report::{NativeDataFusionExecutionMetrics, NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow},
     planner::{NativePlanningDiagnostics, plan_with_native_diagnostics},
@@ -107,7 +107,7 @@ impl Engine {
 struct BenchRuntime {
     execution_ctx: SessionContext,
     native_rule_installed: bool,
-    backend: Option<AlgeonGpuBackend>,
+    backend: Option<GpuBackend>,
 }
 
 impl BenchRuntime {

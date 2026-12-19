@@ -8,7 +8,7 @@ forests predict through the same nvForest path. A `CumlResources` handle binds
 every native call to one `cudf::Runtime` device, stream and memory resource,
 and each call revalidates that binding before it runs. Applications reach
 these algorithms, except PCA, as SQL table functions through
-[`algeon-datafusion`](https://docs.rs/algeon-datafusion); the
+[`algeon`](https://algeon.dev/integration/datafusion-session); the
 [cuML reference](https://algeon.dev/cuml) lists them, and SQL PCA runs
 through cuVS.
 

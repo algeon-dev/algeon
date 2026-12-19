@@ -3,7 +3,7 @@
 //! Exposes health, pipeline execution, planning-report, and GPU
 //! admission/memory status endpoints for the shared backend.
 
-use algeon_datafusion::{
+use algeon::{
     error::{DataFusionErrorExt, Error, ErrorKind, ErrorStatus},
     planner::plan_with_native_diagnostics,
     report::PlanningReport,

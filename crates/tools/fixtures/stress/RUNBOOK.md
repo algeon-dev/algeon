@@ -291,7 +291,7 @@ creates it and writes each statement's first successful result to
 directory holding such a file for every statement, plus optional
 `float_abs_tolerance` and `float_rel_tolerance` (default 0). Every successful
 result is compared with the
-[TPC-DS parity rules](../../../algeon-datafusion/src/native_report/tpcds_parity/compare.rs):
+[TPC-DS parity rules](../../../algeon/src/native_report/tpcds_parity/compare.rs):
 ordered when the top-level `ORDER BY` names every output column, otherwise as
 a sorted multiset, with the float tolerance applied to float columns. Checking
 needs the `flight-sql-stress-check` feature, and the runner loads every
@@ -526,7 +526,7 @@ load experiments or supply measurements for the retired cases.
 
 | Removed experiment | Retained contract owner |
 | --- | --- |
-| Feature-off cuGraph traffic beside relational load | [Feature-off SQL tests](../../../algeon-datafusion/tests/contract_tests_cpu/cugraph_sql_feature_off_tests.rs) |
+| Feature-off cuGraph traffic beside relational load | [Feature-off SQL tests](../../../algeon/tests/contract_tests_cpu/cugraph_sql_feature_off_tests.rs) |
 | Live OTLP collector/export runs | [Operability evidence tests](../../src/single_node_multi_gpu_validate/operability.rs) |
 | Nsight memory and CUDA overlap calibration | [Trace/artifact contracts](../../src/single_node_multi_gpu_validate/artifact.rs) and [sampling tests](../../src/single_node_multi_gpu_validate/timeseries.rs) |
 | Telemetry on/off comparison | [Runtime metrics tests](../../../algeon-query-runtime/src/observability/metrics_summary.rs) |

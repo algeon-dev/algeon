@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use algeon_datafusion::planner::AlgeonGpuExecutionMode;
+use algeon::planner::GpuExecutionMode;
 use query_planning::execution_contracts::SourceChunkPlanningMode;
 use query_runtime::runtime::GpuDeviceMemoryLimit;
 use workloads::tpch::TpchScaleFactor;
@@ -25,7 +25,7 @@ fn native_planning_uses_the_strict_final_plan_policy_frozen_in_benchmark_config(
 
     let optimizer = execution::native_optimizer_config(&config, &resources);
 
-    assert_eq!(optimizer.execution_mode(), AlgeonGpuExecutionMode::NativeRequired);
+    assert_eq!(optimizer.execution_mode(), GpuExecutionMode::NativeRequired);
 }
 
 #[test]

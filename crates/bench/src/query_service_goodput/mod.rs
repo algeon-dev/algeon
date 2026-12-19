@@ -1,6 +1,6 @@
 //! Open-loop goodput and latency harness for the fixed-cap admission model.
 //!
-//! The harness drives one process-scoped [`AlgeonGpuBackend`] through the
+//! The harness drives one process-scoped [`GpuBackend`] through the
 //! adapter's attempt API; the same path `algeon-server` uses beneath its
 //! Flight transport; replays a seeded arrival trace, and reports, for one
 //! observation window:
@@ -32,13 +32,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use algeon_datafusion::{
+use algeon::{
     attempt::QueryAttemptReport,
     backend::{
-        AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceInstallationBounds, AlgeonGpuDeviceProfile,
-        AlgeonGpuQueuePolicy, GpuDeviceMemoryLimit, GpuMemoryOwnership,
+        GpuBackend, GpuDeviceConfig, GpuDeviceInstallationBounds, GpuDeviceMemoryLimit, GpuDeviceProfile,
+        GpuMemoryOwnership, GpuQueuePolicy,
     },
-    native_exec::{AlgeonNativeExecutionConfig, SourceChunking},
+    native_exec::{NativeExecutionConfig, SourceChunking},
 };
 use datafusion::prelude::SessionContext;
 use query_runtime::observability::{AttemptFailureFactKey, SealedAttemptProjection};
@@ -93,7 +93,7 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn run_with_backend(config: &Arc<GoodputConfig>, backend: &AlgeonGpuBackend) -> Result<(), Box<dyn Error>> {
+async fn run_with_backend(config: &Arc<GoodputConfig>, backend: &GpuBackend) -> Result<(), Box<dyn Error>> {
     let sessions = build_sessions(backend, config).await?;
     let families = mix_families(&config.mix)?;
     let graph_seed = match sessions.get(&WorkloadFamily::Graph) {
@@ -119,8 +119,8 @@ async fn run_with_backend(config: &Arc<GoodputConfig>, backend: &AlgeonGpuBacken
     }
 }
 
-fn build_backend(config: &GoodputConfig) -> Result<AlgeonGpuBackend, Box<dyn Error>> {
-    let execution_config = AlgeonNativeExecutionConfig::new(SourceChunking::try_new(
+fn build_backend(config: &GoodputConfig) -> Result<GpuBackend, Box<dyn Error>> {
+    let execution_config = NativeExecutionConfig::new(SourceChunking::try_new(
         config.max_source_chunk_bytes,
         config.max_row_groups_per_chunk,
         3,
@@ -129,25 +129,25 @@ fn build_backend(config: &GoodputConfig) -> Result<AlgeonGpuBackend, Box<dyn Err
     // The goodput sweep deliberately overprovisions the stream pool beyond the
     // derived `A_d * (1 + S_d)` formula; keep the explicit bounds template and
     // share it across every homogeneous device.
-    let template = AlgeonGpuDeviceProfile::new(0)
+    let template = GpuDeviceProfile::new(0)
         .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: config.device_capacity_bytes })
         .with_default_query_limit_bytes(config.query_cap_bytes)
         .with_max_active_attempts(config.max_active_attempts)
-        .with_installation_bounds(AlgeonGpuDeviceInstallationBounds::new(
+        .with_installation_bounds(GpuDeviceInstallationBounds::new(
             config.stream_pool_size(),
             // One worker is reserved for lifecycle jobs.
             config.max_active_attempts + 1,
             config.lane_count(),
         ));
-    let devices = AlgeonGpuDeviceConfig::homogeneous(
+    let devices = GpuDeviceConfig::homogeneous(
         config.device_ordinals.iter().copied(),
         &template,
         GpuMemoryOwnership::WholeDeviceExclusive,
     );
-    let queue_policy = AlgeonGpuQueuePolicy::default()
+    let queue_policy = GpuQueuePolicy::default()
         .with_max_queued_attempts(config.max_queued_attempts)
         .with_max_queue_wait(config.max_queue_wait);
-    Ok(AlgeonGpuBackend::builder()
+    Ok(GpuBackend::builder()
         .with_native_execution_config(execution_config)
         .devices(devices)
         .queue_policy(queue_policy)
@@ -156,7 +156,7 @@ fn build_backend(config: &GoodputConfig) -> Result<AlgeonGpuBackend, Box<dyn Err
 
 fn live_identity(
     config: &GoodputConfig,
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     tpch_dataset: Option<&TpchDatasetMetadata>,
 ) -> Result<CalibrationIdentity, Box<dyn Error>> {
     // NVML product names need this package's optional `nvml` feature. The
@@ -203,7 +203,7 @@ fn graph_fingerprint(edges: &Path) -> Result<String, Box<dyn Error>> {
 
 async fn calibrate(
     config: &Arc<GoodputConfig>,
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &FamilySessions,
     items: &[WorkloadItem],
     identity: &CalibrationIdentity,
@@ -315,7 +315,7 @@ fn calibration_caps_descriptor(items: &[WorkloadItem], caps: &[u64]) -> String {
 
 async fn measure(
     config: &Arc<GoodputConfig>,
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &FamilySessions,
     items: &[WorkloadItem],
     identity: &CalibrationIdentity,

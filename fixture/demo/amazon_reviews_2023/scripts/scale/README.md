@@ -50,7 +50,7 @@ Under earlier server configurations, `03_headphone_emerging.sql` incurred 20 Dat
 beneath `WindowAggExec`, and default SQL whole-partition window frames used `WindowFrameUnits::Range`.
 Both patterns were unsupported by native lowering, triggering `NativePartitionPreservingSortUnsupported`.
 
-Following the normalization and lowering extensions in `crates/algeon-datafusion`:
+Following the normalization and lowering extensions in `crates/algeon`:
 - Input normalization under `WindowAggExec` and `BoundedWindowAggExec` permits partition-preserving sorts.
 - Whole-partition window frame lowering recognizes both `Rows` and `Range` unbounded boundary specifications.
 

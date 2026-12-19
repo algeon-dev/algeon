@@ -8,7 +8,7 @@
 
 use std::{collections::BTreeMap, fmt::Display, sync::Arc};
 
-use algeon_datafusion::{
+use algeon::{
     native_exec::S3SourceStorageProfile,
     server::{ALGEON_SERVER_CONFIG_FILE_ENV, ServerConfig},
 };
@@ -64,11 +64,11 @@ impl IcebergTables {
 
     /// Builds the runtime environment every CPU and native session shares:
     /// the server's file metadata cache limit and the `s3://` object store
-    /// registry that [`AlgeonGpuBackend::install_on`] installs from the
+    /// registry that [`GpuBackend::install_on`] installs from the
     /// backend's `[s3]` storage, as on the server session. Only the runtime
     /// environment of that builder is kept; CPU sessions get no native rule.
     ///
-    /// [`AlgeonGpuBackend::install_on`]: algeon_datafusion::backend::AlgeonGpuBackend::install_on
+    /// [`GpuBackend::install_on`]: algeon::backend::GpuBackend::install_on
     pub(super) fn bind_runtime(&mut self, resources: &NativeTpchRuntimeResources) -> DataFusionResult<()> {
         if resources.backend().is_none() {
             return Err(plan_error(

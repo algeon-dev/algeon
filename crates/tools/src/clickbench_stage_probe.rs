@@ -19,11 +19,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::{
+use algeon::{
     attempt::AttemptOptions,
-    backend::AlgeonGpuBackend,
-    native_exec::{AlgeonNativeExecutionConfig, SourceChunking},
-    planner::AlgeonNativeOptimizerConfig,
+    backend::GpuBackend,
+    native_exec::{NativeExecutionConfig, SourceChunking},
+    planner::NativeOptimizerConfig,
     session::AlgeonSessionStateBuilderExt,
 };
 use bench::report_workload::clickbench::{
@@ -301,7 +301,7 @@ async fn probe_datafusion_collect(
     root: &Path,
     profile: &ClickbenchNativeProfileSettings,
     config: &ProbeConfig,
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
 ) -> ToolResult<ProbeVerdict> {
     let sql = clickbench_sql(query_id)?;
     let (ctx, physical) = plan_native_physical_for_attempt(query_id, root, sql, backend).await?;
@@ -392,8 +392,8 @@ async fn plan_native_physical(
     profile: &ClickbenchNativeProfileSettings,
 ) -> ToolResult<Arc<dyn ExecutionPlan>> {
     let layout = discover_clickbench_layout(root)?;
-    let optimizer_config = AlgeonNativeOptimizerConfig::default().with_native_execution_config(
-        AlgeonNativeExecutionConfig::new(SourceChunking::try_new(
+    let optimizer_config = NativeOptimizerConfig::default().with_native_execution_config(
+        NativeExecutionConfig::new(SourceChunking::try_new(
             profile.max_source_chunk_bytes,
             profile.max_row_groups_per_chunk,
             profile.max_retry_attempts,
@@ -423,7 +423,7 @@ async fn plan_native_physical_for_attempt(
     query_id: &str,
     root: &Path,
     sql: &str,
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
 ) -> ToolResult<(SessionContext, Arc<dyn ExecutionPlan>)> {
     let layout = discover_clickbench_layout(root)?;
     let builder = backend.install_on(
@@ -437,15 +437,15 @@ async fn plan_native_physical_for_attempt(
     Ok((ctx, physical))
 }
 
-fn build_probe_attempt_backend(profile: &ClickbenchNativeProfileSettings) -> ToolResult<AlgeonGpuBackend> {
-    let execution_config = AlgeonNativeExecutionConfig::new(SourceChunking::try_new(
+fn build_probe_attempt_backend(profile: &ClickbenchNativeProfileSettings) -> ToolResult<GpuBackend> {
+    let execution_config = NativeExecutionConfig::new(SourceChunking::try_new(
         profile.max_source_chunk_bytes,
         profile.max_row_groups_per_chunk,
         profile.max_retry_attempts,
         profile.min_retry_chunk_row_groups,
     )?)
     .with_source_chunk_planning_mode(profile.source_chunk_planning_mode);
-    let optimizer_config = AlgeonNativeOptimizerConfig::default().with_native_execution_config(execution_config);
+    let optimizer_config = NativeOptimizerConfig::default().with_native_execution_config(execution_config);
     let device = GpuBackendDeviceConfig::new(
         GpuBackendDeviceProfile::new(0)
             .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: profile.device_budget_bytes })
@@ -453,7 +453,7 @@ fn build_probe_attempt_backend(profile: &ClickbenchNativeProfileSettings) -> Too
             .with_installation_bounds(GpuBackendDeviceInstallationBounds::new(2, 2, 1)),
         GpuMemoryOwnership::WholeDeviceExclusive,
     );
-    Ok(AlgeonGpuBackend::builder().with_optimizer_config(optimizer_config).devices([device]).build()?)
+    Ok(GpuBackend::builder().with_optimizer_config(optimizer_config).devices([device]).build()?)
 }
 
 fn build_probe_backend(profile: &ClickbenchNativeProfileSettings) -> ToolResult<ToolGpuBackend> {

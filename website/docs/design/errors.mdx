@@ -11,7 +11,7 @@ If you're handling errors in an application, see
 you're adding an error, follow the ownership, conversion and disclosure
 rules here. The construction rules are in the
 rustdoc for `crates/algeon-query-planning/src/error.rs` and
-`crates/algeon-datafusion/src/error.rs`.
+`crates/algeon/src/error.rs`.
 
 ## Ownership by layer {/* #ownership-by-layer */}
 
@@ -23,10 +23,10 @@ only when crossing a layer boundary.
 | `query-planning` | `QueryError` | Canonical DataFusion-independent error taxonomy, plus IR, optimizer, capability, proof and admission failures. |
 | `query-runtime` | planning's `QueryError` | Attempt lifecycle, query service, device ledger, grant, cache, observation and metric failures, with no taxonomy of its own. |
 | `query-engine` | planning's `QueryError` | Native execution failures. |
-| DataFusion adapter | `algeon_datafusion::error::Error` | DataFusion planning and execution context, and projection of native errors into the public adapter taxonomy. |
+| DataFusion adapter | `algeon::error::Error` | DataFusion planning and execution context, and projection of native errors into the public adapter taxonomy. |
 | DataFusion traits | `DataFusionError` | Framework boundary only. Algeon errors cross it as a typed `External` source. |
 | Embedded queries | `QueryFailure` | Original `DataFusionError` plus the sealed attempt report when a query started. |
-| DataFusion server module | `ServerError` / `tonic::Status` | Server lifecycle, client-safe messages, gRPC codes, metadata and retained diagnostics under `algeon_datafusion::server`. |
+| DataFusion server module | `ServerError` / `tonic::Status` | Server lifecycle, client-safe messages, gRPC codes, metadata and retained diagnostics under `algeon::server`. |
 
 - The `algeon-server` package only launches the server module.
 - Fix a missing classification at its owner. If a cuDF or cuGraph error lacks
@@ -310,9 +310,9 @@ When adding an error:
 
 The canonical implementation points are:
 
-- `crates/algeon-datafusion/src/error.rs`
-- `crates/algeon-datafusion/src/error/code.rs`
+- `crates/algeon/src/error.rs`
+- `crates/algeon/src/error/code.rs`
 - `crates/algeon-query-planning/src/error.rs`
 - `crates/algeon-query-runtime/src/observability/attempt_report.rs`
 - `crates/algeon-query-engine/src/exec/`
-- `crates/algeon-datafusion/src/server/error.rs`
+- `crates/algeon/src/server/error.rs`

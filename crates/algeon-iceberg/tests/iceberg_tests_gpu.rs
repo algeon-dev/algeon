@@ -5,10 +5,10 @@ mod support;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use algeon_datafusion::{
+use algeon::{
     AttemptOptions,
-    backend::{AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, GpuMemoryOwnership},
-    planner::AlgeonGpuExecutionMode,
+    backend::{GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership},
+    planner::GpuExecutionMode,
 };
 use datafusion::{
     arrow::{
@@ -37,7 +37,7 @@ fn sorted_text(batches: &[RecordBatch]) -> String {
     pretty_format_batches(batches).unwrap().to_string()
 }
 
-async fn collect_native(backend: &AlgeonGpuBackend, ctx: &SessionContext, sql: &str) -> Vec<RecordBatch> {
+async fn collect_native(backend: &GpuBackend, ctx: &SessionContext, sql: &str) -> Vec<RecordBatch> {
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
     let plan = attempt.plan_sql(ctx, sql).await.unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     let rendered = displayable(plan.as_ref()).indent(false).to_string();
@@ -48,9 +48,9 @@ async fn collect_native(backend: &AlgeonGpuBackend, ctx: &SessionContext, sql: &
     native
 }
 
-fn session(mode: AlgeonGpuExecutionMode) -> (AlgeonGpuBackend, SessionContext) {
-    let device = AlgeonGpuDeviceConfig::new(AlgeonGpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = AlgeonGpuBackend::builder()
+fn session(mode: GpuExecutionMode) -> (GpuBackend, SessionContext) {
+    let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
+    let backend = GpuBackend::builder()
         .devices([device])
         .with_execution_mode(mode)
         .build()
@@ -70,9 +70,9 @@ async fn both_scans_use_the_snapshot_resolved_before_an_external_append() {
     let sql = "SELECT id FROM iceberg.ns.people WHERE id < 100
                UNION ALL SELECT id FROM iceberg.ns.people WHERE id >= 100 ORDER BY id";
     for (mode, expected) in [
-        (AlgeonGpuExecutionMode::NativeRequired, AttemptDisposition::Native),
-        (AlgeonGpuExecutionMode::NativePreferred, AttemptDisposition::Native),
-        (AlgeonGpuExecutionMode::FunctionsOnly, AttemptDisposition::CpuFallback),
+        (GpuExecutionMode::NativeRequired, AttemptDisposition::Native),
+        (GpuExecutionMode::NativePreferred, AttemptDisposition::Native),
+        (GpuExecutionMode::FunctionsOnly, AttemptDisposition::CpuFallback),
     ] {
         let warehouse = Warehouse::new().await;
         let table = warehouse.create_table("people", people_schema(), None, HashMap::new()).await;
@@ -107,7 +107,7 @@ async fn a_local_warehouse_table_executes_natively_with_listing_table_results() 
     let data_dir = files[0].file_path().rsplit_once('/').unwrap().0.to_string();
     let table = warehouse.append(&table, files).await;
 
-    let (backend, ctx) = session(AlgeonGpuExecutionMode::NativeRequired);
+    let (backend, ctx) = session(GpuExecutionMode::NativeRequired);
     warehouse.register(&ctx).await;
 
     let native = collect_native(&backend, &ctx, &SQL.replace("{table}", "iceberg.ns.people")).await;

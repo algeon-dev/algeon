@@ -4,7 +4,7 @@
   <em>Graph algorithms, vector search and machine learning in SQL</em><br><br>
   <a href="https://algeon.dev">Website</a> |
   <a href="https://algeon.dev/build">Build</a> |
-  <a href="https://docs.rs/algeon-datafusion">API Docs</a>
+  <a href="https://docs.rs/algeon-datafusion">API Docs (0.1.x)</a>
 </p>
 
 ---
@@ -43,8 +43,8 @@ SQL statement.
   queues concurrent queries, lists available functions and returns structured errors.
 - **Parquet joins and aggregations.** Compare cuDF and CPU execution in the
   [benchmarks](https://algeon.dev/reference/benchmarks).
-- **Rust applications.** Add GPU execution and table functions to an existing
-  [DataFusion session](https://algeon.dev/integration/datafusion-session).
+- **Rust applications.** Use the `algeon` crate to add GPU execution and table
+  functions to a [DataFusion session](https://algeon.dev/integration/datafusion-session).
 
 **Limits:** Each query uses one GPU. Inputs, intermediate results and
 algorithm scratch space share a fixed GPU memory budget. GPU scans are
@@ -71,6 +71,7 @@ to run PageRank on four vertices without downloading a dataset.
 To build from source, check the [prerequisites](https://algeon.dev/build/prerequisites),
 then [build the server](https://algeon.dev/build#run-as-a-flight-sql-server)
 or [embed Algeon in Rust](https://algeon.dev/integration/datafusion-session).
+If you use `algeon-datafusion`, see [the Rust migration guide](https://algeon.dev/integration/datafusion-session#migrate-from-algeon-datafusion).
 
 ## An algorithm in SQL
 

@@ -13,7 +13,7 @@ use tools::otlp_metrics::BackendMetricsOtlpExporter;
 
 #[cfg(feature = "single-node-multi-gpu-validate-run-otlp")]
 use super::unix_epoch_ns;
-use super::{AlgeonGpuBackend, OtlpExportEvidence, ToolResult};
+use super::{GpuBackend, OtlpExportEvidence, ToolResult};
 
 /// Runtime-only OTLP exporter input. Its full endpoint is deliberately never
 /// copied into an artifact; only `endpoint_host_port` is retained.
@@ -59,7 +59,7 @@ pub(super) struct OtlpExportWorker {
 
 #[cfg(feature = "single-node-multi-gpu-validate-run-otlp")]
 impl OtlpExportWorker {
-    pub(super) fn start(backend: &AlgeonGpuBackend, config: &OtlpExportConfig) -> Self {
+    pub(super) fn start(backend: &GpuBackend, config: &OtlpExportConfig) -> Self {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let signal = Arc::clone(&stop);
         let endpoint = config.endpoint.clone();
@@ -139,7 +139,7 @@ pub(super) struct OtlpExportWorker {
 
 #[cfg(not(feature = "single-node-multi-gpu-validate-run-otlp"))]
 impl OtlpExportWorker {
-    pub(super) fn start(_backend: &AlgeonGpuBackend, config: &OtlpExportConfig) -> Self {
+    pub(super) fn start(_backend: &GpuBackend, config: &OtlpExportConfig) -> Self {
         Self {
             evidence: OtlpExportEvidence::requested(
                 config.endpoint_host_port.clone(),

@@ -16,11 +16,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::{
+use algeon::{
     attempt::{AttemptOptions, QueryAttemptReport},
-    backend::AlgeonGpuBackend,
+    backend::GpuBackend,
     native_report::{NativePlanTaskMappingMetricRow, NativeTaskRuntimeMetricRow},
-    planner::AlgeonNativeOptimizerConfig,
+    planner::NativeOptimizerConfig,
     session::AlgeonSessionStateBuilderExt,
 };
 use bench::report_workload::{
@@ -192,9 +192,9 @@ fn resolve_workload_queries(
 }
 
 fn build_attempt_backend(
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
     device_memory_limit: GpuDeviceMemoryLimit,
-) -> ToolResult<AlgeonGpuBackend> {
+) -> ToolResult<GpuBackend> {
     let device = GpuBackendDeviceConfig::new(
         GpuBackendDeviceProfile::new(0)
             .with_memory_limit(device_memory_limit)
@@ -202,15 +202,15 @@ fn build_attempt_backend(
             .with_installation_bounds(GpuBackendDeviceInstallationBounds::new(2, 2, 1)),
         GpuMemoryOwnership::WholeDeviceExclusive,
     );
-    Ok(AlgeonGpuBackend::builder().with_optimizer_config(optimizer_config).devices([device]).build()?)
+    Ok(GpuBackend::builder().with_optimizer_config(optimizer_config).devices([device]).build()?)
 }
 
 struct QueryProcessingContext<'a> {
     workload: Workload,
     root: &'a Path,
     session_config: SessionConfig,
-    optimizer_config: &'a AlgeonNativeOptimizerConfig,
-    attempt_backend: Option<&'a AlgeonGpuBackend>,
+    optimizer_config: &'a NativeOptimizerConfig,
+    attempt_backend: Option<&'a GpuBackend>,
 }
 
 async fn process_query(
@@ -334,7 +334,7 @@ async fn plan_workload_physical(
     root: &Path,
     sql: &str,
     session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
 ) -> ToolResult<Arc<dyn ExecutionPlan>> {
     let state = SessionStateBuilder::new()
         .with_config(session_config)
@@ -357,7 +357,7 @@ async fn plan_workload_physical_for_attempt(
     root: &Path,
     sql: &str,
     session_config: SessionConfig,
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
 ) -> ToolResult<(SessionContext, Arc<dyn ExecutionPlan>)> {
     let builder = backend.install_on(SessionStateBuilder::new().with_config(session_config).with_default_features())?;
     let ctx = SessionContext::new_with_state(builder.build());
@@ -384,14 +384,14 @@ async fn execute_for_real(
     root: &Path,
     sql: &str,
     session_config: SessionConfig,
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
 ) -> ToolResult<(ObservationGroup, Arc<QueryAttemptReport>)> {
     let (ctx, physical) =
         plan_workload_physical_for_attempt(workload, query_id, root, sql, session_config, backend).await?;
     let attempt =
         backend.begin_attempt(AttemptOptions { query_id: Some(query_id.to_string()), ..AttemptOptions::default() })?;
     // Obtained before execution starts so it observes every terminal outcome,
-    // per `AlgeonAttempt::completion`'s documented contract.
+    // per `QueryAttempt::completion`'s documented contract.
     let completion = attempt.completion();
     let stream_result = match attempt.execute_physical_plan(physical, &ctx) {
         Ok(stream) => stream
@@ -740,7 +740,7 @@ fn build_manifest(
     config: &ReportConfig,
     queries: &[(String, String)],
     dataset_json: Value,
-    optimizer_config: &AlgeonNativeOptimizerConfig,
+    optimizer_config: &NativeOptimizerConfig,
     device_budget_bytes: u64,
 ) -> Manifest {
     let execution_config = optimizer_config.native_execution_config();

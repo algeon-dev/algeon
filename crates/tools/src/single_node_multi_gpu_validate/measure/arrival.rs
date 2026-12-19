@@ -7,8 +7,8 @@ use std::{
 use tokio::time::{Instant as TokioInstant, sleep, sleep_until};
 
 use super::{
-    AlgeonGpuBackend, ArrivalPlan, AttemptObservation, CancellationBarrierEvidence, CloseUnderLoadBarrier,
-    DeadlineBarrierEvidence, FeatureOffCugraphProbeSchedule, FeatureOffCugraphSourceError, PendingCancellationBarrier,
+    ArrivalPlan, AttemptObservation, CancellationBarrierEvidence, CloseUnderLoadBarrier, DeadlineBarrierEvidence,
+    FeatureOffCugraphProbeSchedule, FeatureOffCugraphSourceError, GpuBackend, PendingCancellationBarrier,
     PhysicalAllocatorPressureBarrier, QuarantineBarrier, RATE_OVERRUN_TOLERANCE, RateOverrunPolicy,
     RunDeadlineEvidence, RunTiming, SchedulePhase, SelectedQuery, SessionPool, StormKnobs, ToolResult, Value,
     cache_quarantine_observation, drain, drain_with_feature_off_cugraph_capture, elapsed_ns,
@@ -45,7 +45,7 @@ pub(super) struct DrivenRun {
 /// Submits every planned arrival at its offset and collects one bounded report
 /// per attempt.
 pub(super) async fn drive(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     plan: &ArrivalPlan,
@@ -70,7 +70,7 @@ pub(super) async fn drive(
 /// API as an ordinary run, while retaining only the public queue high-water
 /// mark. It does not manufacture unequal admission requirements.
 pub(super) async fn drive_overload_fairness(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     plan: &ArrivalPlan,
@@ -99,7 +99,7 @@ pub(super) async fn drive_overload_fairness(
 /// planning cap does. Fixed cohorts continue through the stored plan so their
 /// exact attempt shape remains frozen.
 pub(super) async fn drive_duration_paced_concurrency(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     plan: &ArrivalPlan,
@@ -293,7 +293,7 @@ pub(super) fn duration_paced_arrival(
 }
 #[expect(clippy::too_many_arguments, reason = "validation harness parameters are independent measurement axes")]
 pub(super) async fn drive_with_queue_observation(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     plan: &ArrivalPlan,
@@ -542,7 +542,7 @@ pub(super) async fn finish_storm_cancellers(cancellers: Vec<PendingCancellationB
 /// live. The five-second bound is only an observation window; every submitted
 /// attempt is still awaited and sealed by the normal drain below.
 pub(super) async fn observe_queue_peak(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     queue_limit: usize,
     run_deadline: Instant,
 ) -> ToolResult<usize> {
@@ -570,7 +570,7 @@ pub(super) async fn observe_queue_peak(
 /// to operate the standard fleet admission gate without parallel scheduling paths.
 /// The runner sequences public calls and records the resulting barrier.
 pub(super) async fn drive_concurrent_quarantine(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     plan: &ArrivalPlan,
@@ -739,7 +739,7 @@ pub(super) async fn drive_concurrent_quarantine(
 /// increment on the cycle row. Profile preflight preserves at least one open
 /// ordinal to sustain fleet execution without draining active work between cycles.
 pub(super) async fn drive_quarantine_cycles(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     plan: &ArrivalPlan,
@@ -881,7 +881,7 @@ pub(super) async fn drive_quarantine_cycles(
 }
 
 pub(super) async fn drive_duration_paced_quarantine_cycles(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     plan: &ArrivalPlan,
@@ -1119,7 +1119,7 @@ impl CloseUnderLoadCohort {
 /// public close path. Queued waiters seal `backend_closing`, in-flight
 /// attempts drain to completion, and all submitted attempts are accounted for.
 pub(super) async fn drive_close_under_load(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     plan: &ArrivalPlan,
@@ -1225,7 +1225,7 @@ pub(super) async fn drive_close_under_load(
 /// both executing work and queued waiters. The runner submits no work after
 /// this witness; it then closes through the public backend path.
 pub(super) async fn wait_for_close_under_load_cohort(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     deadline: Instant,
 ) -> ToolResult<(usize, usize)> {
     loop {
@@ -1257,7 +1257,7 @@ pub(super) fn is_typed_backend_closing(observation: &AttemptObservation) -> bool
 /// is aborted and a CUDA call already in flight may finish before the next
 /// native safe boundary records the expiry.
 pub(super) async fn drive_deadline_after_admission(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     plan: &ArrivalPlan,
@@ -1397,7 +1397,7 @@ pub(super) struct TargetLiveWorkWitness {
 /// grant has been published or a native query job is live. The artifact keeps
 /// both counts, and a configured slot does not prove execution.
 pub(super) async fn wait_for_target_live_work(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     target_ordinal: usize,
     started: Instant,
     deadline: Instant,
@@ -1437,7 +1437,7 @@ pub(super) async fn wait_for_target_live_work(
 /// query job. The deadline scenario intentionally does not introduce caller
 /// device affinity. Its artifact records the controller's choice.
 pub(super) async fn wait_for_any_live_work(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     started: Instant,
     deadline: Instant,
 ) -> ToolResult<TargetLiveWorkWitness> {
@@ -1469,7 +1469,7 @@ pub(super) async fn wait_for_any_live_work(
 }
 
 pub(super) async fn wait_for_target_release(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     target_ordinal: usize,
     deadline: Instant,
 ) -> ToolResult<bool> {
