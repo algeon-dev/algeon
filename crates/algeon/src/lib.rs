@@ -41,6 +41,9 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(missing_docs)]
+// Checking Send on the nested DataFusion planning and Flight SQL futures
+// exceeds rustc's default trait recursion depth.
+#![recursion_limit = "256"]
 
 #[cfg(test)]
 extern crate self as algeon;
