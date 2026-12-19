@@ -219,6 +219,11 @@ the calling shell. Job files, the manifest and logged command lines hold
 endpoints and paths only. `--force` drops each of the eight tables with
 `PURGE` before writing it; without it, an existing table fails the write.
 
+Put the RustFS data of benchmark tables on local NVMe: start the compose stack
+with `ALGEON_S3_LOCAL_DATA_DIR` naming a directory there that uid 10001 owns.
+Without it the objects go to a Docker volume under Docker's data root, which
+on a cloud instance is usually a network volume.
+
 ```bash
 # Local REST catalog and RustFS (crates/tools/fixtures/iceberg-local/compose.yaml).
 AWS_ACCESS_KEY_ID=algeon-e2e AWS_SECRET_ACCESS_KEY=algeon-e2e-secret AWS_REGION=us-east-1 \
@@ -266,8 +271,9 @@ files and rows of each append. `--no-verify` skips PyIceberg and writes no
 manifest.
 
 The local REST catalog keeps its state in its container, and the RustFS data
-lives in a Docker volume. When the REST container is recreated but the volume
-survives, register the tables again from the manifest's metadata locations:
+lives in `ALGEON_S3_LOCAL_DATA_DIR` or a Docker volume. When the REST container
+is recreated but the data survives, register the tables again from the
+manifest's metadata locations:
 
 ```bash
 "$ALGEON_PYICEBERG_PYTHON" - fixture/tpc-h/data/iceberg/rest-tpch_sf100.json <<'PY'
@@ -283,7 +289,7 @@ PY
 ```
 
 `docker compose ... down -v` also deletes the volume; regenerate the tables
-after it.
+after it. A directory named by `ALGEON_S3_LOCAL_DATA_DIR` survives.
 
 ### Lineitem forest model
 
