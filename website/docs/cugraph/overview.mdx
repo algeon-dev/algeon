@@ -1,24 +1,23 @@
 ---
 sidebar_position: 1
 slug: /cugraph
-description: SQL-visible cuGraph graph algorithms over Algeon SQL sessions.
+description: Build graphs from SQL subqueries and use cuGraph to rank vertices, find communities and trace paths.
 ---
 
 # cuGraph SQL API
 
-Algeon exposes NVIDIA RAPIDS **cuGraph** algorithms as GPU UDTFs
-(user-defined table functions) over DataFusion SQL sessions. The session can
-run in a Rust process or be served through Flight SQL. Each `cugraph_*` UDTF
-reads an edge relation, builds a GPU graph, runs an algorithm, and returns rows
-you can compose with ordinary SQL. The [cuGraph UDTFs](./udtfs/index.mdx) index
-lists every function; [Discover & Validate GPU UDTFs](../guides/gpu-udtf-discovery.mdx)
-and the [GPU UDTF Catalog API](../reference/gpu-udtf-catalog.mdx) cover
-discovery and validation.
+Pass an edge list to a `cugraph_*` user-defined table function (UDTF) in a
+DataFusion session or over Flight SQL. The function builds a graph on the GPU,
+runs the cuGraph algorithm and returns rows you can join or filter in SQL.
+
+Browse the [cuGraph functions](./udtfs/index.mdx) or
+[check a call](../guides/gpu-udtf-discovery.mdx) in your session with the
+[GPU UDTF Catalog API](../reference/gpu-udtf-catalog.mdx).
 
 ## Questions to explore
 
-Each question opens a captured example on its UDTF page. The examples read
-the [demo datasets](../guides/datasets/index.mdx). The MerRec queries ran
+Each example includes SQL and saved results from the
+[demo datasets](../guides/datasets/index.mdx). The MerRec queries ran
 over the full 1.27 billion events in `native_required` mode.
 
 ### MerRec
@@ -64,9 +63,8 @@ on GPU. The same page covers backend configuration and host staging limits.
 
 ## Graph input and call shape
 
-Every cuGraph call uses named arguments. The required `edges` argument is a
-parenthesized relation subquery whose projection supplies canonical `src` and
-`dst` columns. Optional graph and algorithm values use the same named syntax:
+Use named arguments for every cuGraph call. For `edges`, pass a parenthesized
+subquery that returns `src` and `dst` columns:
 
 ```sql
 SELECT *
@@ -84,10 +82,9 @@ similarity UDTFs. BFS source selectors and SSSP's source vertex are named
 value arguments as well. Each UDTF page gives the complete signature and
 the canonical columns required for every relation role.
 
-Relation subqueries can read tables, views, CTEs, joins, and filters. Register
-a derived relation as a temporary view when it must also be checked through
-`gpu_validate_call`, because the metadata envelope resolves registered names
-and does not contain SQL text. See [Integration](../integration/overview.mdx)
+Subqueries can use tables, views, CTEs, joins and filters. To check a derived
+relation with `gpu_validate_call`, register it as a temporary view first.
+Validation takes a registered name rather than SQL text. See [Integration](../integration/overview.mdx)
 for source and session setup, and [Graph Inputs and Construction](./graph-options.mdx)
 for vertex-ID contracts, directedness, vertex renumbering, and edge
 normalization.

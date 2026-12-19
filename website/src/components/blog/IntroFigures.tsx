@@ -12,21 +12,19 @@ import {
   textWidth,
 } from '@site/src/components/design/Diagram';
 import type {BoxFonts, DiagramNode, FontSpec} from '@site/src/components/design/Diagram';
-import {SANS, sketchHead, sketchLine, sketchPath, sketchRoundRect} from '@site/src/components/design/sketch';
+import {SANS, arrowHead, drawFrame, drawLine, drawPath} from '@site/src/components/design/svg';
 
 /**
  * The introduction post's bespoke figures: the export-and-notebook detour
  * against one SQL query, and the agent's investigation loop through the
  * application's ontology, its backend service, Algeon, and the lakehouse.
- * Built from the Design diagrams' box, tone, figure, and sketch primitives so
- * the blog reads as the same hand-drawn visual system.
  */
 
 const HEAD = {size: 11, track: 0.08};
 const NOTE = {size: 12.5, lh: 17};
 const INK = COLOR.fg;
 const EDGE_W = 1.4;
-const GROUP_RADIUS = 18;
+const GROUP_RADIUS = 12;
 
 interface Placed {
   x: number;
@@ -61,7 +59,7 @@ export function QueryInterfaceFigure({caption}: {caption?: React.ReactNode}) {
     <rect x={x} y={y} width={w} height={h} rx={8}
       fill={COLOR.surface} stroke={COLOR.border} strokeWidth={1.2} />
   );
-  const source = (x: number, y: number, w: number, compact = false) => (
+  const source = (x: number, y: number, w: number) => (
     <g>
       <rect x={x} y={y} width={w} height={72} rx={8}
         fill="var(--ag-dg-surface-2)" stroke={COLOR.border} />
@@ -70,7 +68,7 @@ export function QueryInterfaceFigure({caption}: {caption?: React.ReactNode}) {
         <path d="M 0 8 H 24 M 0 18 H 24 M 8 8 V 28 M 16 8 V 28" />
       </g>
       {label(x + 52, y + 30, 'Existing Parquet tables', 16, true)}
-      {label(x + 52, y + 51, compact ? 'Prepared by batch jobs' : 'Prepared by scheduled lakehouse jobs', 12.5, false, true)}
+      {label(x + 52, y + 51, 'Prepared by scheduled lakehouse jobs', 12.5, false, true)}
     </g>
   );
   const service = (x: number, title: string[], note: string) => (
@@ -138,29 +136,14 @@ export function QueryInterfaceFigure({caption}: {caption?: React.ReactNode}) {
       {label(16, 145, inQuery ? 'and evaluation of returned rows' : 'and exchange of intermediate data', 12.5, false, true)}
     </g>
   );
-  const header = (compact = false) => (
-    <g>
-      {eyebrow(16, 16, 'CAMPAIGN PLANNING')}
-      {(compact ? ['Which 5,000 shoppers should', 'receive a Pokémon offer?']
-        : ['Which 5,000 shoppers should receive a Pokémon offer?']).map((line, i) => (
-        <React.Fragment key={line}>{label(16, 44 + i * 26, line, 21, true)}</React.Fragment>
-      ))}
-      {!compact && label(16, 69, 'Eligibility filters + graph affinity + taste similarity + model scoring', 13, false, true)}
-    </g>
-  );
 
   return (
-    <Figure caption={caption} svgW={744} svgH={644} minW={720} center
+    <Figure caption={caption} svgW={744} svgH={644} center
       title="Composing an analytical workflow in a service or in SQL"
-      ariaLabel="A campaign needs 5,000 shoppers selected using eligibility filters, graph affinity, vector similarity and model scoring. In the service composition, the application coordinates SQL, graph or vector services and a model service, exchanging intermediate results between calls. In the SQL composition, the agent and application express the workflow in a statement; Algeon plans the operators and bounds device memory. Supported native stages retain intermediates on the GPU. Both approaches read existing Parquet data prepared by batch jobs."
-      narrow={{svgW: 376, svgH: 1224, minW: 260, children: <>
-        {header(true)}
-        {panel(16, 100, false)}
-        {source(16, 568, panelW, true)}
-        {panel(16, 672, true)}
-        {source(16, 1140, panelW, true)}
-      </>}}>
-      {header()}
+      ariaLabel="A campaign needs 5,000 shoppers selected using eligibility filters, graph affinity, vector similarity and model scoring. In the service composition, the application coordinates SQL, graph or vector services and a model service, exchanging intermediate results between calls. In the SQL composition, the agent and application express the workflow in a statement; Algeon plans the operators and bounds device memory. Supported native stages retain intermediates on the GPU. Both approaches read existing Parquet data prepared by batch jobs.">
+      {eyebrow(16, 16, 'CAMPAIGN PLANNING')}
+      {label(16, 44, 'Which 5,000 shoppers should receive a Pokémon offer?', 21, true)}
+      {label(16, 69, 'Eligibility filters + graph affinity + taste similarity + model scoring', 13, false, true)}
       <path d="M 16 84 H 728" stroke={COLOR.border} />
       {panel(16, 96, false)}
       {panel(384, 96, true)}
@@ -193,13 +176,13 @@ const RIGHT_HEAD = 'WITH ALGEON: ONE PLAN';
 const RIGHT_GROUP = 'one SQL query · one process';
 const RIGHT_NOTE = ['the planner owns scan, pushdown,', 'join order and GPU placement'];
 
-function Spine({id, a, b, cx, label}: {id: string; a: Placed; b: Placed; cx: number; label?: string}) {
+function Spine({a, b, cx, label}: {a: Placed; b: Placed; cx: number; label?: string}) {
   const top = a.y + a.h;
-  const edge = {stroke: INK, strokeWidth: EDGE_W};
+  const edge = {stroke: COLOR.muted};
   return (
     <g>
-      {sketchLine(`glue:spine:${id}`, cx, top + 2, cx, b.y - 2, edge)}
-      {sketchHead(`glue:spine:${id}:head`, cx, b.y, 'down', edge)}
+      {drawLine(cx, top + 2, cx, b.y - 2, edge)}
+      {arrowHead(cx, b.y, 'down', edge)}
       {label ? (
         <text x={cx + 12} y={(top + b.y) / 2 + LABEL.size * 0.36} fontSize={LABEL.size}
           fontFamily={SANS} letterSpacing={`${LABEL.track ?? 0}em`} fill={COLOR.muted}>
@@ -255,7 +238,7 @@ export function GlueVsPlanFigure({caption}: {caption?: React.ReactNode}) {
 
   // At 90% the figure and its caption fit below the navbar on an 800 px tall screen.
   return (
-    <Figure caption={caption} svgW={svgW} svgH={svgH} minW={620} maxW={Math.round(svgW * 0.9)} center
+    <Figure caption={caption} svgW={svgW} svgH={svgH} maxW={Math.round(svgW * 0.9)} center
       ariaLabel="Left: export, notebook, GPU call, and import as separate steps. Right: one SQL query with the algorithm as a UDTF.">
       <text x={leftX} y={EDGE + 14} fontSize={HEAD.size} letterSpacing={`${HEAD.track}em`}
         fill={COLOR.muted}>
@@ -268,7 +251,7 @@ export function GlueVsPlanFigure({caption}: {caption?: React.ReactNode}) {
       <rect x={groupX} y={groupY} width={groupW} height={groupH} rx={GROUP_RADIUS}
         fill={TONE.gpu} opacity={0.06} />
       <g opacity={0.7}>
-        {sketchRoundRect('glue:group', groupX, groupY, groupW, groupH, GROUP_RADIUS,
+        {drawFrame(groupX, groupY, groupW, groupH, GROUP_RADIUS,
           {stroke: TONE.gpu, strokeWidth: 1.2, dashed: true})}
       </g>
       <text x={groupX + 14} y={groupY + 20} fontSize={LABEL.size}
@@ -276,14 +259,14 @@ export function GlueVsPlanFigure({caption}: {caption?: React.ReactNode}) {
         {RIGHT_GROUP}
       </text>
       <g opacity={0.6}>
-        {sketchLine('glue:divider', leftX + leftW + COL_GAP / 2, EDGE + 4, leftX + leftW + COL_GAP / 2, svgH - EDGE - 4,
-          {stroke: COLOR.border, strokeWidth: 1, dashed: true, roughness: 0.5})}
+        {drawLine(leftX + leftW + COL_GAP / 2, EDGE + 4, leftX + leftW + COL_GAP / 2, svgH - EDGE - 4,
+          {stroke: COLOR.border, strokeWidth: 1, dashed: true})}
       </g>
       {lp.slice(1).map((b, i) => (
-        <Spine key={`l-${i}`} id={`l${i}`} a={lp[i]} b={b} cx={lcx} label={LEFT_STEPS[i]} />
+        <Spine key={`l-${i}`} a={lp[i]} b={b} cx={lcx} label={LEFT_STEPS[i]} />
       ))}
       {rp.slice(1).map((b, i) => (
-        <Spine key={`r-${i}`} id={`r${i}`} a={rp[i]} b={b} cx={rcx} />
+        <Spine key={`r-${i}`} a={rp[i]} b={b} cx={rcx} />
       ))}
       {LEFT_NOTE.map((line, i) => (
         <text key={`ln-${i}`} x={leftX} y={EDGE + 14 + 12 + NOTE.lh * 0.8 + i * NOTE.lh} fontSize={NOTE.size}
@@ -404,7 +387,7 @@ export function AgentLoopFigure({caption, olap = false}: {caption?: React.ReactN
   // The Algeon edge labels sit to the right of the band when they are long.
   const algeonLabelW = Math.ceil(Math.max(...labelAlgeon.map((l) => textWidth(l, LABEL))));
   const svgW = Math.max(bandX + bandW, G.x + G.w, B.cx + 12 + algeonLabelW) + 8 + EDGE;
-  const edge = {stroke: INK, strokeWidth: EDGE_W};
+  const edge = {stroke: COLOR.muted};
   const rail = [
     `M ${Gcx} ${G.y + G.h}`,
     `L ${Gcx} ${railY - R}`,
@@ -427,14 +410,14 @@ export function AgentLoopFigure({caption, olap = false}: {caption?: React.ReactN
   ].join(' ');
 
   return (
-    <Figure caption={caption} svgW={svgW} svgH={svgH} minW={640} center
+    <Figure caption={caption} svgW={svgW} svgH={svgH} center
       ariaLabel={olap
         ? "The agent's question passes through the application's semantic layer, which records each engine's tables and functions, and the backend service submits the query: graph, vector, and ML queries go to Algeon and everything else to the existing OLAP engine. Both engines read the lakehouse, and rows and diagnostics return to the agent for the next hypothesis."
         : "The agent's question passes through the application's semantic layer and backend service into Algeon, which reads the lakehouse and returns rows and diagnostics to the agent for the next hypothesis."}>
       {/* the application band */}
       <rect x={bandX} y={bandY} width={bandW} height={bandH} rx={GROUP_RADIUS} fill={TONE.plan} opacity={0.05} />
       <g opacity={0.7}>
-        {sketchRoundRect('loop:band', bandX, bandY, bandW, bandH, GROUP_RADIUS,
+        {drawFrame(bandX, bandY, bandW, bandH, GROUP_RADIUS,
           {stroke: TONE.plan, strokeWidth: 1.2, dashed: true})}
       </g>
       <text x={bandX + 16} y={bandY + 20} fontSize={HEAD.size} letterSpacing={`${HEAD.track}em`}
@@ -442,22 +425,22 @@ export function AgentLoopFigure({caption, olap = false}: {caption?: React.ReactN
         {LOOP_BAND}
       </text>
       {/* row 1 arrows */}
-      {sketchLine('loop:a-s', A.x + A.w + 2, A.cy, S.x - 2, A.cy, edge)}
-      {sketchHead('loop:a-s:head', S.x, A.cy, 'right', edge)}
+      {drawLine(A.x + A.w + 2, A.cy, S.x - 2, A.cy, edge)}
+      {arrowHead(S.x, A.cy, 'right', edge)}
       {label01.map((line, j) => (
         <BackedLabel key={`l01-${j}`} x={(A.x + A.w + S.x) / 2}
           y={A.cy - 14 - (label01.length - 1 - j) * LABEL.lh} text={line} />
       ))}
-      {sketchLine('loop:s-b', S.x + S.w + 2, S.cy, B.x - 2, S.cy, edge)}
-      {sketchHead('loop:s-b:head', B.x, S.cy, 'right', edge)}
+      {drawLine(S.x + S.w + 2, S.cy, B.x - 2, S.cy, edge)}
+      {arrowHead(B.x, S.cy, 'right', edge)}
       {label12.map((line, j) => (
         <BackedLabel key={`l12-${j}`} x={(S.x + S.w + B.x) / 2}
           y={S.cy - 14 - (label12.length - 1 - j) * LABEL.lh} text={line} />
       ))}
       {/* the query goes down into Algeon */}
-      {sketchLine('loop:b-g', B.cx, B.y + B.h + 2, B.cx, G.y - 2, edge)}
-      {sketchHead('loop:b-g:head', B.cx, G.y, 'down', edge)}
-      {olap && sketchHead('loop:b-g:back', B.cx, B.y + B.h, 'up', edge)}
+      {drawLine(B.cx, B.y + B.h + 2, B.cx, G.y - 2, edge)}
+      {arrowHead(B.cx, G.y, 'down', edge)}
+      {olap && arrowHead(B.cx, B.y + B.h, 'up', edge)}
       {labelAlgeon.map((line, j) => (
         <text key={`la-${j}`} x={B.cx + 12} y={(B.y + B.h + G.y) / 2 + LABEL.size * 0.36 + (j - (labelAlgeon.length - 1) / 2) * LABEL.lh}
           fontSize={LABEL.size} fontFamily={SANS} fill={COLOR.muted}>
@@ -465,23 +448,23 @@ export function AgentLoopFigure({caption, olap = false}: {caption?: React.ReactN
         </text>
       ))}
       {/* everything else goes to the OLAP engine */}
-      {olap && sketchPath('loop:b-o', olapEdge, edge)}
-      {olap && sketchHead('loop:b-o:head', A.cx, O.y, 'down', edge)}
-      {olap && sketchHead('loop:b-o:back', elbowX, B.y + B.h, 'up', edge)}
+      {olap && drawPath(olapEdge, edge)}
+      {olap && arrowHead(A.cx, O.y, 'down', edge)}
+      {olap && arrowHead(elbowX, B.y + B.h, 'up', edge)}
       {olap && labelOlap.map((line, j) => (
         <BackedLabel key={`lo-${j}`} x={(A.cx + elbowX) / 2} y={elbowY - 14 - (labelOlap.length - 1 - j) * LABEL.lh} text={line} />
       ))}
       {/* Algeon reads the lakehouse */}
-      {sketchLine('loop:g-l', G.x - 2, row2Cy, L.x + L.w + 2, row2Cy, edge)}
-      {sketchHead('loop:g-l:head', L.x + L.w, row2Cy, 'left', edge)}
+      {drawLine(G.x - 2, row2Cy, L.x + L.w + 2, row2Cy, edge)}
+      {arrowHead(L.x + L.w, row2Cy, 'left', edge)}
       <BackedLabel x={(L.x + L.w + G.x) / 2} y={row2Cy - 14} text="KvikIO" />
       {/* the OLAP engine reads the same tables */}
-      {olap && sketchLine('loop:o-l', O.x + O.w + 2, row2Cy, L.x - 2, row2Cy, edge)}
-      {olap && sketchHead('loop:o-l:head', L.x, row2Cy, 'right', edge)}
+      {olap && drawLine(O.x + O.w + 2, row2Cy, L.x - 2, row2Cy, edge)}
+      {olap && arrowHead(L.x, row2Cy, 'right', edge)}
       {olap && <BackedLabel x={(O.x + O.w + L.x) / 2} y={row2Cy - 14} text="same tables" />}
       {/* rows and diagnostics return to the agent */}
-      {!olap && sketchPath('loop:rail', rail, {...edge, dashed: true})}
-      {!olap && sketchHead('loop:rail:head', A.cx, A.y + A.h, 'up', edge)}
+      {!olap && drawPath(rail, {...edge, dashed: true})}
+      {!olap && arrowHead(A.cx, A.y + A.h, 'up', edge)}
       {!olap && (
         <text x={(A.cx + Gcx) / 2} y={railY + LABEL.lh} fontSize={LABEL.size} fontFamily={SANS}
           textAnchor="middle" fill={COLOR.muted}>
@@ -507,7 +490,7 @@ export interface TitleShareRecord {
   barbie_pct_july_august: number;
 }
 
-const SHARE_LABEL: FontSpec = {size: 13, lh: 18, face: 'sans'};
+const SHARE_LABEL: FontSpec = {size: 13, lh: 18};
 const SHARE_ROW_H = 30;
 const SHARE_DOT_R = 5;
 const SHARE_PLOT_W = 360;
@@ -537,10 +520,9 @@ export function BarbieTitleShareFigure({records, caption}: {records: TitleShareR
   const svgH = axisY + LABEL.lh + 8 + EDGE;
   const svgW = plotX + SHARE_PLOT_W + 56 + EDGE;
   const x = (value: number) => plotX + (value / axisMax) * SHARE_PLOT_W;
-  const edge = {stroke: INK, strokeWidth: EDGE_W};
 
   return (
-    <Figure caption={caption} svgW={svgW} svgH={svgH} minW={440} center
+    <Figure caption={caption} svgW={svgW} svgH={svgH} center
       ariaLabel={`For each brand, the share of likes on listings whose name contains Barbie in May-June and in July-August 2023. ${
         rows.map((r) => `${r.brand_name}: ${pct(r.barbie_pct_may_june)} to ${pct(r.barbie_pct_july_august)}`).join('; ')}.`}>
       <text x={EDGE + 8} y={EDGE + 14} fontSize={HEAD.size} letterSpacing={`${HEAD.track}em`} fill={COLOR.muted}>
@@ -568,7 +550,7 @@ export function BarbieTitleShareFigure({records, caption}: {records: TitleShareR
           </text>
         </g>
       ))}
-      {sketchLine('share:axis', plotX, axisY, plotX + SHARE_PLOT_W, axisY, {stroke: COLOR.border, strokeWidth: 1, roughness: 0.5})}
+      {drawLine(plotX, axisY, plotX + SHARE_PLOT_W, axisY, {stroke: COLOR.border, strokeWidth: 1})}
       {rows.map((r, i) => {
         const cy = top + i * SHARE_ROW_H + SHARE_ROW_H / 2;
         const xb = x(r.barbie_pct_may_june);
@@ -580,8 +562,8 @@ export function BarbieTitleShareFigure({records, caption}: {records: TitleShareR
               textAnchor="end" fill={COLOR.fg}>
               {r.brand_name}
             </text>
-            {xa - xb > SHARE_DOT_R * 2 && sketchLine(`share:${r.brand_name}`, xb + SHARE_DOT_R, cy, xa - SHARE_DOT_R, cy,
-              {stroke: COLOR.muted, strokeWidth: 1.6, roughness: 0.4})}
+            {xa - xb > SHARE_DOT_R * 2 && drawLine(xb + SHARE_DOT_R, cy, xa - SHARE_DOT_R, cy,
+              {stroke: COLOR.muted, strokeWidth: 1.6})}
             <circle cx={xb} cy={cy} r={SHARE_DOT_R} fill={COLOR.surface} stroke={INK} strokeWidth={EDGE_W} />
             <circle cx={xa} cy={cy} r={SHARE_DOT_R + 1} fill={COLOR.surface} />
             <circle cx={xa} cy={cy} r={SHARE_DOT_R} fill={INK} />

@@ -5,13 +5,13 @@ description: Build and run the algeon-server Flight SQL endpoint, then connect w
 
 # Flight SQL Server
 
-Run the standalone server when clients access Algeon over a remote Arrow Flight
-SQL endpoint. The server initializes a shared GPU backend, installs cuGraph,
-cuVS, and cuML UDTFs across all sessions (cuGraph can be
-[disabled in configuration](./configuration.mdx#gpu-sql-udtfs)),
-and returns Arrow record batches to ADBC and Flight SQL clients. Its
-embeddable implementation and public API live in
-`algeon_datafusion::server`; `crates/algeon-server` is the standalone launcher.
+Use the standalone server to query Algeon from ADBC or Flight SQL clients.
+Clients receive Arrow record batches. Sessions share a GPU backend and register
+cuGraph, cuVS and cuML table functions by default. You can
+[disable cuGraph](./configuration.mdx#gpu-sql-udtfs).
+
+To embed the server, use `algeon_datafusion::server`. The standalone launcher
+is in `crates/algeon-server`.
 
 ## Run the published image {/* #run-the-published-image */}
 

@@ -1,7 +1,7 @@
 import React, {useState} from 'react';
 import {BackedLabel, Box, COLOR, Figure, LABEL, TONE, textWidth} from './Diagram';
 import type {DiagramNode, Tone} from './Diagram';
-import {SANS, sketchLine, sketchRoundRect} from './sketch';
+import {SANS, arrowHead, drawFrame, drawLine, drawPath} from './svg';
 import styles from './styles.module.css';
 
 export type Point = [number, number];
@@ -36,10 +36,10 @@ export function Arrow({id, points, dashed = false, arrowhead = true}: {
     );
   }
   path.push(`L ${end[0]} ${end[1]}`);
-  return <g data-connector={id} fill="none" stroke={COLOR.fg} strokeWidth={1.4}
-    strokeLinecap="round" strokeLinejoin="round">
-    <path d={path.join(' ')} strokeDasharray={dashed ? '5 5' : undefined} />
-    {arrowhead && <path d="M -7 -4 L 0 0 L -7 4" transform={`translate(${end[0]} ${end[1]}) rotate(${angle})`} />}
+  const edge = {stroke: COLOR.muted, dashed};
+  return <g data-connector={id}>
+    {drawPath(path.join(' '), edge)}
+    {arrowhead && arrowHead(end[0], end[1], angle, edge)}
   </g>;
 }
 
@@ -66,17 +66,17 @@ export function Region({x, y, w, h, label, tone = 'plain', labelOffset = 14}: {
 }) {
   return <g>
     <rect x={x} y={y} width={w} height={h} rx={16} fill={TONE[tone]} opacity={0.05} />
-    {sketchRoundRect(`guide-region:${label ?? `${x}:${y}`}`, x, y, w, h, 16,
+    {drawFrame(x, y, w, h, 16,
       {stroke: TONE[tone], strokeWidth: 1, dashed: true})}
     {label ? <Label x={x + labelOffset} y={y + 22}>{label}</Label> : null}
   </g>;
 }
 
-export function GuideFigure({height, width = 800, minWidth = 640, maxWidth = 680, label, title, caption, children}: {
-  height: number; width?: number; minWidth?: number; maxWidth?: number;
+export function GuideFigure({height, width = 800, maxWidth = 680, label, title, caption, children}: {
+  height: number; width?: number; maxWidth?: number;
   title?: string; label: string; caption: React.ReactNode; children: React.ReactNode;
 }) {
-  return <Figure svgW={width} svgH={height} minW={minWidth} maxW={maxWidth} ariaLabel={label} title={title} caption={caption} center>
+  return <Figure svgW={width} svgH={height} maxW={maxWidth} ariaLabel={label} title={title} caption={caption} center>
     {children}
   </Figure>;
 }
@@ -186,7 +186,7 @@ export function PlanTranslation() {
     return <Box x={x} y={y} w={296} h={76} node={{name, note, tone}}
       selected={selected === id} onSelect={() => select(id)} />;
   }
-  return <Figure title="Grouped aggregate lowering" svgW={800} svgH={744} minW={640} maxW={680} center interactive
+  return <Figure title="Grouped aggregate lowering" svgW={800} svgH={744} maxW={680} center interactive
     ariaLabel="Interactive grouped-sum lowering example. Data flows upward from Parquet. Select a DataFusion operator or native task to inspect its mapping and related observation fields."
     caption="Select a node to inspect its mapping. Data flows upward. The two dashed arrows map the partial and final aggregates to one native aggregate. Host Arrow materialization belongs to the wrapper. Batching and scan-repartition wrappers are omitted."
     panel={<div className={styles.panel} aria-live="polite">
@@ -282,7 +282,7 @@ export function ParquetRead() {
 }
 
 export function StorageRoutes() {
-  return <GuideFigure title="Storage payload routes" width={960} minWidth={768} maxWidth={816} height={640}
+  return <GuideFigure title="Storage payload routes" width={960} maxWidth={816} height={640}
     label="Payload routes for a PCIe-attached GPU. Default local compatibility path: NVMe file, POSIX read to pinned host bounce buffer, PCIe copy to VRAM. Conditional GDS path: storage DMA through cuFile to GPU memory. S3 path: HTTP range request through libcurl host buffers, copy to pinned host staging, PCIe copy to VRAM. cuObject path, drawn dashed and not yet supported by Algeon: an object server with cuObject writes the payload by RDMA over InfiniBand or RoCE into a registered VRAM buffer. Each route occupies one horizontal row."
     caption="The diagram shows a PCIe-attached GPU. Payload ends in VRAM; metadata and I/O submission remain on the CPU. The GDS row requires a supported and configured direct path. The dashed cuObject row shows a route Algeon does not support yet.">
 
@@ -293,7 +293,7 @@ export function StorageRoutes() {
       'S3 · cuObject RDMA · not yet supported',
     ].map((label, i) => <g key={label}>
       <Label x={24} y={28 + i * 160}>{label}</Label>
-      {i > 0 && sketchLine(`io:divider-${i}`, 24, i * 160 - 8, 936, i * 160 - 8,
+      {i > 0 && drawLine(24, i * 160 - 8, 936, i * 160 - 8,
         {stroke: COLOR.border, dashed: true})}
     </g>)}
     <Arrow id="io:posix" points={[[184, 96], [512, 96]]} />
@@ -358,7 +358,7 @@ export function ColumnLayout() {
     <Label x={24} y={296}>Unread column</Label>
     {cells(['7', '9', '7', '2'], 256, 'plain', cellW, true)}
     <Label x={488} y={320} textAnchor="middle">Skipped in projection · 0 bytes read from this buffer</Label>
-    {sketchLine('layout:strings', 24, 344, 776, 344, {stroke: COLOR.border, dashed: true})}
+    {drawLine(24, 344, 776, 344, {stroke: COLOR.border, dashed: true})}
     <Label x={24} y={388}>status offsets · INT32</Label>
     <Label x={24} y={408}>5 offsets for 4 strings</Label>
     {cells(['0', '4', '8', '12', '20'], 368, 'bridge', 96)}
@@ -408,7 +408,7 @@ export function StreamSchedule({parallel = false}: {parallel?: boolean}) {
     </GuideFigure>;
   }
 
-  return <GuideFigure width={960} minWidth={800} maxWidth={960} height={656}
+  return <GuideFigure width={960} maxWidth={960} height={656}
     label="Two execution lanes in one query, arranged by execution order from left to right. The CPU coordinator dispatches lane jobs and waits for readiness. GPU lane B finishes chunk 2 before lane A finishes chunk 1. The coordinator observes Event 1, commits chunk 1, then observes the already completed Event 2 and commits chunk 2. It submits the final merge on the root CUDA stream."
     caption="Read left to right across the CPU and GPU rows. In this example, chunk 2 completes first; its partial state waits until chunk 1 can be committed. The coordinator calls cudaEventSynchronize before each commit. Positions show an illustrative order without a timing scale. Lane jobs record their events after GPU submissions and return their execution-job permits while GPU work may continue.">
     <Label x={24} y={24}>One admitted query · shared memory grant</Label>

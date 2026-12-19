@@ -1,7 +1,7 @@
 ---
-title: "Introducing Algeon: Interactive Graph, Vector, and ML Analytics for the Agent's Loop"
+title: "Introducing Algeon: Graph analysis, vector search and machine learning in SQL"
 sidebar_label: "Introducing Algeon"
-description: "Follow a marketplace investigation to see how Algeon combines SQL with GPU graph, vector, and ML algorithms, supports follow-up queries, and fits beside existing lakehouse engines."
+description: "An agent ranks brands by changes in affinity with Barbie fans across 1.27 billion marketplace events. We check the ranking against product titles and other brands."
 slug: introducing-algeon
 date: 2026-10-15
 tags: [announcement]
@@ -28,43 +28,30 @@ export const nyx = listingCheck.records.find(row => row.brand_name === 'NYX');
 export const swift = listingCheck.records.find(row => row.brand_name === 'Taylor Swift');
 export const nyxListing = listingCheck.listing_records.find(row => row.brand_name === 'NYX');
 
-Which brands moved toward Barbie's audience around the July 2023 film release?
-An agent put that question to Algeon over Arrow Flight SQL, using
-[MerRec](/guides/datasets/merrec), a dataset of 1.27 billion marketplace events.
-The query compared brand affinity in May-June with July-August. Primark and
-AMC appeared near the top, alongside the cosmetics brand NYX in first place
-and Taylor Swift in fifth. What could explain those changes?
+Which brands gained the most affinity with Barbie fans around the film's
+July 2023 release? An agent queried [MerRec](/guides/datasets/merrec), a dataset
+of 1.27 billion marketplace events, over Arrow Flight SQL. The cosmetics brand
+NYX ranked first and Taylor Swift fifth. Did Barbie merchandise explain either result?
 {/* truncate */}
 
-Algeon runs graph, vector, and machine-learning algorithms as table functions
-inside SQL. Each function takes rows from a subquery and returns rows for the
-rest of the query to use. In this investigation, SQL selected the likes,
-graph algorithms measured brand affinity, and a final join attached brand
-names to the ranking.
-
-The ranking also raised questions that needed different SQL. An endpoint
-built to return brand rankings might accept a new date range or seed brand,
-but checking the titles of liked products requires another query. With
-Algeon, an agent or analyst can express that follow-up through the SQL
-interface, using the tables and functions available to the session.
+Algeon runs graph algorithms, vector search and machine learning as SQL table
+functions. For the ranking, SQL selected likes, graph algorithms measured
+brand affinity and a join attached brand names. To check the merchandise
+explanation, we could query product titles through the same interface.
 
 ## Replacing glue code with in-plan UDTFs
 
-A workflow built from separate SQL and graph tools often exports the selected
-rows, constructs a graph in application code, runs an algorithm, and imports
-the scores for another join. Algeon's user-defined table functions (UDTFs)
-put these dependencies in the query plan. The query author supplies the
-input relations and algorithm parameters; the engine executes the operators
-and manages their memory.
+With separate SQL and graph tools, an application often exports rows, builds
+a graph, runs an algorithm and imports the scores for another join. In Algeon,
+you pass a subquery and algorithm parameters to a user-defined table function
+(UDTF). The engine runs the operations and manages their memory.
 
 <GlueVsPlanFigure
-  caption={<>A table function accepts the rows selected by SQL and returns
-  rows that downstream joins and aggregations can use. The application
-  does not need to export and reimport each intermediate result.</>}
+  caption="Joins and aggregations can use the rows returned by a table function in the same query."
 />
 
-For the Barbie query, each period has a graph connecting shoppers to the
-brands they liked. Personalized PageRank starts from the Barbie vertex and
+We built two graphs connecting shoppers to the brands they liked, one for
+May and June and one for July and August. Personalized PageRank starts from the Barbie vertex and
 scores connections through that graph. Dividing each score by ordinary
 PageRank adjusts for the brand's overall graph score. We call this ratio
 its affinity to Barbie's audience.
@@ -76,8 +63,6 @@ includes the weeks leading up to the release. The SQL preview ends after
 the four graph calls.
 
 <CodeBlock language="sql" previewBefore="), fans AS (">{barbie.sql}</CodeBlock>
-
-The ranking put NYX first, followed by AMC, Primark, ALDO, and Taylor Swift.
 
 <Table>
 <thead><tr><th>Brand</th><th>May-June affinity</th><th>July-August affinity</th><th>Change</th></tr></thead>
@@ -145,14 +130,12 @@ The Hot Wheels and Nike reruns took
 {seconds(controls.hot_wheels.median_elapsed_s_after_first)} and
 {seconds(controls.nike.median_elapsed_s_after_first)} seconds respectively,
 using medians after the first run. The [full investigation](/guides/datasets/merrec#barbie)
-contains the follow-up SQL and all result rows. The checks support some
-explanations and leave Taylor Swift's rise unresolved. Investigating that
-connection would require another question and another query.
+contains the follow-up SQL and all result rows. Taylor Swift's rise remains
+unexplained.
 
 ## Chaining multiple algorithms in one query
 
-The Barbie investigation changed the query as new questions arose. A single
-question can also require several algorithms. To select 5,000 shoppers for
+To select 5,000 shoppers for
 a Pokemon promotion, the [campaign query](/guides/datasets/merrec#audience-funnel)
 combines graph affinity, vector similarity, and model scores.
 
@@ -168,8 +151,8 @@ counts how many bought Pokemon products in the following two months.
   can be changed in that query.</>}
 />
 
-For comparison, the model also ranks all eligible shoppers and those who
-previously viewed a Pokemon listing. Each pool contributes its top 5,000.
+The query compares that shortlist with two others: the top 5,000 among all
+eligible shoppers and the top 5,000 who previously viewed a Pokemon listing.
 
 <Table>
 <thead><tr><th>Candidate pool</th><th>Shortlist size</th><th>Bought Pokemon in Sep-Oct</th></tr></thead>
@@ -180,10 +163,10 @@ previously viewed a Pokemon listing. Each pool contributes its top 5,000.
 ].map(({stage, label}) => <tr key={stage}><td>{label}</td><td>{byStage[stage].shoppers.toLocaleString('en-US')}</td><td>{byStage[stage].pokemon_buyers_sep_oct}</td></tr>)}</tbody>
 </Table>
 
-The graph-or-taste shortlist contained
+The combined graph and vector shortlist included
 {byStage[8].pokemon_buyers_sep_oct - byStage[7].pokemon_buyers_sep_oct} more
-later buyers than the previous-viewer shortlist. Its candidates need not
-have viewed a Pokemon listing before September. This is a historical
+shoppers who later bought Pokemon items than the shortlist based on prior views.
+The combined list didn't require a previous view. This is a historical
 comparison; an online randomized trial would be needed to measure whether
 sending the promotion caused additional purchases.
 
@@ -269,20 +252,22 @@ against those Parquet files.
   application for evaluation and follow-up questions.</>}
 />
 
-This arrangement requires data preparation. The examples use local Parquet
-copies on the GPU host. Algeon does not provide Trino or ClickHouse
-connectors, and it does not resolve Iceberg snapshots from table metadata.
-Adapters for query engines other than DataFusion are not planned. The
-current storage and execution limits are listed below.
+These examples use local Parquet copies on the GPU host. Algeon does not
+provide Trino or ClickHouse connectors. The [roadmap](/reference/roadmap)
+excludes adapters for engines other than DataFusion.
 
 ## Known gaps
 
+The table describes the October 2026 runs. For current support, see
+[Iceberg catalogs](/integration#iceberg-support), [object storage](/design/data-path#object-storage-and-libcurl)
+and [aggregate spill to host memory](/design/admission#host-spill).
+
 <Table>
-<thead><tr><th>Gap</th><th>Today</th><th>Planned</th></tr></thead>
+<thead><tr><th>Gap</th><th>At publication</th><th>Plans at publication</th></tr></thead>
 <tbody>
-<tr><td style={{whiteSpace: 'nowrap'}}>Object storage reads</td><td>No GPU-direct RDMA from the major cloud providers. The runs in this post stage working sets on local NVMe attached to the GPU host, and file reads route through KvikIO in compatibility mode with pinned host bounce buffers. Keeping local copies is an operational trade-off for a lakehouse setup.</td><td>GDS and cuObject reads from shared object storage, <Link to="/reference/roadmap#longer-term">longer term</Link></td></tr>
-<tr><td style={{whiteSpace: 'nowrap'}}>Lakehouse table formats</td><td>Algeon reads standalone Parquet files and resolves no Iceberg metadata, manifest lists, or snapshot histories.</td><td>Managed Iceberg tables, <Link to="/reference/roadmap#mid-term">mid term</Link></td></tr>
-<tr><td style={{whiteSpace: 'nowrap'}}>One GPU, no spill</td><td>A query runs on one GPU. Independent queries can run on different devices, but a working set larger than its grant fails with an allocation error, and graph construction and algorithm scratch space count toward that grant.</td><td>Disk spilling through cuCascade and multi-GPU execution, <Link to="/reference/roadmap#longer-term">longer term</Link></td></tr>
+<tr><td>Object storage reads</td><td>No direct RDMA from cloud object storage. KvikIO read local NVMe files in compatibility mode through pinned host buffers.</td><td>GDS and cuObject reads from shared object storage, <Link to="/reference/roadmap#longer-term">longer term</Link></td></tr>
+<tr><td>Lakehouse table formats</td><td>Standalone Parquet files only. The engine did not resolve Iceberg metadata, manifests or snapshots.</td><td>Managed Iceberg tables, <Link to="/reference/roadmap#mid-term">mid term</Link></td></tr>
+<tr><td>One GPU, no spill</td><td>Independent queries could run on different devices. Each query had to fit its grant, including graph construction and scratch space.</td><td>Disk spilling through cuCascade and multi-GPU execution, <Link to="/reference/roadmap#longer-term">longer term</Link></td></tr>
 <tr><td style={{whiteSpace: 'nowrap'}}>Per-query artifacts</td><td>Vector indexes, graph topologies, and fitted models are built per execution, and forest inference reads its model file during planning for each statement. A bounded server can retain constructed graphs across calls for a subset of algorithms.</td><td>Persistent cross-query artifacts in a future release</td></tr>
 <tr><td style={{whiteSpace: 'nowrap'}}>GPU relational coverage</td><td>A subset of SQL and of Arrow types. Nested and binary types and most list shapes stay on the CPU path.</td><td>The <Link to="/reference/native-sql-support">native SQL reference</Link> lists supported operators and type mappings</td></tr>
 </tbody>
@@ -290,20 +275,12 @@ current storage and execution limits are listed below.
 
 ## Next
 
-The Barbie investigation illustrates the workflow Algeon supports today.
-A graph ranking led to a product-title check and comparisons with other
-seed brands, all expressed through SQL. Some results gained supporting
-evidence; Taylor Swift remained a question for further investigation.
-The campaign example extended that interface to graph, vector, and model
-operations within one query. A [later post](/blog/decision-model-in-the-loop)
-puts a decision model's answers back into the bridges and brand twins
-queries and checks the rebuilt rankings against controls.
+In a [follow-up post](/blog/decision-model-in-the-loop), we use a model to
+classify catalog entries, rebuild a brand graph and check how the ranking changes.
 
-Algeon is available to try when the required data can be staged as Parquet
-and the query fits on one GPU. Running it currently requires Linux, an
-NVIDIA GPU, and a [source build](/build/from-source). Start with the
+To try Algeon on Linux with an NVIDIA GPU, use the
+[server image](/build/docker#run-the-published-image) or
+[build from source](/build/from-source). Follow the
 [MerRec setup](https://github.com/algeon-dev/algeon/blob/main/fixture/demo/merrec/scripts/scale/README.md)
-to reproduce these queries and measurements. The [development plan](/reference/roadmap)
-includes closer sizing of memory grants and packaged releases that remove
-the native build requirement. Issues and operator coverage requests are
-tracked on [GitHub](https://github.com/algeon-dev/algeon/issues).
+to reproduce the queries and measurements. Report issues or request operator
+support on [GitHub](https://github.com/algeon-dev/algeon/issues).

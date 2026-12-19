@@ -6,15 +6,15 @@ description: Focused development checks, the local pre-merge gate, failure rerun
 
 # Tests
 
-Use the [targeted edit loops](#targeted-edit-loops) during development and
-the [full gate](#the-full-gate) for pre-merge validation or an explicit
-request; documentation-only changes need no Cargo or GPU checks. GPU checks
-run locally. GitHub Actions runs only the
-[native-free checks](#native-free-checks), because hosted runners have no
-NVIDIA GPU. Test placement is
-defined in
+Run [targeted checks](#targeted-edit-loops) during development. Reserve the
+[full gate](#the-full-gate) for pre-merge validation or an explicit request.
+Documentation-only changes need no Cargo or GPU checks.
+
+Run GPU checks locally. GitHub Actions runs only the
+[native-free checks](#native-free-checks) because hosted runners have no
+NVIDIA GPU. For test placement, see
 [Test layout](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#test-layout).
-Script maintainers use the
+For validation scripts, see the
 [harness reference](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md).
 
 Before running Cargo checks:

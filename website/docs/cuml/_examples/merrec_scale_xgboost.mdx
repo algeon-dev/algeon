@@ -1,39 +1,43 @@
 import CodeBlock from '@theme/CodeBlock';
+import QueryDetails from '@site/src/components/datasets/QueryDetails';
+import capture from '@site/static/data/merrec-scale-propensity-xgboost.json';
+import ResultTable from '@site/src/components/datasets/ResultTable';
 
 export const sql = capture.sql.replaceAll(', LN(', ',\n      LN(');
-import capture from '@site/static/data/merrec-scale-propensity-xgboost.json';
-import Table from '@site/src/theme/MDXComponents/Table';
+export const result = capture.records[0];
 
-The recent-purchase rule selects the 55,404 shoppers who bought in the
-previous 30 days. The model list keeps the same number of highest-scoring
-shoppers, and the query counts September buyers in each list.
+**The model identified 1,980 more September buyers** than the rule that
+selects shoppers who bought in the previous 30 days. Both lists contain
+55,404 shoppers. Here a purchase of any brand counts.
 
 The model was trained before the query on features preceding August 1, 2023,
 with purchases in the next 30 days as labels. Training and model review are
 separate preparation steps; SQL loads `propensity_xgb.json` for inference.
 
-The earlier `test` CTE computes ten activity and price features from June to August,
-retains shoppers with at least 20 views, and attaches the September outcome.
-The visible query segment below scores those features, ranks shoppers, and evaluates both budget allocations.
+The `test` CTE computes ten activity and price features from June to August,
+keeps shoppers with at least 20 views and attaches the September outcome.
 
+<QueryDetails title="compare model scores with recent purchases">
 <CodeBlock language="sql" className="no-collapse" folds={[
   {to: 'scores AS (', label: 'the test relation: ten activity and price features and the September outcome'},
 ]}>{sql}</CodeBlock>
+</QueryDetails>
 
 The evaluation contains 2,017,739 eligible shoppers and 38,925 September buyers.
 
-<Table>
-<thead><tr><th>Selection</th><th>Shoppers</th><th>Later buyers</th><th>Purchase rate</th></tr></thead>
-<tbody>{[
-  ['Highest model scores, 1% budget', capture.records[0].top_1pct, capture.records[0].model_top_1pct_buyers],
-  ['Highest model scores, rule-sized budget', capture.records[0].rule_size, capture.records[0].model_rule_size_buyers],
-  ['Bought in previous 30 days', capture.records[0].rule_size, capture.records[0].rule_buyers],
-].map(([label, shoppers, buyers]) => <tr key={label}><td>{label}</td><td>{shoppers.toLocaleString('en-US')}</td><td>{buyers.toLocaleString('en-US')}</td><td>{(buyers / shoppers * 100).toFixed(1)}%</td></tr>)}</tbody>
-</Table>
+<ResultTable columns={['Selection', 'Shoppers', 'Later buyers', 'Purchase rate']}
+  rows={[
+    ['Top 1% by model score', result.top_1pct, result.model_top_1pct_buyers],
+    ['Top scores at the same list size as the rule', result.rule_size, result.model_rule_size_buyers],
+    ['Bought in previous 30 days', result.rule_size, result.rule_buyers],
+  ].map(([label, shoppers, buyers]) => [
+    label,
+    shoppers.toLocaleString('en-US'),
+    buyers.toLocaleString('en-US'),
+    `${(buyers / shoppers * 100).toFixed(1)}%`,
+  ])} />
 
-At equal list size, the model includes 1,980 more observed buyers than the
-recent-purchase rule. The smaller model list has higher precision but reaches
-fewer buyers.
+The top 1% list has higher precision but reaches fewer buyers.
 
 Prices use the latest retained item attributes, which also applies to training.
 

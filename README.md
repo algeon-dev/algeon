@@ -1,7 +1,7 @@
 <p align="center">
   <img src="website/static/img/algeon-logo.png" alt="Algeon" width="420">
   <br>
-  <em>Compose algorithms with SQL.</em><br><br>
+  <em>Graph algorithms, vector search and machine learning in SQL</em><br><br>
   <a href="https://algeon.dev">Website</a> |
   <a href="https://algeon.dev/build">Build</a> |
   <a href="https://docs.rs/algeon-datafusion">API Docs</a>
@@ -9,80 +9,77 @@
 
 ---
 
-Algeon (`/ˈæl.dʒi.ən/`, "AL-jee-on") is a GPU-accelerated query engine built on
-[Apache DataFusion](https://datafusion.apache.org/). It brings NVIDIA's
+Algeon (pronounced “AL-jee-on”) is a GPU SQL engine built on
+[Apache DataFusion](https://datafusion.apache.org/) for NVIDIA GPUs.
+It exposes
 [cuGraph](https://docs.rapids.ai/api/cugraph/stable/),
 [cuVS](https://docs.rapids.ai/api/cuvs/stable/) and
-[cuML](https://docs.rapids.ai/api/cuml/stable/) algorithms into SQL as table
-functions, alongside [cuDF](https://docs.rapids.ai/api/cudf/stable/) relational
-execution. Subqueries supply algorithm inputs; the results feed joins,
-aggregations or another algorithm within the same SQL statement.
-To learn more about Algeon and see it in action, read
-[Introducing Algeon](https://algeon.dev/blog/introducing-algeon).
+[cuML](https://docs.rapids.ai/api/cuml/stable/) algorithms as SQL table
+functions and runs supported relational operations on
+[cuDF](https://docs.rapids.ai/api/cudf/stable/).
+
+Pass a subquery to a table function, then join, filter or aggregate the rows
+it returns. You can also pass those rows to another function in the same
+SQL statement.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="website/static/img/intro-flow-dark.png">
-    <img src="website/static/img/intro-flow-light.png" width="100%" alt="A SQL working set passes as a subquery to a GPU UDTF, which returns rows that the same statement joins, filters, aggregates or passes to the next UDTF.">
+    <img src="website/static/img/intro-flow-light.png" width="100%" alt="One query plan: a SQL subquery selects the input rows, a GPU table function runs the algorithm, and SQL uses the result rows.">
   </picture>
 </p>
 
 ## Where Algeon fits
 
-- **Ad-hoc graph, vector and ML pipelines on lakehouse data.** One SQL query
-  selects the input, runs the algorithm and joins the result back. A new
-  pipeline is a new query, with no export scripts.
-  [Examples](https://algeon.dev/guides/datasets).
-- **Analysts and AI agents testing hypotheses.** A question no dashboard
-  tracks needs many follow-up checks with other seeds, filters or controls.
-  The [MerRec case study](https://algeon.dev/guides/datasets/merrec#audience-funnel)
-  compares graph affinity, vector similarity and model scores for selecting
-  a campaign audience.
-- **Backends for agents and data services.** The
+- **Lakehouse queries.** Run algorithms on Parquet data without exporting it
+  to a separate graph or vector database. Servers built with `iceberg` can
+  also read [Iceberg tables](https://algeon.dev/integration#iceberg-support)
+  from supported REST and AWS Glue catalogs.
+- **Exploratory analysis.** Analysts and AI agents can change seeds, filters
+  and comparison groups in SQL. [Introducing Algeon](https://algeon.dev/blog/introducing-algeon)
+  walks through a marketplace example.
+- **Data services.** The
   [Flight SQL server](https://algeon.dev/integration/flight-sql-server)
-  queues concurrent queries, lists its functions in the catalog and returns
-  structured errors a program can act on.
-- **Join- and aggregation-heavy SQL over Parquet.** Supported plan fragments
-  run on cuDF. See the [benchmarks](https://algeon.dev/reference/benchmarks).
-- **Engines built on DataFusion.** Algeon adds GPU execution and the
-  algorithm functions to an existing
-  [DataFusion session](https://algeon.dev/integration/datafusion-session);
-  operators it does not support stay on the CPU.
+  queues concurrent queries, lists available functions and returns structured errors.
+- **Parquet joins and aggregations.** Compare cuDF and CPU execution in the
+  [benchmarks](https://algeon.dev/reference/benchmarks).
+- **Rust applications.** Add GPU execution and table functions to an existing
+  [DataFusion session](https://algeon.dev/integration/datafusion-session).
 
-**Not a fit yet:** working sets larger than one GPU's memory, sources other
-than Parquet, and long-lived vector indexes or models. See
-[scope and non-goals](https://algeon.dev/#scope).
-Inputs, intermediate results and algorithm scratch space count toward the
-query's GPU memory limit.
-Lakehouse catalog integrations (WIP).
+**Limits:** Each query uses one GPU. Inputs, intermediate results and
+algorithm scratch space share a fixed GPU memory budget. GPU scans are
+read-only and limited to Parquet. Vector indexes and models fitted in a
+query last only for that query. See [scope and non-goals](https://algeon.dev/#scope).
 
 ## Getting started
 
-Algeon requires Linux and a supported NVIDIA GPU.
+Algeon requires Linux and a supported NVIDIA GPU. Check the
+[Docker host requirements](https://algeon.dev/build/docker#run-the-published-image),
+then start the Flight SQL server from a directory containing Parquet files:
 
-- **Try the server image:** serve the Parquet files in the current directory
-  as tables:
+```bash
+docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
+  -v "$PWD:/data:ro" ghcr.io/algeon-dev/algeon-server
+```
 
-  ```bash
-  docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
-    -v "$PWD:/data:ro" ghcr.io/algeon-dev/algeon-server
-  ```
+The server registers each top-level Parquet file or directory of Parquet
+files as a table. For example, `events.parquet` becomes `events`. The command
+exposes the server only on `127.0.0.1:50051`, with authentication disabled.
+Follow the [client quickstart](https://algeon.dev/integration/flight-sql-server#quickstart)
+to run PageRank on four vertices without downloading a dataset.
 
-  Check the [host requirements and supported GPUs](https://algeon.dev/build/docker#run-the-published-image),
-  then submit a query with the
-  [client quickstart](https://algeon.dev/integration/flight-sql-server#quickstart).
-- **Build a SQL server:** check the
-  [prerequisites](https://algeon.dev/build/prerequisites) and follow the
-  [Flight SQL server build steps](https://algeon.dev/build#run-as-a-flight-sql-server),
-  then submit a query with the
-  [client quickstart](https://algeon.dev/integration/flight-sql-server#quickstart).
-- **Embed in Rust:** follow the
-  [DataFusion session guide](https://algeon.dev/integration/datafusion-session)
-  for dependencies, native library setup and a query example.
+To build from source, check the [prerequisites](https://algeon.dev/build/prerequisites),
+then [build the server](https://algeon.dev/build#run-as-a-flight-sql-server)
+or [embed Algeon in Rust](https://algeon.dev/integration/datafusion-session).
 
 ## An algorithm in SQL
 
-Explore related research beyond BERT's direct references:
+**Which papers rank highest in BERT's citation network after excluding BERT
+and its direct references?**
+
+[Start the citation demo server](https://algeon.dev/integration/flight-sql-server#start-the-citation-demo-server)
+to register `papers` and `citation_edges`. The dataset has two BERT records
+with the same title, so the seed view selects the 2018 paper by year.
 
 ```sql
 CREATE OR REPLACE VIEW bert_seed AS
@@ -104,84 +101,84 @@ LIMIT 5;
 ```
 
 | year | title | ppr |
-|---|---|---|
+|---:|---|---:|
 | 1983 | A Maximum Likelihood Approach to Continuous Speech Recognition | 0.003127 |
 | 2003 | A neural probabilistic language model | 0.002984 |
 | 1997 | Long short-term memory | 0.002392 |
 | 2014 | Adam: A Method for Stochastic Optimization | 0.002358 |
 | 1990 | A statistical approach to machine translation | 0.002344 |
 
-Personalized PageRank runs over
-[45.6 million citation edges](https://algeon.dev/guides/datasets/citation-network)
-on the GPU.
-SQL joins the scores to paper titles and excludes BERT and its direct references.
-[Run this example](https://algeon.dev/integration/flight-sql-server#start-the-citation-demo-server).
+Personalized PageRank scores the full graph of
+[45.6 million citations](https://algeon.dev/guides/datasets/citation-network)
+on the GPU. The two `NOT EXISTS` clauses filter the **results**, so BERT's
+direct references still contribute to the scores of papers they cite.
 
-Within supported GPU plan fragments, intermediate relations stay in device
-memory between SQL and algorithm stages. An audience campaign analysis
-over the [MerRec dataset](https://algeon.dev/guides/datasets/merrec#audience-funnel)
-computes seed affinity with `cugraph_personalized_pagerank`, identifies
-taste lookalikes with `cuvs_brute_force_knn`, scores candidate shoppers with a
-pretrained forest model through `cuml_forest_predict`, and aggregates conversion
-with standard SQL. [Explore the examples](https://algeon.dev/guides/datasets).
+## Comparing audiences in SQL
 
-## Discover signals, ask new questions
+The [MerRec campaign query](https://algeon.dev/guides/datasets/merrec#audience-funnel)
+compares ways to select 5,000 shoppers for a Pokemon campaign:
 
-Exploratory analysis often starts before the right question is known. Graph
-relationships, vector similarity and model scores can expose signals that
-suggest what to investigate next. An analyst or agent can follow those signals
-by changing seeds, comparing cohorts and testing controls in SQL.
+1. `cugraph_personalized_pagerank` ranks shoppers by their connection to the
+   Pokemon brand in a graph of likes.
+2. `cuvs_brute_force_knn` finds shoppers whose preference vectors are closest
+   to those of previous buyers.
+3. `cuml_forest_predict` scores eligible shoppers with a pretrained XGBoost
+   model. SQL ranks them within each audience and counts later purchases.
 
-Algeon supports this search for "unknown unknowns" by composing GPU algorithms
-with SQL that inspects and tests their results. In the
-[Barbie investigation](https://algeon.dev/guides/datasets/merrec#barbie), changes
-in brand affinity prompted checks of listing names and alternative seed brands.
-Those checks supported some explanations and left other changes unexplained.
+The top 5,000 from the combined graph and vector audiences
+included <!-- capture:merrec-scale-audience-funnel.json:records.7.pokemon_buyers_sep_oct:int -->93
+shoppers who bought a Pokemon item in September or October. The same model's
+top 5,000 across all eligible shoppers
+included <!-- capture:merrec-scale-audience-funnel.json:records.5.pokemon_buyers_sep_oct:int -->30 such buyers.
+
+In the [Barbie analysis](https://algeon.dev/guides/datasets/merrec#barbie),
+both NYX and Taylor Swift gained affinity with Barbie fans. What share of
+each brand's likes went to listings with “Barbie” in the name? From May–June
+to July–August 2023, NYX's share rose from <!-- capture:merrec-barbie-listing-check.json:records.2.barbie_pct_may_june:fixed2 -->1.83%
+to <!-- capture:merrec-barbie-listing-check.json:records.2.barbie_pct_july_august:fixed2 -->30.62%.
+Taylor Swift's stayed below 0.1%. The analysis also repeats the graph query
+with Hot Wheels and Nike as controls.
 
 ## In-process execution
+
+SQL, DataFusion DataFrames and Arrow Flight SQL use the same GPU backend.
+Algeon's physical optimizer replaces selected parts of the DataFusion plan
+with GPU operations. Within a GPU fragment, intermediate rows stay in device
+memory between SQL and algorithm stages. Results return as Arrow record batches.
+
+The default [execution mode](https://algeon.dev/integration/configuration#execution-mode),
+`native_required`, rejects plans that still contain DataFusion CPU operators.
+If GPU execution fails, Algeon returns an error without retrying on the CPU.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="website/static/img/intro-architecture-dark.png">
-    <img src="website/static/img/intro-architecture-light.png" width="100%" alt="A query enters through SQL, DataFrame or Flight SQL. Algeon's optimizer rule picks whole relational candidates for GPU execution, unselected candidates stay on the DataFusion CPU, and results return as Arrow batches. GPU execution reads Parquet from local disk or S3-compatible object storage through KvikIO.">
+    <img src="website/static/img/intro-architecture-light.png" width="620" alt="In native_required mode, Algeon translates the DataFusion plan for GPU execution, reads local or S3-compatible Parquet through KvikIO and returns Arrow batches to the caller.">
   </picture>
 </p>
 
-Queries enter through SQL, DataFusion DataFrames, or Arrow Flight SQL.
-Algeon's DataFusion physical optimizer rule replaces supported plan candidates
-with in-process GPU execution, returning results as standard Arrow batches.
-Unselected candidates execute on the DataFusion CPU path. The
-[design guide](https://algeon.dev/design) follows a query from SQL to GPU
-columns and back.
-
 ## Documentation
 
-- [Demo datasets](https://algeon.dev/guides/datasets): every example runs
-  over a public dataset and is published with its SQL, result rows and
-  query IDs.
+- [Demo datasets](https://algeon.dev/guides/datasets): SQL and saved results
+  for citations, marketplace activity, product reviews and malware classification.
 - [Graph](https://algeon.dev/cugraph), [vector](https://algeon.dev/cuvs) and
-  [machine learning](https://algeon.dev/cuml): the installed UDTFs of each
-  family, their contracts and examples.
-- [Build & Test](https://algeon.dev/build): prerequisites, the native builds,
-  the checks and a Docker image.
-- [Integration](https://algeon.dev/integration): an embedded
-  DataFusion session or the Arrow Flight SQL server, configuration and error
-  handling.
+  [machine learning](https://algeon.dev/cuml): table function inputs, outputs and examples.
+- [Build & Test](https://algeon.dev/build): dependencies, native builds, tests and Docker.
+- [Integration](https://algeon.dev/integration): DataFusion sessions, Flight SQL,
+  configuration and error handling.
 - [Design](https://algeon.dev/design): module boundaries, native lowering,
   memory admission and error ownership.
 
 ## Status
 
 > [!WARNING]
-> Algeon is experimental. APIs and query behavior may change incompatibly.
-> Stability and result verification remain incomplete. Compare outputs
-> against trusted reference results. The
-> [roadmap](https://algeon.dev/reference/roadmap) lists what changes next.
+> Algeon is experimental. Changes to APIs and query behavior may break
+> existing applications. Stability and correctness checks are incomplete.
+> Compare results with a trusted reference. See the
+> [roadmap](https://algeon.dev/reference/roadmap) for planned changes.
 
-GitHub Actions runs only the checks that need no GPU. GPU validation runs
-locally because hosted runners have no NVIDIA GPU, and
-[hardware sponsorships or dedicated GPU runners](.github/workflows/README.md)
-are welcome.
+GitHub Actions runs only checks that need no GPU. We run GPU tests locally
+and welcome [hardware sponsorships or dedicated GPU runners](.github/workflows/README.md).
 
 ## License
 

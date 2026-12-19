@@ -1,11 +1,17 @@
 import CodeBlock from '@theme/CodeBlock';
+import QueryDetails from '@site/src/components/datasets/QueryDetails';
 import timings from '@site/static/data/demo-query-timings.json';
 import CitationEgoGraph from '@site/src/components/graph/CitationEgoGraph';
 import data from '@site/src/components/graph/attentionEgo';
 
-The selected graph contains *Attention is all you need*, its 22 references
-and its 110 most-cited citers in the April 2020 snapshot. The layout shows
-the links among those papers with their titles attached.
+The graph shows *Attention is all you need*, its 22 references and the 110
+most-cited papers that cite it. Of {data.edges.length} citations,
+**{data.edges.filter(edge => !edge.includes('2963403868')).length} connect papers
+other than the Transformer**. Select a node to inspect its neighbors.
+
+<CitationEgoGraph />
+
+<QueryDetails title="select the neighborhood and compute its layout and communities">
 
 <CodeBlock language="sql" className="no-collapse">{`CREATE OR REPLACE VIEW attention_seed AS
 SELECT paper_id FROM papers
@@ -50,20 +56,13 @@ JOIN papers p ON p.paper_id = l.vertex;`}</CodeBlock>
 
 <p className="fineprint">The query took {timings.queries.citation.layout.elapsed_s.toFixed(2)} s.</p>
 
-The saved illustration contains {data.nodes.length} papers and {data.edges.length}
-citation links. Of those links, {data.edges.filter(edge => !edge.includes('2963403868')).length}
-connect papers other than the Transformer seed. The Sigma view supports
-hover, selection, dragging and zoom. Its browser layout also moves nodes,
-so displayed positions are not a fixed plot of a single SQL result.
-
-<CitationEgoGraph />
-
-Every selected paper links to the Transformer by construction. The other
-links, including those involving LSTM and Adam, point to related references
-inside the neighborhood. The saved group names are display annotations.
-
 A fixed `seed` controls initial placement, but parallel force accumulation
 can produce different coordinates across runs. Save coordinates when later
 comparisons need the same positions. The
 [ForceAtlas2 reference](../udtfs/layout/cugraph_force_atlas2.mdx) includes an
 example that reuses a layout as the initial positions for another pass.
+
+</QueryDetails>
+
+The browser adjusts node positions as you explore. Group names are annotations,
+not labels returned by Louvain.

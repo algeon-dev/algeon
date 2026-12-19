@@ -1,15 +1,15 @@
 ---
 sidebar_position: 5
 sidebar_label: Docker
-description: Run the published Algeon Flight SQL server image, or build an image from locally built native artifacts, and smoke-test Flight SQL.
+description: Run the published Flight SQL server image or package a local build, then test the connection.
 ---
 
 # Docker
 
 The published image `ghcr.io/algeon-dev/algeon-server` runs the standalone
-Flight SQL server with cuGraph, cuVS and cuML SQL. Building your own image
-packages the server with the RAPIDS libraries of a local source build, for
-other GPU architectures, other features or a modified checkout.
+Flight SQL server with cuGraph, cuVS and cuML. Build your own image to use
+a different GPU architecture, change features or package a modified server
+with your local RAPIDS libraries.
 
 ## Run the published image
 

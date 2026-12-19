@@ -1,30 +1,27 @@
 ---
 sidebar_position: 9
 title: Roadmap
-description: What Algeon is working on next, what waits for an upstream release or an adopter, and what waits for hardware it does not have.
+description: Planned changes to GPU execution, deployment and SQL support, grouped by priority and dependencies.
 ---
 
 # Roadmap
 
-Algeon is pre-release. The items below are the current order of work, not
-dates. Public APIs will keep changing until the near-term list is done.
-Near-term items depend on nothing outside the project. Mid-term items wait
-for an upstream release, an accepted pull request or an adopter's
-requirements. Longer-term items wait for hardware. Substrait input and adapters for
-engines other than DataFusion are not planned. The
-[overview's scope section](/#scope) lists what else is out of scope by
-choice.
+Algeon is in pre-release. These priorities have no release dates. Expect
+public API changes until the near-term work is complete.
+
+Near-term work has no external dependencies. Mid-term work depends on upstream
+changes or user requirements. Longer-term work needs additional hardware.
+Substrait input and adapters for engines other than DataFusion are
+[out of scope](/#scope).
 
 ## Near term
 
-- Admission grants sized to the plan. Grants are fixed at admission today.
-  A conservative cap leaves VRAM idle and a tight one fails the query. The
-  planned model sizes grants closer to what a plan needs and recovers from a
-  failed allocation inside the query, for more queries per second and more
-  concurrent requests on one device with fewer out-of-memory failures.
+- Size memory grants to the plan and recover from failed allocations within
+  a query. A grant that's too large can leave VRAM idle. A grant that's too
+  small can cause allocation failures. The goal is to run more queries
+  concurrently on one GPU with fewer failures.
 - Packaged releases that deploy without a native build.
-- Public API documentation. The first goal was a working engine; rustdoc for
-  the public surface follows as the APIs settle.
+- Expand rustdoc as the public APIs stabilize.
 - Remove test coverage for retired contracts to reduce test execution times.
 - ClickBench alongside the TPC-H and TPC-DS results.
 - More cuVS and cuML algorithms, driven by user requests.

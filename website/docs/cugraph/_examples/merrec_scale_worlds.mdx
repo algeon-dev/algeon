@@ -1,36 +1,34 @@
 import CodeBlock from '@theme/CodeBlock';
+import QueryDetails from '@site/src/components/datasets/QueryDetails';
 import capture from '@site/static/data/merrec-scale-shopping-worlds.json';
-import Table from '@site/src/theme/MDXComponents/Table';
+import ResultTable from '@site/src/components/datasets/ResultTable';
 
 export const worldOf = brand => capture.records.find(row => row.brand_name === brand).world;
 
-The query groups brands by overlapping audiences, including combinations
-that cross catalog categories. It uses May to October 2023 likes: a fan is a
-distinct shopper who liked a brand.
+**Milwaukee, DeWALT, Ninja and KitchenAid** fall in the same
+{capture.records.find(row => row.brand_name === 'Milwaukee').brands}-brand
+community. Shoppers' likes connect power tools to kitchen appliances across
+catalog categories.
 
-SQL reduces 182,889,825 like events to user-brand pairs and selects the
+SQL reduces 182,889,825 likes from May to October 2023 to distinct shopper–brand pairs and selects the
 5,000 brands with the most fans. Jaccard measures shared audience divided
 by combined audience for each brand pair. Similarities of at least 0.02
 become edges for Leiden. The resulting groups join back to brand names.
 Leiden uses the retained connections and currently ignores edge weights.
 
+<QueryDetails title="group brands by shared fans">
 <CodeBlock language="sql" className="no-collapse">{capture.sql}</CodeBlock>
+</QueryDetails>
 
 The query returns five leading brands for each of
 {new Set(capture.records.map(row => row.world)).size} groups with at least
 15 members. Three selected groups illustrate different audience relationships:
 
-<Table>
-<thead><tr><th>Group</th><th>Brands</th><th>Five brands with the most fans</th></tr></thead>
-<tbody>{['Milwaukee', 'Bandai', 'Chanel'].map(worldOf).map(id => {
-  const rows = capture.records.filter(row => row.world === id);
-  return <tr key={id}><td>{id}</td><td>{rows[0].brands}</td><td>{rows.map(row => row.brand_name).join(', ')}</td></tr>;
-})}</tbody>
-</Table>
-
-The {capture.records.find(row => row.brand_name === 'Milwaukee').brands}-brand
-group places power tools beside kitchen appliances, providing a candidate
-home-project collection to inspect.
+<ResultTable columns={['Group', 'Brands', 'Five brands with the most fans']}
+  rows={['Milwaukee', 'Bandai', 'Chanel'].map(worldOf).map(id => {
+    const rows = capture.records.filter(row => row.world === id);
+    return [`Group ${id}`, rows[0].brands, rows.map(row => row.brand_name).join(', ')];
+  })} />
 
 <div className="fineprint">
 

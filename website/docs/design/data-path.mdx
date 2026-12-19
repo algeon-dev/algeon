@@ -8,14 +8,15 @@ import {ParquetRead, StorageRoutes} from '@site/src/components/design/GuideDiagr
 
 # From Parquet to GPU memory
 
-Parquet scans identify column byte ranges, stage buffers, and decode data into
-GPU VRAM using cuDF and KvikIO. Host staging buffers remain in system RAM.
+The scan identifies the byte ranges it needs from each Parquet file. KvikIO
+reads those bytes and cuDF decodes them into columns in GPU memory. Host
+staging buffers remain in system RAM.
 
 ## Projection and scan pruning
 
 <ParquetRead />
 
-Scans prune unneeded data across multiple granularities:
+Scans can skip entire files, column chunks, row groups or individual rows:
 
 | Unit | How the scan is reduced |
 | --- | --- |

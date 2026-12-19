@@ -2,33 +2,24 @@
 sidebar_position: 1
 slug: /build
 title: Build & Test
-description: What you are building, how the repository fits together, and the order in which the pages of this guide are meant to be followed.
+description: Run the Flight SQL server, build an embedded Rust application or compile and test the full workspace.
 ---
 
 # Build & Test
 
-Algeon sits above a feature-selected GPU stack. Relational execution
-uses RAPIDS cuDF, graph SQL adds cuGraph, vector SQL adds cuVS, and cuML SQL
-adds machine learning algorithms and forest inference. cuGraph and cuML depend
-on the shared cuVS install. A full-feature source build includes all four
-native layers.
+**Flight SQL server.** Run the [published image](./docker.md#run-the-published-image)
+without compiling Algeon, or [build the server from source](#run-as-a-flight-sql-server).
 
-For an application that embeds Algeon, start with
-[DataFusion Session](../integration/datafusion-session.mdx). It links to
-[Building for an Application](./rust-dependency.md) for the native libraries
-the application's Cargo features need and for the loader environment of its
-binary.
+**Rust application.** Start with [DataFusion Session](../integration/datafusion-session.mdx).
+Follow [Building for an Application](./rust-dependency.md) to build the libraries
+your Cargo features require and configure the runtime loader.
 
-To run the Flight SQL server without building anything, use the
-[published image](./docker.md#run-the-published-image). To build the server
-without contributing, follow
-[Run as a Flight SQL server](#run-as-a-flight-sql-server). For repository
-development, follow these pages in order:
+**Repository development.** Follow these guides in order:
 
 1. [Prerequisites](./prerequisites.md): the GPU, compiler, Rust, and
    test-runner environment.
-2. [Building from Source](./from-source.md): one recursive clone, one build
-   shell, the four native builds, the Rust workspace, and the full gate.
+2. [Building from Source](./from-source.md): clone the repository and submodules,
+   configure the shell, then build the native libraries and Rust workspace.
 3. [Tests](./tests.md): focused checks, the local pre-merge gate, and
    acceptance runs.
 4. [Docker](./docker.md): the published server image, and packaging your own
@@ -36,7 +27,7 @@ development, follow these pages in order:
 
 ## Run as a Flight SQL server {/* #run-as-a-flight-sql-server */}
 
-Follow these steps and skip the rest of this guide:
+To build only the server and its dependencies:
 
 1. Check the [CPU requirement](./prerequisites.md#cpu-requirement) and
    install the CUDA toolkit, host compiler, and stable Rust from
@@ -72,6 +63,10 @@ for contributors.
 
 ## The stack
 
+Algeon uses cuDF for relational operations, cuGraph for graph algorithms,
+cuVS for vector operations and cuML for machine learning and forest inference.
+cuGraph and cuML both depend on the same cuVS installation.
+
 The [module ownership map](../design/index.mdx#crates-and-ownership) defines the
 adapter, planning, runtime and engine boundaries. Their native dependencies are
 [`components/cudf`](https://github.com/algeon-dev/algeon/blob/main/components/cudf/README.md),
@@ -92,10 +87,10 @@ automatically. The submodule paths are listed in
 ## Workspace
 
 One root `Cargo.toml` workspace, `Cargo.lock` and `.gitmodules` cover every
-component; there are no component-local workspaces, lockfiles or source
-registries. The root manifest's `default-members` key specifies the primary
-workspace build surface, while the `bench`, `tools`, and `examples` packages
-remain explicit non-default members. Package naming, `publish` fields, the release closure and the shared
+component. Components have no separate workspaces, lockfiles or source
+registries. The root manifest's `default-members` lists the packages Cargo
+builds by default. Select `bench`, `tools` and `examples` explicitly or use
+`--workspace`. Package naming, `publish` fields, the release closure and the shared
 build-support crate follow the
 [workspace and publication contracts](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#workspace-and-publication-contracts).
 Platform and toolchain requirements are in [Prerequisites](./prerequisites.md).
@@ -108,8 +103,7 @@ therefore fetches that revision from GitHub and needs network access to it.
 
 ## Build order
 
-Each step of the full-feature build is one command in
-[Building from Source](./from-source.md):
+For a full build, follow [Building from Source](./from-source.md) in this order:
 
 1. **libcudf and shared RMM**: `scripts/build/build_libcudf.sh` installs into
    `target/native/cudf-install`, the one shared dependency prefix.
@@ -119,8 +113,8 @@ Each step of the full-feature build is one command in
    and cuVS installs, builds in `target/native/cugraph-build`, and installs into
    `target/native/cugraph-install`.
 4. **libcuml**: `scripts/build/build_libcuml.sh` installs cuML and its native dependencies into `target/native/cuml-install` against the shared cuVS and RMM installs.
-5. **Rust workspace**: `cargo build --workspace --all-features`, then the
-   single full gate `bash scripts/check_all.sh`, run bare.
+5. **Rust workspace**: `cargo build --workspace --all-features`. For the full
+   pre-merge checks, run `bash scripts/check_all.sh` without arguments.
 6. **Docker image**: optional. `docker/build-image.sh` stages the release
    binary and the locally built RAPIDS libraries, then builds the runnable
    image from them.

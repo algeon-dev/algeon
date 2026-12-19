@@ -4,7 +4,7 @@ sidebar_label: Overview
 title: Algeon
 hide_title: true
 slug: /
-description: "Compose graph, vector, and machine-learning algorithms through SQL subqueries. An experimental query engine with Apache DataFusion integration, accelerated on NVIDIA GPUs."
+description: "Run graph algorithms, vector search and machine learning in SQL on GPUs. Embed Algeon in Apache DataFusion or connect over Arrow Flight SQL."
 ---
 
 import Link from '@docusaurus/Link';
@@ -13,36 +13,29 @@ import styles from '@site/src/css/homepage.module.css';
 
 <div className={styles.hero}>
 
-# Compose algorithms with SQL.
+# Compose GPU algorithms with <span>SQL.</span>
 
-<p className={styles.lead}>
-  <span>Run graph, vector, and machine-learning algorithms in one SQL query.</span>{' '}
-  <span>Join their results, filter them, and keep querying.</span>
-</p>
+<p className={styles.lead}>Run graph algorithms, vector search and machine learning on GPUs in a single query.</p>
 
 <div className={styles.actions}>
   <Link className="button button--primary" to="/guides/datasets/merrec#barbie">See a SQL example</Link>
-  <Link className="button button--outline button--secondary" to="/build">Build &amp; run</Link>
+  <Link className="button button--outline button--secondary" to="/reference/algorithms">See supported algorithms</Link>
+  <Link to="/build">Build &amp; run</Link>
 </div>
 
 </div>
 
-Algeon is a query engine built on Apache DataFusion. Currently accelerated
-on NVIDIA GPUs, it exposes NVIDIA's cuGraph, cuVS and cuML libraries as SQL
-table functions and runs supported relational operations on cuDF. Analysts and AI
-agents can change algorithm inputs and combine results in SQL as new questions
-emerge. Use it as a Rust library in a DataFusion
-session or connect through Arrow Flight SQL. It runs beside the query engines
-already reading the lakehouse and answers the questions they have no operator
-for. The [design guide](./design/index.mdx) follows a query from
-SQL to GPU columns and back, and [Introducing Algeon](/blog/introducing-algeon)
-describes the motivation and application scenarios.
+Algeon is a query engine built on Apache DataFusion. It exposes
+cuGraph, cuVS and cuML as SQL table functions and runs supported relational
+operations on cuDF. Embed it in a Rust application or connect over Arrow Flight SQL.
+
+See [how a query runs](./design/index.mdx) or read
+[Introducing Algeon](/blog/introducing-algeon) for a marketplace example.
 
 ## Compose algorithms {/* #from-a-question-to-a-working-set */}
 
-Each GPU algorithm is a table function (UDTF) whose input is a subquery. The
-query that uses the result also builds the graph or vectors, so nothing has to
-be loaded into a separate graph or vector database first.
+Pass a subquery to a GPU user-defined table function (UDTF). It returns rows
+you can join, filter or pass to another function in the same query.
 
 <FlowDiagram
   ariaLabel="SQL subquery to GPU UDTF to result rows in the same query."
@@ -63,52 +56,43 @@ be loaded into a separate graph or vector database first.
     },
   ]}
   groups={[{label: 'one SQL query · one physical plan', nodes: ['working-set', 'algorithm', 'rows']}]}
-  caption="A UDTF takes any relation that has the columns and types it requires."
+  caption="The subquery must return the columns and data types the function requires."
 />
 
-The [MerRec](./guides/datasets/merrec.mdx) demo queries 1.27 billion
-Mercari marketplace events. Its
-[campaign list](./guides/datasets/merrec.mdx#audience-funnel) comes from one
-SQL query that composes graph, vector and machine-learning UDTFs:
+Which 5,000 shoppers should a Pokemon campaign reach? The
+[MerRec](./guides/datasets/merrec.mdx) example uses 1.27 billion Mercari events
+to [compare audiences](./guides/datasets/merrec.mdx#audience-funnel) in one query:
 
-- `cugraph_personalized_pagerank` scores shoppers by affinity to the Pokemon
-  brand on the like graph.
-- `cuvs_brute_force_knn` finds taste lookalikes of earlier Pokemon buyers.
-- `cuml_forest_predict` scores both lists with a pretrained XGBoost model.
-- `GROUP BY` counts who in each list later bought Pokemon.
+- `cugraph_personalized_pagerank` ranks shoppers by their connection to Pokemon
+  in a graph of shoppers and the brands they liked.
+- `cuvs_brute_force_knn` finds shoppers with preferences similar to past Pokemon buyers.
+- `cuml_forest_predict` scores eligible shoppers with a pretrained XGBoost model.
+- `GROUP BY` counts how many shoppers in each audience later bought Pokemon items.
 
 The other [demo datasets](./guides/datasets/index.mdx) apply the same pattern
 to a citation graph, a product catalog and a malware benchmark.
 
 ## Where Algeon fits {/* #where-it-fits */}
 
-- **Ad-hoc graph, vector and ML pipelines on lakehouse data.** One SQL query
-  selects the input, runs the algorithm and joins the result back. A new
-  pipeline is a new query, with no export scripts and no separate graph or
-  vector database. [Examples](./guides/datasets/index.mdx).
-- **Analysts and AI agents testing hypotheses.** A question no dashboard
-  tracks needs many follow-up checks with other seeds, filters or controls.
-  The [MerRec case study](./guides/datasets/merrec.mdx) works through one.
-- **Backends for agents and data services.** The
-  [Flight SQL server](./integration/flight-sql-server.mdx)
-  queues concurrent queries, lists its functions in the catalog and returns
-  structured errors a program can act on.
-- **Join- and aggregation-heavy SQL over Parquet.** Supported plan fragments
-  run on cuDF. See the [benchmarks](./reference/benchmarks/index.mdx).
-- **Engines built on DataFusion.** Algeon adds GPU execution and the
-  algorithm functions to an existing
-  [DataFusion session](./integration/datafusion-session.mdx);
-  operators it does not support stay on the CPU.
+- **Lakehouse analysis.** Run [graph, vector and ML queries](./guides/datasets/index.mdx)
+  alongside your existing engine without exporting data to a graph or vector database.
+- **Exploratory queries.** Analysts and AI agents can test a hypothesis by changing
+  seeds, filters or controls in SQL, as in the [MerRec case study](./guides/datasets/merrec.mdx).
+- **Data services.** The [Flight SQL server](./integration/flight-sql-server.mdx)
+  queues concurrent queries, lists functions in its catalog and returns structured errors.
+- **Parquet joins and aggregations.** Compare cuDF and CPU execution in the
+  [benchmarks](./reference/benchmarks/index.mdx).
+- **DataFusion applications.** Add GPU execution and table functions to an existing
+  [DataFusion session](./integration/datafusion-session.mdx).
 
-**Not a fit yet:** working sets larger than one GPU's memory, sources other
-than Parquet, and long-lived vector indexes or models. See
+**Not a fit yet:** queries that need more device memory than one GPU can
+provide, GPU scans of non-Parquet files and persistent vector indexes or
+fitted models. See
 [scope and non-goals](#scope).
 
 ## Algorithm families {/* #available-building-blocks */}
 
-Three UDTF families wrap NVIDIA's GPU libraries:
-
-| Capability | SQL interface | Current use |
+| Capability | SQL interface | Operations |
 | --- | --- | --- |
 | Graph analysis | [`cugraph_*`](./cugraph/overview.mdx) | Graph traversal, centrality, community detection, components, similarity, core structure, and ForceAtlas2 layout. |
 | Vector analysis | [`cuvs_*`](./cuvs/overview.mdx) | Exact and approximate kNN, pairwise distances, per-row top-k, KMeans, and PCA over vector columns. |
@@ -116,12 +100,10 @@ Three UDTF families wrap NVIDIA's GPU libraries:
 
 ## Build and run {/* #start-exploring */}
 
-Algeon supports Linux with an NVIDIA GPU. The
-[published server image](./build/docker.md#run-the-published-image) runs the
-Flight SQL server without a source build. Follow [Build & Test](./build/overview.md)
-for prerequisites and build instructions, or
-[Run as a Flight SQL server](./build/overview.md#run-as-a-flight-sql-server)
-to build only the server. Then choose an integration:
+Algeon requires Linux and an NVIDIA GPU. Use the
+[published server image](./build/docker.md#run-the-published-image),
+[build just the server](./build/overview.md#run-as-a-flight-sql-server) or
+[build the full workspace](./build/overview.md).
 
 - **Rust application:** install Algeon in an [embedded DataFusion session](./integration/datafusion-session.mdx).
 - **SQL client:** run the [Arrow Flight SQL server](./integration/flight-sql-server.mdx) and connect with ADBC.
@@ -135,34 +117,24 @@ fields and retry guidance.
 ## DataFusion integration {/* #how-it-fits-into-datafusion */}
 
 <ArchitectureDiagram
-  caption={<>A query enters through a DataFusion session or the Flight SQL server. Algeon's
-  DataFusion optimizer rule replaces supported plan candidates with GPU
-  execution in the same process, and results return as ordinary Arrow
-  batches. Table data comes from Parquet files on local disk or in
-  S3-compatible object storage.</>}
+  caption="Both entry points use the same in-process GPU backend. It reads Parquet from local disk or S3-compatible storage and returns Arrow record batches."
 />
 
-The [execution mode](./integration/datafusion-session.mdx#choose-an-execution-mode)
-sets how much relational SQL joins the GPU. The default, `native_required`,
-executes supported candidates on cuDF and rejects a plan that still contains
-CPU operators; `native_preferred` leaves unsupported operators on DataFusion's
-CPU execution path, and `functions_only` keeps ordinary SQL on the CPU around
-explicit GPU UDTFs. Explicit GPU UDTFs have no CPU fallback, and once
-GPU execution starts, failures return as structured errors and are never
-replayed on the CPU.
+The default [execution mode](./integration/datafusion-session.mdx#choose-an-execution-mode),
+`native_required`, rejects plans that still contain DataFusion CPU operators.
+If GPU execution fails, Algeon returns a structured error without retrying on the CPU.
 
 :::warning[Experimental]
 
-APIs and query behavior may change incompatibly. Stability and result
-verification remain incomplete. Compare outputs against trusted reference results.
-The [roadmap](./reference/roadmap.md) lists what changes next.
+APIs and query behavior may change in ways that break existing applications.
+Stability and correctness checks are incomplete. Compare results with a trusted
+reference and check the [roadmap](./reference/roadmap.md) for planned changes.
 
 :::
 
 ## Scope and non-goals {/* #scope */}
 
-Algeon is a single-process engine for exploratory analysis. Today each
-query runs on one GPU, and the limits below follow from that.
+Algeon runs in one process and uses one GPU per query.
 
 - Each query runs inside a fixed memory
   [grant](./design/admission.mdx#device-profiles-and-grants) on its GPU.
@@ -170,24 +142,19 @@ query runs on one GPU, and the limits below follow from that.
   [move to host memory](./design/admission.mdx#host-spill), and nothing
   moves to disk. Graph construction and algorithm scratch space count
   toward the grant.
-- GPU scans read Parquet from local disk or S3-compatible storage, read-only,
-  and cover a [subset of SQL](./reference/native-sql-support.mdx) and
-  [data types](./reference/data-type-support.md). Iceberg tables from REST and
-  Glue catalogs read as Parquet scans; see
+- GPU scans are read-only and support Parquet on local disk or S3-compatible storage.
+  GPU execution supports a subset of [SQL](./reference/native-sql-support.mdx) and
+  [data types](./reference/data-type-support.md). Algeon scans Iceberg tables from
+  REST and Glue catalogs as Parquet; see
   [Iceberg support](./integration/overview.mdx#iceberg-support).
-- Indexes, fitted models and graphs exist only while the query that
-  builds them runs. A bounded server can
-  [cache graphs](./cugraph/overview.mdx#reuse-in-bounded-servers).
-- DataFusion parses SQL, builds and optimizes the logical plan, and produces
-  the physical plan. Algeon's physical optimizer rule
-  [lowers supported fragments](./design/native-lowering.mdx) of that
-  completed plan to a GPU plan and optimizes the GPU plan. It has no logical
-  planning or optimization of its own.
+- Indexes and fitted models last for one query. Graphs do too, unless a
+  bounded server [caches them for reuse](./cugraph/overview.mdx#reuse-in-bounded-servers).
+- DataFusion parses SQL, optimizes the logical plan and produces the physical plan.
+  Algeon [translates supported fragments](./design/native-lowering.mdx) of the
+  physical plan into GPU operations and optimizes those operations.
 - Relational operators come from cuDF and the algorithms from cuGraph, cuVS
   and cuML. Algeon writes no GPU kernels beyond a few element-wise routines
   in its cuDF bindings.
-- The design target is an agent or analyst running many ad-hoc OLAP queries
-  against a shared GPU and revising most of them. The engine owns the
-  physical plan, failures return structured errors with retry guidance, and
-  admission protects the device. Sub-millisecond latency optimization falls
-  outside this design scope. See the [design priorities](./design/index.mdx#priorities).
+- Algeon targets exploratory queries on a shared GPU. Its
+  [design priorities](./design/index.mdx#priorities) are plan selection,
+  structured failures and memory limits rather than sub-millisecond latency.

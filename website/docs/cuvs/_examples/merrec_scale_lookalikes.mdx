@@ -1,29 +1,30 @@
 import CodeBlock from '@theme/CodeBlock';
+import QueryDetails from '@site/src/components/datasets/QueryDetails';
 import capture from '@site/static/data/merrec-pokemon-interest-check.json';
-import Table from '@site/src/theme/MDXComponents/Table';
+import ResultTable from '@site/src/components/datasets/ResultTable';
 
-The lookalike list contains shoppers whose taste vectors resemble earlier
-Pokemon buyers. The query checks whether they later bought Pokemon and
-whether they had already viewed it, against the simple rule of selecting
-previous Pokemon viewers.
+**Only 2 of 132 later buyers** in the lookalike audience had never viewed
+a Pokémon listing in the observation window. Among lookalikes without prior
+views, the purchase rate was 0.034%, close to the eligible baseline of 0.033%.
 
-Earlier CTEs construct 64 category-preference features from views before
-September 1, 2023. Each value is the square root of a shopper's share of views
-in one of the 64 busiest categories. Eligibility requires 20 views. The seed
-contains 1,302 eligible July to August Pokemon buyers; `candidates` excludes them.
+The first CTEs count views before September 1, 2023 in the 64 busiest categories.
+Shoppers need at least 20 views across those categories to qualify. Each
+feature is the square root of the share of a shopper's views in one category.
+The 1,302 eligible shoppers who bought Pokémon items in July or August form
+the seed group. `candidates` excludes them.
 
-The unfolded part of the SQL searches for 20 neighbors per seed buyer,
-deduplicates the list, splits it by prior Pokemon views and joins September
-to October purchases. The folded relations build the features in the same
-query.
+The query finds 20 neighbors per seed buyer, removes duplicates, groups
+shoppers by whether they previously viewed Pokémon listings and joins their
+September and October purchases.
 
+<QueryDetails title="find lookalikes and check previous views">
 <CodeBlock language="sql" className="no-collapse" folds={[
   {to: '), lookalikes AS (', label: 'the 64 category-share features, eligibility and the seed buyers'},
 ]}>{capture.sql}</CodeBlock>
+</QueryDetails>
 
-<Table>
-<thead><tr><th>Audience</th><th>Shoppers</th><th>Later buyers</th><th>Purchase rate</th></tr></thead>
-<tbody>{[
+<ResultTable columns={['Audience', 'Shoppers', 'Later buyers', 'Purchase rate']}
+  rows={[
   ['lookalikes', 'All lookalikes'],
   ['lookalikes with prior Pokemon views', 'Lookalikes with prior views'],
   ['lookalikes without prior Pokemon views', 'Lookalikes without prior views'],
@@ -31,16 +32,16 @@ query.
   ['all active shoppers', 'All eligible non-seed shoppers'],
 ].map(([key, label]) => {
   const row = capture.records.find(record => record.audience === key);
-  return <tr key={key}><td>{label}</td><td>{row.shoppers.toLocaleString('en-US')}</td><td>{row.buyers_sep_oct.toLocaleString('en-US')}</td><td>{(row.purchase_rate * 100).toFixed(3)}%</td></tr>;
-})}</tbody>
-</Table>
+  return [
+    label,
+    row.shoppers.toLocaleString('en-US'),
+    row.buyers_sep_oct.toLocaleString('en-US'),
+    `${(row.purchase_rate * 100).toFixed(3)}%`,
+  ];
+})} />
 
 The two prior-view rows partition the lookalike audience. They are not
 additional shoppers beyond the {capture.records.find(record => record.audience === 'lookalikes').shoppers.toLocaleString('en-US')} in the first row.
-
-Of the 132 later buyers in the lookalike list, 130 had already viewed Pokemon.
-The never-viewed group's 0.034% purchase rate is close to the 0.033% eligible
-baseline. This result supplies little evidence for finding a new audience.
 
 The direct-viewer rule reaches 572 buyers from a much larger list. The
 [campaign list](../../guides/datasets/merrec.mdx#audience-funnel) compares the

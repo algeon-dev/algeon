@@ -8,34 +8,30 @@ import {QueryArchitecture} from '@site/src/components/design/GuideDiagrams';
 
 # Design
 
-Algeon adds native GPU execution to DataFusion sessions. DataFusion provides SQL
-parsing, catalog management, and physical planning; Algeon lowers supported physical
-subtrees into GPU operations and emits Arrow record batches. These pages refer to
-that GPU path as **native execution**.
+DataFusion manages the catalog, parses SQL and builds the physical plan.
+Algeon translates supported parts of that plan into GPU operations and
+returns Arrow record batches. These guides call the GPU path **native execution**.
 
 ## A query through the system {/* #how-a-query-runs */}
 
 <QueryArchitecture />
 
-A native query executes filter, join, and aggregation kernels on GPU columns
-while the CPU handles planning, metadata reads, and task submission. The host
-application's Tokio runtime drives CPU coordination, while GPU kernels run on
-dedicated per-device runtimes ([Runtimes and threads](#runtimes-and-threads)).
-Each query attempt executes on one GPU. Embedded applications and the Flight SQL
-server share this execution stack.
+The CPU handles planning, metadata reads and task submission. The host
+application's Tokio runtime coordinates the query. A
+[per-device worker pool](#runtimes-and-threads) submits work to one GPU per
+attempt, where kernels filter, join and aggregate columns. Embedded applications
+and the Flight SQL server use the same execution path.
 
 ## Priorities {/* #priorities */}
 
-The engine architecture follows three core constraints:
-
-- The engine owns physical plan selection. The optimizer rule decides which
+- **Plan selection.** Algeon's physical optimizer rule determines which
   candidates [lower to native execution](./native-lowering.mdx#selection-fallback-and-mixed-execution)
   and which fragments remain on DataFusion CPU execution.
-- Failed attempts return structured errors. Native failures retain typed codes
+- **Structured errors.** Native failures retain typed codes
   across DataFusion and Flight boundaries with
   [evidence for retry decisions](../integration/handling-errors.mdx#retry-and-recovery-are-evidence-based).
   GPU execution does not fall back to CPU replay once started.
-- Admission bounds device memory. Each attempt receives an
+- **Memory limits.** At admission, each attempt receives an
   [immutable grant](./admission.mdx#device-profiles-and-grants) committed
   against the per-device ledger. Allocations exceeding the grant fail without
   reclaiming memory from concurrent attempts.
@@ -43,7 +39,7 @@ The engine architecture follows three core constraints:
 ## Module boundaries {/* #crates-and-ownership */}
 
 The intermediate representation (**IR**) describes sources, operations and
-their dependencies. Ownership across the query crates is:
+their dependencies.
 
 | Crate | Contracts it owns | Source directory |
 | --- | --- | --- |

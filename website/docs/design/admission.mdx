@@ -9,9 +9,8 @@ import {AttemptLifetime, AllocationPath} from '@site/src/components/design/Guide
 
 # Memory and query lifetime
 
-Algeon separates admission from execution: the query runtime commits an
-immutable byte grant, and the query allocator enforces that cap against
-device allocations.
+At admission, the runtime assigns the query a fixed device memory budget in
+bytes. During execution, the query allocator enforces that limit.
 
 ## Admission {/* #from-capability-validation-to-admission */}
 

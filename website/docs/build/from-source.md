@@ -1,14 +1,14 @@
 ---
 sidebar_position: 3
-description: Clone one recursive repository, configure one checkout-local environment, and build cuDF/RMM, cuVS, cuGraph, cuML, and the Rust workspace.
+description: Clone Algeon and its submodules, configure the build shell and build cuDF/RMM, cuVS, cuGraph, cuML and the Rust workspace.
 ---
 
 # Building from Source
 
-For an external Rust application using registry crates, follow
-[Building for an Application](./rust-dependency.md). It builds only the required
-native layers from the matching tag and then leaves the checkout to build the
-application.
+If your Rust application uses published crates, follow
+[Building for an Application](./rust-dependency.md) instead. Build only the
+native libraries you need from the matching tag, then build your application
+in its own directory.
 
 Before you start:
 

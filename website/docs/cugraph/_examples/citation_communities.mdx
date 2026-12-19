@@ -1,31 +1,35 @@
 import CodeBlock from '@theme/CodeBlock';
+import QueryDetails from '@site/src/components/datasets/QueryDetails';
 import capture from '@site/static/data/citation-investigation-capture.json';
 import timings from '@site/static/data/demo-query-timings.json';
-import Table from '@site/src/theme/MDXComponents/Table';
+import ResultTable from '@site/src/components/datasets/ResultTable';
+
+**Some communities span multiple fields.** One group of 7,172 papers
+includes 2,698 labeled convolutional neural network and 2,527 labeled deep
+learning. In another group of 3,859 papers, reinforcement learning dominates.
 
 SQL selects papers from 2010 onward with one of ten AI `primary_fos`
 labels, keeps edges within that set and runs Louvain. It then counts the
 catalog labels within each returned community.
 
+<QueryDetails title="compare Louvain communities with catalog labels">
 <CodeBlock language="sql">{capture.communities.sql}</CodeBlock>
+</QueryDetails>
 
 These are the five captured groups larger than 2,500 papers. The listed fields
 cover only part of each community.
 
-<Table>
-<thead><tr><th>Papers in group</th><th>Three most common catalog fields, with paper counts</th></tr></thead>
-<tbody>{capture.communities.rows.filter(row => row.rn === 1).map(row => <tr key={row.members}><td>{row.members.toLocaleString('en-US')}</td><td>{capture.communities.rows.filter(field => field.members === row.members).map(field => `${field.primary_fos} (${field.n.toLocaleString('en-US')})`).join('; ')}</td></tr>)}</tbody>
-</Table>
+<ResultTable columns={['Community size', 'Top three fields (papers)']}
+  rows={capture.communities.rows.filter(row => row.rn === 1).map(row => [
+    `${row.members.toLocaleString('en-US')} papers`,
+    capture.communities.rows.filter(field => field.members === row.members)
+      .map(field => `${field.primary_fos} (${field.n.toLocaleString('en-US')})`).join('; '),
+  ])} />
 
 <p className="fineprint">The query took {timings.queries.citation.communities.elapsed_s.toFixed(2)} s.</p>
 
-The 7,172-paper community combines convolutional neural network and deep
-learning labels in similar numbers. The 3,859-paper community is dominated
-by reinforcement learning. Citation structure and catalog fields agree to
-different degrees across these groups.
-
-An editor can examine disagreements before updating taxonomy categories,
-treating community IDs as local cluster assignments.
+Community IDs identify groups in this run. A disagreement with the catalog
+does not establish that the catalog label is wrong.
 
 <div className="fineprint">
 

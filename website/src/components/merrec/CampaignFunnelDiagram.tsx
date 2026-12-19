@@ -28,7 +28,6 @@ export default function CampaignFunnelDiagram(): React.JSX.Element {
     <GuideFigure
       width={984}
       height={572}
-      minWidth={720}
       maxWidth={940}
       title="Pokemon campaign query"
       label={`Pokemon campaign query. Three lanes run inside one SQL query. Graph lane: user-brand likes feed cuGraph personalized PageRank from the Pokemon brand vertex, keeping the top ${n(stage[3].shoppers)} eligible shoppers. Taste lane: 1,302 seed buyers query cuVS brute-force kNN over eligible taste vectors, giving ${n(stage[4].shoppers)} lookalikes. Model lane: Jun-Aug activity features and propensity_xgb.json feed cuML forest predict, scoring every shopper. The graph and taste audiences form a pool of ${n(pool.shoppers)}; window functions keep the 5,000 highest scores per audience; a GROUP BY counts Sep-Oct Pokemon buyers in each list. The pool's top 5,000 holds ${best.pokemon_buyers_sep_oct} buyers.`}

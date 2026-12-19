@@ -107,16 +107,16 @@ export const formatOperations = (queries, datasetRows) => {
 
 # Benchmarks
 
-The MerRec queries compare Algeon with CPU pipelines over the
-1.27-billion-event dataset. The TPC-H suite at scale factors 100 and 500 and the
-TPC-DS suite at scale factor 100 compare the CPU and GPU paths, and the server
-load runs drive concurrent TPC-H streams through Arrow Flight SQL.
+The MerRec benchmarks compare Algeon with CPU pipelines over 1.27 billion
+events. TPC-H (scale factors 100 and 500) and TPC-DS (scale factor 100)
+compare CPU and GPU execution. The server load tests measure concurrent
+TPC-H streams over Arrow Flight SQL.
 
 ## GPU algorithms
 
-The GPU algorithms behind `cugraph_*`, `cuvs_*` and `cuml_*` UDTFs run NVIDIA's native
-libraries inside DataFusion physical plans alongside relational operators. NVIDIA
-publishes upstream kernel benchmarks for [cuGraph](https://docs.nvidia.com/cugraph/latest/nx_cugraph/benchmarks/#benchmarks),
+The MerRec timings include relational operators and GPU table functions in
+the same DataFusion plan. For separate library benchmarks, see NVIDIA's
+results for [cuGraph](https://docs.nvidia.com/cugraph/latest/nx_cugraph/benchmarks/#benchmarks),
 [cuVS](https://developer.nvidia.com/topics/ai/generative-ai/cuvs#section-performance),
 and [cuML](https://docs.nvidia.com/cuml/latest/cuml-accel/benchmarks/#inference-and-transforms).
 
@@ -147,11 +147,10 @@ with 96 GB.
   </tbody>
 </Table>
 
-The table lists every algorithm query in the MerRec guide. Algeon times are
-medians of runs 2 to 4 over Flight SQL with a release binary and no resident
-GPU cache (`cache_cap_bytes = 0`); CPU times are medians of three runs, none
-excluded. The data file keeps the first GPU run of each query, which also
-pays process start-up costs.
+Algeon times are medians of runs 2 through 4 over Flight SQL, using a release
+binary with the resident GPU cache disabled (`cache_cap_bytes = 0`). The data
+file includes each first GPU run, which also measures process startup. CPU
+times are medians of all three runs.
 
 <details>
 <summary>Stage breakdown across the eight queries</summary>

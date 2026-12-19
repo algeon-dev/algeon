@@ -9,13 +9,19 @@ import CitationCommunities from '../../cugraph/_examples/citation_communities.md
 import CitationLayout from '../../cugraph/_examples/citation_layout.mdx';
 import CitationBibliography from '../../cugraph/_examples/citation_bibliography.mdx';
 import CitationReach from '../../cugraph/_examples/citation_reach.mdx';
+import ResultTable from '@site/src/components/datasets/ResultTable';
 
-# Citation Network: DBLP / AMiner V12 {/* #citation-network */}
+export const toc = [
+  {id: 'research-communities', value: 'Research communities', level: 2},
+  {id: 'forceatlas2', value: 'Transformer graph', level: 2},
+  {id: 'shared-background', value: 'Shared references', level: 2},
+  {id: 'citation-paths', value: 'Citation paths', level: 2},
+  {id: 'how-does-bert-connect-to-the-original-lstm-paper', value: 'BERT to LSTM', level: 3},
+  {id: 'how-many-papers-cite-alexnet-within-three-steps', value: 'AlexNet reach', level: 3},
+  {id: 'data-scope', value: 'Data scope', level: 2},
+];
 
-The [DBLP / AMiner V12](https://www.kaggle.com/datasets/mathurinache/citation-network-dataset)
-snapshot contains 4,894,081 papers and 45,564,149 citation edges, dated April 2020.
-
-An edge `src` → `dst` means paper `src` cites paper `dst`.
+# Citation Network <span className="heading-subtitle">4.9 million papers and 45.6 million citations in DBLP / AMiner V12</span> {/* #citation-network */}
 
 <span id="run-the-examples" />
 
@@ -31,45 +37,58 @@ An edge `src` → `dst` means paper `src` cites paper `dst`.
 
 <CitationBibliography />
 
-## Citation paths
+## Citation paths {/* #citation-paths */}
 
 <CitationReach />
 
 ## Data scope
 
-`papers` includes title, year, reported citation count, reference count, and
-`primary_fos`, the source's primary field-of-study label.
+The [DBLP / AMiner V12](https://www.kaggle.com/datasets/mathurinache/citation-network-dataset)
+snapshot dates to April 2020. An edge `src` → `dst` means paper `src` cites
+paper `dst`. The catalog's primary field of study is `primary_fos`.
 
-| Table | Rows | Contents |
-|---|---:|---|
-| `citation_edges` | 45,564,149 | `src`, `dst`, `weight` = 1.0; sorted by `src` |
-| `citation_edges_by_dst` | 45,564,149 | The same citations sorted by `dst` for reverse traversal |
-| `papers` | 4,894,081 | `paper_id`, `title`, `year`, `venue`, `n_citation`, `n_references`, `primary_fos`, … |
-| `paper_authors` | 14.9M | Paper-author links |
-| `paper_fos` | 45.0M | Paper-field-of-study links |
+<details>
+<summary>Tables, row counts and sort order</summary>
+
+<ResultTable columns={['Table', 'Rows', 'Contents']} rows={[
+  ['citation_edges', '45,564,149', 'src, dst and weight (1.0), sorted by src'],
+  ['citation_edges_by_dst', '45,564,149', 'The same edges sorted by dst for reverse traversal'],
+  ['papers', '4,894,081', 'paper_id, title, year, venue, n_citation, n_references, primary_fos and other metadata'],
+  ['paper_authors', '14.9M', 'Paper-author links'],
+  ['paper_fos', '45.0M', 'Paper-field-of-study links'],
+]} />
+
+</details>
 
 `papers.n_citation` is AMiner's reported global count. In-graph degree counts
 only edges present in this snapshot. The
 [in-degree example](../../cugraph/udtfs/structure/cugraph_in_degrees_all.mdx#examples)
 compares them.
 
-**Seed paper records.** Queries use `paper_id` as the graph vertex. Titles can
+<details>
+<summary>Exact paper titles, IDs and years for the queries</summary>
+
+Queries use `paper_id` as the graph vertex. Titles can
 repeat across records. The examples select title and year together when
 identifying a seed.
 
-| Paper | `paper_id` | Exact `title` in the corpus | `year` | Extra predicate |
-|---|---|---|---|---|
-| Transformer | `2963403868` | `Attention is all you need` | 2017 | |
-| BERT | `2896457183` | `BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding` | 2018 | |
-| AlexNet | `2163605009` | `ImageNet Classification with Deep Convolutional Neural Networks` | 2012 | |
-| VGG | `1686810756` | `VERY DEEP CONVOLUTIONAL NETWORKS FOR LARGE-SCALE IMAGE RECOGNITION` | 2014 | |
-| ResNet | `2194775991` | `Deep Residual Learning for Image Recognition` | 2016 | |
-| LSTM | `2064675550` | `Long short-term memory` | 1997 | |
-| PageRank | `2066636486` | `The anatomy of a large-scale hypertextual Web search engine` | 1998 | `venue = 'The Web Conference'` |
+<ResultTable columns={['Paper', 'paper_id', 'Exact title', 'Year']} rows={[
+  ['Transformer', '2963403868', 'Attention is all you need', 2017],
+  ['BERT', '2896457183', 'BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding', 2018],
+  ['AlexNet', '2163605009', 'ImageNet Classification with Deep Convolutional Neural Networks', 2012],
+  ['VGG', '1686810756', 'VERY DEEP CONVOLUTIONAL NETWORKS FOR LARGE-SCALE IMAGE RECOGNITION', 2014],
+  ['ResNet', '2194775991', 'Deep Residual Learning for Image Recognition', 2016],
+  ['LSTM', '2064675550', 'Long short-term memory', 1997],
+  ['PageRank', '2066636486', 'The anatomy of a large-scale hypertextual Web search engine', 1998],
+]} />
+
+For PageRank, also filter by `venue = 'The Web Conference'`.
 
 `Attention Is All You Need` with a capitalized `Is` matches a separate arXiv
 record. Copy exact titles from this table or query `papers` for the intended
 record.
+
+</details>
 
 <div className="fineprint">
 

@@ -8,9 +8,8 @@ description: Column schemas and envelope rules for the three metadata UDTFs that
 
 # GPU UDTF Catalog API
 
-Three metadata UDTFs describe every cuGraph, cuVS and cuML UDTF installed in
-a session, so a client or an agent can find, understand and check a call
-without reading server source:
+Use three metadata functions to inspect the cuGraph, cuVS and cuML functions
+installed in a session:
 
 - `gpu_list_functions()` lists the installed UDTFs and whether each one is
   executable in this build and session.
@@ -20,11 +19,10 @@ without reading server source:
   schemas of named tables or views and the UDTF's options. It reads no data
   and runs nothing on the GPU.
 
-[Discover & Validate GPU UDTFs](../guides/gpu-udtf-discovery.mdx) walks
-through the list, describe, validate and execute sequence. This page is the
-schema reference. Names are exact canonical UDTF names. Provider-local
-aliases are not accepted. Wrong metadata UDTF arity and nonliteral metadata
-arguments are planning errors.
+Use the exact function name, not a provider alias. Passing the wrong number
+of arguments or a nonliteral argument to a metadata function fails during
+planning. For a worked example, see
+[Discover & Validate GPU UDTFs](../guides/gpu-udtf-discovery.mdx).
 
 ## gpu_list_functions
 

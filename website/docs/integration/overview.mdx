@@ -6,20 +6,19 @@ description: Choose between embedding Algeon in a Rust service or running it as 
 
 # Integration
 
-Algeon executes GPU plans through Apache DataFusion APIs while preserving
-standard SQL queries, DataFrame interfaces, and Arrow record batches.
-Embed Algeon in a Rust service, or connect remote clients through Arrow Flight SQL.
-Throughout these docs, "native" denotes Algeon's GPU execution path.
+Embed Algeon in a Rust service or connect over Arrow Flight SQL. Both use
+the same GPU backend and return Arrow record batches. In these guides,
+“native” means GPU execution.
 
-| Surface | Use it when | Start here |
+| Interface | Use it when | Start here |
 | --- | --- | --- |
-| DataFusion session | The hosting Rust service manages request dispatch, session lifecycles, authentication, multi-tenancy, and result formatting. | [DataFusion Session](./datafusion-session.mdx) |
-| Flight SQL server | Remote clients, notebooks, analytics agents, or non-Rust services query Algeon via Arrow Flight SQL. | [Flight SQL server](./flight-sql-server.mdx) |
+| DataFusion session | Your Rust service uses SQL or DataFrames and manages requests, sessions, authentication, tenants and result formatting. | [DataFusion Session](./datafusion-session.mdx) |
+| Flight SQL server | You need remote access from notebooks, agents or services in other languages. | [Flight SQL server](./flight-sql-server.mdx) |
 
-The session and server APIs use the same GPU backend. By default, Algeon selects supported
-relational SQL for cuDF execution. Setting `functions_only` keeps ordinary SQL
-on DataFusion CPU while explicit GPU UDTFs run on the GPU; `native_required`
-rejects plans containing DataFusion CPU execution. See
+By default, `native_required` rejects plans that still contain DataFusion CPU
+operators. Use `native_preferred` to run selected relational operators on cuDF
+and leave the rest on the CPU, or `functions_only` to run only explicit GPU
+table functions on the GPU. See
 [Choose an execution mode](./datafusion-session.mdx#choose-an-execution-mode).
 
 The `cugraph`, `cuvs`, and `cuml` features make the matching UDTFs
@@ -29,33 +28,34 @@ executable; see [Dependencies](./datafusion-session.mdx#dependencies).
 
 A server built with the `iceberg` feature registers each
 [`[[iceberg.catalogs]]`](./configuration.mdx#iceberg-catalogs) entry as a
-DataFusion catalog. Two catalog kinds connect: Iceberg REST catalogs that need
-no SigV4 request signing, such as `iceberg-rest-fixture`, Polaris and
-Lakekeeper (authentication `none`, OAuth2 client credentials or a bearer
-token), and AWS Glue with the default AWS credential chain. Glue's Iceberg REST
-endpoint and S3 Tables REST require SigV4, which iceberg-rust does not
-implement, so they are not supported. GCP catalogs are out of scope.
+DataFusion catalog. Choose **Iceberg REST** for catalogs that don't require
+SigV4 signing, such as `iceberg-rest-fixture`, Polaris and Lakekeeper. REST
+authentication options are `none`, OAuth2 client credentials and bearer tokens.
+Choose **AWS Glue** to use the default AWS credential chain.
 
-Data files must be in S3. Native scans read them with KvikIO through the
-server's [`[s3]` table](./configuration.mdx#s3-storage), and the catalog's
-metadata files (table metadata, manifest lists and manifests) are read through
-iceberg-rust's FileIO with the endpoint, region and path style of the same
-table, which `[[iceberg.catalogs]]` therefore requires. A loaded table whose
-FileIO endpoint differs from `[s3]`, or whose region or path style differs
-when both sides set one, fails with `iceberg_storage_properties_mismatch`.
-Credentials a catalog returns for a table are neither requested nor used. An
-embedded session uses `AlgeonNativeExecutionConfig::with_s3_storage`.
+Glue's Iceberg REST endpoint and S3 Tables REST require SigV4, which
+iceberg-rust does not implement. Algeon does not support those endpoints or
+GCP catalogs.
 
-Access is read-only. Every scan loads the table again and plans its current
-snapshot; there is no time-travel syntax and no metadata table. A table
-without a snapshot scans as empty. Namespaces and table names are listed once,
-at server startup, and only single-level namespaces appear. A query loads a table
-by name, so a table created after startup can be queried but is missing from
-the listings.
+Server catalogs require an [`[s3]` table](./configuration.mdx#s3-storage).
+KvikIO reads S3 data files. Iceberg-rust's FileIO reads table metadata,
+manifest lists and manifests using the same endpoint, region and path style.
+In an embedded session, use `AlgeonNativeExecutionConfig::with_s3_storage`.
 
-Filters convert to Iceberg predicates that prune manifests and data files.
-DataFusion keeps every filter in a `FilterExec` above the scan, so a filter
-that does not convert only loses pruning. The scan is a standard Parquet
+If the FileIO endpoint differs from `[s3]`, the scan fails with
+`iceberg_storage_properties_mismatch`. The same check applies to region and
+path style when both sides set them. Algeon neither requests nor uses
+per-table credentials from the catalog.
+
+Access is read-only. Each scan reloads the current snapshot. A table without a
+snapshot reads as empty. Time travel and metadata tables are unsupported.
+
+The server lists tables and single-level namespaces once at startup. You can
+query a new table by name before it appears in the listings.
+
+Iceberg predicates prune manifests and data files. DataFusion keeps every
+filter in a `FilterExec` above the scan, so filters that cannot convert to
+Iceberg predicates still apply to the rows. The scan is a standard Parquet
 `DataSourceExec` with one whole-file entry per data file, the exact row count
 from the manifest, and each footer placed in the session's file metadata
 cache. Native lowering therefore sees a multi-object `s3://` Parquet scan (see
@@ -82,7 +82,7 @@ they apply in every execution mode, and no CPU fallback exists.
 | `iceberg_encrypted_file` | A data file has encryption key metadata. |
 | `iceberg_non_parquet_file` | A data file is not Parquet. |
 | `iceberg_multiple_buckets` | The data files left after pruning span more than one bucket. |
-| `iceberg_unsupported_location_scheme` | A data file location is not `s3://`, `s3a://` or `s3n://`. `file://` locations are read from local disk. |
+| `iceberg_unsupported_location_scheme` | A data file location uses a scheme other than `s3://`, `s3a://`, `s3n://` or `file://` (local disk). |
 | `iceberg_storage_properties_mismatch` | The table's FileIO storage properties disagree with `[s3]`, as described above. |
 | `iceberg_column_type_mismatch` | A file stores a projected column with another type than the table declares, as after an `int` to `long` promotion. String and binary widths and dictionary encoding count as the same type. |
 
@@ -97,34 +97,27 @@ whose size differs from its manifest entry fails with
 
 ## Common flow
 
-1. Build the native libraries and the Rust stack with the features required
-   for the deployment, following [Build & Test](../build/overview.md). Every
-   surface below starts from that build.
+1. Choose a [server image or source build](../build/overview.md) that includes
+   the features you need.
 2. Select an entry point. Embed a
    [DataFusion session](./datafusion-session.mdx) in a Rust service or start
    the [Flight SQL server](./flight-sql-server.mdx) for remote clients.
    In each case, declare the GPUs the process may use before running queries.
    Server-side settings are documented in [Configuration](./configuration.mdx).
-3. Provide tables. In an embedded session, register tables as in plain
-   DataFusion (`CREATE EXTERNAL TABLE ... STORED AS PARQUET` or
-   `register_parquet`). See
+3. Register tables. In an embedded session, use the standard
+   DataFusion `CREATE EXTERNAL TABLE ... STORED AS PARQUET` statement or
+   `register_parquet`. See
    [Execute one attempt per query](./datafusion-session.mdx#execute-one-attempt-per-query).
    The server reads Parquet tables that clients register with
    `CREATE EXTERNAL TABLE`, as in the
    [citation table registration](./flight-sql-server.mdx#start-the-citation-demo-server).
    When using `cugraph_*`, `cuvs_*`, or `cuml_*` UDTFs, list and validate installed
    calls with [Discover & Validate GPU UDTFs](../guides/gpu-udtf-discovery.mdx).
-4. Verify whether a query runs on the GPU. Before shipping a query, inspect
-   its planned execution path and the reason for any part that remains on the
-   CPU using [GPU coverage validation](./gpu-coverage-validation.mdx):
+4. Check [GPU coverage](./gpu-coverage-validation.mdx) to see which operators
+   the planner selected and why others remain on the CPU. Use
    `algeon_explain_coverage` in embedded SQL, `EXPLAIN GPU` through Flight SQL,
-   or `validate_query` in Rust. The default `native_required` mode rejects
-   a query whose plan keeps any part on the CPU; under `native_preferred`,
-   relational candidates not selected for GPU execution stay in DataFusion.
-5. Handle failures. A GPU execution failure returns an error with a stable
-   code, kind, and status. At the application boundary, inspect errors that
-   carry a typed Algeon identity and keep standard handlers for ordinary
-   DataFusion failures. See [Handling Errors](./handling-errors.mdx). Queries
-   that cannot acquire GPU execution capacity within configured deadlines
-   return `service_overloaded` backpressure; eligible waiters are served in
-   first-in, first-out order.
+   or `validate_query` in Rust.
+5. [Handle errors](./handling-errors.mdx) using the Algeon code, kind and
+   status. Keep standard handlers for ordinary DataFusion failures. Eligible
+   queries wait for GPU capacity in first-in, first-out order. If the wait
+   exceeds the configured deadline, the query returns `service_overloaded`.

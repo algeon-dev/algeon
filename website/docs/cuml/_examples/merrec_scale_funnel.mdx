@@ -1,75 +1,73 @@
 import CodeBlock from '@theme/CodeBlock';
 import capture from '@site/static/data/merrec-scale-audience-funnel.json';
-import Table from '@site/src/theme/MDXComponents/Table';
+import ResultTable from '@site/src/components/datasets/ResultTable';
+import styles from '@site/src/components/datasets/results.module.css';
 import CampaignFunnelDiagram from '@site/src/components/merrec/CampaignFunnelDiagram';
 
 export const byStage = Object.fromEntries(capture.records.map(row => [row.stage, row]));
+export const shortlists = [
+  ['Model alone', byStage[6]],
+  ['Prior views + model', byStage[7]],
+  ['Graph + vector + model', byStage[8]],
+];
+export const maxBuyers = Math.max(...shortlists.map(([, row]) => row.pokemon_buyers_sep_oct));
 export const pct = (row, digits = 2) => `${(row.purchase_rate * 100).toFixed(digits)}%`;
 export const n = value => value.toLocaleString('en-US');
 
-The campaign list holds 5,000 shoppers. One query builds candidate lists
-with a graph algorithm, a vector search and an externally trained model, then
-scores every list against the purchases that followed.
+The shortlist based on brand likes and browsing patterns included
+**{byStage[8].pokemon_buyers_sep_oct} later buyers**, compared with
+{byStage[7].pokemon_buyers_sep_oct} for previous viewers and
+{byStage[6].pokemon_buyers_sep_oct} for the model alone. One SQL query compared
+all three lists against September and October 2023 purchases in
+[MerRec](#data-scope), a dataset of 1.27 billion marketplace events.
 
-The seed is the {n(1302)} shoppers who bought a Pokemon listing in July or
-August 2023. Eligible shoppers are the {n(byStage[1].shoppers)} others in
-`mr_taste64`, the prepared table of 64-dimensional taste vectors for shoppers
-with at least 20 views before September 1. Three stages read that table and
-the raw events:
+<figure className={styles.comparison}>
+  <figcaption>Pokémon buyers per 5,000 shoppers</figcaption>
+  {shortlists.map(([label, row]) => (
+    <div key={label} className={styles.bar}>
+      <div>{label}</div>
+      <span aria-hidden="true" style={{'--share': `${100 * row.pokemon_buyers_sep_oct / maxBuyers}%`}} />
+      <strong>{row.pokemon_buyers_sep_oct} ({pct(row)})</strong>
+    </div>
+  ))}
+</figure>
 
-- **Graph affinity.** `cugraph_personalized_pagerank` starts from the Pokemon
-  brand vertex on the user-brand like graph built from likes before September.
-  The 20,000 eligible shoppers with the highest scores form the graph audience.
-- **Taste lookalikes.** `cuvs_brute_force_knn` returns the 20 nearest taste
-  neighbors of each seed buyer among eligible shoppers.
-- **Model ranking.** `cuml_forest_predict` scores every eligible shopper with
-  `propensity_xgb.json`, the XGBoost purchase-propensity model from the
-  [buyer shortlist example](#model). Within each audience, the 5,000 highest
-  scores form a shortlist.
+These are purchases observed in the data. The comparison does not measure
+whether sending a campaign would have changed anyone's decision.
 
 <CampaignFunnelDiagram />
 
-Window functions rank the scores inside each audience in one pass, and the
-final `GROUP BY` counts the shoppers in each list who bought a Pokemon listing
-in September or October.
+<details>
+<summary>How the query builds and ranks each audience</summary>
+
+`mr_taste64` contains a 64-dimensional preference vector for each shopper with
+at least 20 views before September 1, 2023. Of those shoppers, {n(1302)} bought
+Pokémon items in July or August. They form the seed group. The other
+{n(byStage[1].shoppers)} shoppers qualify for the campaign.
+
+- **Graph affinity.** The graph connects shoppers to brands they liked before
+  September. `cugraph_personalized_pagerank` starts at the Pokémon vertex.
+  The 20,000 eligible shoppers with the highest scores form the graph audience.
+- **Taste lookalikes.** `cuvs_brute_force_knn` returns the 20 nearest taste
+  neighbors of each seed buyer among eligible shoppers.
+- **Model ranking.** `cuml_forest_predict` scores shoppers with June–August activity using
+  `propensity_xgb.json`, the XGBoost purchase-propensity model from the
+  [buyer shortlist example](#model). Shoppers without scores get zero.
+  Window functions keep the 5,000 highest scores in each audience, breaking
+  ties by shopper ID. `GROUP BY` counts later buyers in each list.
+
+</details>
+
+<details>
+<summary>SQL: compare audiences with PageRank, kNN and XGBoost</summary>
 
 <CodeBlock language="sql" className="no-collapse" folds={[
   {to: '), affinity AS (', label: 'the Pokemon seed, the eligible shoppers and the like graph'},
   {from: '), shoppers AS (', label: 'membership flags, per-audience ranks and the evaluation'},
 ]}>{capture.sql}</CodeBlock>
 
-<Table>
-<thead><tr><th>Audience</th><th>Shoppers</th><th>Bought Pokemon in Sep-Oct</th><th>Purchase rate</th></tr></thead>
-<tbody>{capture.records.map(row => <tr key={row.stage}><td>{row.audience}</td><td>{n(row.shoppers)}</td><td>{n(row.pokemon_buyers_sep_oct)}</td><td>{pct(row, 3)}</td></tr>)}</tbody>
-</Table>
-
-Over Flight SQL, the first run took {capture.runs[0].elapsed_s.toFixed(2)} s
-and runs 2 to {capture.runs.length} a median of
-{capture.median_elapsed_s_after_first.toFixed(2)} s.
-An equivalent CPU pipeline combining DuckDB, igraph, faiss and xgboost
-took **40.3 s** on the same host, passing intermediate tables through four
-separate libraries across host memory.
-
-Previous viewers buy at {pct(byStage[2])}, seven times the
-{pct(byStage[1], 3)} rate of all eligible shoppers. The graph
-audience reaches {pct(byStage[3])} and the taste lookalikes {pct(byStage[4])}.
-The two lists share only {n(byStage[3].shoppers + byStage[4].shoppers - byStage[5].shoppers)} shoppers,
-so each method finds people the other misses. Ranking their union with the
-model and keeping 5,000 gives {pct(byStage[8])}: {n(byStage[8].pokemon_buyers_sep_oct)} of
-the pool's {n(byStage[5].pokemon_buyers_sep_oct)} buyers in
-{(100 * byStage[8].shoppers / byStage[5].shoppers).toFixed(0)}% of its shoppers.
-
-The two control rows show what the algorithms add. The model alone, applied
-to everyone, reaches {pct(byStage[6])}. Trained on any purchase, with no
-brand among its features, it ranks shoppers without a Pokemon signal. The
-viewer rule plus the model reaches
-{pct(byStage[7])}. The graph-or-taste pool plus the model reaches
-{n(byStage[8].pokemon_buyers_sep_oct - byStage[7].pokemon_buyers_sep_oct)} more
-buyers than the rule at the same list size.
-
-To hand the list to a campaign service, replace the final aggregation with a
-projection over the `ranked` CTE. The timings above measure the evaluation
-query, not this variant.
+To return the shortlist instead of the evaluation, replace the final
+aggregation with this query. The recorded timings exclude this variant.
 
 ```sql
 SELECT id AS user_id, rank_pool AS priority
@@ -78,6 +76,31 @@ WHERE in_pool = 1
   AND rank_pool <= 5000
 ORDER BY rank_pool;
 ```
+
+</details>
+
+<details>
+<summary>All eight audiences and purchase rates</summary>
+
+<ResultTable columns={['Audience', 'Shoppers', 'Sep–Oct buyers', 'Purchase rate']}
+  rows={capture.records.map(row => [row.audience, n(row.shoppers), n(row.pokemon_buyers_sep_oct), pct(row, 3)])} />
+
+The graph and vector lists share only
+{n(byStage[3].shoppers + byStage[4].shoppers - byStage[5].shoppers)} shoppers.
+Ranking their union keeps {n(byStage[8].pokemon_buyers_sep_oct)} of its
+{n(byStage[5].pokemon_buyers_sep_oct)} later buyers in just
+{(100 * byStage[8].shoppers / byStage[5].shoppers).toFixed(0)}% of the pool.
+The model alone ranks shoppers by their likelihood of buying *any* item.
+Its features do not identify the brand.
+
+</details>
+
+Over Flight SQL, the first run took {capture.runs[0].elapsed_s.toFixed(2)} s
+and runs 2 to {capture.runs.length} a median of
+{capture.median_elapsed_s_after_first.toFixed(2)} s.
+An equivalent CPU pipeline combining DuckDB, igraph, faiss and xgboost
+took **40.3 s** on the same host, passing intermediate tables through four
+separate libraries across host memory.
 
 <div className="fineprint">
 

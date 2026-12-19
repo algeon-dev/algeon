@@ -1,29 +1,27 @@
 ---
 sidebar_position: 1
 slug: /reference
-description: Reference material for GPU execution support boundaries, benchmark evidence, and contracts.
+description: Check GPU support for SQL and Arrow types, look up table functions and coverage reports, or compare benchmark results.
 ---
 
 # Reference
 
 ## Available reference pages
 
-- [Native SQL Support](./native-sql-support.mdx) - which relational
-  operators, expressions, aggregates, windows, joins, and sources run on the
-  GPU.
-- [Native Evaluation Semantics](./native-evaluation-semantics.mdx) - which
-  native expressions can fail a query, on which rows, and how `CASE`, `AND`
-  and `OR` limit that.
-- [Data Type Support](./data-type-support.md) - which Arrow types the GPU
-  path holds or only carries, and what the UDTF families accept.
-- [GPU UDTF Catalog API](./gpu-udtf-catalog.mdx) - the common
-  cuGraph, cuVS and cuML catalog, descriptor, and static-validation schema reference.
-- [GPU Coverage Report](./gpu-coverage-report.mdx) - the columns, JSON
-  fields, blocking kinds, remedies and runtime caveats of
+- [Native SQL Support](./native-sql-support.mdx): check which sources,
+  operators and expressions can run on the GPU.
+- [Native Evaluation Semantics](./native-evaluation-semantics.mdx): find which
+  rows can trigger an error and how `CASE`, `AND` and `OR` limit evaluation.
+- [Data Type Support](./data-type-support.md): check which Arrow types the GPU
+  can process or pass through and which types each UDTF family accepts.
+- [Supported algorithms](./algorithms.mdx): find a graph, vector or machine
+  learning algorithm and open its SQL examples.
+- [GPU UDTF Catalog API](./gpu-udtf-catalog.mdx): look up the schemas for
+  listing, describing and validating cuGraph, cuVS and cuML functions.
+- [GPU Coverage Report](./gpu-coverage-report.mdx): interpret the columns, JSON
+  fields, blocking reasons, remedies and runtime caveats returned by
   `algeon_explain_coverage` and `EXPLAIN GPU`.
-- [Benchmarks](./benchmarks/index.mdx) - MerRec UDTF execution,
-  TPC-H and TPC-DS SF100 runs, and concurrent server streams.
-- [Glossary](./glossary.md) - one-line definitions of Algeon-specific terms,
-  linking to the owning contract pages.
-- [Roadmap](./roadmap.md) - what is being worked on next, what waits for an
-  upstream release or an adopter, and what waits for hardware.
+- [Benchmarks](./benchmarks/index.mdx): compare MerRec, TPC-H and TPC-DS
+  runs and concurrent server streams.
+- [Glossary](./glossary.md): look up Algeon terms and their definitions.
+- [Roadmap](./roadmap.md): see planned work and its dependencies.

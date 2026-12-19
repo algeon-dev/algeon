@@ -1,43 +1,43 @@
 import CodeBlock from '@theme/CodeBlock';
+import QueryDetails from '@site/src/components/datasets/QueryDetails';
 import capture from '@site/static/data/merrec-scale-brand-twins.json';
-import Table from '@site/src/theme/MDXComponents/Table';
+import ResultTable from '@site/src/components/datasets/ResultTable';
 
 export const n = value => value.toLocaleString('en-US');
 
-Sellers can enter the same brand under several names. Two entries liked by
-the same people are candidates for one brand. The input is every `item_like`
-event of the six months, reduced to distinct user-brand pairs.
+**TXT and Tomorrow X Together** share enough fans to rank among the top
+pairs without any name matching. But Panini and Topps also share fans.
+Audience overlap alone cannot distinguish aliases from competing brands.
 
 Jaccard divides the shared fans of two entries by the union of their fan
 sets. The query scores all {n(1999000)} pairs of the 2,000 most-liked
-brands in one call, then joins names and fan counts and keeps the 30 highest
-scores.
+brands using six months of distinct shopper–brand pairs. It then joins names
+and fan counts and keeps the 30 highest scores.
 
+<QueryDetails title="rank brand pairs by shared fans">
 <CodeBlock language="sql" className="no-collapse">{capture.sql}</CodeBlock>
+</QueryDetails>
 
-<Table>
-<thead><tr><th>Entry A</th><th>Entry B</th><th>Fans A</th><th>Fans B</th><th>Jaccard</th></tr></thead>
-<tbody>{capture.records.slice(0, 14).map(row => <tr key={`${row.brand_a}|${row.brand_b}`}><td>{row.brand_a}</td><td>{row.brand_b}</td><td>{n(row.fans_a)}</td><td>{n(row.fans_b)}</td><td>{row.jaccard.toFixed(3)}</td></tr>)}</tbody>
-</Table>
+<details>
+<summary>Top 14 of {capture.rows} pairs by Jaccard similarity</summary>
 
-The table shows the first 14 of {capture.rows} rows. The query
-took **{capture.median_elapsed_s_after_first.toFixed(2)} s** over Flight SQL.
+<ResultTable columns={['Entry A', 'Entry B', 'Fans A', 'Fans B', 'Jaccard']}
+  rows={capture.records.slice(0, 14).map(row => [
+    row.brand_a,
+    row.brand_b,
+    n(row.fans_a),
+    n(row.fans_b),
+    row.jaccard.toFixed(3),
+  ])} />
 
-Most of the highest-scoring pairs are one brand entered twice: TXT and
-Tomorrow X Together, Air Jordan and Jordan, Mugler and Thierry Mugler, Yves
-Saint Laurent and its YSL variant, Christian Dior and Dior, A Bathing Ape
-and Bape, Hermès and HERMES, BabyBjorn and BABYBJÖRN. No name was compared
-to find them. The remaining pairs are distinct brands that one audience
-follows together, such as Hello Kitty and Sanrio, Konami and Yu-Gi-Oh!, or
-Panini and Topps.
+</details>
 
-The pair list is a SQL relation, so the same query could join each
-pair's leaf categories or price ranges to separate duplicates from
-companions. Scores over the full six months hide seasonal pairs; a date
-filter on the events restricts the window.
+Check categories, prices and sample titles before merging entries. A date
+filter can also reveal pairs that share fans only in one season.
 
 <div className="fineprint">
 
+The query took {capture.median_elapsed_s_after_first.toFixed(2)} s over Flight SQL.
 The plan had {capture.runs[0].native_fragments} native fragments and {capture.runs[0].host_boundaries === 0 ? 'zero' : capture.runs[0].host_boundaries} host DataFusion boundaries. The largest query allocator peak was {(Math.max(...capture.runs.map(run => run.allocator_peak_bytes)) / 2 ** 30).toFixed(2)} GiB of the {(capture.runs[0].query_limit_bytes / 2 ** 30).toFixed(0)} GiB query limit.
 The [capture](/data/merrec-scale-brand-twins.json) contains the executed SQL, query IDs, timings and every result row.
 

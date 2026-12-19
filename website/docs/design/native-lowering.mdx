@@ -9,9 +9,9 @@ import {PlanTranslation, PlanSelection} from '@site/src/components/design/GuideD
 
 # From SQL to a GPU plan
 
-DataFusion physical operators run on the CPU and partition input streams.
-Algeon's adapter lowers supported physical subtrees into native IR, replacing
-them with GPU execution wrappers.
+DataFusion partitions input streams for CPU execution. Algeon's adapter
+translates supported parts of the physical plan into a native intermediate
+representation (IR) and replaces those subtrees with GPU execution wrappers.
 
 ## Walk through a grouped aggregate {/* #translate-the-work */}
 

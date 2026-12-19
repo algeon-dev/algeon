@@ -1,0 +1,134 @@
+.catalog {
+  margin-block: 1.5rem 2rem;
+}
+
+.toolbar,
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.toolbar input {
+  flex: 1 1 20rem;
+  min-width: 0;
+  padding: 0.625rem 0.875rem;
+  border: 1px solid var(--ifm-color-emphasis-500);
+  border-radius: 0.5rem;
+  background: var(--ifm-background-surface-color);
+  color: var(--ifm-heading-color);
+  font: inherit;
+}
+
+.toolbar input::placeholder {
+  color: var(--ifm-font-color-secondary);
+}
+
+.filters {
+  flex-grow: 1;
+  gap: 0.25rem;
+}
+
+.catalog button {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--ifm-link-color);
+  cursor: pointer;
+  font: inherit;
+}
+
+.filters button {
+  flex: auto;
+  min-height: 2.75rem;
+  padding-inline: 0.625rem;
+  border-radius: 0.5rem;
+  color: var(--ifm-heading-color);
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
+.filters button:hover,
+.list a:hover {
+  background: var(--ifm-color-emphasis-100);
+}
+
+.filters button[aria-pressed='true'] {
+  color: var(--ifm-color-primary);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.catalog span {
+  margin-left: 0.25rem;
+  color: var(--ifm-font-color-secondary);
+  font-size: 0.875rem;
+  font-weight: 400;
+  letter-spacing: normal;
+}
+
+.catalog :focus-visible {
+  outline: 2px solid var(--ifm-link-color);
+  outline-offset: 2px;
+}
+
+.status {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+
+.catalog p {
+  margin-top: 1.5rem;
+}
+
+.catalog h2 {
+  margin-block: 2rem 0.75rem;
+  font-size: 1.25rem;
+}
+
+.catalog .list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: 0 1.5rem;
+  list-style: none;
+  padding: 0;
+}
+
+.list li {
+  margin: 0;
+  border-top: 1px solid var(--ifm-color-emphasis-200);
+}
+
+.catalog .list a {
+  display: block;
+  height: 100%;
+  padding: 0.75rem 0.5rem;
+  font-weight: 600;
+  line-height: 1.4;
+  text-decoration: none;
+}
+
+.catalog .list a code {
+  display: block;
+  margin-top: 0.25rem;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--ifm-font-color-secondary);
+  font-size: 0.8125rem;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 410px) {
+  .filters button {
+    padding-inline: 0.25rem;
+    font-size: 0.875rem;
+  }
+
+  .filters span {
+    margin: 0;
+  }
+}

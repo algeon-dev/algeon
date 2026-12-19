@@ -1,6 +1,6 @@
 ---
 sidebar_position: 4
-title: "Amazon Reviews 2023: Electronics Reviews and Product Metadata"
+title: "Amazon Reviews 2023: Electronics search and review trends"
 sidebar_label: Amazon Reviews
 description: Follow catalog search and changing review groups back to saved product and review records.
 ---
@@ -9,26 +9,30 @@ import AmazonTravelShortlist from '../../cuvs/_examples/amazon_travel_shortlist.
 import AmazonReviewShift from '../../cuvs/_examples/amazon_review_shift.mdx';
 import capture from '@site/static/data/amazon-reviews-capture.json';
 
-# Amazon Reviews 2023 <span className="heading-subtitle">Electronics Reviews and Product Metadata</span> {/* #amazon-reviews */}
+export const toc = [
+  {id: 'travel-headphones', value: 'Product search', level: 2},
+  {id: 'which-travel-headphones-deserve-a-catalog-review', value: 'Travel headphones', level: 3},
+  {id: 'which-sony-listings-should-an-editor-compare', value: 'Similar Sony listings', level: 3},
+  {id: 'review-shift', value: 'Low-rating reviews', level: 2},
+  {id: 'review-map', value: 'Related analyses', level: 2},
+  {id: 'data-scope', value: 'Data scope', level: 2},
+];
 
-The Electronics snapshot from
-[Amazon Reviews 2023](https://huggingface.co/datasets/McAuley-Lab/Amazon-Reviews-2023)
-contains 43,886,944 reviews and 1,610,012 products.
-Products and reviews join by `product_id`.
+# Amazon Reviews 2023 <span className="heading-subtitle">43.9 million Electronics reviews across 1.6 million products</span> {/* #amazon-reviews */}
 
-## Travel-headphone shortlist {/* #travel-headphones */}
+## Product search {/* #travel-headphones */}
 
 <AmazonTravelShortlist />
 
-## Which products have a changed mix of low-rating reviews? {/* #review-shift */}
+## Did charging complaints increase for NanoPods? {/* #review-shift */}
 
 <AmazonReviewShift />
 
 ## Related analyses {/* #review-map */}
 
 The [UMAP example](../../cuml/udtfs/cuml_umap.mdx?dataset=amazon-reviews#examples)
-projects review vectors and joins the output to original text, allowing
-inspection of review text alongside returned coordinates.
+joins projected coordinates to the original reviews so you can read the text
+of nearby points.
 
 The [KMeans and Top-K example](../../cuvs/udtfs/cuvs_top_k.mdx?dataset=amazon-reviews#examples)
 calculates eight keyword-mention rates from the converted reviews and groups
@@ -38,8 +42,10 @@ reading, without requiring prepared vectors.
 
 ## Data scope
 
-The source is [Amazon Reviews 2023](https://amazon-reviews-2023.github.io/),
-Electronics. The saved preparation encoded{' '}
+The [Electronics snapshot](https://huggingface.co/datasets/McAuley-Lab/Amazon-Reviews-2023)
+of [Amazon Reviews 2023](https://amazon-reviews-2023.github.io/) contains
+43,886,944 reviews and 1,610,012 products, joined by `product_id`.
+We encoded{' '}
 {capture.input_verification.products.rows.toLocaleString('en-US')} products:
 one million form the search corpus, and 10,000 disjoint products are queries.
 It also encoded {capture.input_verification.reviews.rows.toLocaleString('en-US')}

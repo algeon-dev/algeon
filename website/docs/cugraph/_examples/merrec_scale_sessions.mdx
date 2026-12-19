@@ -1,26 +1,32 @@
 import CodeBlock from '@theme/CodeBlock';
+import QueryDetails from '@site/src/components/datasets/QueryDetails';
 import capture from '@site/static/data/merrec-scale-session-audit.json';
-import Table from '@site/src/theme/MDXComponents/Table';
+import ResultTable from '@site/src/components/datasets/ResultTable';
 
 export const n = value => value.toLocaleString('en-US');
 
-The events table has a `session_id` column, and grouping by it looks like
-the obvious way to build sessions. A graph checks that assumption before
-any session analysis depends on it. A standard `GROUP BY session_id HAVING COUNT(DISTINCT user_id) > 1`
-identifies whether session IDs collide, but does not calculate transitive collisions across multiple keys and users.
+**No. Group by `(user_id, session_id)`.** Across six months, 15,138,756 of
+25,864,474 distinct session IDs appeared for more than one user. One ID
+appeared for 54 users.
 
-Constructing a bipartite graph between users and session IDs and computing Weakly Connected Components (WCC) uncovers transitive chains. If User A shares Session 1 with User B, and User B shares Session 2 with User C, WCC assigns all three to one component. If every session ID belonged to an isolated user, every connected component would contain exactly one user.
+`GROUP BY session_id HAVING COUNT(DISTINCT user_id) > 1` finds reused IDs.
+Weakly connected components also find chains: if two users share one ID and
+one of them shares another ID with a third user, all three belong to one group.
 
-Graph vertices can be strings, so a user vertex is `user:` followed by the
-user ID and a session vertex is the session ID itself. The two kinds cannot
-collide. The query groups the components by how many users they contain.
+The October query prefixes user IDs with `user:` to distinguish them from
+session IDs and counts users in each component.
 
+<QueryDetails title="find users connected by shared session IDs">
 <CodeBlock language="sql" className="no-collapse">{capture.sql}</CodeBlock>
+</QueryDetails>
 
-<Table>
-<thead><tr><th>Users in component</th><th>Components</th><th>Users</th><th>Largest component</th></tr></thead>
-<tbody>{capture.records.map(row => <tr key={row.component_size}><td>{row.component_size}</td><td>{n(row.components)}</td><td>{n(row.users)}</td><td>{n(row.largest)}</td></tr>)}</tbody>
-</Table>
+<ResultTable columns={['Users in component', 'Components', 'Users', 'Largest component']}
+  rows={capture.records.map(row => [
+    row.component_size,
+    n(row.components),
+    n(row.users),
+    n(row.largest),
+  ])} />
 
 The query took **{capture.median_elapsed_s_after_first.toFixed(2)} s** over
 Flight SQL. An equivalent CPU pipeline combining 32-thread DuckDB with scipy's
@@ -30,14 +36,7 @@ deduplication and renumbering, 3.0 s in WCC) and produced identical components.
 One component links {n(capture.records.find(row => row.largest > 1000).users)} of
 October's 2,986,296 users through shared session IDs. Only
 {n(capture.records.find(row => row.largest === 1).users)} users have session
-IDs that nobody else uses. Across the six months, 15,138,756 of the
-25,864,474 distinct session IDs appear for more than one user, and one ID
-appears for 54 users. Session analysis on this dataset has to group by
-`(user_id, session_id)`.
-
-The same query, with the column substituted, audits any other identifier
-such as a device, cart or order ID. A component with more than one owner is
-the case to investigate.
+IDs that nobody else uses.
 
 <div className="fineprint">
 
