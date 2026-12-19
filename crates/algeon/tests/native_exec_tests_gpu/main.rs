@@ -78,7 +78,7 @@ fn test_gpu_backend() -> &'static GpuBackend {
                 SourceChunking::try_new(64 * 1024 * 1024, 2, 3, 1).expect("valid source chunking"),
             ))
             .with_execution_mode(GpuExecutionMode::NativePreferred)
-            .devices([device])
+            .with_devices([device])
             .build()
             .expect("native execution tests require a backend-owned GPU")
     })

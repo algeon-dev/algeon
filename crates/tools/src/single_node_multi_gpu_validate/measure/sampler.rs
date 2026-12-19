@@ -208,7 +208,7 @@ pub(super) fn sample_once(
         })
         .unwrap_or_default();
     let cugraph_bfs_singleflight = cugraph_bfs_singleflight_snapshot(backend);
-    let backend_metrics = backend.backend_metrics_snapshot();
+    let backend_metrics = backend.metrics_snapshot();
     let completed_attempts = BackendAttemptDisposition::ALL
         .into_iter()
         .flat_map(|disposition| {

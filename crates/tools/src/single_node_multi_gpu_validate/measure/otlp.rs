@@ -48,7 +48,7 @@ impl OtlpExportConfig {
 
 /// Runs the OTLP exporter beside live traffic.
 /// It owns no execution state and obtains every value through the public
-/// `backend_metrics_snapshot()` accessor supplied to the adapter.
+/// `GpuBackend::metrics_snapshot()` accessor supplied to the adapter.
 #[cfg(feature = "single-node-multi-gpu-validate-run-otlp")]
 pub(super) struct OtlpExportWorker {
     pub(super) stop: Arc<(Mutex<bool>, Condvar)>,
@@ -75,7 +75,7 @@ impl OtlpExportWorker {
             };
             let meter = global::meter("algeon-datafusion-stress");
             let snapshot_backend = backend.clone();
-            let exporter = BackendMetricsOtlpExporter::new(&meter, move || snapshot_backend.backend_metrics_snapshot());
+            let exporter = BackendMetricsOtlpExporter::new(&meter, move || snapshot_backend.metrics_snapshot());
             let resource = Resource::default();
             let start_time_unix_nano = unix_epoch_ns();
             let mut export_attempts = 0_u64;

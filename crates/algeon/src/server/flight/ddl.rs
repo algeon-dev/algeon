@@ -31,8 +31,8 @@ impl DatafusionAlgeonFlightSqlService {
         let attempt = match self.admission.begin_attempt(AttemptOptions {
             query_id: Some(query_id.clone()),
             trace_context: correlation_id.clone(),
-            deadline: None,
             observation: planning_lease.observation_config(),
+            ..AttemptOptions::default()
         }) {
             Ok(attempt) => attempt,
             Err(error) => {
@@ -266,8 +266,8 @@ impl DatafusionAlgeonFlightSqlService {
         let attempt = match self.admission.begin_attempt(AttemptOptions {
             query_id: Some(query_id.clone()),
             trace_context: correlation_id.clone(),
-            deadline: None,
             observation: planning_lease.observation_config(),
+            ..AttemptOptions::default()
         }) {
             Ok(attempt) => attempt,
             Err(error) => {

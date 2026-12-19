@@ -1,8 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
 use algeon::{
-    attempt::{AttemptOptions, AttemptOutcome, QueryAttempt, QueryAttemptReport, SealedRuntimeObservationSnapshot},
-    backend::{GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership},
+    AttemptOptions, AttemptOutcome, GpuBackend, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile,
+    GpuMemoryOwnership, GpuQueuePolicy, QueryAttempt, QueryAttemptReport,
+    attempt::SealedRuntimeObservationSnapshot,
     error::{
         Error, ErrorCode, ErrorStatus, Result,
         native::{QueryError, QueryErrorCode},
@@ -12,8 +13,9 @@ use algeon::{
 };
 
 pub fn backend_contract() -> Result<GpuBackend> {
-    let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-    GpuBackend::builder().devices([device]).build()
+    let profile = GpuDeviceProfile::new(0).with_memory_limit(GpuDeviceMemoryLimit::default());
+    let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
+    GpuBackend::builder().with_devices([device]).with_queue_policy(GpuQueuePolicy::default()).build()
 }
 
 pub fn attempt_contract(backend: &GpuBackend, options: AttemptOptions) -> Result<QueryAttempt> {

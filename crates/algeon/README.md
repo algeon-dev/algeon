@@ -45,7 +45,7 @@ This example checks session setup and result collection. `NativePreferred`
 allows the query to run entirely on the CPU. To verify GPU execution,
 [run the Parquet example](https://algeon.dev/integration/datafusion-session#quickstart).
 
-Use `with_exclusive_device` only if your process owns the entire device's allocator.
+Use `add_exclusive_device` only if your process owns the entire device's allocator.
 
 ```rust,no_run
 use std::time::Duration;
@@ -54,7 +54,7 @@ use algeon::{GpuBackend, GpuExecutionMode, QueryResult};
 #[tokio::main]
 async fn main() -> QueryResult<()> {
     let backend = GpuBackend::builder()
-        .with_exclusive_device(0)
+        .add_exclusive_device(0)
         .with_execution_mode(GpuExecutionMode::NativePreferred)
         .build()?;
     let result = run(&backend).await;

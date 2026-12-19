@@ -214,7 +214,12 @@ fn library_backend(storage: &S3SourceStorageProfile, mode: GpuExecutionMode) -> 
     let optimizer_config = NativeOptimizerConfig::default()
         .with_execution_mode(mode)
         .with_native_execution_config(NativeExecutionConfig::default().with_s3_storage(storage.clone()));
-    Ok(GpuBackend::builder().with_optimizer_config(optimizer_config).devices([device()]).build()?)
+    Ok(GpuBackend::builder()
+        .with_execution_mode(optimizer_config.execution_mode())
+        .with_native_execution_config(optimizer_config.native_execution_config().clone())
+        .with_native_optimizer_options(optimizer_config.native_optimizer_options().clone())
+        .with_devices([device()])
+        .build()?)
 }
 
 fn library_session(backend: &GpuBackend) -> E2eResult<SessionContext> {

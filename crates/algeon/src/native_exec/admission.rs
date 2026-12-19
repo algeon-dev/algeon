@@ -1480,7 +1480,7 @@ mod tests {
 
         let before = next_ticket_id();
         let attempt = backend.backend().begin_attempt(AttemptOptions::default()).unwrap();
-        let mut stream = attempt.sql(&ctx, "SELECT k, SUM(v) FROM rows GROUP BY k").await.unwrap();
+        let mut stream = attempt.execute_sql(&ctx, "SELECT k, SUM(v) FROM rows GROUP BY k").await.unwrap();
         while let Some(batch) = stream.next().await {
             batch.unwrap();
         }

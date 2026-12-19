@@ -1,7 +1,11 @@
 pub mod algeon
+pub use algeon::AttemptDisposition
+pub use algeon::AttemptOutcome
 pub use algeon::GpuDeviceConfig
+pub use algeon::GpuDeviceMemoryLimit
 pub use algeon::GpuDeviceProfile
 pub use algeon::GpuMemoryOwnership
+pub use algeon::QueryAttemptReport
 pub mod algeon::attempt
 pub use algeon::attempt::AttemptBackendCountersSnapshot
 pub use algeon::attempt::AttemptCancellation
@@ -25,11 +29,18 @@ pub algeon::attempt::GraphClaimCalibrationExecution::Physical
 pub enum algeon::attempt::GraphClaimCalibrationNonPhysicalReason
 pub algeon::attempt::GraphClaimCalibrationNonPhysicalReason::BfsSingleflightFollower
 pub algeon::attempt::GraphClaimCalibrationNonPhysicalReason::BfsSingleflightFollower::leader_attempt_id: core::option::Option<query_runtime::observability::schedule_projection::AttemptId>
-pub struct algeon::attempt::AttemptOptions
+#[non_exhaustive] pub struct algeon::attempt::AttemptOptions
 pub algeon::attempt::AttemptOptions::deadline: core::option::Option<std::time::Instant>
 pub algeon::attempt::AttemptOptions::observation: query_runtime::observability::recorder::RuntimeObservationConfig
+pub algeon::attempt::AttemptOptions::query_cap_bytes: core::option::Option<u64>
 pub algeon::attempt::AttemptOptions::query_id: core::option::Option<alloc::string::String>
 pub algeon::attempt::AttemptOptions::trace_context: core::option::Option<alloc::string::String>
+impl algeon::attempt::AttemptOptions
+pub fn algeon::attempt::AttemptOptions::with_deadline(self, std::time::Instant) -> Self
+pub fn algeon::attempt::AttemptOptions::with_observation(self, query_runtime::observability::recorder::RuntimeObservationConfig) -> Self
+pub fn algeon::attempt::AttemptOptions::with_query_cap_bytes(self, u64) -> Self
+pub fn algeon::attempt::AttemptOptions::with_query_id(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn algeon::attempt::AttemptOptions::with_trace_context(self, impl core::convert::Into<alloc::string::String>) -> Self
 impl core::default::Default for algeon::attempt::AttemptOptions
 pub fn algeon::attempt::AttemptOptions::default() -> Self
 pub struct algeon::attempt::AttemptStream
@@ -51,12 +62,12 @@ pub fn algeon::attempt::QueryAttempt::cancellation(&self) -> query_runtime::atte
 pub fn algeon::attempt::QueryAttempt::completion(&self) -> query_runtime::attempt::owner::AttemptCompletion
 pub async fn algeon::attempt::QueryAttempt::execute_dataframe(&self, datafusion::dataframe::DataFrame) -> datafusion_common::error::Result<algeon::attempt::AttemptStream>
 pub fn algeon::attempt::QueryAttempt::execute_physical_plan(&self, alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>, &datafusion::execution::context::SessionContext) -> datafusion_common::error::Result<algeon::attempt::AttemptStream>
+pub fn algeon::attempt::QueryAttempt::execute_sql<'a>(&'a self, &'a datafusion::execution::context::SessionContext, &'a str) -> impl core::future::future::Future<Output = datafusion_common::error::Result<algeon::attempt::AttemptStream>> + core::marker::Send + 'a
 pub fn algeon::attempt::QueryAttempt::plan_sql<'a>(&'a self, &'a datafusion::execution::context::SessionContext, &'a str) -> futures_core::future::BoxFuture<'a, datafusion_common::error::Result<alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>>>
 pub fn algeon::attempt::QueryAttempt::planning_diagnostics(&self) -> core::option::Option<algeon::planner::NativePlanningDiagnostics>
 pub fn algeon::attempt::QueryAttempt::register_sealed_report_observer<F>(&self, F) where F: core::ops::function::Fn(core::option::Option<alloc::sync::Arc<query_runtime::observability::attempt_report::QueryAttemptReport>>, query_runtime::observability::recorder::SealedRuntimeObservationSnapshot) + core::marker::Send + core::marker::Sync + 'static
 pub fn algeon::attempt::QueryAttempt::sealed_graph_claim_calibration_snapshot(&self) -> core::option::Option<algeon::attempt::SealedAttemptGraphClaimCalibrationSnapshot>
 pub fn algeon::attempt::QueryAttempt::sealed_native_execution_snapshot(&self) -> core::option::Option<algeon::attempt::SealedAttemptNativeExecutionSnapshot>
-pub fn algeon::attempt::QueryAttempt::sql<'a>(&'a self, &'a datafusion::execution::context::SessionContext, &'a str) -> impl core::future::future::Future<Output = datafusion_common::error::Result<algeon::attempt::AttemptStream>> + core::marker::Send + 'a
 impl core::fmt::Debug for algeon::attempt::QueryAttempt
 pub fn algeon::attempt::QueryAttempt::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct algeon::attempt::SealedAttemptGraphClaimCalibrationSnapshot
@@ -85,10 +96,8 @@ pub struct algeon::backend::GpuBackend
 impl algeon::backend::GpuBackend
 pub fn algeon::backend::GpuBackend::attempt_counters_snapshot(&self) -> query_runtime::attempt::queue::AttemptBackendCountersSnapshot
 pub fn algeon::backend::GpuBackend::begin_attempt(&self, algeon::attempt::AttemptOptions) -> algeon::error::Result<algeon::attempt::QueryAttempt>
-pub fn algeon::backend::GpuBackend::begin_attempt_with_query_cap_bytes(&self, algeon::attempt::AttemptOptions, u64) -> algeon::error::Result<algeon::attempt::QueryAttempt>
 pub fn algeon::backend::GpuBackend::take_abandoned_attempt_reports(&self, usize) -> alloc::vec::Vec<alloc::sync::Arc<query_runtime::observability::attempt_report::QueryAttemptReport>>
 impl algeon::backend::GpuBackend
-pub fn algeon::backend::GpuBackend::backend_metrics_snapshot(&self) -> query_runtime::runtime::backend_metrics::BackendMetricsSnapshot
 pub fn algeon::backend::GpuBackend::builder() -> algeon::backend::GpuBackendBuilder
 pub fn algeon::backend::GpuBackend::close(&self) -> bool
 pub fn algeon::backend::GpuBackend::close_and_wait(&self, core::time::Duration) -> algeon::error::Result<query_runtime::runtime::backend_close::GpuBackendCloseSnapshot>
@@ -103,6 +112,7 @@ pub fn algeon::backend::GpuBackend::diagnostics(&self) -> algeon::error::Result<
 pub fn algeon::backend::GpuBackend::install_on(&self, datafusion::execution::session_state::SessionStateBuilder) -> algeon::error::Result<datafusion::execution::session_state::SessionStateBuilder>
 pub fn algeon::backend::GpuBackend::is_session_state_bound(&self, &datafusion::execution::session_state::SessionState) -> bool
 pub fn algeon::backend::GpuBackend::kvikio_process_config(&self) -> core::option::Option<cudf::io::KvikioProcessConfig>
+pub fn algeon::backend::GpuBackend::metrics_snapshot(&self) -> query_runtime::runtime::backend_metrics::BackendMetricsSnapshot
 pub fn algeon::backend::GpuBackend::optimizer_config(&self) -> &algeon::planner::NativeOptimizerConfig
 pub fn algeon::backend::GpuBackend::probe_device_capacity(usize, query_runtime::runtime::backend_core::GpuMemoryOwnership, u64) -> algeon::error::Result<query_runtime::runtime::backend_core::GpuDeviceCapacityProbe>
 pub fn algeon::backend::GpuBackend::quarantine_device_for_qualification(&self, usize) -> algeon::error::Result<query_runtime::runtime::query_service::service::api::DeviceQuarantineInjection>
@@ -115,15 +125,15 @@ pub fn algeon::backend::GpuBackend::dataframe(&self, datafusion::dataframe::Data
 pub fn algeon::backend::GpuBackend::sql<'a>(&'a self, &'a datafusion::execution::context::SessionContext, &'a str) -> algeon::query::Query<'a>
 pub struct algeon::backend::GpuBackendBuilder
 impl algeon::backend::GpuBackendBuilder
+pub fn algeon::backend::GpuBackendBuilder::add_exclusive_device(self, usize) -> Self
 pub fn algeon::backend::GpuBackendBuilder::build(self) -> algeon::error::Result<algeon::backend::GpuBackend>
-pub fn algeon::backend::GpuBackendBuilder::devices(self, impl core::iter::traits::collect::IntoIterator<Item = query_runtime::runtime::backend_core::GpuBackendDeviceConfig>) -> Self
-pub fn algeon::backend::GpuBackendBuilder::queue_policy(self, algeon::backend::GpuQueuePolicy) -> Self
-pub fn algeon::backend::GpuBackendBuilder::validate(self) -> algeon::error::Result<()>
+pub fn algeon::backend::GpuBackendBuilder::validate(&self) -> algeon::error::Result<()>
 pub fn algeon::backend::GpuBackendBuilder::with_attempt_completion_queue_capacity(self, usize) -> Self
-pub fn algeon::backend::GpuBackendBuilder::with_exclusive_device(self, usize) -> Self
+pub fn algeon::backend::GpuBackendBuilder::with_devices(self, impl core::iter::traits::collect::IntoIterator<Item = query_runtime::runtime::backend_core::GpuBackendDeviceConfig>) -> Self
 pub fn algeon::backend::GpuBackendBuilder::with_execution_mode(self, algeon::planner::GpuExecutionMode) -> Self
 pub fn algeon::backend::GpuBackendBuilder::with_native_execution_config(self, algeon::native_exec::NativeExecutionConfig) -> Self
-pub fn algeon::backend::GpuBackendBuilder::with_optimizer_config(self, algeon::planner::NativeOptimizerConfig) -> Self
+pub fn algeon::backend::GpuBackendBuilder::with_native_optimizer_options(self, query_planning::optimizer::NativeOptimizerOptions) -> Self
+pub fn algeon::backend::GpuBackendBuilder::with_queue_policy(self, algeon::backend::GpuQueuePolicy) -> Self
 #[non_exhaustive] pub struct algeon::backend::GpuQueuePolicy
 impl algeon::backend::GpuQueuePolicy
 pub fn algeon::backend::GpuQueuePolicy::max_queue_wait(&self) -> core::time::Duration
@@ -1845,7 +1855,6 @@ pub fn algeon::planner::NativeOptimizerConfig::statistical_aggregate_execution_m
 pub fn algeon::planner::NativeOptimizerConfig::with_execution_mode(self, algeon::planner::GpuExecutionMode) -> Self
 pub fn algeon::planner::NativeOptimizerConfig::with_native_execution_config(self, algeon::native_exec::NativeExecutionConfig) -> Self
 pub fn algeon::planner::NativeOptimizerConfig::with_native_optimizer_options(self, query_planning::optimizer::NativeOptimizerOptions) -> Self
-pub fn algeon::planner::NativeOptimizerConfig::with_statistical_aggregate_execution_mode(self, query_planning::mode::StatisticalAggregateExecutionMode) -> Self
 pub struct algeon::planner::NativePlanningDiagnostics
 pub algeon::planner::NativePlanningDiagnostics::capability_contract: algeon::planner::NativeCapabilityContractDiagnostics
 pub algeon::planner::NativePlanningDiagnostics::input_join_diagnostics: alloc::vec::Vec<algeon::native_report::NativeJoinDiagnosticSummary>
@@ -1862,9 +1871,10 @@ impl<'a> algeon::query::Query<'a>
 pub async fn algeon::query::Query<'a>::collect(self) -> algeon::QueryResult<algeon::query::QueryOutput>
 pub async fn algeon::query::Query<'a>::stream(self) -> algeon::QueryResult<algeon::query::QueryStream>
 pub fn algeon::query::Query<'a>::with_deadline(self, std::time::Instant) -> Self
-pub fn algeon::query::Query<'a>::with_options(self, algeon::attempt::AttemptOptions) -> Self
+pub fn algeon::query::Query<'a>::with_observation(self, query_runtime::observability::recorder::RuntimeObservationConfig) -> Self
 pub fn algeon::query::Query<'a>::with_query_cap_bytes(self, u64) -> Self
 pub fn algeon::query::Query<'a>::with_query_id(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn algeon::query::Query<'a>::with_trace_context(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub struct algeon::query::QueryOutput
 pub algeon::query::QueryOutput::batches: alloc::vec::Vec<arrow_array::record_batch::RecordBatch>
 pub algeon::query::QueryOutput::report: alloc::sync::Arc<query_runtime::observability::attempt_report::QueryAttemptReport>
@@ -2162,14 +2172,12 @@ pub const algeon::session::ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME: &str
 pub const algeon::session::RECOMMENDED_METADATA_CACHE_LIMIT_BYTES: usize
 pub trait algeon::session::AlgeonSessionStateBuilderExt
 pub fn algeon::session::AlgeonSessionStateBuilderExt::try_with_cugraph_sql(self, algeon::cugraph_sql::CugraphSqlConfig) -> datafusion_common::error::Result<Self> where Self: core::marker::Sized
-pub fn algeon::session::AlgeonSessionStateBuilderExt::try_with_cuml_sql(self) -> datafusion_common::error::Result<Self> where Self: core::marker::Sized
-pub fn algeon::session::AlgeonSessionStateBuilderExt::try_with_cuml_sql_config(self, algeon::cuml_sql::CumlSqlConfig) -> datafusion_common::error::Result<Self> where Self: core::marker::Sized
+pub fn algeon::session::AlgeonSessionStateBuilderExt::try_with_cuml_sql(self, algeon::cuml_sql::CumlSqlConfig) -> datafusion_common::error::Result<Self> where Self: core::marker::Sized
 pub fn algeon::session::AlgeonSessionStateBuilderExt::try_with_cuvs_sql(self) -> datafusion_common::error::Result<Self> where Self: core::marker::Sized
 pub fn algeon::session::AlgeonSessionStateBuilderExt::with_algeon_native(self, algeon::planner::NativeOptimizerConfig) -> Self
 impl algeon::session::AlgeonSessionStateBuilderExt for datafusion::execution::session_state::SessionStateBuilder
 pub fn datafusion::execution::session_state::SessionStateBuilder::try_with_cugraph_sql(self, algeon::cugraph_sql::CugraphSqlConfig) -> datafusion_common::error::Result<Self>
-pub fn datafusion::execution::session_state::SessionStateBuilder::try_with_cuml_sql(self) -> datafusion_common::error::Result<Self>
-pub fn datafusion::execution::session_state::SessionStateBuilder::try_with_cuml_sql_config(self, algeon::cuml_sql::CumlSqlConfig) -> datafusion_common::error::Result<Self>
+pub fn datafusion::execution::session_state::SessionStateBuilder::try_with_cuml_sql(self, algeon::cuml_sql::CumlSqlConfig) -> datafusion_common::error::Result<Self>
 pub fn datafusion::execution::session_state::SessionStateBuilder::try_with_cuvs_sql(self) -> datafusion_common::error::Result<Self>
 pub fn datafusion::execution::session_state::SessionStateBuilder::with_algeon_native(self, algeon::planner::NativeOptimizerConfig) -> Self
 pub mod algeon::source_cardinality
@@ -2263,11 +2271,18 @@ pub const fn algeon::planner::GpuExecutionMode::rejects_datafusion_cpu(self) -> 
 pub const fn algeon::planner::GpuExecutionMode::rewrites_relational_plans(self) -> bool
 impl core::fmt::Display for algeon::planner::GpuExecutionMode
 pub fn algeon::planner::GpuExecutionMode::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub struct algeon::AttemptOptions
+#[non_exhaustive] pub struct algeon::AttemptOptions
 pub algeon::AttemptOptions::deadline: core::option::Option<std::time::Instant>
 pub algeon::AttemptOptions::observation: query_runtime::observability::recorder::RuntimeObservationConfig
+pub algeon::AttemptOptions::query_cap_bytes: core::option::Option<u64>
 pub algeon::AttemptOptions::query_id: core::option::Option<alloc::string::String>
 pub algeon::AttemptOptions::trace_context: core::option::Option<alloc::string::String>
+impl algeon::attempt::AttemptOptions
+pub fn algeon::attempt::AttemptOptions::with_deadline(self, std::time::Instant) -> Self
+pub fn algeon::attempt::AttemptOptions::with_observation(self, query_runtime::observability::recorder::RuntimeObservationConfig) -> Self
+pub fn algeon::attempt::AttemptOptions::with_query_cap_bytes(self, u64) -> Self
+pub fn algeon::attempt::AttemptOptions::with_query_id(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn algeon::attempt::AttemptOptions::with_trace_context(self, impl core::convert::Into<alloc::string::String>) -> Self
 impl core::default::Default for algeon::attempt::AttemptOptions
 pub fn algeon::attempt::AttemptOptions::default() -> Self
 pub struct algeon::Error
@@ -2306,10 +2321,8 @@ pub struct algeon::GpuBackend
 impl algeon::backend::GpuBackend
 pub fn algeon::backend::GpuBackend::attempt_counters_snapshot(&self) -> query_runtime::attempt::queue::AttemptBackendCountersSnapshot
 pub fn algeon::backend::GpuBackend::begin_attempt(&self, algeon::attempt::AttemptOptions) -> algeon::error::Result<algeon::attempt::QueryAttempt>
-pub fn algeon::backend::GpuBackend::begin_attempt_with_query_cap_bytes(&self, algeon::attempt::AttemptOptions, u64) -> algeon::error::Result<algeon::attempt::QueryAttempt>
 pub fn algeon::backend::GpuBackend::take_abandoned_attempt_reports(&self, usize) -> alloc::vec::Vec<alloc::sync::Arc<query_runtime::observability::attempt_report::QueryAttemptReport>>
 impl algeon::backend::GpuBackend
-pub fn algeon::backend::GpuBackend::backend_metrics_snapshot(&self) -> query_runtime::runtime::backend_metrics::BackendMetricsSnapshot
 pub fn algeon::backend::GpuBackend::builder() -> algeon::backend::GpuBackendBuilder
 pub fn algeon::backend::GpuBackend::close(&self) -> bool
 pub fn algeon::backend::GpuBackend::close_and_wait(&self, core::time::Duration) -> algeon::error::Result<query_runtime::runtime::backend_close::GpuBackendCloseSnapshot>
@@ -2324,6 +2337,7 @@ pub fn algeon::backend::GpuBackend::diagnostics(&self) -> algeon::error::Result<
 pub fn algeon::backend::GpuBackend::install_on(&self, datafusion::execution::session_state::SessionStateBuilder) -> algeon::error::Result<datafusion::execution::session_state::SessionStateBuilder>
 pub fn algeon::backend::GpuBackend::is_session_state_bound(&self, &datafusion::execution::session_state::SessionState) -> bool
 pub fn algeon::backend::GpuBackend::kvikio_process_config(&self) -> core::option::Option<cudf::io::KvikioProcessConfig>
+pub fn algeon::backend::GpuBackend::metrics_snapshot(&self) -> query_runtime::runtime::backend_metrics::BackendMetricsSnapshot
 pub fn algeon::backend::GpuBackend::optimizer_config(&self) -> &algeon::planner::NativeOptimizerConfig
 pub fn algeon::backend::GpuBackend::probe_device_capacity(usize, query_runtime::runtime::backend_core::GpuMemoryOwnership, u64) -> algeon::error::Result<query_runtime::runtime::backend_core::GpuDeviceCapacityProbe>
 pub fn algeon::backend::GpuBackend::quarantine_device_for_qualification(&self, usize) -> algeon::error::Result<query_runtime::runtime::query_service::service::api::DeviceQuarantineInjection>
@@ -2334,14 +2348,23 @@ pub fn algeon::backend::GpuBackend::session_builder(&self) -> algeon::session::S
 impl algeon::backend::GpuBackend
 pub fn algeon::backend::GpuBackend::dataframe(&self, datafusion::dataframe::DataFrame) -> algeon::query::Query<'_>
 pub fn algeon::backend::GpuBackend::sql<'a>(&'a self, &'a datafusion::execution::context::SessionContext, &'a str) -> algeon::query::Query<'a>
+#[non_exhaustive] pub struct algeon::GpuQueuePolicy
+impl algeon::backend::GpuQueuePolicy
+pub fn algeon::backend::GpuQueuePolicy::max_queue_wait(&self) -> core::time::Duration
+pub fn algeon::backend::GpuQueuePolicy::max_queued_attempts(&self) -> usize
+pub fn algeon::backend::GpuQueuePolicy::with_max_queue_wait(self, core::time::Duration) -> Self
+pub fn algeon::backend::GpuQueuePolicy::with_max_queued_attempts(self, usize) -> Self
+impl core::default::Default for algeon::backend::GpuQueuePolicy
+pub fn algeon::backend::GpuQueuePolicy::default() -> Self
 pub struct algeon::Query<'a>
 impl<'a> algeon::query::Query<'a>
 pub async fn algeon::query::Query<'a>::collect(self) -> algeon::QueryResult<algeon::query::QueryOutput>
 pub async fn algeon::query::Query<'a>::stream(self) -> algeon::QueryResult<algeon::query::QueryStream>
 pub fn algeon::query::Query<'a>::with_deadline(self, std::time::Instant) -> Self
-pub fn algeon::query::Query<'a>::with_options(self, algeon::attempt::AttemptOptions) -> Self
+pub fn algeon::query::Query<'a>::with_observation(self, query_runtime::observability::recorder::RuntimeObservationConfig) -> Self
 pub fn algeon::query::Query<'a>::with_query_cap_bytes(self, u64) -> Self
 pub fn algeon::query::Query<'a>::with_query_id(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn algeon::query::Query<'a>::with_trace_context(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub struct algeon::QueryAttempt
 impl algeon::attempt::QueryAttempt
 pub fn algeon::attempt::QueryAttempt::attempt_id(&self) -> query_runtime::observability::schedule_projection::AttemptId
@@ -2349,12 +2372,12 @@ pub fn algeon::attempt::QueryAttempt::cancellation(&self) -> query_runtime::atte
 pub fn algeon::attempt::QueryAttempt::completion(&self) -> query_runtime::attempt::owner::AttemptCompletion
 pub async fn algeon::attempt::QueryAttempt::execute_dataframe(&self, datafusion::dataframe::DataFrame) -> datafusion_common::error::Result<algeon::attempt::AttemptStream>
 pub fn algeon::attempt::QueryAttempt::execute_physical_plan(&self, alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>, &datafusion::execution::context::SessionContext) -> datafusion_common::error::Result<algeon::attempt::AttemptStream>
+pub fn algeon::attempt::QueryAttempt::execute_sql<'a>(&'a self, &'a datafusion::execution::context::SessionContext, &'a str) -> impl core::future::future::Future<Output = datafusion_common::error::Result<algeon::attempt::AttemptStream>> + core::marker::Send + 'a
 pub fn algeon::attempt::QueryAttempt::plan_sql<'a>(&'a self, &'a datafusion::execution::context::SessionContext, &'a str) -> futures_core::future::BoxFuture<'a, datafusion_common::error::Result<alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>>>
 pub fn algeon::attempt::QueryAttempt::planning_diagnostics(&self) -> core::option::Option<algeon::planner::NativePlanningDiagnostics>
 pub fn algeon::attempt::QueryAttempt::register_sealed_report_observer<F>(&self, F) where F: core::ops::function::Fn(core::option::Option<alloc::sync::Arc<query_runtime::observability::attempt_report::QueryAttemptReport>>, query_runtime::observability::recorder::SealedRuntimeObservationSnapshot) + core::marker::Send + core::marker::Sync + 'static
 pub fn algeon::attempt::QueryAttempt::sealed_graph_claim_calibration_snapshot(&self) -> core::option::Option<algeon::attempt::SealedAttemptGraphClaimCalibrationSnapshot>
 pub fn algeon::attempt::QueryAttempt::sealed_native_execution_snapshot(&self) -> core::option::Option<algeon::attempt::SealedAttemptNativeExecutionSnapshot>
-pub fn algeon::attempt::QueryAttempt::sql<'a>(&'a self, &'a datafusion::execution::context::SessionContext, &'a str) -> impl core::future::future::Future<Output = datafusion_common::error::Result<algeon::attempt::AttemptStream>> + core::marker::Send + 'a
 impl core::fmt::Debug for algeon::attempt::QueryAttempt
 pub fn algeon::attempt::QueryAttempt::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct algeon::QueryFailure

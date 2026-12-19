@@ -18,7 +18,7 @@ async fn hold_the_only_gpu_slot(
     sql: &str,
 ) -> (QueryAttempt, AttemptStream) {
     let attempt = backend.begin_attempt(AttemptOptions::default()).expect("holder attempt should begin");
-    let mut stream = attempt.sql(ctx, sql).await.expect("holder should plan");
+    let mut stream = attempt.execute_sql(ctx, sql).await.expect("holder should plan");
     stream.try_next().await.expect("holder admits on first poll").expect("holder batch");
     assert_eq!(backend.diagnostics().unwrap().admission.active_queries, 1, "holder occupies the only active slot");
     (attempt, stream)

@@ -239,7 +239,7 @@ pub(super) fn project_physical_pressure_facts(facts: PhysicalMemoryPressureFacts
 /// does not wrap the task in `tokio::time::timeout`. Aborting the task could skip
 /// the linear attempt finalizer that returns a grant and seals its report.
 pub(super) fn attempt_options(run_deadline: Instant) -> AttemptOptions {
-    AttemptOptions { deadline: Some(run_deadline), ..AttemptOptions::default() }
+    AttemptOptions::default().with_deadline(run_deadline)
 }
 
 /// Per-attempt evidence that is not itself part of the sealed report.
@@ -361,8 +361,9 @@ pub(super) fn spawn_attempt_task_with_query_id(
     let attempt_deadline = storm
         .attempt_deadline_ms
         .map_or(attempt_deadline, |ms| attempt_deadline.min(Instant::now() + Duration::from_millis(ms)));
-    let attempt =
-        backend.begin_attempt(AttemptOptions { query_id, ..attempt_options(attempt_deadline) }).map_err(|_| ())?;
+    let mut options = attempt_options(attempt_deadline);
+    options.query_id = query_id;
+    let attempt = backend.begin_attempt(options).map_err(|_| ())?;
     if cancellation_barrier.is_none()
         && let Some(requested_after) = cancel_first_after
     {
@@ -428,7 +429,7 @@ pub(super) fn spawn_attempt_task_with_query_id(
         // output rows.
         let feature_off_cugraph_probe = query.label == FEATURE_OFF_CUGRAPH_QUERY_LABEL;
         let mut capture = OutputCapture::default();
-        match attempt.sql(&ctx, &query.sql).await {
+        match attempt.execute_sql(&ctx, &query.sql).await {
             Ok(stream) => {
                 let mut stream = stream;
                 while let Some(batch) = stream.next().await {

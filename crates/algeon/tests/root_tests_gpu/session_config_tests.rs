@@ -23,7 +23,7 @@ use parquet::arrow::ArrowWriter;
 async fn session_builder_registers_requested_families_and_preserves_setup_failures() -> QueryResult<()> {
     let _serial = super::root_gpu_fixture::lock();
     let backend =
-        GpuBackend::builder().with_exclusive_device(0).with_execution_mode(GpuExecutionMode::FunctionsOnly).build()?;
+        GpuBackend::builder().add_exclusive_device(0).with_execution_mode(GpuExecutionMode::FunctionsOnly).build()?;
     let missing = tempfile::tempdir().unwrap().path().join("missing");
     let Err(failure) = backend
         .session_builder()
@@ -52,7 +52,7 @@ async fn session_builder_registers_requested_families_and_preserves_setup_failur
 fn backend_session_does_not_register_session_config_extension() {
     let _serial = super::root_gpu_fixture::lock();
     let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = GpuBackend::builder().devices([device]).build().unwrap();
+    let backend = GpuBackend::builder().with_devices([device]).build().unwrap();
     let state = backend.install_on(SessionStateBuilder::new()).unwrap().build();
 
     assert!(!state.config_options().entries().iter().any(|entry| entry.key.starts_with("algeon_datafusion.")));
@@ -82,7 +82,7 @@ async fn default_backend_session_runs_multi_file_limits_and_medians_natively() {
         writer.close().unwrap();
     }
     let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = GpuBackend::builder().devices([device]).build().unwrap();
+    let backend = GpuBackend::builder().with_devices([device]).build().unwrap();
     let ctx = SessionContext::new_with_state(
         backend.install_on(SessionStateBuilder::new_with_default_features()).unwrap().build(),
     );
@@ -93,7 +93,7 @@ async fn default_backend_session_runs_multi_file_limits_and_medians_natively() {
     {
         let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
         let batches = attempt
-            .sql(&ctx, sql)
+            .execute_sql(&ctx, sql)
             .await
             .unwrap_or_else(|error| panic!("{sql}: {error}"))
             .try_collect::<Vec<_>>()

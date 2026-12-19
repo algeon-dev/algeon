@@ -149,8 +149,8 @@ fn build_backend(config: &GoodputConfig) -> Result<GpuBackend, Box<dyn Error>> {
         .with_max_queue_wait(config.max_queue_wait);
     Ok(GpuBackend::builder()
         .with_native_execution_config(execution_config)
-        .devices(devices)
-        .queue_policy(queue_policy)
+        .with_devices(devices)
+        .with_queue_policy(queue_policy)
         .build()?)
 }
 

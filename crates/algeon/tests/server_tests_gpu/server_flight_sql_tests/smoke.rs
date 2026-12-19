@@ -31,7 +31,7 @@ async fn flight_sql_client_can_run_select_one() {
     // to admit and then left suspended so its permit stays held.
     let holder_attempt = cleanup_backend.begin_attempt(AttemptOptions::default()).expect("holder attempt should begin");
     let mut holder_stream = holder_attempt
-        .sql(&ctx, "select src from holder_edges order by src limit 1")
+        .execute_sql(&ctx, "select src from holder_edges order by src limit 1")
         .await
         .expect("holder should plan");
     holder_stream.try_next().await.expect("holder admits on first poll").expect("holder batch");
@@ -234,7 +234,7 @@ async fn flight_sql_builder_shares_injected_backend_with_session_context() {
     // stays occupied until the stream drops, never reaching EOF.
     let holder_attempt = backend.begin_attempt(AttemptOptions::default()).expect("holder attempt should begin");
     let mut holder_stream = holder_attempt
-        .sql(&ctx, "select src from shared_edges order by src limit 1")
+        .execute_sql(&ctx, "select src from shared_edges order by src limit 1")
         .await
         .expect("holder should plan");
     holder_stream.try_next().await.expect("holder admits on first poll").expect("holder batch");
@@ -302,10 +302,10 @@ async fn backend_clone_installed_sessions_share_identity_queue_and_worker_pool_r
     assert!(first_backend.same_backend(&backend));
     assert!(second_backend.same_backend(&backend));
     assert!(first_backend.same_backend(&second_backend));
-    let backend_generation = backend.backend_metrics_snapshot().backend_generation;
+    let backend_generation = backend.metrics_snapshot().backend_generation;
     assert!(backend_generation > 0);
-    assert_eq!(first_backend.backend_metrics_snapshot().backend_generation, backend_generation);
-    assert_eq!(second_backend.backend_metrics_snapshot().backend_generation, backend_generation);
+    assert_eq!(first_backend.metrics_snapshot().backend_generation, backend_generation);
+    assert_eq!(second_backend.metrics_snapshot().backend_generation, backend_generation);
     let first_startup_records = first_backend.device_startup_records();
     let second_startup_records = second_backend.device_startup_records();
     assert_eq!(first_startup_records, second_startup_records);
@@ -365,7 +365,7 @@ async fn backend_clone_installed_sessions_share_identity_queue_and_worker_pool_r
     // once to admit and held without reaching EOF.
     let holder_attempt = backend.begin_attempt(AttemptOptions::default()).expect("holder attempt should begin");
     let mut holder_stream = holder_attempt
-        .sql(&first_session, "select src from first_edges order by src limit 1")
+        .execute_sql(&first_session, "select src from first_edges order by src limit 1")
         .await
         .expect("holder should plan");
     holder_stream.try_next().await.expect("holder admits on first poll").expect("holder batch");

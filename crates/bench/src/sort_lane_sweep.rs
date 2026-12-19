@@ -245,8 +245,8 @@ fn build_backend(
     let devices = GpuDeviceConfig::homogeneous([0], &template, GpuMemoryOwnership::WholeDeviceExclusive);
     Ok(GpuBackend::builder()
         .with_native_execution_config(execution_config)
-        .devices(devices)
-        .queue_policy(GpuQueuePolicy::default())
+        .with_devices(devices)
+        .with_queue_policy(GpuQueuePolicy::default())
         .build()?)
 }
 
@@ -272,10 +272,10 @@ async fn run_query(
     query_timeout: Duration,
 ) -> Result<(SweepSample, Option<Arc<QueryAttemptReport>>), Box<dyn Error>> {
     let started = Instant::now();
-    let attempt = backend.begin_attempt_with_query_cap_bytes(AttemptOptions::default(), query_cap_bytes)?;
+    let attempt = backend.begin_attempt(AttemptOptions::default().with_query_cap_bytes(query_cap_bytes))?;
     let completion = attempt.completion();
     let outcome = timeout(query_timeout, async {
-        let mut stream = attempt.sql(ctx, sql).await?;
+        let mut stream = attempt.execute_sql(ctx, sql).await?;
         let mut batches = Vec::new();
         let mut rows = 0_usize;
         while let Some(batch) = stream.next().await {
@@ -549,11 +549,11 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         let cancel_ctx = Arc::new(new_session(&backend)?);
         cancel_ctx.register_parquet("a", branch_a.to_string_lossy().as_ref(), ParquetReadOptions::default()).await?;
         cancel_ctx.register_parquet("b", branch_b.to_string_lossy().as_ref(), ParquetReadOptions::default()).await?;
-        let attempt = backend.begin_attempt_with_query_cap_bytes(AttemptOptions::default(), query_cap_bytes)?;
+        let attempt = backend.begin_attempt(AttemptOptions::default().with_query_cap_bytes(query_cap_bytes))?;
         let cancellation = attempt.cancellation();
         let completion = attempt.completion();
         let drain = tokio::spawn(async move {
-            let mut stream = attempt.sql(&cancel_ctx, HEAVY_SQL).await.map_err(|error| error.to_string())?;
+            let mut stream = attempt.execute_sql(&cancel_ctx, HEAVY_SQL).await.map_err(|error| error.to_string())?;
             while stream.next().await.is_some() {}
             Ok::<_, String>(())
         });

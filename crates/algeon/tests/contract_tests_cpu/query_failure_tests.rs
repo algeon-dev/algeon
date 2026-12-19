@@ -6,7 +6,7 @@ use datafusion::common::DataFusionError;
 #[test]
 fn setup_errors_propagate_without_creating_retry_evidence() {
     fn validate() -> QueryResult<()> {
-        GpuBackend::builder().with_exclusive_device(0).with_exclusive_device(0).validate()?;
+        GpuBackend::builder().add_exclusive_device(0).add_exclusive_device(0).validate()?;
         Ok(())
     }
 

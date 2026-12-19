@@ -859,7 +859,7 @@ async fn cugraph_sql_gpu_composed_attempt_returns_cache_checkouts_before_deferre
         .with_default_query_limit_bytes(128 * 1024 * 1024)
         .with_cache_cap_bytes(CACHE_CAP_BYTES);
     let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = GpuBackend::builder().devices([device]).build().unwrap();
+    let backend = GpuBackend::builder().with_devices([device]).build().unwrap();
     let cugraph = CugraphSqlConfig::default();
     let mut config = SessionConfig::new()
         .with_target_partitions(1)
@@ -881,7 +881,7 @@ async fn cugraph_sql_gpu_composed_attempt_returns_cache_checkouts_before_deferre
     // ForceAtlas2 currently stays on its owning uncached graph-builder path.
     let primer = backend.begin_attempt(AttemptOptions::default()).unwrap();
     let primer_completion = primer.completion();
-    let mut primer_stream = primer.sql(&ctx, PAGERANK_FORCEATLAS2_JOIN_SQL).await.unwrap();
+    let mut primer_stream = primer.execute_sql(&ctx, PAGERANK_FORCEATLAS2_JOIN_SQL).await.unwrap();
     while let Some(batch) = primer_stream.next().await {
         batch.expect("the cache-primer attempt must complete");
     }
@@ -991,7 +991,7 @@ async fn cugraph_sql_resident_graph_key_names_the_narrowed_vertex_type() {
         .with_default_query_limit_bytes(128 * 1024 * 1024)
         .with_cache_cap_bytes(CACHE_CAP_BYTES);
     let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = GpuBackend::builder().devices([device]).build().unwrap();
+    let backend = GpuBackend::builder().with_devices([device]).build().unwrap();
     let state = backend
         .install_on(
             SessionStateBuilder::new()
@@ -1015,7 +1015,7 @@ async fn cugraph_sql_resident_graph_key_names_the_narrowed_vertex_type() {
             );
             let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
             let completion = attempt.completion();
-            let mut stream = attempt.sql(ctx, &sql).await.unwrap();
+            let mut stream = attempt.execute_sql(ctx, &sql).await.unwrap();
             let mut outcome = Ok(0);
             while let Some(batch) = stream.next().await {
                 outcome = match (outcome, batch) {
@@ -1057,7 +1057,7 @@ async fn cugraph_sql_backend_session_records_query_service_admission_metrics() {
     write_tiny_directed_edges(&path);
 
     let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = GpuBackend::builder().devices([device]).build().unwrap();
+    let backend = GpuBackend::builder().with_devices([device]).build().unwrap();
     let cugraph = CugraphSqlConfig::default();
     let mut config = SessionConfig::new()
         .with_target_partitions(1)
@@ -1128,7 +1128,7 @@ async fn filtered_local_parquet_context(
     let profile = GpuDeviceProfile::new(0)
         .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: device_capacity_bytes });
     let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = GpuBackend::builder().devices([device]).build().unwrap();
+    let backend = GpuBackend::builder().with_devices([device]).build().unwrap();
     let cugraph = CugraphSqlConfig::default();
     let mut config = SessionConfig::new()
         .with_target_partitions(1)
@@ -1216,7 +1216,7 @@ async fn cugraph_sql_gpu_overlapping_same_key_bfs_share_one_traversal() {
         .with_max_active_attempts(2)
         .with_installation_bounds(GpuDeviceInstallationBounds::new(8, 8, 2));
     let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = GpuBackend::builder().devices([device]).build().unwrap();
+    let backend = GpuBackend::builder().with_devices([device]).build().unwrap();
     let cugraph = CugraphSqlConfig {
         host_boundary_config: GpuIslandHostBoundaryConfig::try_new(1024 * 1024, 1).unwrap(),
         ..CugraphSqlConfig::default()
@@ -1348,7 +1348,7 @@ async fn cugraph_sql_gpu_actual_allocation_exceeding_query_cap_reports_memory_li
         GpuDeviceProfile::new(0).with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: 1024 }),
         GpuMemoryOwnership::WholeDeviceExclusive,
     );
-    let backend = GpuBackend::builder().devices([device]).build().unwrap();
+    let backend = GpuBackend::builder().with_devices([device]).build().unwrap();
     let state = backend
         .install_on(SessionStateBuilder::new_with_default_features())
         .unwrap()

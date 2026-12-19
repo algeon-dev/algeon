@@ -824,8 +824,8 @@ async fn run_runtime_no_rescue_constrained(bench: &Path) -> ToolResult<CaseResul
     let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
     let backend = GpuBackend::builder()
         .with_native_execution_config(NativeExecutionConfig::new(SourceChunking::try_new(1024 * 1024, 1, 1, 1)?))
-        .queue_policy(GpuQueuePolicy::default())
-        .devices([device])
+        .with_queue_policy(GpuQueuePolicy::default())
+        .with_devices([device])
         .build()?;
     let work = async {
     let state = SessionStateBuilder::new_with_default_features().with_config(direct_cfg());
@@ -1008,8 +1008,8 @@ fn build_backend(default_query_limit_bytes: u64) -> ToolResult<GpuBackend> {
     let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
     Ok(GpuBackend::builder()
         .with_native_execution_config(NativeExecutionConfig::default())
-        .queue_policy(GpuQueuePolicy::default())
-        .devices([device])
+        .with_queue_policy(GpuQueuePolicy::default())
+        .with_devices([device])
         .build()?)
 }
 

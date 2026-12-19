@@ -47,7 +47,7 @@ async fn run() -> anyhow::Result<()> {
     let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
     let backend = GpuBackend::builder()
         .with_native_execution_config(NativeExecutionConfig::default())
-        .devices([device])
+        .with_devices([device])
         .build()
         .map_err(|error| anyhow!("no usable CUDA device 0 for this example: {error}"))?;
 
@@ -92,7 +92,7 @@ async fn run() -> anyhow::Result<()> {
     // Dropping the stream still produces a bounded terminal report, so
     // completion does not depend on result consumption.
     let dropped = backend.begin_attempt(AttemptOptions::default())?;
-    let stream = dropped.sql(&ctx_a, "SELECT * FROM fallback_values").await?;
+    let stream = dropped.execute_sql(&ctx_a, "SELECT * FROM fallback_values").await?;
     drop(stream);
     print_report(dropped.completion().await.as_ref());
     Ok(())
@@ -152,7 +152,7 @@ async fn run_and_capture(
     ctx: &SessionContext,
     sql: &str,
 ) -> anyhow::Result<Arc<QueryAttemptReport>> {
-    let stream = attempt.sql(ctx, sql).await?;
+    let stream = attempt.execute_sql(ctx, sql).await?;
     for batch in stream.collect::<Vec<_>>().await {
         batch.context("consume attempt result stream")?;
     }

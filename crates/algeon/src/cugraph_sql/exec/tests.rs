@@ -2612,7 +2612,7 @@ async fn repeated_similarity_cte_executes_once_per_attempt_across_graph_inputs()
     // Repeating the same SQL in another attempt must execute its producer again.
     for (sql, executions) in [(&repeated, 1), (&repeated, 1), (&independent, 2)] {
         let attempt = backend.backend().begin_attempt(AttemptOptions::default()).unwrap();
-        let batches = attempt.sql(&ctx, sql).await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+        let batches = attempt.execute_sql(&ctx, sql).await.unwrap().try_collect::<Vec<_>>().await.unwrap();
         let report = attempt.completion().await;
         assert_eq!(report.outcome, AttemptOutcome::Succeeded, "{report:#?}");
         assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::Completed, "{report:#?}");
@@ -2661,7 +2661,7 @@ async fn force_atlas2_count_and_coordinate_sums_execute_natively() {
 
     let attempt = backend.backend().begin_attempt(AttemptOptions::default()).unwrap();
     let stream = attempt
-        .sql(
+        .execute_sql(
             &ctx,
             "SELECT COUNT(*) AS vertices, SUM(x) AS sum_x, SUM(y) AS sum_y \
              FROM cugraph_force_atlas2(\

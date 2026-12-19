@@ -30,7 +30,7 @@ fn public_backend_startup_records_capture_four_device_identities() {
         .map(|ordinal| GpuDeviceConfig::new(device_profile(ordinal), GpuMemoryOwnership::WholeDeviceExclusive));
     let backend = GpuBackend::builder()
         .with_native_execution_config(NativeExecutionConfig::default())
-        .devices(devices)
+        .with_devices(devices)
         .build()
         .expect("public backend builds across the qualifying devices");
 

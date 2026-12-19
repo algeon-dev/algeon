@@ -23,7 +23,6 @@ pub(crate) fn build_installed_gpu_backend(
     max_active_attempts: usize,
     execution_mode: GpuExecutionMode,
 ) -> Result<GpuBackend> {
-    let native_optimizer_config = native_optimizer_config.with_execution_mode(execution_mode);
     let device_profile = GpuDeviceProfile::new(0)
         .with_memory_limit(device_memory_limit)
         .with_cache_cap_bytes(0)
@@ -32,9 +31,11 @@ pub(crate) fn build_installed_gpu_backend(
         .with_derived_installation_bounds(max_active_attempts);
     let device_config = GpuDeviceConfig::new(device_profile, GpuMemoryOwnership::WholeDeviceExclusive);
     GpuBackend::builder()
-        .with_optimizer_config(native_optimizer_config)
-        .devices([device_config])
-        .queue_policy(GpuQueuePolicy::default())
+        .with_execution_mode(execution_mode)
+        .with_native_execution_config(native_optimizer_config.native_execution_config().clone())
+        .with_native_optimizer_options(native_optimizer_config.native_optimizer_options().clone())
+        .with_devices([device_config])
+        .with_queue_policy(GpuQueuePolicy::default())
         .build()
 }
 

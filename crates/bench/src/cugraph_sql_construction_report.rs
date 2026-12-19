@@ -75,7 +75,7 @@ async fn run_report(dir: &Path, rows: usize) -> Result<(), Box<dyn Error>> {
     let backend = GpuBackend::builder()
         .with_execution_mode(execution_mode)
         .with_native_execution_config(native_execution_config()?)
-        .devices([device])
+        .with_devices([device])
         .build()?;
     let state = backend
         .install_on(SessionStateBuilder::new().with_config(config).with_default_features())?

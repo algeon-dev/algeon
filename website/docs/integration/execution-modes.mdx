@@ -41,7 +41,7 @@ builds its backend like this.
 use algeon::{GpuBackend, GpuExecutionMode};
 
 let backend = GpuBackend::builder()
-    .with_exclusive_device(0)
+    .add_exclusive_device(0)
     .with_execution_mode(GpuExecutionMode::FunctionsOnly)
     .build()?;
 ```

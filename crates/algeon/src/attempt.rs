@@ -6,7 +6,7 @@
 //!
 //! 1. Get [`QueryAttempt::completion`] before planning so you can read the
 //!    report even if planning fails.
-//! 2. Run [`QueryAttempt::sql`] or inspect the output of [`QueryAttempt::plan_sql`]
+//! 2. Run [`QueryAttempt::execute_sql`] or inspect the output of [`QueryAttempt::plan_sql`]
 //!    and pass it to [`QueryAttempt::execute_physical_plan`].
 //! 3. Read the stream to the end or drop it, then await completion.
 //!
@@ -91,6 +91,7 @@ use crate::{
 /// [`RuntimeObservationConfig::NATIVE_EXECUTION_MAX_RECORDS`] and
 /// [`RuntimeObservationConfig::NATIVE_EXECUTION_MAX_BYTES`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct AttemptOptions {
     /// Optional caller correlation copied into the terminal attempt report.
     pub query_id: Option<String>,
@@ -102,6 +103,9 @@ pub struct AttemptOptions {
     pub deadline: Option<Instant>,
     /// Query-local runtime observation retention policy.
     pub observation: RuntimeObservationConfig,
+    /// Exact GPU memory cap in bytes. If absent, admission derives the cap
+    /// from the selected device profile and available capacity.
+    pub query_cap_bytes: Option<u64>,
 }
 
 impl Default for AttemptOptions {
@@ -111,7 +115,42 @@ impl Default for AttemptOptions {
             trace_context: None,
             deadline: None,
             observation: RuntimeObservationConfig::native_execution(),
+            query_cap_bytes: None,
         }
+    }
+}
+
+impl AttemptOptions {
+    /// Sets the caller's non-blank query ID, up to 256 UTF-8 bytes.
+    pub fn with_query_id(mut self, id: impl Into<String>) -> Self {
+        self.query_id = Some(id.into());
+        self
+    }
+
+    /// Sets opaque, non-blank trace context, up to 1024 UTF-8 bytes.
+    pub fn with_trace_context(mut self, trace_context: impl Into<String>) -> Self {
+        self.trace_context = Some(trace_context.into());
+        self
+    }
+
+    /// Sets an absolute deadline on this process's monotonic clock.
+    /// Report publication can outlast the deadline while cleanup completes.
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Sets the attempt's runtime observation retention policy.
+    pub fn with_observation(mut self, observation: RuntimeObservationConfig) -> Self {
+        self.observation = observation;
+        self
+    }
+
+    /// Requests an exact GPU memory cap in bytes. Admission must grant the
+    /// full amount or reject the request.
+    pub fn with_query_cap_bytes(mut self, bytes: u64) -> Self {
+        self.query_cap_bytes = Some(bytes);
+        self
     }
 }
 
@@ -274,7 +313,7 @@ impl InvocationAttempt {
 
 /// One query attempt. You can inspect a plan before starting its result stream.
 ///
-/// Call [`Self::sql`], [`Self::execute_dataframe`] or [`Self::execute_physical_plan`]
+/// Call [`Self::execute_sql`], [`Self::execute_dataframe`] or [`Self::execute_physical_plan`]
 /// once. A second execution returns an error. Once the stream starts, it
 /// determines the final outcome.
 pub struct QueryAttempt {
@@ -306,25 +345,7 @@ impl GpuBackend {
     /// Starts an attempt after validating the query ID and trace context.
     /// Obtain [`QueryAttempt::completion`] before planning to retain the report.
     pub fn begin_attempt(&self, options: AttemptOptions) -> Result<QueryAttempt> {
-        self.begin_attempt_with_cap(options, None)
-    }
-
-    /// Starts an attempt with a fixed GPU memory cap in bytes.
-    /// Admission must grant the full amount or reject the request.
-    pub fn begin_attempt_with_query_cap_bytes(
-        &self,
-        options: AttemptOptions,
-        query_cap_bytes: u64,
-    ) -> Result<QueryAttempt> {
-        self.begin_attempt_with_cap(options, Some(query_cap_bytes))
-    }
-
-    pub(crate) fn begin_attempt_with_cap(
-        &self,
-        options: AttemptOptions,
-        query_cap_bytes: Option<u64>,
-    ) -> Result<QueryAttempt> {
-        QueryAttempt::begin(self.session_capability(), options, query_cap_bytes)
+        QueryAttempt::begin(self.session_capability(), options)
     }
 
     /// Removes up to `max` reports that had no receiver at publication.
@@ -340,7 +361,7 @@ impl GpuBackend {
 }
 
 impl QueryAttempt {
-    fn begin(session: &GpuBackendSession, options: AttemptOptions, query_cap_bytes: Option<u64>) -> Result<Self> {
+    fn begin(session: &GpuBackendSession, options: AttemptOptions) -> Result<Self> {
         let correlation_error = |error: QueryError| {
             Error::from_native("algeon_datafusion.attempt.begin", error.message().to_owned(), error)
         };
@@ -363,7 +384,7 @@ impl QueryAttempt {
             admission_rejection: begin.owner.admission_rejection(),
             admission_binding: begin.owner.admission_binding(),
             query_id: state_query_id,
-            query_cap_bytes,
+            query_cap_bytes: options.query_cap_bytes,
             cancellation: begin.owner.cancellation(),
             sealed_metrics_target: Mutex::new(None),
             result_stream_started: AtomicBool::new(false),
@@ -566,7 +587,7 @@ impl QueryAttempt {
     }
 
     /// Plans SQL and starts the result stream for this attempt.
-    pub fn sql<'a>(
+    pub fn execute_sql<'a>(
         &'a self,
         ctx: &'a SessionContext,
         sql: &'a str,
@@ -701,7 +722,7 @@ pub(crate) fn execute_in_internal_attempt(
     task_context: Arc<TaskContext>,
     execute: impl FnOnce(Arc<TaskContext>) -> DataFusionResult<SendableRecordBatchStream>,
 ) -> DataFusionResult<SendableRecordBatchStream> {
-    let attempt = QueryAttempt::begin(session, AttemptOptions::default(), None).map_err(DataFusionError::from)?;
+    let attempt = QueryAttempt::begin(session, AttemptOptions::default()).map_err(DataFusionError::from)?;
     let index = NativePlanIndex::build(plan);
     let _ = attempt.state.handle.set_disposition(disposition_for(index.disposition()));
     let owner = attempt.take_owner()?;
@@ -745,7 +766,7 @@ pub(crate) fn attempt_ticket_with_options_for_test(
     evidence: Option<AttemptCapabilityEvidence>,
     options: AttemptOptions,
 ) -> (QueryAttempt, Arc<QueryAdmissionTicket>) {
-    let attempt = QueryAttempt::begin(source.session(), options, None).expect("a test attempt begins");
+    let attempt = QueryAttempt::begin(source.session(), options).expect("a test attempt begins");
     attempt.state.handle.set_disposition(AttemptDisposition::Native).expect("a new attempt accepts a disposition");
     let (ticket, _) = attempt
         .invocation
@@ -1123,7 +1144,7 @@ mod tests {
 
         let attempt = backend.backend().begin_attempt(AttemptOptions::default()).unwrap();
         let mut stream = attempt
-            .sql(&ctx, "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst FROM edges))")
+            .execute_sql(&ctx, "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst FROM edges))")
             .await
             .expect("feature-off execution must fail from the returned result stream");
         let error = stream

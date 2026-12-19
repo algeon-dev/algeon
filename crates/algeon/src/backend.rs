@@ -44,7 +44,7 @@ use crate::{
         BackendDiagnostics, BackendMetricsSnapshot, DeviceTelemetrySnapshot, GpuBackendCloseSnapshot,
         GpuBackendDeviceStartupRecord, KvikioProcessConfig,
     },
-    planner::{GpuExecutionMode, NativeOptimizerConfig},
+    planner::{GpuExecutionMode, NativeOptimizerConfig, NativeOptimizerOptions},
     s3_storage::install_s3_storage,
     session::{AlgeonSessionStateBuilderExt, SessionBuilder, installed_algeon_native_optimizer_config},
 };
@@ -262,7 +262,7 @@ impl GpuBackend {
 
     /// Returns current metrics for this backend. Your application exports
     /// and retains the samples.
-    pub fn backend_metrics_snapshot(&self) -> BackendMetricsSnapshot {
+    pub fn metrics_snapshot(&self) -> BackendMetricsSnapshot {
         self.session.backend_metrics_snapshot()
     }
 
@@ -493,8 +493,8 @@ impl InstalledTestGpuBackend {
         let backend = GpuBackend::builder()
             .with_native_execution_config(native_execution_config)
             .with_execution_mode(execution_mode)
-            .devices([device])
-            .queue_policy(queue_policy)
+            .with_devices([device])
+            .with_queue_policy(queue_policy)
             .with_attempt_completion_queue_capacity(64)
             .build()
             .expect("test backend configuration must be valid");
@@ -543,14 +543,6 @@ impl Drop for InstalledTestGpuBackend {
 }
 
 impl GpuBackendBuilder {
-    /// Replaces the optimizer template used by installed sessions.
-    ///
-    /// Backend construction binds its execution settings to this backend's admission authority.
-    pub fn with_optimizer_config(mut self, optimizer_config: NativeOptimizerConfig) -> Self {
-        self.optimizer_config = optimizer_config;
-        self
-    }
-
     /// Retain bounded reports whose completion receivers were abandoned.
     pub fn with_attempt_completion_queue_capacity(mut self, capacity: usize) -> Self {
         self.attempt_completion_queue_capacity = Some(capacity);
@@ -571,26 +563,33 @@ impl GpuBackendBuilder {
         self
     }
 
+    /// Sets the native optimizer options used after lowering.
+    pub fn with_native_optimizer_options(mut self, options: NativeOptimizerOptions) -> Self {
+        self.optimizer_config = self.optimizer_config.with_native_optimizer_options(options);
+        self
+    }
+
     /// Adds a CUDA device with automatic capacity and two active query slots.
     ///
     /// Use this only when your process owns the whole device's allocator.
     /// The [default profile](GpuDeviceProfile::new) divides the available
     /// query memory between both slots even when one is idle. Duplicate
-    /// ordinals fail validation. For partitions or custom limits, use [`Self::devices`].
-    pub fn with_exclusive_device(mut self, ordinal: usize) -> Self {
+    /// ordinals fail validation. For partitions or custom limits, use [`Self::with_devices`].
+    pub fn add_exclusive_device(mut self, ordinal: usize) -> Self {
         self.devices
             .push(GpuDeviceConfig::new(GpuDeviceProfile::new(ordinal), GpuMemoryOwnership::WholeDeviceExclusive));
         self
     }
 
-    /// Replaces all previously configured devices with the supplied set.
-    pub fn devices(mut self, devices: impl IntoIterator<Item = GpuDeviceConfig>) -> Self {
+    /// Replaces all previously configured devices, including devices added by
+    /// [`Self::add_exclusive_device`].
+    pub fn with_devices(mut self, devices: impl IntoIterator<Item = GpuDeviceConfig>) -> Self {
         self.devices = devices.into_iter().collect();
         self
     }
 
     /// Sets the queue limits shared by all devices.
-    pub fn queue_policy(mut self, queue_policy: GpuQueuePolicy) -> Self {
+    pub fn with_queue_policy(mut self, queue_policy: GpuQueuePolicy) -> Self {
         self.queue_policy = queue_policy;
         self
     }
@@ -612,13 +611,14 @@ impl GpuBackendBuilder {
     /// Checks device settings, installation bounds, memory manager options
     /// and queue limits without claiming devices or initializing CUDA.
     ///
-    /// [`Self::build`] also checks capacity against the detected devices.
+    /// The builder can still be used after validation. [`Self::build`] also
+    /// checks capacity against the detected devices.
     /// To check capacity separately, use [`GpuBackend::probe_device_capacity`].
-    pub fn validate(self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         validated_backend_construction(
-            self.optimizer_config,
-            self.devices,
-            self.queue_policy,
+            self.optimizer_config.clone(),
+            self.devices.clone(),
+            self.queue_policy.clone(),
             self.attempt_completion_queue_capacity,
         )?;
         Ok(())
@@ -664,10 +664,7 @@ mod tests {
         physical_plan::ExecutionPlan,
         physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner},
     };
-    use query_planning::{
-        error::{QueryError, QueryErrorCode},
-        optimizer::NativeOptimizerOptions,
-    };
+    use query_planning::error::{QueryError, QueryErrorCode};
     use tokio::runtime::Builder as TestRuntimeBuilder;
 
     use super::*;
@@ -684,7 +681,7 @@ mod tests {
                 GpuMemoryOwnership::WholeDeviceExclusive,
             )
         });
-        GpuBackend::builder().devices(devices)
+        GpuBackend::builder().with_devices(devices)
     }
 
     fn bounded_execution_config() -> NativeExecutionConfig {
@@ -738,8 +735,8 @@ mod tests {
         let backend = validated(
             GpuBackend::builder()
                 .with_native_execution_config(bounded_execution_config())
-                .devices(devices.clone())
-                .queue_policy(policy),
+                .with_devices(devices.clone())
+                .with_queue_policy(policy),
         )
         .unwrap();
 
@@ -760,7 +757,7 @@ mod tests {
             GpuQueuePolicy::default().with_max_queued_attempts(0),
             GpuQueuePolicy::default().with_max_queue_wait(std::time::Duration::ZERO),
         ] {
-            let error = validated(bounded_backend_builder(&[0]).queue_policy(policy)).unwrap_err();
+            let error = validated(bounded_backend_builder(&[0]).with_queue_policy(policy)).unwrap_err();
             assert_eq!(error.code(), ErrorCode::InvalidConfiguration);
         }
     }
@@ -770,43 +767,45 @@ mod tests {
         let native_execution_config =
             NativeExecutionConfig::new(SourceChunking::try_new(1024, 2, 4, 2).expect("valid source chunking"));
         let optimizer_options = NativeOptimizerOptions::disabled();
-        let optimizer_config = NativeOptimizerConfig::default()
-            .with_native_execution_config(native_execution_config.clone())
-            .with_native_optimizer_options(optimizer_options.clone())
-            .with_execution_mode(GpuExecutionMode::NativeRequired);
-
         let device = GpuDeviceConfig::new(
             GpuDeviceProfile::new(0).with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: 4096 }),
             GpuMemoryOwnership::WholeDeviceExclusive,
         );
-        let backend =
-            validated(GpuBackend::builder().with_optimizer_config(optimizer_config).devices([device])).unwrap();
-
-        let state = super::install_backend_optimizer_config(SessionStateBuilder::new(), &backend.optimizer_config)
-            .unwrap()
-            .build();
-        let installed = installed_algeon_native_optimizer_config(&state).unwrap();
-        assert_eq!(installed.execution_mode(), GpuExecutionMode::NativeRequired);
-        assert_eq!(installed.native_optimizer_options(), &optimizer_options);
-        assert_eq!(installed.native_execution_config().source_chunking(), native_execution_config.source_chunking());
-        assert_eq!(installed.native_optimizer_options(), backend.optimizer_config.native_optimizer_options());
-        assert_eq!(
-            installed.native_execution_config().source_chunking().max_source_chunk_bytes.get(),
-            backend.optimizer_config.native_execution_config().source_chunking().max_source_chunk_bytes.get()
-        );
-        assert_eq!(
-            installed.native_execution_config().source_chunking().max_row_groups_per_chunk.get(),
-            backend.optimizer_config.native_execution_config().source_chunking().max_row_groups_per_chunk.get()
-        );
-        assert_eq!(
-            installed.native_execution_config().source_chunking().max_retry_attempts.get(),
-            backend.optimizer_config.native_execution_config().source_chunking().max_retry_attempts.get()
-        );
-        assert_eq!(
-            installed.native_execution_config().max_source_reads_in_flight(),
-            backend.optimizer_config.native_execution_config().max_source_reads_in_flight()
-        );
-        assert!(!state.config_options().entries().iter().any(|entry| entry.key.starts_with("algeon_datafusion.")));
+        let builder = GpuBackend::builder().with_devices([device]);
+        for (builder, mode) in [
+            (
+                builder
+                    .clone()
+                    .with_execution_mode(GpuExecutionMode::NativePreferred)
+                    .with_native_execution_config(native_execution_config.clone())
+                    .with_native_optimizer_options(optimizer_options.clone()),
+                GpuExecutionMode::NativePreferred,
+            ),
+            (
+                builder
+                    .with_native_optimizer_options(optimizer_options.clone())
+                    .with_native_execution_config(native_execution_config.clone())
+                    .with_execution_mode(GpuExecutionMode::NativeRequired),
+                GpuExecutionMode::NativeRequired,
+            ),
+        ] {
+            let backend = validated(builder).unwrap();
+            let state = super::install_backend_optimizer_config(SessionStateBuilder::new(), &backend.optimizer_config)
+                .unwrap()
+                .build();
+            let installed = installed_algeon_native_optimizer_config(&state).unwrap();
+            assert_eq!(installed.execution_mode(), mode);
+            assert_eq!(installed.native_optimizer_options(), &optimizer_options);
+            assert_eq!(
+                installed.native_execution_config().source_chunking(),
+                native_execution_config.source_chunking()
+            );
+            assert_eq!(
+                installed.native_execution_config().max_source_reads_in_flight(),
+                native_execution_config.max_source_reads_in_flight()
+            );
+            assert!(!state.config_options().entries().iter().any(|entry| entry.key.starts_with("algeon_datafusion.")));
+        }
     }
 
     #[test]
@@ -956,12 +955,19 @@ mod tests {
 
     #[test]
     fn backend_builder_validate_accepts_consistent_declaration_without_gpu_resources() {
-        bounded_backend_builder(&[0]).validate().expect("consistent declaration passes dry-run validation");
+        let builder = bounded_backend_builder(&[0]).add_exclusive_device(0);
+        let replacement = GpuDeviceConfig::new(
+            GpuDeviceProfile::new(1).with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: 4096 }),
+            GpuMemoryOwnership::WholeDeviceExclusive,
+        );
+        let builder = builder.with_devices([replacement.clone()]);
+        builder.validate().expect("replacement removes the duplicate device");
+        assert_eq!(validated_devices(&validated(builder).unwrap()), [replacement]);
     }
 
     #[test]
     fn backend_builder_validate_rejects_empty_devices() {
-        let error = GpuBackend::builder().devices([]).validate().expect_err("dry-run must reject empty devices");
+        let error = GpuBackend::builder().with_devices([]).validate().expect_err("dry-run must reject empty devices");
         assert_eq!(error.code(), ErrorCode::InvalidConfiguration);
         assert_eq!(error.fact_value("field"), Some("device_ordinals"));
         assert_eq!(error.fact_value("reason"), Some("empty"));
@@ -1007,7 +1013,7 @@ mod tests {
 
         let error = GpuBackend::builder()
             .with_native_execution_config(bounded_execution_config())
-            .devices([device])
+            .with_devices([device])
             .validate()
             .expect_err("a limit above the static partition is a configuration error");
 

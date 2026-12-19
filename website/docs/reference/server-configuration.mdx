@@ -396,7 +396,7 @@ max_model_bytes = 268435456
 
 Without `root`, `gpu_list_functions()` lists `cuml_forest_predict` as
 unavailable with `model_root_unconfigured`. Embedded sessions use
-`CumlModelStoreConfig` through `try_with_cuml_sql_config`, and
+`CumlModelStoreConfig` through `try_with_cuml_sql(config)`, and
 [Model files](../cuml/udtfs/cuml_forest_predict.mdx#model-files) covers path
 resolution, rejections and the trust boundary.
 

@@ -51,7 +51,7 @@ async fn collect_native(backend: &GpuBackend, ctx: &SessionContext, sql: &str) -
 fn session(mode: GpuExecutionMode) -> (GpuBackend, SessionContext) {
     let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
     let backend = GpuBackend::builder()
-        .devices([device])
+        .with_devices([device])
         .with_execution_mode(mode)
         .build()
         .expect("the Iceberg GPU test requires CUDA device 0");

@@ -202,7 +202,12 @@ fn build_attempt_backend(
             .with_installation_bounds(GpuBackendDeviceInstallationBounds::new(2, 2, 1)),
         GpuMemoryOwnership::WholeDeviceExclusive,
     );
-    Ok(GpuBackend::builder().with_optimizer_config(optimizer_config).devices([device]).build()?)
+    Ok(GpuBackend::builder()
+        .with_execution_mode(optimizer_config.execution_mode())
+        .with_native_execution_config(optimizer_config.native_execution_config().clone())
+        .with_native_optimizer_options(optimizer_config.native_optimizer_options().clone())
+        .with_devices([device])
+        .build()?)
 }
 
 struct QueryProcessingContext<'a> {
@@ -388,8 +393,7 @@ async fn execute_for_real(
 ) -> ToolResult<(ObservationGroup, Arc<QueryAttemptReport>)> {
     let (ctx, physical) =
         plan_workload_physical_for_attempt(workload, query_id, root, sql, session_config, backend).await?;
-    let attempt =
-        backend.begin_attempt(AttemptOptions { query_id: Some(query_id.to_string()), ..AttemptOptions::default() })?;
+    let attempt = backend.begin_attempt(AttemptOptions::default().with_query_id(query_id))?;
     // Obtained before execution starts so it observes every terminal outcome,
     // per `QueryAttempt::completion`'s documented contract.
     let completion = attempt.completion();

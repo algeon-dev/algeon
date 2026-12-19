@@ -89,7 +89,7 @@ impl SessionBuilder {
     /// feature. Set the model root to an existing directory for
     /// `cuml_forest_predict`. [`CumlSqlConfig::default`] leaves it unset.
     pub fn with_cuml_sql(self, config: CumlSqlConfig) -> Self {
-        Self(self.0.and_then(|builder| builder.try_with_cuml_sql_config(config)))
+        Self(self.0.and_then(|builder| builder.try_with_cuml_sql(config)))
     }
 
     /// Creates the context or returns the first setup failure. Setup runs
@@ -121,17 +121,12 @@ pub trait AlgeonSessionStateBuilderExt {
     fn try_with_cuvs_sql(self) -> DataFusionResult<Self>
     where Self: Sized;
 
-    /// Registers cuML with [`CumlSqlConfig::default`]. Forest prediction
-    /// reports `model_root_unconfigured`. To enable it, use
-    /// [`Self::try_with_cuml_sql_config`].
-    fn try_with_cuml_sql(self) -> DataFusionResult<Self>
-    where Self: Sized;
-
-    /// Registers cuML with an optional model store for `cuml_forest_predict`.
+    /// Registers cuML functions. Use [`CumlSqlConfig::default`] unless
+    /// you need a model store for `cuml_forest_predict`.
     /// A configured root must be an existing directory. Registration fails
     /// for an opaque query planner or a change to the registered root or
     /// `max_model_bytes`. Repeating the same settings has no effect.
-    fn try_with_cuml_sql_config(self, config: CumlSqlConfig) -> DataFusionResult<Self>
+    fn try_with_cuml_sql(self, config: CumlSqlConfig) -> DataFusionResult<Self>
     where Self: Sized;
 
     /// Registers cuGraph with the supplied graph defaults. Repeating the
@@ -171,11 +166,7 @@ impl AlgeonSessionStateBuilderExt for SessionStateBuilder {
         )
     }
 
-    fn try_with_cuml_sql(self) -> DataFusionResult<Self> {
-        self.try_with_cuml_sql_config(CumlSqlConfig::default())
-    }
-
-    fn try_with_cuml_sql_config(self, config: CumlSqlConfig) -> DataFusionResult<Self> {
+    fn try_with_cuml_sql(self, config: CumlSqlConfig) -> DataFusionResult<Self> {
         let availability = GpuFunctionAvailability::of_build_feature(cfg!(feature = "cuml"));
         let model_store = config.model_store.map(CumlModelStore::try_new).transpose()?.map(Arc::new);
         install_gpu_sql_family(

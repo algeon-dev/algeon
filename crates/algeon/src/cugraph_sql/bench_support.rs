@@ -39,7 +39,7 @@ pub fn backend_cugraph_sql_context_with_mode(
     mode: GpuExecutionMode,
 ) -> (GpuBackend, SessionContext) {
     let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = GpuBackend::builder().with_execution_mode(mode).devices([device]).build().unwrap();
+    let backend = GpuBackend::builder().with_execution_mode(mode).with_devices([device]).build().unwrap();
     let state = backend.install_on(builder).unwrap().try_with_cugraph_sql(CugraphSqlConfig::default()).unwrap().build();
     (backend, SessionContext::new_with_state(state))
 }

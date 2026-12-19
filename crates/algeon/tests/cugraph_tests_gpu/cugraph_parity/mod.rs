@@ -306,7 +306,7 @@ fn parity_session() -> (GpuBackend, SessionContext) {
     let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
     let backend = GpuBackend::builder()
         .with_execution_mode(GpuExecutionMode::NativePreferred)
-        .devices([device])
+        .with_devices([device])
         .build()
         .expect("parity backend must build");
     let state = backend

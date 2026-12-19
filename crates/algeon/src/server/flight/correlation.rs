@@ -471,8 +471,8 @@ mod correlation_tests {
             .begin_attempt(AttemptOptions {
                 query_id: Some(QUERY_ID.to_string()),
                 trace_context: None,
-                deadline: None,
                 observation: service.runtime_observation_config,
+                ..AttemptOptions::default()
             })
             .expect("test backend should begin the attempt")
             .expect("test backend always owns a native attempt");
@@ -556,8 +556,8 @@ mod correlation_tests {
             .begin_attempt(AttemptOptions {
                 query_id: Some(QUERY_ID.to_string()),
                 trace_context: None,
-                deadline: None,
                 observation: service.runtime_observation_config,
+                ..AttemptOptions::default()
             })
             .expect("test backend should begin the attempt")
             .expect("test backend always owns a native attempt");

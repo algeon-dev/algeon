@@ -174,7 +174,7 @@ impl ConcurrencyServer {
     /// leaving it suspended keeps the grant live without reaching EOF.
     pub(crate) async fn hold_one_slot(&self) -> (QueryAttempt, AttemptStream) {
         let attempt = self.backend.begin_attempt(AttemptOptions::default()).expect("holder attempt begins");
-        let mut stream = attempt.sql(&self.ctx, CONCURRENCY_SQL).await.expect("holder plans");
+        let mut stream = attempt.execute_sql(&self.ctx, CONCURRENCY_SQL).await.expect("holder plans");
         stream.try_next().await.expect("holder admits on first poll").expect("holder batch");
         (attempt, stream)
     }
@@ -212,7 +212,7 @@ pub(crate) async fn sealed_report_for(server: &ConcurrencyServer, sql: &str) -> 
     attempt.register_sealed_report_observer(move |report, _snapshot| {
         *sink.lock().expect("sealed report sink") = report;
     });
-    let mut stream = attempt.sql(&server.ctx, sql).await.expect("plan");
+    let mut stream = attempt.execute_sql(&server.ctx, sql).await.expect("plan");
     while stream.try_next().await.expect("batch").is_some() {}
     drop(stream);
     drop(attempt);

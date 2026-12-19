@@ -334,9 +334,7 @@ async fn probe_datafusion_collect(
     });
 
     let started = Instant::now();
-    let result = match backend
-        .begin_attempt(AttemptOptions { query_id: Some(query_id.to_string()), ..AttemptOptions::default() })
-    {
+    let result = match backend.begin_attempt(AttemptOptions::default().with_query_id(query_id)) {
         Ok(attempt) => match attempt.execute_physical_plan(physical, &ctx) {
             Ok(stream) => stream.try_collect::<Vec<_>>().await,
             Err(error) => Err(error),
@@ -453,7 +451,12 @@ fn build_probe_attempt_backend(profile: &ClickbenchNativeProfileSettings) -> Too
             .with_installation_bounds(GpuBackendDeviceInstallationBounds::new(2, 2, 1)),
         GpuMemoryOwnership::WholeDeviceExclusive,
     );
-    Ok(GpuBackend::builder().with_optimizer_config(optimizer_config).devices([device]).build()?)
+    Ok(GpuBackend::builder()
+        .with_execution_mode(optimizer_config.execution_mode())
+        .with_native_execution_config(optimizer_config.native_execution_config().clone())
+        .with_native_optimizer_options(optimizer_config.native_optimizer_options().clone())
+        .with_devices([device])
+        .build()?)
 }
 
 fn build_probe_backend(profile: &ClickbenchNativeProfileSettings) -> ToolResult<ToolGpuBackend> {

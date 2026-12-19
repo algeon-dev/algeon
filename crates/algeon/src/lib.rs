@@ -78,8 +78,10 @@ pub mod server;
 pub mod session;
 pub mod source_cardinality;
 
-pub use attempt::{AttemptOptions, QueryAttempt};
-pub use backend::{GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership};
+pub use attempt::{AttemptDisposition, AttemptOptions, AttemptOutcome, QueryAttempt, QueryAttemptReport};
+pub use backend::{
+    GpuBackend, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy,
+};
 pub use error::{DataFusionErrorExt, Error, ErrorCode, ErrorKind, ErrorStatus, QueryFailure, QueryResult};
 pub use planner::GpuExecutionMode;
 pub use query::{Query, QueryOutput, QueryStream};

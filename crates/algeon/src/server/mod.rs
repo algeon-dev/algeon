@@ -76,9 +76,11 @@ pub use session::build_session_context_with_backend;
 pub fn backend_from_server_config(config: &ServerConfig) -> Result<GpuBackend> {
     let devices = config.resolve_gpu_devices()?;
     GpuBackend::builder()
-        .with_optimizer_config(config.native_optimizer_config.clone())
-        .devices(devices)
-        .queue_policy(admission::server_queue_policy(config))
+        .with_execution_mode(config.native_optimizer_config.execution_mode())
+        .with_native_execution_config(config.native_optimizer_config.native_execution_config().clone())
+        .with_native_optimizer_options(config.native_optimizer_config.native_optimizer_options().clone())
+        .with_devices(devices)
+        .with_queue_policy(admission::server_queue_policy(config))
         .build()
         .map_err(backend_build_error)
 }

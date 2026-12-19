@@ -21,7 +21,7 @@ rounding down in bytes.
 | 2 (default) | 24 GiB | A lone client still gets 24 GiB. Two admitted attempts commit 48 GiB. |
 | 1 | 48 GiB | A second eligible query waits for the first to release its grant. |
 
-Both `with_exclusive_device(0)` and the standalone server declare whole-device
+Both `add_exclusive_device(0)` and the standalone server declare whole-device
 allocator ownership. Each attempt takes a single compatible GPU. Spare memory
 on another device cannot enlarge its grant. See
 [Capacity and allocation](../design/admission.mdx#device-profiles-and-grants)

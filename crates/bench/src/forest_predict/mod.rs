@@ -208,11 +208,11 @@ pub async fn run() -> BenchResult<()> {
     let backend = GpuBackend::builder()
         .with_execution_mode(GpuExecutionMode::NativePreferred)
         .with_native_execution_config(NativeExecutionConfig::default())
-        .devices([GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive)])
+        .with_devices([GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive)])
         .build()?;
     let state = backend
         .install_on(SessionStateBuilder::new().with_config(session_config()).with_default_features())?
-        .try_with_cuml_sql_config(CumlSqlConfig { model_store: Some(CumlModelStoreConfig::new(&options.model_root)) })?
+        .try_with_cuml_sql(CumlSqlConfig { model_store: Some(CumlModelStoreConfig::new(&options.model_root)) })?
         .build();
     let ctx = SessionContext::new_with_state(state);
     if let Some(ember) = &ember {

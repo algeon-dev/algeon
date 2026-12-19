@@ -261,8 +261,10 @@ fn build_backend(config: &HarnessConfig) -> Result<GpuBackend, Box<dyn Error>> {
         }
         GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive)
     });
-    let builder =
-        GpuBackend::builder().devices(devices).with_native_execution_config(execution_config).queue_policy(admission);
+    let builder = GpuBackend::builder()
+        .with_devices(devices)
+        .with_native_execution_config(execution_config)
+        .with_queue_policy(admission);
     Ok(builder.build()?)
 }
 

@@ -20,7 +20,7 @@ use query_planning::{
 use super::CumlAlgoExec;
 use crate::{
     capability::CapabilityReason,
-    cuml_sql::CumlOperation,
+    cuml_sql::{CumlOperation, CumlSqlConfig},
     native_exec::{AlgeonNativeExec, gpu_resident_producer},
     planner::{
         FinalPlanDisposition, GpuExecutionMode, NativeOptimizerConfig, classify_final_plan,
@@ -32,7 +32,8 @@ use crate::{
 
 #[tokio::test]
 async fn physical_planning_lowers_cuml_operations_into_typed_ml_ir() {
-    let state = SessionStateBuilder::new_with_default_features().try_with_cuml_sql().unwrap().build();
+    let state =
+        SessionStateBuilder::new_with_default_features().try_with_cuml_sql(CumlSqlConfig::default()).unwrap().build();
     let ctx = SessionContext::new_with_state(state);
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -60,7 +61,8 @@ async fn physical_planning_lowers_cuml_operations_into_typed_ml_ir() {
 
 #[tokio::test]
 async fn sql_exec_with_native_gpu_input_has_native_final_plan_disposition() {
-    let state = SessionStateBuilder::new_with_default_features().try_with_cuml_sql().unwrap().build();
+    let state =
+        SessionStateBuilder::new_with_default_features().try_with_cuml_sql(CumlSqlConfig::default()).unwrap().build();
     let ctx = SessionContext::new_with_state(state);
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -107,7 +109,7 @@ async fn sql_exec_with_native_gpu_input_has_native_final_plan_disposition() {
 fn native_cuml_context(schema: Arc<Schema>) -> SessionContext {
     let state = SessionStateBuilder::new_with_default_features()
         .with_algeon_native(NativeOptimizerConfig::default().with_execution_mode(GpuExecutionMode::NativePreferred))
-        .try_with_cuml_sql()
+        .try_with_cuml_sql(CumlSqlConfig::default())
         .unwrap()
         .build();
     let ctx = SessionContext::new_with_state(state);

@@ -158,7 +158,7 @@ impl TwoDeviceServer {
     /// Occupies one active slot until the returned holder is dropped.
     async fn hold_one_slot(&self) -> (QueryAttempt, AttemptStream) {
         let attempt = self.backend.begin_attempt(AttemptOptions::default()).expect("holder attempt begins");
-        let mut stream = attempt.sql(&self.ctx, PLACEMENT_SQL).await.expect("holder plans");
+        let mut stream = attempt.execute_sql(&self.ctx, PLACEMENT_SQL).await.expect("holder plans");
         stream.try_next().await.expect("holder admits on first poll").expect("holder batch");
         (attempt, stream)
     }

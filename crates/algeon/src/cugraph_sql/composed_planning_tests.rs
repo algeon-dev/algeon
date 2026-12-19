@@ -50,7 +50,7 @@ const PAGERANK_FLOAT32_TOP_K_SQL: &str = "SELECT vertex, value \
 
 fn backend_context() -> (ClosingBackend, SessionContext) {
     let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = ClosingBackend::new(GpuBackend::builder().devices([device]).build().unwrap());
+    let backend = ClosingBackend::new(GpuBackend::builder().with_devices([device]).build().unwrap());
     let state = backend
         .install_on(SessionStateBuilder::new_with_default_features())
         .unwrap()

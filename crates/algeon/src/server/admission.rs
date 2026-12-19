@@ -122,7 +122,7 @@ impl QueryAdmission {
             #[cfg(test)]
             QueryAdmissionBackend::TestOnly { .. } => return,
         };
-        let snapshot = backend.backend_metrics_snapshot();
+        let snapshot = backend.metrics_snapshot();
         let configured_devices = snapshot.devices.iter().flatten().count();
         let active_attempts =
             snapshot.devices.iter().flatten().map(|device| device.admission.active_attempts).sum::<u64>();
@@ -180,7 +180,7 @@ impl QueryAdmission {
                 // It cannot contain grant ids, query ids, CUDA/NVML payloads,
                 // or execution-pool state, because none of those are part of
                 // the bounded backend metrics contract.
-                let snapshot = backend.backend_metrics_snapshot();
+                let snapshot = backend.metrics_snapshot();
                 let _ = writeln!(output, "# backend_metrics_backend_generation={}", snapshot.backend_generation);
                 let _ = writeln!(output, "# backend_metrics_generation={}", snapshot.generation);
 
@@ -355,11 +355,11 @@ mod tests {
             .expect("holder table should register");
         let holder_attempt = backend.begin_attempt(AttemptOptions::default()).expect("holder attempt should begin");
         let mut holder_stream =
-            holder_attempt.sql(&holder_ctx, "select id from holder_t").await.expect("holder should plan");
+            holder_attempt.execute_sql(&holder_ctx, "select id from holder_t").await.expect("holder should plan");
         holder_stream.next().await.expect("holder admits on first poll").expect("holder batch");
         let _held = (holder_attempt, holder_stream);
 
-        let snapshot = backend.backend_metrics_snapshot();
+        let snapshot = backend.metrics_snapshot();
         let device = snapshot.device(0).expect("configured device must have one bounded metrics slot");
         assert_eq!(device.admission.active_attempts, 1);
         assert_eq!(device.admission.live_grant_bytes, HOLDER_QUERY_CAP_BYTES);

@@ -45,9 +45,7 @@ the aggregate with `NativeRequired`. If the query and shutdown both fail,
 ```rust
 use std::{fs::File, time::Duration};
 
-use algeon::{
-    GpuBackend, GpuExecutionMode, QueryOutput, attempt::AttemptDisposition,
-};
+use algeon::{AttemptDisposition, GpuBackend, GpuExecutionMode, QueryOutput};
 use anyhow::{Context, Result, ensure};
 use arrow::util::pretty::print_batches;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
@@ -64,7 +62,7 @@ const SQL: &str = "
 #[tokio::main]
 async fn main() -> Result<()> {
     let backend = GpuBackend::builder()
-        .with_exclusive_device(0)
+        .add_exclusive_device(0)
         .with_execution_mode(GpuExecutionMode::NativeRequired)
         .build()?;
 
@@ -168,6 +166,28 @@ type names:
 | `AlgeonNativeExecutionConfig` | `NativeExecutionConfig` |
 | `AlgeonNativeOptimizerConfig` | `NativeOptimizerConfig` |
 | `AlgeonAttempt` | `QueryAttempt` |
+| `RuntimeTerminalOutcome` | `AttemptOutcome` |
+
+Update calls that use the previous builder and attempt methods.
+
+| Previous call | Call in `algeon` |
+| --- | --- |
+| `builder.with_exclusive_device(0)` | `builder.add_exclusive_device(0)` |
+| `builder.devices(devices)` | `builder.with_devices(devices)` |
+| `builder.queue_policy(policy)` | `builder.with_queue_policy(policy)` |
+| `builder.with_optimizer_config(config)` | Set `with_execution_mode`, `with_native_execution_config`, and `with_native_optimizer_options` separately. |
+| `optimizer_config.with_statistical_aggregate_execution_mode(mode)` | Set the mode on `NativeExecutionConfig` before passing it to `with_native_execution_config`. |
+| `backend.backend_metrics_snapshot()` | `backend.metrics_snapshot()` |
+| `query.with_options(options)` | Set the query ID, trace context, deadline, GPU memory cap, and observation policy on `Query` as needed. |
+| `AttemptOptions { ... }` | Start with `AttemptOptions::default()` and call the same setters on the options. |
+| `backend.begin_attempt_with_query_cap_bytes(options, bytes)` | `backend.begin_attempt(options.with_query_cap_bytes(bytes))` |
+| `attempt.sql(&ctx, sql)` | `attempt.execute_sql(&ctx, sql)` |
+| `builder.try_with_cuml_sql()` or `builder.try_with_cuml_sql_config(config)` | `builder.try_with_cuml_sql(CumlSqlConfig::default())` or `builder.try_with_cuml_sql(config)` |
+
+`GpuBackendBuilder::validate()` now borrows the builder, so you can call
+`build()` afterward. Import `AttemptDisposition`, `AttemptOutcome`,
+`QueryAttemptReport`, `GpuQueuePolicy`, and `GpuDeviceMemoryLimit` from the
+crate root or their respective modules.
 
 The [0.1.1 application guide](https://github.com/algeon-dev/algeon/blob/b665b001d969b77805af533347e7032730223020/website/docs/build/rust-dependency.md)
 pairs the released `algeon-datafusion` 0.1.1 package with DataFusion 55.1
@@ -176,7 +196,7 @@ and native libraries built from `v0.1.1`.
 ## Share one backend {/* #build-one-backend */}
 
 Build one backend per process and clone its handle to share it across
-requests. `with_exclusive_device(0)` means your process owns the allocator
+requests. `add_exclusive_device(0)` means your process owns the allocator
 for all of GPU 0. The [default profile](./memory-and-concurrency.mdx#calculate-a-default-grant)
 allows **two active attempts** and splits the available memory between
 those slots even when only one client connects.
@@ -332,6 +352,14 @@ planning, give the controlling task `attempt.cancellation()` and retain
 `attempt.completion()`. Await completion after draining or dropping the stream. With this
 lower-level API, returning early with `?` can abandon the report.
 
+Start with `AttemptOptions::default()` and set only what this attempt needs.
+For example, pass
+`AttemptOptions::default().with_query_id("request-42").with_query_cap_bytes(128 << 20)`
+to request a 128 MiB GPU memory cap for a native query. Call
+`attempt.execute_sql(&ctx, sql).await` to plan and start a result stream.
+Keep the result until you have read the report if you need both the report
+and a planning error.
+
 ### Runtime requirements {/* #runtime-requirements */}
 
 Enable Tokio's time driver for admission waits and deadlines. The host runtime
@@ -343,11 +371,12 @@ tests. See [Runtimes and threads](../design/index.mdx#runtimes-and-threads).
 ### Admission configuration
 
 For a static partition or custom limits, replace the backend construction
-in `main`. Pass all devices together to `devices` and configure the shared
-queue with `GpuQueuePolicy`. This example keeps exclusive ownership.
+in `main`. Use `with_devices` to replace the complete device list and
+`add_exclusive_device` to append one device. This example keeps exclusive
+ownership and configures the shared queue.
 
 ```rust
-use algeon::backend::{
+use algeon::{
     GpuBackend, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership,
     GpuQueuePolicy,
 };
@@ -363,8 +392,8 @@ let device = GpuDeviceConfig::new(
     GpuMemoryOwnership::WholeDeviceExclusive,
 );
 let backend = GpuBackend::builder()
-    .devices([device])
-    .queue_policy(
+    .with_devices([device])
+    .with_queue_policy(
         GpuQueuePolicy::default()
             .with_max_queued_attempts(64)
             .with_max_queue_wait(std::time::Duration::from_secs(30))
@@ -373,8 +402,9 @@ let backend = GpuBackend::builder()
 ```
 
 See [Memory and Concurrency](./memory-and-concurrency.mdx) for grants and
-queue limits. Set native policy on the backend builder with
-`with_native_execution_config`. SQL `SET` and DataFusion session extensions
+queue limits. Set execution policy with `with_native_execution_config` and
+optimizer options with `with_native_optimizer_options`. The setters and
+`with_execution_mode` configure separate fields. SQL `SET` and DataFusion session extensions
 cannot change that policy or graph input bounds.
 
 ### Choose an execution mode {/* #choose-an-execution-mode */}

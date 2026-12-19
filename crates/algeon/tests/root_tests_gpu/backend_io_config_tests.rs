@@ -27,7 +27,7 @@ fn expected_process_config() -> KvikioProcessConfig {
 #[test]
 fn backend_build_applies_kvikio_process_defaults() {
     let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = GpuBackend::builder().devices([device]).build().unwrap();
+    let backend = GpuBackend::builder().with_devices([device]).build().unwrap();
 
     assert_eq!(backend.kvikio_process_config(), Some(expected_process_config()));
     assert_eq!(backend.kvikio_process_config(), kvikio_process_config());

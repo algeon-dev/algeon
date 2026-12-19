@@ -629,7 +629,7 @@ async fn run_measured(
         && graph_claim_calibration.as_ref().is_none_or(super::aggregate::GraphClaimCalibrationEvidence::passes)
         && otlp_export.passes()
         && close.is_quiescent();
-    let backend_generation = backend.backend_metrics_snapshot().backend_generation;
+    let backend_generation = backend.metrics_snapshot().backend_generation;
     Ok(MeasuredRunArtifact {
         qualifying,
         backend: BackendEvidence {
@@ -1019,8 +1019,8 @@ pub(super) fn build_backend(profile: &RunProfile) -> ToolResult<GpuBackend> {
         // with a structured FinalPlanRequirementUnsatisfied and does not fall
         // back to CPU execution.
         .with_execution_mode(GpuExecutionMode::NativeRequired)
-        .queue_policy(queue)
-        .devices(profile.backend.device_profiles.iter().map(|device| {
+        .with_queue_policy(queue)
+        .with_devices(profile.backend.device_profiles.iter().map(|device| {
             let p = GpuDeviceProfile::new(device.ordinal)
                 .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: device.memory_limit_bytes })
                 .with_backend_reserve_bytes(device.backend_reserve_bytes)

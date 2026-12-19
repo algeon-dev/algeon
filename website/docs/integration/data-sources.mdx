@@ -103,7 +103,7 @@ let storage = S3SourceStorageProfile::default_chain()
     .with_region("us-east-1")
     .with_path_style_access(true);
 let backend = GpuBackend::builder()
-    .with_exclusive_device(0)
+    .add_exclusive_device(0)
     .with_native_execution_config(NativeExecutionConfig::default().with_s3_storage(storage))
     .build()?;
 ```

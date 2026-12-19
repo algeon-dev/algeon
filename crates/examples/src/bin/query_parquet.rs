@@ -2,7 +2,7 @@
 
 use std::{fs::File, time::Duration};
 
-use algeon::{GpuBackend, GpuExecutionMode, QueryOutput, attempt::AttemptDisposition};
+use algeon::{AttemptDisposition, GpuBackend, GpuExecutionMode, QueryOutput};
 use anyhow::{Context, Result, ensure};
 use arrow::util::pretty::print_batches;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
@@ -19,7 +19,7 @@ const SQL: &str = "
 #[tokio::main]
 async fn main() -> Result<()> {
     let backend =
-        GpuBackend::builder().with_exclusive_device(0).with_execution_mode(GpuExecutionMode::NativeRequired).build()?;
+        GpuBackend::builder().add_exclusive_device(0).with_execution_mode(GpuExecutionMode::NativeRequired).build()?;
 
     // Keep shutdown on the error path, after the session and streams leave scope.
     let result = run(&backend).await;

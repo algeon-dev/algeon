@@ -41,7 +41,7 @@ fn backend() -> GpuBackend {
         .with_native_execution_config(NativeExecutionConfig::new(
             SourceChunking::try_new(256 * 1024 * 1024, 1, 3, 1).expect("valid source chunking"),
         ))
-        .devices([GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive)])
+        .with_devices([GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive)])
         .build()
         .expect("cuML GPU backend")
 }
@@ -57,7 +57,7 @@ fn context_with(config: CumlSqlConfig) -> (GpuBackend, SessionContext) {
         .unwrap()
         .try_with_cuvs_sql()
         .unwrap()
-        .try_with_cuml_sql_config(config)
+        .try_with_cuml_sql(config)
         .unwrap()
         .build();
     let ctx = SessionContext::new_with_state(state);

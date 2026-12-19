@@ -82,8 +82,8 @@ fn pruning_test_backend() -> &'static GpuBackend {
                 SourceChunking::try_new(TEST_MAX_SOURCE_CHUNK_BYTES, 1, 3, 1).expect("valid source chunking"),
             ))
             .with_execution_mode(GpuExecutionMode::NativePreferred)
-            .devices([device])
-            .queue_policy(GpuQueuePolicy::default())
+            .with_devices([device])
+            .with_queue_policy(GpuQueuePolicy::default())
             .build()
             .expect("pruning test backend must initialize")
     })

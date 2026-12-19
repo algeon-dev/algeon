@@ -107,7 +107,7 @@ fn runtime_backend_with_policy(
         .with_max_active_attempts(max_active_attempts_per_device);
     ClosingBackend::new(
         GpuBackend::builder()
-            .devices([GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive)])
+            .with_devices([GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive)])
             .with_native_execution_config(NativeExecutionConfig::new(
                 SourceChunking::try_new(
                     TEST_MAX_SOURCE_CHUNK_BYTES,
@@ -340,7 +340,7 @@ fn builder_accepts_matching_explicit_per_device_cap() {
         .with_max_active_attempts(1);
     let backend = ClosingBackend::new(
         GpuBackend::builder()
-            .devices([GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive)])
+            .with_devices([GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive)])
             .with_native_execution_config(NativeExecutionConfig::new(
                 SourceChunking::try_new(
                     TEST_MAX_SOURCE_CHUNK_BYTES,
@@ -551,7 +551,7 @@ fn startup_rejection_of_a_configuration_prints_the_setting_value_and_accepted_ra
             )
             .expect("valid source chunking"),
         ))
-        .devices([device])
+        .with_devices([device])
         .validate()
         .expect_err("a limit above the static partition is a configuration error");
 

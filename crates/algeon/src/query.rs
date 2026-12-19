@@ -24,7 +24,10 @@ use datafusion::{
 use futures::{Stream, StreamExt, TryStreamExt};
 
 use crate::{
-    attempt::{AttemptCancellation, AttemptCompletion, AttemptOptions, AttemptStream, QueryAttemptReport},
+    attempt::{
+        AttemptCancellation, AttemptCompletion, AttemptOptions, AttemptStream, QueryAttemptReport,
+        RuntimeObservationConfig,
+    },
     backend::GpuBackend,
     error::{Error, ErrorCode, QueryFailure, QueryResult},
 };
@@ -55,38 +58,44 @@ pub struct Query<'a> {
     backend: &'a GpuBackend,
     input: Input<'a>,
     options: AttemptOptions,
-    cap_bytes: Option<u64>,
 }
 
 impl<'a> Query<'a> {
     fn new(backend: &'a GpuBackend, input: Input<'a>) -> Self {
-        Self { backend, input, options: AttemptOptions::default(), cap_bytes: None }
-    }
-
-    /// Replaces correlation, deadline and observation settings together.
-    pub fn with_options(mut self, options: AttemptOptions) -> Self {
-        self.options = options;
-        self
+        Self { backend, input, options: AttemptOptions::default() }
     }
 
     /// Sets a non-blank query identifier of at most 256 UTF-8 bytes. The
     /// runtime validates it before starting and copies it into the report.
     pub fn with_query_id(mut self, id: impl Into<String>) -> Self {
-        self.options.query_id = Some(id.into());
+        self.options = self.options.with_query_id(id);
+        self
+    }
+
+    /// Sets opaque, non-blank trace context, up to 1024 UTF-8 bytes.
+    /// The runtime copies it into the attempt report.
+    pub fn with_trace_context(mut self, trace_context: impl Into<String>) -> Self {
+        self.options = self.options.with_trace_context(trace_context);
         self
     }
 
     /// Sets an absolute deadline on the host's monotonic clock. Report
     /// publication can outlast the deadline while cleanup completes.
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
-        self.options.deadline = Some(deadline);
+        self.options = self.options.with_deadline(deadline);
         self
     }
 
-    /// Requests an immutable GPU memory cap in bytes. Admission cannot
-    /// silently reduce this amount to fit an available device.
+    /// Sets the attempt's runtime observation retention policy.
+    pub fn with_observation(mut self, observation: RuntimeObservationConfig) -> Self {
+        self.options = self.options.with_observation(observation);
+        self
+    }
+
+    /// Requests an exact GPU memory cap in bytes. Admission must grant the
+    /// full amount or reject the request.
     pub fn with_query_cap_bytes(mut self, bytes: u64) -> Self {
-        self.cap_bytes = Some(bytes);
+        self.options = self.options.with_query_cap_bytes(bytes);
         self
     }
 
@@ -117,10 +126,10 @@ impl<'a> Query<'a> {
             )
             .into());
         }
-        let attempt = self.backend.begin_attempt_with_cap(self.options, self.cap_bytes)?;
+        let attempt = self.backend.begin_attempt(self.options)?;
         let completion = attempt.completion();
         let result = match self.input {
-            Input::Sql(context, sql) => attempt.sql(context, sql).await,
+            Input::Sql(context, sql) => attempt.execute_sql(context, sql).await,
             Input::Frame(frame) => attempt.execute_logical(frame.0, frame.1).await,
         };
         match result {

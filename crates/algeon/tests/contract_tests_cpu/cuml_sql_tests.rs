@@ -64,7 +64,7 @@ fn context() -> SessionContext {
 
 fn context_with(config: CumlSqlConfig) -> SessionContext {
     register_fixtures(SessionContext::new_with_state(
-        SessionStateBuilder::new_with_default_features().try_with_cuml_sql_config(config).unwrap().build(),
+        SessionStateBuilder::new_with_default_features().try_with_cuml_sql(config).unwrap().build(),
     ))
 }
 
@@ -72,7 +72,7 @@ fn native_context() -> SessionContext {
     register_fixtures(SessionContext::new_with_state(
         SessionStateBuilder::new_with_default_features()
             .with_algeon_native(NativeOptimizerConfig::default().with_execution_mode(GpuExecutionMode::NativePreferred))
-            .try_with_cuml_sql_config(CumlSqlConfig::default())
+            .try_with_cuml_sql(CumlSqlConfig::default())
             .unwrap()
             .build(),
     ))
@@ -660,19 +660,19 @@ impl QueryPlanner for OpaquePlanner {
 #[test]
 fn installation_is_idempotent_and_rejects_opaque_planners() {
     let mut builder = SessionStateBuilder::new_with_default_features()
-        .try_with_cuml_sql()
+        .try_with_cuml_sql(CumlSqlConfig::default())
         .unwrap()
-        .try_with_cuml_sql_config(CumlSqlConfig::default())
-        .expect("try_with_cuml_sql equals the default config");
+        .try_with_cuml_sql(CumlSqlConfig::default())
+        .expect("repeating the default cuML config is a no-op");
     assert!(builder.query_planner().is_some());
     let error = SessionStateBuilder::new_with_default_features()
         .with_query_planner(Arc::new(OpaquePlanner))
-        .try_with_cuml_sql()
+        .try_with_cuml_sql(CumlSqlConfig::default())
         .unwrap_err();
     assert_eq!(error.find_algeon_error().unwrap().fact_value("reason"), Some("query_planner_conflict"));
     let missing_root = tempfile::tempdir().unwrap().path().join("missing");
     let error = SessionStateBuilder::new_with_default_features()
-        .try_with_cuml_sql_config(CumlSqlConfig { model_store: Some(CumlModelStoreConfig::new(missing_root)) })
+        .try_with_cuml_sql(CumlSqlConfig { model_store: Some(CumlModelStoreConfig::new(missing_root)) })
         .unwrap_err();
     assert_eq!(error.find_algeon_error().unwrap().fact_value("reason"), Some("invalid_model_store"));
 
@@ -680,10 +680,9 @@ fn installation_is_idempotent_and_rejects_opaque_planners() {
     let store = |root: &tempfile::TempDir| CumlSqlConfig {
         model_store: Some(CumlModelStoreConfig::new(root.path().to_path_buf())),
     };
-    let installed =
-        SessionStateBuilder::new_with_default_features().try_with_cuml_sql_config(store(&roots[0])).unwrap();
-    let installed = installed.try_with_cuml_sql_config(store(&roots[0])).expect("equal model store is a no-op");
-    let error = installed.try_with_cuml_sql_config(store(&roots[1])).unwrap_err();
+    let installed = SessionStateBuilder::new_with_default_features().try_with_cuml_sql(store(&roots[0])).unwrap();
+    let installed = installed.try_with_cuml_sql(store(&roots[0])).expect("equal model store is a no-op");
+    let error = installed.try_with_cuml_sql(store(&roots[1])).unwrap_err();
     assert!(error.to_string().contains("conflicting GPU function family installation for 'cuml'"), "{error}");
 }
 

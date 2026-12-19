@@ -626,7 +626,7 @@ async fn functions_only_keeps_native_supported_sql_on_cpu_without_gpu_activity()
     assert_eq!(arrow_host_export_call_count_for_test(), 0);
     let admission = backend.diagnostics().expect("post-query admission snapshot").admission;
     assert_eq!(admission.active_queries, 0);
-    let device = backend.backend_metrics_snapshot().device(0).expect("device metrics");
+    let device = backend.metrics_snapshot().device(0).expect("device metrics");
     assert_eq!(device.admission.active_attempts, 0);
     assert_eq!(device.admission.live_grant_bytes, 0);
     close_cuvs_test_backend(backend, ctx);
@@ -1635,7 +1635,7 @@ fn cuvs_test_backend_with_mode(mode: GpuExecutionMode) -> GpuBackend {
         .with_native_execution_config(NativeExecutionConfig::new(
             SourceChunking::try_new(256 * 1024 * 1024, 1, 3, 1).expect("valid source chunking"),
         ))
-        .devices([device])
+        .with_devices([device])
         .with_attempt_completion_queue_capacity(8)
         .build()
         .expect("cuVS SQL tests require a backend-owned GPU")

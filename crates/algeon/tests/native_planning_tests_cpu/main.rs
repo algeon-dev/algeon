@@ -485,10 +485,10 @@ async fn exact_statistical_aggregate_mode_keeps_aggregates_outside_the_host_kern
     writer.close().unwrap();
     let sql = "SELECT key, MIN(label) AS first_label, STDDEV_SAMP(m00) AS m00_stddev FROM bench GROUP BY key";
     let planning_report = |query_id: &'static str, mode: StatisticalAggregateExecutionMode| {
+        let execution_config = NativeExecutionConfig::default().with_statistical_aggregate_execution_mode(mode);
         let optimizer_config = NativeOptimizerConfig::default()
-            .with_native_execution_config(NativeExecutionConfig::default())
-            .with_execution_mode(GpuExecutionMode::NativePreferred)
-            .with_statistical_aggregate_execution_mode(mode);
+            .with_native_execution_config(execution_config)
+            .with_execution_mode(GpuExecutionMode::NativePreferred);
         native_datafusion_planning_report_with_optimizer_config(
             query_id,
             &path,
@@ -545,10 +545,11 @@ async fn exact_statistical_aggregate_mode_keeps_partitioned_aggregate_input_on_d
         let mut session_config = SessionConfig::new().with_target_partitions(target_partitions);
         session_config.options_mut().optimizer.hash_join_single_partition_threshold = 0;
         session_config.options_mut().optimizer.hash_join_single_partition_threshold_rows = 0;
-        let optimizer_config = NativeOptimizerConfig::default()
-            .with_native_execution_config(NativeExecutionConfig::default())
-            .with_execution_mode(GpuExecutionMode::NativePreferred)
+        let execution_config = NativeExecutionConfig::default()
             .with_statistical_aggregate_execution_mode(StatisticalAggregateExecutionMode::DataFusionExactHostWelford);
+        let optimizer_config = NativeOptimizerConfig::default()
+            .with_native_execution_config(execution_config)
+            .with_execution_mode(GpuExecutionMode::NativePreferred);
         native_datafusion_planning_report_with_optimizer_config(query_id, &dir, sql, session_config, optimizer_config)
     };
 

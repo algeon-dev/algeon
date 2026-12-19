@@ -55,8 +55,8 @@ impl BackendFixture {
             .with_native_execution_config(NativeExecutionConfig::new(
                 SourceChunking::try_new(64 * 1024 * 1024, 2, 3, 1).expect("valid source chunking"),
             ))
-            .devices([device])
-            .queue_policy(resource_policy)
+            .with_devices([device])
+            .with_queue_policy(resource_policy)
             .with_execution_mode(execution_mode);
         if let Some(capacity) = queue_capacity {
             builder = builder.with_attempt_completion_queue_capacity(capacity);
@@ -137,8 +137,7 @@ async fn query_errors_distinguish_rejected_starts_from_failed_planning() {
     assert!(invalid.to_string().contains("blank"));
     assert_eq!(invalid.algeon_error().unwrap().native_error().unwrap().fact_value("field"), Some("query_id"));
     assert!(invalid.retry_advice().is_none());
-    let options = AttemptOptions { trace_context: Some("sensitive".repeat(120)), ..Default::default() };
-    let trace = backend.sql(&ctx, "SELECT 1").with_options(options).collect().await.unwrap_err();
+    let trace = backend.sql(&ctx, "SELECT 1").with_trace_context("sensitive".repeat(120)).collect().await.unwrap_err();
     assert!(trace.client_message().contains("trace_context"));
     assert!(trace.to_string().contains("1024"));
     assert!(!format!("{trace:?} {}", trace.client_message()).contains("sensitive"));
@@ -186,12 +185,46 @@ async fn query_collection_keeps_the_native_grant_and_report_on_success_and_drain
     let backend = BackendFixture::new(Some(4), GpuQueuePolicy::default());
     let ctx = native_context(&backend).await;
     let frame = ctx.sql("SELECT k, SUM(v) FROM native_rows GROUP BY k").await?;
-    let cap = 128 * 1024 * 1024;
-    let output = backend.dataframe(frame).with_query_cap_bytes(cap).collect().await?;
+    let cap = 96 * 1024 * 1024;
+    let output = backend
+        .dataframe(frame)
+        .with_query_cap_bytes(128 * 1024 * 1024)
+        .with_trace_context("request-trace")
+        .with_query_id("first-id")
+        .with_observation(RuntimeObservationConfig::disabled())
+        .with_query_cap_bytes(cap)
+        .with_query_id("request-id")
+        .collect()
+        .await?;
     assert_eq!(output.batches.iter().map(|batch| batch.num_rows()).sum::<usize>(), 2);
     assert_eq!(output.report.admission.as_ref().unwrap().grant_bytes, cap);
+    assert_eq!(output.report.query_id.as_ref().unwrap().as_str(), "request-id");
+    assert_eq!(output.report.trace_context.as_ref().unwrap().as_str(), "request-trace");
+    assert_eq!(output.report.observation_retained_records, 0);
     assert_eq!(output.report.capacity_disposition, AttemptCapacityDisposition::Released);
     assert!(matches!(output.report.outcome, AttemptOutcome::Succeeded));
+
+    let attempt = backend.begin_attempt(
+        AttemptOptions::default()
+            .with_observation(RuntimeObservationConfig::disabled())
+            .with_query_id("request-id")
+            .with_query_cap_bytes(cap)
+            .with_trace_context("request-trace"),
+    )?;
+    let completion = attempt.completion();
+    let mut stream = attempt.execute_sql(&ctx, NATIVE_AGGREGATE_SQL).await?;
+    while let Some(batch) = stream.next().await {
+        batch?;
+    }
+    let manual = completion.await;
+    assert_eq!(manual.query_id, output.report.query_id);
+    assert_eq!(manual.trace_context, output.report.trace_context);
+    assert_eq!(manual.observation_retained_records, output.report.observation_retained_records);
+    assert_eq!(manual.admission.as_ref().unwrap().grant_bytes, cap);
+    assert!(matches!(manual.outcome, AttemptOutcome::Succeeded));
+
+    let sql_output = backend.sql(&ctx, NATIVE_AGGREGATE_SQL).collect().await?;
+    assert_ne!(sql_output.report.admission.as_ref().unwrap().grant_bytes, cap);
 
     let failure =
         backend.sql(&ctx, "SELECT to_timestamp(k), SUM(v) FROM native_rows GROUP BY k").collect().await.unwrap_err();
@@ -208,14 +241,14 @@ async fn query_collection_keeps_the_native_grant_and_report_on_success_and_drain
 async fn correlation_is_bounded_and_cpu_attempt_waits_for_eof() {
     let backend = backend();
     let cpu_ctx = cpu_only_context(&backend);
-    let oversized_query = AttemptOptions { query_id: Some("q".repeat(257)), ..Default::default() };
+    let oversized_query = AttemptOptions::default().with_query_id("q".repeat(257));
     assert!(backend.begin_attempt(oversized_query).is_err());
-    let oversized_trace = AttemptOptions { trace_context: Some("t".repeat(1025)), ..Default::default() };
+    let oversized_trace = AttemptOptions::default().with_trace_context("t".repeat(1025));
     assert!(backend.begin_attempt(oversized_trace).is_err());
 
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
     let first_id = attempt.attempt_id();
-    let mut stream = attempt.sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let mut stream = attempt.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
     assert!(!attempt.completion().is_ready(), "success is terminal only at EOF");
     while let Some(batch) = stream.next().await {
         batch.unwrap();
@@ -237,7 +270,7 @@ async fn planning_failure_cancellation_drop_and_disabled_observation_publish_rep
     let ctx = context(&backend);
     let cpu_ctx = cpu_only_context(&backend);
     let planning = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    assert!(planning.sql(&ctx, "SELECT FROM").await.is_err());
+    assert!(planning.execute_sql(&ctx, "SELECT FROM").await.is_err());
     let planning_report = planning.completion().await;
     assert_eq!(planning_report.disposition, AttemptDisposition::Unplanned);
     assert!(matches!(planning_report.outcome, AttemptOutcome::Failed { .. }));
@@ -245,13 +278,13 @@ async fn planning_failure_cancellation_drop_and_disabled_observation_publish_rep
 
     let cancelled = backend.begin_attempt(AttemptOptions::default()).unwrap();
     cancelled.cancellation().cancel();
-    assert!(cancelled.sql(&ctx, "SELECT 1").await.is_err());
+    assert!(cancelled.execute_sql(&ctx, "SELECT 1").await.is_err());
     assert!(matches!(cancelled.completion().await.outcome, AttemptOutcome::Cancelled));
 
     let dropped = backend
-        .begin_attempt(AttemptOptions { observation: RuntimeObservationConfig::disabled(), ..Default::default() })
+        .begin_attempt(AttemptOptions::default().with_observation(RuntimeObservationConfig::disabled()))
         .unwrap();
-    let stream = dropped.sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let stream = dropped.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
     drop(stream);
     let report = dropped.completion().await;
     assert!(matches!(report.outcome, AttemptOutcome::Dropped));
@@ -306,7 +339,8 @@ async fn native_invocation_shares_one_admission_and_distinct_boundaries() {
     let backend = backend();
     let ctx = native_context(&backend).await;
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let mut stream = attempt.sql(&ctx, "SELECT k, SUM(v) FROM native_rows GROUP BY k ORDER BY k").await.unwrap();
+    let mut stream =
+        attempt.execute_sql(&ctx, "SELECT k, SUM(v) FROM native_rows GROUP BY k ORDER BY k").await.unwrap();
     while let Some(batch) = stream.next().await {
         batch.unwrap();
     }
@@ -519,7 +553,7 @@ async fn abandoned_reports_are_best_effort_delivery_loss_only() {
     let first = backend.begin_attempt(AttemptOptions::default()).unwrap();
     let first_id = first.attempt_id();
     drop(first.completion());
-    let mut stream = first.sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let mut stream = first.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
     while let Some(batch) = stream.next().await {
         batch.unwrap();
     }
@@ -537,7 +571,7 @@ async fn abandoned_reports_are_best_effort_delivery_loss_only() {
     for _ in 0..2 {
         let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
         drop(attempt.completion());
-        let mut stream = attempt.sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+        let mut stream = attempt.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
         while let Some(batch) = stream.next().await {
             batch.unwrap();
         }
@@ -586,8 +620,10 @@ async fn close_during_cpu_result_drain_times_out_then_recovers_after_one_report(
     let cpu_ctx = cpu_only_context(&backend);
     let attempt = backend.begin_attempt(AttemptOptions::default()).expect("attempt begins before close");
     let completion = attempt.completion();
-    let mut stream =
-        attempt.sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.expect("CPU result stream starts");
+    let mut stream = attempt
+        .execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows")
+        .await
+        .expect("CPU result stream starts");
 
     assert!(backend.close(), "the result drain starts before backend close");
     let timeout = backend
@@ -619,7 +655,8 @@ async fn idle_installed_context_does_not_block_close_and_reports_outlive_quiesce
 
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
     let completion = attempt.completion();
-    let mut stream = attempt.sql(&ctx, "SELECT k, SUM(v) FROM native_rows GROUP BY k ORDER BY k").await.unwrap();
+    let mut stream =
+        attempt.execute_sql(&ctx, "SELECT k, SUM(v) FROM native_rows GROUP BY k ORDER BY k").await.unwrap();
     while let Some(batch) = stream.next().await {
         batch.unwrap();
     }
@@ -659,7 +696,7 @@ async fn cancellation_before_execute_and_mid_drain_are_cooperative() {
 
     // Cancellation during CPU result drain terminalizes the attempt.
     let draining = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let mut stream = draining.sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let mut stream = draining.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
     draining.cancellation().cancel();
     let cancellation = stream.next().await.expect("cancellation produces one terminal stream item");
     assert!(cancellation.is_err(), "the drain surfaces the cancellation");
@@ -674,7 +711,7 @@ async fn cancellation_before_execute_and_mid_drain_are_cooperative() {
     // cancelled and records `Cancelled`, so a client drop cannot overwrite it
     // with `Dropped`.
     let cancelled_then_dropped = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let stream = cancelled_then_dropped.sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let stream = cancelled_then_dropped.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
     cancelled_then_dropped.cancellation().cancel();
     drop(stream);
     let report = cancelled_then_dropped.completion().await;
@@ -699,7 +736,7 @@ async fn dataframe_invocation_and_partial_drain_drop_terminalize() {
 
     // Dropping after a partial drain terminalizes as dropped exactly once.
     let partial = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let mut stream = partial.sql(&ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let mut stream = partial.execute_sql(&ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
     let first = stream.next().await;
     assert!(matches!(first, Some(Ok(_)) | None));
     drop(stream);
@@ -713,12 +750,11 @@ async fn deadline_expiry_cancels_planning_and_drain_with_typed_reason() {
     let cpu_ctx = cpu_only_context(&backend);
     // An attempt that expires before planning terminalizes as cancelled and unplanned.
     let expired = backend
-        .begin_attempt(AttemptOptions {
-            deadline: Some(std::time::Instant::now() - std::time::Duration::from_millis(1)),
-            ..Default::default()
-        })
+        .begin_attempt(
+            AttemptOptions::default().with_deadline(std::time::Instant::now() - std::time::Duration::from_millis(1)),
+        )
         .unwrap();
-    let error = expired.sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap_err();
+    let error = expired.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap_err();
     let algeon_error = DataFusionErrorExt::find_algeon_error(&error).expect("typed error");
     assert_eq!(algeon_error.fact_value("reason"), Some("deadline_expired"));
     let report = expired.completion().await;
@@ -732,12 +768,11 @@ async fn deadline_expiry_cancels_planning_and_drain_with_typed_reason() {
 
     // Expiring during result drain terminalizes the attempt as cancelled.
     let draining = backend
-        .begin_attempt(AttemptOptions {
-            deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(500)),
-            ..Default::default()
-        })
+        .begin_attempt(
+            AttemptOptions::default().with_deadline(std::time::Instant::now() + std::time::Duration::from_millis(500)),
+        )
         .unwrap();
-    let mut stream = draining.sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let mut stream = draining.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
     sleep(std::time::Duration::from_millis(700)).await;
     let mut saw_error = false;
     while let Some(batch) = stream.next().await {
@@ -764,16 +799,18 @@ async fn admission_rejection_reports_the_typed_rejection_not_a_synthetic_drop() 
     // Each holder stream is polled once to admit, then left suspended: the
     // slots stay occupied until the streams are dropped, never reaching EOF.
     let holder = backend.begin_attempt(AttemptOptions::default()).expect("slot holder admits");
-    let mut holder_stream = holder.sql(&ctx, "SELECT k, SUM(v) FROM native_rows GROUP BY k ORDER BY k").await.unwrap();
+    let mut holder_stream =
+        holder.execute_sql(&ctx, "SELECT k, SUM(v) FROM native_rows GROUP BY k ORDER BY k").await.unwrap();
     holder_stream.next().await.expect("holder admits on first poll").expect("holder batch");
     let second_holder = backend.begin_attempt(AttemptOptions::default()).expect("second slot holder admits");
     let mut second_holder_stream =
-        second_holder.sql(&ctx, "SELECT k, SUM(v) FROM native_rows GROUP BY k ORDER BY k").await.unwrap();
+        second_holder.execute_sql(&ctx, "SELECT k, SUM(v) FROM native_rows GROUP BY k ORDER BY k").await.unwrap();
     second_holder_stream.next().await.expect("second holder admits on first poll").expect("holder batch");
     let _held = (holder, holder_stream, second_holder, second_holder_stream);
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
     let completion = attempt.completion();
-    let mut stream = attempt.sql(&ctx, "SELECT k, SUM(v) FROM native_rows GROUP BY k ORDER BY k").await.unwrap();
+    let mut stream =
+        attempt.execute_sql(&ctx, "SELECT k, SUM(v) FROM native_rows GROUP BY k ORDER BY k").await.unwrap();
     let mut saw_error = false;
     while let Some(batch) = stream.next().await {
         if let Err(error) = batch {
@@ -812,7 +849,7 @@ async fn explain_inside_an_attempt_records_the_query_diagnostics_without_admissi
     assert!(expected.report.selected_count() > 0, "the explained query plans natively");
 
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let mut stream = attempt.sql(&ctx, &format!("EXPLAIN {query}")).await.unwrap();
+    let mut stream = attempt.execute_sql(&ctx, &format!("EXPLAIN {query}")).await.unwrap();
     while let Some(batch) = stream.next().await {
         batch.unwrap();
     }
@@ -835,7 +872,7 @@ async fn coverage_planned_inside_an_attempt_keeps_the_outer_disposition() {
     let ctx = native_context(&backend).await;
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
     let mut stream = attempt
-        .sql(
+        .execute_sql(
             &ctx,
             "SELECT gpu_path FROM algeon_explain_coverage('SELECT k, SUM(v) FROM native_rows GROUP BY k') \
              WHERE row_kind = 'summary'",
@@ -1010,8 +1047,10 @@ async fn failure_of_a_datafusion_operator_over_a_native_fragment_fails_the_attem
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
     // The aggregate runs as a native fragment. Its keys "a" and "b" do not
     // parse as timestamps, so the DataFusion projection above it fails.
-    let mut stream =
-        attempt.sql(&ctx, "SELECT to_timestamp(k) AS t, SUM(v) AS s FROM native_rows GROUP BY k").await.unwrap();
+    let mut stream = attempt
+        .execute_sql(&ctx, "SELECT to_timestamp(k) AS t, SUM(v) AS s FROM native_rows GROUP BY k")
+        .await
+        .unwrap();
     let mut failed = false;
     while let Some(batch) = stream.next().await {
         failed |= batch.is_err();
@@ -1032,7 +1071,7 @@ async fn cancellation_of_datafusion_operators_over_native_fragments_releases_the
     let backend = backend();
     let ctx = native_context(&backend).await;
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let mut stream = attempt.sql(&ctx, TWO_FRAGMENT_SQL).await.unwrap();
+    let mut stream = attempt.execute_sql(&ctx, TWO_FRAGMENT_SQL).await.unwrap();
     stream.next().await.expect("the first union branch emits a row").unwrap();
     attempt.cancellation().cancel();
     let cancellation = stream.next().await.expect("cancellation produces one terminal stream item");
@@ -1053,7 +1092,7 @@ async fn limit_over_a_native_fragment_stops_early_and_succeeds() {
     let backend = backend();
     let ctx = native_context(&backend).await;
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let mut stream = attempt.sql(&ctx, "SELECT k FROM native_rows WHERE k ILIKE 'A' LIMIT 1").await.unwrap();
+    let mut stream = attempt.execute_sql(&ctx, "SELECT k FROM native_rows WHERE k ILIKE 'A' LIMIT 1").await.unwrap();
     let mut rows = 0;
     while let Some(batch) = stream.next().await {
         rows += batch.unwrap().num_rows();
@@ -1124,7 +1163,7 @@ async fn planning_after_the_result_stream_started_keeps_the_sealed_metrics_targe
     let ctx = native_context(&backend).await;
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
     let completion = attempt.completion();
-    let mut stream = attempt.sql(&ctx, NATIVE_AGGREGATE_SQL).await.unwrap();
+    let mut stream = attempt.execute_sql(&ctx, NATIVE_AGGREGATE_SQL).await.unwrap();
     attempt.plan_sql(&ctx, NATIVE_AGGREGATE_SQL).await.expect("the attempt still plans");
     while let Some(batch) = stream.next().await {
         batch.unwrap();

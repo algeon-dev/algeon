@@ -378,12 +378,12 @@ pub(super) fn default_test_backend() -> GpuBackend {
         .with_native_execution_config(NativeExecutionConfig::new(
             SourceChunking::try_new(64 * 1024 * 1024, 2, 3, 1).expect("valid source chunking"),
         ))
-        .devices([GpuDeviceConfig::new(
+        .with_devices([GpuDeviceConfig::new(
             GpuDeviceProfile::new(0)
                 .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: 256 * 1024 * 1024 }),
             GpuMemoryOwnership::WholeDeviceExclusive,
         )])
-        .queue_policy(GpuQueuePolicy::default())
+        .with_queue_policy(GpuQueuePolicy::default())
         .build()
         .expect("flight test backend should build")
 }

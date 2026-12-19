@@ -188,11 +188,13 @@ use std::{
 
 #[cfg(feature = "cugraph")]
 use algeon::cugraph_sql::CugraphSqlConfig;
+#[cfg(feature = "cuml")]
+use algeon::cuml_sql::CumlSqlConfig;
 #[cfg(any(feature = "cuvs", feature = "cugraph", feature = "cuml"))]
 use algeon::session::AlgeonSessionStateBuilderExt;
 use algeon::{
-    AttemptOptions, GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuExecutionMode, GpuMemoryOwnership,
-    attempt::AttemptDisposition,
+    AttemptDisposition, AttemptOptions, GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuExecutionMode,
+    GpuMemoryOwnership,
     planner::{FinalPlanDisposition, classify_final_plan},
 };
 #[cfg(any(feature = "cuvs", feature = "cuml"))]
@@ -214,10 +216,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 #[tokio::main]
 async fn main() -> Result<()> {
     let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = GpuBackend::builder()
-        .with_execution_mode(GpuExecutionMode::NativeRequired)
-        .devices([device])
-        .build()?;
+    let backend =
+        GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired).with_devices([device]).build()?;
 
     let result = run(&backend).await;
     let close = backend.close_and_wait_async(Duration::from_secs(30)).await;
@@ -248,7 +248,7 @@ async fn run_session(backend: &GpuBackend, directory: &Path) -> Result<()> {
     #[cfg(feature = "cugraph")]
     let builder = builder.try_with_cugraph_sql(CugraphSqlConfig::default())?;
     #[cfg(feature = "cuml")]
-    let builder = builder.try_with_cuml_sql()?;
+    let builder = builder.try_with_cuml_sql(CumlSqlConfig::default())?;
     let ctx = SessionContext::new_with_state(builder.build());
 
     let orders = directory.join("orders.parquet");
@@ -300,7 +300,7 @@ async fn execute_native(backend: &GpuBackend, ctx: &SessionContext, sql: &str) -
 
     let attempt = backend.begin_attempt(AttemptOptions::default())?;
     let completion = attempt.completion();
-    let result = async { attempt.sql(ctx, sql).await?.try_collect::<Vec<_>>().await }.await;
+    let result = async { attempt.execute_sql(ctx, sql).await?.try_collect::<Vec<_>>().await }.await;
     let report = completion.await;
     let batches = result?;
     require(

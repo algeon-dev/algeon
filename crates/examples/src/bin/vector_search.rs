@@ -21,7 +21,7 @@ const SQL: &str = "
 #[tokio::main]
 async fn main() -> Result<()> {
     let backend =
-        GpuBackend::builder().with_exclusive_device(0).with_execution_mode(GpuExecutionMode::FunctionsOnly).build()?;
+        GpuBackend::builder().add_exclusive_device(0).with_execution_mode(GpuExecutionMode::FunctionsOnly).build()?;
 
     let result = run(&backend).await;
     backend.close_and_wait_async(Duration::from_secs(30)).await?;
