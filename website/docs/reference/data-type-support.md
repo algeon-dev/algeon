@@ -5,11 +5,11 @@ description: Which Arrow types the GPU relational path holds, which it only carr
 
 # Data Type Support
 
-Algeon checks Arrow types before a relational candidate enters native
-execution. A candidate with an unsupported type keeps the DataFusion baseline,
-and `native_required` mode rejects it instead. Operator and
-function support is on [Native SQL Support](./native-sql-support.mdx). The
-plan for one query is checked with
+Algeon checks Arrow types before selecting a plan fragment for GPU execution.
+With `native_preferred`, a fragment that uses an unsupported type stays on
+the CPU. With `native_required`, Algeon rejects the plan. See
+[Native SQL Support](./native-sql-support.mdx) for operator and function
+support, or check a query with
 [`algeon_explain_coverage`](../integration/gpu-coverage-validation.mdx).
 
 The table uses two levels of support.

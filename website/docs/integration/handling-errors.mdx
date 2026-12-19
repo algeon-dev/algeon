@@ -1,19 +1,19 @@
 ---
 sidebar_position: 7
 sidebar_label: Handling Errors
-description: Read Algeon error identities from DataFusion errors and Flight SQL statuses, and decide on retry from attempt evidence.
+description: Read Algeon error codes in DataFusion and Flight SQL and decide whether to retry a query.
 ---
 
 # Handling Errors
 
-Every Algeon-owned adapter failure carries a stable machine-readable `code`, a
-coarse `kind`, and a `status` that says whether the condition is permanent,
-temporary or persistent, beside a human-readable message. An application finds
-that identity inside a `DataFusionError` or in Flight SQL gRPC metadata, and
-should decide from those typed fields, never from formatted error text.
-Ordinary DataFusion errors and transport errors below the server keep their
-own policies. [Error ownership](../design/errors.mdx) covers how errors are
-created and what each surface discloses.
+Read the typed fields in a `DataFusionError` or in Flight SQL gRPC metadata.
+Each Algeon adapter error has a stable `code`, a category (`kind`) and a
+`status` that distinguishes permanent, temporary and persistent conditions.
+Use these fields to handle errors. Don't parse the human-readable message.
+
+Keep your existing handlers for ordinary DataFusion and transport errors.
+[Error ownership](../design/errors.mdx) explains where each error originates
+and which details reach the caller.
 
 ~~~text
 cuDF / cuGraph / cuVS / cuML

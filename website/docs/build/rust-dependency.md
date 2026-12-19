@@ -6,13 +6,11 @@ description: Build the native libraries an external Rust application needs from 
 
 # Building for an Application
 
-An application takes `algeon-datafusion` from the registry and builds the
-native RAPIDS libraries and Algeon shims separately, from the Algeon source
-tag that matches the crate version. This page covers that native side: which
-install prefixes each Cargo feature needs, how to build them from the matching
-tag, and how the application finds them at build time and at run time. The
-application code, from the backend to execution modes, is in
-[DataFusion Session](../integration/datafusion-session.mdx).
+If you install `algeon-datafusion` from the registry, build the native RAPIDS
+libraries and Algeon shims separately. Use the source tag that matches your
+crate version. Your Cargo features determine which libraries to build and
+where the compiler and runtime loader need to find them. For application
+code, see [DataFusion Session](../integration/datafusion-session.mdx).
 
 The commands describe the `0.1.1` release with native libraries from the
 `v0.1.1` tag and require that tag and the release packages to be available.

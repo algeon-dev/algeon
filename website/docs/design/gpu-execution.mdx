@@ -8,11 +8,10 @@ import {ResultEgress, StreamSchedule} from '@site/src/components/design/GuideDia
 
 # Inside GPU execution
 
-The engine runs a compiled schedule for each native fragment, coordinated from
-a worker thread in the device's GPU execution pool
-([Runtimes and threads](./index.mdx#runtimes-and-threads)). Operators execute
-GPU kernels on decoded columns in VRAM, retaining intermediate results until
-downstream consumers finish.
+A worker in the device's [GPU execution pool](./index.mdx#runtimes-and-threads)
+coordinates the compiled schedule for each native fragment. GPU kernels operate
+on decoded columns in VRAM. The engine keeps intermediate results until the
+last consumer finishes.
 
 ## CUDA streams and dependencies
 

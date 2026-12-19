@@ -1,32 +1,29 @@
 ---
 sidebar_position: 1
 slug: /cuvs
-description: SQL-visible cuVS vector search and vector ML over Algeon SQL sessions.
+description: Find nearest neighbors, compare vectors and run KMeans or PCA in SQL with cuVS.
 ---
 
 # cuVS SQL API
 
-Algeon exposes NVIDIA RAPIDS [cuVS](https://github.com/NVIDIA/cuvs) as GPU
-UDTFs (user-defined table functions) in DataFusion SQL sessions. Each
-`cuvs_*` UDTF reads a relation of vectors, runs one GPU vector operation and
-returns rows the same query can join and filter. Exact and approximate
-nearest neighbors, pairwise distances, per-row top-k, KMeans and PCA are
-available, and each query execution builds its own index. The
-[cuVS UDTFs](./udtfs/index.mdx) index lists every function;
-[Discover & Validate GPU UDTFs](../guides/gpu-udtf-discovery.mdx) and the
-[GPU UDTF Catalog API](../reference/gpu-udtf-catalog.mdx) cover discovery and
-validation.
+Use [cuVS](https://github.com/NVIDIA/cuvs) in SQL for exact or approximate
+nearest-neighbor search, pairwise distances, per-row top-k, KMeans and PCA.
+Each `cuvs_*` user-defined table function (UDTF) takes vectors from a subquery,
+runs on the GPU and returns rows you can join or filter.
+
+Browse the [cuVS functions](./udtfs/index.mdx) or
+[check a call](../guides/gpu-udtf-discovery.mdx) in your session with the
+[GPU UDTF Catalog API](../reference/gpu-udtf-catalog.mdx).
 
 ## Questions to explore
 
-Each question opens a captured example on its UDTF page. The examples read
-the [demo investigations](../guides/datasets/index.mdx), which connect
-results to source records.
+Each example includes SQL and saved results from the
+[demo datasets](../guides/datasets/index.mdx).
 
 ### MerRec
 
-The [MerRec investigation](../guides/datasets/merrec.mdx) builds 64-dimensional
-taste vectors for 2.08 million shoppers from their browsing, inside SQL.
+The [MerRec examples](../guides/datasets/merrec.mdx) use SQL to turn product
+views into 64-dimensional preference vectors for 2.08 million shoppers.
 
 - [Which 5,000 shoppers should a Pokemon campaign reach?](../guides/datasets/merrec.mdx#audience-funnel) (`cuvs_brute_force_knn` between `cugraph_personalized_pagerank` and `cuml_forest_predict`)
 - [Does a Pokemon lookalike audience find new interest?](./udtfs/cuvs_brute_force_knn.mdx?dataset=merrec#examples) (`cuvs_brute_force_knn`)
@@ -53,12 +50,10 @@ cohort contains 6,315 malicious files.
 
 ## Vector input and call shape
 
-Every `cuvs_*` execution relation is a parenthesized `SELECT` subquery. The
-relation remains an explicit planner child, so it can use ordinary session
-tables, views, CTEs, Parquet scans, or a preceding SQL result.
-Bare table identifiers and quoted table-name strings are not execution inputs.
-[Vector Inputs](./vector-inputs.mdx) documents relation identity, dense-vector
-binding shapes, and the validation-versus-runtime boundary.
+Pass each relation as a parenthesized `SELECT`, not a bare or quoted table name.
+The subquery stays in the plan and can read tables, views, CTEs, Parquet files
+or an earlier SQL result. See [Vector Inputs](./vector-inputs.mdx) for ID and
+vector column requirements and the checks that run at execution time.
 
 ## Execution
 
@@ -67,25 +62,21 @@ to keep input subqueries and surrounding SQL on DataFusion CPU while vector
 operations run on GPU. That mode retains the prerequisites below and uses
 bounded, non-spilling host staging for CPU inputs.
 
-A `cuvs_*` call runs on the GPU when all of the following hold:
+To run a `cuvs_*` call:
 
-1. the binary was built with the `cuvs` feature (otherwise every call returns a
-   structured `required_feature_disabled` error, and `gpu_list_functions`
-   reports the family as unavailable);
-2. the session installed cuVS SQL: embedded sessions chain
-   `try_with_cuvs_sql()` as shown in
-   [DataFusion Session](../integration/datafusion-session.mdx#add-cugraph-and-cuvs-sql),
-   and the Flight SQL server installs it on every session it builds;
-3. a `AlgeonGpuBackend` is installed, because execution needs an admitted query
-   memory domain.
+1. Build with the `cuvs` feature. Otherwise `gpu_list_functions` reports cuVS
+   as unavailable and calls return `required_feature_disabled`.
+2. Register cuVS with `with_cuvs_sql()` on the backend's session builder or
+   `try_with_cuvs_sql()` on a DataFusion `SessionStateBuilder`. See
+   [DataFusion Session](../integration/datafusion-session.mdx#add-cugraph-and-cuvs-sql).
+   The Flight SQL server registers cuVS in every session.
+3. Install an `AlgeonGpuBackend` to manage query admission and memory.
 
-At runtime, `cuvs_*` calls use the admitted query memory domain, and its
-allocator enforces the configured cap. An input that does not fit that cap
-fails with a typed allocation error rather than spilling.
+If a cuVS allocation exceeds the query's memory grant, the call returns a
+typed allocation error. cuVS inputs cannot spill to host memory.
 
-cuVS SQL keeps nothing between query executions. Every index, KMeans model,
-PCA transform and result relation is local to one execution, and the server's
-source and graph caches do not cache cuVS artifacts. See
+Indexes, KMeans models, PCA transforms and result rows last for one execution.
+The server's source and graph caches do not store them. See
 [Configuration](../integration/configuration.mdx) for server cache configuration
 and bounded memory limits.
 

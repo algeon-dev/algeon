@@ -1,8 +1,8 @@
 ---
 sidebar_position: 2
-title: "MerRec: A Large-scale Multipurpose Mercari Dataset for Consumer-to-Consumer Recommendation Systems"
+title: "MerRec: Graph, vector search and model scoring in SQL"
 sidebar_label: MerRec
-description: Eight questions over 1.27 billion Mercari US marketplace events, from the brands that moved toward Barbie's audience to a campaign list built from a graph algorithm, a vector search and a trained model in one query.
+description: Compare campaign audiences, track brand affinity and identify duplicate brands using 1.27 billion Mercari US events.
 ---
 
 import Barbie from '../../cugraph/_examples/merrec_scale_barbie.mdx';
@@ -19,25 +19,21 @@ import CodeBlock from '@theme/CodeBlock';
 import BrandMap from '@site/src/components/merrec/BrandMap';
 import brandMap from '@site/static/data/merrec-brand-map.json';
 
-# Graph, vector search, and model scoring in one SQL query <span className="heading-subtitle">A MerRec case study over 1.27 billion marketplace events</span> {/* #merrec */}
+export const toc = [
+  {id: 'audience-funnel', value: 'Campaign targeting', level: 2},
+  {id: 'barbie', value: 'Barbie brand affinity', level: 2},
+  {id: 'shopping-worlds', value: 'Brand communities', level: 2},
+  {id: 'bridges', value: 'Bridge brands', level: 2},
+  {id: 'pokemon', value: 'Lookalike audiences', level: 2},
+  {id: 'model', value: 'Buyer prediction', level: 2},
+  {id: 'brand-twins', value: 'Duplicate brands', level: 2},
+  {id: 'sessions', value: 'Session IDs', level: 2},
+  {id: 'data-scope', value: 'Data scope', level: 2},
+];
 
-[MerRec](https://huggingface.co/datasets/mercari-us/merrec) contains 1.27 billion
-events from 5.57 million Mercari US shoppers between May and October 2023:
-views, likes, cart taps, offers and completed purchases across 82.6 million
-listings.
+# MerRec <span className="heading-subtitle">Graph analysis, vector search and model scoring in one SQL query</span> {/* #merrec */}
 
-Every query here went over Arrow Flight SQL to one Algeon server with an
-NVIDIA RTX PRO 6000 (96 GB) and read Parquet files from local NVMe. A 90 GiB
-grant capped each query's device allocations. The shopper taste vectors
-(`mr_taste64`) and the XGBoost model (`propensity_xgb.json`) were prepared
-before the queries ran. In a deployment, the application chooses seeds,
-cohorts and parameters and passes the selected shoppers on to its campaign
-service.
-
-The [discovery guide](../gpu-udtf-discovery.mdx#6-the-sequence-on-a-recorded-session)
-shows the Barbie question as a recorded Flight SQL session.
-
-## Which 5,000 shoppers should a Pokemon campaign reach? {/* #audience-funnel */}
+## Which 5,000 shoppers should a Pokémon campaign reach? {/* #audience-funnel */}
 
 <Funnel />
 
@@ -45,38 +41,56 @@ shows the Barbie question as a recorded Flight SQL session.
 
 <Barbie />
 
+The [discovery guide](../gpu-udtf-discovery.mdx#6-the-sequence-on-a-recorded-session)
+walks through this query in a recorded Flight SQL session.
+
 ## Which brands belong on the same discovery page? {/* #shopping-worlds */}
 
 <ShoppingWorlds />
 
-The map below lays out the same similarity graph with
-[ForceAtlas2](../../cugraph/udtfs/layout/cugraph_force_atlas2.mdx?dataset=merrec#examples),
-using each brand's five strongest links, and colors brands by their Leiden
-group. Select groups to see where they sit and which brands have the most fans.
-
-<CodeBlock language="sql" className="no-collapse">{brandMap.query.sql}</CodeBlock>
+The map uses each brand's five strongest links for the
+[ForceAtlas2](../../cugraph/udtfs/layout/cugraph_force_atlas2.mdx?dataset=merrec#examples)
+layout and colors brands by Leiden group. Select a group to see its brands
+and their fan counts.
 
 <BrandMap data={brandMap} />
 
-## Which brands connect the shopping worlds? {/* #bridges */}
+<details>
+<summary>SQL: lay out the brand map</summary>
+
+<CodeBlock language="sql" className="no-collapse">{brandMap.query.sql}</CodeBlock>
+
+</details>
+
+## Which brands connect different communities? {/* #bridges */}
 
 <Bridges />
 
+<details>
+<summary>What changes when we remove retailers and rebuild the graph?</summary>
+
 <BridgesDecisions />
 
-## Does a Pokemon lookalike audience find new interest? {/* #pokemon */}
+</details>
+
+## Do lookalikes find buyers who never viewed Pokémon listings? {/* #pokemon */}
 
 <Pokemon />
 
-## Can an existing model improve a fixed-size buyer shortlist? {/* #model */}
+## Can a model beat a recent-purchase rule? {/* #model */}
 
 <ExistingModel />
 
-## Which catalog entries are one brand listed twice? {/* #brand-twins */}
+## Which brand names refer to the same brand? {/* #brand-twins */}
 
 <Twins />
 
+<details>
+<summary>How do we check proposed merges and count fans without duplicates?</summary>
+
 <TwinsDecisions />
+
+</details>
 
 ## Is `session_id` a per-user session key? {/* #sessions */}
 
@@ -84,29 +98,33 @@ group. Select groups to see where they sit and which brands have the most fans.
 
 ## Data scope
 
-The source contains 1,268,092,738 events, 82,614,392 items and 5,566,055 users.
-`merrec_events` retains events; `merrec_items` keeps the latest attributes for
-each item. `mr_taste64`, read by the campaign and lookalike queries, is a
-prepared table of 64 category-share features per shopper, built by one SQL
-statement over the same events. Its SQL is on the
-[approximate search page](../../cuvs/udtfs/cuvs_cagra.mdx?dataset=merrec#examples).
+[MerRec](https://huggingface.co/datasets/mercari-us/merrec) covers 1,268,092,738
+events from 5,566,055 Mercari US shoppers across 82,614,392 listings, May to
+October 2023. `merrec_events` records views, likes, cart taps, offers and
+purchases. `merrec_items` stores the latest item names, categories and prices,
+which may differ from their values at the time of each event.
+
+The campaign query reads `mr_taste64`, a prepared table of 64 category-share
+features per shopper. The [approximate search example](../../cuvs/udtfs/cuvs_cagra.mdx?dataset=merrec#examples)
+includes the SQL that builds this table. The lookalike query computes the
+features directly from views in its own subqueries.
 
 A fan is a distinct user with an `item_like` event for a brand. A purchase is a
-`buy_comp` event. Repeated views count toward behavioral features. Each query
-states its time window and eligible audience. Quoted timings include planning,
-execution and result receipt. Item names, categories and prices are the latest
-retained values, not attributes reconstructed at event time.
+`buy_comp` event. Repeated views count toward behavioral features.
+
+**Execution and timing.** We ran the queries over Arrow Flight SQL on one
+Algeon server with an NVIDIA RTX PRO 6000 (96 GB) and local NVMe Parquet files.
+The duplicate-brand query had the highest allocator peak: 75.1 GiB of the
+90 GiB per-query limit. We prepared `mr_taste64` and `propensity_xgb.json`
+before timing the queries.
+
+Flight SQL timings include planning, execution and result receipt. For queries
+with four recorded runs, we report the median of runs 2 to 4 with source pages
+in the OS cache. The brand map used three runs. For run counts, settings and
+reproduction steps, see the
+[scale README](https://github.com/algeon-dev/algeon/blob/main/fixture/demo/merrec/scripts/scale/README.md).
 
 <div className="fineprint">
-
-Each section links to its saved SQL and results, with server configurations and
-execution metrics. Each query ran four times, and the quoted timing is the median
-of runs 2 to 4 with the source pages resident in the OS page cache. Detailed
-reproduction steps and scripts are documented in the
-[scale README](https://github.com/algeon-dev/algeon/blob/main/fixture/demo/merrec/scripts/scale/README.md).
-Each query uses one GPU and its working set must fit the configured memory limit.
-The largest allocator peak among these queries was 75.1 GiB of a 90 GiB grant,
-in the duplicate-brand query.
 
 MerRec is published by Mercari, Inc. under
 [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). The saved

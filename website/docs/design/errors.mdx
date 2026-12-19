@@ -5,12 +5,11 @@ description: Which layer owns each Algeon error, how errors are created and wrap
 
 # Error ownership
 
-This page is the contributor contract for Algeon errors: which layer owns a
-failure, how it is created and converted, and which facts each surface may
-carry. Applications that only read errors start from
-[Handling Errors](../integration/handling-errors.mdx), which covers the public
-identity, retry steps and Flight SQL statuses. The canonical construction rules
-live in the owner rustdoc of `crates/algeon-query-planning/src/error.rs` and
+If you're handling errors in an application, see
+[Handling Errors](../integration/handling-errors.mdx) for codes, retry steps
+and Flight SQL statuses. If you're adding an error, follow the ownership,
+conversion and disclosure rules here. The construction rules are in the
+rustdoc for `crates/algeon-query-planning/src/error.rs` and
 `crates/algeon-datafusion/src/error.rs`.
 
 ## Ownership by layer {/* #ownership-by-layer */}

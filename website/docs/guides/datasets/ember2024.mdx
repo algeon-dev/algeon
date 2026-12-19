@@ -1,6 +1,6 @@
 ---
 sidebar_position: 5
-title: "EMBER2024: A Benchmark Dataset for Holistic Evaluation of Malware Classifiers"
+title: "EMBER2024: Evaluating malware classifiers on later files"
 sidebar_label: EMBER2024
 description: Investigate a later malware test cohort, inspect high model scores, and check the imports behind graph matches.
 ---
@@ -9,27 +9,33 @@ import TemporalModels from '../../cuml/_examples/ember2024_temporal_models.mdx';
 import ForestReview from '../../cuml/_examples/ember2024_forest_review.mdx';
 import ImportReview from '../../cugraph/_examples/ember2024_import_review.mdx';
 
-# EMBER2024 <span className="heading-subtitle">A Benchmark Dataset for Holistic Evaluation of Malware Classifiers</span> {/* #ember2024 */}
+export const toc = [
+  {id: 'temporal', value: 'Classifier errors', level: 2},
+  {id: 'forest', value: 'Model contributions', level: 2},
+  {id: 'imports', value: 'Shared imports', level: 2},
+  {id: 'data-scope', value: 'Data scope', level: 2},
+  {id: 'related-analyses', value: 'Related analyses', level: 2},
+];
 
-[EMBER2024](https://github.com/FutureComputing4AI/EMBER2024) provides extracted
-file features, metadata and labels. The reports use a later test period for
-model evaluation and a separate challenge cohort for file inspection.
+# EMBER2024 <span className="heading-subtitle">Evaluating malware classifiers on 359,994 later Win32 files</span> {/* #ember2024 */}
 
-## How many mistakes does each classifier make in a later quarter? {/* #temporal */}
+## Which classifier made fewer errors? {/* #temporal */}
 
 <TemporalModels />
 
-## Which high-scoring files should an analyst inspect first? {/* #forest */}
+## Which features contributed to high scores? {/* #forest */}
 
 <ForestReview />
 
-## What connects these files to the seed? {/* #imports */}
+## What does a high import overlap mean? {/* #imports */}
 
 <ImportReview />
 
 ## Data scope
 
-The deduplicated train, test and challenge splits contain **2,626,000**,
+[EMBER2024](https://github.com/FutureComputing4AI/EMBER2024) provides file
+features, metadata and labels. Across all file types, the deduplicated
+train, test and challenge splits contain **2,626,000**,
 **605,929** and **6,315** files. Every challenge file is malicious, and 3,225
 of them are Win32. Research preparation retains the first occurrence of each
 SHA-256 within a split and assigns separate ID ranges to train, test and

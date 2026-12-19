@@ -1,5 +1,5 @@
 import CodeBlock from '@theme/CodeBlock';
-import Table from '@site/src/theme/MDXComponents/Table';
+import ResultTable from '@site/src/components/datasets/ResultTable';
 import bridges from '@site/static/data/merrec-decision-bridges.json';
 
 export const n = value => value.toLocaleString('en-US');
@@ -17,71 +17,71 @@ export const rankOrDash = value => value === null ? 'not in top 120' : value;
 export const multiplier = row => row.original_betweenness ? (row.purified_betweenness / row.original_betweenness).toFixed(2) : '';
 export const peak = window => (Math.max(...window.stages.map(item => item.allocator_peak_bytes)) / 2 ** 30).toFixed(2);
 
-The exclusion list came from a decision model. {excludedInTop20} of the
-first 20 entries in the published ranking are retailers, house brands or
-catch-all labels, and
-betweenness is a property of the paths through them, so deleting them from
-the output changes nothing for the other brands. The graph has to be rebuilt
-without them.
+Our policy rejected {excludedInTop20} of the top 20 entries as retailers,
+house brands or catch-all labels. Hiding those rows leaves other brands'
+scores unchanged because shortest paths still pass through the excluded
+entries. We rebuilt the graph to recalculate the paths.
 
-A context query joined each of the 120 ranked entries to its catalog
-footprint: listings, distinct first and second level categories, the three
-largest category paths, mean price and four sample titles. A hosted decision
-model answered three questions per entry from that context alone, with no
-graph numbers in the prompt: the kind of entry (standalone brand,
-multi-brand retailer, superstore house brand, generic catch-all), the
-probability that the entry is a standalone brand, and a 0 to 3 pollution
-score. The application's policy accepts an entry when the probability is at
-least {bridges.policy.accept_min.toFixed(2)} and the kind is `standalone_brand`,
-rejects it below {bridges.policy.review_min.toFixed(2)}, and sends the rest to
-review. The answers for all 120 entries became a Parquet file, registered as
-`brand_ontology`, and the bridges query ran again with one change in its
-first CTE: entries the policy rejected or held for review leave the fan
-graph.
+For each of the top 120 entries, a query collected listing counts, distinct
+first- and second-level categories, the three largest category paths, mean
+price and four sample titles. A hosted model saw only this catalog data.
+It classified each entry as a standalone brand, multi-brand retailer, store
+brand or catch-all label. It also estimated the probability of a standalone
+brand and scored how much the entry mixed unrelated communities (0 to 3).
+
+The policy accepts `standalone_brand` entries with a probability of at least
+{bridges.policy.accept_min.toFixed(2)}, rejects entries below
+{bridges.policy.review_min.toFixed(2)} and sends the rest for review.
+We registered the decisions as a Parquet table named `brand_ontology`. The
+first CTE now excludes rejected entries and those awaiting review.
 
 <CodeBlock language="sql" className="no-collapse" folds={[
   {from: '), top_brands AS (', label: 'unchanged from the bridges query above'},
 ]}>{bridges.sql.recompute}</CodeBlock>
 
-Pass 1 judged the published top 120: {pass1.new_band_counts.accept} accepted,
+The first pass classified the original top 120: {pass1.new_band_counts.accept} accepted,
 {pass1.new_band_counts.review} for review, {pass1.new_band_counts.reject} rejected
-({pass1.api_calls} calls, ${decide1.cost_usd.toFixed(4)}, {decide1.wall_s.toFixed(1)} s).
-Review entries stay out of the graph too. The purified ranking placed
-{pass2.new_entries} entries the first pass had not seen in its top 120, so a
-second pass judged those ({pass2.api_calls} calls) and recomputed once more,
-which brought {unjudged} further unjudged entries into the top 120. The table
-lists the purified top 15 with each brand's rank in the
-published ranking and in the published ranking with the excluded entries
-deleted after the fact, its purified betweenness and the ratio of that score
-to its original one.
+({decide1.api_calls} calls, ${decide1.cost_usd.toFixed(4)}, {decide1.wall_s.toFixed(1)} s).
+After the rebuild, {pass2.new_entries} new entries appeared in the top 120.
+The second pass classified those entries in {all.decisions[1].api_calls} calls.
+Rebuilding again brought {unjudged} unclassified entries into the top 120.
 
-<Table>
-<thead><tr><th>Purified</th><th>Brand</th><th>Original</th><th>Post-filter</th><th>Betweenness</th><th>Ratio</th></tr></thead>
-<tbody>{purifiedTop.map(row => <tr key={row.brand_id}><td>{row.purified_rank}</td><td>{row.name}</td><td>{rankOrDash(row.original_rank)}</td><td>{rankOrDash(row.postfilter_rank)}</td><td>{row.purified_betweenness.toFixed(5)}</td><td>{multiplier(row)}</td></tr>)}</tbody>
-</Table>
+The table compares ranks after rebuilding the graph (**Rebuilt**), before
+any exclusions (**Original**) and after hiding excluded rows in the original
+results (**Post-filter**). **Ratio** divides the new betweenness score by
+the original score.
 
-Samsung's betweenness doubles in the purified graph. Conair and Black & Decker move from the sixties
-into the top 10, and Bella enters a top 15 it was absent from. Post-filtering
-keeps 11 of these 15 brands but in a different order and cannot place Bella.
-The full 202-row table with every brand that appears in any of the three
-rankings is `windows.all.ranking` in the data file; the {all.review_queue.length}-entry
-review queue of both passes, with its context, is `windows.all.review_queue`. Claire's is there with
-a standalone probability of 0.89 and a kind of `multi_brand_retailer` at
-0.98, the kind of disagreement the review band holds.
+<ResultTable columns={['Brand', 'Rebuilt', 'Original', 'Post-filter', 'Betweenness', 'Ratio']}
+  rows={purifiedTop.map(row => [
+    row.name,
+    row.purified_rank,
+    rankOrDash(row.original_rank),
+    rankOrDash(row.postfilter_rank),
+    row.purified_betweenness.toFixed(5),
+    multiplier(row),
+  ])} />
 
-Two controls. A hand-written denylist of {all.denylist_vs_model.denylist_size} retailer
-and catch-all names, run through the same recompute, excludes
-{all.denylist_vs_model.overlap} of the same entries; the model also excludes
-{all.denylist_vs_model.only_model.length} the list missed and keeps
-{all.denylist_vs_model.only_denylist.length} the list names. The two purified rankings
-share 13 of their top 15. On the September to October window the model's
-answers are reused from the first run: {sepOct.totals.registry_hits} of
-{sepOct.totals.entities} lookups hit the registry, the remaining
-{sepOct.totals.api_calls} calls cost ${sepOct.totals.cost_usd.toFixed(4)}, and
-the model excludes {sepOct.denylist_vs_model.only_model.length} entries the denylist
-does not know, among them Amazon, Sephora and QVC, while
-{sepOct.denylist_vs_model.denylist_unmatched.length} of the list's names do not
-appear in that window's top 120 at all.
+Samsung's betweenness nearly doubled. Conair and Black & Decker moved from
+the sixties into the top 10. Post-filtering retained 11 of the rebuilt top
+15 but missed Bella, which was outside the original top 120.
+
+The data file contains all {all.ranking.length} rows in `windows.all.ranking`
+and {all.review_queue.length} review cases in `windows.all.review_queue`.
+For example, the model assigned Claire's a standalone probability of 0.89
+but classified it as `multi_brand_retailer` with confidence 0.98.
+
+**Manual filter.** A hand-written list of {all.denylist_vs_model.denylist_size}
+retailers and catch-all labels excluded {all.denylist_vs_model.overlap} of the
+same entries. The model policy excluded {all.denylist_vs_model.only_model.length}
+others but kept {all.denylist_vs_model.only_denylist.length} entries on the list.
+The rebuilt rankings shared 13 of their top 15 brands.
+
+**September and October only.** The registry supplied {sepOct.totals.registry_hits}
+of {sepOct.totals.entities} decisions. The remaining {sepOct.totals.api_calls}
+calls cost ${sepOct.totals.cost_usd.toFixed(4)}. The policy excluded
+{sepOct.denylist_vs_model.only_model.length} entries outside the list, including
+Amazon, Sephora and QVC. Of the names on the list,
+{sepOct.denylist_vs_model.denylist_unmatched.length} were absent from this period's top 120.
 
 <div className="fineprint">
 

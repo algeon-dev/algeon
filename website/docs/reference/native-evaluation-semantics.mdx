@@ -6,12 +6,9 @@ description: Which native expressions can fail a query, on which rows, and how C
 
 # Native Evaluation Semantics
 
-[Native SQL Support](./native-sql-support.mdx) lists what the GPU path
-evaluates. This page states what happens on the rows it evaluates: which
-operations can fail the query, which rows they fail on, and where the result
-can differ from DataFusion. The rule throughout is that native evaluation
-fails on the same rows as DataFusion and never fails where DataFusion
-succeeds. A row with a null operand never fails.
+For [supported expressions](./native-sql-support.mdx), GPU evaluation must
+fail on the same rows as DataFusion. A row with a null operand never fails.
+The table lists the failure conditions and where results can differ.
 
 ## Checked operations
 

@@ -1,32 +1,32 @@
 ---
 sidebar_position: 5
-description: Configure the Flight SQL server with one TOML file and derived environment overrides, covering admission, native execution, S3 storage, Iceberg catalogs, authentication, TLS, observability, startup SQL and the command line.
+description: Configure Flight SQL server settings in TOML and override individual values with environment variables.
 ---
 
 # Configuration
 
-This page is the settings reference for the Flight SQL server process, ordered
-by TOML table. An embedded Rust service configures the engine through
+Configure the Flight SQL server by TOML table. For an embedded Rust service, see
 [DataFusion Session](./datafusion-session.mdx).
 
-| Surface              | Configure with                                  | Owns                                                                   |
+| Component            | Configure with                                  | Settings                                                               |
 |----------------------|-------------------------------------------------|------------------------------------------------------------------------|
 | Flight SQL process   | `ServerConfig`, TOML, and environment variables | Listen address, admission, auth, TLS, startup SQL, and retention       |
 | Embedded GPU backend | `AlgeonGpuBackend::builder()`                   | Device ownership, capacity, queues, and execution mode                 |
 | DataFusion session   | `SessionConfig`                                 | Standard DataFusion behavior (catalogs, batch size, target partitions) |
 
-The server loads its settings in three layers. Built-in defaults come first.
-The TOML file named by `--config` or `ALGEON_SERVER_CONFIG_FILE` replaces any
-default it sets. Environment variables then override single values. Every
-setting has one TOML location, and its environment variable is
-`ALGEON_SERVER_` followed by the TOML path in upper case with `.` written as
-`_`: `native.execution_mode` becomes `ALGEON_SERVER_NATIVE_EXECUTION_MODE`.
-Only strings, integers and booleans have an environment form. The
+The server starts with built-in defaults, applies the TOML file specified by
+`--config` or `ALGEON_SERVER_CONFIG_FILE`, then applies environment overrides.
+
+To override a string, integer or boolean, prefix its TOML path with
+`ALGEON_SERVER_`, capitalize the path and replace dots with underscores.
+For example, `native.execution_mode` becomes `ALGEON_SERVER_NATIVE_EXECUTION_MODE`.
+Set these arrays in TOML only:
 `[[admission.device_profiles]]`, `[[iceberg.catalogs]]` and
-`[[auth.mode.users]]` arrays live in the file only. An unknown TOML field stops startup with `invalid_configuration` and the
-error lists the table's valid keys; an unknown `ALGEON_SERVER_*` variable
-stops startup the same way and names the closest known variable when one is
-similar.
+`[[auth.mode.users]]`.
+
+An unknown TOML field or `ALGEON_SERVER_*` variable stops startup with
+`invalid_configuration`. The error lists valid keys for the table or suggests
+the closest matching variable, if one exists.
 
 Two variables have no TOML location because they apply before the file is
 read: `ALGEON_SERVER_CONFIG_FILE` and `ALGEON_SERVER_LOG` (default `info`).

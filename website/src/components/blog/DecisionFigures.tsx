@@ -11,19 +11,15 @@ import {
   textWidth,
 } from '@site/src/components/design/Diagram';
 import type {BoxFonts, DiagramNode, FontSpec} from '@site/src/components/design/Diagram';
-import {SANS, sketchHead, sketchLine, sketchPath} from '@site/src/components/design/sketch';
+import {SANS, arrowHead, drawLine, drawPath} from '@site/src/components/design/svg';
 
 /**
  * The decision-model post's figures: the loop that puts a hosted model's
  * typed answers back into a GPU query as a registered table, and the rank
  * shift of the bridge brands before and after that table filters them.
- * Built from the Design diagrams' box, figure, and sketch primitives so they
- * match the introduction post's figures.
  */
 
 const HEAD = {size: 11, track: 0.08};
-const INK = COLOR.fg;
-const EDGE_W = 1.4;
 
 /* ====================== DecisionLoopFigure ====================== */
 
@@ -86,7 +82,7 @@ export function DecisionLoopFigure({caption}: {caption?: React.ReactNode}) {
   const railY = row2Top + row2H + RAIL_DROP;
   const svgH = railY + LABEL.lh + 8 + EDGE;
   const svgW = Math.max(Q.x + Q.w, T.x + T.w, Q.cx + 12 + Math.ceil(textWidth(label34, LABEL))) + 8 + EDGE;
-  const edge = {stroke: INK, strokeWidth: EDGE_W};
+  const edge = {stroke: COLOR.muted};
   const rail = [
     `M ${C.cx} ${C.y + C.h}`,
     `L ${C.cx} ${railY - R}`,
@@ -97,29 +93,29 @@ export function DecisionLoopFigure({caption}: {caption?: React.ReactNode}) {
   ].join(' ');
 
   return (
-    <Figure caption={caption} svgW={svgW} svgH={svgH} minW={640} center
+    <Figure caption={caption} svgW={svgW} svgH={svgH} center
       ariaLabel="A GPU probe query runs graph UDTFs over all rows and returns a bounded candidate set with context. A hosted decision model answers a fixed question set per candidate, with a registry making one call per distinct state. An application policy turns the answers into accept, review, or reject bands, which are written to Parquet and registered as an external table. The same GPU query joined to that table recomputes over all rows, and the recompute is the next probe.">
       <text x={M.cx} y={row1Top - 10} fontSize={LABEL.size} fontFamily={SANS}
         letterSpacing={`${LABEL.track ?? 0}em`} textAnchor="middle" fill={COLOR.muted}>
         {DECISION_REGISTRY}
       </text>
-      {sketchLine('decision:p-m', P.x + P.w + 2, P.cy, M.x - 2, P.cy, edge)}
-      {sketchHead('decision:p-m:head', M.x, P.cy, 'right', edge)}
+      {drawLine(P.x + P.w + 2, P.cy, M.x - 2, P.cy, edge)}
+      {arrowHead(M.x, P.cy, 'right', edge)}
       <BackedLabel x={(P.x + P.w + M.x) / 2} y={P.cy - 14} text={label12} />
-      {sketchLine('decision:m-q', M.x + M.w + 2, M.cy, Q.x - 2, M.cy, edge)}
-      {sketchHead('decision:m-q:head', Q.x, M.cy, 'right', edge)}
+      {drawLine(M.x + M.w + 2, M.cy, Q.x - 2, M.cy, edge)}
+      {arrowHead(Q.x, M.cy, 'right', edge)}
       <BackedLabel x={(M.x + M.w + Q.x) / 2} y={M.cy - 14} text={label23} />
-      {sketchLine('decision:q-t', Q.cx, Q.y + Q.h + 2, Q.cx, T.y - 2, edge)}
-      {sketchHead('decision:q-t:head', Q.cx, T.y, 'down', edge)}
+      {drawLine(Q.cx, Q.y + Q.h + 2, Q.cx, T.y - 2, edge)}
+      {arrowHead(Q.cx, T.y, 'down', edge)}
       <text x={Q.cx + 12} y={(Q.y + Q.h + T.y) / 2 + LABEL.size * 0.36} fontSize={LABEL.size}
         fontFamily={SANS} fill={COLOR.muted}>
         {label34}
       </text>
-      {sketchLine('decision:t-c', T.x - 2, T.cy, C.x + C.w + 2, T.cy, edge)}
-      {sketchHead('decision:t-c:head', C.x + C.w, T.cy, 'left', edge)}
+      {drawLine(T.x - 2, T.cy, C.x + C.w + 2, T.cy, edge)}
+      {arrowHead(C.x + C.w, T.cy, 'left', edge)}
       <BackedLabel x={(C.x + C.w + T.x) / 2} y={T.cy - 14} text={label45} />
-      {sketchPath('decision:rail', rail, {...edge, dashed: true})}
-      {sketchHead('decision:rail:head', P.cx, P.y + P.h, 'up', edge)}
+      {drawPath(rail, {...edge, dashed: true})}
+      {arrowHead(P.cx, P.y + P.h, 'up', edge)}
       <text x={(P.cx + C.cx) / 2} y={railY + LABEL.lh} fontSize={LABEL.size} fontFamily={SANS}
         textAnchor="middle" fill={COLOR.muted}>
         {DECISION_RETURN}
@@ -143,8 +139,8 @@ export interface RankShiftRow {
   purified_rank: number;
 }
 
-const RANK_LABEL: FontSpec = {size: 13, lh: 18, face: 'sans'};
-const RANK_HEAD: FontSpec = {size: HEAD.size, lh: 16, face: 'sans', track: HEAD.track};
+const RANK_LABEL: FontSpec = {size: 13, lh: 18};
+const RANK_HEAD: FontSpec = {size: HEAD.size, lh: 16, track: HEAD.track};
 const RANK_ROW_H = 30;
 const RANK_SLOPE_W = 130;
 const RANK_GAP = 6;
@@ -198,7 +194,7 @@ export function RankShiftFigure({rows, caption}: {rows: RankShiftRow[]; caption?
   const slotY = (slot: number) => top + slot * RANK_ROW_H + RANK_ROW_H / 2;
   const baseline = (y: number) => y + RANK_LABEL.size * 0.36;
   const halfNum = (rank: number) => textWidth(String(rank), RANK_LABEL) / 2;
-  const line = {stroke: COLOR.muted, strokeWidth: 1.2, roughness: 0.4};
+  const line = {stroke: COLOR.muted, strokeWidth: 1.2};
   const headX = [col1Right, col2Cx, col3X];
   const headAnchor = ['end', 'middle', 'start'] as const;
 
@@ -224,7 +220,7 @@ export function RankShiftFigure({rows, caption}: {rows: RankShiftRow[]; caption?
   const describe = (rank: number | null) => (rank === null ? RANK_ABSENT : `rank ${rank}`);
 
   return (
-    <Figure caption={caption} svgW={svgW} svgH={svgH} minW={640} center
+    <Figure caption={caption} svgW={svgW} svgH={svgH} center
       ariaLabel={`Slope chart of brand ranks in three columns: the original ranking, the post-filter ranking, and the purified ranking. ${
         rows.map((r) => `${r.name}: original ${describe(r.original_rank)}, post-filter ${describe(r.postfilter_rank)}, purified rank ${r.purified_rank}`).join('; ')}.`}>
       {RANK_HEADS.map((head, i) => (
@@ -240,10 +236,10 @@ export function RankShiftFigure({rows, caption}: {rows: RankShiftRow[]; caption?
         return (
           <g key={`lines-${r.name}`}>
             {r.original_rank !== null && r.postfilter_rank !== null &&
-              sketchLine(`rank:${r.name}:a`, col1Right + RANK_GAP, y1,
+              drawLine(col1Right + RANK_GAP, y1,
                 col2Cx - halfNum(r.postfilter_rank) - RANK_GAP, y2, line)}
             {r.postfilter_rank !== null &&
-              sketchLine(`rank:${r.name}:b`, col2Cx + halfNum(r.postfilter_rank) + RANK_GAP, y2,
+              drawLine(col2Cx + halfNum(r.postfilter_rank) + RANK_GAP, y2,
                 col3X - RANK_GAP, y3, line)}
           </g>
         );

@@ -2,39 +2,45 @@ import CodeBlock from '@theme/CodeBlock';
 import capture from '@site/static/data/merrec-scale-barbie-tie-ins.json';
 import listingCheck from '@site/static/data/merrec-barbie-listing-check.json';
 import controls from '@site/static/data/merrec-barbie-control-seeds.json';
-import Table from '@site/src/theme/MDXComponents/Table';
+import ResultTable from '@site/src/components/datasets/ResultTable';
 
 export const tieIns = ['NYX', 'Amc', 'Primark', 'ALDO'];
 export const liftOf = (records, name) => { const row = records.find(record => record.brand_name === name); return row ? `${row.lift_change.toFixed(2)}×` : 'absent from the top 25'; };
 
-The query compares each brand's affinity to Barbie's audience from
-May through June against July through August 2023 and ranks the relative change.
-A later check of product names tests whether the change coincides with Barbie-related listings.
+**NYX, Amc, Primark and ALDO** had the largest increases in affinity with
+Barbie fans from May–June to July–August 2023. NYX's affinity more than
+doubled. The query uses likes, not product names.
 
-Each period has a graph of distinct user-brand likes. The `after_release`
-flag is true for July to August likes. The split at 1 July falls 20 days
-before the Barbie film opened on 21 July. User vertices are `-(user_id + 1)`
-and brand vertices are `brand_id` values. Both columns are non-negative in
-this data, so users occupy negative IDs and `la.vertex > 0` keeps only brands
-(brand 0 is excluded).
+Each edge links a shopper to a brand they liked. For each brand, `lift`
+divides PageRank personalized to Barbie by ordinary PageRank. The query
+compares this ratio across periods for brands with at least 1,000 fans in each.
 
-Personalized PageRank starts from Barbie; ordinary PageRank supplies each
-brand's global graph score. Their ratio, `lift`, describes relative graph
-affinity: 1 means the two scores are equal. All four calls use the default
+<CodeBlock language="sql" previewBefore="), lift_after AS (">{capture.sql}</CodeBlock>
+
+<details>
+<summary>Time windows, graph IDs and PageRank settings</summary>
+
+Despite its name, `after_release` includes likes from July 1, 20 days before
+the film opened on July 21. Both source ID columns are nonnegative. The query
+maps shoppers to `-(user_id + 1)` and keeps `brand_id` for brands, so
+`la.vertex > 0` selects only brands and excludes brand 0.
+
+All four PageRank calls use the default
 options (`alpha` 0.85, `epsilon` 1e-5, `max_iterations` 100), and each
-converged before the iteration limit. Lifts from the two periods were
-therefore computed to one tolerance. The query ranks the change in that ratio
-and requires at least 1,000 fans (distinct users) per brand in both periods.
+converged before the iteration limit.
 
-<CodeBlock language="sql" className="no-collapse">{capture.sql}</CodeBlock>
+</details>
 
 The first four rows are the largest increases. Taylor Swift is included as a
 comparison for the product-name check below.
 
-<Table>
-<thead><tr><th>Brand</th><th>May-June affinity</th><th>July-August affinity</th><th>Change</th></tr></thead>
-<tbody>{capture.records.filter((row, index) => index < 4 || row.brand_name === 'Taylor Swift').map(row => <tr key={row.brand_name}><td>{row.brand_name}</td><td>{row.lift_before.toFixed(2)}</td><td>{row.lift_after.toFixed(2)}</td><td>{row.lift_change.toFixed(2)}×</td></tr>)}</tbody>
-</Table>
+<ResultTable columns={['Brand', 'May-June affinity', 'July-August affinity', 'Change']}
+  rows={capture.records.filter((row, index) => index < 4 || row.brand_name === 'Taylor Swift').map(row => [
+    row.brand_name,
+    row.lift_before.toFixed(2),
+    row.lift_after.toFixed(2),
+    `${row.lift_change.toFixed(2)}×`,
+  ])} />
 
 The time filters, four graph calls and brand joins ran natively in one
 plan. Over Flight SQL, the first run on a fresh server took
@@ -46,27 +52,36 @@ graph construction, 7.7 s for four PageRank calls, 0.3 s final join) with identi
 top-25 rankings. Device execution avoids transferring and renumbering the 23 million
 edge pairs across host memory.
 
-**Follow-up: check product names.** The graph query did not search names.
-This separate SQL counts like events on listings whose names contain
+<details>
+<summary>Did listings with “Barbie” in the name get a larger share of likes?</summary>
+
+This separate query counts like events on listings whose names contain
 "Barbie", using the same periods. Each of the five brand names checked here
 maps to one `brand_id`, matching the brands in the graph result.
 
 <CodeBlock language="sql">{listingCheck.queries[0].sql}</CodeBlock>
 
-<Table>
-<thead><tr><th>Brand</th><th>Matching likes, May-June</th><th>Matching likes, July-August</th></tr></thead>
-<tbody>{['NYX', 'Primark', 'ALDO', 'Amc', 'Taylor Swift'].map(name => {
+<ResultTable columns={['Brand', 'Matching likes, May-June', 'Matching likes, July-August']}
+  rows={['NYX', 'Primark', 'ALDO', 'Amc', 'Taylor Swift'].map(name => {
   const row = listingCheck.records.find(record => record.brand_name === name);
-  return <tr key={name}><td>{name}</td><td>{row.barbie_pct_may_june.toFixed(2)}%</td><td>{row.barbie_pct_july_august.toFixed(2)}%</td></tr>;
-})}</tbody>
-</Table>
+  return [
+    name,
+    `${row.barbie_pct_may_june.toFixed(2)}%`,
+    `${row.barbie_pct_july_august.toFixed(2)}%`,
+  ];
+})} />
 
 NYX's records include "{listingCheck.listing_records.find(row => row.brand_name === 'NYX').name}".
 Taylor Swift's graph score also increased, but only 135 of 164,499 later
 likes were on matching listings. Its change remains unexplained by this check.
 Name matches can include seller descriptions and color names.
 
-**Follow-up: change the seed.** A rise in graph affinity could reflect a
+</details>
+
+<details>
+<summary>Do the same brands rank highly with Hot Wheels or Nike as the seed?</summary>
+
+A rise in graph affinity could reflect a
 broad summer trend rather than Barbie. Rerunning the query with
 another seed brand tests that. Hot Wheels is a Mattel brand whose collector
 audience overlaps Barbie's; Nike is a large brand with no July event. Each
@@ -74,16 +89,21 @@ control replaces Barbie's `brand_id` (2595) with the seed's (9877 for Hot
 Wheels, 15987 for Nike) in the personalization vertex and the `la.vertex <>`
 exclusion. The rest of the SQL is unchanged.
 
-<Table>
-<thead><tr><th>Brand</th><th>Barbie seed</th><th>Hot Wheels seed</th><th>Nike seed</th></tr></thead>
-<tbody>{tieIns.map(name => <tr key={name}><td>{name}</td><td>{liftOf(capture.records, name)}</td><td>{liftOf(controls.hot_wheels.records, name)}</td><td>{liftOf(controls.nike.records, name)}</td></tr>)}</tbody>
-</Table>
+<ResultTable columns={['Brand', 'Barbie seed', 'Hot Wheels seed', 'Nike seed']}
+  rows={tieIns.map(name => [
+    name,
+    liftOf(capture.records, name),
+    liftOf(controls.hot_wheels.records, name),
+    liftOf(controls.nike.records, name),
+  ])} />
 
 With Nike as the seed, none of the four brands appears among the 25 largest
 changes. With Hot Wheels, NYX, ALDO and Primark appear with smaller changes
 and Amc is absent, consistent with the Mattel collector audience sharing
 part of the Barbie movement. Item attributes are the latest retained
 values.
+
+</details>
 
 <div className="fineprint">
 

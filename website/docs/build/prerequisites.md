@@ -1,27 +1,23 @@
 ---
 sidebar_position: 2
-description: Install the upstream native-build prerequisites, then add the small set of tools required by this checkout.
+description: Check CPU and GPU requirements and install the Linux tools for source builds and tests.
 ---
 
 # Prerequisites
 
-This page covers building from source. The
-[published server image](./docker.md#run-the-published-image) needs only an
-NVIDIA driver, the NVIDIA Container Toolkit and a CPU that meets the
-[CPU requirement](#cpu-requirement).
+Algeon supports Linux only. To skip the source build, check the
+[CPU requirement](#cpu-requirement) and the GPU, driver and container runtime
+requirements for the [published server image](./docker.md#run-the-published-image).
 
-Start with the [RAPIDS install guide](https://docs.rapids.ai/install/) for your
-Linux distribution. It owns NVIDIA driver, CUDA toolkit, GPU support,
-host-compiler, CMake, and Ninja compatibility. The upstream dependency
+For a source build, use the [RAPIDS install guide](https://docs.rapids.ai/install/)
+to check GPU support and compatible versions of the NVIDIA driver, CUDA toolkit,
+host compiler, CMake and Ninja for your distribution. The upstream dependency
 manifests are [cuDF](https://github.com/NVIDIA/cudf/blob/main/dependencies.yaml),
 [cuVS](https://github.com/NVIDIA/cuvs/blob/main/dependencies.yaml),
 [cuML](https://github.com/rapidsai/cuml/blob/main/dependencies.yaml), and
 [cuGraph](https://github.com/rapidsai/cugraph/blob/main/dependencies.yaml).
-The exact native sources in this checkout are the authority for this build.
-Their `dependencies.yaml` and `CMakeLists.txt` files take precedence if they
-differ from those upstream references.
-
-Linux is the only supported platform.
+If the upstream requirements differ from the `dependencies.yaml` and
+`CMakeLists.txt` files in your checkout, use the local files.
 
 ## CPU requirement
 

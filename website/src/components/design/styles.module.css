@@ -1,56 +1,19 @@
 /* Design-page diagram framing. The diagrams themselves are SVG with a
    computed layout (see Diagram.tsx); this file styles the figure shell
-   (scroll container, caption, enlarge dialog), node interactivity, and the
+   (caption, enlarge dialog), node interactivity, and the
    HTML detail panel below each interactive diagram. */
 
 .figure {
-  margin: 2.4rem 0;
-  /* A figure with a narrow drawing switches to it by its own width. */
-  container: figure / inline-size;
-}
-
-/* Wide diagrams scale down to the SVG's minWidth, then scroll here instead of
-   overflowing the page. Figure marks the edges the drawing runs past, and
-   those edges fade so the cut reads as scrollable. */
-.scroll {
-  overflow-x: auto;
-  padding-bottom: 2px;
-}
-
-.scroll[data-overflow='right'] {
-  mask-image: linear-gradient(to right, #000 calc(100% - 3rem), transparent);
-}
-
-.scroll[data-overflow='left'] {
-  mask-image: linear-gradient(to right, transparent, #000 3rem);
-}
-
-.scroll[data-overflow='both'] {
-  mask-image: linear-gradient(to right, transparent, #000 3rem, #000 calc(100% - 3rem), transparent);
+  margin: 1.75rem 0;
 }
 
 .canvas {
   display: block;
 }
 
-.narrowCanvas {
-  display: none;
-}
-
-/* The threshold is FLOW_STACK_BELOW in Diagram.tsx. */
-@container figure (max-width: 719.98px) {
-  .wideCanvas {
-    display: none;
-  }
-
-  .narrowCanvas {
-    display: block;
-  }
-}
-
 .caption {
   margin: 0.85rem 0 0;
-  font-size: 0.8rem;
+  font-size: 0.9rem;
   line-height: 1.6;
   color: var(--ag-dg-fg-muted);
   text-wrap: pretty;
@@ -63,13 +26,14 @@
 /* ===== Enlarge control and dialog ======================================== */
 .frame {
   position: relative;
+  margin: 0;
 }
 
 /* The drawing lives in the dialog while it is open. A copy left on the page
    would show under the backdrop and trail the morphing drawing. The enlarge
    button stays visible: closing the dialog returns focus to it, and a hidden
    element cannot take focus. */
-.frameEnlarged > .scroll {
+.frameEnlarged > .canvas {
   visibility: hidden;
 }
 
@@ -101,9 +65,26 @@
   color: var(--ag-dg-accent);
   border-color: var(--ag-dg-accent);
 }
-@media (hover: none) {
+@media (hover: none), (max-width: 719px) {
+  .frame {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.75rem;
+  }
+
+  .canvas {
+    grid-column: 1 / -1;
+  }
+
   .enlarge {
+    position: static;
+    grid-area: 2 / 2;
     opacity: 0.85;
+  }
+
+  .caption {
+    grid-area: 2 / 1;
+    margin: 0;
   }
 }
 
@@ -257,24 +238,24 @@
 .nodeClickable {
   cursor: pointer;
 }
-.nodeClickable:hover .boxRect,
-.nodeClickable:focus-visible .boxRect {
+.nodeClickable[aria-pressed='false']:hover .boxRect {
   stroke: var(--node-tone);
+  stroke-width: 2;
 }
 .nodeClickable:focus {
   outline: none;
 }
+.nodeClickable:focus-visible .boxRect {
+  stroke: var(--ag-dg-fg);
+  stroke-width: 3;
+}
 .boxRect {
-  transition: stroke 0.15s ease;
+  transition: stroke 0.15s ease, stroke-width 0.15s ease;
 }
 
-/* Tone fill inside a box: a flat tint and a hachure layer, each gated by a
-   theme token so the same SVG reads well on light and dark pages. */
-.boxTint {
-  opacity: var(--ag-dg-tint-opacity, 0);
-}
-.boxHatch {
-  opacity: var(--ag-dg-hatch-opacity, 0.22);
+.nodeKind {
+  fill: color-mix(in srgb, var(--node-tone) 50%, var(--ag-dg-fg));
+  font-weight: 600;
 }
 
 /* ===== Detail panel ====================================================== */

@@ -1,27 +1,25 @@
 ---
 sidebar_position: 1
 slug: /cuml
-description: SQL-visible cuML decomposition, clustering, embedding, classification, and regression over Algeon SQL sessions.
+description: Fit a model in SQL with cuML or score rows with a pretrained XGBoost, LightGBM or Treelite forest.
 ---
 
 # cuML SQL API
 
-Algeon exposes NVIDIA RAPIDS [cuML](https://github.com/rapidsai/cuml) as
-GPU UDTFs (user-defined table functions) in DataFusion SQL sessions. A UDTF
-either fits a model inside the query (TSVD, HDBSCAN, UMAP, logistic
-regression, random forests) or scores rows with a pretrained XGBoost,
-LightGBM or Treelite forest (`cuml_forest_predict`). Each result carries a
-`row_ordinal` and the `id` of the row it describes. The
-[cuML UDTFs](./udtfs/index.mdx) index lists every function;
-[Discover & Validate GPU UDTFs](../guides/gpu-udtf-discovery.mdx) and the
-[GPU UDTF Catalog API](../reference/gpu-udtf-catalog.mdx) cover discovery and
-validation.
+Use [cuML](https://github.com/rapidsai/cuml) user-defined table functions
+(UDTFs) to fit TSVD, HDBSCAN, UMAP, logistic regression or random forests
+on the GPU within a query. To score rows with a pretrained XGBoost, LightGBM
+or Treelite forest, use `cuml_forest_predict`. Each result includes
+`row_ordinal` and the input row's `id`.
+
+Browse the [cuML functions](./udtfs/index.mdx) or
+[check a call](../guides/gpu-udtf-discovery.mdx) in your session with the
+[GPU UDTF Catalog API](../reference/gpu-udtf-catalog.mdx).
 
 ## Questions to explore
 
-Each question opens a captured example on its UDTF page. The examples read
-the [demo investigations](../guides/datasets/index.mdx), which connect
-results to source records.
+Each example includes SQL and saved results from the
+[demo datasets](../guides/datasets/index.mdx).
 
 ### MerRec
 
@@ -53,10 +51,9 @@ BGE-M3 text embeddings.
 
 ## Input and call shape
 
-Each relation argument (`input`, `training`, or `predict`) is a parenthesized `SELECT` subquery. Ordinary session
-tables and views can supply the projected rows. A bare table identifier is not
-an execution argument. [ML Inputs](./ml-inputs.mdx) specifies the canonical
-`id`, feature layouts, element types, and checks at planning and execution.
+Pass `input`, `training` or `predict` as a parenthesized `SELECT` from a table
+or view, not a bare table name. See [ML Inputs](./ml-inputs.mdx) for `id`,
+feature layouts, element types and checks at planning and execution.
 
 ## Execution and lifetime
 
@@ -70,12 +67,13 @@ catalog entries remain discoverable with `available=false` and
 guide](../integration/datafusion-session.mdx) describes backend,
 execution-mode, and `CumlSqlConfig` setup.
 
-The six fitting UDTFs evaluate their input within one call.
-Models and transforms are released after that call. There is no model cache,
-reuse across queries, or serialization, and no inference for neural
-networks trained in PyTorch. `cuml_forest_predict` instead reads
-and binds a model file from a server-configured models root. Without one
-configured, it is listed but unavailable with `model_root_unconfigured`. See
+The six fitting functions release models and transforms after each call.
+You cannot cache, serialize or reuse them across queries. cuML SQL does not
+support inference on neural networks trained in PyTorch.
+
+`cuml_forest_predict` reads a model file from the configured models directory.
+Without that directory, the catalog lists the function as unavailable with
+`model_root_unconfigured`. See
 [Configuration](../integration/configuration.mdx#models-and-forest-inference)
 for the `[models]` TOML table. Allocations run within the admitted query
 memory cap. Requests exceeding that cap produce a typed allocation error.

@@ -1,28 +1,31 @@
 import CodeBlock from '@theme/CodeBlock';
+import QueryDetails from '@site/src/components/datasets/QueryDetails';
 import forestCapture from '@site/static/data/ember2024-capture.json';
 import timings from '@site/static/data/demo-query-timings.json';
-import Table from '@site/src/theme/MDXComponents/Table';
+import ResultTable from '@site/src/components/datasets/ResultTable';
 
-The query scores all 6,315 challenge files with a pretrained LightGBM model
-using 2,568 features, then joins the three largest positive feature-block
-contributions for each file. A review queue built from this result carries
-both the score and the inputs behind it.
+The **{forestCapture.forest_review.rows[0].group_name}** block had the largest positive
+contribution for the highest-scoring file, `20001348`. This analysis uses a
+separate challenge set of 6,315 known malicious files. It cannot measure
+false positives or establish score calibration.
 
-The model is loaded by `cuml_forest_predict`. CPU LightGBM `pred_contrib` was
+`cuml_forest_predict` loads a pretrained LightGBM model. CPU LightGBM `pred_contrib` was
 run before SQL, with its 2,568 contributions summed into 12 named blocks.
 `cuvs_top_k` ranks those prepared values. The query does not compute SHAP.
 
+<QueryDetails title="rank files and join feature contributions">
 <CodeBlock language="sql">{forestCapture.forest_review.sql}</CodeBlock>
+</QueryDetails>
 
 The 0.99 threshold includes 1,616 files before the output limit. The returned
 30 rows represent ten files in this capture. The highest-ranked file is
 `20001348`, with a score of {forestCapture.forest_review.rows[0].prediction.toFixed(6)}.
 Its three returned contributions are:
 
-<Table>
-<thead><tr><th>Feature block</th><th>Positive log-odds contribution</th></tr></thead>
-<tbody>{forestCapture.forest_review.rows.slice(0, 3).map(row => <tr key={row.rank}><td>{row.group_name}</td><td>+{row.positive_log_odds_contribution.toFixed(3)}</td></tr>)}</tbody>
-</Table>
+<ResultTable columns={['Feature block', 'Positive log-odds contribution']}
+  rows={forestCapture.forest_review.rows.slice(0, 3).map(row => [
+    row.group_name, `+${row.positive_log_odds_contribution.toFixed(3)}`,
+  ])} />
 
 <p className="fineprint">The query took {timings.queries.ember.forest_review.elapsed_s.toFixed(2)} s.</p>
 
@@ -31,8 +34,7 @@ contributions and model bias are absent from the table, and these values do
 not explain why a file is malicious.
 
 GPU predictions matched CPU LightGBM within `3.0e-8` maximum absolute error
-across all 6,315 files. Every challenge label is malicious, so this cohort
-cannot measure false-positive rate or establish score calibration.
+across all 6,315 files.
 
 <div className="fineprint">
 

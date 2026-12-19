@@ -9,12 +9,12 @@ description: Canonical ID, Float32 and narrowed Float64 features, and supervised
 `cuml_tsvd`, `cuml_hdbscan`, `cuml_umap`, and `cuml_forest_predict` accept one
 `input` relation. `cuml_logistic_regression`, `cuml_random_forest_classifier`,
 and `cuml_random_forest_regressor` require both `training` and `predict`
-relations. `cuml_forest_predict` scores its `input` relation against a
-pretrained model rather than fitting one. Its feature contract otherwise
-follows the wide or list shape below. Each relation argument is a
-parenthesized `SELECT`. For metadata-only `gpu_validate_call`, register
-tables or views with the corresponding schemas. Validation does not scan
-rows.
+relations. `cuml_forest_predict` accepts the same wide or list layout but
+scores rows with a pretrained model.
+
+Pass each relation as a parenthesized `SELECT`. To check the schema with
+`gpu_validate_call`, register a matching table or view. Validation does
+not scan rows.
 
 ## Identity and feature projection
 

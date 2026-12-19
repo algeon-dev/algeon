@@ -11,18 +11,16 @@ export const coverageStep = session.steps.find(item => item.step === 4);
 
 # GPU Coverage Validation
 
-`algeon_explain_coverage` and `EXPLAIN GPU` report which parts of the query
-will execute on the GPU and which will stay on the DataFusion CPU path, with a
-stable reason and remedy for each part that was not selected. Coverage
-validation generates the physical plan without executing it. Consequently,
-resource admission waits, memory grant enforcement, runtime exceptions, and
-cuGraph input checks occur strictly at runtime, providing no execution
-guarantees. The
-returned `runtime_caveats` list them whenever the final plan contains GPU work,
-with codes in the
-[runtime caveats table](../reference/gpu-coverage-report.mdx#runtime-caveats).
-Every column, JSON field and code is defined in the
-[GPU Coverage Report](../reference/gpu-coverage-report.mdx) reference.
+Use `algeon_explain_coverage` or `EXPLAIN GPU` to see which parts of a query
+the planner assigns to the GPU. For each part left on the CPU, the report
+provides a reason and a remedy.
+
+Validation builds the physical plan without running it. Even a fully GPU plan
+can wait for admission, exceed its memory grant, fail cuGraph input checks or
+encounter other runtime errors. Plans with GPU work list these limits in
+[`runtime_caveats`](../reference/gpu-coverage-report.mdx#runtime-caveats).
+See [GPU Coverage Report](../reference/gpu-coverage-report.mdx) for all columns,
+JSON fields and codes.
 
 ## Check a query {/* #sql-surface */}
 

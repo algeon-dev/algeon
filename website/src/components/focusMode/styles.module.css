@@ -61,10 +61,6 @@
   -webkit-backdrop-filter: none;
 }
 
-[data-theme='dark'] .toggle:not(:hover):not(:focus-visible) {
-  color: var(--ag-ayu-muted);
-}
-
 :global(html[data-focus-mode-idle]) .floatingControl {
   opacity: 0.45;
 }

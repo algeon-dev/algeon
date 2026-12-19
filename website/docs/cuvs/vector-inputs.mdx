@@ -6,9 +6,9 @@ description: Relational ID, dense-vector element and metric support, and runtime
 
 # Vector Inputs
 
-All eight cuVS UDTFs take relation arguments as parenthesized `SELECT`
-subqueries. Each subquery remains a planner child. For `gpu_validate_call`,
-register a table or view with the same schema. Metadata validation does not
+Pass each relation to a cuVS function as a parenthesized `SELECT`. The planner
+keeps the subquery as a child of the call. To check the schema with
+`gpu_validate_call`, register a matching table or view. Validation does not
 evaluate rows.
 
 ## Relation identity

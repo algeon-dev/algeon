@@ -4,6 +4,14 @@
 }
 
 @media (min-width: 997px) {
+  .docRow {
+    padding-block-start: 0.75rem;
+  }
+
+  :global(html:not([data-focus-mode='on'])) .docRow {
+    padding-inline-start: clamp(0.5rem, 4vw - 2rem, 2rem);
+  }
+
   .docItemCol {
     max-width: 75% !important;
   }
@@ -53,6 +61,17 @@
   }
 }
 
+@media (min-width: 997px) and (max-width: 1600px) {
+  .home .docItemCol {
+    min-width: 0;
+    max-width: 100% !important;
+  }
+
+  .home .tocCol {
+    --ifm-col-width: clamp(14rem, 30vw - 11.5rem, var(--algeon-layout-toc-width));
+  }
+}
+
 @media (min-width: 1601px) {
   .docItemCol {
     flex: 1 1 0;
@@ -76,7 +95,7 @@
   display: flex;
   align-items: center;
   gap: 1rem;
-  margin-bottom: 0.8rem;
+  margin-bottom: 1.25rem;
 }
 
 .pageTools :global(.theme-doc-breadcrumbs) {
@@ -92,6 +111,7 @@
 
 .home .pageTools {
   position: absolute;
+  z-index: 1;
   top: 0;
   right: 0;
   margin: 0;

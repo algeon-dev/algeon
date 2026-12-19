@@ -9,15 +9,12 @@ import VertexIdSupport from './_vertex-id-support.mdx';
 
 # Graph Inputs and Construction
 
-Every `cugraph_*` UDTF builds a GPU graph from an edge relation. Before
-choosing algorithm-specific options, establish two parts of the graph input
-contract:
+Before calling a `cugraph_*` function, check two properties of the edge list:
 
-- the vertex-ID domain carried by the source and destination columns;
-- the construction semantics applied to the edge rows.
+- Which vertex ID types do `src` and `dst` use?
+- How should cuGraph interpret the edges when it builds the graph?
 
-The concrete UDTF descriptor remains authoritative when an algorithm
-narrows either part of this shared contract.
+If a function's descriptor lists stricter requirements, follow the descriptor.
 
 <VertexIdSupport />
 

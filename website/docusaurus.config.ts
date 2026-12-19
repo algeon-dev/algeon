@@ -13,7 +13,7 @@ const GITHUB_URL = `https://github.com/${GITHUB_ORG}/${GITHUB_REPO}`;
 
 const config: Config = {
   title: 'Algeon',
-  tagline: 'Compose algorithms with SQL.',
+  tagline: 'Compose GPU algorithms with SQL.',
   favicon: 'favicon.ico',
 
   // Future flags, see https://docusaurus.io/docs/api/docusaurus-config#future

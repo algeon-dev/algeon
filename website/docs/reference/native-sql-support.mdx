@@ -6,13 +6,14 @@ description: Which relational operators, expressions, casts, scalar functions, a
 
 # Native SQL Support
 
-Algeon selects a whole DataFusion physical-plan candidate for cuDF execution
-when every operator, expression, type and source in it has a native kernel
-with matching semantics. Memory capacity does not govern planning support. An
-admitted query executes within its assigned grant and returns a typed
-allocation error if device memory is exhausted. For a production query,
-[`algeon_explain_coverage`](../integration/gpu-coverage-validation.mdx)
-reports the exact coverage; this page summarizes the rules.
+Algeon can select a DataFusion plan fragment for cuDF execution only if every
+operator, expression, type and source has native support with matching semantics.
+Check a specific query with
+[`algeon_explain_coverage`](../integration/gpu-coverage-validation.mdx).
+
+Planning support does not guarantee that a query will fit in memory.
+At execution time, the allocator enforces the query's grant and returns a
+typed allocation error if device memory runs out.
 
 ## Relational plan shapes
 

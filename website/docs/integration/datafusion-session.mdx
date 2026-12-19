@@ -1,15 +1,14 @@
 ---
 sidebar_position: 2
 sidebar_label: DataFusion Session
-description: Install one shared Algeon GPU backend into caller-owned DataFusion sessions and execute observable query attempts.
+description: Share a GPU backend across DataFusion sessions, register table functions and run queries from Rust.
 ---
 
 # DataFusion Session
 
-Embed Algeon directly into DataFusion when the hosting Rust service owns
-request dispatch, authentication, catalog registration, and `SessionContext`
-lifecycles. Algeon adds native physical planning and GPU execution without
-altering host-level application concerns.
+Algeon adds GPU planning and execution to DataFusion. Your Rust service still
+handles requests, authenticates users, registers catalogs and manages each
+`SessionContext`.
 
 ## Dependencies
 
@@ -210,9 +209,9 @@ Set `AlgeonGpuExecutionMode` on the shared backend before installing sessions:
 
 | Rust mode | Behavior | Use it when |
 | --- | --- | --- |
-| `NativePreferred` | Select supported relational SQL for native GPU execution. Retain DataFusion for unsupported or unselected candidates. Explicit GPU UDTFs still run on GPU. | Accelerate relational SQL together with graph, vector, and machine learning functions on the GPU. |
-| `FunctionsOnly` | Keep ordinary relational SQL on DataFusion CPU. Run explicit `cugraph_*`, `cuvs_*`, and `cuml_*` UDTFs on GPU. | Execute scans, joins, filters, and aggregations on DataFusion CPU while delegating GPU UDTFs to hardware. |
-| `NativeRequired` (default) | Attempt native relational selection, then reject any completed plan containing DataFusion CPU execution. | Enforce plans containing zero DataFusion CPU execution operators. |
+| `NativePreferred` | Run selected relational operators and explicit GPU UDTFs on the GPU. Keep unsupported or unselected operators on the CPU. | You can accept a mixed CPU and GPU plan. |
+| `FunctionsOnly` | Run only `cugraph_*`, `cuvs_*` and `cuml_*` UDTFs on the GPU. | You want DataFusion to run scans, joins, filters and aggregations on the CPU. |
+| `NativeRequired` (default) | Reject completed plans that contain any DataFusion CPU execution operators. | You need to detect gaps in GPU coverage before execution. |
 
 Under `NativeRequired`, `install_on` sets `target_partitions` to 1 and
 replaces any value in the caller's `SessionConfig`. No operator in that mode

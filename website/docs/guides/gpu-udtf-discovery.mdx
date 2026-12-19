@@ -20,19 +20,15 @@ export const described = ['signature', 'relation_roles_json', 'options_schema_js
 
 # Discover & Validate GPU UDTFs
 
-Use this guide before adding a cuGraph, cuVS, or cuML UDTF to a query. It follows
-the same sequence for embedded sessions and Flight SQL: list what this build
-can run, inspect one UDTF's contract, validate the call statically, execute it,
-then check the complete query before production use.
-
-This page shows the workflow only. For every returned column, JSON schema, and
-validation-envelope rule, see the
-[GPU UDTF Catalog API](../reference/gpu-udtf-catalog.mdx).
+Use the same SQL in an embedded session or over Flight SQL to find a cuGraph,
+cuVS or cuML function, check its arguments and run it. Then check GPU coverage
+for the whole query. The [GPU UDTF Catalog API](../reference/gpu-udtf-catalog.mdx)
+defines the result columns, JSON schemas and validation rules.
 
 ## 1. List installed UDTFs
 
-Start with the UDTFs available in the current build and session. Filter by
-provider when you already know the workload:
+List the functions in your session. Filter by provider if you know which
+library you need:
 
 <CodeBlock language="sql">{catalog.list.sql}</CodeBlock>
 

@@ -9,11 +9,10 @@ import styles from '@site/src/components/design/styles.module.css';
 
 # GPU table functions
 
-A GPU UDTF returns a relation that can feed another SQL operator. Algeon binds
-its input subqueries into the DataFusion plan, executes the algorithm through
-the native engine and exposes its output columns to downstream consumers.
-The transfer contract specifies who owns the device buffers and when GPU work
-may read or release them.
+Algeon adds a GPU table function's input subqueries to the DataFusion plan,
+runs the algorithm on the GPU and passes its output columns to the next SQL
+operator. At each handoff, the transfer contract determines who owns the device
+buffers and when a consumer can read or release them.
 
 ## An algorithm inside a query
 
