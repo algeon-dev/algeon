@@ -1359,8 +1359,11 @@ fn device_local_cleanup_fault_seals_retry_on_a_frozen_eligible_alternate() {
 
     let report = completion.wait_timeout(Duration::from_secs(10)).expect("faulted attempt report seals");
     assert_eq!(
-        report.retry_advice,
-        AttemptRetryAdvice::from_recovery(AttemptRetryRecovery::RetryAnotherEligibleDevice),
+        (report.retry_advice.recovery(), report.retry_advice.prerequisite()),
+        (
+            AttemptRetryRecovery::RetryAnotherEligibleDevice,
+            AttemptRetryPrerequisite::QuarantinedDeviceAndEligibleAlternate,
+        ),
         "retry advice requires the post-quarantine alternate proof"
     );
     let fault = report.native_fault_evidence.expect("device-local cleanup failure retains native evidence");
@@ -1445,8 +1448,8 @@ fn duplicate_root_cleanup_handoff_marks_backend_unhealthy_before_capacity_releas
     assert!(fault.device_health.is_none(), "unknown isolation cannot fabricate a device-local health sample");
     assert!(fault.first_fault.is_none(), "unknown isolation cannot fabricate a device-local native fault");
     assert_eq!(
-        report.retry_advice,
-        AttemptRetryAdvice::from_recovery(AttemptRetryRecovery::RecoverBackend),
+        (report.retry_advice.recovery(), report.retry_advice.prerequisite()),
+        (AttemptRetryRecovery::RecoverBackend, AttemptRetryPrerequisite::BackendRecovered),
         "unknown isolation is sealed as backend-recovery advice rather than a device retry"
     );
     let resource_evidence = report.resource_evidence.expect("admitted attempt retains its immutable resource evidence");
@@ -1559,8 +1562,8 @@ fn oom_release_projects_truthful_resource_evidence() {
 
     let report = completion.wait_timeout(Duration::from_secs(10)).expect("OOM report publishes");
     assert_eq!(
-        report.retry_advice,
-        AttemptRetryAdvice::from_recovery(AttemptRetryRecovery::ChangeConfiguration),
+        (report.retry_advice.recovery(), report.retry_advice.prerequisite()),
+        (AttemptRetryRecovery::ChangeConfiguration, AttemptRetryPrerequisite::ConfigurationChanged),
         "an exactly joined reservation-limit callback requires a configuration change"
     );
     let evidence = report.resource_evidence.expect("device-backed OOM has resource evidence");

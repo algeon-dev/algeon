@@ -159,16 +159,44 @@ fn with_cudf_column_element_limit_facts(mut error: QueryError, source: &cudf::Er
     error
 }
 
+/// Returns the failed allocation request size only when the cuDF FFI detail
+/// carries an actual size report rather than a zero-initialized default.
+///
+/// `cudf_error_detail_t` has no separate presence bit: validation errors and
+/// unattributed OOMs (`failure_source == Unknown`) leave `requested_bytes` and
+/// `alignment` at zero. Any nonzero size is treated as reported, and zero is
+/// preserved only when an attributed allocation source (`Physical` or
+/// `ReservationLimit`) also supplied a nonzero allocation alignment. Because
+/// the native query memory domain returns early on zero-byte allocations, an
+/// explicit zero currently arrives only through synthetic details while the
+/// FFI ABI remains unchanged.
+#[doc(hidden)]
+pub fn cudf_reported_requested_bytes(detail: &cudf::CudfErrorDetail) -> Option<u64> {
+    if detail.requested_bytes > 0
+        || (detail.failure_source != cudf::CudfErrorFailureSource::Unknown && detail.alignment > 0)
+    {
+        Some(detail.requested_bytes)
+    } else {
+        None
+    }
+}
+
 fn with_cudf_ffi_detail_facts(mut error: QueryError, source: &cudf::Error) -> QueryError {
     let Some(detail) = source.ffi_detail() else {
         return error;
     };
     error = error
         .with_fact("failure_source", detail.failure_source)
-        .with_fact("requested_allocation_bytes", detail.requested_bytes)
-        .with_failed_allocation_bytes(detail.requested_bytes)
         .with_fact("allocation_alignment", detail.alignment)
         .with_fact("cuda_status", detail.cuda_error);
+    if let Some(requested_bytes) = cudf_reported_requested_bytes(detail) {
+        error = error.with_failed_allocation_bytes(requested_bytes);
+        let shared_requested_bytes = error.context().failed_allocation_bytes.unwrap_or(requested_bytes);
+        let shared_text = shared_requested_bytes.to_string();
+        if error.fact_value("requested_allocation_bytes") != Some(shared_text.as_str()) {
+            error = error.with_fact("requested_allocation_bytes", shared_text);
+        }
+    }
     if detail.domain_id != 0 {
         error = error.with_fact("allocation_domain_id", detail.domain_id);
     }
@@ -361,32 +389,61 @@ mod tests {
     #[test]
     fn cudf_ffi_detail_preserves_zero_absent_and_nonzero_requested_bytes() {
         use cudf::testing::error;
-        let with_bytes = |requested_bytes: u64| {
+        let with_detail = |code: cudf::ErrorCode,
+                           failure_source: cudf::CudfErrorFailureSource,
+                           requested_bytes: u64,
+                           alignment: u64| {
             let source = error::with_ffi_detail_for_test(
-                error::new_with_for_test(cudf::ErrorCode::OutOfMemory, "cudf.test.req", "oom"),
+                error::new_with_for_test(code, "cudf.test.req", "synthetic"),
                 cudf::CudfErrorDetail {
                     status: 0,
-                    failure_source: cudf::CudfErrorFailureSource::ReservationLimit,
+                    failure_source,
                     domain_id: 0,
                     member_id: 0,
                     generation: 0,
                     requested_bytes,
-                    alignment: 256,
+                    alignment,
                     cuda_error: -1,
-                    message: "oom".to_string(),
+                    message: "synthetic".to_string(),
                 },
             );
             cudf_query_error("query_engine.test.req", "wrapped cudf failure", source)
         };
 
-        let zero = with_bytes(0);
+        let absent = cudf_query_error(
+            "query_engine.test.req",
+            "wrapped cudf failure",
+            error::new_with_for_test(cudf::ErrorCode::OutOfMemory, "cudf.test.req", "no detail"),
+        );
+        assert_eq!(absent.code(), QueryErrorCode::DeviceAllocationFailed);
+        assert_eq!(absent.context().failed_allocation_bytes, None);
+        assert_eq!(absent.fact_value("requested_allocation_bytes"), None);
+
+        let validation =
+            with_detail(cudf::ErrorCode::ForeignInvalidArgument, cudf::CudfErrorFailureSource::Unknown, 0, 0);
+        assert_eq!(validation.code(), QueryErrorCode::RapidsInvalidInput);
+        assert_eq!(validation.context().failed_allocation_bytes, None);
+        assert_eq!(validation.fact_value("requested_allocation_bytes"), None);
+
+        let generic_oom = with_detail(cudf::ErrorCode::OutOfMemory, cudf::CudfErrorFailureSource::Unknown, 0, 0);
+        assert_eq!(generic_oom.code(), QueryErrorCode::DeviceAllocationFailed);
+        assert_eq!(generic_oom.context().failed_allocation_bytes, None);
+        assert_eq!(generic_oom.fact_value("requested_allocation_bytes"), None);
+
+        let zero = with_detail(cudf::ErrorCode::OutOfMemory, cudf::CudfErrorFailureSource::ReservationLimit, 0, 256);
+        assert_eq!(zero.code(), QueryErrorCode::QueryMemoryLimitExceeded);
         assert_eq!(zero.context().failed_allocation_bytes, Some(0));
         assert_eq!(zero.fact_value("requested_allocation_bytes"), Some("0"));
         assert_eq!(zero.wire_fact("fact_collision_keys"), None);
 
-        let known = with_bytes(4_096);
+        let known =
+            with_detail(cudf::ErrorCode::OutOfMemory, cudf::CudfErrorFailureSource::ReservationLimit, 4_096, 256);
+        assert_eq!(known.code(), QueryErrorCode::QueryMemoryLimitExceeded);
         assert_eq!(known.context().failed_allocation_bytes, Some(4_096));
         assert_eq!(known.fact_value("requested_allocation_bytes"), Some("4096"));
         assert_eq!(known.wire_fact("fact_collision_keys"), None);
+
+        let decorated = known.with_failed_allocation_bytes(8_192);
+        assert_eq!(decorated.context().failed_allocation_bytes, Some(4_096));
     }
 }

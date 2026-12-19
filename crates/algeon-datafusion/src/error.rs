@@ -28,7 +28,6 @@
 //!   it is neither a client response nor log text.
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     error::Error as StdError,
     fmt,
@@ -44,7 +43,7 @@ use datafusion::{
 };
 use query_planning::error::{QueryError, RAPIDS_LIBRARY_FACT, quote};
 use query_runtime::{
-    native_error::{cudf_message_fact, query_error_code_for_cudf_error},
+    native_error::{cudf_message_fact, cudf_reported_requested_bytes, query_error_code_for_cudf_error},
     object_store_error::query_error_code_for_object_store_error,
 };
 
@@ -559,10 +558,14 @@ fn truncate_with_marker(value: &str, max_bytes: usize) -> (String, bool) {
 /// first-write collision rules. Client messages, Flight metadata, logs and
 /// query stats derive their outputs from these typed values rather than
 /// re-parsing native numbers from strings.
+/// Typed byte counts for a memory failure preserved across adapter boundaries.
+///
+/// Native and direct cuDF paths populate these fields directly from typed
+/// snapshots without string round-tripping; raw string facts added via
+/// `with_fact` are validated once on ingestion. Operation identifiers stay in
+/// [`Facts`] so errors without byte counts avoid allocating [`ErrorDetails`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MemoryDiagnostics {
-    pub(crate) native_operation: Option<Cow<'static, str>>,
-    pub(crate) budget_operation: Option<Cow<'static, str>>,
     pub(crate) requested_allocation_bytes: Option<u64>,
     pub(crate) budget_bytes: Option<u64>,
     pub(crate) budget_peak_bytes: Option<u64>,
@@ -574,8 +577,6 @@ impl MemoryDiagnostics {
         let context = source.context();
         let usage = context.memory.as_ref().and_then(|memory| memory.usage);
         let mut memory = Self {
-            native_operation: Some(Cow::Borrowed(source.operation())),
-            budget_operation: context.memory.as_ref().map(|memory| memory.operation.clone()),
             requested_allocation_bytes: context.failed_allocation_bytes,
             budget_bytes: usage.map(|usage| usage.limit_bytes),
             budget_peak_bytes: usage.map(|usage| usage.peak_bytes),
@@ -584,11 +585,6 @@ impl MemoryDiagnostics {
         // Only raw string facts absent from typed `FailureContext` (such as
         // `QueryError::with_fact("budget_bytes", ...)` outside a budget scope)
         // are validated once at this boundary.
-        if memory.budget_operation.is_none()
-            && let Some(operation) = source.fact_value("budget_operation")
-        {
-            memory.budget_operation = Some(Cow::Owned(operation.to_string()));
-        }
         for key in NATIVE_MEMORY_FACT_KEYS {
             if memory.byte_value(key).is_none()
                 && let Some(raw) = source.fact_value(key)
@@ -602,15 +598,12 @@ impl MemoryDiagnostics {
     fn from_cudf(source: &cudf::Error) -> Option<Self> {
         let mut memory = Self::default();
         if let Some(detail) = source.ffi_detail() {
-            memory.requested_allocation_bytes = Some(detail.requested_bytes);
+            memory.requested_allocation_bytes = cudf_reported_requested_bytes(detail);
         }
-        if let Some(detail) = source.budget_exhaustion() {
-            memory.budget_operation = Some(Cow::Borrowed(detail.operation()));
-            if let Some(usage) = detail.query_usage() {
-                memory.budget_bytes = Some(usage.allocation_limit_bytes);
-                memory.budget_peak_bytes = Some(usage.peak_bytes);
-                memory.budget_current_bytes = Some(usage.current_bytes);
-            }
+        if let Some(usage) = source.budget_exhaustion().and_then(cudf::BudgetExhaustionDetail::query_usage) {
+            memory.budget_bytes = Some(usage.allocation_limit_bytes);
+            memory.budget_peak_bytes = Some(usage.peak_bytes);
+            memory.budget_current_bytes = Some(usage.current_bytes);
         }
         (!memory.is_empty()).then_some(memory)
     }
@@ -618,7 +611,7 @@ impl MemoryDiagnostics {
     fn from_facts(facts: &Facts) -> Option<Self> {
         let mut memory = Self::default();
         for (key, value) in facts.iter() {
-            if is_memory_fact_key(key) {
+            if NATIVE_MEMORY_FACT_KEYS.contains(&key) {
                 memory.record_fact(key, value);
             }
         }
@@ -626,16 +619,10 @@ impl MemoryDiagnostics {
     }
 
     fn is_empty(&self) -> bool {
-        self.native_operation.is_none()
-            && self.budget_operation.is_none()
-            && self.requested_allocation_bytes.is_none()
+        self.requested_allocation_bytes.is_none()
             && self.budget_bytes.is_none()
             && self.budget_peak_bytes.is_none()
             && self.budget_current_bytes.is_none()
-    }
-
-    pub(crate) fn operation(&self) -> Option<&str> {
-        self.native_operation.as_deref().or(self.budget_operation.as_deref())
     }
 
     fn byte_value(&self, key: &str) -> Option<u64> {
@@ -666,12 +653,6 @@ impl MemoryDiagnostics {
             }
         };
         match key {
-            "native_operation" => {
-                self.native_operation.get_or_insert_with(|| Cow::Owned(value.to_string()));
-            },
-            "budget_operation" => {
-                self.budget_operation.get_or_insert_with(|| Cow::Owned(value.to_string()));
-            },
             "requested_allocation_bytes" => parse_into(&mut self.requested_allocation_bytes),
             "budget_bytes" => parse_into(&mut self.budget_bytes),
             "budget_peak_bytes" => parse_into(&mut self.budget_peak_bytes),
@@ -708,18 +689,6 @@ fn set_memory_diagnostics(slot: &mut Option<Box<ErrorDetails>>, memory: Option<M
         },
         (None, None) => {},
     }
-}
-
-fn is_memory_fact_key(key: &str) -> bool {
-    matches!(
-        key,
-        "native_operation"
-            | "budget_operation"
-            | "requested_allocation_bytes"
-            | "budget_bytes"
-            | "budget_peak_bytes"
-            | "budget_current_bytes"
-    )
 }
 
 /// Structured adapter error with stable classification and facts.
@@ -936,7 +905,7 @@ impl Error {
     #[must_use]
     pub fn with_fact(mut self, key: &'static str, value: impl ToString) -> Self {
         if self.facts.insert(key, value.to_string())
-            && is_memory_fact_key(key)
+            && NATIVE_MEMORY_FACT_KEYS.contains(&key)
             && let Some(stored) = self.facts.get(key)
         {
             record_memory_fact(&mut self.details, key, stored);
@@ -964,7 +933,7 @@ impl Error {
     #[must_use]
     pub fn with_log_safe_fact(mut self, key: &'static str, value: impl ToString) -> Self {
         if self.facts.insert_log_safe_checked(key, value.to_string())
-            && is_memory_fact_key(key)
+            && NATIVE_MEMORY_FACT_KEYS.contains(&key)
             && let Some(stored) = self.facts.get(key)
         {
             record_memory_fact(&mut self.details, key, stored);
@@ -1046,10 +1015,10 @@ impl Error {
             error.facts.insert_log_safe("allocation_alignment", detail.alignment.to_string());
             error.facts.insert_log_safe("cuda_status", detail.cuda_error.to_string());
         }
+        if let Some(detail) = source.budget_exhaustion() {
+            error.facts.insert("budget_operation", detail.operation().to_string());
+        }
         if let Some(memory) = &memory {
-            if let Some(budget_op) = memory.budget_operation.as_deref() {
-                error.facts.insert("budget_operation", budget_op.to_string());
-            }
             for (key, bytes) in memory.byte_entries() {
                 error.facts.insert_log_safe(key, bytes.to_string());
             }
@@ -1092,6 +1061,7 @@ impl Error {
     /// `message` should be human-facing adapter context.
     pub(crate) fn from_native(operation: &'static str, message: impl Into<String>, source: QueryError) -> Self {
         let code = code_for_native_error(source.code());
+        let typed_requested_bytes = source.context().failed_allocation_bytes;
         let memory = MemoryDiagnostics::from_native(&source);
         let mut error = Self::new(code, operation, message);
         error.facts.insert_log_safe("native_code", source.code().to_string());
@@ -1105,10 +1075,13 @@ impl Error {
                 collision_keys.push(key);
                 continue;
             }
-            if NATIVE_LOG_SAFE_FACT_KEYS.contains(&key) {
+            if key == "requested_allocation_bytes" && typed_requested_bytes.is_some() {
+                // Inserted once below from `FailureContext::failed_allocation_bytes`
+                // so a raw fact cannot leak non-numeric text or format twice.
+                continue;
+            }
+            if NATIVE_LOG_SAFE_FACT_KEYS.contains(&key) || memory.byte_value(key).is_some() {
                 error.facts.insert_log_safe(key, value.into_owned());
-            } else if let Some(bytes) = memory.byte_value(key) {
-                error.facts.insert_log_safe(key, bytes.to_string());
             } else {
                 error.facts.insert(key, value.into_owned());
             }
@@ -1116,13 +1089,7 @@ impl Error {
         if !collision_keys.is_empty() {
             error.facts.insert_log_safe(NATIVE_FACT_COLLISION_KEYS, collision_keys.join(","));
         }
-        // If `failed_allocation_bytes` arrived on `FailureContext` without a
-        // companion wire fact, surface it as a log-safe byte fact too so logs
-        // and query stats see the same typed request size as messages and
-        // Flight metadata.
-        if let Some(bytes) = memory.requested_allocation_bytes
-            && error.facts.get("requested_allocation_bytes").is_none()
-        {
+        if let Some(bytes) = typed_requested_bytes {
             error.facts.insert_log_safe("requested_allocation_bytes", bytes.to_string());
         }
         set_memory_diagnostics(&mut error.details, (!memory.is_empty()).then_some(memory));

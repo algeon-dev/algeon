@@ -2428,37 +2428,64 @@ mod tests {
 
     #[test]
     fn retry_advice_wire_round_trip_and_exhaustive_pair_validation() {
-        let recoveries = [
-            AttemptRetryRecovery::NoRetryNeeded,
-            AttemptRetryRecovery::DoNotRetry,
-            AttemptRetryRecovery::Backoff,
-            AttemptRetryRecovery::ChangeConfiguration,
-            AttemptRetryRecovery::RetryAnotherEligibleDevice,
-            AttemptRetryRecovery::RecoverBackend,
-            AttemptRetryRecovery::Indeterminate,
+        const EXPECTED_PAIRS: [(AttemptRetryRecovery, &str, AttemptRetryPrerequisite, &str); 7] = [
+            (AttemptRetryRecovery::NoRetryNeeded, "no_retry_needed", AttemptRetryPrerequisite::None, "none"),
+            (AttemptRetryRecovery::DoNotRetry, "do_not_retry", AttemptRetryPrerequisite::None, "none"),
+            (
+                AttemptRetryRecovery::Backoff,
+                "backoff",
+                AttemptRetryPrerequisite::CapacityAvailable,
+                "capacity_available",
+            ),
+            (
+                AttemptRetryRecovery::ChangeConfiguration,
+                "change_configuration",
+                AttemptRetryPrerequisite::ConfigurationChanged,
+                "configuration_changed",
+            ),
+            (
+                AttemptRetryRecovery::RetryAnotherEligibleDevice,
+                "retry_another_eligible_device",
+                AttemptRetryPrerequisite::QuarantinedDeviceAndEligibleAlternate,
+                "quarantined_device_and_eligible_alternate",
+            ),
+            (
+                AttemptRetryRecovery::RecoverBackend,
+                "recover_backend",
+                AttemptRetryPrerequisite::BackendRecovered,
+                "backend_recovered",
+            ),
+            (
+                AttemptRetryRecovery::Indeterminate,
+                "indeterminate",
+                AttemptRetryPrerequisite::EvidenceUnavailable,
+                "evidence_unavailable",
+            ),
         ];
-        let prerequisites = [
-            AttemptRetryPrerequisite::None,
-            AttemptRetryPrerequisite::CapacityAvailable,
-            AttemptRetryPrerequisite::ConfigurationChanged,
-            AttemptRetryPrerequisite::QuarantinedDeviceAndEligibleAlternate,
-            AttemptRetryPrerequisite::BackendRecovered,
-            AttemptRetryPrerequisite::EvidenceUnavailable,
+        const ALL_PREREQUISITE_LABELS: [&str; 6] = [
+            "none",
+            "capacity_available",
+            "configuration_changed",
+            "quarantined_device_and_eligible_alternate",
+            "backend_recovered",
+            "evidence_unavailable",
         ];
 
         let mut accepted = 0usize;
         let mut rejected = 0usize;
-        for recovery in recoveries {
+        for (recovery, recovery_label, expected_prerequisite, expected_prerequisite_label) in EXPECTED_PAIRS {
             let advice = AttemptRetryAdvice::from_recovery(recovery);
             assert_eq!(advice.recovery(), recovery);
-            assert_eq!(advice.prerequisite(), recovery.prerequisite());
+            assert_eq!(advice.prerequisite(), expected_prerequisite, "unexpected prerequisite for {recovery_label}");
+            assert_eq!(recovery.as_str(), recovery_label);
+            assert_eq!(expected_prerequisite.as_str(), expected_prerequisite_label);
 
             let encoded = serde_json::to_value(advice).expect("retry advice serializes");
             assert_eq!(
                 encoded,
                 serde_json::json!({
-                    "recovery": recovery.as_str(),
-                    "prerequisite": recovery.prerequisite().as_str(),
+                    "recovery": recovery_label,
+                    "prerequisite": expected_prerequisite_label,
                 })
             );
             let decoded: AttemptRetryAdvice =
@@ -2468,23 +2495,39 @@ mod tests {
             let debug = format!("{advice:?}");
             assert!(debug.contains("recovery:") && debug.contains("prerequisite:"), "{debug}");
 
-            for prerequisite in prerequisites {
+            for prerequisite_label in ALL_PREREQUISITE_LABELS {
                 let wire = serde_json::json!({
-                    "recovery": recovery.as_str(),
-                    "prerequisite": prerequisite.as_str(),
+                    "recovery": recovery_label,
+                    "prerequisite": prerequisite_label,
                 });
                 let result = serde_json::from_value::<AttemptRetryAdvice>(wire);
-                if prerequisite == recovery.prerequisite() {
-                    assert_eq!(result.expect("canonical pair is accepted"), advice);
+                if prerequisite_label == expected_prerequisite_label {
+                    assert_eq!(
+                        result.expect("canonical pair is accepted"),
+                        advice,
+                        "canonical pair ({recovery_label}, {prerequisite_label}) must decode"
+                    );
                     accepted += 1;
                 } else {
                     let error = result.expect_err("inconsistent recovery/prerequisite pair is rejected");
-                    assert!(error.to_string().contains("retry recovery and prerequisite are inconsistent"));
+                    assert!(
+                        error.to_string().contains("retry recovery and prerequisite are inconsistent"),
+                        "({recovery_label}, {prerequisite_label}): {error}"
+                    );
                     rejected += 1;
                 }
             }
         }
-        assert_eq!(accepted, recoveries.len());
-        assert_eq!(rejected, recoveries.len() * (prerequisites.len() - 1));
+        assert_eq!(accepted, 7);
+        assert_eq!(rejected, 35);
+
+        for incomplete in [
+            serde_json::json!({"recovery": "backoff"}),
+            serde_json::json!({"prerequisite": "capacity_available"}),
+            serde_json::json!({}),
+        ] {
+            serde_json::from_value::<AttemptRetryAdvice>(incomplete.clone())
+                .expect_err(&format!("incomplete retry advice must be rejected: {incomplete}"));
+        }
     }
 }

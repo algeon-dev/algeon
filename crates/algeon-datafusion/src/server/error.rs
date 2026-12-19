@@ -600,25 +600,37 @@ fn status_with_error_metadata(mut status: Status, error: &Error) -> Status {
     insert_fact_metadata(status.metadata_mut(), ITERATIONS_METADATA_KEY, error, "iterations", &mut omitted);
     insert_fact_metadata(status.metadata_mut(), MAX_ITERATIONS_METADATA_KEY, error, "max_iterations", &mut omitted);
     insert_fact_metadata(status.metadata_mut(), EPSILON_METADATA_KEY, error, "epsilon", &mut omitted);
-    if error.kind() == ErrorKind::ResourceExhausted
-        && let Some(memory) = error.memory_diagnostics()
-    {
-        for (metadata_key, fact_key, value) in [
-            (NATIVE_OPERATION_METADATA_KEY, "native_operation", memory.native_operation.as_deref()),
-            (BUDGET_OPERATION_METADATA_KEY, "budget_operation", memory.budget_operation.as_deref()),
-        ] {
-            insert_metadata_value(status.metadata_mut(), metadata_key, fact_key, value, &mut omitted);
-        }
+    if error.kind() == ErrorKind::ResourceExhausted {
+        insert_fact_metadata(
+            status.metadata_mut(),
+            NATIVE_OPERATION_METADATA_KEY,
+            error,
+            "native_operation",
+            &mut omitted,
+        );
+        insert_fact_metadata(
+            status.metadata_mut(),
+            BUDGET_OPERATION_METADATA_KEY,
+            error,
+            "budget_operation",
+            &mut omitted,
+        );
         // Byte counts come directly from typed `MemoryDiagnostics`, so native
         // numbers are formatted once at the wire boundary and never re-parsed.
-        for (metadata_key, fact_key, value) in [
-            (REQUESTED_ALLOCATION_BYTES_METADATA_KEY, "requested_allocation_bytes", memory.requested_allocation_bytes),
-            (BUDGET_BYTES_METADATA_KEY, "budget_bytes", memory.budget_bytes),
-            (BUDGET_CURRENT_BYTES_METADATA_KEY, "budget_current_bytes", memory.budget_current_bytes),
-            (BUDGET_PEAK_BYTES_METADATA_KEY, "budget_peak_bytes", memory.budget_peak_bytes),
-        ] {
-            let value = value.map(|bytes| bytes.to_string());
-            insert_metadata_value(status.metadata_mut(), metadata_key, fact_key, value.as_deref(), &mut omitted);
+        if let Some(memory) = error.memory_diagnostics() {
+            for (metadata_key, fact_key, value) in [
+                (
+                    REQUESTED_ALLOCATION_BYTES_METADATA_KEY,
+                    "requested_allocation_bytes",
+                    memory.requested_allocation_bytes,
+                ),
+                (BUDGET_BYTES_METADATA_KEY, "budget_bytes", memory.budget_bytes),
+                (BUDGET_CURRENT_BYTES_METADATA_KEY, "budget_current_bytes", memory.budget_current_bytes),
+                (BUDGET_PEAK_BYTES_METADATA_KEY, "budget_peak_bytes", memory.budget_peak_bytes),
+            ] {
+                let value = value.map(|bytes| bytes.to_string());
+                insert_metadata_value(status.metadata_mut(), metadata_key, fact_key, value.as_deref(), &mut omitted);
+            }
         }
     }
     if !omitted.is_empty()
@@ -1596,6 +1608,153 @@ mod tests {
             ("budget_current_bytes", "2147483648"),
         ] {
             assert_eq!(facts.get(key).map(String::as_str), Some(value), "{key} in {facts:?}");
+        }
+    }
+
+    #[test]
+    fn from_cudf_and_from_native_distinguish_absent_default_zero_explicit_zero_and_known_request_bytes() {
+        use cudf::testing::error as cudf_test;
+
+        let cudf_with_detail = |code: cudf::ErrorCode,
+                                failure_source: cudf::CudfErrorFailureSource,
+                                requested_bytes: u64,
+                                alignment: u64| {
+            cudf_test::with_ffi_detail_for_test(
+                cudf_test::new_with_for_test(code, "cudf.io.read", "synthetic"),
+                cudf::CudfErrorDetail {
+                    status: 0,
+                    failure_source,
+                    domain_id: 0,
+                    member_id: 0,
+                    generation: 0,
+                    requested_bytes,
+                    alignment,
+                    cuda_error: -1,
+                    message: "synthetic".to_string(),
+                },
+            )
+        };
+
+        // 1. No FFI detail: request size omitted, no MemoryDiagnostics allocated.
+        let absent = Error::from_cudf(
+            "algeon_datafusion.server.io",
+            "cuDF I/O failed",
+            cudf_test::new_with_for_test(cudf::ErrorCode::OutOfMemory, "cudf.io.read", "oom"),
+        );
+        assert!(absent.memory_diagnostics().is_none());
+        assert_eq!(absent.fact_value("requested_allocation_bytes"), None);
+        let status = adapter_error_to_status(&absent);
+        assert!(status.metadata().get(REQUESTED_ALLOCATION_BYTES_METADATA_KEY).is_none());
+        assert!(!status.message().contains("it requested"), "{}", status.message());
+
+        // 2a. Validation error with zero-initialized FFI detail: omitted, classification preserved.
+        let validation = Error::from_cudf(
+            "algeon_datafusion.server.io",
+            "cuDF I/O failed",
+            cudf_with_detail(cudf::ErrorCode::ForeignInvalidArgument, cudf::CudfErrorFailureSource::Unknown, 0, 0),
+        );
+        assert_eq!(validation.code(), ErrorCode::RapidsInvalidInput);
+        assert!(validation.memory_diagnostics().is_none());
+        assert_eq!(validation.fact_value("requested_allocation_bytes"), None);
+
+        // 2b. Generic OOM with zero-initialized FFI detail: omitted on both direct cuDF and native paths.
+        let generic_cudf = Error::from_cudf(
+            "algeon_datafusion.server.io",
+            "cuDF I/O failed",
+            cudf_with_detail(cudf::ErrorCode::OutOfMemory, cudf::CudfErrorFailureSource::Unknown, 0, 0),
+        );
+        assert_eq!(generic_cudf.code(), ErrorCode::DeviceAllocationFailed);
+        assert!(generic_cudf.memory_diagnostics().is_none());
+        assert_eq!(generic_cudf.fact_value("requested_allocation_bytes"), None);
+        let status = adapter_error_to_status(&generic_cudf);
+        assert!(status.metadata().get(REQUESTED_ALLOCATION_BYTES_METADATA_KEY).is_none());
+        assert!(!status.message().contains("it requested"), "{}", status.message());
+
+        let generic_native = Error::from_native(
+            "algeon_datafusion.native_exec.execute",
+            "Algeon native query execution failed",
+            cudf_query_error(
+                "query_engine.exec.sort",
+                "wrapped cudf failure",
+                cudf_with_detail(cudf::ErrorCode::OutOfMemory, cudf::CudfErrorFailureSource::Unknown, 0, 0),
+            ),
+        );
+        assert_eq!(generic_native.code(), ErrorCode::DeviceAllocationFailed);
+        assert!(generic_native.memory_diagnostics().is_none());
+        assert_eq!(generic_native.fact_value("requested_allocation_bytes"), None);
+        let status = adapter_error_to_status(&generic_native);
+        assert!(status.metadata().get(REQUESTED_ALLOCATION_BYTES_METADATA_KEY).is_none());
+        assert_metadata_value(&status, NATIVE_OPERATION_METADATA_KEY, "query_engine.exec.sort");
+        assert!(status.message().contains(" in query_engine.exec.sort"), "{}", status.message());
+        assert!(!status.message().contains("it requested"), "{}", status.message());
+
+        // 3. Attributed allocation source explicitly reporting 0 bytes: preserved as Some(0).
+        let explicit_zero = Error::from_cudf(
+            "algeon_datafusion.server.io",
+            "cuDF I/O failed",
+            cudf_with_detail(cudf::ErrorCode::OutOfMemory, cudf::CudfErrorFailureSource::ReservationLimit, 0, 256),
+        );
+        assert_eq!(explicit_zero.code(), ErrorCode::QueryMemoryLimitExceeded);
+        assert_eq!(explicit_zero.memory_diagnostics().and_then(|memory| memory.requested_allocation_bytes), Some(0));
+        let status = adapter_error_to_status(&explicit_zero);
+        assert_metadata_value(&status, REQUESTED_ALLOCATION_BYTES_METADATA_KEY, "0");
+        assert!(status.message().contains("it requested 0 bytes (0.00 GiB)"), "{}", status.message());
+
+        // 4. Attributed allocation source reporting 4096 bytes: preserved and not overwritten by later decoration.
+        let known = Error::from_cudf(
+            "algeon_datafusion.server.io",
+            "cuDF I/O failed",
+            cudf_with_detail(cudf::ErrorCode::OutOfMemory, cudf::CudfErrorFailureSource::ReservationLimit, 4_096, 256),
+        )
+        .with_fact("requested_allocation_bytes", "8192");
+        assert_eq!(known.memory_diagnostics().and_then(|memory| memory.requested_allocation_bytes), Some(4_096));
+        assert_eq!(known.fact_value("fact_collision_keys"), Some("requested_allocation_bytes"));
+        let status = adapter_error_to_status(&known);
+        assert_metadata_value(&status, REQUESTED_ALLOCATION_BYTES_METADATA_KEY, "4096");
+        assert!(status.message().contains("it requested 4096 bytes (0.00 GiB)"), "{}", status.message());
+    }
+
+    #[test]
+    fn non_memory_native_error_skips_memory_diagnostics_allocation() {
+        let native =
+            QueryError::new(QueryErrorCode::UnsupportedOperator, "query_engine.plan.lower", "unsupported operator");
+        let adapter = Error::from_native("algeon_datafusion.plan", "planning failed", native);
+        assert!(adapter.memory_diagnostics().is_none());
+        assert_eq!(adapter.fact_value("native_operation"), Some("query_engine.plan.lower"));
+    }
+
+    #[test]
+    fn adapter_keeps_first_shared_requested_bytes_consistent_with_source_specific_cuml_fact() {
+        for (shared_bytes, expected_str) in [(2_048_u64, "2048"), (0_u64, "0")] {
+            let native = QueryError::new(
+                QueryErrorCode::QueryMemoryLimitExceeded,
+                "query_engine.cuml.fit",
+                "allocation exceeded query cap",
+            )
+            .with_failed_allocation_bytes(shared_bytes)
+            .with_fact("requested_allocation_bytes", shared_bytes)
+            .with_fact("cuml_requested_bytes", 4_096_u64);
+
+            let adapter = Error::from_native(
+                "algeon_datafusion.native_exec.execute",
+                "Algeon native query execution failed",
+                native,
+            );
+            assert_eq!(
+                adapter.memory_diagnostics().and_then(|memory| memory.requested_allocation_bytes),
+                Some(shared_bytes)
+            );
+            assert_eq!(adapter.fact_value("requested_allocation_bytes"), Some(expected_str));
+            assert_eq!(adapter.fact_value("cuml_requested_bytes"), Some("4096"));
+
+            let status = adapter_error_to_status(&adapter);
+            assert_metadata_value(&status, REQUESTED_ALLOCATION_BYTES_METADATA_KEY, expected_str);
+            assert!(status.message().contains(&format!("it requested {expected_str} bytes")), "{}", status.message());
+
+            let captured = CapturedError::from_adapter_error(&adapter);
+            let facts = captured.facts.iter().cloned().collect::<BTreeMap<_, _>>();
+            assert_eq!(facts.get("requested_allocation_bytes").map(String::as_str), Some(expected_str));
+            assert!(!facts.contains_key("cuml_requested_bytes"), "{facts:?}");
         }
     }
 

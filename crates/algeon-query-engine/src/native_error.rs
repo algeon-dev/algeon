@@ -223,6 +223,25 @@ pub fn cuml_query_error(operation: &'static str, message: impl Into<String>, sou
     with_cudf_cause_facts(error, source.source()).with_source(source)
 }
 
+/// Returns the failed allocation request size only when the cuML FFI detail
+/// carries an actual size report rather than a zero-initialized default.
+///
+/// `cuml_error_detail_t` has no separate presence bit: validation errors and
+/// unattributed OOMs (`failure_source == Unknown`) leave `requested_bytes` and
+/// `alignment` at zero. Any nonzero size is treated as reported, and zero is
+/// preserved only when an attributed allocation source (`Physical` or
+/// `ReservationLimit`) also supplied a nonzero allocation alignment.
+#[cfg(feature = "cuml")]
+fn cuml_reported_requested_bytes(detail: &cuml::CumlErrorDetail) -> Option<u64> {
+    if detail.requested_bytes > 0
+        || (detail.failure_source != cuml::CumlErrorFailureSource::Unknown && detail.alignment > 0)
+    {
+        Some(detail.requested_bytes)
+    } else {
+        None
+    }
+}
+
 /// Projects cuML FFI allocation provenance onto both diagnostic facts and
 /// typed `FailureContext` fields so adapter boundaries read `requested_bytes`
 /// without parsing strings.
@@ -232,11 +251,19 @@ fn with_cuml_ffi_detail_facts(mut error: QueryError, detail: &cuml::CumlErrorDet
         .with_fact("cuml_failure_source", detail.failure_source)
         .with_fact("cuml_domain_id", detail.domain_id)
         .with_fact("cuml_member_id", detail.member_id)
-        .with_fact("cuml_requested_bytes", detail.requested_bytes)
         .with_fact("cuml_cuda_error", detail.cuda_error)
-        .with_fact("failure_source", detail.failure_source)
-        .with_fact("requested_allocation_bytes", detail.requested_bytes)
-        .with_failed_allocation_bytes(detail.requested_bytes);
+        .with_fact("failure_source", detail.failure_source);
+    if let Some(requested_bytes) = cuml_reported_requested_bytes(detail) {
+        // Keep cuML's own reported value under `cuml_requested_bytes`, while
+        // aligning the shared `requested_allocation_bytes` fact with the first
+        // valid typed `failed_allocation_bytes` retained on `FailureContext`.
+        error = error.with_fact("cuml_requested_bytes", requested_bytes).with_failed_allocation_bytes(requested_bytes);
+        let shared_requested_bytes = error.context().failed_allocation_bytes.unwrap_or(requested_bytes);
+        let shared_text = shared_requested_bytes.to_string();
+        if error.fact_value("requested_allocation_bytes") != Some(shared_text.as_str()) {
+            error = error.with_fact("requested_allocation_bytes", shared_text);
+        }
+    }
     if detail.domain_id != 0 {
         error = error.with_fact("allocation_domain_id", detail.domain_id);
     }
@@ -362,33 +389,106 @@ mod tests {
     fn cuml_ffi_detail_populates_typed_requested_allocation_bytes() {
         use query_planning::error::QueryError;
 
-        let make_detail = |requested_bytes: u64| cuml::CumlErrorDetail {
-            status: 0,
-            failure_source: cuml::CumlErrorFailureSource::ReservationLimit,
-            domain_id: 7,
-            member_id: 3,
-            generation: 1,
-            requested_bytes,
-            alignment: 256,
-            cuda_error: 0,
-            message: "oom".to_string(),
+        let make_detail = |failure_source: cuml::CumlErrorFailureSource, requested_bytes: u64, alignment: u64| {
+            cuml::CumlErrorDetail {
+                status: 0,
+                failure_source,
+                domain_id: 7,
+                member_id: 3,
+                generation: 1,
+                requested_bytes,
+                alignment,
+                cuda_error: 0,
+                message: "synthetic".to_string(),
+            }
         };
+
+        let absent = QueryError::new(QueryErrorCode::DeviceAllocationFailed, "query_engine.cuml.test", "no detail");
+        assert_eq!(absent.context().failed_allocation_bytes, None);
+        assert_eq!(absent.fact_value("requested_allocation_bytes"), None);
+
+        let validation = with_cuml_ffi_detail_facts(
+            QueryError::new(QueryErrorCode::RapidsInvalidInput, "query_engine.cuml.test", "invalid"),
+            &make_detail(cuml::CumlErrorFailureSource::Unknown, 0, 0),
+        );
+        assert_eq!(validation.code(), QueryErrorCode::RapidsInvalidInput);
+        assert_eq!(validation.context().failed_allocation_bytes, None);
+        assert_eq!(validation.fact_value("requested_allocation_bytes"), None);
+        assert_eq!(validation.fact_value("cuml_requested_bytes"), None);
+
+        let generic_oom = with_cuml_ffi_detail_facts(
+            QueryError::new(QueryErrorCode::DeviceAllocationFailed, "query_engine.cuml.test", "oom"),
+            &make_detail(cuml::CumlErrorFailureSource::Unknown, 0, 0),
+        );
+        assert_eq!(generic_oom.code(), QueryErrorCode::DeviceAllocationFailed);
+        assert_eq!(generic_oom.context().failed_allocation_bytes, None);
+        assert_eq!(generic_oom.fact_value("requested_allocation_bytes"), None);
+        assert_eq!(generic_oom.fact_value("cuml_requested_bytes"), None);
 
         let zero = with_cuml_ffi_detail_facts(
             QueryError::new(QueryErrorCode::QueryMemoryLimitExceeded, "query_engine.cuml.test", "oom"),
-            &make_detail(0),
+            &make_detail(cuml::CumlErrorFailureSource::ReservationLimit, 0, 256),
         );
         assert_eq!(zero.context().failed_allocation_bytes, Some(0));
         assert_eq!(zero.fact_value("requested_allocation_bytes"), Some("0"));
+        assert_eq!(zero.fact_value("cuml_requested_bytes"), Some("0"));
         assert_eq!(zero.wire_fact("fact_collision_keys"), None);
 
         let known = with_cuml_ffi_detail_facts(
             QueryError::new(QueryErrorCode::QueryMemoryLimitExceeded, "query_engine.cuml.test", "oom"),
-            &make_detail(4_096),
+            &make_detail(cuml::CumlErrorFailureSource::ReservationLimit, 4_096, 256),
         );
         assert_eq!(known.context().failed_allocation_bytes, Some(4_096));
         assert_eq!(known.fact_value("requested_allocation_bytes"), Some("4096"));
+        assert_eq!(known.fact_value("cuml_requested_bytes"), Some("4096"));
         assert_eq!(known.wire_fact("fact_collision_keys"), None);
+
+        let existing = with_cuml_ffi_detail_facts(
+            QueryError::new(QueryErrorCode::QueryMemoryLimitExceeded, "query_engine.cuml.test", "oom")
+                .with_failed_allocation_bytes(2_048),
+            &make_detail(cuml::CumlErrorFailureSource::ReservationLimit, 4_096, 256),
+        );
+        assert_eq!(existing.context().failed_allocation_bytes, Some(2_048));
+        assert_eq!(existing.fact_value("requested_allocation_bytes"), Some("2048"));
+        assert_eq!(existing.wire_fact("requested_allocation_bytes"), Some("2048".into()));
+        assert_eq!(existing.fact_value("cuml_requested_bytes"), Some("4096"));
+        assert_eq!(existing.wire_fact("fact_collision_keys"), None);
+
+        let existing_zero = with_cuml_ffi_detail_facts(
+            QueryError::new(QueryErrorCode::QueryMemoryLimitExceeded, "query_engine.cuml.test", "oom")
+                .with_failed_allocation_bytes(0),
+            &make_detail(cuml::CumlErrorFailureSource::ReservationLimit, 4_096, 256),
+        );
+        assert_eq!(existing_zero.context().failed_allocation_bytes, Some(0));
+        assert_eq!(existing_zero.fact_value("requested_allocation_bytes"), Some("0"));
+        assert_eq!(existing_zero.wire_fact("requested_allocation_bytes"), Some("0".into()));
+        assert_eq!(existing_zero.fact_value("cuml_requested_bytes"), Some("4096"));
+        assert_eq!(existing_zero.wire_fact("fact_collision_keys"), None);
+
+        let existing_matching_fact = with_cuml_ffi_detail_facts(
+            QueryError::new(QueryErrorCode::QueryMemoryLimitExceeded, "query_engine.cuml.test", "oom")
+                .with_failed_allocation_bytes(2_048)
+                .with_fact("requested_allocation_bytes", 2_048),
+            &make_detail(cuml::CumlErrorFailureSource::ReservationLimit, 4_096, 256),
+        );
+        assert_eq!(existing_matching_fact.context().failed_allocation_bytes, Some(2_048));
+        assert_eq!(existing_matching_fact.fact_value("requested_allocation_bytes"), Some("2048"));
+        assert_eq!(existing_matching_fact.fact_value("cuml_requested_bytes"), Some("4096"));
+        assert_eq!(existing_matching_fact.wire_fact("fact_collision_keys"), None);
+
+        let existing_conflicting_fact = with_cuml_ffi_detail_facts(
+            QueryError::new(QueryErrorCode::QueryMemoryLimitExceeded, "query_engine.cuml.test", "oom")
+                .with_failed_allocation_bytes(2_048)
+                .with_fact("requested_allocation_bytes", 1_024),
+            &make_detail(cuml::CumlErrorFailureSource::ReservationLimit, 4_096, 256),
+        );
+        assert_eq!(existing_conflicting_fact.context().failed_allocation_bytes, Some(2_048));
+        assert_eq!(existing_conflicting_fact.fact_value("requested_allocation_bytes"), Some("1024"));
+        assert_eq!(existing_conflicting_fact.fact_value("cuml_requested_bytes"), Some("4096"));
+        assert_eq!(
+            existing_conflicting_fact.wire_fact("fact_collision_keys"),
+            Some("requested_allocation_bytes".into())
+        );
     }
 
     #[cfg(feature = "cuvs")]

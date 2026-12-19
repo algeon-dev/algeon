@@ -95,12 +95,7 @@ async fn orders(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> QueryResult
         .sql(ctx, "SELECT SUM(amount) FROM orders")
         .with_query_id("request-42")
         .collect()
-        .await
-        .inspect_err(|failure| {
-            let _action = classify_and_decide(failure);
-            // Send `client_message()` only to the submitting caller, never to operational logs.
-            eprintln!("{}", failure.client_message());
-        })?;
+        .await?;
 
     // A query can succeed while post-query cleanup isolation remains uncertain.
     // Keep the succeeded result and recover the backend before subsequent requests.
@@ -109,6 +104,29 @@ async fn orders(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> QueryResult
     }
 
     Ok(output)
+}
+
+async fn handle_orders_request(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> Result<QueryOutput, String> {
+    match orders(backend, ctx).await {
+        Ok(output) => Ok(output),
+        Err(failure) => {
+            // `classify_and_decide` logs only `%failure`; return `client_message()`
+            // only to the submitting caller, never to operational logs or stderr.
+            match classify_and_decide(&failure) {
+                NextAction::WaitForCapacityAndResubmit => {
+                    // Wait for capacity and confirm the statement is safe to repeat before resubmitting.
+                },
+                NextAction::ResubmitOnAlternateDevice => {
+                    // Resubmit once an eligible alternate device is available and repetition is safe.
+                },
+                NextAction::RecoverBackend => {
+                    tracing::error!("backend recovery is required before submitting further attempts");
+                },
+                NextAction::ChangeRequestOrConfig | NextAction::Stop => {},
+            }
+            Err(failure.client_message())
+        },
+    }
 }
 ```
 
@@ -163,8 +181,22 @@ The example below handles two common failures on one path:
    `x-algeon-error-status=temporary` and an `x-algeon-query-id`.
 
 ```python
+from dataclasses import dataclass
+import pyarrow as pa
 import pyarrow.flight as flight
 from adbc_driver_flightsql import dbapi
+
+
+@dataclass
+class QueryDecision:
+    action: str
+    code: str | None = None
+    kind: str | None = None
+    query_id: str | None = None
+    attempt_outcome: str | None = None
+    delivery_outcome: str | None = None
+    original_error: Exception | None = None
+    summary_error: Exception | None = None
 
 
 def read_algeon_metadata(exc: dbapi.Error) -> dict[str, str]:
@@ -175,9 +207,17 @@ def read_algeon_metadata(exc: dbapi.Error) -> dict[str, str]:
     return metadata
 
 
-def fetch_summary_fields(uri: str, query_id: str) -> dict[str, str]:
+def fetch_summary_fields(
+    uri: str,
+    query_id: str,
+    caller_headers: list[tuple[bytes, bytes]] | None = None,
+) -> dict[str, str]:
     client = flight.FlightClient(uri)
-    results = client.do_action(flight.Action("GetQueryStatsSummary", query_id.encode("utf-8")))
+    options = flight.FlightCallOptions(headers=caller_headers or [])
+    results = client.do_action(
+        flight.Action("GetQueryStatsSummary", query_id.encode("utf-8")),
+        options=options,
+    )
     text = b"".join(result.body.to_pybytes() for result in results).decode("utf-8")
     fields: dict[str, str] = {}
     for line in text.splitlines():
@@ -187,49 +227,92 @@ def fetch_summary_fields(uri: str, query_id: str) -> dict[str, str]:
     return fields
 
 
-def run_query(uri: str, sql: str) -> str:
+def run_query(
+    uri: str,
+    sql: str,
+    *,
+    db_kwargs: dict[str, str] | None = None,
+    caller_headers: list[tuple[bytes, bytes]] | None = None,
+) -> QueryDecision:
     try:
-        with dbapi.connect(uri=uri) as conn:
+        with dbapi.connect(uri=uri, db_kwargs=db_kwargs or {}) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql)
                 cur.fetch_arrow_table()
-        return "succeeded"
+        return QueryDecision(action="succeeded")
     except dbapi.Error as exc:
         meta = read_algeon_metadata(exc)
         code = meta.get("x-algeon-error-code")
         kind = meta.get("x-algeon-error-kind")
         query_id = meta.get("x-algeon-query-id")
         if code is None:
-            # No Algeon metadata: transport or proxy failure below the server.
-            return "transport_error"
+            # No Algeon metadata: fall back to your existing gRPC error handling
+            # rather than assuming a transport failure.
+            return QueryDecision(action="fallback_grpc_error", original_error=exc)
 
         # Unknown table arrives here as code="datafusion_planning", kind="planning".
         # A full admission queue arrives as dbapi.InternalError with
         # code="service_overloaded", kind="resource_exhausted".
         if query_id is None:
-            return f"stop:{code}"
+            return QueryDecision(action="stop", code=code, kind=kind, original_error=exc)
 
-        # Always pass the failing statement's `x-algeon-query-id`, not a shared
-        # `x-algeon-correlation-id` which resolves to the most recent query.
-        summary = fetch_summary_fields(uri, query_id)
+        # Query `GetQueryStatsSummary` under the submitting caller's identity with
+        # the failing statement's `x-algeon-query-id`, never a shared `x-algeon-correlation-id`.
+        # PyArrow raises `pa.ArrowKeyError` on gRPC `NOT_FOUND` and `pa.ArrowInvalid` on
+        # invalid requests, alongside `flight.FlightError` subclasses for transport/auth failures.
+        try:
+            summary = fetch_summary_fields(uri, query_id, caller_headers=caller_headers)
+        except (flight.FlightError, pa.ArrowException, UnicodeDecodeError) as summary_exc:
+            # Keep the original query failure and stop automatic resubmission when
+            # summary lookup or result reading/decoding fails.
+            return QueryDecision(
+                action="stop_summary_unavailable",
+                code=code,
+                kind=kind,
+                query_id=query_id,
+                original_error=exc,
+                summary_error=summary_exc,
+            )
+
+        attempt_outcome = summary.get("attempt_outcome")
+        delivery_outcome = summary.get("delivery_outcome")
         recovery = summary.get("attempt_retry_recovery")
         prerequisite = summary.get("attempt_retry_prerequisite")
-
-        if summary.get("sealed") != "true" or recovery is None or prerequisite is None:
-            # No sealed attempt report: do not infer retryability from
+        if summary.get("sealed") != "true" or attempt_outcome is None or recovery is None or prerequisite is None:
+            # No sealed attempt evidence: do not infer retryability from
             # `sealed=true` or `x-algeon-error-status=temporary` alone.
-            return f"stop_no_attempt_report:{code}"
+            return QueryDecision(
+                action="stop_no_attempt_evidence",
+                code=code,
+                kind=kind,
+                query_id=query_id,
+                attempt_outcome=attempt_outcome,
+                delivery_outcome=delivery_outcome,
+                original_error=exc,
+            )
 
         if recovery == "backoff" and prerequisite == "capacity_available":
             # Confirm the operation is safe to repeat before waiting and resubmitting.
-            return "wait_for_capacity_and_resubmit"
-        if recovery == "retry_another_eligible_device" and prerequisite == "quarantined_device_and_eligible_alternate":
-            return "resubmit_on_alternate_device"
-        if recovery == "change_configuration" and prerequisite == "configuration_changed":
-            return f"change_request_or_config:{code}"
-        if recovery == "recover_backend" and prerequisite == "backend_recovered":
-            return "recover_backend"
-        return f"stop:{recovery}"
+            action = "wait_for_capacity_and_resubmit"
+        elif recovery == "retry_another_eligible_device" and prerequisite == "quarantined_device_and_eligible_alternate":
+            action = "resubmit_on_alternate_device"
+        elif recovery == "change_configuration" and prerequisite == "configuration_changed":
+            action = "change_request_or_config"
+        elif recovery == "recover_backend" and prerequisite == "backend_recovered":
+            action = "recover_backend"
+        else:
+            # Stop automatic resubmission on `do_not_retry`, `indeterminate`,
+            # `no_retry_needed` or any unrecognized pair.
+            action = "stop"
+        return QueryDecision(
+            action=action,
+            code=code,
+            kind=kind,
+            query_id=query_id,
+            attempt_outcome=attempt_outcome,
+            delivery_outcome=delivery_outcome,
+            original_error=exc,
+        )
 ```
 
 When an attempt is rejected because the admission queue is full,
@@ -258,13 +341,22 @@ sealed attempt labels, including the recovery and prerequisite lines:
 
 Those two lines (`# attempt_retry_recovery=backoff` and
 `# attempt_retry_prerequisite=capacity_available`) establish that the caller can
-consider waiting for capacity to recover before resubmitting. By contrast, if a
-failure occurs before an attempt starts (such as a `datafusion_planning` error
-for an unknown table, or a coordinator registration/ticket limit before native
-admission), the summary contains `# outcome=failed` and `# sealed=true` with no
-`# attempt_*` lines. When no attempt report is present, do not infer that the
-request can be retried, even when `# sealed=true` or
-`x-algeon-error-status=temporary`.
+consider waiting for capacity to recover before resubmitting. Distinguish three
+summary outcomes when deciding whether to retry. The same planning failure
+(`SELECT * FROM does_not_exist`, returning `datafusion_planning`) can land in
+either the second or third row depending on the client path: ADBC Driver Manager
+1.12.0's `Cursor.execute()` tries `prepare()` first for new SQL (planning before
+any execution attempt exists), whereas a direct data statement starts an attempt
+before planning. Decide from the summary returned for that `x-algeon-query-id`
+rather than assuming one shape from the error code, and keep `# attempt_outcome`
+separate from `# delivery_outcome` when response transport fails after the
+attempt seals:
+
+| Observed summary result | When it happens | Caller action |
+| --- | --- | --- |
+| No summary available | Registration capacity (`max_live_queries`) can return an `x-algeon-query-id` without creating a retained record, or `GetQueryStatsSummary` can return `NOT_FOUND` after `observability.sealed_ttl_secs` or when the caller identity does not match. | Keep the original query failure, record the lookup failure separately and stop automatic resubmission (`stop_summary_unavailable`). |
+| Summary present, no sealed attempt evidence | Planning fails while creating a prepared statement (`CreatePreparedStatement`), attempt startup fails after registration (for example, rejected `trace_context` or server state), a metadata statement runs without an attempt, or the summary is not yet sealed or omits `attempt_outcome` or a recovery field. | Return `stop_no_attempt_evidence` and stop automatic resubmission. Neither `# sealed=true` nor `x-algeon-error-status=temporary` alone authorizes a retry. |
+| Summary present with sealed attempt and complete recovery pair | Direct data statements (`GetFlightInfoStatement`) begin an attempt before planning, so even an unknown table (`datafusion_planning`) seals a report (`attempt_outcome=failed`, `attempt_retry_recovery=indeterminate`, `attempt_retry_prerequisite=evidence_unavailable`), while admission-queue overload seals `backoff` and `capacity_available`. | Read `attempt_outcome` (keeping `# delivery_outcome` separate) and the `(attempt_retry_recovery, attempt_retry_prerequisite)` pair, verify the prerequisite and application-level resubmission safety, and stop automatic resubmission on any unrecognized pair. |
 
 Always query `GetQueryStatsSummary` by the failing status's `x-algeon-query-id`
 rather than a shared `x-algeon-correlation-id`. A correlation ID resolves to the

@@ -55,7 +55,7 @@ use crate::{
         AttemptCleanupDisposition, AttemptDeviceHealthStatus, AttemptDisposition, AttemptEvidenceField,
         AttemptEvidenceProvenance, AttemptFailureFactKey, AttemptFailureFactValue, AttemptFailureOperation,
         AttemptFailureStatus, AttemptFailureSummary, AttemptFaultIsolation, AttemptHealthTransition,
-        AttemptNativeFaultKind, AttemptNativeStatus, AttemptQueryId, AttemptRetryAdvice, AttemptRetryRecovery,
+        AttemptNativeFaultKind, AttemptNativeStatus, AttemptQueryId, AttemptRetryPrerequisite, AttemptRetryRecovery,
         AttemptTeardownHealth, AttemptTraceContext, CleanupFailurePhase, CleanupFailureSummary, GpuJobLifecycleState,
         LakehouseCacheFillEvent, LakehouseCacheFillOutcome, PlanExecutionId, QueryBoundaryKind,
         RuntimeObservationConfig, RuntimeObservationPayload, RuntimePlanExecutionLifecycle, RuntimeTerminalOutcome,
