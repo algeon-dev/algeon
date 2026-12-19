@@ -30,7 +30,7 @@ with `?` in a function returning `QueryResult<T>`.
 ```rust
 use algeon_datafusion::{
     AlgeonGpuBackend, QueryFailure, QueryOutput, QueryResult,
-    attempt::{AttemptRetryPrerequisite, AttemptRetryRecovery},
+    attempt::AttemptRetryRecovery,
 };
 use datafusion::prelude::SessionContext;
 
@@ -70,29 +70,23 @@ fn classify_and_decide(failure: &QueryFailure) -> NextAction {
         return NextAction::Stop;
     };
 
-    match (advice.recovery, advice.prerequisite) {
-        (AttemptRetryRecovery::Backoff, AttemptRetryPrerequisite::CapacityAvailable) => {
-            NextAction::WaitForCapacityAndResubmit
-        },
-        (
-            AttemptRetryRecovery::RetryAnotherEligibleDevice,
-            AttemptRetryPrerequisite::QuarantinedDeviceAndEligibleAlternate,
-        ) => NextAction::ResubmitOnAlternateDevice,
-        (AttemptRetryRecovery::ChangeConfiguration, AttemptRetryPrerequisite::ConfigurationChanged) => {
-            NextAction::ChangeRequestOrConfig
-        },
-        (AttemptRetryRecovery::RecoverBackend, AttemptRetryPrerequisite::BackendRecovered) => {
-            NextAction::RecoverBackend
-        },
+    tracing::info!(
+        recovery = advice.recovery().as_str(),
+        prerequisite = advice.prerequisite().as_str(),
+        "sealed attempt retry advice"
+    );
+
+    // Each recovery variant determines one canonical prerequisite.
+    match advice.recovery() {
+        AttemptRetryRecovery::Backoff => NextAction::WaitForCapacityAndResubmit,
+        AttemptRetryRecovery::RetryAnotherEligibleDevice => NextAction::ResubmitOnAlternateDevice,
+        AttemptRetryRecovery::ChangeConfiguration => NextAction::ChangeRequestOrConfig,
+        AttemptRetryRecovery::RecoverBackend => NextAction::RecoverBackend,
         // `DoNotRetry`, `Indeterminate` (insufficient evidence) and `NoRetryNeeded`
         // do not authorize an automatic retry.
-        (
-            AttemptRetryRecovery::DoNotRetry
-            | AttemptRetryRecovery::Indeterminate
-            | AttemptRetryRecovery::NoRetryNeeded,
-            _,
-        ) => NextAction::Stop,
-        _ => NextAction::Stop,
+        AttemptRetryRecovery::DoNotRetry
+        | AttemptRetryRecovery::Indeterminate
+        | AttemptRetryRecovery::NoRetryNeeded => NextAction::Stop,
     }
 }
 
@@ -110,7 +104,7 @@ async fn orders(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> QueryResult
 
     // A query can succeed while post-query cleanup isolation remains uncertain.
     // Keep the succeeded result and recover the backend before subsequent requests.
-    if output.report.retry_advice.recovery == AttemptRetryRecovery::RecoverBackend {
+    if output.report.retry_advice.recovery() == AttemptRetryRecovery::RecoverBackend {
         tracing::error!("query succeeded, but backend recovery is required before subsequent attempts");
     }
 

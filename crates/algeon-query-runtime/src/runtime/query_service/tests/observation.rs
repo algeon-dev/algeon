@@ -530,13 +530,7 @@ fn sweep_preserves_attempt_binding_primary_failure_after_waiter_consumes_timeout
     assert_eq!(primary.facts().len(), 1, "the stable report retains one closed admission reason");
     assert_eq!(primary.facts()[0].key(), AttemptFailureFactKey::Reason);
     assert_eq!(primary.facts()[0].value(), AttemptFailureFactValue::QueueWaitElapsed);
-    assert_eq!(
-        report.retry_advice,
-        AttemptRetryAdvice {
-            recovery: AttemptRetryRecovery::Backoff,
-            prerequisite: AttemptRetryPrerequisite::CapacityAvailable,
-        }
-    );
+    assert_eq!(report.retry_advice, AttemptRetryAdvice::from_recovery(AttemptRetryRecovery::Backoff));
 
     drop(active);
 }

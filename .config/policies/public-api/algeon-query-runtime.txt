@@ -604,6 +604,7 @@ pub query_runtime::observability::AttemptRetryRecovery::RecoverBackend
 pub query_runtime::observability::AttemptRetryRecovery::RetryAnotherEligibleDevice
 impl query_runtime::observability::AttemptRetryRecovery
 pub const fn query_runtime::observability::AttemptRetryRecovery::as_str(self) -> &'static str
+pub const fn query_runtime::observability::AttemptRetryRecovery::prerequisite(self) -> query_runtime::observability::AttemptRetryPrerequisite
 pub enum query_runtime::observability::CleanupFailurePhase
 pub query_runtime::observability::CleanupFailurePhase::CompletedResourceRelease
 pub query_runtime::observability::CleanupFailurePhase::FinalValidation
@@ -922,12 +923,17 @@ pub fn query_runtime::observability::AttemptQueryId::fmt(&self, &mut core::fmt::
 impl<'de> serde_core::de::Deserialize<'de> for query_runtime::observability::AttemptQueryId
 pub fn query_runtime::observability::AttemptQueryId::deserialize<D>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error> where D: serde_core::de::Deserializer<'de>
 pub struct query_runtime::observability::AttemptRetryAdvice
-pub query_runtime::observability::AttemptRetryAdvice::prerequisite: query_runtime::observability::AttemptRetryPrerequisite
-pub query_runtime::observability::AttemptRetryAdvice::recovery: query_runtime::observability::AttemptRetryRecovery
 impl query_runtime::observability::AttemptRetryAdvice
 pub const fn query_runtime::observability::AttemptRetryAdvice::do_not_retry() -> Self
+pub const fn query_runtime::observability::AttemptRetryAdvice::from_recovery(query_runtime::observability::AttemptRetryRecovery) -> Self
 pub const fn query_runtime::observability::AttemptRetryAdvice::indeterminate() -> Self
 pub const fn query_runtime::observability::AttemptRetryAdvice::no_retry_needed() -> Self
+pub const fn query_runtime::observability::AttemptRetryAdvice::prerequisite(self) -> query_runtime::observability::AttemptRetryPrerequisite
+pub const fn query_runtime::observability::AttemptRetryAdvice::recovery(self) -> query_runtime::observability::AttemptRetryRecovery
+impl core::fmt::Debug for query_runtime::observability::AttemptRetryAdvice
+pub fn query_runtime::observability::AttemptRetryAdvice::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl serde_core::ser::Serialize for query_runtime::observability::AttemptRetryAdvice
+pub fn query_runtime::observability::AttemptRetryAdvice::serialize<S>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error> where S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for query_runtime::observability::AttemptRetryAdvice
 pub fn query_runtime::observability::AttemptRetryAdvice::deserialize<D>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error> where D: serde_core::de::Deserializer<'de>
 pub struct query_runtime::observability::AttemptTimestamps

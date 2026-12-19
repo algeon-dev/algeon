@@ -16,9 +16,9 @@ use query_planning::{
     error::{QueryError, QueryErrorCode},
 };
 use query_runtime::observability::{
-    AttemptDisposition, AttemptFailureOperation, AttemptFailureSummary, AttemptRetryAdvice, AttemptRetryPrerequisite,
-    AttemptRetryRecovery, QueryAttemptReport, RuntimeObservationConfig, RuntimeObservationOwner,
-    RuntimeTerminalOutcome, SealedRuntimeObservationSnapshot,
+    AttemptDisposition, AttemptFailureOperation, AttemptFailureSummary, AttemptRetryAdvice, AttemptRetryRecovery,
+    QueryAttemptReport, RuntimeObservationConfig, RuntimeObservationOwner, RuntimeTerminalOutcome,
+    SealedRuntimeObservationSnapshot,
 };
 use tokio::{task::yield_now, time::timeout};
 
@@ -125,10 +125,7 @@ fn queue_backoff_attempt_report(query_id: &str) -> QueryAttemptReport {
     );
     report.outcome = RuntimeTerminalOutcome::failed(&failure);
     report.primary_failure = Some(failure);
-    report.retry_advice = AttemptRetryAdvice {
-        recovery: AttemptRetryRecovery::Backoff,
-        prerequisite: AttemptRetryPrerequisite::CapacityAvailable,
-    };
+    report.retry_advice = AttemptRetryAdvice::from_recovery(AttemptRetryRecovery::Backoff);
     report
 }
 

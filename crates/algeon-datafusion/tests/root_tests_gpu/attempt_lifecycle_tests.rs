@@ -165,7 +165,7 @@ async fn query_stream_seals_cancellation_and_early_finish_without_draining() -> 
     let ctx = backend.session()?;
     let expired = backend.sql(&ctx, "SELECT 1").with_deadline(std::time::Instant::now()).collect().await.unwrap_err();
     assert_eq!(expired.algeon_error().unwrap().fact_value("reason"), Some("deadline_expired"));
-    assert_eq!(expired.retry_advice().unwrap().recovery, AttemptRetryRecovery::DoNotRetry);
+    assert_eq!(expired.retry_advice().unwrap().recovery(), AttemptRetryRecovery::DoNotRetry);
 
     let mut stream = backend.sql(&ctx, "SELECT 1 AS value").stream().await?;
     assert_eq!(stream.schema().field(0).name(), "value");

@@ -133,7 +133,10 @@ an active attempt cannot retroactively wait for admission queue capacity.
 The sealed `QueryAttemptReport::retry_advice` is the authoritative recovery
 signal for an attempted query. It is derived only after terminal outcome, GPU
 cleanup, capacity disposition, device health, native-fault isolation and
-resource evidence are committed.
+resource evidence are committed. Each `AttemptRetryRecovery` determines one
+canonical `AttemptRetryPrerequisite` (read through `recovery()` and
+`prerequisite()`); serialized projections still emit both fields and reject
+inconsistent pairs on deserialization.
 
 | Evidence in the sealed report | Advice it can give |
 | --- | --- |

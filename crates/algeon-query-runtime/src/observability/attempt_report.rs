@@ -6,7 +6,7 @@ use query_planning::error::{
     AllocationSource, AttemptFailureCode, QueryError, QueryErrorCode, QueryErrorStatus, Result,
 };
 use serde::{
-    Deserialize, Serialize,
+    Deserialize, Serialize, Serializer,
     de::{self, SeqAccess, Visitor},
 };
 
@@ -1196,6 +1196,18 @@ impl AttemptRetryRecovery {
             Self::Indeterminate => "indeterminate",
         }
     }
+
+    /// Returns the single closed prerequisite paired with this recovery action.
+    pub const fn prerequisite(self) -> AttemptRetryPrerequisite {
+        match self {
+            Self::NoRetryNeeded | Self::DoNotRetry => AttemptRetryPrerequisite::None,
+            Self::Backoff => AttemptRetryPrerequisite::CapacityAvailable,
+            Self::ChangeConfiguration => AttemptRetryPrerequisite::ConfigurationChanged,
+            Self::RetryAnotherEligibleDevice => AttemptRetryPrerequisite::QuarantinedDeviceAndEligibleAlternate,
+            Self::RecoverBackend => AttemptRetryPrerequisite::BackendRecovered,
+            Self::Indeterminate => AttemptRetryPrerequisite::EvidenceUnavailable,
+        }
+    }
 }
 
 /// Closed condition that must hold before acting on an
@@ -1232,18 +1244,36 @@ impl AttemptRetryPrerequisite {
 }
 
 /// One bounded retry/recovery recommendation sealed with an attempt report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+///
+/// Each [`AttemptRetryRecovery`] determines a single closed
+/// [`AttemptRetryPrerequisite`]. Read the pair with [`Self::recovery`] and
+/// [`Self::prerequisite`]. Wire representations carry both fields and reject
+/// inconsistent pairs during deserialization.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AttemptRetryAdvice {
-    /// Recovery action supported by the terminal evidence.
-    pub recovery: AttemptRetryRecovery,
-    /// Condition required before submitting a new attempt for that action.
-    pub prerequisite: AttemptRetryPrerequisite,
+    recovery: AttemptRetryRecovery,
 }
 
-#[derive(Deserialize)]
+impl fmt::Debug for AttemptRetryAdvice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttemptRetryAdvice")
+            .field("recovery", &self.recovery)
+            .field("prerequisite", &self.prerequisite())
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct AttemptRetryAdviceWire {
     recovery: AttemptRetryRecovery,
     prerequisite: AttemptRetryPrerequisite,
+}
+
+impl Serialize for AttemptRetryAdvice {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where S: Serializer {
+        AttemptRetryAdviceWire { recovery: self.recovery(), prerequisite: self.prerequisite() }.serialize(serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for AttemptRetryAdvice {
@@ -1255,67 +1285,60 @@ impl<'de> Deserialize<'de> for AttemptRetryAdvice {
 }
 
 impl AttemptRetryAdvice {
+    /// Constructs sealed retry advice from its recovery action and canonical
+    /// prerequisite.
+    pub const fn from_recovery(recovery: AttemptRetryRecovery) -> Self {
+        Self { recovery }
+    }
+
+    /// Recovery action supported by the terminal evidence.
+    pub const fn recovery(self) -> AttemptRetryRecovery {
+        self.recovery
+    }
+
+    /// Condition required before submitting a new attempt for [`Self::recovery`].
+    pub const fn prerequisite(self) -> AttemptRetryPrerequisite {
+        self.recovery.prerequisite()
+    }
+
     fn from_parts(
         recovery: AttemptRetryRecovery,
         prerequisite: AttemptRetryPrerequisite,
     ) -> std::result::Result<Self, &'static str> {
-        let valid = matches!(
-            (recovery, prerequisite),
-            (AttemptRetryRecovery::NoRetryNeeded, AttemptRetryPrerequisite::None)
-                | (AttemptRetryRecovery::DoNotRetry, AttemptRetryPrerequisite::None)
-                | (AttemptRetryRecovery::Backoff, AttemptRetryPrerequisite::CapacityAvailable)
-                | (AttemptRetryRecovery::ChangeConfiguration, AttemptRetryPrerequisite::ConfigurationChanged)
-                | (
-                    AttemptRetryRecovery::RetryAnotherEligibleDevice,
-                    AttemptRetryPrerequisite::QuarantinedDeviceAndEligibleAlternate
-                )
-                | (AttemptRetryRecovery::RecoverBackend, AttemptRetryPrerequisite::BackendRecovered)
-                | (AttemptRetryRecovery::Indeterminate, AttemptRetryPrerequisite::EvidenceUnavailable)
-        );
-        valid.then_some(Self { recovery, prerequisite }).ok_or("retry recovery and prerequisite are inconsistent")
+        (prerequisite == recovery.prerequisite())
+            .then_some(Self::from_recovery(recovery))
+            .ok_or("retry recovery and prerequisite are inconsistent")
     }
 
     /// Returns the success recommendation with no recovery prerequisite.
     pub const fn no_retry_needed() -> Self {
-        Self { recovery: AttemptRetryRecovery::NoRetryNeeded, prerequisite: AttemptRetryPrerequisite::None }
+        Self::from_recovery(AttemptRetryRecovery::NoRetryNeeded)
     }
 
     /// Returns the terminal control recommendation with no recovery prerequisite.
     pub const fn do_not_retry() -> Self {
-        Self { recovery: AttemptRetryRecovery::DoNotRetry, prerequisite: AttemptRetryPrerequisite::None }
+        Self::from_recovery(AttemptRetryRecovery::DoNotRetry)
     }
 
     /// Returns an indeterminate recommendation because recovery evidence is unavailable.
     pub const fn indeterminate() -> Self {
-        Self {
-            recovery: AttemptRetryRecovery::Indeterminate,
-            prerequisite: AttemptRetryPrerequisite::EvidenceUnavailable,
-        }
+        Self::from_recovery(AttemptRetryRecovery::Indeterminate)
     }
 
     fn backoff() -> Self {
-        Self { recovery: AttemptRetryRecovery::Backoff, prerequisite: AttemptRetryPrerequisite::CapacityAvailable }
+        Self::from_recovery(AttemptRetryRecovery::Backoff)
     }
 
     fn change_configuration() -> Self {
-        Self {
-            recovery: AttemptRetryRecovery::ChangeConfiguration,
-            prerequisite: AttemptRetryPrerequisite::ConfigurationChanged,
-        }
+        Self::from_recovery(AttemptRetryRecovery::ChangeConfiguration)
     }
 
     fn retry_another_eligible_device() -> Self {
-        Self {
-            recovery: AttemptRetryRecovery::RetryAnotherEligibleDevice,
-            prerequisite: AttemptRetryPrerequisite::QuarantinedDeviceAndEligibleAlternate,
-        }
+        Self::from_recovery(AttemptRetryRecovery::RetryAnotherEligibleDevice)
     }
 
     fn recover_backend() -> Self {
-        Self {
-            recovery: AttemptRetryRecovery::RecoverBackend,
-            prerequisite: AttemptRetryPrerequisite::BackendRecovered,
-        }
+        Self::from_recovery(AttemptRetryRecovery::RecoverBackend)
     }
 
     /// Derives the only retry advice retained for an immutable attempt
@@ -1715,8 +1738,8 @@ impl SealedAttemptProjection {
                 Some(AttemptHealthTransition::DeviceQuarantined) => "device_quarantined",
                 Some(AttemptHealthTransition::BackendUnhealthy) => "backend_unhealthy",
             },
-            retry_recovery: self.retry_advice.recovery.as_str(),
-            retry_prerequisite: self.retry_advice.prerequisite.as_str(),
+            retry_recovery: self.retry_advice.recovery().as_str(),
+            retry_prerequisite: self.retry_advice.prerequisite().as_str(),
             observation_truncated: if self.observation_truncated { "true" } else { "false" },
             observation_degraded: if self.observation_degraded { "true" } else { "false" },
             native_fault_evidence: if self.native_fault_evidence_present { "present" } else { "absent" },
@@ -2175,18 +2198,14 @@ mod tests {
             ),
             AttemptRetryAdvice::no_retry_needed()
         );
-        assert_eq!(
-            advice_for(
-                &RuntimeTerminalOutcome::Cancelled,
-                None,
-                no_commit.0,
-                no_commit.1,
-                no_commit.2,
-                no_commit.3,
-                no_commit.4,
-            ),
-            AttemptRetryAdvice::do_not_retry()
-        );
+        for terminal in
+            [RuntimeTerminalOutcome::Cancelled, RuntimeTerminalOutcome::Dropped, RuntimeTerminalOutcome::Panicked]
+        {
+            assert_eq!(
+                advice_for(&terminal, None, no_commit.0, no_commit.1, no_commit.2, no_commit.3, no_commit.4),
+                AttemptRetryAdvice::do_not_retry()
+            );
+        }
 
         let unsupported = failure(AttemptFailureCode::Query(QueryErrorCode::UnsupportedOperator), Vec::new());
         assert_eq!(
@@ -2364,18 +2383,22 @@ mod tests {
             ),
             AttemptRetryAdvice::do_not_retry()
         );
-        assert_eq!(
-            advice_for(
-                &RuntimeTerminalOutcome::failed(&temporary),
-                Some(&temporary),
-                AttemptCapacityDisposition::RetainedQuarantine,
-                Some(AttemptHealthTransition::DeviceQuarantined),
-                Some(local_fault),
-                None,
-                AttemptAlternateDeviceEligibility::Unavailable,
-            ),
-            AttemptRetryAdvice::indeterminate()
-        );
+        for missing in
+            [AttemptAlternateDeviceEligibility::Unavailable, AttemptAlternateDeviceEligibility::NotApplicable]
+        {
+            assert_eq!(
+                advice_for(
+                    &RuntimeTerminalOutcome::failed(&temporary),
+                    Some(&temporary),
+                    AttemptCapacityDisposition::RetainedQuarantine,
+                    Some(AttemptHealthTransition::DeviceQuarantined),
+                    Some(local_fault),
+                    None,
+                    missing,
+                ),
+                AttemptRetryAdvice::indeterminate()
+            );
+        }
 
         let stream_synchronization_fault = AttemptNativeFaultEvidence {
             isolation: AttemptFaultIsolation::DeviceLocal,
@@ -2404,12 +2427,64 @@ mod tests {
     }
 
     #[test]
-    fn retry_advice_deserialization_rejects_inconsistent_pairs() {
-        let error = serde_json::from_str::<AttemptRetryAdvice>(
-            r#"{"recovery":"retry_another_eligible_device","prerequisite":"none"}"#,
-        )
-        .expect_err("retry advice must reject an impossible recovery/prerequisite pair");
+    fn retry_advice_wire_round_trip_and_exhaustive_pair_validation() {
+        let recoveries = [
+            AttemptRetryRecovery::NoRetryNeeded,
+            AttemptRetryRecovery::DoNotRetry,
+            AttemptRetryRecovery::Backoff,
+            AttemptRetryRecovery::ChangeConfiguration,
+            AttemptRetryRecovery::RetryAnotherEligibleDevice,
+            AttemptRetryRecovery::RecoverBackend,
+            AttemptRetryRecovery::Indeterminate,
+        ];
+        let prerequisites = [
+            AttemptRetryPrerequisite::None,
+            AttemptRetryPrerequisite::CapacityAvailable,
+            AttemptRetryPrerequisite::ConfigurationChanged,
+            AttemptRetryPrerequisite::QuarantinedDeviceAndEligibleAlternate,
+            AttemptRetryPrerequisite::BackendRecovered,
+            AttemptRetryPrerequisite::EvidenceUnavailable,
+        ];
 
-        assert!(error.to_string().contains("retry recovery and prerequisite are inconsistent"));
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
+        for recovery in recoveries {
+            let advice = AttemptRetryAdvice::from_recovery(recovery);
+            assert_eq!(advice.recovery(), recovery);
+            assert_eq!(advice.prerequisite(), recovery.prerequisite());
+
+            let encoded = serde_json::to_value(advice).expect("retry advice serializes");
+            assert_eq!(
+                encoded,
+                serde_json::json!({
+                    "recovery": recovery.as_str(),
+                    "prerequisite": recovery.prerequisite().as_str(),
+                })
+            );
+            let decoded: AttemptRetryAdvice =
+                serde_json::from_value(encoded).expect("canonical recovery/prerequisite pair deserializes");
+            assert_eq!(decoded, advice);
+
+            let debug = format!("{advice:?}");
+            assert!(debug.contains("recovery:") && debug.contains("prerequisite:"), "{debug}");
+
+            for prerequisite in prerequisites {
+                let wire = serde_json::json!({
+                    "recovery": recovery.as_str(),
+                    "prerequisite": prerequisite.as_str(),
+                });
+                let result = serde_json::from_value::<AttemptRetryAdvice>(wire);
+                if prerequisite == recovery.prerequisite() {
+                    assert_eq!(result.expect("canonical pair is accepted"), advice);
+                    accepted += 1;
+                } else {
+                    let error = result.expect_err("inconsistent recovery/prerequisite pair is rejected");
+                    assert!(error.to_string().contains("retry recovery and prerequisite are inconsistent"));
+                    rejected += 1;
+                }
+            }
+        }
+        assert_eq!(accepted, recoveries.len());
+        assert_eq!(rejected, recoveries.len() * (prerequisites.len() - 1));
     }
 }
