@@ -373,6 +373,18 @@ pub(super) fn parquet_predicate_disposition(
     }
 }
 
+/// A filter reads scan outputs. Footer statistics and the reader predicate
+/// address inputs, even when an alias shadows a different physical column.
+pub(super) fn filter_on_scan_input(
+    parquet_source: &ParquetSource,
+    filter: &FilterExec,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    match parquet_source.projection() {
+        Some(projection) => projection.unproject_expr(filter.predicate()).ok(),
+        None => Some(Arc::clone(filter.predicate())),
+    }
+}
+
 pub(super) fn validate_pruning_only_parquet_predicate(
     parquet_source: &ParquetSource,
     filter: Option<&FilterExec>,
@@ -393,7 +405,9 @@ pub(super) fn validate_pruning_only_parquet_predicate(
     let filter_schema = filter.input().schema();
     validate_physical_expr_contract(filter.predicate(), &filter_schema)
         .map_err(|rejection| rejection.capability_reason())?;
-    if scan_predicate_matches_filter(scan_predicate.as_ref(), filter.predicate().as_ref()) {
+    if filter_on_scan_input(parquet_source, filter)
+        .is_some_and(|predicate| scan_predicate_matches_filter(scan_predicate.as_ref(), predicate.as_ref()))
+    {
         Ok(())
     } else {
         Err(CapabilityReason::NativeSourcePushedDownParquetPredicate)
@@ -407,7 +421,8 @@ pub(crate) fn scan_predicate_exactly_matches_filter(
     let (Some(scan_predicate), Some(filter)) = (parquet_source.filter(), filter) else {
         return false;
     };
-    physical_expr_eq(scan_predicate.as_ref(), filter.predicate().as_ref())
+    filter_on_scan_input(parquet_source, filter)
+        .is_some_and(|predicate| physical_expr_eq(scan_predicate.as_ref(), predicate.as_ref()))
 }
 
 pub(in crate::native) fn scan_predicate_is_dynamic_filter_hint(expr: &dyn PhysicalExpr) -> bool {

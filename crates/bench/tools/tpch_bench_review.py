@@ -3,7 +3,8 @@
 
 Reads the TSV emitted by `native_tpch_benchmark`, classifies every row into
 exactly one outcome class (planning_rejected, cpu_failed,
-runtime_failed:<code>, matched, mismatched, or not_run), and prints:
+runtime_failed:<code>, matched, mismatched, reference_mismatched, or
+not_run), and prints:
   - per-query CPU/GPU wall (median of measured iterations, SQL planning plus
     collect, session setup excluded), the first measured iteration and the
     median of iterations 2..N from the cpu_wall_ms_samples /
@@ -211,6 +212,8 @@ def classify(row):
         return "matched"
     if parity == "mismatched":
         return "mismatched"
+    if parity == "reference_mismatched":
+        return "reference_mismatched"
     return "not_run"
 
 
@@ -253,8 +256,8 @@ def flags_for(disposition, cls, sp, slow_threshold):
         if disposition != "native":
             flags.append("DISP")
         return ",".join(flags)
-    if cls == "mismatched":
-        flags = ["PAR"]
+    if cls in ("mismatched", "reference_mismatched"):
+        flags = ["PAR" if cls == "mismatched" else "REF"]
         if disposition != "native":
             flags.append("DISP")
         return ",".join(flags)
@@ -263,8 +266,13 @@ def flags_for(disposition, cls, sp, slow_threshold):
 
 def header_lines(meta):
     scale = meta.get("tpch_dataset_scale_factor", meta.get("tpch_benchmark_dataset_mode", "?"))
-    line1 = (f"dataset: scale={scale} "
-             f"fingerprint={meta.get('tpch_dataset_metadata_fingerprint', '?')} "
+    # An Iceberg run identifies its data by catalog snapshots; it has no fingerprint line.
+    if meta.get("tpch_dataset_provenance") == "iceberg_catalog":
+        identity = (f"source=iceberg_catalog:{meta.get('tpch_dataset_root', '?')} "
+                    f"snapshots={meta.get('tpch_dataset_table_snapshot_ids', '?')}")
+    else:
+        identity = f"fingerprint={meta.get('tpch_dataset_metadata_fingerprint', '?')}"
+    line1 = (f"dataset: scale={scale} {identity} "
              f"warmups={meta.get('tpch_benchmark_warmups', '?')} "
              f"iterations={meta.get('tpch_benchmark_iterations', '?')} "
              f"parity_float_tolerance=abs:{meta.get('tpch_benchmark_parity_float_tolerance_absolute', '?')}"
@@ -286,7 +294,11 @@ def header_lines(meta):
              f"reads_in_flight={meta.get('tpch_benchmark_native_max_source_reads_in_flight', '?')} "
              f"relational={meta.get('tpch_benchmark_relational_execution', '?')} "
              f"memory_policy={meta.get('tpch_benchmark_native_memory_policy', '?')}")
-    return [line1, line2]
+    lines = [line1, line2]
+    reference = meta.get("tpch_benchmark_reference_parquet_root")
+    if reference:
+        lines.append(f"reference: parity also compares each output with DataFusion CPU over {reference}")
+    return lines
 
 
 def _memory_field_summary(records, key, label):
@@ -311,6 +323,7 @@ def coverage_lines(records):
     bucket("native_runtime_started", [rec["q"] for rec in records if rec["native_runtime_started"] == "true"])
     bucket("parity_matched", [rec["q"] for rec in records if rec["cls"] == "matched"])
     bucket("parity_mismatched", [rec["q"] for rec in records if rec["cls"] == "mismatched"])
+    bucket("reference_mismatched", [rec["q"] for rec in records if rec["cls"] == "reference_mismatched"])
     bucket("cpu_failed", [rec["q"] for rec in records if rec["cls"] == "cpu_failed"])
     for code_cls in sorted({rec["cls"] for rec in records if rec["cls"].startswith("runtime_failed:")}):
         bucket(code_cls, [rec["q"] for rec in records if rec["cls"] == code_cls])
@@ -331,7 +344,7 @@ def flagged_list(records):
     flagged = []
     for cls in order:
         flagged.extend(rec for rec in records if rec["cls"] == cls)
-    flagged.extend(rec for rec in records if rec["cls"] == "mismatched")
+    flagged.extend(rec for rec in records if rec["cls"] in ("mismatched", "reference_mismatched"))
     slow_matched = [rec for rec in records if rec["cls"] == "matched" and rec["flags"]]
     slow_matched.sort(key=lambda rec: (rec["sp"] if rec["sp"] is not None else -1))
     flagged.extend(slow_matched)

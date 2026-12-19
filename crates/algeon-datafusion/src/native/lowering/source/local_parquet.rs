@@ -134,11 +134,6 @@ pub(super) fn lower_local_parquet_source_input(
         &column_requirements,
         source_reads,
     )?;
-    let scan_projection_requires_native = scan_projection.is_some_and(|scan_projection| {
-        let required_scan_projection =
-            required_scan_projection(scan_projection, &column_requirements.scan_output_columns);
-        required_scan_projection_requires_native_projection(&required_scan_projection, &table_schema)
-    });
     let scan_only_row_predicate = filter.is_none()
         && parquet_source.filter().as_ref().and_then(scan_predicate_without_dynamic_filter_hints).is_some();
     let effective_scan_limit =
@@ -171,9 +166,8 @@ pub(super) fn lower_local_parquet_source_input(
         parquet_source,
         filter,
         source_scan_limit,
-        scan_projection_requires_native,
         &source_output_schema,
-        if filter.is_none() { Arc::clone(&table_schema) } else { source_exec.schema() },
+        Arc::clone(&table_schema),
         &native_source,
     )? {
         reader_pushdown_covers_filter = predicate.covers_filter;

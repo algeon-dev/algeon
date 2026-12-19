@@ -319,6 +319,7 @@ itself.
 | TPC-DS parity report | `ALGEON_PARQUET_DIR=/path/to/complete/tpcds-sf1 flock /tmp/cudf-gpu.lock cargo run -p bench --all-features --bin native_tpcds_parity_report` | A complete TPC-DS dataset. `ALGEON_TPCDS_CPU_TARGET_PARTITIONS` (default 16) and `ALGEON_TPCDS_CPU_BATCH_SIZE` (default 8192) configure the CPU oracle, with the same meaning as in `tpcds_gpu_cpu_bench` |
 | TPC-H execution report | `ALGEON_PARQUET_DIR=/path/to/complete/tpch-sf1 flock /tmp/cudf-gpu.lock cargo run -p bench --all-features --bin native_tpch_execution_report` | A complete TPC-H dataset |
 | TPC-H benchmark | `bash scripts/dev/bench_one.sh tpch all --scale 500 --parquet-dir /path/to/complete/tpch-sf500` | A complete TPC-H dataset at scale 1, 10, 100, 300, 500 or 1000. Scales 300, 500 and 1000 have no in-repo fixture root and need `--parquet-dir` or `ALGEON_PARQUET_DIR`. `ALGEON_TPCH_CPU_TARGET_PARTITIONS` sets the CPU baseline's target partitions (default: available parallelism). `cpu_wall_ms` and `native_wall_ms` are medians over the measured iterations, from `SessionContext::sql` through the last collected batch; `*_planning_ms` and `*_execution_ms` split that span, and session construction and table registration run before the timer. `parity_status` compares the last measured CPU and GPU outputs under the query's `ORDER BY`; Float32 and Float64 values match within `ALGEON_TPCH_BENCH_PARITY_FLOAT_ABS_TOLERANCE` or `ALGEON_TPCH_BENCH_PARITY_FLOAT_REL_TOLERANCE` (default `1e-8` each), and every other value must be equal |
+| TPC-H benchmark over Iceberg | `bash scripts/dev/bench_one.sh tpch all --scale 1 --iceberg-config server.toml --iceberg-schema rest.tpch_sf1` | An Algeon server TOML file with `[s3]` and the named `[[iceberg.catalogs]]` entry, and the eight TPC-H tables at the declared scale in that namespace |
 | Sustained-load goodput (`query_service_goodput`) | `crates/bench/scripts/run_goodput_matrix.sh calibrate g1` | The GPU and dataset recorded by `calibrate` |
 | Python-cuGraph comparison | `flock /tmp/cudf-gpu.lock cargo run -p tools --all-features -- cugraph-fixture-e2e bfs-include-edges` | A host with Python cuGraph installed |
 | S3 Parquet scans | `ALGEON_S3_PARQUET_E2E_BUCKET=<bucket> flock /tmp/cudf-gpu.lock cargo run -p tools --features s3-parquet-e2e -- s3-parquet-e2e` | An existing bucket and credentials from the default AWS chain. `ALGEON_S3_PARQUET_E2E_REGION` defaults to `AWS_REGION`, then `us-east-1` |
@@ -326,6 +327,20 @@ itself.
 
 - Scale-factor workloads validate their dataset before starting and fail when
   it is incomplete. The TPC-DS report emits one row per attempted query.
+- The Iceberg run of `native_tpch_benchmark` takes the catalog and namespace
+  from `ALGEON_TPCH_BENCH_ICEBERG_CONFIG` and `ALGEON_TPCH_BENCH_ICEBERG_SCHEMA`,
+  which the bench crate's `iceberg` feature reads. Before the first query it
+  checks each table's current snapshot, required columns and row count, the
+  sum of the data files' `record_count`. The CPU baseline and the GPU path
+  read through the same `algeon-iceberg` provider and share one runtime
+  environment with the server's S3 object store and file metadata cache.
+  Each query loads its tables inside `SessionContext::sql`, so table loading
+  and footer reads count as planning time. With
+  `ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR` set, each query also runs once on
+  DataFusion CPU over that local Parquet root, outside the timers, and
+  `parity_status=reference_mismatched` marks an output that differs from it.
+  With `ALGEON_TPCH_BENCH_SKIP_CPU` set, the native output is compared with
+  the reference alone.
 - The goodput driver script pins every factor except the one under comparison
   and records source, GPU, and native-library identity next to the results.
   `calibrate` freezes each item's single-flight median latency and output
@@ -337,17 +352,21 @@ itself.
 - External-service E2E tests are invoked explicitly through
   `cargo run -p tools --all-features`.
 - `s3-parquet-e2e` uploads generated Parquet objects under a unique key prefix,
-  scans one object, a prefix of three objects and one object split into byte
-  ranges in library and server-configured sessions, compares each result with
-  the generated data, and deletes the objects. Setting
+  scans one object, a prefix of three objects, one object with a 24 MiB
+  column chunk and one object split into byte ranges in library and
+  server-configured sessions, compares each result with the generated data,
+  and deletes the objects. Setting
   `ALGEON_S3_PARQUET_E2E_ENDPOINT` selects an S3-compatible service with
   path-style addressing; without it the run uses real S3.
 - `iceberg-local-e2e` writes Iceberg tables through a REST catalog and a Glue
   catalog, serves both from an in-process Flight SQL server in
   `native_required` mode, and checks the Flight SQL catalog, schema and table
-  listings, a native aggregate over each catalog and the
-  `unsupported_table_feature` rejection of a snapshot with a position-delete
-  file. Its compose file adds the Iceberg REST fixture on
+  listings and a native aggregate over each catalog. On the same server it
+  drops a REST table column, checks `SELECT *`, then adds the name back with
+  a new field id. It checks native `COUNT(*)`, `COUNT(val)` and `SUM(val)`
+  before and after an append. Only new files contribute non-null values.
+  A position-delete file still raises `unsupported_table_feature` with
+  `iceberg_delete_files`. Its compose file adds the Iceberg REST fixture on
   `http://127.0.0.1:8181` and moto as Glue on `http://127.0.0.1:5001` to the
   RustFS service below. Both compose files bind port 9000; stop one stack
   before starting the other.

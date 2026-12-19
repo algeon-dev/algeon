@@ -32,6 +32,7 @@ FIXTURE_SH = REPO_ROOT / "fixture" / "fixture.sh"
 GEN_TPCH = REPO_ROOT / "fixture" / "tpc-h" / "generate.py"
 GEN_TPCDS = REPO_ROOT / "fixture" / "tpc-ds" / "generate.py"
 TPC_PARQUET_LAYOUT = REPO_ROOT / "fixture" / "tpc" / "parquet_layout.py"
+TPC_ICEBERG_FIXTURE = REPO_ROOT / "fixture" / "tpc" / "iceberg_fixture.py"
 CITATION_NETWORK_PREPARE = REPO_ROOT / "fixture" / "demo" / "citation_network" / "scripts" / "prepare.py"
 AMAZON_REVIEWS_PREPARE = REPO_ROOT / "fixture" / "demo" / "amazon_reviews_2023" / "scripts" / "prepare.py"
 KUAIRAND_PREPARE = REPO_ROOT / "fixture" / "demo" / "kuairand" / "scripts" / "prepare.py"
@@ -1237,6 +1238,123 @@ class FixtureGeneratorCompatibilityTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn("pip install pyspark==4.0.1", result.stderr)
             self.assertNotIn("tpch parquet", result.stderr)
+
+    def test_iceberg_output_rejects_generation_options_and_incomplete_catalogs(self) -> None:
+        source = ["--source-parquet", "/nonexistent"]
+        cases = [
+            (["--iceberg-catalog", "rest", "--iceberg-uri", "http://127.0.0.1:1", *source, "--scale", "1"], {}, "remove --scale"),
+            (["--evolve-lineitem"], {}, "these options need --iceberg-catalog: --evolve-lineitem"),
+            (["--iceberg-catalog", "rest", *source], {}, "needs --iceberg-uri"),
+            (["--iceberg-catalog", "glue", "--iceberg-warehouse", "s3://bucket/prefix", *source], {}, "needs AWS_REGION"),
+            (["--iceberg-catalog", "glue", *source], {"AWS_REGION": "us-east-1"}, "needs --iceberg-warehouse"),
+        ]
+        environ = {key: value for key, value in os.environ.items() if key not in ("AWS_REGION", "AWS_DEFAULT_REGION")}
+        for args, extra_env, message in cases:
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [sys.executable, str(GEN_TPCH), *args], cwd=REPO_ROOT, env={**environ, **extra_env},
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("tpch parquet", result.stderr)
+
+    def test_iceberg_jobs_carry_no_credentials(self) -> None:
+        # iceberg_fixture imports parquet_layout by module name, as generate.py puts fixture/tpc on sys.path.
+        layout_module = load_script_module("parquet_layout", TPC_PARQUET_LAYOUT)
+        iceberg = load_script_module("tpc_iceberg_fixture_jobs", TPC_ICEBERG_FIXTURE)
+        secrets = {"AWS_ACCESS_KEY_ID": "AKIDSECRETVALUE", "AWS_SECRET_ACCESS_KEY": "secret-value", "AWS_SESSION_TOKEN": "token-value"}
+        catalog = iceberg.resolve_catalog(
+            kind="glue", uri=None, warehouse="s3://bucket/prefix", s3_endpoint=None, glue_endpoint="http://127.0.0.1:5001",
+            environ={**secrets, "AWS_REGION": "eu-west-1"},
+        )
+        layout = layout_module.TableLayout("region", ())
+        jobs = [
+            iceberg.spark_job(catalog=catalog, namespace="ns", source_dir=Path("/src"), layouts=(layout,), evolution=None,
+                              replace=False, cores=2, driver_memory="4g", work_dir=Path("/work")),
+            iceberg.inspect_job(catalog=catalog, namespace="ns", layouts=(layout,), evolution=None, work_dir=Path("/work")),
+            catalog.record(),
+        ]
+        for job in jobs:
+            text = json.dumps(job)
+            for value in secrets.values():
+                self.assertNotIn(value, text)
+        spark = jobs[0]["catalog_properties"]
+        self.assertEqual(spark["catalog-impl"], "org.apache.iceberg.aws.glue.GlueCatalog")
+        self.assertEqual((spark["client.region"], spark["glue.endpoint"]), ("eu-west-1", "http://127.0.0.1:5001"))
+        self.assertEqual(jobs[1]["catalog_properties"]["glue.region"], "eu-west-1")
+
+    def test_iceberg_manifest_checks_rows_and_the_evolved_split(self) -> None:
+        layout_module = load_script_module("parquet_layout", TPC_PARQUET_LAYOUT)
+        iceberg = load_script_module("tpc_iceberg_fixture_manifest", TPC_ICEBERG_FIXTURE)
+        layouts = (layout_module.TableLayout("lineitem", ()), layout_module.TableLayout("region", ()))
+        with tempfile.TemporaryDirectory(prefix="algeon_iceberg_manifest.") as tmp:
+            source_dir = Path(tmp)
+            pq.write_table(pa.table({"l_orderkey": pa.array(range(1, 101), pa.int64())}), source_dir / "lineitem.parquet", row_group_size=40)
+            pq.write_table(pa.table({"r_regionkey": pa.array(range(5), pa.int64())}), source_dir / "region.parquet")
+            (source_dir / "_generation.json").write_text(json.dumps({
+                "layout": "single_file_per_table_unsorted", "scale_factor": 1, "writer": "tpchgen-rs",
+                "tables": [{"name": "lineitem"}, {"name": "region"}],
+            }))
+            source = iceberg.read_source(source_dir, layouts)
+            evolution = iceberg.evolution_plan(source_dir)
+        self.assertEqual((evolution["source_min"], evolution["source_max"], evolution["threshold"]), (1, 100, 50))
+
+        def data_file(rows: int, columns: list[str], split: tuple[int, int] | None = None) -> dict:
+            footer = {"rows": rows, "row_groups": 1, "created_by": "parquet-mr version 1.16.0 (build abc)", "columns": columns}
+            if split is not None:
+                footer["split_min"], footer["split_max"] = split
+            return {"path": f"s3://b/{len(columns)}-{rows}", "size": 1000 + rows, "record_count": rows, "footer": footer}
+
+        def table(snapshots: list[int], files: list[dict], scan: dict, last_field: str) -> dict:
+            return {
+                "metadata_location": "s3://b/m.json", "format_version": 2, "properties": {}, "schema_id": len(snapshots) - 1,
+                "current_snapshot_id": snapshots[-1], "delete_files": 0, "data_files": files, "scan": scan,
+                "snapshots": [{"snapshot_id": s, "operation": "append"} for s in snapshots],
+                "schema": [{"id": 17, "name": last_field, "type": "int", "required": False}],
+            }
+
+        added = evolution["added_column"]["name"]
+        inspected = {
+            "reader": "pyiceberg", "pyiceberg_version": "0", "pyarrow_version": "0",
+            "tables": {
+                "lineitem": table(
+                    [11, 12],
+                    [data_file(50, ["l_orderkey"], (1, 50)), data_file(50, ["l_orderkey", added], (51, 100))],
+                    {"rows": 100, "added_column_nulls": 50, "rows_at_or_below_threshold": 50},
+                    added,
+                ),
+                "region": table([21], [data_file(5, ["r_regionkey"])], {"rows": 5}, "r_regionkey"),
+            },
+        }
+        spark_result = {"spark_version": "4.0.1", "tables": {
+            name: {"snapshots": [{"snapshot_id": s["snapshot_id"]} for s in entry["snapshots"]]}
+            for name, entry in inspected["tables"].items()
+        }}
+        catalog = iceberg.IcebergCatalog(kind="rest", uri="http://127.0.0.1:8181")
+        assemble = {"source": source, "catalog": catalog, "namespace": "ns", "spark_master": "local[2]", "spark_result": spark_result,
+                    "evolution": evolution, "expected_rows": {"lineitem": 100, "region": 5}}
+        manifest = iceberg.assemble_manifest(inspected=inspected, **assemble)
+        lineitem = manifest["tables"][0]
+        self.assertEqual((lineitem["data_files"], lineitem["rows"], lineitem["row_groups"], lineitem["data_bytes"]), (2, 100, 2, 2100))
+        self.assertEqual((manifest["evolution"]["first_append"], manifest["evolution"]["second_append"]),
+                         ({"data_files": 1, "rows": 50}, {"data_files": 1, "rows": 50}))
+        self.assertEqual((manifest["parquet_java_version"], manifest["source"]["tables"]["lineitem"]["row_groups"]), ("1.16.0", 3))
+
+        with self.assertRaisesRegex(RuntimeError, "region has 5 rows, expected 6"):
+            iceberg.assemble_manifest(inspected=inspected, **{**assemble, "expected_rows": {"lineitem": 100, "region": 6}})
+        cases = [
+            ("files do not split at l_orderkey = 50", lambda t: t["data_files"][1]["footer"].update(split_min=50)),
+            ("read 49 NULL", lambda t: t["scan"].update(added_column_nulls=49)),
+            ("scanned 99 rows of lineitem", lambda t: t["scan"].update(rows=99)),
+            ("Spark committed", lambda t: t["snapshots"].pop(0)),
+        ]
+        for message, corrupt in cases:
+            with self.subTest(message=message):
+                broken = json.loads(json.dumps(inspected))
+                corrupt(broken["tables"]["lineitem"])
+                with self.assertRaisesRegex(RuntimeError, message):
+                    iceberg.assemble_manifest(inspected=broken, **assemble)
 
     def test_fixture_router_calls_generate_raw_without_verification_dependency(self) -> None:
         with tempfile.TemporaryDirectory(prefix="algeon_fixture_router.") as tmp:

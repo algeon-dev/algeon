@@ -9,6 +9,8 @@
 # Usage:
 #   bash scripts/dev/bench_one.sh tpch q06
 #   bash scripts/dev/bench_one.sh tpch q06,q12 --scale 10
+#   bash scripts/dev/bench_one.sh tpch all --iceberg-config server.toml \
+#       --iceberg-schema rest.tpch_sf1
 #   bash scripts/dev/bench_one.sh tpcds q42 --engine native_gpu
 #   bash scripts/dev/bench_one.sh tpcds q42 --engine cpu_datafusion
 #   bash scripts/dev/bench_one.sh {tpch|tpcds} --help
@@ -36,6 +38,14 @@
 #   --explore                   open the resulting TSV in visidata for a
 #                               full-column interactive look (needs a terminal)
 #   --parquet-dir PATH          override dataset auto-detection
+#   --iceberg-config PATH       tpch only: read the tables from an Iceberg
+#                               catalog configured by this Algeon server TOML
+#                               file ([s3] and [[iceberg.catalogs]]); needs
+#                               --iceberg-schema and excludes --parquet-dir
+#   --iceberg-schema C.NS       tpch only: catalog name and namespace of the
+#                               eight tables; --scale declares their scale.
+#                               Export ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR
+#                               to check each answer against local Parquet
 #   --out PATH                  TSV output path (default: /tmp/bench-one/...)
 #   --dev                       use the dev (debug) profile; it compiles faster, but
 #                               its timings are meaningless for tuning (default: release)
@@ -44,7 +54,8 @@
 #
 # Dataset auto-detection order: --parquet-dir, $ALGEON_PARQUET_DIR,
 # /scratch/<tpch|tpcds>/sf<scale>/parquet, then the in-repo fixture root.
-# A dataset's _generation.json manifest is copied next to the TSV.
+# A dataset's _generation.json manifest is copied next to the TSV. An Iceberg
+# run skips auto-detection and unsets ALGEON_PARQUET_DIR.
 # Set ALGEON_BENCH_ONE_NO_ENV=1 to skip sourcing env.sh.
 
 set -euo pipefail
@@ -71,6 +82,8 @@ ITERATIONS_FLAG=""
 ENGINE_FLAG=""
 WIDTH_FLAG=""
 PARQUET_DIR_FLAG=""
+ICEBERG_CONFIG_FLAG=""
+ICEBERG_SCHEMA_FLAG=""
 OUT_FLAG=""
 NO_REVIEW=0
 NO_PRETTY=0
@@ -95,6 +108,10 @@ while [[ $# -gt 0 ]]; do
         --dev) DEV_PROFILE=1; shift ;;
         --parquet-dir) PARQUET_DIR_FLAG="${2:?missing value for --parquet-dir}"; shift 2 ;;
         --parquet-dir=*) PARQUET_DIR_FLAG="${1#*=}"; shift ;;
+        --iceberg-config) ICEBERG_CONFIG_FLAG="${2:?missing value for --iceberg-config}"; shift 2 ;;
+        --iceberg-config=*) ICEBERG_CONFIG_FLAG="${1#*=}"; shift ;;
+        --iceberg-schema) ICEBERG_SCHEMA_FLAG="${2:?missing value for --iceberg-schema}"; shift 2 ;;
+        --iceberg-schema=*) ICEBERG_SCHEMA_FLAG="${1#*=}"; shift ;;
         --out) OUT_FLAG="${2:?missing value for --out}"; shift 2 ;;
         --out=*) OUT_FLAG="${1#*=}"; shift ;;
         --no-review) NO_REVIEW=1; shift ;;
@@ -132,6 +149,26 @@ fi
 if [[ "${NO_PRETTY}" -eq 1 && "${WORKLOAD}" != "tpch" ]]; then
     echo "ERROR: --no-pretty is tpch-only" >&2
     exit 2
+fi
+ICEBERG=0
+if [[ -n "${ICEBERG_CONFIG_FLAG}" || -n "${ICEBERG_SCHEMA_FLAG}" ]]; then
+    if [[ "${WORKLOAD}" != "tpch" ]]; then
+        echo "ERROR: --iceberg-config and --iceberg-schema are tpch-only" >&2
+        exit 2
+    fi
+    if [[ -z "${ICEBERG_CONFIG_FLAG}" || -z "${ICEBERG_SCHEMA_FLAG}" ]]; then
+        echo "ERROR: pass both --iceberg-config and --iceberg-schema, or neither" >&2
+        exit 2
+    fi
+    if [[ -n "${PARQUET_DIR_FLAG}" ]]; then
+        echo "ERROR: --parquet-dir and --iceberg-config select two data sources; pass one" >&2
+        exit 2
+    fi
+    if [[ ! -f "${ICEBERG_CONFIG_FLAG}" ]]; then
+        echo "ERROR: Iceberg server config not found: ${ICEBERG_CONFIG_FLAG}" >&2
+        exit 1
+    fi
+    ICEBERG=1
 fi
 
 # Flag wins, else already-exported env, else default.
@@ -265,24 +302,34 @@ resolve_vd() {
     fi
 }
 
-PARQUET_DIR="$(resolve_parquet_dir "${WORKLOAD}" "${SCALE}")" || exit 2
-if [[ ! -d "${PARQUET_DIR}" ]]; then
-    echo "ERROR: parquet dir not found: ${PARQUET_DIR}" >&2
-    echo "       Generate it (fixture/fixture.sh ${WORKLOAD} generate --scale ${SCALE}) or pass --parquet-dir PATH" >&2
-    exit 1
+if [[ "${ICEBERG}" -eq 1 ]]; then
+    # The bench rejects ALGEON_PARQUET_DIR beside an Iceberg source.
+    unset ALGEON_PARQUET_DIR
+    export ALGEON_TPCH_BENCH_ICEBERG_CONFIG="${ICEBERG_CONFIG_FLAG}"
+    export ALGEON_TPCH_BENCH_ICEBERG_SCHEMA="${ICEBERG_SCHEMA_FLAG}"
+    PARQUET_DIR=""
+else
+    PARQUET_DIR="$(resolve_parquet_dir "${WORKLOAD}" "${SCALE}")" || exit 2
+    if [[ ! -d "${PARQUET_DIR}" ]]; then
+        echo "ERROR: parquet dir not found: ${PARQUET_DIR}" >&2
+        echo "       Generate it (fixture/fixture.sh ${WORKLOAD} generate --scale ${SCALE}) or pass --parquet-dir PATH" >&2
+        exit 1
+    fi
+    if ! compgen -G "${PARQUET_DIR}/*.parquet" > /dev/null; then
+        echo "ERROR: no *.parquet files in ${PARQUET_DIR}" >&2
+        exit 1
+    fi
+    export ALGEON_PARQUET_DIR="${PARQUET_DIR}"
 fi
-if ! compgen -G "${PARQUET_DIR}/*.parquet" > /dev/null; then
-    echo "ERROR: no *.parquet files in ${PARQUET_DIR}" >&2
-    exit 1
-fi
-export ALGEON_PARQUET_DIR="${PARQUET_DIR}"
 
 if [[ "${WORKLOAD}" == "tpch" ]]; then
     BIN="native_tpch_benchmark"
     export ALGEON_TPCH_BENCH_QUERY_IDS="${QUERIES}"
     export ALGEON_TPCH_BENCH_DATASET_MODE="sf${SCALE}_external"
-    export ALGEON_TPCH_SCALE_FACTOR="${ALGEON_TPCH_SCALE_FACTOR:-sf${SCALE}}"
-    export ALGEON_TPCH_GENERATION_COMMAND="${ALGEON_TPCH_GENERATION_COMMAND:-fixture/fixture.sh tpch generate --scale ${SCALE}}"
+    if [[ "${ICEBERG}" -eq 0 ]]; then
+        export ALGEON_TPCH_SCALE_FACTOR="${ALGEON_TPCH_SCALE_FACTOR:-sf${SCALE}}"
+        export ALGEON_TPCH_GENERATION_COMMAND="${ALGEON_TPCH_GENERATION_COMMAND:-fixture/fixture.sh tpch generate --scale ${SCALE}}"
+    fi
     export ALGEON_TPCH_BENCH_WARMUPS="${WARMUPS}"
     export ALGEON_TPCH_BENCH_ITERATIONS="${ITERATIONS}"
     NEEDS_LOCK=1
@@ -311,7 +358,7 @@ mkdir -p "$(dirname "${TSV_OUT}")"
 STDERR_LOG="${TSV_OUT}.stderr.log"
 GENERATION_MANIFEST="${PARQUET_DIR}/_generation.json"
 GENERATION_OUT=""
-if [[ -f "${GENERATION_MANIFEST}" ]]; then
+if [[ -n "${PARQUET_DIR}" && -f "${GENERATION_MANIFEST}" ]]; then
     GENERATION_OUT="${TSV_OUT}.generation.json"
 fi
 
@@ -334,7 +381,14 @@ fi
 echo "workload:       ${WORKLOAD} (bin: ${BIN})"
 echo "profile:        ${PROFILE}"
 echo "queries:        ${QUERIES}"
-echo "parquet:        ${ALGEON_PARQUET_DIR}"
+if [[ "${ICEBERG}" -eq 1 ]]; then
+    echo "iceberg:        ${ALGEON_TPCH_BENCH_ICEBERG_SCHEMA} (${ALGEON_TPCH_BENCH_ICEBERG_CONFIG})"
+    if [[ -n "${ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR:-}" ]]; then
+        echo "reference:      ${ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR}"
+    fi
+else
+    echo "parquet:        ${ALGEON_PARQUET_DIR}"
+fi
 echo "warmups/iters:  ${WARMUPS}/${ITERATIONS}"
 if [[ "${WORKLOAD}" == "tpcds" ]]; then
     echo "engine:         ${ENGINE}"
@@ -371,7 +425,14 @@ review_command() {
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "[dry-run] environment this run would export:"
-    if [[ "${WORKLOAD}" == "tpch" ]]; then
+    if [[ "${WORKLOAD}" == "tpch" && "${ICEBERG}" -eq 1 ]]; then
+        echo "  ALGEON_TPCH_BENCH_ICEBERG_CONFIG=${ALGEON_TPCH_BENCH_ICEBERG_CONFIG}"
+        echo "  ALGEON_TPCH_BENCH_ICEBERG_SCHEMA=${ALGEON_TPCH_BENCH_ICEBERG_SCHEMA}"
+        echo "  ALGEON_TPCH_BENCH_QUERY_IDS=${QUERIES}"
+        echo "  ALGEON_TPCH_BENCH_DATASET_MODE=sf${SCALE}_external"
+        echo "  ALGEON_TPCH_BENCH_WARMUPS=${WARMUPS}"
+        echo "  ALGEON_TPCH_BENCH_ITERATIONS=${ITERATIONS}"
+    elif [[ "${WORKLOAD}" == "tpch" ]]; then
         echo "  ALGEON_PARQUET_DIR=${ALGEON_PARQUET_DIR}"
         echo "  ALGEON_TPCH_BENCH_QUERY_IDS=${QUERIES}"
         echo "  ALGEON_TPCH_BENCH_DATASET_MODE=sf${SCALE}_external"

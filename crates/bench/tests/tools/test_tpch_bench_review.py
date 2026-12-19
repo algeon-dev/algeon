@@ -278,6 +278,36 @@ class TpchBenchReviewTest(unittest.TestCase):
         records, _ = module.summarize({}, rows, 2.0)
         self.assertIn("host_spilled=3.00GiB", module.flagged_detail_text(records[0]))
 
+    def test_reference_mismatch_is_its_own_flagged_class(self) -> None:
+        module = load_module()
+        rows = [
+            make_row(query_id="q01", parity_status="reference_mismatched", cpu_wall_ms="20",
+                     native_wall_ms="5", speedup_vs_cpu="4"),
+            make_row(query_id="q02", parity_status="matched", cpu_wall_ms="20",
+                     native_wall_ms="5", speedup_vs_cpu="4"),
+        ]
+        records, summary = module.summarize({}, rows, 2.0)
+        by_q = {rec["q"]: rec for rec in records}
+        self.assertEqual(by_q["q01"]["cls"], "reference_mismatched")
+        self.assertEqual(by_q["q01"]["flags"], "REF")
+        self.assertFalse(by_q["q01"]["paired"])
+        self.assertIn("reference_mismatched: 1  q01", summary["coverage"])
+        self.assertEqual([rec["q"] for rec in summary["flagged"]], ["q01"])
+
+    def test_iceberg_header_names_catalog_snapshots_and_reference(self) -> None:
+        module = load_module()
+        meta = {
+            "tpch_dataset_scale_factor": "sf1",
+            "tpch_dataset_provenance": "iceberg_catalog",
+            "tpch_dataset_root": "rest.tpch_sf1",
+            "tpch_dataset_table_snapshot_ids": "customer=1,lineitem=2",
+            "tpch_benchmark_reference_parquet_root": "/data/tpch/sf1",
+        }
+        lines = module.header_lines(meta)
+        self.assertIn("source=iceberg_catalog:rest.tpch_sf1 snapshots=customer=1,lineitem=2", lines[0])
+        self.assertNotIn("fingerprint=", lines[0])
+        self.assertEqual(lines[2], "reference: parity also compares each output with DataFusion CPU over /data/tpch/sf1")
+
     def test_tsv_without_planning_boundary_or_split_columns_is_rejected(self) -> None:
         rows = [make_row(query_id="q01", cpu_wall_ms="20", native_wall_ms="5", speedup_vs_cpu="4")]
         old_columns = [c for c in BASE_COLUMNS if c not in

@@ -38,6 +38,8 @@ mod config;
 mod dataset;
 mod errors;
 mod execution;
+#[cfg(feature = "iceberg")]
+mod iceberg_source;
 mod provenance;
 mod reports;
 mod strategy_gate;

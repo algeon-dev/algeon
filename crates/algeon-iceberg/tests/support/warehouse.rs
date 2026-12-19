@@ -22,7 +22,7 @@ use datafusion::{
         array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray},
         datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef},
     },
-    common::{DataFusionError, Result as DataFusionResult},
+    common::Result as DataFusionResult,
     datasource::{physical_plan::FileScanConfig, source::DataSourceExec},
     parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY},
     physical_plan::ExecutionPlan,
@@ -34,7 +34,7 @@ use iceberg::{
     memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder},
     spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, MAIN_BRANCH, ManifestListWriter,
-        ManifestWriterBuilder, NestedField, Operation, PrimitiveType, Schema, Snapshot, Struct, Summary,
+        ManifestWriterBuilder, NestedField, Operation, PrimitiveType, Schema, Snapshot, Struct, Summary, TableMetadata,
         TableMetadataBuilder, Type, UnboundPartitionSpec,
     },
     table::Table,
@@ -106,6 +106,68 @@ impl Warehouse {
         transaction.commit(self.catalog.as_ref()).await.unwrap()
     }
 
+    pub(crate) async fn commit_schema(&self, table: &Table, schema: Schema) -> Table {
+        let metadata = TableMetadataBuilder::new_from_metadata(table.metadata().clone(), None)
+            .add_current_schema(schema)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let location = write_metadata(table, &metadata).await;
+        self.catalog.drop_table(table.identifier()).await.unwrap();
+        self.catalog.register_table(table.identifier(), location).await.unwrap();
+        let updated = self.catalog.load_table(table.identifier()).await.unwrap();
+        assert_eq!(updated.metadata().current_snapshot_id(), table.metadata().current_snapshot_id());
+        assert_ne!(updated.metadata().current_schema_id(), table.metadata().current_schema_id());
+        updated
+    }
+
+    /// Field 2 changed from required `amount` to optional `value_now`.
+    /// Only the second layout contains the new `amount` (field 3).
+    pub(crate) async fn mixed_layouts(&self, name: &str, reverse: bool) {
+        let long = Type::Primitive(PrimitiveType::Long);
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", long.clone()).into(),
+                NestedField::optional(2, "value_now", long.clone()).into(),
+                NestedField::optional(3, "amount", long).into(),
+            ])
+            .build()
+            .unwrap();
+        let table = self.create_table(name, schema, None, HashMap::new()).await;
+        let old = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                field_with_id("id", DataType::Int64, false, 1),
+                field_with_id("amount", DataType::Int64, false, 2),
+            ])),
+            vec![Arc::new(Int64Array::from(vec![101, 102])), Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .unwrap();
+        let new = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                field_with_id("amount", DataType::Int64, true, 3),
+                field_with_id("id", DataType::Int64, false, 1),
+                field_with_id("value_now", DataType::Int64, true, 2),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(50), None])),
+                Arc::new(Int64Array::from(vec![103, 104])),
+                Arc::new(Int64Array::from(vec![Some(1), None])),
+            ],
+        )
+        .unwrap();
+        let mut files = Vec::new();
+        for (index, batch) in [old, new].iter().enumerate() {
+            let path = self.local_path(&format!("{name}-{index}.parquet"));
+            let size = write_parquet(path.as_ref(), batch);
+            files.push(data_file(&format!("file://{path}"), size, 2).build().unwrap());
+        }
+        if reverse {
+            files.reverse();
+        }
+        self.append(&table, files).await;
+    }
+
     /// Registers table `name`: `table` plus a snapshot whose delete manifest
     /// holds one position delete for the data file at `target`. Iceberg's
     /// transactions cannot commit delete files, so the manifest, manifest
@@ -164,13 +226,8 @@ impl Warehouse {
             .build()
             .unwrap()
             .metadata;
-        let location = MetadataLocation::from_str(table.metadata_location().unwrap())
-            .unwrap()
-            .with_next_version()
-            .try_with_new_metadata(&new_metadata)
-            .unwrap();
-        new_metadata.write_to(file_io, &location).await.unwrap();
-        self.catalog.register_table(&Self::ident(name), location.to_string()).await.unwrap()
+        let location = write_metadata(table, &new_metadata).await;
+        self.catalog.register_table(&Self::ident(name), location).await.unwrap()
     }
 
     /// A path under the warehouse directory for a hand-written file.
@@ -190,6 +247,16 @@ impl Warehouse {
         let provider = IcebergCatalogProvider::try_new(Arc::clone(&self.catalog), None).await.unwrap();
         ctx.register_catalog("iceberg", Arc::new(provider));
     }
+}
+
+async fn write_metadata(table: &Table, metadata: &TableMetadata) -> String {
+    let location = MetadataLocation::from_str(table.metadata_location().unwrap())
+        .unwrap()
+        .with_next_version()
+        .try_with_new_metadata(metadata)
+        .unwrap();
+    metadata.write_to(table.file_io(), &location).await.unwrap();
+    location.to_string()
 }
 
 /// `id long required, name string optional, year int optional`.
@@ -331,10 +398,6 @@ impl Failure {
 
 pub(crate) async fn plan_failure(ctx: &SessionContext, sql: &str) -> Failure {
     let error = plan(ctx, sql).await.expect_err("planning must fail");
-    failure(&error)
-}
-
-pub(crate) fn failure(error: &DataFusionError) -> Failure {
     let error: &AlgeonError = error.find_algeon_error().unwrap_or_else(|| panic!("not an Algeon error: {error}"));
     Failure {
         code: error.code(),

@@ -23,8 +23,10 @@ TPCHGEN_MANIFEST = {
 }
 
 
-def tpch_tsv(query, *, parity="matched", samples=5, fingerprint="output-fnv1a64:1", rows=10):
+def tpch_tsv(query, *, parity="matched", samples=5, fingerprint="output-fnv1a64:1", rows=10,
+             provenance="external_parquet_root"):
     preamble = {
+        "tpch_dataset_provenance": provenance,
         "tpch_benchmark_warmups": 1,
         "tpch_benchmark_iterations": 5,
         "tpch_benchmark_wall_time_fields": "per_measured_iteration_median",
@@ -70,6 +72,13 @@ class CheckTests(unittest.TestCase):
     def test_a_mismatched_row_blocks_publication(self):
         self.write_dataset("sf100", q09={"parity": "mismatched"})
         self.assertEqual(DRIVER.check_tpch_dataset("sf100"), ["q09: parity_status=mismatched, expected matched"])
+
+    def test_an_iceberg_run_blocks_publication(self):
+        self.write_dataset("sf100", q05={"provenance": "iceberg_catalog"})
+        self.assertEqual(
+            DRIVER.check_tpch_dataset("sf100"),
+            ["q05: tpch_dataset_provenance=iceberg_catalog, expected external_parquet_root"],
+        )
 
     def test_a_sample_count_other_than_five_blocks_publication(self):
         self.write_dataset("sf100", q03={"samples": 4})

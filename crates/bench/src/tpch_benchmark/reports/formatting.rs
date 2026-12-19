@@ -7,11 +7,14 @@ use algeon_datafusion::native_report::{
 };
 
 use super::{
-    CapabilityDecisionRow, MetricsSet, NativeAggregateStrategyMetricRow, NativeCapabilityCompiledGraphDiagnostics,
-    NativeDynamicFilterRuntimeMetricRow, NativeGraphRuntimeMetricRow, NativeJoinStrategyMetricRow,
-    NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow, NativeTpchMemoryPolicy, TpchDatasetMetadata,
+    BenchmarkDatasetMetadata, CapabilityDecisionRow, MetricsSet, NativeAggregateStrategyMetricRow,
+    NativeCapabilityCompiledGraphDiagnostics, NativeDynamicFilterRuntimeMetricRow, NativeGraphRuntimeMetricRow,
+    NativeJoinStrategyMetricRow, NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow, NativeTpchMemoryPolicy,
+    TpchDatasetMetadata,
 };
 use crate::report_workload::RelationalExecutionSelection;
+#[cfg(feature = "iceberg")]
+use crate::tpch_benchmark::iceberg_source::IcebergDatasetMetadata;
 
 pub(super) fn write_native_execution_policy_metadata(
     output: &mut String,
@@ -59,7 +62,42 @@ pub(super) fn write_native_memory_policy_metadata(
     push_line(output, format_args!("# tpch_benchmark_native_runtime_policy=shared_per_benchmark_run"));
 }
 
-pub(super) fn write_tpch_dataset_metadata(output: &mut String, metadata: &TpchDatasetMetadata) {
+pub(super) fn write_benchmark_dataset_metadata(output: &mut String, metadata: &BenchmarkDatasetMetadata) {
+    match metadata {
+        BenchmarkDatasetMetadata::Parquet(metadata) => write_tpch_dataset_metadata(output, metadata),
+        #[cfg(feature = "iceberg")]
+        BenchmarkDatasetMetadata::Iceberg(metadata) => write_iceberg_dataset_metadata(output, metadata),
+    }
+}
+
+/// The Parquet header lines whose values the catalog provides, under the same
+/// keys, plus the snapshot of each table. A catalog has no generation
+/// command, fingerprint or row-group count, so those lines are omitted.
+#[cfg(feature = "iceberg")]
+fn write_iceberg_dataset_metadata(output: &mut String, metadata: &IcebergDatasetMetadata) {
+    push_line(output, format_args!("# tpch_dataset_root={}", metadata_value(&metadata.root())));
+    push_line(output, format_args!("# tpch_dataset_scale_factor={}", metadata.scale_factor.as_str()));
+    push_line(output, format_args!("# tpch_dataset_provenance=iceberg_catalog"));
+    push_line(output, format_args!("# tpch_dataset_table_count={}", metadata.tables.len()));
+    push_line(output, format_args!("# tpch_dataset_file_count={}", metadata.file_count()));
+    push_line(output, format_args!("# tpch_dataset_total_rows={}", metadata.total_rows()));
+    push_line(output, format_args!("# tpch_dataset_total_bytes={}", metadata.total_bytes()));
+    push_line(
+        output,
+        format_args!("# tpch_dataset_table_file_counts={}", metadata.table_map(|table| table.file_count)),
+    );
+    push_line(output, format_args!("# tpch_dataset_table_row_counts={}", metadata.table_map(|table| table.row_count)));
+    push_line(output, format_args!("# tpch_dataset_table_byte_sizes={}", metadata.table_map(|table| table.byte_size)));
+    push_line(
+        output,
+        format_args!(
+            "# tpch_dataset_table_snapshot_ids={}",
+            metadata.table_map(|table| table.snapshot_id.map_or_else(|| "none".to_string(), |id| id.to_string()))
+        ),
+    );
+}
+
+fn write_tpch_dataset_metadata(output: &mut String, metadata: &TpchDatasetMetadata) {
     push_line(output, format_args!("# tpch_dataset_root={}", metadata.root.display()));
     push_line(output, format_args!("# tpch_dataset_scale_factor={}", metadata_value(&metadata.scale_factor)));
     push_line(output, format_args!("# tpch_dataset_provenance={}", metadata_value(&metadata.provenance)));

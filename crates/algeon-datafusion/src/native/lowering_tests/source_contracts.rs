@@ -45,6 +45,29 @@ fn pushed_down_parquet_predicate_with_filter_is_reader_pushdown() {
 }
 
 #[test]
+fn pruning_and_reader_predicates_follow_a_scan_alias_that_shadows_another_column() {
+    let dir = unique_temp_dir("algeon-datafusion-native-lowering-scan-alias");
+    let path = dir.join("input.parquet");
+    write_numeric_parquet_file(&path);
+    for (scan, pushed) in [(parquet_scan(&path), false), (parquet_scan_with_pushed_down_predicate(&path), true)] {
+        let projection = ProjectionExec::try_new(
+            vec![(col("payload", &scan.schema()).unwrap(), "key".to_string())],
+            Arc::clone(&scan),
+        )
+        .unwrap();
+        let scan = scan.try_swapping_with_projection(&projection).unwrap().unwrap();
+        let plan = filtered_payload_scan(scan, "key", 10);
+        let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
+        assert_eq!(result.selected_count(), 1, "{:?}", result.report.outcomes());
+        let source = native_local_parquet_source(result.selected_plan());
+        assert_eq!(source.read_columns, ["payload"]);
+        assert_eq!(source.files[0].row_groups, None);
+        assert_eq!(source.reader_predicate.is_some(), pushed);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn reader_pushdown_covered_filter_keeps_frontend_projection_order_after_reordered_source_read() {
     let dir = unique_temp_dir("algeon-datafusion-native-lowering-source-order");
     let path = dir.join("input.parquet");

@@ -147,6 +147,29 @@ fn parity_applies_float_tolerance_only_to_float_values() {
 }
 
 #[test]
+fn parity_checks_both_outputs_against_the_reference() {
+    let output = |values: &[i32]| measurement(order_by(&[0]), vec![int_batch(values)]);
+    let (expected, wrong) = (output(&[1, 2]), output(&[1, 3]));
+    let check = |cpu_skipped| validation::ParityCheck {
+        tolerance: DEFAULT_PARITY_FLOAT_TOLERANCE,
+        reference: Some(&expected),
+        cpu_skipped,
+    };
+    let status = |cpu: Option<&execution::QueryMeasurement>, native, cpu_skipped| {
+        validation::parity_status(cpu, Some(native), &check(cpu_skipped))
+    };
+
+    assert_eq!(status(Some(&expected), &expected, false), validation::ParityStatus::Matched);
+    // CPU and native agree with each other, not with the reference.
+    assert_eq!(status(Some(&wrong), &wrong, false), validation::ParityStatus::ReferenceMismatched);
+    assert_eq!(status(Some(&wrong), &expected, false), validation::ParityStatus::Mismatched);
+    // With the CPU skipped, the reference decides the native output alone.
+    assert_eq!(status(None, &expected, true), validation::ParityStatus::Matched);
+    assert_eq!(status(None, &wrong, true), validation::ParityStatus::ReferenceMismatched);
+    assert_eq!(status(None, &expected, false), validation::ParityStatus::CpuFailed);
+}
+
+#[test]
 fn parity_does_not_match_values_of_a_type_it_cannot_compare() {
     // Different Time64 values must not count as matched just because the comparator has no
     // canonical form for the type.
@@ -198,7 +221,11 @@ fn key_value_fingerprint(order_key_columns: &[usize], rows: &[(i32, &str)]) -> S
 }
 
 fn parity(cpu: execution::QueryMeasurement, native: execution::QueryMeasurement) -> validation::ParityStatus {
-    validation::parity_status(Some(&cpu), Some(&native), DEFAULT_PARITY_FLOAT_TOLERANCE)
+    validation::parity_status(
+        Some(&cpu),
+        Some(&native),
+        &validation::ParityCheck::without_reference(DEFAULT_PARITY_FLOAT_TOLERANCE),
+    )
 }
 
 fn single_batch_parity(cpu: &RecordBatch, native: &RecordBatch) -> validation::ParityStatus {

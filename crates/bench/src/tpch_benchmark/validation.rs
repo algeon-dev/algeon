@@ -13,6 +13,9 @@ pub(super) enum ParityStatus {
     NotRun,
     Matched,
     Mismatched,
+    /// CPU and native agree, or CPU was skipped, but an output differs from
+    /// the reference answer.
+    ReferenceMismatched,
     CpuFailed,
     NativeFailed,
 }
@@ -23,41 +26,85 @@ impl ParityStatus {
             Self::NotRun => "not_run",
             Self::Matched => "matched",
             Self::Mismatched => "mismatched",
+            Self::ReferenceMismatched => "reference_mismatched",
             Self::CpuFailed => "cpu_failed",
             Self::NativeFailed => "native_failed",
         }
     }
 }
 
+/// What a row's outputs are compared with.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ParityCheck<'a> {
+    pub(super) tolerance: ParityFloatTolerance,
+    /// Output of the reference run over local Parquet; `None` when the run
+    /// checks no reference.
+    pub(super) reference: Option<&'a execution::QueryMeasurement>,
+    /// `ALGEON_TPCH_BENCH_SKIP_CPU` skipped the CPU run, so a reference
+    /// alone decides the native output's status.
+    pub(super) cpu_skipped: bool,
+}
+
+#[cfg(test)]
+impl ParityCheck<'_> {
+    pub(super) const fn without_reference(tolerance: ParityFloatTolerance) -> Self {
+        Self { tolerance, reference: None, cpu_skipped: false }
+    }
+}
+
 /// Compares the last measured CPU and native outputs value by value under the
-/// CPU query's ORDER BY. Float32 and Float64 values match within `tolerance`;
-/// every other value must be equal. An output that cannot be compared counts
-/// as mismatched.
+/// CPU query's ORDER BY, then each of them with the reference output when
+/// `check` has one. `Matched` means every compared pair matches. With the CPU
+/// skipped, a reference decides the native output alone. Float32 and Float64
+/// values match within the tolerance; every other value must be equal. An
+/// output that cannot be compared counts as mismatched.
 pub(super) fn parity_status(
     cpu: Option<&execution::QueryMeasurement>,
     native: Option<&execution::QueryMeasurement>,
-    tolerance: ParityFloatTolerance,
+    check: &ParityCheck<'_>,
 ) -> ParityStatus {
+    let matches_reference = |output: &execution::QueryMeasurement| {
+        check.reference.is_none_or(|reference| outputs_match(reference, output, check.tolerance))
+    };
     match (cpu, native) {
         (Some(cpu), Some(native)) => {
-            let comparison = compare_record_batches_with_ordering(
-                &cpu.output.schema,
-                &cpu.output.batches,
-                &native.output.schema,
-                &native.output.batches,
-                &cpu.output.row_ordering,
-                tolerance,
-            );
-            if comparison.status == AdapterParityStatus::Matched {
+            if !outputs_match(cpu, native, check.tolerance) {
+                ParityStatus::Mismatched
+            } else if matches_reference(cpu) && matches_reference(native) {
                 ParityStatus::Matched
             } else {
-                ParityStatus::Mismatched
+                ParityStatus::ReferenceMismatched
+            }
+        },
+        (None, Some(native)) if check.cpu_skipped && check.reference.is_some() => {
+            if matches_reference(native) {
+                ParityStatus::Matched
+            } else {
+                ParityStatus::ReferenceMismatched
             }
         },
         (None, Some(_)) => ParityStatus::CpuFailed,
         (Some(_), None) => ParityStatus::NativeFailed,
         (None, None) => ParityStatus::NotRun,
     }
+}
+
+/// Whether `actual` matches `expected` under the ORDER BY of `expected`.
+fn outputs_match(
+    expected: &execution::QueryMeasurement,
+    actual: &execution::QueryMeasurement,
+    tolerance: ParityFloatTolerance,
+) -> bool {
+    compare_record_batches_with_ordering(
+        &expected.output.schema,
+        &expected.output.batches,
+        &actual.output.schema,
+        &actual.output.batches,
+        &expected.output.row_ordering,
+        tolerance,
+    )
+    .status
+        == AdapterParityStatus::Matched
 }
 
 /// Row order the query's top-level ORDER BY fixes, read from the SQL planner's

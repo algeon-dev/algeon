@@ -7,9 +7,9 @@
 //! server in process the way the `algeon_server` launcher does with the
 //! `iceberg` feature, and checks the catalogs through a Flight SQL client:
 //! the catalog, namespace and table listings, a native aggregate over a
-//! REST table and a Glue table, and the rejection of a snapshot with a
-//! position-delete file. Every namespace, table and object it wrote is
-//! removed at the end.
+//! REST table and a Glue table, metadata-only schema changes and the
+//! rejection of a position-delete file. Every namespace, table and object
+//! it wrote is removed at the end.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -33,7 +33,7 @@ use algeon_datafusion::{
 use algeon_iceberg::{connect_catalog, register_iceberg_catalogs};
 use arrow::{
     array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray},
-    compute::cast,
+    compute::{cast, concat_batches},
     datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef},
 };
 use arrow_flight::{
@@ -51,7 +51,7 @@ use iceberg::{
         TableMetadataBuilder, Type,
     },
     table::Table,
-    transaction::{ApplyTransactionAction, Transaction},
+    transaction::{AddColumn, ApplyTransactionAction, Transaction},
     writer::{
         IcebergWriter, IcebergWriterBuilder,
         base_writer::data_file_writer::DataFileWriterBuilder,
@@ -116,7 +116,7 @@ pub async fn run(args: Vec<String>) -> E2eResult<()> {
     let mut written = Written::default();
     let result = async {
         write_tables(&rest, &glue, &namespace, &mut written).await?;
-        serve_and_check(config, &namespace).await
+        serve_and_check(config, &namespace, rest.as_ref()).await
     }
     .await;
     let cleanup = remove(written).await;
@@ -132,8 +132,8 @@ fn print_usage() {
     println!(
         "Usage: iceberg-local-e2e\n\n\
          Writes Iceberg tables through a REST catalog and a Glue catalog, serves both from an in-process\n\
-         Flight SQL server in native_required mode, checks the listings, two native aggregates and the\n\
-         rejection of a snapshot with a position-delete file, and removes what it wrote. It needs the\n\
+         Flight SQL server in native_required mode, checks listings, native aggregates, metadata-only\n\
+         schema changes and position-delete rejection, and removes what it wrote. It needs the\n\
          services of crates/tools/fixtures/iceberg-local/compose.yaml: RustFS at {S3_ENDPOINT}, the REST\n\
          catalog at {REST_URI} and moto as Glue at {GLUE_ENDPOINT}. S3 and Glue credentials come from the\n\
          default AWS chain.\n\n\
@@ -191,7 +191,7 @@ async fn write_tables(
         return Err(format!("expected {} REST data files, wrote {}", REST_FILES.len(), files.len()).into());
     }
     let target = files[0].file_path().to_string();
-    let rest_events = append(rest, &rest_events, files).await?;
+    let rest_events = append(rest.as_ref(), &rest_events, files).await?;
     let deletes_ident = TableIdent::new(NamespaceIdent::new(namespace.to_string()), DELETES_TABLE.to_string());
     commit_position_delete(rest, &rest_events, &deletes_ident, &target).await?;
     written.tables.push((Arc::clone(rest), deletes_ident));
@@ -199,7 +199,7 @@ async fn write_tables(
 
     let glue_events = create_table(glue, namespace, written).await?;
     let files = write_events(&glue_events, "part-0", GLUE_IDS).await?;
-    append(glue, &glue_events, files).await?;
+    append(glue.as_ref(), &glue_events, files).await?;
     println!("glue table written: {TABLE} (1 data file)");
     Ok(())
 }
@@ -243,10 +243,10 @@ async fn write_events(table: &Table, prefix: &str, ids: std::ops::Range<i64>) ->
     Ok(writer.close().await?)
 }
 
-async fn append(catalog: &Arc<dyn Catalog>, table: &Table, files: Vec<DataFile>) -> E2eResult<Table> {
+async fn append(catalog: &dyn Catalog, table: &Table, files: Vec<DataFile>) -> E2eResult<Table> {
     let transaction = Transaction::new(table);
     let transaction = transaction.fast_append().add_data_files(files).apply(transaction)?;
-    Ok(transaction.commit(catalog.as_ref()).await?)
+    Ok(transaction.commit(catalog).await?)
 }
 
 /// Registers `ident` as `table` plus a snapshot whose delete manifest holds
@@ -371,7 +371,7 @@ async fn remove(written: Written) -> E2eResult<()> {
 /// Builds the server as the launcher does: the backend and shared session
 /// from `config`, the Iceberg catalogs registered on that session, then the
 /// Flight SQL server around both.
-async fn serve_and_check(config: ServerConfig, namespace: &str) -> E2eResult<()> {
+async fn serve_and_check(config: ServerConfig, namespace: &str, rest: &dyn Catalog) -> E2eResult<()> {
     let backend = backend_from_server_config(&config)?;
     let ctx = build_session_context_with_backend(&config, &backend).await?;
     register_iceberg_catalogs(&ctx, &config).await?;
@@ -387,7 +387,7 @@ async fn serve_and_check(config: ServerConfig, namespace: &str) -> E2eResult<()>
         .build()
         .await?;
     let serving = tokio::spawn(server.serve());
-    let checks = check_server(addr, namespace).await;
+    let checks = check_server(addr, namespace, rest).await;
     shutdown.cancel();
     let served = serving.await?;
     checks?;
@@ -395,7 +395,7 @@ async fn serve_and_check(config: ServerConfig, namespace: &str) -> E2eResult<()>
     Ok(())
 }
 
-async fn check_server(addr: SocketAddr, namespace: &str) -> E2eResult<()> {
+async fn check_server(addr: SocketAddr, namespace: &str, rest: &dyn Catalog) -> E2eResult<()> {
     let url = format!("http://{addr}");
     let mut client = connect_with_retry(
         &url,
@@ -469,17 +469,89 @@ async fn check_server(addr: SocketAddr, namespace: &str) -> E2eResult<()> {
     }
 
     let query = format!("SELECT COUNT(*) FROM {REST_CATALOG}.{namespace}.{DELETES_TABLE}");
-    let status = match execute(&mut client, &query).await {
-        Ok(_) => return Err(format!("{query} succeeded; the snapshot has a position-delete file").into()),
+    check_rejection(&mut client, &query, "iceberg_delete_files").await?;
+    check_schema_changes(&mut client, rest, namespace).await
+}
+
+async fn check_schema_changes(
+    client: &mut FlightSqlServiceClient<Channel>,
+    rest: &dyn Catalog,
+    namespace: &str,
+) -> E2eResult<()> {
+    let ident = TableIdent::new(NamespaceIdent::new(namespace.into()), TABLE.into());
+    let table = rest.load_table(&ident).await?;
+    let snapshot = table.metadata().current_snapshot_id();
+    let transaction = Transaction::new(&table);
+    transaction.update_schema().delete_column("val").apply(transaction)?.commit(rest).await?;
+    let dropped = rest.load_table(&ident).await?;
+    let query = format!("SELECT * FROM {REST_CATALOG}.{namespace}.{TABLE} ORDER BY id LIMIT 2");
+    let rows = execute(client, &query).await?;
+    let schema = rows.first().ok_or("no batches after dropping val")?.schema();
+    let expected = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("grp", DataType::Int64, false),
+        ])),
+        vec![Arc::new(Int64Array::from(vec![0, 1])), Arc::new(Int64Array::from(vec![0, 1]))],
+    )?;
+    if concat_batches(&schema, &rows)? != expected {
+        return Err(format!("{query} after dropping val returned {rows:?}").into());
+    }
+
+    let transaction = Transaction::new(&dropped);
+    let column = AddColumn::optional("val", Type::Primitive(PrimitiveType::Long));
+    transaction.update_schema().add_column(column).apply(transaction)?.commit(rest).await?;
+    let replaced = rest.load_table(&ident).await?;
+    if dropped.metadata().current_snapshot_id() != snapshot
+        || replaced.metadata().current_snapshot_id() != snapshot
+        || replaced.metadata().current_schema().field_id_by_name("val") != Some(4)
+    {
+        return Err("expected metadata-only commits replacing val (field 3) with field 4".into());
+    }
+    let query = format!(
+        "SELECT COUNT(*) AS n, COUNT(val) AS present, SUM(val) AS total FROM {REST_CATALOG}.{namespace}.{TABLE}"
+    );
+    let old_rows = REST_FILES.iter().map(|ids| ids.end - ids.start).sum::<i64>();
+    for (count, present, total) in [(old_rows, 0, None), (old_rows + 2, 2, Some(15_003))] {
+        if present != 0 {
+            let files = write_events(&replaced, "replacement", 2500..2502).await?;
+            append(rest, &replaced, files).await?;
+        }
+        let (path, reason, detail) = explain_gpu(client, &query).await?;
+        if path != "native" {
+            return Err(format!("{query} reports {path}, reason {reason}: {detail}").into());
+        }
+        let rows = execute(client, &query).await?;
+        let schema = rows.first().ok_or("no batches after replacing val")?.schema();
+        let expected = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("n", DataType::Int64, false),
+                Field::new("present", DataType::Int64, false),
+                Field::new("total", DataType::Int64, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![count])),
+                Arc::new(Int64Array::from(vec![present])),
+                Arc::new(Int64Array::from(vec![total])),
+            ],
+        )?;
+        if concat_batches(&schema, &rows)? != expected {
+            return Err(format!("{query} returned {rows:?}, expected {expected:?}").into());
+        }
+    }
+    println!("replacement column ok: native NULLs in old files and values in new files");
+    Ok(())
+}
+
+async fn check_rejection(client: &mut FlightSqlServiceClient<Channel>, query: &str, expected: &str) -> E2eResult<()> {
+    let status = match execute(client, query).await {
+        Ok(_) => return Err(format!("{query} succeeded; expected {expected}").into()),
         Err(FlightError::Tonic(status)) => *status,
         Err(other) => return Err(format!("{query} failed without a gRPC status: {other}").into()),
     };
     let code = metadata_value(&status, ERROR_CODE_METADATA_KEY);
     let reason = metadata_value(&status, REASON_METADATA_KEY);
-    if status.code() != Code::Unimplemented
-        || code != Some("unsupported_table_feature")
-        || reason != Some("iceberg_delete_files")
-    {
+    if status.code() != Code::Unimplemented || code != Some("unsupported_table_feature") || reason != Some(expected) {
         return Err(format!(
             "{query} failed with {:?}, {ERROR_CODE_METADATA_KEY}={code:?}, {REASON_METADATA_KEY}={reason:?}: {}",
             status.code(),
@@ -487,7 +559,7 @@ async fn check_server(addr: SocketAddr, namespace: &str) -> E2eResult<()> {
         )
         .into());
     }
-    println!("rest delete-file table rejected ok: UNIMPLEMENTED, unsupported_table_feature, iceberg_delete_files");
+    println!("{query} rejected ok: UNIMPLEMENTED, unsupported_table_feature, {expected}");
     Ok(())
 }
 

@@ -42,43 +42,60 @@ KvikIO reads S3 data files. Iceberg-rust's FileIO reads table metadata,
 manifest lists and manifests using the same endpoint, region and path style.
 In an embedded session, use `AlgeonNativeExecutionConfig::with_s3_storage`.
 
-If the FileIO endpoint differs from `[s3]`, the scan fails with
+If the FileIO endpoint differs from `[s3]`, loading the table fails with
 `iceberg_storage_properties_mismatch`. The same check applies to region and
 path style when both sides set them. Algeon neither requests nor uses
 per-table credentials from the catalog.
 
-Access is read-only. Each scan reloads the current snapshot. A table without a
-snapshot reads as empty. Time travel and metadata tables are unsupported.
+Access is read-only. When planning a query, DataFusion resolves each Iceberg
+table once through the catalog. All scans of that table share its snapshot,
+current schema and manifest cache, even if another writer commits between
+scans. Projection and pruning use that schema even when the latest schema
+change wrote no data. A table without a snapshot reads as empty.
+
+The next query sees new commits. The Flight SQL server also replans prepared
+statements on each execution. In an embedded session, registering an
+`IcebergTableProvider` directly with `SessionContext::register_table` keeps
+the schema and snapshot from provider creation across queries. Create and
+register a new provider to see updates. Time travel and metadata tables are
+unsupported.
 
 The server lists tables and single-level namespaces once at startup. You can
 query a new table by name before it appears in the listings.
 
-Iceberg predicates prune manifests and data files. DataFusion keeps every
-filter in a `FilterExec` above the scan, so filters that cannot convert to
-Iceberg predicates still apply to the rows. The scan is a standard Parquet
-`DataSourceExec` with one whole-file entry per data file, the exact row count
-from the manifest, and each footer placed in the session's file metadata
-cache. Native lowering therefore sees a multi-object `s3://` Parquet scan (see
-[Object storage and libcurl](../design/data-path.mdx#object-storage-and-libcurl)).
-String and binary columns use the view types that a `ListingTable` infers.
-Columns bind by name, after a per-file check that name and Iceberg field id
-(or the table's name mapping) select the same column.
+Iceberg predicates prune manifests and data files. Every filter still applies
+to the rows. For each file the provider resolves top-level columns by Parquet
+field id. Only files without ids use `schema.name-mapping.default`. Renaming
+or reordering a column keeps its values. Dropping `amount` and adding a new
+optional `amount` with a different id and no default gives `NULL` for old
+rows, even when the file still contains the old `amount`.
+
+Files with the same layout and bindings share a standard Parquet scan. Each
+file contributes a whole-file entry, the column statistics of its footer and
+a footer in the session's metadata cache. With
+`datafusion.execution.collect_statistics` set to false a file reports only
+its manifest row count. The scans use physical names and return columns
+in the requested order with current names, types and nullability before
+`UNION ALL` combines their rows. String and binary columns use the view types
+that a `ListingTable` infers. See [Parquet source schema](../design/native-lowering.mdx#parquet-source-schema)
+and [Object storage and libcurl](../design/data-path.mdx#object-storage-and-libcurl).
 
 ### Rejected table features {/* #iceberg-rejections */}
 
 A snapshot that a Parquet scan would read incorrectly fails with
 `unsupported_table_feature`; the
 [error page](./handling-errors.mdx#unsupported-table-feature) lists its
-metadata. The checks run in the provider's scan before native lowering, so
+metadata. The provider checks storage at table load and files during scan
+planning. Both checks run before native lowering, so
 they apply in every execution mode, and no CPU fallback exists.
 
 | `reason` | Raised when |
 | --- | --- |
 | `iceberg_delete_files` | A data file of the snapshot has delete files attached. |
-| `iceberg_field_id_mismatch` | In a file that carries field ids, a column's name and its field id select different file columns, as after a rename. |
-| `iceberg_missing_field_ids` | A file has no field ids and the table has no default name mapping, or the mapping resolves a column to another name than the file uses. |
+| `iceberg_field_id_mismatch` | Top-level field ids are partial or duplicated, a name collision involves an id beyond the table's last assigned id, or a nested field cannot bind by both name and id. |
+| `iceberg_missing_field_ids` | A file without field ids has no default name mapping or the mapping cannot resolve its columns unambiguously. |
 | `iceberg_partition_column_absent` | A file lacks an identity-partition column, whose value Iceberg keeps only in partition data. |
-| `iceberg_required_column_absent` | A file lacks a required column. A missing optional column reads as null. |
+| `iceberg_required_column_absent` | A file lacks a required column or one with a non-null initial default. |
 | `iceberg_encrypted_file` | A data file has encryption key metadata. |
 | `iceberg_non_parquet_file` | A data file is not Parquet. |
 | `iceberg_multiple_buckets` | The data files left after pruning span more than one bucket. |
@@ -90,10 +107,8 @@ Catalog and storage failures keep the existing codes. A missing namespace or
 table is `object_not_found`. Credential and access failures from the catalog or
 metadata storage are `source_unauthenticated` or `source_access_denied`. A
 retryable failure is `source_temporary_failure`, and any other is
-`source_dependency_failure`. A table schema that changes between name
-resolution and the scan fails with `source_temporary_failure`; a data file
-whose size differs from its manifest entry fails with
-`source_dependency_failure`.
+`source_dependency_failure`. A data file whose size differs from its
+manifest entry fails with `source_dependency_failure`.
 
 ## Common flow
 

@@ -7,8 +7,8 @@
 //! data files are read with the session's `[s3]` storage, never with
 //! credentials a catalog returns.
 //!
-//! Snapshots the Parquet scan would read incorrectly (delete files, columns
-//! bound by field id to other names, partition values kept only in
+//! Snapshots the Parquet scan would read incorrectly (delete files, ambiguous
+//! column bindings, partition values kept only in
 //! metadata) fail with `unsupported_table_feature`; there is no other read
 //! path.
 

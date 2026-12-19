@@ -2,9 +2,14 @@ use std::{collections::HashMap, sync::Arc};
 
 use algeon_datafusion::{error::ErrorCode, native_exec::S3SourceStorageProfile};
 use algeon_iceberg::IcebergCatalogProvider;
+use arrow::datatypes::Schema as ArrowSchema;
 use datafusion::prelude::SessionContext;
-use iceberg::spec::{
-    DataFile, DataFileFormat, Literal, Struct, Transform, UnboundPartitionField, UnboundPartitionSpec,
+use iceberg::{
+    spec::{
+        DataFile, DataFileFormat, FormatVersion, Literal, NestedField, PrimitiveType, Struct, Transform, Type,
+        UnboundPartitionField, UnboundPartitionSpec,
+    },
+    transaction::{ApplyTransactionAction, Transaction},
 };
 
 use crate::support::{
@@ -40,7 +45,7 @@ async fn table_with_entries(warehouse: &Warehouse, name: &str, entries: Vec<Data
 }
 
 #[tokio::test]
-async fn a_column_whose_field_id_belongs_to_another_name_is_rejected() {
+async fn an_unassigned_id_cannot_explain_a_name_collision() {
     let warehouse = Warehouse::new().await;
     table_with_written_file(&warehouse, "renamed", Some([1, 9, 3]), HashMap::new()).await;
     let ctx = warehouse.session().await;
@@ -50,6 +55,27 @@ async fn a_column_whose_field_id_belongs_to_another_name_is_rejected() {
     assert_eq!(failure.fact("column"), Some("name"));
     // Columns whose ids agree stay readable.
     assert!(ctx.sql("SELECT id FROM iceberg.ns.renamed").await.unwrap().collect().await.is_ok());
+}
+
+#[tokio::test]
+async fn partial_or_duplicate_ids_cannot_fall_back_to_name_mapping() {
+    let warehouse = Warehouse::new().await;
+    let mapping = r#"[{"field-id":1,"names":["id"]},{"field-id":2,"names":["name"]},{"field-id":3,"names":["year"]}]"#;
+    let ctx = warehouse.session().await;
+    for name in ["partial_ids", "duplicate_ids"] {
+        let properties = HashMap::from([("schema.name-mapping.default".to_string(), mapping.to_string())]);
+        let table = warehouse.create_table(name, people_schema(), None, properties).await;
+        let mut fields = people_arrow_schema(Some([1, 2, 2])).fields().to_vec();
+        if name == "partial_ids" {
+            fields[2] = Arc::clone(&people_arrow_schema(None).fields()[2]);
+        }
+        let batch = people_batch(&Arc::new(ArrowSchema::new(fields)), &[1, 2]);
+        let path = warehouse.local_path(&format!("{name}.parquet"));
+        let size = write_parquet(path.as_ref(), &batch);
+        warehouse.append(&table, vec![data_file(&format!("file://{path}"), size, 2).build().unwrap()]).await;
+        let failure = plan_failure(&ctx, &format!("SELECT id FROM iceberg.ns.{name}")).await;
+        assert_rejected(&failure, name, "iceberg_field_id_mismatch");
+    }
 }
 
 #[tokio::test]
@@ -73,6 +99,36 @@ async fn a_name_mapping_that_resolves_a_column_to_another_name_is_rejected() {
 
     let failure = plan_failure(&ctx, "SELECT name FROM iceberg.ns.mismapped").await;
     assert_rejected(&failure, "mismapped", "iceberg_missing_field_ids");
+
+    let mapping =
+        r#"[{"field-id":1,"names":["id"]},{"field-id":2,"names":["name"]},{"field-id":3,"names":["year","name"]}]"#;
+    let properties = HashMap::from([("schema.name-mapping.default".to_string(), mapping.to_string())]);
+    table_with_written_file(&warehouse, "ambiguous", None, properties).await;
+    let failure = plan_failure(&ctx, "SELECT name FROM iceberg.ns.ambiguous").await;
+    assert_rejected(&failure, "ambiguous", "iceberg_missing_field_ids");
+}
+
+#[tokio::test]
+async fn an_initial_default_must_not_be_replaced_by_null() {
+    let warehouse = Warehouse::new().await;
+    let table = warehouse.create_table("defaults", people_schema(), None, HashMap::new()).await;
+    let table = warehouse.append(&table, write_people(&table, &[1, 2]).await).await;
+    let transaction = Transaction::new(&table);
+    let table = transaction
+        .upgrade_table_version()
+        .set_format_version(FormatVersion::V3)
+        .apply(transaction)
+        .unwrap()
+        .commit(warehouse.catalog.as_ref())
+        .await
+        .unwrap();
+    let bonus =
+        NestedField::optional(4, "bonus", Type::Primitive(PrimitiveType::Long)).with_initial_default(Literal::long(7));
+    warehouse.commit_schema(&table, people_schema().into_builder().with_fields([bonus.into()]).build().unwrap()).await;
+    let ctx = warehouse.session().await;
+    let failure = plan_failure(&ctx, "SELECT bonus FROM iceberg.ns.defaults").await;
+    assert_rejected(&failure, "defaults", "iceberg_required_column_absent");
+    assert_eq!(failure.fact("column"), Some("bonus"));
 }
 
 #[tokio::test]
@@ -102,7 +158,7 @@ async fn a_required_column_missing_from_a_file_is_rejected() {
 async fn a_column_stored_with_its_type_before_a_promotion_is_rejected() {
     use datafusion::arrow::{
         array::{ArrayRef, Int32Array, StringArray},
-        datatypes::{DataType, Schema as ArrowSchema},
+        datatypes::DataType,
         record_batch::RecordBatch,
     };
 
@@ -112,7 +168,7 @@ async fn a_column_stored_with_its_type_before_a_promotion_is_rejected() {
     // `id` is `long` in the table; the file keeps the `int` it was written with.
     let table = warehouse.create_table("promoted", people_schema(), None, HashMap::new()).await;
     let schema = Arc::new(ArrowSchema::new(vec![
-        field_with_id("id", DataType::Int32, false, 1),
+        field_with_id("old_id", DataType::Int32, false, 1),
         field_with_id("name", DataType::Utf8, true, 2),
         field_with_id("year", DataType::Int32, true, 3),
     ]));

@@ -1,6 +1,6 @@
 //! [`IcebergTableProvider`]: an Iceberg table planned as a Parquet scan.
 
-use std::{fmt, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use algeon_datafusion::{
     error::{Error, ErrorCode, Result},
@@ -8,7 +8,7 @@ use algeon_datafusion::{
 };
 use async_trait::async_trait;
 use datafusion::{
-    arrow::datatypes::{Schema, SchemaRef},
+    arrow::datatypes::{Fields, SchemaRef as ArrowSchemaRef},
     catalog::{Session, TableProvider},
     common::{DataFusionError, Result as DataFusionResult, Statistics, stats::Precision},
     datasource::{
@@ -20,20 +20,16 @@ use datafusion::{
     },
     execution::{cache::cache_manager::FileMetadataCache, object_store::ObjectStoreUrl},
     logical_expr::{Expr, TableProviderFilterPushDown},
-    object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, path::Path as ObjectPath},
-    physical_plan::{ExecutionPlan, empty::EmptyExec},
+    object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectPath},
+    physical_expr::{PhysicalExpr, expressions::Column},
+    physical_plan::{ExecutionPlan, empty::EmptyExec, projection::ProjectionExec, union::UnionExec},
 };
 use futures::{StreamExt, TryStreamExt, stream};
-use iceberg::{
-    Catalog, TableIdent,
-    scan::FileScanTask,
-    spec::{DataFileFormat, NameMapping, SchemaRef as IcebergSchemaRef},
-    table::Table,
-};
+use iceberg::{Catalog, TableIdent, scan::FileScanTask, spec::DataFileFormat, table::Table};
 use parquet::arrow::parquet_to_arrow_schema;
 
 use crate::{
-    binding::{FileBinding, column_with_stored_type_mismatch, identity_partition_sources},
+    binding::{BoundProjection, FileBinding, identity_partition_sources},
     error::{SCAN_OPERATION, UnsupportedReason, iceberg_error, unsupported},
     predicate::filters_to_predicate,
     schema::table_arrow_schema,
@@ -47,32 +43,34 @@ const LOAD_OPERATION: &str = "algeon_iceberg.load_table";
 
 /// An Iceberg table that DataFusion scans as Parquet.
 ///
-/// Every [`TableProvider::scan`] loads the table again and plans the files
-/// of its current snapshot. The scan is a `DataSourceExec` over a stock
-/// `ParquetSource` with one file per Iceberg task, which Algeon's native
-/// lowering reads like a listing table. A snapshot whose files that reader
+/// All scans use the schema and snapshot loaded by [`Self::try_new`] and
+/// share the table's manifest cache. [`crate::IcebergSchemaProvider`] creates
+/// a fresh provider when a query resolves the table. If you register this
+/// provider directly with `SessionContext::register_table`, create and
+/// register a new provider to see later commits.
+///
+/// Each physical layout and field binding scans through a stock
+/// `ParquetSource`. Projections restore current column names before a
+/// `UnionExec` combines layouts. A snapshot whose files that reader
 /// would read incorrectly fails the scan with
-/// [`ErrorCode::UnsupportedTableFeature`] in every execution mode; the
+/// [`ErrorCode::UnsupportedTableFeature`] in every execution mode. The
 /// `reason` fact names the feature.
 pub struct IcebergTableProvider {
-    catalog: Arc<dyn Catalog>,
-    ident: TableIdent,
-    storage: Option<S3SourceStorageProfile>,
-    schema: SchemaRef,
+    table: Table,
+    schema: ArrowSchemaRef,
 }
 
 impl fmt::Debug for IcebergTableProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IcebergTableProvider")
-            .field("ident", &self.ident)
-            .field("storage", &self.storage)
+            .field("ident", self.ident())
             .field("schema", &self.schema)
             .finish_non_exhaustive()
     }
 }
 
 impl IcebergTableProvider {
-    /// Loads `ident` from `catalog` and takes its schema.
+    /// Loads `ident` from `catalog` and pins its current schema and snapshot.
     ///
     /// `storage` is the S3 storage the session reads data files with. When
     /// set, a table whose FileIO properties name another endpoint, region or
@@ -84,33 +82,27 @@ impl IcebergTableProvider {
         ident: TableIdent,
         storage: Option<S3SourceStorageProfile>,
     ) -> Result<Self> {
-        let mut provider = Self { catalog, ident, storage, schema: Arc::new(Schema::empty()) };
-        let table = provider.load().await?;
-        provider.schema = table_arrow_schema(scan_schema(&table)?.as_ref())?;
-        Ok(provider)
-    }
-
-    /// The table identifier in its catalog.
-    pub fn ident(&self) -> &TableIdent {
-        &self.ident
-    }
-
-    async fn load(&self) -> Result<Table> {
-        let table = self.catalog.load_table(&self.ident).await.map_err(|source| {
-            iceberg_error(LOAD_OPERATION, "failed to load the Iceberg table", source).with_fact("table", &self.ident)
+        let table = catalog.load_table(&ident).await.map_err(|source| {
+            iceberg_error(LOAD_OPERATION, "failed to load the Iceberg table", source).with_fact("table", &ident)
         })?;
-        if let Some(storage) = &self.storage
+        if let Some(storage) = &storage
             && let Some(property) = mismatched_property(table.file_io().config().props(), storage)
         {
             return Err(unsupported(
                 UnsupportedReason::StoragePropertiesMismatch,
-                &self.ident,
+                &ident,
                 table.metadata().current_snapshot_id(),
                 format!("the Iceberg table's FileIO property `{property}` differs from the server's [s3] storage"),
             )
             .with_fact("file_io_property", property));
         }
-        Ok(table)
+        let schema = table_arrow_schema(table.metadata().current_schema())?;
+        Ok(Self { table, schema })
+    }
+
+    /// The table identifier in its catalog.
+    pub fn ident(&self) -> &TableIdent {
+        self.table.identifier()
     }
 
     async fn scan_plan(
@@ -120,37 +112,25 @@ impl IcebergTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let metadata = self.table.metadata();
         let projected_schema = match projection {
             Some(indices) => Arc::new(self.schema.project(indices)?),
             None => Arc::clone(&self.schema),
         };
-        let table = self.load().await?;
-        let Some(snapshot) = table.metadata().current_snapshot() else {
+        let Some(snapshot_id) = metadata.current_snapshot_id() else {
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         };
-        let snapshot_id = snapshot.snapshot_id();
-        let iceberg_schema = scan_schema(&table)?;
-        if table_arrow_schema(&iceberg_schema)? != self.schema {
-            return Err(Error::new(
-                ErrorCode::SourceTemporaryFailure,
-                SCAN_OPERATION,
-                "the Iceberg table schema changed after the query resolved the table; run the query again",
-            )
-            .with_fact("table", &self.ident)
-            .with_fact("snapshot_id", snapshot_id)
-            .into());
-        }
 
-        let mut scan = table.scan().snapshot_id(snapshot_id);
-        scan = match projection {
+        let scan = self.table.scan();
+        let mut scan = match projection {
             Some(indices) => scan.select(indices.iter().map(|index| self.schema.field(*index).name().clone())),
             None => scan.select_all(),
         };
-        if let Some(predicate) = filters_to_predicate(filters, &iceberg_schema) {
+        if let Some(predicate) = filters_to_predicate(filters, metadata.current_schema()) {
             scan = scan.with_filter(predicate);
         }
         let plan_error = |source| iceberg_error(SCAN_OPERATION, "failed to plan the Iceberg scan", source);
-        let tasks = scan
+        let mut tasks = scan
             .build()
             .map_err(plan_error)?
             .plan_files()
@@ -159,8 +139,12 @@ impl IcebergTableProvider {
             .try_collect::<Vec<_>>()
             .await
             .map_err(plan_error)?;
+        // `plan_files` yields tasks in the order its concurrent manifest reads
+        // finish. Path order gives every planning pass of a snapshot the same
+        // file order and the same order of layouts under the union.
+        tasks.sort_unstable_by(|left, right| left.data_file_path().cmp(right.data_file_path()));
 
-        let context = ScanContext { ident: &self.ident, snapshot_id, name_mapping: table_name_mapping(&table)? };
+        let context = ScanContext { ident: self.ident(), snapshot_id, last_column_id: metadata.last_column_id() };
         let mut store_url = None;
         let mut located = Vec::with_capacity(tasks.len());
         for task in tasks {
@@ -187,63 +171,97 @@ impl IcebergTableProvider {
         let store = runtime_env.object_store(&store_url)?;
         let metadata_cache = runtime_env.cache_manager.get_file_metadata_cache();
         let metadata_size_hint = state.table_options().parquet.global.metadata_size_hint;
-        let files = stream::iter(located)
+        let collect_statistics = state.config().collect_statistics();
+        let mut files = stream::iter(located)
             .map(|(task, path)| {
                 let store = Arc::clone(&store);
                 let metadata_cache = Arc::clone(&metadata_cache);
                 let context = &context;
-                let table_schema = &self.schema;
+                let projected = projected_schema.fields();
                 async move {
                     context
-                        .partitioned_file(store.as_ref(), metadata_cache, metadata_size_hint, &task, path, table_schema)
+                        .partitioned_file(
+                            store.as_ref(),
+                            metadata_cache,
+                            metadata_size_hint,
+                            collect_statistics,
+                            &task,
+                            path,
+                            projected,
+                        )
                         .await
                 }
             })
-            .buffered(FOOTER_FETCH_CONCURRENCY)
-            .try_collect::<Vec<_>>()
-            .await?;
+            .buffered(FOOTER_FETCH_CONCURRENCY);
 
-        let total_rows = files
-            .iter()
-            .map(|file| file.statistics.as_ref().map_or(Precision::Absent, |stats| stats.num_rows))
-            .fold(Precision::Exact(0), |total, rows| total.add(&rows));
-        let statistics = Statistics { num_rows: total_rows, ..Statistics::new_unknown(&self.schema) };
-        let file_groups = FileGroup::new(files).split_files(state.config().target_partitions().max(1));
-        let format = ParquetFormat::default().with_options(state.table_options().parquet.clone());
-        let source = format.file_source(TableSchema::from(Arc::clone(&self.schema)));
-        let config = FileScanConfigBuilder::new(store_url, source)
-            .with_file_groups(file_groups)
-            .with_statistics(statistics)
-            .with_projection_indices(projection.map(ToOwned::to_owned))?
-            .with_limit(limit)
-            .build();
-        format.create_physical_plan(state, config).await
+        let mut layouts = HashMap::new();
+        let mut groups = Vec::new();
+        while let Some((physical, binding, file)) = files.try_next().await? {
+            let key = (physical, binding.indices.clone());
+            let index = *layouts.entry(key).or_insert_with(|| {
+                groups.push((binding, Vec::new()));
+                groups.len() - 1
+            });
+            groups[index].1.push(file);
+        }
+        let mut inputs = Vec::with_capacity(groups.len());
+        for (binding, files) in groups {
+            inputs.push(parquet_scan(state, store_url.clone(), binding, files, &projected_schema, limit).await?);
+        }
+        UnionExec::try_new(inputs)
     }
 }
 
-/// The schema `TableScan` binds against: the current snapshot's schema, or
-/// the table's current schema when it has no snapshot.
-fn scan_schema(table: &Table) -> Result<IcebergSchemaRef> {
-    match table.metadata().current_snapshot() {
-        Some(snapshot) => snapshot
-            .schema(table.metadata())
-            .map_err(|source| iceberg_error(LOAD_OPERATION, "the Iceberg snapshot names an unknown schema", source)),
-        None => Ok(Arc::clone(table.metadata().current_schema())),
+async fn parquet_scan(
+    state: &dyn Session,
+    store_url: ObjectStoreUrl,
+    binding: BoundProjection,
+    files: Vec<PartitionedFile>,
+    projected_schema: &ArrowSchemaRef,
+    limit: Option<usize>,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let format = ParquetFormat::default().with_options(state.table_options().parquet.clone());
+    // Statistics are merged per file group and for the whole scan, as
+    // `ListingTable` reports them, so join planning sees the same figures for
+    // an Iceberg table as for a listing of its files.
+    let file_groups = FileGroup::new(files)
+        .split_files(state.config().target_partitions().max(1))
+        .into_iter()
+        .map(|group| {
+            let statistics = Statistics::try_merge_iter(
+                group.iter().filter_map(|file| file.statistics.as_deref()),
+                &binding.schema,
+            )?;
+            Ok(group.with_statistics(Arc::new(statistics)))
+        })
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    let statistics = Statistics::try_merge_iter(
+        file_groups.iter().filter_map(|group| group.file_statistics(None)),
+        &binding.schema,
+    )?;
+    let source = format.file_source(TableSchema::from(binding.schema));
+    let config = FileScanConfigBuilder::new(store_url, source)
+        .with_file_groups(file_groups)
+        .with_statistics(statistics)
+        .with_projection_indices(Some(binding.indices))?
+        .with_limit(limit)
+        .build();
+    let mut input = format.create_physical_plan(state, config).await?;
+    let schema = input.schema();
+    if &schema != projected_schema {
+        let aliases = projected_schema.fields().iter().enumerate().map(|(index, field)| {
+            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(schema.field(index).name(), index));
+            (column, field.name().clone())
+        });
+        input = Arc::new(ProjectionExec::try_new(aliases, input)?);
     }
-}
-
-fn table_name_mapping(table: &Table) -> Result<Option<NameMapping>> {
-    table
-        .metadata()
-        .table_properties()
-        .default_name_mapping()
-        .map_err(|source| iceberg_error(SCAN_OPERATION, "the Iceberg table's name mapping is invalid", source))
+    Ok(input)
 }
 
 struct ScanContext<'a> {
+    last_column_id: i32,
     ident: &'a TableIdent,
     snapshot_id: i64,
-    name_mapping: Option<NameMapping>,
 }
 
 impl ScanContext<'_> {
@@ -281,16 +299,19 @@ impl ScanContext<'_> {
     /// Reads the object metadata and footer of a task's data file, checks
     /// its column binding, and returns it as a scan file. The footer goes
     /// into the session's file metadata cache, where native lowering reads
-    /// it.
+    /// it. With `collect_statistics` the file carries the footer's column
+    /// statistics; without it, only the manifest's row count.
+    #[expect(clippy::too_many_arguments, reason = "one data file's scan inputs, read by a single caller")]
     async fn partitioned_file(
         &self,
         store: &dyn ObjectStore,
         metadata_cache: Arc<FileMetadataCache>,
         metadata_size_hint: Option<usize>,
+        collect_statistics: bool,
         task: &FileScanTask,
         path: ObjectPath,
-        table_schema: &SchemaRef,
-    ) -> DataFusionResult<PartitionedFile> {
+        projected: &Fields,
+    ) -> DataFusionResult<(Fields, BoundProjection, PartitionedFile)> {
         let object = store.head(&path).await.map_err(|error| DataFusionError::ObjectStore(Box::new(error)))?;
         if object.size != task.file_size_in_bytes() {
             return Err(Error::new(
@@ -312,54 +333,50 @@ impl ScanContext<'_> {
             .await?;
         let file_metadata = footer.file_metadata();
         let file_schema = parquet_to_arrow_schema(file_metadata.schema_descr(), file_metadata.key_value_metadata())?;
+        // An embedded Arrow schema can replace Parquet field metadata. Resolve
+        // ids from the descriptor, but check types as the readers decode them.
+        let physical = parquet_to_arrow_schema(file_metadata.schema_descr(), None)?;
         let binding = FileBinding {
+            last_column_id: self.last_column_id,
             identity_partition_sources: task
                 .partition_spec()
                 .map(|spec| identity_partition_sources(spec))
                 .unwrap_or_default(),
-            name_mapping: task
-                .name_mapping()
-                .map(|mapping| mapping.fields())
-                .or_else(|| self.name_mapping.as_ref().map(NameMapping::fields)),
+            name_mapping: task.name_mapping().map(|mapping| mapping.fields()),
         };
-        binding.check(task.schema(), task.project_field_ids(), file_schema.fields()).map_err(|rejection| {
-            let message = match rejection.reason {
-                UnsupportedReason::FieldIdMismatch => "a data file binds a column by field id to another name",
-                UnsupportedReason::MissingFieldIds => {
-                    "a data file without field ids has no name mapping that resolves a column to its current name"
-                },
-                UnsupportedReason::PartitionColumnAbsent => {
-                    "a data file lacks an identity partition column, whose values are only in partition data"
-                },
-                _ => "a data file lacks a required column",
-            };
-            self.rejection(rejection.reason, message)
-                .with_fact("path", task.data_file_path())
-                .with_fact("column", rejection.field)
-        })?;
-        if let Some(column) = column_with_stored_type_mismatch(
-            task.schema(),
-            task.project_field_ids(),
-            table_schema.fields(),
-            file_schema.fields(),
-        ) {
-            return Err(self
-                .rejection(
-                    UnsupportedReason::ColumnTypeMismatch,
-                    "a data file stores a column with another type than the table schema declares",
-                )
-                .with_fact("path", task.data_file_path())
-                .with_fact("column", column)
-                .into());
-        }
-        Ok(file_with_row_count(object, task.record_count(), table_schema))
+        let bound =
+            binding.bind(task.schema(), projected, physical.fields(), file_schema.fields()).map_err(|rejection| {
+                let message = match rejection.reason {
+                    UnsupportedReason::FieldIdMismatch => "a data file has inconsistent field ids",
+                    UnsupportedReason::MissingFieldIds => {
+                        "a data file without field ids lacks an unambiguous name mapping"
+                    },
+                    UnsupportedReason::ColumnTypeMismatch => {
+                        "a data file stores a column with another type than the table schema declares"
+                    },
+                    UnsupportedReason::PartitionColumnAbsent => {
+                        "a data file lacks an identity partition column, whose values are only in partition data"
+                    },
+                    _ => "a data file lacks a column that requires a value",
+                };
+                self.rejection(rejection.reason, message)
+                    .with_fact("path", task.data_file_path())
+                    .with_fact("column", rejection.field)
+            })?;
+        let statistics = if collect_statistics {
+            DFParquetMetadata::statistics_from_parquet_metadata(&footer, &bound.schema)?
+        } else {
+            row_count_statistics(task.record_count(), &bound.schema)
+        };
+        let file = PartitionedFile::new_from_meta(object).with_statistics(Arc::new(statistics));
+        Ok((file_schema.fields, bound, file))
     }
 }
 
-fn file_with_row_count(object: ObjectMeta, record_count: Option<u64>, table_schema: &SchemaRef) -> PartitionedFile {
+/// Statistics of a data file that report only its manifest row count.
+fn row_count_statistics(record_count: Option<u64>, table_schema: &ArrowSchemaRef) -> Statistics {
     let num_rows = record_count.and_then(|rows| usize::try_from(rows).ok()).map_or(Precision::Absent, Precision::Exact);
-    let statistics = Statistics { num_rows, ..Statistics::new_unknown(table_schema) };
-    PartitionedFile::new_from_meta(object).with_statistics(Arc::new(statistics))
+    Statistics { num_rows, ..Statistics::new_unknown(table_schema) }
 }
 
 /// The object store URL and in-store path of a data file location.
@@ -386,7 +403,7 @@ fn split_location(location: &str) -> Option<(ObjectStoreUrl, ObjectPath)> {
 
 #[async_trait]
 impl TableProvider for IcebergTableProvider {
-    fn schema(&self) -> SchemaRef {
+    fn schema(&self) -> ArrowSchemaRef {
         Arc::clone(&self.schema)
     }
 

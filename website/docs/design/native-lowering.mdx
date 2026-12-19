@@ -125,7 +125,10 @@ reader can evaluate it. DataFusion keeps a `FilterExec` above the scan when
 `datafusion.execution.parquet.pushdown_filters` is off, its default, and
 moves the predicate into the scan when the option is on; both plans lower to
 the same native plan. The conjuncts the reader cannot evaluate stay in a
-`Filter` above the source.
+`Filter` above the source. When the scan projects an alias, lowering maps
+the filter back through that projection before comparing footer statistics
+or building a reader predicate. For `payload AS key`, filtering `key` uses
+the bounds of `payload`, even if the file also has a column named `key`.
 
 The optimizer rules read a source's row selection from its reader predicate.
 Shared-subplan materialization folds aggregates that select different rows
@@ -459,6 +462,12 @@ row-group statistics follow the footer's column order, which can differ from
 DataFusion's file schema. A remote scan of one object whose footer is not
 cached takes its schema from DataFusion's file schema and gets no footer
 pruning or byte metadata.
+
+The [Iceberg provider](../integration/overview.mdx#iceberg-support) groups
+files by layout and field binding before lowering. The same footer checks
+apply to each scan. A scan that emits only missing nullable columns uses
+footer row counts to produce typed nulls for every selected row. It does
+not emit the row-count weights used for `COUNT(*)`.
 
 Byte ranges that cover a whole object coalesce on any store. A partial range
 maps to row groups through the footer, so a remote partial range needs the

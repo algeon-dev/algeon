@@ -1,33 +1,216 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
+use algeon_datafusion::{native_exec::S3SourceStorageProfile, session::RECOMMENDED_METADATA_CACHE_LIMIT_BYTES};
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+#[cfg(feature = "iceberg")]
+use workloads::tpch::external_tpch_dataset_metadata;
 use workloads::tpch::{TpchDefaultScale, TpchScaleFactor, default_tpch_parquet_root};
 
 use super::{
     ALGEON_PARQUET_DIR_ENV, ALGEON_TPCH_GENERATION_COMMAND_ENV, ALGEON_TPCH_SCALE_FACTOR_ENV, DataFusionResult,
-    NativeTpchBenchmarkConfig, NativeTpchDatasetMode, NativeTpchScaleFactor, SessionContext, TPCH_TABLES,
-    TpchDatasetMetadata, TpchTableLayout, default_tpch_dataset_with_fingerprint,
-    describe_tpch_dataset_with_content_fingerprint, plan_error, prepare_tpch_report_dataset,
-    register_tpch_table_layout, tpch_error,
+    NativeTpchBenchmarkConfig, NativeTpchDatasetMode, NativeTpchRuntimeResources, NativeTpchScaleFactor, SessionConfig,
+    SessionContext, TPCH_TABLES, TpchDatasetMetadata, TpchTableLayout,
+    config::{NativeTpchDataSource, NativeTpchIcebergSource},
+    default_tpch_dataset_with_fingerprint, describe_tpch_dataset_with_content_fingerprint, plan_error,
+    prepare_tpch_report_dataset, register_tpch_table_layout, tpch_error,
 };
+#[cfg(feature = "iceberg")]
+use super::{
+    config::ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR_ENV,
+    iceberg_source::{self, IcebergDatasetMetadata, IcebergTables},
+};
+
+/// The dataset of a run: the facts its report header records, the tables
+/// every session reads, and the local Parquet tables of the reference check.
+pub(super) struct PreparedDataset {
+    pub(super) metadata: BenchmarkDatasetMetadata,
+    pub(super) tables: BenchmarkTables,
+    pub(super) reference: Option<BenchmarkTables>,
+}
 
 pub(super) async fn prepare_benchmark_dataset(
     config: &NativeTpchBenchmarkConfig,
     tiny_root: &Path,
-) -> DataFusionResult<(PathBuf, TpchDatasetMetadata)> {
-    match config.dataset_mode {
-        NativeTpchDatasetMode::External(scale_factor) => prepare_external_dataset(scale_factor),
-        NativeTpchDatasetMode::AllowTiny => prepare_tpch_report_dataset(tiny_root).map_err(tpch_error),
+) -> DataFusionResult<PreparedDataset> {
+    let parquet = |(_root, metadata): (PathBuf, TpchDatasetMetadata)| PreparedDataset {
+        metadata: BenchmarkDatasetMetadata::Parquet(metadata.clone()),
+        tables: BenchmarkTables::Parquet(metadata),
+        reference: None,
+    };
+    match (&config.data_source, config.dataset_mode) {
+        (NativeTpchDataSource::Parquet, NativeTpchDatasetMode::External(scale_factor)) => {
+            prepare_external_dataset(scale_factor).map(parquet)
+        },
+        (NativeTpchDataSource::Parquet, NativeTpchDatasetMode::AllowTiny) => {
+            prepare_tpch_report_dataset(tiny_root).map(parquet).map_err(tpch_error)
+        },
+        (NativeTpchDataSource::Iceberg(source), NativeTpchDatasetMode::External(scale_factor)) => {
+            prepare_iceberg_dataset(source, scale_factor).await
+        },
+        (NativeTpchDataSource::Iceberg(_), NativeTpchDatasetMode::AllowTiny) => {
+            Err(plan_error("the Iceberg data source needs an sf<N>_external dataset mode"))
+        },
     }
+}
+
+#[cfg(feature = "iceberg")]
+async fn prepare_iceberg_dataset(
+    source: &NativeTpchIcebergSource,
+    scale_factor: NativeTpchScaleFactor,
+) -> DataFusionResult<PreparedDataset> {
+    let (tables, metadata) = iceberg_source::connect(source, scale_factor).await?;
+    iceberg_source::validate_iceberg_metadata(&metadata, scale_factor)?;
+    let reference = source
+        .reference_parquet_dir
+        .as_deref()
+        .map(|root| prepare_reference_dataset(root, scale_factor))
+        .transpose()?;
+    Ok(PreparedDataset {
+        metadata: BenchmarkDatasetMetadata::Iceberg(metadata),
+        tables: BenchmarkTables::Iceberg(tables),
+        reference: reference.map(BenchmarkTables::Parquet),
+    })
+}
+
+#[cfg(not(feature = "iceberg"))]
+async fn prepare_iceberg_dataset(
+    _source: &NativeTpchIcebergSource,
+    _scale_factor: NativeTpchScaleFactor,
+) -> DataFusionResult<PreparedDataset> {
+    Err(plan_error("the Iceberg data source needs the bench crate's `iceberg` feature"))
+}
+
+/// Describes the reference root and checks that every table holds the
+/// expected rows of `scale_factor`, so a different dataset fails before any
+/// query runs rather than as 22 reference mismatches.
+#[cfg(feature = "iceberg")]
+fn prepare_reference_dataset(
+    root: &Path,
+    scale_factor: NativeTpchScaleFactor,
+) -> DataFusionResult<TpchDatasetMetadata> {
+    let metadata =
+        external_tpch_dataset_metadata(root, scale_factor.as_str(), "reference_parquet_root").map_err(|error| {
+            plan_error(format!(
+                "{ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR_ENV}={} is not a complete TPC-H Parquet root: {error}",
+                root.display()
+            ))
+        })?;
+    let expected_row_counts = expected_table_row_counts(scale_factor)?;
+    for table in &metadata.tables {
+        let expected = expected_row_counts.get(&table.table).copied();
+        if expected != Some(table.row_count) {
+            return Err(plan_error(format!(
+                "{ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR_ENV}={} holds {} rows in {}; {} expects {}",
+                root.display(),
+                table.row_count,
+                table.table,
+                scale_factor.label(),
+                expected.map_or_else(|| "no such table".to_string(), |rows| rows.to_string())
+            )));
+        }
+    }
+    Ok(metadata)
+}
+
+/// Facts the report header records about the dataset of a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BenchmarkDatasetMetadata {
+    Parquet(TpchDatasetMetadata),
+    #[cfg(feature = "iceberg")]
+    Iceberg(IcebergDatasetMetadata),
+}
+
+impl From<TpchDatasetMetadata> for BenchmarkDatasetMetadata {
+    fn from(metadata: TpchDatasetMetadata) -> Self {
+        Self::Parquet(metadata)
+    }
+}
+
+/// The tables every CPU and native session of a run registers.
+pub(super) enum BenchmarkTables {
+    Parquet(TpchDatasetMetadata),
+    #[cfg(feature = "iceberg")]
+    Iceberg(IcebergTables),
+}
+
+impl BenchmarkTables {
+    /// `config` with the default catalog and schema the tables resolve in.
+    pub(super) fn session_config(&self, config: SessionConfig) -> SessionConfig {
+        match self {
+            Self::Parquet(_) => config,
+            #[cfg(feature = "iceberg")]
+            Self::Iceberg(tables) => tables.session_config(config),
+        }
+    }
+
+    /// Runtime environment of a new session: a fresh one per Parquet
+    /// session, the process-wide one for Iceberg.
+    pub(super) fn runtime_env(&self) -> DataFusionResult<Arc<RuntimeEnv>> {
+        match self {
+            Self::Parquet(_) => benchmark_runtime_env(),
+            #[cfg(feature = "iceberg")]
+            Self::Iceberg(tables) => tables.runtime_env(),
+        }
+    }
+
+    /// Runtime environment plans execute with, or `None` for the default
+    /// task context the Parquet runs use.
+    pub(super) fn execution_runtime_env(&self) -> Option<Arc<RuntimeEnv>> {
+        match self {
+            Self::Parquet(_) => None,
+            #[cfg(feature = "iceberg")]
+            Self::Iceberg(tables) => tables.execution_runtime_env(),
+        }
+    }
+
+    /// The `[s3]` storage native reads use, for an Iceberg source.
+    pub(super) fn s3_storage(&self) -> Option<&S3SourceStorageProfile> {
+        match self {
+            Self::Parquet(_) => None,
+            #[cfg(feature = "iceberg")]
+            Self::Iceberg(tables) => Some(tables.s3_storage()),
+        }
+    }
+
+    /// Binds the tables to the backend once it exists.
+    #[cfg_attr(
+        not(feature = "iceberg"),
+        expect(unused_variables, reason = "only the Iceberg source reads the backend")
+    )]
+    pub(super) fn bind_runtime(&mut self, resources: &NativeTpchRuntimeResources) -> DataFusionResult<()> {
+        match self {
+            Self::Parquet(_) => Ok(()),
+            #[cfg(feature = "iceberg")]
+            Self::Iceberg(tables) => tables.bind_runtime(resources),
+        }
+    }
+
+    /// Registers the tables on `ctx` and returns the scale factor of their data.
+    pub(super) async fn register(&self, ctx: &SessionContext) -> DataFusionResult<TpchScaleFactor> {
+        match self {
+            Self::Parquet(metadata) => register_tpch_tables(ctx, metadata).await,
+            #[cfg(feature = "iceberg")]
+            Self::Iceberg(tables) => Ok(tables.register(ctx)),
+        }
+    }
+}
+
+/// The Flight SQL server's metadata cache limit, on both the native and the CPU
+/// session, so planning time and footer re-reads do not depend on which engine
+/// ran the query.
+pub(super) fn benchmark_runtime_env() -> DataFusionResult<Arc<RuntimeEnv>> {
+    RuntimeEnvBuilder::new().with_metadata_cache_limit(RECOMMENDED_METADATA_CACHE_LIMIT_BYTES).build_arc()
 }
 
 /// Per-scale table row counts, shared with `fixture/tpc-h/generate.py` so the
 /// generator's verification and this validation accept the same data.
 const EXPECTED_ROWS_JSON: &str = include_str!("../../../../fixture/tpc-h/expected_rows.json");
 
-const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
+pub(super) const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
     (
         "customer",
         &["c_custkey", "c_name", "c_address", "c_nationkey", "c_phone", "c_acctbal", "c_mktsegment", "c_comment"],
@@ -288,7 +471,7 @@ pub(super) fn expected_table_row_counts(
 }
 
 /// Registers the described tables and returns the scale factor of their data.
-pub(super) async fn register_tpch_tables(
+async fn register_tpch_tables(
     ctx: &SessionContext,
     metadata: &TpchDatasetMetadata,
 ) -> DataFusionResult<TpchScaleFactor> {

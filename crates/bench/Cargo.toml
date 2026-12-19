@@ -27,9 +27,14 @@ cuml = ["algeon-datafusion/cuml", "dep:cuml-sys"]
 # Optional NVML device diagnostics: model, UUID and physical framebuffer
 # provenance. Without it those provenance fields are recorded as missing.
 nvml = ["algeon-datafusion/nvml"]
+# Iceberg data source of native_tpch_benchmark: the TPC-H tables of one
+# namespace of a catalog that an Algeon server TOML file configures.
+iceberg = ["dep:algeon-iceberg", "dep:iceberg", "algeon-datafusion/server"]
 
 [dependencies]
 algeon-datafusion = { workspace = true, features = ["bench-support"] }
+algeon-iceberg = { workspace = true, optional = true }
+iceberg = { workspace = true, optional = true }
 workloads = { workspace = true }
 query-engine = { workspace = true }
 query-planning = { workspace = true }

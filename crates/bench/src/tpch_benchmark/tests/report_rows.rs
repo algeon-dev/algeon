@@ -262,8 +262,12 @@ fn benchmark_report_accepted_rows_include_bounded_status_contract_rows_and_resou
             host_pin_time_ms: Some(16.0),
         },
     };
-    let report =
-        NativeTpchBenchmarkReport { metadata: benchmark_metadata(), config, devices: Vec::new(), rows: vec![row] };
+    let report = NativeTpchBenchmarkReport {
+        metadata: benchmark_metadata().into(),
+        config,
+        devices: Vec::new(),
+        rows: vec![row],
+    };
 
     let text = report.to_tsv();
     assert!(text.contains("# tpch_benchmark_relational_execution=native_no_datafusion_cpu\n"));
@@ -330,7 +334,7 @@ fn benchmark_report_lists_measured_wall_samples_in_run_order() {
     native.execution_samples = vec![Duration::from_millis(9), Duration::from_millis(3), Duration::from_millis(6)];
     native.planning_samples = vec![Duration::from_millis(1), Duration::from_millis(1), Duration::from_millis(4)];
     let report = NativeTpchBenchmarkReport {
-        metadata: benchmark_metadata(),
+        metadata: benchmark_metadata().into(),
         config,
         devices: Vec::new(),
         rows: vec![
@@ -339,7 +343,7 @@ fn benchmark_report_lists_measured_wall_samples_in_run_order() {
                 accepted_planning_row("q03"),
                 Ok(cpu),
                 Ok(native),
-                DEFAULT_PARITY_FLOAT_TOLERANCE,
+                validation::ParityCheck::without_reference(DEFAULT_PARITY_FLOAT_TOLERANCE),
             ),
             NativeTpchBenchmarkRow::accepted(
                 "q04",
@@ -350,7 +354,7 @@ fn benchmark_report_lists_measured_wall_samples_in_run_order() {
                     details: Box::default(),
                     runtime_started: true,
                 }),
-                DEFAULT_PARITY_FLOAT_TOLERANCE,
+                validation::ParityCheck::without_reference(DEFAULT_PARITY_FLOAT_TOLERANCE),
             ),
         ],
     };
@@ -397,7 +401,7 @@ fn benchmark_report_partitioned_join_count_sums_runtime_executions_but_status_co
         ..Default::default()
     };
     let report = NativeTpchBenchmarkReport {
-        metadata: benchmark_metadata(),
+        metadata: benchmark_metadata().into(),
         config,
         devices: Vec::new(),
         rows: vec![NativeTpchBenchmarkRow::accepted(
@@ -405,7 +409,7 @@ fn benchmark_report_partitioned_join_count_sums_runtime_executions_but_status_co
             accepted_planning_row("q07"),
             Ok(timed_cpu_run("output-fnv1a64:0000000000000007")),
             Ok(native),
-            DEFAULT_PARITY_FLOAT_TOLERANCE,
+            validation::ParityCheck::without_reference(DEFAULT_PARITY_FLOAT_TOLERANCE),
         )],
     };
 
@@ -428,7 +432,7 @@ fn benchmark_report_accepted_join_rows_emit_compiled_graphs_without_decision_row
     planning.capability_decision_rows = Vec::new();
     planning.capability_compiled_graphs = accepted_capability_compiled_graphs();
     let report = NativeTpchBenchmarkReport {
-        metadata: benchmark_metadata(),
+        metadata: benchmark_metadata().into(),
         config,
         devices: Vec::new(),
         rows: vec![NativeTpchBenchmarkRow::accepted(
@@ -436,7 +440,7 @@ fn benchmark_report_accepted_join_rows_emit_compiled_graphs_without_decision_row
             planning,
             Ok(timed_cpu_run("output-fnv1a64:0000000000000015")),
             Ok(timed_native_run("output-fnv1a64:0000000000000015")),
-            DEFAULT_PARITY_FLOAT_TOLERANCE,
+            validation::ParityCheck::without_reference(DEFAULT_PARITY_FLOAT_TOLERANCE),
         )],
     };
 
