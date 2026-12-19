@@ -1,29 +1,365 @@
 ---
 sidebar_position: 7
 sidebar_label: Handling Errors
-description: Read Algeon error codes in DataFusion and Flight SQL and decide whether to retry a query.
+description: Read Algeon error codes in DataFusion and Flight SQL, inspect sealed retry advice, and distinguish memory failures.
 ---
 
 # Handling Errors
 
-Read the typed fields in a `DataFusionError` or in Flight SQL gRPC metadata.
-Each Algeon adapter error has a stable `code`, a category (`kind`) and a
-`status` that distinguishes permanent, temporary and persistent conditions.
-Use these fields to handle errors. Don't parse the human-readable message.
+Use typed error fields and sealed attempt reports to decide what failed,
+whether resubmission is allowed, and what to show each audience. Do not parse
+human-readable messages or branch on a client driver's exception class alone.
 
-Keep your existing handlers for ordinary DataFusion and transport errors.
-[Error ownership](../design/errors.mdx) explains where each error originates
-and which details reach the caller.
+| Decision | Rust (`QueryFailure`) | Flight SQL |
+| --- | --- | --- |
+| What failed? | Read `QueryFailure::code()`, or `kind()` for coarse grouping. Check `algeon_error()` to tell an Algeon adapter error apart from a classified DataFusion error. | Read `x-algeon-error-code` and `x-algeon-error-kind` from gRPC metadata. When those keys are absent, keep your existing gRPC transport policy. |
+| Can I submit it again? | Read `QueryFailure::retry_advice()` from the sealed attempt report, satisfy its prerequisite, and confirm your application can safely resubmit. | Query `GetQueryStatsSummary` with the failing statement's `x-algeon-query-id` and check its attempt outcome and retry fields. |
+| Who sees what? | Return `client_message()` to the submitting caller, log `QueryFailure`'s safe `Display`/`Debug` format, and keep `datafusion_error()` and `trusted_diagnostic()` for trusted local tools. | Return the status and the caller's own query stats to the submitter; inspect masked operational logs by `query_id`. |
+
+Embedded applications need one primary entry point: `QueryFailure`. Integrators
+implementing DataFusion traits directly can still use `find_algeon_error()`.
+[Error ownership](../design/errors.mdx) defines layer ownership, conversions
+and disclosure boundaries.
+
+## Handle an embedded query failure {/* #embedded-failures */}
+
+`QueryResult<T>` uses one error type, `QueryFailure`, for session setup,
+collection and streaming. You can propagate both backend and DataFusion errors
+with `?` in a function returning `QueryResult<T>`.
+
+```rust
+use algeon_datafusion::{
+    AlgeonGpuBackend, QueryFailure, QueryOutput, QueryResult,
+    attempt::{AttemptRetryPrerequisite, AttemptRetryRecovery},
+};
+use datafusion::prelude::SessionContext;
+
+enum NextAction {
+    WaitForCapacityAndResubmit,
+    ResubmitOnAlternateDevice,
+    ChangeRequestOrConfig,
+    RecoverBackend,
+    Stop,
+}
+
+fn classify_and_decide(failure: &QueryFailure) -> NextAction {
+    // `Display` omits caller schema names, raw facts and source chains.
+    if let Some(algeon) = failure.algeon_error() {
+        tracing::warn!(
+            code = algeon.code().as_str(),
+            kind = algeon.kind().as_str(),
+            status = algeon.status().as_str(),
+            operation = algeon.operation(),
+            error = %failure,
+            "Algeon query failed"
+        );
+    } else {
+        // No Algeon adapter error was found in the chain: `code()`, `kind()`
+        // and `status()` are a classification of the underlying DataFusionError.
+        tracing::warn!(
+            code = failure.code().as_str(),
+            kind = failure.kind().as_str(),
+            error = %failure,
+            "DataFusion query failed"
+        );
+    }
+
+    let Some(advice) = failure.retry_advice() else {
+        // Setup error, rejected start or directly converted DataFusionError:
+        // no sealed attempt report exists, so stop automatic resubmission.
+        return NextAction::Stop;
+    };
+
+    match (advice.recovery, advice.prerequisite) {
+        (AttemptRetryRecovery::Backoff, AttemptRetryPrerequisite::CapacityAvailable) => {
+            NextAction::WaitForCapacityAndResubmit
+        },
+        (
+            AttemptRetryRecovery::RetryAnotherEligibleDevice,
+            AttemptRetryPrerequisite::QuarantinedDeviceAndEligibleAlternate,
+        ) => NextAction::ResubmitOnAlternateDevice,
+        (AttemptRetryRecovery::ChangeConfiguration, AttemptRetryPrerequisite::ConfigurationChanged) => {
+            NextAction::ChangeRequestOrConfig
+        },
+        (AttemptRetryRecovery::RecoverBackend, AttemptRetryPrerequisite::BackendRecovered) => {
+            NextAction::RecoverBackend
+        },
+        // `DoNotRetry`, `Indeterminate` (insufficient evidence) and `NoRetryNeeded`
+        // do not authorize an automatic retry.
+        (
+            AttemptRetryRecovery::DoNotRetry
+            | AttemptRetryRecovery::Indeterminate
+            | AttemptRetryRecovery::NoRetryNeeded,
+            _,
+        ) => NextAction::Stop,
+        _ => NextAction::Stop,
+    }
+}
+
+async fn orders(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> QueryResult<QueryOutput> {
+    let output = backend
+        .sql(ctx, "SELECT SUM(amount) FROM orders")
+        .with_query_id("request-42")
+        .collect()
+        .await
+        .inspect_err(|failure| {
+            let _action = classify_and_decide(failure);
+            // Send `client_message()` only to the submitting caller, never to operational logs.
+            eprintln!("{}", failure.client_message());
+        })?;
+
+    // A query can succeed while post-query cleanup isolation remains uncertain.
+    // Keep the succeeded result and recover the backend before subsequent requests.
+    if output.report.retry_advice.recovery == AttemptRetryRecovery::RecoverBackend {
+        tracing::error!("query succeeded, but backend recovery is required before subsequent attempts");
+    }
+
+    Ok(output)
+}
+```
+
+- `failure.algeon_error()` separates a real adapter error from an ordinary
+  DataFusion error. `failure.code()`, `kind()` and `status()` classify both;
+  a code alone does not prove Algeon raised the failure. `datafusion_error()`
+  preserves the original framework error.
+- `failure.report()` returns the sealed report for a query that started,
+  including a planning failure or a failing stream item. A setup error, a
+  rejected start or a directly converted `DataFusionError` has no report and
+  returns `retry_advice() == None`.
+- When `retry_advice()` is `None`, `Indeterminate` or `DoNotRetry`, stop
+  automatic resubmission. Even when recovery permits a new attempt, confirm
+  that your application can safely repeat the statement: account for any
+  batches already delivered by `Query::stream()`, and verify idempotency or
+  deduplication for statements with side effects.
+- `Display` and `Debug` omit caller detail, raw facts and the source chain. A
+  logger that walks `std::error::Error::source()` separately can still expose
+  SQL or paths. Send `client_message()` only to the submitting caller: it can
+  name their columns and quote SQL tokens.
+
+## Handle a Flight SQL failure {/* #flight-sql-boundary */}
+
+The built-in Flight SQL server looks for a typed Algeon adapter error first.
+When the error chain contains only an ordinary `DataFusionError`, the server
+still classifies it and emits `x-algeon-error-code`, `x-algeon-error-kind`,
+`x-algeon-error-status` and `x-algeon-error-operation` metadata on the gRPC
+status. Receiving `x-algeon-error-code` therefore proves the server classified
+the failure, not that the original error chain contained an Algeon adapter
+error. Transport errors below the server carry no `x-algeon-*` metadata and
+follow your existing gRPC policy.
+
+The Python ADBC Flight SQL driver picks the exception class from the gRPC
+status code alone, and maps `RESOURCE_EXHAUSTED` to `InternalError`. Both an
+admission-queue rejection and a memory-cap failure therefore raise
+`InternalError` even though the server classified them as `resource_exhausted`.
+Read `x-algeon-error-code`, `x-algeon-error-kind` and `x-algeon-query-id` from
+the exception's `details` list of `(key, value)` pairs instead of branching on
+the Python exception class.
+
+The example below handles two common failures on one path:
+
+1. An unknown table (`SELECT * FROM does_not_exist`), where DataFusion rejects
+   planning without an Algeon adapter error in the chain. The server still
+   returns `INVALID_ARGUMENT` with `x-algeon-error-code=datafusion_planning`,
+   `x-algeon-error-kind=planning`, `x-algeon-error-status=permanent` and an
+   `x-algeon-query-id`.
+2. A full admission queue during execution, where the server returns
+   `RESOURCE_EXHAUSTED` (`dbapi.InternalError` in ADBC) with
+   `x-algeon-error-code=service_overloaded`,
+   `x-algeon-error-kind=resource_exhausted`,
+   `x-algeon-error-status=temporary` and an `x-algeon-query-id`.
+
+```python
+import pyarrow.flight as flight
+from adbc_driver_flightsql import dbapi
+
+
+def read_algeon_metadata(exc: dbapi.Error) -> dict[str, str]:
+    metadata: dict[str, str] = {}
+    for key, value in exc.details or ():
+        if key.startswith("x-algeon-"):
+            metadata[key] = value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value)
+    return metadata
+
+
+def fetch_summary_fields(uri: str, query_id: str) -> dict[str, str]:
+    client = flight.FlightClient(uri)
+    results = client.do_action(flight.Action("GetQueryStatsSummary", query_id.encode("utf-8")))
+    text = b"".join(result.body.to_pybytes() for result in results).decode("utf-8")
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        if line.startswith("# ") and "=" in line:
+            key, value = line[2:].split("=", 1)
+            fields[key] = value
+    return fields
+
+
+def run_query(uri: str, sql: str) -> str:
+    try:
+        with dbapi.connect(uri=uri) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql)
+                cur.fetch_arrow_table()
+        return "succeeded"
+    except dbapi.Error as exc:
+        meta = read_algeon_metadata(exc)
+        code = meta.get("x-algeon-error-code")
+        kind = meta.get("x-algeon-error-kind")
+        query_id = meta.get("x-algeon-query-id")
+        if code is None:
+            # No Algeon metadata: transport or proxy failure below the server.
+            return "transport_error"
+
+        # Unknown table arrives here as code="datafusion_planning", kind="planning".
+        # A full admission queue arrives as dbapi.InternalError with
+        # code="service_overloaded", kind="resource_exhausted".
+        if query_id is None:
+            return f"stop:{code}"
+
+        # Always pass the failing statement's `x-algeon-query-id`, not a shared
+        # `x-algeon-correlation-id` which resolves to the most recent query.
+        summary = fetch_summary_fields(uri, query_id)
+        recovery = summary.get("attempt_retry_recovery")
+        prerequisite = summary.get("attempt_retry_prerequisite")
+
+        if summary.get("sealed") != "true" or recovery is None or prerequisite is None:
+            # No sealed attempt report: do not infer retryability from
+            # `sealed=true` or `x-algeon-error-status=temporary` alone.
+            return f"stop_no_attempt_report:{code}"
+
+        if recovery == "backoff" and prerequisite == "capacity_available":
+            # Confirm the operation is safe to repeat before waiting and resubmitting.
+            return "wait_for_capacity_and_resubmit"
+        if recovery == "retry_another_eligible_device" and prerequisite == "quarantined_device_and_eligible_alternate":
+            return "resubmit_on_alternate_device"
+        if recovery == "change_configuration" and prerequisite == "configuration_changed":
+            return f"change_request_or_config:{code}"
+        if recovery == "recover_backend" and prerequisite == "backend_recovered":
+            return "recover_backend"
+        return f"stop:{recovery}"
+```
+
+When an attempt is rejected because the admission queue is full,
+`GetQueryStatsSummary` for that statement's `x-algeon-query-id` returns the
+sealed attempt labels, including the recovery and prerequisite lines:
+
+~~~text
+# algeon_datafusion_query_stats
+# query_id=4a6c2e19-3e75-4c0d-8f8b-9b70b0f6c1a2
+# outcome=failed
+# sealed=true
+# elapsed_ms=2
+# sql=SELECT SUM(amount) FROM orders
+# attempt_id=attempt-000000000000000886c3b4a7b7f0ef0a
+# attempt_disposition=native
+# attempt_outcome=failed
+# attempt_device_ordinal=none
+# attempt_cleanup_disposition=not_required
+# attempt_cleanup_failure_count=0
+# attempt_capacity_disposition=not_admitted
+# attempt_retry_recovery=backoff
+# attempt_retry_prerequisite=capacity_available
+...
+# incomplete=false
+~~~
+
+Those two lines (`# attempt_retry_recovery=backoff` and
+`# attempt_retry_prerequisite=capacity_available`) establish that the caller can
+consider waiting for capacity to recover before resubmitting. By contrast, if a
+failure occurs before an attempt starts (such as a `datafusion_planning` error
+for an unknown table, or a coordinator registration/ticket limit before native
+admission), the summary contains `# outcome=failed` and `# sealed=true` with no
+`# attempt_*` lines. When no attempt report is present, do not infer that the
+request can be retried, even when `# sealed=true` or
+`x-algeon-error-status=temporary`.
+
+Always query `GetQueryStatsSummary` by the failing status's `x-algeon-query-id`
+rather than a shared `x-algeon-correlation-id`. A correlation ID resolves to the
+most recently registered query under that ID and can return a newer query's
+summary when requests share a connection or run concurrently.
+
+## Memory failures {/* #memory-failures */}
+
+GPU allocation failures all use kind `resource_exhausted` and gRPC
+`RESOURCE_EXHAUSTED`, but their codes carry different provenance and require
+different actions:
+
+| Code | Provenance | What the caller can do |
+| --- | --- | --- |
+| `query_memory_limit_exceeded` | Confirmed to exceed the query's memory cap (`status=permanent`). | Reduce what the failing operation holds (filter or project earlier, split the query), or raise the query cap (`admission.device_profiles.default_query_limit_bytes` or `Query::with_query_cap_bytes`) if device capacity allows. Resubmitting unchanged fails again. |
+| `device_out_of_memory` | Confirmed physical GPU memory exhaustion (`status=temporary`). | Reduce memory demand, inspect device usage and consult the sealed attempt report. Raising the query cap does not add physical GPU capacity. |
+| `device_allocation_failed` | Allocation failed without confirmed cap or physical-memory provenance (`status=temporary`). | Keep the cause unknown, inspect the allocation evidence and sealed attempt report, and do not assume the query exceeded its cap or that a retry will succeed. |
+
+For all three codes, the client message names the failing operation and any
+requested, peak and grant byte counts the error carries, each also in GiB, and
+omits figures that are absent:
+
+- `query_memory_limit_exceeded` names the query-cap remedy (`filter or project earlier, split the query` or raising `admission.device_profiles.default_query_limit_bytes`).
+- `device_out_of_memory` and `device_allocation_failed` name reducing what the
+  failing operation holds and point to the sealed attempt report for retry
+  guidance rather than raising the query cap.
+
+When the operation that exceeded the cap maps the vertices of a string-vertex
+cuGraph call, the `query_memory_limit_exceeded` message ends with the remedy
+`assign Int64 surrogate ids to the string vertices in the edge subquery`. The
+[vertex codebook](../cugraph/graph-options.mdx#vertex-codebook) section
+explains why string vertices raise the peak. A failure in the graph algorithm
+itself or elsewhere in the query keeps the cap message above.
+
+| Fact | Meaning |
+| --- | --- |
+| `native_operation`, `budget_operation` | Code identifier of the failing operation. |
+| `requested_allocation_bytes` | The allocation that failed. |
+| `budget_peak_bytes` | The query's highest allocated byte count, summed over all of its execution lanes and including the failing operation's working set. |
+| `budget_bytes` | The query grant. |
+| `budget_current_bytes` | The query's usage sampled after the failing operation released its working set; kept out of the client message and retained in Flight metadata and `GetQueryStats`. |
+
+## Retry and recovery are evidence-based {/* #retry-and-recovery-are-evidence-based */}
+
+`ErrorStatus` describes the coarse source condition and grants no permission to
+retry:
+
+| Status | Meaning |
+| --- | --- |
+| `Temporary` | The condition may clear, but the error alone does not prove when or how to retry. |
+| `Persistent` | A dependency failure is known or observed to continue. Stop automatic retry and escalate. |
+| `Permanent` | Do not retry the same request automatically; it needs different input, configuration, capability or code. Cancellation is also terminal. |
+
+Use `QueryFailure::retry_advice()` (or `report.retry_advice` from
+`AlgeonAttempt::completion`) in Rust, and `attempt_retry_recovery` /
+`attempt_retry_prerequisite` from `GetQueryStatsSummary` in Flight SQL. Keep
+these states distinct:
+
+- **No attempt report (`None` in Rust, no `# attempt_*` lines in Flight summary)**:
+  No sealed attempt evidence exists (for example, a setup error, a rejected
+  start or a planning failure before an attempt started). Stop automatic retry
+  even if `sealed=true` or `status=temporary`.
+- **`Indeterminate` (`evidence_unavailable`)**: An attempt sealed, but terminal
+  evidence cannot truthfully recommend recovery. Stop automatic retry.
+- **`DoNotRetry` (`none`)**: The attempt was cancelled, dropped, panicked, or
+  had no eligible alternate device after quarantine. Stop automatic retry.
+- **`RecoverBackend` (`backend_recovered`)**: Cleanup isolation or backend
+  health is uncertain. Recover the backend before submitting subsequent
+  requests. If the query itself succeeded (`outcome=succeeded`), keep the
+  succeeded result and recover the backend for later requests.
+
+An execution error does not prove that cleanup finished; only the sealed report
+binds the advice to completed cleanup. Even after satisfying the prerequisite,
+confirm application-level safety before resubmitting: handle any batches already
+delivered on a stream, and verify idempotency or deduplication for statements
+with side effects. [Retry evidence](../design/errors.mdx#retry-evidence) lists
+what each sealed signal can advise.
+
+---
+
+## One identity, several projections {/* #one-identity-several-projections */}
 
 ~~~text
 cuDF / cuGraph / cuVS / cuML
   -> shared native QueryError taxonomy
   -> algeon_datafusion::error::Error
   -> DataFusionError::External
-  -> embedded application or Flight SQL status
+  -> QueryFailure or Flight SQL status
 ~~~
-
-## One identity, several projections {/* #one-identity-several-projections */}
 
 | Field | Use |
 | --- | --- |
@@ -43,53 +379,54 @@ fact appears in the server log's `error_facts` and in `GetQueryStats` as
 read `kind` and `status`, which do not depend on the library.
 
 Do not parse `Display` or `Debug` output, since adapter `Error::Display` emits
-only the human message and native `QueryError` formatting can contain raw
-facts and source text for trusted in-process use.
+only the human message and native `QueryError` formatting can contain raw facts
+and source text for trusted in-process use.
 
-## Handle an embedded query failure {/* #embedded-failures */}
+## Flight SQL status and metadata reference {/* #flight-sql-reference */}
 
-`QueryResult<T>` uses one error type, `QueryFailure`, for session setup,
-collection and streaming. You can also use `?` on backend and DataFusion
-operations in a function returning `QueryResult<T>`.
+Every status returned by the built-in Flight SQL server for an adapter error or
+a classified DataFusion error carries `x-algeon-error-code`,
+`x-algeon-error-kind`, `x-algeon-error-status` and `x-algeon-error-operation`,
+followed by the [projected facts](../design/errors.mdx#projected-facts) that
+apply.
 
-```rust
-use algeon_datafusion::{AlgeonGpuBackend, QueryOutput, QueryResult};
-use datafusion::prelude::SessionContext;
+| Error kind | gRPC code | Client message |
+| --- | --- | --- |
+| `cancelled` | `CANCELLED` | The error message and native message. |
+| `not_found`, `permission_denied`, `unauthenticated` | `NOT_FOUND`, `PERMISSION_DENIED`, `UNAUTHENTICATED` | The error message and native message, or fixed text for a source failure. |
+| `planning`, `invalid_input` | `INVALID_ARGUMENT` | The error message and native message. |
+| `unsupported` | `UNIMPLEMENTED` | The error message and native message. |
+| `resource_exhausted` | `RESOURCE_EXHAUSTED` | Text naming the change the request needs, or pointing to the sealed attempt report for device memory failures. |
+| `execution`, `dependency_failure`, `invariant_violation`, `internal` | `INTERNAL` | Static text pointing at `GetQueryStats`. |
 
-async fn orders(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> QueryResult<QueryOutput> {
-    backend.sql(ctx, "SELECT SUM(amount) FROM orders")
-        .with_query_id("request-42")
-        .collect().await.inspect_err(|failure| {
-            eprintln!("{failure}");
-            if let Some(advice) = failure.retry_advice() {
-                eprintln!("{:?} requires {:?}", advice.recovery, advice.prerequisite);
-            }
-        })
-}
-```
-
-- `failure.report()` returns the sealed report for a query that started,
-  including a planning error or a failing stream item. A setup failure,
-  rejected start or directly converted DataFusion error has no report and no
-  retry advice.
-- `failure.code()`, `kind()` and `status()` classify the failure. For an
-  ordinary DataFusion error these are a presentation classification, not
-  proof that Algeon raised it. `algeon_error()` returns the actual adapter
-  error when present. `datafusion_error()` preserves the framework error.
-- `Display` and `Debug` omit caller detail and the source chain. A logger
-  that walks `source()` separately can still reveal SQL or paths. Send
-  `client_message()` only to the submitting caller: it can name their
-  columns and quote SQL tokens.
+- When the native engine reported the failure, `: ` and the native message
+  (the `x-algeon-native-message` value) follow the error message, as in
+  `native cuGraph SQL GPU-resident query execution failed: exact betweenness requires explicit seeds or k above the configured vertex threshold`.
+  An error message that already quotes the native message is not extended.
+- `invalid_configuration` has kind `invalid_input`. `algorithm_did_not_converge`
+  returns `FAILED_PRECONDITION`.
+- A query that names an unknown table or column fails in DataFusion's planner,
+  so the server classifies it as `datafusion_planning` or `field_not_found` and
+  returns DataFusion's text. `DROP` of a missing object and an unknown GPU
+  function are `object_not_found`. A `CREATE EXTERNAL TABLE` whose location has
+  no object (neither a file nor a non-empty prefix) is
+  `source_object_not_found`.
+- The static text for masked kinds refers to `GetQueryStats` for the query ID
+  in the status's `x-algeon-query-id` metadata. Every failure of a registered
+  statement (`GetFlightInfo` planning, `DoGet`, `DoPut` updates, prepared
+  statement actions) carries `x-algeon-query-id`; metadata RPCs such as
+  `GetCatalogs` do not.
 
 ## Find the Algeon error {/* #crossing-datafusion */}
 
-`From<Error> for DataFusionError` wraps the error once as
+When integrating directly with DataFusion traits instead of `QueryFailure`,
+`From<Error> for DataFusionError` wraps an adapter error once as
 `DataFusionError::External`. DataFusion may add context, diagnostics, shared
 errors or collections around it, and `find_algeon_error()` searches them:
 
 ```rust
-use datafusion::common::DataFusionError;
 use algeon_datafusion::error::DataFusionErrorExt;
+use datafusion::common::DataFusionError;
 
 fn record_failure(error: &DataFusionError) {
     if let Some(algeon) = error.find_algeon_error() {
@@ -107,12 +444,13 @@ fn record_failure(error: &DataFusionError) {
 }
 ```
 
-The search walks source chains and each `DataFusionError::Collection` branch
-in deterministic depth-first pre-order, bounded by depth and total node count,
-and returns the first Algeon error it reaches, whatever its severity. A `None` result means only that
-none was found within that budget. In that case, maintain the application's
-existing DataFusion error policy. For an error wrapped by your own application,
-use `algeon_datafusion::Error::find(&error)` to search from any standard error.
+The search walks source chains and each `DataFusionError::Collection` branch in
+deterministic depth-first pre-order, bounded by depth and total node count, and
+returns the first Algeon error it reaches, whatever its severity. A `None`
+result means only that none was found within that budget; in that case keep the
+application's existing DataFusion error policy. For an error wrapped by your
+own application, use `algeon_datafusion::Error::find(&error)` to search from
+any standard error.
 
 ## Read the native chain {/* #read-the-native-chain */}
 
@@ -122,9 +460,10 @@ source chain. The line can hold query literals, object paths and column names,
 so print it in tests, debuggers and trusted local tools, never in operational
 logs or client responses.
 
-`native_error()` borrows the original `QueryError` when the adapter converted
-a native failure. Its type is available through `algeon_datafusion::error::native`.
-Read typed evidence such as the allocator snapshot from `context()`:
+`native_error()` borrows the original `QueryError` when the adapter converted a
+native failure. Its type is available through
+`algeon_datafusion::error::native`. Read typed evidence such as the allocator
+snapshot from `context()`:
 
 ```rust
 use algeon_datafusion::DataFusionErrorExt;
@@ -140,130 +479,42 @@ fn inspect(error: &DataFusionError) {
 }
 ```
 
-The chain stops at the `QueryError` for Parquet and object-store reads.
-Their reader text can name a sensitive location, so the read boundary keeps
-cuDF's classification and a URI-redacted `cudf_message` fact but attaches no
-source.
+The chain stops at the `QueryError` for Parquet and object-store reads. Their
+reader text can name a sensitive location, so the read boundary keeps cuDF's
+classification and a URI-redacted `cudf_message` fact but attaches no source.
 
-## Retry and recovery are evidence-based {/* #retry-and-recovery-are-evidence-based */}
-
-`ErrorStatus` describes the source condition and grants no permission to retry:
-
-| Status | Meaning |
-| --- | --- |
-| `Temporary` | The condition may clear, but the error alone does not prove when or how to retry. |
-| `Persistent` | A dependency failure is known or observed to continue. Stop automatic retry and escalate. |
-| `Permanent` | Do not retry the same request automatically, since it normally needs different input, configuration, capability or code. Cancellation is also terminal. |
-
-Use `QueryFailure::retry_advice()` or, for explicit attempts, await the
-completion receiver and read `report.retry_advice`. Match `recovery` against
-`algeon_datafusion::attempt::AttemptRetryRecovery` and satisfy its paired
-`AttemptRetryPrerequisite` before submitting a new attempt. Missing evidence
-does not authorize an automatic retry.
-
-An execution error does not prove that cleanup finished; only the sealed
-report binds the advice to completed cleanup. [Retry
-evidence](../design/errors.mdx#retry-evidence) lists what the advice can say.
-
-## Flight SQL status {/* #flight-sql-boundary */}
-
-The built-in server looks for a typed adapter error first. An ordinary
-DataFusion error gets a server-private classification for its gRPC code and
-no public Algeon identity.
-
-| Error kind | gRPC code | Client message |
-| --- | --- | --- |
-| `cancelled` | `CANCELLED` | The error message and native message. |
-| `not_found`, `permission_denied`, `unauthenticated` | `NOT_FOUND`, `PERMISSION_DENIED`, `UNAUTHENTICATED` | The error message and native message, or fixed text for a source failure. |
-| `planning`, `invalid_input` | `INVALID_ARGUMENT` | The error message and native message. |
-| `unsupported` | `UNIMPLEMENTED` | The error message and native message. |
-| `resource_exhausted` | `RESOURCE_EXHAUSTED` | Text naming the change the request needs. |
-| `execution`, `dependency_failure`, `invariant_violation`, `internal` | `INTERNAL` | Static text pointing at `GetQueryStats`. |
-
-- When the native engine reported the failure, `: ` and the native message,
-  the `x-algeon-native-message` value, follow the error message, as in
-  `native cuGraph SQL GPU-resident query execution failed: exact betweenness requires explicit seeds or k above the configured vertex threshold`.
-  An error message that already quotes the native message is not extended.
-- `invalid_configuration` has kind `invalid_input`. `algorithm_did_not_converge`
-  returns `FAILED_PRECONDITION`.
-- A query that names an unknown table or column fails in DataFusion's planner,
-  so its code is `datafusion_planning` or `field_not_found` and the message is
-  DataFusion's text. `DROP` of a missing object and an unknown GPU function are
-  `object_not_found`. A `CREATE EXTERNAL TABLE` whose location has no object,
-  neither a file nor a non-empty prefix, is `source_object_not_found`.
-- The static text refers to `GetQueryStats` for the query id in the status's
-  `x-algeon-query-id` metadata. Every failure of a registered statement
-  (`GetFlightInfo` planning, `DoGet`, `DoPut` updates, prepared statement
-  actions) carries it; metadata RPCs such as `GetCatalogs` do not.
-
-Every status built from an adapter `Error` carries `x-algeon-error-code`,
-`x-algeon-error-kind`, `x-algeon-error-status` and `x-algeon-error-operation`,
-followed by the [projected facts](../design/errors.mdx#projected-facts) that
-apply.
-
-The ADBC Flight SQL driver picks the Python exception class from the gRPC code
-alone, and it maps `RESOURCE_EXHAUSTED` to `InternalError`. A memory-cap
-failure therefore arrives as `InternalError` even though the server classified
-it as `resource_exhausted`. Read `x-algeon-error-code` and `x-algeon-error-kind`
-from the exception's `details` list of `(key, value)` pairs; do not branch
-on the exception class.
-
-### Memory failures {/* #memory-failures */}
-
-For `query_memory_limit_exceeded`, `device_out_of_memory` and
-`device_allocation_failed`, the message names the operation and the requested,
-peak and grant bytes it carries, each also in GiB. The remedy is to
-filter or project earlier, split the query, or raise
-`admission.device_profiles.default_query_limit_bytes` for the device, since an
-unchanged resubmission fails again. A device allocation failure also points at
-the sealed attempt report.
-
-When the operation that exceeded the cap maps the vertices of a string-vertex
-cuGraph call, the `query_memory_limit_exceeded` message ends with the remedy
-`assign Int64 surrogate ids to the string vertices in the edge subquery`. The
-[vertex codebook](../cugraph/graph-options.mdx#vertex-codebook) section
-explains why string vertices raise the peak. A failure in the graph algorithm
-itself or elsewhere in the query keeps the message above.
-
-| Fact | Meaning |
-| --- | --- |
-| `native_operation`, `budget_operation` | Code identifier of the failing operation. |
-| `requested_allocation_bytes` | The allocation that failed. |
-| `budget_peak_bytes` | The query's highest allocated byte count, summed over all of its execution lanes and including the failing operation's working set. |
-| `budget_bytes` | The query grant. |
-| `budget_current_bytes` | The query's usage sampled after the failing operation released its working set, kept out of the message. |
+## Operator and feature diagnostics {/* #operator-diagnostics */}
 
 ### Column element limit {/* #column-element-limit */}
 
 One cuDF column holds at most 2,147,483,647 elements at each level: its rows
-and the child values of each list. A `size_overflow` caused by that limit
-names the column, its element count and the limit. When one relation or
-intermediate result would exceed it, the message also gives the row count that
-fits at the column's width and asks for a filter or a split into row ranges
-combined with `UNION ALL`. When a single Parquet row group exceeds it, the
-message gives the row group size to rewrite the file with. When the overflow
-happens while a join concatenates the chunks of one input, the message also
-names the plan node (`n12`), the chunk count and, for a build input, the build
-side. The column name appears only in the client message, never in the server
-log.
+and the child values of each list. A `size_overflow` caused by that limit names
+the column, its element count and the limit. When one relation or intermediate
+result would exceed it, the message also gives the row count that fits at the
+column's width; the remedy is a filter or a split into row ranges combined with
+`UNION ALL`. When a single Parquet row group exceeds it, the message gives the
+row group size to rewrite the file with. When the overflow happens while a join
+concatenates the chunks of one input, the message also names the plan node
+(`n12`), the chunk count and, for a build input, the build side. The column
+name appears only in the client message, never in the server log.
 
 ### Non-converged algorithms {/* #algorithm-did-not-converge */}
 
 An `algorithm_did_not_converge` message names the algorithm, the iterations
-reached and the configured limits, with matching `algorithm`, `iterations`, `max_iterations` and
-`epsilon` metadata. Resubmitting the identical query reproduces the convergence
-failure. The message ends with the
-native layer's `remedy`, which the error carries once, as a fact. For Katz centrality the remedy is a lower `alpha` (below
-1/lambda_max, the reciprocal of the largest adjacency eigenvalue) or a higher
-`max_iterations`; for HITS and eigenvector centrality it is a higher
-`max_iterations` or `epsilon`.
+reached and the configured limits, with matching `algorithm`, `iterations`,
+`max_iterations` and `epsilon` metadata. Resubmitting the identical query
+reproduces the convergence failure. The message ends with the native layer's
+`remedy`, which the error carries once as a fact. For Katz centrality the
+remedy is a lower `alpha` (below 1/lambda_max, the reciprocal of the largest
+adjacency eigenvalue) or a higher `max_iterations`; for HITS and eigenvector
+centrality it is a higher `max_iterations` or `epsilon`.
 
 ### Strict unsupported rejection {/* #strict-unsupported-rejection */}
 
-In `native_required` mode, an unsupported column cannot stay on the
-DataFusion plan. The code is `final_plan_requirement_unsatisfied`, Flight
-returns `InvalidArgument`, and the message names the first blocking field in
-schema order, its Arrow type and role:
+In `native_required` mode, an unsupported column cannot stay on the DataFusion
+plan. The code is `final_plan_requirement_unsatisfied`, Flight returns
+`InvalidArgument`, and the message names the first blocking field in schema
+order, its Arrow type and role:
 
 ~~~text
 native_required mode rejected a plan that needs DataFusion CPU: GPU execution does not support projected column `countDetail` with Arrow type `List(Decimal128(10, 2))`
@@ -288,12 +539,12 @@ native_required mode rejected a plan that needs DataFusion CPU: GPU execution do
 That status carries `x-algeon-blocking-kind`, from a fixed vocabulary such as
 `cast`, `aggregate_function`, `operator` or `source` (`column_type` for a
 column), and `x-algeon-blocking-subject`, the text before the instruction. Each
-surface carries these names under its own [disclosure rules](../design/errors.mdx#disclosure-model).
+surface carries these names under its own
+[disclosure rules](../design/errors.mdx#disclosure-model).
 
-When plan validation refused the candidate, `x-algeon-reason` is the
-capability reason, such as `unsupported_expression`, and `x-algeon-rule` names
-the check that refused it, such as
-`regexp_replace_replacement_must_not_be_empty`.
+When plan validation refused the candidate, `x-algeon-reason` is the capability
+reason, such as `unsupported_expression`, and `x-algeon-rule` names the check
+that refused it, such as `regexp_replace_replacement_must_not_be_empty`.
 
 A rejected Parquet scan carries kind `source`. Its `x-algeon-reason` is the
 capability reason, for example `native_source_remote_footer_unavailable` when
@@ -317,7 +568,7 @@ The status carries the `reason` as `x-algeon-reason`. Its values are
 `iceberg_unsupported_location_scheme`, `iceberg_storage_properties_mismatch`
 and `iceberg_column_type_mismatch`. The
 [Iceberg support](./overview.mdx#iceberg-rejections) table gives each trigger.
-The table, snapshot id, data file path and column are raw facts and stay out of
+The table, snapshot ID, data file path and column are raw facts and stay out of
 metadata and logs. A retry fails the same way until the table or the `[s3]`
 settings change.
 
@@ -354,8 +605,8 @@ INFO algeon_datafusion.flight_sql.query{query_id="d4b0794e-1560-43f7-9ff8-709894
 | `error_facts_truncated`, `error_diagnostics_truncated` | Present as `true` when a bound shortened the facts or the cause. |
 
 A failure with status `persistent`, such as `device_fault`, logs at `ERROR`,
-because that status asks for escalation. Otherwise the level follows the error
-kind:
+because that status signals an ongoing fault requiring escalation. Otherwise
+the level follows the error kind:
 
 | Level | Kinds |
 | --- | --- |
@@ -373,7 +624,8 @@ that looks like a credential as `<redacted-credential>`. Local paths stay.
 Call `GetQueryStats` with the `query_id` from either line. Its
 `[structured_error]` section repeats the code and the log-safe facts as
 `fact.<name>` and adds the caller-visible schema detail, the statement text
-with `OPTIONS` values masked and the capped source chain. It is the place to look when a line reports `error_facts_truncated=true`.
+with `OPTIONS` values masked and the capped source chain. It is the place to
+look when a line reports `error_facts_truncated=true`.
 
 `--log` takes a tracing filter. `--log info,algeon_datafusion=debug` adds the
 planning report of each statement as a `DEBUG` line just before its failure
@@ -382,14 +634,16 @@ event.
 ## Query stats {/* #query-stats */}
 
 `GetQueryStats` returns the retained diagnostics of one query as UTF-8 text.
-Its action body is a plain string. The server first reads it as a query id. When
-no query has that id, it reads it as a correlation id and picks the most
-recently registered query with that id among the caller's own queries. The
+Its action body is a plain string. The server first reads it as a query ID.
+When no query has that ID, it reads it as a correlation ID and picks the most
+recently registered query with that ID among the caller's own queries. The
 response metadata carries the resolved `x-algeon-query-id`, and
 `x-algeon-correlation-id` when the query has one.
 
-A client that sets its own correlation id does not need to read any response
-header. With the Python ADBC driver, set the header once for the connection:
+For failure handling, pass the failing status's `x-algeon-query-id` so the
+lookup always targets that exact statement. A client that tags requests with a
+correlation ID for tracing or post-run lookup can set the header once per ADBC
+connection:
 
 ```python
 from adbc_driver_flightsql import dbapi
@@ -400,41 +654,29 @@ conn = dbapi.connect(
 )
 ```
 
-To change the id on an open connection, pass the same key to
+To change the ID on an open connection, pass the same key to
 `conn.adbc_connection.set_options(...)` twice: first with an empty string,
-which removes the header, then with the new id. The driver appends a second
-header value otherwise, and the server rejects a request whose correlation id
+which removes the header, then with the new ID. The driver appends a second
+header value otherwise, and the server rejects a request whose correlation ID
 key has more than one value with `INVALID_ARGUMENT`.
 
 `GetQueryStatsSummary` takes the same body and returns only the `#` header
-lines, the attempt labels and the trailer, without the planning and execution
-records:
+lines, the attempt labels (including `# attempt_retry_recovery` and
+`# attempt_retry_prerequisite` when an attempt sealed) and the trailer, without
+the planning and execution records:
 
 ```python
 import pyarrow.flight as flight
 
 client = flight.FlightClient("grpc://127.0.0.1:50051")
-results = client.do_action(flight.Action("GetQueryStatsSummary", b"agent-run-1"))
+results = client.do_action(
+    flight.Action("GetQueryStatsSummary", b"4a6c2e19-3e75-4c0d-8f8b-9b70b0f6c1a2")
+)
 print(b"".join(result.body.to_pybytes() for result in results).decode())
 ```
 
-~~~text
-# algeon_datafusion_query_stats
-# query_id=d09b7593-af81-4e40-a77a-39220a119fb8
-# correlation_id=agent-run-1
-# outcome=succeeded
-# sealed=true
-# elapsed_ms=1106
-# sql=SELECT ...
-# attempt_id=attempt-000000000000000886c3b4a7b7f0ef0a
-# attempt_disposition=native
-# attempt_outcome=succeeded
-...
-# incomplete=false
-~~~
-
-The summary indicates whether the query completed, which device executed it,
-and whether retry advice applies. Call `GetQueryStats` when the answer needs the per-operator
-`[planning]` and `[execution]` rows, the `[structured_error]` facts or the
-explained plans. A simple aggregate already returns a payload of more than
-100 KB.
+The summary shows whether the query completed, which device executed it, and
+whether sealed retry advice applies. Call `GetQueryStats` when you need the
+per-operator `[planning]` and `[execution]` rows, the `[structured_error]`
+facts or the explained plans. A simple aggregate already returns a payload of
+more than 100 KB.
