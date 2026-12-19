@@ -20,7 +20,7 @@ fn benchmark_report_header_and_not_selected_rows_are_stable() {
         .expect("a plan-owned rejection projects to a subgraph row"),
     ];
     let report = NativeTpchBenchmarkReport {
-        metadata,
+        metadata: metadata.into(),
         config,
         devices: Vec::new(),
         rows: vec![NativeTpchBenchmarkRow::not_selected("q02", planning)],
@@ -65,7 +65,7 @@ fn benchmark_report_metadata_identifies_named_sf100_profile() {
         ..NativeTpchBenchmarkConfig::default()
     };
     let report = NativeTpchBenchmarkReport {
-        metadata: benchmark_sf100_metadata(),
+        metadata: benchmark_sf100_metadata().into(),
         config,
         devices: Vec::new(),
         rows: Vec::new(),
@@ -85,7 +85,7 @@ fn benchmark_report_metadata_identifies_named_sf100_profile() {
 fn benchmark_report_metadata_reports_resolved_device_capacity() {
     let config = NativeTpchBenchmarkConfig::default();
     let report = NativeTpchBenchmarkReport {
-        metadata: benchmark_metadata(),
+        metadata: benchmark_metadata().into(),
         config,
         devices: vec![DeviceProvenance {
             ordinal: 0,

@@ -96,7 +96,7 @@ fn sf100_matrix_report(q07_join_strategy_rows: Vec<NativeJoinStrategyMetricRow>)
         ..NativeTpchBenchmarkConfig::default()
     };
     NativeTpchBenchmarkReport {
-        metadata: benchmark_sf100_metadata(),
+        metadata: benchmark_sf100_metadata().into(),
         config,
         devices: Vec::new(),
         rows: vec![
@@ -158,7 +158,7 @@ fn skip_cpu_accepted_row(query_id: &str, metrics: NativeDataFusionExecutionMetri
             details: Box::default(),
         }),
         Ok(native),
-        DEFAULT_PARITY_FLOAT_TOLERANCE,
+        validation::ParityCheck::without_reference(DEFAULT_PARITY_FLOAT_TOLERANCE),
     )
 }
 

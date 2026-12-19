@@ -56,7 +56,8 @@ Release gate (a violated condition writes STOP and publishes no data file)
   * The worktree is not clean at the start or end of a stage, or HEAD or a binary sha256
     changed during the run.
   * A TPC-H row has planning_outcome other than selected, runtime_outcome other than
-    succeeded, parity_status other than matched, or a sample count other than 5.
+    succeeded, parity_status other than matched, or a sample count other than 5, or its
+    TSV read another source than a local Parquet root (tpch_dataset_provenance).
   * A TPC-DS parity row is not matched, or a measured timing row did not succeed.
   * describe_layout finds a manifest and footer mismatch, or the manifest is not the
     expected layout and scale factor; a TPC-H manifest must also name the tpchgen-rs
@@ -364,6 +365,9 @@ def check_tpch_query(path, query):
                         ('tpch_benchmark_wall_time_fields', 'per_measured_iteration_median')):
         if meta.get(key) != wanted:
             reasons.append(f'{query}: {key}={meta.get(key)}, expected {wanted}; the bench binary predates the planning boundary')
+    # The page describes local Parquet datasets by their layout.json; an Iceberg run has none.
+    if meta.get('tpch_dataset_provenance') != 'external_parquet_root':
+        reasons.append(f'{query}: tpch_dataset_provenance={meta.get("tpch_dataset_provenance")}, expected external_parquet_root')
     if meta.get('tpch_benchmark_warmups') != str(WARMUPS) or meta.get('tpch_benchmark_iterations') != str(ITERATIONS):
         reasons.append(f'{query}: warmups={meta.get("tpch_benchmark_warmups")} iterations={meta.get("tpch_benchmark_iterations")}, '
                        f'expected {WARMUPS} and {ITERATIONS}')

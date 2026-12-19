@@ -105,7 +105,8 @@ fnv = "1"
 futures = "0.3"
 getrandom = "0.4"
 # Pinned to the revision apache/datafusion-iceberg pins: the first iceberg-rust
-# tree on Arrow 60. Only the unpublished `algeon-iceberg` crate depends on it.
+# tree on Arrow 60. Only unpublished crates depend on it: `algeon-iceberg`, and
+# `bench` and `tools` behind optional features.
 iceberg = { git = "https://github.com/apache/iceberg-rust.git", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }
 iceberg-catalog-glue = { git = "https://github.com/apache/iceberg-rust.git", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }
 iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust.git", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }

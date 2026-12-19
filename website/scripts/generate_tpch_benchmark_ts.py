@@ -11,9 +11,10 @@ datasets sf100 and sf500 it holds tpch/ID/q01.tsv to q22.tsv (one bench process 
 query), layout.json (fixture/tpc/describe_layout.py) and page-cache.json, and it holds
 environment.json once for the whole run.
 
-The generator refuses a TSV from a bench binary that predates the planning boundary, a
-preamble that differs between the 22 files of a dataset, a config that differs between
-datasets, and a layout that disagrees with the TSV's dataset metadata.
+The generator refuses a TSV from a bench binary that predates the planning boundary, a TSV
+that read another source than a local Parquet root, a preamble that differs between the 22
+files of a dataset, a config that differs between datasets, and a layout that disagrees
+with the TSV's dataset metadata.
 """
 from __future__ import annotations
 
@@ -137,6 +138,9 @@ def load_dataset(run_dir: Path, dataset_id: str, scale: str):
         check_samples(row, "native_wall_ms_samples", "native_wall_ms", iterations, path)
         rows.append(row)
     assert first_meta is not None
+    # layout.json describes local Parquet files; an Iceberg run has no such layout.
+    if first_meta.get("tpch_dataset_provenance") != "external_parquet_root":
+        fail(f"{directory}: tpch_dataset_provenance={first_meta.get('tpch_dataset_provenance')}, expected external_parquet_root")
     if first_meta["tpch_dataset_scale_factor"] != scale:
         fail(f"{directory}: tpch_dataset_scale_factor={first_meta['tpch_dataset_scale_factor']}, expected {scale}")
     layout = json.loads((directory / "layout.json").read_text())

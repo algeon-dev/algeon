@@ -1,8 +1,8 @@
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 use algeon_datafusion::{
     backend::AlgeonGpuBackend,
-    native_exec::SourceChunking,
+    native_exec::{S3SourceStorageProfile, SourceChunking},
     native_report::bench_support::ParityFloatTolerance,
     planner::{AlgeonGpuExecutionMode, AlgeonNativeOptimizerConfig},
 };
@@ -10,8 +10,8 @@ use query_planning::execution_contracts::SourceChunkPlanningMode;
 use query_runtime::runtime::{GpuDeviceMemoryLimit, SourceSchedulerPolicy};
 
 use super::{
-    AlgeonNativeExecutionConfig, DataFusionError, DataFusionResult, DeviceProvenance, SessionStateBuilder,
-    TPCH_QUERIES, TpchQuery, plan_error,
+    ALGEON_PARQUET_DIR_ENV, AlgeonNativeExecutionConfig, DataFusionError, DataFusionResult, DeviceProvenance,
+    SessionStateBuilder, TPCH_QUERIES, TpchQuery, plan_error,
 };
 use crate::{gpu_backend::build_installed_gpu_backend, report_workload::RelationalExecutionSelection};
 
@@ -32,6 +32,14 @@ pub(super) const ALGEON_TPCH_BENCH_NATIVE_SOURCE_CHUNK_PLANNING_MODE_ENV: &str =
     "ALGEON_TPCH_BENCH_NATIVE_SOURCE_CHUNK_PLANNING_MODE";
 /// Target partitions of the CPU DataFusion session; unset keeps the profile's value.
 pub(super) const ALGEON_TPCH_CPU_TARGET_PARTITIONS_ENV: &str = "ALGEON_TPCH_CPU_TARGET_PARTITIONS";
+/// Algeon server TOML file whose `[s3]` table and `[[iceberg.catalogs]]`
+/// entries describe the storage and catalog of the Iceberg data source.
+pub(super) const ALGEON_TPCH_BENCH_ICEBERG_CONFIG_ENV: &str = "ALGEON_TPCH_BENCH_ICEBERG_CONFIG";
+/// `<catalog name>.<namespace>` holding the eight TPC-H tables.
+pub(super) const ALGEON_TPCH_BENCH_ICEBERG_SCHEMA_ENV: &str = "ALGEON_TPCH_BENCH_ICEBERG_SCHEMA";
+/// Local TPC-H Parquet root with the rows of the Iceberg tables, used to check
+/// each query's outputs once on DataFusion CPU.
+pub(super) const ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR_ENV: &str = "ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR";
 pub(super) const ALGEON_TPCH_BENCH_PARITY_FLOAT_ABS_TOLERANCE_ENV: &str =
     "ALGEON_TPCH_BENCH_PARITY_FLOAT_ABS_TOLERANCE";
 pub(super) const ALGEON_TPCH_BENCH_PARITY_FLOAT_REL_TOLERANCE_ENV: &str =
@@ -66,6 +74,7 @@ pub(super) struct NativeTpchBenchmarkConfig {
     pub(super) warmup_iterations: usize,
     pub(super) iterations: usize,
     pub(super) dataset_mode: NativeTpchDatasetMode,
+    pub(super) data_source: NativeTpchDataSource,
     pub(super) parquet_pushdown_filters: Option<bool>,
     pub(super) native_execution: RelationalExecutionSelection,
     pub(super) native_memory_policy: NativeTpchMemoryPolicy,
@@ -139,6 +148,9 @@ impl NativeTpchBenchmarkConfig {
             warmup_iterations: env_usize("ALGEON_TPCH_BENCH_WARMUPS", 0)?,
             iterations: env_usize("ALGEON_TPCH_BENCH_ITERATIONS", 1)?,
             dataset_mode: NativeTpchDatasetMode::from_env("ALGEON_TPCH_BENCH_DATASET_MODE")?,
+            data_source: NativeTpchDataSource::from_vars(|name| {
+                std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+            })?,
             parquet_pushdown_filters: optional_env_bool("ALGEON_TPCH_BENCH_PARQUET_PUSHDOWN_FILTERS")?,
             native_execution: RelationalExecutionSelection::strict_native(),
             native_memory_policy: NativeTpchMemoryPolicy::bounded_from_profile_settings(
@@ -173,6 +185,7 @@ impl NativeTpchBenchmarkConfig {
             ALGEON_TPCH_BENCH_PARITY_FLOAT_REL_TOLERANCE_ENV,
             self.parity_float_tolerance.relative,
         )?;
+        self.data_source.validate(self.dataset_mode)?;
         self.native_memory_policy.validate()
     }
 
@@ -206,8 +219,17 @@ impl NativeTpchBenchmarkConfig {
         .with_source_chunk_planning_mode(policy.source_chunk_planning_mode)
     }
 
-    pub(super) fn new_runtime_resources(&self) -> DataFusionResult<NativeTpchRuntimeResources> {
-        let execution_config = self.native_execution_config_with_resources(&NativeTpchRuntimeResources::unavailable());
+    /// Builds the benchmark backend. `s3_storage` is the `[s3]` storage of an
+    /// Iceberg data source, which native reads use for `s3://` data files.
+    pub(super) fn new_runtime_resources(
+        &self,
+        s3_storage: Option<&S3SourceStorageProfile>,
+    ) -> DataFusionResult<NativeTpchRuntimeResources> {
+        let mut execution_config =
+            self.native_execution_config_with_resources(&NativeTpchRuntimeResources::unavailable());
+        if let Some(storage) = s3_storage {
+            execution_config = execution_config.with_s3_storage(storage.clone());
+        }
         let optimizer_config = AlgeonNativeOptimizerConfig::default().with_native_execution_config(execution_config);
         let backend = build_installed_gpu_backend(
             optimizer_config,
@@ -229,12 +251,119 @@ impl Default for NativeTpchBenchmarkConfig {
             warmup_iterations: 0,
             iterations: 1,
             dataset_mode: NativeTpchDatasetMode::External(NativeTpchScaleFactor::Sf1),
+            data_source: NativeTpchDataSource::Parquet,
             parquet_pushdown_filters: None,
             native_execution: RelationalExecutionSelection::strict_native(),
             native_memory_policy: NativeTpchMemoryPolicy::default(),
             max_source_reads_in_flight: DEFAULT_NATIVE_MAX_SOURCE_READS_IN_FLIGHT,
             cpu_target_partitions: None,
             parity_float_tolerance: DEFAULT_PARITY_FLOAT_TOLERANCE,
+        }
+    }
+}
+
+/// Where the eight TPC-H tables are read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NativeTpchDataSource {
+    /// Local Parquet: `ALGEON_PARQUET_DIR`, a default fixture root or the tiny fixture.
+    Parquet,
+    /// One namespace of an Iceberg catalog.
+    Iceberg(NativeTpchIcebergSource),
+}
+
+/// The Iceberg data source selected by `ALGEON_TPCH_BENCH_ICEBERG_CONFIG` and
+/// `ALGEON_TPCH_BENCH_ICEBERG_SCHEMA`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct NativeTpchIcebergSource {
+    /// Server TOML file read for its `[s3]` table and `[[iceberg.catalogs]]` entries.
+    pub(super) config_file: PathBuf,
+    /// `name` of the `[[iceberg.catalogs]]` entry.
+    pub(super) catalog: String,
+    /// Top-level namespace holding the TPC-H tables.
+    pub(super) namespace: String,
+    /// Local Parquet root whose DataFusion CPU answers each query is checked against.
+    pub(super) reference_parquet_dir: Option<PathBuf>,
+}
+
+impl NativeTpchDataSource {
+    /// Reads the data source from `get`, which returns a variable's value.
+    /// The two Iceberg variables are set together or not at all, and they
+    /// exclude `ALGEON_PARQUET_DIR`. The reference root needs the Iceberg source.
+    pub(super) fn from_vars(mut get: impl FnMut(&'static str) -> Option<String>) -> DataFusionResult<Self> {
+        let config_file = get(ALGEON_TPCH_BENCH_ICEBERG_CONFIG_ENV);
+        let schema = get(ALGEON_TPCH_BENCH_ICEBERG_SCHEMA_ENV);
+        let reference_parquet_dir = get(ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR_ENV);
+        let (config_file, schema) = match (config_file, schema) {
+            (None, None) => {
+                if reference_parquet_dir.is_some() {
+                    return Err(plan_error(format!(
+                        "{ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR_ENV} checks an Iceberg data source; set {ALGEON_TPCH_BENCH_ICEBERG_CONFIG_ENV} and {ALGEON_TPCH_BENCH_ICEBERG_SCHEMA_ENV} as well"
+                    )));
+                }
+                return Ok(Self::Parquet);
+            },
+            (Some(config_file), Some(schema)) => (config_file, schema),
+            _ => {
+                return Err(plan_error(format!(
+                    "set both {ALGEON_TPCH_BENCH_ICEBERG_CONFIG_ENV} and {ALGEON_TPCH_BENCH_ICEBERG_SCHEMA_ENV} to read TPC-H from Iceberg, or neither"
+                )));
+            },
+        };
+        if get(ALGEON_PARQUET_DIR_ENV).is_some() {
+            return Err(plan_error(format!(
+                "{ALGEON_PARQUET_DIR_ENV} and {ALGEON_TPCH_BENCH_ICEBERG_CONFIG_ENV} select two data sources; unset one"
+            )));
+        }
+        if config_file.trim().is_empty() {
+            return Err(plan_error(format!("{ALGEON_TPCH_BENCH_ICEBERG_CONFIG_ENV} must name a server TOML file")));
+        }
+        let schema = schema.trim();
+        let Some((catalog, namespace)) =
+            schema.split_once('.').filter(|(catalog, namespace)| !catalog.is_empty() && !namespace.is_empty())
+        else {
+            return Err(plan_error(format!(
+                "invalid {ALGEON_TPCH_BENCH_ICEBERG_SCHEMA_ENV}: {schema}; expected <catalog name>.<namespace>"
+            )));
+        };
+        let reference_parquet_dir = match reference_parquet_dir {
+            Some(dir) if dir.trim().is_empty() => {
+                return Err(plan_error(format!(
+                    "{ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR_ENV} must name a TPC-H Parquet root"
+                )));
+            },
+            dir => dir.map(PathBuf::from),
+        };
+        Ok(Self::Iceberg(NativeTpchIcebergSource {
+            config_file: PathBuf::from(config_file),
+            catalog: catalog.to_string(),
+            namespace: namespace.to_string(),
+            reference_parquet_dir,
+        }))
+    }
+
+    fn validate(&self, dataset_mode: NativeTpchDatasetMode) -> DataFusionResult<()> {
+        let Self::Iceberg(_) = self else {
+            return Ok(());
+        };
+        if !cfg!(feature = "iceberg") {
+            return Err(plan_error(format!(
+                "{ALGEON_TPCH_BENCH_ICEBERG_CONFIG_ENV} needs the bench crate's `iceberg` feature; build with --features iceberg or --all-features"
+            )));
+        }
+        if dataset_mode == NativeTpchDatasetMode::AllowTiny {
+            return Err(plan_error(format!(
+                "the Iceberg data source needs ALGEON_TPCH_BENCH_DATASET_MODE=sf<N>_external to declare its scale; observed {}",
+                dataset_mode.as_str()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The reference Parquet root, when the run checks one.
+    pub(super) fn reference_parquet_dir(&self) -> Option<&PathBuf> {
+        match self {
+            Self::Parquet => None,
+            Self::Iceberg(source) => source.reference_parquet_dir.as_ref(),
         }
     }
 }

@@ -16,6 +16,8 @@ use crate::tpch_benchmark::{
 };
 
 mod config_dataset;
+#[cfg(feature = "iceberg")]
+mod iceberg_source;
 mod large_keyed_join_gate;
 mod output_fingerprint;
 mod provenance;
@@ -113,7 +115,7 @@ fn benchmark_report_schema_v4_rows_match_header_columns() {
         ..NativeTpchBenchmarkConfig::default()
     };
     let report = NativeTpchBenchmarkReport {
-        metadata: benchmark_metadata(),
+        metadata: benchmark_metadata().into(),
         config,
         devices: Vec::new(),
         rows: vec![
@@ -122,7 +124,7 @@ fn benchmark_report_schema_v4_rows_match_header_columns() {
                 accepted_planning_row("q01"),
                 Ok(timed_cpu_run("output-fnv1a64:0000000000000001")),
                 Ok(timed_native_run("output-fnv1a64:0000000000000001")),
-                DEFAULT_PARITY_FLOAT_TOLERANCE,
+                validation::ParityCheck::without_reference(DEFAULT_PARITY_FLOAT_TOLERANCE),
             ),
             NativeTpchBenchmarkRow::not_selected("q02", not_supported_planning_row("q02")),
             NativeTpchBenchmarkRow::planning_failure(

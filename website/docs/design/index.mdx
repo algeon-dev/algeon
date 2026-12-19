@@ -52,8 +52,9 @@ their dependencies.
 The adapter imports each query crate directly. The engine imports planning
 and runtime. Runtime imports planning. These three query crates have no
 DataFusion dependency. Imports come from the crate that owns the item.
-`algeon-iceberg` imports the adapter and iceberg-rust; only `algeon-server`
-imports it, behind its `iceberg` feature.
+`algeon-iceberg` imports the adapter and iceberg-rust. `algeon-server`
+imports it behind its `iceberg` feature, and the unpublished `bench` and
+`tools` crates behind their `iceberg` and `iceberg-local-e2e` features.
 
 Below them, the GPU component crates provide Rust APIs over NVIDIA's RAPIDS
 libraries:

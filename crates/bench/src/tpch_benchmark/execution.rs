@@ -6,10 +6,9 @@ use std::{
 
 use algeon_datafusion::{
     attempt::AttemptOptions, native_exec::below_native_admission, native_report::bench_support::ParityRowOrdering,
-    session::RECOMMENDED_METADATA_CACHE_LIMIT_BYTES,
 };
 use arrow::datatypes::SchemaRef;
-use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::TryStreamExt;
 use query_runtime::observability::SealedRuntimeObservationSnapshot;
 
@@ -18,9 +17,9 @@ use super::{
     DataFusionErrorExt, DataFusionResult, ExecutionPlan, FinalPlanDisposition, MetricsSet,
     NativeDataFusionExecutionMetrics, NativeDataFusionPlanningReport, NativeDataFusionPlanningRow,
     NativeDataFusionPlanningWorkloadItem, NativeTpchBenchmarkConfig, NativeTpchRuntimeResources,
-    NativeTpchTimingMetrics, RecordBatch, SessionConfig, SessionContext, SessionStateBuilder, TaskContext,
-    TpchDatasetMetadata, TpchQuery, collect, dataset, get_record_batch_memory_size, plan_error,
-    plan_with_native_diagnostics, tpch_report_session_config, validation,
+    NativeTpchTimingMetrics, RecordBatch, SessionConfig, SessionContext, SessionStateBuilder, TaskContext, TpchQuery,
+    collect, dataset::BenchmarkTables, get_record_batch_memory_size, plan_error, plan_with_native_diagnostics,
+    tpch_report_session_config, validation,
 };
 use crate::report_workload::tpch::tpch_tuned_cpu_session_config;
 
@@ -70,6 +69,7 @@ fn sum_samples(planning: &[Duration], execution: &[Duration]) -> Vec<Duration> {
 pub(super) struct PlannedCpuQuery {
     _ctx: SessionContext,
     plan: Arc<dyn ExecutionPlan>,
+    execution_runtime_env: Option<Arc<RuntimeEnv>>,
     row_ordering: ParityRowOrdering,
     setup: Duration,
     planning: Duration,
@@ -146,7 +146,7 @@ pub(super) struct PlannedNativeQuery {
 }
 
 pub(super) async fn plan_native_query(
-    metadata: &TpchDatasetMetadata,
+    tables: &BenchmarkTables,
     query: &TpchQuery,
     config: &NativeTpchBenchmarkConfig,
     resources: &NativeTpchRuntimeResources,
@@ -154,12 +154,12 @@ pub(super) async fn plan_native_query(
     let setup_started = Instant::now();
     let optimizer_config = native_optimizer_config(config, resources);
     let builder = SessionStateBuilder::new_with_default_features()
-        .with_config(native_session_config(config))
-        .with_runtime_env(benchmark_runtime_env()?);
+        .with_config(tables.session_config(native_session_config(config)))
+        .with_runtime_env(tables.runtime_env()?);
     let builder = resources.install_on(builder)?;
     let state = builder.with_algeon_native(optimizer_config).build();
     let ctx = SessionContext::new_with_state(state);
-    let scale = dataset::register_tpch_tables(&ctx, metadata).await?;
+    let scale = tables.register(&ctx).await?;
     let setup = setup_started.elapsed();
     let planning_started = Instant::now();
     let df = ctx.sql(&query.sql(scale)).await?;
@@ -185,13 +185,6 @@ pub(super) fn native_optimizer_config(
             .with_native_execution_config(config.native_execution_config_with_resources(resources))
     });
     config.native_execution.configure_native_optimizer(base).expect("native TPC-H benchmark installs the native rule")
-}
-
-/// The Flight SQL server's metadata cache limit, on both the native and the CPU
-/// session, so planning time and footer re-reads do not depend on which engine
-/// ran the query.
-fn benchmark_runtime_env() -> DataFusionResult<Arc<RuntimeEnv>> {
-    RuntimeEnvBuilder::new().with_metadata_cache_limit(RECOMMENDED_METADATA_CACHE_LIMIT_BYTES).build_arc()
 }
 
 pub(super) fn native_session_config(config: &NativeTpchBenchmarkConfig) -> SessionConfig {
@@ -335,12 +328,12 @@ fn validate_replanned_native_row(
 }
 
 pub(super) async fn run_cpu_query_iterations(
-    metadata: &TpchDatasetMetadata,
+    tables: &BenchmarkTables,
     query: &TpchQuery,
     config: &NativeTpchBenchmarkConfig,
 ) -> Result<TimedQueryRun, CpuRunFailure> {
     for _ in 0..config.warmup_iterations {
-        let planned = plan_cpu_query(metadata, query, config).await?;
+        let planned = plan_cpu_query(tables, query, config).await?;
         let _ = collect_cpu_plan_once(planned).await?;
     }
 
@@ -349,7 +342,7 @@ pub(super) async fn run_cpu_query_iterations(
     let mut planning_samples = Vec::with_capacity(config.iterations);
     let mut final_measurement = None;
     for _ in 0..config.iterations {
-        let planned = plan_cpu_query(metadata, query, config).await?;
+        let planned = plan_cpu_query(tables, query, config).await?;
         setup_samples.push(planned.setup);
         planning_samples.push(planned.planning);
         let schema = planned.plan.schema();
@@ -368,7 +361,7 @@ pub(super) async fn run_cpu_query_iterations(
 }
 
 pub(super) async fn run_native_query_iterations(
-    metadata: &TpchDatasetMetadata,
+    tables: &BenchmarkTables,
     query: &TpchQuery,
     config: &NativeTpchBenchmarkConfig,
     expected_planning_row: &NativeDataFusionPlanningRow,
@@ -376,12 +369,15 @@ pub(super) async fn run_native_query_iterations(
     artifact_dir: Option<&std::path::Path>,
     pending_observations: &mut Vec<(String, ObservationCapture)>,
 ) -> Result<TimedNativeQueryRun, NativeRunFailure> {
+    let execution_runtime_env = tables.execution_runtime_env();
     for _ in 0..config.warmup_iterations {
-        let planned = plan_native_query(metadata, query, config, resources).await.map_err(native_not_started)?;
+        let planned = plan_native_query(tables, query, config, resources).await.map_err(native_not_started)?;
         if planned.planning_row.outcome == Some(CandidateOutcomeKind::Selected) {
             validate_replanned_native_row(query.id, expected_planning_row, &planned.planning_row)
                 .map_err(native_not_started)?;
-            let _ = collect_native_plan_once(planned.plan, resources, None).await.map_err(native_started)?;
+            let _ = collect_native_plan_once(planned.plan, resources, None, execution_runtime_env.as_ref())
+                .await
+                .map_err(native_started)?;
         } else {
             return Err(NativeRunFailure {
                 runtime_started: false,
@@ -400,7 +396,7 @@ pub(super) async fn run_native_query_iterations(
     for iteration in 0..config.iterations {
         let iteration_started = Instant::now();
         let observation_capture = (iteration == 0 && artifact_dir.is_some()).then(|| Arc::new(Mutex::new(None)));
-        let planned = plan_native_query(metadata, query, config, resources).await.map_err(native_not_started)?;
+        let planned = plan_native_query(tables, query, config, resources).await.map_err(native_not_started)?;
         setup_samples.push(planned.setup);
         planning_samples.push(planned.planning);
         if planned.planning_row.outcome != Some(CandidateOutcomeKind::Selected) {
@@ -414,10 +410,14 @@ pub(super) async fn run_native_query_iterations(
             .map_err(native_not_started)?;
         let schema = planned.plan.schema();
         let started = Instant::now();
-        let (batches, metrics) =
-            collect_native_plan_once(Arc::clone(&planned.plan), resources, observation_capture.as_ref())
-                .await
-                .map_err(native_started)?;
+        let (batches, metrics) = collect_native_plan_once(
+            Arc::clone(&planned.plan),
+            resources,
+            observation_capture.as_ref(),
+            execution_runtime_env.as_ref(),
+        )
+        .await
+        .map_err(native_started)?;
         execution_samples.push(started.elapsed());
         final_measurement =
             Some(measure_output(schema, planned.row_ordering.clone(), batches).map_err(native_started)?);
@@ -463,27 +463,53 @@ fn native_not_started(error: DataFusionError) -> NativeRunFailure {
     NativeRunFailure { runtime_started: false, message: error.to_string(), details }
 }
 
+/// Runs `query` once on DataFusion CPU over the reference tables, outside the
+/// timed iterations, for the parity check against the reference answer.
+pub(super) async fn run_reference_query(
+    reference: &BenchmarkTables,
+    query: &TpchQuery,
+    config: &NativeTpchBenchmarkConfig,
+) -> Result<QueryMeasurement, CpuRunFailure> {
+    let planned = plan_cpu_query(reference, query, config).await?;
+    let schema = planned.plan.schema();
+    let row_ordering = planned.row_ordering.clone();
+    let batches = collect_cpu_plan_once(planned).await?;
+    measure_output(schema, row_ordering, batches).map_err(cpu_started)
+}
+
 async fn plan_cpu_query(
-    metadata: &TpchDatasetMetadata,
+    tables: &BenchmarkTables,
     query: &TpchQuery,
     config: &NativeTpchBenchmarkConfig,
 ) -> Result<PlannedCpuQuery, CpuRunFailure> {
     let setup_started = Instant::now();
-    let runtime_env = benchmark_runtime_env().map_err(cpu_not_started)?;
-    let ctx = SessionContext::new_with_config_rt(cpu_session_config(config), runtime_env);
-    let scale = dataset::register_tpch_tables(&ctx, metadata).await.map_err(cpu_not_started)?;
+    let runtime_env = tables.runtime_env().map_err(cpu_not_started)?;
+    let ctx = SessionContext::new_with_config_rt(tables.session_config(cpu_session_config(config)), runtime_env);
+    let scale = tables.register(&ctx).await.map_err(cpu_not_started)?;
     let setup = setup_started.elapsed();
     let planning_started = Instant::now();
     let df = ctx.sql(&query.sql(scale)).await.map_err(cpu_not_started)?;
     let row_ordering = validation::row_ordering(df.logical_plan());
     let plan = df.create_physical_plan().await.map_err(cpu_not_started)?;
     let planning = planning_started.elapsed();
-    Ok(PlannedCpuQuery { _ctx: ctx, plan, row_ordering, setup, planning })
+    let execution_runtime_env = tables.execution_runtime_env();
+    Ok(PlannedCpuQuery { _ctx: ctx, plan, execution_runtime_env, row_ordering, setup, planning })
 }
 
 async fn collect_cpu_plan_once(planned: PlannedCpuQuery) -> Result<Vec<RecordBatch>, CpuRunFailure> {
-    let PlannedCpuQuery { _ctx, plan, .. } = planned;
-    collect(plan, Arc::new(TaskContext::default())).await.map_err(cpu_started)
+    let PlannedCpuQuery { _ctx, plan, execution_runtime_env, .. } = planned;
+    collect(plan, execution_task_context(execution_runtime_env.as_ref())).await.map_err(cpu_started)
+}
+
+/// The default task context, with `runtime_env` in place of the default
+/// runtime when the tables need it at execution: Iceberg scans open their
+/// `s3://` files through the session's object store registry.
+fn execution_task_context(runtime_env: Option<&Arc<RuntimeEnv>>) -> Arc<TaskContext> {
+    let context = TaskContext::default();
+    Arc::new(match runtime_env {
+        Some(runtime_env) => context.with_runtime(Arc::clone(runtime_env)),
+        None => context,
+    })
 }
 
 /// Runs `plan` once. A plain `collect` runs it as an internal attempt; a run
@@ -492,6 +518,7 @@ async fn collect_native_plan_once(
     plan: Arc<dyn ExecutionPlan>,
     resources: &NativeTpchRuntimeResources,
     observation_capture: Option<&ObservationCapture>,
+    runtime_env: Option<&Arc<RuntimeEnv>>,
 ) -> DataFusionResult<(Vec<RecordBatch>, MetricsSet)> {
     let batches = match (observation_capture, resources.backend()) {
         (Some(capture), Some(backend)) => {
@@ -502,10 +529,14 @@ async fn collect_native_plan_once(
                     *slot = Some(snapshot);
                 }
             });
-            let stream = attempt.execute_physical_plan(Arc::clone(&plan), &SessionContext::new())?;
+            let ctx = match runtime_env {
+                Some(runtime_env) => SessionContext::new_with_config_rt(SessionConfig::new(), Arc::clone(runtime_env)),
+                None => SessionContext::new(),
+            };
+            let stream = attempt.execute_physical_plan(Arc::clone(&plan), &ctx)?;
             stream.try_collect().await?
         },
-        _ => collect(Arc::clone(&plan), Arc::new(TaskContext::default())).await?,
+        _ => collect(Arc::clone(&plan), execution_task_context(runtime_env)).await?,
     };
     let metrics = below_native_admission(&plan).metrics().unwrap_or_default();
     Ok((batches, metrics))

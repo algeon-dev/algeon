@@ -7,13 +7,15 @@ use workloads::tpch::TpchScaleFactor;
 
 use super::*;
 use crate::tpch_benchmark::config::{
+    ALGEON_TPCH_BENCH_ICEBERG_CONFIG_ENV, ALGEON_TPCH_BENCH_ICEBERG_SCHEMA_ENV,
     ALGEON_TPCH_BENCH_NATIVE_DEVICE_BUDGET_BYTES_ENV, ALGEON_TPCH_BENCH_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV,
     ALGEON_TPCH_BENCH_NATIVE_MAX_RETRY_ATTEMPTS_ENV, ALGEON_TPCH_BENCH_NATIVE_MAX_ROW_GROUPS_PER_CHUNK_ENV,
     ALGEON_TPCH_BENCH_NATIVE_MAX_SOURCE_CHUNK_BYTES_ENV, ALGEON_TPCH_BENCH_NATIVE_MIN_RETRY_CHUNK_ROW_GROUPS_ENV,
     ALGEON_TPCH_BENCH_NATIVE_PROFILE_ENV, ALGEON_TPCH_BENCH_NATIVE_SOURCE_CHUNK_PLANNING_MODE_ENV,
-    DEFAULT_NATIVE_MAX_RETRY_ATTEMPTS, DEFAULT_NATIVE_MIN_RETRY_CHUNK_ROW_GROUPS, TPCH_NATIVE_PROFILE_CUSTOM,
-    TPCH_NATIVE_PROFILE_SF100_GPU_THROUGHPUT, TPCH_SF100_GPU_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK,
-    TPCH_SF100_GPU_THROUGHPUT_MAX_SOURCE_CHUNK_BYTES,
+    ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR_ENV, DEFAULT_NATIVE_MAX_RETRY_ATTEMPTS,
+    DEFAULT_NATIVE_MIN_RETRY_CHUNK_ROW_GROUPS, NativeTpchDataSource, NativeTpchIcebergSource,
+    TPCH_NATIVE_PROFILE_CUSTOM, TPCH_NATIVE_PROFILE_SF100_GPU_THROUGHPUT,
+    TPCH_SF100_GPU_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK, TPCH_SF100_GPU_THROUGHPUT_MAX_SOURCE_CHUNK_BYTES,
 };
 
 #[test]
@@ -87,7 +89,7 @@ fn host_spill_limit_override_is_custom_and_reported_beside_the_device_budget() {
     assert_eq!(profile.device_budget, NativeTpchDeviceBudget::Automatic);
 
     let report = NativeTpchBenchmarkReport {
-        metadata: benchmark_metadata(),
+        metadata: benchmark_metadata().into(),
         config: NativeTpchBenchmarkConfig {
             native_memory_policy: NativeTpchMemoryPolicy::bounded_from_profile_settings(profile),
             ..NativeTpchBenchmarkConfig::default()
@@ -311,4 +313,58 @@ async fn benchmark_runner_validates_direct_config_before_selecting_queries() {
 
     assert!(error.to_string().contains("unknown TPC-H query id q99"));
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn iceberg_data_source_reads_both_variables_and_excludes_local_parquet() {
+    let from = |vars: &[(&str, &str)]| {
+        NativeTpchDataSource::from_vars(|name| {
+            vars.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_string())
+        })
+    };
+    let config = (ALGEON_TPCH_BENCH_ICEBERG_CONFIG_ENV, "/etc/algeon/server.toml");
+    let schema = (ALGEON_TPCH_BENCH_ICEBERG_SCHEMA_ENV, "rest.tpch.sf1");
+    let reference = (ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR_ENV, "/data/tpch/sf1");
+
+    assert_eq!(from(&[]).unwrap(), NativeTpchDataSource::Parquet);
+    // The catalog name ends at the first dot; the rest names the namespace.
+    assert_eq!(
+        from(&[config, schema, reference]).unwrap(),
+        NativeTpchDataSource::Iceberg(NativeTpchIcebergSource {
+            config_file: PathBuf::from("/etc/algeon/server.toml"),
+            catalog: "rest".to_string(),
+            namespace: "tpch.sf1".to_string(),
+            reference_parquet_dir: Some(PathBuf::from("/data/tpch/sf1")),
+        })
+    );
+    for (vars, message) in [
+        (&[config][..], "set both"),
+        (&[schema][..], "set both"),
+        (&[reference][..], "checks an Iceberg data source"),
+        (&[config, schema, (ALGEON_PARQUET_DIR_ENV, "/data/tpch/sf1")][..], "select two data sources"),
+        (&[config, (ALGEON_TPCH_BENCH_ICEBERG_SCHEMA_ENV, "tpch_sf1")][..], "expected <catalog name>.<namespace>"),
+        (&[config, (ALGEON_TPCH_BENCH_ICEBERG_SCHEMA_ENV, "rest.")][..], "expected <catalog name>.<namespace>"),
+    ] {
+        let error = from(vars).expect_err("an incomplete or conflicting data source must fail");
+        assert!(error.to_string().contains(message), "{vars:?}: {error}");
+    }
+}
+
+#[test]
+fn iceberg_data_source_needs_a_declared_scale() {
+    let source = NativeTpchDataSource::Iceberg(NativeTpchIcebergSource {
+        config_file: PathBuf::from("/etc/algeon/server.toml"),
+        catalog: "rest".to_string(),
+        namespace: "tpch_sf1".to_string(),
+        reference_parquet_dir: None,
+    });
+    let config = |dataset_mode| NativeTpchBenchmarkConfig {
+        dataset_mode,
+        data_source: source.clone(),
+        ..NativeTpchBenchmarkConfig::default()
+    };
+
+    config(NativeTpchDatasetMode::External(NativeTpchScaleFactor::Sf1)).validate().unwrap();
+    let error = config(NativeTpchDatasetMode::AllowTiny).validate().expect_err("a tiny Iceberg run has no scale");
+    assert!(error.to_string().contains("ALGEON_TPCH_BENCH_DATASET_MODE=sf<N>_external"), "{error}");
 }
