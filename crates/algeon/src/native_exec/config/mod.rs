@@ -168,21 +168,21 @@ impl NativeExecutionConfig {
         self
     }
 
-    /// Attach a diagnostic query id to native execution metrics.
+    /// Sets the default query ID for native diagnostics. An explicit query ID
+    /// on the attempt takes precedence when planning GPU nodes.
     pub fn with_query_id(mut self, query_id: impl Into<QueryId>) -> Self {
         self.query_id = Some(query_id.into());
         self
     }
 
-    /// Attach a query id only when the caller has not supplied one.
-    pub(crate) fn with_query_id_if_absent(mut self, query_id: impl Into<QueryId>) -> Self {
-        if self.query_id.is_none() {
-            self.query_id = Some(query_id.into());
-        }
+    pub(crate) fn ensure_query_id(mut self) -> Self {
+        self.query_id.get_or_insert_with(QueryId::mint);
         self
     }
 
-    /// Attach a parent trace id to native diagnostics.
+    /// Sets the parent trace ID for native planning diagnostics. Flight SQL
+    /// can override it per request. Runtime recording uses the attempt's
+    /// trace context and leaves the trace unset when no context was supplied.
     pub fn with_trace_id(mut self, trace_id: impl Into<TraceId>) -> Self {
         self.trace_id = Some(trace_id.into());
         self

@@ -212,7 +212,8 @@ those slots even when only one client connects.
 Use `collect()` when all result batches fit in host memory. For a DataFrame
 from the same backend, use `backend.dataframe(frame).collect().await?`.
 The attempt starts after you construct the frame. To track a request, add
-`.with_query_id("request-42")` before `collect()` or `stream()`.
+`.with_query_id("request-42")` before `collect()` or `stream()`. Native
+planning uses this ID in place of the backend's default diagnostic ID.
 
 For larger results, add `futures = "0.3"` to your dependencies. In `run`,
 replace the lines from `let QueryOutput` through `print_batches(&batches)?;`

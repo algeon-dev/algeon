@@ -47,14 +47,25 @@ impl BackendFixture {
         resource_policy: GpuQueuePolicy,
         execution_mode: GpuExecutionMode,
     ) -> Self {
+        Self::with_config(queue_capacity, resource_policy, execution_mode, Self::execution_config())
+    }
+
+    fn execution_config() -> NativeExecutionConfig {
+        NativeExecutionConfig::new(SourceChunking::try_new(64 * 1024 * 1024, 2, 3, 1).expect("valid source chunking"))
+    }
+
+    fn with_config(
+        queue_capacity: Option<usize>,
+        resource_policy: GpuQueuePolicy,
+        execution_mode: GpuExecutionMode,
+        config: NativeExecutionConfig,
+    ) -> Self {
         let guard = super::root_gpu_fixture::lock();
         let profile = GpuDeviceProfile::new(0)
             .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: 256 * 1024 * 1024 });
         let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
         let mut builder = GpuBackend::builder()
-            .with_native_execution_config(NativeExecutionConfig::new(
-                SourceChunking::try_new(64 * 1024 * 1024, 2, 3, 1).expect("valid source chunking"),
-            ))
+            .with_native_execution_config(config)
             .with_devices([device])
             .with_queue_policy(resource_policy)
             .with_execution_mode(execution_mode);
@@ -332,6 +343,52 @@ async fn native_context(backend: &GpuBackend) -> SessionContext {
     .await
     .expect("register parquet");
     ctx
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_attempt_ids_reach_native_diagnostics_on_a_shared_backend() -> QueryResult<()> {
+    let backend = BackendFixture::with_config(
+        None,
+        GpuQueuePolicy::default(),
+        GpuExecutionMode::NativePreferred,
+        BackendFixture::execution_config().with_query_id("template").with_trace_id("parent"),
+    );
+    let ctx = native_context(&backend).await;
+    let logical = ctx.state().create_logical_plan(NATIVE_AGGREGATE_SQL).await?;
+    let (_, detached) = plan_with_native_diagnostics(&ctx.state(), &logical).await?;
+    assert_eq!(detached.report.query_id().unwrap().as_str(), "template");
+
+    for (id, options) in
+        [("orders-1", AttemptOptions::default().with_trace_context("opaque")), ("orders-2", AttemptOptions::default())]
+    {
+        let attempt = backend.begin_attempt(options.with_query_id(id))?;
+        let completion = attempt.completion();
+        let mut stream = attempt.execute_sql(&ctx, NATIVE_AGGREGATE_SQL).await?;
+        while let Some(batch) = stream.next().await {
+            batch?;
+        }
+        let report = completion.await;
+        assert_eq!(report.query_id.as_ref().unwrap().as_str(), id);
+        let diagnostics = attempt.planning_diagnostics().unwrap();
+        assert_eq!(diagnostics.report.query_id().unwrap().as_str(), id);
+        assert_eq!(diagnostics.report.trace_id().unwrap().as_str(), "parent");
+        let snapshot = attempt.sealed_native_execution_snapshot().unwrap();
+        assert!(!snapshot.metrics.plan_task_mapping_rows.is_empty());
+        assert!(snapshot.metrics.plan_task_mapping_rows.iter().all(|row| row.query_id == id));
+    }
+
+    let rejected = backend
+        .sql(&ctx, NATIVE_AGGREGATE_SQL)
+        .with_query_id("rejected")
+        .with_query_cap_bytes(512 << 20)
+        .collect()
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code(), ErrorCode::QueryBudgetUnavailable);
+    assert!(rejected.report().unwrap().admission.is_none());
+    assert_eq!(rejected.algeon_error().unwrap().fact_value("query_id"), Some("rejected"));
+    assert_eq!(rejected.report().unwrap().query_id.as_ref().unwrap().as_str(), "rejected");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

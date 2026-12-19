@@ -171,6 +171,10 @@ impl Invocation {
     /// Applies this invocation's per-query execution inputs to a config that
     /// planning is about to copy into a GPU node.
     pub(crate) fn execution_config(&self, config: NativeExecutionConfig) -> NativeExecutionConfig {
+        let config = match self.attempt().and_then(InvocationAttempt::query_id) {
+            Some(id) => config.with_query_id(id.as_str()),
+            None => config,
+        };
         #[cfg(feature = "server")]
         if let Some(execution) = self.0.execution.lock().unwrap_or_else(PoisonError::into_inner).clone() {
             let config = config.with_io_lifecycle(execution.io_lifecycle).with_host_output_memory_pool_accounting(true);

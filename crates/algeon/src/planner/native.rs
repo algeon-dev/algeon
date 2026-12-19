@@ -33,7 +33,6 @@ use datafusion::{
 };
 use query_planning::{
     admission::{AttemptCapabilityEvidence, AttemptExecutionManifest, AttemptExecutionOccurrence},
-    correlation::QueryId,
     optimizer::NativeOptimizerDiagnostics,
     plan::{PlanFingerprint, QueryPlan},
     source::SourceDiagnostics,
@@ -426,12 +425,7 @@ impl AlgeonNativePhysicalOptimizerRule {
             Some(invocation) => invocation.execution_config(native_execution_config),
             None => native_execution_config,
         }
-        .with_query_id_if_absent(
-            attempt
-                .and_then(InvocationAttempt::query_id)
-                .map(|query_id| QueryId::new(query_id.as_str()))
-                .unwrap_or_else(QueryId::mint),
-        );
+        .ensure_query_id();
         let mut native_optimizer_options = self.config.native_optimizer_options().clone();
         let stream_fanout_replay = &mut native_optimizer_options.stream_fanout_replay;
         stream_fanout_replay.device_budget_bytes = stream_fanout_replay.device_budget_bytes.or_else(|| {

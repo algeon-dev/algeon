@@ -123,10 +123,13 @@ impl NativeExecutionConfig {
         {
             context = context.with_query_id(query_id)?;
         }
+        // A recording session always has a query ID, even when unassigned.
+        // Its trace identity is fixed at admission, including an absent trace.
         if context.context().trace_id().is_none()
-            && let Some(trace_id) = self.trace_id.clone()
+            && let Some(trace_id) = &self.trace_id
+            && context.context().runtime_observation().query_id().is_none()
         {
-            context = context.with_trace_id(trace_id)?;
+            context = context.with_trace_id(trace_id.clone())?;
         }
         if let Some(lifecycle) = &self.io_lifecycle {
             context = context.with_io_lifecycle(lifecycle.clone());
