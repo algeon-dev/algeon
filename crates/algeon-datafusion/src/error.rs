@@ -28,6 +28,7 @@
 //!   it is neither a client response nor log text.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     error::Error as StdError,
     fmt,
@@ -354,8 +355,8 @@ impl Facts {
         self.values.iter().map(|(key, fact)| (*key, fact.value.as_str()))
     }
 
-    fn insert(&mut self, key: &'static str, value: String) {
-        self.insert_with_log_safety(key, value, false);
+    fn insert(&mut self, key: &'static str, value: String) -> bool {
+        self.insert_with_log_safety(key, value, false)
     }
 
     /// Inserts a fact approved by the caller for log disclosure.
@@ -363,22 +364,27 @@ impl Facts {
     /// Empty or duplicate keys follow [`Facts`] collision rules. The reserved
     /// truncation marker is retained as raw data and cannot mark itself log-safe.
     pub fn insert_log_safe(&mut self, key: &'static str, value: String) {
+        let _ = self.insert_log_safe_checked(key, value);
+    }
+
+    fn insert_log_safe_checked(&mut self, key: &'static str, value: String) -> bool {
         // The truncation marker is owned by the projection. A caller value under
         // this key is stored raw and never marked log-safe. Such a value cannot
         // spoof the synthetic retained marker.
-        self.insert_with_log_safety(key, value, key != ERROR_FACTS_TRUNCATED_KEY);
+        self.insert_with_log_safety(key, value, key != ERROR_FACTS_TRUNCATED_KEY)
     }
 
-    fn insert_with_log_safety(&mut self, key: &'static str, value: String, log_safe: bool) {
+    fn insert_with_log_safety(&mut self, key: &'static str, value: String, log_safe: bool) -> bool {
         if key.is_empty() {
             self.record_collision(EMPTY_FACT_KEY);
-            return;
+            return false;
         }
         if key == FACT_COLLISION_KEYS || self.values.contains_key(key) {
             self.record_collision(key);
-            return;
+            return false;
         }
         self.values.insert(key, FactValue { value, log_safe });
+        true
     }
 
     fn record_collision(&mut self, key: &'static str) {
@@ -544,6 +550,178 @@ fn truncate_with_marker(value: &str, max_bytes: usize) -> (String, bool) {
     (format!("{}{MARKER}", &value[..end]), true)
 }
 
+/// Typed memory-failure diagnostics preserved across the adapter boundary.
+///
+/// Each field is independently optional because producers know different
+/// subsets (for example, a direct cuDF FFI error may carry only the requested
+/// bytes while a budgeted native failure carries the full query-domain
+/// snapshot). First valid evidence wins per field, matching [`Facts`]
+/// first-write collision rules. Client messages, Flight metadata, logs and
+/// query stats derive their outputs from these typed values rather than
+/// re-parsing native numbers from strings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MemoryDiagnostics {
+    pub(crate) native_operation: Option<Cow<'static, str>>,
+    pub(crate) budget_operation: Option<Cow<'static, str>>,
+    pub(crate) requested_allocation_bytes: Option<u64>,
+    pub(crate) budget_bytes: Option<u64>,
+    pub(crate) budget_peak_bytes: Option<u64>,
+    pub(crate) budget_current_bytes: Option<u64>,
+}
+
+impl MemoryDiagnostics {
+    fn from_native(source: &QueryError) -> Self {
+        let context = source.context();
+        let usage = context.memory.as_ref().and_then(|memory| memory.usage);
+        let mut memory = Self {
+            native_operation: Some(Cow::Borrowed(source.operation())),
+            budget_operation: context.memory.as_ref().map(|memory| memory.operation.clone()),
+            requested_allocation_bytes: context.failed_allocation_bytes,
+            budget_bytes: usage.map(|usage| usage.limit_bytes),
+            budget_peak_bytes: usage.map(|usage| usage.peak_bytes),
+            budget_current_bytes: usage.map(|usage| usage.current_bytes),
+        };
+        // Only raw string facts absent from typed `FailureContext` (such as
+        // `QueryError::with_fact("budget_bytes", ...)` outside a budget scope)
+        // are validated once at this boundary.
+        if memory.budget_operation.is_none()
+            && let Some(operation) = source.fact_value("budget_operation")
+        {
+            memory.budget_operation = Some(Cow::Owned(operation.to_string()));
+        }
+        for key in NATIVE_MEMORY_FACT_KEYS {
+            if memory.byte_value(key).is_none()
+                && let Some(raw) = source.fact_value(key)
+            {
+                memory.record_fact(key, raw);
+            }
+        }
+        memory
+    }
+
+    fn from_cudf(source: &cudf::Error) -> Option<Self> {
+        let mut memory = Self::default();
+        if let Some(detail) = source.ffi_detail() {
+            memory.requested_allocation_bytes = Some(detail.requested_bytes);
+        }
+        if let Some(detail) = source.budget_exhaustion() {
+            memory.budget_operation = Some(Cow::Borrowed(detail.operation()));
+            if let Some(usage) = detail.query_usage() {
+                memory.budget_bytes = Some(usage.allocation_limit_bytes);
+                memory.budget_peak_bytes = Some(usage.peak_bytes);
+                memory.budget_current_bytes = Some(usage.current_bytes);
+            }
+        }
+        (!memory.is_empty()).then_some(memory)
+    }
+
+    fn from_facts(facts: &Facts) -> Option<Self> {
+        let mut memory = Self::default();
+        for (key, value) in facts.iter() {
+            if is_memory_fact_key(key) {
+                memory.record_fact(key, value);
+            }
+        }
+        (!memory.is_empty()).then_some(memory)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.native_operation.is_none()
+            && self.budget_operation.is_none()
+            && self.requested_allocation_bytes.is_none()
+            && self.budget_bytes.is_none()
+            && self.budget_peak_bytes.is_none()
+            && self.budget_current_bytes.is_none()
+    }
+
+    pub(crate) fn operation(&self) -> Option<&str> {
+        self.native_operation.as_deref().or(self.budget_operation.as_deref())
+    }
+
+    fn byte_value(&self, key: &str) -> Option<u64> {
+        match key {
+            "requested_allocation_bytes" => self.requested_allocation_bytes,
+            "budget_bytes" => self.budget_bytes,
+            "budget_peak_bytes" => self.budget_peak_bytes,
+            "budget_current_bytes" => self.budget_current_bytes,
+            _ => None,
+        }
+    }
+
+    fn byte_entries(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        [
+            ("requested_allocation_bytes", self.requested_allocation_bytes),
+            ("budget_bytes", self.budget_bytes),
+            ("budget_peak_bytes", self.budget_peak_bytes),
+            ("budget_current_bytes", self.budget_current_bytes),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|bytes| (key, bytes)))
+    }
+
+    fn record_fact(&mut self, key: &'static str, value: &str) {
+        let parse_into = |slot: &mut Option<u64>| {
+            if slot.is_none() {
+                *slot = value.parse::<u64>().ok();
+            }
+        };
+        match key {
+            "native_operation" => {
+                self.native_operation.get_or_insert_with(|| Cow::Owned(value.to_string()));
+            },
+            "budget_operation" => {
+                self.budget_operation.get_or_insert_with(|| Cow::Owned(value.to_string()));
+            },
+            "requested_allocation_bytes" => parse_into(&mut self.requested_allocation_bytes),
+            "budget_bytes" => parse_into(&mut self.budget_bytes),
+            "budget_peak_bytes" => parse_into(&mut self.budget_peak_bytes),
+            "budget_current_bytes" => parse_into(&mut self.budget_current_bytes),
+            _ => {},
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ErrorDetails {
+    client_detail: Option<ClientDetail>,
+    memory_diagnostics: Option<MemoryDiagnostics>,
+}
+
+fn record_memory_fact(slot: &mut Option<Box<ErrorDetails>>, key: &'static str, value: &str) {
+    let mut memory = slot.as_mut().and_then(|details| details.memory_diagnostics.take()).unwrap_or_default();
+    memory.record_fact(key, value);
+    let updated = (!memory.is_empty()).then_some(memory);
+    set_memory_diagnostics(slot, updated);
+}
+
+fn set_memory_diagnostics(slot: &mut Option<Box<ErrorDetails>>, memory: Option<MemoryDiagnostics>) {
+    match (slot.as_mut(), memory) {
+        (Some(details), Some(memory)) => details.memory_diagnostics = Some(memory),
+        (None, Some(memory)) => {
+            *slot = Some(Box::new(ErrorDetails { client_detail: None, memory_diagnostics: Some(memory) }));
+        },
+        (Some(details), None) => {
+            details.memory_diagnostics = None;
+            if details.client_detail.is_none() {
+                *slot = None;
+            }
+        },
+        (None, None) => {},
+    }
+}
+
+fn is_memory_fact_key(key: &str) -> bool {
+    matches!(
+        key,
+        "native_operation"
+            | "budget_operation"
+            | "requested_allocation_bytes"
+            | "budget_bytes"
+            | "budget_peak_bytes"
+            | "budget_current_bytes"
+    )
+}
+
 /// Structured adapter error with stable classification and facts.
 ///
 /// [`fmt::Display`] renders only the human-facing [`Self::message`].
@@ -556,9 +734,9 @@ pub struct Error {
     operation: &'static str,
     message: String,
     facts: Facts,
-    /// Boxed so an `Error` without detail stays small; the detail is present
-    /// on strict rejections and schema validation failures.
-    client_detail: Option<Box<ClientDetail>>,
+    /// Boxed so `Error` stays under clippy's `result_large_err` threshold and
+    /// errors without detail or memory diagnostics perform no extra allocation.
+    details: Option<Box<ErrorDetails>>,
     /// Set at most once; later `with_source` calls keep the first cause.
     source: Option<BoxedSourceError>,
 }
@@ -743,7 +921,7 @@ impl Error {
         let message = message.into();
         let operation = if operation.is_empty() { FALLBACK_OPERATION } else { operation };
         let message = if message.is_empty() { FALLBACK_MESSAGE.to_string() } else { message };
-        Self { code, operation, message, facts: Facts::new(), client_detail: None, source: None }
+        Self { code, operation, message, facts: Facts::new(), details: None, source: None }
     }
 
     /// Adds one machine-readable fact.
@@ -757,7 +935,12 @@ impl Error {
     /// [`Self::with_log_safe_fact`] disclosure choice.
     #[must_use]
     pub fn with_fact(mut self, key: &'static str, value: impl ToString) -> Self {
-        self.facts.insert(key, value.to_string());
+        if self.facts.insert(key, value.to_string())
+            && is_memory_fact_key(key)
+            && let Some(stored) = self.facts.get(key)
+        {
+            record_memory_fact(&mut self.details, key, stored);
+        }
         self
     }
 
@@ -780,7 +963,12 @@ impl Error {
     /// collision policy.
     #[must_use]
     pub fn with_log_safe_fact(mut self, key: &'static str, value: impl ToString) -> Self {
-        self.facts.insert_log_safe(key, value.to_string());
+        if self.facts.insert_log_safe_checked(key, value.to_string())
+            && is_memory_fact_key(key)
+            && let Some(stored) = self.facts.get(key)
+        {
+            record_memory_fact(&mut self.details, key, stored);
+        }
         self
     }
 
@@ -788,14 +976,25 @@ impl Error {
     /// attached yet.
     #[must_use]
     pub fn with_client_detail(mut self, detail: ClientDetail) -> Self {
-        self.client_detail.get_or_insert_with(|| Box::new(detail));
+        self.details.get_or_insert_with(Box::default).client_detail.get_or_insert(detail);
         self
     }
 
     /// Replaces this error's fact set with an existing set, preserving its disclosure flags and collision evidence.
     pub fn with_preserved_facts(mut self, facts: Facts) -> Self {
+        set_memory_diagnostics(&mut self.details, MemoryDiagnostics::from_facts(&facts));
         self.facts = facts;
         self
+    }
+
+    /// Copies classification, facts, client detail and typed memory diagnostics
+    /// under a new boundary message without re-parsing facts.
+    #[cfg_attr(not(feature = "server"), expect(dead_code, reason = "only the server boundary rewrites messages"))]
+    pub(crate) fn clone_with_message(&self, message: impl Into<String>) -> Self {
+        let mut error = Self::new(self.code, self.operation, message);
+        error.facts = self.facts.clone();
+        error.details = self.details.clone();
+        error
     }
 
     /// Attaches the source error when no source is already present.
@@ -832,21 +1031,30 @@ impl Error {
     pub fn from_cudf(operation: &'static str, message: impl Into<String>, source: cudf::Error) -> Self {
         // Server I/O lifecycle wraps cuDF errors without a native QueryError. The
         // adapter derives the code from the runtime's single cuDF classification,
-        // so only one mapping table exists.
+        // so only one mapping table exists, and retains typed FFI/budget byte
+        // counts directly without round-tripping through string parsing.
         let code = code_for_native_error(query_error_code_for_cudf_error(&source));
-        let mut error = Self::new(code, operation, message)
-            .with_log_safe_fact(RAPIDS_LIBRARY_FACT, "cudf")
-            .with_log_safe_fact("cudf_code", source.code())
-            .with_log_safe_fact("cudf_kind", source.kind())
-            .with_log_safe_fact("cudf_status", source.status())
-            .with_log_safe_fact("cudf_operation", source.operation());
+        let memory = MemoryDiagnostics::from_cudf(&source);
+        let mut error = Self::new(code, operation, message);
+        error.facts.insert_log_safe(RAPIDS_LIBRARY_FACT, "cudf".to_string());
+        error.facts.insert_log_safe("cudf_code", source.code().to_string());
+        error.facts.insert_log_safe("cudf_kind", source.kind().to_string());
+        error.facts.insert_log_safe("cudf_status", source.status().to_string());
+        error.facts.insert_log_safe("cudf_operation", source.operation().to_string());
         if let Some(detail) = source.ffi_detail() {
-            error = error
-                .with_log_safe_fact("failure_source", detail.failure_source)
-                .with_log_safe_fact("requested_allocation_bytes", detail.requested_bytes)
-                .with_log_safe_fact("allocation_alignment", detail.alignment)
-                .with_log_safe_fact("cuda_status", detail.cuda_error);
+            error.facts.insert_log_safe("failure_source", detail.failure_source.to_string());
+            error.facts.insert_log_safe("allocation_alignment", detail.alignment.to_string());
+            error.facts.insert_log_safe("cuda_status", detail.cuda_error.to_string());
         }
+        if let Some(memory) = &memory {
+            if let Some(budget_op) = memory.budget_operation.as_deref() {
+                error.facts.insert("budget_operation", budget_op.to_string());
+            }
+            for (key, bytes) in memory.byte_entries() {
+                error.facts.insert_log_safe(key, bytes.to_string());
+            }
+        }
+        set_memory_diagnostics(&mut error.details, memory);
         match cudf_message_fact(&source) {
             Some(cudf_message) => error.with_fact("cudf_message", cudf_message),
             None => error,
@@ -884,30 +1092,40 @@ impl Error {
     /// `message` should be human-facing adapter context.
     pub(crate) fn from_native(operation: &'static str, message: impl Into<String>, source: QueryError) -> Self {
         let code = code_for_native_error(source.code());
-        let mut error = Self::new(code, operation, message)
-            .with_log_safe_fact("native_code", source.code())
-            .with_log_safe_fact("native_kind", source.kind())
-            .with_log_safe_fact("native_status", source.status())
-            .with_log_safe_fact("native_operation", source.operation())
-            .with_fact("native_message", source.message());
+        let memory = MemoryDiagnostics::from_native(&source);
+        let mut error = Self::new(code, operation, message);
+        error.facts.insert_log_safe("native_code", source.code().to_string());
+        error.facts.insert_log_safe("native_kind", source.kind().to_string());
+        error.facts.insert_log_safe("native_status", source.status().to_string());
+        error.facts.insert_log_safe("native_operation", source.operation().to_string());
+        error.facts.insert("native_message", source.message().to_string());
         let mut collision_keys = Vec::new();
         for (key, value) in source.wire_facts() {
             if key == NATIVE_FACT_COLLISION_KEYS || error.facts.get(key).is_some() {
                 collision_keys.push(key);
                 continue;
             }
-            let value = value.into_owned();
-            if NATIVE_LOG_SAFE_FACT_KEYS.contains(&key)
-                || (NATIVE_MEMORY_FACT_KEYS.contains(&key) && value.parse::<u64>().is_ok())
-            {
-                error.facts.insert_log_safe(key, value);
+            if NATIVE_LOG_SAFE_FACT_KEYS.contains(&key) {
+                error.facts.insert_log_safe(key, value.into_owned());
+            } else if let Some(bytes) = memory.byte_value(key) {
+                error.facts.insert_log_safe(key, bytes.to_string());
             } else {
-                error.facts.insert(key, value);
+                error.facts.insert(key, value.into_owned());
             }
         }
         if !collision_keys.is_empty() {
             error.facts.insert_log_safe(NATIVE_FACT_COLLISION_KEYS, collision_keys.join(","));
         }
+        // If `failed_allocation_bytes` arrived on `FailureContext` without a
+        // companion wire fact, surface it as a log-safe byte fact too so logs
+        // and query stats see the same typed request size as messages and
+        // Flight metadata.
+        if let Some(bytes) = memory.requested_allocation_bytes
+            && error.facts.get("requested_allocation_bytes").is_none()
+        {
+            error.facts.insert_log_safe("requested_allocation_bytes", bytes.to_string());
+        }
+        set_memory_diagnostics(&mut error.details, (!memory.is_empty()).then_some(memory));
         error.with_source(source)
     }
 
@@ -1024,7 +1242,13 @@ impl Error {
 
     /// Caller schema detail this error names.
     pub fn client_detail(&self) -> Option<&ClientDetail> {
-        self.client_detail.as_deref()
+        self.details.as_deref().and_then(|details| details.client_detail.as_ref())
+    }
+
+    /// Typed memory-failure diagnostics preserved across adapter output
+    /// boundaries (client messages, Flight metadata, logs and query stats).
+    pub(crate) fn memory_diagnostics(&self) -> Option<&MemoryDiagnostics> {
+        self.details.as_deref().and_then(|details| details.memory_diagnostics.as_ref())
     }
 
     /// Returns the underlying source error when one was attached.

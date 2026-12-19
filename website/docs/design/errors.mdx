@@ -177,8 +177,9 @@ and tests compare each surface on its own terms, never as equal strings.
   operational classifications.
 - Native facts are raw at the adapter too, with two exceptions that
   `from_native` copies into the log-safe projection: the byte counts of a
-  memory failure, when they parse as integers, and `rapids_library`, whose
-  value each RAPIDS library wrapper writes from a closed vocabulary.
+  memory failure (carried as typed integers from `FailureContext`, or validated
+  once on ingestion for raw string facts) and `rapids_library`, whose value
+  each RAPIDS library wrapper writes from a closed vocabulary.
 - `Error::message()` never carries blocking text or caller column names.
   `blocking_kind` is a log-safe fact next to `reason`, and so is the `rule`
   of a plan-validation rejection.
@@ -221,8 +222,9 @@ error carries them:
 
 - Each key is the fact name with `x-algeon-` prepended and each `_` written as
   `-`, for example `x-algeon-requested-allocation-bytes`.
-- Operation values are code identifiers. Byte values are re-rendered from a
-  parsed integer, and a fact that is not a number is omitted.
+- Operation values are code identifiers. Byte values are formatted from the
+  adapter's typed memory diagnostics; a raw `with_fact` value that is not an
+  unsigned integer is rejected on ingestion and omitted.
 - `rule` names the planner check that refused a plan, such as
   `regexp_replace_replacement_must_not_be_empty`. Planning records a
   validator's own `reason` fact under that key in its rejection facts, so
@@ -261,11 +263,13 @@ message and query stats.
   a CUDA error with the recorded attribution.
 
 - The allocation peak is the highest byte count the allocator recorded for the
-  failing scope, including the working set of the failing operation. A request
-  that failed against the grant did not fit beside it.
-- An operation that runs under a budget token reports the peak of its stream's
-  allocator member. Any other operation reports the peak of the attempt's
-  allocation domain, whose limit is the grant.
+  query memory domain, including the working set of the failing operation. A
+  request that failed against the grant did not fit beside it.
+- Both paths report counters for the attempt's query memory domain (all stream
+  members of the query together, bounded by the attempt grant): an operation
+  running under a budget token captures `query_usage` inside the cuDF budget
+  scope, while any other operation samples `attempt_allocation_domain_usage` at
+  the engine boundary.
 - The message carries no current-usage figure, because a sample taken once the
   error is returned reflects the working set the failing operation has already
   released. A figure the error does not carry is left out of the message.

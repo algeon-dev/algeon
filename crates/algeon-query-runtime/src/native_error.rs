@@ -166,6 +166,7 @@ fn with_cudf_ffi_detail_facts(mut error: QueryError, source: &cudf::Error) -> Qu
     error = error
         .with_fact("failure_source", detail.failure_source)
         .with_fact("requested_allocation_bytes", detail.requested_bytes)
+        .with_failed_allocation_bytes(detail.requested_bytes)
         .with_fact("allocation_alignment", detail.alignment)
         .with_fact("cuda_status", detail.cuda_error);
     if detail.domain_id != 0 {
@@ -176,9 +177,6 @@ fn with_cudf_ffi_detail_facts(mut error: QueryError, source: &cudf::Error) -> Qu
     }
     if detail.generation != 0 {
         error = error.with_fact("allocation_domain_generation", detail.generation);
-    }
-    if detail.requested_bytes != 0 {
-        error = error.with_failed_allocation_bytes(detail.requested_bytes);
     }
     error
 }
@@ -357,5 +355,38 @@ mod tests {
         );
         assert!(unscoped.context().memory.is_none());
         assert!(unscoped.wire_facts().all(|(key, _)| !key.starts_with("budget_")));
+        assert_eq!(unscoped.context().failed_allocation_bytes, None);
+    }
+
+    #[test]
+    fn cudf_ffi_detail_preserves_zero_absent_and_nonzero_requested_bytes() {
+        use cudf::testing::error;
+        let with_bytes = |requested_bytes: u64| {
+            let source = error::with_ffi_detail_for_test(
+                error::new_with_for_test(cudf::ErrorCode::OutOfMemory, "cudf.test.req", "oom"),
+                cudf::CudfErrorDetail {
+                    status: 0,
+                    failure_source: cudf::CudfErrorFailureSource::ReservationLimit,
+                    domain_id: 0,
+                    member_id: 0,
+                    generation: 0,
+                    requested_bytes,
+                    alignment: 256,
+                    cuda_error: -1,
+                    message: "oom".to_string(),
+                },
+            );
+            cudf_query_error("query_engine.test.req", "wrapped cudf failure", source)
+        };
+
+        let zero = with_bytes(0);
+        assert_eq!(zero.context().failed_allocation_bytes, Some(0));
+        assert_eq!(zero.fact_value("requested_allocation_bytes"), Some("0"));
+        assert_eq!(zero.wire_fact("fact_collision_keys"), None);
+
+        let known = with_bytes(4_096);
+        assert_eq!(known.context().failed_allocation_bytes, Some(4_096));
+        assert_eq!(known.fact_value("requested_allocation_bytes"), Some("4096"));
+        assert_eq!(known.wire_fact("fact_collision_keys"), None);
     }
 }

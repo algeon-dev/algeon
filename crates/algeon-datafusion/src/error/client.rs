@@ -319,17 +319,16 @@ fn client_status_message(error: &Error, internal_message: &str) -> String {
 /// text enters the message. Returns `None` when the error carries none of
 /// them.
 fn memory_failure_detail(error: &Error) -> Option<String> {
-    let bytes = |key: &str| error.fact_value(key).and_then(|value| value.parse::<u64>().ok());
-    let operation = error.fact_value("native_operation").or_else(|| error.fact_value("budget_operation"));
+    let memory = error.memory_diagnostics()?;
     let clauses = [
-        bytes("requested_allocation_bytes").map(|value| format!("it requested {}", bytes_with_gib(value))),
-        bytes("budget_peak_bytes").map(|value| format!("the allocation peak was {}", bytes_with_gib(value))),
-        bytes("budget_bytes").map(|value| format!("the query grant is {}", bytes_with_gib(value))),
+        memory.requested_allocation_bytes.map(|value| format!("it requested {}", bytes_with_gib(value))),
+        memory.budget_peak_bytes.map(|value| format!("the allocation peak was {}", bytes_with_gib(value))),
+        memory.budget_bytes.map(|value| format!("the query grant is {}", bytes_with_gib(value))),
     ]
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
-    let location = operation.map(|operation| format!(" in {operation}"));
+    let location = memory.operation().map(|operation| format!(" in {operation}"));
     if clauses.is_empty() && location.is_none() {
         return None;
     }

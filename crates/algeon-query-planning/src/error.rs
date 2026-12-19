@@ -735,8 +735,10 @@ impl QueryError {
         self
     }
 
-    /// Retains the size of the allocation request that failed. The first size wins. It is typed
-    /// evidence for the memory a retry must find, never a wire fact.
+    /// Retains the size of the allocation request that failed, including zero
+    /// when a lower layer reported zero. The first size wins. It is typed
+    /// evidence for retry sizing and adapter memory diagnostics, never a wire
+    /// fact.
     #[must_use]
     #[doc(hidden)]
     pub fn with_failed_allocation_bytes(mut self, bytes: u64) -> Self {
@@ -1023,6 +1025,22 @@ mod tests {
         assert_eq!(error.context().graph_cache_scope_peak_bytes, Some(4_096));
         assert_eq!(error.fact_value("graph_cache_scope_peak_bytes"), None);
         assert!(error.to_json()["facts"].get("graph_cache_scope_peak_bytes").is_none());
+    }
+
+    #[test]
+    fn failed_allocation_bytes_distinguishes_zero_absent_and_first_value() {
+        let absent = QueryError::new(QueryErrorCode::DeviceAllocationFailed, "query_engine.test.req", "absent");
+        assert_eq!(absent.context().failed_allocation_bytes, None);
+
+        let zero = QueryError::new(QueryErrorCode::DeviceAllocationFailed, "query_engine.test.req", "zero")
+            .with_failed_allocation_bytes(0);
+        assert_eq!(zero.context().failed_allocation_bytes, Some(0));
+
+        let first_wins =
+            QueryError::new(QueryErrorCode::QueryMemoryLimitExceeded, "query_engine.test.req", "first wins")
+                .with_failed_allocation_bytes(4_096)
+                .with_failed_allocation_bytes(8_192);
+        assert_eq!(first_wins.context().failed_allocation_bytes, Some(4_096));
     }
 
     #[test]
