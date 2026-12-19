@@ -1,12 +1,14 @@
 # Algeon for DataFusion
 
-`algeon-datafusion` runs supported [Apache DataFusion](https://datafusion.apache.org/) plans
-on NVIDIA GPUs through RAPIDS. A physical optimizer rule replaces whole relational plan
-candidates with cuDF execution and leaves the rest of the plan on the DataFusion CPU path.
-SQL table functions expose cuGraph, cuVS and cuML algorithms, so one query can select an
-algorithm's input, run it and join the result. Setup, supported SQL, configuration and
-design are documented at [algeon.dev](https://algeon.dev). Algeon is experimental; APIs
-and query behavior may change between releases.
+Use `algeon-datafusion` to run [Apache DataFusion](https://datafusion.apache.org/)
+queries on NVIDIA GPUs. cuDF handles supported relational operations.
+With cuGraph, cuVS or cuML enabled, you can pass a subquery to a GPU
+function and join its output in the same SQL statement.
+
+The default mode, `NativeRequired`, rejects plans that still need DataFusion
+CPU operators. Choose [an execution mode](https://algeon.dev/integration/execution-modes)
+before building your backend. Algeon is experimental. APIs and query behavior
+may change between releases.
 
 ## Dependencies
 
@@ -27,18 +29,19 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 | `nvml` | Live device diagnostics through NVML | none |
 | `iceberg` | Set by `algeon-iceberg` so `algeon_version()` lists Iceberg support; enabling it directly adds nothing | none |
 
-No feature is on by default. Algeon needs Linux, an NVIDIA GPU and a CUDA toolkit, and
-Cargo does not build the RAPIDS libraries. The example uses a sibling Algeon
-checkout. Build the libraries from that same checkout and
-point `ALGEON_NATIVE_DIR` and `LD_LIBRARY_PATH` at the installed prefixes.
-[Building for an application](https://algeon.dev/build/rust-dependency) gives the build
-order per feature and the loader setup; [Prerequisites](https://algeon.dev/build/prerequisites)
-covers the driver, toolkit and host compiler.
+No features are enabled by default. You need [Linux, an NVIDIA GPU and a
+CUDA toolkit](https://algeon.dev/build/prerequisites). The manifest assumes a
+sibling Algeon checkout. [Build the native libraries](https://algeon.dev/build/from-source)
+from that checkout before running Cargo. Set `ALGEON_NATIVE_DIR` and
+`LD_LIBRARY_PATH` as shown in the [application example](https://algeon.dev/integration/datafusion-session#dependencies).
 
 ## Example
 
-Use `with_exclusive_device` only if this process owns the whole device's
-allocator. `NativePreferred` permits DataFusion to run a CPU-only query.
+This example checks session setup and result collection. `NativePreferred`
+allows the query to run entirely on the CPU. To verify GPU execution,
+[run the Parquet example](https://algeon.dev/integration/datafusion-session#quickstart).
+
+Use `with_exclusive_device` only if your process owns the entire device's allocator.
 
 ```rust,no_run
 use std::time::Duration;
@@ -71,5 +74,5 @@ its sealed report. Inspect `failure.code()` and `failure.retry_advice()`
 instead of parsing the message. For large results use `stream()` and call
 `finish().await` for the report.
 
-[DataFusion session](https://algeon.dev/integration/datafusion-session) walks through the
-same steps, adds the algorithm SQL families and explains execution modes.
+See [query reports](https://algeon.dev/integration/observability) for the
+execution path, outcome and GPU grant for each workload.

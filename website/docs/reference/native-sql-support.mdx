@@ -118,7 +118,7 @@ other distinct aggregates and ordered aggregate arguments are not.
   and can differ from DataFusion. The exact-host policy matches DataFusion with
   fewer supported key and aggregate types. See
   `statistical_aggregate_execution_mode` in
-  [configuration](../integration/configuration.mdx).
+  [configuration](./server-configuration.mdx).
 
 ## Sources
 
@@ -126,7 +126,7 @@ Parquet is the native file format, read from local paths or `s3://` object
 stores. Schema mapping and remote read capability are validated before
 execution, and a scan that fails either check keeps the DataFusion baseline.
 Iceberg tables from REST and Glue catalogs scan as Parquet; see
-[Iceberg support](../integration/overview.mdx#iceberg-support) for the table
+[Iceberg support](../integration/data-sources.mdx#iceberg-support) for the table
 features that are rejected.
 Validate ad-hoc SQL with `algeon_explain_coverage`, or `EXPLAIN GPU` over
 Flight SQL, against the catalog and server configuration that will execute

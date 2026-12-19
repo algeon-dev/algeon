@@ -74,7 +74,7 @@ support inference on neural networks trained in PyTorch.
 `cuml_forest_predict` reads a model file from the configured models directory.
 Without that directory, the catalog lists the function as unavailable with
 `model_root_unconfigured`. See
-[Configuration](../integration/configuration.mdx#models-and-forest-inference)
+[Configuration](../reference/server-configuration.mdx#models-and-forest-inference)
 for the `[models]` TOML table. Allocations run within the admitted query
 memory cap. Requests exceeding that cap produce a typed allocation error.
 

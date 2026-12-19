@@ -18,7 +18,7 @@ import styles from '@site/src/css/homepage.module.css';
 <p className={styles.lead}>Run graph algorithms, vector search and machine learning on GPUs in a single query.</p>
 
 <div className={styles.actions}>
-  <Link className="button button--primary" to="/guides/datasets/merrec#barbie">See a SQL example</Link>
+  <Link className="button button--primary" to="/integration">Run your first query</Link>
   <Link className="button button--outline button--secondary" to="/reference/algorithms">See supported algorithms</Link>
   <Link to="/build">Build &amp; run</Link>
 </div>
@@ -27,7 +27,8 @@ import styles from '@site/src/css/homepage.module.css';
 
 Algeon is a query engine built on Apache DataFusion. It exposes
 cuGraph, cuVS and cuML as SQL table functions and runs supported relational
-operations on cuDF. Embed it in a Rust application or connect over Arrow Flight SQL.
+operations on cuDF. Embed it in [Rust](./integration/datafusion-session.mdx#quickstart) or connect over
+[Arrow Flight SQL](./integration/flight-sql-server.mdx).
 
 See [how a query runs](./design/index.mdx) or read
 [Introducing Algeon](/blog/introducing-algeon) for a marketplace example.
@@ -60,7 +61,7 @@ you can join, filter or pass to another function in the same query.
 />
 
 Which 5,000 shoppers should a Pokemon campaign reach? The
-[MerRec](./guides/datasets/merrec.mdx) example uses 1.27 billion Mercari events
+[MerRec SQL example](./guides/datasets/merrec.mdx#barbie) uses 1.27 billion Mercari events
 to [compare audiences](./guides/datasets/merrec.mdx#audience-funnel) in one query:
 
 - `cugraph_personalized_pagerank` ranks shoppers by their connection to Pokemon
@@ -100,19 +101,14 @@ fitted models. See
 
 ## Build and run {/* #start-exploring */}
 
-Algeon requires Linux and an NVIDIA GPU. Use the
-[published server image](./build/docker.md#run-the-published-image),
-[build just the server](./build/overview.md#run-as-a-flight-sql-server) or
-[build the full workspace](./build/overview.md).
+The server and embedded Rust application require Linux and an NVIDIA GPU.
+A Flight SQL client can run on a separate machine.
 
-- **Rust application:** install Algeon in an [embedded DataFusion session](./integration/datafusion-session.mdx).
-- **SQL client:** run the [Arrow Flight SQL server](./integration/flight-sql-server.mdx) and connect with ADBC.
-
-Before adding a UDTF to a query,
-[discover and validate it](./guides/gpu-udtf-discovery.mdx) against
-registered tables. When an attempt fails,
-[structured errors](./integration/handling-errors.mdx) carry diagnostic
-fields and retry guidance.
+- [Run PageRank in Docker](./integration/flight-sql-server.mdx) or
+  [connect to an existing server](./integration/flight-sql-server.mdx#connect-with-adbc).
+- [Query Parquet in Rust](./integration/datafusion-session.mdx#quickstart) and read the execution report.
+- [Build the server](./build/overview.md#run-as-a-flight-sql-server) or
+  [the full workspace](./build/overview.md) from source.
 
 ## DataFusion integration {/* #how-it-fits-into-datafusion */}
 
@@ -120,7 +116,7 @@ fields and retry guidance.
   caption="Both entry points use the same in-process GPU backend. It reads Parquet from local disk or S3-compatible storage and returns Arrow record batches."
 />
 
-The default [execution mode](./integration/datafusion-session.mdx#choose-an-execution-mode),
+The default [execution mode](./integration/execution-modes.mdx),
 `native_required`, rejects plans that still contain DataFusion CPU operators.
 If GPU execution fails, Algeon returns a structured error without retrying on the CPU.
 
@@ -146,7 +142,7 @@ Algeon runs in one process and uses one GPU per query.
   GPU execution supports a subset of [SQL](./reference/native-sql-support.mdx) and
   [data types](./reference/data-type-support.md). Algeon scans Iceberg tables from
   REST and Glue catalogs as Parquet; see
-  [Iceberg support](./integration/overview.mdx#iceberg-support).
+  [Iceberg support](./integration/data-sources.mdx#iceberg-support).
 - Indexes and fitted models last for one query. Graphs do too, unless a
   bounded server [caches them for reuse](./cugraph/overview.mdx#reuse-in-bounded-servers).
 - DataFusion parses SQL, optimizes the logical plan and produces the physical plan.

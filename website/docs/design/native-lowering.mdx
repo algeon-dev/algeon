@@ -463,7 +463,7 @@ DataFusion's file schema. A remote scan of one object whose footer is not
 cached takes its schema from DataFusion's file schema and gets no footer
 pruning or byte metadata.
 
-The [Iceberg provider](../integration/overview.mdx#iceberg-support) groups
+The [Iceberg provider](../integration/data-sources.mdx#iceberg-support) groups
 files by layout and field binding before lowering. The same footer checks
 apply to each scan. A scan that emits only missing nullable columns uses
 footer row counts to produce typed nulls for every selected row. It does
@@ -513,7 +513,7 @@ unsupported candidate. `FunctionsOnly` retains CPU relational processing
 around explicit GPU functions. `NativePreferred` permits a CPU or mixed plan.
 These modes classify DataFusion plan nodes. CPU orchestration and I/O metadata
 remain part of native execution. The default statistical mode uses GPU kernels;
-an optional [DataFusion-exact mode](../integration/configuration.mdx#native-settings)
+an optional [DataFusion-exact mode](../reference/server-configuration.mdx#native-settings)
 for variance and standard deviation uses host accumulation inside the native
 wrapper. Plan coverage alone does not certify that all computation stays on
 the GPU.

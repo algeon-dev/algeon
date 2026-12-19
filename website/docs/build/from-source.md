@@ -231,7 +231,7 @@ its compiler, header and CUDA requirements.
 
 To run only the Flight SQL server, build its package with the GPU features
 and continue with the
-[Flight SQL server](../integration/flight-sql-server.mdx#build-and-start) page:
+[Flight SQL server](../integration/server-deployment.mdx#build-and-start) page:
 
 ```bash
 cargo build --release -p algeon-server --features cugraph,cuvs,cuml

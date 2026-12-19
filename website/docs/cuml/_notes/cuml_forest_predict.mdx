@@ -1,7 +1,7 @@
 ## Model files {/* #model-files */}
 
 The `model` argument names a file beneath the `root` of the server's
-[`[models]` table](../../integration/configuration.mdx#models-and-forest-inference).
+[`[models]` table](../../reference/server-configuration.mdx#models-and-forest-inference).
 The server opens that directory once at startup and resolves every `model`
 beneath the opened directory. Renaming or replacing `root` later, or a symlink
 among its ancestors, does not redirect lookups. Pointing the server at a new

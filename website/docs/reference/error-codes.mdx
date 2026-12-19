@@ -1,0 +1,78 @@
+---
+sidebar_position: 6.2
+description: Interpret error identity, Flight SQL status codes and metadata returned by the built-in server.
+---
+
+# Error Codes
+
+Look up the [adapter code definitions](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-datafusion/src/error/code.rs)
+for the complete set. See [Handling Errors](../integration/handling-errors.mdx)
+for resubmission decisions, [allocation failures](../integration/handling-errors.mdx#memory-failures)
+and [operator diagnostics](../integration/handling-errors.mdx#operator-diagnostics).
+
+## Error fields {/* #one-identity-several-projections */}
+
+```text
+cuDF / cuGraph / cuVS / cuML
+  -> shared native QueryError taxonomy
+  -> algeon_datafusion::error::Error
+  -> DataFusionError::External
+  -> QueryFailure or Flight SQL status
+```
+
+| Field | Use |
+| --- | --- |
+| `code` | Stable identifier for the specific failure. |
+| `kind` | Category used to choose the gRPC status and group related errors. |
+| `status` | Whether the condition is `Permanent`, `Temporary` or `Persistent`. |
+| `operation` | Dotted name of the operation that reported the error. |
+| `message` | Human diagnostic text. |
+| `facts` | Structured diagnostic context, raw by default. |
+| `source` | Original typed cause chain. |
+
+A failure that a RAPIDS library reported, or that broke a library's input
+contract, has a `rapids_*` code such as `rapids_invalid_input` and a
+`rapids_library` fact with the value `cudf`, `cugraph`, `cuvs` or `cuml`. The
+fact appears in the server log's `error_facts` and in `GetQueryStats` as
+`fact.rapids_library`, never in Flight metadata. The server maps `kind` to a
+gRPC code. The `status` describes the source condition. For resubmission,
+follow the [sealed retry advice](../integration/handling-errors.mdx#retry-and-recovery-are-evidence-based).
+
+Do not parse `Display` or `Debug` output, since adapter `Error::Display` emits
+only the human message and native `QueryError` formatting can contain raw facts
+and source text for trusted in-process use.
+
+## Flight SQL status and metadata reference {/* #flight-sql-reference */}
+
+Every status returned by the built-in Flight SQL server for an adapter error or
+a classified DataFusion error carries `x-algeon-error-code`,
+`x-algeon-error-kind`, `x-algeon-error-status` and `x-algeon-error-operation`,
+followed by the [projected facts](../design/errors.mdx#projected-facts) that
+apply.
+
+| Error kind | gRPC code | Client message |
+| --- | --- | --- |
+| `cancelled` | `CANCELLED` | The error message and native message. |
+| `not_found`, `permission_denied`, `unauthenticated` | `NOT_FOUND`, `PERMISSION_DENIED`, `UNAUTHENTICATED` | The error message and native message, or fixed text for a source failure. |
+| `planning`, `invalid_input` | `INVALID_ARGUMENT` | The error message and native message. |
+| `unsupported` | `UNIMPLEMENTED` | The error message and native message. |
+| `resource_exhausted` | `RESOURCE_EXHAUSTED` | Text naming the change the request needs, or pointing to the sealed attempt report for device memory failures. |
+| `execution`, `dependency_failure`, `invariant_violation`, `internal` | `INTERNAL` | Static text pointing at `GetQueryStats`. |
+
+- When the native engine reported the failure, `: ` and the native message
+  (the `x-algeon-native-message` value) follow the error message, as in
+  `native cuGraph SQL GPU-resident query execution failed: exact betweenness requires explicit seeds or k above the configured vertex threshold`.
+  An error message that already quotes the native message is not extended.
+- `invalid_configuration` has kind `invalid_input`. `algorithm_did_not_converge`
+  returns `FAILED_PRECONDITION`.
+- A query that names an unknown table or column fails in DataFusion's planner,
+  so the server classifies it as `datafusion_planning` or `field_not_found` and
+  returns DataFusion's text. `DROP` of a missing object and an unknown GPU
+  function are `object_not_found`. A `CREATE EXTERNAL TABLE` whose location has
+  no object (neither a file nor a non-empty prefix) is
+  `source_object_not_found`.
+- The static text for masked kinds refers to `GetQueryStats` for the query ID
+  in the status's `x-algeon-query-id` metadata. Every failure of a registered
+  statement (`GetFlightInfo` planning, `DoGet`, `DoPut` updates, prepared
+  statement actions) carries `x-algeon-query-id`; metadata RPCs such as
+  `GetCatalogs` do not.

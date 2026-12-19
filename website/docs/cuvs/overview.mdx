@@ -57,7 +57,7 @@ vector column requirements and the checks that run at execution time.
 
 ## Execution
 
-Use [`functions_only` execution](../integration/datafusion-session.mdx#choose-an-execution-mode)
+Use [`functions_only` execution](../integration/execution-modes.mdx)
 to keep input subqueries and surrounding SQL on DataFusion CPU while vector
 operations run on GPU. That mode retains the prerequisites below and uses
 bounded, non-spilling host staging for CPU inputs.
@@ -77,7 +77,7 @@ typed allocation error. cuVS inputs cannot spill to host memory.
 
 Indexes, KMeans models, PCA transforms and result rows last for one execution.
 The server's source and graph caches do not store them. See
-[Configuration](../integration/configuration.mdx) for server cache configuration
+[Configuration](../reference/server-configuration.mdx) for server cache configuration
 and bounded memory limits.
 
 The [GPU table functions design](../design/gpu-table-functions.mdx#cuvs-and-cuml-layouts-and-result-ownership)

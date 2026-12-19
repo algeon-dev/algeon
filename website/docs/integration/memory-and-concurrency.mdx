@@ -1,0 +1,70 @@
+---
+sidebar_position: 8
+description: Size a per-query GPU grant, account for host staging and decide how many attempts may run or wait.
+---
+
+# Memory and Concurrency
+
+A **grant** is the GPU memory budget for one query attempt. Increasing
+the number of active slots reduces the default budget per attempt, even
+when other slots are idle.
+
+## Calculate a default grant
+
+Suppose GPU 0 has 52 GiB of managed capacity after reserves. Set aside 4 GiB
+for the resident cache. With no frozen resident data and no explicit query
+limit, divide the remaining 48 GiB by the installed `max_active_attempts`,
+rounding down in bytes.
+
+| Active limit | Default grant | What happens on GPU 0 |
+| --- | --- | --- |
+| 2 (default) | 24 GiB | A lone client still gets 24 GiB. Two admitted attempts commit 48 GiB. |
+| 1 | 48 GiB | A second eligible query waits for the first to release its grant. |
+
+Both `with_exclusive_device(0)` and the standalone server declare whole-device
+allocator ownership. Each attempt takes a single compatible GPU. Spare memory
+on another device cannot enlarge its grant. See
+[Capacity and allocation](../design/admission.mdx#device-profiles-and-grants)
+for frozen data, reserves and worker requirements.
+
+## Read the ledger and the peak
+
+Suppose a query has a 24 GiB grant and currently uses 3 GiB after peaking
+at 9 GiB. The device ledger still commits 24 GiB. In the
+[execution statistics](./observability.mdx), `query_grant_bytes` shows
+24 GiB and `allocator_high_water_bytes` shows 9 GiB. The latter covers the
+attempt's allocations. Use [device telemetry](./observability.mdx#backend-diagnostics)
+to check pool reservations or device-wide free memory.
+
+- For a query that needs more than 24 GiB, reduce simultaneous live input or
+  adjust `default_query_limit_bytes` within capacity. Rust can request a cap
+  with `with_query_cap_bytes`. Two 32 GiB grants cannot fit in 48 GiB even
+  with two active slots.
+- For a confirmed [device memory failure](./handling-errors.mdx#memory-failures),
+  inspect device use before changing caps. A larger grant adds no device memory.
+
+## Host memory
+
+CPU input to a GPU function stages Arrow batches in host RAM without spilling.
+cuGraph defaults to 1 GiB each for input and output. cuVS counts 1 GiB across
+an operation's inputs. cuML uses the same input boundary. DataFusion's memory
+pool may impose a lower limit. Project and filter before staging. GPU-resident
+inputs bypass host input staging.
+
+Separately, `host_spill_limit_bytes` can reserve pinned host space for
+[stored batches](../design/admission.mdx#host-spill). The default is zero.
+Neither host budget increases the GPU grant.
+
+## Bound waiting
+
+The first poll of a native stream requests admission.
+With both slots occupied, a third compatible request waits in FIFO order.
+By default up to 64 attempts may queue for up to 30 seconds each. A full
+queue or expired wait returns `service_overloaded`. Read results to EOF
+or cancel them. An unread stream can keep a slot occupied until cleanup.
+
+Use the [admission settings](../reference/server-configuration.mdx#admission)
+or [Rust device profiles](./datafusion-session.mdx#admission-configuration).
+Check the server's startup log for each GPU's effective capacity, query limit,
+active attempts and workers. Check [backend diagnostics](./observability.mdx#backend-diagnostics)
+for current commitments.

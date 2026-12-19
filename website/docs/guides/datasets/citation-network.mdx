@@ -18,12 +18,15 @@ export const toc = [
   {id: 'citation-paths', value: 'Citation paths', level: 2},
   {id: 'how-does-bert-connect-to-the-original-lstm-paper', value: 'BERT to LSTM', level: 3},
   {id: 'how-many-papers-cite-alexnet-within-three-steps', value: 'AlexNet reach', level: 3},
+  {id: 'start-the-citation-demo-server', value: 'Start the citation demo server', level: 2},
   {id: 'data-scope', value: 'Data scope', level: 2},
 ];
 
 # Citation Network <span className="heading-subtitle">4.9 million papers and 45.6 million citations in DBLP / AMiner V12</span> {/* #citation-network */}
 
 <span id="run-the-examples" />
+
+[Prepare the data and start the server](#start-the-citation-demo-server) to run these queries.
 
 ## Do citation communities match the catalog's research fields? {/* #research-communities */}
 
@@ -40,6 +43,45 @@ export const toc = [
 ## Citation paths {/* #citation-paths */}
 
 <CitationReach />
+
+## Start the citation demo server
+
+Use the [citation fixture](https://github.com/algeon-dev/algeon/blob/main/fixture/demo/citation_network/README.md)
+to download the DBLP V12 JSON and convert it to five Parquet files. Build
+the [server with cuGraph](../../build/overview.md#run-as-a-flight-sql-server).
+Start it from the repository root so relative paths resolve on the server.
+Use a private instance because these names are
+[shared across connections](../../integration/flight-sql-server.mdx#shared-catalog).
+
+Save the following as `citation-init.sql`.
+
+```sql
+CREATE OR REPLACE EXTERNAL TABLE citation_edges
+STORED AS PARQUET LOCATION 'fixture/demo/citation_network/v1/parquet/edges_by_src.parquet';
+CREATE OR REPLACE EXTERNAL TABLE citation_edges_by_dst
+STORED AS PARQUET LOCATION 'fixture/demo/citation_network/v1/parquet/edges_by_dst.parquet';
+CREATE OR REPLACE EXTERNAL TABLE papers
+STORED AS PARQUET LOCATION 'fixture/demo/citation_network/v1/parquet/profiles_by_paper_id.parquet';
+CREATE OR REPLACE EXTERNAL TABLE paper_authors
+STORED AS PARQUET LOCATION 'fixture/demo/citation_network/v1/parquet/paper_authors.parquet';
+CREATE OR REPLACE EXTERNAL TABLE paper_fos
+STORED AS PARQUET LOCATION 'fixture/demo/citation_network/v1/parquet/paper_fos.parquet';
+```
+
+The bibliography query combines CPU and GPU work. Allow a mixed plan
+and run the [initialization file](../../reference/server-configuration.mdx#startup-sql)
+on each start.
+
+```bash
+ALGEON_SERVER_INIT_SQL="$PWD/citation-init.sql" \
+  ALGEON_SERVER_NATIVE_EXECUTION_MODE=native_preferred target/release/algeon_server
+```
+
+[Connect with ADBC](../../integration/flight-sql-server.mdx#connect-with-adbc)
+and run `SELECT COUNT(*) FROM citation_edges`. The full fixture has
+45,564,149 edges. You can also submit each DDL statement separately.
+The first three tables supply the citation-path, bibliography and community
+queries. Author and field links use `paper_authors` and `paper_fos`.
 
 ## Data scope
 

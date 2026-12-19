@@ -21,6 +21,10 @@ description: Check GPU support for SQL and Arrow types, look up table functions 
 - [GPU Coverage Report](./gpu-coverage-report.mdx): interpret the columns, JSON
   fields, blocking reasons, remedies and runtime caveats returned by
   `algeon_explain_coverage` and `EXPLAIN GPU`.
+- [Server Configuration](./server-configuration.mdx) lists TOML keys,
+  environment variables, defaults and validation rules.
+- [Error Codes](./error-codes.mdx) maps error kinds to Flight SQL statuses
+  and explains which fields reach a client.
 - [Benchmarks](./benchmarks/index.mdx): compare MerRec, TPC-H and TPC-DS
   runs and concurrent server streams.
 - [Glossary](./glossary.md): look up Algeon terms and their definitions.

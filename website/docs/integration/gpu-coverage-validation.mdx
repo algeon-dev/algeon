@@ -1,5 +1,5 @@
 ---
-sidebar_position: 6
+sidebar_position: 7
 sidebar_label: GPU Coverage Validation
 description: Check which parts of one SQL query will run on the GPU and which stay on DataFusion, before executing it.
 ---
@@ -11,21 +11,89 @@ export const coverageStep = session.steps.find(item => item.step === 4);
 
 # GPU Coverage Validation
 
-Use `algeon_explain_coverage` or `EXPLAIN GPU` to see which parts of a query
-the planner assigns to the GPU. For each part left on the CPU, the report
-provides a reason and a remedy.
+Start with the summary row. Its [`gpu_path`](#read-the-result) tells you
+whether the plan uses GPU operators, CPU operators or both. For a rejected
+query, check [`reason_code` and `detail`](#rejected-statements).
 
-Validation builds the physical plan without running it. Even a fully GPU plan
-can wait for admission, exceed its memory grant, fail cuGraph input checks or
-encounter other runtime errors. Plans with GPU work list these limits in
-[`runtime_caveats`](../reference/gpu-coverage-report.mdx#runtime-caveats).
-See [GPU Coverage Report](../reference/gpu-coverage-report.mdx) for all columns,
-JSON fields and codes.
+Planning can succeed even if the query later waits for admission, exceeds
+its grant or fails a cuGraph input check. See
+[`runtime_caveats`](../reference/gpu-coverage-report.mdx#runtime-caveats)
+for checks that require execution.
+
+## Plan, execute and verify
+
+Keep the SQL, session settings and registered tables the same across both
+steps. A second planning pass can see changed data or catalog state.
+
+### Rust
+
+In the [Parquet quickstart](./datafusion-session.mdx#quickstart), replace the
+collection and printing block after `register_parquet`. Use the same `SQL`
+constant and backend-bound session.
+
+```rust
+use algeon_datafusion::gpu_coverage::validate_query;
+
+let plan = validate_query(&ctx, SQL).await?;
+println!("gpu_path={}", plan.gpu_path());
+if let Some(reason) = plan.rejection() {
+    anyhow::bail!("rejected: {reason:?}");
+}
+
+let output = backend.sql(&ctx, SQL).collect().await?;
+let report = &output.report;
+println!("execution={:?} outcome={:?} admitted={}",
+    report.disposition, report.outcome, report.admission.is_some());
+print_batches(&output.batches)?;
+```
+
+Expect `gpu_path=native` before submission. Verify the two revenue rows,
+`execution=Native`, `outcome=Succeeded` and `admitted=true` afterwards.
+A CPU-only execution can complete without GPU admission. A failed collection
+can carry a [sealed report](./handling-errors.mdx#embedded-failures).
+
+### Flight SQL
+
+Use the imports, `sql`, `uri` and helpers from the
+[PageRank quickstart](./flight-sql-server.mdx#quickstart).
+Run the explanation on an untagged connection. Read the summary first and
+inspect candidate reasons for any CPU boundary or rejection.
+
+```python
+with dbapi.connect(uri=uri, autocommit=True) as conn, conn.cursor() as cur:
+    plan = query(cur, "EXPLAIN GPU " + sql)
+    print(plan.select(["row_kind", "gpu_path", "cpu_boundaries", "reason_code"]).to_pylist())
+```
+
+With the image defaults, expect `native` and zero CPU boundaries.
+`EXPLAIN GPU` has its own query ID. It cannot identify the execution of
+`sql`. Submit the original statement with a fresh correlation ID on a
+dedicated connection and read the result to EOF.
+
+```python
+tag = str(uuid4())
+headers = {"adbc.flight.sql.rpc.call_header.x-algeon-correlation-id": tag}
+with dbapi.connect(uri=uri, db_kwargs=headers, autocommit=True) as conn, conn.cursor() as cur:
+    table = query(cur, sql)
+    assert table.num_rows == 4
+
+fields = summary_fields(tag)
+query_id = fields.get("query_id")
+print(fields)
+```
+
+Match `correlation_id` to `tag` and save the resolved `query_id`.
+Check `sealed=true`, `attempt_disposition=native` and
+`attempt_outcome=succeeded`. Use this query ID for
+[`GetQueryStats` and its `[execution]` rows](./observability.mdx#query-stats).
+If capture is unavailable and the attempt fields are missing, the returned
+rows establish what the client received. The device, execution path and
+terminal attempt outcome remain unconfirmed.
 
 ## Check a query {/* #sql-surface */}
 
-On a session with the Algeon native optimizer installed, call the metadata UDTF
-with one query string literal:
+With the native optimizer installed, pass one SQL string to
+`algeon_explain_coverage`. This example assumes a registered `lineitem` table.
 
 ```sql
 SELECT row_kind,
@@ -41,9 +109,7 @@ FROM algeon_explain_coverage('SELECT l_returnflag, sum(l_quantity)
                              FROM lineitem GROUP BY l_returnflag');
 ```
 
-The UDTF returns one `summary` row followed by one `candidate` row for each
-native-planning outcome. The Flight SQL server accepts the same projection
-without a string-literal escape layer:
+Over Flight SQL, write the query directly after `EXPLAIN GPU`.
 
 ```sql
 EXPLAIN GPU SELECT l_returnflag, sum(l_quantity)
@@ -53,13 +119,13 @@ EXPLAIN GPU FORMAT JSON SELECT l_returnflag, sum(l_quantity)
 FROM lineitem GROUP BY l_returnflag;
 ```
 
-Both forms return the same Arrow schema. `VERBOSE` is accepted as the complete
-row mode. `FORMAT JSON` returns only the summary row, whose `coverage_json`
-contains all candidate evidence. Send `EXPLAIN GPU` as a Flight SQL statement
-query or as a prepared statement without parameters. A prepared `EXPLAIN GPU`
-returns the coverage schema when it is prepared and plans the explained query
-each time the handle executes; this enables Python ADBC DB-API `cursor.execute()`
-to re-plan on each invocation. The update endpoint rejects `EXPLAIN GPU`.
+Both interfaces return the same Arrow schema. By default or with `VERBOSE`,
+you get one summary row followed by the candidate rows. `FORMAT JSON`
+returns just the summary with all candidates in `coverage_json`.
+
+Use a statement query or a prepared statement without parameters. Preparing
+returns the coverage schema. Each execution replans the query, including via
+ADBC's `cursor.execute()`. The update endpoint rejects `EXPLAIN GPU`.
 
 A recorded Flight SQL session over the [MerRec dataset](../guides/datasets/merrec.mdx)
 ran `EXPLAIN GPU` on a query with four cuGraph calls. Its summary and

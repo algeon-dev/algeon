@@ -259,7 +259,7 @@ excludes adapters for engines other than DataFusion.
 ## Known gaps
 
 The table describes the October 2026 runs. For current support, see
-[Iceberg catalogs](/integration#iceberg-support), [object storage](/design/data-path#object-storage-and-libcurl)
+[Iceberg catalogs](/integration/data-sources#iceberg-support), [object storage](/design/data-path#object-storage-and-libcurl)
 and [aggregate spill to host memory](/design/admission#host-spill).
 
 <Table>

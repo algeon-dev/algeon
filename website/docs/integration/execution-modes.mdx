@@ -1,0 +1,75 @@
+---
+sidebar_position: 6
+description: Choose whether DataFusion may keep CPU operators and how to combine SQL with GPU table functions.
+---
+
+# Execution Modes
+
+| Goal | Rust mode | Server value |
+| --- | --- | --- |
+| Reject plans with any DataFusion CPU operators | `NativeRequired` (default) | `native_required` |
+| Use the GPU where possible and allow mixed or CPU-only plans | `NativePreferred` | `native_preferred` |
+| Run relational SQL on the CPU and only explicit GPU functions on the GPU | `FunctionsOnly` | `functions_only` |
+
+In Rust, pass an `AlgeonGpuExecutionMode` to `with_execution_mode` before
+building the backend. For Flight SQL, set `execution_mode` under `[native]`
+in [server.toml](../reference/server-configuration.mdx#execution-mode) or set
+`ALGEON_SERVER_NATIVE_EXECUTION_MODE` before startup. Flight SQL rejects
+`SET` and `RESET`.
+
+Run `SELECT * FROM algeon_version()` to check the active mode.
+
+## Partitioning and fallback
+
+`NativeRequired` forces `target_partitions = 1` on installation, overriding
+the caller's `SessionConfig` and `DATAFUSION_EXECUTION_TARGET_PARTITIONS`.
+This avoids per-partition limits, partial and final aggregates such as
+`MEDIAN`, and merges of sorted partitions that can prevent native lowering.
+The other modes preserve the caller's value.
+
+Use [GPU Coverage Validation](./gpu-coverage-validation.mdx) to check the
+completed plan. A preference applies during planning only. Once GPU execution
+starts, a failure ends that attempt without CPU replay. Explicit GPU
+algorithms have no CPU fallback in any mode.
+
+## FunctionsOnly {/* #functions-only */}
+
+The [Rust PageRank example](./datafusion-session.mdx#add-cugraph-and-cuvs-sql)
+builds its backend like this.
+
+```rust
+use algeon_datafusion::{AlgeonGpuBackend, AlgeonGpuExecutionMode};
+
+let backend = AlgeonGpuBackend::builder()
+    .with_exclusive_device(0)
+    .with_execution_mode(AlgeonGpuExecutionMode::FunctionsOnly)
+    .build()?;
+```
+
+Install cuGraph SQL on its session. The example registers `links` with
+`src` and `dst` columns. Compare execution and static validation on those
+same edges.
+
+```sql
+SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst FROM links))
+```
+
+```sql
+SELECT * FROM gpu_validate_call(
+  'cugraph_pagerank',
+  '{"relations":{"edges":{"table":"links"}},"options":{}}'
+)
+```
+
+- **Execute a subquery** by passing it directly to `cugraph_pagerank`.
+- **Check a function call** with [`gpu_validate_call`](../guides/gpu-udtf-discovery.mdx).
+  It checks options and a registered table or view's schema without reading
+  rows. Register a view if the input depends on a filter, join or CTE.
+- **Check the whole query** with `EXPLAIN GPU` over Flight SQL or
+  `validate_query` in Rust. Both accept the original SQL.
+
+DataFusion can feed a GPU function, process its Arrow output and feed another
+GPU function. Each CPU-to-GPU input crosses a
+[host staging boundary](./memory-and-concurrency.mdx#host-memory).
+The GPU functions share one attempt grant. A mode change alone cannot add a
+missing Cargo feature, session registration or model directory.

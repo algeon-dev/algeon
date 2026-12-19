@@ -1,61 +1,245 @@
 ---
 sidebar_position: 2
-sidebar_label: DataFusion Session
-description: Share a GPU backend across DataFusion sessions, register table functions and run queries from Rust.
+sidebar_label: Rust & DataFusion
+description: Run a Parquet aggregate on the GPU, read the report, then stream batches or add cuGraph to a DataFusion session.
 ---
 
-# DataFusion Session
+# Rust and DataFusion
 
-Algeon adds GPU planning and execution to DataFusion. Your Rust service still
-handles requests, authenticates users, registers catalogs and manages each
-`SessionContext`.
+## Query four orders {/* #quickstart */}
 
-## Dependencies
+The [example](https://github.com/algeon-dev/algeon/blob/main/crates/examples/src/bin/query_parquet.rs)
+writes four orders to a temporary Parquet file and sums paid orders by region.
+The unpaid South order drops out of the total.
 
-These examples use this checkout of Algeon and its DataFusion version.
-For an application in a sibling directory:
+On [Linux with a supported GPU](../build/prerequisites.md), start from a
+recursive checkout. [Configure the build shell](../build/from-source.md#2-configure-the-build-shell)
+and build [cuDF and shared RMM](../build/from-source.md#build-cudf-and-the-shared-rmm-prefix).
+Run this from the repository root with exclusive allocator access to GPU 0.
+No optional Cargo features are required.
+
+```bash
+cargo run -p examples --bin query_parquet
+```
+
+Check both totals. `Native` describes the execution path and `Succeeded`
+confirms that the attempt finished successfully.
+
+```text
+execution=Native outcome=Succeeded
++--------+---------+
+| region | revenue |
++--------+---------+
+| North  | 150     |
+| South  | 80      |
++--------+---------+
+```
+
+### Run the example in your application
+
+Use the [manifest for your checkout](#dependencies) with the program below.
+The first session writes the test data on the CPU. The backend session runs
+the aggregate with `NativeRequired`. If the query and shutdown both fail,
+`main` returns the query error.
+
+```rust
+use std::{fs::File, time::Duration};
+
+use algeon_datafusion::{
+    AlgeonGpuBackend, AlgeonGpuExecutionMode, QueryOutput, attempt::AttemptDisposition,
+};
+use anyhow::{Context, Result, ensure};
+use arrow::util::pretty::print_batches;
+use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use parquet::arrow::ArrowWriter;
+
+const SQL: &str = "
+    SELECT region, SUM(amount) AS revenue
+    FROM orders
+    WHERE paid
+    GROUP BY region
+    ORDER BY revenue DESC
+";
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let backend = AlgeonGpuBackend::builder()
+        .with_exclusive_device(0)
+        .with_execution_mode(AlgeonGpuExecutionMode::NativeRequired)
+        .build()?;
+
+    // Wait for shutdown even if the query failed.
+    let result = run(&backend).await;
+    let shutdown = backend.close_and_wait_async(Duration::from_secs(30)).await;
+    result?;
+    shutdown?;
+    Ok(())
+}
+
+async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("orders.parquet");
+    let input = SessionContext::new()
+        .sql(
+            "SELECT * FROM (VALUES
+            ('North', 120, true), ('South', 80, true),
+            ('North', 30, true), ('South', 50, false)
+        ) AS orders(region, amount, paid)",
+        )
+        .await?
+        .collect()
+        .await?;
+    let mut writer = ArrowWriter::try_new(File::create(&path)?, input[0].schema(), None)?;
+    for batch in &input {
+        writer.write(batch)?;
+    }
+    writer.close()?;
+
+    let ctx = backend.session()?;
+    let path = path.to_str().context("temporary Parquet path must be UTF-8")?;
+    ctx.register_parquet("orders", path, ParquetReadOptions::default()).await?;
+
+    let QueryOutput { batches, report } = backend
+        .sql(&ctx, SQL)
+        .collect()
+        .await
+        .inspect_err(|failure| {
+            eprintln!("{failure}; recovery={:?}", failure.retry_advice());
+        })?;
+    println!("execution={:?} outcome={:?}", report.disposition, report.outcome);
+    ensure!(report.disposition == AttemptDisposition::Native, "expected native GPU execution");
+    print_batches(&batches)?;
+    Ok(())
+}
+```
+
+### Choose compatible dependencies {/* #dependencies */}
+
+For **registry release 0.1.1**, use [the release manifest and example](../build/rust-dependency.md)
+together. They use DataFusion 55.1, `begin_attempt` and native libraries built
+from `v0.1.1`.
+
+For **this checkout** (0.1.4, DataFusion 56.0), create an application
+directory beside `algeon`. Save the program above as `src/main.rs` and this
+manifest as `Cargo.toml`.
 
 ```toml
+[package]
+name = "orders"
+version = "0.1.0"
+edition = "2024"
+
 [dependencies]
-algeon-datafusion = { path = "../algeon/crates/algeon-datafusion", features = ["cugraph", "cuvs", "cuml"] }
+algeon-datafusion = { path = "../algeon/crates/algeon-datafusion" }
+anyhow = "1"
+arrow = { version = "60.2", features = ["prettyprint"] }
 datafusion = "56.0"
-futures = "0.3"
+parquet = "60.2"
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Build the native libraries from the [same checkout](../build/from-source.md).
-For a released version, follow [Building for an Application](../build/rust-dependency.md)
-and use the API and native libraries from that version.
+Run these commands from the application directory. Use the same checkout
+for the Rust dependency and [native libraries](../build/rust-dependency.md#4-build-and-run-the-application).
+The program needs a writable temporary directory.
 
-The `algeon-datafusion` crate has no default features. Add `cugraph` for graph SQL, `cuvs`
-for vector SQL, `cuml` for machine-learning SQL, and `nvml` for optional device
-diagnostics. Omit all of them for relational cuDF execution only.
-
-## Build one backend
-
-`AlgeonGpuBackend` is the process-scoped owner of CUDA devices, admission,
-per-device ledgers, and execution resources:
-
-```rust
-use algeon_datafusion::AlgeonGpuBackend;
-
-let backend = AlgeonGpuBackend::builder().with_exclusive_device(0).build()?;
-let ctx = backend.session()?;
+```bash
+export ALGEON_NATIVE_DIR="$(cd ../algeon/target/native && pwd)"
+export LD_LIBRARY_PATH="$ALGEON_NATIVE_DIR/cudf-install/lib"
+cargo run
 ```
 
-`with_exclusive_device(0)` declares exclusive allocator ownership of CUDA
-device 0 with automatic capacity and one active attempt. Repeat it for other
-ordinals. For a static partition or custom limits, supply the complete set of
-[device profiles](#admission-configuration) with `devices` instead.
+## Share one backend {/* #build-one-backend */}
 
-Only one live backend may exist in a process. Clone and share this backend
-across sessions and frontends; do not construct multiple backend instances within one process.
+Build one backend per process and clone its handle to share it across
+requests. `with_exclusive_device(0)` means your process owns the allocator
+for all of GPU 0. The [default profile](./memory-and-concurrency.mdx#calculate-a-default-grant)
+allows **two active attempts** and splits the available memory between
+those slots even when only one client connects.
 
-## Add cuGraph, cuVS, and cuML SQL {/* #add-cugraph-and-cuvs-sql */}
+| Session requirement | Entry point |
+| --- | --- |
+| Relational SQL only | `backend.session()?` |
+| Choose GPU algorithm families | [`backend.session_builder()`](#add-cugraph-and-cuvs-sql) |
+| Keep your DataFusion builder | [`backend.install_on(builder)?`](#existing-session) |
+
+## Run and stream queries {/* #execute-one-attempt-per-query */}
+
+Use `collect()` when all result batches fit in host memory. For a DataFrame
+from the same backend, use `backend.dataframe(frame).collect().await?`.
+The attempt starts after you construct the frame. To track a request, add
+`.with_query_id("request-42")` before `collect()` or `stream()`.
+
+For larger results, add `futures = "0.3"` to your dependencies. In `run`,
+replace the lines from `let QueryOutput` through `print_batches(&batches)?;`
+with this loop.
+
+```rust
+use futures::TryStreamExt;
+
+let mut stream = backend.sql(&ctx, SQL).stream().await?;
+while let Some(batch) = stream.try_next().await? {
+    println!("{} rows", batch.num_rows());
+}
+let report = stream.finish().await;
+println!("execution={:?} outcome={:?}", report.disposition, report.outcome);
+```
+
+- **Read all rows.** After the loop, `finish().await` returns the final
+  report. Calling it early discards unread output. Check the outcome before
+  using partial results.
+- **Cancel from another task.** Pass it `stream.cancellation()` and call
+  `cancel()` on that handle. Keep polling the stream or call `finish()` to
+  get the report. Dropping the stream can lose the report.
+- **Inspect an error.** [`QueryFailure::report()`](./handling-errors.mdx#embedded-failures)
+  covers planning and stream errors after the attempt starts. An unbound
+  session or a rejected start has no report.
+
+## Rank four pages with cuGraph {/* #add-cugraph-and-cuvs-sql */}
+
+Build [cuVS](../build/from-source.md#build-cuvs) and then
+[cuGraph](../build/from-source.md#build-cugraph) on the same cuDF install.
+Run the [PageRank program](https://github.com/algeon-dev/algeon/blob/main/crates/examples/src/bin/graph_pagerank.rs)
+from the repository root.
+
+```bash
+cargo run -p examples --features cugraph --bin graph_pagerank
+```
+
+The program sets `FunctionsOnly` on its backend and registers graph SQL on
+its session. It creates `pages` and `links` from inline rows.
+
+```rust
+use algeon_datafusion::cugraph_sql::CugraphSqlConfig;
+
+let ctx = backend.session_builder()
+    .with_cugraph_sql(CugraphSqlConfig::default())
+    .build()?;
+```
+
+```sql
+SELECT p.title, r.value AS pagerank
+FROM cugraph_pagerank(edges => (SELECT src, dst FROM links)) r
+JOIN pages p ON p.id = r.vertex
+ORDER BY pagerank DESC, p.id
+```
+
+Expect `API`, `Home`, `Guide`, `FAQ` in that order and
+`execution=PartialNative`. cuGraph computes scores on the GPU. DataFusion
+runs the input, join and ordering on the CPU. See
+[execution modes](./execution-modes.mdx#functions-only) for the difference
+between the SQL subquery and the registered name in `gpu_validate_call`.
+
+### Enable other functions
+
+Enable the corresponding `algeon-datafusion` features in the application's
+manifest and add their [native libraries](../build/rust-dependency.md#2-build-the-required-native-libraries)
+from the same checkout to the loader path. For example, to use all three
+families, add `features = ["cugraph", "cuvs", "cuml"]` alongside `path`.
 
 `backend.session()` registers no algorithm families. Select the ones you need
-on `session_builder()` instead. Registration runs in order and `build()`
-returns the first setup failure:
+on `session_builder()`. Registration runs in order and `build()` returns the
+first setup failure.
 
 ```rust
 use algeon_datafusion::{cugraph_sql::CugraphSqlConfig, cuml_sql::CumlSqlConfig};
@@ -67,7 +251,7 @@ let ctx = backend.session_builder()
     .build()?;
 ```
 
-Execution requires the matching Cargo features. `CumlSqlConfig::default()`
+`CumlSqlConfig::default()`
 registers `cuml_forest_predict` without a model root, so the function reports
 `model_root_unconfigured`. To enable it, supply a directory at installation:
 
@@ -86,6 +270,23 @@ let ctx = backend.session_builder()
 directly for a different cap. See [cuVS execution](../cuvs/overview.mdx#execution) and
 [cuML execution](../cuml/overview.mdx#execution-and-lifetime).
 
+Register at least one algorithm family to install `gpu_list_functions()`.
+Run `SELECT * FROM gpu_list_functions()` to check function availability
+and [validate the full query](./gpu-coverage-validation.mdx) separately.
+
+## Shutdown {/* #observe-and-shut-down */}
+
+Keep the backend open between queries. At shutdown, stop accepting requests
+and finish or drop active streams. Idle sessions can stay alive.
+
+Use `close_and_wait_async` on Tokio or `close_and_wait` on a synchronous
+thread. A timeout leaves cleanup running. Check `close_snapshot()` or wait
+again before building a replacement. See [backend diagnostics](./observability.mdx#backend-diagnostics).
+
+## Advanced integration
+
+### Keep an existing builder {/* #existing-session */}
+
 If you already configure a DataFusion `SessionStateBuilder`, pass it to
 `install_on` instead. `AlgeonSessionStateBuilderExt` registers each optional
 family on that builder and returns errors at the individual call sites:
@@ -99,71 +300,27 @@ let state = backend.install_on(builder)?.try_with_cuvs_sql()?.build();
 let ctx = SessionContext::new_with_state(state);
 ```
 
-## Execute one attempt per query
+### Control planning and cancellation
 
-Return `QueryResult<T>` from your application function to propagate backend,
-DataFusion and query failures with `?`. For a bounded result, collect the
-batches and report together. This example assumes `orders` is registered in
-`ctx` with `register_parquet`:
-
-```rust
-let output = backend.sql(&ctx, "SELECT SUM(amount) FROM orders")
-    .with_query_id("request-42")
-    .collect().await?;
-println!("{} batches, {:?}", output.batches.len(), output.report.disposition);
-```
-
-For an existing frame, use `backend.dataframe(frame).collect().await?`.
-Both paths require a session installed by this backend. They start one
-attempt before physical planning and keep its completion receiver through
-execution. A [failure](./handling-errors.mdx#embedded-failures) carries the
-report even if planning fails. A rejected start has no attempt or report.
-
-For incremental results, add `futures` and consume a stream:
-
-```rust
-use futures::TryStreamExt;
-
-let mut stream = backend.sql(&ctx, "SELECT * FROM orders").stream().await?;
-while let Some(batch) = stream.try_next().await? {
-    println!("{} rows", batch.num_rows());
-}
-let report = stream.finish().await;
-```
-
-`finish` releases the stream before waiting. Calling it before EOF abandons
-unread batches. Dropping the stream without `finish` can abandon the report.
-Use `stream.cancellation()` to request cancellation from another task.
-
-Use `begin_attempt` directly to cancel during planning, inspect a physical
-plan before execution or register a report observer. Take `attempt.completion()`
-before planning and await it after draining or dropping the stream. With this
+Use `backend.begin_attempt(options)?` to inspect a physical plan before
+execution, register a report observer or cancel during planning. Before
+planning, give the controlling task `attempt.cancellation()` and retain
+`attempt.completion()`. Await completion after draining or dropping the stream. With this
 lower-level API, returning early with `?` can abandon the report.
 
-## Runtime requirements {/* #runtime-requirements */}
+### Runtime requirements {/* #runtime-requirements */}
 
-The caller supplies the Tokio runtime that polls the query future and the
-result stream. The backend runs GPU work on threads it creates itself
-([Runtimes and threads](../design/index.mdx#runtimes-and-threads)).
+Enable Tokio's time driver for admission waits and deadlines. The host runtime
+polls query futures and result streams. Algeon runs GPU calls on per-device
+workers, so you can await queries directly without `spawn_blocking`.
+Use a multi-thread runtime for a service. Single-thread Tokio also works for
+tests. See [Runtimes and threads](../design/index.mdx#runtimes-and-threads).
 
-- The runtime needs the Tokio time driver for admission waits and execution
-  deadlines.
-- `algeon_server` and the examples use the multi-thread flavor of
-  `#[tokio::main]`; the crate's GPU tests use the `current_thread` flavor of
-  `#[tokio::test]`. Use multi-thread in a serving process.
-- An attempt's GPU work runs on the per-device `algeon-gpu-{d}` runtime and
-  pins no caller worker. The `attempt.sql(...)` future and the stream need no
-  `spawn_blocking` wrapper.
-- Dropping a stream cancels its attempt without blocking the worker that drops
-  it. An unread, undropped stream keeps its grant and device-resident result.
-- `close_and_wait_async` waits on a blocking task. Only one backend can be live
-  per process, and a replacement can be built after the close completes.
+### Admission configuration
 
-## Admission configuration
-
-Device capacity belongs to profiles; shared queue behavior belongs to
-`AlgeonGpuQueuePolicy`. This fragment replaces the backend construction shown
-above:
+For a static partition or custom limits, replace the backend construction
+in `main`. Pass all devices together to `devices` and configure the shared
+queue with `AlgeonGpuQueuePolicy`. This example keeps exclusive ownership.
 
 ```rust
 use algeon_datafusion::backend::{
@@ -191,101 +348,23 @@ let backend = AlgeonGpuBackend::builder()
     .build()?;
 ```
 
-Planning does not acquire a GPU grant. Admission begins when the first native
-stream is polled, and all native nodes in that attempt share the selected
-device and immutable grant. A full queue or expired wait returns structured
-`service_overloaded` backpressure. Eligible waiters are served in FIFO order.
-There is no overtaking policy.
+See [Memory and Concurrency](./memory-and-concurrency.mdx) for grants and
+queue limits. Set native policy on the backend builder with
+`with_native_execution_config`. SQL `SET` and DataFusion session extensions
+cannot change that policy or graph input bounds.
 
-Native execution policy is owned solely by the backend builder. Configure native execution with
-`with_native_execution_config(...)` on `AlgeonGpuBackend::builder()` before `build()`.
+### Choose an execution mode {/* #choose-an-execution-mode */}
 
-DataFusion sessions carry standard DataFusion configuration only. Native execution policy
-and graph input bounds cannot be altered via SQL `SET` or session extensions.
+<span id="compose-cpu-and-gpu-work" />
+<span id="datafusion-fallback-and-gpu-only-plans" />
 
-## Choose an execution mode
+Set `with_execution_mode` before building the backend. See
+[Execution Modes](./execution-modes.mdx) for mixed CPU and GPU work,
+fallback limits and server equivalents.
 
-Set `AlgeonGpuExecutionMode` on the shared backend before installing sessions:
+### Direct optimizer install
 
-| Rust mode | Behavior | Use it when |
-| --- | --- | --- |
-| `NativePreferred` | Run selected relational operators and explicit GPU UDTFs on the GPU. Keep unsupported or unselected operators on the CPU. | You can accept a mixed CPU and GPU plan. |
-| `FunctionsOnly` | Run only `cugraph_*`, `cuvs_*` and `cuml_*` UDTFs on the GPU. | You want DataFusion to run scans, joins, filters and aggregations on the CPU. |
-| `NativeRequired` (default) | Reject completed plans that contain any DataFusion CPU execution operators. | You need to detect gaps in GPU coverage before execution. |
-
-Under `NativeRequired`, `install_on` sets `target_partitions` to 1 and
-replaces any value in the caller's `SessionConfig`. No operator in that mode
-runs on DataFusion's CPU partitions, and DataFusion plans a query for several
-partitions in shapes native lowering rejects: a `LIMIT` applied per partition,
-partial and final stages of an aggregate such as `MEDIAN`, and a merge of
-sorted partitions. The other two modes keep the caller's value.
-
-This replaces the backend construction above, using the same `device`:
-
-```rust
-use algeon_datafusion::planner::AlgeonGpuExecutionMode;
-
-let backend = AlgeonGpuBackend::builder()
-    .with_execution_mode(AlgeonGpuExecutionMode::FunctionsOnly)
-    .devices([device])
-    .build()?;
-```
-
-Install the required UDTF families with the features and session methods
-shown [above](#add-cugraph-and-cuvs-sql). `FunctionsOnly` changes relational
-planning. It does not register UDTFs or remove their GPU runtime and
-backend requirements. The Flight SQL equivalents are documented in
-[Configuration](./configuration.mdx#execution-mode).
-
-### Compose CPU and GPU work
-
-In `FunctionsOnly`, a CPU relation can feed a GPU UDTF whose Arrow results
-return to CPU SQL. A GPU result can also pass through CPU SQL into another GPU
-UDTF. cuGraph inputs remain registered table or view names; cuVS and cuML inputs
-remain parenthesized subqueries. Supported compositions share the same backend
-admission and immutable query grant.
-
-CPU-to-GPU input boundaries stage Arrow data in host memory before upload.
-The current staging path does not spill: cuGraph host input and output staging
-each default to a 1 GiB ceiling. cuVS host input staging has a cumulative 1 GiB ceiling
-across one operation's inputs. cuML uses the same staging boundary.
-DataFusion's memory pool can impose a lower
-limit. These are host staging limits, separate from the GPU query cap. Keep
-intermediate inputs bounded. See the runnable
-[PageRank example](https://github.com/algeon-dev/algeon/blob/main/crates/examples/src/bin/graph_pagerank.rs)
-for PageRank with a CPU join and ordering.
-
-### DataFusion fallback and GPU-only plans
-
-An explicit GPU UDTF has no CPU algorithm fallback. Unsupported UDTF
-inputs, memory exhaustion, cancellation, and runtime failures remain errors.
-After GPU execution starts, Algeon never replays the query on CPU. See
-[Handling Errors](./handling-errors.mdx) for the structured error contract.
-`NativeRequired` checks the completed plan without replanning under a different
-policy.
-
-Use [GPU Coverage Validation](./gpu-coverage-validation.mdx) to inspect the
-final planning disposition before execution. `validate_query(&ctx, sql)` is the
-Rust entry point; `algeon_explain_coverage(...)` exposes the same planning
-evidence through SQL.
-
-## Observe and shut down
-
-Per-attempt evidence comes from `QueryAttemptReport`. The backend's
-`diagnostics()` reads the admission snapshot and the device ledger, cache,
-memory-failure, and execution-pool reports in one call.
-`backend_metrics_snapshot()` and `device_telemetry_snapshots()` stay
-separate. At
-shutdown, stop accepting work, drain streams and sessions, then call
-`close_and_wait` on the shared backend.
-
-See the runnable
-[Parquet query example](https://github.com/algeon-dev/algeon/blob/main/crates/examples/src/bin/query_parquet.rs)
-for the complete per-query path.
-
-## Direct optimizer install
-
-The raw session extension is useful for planning and coverage tests:
+For planning and coverage tests, install the optimizer directly.
 
 ```rust
 use datafusion::execution::SessionStateBuilder;
@@ -299,9 +378,8 @@ let state = SessionStateBuilder::new_with_default_features()
     .build();
 ```
 
-This path has no admission owner. Because native execution fails locally with
-`gpu_backend_required`, production GPU execution must always install an
-`AlgeonGpuBackend`.
+The default optimizer config supports planning only. If execution returns
+`gpu_backend_required`, [install the backend](#existing-session) on the builder.
 
 The public optimizer rule name is also its deduplication key. Use
 [`ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME`](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-datafusion/src/session.rs)

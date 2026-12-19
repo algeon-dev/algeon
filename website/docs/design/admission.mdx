@@ -21,7 +21,7 @@ compatible device and one immutable **grant**. A process-scoped backend shares
 admission across sessions, including embedded and server use. The bounded
 queue preserves request order. A waiting attempt holds a task on the caller's
 runtime until a grant is placed, the attempt is cancelled or the
-[queue deadline](../integration/configuration.mdx#admission) passes. Missing
+[queue deadline](../reference/server-configuration.mdx#admission) passes. Missing
 device capabilities produce a structured error.
 
 Below, `A_d` is the device's `max_active_attempts` and `S_d` its
@@ -79,7 +79,7 @@ the default cap as `floor((M - K) / A_d)`. `M` is managed device capacity after
 reserved memory, `K` is the configured cache share, and `A_d` is
 `max_active_attempts`. Admission can adjust that cap for frozen resident data;
 an explicitly configured default is validated against the available capacity.
-The [admission settings](../integration/configuration.mdx#admission) define
+The [admission settings](../reference/server-configuration.mdx#admission) define
 those capacity controls.
 
 For example, suppose `M - K` is 48 GiB and there is no frozen resident data or
@@ -247,7 +247,7 @@ A device whose `host_spill_limit_bytes` is above 0 owns one pool of pinned
 host memory of that size, pinned in 64 MiB regions of 1 MiB slabs when a batch
 first needs them. Each attempt may fill `host_spill_limit_bytes /
 max_active_attempts` of it, rounded down. The [configuration
-reference](../integration/configuration.mdx#admission) lists the setting. With
+reference](../reference/server-configuration.mdx#admission) lists the setting. With
 0, no batch moves and execution is the same as without the pool.
 
 Only batches of the attempt's batch store move, and so far only aggregates

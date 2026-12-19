@@ -33,7 +33,7 @@ SQL statement.
 
 - **Lakehouse queries.** Run algorithms on Parquet data without exporting it
   to a separate graph or vector database. Servers built with `iceberg` can
-  also read [Iceberg tables](https://algeon.dev/integration#iceberg-support)
+  also read [Iceberg tables](https://algeon.dev/integration/data-sources#iceberg-support)
   from supported REST and AWS Glue catalogs.
 - **Exploratory analysis.** Analysts and AI agents can change seeds, filters
   and comparison groups in SQL. [Introducing Algeon](https://algeon.dev/blog/introducing-algeon)
@@ -77,7 +77,7 @@ or [embed Algeon in Rust](https://algeon.dev/integration/datafusion-session).
 **Which papers rank highest in BERT's citation network after excluding BERT
 and its direct references?**
 
-[Start the citation demo server](https://algeon.dev/integration/flight-sql-server#start-the-citation-demo-server)
+[Start the citation demo server](https://algeon.dev/guides/datasets/citation-network#start-the-citation-demo-server)
 to register `papers` and `citation_edges`. The dataset has two BERT records
 with the same title, so the seed view selects the 2018 paper by year.
 
@@ -146,7 +146,7 @@ Algeon's physical optimizer replaces selected parts of the DataFusion plan
 with GPU operations. Within a GPU fragment, intermediate rows stay in device
 memory between SQL and algorithm stages. Results return as Arrow record batches.
 
-The default [execution mode](https://algeon.dev/integration/configuration#execution-mode),
+The default [execution mode](https://algeon.dev/integration/execution-modes),
 `native_required`, rejects plans that still contain DataFusion CPU operators.
 If GPU execution fails, Algeon returns an error without retrying on the CPU.
 

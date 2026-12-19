@@ -1,48 +1,34 @@
 ---
-sidebar_position: 5
+sidebar_position: 6.1
+slug: /integration/configuration
 description: Configure Flight SQL server settings in TOML and override individual values with environment variables.
 ---
 
-# Configuration
+# Server Configuration
 
-Configure the Flight SQL server by TOML table. For an embedded Rust service, see
-[DataFusion Session](./datafusion-session.mdx).
+<span id="minimal-gpu-server" />
 
-| Component            | Configure with                                  | Settings                                                               |
-|----------------------|-------------------------------------------------|------------------------------------------------------------------------|
-| Flight SQL process   | `ServerConfig`, TOML, and environment variables | Listen address, admission, auth, TLS, startup SQL, and retention       |
-| Embedded GPU backend | `AlgeonGpuBackend::builder()`                   | Device ownership, capacity, queues, and execution mode                 |
-| DataFusion session   | `SessionConfig`                                 | Standard DataFusion behavior (catalogs, batch size, target partitions) |
+For a working `server.toml` and startup checks, see
+[Server Deployment](../integration/server-deployment.mdx). To configure
+an embedded application, use the [Rust backend builder](../integration/datafusion-session.mdx#admission-configuration).
 
-The server starts with built-in defaults, applies the TOML file specified by
-`--config` or `ALGEON_SERVER_CONFIG_FILE`, then applies environment overrides.
+The server applies defaults, then the TOML file, then environment overrides.
+`--config` takes precedence over `ALGEON_SERVER_CONFIG_FILE`.
 
-To override a string, integer or boolean, prefix its TOML path with
-`ALGEON_SERVER_`, capitalize the path and replace dots with underscores.
-For example, `native.execution_mode` becomes `ALGEON_SERVER_NATIVE_EXECUTION_MODE`.
-Set these arrays in TOML only:
-`[[admission.device_profiles]]`, `[[iceberg.catalogs]]` and
-`[[auth.mode.users]]`.
+- For scalar settings, uppercase the TOML path, replace dots with underscores
+  and prepend `ALGEON_SERVER_`. For example, `native.execution_mode` becomes
+  `ALGEON_SERVER_NATIVE_EXECUTION_MODE`.
+- Set `[[admission.device_profiles]]`, `[[iceberg.catalogs]]` and
+  `[[auth.mode.users]]` in TOML only.
+- Set [DataFusion session options](#datafusion-session-configuration) with
+  `DATAFUSION_*` before startup.
 
 An unknown TOML field or `ALGEON_SERVER_*` variable stops startup with
 `invalid_configuration`. The error lists valid keys for the table or suggests
 the closest matching variable, if one exists.
 
-Two variables have no TOML location because they apply before the file is
-read: `ALGEON_SERVER_CONFIG_FILE` and `ALGEON_SERVER_LOG` (default `info`).
-
-## Minimal server {/* #minimal-gpu-server */}
-
-No file is needed. A release build starts on GPU 0 with every default and
-listens on `127.0.0.1:50051`:
-
-```bash
-target/release/algeon_server
-```
-
-Add a file when the deployment needs memory limits, more GPUs,
-authentication or TLS. `algeon_server --check-config` prints what the server
-would run with, without touching a GPU.
+`ALGEON_SERVER_CONFIG_FILE` and `ALGEON_SERVER_LOG` (default `info`) apply
+before the server reads TOML and have no corresponding file keys.
 
 ## Complete example {/* #complete-example */}
 
@@ -153,30 +139,21 @@ A client that acknowledges keepalive pings can retain an unread result. These
 durations do not impose a query idle deadline. Embedders set
 `ServerConfig::http2_keepalive` through `Http2Keepalive`.
 
-`metadata_cache_limit_bytes` must be positive. DataFusion charges the cache
-for decoded footers, about 430 bytes per column chunk, and a footer larger than
-the limit is decoded again on every planning pass. DataFusion's own limit is
-50 MB, reached at about 120,000 column chunks (7,500 row groups of 16 columns).
-The setting uses host memory only. It applies to the server's session; an embedded session
-keeps the `RuntimeEnv` its application built, so the application sets
+`metadata_cache_limit_bytes` must be positive. The cache holds decoded
+Parquet footers in host memory. An embedded session keeps the `RuntimeEnv`
+its application built, so the application sets
 `RuntimeEnvBuilder::with_metadata_cache_limit` itself
 ([Caches along the path](../design/data-path.mdx#caches)).
-
-The server binds its port after the GPU backend and the session are ready, so
-an open port means the server accepts queries. The
-`starting Algeon Flight SQL server` log line follows a successful bind. When
-the port is taken, startup fails with `server_transport_failure` and
-`failed to bind Flight SQL listener at <address>`.
 
 ## Admission {/* #admission */}
 
 | Field | Default | Purpose |
 |---|---|---|
 | `admission.max_queued_attempts` | `64` | Maximum queued admission waiters |
-| `admission.max_queue_wait_ms` | `30000` | Maximum wait for a compatible device |
+| `admission.max_queue_wait_ms` | `30000` | Maximum wait in milliseconds for a compatible device |
 
-- Admission is FIFO among capability-compatible waiters, with no overtaking or
-  protected-waiter setting.
+- Both settings must be positive. The queue serves compatible waiters in FIFO
+  order. See [Memory and Concurrency](../integration/memory-and-concurrency.mdx).
 - The queue wait ends when a device grant is placed. The query's own deadline
   and cancellation bound the execution-context build after that.
 - Capabilities and memory ownership are not file settings. The shipped server
@@ -201,7 +178,10 @@ value stops startup with `invalid_configuration`.
 | `host_spill_limit_bytes` | `0` (no batch moves to host memory) | `0`, or at least 1 MiB (`1048576`) times `max_active_attempts`. |
 | `install_telemetry` | `true` | Optional boolean. |
 | `worker_count` | `max_active_attempts + 1` | At least `max_active_attempts + 1`. |
-| `stream_pool_size`, `lane_count` | Engine-derived | Set together with `worker_count`, or omit all three. |
+| `stream_pool_size` | `max_active_attempts × (1 + source_work_per_attempt)` | At least the derived size. |
+| `lane_count` | `max_active_attempts` | At least the active limit. |
+
+Set all three of `worker_count`, `stream_pool_size` and `lane_count` or omit all three.
 
 - `worker_count` counts the device's GPU execution workers. One is reserved
   for context setup and release cleanup, letting queries start and finish
@@ -212,57 +192,17 @@ value stops startup with `invalid_configuration`.
   is the CUDA-visible total, below the nominal card size.
 - `default_query_limit_bytes` is the immutable cap for a query whose embedding
   caller supplies none. Planner estimates do not resize it.
-- `host_spill_limit_bytes` bounds the host memory that holds this device's
-  waiting batches after they move out of GPU memory. Each query attempt gets
-  `host_spill_limit_bytes / max_active_attempts`, rounded down, for its whole
-  run. The memory is pinned, so other processes cannot use it while the
-  server runs. Algeon allocates it the first time a batch moves to host and
-  keeps it until the backend closes. It does not count toward managed
-  capacity or admission. [Host memory for stored batches](../design/admission.mdx#host-spill)
-  says which batches move and when.
-- After the backend starts, the log prints one line per GPU with its managed
-  capacity, effective `default_query_limit_bytes`, `max_active_attempts` and
-  `worker_count`.
-- A rejected capacity prints the setting, configured value, ceiling and
-  largest accepted value in bytes and GiB. Each of the four byte fields
-  reports the largest value its capacity accepts. Lower the setting in that
-  device's entry to at most that value.
-
-<details>
-<summary>Example rejection</summary>
-
-```text
-invalid server configuration: failed to initialize ownership-enforcing GPU backend core: device 0 memory_limit_bytes is 102005473280 bytes (95.00 GiB) but Algeon owns 101973819392 bytes (94.97 GiB) of device memory; the largest accepted memory_limit_bytes is 101973819392 bytes (94.97 GiB) [device_ordinal=0, configured_limit_bytes=102005473280, owned_capacity_bytes=101973819392, reason=explicit_capacity_exceeds_owned_capacity]
-```
-
-</details>
+- Each attempt's pinned host budget is `host_spill_limit_bytes / max_active_attempts`,
+  rounded down. See [Host memory for stored batches](../design/admission.mdx#host-spill).
 
 ## Native execution {/* #native-execution */}
 
 ### Execution mode {/* #execution-mode */}
 
-The default is `native_required`. It selects supported relational SQL for
-native GPU execution and rejects a query whose completed plan still runs a
-DataFusion CPU operator. `native_preferred` retains DataFusion for
-unsupported or unselected candidates instead. Set it in the configuration
-file or environment:
-
-```toml
-[native]
-execution_mode = "native_preferred"
-```
-
-```bash
-export ALGEON_SERVER_NATIVE_EXECUTION_MODE=native_preferred
-```
-
-[Choose an execution mode](./datafusion-session.mdx#choose-an-execution-mode)
-describes `native_preferred`, `functions_only` and `native_required`, their
-composition boundaries, host staging limits and embedded Rust configuration.
-The mode is backend policy with no SQL `SET` form. Every mode still needs UDTF
-features, registration, device profiles and GPU admission.
-`SELECT * FROM algeon_version()` returns the running mode with the version,
-commit and enabled features.
+Set `native.execution_mode` or `ALGEON_SERVER_NATIVE_EXECUTION_MODE` to
+`native_required` (default), `native_preferred` or `functions_only`.
+See [Execution Modes](../integration/execution-modes.mdx) for CPU boundaries
+and partition settings.
 
 ### Native settings {/* #native-settings */}
 
@@ -276,35 +216,14 @@ commit and enabled features.
 | `source_chunk_planning_mode` | `parquet_throughput` (or `conservative`) |
 | `statistical_aggregate_execution_mode` | `gpu_native_tolerant` (or `datafusion_exact_host_welford`) |
 
-- Device capacity comes only from [`[[admission.device_profiles]]`](#admission).
-  Native settings carry no device-budget planning placeholder.
-- Without `max_source_chunk_bytes`, the immutable grant divided by the chunk
-  regions the consuming task keeps live sets the source-byte target. An
-  explicit value up to the grant lowers that target, and a larger one replaces
-  it. The startup log prints `auto` for an unset value.
-- With `source_work_per_attempt` above 1, an aggregate's chunks that run at
-  once share that target, and so do batched reads that run at once. An
-  aggregate runs fewer chunks at once rather than plan a default target below
-  2 GiB.
-- Both targets bound a chunk's decoded size, estimated from the Parquet
-  footer. A dictionary-encoded string column counts at its decoded width, not
-  its encoded size.
-- `parquet_throughput` lets one chunk of a Parquet file hold up to 1,024 row
-  groups within the target when `max_row_groups_per_chunk` is `1`. It applies
-  to local files and to `s3://` objects whose footers chunk planning reads, and needs
-  no remote-specific setting: on a g7e.8xlarge reading same-region S3, a `SUM` over the 17.2 GB
-  TPC-DS SF100 `store_sales` file takes 1.1 s against 270 s with one row group
-  per chunk. A chunk never spans files, so a table of many small remote files
-  reads one chunk per file. Other sources keep one row group per chunk. `conservative` plans
-  `max_row_groups_per_chunk` row groups per chunk; compatible chunks then
-  coalesce into batched reads under the same target.
-- When the grant rejects an allocation while a chunk is read, staged through
-  its source-adjacent filters and projections or partitioned for an aggregate,
-  the chunk splits in half by row group and runs again, up to
-  `max_retry_attempts` attempts.
-- Before the next read, source-adjacent aggregates account for observed
-  decoded and staged bytes per row and live allocation-domain usage. The
-  allocator enforces the grant, retained aggregate and graph state included.
+All four numeric limits must be positive. `max_source_chunk_bytes` targets
+decoded bytes. `max_row_groups_per_chunk` counts row groups per file.
+With `parquet_throughput` and the default value of 1, up to 1,024 groups can
+fit in a chunk. `conservative` uses the configured count.
+`max_retry_attempts` bounds attempts to split a chunk by row group on
+allocation pressure. `max_source_reads_in_flight` bounds concurrent reads.
+See [chunk planning](../design/gpu-execution.mdx#cuda-streams-and-dependencies)
+and [admission](#admission) for the grant and source work limits.
 
 `statistical_aggregate_execution_mode` governs `stddev` and `var`. The default
 keeps them on the GPU, where floating-point bits can differ from DataFusion
@@ -386,8 +305,8 @@ reaches. The server does not refuse a plaintext bind on a non-loopback address.
 
 ## Runtime observation retention {/* #runtime-observation-retention */}
 
-The defaults retain bounded query records and sealed reports. Change them only
-when traffic or exporter behavior needs another budget. A data statement's
+See [Observability](../integration/observability.mdx) to retrieve retained
+statistics and artifacts. A data statement's
 runtime observation belongs to its execution attempt. A metadata statement,
 such as a catalog query, runs no native work. Its runtime artifact is the
 control frame, and its query stats come from the server's own capture.
@@ -521,10 +440,12 @@ These stop startup with `invalid_configuration` naming the paths:
 
 The log prints one `registered data root table` line with the table name and
 path for each table, then the total count. The tables live in the
-[shared catalog](./flight-sql-server.mdx#shared-catalog). Startup SQL can build
+[shared catalog](../integration/flight-sql-server.mdx#shared-catalog). Startup SQL can build
 views over them or replace one with `CREATE OR REPLACE EXTERNAL TABLE`.
 
 ## S3 storage {/* #s3-storage */}
+
+For a complete registration and query, see [S3](../integration/data-sources.mdx#s3).
 
 ```toml
 [s3]
@@ -586,7 +507,7 @@ DataFusion catalog called `name`. A server binary reads these catalogs only
 when it is built with the `iceberg` feature; a server without it refuses a
 non-empty `[[iceberg.catalogs]]` at startup. Supported catalogs, scan behavior
 and rejected table features are in
-[Iceberg support](./overview.mdx#iceberg-support).
+[Iceberg support](../integration/data-sources.mdx#iceberg-support).
 
 | Key | Kind | Default | Meaning |
 |---|---|---|---|
@@ -674,7 +595,7 @@ algeon_server hash-password
 | Argument | Effect |
 |---|---|
 | `--config <path>` | TOML file. Overrides `ALGEON_SERVER_CONFIG_FILE` |
-| `--log <filter>` | Tracing filter such as `info` or `algeon_datafusion=debug`. Overrides `ALGEON_SERVER_LOG`. [Server log](./handling-errors.mdx#server-log) lists the fields of a failure event |
+| `--log <filter>` | Tracing filter such as `info` or `algeon_datafusion=debug`. Overrides `ALGEON_SERVER_LOG`. [Server log](../integration/handling-errors.mdx#server-log) lists the fields of a failure event |
 | `--check-config` | Loads and validates the configuration, including the TLS files, without touching a GPU, prints it, exits 0, or prints the error and exits 1 |
 | `--version` | Prints the version, commit, enabled features and DataFusion version |
 | `hash-password` | Reads one line from stdin and prints its Argon2 PHC string ([Authentication](#authentication)) |
@@ -722,7 +643,7 @@ The server reads `SessionConfig::from_env()`, with keys such as
 Under `native_required`, the default, the session plans one partition and
 ignores `DATAFUSION_EXECUTION_TARGET_PARTITIONS`, as every session the backend
 installs in that mode does (see
-[Choose an execution mode](./datafusion-session.mdx#choose-an-execution-mode)). No query in that
+[Choose an execution mode](../integration/execution-modes.mdx)). No query in that
 mode runs DataFusion CPU operators, and one scan group keeps a sort-declared
 Parquet scan eligible for native lowering.
 In `native_preferred` and `native_required`, the native optimizer overrides

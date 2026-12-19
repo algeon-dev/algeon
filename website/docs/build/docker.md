@@ -49,7 +49,7 @@ run on those GPUs.
 
 Each Parquet file and each directory of Parquet files at the top level of the
 mounted `/data` becomes a table at startup, so `events.parquet` is queried as
-`events`. [Data root](../integration/configuration.mdx#data-root)
+`events`. [Data root](../reference/server-configuration.mdx#data-root)
 gives the naming rules. Without a mount the server starts with no tables. The
 server listens on host loopback port 50051 with authentication disabled;
 submit a query with the
@@ -309,8 +309,8 @@ The image sets `ALGEON_SERVER_BIND=0.0.0.0:50051` because a loopback listener
 inside the container is unreachable through `-p`. The `127.0.0.1:` prefix on
 `-p` keeps the unauthenticated endpoint off other host interfaces. Before
 publishing it more widely, enable
-[authentication](../integration/configuration.mdx#authentication) and
-[TLS](../integration/configuration.mdx#tls).
+[authentication](../reference/server-configuration.mdx#authentication) and
+[TLS](../reference/server-configuration.mdx#tls).
 
 For settings beyond the defaults, mount a TOML file and name it with
 `ALGEON_SERVER_CONFIG_FILE`:
@@ -336,10 +336,10 @@ docker run --rm \
 It prints the effective configuration with the source of each value and exits
 1 on an invalid file. `--version` and `hash-password` work the same way; give
 `hash-password` stdin with `docker run -i`. The
-[command line](../integration/configuration.mdx#command-line) reference lists
+[command line](../reference/server-configuration.mdx#command-line) reference lists
 the arguments.
 
-The [configuration reference](../integration/configuration.mdx#complete-example)
+The [configuration reference](../reference/server-configuration.mdx#complete-example)
 lists every key. Any scalar key can also be passed as an `ALGEON_SERVER_*`
 variable with `-e`. Because the image's `ALGEON_SERVER_BIND` overrides `bind` in a
 mounted file, the container port is set with
@@ -350,7 +350,7 @@ files must be readable by that user.
 
 The top-level Parquet files and directories under `/data` become tables at
 startup, as described under
-[Data root](../integration/configuration.mdx#data-root). Other
+[Data root](../reference/server-configuration.mdx#data-root). Other
 table locations are paths inside the container too:
 
 ```sql
@@ -359,7 +359,7 @@ STORED AS PARQUET LOCATION '/data/archive/events.parquet';
 ```
 
 To register tables at every start, mount a SQL file of DDL statements and
-point [`init_sql`](../integration/configuration.mdx#startup-sql) at its
+point [`init_sql`](../reference/server-configuration.mdx#startup-sql) at its
 container path.
 
 Startup is eager: CUDA/RMM admission initializes before the Flight SQL port is
