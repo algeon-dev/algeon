@@ -4,7 +4,7 @@
   <em>Graph algorithms, vector search and machine learning in SQL</em><br><br>
   <a href="https://algeon.dev">Website</a> |
   <a href="https://algeon.dev/build">Build</a> |
-  <a href="https://docs.rs/algeon-datafusion">API Docs (0.1.x)</a>
+  <a href="https://docs.rs/algeon/0.2.0/algeon/">API Docs</a>
 </p>
 
 ---
@@ -54,12 +54,12 @@ query last only for that query. See [scope and non-goals](https://algeon.dev/#sc
 ## Getting started
 
 Algeon requires Linux and a supported NVIDIA GPU. Check the
-[Docker host requirements](https://algeon.dev/build/docker#run-the-published-image),
-then start the Flight SQL server from a directory containing Parquet files:
+[Docker host requirements](https://algeon.dev/build/docker#container-host-requirements),
+then start the Flight SQL server from a directory containing Parquet files.
 
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
-  -v "$PWD:/data:ro" ghcr.io/algeon-dev/algeon-server
+  -v "$PWD:/data:ro" ghcr.io/algeon-dev/algeon-server:latest
 ```
 
 The server registers each top-level Parquet file or directory of Parquet
@@ -71,7 +71,6 @@ to run PageRank on four vertices without downloading a dataset.
 To build from source, check the [prerequisites](https://algeon.dev/build/prerequisites),
 then [build the server](https://algeon.dev/build#run-as-a-flight-sql-server)
 or [embed Algeon in Rust](https://algeon.dev/integration/datafusion-session).
-If you use `algeon-datafusion`, see [the Rust migration guide](https://algeon.dev/integration/datafusion-session#migrate-from-algeon-datafusion).
 
 ## An algorithm in SQL
 

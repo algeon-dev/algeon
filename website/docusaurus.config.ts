@@ -110,8 +110,8 @@ const config: Config = {
           label: 'Docs',
         },
         {
-          href: 'https://docs.rs/algeon-datafusion/latest/algeon_datafusion/',
-          label: 'API Docs (0.1.x)',
+          href: 'https://docs.rs/algeon/0.2.0/algeon/',
+          label: 'API Docs',
           position: 'right',
         },
         {

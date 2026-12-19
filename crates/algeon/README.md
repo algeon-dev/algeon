@@ -13,8 +13,6 @@ may change between releases.
 ## Dependencies
 
 The workspace checkout is the unreleased `algeon` 0.2.0 with DataFusion 56.
-See [the migration guide](https://algeon.dev/integration/datafusion-session#migrate-from-algeon-datafusion)
-if your application uses `algeon-datafusion`.
 
 ```toml
 [dependencies]

@@ -278,8 +278,7 @@ and [aggregate spill to host memory](/design/admission#host-spill).
 In a [follow-up post](/blog/decision-model-in-the-loop), we use a model to
 classify catalog entries, rebuild a brand graph and check how the ranking changes.
 
-To try Algeon on Linux with an NVIDIA GPU, use the
-[server image](/build/docker#run-the-published-image) or
+To try Algeon on Linux with an NVIDIA GPU, [run the Docker image](/build/docker#run-the-server) or
 [build from source](/build/from-source). Follow the
 [MerRec setup](https://github.com/algeon-dev/algeon/blob/main/fixture/demo/merrec/scripts/scale/README.md)
 to reproduce the queries and measurements. Report issues or request operator

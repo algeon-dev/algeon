@@ -30,7 +30,7 @@ mounts the entire directory read-only. Include only files all clients may read.
 
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
-  -v "$PWD:/data:ro" ghcr.io/algeon-dev/algeon-server:0.1.4
+  -v "$PWD:/data:ro" ghcr.io/algeon-dev/algeon-server:latest
 ```
 
 The image sets `data.root` to `/data`. A source build needs that setting
