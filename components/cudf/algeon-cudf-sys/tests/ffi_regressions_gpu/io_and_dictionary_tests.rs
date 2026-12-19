@@ -264,6 +264,7 @@ fn test_io_read_parquet_multi_mixed_all_local_flags_allow_null_profiles() {
             ptr::null(),
             0,
             ptr::null_mut(),
+            ptr::null(),
             &mut out_table,
             &mut out_names,
             &mut out_num_names,

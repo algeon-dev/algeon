@@ -2,7 +2,7 @@ use query_planning::{
     capability::JoinForm,
     error::Result,
     pipeline::{PipelineTask, ResidentDataForm, ResidentResourceId},
-    plan::{JoinNode, NodeId},
+    plan::{JoinNode, JoinSide, NodeId},
 };
 
 use super::{
@@ -15,6 +15,7 @@ use crate::exec::bounded::{
     BoundedJoinLeafLocalParquetSourceStream, ResidentGpuFrame,
     compiled::{
         ResidentFrameStreamPayload,
+        frame_stream::chained_source_streams_frame_stream,
         helpers::{
             attach_task_facts, invalid, join_node, plan_node, single_input_resource, single_output_resource,
             task_join_plan,
@@ -46,6 +47,21 @@ impl CompiledGpuTaskExecutor<'_> {
             CompiledGpuResourcePayload::JoinLeafLocalParquetSource(stream) => self
                 .apply_dynamic_filters_to_source_stream(*stream)
                 .and_then(|stream| self.execute_join_build_from_leaf_stream(task, node_id, node, stream)),
+            CompiledGpuResourcePayload::SourceStreamUnion(streams) => {
+                let build_input = match node.spec.build_side {
+                    JoinSide::Left => node.inputs[0],
+                    JoinSide::Right => node.inputs[1],
+                };
+                let num_columns = self.plan.node(build_input).map_or(0, |input| input.output_schema().fields().len());
+                streams
+                    .into_iter()
+                    .map(|stream| self.apply_dynamic_filters_to_source_stream(stream))
+                    .collect::<Result<Vec<_>>>()
+                    .and_then(|streams| {
+                        let stream = chained_source_streams_frame_stream(streams, num_columns);
+                        self.execute_join_build_from_frame_stream(task, node_id, node, stream)
+                    })
+            },
             CompiledGpuResourcePayload::PendingJoinLeafLocalParquetSource(prefetch) => prefetch
                 .finish(&mut self.execution)
                 .and_then(|frame| self.execute_join_build_from_resident_frame(task, node_id, node, frame)),
@@ -203,6 +219,32 @@ impl CompiledGpuTaskExecutor<'_> {
                         output_consumer,
                     )
                 })
+            },
+            CompiledGpuResourcePayload::SourceStreamUnion(streams) => {
+                let probe_input = match node.spec.build_side {
+                    JoinSide::Left => node.inputs[1],
+                    JoinSide::Right => node.inputs[0],
+                };
+                let num_columns = self.plan.node(probe_input).map_or(0, |input| input.output_schema().fields().len());
+                streams
+                    .into_iter()
+                    .map(|stream| self.apply_dynamic_filters_to_join_leaf_stream(node_id, stream))
+                    .collect::<Result<Vec<_>>>()
+                    .and_then(|streams| {
+                        let stream = chained_source_streams_frame_stream(streams, num_columns);
+                        self.apply_dynamic_filters_to_join_probe_stream(node_id, node, stream)
+                    })
+                    .and_then(|stream| {
+                        execute_bounded_compiled_join_probe_from_frame_stream(
+                            &mut self.execution,
+                            node_id,
+                            node,
+                            build,
+                            stream,
+                            output_consumer,
+                            self.aggregate_dispatch.as_ref(),
+                        )
+                    })
             },
             CompiledGpuResourcePayload::PendingJoinLeafLocalParquetSource(prefetch) => prefetch
                 .finish(&mut self.execution)

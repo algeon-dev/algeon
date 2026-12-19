@@ -9,6 +9,10 @@
 
 use std::sync::Arc;
 
+use datafusion::{
+    datasource::physical_plan::parquet::metadata::CachedParquetMetaData,
+    execution::cache::cache_manager::FileMetadataCache, object_store::path::Path as ObjectPath,
+};
 use query_planning::error::{QueryError, Result as QueryEngineResult};
 
 use super::{
@@ -23,6 +27,10 @@ use crate::{
 impl AlgeonNativeExecutionContext {
     pub(super) fn ticket_bound(ticket_context: TicketAdmissionContext) -> Self {
         let context = ticket_context.context().context().clone();
+        install_session_parquet_footer_lookup(
+            &context,
+            ticket_context.task_context().runtime_env().cache_manager.get_file_metadata_cache(),
+        );
         let admission_facts = ticket_context.admission_facts();
         Self {
             context,
@@ -146,4 +154,33 @@ impl NativeExecutionConfig {
         }
         error
     }
+}
+
+/// Connects DataFusion's session [`FileMetadataCache`] to the attempt's
+/// [`cudf::io::parquet::ParquetFooterCache`] so dynamic-filter replanning and
+/// remote cuDF reads reuse footers parsed at planning time.
+fn install_session_parquet_footer_lookup(context: &ExecutionContext, cache: Arc<FileMetadataCache>) {
+    context.parquet_footer_cache().set_session_metadata_lookup(Arc::new(move |uri, expected_size| {
+        let path = object_path_for_remote_uri(uri)?;
+        let entry = cache.get(&path)?;
+        if let Some(expected_size) = expected_size
+            && entry.meta.size != expected_size
+        {
+            return None;
+        }
+        let cached = entry.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>()?;
+        Some(Arc::clone(cached.parquet_metadata()))
+    }));
+}
+
+fn object_path_for_remote_uri(uri: &str) -> Option<ObjectPath> {
+    let (scheme, rest) = uri.split_once("://")?;
+    if !matches!(scheme, "s3" | "s3a" | "s3n") {
+        return None;
+    }
+    let (bucket, key) = rest.split_once('/')?;
+    if bucket.is_empty() {
+        return None;
+    }
+    ObjectPath::parse(key.trim_start_matches('/')).ok()
 }

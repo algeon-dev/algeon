@@ -1,21 +1,24 @@
+use std::sync::Arc;
+
 use query_planning::{
     error::Result,
     pipeline::{PipelineTask, ResidentDataForm, ResidentResourceId, ResourceSharing, SinkBoundaryKind},
-    plan::{NodeId, PlanNode, ResultSink},
+    plan::{PlanNode, ResultSink},
 };
 
-use super::{CompiledGpuResource, CompiledGpuTaskExecutor, CompiledPipelineState};
+use super::{CompiledGpuResource, CompiledGpuTaskExecutor, CompiledPipelineState, CompiledTaskExecutor};
 use crate::exec::{
     bounded::{
-        ResidentGpuFrame,
+        GpuDataFrame, ResidentGpuFrame,
         compiled::{
+            frame_stream::{UnionBranchStreamInput, chained_union_frame_stream},
             helpers::{
                 attach_task_facts, invalid, limit_node, plan_node, single_input_resource, single_output_resource,
             },
             resource::CompiledGpuResourcePayload,
         },
-        execute_bounded_unary, execute_bounded_union, materialize_bounded_frame_to_host,
-        union_branch_with_output_names,
+        cudf_query_error, execute_bounded_unary, execute_bounded_union, materialize_bounded_frame_to_host,
+        observe_device_memory_bytes, union_branch_with_output_names,
     },
     operators::execute_limit,
 };
@@ -65,41 +68,166 @@ impl CompiledGpuTaskExecutor<'_> {
                 .with_fact("plan_node_id", node_id)
                 .with_fact("pipeline_task_kind", task.kind().as_str()));
         }
-        let inputs = self.union_task_inputs(task, state, node_id)?;
-        // When the compiled contract lets this output stay a stream for its single consumer,
-        // chain the branch frames without a union-level concat copy. Stream consumers pull in
-        // branch order, and exact-order consumers drain in order before their own required
-        // concat, so neither branch order nor summation order changes. The union step itself
-        // never holds the branch inputs plus a full copy at once; a downstream whole-input
-        // consumer can still concatenate afterwards on its own contract, which keeps its own
-        // peak accounting.
-        if !inputs.is_empty()
-            && self.resource_data_form(output) == ResidentDataForm::FrameStream
-            && self.resource_sharing(output) == ResourceSharing::SingleConsume
-        {
-            return Ok(vec![(output, CompiledGpuResource::frame_stream(inputs))]);
+        let output_schema = Arc::clone(node.output_schema());
+        let output_form = self.resource_data_form(output);
+        let single_consume = self.resource_sharing(output) == ResourceSharing::SingleConsume;
+
+        let mut taken = Vec::with_capacity(task.input_resources().len());
+        for resource in task.input_resources() {
+            match self.take_task_input(task, state, *resource) {
+                Ok(payload) => taken.push((*resource, payload)),
+                Err(error) => {
+                    self.release_taken_payloads(taken)?;
+                    return Err(error);
+                },
+            }
         }
-        let frame = execute_bounded_union(&mut self.execution, node_id, inputs)
+
+        // When every branch is still a deferred Parquet source stream and the
+        // union's single consumer accepts source streams, combine the branches
+        // without decoding any branch or allocating device memory here.
+        let all_deferred_sources = !taken.is_empty()
+            && taken.iter().all(|(_, payload)| {
+                matches!(
+                    payload,
+                    CompiledGpuResourcePayload::JoinLeafLocalParquetSource(_)
+                        | CompiledGpuResourcePayload::SourceStreamUnion(_)
+                )
+            });
+        if all_deferred_sources && single_consume && output_form == ResidentDataForm::SourceStream {
+            let mut streams = Vec::with_capacity(taken.len());
+            for (_, payload) in taken {
+                match payload {
+                    CompiledGpuResourcePayload::JoinLeafLocalParquetSource(stream) => {
+                        streams.push(stream.with_rename_stage(node_id, Arc::clone(&output_schema)));
+                    },
+                    CompiledGpuResourcePayload::SourceStreamUnion(branch_streams) => {
+                        streams.extend(
+                            branch_streams
+                                .into_iter()
+                                .map(|stream| stream.with_rename_stage(node_id, Arc::clone(&output_schema))),
+                        );
+                    },
+                    _ => unreachable!("all_deferred_sources checked above"),
+                }
+            }
+            return Ok(vec![(output, CompiledGpuResource::source_stream_union(streams))]);
+        }
+
+        // Preserve eager frame-stream metadata when every branch is already a
+        // materialized frame; otherwise chain branches lazily so only one
+        // branch is active in device memory at a time.
+        let all_resident_frames = !taken.is_empty()
+            && taken.iter().all(|(_, payload)| matches!(payload, CompiledGpuResourcePayload::ResidentFrame { .. }));
+        if all_resident_frames && single_consume && output_form == ResidentDataForm::FrameStream {
+            let mut frames = Vec::with_capacity(taken.len());
+            for (_, payload) in taken {
+                let CompiledGpuResourcePayload::ResidentFrame { frame, .. } = payload else {
+                    unreachable!("all_resident_frames checked above");
+                };
+                frames.push(union_branch_with_output_names(node_id, *frame, &output_schema)?);
+            }
+            return Ok(vec![(output, CompiledGpuResource::frame_stream(frames))]);
+        }
+
+        let mut branches = Vec::with_capacity(taken.len());
+        let mut iter = taken.into_iter();
+        while let Some((resource, payload)) = iter.next() {
+            let pushed: Result<()> = match payload {
+                CompiledGpuResourcePayload::ResidentFrame { frame, .. } => {
+                    branches.push(UnionBranchStreamInput::Frame(*frame));
+                    Ok(())
+                },
+                CompiledGpuResourcePayload::ResidentFrameStream(stream) => {
+                    branches.push(UnionBranchStreamInput::FrameStream(stream));
+                    Ok(())
+                },
+                CompiledGpuResourcePayload::JoinLeafLocalParquetSource(stream) => {
+                    match self.apply_dynamic_filters_to_source_stream(*stream) {
+                        Ok(stream) => {
+                            branches.push(UnionBranchStreamInput::SourceStream(stream));
+                            Ok(())
+                        },
+                        Err(error) => Err(error),
+                    }
+                },
+                CompiledGpuResourcePayload::SourceStreamUnion(streams) => {
+                    let mut result = Ok(());
+                    for stream in streams {
+                        match self.apply_dynamic_filters_to_source_stream(stream) {
+                            Ok(stream) => branches.push(UnionBranchStreamInput::SourceStream(stream)),
+                            Err(error) => {
+                                result = Err(error);
+                                break;
+                            },
+                        }
+                    }
+                    result
+                },
+                CompiledGpuResourcePayload::PendingJoinLeafLocalParquetSource(prefetch) => {
+                    branches.push(UnionBranchStreamInput::PendingSourcePrefetch(*prefetch));
+                    Ok(())
+                },
+            };
+            if let Err(error) = pushed {
+                let _ = resource;
+                self.release_union_branches(branches);
+                self.release_taken_payloads(iter.collect())?;
+                return Err(attach_task_facts(error, task, node_id));
+            }
+        }
+
+        let num_columns = output_schema.fields().len();
+        let stream = chained_union_frame_stream(Some((node_id, Arc::clone(&output_schema))), num_columns, branches);
+        if single_consume && matches!(output_form, ResidentDataForm::FrameStream | ResidentDataForm::SourceStream) {
+            return Ok(vec![(output, CompiledGpuResource::frame_stream_payload(stream))]);
+        }
+
+        let inputs = stream
+            .into_remaining_frames_owned(&mut self.execution)
             .map_err(|error| attach_task_facts(error, task, node_id))?;
+        let frame = if inputs.is_empty() {
+            let empty = self.execution.context().runtime()?.empty_dataframe_from_arrow_schema(&output_schema).map_err(
+                |error| {
+                    attach_task_facts(
+                        cudf_query_error(
+                            "query_engine.bounded.union.empty",
+                            "failed to build the zero-row output of a union",
+                            error,
+                        ),
+                        task,
+                        node_id,
+                    )
+                },
+            )?;
+            let empty = GpuDataFrame::new(empty);
+            let bytes = observe_device_memory_bytes(&empty, self.execution.metrics())?;
+            ResidentGpuFrame::with_device_bytes(empty, bytes)
+        } else {
+            execute_bounded_union(&mut self.execution, node_id, inputs)
+                .map_err(|error| attach_task_facts(error, task, node_id))?
+        };
         Ok(vec![(output, CompiledGpuResource::new(frame))])
     }
 
-    pub(super) fn union_task_inputs(
+    fn release_taken_payloads(
         &mut self,
-        task: &PipelineTask,
-        state: &mut CompiledPipelineState<CompiledGpuResource>,
-        node_id: NodeId,
-    ) -> Result<Vec<ResidentGpuFrame>> {
-        let mut inputs = Vec::new();
-        for resource in task.input_resources() {
-            inputs.push(self.take_frame_input(task, state, *resource)?);
+        payloads: Vec<(ResidentResourceId, CompiledGpuResourcePayload)>,
+    ) -> Result<()> {
+        for (resource, payload) in payloads {
+            <Self as CompiledTaskExecutor>::release_resource(self, resource, CompiledGpuResource { payload })?;
         }
-        let Some(node) = self.plan.node(node_id) else {
-            return Err(invalid("compiled union task references a missing plan node")
-                .with_fact("compiled_task_id", task.id())
-                .with_fact("plan_node_id", node_id));
-        };
-        inputs.into_iter().map(|input| union_branch_with_output_names(node_id, input, node.output_schema())).collect()
+        Ok(())
+    }
+
+    fn release_union_branches(&mut self, branches: Vec<UnionBranchStreamInput>) {
+        for branch in branches {
+            match branch {
+                UnionBranchStreamInput::Frame(_) | UnionBranchStreamInput::SourceStream(_) => {},
+                UnionBranchStreamInput::FrameStream(stream) => stream.release_all(&mut self.execution),
+                UnionBranchStreamInput::PendingSourcePrefetch(prefetch) => prefetch.abandon(&mut self.execution),
+            }
+        }
     }
 
     pub(super) fn execute_sink_materialize_task(

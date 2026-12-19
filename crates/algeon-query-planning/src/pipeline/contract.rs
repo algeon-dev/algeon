@@ -87,7 +87,7 @@ impl ContractGraph<'_> {
     fn with_task_contracts(mut self) -> Self {
         for index in 0..self.tasks.len() {
             let contract = match self.tasks[index].kind() {
-                PipelineTaskKind::Unary | PipelineTaskKind::Aggregate => {
+                PipelineTaskKind::Unary | PipelineTaskKind::Aggregate | PipelineTaskKind::Union => {
                     self.tasks[index].clone().with_accepted_input_form(AcceptedInputForm::FrameStreamOrSourceStream)
                 },
                 PipelineTaskKind::JoinBuild | PipelineTaskKind::JoinProbe => {
@@ -110,7 +110,6 @@ impl ContractGraph<'_> {
                 | PipelineTaskKind::Window
                 | PipelineTaskKind::JoinMaterialize
                 | PipelineTaskKind::Limit
-                | PipelineTaskKind::Union
                 | PipelineTaskKind::EdgeNormalize
                 | PipelineTaskKind::GraphAlgorithm
                 | PipelineTaskKind::VectorAlgorithm
@@ -384,7 +383,9 @@ impl ContractGraph<'_> {
             match edge.kind() {
                 kind if kind == target => return saw_unary,
                 PipelineEdgeKind::ResidentFrame
-                    if self.task(*consumer).is_some_and(|consumer| consumer.kind() == PipelineTaskKind::Unary) =>
+                    if self.task(*consumer).is_some_and(|consumer| {
+                        matches!(consumer.kind(), PipelineTaskKind::Unary | PipelineTaskKind::Union)
+                    }) =>
                 {
                     saw_unary = true;
                     current = *consumer;
@@ -411,6 +412,7 @@ impl ContractGraph<'_> {
                 match self.task(edge.to()).map(PipelineTask::kind) {
                     Some(PipelineTaskKind::Aggregate) => return Some(saw_unary),
                     Some(PipelineTaskKind::Unary) => pending.push((edge.to(), true)),
+                    Some(PipelineTaskKind::Union) => pending.push((edge.to(), saw_unary)),
                     _ => {},
                 }
             }
@@ -440,7 +442,7 @@ impl ContractGraph<'_> {
                             _ => None,
                         };
                     },
-                    PipelineTaskKind::Unary => pending.push(edge.to()),
+                    PipelineTaskKind::Unary | PipelineTaskKind::Union => pending.push(edge.to()),
                     _ => {},
                 }
             }
@@ -537,16 +539,26 @@ impl ContractGraph<'_> {
                     ResidentDataForm::Frame
                 }
             },
-            // A union of fully materialized branch frames carries no wider contract than its
-            // branches: when its single consumer pulls chunk by chunk (unary maps, partial
-            // aggregates, stream probes, fused top-k), chaining the branch frames avoids a full
-            // concat copy and its peak. Frame-only consumers (sink, limit, full sort, window,
-            // join strategies that concatenate first) keep the concat. Exact-order downstream
-            // consumers drain the stream in branch order before their own required concat, so
-            // summation order and branch order are preserved.
+            // A union with one consumer preserves deferred source streams when every branch is a
+            // deferred source stream and the consumer accepts source streams, keeping multi-branch
+            // scans (for example Iceberg schema-evolution unions) on the source-adjacent aggregate
+            // and streaming join-probe paths without materializing whole branches. Otherwise it
+            // chains branches as a lazy frame stream for stream consumers, or concatenates into
+            // one frame for frame-only or shared consumers.
             PipelineTaskKind::Union => {
-                if resource.consumers().len() == 1 && self.consumers_accept_frame_stream(resource) {
-                    ResidentDataForm::FrameStream
+                if resource.consumers().len() == 1 {
+                    let all_source_streams = !producer.input_resources().is_empty()
+                        && producer.input_resources().iter().all(|input| {
+                            self.resource(*input)
+                                .is_some_and(|input| input.data_form() == ResidentDataForm::SourceStream)
+                        });
+                    if all_source_streams && self.consumers_accept_source_stream(resource) {
+                        ResidentDataForm::SourceStream
+                    } else if self.consumers_accept_frame_stream(resource) {
+                        ResidentDataForm::FrameStream
+                    } else {
+                        ResidentDataForm::Frame
+                    }
                 } else {
                     ResidentDataForm::Frame
                 }

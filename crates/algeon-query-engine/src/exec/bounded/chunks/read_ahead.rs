@@ -1,0 +1,265 @@
+//! One source batch read kept ahead of a join-leaf consumer (single- or
+//! multi-chunk batches).
+//!
+//! When two attempt auxiliary permits are free, starting batch N+1 before
+//! joining batch N overlaps consecutive S3/storage fetches and GPU decodes
+//! while holding at most two batches live in VRAM (batch N + batch N+1).
+//! When only one auxiliary permit is free, batch N+1 starts right after batch
+//! N finishes and releases its permit, overlapping batch N+1's fetch with
+//! batch N's stages and downstream consumer. When no permit is free, or inside
+//! a work lease context, reads run inline serially without blocking.
+//!
+//! Read-ahead is strictly optional work: admission checks device grant
+//! headroom, missing permits skip cleanly, failed prefetches are dropped and
+//! read inline with full split-retry, cancellation stops promptly, and
+//! `ExecutionContext::release_read_ahead` (called on any query-cap retry) or
+//! `Drop` joins and discards any pending read.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+
+use query_planning::error::QueryErrorCode;
+use query_runtime::runtime::ReadAheadRelease;
+
+use super::{
+    BoundedExecutionAttempt, ExecutionContext, ExecutionMetrics, LocalParquetSource, Result, SourceChunk,
+    SourceChunkBatch, source_budget::source_read_ahead_admitted,
+};
+use crate::exec::source::{ScheduledLocalParquetRead, ScheduledLocalParquetReadOutput, ScheduledSourceRead};
+
+pub(in crate::exec::bounded) const JOIN_LEAF_READ_AHEAD_BOUNDARY: &str = "join_source_read_prefetch";
+
+/// Identity of one chunk a pending read covers. A retry split keeps the chunk
+/// index and changes the row groups, so both take part.
+#[derive(PartialEq, Eq)]
+struct ReadAheadChunkKey {
+    chunk_index: usize,
+    file_index: usize,
+    row_group_indexes: Vec<usize>,
+}
+
+fn read_ahead_keys(chunks: &[SourceChunk]) -> Vec<ReadAheadChunkKey> {
+    chunks
+        .iter()
+        .map(|chunk| ReadAheadChunkKey {
+            chunk_index: chunk.chunk_index,
+            file_index: chunk.file_index,
+            row_group_indexes: chunk.row_group_indexes.clone(),
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct ReadAheadState {
+    pending: Option<(Vec<ReadAheadChunkKey>, ScheduledLocalParquetRead)>,
+    released: bool,
+}
+
+struct ReadAheadSlot {
+    context: ExecutionContext,
+    metrics: ExecutionMetrics,
+    state: Mutex<ReadAheadState>,
+}
+
+impl ReadAheadSlot {
+    fn lock(&self) -> MutexGuard<'_, ReadAheadState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn release_pending(&self) -> bool {
+        let pending = {
+            let mut state = self.lock();
+            state.released = true;
+            state.pending.take()
+        };
+        let Some((_, read)) = pending else {
+            return false;
+        };
+        read.abandon_in(&self.context, &self.metrics);
+        true
+    }
+}
+
+impl ReadAheadRelease for ReadAheadSlot {
+    fn release(&self) -> bool {
+        self.release_pending()
+    }
+}
+
+/// Optional single-slot background read-ahead for a join-leaf batch stream.
+pub(in crate::exec::bounded) struct SourceReadAhead {
+    slot: Arc<ReadAheadSlot>,
+    scratch_limit_bytes: Option<u64>,
+    budget_boundary: &'static str,
+}
+
+impl SourceReadAhead {
+    /// Creates a registered read-ahead slot when prefetch is enabled and the
+    /// context is not itself an attempt work lease.
+    pub(in crate::exec::bounded) fn try_new(
+        execution: &BoundedExecutionAttempt<'_>,
+        scratch_limit_bytes: Option<u64>,
+        budget_boundary: &'static str,
+    ) -> Option<Self> {
+        let context = execution.context();
+        if !context.source_scheduler_policy().enables_prefetch() || context.is_attempt_work_lease_context() {
+            return None;
+        }
+        let slot = Arc::new(ReadAheadSlot {
+            context: context.clone(),
+            metrics: execution.metrics().clone(),
+            state: Mutex::new(ReadAheadState::default()),
+        });
+        let registered: Weak<dyn ReadAheadRelease> = Arc::downgrade(&slot) as Weak<dyn ReadAheadRelease>;
+        context.register_read_ahead(registered);
+        Some(Self { slot, scratch_limit_bytes, budget_boundary })
+    }
+
+    /// Resolves `current_chunks` from any matching pending read and starts
+    /// `next_batch` ahead of the consumer.
+    ///
+    /// When `current_chunks` is already pending (holding one auxiliary permit)
+    /// and `next_batch` is present, this first tries to start `next_batch` on
+    /// a second free permit before awaiting `current_chunks`, keeping two S3
+    /// reads overlapped while holding at most two batches in memory. If no
+    /// second permit is free yet, it awaits `current_chunks` (freeing its
+    /// permit) and then starts `next_batch` on the freed permit.
+    pub(in crate::exec::bounded) fn take_and_prefetch_next(
+        &self,
+        execution: &BoundedExecutionAttempt<'_>,
+        source: &LocalParquetSource,
+        current_chunks: &[SourceChunk],
+        next_batch: Option<SourceChunkBatch>,
+        reader_dynamic_filter_count: usize,
+    ) -> Result<Option<ScheduledLocalParquetReadOutput>> {
+        let current_keys = read_ahead_keys(current_chunks);
+        let pending = {
+            let mut state = self.slot.lock();
+            state.pending.take()
+        };
+
+        let matching = match pending {
+            Some((keys, read)) if keys == current_keys => Some(read),
+            Some((_, mismatched)) => {
+                mismatched.abandon_in(&self.slot.context, &self.slot.metrics);
+                None
+            },
+            None => None,
+        };
+
+        if let Some(current_read) = matching {
+            // Try starting `next_batch` before awaiting `current_read` so two
+            // auxiliary permits overlap consecutive remote fetches without
+            // counting a skip if only one permit exists.
+            let started_early = match &next_batch {
+                Some(next) => self.try_start(execution, source, next.clone(), reader_dynamic_filter_count, false)?,
+                None => false,
+            };
+
+            let finished = match current_read.finish() {
+                Ok(output) => {
+                    self.slot.metrics.record_source_read_prefetch_completed();
+                    Ok(Some(output))
+                },
+                Err(error) if error.code() == QueryErrorCode::Cancelled => Err(error),
+                Err(_) => {
+                    self.slot.metrics.record_source_read_prefetch_abandoned();
+                    Ok(None)
+                },
+            };
+
+            if !started_early
+                && finished.is_ok()
+                && let Some(next) = next_batch
+            {
+                // `current_read` just released its auxiliary permit; start
+                // `next_batch` now so it overlaps stages and consumer work.
+                let _ = self.try_start(execution, source, next, reader_dynamic_filter_count, true)?;
+            }
+            return finished;
+        }
+
+        // No pending read for `current_chunks`: start `next_batch` on a free
+        // auxiliary permit right before the caller reads `current_chunks`
+        // inline on the coordinator so both reads overlap.
+        if let Some(next) = next_batch {
+            let _ = self.try_start(execution, source, next, reader_dynamic_filter_count, true)?;
+        }
+        Ok(None)
+    }
+
+    fn try_start(
+        &self,
+        execution: &BoundedExecutionAttempt<'_>,
+        source: &LocalParquetSource,
+        batch: SourceChunkBatch,
+        reader_dynamic_filter_count: usize,
+        record_skip: bool,
+    ) -> Result<bool> {
+        {
+            let state = self.slot.lock();
+            if state.released || state.pending.is_some() {
+                return Ok(false);
+            }
+        }
+        let metrics = execution.metrics();
+        if !source_read_ahead_admitted(execution.context(), &batch, self.scratch_limit_bytes) {
+            if record_skip {
+                metrics.record_source_read_prefetch_skipped();
+            }
+            return Ok(false);
+        }
+        let keys = read_ahead_keys(&batch.chunks);
+        let chunk_count = batch.chunk_count();
+        let read = ScheduledSourceRead {
+            source: source.clone(),
+            batch,
+            budget_bytes: execution.device_budget_bytes(),
+            budget_boundary: self.budget_boundary,
+            reader_dynamic_filter_count,
+        };
+        let spawned = match ScheduledLocalParquetRead::spawn_batch_prefetch(
+            execution.context().clone(),
+            metrics.clone(),
+            read,
+            1,
+        ) {
+            Ok(Some(read)) => read,
+            Err(error) if error.code() == QueryErrorCode::Cancelled => return Err(error),
+            Ok(None) | Err(_) => {
+                if record_skip {
+                    metrics.record_source_read_prefetch_skipped();
+                }
+                return Ok(false);
+            },
+        };
+        for _ in 0..chunk_count {
+            metrics.record_source_chunk_attempt();
+        }
+        metrics.record_source_read_prefetch_started();
+        let released_while_starting = {
+            let mut state = self.slot.lock();
+            if state.released {
+                Some(spawned)
+            } else {
+                state.pending = Some((keys, spawned));
+                None
+            }
+        };
+        if let Some(read) = released_while_starting {
+            read.abandon_in(execution.context(), metrics);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Joins and discards any pending read and stops starting further reads.
+    pub(in crate::exec::bounded) fn release(&self) -> bool {
+        self.slot.release_pending()
+    }
+}
+
+impl Drop for SourceReadAhead {
+    fn drop(&mut self) {
+        self.slot.release_pending();
+    }
+}

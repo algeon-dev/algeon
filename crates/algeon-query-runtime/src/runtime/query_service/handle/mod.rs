@@ -27,7 +27,7 @@ use crate::{
     observability::{AttemptAdmissionWaitFact, RuntimeStreamLeaseScope},
     runtime::{
         AttemptBatchStore, GpuExecutorLease, StreamPermitClass,
-        context::{AttemptAuxiliaryPermit, AttemptJobActivity, QueryServiceResourceEpoch},
+        context::{AttemptAuxiliaryPermit, AttemptJobActivity, QueryServiceResourceEpoch, ReadAheadRegistry},
         gpu::{DeviceContext, GrantIdentity},
         gpu_execution_pool::GpuExecutionJobClass,
         service_stream::StreamSlot,
@@ -472,6 +472,7 @@ impl QueryHandle {
             auxiliary_slots: Arc::clone(&self.lifetime.attempt_auxiliary_slots),
             job_activity: AttemptJobActivity::new(),
             parquet_footers: ParquetFooterCache::new(),
+            read_ahead: ReadAheadRegistry::default(),
             batches: AttemptBatchStore::new(
                 memory_control_policy.device_budget_bytes,
                 device_runtime.host_spill_pool.clone(),

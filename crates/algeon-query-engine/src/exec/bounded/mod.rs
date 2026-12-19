@@ -61,13 +61,13 @@ mod source_batching_policy;
 pub(in crate::exec::bounded) use aggregate::apply_source_adjacent_aggregate_chunk_caps;
 use aggregate::{
     BoundedUnaryStage, SourceAggregateTopK, execute_compiled_bounded_aggregate_from_frame,
-    execute_compiled_bounded_aggregate_from_source_stream, execute_compiled_bounded_aggregate_from_stream,
-    reduce_merge_fan_in,
+    execute_compiled_bounded_aggregate_from_source_stream, execute_compiled_bounded_aggregate_from_source_streams,
+    execute_compiled_bounded_aggregate_from_stream, reduce_merge_fan_in,
 };
 pub(in crate::exec) use attempt::BoundedExecutionAttempt;
 use chunks::{
-    SourceReadUnit, concatenate_source_read_outputs, is_retryable_chunk_error, join_leaf_prefetch_admitted,
-    read_local_parquet_chunks_required_only,
+    JOIN_LEAF_READ_AHEAD_BOUNDARY, SourceReadAhead, SourceReadUnit, concatenate_source_read_outputs,
+    is_retryable_chunk_error, join_leaf_prefetch_admitted, read_local_parquet_chunks_required_only,
 };
 pub(in crate::exec) use facts::RuntimeResourceFacts;
 use facts::attach_source_batch_resource_facts;

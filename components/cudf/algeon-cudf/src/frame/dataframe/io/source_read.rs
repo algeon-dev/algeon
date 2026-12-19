@@ -1,9 +1,6 @@
 //! Physical Parquet reads for planned source chunks.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 use super::{
     super::owned::DataFrame,
@@ -297,6 +294,17 @@ pub(super) fn read_parquet_source_chunk_frame(
                     if let Some(known_file_bytes) = chunk.known_file_bytes() {
                         remote_source = remote_source.with_known_size_bytes(known_file_bytes);
                     }
+                    let footer = footer_cache
+                        .map(|cache| {
+                            cache.remote_footer(
+                                remote_source.reader_path(),
+                                chunk.known_file_bytes(),
+                                !chunk.selects_all_known_file_row_groups(),
+                                operation,
+                            )
+                        })
+                        .transpose()?
+                        .flatten();
                     ParquetTableReadOptions::from_remote_parts(
                         remote_source,
                         Some(physical_read_plan.read_columns.clone()),
@@ -306,6 +314,7 @@ pub(super) fn read_parquet_source_chunk_frame(
                         source.reader_predicate().cloned(),
                         runtime.clone(),
                     )
+                    .with_footer(footer)
                 } else {
                     let path = PathBuf::from(chunk.reader_path());
                     // A read of the whole file is the file's only read in this
@@ -522,10 +531,14 @@ pub(super) fn read_parquet_source_chunks_frame(
     Ok(ParquetSourceChunkReadOutput::new(frame, read_evidence))
 }
 
-/// One footer per input of a multi-file read, or `None` when no input reads
-/// part of its file or an input is remote. libcudf takes footers for every
-/// input or for none, and an input whose chunks cover its whole file gets a
-/// footer parsed for this read alone.
+/// One footer per input of a multi-file read, or `None` when footers are not
+/// beneficial or unavailable for every input.
+///
+/// libcudf takes footers for every input or for none. Local-only reads skip
+/// footers when every input covers its whole file (libcudf reads local tails
+/// directly). Remote reads supply session-cached footers even for whole-file
+/// reads to avoid a 512 KiB remote tail GET per file, retaining parsed handles
+/// only when a file is read in parts.
 fn multi_read_footers(
     footer_cache: Option<&ParquetFooterCache>,
     inputs: &[ParquetMultiTableInput],
@@ -535,25 +548,27 @@ fn multi_read_footers(
     let Some(cache) = footer_cache else {
         return Ok(None);
     };
-    let local_paths = inputs
-        .iter()
-        .map(|input| match input {
-            ParquetMultiTableInput::LocalPath(path) => Some(path.as_path()),
-            ParquetMultiTableInput::RemoteSource(_) => None,
-        })
-        .collect::<Option<Vec<&Path>>>();
-    let Some(local_paths) = local_paths else {
-        return Ok(None);
-    };
-    if !input_reads_part_of_file.iter().any(|reads_part| *reads_part) {
+    let has_remote = inputs.iter().any(|input| matches!(input, ParquetMultiTableInput::RemoteSource(_)));
+    if !has_remote && !input_reads_part_of_file.iter().any(|reads_part| *reads_part) {
         return Ok(None);
     }
-    local_paths
-        .into_iter()
-        .zip(input_reads_part_of_file)
-        .map(|(path, reads_part)| cache.footer(path, *reads_part, operation))
-        .collect::<Result<Vec<_>>>()
-        .map(Some)
+    let mut footers = Vec::with_capacity(inputs.len());
+    for (input, reads_part) in inputs.iter().zip(input_reads_part_of_file) {
+        match input {
+            ParquetMultiTableInput::LocalPath(path) => {
+                footers.push(cache.footer(path, *reads_part, operation)?);
+            },
+            ParquetMultiTableInput::RemoteSource(remote) => {
+                let Some(footer) =
+                    cache.remote_footer(remote.reader_path(), remote.known_size_bytes(), *reads_part, operation)?
+                else {
+                    return Ok(None);
+                };
+                footers.push(footer);
+            },
+        }
+    }
+    Ok(Some(footers))
 }
 
 fn read_parquet_source_chunks_frame_per_chunk(

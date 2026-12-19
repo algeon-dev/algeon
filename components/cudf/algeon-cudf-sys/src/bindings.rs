@@ -1941,7 +1941,14 @@ unsafe extern "C" {
         filepath: *const core::ffi::c_char,
         out: *mut cudf_io_parquet_footer_handle,
     ) -> cudf_status_t;
-    #[doc = " Destroy a footer returned by `cudf_io_read_parquet_footer`. NULL is a no-op."]
+    #[doc = " Parse a Parquet footer from Thrift-compact-encoded `FileMetaData` bytes\n associated with `filepath` (a local path or `s3://` URI).\n\n This is host work and takes no execution scope. On success `*out` owns the\n footer; release it with `cudf_io_parquet_footer_destroy`."]
+    pub fn cudf_io_read_parquet_footer_from_bytes(
+        filepath: *const core::ffi::c_char,
+        footer_bytes: *const u8,
+        footer_bytes_len: usize,
+        out: *mut cudf_io_parquet_footer_handle,
+    ) -> cudf_status_t;
+    #[doc = " Destroy a footer returned by `cudf_io_read_parquet_footer` or\n `cudf_io_read_parquet_footer_from_bytes`. NULL is a no-op."]
     pub fn cudf_io_parquet_footer_destroy(handle: cudf_io_parquet_footer_handle) -> cudf_status_t;
     #[doc = " Read a Parquet file into a table. `columns` is an optional array of\n null-terminated column name strings (pass NULL to read all columns).\n `num_columns` is the length of the `columns` array.\n\n `row_groups` is an optional array of zero-based row group indices to read\n (for the single source file). Pass NULL with `num_row_groups` = 0 to read\n all row groups. Cannot be combined with `skip_rows > 0` or `num_rows >= 0`.\n\n Preconditions:\n - `filepath` must be non-NULL\n - `num_columns` must be >= 0\n - if `num_columns > 0`, `columns` must be non-NULL\n - `skip_rows` must be >= 0\n - `num_rows` must be >= -1 (`-1` means read all remaining rows)\n - if `num_row_groups > 0`, `row_groups` must be non-NULL\n - if `num_row_groups > 0`, `skip_rows` must be 0 and `num_rows` must be -1\n\n `exec_options` must name an explicit valid device and non-NULL stream/MR.\n `exec_options->mr` must outlive the returned table."]
     pub fn cudf_io_read_parquet_ex(
@@ -1999,7 +2006,7 @@ unsafe extern "C" {
         out_pruning_evidence: *mut cudf_io_parquet_pruning_evidence_t,
         exec_options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
-    #[doc = " Read remote Parquet through an explicit KvikIO-backed datasource with\n scoped, non-global S3 options and read evidence."]
+    #[doc = " Read remote Parquet through an explicit KvikIO-backed datasource with\n scoped, non-global S3 options and read evidence.\n\n `footer` may be NULL, in which case the reader fetches and parses the\n object's footer over KvikIO. When non-NULL, it must match `uri` and is\n borrowed for this call, skipping the remote footer fetch."]
     pub fn cudf_io_read_remote_parquet_with_metadata_filter_ex(
         uri: *const core::ffi::c_char,
         profile: *const cudf_io_remote_parquet_profile_t,
@@ -2010,6 +2017,7 @@ unsafe extern "C" {
         row_groups: *const i32,
         num_row_groups: i32,
         predicate: cudf_ast_expression_handle,
+        footer: cudf_io_parquet_footer_handle,
         out_table: *mut cudf_table_handle,
         out_names: *mut *mut *mut core::ffi::c_char,
         out_num_names: *mut i32,
@@ -2035,7 +2043,7 @@ unsafe extern "C" {
         out_pruning_evidence: *mut cudf_io_parquet_pruning_evidence_t,
         exec_options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
-    #[doc = " Read multiple Parquet files, allowing selected files to use explicit\n KvikIO-backed remote datasources with scoped S3 options and aggregate read\n evidence. `remote_source_flags` has `num_files` entries; non-zero entries\n use the matching `profiles` entry as a remote datasource, and zero entries\n use libcudf's ordinary path datasource for that file."]
+    #[doc = " Read multiple Parquet files, allowing selected files to use explicit\n KvikIO-backed remote datasources with scoped S3 options and aggregate read\n evidence. `remote_source_flags` has `num_files` entries; non-zero entries\n use the matching `profiles` entry as a remote datasource, and zero entries\n use libcudf's ordinary path datasource for that file.\n `footers` is NULL or holds `num_files` non-NULL footers matching\n `filepaths`; when non-NULL, remote tail prefetches are skipped."]
     pub fn cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
         filepaths: *mut *const core::ffi::c_char,
         remote_source_flags: *const i32,
@@ -2048,6 +2056,7 @@ unsafe extern "C" {
         row_groups: *const i32,
         num_row_groups: i32,
         predicate: cudf_ast_expression_handle,
+        footers: *const cudf_io_parquet_footer_handle,
         out_table: *mut cudf_table_handle,
         out_names: *mut *mut *mut core::ffi::c_char,
         out_num_names: *mut i32,

@@ -29,6 +29,9 @@ pub(super) enum CompiledGpuResourcePayload {
     /// A planned source read that has not started. Holds no device memory, so
     /// it releases by `Drop`.
     JoinLeafLocalParquetSource(Box<BoundedJoinLeafLocalParquetSourceStream>),
+    /// Multiple planned source reads combined by a union. Holds no device
+    /// memory, so it releases by `Drop`.
+    SourceStreamUnion(Vec<BoundedJoinLeafLocalParquetSourceStream>),
     /// A source read already running on a pool worker. Release must join or
     /// abandon that worker through the attempt.
     PendingJoinLeafLocalParquetSource(Box<BoundedJoinLeafLocalParquetSourcePrefetch>),
@@ -49,6 +52,10 @@ impl CompiledGpuResource {
         stream: BoundedJoinLeafLocalParquetSourceStream,
     ) -> Self {
         Self { payload: CompiledGpuResourcePayload::JoinLeafLocalParquetSource(Box::new(stream)) }
+    }
+
+    pub(in crate::exec::bounded) fn source_stream_union(streams: Vec<BoundedJoinLeafLocalParquetSourceStream>) -> Self {
+        Self { payload: CompiledGpuResourcePayload::SourceStreamUnion(streams) }
     }
 
     pub(in crate::exec::bounded) fn pending_join_leaf_local_parquet_source(
@@ -85,6 +92,7 @@ impl CompiledGpuResource {
             CompiledGpuResourcePayload::ResidentFrame { .. } => "frame",
             CompiledGpuResourcePayload::ResidentFrameStream(_) => "frame_stream",
             CompiledGpuResourcePayload::JoinLeafLocalParquetSource(_) => "source_stream",
+            CompiledGpuResourcePayload::SourceStreamUnion(_) => "source_stream_union",
             CompiledGpuResourcePayload::PendingJoinLeafLocalParquetSource(_) => "pending_source_read",
         }
     }

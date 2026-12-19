@@ -1,6 +1,10 @@
 //! [`IcebergTableProvider`]: an Iceberg table planned as a Parquet scan.
 
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, Mutex, PoisonError, Weak},
+};
 
 use algeon::{
     error::{Error, ErrorCode, Result},
@@ -15,18 +19,32 @@ use datafusion::{
         TableType,
         file_format::{FileFormat, parquet::ParquetFormat},
         listing::PartitionedFile,
-        physical_plan::{FileGroup, FileScanConfigBuilder, parquet::metadata::DFParquetMetadata},
+        physical_plan::{
+            FileGroup, FileScanConfigBuilder,
+            parquet::metadata::{CachedParquetMetaData, DFParquetMetadata},
+        },
         table_schema::TableSchema,
     },
-    execution::{cache::cache_manager::FileMetadataCache, object_store::ObjectStoreUrl},
+    execution::{
+        cache::cache_manager::{CachedFileMetadataEntry, FileMetadataCache},
+        object_store::ObjectStoreUrl,
+    },
     logical_expr::{Expr, TableProviderFilterPushDown},
-    object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectPath},
+    object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, path::Path as ObjectPath},
     physical_expr::{PhysicalExpr, expressions::Column},
     physical_plan::{ExecutionPlan, empty::EmptyExec, projection::ProjectionExec, union::UnionExec},
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::{Catalog, TableIdent, scan::FileScanTask, spec::DataFileFormat, table::Table};
-use parquet::arrow::parquet_to_arrow_schema;
+use parquet::{
+    DecodeResult,
+    arrow::parquet_to_arrow_schema,
+    file::{
+        FOOTER_SIZE,
+        metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder},
+    },
+};
+use tokio::sync::OnceCell;
 
 use crate::{
     binding::{BoundProjection, FileBinding, identity_partition_sources},
@@ -38,15 +56,43 @@ use crate::{
 
 /// Data files whose object metadata and footer one scan reads at a time.
 const FOOTER_FETCH_CONCURRENCY: usize = 32;
+/// Default trailing bytes read on a cold footer fetch when the session sets no
+/// hint, matching DataFusion's Parquet metadata prefetch size.
+const DEFAULT_FOOTER_PREFETCH_BYTES: u64 = 512 * 1024;
 
 const LOAD_OPERATION: &str = "algeon_iceberg.load_table";
+
+/// Deduplicates concurrent cold footer fetches of the same file within a
+/// provider (for example, a self-join scanning the same table twice on an
+/// empty metadata cache). Entries stay live only while a fetch is in flight.
+type FooterFetchCell = OnceCell<(ObjectMeta, Arc<ParquetMetaData>)>;
+
+#[derive(Default)]
+struct InFlightFooters {
+    cells: Mutex<HashMap<(ObjectPath, u64), Weak<FooterFetchCell>>>,
+}
+
+impl InFlightFooters {
+    fn cell(&self, path: &ObjectPath, manifest_size: u64) -> Arc<FooterFetchCell> {
+        let mut cells = self.cells.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (path.clone(), manifest_size);
+        if let Some(cell) = cells.get(&key).and_then(Weak::upgrade) {
+            return cell;
+        }
+        cells.retain(|_, weak| weak.strong_count() > 0);
+        let cell = Arc::new(OnceCell::new());
+        cells.insert(key, Arc::downgrade(&cell));
+        cell
+    }
+}
 
 /// An Iceberg table that DataFusion scans as Parquet.
 ///
 /// All scans use the schema and snapshot loaded by [`Self::try_new`] and
 /// share the table's manifest cache. [`crate::IcebergSchemaProvider`] creates
-/// a fresh provider when a query resolves the table. If you register this
-/// provider directly with `SessionContext::register_table`, create and
+/// a fresh provider when a query resolves a changed snapshot and reuses the
+/// loaded table's manifest cache while metadata is unchanged. If you register
+/// this provider directly with `SessionContext::register_table`, create and
 /// register a new provider to see later commits.
 ///
 /// Each physical layout and field binding scans through a stock
@@ -58,6 +104,7 @@ const LOAD_OPERATION: &str = "algeon_iceberg.load_table";
 pub struct IcebergTableProvider {
     table: Table,
     schema: ArrowSchemaRef,
+    in_flight_footers: Arc<InFlightFooters>,
 }
 
 impl fmt::Debug for IcebergTableProvider {
@@ -85,19 +132,33 @@ impl IcebergTableProvider {
         let table = catalog.load_table(&ident).await.map_err(|source| {
             iceberg_error(LOAD_OPERATION, "failed to load the Iceberg table", source).with_fact("table", &ident)
         })?;
+        Self::from_loaded(table, storage)
+    }
+
+    /// Validates an already loaded Iceberg `table` against `storage` and wraps
+    /// it as a provider.
+    pub(crate) fn from_loaded(table: Table, storage: Option<S3SourceStorageProfile>) -> Result<Self> {
         if let Some(storage) = &storage
             && let Some(property) = mismatched_property(table.file_io().config().props(), storage)
         {
             return Err(unsupported(
                 UnsupportedReason::StoragePropertiesMismatch,
-                &ident,
+                table.identifier(),
                 table.metadata().current_snapshot_id(),
                 format!("the Iceberg table's FileIO property `{property}` differs from the server's [s3] storage"),
             )
             .with_fact("file_io_property", property));
         }
         let schema = table_arrow_schema(table.metadata().current_schema())?;
-        Ok(Self { table, schema })
+        Ok(Self { table, schema, in_flight_footers: Arc::new(InFlightFooters::default()) })
+    }
+
+    /// Whether `loaded` carries the same metadata location, table metadata and
+    /// FileIO properties as this provider, so its manifest cache stays valid.
+    pub(crate) fn matches_loaded(&self, loaded: &Table) -> bool {
+        self.table.metadata_location() == loaded.metadata_location()
+            && self.table.metadata() == loaded.metadata()
+            && self.table.file_io().config().props() == loaded.file_io().config().props()
     }
 
     /// The table identifier in its catalog.
@@ -144,7 +205,12 @@ impl IcebergTableProvider {
         // file order and the same order of layouts under the union.
         tasks.sort_unstable_by(|left, right| left.data_file_path().cmp(right.data_file_path()));
 
-        let context = ScanContext { ident: self.ident(), snapshot_id, last_column_id: metadata.last_column_id() };
+        let context = ScanContext {
+            ident: self.ident(),
+            snapshot_id,
+            last_column_id: metadata.last_column_id(),
+            in_flight_footers: &self.in_flight_footers,
+        };
         let mut store_url = None;
         let mut located = Vec::with_capacity(tasks.len());
         for task in tasks {
@@ -262,6 +328,7 @@ struct ScanContext<'a> {
     last_column_id: i32,
     ident: &'a TableIdent,
     snapshot_id: i64,
+    in_flight_footers: &'a InFlightFooters,
 }
 
 impl ScanContext<'_> {
@@ -312,25 +379,8 @@ impl ScanContext<'_> {
         path: ObjectPath,
         projected: &Fields,
     ) -> DataFusionResult<(Fields, BoundProjection, PartitionedFile)> {
-        let object = store.head(&path).await.map_err(|error| DataFusionError::ObjectStore(Box::new(error)))?;
-        if object.size != task.file_size_in_bytes() {
-            return Err(Error::new(
-                ErrorCode::SourceDependencyFailure,
-                SCAN_OPERATION,
-                "a data file's size differs from the size its Iceberg manifest records",
-            )
-            .with_fact("table", self.ident)
-            .with_fact("snapshot_id", self.snapshot_id)
-            .with_fact("path", task.data_file_path())
-            .with_fact("object_size", object.size)
-            .with_fact("manifest_size", task.file_size_in_bytes())
-            .into());
-        }
-        let footer = DFParquetMetadata::new(store, &object)
-            .with_metadata_size_hint(metadata_size_hint)
-            .with_file_metadata_cache(Some(metadata_cache))
-            .fetch_metadata()
-            .await?;
+        let (object, footer) =
+            self.fetch_object_and_footer(store, metadata_cache, metadata_size_hint, task, path).await?;
         let file_metadata = footer.file_metadata();
         let file_schema = parquet_to_arrow_schema(file_metadata.schema_descr(), file_metadata.key_value_metadata())?;
         // An embedded Arrow schema can replace Parquet field metadata. Resolve
@@ -371,6 +421,121 @@ impl ScanContext<'_> {
         let file = PartitionedFile::new_from_meta(object).with_statistics(Arc::new(statistics));
         Ok((file_schema.fields, bound, file))
     }
+
+    /// Resolves `(ObjectMeta, ParquetMetaData)` for an immutable Iceberg data
+    /// file without issuing per-file `HEAD` requests.
+    ///
+    /// A warm `FileMetadataCache` entry whose size equals the manifest size is
+    /// returned with zero object-store I/O. On a cold miss, concurrent scans
+    /// of the same path share one suffix `GET`, whose response metadata
+    /// supplies the object's true size for manifest-size validation and
+    /// populates the session metadata cache.
+    async fn fetch_object_and_footer(
+        &self,
+        store: &dyn ObjectStore,
+        metadata_cache: Arc<FileMetadataCache>,
+        metadata_size_hint: Option<usize>,
+        task: &FileScanTask,
+        path: ObjectPath,
+    ) -> DataFusionResult<(ObjectMeta, Arc<ParquetMetaData>)> {
+        let manifest_size = task.file_size_in_bytes();
+        if let Some(hit) = cached_object_and_footer(metadata_cache.as_ref(), &path, manifest_size) {
+            return Ok(hit);
+        }
+
+        let cell = self.in_flight_footers.cell(&path, manifest_size);
+        let result = cell
+            .get_or_try_init(|| async {
+                if let Some(hit) = cached_object_and_footer(metadata_cache.as_ref(), &path, manifest_size) {
+                    return Ok(hit);
+                }
+                let tail_bytes = metadata_size_hint
+                    .map_or(DEFAULT_FOOTER_PREFETCH_BYTES, |hint| hint as u64)
+                    .max(FOOTER_SIZE as u64);
+                let get_result = match store
+                    .get_opts(&path, GetOptions { range: Some(GetRange::Suffix(tail_bytes)), ..Default::default() })
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        // A 0-byte object rejects suffix range requests with a range error;
+                        // check its real size on this error path so manifest mismatches still
+                        // report `SourceDependencyFailure` with both sizes.
+                        if let Ok(head) = store.head(&path).await
+                            && head.size != manifest_size
+                        {
+                            return Err(self.file_size_mismatch_error(task, head.size));
+                        }
+                        return Err(DataFusionError::ObjectStore(Box::new(error)));
+                    },
+                };
+                let object = get_result.meta.clone();
+                if object.size != manifest_size {
+                    return Err(self.file_size_mismatch_error(task, object.size));
+                }
+                let range = get_result.range.clone();
+                let bytes = get_result.bytes().await.map_err(|error| DataFusionError::ObjectStore(Box::new(error)))?;
+
+                let mut decoder = ParquetMetaDataPushDecoder::try_new(object.size)
+                    .map_err(DataFusionError::from)?
+                    .with_page_index_policy(PageIndexPolicy::Optional);
+                decoder.push_ranges(vec![range], vec![bytes]).map_err(DataFusionError::from)?;
+                let footer = loop {
+                    match decoder.try_decode().map_err(DataFusionError::from)? {
+                        DecodeResult::Data(footer) => break Arc::new(footer),
+                        DecodeResult::NeedsData(ranges) => {
+                            let buffers = store
+                                .get_ranges(&path, &ranges)
+                                .await
+                                .map_err(|error| DataFusionError::ObjectStore(Box::new(error)))?;
+                            decoder.push_ranges(ranges, buffers).map_err(DataFusionError::from)?;
+                        },
+                        DecodeResult::Finished => {
+                            return Err(DataFusionError::Internal(
+                                "Parquet metadata decoder finished without producing metadata".to_string(),
+                            ));
+                        },
+                    }
+                };
+                metadata_cache.put(
+                    &object.location,
+                    CachedFileMetadataEntry::new(
+                        object.clone(),
+                        Arc::new(CachedParquetMetaData::new(Arc::clone(&footer))),
+                    ),
+                );
+                Ok((object, footer))
+            })
+            .await?;
+        Ok((result.0.clone(), Arc::clone(&result.1)))
+    }
+
+    fn file_size_mismatch_error(&self, task: &FileScanTask, object_size: u64) -> DataFusionError {
+        Error::new(
+            ErrorCode::SourceDependencyFailure,
+            SCAN_OPERATION,
+            "a data file's size differs from the size its Iceberg manifest records",
+        )
+        .with_fact("table", self.ident)
+        .with_fact("snapshot_id", self.snapshot_id)
+        .with_fact("path", task.data_file_path())
+        .with_fact("object_size", object_size)
+        .with_fact("manifest_size", task.file_size_in_bytes())
+        .into()
+    }
+}
+
+fn cached_object_and_footer(
+    metadata_cache: &FileMetadataCache,
+    path: &ObjectPath,
+    manifest_size: u64,
+) -> Option<(ObjectMeta, Arc<ParquetMetaData>)> {
+    let cached = metadata_cache.get(path)?;
+    if cached.meta.size != manifest_size {
+        return None;
+    }
+    let cached_parquet = cached.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>()?;
+    Some((cached.meta.clone(), Arc::clone(cached_parquet.parquet_metadata())))
 }
 
 /// Statistics of a data file that report only its manifest row count.

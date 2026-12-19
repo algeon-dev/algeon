@@ -200,25 +200,16 @@ impl LaneWorkLease {
 
 /// Runs a resident-sink pipeline on the serial coordinator while aggregate
 /// source chunks and fused top-k sort candidates borrow the run's lanes.
-/// Only tasks that expand owned lane work use the dispatcher; every other
-/// task runs the same interpreter on the coordinator.
+/// Only tasks that expand owned lane work acquire leases for the duration of
+/// their work window, leaving auxiliary permits free for join-leaf read-ahead
+/// on tasks that run on the coordinator.
 pub fn run_resident_lane_borrow(
     scheduler: &CompiledPipelineScheduler,
     observation_scope: Option<&RuntimeExecutionObservationScope>,
     support: &LaneDispatchSupport,
 ) -> Result<(usize, GpuResultHandle)> {
     let requested_lanes = support.requested_lanes.min(support.route.lane_capacity());
-    let mut lanes = if requested_lanes > 1 {
-        LaneWorkLease::acquire_for_run(&support.context, requested_lanes)?
-    } else {
-        Vec::new()
-    };
-    // A single lane would add a stream and a permit without any overlap, so the run executes
-    // inline instead and returns the lease to the envelope.
-    if lanes.len() < 2 {
-        lanes.clear();
-    }
-    let dispatch = AggregateLaneDispatch::new(support, &lanes, observation_scope);
+    let dispatch = AggregateLaneDispatch::new(support, requested_lanes, observation_scope);
     let mut executor = CompiledGpuTaskExecutor::new(
         &support.context,
         &support.plan,

@@ -96,7 +96,7 @@ use read_runtime_metrics::{
 };
 pub(in crate::exec) use scan_limit::apply_source_scan_limit_to_frame;
 use scan_limit::{apply_source_chunk_scan_limit, empty_local_parquet_execution_frame};
-pub(in crate::exec) use scheduler::{ScheduledLocalParquetRead, ScheduledLocalParquetReadOutput};
+pub(in crate::exec) use scheduler::{ScheduledLocalParquetRead, ScheduledLocalParquetReadOutput, ScheduledSourceRead};
 use schema::{coerce_local_parquet_source_schema, materialize_missing_columns};
 use zero_column_count::{read_zero_column_count_source, zero_column_count_chunk_frame_with_budget};
 

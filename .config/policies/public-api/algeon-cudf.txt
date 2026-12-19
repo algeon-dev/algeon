@@ -2371,6 +2371,8 @@ pub const fn cudf::io::parquet::RemoteReadMode::as_str(self) -> &'static str
 pub struct cudf::io::parquet::ParquetFooterCache
 impl cudf::io::parquet::ParquetFooterCache
 pub fn cudf::io::parquet::ParquetFooterCache::new() -> Self
+impl core::fmt::Debug for cudf::io::parquet::ParquetFooterCache
+pub fn cudf::io::parquet::ParquetFooterCache::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct cudf::io::parquet::ParquetPruningEvidence
 pub cudf::io::parquet::ParquetPruningEvidence::input_row_groups: u64
 pub cudf::io::parquet::ParquetPruningEvidence::row_groups_after_bloom_filter: core::option::Option<u64>

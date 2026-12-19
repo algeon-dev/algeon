@@ -71,10 +71,13 @@ impl SourceMetadataCache {
         let timer = Instant::now();
         let metadata = match load_local_parquet_footer_metadata(file) {
             Some(metadata) => Some(metadata),
-            None => context
-                .map(|context| load_object_store_parquet_footer_metadata(context, file, requirement))
-                .transpose()?
-                .flatten(),
+            None => match load_session_cached_parquet_footer_metadata(context, file) {
+                Some(metadata) => Some(metadata),
+                None => context
+                    .map(|context| load_object_store_parquet_footer_metadata(context, file, requirement))
+                    .transpose()?
+                    .flatten(),
+            },
         };
         let load_time = timer.elapsed();
         if let Some(metadata) = &metadata {
@@ -125,6 +128,10 @@ impl SourceMetadataCache {
             if let Some(metadata) = load_local_parquet_footer_metadata(file) {
                 self.footers.insert(key, FooterMetadataCacheEntry::metadata(metadata));
                 load_count = load_count.saturating_add(1);
+                continue;
+            }
+            if let Some(metadata) = load_session_cached_parquet_footer_metadata(Some(context), file) {
+                self.footers.insert(key, FooterMetadataCacheEntry::metadata(metadata));
                 continue;
             }
             if !source_file_can_fetch_object_store_footer(file) {
@@ -357,6 +364,18 @@ fn spawn_footer_metadata_fetch(
         },
     );
     Ok(Some(FooterMetadataFetch { wait_started, handle, receiver }))
+}
+
+fn load_session_cached_parquet_footer_metadata(
+    context: Option<&ExecutionContext>,
+    file: &LocalParquetFile,
+) -> Option<Arc<ParquetMetaData>> {
+    let context = context?;
+    let uri = match &file.location {
+        ParquetSourceLocation::ObjectStoreUri { uri, .. } => uri.as_str(),
+        ParquetSourceLocation::LocalPath(_) => return None,
+    };
+    context.parquet_footer_cache().session_metadata(uri, file.file_size_bytes)
 }
 
 fn load_local_parquet_footer_metadata(file: &LocalParquetFile) -> Option<Arc<ParquetMetaData>> {

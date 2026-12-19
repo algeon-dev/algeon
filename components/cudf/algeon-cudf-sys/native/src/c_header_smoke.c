@@ -111,6 +111,7 @@ static int cudf_rust_c_header_smoke(void) {
 
   // Parquet footers
   SMOKE_CHECK_FN(cudf_status_t, cudf_io_read_parquet_footer, char const*, cudf_io_parquet_footer_handle*);
+  SMOKE_CHECK_FN(cudf_status_t, cudf_io_read_parquet_footer_from_bytes, char const*, uint8_t const*, size_t, cudf_io_parquet_footer_handle*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_io_parquet_footer_destroy, cudf_io_parquet_footer_handle);
 
   // Join operations

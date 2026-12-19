@@ -1,10 +1,19 @@
-use std::{collections::HashMap, fs::File, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt,
+    fs::File,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use algeon::error::{ErrorCode, QueryFailure};
 use arrow::{
     array::{Int64Array, RecordBatch},
     datatypes::{DataType, Schema as ArrowSchema},
 };
+use async_trait::async_trait;
 use datafusion::{
     assert_batches_sorted_eq,
     catalog::TableProvider,
@@ -14,9 +23,14 @@ use datafusion::{
         listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl},
     },
     execution::object_store::ObjectStoreUrl,
-    object_store::{ObjectStoreExt, PutPayload, memory::InMemory, path::Path as ObjectPath},
+    object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult, memory::InMemory,
+        path::Path as ObjectPath,
+    },
     physical_plan::empty::EmptyExec,
 };
+use futures::stream::BoxStream;
 use iceberg::{
     spec::{DataFile, NestedField, PrimitiveType, Schema as IcebergSchema, Type},
     table::Table,
@@ -342,4 +356,126 @@ async fn string_columns_have_the_listing_table_type() {
     let iceberg_type = iceberg.schema().field_with_name(None, "name").unwrap().data_type().clone();
     assert_eq!(listing_type, DataType::Utf8View);
     assert_eq!(iceberg_type, listing_type);
+}
+
+#[derive(Debug)]
+struct CountingStore {
+    inner: InMemory,
+    head_calls: AtomicUsize,
+    get_calls: AtomicUsize,
+}
+
+impl CountingStore {
+    fn new() -> Self {
+        Self { inner: InMemory::new(), head_calls: AtomicUsize::new(0), get_calls: AtomicUsize::new(0) }
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (self.head_calls.load(Ordering::Relaxed), self.get_calls.load(Ordering::Relaxed))
+    }
+}
+
+impl fmt::Display for CountingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CountingStore")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for CountingStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> ObjectStoreResult<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> ObjectStoreResult<GetResult> {
+        if options.head {
+            self.head_calls.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.get_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, ObjectStoreResult<ObjectPath>>,
+    ) -> BoxStream<'static, ObjectStoreResult<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> ObjectStoreResult<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &ObjectPath, to: &ObjectPath, options: CopyOptions) -> ObjectStoreResult<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[tokio::test]
+async fn planning_sends_no_heads_deduplicates_concurrent_cold_footers_and_skips_warm_gets() {
+    let warehouse = Warehouse::new().await;
+    let table = warehouse.create_table("remote", people_schema(), None, HashMap::new()).await;
+    let store = Arc::new(CountingStore::new());
+    let bytes_a = write_parquet_bytes(&people_batch(&people_arrow_schema(Some([1, 2, 3])), &[1, 2]));
+    let bytes_b = write_parquet_bytes(&people_batch(&people_arrow_schema(Some([1, 2, 3])), &[3, 4]));
+    let size_a = bytes_a.len() as u64;
+    let size_b = bytes_b.len() as u64;
+    store.put(&ObjectPath::from("data/a.parquet"), PutPayload::from(bytes_a)).await.unwrap();
+    store.put(&ObjectPath::from("data/b.parquet"), PutPayload::from(bytes_b)).await.unwrap();
+    let files = vec![
+        data_file("s3://bucket/data/a.parquet", size_a, 2).build().unwrap(),
+        data_file("s3://bucket/data/b.parquet", size_b, 2).build().unwrap(),
+    ];
+    warehouse.append(&table, files).await;
+    let ctx = warehouse.session().await;
+    ctx.register_object_store(ObjectStoreUrl::parse("s3://bucket").unwrap().as_ref(), Arc::clone(&store) as _);
+
+    // Cold self-join plans two scans of the same two files concurrently:
+    // zero HEADs and at most one suffix GET per distinct file.
+    let self_join = "SELECT a.id FROM iceberg.ns.remote a JOIN iceberg.ns.remote b ON a.id = b.id";
+    plan(&ctx, self_join).await.unwrap();
+    let (heads_cold, gets_cold) = store.counts();
+    assert_eq!(heads_cold, 0, "cold planning must not issue HEAD requests");
+    assert_eq!(gets_cold, 2, "concurrent cold scans of the same 2 files must fetch each footer once");
+
+    // Warm replan hits the session metadata cache with zero HEADs and zero GETs.
+    plan(&ctx, self_join).await.unwrap();
+    let (heads_warm, gets_warm) = store.counts();
+    assert_eq!(heads_warm, 0, "warm planning must not issue HEAD requests");
+    assert_eq!(gets_warm, gets_cold, "warm planning must not re-fetch cached footers");
+}
+
+#[tokio::test]
+async fn schema_provider_reuses_unchanged_table_provider_and_refreshes_after_commit() {
+    let warehouse = Warehouse::new().await;
+    let table = warehouse.create_table("people", people_schema(), None, HashMap::new()).await;
+    let table = warehouse.append(&table, write_people(&table, &[1, 2]).await).await;
+    let ctx = warehouse.session().await;
+
+    let first = ctx.table_provider("iceberg.ns.people").await.unwrap();
+    let second = ctx.table_provider("iceberg.ns.people").await.unwrap();
+    assert!(Arc::ptr_eq(&first, &second), "unchanged table should reuse its cached provider and manifest cache");
+
+    warehouse.append(&table, write_people(&table, &[3]).await).await;
+    let third = ctx.table_provider("iceberg.ns.people").await.unwrap();
+    assert!(!Arc::ptr_eq(&second, &third), "a new commit must invalidate the cached provider");
+    assert_eq!(sorted_ids(&ctx, "SELECT id FROM iceberg.ns.people").await, [1, 2, 3]);
 }

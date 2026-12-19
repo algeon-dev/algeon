@@ -24,7 +24,10 @@ use std::{
     sync::{Arc, mpsc},
 };
 
-use cudf::{Error as CudfError, runtime::event::CudaEvent};
+use cudf::{
+    Error as CudfError,
+    runtime::{CudaStream, event::CudaEvent},
+};
 use query_planning::error::{QueryError, QueryErrorCode, Result};
 use query_runtime::{
     native_error::cudf_query_error,
@@ -57,8 +60,13 @@ pub(in crate::exec::bounded) struct AggregateLaneDispatch {
     metrics: Arc<ExecutionMetrics>,
     #[cfg(test)]
     completion_gate: Option<super::AggregateChunkCompletionGate>,
-    /// Empty when the run executes inline. Otherwise at least two leases.
-    lanes: Vec<LaneWorkLease>,
+    /// Upper bound on lanes acquired inside `execute_work`; fewer than two
+    /// executes inline on the coordinator.
+    requested_lanes: usize,
+    /// Optional pre-acquired leases shared across back-to-back `execute_work`
+    /// calls in one operator (for example, `accumulate_source`'s batch and
+    /// tail-partition passes).
+    active_lanes: Vec<LaneWorkLease>,
     observation_scope: Option<RuntimeExecutionObservationScope>,
 }
 
@@ -169,26 +177,43 @@ fn drain_ready_on_abort<O>(
 impl AggregateLaneDispatch {
     /// Number of chunks that may be outstanding at once; 1 for an inline run.
     pub(in crate::exec::bounded) fn width(&self) -> usize {
-        self.lanes.len().max(1)
+        if self.requested_lanes >= 2 { self.requested_lanes } else { 1 }
     }
 
     /// This dispatch restricted to `chunks` lanes, for a source stream whose
     /// chunk target was sized for that many concurrent chunks. Fewer than two
     /// lanes run inline on the coordinator, as a run without lanes does.
     pub(in crate::exec::bounded) fn limited_to(&self, chunks: usize) -> Self {
-        let lanes = if chunks >= 2 { self.lanes.iter().take(chunks).cloned().collect() } else { Vec::new() };
-        Self { lanes, ..self.clone() }
+        let requested_lanes = if chunks >= 2 { self.requested_lanes.min(chunks) } else { 0 };
+        let active_lanes =
+            if chunks >= 2 { self.active_lanes.iter().take(chunks).cloned().collect() } else { Vec::new() };
+        Self { requested_lanes, active_lanes, ..self.clone() }
+    }
+
+    /// Acquires the dispatch's lane leases once so back-to-back `execute_work`
+    /// calls within one operator share the same leases and release them when
+    /// the returned handle drops.
+    pub(in crate::exec::bounded) fn acquire_lanes(&self) -> Result<Self> {
+        if !self.active_lanes.is_empty() || self.requested_lanes < 2 || self.context.is_attempt_work_lease_context() {
+            return Ok(self.clone());
+        }
+        let mut active_lanes = LaneWorkLease::acquire_for_run(&self.context, self.requested_lanes)?;
+        if active_lanes.len() < 2 {
+            active_lanes.clear();
+        }
+        Ok(Self { active_lanes, ..self.clone() })
     }
 
     pub(super) fn new(
         support: &LaneDispatchSupport,
-        lanes: &[LaneWorkLease],
+        requested_lanes: usize,
         observation_scope: Option<&RuntimeExecutionObservationScope>,
     ) -> Self {
         Self {
             context: Arc::clone(&support.context),
             metrics: Arc::clone(&support.metrics),
-            lanes: lanes.to_vec(),
+            requested_lanes: if requested_lanes >= 2 { requested_lanes } else { 0 },
+            active_lanes: Vec::new(),
             observation_scope: observation_scope.cloned(),
             #[cfg(test)]
             completion_gate: support.aggregate_chunk_completion_gate.clone(),
@@ -217,15 +242,12 @@ impl AggregateLaneDispatch {
         } else {
             0
         };
-        let mut lanes = if requested > 1 { LaneWorkLease::acquire_for_run(&context, requested)? } else { Vec::new() };
-        if lanes.len() < 2 {
-            lanes.clear();
-        }
         let observation_scope = context.runtime_execution_scope().cloned();
         let dispatcher = AggregateLaneDispatch {
             context,
             metrics: Arc::new(execution.metrics().clone()),
-            lanes,
+            requested_lanes: if requested >= 2 { requested } else { 0 },
+            active_lanes: Vec::new(),
             observation_scope,
             #[cfg(test)]
             completion_gate: None,
@@ -251,10 +273,25 @@ impl AggregateLaneDispatch {
         work: impl Fn(&mut BoundedExecutionAttempt<'_>, W) -> Result<O> + Send + Sync + 'static,
         mut commit: impl FnMut(&mut S, &mut BoundedExecutionAttempt<'_>, O) -> Result<()>,
     ) -> Result<()> {
+        let acquired;
+        let lanes: &[LaneWorkLease] = if !self.active_lanes.is_empty() {
+            &self.active_lanes
+        } else {
+            let mut leased = if self.requested_lanes >= 2 && !self.context.is_attempt_work_lease_context() {
+                LaneWorkLease::acquire_for_run(&self.context, self.requested_lanes)?
+            } else {
+                Vec::new()
+            };
+            if leased.len() < 2 {
+                leased.clear();
+            }
+            acquired = leased;
+            &acquired
+        };
         // With no lanes the same next/work/commit protocol runs on the
         // coordinator's own stream, with a host fence standing in for the
         // readiness event.
-        if self.lanes.is_empty() {
+        if lanes.is_empty() {
             let mut ordinal = 0;
             loop {
                 execution.context().check_cancellation(OPERATION)?;
@@ -282,7 +319,7 @@ impl AggregateLaneDispatch {
         let (completed, completions) = mpsc::channel();
         let mut flights = ChunkFlights { observation_scope: self.observation_scope.clone(), jobs: BTreeMap::new() };
         let mut ready: BTreeMap<usize, ReadyLaneOutput<O>> = BTreeMap::new();
-        let mut free_lanes = (0..self.lanes.len()).collect::<Vec<_>>();
+        let mut free_lanes = (0..lanes.len()).collect::<Vec<_>>();
         let mut dispatched = 0;
         let mut committed = 0;
         let mut exhausted = false;
@@ -295,7 +332,7 @@ impl AggregateLaneDispatch {
             // lane count. A lane returns to `free_lanes` when its job is
             // joined, before the output enters `ready`, so inside this loop
             // at least one lane is always free.
-            while !exhausted && flights.jobs.len() + ready.len() < self.lanes.len() {
+            while !exhausted && flights.jobs.len() + ready.len() < lanes.len() {
                 // Before a pull failure aborts the run, every completed,
                 // uncommitted output has its readiness observed so that a
                 // late lane failure is attributed to its own ordinal and not
@@ -317,7 +354,7 @@ impl AggregateLaneDispatch {
                 // The job owns an `Arc` to its lane lease, so the lease, its
                 // stream and its permit outlive the job even if the window
                 // is torn down while the job still runs.
-                let lease = Arc::clone(&self.lanes[lane].lease);
+                let lease = Arc::clone(&lanes[lane].lease);
                 let fork = lease.context().attempt_claimed_fork_index();
                 let work = Arc::clone(&work);
                 let metrics = Arc::clone(&self.metrics);
@@ -405,7 +442,8 @@ impl AggregateLaneDispatch {
                     drain_ready_on_abort(ready, self.observation_scope.as_ref());
                     return Err(error);
                 }
-                let output = self.move_to_coordinator(execution, ready_output.lane, ready_output.output.output);
+                let output =
+                    self.move_to_coordinator(execution, &lanes[ready_output.lane].stream, ready_output.output.output);
                 if let Err(error) = output.and_then(|output| commit(state, execution, output)) {
                     drain_ready_on_abort(ready, self.observation_scope.as_ref());
                     return Err(error);
@@ -421,11 +459,11 @@ impl AggregateLaneDispatch {
     fn move_to_coordinator<O: LaneOutput>(
         &self,
         execution: &BoundedExecutionAttempt<'_>,
-        lane: usize,
+        lane_stream: &CudaStream,
         output: O,
     ) -> Result<O> {
         let coordinator = execution.context().runtime()?;
-        output.move_to_coordinator(&LaneHandoff { lane: &self.lanes[lane].stream, coordinator: &coordinator })
+        output.move_to_coordinator(&LaneHandoff { lane: lane_stream, coordinator: &coordinator })
     }
 
     fn finish_work<O>(&self, execution: &BoundedExecutionAttempt<'_>, result: Result<O>) -> Result<O> {

@@ -333,7 +333,8 @@ impl CompiledTaskExecutor for CompiledGpuTaskExecutor<'_> {
             CompiledGpuResourcePayload::ResidentFrameStream(stream) => {
                 stream.release_all(&mut self.execution);
             },
-            CompiledGpuResourcePayload::JoinLeafLocalParquetSource(_) => {},
+            CompiledGpuResourcePayload::JoinLeafLocalParquetSource(_)
+            | CompiledGpuResourcePayload::SourceStreamUnion(_) => {},
             CompiledGpuResourcePayload::PendingJoinLeafLocalParquetSource(prefetch) => {
                 prefetch.abandon(&mut self.execution);
             },

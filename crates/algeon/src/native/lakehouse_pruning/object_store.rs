@@ -3,8 +3,10 @@
 use std::{error::Error as StdError, sync::Arc};
 
 use datafusion::{
+    datasource::physical_plan::parquet::metadata::CachedParquetMetaData,
     execution::{object_store::ObjectStoreUrl, runtime_env::RuntimeEnv},
     object_store::{Error as ObjectStoreError, ObjectStore, path::Path as ObjectStorePath},
+    parquet::file::metadata::ParquetMetaData,
 };
 use query_planning::{plan::NodeId, source::ParquetSourceLocation, util::fnv1a64};
 use query_runtime::object_store_error::{object_store_error_detail, object_store_error_kind};
@@ -20,6 +22,21 @@ pub(super) struct FooterObjectStoreRegistry<'a> {
 impl<'a> FooterObjectStoreRegistry<'a> {
     pub(super) fn new(runtime_env: &'a Arc<RuntimeEnv>) -> Self {
         Self { runtime_env }
+    }
+
+    pub(super) fn cached_parquet_metadata(
+        &self,
+        path: &ObjectStorePath,
+        file_size_bytes: Option<u64>,
+    ) -> Option<Arc<ParquetMetaData>> {
+        let entry = self.runtime_env.cache_manager.get_file_metadata_cache().get(path)?;
+        if let Some(expected_size) = file_size_bytes
+            && entry.meta.size != expected_size
+        {
+            return None;
+        }
+        let cached = entry.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>()?;
+        Some(Arc::clone(cached.parquet_metadata()))
     }
 
     pub(super) fn store_for_file(
