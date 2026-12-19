@@ -130,7 +130,7 @@ impl IcebergTableProvider {
             scan = scan.with_filter(predicate);
         }
         let plan_error = |source| iceberg_error(SCAN_OPERATION, "failed to plan the Iceberg scan", source);
-        let tasks = scan
+        let mut tasks = scan
             .build()
             .map_err(plan_error)?
             .plan_files()
@@ -139,6 +139,10 @@ impl IcebergTableProvider {
             .try_collect::<Vec<_>>()
             .await
             .map_err(plan_error)?;
+        // `plan_files` yields tasks in the order its concurrent manifest reads
+        // finish. Path order gives every planning pass of a snapshot the same
+        // file order and the same order of layouts under the union.
+        tasks.sort_unstable_by(|left, right| left.data_file_path().cmp(right.data_file_path()));
 
         let context = ScanContext { ident: self.ident(), snapshot_id, last_column_id: metadata.last_column_id() };
         let mut store_url = None;
