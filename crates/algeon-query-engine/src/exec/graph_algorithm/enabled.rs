@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
 use query_planning::plan::{GraphAlgorithm, GraphAlgorithmNode, GraphAlgorithmSpec};
 use query_runtime::{
@@ -6,7 +6,7 @@ use query_runtime::{
 };
 
 use crate::exec::{
-    CudfSortOptions, DataFrame, Exec, ExecutionContext, ExecutionMetrics, GpuDataFrame, Instant, NodeId, QueryError,
+    CudfSortOptions, DataFrame, Exec, ExecutionContext, ExecutionMetrics, GpuDataFrame, NodeId, QueryError,
     QueryErrorCode, Result, col, cudf_dtype_from_arrow_type, cudf_query_error, cudf_unsupported_type_error,
     nvtx::{NvtxRange, graph_build_range},
 };
