@@ -292,7 +292,12 @@ When adding an error:
 2. Update the code-to-kind and code-to-status mappings. Never infer either from
    the variant name.
 3. Map native codes exhaustively at the adapter boundary while preserving the
-   original native classification.
+   original native classification. For adapter codes that share native
+   semantics without translation (currently `query_memory_limit_exceeded`,
+   `device_out_of_memory` and `device_allocation_failed`), delegate the label,
+   `kind` and `status` directly to `QueryErrorCode` in `ErrorCode`; keep
+   protocol-kind translations, name conversions and many-to-one projections
+   explicit at the adapter boundary.
 4. Decide explicitly whether each fact is raw, log-safe, attempt-report-safe or
    Flight-visible. Each is a separate choice in the
    [disclosure model](#disclosure-model).

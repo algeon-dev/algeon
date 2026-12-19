@@ -4,7 +4,7 @@ use arrow::error::ArrowError;
 use cudf::{ErrorCode as CudfErrorCode, io::parquet::RemoteParquetSource, testing::error::new_with_for_test};
 use datafusion::common::{DataFusionError, Diagnostic};
 use query_planning::{
-    error::{QueryError, QueryErrorCode, QueryErrorStatus},
+    error::{QueryError, QueryErrorCode, QueryErrorKind, QueryErrorStatus},
     triage::{TriageCode, TriageVerdict},
 };
 use query_runtime::{native_error::cudf_query_error, runtime::ExecutionCancellation};
@@ -801,13 +801,92 @@ fn every_native_status_is_preserved_at_the_adapter_boundary() {
 
     for &(native_code, expected_adapter_code, expected_native_status) in NATIVE_ADAPTER_STATUS_CASES {
         let native = QueryError::new(native_code, "query_engine.test.retry_policy", "retry policy test");
+        let native_kind = native_code.kind();
+        let native_kind_label = native_kind.to_string();
         assert_eq!(native_code.status(), expected_native_status, "unexpected native status for {native_code}");
         assert_eq!(native.status(), expected_native_status, "QueryError disagrees with its code for {native_code}");
+        assert_eq!(
+            code::kind_from_native(native_kind).as_str(),
+            native_kind_label,
+            "kind_from_native must cover every native QueryErrorKind with matching label ({native_code})"
+        );
 
         let adapter = Error::from_native("algeon_datafusion.test.retry_policy", "wrapped native failure", native);
         assert_eq!(adapter.code(), expected_adapter_code, "unexpected adapter mapping for {native_code}");
-        assert_eq!(adapter.status().as_str(), expected_native_status.as_str(), "status changed for {native_code}");
+        assert_eq!(adapter.fact_value("native_code"), Some(native_code.as_str()));
+        assert_eq!(adapter.fact_value("native_kind"), Some(native_kind_label.as_str()));
         assert_eq!(adapter.fact_value("native_status"), Some(expected_native_status.as_str()));
+
+        // Verify label parity except for the explicit name conversions and many-to-one projection.
+        let expected_label = match native_code {
+            QueryErrorCode::UnsupportedPipelineContract => "unsupported_operator",
+            QueryErrorCode::InvalidPlan => "invalid_execution_plan",
+            QueryErrorCode::InvalidAttemptCorrelation => "invalid_request",
+            _ => native_code.as_str(),
+        };
+        assert_eq!(adapter.code().as_str(), expected_label, "unexpected adapter label for {native_code}");
+
+        // Verify kind parity except for the explicit source protocol-kind translations.
+        let expected_kind = match native_code {
+            QueryErrorCode::SourceAccessDenied => {
+                assert_eq!(native_kind, QueryErrorKind::DependencyFailure);
+                ErrorKind::PermissionDenied
+            },
+            QueryErrorCode::SourceUnauthenticated => {
+                assert_eq!(native_kind, QueryErrorKind::DependencyFailure);
+                ErrorKind::Unauthenticated
+            },
+            QueryErrorCode::SourceObjectNotFound => {
+                assert_eq!(native_kind, QueryErrorKind::DependencyFailure);
+                ErrorKind::NotFound
+            },
+            _ => code::kind_from_native(native_kind),
+        };
+        assert_eq!(adapter.kind(), expected_kind, "unexpected adapter kind for {native_code}");
+
+        assert_eq!(
+            adapter.status(),
+            code::status_from_native(expected_native_status),
+            "status changed for {native_code}"
+        );
+        assert_eq!(
+            adapter.status().as_str(),
+            expected_native_status.as_str(),
+            "status label changed for {native_code}"
+        );
+    }
+
+    // Independent public-contract pin for the native-delegated memory error codes,
+    // so a change in `query-planning` cannot silently shift both sides together.
+    for (native_code, adapter_code, label, kind, status) in [
+        (
+            QueryErrorCode::QueryMemoryLimitExceeded,
+            ErrorCode::QueryMemoryLimitExceeded,
+            "query_memory_limit_exceeded",
+            ErrorKind::ResourceExhausted,
+            ErrorStatus::Permanent,
+        ),
+        (
+            QueryErrorCode::DeviceOutOfMemory,
+            ErrorCode::DeviceOutOfMemory,
+            "device_out_of_memory",
+            ErrorKind::ResourceExhausted,
+            ErrorStatus::Temporary,
+        ),
+        (
+            QueryErrorCode::DeviceAllocationFailed,
+            ErrorCode::DeviceAllocationFailed,
+            "device_allocation_failed",
+            ErrorKind::ResourceExhausted,
+            ErrorStatus::Temporary,
+        ),
+    ] {
+        assert_eq!(adapter_code.as_str(), label);
+        assert_eq!(adapter_code.kind(), kind);
+        assert_eq!(adapter_code.status(), status);
+        assert_eq!(native_code.as_str(), label);
+        assert_eq!(native_code.kind().to_string(), kind.as_str());
+        assert_eq!(native_code.status().as_str(), status.as_str());
     }
 }
 

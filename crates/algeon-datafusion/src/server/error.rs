@@ -731,7 +731,7 @@ mod tests {
     use crate::{
         capability::CapabilityReason,
         error::{
-            ClientDetail,
+            ClientDetail, QueryFailure,
             client::{MASKED_INTERNAL_ERROR_MESSAGE, MAX_CLIENT_DATAFUSION_MESSAGE_BYTES},
         },
         gpu_functions::dense_relation_errors::DenseRelationErrorContext,
@@ -2498,6 +2498,93 @@ mod tests {
             NATIVE_MESSAGE_METADATA_KEY,
             "BFS predicate id column dtype must match the graph vertex dtype",
         );
+    }
+
+    #[tokio::test]
+    async fn plain_datafusion_and_adapter_errors_both_classify_for_flight_while_preserving_identity_and_ddl_context() {
+        let context = SessionContext::new();
+
+        // Plain DataFusion planning failure: classified for Flight and QueryFailure,
+        // without inventing an Algeon adapter identity in the original error chain.
+        let plain_for_flight = context
+            .sql("SELECT * FROM missing_classification_probe")
+            .await
+            .expect_err("unregistered relation must fail planning");
+        assert!(plain_for_flight.find_algeon_error().is_none());
+        let plain_status =
+            datafusion_error_to_status_for_operation(plain_for_flight, TEST_OPERATION, FailedStatement::Other);
+        assert_eq!(plain_status.code(), Code::InvalidArgument);
+        assert_error_metadata(&plain_status, "datafusion_planning", "planning", "permanent");
+
+        let plain_for_embedded = context
+            .sql("SELECT * FROM missing_classification_probe")
+            .await
+            .expect_err("unregistered relation must fail planning");
+        let plain_failure = QueryFailure::from(plain_for_embedded);
+        assert!(plain_failure.algeon_error().is_none());
+        assert_eq!(plain_failure.code(), ErrorCode::DataFusionPlanning);
+
+        // Real adapter error wrapped in DataFusionError: classified for Flight and
+        // retains its adapter identity and native facts in the original chain.
+        let make_adapter_oom = || {
+            Error::from_native(
+                "algeon_datafusion.test.memory",
+                "native query execution ran out of device memory",
+                QueryError::new(
+                    QueryErrorCode::DeviceOutOfMemory,
+                    "query_engine.test.memory",
+                    "physical device memory exhausted",
+                ),
+            )
+        };
+        let adapter_df: DataFusionError = make_adapter_oom().into();
+        let recovered = adapter_df.find_algeon_error().expect("adapter error must remain recoverable");
+        assert_eq!(recovered.code(), ErrorCode::DeviceOutOfMemory);
+        assert_eq!(recovered.fact_value("native_code"), Some("device_out_of_memory"));
+        let adapter_status =
+            datafusion_error_to_status_for_operation(adapter_df, TEST_OPERATION, FailedStatement::Other);
+        assert_eq!(adapter_status.code(), Code::ResourceExhausted);
+        assert_error_metadata(&adapter_status, "device_out_of_memory", "resource_exhausted", "temporary");
+
+        let adapter_failure = QueryFailure::from(make_adapter_oom());
+        assert_eq!(adapter_failure.algeon_error().map(Error::code), Some(ErrorCode::DeviceOutOfMemory));
+        assert_eq!(adapter_failure.code(), ErrorCode::DeviceOutOfMemory);
+
+        // Flight-specific DDL context: DROP TABLE / DROP VIEW Execution errors map
+        // to ObjectNotFound on Flight, while QueryFailure without DDL context keeps
+        // Internal and neither invents an adapter identity.
+        for sql in ["DROP TABLE missing_ddl_table", "DROP VIEW missing_ddl_view"] {
+            let plan = context.state().create_logical_plan(sql).await.expect("DROP DDL parses to a logical plan");
+            let statement = FailedStatement::of(&plan);
+            assert_eq!(statement, FailedStatement::DropTableOrView, "{sql}");
+
+            let ddl_error = DataFusionError::Execution("Table 'missing_ddl_table' doesn't exist.".into());
+            assert!(ddl_error.find_algeon_error().is_none());
+            let ddl_status = datafusion_error_to_status_for_operation(ddl_error, TEST_OPERATION, statement);
+            assert_eq!(ddl_status.code(), Code::NotFound, "{sql}");
+            assert_error_metadata(&ddl_status, "object_not_found", "not_found", "permanent");
+        }
+
+        let non_ddl_failure =
+            QueryFailure::from(DataFusionError::Execution("Table 'missing_ddl_table' doesn't exist.".into()));
+        assert!(non_ddl_failure.algeon_error().is_none());
+        assert_eq!(non_ddl_failure.code(), ErrorCode::Internal);
+
+        // An explicit adapter error still takes precedence under DropTableOrView context.
+        let adapter_under_ddl: DataFusionError = Error::new(
+            ErrorCode::SourceAccessDenied,
+            "algeon_datafusion.server.flight.ddl",
+            "catalog denied drop permission",
+        )
+        .into();
+        assert!(adapter_under_ddl.find_algeon_error().is_some());
+        let denied_status = datafusion_error_to_status_for_operation(
+            adapter_under_ddl,
+            TEST_OPERATION,
+            FailedStatement::DropTableOrView,
+        );
+        assert_eq!(denied_status.code(), Code::PermissionDenied);
+        assert_error_metadata(&denied_status, "source_access_denied", "permission_denied", "permanent");
     }
 
     fn assert_error_metadata(status: &Status, code: &str, kind: &str, error_status: &str) {
