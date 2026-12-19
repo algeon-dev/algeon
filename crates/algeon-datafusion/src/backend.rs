@@ -9,7 +9,10 @@
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use datafusion::execution::{SessionState, SessionStateBuilder};
+use datafusion::{
+    execution::{SessionState, SessionStateBuilder},
+    prelude::SessionContext,
+};
 use query_planning::error::QueryError;
 #[cfg(all(test, feature = "cugraph"))]
 use query_planning::error::Result as QueryEngineResult;
@@ -40,7 +43,7 @@ pub use query_runtime::{
 use crate::cugraph_sql::GraphBfsSingleflightSnapshot;
 use crate::{
     build_info::algeon_version_table_function,
-    error::{Error, Result},
+    error::{Error, QueryResult, Result},
     native_exec::{AlgeonNativeExecutionConfig, QueryAdmissionSource, SourceChunking},
     observability::{
         BackendDiagnostics, BackendMetricsSnapshot, DeviceTelemetrySnapshot, GpuBackendCloseSnapshot,
@@ -48,7 +51,7 @@ use crate::{
     },
     planner::{AlgeonGpuExecutionMode, AlgeonNativeOptimizerConfig},
     s3_storage::install_s3_storage,
-    session::{AlgeonSessionStateBuilderExt, installed_algeon_native_optimizer_config},
+    session::{AlgeonSessionStateBuilderExt, SessionBuilder, installed_algeon_native_optimizer_config},
 };
 
 /// Process-scoped native GPU backend shared by one or more DataFusion sessions.
@@ -148,6 +151,20 @@ impl AlgeonGpuBackend {
     /// Supply device declarations before calling [`AlgeonGpuBackendBuilder::build`].
     pub fn builder() -> AlgeonGpuBackendBuilder {
         AlgeonGpuBackendBuilder::default()
+    }
+
+    /// Creates a default DataFusion session with this backend installed.
+    /// Returns any installation error from [`Self::install_on`]. To register
+    /// optional SQL families, start with [`Self::session_builder`] instead.
+    pub fn session(&self) -> QueryResult<SessionContext> {
+        self.session_builder().build()
+    }
+
+    /// Starts a default DataFusion session with optional GPU SQL families.
+    /// [`SessionBuilder::build`] returns the first installation failure.
+    /// Use [`Self::install_on`] for a caller-owned DataFusion builder.
+    pub fn session_builder(&self) -> SessionBuilder {
+        SessionBuilder(self.install_on(SessionStateBuilder::new_with_default_features()).map_err(Into::into))
     }
 
     /// Installs the backend-managed DataFusion integration on `builder`.
@@ -588,7 +605,19 @@ impl AlgeonGpuBackendBuilder {
         self
     }
 
-    /// Supplies the complete ordinal-keyed device declaration set.
+    /// Adds a device with automatic capacity and one active attempt. The
+    /// caller promises exclusive allocator ownership of the whole CUDA
+    /// device. Duplicate ordinals fail validation. For a partition or custom
+    /// limits, use [`Self::devices`] instead.
+    pub fn with_exclusive_device(mut self, ordinal: usize) -> Self {
+        self.devices.push(AlgeonGpuDeviceConfig::new(
+            AlgeonGpuDeviceProfile::new(ordinal),
+            GpuMemoryOwnership::WholeDeviceExclusive,
+        ));
+        self
+    }
+
+    /// Replaces the complete ordinal-keyed device declaration set.
     pub fn devices(mut self, devices: impl IntoIterator<Item = AlgeonGpuDeviceConfig>) -> Self {
         self.devices = devices.into_iter().collect();
         self

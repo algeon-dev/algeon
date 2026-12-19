@@ -1,8 +1,11 @@
 use std::{fs::File, sync::Arc, time::Duration};
 
 use algeon_datafusion::{
+    AlgeonGpuExecutionMode, QueryResult,
     attempt::AttemptOptions,
     backend::{AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, GpuMemoryOwnership},
+    cugraph_sql::CugraphSqlConfig,
+    cuml_sql::{CumlModelStoreConfig, CumlSqlConfig},
 };
 use arrow::{
     array::Int64Array,
@@ -15,6 +18,37 @@ use datafusion::{
 };
 use futures::TryStreamExt;
 use parquet::arrow::ArrowWriter;
+
+#[tokio::test]
+async fn session_builder_registers_requested_families_and_preserves_setup_failures() -> QueryResult<()> {
+    let _serial = super::root_gpu_fixture::lock();
+    let backend = AlgeonGpuBackend::builder()
+        .with_exclusive_device(0)
+        .with_execution_mode(AlgeonGpuExecutionMode::FunctionsOnly)
+        .build()?;
+    let missing = tempfile::tempdir().unwrap().path().join("missing");
+    let Err(failure) = backend
+        .session_builder()
+        .with_cuml_sql(CumlSqlConfig { model_store: Some(CumlModelStoreConfig::new(missing)) })
+        .with_cuvs_sql()
+        .build()
+    else {
+        panic!("later options cannot clear an invalid model store");
+    };
+    assert_eq!(failure.algeon_error().unwrap().fact_value("reason"), Some("invalid_model_store"));
+    assert!(failure.report().is_none());
+
+    let ctx = backend
+        .session_builder()
+        .with_cugraph_sql(CugraphSqlConfig::default())
+        .with_cuvs_sql()
+        .with_cuml_sql(CumlSqlConfig::default())
+        .build()?;
+    let providers = backend.sql(&ctx, "SELECT DISTINCT provider FROM gpu_list_functions()").collect().await?;
+    assert_eq!(providers.batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    backend.close_and_wait_async(Duration::from_secs(10)).await?;
+    Ok(())
+}
 
 #[test]
 fn backend_session_does_not_register_session_config_extension() {

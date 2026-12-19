@@ -5,13 +5,15 @@
 //! | Step | Type | Module |
 //! | --- | --- | --- |
 //! | Build one backend per process | [`AlgeonGpuBackend`] | [`backend`] |
-//! | Install it on a session builder | [`AlgeonGpuBackend::install_on`], [`AlgeonSessionStateBuilderExt`](session::AlgeonSessionStateBuilderExt) | [`session`] |
-//! | Run one query | [`AlgeonAttempt`] | [`attempt`] |
+//! | Create or customize a session | [`AlgeonGpuBackend::session`], [`AlgeonGpuBackend::session_builder`], [`AlgeonGpuBackend::install_on`] | [`session`] |
+//! | Collect or stream SQL and DataFrames | [`AlgeonGpuBackend::sql`], [`AlgeonGpuBackend::dataframe`] | [`query`] |
+//! | Inspect a failure and its recovery evidence | [`QueryFailure`], [`QueryResult`] | [`error`] |
+//! | Control planning and execution separately | [`AlgeonAttempt`] | [`attempt`] |
 //!
 //! The backend builder fixes the device envelope at construction. Each
 //! attempt plans and executes one query, then publishes a terminal report
 //! through [`AlgeonAttempt::completion`]. Under
-//! [`AlgeonGpuExecutionMode::NativeRequired`](planner::AlgeonGpuExecutionMode::NativeRequired)
+//! [`AlgeonGpuExecutionMode::NativeRequired`]
 //! the optimizer rejects a completed plan that still executes DataFusion CPU
 //! operators.
 //!
@@ -72,6 +74,7 @@ pub mod native_report;
 pub mod observability;
 mod physical_plan;
 pub mod planner;
+pub mod query;
 pub mod report;
 mod s3_storage;
 #[cfg(feature = "server")]
@@ -81,3 +84,6 @@ pub mod source_cardinality;
 
 pub use attempt::{AlgeonAttempt, AttemptOptions};
 pub use backend::{AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, GpuMemoryOwnership};
+pub use error::{DataFusionErrorExt, Error, ErrorCode, ErrorKind, ErrorStatus, QueryFailure, QueryResult};
+pub use planner::AlgeonGpuExecutionMode;
+pub use query::{Query, QueryOutput, QueryStream};

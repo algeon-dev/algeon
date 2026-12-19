@@ -46,6 +46,41 @@ Do not parse `Display` or `Debug` output, since adapter `Error::Display` emits
 only the human message and native `QueryError` formatting can contain raw
 facts and source text for trusted in-process use.
 
+## Handle an embedded query failure {/* #embedded-failures */}
+
+`QueryResult<T>` uses one error type, `QueryFailure`, for session setup,
+collection and streaming. You can also use `?` on backend and DataFusion
+operations in a function returning `QueryResult<T>`.
+
+```rust
+use algeon_datafusion::{AlgeonGpuBackend, QueryOutput, QueryResult};
+use datafusion::prelude::SessionContext;
+
+async fn orders(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> QueryResult<QueryOutput> {
+    backend.sql(ctx, "SELECT SUM(amount) FROM orders")
+        .with_query_id("request-42")
+        .collect().await.inspect_err(|failure| {
+            eprintln!("{failure}");
+            if let Some(advice) = failure.retry_advice() {
+                eprintln!("{:?} requires {:?}", advice.recovery, advice.prerequisite);
+            }
+        })
+}
+```
+
+- `failure.report()` returns the sealed report for a query that started,
+  including a planning error or a failing stream item. A setup failure,
+  rejected start or directly converted DataFusion error has no report and no
+  retry advice.
+- `failure.code()`, `kind()` and `status()` classify the failure. For an
+  ordinary DataFusion error these are a presentation classification, not
+  proof that Algeon raised it. `algeon_error()` returns the actual adapter
+  error when present. `datafusion_error()` preserves the framework error.
+- `Display` and `Debug` omit caller detail and the source chain. A logger
+  that walks `source()` separately can still reveal SQL or paths. Send
+  `client_message()` only to the submitting caller: it can name their
+  columns and quote SQL tokens.
+
 ## Find the Algeon error {/* #crossing-datafusion */}
 
 `From<Error> for DataFusionError` wraps the error once as
@@ -68,7 +103,7 @@ fn record_failure(error: &DataFusionError) {
         return;
     }
 
-    tracing::warn!(error = %error, "DataFusion query failed");
+    tracing::warn!("DataFusion query failed");
 }
 ```
 
@@ -76,7 +111,8 @@ The search walks source chains and each `DataFusionError::Collection` branch
 in deterministic depth-first pre-order, bounded by depth and total node count,
 and returns the first Algeon error it reaches, whatever its severity. A `None` result means only that
 none was found within that budget. In that case, maintain the application's
-existing DataFusion error policy.
+existing DataFusion error policy. For an error wrapped by your own application,
+use `algeon_datafusion::Error::find(&error)` to search from any standard error.
 
 ## Read the native chain {/* #read-the-native-chain */}
 
@@ -86,22 +122,19 @@ source chain. The line can hold query literals, object paths and column names,
 so print it in tests, debuggers and trusted local tools, never in operational
 logs or client responses.
 
-The source of an error converted from the native engine is a `QueryError`.
-Downcast it through the adapter's `native` re-export, which names the exact
-type the adapter linked. A direct dependency on another `algeon-query-planning`
-version would never match. Typed failure evidence, such as the allocator
-snapshot of a memory failure, is on `context()`:
+`native_error()` borrows the original `QueryError` when the adapter converted
+a native failure. Its type is available through `algeon_datafusion::error::native`.
+Read typed evidence such as the allocator snapshot from `context()`:
 
 ```rust
-use algeon_datafusion::error::{DataFusionErrorExt, native::QueryError};
+use algeon_datafusion::DataFusionErrorExt;
 use datafusion::common::DataFusionError;
 
 fn inspect(error: &DataFusionError) {
     let Some(algeon) = error.find_algeon_error() else { return };
     eprintln!("{}", algeon.trusted_diagnostic());
 
-    let native = algeon.source_error().and_then(|source| source.downcast_ref::<QueryError>());
-    if let Some(usage) = native.and_then(|native| native.context().memory.as_ref()?.usage) {
+    if let Some(usage) = algeon.native_error().and_then(|native| native.context().memory.as_ref()?.usage) {
         eprintln!("peak {} of {} bytes", usage.peak_bytes, usage.limit_bytes);
     }
 }
@@ -122,14 +155,11 @@ source.
 | `Persistent` | A dependency failure is known or observed to continue. Stop automatic retry and escalate. |
 | `Permanent` | Do not retry the same request automatically, since it normally needs different input, configuration, capability or code. Cancellation is also terminal. |
 
-There is no adapter `Error::is_retryable()`. To recover from an attempted query:
-
-1. Classify the returned error with `QueryAdmissionOutcome::from_error` (or
-   `from_error_with_queue_bounds`) while admission is still being attempted,
-   and with `from_execution_error` after a handle has been published.
-2. Retain the attempt completion the service published for the attempt.
-3. Wait for the sealed `QueryAttemptReport`, read its `retry_advice`, and
-   satisfy the advice's paired prerequisite before submitting a new attempt.
+Use `QueryFailure::retry_advice()` or, for explicit attempts, await the
+completion receiver and read `report.retry_advice`. Match `recovery` against
+`algeon_datafusion::attempt::AttemptRetryRecovery` and satisfy its paired
+`AttemptRetryPrerequisite` before submitting a new attempt. Missing evidence
+does not authorize an automatic retry.
 
 An execution error does not prove that cleanup finished; only the sealed
 report binds the advice to completed cleanup. [Retry

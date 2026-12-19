@@ -2,15 +2,9 @@
 
 use std::time::Duration;
 
-use algeon_datafusion::{
-    attempt::AttemptOptions,
-    backend::{AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, GpuMemoryOwnership},
-    planner::AlgeonGpuExecutionMode,
-    session::AlgeonSessionStateBuilderExt,
-};
+use algeon_datafusion::{AlgeonGpuBackend, AlgeonGpuExecutionMode};
 use anyhow::{Result, ensure};
 use arrow::util::pretty::print_batches;
-use datafusion::{execution::SessionStateBuilder, prelude::SessionContext};
 use futures::TryStreamExt;
 
 const SQL: &str = "
@@ -26,9 +20,8 @@ const SQL: &str = "
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let device = AlgeonGpuDeviceConfig::new(AlgeonGpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
     let backend = AlgeonGpuBackend::builder()
-        .devices([device])
+        .with_exclusive_device(0)
         .with_execution_mode(AlgeonGpuExecutionMode::FunctionsOnly)
         .build()?;
 
@@ -38,8 +31,7 @@ async fn main() -> Result<()> {
 }
 
 async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
-    let state = backend.install_on(SessionStateBuilder::new_with_default_features())?.try_with_cuvs_sql()?.build();
-    let ctx = SessionContext::new_with_state(state);
+    let ctx = backend.session_builder().with_cuvs_sql().build()?;
     // The UDTF input contains an Int64 id followed by equally typed vector dimensions.
     ctx.register_table(
         "items",
@@ -53,13 +45,12 @@ async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
         .into_view(),
     )?;
 
-    let attempt = backend.begin_attempt(AttemptOptions::default())?;
-    let completion = attempt.completion();
-    let result = async { attempt.sql(&ctx, SQL).await?.try_collect::<Vec<_>>().await }.await;
-    let report = completion.await;
+    let mut stream = backend.sql(&ctx, SQL).stream().await?;
+    while let Some(batch) = stream.try_next().await? {
+        print_batches(&[batch])?;
+    }
+    let report = stream.finish().await;
     println!("execution={:?} outcome={:?}", report.disposition, report.outcome);
-    let batches = result?;
     ensure!(report.admission.is_some(), "vector search must acquire GPU admission");
-    print_batches(&batches)?;
     Ok(())
 }

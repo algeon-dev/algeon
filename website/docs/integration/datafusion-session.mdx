@@ -13,24 +13,20 @@ altering host-level application concerns.
 
 ## Dependencies
 
-Use the release adapter and its compatible DataFusion dependency range:
+These examples use this checkout of Algeon and its DataFusion version.
+For an application in a sibling directory:
 
 ```toml
 [dependencies]
-algeon-datafusion = { version = "0.1.1", features = ["cugraph", "cuvs", "cuml"] }
-datafusion = "55.1"
+algeon-datafusion = { path = "../algeon/crates/algeon-datafusion", features = ["cugraph", "cuvs", "cuml"] }
+datafusion = "56.0"
 futures = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-The dependency ranges permit Algeon 0.1.x and DataFusion 55.x updates. Build
-native libraries from the source tag matching the resolved Algeon version
-recorded in the application's `Cargo.lock`, such as `v0.1.1` for `0.1.1`.
-An Algeon version update requires native libraries from the corresponding
-release. Follow [Building for an Application](../build/rust-dependency.md)
-for the native build order and the application's build and runtime loader
-configuration. That guide pins `0.1.1`. Update its source tag and adapter
-version together when using another Algeon release. The recipe requires the
-`v0.1.1` tag and the crates.io packages.
+Build the native libraries from the [same checkout](../build/from-source.md).
+For a released version, follow [Building for an Application](../build/rust-dependency.md)
+and use the API and native libraries from that version.
 
 The `algeon-datafusion` crate has no default features. Add `cugraph` for graph SQL, `cuvs`
 for vector SQL, `cuml` for machine-learning SQL, and `nvml` for optional device
@@ -42,71 +38,48 @@ diagnostics. Omit all of them for relational cuDF execution only.
 per-device ledgers, and execution resources:
 
 ```rust
-use datafusion::execution::SessionStateBuilder;
-use datafusion::prelude::SessionContext;
-use algeon_datafusion::backend::{
-    GpuMemoryOwnership, AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile,
-};
+use algeon_datafusion::AlgeonGpuBackend;
 
-let device = AlgeonGpuDeviceConfig::new(AlgeonGpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-let backend = AlgeonGpuBackend::builder()
-    .devices([device])
-    .build()?;
-
-let state = backend
-    .install_on(SessionStateBuilder::new_with_default_features())?
-    .build();
-
-let ctx = SessionContext::new_with_state(state);
+let backend = AlgeonGpuBackend::builder().with_exclusive_device(0).build()?;
+let ctx = backend.session()?;
 ```
 
-Every selected ordinal needs one profile and one matching ownership
-declaration. `AlgeonGpuDeviceProfile::new(0)` uses automatic capacity and one
-active attempt. Add explicit limits only when the target deployment requires custom bounds.
+`with_exclusive_device(0)` declares exclusive allocator ownership of CUDA
+device 0 with automatic capacity and one active attempt. Repeat it for other
+ordinals. For a static partition or custom limits, supply the complete set of
+[device profiles](#admission-configuration) with `devices` instead.
 
 Only one live backend may exist in a process. Clone and share this backend
 across sessions and frontends; do not construct multiple backend instances within one process.
 
 ## Add cuGraph, cuVS, and cuML SQL {/* #add-cugraph-and-cuvs-sql */}
 
-`install_on` installs backend-bound native rules and coverage. It does not
-install cuGraph, cuVS, or cuML SQL. To enable the `cugraph_*` UDTFs on
-the session, chain `try_with_cugraph_sql(config)`:
+`backend.session()` registers no algorithm families. Select the ones you need
+on `session_builder()` instead. Registration runs in order and `build()`
+returns the first setup failure:
 
 ```rust
-use algeon_datafusion::{
-    cugraph_sql::CugraphSqlConfig,
-    session::AlgeonSessionStateBuilderExt,
-};
+use algeon_datafusion::{cugraph_sql::CugraphSqlConfig, cuml_sql::CumlSqlConfig};
 
-let state = backend
-    .install_on(SessionStateBuilder::new_with_default_features())?
-    .try_with_cugraph_sql(CugraphSqlConfig::default())?
-    .build();
-
-let ctx = SessionContext::new_with_state(state);
+let ctx = backend.session_builder()
+    .with_cugraph_sql(CugraphSqlConfig::default())
+    .with_cuvs_sql()
+    .with_cuml_sql(CumlSqlConfig::default())
+    .build()?;
 ```
 
-cuGraph UDTFs resolve the backend's admission and native execution
-configuration from session state when executed. To add the `cuvs_*` UDTFs,
-chain `try_with_cuvs_sql()` in the same manner. It takes no configuration. The
-UDTFs execute only when the crate was built with the `cuvs` feature. For
-`cuml_*` UDTFs, chain `try_with_cuml_sql()` as well. Execution requires
-the `cuml` feature. It installs no models root, so `cuml_forest_predict` is
-registered but stays unavailable with `model_root_unconfigured`. To enable
-it, chain `try_with_cuml_sql_config` instead with a `CumlSqlConfig` whose
-`model_store: Option<CumlModelStoreConfig>` names the root.
-`try_with_cuml_sql()` is equivalent to `try_with_cuml_sql_config(CumlSqlConfig::default())`:
+Execution requires the matching Cargo features. `CumlSqlConfig::default()`
+registers `cuml_forest_predict` without a model root, so the function reports
+`model_root_unconfigured`. To enable it, supply a directory at installation:
 
 ```rust
-use algeon_datafusion::cuml_sql::{CumlModelStoreConfig, CumlSqlConfig};
+use algeon_datafusion::cuml_sql::CumlModelStoreConfig;
 
-let state = backend
-    .install_on(SessionStateBuilder::new_with_default_features())?
-    .try_with_cuml_sql_config(CumlSqlConfig {
+let ctx = backend.session_builder()
+    .with_cuml_sql(CumlSqlConfig {
         model_store: Some(CumlModelStoreConfig::new("/srv/models")),
-    })?
-    .build();
+    })
+    .build()?;
 ```
 
 `CumlModelStoreConfig::new` defaults `max_model_bytes` to
@@ -114,51 +87,63 @@ let state = backend
 directly for a different cap. See [cuVS execution](../cuvs/overview.mdx#execution) and
 [cuML execution](../cuml/overview.mdx#execution-and-lifetime).
 
-## Execute one attempt per query
-
-For application-owned endpoints, create an attempt before planning, take its
-completion receiver before running the query, and read the report whether or
-not the query succeeded. The snippet assumes an `orders` table is already
-registered in `ctx`, for example with `CREATE EXTERNAL TABLE ... STORED AS
-PARQUET` or `register_parquet`:
+If you already configure a DataFusion `SessionStateBuilder`, pass it to
+`install_on` instead. `AlgeonSessionStateBuilderExt` registers each optional
+family on that builder and returns errors at the individual call sites:
 
 ```rust
-use algeon_datafusion::attempt::{AttemptOptions, QueryAttemptReport};
-use futures::TryStreamExt;
-use std::sync::Arc;
+use algeon_datafusion::session::AlgeonSessionStateBuilderExt;
+use datafusion::{execution::SessionStateBuilder, prelude::SessionContext};
 
-let attempt = backend.begin_attempt(AttemptOptions {
-    query_id: Some("request-42".to_owned()),
-    ..Default::default()
-})?;
-let completion = attempt.completion();
-
-let result = async {
-    let stream = attempt.sql(&ctx, "SELECT SUM(amount) FROM orders").await?;
-    stream.try_collect::<Vec<_>>().await
-}
-.await;
-
-let report: Arc<QueryAttemptReport> = completion.await;
-let batches = result?;
+let builder = SessionStateBuilder::new_with_default_features();
+let state = backend.install_on(builder)?.try_with_cuvs_sql()?.build();
+let ctx = SessionContext::new_with_state(state);
 ```
 
-The attempt clones the session into invocation-local planning state. Its report
-records the final disposition, admission grant, timing, and terminal outcome.
-Completion seals on stream EOF, error, cancellation, or drop. Taking the
-receiver before planning and awaiting it after query completion guarantees
-the report remains accessible across both successful runs and error paths.
-Returning early with `?` on the stream would drop the attempt and route the
-report to the abandoned-report queue.
+## Execute one attempt per query
 
-Higher-level frameworks can manage this boundary. The Algeon Flight SQL
-server, for example, begins the attempt while issuing a statement ticket and
-carries it through `DoGet`. Call `begin_attempt` directly when an application
-directly coordinates query invocations.
+Return `QueryResult<T>` from your application function to propagate backend,
+DataFusion and query failures with `?`. For a bounded result, collect the
+batches and report together. This example assumes `orders` is registered in
+`ctx` with `register_parquet`:
+
+```rust
+let output = backend.sql(&ctx, "SELECT SUM(amount) FROM orders")
+    .with_query_id("request-42")
+    .collect().await?;
+println!("{} batches, {:?}", output.batches.len(), output.report.disposition);
+```
+
+For an existing frame, use `backend.dataframe(frame).collect().await?`.
+Both paths require a session installed by this backend. They start one
+attempt before physical planning and keep its completion receiver through
+execution. A [failure](./handling-errors.mdx#embedded-failures) carries the
+report even if planning fails. A rejected start has no attempt or report.
+
+For incremental results, add `futures` and consume a stream:
+
+```rust
+use futures::TryStreamExt;
+
+let mut stream = backend.sql(&ctx, "SELECT * FROM orders").stream().await?;
+while let Some(batch) = stream.try_next().await? {
+    println!("{} rows", batch.num_rows());
+}
+let report = stream.finish().await;
+```
+
+`finish` releases the stream before waiting. Calling it before EOF abandons
+unread batches. Dropping the stream without `finish` can abandon the report.
+Use `stream.cancellation()` to request cancellation from another task.
+
+Use `begin_attempt` directly to cancel during planning, inspect a physical
+plan before execution or register a report observer. Take `attempt.completion()`
+before planning and await it after draining or dropping the stream. With this
+lower-level API, returning early with `?` can abandon the report.
 
 ## Runtime requirements {/* #runtime-requirements */}
 
-The caller supplies the Tokio runtime that polls `attempt.sql(...)` and the
+The caller supplies the Tokio runtime that polls the query future and the
 result stream. The backend runs GPU work on threads it creates itself
 ([Runtimes and threads](../design/index.mdx#runtimes-and-threads)).
 

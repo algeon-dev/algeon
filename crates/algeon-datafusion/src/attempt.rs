@@ -36,6 +36,7 @@ use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use datafusion::{
     common::{DataFusionError, Result as DataFusionResult},
     execution::{SessionState, context::TaskContext},
+    logical_expr::LogicalPlan,
     physical_plan::{
         ExecutionPlan, RecordBatchStream, SendableRecordBatchStream, execute_stream as execute_physical_stream,
     },
@@ -56,8 +57,9 @@ use query_runtime::{
 pub use query_runtime::{
     attempt::{AttemptBackendCountersSnapshot, AttemptCancellation, AttemptCompletion},
     observability::{
-        AttemptCleanupDisposition, AttemptDisposition, AttemptId, AttemptQueryId, AttemptTraceContext,
-        QueryAttemptReport, RuntimeObservationConfig, RuntimeTerminalOutcome, SealedRuntimeObservationSnapshot,
+        AttemptCleanupDisposition, AttemptDisposition, AttemptId, AttemptQueryId, AttemptRetryAdvice,
+        AttemptRetryPrerequisite, AttemptRetryRecovery, AttemptTraceContext, QueryAttemptReport,
+        RuntimeObservationConfig, RuntimeTerminalOutcome, SealedRuntimeObservationSnapshot,
         graph_observation::GraphMeasuredPeakRow,
     },
 };
@@ -327,7 +329,11 @@ impl AlgeonGpuBackend {
         self.begin_attempt_with_cap(options, Some(query_cap_bytes))
     }
 
-    fn begin_attempt_with_cap(&self, options: AttemptOptions, query_cap_bytes: Option<u64>) -> Result<AlgeonAttempt> {
+    pub(crate) fn begin_attempt_with_cap(
+        &self,
+        options: AttemptOptions,
+        query_cap_bytes: Option<u64>,
+    ) -> Result<AlgeonAttempt> {
         AlgeonAttempt::begin(self.session_capability(), options, query_cap_bytes)
     }
 
@@ -346,12 +352,12 @@ impl AlgeonGpuBackend {
 
 impl AlgeonAttempt {
     fn begin(session: &GpuBackendSession, options: AttemptOptions, query_cap_bytes: Option<u64>) -> Result<Self> {
-        let query_id = options.query_id.map(AttemptQueryId::new).transpose().map_err(|error| {
-            Error::from_native("algeon_datafusion.attempt.begin", "invalid attempt query correlation", error)
-        })?;
-        let trace_context = options.trace_context.map(AttemptTraceContext::new).transpose().map_err(|error| {
-            Error::from_native("algeon_datafusion.attempt.begin", "invalid attempt trace correlation", error)
-        })?;
+        let correlation_error = |error: QueryError| {
+            Error::from_native("algeon_datafusion.attempt.begin", error.message().to_owned(), error)
+        };
+        let query_id = options.query_id.map(AttemptQueryId::new).transpose().map_err(correlation_error)?;
+        let trace_context =
+            options.trace_context.map(AttemptTraceContext::new).transpose().map_err(correlation_error)?;
         let state_query_id = query_id.clone();
         let begin = session
             .begin_attempt(BeginAttemptRequest {
@@ -593,8 +599,16 @@ impl AlgeonAttempt {
     /// invocation-local session state so native fragments bind this attempt's
     /// admission handle.
     pub async fn execute_dataframe(&self, df: DataFrame) -> DataFusionResult<AttemptStream> {
-        let operation = "algeon_datafusion.attempt.execute_dataframe";
         let (state, logical) = df.into_parts();
+        self.execute_logical(state, logical).await
+    }
+
+    pub(crate) async fn execute_logical(
+        &self,
+        state: SessionState,
+        logical: LogicalPlan,
+    ) -> DataFusionResult<AttemptStream> {
+        let operation = "algeon_datafusion.attempt.execute_dataframe";
         let invocation = SessionContext::new_with_state(self.invocation_state(state));
         let plan = self
             .plan_logical(operation, async { DataFrame::new(invocation.state(), logical).create_physical_plan().await })

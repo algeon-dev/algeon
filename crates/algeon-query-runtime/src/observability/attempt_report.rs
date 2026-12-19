@@ -39,17 +39,21 @@ macro_rules! attempt_correlation {
             /// used to detect blank values and is otherwise preserved.
             pub fn new(value: impl Into<String>) -> Result<Self> {
                 let value = value.into();
-                if value.trim().is_empty() || value.len() > $limit {
-                    return Err(QueryError::new(
-                        QueryErrorCode::InvalidAttemptCorrelation,
-                        "query_engine.attempt.correlation",
-                        "attempt correlation must be non-blank and within its byte limit",
-                    )
-                    .with_fact("field", $field)
-                    .with_fact("max_bytes", $limit)
-                    .with_fact("reason", if value.trim().is_empty() { "blank" } else { "too_long" }));
-                }
-                Ok(Self(value))
+                let (reason, message) = if value.trim().is_empty() {
+                    ("blank", format!("{} must not be blank", $field))
+                } else if value.len() > $limit {
+                    ("too_long", format!("{} must be at most {} UTF-8 bytes", $field, $limit))
+                } else {
+                    return Ok(Self(value));
+                };
+                Err(QueryError::new(
+                    QueryErrorCode::InvalidAttemptCorrelation,
+                    "query_engine.attempt.correlation",
+                    message,
+                )
+                .with_fact("field", $field)
+                .with_fact("max_bytes", $limit)
+                .with_fact("reason", reason))
             }
             /// Returns the original validated correlation text.
             pub fn as_str(&self) -> &str {

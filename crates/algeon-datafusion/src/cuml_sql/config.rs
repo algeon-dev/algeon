@@ -26,7 +26,8 @@ impl CumlModelStoreConfig {
 
     /// Declares a model directory with [`Self::DEFAULT_MAX_MODEL_BYTES`] as its file-size limit.
     ///
-    /// Directory and model-file validation occurs when model-backed SQL is planned.
+    /// Session installation validates the directory. Planning a model-backed
+    /// call validates the requested file.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into(), max_model_bytes: Self::DEFAULT_MAX_MODEL_BYTES }
     }

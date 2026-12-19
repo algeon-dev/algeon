@@ -25,6 +25,7 @@ only when crossing a layer boundary.
 | `query-engine` | planning's `QueryError` | Native execution failures. |
 | DataFusion adapter | `algeon_datafusion::error::Error` | DataFusion planning and execution context, and projection of native errors into the public adapter taxonomy. |
 | DataFusion traits | `DataFusionError` | Framework boundary only. Algeon errors cross it as a typed `External` source. |
+| Embedded queries | `QueryFailure` | Original `DataFusionError` plus the sealed attempt report when a query started. |
 | DataFusion server module | `ServerError` / `tonic::Status` | Server lifecycle, client-safe messages, gRPC codes, metadata and retained diagnostics under `algeon_datafusion::server`. |
 
 - The `algeon-server` package only launches the server module.
@@ -85,6 +86,25 @@ planning, runtime and engine, adapter `Result<T>` before DataFusion, and
 DataFusion's result type in DataFusion traits. Let `?` perform the single
 adapter-to-DataFusion conversion, `DataFusionError::External(Box::new(algeon_error))`.
 There is deliberately no blanket conversion in the other direction.
+
+`QueryResult<T>` is for application code. `QueryFailure` accepts an adapter
+error through that same `External` conversion, or a DataFusion error unchanged.
+It projects a code for both using the existing classifier without Flight's DDL
+context. This does not give a foreign error an adapter identity. `Error::find`
+searches standard error chains and DataFusion collections with the same bounds
+as `find_algeon_error`. `Error::native_error` borrows the immediate native
+source without changing its classification.
+
+Correlation validation names `query_id` or `trace_context` and the failed
+condition, including the UTF-8 byte limit for oversized values. The runtime
+does not include the submitted value in the message or facts, so the adapter
+can reuse that message when an attempt cannot start.
+
+`QueryFailure` formatting includes the classification and a sanitized adapter
+message or a fixed DataFusion sentence. Its caller text uses the same detail
+and remedy rules as Flight without Flight metadata or action pointers.
+The original source is for trusted inspection. See
+[embedded failures](../integration/handling-errors.mdx#embedded-failures).
 
 ## Retry evidence {/* #retry-evidence */}
 
