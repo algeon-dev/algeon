@@ -148,6 +148,20 @@ async fn handle_orders_request(backend: &AlgeonGpuBackend, ctx: &SessionContext)
   SQL or paths. Send `client_message()` only to the submitting caller: it can
   name their columns and quote SQL tokens.
 
+### Migrating Rust code that uses `AttemptRetryAdvice` {/* #migrating-attempt-retry-advice */}
+
+`AttemptRetryAdvice` now derives the prerequisite from the recovery action.
+If you used its public fields, update your Rust code when upgrading.
+
+| Previous use | Replacement |
+| --- | --- |
+| Read `advice.recovery` or `advice.prerequisite` | Call `advice.recovery()` or `advice.prerequisite()`. |
+| Destructure `AttemptRetryAdvice { recovery, prerequisite }` | Match on `advice.recovery()` and call `advice.prerequisite()` when you need the condition. |
+| Construct a struct literal | Use `AttemptRetryAdvice::from_recovery(recovery)` to construct a consistent pair, for example in a test. |
+
+For a live query, read the advice from the sealed attempt report. Serialized
+reports still contain both fields. Deserialization rejects pairs that disagree.
+
 ## Handle a Flight SQL failure {/* #flight-sql-boundary */}
 
 The built-in Flight SQL server looks for a typed Algeon adapter error first.
@@ -291,15 +305,19 @@ def run_query(
                 original_error=exc,
             )
 
-        if recovery == "backoff" and prerequisite == "capacity_available":
+        if recovery == "recover_backend" and prerequisite == "backend_recovered":
+            # Even a successful query can require recovery before the next request.
+            action = "recover_backend"
+        elif attempt_outcome != "failed":
+            # A delivery failure can follow a successful attempt.
+            action = "stop"
+        elif recovery == "backoff" and prerequisite == "capacity_available":
             # Confirm the operation is safe to repeat before waiting and resubmitting.
             action = "wait_for_capacity_and_resubmit"
         elif recovery == "retry_another_eligible_device" and prerequisite == "quarantined_device_and_eligible_alternate":
             action = "resubmit_on_alternate_device"
         elif recovery == "change_configuration" and prerequisite == "configuration_changed":
             action = "change_request_or_config"
-        elif recovery == "recover_backend" and prerequisite == "backend_recovered":
-            action = "recover_backend"
         else:
             # Stop automatic resubmission on `do_not_retry`, `indeterminate`,
             # `no_retry_needed` or any unrecognized pair.
@@ -339,18 +357,17 @@ sealed attempt labels, including the recovery and prerequisite lines:
 # incomplete=false
 ~~~
 
-Those two lines (`# attempt_retry_recovery=backoff` and
-`# attempt_retry_prerequisite=capacity_available`) establish that the caller can
-consider waiting for capacity to recover before resubmitting. Distinguish three
-summary outcomes when deciding whether to retry. The same planning failure
-(`SELECT * FROM does_not_exist`, returning `datafusion_planning`) can land in
-either the second or third row depending on the client path: ADBC Driver Manager
-1.12.0's `Cursor.execute()` tries `prepare()` first for new SQL (planning before
-any execution attempt exists), whereas a direct data statement starts an attempt
-before planning. Decide from the summary returned for that `x-algeon-query-id`
-rather than assuming one shape from the error code, and keep `# attempt_outcome`
-separate from `# delivery_outcome` when response transport fails after the
-attempt seals:
+Only consider resubmission when `attempt_outcome=failed`. Here, `backoff` and
+`capacity_available` tell the caller to wait for capacity first. A
+`recover_backend` recommendation applies to subsequent requests even if the
+attempt succeeded. Keep any successful result.
+
+The same planning error (`datafusion_planning` for an unknown table) can occur
+before or after an attempt starts. In ADBC Driver Manager 1.12.0,
+`Cursor.execute()` tries `prepare()` first for new SQL, so planning can fail
+before any attempt exists. A direct data statement starts an attempt before
+planning. Check the summary for that `x-algeon-query-id` and distinguish
+`# attempt_outcome` from `# delivery_outcome` if transport fails after sealing.
 
 | Observed summary result | When it happens | Caller action |
 | --- | --- | --- |
@@ -421,12 +438,12 @@ these states distinct:
   even if `sealed=true` or `status=temporary`.
 - **`Indeterminate` (`evidence_unavailable`)**: An attempt sealed, but terminal
   evidence cannot truthfully recommend recovery. Stop automatic retry.
+- **`RecoverBackend` (`backend_recovered`)**: The backend is unhealthy or the
+  scope of a fault is unknown. This takes precedence over every attempt outcome.
+  Recover the backend before submitting subsequent requests. If the query
+  succeeded (`attempt_outcome=succeeded`), keep its result.
 - **`DoNotRetry` (`none`)**: The attempt was cancelled, dropped, panicked, or
   had no eligible alternate device after quarantine. Stop automatic retry.
-- **`RecoverBackend` (`backend_recovered`)**: Cleanup isolation or backend
-  health is uncertain. Recover the backend before submitting subsequent
-  requests. If the query itself succeeded (`outcome=succeeded`), keep the
-  succeeded result and recover the backend for later requests.
 
 An execution error does not prove that cleanup finished; only the sealed report
 binds the advice to completed cleanup. Even after satisfying the prerequisite,
@@ -461,8 +478,9 @@ A failure that a RAPIDS library reported, or that broke a library's input
 contract, has a `rapids_*` code such as `rapids_invalid_input` and a
 `rapids_library` fact with the value `cudf`, `cugraph`, `cuvs` or `cuml`. The
 fact appears in the server log's `error_facts` and in `GetQueryStats` as
-`fact.rapids_library`, never in Flight metadata. Retry and protocol decisions
-read `kind` and `status`, which do not depend on the library.
+`fact.rapids_library`, never in Flight metadata. The server maps `kind` to a
+gRPC code. The `status` describes the source condition. For resubmission,
+follow the [sealed retry advice](#retry-and-recovery-are-evidence-based).
 
 Do not parse `Display` or `Debug` output, since adapter `Error::Display` emits
 only the human message and native `QueryError` formatting can contain raw facts

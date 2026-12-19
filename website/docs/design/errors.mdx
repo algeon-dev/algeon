@@ -143,20 +143,22 @@ inconsistent pairs on deserialization.
 
 | Evidence in the sealed report | Advice it can give |
 | --- | --- |
-| Queue evidence | `Backoff` (`CapacityAvailable`). |
+| Admission queue full, queue wait elapsed or memory grant wait timed out (`ServiceOverloaded`) | `Backoff` (`CapacityAvailable`). |
 | An exact reservation or allocation limit | `ChangeConfiguration` (`ConfigurationChanged`). |
 | Proven device-local quarantine | `RetryAnotherEligibleDevice` (`QuarantinedDeviceAndEligibleAlternate`) when an alternate device is eligible, `DoNotRetry` when none is eligible, or `Indeterminate` when eligibility evidence is unavailable. |
 | Unknown isolation | `RecoverBackend` (`BackendRecovered`), including after a succeeded query whose cleanup isolation could not be established. |
 | Missing evidence | `Indeterminate` (`EvidenceUnavailable`). |
 
-The engine never retries from this advice. A caller satisfies the paired
-prerequisite, confirms application-level resubmission safety (handling any
-already-delivered stream batches and verifying idempotency for operations with
-side effects) and submits a new attempt. A rejected start, a setup failure or a
-planning failure before an attempt starts produces no attempt report; callers
-must not infer retryability from `sealed=true` or `status=temporary` when no
-attempt report is present. Cancellation, drop and panic produce `DoNotRetry`,
-and a transport delivery failure does not rewrite the sealed attempt outcome.
+If backend recovery is unnecessary, success yields `NoRetryNeeded` and
+cancellation, drop or panic yields `DoNotRetry`. A transport delivery failure
+does not change the sealed attempt outcome.
+
+The engine never retries from this advice. Before resubmitting a failed
+attempt, satisfy the paired prerequisite, account for any stream batches
+already delivered and verify idempotency for operations with side effects.
+A rejected start, setup failure or planning failure before an attempt starts
+produces no attempt report. Without that report, stop automatic resubmission
+even if `sealed=true` or `status=temporary`.
 
 ## Disclosure model {/* #disclosure-model */}
 

@@ -549,21 +549,13 @@ fn truncate_with_marker(value: &str, max_bytes: usize) -> (String, bool) {
     (format!("{}{MARKER}", &value[..end]), true)
 }
 
-/// Typed memory-failure diagnostics preserved across the adapter boundary.
+/// Byte counts available for a memory failure at the adapter boundary.
 ///
-/// Each field is independently optional because producers know different
-/// subsets (for example, a direct cuDF FFI error may carry only the requested
-/// bytes while a budgeted native failure carries the full query-domain
-/// snapshot). First valid evidence wins per field, matching [`Facts`]
-/// first-write collision rules. Client messages, Flight metadata, logs and
-/// query stats derive their outputs from these typed values rather than
-/// re-parsing native numbers from strings.
-/// Typed byte counts for a memory failure preserved across adapter boundaries.
-///
-/// Native and direct cuDF paths populate these fields directly from typed
-/// snapshots without string round-tripping; raw string facts added via
-/// `with_fact` are validated once on ingestion. Operation identifiers stay in
-/// [`Facts`] so errors without byte counts avoid allocating [`ErrorDetails`].
+/// Native and cuDF snapshots can supply different subsets of these counts.
+/// For string values added through [`Error::with_fact`], [`Facts`] keeps the
+/// first value for each key. If it fails to parse as a `u64`, the count stays
+/// absent even when a later duplicate is numeric. Operation identifiers stay
+/// in [`Facts`] so they alone require no [`ErrorDetails`] allocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MemoryDiagnostics {
     pub(crate) requested_allocation_bytes: Option<u64>,

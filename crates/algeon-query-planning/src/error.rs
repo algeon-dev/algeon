@@ -114,8 +114,8 @@ pub enum QueryErrorCode {
     RapidsInvariantViolation,
     /// The native admission controller could not reserve requested memory.
     ///
-    /// Represents a temporary resource condition driving retry or backoff
-    /// decisions, separate from cuDF allocator failures.
+    /// The temporary status alone does not justify backoff. Consult the
+    /// sealed attempt report for recovery advice.
     MemoryReservationFailed,
     /// The service admission layer rejected the query because shared bounded
     /// capacity is saturated.

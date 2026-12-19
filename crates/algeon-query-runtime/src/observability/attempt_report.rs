@@ -1165,8 +1165,8 @@ impl AttemptTerminalCommit {
 pub enum AttemptRetryRecovery {
     /// The attempt succeeded and requires no further recovery action.
     NoRetryNeeded,
-    /// The attempt was cancelled, dropped, or panicked; do not retry it from
-    /// this report.
+    /// The attempt was cancelled, dropped or panicked, or the failed device
+    /// was quarantined and no eligible alternate device was available.
     DoNotRetry,
     /// Retry may be considered only after bounded capacity evidence supports
     /// waiting for the service to drain.
@@ -1177,7 +1177,9 @@ pub enum AttemptRetryRecovery {
     /// Retry may be considered only on another eligible device after the
     /// failed device has been retained in quarantine.
     RetryAnotherEligibleDevice,
-    /// The backend must recover before a new attempt can be considered.
+    /// Recover the backend before submitting another request. This takes
+    /// precedence over every attempt outcome, including success. Keep the
+    /// result of a successful attempt.
     RecoverBackend,
     /// The bounded terminal report cannot truthfully recommend recovery.
     Indeterminate,
@@ -1243,12 +1245,13 @@ impl AttemptRetryPrerequisite {
     }
 }
 
-/// One bounded retry/recovery recommendation sealed with an attempt report.
+/// A recovery action and its prerequisite.
 ///
 /// Each [`AttemptRetryRecovery`] determines a single closed
 /// [`AttemptRetryPrerequisite`]. Read the pair with [`Self::recovery`] and
 /// [`Self::prerequisite`]. Wire representations carry both fields and reject
-/// inconsistent pairs during deserialization.
+/// inconsistent pairs during deserialization. For a specific attempt, use
+/// the advice in the sealed [`QueryAttemptReport::retry_advice`] field.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AttemptRetryAdvice {
     recovery: AttemptRetryRecovery,
@@ -1285,13 +1288,13 @@ impl<'de> Deserialize<'de> for AttemptRetryAdvice {
 }
 
 impl AttemptRetryAdvice {
-    /// Constructs sealed retry advice from its recovery action and canonical
-    /// prerequisite.
+    /// Derives the prerequisite from the supplied recovery action. This
+    /// constructor does not check the evidence for an attempt.
     pub const fn from_recovery(recovery: AttemptRetryRecovery) -> Self {
         Self { recovery }
     }
 
-    /// Recovery action supported by the terminal evidence.
+    /// Returns the recovery action.
     pub const fn recovery(self) -> AttemptRetryRecovery {
         self.recovery
     }
@@ -1315,7 +1318,7 @@ impl AttemptRetryAdvice {
         Self::from_recovery(AttemptRetryRecovery::NoRetryNeeded)
     }
 
-    /// Returns the terminal control recommendation with no recovery prerequisite.
+    /// Returns a recommendation to stop retrying.
     pub const fn do_not_retry() -> Self {
         Self::from_recovery(AttemptRetryRecovery::DoNotRetry)
     }
