@@ -3,12 +3,11 @@ use std::{fmt::Write, sync::Arc};
 use datafusion::prelude::SessionConfig;
 
 use super::{
-    CandidateOutcomeKind, ExecutionPlan, FinalPlanDisposition, MetricsSet, NATIVE_TPCDS_PARITY_TSV_COLUMNS,
-    NATIVE_TPCDS_PARITY_TSV_HEADER, NativeDataFusionExecutionMetrics, NativeDataFusionRuntimeOutcome,
-    NativePlanningDiagnostics, NativePlanningFailure, ParityCompareOptions, ParityRowOrdering, RecordBatch, SchemaRef,
-    StatisticalAggregateExecutionMode, TsvRow, WorkloadDatasetMetadata, compare_record_batches_with_options,
-    fingerprint_batches, post_native_plan_coverage, sql_row_ordering, stable_tsv_field, unsupported_category,
-    write_workload_dataset_metadata,
+    CandidateOutcomeKind, ExecutionPlan, FinalPlanDisposition, MetricsSet, NATIVE_TPCDS_PARITY_TSV_HEADER,
+    NativeDataFusionExecutionMetrics, NativeDataFusionRuntimeOutcome, NativePlanningDiagnostics, NativePlanningFailure,
+    ParityCompareOptions, ParityRowOrdering, RecordBatch, SchemaRef, StatisticalAggregateExecutionMode, TsvRow,
+    WorkloadDatasetMetadata, compare_record_batches_with_options, fingerprint_batches, post_native_plan_coverage,
+    sql_row_ordering, stable_tsv_field, unsupported_category, write_workload_dataset_metadata,
 };
 use crate::report::CandidateOutcome;
 
@@ -174,8 +173,6 @@ pub struct NativeTpcdsParityRow {
 }
 
 impl TsvRow for NativeTpcdsParityRow {
-    const COLUMNS: &'static [&'static str] = NATIVE_TPCDS_PARITY_TSV_COLUMNS;
-
     fn fields(&self) -> Vec<String> {
         vec![
             self.query_id.clone(),
@@ -404,7 +401,6 @@ impl NativeTpcdsParityReport {
             let _ = writeln!(output, "# cpu_batch_size={batch_size}");
         }
         write_workload_dataset_metadata(&mut output, self.workload_dataset.as_ref());
-        debug_assert_eq!(NativeTpcdsParityRow::COLUMNS.join("\t"), NATIVE_TPCDS_PARITY_TSV_HEADER);
         output.push_str(NATIVE_TPCDS_PARITY_TSV_HEADER);
         output.push('\n');
         for row in &self.rows {
@@ -421,11 +417,6 @@ fn format_optional_usize(value: Option<usize>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tpcds_parity_row_contract_header_matches_public_constant() {
-        assert_eq!(NativeTpcdsParityRow::COLUMNS.join("\t"), NATIVE_TPCDS_PARITY_TSV_HEADER);
-    }
 
     #[test]
     fn tpcds_parity_row_fields_match_columns() {
@@ -454,7 +445,7 @@ mod tests {
             native_retry_count: None,
             native_runtime_failure: None,
         };
-        assert_eq!(row.fields().len(), NativeTpcdsParityRow::COLUMNS.len());
+        assert_eq!(row.fields().len(), NATIVE_TPCDS_PARITY_TSV_HEADER.split('\t').count());
         assert_eq!(
             row.to_tsv_line(),
             "q01\tsucceeded\tsucceeded\tnot_supported\tunsupported_operator\toperator_join\tdatafusion\t0\t0\tfalse\tnot_started\tnative_rejected\tnone\t0\tnone\t0\tnone\tnone\tnone\tnot_applicable\tnot_configured\tnot_compared\tnone\tnone\tnone\tnone\tnone\tnone"

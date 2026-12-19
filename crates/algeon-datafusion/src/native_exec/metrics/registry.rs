@@ -40,23 +40,20 @@ macro_rules! register_metric {
 }
 
 macro_rules! define_registry {
-    ($( $field:ident => $name:literal: $kind:ident, )*) => {
+    ($( $field:ident: $kind:ident $(($($source:ident)+))?, )*) => {
         #[derive(Debug, Clone)]
-        // Fields are written through `AlgeonNativeMetrics: Deref<Target = NativeMetricRegistry>`
-        // from the descriptor recording macros. Keep the full ordered registry even when the
-        // active plan paths leave some fields unread.
         #[expect(
             dead_code,
-            reason = "fields are recorded via macro and subset of metric fields may be unread depending on active plan paths"
+            reason = "labelled rows register a summary handle but write to per-label counters"
         )]
-        pub(crate) struct NativeMetricRegistry {
+        pub(super) struct NativeMetricRegistry {
             $(pub(super) $field: metric_storage_type!($kind),)*
         }
 
         impl NativeMetricRegistry {
             pub(super) fn register(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
                 Self {
-                    $($field: register_metric!(metrics, partition, $name, $kind),)*
+                    $($field: register_metric!(metrics, partition, stringify!($field), $kind),)*
                 }
             }
         }

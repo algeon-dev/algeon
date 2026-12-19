@@ -14,15 +14,13 @@ use query_planning::correlation::{QueryId, TraceId};
 
 use super::{
     AttemptReportSealProvider, BudgetWindow, BudgetWindowPeaks, CleanupFailureSummary, DeferredRuntimeObservationSeal,
-    LiveRuntimeObservationSnapshot, MetricsCaptureMode, MetricsCompleteness, OsSourceLocationDigestKeyProvider,
-    PlanExecutionId, PlanExecutionMetrics, QueryMetrics, QueryMetricsCheckpoint, RUNTIME_OBSERVATION_JSONL_SCHEMA,
-    RuntimeClockDomain, RuntimeEventContext, RuntimeObservationClock, RuntimeObservationConfig,
-    RuntimeObservationHandle, RuntimeObservationLimits, RuntimeObservationLossReason, RuntimeObservationManifest,
-    RuntimeObservationPayload, RuntimeObservationRecordClass, RuntimeObservationRecordDisposition,
-    RuntimeObservationRecorderState, RuntimeObservationSealObserver, RuntimeObservationSessionInner,
-    RuntimeSourceLocationId, RuntimeTerminalOutcome, RuntimeTopologyRecord, SealedRuntimeObservationSnapshot,
-    SourceLocationDigestKeyProvider, SourceLocationDigestKeyState, SourceLocationDigestKeyUnavailable, SourceReadFact,
-    SourceReadRuntimeMetrics, SystemRuntimeObservationClock,
+    LiveRuntimeObservationSnapshot, MetricsCaptureMode, MetricsCompleteness, PlanExecutionId, PlanExecutionMetrics,
+    QueryMetrics, QueryMetricsCheckpoint, RUNTIME_OBSERVATION_JSONL_SCHEMA, RuntimeClockDomain, RuntimeEventContext,
+    RuntimeObservationClock, RuntimeObservationConfig, RuntimeObservationHandle, RuntimeObservationLimits,
+    RuntimeObservationLossReason, RuntimeObservationManifest, RuntimeObservationPayload, RuntimeObservationRecordClass,
+    RuntimeObservationRecordDisposition, RuntimeObservationRecorderState, RuntimeObservationSealObserver,
+    RuntimeObservationSessionInner, RuntimeSourceLocationId, RuntimeTerminalOutcome, RuntimeTopologyRecord,
+    SealedRuntimeObservationSnapshot, SourceLocationDigestKey, SourceReadFact, SourceReadRuntimeMetrics,
 };
 use crate::{
     metrics::BoundaryMetrics,
@@ -54,8 +52,6 @@ const DETAIL_CLASSES: [RuntimeObservationRecordClass; 5] = [
 ];
 
 impl RuntimeObservationHandle {
-    /// Creates a query-bound session using a system monotonic clock.
-    ///
     /// A disabled config still allocates the session. Trace capture is off,
     /// and the query's metrics reduction continues. Only [`Self::disabled`]
     /// produces a session with no recorder at all.
@@ -63,31 +59,8 @@ impl RuntimeObservationHandle {
         query_id: impl Into<QueryId>,
         trace_id: Option<TraceId>,
         config: RuntimeObservationConfig,
-    ) -> Self {
-        Self::with_clock(query_id, trace_id, config, Arc::new(SystemRuntimeObservationClock::new()))
-    }
-
-    pub(super) fn with_clock(
-        query_id: impl Into<QueryId>,
-        trace_id: Option<TraceId>,
-        config: RuntimeObservationConfig,
         clock: Arc<dyn RuntimeObservationClock>,
-    ) -> Self {
-        Self::with_clock_and_source_location_digest_key(
-            query_id,
-            trace_id,
-            config,
-            clock,
-            &OsSourceLocationDigestKeyProvider,
-        )
-    }
-
-    pub(super) fn with_clock_and_source_location_digest_key(
-        query_id: impl Into<QueryId>,
-        trace_id: Option<TraceId>,
-        config: RuntimeObservationConfig,
-        clock: Arc<dyn RuntimeObservationClock>,
-        source_location_digest_key_provider: &dyn SourceLocationDigestKeyProvider,
+        source_location_digest_key: Option<SourceLocationDigestKey>,
     ) -> Self {
         let manifest = RuntimeObservationManifest {
             schema: RUNTIME_OBSERVATION_JSONL_SCHEMA.to_string(),
@@ -97,26 +70,11 @@ impl RuntimeObservationHandle {
             clock_domain: RuntimeClockDomain::HostMonotonic,
             limits: config.limits(),
         };
-        let (source_location_digest_key, state) = match source_location_digest_key_provider.source_location_digest_key()
-        {
-            Ok(key) => (
-                SourceLocationDigestKeyState::Available(key),
-                RuntimeObservationRecorderState { next_sequence: 1, ..Default::default() },
-            ),
-            Err(SourceLocationDigestKeyUnavailable) => {
-                let mut dropped_by_reason = BTreeMap::new();
-                dropped_by_reason.insert(RuntimeObservationLossReason::SourceLocationKeyUnavailable, 1);
-                (
-                    SourceLocationDigestKeyState::Unavailable,
-                    RuntimeObservationRecorderState {
-                        next_sequence: 1,
-                        dropped_by_reason,
-                        degraded: true,
-                        ..Default::default()
-                    },
-                )
-            },
-        };
+        let mut state = RuntimeObservationRecorderState { next_sequence: 1, ..Default::default() };
+        if source_location_digest_key.is_none() {
+            state.degraded = true;
+            state.dropped_by_reason.insert(RuntimeObservationLossReason::SourceLocationKeyUnavailable, 1);
+        }
         Self {
             config,
             inner: Some(Arc::new(RuntimeObservationSessionInner {
@@ -181,7 +139,7 @@ impl RuntimeObservationHandle {
 
     /// Returns a keyed, query-scoped source-location identity when recording is enabled.
     pub fn source_location_id(&self, value: &str) -> Option<RuntimeSourceLocationId> {
-        self.trace_inner().and_then(|inner| inner.source_location_digest_key.source_location_id(value))
+        self.trace_inner()?.source_location_digest_key.as_ref().map(|key| key.source_location_id(value))
     }
 
     /// Lazily constructs and records a query-level event.

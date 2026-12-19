@@ -25,12 +25,7 @@ mod owner;
 mod session;
 mod state;
 
-#[cfg(any(test, feature = "test-hooks"))]
-use digest::TestSourceLocationDigestKeyProvider;
-use digest::{
-    OsSourceLocationDigestKeyProvider, SourceLocationDigestKeyProvider, SourceLocationDigestKeyState,
-    SourceLocationDigestKeyUnavailable,
-};
+use digest::SourceLocationDigestKey;
 #[cfg(test)]
 pub(crate) use owner::RuntimeObservationDeliveryGate;
 use owner::RuntimeObservationDeliveryGuard;

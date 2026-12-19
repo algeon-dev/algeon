@@ -8,11 +8,7 @@ use query_runtime::{
     observability::{LakehouseCacheFillEventSnapshot, RuntimeObservationConfig},
 };
 
-use super::{
-    AlgeonNativeMetrics, NATIVE_ALGEON_DATAFUSION_METRIC_NAMES, NativeMetricsCapture,
-    contract::{NATIVE_ALGEON_METRIC_DESCRIPTORS, NativeMetricKind},
-    record::NATIVE_ALGEON_RECORDING_DESCRIPTORS,
-};
+use super::{AlgeonNativeMetrics, NATIVE_ALGEON_DATAFUSION_METRIC_NAMES, NativeMetricsCapture};
 use crate::{native_exec::admission::QueryAdmissionFacts, native_report::NativeDataFusionExecutionMetrics};
 
 #[test]
@@ -33,37 +29,21 @@ fn ordered_descriptors_drive_names_registration_and_legacy_categories() {
         "host_pin_time",
     ];
 
-    let descriptor_names =
-        NATIVE_ALGEON_METRIC_DESCRIPTORS.iter().map(|descriptor| descriptor.name).collect::<Vec<_>>();
-    assert_eq!(descriptor_names, NATIVE_ALGEON_DATAFUSION_METRIC_NAMES);
-
-    let recording_names = NATIVE_ALGEON_RECORDING_DESCRIPTORS.iter().map(|(name, _)| *name).collect::<Vec<_>>();
-    assert_eq!(recording_names, NATIVE_ALGEON_DATAFUSION_METRIC_NAMES);
-
     let metrics_set = ExecutionPlanMetricsSet::new();
     let _native_metrics = AlgeonNativeMetrics::new(&metrics_set, 0);
     let registered = metrics_set.clone_inner();
 
-    for descriptor in NATIVE_ALGEON_METRIC_DESCRIPTORS {
-        let legacy_kind = if TIMER_NAMES.contains(&descriptor.name) {
-            NativeMetricKind::Timer
-        } else if descriptor.name.ends_with("_bytes_observed") {
-            NativeMetricKind::Rows
-        } else if descriptor.name.contains("bytes") {
-            NativeMetricKind::Bytes
+    for &name in NATIVE_ALGEON_DATAFUSION_METRIC_NAMES {
+        let expected_category = if TIMER_NAMES.contains(&name) {
+            MetricCategory::Timing
+        } else if name.contains("bytes") && !name.ends_with("_bytes_observed") {
+            MetricCategory::Bytes
         } else {
-            NativeMetricKind::Rows
+            MetricCategory::Rows
         };
-        assert_eq!(descriptor.kind, legacy_kind, "category drift for {}", descriptor.name);
-
-        let matching = registered.iter().filter(|metric| metric.value().name() == descriptor.name).collect::<Vec<_>>();
-        assert_eq!(matching.len(), 1, "{} must be registered exactly once", descriptor.name);
-        let expected_category = match descriptor.kind {
-            NativeMetricKind::Rows => MetricCategory::Rows,
-            NativeMetricKind::Bytes => MetricCategory::Bytes,
-            NativeMetricKind::Timer => MetricCategory::Timing,
-        };
-        assert_eq!(matching[0].metric_category(), Some(expected_category), "{} category", descriptor.name);
+        let matching = registered.iter().filter(|metric| metric.value().name() == name).collect::<Vec<_>>();
+        assert_eq!(matching.len(), 1, "{name} must be registered exactly once");
+        assert_eq!(matching[0].metric_category(), Some(expected_category), "{name} category");
     }
 }
 

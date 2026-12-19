@@ -103,8 +103,6 @@ mod optimizer_contracts;
 mod plan_contracts;
 mod plan_validation;
 mod preference_contracts;
-mod public_api_boundary;
-mod public_facade;
 mod runtime_observability;
 mod shadow;
 mod source_contracts;

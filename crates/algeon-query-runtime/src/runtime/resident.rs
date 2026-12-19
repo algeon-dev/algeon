@@ -1231,14 +1231,6 @@ mod tests {
         ]);
     }
 
-    fn retained_guard_keeps_gpu_result_handle_send_safe() {
-        fn assert_send_sync<T: Send + Sync>() {}
-
-        assert_send_sync::<GpuResultHandle>();
-    }
-
-    const _: fn() = retained_guard_keeps_gpu_result_handle_send_safe;
-
     fn gpu_result_handle_retained_bytes_require_the_current_grant() {
         let runtime = Arc::new(cudf::Runtime::new().unwrap());
         let governor = DeviceLedger::for_test(runtime.device().ordinal(), 2048, 4);

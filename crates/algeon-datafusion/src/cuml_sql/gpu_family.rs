@@ -4,12 +4,14 @@ use datafusion::{catalog::Session, common::DataFusionError};
 use serde_json::{Map, Value, json};
 
 use super::{
-    CUML_OPERATION_REGISTRY, CumlLogicalNode, CumlOperation, GpuOptionKind, MlRelationRole,
+    CUML_OPERATION_REGISTRY, CumlLogicalNode, CumlOperation, CumlOperationDescriptor, CumlOutputContract,
+    GpuOptionKind, MlRelationRole,
     model_store::{
         CumlModelStore, MODEL_ROOT_UNCONFIGURED, MODEL_ROOT_UNCONFIGURED_MESSAGE, MODELS_ROOT_OPTION,
         bind_operation_model, require_model_store,
     },
     options::{dense_relation_function, validate_options},
+    registry::ml_algorithm,
 };
 use crate::gpu_functions::{
     GpuCallProblem, GpuCallProblems, GpuCallRequest, GpuCallValidation, GpuFunctionAvailability, GpuFunctionDescriptor,
@@ -45,7 +47,7 @@ impl GpuFunctionFamily for CumlGpuFunctionFamily {
     fn descriptors(&self) -> Vec<GpuFunctionDescriptor> {
         CUML_OPERATION_REGISTRY
             .iter()
-            .map(|entry| descriptor_for_operation(entry.operation, self.operation_availability(entry.operation)))
+            .map(|entry| descriptor_for_operation(entry, self.operation_availability(entry.operation)))
             .collect()
     }
 
@@ -68,11 +70,12 @@ impl GpuFunctionFamily for CumlGpuFunctionFamily {
                 request.normalized_json(),
             );
         };
+        let operation_name = ml_algorithm(operation).as_str();
         let availability = self.operation_availability(operation);
         if !availability.is_available() {
             let reason = availability.unavailable_reason().expect("unavailable cuML functions have a reason");
             let model_root_unconfigured = reason == MODEL_ROOT_UNCONFIGURED;
-            let mut details = json!({"provider": "cuml", "operation": operation.as_name(), "availability": {"available": false, "reason": reason}});
+            let mut details = json!({"provider": "cuml", "operation": operation_name, "availability": {"available": false, "reason": reason}});
             if model_root_unconfigured {
                 details["required_option"] = json!(MODELS_ROOT_OPTION);
             }
@@ -97,7 +100,8 @@ impl GpuFunctionFamily for CumlGpuFunctionFamily {
         let mut problems = GpuCallProblems::default();
         let mut inputs = Vec::new();
         let mut relation_details = Map::new();
-        for role in operation.descriptor().relation_roles {
+        let descriptor = operation.descriptor();
+        for role in descriptor.relation_roles {
             let role_name = role.as_str();
             let relation = request.relations.get(role_name).expect("common catalog validates relation roles");
             match resolve_schema_only_input(session, &relation.table, relation.reference.clone()).await {
@@ -113,13 +117,13 @@ impl GpuFunctionFamily for CumlGpuFunctionFamily {
                     problems.push(GpuCallProblem {
                         code: "table_not_found".to_string(),
                         message,
-                        details: json!({"provider": "cuml", "operation": operation.as_name(), "relations": relation_details.clone(), "path": format!("relations.{role_name}"), "relation_role": role_name}),
+                        details: json!({"provider": "cuml", "operation": operation_name, "relations": relation_details, "path": format!("relations.{role_name}"), "relation_role": role_name}),
                     });
                 },
             }
         }
         let relations_resolved = problems.is_empty();
-        let base = json!({"provider": "cuml", "operation": operation.as_name(), "relations": relation_details});
+        let base = json!({"provider": "cuml", "operation": operation_name, "relations": relation_details});
         let bindings = if relations_resolved {
             function.relation_bindings(&inputs).map_err(|errors| {
                 for error in errors {
@@ -171,7 +175,7 @@ impl GpuFunctionFamily for CumlGpuFunctionFamily {
         let mut normalized = request.clone();
         normalized.options = Value::Object(node.validated_options().value_options().clone());
         let mut details = base;
-        details["output_contract"] = json!(output_contract(operation));
+        details["output_contract"] = json!(output_contract(descriptor.output_contract));
         details["validated_options"] = normalized.options.clone();
         GpuCallValidation {
             valid: true,
@@ -187,14 +191,17 @@ impl GpuFunctionFamily for CumlGpuFunctionFamily {
     }
 }
 
-fn descriptor_for_operation(operation: CumlOperation, availability: GpuFunctionAvailability) -> GpuFunctionDescriptor {
-    let descriptor = operation.descriptor();
+fn descriptor_for_operation(
+    descriptor: &CumlOperationDescriptor,
+    availability: GpuFunctionAvailability,
+) -> GpuFunctionDescriptor {
+    let operation = descriptor.operation;
+    let supervised = descriptor.relation_roles.contains(&MlRelationRole::Training);
+    let elements = descriptor.vector_element_support.iter().map(|element| element.as_str()).collect::<Vec<_>>();
+    let element_types = elements.join(" or ");
+    let features = if supervised { "Every non-id, non-label field" } else { "Every non-id field" };
+    let list_field = if supervised { "The only non-id, non-label field" } else { "The only non-id field" };
     let relation_roles = descriptor.relation_roles.iter().map(|role| {
-        let supervised = matches!(descriptor.operation, CumlOperation::LogisticRegression | CumlOperation::RandomForestClassifier | CumlOperation::RandomForestRegressor);
-        let elements = descriptor.vector_element_support.iter().map(|element| element.as_str()).collect::<Vec<_>>();
-        let element_types = elements.join(" or ");
-        let features = if supervised { "Every non-id, non-label field" } else { "Every non-id field" };
-        let list_field = if supervised { "The only non-id, non-label field" } else { "The only non-id field" };
         let mut fields = json!({
             "id": {"required": true, "null_values": NULL_VALUES_CONTRACT, "data_types": ["Int32", "Int64", "Utf8", "LargeUtf8", "Utf8View"]},
             "features": {"null_values": NULL_VALUES_CONTRACT, "element_types": elements,
@@ -241,12 +248,7 @@ fn descriptor_for_operation(operation: CumlOperation, availability: GpuFunctionA
         | CumlOperation::RandomForestClassifier
         | CumlOperation::RandomForestRegressor => json!({}),
     };
-    let relations = if matches!(
-        operation,
-        CumlOperation::LogisticRegression
-            | CumlOperation::RandomForestClassifier
-            | CumlOperation::RandomForestRegressor
-    ) {
+    let relations = if supervised {
         json!({"training": {"table": "training_vectors"}, "predict": {"table": "predict_vectors"}})
     } else {
         json!({"input": {"table": "input_vectors"}})
@@ -272,7 +274,7 @@ fn descriptor_for_operation(operation: CumlOperation, availability: GpuFunctionA
         relation_roles: Value::Array(relation_roles),
         argument_descriptions: Value::Array(argument_descriptions),
         options_schema,
-        result_schemas: json!({"output_contract": output_contract(operation), "fields": fields}),
+        result_schemas: json!({"output_contract": output_contract(descriptor.output_contract), "fields": fields}),
         validation_request_schema,
         examples: json!([{"quickstart": {"display_name": descriptor.display_name, "use_this_when": descriptor.use_this_when, "sql": descriptor.quickstart_sql},
             "validation": {"function_name": descriptor.sql_function_name, "call": {"relations": relations, "options": options}}}]),
@@ -281,31 +283,12 @@ fn descriptor_for_operation(operation: CumlOperation, availability: GpuFunctionA
     }
 }
 
-fn output_contract(operation: CumlOperation) -> &'static str {
-    match operation {
-        CumlOperation::Tsvd => "components",
-        CumlOperation::Hdbscan => "hdbscan_clusters",
-        CumlOperation::Umap => "embedding",
-        CumlOperation::LogisticRegression
-        | CumlOperation::RandomForestClassifier
-        | CumlOperation::RandomForestRegressor => "predictions",
-        CumlOperation::ForestPredict => "forest_prediction",
-    }
-}
-
-trait CumlOperationName {
-    fn as_name(&self) -> &'static str;
-}
-impl CumlOperationName for CumlOperation {
-    fn as_name(&self) -> &'static str {
-        match self {
-            Self::Tsvd => "tsvd",
-            Self::Hdbscan => "hdbscan",
-            Self::Umap => "umap",
-            Self::LogisticRegression => "logistic_regression",
-            Self::RandomForestClassifier => "random_forest_classifier",
-            Self::RandomForestRegressor => "random_forest_regressor",
-            Self::ForestPredict => "forest_predict",
-        }
+fn output_contract(contract: CumlOutputContract) -> &'static str {
+    match contract {
+        CumlOutputContract::Components => "components",
+        CumlOutputContract::HdbscanClusters => "hdbscan_clusters",
+        CumlOutputContract::Embedding => "embedding",
+        CumlOutputContract::Predictions => "predictions",
+        CumlOutputContract::ForestPrediction => "forest_prediction",
     }
 }

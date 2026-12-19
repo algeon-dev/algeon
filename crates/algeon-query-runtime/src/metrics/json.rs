@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use query_planning::correlation::{PlanNodeId, QueryId, TraceId};
 use serde_json::{Map, Value, json};
 
@@ -99,9 +97,9 @@ impl QueryMetrics {
             "device_to_host_materialized_bytes" => json!(self.boundary.device_to_host_materialized_bytes),
             "device_to_device_copies" => json!(self.boundary.device_to_device_copies),
             "device_to_device_copied_bytes" => json!(self.boundary.device_to_device_copied_bytes),
-            "max_task_observed_peak_bytes" => optional_u64_json(self.max_task_observed_peak_bytes),
+            "max_task_observed_peak_bytes" => json!(self.max_task_observed_peak_bytes),
             "max_task_observed_peak_bytes_observed" => json!(self.max_task_observed_peak_bytes.is_some()),
-            "max_task_retained_bytes" => optional_u64_json(self.max_task_retained_bytes),
+            "max_task_retained_bytes" => json!(self.max_task_retained_bytes),
             "max_task_retained_bytes_observed" => json!(self.max_task_retained_bytes.is_some()),
             "native_graph_claim_calibration_rows" => json!(self.graph_claim_calibration_rows.len()),
             "native_graph_runtime_rows" => json!(self.graph_algorithm_runtime_rows.len()),
@@ -110,10 +108,10 @@ impl QueryMetrics {
             "native_plan_task_mapping_rows" => json!(self.plan_task_mappings().len()),
             "native_dynamic_filter_runtime_rows" => json!(self.dynamic_filter_runtime_rows.len()),
             "native_source_read_runtime_rows" => json!(self.source_read_runtime_rows.len()),
-            "peak_device_memory_bytes" => optional_u64_json(self.peak_device_memory_bytes),
-            "resident_dataframe_peak_bytes" => optional_u64_json(self.resident_dataframe_peak_bytes),
+            "peak_device_memory_bytes" => json!(self.peak_device_memory_bytes),
+            "resident_dataframe_peak_bytes" => json!(self.resident_dataframe_peak_bytes),
             "resident_dataframe_peak_bytes_observed" => json!(self.resident_dataframe_peak_bytes.is_some()),
-            "allocator_high_water_bytes" => optional_u64_json(self.allocator_high_water_bytes),
+            "allocator_high_water_bytes" => json!(self.allocator_high_water_bytes),
             "allocator_high_water_bytes_observed" => json!(self.allocator_high_water_bytes.is_some()),
             "source_chunks_planned" => json!(self.source_chunks_planned),
             "source_chunks_attempted" => json!(self.source_chunks_attempted),
@@ -328,8 +326,8 @@ impl PlanTaskMapping {
     pub fn to_json(&self) -> Value {
         json!({
             "query_id": self.query_id.as_str(),
-            "plan_node_id": optional_plan_node_id(self.plan_node_id.as_ref()),
-            "compiled_task_id": optional_compiled_task_id(self.compiled_task_id.as_ref()),
+            "plan_node_id": self.plan_node_id.as_ref().map(PlanNodeId::as_str),
+            "compiled_task_id": self.compiled_task_id.as_ref().map(CompiledTaskId::as_str),
             "operator_kind": self.operator_kind,
             "datafusion_shape": self.datafusion_shape,
         })
@@ -435,7 +433,7 @@ impl JoinStrategyDecisionMetrics {
         json!({
             "query_id": optional_query_id(self.query_id.as_ref()),
             "node_id": self.node_id,
-            "facts": facts_json(&self.facts),
+            "facts": self.facts,
         })
     }
 }
@@ -446,7 +444,7 @@ impl AggregateStrategyDecisionMetrics {
         json!({
             "query_id": optional_query_id(self.query_id.as_ref()),
             "node_id": self.node_id,
-            "facts": facts_json(&self.facts),
+            "facts": self.facts,
         })
     }
 }
@@ -455,22 +453,6 @@ fn optional_query_id(value: Option<&QueryId>) -> Option<&str> {
     value.map(QueryId::as_str)
 }
 
-fn optional_plan_node_id(value: Option<&PlanNodeId>) -> Option<&str> {
-    value.map(PlanNodeId::as_str)
-}
-
-fn optional_compiled_task_id(value: Option<&CompiledTaskId>) -> Option<&str> {
-    value.map(CompiledTaskId::as_str)
-}
-
-fn optional_u64_json(value: Option<u64>) -> Value {
-    value.map_or(Value::Null, |value| json!(value))
-}
-
 fn duration_ns(value: std::time::Duration) -> u64 {
     value.as_nanos().min(u128::from(u64::MAX)) as u64
-}
-
-fn facts_json(facts: &BTreeMap<String, String>) -> Value {
-    json!(facts)
 }
