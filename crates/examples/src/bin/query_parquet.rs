@@ -23,8 +23,10 @@ async fn main() -> Result<()> {
 
     // Keep shutdown on the error path, after the session and streams leave scope.
     let result = run(&backend).await;
-    backend.close_and_wait_async(Duration::from_secs(30)).await?;
-    result
+    let shutdown = backend.close_and_wait_async(Duration::from_secs(30)).await;
+    result?;
+    shutdown?;
+    Ok(())
 }
 
 async fn run(backend: &GpuBackend) -> Result<()> {
