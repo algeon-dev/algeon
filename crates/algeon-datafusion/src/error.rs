@@ -49,9 +49,11 @@ use query_runtime::{
 
 pub(crate) mod client;
 mod code;
+mod failure;
 
 use code::code_for_native_error;
 pub use code::{ErrorCode, ErrorKind, ErrorStatus};
+pub use failure::{QueryFailure, QueryResult};
 /// Native-engine error types, so a caller can downcast
 /// [`Error::source_error`] to the `QueryError` this adapter linked without
 /// depending on `algeon-query-planning` itself. A direct dependency on a
@@ -205,8 +207,7 @@ pub trait DataFusionErrorExt {
 
 impl DataFusionErrorExt for DataFusionError {
     fn find_algeon_error(&self) -> Option<&Error> {
-        let mut visited_nodes = 0;
-        find_algeon_error_in(self, 0, &mut visited_nodes)
+        Error::find(self)
     }
 }
 
@@ -724,6 +725,15 @@ impl ErrorSourceDiagnostics {
 }
 
 impl Error {
+    /// Finds the first adapter error, including through application wrappers
+    /// and DataFusion collections. The same depth and node limits as
+    /// [`DataFusionErrorExt::find_algeon_error`] apply. `None` means the
+    /// search found no adapter identity within those limits.
+    pub fn find<'a>(error: &'a (dyn StdError + 'static)) -> Option<&'a Self> {
+        let mut visited_nodes = 0;
+        find_algeon_error_in(error, 0, &mut visited_nodes)
+    }
+
     /// Creates an adapter error with a stable operation id and message.
     ///
     /// `operation` should be a stable dotted identifier such as
@@ -1020,6 +1030,13 @@ impl Error {
     /// Returns the underlying source error when one was attached.
     pub fn source_error(&self) -> Option<&(dyn StdError + 'static)> {
         self.source.as_deref().map(|source| source as &(dyn StdError + 'static))
+    }
+
+    /// Native cause of a failure converted at the engine boundary, or `None`
+    /// for errors without an immediate native cause. Its context and raw facts
+    /// are for trusted in-process inspection only.
+    pub fn native_error(&self) -> Option<&QueryError> {
+        self.source_error()?.downcast_ref()
     }
 
     /// Renders every diagnostic field of this error on one line.

@@ -2,17 +2,9 @@
 
 use std::time::Duration;
 
-use algeon_datafusion::{
-    attempt::AttemptOptions,
-    backend::{AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, GpuMemoryOwnership},
-    cugraph_sql::CugraphSqlConfig,
-    planner::AlgeonGpuExecutionMode,
-    session::AlgeonSessionStateBuilderExt,
-};
+use algeon_datafusion::{AlgeonGpuBackend, AlgeonGpuExecutionMode, QueryOutput, cugraph_sql::CugraphSqlConfig};
 use anyhow::{Result, ensure};
 use arrow::util::pretty::print_batches;
-use datafusion::{execution::SessionStateBuilder, prelude::SessionContext};
-use futures::TryStreamExt;
 
 const SQL: &str = "
     SELECT p.title, r.value AS pagerank
@@ -23,9 +15,8 @@ const SQL: &str = "
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let device = AlgeonGpuDeviceConfig::new(AlgeonGpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
     let backend = AlgeonGpuBackend::builder()
-        .devices([device])
+        .with_exclusive_device(0)
         .with_execution_mode(AlgeonGpuExecutionMode::FunctionsOnly)
         .build()?;
 
@@ -35,11 +26,7 @@ async fn main() -> Result<()> {
 }
 
 async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
-    let state = backend
-        .install_on(SessionStateBuilder::new_with_default_features())?
-        .try_with_cugraph_sql(CugraphSqlConfig::default())?
-        .build();
-    let ctx = SessionContext::new_with_state(state);
+    let ctx = backend.session_builder().with_cugraph_sql(CugraphSqlConfig::default()).build()?;
     ctx.register_table(
         "pages",
         ctx.sql(
@@ -61,12 +48,8 @@ async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
         .into_view(),
     )?;
 
-    let attempt = backend.begin_attempt(AttemptOptions::default())?;
-    let completion = attempt.completion();
-    let result = async { attempt.sql(&ctx, SQL).await?.try_collect::<Vec<_>>().await }.await;
-    let report = completion.await;
+    let QueryOutput { batches, report } = backend.sql(&ctx, SQL).collect().await?;
     println!("execution={:?} outcome={:?}", report.disposition, report.outcome);
-    let batches = result?;
     ensure!(report.admission.is_some(), "PageRank must acquire GPU admission");
     print_batches(&batches)?;
     Ok(())

@@ -351,6 +351,13 @@ after the cleanup thread synchronizes it. Flight
 [connection loss](../integration/flight-sql-server.mdx#connection-loss) takes
 the same path through a per-statement token.
 
+The embedded `Query` API takes a completion receiver before planning.
+`collect` waits for publication on success or failure. `QueryStream` waits
+for publication before returning a failing item. `finish` consumes the
+stream, releasing unread output before the caller awaits completion.
+Setup and start errors precede attempt creation and have no report.
+See [DataFusion sessions](../integration/datafusion-session.mdx#execute-one-attempt-per-query).
+
 The attempt releases its grant once its outcome is terminal and no fragment is
 running. The end of one fragment's stream does not release the grant. Retained
 outputs and pending GPU work must settle before their resources can be reused.

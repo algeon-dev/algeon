@@ -34,6 +34,7 @@ use datafusion::{
     logical_expr::planner::RelationPlanner,
     physical_optimizer::{PhysicalOptimizerRule, optimizer::PhysicalOptimizer},
     physical_planner::ExtensionPlanner,
+    prelude::SessionContext,
 };
 
 pub use crate::gpu_query_planner::AlgeonQueryPlanner;
@@ -45,7 +46,7 @@ use crate::{
         CumlExtensionPlanner, CumlGpuFunctionFamily, CumlModelStore, CumlSqlConfig, cuml_relation_planner_with_store,
     },
     cuvs_sql::{CuvsExtensionPlanner, CuvsGpuFunctionFamily, cuvs_relation_planner},
-    error::{Error, ErrorCode},
+    error::{Error, ErrorCode, QueryResult},
     gpu_coverage::gpu_coverage_table_function,
     gpu_functions::{GpuFunctionAvailability, GpuFunctionCatalog, GpuFunctionFamily, install_gpu_function_family},
     native_exec::AlgeonNativeExecutionConfig,
@@ -76,6 +77,38 @@ const DATAFUSION_AGGREGATE_STATISTICS_RULE_NAME: &str = "aggregate_statistics";
 const DATAFUSION_POST_OPTIMIZATION_FILTER_PUSHDOWN_RULE_NAME: &str = "FilterPushdown(Post)";
 
 type PhysicalOptimizerRules = Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>;
+
+/// A backend-installed session with opt-in SQL families. Start with
+/// [`AlgeonGpuBackend::session_builder`](crate::AlgeonGpuBackend::session_builder).
+/// Registration runs in call order. The first error stops registration and
+/// is returned by [`Self::build`]. Keep the backend alive while using the session.
+#[must_use = "call build() to get the session or the first installation error"]
+pub struct SessionBuilder(pub(crate) DataFusionResult<SessionStateBuilder>);
+
+impl SessionBuilder {
+    /// Registers graph SQL. Repeating the same settings is harmless;
+    /// conflicting graph defaults fail installation.
+    pub fn with_cugraph_sql(self, config: CugraphSqlConfig) -> Self {
+        Self(self.0.and_then(|builder| builder.try_with_cugraph_sql(config)))
+    }
+
+    /// Registers vector SQL. Execution requires the `cuvs` feature.
+    pub fn with_cuvs_sql(self) -> Self {
+        Self(self.0.and_then(SessionStateBuilder::try_with_cuvs_sql))
+    }
+
+    /// Registers machine learning SQL. A configured model root must be an
+    /// existing directory. Use [`CumlSqlConfig::default`] for no model store.
+    pub fn with_cuml_sql(self, config: CumlSqlConfig) -> Self {
+        Self(self.0.and_then(|builder| builder.try_with_cuml_sql_config(config)))
+    }
+
+    /// Creates the context or returns the first setup failure. Setup runs
+    /// outside a query attempt, so a failure has no report.
+    pub fn build(self) -> QueryResult<SessionContext> {
+        Ok(SessionContext::new_with_state(self.0?.build()))
+    }
+}
 
 /// Extension methods for adding native GPU planning to a DataFusion session.
 pub trait AlgeonSessionStateBuilderExt {

@@ -9,3 +9,4 @@ mod cuvs_sql_tests;
 mod observability_facade_tests;
 
 mod policy_report_tests;
+mod query_failure_tests;

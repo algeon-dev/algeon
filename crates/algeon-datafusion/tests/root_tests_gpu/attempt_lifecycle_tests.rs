@@ -3,7 +3,8 @@
 use std::ops::Deref;
 
 use algeon_datafusion::{
-    attempt::{AttemptOptions, RuntimeObservationConfig},
+    Error, ErrorCode, QueryResult,
+    attempt::{AttemptOptions, AttemptRetryRecovery, RuntimeObservationConfig},
     backend::{
         AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, AlgeonGpuQueuePolicy, GpuDeviceMemoryLimit,
         GpuMemoryOwnership,
@@ -94,8 +95,7 @@ fn backend() -> BackendFixture {
 }
 
 fn context(backend: &AlgeonGpuBackend) -> SessionContext {
-    let state = backend.install_on(SessionStateBuilder::new_with_default_features()).expect("install backend").build();
-    SessionContext::new_with_state(state)
+    backend.session().expect("install backend")
 }
 
 /// A memory-source table never lowers to native execution, so a scan of it is
@@ -118,6 +118,91 @@ fn cpu_only_context(backend: &AlgeonGpuBackend) -> SessionContext {
     let table = MemTable::try_new(schema, vec![vec![batch]]).expect("mem table");
     ctx.register_table("cpu_rows", std::sync::Arc::new(table)).expect("register mem table");
     ctx
+}
+
+#[tokio::test]
+async fn query_errors_distinguish_rejected_starts_from_failed_planning() {
+    let backend = BackendFixture::new(Some(4), AlgeonGpuQueuePolicy::default());
+    let ctx = backend.session().unwrap();
+    let begun = backend.attempt_counters_snapshot().attempts_begun;
+    let unbound = SessionContext::new();
+    let foreign = unbound.sql("SELECT 1").await.unwrap();
+    for query in [backend.sql(&unbound, "SELECT 1"), backend.dataframe(foreign)] {
+        let failure = query.collect().await.unwrap_err();
+        assert_eq!(failure.code(), ErrorCode::InvalidConfiguration);
+        assert!(failure.report().is_none());
+    }
+    let invalid = backend.sql(&ctx, "SELECT 1").with_query_id(" ").collect().await.unwrap_err();
+    assert_eq!(invalid.code(), ErrorCode::InvalidRequest);
+    assert!(invalid.client_message().contains("query_id"));
+    assert!(invalid.to_string().contains("blank"));
+    assert_eq!(invalid.algeon_error().unwrap().native_error().unwrap().fact_value("field"), Some("query_id"));
+    assert!(invalid.retry_advice().is_none());
+    let options = AttemptOptions { trace_context: Some("sensitive".repeat(120)), ..Default::default() };
+    let trace = backend.sql(&ctx, "SELECT 1").with_options(options).collect().await.unwrap_err();
+    assert!(trace.client_message().contains("trace_context"));
+    assert!(trace.to_string().contains("1024"));
+    assert!(!format!("{trace:?} {}", trace.client_message()).contains("sensitive"));
+    assert_eq!(backend.attempt_counters_snapshot().attempts_begun, begun);
+
+    let failure = backend.sql(&ctx, "SELECT private_column").with_query_id("request-1").collect().await.unwrap_err();
+    assert_eq!(failure.code(), ErrorCode::FieldNotFound);
+    assert!(failure.algeon_error().is_none());
+    assert!(failure.client_message().contains("private_column"));
+    assert!(!format!("{failure} {failure:?}").contains("private_column"));
+    let report = failure.report().unwrap();
+    assert_eq!(report.query_id.as_ref().unwrap().as_str(), "request-1");
+    assert_eq!(report.disposition, AttemptDisposition::Unplanned);
+    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Failed { .. }));
+    assert_eq!(failure.retry_advice(), Some(report.retry_advice));
+    assert_eq!(backend.attempt_counters_snapshot().attempts_begun, begun + 1);
+    assert!(backend.take_abandoned_attempt_reports(4).is_empty());
+}
+
+#[tokio::test]
+async fn query_stream_seals_cancellation_and_early_finish_without_draining() -> QueryResult<()> {
+    let backend = backend();
+    let ctx = backend.session()?;
+    let expired = backend.sql(&ctx, "SELECT 1").with_deadline(std::time::Instant::now()).collect().await.unwrap_err();
+    assert_eq!(expired.algeon_error().unwrap().fact_value("reason"), Some("deadline_expired"));
+    assert_eq!(expired.retry_advice().unwrap().recovery, AttemptRetryRecovery::DoNotRetry);
+
+    let mut stream = backend.sql(&ctx, "SELECT 1 AS value").stream().await?;
+    assert_eq!(stream.schema().field(0).name(), "value");
+    stream.cancellation().cancel();
+    let failure = stream.next().await.unwrap().unwrap_err();
+    assert_eq!(Error::find(&failure).unwrap().code(), ErrorCode::Cancelled);
+    assert!(stream.next().await.is_none());
+    let report = stream.finish().await;
+    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Cancelled));
+    assert!(std::sync::Arc::ptr_eq(&report, failure.report().unwrap()));
+
+    let early = backend.sql(&ctx, "SELECT 1").stream().await?.finish().await;
+    assert!(matches!(early.outcome, RuntimeTerminalOutcome::Dropped));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_collection_keeps_the_native_grant_and_report_on_success_and_drain_failure() -> QueryResult<()> {
+    let backend = BackendFixture::new(Some(4), AlgeonGpuQueuePolicy::default());
+    let ctx = native_context(&backend).await;
+    let frame = ctx.sql("SELECT k, SUM(v) FROM native_rows GROUP BY k").await?;
+    let cap = 128 * 1024 * 1024;
+    let output = backend.dataframe(frame).with_query_cap_bytes(cap).collect().await?;
+    assert_eq!(output.batches.iter().map(|batch| batch.num_rows()).sum::<usize>(), 2);
+    assert_eq!(output.report.admission.as_ref().unwrap().grant_bytes, cap);
+    assert_eq!(output.report.capacity_disposition, AttemptCapacityDisposition::Released);
+    assert!(matches!(output.report.outcome, RuntimeTerminalOutcome::Succeeded));
+
+    let failure =
+        backend.sql(&ctx, "SELECT to_timestamp(k), SUM(v) FROM native_rows GROUP BY k").collect().await.unwrap_err();
+    let report = failure.report().unwrap();
+    assert_ne!(report.attempt_id, output.report.attempt_id);
+    assert!(matches!(report.outcome, RuntimeTerminalOutcome::Failed { .. }));
+    assert_eq!(report.disposition, AttemptDisposition::PartialNative);
+    assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
+    assert!(backend.take_abandoned_attempt_reports(4).is_empty());
+    Ok(())
 }
 
 #[tokio::test]

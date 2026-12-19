@@ -5,8 +5,8 @@
 //! them from here. The status message of a blocking plan element adds a pointer
 //! to `EXPLAIN GPU`, which the summary omits. Text of the failure kinds whose
 //! raw message stays on the server is replaced by a static message, and caller
-//! schema identifiers and native diagnostic text join only the wire text, never
-//! the logged one.
+//! schema identifiers and native diagnostic text join only the caller text,
+//! never the logged one. Embedded callers receive no Flight-specific pointers.
 
 use datafusion::common::DataFusionError;
 use query_planning::error::bytes_with_gib;
@@ -72,8 +72,17 @@ impl ClientMessage {
 const NATIVE_REQUIRED_REJECTION: &str = "native_required mode rejected a plan that needs DataFusion CPU: ";
 
 /// The texts the status boundary shows a query caller for `error`.
+#[cfg(any(feature = "server", test))]
 pub(crate) fn client_message(error: &Error) -> ClientMessage {
-    let mut logged = client_status_message(error);
+    render_message(error, MASKED_INTERNAL_ERROR_MESSAGE)
+}
+
+pub(super) fn embedded_message(error: &DataFusionError) -> String {
+    render_failure(error, FailedStatement::Other, "internal error while processing the query").1
+}
+
+fn render_message(error: &Error, internal_message: &str) -> ClientMessage {
+    let mut logged = client_status_message(error, internal_message);
     let status =
         client_native_message(error, &logged).map_or_else(|| logged.clone(), |native| format!("{logged}: {native}"));
     let detail = client_actionable_kind(error).then(|| error.client_detail()).flatten();
@@ -122,11 +131,19 @@ fn client_native_message<'a>(error: &'a Error, status: &str) -> Option<&'a str> 
 /// The code and the text a query caller sees when `error` fails a statement.
 /// The text is the Flight status message without its pointer to `EXPLAIN GPU`.
 pub(crate) fn client_failure(error: &DataFusionError, statement: FailedStatement) -> (ErrorCode, String) {
-    if let Some(adapter) = error.find_algeon_error() {
-        return (adapter.code(), client_message(adapter).text);
-    }
-    let foreign = datafusion_failure(error, FOREIGN_FAILURE_OPERATION, statement);
-    (foreign.code(), client_message(&foreign).text)
+    render_failure(error, statement, MASKED_INTERNAL_ERROR_MESSAGE)
+}
+
+fn render_failure(error: &DataFusionError, statement: FailedStatement, internal_message: &str) -> (ErrorCode, String) {
+    let foreign;
+    let adapter = match error.find_algeon_error() {
+        Some(adapter) => adapter,
+        None => {
+            foreign = datafusion_failure(error, FOREIGN_FAILURE_OPERATION, statement);
+            &foreign
+        },
+    };
+    (adapter.code(), render_message(adapter, internal_message).text)
 }
 
 impl Error {
@@ -172,7 +189,7 @@ fn datafusion_text_is_client_text(code: ErrorCode) -> bool {
     )
 }
 
-fn datafusion_failure_sentence(code: ErrorCode) -> &'static str {
+pub(super) fn datafusion_failure_sentence(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::SqlParse => "the statement is not valid SQL",
         ErrorCode::FieldNotFound => "a referenced field is not in its relation",
@@ -214,7 +231,7 @@ pub(crate) fn datafusion_error_variant(error: &DataFusionError) -> &'static str 
     }
 }
 
-fn client_status_message(error: &Error) -> String {
+fn client_status_message(error: &Error, internal_message: &str) -> String {
     match error.code() {
         // The native layer supplies `remedy` with the parameters to change for the algorithm.
         ErrorCode::AlgorithmDidNotConverge => format!(
@@ -287,7 +304,7 @@ fn client_status_message(error: &Error) -> String {
             ErrorKind::Execution | ErrorKind::DependencyFailure | ErrorKind::InvariantViolation | ErrorKind::Internal
         ) =>
         {
-            MASKED_INTERNAL_ERROR_MESSAGE.to_string()
+            internal_message.to_string()
         },
         _ => error.message().to_string(),
     }

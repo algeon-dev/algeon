@@ -10,6 +10,9 @@ pub use algeon_datafusion::attempt::AttemptCompletion
 pub use algeon_datafusion::attempt::AttemptDisposition
 pub use algeon_datafusion::attempt::AttemptId
 pub use algeon_datafusion::attempt::AttemptQueryId
+pub use algeon_datafusion::attempt::AttemptRetryAdvice
+pub use algeon_datafusion::attempt::AttemptRetryPrerequisite
+pub use algeon_datafusion::attempt::AttemptRetryRecovery
 pub use algeon_datafusion::attempt::AttemptTraceContext
 pub use algeon_datafusion::attempt::GraphMeasuredPeakRow
 pub use algeon_datafusion::attempt::QueryAttemptReport
@@ -105,6 +108,11 @@ pub fn algeon_datafusion::backend::AlgeonGpuBackend::probe_device_capacity(usize
 pub fn algeon_datafusion::backend::AlgeonGpuBackend::quarantine_device_for_qualification(&self, usize) -> algeon_datafusion::error::Result<query_runtime::runtime::query_service::service::api::DeviceQuarantineInjection>
 pub fn algeon_datafusion::backend::AlgeonGpuBackend::queue_policy(&self) -> &algeon_datafusion::backend::AlgeonGpuQueuePolicy
 pub fn algeon_datafusion::backend::AlgeonGpuBackend::same_backend(&self, &Self) -> bool
+pub fn algeon_datafusion::backend::AlgeonGpuBackend::session(&self) -> algeon_datafusion::QueryResult<datafusion::execution::context::SessionContext>
+pub fn algeon_datafusion::backend::AlgeonGpuBackend::session_builder(&self) -> algeon_datafusion::session::SessionBuilder
+impl algeon_datafusion::backend::AlgeonGpuBackend
+pub fn algeon_datafusion::backend::AlgeonGpuBackend::dataframe(&self, datafusion::dataframe::DataFrame) -> algeon_datafusion::query::Query<'_>
+pub fn algeon_datafusion::backend::AlgeonGpuBackend::sql<'a>(&'a self, &'a datafusion::execution::context::SessionContext, &'a str) -> algeon_datafusion::query::Query<'a>
 pub struct algeon_datafusion::backend::AlgeonGpuBackendBuilder
 impl algeon_datafusion::backend::AlgeonGpuBackendBuilder
 pub fn algeon_datafusion::backend::AlgeonGpuBackendBuilder::build(self) -> algeon_datafusion::error::Result<algeon_datafusion::backend::AlgeonGpuBackend>
@@ -112,6 +120,7 @@ pub fn algeon_datafusion::backend::AlgeonGpuBackendBuilder::devices(self, impl c
 pub fn algeon_datafusion::backend::AlgeonGpuBackendBuilder::queue_policy(self, algeon_datafusion::backend::AlgeonGpuQueuePolicy) -> Self
 pub fn algeon_datafusion::backend::AlgeonGpuBackendBuilder::validate(self) -> algeon_datafusion::error::Result<()>
 pub fn algeon_datafusion::backend::AlgeonGpuBackendBuilder::with_attempt_completion_queue_capacity(self, usize) -> Self
+pub fn algeon_datafusion::backend::AlgeonGpuBackendBuilder::with_exclusive_device(self, usize) -> Self
 pub fn algeon_datafusion::backend::AlgeonGpuBackendBuilder::with_execution_mode(self, algeon_datafusion::planner::AlgeonGpuExecutionMode) -> Self
 pub fn algeon_datafusion::backend::AlgeonGpuBackendBuilder::with_native_execution_config(self, algeon_datafusion::native_exec::AlgeonNativeExecutionConfig) -> Self
 pub fn algeon_datafusion::backend::AlgeonGpuBackendBuilder::with_optimizer_config(self, algeon_datafusion::planner::AlgeonNativeOptimizerConfig) -> Self
@@ -750,13 +759,13 @@ pub algeon_datafusion::error::ErrorCode::UnsupportedExpression
 pub algeon_datafusion::error::ErrorCode::UnsupportedOperator
 pub algeon_datafusion::error::ErrorCode::UnsupportedTableFeature
 pub algeon_datafusion::error::ErrorCode::UnsupportedType
-impl algeon_datafusion::error::ErrorCode
-pub const algeon_datafusion::error::ErrorCode::ALL: &'static [Self]
-pub const fn algeon_datafusion::error::ErrorCode::as_str(self) -> &'static str
-pub const fn algeon_datafusion::error::ErrorCode::kind(self) -> algeon_datafusion::error::ErrorKind
-pub const fn algeon_datafusion::error::ErrorCode::status(self) -> algeon_datafusion::error::ErrorStatus
-impl core::fmt::Display for algeon_datafusion::error::ErrorCode
-pub fn algeon_datafusion::error::ErrorCode::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl algeon_datafusion::ErrorCode
+pub const algeon_datafusion::ErrorCode::ALL: &'static [Self]
+pub const fn algeon_datafusion::ErrorCode::as_str(self) -> &'static str
+pub const fn algeon_datafusion::ErrorCode::kind(self) -> algeon_datafusion::ErrorKind
+pub const fn algeon_datafusion::ErrorCode::status(self) -> algeon_datafusion::ErrorStatus
+impl core::fmt::Display for algeon_datafusion::ErrorCode
+pub fn algeon_datafusion::ErrorCode::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub enum algeon_datafusion::error::ErrorKind
 pub algeon_datafusion::error::ErrorKind::Cancelled
 pub algeon_datafusion::error::ErrorKind::DependencyFailure
@@ -770,31 +779,33 @@ pub algeon_datafusion::error::ErrorKind::Planning
 pub algeon_datafusion::error::ErrorKind::ResourceExhausted
 pub algeon_datafusion::error::ErrorKind::Unauthenticated
 pub algeon_datafusion::error::ErrorKind::Unsupported
-impl algeon_datafusion::error::ErrorKind
-pub const fn algeon_datafusion::error::ErrorKind::as_str(self) -> &'static str
-impl core::fmt::Display for algeon_datafusion::error::ErrorKind
-pub fn algeon_datafusion::error::ErrorKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl algeon_datafusion::ErrorKind
+pub const fn algeon_datafusion::ErrorKind::as_str(self) -> &'static str
+impl core::fmt::Display for algeon_datafusion::ErrorKind
+pub fn algeon_datafusion::ErrorKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum algeon_datafusion::error::ErrorStatus
 pub algeon_datafusion::error::ErrorStatus::Permanent
 pub algeon_datafusion::error::ErrorStatus::Persistent
 pub algeon_datafusion::error::ErrorStatus::Temporary
-impl algeon_datafusion::error::ErrorStatus
-pub const fn algeon_datafusion::error::ErrorStatus::as_str(self) -> &'static str
-impl core::fmt::Display for algeon_datafusion::error::ErrorStatus
-pub fn algeon_datafusion::error::ErrorStatus::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl algeon_datafusion::ErrorStatus
+pub const fn algeon_datafusion::ErrorStatus::as_str(self) -> &'static str
+impl core::fmt::Display for algeon_datafusion::ErrorStatus
+pub fn algeon_datafusion::ErrorStatus::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct algeon_datafusion::error::Error
 impl algeon_datafusion::error::Error
 pub fn algeon_datafusion::error::Error::client_detail(&self) -> core::option::Option<&algeon_datafusion::error::ClientDetail>
-pub fn algeon_datafusion::error::Error::code(&self) -> algeon_datafusion::error::ErrorCode
+pub fn algeon_datafusion::error::Error::code(&self) -> algeon_datafusion::ErrorCode
 pub fn algeon_datafusion::error::Error::fact_value(&self, &str) -> core::option::Option<&str>
 pub fn algeon_datafusion::error::Error::facts(&self) -> &algeon_datafusion::error::Facts
+pub fn algeon_datafusion::error::Error::find<'a>(&'a (dyn core::error::Error + 'static)) -> core::option::Option<&'a Self>
 pub fn algeon_datafusion::error::Error::from_cudf(&'static str, impl core::convert::Into<alloc::string::String>, cudf::core::error::Error) -> Self
-pub fn algeon_datafusion::error::Error::kind(&self) -> algeon_datafusion::error::ErrorKind
+pub fn algeon_datafusion::error::Error::kind(&self) -> algeon_datafusion::ErrorKind
 pub fn algeon_datafusion::error::Error::message(&self) -> &str
-pub fn algeon_datafusion::error::Error::new(algeon_datafusion::error::ErrorCode, &'static str, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn algeon_datafusion::error::Error::native_error(&self) -> core::option::Option<&query_planning::error::QueryError>
+pub fn algeon_datafusion::error::Error::new(algeon_datafusion::ErrorCode, &'static str, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn algeon_datafusion::error::Error::operation(&self) -> &'static str
 pub fn algeon_datafusion::error::Error::source_error(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
-pub fn algeon_datafusion::error::Error::status(&self) -> algeon_datafusion::error::ErrorStatus
+pub fn algeon_datafusion::error::Error::status(&self) -> algeon_datafusion::ErrorStatus
 pub fn algeon_datafusion::error::Error::trusted_diagnostic(&self) -> alloc::string::String
 pub fn algeon_datafusion::error::Error::with_boxed_source(self, alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync + 'static)>) -> Self
 pub fn algeon_datafusion::error::Error::with_client_detail(self, algeon_datafusion::error::ClientDetail) -> Self
@@ -802,6 +813,8 @@ pub fn algeon_datafusion::error::Error::with_fact(self, &'static str, impl alloc
 pub fn algeon_datafusion::error::Error::with_log_safe_fact(self, &'static str, impl alloc::string::ToString) -> Self
 pub fn algeon_datafusion::error::Error::with_preserved_facts(self, algeon_datafusion::error::Facts) -> Self
 pub fn algeon_datafusion::error::Error::with_source<E>(self, E) -> Self where E: core::error::Error + core::marker::Send + core::marker::Sync + 'static
+impl core::convert::From<algeon_datafusion::error::Error> for algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::from(algeon_datafusion::error::Error) -> Self
 impl core::convert::From<algeon_datafusion::error::Error> for datafusion_common::error::DataFusionError
 pub fn datafusion_common::error::DataFusionError::from(algeon_datafusion::error::Error) -> Self
 impl core::error::Error for algeon_datafusion::error::Error
@@ -838,11 +851,32 @@ impl algeon_datafusion::error::LogSafeFactProjection
 pub fn algeon_datafusion::error::LogSafeFactProjection::rendered(&self) -> core::option::Option<alloc::string::String>
 pub fn algeon_datafusion::error::LogSafeFactProjection::retained_entries(&self) -> alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
 pub fn algeon_datafusion::error::LogSafeFactProjection::truncated(&self) -> bool
+pub struct algeon_datafusion::error::QueryFailure
+impl algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::algeon_error(&self) -> core::option::Option<&algeon_datafusion::error::Error>
+pub fn algeon_datafusion::QueryFailure::client_message(&self) -> alloc::string::String
+pub fn algeon_datafusion::QueryFailure::code(&self) -> algeon_datafusion::ErrorCode
+pub fn algeon_datafusion::QueryFailure::datafusion_error(&self) -> &datafusion_common::error::DataFusionError
+pub fn algeon_datafusion::QueryFailure::kind(&self) -> algeon_datafusion::ErrorKind
+pub fn algeon_datafusion::QueryFailure::report(&self) -> core::option::Option<&alloc::sync::Arc<query_runtime::observability::attempt_report::QueryAttemptReport>>
+pub fn algeon_datafusion::QueryFailure::retry_advice(&self) -> core::option::Option<query_runtime::observability::attempt_report::AttemptRetryAdvice>
+pub fn algeon_datafusion::QueryFailure::status(&self) -> algeon_datafusion::ErrorStatus
+impl core::convert::From<algeon_datafusion::error::Error> for algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::from(algeon_datafusion::error::Error) -> Self
+impl core::convert::From<datafusion_common::error::DataFusionError> for algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::from(datafusion_common::error::DataFusionError) -> Self
+impl core::error::Error for algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub trait algeon_datafusion::error::DataFusionErrorExt
 pub fn algeon_datafusion::error::DataFusionErrorExt::find_algeon_error(&self) -> core::option::Option<&algeon_datafusion::error::Error>
 impl algeon_datafusion::error::DataFusionErrorExt for datafusion_common::error::DataFusionError
 pub fn datafusion_common::error::DataFusionError::find_algeon_error(&self) -> core::option::Option<&algeon_datafusion::error::Error>
 pub fn algeon_datafusion::error::datafusion_error_human_message(&datafusion_common::error::DataFusionError) -> alloc::string::String
+pub type algeon_datafusion::error::QueryResult<T> = core::result::Result<T, algeon_datafusion::QueryFailure>
 pub type algeon_datafusion::error::Result<T> = core::result::Result<T, algeon_datafusion::error::Error>
 pub mod algeon_datafusion::gpu_coverage
 pub enum algeon_datafusion::gpu_coverage::CandidateOutcomeKind
@@ -1822,6 +1856,28 @@ pub algeon_datafusion::planner::NativePlanningDiagnostics::report: algeon_datafu
 pub algeon_datafusion::planner::NativePlanningDiagnostics::source_diagnostics: alloc::vec::Vec<query_planning::source::diagnostics::SourceDiagnostics>
 pub fn algeon_datafusion::planner::classify_final_plan(&dyn datafusion_physical_plan::execution_plan::ExecutionPlan) -> algeon_datafusion::planner::FinalPlanDisposition
 pub async fn algeon_datafusion::planner::plan_with_native_diagnostics(&datafusion::execution::session_state::SessionState, &datafusion_expr::logical_plan::plan::LogicalPlan) -> datafusion_common::error::Result<(alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>, algeon_datafusion::planner::NativePlanningDiagnostics)>
+pub mod algeon_datafusion::query
+pub struct algeon_datafusion::query::Query<'a>
+impl<'a> algeon_datafusion::query::Query<'a>
+pub async fn algeon_datafusion::query::Query<'a>::collect(self) -> algeon_datafusion::QueryResult<algeon_datafusion::query::QueryOutput>
+pub async fn algeon_datafusion::query::Query<'a>::stream(self) -> algeon_datafusion::QueryResult<algeon_datafusion::query::QueryStream>
+pub fn algeon_datafusion::query::Query<'a>::with_deadline(self, std::time::Instant) -> Self
+pub fn algeon_datafusion::query::Query<'a>::with_options(self, algeon_datafusion::attempt::AttemptOptions) -> Self
+pub fn algeon_datafusion::query::Query<'a>::with_query_cap_bytes(self, u64) -> Self
+pub fn algeon_datafusion::query::Query<'a>::with_query_id(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub struct algeon_datafusion::query::QueryOutput
+pub algeon_datafusion::query::QueryOutput::batches: alloc::vec::Vec<arrow_array::record_batch::RecordBatch>
+pub algeon_datafusion::query::QueryOutput::report: alloc::sync::Arc<query_runtime::observability::attempt_report::QueryAttemptReport>
+pub struct algeon_datafusion::query::QueryStream
+impl algeon_datafusion::query::QueryStream
+pub fn algeon_datafusion::query::QueryStream::cancellation(&self) -> query_runtime::attempt::cancellation::AttemptCancellation
+pub fn algeon_datafusion::query::QueryStream::finish(self) -> query_runtime::attempt::owner::AttemptCompletion
+pub fn algeon_datafusion::query::QueryStream::schema(&self) -> arrow_schema::schema::SchemaRef
+impl core::fmt::Debug for algeon_datafusion::query::QueryStream
+pub fn algeon_datafusion::query::QueryStream::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl futures_core::stream::Stream for algeon_datafusion::query::QueryStream
+pub type algeon_datafusion::query::QueryStream::Item = core::result::Result<arrow_array::record_batch::RecordBatch, algeon_datafusion::QueryFailure>
+pub fn algeon_datafusion::query::QueryStream::poll_next(core::pin::Pin<&mut Self>, &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<core::option::Option<Self::Item>>
 pub mod algeon_datafusion::report
 pub use algeon_datafusion::report::NativePlanCostReason
 pub use algeon_datafusion::report::PlanNodeId
@@ -2012,19 +2068,19 @@ pub fn algeon_datafusion::server::ServerConfig::with_gpu_memory_ownership(self, 
 pub struct algeon_datafusion::server::ServerError
 impl algeon_datafusion::server::ServerError
 pub fn algeon_datafusion::server::ServerError::as_adapter_error(&self) -> &algeon_datafusion::error::Error
-pub fn algeon_datafusion::server::ServerError::code(&self) -> algeon_datafusion::error::ErrorCode
+pub fn algeon_datafusion::server::ServerError::code(&self) -> algeon_datafusion::ErrorCode
 pub fn algeon_datafusion::server::ServerError::configuration(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn algeon_datafusion::server::ServerError::configuration_with_source(impl core::convert::Into<alloc::string::String>, impl core::error::Error + core::marker::Send + core::marker::Sync + 'static) -> Self
 pub fn algeon_datafusion::server::ServerError::fact_value(&self, &str) -> core::option::Option<&str>
 pub fn algeon_datafusion::server::ServerError::facts(&self) -> &algeon_datafusion::error::Facts
 pub fn algeon_datafusion::server::ServerError::invalid_config(&'static str, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn algeon_datafusion::server::ServerError::invalid_config_with_source(&'static str, impl core::convert::Into<alloc::string::String>, impl core::error::Error + core::marker::Send + core::marker::Sync + 'static) -> Self
-pub fn algeon_datafusion::server::ServerError::kind(&self) -> algeon_datafusion::error::ErrorKind
+pub fn algeon_datafusion::server::ServerError::kind(&self) -> algeon_datafusion::ErrorKind
 pub fn algeon_datafusion::server::ServerError::message(&self) -> &str
 pub fn algeon_datafusion::server::ServerError::operation(&self) -> &'static str
 pub fn algeon_datafusion::server::ServerError::session(impl core::convert::Into<alloc::string::String>, impl core::error::Error + core::marker::Send + core::marker::Sync + 'static) -> Self
 pub fn algeon_datafusion::server::ServerError::startup(impl core::convert::Into<alloc::string::String>) -> Self
-pub fn algeon_datafusion::server::ServerError::status(&self) -> algeon_datafusion::error::ErrorStatus
+pub fn algeon_datafusion::server::ServerError::status(&self) -> algeon_datafusion::ErrorStatus
 pub fn algeon_datafusion::server::ServerError::transport(tonic::transport::error::Error) -> Self
 impl core::error::Error for algeon_datafusion::server::ServerError
 pub fn algeon_datafusion::server::ServerError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
@@ -2095,6 +2151,12 @@ impl core::fmt::Debug for algeon_datafusion::session::AlgeonQueryPlanner
 pub fn algeon_datafusion::session::AlgeonQueryPlanner::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl datafusion_session::planner::QueryPlanner for algeon_datafusion::session::AlgeonQueryPlanner
 pub fn algeon_datafusion::session::AlgeonQueryPlanner::create_physical_plan<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 datafusion_expr::logical_plan::plan::LogicalPlan, &'life2 dyn datafusion_session::session::Session) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = datafusion_common::error::Result<alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub struct algeon_datafusion::session::SessionBuilder(_)
+impl algeon_datafusion::session::SessionBuilder
+pub fn algeon_datafusion::session::SessionBuilder::build(self) -> algeon_datafusion::QueryResult<datafusion::execution::context::SessionContext>
+pub fn algeon_datafusion::session::SessionBuilder::with_cugraph_sql(self, algeon_datafusion::cugraph_sql::CugraphSqlConfig) -> Self
+pub fn algeon_datafusion::session::SessionBuilder::with_cuml_sql(self, algeon_datafusion::cuml_sql::CumlSqlConfig) -> Self
+pub fn algeon_datafusion::session::SessionBuilder::with_cuvs_sql(self) -> Self
 pub const algeon_datafusion::session::ALGEON_NATIVE_COUNT_ONLY_PHYSICAL_OPTIMIZER_RULE_NAME: &str
 pub const algeon_datafusion::session::ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME: &str
 pub const algeon_datafusion::session::RECOMMENDED_METADATA_CACHE_LIMIT_BYTES: usize
@@ -2113,6 +2175,94 @@ pub fn datafusion::execution::session_state::SessionStateBuilder::with_algeon_na
 pub mod algeon_datafusion::source_cardinality
 pub const algeon_datafusion::source_cardinality::SOURCE_UNIQUE_KEYS_METADATA_KEY: &str
 pub fn algeon_datafusion::source_cardinality::schema_with_source_unique_keys(&arrow_schema::schema::Schema, &[&[&str]]) -> arrow_schema::schema::Schema
+#[non_exhaustive] pub enum algeon_datafusion::AlgeonGpuExecutionMode
+pub algeon_datafusion::AlgeonGpuExecutionMode::FunctionsOnly
+pub algeon_datafusion::AlgeonGpuExecutionMode::NativePreferred
+pub algeon_datafusion::AlgeonGpuExecutionMode::NativeRequired
+impl algeon_datafusion::planner::AlgeonGpuExecutionMode
+pub const fn algeon_datafusion::planner::AlgeonGpuExecutionMode::as_str(self) -> &'static str
+pub const fn algeon_datafusion::planner::AlgeonGpuExecutionMode::rejects_datafusion_cpu(self) -> bool
+pub const fn algeon_datafusion::planner::AlgeonGpuExecutionMode::rewrites_relational_plans(self) -> bool
+impl core::fmt::Display for algeon_datafusion::planner::AlgeonGpuExecutionMode
+pub fn algeon_datafusion::planner::AlgeonGpuExecutionMode::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum algeon_datafusion::ErrorCode
+pub algeon_datafusion::ErrorCode::AlgorithmDidNotConverge
+pub algeon_datafusion::ErrorCode::Cancelled
+pub algeon_datafusion::ErrorCode::CleanupFailed
+pub algeon_datafusion::ErrorCode::DataFusionPlanning
+pub algeon_datafusion::ErrorCode::DeviceAllocationFailed
+pub algeon_datafusion::ErrorCode::DeviceFault
+pub algeon_datafusion::ErrorCode::DeviceOutOfMemory
+pub algeon_datafusion::ErrorCode::FieldNotFound
+pub algeon_datafusion::ErrorCode::FinalPlanRequirementUnsatisfied
+pub algeon_datafusion::ErrorCode::FlightFrameTooLarge
+pub algeon_datafusion::ErrorCode::GraphInputInvalid
+pub algeon_datafusion::ErrorCode::HostMaterializationLimitExceeded
+pub algeon_datafusion::ErrorCode::HostMemoryExhausted
+pub algeon_datafusion::ErrorCode::HostStagingLimitExceeded
+pub algeon_datafusion::ErrorCode::Internal
+pub algeon_datafusion::ErrorCode::InternalInvariantViolation
+pub algeon_datafusion::ErrorCode::InvalidChildCount
+pub algeon_datafusion::ErrorCode::InvalidConfiguration
+pub algeon_datafusion::ErrorCode::InvalidExecutionPlan
+pub algeon_datafusion::ErrorCode::InvalidRequest
+pub algeon_datafusion::ErrorCode::MemoryReservationFailed
+pub algeon_datafusion::ErrorCode::ObjectNotFound
+pub algeon_datafusion::ErrorCode::PlanningTimeout
+pub algeon_datafusion::ErrorCode::QueryBudgetUnavailable
+pub algeon_datafusion::ErrorCode::QueryMemoryLimitExceeded
+pub algeon_datafusion::ErrorCode::RapidsDependencyFailure
+pub algeon_datafusion::ErrorCode::RapidsInvalidInput
+pub algeon_datafusion::ErrorCode::RapidsInvariantViolation
+pub algeon_datafusion::ErrorCode::RapidsPersistentFailure
+pub algeon_datafusion::ErrorCode::RapidsTemporaryFailure
+pub algeon_datafusion::ErrorCode::RapidsUnsupported
+pub algeon_datafusion::ErrorCode::RequiredGpuOperationUnsupported
+pub algeon_datafusion::ErrorCode::ServerTransportFailure
+pub algeon_datafusion::ErrorCode::ServiceOverloaded
+pub algeon_datafusion::ErrorCode::SizeOverflow
+pub algeon_datafusion::ErrorCode::SourceAccessDenied
+pub algeon_datafusion::ErrorCode::SourceDependencyFailure
+pub algeon_datafusion::ErrorCode::SourceObjectNotFound
+pub algeon_datafusion::ErrorCode::SourceTemporaryFailure
+pub algeon_datafusion::ErrorCode::SourceUnauthenticated
+pub algeon_datafusion::ErrorCode::SqlParse
+pub algeon_datafusion::ErrorCode::UnsupportedExpression
+pub algeon_datafusion::ErrorCode::UnsupportedOperator
+pub algeon_datafusion::ErrorCode::UnsupportedTableFeature
+pub algeon_datafusion::ErrorCode::UnsupportedType
+impl algeon_datafusion::ErrorCode
+pub const algeon_datafusion::ErrorCode::ALL: &'static [Self]
+pub const fn algeon_datafusion::ErrorCode::as_str(self) -> &'static str
+pub const fn algeon_datafusion::ErrorCode::kind(self) -> algeon_datafusion::ErrorKind
+pub const fn algeon_datafusion::ErrorCode::status(self) -> algeon_datafusion::ErrorStatus
+impl core::fmt::Display for algeon_datafusion::ErrorCode
+pub fn algeon_datafusion::ErrorCode::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum algeon_datafusion::ErrorKind
+pub algeon_datafusion::ErrorKind::Cancelled
+pub algeon_datafusion::ErrorKind::DependencyFailure
+pub algeon_datafusion::ErrorKind::Execution
+pub algeon_datafusion::ErrorKind::Internal
+pub algeon_datafusion::ErrorKind::InvalidInput
+pub algeon_datafusion::ErrorKind::InvariantViolation
+pub algeon_datafusion::ErrorKind::NotFound
+pub algeon_datafusion::ErrorKind::PermissionDenied
+pub algeon_datafusion::ErrorKind::Planning
+pub algeon_datafusion::ErrorKind::ResourceExhausted
+pub algeon_datafusion::ErrorKind::Unauthenticated
+pub algeon_datafusion::ErrorKind::Unsupported
+impl algeon_datafusion::ErrorKind
+pub const fn algeon_datafusion::ErrorKind::as_str(self) -> &'static str
+impl core::fmt::Display for algeon_datafusion::ErrorKind
+pub fn algeon_datafusion::ErrorKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum algeon_datafusion::ErrorStatus
+pub algeon_datafusion::ErrorStatus::Permanent
+pub algeon_datafusion::ErrorStatus::Persistent
+pub algeon_datafusion::ErrorStatus::Temporary
+impl algeon_datafusion::ErrorStatus
+pub const fn algeon_datafusion::ErrorStatus::as_str(self) -> &'static str
+impl core::fmt::Display for algeon_datafusion::ErrorStatus
+pub fn algeon_datafusion::ErrorStatus::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct algeon_datafusion::AlgeonAttempt
 impl algeon_datafusion::attempt::AlgeonAttempt
 pub fn algeon_datafusion::attempt::AlgeonAttempt::attempt_id(&self) -> query_runtime::observability::schedule_projection::AttemptId
@@ -2155,6 +2305,11 @@ pub fn algeon_datafusion::backend::AlgeonGpuBackend::probe_device_capacity(usize
 pub fn algeon_datafusion::backend::AlgeonGpuBackend::quarantine_device_for_qualification(&self, usize) -> algeon_datafusion::error::Result<query_runtime::runtime::query_service::service::api::DeviceQuarantineInjection>
 pub fn algeon_datafusion::backend::AlgeonGpuBackend::queue_policy(&self) -> &algeon_datafusion::backend::AlgeonGpuQueuePolicy
 pub fn algeon_datafusion::backend::AlgeonGpuBackend::same_backend(&self, &Self) -> bool
+pub fn algeon_datafusion::backend::AlgeonGpuBackend::session(&self) -> algeon_datafusion::QueryResult<datafusion::execution::context::SessionContext>
+pub fn algeon_datafusion::backend::AlgeonGpuBackend::session_builder(&self) -> algeon_datafusion::session::SessionBuilder
+impl algeon_datafusion::backend::AlgeonGpuBackend
+pub fn algeon_datafusion::backend::AlgeonGpuBackend::dataframe(&self, datafusion::dataframe::DataFrame) -> algeon_datafusion::query::Query<'_>
+pub fn algeon_datafusion::backend::AlgeonGpuBackend::sql<'a>(&'a self, &'a datafusion::execution::context::SessionContext, &'a str) -> algeon_datafusion::query::Query<'a>
 pub struct algeon_datafusion::AttemptOptions
 pub algeon_datafusion::AttemptOptions::deadline: core::option::Option<std::time::Instant>
 pub algeon_datafusion::AttemptOptions::observation: query_runtime::observability::recorder::RuntimeObservationConfig
@@ -2162,3 +2317,81 @@ pub algeon_datafusion::AttemptOptions::query_id: core::option::Option<alloc::str
 pub algeon_datafusion::AttemptOptions::trace_context: core::option::Option<alloc::string::String>
 impl core::default::Default for algeon_datafusion::attempt::AttemptOptions
 pub fn algeon_datafusion::attempt::AttemptOptions::default() -> Self
+pub struct algeon_datafusion::Error
+impl algeon_datafusion::error::Error
+pub fn algeon_datafusion::error::Error::client_detail(&self) -> core::option::Option<&algeon_datafusion::error::ClientDetail>
+pub fn algeon_datafusion::error::Error::code(&self) -> algeon_datafusion::ErrorCode
+pub fn algeon_datafusion::error::Error::fact_value(&self, &str) -> core::option::Option<&str>
+pub fn algeon_datafusion::error::Error::facts(&self) -> &algeon_datafusion::error::Facts
+pub fn algeon_datafusion::error::Error::find<'a>(&'a (dyn core::error::Error + 'static)) -> core::option::Option<&'a Self>
+pub fn algeon_datafusion::error::Error::from_cudf(&'static str, impl core::convert::Into<alloc::string::String>, cudf::core::error::Error) -> Self
+pub fn algeon_datafusion::error::Error::kind(&self) -> algeon_datafusion::ErrorKind
+pub fn algeon_datafusion::error::Error::message(&self) -> &str
+pub fn algeon_datafusion::error::Error::native_error(&self) -> core::option::Option<&query_planning::error::QueryError>
+pub fn algeon_datafusion::error::Error::new(algeon_datafusion::ErrorCode, &'static str, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn algeon_datafusion::error::Error::operation(&self) -> &'static str
+pub fn algeon_datafusion::error::Error::source_error(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+pub fn algeon_datafusion::error::Error::status(&self) -> algeon_datafusion::ErrorStatus
+pub fn algeon_datafusion::error::Error::trusted_diagnostic(&self) -> alloc::string::String
+pub fn algeon_datafusion::error::Error::with_boxed_source(self, alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync + 'static)>) -> Self
+pub fn algeon_datafusion::error::Error::with_client_detail(self, algeon_datafusion::error::ClientDetail) -> Self
+pub fn algeon_datafusion::error::Error::with_fact(self, &'static str, impl alloc::string::ToString) -> Self
+pub fn algeon_datafusion::error::Error::with_log_safe_fact(self, &'static str, impl alloc::string::ToString) -> Self
+pub fn algeon_datafusion::error::Error::with_preserved_facts(self, algeon_datafusion::error::Facts) -> Self
+pub fn algeon_datafusion::error::Error::with_source<E>(self, E) -> Self where E: core::error::Error + core::marker::Send + core::marker::Sync + 'static
+impl core::convert::From<algeon_datafusion::error::Error> for algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::from(algeon_datafusion::error::Error) -> Self
+impl core::convert::From<algeon_datafusion::error::Error> for datafusion_common::error::DataFusionError
+pub fn datafusion_common::error::DataFusionError::from(algeon_datafusion::error::Error) -> Self
+impl core::error::Error for algeon_datafusion::error::Error
+pub fn algeon_datafusion::error::Error::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for algeon_datafusion::error::Error
+pub fn algeon_datafusion::error::Error::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for algeon_datafusion::error::Error
+pub fn algeon_datafusion::error::Error::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct algeon_datafusion::Query<'a>
+impl<'a> algeon_datafusion::query::Query<'a>
+pub async fn algeon_datafusion::query::Query<'a>::collect(self) -> algeon_datafusion::QueryResult<algeon_datafusion::query::QueryOutput>
+pub async fn algeon_datafusion::query::Query<'a>::stream(self) -> algeon_datafusion::QueryResult<algeon_datafusion::query::QueryStream>
+pub fn algeon_datafusion::query::Query<'a>::with_deadline(self, std::time::Instant) -> Self
+pub fn algeon_datafusion::query::Query<'a>::with_options(self, algeon_datafusion::attempt::AttemptOptions) -> Self
+pub fn algeon_datafusion::query::Query<'a>::with_query_cap_bytes(self, u64) -> Self
+pub fn algeon_datafusion::query::Query<'a>::with_query_id(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub struct algeon_datafusion::QueryFailure
+impl algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::algeon_error(&self) -> core::option::Option<&algeon_datafusion::error::Error>
+pub fn algeon_datafusion::QueryFailure::client_message(&self) -> alloc::string::String
+pub fn algeon_datafusion::QueryFailure::code(&self) -> algeon_datafusion::ErrorCode
+pub fn algeon_datafusion::QueryFailure::datafusion_error(&self) -> &datafusion_common::error::DataFusionError
+pub fn algeon_datafusion::QueryFailure::kind(&self) -> algeon_datafusion::ErrorKind
+pub fn algeon_datafusion::QueryFailure::report(&self) -> core::option::Option<&alloc::sync::Arc<query_runtime::observability::attempt_report::QueryAttemptReport>>
+pub fn algeon_datafusion::QueryFailure::retry_advice(&self) -> core::option::Option<query_runtime::observability::attempt_report::AttemptRetryAdvice>
+pub fn algeon_datafusion::QueryFailure::status(&self) -> algeon_datafusion::ErrorStatus
+impl core::convert::From<algeon_datafusion::error::Error> for algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::from(algeon_datafusion::error::Error) -> Self
+impl core::convert::From<datafusion_common::error::DataFusionError> for algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::from(datafusion_common::error::DataFusionError) -> Self
+impl core::error::Error for algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for algeon_datafusion::QueryFailure
+pub fn algeon_datafusion::QueryFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct algeon_datafusion::QueryOutput
+pub algeon_datafusion::QueryOutput::batches: alloc::vec::Vec<arrow_array::record_batch::RecordBatch>
+pub algeon_datafusion::QueryOutput::report: alloc::sync::Arc<query_runtime::observability::attempt_report::QueryAttemptReport>
+pub struct algeon_datafusion::QueryStream
+impl algeon_datafusion::query::QueryStream
+pub fn algeon_datafusion::query::QueryStream::cancellation(&self) -> query_runtime::attempt::cancellation::AttemptCancellation
+pub fn algeon_datafusion::query::QueryStream::finish(self) -> query_runtime::attempt::owner::AttemptCompletion
+pub fn algeon_datafusion::query::QueryStream::schema(&self) -> arrow_schema::schema::SchemaRef
+impl core::fmt::Debug for algeon_datafusion::query::QueryStream
+pub fn algeon_datafusion::query::QueryStream::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl futures_core::stream::Stream for algeon_datafusion::query::QueryStream
+pub type algeon_datafusion::query::QueryStream::Item = core::result::Result<arrow_array::record_batch::RecordBatch, algeon_datafusion::QueryFailure>
+pub fn algeon_datafusion::query::QueryStream::poll_next(core::pin::Pin<&mut Self>, &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<core::option::Option<Self::Item>>
+pub trait algeon_datafusion::DataFusionErrorExt
+pub fn algeon_datafusion::DataFusionErrorExt::find_algeon_error(&self) -> core::option::Option<&algeon_datafusion::error::Error>
+impl algeon_datafusion::error::DataFusionErrorExt for datafusion_common::error::DataFusionError
+pub fn datafusion_common::error::DataFusionError::find_algeon_error(&self) -> core::option::Option<&algeon_datafusion::error::Error>
+pub type algeon_datafusion::QueryResult<T> = core::result::Result<T, algeon_datafusion::QueryFailure>

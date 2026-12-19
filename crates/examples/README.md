@@ -61,7 +61,7 @@ vertex to its title and orders the result. The expected order is `API`, `Home`,
 
 The backend uses `FunctionsOnly`: relational SQL runs in DataFusion, and the
 explicit cuGraph function runs on the GPU. The session opts into graph SQL with
-`try_with_cugraph_sql`. A successful run prints `execution=PartialNative`.
+`with_cugraph_sql`. A successful run prints `execution=PartialNative`.
 
 ## 3. Search vectors
 
@@ -72,16 +72,15 @@ squared Euclidean distance.
 
 The result contains `Notebook` at distance `0` and `Pencil` at distance `1`, in
 that order. The backend uses `FunctionsOnly` and the session registers vector
-SQL with `try_with_cuvs_sql`. A successful run prints `execution=PartialNative`.
+SQL with `with_cuvs_sql`. A successful run prints `execution=PartialNative`.
 
 ## Query lifetime
 
-Each program keeps backend construction, session installation and attempt
-execution in its own source file. An attempt begins before SQL planning. Its
-completion receiver is retained before execution, and awaited even when
-planning or result collection fails. The disposition and terminal outcome are printed before propagating
-the query error. `close_and_wait_async` runs after the session and streams
-leave scope, including on an error return.
+`query_parquet` and `graph_pagerank` collect batches and a sealed report
+together. `vector_search` prints each batch as it arrives, then calls
+`finish` for the report. If planning or execution fails, `QueryFailure`
+carries the report. `query_parquet` prints the recovery advice on that path.
+All three programs wait for backend shutdown even if the query fails.
 
 For application integration, see [DataFusion sessions](../../website/docs/integration/datafusion-session.mdx)
 and [handling errors](../../website/docs/integration/handling-errors.mdx).
