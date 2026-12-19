@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate optimized TPC-H Parquet fixtures with tpchgen-rs."""
+"""Generate optimized TPC-H Parquet fixtures with tpchgen-rs, or write a raw directory into an Iceberg catalog."""
 
 from __future__ import annotations
 
@@ -12,6 +12,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tpc"))
 
+from iceberg_fixture import (
+    GENERATION_OPTIONS,
+    ICEBERG_OPTIONS,
+    changed_options,
+    resolve_catalog,
+    write_iceberg_fixture,
+)
 from parquet_layout import (
     DEFAULT_ROW_GROUP_BYTES,
     TPCHGEN_WRITER,
@@ -59,7 +66,8 @@ def main() -> None:
     parser.add_argument(
         "--no-verify",
         action="store_true",
-        help="Skip Parquet metadata verification; --variant raw output then has no _generation.json",
+        help="Skip Parquet metadata verification; --variant raw output then has no _generation.json "
+        "and Iceberg output no manifest",
     )
     parser.add_argument("--row-group-bytes", type=int, default=DEFAULT_ROW_GROUP_BYTES)
     parser.add_argument("--compression", default="SNAPPY")
@@ -83,8 +91,77 @@ def main() -> None:
         default=os.environ.get("ALGEON_SPARK_PYTHON", sys.executable),
         help="Python interpreter with PySpark for the spark engine (default: $ALGEON_SPARK_PYTHON or this interpreter)",
     )
-    parser.add_argument("--staging-root", type=Path, help="Root for temporary raw parquet staging")
+    parser.add_argument("--staging-root", type=Path, help="Root for temporary raw parquet staging and Iceberg work files")
+    iceberg = parser.add_argument_group(
+        "Iceberg output", "Write a verified --variant raw directory into an Iceberg catalog instead of generating Parquet"
+    )
+    iceberg.add_argument("--iceberg-catalog", choices=("rest", "glue"), help="Catalog kind; selects the Iceberg output")
+    iceberg.add_argument("--source-parquet", type=Path, help="Raw tpchgen directory with _generation.json to read")
+    iceberg.add_argument("--iceberg-uri", help="REST catalog URI")
+    iceberg.add_argument("--iceberg-warehouse", help="Glue: s3://bucket/prefix for table locations; REST: optional warehouse")
+    iceberg.add_argument("--iceberg-namespace", help="Namespace to write (default: tpch_sfN, tpch_sfN_evolved with --evolve-lineitem)")
+    iceberg.add_argument("--s3-endpoint", help="S3-compatible endpoint, addressed path-style (default: AWS S3)")
+    iceberg.add_argument("--glue-endpoint", help="Glue API endpoint (default: AWS Glue in the region)")
+    iceberg.add_argument(
+        "--evolve-lineitem", action="store_true", help="Write lineitem in two appends with one column added between them"
+    )
+    iceberg.add_argument("--spark-cores", type=int, default=os.cpu_count(), help="Spark local[N] cores (default: all)")
+    iceberg.add_argument(
+        "--iceberg-manifest",
+        type=Path,
+        help="Manifest path (default: fixture/tpc-h/data/iceberg/<catalog>-<namespace>.json)",
+    )
+    iceberg.add_argument(
+        "--pyiceberg-python",
+        default=os.environ.get("ALGEON_PYICEBERG_PYTHON", sys.executable),
+        help="Python interpreter with PyIceberg for verification (default: $ALGEON_PYICEBERG_PYTHON or this interpreter)",
+    )
     args = parser.parse_args()
+
+    defaults = {dest: parser.get_default(dest) for dest, _ in (*ICEBERG_OPTIONS, *GENERATION_OPTIONS)}
+    if args.iceberg_catalog is None:
+        iceberg_only = changed_options(args, defaults, ICEBERG_OPTIONS)
+        if iceberg_only:
+            parser.error(f"these options need --iceberg-catalog: {', '.join(iceberg_only)}")
+    else:
+        generation = changed_options(args, defaults, GENERATION_OPTIONS)
+        if generation:
+            parser.error(f"--iceberg-catalog reads --source-parquet and does not generate; remove {', '.join(generation)}")
+        if args.source_parquet is None:
+            parser.error("--iceberg-catalog needs --source-parquet")
+        if args.spark_cores is None or args.spark_cores < 1:
+            parser.error("--spark-cores must be at least 1")
+        try:
+            catalog = resolve_catalog(
+                kind=args.iceberg_catalog,
+                uri=args.iceberg_uri,
+                warehouse=args.iceberg_warehouse,
+                s3_endpoint=args.s3_endpoint,
+                glue_endpoint=args.glue_endpoint,
+                environ=os.environ,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+        try:
+            write_iceberg_fixture(
+                source_dir=args.source_parquet,
+                layouts=TPCH_TABLES,
+                catalog=catalog,
+                namespace=args.iceberg_namespace,
+                evolve_lineitem=args.evolve_lineitem,
+                manifest_path=args.iceberg_manifest,
+                fixture_data=Path(__file__).resolve().with_name("data"),
+                expected_rows=TPCH_EXPECTED_ROWS,
+                replace=args.force,
+                verify=not args.no_verify,
+                cores=args.spark_cores,
+                spark_python=args.spark_python,
+                pyiceberg_python=args.pyiceberg_python,
+                staging_root=args.staging_root,
+            )
+        except (ValueError, RuntimeError) as error:
+            parser.exit(2, f"{parser.prog}: error: {error}\n")
+        return
 
     scales = parse_scales(args.scale)
     if args.out is not None and len(scales) != 1:

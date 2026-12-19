@@ -23,6 +23,9 @@ fixture/
     data/sf<N>/parquet/              # local, gitignored benchmark data
   tpc/parquet_layout.py              # shared TPC layout/verification logic
   tpc/describe_layout.py             # measures a fixture directory's Parquet layout into layout.json
+  tpc/iceberg_fixture.py             # TPC-H Iceberg output: jobs, checks, manifest
+  tpc/iceberg_write.py               # Spark job that writes the Iceberg tables
+  tpc/iceberg_inspect.py             # PyIceberg job that describes and counts them
   clickbench/data/                   # local, gitignored ClickBench layouts
   demo/                              # demo datasets; see demo/README.md
     citation_network/                # DBLP / AMiner V12 -> cuGraph edge and paper tables
@@ -175,6 +178,112 @@ the monotonic statistics check:
 ```bash
 fixture/tpc-h/generate.py --scale 100 --unsorted --out "$ALGEON_FIXTURE_ROOT/tpch/sf100-unsorted/parquet" --force
 ```
+
+### TPC-H Iceberg tables
+
+`--iceberg-catalog rest|glue` reads a verified raw directory (`--source-parquet`,
+written by `--variant raw` with its `_generation.json`) and writes the eight
+tables as Iceberg tables into one namespace, by default `tpch_sf<N>`. It does
+not run `tpcgen-cli`. Spark 4.0.1 runs in `local[N]` (`--spark-cores`, default
+all cores) with a driver of a quarter of the available memory, between 4 and 64
+GiB. Spark resolves `iceberg-spark-runtime-4.0_2.13` and `iceberg-aws-bundle`
+1.10.1 from Maven Central through `spark.jars.packages` into its Ivy cache;
+neither is a Cargo dependency. Every setting is the Iceberg or Spark default,
+set explicitly so catalog or site defaults cannot change it:
+
+| Setting | Value |
+| --- | --- |
+| `format-version` | 2 |
+| `write.parquet.compression-codec` | zstd |
+| `write.target-file-size-bytes` | 512 MiB |
+| `write.parquet.row-group-size-bytes` | 128 MiB |
+| Partitioning, sort order | none |
+| `spark.sql.files.maxPartitionBytes`, `openCostInBytes` | 128 MiB, 4 MiB |
+
+An unpartitioned, unsorted table asks Spark for no shuffle, so each read split
+that holds rows becomes one data file, and a file reaches the 512 MiB target
+only when one split's rows compress that large. A split is at most 128 MiB of
+source Parquet and, for small tables, the table size divided by the core
+count, so small tables' file counts depend on `--spark-cores`. All columns are
+optional, as Spark writes them, with the source names and types.
+
+`--evolve-lineitem` writes the evolved variant into `tpch_sf<N>_evolved`. The
+first append holds the lineitem rows with `l_orderkey <= (min + max) // 2`
+(from the source footer statistics); then `ALTER TABLE ... ADD COLUMN` adds the
+optional `l_receipt_lag int`, and the second append writes the other rows with
+`l_receipt_lag = datediff(l_receiptdate, l_shipdate)`. The first append's files
+lack the column. The other seven tables are written as usual.
+
+The S3, Glue and catalog clients take credentials from the AWS default chain of
+the calling shell. Job files, the manifest and logged command lines hold
+endpoints and paths only. `--force` drops each of the eight tables with
+`PURGE` before writing it; without it, an existing table fails the write.
+
+```bash
+# Local REST catalog and RustFS (crates/tools/fixtures/iceberg-local/compose.yaml).
+AWS_ACCESS_KEY_ID=algeon-e2e AWS_SECRET_ACCESS_KEY=algeon-e2e-secret AWS_REGION=us-east-1 \
+  fixture/tpc-h/generate.py --iceberg-catalog rest --iceberg-uri http://127.0.0.1:8181 \
+  --s3-endpoint http://127.0.0.1:9000 --source-parquet "$ALGEON_FIXTURE_ROOT/tpch/sf1/parquet" --force
+
+# AWS Glue: the namespace becomes a Glue database, tables go to <warehouse>/<namespace>.db/<table>.
+AWS_REGION=us-east-1 fixture/tpc-h/generate.py --iceberg-catalog glue \
+  --iceberg-warehouse s3://my-bucket/iceberg --source-parquet "$ALGEON_FIXTURE_ROOT/tpch/sf500/parquet" --force
+```
+
+`--glue-endpoint` points the Glue client at another endpoint, such as the moto
+service of the local compose file. `--s3-endpoint` addresses an S3-compatible
+store path-style. The region comes from `AWS_REGION` or `AWS_DEFAULT_REGION`
+and Glue needs one.
+
+PyIceberg 0.12.0 then reads the tables through the catalog, independently of
+Spark. Install it into its own environment and point the generator at it:
+
+```bash
+python3 -m venv ~/.venvs/pyiceberg
+~/.venvs/pyiceberg/bin/pip install "pyiceberg[pyarrow,glue]==0.12.0"
+export ALGEON_PYICEBERG_PYTHON=~/.venvs/pyiceberg/bin/python
+```
+
+Verification requires per table the snapshots Spark committed, no delete
+files, footer row counts equal to the manifest record counts, a scan row count
+equal to the source file and to `tpc-h/expected_rows.json` for the scale, and
+one parquet-java version across the data files. For the evolved variant it
+also requires that files without `l_receipt_lag` hold only keys at or below the
+threshold, files with it only keys above, and that the scan returns NULL for
+exactly the first append's rows.
+
+The generator then writes a manifest, by default
+`tpc-h/data/iceberg/<catalog>-<namespace>.json` (`--iceberg-manifest`). It
+records the source directory with its `_generation.json` facts and per-table
+bytes, rows and row groups; the catalog kind, URI or warehouse, region and
+endpoints; the namespace; the Spark, Iceberg and parquet-java versions (the
+last from the data files' `created_by`); `spark_master`; the table properties
+set; the verifier and its versions; and per table the metadata location,
+format version, properties as the catalog reports them, snapshot IDs, data
+file count, data bytes, rows and row groups (from the footers). The evolved
+variant adds the split rule, threshold, added column and field ID, and the
+files and rows of each append. `--no-verify` skips PyIceberg and writes no
+manifest.
+
+The local REST catalog keeps its state in its container, and the RustFS data
+lives in a Docker volume. When the REST container is recreated but the volume
+survives, register the tables again from the manifest's metadata locations:
+
+```bash
+"$ALGEON_PYICEBERG_PYTHON" - fixture/tpc-h/data/iceberg/rest-tpch_sf100.json <<'PY'
+import json, sys
+from pyiceberg.catalog import load_catalog
+
+manifest = json.load(open(sys.argv[1]))
+catalog = load_catalog("rest", type="rest", uri=manifest["catalog"]["uri"])
+catalog.create_namespace_if_not_exists(manifest["namespace"])
+for table in manifest["tables"]:
+    catalog.register_table((manifest["namespace"], table["name"]), table["metadata_location"])
+PY
+```
+
+`docker compose ... down -v` also deletes the volume; regenerate the tables
+after it.
 
 ### Lineitem forest model
 
