@@ -49,10 +49,10 @@ use crate::{
     observability::{
         AttemptAdmissionFact, AttemptAdmissionWaitFact, AttemptAlternateDeviceEligibility, AttemptCapacityDisposition,
         AttemptCleanupDisposition, AttemptComposedScheduleProjection, AttemptDisposition, AttemptFailureOperation,
-        AttemptFailureSummary, AttemptId, AttemptQueryId, AttemptReportSealProvider, AttemptRetryAdvice,
-        AttemptTerminalCommit, AttemptTraceContext, CleanupFailureTally, QUERY_ATTEMPT_REPORT_SCHEMA,
-        QueryAttemptReport, QueryCleanupSealDelivery, RuntimeObservationClock, RuntimeObservationConfig,
-        RuntimeObservationFooter, RuntimeObservationHandle, RuntimeTerminalOutcome, SealedRuntimeObservationSnapshot,
+        AttemptFailureSummary, AttemptId, AttemptOutcome, AttemptQueryId, AttemptReportSealProvider,
+        AttemptRetryAdvice, AttemptTerminalCommit, AttemptTraceContext, CleanupFailureTally,
+        QUERY_ATTEMPT_REPORT_SCHEMA, QueryAttemptReport, QueryCleanupSealDelivery, RuntimeObservationClock,
+        RuntimeObservationConfig, RuntimeObservationFooter, RuntimeObservationHandle, SealedRuntimeObservationSnapshot,
         SystemRuntimeObservationClock,
     },
     runtime::ObservationPermit,
@@ -163,7 +163,7 @@ impl AttemptReportPublisher {
     /// Seals the attempt's observation and its report with the attempt's
     /// terminal outcome, `fallback` only when none is recorded yet; observer
     /// delivery is deferred to the returned value.
-    pub(crate) fn seal(&self, fallback: RuntimeTerminalOutcome) -> QueryCleanupSealDelivery {
+    pub(crate) fn seal(&self, fallback: AttemptOutcome) -> QueryCleanupSealDelivery {
         self.0.seal_observation(fallback)
     }
 
@@ -421,7 +421,7 @@ impl AttemptCore {
     fn report(&self, lifecycle: &AttemptLifecycle, cleanup_failures: &CleanupFailureTally) -> QueryAttemptReport {
         let terminal_commit = lifecycle.cleanup_commit();
         let cleanup_failure_count = cleanup_failures.count();
-        let outcome = lifecycle.terminal_outcome().cloned().unwrap_or(RuntimeTerminalOutcome::Dropped);
+        let outcome = lifecycle.terminal_outcome().cloned().unwrap_or(AttemptOutcome::Dropped);
         let primary_failure = lifecycle.primary_failure_summary().cloned();
         let capacity_disposition = terminal_commit
             .map(AttemptTerminalCommit::capacity_disposition)
@@ -486,10 +486,7 @@ impl AttemptCore {
 
     /// Establishes the lifecycle's sole terminal outcome. A terminal already
     /// committed by the attempt owner always wins over a release fallback.
-    fn terminalize_for_release(
-        &self,
-        fallback: RuntimeTerminalOutcome,
-    ) -> Result<RuntimeTerminalOutcome, AttemptLifecycleError> {
+    fn terminalize_for_release(&self, fallback: AttemptOutcome) -> Result<AttemptOutcome, AttemptLifecycleError> {
         let mut lifecycle = self.lock_lifecycle();
         if lifecycle.terminal_outcome().is_some() {
             return Err(AttemptLifecycleError::DoubleTerminalization);
@@ -500,9 +497,9 @@ impl AttemptCore {
 
     fn terminalize_for_release_with_primary_failure(
         &self,
-        outcome: RuntimeTerminalOutcome,
+        outcome: AttemptOutcome,
         summary: AttemptFailureSummary,
-    ) -> Result<RuntimeTerminalOutcome, AttemptLifecycleError> {
+    ) -> Result<AttemptOutcome, AttemptLifecycleError> {
         let mut lifecycle = self.lock_lifecycle();
         if lifecycle.terminal_outcome().is_some() {
             return Err(AttemptLifecycleError::DoubleTerminalization);
@@ -516,7 +513,7 @@ impl AttemptCore {
     /// outcome the recorder observed is only a fallback: the attempt
     /// lifecycle remains canonical once it has a terminal state, and every
     /// seal of the attempt's observation uses that outcome.
-    fn canonical_terminal_outcome(&self, fallback: RuntimeTerminalOutcome) -> RuntimeTerminalOutcome {
+    fn canonical_terminal_outcome(&self, fallback: AttemptOutcome) -> AttemptOutcome {
         let mut lifecycle = self.lock_lifecycle();
         if let Some(outcome) = lifecycle.terminal_outcome() {
             return outcome.clone();
@@ -528,7 +525,7 @@ impl AttemptCore {
         // available at this boundary; do not replace it with a mechanical
         // drop/cancellation fallback.
         let fallback =
-            lifecycle.primary_failure_summary().map(RuntimeTerminalOutcome::from_primary_failure).unwrap_or(fallback);
+            lifecycle.primary_failure_summary().map(AttemptOutcome::from_primary_failure).unwrap_or(fallback);
         let at = self.monotonic_ns();
         // The seal path has no error channel, so a refused transition is not
         // reported here. A lifecycle that still cannot terminalize surfaces in
@@ -541,7 +538,7 @@ impl AttemptCore {
     /// the footer, the terminal boundary event, and the report built from the
     /// lifecycle carry one value. A recovery seal's mechanical fallback never
     /// replaces an outcome the lifecycle already holds.
-    fn seal_observation(self: &Arc<Self>, fallback: RuntimeTerminalOutcome) -> QueryCleanupSealDelivery {
+    fn seal_observation(self: &Arc<Self>, fallback: AttemptOutcome) -> QueryCleanupSealDelivery {
         let outcome = self.canonical_terminal_outcome(fallback);
         self.observation.seal(outcome, &self.report_seal_provider())
     }
@@ -791,7 +788,7 @@ impl AttemptOwner {
     /// The one terminal commit hook makes the outcome terminal. For admitted
     /// attempts, cleanup-complete and report-ready are deferred to the
     /// post-GPU-cleanup seal; otherwise the commit completes immediately.
-    pub fn commit_terminal(&self, outcome: RuntimeTerminalOutcome) -> Result<(), AttemptLifecycleError> {
+    pub fn commit_terminal(&self, outcome: AttemptOutcome) -> Result<(), AttemptLifecycleError> {
         let terminal = self.0.core.terminalize_for_release(outcome)?;
         self.commit_resolved_terminal(terminal)
     }
@@ -800,7 +797,7 @@ impl AttemptOwner {
     /// second terminal lifecycle write. Borrowed-error capture records the
     /// primary summary and terminal outcome together before reaching this
     /// common finalization path.
-    fn commit_resolved_terminal(&self, terminal: RuntimeTerminalOutcome) -> Result<(), AttemptLifecycleError> {
+    fn commit_resolved_terminal(&self, terminal: AttemptOutcome) -> Result<(), AttemptLifecycleError> {
         match self.0.finalizer_slot.finalize_not_admitted(terminal) {
             Ok(terminal) => {
                 let _ = self.0.core.seal_observation(terminal).deliver();
@@ -823,8 +820,8 @@ impl AttemptOwner {
     /// its complete source chain.
     pub fn commit_query_error(&self, error: &QueryError) -> Result<(), AttemptLifecycleError> {
         let operation = self.0.core.lock_lifecycle().failure_operation();
-        let outcome = RuntimeTerminalOutcome::from_query_error(error);
-        let terminal = match RuntimeTerminalOutcome::primary_failure_from_query_error(error, operation) {
+        let outcome = AttemptOutcome::from_query_error(error);
+        let terminal = match AttemptOutcome::primary_failure_from_query_error(error, operation) {
             Some(summary) => self.0.core.terminalize_for_release_with_primary_failure(outcome, summary)?,
             None => self.0.core.terminalize_for_release(outcome)?,
         };
@@ -834,10 +831,8 @@ impl AttemptOwner {
     /// Commits a closed adapter fallback without retaining adapter display or
     /// source-chain text in the engine-owned report.
     pub fn commit_failure_summary(&self, summary: AttemptFailureSummary) -> Result<(), AttemptLifecycleError> {
-        let terminal = self
-            .0
-            .core
-            .terminalize_for_release_with_primary_failure(RuntimeTerminalOutcome::failed(&summary), summary)?;
+        let terminal =
+            self.0.core.terminalize_for_release_with_primary_failure(AttemptOutcome::failed(&summary), summary)?;
         self.commit_resolved_terminal(terminal)
     }
 }
@@ -854,14 +849,14 @@ impl Drop for AttemptOwner {
             return;
         }
         if thread::panicking() {
-            let _ = self.commit_terminal(RuntimeTerminalOutcome::Panicked);
+            let _ = self.commit_terminal(AttemptOutcome::Panicked);
             return;
         }
         // An attempt dropped after its cancellation took effect ends with that
         // cancellation. Without cancellation, the drop records `Dropped`.
         let _ = match self.0.core.cancellation.check("query_engine.attempt.owner_drop") {
             Err(cancellation) => self.commit_query_error(&cancellation),
-            Ok(()) => self.commit_terminal(RuntimeTerminalOutcome::Dropped),
+            Ok(()) => self.commit_terminal(AttemptOutcome::Dropped),
         };
     }
 }
@@ -959,8 +954,8 @@ impl AttemptAdmissionRejection {
         });
         let (outcome, summary) = if let Some(cancellation_error) = cancellation_error {
             (
-                RuntimeTerminalOutcome::Cancelled,
-                RuntimeTerminalOutcome::primary_failure_from_query_error(
+                AttemptOutcome::Cancelled,
+                AttemptOutcome::primary_failure_from_query_error(
                     &cancellation_error,
                     AttemptFailureOperation::Admission,
                 ),
@@ -969,9 +964,9 @@ impl AttemptAdmissionRejection {
             let summary = if error.fact_value("reason") == Some("backend_closing") {
                 Some(AttemptFailureSummary::backend_closing())
             } else {
-                RuntimeTerminalOutcome::primary_failure_from_query_error(error, AttemptFailureOperation::Admission)
+                AttemptOutcome::primary_failure_from_query_error(error, AttemptFailureOperation::Admission)
             };
-            (RuntimeTerminalOutcome::from_query_error(error), summary)
+            (AttemptOutcome::from_query_error(error), summary)
         };
         {
             let mut lifecycle = self.core.lock_lifecycle();
@@ -1016,8 +1011,8 @@ impl AttemptFinalizerSlot {
 
     pub(crate) fn finalize_not_admitted(
         &self,
-        fallback: RuntimeTerminalOutcome,
-    ) -> Result<RuntimeTerminalOutcome, AttemptLifecycleError> {
+        fallback: AttemptOutcome,
+    ) -> Result<AttemptOutcome, AttemptLifecycleError> {
         self.take()?.finalize_not_admitted(fallback)
     }
 }
@@ -1040,18 +1035,15 @@ impl AttemptFinalizer {
     /// to the observation seal so footer, report, and terminal boundary agree.
     pub(crate) fn terminalize_for_release(
         &self,
-        fallback: RuntimeTerminalOutcome,
-    ) -> Result<RuntimeTerminalOutcome, AttemptLifecycleError> {
+        fallback: AttemptOutcome,
+    ) -> Result<AttemptOutcome, AttemptLifecycleError> {
         // Only the attempt's terminal commit requests the release, so the
         // committed outcome is already in place; the linear finalizer
         // resolves it and does not manufacture a second commit.
         Ok(self.0.canonical_terminal_outcome(fallback))
     }
 
-    fn finalize_not_admitted(
-        self,
-        fallback: RuntimeTerminalOutcome,
-    ) -> Result<RuntimeTerminalOutcome, AttemptLifecycleError> {
+    fn finalize_not_admitted(self, fallback: AttemptOutcome) -> Result<AttemptOutcome, AttemptLifecycleError> {
         let mut lifecycle = self.0.lock_lifecycle();
         let outcome = match lifecycle.terminal_outcome() {
             Some(outcome) => outcome.clone(),
@@ -1123,18 +1115,15 @@ impl AttemptAdmission {
 
     pub(crate) fn terminalize_for_release(
         &self,
-        fallback: RuntimeTerminalOutcome,
-    ) -> Result<RuntimeTerminalOutcome, AttemptLifecycleError> {
+        fallback: AttemptOutcome,
+    ) -> Result<AttemptOutcome, AttemptLifecycleError> {
         self.0.terminalize_for_release(fallback)
     }
 
     /// Finishes an admission that ended without a grant: rejection,
     /// cancellation, or queue timeout. A terminal outcome the owner already
     /// committed wins over `fallback`.
-    pub(crate) fn finish_not_admitted(
-        self,
-        fallback: RuntimeTerminalOutcome,
-    ) -> Result<RuntimeTerminalOutcome, AttemptLifecycleError> {
+    pub(crate) fn finish_not_admitted(self, fallback: AttemptOutcome) -> Result<AttemptOutcome, AttemptLifecycleError> {
         self.0.finalize_not_admitted(fallback)
     }
 
@@ -1217,7 +1206,7 @@ impl AttemptHandle {
     /// that returned path; this records only its bounded stable summary.
     pub fn record_native_failure(&self, error: &QueryError) {
         let operation = self.0.lock_lifecycle().failure_operation();
-        if let Some(summary) = RuntimeTerminalOutcome::primary_failure_from_query_error(error, operation) {
+        if let Some(summary) = AttemptOutcome::primary_failure_from_query_error(error, operation) {
             self.0.lock_lifecycle().primary_failure(summary);
         }
     }
@@ -1346,7 +1335,7 @@ mod tests {
     /// Seals the attempt's observation after GPU cleanup the way the query
     /// service does: with the lifecycle's resolved outcome and the attempt's
     /// report publisher.
-    fn seal_after_cleanup(begin: &AttemptBegin, publisher: &AttemptReportPublisher, fallback: RuntimeTerminalOutcome) {
+    fn seal_after_cleanup(begin: &AttemptBegin, publisher: &AttemptReportPublisher, fallback: AttemptOutcome) {
         let outcome = begin.owner.0.core.canonical_terminal_outcome(fallback);
         let _ = publisher.seal(outcome).deliver();
     }
@@ -1363,9 +1352,9 @@ mod tests {
         let completion = begin.completion.completion();
         native_disposition(&begin);
         clock.set_monotonic_ns(10);
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
         let report = completion.wait_timeout(Duration::from_secs(1)).expect("report published");
-        assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+        assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
         assert_eq!(report.disposition, AttemptDisposition::Native);
         assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::NotRequired);
         assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::NotAdmitted);
@@ -1414,7 +1403,7 @@ mod tests {
         });
 
         native_disposition(&begin);
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
 
         let report = completion.try_report().expect("completion is published after sink delivery");
         let delivered = delivered.lock().unwrap();
@@ -1435,7 +1424,7 @@ mod tests {
 
         let (sealed, seal_finished) = mpsc::channel();
         let owner = begin.owner;
-        thread::spawn(move || sealed.send(owner.commit_terminal(RuntimeTerminalOutcome::Succeeded)));
+        thread::spawn(move || sealed.send(owner.commit_terminal(AttemptOutcome::Succeeded)));
         seal_finished
             .recv_timeout(Duration::from_secs(5))
             .expect("the seal finishes while its report sink writes to the same observation")
@@ -1450,12 +1439,12 @@ mod tests {
         let completion = begin.completion.completion();
         native_disposition(&begin);
 
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Cancelled).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Cancelled).unwrap();
         let report = completion.wait_timeout(Duration::from_secs(1)).expect("report published");
         let snapshot = begin.owner.sealed_snapshot_for_test().expect("sealed");
 
-        assert_eq!(report.outcome, RuntimeTerminalOutcome::Cancelled);
-        assert_eq!(snapshot.footer().terminal, Some(RuntimeTerminalOutcome::Cancelled));
+        assert_eq!(report.outcome, AttemptOutcome::Cancelled);
+        assert_eq!(snapshot.footer().terminal, Some(AttemptOutcome::Cancelled));
         assert_eq!(snapshot.attempt_report().expect("attempt report embedded"), report.as_ref());
         assert!(snapshot.events().iter().any(|event| {
             matches!(event.payload, RuntimeObservationPayload::QueryBoundary { boundary: QueryBoundaryKind::Cancelled })
@@ -1476,7 +1465,7 @@ mod tests {
         handle.record_physical_execution_started().unwrap();
         handle.record_gpu_execution_started().unwrap();
         clock.set_monotonic_ns(20);
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
         assert!(!completion.is_ready(), "admitted attempt must wait for the post-cleanup seal");
         // The engine seals the observation owner after GPU cleanup.
         clock.set_monotonic_ns(30);
@@ -1504,7 +1493,7 @@ mod tests {
                 AttemptHealthTransition::HealthyReuse,
             ))
             .unwrap();
-        seal_after_cleanup(&begin, &publisher, RuntimeTerminalOutcome::Succeeded);
+        seal_after_cleanup(&begin, &publisher, AttemptOutcome::Succeeded);
         let report = completion.wait_timeout(Duration::from_secs(1)).expect("report published after seal");
         assert_eq!(report.timestamps.outcome_terminal_ns, 20);
         assert_eq!(report.timestamps.cleanup_complete_ns, Some(30));
@@ -1544,7 +1533,7 @@ mod tests {
                 status: Some(AttemptNativeStatus::Cudf(u32::MAX)),
             }),
         };
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
         admission
             .finish_admitted(
                 AttemptTerminalCommit::new(
@@ -1555,7 +1544,7 @@ mod tests {
                 .with_native_fault_evidence(native_fault_evidence),
             )
             .unwrap();
-        seal_after_cleanup(&begin, &publisher, RuntimeTerminalOutcome::Succeeded);
+        seal_after_cleanup(&begin, &publisher, AttemptOutcome::Succeeded);
 
         let report = begin.completion.completion().wait_timeout(Duration::from_secs(1)).expect("report");
         assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::RetainedQuarantine);
@@ -1574,7 +1563,7 @@ mod tests {
         );
         let publisher = admission.report_publisher();
         clock.set_monotonic_ns(20);
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
         clock.set_monotonic_ns(30);
         admission
             .finish_admitted(AttemptTerminalCommit::new(
@@ -1587,9 +1576,9 @@ mod tests {
             matches!(begin.owner.admission_binding().claim(), Err(AttemptLifecycleError::AdmissionAlreadyClaimed)),
             "the admission right is linear and cannot be claimed a second time"
         );
-        seal_after_cleanup(&begin, &publisher, RuntimeTerminalOutcome::Succeeded);
+        seal_after_cleanup(&begin, &publisher, AttemptOutcome::Succeeded);
         let report = completion.wait_timeout(Duration::from_secs(1)).expect("report");
-        assert!(matches!(report.outcome, RuntimeTerminalOutcome::Succeeded));
+        assert!(matches!(report.outcome, AttemptOutcome::Succeeded));
         assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::Completed);
         assert_eq!(report.cleanup_failure_count, 0);
         assert!(report.cleanup_failure_count_complete);
@@ -1606,13 +1595,13 @@ mod tests {
     #[test]
     fn double_terminalization_is_exactly_once() {
         let (begin, _clock, _counters) = test_begin(RuntimeObservationConfig::native_execution(), None);
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Dropped).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Dropped).unwrap();
         assert_eq!(
-            begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded),
+            begin.owner.commit_terminal(AttemptOutcome::Succeeded),
             Err(AttemptLifecycleError::DoubleTerminalization)
         );
         let report = begin.completion.completion().wait_timeout(Duration::from_secs(1)).expect("report");
-        assert!(matches!(report.outcome, RuntimeTerminalOutcome::Dropped));
+        assert!(matches!(report.outcome, AttemptOutcome::Dropped));
     }
 
     #[test]
@@ -1622,7 +1611,7 @@ mod tests {
         begin.owner.cancellation().cancel();
         drop(begin.owner);
         let report = completion.wait_timeout(Duration::from_secs(1)).expect("drop publishes the report");
-        assert_eq!(report.outcome, RuntimeTerminalOutcome::Cancelled);
+        assert_eq!(report.outcome, AttemptOutcome::Cancelled);
     }
 
     #[test]
@@ -1631,7 +1620,7 @@ mod tests {
         let completion = begin.completion.completion();
         drop(begin.owner);
         let report = completion.wait_timeout(Duration::from_secs(1)).expect("drop publishes the report");
-        assert!(matches!(report.outcome, RuntimeTerminalOutcome::Dropped));
+        assert!(matches!(report.outcome, AttemptOutcome::Dropped));
     }
 
     #[test]
@@ -1642,14 +1631,14 @@ mod tests {
             native_disposition(&begin);
             begin
                 .owner
-                .commit_terminal(RuntimeTerminalOutcome::Failed {
+                .commit_terminal(AttemptOutcome::Failed {
                     error_code: AttemptFailureCode::Query(QueryErrorCode::Internal),
                     error_status: AttemptFailureStatus::Permanent,
                 })
                 .unwrap();
             let report = completion.wait_timeout(Duration::from_secs(1)).expect("report");
             assert_eq!(report.disposition, AttemptDisposition::Native);
-            assert!(matches!(report.outcome, RuntimeTerminalOutcome::Failed { .. }));
+            assert!(matches!(report.outcome, AttemptOutcome::Failed { .. }));
             assert!(report.timestamps.report_ready_ns.is_some());
             assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::NotRequired);
         }
@@ -1661,24 +1650,24 @@ mod tests {
         let (begin, _clock, counters) =
             test_begin(RuntimeObservationConfig::native_execution(), Some(Arc::clone(&queue)));
         drop(begin.completion.completion());
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
         assert_eq!(counters.snapshot().reports_ready, 1);
         assert_eq!(counters.snapshot().completion_queue_pushed, 1);
         assert_eq!(counters.snapshot().completion_queue_overflowed, 0);
         let drained = queue.drain(8);
         assert_eq!(drained.len(), 1);
-        assert!(matches!(drained[0].outcome, RuntimeTerminalOutcome::Succeeded));
+        assert!(matches!(drained[0].outcome, AttemptOutcome::Succeeded));
 
         // The second abandoned report fills the capacity-one queue.
         let (begin2, _clock2, counters2) =
             test_begin(RuntimeObservationConfig::native_execution(), Some(Arc::clone(&queue)));
         drop(begin2.completion.completion());
-        begin2.owner.commit_terminal(RuntimeTerminalOutcome::Dropped).unwrap();
+        begin2.owner.commit_terminal(AttemptOutcome::Dropped).unwrap();
         assert_eq!(counters2.snapshot().completion_queue_pushed, 1);
         let (begin3, _clock3, counters3) =
             test_begin(RuntimeObservationConfig::native_execution(), Some(Arc::clone(&queue)));
         drop(begin3.completion.completion());
-        begin3.owner.commit_terminal(RuntimeTerminalOutcome::Dropped).unwrap();
+        begin3.owner.commit_terminal(AttemptOutcome::Dropped).unwrap();
         assert_eq!(counters3.snapshot().completion_queue_overflowed, 1);
         // The capacity-one queue still holds the second report; the third was
         // counted as delivery loss without blocking the commit.
@@ -1691,7 +1680,7 @@ mod tests {
         let (begin, _clock, _counters) =
             test_begin(RuntimeObservationConfig::native_execution(), Some(Arc::clone(&queue)));
         drop(begin.completion.completion());
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
         let report = queue.drain(8).pop().expect("abandoned report");
         // Hold the queue mutex while a pusher arrives: with spare capacity, the
         // push waits for the lock and does not fail as if the queue were full.
@@ -1720,7 +1709,7 @@ mod tests {
         let (begin, _clock, counters) =
             test_begin(RuntimeObservationConfig::native_execution(), Some(Arc::clone(&queue)));
         let _held = begin.completion.completion();
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
         assert_eq!(counters.snapshot().completion_queue_pushed, 0);
         assert!(queue.drain(4).is_empty());
         assert!(_held.is_ready());
@@ -1752,7 +1741,7 @@ mod tests {
         seal_after_cleanup(
             &begin,
             &publisher,
-            RuntimeTerminalOutcome::Failed {
+            AttemptOutcome::Failed {
                 error_code: AttemptFailureCode::Query(QueryErrorCode::RapidsTemporaryFailure),
                 error_status: AttemptFailureStatus::Temporary,
             },
@@ -1763,7 +1752,7 @@ mod tests {
         assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::CompletedWithFailures);
         assert!(matches!(
             report.outcome,
-            RuntimeTerminalOutcome::Failed { ref error_code, .. }
+            AttemptOutcome::Failed { ref error_code, .. }
                 if *error_code == AttemptFailureCode::Query(QueryErrorCode::RapidsTemporaryFailure)
         ));
         let primary = report.primary_failure.as_ref().expect("primary failure summary");
@@ -1825,7 +1814,7 @@ mod tests {
         .with_source(std::io::Error::other("original source cause"));
         handle.record_native_failure(&error);
 
-        let terminal = admission.terminalize_for_release(RuntimeTerminalOutcome::Dropped).unwrap();
+        let terminal = admission.terminalize_for_release(AttemptOutcome::Dropped).unwrap();
         admission
             .finish_admitted(AttemptTerminalCommit::new(
                 AttemptCapacityDisposition::Released,
@@ -1839,7 +1828,7 @@ mod tests {
         let report = begin.completion.completion().wait_timeout(Duration::from_secs(1)).expect("report");
         assert!(matches!(
             report.outcome,
-            RuntimeTerminalOutcome::Failed {
+            AttemptOutcome::Failed {
                 error_code: AttemptFailureCode::Query(QueryErrorCode::RapidsTemporaryFailure),
                 error_status: AttemptFailureStatus::Temporary,
             }
@@ -1872,7 +1861,7 @@ mod tests {
         );
         handle.record_native_failure(&error);
 
-        let terminal = admission.terminalize_for_release(RuntimeTerminalOutcome::Dropped).unwrap();
+        let terminal = admission.terminalize_for_release(AttemptOutcome::Dropped).unwrap();
         admission
             .finish_admitted(AttemptTerminalCommit::new(
                 AttemptCapacityDisposition::Released,
@@ -1897,7 +1886,7 @@ mod tests {
             AttemptAdmissionFact { admission_sequence: 1, admission_wait_ns: 0, device_ordinal: 0, grant_bytes: 1 },
         );
         let publisher = admission.report_publisher();
-        begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+        begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
         let cleanup_error = QueryError::new(QueryErrorCode::Internal, "test.cleanup", "ring-full cleanup failure");
         handle.record_cleanup_failure(CleanupFailurePhase::QueryServiceCleanup, &cleanup_error);
         admission
@@ -1907,7 +1896,7 @@ mod tests {
                 AttemptHealthTransition::HealthyReuse,
             ))
             .unwrap();
-        seal_after_cleanup(&begin, &publisher, RuntimeTerminalOutcome::Succeeded);
+        seal_after_cleanup(&begin, &publisher, AttemptOutcome::Succeeded);
 
         let report = begin.completion.completion().wait_timeout(Duration::from_secs(1)).expect("report");
         assert_eq!(report.cleanup_failure_count, 1);
@@ -1935,7 +1924,7 @@ mod tests {
         begin.owner.commit_query_error(&error).unwrap();
 
         let report = begin.completion.completion().wait_timeout(Duration::from_secs(1)).expect("report");
-        assert_eq!(report.outcome, RuntimeTerminalOutcome::Cancelled);
+        assert_eq!(report.outcome, AttemptOutcome::Cancelled);
         let summary = report.primary_failure.as_ref().expect("deadline summary");
         assert_eq!(summary.code(), AttemptFailureCode::Query(QueryErrorCode::Cancelled));
         assert_eq!(summary.origin(), AttemptFailureOrigin::Native);
@@ -1954,7 +1943,7 @@ mod tests {
             begin.owner.commit_query_error(&error).unwrap();
 
             let report = begin.completion.completion().wait_timeout(Duration::from_secs(1)).expect("report");
-            assert_eq!(report.outcome, RuntimeTerminalOutcome::Cancelled);
+            assert_eq!(report.outcome, AttemptOutcome::Cancelled);
             let summary = report.primary_failure.as_ref().expect("control cancellation summary");
             assert_eq!(summary.code(), AttemptFailureCode::Query(QueryErrorCode::Cancelled));
             assert_eq!(summary.origin(), AttemptFailureOrigin::AttemptControl);
@@ -1965,9 +1954,9 @@ mod tests {
     #[test]
     fn control_terminal_paths_publish_text_free_primary_summaries() {
         for (outcome, code) in [
-            (RuntimeTerminalOutcome::Cancelled, AttemptFailureCode::Query(QueryErrorCode::Cancelled)),
-            (RuntimeTerminalOutcome::Dropped, AttemptFailureCode::Dropped),
-            (RuntimeTerminalOutcome::Panicked, AttemptFailureCode::Panicked),
+            (AttemptOutcome::Cancelled, AttemptFailureCode::Query(QueryErrorCode::Cancelled)),
+            (AttemptOutcome::Dropped, AttemptFailureCode::Dropped),
+            (AttemptOutcome::Panicked, AttemptFailureCode::Panicked),
         ] {
             let (begin, _clock, _counters) = test_begin(RuntimeObservationConfig::native_execution(), None);
             begin.owner.commit_terminal(outcome).unwrap();
@@ -2024,7 +2013,7 @@ mod terminalize_race_tests {
             .unwrap();
         // The wrapper's later commit is refused with DoubleTerminalization.
         assert_eq!(
-            begin.owner.commit_terminal(RuntimeTerminalOutcome::Failed {
+            begin.owner.commit_terminal(AttemptOutcome::Failed {
                 error_code: AttemptFailureCode::DatafusionError,
                 error_status: AttemptFailureStatus::Permanent,
             }),
@@ -2034,7 +2023,7 @@ mod terminalize_race_tests {
         let report = begin.completion.completion().wait_timeout(Duration::from_secs(1)).expect("report");
         assert!(matches!(
             report.outcome,
-            RuntimeTerminalOutcome::Failed { ref error_code, .. }
+            AttemptOutcome::Failed { ref error_code, .. }
                 if *error_code == AttemptFailureCode::Query(QueryErrorCode::ServiceOverloaded)
         ));
         assert_eq!(report.disposition, AttemptDisposition::Native);
@@ -2073,7 +2062,7 @@ mod abandonment_race_tests {
             let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
             let publisher = std::thread::spawn(move || {
                 dropped_rx.recv().expect("drop signal");
-                begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+                begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
                 begin.owner
             });
             drop(completion);
@@ -2098,13 +2087,13 @@ mod abandonment_race_tests {
                 cloner_factory.completion()
             });
             go_tx.send(()).expect("go");
-            begin.owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).unwrap();
+            begin.owner.commit_terminal(AttemptOutcome::Succeeded).unwrap();
             let receiver = cloner.join().expect("cloner joins");
             // Whatever the interleaving, the cloned receiver can always read
             // the published report; the queue decision was made under one lock.
             assert!(matches!(
                 receiver.wait_timeout(Duration::from_secs(1)).map(|report| report.outcome.clone()),
-                Some(RuntimeTerminalOutcome::Succeeded)
+                Some(AttemptOutcome::Succeeded)
             ));
             drop(receiver);
         }

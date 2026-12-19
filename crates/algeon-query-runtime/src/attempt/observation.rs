@@ -12,9 +12,9 @@ use query_planning::correlation::{QueryId, TraceId};
 #[cfg(test)]
 use crate::observability::RuntimeObservationDeliveryGate;
 use crate::observability::{
-    AttemptReportSealProvider, QueryBoundaryKind, QueryCleanupSealDelivery, RuntimeObservationClock,
+    AttemptOutcome, AttemptReportSealProvider, QueryBoundaryKind, QueryCleanupSealDelivery, RuntimeObservationClock,
     RuntimeObservationConfig, RuntimeObservationHandle, RuntimeObservationPayload, RuntimeObservationSession,
-    RuntimeTerminalOutcome, SealedRuntimeObservationSnapshot,
+    SealedRuntimeObservationSnapshot,
 };
 
 /// An attempt's observation session.
@@ -65,11 +65,7 @@ impl AttemptObservation {
     /// Records the end of cleanup and the terminal boundary, then seals the
     /// session with `outcome` and the report `report` builds. Observer
     /// delivery is deferred to the returned value.
-    pub(crate) fn seal(
-        &self,
-        outcome: RuntimeTerminalOutcome,
-        report: &AttemptReportSealProvider,
-    ) -> QueryCleanupSealDelivery {
+    pub(crate) fn seal(&self, outcome: AttemptOutcome, report: &AttemptReportSealProvider) -> QueryCleanupSealDelivery {
         self.begin_cleanup();
         let handle = self.handle();
         handle.record(|| RuntimeObservationPayload::QueryBoundary { boundary: QueryBoundaryKind::CleanupFinished });
@@ -105,12 +101,12 @@ impl AttemptObservation {
     }
 }
 
-fn terminal_boundary(outcome: &RuntimeTerminalOutcome) -> QueryBoundaryKind {
+fn terminal_boundary(outcome: &AttemptOutcome) -> QueryBoundaryKind {
     match outcome {
-        RuntimeTerminalOutcome::Succeeded => QueryBoundaryKind::Succeeded,
-        RuntimeTerminalOutcome::Failed { .. } => QueryBoundaryKind::Failed,
-        RuntimeTerminalOutcome::Cancelled => QueryBoundaryKind::Cancelled,
-        RuntimeTerminalOutcome::Dropped => QueryBoundaryKind::Dropped,
-        RuntimeTerminalOutcome::Panicked => QueryBoundaryKind::Panicked,
+        AttemptOutcome::Succeeded => QueryBoundaryKind::Succeeded,
+        AttemptOutcome::Failed { .. } => QueryBoundaryKind::Failed,
+        AttemptOutcome::Cancelled => QueryBoundaryKind::Cancelled,
+        AttemptOutcome::Dropped => QueryBoundaryKind::Dropped,
+        AttemptOutcome::Panicked => QueryBoundaryKind::Panicked,
     }
 }

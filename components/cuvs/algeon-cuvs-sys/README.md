@@ -8,7 +8,7 @@ from the declarations fails at build time.
 
 [`algeon-cuvs`](https://docs.rs/algeon-cuvs) builds its resource handle and
 index types on these declarations; applications use
-[`algeon-datafusion`](https://docs.rs/algeon-datafusion).
+[`algeon`](https://algeon.dev/integration/datafusion-session).
 
 The build script selects the cuVS prefix from `CUVS_ROOT` or, when that is
 unset, from `cuvs-install` under `ALGEON_NATIVE_DIR`, as

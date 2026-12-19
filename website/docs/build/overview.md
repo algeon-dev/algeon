@@ -11,8 +11,8 @@ description: Run the Flight SQL server, build an embedded Rust application or co
 without compiling Algeon, or [build the server from source](#run-as-a-flight-sql-server).
 
 **Rust application.** Use the [checkout quickstart](../integration/datafusion-session.mdx#quickstart)
-with DataFusion 56.0. For the registry example with Algeon 0.1.1 and
-DataFusion 55.1 follow [Building for an Application](./rust-dependency.md).
+for unreleased `algeon` 0.2.0 and DataFusion 56.0. To build against
+local package archives, follow [Building for an Application](./rust-dependency.md).
 
 **Repository development.** Follow these guides in order:
 

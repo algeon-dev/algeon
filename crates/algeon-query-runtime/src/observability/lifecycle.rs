@@ -1,9 +1,9 @@
 //! Exactly-once query and task lifecycle guards.
 
 use super::{
-    MetricsRecorder, PlanExecutionBoundaryKind, PlanExecutionId, QueryMetricsCheckpoint, RuntimeEventContext,
-    RuntimeObservationHandle, RuntimeObservationOwner, RuntimeObservationPayload, RuntimeObservationSession,
-    RuntimeSpanId, RuntimeTaskId, RuntimeTaskLifecycleObservation, RuntimeTerminalOutcome,
+    AttemptOutcome, MetricsRecorder, PlanExecutionBoundaryKind, PlanExecutionId, QueryMetricsCheckpoint,
+    RuntimeEventContext, RuntimeObservationHandle, RuntimeObservationOwner, RuntimeObservationPayload,
+    RuntimeObservationSession, RuntimeSpanId, RuntimeTaskId, RuntimeTaskLifecycleObservation,
     SealedRuntimeObservationSnapshot, SourceReadFact, TaskAttemptId, TaskLifecycleState,
 };
 use crate::{attempt::AttemptHandle, metrics::SourceReadRuntimeMetrics};
@@ -145,17 +145,17 @@ impl RuntimeQueryLifecycle {
 
     /// Records cleanup and exactly one terminal, seals the owner, and consumes
     /// the lifecycle so Drop cannot emit a second terminal.
-    pub fn finish(mut self, outcome: RuntimeTerminalOutcome) -> Option<SealedRuntimeObservationSnapshot> {
+    pub fn finish(mut self, outcome: AttemptOutcome) -> Option<SealedRuntimeObservationSnapshot> {
         self.terminate(outcome)
     }
 
-    fn terminate(&mut self, outcome: RuntimeTerminalOutcome) -> Option<SealedRuntimeObservationSnapshot> {
+    fn terminate(&mut self, outcome: AttemptOutcome) -> Option<SealedRuntimeObservationSnapshot> {
         let plan_boundary = match &outcome {
-            RuntimeTerminalOutcome::Succeeded => PlanExecutionBoundaryKind::Finished,
-            RuntimeTerminalOutcome::Cancelled => PlanExecutionBoundaryKind::Cancelled,
-            RuntimeTerminalOutcome::Failed { .. }
-            | RuntimeTerminalOutcome::Dropped
-            | RuntimeTerminalOutcome::Panicked => PlanExecutionBoundaryKind::Failed,
+            AttemptOutcome::Succeeded => PlanExecutionBoundaryKind::Finished,
+            AttemptOutcome::Cancelled => PlanExecutionBoundaryKind::Cancelled,
+            AttemptOutcome::Failed { .. } | AttemptOutcome::Dropped | AttemptOutcome::Panicked => {
+                PlanExecutionBoundaryKind::Failed
+            },
         };
         self.record_plan(plan_boundary);
         self.owner.take().and_then(|owner| owner.finish_query(Some(outcome)))
@@ -214,17 +214,17 @@ impl RuntimePlanExecutionLifecycle {
 
     /// Records the plan terminal and contributes its outcome to the query
     /// owner without sealing the shared observation session.
-    pub fn finish(mut self, outcome: RuntimeTerminalOutcome) {
+    pub fn finish(mut self, outcome: AttemptOutcome) {
         self.terminate(outcome);
     }
 
-    fn terminate(&mut self, outcome: RuntimeTerminalOutcome) {
+    fn terminate(&mut self, outcome: AttemptOutcome) {
         let boundary = match &outcome {
-            RuntimeTerminalOutcome::Succeeded => PlanExecutionBoundaryKind::Finished,
-            RuntimeTerminalOutcome::Cancelled => PlanExecutionBoundaryKind::Cancelled,
-            RuntimeTerminalOutcome::Failed { .. }
-            | RuntimeTerminalOutcome::Dropped
-            | RuntimeTerminalOutcome::Panicked => PlanExecutionBoundaryKind::Failed,
+            AttemptOutcome::Succeeded => PlanExecutionBoundaryKind::Finished,
+            AttemptOutcome::Cancelled => PlanExecutionBoundaryKind::Cancelled,
+            AttemptOutcome::Failed { .. } | AttemptOutcome::Dropped | AttemptOutcome::Panicked => {
+                PlanExecutionBoundaryKind::Failed
+            },
         };
         self.record_plan(boundary);
         self.finished = true;
@@ -246,8 +246,7 @@ impl Drop for RuntimePlanExecutionLifecycle {
         if self.finished {
             return;
         }
-        let outcome =
-            if std::thread::panicking() { RuntimeTerminalOutcome::Panicked } else { RuntimeTerminalOutcome::Dropped };
+        let outcome = if std::thread::panicking() { AttemptOutcome::Panicked } else { AttemptOutcome::Dropped };
         self.terminate(outcome);
     }
 }
@@ -257,8 +256,7 @@ impl Drop for RuntimeQueryLifecycle {
         if self.owner.is_none() {
             return;
         }
-        let outcome =
-            if std::thread::panicking() { RuntimeTerminalOutcome::Panicked } else { RuntimeTerminalOutcome::Dropped };
+        let outcome = if std::thread::panicking() { AttemptOutcome::Panicked } else { AttemptOutcome::Dropped };
         let _ = self.terminate(outcome);
     }
 }
@@ -368,10 +366,10 @@ mod tests {
         let lifecycle =
             RuntimePlanExecutionLifecycle::from_handle(owner.handle(), PlanExecutionId::new("coordinator-plan"));
 
-        lifecycle.finish(RuntimeTerminalOutcome::Succeeded);
+        lifecycle.finish(AttemptOutcome::Succeeded);
 
         assert!(owner.sealed_snapshot().is_none(), "plan completion must not seal a coordinator-owned query root");
-        let snapshot = owner.finish_query(Some(RuntimeTerminalOutcome::Succeeded)).unwrap();
+        let snapshot = owner.finish_query(Some(AttemptOutcome::Succeeded)).unwrap();
         assert!(snapshot.events().iter().any(|event| matches!(
             event.payload,
             RuntimeObservationPayload::PlanExecutionBoundary { boundary: PlanExecutionBoundaryKind::Finished }

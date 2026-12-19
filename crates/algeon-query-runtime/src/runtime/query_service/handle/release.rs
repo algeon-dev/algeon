@@ -36,8 +36,8 @@ use crate::{
         AttemptBatchUsage, AttemptStreamProviderRoute,
         allocator_correlation::AttemptCacheScopeAllocatorCorrelation,
         query_service::{
-            AdmissionRequestId, AttemptCapabilityEvidence, ExecutionContext, Mutex, QueryCompletion,
-            QueryServiceEpochUser, QueryServiceInner, RuntimeObservationHandle, RuntimeTerminalOutcome,
+            AdmissionRequestId, AttemptCapabilityEvidence, AttemptOutcome, ExecutionContext, Mutex, QueryCompletion,
+            QueryServiceEpochUser, QueryServiceInner, RuntimeObservationHandle,
             service::{disposition::CleanupEvidence, transaction::AdmissionEnvelope},
         },
         service_stream::StreamCleanupOutcome,
@@ -79,7 +79,7 @@ pub(super) struct QueryHandleRelease {
     /// Sampled after the terminal outcome is resolved but before GPU cleanup
     /// begins. The timestamp is obtained only from an admitted attempt clock.
     pub(super) outcome_terminal_domain_usage: Option<AttemptTimedDomainUsage>,
-    pub(super) terminal_outcome: RuntimeTerminalOutcome,
+    pub(super) terminal_outcome: AttemptOutcome,
     /// Set by the first `start_release`; a second entry only completes the
     /// internal cleanup.
     pub(super) release_started: bool,
@@ -137,8 +137,8 @@ impl QueryHandleRelease {
     /// task is submitted. The stored value is the exact terminal outcome used
     /// after cleanup for report publication and capacity accounting.
     pub(super) fn resolve_terminal_outcome_before_gpu_cleanup(&mut self) {
-        self.terminal_outcome = self.completion.as_ref().map_or(RuntimeTerminalOutcome::Dropped, |completion| {
-            completion.resolve_terminal_outcome_for_cleanup(RuntimeTerminalOutcome::Dropped)
+        self.terminal_outcome = self.completion.as_ref().map_or(AttemptOutcome::Dropped, |completion| {
+            completion.resolve_terminal_outcome_for_cleanup(AttemptOutcome::Dropped)
         });
         self.capture_outcome_terminal_domain_usage();
     }
@@ -283,7 +283,7 @@ impl QueryHandleRelease {
             envelope_release_gate: None,
             terminal_domain_usage: None,
             outcome_terminal_domain_usage: None,
-            terminal_outcome: RuntimeTerminalOutcome::Dropped,
+            terminal_outcome: AttemptOutcome::Dropped,
             release_started: true,
             internal_cleanup_finished: true,
         }

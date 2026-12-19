@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::{fs, io::Write as _};
 
 #[cfg(feature = "flight-sql-stress-check")]
-use algeon_datafusion::native_report::bench_support::{
+use algeon::native_report::bench_support::{
     ParityFloatTolerance, ParityStatus, compare_record_batches, sql_top_level_order_by_covers_output_columns,
 };
 #[cfg(any(test, feature = "flight-sql-stress-check"))]

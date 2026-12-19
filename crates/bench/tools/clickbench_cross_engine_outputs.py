@@ -132,7 +132,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout-seconds", type=int, default=3600)
     parser.add_argument("--duckdb-bin", default=os.environ.get("DUCKDB", "duckdb"))
     parser.add_argument("--cargo-bin", default=os.environ.get("CARGO", "cargo"))
-    parser.add_argument("--release", action="store_true", help="Use cargo run --release for DataFusion/algeon-datafusion.")
+    parser.add_argument("--release", action="store_true", help="Use cargo run --release for DataFusion/algeon.")
     parser.add_argument("--no-gpu-flock", action="store_true", help="Do not wrap native GPU runs with flock /tmp/cudf-gpu.lock.")
     parser.add_argument(
         "--native-profile",

@@ -252,7 +252,7 @@ workspace and lockfile. For a smaller edit loop, select a package while
 retaining the same feature contract:
 
 ```bash
-cargo build -p algeon-datafusion --all-features
+cargo build -p algeon --all-features
 cargo build -p algeon-query-engine --all-features
 cargo build -p algeon-cudf --all-features
 ```

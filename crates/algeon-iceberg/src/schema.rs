@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use algeon_datafusion::error::{Error, ErrorCode, Result};
+use algeon::error::{Error, ErrorCode, Result};
 use arrow::datatypes::SchemaRef;
 use datafusion::datasource::physical_plan::parquet::transform_schema_to_view;
 use iceberg::{

@@ -1,7 +1,7 @@
 //! cuGraph admission and memory-governance stress harness.
 //!
 //! The library-mode stress binary builds one process-scoped
-//! `AlgeonGpuBackend`, installs cuGraph SQL on per-worker `SessionContext`s,
+//! `GpuBackend`, installs cuGraph SQL on per-worker `SessionContext`s,
 //! fires a configurable concurrent workload, and reports
 //!
 //! - one TSV row per executed query (admission facts, reservation facts,
@@ -25,13 +25,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::{
+use algeon::{
     backend::{
-        AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, AlgeonGpuQueuePolicy, GpuDeviceMemoryLimit,
-        GpuMemoryOwnership,
+        GpuBackend, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy,
     },
     cugraph_sql::CugraphSqlConfig,
-    native_exec::{AlgeonNativeExecutionConfig, SourceChunking},
+    native_exec::{NativeExecutionConfig, SourceChunking},
     native_report::NativeDataFusionExecutionMetrics,
     planner::plan_with_native_diagnostics,
     report::CandidateOutcome,
@@ -242,36 +241,35 @@ struct WorkerRows {
     measured: Vec<QueryRow>,
 }
 
-fn build_backend(config: &HarnessConfig) -> Result<AlgeonGpuBackend, Box<dyn Error>> {
-    let execution_config = AlgeonNativeExecutionConfig::new(SourceChunking::try_new(256 * 1024 * 1024, 1024, 3, 1)?);
+fn build_backend(config: &HarnessConfig) -> Result<GpuBackend, Box<dyn Error>> {
+    let execution_config = NativeExecutionConfig::new(SourceChunking::try_new(256 * 1024 * 1024, 1024, 3, 1)?);
     let memory_limit = match config.device_budget_bytes {
         Some(limit_bytes) => GpuDeviceMemoryLimit::Explicit { limit_bytes },
         None => GpuDeviceMemoryLimit::Automatic {
-            headroom_bytes: AlgeonNativeExecutionConfig::AUTO_SIZED_DEVICE_BUDGET_HEADROOM_BYTES,
+            headroom_bytes: NativeExecutionConfig::AUTO_SIZED_DEVICE_BUDGET_HEADROOM_BYTES,
             fallback_bytes: DEFAULT_NATIVE_DEVICE_BUDGET_BYTES,
             fraction: config.budget_fraction.map(GpuMemoryFraction::new).transpose()?,
         },
     };
-    let admission =
-        AlgeonGpuQueuePolicy::default().with_max_queue_wait(Duration::from_millis(config.max_queue_wait_ms));
+    let admission = GpuQueuePolicy::default().with_max_queue_wait(Duration::from_millis(config.max_queue_wait_ms));
     let devices = config.device_ordinals.iter().copied().map(|ordinal| {
-        let mut profile = AlgeonGpuDeviceProfile::new(ordinal)
+        let mut profile = GpuDeviceProfile::new(ordinal)
             .with_memory_limit(memory_limit)
             .with_max_active_attempts(config.max_active_attempts_per_device);
         if let Some(default_query_limit_bytes) = config.default_query_limit_bytes {
             profile = profile.with_default_query_limit_bytes(default_query_limit_bytes);
         }
-        AlgeonGpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive)
+        GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive)
     });
-    let builder = AlgeonGpuBackend::builder()
-        .devices(devices)
+    let builder = GpuBackend::builder()
+        .with_devices(devices)
         .with_native_execution_config(execution_config)
-        .queue_policy(admission);
+        .with_queue_policy(admission);
     Ok(builder.build()?)
 }
 
 async fn build_session(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     config: &HarnessConfig,
     request: &Request,
 ) -> Result<SessionContext, Box<dyn Error>> {
@@ -300,7 +298,7 @@ async fn build_session(
     Ok(ctx)
 }
 
-async fn discover_seed(backend: &AlgeonGpuBackend, config: &HarnessConfig) -> Result<i64, Box<dyn Error>> {
+async fn discover_seed(backend: &GpuBackend, config: &HarnessConfig) -> Result<i64, Box<dyn Error>> {
     let request = Request {
         task_index: 0,
         spec: QuerySpec { label: "seed".into(), sql: String::new(), needs_papers: false, needs_fos: false },

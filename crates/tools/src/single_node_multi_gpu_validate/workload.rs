@@ -1,7 +1,7 @@
 //! The measured query catalog and profile-label resolution.
 //!
 //! Relational SQL comes from `workloads`. The cuGraph SQL lives here
-//! because it names `algeon-datafusion` table functions, which the neutral
+//! because it names `algeon` table functions, which the neutral
 //! workload crate cannot reference.
 //!
 //! Only the measured run executes a selected query; CPU-only feature builds
@@ -354,7 +354,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[cfg(feature = "single-node-multi-gpu-validate-run")]
-    use algeon_datafusion::cugraph_sql::{
+    use algeon::cugraph_sql::{
         CUGRAPH_BETWEENNESS_CENTRALITY_FUNCTION as AdapterCugraphBetweennessCentralityFunction,
         CUGRAPH_BFS_FUNCTION as AdapterCugraphBfsFunction,
         CUGRAPH_FORCE_ATLAS2_FUNCTION as AdapterCugraphForceAtlas2Function,

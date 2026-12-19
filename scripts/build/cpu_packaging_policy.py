@@ -473,7 +473,7 @@ def command_build(args: argparse.Namespace) -> None:
         "--bin",
         SERVER_BINARY,
     ]
-    with tempfile.TemporaryDirectory(prefix="algeon-datafusion-cpu-package-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="algeon-cpu-package-") as temporary:
         cwd = Path(temporary)
         ensure_clean_cwd(cwd)
         fixed_tool_versions = collect_fixed_tool_versions(policy, cwd=cwd, environment=environment)

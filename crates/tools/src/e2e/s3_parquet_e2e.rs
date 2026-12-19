@@ -24,11 +24,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::{
-    attempt::{AlgeonAttempt, AttemptOptions},
-    backend::{AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, GpuMemoryOwnership},
-    native_exec::{AlgeonNativeExecutionConfig, S3SourceStorageProfile},
-    planner::{AlgeonGpuExecutionMode, AlgeonNativeOptimizerConfig, FinalPlanDisposition, classify_final_plan},
+use algeon::{
+    attempt::{AttemptOptions, QueryAttempt},
+    backend::{GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership},
+    native_exec::{NativeExecutionConfig, S3SourceStorageProfile},
+    planner::{FinalPlanDisposition, GpuExecutionMode, NativeOptimizerConfig, classify_final_plan},
     server::{
         ALGEON_SERVER_CONFIG_FILE_ENV, ServerConfig, backend_from_server_config, build_session_context_with_backend,
     },
@@ -115,7 +115,7 @@ pub async fn run(args: Vec<String>) -> E2eResult<()> {
     let run_id = format!("{}-{nanos}", std::process::id());
     let cases = cases(&settings.bucket, &run_id);
 
-    let backend = library_backend(&settings.storage, AlgeonGpuExecutionMode::NativeRequired)?;
+    let backend = library_backend(&settings.storage, GpuExecutionMode::NativeRequired)?;
     let ctx = library_session(&backend)?;
     let store = ctx.runtime_env().object_store(ObjectStoreUrl::parse(format!("s3://{}", settings.bucket))?)?;
     close(ctx, backend)?;
@@ -135,8 +135,8 @@ pub async fn run(args: Vec<String>) -> E2eResult<()> {
 
 async fn run_scenarios(settings: &Settings, cases: &[Case], run_id: &str) -> E2eResult<()> {
     for (label, mode, disposition) in [
-        ("library native_required", AlgeonGpuExecutionMode::NativeRequired, FinalPlanDisposition::Native),
-        ("library functions_only", AlgeonGpuExecutionMode::FunctionsOnly, FinalPlanDisposition::DataFusion),
+        ("library native_required", GpuExecutionMode::NativeRequired, FinalPlanDisposition::Native),
+        ("library functions_only", GpuExecutionMode::FunctionsOnly, FinalPlanDisposition::DataFusion),
     ] {
         let backend = library_backend(&settings.storage, mode)?;
         let ctx = library_session(&backend)?;
@@ -206,18 +206,23 @@ fn optional_env(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-fn device() -> AlgeonGpuDeviceConfig {
-    AlgeonGpuDeviceConfig::new(AlgeonGpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive)
+fn device() -> GpuDeviceConfig {
+    GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive)
 }
 
-fn library_backend(storage: &S3SourceStorageProfile, mode: AlgeonGpuExecutionMode) -> E2eResult<AlgeonGpuBackend> {
-    let optimizer_config = AlgeonNativeOptimizerConfig::default()
+fn library_backend(storage: &S3SourceStorageProfile, mode: GpuExecutionMode) -> E2eResult<GpuBackend> {
+    let optimizer_config = NativeOptimizerConfig::default()
         .with_execution_mode(mode)
-        .with_native_execution_config(AlgeonNativeExecutionConfig::default().with_s3_storage(storage.clone()));
-    Ok(AlgeonGpuBackend::builder().with_optimizer_config(optimizer_config).devices([device()]).build()?)
+        .with_native_execution_config(NativeExecutionConfig::default().with_s3_storage(storage.clone()));
+    Ok(GpuBackend::builder()
+        .with_execution_mode(optimizer_config.execution_mode())
+        .with_native_execution_config(optimizer_config.native_execution_config().clone())
+        .with_native_optimizer_options(optimizer_config.native_optimizer_options().clone())
+        .with_devices([device()])
+        .build()?)
 }
 
-fn library_session(backend: &AlgeonGpuBackend) -> E2eResult<SessionContext> {
+fn library_session(backend: &GpuBackend) -> E2eResult<SessionContext> {
     let state = backend.install_on(SessionStateBuilder::new_with_default_features())?.build();
     Ok(SessionContext::new_with_state(state))
 }
@@ -236,7 +241,7 @@ fn server_config(dir: &Path, settings: &Settings) -> E2eResult<ServerConfig> {
     Ok(config.with_gpu_memory_ownership([(0, GpuMemoryOwnership::WholeDeviceExclusive)]))
 }
 
-fn close(ctx: SessionContext, backend: AlgeonGpuBackend) -> E2eResult<()> {
+fn close(ctx: SessionContext, backend: GpuBackend) -> E2eResult<()> {
     // The next backend in this process needs the owner lease this one holds.
     drop(ctx);
     backend.close_and_wait(CLOSE_TIMEOUT)?;
@@ -331,7 +336,7 @@ async fn delete(store: &dyn ObjectStore, uploaded: &[ObjectStorePath]) -> E2eRes
 
 async fn check_cases(
     label: &str,
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     ctx: &SessionContext,
     cases: &[Case],
     disposition: FinalPlanDisposition,
@@ -361,7 +366,7 @@ fn split_scans_into_ranges(ctx: &SessionContext) {
 /// Plans and runs the aggregate over the case's objects as one attempt and
 /// returns the number of byte-ranged files in the scanned plan.
 async fn check(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     ctx: &SessionContext,
     case: &Case,
     disposition: FinalPlanDisposition,
@@ -400,7 +405,7 @@ async fn check(
 
 /// A native plan no longer holds the file scan, so its ranged files come from
 /// the attempt's source diagnostics. A DataFusion plan still holds them.
-fn ranged_file_count(attempt: &AlgeonAttempt, plan: &dyn ExecutionPlan, disposition: FinalPlanDisposition) -> usize {
+fn ranged_file_count(attempt: &QueryAttempt, plan: &dyn ExecutionPlan, disposition: FinalPlanDisposition) -> usize {
     match disposition {
         FinalPlanDisposition::Native => attempt.planning_diagnostics().map_or(0, |diagnostics| {
             diagnostics.source_diagnostics.iter().map(|source| source.ranged_file_count).sum()

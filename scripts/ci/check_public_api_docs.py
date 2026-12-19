@@ -269,7 +269,7 @@ class DocumentationPolicy:
             inherent = implementation["trait"] is None
             self.children(crate, implementation["items"], path, inherent, inherent)
 
-    def check(self, root: str = "algeon_datafusion") -> list[str]:
+    def check(self, root: str = "algeon") -> list[str]:
         document = self.load(root)
         self.enqueue(root, document["root"], root)
         while self.queue:

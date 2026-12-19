@@ -1,6 +1,6 @@
 use std::{fmt::Write as _, sync::Arc};
 
-use algeon_datafusion::native_exec::AlgeonNativeExec;
+use algeon::native_exec::AlgeonNativeExec;
 use datafusion::physical_plan::ExecutionPlan;
 use query_planning::admission::AdmittedPlan;
 

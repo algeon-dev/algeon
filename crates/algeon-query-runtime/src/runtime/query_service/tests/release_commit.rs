@@ -50,7 +50,7 @@ fn assert_legal_resident_output(case: &str, build: impl FnOnce(&Arc<CudfRuntime>
     drop(context);
     attempt_handle.record_physical_execution_started().expect("physical execution starts");
     attempt_handle.record_gpu_execution_started().expect("GPU execution starts");
-    attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("terminal outcome");
+    attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("terminal outcome");
 
     drop(admitted);
     wait_until(Instant::now() + Duration::from_secs(10), || completion.is_ready(), case);
@@ -150,7 +150,7 @@ fn close_with_retained_gpu_result_waits_for_release_instead_of_claiming_quiescen
     drop(context);
     attempt_handle.record_physical_execution_started().expect("physical execution starts");
     attempt_handle.record_gpu_execution_started().expect("GPU execution starts");
-    attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("terminal outcome");
+    attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("terminal outcome");
 
     drop(admitted);
     wait_until(Instant::now() + Duration::from_secs(10), || completion.is_ready(), "retained resident report");
@@ -200,16 +200,16 @@ fn completion_dropped_before_its_seal_seals_with_the_attempt_outcome() {
     // `Dropped` under a `Succeeded` report and never published, so the
     // release runs off the test thread.
     let release = std::thread::spawn(move || {
-        attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("terminal commit");
+        attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("terminal commit");
         drop(handle);
         attempt_owner
     });
     let report = completion.wait_timeout(Duration::from_secs(10)).expect("the recovery seal publishes the report");
-    assert_eq!(report.outcome, RuntimeTerminalOutcome::Succeeded);
+    assert_eq!(report.outcome, AttemptOutcome::Succeeded);
     let attempt_owner = release.join().expect("release thread completes");
     // The completion worker publishes the report before storing the sealed snapshot.
     let sealed = wait_for_sealed_observation(&attempt_owner.observation_for_test());
-    assert_eq!(sealed.footer().terminal, Some(RuntimeTerminalOutcome::Succeeded));
+    assert_eq!(sealed.footer().terminal, Some(AttemptOutcome::Succeeded));
 }
 
 /// Cleanup-complete without report-ready cannot admit a replacement, and the
@@ -257,7 +257,7 @@ async fn cleanup_complete_without_report_ready_cannot_admit_replacement() {
     // The terminal commit releases the admitted grant.
     let gate = first.lifetime.arm_release_commit_gate();
     let release = std::thread::spawn(move || {
-        attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("terminalizes admitted attempt");
+        attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("terminalizes admitted attempt");
         drop(first);
     });
     wait_until(
@@ -350,7 +350,7 @@ fn dropping_the_handle_keeps_the_grant_until_the_attempt_ends() {
     // attempt's drop commits `Dropped`, which releases the grant.
     drop(attempt_owner);
     let report = completion.wait_timeout(Duration::from_secs(10)).expect("the dropped attempt's report is published");
-    assert_eq!(report.outcome, RuntimeTerminalOutcome::Dropped);
+    assert_eq!(report.outcome, AttemptOutcome::Dropped);
     assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::Completed);
     assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
     let cleanup_complete = report.timestamps.cleanup_complete_ns.expect("cleanup complete timestamp");
@@ -388,10 +388,10 @@ fn terminal_commit_releases_the_admitted_grant_while_the_handle_is_held_case() {
         .admit_query_with_request(QueryAdmissionRequest::new(attempt_owner.admission_binding()))
         .expect("admission succeeds");
 
-    attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("terminal outcome commits");
+    attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("terminal outcome commits");
 
     let report = completion.wait_timeout(Duration::from_secs(10)).expect("the terminal commit publishes the report");
-    assert_eq!(report.outcome, RuntimeTerminalOutcome::Succeeded);
+    assert_eq!(report.outcome, AttemptOutcome::Succeeded);
     assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
     // The report publishes before capacity becomes reusable; the release
     // still completes while the handle is held.
@@ -456,13 +456,13 @@ async fn terminal_commit_releases_and_publishes_after_gpu_cleanup() {
     drop(handle);
 
     assert!(!attempt_handle.is_terminal(), "dropping the handle does not end the attempt");
-    attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("the attempt commits its own outcome");
+    attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("the attempt commits its own outcome");
     assert!(!completion.is_ready(), "report publication remains behind the physical cleanup fence");
 
     release_blocker.add_permits(1);
     finished_rx.await.expect("cleanup blocker finishes");
     let report = completion.wait_timeout(Duration::from_secs(10)).expect("cleanup publishes the attempt report");
-    assert_eq!(report.outcome, RuntimeTerminalOutcome::Succeeded);
+    assert_eq!(report.outcome, AttemptOutcome::Succeeded);
     assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::Completed);
     service.close_and_wait_for_quiescence(Duration::from_secs(10)).expect("service drains");
 }
@@ -617,7 +617,7 @@ async fn overlapping_different_caps_isolate_failure_and_cleaning_release_case() 
     let first_gate = first.lifetime.arm_envelope_release_gate();
     let first_release = std::thread::spawn(move || {
         first_owner
-            .commit_terminal(RuntimeTerminalOutcome::Failed {
+            .commit_terminal(AttemptOutcome::Failed {
                 error_code: AttemptFailureCode::Query(QueryErrorCode::RapidsTemporaryFailure),
                 error_status: AttemptFailureStatus::Temporary,
             })
@@ -849,14 +849,14 @@ async fn cancelling_one_active_attempt_releases_only_its_own_differently_capped_
         "cancelled grant releases without touching the surviving grant",
     );
     let cancelled_report = cancelled_completion.try_report().expect("cancelled attempt report is published");
-    assert!(matches!(cancelled_report.outcome, RuntimeTerminalOutcome::Cancelled));
+    assert!(matches!(cancelled_report.outcome, AttemptOutcome::Cancelled));
     assert_eq!(cancelled_report.cleanup_failure_count, 0);
 
     surviving_release_tx.send(()).expect("surviving job release signal");
     surviving_job.await.expect("surviving job joins").expect("surviving GPU job completes");
     drop(surviving_executor);
     drop(surviving_context);
-    surviving_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("surviving terminal commit");
+    surviving_owner.commit_terminal(AttemptOutcome::Succeeded).expect("surviving terminal commit");
     drop(surviving);
     wait_until(
         Instant::now() + Duration::from_secs(10),
@@ -915,7 +915,7 @@ fn residual_terminal_domain_usage_quarantines_before_report_and_capacity_release
     // The terminal commit releases the admitted grant.
     let gate = first.lifetime.arm_release_commit_gate();
     let release = std::thread::spawn(move || {
-        attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("primary outcome commits first");
+        attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("primary outcome commits first");
         drop(first);
     });
     wait_until(
@@ -1027,7 +1027,7 @@ fn a_stored_batch_left_in_host_memory_quarantines_the_device() {
     // A handle that is never dropped stands for an owner that leaked the batch.
     std::mem::forget(batch);
     drop(context);
-    attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("outcome commits");
+    attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("outcome commits");
     drop(admitted);
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1092,7 +1092,7 @@ fn resident_owner_attestation_mismatch_is_a_cleanup_failure() {
     drop(leaked_context);
     attempt_handle.record_physical_execution_started().expect("physical execution starts");
     attempt_handle.record_gpu_execution_started().expect("GPU execution starts");
-    attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("terminal outcome");
+    attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("terminal outcome");
 
     drop(admitted);
     wait_until(Instant::now() + Duration::from_secs(10), || completion.is_ready(), "resident mismatch report");
@@ -1144,7 +1144,7 @@ fn admitted_finalizer_transfers_once_and_publishes_no_pending_capacity() {
         .expect("admission");
     assert!(matches!(attempt_owner.admission_binding().claim(), Err(AttemptLifecycleError::AdmissionAlreadyClaimed)));
 
-    attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("primary outcome commits first");
+    attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("primary outcome commits first");
     drop(handle);
     let report = completion.wait_timeout(Duration::from_secs(10)).expect("finalized report publishes");
     assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
@@ -1206,10 +1206,10 @@ fn second_admission_claim_is_rejected_before_queue_or_ledger_changes() {
     attempt_owner.admission_rejection().reject(&error).expect("a claimed attempt ignores the rejection");
     assert!(!completion.is_ready());
 
-    attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("terminal outcome");
+    attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("terminal outcome");
     drop(first);
     let report = completion.wait_timeout(Duration::from_secs(10)).expect("the first admission publishes the report");
-    assert_eq!(report.outcome, RuntimeTerminalOutcome::Succeeded);
+    assert_eq!(report.outcome, AttemptOutcome::Succeeded);
     assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
     assert!(report.primary_failure.is_none(), "the rejected claim records no primary failure");
 
@@ -1426,7 +1426,7 @@ fn duplicate_root_cleanup_handoff_marks_backend_unhealthy_before_capacity_releas
     let report = completion.wait_timeout(Duration::from_secs(10)).expect("abandoned-handoff report seals");
     assert!(matches!(
         report.outcome,
-        RuntimeTerminalOutcome::Failed {
+        AttemptOutcome::Failed {
             error_code: AttemptFailureCode::Query(QueryErrorCode::RapidsTemporaryFailure),
             error_status: AttemptFailureStatus::Temporary,
         }
@@ -1491,7 +1491,7 @@ async fn oom_outcome_keeps_device_open_and_capacity_reusable_after_report() {
     let first = service.admit_query_with_request(QueryAdmissionRequest::new(binding.clone())).expect("admission");
     drop(first.acquire_context().expect("context"));
     attempt_owner
-        .commit_terminal(RuntimeTerminalOutcome::Failed {
+        .commit_terminal(AttemptOutcome::Failed {
             error_code: AttemptFailureCode::Query(QueryErrorCode::DeviceAllocationFailed),
             error_status: AttemptFailureStatus::Temporary,
         })
@@ -1816,7 +1816,7 @@ fn frozen_resident_publish_never_precedes_the_producer_lane_release() {
     // commit releases the admitted grant.
     let gate = producer.lifetime.arm_envelope_release_gate();
     let release = std::thread::spawn(move || {
-        attempt_owner.commit_terminal(RuntimeTerminalOutcome::Succeeded).expect("terminal outcome");
+        attempt_owner.commit_terminal(AttemptOutcome::Succeeded).expect("terminal outcome");
         drop(producer);
     });
     wait_until(

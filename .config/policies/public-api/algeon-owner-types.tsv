@@ -1,0 +1,75 @@
+public_symbol	owner_type	consumer	decision	facade_path	reason
+algeon::attempt::AttemptCancellation	query_runtime::attempt::cancellation::AttemptCancellation	attempt lifecycle	RE-EXPORT	algeon::attempt::AttemptCancellation	immutable application cancellation contract
+algeon::attempt::AttemptCompletion	query_runtime::attempt::owner::AttemptCompletion	attempt lifecycle	RE-EXPORT	algeon::attempt::AttemptCompletion	immutable completion receiver contract
+algeon::attempt::AttemptBackendCountersSnapshot	query_runtime::attempt::queue::AttemptBackendCountersSnapshot	attempt observability	RE-EXPORT	algeon::attempt::AttemptBackendCountersSnapshot	immutable backend attempt counters
+algeon::native_exec::KeyedHashJoinStrategyOptions	query_planning::capability::join::KeyedHashJoinStrategyOptions	execution config	RE-EXPORT	algeon::native_exec::KeyedHashJoinStrategyOptions	closed application tuning vocabulary
+algeon::native_exec::SourceChunkPlanningOptions	query_planning::chunk::policy::SourceChunkPlanningOptions	execution config	RE-EXPORT	algeon::native_exec::SourceChunkPlanningOptions	closed application tuning vocabulary
+algeon::planner::CapabilityDecisionRow	query_planning::contract_report::CapabilityDecisionRow	planning reports	RE-EXPORT	algeon::planner::CapabilityDecisionRow	immutable planning diagnostic row
+algeon::planner::CapabilityContractReport	query_planning::contract_report::CapabilityContractReport	planning reports	RE-EXPORT	algeon::planner::CapabilityContractReport	immutable planning diagnostic report
+algeon::report::PlanNodeId	query_planning::correlation::PlanNodeId	planning reports	RE-EXPORT	algeon::report::PlanNodeId	stable report correlation id
+algeon::report::QueryId	query_planning::correlation::QueryId	planning reports	RE-EXPORT	algeon::report::QueryId	stable report correlation id
+algeon::report::TraceId	query_planning::correlation::TraceId	planning reports	RE-EXPORT	algeon::report::TraceId	stable report correlation id
+algeon::native_exec::DynamicFilterExecutionOptions	query_planning::dynamic_filter::DynamicFilterExecutionOptions	execution config	RE-EXPORT	algeon::native_exec::DynamicFilterExecutionOptions	closed application tuning vocabulary
+algeon::native_exec::SourceChunkPlanningMode	query_planning::execution_contracts::SourceChunkPlanningMode	execution config	RE-EXPORT	algeon::native_exec::SourceChunkPlanningMode	closed application planning vocabulary
+algeon::attempt::GraphMeasuredPeakRow	query_runtime::observability::graph_observation::GraphMeasuredPeakRow	attempt reports	RE-EXPORT	algeon::attempt::GraphMeasuredPeakRow	immutable sealed measurement row
+algeon::native_report::MetricDescriptor	query_runtime::metrics::descriptor::MetricDescriptor	native reports	RE-EXPORT	algeon::native_report::MetricDescriptor	immutable report metric descriptor
+algeon::native_exec::StatisticalAggregateExecutionMode	query_planning::mode::StatisticalAggregateExecutionMode	execution config	RE-EXPORT	algeon::native_exec::StatisticalAggregateExecutionMode	closed aggregate execution vocabulary
+algeon::attempt::AttemptId	query_runtime::observability::schedule_projection::AttemptId	attempt lifecycle	RE-EXPORT	algeon::attempt::AttemptId	stable attempt identity
+algeon::attempt::QueryAttemptReport	query_runtime::observability::attempt_report::QueryAttemptReport	attempt reports	RE-EXPORT	algeon::attempt::QueryAttemptReport	immutable sealed attempt report
+algeon::attempt::AttemptRetryAdvice	query_runtime::observability::attempt_report::AttemptRetryAdvice	attempt reports	RE-EXPORT	algeon::attempt::AttemptRetryAdvice	sealed recovery evidence returned by QueryFailure
+algeon::attempt::AttemptRetryPrerequisite	query_runtime::observability::attempt_report::AttemptRetryPrerequisite	attempt reports	RE-EXPORT	algeon::attempt::AttemptRetryPrerequisite	condition required before a new attempt
+algeon::attempt::AttemptRetryRecovery	query_runtime::observability::attempt_report::AttemptRetryRecovery	attempt reports	RE-EXPORT	algeon::attempt::AttemptRetryRecovery	typed recovery actions for application policy
+algeon::attempt::RuntimeObservationConfig	query_runtime::observability::recorder::RuntimeObservationConfig	attempt observability	RE-EXPORT	algeon::attempt::RuntimeObservationConfig	bounded observation configuration
+algeon::attempt::AttemptOutcome	query_runtime::observability::attempt_report::AttemptOutcome	attempt observability	RE-EXPORT	algeon::attempt::AttemptOutcome	immutable terminal outcome contract
+algeon::attempt::SealedRuntimeObservationSnapshot	query_runtime::observability::recorder::SealedRuntimeObservationSnapshot	attempt observability	RE-EXPORT	algeon::attempt::SealedRuntimeObservationSnapshot	immutable sealed observation
+algeon::planner::NativeOptimizerDiagnostics	query_planning::optimizer::NativeOptimizerDiagnostics	planning reports	RE-EXPORT	algeon::planner::NativeOptimizerDiagnostics	immutable optimizer diagnostics
+algeon::planner::NativeOptimizerOptions	query_planning::optimizer::NativeOptimizerOptions	planning config	RE-EXPORT	algeon::planner::NativeOptimizerOptions	closed optimizer vocabulary with application consumers
+algeon::report::NativePlanCostReason	query_planning::plan::preference::NativePlanCostReason	planning reports	RE-EXPORT	algeon::report::NativePlanCostReason	immutable cost diagnostic reason
+algeon::cuvs_sql::DenseVectorBinding	query_planning::plan::gpu_function_options::DenseVectorBinding	cuVS SQL	RE-EXPORT	algeon::cuvs_sql::DenseVectorBinding	canonical relation binding vocabulary
+algeon::cuvs_sql::CuvsOperation	query_planning::plan::vector_algorithm::definition::CuvsOperation	cuVS SQL	RE-EXPORT	algeon::cuvs_sql::CuvsOperation	canonical operation registry identity
+algeon::cuvs_sql::CuvsRelationRole	query_planning::plan::vector_algorithm::definition::CuvsRelationRole	cuVS SQL	RE-EXPORT	algeon::cuvs_sql::CuvsRelationRole	canonical relation role vocabulary
+algeon::observability::GpuBackendCloseSnapshot	query_runtime::runtime::backend_close::GpuBackendCloseSnapshot	backend lifecycle	RE-EXPORT	algeon::observability::GpuBackendCloseSnapshot	immutable close observation
+algeon::observability::GpuBackendDeviceStartupRecord	query_runtime::runtime::backend_core::GpuBackendDeviceStartupRecord	backend observability	RE-EXPORT	algeon::observability::GpuBackendDeviceStartupRecord	immutable startup observation
+algeon::backend::GpuDeviceMemoryLimit	query_runtime::runtime::backend_core::GpuDeviceMemoryLimit	backend config	RE-EXPORT	algeon::backend::GpuDeviceMemoryLimit	closed device memory vocabulary
+algeon::backend::GpuMemoryOwnership	query_runtime::runtime::backend_core::GpuMemoryOwnership	backend config	RE-EXPORT	algeon::backend::GpuMemoryOwnership	closed device ownership vocabulary
+algeon::observability::BackendMetricsSnapshot	query_runtime::runtime::backend_metrics::BackendMetricsSnapshot	backend metrics	RE-EXPORT	algeon::observability::BackendMetricsSnapshot	coherent immutable metrics snapshot
+algeon::observability::CacheSourceEventSnapshot	query_runtime::runtime::cache::CacheSourceEventSnapshot	backend observability	RE-EXPORT	algeon::observability::CacheSourceEventSnapshot	immutable cache source observation
+algeon::observability::DeviceCacheReport	query_runtime::runtime::cache::DeviceCacheReport	backend observability	RE-EXPORT	algeon::observability::DeviceCacheReport	immutable cache report
+algeon::native_exec::LakehouseCacheFillConfig	query_runtime::runtime::cache_fill::LakehouseCacheFillConfig	execution config	RE-EXPORT	algeon::native_exec::LakehouseCacheFillConfig	closed cache fill vocabulary
+algeon::native_exec::SourceSchedulerPolicy	query_runtime::runtime::execution_policy::SourceSchedulerPolicy	execution config	RE-EXPORT	algeon::native_exec::SourceSchedulerPolicy	closed scheduler vocabulary
+algeon::observability::DeviceTelemetrySnapshot	query_runtime::runtime::gpu::inventory::DeviceTelemetrySnapshot	backend observability	RE-EXPORT	algeon::observability::DeviceTelemetrySnapshot	immutable diagnostic telemetry
+algeon::observability::DeviceLedgerReport	query_runtime::runtime::gpu::ledger::DeviceLedgerReport	backend observability	RE-EXPORT	algeon::observability::DeviceLedgerReport	immutable admission source-of-truth report
+algeon::observability::DeviceMemoryFailureReport	query_runtime::runtime::gpu::memory_failure::DeviceMemoryFailureReport	backend observability	RE-EXPORT	algeon::observability::DeviceMemoryFailureReport	immutable memory failure report
+algeon::backend::DeviceCapabilities	query_runtime::runtime::gpu::profile::DeviceCapabilities	backend config	RE-EXPORT	algeon::backend::DeviceCapabilities	closed device capability vocabulary
+algeon::observability::GpuExecutionPoolSnapshot	query_runtime::runtime::gpu_execution_pool::GpuExecutionPoolSnapshot	backend observability	RE-EXPORT	algeon::observability::GpuExecutionPoolSnapshot	immutable pool snapshot
+algeon::observability::GpuExecutionQuerySnapshot	query_runtime::runtime::gpu_execution_pool::GpuExecutionQuerySnapshot	backend observability	RE-EXPORT	algeon::observability::GpuExecutionQuerySnapshot	immutable query execution snapshot
+algeon::native_exec::S3SourceStorageProfile	query_runtime::runtime::object_store::S3SourceStorageProfile	source storage config	RE-EXPORT	algeon::native_exec::S3SourceStorageProfile	the S3 storage every s3:// source reads through
+algeon::observability::BackendDiagnostics	query_runtime::runtime::query_service::service::api::BackendDiagnostics	backend observability	RE-EXPORT	algeon::observability::BackendDiagnostics	one read of the backend service reports
+algeon::observability::QueryServiceAdmissionSnapshot	query_runtime::runtime::query_service::service::api::QueryServiceAdmissionSnapshot	backend observability	RE-EXPORT	algeon::observability::QueryServiceAdmissionSnapshot	immutable admission snapshot
+algeon::planner::SourceDiagnostics	query_planning::source::diagnostics::SourceDiagnostics	planning reports	RE-EXPORT	algeon::planner::SourceDiagnostics	immutable source diagnostics
+algeon::report::TriageCode	query_planning::triage::TriageCode	planning reports	RE-EXPORT	algeon::report::TriageCode	stable structured triage code
+algeon::report::TriageSummary	query_planning::triage::TriageSummary	planning reports	RE-EXPORT	algeon::report::TriageSummary	immutable structured triage summary
+algeon::error::Error::native_error	query_planning::error::QueryError	application errors	RE-EXPORT	algeon::error::native	borrow the original native cause without downcasting or a direct planning dependency
+algeon::native::NativeLoweringResult::plans	query_planning::plan::core::QueryPlan	native IR	HIDE	algeon::report::PlanningReport	raw IR is not an application contract
+algeon::native_exec::admission evidence	query_planning::admission::evidence::AttemptCapabilityEvidence	admission ownership	HIDE	algeon::attempt::QueryAttempt	raw capability evidence stays engine-owned
+algeon::backend::raw query handle	query_runtime::runtime::query_service::handle::QueryHandle	admission ownership	HIDE	algeon::attempt::QueryAttempt	application admission uses attempt lifecycle
+algeon::attempt::observation_handle	query_runtime::observability::recorder::RuntimeObservationHandle	observation ownership	HIDE	algeon::attempt::register_sealed_report_observer	application receives immutable sealed observations only
+algeon::native_exec::runtime observation owner	query_runtime::observability::recorder::owner::RuntimeObservationOwner	observation ownership	HIDE	algeon::attempt::QueryAttempt	sealing authority stays attempt-owned
+algeon::backend::raw core	query_runtime::runtime::backend_core::GpuBackendCore	backend ownership	HIDE	algeon::backend::GpuBackend	raw backend core stays private
+algeon::backend::raw session	query_runtime::runtime::backend_core::GpuBackendSession	backend ownership	HIDE	algeon::backend::GpuBackend	raw backend session stays private
+algeon::backend::GpuDeviceConfig	query_runtime::runtime::backend_core::GpuBackendDeviceConfig	backend config	RE-EXPORT	algeon::backend::GpuDeviceConfig	runtime device configuration under its Algeon name
+algeon::backend::identity	query_runtime::runtime::backend_core::GpuBackendCoreIdentity	backend ownership	HIDE	algeon::backend::GpuBackend::same_backend	raw identity integers are not an application contract
+algeon::backend::fault_injector	query_runtime::runtime::backend_core::GpuBackendFaultInjector	backend test support	HIDE	algeon::backend::GpuBackend	fault capability is feature-gated internal support
+algeon::backend::DeviceQuarantineInjection	query_runtime::runtime::query_service::service::api::DeviceQuarantineInjection	backend qualification	RE-EXPORT	algeon::backend::DeviceQuarantineInjection	immutable controlled-quarantine result; mutation stays qualification-gated
+algeon::native_exec::cancellation injection	query_runtime::runtime::context::cancellation::ExecutionCancellation	execution ownership	HIDE	algeon::attempt::AttemptCancellation	application cancellation is attempt-owned
+algeon::native_exec::io lifecycle injection	query_runtime::runtime::io_lifecycle::IoLifecycle	execution ownership	HIDE	algeon::backend::GpuBackend	server generation gate stays companion-internal
+algeon::native_exec::activity lease	query_runtime::runtime::query_service::service::api::QueryActivityLease	observation ownership	HIDE	algeon::attempt::QueryAttempt	activity accounting stays coordinator-owned
+algeon::cugraph_sql::native_algorithm	query_planning::plan::graph_algorithm::definition::GraphAlgorithm	cuGraph internals	HIDE	algeon::cugraph_sql::CugraphAlgorithm	adapter vocabulary is the application contract
+algeon::backend::GpuDeviceProfile	query_runtime::runtime::backend_core::GpuBackendDeviceProfile	backend config	RE-EXPORT	algeon::backend::GpuDeviceProfile	runtime device profile under its Algeon name
+algeon::backend::GpuDeviceCapacityProbe	query_runtime::runtime::backend_core::GpuDeviceCapacityProbe	backend config	RE-EXPORT	algeon::backend::GpuDeviceCapacityProbe	device capacity probe result
+algeon::cuml_sql::CumlOperation	query_planning::plan::ml_algorithm::definition::CumlOperation	cuML SQL	RE-EXPORT	algeon::cuml_sql::CumlOperation	canonical operation registry identity
+algeon::cuml_sql::MlRelationRole	query_planning::plan::ml_algorithm::definition::MlRelationRole	cuML SQL	RE-EXPORT	algeon::cuml_sql::MlRelationRole	relation role vocabulary
+algeon::cuml_sql::MlForestModelSnapshot	query_planning::plan::ml_forest::MlForestModelSnapshot	cuML SQL	RE-EXPORT	algeon::cuml_sql::MlForestModelSnapshot	immutable trained forest model snapshot
+algeon::cuvs_sql::VectorAlgorithmParams	query_planning::plan::vector_algorithm::VectorAlgorithmParams	cuVS SQL	RE-EXPORT	algeon::cuvs_sql::VectorAlgorithmParams	validated vector algorithm parameters
+algeon::native_exec::PlanningPolicy	query_planning::policy::PlanningPolicy	execution config	RE-EXPORT	algeon::native_exec::PlanningPolicy	closed planning policy vocabulary
+algeon::report::Rejection	query_planning::capability::rejection::Rejection	planning reports	RE-EXPORT	algeon::report::Rejection	typed admission rejection detail

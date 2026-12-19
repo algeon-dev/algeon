@@ -1,7 +1,7 @@
 //! Native query runtime, lifecycle, ledger, and observation owners.
 //!
 //! Published as an Algeon implementation dependency. Applications use
-//! [`algeon-datafusion`](https://docs.rs/algeon-datafusion) and its re-exports.
+//! [`algeon`](https://docs.rs/algeon) and its re-exports.
 //! See the [API documentation boundary](https://algeon.dev/design#api-documentation).
 
 pub mod attempt;

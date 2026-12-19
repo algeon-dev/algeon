@@ -1,15 +1,16 @@
-use algeon_datafusion::attempt::SealedAttemptGraphClaimCalibrationSnapshot;
+use algeon::attempt::SealedAttemptGraphClaimCalibrationSnapshot;
 use query_runtime::{
     observability::{AttemptFailureSummary, CleanupFailureSummary},
     runtime::GpuBackendCloseSnapshot,
 };
 
 use super::{
-    AlgeonGpuBackend, AttemptComposedScheduleProjection, AttemptDisposition, AttemptFailureClass, AttemptObservation,
+    AttemptComposedScheduleProjection, AttemptDisposition, AttemptFailureClass, AttemptObservation,
     AttemptTerminalEvidence, BackendCloseEvidence, BackendCloseFailure, BackendCloseOutcome,
     BackendCloseSnapshotEvidence, CLOSE_TIMEOUT, COMPOSED_SCHEDULE_PROJECTION_SCHEMA, ComposedScheduleArtifact,
-    ComposedScheduleOccurrence, DeviceConfiguration, GraphClaimCalibrationRow, GraphClaimCalibrationSnapshot,
-    OutputCapture, QueryAttemptReport, RunDeadlineEvidence, SchedulePhase, SelectedQuery, Value,
+    ComposedScheduleOccurrence, DeviceConfiguration, GpuBackend, GraphClaimCalibrationRow,
+    GraphClaimCalibrationSnapshot, OutputCapture, QueryAttemptReport, RunDeadlineEvidence, SchedulePhase,
+    SelectedQuery, Value,
 };
 use crate::single_node_multi_gpu_validate::{
     COMPOSED_SCHEDULE_SCHEMA,
@@ -197,7 +198,7 @@ pub(super) fn json_value<T: serde::Serialize>(value: T) -> Value {
 /// Closes the public backend once and retains an auditable bounded projection
 /// of either outcome. Do not convert an error to a `null` artifact field. A
 /// failed close is a result that must remain visible.
-pub(super) fn close_backend(backend: &AlgeonGpuBackend) -> BackendCloseEvidence {
+pub(super) fn close_backend(backend: &GpuBackend) -> BackendCloseEvidence {
     let before = project_close_snapshot(backend.close_snapshot());
     let outcome = match backend.close_and_wait(CLOSE_TIMEOUT) {
         Ok(snapshot) => BackendCloseOutcome::Quiescent { snapshot: project_close_snapshot(snapshot) },
@@ -231,7 +232,7 @@ pub(super) fn project_close_snapshot(snapshot: GpuBackendCloseSnapshot) -> Backe
     }
 }
 
-pub(super) fn device_configurations(backend: &AlgeonGpuBackend) -> Vec<DeviceConfiguration> {
+pub(super) fn device_configurations(backend: &GpuBackend) -> Vec<DeviceConfiguration> {
     backend
         .device_startup_records()
         .iter()

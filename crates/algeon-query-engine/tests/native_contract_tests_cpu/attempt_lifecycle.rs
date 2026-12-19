@@ -55,7 +55,7 @@ fn attempt_ids_are_unique_fixed_size_and_formatted() {
 fn query_attempt_report_serde_round_trips_with_stable_field_names() {
     use query_runtime::observability::{
         AttemptAdmissionFact, AttemptAdmissionWaitFact, AttemptCapacityDisposition, AttemptCleanupDisposition,
-        AttemptRetryAdvice, AttemptTimestamps, QueryAttemptReport, RuntimeTerminalOutcome,
+        AttemptOutcome, AttemptRetryAdvice, AttemptTimestamps, QueryAttemptReport,
     };
     let report = QueryAttemptReport {
         schema: QUERY_ATTEMPT_REPORT_SCHEMA.to_string(),
@@ -63,7 +63,7 @@ fn query_attempt_report_serde_round_trips_with_stable_field_names() {
         query_id: Some(AttemptQueryId::new("q-7").expect("query id")),
         trace_context: None,
         disposition: AttemptDisposition::Native,
-        outcome: RuntimeTerminalOutcome::Succeeded,
+        outcome: AttemptOutcome::Succeeded,
         primary_failure: None,
         retry_advice: AttemptRetryAdvice::no_retry_needed(),
         device_ordinal: Some(1),

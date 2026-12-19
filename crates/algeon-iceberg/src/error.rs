@@ -6,7 +6,7 @@
 
 use std::error::Error as StdError;
 
-use algeon_datafusion::error::{Error, ErrorCode};
+use algeon::error::{Error, ErrorCode};
 use iceberg::{Error as IcebergError, ErrorKind as IcebergErrorKind, TableIdent};
 
 pub(crate) const SCAN_OPERATION: &str = "algeon_iceberg.scan";
@@ -171,7 +171,7 @@ fn find_source<'a, E: StdError + 'static>(source: &'a (dyn StdError + 'static)) 
 
 #[cfg(test)]
 mod tests {
-    use algeon_datafusion::error::ErrorCode;
+    use algeon::error::ErrorCode;
     use iceberg::{Error as IcebergError, ErrorKind as IcebergErrorKind};
 
     use super::iceberg_error_code;

@@ -32,7 +32,7 @@ class InclusionSite:
 SITES = (
     InclusionSite(
         "datafusion",
-        "crates/algeon-datafusion/build.rs",
+        "crates/algeon/build.rs",
         True,
         False,
         True,
@@ -331,7 +331,7 @@ def assert_manifest_contract() -> None:
         "path": "components/cuvs/algeon-cuvs-sys",
         "version": pinned_version,
     }, workspace_dependencies["cuvs-sys"]
-    adapter = load_manifest("crates/algeon-datafusion/Cargo.toml")
+    adapter = load_manifest("crates/algeon/Cargo.toml")
     assert adapter["features"]["cuvs"] == [
         "dep:cuvs",
         "dep:cuvs-sys",
@@ -345,8 +345,8 @@ def assert_manifest_contract() -> None:
     assert adapter["dependencies"]["cuvs-sys"]["optional"] is True
 
     server = load_manifest("crates/algeon-server/Cargo.toml")
-    assert server["dependencies"]["algeon-datafusion"]["features"] == ["server"]
-    assert "algeon-datafusion/cuvs" in server["features"]["cuvs"]
+    assert server["dependencies"]["algeon"]["features"] == ["server"]
+    assert "algeon/cuvs" in server["features"]["cuvs"]
     assert "dep:cuvs-sys" in server["features"]["cuvs"]
     assert server["dependencies"]["cuvs-sys"]["optional"] is True
 
@@ -383,7 +383,7 @@ def assert_manifest_contract() -> None:
 def main() -> int:
     try:
         assert_manifest_contract()
-        with tempfile.TemporaryDirectory(prefix="algeon-datafusion-build-support-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="algeon-build-support-") as temporary:
             temporary_path = Path(temporary)
             support_environment = os.environ.copy()
             support_environment["CARGO_PKG_VERSION"] = load_manifest("Cargo.toml")["workspace"]["package"]["version"]

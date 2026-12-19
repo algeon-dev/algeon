@@ -71,7 +71,7 @@ use query_planning::{
 use query_runtime::{
     attempt::AttemptAdmissionBinding,
     metrics::QueryMetrics,
-    observability::RuntimeTerminalOutcome,
+    observability::AttemptOutcome,
     runtime::{
         AdmittedQueryContext, ExecutionContext, GpuBackendConfig, GpuBackendCore, GpuBackendDeviceConfig,
         GpuBackendDeviceInstallationBounds, GpuBackendDeviceProfile, GpuMemoryOwnership, QueryAdmissionRequest,
@@ -411,8 +411,8 @@ impl BackendQueryContext {
         // The attempt ends with the execution's outcome, as a frontend
         // commits it; a resident output then stays frozen past the attempt.
         admitted.handle.commit_test_attempt(match &result {
-            Ok(_) => RuntimeTerminalOutcome::Succeeded,
-            Err(error) => RuntimeTerminalOutcome::from_query_error(error),
+            Ok(_) => AttemptOutcome::Succeeded,
+            Err(error) => AttemptOutcome::from_query_error(error),
         });
         result.map(|output| QueryExecutionResult::new(output, metrics.snapshot()))
     }

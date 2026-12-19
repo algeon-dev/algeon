@@ -111,7 +111,7 @@ const config: Config = {
         },
         {
           href: 'https://docs.rs/algeon-datafusion/latest/algeon_datafusion/',
-          label: 'API Docs',
+          label: 'API Docs (0.1.x)',
           position: 'right',
         },
         {

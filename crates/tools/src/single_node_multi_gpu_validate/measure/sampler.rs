@@ -7,9 +7,9 @@ use std::{
 use query_runtime::runtime::{BACKEND_ATTEMPT_DURATION_BUCKET_COUNT, DeviceLedgerReport};
 
 use super::{
-    AlgeonGpuBackend, BackendAttemptDisposition, BackendAttemptDuration, BackendAttemptOutcome,
-    BackendHistogramSnapshot, BackendMetric, BackendMetricsSnapshot, BackendSnapshotSample, DeviceOccupancyPeaks,
-    DeviceSeriesRow, MAX_SNAPSHOT_SAMPLES, MetricSnapshotObservation, ProcessSeriesRow, SAMPLE_INTERVAL, Value,
+    BackendAttemptDisposition, BackendAttemptDuration, BackendAttemptOutcome, BackendHistogramSnapshot, BackendMetric,
+    BackendMetricsSnapshot, BackendSnapshotSample, DeviceOccupancyPeaks, DeviceSeriesRow, GpuBackend,
+    MAX_SNAPSHOT_SAMPLES, MetricSnapshotObservation, ProcessSeriesRow, SAMPLE_INTERVAL, Value,
     backend_metric_descriptors, sample_interval_for,
 };
 
@@ -31,7 +31,7 @@ pub(super) struct SamplerResult {
 }
 
 impl Sampler {
-    pub(super) fn start(backend: &AlgeonGpuBackend, window: Duration) -> Self {
+    pub(super) fn start(backend: &GpuBackend, window: Duration) -> Self {
         let sample_interval = sample_interval_for(window);
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let signal = Arc::clone(&stop);
@@ -182,7 +182,7 @@ pub(super) fn calibration_claim_stable_across_telemetry(
     reason = "sampling-strategy matrix helper; parameters are the independent sampling axes"
 )]
 pub(super) fn sample_once(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     started: Instant,
     samples: &mut Vec<BackendSnapshotSample>,
     peaks: &mut BTreeMap<usize, DeviceOccupancyPeaks>,
@@ -208,7 +208,7 @@ pub(super) fn sample_once(
         })
         .unwrap_or_default();
     let cugraph_bfs_singleflight = cugraph_bfs_singleflight_snapshot(backend);
-    let backend_metrics = backend.backend_metrics_snapshot();
+    let backend_metrics = backend.metrics_snapshot();
     let completed_attempts = BackendAttemptDisposition::ALL
         .into_iter()
         .flat_map(|disposition| {
@@ -314,7 +314,7 @@ pub(super) fn sample_once(
 }
 
 #[cfg(feature = "single-node-multi-gpu-validate-run-cugraph")]
-pub(super) fn cugraph_bfs_singleflight_snapshot(backend: &AlgeonGpuBackend) -> Value {
+pub(super) fn cugraph_bfs_singleflight_snapshot(backend: &GpuBackend) -> Value {
     let snapshot = backend.cugraph_bfs_singleflight_snapshot();
     serde_json::json!({
         "eligible_requests": snapshot.eligible_requests,
@@ -337,7 +337,7 @@ pub(super) fn cugraph_bfs_singleflight_snapshot(backend: &AlgeonGpuBackend) -> V
 }
 
 #[cfg(not(feature = "single-node-multi-gpu-validate-run-cugraph"))]
-pub(super) fn cugraph_bfs_singleflight_snapshot(_backend: &AlgeonGpuBackend) -> Value {
+pub(super) fn cugraph_bfs_singleflight_snapshot(_backend: &GpuBackend) -> Value {
     Value::Null
 }
 

@@ -26,14 +26,13 @@ use std::{
 };
 
 #[cfg(feature = "cugraph")]
-use algeon_datafusion::cugraph_sql::CugraphSqlConfig;
-use algeon_datafusion::{
+use algeon::cugraph_sql::CugraphSqlConfig;
+use algeon::{
     attempt::{AttemptOptions, QueryAttemptReport},
     backend::{
-        AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, AlgeonGpuQueuePolicy, GpuDeviceMemoryLimit,
-        GpuMemoryOwnership,
+        GpuBackend, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy,
     },
-    native_exec::{AlgeonNativeExecutionConfig, SourceChunking},
+    native_exec::{NativeExecutionConfig, SourceChunking},
     session::AlgeonSessionStateBuilderExt as _,
 };
 use arrow::{
@@ -48,7 +47,7 @@ use datafusion::{
 use futures::StreamExt as _;
 use parquet::arrow::ArrowWriter;
 use query_planning::util::StableFnv1a64;
-use query_runtime::observability::{AttemptCleanupDisposition, RuntimeTerminalOutcome};
+use query_runtime::observability::{AttemptCleanupDisposition, AttemptOutcome};
 use tokio::time::{sleep, timeout};
 
 const ENV_ROWS_PER_BRANCH: &str = "ALGEON_SORT_SWEEP_ROWS_PER_BRANCH";
@@ -235,23 +234,23 @@ fn build_backend(
     max_active_attempts: usize,
     query_cap_bytes: u64,
     device_capacity_bytes: u64,
-) -> Result<AlgeonGpuBackend, Box<dyn Error>> {
-    let execution_config = AlgeonNativeExecutionConfig::new(SourceChunking::try_new(4 * 1024 * 1024, 1, 3, 1)?);
-    let template = AlgeonGpuDeviceProfile::new(0)
+) -> Result<GpuBackend, Box<dyn Error>> {
+    let execution_config = NativeExecutionConfig::new(SourceChunking::try_new(4 * 1024 * 1024, 1, 3, 1)?);
+    let template = GpuDeviceProfile::new(0)
         .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: device_capacity_bytes })
         .with_default_query_limit_bytes(query_cap_bytes)
         .with_max_active_attempts(max_active_attempts)
         .with_source_work_per_attempt(source_work_per_attempt)
         .with_derived_installation_bounds(max_active_attempts);
-    let devices = AlgeonGpuDeviceConfig::homogeneous([0], &template, GpuMemoryOwnership::WholeDeviceExclusive);
-    Ok(AlgeonGpuBackend::builder()
+    let devices = GpuDeviceConfig::homogeneous([0], &template, GpuMemoryOwnership::WholeDeviceExclusive);
+    Ok(GpuBackend::builder()
         .with_native_execution_config(execution_config)
-        .devices(devices)
-        .queue_policy(AlgeonGpuQueuePolicy::default())
+        .with_devices(devices)
+        .with_queue_policy(GpuQueuePolicy::default())
         .build()?)
 }
 
-fn new_session(backend: &AlgeonGpuBackend) -> Result<SessionContext, Box<dyn Error>> {
+fn new_session(backend: &GpuBackend) -> Result<SessionContext, Box<dyn Error>> {
     let session_config = SessionConfig::new()
         .with_target_partitions(1)
         .with_repartition_file_scans(false)
@@ -266,17 +265,17 @@ fn new_session(backend: &AlgeonGpuBackend) -> Result<SessionContext, Box<dyn Err
 }
 
 async fn run_query(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     ctx: &SessionContext,
     sql: &str,
     query_cap_bytes: u64,
     query_timeout: Duration,
 ) -> Result<(SweepSample, Option<Arc<QueryAttemptReport>>), Box<dyn Error>> {
     let started = Instant::now();
-    let attempt = backend.begin_attempt_with_query_cap_bytes(AttemptOptions::default(), query_cap_bytes)?;
+    let attempt = backend.begin_attempt(AttemptOptions::default().with_query_cap_bytes(query_cap_bytes))?;
     let completion = attempt.completion();
     let outcome = timeout(query_timeout, async {
-        let mut stream = attempt.sql(ctx, sql).await?;
+        let mut stream = attempt.execute_sql(ctx, sql).await?;
         let mut batches = Vec::new();
         let mut rows = 0_usize;
         while let Some(batch) = stream.next().await {
@@ -550,11 +549,11 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         let cancel_ctx = Arc::new(new_session(&backend)?);
         cancel_ctx.register_parquet("a", branch_a.to_string_lossy().as_ref(), ParquetReadOptions::default()).await?;
         cancel_ctx.register_parquet("b", branch_b.to_string_lossy().as_ref(), ParquetReadOptions::default()).await?;
-        let attempt = backend.begin_attempt_with_query_cap_bytes(AttemptOptions::default(), query_cap_bytes)?;
+        let attempt = backend.begin_attempt(AttemptOptions::default().with_query_cap_bytes(query_cap_bytes))?;
         let cancellation = attempt.cancellation();
         let completion = attempt.completion();
         let drain = tokio::spawn(async move {
-            let mut stream = attempt.sql(&cancel_ctx, HEAVY_SQL).await.map_err(|error| error.to_string())?;
+            let mut stream = attempt.execute_sql(&cancel_ctx, HEAVY_SQL).await.map_err(|error| error.to_string())?;
             while stream.next().await.is_some() {}
             Ok::<_, String>(())
         });
@@ -577,7 +576,7 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                 "cancel\t2\tcancel\t{cancel_latency_ms:.3}\tNaN\t0\t{outcome_label}\t{:?}\t{:?}\n",
                 report.disposition, report.outcome
             ));
-            if !matches!(report.outcome, RuntimeTerminalOutcome::Cancelled) {
+            if !matches!(report.outcome, AttemptOutcome::Cancelled) {
                 let _ = outcome;
                 return Err(format!("cancel probe: expected Cancelled, saw {outcome_label}").into());
             }

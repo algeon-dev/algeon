@@ -355,8 +355,8 @@ mod tests {
 
     use super::*;
     use crate::observability::{
-        DeterministicRuntimeObservationClock, RuntimeObservationConfig, RuntimeObservationPayload,
-        RuntimeObservationSession, RuntimeOperatorStageKind, RuntimeTerminalOutcome,
+        AttemptOutcome, DeterministicRuntimeObservationClock, RuntimeObservationConfig, RuntimeObservationPayload,
+        RuntimeObservationSession, RuntimeOperatorStageKind,
     };
 
     fn session_with_limits(max_records: u64) -> RuntimeObservationSession {
@@ -386,7 +386,7 @@ mod tests {
             );
             guard.finish(Some(12), Some(64));
         }
-        let snapshot = session.seal(RuntimeTerminalOutcome::Succeeded).expect("seal");
+        let snapshot = session.seal(AttemptOutcome::Succeeded).expect("seal");
         let stages: Vec<_> = snapshot
             .events()
             .iter()
@@ -434,7 +434,7 @@ mod tests {
         );
         ml_guard.finish(Some(128), None);
 
-        let snapshot = session.seal(RuntimeTerminalOutcome::Succeeded).expect("seal");
+        let snapshot = session.seal(AttemptOutcome::Succeeded).expect("seal");
         let ml = snapshot
             .events()
             .iter()
@@ -489,7 +489,7 @@ mod tests {
         )
         .expect_err("body fails");
         assert_eq!(err.code(), QueryErrorCode::DeviceAllocationFailed);
-        let snapshot = session.seal(RuntimeTerminalOutcome::from_query_error(&err)).expect("seal");
+        let snapshot = session.seal(AttemptOutcome::from_query_error(&err)).expect("seal");
         let states: Vec<_> = snapshot
             .events()
             .iter()
@@ -519,7 +519,7 @@ mod tests {
             );
             panic!("force unwind");
         }));
-        let snapshot = session.seal(RuntimeTerminalOutcome::Panicked).expect("seal");
+        let snapshot = session.seal(AttemptOutcome::Panicked).expect("seal");
         let states: Vec<_> = snapshot
             .events()
             .iter()
@@ -583,7 +583,7 @@ mod tests {
         assert!(saw_started, "live snapshot must expose Started before the stage returns");
         *started_seen.lock().expect("lock") = true;
         worker.join().expect("worker");
-        let _ = session.seal(RuntimeTerminalOutcome::Succeeded);
+        let _ = session.seal(AttemptOutcome::Succeeded);
     }
 
     #[test]
@@ -600,7 +600,7 @@ mod tests {
             );
             guard.finish(None, None);
         }
-        let snapshot = session.seal(RuntimeTerminalOutcome::Succeeded).expect("seal");
+        let snapshot = session.seal(AttemptOutcome::Succeeded).expect("seal");
         let stages: Vec<_> = snapshot
             .events()
             .iter()

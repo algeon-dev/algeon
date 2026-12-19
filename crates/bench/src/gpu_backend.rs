@@ -1,12 +1,11 @@
 use std::time::Duration;
 
-use algeon_datafusion::{
+use algeon::{
     backend::{
-        AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, AlgeonGpuQueuePolicy, GpuDeviceMemoryLimit,
-        GpuMemoryOwnership,
+        GpuBackend, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy,
     },
     error::Result,
-    planner::{AlgeonGpuExecutionMode, AlgeonNativeOptimizerConfig},
+    planner::{GpuExecutionMode, NativeOptimizerConfig},
 };
 use datafusion::error::DataFusionError;
 use workloads::WorkloadResult;
@@ -17,35 +16,36 @@ use workloads::WorkloadResult;
 pub(crate) const DEFAULT_NATIVE_DEVICE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
 pub(crate) fn build_installed_gpu_backend(
-    native_optimizer_config: AlgeonNativeOptimizerConfig,
+    native_optimizer_config: NativeOptimizerConfig,
     device_memory_limit: GpuDeviceMemoryLimit,
     host_spill_limit_bytes: u64,
     source_work_per_attempt: usize,
     max_active_attempts: usize,
-    execution_mode: AlgeonGpuExecutionMode,
-) -> Result<AlgeonGpuBackend> {
-    let native_optimizer_config = native_optimizer_config.with_execution_mode(execution_mode);
-    let device_profile = AlgeonGpuDeviceProfile::new(0)
+    execution_mode: GpuExecutionMode,
+) -> Result<GpuBackend> {
+    let device_profile = GpuDeviceProfile::new(0)
         .with_memory_limit(device_memory_limit)
         .with_cache_cap_bytes(0)
         .with_host_spill_limit_bytes(host_spill_limit_bytes)
         .with_source_work_per_attempt(source_work_per_attempt)
         .with_derived_installation_bounds(max_active_attempts);
-    let device_config = AlgeonGpuDeviceConfig::new(device_profile, GpuMemoryOwnership::WholeDeviceExclusive);
-    AlgeonGpuBackend::builder()
-        .with_optimizer_config(native_optimizer_config)
-        .devices([device_config])
-        .queue_policy(AlgeonGpuQueuePolicy::default())
+    let device_config = GpuDeviceConfig::new(device_profile, GpuMemoryOwnership::WholeDeviceExclusive);
+    GpuBackend::builder()
+        .with_execution_mode(execution_mode)
+        .with_native_execution_config(native_optimizer_config.native_execution_config().clone())
+        .with_native_optimizer_options(native_optimizer_config.native_optimizer_options().clone())
+        .with_devices([device_config])
+        .with_queue_policy(GpuQueuePolicy::default())
         .build()
 }
 
 /// The backend a workload report executes on: one attempt at a time, with the
 /// optimizer's source-read concurrency per attempt.
 pub(crate) fn build_report_gpu_backend(
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
     device_memory_limit: GpuDeviceMemoryLimit,
     host_spill_limit_bytes: u64,
-) -> WorkloadResult<AlgeonGpuBackend> {
+) -> WorkloadResult<GpuBackend> {
     let source_work_per_attempt =
         optimizer_config.native_execution_config().source_scheduler_policy().max_source_reads_in_flight();
     let execution_mode = optimizer_config.execution_mode();
@@ -60,7 +60,7 @@ pub(crate) fn build_report_gpu_backend(
     .map_err(|error| DataFusionError::External(Box::new(error)).into())
 }
 
-pub(crate) fn close_report_gpu_backend(backend: AlgeonGpuBackend) -> WorkloadResult<()> {
+pub(crate) fn close_report_gpu_backend(backend: GpuBackend) -> WorkloadResult<()> {
     backend
         .close_and_wait(Duration::from_secs(30))
         .map(|_| ())
@@ -75,7 +75,7 @@ mod tests {
             time::{SystemTime, UNIX_EPOCH},
         };
 
-        use algeon_datafusion::planner::{AlgeonGpuExecutionMode, AlgeonNativeOptimizerConfig};
+        use algeon::planner::{GpuExecutionMode, NativeOptimizerConfig};
         use datafusion::{
             execution::SessionStateBuilder,
             prelude::{ParquetReadOptions, SessionContext},
@@ -90,8 +90,7 @@ mod tests {
             let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
             let root = std::env::temp_dir().join(format!("algeon-report-required-{id}"));
             write_tiny_tpcds_parquet_dataset(&root).unwrap();
-            let config =
-                AlgeonNativeOptimizerConfig::default().with_execution_mode(AlgeonGpuExecutionMode::NativeRequired);
+            let config = NativeOptimizerConfig::default().with_execution_mode(GpuExecutionMode::NativeRequired);
             let backend =
                 build_report_gpu_backend(config, GpuDeviceMemoryLimit::Explicit { limit_bytes: 512 * 1024 * 1024 }, 0)
                     .unwrap();

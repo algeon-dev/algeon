@@ -157,7 +157,7 @@ fn frozen_resident_edges_release_the_producer_cap_and_feed_both_graph_orientatio
     inputs.insert("edges".to_string(), resident_view);
     drop(producer_runtime);
     drop(producer_context);
-    producer_owner.commit_terminal(observability::RuntimeTerminalOutcome::Succeeded).unwrap();
+    producer_owner.commit_terminal(observability::AttemptOutcome::Succeeded).unwrap();
     drop(producer);
 
     let producer_report = producer_completion.wait_timeout(Duration::from_secs(10)).expect("producer frozen report");
@@ -291,7 +291,7 @@ fn frozen_resident_release_waits_for_a_reader_on_another_stream() {
     inputs.insert("edges".to_string(), resident);
     drop(producer_runtime);
     drop(producer_context);
-    producer.commit_test_attempt(observability::RuntimeTerminalOutcome::Succeeded);
+    producer.commit_test_attempt(observability::AttemptOutcome::Succeeded);
     drop(producer);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -529,7 +529,7 @@ fn cache_enabled_pagerank_promotes_one_graph_into_the_ledger_owned_domain() {
     attempt_handle.record_physical_execution_started().expect("physical execution starts");
     attempt_handle.record_gpu_execution_started().expect("GPU execution starts");
     attempt_owner
-        .commit_terminal(observability::RuntimeTerminalOutcome::Succeeded)
+        .commit_terminal(observability::AttemptOutcome::Succeeded)
         .expect("primary attempt outcome commits before release");
     drop(attempt);
     let sealed = completion.wait_timeout(Duration::from_secs(10)).expect("sealed attempt report");
@@ -888,13 +888,11 @@ fn execute_pagerank_attempt_after_admission(
     attempt_handle.record_physical_execution_started().expect("physical execution starts");
     attempt_handle.record_gpu_execution_started().expect("GPU execution starts");
     if result.is_ok() {
-        attempt_owner
-            .commit_terminal(observability::RuntimeTerminalOutcome::Succeeded)
-            .expect("terminal outcome commits");
+        attempt_owner.commit_terminal(observability::AttemptOutcome::Succeeded).expect("terminal outcome commits");
         drop(attempt);
         completion.wait_timeout(Duration::from_secs(10)).expect("sealed attempt report");
     } else {
-        attempt_owner.commit_terminal(observability::RuntimeTerminalOutcome::Dropped).unwrap();
+        attempt_owner.commit_terminal(observability::AttemptOutcome::Dropped).unwrap();
         drop(attempt);
     }
     let result = result?;
@@ -1024,7 +1022,7 @@ fn executor_produced_resident_parquet_output_freezes_without_quarantine() {
     assert_eq!(resident_rows, 4_096);
 
     drop(producer_context);
-    attempt_owner.commit_terminal(observability::RuntimeTerminalOutcome::Succeeded).unwrap();
+    attempt_owner.commit_terminal(observability::AttemptOutcome::Succeeded).unwrap();
     drop(producer);
 
     let report = completion.wait_timeout(Duration::from_secs(10)).expect("producer report");

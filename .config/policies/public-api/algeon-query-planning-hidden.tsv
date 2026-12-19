@@ -13,55 +13,55 @@
 # names records `exposed-by: <public symbols>` that reach it through a signature
 # or struct-update construction.
 symbol	feature	owner	consumer	removal_condition
-query_planning::admission::AttemptCapabilityEvidence	cross-crate	query-planning admission	prod: algeon-datafusion, algeon-query-runtime; tests: algeon-datafusion, algeon-query-engine, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::AttemptExecutionManifest	cross-crate	query-planning admission	prod: algeon-datafusion, algeon-query-runtime; tests: algeon-datafusion, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::AttemptExecutionOccurrence	cross-crate	query-planning admission	prod: algeon-datafusion; tests: algeon-datafusion, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::AttemptExecutionScope	cross-crate	query-planning admission	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::AttemptProducerOccurrence	cross-crate	query-planning admission	prod: algeon-datafusion, algeon-query-runtime; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::CUGRAPH_GRAPH_EXECUTION_CAPABILITY	test-hooks	query-planning admission	tests: algeon-datafusion, algeon-query-runtime	delete once no test or tool names it
+query_planning::admission::AttemptCapabilityEvidence	cross-crate	query-planning admission	prod: algeon, algeon-query-runtime; tests: algeon, algeon-query-engine, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::AttemptExecutionManifest	cross-crate	query-planning admission	prod: algeon, algeon-query-runtime; tests: algeon, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::AttemptExecutionOccurrence	cross-crate	query-planning admission	prod: algeon; tests: algeon, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::AttemptExecutionScope	cross-crate	query-planning admission	prod: algeon	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::AttemptProducerOccurrence	cross-crate	query-planning admission	prod: algeon, algeon-query-runtime; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::CUGRAPH_GRAPH_EXECUTION_CAPABILITY	test-hooks	query-planning admission	tests: algeon, algeon-query-runtime	delete once no test or tool names it
 query_planning::admission::CompiledBoundedPipelineSupport	test-hooks	query-planning admission	tests: algeon-query-engine	delete once no test or tool names it
-query_planning::admission::ExecutionCapability	cross-crate	query-planning admission	prod: algeon-query-runtime; tests: algeon-datafusion, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::ExecutionCapability	cross-crate	query-planning admission	prod: algeon-query-runtime; tests: algeon, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
 query_planning::admission::capability_labels	cross-crate	query-planning admission	prod: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
 query_planning::admission::compiled_bounded_pipeline_support	test-hooks	query-planning admission	tests: algeon-query-engine	delete once no test or tool names it
 query_planning::admission::compiled_bounded_query_plan_support	test-hooks	query-planning admission	tests: algeon-query-engine	delete once no test or tool names it
-query_planning::admission::evidence::AttemptCapabilityEvidence.required_capabilities	cross-crate	query-planning admission::evidence	prod: algeon-query-runtime; tests: algeon-datafusion, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::aggregate	cross-crate	query-planning admission::evidence	prod: algeon-datafusion; tests: algeon-datafusion, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::attest_cugraph_graph_execution_scope	cross-crate	query-planning admission::evidence	prod: algeon-datafusion, algeon-query-runtime; tests: algeon-datafusion, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::attest_deferred_cugraph_graph_execution_scope	cross-crate	query-planning admission::evidence	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::covers	cross-crate	query-planning admission::evidence	prod: algeon-datafusion; tests: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::deferred_graph_identity_for_scope	cross-crate	query-planning admission::evidence	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::empty	cross-crate	query-planning admission::evidence	prod: algeon-datafusion, algeon-query-runtime; tests: algeon-datafusion, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::execution_manifest	cross-crate	query-planning admission::evidence	prod: algeon-datafusion, algeon-query-runtime; tests: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::execution_scopes	cross-crate	query-planning admission::evidence	prod: algeon-datafusion, algeon-query-runtime; tests: algeon-datafusion, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::for_query_plan	cross-crate	query-planning admission::evidence	prod: algeon-datafusion; tests: algeon-datafusion, algeon-query-engine, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence.required_capabilities	cross-crate	query-planning admission::evidence	prod: algeon-query-runtime; tests: algeon, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::aggregate	cross-crate	query-planning admission::evidence	prod: algeon; tests: algeon, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::attest_cugraph_graph_execution_scope	cross-crate	query-planning admission::evidence	prod: algeon, algeon-query-runtime; tests: algeon, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::attest_deferred_cugraph_graph_execution_scope	cross-crate	query-planning admission::evidence	prod: algeon	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::covers	cross-crate	query-planning admission::evidence	prod: algeon; tests: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::deferred_graph_identity_for_scope	cross-crate	query-planning admission::evidence	prod: algeon	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::empty	cross-crate	query-planning admission::evidence	prod: algeon, algeon-query-runtime; tests: algeon, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::execution_manifest	cross-crate	query-planning admission::evidence	prod: algeon, algeon-query-runtime; tests: algeon	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::execution_scopes	cross-crate	query-planning admission::evidence	prod: algeon, algeon-query-runtime; tests: algeon, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::for_query_plan	cross-crate	query-planning admission::evidence	prod: algeon; tests: algeon, algeon-query-engine, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
 query_planning::admission::evidence::AttemptCapabilityEvidence::from_parts	test-hooks	query-planning admission::evidence	tests: algeon-query-runtime	delete once no test or tool names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::join	cross-crate	query-planning admission::evidence	prod: algeon-datafusion, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::join	cross-crate	query-planning admission::evidence	prod: algeon, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
 query_planning::admission::evidence::AttemptCapabilityEvidence::producer_occurrence_scope_count_for_plan	cross-crate	query-planning admission::evidence	prod: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::push_producer_occurrence	cross-crate	query-planning admission::evidence	prod: algeon-datafusion; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::required_capabilities	test-hooks	query-planning admission::evidence	tests: algeon-datafusion	delete once no test or tool names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::validate_composed_occurrences	cross-crate	query-planning admission::evidence	prod: algeon-datafusion, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::validate_covers_plan	cross-crate	query-planning admission::evidence	prod: algeon-datafusion, algeon-query-runtime; tests: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::with_execution_manifest	cross-crate	query-planning admission::evidence	prod: algeon-datafusion; tests: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::evidence::AttemptCapabilityEvidence::without_execution_manifest	cross-crate	query-planning admission::evidence	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::push_producer_occurrence	cross-crate	query-planning admission::evidence	prod: algeon; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::required_capabilities	test-hooks	query-planning admission::evidence	tests: algeon	delete once no test or tool names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::validate_composed_occurrences	cross-crate	query-planning admission::evidence	prod: algeon, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::validate_covers_plan	cross-crate	query-planning admission::evidence	prod: algeon, algeon-query-runtime; tests: algeon	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::with_execution_manifest	cross-crate	query-planning admission::evidence	prod: algeon; tests: algeon	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::evidence::AttemptCapabilityEvidence::without_execution_manifest	cross-crate	query-planning admission::evidence	prod: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::admission::pipeline_tasks_within_migrated_contract	cross-crate	query-planning admission	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::scope::AttemptExecutionManifest::new	cross-crate	query-planning admission::scope	prod: algeon-datafusion; tests: algeon-datafusion, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::scope::AttemptExecutionManifest::new	cross-crate	query-planning admission::scope	prod: algeon; tests: algeon, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
 query_planning::admission::scope::AttemptExecutionManifest::occurrence_for_plan	cross-crate	query-planning admission::scope	prod: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::scope::AttemptExecutionManifest::occurrences	test-hooks	query-planning admission::scope	tests: algeon-datafusion	delete once no test or tool names it
+query_planning::admission::scope::AttemptExecutionManifest::occurrences	test-hooks	query-planning admission::scope	tests: algeon	delete once no test or tool names it
 query_planning::admission::scope::AttemptExecutionManifest::validate_host_occurrence_for_producer	cross-crate	query-planning admission::scope	prod: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::scope::AttemptExecutionManifest::validate_host_producer	cross-crate	query-planning admission::scope	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::scope::AttemptExecutionOccurrence::host_arrow	test-hooks	query-planning admission::scope	tests: algeon-datafusion, algeon-query-runtime	delete once no test or tool names it
-query_planning::admission::scope::AttemptExecutionOccurrence::host_arrow_for_producer	cross-crate	query-planning admission::scope	prod: algeon-datafusion; tests: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::scope::AttemptExecutionScope::execution_scope_fingerprint	cross-crate	query-planning admission::scope	prod: algeon-datafusion; tests: algeon-datafusion, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::scope::AttemptExecutionScope::matches	cross-crate	query-planning admission::scope	prod: algeon-query-runtime; tests: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::scope::AttemptExecutionScope::output_schema_fingerprint	cross-crate	query-planning admission::scope	prod: algeon-datafusion, algeon-query-runtime; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::scope::AttemptExecutionScope::producer_occurrences	cross-crate	query-planning admission::scope	prod: algeon-query-runtime; tests: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::scope::AttemptExecutionManifest::validate_host_producer	cross-crate	query-planning admission::scope	prod: algeon	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::scope::AttemptExecutionOccurrence::host_arrow	test-hooks	query-planning admission::scope	tests: algeon, algeon-query-runtime	delete once no test or tool names it
+query_planning::admission::scope::AttemptExecutionOccurrence::host_arrow_for_producer	cross-crate	query-planning admission::scope	prod: algeon; tests: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::scope::AttemptExecutionScope::execution_scope_fingerprint	cross-crate	query-planning admission::scope	prod: algeon; tests: algeon, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::scope::AttemptExecutionScope::matches	cross-crate	query-planning admission::scope	prod: algeon-query-runtime; tests: algeon	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::scope::AttemptExecutionScope::output_schema_fingerprint	cross-crate	query-planning admission::scope	prod: algeon, algeon-query-runtime; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::scope::AttemptExecutionScope::producer_occurrences	cross-crate	query-planning admission::scope	prod: algeon-query-runtime; tests: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::admission::scope::AttemptExecutionScope::validate_manifest_core	cross-crate	query-planning admission::scope	prod: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::scope::AttemptProducerOccurrence::execution_scope_fingerprint	cross-crate	query-planning admission::scope	prod: algeon-query-runtime; tests: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::scope::AttemptProducerOccurrence::execution_scope_fingerprint	cross-crate	query-planning admission::scope	prod: algeon-query-runtime; tests: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::admission::scope::AttemptProducerOccurrence::matches_execution_plan	cross-crate	query-planning admission::scope	prod: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::scope::AttemptProducerOccurrence::new	cross-crate	query-planning admission::scope	prod: algeon-datafusion; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::scope::AttemptProducerOccurrence::occurrence_id	cross-crate	query-planning admission::scope	prod: algeon-query-runtime; tests: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::scope::AttemptProducerOccurrence::new	cross-crate	query-planning admission::scope	prod: algeon; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::scope::AttemptProducerOccurrence::occurrence_id	cross-crate	query-planning admission::scope	prod: algeon-query-runtime; tests: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::admission::scope::AttemptProducerOccurrence::output_schema_fingerprint	cross-crate	query-planning admission::scope	prod: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::admission::scope::AttemptProducerOccurrence::with_deferred_graph_identity	cross-crate	query-planning admission::scope	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
+query_planning::admission::scope::AttemptProducerOccurrence::with_deferred_graph_identity	cross-crate	query-planning admission::scope	prod: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::capability::JoinForm	cross-crate	query-planning capability	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::capability::JoinStrategy	cross-crate	query-planning capability	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::capability::JoinStrategyChoice	cross-crate	query-planning capability	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
@@ -69,7 +69,7 @@ query_planning::capability::JoinStrategyEvidence	cross-crate	query-planning capa
 query_planning::capability::KeyedHashJoinStrategyInputFacts	cross-crate	query-planning capability	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::capability::KeylessConditionalJoinKind	cross-crate	query-planning capability	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::capability::ObservedBuildRows	cross-crate	query-planning capability	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::capability::is_cudf_median_input_type	cross-crate	query-planning capability	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
+query_planning::capability::is_cudf_median_input_type	cross-crate	query-planning capability	prod: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::capability::join::KeyedHashJoinStrategyInputFacts.build_key_unique	cross-crate	query-planning capability::join	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::capability::join::KeyedHashJoinStrategyInputFacts.build_side_bytes	cross-crate	query-planning capability::join	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::capability::join::KeyedHashJoinStrategyInputFacts.estimated_build_rows	cross-crate	query-planning capability::join	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
@@ -83,7 +83,7 @@ query_planning::capability::keyed_hash_join_build_is_large	cross-crate	query-pla
 query_planning::capability::keyed_hash_join_observed_build_is_large	cross-crate	query-planning capability	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::capability::keyed_hash_join_strategy_input_facts_for_plan	cross-crate	query-planning capability	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::capability::keyed_hash_join_strategy_should_probe_left_one_shot_build_key_uniqueness	cross-crate	query-planning capability	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::capability::keyed_join_filters_matched_pairs	cross-crate	query-planning capability	prod: algeon-datafusion, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::capability::keyed_join_filters_matched_pairs	cross-crate	query-planning capability	prod: algeon, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::chunk::assembly	cross-crate	query-planning chunk	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::chunk::assembly::append_row_group_chunks	cross-crate	query-planning chunk::assembly	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::chunk::assembly::planned_row_groups	cross-crate	query-planning chunk::assembly	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
@@ -118,9 +118,9 @@ query_planning::error::QueryError::is_cleanup_deadline_elapsed	cross-crate	query
 query_planning::error::QueryError::with_allocation_source	cross-crate	query-planning error	prod: algeon-query-engine; tests: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
 query_planning::error::QueryError::with_cleanup_deadline_elapsed	cross-crate	query-planning error	prod: algeon-query-runtime; tests: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
 query_planning::error::QueryError::with_fact_if_absent	cross-crate	query-planning error	prod: algeon-query-engine, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::error::QueryError::with_failed_allocation_bytes	cross-crate	query-planning error	prod: algeon-query-engine, algeon-query-runtime; tests: algeon-datafusion, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::error::QueryError::with_failed_allocation_bytes	cross-crate	query-planning error	prod: algeon-query-engine, algeon-query-runtime; tests: algeon, algeon-query-engine, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
 query_planning::error::QueryError::with_graph_cache_scope_peak_bytes	cross-crate	query-planning error	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::error::quote	cross-crate	query-planning error	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
+query_planning::error::quote	cross-crate	query-planning error	prod: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::expr::Expr::regexp_replace_over_column	cross-crate	query-planning expr	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::expr::alias_wrapped_column	cross-crate	query-planning expr	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::expr::interval_month_day_nano	cross-crate	query-planning expr	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
@@ -130,24 +130,24 @@ query_planning::expression_lowering_policy::ExpressionLoweringPolicy	cross-crate
 query_planning::naming::DATAFUSION_ORDER_COLUMN_PREFIX	cross-crate	query-planning naming	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::naming::first_available_numeric_suffix_from	cross-crate	query-planning naming	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::naming::is_datafusion_order_column_name	cross-crate	query-planning naming	prod: algeon-query-engine, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::optimizer::NativeOptimizerResult.shared_resident_producers	cross-crate	query-planning optimizer	prod: algeon-datafusion; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::optimizer::NativeOptimizerResult.shared_resident_producers	cross-crate	query-planning optimizer	prod: algeon; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::optimizer::SharedResidentPlan	test-hooks	query-planning optimizer	tests: algeon-query-engine	delete once no test or tool names it
-query_planning::optimizer::SharedResidentFragments	cross-crate	query-planning optimizer	prod: algeon-datafusion; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::optimizer::SharedResidentProducerPlan	cross-crate	query-planning optimizer	prod: algeon-datafusion; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::optimizer::extract_shared_resident_fragments	cross-crate	query-planning optimizer	prod: algeon-datafusion; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::optimizer::SharedResidentFragments	cross-crate	query-planning optimizer	prod: algeon; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::optimizer::SharedResidentProducerPlan	cross-crate	query-planning optimizer	prod: algeon; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::optimizer::extract_shared_resident_fragments	cross-crate	query-planning optimizer	prod: algeon; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::pipeline::model::CompiledPipeline::from_parts_unvalidated	test-hooks	query-planning pipeline::model	tests: algeon-query-engine	no test needs a pipeline that compilation does not produce
 query_planning::pipeline::physical::JoinPlan::allowed	cross-crate	query-planning pipeline	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::pipeline::physical::JoinPlan::form	cross-crate	query-planning pipeline	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::pipeline::physical::JoinPlan::new	cross-crate	query-planning pipeline	tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::pipeline::physical::JoinPlan::planned	cross-crate	query-planning pipeline	tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::pipeline::physical::JoinPlan::refine	cross-crate	query-planning pipeline	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::plan::DeferredGraphExecutionScopeIdentity	cross-crate	query-planning plan	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
+query_planning::plan::DeferredGraphExecutionScopeIdentity	cross-crate	query-planning plan	prod: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::plan::core::NodeId::from_index_for_test	test-hooks	query-planning plan::core	tests: algeon-query-engine, algeon-query-runtime	only other crates' tests build ids without a plan
 query_planning::plan::core::QueryPlan::with_dynamic_filter_routes_for_test	test-hooks	query-planning plan::core	tests: algeon-query-engine	delete once no test or tool names it
-query_planning::plan::core::QueryPlan::with_nodes_for_test	test-hooks	query-planning plan::core	tests: algeon-datafusion, algeon-query-engine	delete once no test or tool names it
+query_planning::plan::core::QueryPlan::with_nodes_for_test	test-hooks	query-planning plan::core	tests: algeon, algeon-query-engine	delete once no test or tool names it
 query_planning::plan::estimated_output_bytes	cross-crate	query-planning plan	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::plan::join::JoinSpec.advisory_output_statistics	cross-crate	query-planning plan::join	tests: algeon-datafusion, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::plan::join::JoinSpec::with_advisory_output_statistics	cross-crate	query-planning plan::join	prod: algeon-datafusion; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::plan::join::JoinSpec.advisory_output_statistics	cross-crate	query-planning plan::join	tests: algeon, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::plan::join::JoinSpec::with_advisory_output_statistics	cross-crate	query-planning plan::join	prod: algeon; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::prepared	cross-crate	query-planning crate root	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::prepared::AVG_COUNT_STATE_TYPE	cross-crate	query-planning prepared	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::prepared::AvgStateAliases	cross-crate	query-planning prepared	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
@@ -193,21 +193,21 @@ query_planning::source::reader_predicate_unsigned_literal_as	cross-crate	query-p
 query_planning::source::redacted_object_store_path_diagnostic	cross-crate	query-planning source	prod: algeon-query-engine, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
 query_planning::source::redacted_path_diagnostic	cross-crate	query-planning source	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::source::validate_literal_batch_source	cross-crate	query-planning source	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::util	cross-crate	query-planning crate root	prod: algeon-datafusion, algeon-query-engine, algeon-query-runtime; tools: bench; tests: tools	narrow to pub(crate) once no other workspace crate names it
-query_planning::util::StableFnv1a64	cross-crate	query-planning util	prod: algeon-datafusion, algeon-query-runtime; tools: bench; tests: tools	narrow to pub(crate) once no other workspace crate names it
+query_planning::util	cross-crate	query-planning crate root	prod: algeon, algeon-query-engine, algeon-query-runtime; tools: bench; tests: tools	narrow to pub(crate) once no other workspace crate names it
+query_planning::util::StableFnv1a64	cross-crate	query-planning util	prod: algeon, algeon-query-runtime; tools: bench; tests: tools	narrow to pub(crate) once no other workspace crate names it
 query_planning::util::comma_separated_usize	cross-crate	query-planning util	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::util::escape_kv_delimited	cross-crate	query-planning util	prod: algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::util::fnv1a64	cross-crate	query-planning util	prod: algeon-datafusion, algeon-query-engine, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
-query_planning::validation	cross-crate	query-planning crate root	prod: algeon-datafusion, algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::validation::AggregateArgumentUse	cross-crate	query-planning validation	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
+query_planning::util::fnv1a64	cross-crate	query-planning util	prod: algeon, algeon-query-engine, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
+query_planning::validation	cross-crate	query-planning crate root	prod: algeon, algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::validation::AggregateArgumentUse	cross-crate	query-planning validation	prod: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::validation::global_count_star_expr	cross-crate	query-planning validation	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::validation::global_valid_count_state_alias	cross-crate	query-planning validation	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::validation::is_integral_type	cross-crate	query-planning validation	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
-query_planning::validation::is_string_type	cross-crate	query-planning validation	prod: algeon-datafusion, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::validation::is_validity_count_input_type	cross-crate	query-planning validation	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
+query_planning::validation::is_integral_type	cross-crate	query-planning validation	prod: algeon	narrow to pub(crate) once no other workspace crate names it
+query_planning::validation::is_string_type	cross-crate	query-planning validation	prod: algeon, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::validation::is_validity_count_input_type	cross-crate	query-planning validation	prod: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::validation::plan_node_kind	cross-crate	query-planning validation	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::validation::projection_schema_mismatch_error	cross-crate	query-planning validation	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::validation::substring_stop_position	cross-crate	query-planning validation	prod: algeon-datafusion	narrow to pub(crate) once no other workspace crate names it
+query_planning::validation::substring_stop_position	cross-crate	query-planning validation	prod: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::validation::topk_candidate_rows	cross-crate	query-planning validation	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::validation::validate_aggregate_output_names	cross-crate	query-planning validation	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::validation::validate_avg_output_fields	cross-crate	query-planning validation	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it

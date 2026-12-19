@@ -5,7 +5,7 @@ query engine executes on: `DataFrame`, `Series`, `GroupBy`, Parquet reads and
 the `Runtime` that binds them to one CUDA device, stream and memory resource.
 A call that submits GPU work, allocates or materializes names its execution
 context through `Exec`; nothing falls back to ambient CUDA state. Applications
-depend on [`algeon-datafusion`](https://docs.rs/algeon-datafusion) instead.
+depend on [`algeon`](https://algeon.dev/integration/datafusion-session) instead.
 
 [DESIGN.md](https://github.com/algeon-dev/algeon/blob/main/components/cudf/DESIGN.md)
 describes the layers, handle ownership, execution provenance and memory

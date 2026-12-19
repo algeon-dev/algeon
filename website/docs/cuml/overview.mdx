@@ -57,11 +57,12 @@ feature layouts, element types and checks at planning and execution.
 
 ## Execution and lifetime
 
-Embedded sessions install this SQL family with `try_with_cuml_sql()`, or
-with `try_with_cuml_sql_config(CumlSqlConfig)` to configure the models root
-that `cuml_forest_predict` reads. The Flight SQL server installs
+Embedded sessions install this SQL family with
+`try_with_cuml_sql(CumlSqlConfig::default())`. Set
+`CumlSqlConfig::model_store` to configure the directory that
+`cuml_forest_predict` reads. The Flight SQL server installs
 it for each session by default. GPU execution requires a binary built with
-the `cuml` Cargo feature and an installed `AlgeonGpuBackend`. Otherwise
+the `cuml` Cargo feature and an installed `GpuBackend`. Otherwise
 catalog entries remain discoverable with `available=false` and
 `required_feature_disabled`. The [DataFusion session
 guide](../integration/datafusion-session.mdx) describes backend,

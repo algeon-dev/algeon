@@ -43,9 +43,8 @@ use super::{
 #[cfg(feature = "cugraph")]
 use super::{allocator_correlation::CacheScopeCorrelationGuard, cache::resident_graph::GpuResidentGraphCache};
 use crate::observability::{
-    AttemptId, PlanExecutionId, RuntimeExecutionObservationScope, RuntimeObservationHandle,
-    RuntimePlanExecutionLifecycle, RuntimeQueryLifecycle, RuntimeStreamLeaseScope, RuntimeTerminalOutcome,
-    SealedRuntimeObservationSnapshot,
+    AttemptId, AttemptOutcome, PlanExecutionId, RuntimeExecutionObservationScope, RuntimeObservationHandle,
+    RuntimePlanExecutionLifecycle, RuntimeQueryLifecycle, RuntimeStreamLeaseScope, SealedRuntimeObservationSnapshot,
 };
 
 mod admitted;
@@ -283,7 +282,7 @@ impl RuntimeExecutionObservationLifecycle {
     /// Completes this plan or standalone query according to context ownership.
     /// A snapshot is returned only when a standalone owner sealed the query;
     /// an admitted attempt's seal belongs to its release path.
-    pub fn finish(self, outcome: RuntimeTerminalOutcome) -> Option<SealedRuntimeObservationSnapshot> {
+    pub fn finish(self, outcome: AttemptOutcome) -> Option<SealedRuntimeObservationSnapshot> {
         match self.inner {
             RuntimeExecutionObservationLifecycleInner::Query(lifecycle) => lifecycle.finish(outcome),
             RuntimeExecutionObservationLifecycleInner::Plan(lifecycle) => {

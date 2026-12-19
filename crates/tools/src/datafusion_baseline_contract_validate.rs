@@ -1,7 +1,7 @@
 //! Empirical DataFusion-baseline contract matrix validator.
 //!
 //! Proves (with structured PlanningReport / plan node / result-parity evidence)
-//! how algeon-datafusion retains executable DataFusion plans, including:
+//! how algeon retains executable DataFusion plans, including:
 //! - default native planning retaining an executable DataFusion plan
 //! - an explicit completed-plan requirement that rejects DataFusion execution
 //! - a DataFusion baseline that deliberately installs no relational native rule
@@ -20,15 +20,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::{
+use algeon::{
     backend::{
-        AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, AlgeonGpuQueuePolicy, GpuDeviceMemoryLimit,
-        GpuMemoryOwnership,
+        GpuBackend, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy,
     },
     error::{DataFusionErrorExt, Error, ErrorCode},
-    native_exec::{AlgeonNativeExecutionConfig, SourceChunking, below_native_admission},
+    native_exec::{NativeExecutionConfig, SourceChunking, below_native_admission},
     native_report::{FinalPlanDisposition, NativeDataFusionPlanningReport, NativeDataFusionPlanningWorkloadItem},
-    planner::{AlgeonGpuExecutionMode, NativePlanningDiagnostics, plan_with_native_diagnostics},
+    planner::{GpuExecutionMode, NativePlanningDiagnostics, plan_with_native_diagnostics},
     report::{CandidateOutcome, PlanningReport},
     session::{ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME, AlgeonSessionStateBuilderExt},
 };
@@ -430,7 +429,7 @@ async fn run_parquet_case(
     expected_min_fragments: Option<usize>,
     expect_execute_ok: bool,
     require_host_boundary_if_partial: bool,
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
 ) -> CaseResult {
     match run_parquet_case_inner(
         id,
@@ -480,7 +479,7 @@ async fn run_parquet_case_inner(
     expected_min_fragments: Option<usize>,
     expect_execute_ok: bool,
     require_host_boundary_if_partial: bool,
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
 ) -> ToolResult<CaseResult> {
     let gpu_ctx = relational_ctx(selection, backend)?;
     register_pair(&gpu_ctx, bench, bench2).await?;
@@ -634,7 +633,7 @@ async fn run_single_table_case(
     path: &Path,
     sql: &str,
     expect_execute_ok: bool,
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
 ) -> CaseResult {
     let result = async {
         let gpu_ctx = relational_ctx(selection, backend)?;
@@ -707,7 +706,7 @@ async fn run_single_table_case(
     }
 }
 
-async fn run_tpch_case(tpch: &Path, backend: &AlgeonGpuBackend) -> CaseResult {
+async fn run_tpch_case(tpch: &Path, backend: &GpuBackend) -> CaseResult {
     let id = "tpch_sf1_native_default_approx_distinct_join";
     // Highly selective filter keeps SF1 manageable while exercising default
     // native planning's executable-plan retention.
@@ -819,14 +818,14 @@ async fn run_runtime_no_rescue(bench: &Path) -> CaseResult {
 async fn run_runtime_no_rescue_constrained(bench: &Path) -> ToolResult<CaseResult> {
     let id = "runtime_failure_no_datafusion_replay";
     // default_query_limit_bytes=1 forces a memory reservation failure after native start.
-    let profile = AlgeonGpuDeviceProfile::new(0)
+    let profile = GpuDeviceProfile::new(0)
         .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: 256 * 1024 * 1024 })
         .with_default_query_limit_bytes(1);
-    let device = AlgeonGpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
-    let backend = AlgeonGpuBackend::builder()
-        .with_native_execution_config(AlgeonNativeExecutionConfig::new(SourceChunking::try_new(1024 * 1024, 1, 1, 1)?))
-        .queue_policy(AlgeonGpuQueuePolicy::default())
-        .devices([device])
+    let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
+    let backend = GpuBackend::builder()
+        .with_native_execution_config(NativeExecutionConfig::new(SourceChunking::try_new(1024 * 1024, 1, 1, 1)?))
+        .with_queue_policy(GpuQueuePolicy::default())
+        .with_devices([device])
         .build()?;
     let work = async {
     let state = SessionStateBuilder::new_with_default_features().with_config(direct_cfg());
@@ -913,7 +912,7 @@ async fn run_runtime_no_rescue_constrained(bench: &Path) -> ToolResult<CaseResul
     finish_backend_scope(backend, work).await
 }
 
-async fn run_empty_parquet_corner(path: &Path, backend: &AlgeonGpuBackend) -> CaseResult {
+async fn run_empty_parquet_corner(path: &Path, backend: &GpuBackend) -> CaseResult {
     let id = "parquet_empty_file_count_star";
     let sql = "SELECT COUNT(*) AS c FROM empty";
     let result = async {
@@ -1002,33 +1001,33 @@ async fn run_empty_parquet_corner(path: &Path, backend: &AlgeonGpuBackend) -> Ca
     }
 }
 
-fn build_backend(default_query_limit_bytes: u64) -> ToolResult<AlgeonGpuBackend> {
-    let profile = AlgeonGpuDeviceProfile::new(0)
+fn build_backend(default_query_limit_bytes: u64) -> ToolResult<GpuBackend> {
+    let profile = GpuDeviceProfile::new(0)
         .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: 256 * 1024 * 1024 })
         .with_default_query_limit_bytes(default_query_limit_bytes);
-    let device = AlgeonGpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
-    Ok(AlgeonGpuBackend::builder()
-        .with_native_execution_config(AlgeonNativeExecutionConfig::default())
-        .queue_policy(AlgeonGpuQueuePolicy::default())
-        .devices([device])
+    let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
+    Ok(GpuBackend::builder()
+        .with_native_execution_config(NativeExecutionConfig::default())
+        .with_queue_policy(GpuQueuePolicy::default())
+        .with_devices([device])
         .build()?)
 }
 
-fn relational_ctx(selection: RelationalExecution, backend: &AlgeonGpuBackend) -> ToolResult<SessionContext> {
+fn relational_ctx(selection: RelationalExecution, backend: &GpuBackend) -> ToolResult<SessionContext> {
     let builder = SessionStateBuilder::new_with_default_features().with_config(direct_cfg());
     let state = match selection {
         RelationalExecution::DataFusionBaseline => builder.build(),
         RelationalExecution::NativeDefault => backend.install_on(builder)?.build(),
         RelationalExecution::RequireNoDataFusionCpu => builder
             .with_algeon_native(
-                backend.optimizer_config().clone().with_execution_mode(AlgeonGpuExecutionMode::NativeRequired),
+                backend.optimizer_config().clone().with_execution_mode(GpuExecutionMode::NativeRequired),
             )
             .build(),
     };
     Ok(SessionContext::new_with_state(state))
 }
 
-async fn finish_backend_scope<T>(backend: AlgeonGpuBackend, work: ToolResult<T>) -> ToolResult<T> {
+async fn finish_backend_scope<T>(backend: GpuBackend, work: ToolResult<T>) -> ToolResult<T> {
     let cleanup = spawn_blocking(move || backend.close_and_wait(Duration::from_secs(30))).await;
     let cleanup: ToolResult<()> = match cleanup {
         Ok(Ok(_)) => Ok(()),

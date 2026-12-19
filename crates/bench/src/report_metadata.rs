@@ -1,4 +1,4 @@
-use algeon_datafusion::native_report::WorkloadDatasetMetadata;
+use algeon::native_report::WorkloadDatasetMetadata;
 use workloads::{
     clickbench::ClickbenchDatasetMetadata, metadata::WorkloadDatasetMetadata as NeutralWorkloadDatasetMetadata,
     tpcds::TpcdsDatasetMetadata, tpch::TpchDatasetMetadata,

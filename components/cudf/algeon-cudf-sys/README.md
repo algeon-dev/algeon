@@ -7,7 +7,7 @@ or frees a handle. The crate builds only on Linux.
 
 [`algeon-cudf`](https://docs.rs/algeon-cudf) wraps these calls in owned handles
 that carry their execution context, and applications use
-[`algeon-datafusion`](https://docs.rs/algeon-datafusion).
+[`algeon`](https://algeon.dev/integration/datafusion-session).
 The rules for code that touches raw handles are in
 [`SAFETY.md`](https://github.com/algeon-dev/algeon/blob/main/components/cudf/algeon-cudf-sys/SAFETY.md).
 

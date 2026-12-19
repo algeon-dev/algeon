@@ -3,7 +3,7 @@ set -euo pipefail
 
 readonly repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly check_script="${repo_root}/scripts/ci/check_dependency_direction.py"
-readonly test_root="$(mktemp -d "${TMPDIR:-/tmp}/algeon-datafusion-dependency-direction-tests.XXXXXX")"
+readonly test_root="$(mktemp -d "${TMPDIR:-/tmp}/algeon-dependency-direction-tests.XXXXXX")"
 trap 'rm -rf "${test_root}"' EXIT
 
 mkdir -p "${test_root}/bin"

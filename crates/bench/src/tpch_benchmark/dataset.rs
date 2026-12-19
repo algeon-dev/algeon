@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use algeon_datafusion::{native_exec::S3SourceStorageProfile, session::RECOMMENDED_METADATA_CACHE_LIMIT_BYTES};
+use algeon::{native_exec::S3SourceStorageProfile, session::RECOMMENDED_METADATA_CACHE_LIMIT_BYTES};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 #[cfg(feature = "iceberg")]
 use workloads::tpch::external_tpch_dataset_metadata;

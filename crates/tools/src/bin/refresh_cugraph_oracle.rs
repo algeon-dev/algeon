@@ -27,7 +27,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-use algeon_datafusion::cugraph_sql::parity::{
+use algeon::cugraph_sql::parity::{
     CUGRAPH_DATA_DIR_FROM_CARGO_MANIFEST, CUGRAPH_PARITY_SPECS, ParitySpec, ParityTruthSource, load_manifest,
     oracle_path,
 };

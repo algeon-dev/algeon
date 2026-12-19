@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use algeon_datafusion::{AlgeonGpuBackend, AlgeonGpuExecutionMode, QueryOutput, cugraph_sql::CugraphSqlConfig};
+use algeon::{GpuBackend, GpuExecutionMode, QueryOutput, cugraph_sql::CugraphSqlConfig};
 use anyhow::{Result, ensure};
 use arrow::util::pretty::print_batches;
 
@@ -15,17 +15,15 @@ const SQL: &str = "
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let backend = AlgeonGpuBackend::builder()
-        .with_exclusive_device(0)
-        .with_execution_mode(AlgeonGpuExecutionMode::FunctionsOnly)
-        .build()?;
+    let backend =
+        GpuBackend::builder().add_exclusive_device(0).with_execution_mode(GpuExecutionMode::FunctionsOnly).build()?;
 
     let result = run(&backend).await;
     backend.close_and_wait_async(Duration::from_secs(30)).await?;
     result
 }
 
-async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
+async fn run(backend: &GpuBackend) -> Result<()> {
     let ctx = backend.session_builder().with_cugraph_sql(CugraphSqlConfig::default()).build()?;
     ctx.register_table(
         "pages",

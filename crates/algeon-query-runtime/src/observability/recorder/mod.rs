@@ -5,11 +5,11 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 use query_planning::correlation::{QueryId, TraceId};
 
 use super::{
-    CleanupFailureSummary, ObservationSequence, PlanExecutionId, QueryAttemptReport, QueryBoundaryKind,
+    AttemptOutcome, CleanupFailureSummary, ObservationSequence, PlanExecutionId, QueryAttemptReport, QueryBoundaryKind,
     RuntimeObservationClassLoss, RuntimeObservationClock, RuntimeObservationFooter, RuntimeObservationLimits,
     RuntimeObservationLossReason, RuntimeObservationManifest, RuntimeObservationPayload, RuntimeObservationReasonLoss,
-    RuntimeObservationRecordClass, RuntimeSourceLocationId, RuntimeSpanId, RuntimeTerminalOutcome,
-    RuntimeTimelineEvent, RuntimeTopologyRecord, SystemRuntimeObservationClock,
+    RuntimeObservationRecordClass, RuntimeSourceLocationId, RuntimeSpanId, RuntimeTimelineEvent, RuntimeTopologyRecord,
+    SystemRuntimeObservationClock,
     metrics_summary::{
         MetricsCaptureMode, MetricsCompleteness, QueryMetricsCheckpoint, QueryMetricsSummary, SourceReadFact,
     },

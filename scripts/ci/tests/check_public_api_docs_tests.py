@@ -94,20 +94,20 @@ class DocumentationTests(unittest.TestCase):
         cls.directory = Path(cls.temporary.name)
         cls.sources = {}
         for crate, source in {"query_planning": PLANNING, "query_runtime": OWNER,
-                              "algeon_datafusion": APPLICATION}.items():
+                              "algeon": APPLICATION}.items():
             cls.sources[crate] = cls.directory / f"{crate}.rs"
             cls.sources[crate].write_text(source)
             command = ["rustc", "+" + POLICY.NIGHTLY_TOOLCHAIN, "--crate-type", "lib", "--crate-name", crate,
                        str(cls.sources[crate]), "-o", str(cls.directory / f"lib{crate}.rlib"),
                        "-L", f"dependency={cls.directory}"]
             if crate != "query_planning":
-                dependency = "query_runtime" if crate == "algeon_datafusion" else "query_planning"
+                dependency = "query_runtime" if crate == "algeon" else "query_planning"
                 command.extend(["--extern", f"{dependency}={cls.directory}/lib{dependency}.rlib"])
             subprocess.run(command, check=True, capture_output=True, text=True)
         cls.baseline = {crate: cls.document(crate) for crate in cls.sources}
         packages = [{"id": crate, "name": package, "manifest_path": str(cls.directory / crate / "Cargo.toml"),
                      "targets": [{"kind": ["lib"], "name": crate}]} for crate, package in {
-                         "algeon_datafusion": "algeon-datafusion", "query_runtime": "algeon-query-runtime",
+                         "algeon": "algeon", "query_runtime": "algeon-query-runtime",
                          "query_planning": "algeon-query-planning"}.items()]
         cls.metadata = {"workspace_members": list(cls.sources), "packages": packages,
                         "workspace_root": str(cls.directory), "target_directory": str(cls.directory / "target")}
@@ -125,14 +125,14 @@ class DocumentationTests(unittest.TestCase):
                    "--document-hidden-items", str(cls.sources[crate]), "-o", str(cls.directory),
                    "-L", f"dependency={cls.directory}"]
         if crate != "query_planning":
-            dependency = "query_runtime" if crate == "algeon_datafusion" else "query_planning"
+            dependency = "query_runtime" if crate == "algeon" else "query_planning"
             command.extend(["--extern", f"{dependency}={cls.directory}/lib{dependency}.rlib"])
         subprocess.run(command, check=True, capture_output=True, text=True)
         return json.loads((cls.directory / f"{crate}.json").read_text())
 
     def setUp(self):
         for crate, source in {"query_planning": PLANNING, "query_runtime": OWNER,
-                              "algeon_datafusion": APPLICATION}.items():
+                              "algeon": APPLICATION}.items():
             self.sources[crate].write_text(source)
             (self.directory / f"{crate}.json").write_text(json.dumps(self.baseline[crate]))
 
@@ -188,9 +188,9 @@ class DocumentationTests(unittest.TestCase):
         result = self.check()
         self.assertIn("reachable workspace owner algeon-query-planning", result.stderr)
         self.assertEqual(result.returncode, 1)
-        document = json.loads(json.dumps(self.baseline["algeon_datafusion"]))
+        document = json.loads(json.dumps(self.baseline["algeon"]))
         document["includes_private"] = False
-        (self.directory / "algeon_datafusion.json").write_text(json.dumps(document))
+        (self.directory / "algeon.json").write_text(json.dumps(document))
         self.assertIn("omits private items", self.check().stderr)
 
     def test_missing_member_record_fails(self):

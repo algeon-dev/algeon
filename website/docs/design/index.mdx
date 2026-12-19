@@ -43,7 +43,7 @@ their dependencies.
 
 | Crate | Contracts it owns | Source directory |
 | --- | --- | --- |
-| `algeon-datafusion` | DataFusion-dependent lowering, execution wrappers and integration | `crates/algeon-datafusion` |
+| `algeon` | DataFusion-dependent lowering, execution wrappers and integration | `crates/algeon` |
 | `query-planning` | IR, optimizer, capability, proof, admission contracts and compiled pipeline | `crates/algeon-query-planning` |
 | `query-runtime` | Attempt lifecycle, query service, device ledger, immutable grants, cache, observation and metrics | `crates/algeon-query-runtime` |
 | `query-engine` | Native execution composition | `crates/algeon-query-engine` |
@@ -76,7 +76,7 @@ provenance and memory domains.
 
 ## API documentation
 
-`algeon-datafusion` is the application-facing Rust crate; the query and GPU
+`algeon` is the application-facing Rust crate; the query and GPU
 component crates, interop and build support are implementation dependencies
 published with it. Visible adapter APIs, and the workspace-owned types they
 expose, carry rustdoc at the defining item. The

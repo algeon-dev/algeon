@@ -79,7 +79,7 @@ fn execution_cancellation_reports_stable_error_contract() {
 
 #[test]
 fn execution_cancellation_default_is_independent_of_other_instances() {
-    // `ExecutionContext::new` / `AlgeonNativeExecutionConfig::new` construct a
+    // `ExecutionContext::new` / `NativeExecutionConfig::new` construct a
     // fresh `ExecutionCancellation` by default. Two independently-constructed
     // contexts must not share a flag; otherwise cancelling one query would
     // poison every other in-flight query in the server.

@@ -4,10 +4,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::{
-    native_exec::AlgeonNativeExecutionConfig,
+use algeon::{
+    native_exec::NativeExecutionConfig,
     native_report::{NativeDataFusionPlanningReport, NativeDataFusionPlanningWorkloadItem},
-    planner::{AlgeonGpuExecutionMode, AlgeonNativeOptimizerConfig, plan_with_native_diagnostics},
+    planner::{GpuExecutionMode, NativeOptimizerConfig, plan_with_native_diagnostics},
     session::AlgeonSessionStateBuilderExt,
 };
 use arrow::{
@@ -179,9 +179,9 @@ async fn native_datafusion_planning_report_with_session(
     sql: &str,
     session_config: SessionConfig,
 ) -> NativeDataFusionPlanningReport {
-    let optimizer_config = AlgeonNativeOptimizerConfig::default()
-        .with_native_execution_config(AlgeonNativeExecutionConfig::default())
-        .with_execution_mode(AlgeonGpuExecutionMode::NativePreferred);
+    let optimizer_config = NativeOptimizerConfig::default()
+        .with_native_execution_config(NativeExecutionConfig::default())
+        .with_execution_mode(GpuExecutionMode::NativePreferred);
     let state = SessionStateBuilder::new_with_default_features()
         .with_config(session_config)
         .with_algeon_native(optimizer_config)

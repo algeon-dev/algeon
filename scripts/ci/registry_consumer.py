@@ -76,16 +76,27 @@ def verify_loader(text: str, native: Path, features: str) -> None:
 
 def verify_resolution(metadata: dict, packages: list[dict], app: Path, release_lock: Path | None) -> None:
     archives = {p["name"]: Path(p["path"]).resolve() for p in packages}
+    archive_names = {}
     for package in metadata["packages"]:
         name = package["name"]
         if name in archives:
             if Path(package["manifest_path"]).parent.resolve() != archives[name]:
                 raise RuntimeError(f"{name} resolved outside the extracted release archives")
+            archive_names[package["id"]] = name
         elif package["source"] is None and Path(package["manifest_path"]).parent != app:
             raise RuntimeError(f"unexpected path dependency: {package['manifest_path']}")
+
+    resolved_archives = set()
     for node in metadata["resolve"]["nodes"]:
-        if "algeon-" in node["id"] and {"test-hooks", "qualification"} & set(node["features"]):
+        name = archive_names.get(node["id"])
+        if name is None:
+            continue
+        resolved_archives.add(name)
+        if {"test-hooks", "qualification"} & set(node["features"]):
             raise RuntimeError(f"non-release feature enabled: {node}")
+    if "algeon" not in resolved_archives:
+        raise RuntimeError("the consumer did not resolve the extracted algeon archive")
+
     if release_lock:
         locked = tomllib.loads(release_lock.read_text())["package"]
         expected = {(p["name"], p["version"], p.get("source"), p.get("checksum")) for p in locked}

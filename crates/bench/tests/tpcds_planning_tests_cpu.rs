@@ -12,7 +12,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::{
+use algeon::{
     planner::{NativePlanningDiagnostics, plan_with_native_diagnostics},
     session::AlgeonSessionStateBuilderExt,
 };

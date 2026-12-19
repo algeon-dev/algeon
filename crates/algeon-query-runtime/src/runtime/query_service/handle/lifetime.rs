@@ -46,9 +46,9 @@ use crate::{
         context::{AdmittedPlanIdentities, AttemptAuxiliarySlots, QueryResourceAnchor, QueryResourceEpoch},
         deadline::block_until,
         query_service::{
-            AdmissionRequestId, AttemptCapabilityEvidence, ExecutionCancellation, ExecutionContext, Mutex,
-            QueryCompletion, QueryServiceEpochUser, QueryServiceInner, RuntimeObservationHandle,
-            RuntimeTerminalOutcome, service::transaction::AdmissionEnvelope,
+            AdmissionRequestId, AttemptCapabilityEvidence, AttemptOutcome, ExecutionCancellation, ExecutionContext,
+            Mutex, QueryCompletion, QueryServiceEpochUser, QueryServiceInner, RuntimeObservationHandle,
+            service::transaction::AdmissionEnvelope,
         },
     },
 };
@@ -651,7 +651,7 @@ impl QueryHandleLifetime {
             envelope_release_gate,
             terminal_domain_usage,
             outcome_terminal_domain_usage: None,
-            terminal_outcome: RuntimeTerminalOutcome::Dropped,
+            terminal_outcome: AttemptOutcome::Dropped,
             release_started: false,
             internal_cleanup_finished: false,
         };

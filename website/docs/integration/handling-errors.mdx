@@ -31,8 +31,8 @@ with `?` in a function returning `QueryResult<T>`.
 <summary>Rust example for logging a failure and choosing a recovery action</summary>
 
 ```rust
-use algeon_datafusion::{
-    AlgeonGpuBackend, QueryFailure, QueryOutput, QueryResult,
+use algeon::{
+    GpuBackend, QueryFailure, QueryOutput, QueryResult,
     attempt::AttemptRetryRecovery,
 };
 use datafusion::prelude::SessionContext;
@@ -93,7 +93,7 @@ fn classify_and_decide(failure: &QueryFailure) -> NextAction {
     }
 }
 
-async fn orders(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> QueryResult<QueryOutput> {
+async fn orders(backend: &GpuBackend, ctx: &SessionContext) -> QueryResult<QueryOutput> {
     let output = backend
         .sql(ctx, "SELECT SUM(amount) FROM orders")
         .with_query_id("request-42")
@@ -109,7 +109,7 @@ async fn orders(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> QueryResult
     Ok(output)
 }
 
-async fn handle_orders_request(backend: &AlgeonGpuBackend, ctx: &SessionContext) -> Result<QueryOutput, String> {
+async fn handle_orders_request(backend: &GpuBackend, ctx: &SessionContext) -> Result<QueryOutput, String> {
     match orders(backend, ctx).await {
         Ok(output) => Ok(output),
         Err(failure) => {
@@ -464,7 +464,7 @@ When integrating directly with DataFusion traits instead of `QueryFailure`,
 errors or collections around it, and `find_algeon_error()` searches them:
 
 ```rust
-use algeon_datafusion::error::DataFusionErrorExt;
+use algeon::error::DataFusionErrorExt;
 use datafusion::common::DataFusionError;
 
 fn record_failure(error: &DataFusionError) {
@@ -488,7 +488,7 @@ deterministic depth-first pre-order, bounded by depth and total node count, and
 returns the first Algeon error it reaches, whatever its severity. A `None`
 result means only that none was found within that budget; in that case keep the
 application's existing DataFusion error policy. For an error wrapped by your
-own application, use `algeon_datafusion::Error::find(&error)` to search from
+own application, use `algeon::Error::find(&error)` to search from
 any standard error.
 
 ## Read the native chain {/* #read-the-native-chain */}
@@ -501,11 +501,11 @@ logs or client responses.
 
 `native_error()` borrows the original `QueryError` when the adapter converted a
 native failure. Its type is available through
-`algeon_datafusion::error::native`. Read typed evidence such as the allocator
+`algeon::error::native`. Read typed evidence such as the allocator
 snapshot from `context()`:
 
 ```rust
-use algeon_datafusion::DataFusionErrorExt;
+use algeon::DataFusionErrorExt;
 use datafusion::common::DataFusionError;
 
 fn inspect(error: &DataFusionError) {
@@ -620,7 +620,8 @@ The built-in server writes one failure event per failed Flight SQL statement,
 `converted adapter error to Flight SQL status`, followed by the statement's
 terminal line, `failed Flight SQL statement`. Both lines carry the statement's
 `query_id`; the failure event starts with its query span, which also carries
-the `correlation_id` when the client set one:
+the `correlation_id` when the client set one. This example was captured with
+the `algeon-datafusion` crate:
 
 ~~~text
 INFO algeon_datafusion.flight_sql.query{query_id="d4b0794e-1560-43f7-9ff8-709894078bd5" correlation_id="d06-required-list-decimal" operation="do_get_statement"}: algeon_datafusion::server::error: converted adapter error to Flight SQL status error_code="final_plan_requirement_unsatisfied" error_kind="planning" error_status="permanent" error_operation="algeon_datafusion.planner.final_plan_requirement" error_message="GPU execution does not support a projected column with an unsupported Arrow type" client_message="native_required mode rejected a plan that needs DataFusion CPU: GPU execution does not support a projected column with an unsupported Arrow type" error_facts="blocking_kind=column_type, reason=unsupported_type"
@@ -660,6 +661,6 @@ Call `GetQueryStats` with the `query_id` from either line. Its
 with `OPTIONS` values masked and the capped source chain. It is the place to
 look when a line reports `error_facts_truncated=true`.
 
-`--log` takes a tracing filter. `--log info,algeon_datafusion=debug` adds the
+`--log` takes a tracing filter. In this checkout, `--log info,algeon=debug` adds the
 planning report of each statement as a `DEBUG` line just before its failure
 event.

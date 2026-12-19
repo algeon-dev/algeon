@@ -52,8 +52,8 @@ use crate::{
     attempt::{AdmittedGrantRelease, AttemptAdmission, AttemptHandle, AttemptLifecycleError, AttemptReportPublisher},
     observability::{
         AdmissionLifecycleState, AdmissionRequestId, AttemptAdmissionFact, AttemptAdmissionWaitFact,
-        AttemptFailureOperation, AttemptFailureSummary, AttemptId, AttemptTerminalCommit, QueryCleanupSealDelivery,
-        RuntimeObservationHandle, RuntimeTerminalOutcome,
+        AttemptFailureOperation, AttemptFailureSummary, AttemptId, AttemptOutcome, AttemptTerminalCommit,
+        QueryCleanupSealDelivery, RuntimeObservationHandle,
     },
     runtime::{
         ExecutionCancellation, MemoryGrant,
@@ -477,10 +477,10 @@ pub(super) struct QueuedAdmissionTerminal {
 impl QueuedAdmissionTerminal {
     /// Records the waiter-visible error and returns the independent
     /// disposition that must finish the removed request's completion payload.
-    pub(super) fn record(&self, error: QueryError) -> RuntimeTerminalOutcome {
-        let disposition = RuntimeTerminalOutcome::from_query_error(&error);
+    pub(super) fn record(&self, error: QueryError) -> AttemptOutcome {
+        let disposition = AttemptOutcome::from_query_error(&error);
         let primary_failure =
-            RuntimeTerminalOutcome::primary_failure_from_query_error(&error, AttemptFailureOperation::Admission);
+            AttemptOutcome::primary_failure_from_query_error(&error, AttemptFailureOperation::Admission);
         let mut terminal = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if terminal.error.is_none() {
             terminal.primary_failure = primary_failure;
@@ -670,11 +670,11 @@ impl QueryCompletion {
         // terminal projection, so doing this afterwards would lose operation,
         // allowlisted facts, and redacted text from an attempt report.
         if let Some(summary) =
-            RuntimeTerminalOutcome::primary_failure_from_query_error(error, AttemptFailureOperation::Admission)
+            AttemptOutcome::primary_failure_from_query_error(error, AttemptFailureOperation::Admission)
         {
             self.record_primary_failure(summary);
         }
-        self.finish(RuntimeTerminalOutcome::from_query_error(error));
+        self.finish(AttemptOutcome::from_query_error(error));
     }
 
     fn record_primary_failure(&self, summary: AttemptFailureSummary) {
@@ -688,7 +688,7 @@ impl QueryCompletion {
     }
 
     pub(super) fn finish_cancelled(self) {
-        self.finish(RuntimeTerminalOutcome::Cancelled);
+        self.finish(AttemptOutcome::Cancelled);
     }
 
     /// Finishes a queue-removed request from the disposition captured by its
@@ -696,7 +696,7 @@ impl QueryCompletion {
     /// waiter may already have consumed that error before the sweep runs.
     pub(super) fn finish_terminal_disposition(
         self,
-        disposition: RuntimeTerminalOutcome,
+        disposition: AttemptOutcome,
         primary_failure: Option<AttemptFailureSummary>,
     ) {
         if let Some(summary) = primary_failure {
@@ -712,10 +712,7 @@ impl QueryCompletion {
     /// The resolved outcome is then carried through cleanup into the sole
     /// report/capacity commit, so a late mechanical fallback cannot race an
     /// already-resolved attempt terminal state.
-    pub(super) fn resolve_terminal_outcome_for_cleanup(
-        &self,
-        fallback: RuntimeTerminalOutcome,
-    ) -> RuntimeTerminalOutcome {
+    pub(super) fn resolve_terminal_outcome_for_cleanup(&self, fallback: AttemptOutcome) -> AttemptOutcome {
         self.attempt_admission.as_ref().map_or(fallback.clone(), |admission| {
             match admission.terminalize_for_release(fallback.clone()) {
                 Ok(outcome) => outcome,
@@ -736,7 +733,7 @@ impl QueryCompletion {
     /// The opaque activity lease still runs last on the dispatcher tail lane:
     /// its destructor may reenter backend close and must observe the released
     /// backend GPU permit.
-    pub(super) fn seal_after_gpu_cleanup(mut self, outcome: RuntimeTerminalOutcome) -> QueryCompletionActivityTail {
+    pub(super) fn seal_after_gpu_cleanup(mut self, outcome: AttemptOutcome) -> QueryCompletionActivityTail {
         debug_assert!(self.gpu_resource_permit.is_none(), "GPU permit must leave before observer completion");
         debug_assert!(self.attempt_admission.is_none(), "attempt admission must be consumed before report seal");
         let dispatcher = self.completion_dispatcher.take();
@@ -759,7 +756,7 @@ impl QueryCompletion {
         self.attempt_admission.take().map_or(Ok(()), |admission| admission.finish_admitted(terminal_commit))
     }
 
-    fn finish(mut self, fallback: RuntimeTerminalOutcome) {
+    fn finish(mut self, fallback: AttemptOutcome) {
         // A rejected or cancelled request has no handle cleanup owner. Release
         // its backend generation before observer delivery so enqueue fallback
         // cannot synchronously reenter backend close while retaining GPU state.
@@ -772,7 +769,7 @@ impl QueryCompletion {
     /// an activity destructor that reenters close off the thread that
     /// finished the request, which may be a pool worker or the admission
     /// caller.
-    fn dispatch_after_gpu_cleanup(mut self, fallback: RuntimeTerminalOutcome) {
+    fn dispatch_after_gpu_cleanup(mut self, fallback: AttemptOutcome) {
         debug_assert!(self.gpu_resource_permit.is_none(), "GPU permit must leave before observer completion");
         if let Some(dispatcher) = self.completion_dispatcher.take() {
             let activity_tail_dispatcher = dispatcher.clone();
@@ -787,7 +784,7 @@ impl QueryCompletion {
         }
     }
 
-    fn finish_inline(mut self, fallback: RuntimeTerminalOutcome) {
+    fn finish_inline(mut self, fallback: AttemptOutcome) {
         // Recorder sealing may invoke observer callbacks. It must happen after
         // every GPU reference has been released and outside admission/resource
         // locks. The recorder itself preserves a prior structured execution
@@ -800,7 +797,7 @@ impl QueryCompletion {
     /// work, then relinquishes the permit before returning the opaque activity
     /// lease. The caller decides the activity lane so observer delivery cannot
     /// be starved by a reentrant activity close.
-    fn finish_observation(&mut self, fallback: RuntimeTerminalOutcome) -> Option<QueryActivityLease> {
+    fn finish_observation(&mut self, fallback: AttemptOutcome) -> Option<QueryActivityLease> {
         let permit = self.observation_permit.take();
         let activity = self.observation_activity.take();
         // `Some(outcome)` seals the attempt's observation with its report;
@@ -911,8 +908,7 @@ impl Drop for QueryCompletion {
         // finish. Do not let a cleanup panic turn an already-unwinding path
         // into an abort; recorder sealing receives an explicit Panicked
         // fallback in that case.
-        let fallback =
-            if std::thread::panicking() { RuntimeTerminalOutcome::Panicked } else { RuntimeTerminalOutcome::Dropped };
+        let fallback = if std::thread::panicking() { AttemptOutcome::Panicked } else { AttemptOutcome::Dropped };
         let recovered = Self {
             attempt_admission: self.attempt_admission.take(),
             attempt_report: self.attempt_report.take(),
@@ -1451,7 +1447,7 @@ pub(super) fn finish_removed_request_cancelled(request: Option<AdmissionRequest>
     }
 }
 
-pub(super) fn finish_expired_queued_requests(expired: Vec<(AdmissionRequest, RuntimeTerminalOutcome)>) {
+pub(super) fn finish_expired_queued_requests(expired: Vec<(AdmissionRequest, AttemptOutcome)>) {
     for (request, disposition) in expired {
         let primary_failure = request.terminal.take_primary_failure();
         request.completion.finish_terminal_disposition(disposition, primary_failure);

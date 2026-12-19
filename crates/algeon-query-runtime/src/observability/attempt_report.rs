@@ -1349,7 +1349,7 @@ impl AttemptRetryAdvice {
     /// it deliberately never turns a coarse temporary error status or an
     /// arbitrary error message into a retry recommendation.
     pub(crate) fn from_sealed_attempt(
-        outcome: &RuntimeTerminalOutcome,
+        outcome: &AttemptOutcome,
         primary_failure: Option<&AttemptFailureSummary>,
         capacity_disposition: AttemptCapacityDisposition,
         health_transition: Option<AttemptHealthTransition>,
@@ -1362,11 +1362,9 @@ impl AttemptRetryAdvice {
         }
 
         match outcome {
-            RuntimeTerminalOutcome::Succeeded => Self::no_retry_needed(),
-            RuntimeTerminalOutcome::Cancelled | RuntimeTerminalOutcome::Dropped | RuntimeTerminalOutcome::Panicked => {
-                Self::do_not_retry()
-            },
-            RuntimeTerminalOutcome::Failed { .. } => {
+            AttemptOutcome::Succeeded => Self::no_retry_needed(),
+            AttemptOutcome::Cancelled | AttemptOutcome::Dropped | AttemptOutcome::Panicked => Self::do_not_retry(),
+            AttemptOutcome::Failed { .. } => {
                 if has_proven_device_local_fault(capacity_disposition, health_transition, native_fault_evidence) {
                     return match alternate_device_eligibility {
                         AttemptAlternateDeviceEligibility::Eligible => Self::retry_another_eligible_device(),
@@ -1566,7 +1564,7 @@ pub struct QueryAttemptReport {
     /// Planning coverage of this attempt, independent of execution success.
     pub disposition: AttemptDisposition,
     /// First terminal execution outcome committed by the attempt owner.
-    pub outcome: RuntimeTerminalOutcome,
+    pub outcome: AttemptOutcome,
     /// Bounded primary terminal-failure facts retained by the attempt
     /// lifecycle. Successful attempts have no primary summary.
     pub primary_failure: Option<AttemptFailureSummary>,
@@ -1656,7 +1654,7 @@ pub struct SealedAttemptProjection {
     /// Planning coverage copied from the report.
     pub disposition: AttemptDisposition,
     /// Terminal execution outcome copied from the report.
-    pub outcome: RuntimeTerminalOutcome,
+    pub outcome: AttemptOutcome,
     /// Cleanup result copied from the report.
     pub cleanup_disposition: AttemptCleanupDisposition,
     /// Recorded cleanup failure count; consult its completeness flag.
@@ -1851,7 +1849,7 @@ impl QueryAttemptReport {
 /// Query terminal outcome stored outside the bounded record collection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum RuntimeTerminalOutcome {
+pub enum AttemptOutcome {
     /// Execution reached successful completion.
     Succeeded,
     /// A terminal error classified from the terminal structured error itself.
@@ -1869,7 +1867,7 @@ pub enum RuntimeTerminalOutcome {
     Panicked,
 }
 
-impl RuntimeTerminalOutcome {
+impl AttemptOutcome {
     /// Stable closed label for bounded post-seal projections.
     pub const fn stable_label(&self) -> &'static str {
         match self {
@@ -2057,7 +2055,7 @@ mod tests {
     }
 
     fn advice_for(
-        outcome: &RuntimeTerminalOutcome,
+        outcome: &AttemptOutcome,
         primary_failure: Option<&AttemptFailureSummary>,
         capacity_disposition: AttemptCapacityDisposition,
         health_transition: Option<AttemptHealthTransition>,
@@ -2191,7 +2189,7 @@ mod tests {
             (AttemptCapacityDisposition::NotAdmitted, None, None, None, AttemptAlternateDeviceEligibility::Unavailable);
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::Succeeded,
+                &AttemptOutcome::Succeeded,
                 None,
                 no_commit.0,
                 no_commit.1,
@@ -2201,9 +2199,7 @@ mod tests {
             ),
             AttemptRetryAdvice::no_retry_needed()
         );
-        for terminal in
-            [RuntimeTerminalOutcome::Cancelled, RuntimeTerminalOutcome::Dropped, RuntimeTerminalOutcome::Panicked]
-        {
+        for terminal in [AttemptOutcome::Cancelled, AttemptOutcome::Dropped, AttemptOutcome::Panicked] {
             assert_eq!(
                 advice_for(&terminal, None, no_commit.0, no_commit.1, no_commit.2, no_commit.3, no_commit.4),
                 AttemptRetryAdvice::do_not_retry()
@@ -2213,7 +2209,7 @@ mod tests {
         let unsupported = failure(AttemptFailureCode::Query(QueryErrorCode::UnsupportedOperator), Vec::new());
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::failed(&unsupported),
+                &AttemptOutcome::failed(&unsupported),
                 Some(&unsupported),
                 no_commit.0,
                 no_commit.1,
@@ -2228,7 +2224,7 @@ mod tests {
             failure(AttemptFailureCode::Query(QueryErrorCode::QueryMemoryLimitExceeded), Vec::new());
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::failed(&query_cap_exceeded),
+                &AttemptOutcome::failed(&query_cap_exceeded),
                 Some(&query_cap_exceeded),
                 no_commit.0,
                 no_commit.1,
@@ -2245,7 +2241,7 @@ mod tests {
         );
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::failed(&queue),
+                &AttemptOutcome::failed(&queue),
                 Some(&queue),
                 no_commit.0,
                 no_commit.1,
@@ -2261,7 +2257,7 @@ mod tests {
         );
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::failed(&impossible_floor),
+                &AttemptOutcome::failed(&impossible_floor),
                 Some(&impossible_floor),
                 no_commit.0,
                 no_commit.1,
@@ -2276,7 +2272,7 @@ mod tests {
             failure(AttemptFailureCode::Query(QueryErrorCode::MemoryReservationFailed), Vec::new());
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::failed(&resource_exhausted),
+                &AttemptOutcome::failed(&resource_exhausted),
                 Some(&resource_exhausted),
                 no_commit.0,
                 no_commit.1,
@@ -2288,7 +2284,7 @@ mod tests {
         );
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::failed(&resource_exhausted),
+                &AttemptOutcome::failed(&resource_exhausted),
                 Some(&resource_exhausted),
                 no_commit.0,
                 no_commit.1,
@@ -2301,7 +2297,7 @@ mod tests {
         );
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::failed(&resource_exhausted),
+                &AttemptOutcome::failed(&resource_exhausted),
                 Some(&resource_exhausted),
                 no_commit.0,
                 no_commit.1,
@@ -2314,7 +2310,7 @@ mod tests {
         );
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::failed(&resource_exhausted),
+                &AttemptOutcome::failed(&resource_exhausted),
                 Some(&resource_exhausted),
                 no_commit.0,
                 no_commit.1,
@@ -2329,7 +2325,7 @@ mod tests {
         let temporary = failure(AttemptFailureCode::Query(QueryErrorCode::RapidsTemporaryFailure), Vec::new());
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::failed(&temporary),
+                &AttemptOutcome::failed(&temporary),
                 Some(&temporary),
                 no_commit.0,
                 no_commit.1,
@@ -2349,7 +2345,7 @@ mod tests {
         };
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::Succeeded,
+                &AttemptOutcome::Succeeded,
                 None,
                 AttemptCapacityDisposition::RetainedQuarantine,
                 Some(AttemptHealthTransition::BackendUnhealthy),
@@ -2364,7 +2360,7 @@ mod tests {
         let local_fault = device_local_fault_evidence();
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::failed(&temporary),
+                &AttemptOutcome::failed(&temporary),
                 Some(&temporary),
                 AttemptCapacityDisposition::RetainedQuarantine,
                 Some(AttemptHealthTransition::DeviceQuarantined),
@@ -2376,7 +2372,7 @@ mod tests {
         );
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::failed(&temporary),
+                &AttemptOutcome::failed(&temporary),
                 Some(&temporary),
                 AttemptCapacityDisposition::RetainedQuarantine,
                 Some(AttemptHealthTransition::DeviceQuarantined),
@@ -2391,7 +2387,7 @@ mod tests {
         {
             assert_eq!(
                 advice_for(
-                    &RuntimeTerminalOutcome::failed(&temporary),
+                    &AttemptOutcome::failed(&temporary),
                     Some(&temporary),
                     AttemptCapacityDisposition::RetainedQuarantine,
                     Some(AttemptHealthTransition::DeviceQuarantined),
@@ -2416,7 +2412,7 @@ mod tests {
         };
         assert_eq!(
             advice_for(
-                &RuntimeTerminalOutcome::failed(&temporary),
+                &AttemptOutcome::failed(&temporary),
                 Some(&temporary),
                 AttemptCapacityDisposition::RetainedQuarantine,
                 Some(AttemptHealthTransition::DeviceQuarantined),

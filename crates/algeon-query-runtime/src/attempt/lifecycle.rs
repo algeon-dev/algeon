@@ -17,8 +17,8 @@ use std::{error::Error, fmt};
 
 use crate::observability::{
     AttemptAdmissionFact, AttemptAdmissionWaitFact, AttemptComposedScheduleProjection, AttemptDisposition,
-    AttemptFailureOperation, AttemptFailureSummary, AttemptTerminalCommit, AttemptTimestamps,
-    COMPOSED_SCHEDULE_PROJECTION_SCHEMA, RuntimeTerminalOutcome,
+    AttemptFailureOperation, AttemptFailureSummary, AttemptOutcome, AttemptTerminalCommit, AttemptTimestamps,
+    COMPOSED_SCHEDULE_PROJECTION_SCHEMA,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,11 +110,11 @@ enum AttemptPhase {
     /// The outcome is terminal. `admission` keeps how far admission got so
     /// the cleanup commit or not-admitted finalization that follows can be
     /// validated against it.
-    Terminal { terminal_ns: u64, outcome: RuntimeTerminalOutcome, admission: TerminalAdmission },
+    Terminal { terminal_ns: u64, outcome: AttemptOutcome, admission: TerminalAdmission },
     /// The finalizer is consumed; the report is not ready yet.
-    Finalized { terminal_ns: u64, outcome: RuntimeTerminalOutcome, admission: FinalizedAdmission },
+    Finalized { terminal_ns: u64, outcome: AttemptOutcome, admission: FinalizedAdmission },
     /// The report-ready boundary is recorded. No transition leaves this phase.
-    Ready { terminal_ns: u64, ready_ns: u64, outcome: RuntimeTerminalOutcome, admission: FinalizedAdmission },
+    Ready { terminal_ns: u64, ready_ns: u64, outcome: AttemptOutcome, admission: FinalizedAdmission },
 }
 
 /// One attempt's lifecycle. Disposition, the planning and execution-start
@@ -193,7 +193,7 @@ impl AttemptPhase {
         }
     }
 
-    fn terminal(&self) -> Option<(u64, &RuntimeTerminalOutcome)> {
+    fn terminal(&self) -> Option<(u64, &AttemptOutcome)> {
         match self {
             Self::Terminal { terminal_ns, outcome, .. }
             | Self::Finalized { terminal_ns, outcome, .. }
@@ -257,7 +257,7 @@ impl AttemptLifecycle {
         self.phase.admitted().and_then(|admitted| admitted.composed_schedule.as_ref())
     }
 
-    pub(crate) fn terminal_outcome(&self) -> Option<&RuntimeTerminalOutcome> {
+    pub(crate) fn terminal_outcome(&self) -> Option<&AttemptOutcome> {
         self.phase.terminal().map(|(_, outcome)| outcome)
     }
 
@@ -503,11 +503,7 @@ impl AttemptLifecycle {
     /// against recorded boundaries. When no primary failure was captured,
     /// a failure summary is derived from `outcome` for control outcomes
     /// (`Cancelled`, `Dropped`, `Panicked`).
-    pub(crate) fn terminalize(
-        &mut self,
-        outcome: RuntimeTerminalOutcome,
-        at: u64,
-    ) -> Result<(), AttemptLifecycleError> {
+    pub(crate) fn terminalize(&mut self, outcome: AttemptOutcome, at: u64) -> Result<(), AttemptLifecycleError> {
         let admission = match &self.phase {
             AttemptPhase::Unclaimed => TerminalAdmission::Unclaimed,
             AttemptPhase::Claimed { requested_ns } => TerminalAdmission::Claimed { requested_ns: *requested_ns },
@@ -550,7 +546,7 @@ impl AttemptLifecycle {
     /// release-commit path.
     pub(crate) fn terminalize_admission_rejection(
         &mut self,
-        outcome: RuntimeTerminalOutcome,
+        outcome: AttemptOutcome,
         summary: Option<AttemptFailureSummary>,
         at: u64,
     ) -> Result<(), AttemptLifecycleError> {
@@ -566,7 +562,7 @@ impl AttemptLifecycle {
                 reason: "admission_already_granted",
             });
         }
-        if !matches!(outcome, RuntimeTerminalOutcome::Failed { .. } | RuntimeTerminalOutcome::Cancelled) {
+        if !matches!(outcome, AttemptOutcome::Failed { .. } | AttemptOutcome::Cancelled) {
             return Err(AttemptLifecycleError::InvalidOrder {
                 boundary: "admission_rejection",
                 reason: "outcome_not_rejection",
@@ -790,8 +786,8 @@ mod tests {
         AttemptComposedScheduleProjection::for_test(2, 11, 4096)
     }
 
-    fn failed() -> RuntimeTerminalOutcome {
-        RuntimeTerminalOutcome::Failed {
+    fn failed() -> AttemptOutcome {
+        AttemptOutcome::Failed {
             error_code: AttemptFailureCode::Query(QueryErrorCode::Internal),
             error_status: AttemptFailureStatus::Permanent,
         }
@@ -823,7 +819,7 @@ mod tests {
         assert_eq!(lifecycle.failure_operation(), AttemptFailureOperation::Admission);
         lifecycle.admitted(fact(), 3).unwrap();
         assert_eq!(lifecycle.failure_operation(), AttemptFailureOperation::Execution);
-        lifecycle.terminalize(RuntimeTerminalOutcome::Cancelled, 4).unwrap();
+        lifecycle.terminalize(AttemptOutcome::Cancelled, 4).unwrap();
         assert_eq!(lifecycle.failure_operation(), AttemptFailureOperation::Execution);
         lifecycle.terminal_commit(released(), 5).unwrap();
         assert_eq!(lifecycle.failure_operation(), AttemptFailureOperation::Cleanup);
@@ -913,7 +909,7 @@ mod tests {
                 step(&mut lifecycle, &|lifecycle| lifecycle.planning_finished(2).unwrap());
                 step(&mut lifecycle, &|lifecycle| lifecycle.disposition(AttemptDisposition::CpuFallback).unwrap());
                 step(&mut lifecycle, &|lifecycle| lifecycle.physical(3).unwrap());
-                step(&mut lifecycle, &|lifecycle| lifecycle.terminalize(RuntimeTerminalOutcome::Succeeded, 4).unwrap());
+                step(&mut lifecycle, &|lifecycle| lifecycle.terminalize(AttemptOutcome::Succeeded, 4).unwrap());
                 step(&mut lifecycle, &|lifecycle| lifecycle.finalize_not_admitted(5).unwrap());
                 step(&mut lifecycle, &|lifecycle| lifecycle.ready(5).unwrap());
             },
@@ -921,7 +917,7 @@ mod tests {
                 step(&mut lifecycle, &|lifecycle| lifecycle.planning_started(1).unwrap());
                 step(&mut lifecycle, &|lifecycle| lifecycle.planning_finished(2).unwrap());
                 step(&mut lifecycle, &|lifecycle| lifecycle.disposition(AttemptDisposition::CpuFallback).unwrap());
-                step(&mut lifecycle, &|lifecycle| lifecycle.terminalize(RuntimeTerminalOutcome::Dropped, 3).unwrap());
+                step(&mut lifecycle, &|lifecycle| lifecycle.terminalize(AttemptOutcome::Dropped, 3).unwrap());
                 step(&mut lifecycle, &|lifecycle| lifecycle.finalize_not_admitted(4).unwrap());
                 step(&mut lifecycle, &|lifecycle| lifecycle.ready(4).unwrap());
             },
@@ -931,7 +927,7 @@ mod tests {
                     _ => AttemptDisposition::Native,
                 };
                 let outcome = match row {
-                    Row::PartialNative => RuntimeTerminalOutcome::Succeeded,
+                    Row::PartialNative => AttemptOutcome::Succeeded,
                     _ => failed(),
                 };
                 step(&mut lifecycle, &|lifecycle| lifecycle.planning_started(1).unwrap());
@@ -948,7 +944,7 @@ mod tests {
             Row::QueueRejection | Row::QueueCancellation => {
                 let (disposition, outcome) = match row {
                     Row::QueueRejection => (AttemptDisposition::Native, failed()),
-                    _ => (AttemptDisposition::PartialNative, RuntimeTerminalOutcome::Cancelled),
+                    _ => (AttemptDisposition::PartialNative, AttemptOutcome::Cancelled),
                 };
                 step(&mut lifecycle, &|lifecycle| lifecycle.planning_started(1).unwrap());
                 step(&mut lifecycle, &|lifecycle| lifecycle.planning_finished(2).unwrap());
@@ -1063,9 +1059,9 @@ mod tests {
     #[test]
     fn double_terminalization_is_a_structured_error() {
         let mut lifecycle = AttemptLifecycle::new(0);
-        lifecycle.terminalize(RuntimeTerminalOutcome::Succeeded, 1).unwrap();
+        lifecycle.terminalize(AttemptOutcome::Succeeded, 1).unwrap();
         assert_eq!(lifecycle.terminalize(failed(), 2), Err(AttemptLifecycleError::DoubleTerminalization));
-        assert_eq!(lifecycle.terminal_outcome(), Some(&RuntimeTerminalOutcome::Succeeded));
+        assert_eq!(lifecycle.terminal_outcome(), Some(&AttemptOutcome::Succeeded));
         assert_eq!(lifecycle.timestamps().outcome_terminal_ns, 1);
     }
 
@@ -1079,7 +1075,7 @@ mod tests {
         admitted.admission_requested(1).unwrap();
         admitted.admitted(fact(), 2).unwrap();
         assert_eq!(admitted.ready(3), Err(AttemptLifecycleError::ReportBeforeTerminal));
-        admitted.terminalize(RuntimeTerminalOutcome::Succeeded, 3).unwrap();
+        admitted.terminalize(AttemptOutcome::Succeeded, 3).unwrap();
         assert_eq!(
             admitted.ready(4),
             Err(AttemptLifecycleError::InvalidOrder { boundary: "report_ready", reason: "finalization_incomplete" })
@@ -1129,7 +1125,7 @@ mod tests {
             lifecycle.terminal_commit(released(), 3),
             Err(AttemptLifecycleError::InvalidOrder { boundary: "cleanup_complete", reason: "not_terminal" })
         ));
-        lifecycle.terminalize(RuntimeTerminalOutcome::Succeeded, 3).unwrap();
+        lifecycle.terminalize(AttemptOutcome::Succeeded, 3).unwrap();
         let released = AttemptTerminalCommit::new(
             AttemptCapacityDisposition::Released,
             Some(AttemptFinalDomainUsage {
@@ -1175,7 +1171,7 @@ mod tests {
         lifecycle.disposition(AttemptDisposition::Native).unwrap();
         lifecycle.admission_requested(1).unwrap();
         lifecycle.admitted(fact(), 2).unwrap();
-        lifecycle.terminalize(RuntimeTerminalOutcome::Succeeded, 3).unwrap();
+        lifecycle.terminalize(AttemptOutcome::Succeeded, 3).unwrap();
         let committed = AttemptTerminalCommit::new(
             AttemptCapacityDisposition::Released,
             Some(AttemptFinalDomainUsage {
@@ -1238,7 +1234,7 @@ mod tests {
             lifecycle.disposition(AttemptDisposition::Native).unwrap();
             lifecycle.admission_requested(1).unwrap();
             lifecycle.admitted(fact(), 2).unwrap();
-            lifecycle.terminalize(RuntimeTerminalOutcome::Succeeded, 3).unwrap();
+            lifecycle.terminalize(AttemptOutcome::Succeeded, 3).unwrap();
             assert_eq!(
                 lifecycle.terminal_commit(commit, 4),
                 Err(AttemptLifecycleError::InvalidOrder {
@@ -1254,7 +1250,7 @@ mod tests {
         let mut lifecycle = AttemptLifecycle::new(0);
         lifecycle.disposition(AttemptDisposition::Native).unwrap();
         assert_eq!(
-            lifecycle.terminalize_admission_rejection(RuntimeTerminalOutcome::Succeeded, None, 1),
+            lifecycle.terminalize_admission_rejection(AttemptOutcome::Succeeded, None, 1),
             Err(AttemptLifecycleError::InvalidOrder {
                 boundary: "admission_rejection",
                 reason: "outcome_not_rejection"
@@ -1262,7 +1258,7 @@ mod tests {
         );
         lifecycle
             .terminalize_admission_rejection(
-                RuntimeTerminalOutcome::Failed {
+                AttemptOutcome::Failed {
                     error_code: AttemptFailureCode::Query(QueryErrorCode::Internal),
                     error_status: AttemptFailureStatus::Permanent,
                 },
@@ -1275,7 +1271,7 @@ mod tests {
         claimed.disposition(AttemptDisposition::Native).unwrap();
         claimed.admission_requested(1).unwrap();
         assert_eq!(
-            claimed.terminalize_admission_rejection(RuntimeTerminalOutcome::Cancelled, None, 3),
+            claimed.terminalize_admission_rejection(AttemptOutcome::Cancelled, None, 3),
             Err(AttemptLifecycleError::InvalidOrder { boundary: "admission_rejection", reason: "admission_claimed" })
         );
     }

@@ -12,16 +12,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use algeon_datafusion::{
+use algeon::{
     attempt::AttemptOptions,
     backend::{
-        AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceInstallationBounds, AlgeonGpuDeviceProfile,
-        AlgeonGpuQueuePolicy, GpuDeviceMemoryLimit, GpuMemoryOwnership,
+        GpuBackend, GpuDeviceConfig, GpuDeviceInstallationBounds, GpuDeviceMemoryLimit, GpuDeviceProfile,
+        GpuMemoryOwnership, GpuQueuePolicy,
     },
     cugraph_sql::CugraphSqlConfig,
     error::DataFusionErrorExt,
-    native_exec::{AlgeonNativeExecutionConfig, SourceChunking},
-    planner::AlgeonGpuExecutionMode,
+    native_exec::{NativeExecutionConfig, SourceChunking},
+    planner::GpuExecutionMode,
     session::AlgeonSessionStateBuilderExt,
 };
 use arrow::{
@@ -629,7 +629,7 @@ async fn run_measured(
         && graph_claim_calibration.as_ref().is_none_or(super::aggregate::GraphClaimCalibrationEvidence::passes)
         && otlp_export.passes()
         && close.is_quiescent();
-    let backend_generation = backend.backend_metrics_snapshot().backend_generation;
+    let backend_generation = backend.metrics_snapshot().backend_generation;
     Ok(MeasuredRunArtifact {
         qualifying,
         backend: BackendEvidence {
@@ -796,7 +796,7 @@ fn same_key_probe_query_index(
 }
 
 async fn run_cache_same_key_cohort(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     sessions: &SessionPool,
     queries: &[SelectedQuery],
     query_index: usize,
@@ -889,11 +889,11 @@ async fn run_cache_same_key_cohort(
     })
 }
 
-fn cache_reports_snapshot(backend: &AlgeonGpuBackend) -> ToolResult<Value> {
+fn cache_reports_snapshot(backend: &GpuBackend) -> ToolResult<Value> {
     Ok(serde_json::to_value(backend.diagnostics()?.caches)?)
 }
 
-fn cache_quarantine_observation(backend: &AlgeonGpuBackend, ordinal: usize) -> ToolResult<Value> {
+fn cache_quarantine_observation(backend: &GpuBackend, ordinal: usize) -> ToolResult<Value> {
     let report = serde_json::to_value(backend.diagnostics()?.caches.into_iter().find(|r| r.device_ordinal == ordinal))?;
     let Some(report) = report.as_object() else {
         return Err(format!("missing cache report for target ordinal {ordinal}").into());
@@ -908,7 +908,7 @@ fn cache_quarantine_observation(backend: &AlgeonGpuBackend, ordinal: usize) -> T
     Ok(Value::Object(report.clone()))
 }
 
-fn cache_source_event_snapshots(backend: &AlgeonGpuBackend) -> ToolResult<Value> {
+fn cache_source_event_snapshots(backend: &GpuBackend) -> ToolResult<Value> {
     Ok(serde_json::to_value(backend.diagnostics()?.cache_source_events)?)
 }
 
@@ -999,16 +999,16 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     rendered
 }
 
-pub(super) fn build_backend(profile: &RunProfile) -> ToolResult<AlgeonGpuBackend> {
+pub(super) fn build_backend(profile: &RunProfile) -> ToolResult<GpuBackend> {
     if profile.backend.device_profiles.is_empty() {
         return Err("a measured run requires at least one backend.device_profiles entry".into());
     }
     let native_execution = profile.backend.native_execution;
-    let queue = AlgeonGpuQueuePolicy::default()
+    let queue = GpuQueuePolicy::default()
         .with_max_queued_attempts(profile.backend.queue.max_queued_attempts)
         .with_max_queue_wait(Duration::from_millis(profile.backend.queue.max_queue_wait_ms));
-    let backend = AlgeonGpuBackend::builder()
-        .with_native_execution_config(AlgeonNativeExecutionConfig::new(SourceChunking::try_new(
+    let backend = GpuBackend::builder()
+        .with_native_execution_config(NativeExecutionConfig::new(SourceChunking::try_new(
             native_execution.max_source_chunk_bytes,
             native_execution.max_row_groups_per_chunk,
             native_execution.max_retry_attempts,
@@ -1018,10 +1018,10 @@ pub(super) fn build_backend(profile: &RunProfile) -> ToolResult<AlgeonGpuBackend
         // final plan that retains any DataFusion CPU operator fails planning
         // with a structured FinalPlanRequirementUnsatisfied and does not fall
         // back to CPU execution.
-        .with_execution_mode(AlgeonGpuExecutionMode::NativeRequired)
-        .queue_policy(queue)
-        .devices(profile.backend.device_profiles.iter().map(|device| {
-            let p = AlgeonGpuDeviceProfile::new(device.ordinal)
+        .with_execution_mode(GpuExecutionMode::NativeRequired)
+        .with_queue_policy(queue)
+        .with_devices(profile.backend.device_profiles.iter().map(|device| {
+            let p = GpuDeviceProfile::new(device.ordinal)
                 .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: device.memory_limit_bytes })
                 .with_backend_reserve_bytes(device.backend_reserve_bytes)
                 .with_cache_cap_bytes(device.cache_cap_bytes)
@@ -1030,7 +1030,7 @@ pub(super) fn build_backend(profile: &RunProfile) -> ToolResult<AlgeonGpuBackend
                 .with_source_work_per_attempt(device.source_work_per_attempt)
                 .with_max_active_attempts(device.max_active_attempts)
                 .with_telemetry(device.install_telemetry)
-                .with_installation_bounds(AlgeonGpuDeviceInstallationBounds::new(
+                .with_installation_bounds(GpuDeviceInstallationBounds::new(
                     device.installation.stream_pool_size,
                     device.installation.worker_count,
                     device.installation.lane_count,
@@ -1041,7 +1041,7 @@ pub(super) fn build_backend(profile: &RunProfile) -> ToolResult<AlgeonGpuBackend
                     GpuMemoryOwnership::StaticPartition { allocation_limit_bytes }
                 },
             };
-            AlgeonGpuDeviceConfig::new(p, ownership)
+            GpuDeviceConfig::new(p, ownership)
         }))
         // The engine's device-config rejection carries the field and reason.
         // Flattening the source chain keeps that actionable, since the top-level
@@ -1060,7 +1060,7 @@ pub(super) type SessionPool = BTreeMap<usize, Vec<SessionContext>>;
 /// `shared_session_count` contexts per selected fixture workload. Sessions are
 /// shared only across attempts bound to that same fixture entry.
 pub(super) async fn install_sessions(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     profile: &RunProfile,
     queries: &[SelectedQuery],
 ) -> ToolResult<SessionPool> {

@@ -1,6 +1,6 @@
 use std::{collections::HashMap, fs::File, sync::Arc};
 
-use algeon_datafusion::error::{ErrorCode, QueryFailure};
+use algeon::error::{ErrorCode, QueryFailure};
 use arrow::{
     array::{Int64Array, RecordBatch},
     datatypes::{DataType, Schema as ArrowSchema},

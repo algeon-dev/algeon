@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 
-use algeon_datafusion::cugraph_sql::GraphBfsSingleflightSnapshot;
+use algeon::cugraph_sql::GraphBfsSingleflightSnapshot;
 
 use super::{
     DeviceSampleRow, HarnessConfig, NativeDataFusionExecutionMetrics, QueryRow, Request, SampleRow, duration_ms,

@@ -14,9 +14,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::cugraph_sql::bench_support::{
-    backend_cugraph_sql_context, handle_cugraph_python_oracle_unavailable,
-};
+use algeon::cugraph_sql::bench_support::{backend_cugraph_sql_context, handle_cugraph_python_oracle_unavailable};
 use arrow::{
     array::{Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray},
     compute::cast,

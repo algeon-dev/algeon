@@ -18,7 +18,7 @@ use crate::{
         BACKEND_ATTEMPT_DURATION_BUCKETS_NS, BackendDurationProjectionError, BackendMetric, BackendMetricDescriptor,
         project_backend_duration_histogram,
     },
-    observability::{AttemptDisposition, RuntimeTerminalOutcome, SealedAttemptProjection},
+    observability::{AttemptDisposition, AttemptOutcome, SealedAttemptProjection},
     runtime::gpu::{DeviceAdmissionHealth, LedgerTransition},
 };
 
@@ -115,13 +115,13 @@ impl BackendAttemptOutcome {
         }
     }
 
-    const fn from_projection(outcome: &RuntimeTerminalOutcome) -> Self {
+    const fn from_projection(outcome: &AttemptOutcome) -> Self {
         match outcome {
-            RuntimeTerminalOutcome::Succeeded => Self::Succeeded,
-            RuntimeTerminalOutcome::Failed { .. } => Self::Failed,
-            RuntimeTerminalOutcome::Cancelled => Self::Cancelled,
-            RuntimeTerminalOutcome::Dropped => Self::Dropped,
-            RuntimeTerminalOutcome::Panicked => Self::Panicked,
+            AttemptOutcome::Succeeded => Self::Succeeded,
+            AttemptOutcome::Failed { .. } => Self::Failed,
+            AttemptOutcome::Cancelled => Self::Cancelled,
+            AttemptOutcome::Dropped => Self::Dropped,
+            AttemptOutcome::Panicked => Self::Panicked,
         }
     }
 
@@ -941,7 +941,7 @@ mod tests {
         }
     }
 
-    fn sealed_projection(disposition: AttemptDisposition, outcome: RuntimeTerminalOutcome) -> SealedAttemptProjection {
+    fn sealed_projection(disposition: AttemptDisposition, outcome: AttemptOutcome) -> SealedAttemptProjection {
         SealedAttemptProjection {
             schema: SEALED_ATTEMPT_PROJECTION_SCHEMA,
             attempt_id: AttemptId::mint(),
@@ -999,7 +999,7 @@ mod tests {
     #[test]
     fn sealed_projection_updates_one_counter_and_the_exact_fixed_histogram_buckets() {
         let store = BackendMetricsStore::new(43, &[3]).unwrap();
-        let projection = sealed_projection(AttemptDisposition::Native, RuntimeTerminalOutcome::Succeeded);
+        let projection = sealed_projection(AttemptDisposition::Native, AttemptOutcome::Succeeded);
         store.record_sealed_attempt(
             &projection,
             BackendAttemptDurations {

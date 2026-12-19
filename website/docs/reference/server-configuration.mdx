@@ -396,7 +396,7 @@ max_model_bytes = 268435456
 
 Without `root`, `gpu_list_functions()` lists `cuml_forest_predict` as
 unavailable with `model_root_unconfigured`. Embedded sessions use
-`CumlModelStoreConfig` through `try_with_cuml_sql_config`, and
+`CumlModelStoreConfig` through `try_with_cuml_sql(config)`, and
 [Model files](../cuml/udtfs/cuml_forest_predict.mdx#model-files) covers path
 resolution, rejections and the trust boundary.
 
@@ -481,7 +481,7 @@ and DataFusion scans of `s3://` sources all use these settings.
   with `path_style = false`. Set `path_style = true` or leave it unset.
 
 Embedded sessions pass the same settings as an `S3SourceStorageProfile` to
-`AlgeonNativeExecutionConfig::with_s3_storage`.
+`NativeExecutionConfig::with_s3_storage`.
 
 ## Iceberg catalogs {/* #iceberg-catalogs */}
 
@@ -595,7 +595,7 @@ algeon_server hash-password
 | Argument | Effect |
 |---|---|
 | `--config <path>` | TOML file. Overrides `ALGEON_SERVER_CONFIG_FILE` |
-| `--log <filter>` | Tracing filter such as `info` or `algeon_datafusion=debug`. Overrides `ALGEON_SERVER_LOG`. [Server log](../integration/handling-errors.mdx#server-log) lists the fields of a failure event |
+| `--log <filter>` | Tracing filter such as `info` or `algeon=debug`. Overrides `ALGEON_SERVER_LOG`. [Server log](../integration/handling-errors.mdx#server-log) lists the fields of a failure event |
 | `--check-config` | Loads and validates the configuration, including the TLS files, without touching a GPU, prints it, exits 0, or prints the error and exits 1 |
 | `--version` | Prints the version, commit, enabled features and DataFusion version |
 | `hash-password` | Reads one line from stdin and prints its Argon2 PHC string ([Authentication](#authentication)) |

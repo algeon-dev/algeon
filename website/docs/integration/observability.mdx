@@ -124,7 +124,7 @@ which plan ran for one caller.
 | Method | Scope |
 | --- | --- |
 | `backend.diagnostics()?` | Admission, device ledgers, cache, memory failures and execution pools. Use the ledgers for committed grants. |
-| `backend.backend_metrics_snapshot()` | Backend metrics for your exporter. Your application owns export and retention. |
+| `backend.metrics_snapshot()` | Backend metrics for your exporter. Your application owns export and retention. |
 | `backend.device_telemetry_snapshots()?` | CUDA and optional NVML samples. Check sampling status before interpreting missing values. |
 
 See [device observations](../design/admission.mdx#device-observations)

@@ -4,9 +4,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::{
+use algeon::{
     error::{DataFusionErrorExt, Error as AdapterError},
-    native_exec::AlgeonNativeExecutionConfig,
+    native_exec::NativeExecutionConfig,
     native_report::{
         CandidateOutcomeKind, FinalPlanDisposition, NativeAggregateStrategyMetricRow, NativeDataFusionExecutionMetrics,
         NativeDataFusionPlanningReport, NativeDataFusionPlanningRow, NativeDataFusionPlanningWorkloadItem,
@@ -14,7 +14,7 @@ use algeon_datafusion::{
         NativeJoinStrategyMetricRow, NativeSourceDiagnosticSummary, NativeTaskOperatorMetricRow,
         NativeTaskRuntimeMetricRow,
     },
-    planner::{AlgeonNativeOptimizerConfig, plan_with_native_diagnostics},
+    planner::{NativeOptimizerConfig, plan_with_native_diagnostics},
     session::AlgeonSessionStateBuilderExt,
 };
 use arrow::{record_batch::RecordBatch, util::display::array_value_to_string};

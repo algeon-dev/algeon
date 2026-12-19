@@ -45,9 +45,7 @@ the aggregate with `NativeRequired`. If the query and shutdown both fail,
 ```rust
 use std::{fs::File, time::Duration};
 
-use algeon_datafusion::{
-    AlgeonGpuBackend, AlgeonGpuExecutionMode, QueryOutput, attempt::AttemptDisposition,
-};
+use algeon::{AttemptDisposition, GpuBackend, GpuExecutionMode, QueryOutput};
 use anyhow::{Context, Result, ensure};
 use arrow::util::pretty::print_batches;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
@@ -63,9 +61,9 @@ const SQL: &str = "
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let backend = AlgeonGpuBackend::builder()
-        .with_exclusive_device(0)
-        .with_execution_mode(AlgeonGpuExecutionMode::NativeRequired)
+    let backend = GpuBackend::builder()
+        .add_exclusive_device(0)
+        .with_execution_mode(GpuExecutionMode::NativeRequired)
         .build()?;
 
     // Wait for shutdown even if the query failed.
@@ -76,7 +74,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
+async fn run(backend: &GpuBackend) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("orders.parquet");
     let input = SessionContext::new()
@@ -115,13 +113,10 @@ async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
 
 ### Choose compatible dependencies {/* #dependencies */}
 
-For **registry release 0.1.1**, use [the release manifest and example](../build/rust-dependency.md)
-together. They use DataFusion 55.1, `begin_attempt` and native libraries built
-from `v0.1.1`.
-
-For **this checkout** (0.1.4, DataFusion 56.0), create an application
-directory beside `algeon`. Save the program above as `src/main.rs` and this
-manifest as `Cargo.toml`.
+This checkout provides unreleased `algeon` 0.2.0 and uses DataFusion
+56.0. Create an application directory beside `algeon`. Save the program
+above as `src/main.rs` and this manifest as `Cargo.toml`. For a build
+against extracted packages, see [Building for an Application](../build/rust-dependency.md).
 
 ```toml
 [package]
@@ -130,7 +125,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-algeon-datafusion = { path = "../algeon/crates/algeon-datafusion" }
+algeon = { path = "../algeon/crates/algeon" }
 anyhow = "1"
 arrow = { version = "60.2", features = ["prettyprint"] }
 datafusion = "56.0"
@@ -149,10 +144,59 @@ export LD_LIBRARY_PATH="$ALGEON_NATIVE_DIR/cudf-install/lib"
 cargo run
 ```
 
+### Migrate from `algeon-datafusion` {/* #migrate-from-algeon-datafusion */}
+
+Replace the `algeon-datafusion` dependency key with `algeon` using
+the path above. Update any feature forwarding, such as
+`algeon-datafusion/cuvs` to `algeon/cuvs`. Use DataFusion 56 and build the
+native libraries from the same checkout as the Rust crate.
+
+Change Rust imports from `algeon_datafusion` to `algeon` and use these
+type names:
+
+| Previous type | Type in `algeon` |
+| --- | --- |
+| `AlgeonGpuBackend` | `GpuBackend` |
+| `AlgeonGpuBackendBuilder` | `GpuBackendBuilder` |
+| `AlgeonGpuDeviceConfig` | `GpuDeviceConfig` |
+| `AlgeonGpuDeviceProfile` | `GpuDeviceProfile` |
+| `AlgeonGpuDeviceInstallationBounds` | `GpuDeviceInstallationBounds` |
+| `AlgeonGpuQueuePolicy` | `GpuQueuePolicy` |
+| `AlgeonGpuExecutionMode` | `GpuExecutionMode` |
+| `AlgeonNativeExecutionConfig` | `NativeExecutionConfig` |
+| `AlgeonNativeOptimizerConfig` | `NativeOptimizerConfig` |
+| `AlgeonAttempt` | `QueryAttempt` |
+| `RuntimeTerminalOutcome` | `AttemptOutcome` |
+
+Update calls that use the previous builder and attempt methods.
+
+| Previous call | Call in `algeon` |
+| --- | --- |
+| `builder.with_exclusive_device(0)` | `builder.add_exclusive_device(0)` |
+| `builder.devices(devices)` | `builder.with_devices(devices)` |
+| `builder.queue_policy(policy)` | `builder.with_queue_policy(policy)` |
+| `builder.with_optimizer_config(config)` | Set `with_execution_mode`, `with_native_execution_config`, and `with_native_optimizer_options` separately. |
+| `optimizer_config.with_statistical_aggregate_execution_mode(mode)` | Set the mode on `NativeExecutionConfig` before passing it to `with_native_execution_config`. |
+| `backend.backend_metrics_snapshot()` | `backend.metrics_snapshot()` |
+| `query.with_options(options)` | Set the query ID, trace context, deadline, GPU memory cap, and observation policy on `Query` as needed. |
+| `AttemptOptions { ... }` | Start with `AttemptOptions::default()` and call the same setters on the options. |
+| `backend.begin_attempt_with_query_cap_bytes(options, bytes)` | `backend.begin_attempt(options.with_query_cap_bytes(bytes))` |
+| `attempt.sql(&ctx, sql)` | `attempt.execute_sql(&ctx, sql)` |
+| `builder.try_with_cuml_sql()` or `builder.try_with_cuml_sql_config(config)` | `builder.try_with_cuml_sql(CumlSqlConfig::default())` or `builder.try_with_cuml_sql(config)` |
+
+`GpuBackendBuilder::validate()` now borrows the builder, so you can call
+`build()` afterward. Import `AttemptDisposition`, `AttemptOutcome`,
+`QueryAttemptReport`, `GpuQueuePolicy`, and `GpuDeviceMemoryLimit` from the
+crate root or their respective modules.
+
+The [0.1.1 application guide](https://github.com/algeon-dev/algeon/blob/b665b001d969b77805af533347e7032730223020/website/docs/build/rust-dependency.md)
+pairs the released `algeon-datafusion` 0.1.1 package with DataFusion 55.1
+and native libraries built from `v0.1.1`.
+
 ## Share one backend {/* #build-one-backend */}
 
 Build one backend per process and clone its handle to share it across
-requests. `with_exclusive_device(0)` means your process owns the allocator
+requests. `add_exclusive_device(0)` means your process owns the allocator
 for all of GPU 0. The [default profile](./memory-and-concurrency.mdx#calculate-a-default-grant)
 allows **two active attempts** and splits the available memory between
 those slots even when only one client connects.
@@ -168,7 +212,8 @@ those slots even when only one client connects.
 Use `collect()` when all result batches fit in host memory. For a DataFrame
 from the same backend, use `backend.dataframe(frame).collect().await?`.
 The attempt starts after you construct the frame. To track a request, add
-`.with_query_id("request-42")` before `collect()` or `stream()`.
+`.with_query_id("request-42")` before `collect()` or `stream()`. Native
+planning uses this ID in place of the backend's default diagnostic ID.
 
 For larger results, add `futures = "0.3"` to your dependencies. In `run`,
 replace the lines from `let QueryOutput` through `print_batches(&batches)?;`
@@ -210,7 +255,7 @@ The program sets `FunctionsOnly` on its backend and registers graph SQL on
 its session. It creates `pages` and `links` from inline rows.
 
 ```rust
-use algeon_datafusion::cugraph_sql::CugraphSqlConfig;
+use algeon::cugraph_sql::CugraphSqlConfig;
 
 let ctx = backend.session_builder()
     .with_cugraph_sql(CugraphSqlConfig::default())
@@ -232,7 +277,7 @@ between the SQL subquery and the registered name in `gpu_validate_call`.
 
 ### Enable other functions
 
-Enable the corresponding `algeon-datafusion` features in the application's
+Enable the corresponding `algeon` features in the application's
 manifest and add their [native libraries](../build/rust-dependency.md#2-build-the-required-native-libraries)
 from the same checkout to the loader path. For example, to use all three
 families, add `features = ["cugraph", "cuvs", "cuml"]` alongside `path`.
@@ -242,7 +287,7 @@ on `session_builder()`. Registration runs in order and `build()` returns the
 first setup failure.
 
 ```rust
-use algeon_datafusion::{cugraph_sql::CugraphSqlConfig, cuml_sql::CumlSqlConfig};
+use algeon::{cugraph_sql::CugraphSqlConfig, cuml_sql::CumlSqlConfig};
 
 let ctx = backend.session_builder()
     .with_cugraph_sql(CugraphSqlConfig::default())
@@ -256,7 +301,7 @@ registers `cuml_forest_predict` without a model root, so the function reports
 `model_root_unconfigured`. To enable it, supply a directory at installation:
 
 ```rust
-use algeon_datafusion::cuml_sql::CumlModelStoreConfig;
+use algeon::cuml_sql::CumlModelStoreConfig;
 
 let ctx = backend.session_builder()
     .with_cuml_sql(CumlSqlConfig {
@@ -292,7 +337,7 @@ If you already configure a DataFusion `SessionStateBuilder`, pass it to
 family on that builder and returns errors at the individual call sites:
 
 ```rust
-use algeon_datafusion::session::AlgeonSessionStateBuilderExt;
+use algeon::session::AlgeonSessionStateBuilderExt;
 use datafusion::{execution::SessionStateBuilder, prelude::SessionContext};
 
 let builder = SessionStateBuilder::new_with_default_features();
@@ -308,6 +353,14 @@ planning, give the controlling task `attempt.cancellation()` and retain
 `attempt.completion()`. Await completion after draining or dropping the stream. With this
 lower-level API, returning early with `?` can abandon the report.
 
+Start with `AttemptOptions::default()` and set only what this attempt needs.
+For example, pass
+`AttemptOptions::default().with_query_id("request-42").with_query_cap_bytes(128 << 20)`
+to request a 128 MiB GPU memory cap for a native query. Call
+`attempt.execute_sql(&ctx, sql).await` to plan and start a result stream.
+Keep the result until you have read the report if you need both the report
+and a planning error.
+
 ### Runtime requirements {/* #runtime-requirements */}
 
 Enable Tokio's time driver for admission waits and deadlines. The host runtime
@@ -319,17 +372,18 @@ tests. See [Runtimes and threads](../design/index.mdx#runtimes-and-threads).
 ### Admission configuration
 
 For a static partition or custom limits, replace the backend construction
-in `main`. Pass all devices together to `devices` and configure the shared
-queue with `AlgeonGpuQueuePolicy`. This example keeps exclusive ownership.
+in `main`. Use `with_devices` to replace the complete device list and
+`add_exclusive_device` to append one device. This example keeps exclusive
+ownership and configures the shared queue.
 
 ```rust
-use algeon_datafusion::backend::{
-    GpuDeviceMemoryLimit, GpuMemoryOwnership, AlgeonGpuBackend, AlgeonGpuDeviceConfig,
-    AlgeonGpuDeviceProfile, AlgeonGpuQueuePolicy,
+use algeon::{
+    GpuBackend, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership,
+    GpuQueuePolicy,
 };
 
-let device = AlgeonGpuDeviceConfig::new(
-    AlgeonGpuDeviceProfile::new(0)
+let device = GpuDeviceConfig::new(
+    GpuDeviceProfile::new(0)
         .with_memory_limit(GpuDeviceMemoryLimit::Explicit {
             limit_bytes: 8 * 1024 * 1024 * 1024,
         })
@@ -338,10 +392,10 @@ let device = AlgeonGpuDeviceConfig::new(
         .with_max_active_attempts(10),
     GpuMemoryOwnership::WholeDeviceExclusive,
 );
-let backend = AlgeonGpuBackend::builder()
-    .devices([device])
-    .queue_policy(
-        AlgeonGpuQueuePolicy::default()
+let backend = GpuBackend::builder()
+    .with_devices([device])
+    .with_queue_policy(
+        GpuQueuePolicy::default()
             .with_max_queued_attempts(64)
             .with_max_queue_wait(std::time::Duration::from_secs(30))
     )
@@ -349,8 +403,9 @@ let backend = AlgeonGpuBackend::builder()
 ```
 
 See [Memory and Concurrency](./memory-and-concurrency.mdx) for grants and
-queue limits. Set native policy on the backend builder with
-`with_native_execution_config`. SQL `SET` and DataFusion session extensions
+queue limits. Set execution policy with `with_native_execution_config` and
+optimizer options with `with_native_optimizer_options`. The setters and
+`with_execution_mode` configure separate fields. SQL `SET` and DataFusion session extensions
 cannot change that policy or graph input bounds.
 
 ### Choose an execution mode {/* #choose-an-execution-mode */}
@@ -368,13 +423,13 @@ For planning and coverage tests, install the optimizer directly.
 
 ```rust
 use datafusion::execution::SessionStateBuilder;
-use algeon_datafusion::{
-    planner::AlgeonNativeOptimizerConfig,
+use algeon::{
+    planner::NativeOptimizerConfig,
     session::AlgeonSessionStateBuilderExt,
 };
 
 let state = SessionStateBuilder::new_with_default_features()
-    .with_algeon_native(AlgeonNativeOptimizerConfig::default())
+    .with_algeon_native(NativeOptimizerConfig::default())
     .build();
 ```
 
@@ -382,5 +437,5 @@ The default optimizer config supports planning only. If execution returns
 `gpu_backend_required`, [install the backend](#existing-session) on the builder.
 
 The public optimizer rule name is also its deduplication key. Use
-[`ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME`](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-datafusion/src/session.rs)
+[`ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME`](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/session.rs)
 when registering or deduplicating the rule.

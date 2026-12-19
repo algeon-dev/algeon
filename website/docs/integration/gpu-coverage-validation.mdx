@@ -32,7 +32,7 @@ collection and printing block after `register_parquet`. Use the same `SQL`
 constant and backend-bound session.
 
 ```rust
-use algeon_datafusion::gpu_coverage::validate_query;
+use algeon::gpu_coverage::validate_query;
 
 let plan = validate_query(&ctx, SQL).await?;
 println!("gpu_path={}", plan.gpu_path());

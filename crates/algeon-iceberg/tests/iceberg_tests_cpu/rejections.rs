@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use algeon_datafusion::{error::ErrorCode, native_exec::S3SourceStorageProfile};
+use algeon::{error::ErrorCode, native_exec::S3SourceStorageProfile};
 use algeon_iceberg::IcebergCatalogProvider;
 use arrow::datatypes::Schema as ArrowSchema;
 use datafusion::prelude::SessionContext;

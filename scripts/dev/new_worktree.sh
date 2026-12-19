@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Create an isolated algeon-datafusion worktree, including native sources and
+# Create an isolated algeon worktree, including native sources and
 # build/install directories.
 #
 # Usage:

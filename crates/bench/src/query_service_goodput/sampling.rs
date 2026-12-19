@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use algeon_datafusion::backend::AlgeonGpuBackend;
+use algeon::backend::GpuBackend;
 
 /// One device-scope telemetry sample.
 ///
@@ -41,12 +41,7 @@ pub(super) struct Sampler {
 }
 
 impl Sampler {
-    pub(super) fn start(
-        backend: &AlgeonGpuBackend,
-        device_ordinals: &[usize],
-        interval: Duration,
-        origin: Instant,
-    ) -> Self {
+    pub(super) fn start(backend: &GpuBackend, device_ordinals: &[usize], interval: Duration, origin: Instant) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let samples = Arc::new(Mutex::new(Vec::new()));
         let backend = backend.clone();
@@ -94,7 +89,7 @@ impl Sampler {
 }
 
 fn collect(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     device_ordinals: &[usize],
     managers: &BTreeMap<usize, cudf::DeviceMemoryManager>,
     origin: Instant,

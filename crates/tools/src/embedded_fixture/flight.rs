@@ -1,10 +1,10 @@
 //! Flight SQL frontend wiring for the embedded backend fixture.
 //!
-//! Builds the `algeon-datafusion` Flight SQL server around the shared GPU
+//! Builds the `algeon` Flight SQL server around the shared GPU
 //! backend used by the fixture HTTP API.
 
-use algeon_datafusion::{
-    backend::AlgeonGpuBackend,
+use algeon::{
+    backend::GpuBackend,
     server::{FlightSqlServer, ServerConfig, ServerShutdown},
 };
 use anyhow::Context;
@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 pub async fn build_flight_server(
     config: ServerConfig,
-    backend: AlgeonGpuBackend,
+    backend: GpuBackend,
     shutdown: CancellationToken,
 ) -> anyhow::Result<FlightSqlServer> {
     let bind_addr = config.bind_addr;

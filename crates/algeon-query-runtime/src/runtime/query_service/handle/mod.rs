@@ -13,7 +13,7 @@ use query_planning::policy::PlanningPolicy;
 use query_planning::{correlation::TraceId, error::QueryErrorCode};
 
 #[cfg(any(test, feature = "test-hooks"))]
-use super::RuntimeTerminalOutcome;
+use super::AttemptOutcome;
 use super::{
     AdmissionRequestId, AdmittedAttempt, AttemptCapabilityEvidence, ExecutionCancellation, ExecutionContext,
     GpuExecutionJobKind, GpuExecutionPool, MemoryControlPolicy, PlanScope, QueryError, QueryExecutionConfig, QueryId,
@@ -119,7 +119,7 @@ impl QueryHandle {
     /// for the attempt it owns; the commit then releases the grant.
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
-    pub fn commit_test_attempt(&self, outcome: RuntimeTerminalOutcome) {
+    pub fn commit_test_attempt(&self, outcome: AttemptOutcome) {
         let owner = self.test_attempt.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(owner) = owner {
             owner.commit_terminal(outcome).expect("a test attempt commits one terminal outcome");

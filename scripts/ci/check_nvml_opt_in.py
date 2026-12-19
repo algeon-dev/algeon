@@ -26,7 +26,7 @@ ALWAYS_NVML_PACKAGES = frozenset({"datafusion-facade-consumer"})
 # Product selections that must reach the NVML runtime. `tools/nvml` alone
 # forwards weakly and adds no backend, so it is paired with a run feature.
 REQUIRED_NVML_SELECTIONS = (
-    ("algeon-datafusion", "nvml"),
+    ("algeon", "nvml"),
     ("algeon-server", "nvml"),
     ("bench", "nvml"),
     ("tools", "single-node-multi-gpu-validate-run,nvml"),

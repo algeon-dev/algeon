@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(feature = "single-node-multi-gpu-validate-run")]
-use algeon_datafusion::attempt::{
+use algeon::attempt::{
     GraphClaimCalibrationExecution as AdapterGraphClaimCalibrationExecution,
     GraphClaimCalibrationNonPhysicalReason as AdapterGraphClaimCalibrationNonPhysicalReason,
 };
@@ -123,7 +123,7 @@ pub(super) struct GraphClaimCalibrationSnapshot {
 ///
 /// Artifact serde projection. The closed vocabulary
 /// itself is owned by the adapter
-/// (`algeon_datafusion::attempt::GraphClaimCalibrationExecution`); this
+/// (`algeon::attempt::GraphClaimCalibrationExecution`); this
 /// wrapper stays `snake_case`-serialized, maintaining byte-identical stress
 /// artifact JSON while the measured run converts via `From`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

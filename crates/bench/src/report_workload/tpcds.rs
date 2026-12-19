@@ -1,12 +1,12 @@
 use std::{path::Path, sync::Arc};
 
-use algeon_datafusion::{
-    native_exec::{AlgeonNativeExecutionConfig, SourceChunking, below_native_admission},
+use algeon::{
+    native_exec::{NativeExecutionConfig, SourceChunking, below_native_admission},
     native_report::{
         NativeDataFusionExecutionWorkloadInput, NativeDataFusionExecutionWorkloadItem,
         NativeDataFusionPlanningWorkloadItem, NativeDataFusionRuntime, NativeFallbackPressureWorkloadItem,
     },
-    planner::{AlgeonGpuExecutionMode, AlgeonNativeOptimizerConfig, plan_with_native_diagnostics},
+    planner::{GpuExecutionMode, NativeOptimizerConfig, plan_with_native_diagnostics},
     session::AlgeonSessionStateBuilderExt,
     source_cardinality::schema_with_source_unique_keys,
 };
@@ -197,7 +197,7 @@ fn native_tpcds_session_config(mut config: SessionConfig) -> SessionConfig {
 /// native execution context is built. The mode is `NativePreferred`, so a
 /// planning report records the candidates of a query that keeps CPU work;
 /// execution reports set their own mode.
-pub fn tpcds_native_optimizer_config() -> AlgeonNativeOptimizerConfig {
+pub fn tpcds_native_optimizer_config() -> NativeOptimizerConfig {
     tpcds_native_optimizer_config_with_statistical_aggregate_default(
         StatisticalAggregateExecutionMode::DataFusionExactHostWelford,
     )
@@ -206,7 +206,7 @@ pub fn tpcds_native_optimizer_config() -> AlgeonNativeOptimizerConfig {
 /// Native optimizer config using an already-resolved TPC-DS native profile.
 pub fn tpcds_native_optimizer_config_with_profile_settings(
     profile: &TpcdsNativeProfileSettings,
-) -> AlgeonNativeOptimizerConfig {
+) -> NativeOptimizerConfig {
     tpcds_native_optimizer_config_with_statistical_aggregate_default_and_profile(
         StatisticalAggregateExecutionMode::DataFusionExactHostWelford,
         profile,
@@ -220,7 +220,7 @@ pub fn tpcds_native_optimizer_config_with_profile_settings(
 /// [`ALGEON_TPCDS_NATIVE_STATISTICAL_AGGREGATE_EXECUTION_MODE_ENV`] to
 /// `datafusion_exact_host_welford` when a run intentionally needs bit-exact
 /// DataFusion compatibility.
-pub fn tpcds_native_analytics_optimizer_config() -> AlgeonNativeOptimizerConfig {
+pub fn tpcds_native_analytics_optimizer_config() -> NativeOptimizerConfig {
     tpcds_native_optimizer_config_with_statistical_aggregate_default(
         StatisticalAggregateExecutionMode::GpuNativeTolerant,
     )
@@ -229,7 +229,7 @@ pub fn tpcds_native_analytics_optimizer_config() -> AlgeonNativeOptimizerConfig 
 /// Analytics/performance optimizer config using an already-resolved TPC-DS native profile.
 pub fn tpcds_native_analytics_optimizer_config_with_profile_settings(
     profile: &TpcdsNativeProfileSettings,
-) -> AlgeonNativeOptimizerConfig {
+) -> NativeOptimizerConfig {
     tpcds_native_optimizer_config_with_statistical_aggregate_default_and_profile(
         StatisticalAggregateExecutionMode::GpuNativeTolerant,
         profile,
@@ -238,7 +238,7 @@ pub fn tpcds_native_analytics_optimizer_config_with_profile_settings(
 
 fn tpcds_native_optimizer_config_with_statistical_aggregate_default(
     statistical_aggregate_execution_mode_default: StatisticalAggregateExecutionMode,
-) -> AlgeonNativeOptimizerConfig {
+) -> NativeOptimizerConfig {
     let profile = tpcds_native_profile_settings_from_env();
     tpcds_native_optimizer_config_with_statistical_aggregate_default_and_profile(
         statistical_aggregate_execution_mode_default,
@@ -249,12 +249,12 @@ fn tpcds_native_optimizer_config_with_statistical_aggregate_default(
 fn tpcds_native_optimizer_config_with_statistical_aggregate_default_and_profile(
     statistical_aggregate_execution_mode_default: StatisticalAggregateExecutionMode,
     profile: &TpcdsNativeProfileSettings,
-) -> AlgeonNativeOptimizerConfig {
+) -> NativeOptimizerConfig {
     let statistical_aggregate_execution_mode =
         optional_env_statistical_aggregate_execution_mode().unwrap_or(statistical_aggregate_execution_mode_default);
-    AlgeonNativeOptimizerConfig::default()
+    NativeOptimizerConfig::default()
         .with_native_execution_config(
-            AlgeonNativeExecutionConfig::new(
+            NativeExecutionConfig::new(
                 SourceChunking::try_new(
                     profile.max_source_chunk_bytes,
                     profile.max_row_groups_per_chunk,
@@ -266,7 +266,7 @@ fn tpcds_native_optimizer_config_with_statistical_aggregate_default_and_profile(
             .with_statistical_aggregate_execution_mode(statistical_aggregate_execution_mode)
             .with_source_chunk_planning_mode(profile.source_chunk_planning_mode),
         )
-        .with_execution_mode(AlgeonGpuExecutionMode::NativePreferred)
+        .with_execution_mode(GpuExecutionMode::NativePreferred)
 }
 
 /// Resolves the TPC-DS native bounded memory/source profile from env.
@@ -502,7 +502,7 @@ pub async fn tpcds_datafusion_planning_workload_items(
 pub async fn tpcds_datafusion_planning_workload_items_with_optimizer_config(
     root: &Path,
     session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
 ) -> WorkloadResult<Vec<NativeDataFusionPlanningWorkloadItem>> {
     let state = SessionStateBuilder::new_with_default_features()
         .with_config(native_tpcds_session_config(session_config))
@@ -545,7 +545,7 @@ pub async fn tpcds_datafusion_execution_workload_items(
 pub async fn tpcds_datafusion_execution_workload_items_with_optimizer_config(
     root: &Path,
     session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
 ) -> WorkloadResult<Vec<NativeDataFusionExecutionWorkloadItem>> {
     tpcds_datafusion_execution_workload_items_filtered_with_device_memory_limit(
         root,
@@ -595,7 +595,7 @@ pub enum TpcdsExecutionProgressEvent<'a> {
 pub async fn tpcds_datafusion_execution_workload_items_filtered(
     root: &Path,
     session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
     query_ids: Option<&[&str]>,
     progress: Option<&mut dyn FnMut(TpcdsExecutionProgressEvent<'_>)>,
 ) -> WorkloadResult<Vec<NativeDataFusionExecutionWorkloadItem>> {
@@ -614,7 +614,7 @@ pub async fn tpcds_datafusion_execution_workload_items_filtered(
 pub async fn tpcds_datafusion_execution_workload_items_filtered_with_device_memory_limit(
     root: &Path,
     session_config: SessionConfig,
-    optimizer_config: AlgeonNativeOptimizerConfig,
+    optimizer_config: NativeOptimizerConfig,
     device_memory_limit: GpuDeviceMemoryLimit,
     host_spill_limit_bytes: u64,
     query_ids: Option<&[&str]>,
@@ -760,9 +760,9 @@ pub(crate) fn tpcds_source_unique_key(table: &str) -> Option<&'static [&'static 
 
 #[cfg(test)]
 mod tests {
-    use algeon_datafusion::{
+    use algeon::{
         native_report::{CandidateOutcomeKind, NativeDataFusionPlanningReport},
-        planner::AlgeonGpuExecutionMode,
+        planner::GpuExecutionMode,
         source_cardinality::SOURCE_UNIQUE_KEYS_METADATA_KEY,
     };
     use workloads::tpcds::write_tiny_tpcds_parquet_dataset;
@@ -830,7 +830,7 @@ mod tests {
     async fn tpcds_decimal_join_predicate_queries_require_no_datafusion_cpu() {
         let root = std::env::temp_dir().join(format!("algeon-tpcds-decimal-join-test-{}", std::process::id()));
         write_tiny_tpcds_parquet_dataset(&root).unwrap();
-        let config = tpcds_native_optimizer_config().with_execution_mode(AlgeonGpuExecutionMode::NativeRequired);
+        let config = tpcds_native_optimizer_config().with_execution_mode(GpuExecutionMode::NativeRequired);
         let state = SessionStateBuilder::new_with_default_features()
             .with_config(native_tpcds_session_config(tpcds_report_session_config()))
             .with_algeon_native(config)

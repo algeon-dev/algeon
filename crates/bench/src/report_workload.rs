@@ -5,9 +5,9 @@ pub mod tpcds;
 /// TPC-H adapter-specific report item builders.
 pub mod tpch;
 
-use algeon_datafusion::{
+use algeon::{
     native_report::{NativeDataFusionPlanningWorkloadItem, NativeFallbackPressureWorkloadItem},
-    planner::{AlgeonGpuExecutionMode, AlgeonNativeOptimizerConfig, plan_with_native_diagnostics},
+    planner::{GpuExecutionMode, NativeOptimizerConfig, plan_with_native_diagnostics},
 };
 use datafusion::prelude::SessionContext;
 
@@ -70,23 +70,23 @@ async fn datafusion_planning_workload_item(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelationalExecutionSelection {
     CpuBaseline,
-    Native { execution_mode: AlgeonGpuExecutionMode },
+    Native { execution_mode: GpuExecutionMode },
 }
 
 impl RelationalExecutionSelection {
     pub const fn native() -> Self {
-        Self::Native { execution_mode: AlgeonGpuExecutionMode::NativePreferred }
+        Self::Native { execution_mode: GpuExecutionMode::NativePreferred }
     }
 
     pub const fn strict_native() -> Self {
-        Self::Native { execution_mode: AlgeonGpuExecutionMode::NativeRequired }
+        Self::Native { execution_mode: GpuExecutionMode::NativeRequired }
     }
 
     pub const fn installs_native_rule(self) -> bool {
         matches!(self, Self::Native { .. })
     }
 
-    pub const fn execution_mode(self) -> Option<AlgeonGpuExecutionMode> {
+    pub const fn execution_mode(self) -> Option<GpuExecutionMode> {
         match self {
             Self::CpuBaseline => None,
             Self::Native { execution_mode } => Some(execution_mode),
@@ -97,10 +97,7 @@ impl RelationalExecutionSelection {
     ///
     /// Returns `None` for CPU baselines. Callers construct a DataFusion
     /// session without a relational native rule in that case.
-    pub fn configure_native_optimizer(
-        self,
-        config: AlgeonNativeOptimizerConfig,
-    ) -> Option<AlgeonNativeOptimizerConfig> {
+    pub fn configure_native_optimizer(self, config: NativeOptimizerConfig) -> Option<NativeOptimizerConfig> {
         match self {
             Self::CpuBaseline => None,
             Self::Native { execution_mode } => Some(config.with_execution_mode(execution_mode)),
@@ -123,17 +120,17 @@ mod tests {
     #[test]
     fn strict_native_selection_installs_native_required_mode() {
         let config = RelationalExecutionSelection::strict_native()
-            .configure_native_optimizer(AlgeonNativeOptimizerConfig::default())
+            .configure_native_optimizer(NativeOptimizerConfig::default())
             .expect("strict native selection installs a native rule");
 
-        assert_eq!(config.execution_mode(), AlgeonGpuExecutionMode::NativeRequired);
+        assert_eq!(config.execution_mode(), GpuExecutionMode::NativeRequired);
     }
 
     #[test]
     fn cpu_baseline_selection_does_not_produce_a_native_optimizer_config() {
         assert!(
             RelationalExecutionSelection::CpuBaseline
-                .configure_native_optimizer(AlgeonNativeOptimizerConfig::default())
+                .configure_native_optimizer(NativeOptimizerConfig::default())
                 .is_none()
         );
     }

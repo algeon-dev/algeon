@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Instant};
 
-use algeon_datafusion::native_report::NativeGraphRuntimeMetricRow;
+use algeon::native_report::NativeGraphRuntimeMetricRow;
 use arrow::{
     array::{ArrayRef, Int64Array},
     datatypes::{DataType, Field, Schema},

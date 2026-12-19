@@ -1,10 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
-use algeon_datafusion::{
-    attempt::{
-        AlgeonAttempt, AttemptOptions, QueryAttemptReport, RuntimeTerminalOutcome, SealedRuntimeObservationSnapshot,
-    },
-    backend::{AlgeonGpuBackend, AlgeonGpuDeviceConfig, AlgeonGpuDeviceProfile, GpuMemoryOwnership},
+use algeon::{
+    AttemptOptions, AttemptOutcome, GpuBackend, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile,
+    GpuMemoryOwnership, GpuQueuePolicy, QueryAttempt, QueryAttemptReport,
+    attempt::SealedRuntimeObservationSnapshot,
     error::{
         Error, ErrorCode, ErrorStatus, Result,
         native::{QueryError, QueryErrorCode},
@@ -13,12 +12,13 @@ use algeon_datafusion::{
     report::PlanningReport,
 };
 
-pub fn backend_contract() -> Result<AlgeonGpuBackend> {
-    let device = AlgeonGpuDeviceConfig::new(AlgeonGpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-    AlgeonGpuBackend::builder().devices([device]).build()
+pub fn backend_contract() -> Result<GpuBackend> {
+    let profile = GpuDeviceProfile::new(0).with_memory_limit(GpuDeviceMemoryLimit::default());
+    let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
+    GpuBackend::builder().with_devices([device]).with_queue_policy(GpuQueuePolicy::default()).build()
 }
 
-pub fn attempt_contract(backend: &AlgeonGpuBackend, options: AttemptOptions) -> Result<AlgeonAttempt> {
+pub fn attempt_contract(backend: &GpuBackend, options: AttemptOptions) -> Result<QueryAttempt> {
     let attempt = backend.begin_attempt(options)?;
     let _ = attempt.attempt_id();
     let _ = attempt.cancellation();
@@ -29,7 +29,7 @@ pub fn attempt_contract(backend: &AlgeonGpuBackend, options: AttemptOptions) -> 
     Ok(attempt)
 }
 
-pub fn terminal_outcome_contract(outcome: RuntimeTerminalOutcome) -> &'static str {
+pub fn terminal_outcome_contract(outcome: AttemptOutcome) -> &'static str {
     outcome.stable_label()
 }
 
@@ -53,6 +53,6 @@ pub fn metrics_contract(snapshot: &BackendMetricsSnapshot) -> usize {
         .sum()
 }
 
-pub fn close_contract(backend: &AlgeonGpuBackend) -> Result<()> {
+pub fn close_contract(backend: &GpuBackend) -> Result<()> {
     backend.close_and_wait(Duration::from_secs(30)).map(|_| ())
 }

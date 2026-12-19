@@ -27,7 +27,7 @@ Scans can skip entire files, column chunks, row groups or individual rows:
 
 When the cuDF reader evaluates a predicate, its statistics and Bloom
 filters reduce row groups before decompression. Footer pruning of `s3://` sources before admission
-is an embedded-session setting, `AlgeonNativeExecutionConfig::with_lakehouse_footer_pruning`;
+is an embedded-session setting, `NativeExecutionConfig::with_lakehouse_footer_pruning`;
 Flight SQL server sessions do not expose object-store pruning options.
 
 Source-read observations report `pruning_input_row_groups`,
@@ -101,7 +101,7 @@ execute on the host runtime. A `max_source_reads_in_flight` value above 1
 enables prefetch.
 
 KvikIO's settings are global to the process. Algeon's cuDF component applies
-them once, while `AlgeonGpuBackend::build()` builds the backend and before any
+them once, while `GpuBackend::build()` builds the backend and before any
 source read runs. The server, library embedders and the benchmark binaries all
 build their backend through that call. The defaults are compatibility mode
 `ON` (also
@@ -164,7 +164,7 @@ a remote footer from the store. It reads the footer of an `s3://` object from
 the session's DataFusion file metadata cache, which DataFusion's `ListingTable`
 fills during its async scan when `datafusion.execution.collect_statistics` is
 true (the default). Planning reaches that cache through its invocation, so it
-exists for `AlgeonAttempt` planning, Flight SQL server statements,
+exists for `QueryAttempt` planning, Flight SQL server statements,
 `plan_with_native_diagnostics` and `validate_query`. A plain `ctx.sql(...)` on
 a session from `install_on` plans without an invocation and has no remote
 footers. DataFusion keys the cache by the object path inside the store, without

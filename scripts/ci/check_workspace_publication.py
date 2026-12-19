@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # the dependency relation; a check below enforces that.
 PUBLISHED = frozenset(
     {
-        "algeon-datafusion",
+        "algeon",
         "algeon-query-engine",
         "algeon-query-planning",
         "algeon-query-runtime",

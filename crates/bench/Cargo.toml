@@ -1,6 +1,6 @@
 [package]
 name = "bench"
-description = "Benchmark, report, triage, and stress binaries for algeon-datafusion."
+description = "Benchmark, report, triage, and stress binaries for algeon."
 version = { workspace = true }
 edition = "2024"
 rust-version = { workspace = true }
@@ -15,24 +15,24 @@ workspace = true
 [features]
 default = []
 cugraph = [
-  "algeon-datafusion/cugraph",
+  "algeon/cugraph",
   "dep:cugraph",
   "dep:cugraph-sys",
 ]
 cuvs = [
-  "algeon-datafusion/cuvs",
+  "algeon/cuvs",
   "dep:cuvs-sys",
 ]
-cuml = ["algeon-datafusion/cuml", "dep:cuml-sys"]
+cuml = ["algeon/cuml", "dep:cuml-sys"]
 # Optional NVML device diagnostics: model, UUID and physical framebuffer
 # provenance. Without it those provenance fields are recorded as missing.
-nvml = ["algeon-datafusion/nvml"]
+nvml = ["algeon/nvml"]
 # Iceberg data source of native_tpch_benchmark: the TPC-H tables of one
 # namespace of a catalog that an Algeon server TOML file configures.
-iceberg = ["dep:algeon-iceberg", "dep:iceberg", "algeon-datafusion/server"]
+iceberg = ["dep:algeon-iceberg", "dep:iceberg", "algeon/server"]
 
 [dependencies]
-algeon-datafusion = { workspace = true, features = ["bench-support"] }
+algeon = { workspace = true, features = ["bench-support"] }
 algeon-iceberg = { workspace = true, optional = true }
 iceberg = { workspace = true, optional = true }
 workloads = { workspace = true }

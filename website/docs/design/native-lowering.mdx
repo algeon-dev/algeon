@@ -86,9 +86,9 @@ structure. `EXPLAIN VERBOSE` is planned and rendered by DataFusion and keeps
 the native IR on the `AlgeonNativeExec` line.
 
 The
-[distributed aggregate lowering tests](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-datafusion/src/native/lowering_tests/sql_aggregate_shapes/default_distributed.rs)
+[distributed aggregate lowering tests](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/native/lowering_tests/sql_aggregate_shapes/default_distributed.rs)
 cover partial/final reconstruction, and the
-[native IR goldens](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-datafusion/src/native/lowering_tests/goldens/representative_query_plans.txt)
+[native IR goldens](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/native/lowering_tests/goldens/representative_query_plans.txt)
 show the scan, aggregate and projection nodes lowering produces for related
 queries, before the optimizer moves a scan's predicate into a filter
 ([Scan predicates](#scan-predicates)).
@@ -394,7 +394,7 @@ observation does not establish that its work took zero time or used zero bytes.
 Component timers and attempt elapsed time also have different scopes. Their
 sum is not a kernel-only GPU duration.
 
-The [Flight action handlers](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-datafusion/src/server/flight/rpc.rs)
+The [Flight action handlers](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/server/flight/rpc.rs)
 define retrieval and ownership checks. The
 [runtime JSONL exporter](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-runtime/src/observability/jsonl.rs)
 writes the retained topology, events and completeness footer.
@@ -489,7 +489,7 @@ execution mode lowers relational SQL (`native_preferred` or
 `native_required`), installing the native optimizer sets the option to
 `false`, and DataFusion rewrites each such subquery into a join with its
 one-row aggregate. Installation covers the Flight SQL server session and
-embedded sessions built with `AlgeonGpuBackend::install_on` or
+embedded sessions built with `GpuBackend::install_on` or
 `with_algeon_native`. The server installs the optimizer after reading
 `SessionConfig::from_env()`, and in those modes
 `DATAFUSION_OPTIMIZER_ENABLE_PHYSICAL_UNCORRELATED_SCALAR_SUBQUERY` has no

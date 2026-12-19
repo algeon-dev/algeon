@@ -4,7 +4,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use algeon_datafusion::native_report::NativeDataFusionExecutionReport;
+use algeon::native_report::NativeDataFusionExecutionReport;
 use bench::{
     report_metadata::ReportDatasetMetadataExt,
     report_workload::{

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use algeon_datafusion::native_report::bench_support::{ParityRowOrdering, ParitySortKey};
+use algeon::native_report::bench_support::{ParityRowOrdering, ParitySortKey};
 use arrow::{
     array::{ArrayRef, Decimal128Array, Float64Array, Int32Array, StringArray, Time64MicrosecondArray},
     datatypes::{DataType, Field, Schema, TimeUnit},

@@ -4,9 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use algeon_datafusion::{
-    attempt::{AlgeonAttempt, AttemptOptions, QueryAttemptReport},
-    backend::AlgeonGpuBackend,
+use algeon::{
+    attempt::{AttemptOptions, QueryAttempt, QueryAttemptReport},
+    backend::GpuBackend,
     error::DataFusionErrorExt,
 };
 use arrow::{
@@ -46,7 +46,7 @@ pub(super) struct AttemptOutcome {
 /// Acquiring the completion receiver before planning ensures admission
 /// rejections yield an immutable attempt report alongside any client error.
 pub(super) async fn run_attempt(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     ctx: &SessionContext,
     config: &GoodputConfig,
     item: &WorkloadItem,
@@ -55,9 +55,8 @@ pub(super) async fn run_attempt(
     plan_artifact_dir: Option<&Path>,
 ) -> AttemptOutcome {
     let started = Instant::now();
-    let attempt = match backend.begin_attempt_with_query_cap_bytes(
-        AttemptOptions { query_id: Some(query_id), ..AttemptOptions::default() },
-        requested_query_cap_bytes,
+    let attempt = match backend.begin_attempt(
+        AttemptOptions::default().with_query_id(query_id).with_query_cap_bytes(requested_query_cap_bytes),
     ) {
         Ok(attempt) => attempt,
         Err(error) => {
@@ -117,7 +116,7 @@ struct DrainedOutput {
 }
 
 async fn drain(
-    attempt: &AlgeonAttempt,
+    attempt: &QueryAttempt,
     ctx: &SessionContext,
     item: &WorkloadItem,
     config: &GoodputConfig,
@@ -133,7 +132,7 @@ async fn drain(
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             attempt.execute_physical_plan(plan, ctx)?
         },
-        None => attempt.sql(ctx, &item.sql).await?,
+        None => attempt.execute_sql(ctx, &item.sql).await?,
     };
     let schema = stream.schema();
     let mut rows = 0_usize;

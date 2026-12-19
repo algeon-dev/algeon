@@ -336,7 +336,7 @@ def run() -> dict:
             "local_public_sql_description": "website/docs/cugraph/udtfs/similarity/cugraph_cosine.mdx",
             "upstream_python_api_docstring": "components/cugraph/cugraph/python/cugraph/cugraph/link_prediction/cosine.py",
             "local_native_pairwise_path": "components/cugraph/cugraph/cpp/src/link_prediction/detail/similarity_impl.cuh",
-            "local_parity_fixture": "crates/algeon-datafusion/src/cugraph_sql/parity.rs",
+            "local_parity_fixture": "crates/algeon/src/cugraph_sql/parity.rs",
             "upstream_documentation_url": "https://docs.rapids.ai/api/cugraph/legacy/api_docs/api/cugraph/cugraph.link_prediction.cosine/",
         },
     }
@@ -351,7 +351,7 @@ def run() -> dict:
         "jaccard": "intersection size divided by union size of retained import-symbol sets",
         "overlap": "intersection size divided by the smaller retained import-symbol set size",
         "sorensen": "twice the intersection size divided by the sum of retained import-symbol set sizes",
-        "source": "crates/algeon-datafusion/src/cugraph_sql/parity.rs explicit-pair cosine hand-verified contract",
+        "source": "crates/algeon/src/cugraph_sql/parity.rs explicit-pair cosine hand-verified contract",
     }
 
     degree_result = read_table("64_cugraph_degrees_all")

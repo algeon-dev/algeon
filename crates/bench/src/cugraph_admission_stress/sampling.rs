@@ -7,9 +7,7 @@ use std::{
     time::Duration,
 };
 
-use super::{
-    AlgeonGpuBackend, DeviceSampleFacts, DeviceSampleRow, HarnessConfig, SampleCollection, SampleRow, epoch_ms,
-};
+use super::{DeviceSampleFacts, DeviceSampleRow, GpuBackend, HarnessConfig, SampleCollection, SampleRow, epoch_ms};
 
 impl SampleRow {
     pub(super) fn to_tsv(&self) -> String {
@@ -78,7 +76,7 @@ pub(super) fn device_sample_rows(
 }
 
 pub(super) fn collect_sample(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     device_ordinals: &[usize],
     managers: &BTreeMap<usize, cudf::DeviceMemoryManager>,
 ) -> (SampleRow, Vec<DeviceSampleRow>) {
@@ -159,7 +157,7 @@ pub(super) fn collect_sample(
 }
 
 pub(super) fn spawn_sampler(
-    backend: &AlgeonGpuBackend,
+    backend: &GpuBackend,
     config: &HarnessConfig,
     stop_flag: Arc<AtomicBool>,
     samples: Arc<Mutex<SampleCollection>>,

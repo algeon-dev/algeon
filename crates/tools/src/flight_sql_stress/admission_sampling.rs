@@ -2,7 +2,7 @@
 //!
 //! The action returns `# key=value` header lines with the configured limits
 //! and a `[backend_device_admission]` TSV section with one row per device
-//! (`algeon-datafusion/src/server/admission.rs`). A sample keeps only the
+//! (`crates/algeon/src/server/admission.rs`). A sample keeps only the
 //! per-device `active_attempts`, `live_grant_bytes` and `health` columns; the
 //! limits are kept once, from the first decoded sample.
 

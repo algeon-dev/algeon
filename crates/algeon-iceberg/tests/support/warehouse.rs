@@ -15,7 +15,7 @@ use std::{
     },
 };
 
-use algeon_datafusion::error::{DataFusionErrorExt, Error as AlgeonError, ErrorCode};
+use algeon::error::{DataFusionErrorExt, Error as AlgeonError, ErrorCode};
 use algeon_iceberg::IcebergCatalogProvider;
 use datafusion::{
     arrow::{

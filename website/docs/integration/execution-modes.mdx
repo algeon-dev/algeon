@@ -11,7 +11,7 @@ description: Choose whether DataFusion may keep CPU operators and how to combine
 | Use the GPU where possible and allow mixed or CPU-only plans | `NativePreferred` | `native_preferred` |
 | Run relational SQL on the CPU and only explicit GPU functions on the GPU | `FunctionsOnly` | `functions_only` |
 
-In Rust, pass an `AlgeonGpuExecutionMode` to `with_execution_mode` before
+In Rust, pass a `GpuExecutionMode` to `with_execution_mode` before
 building the backend. For Flight SQL, set `execution_mode` under `[native]`
 in [server.toml](../reference/server-configuration.mdx#execution-mode) or set
 `ALGEON_SERVER_NATIVE_EXECUTION_MODE` before startup. Flight SQL rejects
@@ -38,11 +38,11 @@ The [Rust PageRank example](./datafusion-session.mdx#add-cugraph-and-cuvs-sql)
 builds its backend like this.
 
 ```rust
-use algeon_datafusion::{AlgeonGpuBackend, AlgeonGpuExecutionMode};
+use algeon::{GpuBackend, GpuExecutionMode};
 
-let backend = AlgeonGpuBackend::builder()
-    .with_exclusive_device(0)
-    .with_execution_mode(AlgeonGpuExecutionMode::FunctionsOnly)
+let backend = GpuBackend::builder()
+    .add_exclusive_device(0)
+    .with_execution_mode(GpuExecutionMode::FunctionsOnly)
     .build()?;
 ```
 

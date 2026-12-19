@@ -9,14 +9,14 @@ publish = false
 
 [features]
 default = []
-cuvs = ["algeon-datafusion/cuvs"]
-cugraph = ["algeon-datafusion/cugraph"]
-cuml = ["algeon-datafusion/cuml"]
-server = ["algeon-datafusion/server"]
-nvml = ["algeon-datafusion/nvml"]
+cuvs = ["algeon/cuvs"]
+cugraph = ["algeon/cugraph"]
+cuml = ["algeon/cuml"]
+server = ["algeon/server"]
+nvml = ["algeon/nvml"]
 
 [dependencies]
-algeon-datafusion = "=0.1.1"
-datafusion = "55.1"
+algeon = "=0.2.0"
+datafusion = "56.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures = "0.3"

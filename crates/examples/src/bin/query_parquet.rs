@@ -2,7 +2,7 @@
 
 use std::{fs::File, time::Duration};
 
-use algeon_datafusion::{AlgeonGpuBackend, AlgeonGpuExecutionMode, QueryOutput, attempt::AttemptDisposition};
+use algeon::{AttemptDisposition, GpuBackend, GpuExecutionMode, QueryOutput};
 use anyhow::{Context, Result, ensure};
 use arrow::util::pretty::print_batches;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
@@ -18,18 +18,18 @@ const SQL: &str = "
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let backend = AlgeonGpuBackend::builder()
-        .with_exclusive_device(0)
-        .with_execution_mode(AlgeonGpuExecutionMode::NativeRequired)
-        .build()?;
+    let backend =
+        GpuBackend::builder().add_exclusive_device(0).with_execution_mode(GpuExecutionMode::NativeRequired).build()?;
 
     // Keep shutdown on the error path, after the session and streams leave scope.
     let result = run(&backend).await;
-    backend.close_and_wait_async(Duration::from_secs(30)).await?;
-    result
+    let shutdown = backend.close_and_wait_async(Duration::from_secs(30)).await;
+    result?;
+    shutdown?;
+    Ok(())
 }
 
-async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
+async fn run(backend: &GpuBackend) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("orders.parquet");
     let input = SessionContext::new()

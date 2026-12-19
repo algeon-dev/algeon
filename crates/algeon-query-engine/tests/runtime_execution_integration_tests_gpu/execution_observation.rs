@@ -19,8 +19,8 @@ use query_planning::{
 };
 use query_runtime::{
     observability::{
-        QueryBoundaryKind, RuntimeObservationConfig, RuntimeObservationHandle, RuntimeObservationPayload,
-        RuntimeObservationRecordDisposition, RuntimeObservationSession, RuntimeTerminalOutcome,
+        AttemptOutcome, QueryBoundaryKind, RuntimeObservationConfig, RuntimeObservationHandle,
+        RuntimeObservationPayload, RuntimeObservationRecordDisposition, RuntimeObservationSession,
     },
     runtime::{
         ExecutionCancellation, MemoryResourcePolicy, RuntimeObservationBuildError, RuntimeObservedExecutionContext,
@@ -77,7 +77,7 @@ fn observed_execution_cancellation_preserves_error_metrics_and_partial_events() 
     assert!(matches!(result, Err(error) if error.code() == QueryErrorCode::Cancelled));
     assert_eq!(metrics.snapshot().query_id().as_str(), "observed-cancel");
     let snapshot = observation.expect("enabled execution returns sealed evidence");
-    assert_eq!(snapshot.footer().terminal, Some(RuntimeTerminalOutcome::Cancelled));
+    assert_eq!(snapshot.footer().terminal, Some(AttemptOutcome::Cancelled));
     assert_eq!(snapshot.events().iter().filter(|event| is_query_terminal(&event.payload)).count(), 1);
     assert!(snapshot.events().iter().any(|event| {
         matches!(event.payload, RuntimeObservationPayload::QueryBoundary { boundary: QueryBoundaryKind::Started })
@@ -123,7 +123,7 @@ fn execution_context_workers_receive_recording_handle_without_owner_authority() 
     let snapshot = observed.context().runtime_observation().live_snapshot().expect("original sees clone record");
     assert_eq!(snapshot.manifest().query_id.as_str(), "context-query");
     assert_eq!(snapshot.events().iter().filter(|event| event.payload == query_started()).count(), 2);
-    let sealed = observed.observation().seal(RuntimeTerminalOutcome::Succeeded).expect("owner seals after worker");
+    let sealed = observed.observation().seal(AttemptOutcome::Succeeded).expect("owner seals after worker");
     assert!(sealed.footer().complete);
     assert_eq!(cloned.runtime_observation().record(query_started), RuntimeObservationRecordDisposition::Sealed);
 }
@@ -153,10 +153,9 @@ fn recover_recorded_owner(failure: RuntimeObservationBuildError) -> QueryError {
     let live = observation.live_snapshot().expect("failed build returns a live owner");
     assert_eq!(live.events().len(), 1, "records captured before the build failure remain available");
     let manifest = live.manifest().clone();
-    let sealed =
-        observation.seal(RuntimeTerminalOutcome::from_query_error(&error)).expect("recovered owner remains sealable");
+    let sealed = observation.seal(AttemptOutcome::from_query_error(&error)).expect("recovered owner remains sealable");
     assert_eq!(sealed.manifest(), &manifest);
-    assert_eq!(sealed.footer().terminal, Some(RuntimeTerminalOutcome::from_query_error(&error)));
+    assert_eq!(sealed.footer().terminal, Some(AttemptOutcome::from_query_error(&error)));
     assert!(sealed.footer().complete);
     assert_eq!(sealed.events().len(), 1);
     error
@@ -180,7 +179,7 @@ fn assert_erased_build_error_drop_seals_dropped(
     assert!(catch_unwind(AssertUnwindSafe(|| drop(erased))).is_ok(), "build-error drop must not panic");
 
     let snapshot = handle.sealed_snapshot().expect("dropping an unrecovered build error seals its owner");
-    assert_eq!(snapshot.footer().terminal, Some(RuntimeTerminalOutcome::Dropped));
+    assert_eq!(snapshot.footer().terminal, Some(AttemptOutcome::Dropped));
     assert_eq!(snapshot.events().len(), 1, "records retained before the build failure survive terminalization");
     assert_eq!(handle.record(query_started), RuntimeObservationRecordDisposition::Sealed);
 }
@@ -331,8 +330,8 @@ fn build_error_into_parts_disarms_drop_and_returns_live_owner() {
     assert_eq!(observation.live_snapshot().expect("owner remains live").events().len(), 1);
     drop(error);
     assert!(handle.sealed_snapshot().is_none(), "dropping the separated QueryError must not seal the owner");
-    let sealed = observation.seal(RuntimeTerminalOutcome::Succeeded).expect("caller seals recovered owner");
-    assert_eq!(sealed.footer().terminal, Some(RuntimeTerminalOutcome::Succeeded));
+    let sealed = observation.seal(AttemptOutcome::Succeeded).expect("caller seals recovered owner");
+    assert_eq!(sealed.footer().terminal, Some(AttemptOutcome::Succeeded));
 }
 
 fn observed_context_identity_changes_require_manifest_equality() {

@@ -1,7 +1,7 @@
 //! Workspace-internal safe libcudf execution component for Algeon.
 //!
 //! Published as an Algeon implementation dependency. Applications use
-//! [`algeon-datafusion`](https://docs.rs/algeon-datafusion); workspace code
+//! [`algeon`](https://docs.rs/algeon); workspace code
 //! uses this crate for its component contracts. See the
 //! [API documentation boundary](https://algeon.dev/design#api-documentation).
 //!

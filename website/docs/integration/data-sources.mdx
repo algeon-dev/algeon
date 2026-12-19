@@ -96,15 +96,15 @@ In `main` of the Rust quickstart, replace the backend construction. The
 session uses the same storage profile for metadata and native reads.
 
 ```rust
-use algeon_datafusion::native_exec::{AlgeonNativeExecutionConfig, S3SourceStorageProfile};
+use algeon::native_exec::{NativeExecutionConfig, S3SourceStorageProfile};
 
 let storage = S3SourceStorageProfile::default_chain()
     .with_endpoint("http://127.0.0.1:9000")
     .with_region("us-east-1")
     .with_path_style_access(true);
-let backend = AlgeonGpuBackend::builder()
-    .with_exclusive_device(0)
-    .with_native_execution_config(AlgeonNativeExecutionConfig::default().with_s3_storage(storage))
+let backend = GpuBackend::builder()
+    .add_exclusive_device(0)
+    .with_native_execution_config(NativeExecutionConfig::default().with_s3_storage(storage))
     .build()?;
 ```
 
@@ -112,7 +112,7 @@ Replace `run` with this function. Both clients should see North 150 and
 South 80 for the four quickstart orders.
 
 ```rust
-async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
+async fn run(backend: &GpuBackend) -> Result<()> {
     let ctx = backend.session()?;
     ctx.register_parquet("orders", "s3://algeon-e2e/orders.parquet", ParquetReadOptions::default()).await?;
     let output = backend.sql(&ctx, SQL).collect().await?;
@@ -185,7 +185,7 @@ For the S3 backend above, use the same storage settings in `server.toml`.
 Replace the body of `run` with the following. No listener is required.
 
 ```rust
-use algeon_datafusion::server::ServerConfig;
+use algeon::server::ServerConfig;
 use algeon_iceberg::register_iceberg_catalogs;
 
 let config = ServerConfig::from_vars([("ALGEON_SERVER_CONFIG_FILE", "server.toml")])?;
@@ -217,7 +217,7 @@ GCP catalogs.
 Server catalogs require an [`[s3]` table](../reference/server-configuration.mdx#s3-storage).
 KvikIO reads S3 data files. Iceberg-rust's FileIO reads table metadata,
 manifest lists and manifests using the same endpoint, region and path style.
-In an embedded session, use `AlgeonNativeExecutionConfig::with_s3_storage`.
+In an embedded session, use `NativeExecutionConfig::with_s3_storage`.
 
 If the FileIO endpoint differs from `[s3]`, loading the table fails with
 `iceberg_storage_properties_mismatch`. The same check applies to region and

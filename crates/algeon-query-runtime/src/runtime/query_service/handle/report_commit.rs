@@ -31,8 +31,8 @@ use crate::{
         attempt_domain::AttemptAllocationDomain,
         gpu::DeviceAdmissionHealth,
         query_service::{
-            AdmissionLifecycleState, AdmissionRequestId, AttemptCapabilityEvidence, MemoryGrant, QueryCompletion,
-            QueryServiceInner, RuntimeObservationHandle, RuntimeTerminalOutcome,
+            AdmissionLifecycleState, AdmissionRequestId, AttemptCapabilityEvidence, AttemptOutcome, MemoryGrant,
+            QueryCompletion, QueryServiceInner, RuntimeObservationHandle,
             admission::QueryCompletionActivityTail,
             record_admission_lifecycle,
             service::disposition::{
@@ -108,7 +108,7 @@ impl QueryHandleReportCommit {
     pub(super) fn run(
         self,
         mut external_completion: Option<QueryCompletion>,
-        terminal_outcome: RuntimeTerminalOutcome,
+        terminal_outcome: AttemptOutcome,
         evidence: CleanupEvidence,
     ) -> Option<QueryCompletionActivityTail> {
         let settled = self.settle_capacity_commit(evidence, terminal_outcome.clone());
@@ -176,7 +176,7 @@ impl QueryHandleReportCommit {
     fn settle_capacity_commit(
         &self,
         evidence: CleanupEvidence,
-        terminal_outcome: RuntimeTerminalOutcome,
+        terminal_outcome: AttemptOutcome,
     ) -> SettledCapacityCommit {
         // Seal attempt-owned cache-scope windows before this report chooses
         // any allocator evidence. A context clone cannot append to a report
@@ -188,7 +188,7 @@ impl QueryHandleReportCommit {
         // exact. Resident cache scopes are independent allocation domains and
         // only fill that exact-evidence gap; they never become a device-wide
         // snapshot or a second event store.
-        let frozen_resident_commit = if terminal_outcome == RuntimeTerminalOutcome::Succeeded
+        let frozen_resident_commit = if terminal_outcome == AttemptOutcome::Succeeded
             && evidence == CleanupEvidence::Completed
             && self.memory_grant.as_ref().is_some_and(|grant| grant.published_resident_owner_count() > 0)
         {

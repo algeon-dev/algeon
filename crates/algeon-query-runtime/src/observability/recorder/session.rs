@@ -12,13 +12,13 @@ use std::{
 #[cfg(test)]
 use super::RuntimeObservationDeliveryGate;
 use super::{
-    CleanupFailureTally, LiveRuntimeObservationSnapshot, PlanExecutionId, QueryAttemptReport, QueryId,
+    AttemptOutcome, CleanupFailureTally, LiveRuntimeObservationSnapshot, PlanExecutionId, QueryAttemptReport, QueryId,
     RetainedTopologyRecord, RuntimeEventContext, RuntimeObservationClassLoss, RuntimeObservationClock,
     RuntimeObservationConfig, RuntimeObservationDeliveryGuard, RuntimeObservationFooter, RuntimeObservationHandle,
     RuntimeObservationManifest, RuntimeObservationOwner, RuntimeObservationPayload, RuntimeObservationReasonLoss,
     RuntimeObservationRecordClass, RuntimeObservationRecordDisposition, RuntimeObservationRecorderState,
-    RuntimeObservationSnapshotData, RuntimeTerminalOutcome, RuntimeTimelineEvent, RuntimeTopologyRecord,
-    SealedRuntimeObservationSnapshot, SourceLocationDigestKey, SystemRuntimeObservationClock, TraceId,
+    RuntimeObservationSnapshotData, RuntimeTimelineEvent, RuntimeTopologyRecord, SealedRuntimeObservationSnapshot,
+    SourceLocationDigestKey, SystemRuntimeObservationClock, TraceId,
 };
 
 /// Owner-only capability for one query observation lifetime.
@@ -271,13 +271,13 @@ impl RuntimeObservationSession {
 
     /// Fixes the first terminal outcome and returns the same immutable snapshot
     /// to every later or concurrent seal.
-    pub fn seal(&self, outcome: RuntimeTerminalOutcome) -> Option<SealedRuntimeObservationSnapshot> {
+    pub fn seal(&self, outcome: AttemptOutcome) -> Option<SealedRuntimeObservationSnapshot> {
         self.handle.seal_owned(outcome)
     }
 
     pub(super) fn seal_deferred(
         &self,
-        outcome: Option<RuntimeTerminalOutcome>,
+        outcome: Option<AttemptOutcome>,
         attempt_report_provider: Option<&AttemptReportSealProvider>,
     ) -> DeferredRuntimeObservationSeal {
         self.handle.seal_owned_deferred(outcome, attempt_report_provider)
@@ -291,7 +291,7 @@ impl RuntimeObservationSession {
     /// `Panicked`, delivers its observers, and resumes unwinding.
     pub(crate) fn seal_with_report(
         &self,
-        outcome: RuntimeTerminalOutcome,
+        outcome: AttemptOutcome,
         report: &AttemptReportSealProvider,
     ) -> QueryCleanupSealDelivery {
         let deferred =
@@ -306,7 +306,7 @@ impl RuntimeObservationSession {
             },
             Err(panic) => {
                 self.handle.mark_degraded();
-                let _ = self.seal_deferred(Some(RuntimeTerminalOutcome::Panicked), None).invoke_observers();
+                let _ = self.seal_deferred(Some(AttemptOutcome::Panicked), None).invoke_observers();
                 std::panic::resume_unwind(panic);
             },
         }
@@ -479,7 +479,7 @@ impl RuntimeObservationSessionInner {
         &self,
         state: &RuntimeObservationRecorderState,
         complete: bool,
-        terminal: Option<RuntimeTerminalOutcome>,
+        terminal: Option<AttemptOutcome>,
     ) -> RuntimeObservationSnapshotData {
         let mut topology = state.topology.clone();
         topology.sort_by(|left, right| left.record.cmp(&right.record).then(left.sequence.cmp(&right.sequence)));
@@ -531,7 +531,7 @@ impl RuntimeObservationSessionInner {
     pub(super) fn take_sealed_snapshot_data(
         &self,
         state: &mut RuntimeObservationRecorderState,
-        outcome: Option<RuntimeTerminalOutcome>,
+        outcome: Option<AttemptOutcome>,
     ) -> RuntimeObservationSnapshotData {
         let mut topology = std::mem::take(&mut state.topology);
         topology.sort_by(|left, right| left.record.cmp(&right.record).then(left.sequence.cmp(&right.sequence)));

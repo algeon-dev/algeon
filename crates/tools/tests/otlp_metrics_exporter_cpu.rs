@@ -1,4 +1,4 @@
-use algeon_datafusion::observability::{
+use algeon::observability::{
     BackendHistogramProjection, BackendMetricAttribute, BackendMetricAttributeValue, BackendMetricKind,
     backend_metric_descriptors,
 };

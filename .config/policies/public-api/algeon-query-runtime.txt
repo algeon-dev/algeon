@@ -79,7 +79,7 @@ pub fn query_runtime::attempt::AttemptOwner::attempt_id(&self) -> query_runtime:
 pub fn query_runtime::attempt::AttemptOwner::cancellation(&self) -> query_runtime::attempt::AttemptCancellation
 pub fn query_runtime::attempt::AttemptOwner::commit_failure_summary(&self, query_runtime::observability::AttemptFailureSummary) -> core::result::Result<(), query_runtime::attempt::lifecycle::AttemptLifecycleError>
 pub fn query_runtime::attempt::AttemptOwner::commit_query_error(&self, &query_planning::error::QueryError) -> core::result::Result<(), query_runtime::attempt::lifecycle::AttemptLifecycleError>
-pub fn query_runtime::attempt::AttemptOwner::commit_terminal(&self, query_runtime::observability::RuntimeTerminalOutcome) -> core::result::Result<(), query_runtime::attempt::lifecycle::AttemptLifecycleError>
+pub fn query_runtime::attempt::AttemptOwner::commit_terminal(&self, query_runtime::observability::AttemptOutcome) -> core::result::Result<(), query_runtime::attempt::lifecycle::AttemptLifecycleError>
 pub fn query_runtime::attempt::AttemptOwner::completion(&self) -> query_runtime::attempt::AttemptCompletion
 pub fn query_runtime::attempt::AttemptOwner::handle(&self) -> query_runtime::attempt::AttemptHandle
 pub fn query_runtime::attempt::AttemptOwner::register_sealed_report_sink<F>(&self, F) where F: core::ops::function::Fn(alloc::sync::Arc<query_runtime::observability::QueryAttemptReport>) + core::marker::Send + core::marker::Sync + 'static
@@ -585,6 +585,18 @@ pub enum query_runtime::observability::AttemptHealthTransition
 pub query_runtime::observability::AttemptHealthTransition::BackendUnhealthy
 pub query_runtime::observability::AttemptHealthTransition::DeviceQuarantined
 pub query_runtime::observability::AttemptHealthTransition::HealthyReuse
+pub enum query_runtime::observability::AttemptOutcome
+pub query_runtime::observability::AttemptOutcome::Cancelled
+pub query_runtime::observability::AttemptOutcome::Dropped
+pub query_runtime::observability::AttemptOutcome::Failed
+pub query_runtime::observability::AttemptOutcome::Failed::error_code: query_planning::error::AttemptFailureCode
+pub query_runtime::observability::AttemptOutcome::Failed::error_status: query_runtime::observability::AttemptFailureStatus
+pub query_runtime::observability::AttemptOutcome::Panicked
+pub query_runtime::observability::AttemptOutcome::Succeeded
+impl query_runtime::observability::AttemptOutcome
+pub const fn query_runtime::observability::AttemptOutcome::failed(&query_runtime::observability::AttemptFailureSummary) -> Self
+pub fn query_runtime::observability::AttemptOutcome::from_query_error(&query_planning::error::QueryError) -> Self
+pub const fn query_runtime::observability::AttemptOutcome::stable_label(&self) -> &'static str
 pub enum query_runtime::observability::AttemptRetryPrerequisite
 pub query_runtime::observability::AttemptRetryPrerequisite::BackendRecovered
 pub query_runtime::observability::AttemptRetryPrerequisite::CapacityAvailable
@@ -779,18 +791,6 @@ pub query_runtime::observability::RuntimeResourceDomain::Device
 pub query_runtime::observability::RuntimeResourceDomain::Device::device_ordinal: u32
 pub query_runtime::observability::RuntimeResourceDomain::Host
 pub query_runtime::observability::RuntimeResourceDomain::Storage
-pub enum query_runtime::observability::RuntimeTerminalOutcome
-pub query_runtime::observability::RuntimeTerminalOutcome::Cancelled
-pub query_runtime::observability::RuntimeTerminalOutcome::Dropped
-pub query_runtime::observability::RuntimeTerminalOutcome::Failed
-pub query_runtime::observability::RuntimeTerminalOutcome::Failed::error_code: query_planning::error::AttemptFailureCode
-pub query_runtime::observability::RuntimeTerminalOutcome::Failed::error_status: query_runtime::observability::AttemptFailureStatus
-pub query_runtime::observability::RuntimeTerminalOutcome::Panicked
-pub query_runtime::observability::RuntimeTerminalOutcome::Succeeded
-impl query_runtime::observability::RuntimeTerminalOutcome
-pub const fn query_runtime::observability::RuntimeTerminalOutcome::failed(&query_runtime::observability::AttemptFailureSummary) -> Self
-pub fn query_runtime::observability::RuntimeTerminalOutcome::from_query_error(&query_planning::error::QueryError) -> Self
-pub const fn query_runtime::observability::RuntimeTerminalOutcome::stable_label(&self) -> &'static str
 pub enum query_runtime::observability::RuntimeTopologyRecord
 pub query_runtime::observability::RuntimeTopologyRecord::BarrierDefinition(query_runtime::observability::BarrierDefinitionRow)
 pub query_runtime::observability::RuntimeTopologyRecord::CompiledEdge(query_runtime::observability::CompiledEdgeRow)
@@ -1121,7 +1121,7 @@ pub query_runtime::observability::QueryAttemptReport::observation_lost_records: 
 pub query_runtime::observability::QueryAttemptReport::observation_retained_bytes: u64
 pub query_runtime::observability::QueryAttemptReport::observation_retained_records: u64
 pub query_runtime::observability::QueryAttemptReport::observation_truncated: bool
-pub query_runtime::observability::QueryAttemptReport::outcome: query_runtime::observability::RuntimeTerminalOutcome
+pub query_runtime::observability::QueryAttemptReport::outcome: query_runtime::observability::AttemptOutcome
 pub query_runtime::observability::QueryAttemptReport::primary_failure: core::option::Option<query_runtime::observability::AttemptFailureSummary>
 pub query_runtime::observability::QueryAttemptReport::query_id: core::option::Option<query_runtime::observability::AttemptQueryId>
 pub query_runtime::observability::QueryAttemptReport::resource_evidence: core::option::Option<query_runtime::observability::attempt_report::AttemptResourceEvidence>
@@ -1220,14 +1220,14 @@ pub struct query_runtime::observability::RuntimeObservationOwner
 impl query_runtime::observability::RuntimeObservationOwner
 pub fn query_runtime::observability::RuntimeObservationOwner::config(&self) -> query_runtime::observability::RuntimeObservationConfig
 pub fn query_runtime::observability::RuntimeObservationOwner::disabled() -> Self
-pub fn query_runtime::observability::RuntimeObservationOwner::finish_query(&self, core::option::Option<query_runtime::observability::RuntimeTerminalOutcome>) -> core::option::Option<query_runtime::observability::SealedRuntimeObservationSnapshot>
+pub fn query_runtime::observability::RuntimeObservationOwner::finish_query(&self, core::option::Option<query_runtime::observability::AttemptOutcome>) -> core::option::Option<query_runtime::observability::SealedRuntimeObservationSnapshot>
 pub fn query_runtime::observability::RuntimeObservationOwner::from_session(query_runtime::observability::RuntimeObservationSession) -> Self
 pub fn query_runtime::observability::RuntimeObservationOwner::handle(&self) -> query_runtime::observability::RuntimeObservationHandle
 pub fn query_runtime::observability::RuntimeObservationOwner::live_snapshot(&self) -> core::option::Option<query_runtime::observability::LiveRuntimeObservationSnapshot>
 pub fn query_runtime::observability::RuntimeObservationOwner::new(impl core::convert::Into<query_planning::correlation::QueryId>, core::option::Option<query_planning::correlation::TraceId>, query_runtime::observability::RuntimeObservationConfig) -> Self
 pub fn query_runtime::observability::RuntimeObservationOwner::query_id(&self) -> core::option::Option<&query_planning::correlation::QueryId>
 pub fn query_runtime::observability::RuntimeObservationOwner::register_seal_observer<F>(&self, F) where F: core::ops::function::Fn(query_runtime::observability::SealedRuntimeObservationSnapshot) + core::marker::Send + core::marker::Sync + 'static
-pub fn query_runtime::observability::RuntimeObservationOwner::seal(&self, query_runtime::observability::RuntimeTerminalOutcome) -> core::option::Option<query_runtime::observability::SealedRuntimeObservationSnapshot>
+pub fn query_runtime::observability::RuntimeObservationOwner::seal(&self, query_runtime::observability::AttemptOutcome) -> core::option::Option<query_runtime::observability::SealedRuntimeObservationSnapshot>
 pub fn query_runtime::observability::RuntimeObservationOwner::sealed_snapshot(&self) -> core::option::Option<query_runtime::observability::SealedRuntimeObservationSnapshot>
 pub fn query_runtime::observability::RuntimeObservationOwner::trace_id(&self) -> core::option::Option<&query_planning::correlation::TraceId>
 pub fn query_runtime::observability::RuntimeObservationOwner::with_clock(impl core::convert::Into<query_planning::correlation::QueryId>, core::option::Option<query_planning::correlation::TraceId>, query_runtime::observability::RuntimeObservationConfig, alloc::sync::Arc<dyn query_runtime::observability::clock::RuntimeObservationClock>) -> Self
@@ -1247,7 +1247,7 @@ pub fn query_runtime::observability::RuntimeObservationSession::record<F>(&self,
 pub fn query_runtime::observability::RuntimeObservationSession::record_for_plan<F>(&self, query_runtime::observability::PlanExecutionId, F) -> query_runtime::observability::RuntimeObservationRecordDisposition where F: core::ops::function::FnOnce() -> query_runtime::observability::RuntimeObservationPayload
 pub fn query_runtime::observability::RuntimeObservationSession::record_topology<F>(&self, query_runtime::observability::RuntimeObservationRecordClass, F) -> query_runtime::observability::RuntimeObservationRecordDisposition where F: core::ops::function::FnOnce() -> query_runtime::observability::RuntimeTopologyRecord
 pub fn query_runtime::observability::RuntimeObservationSession::record_with_context<F>(&self, query_runtime::observability::RuntimeEventContext, F) -> query_runtime::observability::RuntimeObservationRecordDisposition where F: core::ops::function::FnOnce() -> query_runtime::observability::RuntimeObservationPayload
-pub fn query_runtime::observability::RuntimeObservationSession::seal(&self, query_runtime::observability::RuntimeTerminalOutcome) -> core::option::Option<query_runtime::observability::SealedRuntimeObservationSnapshot>
+pub fn query_runtime::observability::RuntimeObservationSession::seal(&self, query_runtime::observability::AttemptOutcome) -> core::option::Option<query_runtime::observability::SealedRuntimeObservationSnapshot>
 pub fn query_runtime::observability::RuntimeObservationSession::sealed_snapshot(&self) -> core::option::Option<query_runtime::observability::SealedRuntimeObservationSnapshot>
 pub fn query_runtime::observability::RuntimeObservationSession::trace_id(&self) -> core::option::Option<&query_planning::correlation::TraceId>
 pub fn query_runtime::observability::RuntimeObservationSession::with_clock(impl core::convert::Into<query_planning::correlation::QueryId>, core::option::Option<query_planning::correlation::TraceId>, query_runtime::observability::RuntimeObservationConfig, alloc::sync::Arc<dyn query_runtime::observability::clock::RuntimeObservationClock>) -> Self
@@ -1293,7 +1293,7 @@ pub fn query_runtime::observability::RuntimePipelineEdgeId::fmt(&self, &mut core
 pub struct query_runtime::observability::RuntimePlanExecutionLifecycle
 impl query_runtime::observability::RuntimePlanExecutionLifecycle
 pub fn query_runtime::observability::RuntimePlanExecutionLifecycle::execution_scope(&self) -> query_runtime::observability::RuntimeExecutionObservationScope
-pub fn query_runtime::observability::RuntimePlanExecutionLifecycle::finish(self, query_runtime::observability::RuntimeTerminalOutcome)
+pub fn query_runtime::observability::RuntimePlanExecutionLifecycle::finish(self, query_runtime::observability::AttemptOutcome)
 pub fn query_runtime::observability::RuntimePlanExecutionLifecycle::from_handle(query_runtime::observability::RuntimeObservationHandle, query_runtime::observability::PlanExecutionId) -> Self
 pub fn query_runtime::observability::RuntimePlanExecutionLifecycle::from_owner(query_runtime::observability::RuntimeObservationOwner, query_runtime::observability::PlanExecutionId) -> Self
 pub fn query_runtime::observability::RuntimePlanExecutionLifecycle::handle(&self) -> query_runtime::observability::RuntimeObservationHandle
@@ -1312,7 +1312,7 @@ pub fn query_runtime::observability::RuntimePlanNodeId::fmt(&self, &mut core::fm
 pub struct query_runtime::observability::RuntimeQueryLifecycle
 impl query_runtime::observability::RuntimeQueryLifecycle
 pub fn query_runtime::observability::RuntimeQueryLifecycle::execution_scope(&self) -> query_runtime::observability::RuntimeExecutionObservationScope
-pub fn query_runtime::observability::RuntimeQueryLifecycle::finish(self, query_runtime::observability::RuntimeTerminalOutcome) -> core::option::Option<query_runtime::observability::SealedRuntimeObservationSnapshot>
+pub fn query_runtime::observability::RuntimeQueryLifecycle::finish(self, query_runtime::observability::AttemptOutcome) -> core::option::Option<query_runtime::observability::SealedRuntimeObservationSnapshot>
 pub fn query_runtime::observability::RuntimeQueryLifecycle::from_owner(query_runtime::observability::RuntimeObservationOwner, query_runtime::observability::PlanExecutionId) -> Self
 pub fn query_runtime::observability::RuntimeQueryLifecycle::handle(&self) -> query_runtime::observability::RuntimeObservationHandle
 pub fn query_runtime::observability::RuntimeQueryLifecycle::new(query_runtime::observability::RuntimeObservationSession, query_runtime::observability::PlanExecutionId) -> Self
@@ -1462,7 +1462,7 @@ pub query_runtime::observability::SealedAttemptProjection::health_transition: co
 pub query_runtime::observability::SealedAttemptProjection::native_fault_evidence_present: bool
 pub query_runtime::observability::SealedAttemptProjection::observation_degraded: bool
 pub query_runtime::observability::SealedAttemptProjection::observation_truncated: bool
-pub query_runtime::observability::SealedAttemptProjection::outcome: query_runtime::observability::RuntimeTerminalOutcome
+pub query_runtime::observability::SealedAttemptProjection::outcome: query_runtime::observability::AttemptOutcome
 pub query_runtime::observability::SealedAttemptProjection::resource_evidence_present: bool
 pub query_runtime::observability::SealedAttemptProjection::retry_advice: query_runtime::observability::AttemptRetryAdvice
 pub query_runtime::observability::SealedAttemptProjection::schema: &'static str

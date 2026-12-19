@@ -27,7 +27,7 @@ use super::{
     AdmissionController,
 };
 use crate::{
-    observability::{AdmissionLifecycleState, AdmissionRequestId, AttemptFaultIsolation, RuntimeTerminalOutcome},
+    observability::{AdmissionLifecycleState, AdmissionRequestId, AttemptFaultIsolation, AttemptOutcome},
     runtime::{DeviceLedger, deadline::mutex_lock_recovering_until, gpu::DeviceAdmissionHealth},
 };
 
@@ -617,12 +617,11 @@ pub(in crate::runtime::query_service) fn query_service_shutdown_timeout(
 pub(in crate::runtime::query_service) struct QueueSweep {
     /// The outcome is captured with the removed request. `finish` does not
     /// read the waiter-facing error, which the waiter may already have taken.
-    pub(in crate::runtime::query_service) expired: Vec<(AdmissionRequest, RuntimeTerminalOutcome)>,
+    pub(in crate::runtime::query_service) expired: Vec<(AdmissionRequest, AttemptOutcome)>,
     pub(in crate::runtime::query_service) cancelled: Vec<AdmissionRequest>,
     /// Health rejections also retain their lifecycle projection so waiter
     /// error consumption cannot suppress either terminal side effect.
-    pub(in crate::runtime::query_service) terminated:
-        Vec<(AdmissionRequest, RuntimeTerminalOutcome, AdmissionLifecycleState)>,
+    pub(in crate::runtime::query_service) terminated: Vec<(AdmissionRequest, AttemptOutcome, AdmissionLifecycleState)>,
 }
 
 impl QueueSweep {

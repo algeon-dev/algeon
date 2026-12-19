@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use algeon_datafusion::planner::NativeCapabilityCompiledGraphDiagnostics;
+use algeon::planner::NativeCapabilityCompiledGraphDiagnostics;
 use query_planning::contract_report::CapabilityDecisionRow;
 
 use super::{

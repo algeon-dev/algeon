@@ -8,14 +8,14 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
-#[cfg(any(test, feature = "test-hooks"))]
-use super::{AttemptReportProvider, RuntimeObservationFooter};
 use super::{
-    AttemptReportSealProvider, DeferredRuntimeObservationSeal, LiveRuntimeObservationSnapshot, QueryBoundaryKind,
-    QueryCleanupSealDelivery, QueryId, RuntimeObservationClock, RuntimeObservationConfig, RuntimeObservationHandle,
-    RuntimeObservationPayload, RuntimeObservationSealObserver, RuntimeObservationSession, RuntimeTerminalOutcome,
+    AttemptOutcome, AttemptReportSealProvider, DeferredRuntimeObservationSeal, LiveRuntimeObservationSnapshot,
+    QueryBoundaryKind, QueryCleanupSealDelivery, QueryId, RuntimeObservationClock, RuntimeObservationConfig,
+    RuntimeObservationHandle, RuntimeObservationPayload, RuntimeObservationSealObserver, RuntimeObservationSession,
     SealedRuntimeObservationSnapshot, TraceId,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+use super::{AttemptReportProvider, RuntimeObservationFooter};
 
 /// Cloneable shared ownership of one query observation session.
 ///
@@ -76,7 +76,7 @@ impl RuntimeObservationDeliveryGate {
 pub(super) enum RuntimeObservationOwnerLifecycleState {
     Open {
         cleanup_started: bool,
-        pending_outcome: Option<RuntimeTerminalOutcome>,
+        pending_outcome: Option<AttemptOutcome>,
     },
     Finishing {
         late_observers: Vec<RuntimeObservationSealObserver>,
@@ -224,7 +224,7 @@ impl RuntimeObservationOwner {
     }
 
     /// Fixes the first terminal and returns the shared sealed snapshot.
-    pub fn seal(&self, outcome: RuntimeTerminalOutcome) -> Option<SealedRuntimeObservationSnapshot> {
+    pub fn seal(&self, outcome: AttemptOutcome) -> Option<SealedRuntimeObservationSnapshot> {
         let outcome = loop {
             let mut lifecycle = self.lock_lifecycle();
             match &mut *lifecycle {
@@ -263,11 +263,11 @@ impl RuntimeObservationOwner {
     ///
     /// The first non-success outcome remains authoritative, so later cleanup or
     /// cancellation cannot reclassify an already structured native failure.
-    pub(crate) fn record_terminal_outcome(&self, outcome: RuntimeTerminalOutcome) {
+    pub(crate) fn record_terminal_outcome(&self, outcome: AttemptOutcome) {
         let mut lifecycle = self.lock_lifecycle();
         if let RuntimeObservationOwnerLifecycleState::Open { pending_outcome, .. } = &mut *lifecycle {
             *pending_outcome = Some(match pending_outcome.take() {
-                None | Some(RuntimeTerminalOutcome::Succeeded) => outcome,
+                None | Some(AttemptOutcome::Succeeded) => outcome,
                 Some(existing) => existing,
             });
         }
@@ -296,10 +296,7 @@ impl RuntimeObservationOwner {
 
     /// Seals after query-owned cleanup, using `fallback` only when execution
     /// never produced a more specific outcome.
-    pub(crate) fn finish_query_cleanup(
-        &self,
-        fallback: RuntimeTerminalOutcome,
-    ) -> Option<SealedRuntimeObservationSnapshot> {
+    pub(crate) fn finish_query_cleanup(&self, fallback: AttemptOutcome) -> Option<SealedRuntimeObservationSnapshot> {
         self.seal_query_cleanup(fallback).deliver()
     }
 
@@ -307,7 +304,7 @@ impl RuntimeObservationOwner {
     /// is published, returning the deferred observer delivery. Capacity release
     /// may proceed once this returns. [`QueryCleanupSealDelivery::deliver`] runs
     /// afterwards and never gates reuse.
-    pub(crate) fn seal_query_cleanup(&self, fallback: RuntimeTerminalOutcome) -> QueryCleanupSealDelivery {
+    pub(crate) fn seal_query_cleanup(&self, fallback: AttemptOutcome) -> QueryCleanupSealDelivery {
         self.seal_query_cleanup_with(CleanupSeal::Recorded { fallback: Some(fallback) })
     }
 
@@ -372,7 +369,7 @@ impl RuntimeObservationOwner {
     /// lifecycle. Their observation still seals, and its terminal field stays
     /// absent. The seal does not synthesize an engine attempt outcome from
     /// delivery data.
-    pub fn finish_query(&self, outcome: Option<RuntimeTerminalOutcome>) -> Option<SealedRuntimeObservationSnapshot> {
+    pub fn finish_query(&self, outcome: Option<AttemptOutcome>) -> Option<SealedRuntimeObservationSnapshot> {
         match outcome {
             Some(outcome) => {
                 self.record_terminal_outcome(outcome.clone());
@@ -425,12 +422,12 @@ impl RuntimeObservationOwner {
 
     fn finish_owner_terminal<F>(
         &self,
-        outcome: Option<RuntimeTerminalOutcome>,
+        outcome: Option<AttemptOutcome>,
         attempt_report: Option<AttemptReportSealProvider>,
         before_seal: F,
     ) -> Option<SealedRuntimeObservationSnapshot>
     where
-        F: FnOnce(Option<&RuntimeTerminalOutcome>),
+        F: FnOnce(Option<&AttemptOutcome>),
     {
         let deferred = self.seal_owner_terminal(outcome, attempt_report, before_seal);
         self.complete_observer_delivery(deferred)
@@ -438,12 +435,12 @@ impl RuntimeObservationOwner {
 
     fn seal_owner_terminal<F>(
         &self,
-        outcome: Option<RuntimeTerminalOutcome>,
+        outcome: Option<AttemptOutcome>,
         attempt_report: Option<AttemptReportSealProvider>,
         before_seal: F,
     ) -> DeferredRuntimeObservationSeal
     where
-        F: FnOnce(Option<&RuntimeTerminalOutcome>),
+        F: FnOnce(Option<&AttemptOutcome>),
     {
         let finishing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             before_seal(outcome.as_ref());
@@ -456,7 +453,7 @@ impl RuntimeObservationOwner {
             Ok(deferred) => deferred,
             Err(panic) => {
                 self.handle().mark_degraded();
-                let deferred = self.session.seal_deferred(Some(RuntimeTerminalOutcome::Panicked), None);
+                let deferred = self.session.seal_deferred(Some(AttemptOutcome::Panicked), None);
                 let _ = self.complete_observer_delivery(deferred);
                 std::panic::resume_unwind(panic);
             },
@@ -524,15 +521,15 @@ impl Default for RuntimeObservationOwner {
 enum CleanupSeal {
     /// A recorded pending outcome wins over `fallback`; the report, if any,
     /// comes from the owner's construction-time provider.
-    Recorded { fallback: Option<RuntimeTerminalOutcome> },
+    Recorded { fallback: Option<AttemptOutcome> },
 }
 
-fn query_terminal_boundary(outcome: &RuntimeTerminalOutcome) -> QueryBoundaryKind {
+fn query_terminal_boundary(outcome: &AttemptOutcome) -> QueryBoundaryKind {
     match outcome {
-        RuntimeTerminalOutcome::Succeeded => QueryBoundaryKind::Succeeded,
-        RuntimeTerminalOutcome::Failed { .. } => QueryBoundaryKind::Failed,
-        RuntimeTerminalOutcome::Cancelled => QueryBoundaryKind::Cancelled,
-        RuntimeTerminalOutcome::Dropped => QueryBoundaryKind::Dropped,
-        RuntimeTerminalOutcome::Panicked => QueryBoundaryKind::Panicked,
+        AttemptOutcome::Succeeded => QueryBoundaryKind::Succeeded,
+        AttemptOutcome::Failed { .. } => QueryBoundaryKind::Failed,
+        AttemptOutcome::Cancelled => QueryBoundaryKind::Cancelled,
+        AttemptOutcome::Dropped => QueryBoundaryKind::Dropped,
+        AttemptOutcome::Panicked => QueryBoundaryKind::Panicked,
     }
 }

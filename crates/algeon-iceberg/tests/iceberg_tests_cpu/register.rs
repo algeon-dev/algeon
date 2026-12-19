@@ -1,6 +1,6 @@
 use std::{fs, net::TcpListener, sync::Arc};
 
-use algeon_datafusion::{
+use algeon::{
     error::ErrorCode,
     server::{ALGEON_SERVER_CONFIG_FILE_ENV, LoadedServerConfig, ServerConfig},
 };

@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, fmt, sync::Arc};
 
-use algeon_datafusion::{
+use algeon::{
     error::{ErrorCode, Result},
     native_exec::S3SourceStorageProfile,
     server::{
