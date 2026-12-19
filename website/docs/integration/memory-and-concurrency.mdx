@@ -5,6 +5,10 @@ description: Size a per-query GPU grant, account for host staging and decide how
 
 # Memory and Concurrency
 
+A **grant** is the GPU memory budget for one query attempt. Increasing
+the number of active slots reduces the default budget per attempt, even
+when other slots are idle.
+
 ## Calculate a default grant
 
 Suppose GPU 0 has 52 GiB of managed capacity after reserves. Set aside 4 GiB
@@ -25,12 +29,12 @@ for frozen data, reserves and worker requirements.
 
 ## Read the ledger and the peak
 
-If a 24 GiB grant currently holds 3 GiB and previously held 9 GiB at its
-peak, the ledger still commits 24 GiB. Compare `query_grant_bytes` with
-`allocator_high_water_bytes` in [execution statistics](./observability.mdx).
-The allocator peak spans the attempt's allocation domain. Resident dataframe
-peaks, CUDA pool reservations and device-wide free memory measure different
-things.
+Suppose a query has a 24 GiB grant and currently uses 3 GiB after peaking
+at 9 GiB. The device ledger still commits 24 GiB. In the
+[execution statistics](./observability.mdx), `query_grant_bytes` shows
+24 GiB and `allocator_high_water_bytes` shows 9 GiB. The latter covers the
+attempt's allocations. Use [device telemetry](./observability.mdx#backend-diagnostics)
+to check pool reservations or device-wide free memory.
 
 - For a query that needs more than 24 GiB, reduce simultaneous live input or
   adjust `default_query_limit_bytes` within capacity. Rust can request a cap
@@ -53,7 +57,7 @@ Neither host budget increases the GPU grant.
 
 ## Bound waiting
 
-Planning takes no grant. The first poll of native work requests admission.
+The first poll of a native stream requests admission.
 With both slots occupied, a third compatible request waits in FIFO order.
 By default up to 64 attempts may queue for up to 30 seconds each. A full
 queue or expired wait returns `service_overloaded`. Read results to EOF

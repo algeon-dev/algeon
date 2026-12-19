@@ -5,15 +5,19 @@ description: Choose whether DataFusion may keep CPU operators and how to combine
 
 # Execution Modes
 
-Set the mode on the Rust backend before installing sessions, or on the server
-before startup. Check the running mode with `SELECT * FROM algeon_version()`.
-Flight SQL rejects `SET` and `RESET`.
+| Goal | Rust mode | Server value |
+| --- | --- | --- |
+| Reject plans with any DataFusion CPU operators | `NativeRequired` (default) | `native_required` |
+| Use the GPU where possible and allow mixed or CPU-only plans | `NativePreferred` | `native_preferred` |
+| Run relational SQL on the CPU and only explicit GPU functions on the GPU | `FunctionsOnly` | `functions_only` |
 
-| `AlgeonGpuExecutionMode` | TOML under `[native]` | Environment | Completed plan |
-| --- | --- | --- | --- |
-| `NativeRequired` (default) | `execution_mode = "native_required"` | `ALGEON_SERVER_NATIVE_EXECUTION_MODE=native_required` | Reject any remaining DataFusion CPU execution operators. |
-| `NativePreferred` | `execution_mode = "native_preferred"` | `ALGEON_SERVER_NATIVE_EXECUTION_MODE=native_preferred` | Select supported GPU work and keep unsupported or unselected parts on the CPU. A CPU-only plan is possible. |
-| `FunctionsOnly` | `execution_mode = "functions_only"` | `ALGEON_SERVER_NATIVE_EXECUTION_MODE=functions_only` | DataFusion runs relational SQL on the CPU. Only explicit GPU functions execute on the GPU. |
+In Rust, pass an `AlgeonGpuExecutionMode` to `with_execution_mode` before
+building the backend. For Flight SQL, set `execution_mode` under `[native]`
+in [server.toml](../reference/server-configuration.mdx#execution-mode) or set
+`ALGEON_SERVER_NATIVE_EXECUTION_MODE` before startup. Flight SQL rejects
+`SET` and `RESET`.
+
+Run `SELECT * FROM algeon_version()` to check the active mode.
 
 ## Partitioning and fallback
 
@@ -57,14 +61,12 @@ SELECT * FROM gpu_validate_call(
 )
 ```
 
-The first statement accepts a subquery directly. The second checks the
-schema of a registered table or view and the options without reading rows.
-Skip creating a view if the registered name already has the required columns
-or if you only need to execute the subquery. For filters, joins, aliases or
-CTEs, validate a view of the derived relation or check the whole SQL with
-`EXPLAIN GPU` on Flight or `validate_query` in Rust.
-[Function discovery](../guides/gpu-udtf-discovery.mdx) covers registration
-and availability.
+- **Execute a subquery** by passing it directly to `cugraph_pagerank`.
+- **Check a function call** with [`gpu_validate_call`](../guides/gpu-udtf-discovery.mdx).
+  It checks options and a registered table or view's schema without reading
+  rows. Register a view if the input depends on a filter, join or CTE.
+- **Check the whole query** with `EXPLAIN GPU` over Flight SQL or
+  `validate_query` in Rust. Both accept the original SQL.
 
 DataFusion can feed a GPU function, process its Arrow output and feed another
 GPU function. Each CPU-to-GPU input crosses a

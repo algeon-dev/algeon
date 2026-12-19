@@ -6,36 +6,29 @@ description: Configure Flight SQL server settings in TOML and override individua
 
 # Server Configuration
 
-Configure the Flight SQL server by TOML table. For an embedded Rust service, see
-[DataFusion Session](../integration/datafusion-session.mdx).
+<span id="minimal-gpu-server" />
 
-| Component            | Configure with                                  | Settings                                                               |
-|----------------------|-------------------------------------------------|------------------------------------------------------------------------|
-| Flight SQL process   | `ServerConfig`, TOML, and environment variables | Listen address, admission, auth, TLS, startup SQL, and retention       |
-| Embedded GPU backend | `AlgeonGpuBackend::builder()`                   | Device ownership, capacity, queues, and execution mode                 |
-| DataFusion session   | `SessionConfig`                                 | Standard DataFusion behavior (catalogs, batch size, target partitions) |
+For a working `server.toml` and startup checks, see
+[Server Deployment](../integration/server-deployment.mdx). To configure
+an embedded application, use the [Rust backend builder](../integration/datafusion-session.mdx#admission-configuration).
 
-The server starts with built-in defaults, applies the TOML file specified by
-`--config` or `ALGEON_SERVER_CONFIG_FILE`, then applies environment overrides.
+The server applies defaults, then the TOML file, then environment overrides.
+`--config` takes precedence over `ALGEON_SERVER_CONFIG_FILE`.
 
-To override a string, integer or boolean, prefix its TOML path with
-`ALGEON_SERVER_`, capitalize the path and replace dots with underscores.
-For example, `native.execution_mode` becomes `ALGEON_SERVER_NATIVE_EXECUTION_MODE`.
-Set these arrays in TOML only:
-`[[admission.device_profiles]]`, `[[iceberg.catalogs]]` and
-`[[auth.mode.users]]`.
+- For scalar settings, uppercase the TOML path, replace dots with underscores
+  and prepend `ALGEON_SERVER_`. For example, `native.execution_mode` becomes
+  `ALGEON_SERVER_NATIVE_EXECUTION_MODE`.
+- Set `[[admission.device_profiles]]`, `[[iceberg.catalogs]]` and
+  `[[auth.mode.users]]` in TOML only.
+- Set [DataFusion session options](#datafusion-session-configuration) with
+  `DATAFUSION_*` before startup.
 
 An unknown TOML field or `ALGEON_SERVER_*` variable stops startup with
 `invalid_configuration`. The error lists valid keys for the table or suggests
 the closest matching variable, if one exists.
 
-Two variables have no TOML location because they apply before the file is
-read: `ALGEON_SERVER_CONFIG_FILE` and `ALGEON_SERVER_LOG` (default `info`).
-
-<span id="minimal-gpu-server" />
-
-For a loopback server, startup checks and shutdown, see
-[Server Deployment](../integration/server-deployment.mdx).
+`ALGEON_SERVER_CONFIG_FILE` and `ALGEON_SERVER_LOG` (default `info`) apply
+before the server reads TOML and have no corresponding file keys.
 
 ## Complete example {/* #complete-example */}
 

@@ -1,6 +1,6 @@
 ---
 sidebar_position: 9
-description: Match an attempt to its Flight SQL statistics, inspect runtime artifacts and distinguish per-query evidence from backend diagnostics.
+description: Find a query by ID, check its execution and diagnose missing statistics.
 ---
 
 # Observability
@@ -19,11 +19,10 @@ with the request before releasing the result to another task.
 
 ## Flight SQL query statistics {/* #query-stats */}
 
-After the [Flight quickstart](./flight-sql-server.mdx#quickstart) consumes
-the four PageRank rows, it uses `GetQueryStatsSummary` to resolve the unique
-`tag` to `query_id`. Keep the ID, then run this in the same Python process
-using the `stats` helper from that example. If the ID check failed, skip
-this step and [check capture](#failures-and-missing-evidence).
+Continue in the Python session from [Verify this execution](./flight-sql-server.mdx#verify-this-execution).
+The example below uses the `stats` helper and the `query_id` you looked up
+with `tag`. If the ID check failed, [check capture](#failures-and-missing-evidence)
+first.
 
 ```python
 import csv
@@ -41,16 +40,18 @@ for section in details.split("\n\n"):
             print(row["runtime_outcome"], row["output_rows"])
 ```
 
-The assertions describe the default image with a complete capture.
-`GetQueryStatsSummary` returns header and trailer lines, including attempt
-labels when present. In `GetQueryStats`, `[planning]` explains selection
-and `[execution]` contains observed work. Check `runtime_outcome` and
-`output_rows` for the native fragment. Compare with the rows actually
-received, especially when a CPU operator consumes a GPU result.
-Several records can describe the same output. Summing their row counts
-can double-count the result.
-[Connect the plan to an execution](../design/native-lowering.mdx#connect-the-plan-to-an-execution)
-maps tasks, memory and cleanup fields.
+On the default image with capture enabled, expect `succeeded 4`. You may
+see this more than once. Several records can describe the same output, so
+summing their row counts can double-count rows.
+
+- `GetQueryStatsSummary` returns the header and trailer, including attempt
+  fields when available.
+- `GetQueryStats` adds the plan selection in `[planning]` and observed work in
+  `[execution]`. Compare the native fragment's row count with the rows the
+  client received. A CPU operator can change the count after GPU execution.
+
+See [Connect the plan to an execution](../design/native-lowering.mdx#connect-the-plan-to-an-execution)
+for task, memory and cleanup fields.
 
 ### Pick the right ID
 

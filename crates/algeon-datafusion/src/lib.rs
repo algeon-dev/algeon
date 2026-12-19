@@ -2,20 +2,17 @@
 //!
 //! ## Entry points
 //!
-//! | Step | Type | Module |
-//! | --- | --- | --- |
-//! | Build one backend per process | [`AlgeonGpuBackend`] | [`backend`] |
-//! | Create or customize a session | [`AlgeonGpuBackend::session`], [`AlgeonGpuBackend::session_builder`], [`AlgeonGpuBackend::install_on`] | [`session`] |
-//! | Collect or stream SQL and DataFrames | [`AlgeonGpuBackend::sql`], [`AlgeonGpuBackend::dataframe`] | [`query`] |
-//! | Inspect a failure and its recovery evidence | [`QueryFailure`], [`QueryResult`] | [`error`] |
-//! | Control planning and execution separately | [`AlgeonAttempt`] | [`attempt`] |
-//!
-//! The backend builder fixes the device envelope at construction. Each
-//! attempt plans and executes one query, then publishes a terminal report
-//! through [`AlgeonAttempt::completion`]. Under
-//! [`AlgeonGpuExecutionMode::NativeRequired`]
-//! the optimizer rejects a completed plan that still executes DataFusion CPU
-//! operators.
+//! | Task | API |
+//! | --- | --- |
+//! | Configure one backend per process | [`AlgeonGpuBackend::builder`] |
+//! | Run relational SQL | [`AlgeonGpuBackend::session`], [`AlgeonGpuBackend::sql`] |
+//! | Register GPU functions | [`AlgeonGpuBackend::session_builder`] |
+//! | Use your DataFusion builder | [`AlgeonGpuBackend::install_on`] |
+//! | Run an existing DataFrame | [`AlgeonGpuBackend::dataframe`] |
+//! | Read results and the final report | [`Query::collect`] or [`Query::stream`] and [`QueryStream::finish`] |
+//! | Decide whether to retry | [`QueryFailure::retry_advice`] |
+//! | Inspect the plan or cancel during planning | [`AlgeonGpuBackend::begin_attempt`] |
+//! | Shut down on Tokio | [`AlgeonGpuBackend::close_and_wait_async`] |
 //!
 //! ## Other modules
 //!
@@ -29,22 +26,18 @@
 //!
 //! ## Features
 //!
-//! The table under Dependencies lists what each feature adds and the native
-//! libraries it links. With a feature disabled:
+//! See [Dependencies](#dependencies) for the native libraries each feature
+//! needs. Disabling a feature has the following effects.
 //!
-//! - `cugraph`: cuGraph table functions fail closed with a typed capability
-//!   error.
-//! - `cuvs`, `cuml`: the SQL family stays discoverable and execution fails
-//!   before input staging.
-//! - `nvml`: device telemetry reports `FeatureDisabled` for NVML and leaves
-//!   the NVML values `None`. CUDA telemetry, admission and memory accounting
-//!   do not change.
-//! - `server`: the `server` module is absent.
+//! - Without `cugraph`, graph functions return a typed capability error.
+//! - Without `cuvs` or `cuml`, registered functions in that family remain
+//!   discoverable but fail before staging input.
+//! - Without `nvml`, device telemetry reports `FeatureDisabled` and leaves
+//!   NVML values unset. CUDA telemetry and admission are unchanged.
+//! - Without `server`, the `server` module is absent.
 //!
-//! `bench-support` and `qualification` serve tooling in the Algeon repository.
-//! The first adds application and test support outside the embedded and
-//! server report contract; the second closes admission on one live device
-//! ledger for the multi-GPU validation tool.
+//! Repository tools use `bench-support` for benchmarks and tests, and
+//! `qualification` to close admission on one GPU during multi-GPU validation.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(missing_docs)]

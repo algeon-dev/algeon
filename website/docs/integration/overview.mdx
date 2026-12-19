@@ -6,30 +6,24 @@ description: Run your first GPU query from Rust or Flight SQL and verify the res
 
 # Integration
 
-| Where you're starting | First query | What to check |
-| --- | --- | --- |
-| Rust application | [Aggregate four orders](./datafusion-session.mdx#quickstart) | North 150, South 80 and a successful native attempt |
-| Python or SQL client | [Start Flight SQL and run PageRank](./flight-sql-server.mdx) | Four vertices with scores and the execution summary |
-| Running server | [Connect with ADBC](./flight-sql-server.mdx#connect-with-adbc) | Read a result, check the server version and find available functions |
+- [Run a Parquet query in Rust](./datafusion-session.mdx#quickstart). Sum four orders and check both regional totals.
+- [Run PageRank over Flight SQL](./flight-sql-server.mdx). Start a local server or [connect to an existing one](./flight-sql-server.mdx#connect-with-adbc).
+- [Deploy a shared server](./server-deployment.mdx) and verify access to your data.
 
-## Verify a query {/* #common-flow */}
+## Did the query run on the GPU? {/* #common-flow */}
 
-1. For GPU functions, [check availability](../guides/gpu-udtf-discovery.mdx)
-   with `gpu_list_functions()` in your session.
-2. [Check the plan](./gpu-coverage-validation.mdx) with `validate_query`
-   in Rust or `EXPLAIN GPU` over Flight SQL. The default
-   [execution mode](./execution-modes.mdx) rejects remaining DataFusion CPU operators.
-3. Execute the original query, read all batches and inspect
-   [that attempt's report or statistics](./observability.mdx). A plan
-   alone cannot tell you whether admission or execution succeeded.
+| Question | Where to look |
+| --- | --- |
+| Can I call this GPU function? | Check `available` and `unavailable_reason` in [`gpu_list_functions()`](../guides/gpu-udtf-discovery.mdx). |
+| Will any operators run on the CPU? | Inspect the [plan](./gpu-coverage-validation.mdx) with Rust's `validate_query` or Flight SQL's `EXPLAIN GPU`. The default [execution mode](./execution-modes.mdx) rejects DataFusion CPU operators. |
+| What actually ran? | Read the results to the end, then check the execution path and outcome in the [Rust report or Flight SQL statistics](./observability.mdx). |
 
-## Next steps
+## Use your own data and settings {/* #next-steps */}
 
 - Register [Parquet](./data-sources.mdx#parquet) or [S3](./data-sources.mdx#s3) data.
 - <span id="iceberg-support" /><span id="iceberg-rejections" />Connect
   [Iceberg catalogs](./data-sources.mdx#iceberg-support) or look up a
   [rejected table feature](./data-sources.mdx#iceberg-rejections).
-- [Deploy a server](./server-deployment.mdx), size
-  [memory and concurrency](./memory-and-concurrency.mdx) or look up
+- Set [memory and concurrency limits](./memory-and-concurrency.mdx) or look up
   [server settings](../reference/server-configuration.mdx).
 - [Handle a failure](./handling-errors.mdx) and decide whether it is safe to resubmit.

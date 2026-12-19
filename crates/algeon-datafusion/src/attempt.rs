@@ -1,23 +1,23 @@
-//! Explicit execution-attempt adapter boundary.
+//! Plan and execute one query with explicit control over cancellation and reporting.
 //!
-//! An [`AlgeonAttempt`] transitions across defined lifecycle phases: beginning in
-//! an admitted or rejected state, planning at most once into a result stream, and
-//! sealing with an immutable [`QueryAttemptReport`]. Disposition tracking is
-//! owned by the runtime, recording whether planning succeeded and how execution
-//! terminated. [`AttemptDisposition`] remains distinct from plan-time coverage
-//! to prevent runtime dependency on DataFusion adapter types. `Unplanned`
-//! identifies lifecycle termination prior to plan completion rather than
-//! physical plan structure. The adapter translates completed [`crate::planner::FinalPlanDisposition`]
-//! values directly into [`AttemptDisposition`] (`DataFusion` to `CpuFallback`,
-//! `Mixed` to `PartialNative`, `Native` to `Native`). When planning fails, the attempt
-//! seals as `Unplanned` without an assigned plan disposition.
+//! For ordinary SQL, start with [`AlgeonGpuBackend::sql`]. Use
+//! [`AlgeonGpuBackend::begin_attempt`] to inspect the plan, cancel during
+//! planning or register a report observer.
 //!
-//! Attempt numbering, admission grants, lifecycle transitions, and report sealing
-//! are governed by the query runtime
-//! (`website/docs/design/admission.mdx#from-capability-validation-to-admission`).
-//! This module projects DataFusion planning and stream events onto `AttemptOwner`
-//! commits. The owner records the first terminal commit and ignores subsequent
-//! attempts; individual execution paths commit the specific outcome observed.
+//! 1. Get [`AlgeonAttempt::completion`] before planning so you can read the
+//!    report even if planning fails.
+//! 2. Run [`AlgeonAttempt::sql`] or inspect the output of [`AlgeonAttempt::plan_sql`]
+//!    and pass it to [`AlgeonAttempt::execute_physical_plan`].
+//! 3. Read the stream to the end or drop it, then await completion.
+//!
+//! Starting an attempt does not reserve GPU memory. The first native stream
+//! requests [admission](https://algeon.dev/design/admission#from-capability-validation-to-admission)
+//! when polled. All native fragments in the attempt share one grant.
+//!
+//! [`QueryAttemptReport`] records the plan's [`AttemptDisposition`] separately
+//! from the execution outcome. A DataFusion plan maps to `CpuFallback`, a mixed
+//! plan to `PartialNative` and a native plan to `Native`. If the attempt ends
+//! before planning completes, the disposition is `Unplanned`.
 
 use std::{
     any::Any,
@@ -98,12 +98,8 @@ pub struct AttemptOptions {
     /// Optional opaque distributed-trace correlation copied into attempt
     /// observation and the terminal report.
     pub trace_context: Option<String>,
-    /// Invocation-owner deadline in the current process's monotonic
-    /// [`Instant`] clock domain.
-    ///
-    /// Represents local process monotonic time rather than wall-clock or wire
-    /// timestamps. Invocations originating remotely must convert incoming
-    /// deadlines prior to beginning the attempt.
+    /// Deadline on this process's monotonic clock. Convert remote deadlines
+    /// to a local [`Instant`] before starting the attempt.
     pub deadline: Option<Instant>,
     /// Query-local runtime observation retention policy.
     pub observation: RuntimeObservationConfig,
@@ -277,14 +273,11 @@ impl InvocationAttempt {
     }
 }
 
-/// Owner of one adapter invocation attempt.
+/// One query attempt. You can inspect a plan before starting its result stream.
 ///
-/// One attempt executes one invocation into one result stream. The
-/// terminalization authority moves into that stream when execution begins;
-/// until then the attempt itself commits planning outcomes. A second
-/// [`sql`](Self::sql), [`execute_dataframe`](Self::execute_dataframe), or
-/// [`execute_physical_plan`](Self::execute_physical_plan) call finds no
-/// authority left and returns an error without executing again.
+/// Call [`Self::sql`], [`Self::execute_dataframe`] or [`Self::execute_physical_plan`]
+/// once. A second execution returns an error. Once the stream starts, it
+/// determines the final outcome.
 pub struct AlgeonAttempt {
     /// `Some` while this object still holds the terminalization authority.
     /// `take_owner` moves it into the result stream; afterwards every
@@ -311,16 +304,14 @@ impl std::fmt::Debug for AlgeonAttempt {
 }
 
 impl AlgeonGpuBackend {
-    /// Begins an attempt after validating opaque caller correlation fields.
+    /// Starts an attempt after validating the query ID and trace context.
+    /// Obtain [`AlgeonAttempt::completion`] before planning to retain the report.
     pub fn begin_attempt(&self, options: AttemptOptions) -> Result<AlgeonAttempt> {
         self.begin_attempt_with_cap(options, None)
     }
 
-    /// Begins an attempt that requests an explicit immutable query memory cap.
-    ///
-    /// The specified cap passes via the attempt-bound admission ticket into
-    /// query-service admission. If available memory cannot accommodate the cap,
-    /// admission rejects the request without downsizing.
+    /// Starts an attempt with a fixed GPU memory cap in bytes.
+    /// Admission must grant the full amount or reject the request.
     pub fn begin_attempt_with_query_cap_bytes(
         &self,
         options: AttemptOptions,
@@ -337,9 +328,8 @@ impl AlgeonGpuBackend {
         AlgeonAttempt::begin(self.session_capability(), options, query_cap_bytes)
     }
 
-    /// Removes and returns up to `max` reports whose completion receivers were
-    /// dropped before publication. Removed reports are cleared from the queue; the
-    /// backend retains no copy.
+    /// Removes up to `max` reports that had no receiver at publication.
+    /// The backend keeps no copy in the queue.
     pub fn take_abandoned_attempt_reports(&self, max: usize) -> Vec<Arc<QueryAttemptReport>> {
         self.session_capability().take_abandoned_attempt_reports(max)
     }
@@ -403,17 +393,13 @@ impl AlgeonAttempt {
         self.state.handle.attempt_id()
     }
 
-    /// Returns an independent counted receiver for this attempt's immutable terminal report.
+    /// Returns a future for the final report. Obtain it before planning to
+    /// cover planning failures, cancellation, stream errors and normal EOF.
     ///
-    /// Each call mints a distinct counted receiver. Receivers do not hold GPU
-    /// leases or delay resource cleanup. To observe terminal reports reliably across
-    /// all outcomes (planning failures, cancellation, stream errors, or normal EOF),
-    /// callers should obtain a receiver before planning starts and retain it until publication.
-    ///
-    /// When terminal publication occurs with zero active counted receivers, the sealed
-    /// report is routed best-effort to the backend's configured abandoned-report queue.
-    /// Receivers created after publication can still read the immutable report, but
-    /// do not retrieve an already-routed abandoned report.
+    /// Each receiver is independent and holds no GPU resources. If no receiver
+    /// remains when the report is published, the backend tries to queue it
+    /// for [`AlgeonGpuBackend::take_abandoned_attempt_reports`]. A later
+    /// receiver can still read the report without removing the queued copy.
     pub fn completion(&self) -> AttemptCompletion {
         self.completion_factory.completion()
     }
@@ -451,13 +437,9 @@ impl AlgeonAttempt {
         self.invocation.planning_diagnostics()
     }
 
-    /// Registers a read-only observer of the immutable report produced at the
-    /// attempt's sole observation seal point.
-    ///
-    /// The observer has no terminalization authority. The attempt owner
-    /// publishes the report before it delivers its sealed observation. The
-    /// callback can thus retain the exact completed report together with the
-    /// snapshot that embeds it, without a detached completion task.
+    /// Calls `observer` with the final report and observation snapshot after
+    /// report publication. Use it to retain both without spawning a task to
+    /// await completion. The observer cannot change the outcome.
     pub fn register_sealed_report_observer<F>(&self, observer: F)
     where F: Fn(Option<Arc<QueryAttemptReport>>, SealedRuntimeObservationSnapshot) + Send + Sync + 'static {
         self.register_sealed_execution_observer(move |report, snapshot, _native_execution| observer(report, snapshot));
@@ -566,11 +548,10 @@ impl AlgeonAttempt {
         Err(DataFusionError::from(error))
     }
 
-    /// Plans SQL in a fresh invocation-local session state.
+    /// Builds a physical plan for [`Self::execute_physical_plan`].
     ///
-    /// DataFusion executes a CTAS input while planning the statement; that
-    /// execution admits under this attempt and shares the grant with the
-    /// statement's result, which [`Self::execute_physical_plan`] runs.
+    /// DataFusion runs the input of `CREATE TABLE AS SELECT` during planning.
+    /// Any GPU work for that input shares the attempt's grant with the result.
     pub fn plan_sql<'a>(
         &'a self,
         ctx: &'a SessionContext,
@@ -585,7 +566,7 @@ impl AlgeonAttempt {
         })
     }
 
-    /// Plans and executes SQL in this attempt's single invocation.
+    /// Plans SQL and starts the result stream for this attempt.
     pub fn sql<'a>(
         &'a self,
         ctx: &'a SessionContext,
@@ -594,10 +575,8 @@ impl AlgeonAttempt {
         self.plan_sql(ctx, sql).map(move |plan| plan.and_then(|plan| self.execute_physical_plan(plan, ctx)))
     }
 
-    /// Plans and executes an existing `DataFrame` in this attempt's single
-    /// invocation. The frame's logical plan is replanned inside the
-    /// invocation-local session state so native fragments bind this attempt's
-    /// admission handle.
+    /// Replans the DataFrame in this attempt's session state so all native
+    /// fragments use the same admission request.
     pub async fn execute_dataframe(&self, df: DataFrame) -> DataFusionResult<AttemptStream> {
         let (state, logical) = df.into_parts();
         self.execute_logical(state, logical).await
@@ -616,8 +595,7 @@ impl AlgeonAttempt {
         self.start_stream(plan, invocation.task_ctx())
     }
 
-    /// Executes an already-optimized physical plan in this attempt's single
-    /// invocation.
+    /// Starts the result stream for an optimized physical plan.
     pub fn execute_physical_plan(
         &self,
         plan: Arc<dyn ExecutionPlan>,
@@ -844,11 +822,10 @@ fn commit_adapter_error(owner: &AttemptOwner, error: &Error) {
     }
 }
 
-/// Result stream that commits the attempt at EOF, error, cancellation, drop, or panic.
-///
-/// The stream owns the attempt's terminalization authority: success is terminal
-/// at EOF, while errors, drop, or panic commit terminal failure. Dropping the
-/// stream requests cooperative cancellation without blocking the executor thread.
+/// The result stream for one attempt. Reading to EOF records success.
+/// An error, cancellation, panic or early drop ends the attempt.
+/// Dropping an unfinished stream requests cancellation without blocking
+/// the executor thread.
 pub struct AttemptStream {
     /// Kept only until the wrapper commits its terminal outcome. Dropping it
     /// releases no grant: the attempt's terminal commit does that.

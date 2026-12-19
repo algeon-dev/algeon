@@ -1,9 +1,9 @@
-//! Process-scoped GPU backend facade for embedded DataFusion sessions.
+//! Share one GPU backend across DataFusion sessions.
 //!
-//! Build one backend with [`AlgeonGpuBackend::builder`], install it on
-//! caller-owned session builders, and close it explicitly with
-//! [`AlgeonGpuBackend::close_and_wait`] or
-//! [`AlgeonGpuBackend::close_and_wait_async`].
+//! Start with [`AlgeonGpuBackend::builder`], create a
+//! [session](AlgeonGpuBackend::session) and run [SQL](AlgeonGpuBackend::sql).
+//! At service shutdown, await [`AlgeonGpuBackend::close_and_wait_async`]
+//! or use [`AlgeonGpuBackend::close_and_wait`] on a synchronous thread.
 
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard};
@@ -27,12 +27,7 @@ use query_runtime::runtime::{
     GpuBackendConfig, GpuBackendCore, GpuBackendSession, QueryExecutionConfig, QueueBounds, ValidatedGpuBackendConfig,
     probe_device_capacity,
 };
-/// Canonical device profile bound to an explicit process-scoped GPU memory
-/// ownership promise.
-///
-/// Re-exports runtime-owned device construction types under application-facing
-/// names. They share type identity with runtime definitions without introducing
-/// adapter-specific defaults or separate validation.
+/// Device settings shared with the query runtime.
 pub use query_runtime::{
     runtime::GpuBackendDeviceConfig as AlgeonGpuDeviceConfig,
     runtime::GpuBackendDeviceInstallationBounds as AlgeonGpuDeviceInstallationBounds,
@@ -54,23 +49,16 @@ use crate::{
     session::{AlgeonSessionStateBuilderExt, SessionBuilder, installed_algeon_native_optimizer_config},
 };
 
-/// Process-scoped native GPU backend shared by one or more DataFusion sessions.
+/// The GPU backend shared by all DataFusion sessions in a process.
 ///
-/// Cloning a backend yields another shared handle to the same backend generation.
-/// When any clone signals close, all clones and installed sessions observe backend
-/// closure immediately.
+/// Clone the handle to share it across requests. Closing any clone stops
+/// new attempts and admissions for every session. Work that already holds
+/// a permit can finish. Published reports and snapshots remain readable.
 ///
-/// Installed [`SessionState`] instances retain only a session capability that
-/// cannot extend GPU resource ownership. An idle [`datafusion::prelude::SessionContext`]
-/// does not hold an active lease and does not need to be dropped before closing the backend.
-/// Once closing begins, new attempts and admissions are rejected fail-closed, while
-/// active attempts complete or terminate according to contract. Published attempt reports
-/// and observation snapshots remain readable after GPU resources have achieved quiescence.
-///
-/// Dropping the last owning backend handle signals close without waiting for
-/// quiescence and cannot report a timeout or cleanup failure. The process
-/// owner should explicitly wait through [`Self::close_and_wait`] or
-/// [`Self::close_and_wait_async`].
+/// Keep a handle alive while serving queries. An idle [`SessionContext`]
+/// does not keep GPU resources alive or delay shutdown. Dropping the last
+/// handle starts shutdown without waiting. To detect timeouts or cleanup
+/// failures, call [`Self::close_and_wait_async`] or [`Self::close_and_wait`].
 #[derive(Debug, Clone)]
 pub struct AlgeonGpuBackend {
     /// The owning handle, through which close and shutdown coordination run.
@@ -86,14 +74,11 @@ pub struct AlgeonGpuBackend {
     queue_policy: AlgeonGpuQueuePolicy,
 }
 
-/// Queue-only policy for the shared admission queue.
+/// Limits how many attempts can wait for a GPU and how long they can wait.
 ///
-/// Device capacity, query limits, concurrency, and source settings are configured
-/// per device in [`AlgeonGpuDeviceProfile`]. Keeping this policy queue-only
-/// prevents uniform scalar bounds from being applied across heterogeneous devices.
-///
-/// Values are constructed from [`Default`] and adjusted through the `with_*`
-/// builders; zero bounds are rejected when the backend is built.
+/// The queue is shared across devices. Set memory limits and active attempt
+/// counts separately on each [`AlgeonGpuDeviceProfile`]. Start with
+/// [`Self::default`] and adjust either limit. Building rejects zero values.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct AlgeonGpuQueuePolicy {
@@ -146,42 +131,35 @@ pub struct AlgeonGpuBackendBuilder {
 }
 
 impl AlgeonGpuBackend {
-    /// Starts a backend declaration with default optimizer and queue policies.
-    ///
-    /// Supply device declarations before calling [`AlgeonGpuBackendBuilder::build`].
+    /// Starts with the default optimizer and admission queue settings.
+    /// Add at least one device before calling [`AlgeonGpuBackendBuilder::build`].
     pub fn builder() -> AlgeonGpuBackendBuilder {
         AlgeonGpuBackendBuilder::default()
     }
 
-    /// Creates a default DataFusion session with this backend installed.
-    /// Returns any installation error from [`Self::install_on`]. To register
-    /// optional SQL families, start with [`Self::session_builder`] instead.
+    /// Creates a session for relational SQL. Use [`Self::session_builder`]
+    /// to register cuGraph, cuVS or cuML functions.
     pub fn session(&self) -> QueryResult<SessionContext> {
         self.session_builder().build()
     }
 
-    /// Starts a default DataFusion session with optional GPU SQL families.
-    /// [`SessionBuilder::build`] returns the first installation failure.
-    /// Use [`Self::install_on`] for a caller-owned DataFusion builder.
+    /// Starts a session with your choice of GPU functions.
+    /// [`SessionBuilder::build`] returns the first setup error.
+    /// Use [`Self::install_on`] if you already have a DataFusion builder.
     pub fn session_builder(&self) -> SessionBuilder {
         SessionBuilder(self.install_on(SessionStateBuilder::new_with_default_features()).map_err(Into::into))
     }
 
-    /// Installs the backend-managed DataFusion integration on `builder`.
+    /// Adds GPU planning and admission to an existing DataFusion builder.
     ///
-    /// Binds the native optimizer to this backend's admission authority,
-    /// installs the GPU coverage UDTF, and registers `algeon_version()`, which
-    /// returns [`crate::build_info::build_info`] and this backend's execution mode
-    /// as one row. The resulting session plans and admits native execution through
-    /// this backend's ledger. With [`AlgeonNativeExecutionConfig::with_s3_storage`],
-    /// the session also resolves unregistered `s3://` URLs from that storage,
-    /// configuring DataFusion scans with the native reader endpoint, region,
-    /// and credentials.
+    /// Registers `algeon_explain_coverage()` and `algeon_version()`. The latter
+    /// returns [build information](crate::build_info::build_info) and the
+    /// backend's execution mode. If you [configured S3](AlgeonNativeExecutionConfig::with_s3_storage),
+    /// DataFusion uses the native reader's endpoint, region and credentials
+    /// for unregistered `s3://` URLs.
     ///
-    /// This method does not install optional SQL families such as cuVS or
-    /// cuGraph. Call [`AlgeonSessionStateBuilderExt::try_with_cuvs_sql`] or
-    /// [`AlgeonSessionStateBuilderExt::try_with_cugraph_sql`] on the returned
-    /// builder when those families are required.
+    /// To add optional GPU functions, call the appropriate
+    /// [`AlgeonSessionStateBuilderExt`] method on the returned builder.
     pub fn install_on(&self, builder: SessionStateBuilder) -> Result<SessionStateBuilder> {
         install_backend_optimizer_config(builder, &self.optimizer_config)
     }
@@ -215,14 +193,12 @@ impl AlgeonGpuBackend {
         self.core.kvikio_process_config()
     }
 
-    /// Probes declarable capacity for one CUDA device without building a backend.
+    /// Checks how much memory you can assign to one CUDA device.
     ///
-    /// Probes declarable memory capacity without acquiring the process owner lease
-    /// or initializing a memory manager. Callers can use the probe result to select
-    /// an explicit limit before calling [`AlgeonGpuBackendBuilder::build`].
-    /// Declarations up to `max_declarable_limit_bytes` satisfy backend capacity checks.
-    /// The probe reports both the CUDA-visible total used for ownership limits and,
-    /// when NVML is available, the physical device total.
+    /// Use `max_declarable_limit_bytes` to pick an explicit limit before
+    /// [`AlgeonGpuBackendBuilder::build`]. The probe reports the CUDA-visible
+    /// total used for this limit and, when NVML is available, the physical
+    /// total. It leaves device ownership and the memory manager unchanged.
     pub fn probe_device_capacity(
         device_ordinal: usize,
         memory_ownership: GpuMemoryOwnership,
@@ -237,63 +213,55 @@ impl AlgeonGpuBackend {
         })
     }
 
-    /// Non-blockingly signals backend shutdown.
-    ///
-    /// New attempt admissions are rejected immediately, while active attempts complete
-    /// cooperatively. Returns `true` if this call initiated the close, or `false`
-    /// if the backend was already closing or closed.
+    /// Starts shutdown without waiting. Returns `true` only for the call
+    /// that started it. New attempts and admissions fail immediately.
     pub fn close(&self) -> bool {
         self.core.close()
     }
 
-    /// Returns the current two-scope backend close state without altering state or
-    /// initiating a close.
+    /// Checks shutdown progress without starting shutdown.
     ///
-    /// Callers tracking shutdown progression can inspect whether GPU resources
-    /// and observation records have quiesced without altering closing state.
+    /// Inspect `gpu_resource_quiescent` for device release and
+    /// `observation_quiescent` for pending reports and callbacks.
     pub fn close_snapshot(&self) -> GpuBackendCloseSnapshot {
         self.core.close_snapshot()
     }
 
-    /// Canonical shutdown path for embedded and process owners.
+    /// Starts shutdown and blocks until GPU cleanup and report delivery
+    /// finish or `timeout` elapses. On Tokio, use [`Self::close_and_wait_async`].
     ///
-    /// Initiates backend shutdown and blocks until both GPU resources and observation
-    /// records achieve quiescence, or until `timeout` elapses. It blocks the
-    /// calling thread; from inside an async runtime use
-    /// [`Self::close_and_wait_async`].
+    /// After a timeout, cleanup continues. Wait again or check
+    /// [`Self::close_snapshot`]. If cleanup fails, the process retains device
+    /// ownership and cannot build a replacement backend.
+    ///
+    /// Waiting inside an observation callback fails because shutdown must
+    /// wait for that callback to return.
     pub fn close_and_wait(&self, timeout: Duration) -> Result<GpuBackendCloseSnapshot> {
         self.core.close_and_wait(timeout).map_err(|error| {
             Error::from_native("algeon_datafusion.backend.close", "failed to close GPU backend before timeout", error)
         })
     }
 
-    /// Asynchronous canonical shutdown path for embedded owners.
+    /// Starts shutdown and waits on Tokio's blocking pool.
     ///
-    /// Initiates backend shutdown and waits for GPU-resource and observation
-    /// quiescence without blocking the calling async executor worker, or
-    /// until `timeout` elapses. It shares the close coordinator and returns
-    /// the same snapshot contract as [`Self::close_and_wait`].
+    /// Returns the same snapshot and shutdown errors as [`Self::close_and_wait`].
+    /// A timeout leaves cleanup running. You can wait again.
     pub async fn close_and_wait_async(&self, timeout: Duration) -> Result<GpuBackendCloseSnapshot> {
         self.core.close_and_wait_async(timeout).await.map_err(|error| {
             Error::from_native("algeon_datafusion.backend.close", "failed to close GPU backend before timeout", error)
         })
     }
 
-    /// Shutdown path for callers that already hold a shared absolute deadline.
-    ///
-    /// Initiates backend shutdown and blocks until quiescence or until `deadline`
-    /// is reached in the monotonic clock domain.
+    /// Like [`Self::close_and_wait`], but blocks until shutdown completes
+    /// or a shared monotonic deadline expires.
     pub fn close_and_wait_until(&self, deadline: std::time::Instant) -> Result<GpuBackendCloseSnapshot> {
         self.core.close_and_wait_until(deadline).map_err(|error| {
             Error::from_native("algeon_datafusion.backend.close", "failed to close GPU backend before deadline", error)
         })
     }
 
-    /// Returns one coherent, fixed-cardinality backend metrics snapshot.
-    ///
-    /// Applications own any exporter or retention policy. This facade only
-    /// exposes the backend generation snapshot produced by the engine; it
-    /// does not install an exporter or create an HTTP metrics endpoint.
+    /// Returns current metrics for this backend. Your application exports
+    /// and retains the samples.
     pub fn backend_metrics_snapshot(&self) -> BackendMetricsSnapshot {
         self.session.backend_metrics_snapshot()
     }
@@ -589,27 +557,26 @@ impl AlgeonGpuBackendBuilder {
         self
     }
 
-    /// Selects relational rewriting and final-plan CPU coverage policy for installed sessions.
+    /// Sets which SQL operators can run on the CPU. The default is
+    /// [`AlgeonGpuExecutionMode::NativeRequired`].
     pub fn with_execution_mode(mut self, mode: AlgeonGpuExecutionMode) -> Self {
         self.optimizer_config = self.optimizer_config.with_execution_mode(mode);
         self
     }
 
-    /// Replaces the canonical execution settings copied into admitted plans.
-    ///
-    /// The execution config is an unadmitted planning template. It never
-    /// selects a device or contributes device capacity; those facts are owned
-    /// exclusively by [`AlgeonGpuDeviceProfile`].
+    /// Sets execution options for native plans. Configure memory limits
+    /// and device capacity separately on [`AlgeonGpuDeviceProfile`].
     pub fn with_native_execution_config(mut self, native_execution_config: AlgeonNativeExecutionConfig) -> Self {
         self.optimizer_config = self.optimizer_config.with_native_execution_config(native_execution_config);
         self
     }
 
-    /// Adds a device with automatic capacity and a default limit of two
-    /// active attempts. See [`AlgeonGpuDeviceProfile::new`]. The
-    /// caller promises exclusive allocator ownership of the whole CUDA
-    /// device. Duplicate ordinals fail validation. For a partition or custom
-    /// limits, use [`Self::devices`] instead.
+    /// Adds a CUDA device with automatic capacity and two active query slots.
+    ///
+    /// Use this only when your process owns the whole device's allocator.
+    /// The [default profile](AlgeonGpuDeviceProfile::new) divides the available
+    /// query memory between both slots even when one is idle. Duplicate
+    /// ordinals fail validation. For partitions or custom limits, use [`Self::devices`].
     pub fn with_exclusive_device(mut self, ordinal: usize) -> Self {
         self.devices.push(AlgeonGpuDeviceConfig::new(
             AlgeonGpuDeviceProfile::new(ordinal),
@@ -618,13 +585,13 @@ impl AlgeonGpuBackendBuilder {
         self
     }
 
-    /// Replaces the complete ordinal-keyed device declaration set.
+    /// Replaces all previously configured devices with the supplied set.
     pub fn devices(mut self, devices: impl IntoIterator<Item = AlgeonGpuDeviceConfig>) -> Self {
         self.devices = devices.into_iter().collect();
         self
     }
 
-    /// Sets the shared queue-only GPU admission policy.
+    /// Sets the queue limits shared by all devices.
     pub fn queue_policy(mut self, queue_policy: AlgeonGpuQueuePolicy) -> Self {
         self.queue_policy = queue_policy;
         self
@@ -644,15 +611,11 @@ impl AlgeonGpuBackendBuilder {
         )
     }
 
-    /// Dry-runs builder validation without acquiring GPU resources.
+    /// Checks device settings, installation bounds, memory manager options
+    /// and queue limits without claiming devices or initializing CUDA.
     ///
-    /// Runs the pre-discovery normalization and validation performed by
-    /// `build()` prior to claiming the process owner lease or touching CUDA.
-    /// Validated configuration includes device declarations, installation
-    /// bounds, memory-manager options, and queue policy. Capacity-vs-facts
-    /// checks still require discovery at `build()` time; combine with
-    /// [`AlgeonGpuBackend::probe_device_capacity`] to cover those before
-    /// building.
+    /// [`Self::build`] also checks capacity against the detected devices.
+    /// To check capacity separately, use [`AlgeonGpuBackend::probe_device_capacity`].
     pub fn validate(self) -> Result<()> {
         validated_backend_construction(
             self.optimizer_config,

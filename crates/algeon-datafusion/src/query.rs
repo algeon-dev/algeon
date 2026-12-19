@@ -1,8 +1,9 @@
-//! Run a query with one attempt and retain its sealed report on both paths.
+//! Collect or stream a query and inspect its final report.
 //!
-//! Use [`Query::collect`] for bounded results and [`Query::stream`] for
-//! incremental consumption. For separate planning, pre-planning cancellation
-//! or execution of a physical plan, use [`AlgeonGpuBackend::begin_attempt`].
+//! Use [`Query::collect`] if the result fits in host memory. Otherwise,
+//! consume [`Query::stream`] and await [`QueryStream::finish`]. For control
+//! over planning or cancellation before execution, use
+//! [`AlgeonGpuBackend::begin_attempt`].
 
 use std::{
     fmt,
@@ -29,15 +30,15 @@ use crate::{
 };
 
 impl AlgeonGpuBackend {
-    /// Prepares SQL for execution in a session installed by this backend.
-    /// No attempt starts until collection or streaming begins.
+    /// Creates a pending SQL query for a session bound to this backend.
+    /// Planning starts when you await [`Query::collect`] or [`Query::stream`].
     pub fn sql<'a>(&'a self, context: &'a SessionContext, sql: &'a str) -> Query<'a> {
         Query::new(self, Input::Sql(context, sql))
     }
 
-    /// Executes a frame from a session installed by this backend. The frame's
-    /// logical plan is physically planned inside the new attempt. Work done
-    /// while constructing the frame is outside this attempt.
+    /// Creates a pending query from a DataFrame built with this backend.
+    /// The attempt covers physical planning and execution. Work done to
+    /// construct the frame falls outside the attempt.
     pub fn dataframe(&self, frame: DataFrame) -> Query<'_> {
         Query::new(self, Input::Frame(Box::new(frame.into_parts())))
     }
@@ -89,18 +90,20 @@ impl<'a> Query<'a> {
         self
     }
 
-    /// Buffers all batches in host memory and waits for the sealed report.
-    /// On failure, drops partial results and returns the same failure as
-    /// [`Self::stream`] or its first failing item.
+    /// Buffers all batches in host memory and returns them with the final report.
+    /// On error, discards partial results. Check [`QueryFailure::report`] for
+    /// the report if the attempt started.
     pub async fn collect(self) -> QueryResult<QueryOutput> {
         let mut stream = self.stream().await?;
         let batches = stream.by_ref().try_collect().await?;
         Ok(QueryOutput { batches, report: stream.finish().await })
     }
 
-    /// Begins an attempt, then plans and starts the stream. An unbound
-    /// session or a rejected start returns a failure without a report.
-    /// Once started, failures include the sealed report, even during planning.
+    /// Starts an attempt, plans the query and returns a stream of batches.
+    ///
+    /// An unbound session or rejected start returns an error without a report.
+    /// After startup, planning and stream errors include the final report.
+    /// On success, await [`QueryStream::finish`] after reading the last batch.
     pub async fn stream(self) -> QueryResult<QueryStream> {
         let bound = match &self.input {
             Input::Sql(context, _) => self.backend.is_session_state_bound(&context.state_ref().read()),
@@ -127,7 +130,7 @@ impl<'a> Query<'a> {
     }
 }
 
-/// A fully collected query and its terminal execution evidence.
+/// All result batches and the final report for one query.
 #[derive(Debug)]
 pub struct QueryOutput {
     /// All result batches in stream order, possibly empty.
@@ -163,8 +166,10 @@ impl QueryStream {
         self.cancellation.clone()
     }
 
-    /// Releases the stream before waiting for its report. Stopping before
-    /// EOF drops remaining output rather than draining it to success.
+    /// Releases the stream and returns a future for the final report.
+    ///
+    /// Read to EOF for the complete result. Calling `finish().await` early
+    /// discards unread output and requests cancellation if still running.
     pub fn finish(self) -> AttemptCompletion {
         self.completion
     }

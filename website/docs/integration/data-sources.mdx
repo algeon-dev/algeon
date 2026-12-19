@@ -5,7 +5,13 @@ description: Register local and S3 Parquet files or query a read-only Iceberg sn
 
 # Data Sources
 
+- [Parquet](#parquet) for a local file or directory.
+- [S3](#s3) for Parquet in object storage.
+- [Iceberg](#iceberg-support) for a read-only snapshot from REST or Glue.
+
 ## Parquet
+
+### Register a local file in Rust
 
 Use a file named `orders.parquet` with `region`, `amount` and `paid` columns
 like the [Rust quickstart](./datafusion-session.mdx#quickstart). In its
@@ -17,8 +23,10 @@ let ctx = backend.session()?;
 ctx.register_parquet("orders", "orders.parquet", ParquetReadOptions::default()).await?;
 ```
 
-For Flight SQL, start the image from a directory containing the file.
-Only mount data that all clients may read.
+### Mount a directory for Flight SQL
+
+Start the image from a directory containing `orders.parquet`. The command
+mounts the entire directory read-only. Include only files all clients may read.
 
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
@@ -38,7 +46,9 @@ Only top-level entries supply names. `orders/` and `orders.parquet` together
 conflict. See [data root rules](../reference/server-configuration.mdx#data-root)
 for directories, case and skipped entries.
 
-For manual registration, mount at `/input` instead of `/data` and send this
+### Register a table manually
+
+Mount the directory at `/input` instead of `/data` and send this
 statement before the query. **DDL affects every client** of the
 [shared catalog](./flight-sql-server.mdx#shared-catalog). Paths resolve on
 the server. In ADBC use the [query helper](./flight-sql-server.mdx#quickstart)
@@ -214,6 +224,8 @@ If the FileIO endpoint differs from `[s3]`, loading the table fails with
 path style when both sides set them. Algeon neither requests nor uses
 per-table credentials from the catalog.
 
+### When do new commits appear?
+
 Access is read-only. When planning a query, DataFusion resolves each Iceberg
 table once through the catalog. All scans of that table share its snapshot,
 current schema and manifest cache, even if another writer commits between
@@ -229,6 +241,8 @@ unsupported.
 
 The server lists tables and single-level namespaces once at startup. You can
 query a new table by name before it appears in the listings.
+
+### How schema changes affect old files
 
 Iceberg predicates prune manifests and data files. Every filter still applies
 to the rows. For each file the provider resolves top-level columns by Parquet

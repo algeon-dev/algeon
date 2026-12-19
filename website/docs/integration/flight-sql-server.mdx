@@ -6,8 +6,9 @@ description: Connect with ADBC, rank four vertices without a dataset and verify 
 
 # Flight SQL Server
 
-Already have an endpoint? [Connect with ADBC](#connect-with-adbc).
-The local example starts an empty catalog and uses no checkout or files.
+Run PageRank on four edges supplied directly in SQL. If a server is
+already running, [connect with ADBC](#connect-with-adbc). For a local
+trial, start the image below. You need no checkout or data files.
 
 ## Run the published image {/* #run-the-published-image */}
 
@@ -41,17 +42,13 @@ and PyArrow in your Python environment.
 python -m pip install adbc-driver-flightsql pyarrow
 ```
 
-For a remote endpoint, replace `uri` and apply the
-[client settings](#client-settings) to both ADBC connections. Authenticate
-the separate PyArrow Flight client as the same caller. The example uses
-ADBC Flight SQL and Driver Manager 1.12.0 with PyArrow 25.0.1.
+Run the Python blocks in order in one interpreter, or paste them into a
+single script. They use ADBC Flight SQL and Driver Manager 1.12.0 with
+PyArrow 25.0.1.
 
-### Rank four vertices
-
-Run the block as one Python script. It checks connectivity and function
-availability, then runs PageRank on four edges. Only the PageRank submission
-uses the new correlation ID, so a later explanation cannot replace the
-execution in a lookup by that ID.
+For a remote server, change `uri` and apply the [client settings](#client-settings)
+to each ADBC connection. The statistics lookup uses a separate PyArrow
+Flight client. Authenticate it as the same user.
 
 ```python
 from uuid import uuid4
@@ -60,9 +57,6 @@ from adbc_driver_flightsql import dbapi
 from pyarrow import flight
 
 uri = "grpc://127.0.0.1:50051"
-sql = """SELECT * FROM cugraph_pagerank(
-    edges => (SELECT * FROM (VALUES (1,2),(2,3),(3,1),(3,4)) AS t(src, dst))
-)"""
 
 
 def query(cur, statement):
@@ -82,7 +76,21 @@ with dbapi.connect(uri=uri, autocommit=True) as conn, conn.cursor() as cur:
     if not rank["available"]:
         raise RuntimeError(rank["unavailable_reason"])
     print(rank["function_name"], rank["available"])
+```
 
+Expect `[{'one': 1}]`, a version row and `cugraph_pagerank True`. The
+published image lists `cugraph` in `features` and uses `native_required`.
+If the function check fails, [check the server build and registration](#if-pagerank-is-unavailable).
+
+### Rank four vertices
+
+Give this query its own connection and a fresh correlation ID. The next
+step uses that ID to look up this execution.
+
+```python
+sql = """SELECT * FROM cugraph_pagerank(
+    edges => (SELECT * FROM (VALUES (1,2),(2,3),(3,1),(3,4)) AS t(src, dst))
+)"""
 tag = str(uuid4())
 headers = {"adbc.flight.sql.rpc.call_header.x-algeon-correlation-id": tag}
 with dbapi.connect(uri=uri, db_kwargs=headers, autocommit=True) as conn, conn.cursor() as cur:
@@ -90,8 +98,14 @@ with dbapi.connect(uri=uri, db_kwargs=headers, autocommit=True) as conn, conn.cu
     print(table.to_pylist())
     assert table.column_names == ["vertex", "value"] and table.num_rows == 4
     assert set(table["vertex"].to_pylist()) == {1, 2, 3, 4}
+```
 
+You should see four rows in any order. Each row pairs a `vertex` from 1
+through 4 with its PageRank score in `value`.
 
+### Verify this execution
+
+```python
 def stats(action, key):
     with flight.FlightClient(uri) as client:
         results = client.do_action(flight.Action(action, key.encode()))
@@ -111,34 +125,34 @@ if not query_id or fields.get("correlation_id") != tag:
 else:
     print(query_id, fields.get("sealed"), fields.get("attempt_disposition"),
           fields.get("attempt_outcome"))
+```
 
+Look for a query ID followed by **`true native succeeded`**. The record is
+final, the plan used the native path and the attempt succeeded. Save
+`query_id` for [execution statistics](./observability.mdx#query-stats).
+If you see `Cannot verify this attempt`, keep the rows and check
+[capture and retention](./observability.mdx#failures-and-missing-evidence).
+
+### Inspect the plan
+
+`EXPLAIN GPU` plans the SQL without running PageRank. It gets a separate
+query ID. On the default image the summary should show `gpu_path=native`
+and `cpu_boundaries=0`.
+
+```python
 with dbapi.connect(uri=uri, autocommit=True) as conn, conn.cursor() as cur:
     plan = query(cur, "EXPLAIN GPU " + sql)
     print(plan.select(["row_kind", "gpu_path", "cpu_boundaries", "reason_code"]).to_pylist())
 ```
 
-1. `[{'one': 1}]` shows the client can submit a query and receive a result.
-   Check the version row for `cugraph` and `native_required` and the function
-   row for `cugraph_pagerank True`.
-2. Expect four rows with `vertex` and `value`, one per vertex from 1 through
-   4. The order can vary. No view or external table is required.
-3. With capture available, the summary prints a server query ID followed by
-   `true native succeeded`. Keep this ID for [execution statistics](./observability.mdx#query-stats).
-   If statistics are missing, keep the rows and check
-   [capture and retention](./observability.mdx#failures-and-missing-evidence).
-4. The separate `EXPLAIN GPU` summary should show `native` and zero CPU
-   boundaries. It only plans the query. See
-   [plan, execute and verify](./gpu-coverage-validation.mdx#plan-execute-and-verify)
-   to check coverage before a new submission.
+For your own SQL, you can [check coverage before execution](./gpu-coverage-validation.mdx#plan-execute-and-verify).
 
 ### If PageRank is unavailable
 
-Check `features` in `algeon_version()`. A registered function can report
-`required_feature_disabled` when its library was omitted at build time.
-If the row is absent, check [cuGraph registration](../reference/server-configuration.mdx#gpu-sql-udtfs).
-A compiled and registered function can still require configuration. For
-example, `cuml_forest_predict` reports `model_root_unconfigured` until the
-server has a [model directory](../reference/server-configuration.mdx#models-and-forest-inference).
+| Symptom | What to check |
+| --- | --- |
+| No PageRank row | Check [cuGraph registration](../reference/server-configuration.mdx#gpu-sql-udtfs). |
+| `required_feature_disabled` | Look for `cugraph` in `algeon_version()`. Use a [build with cuGraph](./server-deployment.mdx#build-and-start). |
 
 ## Try another query
 
@@ -161,12 +175,9 @@ SELECT * FROM cuvs_kmeans(
 
 ## Shared catalog {/* #shared-catalog */}
 
-The DDL namespace is server-wide. A table or view that one connection
-creates is visible to every connection and every authenticated user, and a
-`CREATE OR REPLACE` from one client replaces the object for all of them.
-When several agents or users share a server, give each one distinct names or
-a name prefix. Registrations last until the server stops; `init_sql`
-recreates its objects at the next start.
+All users see the same tables and views. **`CREATE OR REPLACE` changes the
+object for everyone.** Use a distinct prefix per user or application.
+Registrations last until shutdown. Use `init_sql` to recreate them at startup.
 
 ### Validate a named input
 
@@ -230,18 +241,17 @@ placeholders fails with:
 Flight SQL parameter binding is not supported; prepare statements without placeholders
 ```
 
-Applications therefore interpolate values into the SQL text. Escape a string
-value by doubling each single quote, and accept identifiers such as table
-names only after checking them against an allowlist or a strict pattern:
+If you construct SQL in the client, check table and column names against
+an allowlist or a strict pattern. For string literals, double each single
+quote.
 
 ```python
 def sql_string(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 ```
 
-`EXPLAIN GPU` runs from statement queries and from prepared statements without
-parameters; the Python DB-API `cursor.execute("EXPLAIN GPU ...")` executes
-successfully. See [GPU coverage validation](./gpu-coverage-validation.mdx).
+Use [`EXPLAIN GPU`](./gpu-coverage-validation.mdx) in a statement query or a
+prepared statement without parameters, including Python's `cursor.execute()`.
 
 DML and `COPY` are rejected. A statement query returns
 `Flight SQL statement query does not support DML or COPY statements`, and a
@@ -265,22 +275,20 @@ To stop a running statement in Python, request cancellation with
 statement's FlightInfo. A cancellation request can race with completion.
 Check the [attempt outcome](./observability.mdx#query-stats) when available.
 
-By default the server sends an HTTP/2 keepalive ping after 30 seconds without inbound
-traffic. If an acknowledgement does not arrive within 10 seconds, the server
-terminates the connection. The same settings apply when the server binds its address
-and when an embedded caller supplies a prebound listener. Connection loss
-drops the Flight result stream, cancels its attempt, and releases the GPU grant
-after native cleanup completes. Each statement registers a cancellation token
-derived from the server's shutdown token. When it fires, the next poll of the
-result body cancels the attempt and drops the inner stream (see [Completion and
-resident data](../design/admission.mdx#resident-handoff-and-release)).
+Read or cancel every result stream before returning the connection to a pool.
 
-A client that acknowledges pings but stops reading results keeps its query
-under output backpressure and retains its grant until the stream ends or is
-canceled. Result chunks are at most 4 MiB, and unread result chunks trigger
-HTTP/2 flow control that halts subsequent poll requests. Keepalive sets no query
-idle deadline. Clients should consume or cancel result streams before
-returning a connection to their pool.
+- **The client disconnects.** By default the server pings after 30 seconds
+  without inbound traffic and closes the connection if the ping goes
+  unanswered for 10 seconds. Losing the connection drops the stream and
+  requests cancellation. The GPU grant stays committed until
+  [native cleanup finishes](../design/admission.mdx#resident-handoff-and-release).
+- **The client answers pings but stops reading.** Unread chunks (up to 4 MiB
+  each) trigger HTTP/2 flow control. The stream can hold its grant indefinitely.
+  Keepalive sets no query idle deadline.
+- **The server shuts down.** On the next poll, the result stream observes
+  cancellation and drops the underlying stream.
+
+These defaults also apply to a listener supplied by an embedded application.
 
 ## Use an interactive client
 

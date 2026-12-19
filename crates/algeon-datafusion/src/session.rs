@@ -1,27 +1,22 @@
-//! Installation paths for caller-owned DataFusion session builders.
+//! Add GPU execution and SQL functions to a DataFusion session.
 //!
-//! | Entry point | Installs | Required input | Idempotency | Owns admission |
-//! | --- | --- | --- | --- | --- |
-//! | [`AlgeonGpuBackend::install_on`](crate::backend::AlgeonGpuBackend::install_on) | backend-bound optimizer, coverage | built backend | same backend | yes |
-//! | [`AlgeonSessionStateBuilderExt::with_algeon_native`] | optimizer, coverage | [`AlgeonNativeOptimizerConfig`] | replaces existing Algeon rules | no |
-//! | [`AlgeonSessionStateBuilderExt::try_with_cuvs_sql`] | cuVS planner, metadata, function family | none | identical installation is a no-op | no |
-//! | [`AlgeonSessionStateBuilderExt::try_with_cuml_sql`] | cuML planner, metadata, function family | none | identical installation is a no-op | no |
-//! | [`AlgeonSessionStateBuilderExt::try_with_cuml_sql_config`] | cuML planner, metadata, function family, models root | [`CumlSqlConfig`] | equal config is a no-op; conflicts error | no |
-//! | [`AlgeonSessionStateBuilderExt::try_with_cugraph_sql`] | cuGraph planner, metadata, function family | [`CugraphSqlConfig`] | equal config is a no-op; conflicts error | no |
+//! | Starting point | Method |
+//! | --- | --- |
+//! | Relational SQL | [`AlgeonGpuBackend::session`](crate::AlgeonGpuBackend::session) |
+//! | Add cuGraph, cuVS or cuML | [`AlgeonGpuBackend::session_builder`](crate::AlgeonGpuBackend::session_builder) |
+//! | Existing DataFusion builder | [`AlgeonGpuBackend::install_on`](crate::AlgeonGpuBackend::install_on), then [`AlgeonSessionStateBuilderExt`] for optional functions |
 //!
-//! The native physical optimizer uses two insertion points. A count-only probe
-//! precedes DataFusion aggregate statistics, and the final native rewrite is
-//! appended after the optimizer rules the builder holds, so the native CPU
-//! policy evaluates their output. DataFusion's physical planner checks the
-//! plan's sanity after the last rule, so that check also covers the native
-//! rewrite. Rules added to a builder after installation run after the native
-//! rewrite and before the planner's check. Embedded applications should use a
-//! backend entry point; the raw extension methods are for planning, coverage,
-//! and controlled composition.
+//! Registering a family adds SQL functions, metadata and physical planning.
+//! Repeating the same registration has no effect. Conflicting settings
+//! return a setup error. Installation preserves your `RuntimeEnv`. For large
+//! Parquet footers, see [`RECOMMENDED_METADATA_CACHE_LIMIT_BYTES`].
 //!
-//! Installation never replaces a caller's `RuntimeEnv`. An embedded session
-//! that plans over large Parquet files sets its own metadata cache limit; see
-//! [`RECOMMENDED_METADATA_CACHE_LIMIT_BYTES`].
+//! ## Custom optimizer rules
+//!
+//! Add your rules before installing Algeon so the final native rewrite
+//! checks their output for CPU operators. The count-only probe runs before
+//! DataFusion's aggregate statistics rule. Rules added after installation
+//! run after the native rewrite. DataFusion checks the plan after all rules.
 
 use std::sync::Arc;
 
@@ -59,18 +54,13 @@ use crate::{
 pub const ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME: &str = "algeon_datafusion_native";
 /// Public name and deduplication key for the count-only native probe rule.
 pub const ALGEON_NATIVE_COUNT_ONLY_PHYSICAL_OPTIMIZER_RULE_NAME: &str = "algeon_datafusion_native_count_only";
-/// Host-memory limit for DataFusion's file metadata cache that the Flight SQL
-/// server and the Algeon benchmarks give their sessions: 1 GiB.
+/// File metadata cache size used by the Flight SQL server and benchmarks (1 GiB).
 ///
-/// DataFusion charges the cache for decoded footers, about 430 bytes per
-/// column chunk, and its 50 MB default evicts a footer that does not fit.
-/// The scan then decodes that footer again on every planning pass: a
-/// 50,512-row-group `lineitem` footer needs 300 to 400 MB and planned in
-/// 3,134 ms at the default against 134 ms with room for it. Algeon never
-/// changes an embedder's `RuntimeEnv`; an embedded session passes this value,
-/// or its own, to
-/// [`RuntimeEnvBuilder::with_metadata_cache_limit`](datafusion::execution::runtime_env::RuntimeEnvBuilder::with_metadata_cache_limit)
-/// before [`AlgeonGpuBackend::install_on`](crate::backend::AlgeonGpuBackend::install_on).
+/// DataFusion caches decoded Parquet footers in host memory. A footer
+/// larger than the cache must be decoded again on each planning pass.
+/// For large files, set the limit on your
+/// [`RuntimeEnvBuilder`](datafusion::execution::runtime_env::RuntimeEnvBuilder::with_metadata_cache_limit)
+/// before calling [`AlgeonGpuBackend::install_on`](crate::AlgeonGpuBackend::install_on).
 pub const RECOMMENDED_METADATA_CACHE_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 const DATAFUSION_AGGREGATE_STATISTICS_RULE_NAME: &str = "aggregate_statistics";
 #[cfg(feature = "cugraph")]
@@ -86,8 +76,8 @@ type PhysicalOptimizerRules = Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>;
 pub struct SessionBuilder(pub(crate) DataFusionResult<SessionStateBuilder>);
 
 impl SessionBuilder {
-    /// Registers graph SQL. Repeating the same settings is harmless;
-    /// conflicting graph defaults fail installation.
+    /// Registers graph functions. Execution requires the `cugraph` feature.
+    /// Changing graph defaults on a second registration fails at [`Self::build`].
     pub fn with_cugraph_sql(self, config: CugraphSqlConfig) -> Self {
         Self(self.0.and_then(|builder| builder.try_with_cugraph_sql(config)))
     }
@@ -97,8 +87,9 @@ impl SessionBuilder {
         Self(self.0.and_then(SessionStateBuilder::try_with_cuvs_sql))
     }
 
-    /// Registers machine learning SQL. A configured model root must be an
-    /// existing directory. Use [`CumlSqlConfig::default`] for no model store.
+    /// Registers machine learning functions. Execution requires the `cuml`
+    /// feature. Set the model root to an existing directory for
+    /// `cuml_forest_predict`. [`CumlSqlConfig::default`] leaves it unset.
     pub fn with_cuml_sql(self, config: CumlSqlConfig) -> Self {
         Self(self.0.and_then(|builder| builder.try_with_cuml_sql_config(config)))
     }
@@ -112,50 +103,42 @@ impl SessionBuilder {
 
 /// Extension methods for adding native GPU planning to a DataFusion session.
 pub trait AlgeonSessionStateBuilderExt {
-    /// Registers algeon native rewriting after the physical optimizer rules the
-    /// builder holds, on the planning and coverage path. This method does not
-    /// create or own a GPU admission source, although a config obtained from
-    /// [`AlgeonGpuBackend::optimizer_config`](crate::backend::AlgeonGpuBackend::optimizer_config)
-    /// can already be bound to its backend. For canonical production
-    /// installation, use
-    /// [`AlgeonGpuBackend::install_on`](crate::backend::AlgeonGpuBackend::install_on).
+    /// Installs the optimizer and coverage function for planning tests.
     ///
-    /// Unless the execution mode is `FunctionsOnly`, it also sets
-    /// `datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery` to
-    /// `false` in the builder configuration to rewrite uncorrelated scalar
-    /// subqueries as joins. A later `with_config` replaces that configuration.
+    /// This replaces existing Algeon rules. It preserves any backend binding
+    /// in [`AlgeonGpuBackend::optimizer_config`](crate::AlgeonGpuBackend::optimizer_config).
+    /// For GPU execution, use [`AlgeonGpuBackend::install_on`](crate::AlgeonGpuBackend::install_on)
+    /// to bind the session to a backend.
+    ///
+    /// Except in `FunctionsOnly`, installation sets
+    /// `datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery`
+    /// to `false` so DataFusion rewrites uncorrelated scalar subqueries as
+    /// joins. `NativeRequired` also sets `target_partitions` to one. Calling
+    /// `with_config` afterward replaces these settings.
     fn with_algeon_native(self, config: AlgeonNativeOptimizerConfig) -> Self;
 
-    /// Install relation-aware cuVS SQL, metadata, and typed physical planning.
-    /// Existing opaque query planners are rejected; callers that need other
-    /// physical extension planners can compose them with the public
-    /// [`AlgeonQueryPlanner`].
+    /// Registers cuVS functions and their planner. If you need additional
+    /// extension planners, compose them with [`AlgeonQueryPlanner`]. An
+    /// existing opaque query planner causes registration to fail.
     fn try_with_cuvs_sql(self) -> DataFusionResult<Self>
     where Self: Sized;
 
-    /// Install relation-aware cuML SQL, metadata, and typed physical planning
-    /// without a models root, equivalent to
-    /// [`Self::try_with_cuml_sql_config`] with [`CumlSqlConfig::default`];
-    /// `cuml_forest_predict` then reports `model_root_unconfigured`.
+    /// Registers cuML with [`CumlSqlConfig::default`]. Forest prediction
+    /// reports `model_root_unconfigured`. To enable it, use
+    /// [`Self::try_with_cuml_sql_config`].
     fn try_with_cuml_sql(self) -> DataFusionResult<Self>
     where Self: Sized;
 
-    /// Install relation-aware cuML SQL, metadata, and typed physical planning.
-    /// Existing opaque query planners are rejected.
-    ///
-    /// `config.model_store` names the models root for `cuml_forest_predict`;
-    /// a configured root that does not resolve to a directory is rejected.
-    /// Reinstalling an equal configuration is idempotent; reinstalling with a
-    /// different model store (root or `max_model_bytes`) is rejected with a
-    /// structured setup error.
+    /// Registers cuML with an optional model store for `cuml_forest_predict`.
+    /// A configured root must be an existing directory. Registration fails
+    /// for an opaque query planner or a change to the registered root or
+    /// `max_model_bytes`. Repeating the same settings has no effect.
     fn try_with_cuml_sql_config(self, config: CumlSqlConfig) -> DataFusionResult<Self>
     where Self: Sized;
 
-    /// Install relation-aware cuGraph SQL, metadata, and typed physical planning.
-    ///
-    /// Reinstalling the same configuration is idempotent; reinstalling the
-    /// `cugraph` family with a different descriptor projection, such as
-    /// changed graph defaults, is rejected with a structured setup error.
+    /// Registers cuGraph with the supplied graph defaults. Repeating the
+    /// same settings has no effect. Conflicting function definitions or
+    /// graph defaults return a setup error.
     fn try_with_cugraph_sql(self, config: CugraphSqlConfig) -> DataFusionResult<Self>
     where Self: Sized;
 }

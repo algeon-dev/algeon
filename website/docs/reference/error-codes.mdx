@@ -10,7 +10,7 @@ for the complete set. See [Handling Errors](../integration/handling-errors.mdx)
 for resubmission decisions, [allocation failures](../integration/handling-errors.mdx#memory-failures)
 and [operator diagnostics](../integration/handling-errors.mdx#operator-diagnostics).
 
-## One identity, several projections {/* #one-identity-several-projections */}
+## Error fields {/* #one-identity-several-projections */}
 
 ```text
 cuDF / cuGraph / cuVS / cuML
@@ -22,10 +22,10 @@ cuDF / cuGraph / cuVS / cuML
 
 | Field | Use |
 | --- | --- |
-| `code` | Most specific stable machine identity. |
-| `kind` | Coarse grouping derived from `code`, for protocol and aggregate policy. |
-| `status` | Coarse source condition derived from `code`: `Permanent`, `Temporary` or `Persistent`. |
-| `operation` | Stable dotted identifier for the operation that added this boundary context. |
+| `code` | Stable identifier for the specific failure. |
+| `kind` | Category used to choose the gRPC status and group related errors. |
+| `status` | Whether the condition is `Permanent`, `Temporary` or `Persistent`. |
+| `operation` | Dotted name of the operation that reported the error. |
 | `message` | Human diagnostic text. |
 | `facts` | Structured diagnostic context, raw by default. |
 | `source` | Original typed cause chain. |

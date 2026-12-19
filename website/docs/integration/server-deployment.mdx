@@ -70,13 +70,14 @@ export ALGEON_SERVER_NATIVE_EXECUTION_MODE=native_required
 target/release/algeon_server --config server.toml --check-config
 ```
 
-Check the source annotations on `bind`, `data.root` and `native.execution_mode`.
-The [launcher](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-server/src/bin/algeon_server.rs)
-checks configuration and TLS files, including path checks for the data
-directory and startup SQL file. It exits before opening a GPU, registering
-data or Iceberg catalogs, executing startup SQL or binding a port. Check
-[Server Configuration](../reference/server-configuration.mdx#complete-example)
-for accepted fields and units.
+Check the sources printed beside `bind`, `data.root` and `native.execution_mode`.
+With the file above, expect `source: file` for the first two and
+`source: env ALGEON_SERVER_NATIVE_EXECUTION_MODE` for the last.
+
+`--check-config` validates [settings](../reference/server-configuration.mdx#complete-example),
+TLS files and paths for the data directory and startup SQL. It exits before
+opening a GPU, connecting to catalogs, registering tables, running startup
+SQL or binding a port.
 
 ## Start and verify {/* #start */}
 
@@ -90,12 +91,10 @@ target/release/algeon_server --config server.toml
 2. [Connect as the intended user](./flight-sql-server.mdx#client-settings).
    Run `SELECT 1 AS one` and `SELECT * FROM algeon_version()` to check the
    endpoint, build and mode.
-3. Run `SELECT COUNT(*) FROM orders` to check registration. Read the
-   [paid revenue by region](./data-sources.mdx#parquet) to check column
-   access and results. Exercise a
-   required algorithm with the [PageRank quickstart](./flight-sql-server.mdx#quickstart)
-   if using cuGraph. Verify [statistics for the execution](./observability.mdx#query-stats).
-   A successful configuration check alone establishes none of these results.
+3. If you configured `data.root`, run `SELECT COUNT(*) FROM orders` and
+   [sum paid orders by region](./data-sources.mdx#parquet) to verify the data.
+4. If you enabled cuGraph, [run PageRank](./flight-sql-server.mdx#quickstart)
+   and [check its execution statistics](./observability.mdx#query-stats).
 
 ## Shut down
 
