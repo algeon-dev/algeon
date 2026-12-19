@@ -1,5 +1,4 @@
-//! An Iceberg table executed natively on the GPU returns the rows a
-//! DataFusion listing table returns over the same data files.
+//! Snapshot consistency across execution modes and native results for local Iceberg tables.
 
 #[path = "support/warehouse.rs"]
 mod support;
@@ -28,6 +27,7 @@ use datafusion::{
 };
 use futures::TryStreamExt;
 use iceberg::spec::{NestedField, PrimitiveType, Type};
+use query_runtime::observability::AttemptDisposition;
 
 use crate::support::{Warehouse, people_schema, write_people};
 
@@ -48,19 +48,11 @@ async fn collect_native(backend: &AlgeonGpuBackend, ctx: &SessionContext, sql: &
     native
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_local_warehouse_table_executes_natively_with_listing_table_results() {
-    let warehouse = Warehouse::new().await;
-    let table = warehouse.create_table("people", people_schema(), None, HashMap::new()).await;
-    let mut files = write_people(&table, &[1, 2, 3, 250]).await;
-    files.extend(write_people(&table, &[101, 102, 103]).await);
-    let data_dir = files[0].file_path().rsplit_once('/').unwrap().0.to_string();
-    let table = warehouse.append(&table, files).await;
-
+fn session(mode: AlgeonGpuExecutionMode) -> (AlgeonGpuBackend, SessionContext) {
     let device = AlgeonGpuDeviceConfig::new(AlgeonGpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
     let backend = AlgeonGpuBackend::builder()
         .devices([device])
-        .with_execution_mode(AlgeonGpuExecutionMode::NativeRequired)
+        .with_execution_mode(mode)
         .build()
         .expect("the Iceberg GPU test requires CUDA device 0");
     let state = backend
@@ -70,7 +62,52 @@ async fn a_local_warehouse_table_executes_natively_with_listing_table_results() 
         )
         .unwrap()
         .build();
-    let ctx = SessionContext::new_with_state(state);
+    (backend, SessionContext::new_with_state(state))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_scans_use_the_snapshot_resolved_before_an_external_append() {
+    let sql = "SELECT id FROM iceberg.ns.people WHERE id < 100
+               UNION ALL SELECT id FROM iceberg.ns.people WHERE id >= 100 ORDER BY id";
+    for (mode, expected) in [
+        (AlgeonGpuExecutionMode::NativeRequired, AttemptDisposition::Native),
+        (AlgeonGpuExecutionMode::NativePreferred, AttemptDisposition::Native),
+        (AlgeonGpuExecutionMode::FunctionsOnly, AttemptDisposition::CpuFallback),
+    ] {
+        let warehouse = Warehouse::new().await;
+        let table = warehouse.create_table("people", people_schema(), None, HashMap::new()).await;
+        let table = warehouse.append(&table, write_people(&table, &[1, 101]).await).await;
+        let (backend, ctx) = session(mode);
+        warehouse.register(&ctx).await;
+
+        let resolved = ctx.sql(sql).await.unwrap();
+        // Each branch would gain a row if it reloaded the table during physical planning.
+        let updated = warehouse.append(&table, write_people(&table, &[2, 102]).await).await;
+        assert_ne!(table.metadata().current_snapshot_id(), updated.metadata().current_snapshot_id());
+        assert_eq!(table.metadata().current_schema_id(), updated.metadata().current_schema_id());
+
+        for (frame, ids) in [(resolved, vec![1, 101]), (ctx.sql(sql).await.unwrap(), vec![1, 2, 101, 102])] {
+            let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
+            let batches = attempt.execute_dataframe(frame).await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            assert_eq!(attempt.completion().await.disposition, expected, "{mode}");
+            let rows = concat_batches(&batches[0].schema(), &batches).unwrap();
+            let actual = rows.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(actual, &Int64Array::from(ids), "{mode}: {sql}");
+        }
+        backend.close_and_wait(Duration::from_secs(10)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_warehouse_table_executes_natively_with_listing_table_results() {
+    let warehouse = Warehouse::new().await;
+    let table = warehouse.create_table("people", people_schema(), None, HashMap::new()).await;
+    let mut files = write_people(&table, &[1, 2, 3, 250]).await;
+    files.extend(write_people(&table, &[101, 102, 103]).await);
+    let data_dir = files[0].file_path().rsplit_once('/').unwrap().0.to_string();
+    let table = warehouse.append(&table, files).await;
+
+    let (backend, ctx) = session(AlgeonGpuExecutionMode::NativeRequired);
     warehouse.register(&ctx).await;
 
     let native = collect_native(&backend, &ctx, &SQL.replace("{table}", "iceberg.ns.people")).await;

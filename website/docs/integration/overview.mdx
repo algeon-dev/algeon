@@ -42,16 +42,22 @@ KvikIO reads S3 data files. Iceberg-rust's FileIO reads table metadata,
 manifest lists and manifests using the same endpoint, region and path style.
 In an embedded session, use `AlgeonNativeExecutionConfig::with_s3_storage`.
 
-If the FileIO endpoint differs from `[s3]`, the scan fails with
+If the FileIO endpoint differs from `[s3]`, loading the table fails with
 `iceberg_storage_properties_mismatch`. The same check applies to region and
 path style when both sides set them. Algeon neither requests nor uses
 per-table credentials from the catalog.
 
-Access is read-only. Queries resolve columns against the table's current
-schema, even when the latest schema change wrote no data. Each scan reloads
-the table and uses that schema for projection and pruning over the current
-snapshot. An append with no schema change is visible to the next scan. A
-table without a snapshot reads as empty. Time travel and metadata tables are
+Access is read-only. When planning a query, DataFusion resolves each Iceberg
+table once through the catalog. All scans of that table share its snapshot,
+current schema and manifest cache, even if another writer commits between
+scans. Projection and pruning use that schema even when the latest schema
+change wrote no data. A table without a snapshot reads as empty.
+
+The next query sees new commits. The Flight SQL server also replans prepared
+statements on each execution. In an embedded session, registering an
+`IcebergTableProvider` directly with `SessionContext::register_table` keeps
+the schema and snapshot from provider creation across queries. Create and
+register a new provider to see updates. Time travel and metadata tables are
 unsupported.
 
 The server lists tables and single-level namespaces once at startup. You can
@@ -77,7 +83,8 @@ and [Object storage and libcurl](../design/data-path.mdx#object-storage-and-libc
 A snapshot that a Parquet scan would read incorrectly fails with
 `unsupported_table_feature`; the
 [error page](./handling-errors.mdx#unsupported-table-feature) lists its
-metadata. The checks run in the provider's scan before native lowering, so
+metadata. The provider checks storage at table load and files during scan
+planning. Both checks run before native lowering, so
 they apply in every execution mode, and no CPU fallback exists.
 
 | `reason` | Raised when |
@@ -98,11 +105,8 @@ Catalog and storage failures keep the existing codes. A missing namespace or
 table is `object_not_found`. Credential and access failures from the catalog or
 metadata storage are `source_unauthenticated` or `source_access_denied`. A
 retryable failure is `source_temporary_failure`, and any other is
-`source_dependency_failure`. If the Iceberg schema changes between name
-resolution and the scan, replan the query after `source_temporary_failure`.
-This check includes field ids even when names and types match and applies
-before returning an empty result for a table without a snapshot. A data file
-whose size differs from its manifest entry fails with `source_dependency_failure`.
+`source_dependency_failure`. A data file whose size differs from its
+manifest entry fails with `source_dependency_failure`.
 
 ## Common flow
 

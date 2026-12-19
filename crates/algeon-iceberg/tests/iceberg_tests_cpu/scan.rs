@@ -24,8 +24,8 @@ use iceberg::{
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter, arrow_writer::ArrowWriterOptions};
 
 use crate::support::{
-    Warehouse, data_file, failure, file_scan, people_arrow_schema, people_batch, people_schema, plan, sorted_ids,
-    write_parquet, write_parquet_bytes, write_people,
+    Warehouse, data_file, file_scan, people_arrow_schema, people_batch, people_schema, plan, sorted_ids, write_parquet,
+    write_parquet_bytes, write_people,
 };
 
 fn long_schema(columns: &[(i32, &str)]) -> IcebergSchema {
@@ -53,10 +53,9 @@ async fn events(warehouse: &Warehouse, name: &str) -> Table {
 }
 
 #[tokio::test]
-async fn metadata_only_drop_and_readd_never_reads_the_old_field() {
+async fn metadata_only_drop_and_readd_preserves_the_field_for_already_resolved_queries() {
     let warehouse = Warehouse::new().await;
     let table = events(&warehouse, "events").await;
-    let snapshot = table.metadata().current_snapshot_id().unwrap().to_string();
     let ctx = warehouse.session().await;
     let star = "SELECT * FROM iceberg.ns.events";
     let sum = "SELECT SUM(amount) FROM iceberg.ns.events";
@@ -84,9 +83,8 @@ async fn metadata_only_drop_and_readd_never_reads_the_old_field() {
     assert_eq!(QueryFailure::from(ctx.sql(sum).await.unwrap_err()).code(), ErrorCode::FieldNotFound);
 
     warehouse.commit_schema(&dropped, long_schema(&[(1, "event_id"), (3, "amount")])).await;
-    let stale = failure(&resolved.create_physical_plan().await.unwrap_err());
-    assert_eq!(stale.code, ErrorCode::SourceTemporaryFailure);
-    assert_eq!(stale.fact("snapshot_id"), Some(snapshot.as_str()));
+    let original = resolved.collect().await.unwrap();
+    assert_eq!(original[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap(), &Int64Array::from(vec![30]));
     let rows = ctx.sql(star).await.unwrap().collect().await.unwrap();
     assert_batches_sorted_eq!(
         [
@@ -173,6 +171,22 @@ async fn mixed_layouts_keep_nullable_values_and_filter_by_field_id_in_either_ord
 }
 
 #[tokio::test]
+async fn directly_registered_provider_keeps_its_snapshot_across_queries() {
+    let warehouse = Warehouse::new().await;
+    let table = warehouse.create_table("people", people_schema(), None, HashMap::new()).await;
+    let table = warehouse.append(&table, write_people(&table, &[1]).await).await;
+    let ctx = warehouse.session().await;
+    let provider = ctx.table_provider("iceberg.ns.people").await.unwrap();
+    ctx.register_table("pinned", provider).unwrap();
+
+    let sql = "SELECT id FROM pinned";
+    assert_eq!(sorted_ids(&ctx, sql).await, [1]);
+    warehouse.append(&table, write_people(&table, &[2]).await).await;
+    assert_eq!(sorted_ids(&ctx, sql).await, [1]);
+    assert_eq!(sorted_ids(&ctx, "SELECT id FROM iceberg.ns.people").await, [1, 2]);
+}
+
+#[tokio::test]
 async fn each_task_is_one_whole_file_with_manifest_size_and_row_count_and_a_cached_footer() {
     let warehouse = Warehouse::new().await;
     let table = warehouse.create_table("people", people_schema(), None, HashMap::new()).await;
@@ -184,11 +198,10 @@ async fn each_task_is_one_whole_file_with_manifest_size_and_row_count_and_a_cach
         .map(|file| (file.file_path().to_string(), file.file_size_in_bytes()))
         .collect::<HashMap<_, _>>();
     let table = warehouse.append(&table, first).await;
+    warehouse.append(&table, second).await;
     let ctx = warehouse.session().await;
 
-    let resolved = ctx.sql("SELECT id, name FROM iceberg.ns.people").await.unwrap();
-    warehouse.append(&table, second).await;
-    let plan = resolved.create_physical_plan().await.unwrap();
+    let plan = plan(&ctx, "SELECT id, name FROM iceberg.ns.people").await.unwrap();
     let scan = file_scan(&plan);
     assert_eq!(scan.object_store_url, ObjectStoreUrl::local_filesystem());
     let scan_files = scan.file_groups.iter().flat_map(|group| group.files()).collect::<Vec<_>>();
@@ -239,9 +252,9 @@ async fn a_table_without_a_snapshot_scans_no_rows() {
 
     let resolved = ctx.sql("SELECT name FROM iceberg.ns.empty").await.unwrap();
     warehouse.commit_schema(&table, long_schema(&[(1, "id")])).await;
-    let stale = failure(&resolved.create_physical_plan().await.unwrap_err());
-    assert_eq!(stale.code, ErrorCode::SourceTemporaryFailure);
-    assert_eq!(stale.fact("snapshot_id"), None);
+    assert!(resolved.collect().await.unwrap().is_empty());
+    let error = ctx.sql("SELECT name FROM iceberg.ns.empty").await.unwrap_err();
+    assert_eq!(QueryFailure::from(error).code(), ErrorCode::FieldNotFound);
 }
 
 #[tokio::test]

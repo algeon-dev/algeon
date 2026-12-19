@@ -22,7 +22,7 @@ use datafusion::{
         array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray},
         datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef},
     },
-    common::{DataFusionError, Result as DataFusionResult},
+    common::Result as DataFusionResult,
     datasource::{physical_plan::FileScanConfig, source::DataSourceExec},
     parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY},
     physical_plan::ExecutionPlan,
@@ -398,10 +398,6 @@ impl Failure {
 
 pub(crate) async fn plan_failure(ctx: &SessionContext, sql: &str) -> Failure {
     let error = plan(ctx, sql).await.expect_err("planning must fail");
-    failure(&error)
-}
-
-pub(crate) fn failure(error: &DataFusionError) -> Failure {
     let error: &AlgeonError = error.find_algeon_error().unwrap_or_else(|| panic!("not an Algeon error: {error}"));
     Failure {
         code: error.code(),
