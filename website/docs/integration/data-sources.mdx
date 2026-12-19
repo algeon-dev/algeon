@@ -1,0 +1,278 @@
+---
+sidebar_position: 5
+description: Register local and S3 Parquet files or query a read-only Iceberg snapshot through REST or Glue.
+---
+
+# Data Sources
+
+## Parquet
+
+Use a file named `orders.parquet` with `region`, `amount` and `paid` columns
+like the [Rust quickstart](./datafusion-session.mdx#quickstart). In its
+`run` function, replace the temporary file creation and registration with
+the following and keep `SQL` and the collection step.
+
+```rust
+let ctx = backend.session()?;
+ctx.register_parquet("orders", "orders.parquet", ParquetReadOptions::default()).await?;
+```
+
+For Flight SQL, start the image from a directory containing the file.
+Only mount data that all clients may read.
+
+```bash
+docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
+  -v "$PWD:/data:ro" ghcr.io/algeon-dev/algeon-server:0.1.4
+```
+
+The image sets `data.root` to `/data`. A source build needs that setting
+explicitly for automatic registration. Check the startup log for `orders`
+and [submit](./flight-sql-server.mdx#connect-with-adbc) the query.
+
+```sql
+SELECT region, SUM(amount) AS revenue FROM orders
+WHERE paid GROUP BY region ORDER BY revenue DESC
+```
+
+Only top-level entries supply names. `orders/` and `orders.parquet` together
+conflict. See [data root rules](../reference/server-configuration.mdx#data-root)
+for directories, case and skipped entries.
+
+For manual registration, mount at `/input` instead of `/data` and send this
+statement before the query. **DDL affects every client** of the
+[shared catalog](./flight-sql-server.mdx#shared-catalog). Paths resolve on
+the server. In ADBC use the [query helper](./flight-sql-server.mdx#quickstart)
+to read each DDL response before sending the next statement.
+To repeat registration at startup, use
+[`init_sql`](../reference/server-configuration.mdx#startup-sql).
+
+```sql
+CREATE EXTERNAL TABLE orders STORED AS PARQUET LOCATION '/input/orders.parquet'
+```
+
+## S3
+
+Assume the same file exists at `s3://algeon-e2e/orders.parquet` on an
+S3-compatible service. Run the binary on the host where `127.0.0.1:9000`
+reaches that service. Supply read credentials to the process through the
+[default AWS chain](../reference/server-configuration.mdx#s3-storage).
+For AWS S3 use the bucket's region and omit the endpoint and path-style
+override.
+
+### Flight SQL
+
+Add the following table to `server.toml` and
+[start the server](./server-deployment.mdx#start). Use a fresh catalog or
+a distinct name if `orders` already exists.
+
+```toml
+[s3]
+endpoint = "http://127.0.0.1:9000"
+region = "us-east-1"
+path_style = true
+```
+
+Submit these statements separately.
+
+```sql
+CREATE EXTERNAL TABLE orders STORED AS PARQUET LOCATION 's3://algeon-e2e/orders.parquet';
+SELECT region, SUM(amount) AS revenue FROM orders
+WHERE paid GROUP BY region ORDER BY revenue DESC;
+```
+
+### Rust
+
+In `main` of the Rust quickstart, replace the backend construction. The
+session uses the same storage profile for metadata and native reads.
+
+```rust
+use algeon_datafusion::native_exec::{AlgeonNativeExecutionConfig, S3SourceStorageProfile};
+
+let storage = S3SourceStorageProfile::default_chain()
+    .with_endpoint("http://127.0.0.1:9000")
+    .with_region("us-east-1")
+    .with_path_style_access(true);
+let backend = AlgeonGpuBackend::builder()
+    .with_exclusive_device(0)
+    .with_native_execution_config(AlgeonNativeExecutionConfig::default().with_s3_storage(storage))
+    .build()?;
+```
+
+Replace `run` with this function. Both clients should see North 150 and
+South 80 for the four quickstart orders.
+
+```rust
+async fn run(backend: &AlgeonGpuBackend) -> Result<()> {
+    let ctx = backend.session()?;
+    ctx.register_parquet("orders", "s3://algeon-e2e/orders.parquet", ParquetReadOptions::default()).await?;
+    let output = backend.sql(&ctx, SQL).collect().await?;
+    print_batches(&output.batches)?;
+    Ok(())
+}
+```
+
+## Iceberg support
+
+### Connect a catalog
+
+Check `algeon_server --version` for `iceberg`. The three algorithm features
+`cugraph,cuvs,cuml` alone omit it. Follow the
+[server build](../build/overview.md#run-as-a-flight-sql-server) with this feature list
+if you need both algorithms and Iceberg.
+
+```bash
+cargo build --release -p algeon-server --features cugraph,cuvs,cuml,iceberg
+```
+
+Keep the [S3 settings](#s3) and add a catalog to the same file. The REST
+example uses a local, unauthenticated service and an existing `analytics`
+namespace with an `events` table. Substitute your warehouse and table names.
+
+```toml
+[[iceberg.catalogs]]
+name = "rest"
+kind = "rest"
+uri = "http://127.0.0.1:8181"
+warehouse = "s3://algeon-e2e/warehouse/"
+```
+
+For AWS Glue, use the AWS S3 settings for your warehouse and this entry.
+Set `endpoint` on the Glue entry only for a custom Glue service. That also
+requires an explicit S3 endpoint.
+
+```toml
+[[iceberg.catalogs]]
+name = "glue"
+kind = "glue"
+region = "us-east-1"
+warehouse = "s3://algeon-e2e/glue-warehouse"
+```
+
+`--check-config` validates the file and TLS material. Only
+[startup](./server-deployment.mdx#start) checks the launcher's Iceberg
+feature and connects the catalogs. Use Flight SQL `GetCatalogs`, `GetDbSchemas`
+and `GetTables` to check the catalog, namespace and table. Then query
+`catalog.namespace.table` to verify metadata and data access. Use `glue`
+as the first name for the Glue example.
+
+```sql
+SELECT grp, COUNT(*) AS n, SUM(val) AS total
+FROM rest.analytics.events GROUP BY grp ORDER BY grp
+```
+
+The [local integration test](https://github.com/algeon-dev/algeon/blob/main/crates/tools/README.md)
+creates its own temporary namespace and checks this aggregate over REST
+and Glue. It removes the tables after the test.
+
+### Register catalogs in Rust
+
+Add `algeon-iceberg = { path = "../algeon/crates/algeon-iceberg" }` to
+the checkout application's dependencies. This unpublished crate brings
+the server configuration types and the catalog implementation. Setting
+the adapter's `iceberg` feature alone only changes feature reporting.
+
+For the S3 backend above, use the same storage settings in `server.toml`.
+Replace the body of `run` with the following. No listener is required.
+
+```rust
+use algeon_datafusion::server::ServerConfig;
+use algeon_iceberg::register_iceberg_catalogs;
+
+let config = ServerConfig::from_vars([("ALGEON_SERVER_CONFIG_FILE", "server.toml")])?;
+let ctx = backend.session()?;
+register_iceberg_catalogs(&ctx, &config).await?;
+let output = backend.sql(&ctx,
+    "SELECT grp, COUNT(*) AS n, SUM(val) AS total FROM rest.analytics.events GROUP BY grp ORDER BY grp"
+).collect().await?;
+print_batches(&output.batches)?;
+Ok(())
+```
+
+Registration stops at the first error. Earlier catalogs stay registered and
+an existing name cannot be replaced.
+
+### Catalog access and snapshots
+
+A server built with the `iceberg` feature registers each
+[`[[iceberg.catalogs]]`](../reference/server-configuration.mdx#iceberg-catalogs) entry as a
+DataFusion catalog. Choose **Iceberg REST** for catalogs that don't require
+SigV4 signing, such as `iceberg-rest-fixture`, Polaris and Lakekeeper. REST
+authentication options are `none`, OAuth2 client credentials and bearer tokens.
+Choose **AWS Glue** to use the default AWS credential chain.
+
+Glue's Iceberg REST endpoint and S3 Tables REST require SigV4, which
+iceberg-rust does not implement. Algeon does not support those endpoints or
+GCP catalogs.
+
+Server catalogs require an [`[s3]` table](../reference/server-configuration.mdx#s3-storage).
+KvikIO reads S3 data files. Iceberg-rust's FileIO reads table metadata,
+manifest lists and manifests using the same endpoint, region and path style.
+In an embedded session, use `AlgeonNativeExecutionConfig::with_s3_storage`.
+
+If the FileIO endpoint differs from `[s3]`, loading the table fails with
+`iceberg_storage_properties_mismatch`. The same check applies to region and
+path style when both sides set them. Algeon neither requests nor uses
+per-table credentials from the catalog.
+
+Access is read-only. When planning a query, DataFusion resolves each Iceberg
+table once through the catalog. All scans of that table share its snapshot,
+current schema and manifest cache, even if another writer commits between
+scans. Projection and pruning use that schema even when the latest schema
+change wrote no data. A table without a snapshot reads as empty.
+
+The next query sees new commits. The Flight SQL server also replans prepared
+statements on each execution. In an embedded session, registering an
+`IcebergTableProvider` directly with `SessionContext::register_table` keeps
+the schema and snapshot from provider creation across queries. Create and
+register a new provider to see updates. Time travel and metadata tables are
+unsupported.
+
+The server lists tables and single-level namespaces once at startup. You can
+query a new table by name before it appears in the listings.
+
+Iceberg predicates prune manifests and data files. Every filter still applies
+to the rows. For each file the provider resolves top-level columns by Parquet
+field id. Only files without ids use `schema.name-mapping.default`. Renaming
+or reordering a column keeps its values. Dropping `amount` and adding a new
+optional `amount` with a different id and no default gives `NULL` for old
+rows, even when the file still contains the old `amount`.
+
+Files with the same layout and bindings share a standard Parquet scan. Each
+file contributes a whole-file entry, the column statistics of its footer and
+a footer in the session's metadata cache. With
+`datafusion.execution.collect_statistics` set to false a file reports only
+its manifest row count. The scans use physical names and return columns
+in the requested order with current names, types and nullability before
+`UNION ALL` combines their rows. String and binary columns use the view types
+that a `ListingTable` infers. See [Parquet source schema](../design/native-lowering.mdx#parquet-source-schema)
+and [Object storage and libcurl](../design/data-path.mdx#object-storage-and-libcurl).
+
+### Rejected table features {/* #iceberg-rejections */}
+
+A snapshot that a Parquet scan would read incorrectly fails with
+`unsupported_table_feature`; the
+[error page](./handling-errors.mdx#unsupported-table-feature) lists its
+metadata. The provider checks storage at table load and files during scan
+planning. Both checks run before native lowering, so
+they apply in every execution mode, and no CPU fallback exists.
+
+| `reason` | Raised when |
+| --- | --- |
+| `iceberg_delete_files` | A data file of the snapshot has delete files attached. |
+| `iceberg_field_id_mismatch` | Top-level field ids are partial or duplicated, a name collision involves an id beyond the table's last assigned id, or a nested field cannot bind by both name and id. |
+| `iceberg_missing_field_ids` | A file without field ids has no default name mapping or the mapping cannot resolve its columns unambiguously. |
+| `iceberg_partition_column_absent` | A file lacks an identity-partition column, whose value Iceberg keeps only in partition data. |
+| `iceberg_required_column_absent` | A file lacks a required column or one with a non-null initial default. |
+| `iceberg_encrypted_file` | A data file has encryption key metadata. |
+| `iceberg_non_parquet_file` | A data file is not Parquet. |
+| `iceberg_multiple_buckets` | The data files left after pruning span more than one bucket. |
+| `iceberg_unsupported_location_scheme` | A data file location uses a scheme other than `s3://`, `s3a://`, `s3n://` or `file://` (local disk). |
+| `iceberg_storage_properties_mismatch` | The table's FileIO storage properties disagree with `[s3]`, as described above. |
+| `iceberg_column_type_mismatch` | A file stores a projected column with another type than the table declares, as after an `int` to `long` promotion. String and binary widths and dictionary encoding count as the same type. |
+
+Catalog and storage failures keep the existing codes. A missing namespace or
+table is `object_not_found`. Credential and access failures from the catalog or
+metadata storage are `source_unauthenticated` or `source_access_denied`. A
+retryable failure is `source_temporary_failure`, and any other is
+`source_dependency_failure`. A data file whose size differs from its
+manifest entry fails with `source_dependency_failure`.

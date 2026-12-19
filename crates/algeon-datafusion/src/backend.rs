@@ -605,7 +605,8 @@ impl AlgeonGpuBackendBuilder {
         self
     }
 
-    /// Adds a device with automatic capacity and one active attempt. The
+    /// Adds a device with automatic capacity and a default limit of two
+    /// active attempts. See [`AlgeonGpuDeviceProfile::new`]. The
     /// caller promises exclusive allocator ownership of the whole CUDA
     /// device. Duplicate ordinals fail validation. For a partition or custom
     /// limits, use [`Self::devices`] instead.

@@ -1,0 +1,107 @@
+---
+sidebar_position: 4
+description: Check a Flight SQL binary and its configuration, start a shared server, verify queries and drain it safely.
+---
+
+# Server Deployment
+
+For a private trial on loopback, [run the published image](./flight-sql-server.mdx#run-the-published-image).
+For a service, decide who can change the shared catalog and which GPUs and
+files the process may access before exposing a listener.
+
+## Select the binary {/* #build-and-start */}
+
+After [building the native libraries](../build/overview.md#run-as-a-flight-sql-server),
+build the standalone launcher from the repository root.
+
+```bash
+cargo build --release -p algeon-server --features cugraph,cuvs,cuml
+target/release/algeon_server --version
+```
+
+Check the version, commit, DataFusion version and feature list. The command
+includes all three algorithm families. Add `iceberg` for
+[Iceberg catalogs](./data-sources.mdx#iceberg-support) and `nvml` for
+[optional diagnostics](../build/rust-dependency.md#nvml-diagnostics).
+Applications embedding Flight SQL use `algeon_datafusion::server`.
+
+## Decide who shares the server
+
+- Use the unauthenticated loopback default only on a trusted host.
+  Before listening on other interfaces, configure
+  [authentication](../reference/server-configuration.mdx#authentication)
+  and [TLS](../reference/server-configuration.mdx#tls) or a TLS-terminating
+  proxy. Restrict direct access to a plaintext listener behind a proxy.
+  The server permits plaintext non-loopback binds.
+- Every user shares the [catalog](./flight-sql-server.mdx#shared-catalog).
+  Prefixes help avoid accidental replacement. For separate trust domains
+  isolate the services, data permissions and GPU ownership. Basic credentials
+  alone provide no per-table isolation.
+- Check [device grants and queue limits](./memory-and-concurrency.mdx).
+  Each selected GPU needs exclusive allocator ownership. Choose
+  [capture limits and retention](../reference/server-configuration.mdx#runtime-observation-retention)
+  for the volume and sensitivity of SQL and diagnostic records.
+
+## Check effective settings
+
+Save this local example as `server.toml`. It needs an existing `data`
+directory with a readable `orders.parquet` as in
+[Data Sources](./data-sources.mdx#parquet). Remove `[data]` and its `root`
+for an empty catalog.
+
+```toml
+bind = "127.0.0.1:50051"
+
+[data]
+root = "./data"
+
+[[admission.device_profiles]]
+device_ordinal = 0
+max_active_attempts = 2
+```
+
+Defaults apply first, then the selected TOML file, then environment overrides.
+`--config` selects a file ahead of `ALGEON_SERVER_CONFIG_FILE`. `--log`
+overrides `ALGEON_SERVER_LOG`. Configure arrays in TOML and DataFusion
+session options through `DATAFUSION_*` before startup.
+
+```bash
+export ALGEON_SERVER_NATIVE_EXECUTION_MODE=native_required
+target/release/algeon_server --config server.toml --check-config
+```
+
+Check the source annotations on `bind`, `data.root` and `native.execution_mode`.
+The [launcher](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-server/src/bin/algeon_server.rs)
+checks configuration and TLS files, including path checks for the data
+directory and startup SQL file. It exits before opening a GPU, registering
+data or Iceberg catalogs, executing startup SQL or binding a port. Check
+[Server Configuration](../reference/server-configuration.mdx#complete-example)
+for accepted fields and units.
+
+## Start and verify {/* #start */}
+
+```bash
+target/release/algeon_server --config server.toml
+```
+
+1. Check the log for effective device limits and `registered data root table`
+   entries. The `starting Algeon Flight SQL server` line follows a successful
+   bind. A busy port produces `server_transport_failure`.
+2. [Connect as the intended user](./flight-sql-server.mdx#client-settings).
+   Run `SELECT 1 AS one` and `SELECT * FROM algeon_version()` to check the
+   endpoint, build and mode.
+3. Run `SELECT COUNT(*) FROM orders` to check registration. Read the
+   [paid revenue by region](./data-sources.mdx#parquet) to check column
+   access and results. Exercise a
+   required algorithm with the [PageRank quickstart](./flight-sql-server.mdx#quickstart)
+   if using cuGraph. Verify [statistics for the execution](./observability.mdx#query-stats).
+   A successful configuration check alone establishes none of these results.
+
+## Shut down
+
+Stop sending new requests and let clients finish or cancel streams. Send
+SIGTERM or press Ctrl+C once. The server signals cancellation and drains
+work. Allow for cleanup and the configured `observability.shutdown_grace_secs`
+before restarting. A second signal during the drain forces immediate exit.
+Recreate shared objects at the next start with
+[startup SQL](../reference/server-configuration.mdx#startup-sql).

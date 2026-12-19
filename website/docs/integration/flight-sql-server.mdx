@@ -1,122 +1,180 @@
 ---
 sidebar_position: 3
-description: Build and run the algeon-server Flight SQL endpoint, then connect with ADBC or a CLI.
+sidebar_label: Flight SQL
+description: Connect with ADBC, rank four vertices without a dataset and verify the execution with Flight SQL statistics.
 ---
 
 # Flight SQL Server
 
-Use the standalone server to query Algeon from ADBC or Flight SQL clients.
-Clients receive Arrow record batches. Sessions share a GPU backend and register
-cuGraph, cuVS and cuML table functions by default. You can
-[disable cuGraph](./configuration.mdx#gpu-sql-udtfs).
-
-To embed the server, use `algeon_datafusion::server`. The standalone launcher
-is in `crates/algeon-server`.
+Already have an endpoint? [Connect with ADBC](#connect-with-adbc).
+The local example starts an empty catalog and uses no checkout or files.
 
 ## Run the published image {/* #run-the-published-image */}
 
-The published image needs no source build. From the directory that holds your
-Parquet files:
+Check the [Docker host and GPU requirements](../build/docker.md#run-the-published-image).
+On a trusted host, run this in one terminal. It publishes port 50051 on
+loopback with authentication disabled.
 
 ```bash
-docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
-  -v "$PWD:/data:ro" ghcr.io/algeon-dev/algeon-server
+docker run --rm --gpus all -p 127.0.0.1:50051:50051 ghcr.io/algeon-dev/algeon-server:0.1.4
 ```
 
-The image includes cuGraph, cuVS and cuML. Each Parquet file and each
-directory of Parquet files under the mounted `/data` becomes a table at startup
-(see [Data root](./configuration.mdx#data-root)). The server listens
-on host loopback port 50051 with authentication disabled; continue with the
-[quickstart](#quickstart). Host requirements, supported GPUs and
-troubleshooting are on
-[Run the published image](../build/docker.md#run-the-published-image).
+<span id="build-and-start" />
 
-## Build and start
+Wait for `starting Algeon Flight SQL server`. The published 0.1.4 image
+uses DataFusion 55.1.0. Check the commit and DataFusion version as well as
+the Algeon version when comparing with a checkout build.
 
-To build the server instead, after the native libraries are built (see
-[Run as a Flight SQL server](../build/overview.md#run-as-a-flight-sql-server)), build the
-`algeon-server` package and its `algeon_server` binary:
+For a source build follow
+[Server Deployment](./server-deployment.mdx#build-and-start) with `cugraph`
+enabled. Before exposing the listener to other users,
+[configure access and TLS](./server-deployment.mdx#decide-who-shares-the-server).
+
+## PageRank quickstart {/* #quickstart */}
+
+### Connect with ADBC {/* #connect-with-adbc */}
+
+In a second terminal install the [Flight SQL driver](https://arrow.apache.org/adbc/current/driver/flight_sql.html)
+and PyArrow in your Python environment.
 
 ```bash
-cargo build --release -p algeon-server --features cugraph,cuvs,cuml
+python -m pip install adbc-driver-flightsql pyarrow
 ```
 
-Add `nvml` to the feature list for GPU utilization, NVML framebuffer and
-device identity diagnostics. Query execution and memory admission do not
-depend on it; see [NVML diagnostics](../build/rust-dependency.md#nvml-diagnostics).
+For a remote endpoint, replace `uri` and apply the
+[client settings](#client-settings) to both ADBC connections. Authenticate
+the separate PyArrow Flight client as the same caller. The example uses
+ADBC Flight SQL and Driver Manager 1.12.0 with PyArrow 25.0.1.
 
-Start it with no configuration file:
+### Rank four vertices
 
-```bash
-target/release/algeon_server
+Run the block as one Python script. It checks connectivity and function
+availability, then runs PageRank on four edges. Only the PageRank submission
+uses the new correlation ID, so a later explanation cannot replace the
+execution in a lookup by that ID.
+
+```python
+from uuid import uuid4
+
+from adbc_driver_flightsql import dbapi
+from pyarrow import flight
+
+uri = "grpc://127.0.0.1:50051"
+sql = """SELECT * FROM cugraph_pagerank(
+    edges => (SELECT * FROM (VALUES (1,2),(2,3),(3,1),(3,4)) AS t(src, dst))
+)"""
+
+
+def query(cur, statement):
+    cur.execute(statement)
+    return cur.fetch_arrow_table()
+
+
+with dbapi.connect(uri=uri, autocommit=True) as conn, conn.cursor() as cur:
+    print(query(cur, "SELECT 1 AS one").to_pylist())
+    print(query(cur, "SELECT * FROM algeon_version()").to_pylist())
+    functions = query(cur, """
+        SELECT function_name, available, unavailable_reason FROM gpu_list_functions()
+    """).to_pylist()
+    rank = next((f for f in functions if f["function_name"] == "cugraph_pagerank"), None)
+    if rank is None:
+        raise RuntimeError("PageRank is missing from the session catalog")
+    if not rank["available"]:
+        raise RuntimeError(rank["unavailable_reason"])
+    print(rank["function_name"], rank["available"])
+
+tag = str(uuid4())
+headers = {"adbc.flight.sql.rpc.call_header.x-algeon-correlation-id": tag}
+with dbapi.connect(uri=uri, db_kwargs=headers, autocommit=True) as conn, conn.cursor() as cur:
+    table = query(cur, sql)
+    print(table.to_pylist())
+    assert table.column_names == ["vertex", "value"] and table.num_rows == 4
+    assert set(table["vertex"].to_pylist()) == {1, 2, 3, 4}
+
+
+def stats(action, key):
+    with flight.FlightClient(uri) as client:
+        results = client.do_action(flight.Action(action, key.encode()))
+        return b"".join(bytes(r.body) for r in results).decode()
+
+
+def summary_fields(tag):
+    summary = stats("GetQueryStatsSummary", tag)
+    return dict(line[2:].split("=", 1) for line in summary.splitlines()
+                if line.startswith("# ") and "=" in line)
+
+
+fields = summary_fields(tag)
+query_id = fields.get("query_id")
+if not query_id or fields.get("correlation_id") != tag:
+    print("Cannot verify this attempt:", fields.get("unavailable_reason", "ID mismatch"))
+else:
+    print(query_id, fields.get("sealed"), fields.get("attempt_disposition"),
+          fields.get("attempt_outcome"))
+
+with dbapi.connect(uri=uri, autocommit=True) as conn, conn.cursor() as cur:
+    plan = query(cur, "EXPLAIN GPU " + sql)
+    print(plan.select(["row_kind", "gpu_path", "cpu_boundaries", "reason_code"]).to_pylist())
 ```
 
-With no configuration the server uses GPU 0, binds `127.0.0.1:50051`, and
-leaves authentication disabled. `algeon_server --help` lists the command-line
-flags, and `algeon_server --check-config` prints the effective configuration
-and the source of each value without touching the GPU. For memory limits,
-more GPUs, authentication, and TLS, start from the
-[complete example](./configuration.mdx#complete-example).
-Before binding another interface, enable
-[authentication](./configuration.mdx#authentication) and either
-[TLS](./configuration.mdx#tls) or a TLS-terminating proxy.
+1. `[{'one': 1}]` shows the client can submit a query and receive a result.
+   Check the version row for `cugraph` and `native_required` and the function
+   row for `cugraph_pagerank True`.
+2. Expect four rows with `vertex` and `value`, one per vertex from 1 through
+   4. The order can vary. No view or external table is required.
+3. With capture available, the summary prints a server query ID followed by
+   `true native succeeded`. Keep this ID for [execution statistics](./observability.mdx#query-stats).
+   If statistics are missing, keep the rows and check
+   [capture and retention](./observability.mdx#failures-and-missing-evidence).
+4. The separate `EXPLAIN GPU` summary should show `native` and zero CPU
+   boundaries. It only plans the query. See
+   [plan, execute and verify](./gpu-coverage-validation.mdx#plan-execute-and-verify)
+   to check coverage before a new submission.
 
-To keep ordinary SQL on DataFusion CPU while explicit cuGraph, cuVS, and cuML
-calls run on the GPU, set `ALGEON_SERVER_NATIVE_EXECUTION_MODE=functions_only`
-(or `execution_mode = "functions_only"` under `[native]`) before startup.
-The default is `native_required`, which rejects a query whose plan keeps a
-DataFusion CPU operator. See
-[Execution mode](./configuration.mdx#execution-mode) for all three modes.
+### If PageRank is unavailable
 
-From another terminal, verify the endpoint with the repository client:
+Check `features` in `algeon_version()`. A registered function can report
+`required_feature_disabled` when its library was omitted at build time.
+If the row is absent, check [cuGraph registration](../reference/server-configuration.mdx#gpu-sql-udtfs).
+A compiled and registered function can still require configuration. For
+example, `cuml_forest_predict` reports `model_root_unconfigured` until the
+server has a [model directory](../reference/server-configuration.mdx#models-and-forest-inference).
 
-```bash
-cargo run -p tools -- \
-  flight-sql-query grpc://127.0.0.1:50051 "SELECT 1 AS one"
-```
+## Try another query
 
-The expected result is a column named `one` containing `1`. The tool is a
-plaintext smoke-test client with no authentication or TLS. Applications
-connect through [ADBC](#connect-with-adbc). It waits up to 5 seconds for the
-server and prints a progress line each second.
-`--connect-timeout-secs <n>` before the URL changes that limit.
+<span id="start-the-citation-demo-server" />
 
-## Five-minute quickstart {/* #quickstart */}
+Use [Parquet, S3 or Iceberg](./data-sources.mdx) to read your own data.
+To [start the citation demo server](../guides/datasets/citation-network.mdx#start-the-citation-demo-server),
+follow the dataset guide for preparation and startup SQL.
 
-These statements need no dataset: the GPU functions read inline `VALUES`
-rows. Run them in any client from [Client settings](#client-settings).
-
-List the GPU functions this build installed:
+With cuVS available, cluster four points into two groups.
 
 ```sql
-SELECT function_name, provider, available, unavailable_reason FROM gpu_list_functions() ORDER BY function_name;
+SELECT * FROM cuvs_kmeans(
+  input => (SELECT * FROM (VALUES
+    (1, 0.0, 0.0), (2, 0.1, 0.0), (3, 5.0, 5.0), (4, 5.1, 4.9)
+  ) AS t(id, x, y)),
+  n_clusters => 2
+);
 ```
 
-`cuml_forest_predict` reports `available = false` with
-`model_root_unconfigured` until the server configuration sets a
-[`[models]` root](./configuration.mdx#models-and-forest-inference).
+## Shared catalog {/* #shared-catalog */}
 
-Check the server version, enabled features, and execution mode:
+The DDL namespace is server-wide. A table or view that one connection
+creates is visible to every connection and every authenticated user, and a
+`CREATE OR REPLACE` from one client replaces the object for all of them.
+When several agents or users share a server, give each one distinct names or
+a name prefix. Registrations last until the server stops; `init_sql`
+recreates its objects at the next start.
 
-```sql
-SELECT * FROM algeon_version();
-```
-
-Rank four vertices with PageRank. The result has one `vertex` and `value`
-row per vertex:
-
-```sql
-SELECT * FROM cugraph_pagerank(edges => (SELECT * FROM (VALUES (1,2),(2,3),(3,1),(3,4)) AS t(src, dst)));
-```
-
-Cluster four points into two groups with cuVS k-means:
-
-```sql
-SELECT * FROM cuvs_kmeans(input => (SELECT * FROM (VALUES (1, 0.0, 0.0), (2, 0.1, 0.0), (3, 5.0, 5.0), (4, 5.1, 4.9)) AS t(id, x, y)), n_clusters => 2);
-```
+### Validate a named input
 
 `gpu_validate_call` checks a call against the schema of a registered table
-or view. Register the edges as a view, then validate a PageRank call over it:
+or view. Submit the two statements separately with the `query` helper above.
+Read the response from `CREATE VIEW` even though it has no columns.
+Closing an ADBC cursor before reading that response can leave the view
+unregistered.
 
 ```sql
 CREATE OR REPLACE VIEW quickstart_edges AS
@@ -134,70 +192,36 @@ FROM gpu_validate_call(
 );
 ```
 
-The row has `valid = true` and `would_execute_gpu = true`. Finally, ask the
-planner which parts of the PageRank query run on the GPU:
+Expect `valid = true` and `would_execute_gpu = true` with cuGraph available.
+[Static validation](../guides/gpu-udtf-discovery.mdx) checks schema and
+options. The execution syntax above accepts a subquery directly.
 
-```sql
-EXPLAIN GPU SELECT * FROM cugraph_pagerank(edges => (SELECT * FROM (VALUES (1,2),(2,3),(3,1),(3,4)) AS t(src, dst)));
-```
+## Connecting clients
 
-The `summary` row reports `gpu_path = native` with zero CPU boundaries.
-[Discover & Validate GPU UDTFs](../guides/gpu-udtf-discovery.mdx) walks
-through the same sequence with descriptors and registered data, and
-[GPU coverage validation](./gpu-coverage-validation.mdx) explains each
-`EXPLAIN GPU` column.
+Flight SQL has no transactions. The example sets `autocommit=True`. With
+the DB-API default the driver can warn that it cannot disable autocommit.
+Keep timeouts, pooling and result conversion in the client service.
 
-## Start the citation demo server
+### Client settings {/* #client-settings */}
 
-The [citation investigation](../guides/datasets/citation-network.mdx) uses
-Parquet files produced by the
-[citation fixture](https://github.com/algeon-dev/algeon/blob/main/fixture/demo/citation_network/README.md).
-Because cuGraph is enabled by default, the server requires no additional
-configuration. Paths in `LOCATION` resolve against the server's working
-directory. Start it from the repository root.
+| Client | Endpoint | Basic credentials | Trust a server certificate |
+| --- | --- | --- | --- |
+| ADBC (Python) | `grpc://host:port`, or `grpc+tls://host:port` for TLS | `db_kwargs={"username": "...", "password": "..."}` | `db_kwargs={"adbc.flight.sql.client_option.tls_root_certs": pem_text}`, where the value is the PEM file's contents |
+| databow | `--uri grpc://host:port` or `--uri grpc+tls://host:port` | `--username` and `--password` | `--option "adbc.flight.sql.client_option.tls_root_certs=$(cat ca.pem)"` |
+| arrow_cli | `--host` and `--port`. Add `--tls` for TLS | `-u` and `-p` | Its README documents no custom CA option |
+| `tools flight-sql-query` | `grpc://host:port` or `http://host:port` | Not supported | Not supported (plaintext only) |
 
-To register the tables at every start, save these statements in a file such
-as `citation-init.sql`:
+The ADBC option names are those of `adbc_driver_flightsql` 1.12.0. A client
+and server that disagree on TLS fail at connection time:
 
-```sql
-CREATE OR REPLACE EXTERNAL TABLE citation_edges
-STORED AS PARQUET LOCATION 'fixture/demo/citation_network/v1/parquet/edges_by_src.parquet';
-CREATE OR REPLACE EXTERNAL TABLE citation_edges_by_dst
-STORED AS PARQUET LOCATION 'fixture/demo/citation_network/v1/parquet/edges_by_dst.parquet';
-CREATE OR REPLACE EXTERNAL TABLE papers
-STORED AS PARQUET LOCATION 'fixture/demo/citation_network/v1/parquet/profiles_by_paper_id.parquet';
-CREATE OR REPLACE EXTERNAL TABLE paper_authors
-STORED AS PARQUET LOCATION 'fixture/demo/citation_network/v1/parquet/paper_authors.parquet';
-CREATE OR REPLACE EXTERNAL TABLE paper_fos
-STORED AS PARQUET LOCATION 'fixture/demo/citation_network/v1/parquet/paper_fos.parquet';
-```
+- A plaintext client against a TLS server reports
+  `error reading server preface: unexpected EOF`. Switch the URI to
+  `grpc+tls://`.
+- A TLS client against a plaintext server reports a TLS handshake error.
+  Switch the URI to `grpc://`, or enable [TLS](../reference/server-configuration.mdx#tls) on the
+  server.
 
-and name it with [`init_sql`](./configuration.mdx#startup-sql):
-
-```bash
-ALGEON_SERVER_INIT_SQL="$PWD/citation-init.sql" target/release/algeon_server
-```
-
-Alternatively, submit each statement separately from a connected SQL client
-after startup. The first three tables supply the citation-path, bibliography
-and community queries on the investigation page. Examples that use author or
-field links also need `paper_authors` and `paper_fos`. The saved SQL includes
-any additional views that its algorithm inputs require. The bibliography
-example runs a mixed CPU and GPU plan, so start the server with
-`ALGEON_SERVER_NATIVE_EXECUTION_MODE=native_preferred` to run it. Inspect a
-changed query with
-[GPU coverage validation](./gpu-coverage-validation.mdx).
-
-## Shared catalog {/* #shared-catalog */}
-
-The DDL namespace is server-wide. A table or view that one connection
-creates is visible to every connection and every authenticated user, and a
-`CREATE OR REPLACE` from one client replaces the object for all of them.
-When several agents or users share a server, give each one distinct names or
-a name prefix. Registrations last until the server stops; `init_sql`
-recreates its objects at the next start.
-
-## Statement limits {/* #statement-limits */}
+### Statement limits {/* #statement-limits */}
 
 Flight SQL parameter binding is not supported. A prepared statement with
 placeholders fails with:
@@ -231,47 +255,17 @@ SET and RESET are not supported over Flight SQL; configure DataFusion session op
 ```
 
 Set DataFusion session options through
-[`DATAFUSION_*` variables](./configuration.mdx#datafusion-session-configuration)
+[`DATAFUSION_*` variables](../reference/server-configuration.mdx#datafusion-session-configuration)
 before the server starts.
 
-## Connect with ADBC
+### Cancellation and result backpressure {/* #connection-loss */}
 
-Use an [Apache Arrow ADBC Flight SQL
-driver](https://arrow.apache.org/adbc/current/driver/flight_sql.html) from
-application code. The Python DB-API wrapper requires both the Flight SQL driver
-and PyArrow:
+To stop a running statement in Python, request cancellation with
+`cur.adbc_cancel()`. Flight SQL clients can send `CancelQuery` with the
+statement's FlightInfo. A cancellation request can race with completion.
+Check the [attempt outcome](./observability.mdx#query-stats) when available.
 
-```bash
-python -m pip install adbc-driver-flightsql pyarrow
-```
-
-```python
-from adbc_driver_flightsql import dbapi
-
-
-with dbapi.connect(uri="grpc://127.0.0.1:50051") as conn:
-    with conn.cursor() as cur:
-        cur.execute("SELECT 1 AS one")
-        result = cur.fetch_arrow_table()
-```
-
-The DB-API wrapper emits this warning when a connection opens:
-
-```text
-Warning: Cannot disable autocommit; conn will not be DB-API 2.0 compliant
-```
-
-Flight SQL does not implement transactions; this warning is expected and
-requires no action.
-
-The same endpoint works with other ADBC language bindings. Keep pooling,
-timeouts, authentication, and result conversion in the client service.
-[Query stats](./handling-errors.mdx#query-stats) describes how to fetch
-per-query statistics by query id or correlation id.
-
-## Connection loss and result backpressure {/* #connection-loss */}
-
-The server sends an HTTP/2 keepalive ping after 30 seconds without inbound
+By default the server sends an HTTP/2 keepalive ping after 30 seconds without inbound
 traffic. If an acknowledgement does not arrive within 10 seconds, the server
 terminates the connection. The same settings apply when the server binds its address
 and when an embedded caller supplies a prebound listener. Connection loss
@@ -310,21 +304,17 @@ Flight SQL:
 arrow_cli --host 127.0.0.1 --port 50051 --timeout 120
 ```
 
-## Client settings {/* #client-settings */}
+### Repository client
 
-| Client | Endpoint | Basic credentials | Trust a server certificate |
-| --- | --- | --- | --- |
-| ADBC (Python) | `grpc://host:port`, or `grpc+tls://host:port` for TLS | `db_kwargs={"username": "...", "password": "..."}` | `db_kwargs={"adbc.flight.sql.client_option.tls_root_certs": pem_text}`, where the value is the PEM file's contents |
-| databow | `--uri grpc://host:port` or `--uri grpc+tls://host:port` | `--username` and `--password` | `--option "adbc.flight.sql.client_option.tls_root_certs=$(cat ca.pem)"` |
-| arrow_cli | `--host` and `--port`. Add `--tls` for TLS | `-u` and `-p` | Its README documents no custom CA option |
-| `tools flight-sql-query` | `grpc://host:port` or `http://host:port` | Not supported | Not supported (plaintext only) |
+From another terminal, verify the endpoint with the repository client:
 
-The ADBC option names are those of `adbc_driver_flightsql` 1.12.0. A client
-and server that disagree on TLS fail at connection time:
+```bash
+cargo run -p tools -- \
+  flight-sql-query grpc://127.0.0.1:50051 "SELECT 1 AS one"
+```
 
-- A plaintext client against a TLS server reports
-  `error reading server preface: unexpected EOF`. Switch the URI to
-  `grpc+tls://`.
-- A TLS client against a plaintext server reports a TLS handshake error.
-  Switch the URI to `grpc://`, or enable [TLS](./configuration.mdx#tls) on the
-  server.
+The expected result is a column named `one` containing `1`. The tool is a
+plaintext smoke-test client with no authentication or TLS. Applications
+connect through [ADBC](#connect-with-adbc). It waits up to 5 seconds for the
+server and prints a progress line each second.
+`--connect-timeout-secs <n>` before the URL changes that limit.

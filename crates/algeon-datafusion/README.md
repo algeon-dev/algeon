@@ -71,5 +71,7 @@ its sealed report. Inspect `failure.code()` and `failure.retry_advice()`
 instead of parsing the message. For large results use `stream()` and call
 `finish().await` for the report.
 
-[DataFusion session](https://algeon.dev/integration/datafusion-session) walks through the
-same steps, adds the algorithm SQL families and explains execution modes.
+[Rust and DataFusion](https://algeon.dev/integration/datafusion-session) runs a
+self-contained Parquet query and adds cuGraph SQL. Check the
+[execution mode](https://algeon.dev/integration/execution-modes) and
+[attempt report](https://algeon.dev/integration/observability) for each workload.

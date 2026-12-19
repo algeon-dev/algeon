@@ -178,7 +178,7 @@ inside an executable plan, and the statement is not rejected.
 | `native_local_limit_partition_unsupported` | `set_target_partitions_one` (`config_action`) | DataFusion planned a limit that works on each of several partitions. |
 | `native_distributed_aggregate_unsupported` | `unsupported_operator_gap` (`engine_gap`) | The stages remain at one partition, or the single-stage aggregate fails native validation. |
 | `native_sort_preserving_merge_unsupported` | `unsupported_operator_gap` (`engine_gap`) | The merge remains at one partition over union branches, or a sort key fails native validation. |
-| `native_exact_statistical_input_partitioned` | `use_tolerant_statistical_mode` (`config_action`) | The remedy names the [`statistical_aggregate_execution_mode`](../integration/configuration.mdx#native-settings) setting. |
+| `native_exact_statistical_input_partitioned` | `use_tolerant_statistical_mode` (`config_action`) | The remedy names the [`statistical_aggregate_execution_mode`](./server-configuration.mdx#native-settings) setting. |
 | `native_partition_preserving_sort_unsupported`, `native_fragment_parent_contract_unsupported`, `native_ordered_output_unsupported` | `partition_sort_gap`, `fragment_parent_contract_gap`, `ordered_output_gap` (`engine_gap`) | The remedy names the DataFusion operator shape native lowering cannot reproduce. |
 | `native_bounded_join_unsupported`, `native_compiled_pipeline_unsupported` | `compiled_contract_gap` (`engine_gap`) | The remedy points at the blocking subject and the capability decision rows. |
 

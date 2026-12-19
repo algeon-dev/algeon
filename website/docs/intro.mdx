@@ -105,8 +105,8 @@ Algeon requires Linux and an NVIDIA GPU. Use the
 [build just the server](./build/overview.md#run-as-a-flight-sql-server) or
 [build the full workspace](./build/overview.md).
 
-- **Rust application:** install Algeon in an [embedded DataFusion session](./integration/datafusion-session.mdx).
-- **SQL client:** run the [Arrow Flight SQL server](./integration/flight-sql-server.mdx) and connect with ADBC.
+- [Run a Parquet aggregate in Rust](./integration/datafusion-session.mdx#quickstart) and check the attempt report.
+- [Run PageRank over Flight SQL](./integration/flight-sql-server.mdx) or [connect to an existing server](./integration/flight-sql-server.mdx#connect-with-adbc).
 
 Before adding a UDTF to a query,
 [discover and validate it](./guides/gpu-udtf-discovery.mdx) against
@@ -120,7 +120,7 @@ fields and retry guidance.
   caption="Both entry points use the same in-process GPU backend. It reads Parquet from local disk or S3-compatible storage and returns Arrow record batches."
 />
 
-The default [execution mode](./integration/datafusion-session.mdx#choose-an-execution-mode),
+The default [execution mode](./integration/execution-modes.mdx),
 `native_required`, rejects plans that still contain DataFusion CPU operators.
 If GPU execution fails, Algeon returns a structured error without retrying on the CPU.
 
@@ -146,7 +146,7 @@ Algeon runs in one process and uses one GPU per query.
   GPU execution supports a subset of [SQL](./reference/native-sql-support.mdx) and
   [data types](./reference/data-type-support.md). Algeon scans Iceberg tables from
   REST and Glue catalogs as Parquet; see
-  [Iceberg support](./integration/overview.mdx#iceberg-support).
+  [Iceberg support](./integration/data-sources.mdx#iceberg-support).
 - Indexes and fitted models last for one query. Graphs do too, unless a
   bounded server [caches them for reuse](./cugraph/overview.mdx#reuse-in-bounded-servers).
 - DataFusion parses SQL, optimizes the logical plan and produces the physical plan.

@@ -1,0 +1,131 @@
+---
+sidebar_position: 9
+description: Match an attempt to its Flight SQL statistics, inspect runtime artifacts and distinguish per-query evidence from backend diagnostics.
+---
+
+# Observability
+
+## Embedded query reports
+
+The [Rust quickstart](./datafusion-session.mdx#quickstart) returns the
+batches and `QueryOutput.report` together. Compare `report.disposition`
+with `report.outcome`. In the example, `Native` describes the execution
+path and `Succeeded` confirms completion. `report.admission` records the GPU
+grant when admission took place. A `PartialNative` attempt can also succeed.
+
+For a stream, read to EOF and await `finish()`. On a terminal error inspect
+`QueryFailure::report()`. A rejected start has no report. Keep the report
+with the request before releasing the result to another task.
+
+## Flight SQL query statistics {/* #query-stats */}
+
+After the [Flight quickstart](./flight-sql-server.mdx#quickstart) consumes
+the four PageRank rows, it uses `GetQueryStatsSummary` to resolve the unique
+`tag` to `query_id`. Keep the ID, then run this in the same Python process
+using the `stats` helper from that example. If the ID check failed, skip
+this step and [check capture](#failures-and-missing-evidence).
+
+```python
+import csv
+
+assert fields["correlation_id"] == tag
+assert fields["sealed"] == "true"
+assert fields["attempt_disposition"] == "native"
+assert fields["attempt_outcome"] == "succeeded"
+
+details = stats("GetQueryStats", query_id)
+assert f"# query_id={query_id}" in details.splitlines()
+for section in details.split("\n\n"):
+    if section.startswith("[execution]"):
+        for row in csv.DictReader(section.splitlines()[1:], delimiter="\t"):
+            print(row["runtime_outcome"], row["output_rows"])
+```
+
+The assertions describe the default image with a complete capture.
+`GetQueryStatsSummary` returns header and trailer lines, including attempt
+labels when present. In `GetQueryStats`, `[planning]` explains selection
+and `[execution]` contains observed work. Check `runtime_outcome` and
+`output_rows` for the native fragment. Compare with the rows actually
+received, especially when a CPU operator consumes a GPU result.
+Several records can describe the same output. Summing their row counts
+can double-count the result.
+[Connect the plan to an execution](../design/native-lowering.mdx#connect-the-plan-to-an-execution)
+maps tasks, memory and cleanup fields.
+
+### Pick the right ID
+
+- If the Flight client exposes the statement ticket or `x-algeon-query-id`
+  response metadata, keep that execution's ID. An `EXPLAIN GPU` request
+  has a different ID.
+- For ADBC DB-API, `fetch_arrow_table()` returns a table without a separate
+  query ID result. Use a fresh `x-algeon-correlation-id` on a connection
+  dedicated to that execution. The two statistics actions accept a UTF-8
+  body and first search by query ID, then by correlation ID among the
+  caller's queries. A reused tag selects the latest registration. Check
+  `correlation_id` and save `query_id` before any further lookups.
+- For a pooled connection, clear
+  `adbc.flight.sql.rpc.call_header.x-algeon-correlation-id` with an empty
+  value in `conn.adbc_connection.set_options(**{key: ""})` before setting a
+  new value. Otherwise the driver can append a second header and the server
+  rejects duplicate IDs with `INVALID_ARGUMENT`. Avoid concurrent reuse.
+- Use the submitter's identity for every action. A PyArrow client needs
+  its own TLS trust and call headers. ADBC credentials do not transfer to it.
+
+### Runtime artifact
+
+For dependencies between tasks and their event timeline, request
+`GetQueryRuntimeArtifact` by **query ID**. The first frame describes
+availability. Read the remaining JSONL only when the control frame says
+it follows.
+
+```python
+import json
+
+with flight.FlightClient(uri) as client:
+    action = flight.Action("GetQueryRuntimeArtifact", query_id.encode())
+    frames = iter(client.do_action(action))
+    control = json.loads(bytes(next(frames).body))
+    print(control)
+    if control["runtime_jsonl_follows"]:
+        data = b"".join(bytes(frame.body) for frame in frames)
+        print(len(data.splitlines()), "runtime records")
+```
+
+A metadata query can have statistics and only a control frame. Inspect
+the artifact's completeness information before counting tasks or events.
+
+## Failures and missing evidence
+
+For a failed statement use the status's `x-algeon-query-id`. Keep the
+original error if the lookup fails. Check `[structured_error]` in the full
+statistics and distinguish `attempt_outcome` from `delivery_outcome` when
+delivery fails after execution. Use [Handling Errors](./handling-errors.mdx#flight-sql-boundary)
+to interpret the sealed recovery fields.
+
+| Observation | What you can conclude |
+| --- | --- |
+| `sealed=false` | The record can still change. Check again after the stream ends. |
+| `unavailable_reason=active_capture_budget` | A query ran without capture. The summary can include `query_id`, `sealed=true` and `outcome=succeeded` while omitting `correlation_id`, SQL and attempt fields. |
+| `NOT_FOUND` | Check the caller and ID. Registration may have failed, or a retained record may have expired or been evicted. |
+| `incomplete`, `artifact_truncated` or `metric_projection_truncated` is true | Missing events or metrics cannot establish zero work, bytes or time. |
+
+Without attempt fields you cannot confirm the attempt's execution path,
+device or outcome from a plan or result count alone. Review the
+[retention limits](../reference/server-configuration.mdx#runtime-observation-retention)
+if records disappear before collection.
+
+## Backend diagnostics
+
+For pressure across requests, sample the shared Rust backend while it is
+open. These snapshots cover the backend or device and cannot identify
+which plan ran for one caller.
+
+| Method | Scope |
+| --- | --- |
+| `backend.diagnostics()?` | Admission, device ledgers, cache, memory failures and execution pools. Use the ledgers for committed grants. |
+| `backend.backend_metrics_snapshot()` | Backend metrics for your exporter. Your application owns export and retention. |
+| `backend.device_telemetry_snapshots()?` | CUDA and optional NVML samples. Check sampling status before interpreting missing values. |
+
+See [device observations](../design/admission.mdx#device-observations)
+for the difference between live allocations, CUDA pool reservations and
+available device memory.

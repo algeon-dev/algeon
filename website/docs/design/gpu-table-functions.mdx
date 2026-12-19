@@ -61,7 +61,7 @@ schedule.
 <GpuUdtfFlow />
 
 Execution mode determines the host boundaries. In
-[`functions_only`](../integration/datafusion-session.mdx#choose-an-execution-mode),
+[`functions_only`](../integration/execution-modes.mdx),
 ordinary input subqueries and surrounding SQL execute on DataFusion CPU.
 Their Arrow batches require upload, and a CPU consumer requires host result
 materialization. A supported native consumer can continue from GPU columns

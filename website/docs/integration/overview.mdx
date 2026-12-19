@@ -1,138 +1,35 @@
 ---
 sidebar_position: 1
 slug: /integration
-description: Choose between embedding Algeon in a Rust service or running it as a Flight SQL server.
+description: Run your first GPU query from Rust or Flight SQL and verify the result.
 ---
 
 # Integration
 
-Embed Algeon in a Rust service or connect over Arrow Flight SQL. Both use
-the same GPU backend and return Arrow record batches. In these guides,
-“native” means GPU execution.
-
-| Interface | Use it when | Start here |
+| Where you're starting | First query | What to check |
 | --- | --- | --- |
-| DataFusion session | Your Rust service uses SQL or DataFrames and manages requests, sessions, authentication, tenants and result formatting. | [DataFusion Session](./datafusion-session.mdx) |
-| Flight SQL server | You need remote access from notebooks, agents or services in other languages. | [Flight SQL server](./flight-sql-server.mdx) |
+| Rust application | [Aggregate four orders](./datafusion-session.mdx#quickstart) | North 150, South 80 and a successful native attempt |
+| Python or SQL client | [Start Flight SQL and run PageRank](./flight-sql-server.mdx) | Four vertices with scores and the execution summary |
+| Running server | [Connect with ADBC](./flight-sql-server.mdx#connect-with-adbc) | Read a result, check the server version and find available functions |
 
-By default, `native_required` rejects plans that still contain DataFusion CPU
-operators. Use `native_preferred` to run selected relational operators on cuDF
-and leave the rest on the CPU, or `functions_only` to run only explicit GPU
-table functions on the GPU. See
-[Choose an execution mode](./datafusion-session.mdx#choose-an-execution-mode).
+## Verify a query {/* #common-flow */}
 
-The `cugraph`, `cuvs`, and `cuml` features make the matching UDTFs
-executable; see [Dependencies](./datafusion-session.mdx#dependencies).
+1. For GPU functions, [check availability](../guides/gpu-udtf-discovery.mdx)
+   with `gpu_list_functions()` in your session.
+2. [Check the plan](./gpu-coverage-validation.mdx) with `validate_query`
+   in Rust or `EXPLAIN GPU` over Flight SQL. The default
+   [execution mode](./execution-modes.mdx) rejects remaining DataFusion CPU operators.
+3. Execute the original query, read all batches and inspect
+   [that attempt's report or statistics](./observability.mdx). A plan
+   alone cannot tell you whether admission or execution succeeded.
 
-## Iceberg support
+## Next steps
 
-A server built with the `iceberg` feature registers each
-[`[[iceberg.catalogs]]`](./configuration.mdx#iceberg-catalogs) entry as a
-DataFusion catalog. Choose **Iceberg REST** for catalogs that don't require
-SigV4 signing, such as `iceberg-rest-fixture`, Polaris and Lakekeeper. REST
-authentication options are `none`, OAuth2 client credentials and bearer tokens.
-Choose **AWS Glue** to use the default AWS credential chain.
-
-Glue's Iceberg REST endpoint and S3 Tables REST require SigV4, which
-iceberg-rust does not implement. Algeon does not support those endpoints or
-GCP catalogs.
-
-Server catalogs require an [`[s3]` table](./configuration.mdx#s3-storage).
-KvikIO reads S3 data files. Iceberg-rust's FileIO reads table metadata,
-manifest lists and manifests using the same endpoint, region and path style.
-In an embedded session, use `AlgeonNativeExecutionConfig::with_s3_storage`.
-
-If the FileIO endpoint differs from `[s3]`, loading the table fails with
-`iceberg_storage_properties_mismatch`. The same check applies to region and
-path style when both sides set them. Algeon neither requests nor uses
-per-table credentials from the catalog.
-
-Access is read-only. When planning a query, DataFusion resolves each Iceberg
-table once through the catalog. All scans of that table share its snapshot,
-current schema and manifest cache, even if another writer commits between
-scans. Projection and pruning use that schema even when the latest schema
-change wrote no data. A table without a snapshot reads as empty.
-
-The next query sees new commits. The Flight SQL server also replans prepared
-statements on each execution. In an embedded session, registering an
-`IcebergTableProvider` directly with `SessionContext::register_table` keeps
-the schema and snapshot from provider creation across queries. Create and
-register a new provider to see updates. Time travel and metadata tables are
-unsupported.
-
-The server lists tables and single-level namespaces once at startup. You can
-query a new table by name before it appears in the listings.
-
-Iceberg predicates prune manifests and data files. Every filter still applies
-to the rows. For each file the provider resolves top-level columns by Parquet
-field id. Only files without ids use `schema.name-mapping.default`. Renaming
-or reordering a column keeps its values. Dropping `amount` and adding a new
-optional `amount` with a different id and no default gives `NULL` for old
-rows, even when the file still contains the old `amount`.
-
-Files with the same layout and bindings share a standard Parquet scan. Each
-file contributes a whole-file entry, the column statistics of its footer and
-a footer in the session's metadata cache. With
-`datafusion.execution.collect_statistics` set to false a file reports only
-its manifest row count. The scans use physical names and return columns
-in the requested order with current names, types and nullability before
-`UNION ALL` combines their rows. String and binary columns use the view types
-that a `ListingTable` infers. See [Parquet source schema](../design/native-lowering.mdx#parquet-source-schema)
-and [Object storage and libcurl](../design/data-path.mdx#object-storage-and-libcurl).
-
-### Rejected table features {/* #iceberg-rejections */}
-
-A snapshot that a Parquet scan would read incorrectly fails with
-`unsupported_table_feature`; the
-[error page](./handling-errors.mdx#unsupported-table-feature) lists its
-metadata. The provider checks storage at table load and files during scan
-planning. Both checks run before native lowering, so
-they apply in every execution mode, and no CPU fallback exists.
-
-| `reason` | Raised when |
-| --- | --- |
-| `iceberg_delete_files` | A data file of the snapshot has delete files attached. |
-| `iceberg_field_id_mismatch` | Top-level field ids are partial or duplicated, a name collision involves an id beyond the table's last assigned id, or a nested field cannot bind by both name and id. |
-| `iceberg_missing_field_ids` | A file without field ids has no default name mapping or the mapping cannot resolve its columns unambiguously. |
-| `iceberg_partition_column_absent` | A file lacks an identity-partition column, whose value Iceberg keeps only in partition data. |
-| `iceberg_required_column_absent` | A file lacks a required column or one with a non-null initial default. |
-| `iceberg_encrypted_file` | A data file has encryption key metadata. |
-| `iceberg_non_parquet_file` | A data file is not Parquet. |
-| `iceberg_multiple_buckets` | The data files left after pruning span more than one bucket. |
-| `iceberg_unsupported_location_scheme` | A data file location uses a scheme other than `s3://`, `s3a://`, `s3n://` or `file://` (local disk). |
-| `iceberg_storage_properties_mismatch` | The table's FileIO storage properties disagree with `[s3]`, as described above. |
-| `iceberg_column_type_mismatch` | A file stores a projected column with another type than the table declares, as after an `int` to `long` promotion. String and binary widths and dictionary encoding count as the same type. |
-
-Catalog and storage failures keep the existing codes. A missing namespace or
-table is `object_not_found`. Credential and access failures from the catalog or
-metadata storage are `source_unauthenticated` or `source_access_denied`. A
-retryable failure is `source_temporary_failure`, and any other is
-`source_dependency_failure`. A data file whose size differs from its
-manifest entry fails with `source_dependency_failure`.
-
-## Common flow
-
-1. Choose a [server image or source build](../build/overview.md) that includes
-   the features you need.
-2. Select an entry point. Embed a
-   [DataFusion session](./datafusion-session.mdx) in a Rust service or start
-   the [Flight SQL server](./flight-sql-server.mdx) for remote clients.
-   In each case, declare the GPUs the process may use before running queries.
-   Server-side settings are documented in [Configuration](./configuration.mdx).
-3. Register tables. In an embedded session, use the standard
-   DataFusion `CREATE EXTERNAL TABLE ... STORED AS PARQUET` statement or
-   `register_parquet`. See
-   [Execute one attempt per query](./datafusion-session.mdx#execute-one-attempt-per-query).
-   The server reads Parquet tables that clients register with
-   `CREATE EXTERNAL TABLE`, as in the
-   [citation table registration](./flight-sql-server.mdx#start-the-citation-demo-server).
-   When using `cugraph_*`, `cuvs_*`, or `cuml_*` UDTFs, list and validate installed
-   calls with [Discover & Validate GPU UDTFs](../guides/gpu-udtf-discovery.mdx).
-4. Check [GPU coverage](./gpu-coverage-validation.mdx) to see which operators
-   the planner selected and why others remain on the CPU. Use
-   `algeon_explain_coverage` in embedded SQL, `EXPLAIN GPU` through Flight SQL,
-   or `validate_query` in Rust.
-5. [Handle errors](./handling-errors.mdx) using the Algeon code, kind and
-   status. Keep standard handlers for ordinary DataFusion failures. Eligible
-   queries wait for GPU capacity in first-in, first-out order. If the wait
-   exceeds the configured deadline, the query returns `service_overloaded`.
+- Register [Parquet](./data-sources.mdx#parquet) or [S3](./data-sources.mdx#s3) data.
+- <span id="iceberg-support" /><span id="iceberg-rejections" />Connect
+  [Iceberg catalogs](./data-sources.mdx#iceberg-support) or look up a
+  [rejected table feature](./data-sources.mdx#iceberg-rejections).
+- [Deploy a server](./server-deployment.mdx), size
+  [memory and concurrency](./memory-and-concurrency.mdx) or look up
+  [server settings](../reference/server-configuration.mdx).
+- [Handle a failure](./handling-errors.mdx) and decide whether it is safe to resubmit.

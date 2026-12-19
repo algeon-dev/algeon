@@ -1,5 +1,5 @@
 ---
-sidebar_position: 7
+sidebar_position: 10
 sidebar_label: Handling Errors
 description: Read Algeon error codes in DataFusion and Flight SQL, inspect sealed retry advice, and distinguish memory failures.
 ---
@@ -164,6 +164,12 @@ reports still contain both fields. Deserialization rejects pairs that disagree.
 
 ## Handle a Flight SQL failure {/* #flight-sql-boundary */}
 
+<span id="query-stats" />
+
+Use [Observability](./observability.mdx#query-stats) to retrieve the summary
+and detailed execution records. For failures, pass the exact query ID from
+the status.
+
 The built-in Flight SQL server looks for a typed Algeon adapter error first.
 When the error chain contains only an ordinary `DataFusionError`, the server
 still classifies it and emits `x-algeon-error-code`, `x-algeon-error-kind`,
@@ -178,8 +184,9 @@ status code alone, and maps `RESOURCE_EXHAUSTED` to `InternalError`. Both an
 admission-queue rejection and a memory-cap failure therefore raise
 `InternalError` even though the server classified them as `resource_exhausted`.
 Read `x-algeon-error-code`, `x-algeon-error-kind` and `x-algeon-query-id` from
-the exception's `details` list of `(key, value)` pairs instead of branching on
-the Python exception class.
+the exception's `details` list of `(key, value)` pairs. ADBC can return
+byte strings for both keys and values. Decode the keys before testing
+the metadata prefix.
 
 The example below handles two common failures on one path:
 
@@ -216,6 +223,8 @@ class QueryDecision:
 def read_algeon_metadata(exc: dbapi.Error) -> dict[str, str]:
     metadata: dict[str, str] = {}
     for key, value in exc.details or ():
+        if isinstance(key, bytes):
+            key = key.decode("ascii", errors="replace")
         if key.startswith("x-algeon-"):
             metadata[key] = value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value)
     return metadata
@@ -226,13 +235,13 @@ def fetch_summary_fields(
     query_id: str,
     caller_headers: list[tuple[bytes, bytes]] | None = None,
 ) -> dict[str, str]:
-    client = flight.FlightClient(uri)
     options = flight.FlightCallOptions(headers=caller_headers or [])
-    results = client.do_action(
-        flight.Action("GetQueryStatsSummary", query_id.encode("utf-8")),
-        options=options,
-    )
-    text = b"".join(result.body.to_pybytes() for result in results).decode("utf-8")
+    with flight.FlightClient(uri) as client:
+        results = client.do_action(
+            flight.Action("GetQueryStatsSummary", query_id.encode("utf-8")),
+            options=options,
+        )
+        text = b"".join(result.body.to_pybytes() for result in results).decode("utf-8")
     fields: dict[str, str] = {}
     for line in text.splitlines():
         if line.startswith("# ") and "=" in line:
@@ -249,7 +258,7 @@ def run_query(
     caller_headers: list[tuple[bytes, bytes]] | None = None,
 ) -> QueryDecision:
     try:
-        with dbapi.connect(uri=uri, db_kwargs=db_kwargs or {}) as conn:
+        with dbapi.connect(uri=uri, db_kwargs=db_kwargs or {}, autocommit=True) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql)
                 cur.fetch_arrow_table()
@@ -454,72 +463,11 @@ what each sealed signal can advise.
 
 ---
 
-## One identity, several projections {/* #one-identity-several-projections */}
+<span id="one-identity-several-projections" />
+<span id="flight-sql-reference" />
 
-~~~text
-cuDF / cuGraph / cuVS / cuML
-  -> shared native QueryError taxonomy
-  -> algeon_datafusion::error::Error
-  -> DataFusionError::External
-  -> QueryFailure or Flight SQL status
-~~~
-
-| Field | Use |
-| --- | --- |
-| `code` | Most specific stable machine identity. |
-| `kind` | Coarse grouping derived from `code`, for protocol and aggregate policy. |
-| `status` | Coarse source condition derived from `code`: `Permanent`, `Temporary` or `Persistent`. |
-| `operation` | Stable dotted identifier for the operation that added this boundary context. |
-| `message` | Human diagnostic text. |
-| `facts` | Structured diagnostic context, raw by default. |
-| `source` | Original typed cause chain. |
-
-A failure that a RAPIDS library reported, or that broke a library's input
-contract, has a `rapids_*` code such as `rapids_invalid_input` and a
-`rapids_library` fact with the value `cudf`, `cugraph`, `cuvs` or `cuml`. The
-fact appears in the server log's `error_facts` and in `GetQueryStats` as
-`fact.rapids_library`, never in Flight metadata. The server maps `kind` to a
-gRPC code. The `status` describes the source condition. For resubmission,
-follow the [sealed retry advice](#retry-and-recovery-are-evidence-based).
-
-Do not parse `Display` or `Debug` output, since adapter `Error::Display` emits
-only the human message and native `QueryError` formatting can contain raw facts
-and source text for trusted in-process use.
-
-## Flight SQL status and metadata reference {/* #flight-sql-reference */}
-
-Every status returned by the built-in Flight SQL server for an adapter error or
-a classified DataFusion error carries `x-algeon-error-code`,
-`x-algeon-error-kind`, `x-algeon-error-status` and `x-algeon-error-operation`,
-followed by the [projected facts](../design/errors.mdx#projected-facts) that
-apply.
-
-| Error kind | gRPC code | Client message |
-| --- | --- | --- |
-| `cancelled` | `CANCELLED` | The error message and native message. |
-| `not_found`, `permission_denied`, `unauthenticated` | `NOT_FOUND`, `PERMISSION_DENIED`, `UNAUTHENTICATED` | The error message and native message, or fixed text for a source failure. |
-| `planning`, `invalid_input` | `INVALID_ARGUMENT` | The error message and native message. |
-| `unsupported` | `UNIMPLEMENTED` | The error message and native message. |
-| `resource_exhausted` | `RESOURCE_EXHAUSTED` | Text naming the change the request needs, or pointing to the sealed attempt report for device memory failures. |
-| `execution`, `dependency_failure`, `invariant_violation`, `internal` | `INTERNAL` | Static text pointing at `GetQueryStats`. |
-
-- When the native engine reported the failure, `: ` and the native message
-  (the `x-algeon-native-message` value) follow the error message, as in
-  `native cuGraph SQL GPU-resident query execution failed: exact betweenness requires explicit seeds or k above the configured vertex threshold`.
-  An error message that already quotes the native message is not extended.
-- `invalid_configuration` has kind `invalid_input`. `algorithm_did_not_converge`
-  returns `FAILED_PRECONDITION`.
-- A query that names an unknown table or column fails in DataFusion's planner,
-  so the server classifies it as `datafusion_planning` or `field_not_found` and
-  returns DataFusion's text. `DROP` of a missing object and an unknown GPU
-  function are `object_not_found`. A `CREATE EXTERNAL TABLE` whose location has
-  no object (neither a file nor a non-empty prefix) is
-  `source_object_not_found`.
-- The static text for masked kinds refers to `GetQueryStats` for the query ID
-  in the status's `x-algeon-query-id` metadata. Every failure of a registered
-  statement (`GetFlightInfo` planning, `DoGet`, `DoPut` updates, prepared
-  statement actions) carries `x-algeon-query-id`; metadata RPCs such as
-  `GetCatalogs` do not.
+See [Error Codes](../reference/error-codes.mdx) for identity fields,
+Flight SQL status mapping and client messages.
 
 ## Find the Algeon error {/* #crossing-datafusion */}
 
@@ -664,14 +612,8 @@ A snapshot the Iceberg scan cannot read correctly fails with
 and Flight code `UNIMPLEMENTED`. The check runs in the table provider before
 native lowering, so every execution mode raises it.
 
-The status carries the `reason` as `x-algeon-reason`. Its values are
-`iceberg_delete_files`, `iceberg_field_id_mismatch`,
-`iceberg_missing_field_ids`, `iceberg_partition_column_absent`,
-`iceberg_required_column_absent`, `iceberg_encrypted_file`,
-`iceberg_non_parquet_file`, `iceberg_multiple_buckets`,
-`iceberg_unsupported_location_scheme`, `iceberg_storage_properties_mismatch`
-and `iceberg_column_type_mismatch`. The
-[Iceberg support](./overview.mdx#iceberg-rejections) table gives each trigger.
+Read `x-algeon-reason` from the Flight status metadata and look it up in
+[rejected Iceberg features](./data-sources.mdx#iceberg-rejections).
 The table, snapshot ID, data file path and column are raw facts and stay out of
 metadata and logs. A retry fails the same way until the table or the `[s3]`
 settings change.
@@ -734,53 +676,3 @@ look when a line reports `error_facts_truncated=true`.
 `--log` takes a tracing filter. `--log info,algeon_datafusion=debug` adds the
 planning report of each statement as a `DEBUG` line just before its failure
 event.
-
-## Query stats {/* #query-stats */}
-
-`GetQueryStats` returns the retained diagnostics of one query as UTF-8 text.
-Its action body is a plain string. The server first reads it as a query ID.
-When no query has that ID, it reads it as a correlation ID and picks the most
-recently registered query with that ID among the caller's own queries. The
-response metadata carries the resolved `x-algeon-query-id`, and
-`x-algeon-correlation-id` when the query has one.
-
-For failure handling, pass the failing status's `x-algeon-query-id` so the
-lookup always targets that exact statement. A client that tags requests with a
-correlation ID for tracing or post-run lookup can set the header once per ADBC
-connection:
-
-```python
-from adbc_driver_flightsql import dbapi
-
-conn = dbapi.connect(
-    uri="grpc://127.0.0.1:50051",
-    db_kwargs={"adbc.flight.sql.rpc.call_header.x-algeon-correlation-id": "agent-run-1"},
-)
-```
-
-To change the ID on an open connection, pass the same key to
-`conn.adbc_connection.set_options(...)` twice: first with an empty string,
-which removes the header, then with the new ID. The driver appends a second
-header value otherwise, and the server rejects a request whose correlation ID
-key has more than one value with `INVALID_ARGUMENT`.
-
-`GetQueryStatsSummary` takes the same body and returns only the `#` header
-lines, the attempt labels (including `# attempt_retry_recovery` and
-`# attempt_retry_prerequisite` when an attempt sealed) and the trailer, without
-the planning and execution records:
-
-```python
-import pyarrow.flight as flight
-
-client = flight.FlightClient("grpc://127.0.0.1:50051")
-results = client.do_action(
-    flight.Action("GetQueryStatsSummary", b"4a6c2e19-3e75-4c0d-8f8b-9b70b0f6c1a2")
-)
-print(b"".join(result.body.to_pybytes() for result in results).decode())
-```
-
-The summary shows whether the query completed, which device executed it, and
-whether sealed retry advice applies. Call `GetQueryStats` when you need the
-per-operator `[planning]` and `[execution]` rows, the `[structured_error]`
-facts or the explained plans. A simple aggregate already returns a payload of
-more than 100 KB.

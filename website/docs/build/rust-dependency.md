@@ -9,11 +9,14 @@ description: Build the native libraries an external Rust application needs from 
 If you install `algeon-datafusion` from the registry, build the native RAPIDS
 libraries and Algeon shims separately. Use the source tag that matches your
 crate version. Your Cargo features determine which libraries to build and
-where the compiler and runtime loader need to find them. For application
-code, see [DataFusion Session](../integration/datafusion-session.mdx).
+where the compiler and runtime loader need to find them.
 
-The commands describe the `0.1.1` release with native libraries from the
-`v0.1.1` tag and require that tag and the release packages to be available.
+This page pairs [Algeon 0.1.1](https://crates.io/crates/algeon-datafusion/0.1.1)
+with DataFusion 55.1 and native libraries from
+[`v0.1.1`](https://github.com/algeon-dev/algeon/tree/v0.1.1). Use the
+`begin_attempt` application below for that release. The separate
+[checkout quickstart](../integration/datafusion-session.mdx#dependencies)
+uses DataFusion 56.0, a path dependency and the checkout's query builder.
 
 ## 1. Select the release and configure the native build
 
@@ -177,8 +180,7 @@ into a caller-owned session, executes a relational aggregate with
 `NativeRequired` and checks the result values and the attempt's completion
 report. Optional features add small cuVS, cuGraph and cuML queries, and the
 application closes the backend and removes its input directory afterwards,
-including on query errors. [DataFusion Session](../integration/datafusion-session.mdx)
-explains the same steps one at a time.
+including on query errors.
 
 <details>
 <summary>The complete <code>src/main.rs</code></summary>
@@ -536,6 +538,6 @@ selected install prefixes. ELF `DT_AUXILIARY` filters are
 Direct binary execution confirms the query's result assertions on the available
 GPU.
 
-Return to [DataFusion Session](../integration/datafusion-session.mdx) for the
-application code: the backend, SQL function families, execution modes and
-attempt observation.
+For development against the current source tree, switch to the
+[checkout manifest and program](../integration/datafusion-session.mdx#dependencies)
+and rebuild the native libraries from that tree.

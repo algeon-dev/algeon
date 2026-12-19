@@ -20,7 +20,7 @@ Scans can skip entire files, column chunks, row groups or individual rows:
 
 | Unit | How the scan is reduced |
 | --- | --- |
-| Files | Native lowering preserves the file set supplied by DataFusion's scan, including upstream partition pruning. An [Iceberg table](../integration/overview.mdx#iceberg-support) reaches lowering as a standard `s3://` Parquet scan, and Iceberg manifest pruning has already reduced its file set. |
+| Files | Native lowering preserves the file set supplied by DataFusion's scan, including upstream partition pruning. An [Iceberg table](../integration/data-sources.mdx#iceberg-support) reaches lowering as a standard `s3://` Parquet scan, and Iceberg manifest pruning has already reduced its file set. |
 | Column chunks | Projection keeps only columns referenced by downstream operators and predicates. |
 | Row groups | Lowering evaluates footer statistics (min/max and null counts) to prune row groups for supported predicates. Bloom filters apply only inside the cuDF reader, to a predicate the reader evaluates. An `s3://` scan prunes at planning time only when the session [holds its footers](#object-storage-and-libcurl). |
 | Rows | A native filter above the source evaluates the scan's predicate on the decoded rows ([Scan predicates](./native-lowering.mdx#scan-predicates)). The cuDF reader evaluates a predicate for a source with a scan limit or a row count, and the dynamic filters of a running query. |
@@ -70,7 +70,7 @@ is not detected.
 
 Source sizing uses estimates of decoded columns because dictionary-encoded
 strings can expand substantially during decoding. The
-[native settings](../integration/configuration.mdx#native-settings) define
+[native settings](../reference/server-configuration.mdx#native-settings) define
 throughput grouping, byte targets and their overrides. Follow
 [chunk execution](./gpu-execution.mdx#cuda-streams-and-dependencies) to see
 how a query's grant constrains that planning.
@@ -194,11 +194,11 @@ different part of the next read.
   remote one is unavailable. The cache is charged for decoded footers, so a
   footer larger than the limit is parsed again on every planning pass. The
   Flight SQL server limits it to 1 GiB by default
-  ([`metadata_cache_limit_bytes`](../integration/configuration.mdx#server)).
+  ([`metadata_cache_limit_bytes`](../reference/server-configuration.mdx#server)).
   DataFusion's own default, 50 MB, applies to an embedded session until its
   `RuntimeEnvBuilder` sets `with_metadata_cache_limit`.
 - Decoded local-Parquet sources and constructed graphs can stay on the device
-  under `cache_cap_bytes` ([Admission settings](../integration/configuration.mdx#admission)).
+  under `cache_cap_bytes` ([Admission settings](../reference/server-configuration.mdx#admission)).
   The default is `0`, so queries share nothing on the GPU unless a server sets
   a cap. See [Reuse in bounded servers](../cugraph/overview.mdx#reuse-in-bounded-servers)
   and [Completion and resident data](./admission.mdx#resident-handoff-and-release).

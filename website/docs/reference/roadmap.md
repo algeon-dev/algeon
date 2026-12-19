@@ -31,7 +31,7 @@ Substrait input and adapters for engines other than DataFusion are
 - Iceberg reads beyond the current Parquet path: tables with delete files,
   column binding by field id, tables spanning several buckets, per-table
   catalog credentials and SigV4-signed REST catalogs. Today these are
-  [rejected](../integration/overview.mdx#iceberg-rejections) or unsupported.
+  [rejected](../integration/data-sources.mdx#iceberg-rejections) or unsupported.
   `algeon-iceberg` moves from a pinned iceberg-rust Git revision to a
   published release once one builds against the workspace's Arrow version.
 - Build against NVIDIA's own repositories instead of the current forks, so

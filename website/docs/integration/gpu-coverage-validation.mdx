@@ -1,5 +1,5 @@
 ---
-sidebar_position: 6
+sidebar_position: 7
 sidebar_label: GPU Coverage Validation
 description: Check which parts of one SQL query will run on the GPU and which stay on DataFusion, before executing it.
 ---
@@ -21,6 +21,76 @@ encounter other runtime errors. Plans with GPU work list these limits in
 [`runtime_caveats`](../reference/gpu-coverage-report.mdx#runtime-caveats).
 See [GPU Coverage Report](../reference/gpu-coverage-report.mdx) for all columns,
 JSON fields and codes.
+
+## Plan, execute and verify
+
+Keep the SQL, session settings and registered tables the same across both
+steps. A second planning pass can see changed data or catalog state.
+
+### Rust
+
+In the [Parquet quickstart](./datafusion-session.mdx#quickstart), replace the
+collection and printing block after `register_parquet`. Use the same `SQL`
+constant and backend-bound session.
+
+```rust
+use algeon_datafusion::gpu_coverage::validate_query;
+
+let plan = validate_query(&ctx, SQL).await?;
+println!("gpu_path={}", plan.gpu_path());
+if let Some(reason) = plan.rejection() {
+    anyhow::bail!("rejected: {reason:?}");
+}
+
+let output = backend.sql(&ctx, SQL).collect().await?;
+let report = &output.report;
+println!("execution={:?} outcome={:?} admitted={}",
+    report.disposition, report.outcome, report.admission.is_some());
+print_batches(&output.batches)?;
+```
+
+Expect `gpu_path=native` before submission. Verify the two revenue rows,
+`execution=Native`, `outcome=Succeeded` and `admitted=true` afterwards.
+A CPU-only execution can complete without GPU admission. A failed collection
+can carry a [sealed report](./handling-errors.mdx#embedded-failures).
+
+### Flight SQL
+
+Use the imports, `sql`, `uri` and helpers from the
+[PageRank quickstart](./flight-sql-server.mdx#quickstart).
+Run the explanation on an untagged connection. Read the summary first and
+inspect candidate reasons for any CPU boundary or rejection.
+
+```python
+with dbapi.connect(uri=uri, autocommit=True) as conn, conn.cursor() as cur:
+    plan = query(cur, "EXPLAIN GPU " + sql)
+    print(plan.select(["row_kind", "gpu_path", "cpu_boundaries", "reason_code"]).to_pylist())
+```
+
+With the image defaults, expect `native` and zero CPU boundaries.
+`EXPLAIN GPU` has its own query ID. It cannot identify the execution of
+`sql`. Submit the original statement with a fresh correlation ID on a
+dedicated connection and read the result to EOF.
+
+```python
+tag = str(uuid4())
+headers = {"adbc.flight.sql.rpc.call_header.x-algeon-correlation-id": tag}
+with dbapi.connect(uri=uri, db_kwargs=headers, autocommit=True) as conn, conn.cursor() as cur:
+    table = query(cur, sql)
+    assert table.num_rows == 4
+
+fields = summary_fields(tag)
+query_id = fields.get("query_id")
+print(fields)
+```
+
+Match `correlation_id` to `tag` and save the resolved `query_id`.
+Check `sealed=true`, `attempt_disposition=native` and
+`attempt_outcome=succeeded`. Use this query ID for
+[`GetQueryStats` and its `[execution]` rows](./observability.mdx#query-stats).
+If capture is unavailable and the attempt fields are missing, the returned
+rows establish what the client received. The device, execution path and
+terminal attempt outcome remain unconfirmed.
 
 ## Check a query {/* #sql-surface */}
 
