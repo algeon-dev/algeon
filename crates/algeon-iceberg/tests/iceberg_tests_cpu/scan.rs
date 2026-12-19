@@ -8,7 +8,7 @@ use arrow::{
 use datafusion::{
     assert_batches_sorted_eq,
     catalog::TableProvider,
-    common::stats::Precision,
+    common::{ScalarValue, stats::Precision},
     datasource::{
         file_format::parquet::ParquetFormat,
         listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl},
@@ -187,7 +187,7 @@ async fn directly_registered_provider_keeps_its_snapshot_across_queries() {
 }
 
 #[tokio::test]
-async fn each_task_is_one_whole_file_with_manifest_size_and_row_count_and_a_cached_footer() {
+async fn each_task_is_one_whole_file_with_manifest_size_footer_statistics_and_a_cached_footer() {
     let warehouse = Warehouse::new().await;
     let table = warehouse.create_table("people", people_schema(), None, HashMap::new()).await;
     let first = write_people(&table, &[1, 2, 3]).await;
@@ -218,6 +218,13 @@ async fn each_task_is_one_whole_file_with_manifest_size_and_row_count_and_a_cach
     }
     row_counts.sort_by_key(|rows| rows.get_value().copied());
     assert_eq!(row_counts, [Precision::Exact(2), Precision::Exact(3)]);
+    // The scan reports the footers' column statistics, merged over both files.
+    let statistics = scan.statistics();
+    assert_eq!(statistics.num_rows, Precision::Exact(5));
+    let id = &statistics.column_statistics[0];
+    assert_eq!(id.min_value, Precision::Exact(ScalarValue::Int64(Some(1))));
+    assert_eq!(id.max_value, Precision::Exact(ScalarValue::Int64(Some(102))));
+    assert_eq!(id.null_count, Precision::Exact(0));
     assert_eq!(sorted_ids(&ctx, "SELECT id FROM iceberg.ns.people").await, [1, 2, 3, 101, 102]);
 }
 

@@ -20,7 +20,7 @@ use datafusion::{
     },
     execution::{cache::cache_manager::FileMetadataCache, object_store::ObjectStoreUrl},
     logical_expr::{Expr, TableProviderFilterPushDown},
-    object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, path::Path as ObjectPath},
+    object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectPath},
     physical_expr::{PhysicalExpr, expressions::Column},
     physical_plan::{ExecutionPlan, empty::EmptyExec, projection::ProjectionExec, union::UnionExec},
 };
@@ -167,6 +167,7 @@ impl IcebergTableProvider {
         let store = runtime_env.object_store(&store_url)?;
         let metadata_cache = runtime_env.cache_manager.get_file_metadata_cache();
         let metadata_size_hint = state.table_options().parquet.global.metadata_size_hint;
+        let collect_statistics = state.config().collect_statistics();
         let mut files = stream::iter(located)
             .map(|(task, path)| {
                 let store = Arc::clone(&store);
@@ -175,7 +176,15 @@ impl IcebergTableProvider {
                 let projected = projected_schema.fields();
                 async move {
                     context
-                        .partitioned_file(store.as_ref(), metadata_cache, metadata_size_hint, &task, path, projected)
+                        .partitioned_file(
+                            store.as_ref(),
+                            metadata_cache,
+                            metadata_size_hint,
+                            collect_statistics,
+                            &task,
+                            path,
+                            projected,
+                        )
                         .await
                 }
             })
@@ -208,12 +217,24 @@ async fn parquet_scan(
     limit: Option<usize>,
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     let format = ParquetFormat::default().with_options(state.table_options().parquet.clone());
-    let num_rows = files
-        .iter()
-        .map(|file| file.statistics.as_ref().map_or(Precision::Absent, |stats| stats.num_rows))
-        .fold(Precision::Exact(0), |total, rows| total.add(&rows));
-    let statistics = Statistics { num_rows, ..Statistics::new_unknown(&binding.schema) };
-    let file_groups = FileGroup::new(files).split_files(state.config().target_partitions().max(1));
+    // Statistics are merged per file group and for the whole scan, as
+    // `ListingTable` reports them, so join planning sees the same figures for
+    // an Iceberg table as for a listing of its files.
+    let file_groups = FileGroup::new(files)
+        .split_files(state.config().target_partitions().max(1))
+        .into_iter()
+        .map(|group| {
+            let statistics = Statistics::try_merge_iter(
+                group.iter().filter_map(|file| file.statistics.as_deref()),
+                &binding.schema,
+            )?;
+            Ok(group.with_statistics(Arc::new(statistics)))
+        })
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    let statistics = Statistics::try_merge_iter(
+        file_groups.iter().filter_map(|group| group.file_statistics(None)),
+        &binding.schema,
+    )?;
     let source = format.file_source(TableSchema::from(binding.schema));
     let config = FileScanConfigBuilder::new(store_url, source)
         .with_file_groups(file_groups)
@@ -274,12 +295,15 @@ impl ScanContext<'_> {
     /// Reads the object metadata and footer of a task's data file, checks
     /// its column binding, and returns it as a scan file. The footer goes
     /// into the session's file metadata cache, where native lowering reads
-    /// it.
+    /// it. With `collect_statistics` the file carries the footer's column
+    /// statistics; without it, only the manifest's row count.
+    #[expect(clippy::too_many_arguments, reason = "one data file's scan inputs, read by a single caller")]
     async fn partitioned_file(
         &self,
         store: &dyn ObjectStore,
         metadata_cache: Arc<FileMetadataCache>,
         metadata_size_hint: Option<usize>,
+        collect_statistics: bool,
         task: &FileScanTask,
         path: ObjectPath,
         projected: &Fields,
@@ -335,19 +359,20 @@ impl ScanContext<'_> {
                     .with_fact("path", task.data_file_path())
                     .with_fact("column", rejection.field)
             })?;
-        let file = file_with_row_count(object, task.record_count(), &bound.schema);
+        let statistics = if collect_statistics {
+            DFParquetMetadata::statistics_from_parquet_metadata(&footer, &bound.schema)?
+        } else {
+            row_count_statistics(task.record_count(), &bound.schema)
+        };
+        let file = PartitionedFile::new_from_meta(object).with_statistics(Arc::new(statistics));
         Ok((file_schema.fields, bound, file))
     }
 }
 
-fn file_with_row_count(
-    object: ObjectMeta,
-    record_count: Option<u64>,
-    table_schema: &ArrowSchemaRef,
-) -> PartitionedFile {
+/// Statistics of a data file that report only its manifest row count.
+fn row_count_statistics(record_count: Option<u64>, table_schema: &ArrowSchemaRef) -> Statistics {
     let num_rows = record_count.and_then(|rows| usize::try_from(rows).ok()).map_or(Precision::Absent, Precision::Exact);
-    let statistics = Statistics { num_rows, ..Statistics::new_unknown(table_schema) };
-    PartitionedFile::new_from_meta(object).with_statistics(Arc::new(statistics))
+    Statistics { num_rows, ..Statistics::new_unknown(table_schema) }
 }
 
 /// The object store URL and in-store path of a data file location.

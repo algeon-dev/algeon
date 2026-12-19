@@ -71,8 +71,10 @@ optional `amount` with a different id and no default gives `NULL` for old
 rows, even when the file still contains the old `amount`.
 
 Files with the same layout and bindings share a standard Parquet scan. Each
-file contributes a whole-file entry, its manifest row count and a footer in
-the session's metadata cache. The scans use physical names and return columns
+file contributes a whole-file entry, the column statistics of its footer and
+a footer in the session's metadata cache. With
+`datafusion.execution.collect_statistics` set to false a file reports only
+its manifest row count. The scans use physical names and return columns
 in the requested order with current names, types and nullability before
 `UNION ALL` combines their rows. String and binary columns use the view types
 that a `ListingTable` infers. See [Parquet source schema](../design/native-lowering.mdx#parquet-source-schema)
