@@ -352,9 +352,10 @@ itself.
 - External-service E2E tests are invoked explicitly through
   `cargo run -p tools --all-features`.
 - `s3-parquet-e2e` uploads generated Parquet objects under a unique key prefix,
-  scans one object, a prefix of three objects and one object split into byte
-  ranges in library and server-configured sessions, compares each result with
-  the generated data, and deletes the objects. Setting
+  scans one object, a prefix of three objects, one object with a 24 MiB
+  column chunk and one object split into byte ranges in library and
+  server-configured sessions, compares each result with the generated data,
+  and deletes the objects. Setting
   `ALGEON_S3_PARQUET_E2E_ENDPOINT` selects an S3-compatible service with
   path-style addressing; without it the run uses real S3.
 - `iceberg-local-e2e` writes Iceberg tables through a REST catalog and a Glue

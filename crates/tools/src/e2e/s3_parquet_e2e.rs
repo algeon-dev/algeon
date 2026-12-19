@@ -3,8 +3,9 @@
 //! The runner needs real S3 or an S3-compatible service and an existing
 //! bucket, so it stays out of Cargo test targets. It uploads generated Parquet
 //! objects through the session's `s3://` object store, then runs one aggregate
-//! over three layouts: one object, a prefix of three objects and one object
-//! that DataFusion splits into byte ranges. Each layout runs in a
+//! over four layouts: one object, a prefix of three objects, one object whose
+//! row group holds a column chunk larger than KvikIO's bounce buffer, and one
+//! object that DataFusion splits into byte ranges. Each layout runs in a
 //! native-required and a functions-only session from a library backend built
 //! with the S3 storage, and in a native-required session built from server
 //! configuration. Every check plans and executes through an attempt, because
@@ -60,6 +61,11 @@ const MULTI_OBJECT_COUNT: i64 = 3;
 /// a byte-range split lands inside it.
 const RANGED_OBJECT_ROWS: i64 = 400_000;
 const ROW_GROUP_ROWS: usize = 25_000;
+/// One row group of this many rows stores `val` as a plain column chunk of
+/// about 24 MiB. KvikIO's reactor backend refuses a device read sent as one
+/// task above its 16 MiB bounce buffer, so the native reader has to split the
+/// read into tasks.
+const LARGE_CHUNK_OBJECT_ROWS: i64 = 3_000_000;
 const RANGE_TARGET_PARTITIONS: usize = 4;
 const QUERY: &str = "SELECT grp, COUNT(*) AS n, SUM(val) AS total FROM t GROUP BY grp ORDER BY grp";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -80,8 +86,20 @@ struct Case {
     name: &'static str,
     location: String,
     objects: Vec<Object>,
-    /// The case splits its one object into byte ranges.
-    ranged: bool,
+    ranges: Ranges,
+    row_group_rows: usize,
+}
+
+/// Byte ranges a case expects in its scanned plan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ranges {
+    /// Every object scans whole.
+    Whole,
+    /// The case makes DataFusion split its one object into byte ranges.
+    Split,
+    /// The object is above DataFusion's default split size, so a CPU plan
+    /// divides it and a native plan reads it whole. The count is not checked.
+    BySize,
 }
 
 pub async fn run(args: Vec<String>) -> E2eResult<()> {
@@ -163,8 +181,8 @@ fn print_usage() {
     println!(
         "Usage: s3-parquet-e2e\n\n\
          Uploads generated Parquet objects under a unique key prefix, checks one object, a prefix of three\n\
-         objects and one object split into byte ranges in library and server-configured sessions, and\n\
-         deletes the objects. {BUCKET_ENV} names an existing bucket. {ENDPOINT_ENV} selects an\n\
+         objects, one object with a 24 MiB column chunk and one object split into byte ranges in library\n\
+         and server-configured sessions, and deletes the objects. {BUCKET_ENV} names an existing bucket. {ENDPOINT_ENV} selects an\n\
          S3-compatible service addressed path-style; without it the run uses real S3 with virtual-hosted\n\
          addressing. {REGION_ENV} defaults to AWS_REGION, then {DEFAULT_REGION}. Credentials come from the\n\
          default AWS chain.\n\n\
@@ -229,6 +247,7 @@ fn cases(bucket: &str, run_id: &str) -> Vec<Case> {
     let prefix = format!("algeon-s3-parquet-e2e/{run_id}");
     let single_key = format!("{prefix}/single/data.parquet");
     let ranged_key = format!("{prefix}/ranged/data.parquet");
+    let large_chunk_key = format!("{prefix}/large-chunk/data.parquet");
     let multi_objects = (0..MULTI_OBJECT_COUNT)
         .map(|index| Object {
             key: format!("{prefix}/multi/part-{index}.parquet"),
@@ -240,19 +259,29 @@ fn cases(bucket: &str, run_id: &str) -> Vec<Case> {
             name: "one object",
             location: format!("s3://{bucket}/{single_key}"),
             objects: vec![Object { key: single_key, ids: 0..SMALL_OBJECT_ROWS }],
-            ranged: false,
+            ranges: Ranges::Whole,
+            row_group_rows: ROW_GROUP_ROWS,
         },
         Case {
             name: "prefix of three objects",
             location: format!("s3://{bucket}/{prefix}/multi/"),
             objects: multi_objects,
-            ranged: false,
+            ranges: Ranges::Whole,
+            row_group_rows: ROW_GROUP_ROWS,
+        },
+        Case {
+            name: "one object with a column chunk above the KvikIO bounce buffer",
+            location: format!("s3://{bucket}/{large_chunk_key}"),
+            objects: vec![Object { key: large_chunk_key, ids: 0..LARGE_CHUNK_OBJECT_ROWS }],
+            ranges: Ranges::BySize,
+            row_group_rows: usize::try_from(LARGE_CHUNK_OBJECT_ROWS).expect("row count fits usize"),
         },
         Case {
             name: "one object in byte ranges",
             location: format!("s3://{bucket}/{ranged_key}"),
             objects: vec![Object { key: ranged_key, ids: 0..RANGED_OBJECT_ROWS }],
-            ranged: true,
+            ranges: Ranges::Split,
+            row_group_rows: ROW_GROUP_ROWS,
         },
     ]
 }
@@ -278,15 +307,17 @@ fn object_batch(ids: &Range<i64>) -> E2eResult<RecordBatch> {
 /// storage resolves for the bucket. Keys are recorded before each write so a
 /// failed run still deletes what reached the bucket.
 async fn upload(store: &dyn ObjectStore, cases: &[Case], uploaded: &mut Vec<ObjectStorePath>) -> E2eResult<()> {
-    let properties = WriterProperties::builder().set_max_row_group_row_count(Some(ROW_GROUP_ROWS)).build();
-    for object in cases.iter().flat_map(|case| &case.objects) {
-        let batch = object_batch(&object.ids)?;
-        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties.clone()))?;
-        writer.write(&batch)?;
-        let bytes = writer.into_inner()?;
-        let path = ObjectStorePath::from(object.key.as_str());
-        uploaded.push(path.clone());
-        store.put(&path, bytes.into()).await?;
+    for case in cases {
+        let properties = WriterProperties::builder().set_max_row_group_row_count(Some(case.row_group_rows)).build();
+        for object in &case.objects {
+            let batch = object_batch(&object.ids)?;
+            let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties.clone()))?;
+            writer.write(&batch)?;
+            let bytes = writer.into_inner()?;
+            let path = ObjectStorePath::from(object.key.as_str());
+            uploaded.push(path.clone());
+            store.put(&path, bytes.into()).await?;
+        }
     }
     Ok(())
 }
@@ -306,7 +337,7 @@ async fn check_cases(
     disposition: FinalPlanDisposition,
 ) -> E2eResult<()> {
     for case in cases {
-        if case.ranged {
+        if case.ranges == Ranges::Split {
             split_scans_into_ranges(ctx);
         }
         let ranged_files = check(backend, ctx, case, disposition)
@@ -343,10 +374,17 @@ async fn check(
         return Err(format!("final plan is {observed}, expected {disposition}").into());
     }
     let ranged_files = ranged_file_count(&attempt, plan.as_ref(), disposition);
-    if case.ranged != (ranged_files > 1) {
+    let expected = match case.ranges {
+        Ranges::Whole => Some(false),
+        Ranges::Split => Some(true),
+        Ranges::BySize => None,
+    };
+    if let Some(split) = expected
+        && split != (ranged_files > 1)
+    {
         return Err(format!(
             "plan has {ranged_files} ranged files, but the case expects {}",
-            if case.ranged { "several" } else { "none" }
+            if split { "several" } else { "none" }
         )
         .into());
     }
