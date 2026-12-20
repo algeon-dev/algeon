@@ -1,6 +1,6 @@
 //! Byte-stable local-Parquet cache fingerprint construction.
 
-use std::fmt::Write;
+use std::{borrow::Cow, fmt::Write};
 
 use arrow::datatypes::SchemaRef;
 use query_planning::{
@@ -43,20 +43,56 @@ pub(super) fn push_source_scan_contract(output: &mut String, source: &LocalParqu
     );
 }
 
+/// Which copy of a fingerprint a push writes.
+///
+/// The exact copy is the cache identity. The diagnostic copy is the same token
+/// stream with private locations and content identities replaced by stable
+/// hashes, so `Debug` output never carries them. Both copies are written in
+/// one pass each: rewriting the exact copy afterwards cost one whole-string
+/// search per file and token, quadratic in the file count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FingerprintView {
+    Exact,
+    Diagnostic,
+}
+
+impl FingerprintView {
+    /// The value this view writes for a private string, if there is one.
+    pub(super) fn private(self, value: Option<&str>) -> Option<Cow<'_, str>> {
+        value.map(|value| match self {
+            Self::Exact => Cow::Borrowed(value),
+            Self::Diagnostic => Cow::Owned(stable_hashed_string(value)),
+        })
+    }
+}
+
 pub(super) fn push_resolved_source_contract(
     output: &mut String,
     label: impl AsRef<str>,
     resolved_source: &ResolvedParquetSource,
+    view: FingerprintView,
 ) {
     let label = label.as_ref();
     push_optional_string(
         output,
         format!("{label}.original_location"),
-        Some(resolved_source.original_location.as_str()),
+        view.private(Some(resolved_source.original_location.as_str())).as_deref(),
     );
-    push_optional_string(output, format!("{label}.reader_location"), Some(resolved_source.reader_location()));
-    push_optional_string(output, format!("{label}.storage_domain"), resolved_source.storage_domain.as_deref());
-    push_optional_string(output, format!("{label}.content_identity"), resolved_source.content_identity.as_deref());
+    push_optional_string(
+        output,
+        format!("{label}.reader_location"),
+        view.private(Some(resolved_source.reader_location())).as_deref(),
+    );
+    push_optional_string(
+        output,
+        format!("{label}.storage_domain"),
+        view.private(resolved_source.storage_domain.as_deref()).as_deref(),
+    );
+    push_optional_string(
+        output,
+        format!("{label}.content_identity"),
+        view.private(resolved_source.content_identity.as_deref()).as_deref(),
+    );
     push_optional_string(output, format!("{label}.storage_profile_id"), resolved_source.storage_profile_id());
     push_token(output, format!("{label}.read_strategy"), resolved_source.read_strategy().as_str());
     push_token(output, format!("{label}.credential_mode"), resolved_source.credential_mode().as_str());
@@ -69,12 +105,12 @@ pub(super) fn push_resolved_source_contract(
     push_optional_string(
         output,
         format!("{label}.lakehouse_cache_root"),
-        resolved_source.lakehouse_cache_root.as_deref(),
+        view.private(resolved_source.lakehouse_cache_root.as_deref()).as_deref(),
     );
     push_optional_string(
         output,
         format!("{label}.lakehouse_cache_path"),
-        resolved_source.lakehouse_cache_path.as_deref(),
+        view.private(resolved_source.lakehouse_cache_path.as_deref()).as_deref(),
     );
     push_optional_u64(output, format!("{label}.lakehouse_cache_max_bytes"), resolved_source.lakehouse_cache_max_bytes);
     push_token(
@@ -82,75 +118,6 @@ pub(super) fn push_resolved_source_contract(
         format!("{label}.lakehouse_cache_fill_mode"),
         resolved_source.lakehouse_cache_fill_mode.as_str(),
     );
-}
-
-pub(super) fn redact_source_cache_fingerprint(output: &mut String, source: &LocalParquetSource) {
-    for (index, file) in source.files.iter().enumerate() {
-        replace_token_value(
-            output,
-            format!("file.{index}.location"),
-            file.location.reader_path().as_str(),
-            file.location.diagnostic_location().as_str(),
-        );
-        replace_token_value(
-            output,
-            format!("file.{index}.stable_id"),
-            file.stable_id.as_str(),
-            file.location.diagnostic_stable_id(file.stable_id.as_str()).as_str(),
-        );
-        redact_resolved_source_contract(output, format!("file.{index}.resolved"), &file.resolved_source);
-    }
-}
-
-pub(super) fn redact_resolved_source_contract(
-    output: &mut String,
-    label: impl AsRef<str>,
-    resolved_source: &ResolvedParquetSource,
-) {
-    let label = label.as_ref();
-    replace_token_value(
-        output,
-        format!("{label}.original_location"),
-        resolved_source.original_location.as_str(),
-        stable_hashed_string(resolved_source.original_location.as_str()).as_str(),
-    );
-    replace_token_value(
-        output,
-        format!("{label}.reader_location"),
-        resolved_source.reader_location(),
-        stable_hashed_string(resolved_source.reader_location()).as_str(),
-    );
-    replace_optional_token_value(output, format!("{label}.storage_domain"), resolved_source.storage_domain.as_deref());
-    replace_optional_token_value(
-        output,
-        format!("{label}.content_identity"),
-        resolved_source.content_identity.as_deref(),
-    );
-    replace_optional_token_value(
-        output,
-        format!("{label}.lakehouse_cache_root"),
-        resolved_source.lakehouse_cache_root.as_deref(),
-    );
-    replace_optional_token_value(
-        output,
-        format!("{label}.lakehouse_cache_path"),
-        resolved_source.lakehouse_cache_path.as_deref(),
-    );
-}
-
-pub(super) fn replace_optional_token_value(output: &mut String, key: impl AsRef<str>, value: Option<&str>) {
-    if let Some(value) = value {
-        replace_token_value(output, key, value, stable_hashed_string(value).as_str());
-    }
-}
-
-pub(super) fn replace_token_value(output: &mut String, key: impl AsRef<str>, current_value: &str, new_value: &str) {
-    let key = escape_token(key.as_ref());
-    let current_value = escape_token(current_value);
-    let new_value = escape_token(new_value);
-    let needle = format!("{key}={current_value};");
-    let replacement = format!("{key}={new_value};");
-    *output = output.replace(&needle, replacement.as_str());
 }
 
 pub(super) fn push_source_refs(output: &mut String, label: impl AsRef<str>, refs: &[SourceColumnRef]) {
