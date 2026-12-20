@@ -3456,6 +3456,18 @@ pub mod cudf::ops::replace
 pub cudf::ops::replace::FillPolicy::Following = 1
 pub cudf::ops::replace::FillPolicy::Preceding = 0
 pub mod cudf::ops::reshape
+pub mod cudf::ops::roaring_bitmap
+pub struct cudf::ops::roaring_bitmap::RoaringBitmap64
+impl cudf::ops::roaring_bitmap::RoaringBitmap64
+pub fn cudf::ops::roaring_bitmap::RoaringBitmap64::device_bytes(&self) -> usize
+pub fn cudf::ops::roaring_bitmap::RoaringBitmap64::is_empty(&self) -> bool
+pub fn cudf::ops::roaring_bitmap::RoaringBitmap64::len(&self) -> u64
+impl core::fmt::Debug for cudf::ops::roaring_bitmap::RoaringBitmap64
+pub fn cudf::ops::roaring_bitmap::RoaringBitmap64::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct cudf::ops::roaring_bitmap::RowMaskSegment<'a>
+pub cudf::ops::roaring_bitmap::RowMaskSegment::bitmap: core::option::Option<&'a cudf::ops::roaring_bitmap::RoaringBitmap64>
+pub cudf::ops::roaring_bitmap::RowMaskSegment::first_row: u64
+pub cudf::ops::roaring_bitmap::RowMaskSegment::row_count: u64
 pub mod cudf::ops::search
 pub mod cudf::ops::sorting
 #[repr(i32)] pub enum cudf::ops::sorting::NullOrder
@@ -4266,6 +4278,9 @@ pub fn cudf::Runtime::pack_columns(&self, &[&cudf::core::Column], cudf::DenseMat
 pub fn cudf::Runtime::pack_flat_column(&self, &cudf::core::Column, usize, usize, cudf::DenseMatrixLayout) -> cudf::core::error::Result<cudf::PackedMatrix>
 pub fn cudf::Runtime::unpack_dense_matrix(&self, cudf::core::Column, usize, usize, cudf::DenseMatrixLayout) -> cudf::core::error::Result<alloc::vec::Vec<cudf::Series>>
 pub fn cudf::Runtime::widen_packed_matrix_to_float64(&self, &cudf::PackedMatrix) -> cudf::core::error::Result<cudf::PackedMatrix>
+impl cudf::Runtime
+pub fn cudf::Runtime::roaring_bitmap64(&self, &roaring::treemap::RoaringTreemap) -> cudf::core::error::Result<cudf::ops::roaring_bitmap::RoaringBitmap64>
+pub fn cudf::Runtime::roaring_keep_mask(&self, &[cudf::ops::roaring_bitmap::RowMaskSegment<'_>]) -> cudf::core::error::Result<cudf::Series>
 impl core::fmt::Debug for cudf::Runtime
 pub fn cudf::Runtime::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct cudf::runtime::RuntimeBuilder
@@ -5809,6 +5824,17 @@ impl core::convert::From<cudf::ReservationUsage> for cudf::DeviceMemoryResourceU
 pub fn cudf::DeviceMemoryResourceUsage::from(cudf::ReservationUsage) -> Self
 impl core::convert::From<cudf_sys::bindings::cudf_memory_resource_usage_t> for cudf::ReservationUsage
 pub fn cudf::ReservationUsage::from(cudf_sys::bindings::cudf_memory_resource_usage_t) -> Self
+pub struct cudf::RoaringBitmap64
+impl cudf::ops::roaring_bitmap::RoaringBitmap64
+pub fn cudf::ops::roaring_bitmap::RoaringBitmap64::device_bytes(&self) -> usize
+pub fn cudf::ops::roaring_bitmap::RoaringBitmap64::is_empty(&self) -> bool
+pub fn cudf::ops::roaring_bitmap::RoaringBitmap64::len(&self) -> u64
+impl core::fmt::Debug for cudf::ops::roaring_bitmap::RoaringBitmap64
+pub fn cudf::ops::roaring_bitmap::RoaringBitmap64::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct cudf::RowMaskSegment<'a>
+pub cudf::RowMaskSegment::bitmap: core::option::Option<&'a cudf::ops::roaring_bitmap::RoaringBitmap64>
+pub cudf::RowMaskSegment::first_row: u64
+pub cudf::RowMaskSegment::row_count: u64
 pub struct cudf::Runtime
 impl cudf::Runtime
 pub fn cudf::Runtime::binding_id(&self) -> cudf::runtime::ExecutionBindingId
@@ -5863,6 +5889,9 @@ pub fn cudf::Runtime::pack_columns(&self, &[&cudf::core::Column], cudf::DenseMat
 pub fn cudf::Runtime::pack_flat_column(&self, &cudf::core::Column, usize, usize, cudf::DenseMatrixLayout) -> cudf::core::error::Result<cudf::PackedMatrix>
 pub fn cudf::Runtime::unpack_dense_matrix(&self, cudf::core::Column, usize, usize, cudf::DenseMatrixLayout) -> cudf::core::error::Result<alloc::vec::Vec<cudf::Series>>
 pub fn cudf::Runtime::widen_packed_matrix_to_float64(&self, &cudf::PackedMatrix) -> cudf::core::error::Result<cudf::PackedMatrix>
+impl cudf::Runtime
+pub fn cudf::Runtime::roaring_bitmap64(&self, &roaring::treemap::RoaringTreemap) -> cudf::core::error::Result<cudf::ops::roaring_bitmap::RoaringBitmap64>
+pub fn cudf::Runtime::roaring_keep_mask(&self, &[cudf::ops::roaring_bitmap::RowMaskSegment<'_>]) -> cudf::core::error::Result<cudf::Series>
 impl core::fmt::Debug for cudf::Runtime
 pub fn cudf::Runtime::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct cudf::RuntimeBuilder

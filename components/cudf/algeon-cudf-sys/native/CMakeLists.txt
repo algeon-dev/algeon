@@ -274,6 +274,7 @@ add_library(
   src/reduction.cpp
   src/concatenate.cpp
   src/reshape.cpp
+  src/roaring_bitmap.cu
   src/matrix_pack.cu
   src/validation.cu
   src/dictionary.cpp

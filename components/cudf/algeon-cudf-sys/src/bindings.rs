@@ -131,6 +131,8 @@ pub type _bindgen_ty_11 = core::ffi::c_uint;
 pub type cudf_reservation_handle = *mut cudf_reservation_handle_state;
 #[doc = " Opaque handle to one query-scoped CUDA memory domain."]
 pub type cudf_query_memory_domain_handle = *mut cudf_query_memory_domain_handle_state;
+#[doc = " Opaque handle to a materialized libcudf 64-bit roaring bitmap."]
+pub type cudf_roaring_bitmap64_handle = *mut cudf_roaring_bitmap64_handle_state;
 #[doc = " Column sort order."]
 pub type cudf_order_t = core::ffi::c_uint;
 #[doc = " Null ordering within sorted output."]
@@ -595,6 +597,19 @@ pub struct cudf_query_memory_domain_allocation_t {
     pub aligned_bytes: usize,
     pub alignment: usize,
     pub reserved: [u64; 2usize],
+}
+#[repr(C)]
+#[derive(Debug)]
+pub struct cudf_roaring_bitmap64_handle_state {
+    _unused: [u8; 0],
+}
+#[doc = " One run of consecutive row positions for `cudf_roaring_bitmap64_keep_mask_ex`.\n\n Row `i` of the segment, for `i` in `[0, row_count)`, has position\n `first_row + i`. A NULL `bitmap` keeps every row of the segment."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cudf_roaring_bitmap64_row_segment_t {
+    pub bitmap: cudf_roaring_bitmap64_handle,
+    pub first_row: u64,
+    pub row_count: u64,
 }
 #[repr(C)]
 #[derive(Debug)]
@@ -2982,6 +2997,29 @@ unsafe extern "C" {
         column_major: i32,
         options: *const cudf_exec_options_t,
         out: *mut cudf_column_handle,
+    ) -> cudf_status_t;
+    #[doc = " Copy a serialized 64-bit roaring bitmap to the device.\n\n `bytes[0..len)` must hold one bitmap in the portable 64-bit format: a\n little-endian `uint64_t` bucket count, then for each bucket in ascending\n order a `uint32_t` high key followed by a 32-bit portable roaring bitmap.\n libcudf reads the bytes without bounds or format checks, so a malformed\n buffer is undefined behavior; the shim only rejects `len < 8` and a parse\n whose size differs from `len`, both with CUDF_ERROR_INVALID_ARGUMENT.\n\n The bitmap allocates through the device's current resource, the device\n memory domain adaptor, on `options->stream`: a query-domain member attached\n to that stream is charged, and otherwise `options->mr` receives the bytes.\n The host bytes are copied asynchronously and the stream is synchronized\n before the call returns, so `bytes` may be released afterwards. The handle\n retains the stream and memory resource; its device memory is released on\n that stream by `cudf_roaring_bitmap64_destroy`.\n\n `options` must name an explicit valid device and non-NULL stream/MR."]
+    pub fn cudf_roaring_bitmap64_create_ex(
+        bytes: *const u8,
+        len: usize,
+        out: *mut cudf_roaring_bitmap64_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Return the serialized bitmap bytes held on the device. The bucket directory\n libcudf allocates beside them, one small descriptor per bucket, is not\n included."]
+    pub fn cudf_roaring_bitmap64_device_allocated_size(
+        handle: cudf_roaring_bitmap64_handle,
+        out: *mut usize,
+    ) -> cudf_status_t;
+    #[doc = " Return the number of keys in the bitmap."]
+    pub fn cudf_roaring_bitmap64_cardinality(handle: cudf_roaring_bitmap64_handle, out: *mut u64) -> cudf_status_t;
+    #[doc = " Destroy a bitmap under its creation device; its device memory is released\n on the creation stream. Ownership is consumed on call; failure quarantines\n the handle and must not be retried."]
+    pub fn cudf_roaring_bitmap64_destroy(handle: cudf_roaring_bitmap64_handle) -> cudf_status_t;
+    #[doc = " Build a non-null BOOL8 keep mask over `segments[0..num_segments)`.\n\n The output has the sum of the segments' `row_count` rows, in segment\n order. Row `i` of segment `s` is true unless `s.bitmap` is non-NULL and\n contains `s.first_row + i`. A total above the cudf row limit, or a segment\n whose last position exceeds UINT64_MAX, fails with CUDF_ERROR_SIZE_OVERFLOW\n before any allocation. A bitmap on a device other than `options->device`\n fails with CUDF_ERROR_INVALID_ARGUMENT.\n\n The output is allocated from `options->mr`. Each segment with a bitmap\n also allocates a temporary UINT64 key column of `row_count` rows through\n the device's current resource on `options->stream`; it is released on that\n stream before the next segment's keys are allocated, so the transient\n device memory is 8 bytes per row of the largest such segment plus the\n output. The bitmaps must stay alive until the enqueued work completes.\n\n `options` must name an explicit valid device and non-NULL stream/MR."]
+    pub fn cudf_roaring_bitmap64_keep_mask_ex(
+        segments: *const cudf_roaring_bitmap64_row_segment_t,
+        num_segments: usize,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
     #[doc = " Check if elements of `needles` exist in `haystack` with explicit execution\n context.\n\n `options` must be non-NULL, name an explicit valid device, provide a\n non-NULL stream, and provide a non-NULL memory resource. `options->mr` must\n outlive the returned column."]
     pub fn cudf_contains_ex(

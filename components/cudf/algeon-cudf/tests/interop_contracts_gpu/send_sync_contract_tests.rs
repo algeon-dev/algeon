@@ -1,8 +1,8 @@
 use std::thread;
 
 use cudf::{
-    DataFrameHashJoin, DataFrameHashJoinOptions, DataFrameJoinIndices, DataFrameJoinPairIndices, Runtime,
-    core::column::DeviceSlice, interop::cuda_stream_handle, runtime::CudaStream,
+    DataFrameHashJoin, DataFrameHashJoinOptions, DataFrameJoinIndices, DataFrameJoinPairIndices, RoaringBitmap64,
+    Runtime, core::column::DeviceSlice, interop::cuda_stream_handle, runtime::CudaStream,
 };
 use rapids_interop::{
     CompletionAuthority, PreparedColumnExport, PreparedTableExport, ProducerReadiness, ReadStartAuthority,
@@ -19,6 +19,7 @@ assert_impl_all!(DataFrameHashJoin: Send, Sync);
 assert_impl_all!(DataFrameHashJoinOptions: Send, Sync);
 assert_impl_all!(DataFrameJoinIndices: Send, Sync);
 assert_impl_all!(DataFrameJoinPairIndices: Send, Sync);
+assert_impl_all!(RoaringBitmap64: Send, Sync);
 
 #[test]
 fn prepared_column_export_can_activate_and_complete_on_worker_thread() {

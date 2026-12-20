@@ -18,6 +18,7 @@
 #include "cudf_rust/query_memory_domain.h"
 #include "cudf_rust/reduction.h"
 #include "cudf_rust/reservation.h"
+#include "cudf_rust/roaring_bitmap.h"
 #include "cudf_rust/sorting.h"
 #include "cudf_rust/stream_compaction.h"
 #include "cudf_rust/strings.h"
@@ -217,6 +218,12 @@ static_assert(offsetof(cudf_column_host_node_t, num_children) == 2 * sizeof(size
 static_assert(sizeof(cudf_column_host_node_t) == 2 * sizeof(size_t) + 6 * sizeof(int32_t), "cudf_column_host_node_t must be two byte counts and five 32-bit fields with tail padding");
 static_assert(std::is_standard_layout_v<cudf_column_device_buffers_t> && sizeof(cudf_column_device_buffers_t) == 2 * sizeof(void*), "cudf_column_device_buffers_t must be two addresses");
 static_assert(std::is_standard_layout_v<cudf_host_span_t> && offsetof(cudf_host_span_t, bytes) == sizeof(void*) && sizeof(cudf_host_span_t) == sizeof(void*) + sizeof(size_t), "cudf_host_span_t must be an address and a byte count");
+
+static_assert(std::is_standard_layout_v<cudf_roaring_bitmap64_row_segment_t>, "cudf_roaring_bitmap64_row_segment_t must be standard layout");
+static_assert(offsetof(cudf_roaring_bitmap64_row_segment_t, bitmap) == 0, "cudf_roaring_bitmap64_row_segment_t::bitmap must be the first field");
+static_assert(offsetof(cudf_roaring_bitmap64_row_segment_t, first_row) == sizeof(void*), "cudf_roaring_bitmap64_row_segment_t::first_row must follow bitmap");
+static_assert(offsetof(cudf_roaring_bitmap64_row_segment_t, row_count) == sizeof(void*) + sizeof(uint64_t), "cudf_roaring_bitmap64_row_segment_t::row_count must follow first_row");
+static_assert(sizeof(cudf_roaring_bitmap64_row_segment_t) == sizeof(void*) + 2 * sizeof(uint64_t), "cudf_roaring_bitmap64_row_segment_t must be a handle and two 64-bit fields");
 
 static_assert(std::is_standard_layout_v<cudf_row_predicate_node_t>, "cudf_row_predicate_node_t must be standard layout");
 static_assert(offsetof(cudf_row_predicate_node_t, kind) == 0, "cudf_row_predicate_node_t::kind must be the first field");

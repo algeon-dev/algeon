@@ -28,6 +28,7 @@
 #include "replace.h"
 #include "reservation.h"
 #include "reshape.h"
+#include "roaring_bitmap.h"
 #include "scalar.h"
 #include "search.h"
 #include "sorting.h"

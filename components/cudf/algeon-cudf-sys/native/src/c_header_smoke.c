@@ -129,6 +129,13 @@ static int cudf_rust_c_header_smoke(void) {
   SMOKE_CHECK_FN(cudf_status_t, cudf_hash_join_device_allocated_size, cudf_hash_join_handle, size_t*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_distinct_hash_join_destroy, cudf_distinct_hash_join_handle);
 
+  // Roaring bitmaps
+  SMOKE_CHECK_FN(cudf_status_t, cudf_roaring_bitmap64_create_ex, uint8_t const*, size_t, cudf_roaring_bitmap64_handle*, cudf_exec_options_t const*);
+  SMOKE_CHECK_FN(cudf_status_t, cudf_roaring_bitmap64_device_allocated_size, cudf_roaring_bitmap64_handle, size_t*);
+  SMOKE_CHECK_FN(cudf_status_t, cudf_roaring_bitmap64_cardinality, cudf_roaring_bitmap64_handle, uint64_t*);
+  SMOKE_CHECK_FN(cudf_status_t, cudf_roaring_bitmap64_destroy, cudf_roaring_bitmap64_handle);
+  SMOKE_CHECK_FN(cudf_status_t, cudf_roaring_bitmap64_keep_mask_ex, cudf_roaring_bitmap64_row_segment_t const*, size_t, cudf_column_handle*, cudf_exec_options_t const*);
+
   // Scalars and reduction
   SMOKE_CHECK_FN(cudf_status_t, cudf_scalar_create_numeric_ex, cudf_type_id_t, void const*, int32_t, cudf_exec_options_t const*, cudf_scalar_handle*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_scalar_create_string_ex, char const*, int32_t, cudf_exec_options_t const*, cudf_scalar_handle*);

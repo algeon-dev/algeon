@@ -164,3 +164,20 @@ so the reported retained bytes exclude per-batch match indices. Sealing is one
 way, and the safe API exposes output rows and materialization only on the
 finalized owner. The ascending gather map retains the original execution domain
 independently of state destruction.
+
+## Roaring bitmaps
+
+`cudf_roaring_bitmap64_create_ex` hands its bytes to libcudf, which parses
+them without bounds or format checks. Pass only a well-formed portable 64-bit
+serialization; the safe API serializes a `roaring::RoaringTreemap`. The shim
+rejects fewer than 8 bytes and a parse whose size differs from `len`, after
+the parse has read the buffer. libcudf allocates the bitmap through its
+current device resource, which the strict exec resolver has verified is the
+device domain adaptor routed for the call's stream, and the shim synchronizes
+that stream before returning, so the bytes may be released afterwards.
+
+The handle releases its device memory on the creation stream and retains that
+stream and resource. A keep mask on another stream reads the bitmap; make the
+creation stream wait for that read before destroying the handle. The safe
+`Runtime::roaring_keep_mask` does this with its consumer completion fence. The
+bitmap is immutable after creation, so `RoaringBitmap64` is `Send` and `Sync`.

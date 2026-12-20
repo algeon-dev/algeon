@@ -35,6 +35,7 @@ pub mod partitioning;
 pub mod reduction;
 pub mod replace;
 pub mod reshape;
+pub mod roaring_bitmap;
 pub mod search;
 pub mod sorting;
 pub mod stream_compaction;

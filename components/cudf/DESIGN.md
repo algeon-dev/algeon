@@ -176,6 +176,7 @@ owner and borrowed-token rows at compile time.
 | `HostDataFrame`, `PinnedSlabPool` | yes | yes | pinned host memory has no thread affinity; a host frame's slabs are only read once its move has completed |
 | `CudaStream`, `CudaEvent`, `DeviceMemoryResource` | yes | yes | CUDA handles and RMM resources accept concurrent use |
 | `ColumnView`, `TableView` | no | no | hold a raw native view handle bound to the owner's lifetime |
+| `RoaringBitmap64` | yes | yes | immutable after construction; destroy enters the creation device |
 | `DataFrameMixedLeftJoinState`, `DataFrameHashLeftMatchState` | yes | no | mutation requires exclusive access |
 | `DeviceEntryGuard` | no | no | the current CUDA device is host-thread state |
 | `cudf_sys::BorrowedStream` | yes | no | moving is allowed; shared submission needs the owner's synchronization |
