@@ -1,5 +1,7 @@
 //! Snapshot consistency across execution modes and native results for local Iceberg tables.
 
+#[path = "support/evolution.rs"]
+mod evolution_fixture;
 #[path = "support/warehouse.rs"]
 mod support;
 
@@ -8,6 +10,8 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use algeon::{
     AttemptOptions,
     backend::{GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership},
+    error::{ErrorCode, QueryFailure},
+    native_exec::{NativeExecutionConfig, SourceChunking, below_native_admission},
     planner::GpuExecutionMode,
 };
 use datafusion::{
@@ -27,9 +31,11 @@ use datafusion::{
 };
 use futures::TryStreamExt;
 use iceberg::spec::{NestedField, PrimitiveType, Type};
-use query_runtime::observability::AttemptDisposition;
+use query_runtime::observability::{
+    AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptDisposition, AttemptOutcome,
+};
 
-use crate::support::{Warehouse, people_schema, write_people};
+use crate::support::{Warehouse, delete_cases, people_schema, write_people};
 
 const SQL: &str = "SELECT name, year, SUM(id) AS total FROM {table} WHERE id > 1 GROUP BY name, year ORDER BY name";
 
@@ -44,14 +50,19 @@ async fn collect_native(backend: &GpuBackend, ctx: &SessionContext, sql: &str) -
     let operators = rendered.lines().map(|line| line.trim().split(':').next().unwrap()).collect::<Vec<_>>();
     assert_eq!(operators, ["NativeAdmissionExec", "AlgeonNativeExec"], "{rendered}");
     let native = attempt.execute_physical_plan(plan, ctx).unwrap().try_collect::<Vec<_>>().await.unwrap();
-    attempt.completion().await;
+    assert_eq!(attempt.completion().await.cleanup_disposition, AttemptCleanupDisposition::Completed);
     native
 }
 
 fn session(mode: GpuExecutionMode) -> (GpuBackend, SessionContext) {
+    session_with_chunking(mode, SourceChunking::default())
+}
+
+fn session_with_chunking(mode: GpuExecutionMode, chunking: SourceChunking) -> (GpuBackend, SessionContext) {
     let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
     let backend = GpuBackend::builder()
         .with_devices([device])
+        .with_native_execution_config(NativeExecutionConfig::new(chunking))
         .with_execution_mode(mode)
         .build()
         .expect("the Iceberg GPU test requires CUDA device 0");
@@ -169,5 +180,118 @@ async fn a_local_warehouse_table_executes_natively_with_listing_table_results() 
             assert_eq!(actual, &Int64Array::from(expected), "{sql}");
         }
     }
+    backend.close_and_wait(Duration::from_secs(10)).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_reads_preserve_evolution_and_position_deletes() {
+    let warehouse = Warehouse::new().await;
+    evolution_fixture::prepare(&warehouse).await;
+    warehouse.deleted_people().await;
+    let (backend, ctx) = session(GpuExecutionMode::NativeRequired);
+    warehouse.register(&ctx).await;
+    evolution_fixture::check_values(&collect_native(&backend, &ctx, evolution_fixture::VALUES).await);
+    evolution_fixture::check_totals(&collect_native(&backend, &ctx, evolution_fixture::TOTALS).await);
+    for (sql, expected) in evolution_fixture::cases().into_iter().chain(delete_cases()) {
+        let batches = collect_native(&backend, &ctx, sql).await;
+        let mut actual = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                column.iter().map(Option::unwrap)
+            })
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "{sql}");
+    }
+    backend.close_and_wait(Duration::from_secs(10)).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn position_deletes_keep_file_offsets_across_chunks_and_scan_limits() {
+    let warehouse = Warehouse::new().await;
+    warehouse.retry_deletes().await;
+    let chunking = SourceChunking::try_new(32 * 1024, 1, 4, 1).unwrap();
+    let (backend, ctx) = session_with_chunking(GpuExecutionMode::NativeRequired, chunking);
+    warehouse.register(&ctx).await;
+    ctx.sql("SET datafusion.execution.parquet.pushdown_filters = true").await.unwrap().collect().await.unwrap();
+    for cancel in [false, true] {
+        let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
+        let mut stream = attempt.execute_sql(&ctx, "SELECT id FROM iceberg.ns.retry_deleted").await.unwrap();
+        // Poll through admission before abandoning the stream.
+        assert!(stream.try_next().await.unwrap().is_some());
+        if cancel {
+            attempt.cancellation().cancel();
+        }
+        drop(stream);
+        let report = attempt.completion().await;
+        assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::Completed);
+        assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
+        assert!(matches!(
+            (cancel, &report.outcome),
+            (true, AttemptOutcome::Cancelled) | (false, AttemptOutcome::Dropped)
+        ));
+    }
+    for (suffix, first, take) in [("", 0, 32752), ("WHERE id >= 8192", 8192, 24564), ("LIMIT 4096", 0, 4096)] {
+        let sql = format!("SELECT id FROM iceberg.ns.retry_deleted {suffix}");
+        let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
+        let plan = attempt.plan_sql(&ctx, &sql).await.unwrap();
+        let batches =
+            attempt.execute_physical_plan(Arc::clone(&plan), &ctx).unwrap().try_collect::<Vec<_>>().await.unwrap();
+        let report = attempt.completion().await;
+        assert_eq!(report.disposition, AttemptDisposition::Native);
+        assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::Completed);
+        let metrics = below_native_admission(&plan).metrics().unwrap();
+        let committed = metrics.sum_by_name("source_chunks_committed").unwrap().as_usize();
+        assert!(committed > 1, "{sql}: {committed}");
+        if first == 8192 {
+            assert_eq!(metrics.sum_by_name("row_groups_committed").unwrap().as_usize(), 6, "{sql}");
+        }
+        let ids = batches.iter().flat_map(|batch| {
+            batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().iter().map(Option::unwrap)
+        });
+        let expected = (first..32768_i64).filter(|id| !matches!(id % 4096, 0 | 4095)).take(take);
+        assert!(ids.eq(expected), "{sql}");
+    }
+    backend.close_and_wait(Duration::from_secs(10)).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn position_delete_retry_under_cap() {
+    let warehouse = Warehouse::new().await;
+    warehouse.retry_deletes().await;
+    let chunking = SourceChunking::try_new(64 * 1024 * 1024, 8, 8, 1).unwrap();
+    let (backend, ctx) = session_with_chunking(GpuExecutionMode::NativeRequired, chunking);
+    warehouse.register(&ctx).await;
+    let sql = "SELECT id FROM iceberg.ns.retry_deleted";
+
+    // The tiny pages require more decoder scratch than a single group can
+    // obtain under this cap. A later attempt must still be able to run.
+    let failed = backend.begin_attempt(AttemptOptions::default().with_query_cap_bytes(512 * 1024)).unwrap();
+    let error = failed.execute_sql(&ctx, sql).await.unwrap().try_collect::<Vec<_>>().await.unwrap_err();
+    assert_eq!(QueryFailure::from(error).code(), ErrorCode::QueryMemoryLimitExceeded);
+    let report = failed.completion().await;
+    assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::Completed);
+    assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
+
+    // The output fits in 4 MiB, but decoding all eight groups at once does not.
+    let attempt = backend.begin_attempt(AttemptOptions::default().with_query_cap_bytes(4 * 1024 * 1024)).unwrap();
+    let plan = attempt.plan_sql(&ctx, sql).await.unwrap();
+    let batches =
+        attempt.execute_physical_plan(Arc::clone(&plan), &ctx).unwrap().try_collect::<Vec<_>>().await.unwrap();
+    let report = attempt.completion().await;
+    assert_eq!(report.disposition, AttemptDisposition::Native);
+    assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::Completed);
+    assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
+    let metrics = below_native_admission(&plan).metrics().unwrap();
+    let metric = |name| metrics.sum_by_name(name).unwrap().as_usize();
+    assert_eq!(metric("source_chunks_planned"), 1);
+    assert!(metric("source_chunks_retried") > 0);
+    assert!(metric("source_chunks_committed") > 1);
+    assert_eq!(metric("row_groups_committed"), 8);
+    let ids = batches
+        .iter()
+        .flat_map(|batch| batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().iter().map(Option::unwrap));
+    assert!(ids.eq((0..32768_i64).filter(|id| !matches!(id % 4096, 0 | 4095))));
     backend.close_and_wait(Duration::from_secs(10)).unwrap();
 }

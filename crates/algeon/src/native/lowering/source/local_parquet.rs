@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use datafusion::{
     datasource::{
@@ -8,8 +8,8 @@ use datafusion::{
     physical_plan::{ExecutionPlan, filter::FilterExec},
 };
 use query_planning::{
-    expr::LimitSpec as NativeLimitSpec,
-    plan::QueryPlanBuilder as NativeQueryPlanBuilder,
+    expr::{BinaryOp, Expr, LimitSpec as NativeLimitSpec, LiteralValue},
+    plan::{NodeId, QueryPlanBuilder as NativeQueryPlanBuilder, WindowFunction, WindowSpec},
     source::{
         LiteralBatchSource as NativeLiteralBatchSource, LocalParquetSource as NativeLocalParquetSource,
         ScanLimitDisposition as NativeScanLimitDisposition, SourceNode as NativeSourceNode,
@@ -138,12 +138,13 @@ pub(super) fn lower_local_parquet_source_input(
         && parquet_source.filter().as_ref().and_then(scan_predicate_without_dynamic_filter_hints).is_some();
     let effective_scan_limit =
         if filter.is_none() { combine_scan_limits(file_scan.limit, pushed_scan_limit) } else { file_scan.limit };
-    let source_scan_limit = if scan_only_row_predicate { None } else { effective_scan_limit };
+    let selects_rows = !native_files.skipped.is_empty();
+    let source_scan_limit = if scan_only_row_predicate || selects_rows { None } else { effective_scan_limit };
     let post_predicate_scan_limit = scan_only_row_predicate.then_some(effective_scan_limit).flatten();
 
     let source_bindings = source_bindings_for_schema(&source_output_schema, source_exec.schema());
     let mut native_source = NativeLocalParquetSource::from_files(
-        native_files,
+        native_files.files,
         Arc::clone(&source_output_schema),
         column_requirements.read_columns.clone(),
     )
@@ -162,14 +163,16 @@ pub(super) fn lower_local_parquet_source_input(
     .with_unique_key_columns(source_unique_key_columns(source_exec, &source_bindings))
     .with_scan_limit(source_scan_limit);
     let mut reader_pushdown_covers_filter = false;
-    if let Some(predicate) = source_reader_pushdown_predicate(
-        parquet_source,
-        filter,
-        source_scan_limit,
-        &source_output_schema,
-        Arc::clone(&table_schema),
-        &native_source,
-    )? {
+    if !selects_rows
+        && let Some(predicate) = source_reader_pushdown_predicate(
+            parquet_source,
+            filter,
+            source_scan_limit,
+            &source_output_schema,
+            Arc::clone(&table_schema),
+            &native_source,
+        )?
+    {
         reader_pushdown_covers_filter = predicate.covers_filter;
         let max_rows = if reader_predicate_proves_local_parquet_at_most_one_row(
             table_schema.as_ref(),
@@ -195,12 +198,18 @@ pub(super) fn lower_local_parquet_source_input(
         source_reads,
     );
     preserve_resolved_source_diagnostics(&mut native_source.diagnostics, &source_contract_diagnostics);
-    if source_scan_limit.is_none() && post_predicate_scan_limit.is_some() {
+    if source_scan_limit.is_none() && effective_scan_limit.is_some() {
         native_source.diagnostics.scan_limit_disposition = NativeScanLimitDisposition::Absent;
     }
     native_source.diagnostics.selected_row_group_stats = selected_row_group_stats;
 
-    let source_node = builder.add_source(NativeSourceNode::LocalParquet(native_source));
+    let mut source_node = add_selected_source(builder, native_source, native_files.skipped)?;
+    if selects_rows
+        && !scan_only_row_predicate
+        && let Some(limit) = effective_scan_limit
+    {
+        source_node = builder.add_limit(source_node, NativeLimitSpec::fetch(limit))?;
+    }
     let scan_only_post_scan_predicate = if filter.is_none() && !reader_pushdown_covers_filter {
         parquet_source.filter().and_then(|predicate| scan_predicate_without_dynamic_filter_hints(&predicate))
     } else {
@@ -263,6 +272,86 @@ pub(super) fn lower_local_parquet_source_input(
     }
 }
 
+/// Number the committed chunks of each affected file in physical read
+/// order. Retry children replace their parent in order. The window keeps
+/// SQL predicates and limits above the position filter, and the cached
+/// source below it contains only physical rows, independent of the snapshot.
+fn add_selected_source(
+    builder: &mut NativeQueryPlanBuilder,
+    mut source: NativeLocalParquetSource,
+    mut skipped: BTreeMap<usize, Vec<Range<i64>>>,
+) -> Result<NodeId, LoweringFailure> {
+    if skipped.is_empty() {
+        return Ok(builder.add_source(NativeSourceNode::LocalParquet(source)));
+    }
+    let schema = Arc::clone(&source.schema);
+    let mut name = "__algeon_row_position".to_string();
+    while schema.column_with_name(&name).is_some() {
+        name.push('_');
+    }
+    let mut inputs = Vec::new();
+    let mut files = std::mem::take(&mut source.files).into_iter().enumerate().peekable();
+    while let Some((index, file)) = files.next() {
+        let mut branch = source.clone();
+        branch.files.push(file);
+        let ranges = skipped.remove(&index);
+        // Adjacent unaffected files keep the multi-file reader and its
+        // batching. A partially selected file needs its own ordinal origin.
+        if ranges.is_none() {
+            while let Some((_, file)) = files.next_if(|(index, _)| !skipped.contains_key(index)) {
+                branch.files.push(file);
+            }
+        }
+        branch.refresh_diagnostics();
+        let input = builder.add_source(NativeSourceNode::LocalParquet(branch));
+        let Some(ranges) = ranges else {
+            inputs.push(input);
+            continue;
+        };
+        let numbered =
+            builder.add_window(input, WindowSpec::new(vec![], vec![], vec![WindowFunction::row_number_i64(&name)]))?;
+        let filtered = builder.add_filter(numbered, position_filter(&name, ranges))?;
+        let columns = schema.fields().iter().map(|field| Expr::column(field.name())).collect();
+        inputs.push(builder.add_projection(filtered, projection_outputs(columns, &schema)?)?);
+    }
+    if inputs.len() == 1 {
+        return Ok(inputs[0]);
+    }
+    Ok(builder.add_union(inputs, schema)?)
+}
+
+fn position_filter(name: &str, ranges: Vec<Range<i64>>) -> Expr {
+    let literal = |value| Expr::literal(LiteralValue::Int64(value));
+    let mut isolated = Vec::new();
+    let mut predicates = Vec::new();
+    for range in ranges {
+        if range.end - range.start == 1 {
+            isolated.push(literal(range.start));
+        } else {
+            predicates.push(Expr::binary(
+                Expr::binary(Expr::column(name), BinaryOp::Lt, literal(range.start)),
+                BinaryOp::Or,
+                Expr::binary(Expr::column(name), BinaryOp::GtEq, literal(range.end)),
+            ));
+        }
+    }
+    if !isolated.is_empty() {
+        predicates.push(Expr::not_in_list(Expr::column(name), isolated));
+    }
+    // Keep expression depth logarithmic for fragmented range selections.
+    while predicates.len() > 1 {
+        let mut iter = predicates.into_iter();
+        predicates = Vec::new();
+        while let Some(left) = iter.next() {
+            predicates.push(match iter.next() {
+                Some(right) => Expr::binary(left, BinaryOp::And, right),
+                None => left,
+            });
+        }
+    }
+    predicates.pop().expect("a partial selection skips at least one row")
+}
+
 /// Lowers a scan whose parent reads only its row count. Without a row-level
 /// predicate no column decides which rows exist, so the source reads none and
 /// emits one row-count weight per read unit.
@@ -292,7 +381,7 @@ fn lower_local_parquet_row_count(
         &column_requirements,
         source_reads,
     )?;
-    let mut source = NativeLocalParquetSource::zero_column_count(native_files).with_scan_limit(file_scan.limit);
+    let mut source = NativeLocalParquetSource::zero_column_count(native_files.files).with_scan_limit(file_scan.limit);
     let source_contract_diagnostics = source.diagnostics.clone();
     let selected_row_group_stats = source.diagnostics.selected_row_group_stats.clone();
     source.diagnostics = local_parquet_source_diagnostics(

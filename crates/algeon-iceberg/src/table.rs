@@ -1,5 +1,7 @@
 //! [`IcebergTableProvider`]: an Iceberg table planned as a Parquet scan.
 
+mod deletes;
+
 use std::{
     collections::HashMap,
     fmt,
@@ -20,16 +22,23 @@ use datafusion::{
         file_format::{FileFormat, parquet::ParquetFormat},
         listing::PartitionedFile,
         physical_plan::{FileGroup, FileScanConfigBuilder, parquet::metadata::DFParquetMetadata},
-        table_schema::TableSchema,
     },
     execution::{cache::cache_manager::FileMetadataCache, object_store::ObjectStoreUrl},
     logical_expr::{Expr, TableProviderFilterPushDown},
     object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, path::Path as ObjectPath},
-    physical_expr::{PhysicalExpr, expressions::Column},
+    physical_expr::{
+        PhysicalExpr,
+        expressions::{CastExpr, Column},
+    },
     physical_plan::{ExecutionPlan, empty::EmptyExec, projection::ProjectionExec, union::UnionExec},
 };
 use futures::{StreamExt, TryStreamExt, stream};
-use iceberg::{Catalog, TableIdent, scan::FileScanTask, spec::DataFileFormat, table::Table};
+use iceberg::{
+    Catalog, TableIdent,
+    scan::FileScanTask,
+    spec::{DataContentType, DataFileFormat},
+    table::Table,
+};
 use parquet::{
     DecodeResult,
     arrow::parquet_to_arrow_schema,
@@ -41,7 +50,7 @@ use parquet::{
 use tokio::sync::OnceCell;
 
 use crate::{
-    binding::{BoundProjection, FileBinding, identity_partition_sources},
+    binding::{BoundProjection, FileBinding},
     error::{SCAN_OPERATION, UnsupportedReason, iceberg_error, unsupported},
     predicate::filters_to_predicate,
     schema::table_arrow_schema,
@@ -246,6 +255,7 @@ impl IcebergTableProvider {
         let metadata_cache = runtime_env.cache_manager.get_file_metadata_cache();
         let metadata_size_hint = state.table_options().parquet.global.metadata_size_hint;
         let collect_statistics = state.config().collect_statistics();
+        let mut deletes = deletes::load(&store, &located).await?;
         let mut files = stream::iter(located)
             .map(|(task, path)| {
                 let store = Arc::clone(&store);
@@ -253,6 +263,7 @@ impl IcebergTableProvider {
                 let metadata_cache = Arc::clone(&metadata_cache);
                 let context = &context;
                 let projected = projected_schema.fields();
+                let positions = deletes.remove(task.data_file_path());
                 async move {
                     context
                         .partitioned_file(
@@ -264,6 +275,7 @@ impl IcebergTableProvider {
                             &task,
                             path,
                             projected,
+                            positions,
                         )
                         .await
                 }
@@ -273,7 +285,7 @@ impl IcebergTableProvider {
         let mut layouts = HashMap::new();
         let mut groups = Vec::new();
         while let Some((physical, binding, file)) = files.try_next().await? {
-            let key = (physical, binding.indices.clone());
+            let key = (physical, binding.indices.clone(), binding.schema.table_partition_cols().clone());
             let index = *layouts.entry(key).or_insert_with(|| {
                 groups.push((binding, Vec::new()));
                 groups.len() - 1
@@ -306,16 +318,16 @@ async fn parquet_scan(
         .map(|group| {
             let statistics = Statistics::try_merge_iter(
                 group.iter().filter_map(|file| file.statistics.as_deref()),
-                &binding.schema,
+                binding.schema.table_schema(),
             )?;
             Ok(group.with_statistics(Arc::new(statistics)))
         })
         .collect::<DataFusionResult<Vec<_>>>()?;
     let statistics = Statistics::try_merge_iter(
         file_groups.iter().filter_map(|group| group.file_statistics(None)),
-        &binding.schema,
+        binding.schema.table_schema(),
     )?;
-    let source = format.file_source(TableSchema::from(binding.schema));
+    let source = format.file_source(binding.schema);
     let config = FileScanConfigBuilder::new(store_url, source)
         .with_file_groups(file_groups)
         .with_statistics(statistics)
@@ -327,7 +339,12 @@ async fn parquet_scan(
     if &schema != projected_schema {
         let aliases = projected_schema.fields().iter().enumerate().map(|(index, field)| {
             let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(schema.field(index).name(), index));
-            (column, field.name().clone())
+            let expr = if schema.field(index).data_type() == field.data_type() {
+                column
+            } else {
+                Arc::new(CastExpr::new(column, field.data_type().clone(), None))
+            };
+            (expr, field.name().clone())
         });
         input = Arc::new(ProjectionExec::try_new(aliases, input)?);
     }
@@ -351,9 +368,36 @@ impl ScanContext<'_> {
     fn check_task(&self, task: &FileScanTask) -> Result<(ObjectStoreUrl, ObjectPath)> {
         let location = task.data_file_path();
         let file_rejection = |reason, message: &str| self.rejection(reason, message).with_fact("path", location);
-        if !task.deletes().is_empty() {
-            return Err(file_rejection(UnsupportedReason::DeleteFiles, "a data file of the snapshot has delete files")
+        let data = split_location(location).ok_or_else(|| {
+            file_rejection(
+                UnsupportedReason::UnsupportedLocationScheme,
+                "a data file of the snapshot is outside s3:// storage",
+            )
+        })?;
+        for delete in task.deletes() {
+            if delete.file_type() != DataContentType::PositionDeletes || delete.file_format() != DataFileFormat::Parquet
+            {
+                return Err(file_rejection(
+                    UnsupportedReason::DeleteFiles,
+                    "the snapshot requires an unsupported delete file",
+                )
                 .with_fact("delete_files", task.deletes().len()));
+            }
+            if delete.key_metadata().is_some() {
+                return Err(file_rejection(UnsupportedReason::EncryptedFile, "a delete file is encrypted"));
+            }
+            let (url, _) = split_location(delete.file_path()).ok_or_else(|| {
+                file_rejection(
+                    UnsupportedReason::UnsupportedLocationScheme,
+                    "a delete file uses an unsupported location",
+                )
+            })?;
+            if data.0 != url {
+                return Err(file_rejection(
+                    UnsupportedReason::MultipleBuckets,
+                    "a delete file is outside the data bucket",
+                ));
+            }
         }
         if task.data_file_format() != DataFileFormat::Parquet {
             return Err(file_rejection(
@@ -365,12 +409,7 @@ impl ScanContext<'_> {
         if task.key_metadata().is_some() {
             return Err(file_rejection(UnsupportedReason::EncryptedFile, "a data file of the snapshot is encrypted"));
         }
-        split_location(location).ok_or_else(|| {
-            file_rejection(
-                UnsupportedReason::UnsupportedLocationScheme,
-                "a data file of the snapshot is outside s3:// storage",
-            )
-        })
+        Ok(data)
     }
 
     /// Reads the object metadata and footer of a task's data file, checks
@@ -389,6 +428,7 @@ impl ScanContext<'_> {
         task: &FileScanTask,
         path: ObjectPath,
         projected: &Fields,
+        positions: Option<Vec<usize>>,
     ) -> DataFusionResult<(Fields, BoundProjection, PartitionedFile)> {
         let (object, footer) =
             self.fetch_object_and_footer(store, store_url, metadata_cache, metadata_size_hint, task, path).await?;
@@ -399,13 +439,11 @@ impl ScanContext<'_> {
         let physical = parquet_to_arrow_schema(file_metadata.schema_descr(), None)?;
         let binding = FileBinding {
             last_column_id: self.last_column_id,
-            identity_partition_sources: task
-                .partition_spec()
-                .map(|spec| identity_partition_sources(spec))
-                .unwrap_or_default(),
+            spec: task.partition_spec().map(AsRef::as_ref),
+            partition: task.partition(),
             name_mapping: task.name_mapping().map(|mapping| mapping.fields()),
         };
-        let bound =
+        let mut bound =
             binding.bind(task.schema(), projected, physical.fields(), file_schema.fields()).map_err(|rejection| {
                 let message = match rejection.reason {
                     UnsupportedReason::FieldIdMismatch => "a data file has inconsistent field ids",
@@ -416,7 +454,7 @@ impl ScanContext<'_> {
                         "a data file stores a column with another type than the table schema declares"
                     },
                     UnsupportedReason::PartitionColumnAbsent => {
-                        "a data file lacks an identity partition column, whose values are only in partition data"
+                        "an absent identity column has no usable partition value"
                     },
                     _ => "a data file lacks a column that requires a value",
                 };
@@ -424,13 +462,20 @@ impl ScanContext<'_> {
                     .with_fact("path", task.data_file_path())
                     .with_fact("column", rejection.field)
             })?;
-        let statistics = if collect_statistics {
-            DFParquetMetadata::statistics_from_parquet_metadata(&footer, &bound.schema)?
+        let mut file =
+            PartitionedFile::new_from_meta(object).with_partition_values(std::mem::take(&mut bound.constants));
+        let statistics = if let Some(positions) = positions {
+            let (plan, visible) = deletes::access_plan(positions, &footer)?;
+            file = file.with_extension(plan);
+            // Deleted rows may contain extrema or nulls. Only cardinality
+            // is exact after the file's positions have been deduplicated.
+            row_count_statistics(Some(visible), bound.schema.file_schema())
+        } else if collect_statistics {
+            DFParquetMetadata::statistics_from_parquet_metadata(&footer, bound.schema.file_schema())?
         } else {
-            row_count_statistics(task.record_count(), &bound.schema)
+            row_count_statistics(task.record_count(), bound.schema.file_schema())
         };
-        let file = PartitionedFile::new_from_meta(object).with_statistics(Arc::new(statistics));
-        Ok((file_schema.fields, bound, file))
+        Ok((file_schema.fields, bound, file.with_statistics(Arc::new(statistics))))
     }
 
     /// Resolves `(ObjectMeta, ParquetMetaData)` for an immutable Iceberg data
@@ -536,7 +581,7 @@ impl ScanContext<'_> {
     }
 }
 
-/// Statistics of a data file that report only its manifest row count.
+/// Statistics when only the visible row count is known.
 fn row_count_statistics(record_count: Option<u64>, table_schema: &ArrowSchemaRef) -> Statistics {
     let num_rows = record_count.and_then(|rows| usize::try_from(rows).ok()).map_or(Precision::Absent, Precision::Exact);
     Statistics { num_rows, ..Statistics::new_unknown(table_schema) }

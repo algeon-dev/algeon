@@ -6,9 +6,12 @@
 //! pass's `FooterScope`, remote ones from the session's file metadata cache;
 //! nothing here opens data pages.
 
-use std::collections::BTreeSet;
 #[cfg(feature = "cugraph")]
 use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use arrow::datatypes::{Schema, SchemaRef};
 #[cfg(feature = "cugraph")]
@@ -46,8 +49,8 @@ use super::{
     footers::object_parquet_footer,
     literal::{NativeLiteralContext, native_literal_value},
     pruning::{
-        coalesced_local_parquet_scan_files, explicit_row_group_selection, local_object_path_to_filesystem,
-        metadata_row_group_selections, scan_predicate_is_dynamic_filter_hint, validate_pruning_only_parquet_predicate,
+        coalesced_local_parquet_scan_files, local_object_path_to_filesystem, metadata_row_group_selections,
+        scan_predicate_is_dynamic_filter_hint, validate_pruning_only_parquet_predicate,
     },
 };
 use crate::capability::CapabilityReason;
@@ -284,7 +287,10 @@ fn graph_residency_local_parquet_scan_source(
     let files =
         local_parquet_files(file_scan, parquet_source, None, Arc::clone(&source_schema), &requirements, source_reads)?;
 
-    Ok(NativeLocalParquetSource::from_files(files, source_schema, requirements.read_columns)
+    if !files.skipped.is_empty() {
+        return Err(CapabilityReason::NativeSourceRowSelection);
+    }
+    Ok(NativeLocalParquetSource::from_files(files.files, source_schema, requirements.read_columns)
         .with_column_roles(requirements.projected_output_columns, requirements.pure_filter_columns)
         .with_column_source_refs(
             requirements.read_column_file_indices,
@@ -294,6 +300,12 @@ fn graph_residency_local_parquet_scan_source(
         .with_file_column_count(file_scan.file_schema().fields().len())
         .with_partition_columns(requirements.partition_columns)
         .with_missing_columns(requirements.missing_columns))
+}
+
+pub(super) struct NativeScanFiles {
+    pub(super) files: Vec<NativeLocalParquetFile>,
+    /// One-based ordinals in each file's decoded row groups, before SQL predicates.
+    pub(super) skipped: BTreeMap<usize, Vec<Range<i64>>>,
 }
 
 /// Converts DataFusion `PartitionedFile` entries into native local Parquet files.
@@ -308,15 +320,16 @@ pub(super) fn local_parquet_files(
     source_schema: SchemaRef,
     column_requirements: &NativeParquetColumnRequirements,
     source_reads: &ParquetReadStrategyConfig,
-) -> Result<Vec<NativeLocalParquetFile>, CapabilityReason> {
+) -> Result<NativeScanFiles, CapabilityReason> {
     let files = file_scan.file_groups.iter().flat_map(|group| group.files()).collect::<Vec<_>>();
     if local_parquet_scan_is_empty(file_scan) {
         return Err(CapabilityReason::NativeSourceEmpty);
     }
     let scan_files = coalesced_local_parquet_scan_files(&file_scan.object_store_url, &files)?;
     let metadata_row_group_selections =
-        metadata_row_group_selections(&files, file_scan, parquet_source, filter, &source_schema);
+        metadata_row_group_selections(&scan_files, file_scan, parquet_source, filter, &source_schema);
     let mut native_files = Vec::with_capacity(scan_files.len());
+    let mut skipped = BTreeMap::new();
     for (file_index, scan_file) in scan_files.iter().enumerate() {
         let file = scan_file.file;
         let mut native_file = native_parquet_file_for_scan(file_scan, file, source_reads)?;
@@ -324,15 +337,8 @@ pub(super) fn local_parquet_files(
             native_file = native_file
                 .with_partition_values(native_partition_values(file, &column_requirements.partition_column_indices)?);
         }
-        if let Some(row_groups) = scan_file.byte_range_row_groups.clone() {
-            native_file = native_file.with_row_groups(row_groups);
-        } else if let Some(row_groups) = explicit_row_group_selection(file)? {
-            native_file = native_file.with_row_groups(row_groups);
-        } else if let Some(row_groups) =
-            metadata_row_group_selections.as_ref().and_then(|selections| selections.get(file_index))
-        {
-            native_file = native_file.with_row_groups(row_groups.clone());
-        }
+        native_file.row_groups = scan_file
+            .selected_groups(metadata_row_group_selections.as_ref().and_then(|selections| selections.get(file_index)));
         native_file = attach_row_group_byte_metadata(
             native_file,
             &file_scan.object_store_url,
@@ -340,9 +346,33 @@ pub(super) fn local_parquet_files(
             &source_schema,
             column_requirements,
         );
+        if !scan_file.selections.is_empty() {
+            let invalid = || CapabilityReason::NativeSourceRowSelection;
+            let rows = native_file.row_group_rows.as_mut().ok_or_else(invalid)?;
+            let mut ordinal = 1_i64;
+            for &group in native_file.row_groups.as_ref().ok_or_else(invalid)? {
+                let count = rows.get_mut(group).ok_or_else(invalid)?;
+                if let Some(selection) = scan_file.selections.get(&group) {
+                    // A metadata-only source never decodes the discarded rows.
+                    if column_requirements.read_columns.is_empty() {
+                        *count = selection.row_count() as u64;
+                        continue;
+                    }
+                    for run in selection.iter() {
+                        let end = ordinal.checked_add(run.row_count as i64).ok_or_else(invalid)?;
+                        if run.skip {
+                            skipped.entry(file_index).or_insert_with(Vec::new).push(ordinal..end);
+                        }
+                        ordinal = end;
+                    }
+                } else {
+                    ordinal = ordinal.checked_add(*count as i64).ok_or_else(invalid)?;
+                }
+            }
+        }
         native_files.push(native_file);
     }
-    Ok(native_files)
+    Ok(NativeScanFiles { files: native_files, skipped })
 }
 
 pub(super) fn local_parquet_scan_is_empty(file_scan: &FileScanConfig) -> bool {

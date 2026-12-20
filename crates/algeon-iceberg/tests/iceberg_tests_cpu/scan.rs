@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fmt,
-    fs::File,
+    fs::{self, File},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -37,11 +37,14 @@ use iceberg::{
     table::Table,
 };
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter, arrow_writer::ArrowWriterOptions};
-use tokio::{sync::Semaphore, task::yield_now};
+use tokio::{
+    sync::{Notify, Semaphore},
+    task::yield_now,
+};
 
 use crate::support::{
-    Warehouse, data_file, file_scan, people_arrow_schema, people_batch, people_schema, plan, sorted_ids, write_parquet,
-    write_parquet_bytes, write_people,
+    Warehouse, data_file, delete_cases, file_scan, people_arrow_schema, people_batch, people_schema, plan, sorted_ids,
+    write_parquet, write_parquet_bytes, write_people,
 };
 
 fn long_schema(columns: &[(i32, &str)]) -> IcebergSchema {
@@ -369,6 +372,7 @@ struct CountingStore {
     /// The first `GET` of this path waits for a permit, so a test can hold
     /// one fetch in flight while other scans start.
     gate: Option<(ObjectPath, Semaphore)>,
+    blocked: Notify,
 }
 
 impl CountingStore {
@@ -379,6 +383,7 @@ impl CountingStore {
             get_calls: AtomicUsize::new(0),
             gets_by_path: Mutex::new(HashMap::new()),
             gate: None,
+            blocked: Notify::new(),
         }
     }
 
@@ -441,6 +446,7 @@ impl ObjectStore for CountingStore {
                 && first
                 && gated == location
             {
+                self.blocked.notify_one();
                 gate.acquire().await.unwrap().forget();
             }
         }
@@ -590,4 +596,41 @@ async fn schema_provider_reuses_unchanged_table_provider_and_refreshes_after_com
     let third = ctx.table_provider("iceberg.ns.people").await.unwrap();
     assert!(!Arc::ptr_eq(&second, &third), "a new commit must invalidate the cached provider");
     assert_eq!(sorted_ids(&ctx, "SELECT id FROM iceberg.ns.people").await, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn position_deletes_select_visible_rows_across_files_and_snapshots() {
+    let warehouse = Warehouse::new().await;
+    warehouse.deleted_people().await;
+    let ctx = warehouse.session().await;
+    for (sql, expected) in delete_cases() {
+        assert_eq!(sorted_ids(&ctx, sql).await, expected, "{sql}");
+    }
+    let batches = ctx.sql("SELECT id FROM iceberg.ns.deleted LIMIT 11").await.unwrap().collect().await.unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 11);
+}
+
+#[tokio::test]
+async fn cancelling_a_delete_read_releases_the_request_and_replans_from_scratch() {
+    let warehouse = Warehouse::new().await;
+    warehouse.deleted_people().await;
+    let ctx = warehouse.session().await;
+    let path = warehouse.local_path("multiple.parquet");
+    let store = Arc::new(CountingStore::gating_first_get_of(path.trim_start_matches('/')));
+    for name in
+        ["multiple.parquet", "overlapping.parquet", "people-1.parquet", "people-101.parquet", "people-201.parquet"]
+    {
+        let path = warehouse.local_path(name);
+        let key = ObjectPath::from(path.trim_start_matches('/'));
+        store.put(&key, PutPayload::from(fs::read(path).unwrap())).await.unwrap();
+    }
+    ctx.register_object_store(ObjectStoreUrl::local_filesystem().as_ref(), Arc::clone(&store) as _);
+    let sql = "SELECT id FROM iceberg.ns.deleted";
+    tokio::select! {
+        result = plan(&ctx, sql) => panic!("scan completed before the delete read was released: {result:?}"),
+        () = store.blocked.notified() => {}
+    }
+    store.open_gate();
+    assert_eq!(store.gate.as_ref().unwrap().1.available_permits(), 1);
+    assert_eq!(sorted_ids(&ctx, sql).await, [1, 2, 3, 4, 6, 7, 101, 102, 103, 104, 106, 107]);
 }

@@ -2,6 +2,9 @@
 //! paths, catalog registration, native planning of a remote table, and every
 //! rejection of a snapshot the Parquet scan would misread.
 
+mod evolution;
+#[path = "../support/evolution.rs"]
+mod evolution_fixture;
 mod native_planning;
 mod pruning;
 mod register;

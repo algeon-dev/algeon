@@ -27,8 +27,8 @@ use crate::{
         normalize::{NormalizedNativeAggregate, NormalizedNativeInput, NormalizedNativePlan, NormalizedNativeSource},
         pruning::{
             CoalescedLocalParquetFile, LocalParquetByteRangeRepresentation, coalesced_local_parquet_scan_files,
-            explicit_row_group_selection, has_row_level_selection, metadata_row_group_selections,
-            parquet_predicate_disposition, selected_row_groups_from_access_plans,
+            has_row_level_selection, metadata_row_group_selections, parquet_predicate_disposition,
+            selected_row_groups_from_access_plans,
         },
     },
 };
@@ -179,15 +179,27 @@ pub(in crate::native) fn local_parquet_source_diagnostics(
     } else {
         NativeByteRangeDisposition::Rejected
     };
-    let coalesced_selected_row_groups = coalesced_files
+    let selected_row_groups = coalesced_files
         .as_ref()
         .ok()
-        .and_then(|files| selected_row_groups_from_coalesced_files(&file_scan.object_store_url, files));
-    let selected_row_groups =
-        coalesced_selected_row_groups.or_else(|| selected_row_groups_from_access_plans(&files)).or_else(|| {
-            metadata_row_group_selections(&files, file_scan, parquet_source, filter, &source_schema)
-                .map(|selections| selections.iter().map(Vec::len).sum())
-        });
+        .and_then(|coalesced| {
+            // Whole-group diagnostics describe the explicit scan coverage,
+            // including every group of any accompanying unrestricted file.
+            // Partial selections need the post-pruning groups for row numbering.
+            let explicit = coalesced.iter().any(|file| {
+                file.byte_range_row_groups.is_some() || file.file.extensions.get::<ParquetAccessPlan>().is_some()
+            });
+            let pruned = if explicit && coalesced.iter().all(|file| file.selections.is_empty()) {
+                None
+            } else {
+                metadata_row_group_selections(coalesced, file_scan, parquet_source, filter, &source_schema)
+            };
+            if !explicit && pruned.is_none() {
+                return None;
+            }
+            selected_row_groups_from_coalesced_files(&file_scan.object_store_url, coalesced, pruned.as_deref())
+        })
+        .or_else(|| selected_row_groups_from_access_plans(&files));
     let read_column_count = column_requirements.map_or(0, |requirements| requirements.read_columns.len());
     let projected_output_column_count =
         column_requirements.map_or(0, |requirements| requirements.projected_output_columns.len());
@@ -279,7 +291,7 @@ pub(in crate::native) fn local_parquet_source_diagnostics(
         if file.range.is_some() && !ranges_are_safely_coalesced {
             rejected_features.push(NativeRejectedSourceFeature::ByteRange);
         }
-        if has_row_level_selection(file) && !ranges_are_safely_coalesced {
+        if has_row_level_selection(file) && coalesced_files.is_err() {
             rejected_features.push(NativeRejectedSourceFeature::RowSelection);
         }
     }
@@ -335,26 +347,13 @@ fn scan_limit_disposition(file_scan: &FileScanConfig, ordered: bool) -> NativeSc
 fn selected_row_groups_from_coalesced_files(
     object_store_url: &ObjectStoreUrl,
     files: &[CoalescedLocalParquetFile<'_>],
+    pruned: Option<&[Vec<usize>]>,
 ) -> Option<usize> {
-    let has_row_group_selection = files
-        .iter()
-        .any(|file| file.byte_range_row_groups.is_some() || file.file.extensions.get::<ParquetAccessPlan>().is_some());
-    has_row_group_selection.then(|| {
-        files.iter().try_fold(0usize, |total, file| {
-            selected_row_group_count_for_coalesced_file(object_store_url, file).map(|count| total.saturating_add(count))
-        })
-    })?
-}
-
-fn selected_row_group_count_for_coalesced_file(
-    object_store_url: &ObjectStoreUrl,
-    file: &CoalescedLocalParquetFile<'_>,
-) -> Option<usize> {
-    if let Some(row_groups) = &file.byte_range_row_groups {
-        return Some(row_groups.len());
-    }
-    if let Some(row_groups) = explicit_row_group_selection(file.file).ok()? {
-        return Some(row_groups.len());
-    }
-    Some(object_parquet_footer(object_store_url, &file.file.object_meta).ok()?.num_row_groups())
+    files.iter().enumerate().try_fold(0usize, |total, (index, file)| {
+        let count = match file.selected_groups(pruned.and_then(|groups| groups.get(index))) {
+            Some(groups) => groups.len(),
+            None => object_parquet_footer(object_store_url, &file.file.object_meta).ok()?.num_row_groups(),
+        };
+        Some(total.saturating_add(count))
+    })
 }

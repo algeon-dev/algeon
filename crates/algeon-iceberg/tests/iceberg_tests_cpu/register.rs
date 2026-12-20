@@ -1,4 +1,4 @@
-use std::{fs, net::TcpListener, sync::Arc};
+use std::{fs, net::TcpListener, sync::Arc, time::Duration};
 
 use algeon::{
     error::ErrorCode,
@@ -6,6 +6,11 @@ use algeon::{
 };
 use algeon_iceberg::register_iceberg_catalogs;
 use datafusion::{catalog::MemoryCatalogProvider, prelude::SessionContext};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener as TokioTcpListener,
+    time::timeout,
+};
 
 fn server_config(catalogs: &str) -> (tempfile::TempDir, ServerConfig) {
     let dir = tempfile::tempdir().unwrap();
@@ -46,4 +51,45 @@ async fn an_unreachable_rest_catalog_fails_registration_with_a_source_error() {
     );
     assert_eq!(error.fact_value("catalog"), Some("lake"));
     assert!(ctx.catalog("lake").is_none());
+}
+
+#[tokio::test]
+async fn rest_catalog_denials_fail_registration_with_distinct_source_errors() {
+    for (status, expected_code, detail) in [
+        ("401 Unauthorized", ErrorCode::SourceUnauthenticated, "http_401"),
+        ("403 Forbidden", ErrorCode::SourceAccessDenied, "http_403"),
+    ] {
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (_dir, config) = server_config(&format!(
+            "[[iceberg.catalogs]]\nname = \"lake\"\nkind = \"rest\"\nuri = \"http://{address}\"\n"
+        ));
+        let ctx = SessionContext::new();
+        let respond = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /v1/config"), "{line:?}");
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+        };
+        let (result, ()) =
+            timeout(Duration::from_secs(5), async { tokio::join!(register_iceberg_catalogs(&ctx, &config), respond) })
+                .await
+                .expect("REST config request and response complete on loopback");
+
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), expected_code);
+        assert_eq!(error.fact_value("aws_error_detail"), Some(detail));
+        assert_eq!(error.fact_value("catalog"), Some("lake"));
+        assert!(ctx.catalog("lake").is_none());
+    }
 }

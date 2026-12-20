@@ -9,9 +9,9 @@ use parquet::{
 use query_planning::parquet_stats::{integer_statistics_range, leaf_column_chunk, leaf_column_statistics};
 
 use super::{
-    BinaryExpr, CastExpr, Column, FileScanConfig, FileSource, FilterExec, InListExpr, IsNotNullExpr, IsNullExpr,
-    Literal, Operator, ParquetSource, PartitionedFile, PhysicalExpr, ScalarValue, SchemaRef, Statistics,
-    and_may_satisfy, coalesced_local_parquet_scan_files, filter_on_scan_input, float_range_may_satisfy,
+    BinaryExpr, CastExpr, CoalescedLocalParquetFile, Column, FileScanConfig, FileSource, FilterExec, InListExpr,
+    IsNotNullExpr, IsNullExpr, Literal, Operator, ParquetAccessPlan, ParquetSource, PartitionedFile, PhysicalExpr,
+    ScalarValue, SchemaRef, Statistics, and_may_satisfy, filter_on_scan_input, float_range_may_satisfy,
     in_list_may_satisfy, is_not_null_may_satisfy, is_null_may_satisfy, object_parquet_footer, or_may_satisfy,
     ordered_range_may_satisfy, range_comparison_from_operator, scan_predicate_without_dynamic_filter_hints,
     validate_pruning_only_parquet_predicate,
@@ -19,19 +19,21 @@ use super::{
 use crate::native::source::native_physical_file_schema;
 
 pub(in crate::native) fn metadata_row_group_selections(
-    files: &[&PartitionedFile],
+    coalesced_files: &[CoalescedLocalParquetFile<'_>],
     file_scan: &FileScanConfig,
     parquet_source: &ParquetSource,
     filter: Option<&FilterExec>,
     source_schema: &SchemaRef,
 ) -> Option<Vec<Vec<usize>>> {
-    let coalesced_files = coalesced_local_parquet_scan_files(&file_scan.object_store_url, files).ok()?;
     let files = coalesced_files.iter().map(|file| file.file).collect::<Vec<_>>();
     if files.is_empty()
         || file_scan.expr_adapter_factory.is_some()
         || file_scan.limit.is_some()
         || file_scan.preserves_file_order()
-        || files.iter().any(|file| !file.extensions.is_empty() || file.ordering.is_some())
+        || files.iter().any(|file| {
+            file.extensions.len() > usize::from(file.extensions.get::<ParquetAccessPlan>().is_some())
+                || file.ordering.is_some()
+        })
     {
         return None;
     }

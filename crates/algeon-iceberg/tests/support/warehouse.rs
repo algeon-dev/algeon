@@ -24,7 +24,10 @@ use datafusion::{
     },
     common::Result as DataFusionResult,
     datasource::{physical_plan::FileScanConfig, source::DataSourceExec},
-    parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY},
+    parquet::{
+        arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY},
+        file::properties::WriterProperties,
+    },
     physical_plan::ExecutionPlan,
     prelude::SessionContext,
 };
@@ -168,11 +171,112 @@ impl Warehouse {
         self.append(&table, files).await;
     }
 
-    /// Registers table `name`: `table` plus a snapshot whose delete manifest
-    /// holds one position delete for the data file at `target`. Iceberg's
-    /// transactions cannot commit delete files, so the manifest, manifest
-    /// list and metadata are written by hand.
-    pub(crate) async fn commit_position_delete(&self, table: &Table, name: &str, target: &str) -> Table {
+    /// Registers `people` before deletes and `deleted` after deletes.
+    pub(crate) async fn deleted_people(&self) {
+        let table = self.create_table("people", people_schema(), None, HashMap::new()).await;
+        let mut files = Vec::new();
+        for start in [1, 101, 201] {
+            let ids = (start..start + 8).collect::<Vec<_>>();
+            let schema = people_arrow_schema(Some([1, 2, 3]));
+            let batch = people_batch(&schema, &ids);
+            let years = ids
+                .iter()
+                .map(|&id| (id % 2 == 1).then(|| 2000 + i32::try_from(id / 100).unwrap()))
+                .collect::<Vec<_>>();
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![Arc::clone(batch.column(0)), Arc::clone(batch.column(1)), Arc::new(Int32Array::from(years))],
+            )
+            .unwrap();
+            let path = self.local_path(&format!("people-{start}.parquet"));
+            let properties = WriterProperties::builder().set_max_row_group_row_count(Some(4)).build();
+            let mut writer =
+                ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let size = fs::metadata(&path).unwrap().len();
+            files.push(data_file(&format!("file://{path}"), size, 8).build().unwrap());
+        }
+        let first = files[0].file_path();
+        let second = files[1].file_path();
+        let third = files[2].file_path();
+        // Offsets 4 and 7 are the first and last rows of the second row group.
+        let multi_file =
+            self.write_position_deletes("multiple.parquet", &[(first, 4), (first, 7), (second, 4), (second, 7)]);
+        // Repeat a delete for the second data file and delete every row of the third.
+        let mut positions = vec![(second, 4)];
+        positions.extend((0..8).map(|pos| (third, pos)));
+        let overlapping = self.write_position_deletes("overlapping.parquet", &positions);
+        let last_only = self.create_table("last_only", people_schema(), None, HashMap::new()).await;
+        let last_only = self.append(&last_only, vec![files[2].clone()]).await;
+        self.commit_deletes(&last_only, "all_deleted", vec![overlapping.clone()]).await;
+        let table = self.append(&table, files).await;
+        self.commit_deletes(&table, "deleted", vec![multi_file, overlapping]).await;
+    }
+
+    pub(crate) async fn retry_deletes(&self) {
+        use datafusion::parquet::basic::{Compression, Encoding};
+
+        const ROWS_PER_GROUP: usize = 4096;
+        const GROUPS: usize = 8;
+        let table = self.create_table("retry_original", people_schema(), None, HashMap::new()).await;
+        let schema = Arc::new(ArrowSchema::new(vec![field_with_id("id", DataType::Int64, false, 1)]));
+        let path = self.local_path("retry-data.parquet");
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(ROWS_PER_GROUP))
+            // Tiny pages make decoder scratch larger than the output frame.
+            .set_data_page_row_count_limit(1)
+            .set_write_batch_size(1)
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_encoding(Encoding::PLAIN)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), Arc::clone(&schema), Some(properties)).unwrap();
+        let mut deleted_positions = Vec::new();
+        let location = format!("file://{path}");
+        for group in 0..GROUPS {
+            let start = i64::try_from(group * ROWS_PER_GROUP).unwrap();
+            let end = i64::try_from((group + 1) * ROWS_PER_GROUP).unwrap();
+            let ids = Int64Array::from_iter_values(start..end);
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids)]).unwrap();
+            writer.write(&batch).unwrap();
+            deleted_positions.extend([(location.as_str(), start), (location.as_str(), end - 1)]);
+        }
+        writer.close().unwrap();
+        let size = fs::metadata(&path).unwrap().len();
+        let rows = u64::try_from(GROUPS * ROWS_PER_GROUP).unwrap();
+        let file = data_file(&location, size, rows).build().unwrap();
+        let table = self.append(&table, vec![file]).await;
+        let deletes = self.write_position_deletes("retry-deletes.parquet", &deleted_positions);
+        self.commit_deletes(&table, "retry_deleted", vec![deletes]).await;
+    }
+
+    pub(crate) fn write_position_deletes(&self, name: &str, positions: &[(&str, i64)]) -> DataFile {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("file_path", DataType::Utf8, false, 2_147_483_546),
+            field_with_id("pos", DataType::Int64, false, 2_147_483_545),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from_iter_values(positions.iter().map(|(path, _)| *path))),
+                Arc::new(Int64Array::from_iter_values(positions.iter().map(|(_, pos)| *pos))),
+            ],
+        )
+        .unwrap();
+        let path = self.local_path(name);
+        let size = write_parquet(path.as_ref(), &batch);
+        data_file(&format!("file://{path}"), size, positions.len() as u64)
+            .content(DataContentType::PositionDeletes)
+            .build()
+            .unwrap()
+    }
+
+    /// Registers `name` at a child snapshot containing the supplied delete files.
+    /// Iceberg's transactions cannot commit delete files, so the manifest,
+    /// manifest list and metadata are written by hand.
+    pub(crate) async fn commit_deletes(&self, table: &Table, name: &str, files: Vec<DataFile>) -> Table {
         let metadata = table.metadata();
         let parent = metadata.current_snapshot().unwrap();
         let snapshot_id = parent.snapshot_id() + 1;
@@ -180,15 +284,6 @@ impl Warehouse {
         let file_io = table.file_io();
         let metadata_dir = format!("{}/metadata", metadata.location());
 
-        let mut delete_file = DataFileBuilder::default();
-        delete_file
-            .content(DataContentType::PositionDeletes)
-            .file_path(format!("{metadata_dir}/../data/deletes.parquet"))
-            .file_format(DataFileFormat::Parquet)
-            .partition(Struct::empty())
-            .record_count(1)
-            .file_size_in_bytes(64)
-            .referenced_data_file(Some(target.to_string()));
         let manifest_output = file_io.new_output(format!("{metadata_dir}/deletes-{snapshot_id}.avro")).unwrap();
         let mut manifest = ManifestWriterBuilder::new(
             manifest_output,
@@ -197,7 +292,9 @@ impl Warehouse {
             metadata.default_partition_spec().as_ref().clone(),
         )
         .build_v2_deletes();
-        manifest.add_file(delete_file.build().unwrap(), sequence_number).unwrap();
+        for file in files {
+            manifest.add_file(file, sequence_number).unwrap();
+        }
         let delete_manifest = manifest.write_manifest_file().await.unwrap();
 
         let existing = table.manifest_list_reader(parent).load().await.unwrap().consume_entries();
@@ -416,4 +513,26 @@ pub(crate) async fn sorted_ids(ctx: &SessionContext, sql: &str) -> Vec<i64> {
         .collect::<Vec<_>>();
     ids.sort_unstable();
     ids
+}
+
+pub(crate) fn delete_cases() -> Vec<(&'static str, Vec<i64>)> {
+    let survivors = vec![1, 2, 3, 4, 6, 7, 101, 102, 103, 104, 106, 107];
+    vec![
+        ("SELECT id FROM iceberg.ns.deleted", survivors.clone()),
+        ("SELECT id FROM iceberg.ns.deleted WHERE id BETWEEN 5 AND 8 OR id BETWEEN 105 AND 108", vec![6, 7, 106, 107]),
+        ("SELECT id FROM iceberg.ns.deleted WHERE id >= 200", vec![]),
+        ("SELECT id FROM iceberg.ns.all_deleted", vec![]),
+        ("SELECT COUNT(*) FROM iceberg.ns.all_deleted", vec![0]),
+        ("SELECT COUNT(*) FROM iceberg.ns.deleted", vec![12]),
+        ("SELECT COUNT(year) FROM iceberg.ns.deleted", vec![6]),
+        ("SELECT COUNT(*) FROM iceberg.ns.deleted WHERE id >= 5", vec![8]),
+        ("SELECT MIN(id) FROM iceberg.ns.deleted WHERE id > 4", vec![6]),
+        ("SELECT MAX(id) FROM iceberg.ns.deleted", vec![107]),
+        (
+            "SELECT a.id FROM iceberg.ns.deleted a JOIN iceberg.ns.deleted b ON a.id = b.id - 100",
+            vec![1, 2, 3, 4, 6, 7],
+        ),
+        ("SELECT id FROM iceberg.ns.people", (1..=8).chain(101..=108).chain(201..=208).collect()),
+        ("SELECT id FROM iceberg.ns.deleted", survivors),
+    ]
 }

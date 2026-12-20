@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, fs, sync::Arc};
 
 use algeon::{error::ErrorCode, native_exec::S3SourceStorageProfile};
 use algeon_iceberg::IcebergCatalogProvider;
@@ -6,8 +6,8 @@ use arrow::datatypes::Schema as ArrowSchema;
 use datafusion::prelude::SessionContext;
 use iceberg::{
     spec::{
-        DataFile, DataFileFormat, FormatVersion, Literal, NestedField, PrimitiveType, Struct, Transform, Type,
-        UnboundPartitionField, UnboundPartitionSpec,
+        DataContentType, DataFile, DataFileFormat, FormatVersion, Literal, NestedField, PrimitiveType, Struct,
+        Transform, Type, UnboundPartitionField, UnboundPartitionSpec,
     },
     transaction::{ApplyTransactionAction, Transaction},
 };
@@ -126,9 +126,9 @@ async fn an_initial_default_must_not_be_replaced_by_null() {
         NestedField::optional(4, "bonus", Type::Primitive(PrimitiveType::Long)).with_initial_default(Literal::long(7));
     warehouse.commit_schema(&table, people_schema().into_builder().with_fields([bonus.into()]).build().unwrap()).await;
     let ctx = warehouse.session().await;
-    let failure = plan_failure(&ctx, "SELECT bonus FROM iceberg.ns.defaults").await;
-    assert_rejected(&failure, "defaults", "iceberg_required_column_absent");
-    assert_eq!(failure.fact("column"), Some("bonus"));
+    let batches =
+        ctx.sql("SELECT bonus FROM iceberg.ns.defaults WHERE bonus = 7").await.unwrap().collect().await.unwrap();
+    assert_eq!(batches.iter().map(|batch| batch.num_rows()).sum::<usize>(), 2);
 }
 
 #[tokio::test]
@@ -155,9 +155,9 @@ async fn a_required_column_missing_from_a_file_is_rejected() {
 }
 
 #[tokio::test]
-async fn a_column_stored_with_its_type_before_a_promotion_is_rejected() {
+async fn an_unrelated_numeric_type_is_rejected() {
     use datafusion::arrow::{
-        array::{ArrayRef, Int32Array, StringArray},
+        array::{ArrayRef, Float32Array, Int32Array, StringArray},
         datatypes::DataType,
         record_batch::RecordBatch,
     };
@@ -165,17 +165,17 @@ async fn a_column_stored_with_its_type_before_a_promotion_is_rejected() {
     use crate::support::field_with_id;
 
     let warehouse = Warehouse::new().await;
-    // `id` is `long` in the table; the file keeps the `int` it was written with.
+    // `id` is `long` in the table; the file has a float, which cannot widen to long.
     let table = warehouse.create_table("promoted", people_schema(), None, HashMap::new()).await;
     let schema = Arc::new(ArrowSchema::new(vec![
-        field_with_id("old_id", DataType::Int32, false, 1),
+        field_with_id("old_id", DataType::Float32, false, 1),
         field_with_id("name", DataType::Utf8, true, 2),
         field_with_id("year", DataType::Int32, true, 3),
     ]));
     let batch = RecordBatch::try_new(
         schema,
         vec![
-            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+            Arc::new(Float32Array::from(vec![1.0, 2.0])) as ArrayRef,
             Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
             Arc::new(Int32Array::from(vec![2000, 2001])) as ArrayRef,
         ],
@@ -195,14 +195,14 @@ async fn a_column_stored_with_its_type_before_a_promotion_is_rejected() {
 }
 
 #[tokio::test]
-async fn an_identity_partition_column_kept_only_in_partition_data_is_rejected() {
+async fn a_bucket_partition_value_is_not_the_source_column() {
     let warehouse = Warehouse::new().await;
     let spec = UnboundPartitionSpec::builder()
         .add_partition_field(
             UnboundPartitionField::builder()
                 .source_ids(vec![3])
-                .name("year".to_string())
-                .transform(Transform::Identity)
+                .name("year_bucket".to_string())
+                .transform(Transform::Bucket(8))
                 .build()
                 .unwrap(),
         )
@@ -213,29 +213,64 @@ async fn an_identity_partition_column_kept_only_in_partition_data_is_rejected() 
     let batch = people_batch(&people_arrow_schema(Some([1, 2, 3])), &[1, 2]).project(&[0, 1]).unwrap();
     let size = write_parquet(path.as_ref(), &batch);
     let file = data_file(&format!("file://{path}"), size, 2)
-        .partition(Struct::from_iter([Some(Literal::int(2000))]))
+        .partition(Struct::from_iter([Some(Literal::int(2))]))
         .partition_spec_id(table.metadata().default_partition_spec_id())
         .build()
         .unwrap();
     warehouse.append(&table, vec![file]).await;
     let ctx = warehouse.session().await;
 
-    let failure = plan_failure(&ctx, "SELECT year FROM iceberg.ns.by_year").await;
-    assert_rejected(&failure, "by_year", "iceberg_partition_column_absent");
+    let batches = ctx.sql("SELECT year FROM iceberg.ns.by_year").await.unwrap().collect().await.unwrap();
+    assert_eq!(batches.iter().map(|batch| batch.column(0).null_count()).sum::<usize>(), 2);
 }
 
 #[tokio::test]
-async fn delete_files_are_rejected() {
+async fn equality_delete_files_are_rejected() {
     let warehouse = Warehouse::new().await;
     let table = warehouse.create_table("people", people_schema(), None, HashMap::new()).await;
     let files = write_people(&table, &[1, 2, 3]).await;
-    let target = files[0].file_path().to_string();
+    let position = warehouse.write_position_deletes("positions.parquet", &[(files[0].file_path(), 1)]);
     let table = warehouse.append(&table, files).await;
-    warehouse.commit_position_delete(&table, "with_deletes", &target).await;
+    let path = warehouse.local_path("equality.parquet");
+    let batch = people_batch(&people_arrow_schema(Some([1, 2, 3])), &[1]).project(&[0]).unwrap();
+    let size = write_parquet(path.as_ref(), &batch);
+    let delete = data_file(&format!("file://{path}"), size, 1)
+        .content(DataContentType::EqualityDeletes)
+        .equality_ids(Some(vec![1]))
+        .build()
+        .unwrap();
+    let equality = warehouse.commit_deletes(&table, "with_equality_deletes", vec![delete]).await;
+    warehouse.commit_deletes(&equality, "mixed_deletes", vec![position]).await;
     let ctx = warehouse.session().await;
 
-    let failure = plan_failure(&ctx, "SELECT id FROM iceberg.ns.with_deletes").await;
-    assert_rejected(&failure, "with_deletes", "iceberg_delete_files");
+    for name in ["with_equality_deletes", "mixed_deletes"] {
+        let failure = plan_failure(&ctx, &format!("SELECT id FROM iceberg.ns.{name}")).await;
+        assert_rejected(&failure, name, "iceberg_delete_files");
+    }
+}
+
+#[tokio::test]
+async fn a_missing_position_delete_file_fails_as_a_source_error() {
+    let warehouse = Warehouse::new().await;
+    warehouse.deleted_people().await;
+    fs::remove_file(warehouse.local_path("multiple.parquet")).unwrap();
+    let ctx = warehouse.session().await;
+
+    let failure = plan_failure(&ctx, "SELECT id FROM iceberg.ns.deleted").await;
+    assert_eq!(failure.code, ErrorCode::SourceObjectNotFound, "{failure:?}");
+}
+
+#[tokio::test]
+async fn out_of_bounds_deletes_cannot_supply_a_metadata_count() {
+    let warehouse = Warehouse::new().await;
+    let table = warehouse.create_table("positions", people_schema(), None, HashMap::new()).await;
+    let files = write_people(&table, &[1, 2]).await;
+    let delete = warehouse.write_position_deletes("outside.parquet", &[(files[0].file_path(), 2)]);
+    let table = warehouse.append(&table, files).await;
+    warehouse.commit_deletes(&table, "invalid_positions", vec![delete]).await;
+    let ctx = warehouse.session().await;
+    let failure = plan_failure(&ctx, "SELECT COUNT(*) FROM iceberg.ns.invalid_positions").await;
+    assert_eq!(failure.code, ErrorCode::SourceDependencyFailure, "{failure:?}");
 }
 
 #[tokio::test]

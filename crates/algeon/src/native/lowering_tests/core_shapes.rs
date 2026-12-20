@@ -160,7 +160,7 @@ fn explicit_parquet_row_group_access_plan_lowers_to_native_row_groups() {
 }
 
 #[test]
-fn parquet_row_level_access_plan_is_rejected_with_source_reason() {
+fn parquet_row_selection_with_wrong_row_count_is_rejected_with_source_reason() {
     let dir = unique_temp_dir("algeon-datafusion-native-lowering-row-selection");
     let path = dir.join("input.parquet");
     write_numeric_parquet_file(&path);
