@@ -3,6 +3,7 @@
 //! rejection of a snapshot the Parquet scan would misread.
 
 mod native_planning;
+mod pruning;
 mod register;
 mod rejections;
 mod scan;

@@ -244,9 +244,12 @@ query a new table by name before it appears in the listings.
 
 ### How schema changes affect old files
 
-Iceberg predicates prune manifests and data files. Every filter still applies
-to the rows. For each file the provider resolves top-level columns by Parquet
-field id. Only files without ids use `schema.name-mapping.default`. Renaming
+Filters on a top-level column prune manifests and data files through Iceberg
+predicates: comparisons and `IN` lists with literals, `IS [NOT] NULL` and
+`LIKE 'prefix%'`. Literals convert for boolean, integer, floating-point,
+string, date, decimal and microsecond timestamp columns, with or without a
+time zone. Every filter still applies to the rows. For each file the provider
+resolves top-level columns by Parquet field id. Only files without ids use `schema.name-mapping.default`. Renaming
 or reordering a column keeps its values. Dropping `amount` and adding a new
 optional `amount` with a different id and no default gives `NULL` for old
 rows, even when the file still contains the old `amount`.
