@@ -35,8 +35,8 @@ use crate::{
     },
     plan::{JoinNode, JoinSide, JoinSpec, NodeId, PlanNode, ProjectionNode, ProjectionOutput, QueryPlan},
     source::{
-        LocalParquetFile, LocalParquetSource, ParquetReaderDecimalType, ParquetSourceLocation, ResolvedParquetSource,
-        SourceColumnRef, SourceNode,
+        ExcludedRows, LocalParquetFile, LocalParquetSource, ParquetReaderDecimalType, ParquetSourceLocation,
+        ResolvedParquetSource, SourceColumnRef, SourceNode,
     },
     util::{fnv1a64, sum_optional_u64},
 };
@@ -569,7 +569,7 @@ pub(super) fn source_column_ref_signature(source_ref: SourceColumnRef) -> String
 fn file_signature(file: &LocalParquetFile) -> String {
     let partition_values = file.partition_values.iter().map(|value| format!("{value:?}")).collect::<Vec<_>>().join(",");
     format!(
-        "stable_id={};location={};resolved_contract={};reader_decimal_contract={};row_groups={};partition_values={}",
+        "stable_id={};location={};resolved_contract={};reader_decimal_contract={};row_groups={};partition_values={};excluded_rows={}",
         file.location.diagnostic_stable_id(file.stable_id.as_str()),
         location_signature(&file.location),
         resolved_source_contract_signature(&file.resolved_source),
@@ -578,7 +578,8 @@ fn file_signature(file: &LocalParquetFile) -> String {
             .as_ref()
             .map(|row_groups| row_groups.iter().map(|value| value.to_string()).collect::<Vec<_>>().join(","))
             .unwrap_or_else(|| "all".to_string()),
-        partition_values
+        partition_values,
+        file.excluded_rows.as_ref().map_or_else(|| "none".to_string(), ExcludedRows::digest_hex),
     )
 }
 

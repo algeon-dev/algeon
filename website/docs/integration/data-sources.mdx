@@ -280,18 +280,36 @@ in the requested order with current names, types and nullability before
 that a `ListingTable` infers. See [Parquet source schema](../design/native-lowering.mdx#parquet-source-schema)
 and [Object storage and libcurl](../design/data-path.mdx#object-storage-and-libcurl).
 
-### Position deletes
+### Delete files
 
-The scan reads the unencrypted Parquet position deletes that Iceberg pairs
-with each data file. It reads delete files through the session object store
-during planning. Repeated positions for the same file remove one row.
-A missing or invalid delete file fails the scan before it returns data.
+The scan applies the unencrypted delete files that Iceberg pairs with each
+data file. A missing, invalid or inconsistent delete file fails the scan
+before it returns data.
 
-For affected files, the scan reports the exact surviving row count and
-discards pre-delete column statistics. Both CPU and GPU scans apply the
-selection before SQL filters and limits. Native execution materializes the
-selected row groups of each partially deleted file together for row numbering.
-That intermediate result must fit the attempt's device memory grant.
+Parquet position deletes and V3 deletion vectors are read through the
+session object store during planning. Repeated positions for the same file
+remove one row. A deletion vector is read from its Puffin file by the blob
+offset and length in the manifest. Its length prefix, magic, checksum and
+bitmap must be valid, its cardinality must equal the manifest record count,
+and its positions must lie inside the data file. For affected files, the
+scan reports the exact surviving row count and discards pre-delete column
+statistics. Both CPU and GPU scans apply the positions before SQL filters
+and limits. Native execution removes deleted rows from each decoded chunk on
+the device, so a partially deleted file streams through the attempt's
+device memory grant chunk by chunk like any other file.
+
+Parquet equality deletes whose keys are top-level `int`, `long` or `string`
+columns become hash anti-joins above the data scan: one per key set for
+global deletes and one per key set for partition-scoped deletes. A data row
+is removed when a delete row with equal keys, `NULL` matching `NULL`,
+applies to its file: the delete has a larger data sequence number and is
+either global or in the file's partition spec and partition. Each data row
+carries its file's sequence number and partition as constants, so the join
+count does not grow with the number of commits. Keys the query does not
+select are read and dropped after the joins, and `COUNT(*)` counts the rows
+the joins keep. Equality deletes apply after position deletes, and a query
+limit applies after both. Floating-point, nested and other key types, and
+delete files that lack a key column, are rejected.
 
 ### Rejected table features {/* #iceberg-rejections */}
 
@@ -304,7 +322,7 @@ they apply in every execution mode, and no CPU fallback exists.
 
 | `reason` | Raised when |
 | --- | --- |
-| `iceberg_delete_files` | A task requires equality deletes, deletion vectors or another unsupported delete format. |
+| `iceberg_delete_files` | A task requires a delete format or equality key described as rejected in [Delete files](#delete-files). |
 | `iceberg_field_id_mismatch` | Top-level field ids are partial or duplicated, a name collision involves an id beyond the table's last assigned id, or a nested field cannot bind by both name and id. |
 | `iceberg_missing_field_ids` | A file without field ids has no default name mapping or the mapping cannot resolve its columns unambiguously. |
 | `iceberg_partition_column_absent` | An absent identity column has no usable partition value. |
@@ -312,7 +330,7 @@ they apply in every execution mode, and no CPU fallback exists.
 | `iceberg_encrypted_file` | A data or delete file has encryption key metadata. |
 | `iceberg_non_parquet_file` | A data file is not Parquet. |
 | `iceberg_multiple_buckets` | Data and delete files left after pruning span more than one bucket. |
-| `iceberg_unsupported_location_scheme` | A data or delete file location uses a scheme other than `s3://`, `s3a://`, `s3n://` or `file://` (local disk). |
+| `iceberg_unsupported_location_scheme` | A data or delete file location uses a scheme other than `s3://`, `s3a://`, `s3n://`, `file://` or `file:/` (local disk). |
 | `iceberg_storage_properties_mismatch` | The table's FileIO storage properties disagree with `[s3]`, as described above. |
 | `iceberg_column_type_mismatch` | The projected type differs from the stored type outside the supported promotions. String and binary widths and dictionary encoding count as the same type. |
 

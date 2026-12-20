@@ -51,6 +51,7 @@ use crate::{chunk::SourceChunkBatch, rapids_backend::rapids_analysis_context};
 
 mod cache_runtime;
 mod cudf_contract;
+mod excluded_rows;
 mod gpu_resident;
 mod lakehouse_cache;
 mod metrics;
@@ -70,6 +71,7 @@ use cache_runtime::{
 use cudf_contract::{
     cudf_local_parquet_source_chunk, cudf_local_parquet_source_chunk_batch, cudf_local_parquet_source_file_selection,
 };
+use excluded_rows::{remove_excluded_chunk_rows, remove_excluded_source_rows};
 pub(in crate::exec) use gpu_resident::read_gpu_resident_source;
 use lakehouse_cache::{
     BackgroundLakehouseCacheFillEnqueue, LakehouseOptimizedBatchCacheEntry, acquire_lakehouse_cache_chunk_read_pin,
@@ -134,15 +136,18 @@ pub(in crate::exec) fn read_local_parquet_source(
     // The resident value has a stable source schema, so a scope-dependent frame
     // bypasses the cache. This preserves the existing exact-order contract
     // without adding a second schema producer to the cache.
+    // The cache holds decoded physical rows; excluded rows belong to the
+    // current scan and are removed on every hit and miss.
     let Some(cache) = resident_source_cache(context) else {
-        return read_local_parquet_source_uncached(context, source_node_id, source, metrics);
+        let frame = read_local_parquet_source_uncached(context, source_node_id, source, metrics)?;
+        return remove_excluded_source_rows(context, source, frame, metrics);
     };
     let cache_schema = source_cache_frame_schema(source)?;
     let key = GpuLocalParquetSourceCacheKey::from_source(source);
-    match cache.checkout_or_claim(key, context, &cache_schema)? {
+    let frame = match cache.checkout_or_claim(key, context, &cache_schema)? {
         GpuLocalParquetSourceCacheLoad::Hit(handle) => {
             record_source_read(context, SourceReadFact::InputBatch { rows: handle.num_rows() as u64 });
-            Ok(handle.into_gpu_frame())
+            handle.into_gpu_frame()
         },
         GpuLocalParquetSourceCacheLoad::Leader(claim) => {
             let frame = match read_local_parquet_source_uncached(context, source_node_id, source, metrics) {
@@ -153,9 +158,10 @@ pub(in crate::exec) fn read_local_parquet_source(
                 },
             };
             promote_source_cache_load(&cache, claim, context, &frame, &cache_schema)?;
-            Ok(frame)
+            frame
         },
-    }
+    };
+    remove_excluded_source_rows(context, source, frame, metrics)
 }
 
 /// Returns the one ordinal-local source cache only when the cached frame has
@@ -413,7 +419,7 @@ pub(super) fn read_local_parquet_chunk_with_reader_dynamic_filter_count(
     let cacheable =
         !source.is_count_star_probe_source() && !chunk.zero_column_count && chunk.scan_limit_rows != Some(0);
     let Some(cache) = cacheable.then(|| resident_source_cache(context)).flatten() else {
-        return read_local_parquet_chunk_uncached(
+        let frame = read_local_parquet_chunk_uncached(
             context,
             source,
             chunk,
@@ -421,14 +427,15 @@ pub(super) fn read_local_parquet_chunk_with_reader_dynamic_filter_count(
             budget_boundary,
             reader_dynamic_filter_count,
             metrics,
-        );
+        )?;
+        return remove_excluded_chunk_rows(context, source, slice::from_ref(chunk), frame, metrics);
     };
     let cache_schema = source_cache_frame_schema(source)?;
     let key = GpuLocalParquetSourceCacheKey::from_chunk(source, chunk);
-    match cache.checkout_or_claim(key, context, &cache_schema)? {
+    let frame = match cache.checkout_or_claim(key, context, &cache_schema)? {
         GpuLocalParquetSourceCacheLoad::Hit(handle) => {
             record_source_read(context, SourceReadFact::InputBatch { rows: handle.num_rows() as u64 });
-            Ok(handle.into_gpu_frame())
+            handle.into_gpu_frame()
         },
         GpuLocalParquetSourceCacheLoad::Leader(claim) => {
             let frame = match read_local_parquet_chunk_uncached(
@@ -447,9 +454,10 @@ pub(super) fn read_local_parquet_chunk_with_reader_dynamic_filter_count(
                 },
             };
             promote_source_cache_load(&cache, claim, context, &frame, &cache_schema)?;
-            Ok(frame)
+            frame
         },
-    }
+    };
+    remove_excluded_chunk_rows(context, source, slice::from_ref(chunk), frame, metrics)
 }
 
 /// The chunk read itself.
@@ -688,7 +696,7 @@ pub(super) fn read_local_parquet_chunk_batch(
     let cacheable = !source.is_count_star_probe_source()
         && batch.chunks.iter().all(|chunk| !chunk.zero_column_count && chunk.scan_limit_rows != Some(0));
     let Some(cache) = cacheable.then(|| resident_source_cache(context)).flatten() else {
-        return read_local_parquet_chunk_batch_uncached(
+        let frame = read_local_parquet_chunk_batch_uncached(
             context,
             source,
             batch,
@@ -696,14 +704,15 @@ pub(super) fn read_local_parquet_chunk_batch(
             budget_boundary,
             reader_dynamic_filter_count,
             metrics,
-        );
+        )?;
+        return remove_excluded_chunk_rows(context, source, &batch.chunks, frame, metrics);
     };
     let cache_schema = source_cache_frame_schema(source)?;
     let key = GpuLocalParquetSourceCacheKey::from_chunk_batch(source, batch);
-    match cache.checkout_or_claim(key, context, &cache_schema)? {
+    let frame = match cache.checkout_or_claim(key, context, &cache_schema)? {
         GpuLocalParquetSourceCacheLoad::Hit(handle) => {
             record_source_read(context, SourceReadFact::InputBatch { rows: handle.num_rows() as u64 });
-            Ok(handle.into_gpu_frame())
+            handle.into_gpu_frame()
         },
         GpuLocalParquetSourceCacheLoad::Leader(claim) => {
             let frame = match read_local_parquet_chunk_batch_uncached(
@@ -722,9 +731,10 @@ pub(super) fn read_local_parquet_chunk_batch(
                 },
             };
             promote_source_cache_load(&cache, claim, context, &frame, &cache_schema)?;
-            Ok(frame)
+            frame
         },
-    }
+    };
+    remove_excluded_chunk_rows(context, source, &batch.chunks, frame, metrics)
 }
 
 /// The batch read itself.

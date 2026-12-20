@@ -545,7 +545,12 @@ fn prune_local_parquet_source(source: &LocalParquetSource, required: &RequiredCo
     {
         return source.clone();
     }
-    if read_columns.is_empty() && partition_columns.is_empty() && missing_columns.is_empty() {
+    // Excluded rows are removed from decoded rows and footer row counts
+    // include them, so such a source keeps decoding a column.
+    if read_columns.is_empty()
+        && ((partition_columns.is_empty() && missing_columns.is_empty())
+            || source.files.iter().any(|file| file.excluded_rows.is_some()))
+    {
         return source.clone();
     }
 

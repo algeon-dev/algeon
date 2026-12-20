@@ -472,17 +472,22 @@ not emit the row-count weights used for `COUNT(*)`.
 A Parquet access plan can skip whole groups or select runs of rows within
 a group. Lowering checks each partial selection against its footer row count
 and uses the split containing the group's first page. It intersects the
-selected groups with footer pruning before calculating row ordinals. For
-a metadata-only scan, each group's visible row count supplies the weight
-or the number of constant values to emit.
+selected groups with footer pruning. For a metadata-only scan, each group's
+visible row count supplies the weight or the number of constant values to
+emit.
 
-For a partial group with decoded columns, the native source keeps the
-physical row counts and byte estimates. A per-file `ROW_NUMBER` window
-numbers the chunks in commit order. On retry the two children replace the
-parent in that order. A filter removes skipped ordinals, then a projection
-drops the temporary column. SQL row predicates and limits stay above this
-selection. The resident source cache holds the decoded rows before the
-window. The position predicate belongs to the plan for the current scan.
+For a partial group with decoded columns, the native file records the
+skipped runs as excluded rows: positions counted from the file's first row.
+Row counts and byte estimates stay physical, so chunk planning and admission
+size reads by what is decoded. Execution maps the excluded rows to each
+decoded chunk or batch from the row groups that chunk actually read, uploads
+only those positions and filters the frame on the device. A retry child
+recomputes the positions for its own row groups. The scan carries no reader
+predicate and no source scan limit, so SQL row predicates, dynamic filters
+and limits see only the remaining rows. Planning rules that would drop the
+last decoded column, or answer a count from footer row counts, leave such a
+source unchanged. The resident source cache holds decoded physical rows, and
+each scan removes its own excluded rows on a hit and on a miss.
 
 Byte ranges that cover a whole object coalesce on any store. A partial range
 maps to row groups through the footer, so a remote partial range needs the

@@ -158,6 +158,7 @@ pub fn validate_local_parquet_source(source: &LocalParquetSource, ctx: AnalysisC
 
     validate_local_parquet_source_contract(source, ctx)?;
     validate_count_star_probe_source(source)?;
+    validate_excluded_rows(source)?;
     validate_output_schema_override_contract(source)?;
     validate_unique_key_columns(source)?;
 
@@ -222,6 +223,47 @@ pub fn validate_local_parquet_source(source: &LocalParquetSource, ctx: AnalysisC
         }
     }
 
+    Ok(())
+}
+
+/// Execution removes excluded rows from each decoded chunk by position, so
+/// every chunk must decode exactly the physical rows of its row groups. A
+/// reader predicate would compact rows first, a scan limit would trim them,
+/// and a count source would never decode them.
+fn validate_excluded_rows(source: &LocalParquetSource) -> Result<()> {
+    for (file_index, file) in source.files.iter().enumerate() {
+        let Some(excluded) = &file.excluded_rows else {
+            continue;
+        };
+        let invalid = |reason: &'static str, message: &'static str| {
+            QueryError::new(QueryErrorCode::InvalidPlan, "query_engine.local_parquet_source.validate", message)
+                .with_fact("reason", reason)
+                .with_fact("file_index", file_index)
+                .with_fact("path", parquet_file_path_fact(file))
+        };
+        if source.read_columns.is_empty() || source.is_count_star_probe_source() {
+            return Err(invalid(
+                "excluded_rows_without_decoded_rows",
+                "a local parquet file with excluded rows requires a source that decodes its rows",
+            ));
+        }
+        if source.scan_limit.is_some() || source.reader_predicate.is_some() {
+            return Err(invalid(
+                "excluded_rows_after_row_reduction",
+                "a local parquet file with excluded rows cannot carry a source scan limit or reader predicate",
+            ));
+        }
+        let rows = match (&file.row_groups, &file.row_group_rows) {
+            (Some(_), Some(rows)) => rows.iter().try_fold(0u64, |total, rows| total.checked_add(*rows)),
+            _ => None,
+        };
+        if rows.is_none_or(|rows| excluded.end() > rows) {
+            return Err(invalid(
+                "excluded_rows_outside_row_groups",
+                "local parquet excluded rows require selected row groups whose footer row counts cover them",
+            ));
+        }
+    }
     Ok(())
 }
 

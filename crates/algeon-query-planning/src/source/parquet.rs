@@ -10,6 +10,7 @@ use std::{
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
 use super::{
+    ExcludedRows,
     diagnostics::{
         LocalParquetDiagnosticColumns, PredicateDisposition, RejectedSourceFeature, SourceDiagnostics,
         ZeroColumnCountDisposition, files_have_proven_direct_device_read, redacted_debug_value,
@@ -529,7 +530,10 @@ impl LocalParquetSource {
     /// Returns true if `predicate` can be lowered to the cuDF Parquet reader AST
     /// using this source's read-column projection.
     pub fn reader_predicate_is_supported(&self, predicate: &Expr, ctx: AnalysisContext<'_>) -> bool {
-        reader_predicate_root_is_supported(predicate)
+        // The reader would drop rows before execution removes excluded rows
+        // by their position in the decoded chunk.
+        self.files.iter().all(|file| file.excluded_rows.is_none())
+            && reader_predicate_root_is_supported(predicate)
             && reader_predicate_expr_is_supported(self, predicate, ctx)
             && (!reader_predicate_references_decimal_column(self, predicate)
                 || reader_predicate_source_contract_shape_is_supported(self, predicate))
@@ -852,6 +856,10 @@ pub struct LocalParquetFile {
     pub reader_decimal_types: Vec<ParquetReaderDecimalType>,
     /// Values for `LocalParquetSource::partition_columns` in source order.
     pub partition_values: Vec<LiteralValue>,
+    /// Physical rows the scan must not emit. A file with excluded rows needs
+    /// an explicit `row_groups` selection, footer `row_group_rows` and a
+    /// source that decodes at least one column; see [`ExcludedRows`].
+    pub excluded_rows: Option<ExcludedRows>,
 }
 
 impl fmt::Debug for LocalParquetFile {
@@ -875,6 +883,7 @@ impl fmt::Debug for LocalParquetFile {
             .field("row_group_null_counts", &self.row_group_null_counts)
             .field("reader_decimal_types", &self.reader_decimal_types)
             .field("partition_values", &self.partition_values)
+            .field("excluded_rows", &self.excluded_rows)
             .finish()
     }
 }
@@ -917,6 +926,7 @@ impl LocalParquetFile {
             row_group_null_counts: BTreeMap::new(),
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
+            excluded_rows: None,
         }
     }
 
@@ -944,6 +954,7 @@ impl LocalParquetFile {
             row_group_null_counts: BTreeMap::new(),
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
+            excluded_rows: None,
         })
     }
 
@@ -970,6 +981,7 @@ impl LocalParquetFile {
             row_group_null_counts: BTreeMap::new(),
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
+            excluded_rows: None,
         })
     }
 
@@ -1081,6 +1093,12 @@ impl LocalParquetFile {
     /// Sets per-read-column decimal storage types proven from Parquet metadata.
     pub fn with_reader_decimal_types(mut self, reader_decimal_types: Vec<ParquetReaderDecimalType>) -> Self {
         self.reader_decimal_types = reader_decimal_types;
+        self
+    }
+
+    /// Sets the physical rows the scan must not emit.
+    pub fn with_excluded_rows(mut self, excluded_rows: ExcludedRows) -> Self {
+        self.excluded_rows = Some(excluded_rows);
         self
     }
 

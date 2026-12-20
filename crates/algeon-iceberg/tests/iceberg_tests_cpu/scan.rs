@@ -28,7 +28,7 @@ use datafusion::{
         PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult, memory::InMemory,
         path::Path as ObjectPath,
     },
-    physical_plan::empty::EmptyExec,
+    physical_plan::{displayable, empty::EmptyExec},
     prelude::SessionContext,
 };
 use futures::stream::BoxStream;
@@ -602,9 +602,30 @@ async fn schema_provider_reuses_unchanged_table_provider_and_refreshes_after_com
 async fn position_deletes_select_visible_rows_across_files_and_snapshots() {
     let warehouse = Warehouse::new().await;
     warehouse.deleted_people().await;
+    warehouse.equality_deletes().await;
     let ctx = warehouse.session().await;
     for (sql, expected) in delete_cases() {
         assert_eq!(sorted_ids(&ctx, sql).await, expected, "{sql}");
+    }
+    // One anti-join per key set and scope. Only the scoped delete that
+    // misses a same-sequence file compares sequence numbers.
+    for (table, joins) in [("eq_scoped", ["scoped, sequenced"].as_slice()), ("eq_composite", &["global", "global"])] {
+        let rendered = displayable(plan(&ctx, &format!("SELECT id FROM iceberg.ns.{table}")).await.unwrap().as_ref())
+            .indent(false)
+            .to_string();
+        let actual = rendered
+            .lines()
+            .filter(|line| line.contains("HashJoinExec"))
+            .map(|line| {
+                assert!(line.contains("join_type=RightAnti") && line.contains("NullsEqual"), "{line}");
+                match (line.contains("_iceberg_delete_scope"), line.contains("filter=")) {
+                    (true, true) => "scoped, sequenced",
+                    (false, false) => "global",
+                    _ => panic!("{line}"),
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, joins, "{rendered}");
     }
     let batches = ctx.sql("SELECT id FROM iceberg.ns.deleted LIMIT 11").await.unwrap().collect().await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 11);

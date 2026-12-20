@@ -36,8 +36,8 @@ use crate::{
         FilterNode, NodeId, PlanFacts, PlanNode, ProjectionNode, ProjectionOutput, QueryNode, QueryPlan, RewrittenNodes,
     },
     source::{
-        LocalParquetFile, LocalParquetSource, ParquetReaderDecimalType, ResolvedParquetSource, SourceColumnRef,
-        SourceNode,
+        ExcludedRows, LocalParquetFile, LocalParquetSource, ParquetReaderDecimalType, ResolvedParquetSource,
+        SourceColumnRef, SourceNode,
     },
     util::escape_kv_delimited,
 };
@@ -376,6 +376,7 @@ struct FileGroupKey {
     reader_decimal_contract: String,
     file_size_bytes: Option<u64>,
     row_groups: Option<Vec<usize>>,
+    excluded_rows: Option<ExcludedRows>,
 }
 
 /// One source node of a group.
@@ -411,6 +412,7 @@ fn source_variant(source_node_id: NodeId, source: &LocalParquetSource) -> Option
             reader_decimal_contract: reader_decimal_contract_key(&file.reader_decimal_types),
             file_size_bytes: file.file_size_bytes,
             row_groups: file.row_groups.clone(),
+            excluded_rows: file.excluded_rows.clone(),
         })
         .collect::<Vec<_>>();
     let mut file_keys = ordered_file_keys.clone();

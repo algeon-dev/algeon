@@ -1,10 +1,12 @@
 //! [`IcebergTableProvider`]: an Iceberg table planned as a Parquet scan.
 
 mod deletes;
+mod equality;
 
 use std::{
     collections::HashMap,
     fmt,
+    pin::pin,
     sync::{Arc, Mutex, PoisonError, Weak},
 };
 
@@ -32,7 +34,7 @@ use datafusion::{
     },
     physical_plan::{ExecutionPlan, empty::EmptyExec, projection::ProjectionExec, union::UnionExec},
 };
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use iceberg::{
     Catalog, TableIdent,
     scan::FileScanTask,
@@ -49,6 +51,7 @@ use parquet::{
 };
 use tokio::sync::OnceCell;
 
+use self::equality::EqualityDeletes;
 use crate::{
     binding::{BoundProjection, FileBinding},
     error::{SCAN_OPERATION, UnsupportedReason, iceberg_error, unsupported},
@@ -255,17 +258,24 @@ impl IcebergTableProvider {
         let metadata_cache = runtime_env.cache_manager.get_file_metadata_cache();
         let metadata_size_hint = state.table_options().parquet.global.metadata_size_hint;
         let collect_statistics = state.config().collect_statistics();
+        let equality = EqualityDeletes::plan(&context, metadata, &located, &self.schema, &projected_schema)?;
         let mut deletes = deletes::load(&store, &located).await?;
-        let mut files = stream::iter(located)
+        // Equality keys the query does not project are read and dropped after
+        // the anti-joins, which also need each file's sequence and scope.
+        let scan_schema = equality.as_ref().map_or_else(|| Arc::clone(&projected_schema), EqualityDeletes::data_schema);
+        let read_fields =
+            equality.as_ref().map_or_else(|| projected_schema.fields().clone(), EqualityDeletes::read_fields);
+        let files = stream::iter(located)
             .map(|(task, path)| {
                 let store = Arc::clone(&store);
                 let store_url = &store_url;
                 let metadata_cache = Arc::clone(&metadata_cache);
                 let context = &context;
-                let projected = projected_schema.fields();
+                let read_fields = &read_fields;
+                let equality = equality.as_ref();
                 let positions = deletes.remove(task.data_file_path());
                 async move {
-                    context
+                    let (physical, mut binding, mut file) = context
                         .partitioned_file(
                             &store,
                             store_url,
@@ -274,30 +284,62 @@ impl IcebergTableProvider {
                             collect_statistics,
                             &task,
                             path,
-                            projected,
+                            read_fields,
                             positions,
                         )
-                        .await
+                        .await?;
+                    if let Some(equality) = equality {
+                        equality.add_data_constants(task.data_file_path(), &mut binding, &mut file);
+                    }
+                    Ok((physical, binding, file))
                 }
             })
             .buffered(FOOTER_FETCH_CONCURRENCY);
-
-        let mut layouts = HashMap::new();
-        let mut groups = Vec::new();
-        while let Some((physical, binding, file)) = files.try_next().await? {
-            let key = (physical, binding.indices.clone(), binding.schema.table_partition_cols().clone());
-            let index = *layouts.entry(key).or_insert_with(|| {
-                groups.push((binding, Vec::new()));
-                groups.len() - 1
-            });
-            groups[index].1.push(file);
+        // A scan limit below the anti-joins could stop at deleted rows.
+        let scan_limit = if equality.is_some() { None } else { limit };
+        let data = union_scan(state, &store_url, files, &scan_schema, scan_limit).await?;
+        match equality {
+            None => Ok(data),
+            Some(equality) => {
+                let inputs = equality::DeleteInputs {
+                    state,
+                    context: &context,
+                    store: &store,
+                    store_url: &store_url,
+                    metadata_cache: &metadata_cache,
+                    metadata_size_hint,
+                };
+                equality.apply(&inputs, data, &projected_schema).await
+            },
         }
-        let mut inputs = Vec::with_capacity(groups.len());
-        for (binding, files) in groups {
-            inputs.push(parquet_scan(state, store_url.clone(), binding, files, &projected_schema, limit).await?);
-        }
-        UnionExec::try_new(inputs)
     }
+}
+
+/// Scans `files` as one `ParquetSource` per physical layout and column
+/// binding, under a union when there is more than one layout.
+async fn union_scan(
+    state: &dyn Session,
+    store_url: &ObjectStoreUrl,
+    files: impl Stream<Item = DataFusionResult<(Fields, BoundProjection, PartitionedFile)>>,
+    schema: &ArrowSchemaRef,
+    limit: Option<usize>,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let mut files = pin!(files);
+    let mut layouts = HashMap::new();
+    let mut groups = Vec::new();
+    while let Some((physical, binding, file)) = files.try_next().await? {
+        let key = (physical, binding.indices.clone(), binding.schema.table_partition_cols().clone());
+        let index = *layouts.entry(key).or_insert_with(|| {
+            groups.push((binding, Vec::new()));
+            groups.len() - 1
+        });
+        groups[index].1.push(file);
+    }
+    let mut inputs = Vec::with_capacity(groups.len());
+    for (binding, files) in groups {
+        inputs.push(parquet_scan(state, store_url.clone(), binding, files, schema, limit).await?);
+    }
+    UnionExec::try_new(inputs)
 }
 
 async fn parquet_scan(
@@ -375,8 +417,20 @@ impl ScanContext<'_> {
             )
         })?;
         for delete in task.deletes() {
-            if delete.file_type() != DataContentType::PositionDeletes || delete.file_format() != DataFileFormat::Parquet
-            {
+            let supported = match (delete.file_type(), delete.file_format()) {
+                (DataContentType::PositionDeletes, DataFileFormat::Parquet) => true,
+                // iceberg-rust pairs a deletion vector by its referenced data
+                // file and has checked that its blob coordinates and record
+                // count are present.
+                (DataContentType::PositionDeletes, DataFileFormat::Puffin) => {
+                    delete.referenced_data_file() == Some(location)
+                },
+                (DataContentType::EqualityDeletes, DataFileFormat::Parquet) => {
+                    delete.equality_ids().is_some_and(|ids| !ids.is_empty())
+                },
+                _ => false,
+            };
+            if !supported {
                 return Err(file_rejection(
                     UnsupportedReason::DeleteFiles,
                     "the snapshot requires an unsupported delete file",
@@ -430,8 +484,17 @@ impl ScanContext<'_> {
         projected: &Fields,
         positions: Option<Vec<usize>>,
     ) -> DataFusionResult<(Fields, BoundProjection, PartitionedFile)> {
-        let (object, footer) =
-            self.fetch_object_and_footer(store, store_url, metadata_cache, metadata_size_hint, task, path).await?;
+        let (object, footer) = self
+            .fetch_object_and_footer(
+                store,
+                store_url,
+                metadata_cache,
+                metadata_size_hint,
+                task.data_file_path(),
+                task.file_size_in_bytes(),
+                path,
+            )
+            .await?;
         let file_metadata = footer.file_metadata();
         let file_schema = parquet_to_arrow_schema(file_metadata.schema_descr(), file_metadata.key_value_metadata())?;
         // An embedded Arrow schema can replace Parquet field metadata. Resolve
@@ -479,7 +542,7 @@ impl ScanContext<'_> {
     }
 
     /// Resolves `(ObjectMeta, ParquetMetaData)` for an immutable Iceberg data
-    /// file without issuing per-file `HEAD` requests.
+    /// or delete file at `location` without issuing per-file `HEAD` requests.
     ///
     /// A warm `FileMetadataCache` entry is used only when this store URL and
     /// path put it there and its size equals the manifest size, and then
@@ -487,16 +550,17 @@ impl ScanContext<'_> {
     /// path through the same store share one suffix `GET`, whose response
     /// metadata supplies the object's true size for manifest-size validation.
     /// Every scan puts the footer into its own session metadata cache.
+    #[expect(clippy::too_many_arguments, reason = "one file's fetch inputs, shared by data and delete files")]
     async fn fetch_object_and_footer(
         &self,
         store: &Arc<dyn ObjectStore>,
         store_url: &ObjectStoreUrl,
         metadata_cache: Arc<FileMetadataCache>,
         metadata_size_hint: Option<usize>,
-        task: &FileScanTask,
+        location: &str,
+        manifest_size: u64,
         path: ObjectPath,
     ) -> DataFusionResult<(ObjectMeta, Arc<ParquetMetaData>)> {
-        let manifest_size = task.file_size_in_bytes();
         if let Some(hit) = cached_remote_parquet_footer(metadata_cache.as_ref(), store_url, &path, Some(manifest_size))
         {
             return Ok(hit);
@@ -520,14 +584,14 @@ impl ScanContext<'_> {
                         if let Ok(head) = store.head(&path).await
                             && head.size != manifest_size
                         {
-                            return Err(self.file_size_mismatch_error(task, head.size));
+                            return Err(self.file_size_mismatch_error(location, manifest_size, head.size));
                         }
                         return Err(DataFusionError::ObjectStore(Box::new(error)));
                     },
                 };
                 let object = get_result.meta.clone();
                 if object.size != manifest_size {
-                    return Err(self.file_size_mismatch_error(task, object.size));
+                    return Err(self.file_size_mismatch_error(location, manifest_size, object.size));
                 }
                 let range = get_result.range.clone();
                 let bytes = get_result.bytes().await.map_err(|error| DataFusionError::ObjectStore(Box::new(error)))?;
@@ -566,17 +630,17 @@ impl ScanContext<'_> {
         Ok((object, footer))
     }
 
-    fn file_size_mismatch_error(&self, task: &FileScanTask, object_size: u64) -> DataFusionError {
+    fn file_size_mismatch_error(&self, location: &str, manifest_size: u64, object_size: u64) -> DataFusionError {
         Error::new(
             ErrorCode::SourceDependencyFailure,
             SCAN_OPERATION,
-            "a data file's size differs from the size its Iceberg manifest records",
+            "a file's size differs from the size its Iceberg manifest records",
         )
         .with_fact("table", self.ident)
         .with_fact("snapshot_id", self.snapshot_id)
-        .with_fact("path", task.data_file_path())
+        .with_fact("path", location)
         .with_fact("object_size", object_size)
-        .with_fact("manifest_size", task.file_size_in_bytes())
+        .with_fact("manifest_size", manifest_size)
         .into()
     }
 }
@@ -591,9 +655,11 @@ fn row_count_statistics(record_count: Option<u64>, table_schema: &ArrowSchemaRef
 ///
 /// Iceberg's FileIO treats `s3a://` and `s3n://` as `s3://`; the native
 /// reader accepts only `s3://`, so the URL is rewritten. `file://` serves
-/// local warehouses.
+/// local warehouses, as does `file:/path`, the form Hadoop and Spark write.
 fn split_location(location: &str) -> Option<(ObjectStoreUrl, ObjectPath)> {
-    let (scheme, rest) = location.split_once("://")?;
+    let (scheme, rest) = location
+        .split_once("://")
+        .or_else(|| Some(("file", location.strip_prefix("file:").filter(|path| path.starts_with('/'))?)))?;
     let (url, key) = match scheme {
         "s3" | "s3a" | "s3n" => {
             let (bucket, key) = rest.split_once('/')?;
@@ -647,10 +713,18 @@ mod tests {
             assert_eq!(url, ObjectStoreUrl::parse("s3://bucket").unwrap());
             assert_eq!(path.as_ref(), "warehouse/a.parquet");
         }
-        let (url, path) = split_location("file:///tmp/warehouse/a.parquet").unwrap();
-        assert_eq!(url, ObjectStoreUrl::local_filesystem());
-        assert_eq!(path.as_ref(), "tmp/warehouse/a.parquet");
-        for location in ["gs://bucket/a.parquet", "s3:///a.parquet", "/tmp/a.parquet", "abfss://c@a/x.parquet"] {
+        for location in ["file:///tmp/warehouse/a.parquet", "file:/tmp/warehouse/a.parquet"] {
+            let (url, path) = split_location(location).unwrap();
+            assert_eq!(url, ObjectStoreUrl::local_filesystem());
+            assert_eq!(path.as_ref(), "tmp/warehouse/a.parquet");
+        }
+        for location in [
+            "gs://bucket/a.parquet",
+            "s3:///a.parquet",
+            "/tmp/a.parquet",
+            "abfss://c@a/x.parquet",
+            "file:tmp/a.parquet",
+        ] {
             assert!(split_location(location).is_none(), "{location}");
         }
     }

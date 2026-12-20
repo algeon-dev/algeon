@@ -369,13 +369,22 @@ fn record_row_selection<'a>(
         RowGroupAccess::Skip => Ok(false),
         RowGroupAccess::Scan => Ok(true),
         RowGroupAccess::Selection(selection) => {
-            if usize::try_from(group.num_rows()).ok() != Some(selection.total_row_count()) {
+            // One pass: a selection of a dense delete set has a selector per
+            // deleted run, and each count walks all of them.
+            let (mut total, mut skipped) = (0_usize, 0_usize);
+            for run in selection.iter() {
+                total += run.row_count;
+                if run.skip {
+                    skipped += run.row_count;
+                }
+            }
+            if usize::try_from(group.num_rows()).ok() != Some(total) {
                 return Err(CapabilityReason::NativeSourceRowSelection);
             }
-            if selection.row_count() == 0 {
+            if skipped == total {
                 return Ok(false);
             }
-            if selection.skipped_row_count() > 0 {
+            if skipped > 0 {
                 selections.insert(index, selection);
             }
             Ok(true)
