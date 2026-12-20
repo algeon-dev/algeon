@@ -116,6 +116,7 @@ pub fn append_row_group_chunks(
                 .collect::<Option<Vec<_>>>()
         }),
         row_group_rows: metadata.and_then(RowGroupMetadata::row_group_rows_vec),
+        parquet_schema_digest: metadata.and_then(RowGroupMetadata::parquet_schema_digest),
     });
     let mut current = PendingChunk::default();
 

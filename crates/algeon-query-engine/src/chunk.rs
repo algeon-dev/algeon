@@ -853,6 +853,33 @@ mod tests {
     }
 
     #[test]
+    fn source_chunk_batches_split_at_footer_schema_changes_and_need_rows_for_partition_values() {
+        let mut chunks = (0..4).map(|index| batchable_chunk(index, index, 10)).collect::<Vec<_>>();
+        for (chunk, (schema, sequence)) in chunks.iter_mut().zip([(1, 1), (1, 2), (2, 2), (2, 2)]) {
+            Arc::make_mut(&mut chunk.source_file).parquet_schema_digest = Some([schema; 32]);
+            chunk.partition_values = vec![LiteralValue::Int64(sequence)];
+        }
+        chunks[3].known_row_count = None;
+
+        let batches = plan_source_chunk_batches(&chunks, None);
+
+        assert_eq!(
+            batches
+                .iter()
+                .map(|batch| (
+                    batch.chunks.iter().map(|chunk| chunk.chunk_index).collect::<Vec<_>>(),
+                    batch.source_batching_reason.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (vec![0, 1], "batched"),
+                (vec![2], "ineligible_partition_values_unknown_rows"),
+                (vec![3], "ineligible_partition_values_unknown_rows"),
+            ]
+        );
+    }
+
+    #[test]
     fn source_chunk_batches_group_adjacent_remote_direct_chunks() {
         let chunks = vec![
             remote_direct_require_batchable_chunk(0, 0, 10),

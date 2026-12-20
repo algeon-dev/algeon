@@ -3,7 +3,7 @@ use std::sync::Arc;
 use super::*;
 
 #[test]
-fn bounded_native_query_executes_partition_columns_per_source_chunk() {
+fn bounded_native_query_batches_partition_columns_across_source_chunks() {
     let dir = unique_temp_dir("query-engine-native-execution-bounded-partitions");
     let first_path = dir.join("part-001.parquet");
     let second_path = dir.join("part-002.parquet");
@@ -23,18 +23,16 @@ fn bounded_native_query_executes_partition_columns_per_source_chunk() {
     assert_eq!(int64_array(batch, 1).values().as_ref(), &[1000]);
     assert_eq!(result.metrics().source_chunks_planned, 2);
     assert_eq!(result.metrics().source_chunks_committed, 2);
-    let source_events = budgeted_events(result.metrics(), "query_engine.local_parquet_chunk.read");
-    assert_eq!(source_events.len(), 2);
-    for event in source_events {
-        assert_source_budget_event_context(event, "m00", "part,m00");
-        assert_eq!(event.context_facts.get("reads_all_row_groups").map(String::as_str), Some("false"));
-        assert_eq!(event.context_facts.get("selected_row_groups").map(String::as_str), Some("0"));
-        assert_eq!(event.context_facts.get("selected_row_group_count").map(String::as_str), Some("1"));
-        assert_eq!(event.context_facts.get("read_column_count").map(String::as_str), Some("1"));
-        assert_eq!(event.context_facts.get("projected_column_count").map(String::as_str), Some("2"));
-        assert_eq!(event.context_facts.get("required_columns").map(String::as_str), Some("part"));
-        assert_eq!(event.context_facts.get("partition_columns").map(String::as_str), Some("part"));
-    }
+    // Both files share one batched read, which places each file's partition
+    // value by its row count.
+    assert!(budgeted_events(result.metrics(), "query_engine.local_parquet_chunk.read").is_empty());
+    let source_events = budgeted_events(result.metrics(), "query_engine.local_parquet_chunk_batch.read");
+    assert_eq!(source_events.len(), 1);
+    let fact = |name: &str| source_events[0].context_facts.get(name).map(String::as_str);
+    assert_eq!(
+        ["chunk_count", "partition_column_count", "read_columns", "projected_columns", "known_row_count"].map(fact),
+        [Some("2"), Some("1"), Some("m00"), Some("part,m00"), Some("8")]
+    );
 
     fs::remove_dir_all(dir).unwrap();
 }

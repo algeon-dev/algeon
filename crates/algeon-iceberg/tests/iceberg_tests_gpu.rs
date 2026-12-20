@@ -450,6 +450,38 @@ async fn position_deletes_stream_a_file_larger_than_the_grant() {
 
 /// The resident source cache keeps decoded physical rows; each scan removes
 /// its own snapshot's deletes on a hit as on a miss.
+/// Files from writers that name the Parquet root group differently read in
+/// separate batches, and files that share a batch keep their own sequence
+/// numbers, so an equality delete spares the rows committed with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batched_reads_keep_writer_schemas_and_sequence_numbers_apart() {
+    let warehouse = Warehouse::new().await;
+    warehouse.mixed_writer_roots().await;
+    let (backend, ctx) = session(GpuExecutionMode::NativeRequired);
+    warehouse.register(&ctx).await;
+    // `roots_eq` reads the two Arrow files at sequences 1 and 2 in one batch,
+    // the `table` file alone, and the delete file.
+    for (table, expected, reads) in [("roots_mixed", (19_900, 200), (2, 2)), ("roots_eq", (44_845, 299), (3, 4))] {
+        let sql = format!("SELECT SUM(id), COUNT(*) FROM iceberg.ns.{table}");
+        let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
+        let plan = attempt.plan_sql(&ctx, &sql).await.unwrap();
+        let batches = attempt
+            .execute_physical_plan(Arc::clone(&plan), &ctx)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(attempt.completion().await.disposition, AttemptDisposition::Native);
+        let metrics = below_native_admission(&plan).metrics().unwrap();
+        let count = |name: &str| metrics.sum_by_name(name).map_or(0, |value| value.as_usize());
+        assert_eq!((count("input_batches"), count("source_chunks_committed")), reads, "{sql}");
+        let sum = batches[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+        let rows = batches[0].column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+        assert_eq!((sum, rows), expected, "{sql}");
+    }
+    backend.close_and_wait(Duration::from_secs(10)).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_cache_hits_apply_the_current_snapshot_deletes() {
     let warehouse = Warehouse::new().await;

@@ -27,7 +27,7 @@ use parquet::{
     file::metadata::{KeyValue, ParquetMetaData},
 };
 use query_planning::{
-    chunk::decoded::row_group_decoded_bytes_from_footer,
+    chunk::{decoded::row_group_decoded_bytes_from_footer, row_group::parquet_schema_digest},
     expr::LiteralValue as NativeLiteralValue,
     parquet_stats::{ColumnByteKind, row_group_column_bytes, row_group_null_counts_for_root_column},
     source::{
@@ -559,6 +559,7 @@ pub(super) fn attach_row_group_byte_metadata(
     {
         native_file = native_file.with_row_group_rows(row_group_rows);
     }
+    native_file = native_file.with_parquet_schema_digest(parquet_schema_digest(metadata));
     if let Some(vertex_upper_bound) = graph_vertex_upper_bound_from_footer(metadata) {
         native_file = native_file.with_graph_vertex_upper_bound(vertex_upper_bound);
     }

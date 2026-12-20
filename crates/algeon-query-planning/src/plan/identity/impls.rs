@@ -519,6 +519,7 @@ stable_hash_fields! {
         reader_decimal_types,
         partition_values,
         excluded_rows,
+        parquet_schema_digest,
     }
     PartitionColumn { name, data_type, nullable }
     MissingColumn { name, data_type, nullable }

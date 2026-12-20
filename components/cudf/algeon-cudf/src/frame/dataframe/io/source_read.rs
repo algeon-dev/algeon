@@ -417,15 +417,7 @@ pub(super) fn read_parquet_source_chunks_frame(
         )
         .with_detail("reason", "empty_read_projection"));
     }
-    if !source.partition_columns().is_empty() {
-        return Err(Error::new_with(
-            ErrorCode::UnsupportedOperation,
-            operation,
-            "multi-chunk Parquet source reads do not yet materialize per-file partition columns",
-        )
-        .with_detail("reason", "partition_columns_not_supported")
-        .with_detail("partition_column_count", source.partition_columns().len().to_string()));
-    }
+    let partition_runs = partition_value_runs(source, chunks, operation)?;
 
     let omit_row_groups = chunks.iter().all(SourceChunk::selects_all_known_file_row_groups);
     let mut inputs = Vec::with_capacity(chunks.len());
@@ -526,9 +518,108 @@ pub(super) fn read_parquet_source_chunks_frame(
             row_count,
         )?;
     }
+    if let Some(runs) = partition_runs {
+        frame = materialize_partition_value_runs(runtime, source, frame, &runs, operation)?;
+    }
     frame = materialize_missing_null_columns(runtime, source, frame, None, mode)?;
     let frame = project_source_frame(&frame, source, mode).map_err(|error| error.reanchor(operation))?;
     Ok(ParquetSourceChunkReadOutput::new(frame, read_evidence))
+}
+
+/// Consecutive chunks of a batch that share partition values, with their
+/// total row count.
+struct PartitionValueRun<'a> {
+    chunk: &'a SourceChunk,
+    rows: usize,
+}
+
+/// Splits a batch into runs of equal partition values, or `None` for a source
+/// without partition columns.
+///
+/// The multi-source reader returns one frame for the whole batch, so each
+/// chunk's rows are found from its planned row count. A reader predicate drops
+/// rows inside the reader and leaves those counts unknown, so a batch with
+/// partition columns must have none.
+fn partition_value_runs<'a>(
+    source: &LocalParquetSource,
+    chunks: &'a [SourceChunk],
+    operation: &'static str,
+) -> Result<Option<Vec<PartitionValueRun<'a>>>> {
+    if source.partition_columns().is_empty() {
+        return Ok(None);
+    }
+    if source.reader_predicate().is_some() {
+        return Err(Error::new_with(
+            ErrorCode::UnsupportedOperation,
+            operation,
+            "multi-chunk Parquet source reads with partition columns cannot apply a reader predicate",
+        )
+        .with_detail("reason", "partition_columns_with_reader_predicate")
+        .with_detail("partition_column_count", source.partition_columns().len().to_string()));
+    }
+    let mut runs: Vec<PartitionValueRun<'a>> = Vec::new();
+    for chunk in chunks {
+        let rows = chunk.known_row_count().and_then(|rows| usize::try_from(rows).ok()).ok_or_else(|| {
+            Error::new_with(
+                ErrorCode::UnsupportedOperation,
+                operation,
+                "multi-chunk Parquet source reads with partition columns require each chunk's row count",
+            )
+            .with_detail("reason", "partition_chunk_row_count_unknown")
+            .with_detail("chunk_index", chunk.chunk_index().to_string())
+            .with_detail("file_index", chunk.file_index().to_string())
+            .with_detail("path", source_chunk_diagnostic_path(chunk))
+        })?;
+        match runs.last_mut() {
+            Some(run) if run.chunk.partition_values() == chunk.partition_values() => run.rows += rows,
+            _ => runs.push(PartitionValueRun { chunk, rows }),
+        }
+    }
+    Ok(Some(runs))
+}
+
+/// Appends the partition columns of a batch read. One run broadcasts its
+/// values over the frame; several runs build one constant frame per run and
+/// concatenate them, in chunk order.
+fn materialize_partition_value_runs(
+    runtime: &Runtime,
+    source: &LocalParquetSource,
+    frame: DataFrame,
+    runs: &[PartitionValueRun<'_>],
+    operation: &'static str,
+) -> Result<DataFrame> {
+    let planned_rows: usize = runs.iter().map(|run| run.rows).sum();
+    if planned_rows != frame.num_rows() {
+        return Err(Error::new_with(
+            ErrorCode::InvariantViolation,
+            operation,
+            "multi-chunk Parquet source read returned a row count other than its chunks' planned rows",
+        )
+        .with_detail("reason", "partition_batch_row_count_mismatch")
+        .with_detail("planned_rows", planned_rows.to_string())
+        .with_detail("actual_rows", frame.num_rows().to_string()));
+    }
+    if let [run] = runs {
+        return materialize_partition_columns(runtime, source, run.chunk, frame, Some(run.rows));
+    }
+    let run_frames = runs
+        .iter()
+        .map(|run| materialize_partition_columns(runtime, source, run.chunk, runtime.empty_dataframe(), Some(run.rows)))
+        .collect::<Result<Vec<_>>>()?;
+    let (first, rest) = run_frames.split_first().expect("a batch has at least one run");
+    let rest = rest.iter().collect::<Vec<_>>();
+    let constants = first.on(Exec::RETAINED).concat_many(&rest).map_err(|error| error.reanchor(operation))?;
+    let mut frame = frame;
+    for column in source.partition_columns() {
+        let series = constants.series(column.name()).map_err(|error| error.reanchor(operation))?;
+        frame = frame.with_column(column.name(), series).map_err(|error| {
+            error
+                .reanchor(operation)
+                .with_detail("reason", "partition_column_insert_failed")
+                .with_detail("partition_column", column.name().to_string())
+        })?;
+    }
+    Ok(frame)
 }
 
 /// One footer per input of a multi-file read, or `None` when footers are not

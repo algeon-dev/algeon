@@ -25,7 +25,7 @@ use datafusion::{
     common::Result as DataFusionResult,
     datasource::{physical_plan::FileScanConfig, source::DataSourceExec},
     parquet::{
-        arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY},
+        arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY, arrow_writer::ArrowWriterOptions},
         file::properties::WriterProperties,
     },
     physical_plan::ExecutionPlan,
@@ -452,6 +452,54 @@ impl Warehouse {
         self.commit_deletes(&deleted, "retry_more_deleted", vec![more]).await;
         let positions = deleted_positions.iter().map(|(_, position)| u32::try_from(*position).unwrap());
         self.vector_twin("retry_dv", file, positions).await;
+    }
+
+    /// Files whose footers name the Parquet root group differently, as
+    /// Arrow (`arrow_schema`) and Spark (`table`) writers do.
+    /// - `roots_mixed`: ids 0..100 from the Arrow writer and 100..200 under a
+    ///   root named `table`.
+    /// - `roots_eq`: ids 0..100 at sequence 1, then at sequence 2 an equality
+    ///   delete of ids 5, 150 and 250 committed with ids 100..200 from the
+    ///   Arrow writer and 200..300 under `table`, which it does not delete.
+    pub(crate) async fn mixed_writer_roots(&self) {
+        let first = self.write_ids("roots-arrow.parquet", 0..100, None);
+        let table = self.create_table("roots_mixed", people_schema(), None, HashMap::new()).await;
+        let spark = self.write_ids("roots-table.parquet", 100..200, Some("table"));
+        self.append(&table, vec![first.clone(), spark]).await;
+        let table = self.create_table("roots_eq_original", people_schema(), None, HashMap::new()).await;
+        let table = self.append(&table, vec![first]).await;
+        let deletes = self
+            .write_equality_deletes(
+                "roots-ids.parquet",
+                &[1],
+                &[(Some(5), None, None), (Some(150), None, None), (Some(250), None, None)],
+            )
+            .build()
+            .unwrap();
+        let same_commit = vec![
+            self.write_ids("roots-arrow-same.parquet", 100..200, None),
+            self.write_ids("roots-table-same.parquet", 200..300, Some("table")),
+        ];
+        self.commit_deletes_with_data(&table, "roots_eq", vec![deletes], same_commit).await;
+    }
+
+    /// A data file of `ids` in field 1, its root group named `root` or the
+    /// Arrow writer's default.
+    fn write_ids(&self, name: &str, ids: std::ops::Range<i64>, root: Option<&str>) -> DataFile {
+        let schema = Arc::new(ArrowSchema::new(vec![field_with_id("id", DataType::Int64, false, 1)]));
+        let rows = ids.end - ids.start;
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from_iter_values(ids))]).unwrap();
+        let path = self.local_path(name);
+        let mut options = ArrowWriterOptions::new();
+        if let Some(root) = root {
+            options = options.with_schema_root(root.to_string());
+        }
+        let mut writer = ArrowWriter::try_new_with_options(File::create(&path).unwrap(), schema, options).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let size = fs::metadata(&path).unwrap().len();
+        data_file(&format!("file://{path}"), size, u64::try_from(rows).unwrap()).build().unwrap()
     }
 
     /// `{name}_deleted`: a V3 table of the one data file `file` whose

@@ -13,7 +13,7 @@ use crate::{
     chunk::SourceChunkBatch,
     exec::{
         retry::{RetryLimits, RetryWork},
-        source::observed_chunk_row_group_count,
+        source::{observed_chunk_row_group_count, partition_columns_allow_chunk_batching},
     },
     rapids_backend::rapids_analysis_context,
 };
@@ -174,7 +174,7 @@ fn generic_source_chunk_batches(
 // isolates the trimmed prefix chunk as `ineligible_scan_limit`, and batch validation rejects any
 // chunk carrying `scan_limit_rows`.
 fn generic_source_chunk_batching_supported(source: &LocalParquetSource) -> bool {
-    source.partition_columns.is_empty()
+    partition_columns_allow_chunk_batching(source)
         && source.reader_predicate.as_ref().is_none_or(|predicate| {
             source.reader_predicate_is_supported(predicate, rapids_analysis_context(PlanningPolicy::default()))
         })

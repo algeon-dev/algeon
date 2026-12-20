@@ -358,6 +358,7 @@ mod tests {
                 row_group_decoded_bytes: Some(vec![200, 200, 200, 200]),
                 row_group_column_elements: None,
                 row_group_rows: Some(vec![10, 10, 10, 10]),
+                parquet_schema_digest: None,
             }),
             reader_decimal_types: vec![ParquetReaderDecimalType::new(
                 "price",

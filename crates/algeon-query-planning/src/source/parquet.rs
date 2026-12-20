@@ -860,6 +860,12 @@ pub struct LocalParquetFile {
     /// an explicit `row_groups` selection, footer `row_group_rows` and a
     /// source that decodes at least one column; see [`ExcludedRows`].
     pub excluded_rows: Option<ExcludedRows>,
+    /// Digest of the footer schema, from
+    /// [`parquet_schema_digest`](crate::chunk::row_group::parquet_schema_digest).
+    /// Chunks of files with different digests never share a batched read.
+    /// `None` when the frontend did not read the footer; chunk planning then
+    /// takes it from the footer it loads.
+    pub parquet_schema_digest: Option<[u8; 32]>,
 }
 
 impl fmt::Debug for LocalParquetFile {
@@ -884,6 +890,10 @@ impl fmt::Debug for LocalParquetFile {
             .field("reader_decimal_types", &self.reader_decimal_types)
             .field("partition_values", &self.partition_values)
             .field("excluded_rows", &self.excluded_rows)
+            .field(
+                "parquet_schema_digest",
+                &self.parquet_schema_digest.map(|digest| blake3::Hash::from(digest).to_hex()),
+            )
             .finish()
     }
 }
@@ -927,6 +937,7 @@ impl LocalParquetFile {
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
             excluded_rows: None,
+            parquet_schema_digest: None,
         }
     }
 
@@ -955,6 +966,7 @@ impl LocalParquetFile {
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
             excluded_rows: None,
+            parquet_schema_digest: None,
         })
     }
 
@@ -982,6 +994,7 @@ impl LocalParquetFile {
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
             excluded_rows: None,
+            parquet_schema_digest: None,
         })
     }
 
@@ -1093,6 +1106,12 @@ impl LocalParquetFile {
     /// Sets per-read-column decimal storage types proven from Parquet metadata.
     pub fn with_reader_decimal_types(mut self, reader_decimal_types: Vec<ParquetReaderDecimalType>) -> Self {
         self.reader_decimal_types = reader_decimal_types;
+        self
+    }
+
+    /// Sets the footer schema digest.
+    pub fn with_parquet_schema_digest(mut self, digest: [u8; 32]) -> Self {
+        self.parquet_schema_digest = Some(digest);
         self
     }
 

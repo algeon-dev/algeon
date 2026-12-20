@@ -434,6 +434,7 @@ pub fn query_planning::chunk::SourceChunkPlanningPolicy::from(query_planning::ex
 impl core::default::Default for query_planning::chunk::SourceChunkPlanningPolicy
 pub fn query_planning::chunk::SourceChunkPlanningPolicy::default() -> Self
 pub struct query_planning::chunk::SourceFileRowGroupFacts
+pub query_planning::chunk::SourceFileRowGroupFacts::parquet_schema_digest: core::option::Option<[u8; 32]>
 pub query_planning::chunk::SourceFileRowGroupFacts::projected_compressed_bytes: core::option::Option<alloc::vec::Vec<u64>>
 pub query_planning::chunk::SourceFileRowGroupFacts::projected_uncompressed_bytes: core::option::Option<alloc::vec::Vec<u64>>
 pub query_planning::chunk::SourceFileRowGroupFacts::pure_filter_compressed_bytes: core::option::Option<alloc::vec::Vec<u64>>
@@ -3475,6 +3476,7 @@ pub query_planning::source::LocalParquetFile::excluded_rows: core::option::Optio
 pub query_planning::source::LocalParquetFile::file_size_bytes: core::option::Option<u64>
 pub query_planning::source::LocalParquetFile::graph_vertex_upper_bound: core::option::Option<u64>
 pub query_planning::source::LocalParquetFile::location: query_planning::source::ParquetSourceLocation
+pub query_planning::source::LocalParquetFile::parquet_schema_digest: core::option::Option<[u8; 32]>
 pub query_planning::source::LocalParquetFile::partition_values: alloc::vec::Vec<query_planning::expr::LiteralValue>
 pub query_planning::source::LocalParquetFile::path: std::path::PathBuf
 pub query_planning::source::LocalParquetFile::projected_row_group_compressed_bytes: core::option::Option<alloc::vec::Vec<u64>>
@@ -3499,6 +3501,7 @@ pub fn query_planning::source::LocalParquetFile::with_excluded_rows(self, query_
 pub fn query_planning::source::LocalParquetFile::with_file_size_bytes(self, u64) -> Self
 pub fn query_planning::source::LocalParquetFile::with_graph_simple_directed_edge_topology(self, query_planning::source::GraphSimpleDirectedEdgeTopology) -> Self
 pub fn query_planning::source::LocalParquetFile::with_graph_vertex_upper_bound(self, u64) -> Self
+pub fn query_planning::source::LocalParquetFile::with_parquet_schema_digest(self, [u8; 32]) -> Self
 pub fn query_planning::source::LocalParquetFile::with_partition_values(self, alloc::vec::Vec<query_planning::expr::LiteralValue>) -> Self
 pub fn query_planning::source::LocalParquetFile::with_projected_row_group_bytes(self, alloc::vec::Vec<u64>, alloc::vec::Vec<u64>) -> Self
 pub fn query_planning::source::LocalParquetFile::with_pure_filter_row_group_bytes(self, alloc::vec::Vec<u64>, alloc::vec::Vec<u64>) -> Self

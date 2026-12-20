@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
 
-use parquet::file::metadata::ParquetMetaData;
+use parquet::{
+    file::metadata::ParquetMetaData,
+    schema::types::{Type, TypePtr},
+};
 
 use super::{
     decoded::source_row_group_decoded_bytes_from_footer,
@@ -24,6 +27,8 @@ pub struct RowGroupMetadata {
     row_group_rows: Option<Vec<u64>>,
     /// Footer-only: source-supplied facts carry no leaf value counts.
     column_elements: Option<Vec<ColumnElements>>,
+    /// From the source file, else from the footer.
+    parquet_schema_digest: Option<[u8; 32]>,
 }
 
 impl RowGroupMetadata {
@@ -106,6 +111,51 @@ impl RowGroupMetadata {
     pub(crate) fn row_group_rows_vec(&self) -> Option<Vec<u64>> {
         self.row_group_rows.clone()
     }
+
+    pub(crate) fn parquet_schema_digest(&self) -> Option<[u8; 32]> {
+        self.parquet_schema_digest
+    }
+}
+
+/// Digest of a file's Parquet schema tree, equal for two files whose chunks
+/// may share one multi-source read.
+///
+/// libcudf's multi-source reader rejects sources whose schema elements differ
+/// in name, physical type, converted type, type length, child count, decimal
+/// scale or precision, or field id, the root group included. Writers name the
+/// root differently (Spark `table`, PyArrow `schema`, arrow-rs
+/// `arrow_schema`), and Iceberg tables mix files without field ids or from
+/// before a type promotion, so one table's files can fail that check. The
+/// digest covers those fields and the logical type: arrow-rs fills a missing
+/// converted type from the logical type on read, and the logical type keeps
+/// such a file apart from one that wrote only a converted type. Repetition is left out because the reader accepts a column that is
+/// required in one source and optional in another.
+#[doc(hidden)]
+pub fn parquet_schema_digest(metadata: &ParquetMetaData) -> [u8; 32] {
+    fn visit(hasher: &mut blake3::Hasher, node: &TypePtr) {
+        let info = node.get_basic_info();
+        let name = info.name();
+        let id = info.has_id().then(|| info.id());
+        hasher.update(
+            format!("{}:{name}|{:?}|{:?}|{id:?}|", name.len(), info.converted_type(), info.logical_type_ref())
+                .as_bytes(),
+        );
+        match node.as_ref() {
+            Type::PrimitiveType { physical_type, type_length, scale, precision, .. } => {
+                hasher.update(format!("p|{physical_type:?}|{type_length}|{scale}|{precision}|").as_bytes());
+            },
+            Type::GroupType { fields, .. } => {
+                hasher.update(format!("g|{}|", fields.len()).as_bytes());
+                for field in fields {
+                    visit(hasher, field);
+                }
+            },
+        }
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"algeon.parquet_schema");
+    visit(&mut hasher, &metadata.file_metadata().schema_descr().root_schema_ptr());
+    *hasher.finalize().as_bytes()
 }
 
 #[doc(hidden)]
@@ -163,6 +213,7 @@ pub fn row_group_metadata_from_footer(metadata: &ParquetMetaData, source: &Local
             .map(|row_group| u64::try_from(row_group.num_rows()).ok())
             .collect::<Option<Vec<_>>>(),
         column_elements: row_group_column_elements_from_footer(metadata, source),
+        parquet_schema_digest: Some(parquet_schema_digest(metadata)),
     }
 }
 
@@ -208,6 +259,9 @@ pub fn source_row_group_metadata(
         footer_metadata.as_ref().and_then(RowGroupMetadata::row_group_rows_vec),
         footer_row_group_count,
     );
+    let parquet_schema_digest = file
+        .parquet_schema_digest
+        .or_else(|| footer_metadata.as_ref().and_then(RowGroupMetadata::parquet_schema_digest));
     let column_elements = footer_metadata.and_then(|footer| footer.column_elements);
 
     if row_group_bytes.is_some()
@@ -218,6 +272,7 @@ pub fn source_row_group_metadata(
         || decoded_bytes.is_some()
         || row_group_rows.is_some()
         || column_elements.is_some()
+        || parquet_schema_digest.is_some()
     {
         Some(RowGroupMetadata {
             row_group_bytes,
@@ -228,6 +283,7 @@ pub fn source_row_group_metadata(
             decoded_bytes,
             row_group_rows,
             column_elements,
+            parquet_schema_digest,
         })
     } else {
         None
@@ -265,6 +321,7 @@ mod tests {
             decoded_bytes: Some(bytes),
             row_group_rows: Some(rows),
             column_elements: None,
+            parquet_schema_digest: None,
         }
     }
 

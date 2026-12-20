@@ -890,13 +890,22 @@ fn read_local_parquet_chunk_batch_uncached(
     Ok(GpuDataFrame::new(frame))
 }
 
+/// Whether a source's partition columns let its chunks share one batched read.
+/// The batched read places each chunk's partition values by the chunk's
+/// planned row count, and a reader predicate drops rows inside the reader, so
+/// the two cannot meet.
+pub(crate) fn partition_columns_allow_chunk_batching(source: &LocalParquetSource) -> bool {
+    source.partition_columns.is_empty() || source.reader_predicate.is_none()
+}
+
 /// Rejects batches the multi-source cuDF read cannot reproduce row for row.
 ///
 /// The batched reader takes one explicit row-group list per member and one
 /// column set for all of them, so a chunk that reads whole files without a
-/// list, carries partition values or a scan limit, or has no read columns
-/// would need per-file handling the single-chunk path provides and this path
-/// does not.
+/// list, carries a scan limit, or has no read columns would need per-file
+/// handling the single-chunk path provides and this path does not. Partition
+/// values are placed by each chunk's planned row count, so a chunk carrying
+/// them needs that count.
 fn validate_local_parquet_chunk_batch(source: &LocalParquetSource, batch: &SourceChunkBatch) -> Result<()> {
     if source.reader_predicate.as_ref().is_some_and(|predicate| {
         !source.reader_predicate_is_supported(predicate, rapids_analysis_context(PlanningPolicy::default()))
@@ -908,13 +917,13 @@ fn validate_local_parquet_chunk_batch(source: &LocalParquetSource, batch: &Sourc
         )
         .with_fact("reason", "unsupported_reader_predicate"));
     }
-    if !source.partition_columns.is_empty() {
+    if !partition_columns_allow_chunk_batching(source) {
         return Err(QueryError::new(
             QueryErrorCode::InvalidPlan,
             "query_engine.local_parquet_chunk_batch",
-            "source chunk batching does not yet materialize per-file partition columns",
+            "source chunk batching cannot place partition values under a reader predicate",
         )
-        .with_fact("reason", "partition_columns_not_supported")
+        .with_fact("reason", "partition_columns_with_reader_predicate")
         .with_fact("partition_column_count", source.partition_columns.len()));
     }
     for chunk in &batch.chunks {
@@ -929,7 +938,7 @@ fn validate_local_parquet_chunk_batch(source: &LocalParquetSource, batch: &Sourc
             || chunk.reads_all_row_groups
             || chunk.row_group_indexes.is_empty()
             || chunk.read_columns.is_empty()
-            || !chunk.partition_values.is_empty()
+            || (!chunk.partition_values.is_empty() && chunk.known_row_count.is_none())
         {
             return Err(attach_row_group_facts(
                 QueryError::new(

@@ -98,6 +98,7 @@ query_planning::chunk::decimal::validate_object_store_reader_decimal_types	cross
 query_planning::chunk::decimal::validate_supplied_reader_decimal_types_match_footer	cross-crate	query-planning chunk::decimal	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::chunk::row_group	cross-crate	query-planning chunk	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::chunk::row_group::RowGroupMetadata	cross-crate	query-planning chunk::row_group	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::chunk::row_group::parquet_schema_digest	cross-crate	query-planning chunk::row_group	prod: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::chunk::row_group::row_group_metadata_from_footer	cross-crate	query-planning chunk::row_group	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::chunk::row_group::source_row_group_metadata	cross-crate	query-planning chunk::row_group	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::chunk::scan_limit	cross-crate	query-planning chunk	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
