@@ -45,6 +45,8 @@ pub use query_runtime::{
 #[cfg(test)]
 use crate::error::Result;
 use crate::error::{Error, ErrorCode};
+#[doc(hidden)]
+pub use crate::native::{cache_remote_parquet_footer, cached_remote_parquet_footer};
 
 /// Admits a plan a test builds for a native node, as planning would.
 #[cfg(test)]

@@ -642,15 +642,13 @@ async fn product_dimension_pruning_reuses_cached_footers_without_heads_and_prune
     use std::sync::Mutex;
 
     use arrow::array::StringArray;
-    use datafusion::{
-        datasource::physical_plan::parquet::metadata::CachedParquetMetaData,
-        execution::cache::cache_manager::CachedFileMetadataEntry,
-        parquet::file::reader::{FileReader, SerializedFileReader},
-    };
+    use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
     use query_planning::{
         expr::ColumnRef,
         plan::{JoinKey, JoinOutputColumn, JoinSide, JoinSpec, JoinType},
     };
+
+    use crate::native::cache_remote_parquet_footer;
 
     #[derive(Debug)]
     struct PathCountingStore {
@@ -780,7 +778,7 @@ async fn product_dimension_pruning_reuses_cached_footers_without_heads_and_prune
     let store_url = ObjectStoreUrl::parse("s3://lakehouse").unwrap();
     runtime_env.register_object_store(store_url.as_ref(), store);
 
-    // Populate FileMetadataCache as planning does.
+    // Populate FileMetadataCache as the Iceberg provider does.
     let cache = runtime_env.cache_manager.get_file_metadata_cache();
     for (obj, local_path, len) in [(&dim_obj, &dim_path, dim_bytes.len()), (&fact_obj, &fact_path, fact_bytes.len())] {
         let reader = SerializedFileReader::try_from(local_path.as_path()).unwrap();
@@ -792,7 +790,7 @@ async fn product_dimension_pruning_reuses_cached_footers_without_heads_and_prune
             e_tag: None,
             version: None,
         };
-        cache.put(obj, CachedFileMetadataEntry::new(meta, Arc::new(CachedParquetMetaData::new(md))));
+        cache_remote_parquet_footer(cache.as_ref(), &store_url, meta, md);
     }
 
     let dim_source = LocalParquetSource::from_files(

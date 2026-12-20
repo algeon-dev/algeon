@@ -46,6 +46,7 @@ pub(crate) use expression_contract::{
 #[cfg(test)]
 pub(crate) use footers::footer_parses_on_this_thread;
 pub(crate) use footers::{FooterCache, FooterScope};
+pub use footers::{cache_remote_parquet_footer, cached_remote_parquet_footer};
 use lowering::lower_normalized_plan;
 use normalize::{
     NormalizedNativeAggregate, NormalizedNativeInput, NormalizedNativeLiteralSource,

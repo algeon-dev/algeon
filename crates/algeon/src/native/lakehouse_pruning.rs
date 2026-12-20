@@ -625,7 +625,7 @@ async fn derive_dimension_key_filter(
                 Some(acc.saturating_add(rg_rows))
             })
         } else if let Ok(object) = object_store_file(&file.location)
-            && let Some(metadata) = object_stores.cached_parquet_metadata(&object.path, file.file_size_bytes)
+            && let Some(metadata) = object_stores.cached_parquet_metadata(&object, file.file_size_bytes)
         {
             let selected = file.selected_or_all_row_groups(metadata.num_row_groups());
             selected.into_iter().try_fold(0usize, |acc, idx| {
@@ -649,7 +649,7 @@ async fn derive_dimension_key_filter(
         let object = object_store_file(&file.location)?;
         let object_context = object_error_context(source_node_id, &object.path);
         let store = object_stores.store_for_file(&object, source_node_id)?;
-        let cached_metadata = object_stores.cached_parquet_metadata(&object.path, file.file_size_bytes);
+        let cached_metadata = object_stores.cached_parquet_metadata(&object, file.file_size_bytes);
         let file_size = match file.file_size_bytes {
             Some(size) => size,
             None => {
@@ -695,7 +695,7 @@ async fn parquet_metadata(
     file_size_bytes: Option<u64>,
     source_node_id: NodeId,
 ) -> std::result::Result<Arc<ParquetMetaData>, String> {
-    if let Some(metadata) = object_stores.cached_parquet_metadata(&object.path, file_size_bytes) {
+    if let Some(metadata) = object_stores.cached_parquet_metadata(object, file_size_bytes) {
         return Ok(metadata);
     }
     let object_context = object_error_context(source_node_id, &object.path);

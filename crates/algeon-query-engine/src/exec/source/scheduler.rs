@@ -840,8 +840,8 @@ impl ScheduledLocalParquetRead {
         self.abandon_in(&context, execution.metrics());
     }
 
-    /// Joins and discards the read outside a mutable attempt borrow, recording
-    /// `PrefetchAbandoned` on both `metrics` and the active observation scope.
+    /// Joins and discards the read outside a mutable attempt borrow, counting one
+    /// `PrefetchAbandoned` on `metrics`.
     pub(in crate::exec) fn abandon_in(self, context: &ExecutionContext, metrics: &ExecutionMetrics) {
         let ScheduledLocalParquetRead { chunk, state, .. } = self;
         match state {
@@ -874,9 +874,6 @@ impl ScheduledLocalParquetRead {
             },
         }
         metrics.record_source_read_prefetch_abandoned();
-        if let Some(scope) = context.runtime_execution_scope() {
-            scope.metrics().record_source_read(SourceReadFact::PrefetchAbandoned);
-        }
     }
 }
 

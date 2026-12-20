@@ -3,7 +3,6 @@
 use std::{error::Error as StdError, sync::Arc};
 
 use datafusion::{
-    datasource::physical_plan::parquet::metadata::CachedParquetMetaData,
     execution::{object_store::ObjectStoreUrl, runtime_env::RuntimeEnv},
     object_store::{Error as ObjectStoreError, ObjectStore, path::Path as ObjectStorePath},
     parquet::file::metadata::ParquetMetaData,
@@ -11,7 +10,7 @@ use datafusion::{
 use query_planning::{plan::NodeId, source::ParquetSourceLocation, util::fnv1a64};
 use query_runtime::object_store_error::{object_store_error_detail, object_store_error_kind};
 
-use crate::error::ErrorSourceDiagnostics;
+use crate::{error::ErrorSourceDiagnostics, native::cached_remote_parquet_footer};
 
 /// Footer reads resolve each object store from the session's runtime
 /// environment, which serves `s3://` URLs from the configured S3 storage.
@@ -24,19 +23,17 @@ impl<'a> FooterObjectStoreRegistry<'a> {
         Self { runtime_env }
     }
 
+    /// The session cache's footer of `object`, accepted only when Algeon
+    /// read it from the same store URL and path; see
+    /// [`cached_remote_parquet_footer`].
     pub(super) fn cached_parquet_metadata(
         &self,
-        path: &ObjectStorePath,
+        object: &ObjectStoreFile,
         file_size_bytes: Option<u64>,
     ) -> Option<Arc<ParquetMetaData>> {
-        let entry = self.runtime_env.cache_manager.get_file_metadata_cache().get(path)?;
-        if let Some(expected_size) = file_size_bytes
-            && entry.meta.size != expected_size
-        {
-            return None;
-        }
-        let cached = entry.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>()?;
-        Some(Arc::clone(cached.parquet_metadata()))
+        let cache = self.runtime_env.cache_manager.get_file_metadata_cache();
+        cached_remote_parquet_footer(cache.as_ref(), &object.store_url, &object.path, file_size_bytes)
+            .map(|(_, footer)| footer)
     }
 
     pub(super) fn store_for_file(

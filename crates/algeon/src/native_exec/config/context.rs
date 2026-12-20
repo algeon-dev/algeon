@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use datafusion::{
-    datasource::physical_plan::parquet::metadata::CachedParquetMetaData,
-    execution::cache::cache_manager::FileMetadataCache, object_store::path::Path as ObjectPath,
+    execution::{cache::cache_manager::FileMetadataCache, object_store::ObjectStoreUrl},
+    object_store::path::Path as ObjectPath,
 };
 use query_planning::error::{QueryError, Result as QueryEngineResult};
 
@@ -21,6 +21,7 @@ use super::{
 };
 use crate::{
     error::{Error, ErrorCode, Result},
+    native::cached_remote_parquet_footer,
     native_exec::admission::task_context_with_query_admission_ticket,
 };
 
@@ -158,22 +159,20 @@ impl NativeExecutionConfig {
 
 /// Connects DataFusion's session [`FileMetadataCache`] to the attempt's
 /// [`cudf::io::parquet::ParquetFooterCache`] so dynamic-filter replanning and
-/// remote cuDF reads reuse footers parsed at planning time.
+/// remote cuDF reads reuse footers parsed at planning time. Only a footer
+/// Algeon read from the URI's own bucket and path is reused; see
+/// [`cached_remote_parquet_footer`].
 fn install_session_parquet_footer_lookup(context: &ExecutionContext, cache: Arc<FileMetadataCache>) {
     context.parquet_footer_cache().set_session_metadata_lookup(Arc::new(move |uri, expected_size| {
-        let path = object_path_for_remote_uri(uri)?;
-        let entry = cache.get(&path)?;
-        if let Some(expected_size) = expected_size
-            && entry.meta.size != expected_size
-        {
-            return None;
-        }
-        let cached = entry.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>()?;
-        Some(Arc::clone(cached.parquet_metadata()))
+        let (store_url, path) = remote_uri_object(uri)?;
+        cached_remote_parquet_footer(cache.as_ref(), &store_url, &path, expected_size).map(|(_, footer)| footer)
     }));
 }
 
-fn object_path_for_remote_uri(uri: &str) -> Option<ObjectPath> {
+/// The store URL and in-store path of a remote `s3://` URI. `s3a://` and
+/// `s3n://` map to the `s3://` bucket URL, as the Iceberg provider registers
+/// its footers.
+fn remote_uri_object(uri: &str) -> Option<(ObjectStoreUrl, ObjectPath)> {
     let (scheme, rest) = uri.split_once("://")?;
     if !matches!(scheme, "s3" | "s3a" | "s3n") {
         return None;
@@ -182,5 +181,6 @@ fn object_path_for_remote_uri(uri: &str) -> Option<ObjectPath> {
     if bucket.is_empty() {
         return None;
     }
-    ObjectPath::parse(key.trim_start_matches('/')).ok()
+    let store_url = ObjectStoreUrl::parse(format!("s3://{bucket}")).ok()?;
+    Some((store_url, ObjectPath::parse(key.trim_start_matches('/')).ok()?))
 }

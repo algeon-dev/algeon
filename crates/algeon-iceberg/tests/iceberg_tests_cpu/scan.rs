@@ -3,7 +3,7 @@ use std::{
     fmt,
     fs::File,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -29,6 +29,7 @@ use datafusion::{
         path::Path as ObjectPath,
     },
     physical_plan::empty::EmptyExec,
+    prelude::SessionContext,
 };
 use futures::stream::BoxStream;
 use iceberg::{
@@ -36,6 +37,7 @@ use iceberg::{
     table::Table,
 };
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter, arrow_writer::ArrowWriterOptions};
+use tokio::{sync::Semaphore, task::yield_now};
 
 use crate::support::{
     Warehouse, data_file, file_scan, people_arrow_schema, people_batch, people_schema, plan, sorted_ids, write_parquet,
@@ -363,15 +365,39 @@ struct CountingStore {
     inner: InMemory,
     head_calls: AtomicUsize,
     get_calls: AtomicUsize,
+    gets_by_path: Mutex<HashMap<String, usize>>,
+    /// The first `GET` of this path waits for a permit, so a test can hold
+    /// one fetch in flight while other scans start.
+    gate: Option<(ObjectPath, Semaphore)>,
 }
 
 impl CountingStore {
     fn new() -> Self {
-        Self { inner: InMemory::new(), head_calls: AtomicUsize::new(0), get_calls: AtomicUsize::new(0) }
+        Self {
+            inner: InMemory::new(),
+            head_calls: AtomicUsize::new(0),
+            get_calls: AtomicUsize::new(0),
+            gets_by_path: Mutex::new(HashMap::new()),
+            gate: None,
+        }
+    }
+
+    fn gating_first_get_of(path: &str) -> Self {
+        Self { gate: Some((ObjectPath::from(path), Semaphore::new(0))), ..Self::new() }
     }
 
     fn counts(&self) -> (usize, usize) {
         (self.head_calls.load(Ordering::Relaxed), self.get_calls.load(Ordering::Relaxed))
+    }
+
+    fn gets_of(&self, path: &str) -> usize {
+        self.gets_by_path.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+
+    fn open_gate(&self) {
+        if let Some((_, gate)) = &self.gate {
+            gate.add_permits(1);
+        }
     }
 }
 
@@ -405,6 +431,18 @@ impl ObjectStore for CountingStore {
             self.head_calls.fetch_add(1, Ordering::Relaxed);
         } else {
             self.get_calls.fetch_add(1, Ordering::Relaxed);
+            let first = {
+                let mut gets = self.gets_by_path.lock().unwrap();
+                let count = gets.entry(location.to_string()).or_default();
+                *count += 1;
+                *count == 1
+            };
+            if let Some((gated, gate)) = &self.gate
+                && first
+                && gated == location
+            {
+                gate.acquire().await.unwrap().forget();
+            }
         }
         self.inner.get_opts(location, options).await
     }
@@ -461,6 +499,80 @@ async fn planning_sends_no_heads_deduplicates_concurrent_cold_footers_and_skips_
     let (heads_warm, gets_warm) = store.counts();
     assert_eq!(heads_warm, 0, "warm planning must not issue HEAD requests");
     assert_eq!(gets_warm, gets_cold, "warm planning must not re-fetch cached footers");
+}
+
+#[tokio::test]
+async fn a_footer_cached_for_one_bucket_does_not_serve_the_same_path_and_size_in_another() {
+    let warehouse = Warehouse::new().await;
+    let ctx = warehouse.session().await;
+    let schema = people_arrow_schema(Some([1, 2, 3]));
+    let mut sizes = Vec::new();
+    for (name, bucket, ids) in [("left", "bucket-a", [1, 2]), ("right", "bucket-b", [3, 4])] {
+        let table = warehouse.create_table(name, people_schema(), None, HashMap::new()).await;
+        let bytes = write_parquet_bytes(&people_batch(&schema, &ids));
+        sizes.push(bytes.len());
+        let store = Arc::new(InMemory::new());
+        store.put(&ObjectPath::from("data/part.parquet"), PutPayload::from(bytes.clone())).await.unwrap();
+        let location = format!("s3://{bucket}/data/part.parquet");
+        warehouse.append(&table, vec![data_file(&location, bytes.len() as u64, 2).build().unwrap()]).await;
+        ctx.register_object_store(ObjectStoreUrl::parse(format!("s3://{bucket}")).unwrap().as_ref(), store);
+    }
+    assert_eq!(sizes[0], sizes[1], "both objects must have one size for the cache key to collide");
+
+    assert_eq!(sorted_ids(&ctx, "SELECT id FROM iceberg.ns.left").await, [1, 2]);
+    // With the left footer's statistics (max id 2), this filter would prune
+    // every row of the right object.
+    assert_eq!(sorted_ids(&ctx, "SELECT id FROM iceberg.ns.right WHERE id >= 3").await, [3, 4]);
+}
+
+#[tokio::test]
+async fn sessions_sharing_a_provider_share_one_cold_fetch_and_each_cache_its_footer() {
+    let warehouse = Warehouse::new().await;
+    let table = warehouse.create_table("remote", people_schema(), None, HashMap::new()).await;
+    let store = Arc::new(CountingStore::gating_first_get_of("data/a.parquet"));
+    let schema = people_arrow_schema(Some([1, 2, 3]));
+    let mut files = Vec::new();
+    for (name, ids) in [("a", [1, 2]), ("b", [3, 4])] {
+        let bytes = write_parquet_bytes(&people_batch(&schema, &ids));
+        let location = format!("data/{name}.parquet");
+        files.push(data_file(&format!("s3://bucket/{location}"), bytes.len() as u64, 2).build().unwrap());
+        store.put(&ObjectPath::from(location), PutPayload::from(bytes)).await.unwrap();
+    }
+    warehouse.append(&table, files).await;
+    let first = warehouse.session().await;
+    let second = SessionContext::new();
+    let provider = first.table_provider("iceberg.ns.remote").await.unwrap();
+    for ctx in [&first, &second] {
+        ctx.register_object_store(ObjectStoreUrl::parse("s3://bucket").unwrap().as_ref(), Arc::clone(&store) as _);
+        ctx.register_table("pinned", Arc::clone(&provider)).unwrap();
+    }
+
+    // The first scan holds the cold fetch of a.parquet open. The second
+    // session's scan starts its files in path order, so once it has fetched
+    // b.parquet it is waiting on that same fetch of a.parquet.
+    let release = async {
+        for _ in 0..100_000 {
+            if store.gets_of("data/b.parquet") == 2 {
+                break;
+            }
+            yield_now().await;
+        }
+        store.open_gate();
+    };
+    let (planned_first, planned_second, ()) =
+        tokio::join!(plan(&first, "SELECT id FROM pinned"), plan(&second, "SELECT id FROM pinned"), release);
+    planned_first.unwrap();
+    planned_second.unwrap();
+
+    assert_eq!(store.gets_of("data/a.parquet"), 1, "the two scans must share one cold fetch");
+    let location = ObjectPath::from("data/a.parquet");
+    for ctx in [&first, &second] {
+        assert!(
+            ctx.runtime_env().cache_manager.get_file_metadata_cache().get(&location).is_some(),
+            "every session that planned the scan must cache the footer native lowering reads"
+        );
+        assert_eq!(sorted_ids(ctx, "SELECT id FROM pinned").await, [1, 2, 3, 4]);
+    }
 }
 
 #[tokio::test]

@@ -8,7 +8,7 @@ use std::{
 
 use algeon::{
     error::{Error, ErrorCode, Result},
-    native_exec::S3SourceStorageProfile,
+    native_exec::{S3SourceStorageProfile, cache_remote_parquet_footer, cached_remote_parquet_footer},
 };
 use async_trait::async_trait;
 use datafusion::{
@@ -19,16 +19,10 @@ use datafusion::{
         TableType,
         file_format::{FileFormat, parquet::ParquetFormat},
         listing::PartitionedFile,
-        physical_plan::{
-            FileGroup, FileScanConfigBuilder,
-            parquet::metadata::{CachedParquetMetaData, DFParquetMetadata},
-        },
+        physical_plan::{FileGroup, FileScanConfigBuilder, parquet::metadata::DFParquetMetadata},
         table_schema::TableSchema,
     },
-    execution::{
-        cache::cache_manager::{CachedFileMetadataEntry, FileMetadataCache},
-        object_store::ObjectStoreUrl,
-    },
+    execution::{cache::cache_manager::FileMetadataCache, object_store::ObjectStoreUrl},
     logical_expr::{Expr, TableProviderFilterPushDown},
     object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, path::Path as ObjectPath},
     physical_expr::{PhysicalExpr, expressions::Column},
@@ -67,15 +61,29 @@ const LOAD_OPERATION: &str = "algeon_iceberg.load_table";
 /// empty metadata cache). Entries stay live only while a fetch is in flight.
 type FooterFetchCell = OnceCell<(ObjectMeta, Arc<ParquetMetaData>)>;
 
+/// A cold footer fetch is shared only by scans that read the same path and
+/// manifest size through the same object store instance. Two sessions can
+/// register different stores under one bucket URL, and a footer read through
+/// one of them must not answer the other.
+#[derive(PartialEq, Eq, Hash)]
+struct FooterFetchKey {
+    store: usize,
+    path: ObjectPath,
+    manifest_size: u64,
+}
+
 #[derive(Default)]
 struct InFlightFooters {
-    cells: Mutex<HashMap<(ObjectPath, u64), Weak<FooterFetchCell>>>,
+    cells: Mutex<HashMap<FooterFetchKey, Weak<FooterFetchCell>>>,
 }
 
 impl InFlightFooters {
-    fn cell(&self, path: &ObjectPath, manifest_size: u64) -> Arc<FooterFetchCell> {
+    /// The fetch cell for `path` read through `store`. Every caller holds an
+    /// `Arc` of `store` while it holds the cell, so the store's address in
+    /// the key cannot be reused by another store while the cell is live.
+    fn cell(&self, store: &Arc<dyn ObjectStore>, path: &ObjectPath, manifest_size: u64) -> Arc<FooterFetchCell> {
         let mut cells = self.cells.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = (path.clone(), manifest_size);
+        let key = FooterFetchKey { store: Arc::as_ptr(store).addr(), path: path.clone(), manifest_size };
         if let Some(cell) = cells.get(&key).and_then(Weak::upgrade) {
             return cell;
         }
@@ -241,13 +249,15 @@ impl IcebergTableProvider {
         let mut files = stream::iter(located)
             .map(|(task, path)| {
                 let store = Arc::clone(&store);
+                let store_url = &store_url;
                 let metadata_cache = Arc::clone(&metadata_cache);
                 let context = &context;
                 let projected = projected_schema.fields();
                 async move {
                     context
                         .partitioned_file(
-                            store.as_ref(),
+                            &store,
+                            store_url,
                             metadata_cache,
                             metadata_size_hint,
                             collect_statistics,
@@ -371,7 +381,8 @@ impl ScanContext<'_> {
     #[expect(clippy::too_many_arguments, reason = "one data file's scan inputs, read by a single caller")]
     async fn partitioned_file(
         &self,
-        store: &dyn ObjectStore,
+        store: &Arc<dyn ObjectStore>,
+        store_url: &ObjectStoreUrl,
         metadata_cache: Arc<FileMetadataCache>,
         metadata_size_hint: Option<usize>,
         collect_statistics: bool,
@@ -380,7 +391,7 @@ impl ScanContext<'_> {
         projected: &Fields,
     ) -> DataFusionResult<(Fields, BoundProjection, PartitionedFile)> {
         let (object, footer) =
-            self.fetch_object_and_footer(store, metadata_cache, metadata_size_hint, task, path).await?;
+            self.fetch_object_and_footer(store, store_url, metadata_cache, metadata_size_hint, task, path).await?;
         let file_metadata = footer.file_metadata();
         let file_schema = parquet_to_arrow_schema(file_metadata.schema_descr(), file_metadata.key_value_metadata())?;
         // An embedded Arrow schema can replace Parquet field metadata. Resolve
@@ -425,30 +436,30 @@ impl ScanContext<'_> {
     /// Resolves `(ObjectMeta, ParquetMetaData)` for an immutable Iceberg data
     /// file without issuing per-file `HEAD` requests.
     ///
-    /// A warm `FileMetadataCache` entry whose size equals the manifest size is
-    /// returned with zero object-store I/O. On a cold miss, concurrent scans
-    /// of the same path share one suffix `GET`, whose response metadata
-    /// supplies the object's true size for manifest-size validation and
-    /// populates the session metadata cache.
+    /// A warm `FileMetadataCache` entry is used only when this store URL and
+    /// path put it there and its size equals the manifest size, and then
+    /// costs no object-store I/O. On a cold miss, concurrent scans of the same
+    /// path through the same store share one suffix `GET`, whose response
+    /// metadata supplies the object's true size for manifest-size validation.
+    /// Every scan puts the footer into its own session metadata cache.
     async fn fetch_object_and_footer(
         &self,
-        store: &dyn ObjectStore,
+        store: &Arc<dyn ObjectStore>,
+        store_url: &ObjectStoreUrl,
         metadata_cache: Arc<FileMetadataCache>,
         metadata_size_hint: Option<usize>,
         task: &FileScanTask,
         path: ObjectPath,
     ) -> DataFusionResult<(ObjectMeta, Arc<ParquetMetaData>)> {
         let manifest_size = task.file_size_in_bytes();
-        if let Some(hit) = cached_object_and_footer(metadata_cache.as_ref(), &path, manifest_size) {
+        if let Some(hit) = cached_remote_parquet_footer(metadata_cache.as_ref(), store_url, &path, Some(manifest_size))
+        {
             return Ok(hit);
         }
 
-        let cell = self.in_flight_footers.cell(&path, manifest_size);
+        let cell = self.in_flight_footers.cell(store, &path, manifest_size);
         let result = cell
             .get_or_try_init(|| async {
-                if let Some(hit) = cached_object_and_footer(metadata_cache.as_ref(), &path, manifest_size) {
-                    return Ok(hit);
-                }
                 let tail_bytes = metadata_size_hint
                     .map_or(DEFAULT_FOOTER_PREFETCH_BYTES, |hint| hint as u64)
                     .max(FOOTER_SIZE as u64);
@@ -497,17 +508,17 @@ impl ScanContext<'_> {
                         },
                     }
                 };
-                metadata_cache.put(
-                    &object.location,
-                    CachedFileMetadataEntry::new(
-                        object.clone(),
-                        Arc::new(CachedParquetMetaData::new(Arc::clone(&footer))),
-                    ),
-                );
                 Ok((object, footer))
             })
             .await?;
-        Ok((result.0.clone(), Arc::clone(&result.1)))
+        let (object, footer) = (result.0.clone(), Arc::clone(&result.1));
+        // A scan that joined another scan's fetch may plan against another
+        // session cache, which native lowering reads, so each scan puts the
+        // footer into its own.
+        if cached_remote_parquet_footer(metadata_cache.as_ref(), store_url, &path, Some(manifest_size)).is_none() {
+            cache_remote_parquet_footer(metadata_cache.as_ref(), store_url, object.clone(), Arc::clone(&footer));
+        }
+        Ok((object, footer))
     }
 
     fn file_size_mismatch_error(&self, task: &FileScanTask, object_size: u64) -> DataFusionError {
@@ -523,19 +534,6 @@ impl ScanContext<'_> {
         .with_fact("manifest_size", task.file_size_in_bytes())
         .into()
     }
-}
-
-fn cached_object_and_footer(
-    metadata_cache: &FileMetadataCache,
-    path: &ObjectPath,
-    manifest_size: u64,
-) -> Option<(ObjectMeta, Arc<ParquetMetaData>)> {
-    let cached = metadata_cache.get(path)?;
-    if cached.meta.size != manifest_size {
-        return None;
-    }
-    let cached_parquet = cached.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>()?;
-    Some((cached.meta.clone(), Arc::clone(cached_parquet.parquet_metadata())))
 }
 
 /// Statistics of a data file that report only its manifest row count.

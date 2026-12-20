@@ -25,7 +25,7 @@ use crate::exec::{
     bounded::{
         BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourcePrefetch, BoundedJoinLeafLocalParquetSourceStream,
         ResidentGpuFrame, execute_bounded_projection, join::bounded_join_leaf_local_parquet_source_frame_stream,
-        run_budgeted, union_branch_with_output_names,
+        materialize_bounded_join_leaf_local_parquet_source_stream, run_budgeted, union_branch_with_output_names,
     },
     operators::{PreparedDynamicFilter, execute_filter_with_budget},
     retry::run_step,
@@ -527,14 +527,23 @@ pub(super) enum UnionBranchStreamInput {
     PendingSourcePrefetch(BoundedJoinLeafLocalParquetSourcePrefetch),
 }
 
+/// Pulls union branches in order.
+///
+/// A source branch whose row groups were all pruned yields no frame. When no
+/// branch yields one, the stream ends with the first such branch's empty
+/// frame instead, as a single pruned leaf does, so consumers that need the
+/// input schema (a join build, a preserved outer side) still receive it.
 struct ChainedUnionFrameStreamSource {
     rename: Option<(NodeId, ArrowSchemaRef)>,
     active: Option<ResidentFrameStreamPayload>,
     pending: VecDeque<UnionBranchStreamInput>,
+    yielded: bool,
+    pruned: Option<BoundedJoinLeafLocalParquetSourceStream>,
 }
 
 impl ChainedUnionFrameStreamSource {
-    fn rename_frame(&self, frame: ResidentGpuFrame) -> Result<ResidentGpuFrame> {
+    fn rename_frame(&mut self, frame: ResidentGpuFrame) -> Result<ResidentGpuFrame> {
+        self.yielded = true;
         match &self.rename {
             Some((node_id, output_schema)) => union_branch_with_output_names(*node_id, frame, output_schema),
             None => Ok(frame),
@@ -556,10 +565,19 @@ impl ResidentFrameStreamSource for ChainedUnionFrameStreamSource {
                     },
                 }
             }
-            let next = self.pending.pop_front()?;
+            let Some(next) = self.pending.pop_front() else {
+                let pruned = self.pruned.take().filter(|_| !self.yielded)?;
+                return Some(
+                    materialize_bounded_join_leaf_local_parquet_source_stream(execution, pruned)
+                        .and_then(|frame| self.rename_frame(frame)),
+                );
+            };
             match next {
                 UnionBranchStreamInput::Frame(frame) => return Some(self.rename_frame(frame)),
                 UnionBranchStreamInput::FrameStream(stream) => self.active = Some(stream),
+                UnionBranchStreamInput::SourceStream(stream) if stream.chunk_count() == 0 => {
+                    self.pruned.get_or_insert(stream);
+                },
                 UnionBranchStreamInput::SourceStream(stream) => {
                     self.active = Some(bounded_join_leaf_local_parquet_source_frame_stream(execution, stream));
                 },
@@ -631,7 +649,13 @@ pub(super) fn chained_union_frame_stream(
         total_bytes_hint,
         aggregate_num_rows,
         num_columns,
-        Box::new(ChainedUnionFrameStreamSource { rename, active: None, pending: branches.into() }),
+        Box::new(ChainedUnionFrameStreamSource {
+            rename,
+            active: None,
+            pending: branches.into(),
+            yielded: false,
+            pruned: None,
+        }),
     )
 }
 

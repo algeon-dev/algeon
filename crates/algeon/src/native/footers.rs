@@ -15,6 +15,14 @@
 //! rules run synchronously on the caller's Tokio worker, so planning never
 //! reads a remote footer from the store; a remote object missing from that
 //! cache has no footer here.
+//!
+//! Lookups that hold no current object metadata (the Iceberg provider, which
+//! skips per-file `HEAD` requests, lakehouse footer pruning and remote cuDF
+//! reads) go through [`cached_remote_parquet_footer`] instead. DataFusion keys
+//! the session cache by the path inside the store, without the bucket, so a
+//! path and size alone do not identify an object. Such a lookup accepts only
+//! a footer that [`cache_remote_parquet_footer`] recorded as read from the
+//! same store URL and path.
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,7 +32,7 @@ use std::{
     fs::{self, File},
     marker::PhantomData,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError, Weak},
     time::SystemTime,
 };
 
@@ -266,6 +274,95 @@ pub(crate) fn object_parquet_footer(
     cache.and_then(|cache| cache.session_footer(object)).ok_or(FooterUnavailable::RemoteNotCached)
 }
 
+/// Number of origin records kept before dead ones are swept; the sweep then
+/// runs whenever the map doubles past the records still live.
+const MIN_FOOTER_ORIGIN_SWEEP: usize = 1024;
+
+/// Where each remote footer that Algeon read itself came from, keyed by the
+/// address of its `ParquetMetaData` allocation.
+///
+/// A record holds a `Weak` to that allocation, so a footer evicted from every
+/// session cache is freed. While a record stays, its address cannot be reused
+/// by another allocation, so an address match means the same footer.
+static FOOTER_ORIGINS: LazyLock<Mutex<FooterOrigins>> = LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+struct FooterOrigins {
+    records: HashMap<usize, FooterOrigin>,
+    sweep_at: usize,
+}
+
+struct FooterOrigin {
+    footer: Weak<ParquetMetaData>,
+    store_url: ObjectStoreUrl,
+    path: ObjectStorePath,
+}
+
+impl FooterOrigins {
+    fn record(&mut self, footer: &Arc<ParquetMetaData>, store_url: &ObjectStoreUrl, path: &ObjectStorePath) {
+        if self.records.len() >= self.sweep_at.max(MIN_FOOTER_ORIGIN_SWEEP) {
+            self.records.retain(|_, origin| origin.footer.strong_count() > 0);
+            self.sweep_at = self.records.len().saturating_mul(2);
+        }
+        self.records.insert(
+            footer_address(footer),
+            FooterOrigin { footer: Arc::downgrade(footer), store_url: store_url.clone(), path: path.clone() },
+        );
+    }
+
+    fn read_from(&self, footer: &Arc<ParquetMetaData>, store_url: &ObjectStoreUrl, path: &ObjectStorePath) -> bool {
+        self.records
+            .get(&footer_address(footer))
+            .is_some_and(|origin| origin.store_url == *store_url && origin.path == *path)
+    }
+}
+
+fn footer_address(footer: &Arc<ParquetMetaData>) -> usize {
+    Arc::as_ptr(footer).addr()
+}
+
+/// Puts the footer of the remote object `object`, read from the store at
+/// `store_url`, into the session file metadata cache `cache`, and records that
+/// origin for [`cached_remote_parquet_footer`].
+///
+/// Call it only for an object whose bytes at that path cannot change, such as
+/// an Iceberg data file, or with metadata the read itself returned.
+pub fn cache_remote_parquet_footer(
+    cache: &FileMetadataCache,
+    store_url: &ObjectStoreUrl,
+    object: ObjectMeta,
+    footer: Arc<ParquetMetaData>,
+) {
+    FOOTER_ORIGINS.lock().unwrap_or_else(PoisonError::into_inner).record(&footer, store_url, &object.location);
+    let location = object.location.clone();
+    cache.put(&location, CachedFileMetadataEntry::new(object, Arc::new(CachedParquetMetaData::new(footer))));
+}
+
+/// The cached footer and object metadata of `path` in the store at
+/// `store_url`, without a request to the store.
+///
+/// The entry must hold a footer that [`cache_remote_parquet_footer`] put for
+/// this store URL and path: an entry DataFusion filled, or one read from
+/// another bucket under the same path, is refused. With `expected_size`, the
+/// cached object size must also match.
+pub fn cached_remote_parquet_footer(
+    cache: &FileMetadataCache,
+    store_url: &ObjectStoreUrl,
+    path: &ObjectStorePath,
+    expected_size: Option<u64>,
+) -> Option<(ObjectMeta, Arc<ParquetMetaData>)> {
+    let entry = cache.get(path)?;
+    if expected_size.is_some_and(|size| entry.meta.size != size) {
+        return None;
+    }
+    let footer = Arc::clone(entry.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>()?.parquet_metadata());
+    FOOTER_ORIGINS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .read_from(&footer, store_url, path)
+        .then_some((entry.meta, footer))
+}
+
 #[cfg(test)]
 mod tests {
     use arrow::{
@@ -389,5 +486,66 @@ mod tests {
             FooterUnavailable::RemoteNotCached,
             "an entry cached for another e_tag of the object must not serve its footer"
         );
+    }
+
+    #[tokio::test]
+    async fn footers_read_without_a_head_are_served_only_for_the_store_that_read_them() {
+        use datafusion::{
+            datasource::physical_plan::parquet::metadata::DFParquetMetadata,
+            execution::runtime_env::RuntimeEnv,
+            object_store::{ObjectStoreExt, memory::InMemory, path::Path as ObjectStorePath},
+        };
+
+        let parquet = |rows: i64| {
+            let mut bytes = Vec::new();
+            let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Int64, false)]));
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from_iter_values(rows..rows + 4))])
+                    .unwrap();
+            let props = WriterProperties::builder().set_max_row_group_row_count(Some(2)).build();
+            let mut writer = ArrowWriter::try_new(&mut bytes, schema, Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            bytes
+        };
+        // Two buckets hold different objects with the same path and size.
+        let location = ObjectStorePath::from("table/part-0.parquet");
+        let (store_a, store_b) = (InMemory::new(), InMemory::new());
+        store_a.put(&location, parquet(0).into()).await.unwrap();
+        store_b.put(&location, parquet(100).into()).await.unwrap();
+        let (object_a, object_b) = (store_a.head(&location).await.unwrap(), store_b.head(&location).await.unwrap());
+        assert_eq!(object_a.size, object_b.size);
+        let (url_a, url_b) = (ObjectStoreUrl::parse("s3://a").unwrap(), ObjectStoreUrl::parse("s3://b").unwrap());
+        let cache = RuntimeEnv::default().cache_manager.get_file_metadata_cache();
+        let footer = async |store: &InMemory, object: &ObjectMeta| {
+            DFParquetMetadata::new(store, object)
+                .with_file_metadata_cache(Some(Arc::clone(&cache)))
+                .fetch_metadata()
+                .await
+                .unwrap()
+        };
+        let max_value = |footer: &ParquetMetaData| {
+            footer.row_group(1).column(0).statistics().and_then(|stats| stats.max_bytes_opt().map(<[u8]>::to_vec))
+        };
+
+        // An entry DataFusion filled carries no bucket.
+        footer(&store_a, &object_a).await;
+        assert!(cached_remote_parquet_footer(cache.as_ref(), &url_a, &location, Some(object_a.size)).is_none());
+
+        let footer_a = footer(&store_a, &object_a).await;
+        cache_remote_parquet_footer(cache.as_ref(), &url_a, object_a.clone(), Arc::clone(&footer_a));
+        assert!(cached_remote_parquet_footer(cache.as_ref(), &url_a, &location, Some(object_a.size)).is_some());
+        assert!(cached_remote_parquet_footer(cache.as_ref(), &url_a, &location, Some(object_a.size + 1)).is_none());
+        assert!(
+            cached_remote_parquet_footer(cache.as_ref(), &url_b, &location, Some(object_b.size)).is_none(),
+            "bucket a's footer must not answer for the same path and size in bucket b"
+        );
+
+        let footer_b = DFParquetMetadata::new(&store_b, &object_b).fetch_metadata().await.unwrap();
+        cache_remote_parquet_footer(cache.as_ref(), &url_b, object_b.clone(), Arc::clone(&footer_b));
+        let (_, served) = cached_remote_parquet_footer(cache.as_ref(), &url_b, &location, None).unwrap();
+        assert_eq!(max_value(&served), max_value(&footer_b));
+        assert_ne!(max_value(&served), max_value(&footer_a));
+        assert!(cached_remote_parquet_footer(cache.as_ref(), &url_a, &location, None).is_none());
     }
 }

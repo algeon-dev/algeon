@@ -10,8 +10,10 @@
 //! a work lease context, reads run inline serially without blocking.
 //!
 //! Read-ahead is strictly optional work: admission checks device grant
-//! headroom, missing permits skip cleanly, failed prefetches are dropped and
-//! read inline with full split-retry, cancellation stops promptly, and
+//! headroom, missing permits skip cleanly, a prefetch rejected by the query
+//! memory cap is dropped and read inline with full split-retry, any other
+//! prefetch failure is returned as the batch's error, cancellation stops
+//! promptly, and
 //! `ExecutionContext::release_read_ahead` (called on any query-cap retry) or
 //! `Drop` joins and discards any pending read.
 
@@ -22,7 +24,7 @@ use query_runtime::runtime::ReadAheadRelease;
 
 use super::{
     BoundedExecutionAttempt, ExecutionContext, ExecutionMetrics, LocalParquetSource, Result, SourceChunk,
-    SourceChunkBatch, source_budget::source_read_ahead_admitted,
+    SourceChunkBatch, retry::is_retryable_chunk_error, source_budget::source_read_ahead_admitted,
 };
 use crate::exec::source::{ScheduledLocalParquetRead, ScheduledLocalParquetReadOutput, ScheduledSourceRead};
 
@@ -149,33 +151,44 @@ impl SourceReadAhead {
         if let Some(current_read) = matching {
             // Try starting `next_batch` before awaiting `current_read` so two
             // auxiliary permits overlap consecutive remote fetches without
-            // counting a skip if only one permit exists.
+            // counting a skip if only one permit exists. `current_read` has
+            // already left the slot, so a failed start must join it here:
+            // neither `release` nor `Drop` can reach it any more.
             let started_early = match &next_batch {
-                Some(next) => self.try_start(execution, source, next.clone(), reader_dynamic_filter_count, false)?,
+                Some(next) => match self.try_start(execution, source, next.clone(), reader_dynamic_filter_count, false)
+                {
+                    Ok(started) => started,
+                    Err(error) => {
+                        current_read.abandon_in(&self.slot.context, &self.slot.metrics);
+                        return Err(error);
+                    },
+                },
                 None => false,
             };
 
-            let finished = match current_read.finish() {
-                Ok(output) => {
-                    self.slot.metrics.record_source_read_prefetch_completed();
-                    Ok(Some(output))
-                },
-                Err(error) if error.code() == QueryErrorCode::Cancelled => Err(error),
-                Err(_) => {
+            let output = match current_read.finish() {
+                Ok(output) => output,
+                // A query-cap rejection of the optional read leaves the batch
+                // to the caller's inline read and its split retry. The read
+                // started early is joined first, because the retry needs the
+                // memory it holds.
+                Err(error) if is_retryable_chunk_error(&error) => {
                     self.slot.metrics.record_source_read_prefetch_abandoned();
-                    Ok(None)
+                    self.abandon_pending();
+                    return Ok(None);
                 },
+                // Any other failure (worker panic, readiness synchronize,
+                // device fault, source I/O, cancellation) is the batch's own
+                // error and keeps its facts.
+                Err(error) => return Err(error),
             };
-
-            if !started_early
-                && finished.is_ok()
-                && let Some(next) = next_batch
-            {
+            self.slot.metrics.record_source_read_prefetch_completed();
+            if !started_early && let Some(next) = next_batch {
                 // `current_read` just released its auxiliary permit; start
                 // `next_batch` now so it overlaps stages and consumer work.
                 let _ = self.try_start(execution, source, next, reader_dynamic_filter_count, true)?;
             }
-            return finished;
+            return Ok(Some(output));
         }
 
         // No pending read for `current_chunks`: start `next_batch` on a free
@@ -250,6 +263,14 @@ impl SourceReadAhead {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// Joins and discards any pending read; later batches may still start one.
+    fn abandon_pending(&self) {
+        let pending = self.slot.lock().pending.take();
+        if let Some((_, read)) = pending {
+            read.abandon_in(&self.slot.context, &self.slot.metrics);
+        }
     }
 
     /// Joins and discards any pending read and stops starting further reads.
