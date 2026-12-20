@@ -32,7 +32,7 @@ use datafusion::{
     physical_expr::{PhysicalExpr, expressions::Column},
     physical_plan::{ExecutionPlan, filter::FilterExecBuilder, metrics::ExecutionPlanMetricsSet},
 };
-use futures::{StreamExt, TryStreamExt, future::Either, stream};
+use futures::{TryStreamExt, future::Either};
 use iceberg::{
     delete_vector::DeleteVector,
     scan::{FileScanTask, FileScanTaskDeleteFile},
@@ -47,6 +47,7 @@ use parquet::{
     file::metadata::{ColumnChunkMetaData, ParquetMetaData},
 };
 use roaring::RoaringTreemap;
+use tokio::task::{JoinSet, consume_budget};
 
 use super::{FOOTER_FETCH_CONCURRENCY, split_location};
 use crate::{binding::BoundProjection, error::SCAN_OPERATION};
@@ -90,38 +91,55 @@ pub(super) async fn load(
     for ((target, puffin, _), delete) in vectors {
         puffins.entry(puffin).or_default().push((target, delete));
     }
-    // Delete objects are independent requests; reading them one at a time
-    // costs one object-store round trip chain per file before planning ends.
-    // Each read collects its own bitmaps, merged by union in any order.
+    // Delete objects are independent requests, and decoding a large one is
+    // CPU work of its own. Each read runs as a task on the planning runtime,
+    // as iceberg-rust's `plan_files` runs its manifest work, so the reads
+    // decode in parallel. Dropping the set aborts the reads of a cancelled
+    // scan. Each read collects its own bitmaps, merged by union in any order.
     let parquet = inputs.into_values().map(|(delete, targets)| {
+        let (store, delete) = (Arc::clone(store), delete.clone());
+        let targets = targets.into_iter().map(str::to_owned).collect::<HashSet<_>>();
         Either::Left(async move {
             let mut positions = HashMap::new();
-            read_file(store, delete, &targets, &mut positions).await?;
+            let targets = targets.iter().map(String::as_str).collect();
+            read_file(&store, &delete, &targets, &mut positions).await?;
             Ok::<_, Error>(positions)
         })
     });
     let puffin = puffins.into_values().map(|blobs| {
+        let store = Arc::clone(store);
+        let blobs = blobs.into_iter().map(|(target, delete)| (target.to_owned(), delete.clone())).collect::<Vec<_>>();
         Either::Right(async move {
             let mut positions = HashMap::new();
-            let size = object_meta(store, blobs[0].1).await?.size;
-            for (target, delete) in blobs {
-                read_vector(store, delete, size, target, &mut positions).await?;
+            let size = object_meta(&store, &blobs[0].1).await?.size;
+            for (target, delete) in &blobs {
+                read_vector(&store, delete, size, target, &mut positions).await?;
             }
             Ok(positions)
         })
     });
-    // Collected first: a lazy iterator of closures fails the higher-ranked
-    // `Send` check of the `async_trait` scan future.
-    let reads = parquet.chain(puffin).collect::<Vec<_>>();
-    stream::iter(reads)
-        .buffer_unordered(FOOTER_FETCH_CONCURRENCY)
-        .try_fold(HashMap::<String, RoaringTreemap>::new(), |mut positions, read| async move {
-            for (target, bitmap) in read {
-                *positions.entry(target).or_default() |= bitmap;
-            }
-            Ok(positions)
-        })
-        .await
+    let mut reads = parquet.chain(puffin);
+    let mut running = JoinSet::new();
+    let mut merged = HashMap::<String, RoaringTreemap>::new();
+    loop {
+        while running.len() < FOOTER_FETCH_CONCURRENCY
+            && let Some(read) = reads.next()
+        {
+            running.spawn(read);
+        }
+        let Some(read) = running.join_next().await else {
+            return Ok(merged);
+        };
+        // A panic in a read stays a panic; a read cancelled by runtime
+        // shutdown fails the scan.
+        let read = read.map_err(|error| match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => read_error(),
+        })?;
+        for (target, bitmap) in read? {
+            *merged.entry(target).or_default() |= bitmap;
+        }
+    }
 }
 
 /// The object metadata of `delete`, whose size must equal the manifest size.
@@ -218,6 +236,7 @@ async fn read_file(
         let mut stream =
             builder.with_projection(projection).with_row_groups(groups).build().map_err(|_| read_error())?;
         while let Some(batch) = stream.try_next().await.map_err(storage_error)? {
+            yield_after_batch().await;
             let offsets = batch.column(0).as_any().downcast_ref::<Int64Array>().ok_or_else(read_error)?;
             if offsets.null_count() > 0 {
                 return Err(read_error());
@@ -241,10 +260,13 @@ async fn read_file(
     let projection = ProjectionMask::roots(builder.parquet_schema(), [0, 1]);
     let mut stream = builder.with_projection(projection).with_row_groups(mixed).build().map_err(|_| read_error())?;
     // Rows go to one list per target, found through each batch's dictionary.
-    let mut lists: Vec<Vec<i64>> = Vec::new();
+    // A batch flushes only the lists it filled into each target's bitmap.
+    let mut lists = Vec::<(&str, Vec<i64>, RoaringTreemap)>::new();
     let mut list_of = HashMap::<&str, usize>::new();
     let mut slots = Vec::new();
+    let mut filled = Vec::new();
     while let Some(batch) = stream.try_next().await.map_err(storage_error)? {
+        yield_after_batch().await;
         let paths = batch.column(0).as_any().downcast_ref::<DictionaryArray<Int32Type>>().ok_or_else(read_error)?;
         let values = paths.values().as_any().downcast_ref::<StringArray>().ok_or_else(read_error)?;
         let offsets = batch.column(1).as_any().downcast_ref::<Int64Array>().ok_or_else(read_error)?;
@@ -255,7 +277,7 @@ async fn read_file(
         for value in values {
             slots.push(value.and_then(|value| targets.get(value)).map(|&target| {
                 *list_of.entry(target).or_insert_with(|| {
-                    lists.push(Vec::new());
+                    lists.push((target, Vec::new(), RoaringTreemap::new()));
                     lists.len() - 1
                 })
             }));
@@ -263,15 +285,37 @@ async fn read_file(
         for (&key, &offset) in paths.keys().values().iter().zip(offsets.values()) {
             let slot = usize::try_from(key).ok().and_then(|key| slots.get(key)).ok_or_else(read_error)?;
             if let Some(list) = *slot {
-                lists[list].push(offset);
+                let pending = &mut lists[list].1;
+                if pending.is_empty() {
+                    filled.push(list);
+                }
+                pending.push(offset);
             }
         }
-        for (&target, &list) in &list_of {
-            add_positions(positions.entry(target.to_owned()).or_default(), &lists[list])?;
-            lists[list].clear();
+        for list in filled.drain(..) {
+            let (_, pending, bitmap) = &mut lists[list];
+            add_positions(bitmap, pending)?;
+            pending.clear();
+        }
+    }
+    for (target, _, bitmap) in lists {
+        match positions.get_mut(target) {
+            Some(existing) => *existing |= bitmap,
+            None => {
+                positions.insert(target.to_owned(), bitmap);
+            },
         }
     }
     Ok(())
+}
+
+/// Lets the planning runtime run other tasks between decoded batches. A read
+/// of cached or local bytes completes without waiting, so a delete file
+/// would otherwise decode on one worker without returning, which delays
+/// timers and other queries' tasks on that worker and lets a dropped scan's
+/// read run to the end of the file.
+async fn yield_after_batch() {
+    consume_budget().await;
 }
 
 /// The one data file a delete row group names, when its footer bounds

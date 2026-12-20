@@ -6,6 +6,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use algeon::error::{ErrorCode, QueryFailure};
@@ -40,6 +41,7 @@ use parquet::arrow::{ArrowSchemaConverter, ArrowWriter, arrow_writer::ArrowWrite
 use tokio::{
     sync::{Notify, Semaphore},
     task::yield_now,
+    time::timeout,
 };
 
 use crate::support::{
@@ -652,6 +654,16 @@ async fn cancelling_a_delete_read_releases_the_request_and_replans_from_scratch(
         () = store.blocked.notified() => {}
     }
     store.open_gate();
-    assert_eq!(store.gate.as_ref().unwrap().1.available_permits(), 1);
+    // Delete reads run as tasks that the dropped scan aborts; the runtime
+    // drops an aborted task at its next turn, and with it the gated request,
+    // which hands the opened permit back.
+    let gate = &store.gate.as_ref().unwrap().1;
+    timeout(Duration::from_secs(5), async {
+        while gate.available_permits() != 1 {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("the cancelled delete read keeps its request");
     assert_eq!(sorted_ids(&ctx, sql).await, [1, 2, 3, 4, 6, 7, 101, 102, 103, 104, 106, 107]);
 }
