@@ -265,10 +265,20 @@ async fn equality_deletes_on_uncomparable_or_absent_keys_are_rejected() {
     // A key absent from the file would read as NULL and match NULL keys.
     let absent_key = delete("absent-key.parquet", weight_field.clone(), Arc::clone(&weights), vec![1]);
     let renamed = field_with_id("id", DataType::Int64, false, 1).with_name("other");
-    let unknown_key = delete("unknown-key.parquet", renamed, ids, vec![7]);
+    let unknown_key = delete("unknown-key.parquet", renamed, Arc::clone(&ids), vec![7]);
     warehouse.commit_deletes(&table, "float_key", vec![float_key]).await;
     warehouse.commit_deletes(&table, "absent_key", vec![absent_key]).await;
     warehouse.commit_deletes(&table, "unknown_key", vec![unknown_key]).await;
+    // Dropping the key column leaves no column to compare, as Iceberg Java's
+    // delete filter also refuses.
+    let id_key = delete("id-key.parquet", id_field.clone(), ids, vec![1]);
+    let dropped = warehouse.commit_deletes(&table, "dropped_key", vec![id_key]).await;
+    let without_id = IcebergSchema::builder()
+        .with_schema_id(dropped.metadata().current_schema_id() + 1)
+        .with_fields(vec![NestedField::optional(2, "weight", Type::Primitive(PrimitiveType::Double)).into()])
+        .build()
+        .unwrap();
+    warehouse.commit_schema(&dropped, without_id).await;
     let ctx = warehouse.session().await;
 
     for (name, field_id) in [("float_key", Some("2")), ("absent_key", None), ("unknown_key", Some("7"))] {
@@ -277,6 +287,11 @@ async fn equality_deletes_on_uncomparable_or_absent_keys_are_rejected() {
             assert_rejected(&failure, name, "iceberg_delete_files");
             assert_eq!(failure.fact("equality_field_id"), field_id, "{failure:?}");
         }
+    }
+    for sql in ["SELECT weight FROM iceberg.ns.dropped_key", "SELECT COUNT(*) FROM iceberg.ns.dropped_key"] {
+        let failure = plan_failure(&ctx, sql).await;
+        assert_rejected(&failure, "dropped_key", "iceberg_delete_files");
+        assert_eq!(failure.fact("equality_field_id"), Some("1"), "{failure:?}");
     }
 }
 

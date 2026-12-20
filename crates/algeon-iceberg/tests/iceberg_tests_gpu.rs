@@ -8,7 +8,7 @@ mod support;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use algeon::{
-    AttemptOptions,
+    AttemptOptions, QueryAttemptReport,
     backend::{GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership},
     error::{ErrorCode, QueryFailure},
     native_exec::{NativeExecutionConfig, SourceChunking, below_native_admission},
@@ -366,6 +366,37 @@ async fn position_delete_retry_under_cap() {
         });
         assert!(ids.eq((0..32768_i64).filter(|id| !matches!(id % 4096, 0 | 4095))), "{sql}");
     }
+    backend.close_and_wait(Duration::from_secs(10)).unwrap();
+}
+
+/// An equality delete whose keys exceed the grant fails during execution
+/// with the memory limit and releases its capacity, so the next attempt
+/// answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn equality_delete_failures_release_capacity_for_the_next_attempt() {
+    let warehouse = Warehouse::new().await;
+    warehouse.large_key_deletes().await;
+    let (backend, ctx) = session(GpuExecutionMode::NativeRequired);
+    warehouse.register(&ctx).await;
+    let sql = "SELECT SUM(id), COUNT(*) FROM iceberg.ns.keys_deleted";
+    let finished = |report: &QueryAttemptReport| {
+        assert_eq!(report.cleanup_disposition, AttemptCleanupDisposition::Completed);
+        assert_eq!(report.capacity_disposition, AttemptCapacityDisposition::Released);
+    };
+
+    let capped = backend.begin_attempt(AttemptOptions::default().with_query_cap_bytes(4 * 1024 * 1024)).unwrap();
+    let error = capped.execute_sql(&ctx, sql).await.unwrap().try_collect::<Vec<_>>().await.unwrap_err();
+    assert_eq!(QueryFailure::from(error).code(), ErrorCode::QueryMemoryLimitExceeded);
+    finished(&*capped.completion().await);
+
+    let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
+    let batches = attempt.execute_sql(&ctx, sql).await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+    let report = attempt.completion().await;
+    assert_eq!(report.disposition, AttemptDisposition::Native);
+    finished(&report);
+    let sum = batches[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+    let count = batches[0].column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+    assert_eq!((sum, count), ((1_i64 << 20) * (1 << 20), 1 << 20));
     backend.close_and_wait(Duration::from_secs(10)).unwrap();
 }
 

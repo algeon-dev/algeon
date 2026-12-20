@@ -242,6 +242,10 @@ impl Warehouse {
     /// - `eq_mixed`: `eq_deleted` plus a position delete of row 22.
     /// - `eq_composite`: unpartitioned; one delete on `(name, year)` with a
     ///   payload column and NULL keys, another on `id`.
+    /// - `eq_promoted`: unpartitioned; ids 0..10 with `year` = id % 5 stored
+    ///   as int, a delete of year 1 stored as int, then `year` promoted to
+    ///   long, ids 10..20 stored as long and a delete of year 2 stored as
+    ///   long.
     pub(crate) async fn equality_deletes(&self) {
         let year = UnboundPartitionField::builder()
             .source_ids(vec![3])
@@ -345,6 +349,40 @@ impl Warehouse {
         let mut deletes = self.write_deletion_vectors(&table, "eq-v3.puffin", vec![(&target, vector, count)]).await;
         deletes.extend([pairs, ids]);
         self.commit_deletes(&table, "eq_v3", deletes).await;
+
+        let table = self.create_table("eq_promoted_original", people_schema(), None, HashMap::new()).await;
+        let rows = (0..10).map(|id| (id, None, Some(i32::try_from(id % 5).unwrap()))).collect::<Vec<_>>();
+        let table = self.append(&table, vec![self.write_rows("eq-promoted-int.parquet", &rows).build().unwrap()]).await;
+        let int_key = self.write_equality_deletes("eq-promoted-int-key.parquet", &[3], &[(None, None, Some(1))]);
+        let table = self.commit_deletes(&table, "eq_promoted_int", vec![int_key.build().unwrap()]).await;
+        let mut promoted = people_schema().as_struct().fields().to_vec();
+        promoted[2] = NestedField::optional(3, "year", Type::Primitive(PrimitiveType::Long)).into();
+        let promoted = Schema::builder()
+            .with_schema_id(table.metadata().current_schema_id() + 1)
+            .with_fields(promoted)
+            .build()
+            .unwrap();
+        let table = self.commit_schema(&table, promoted).await;
+        let long_years = |name: &str, ids: std::ops::Range<i64>, key: bool| {
+            let fields =
+                vec![field_with_id("id", DataType::Int64, false, 1), field_with_id("year", DataType::Int64, true, 3)];
+            let (ids, years): (Vec<_>, Vec<_>) = ids.map(|id| (id, id % 5)).unzip();
+            let columns: Vec<ArrayRef> = if key {
+                vec![Arc::new(Int64Array::from(years))]
+            } else {
+                vec![Arc::new(Int64Array::from(ids)), Arc::new(Int64Array::from(years))]
+            };
+            let fields = if key { vec![fields[1].clone()] } else { fields };
+            let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+            let path = self.local_path(name);
+            let size = write_parquet(path.as_ref(), &batch);
+            data_file(&format!("file://{path}"), size, u64::try_from(batch.num_rows()).unwrap())
+        };
+        let table =
+            self.append(&table, vec![long_years("eq-promoted-long.parquet", 10..20, false).build().unwrap()]).await;
+        let mut long_key = long_years("eq-promoted-long-key.parquet", 2..3, true);
+        long_key.content(DataContentType::EqualityDeletes).equality_ids(Some(vec![3]));
+        self.commit_deletes(&table, "eq_promoted", vec![long_key.build().unwrap()]).await;
     }
 
     /// A data file of `(id, name, year)` rows written with field ids.
@@ -500,6 +538,29 @@ impl Warehouse {
         writer.close().unwrap();
         let size = fs::metadata(&path).unwrap().len();
         data_file(&format!("file://{path}"), size, u64::try_from(rows).unwrap()).build().unwrap()
+    }
+
+    /// `keys_deleted`: ids 0..2^21 in one file of eight row groups, and an
+    /// equality delete of every even id: 2^20 keys, 8 MiB decoded.
+    pub(crate) async fn large_key_deletes(&self) {
+        let table = self.create_table("keys_original", people_schema(), None, HashMap::new()).await;
+        let schema = Arc::new(ArrowSchema::new(vec![field_with_id("id", DataType::Int64, false, 1)]));
+        let write = |name: &str, ids: Vec<i64>, groups: usize| {
+            let path = self.local_path(name);
+            let properties = WriterProperties::builder().set_max_row_group_row_count(Some(ids.len() / groups)).build();
+            let mut writer =
+                ArrowWriter::try_new(File::create(&path).unwrap(), Arc::clone(&schema), Some(properties)).unwrap();
+            let rows = ids.len() as u64;
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))]).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            data_file(&format!("file://{path}"), fs::metadata(&path).unwrap().len(), rows)
+        };
+        let data = write("keys-data.parquet", (0..1 << 21).collect(), 8).build().unwrap();
+        let table = self.append(&table, vec![data]).await;
+        let mut keys = write("keys-even.parquet", (0..1 << 21).step_by(2).collect(), 1);
+        keys.content(DataContentType::EqualityDeletes).equality_ids(Some(vec![1]));
+        self.commit_deletes(&table, "keys_deleted", vec![keys.build().unwrap()]).await;
     }
 
     /// `{name}_deleted`: a V3 table of the one data file `file` whose
@@ -1051,6 +1112,8 @@ pub(crate) fn delete_cases() -> Vec<(&'static str, Vec<i64>)> {
         ("SELECT COUNT(*) FROM iceberg.ns.eq_composite", vec![2]),
         ("SELECT id FROM iceberg.ns.eq_renamed WHERE label IS NULL OR label = 'a'", vec![2, 3]),
         ("SELECT id FROM iceberg.ns.eq_v3", vec![3]),
+        ("SELECT id FROM iceberg.ns.eq_promoted", vec![0, 3, 4, 5, 8, 9, 10, 11, 13, 14, 15, 16, 18, 19]),
+        ("SELECT COUNT(*) FROM iceberg.ns.eq_promoted WHERE year <> 0", vec![10]),
         ("SELECT a.id FROM iceberg.ns.eq_deleted a JOIN iceberg.ns.eq_composite b ON a.id = b.id", vec![3]),
     ]
 }
