@@ -1,3 +1,5 @@
+use query_planning::source::ExcludedRows;
+
 use super::*;
 
 #[test]
@@ -266,6 +268,21 @@ fn graph_residency_fingerprint_distinguishes_rowset_and_preparation_contracts() 
         Some(&["src", "dst"]),
     );
     assert_ne!(base.source_fingerprint, graph_keyable_descriptor(&row_group_plan, &raw_spec).source_fingerprint);
+
+    // Two snapshots of one data file that delete different edges.
+    let deleted = |rows: std::ops::Range<u64>| {
+        let file = graph_local_parquet_file().with_excluded_rows(ExcludedRows::from_ranges([rows]).unwrap());
+        graph_keyable_descriptor(
+            &graph_edge_source_plan_from_source(
+                graph_local_parquet_source_with_file(&["src", "dst"], file),
+                Some(&["src", "dst"]),
+            ),
+            &raw_spec,
+        )
+        .source_fingerprint
+    };
+    assert_ne!(deleted(0..1), deleted(1..2));
+    assert_ne!(base.source_fingerprint, deleted(0..1));
 
     let predicate = Expr::binary(Expr::column("src"), BinaryOp::Gt, Expr::literal(LiteralValue::Int64(7)));
     let predicate_plan = graph_edge_source_plan_from_source(

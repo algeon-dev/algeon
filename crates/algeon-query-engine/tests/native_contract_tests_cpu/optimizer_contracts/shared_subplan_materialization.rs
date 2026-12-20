@@ -1,5 +1,5 @@
 use cudf::testing::run_named_cases;
-use query_planning::optimizer::extract_shared_resident_fragments;
+use query_planning::{optimizer::extract_shared_resident_fragments, source::ExcludedRows};
 
 use super::*;
 
@@ -1383,6 +1383,77 @@ fn native_optimizer_derives_scalar_sum_from_grouped_sum_with_permuted_source_fil
         "scalar aggregate should derive from grouped aggregate output:\n{}",
         result.plan
     );
+}
+
+/// Two scans of one file whose tables delete the same number of different
+/// rows have different sums, so neither aggregate answers from the other.
+/// Scans that delete the same rows still share.
+#[test]
+fn shared_aggregates_tell_scans_apart_by_their_deleted_rows() {
+    let deleted = |rows: std::ops::Range<u64>| Some(ExcludedRows::from_ranges([rows]).unwrap());
+    for (grouped, scalar, shares) in [(deleted(2..3), deleted(7..8), false), (deleted(2..3), deleted(2..3), true)] {
+        let plan = grouped_and_scalar_sum_plan(
+            two_file_source_with(["a", "b"], &grouped),
+            two_file_source_with(["a", "b"], &scalar),
+        );
+        let result = optimize_query_plan(
+            plan.clone(),
+            &NativeOptimizerOptions::default(),
+            rapids_analysis_context(PlanningPolicy::default()),
+            local_dimension_pruning_resolver(),
+        )
+        .unwrap();
+        let diagnostics = &result.diagnostics.shared_subplan_materialization;
+        assert_eq!(diagnostics.applied_count, usize::from(shares), "{}", result.plan);
+        assert_eq!(result.plan != plan, shares, "{}", result.plan);
+    }
+}
+
+/// A count read from row-group metadata subtracts each group's deleted rows
+/// from its footer row count. Two such counts of one file with different
+/// deletes are different rowsets and form no shared family.
+#[test]
+fn shared_scalar_counts_tell_metadata_counts_apart_by_their_row_counts() {
+    let mut builder = QueryPlanBuilder::new();
+    let count_schema = schema(&["count"]);
+    let counts = [10, 9]
+        .map(|rows| {
+            let source = builder.add_source(SourceNode::LocalParquet(LocalParquetSource::zero_column_count(vec![
+                LocalParquetFile::new("/tmp/deleted.parquet")
+                    .with_stable_id("deleted")
+                    .with_file_size_bytes(1024)
+                    .with_row_groups(vec![0])
+                    .with_row_group_rows(vec![rows]),
+            ])));
+            builder
+                .add_aggregate(
+                    source,
+                    AggregateSpec::new(
+                        Vec::new(),
+                        vec![AggregateExpr::new(
+                            AggregateFunction::Count,
+                            Expr::literal(LiteralValue::Int64(1)),
+                            "count",
+                        )],
+                    ),
+                    Arc::clone(&count_schema),
+                )
+                .unwrap()
+        })
+        .to_vec();
+    let union = builder.add_union(counts, count_schema).unwrap();
+    let plan = builder.finish_gpu_resident(union).unwrap();
+
+    let result = optimize_query_plan(
+        plan,
+        &NativeOptimizerOptions::default(),
+        rapids_analysis_context(PlanningPolicy::default()),
+        local_dimension_pruning_resolver(),
+    )
+    .unwrap();
+
+    let diagnostics = &result.diagnostics.shared_subplan_materialization;
+    assert_eq!(diagnostics.candidate_count, 0, "{diagnostics:#?}");
 }
 
 #[test]
@@ -3187,9 +3258,13 @@ fn repeated_scalar_self_join_count_with_reused_source_node_plan() -> QueryPlan {
 }
 
 fn grouped_and_scalar_sum_over_permuted_source_files_plan() -> QueryPlan {
+    grouped_and_scalar_sum_plan(two_file_source(["a", "b"]), two_file_source(["b", "a"]))
+}
+
+fn grouped_and_scalar_sum_plan(grouped_source: SourceNode, scalar_source: SourceNode) -> QueryPlan {
     let mut builder = QueryPlanBuilder::new();
-    let grouped_input = builder.add_source(two_file_source(["a", "b"]));
-    let scalar_input = builder.add_source(two_file_source(["b", "a"]));
+    let grouped_input = builder.add_source(grouped_source);
+    let scalar_input = builder.add_source(scalar_source);
     let grouped = builder
         .add_aggregate(
             grouped_input,
@@ -3226,14 +3301,23 @@ fn grouped_and_scalar_sum_over_permuted_source_files_plan() -> QueryPlan {
 }
 
 fn two_file_source(order: [&str; 2]) -> SourceNode {
+    two_file_source_with(order, &None)
+}
+
+/// Each file of the source deletes `excluded`.
+fn two_file_source_with(order: [&str; 2], excluded: &Option<ExcludedRows>) -> SourceNode {
     let source_schema = schema(&["k", "v"]);
     let files = order
         .into_iter()
         .map(|name| {
-            LocalParquetFile::new(format!("/tmp/{name}.parquet"))
+            let file = LocalParquetFile::new(format!("/tmp/{name}.parquet"))
                 .with_stable_id(name)
                 .with_projected_row_group_bytes(vec![1024], vec![1024])
-                .with_row_group_rows(vec![10])
+                .with_row_group_rows(vec![10]);
+            match excluded {
+                Some(excluded) => file.with_excluded_rows(excluded.clone()),
+                None => file,
+            }
         })
         .collect::<Vec<_>>();
     SourceNode::LocalParquet(LocalParquetSource::from_files(

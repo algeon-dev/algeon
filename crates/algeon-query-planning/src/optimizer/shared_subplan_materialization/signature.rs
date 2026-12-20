@@ -569,7 +569,7 @@ pub(super) fn source_column_ref_signature(source_ref: SourceColumnRef) -> String
 fn file_signature(file: &LocalParquetFile) -> String {
     let partition_values = file.partition_values.iter().map(|value| format!("{value:?}")).collect::<Vec<_>>().join(",");
     format!(
-        "stable_id={};location={};resolved_contract={};reader_decimal_contract={};row_groups={};partition_values={};excluded_rows={}",
+        "stable_id={};location={};resolved_contract={};reader_decimal_contract={};row_groups={};row_group_rows={};partition_values={};excluded_rows={}",
         file.location.diagnostic_stable_id(file.stable_id.as_str()),
         location_signature(&file.location),
         resolved_source_contract_signature(&file.resolved_source),
@@ -578,8 +578,19 @@ fn file_signature(file: &LocalParquetFile) -> String {
             .as_ref()
             .map(|row_groups| row_groups.iter().map(|value| value.to_string()).collect::<Vec<_>>().join(","))
             .unwrap_or_else(|| "all".to_string()),
+        row_group_rows_signature(file),
         partition_values,
         file.excluded_rows.as_ref().map_or_else(|| "none".to_string(), ExcludedRows::digest_hex),
+    )
+}
+
+/// Footer row counts of the file's groups. A count read from metadata
+/// subtracts each group's deleted rows here, so the counts are part of the
+/// rowset.
+pub(super) fn row_group_rows_signature(file: &LocalParquetFile) -> String {
+    file.row_group_rows.as_ref().map_or_else(
+        || "unknown".to_string(),
+        |rows| rows.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
     )
 }
 
