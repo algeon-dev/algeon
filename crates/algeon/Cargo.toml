@@ -76,6 +76,7 @@ dashmap = { version = "6.2", optional = true }
 futures = { workspace = true }
 libc = { workspace = true, optional = true }
 parquet = { workspace = true, default-features = true }
+roaring = { workspace = true }
 prost = { workspace = true, optional = true }
 rand = { version = "0.10", optional = true }
 serde = { workspace = true, optional = true }

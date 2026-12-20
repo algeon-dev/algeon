@@ -477,17 +477,41 @@ visible row count supplies the weight or the number of constant values to
 emit.
 
 For a partial group with decoded columns, the native file records the
-skipped runs as excluded rows: positions counted from the file's first row.
+skipped runs as [excluded rows](#excluded-rows).
+
+### Excluded rows {/* #excluded-rows */}
+
+A file's excluded rows are a 64-bit Roaring bitmap of positions counted
+from the file's first row. A table provider that removes rows without
+rewriting the file, such as Iceberg position deletes and deletion vectors,
+states them as a filter above its Parquet scan. The filter's
+`ExcludedRowsExpr` reads two hidden scan columns, a `UInt32` file ordinal
+bound as a partition value and the Parquet row number as a virtual column,
+and keeps the rows that the ordinal's bitmap does not name. DataFusion runs
+that filter on the CPU. Before lowering, a filter with exactly one
+`ExcludedRowsExpr` over a Parquet scan, directly or through a repartition,
+gives each file its bitmap as a file extension and keeps its other
+conjuncts. The two hidden columns are then unused. A native scan that would
+still read a virtual column is rejected with `native_source_schema_mapping`.
+
 Row counts and byte estimates stay physical, so chunk planning and admission
-size reads by what is decoded. Execution maps the excluded rows to each
-decoded chunk or batch from the row groups that chunk actually read, uploads
-only those positions and filters the frame on the device. A retry child
-recomputes the positions for its own row groups. The scan carries no reader
-predicate and no source scan limit, so SQL row predicates, dynamic filters
-and limits see only the remaining rows. Planning rules that would drop the
-last decoded column, or answer a count from footer row counts, leave such a
-source unchanged. The resident source cache holds decoded physical rows, and
-each scan removes its own excluded rows on a hit and on a miss.
+size reads by what is decoded. A row group the bitmap covers entirely is
+skipped by the provider's access plan before any read. A metadata-only scan
+subtracts the bitmap's count within each selected group from the group's
+row count. Otherwise execution cuts the bitmap down to the row groups each
+decoded chunk or batch read, container by container, and uploads that part.
+The device looks up every decoded position in it to build the keep mask and
+filters the frame, so neither side expands the bitmap row by row, and a
+file's chunks upload its bitmap once between them. The device bitmap is an
+allocation of the chunk's query domain and is freed when the chunk's rows
+are filtered. A retry child cuts its own part.
+
+The scan carries no reader predicate and no source scan limit, so SQL row
+predicates, dynamic filters and limits see only the remaining rows. Planning
+rules that would drop the last decoded column, or answer a count from footer
+row counts, leave such a source unchanged. The resident source cache holds
+decoded physical rows, and each scan removes its own excluded rows on a hit
+and on a miss.
 
 Byte ranges that cover a whole object coalesce on any store. A partial range
 maps to row groups through the footer, so a remote partial range needs the

@@ -33,7 +33,10 @@ use datafusion::{
     physical_plan::filter::FilterExec,
 };
 use parquet::arrow::arrow_reader::RowSelection;
-use query_planning::{expr::BinaryOp, source::PredicateDisposition as NativePredicateDisposition};
+use query_planning::{
+    expr::BinaryOp,
+    source::{ExcludedRows, PredicateDisposition as NativePredicateDisposition},
+};
 
 use super::{
     expression_contract::validate_physical_expr_contract,
@@ -142,10 +145,12 @@ pub(super) struct CoalescedLocalParquetFile<'a> {
 impl CoalescedLocalParquetFile<'_> {
     pub(super) fn selected_groups(&self, pruned: Option<&Vec<usize>>) -> Option<Vec<usize>> {
         let explicit = self.byte_range_row_groups.clone().or_else(|| explicit_row_group_selection(self.file));
-        // Preserve explicit whole-group reads. For partial groups, remove
-        // groups ruled out by the predicate before assigning row numbers.
+        // Preserve explicit whole-group reads. For partial groups or a file
+        // with excluded rows, remove groups ruled out by the predicate before
+        // assigning row numbers.
+        let selects_rows = !self.selections.is_empty() || self.file.extensions.get::<ExcludedRows>().is_some();
         match (explicit, pruned) {
-            (Some(mut groups), Some(pruned)) if !self.selections.is_empty() => {
+            (Some(mut groups), Some(pruned)) if selects_rows => {
                 groups.retain(|index| pruned.binary_search(index).is_ok());
                 Some(groups)
             },
@@ -402,10 +407,15 @@ fn first_dictionary_or_data_page_offset(column: &ColumnChunkMetaData) -> i64 {
 }
 
 fn range_extensions_are_supported(file: &PartitionedFile) -> Result<bool, CapabilityReason> {
-    if file.extensions.is_empty() {
-        return Ok(true);
-    }
-    Ok(file.extensions.len() == 1 && file.extensions.get::<ParquetAccessPlan>().is_some())
+    Ok(has_only_native_file_extensions(file))
+}
+
+/// Whether every extension of `file` is one native lowering reads: a
+/// DataFusion access plan, or the excluded rows a table format attached.
+pub(super) fn has_only_native_file_extensions(file: &PartitionedFile) -> bool {
+    let known = usize::from(file.extensions.get::<ParquetAccessPlan>().is_some())
+        + usize::from(file.extensions.get::<ExcludedRows>().is_some());
+    file.extensions.len() == known
 }
 
 pub(super) fn parquet_predicate_disposition(

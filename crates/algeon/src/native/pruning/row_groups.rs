@@ -10,8 +10,8 @@ use query_planning::parquet_stats::{integer_statistics_range, leaf_column_chunk,
 
 use super::{
     BinaryExpr, CastExpr, CoalescedLocalParquetFile, Column, FileScanConfig, FileSource, FilterExec, InListExpr,
-    IsNotNullExpr, IsNullExpr, Literal, Operator, ParquetAccessPlan, ParquetSource, PartitionedFile, PhysicalExpr,
-    ScalarValue, SchemaRef, Statistics, and_may_satisfy, filter_on_scan_input, float_range_may_satisfy,
+    IsNotNullExpr, IsNullExpr, Literal, Operator, ParquetSource, PartitionedFile, PhysicalExpr, ScalarValue, SchemaRef,
+    Statistics, and_may_satisfy, filter_on_scan_input, float_range_may_satisfy, has_only_native_file_extensions,
     in_list_may_satisfy, is_not_null_may_satisfy, is_null_may_satisfy, object_parquet_footer, or_may_satisfy,
     ordered_range_may_satisfy, range_comparison_from_operator, scan_predicate_without_dynamic_filter_hints,
     validate_pruning_only_parquet_predicate,
@@ -30,10 +30,7 @@ pub(in crate::native) fn metadata_row_group_selections(
         || file_scan.expr_adapter_factory.is_some()
         || file_scan.limit.is_some()
         || file_scan.preserves_file_order()
-        || files.iter().any(|file| {
-            file.extensions.len() > usize::from(file.extensions.get::<ParquetAccessPlan>().is_some())
-                || file.ordering.is_some()
-        })
+        || files.iter().any(|file| !has_only_native_file_extensions(file) || file.ordering.is_some())
     {
         return None;
     }

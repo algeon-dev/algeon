@@ -344,6 +344,14 @@ pub(super) fn local_parquet_files(
         if !scan_file.selections.is_empty() {
             native_file = with_excluded_rows(native_file, &scan_file.selections, column_requirements)?;
         }
+        if let Some(excluded) = file.extensions.get::<ExcludedRows>() {
+            // The two would need merging; a table format that attaches a
+            // bitmap only skips or scans whole groups in its access plan.
+            if !scan_file.selections.is_empty() {
+                return Err(CapabilityReason::NativeSourceRowSelection);
+            }
+            native_file = with_file_excluded_rows(native_file, excluded, column_requirements)?;
+        }
         native_files.push(native_file);
     }
     Ok(native_files)
@@ -385,9 +393,43 @@ fn with_excluded_rows(
         }
     }
     if !excluded.is_empty() {
-        native_file = native_file.with_excluded_rows(ExcludedRows::new(excluded).ok_or_else(invalid)?);
+        native_file = native_file.with_excluded_rows(ExcludedRows::from_ranges(excluded).ok_or_else(invalid)?);
     }
     Ok(native_file)
+}
+
+/// Adds the excluded rows a table format attached to the file. A source that
+/// decodes no column takes each selected group's remaining row count instead,
+/// read from the bitmap without decoding.
+fn with_file_excluded_rows(
+    mut native_file: NativeLocalParquetFile,
+    excluded: &ExcludedRows,
+    column_requirements: &NativeParquetColumnRequirements,
+) -> Result<NativeLocalParquetFile, CapabilityReason> {
+    let invalid = || CapabilityReason::NativeSourceRowSelection;
+    // Execution maps positions through the decoded groups, so they are named.
+    let group_count = native_file.row_group_rows.as_ref().ok_or_else(invalid)?.len();
+    let selected = native_file.row_groups.get_or_insert_with(|| (0..group_count).collect()).clone();
+    if column_requirements.read_columns.is_empty() {
+        let rows = native_file.row_group_rows.as_mut().ok_or_else(invalid)?;
+        let mut start = 0_u64;
+        let mut starts = Vec::with_capacity(rows.len());
+        for count in rows.iter() {
+            starts.push(start);
+            start = start.checked_add(*count).ok_or_else(invalid)?;
+        }
+        if excluded.end() > start {
+            return Err(invalid());
+        }
+        for group in selected {
+            let (Some(&start), Some(count)) = (starts.get(group), rows.get_mut(group)) else {
+                return Err(invalid());
+            };
+            *count -= excluded.count_within(start..start + *count);
+        }
+        return Ok(native_file);
+    }
+    Ok(native_file.with_excluded_rows(excluded.clone()))
 }
 
 pub(super) fn local_parquet_scan_is_empty(file_scan: &FileScanConfig) -> bool {

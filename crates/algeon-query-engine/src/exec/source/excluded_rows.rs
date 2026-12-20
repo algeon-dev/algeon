@@ -1,17 +1,19 @@
 //! Removes a file's excluded rows from each decoded frame.
 //!
 //! The frame holds the physical rows of its row groups in read order, one
-//! segment per chunk or file. For each segment the host maps the file's
-//! excluded ranges to positions in the frame and uploads only those
-//! positions. The device builds the keep mask from a row sequence and
-//! filters the frame, so the host never builds a per-row mask and the upload
-//! grows with the number of excluded rows in the read, not with the frame.
-//! Positions are recomputed from the row groups actually decoded, so a retry
-//! child or a batch maps them from its own segments.
+//! segment per chunk or file. For each segment the host cuts the file's
+//! bitmap down to the decoded row groups, container by container, and
+//! uploads that part. The device looks up every decoded row position in it
+//! to build the keep mask and filters the frame, so neither side expands the
+//! excluded rows one by one, and the chunks of a file upload its bitmap once
+//! between them. The device bitmap lives for one call: it is an allocation
+//! of the chunk's query domain, and a retry child or a batch cuts its own part
+//! from the row groups it decoded.
 
-use std::{borrow::Cow, time::Instant};
+use std::{borrow::Cow, ops::Range, time::Instant};
 
-use query_planning::source::ExcludedRows;
+use cudf::RowMaskSegment;
+use roaring::RoaringTreemap;
 
 use super::{
     ExecutionContext, ExecutionMetrics, GpuDataFrame, LocalParquetFile, LocalParquetSource, QueryError, QueryErrorCode,
@@ -72,6 +74,13 @@ fn chunk_file<'a>(source: &'a LocalParquetSource, chunk: &SourceChunk) -> Option
     source.files.get(chunk.file_index).filter(|file| file.stable_id == chunk.stable_id)
 }
 
+/// The decoded rows of one file in a frame: runs of consecutive file
+/// positions in read order, and the excluded positions among them.
+struct DecodedFileRows<'a> {
+    runs: Vec<Range<u64>>,
+    excluded: Option<Cow<'a, RoaringTreemap>>,
+}
+
 /// `groups` of `None` reads every row group of the file.
 fn remove_rows(
     context: &ExecutionContext,
@@ -79,47 +88,66 @@ fn remove_rows(
     frame: GpuDataFrame,
     metrics: &ExecutionMetrics,
 ) -> Result<GpuDataFrame> {
-    let mut positions = Vec::new();
-    let mut output_start = 0u64;
-    for (file, groups) in segments {
-        output_start = segment_positions(file, groups.as_deref(), output_start, &mut positions)?;
-    }
-    if output_start != frame.num_rows() as u64 {
+    let segments = segments
+        .into_iter()
+        .map(|(file, groups)| decoded_file_rows(file, groups.as_deref()))
+        .collect::<Result<Vec<_>>>()?;
+    let decoded_rows = segments.iter().flat_map(|segment| &segment.runs).map(|run| run.end - run.start).sum::<u64>();
+    if decoded_rows != frame.num_rows() as u64 {
         return Err(invalid("decoded rows differ from the footer row counts of the decoded row groups")
             .with_fact("decoded_rows", frame.num_rows())
-            .with_fact("footer_rows", output_start));
+            .with_fact("footer_rows", decoded_rows));
     }
-    if positions.is_empty() {
+    let excluded_rows =
+        segments.iter().filter_map(|segment| segment.excluded.as_deref()).map(RoaringTreemap::len).sum::<u64>();
+    if excluded_rows == 0 {
         return Ok(frame);
     }
     let timer = Instant::now();
+    let failed = |error| {
+        cudf_query_error(OPERATION, "failed to remove excluded rows from a decoded source frame", error)
+            .with_fact("decoded_rows", frame.num_rows())
+            .with_fact("excluded_rows", excluded_rows)
+    };
     let runtime = context.runtime()?;
-    let exec = runtime.exec();
-    let output = runtime
-        .series(&positions)
-        .and_then(|positions| {
-            let excluded = runtime.sequence(0_i32, 1, frame.num_rows())?.on(exec).isin(&positions)?;
-            let kept = excluded.on(exec).eq_scalar(false)?;
-            frame.frame().on(exec).filter(&kept)
+    // Charges the device bitmaps to the query domain of this context's stream.
+    let runtime = runtime.on(runtime.exec()).map_err(failed)?;
+    // Each bitmap is one copy, counted once it has reached the device, so a
+    // retry that copies again counts again.
+    let bitmaps = segments
+        .iter()
+        .map(|segment| {
+            let Some(bitmap) = segment.excluded.as_deref() else {
+                return Ok(None);
+            };
+            let uploaded = runtime.roaring_bitmap64(bitmap)?;
+            metrics.record_host_to_device_upload(bitmap.len(), bitmap.serialized_size() as u64);
+            Ok(Some(uploaded))
         })
-        .map_err(|error| {
-            cudf_query_error(OPERATION, "failed to remove excluded rows from a decoded source frame", error)
-                .with_fact("decoded_rows", frame.num_rows())
-                .with_fact("excluded_rows", positions.len())
-        })?;
+        .collect::<cudf::Result<Vec<_>>>()
+        .map_err(failed)?;
+    let mask_segments = segments
+        .iter()
+        .zip(&bitmaps)
+        .flat_map(|(segment, bitmap)| {
+            segment.runs.iter().map(move |run| RowMaskSegment {
+                bitmap: bitmap.as_ref(),
+                first_row: run.start,
+                row_count: run.end - run.start,
+            })
+        })
+        .collect::<Vec<_>>();
+    let output = runtime
+        .roaring_keep_mask(&mask_segments)
+        .and_then(|kept| frame.frame().on(runtime.exec()).filter(&kept))
+        .map_err(failed)?;
     metrics.add_operator_time(timer.elapsed());
-    metrics.record_host_to_device_upload(positions.len() as u64, size_of_val(positions.as_slice()) as u64);
     GpuDataFrame::try_new_with_source_residency(output, &frame)
 }
 
-/// Appends the frame positions of the excluded rows of `file`'s `groups`,
-/// decoded starting at `output_start`, and returns the next segment's start.
-fn segment_positions(
-    file: &LocalParquetFile,
-    groups: Option<&[usize]>,
-    mut output_start: u64,
-    positions: &mut Vec<i32>,
-) -> Result<u64> {
+/// Maps `file`'s decoded `groups` to file positions and cuts its bitmap to
+/// them. Consecutive groups form one run.
+fn decoded_file_rows<'a>(file: &'a LocalParquetFile, groups: Option<&[usize]>) -> Result<DecodedFileRows<'a>> {
     let file_invalid = |message: &'static str| invalid(message).with_fact("path", parquet_file_path_fact(file));
     let rows = file
         .row_group_rows
@@ -131,41 +159,37 @@ fn segment_positions(
         file_starts.push(file_rows);
         file_rows = file_rows.checked_add(*count).ok_or_else(|| file_invalid("footer row counts overflow"))?;
     }
-    let all_groups;
-    let groups = match groups {
-        Some(groups) => groups,
-        None => {
-            all_groups = (0..rows.len()).collect::<Vec<_>>();
-            &all_groups
-        },
-    };
-    for &group in groups {
+    let mut runs: Vec<Range<u64>> = Vec::new();
+    let mut push_group = |group: usize| {
         let (Some(&start), Some(&count)) = (file_starts.get(group), rows.get(group)) else {
             return Err(file_invalid("a decoded row group has no footer row count").with_fact("row_group", group));
         };
-        if let Some(excluded) = &file.excluded_rows {
-            push_positions(excluded, start..start + count, output_start, positions)?;
+        match runs.last_mut() {
+            Some(run) if run.end == start => run.end += count,
+            _ if count > 0 => runs.push(start..start + count),
+            _ => {},
         }
-        output_start = output_start.checked_add(count).ok_or_else(|| file_invalid("decoded row count overflows"))?;
+        Ok(())
+    };
+    match groups {
+        Some(groups) => groups.iter().try_for_each(|&group| push_group(group))?,
+        None => (0..rows.len()).try_for_each(push_group)?,
     }
-    Ok(output_start)
-}
-
-fn push_positions(
-    excluded: &ExcludedRows,
-    group: std::ops::Range<u64>,
-    output_start: u64,
-    positions: &mut Vec<i32>,
-) -> Result<()> {
-    for range in excluded.within(group.clone()) {
-        for position in range {
-            let position = output_start + (position - group.start);
-            positions.push(i32::try_from(position).map_err(|_error| {
-                invalid("a decoded source frame exceeds the cudf row limit").with_fact("position", position)
-            })?);
+    let excluded = file.excluded_rows.as_ref().and_then(|excluded| {
+        let bitmap = excluded.bitmap();
+        if runs.iter().all(|run| bitmap.range_cardinality(run.clone()) == 0) {
+            return None;
         }
-    }
-    Ok(())
+        if runs.len() == 1 && runs[0] == (0..file_rows) {
+            return Some(Cow::Borrowed(bitmap));
+        }
+        let mut decoded = RoaringTreemap::new();
+        for run in &runs {
+            decoded.insert_range(run.clone());
+        }
+        Some(Cow::Owned(decoded & bitmap))
+    });
+    Ok(DecodedFileRows { runs, excluded })
 }
 
 fn invalid(message: &'static str) -> QueryError {
@@ -176,30 +200,28 @@ fn invalid(message: &'static str) -> QueryError {
 mod tests {
     use query_planning::source::{ExcludedRows, LocalParquetFile};
 
-    use super::segment_positions;
+    use super::decoded_file_rows;
 
     /// The example from the plan: groups of 4,096 rows, rows 8,192 and
-    /// 12,287 excluded. Reading groups 0 and 2 maps them to 4,096 and 8,191;
-    /// a retry child reading only group 2 maps them to 0 and 4,095.
+    /// 12,287 excluded. Reading groups 0 and 2 keeps both in the cut and
+    /// names two runs; a retry child reading only group 1 uploads nothing.
     #[test]
-    fn positions_follow_the_decoded_row_groups() {
+    fn cut_follows_the_decoded_row_groups() {
         let file = LocalParquetFile::new("/tmp/excluded.parquet")
             .with_row_group_rows(vec![4096; 4])
             .with_row_groups(vec![0, 2])
-            .with_excluded_rows(ExcludedRows::new([8192..8193, 12287..12288]).expect("valid ranges"));
+            .with_excluded_rows(ExcludedRows::from_ranges([8192..8193, 12287..12288]).expect("valid ranges"));
 
-        let mut positions = Vec::new();
-        let next = segment_positions(&file, Some(&[0, 2]), 0, &mut positions).expect("positions");
-        assert_eq!((next, positions), (8192, vec![4096, 8191]));
+        let rows = decoded_file_rows(&file, Some(&[0, 2])).expect("rows");
+        assert_eq!(rows.runs, [0..4096, 8192..12288]);
+        assert_eq!(rows.excluded.expect("excluded").iter().collect::<Vec<_>>(), [8192, 12287]);
 
-        let mut positions = Vec::new();
-        let next = segment_positions(&file, Some(&[2]), 0, &mut positions).expect("positions");
-        assert_eq!((next, positions), (4096, vec![0, 4095]));
+        let rows = decoded_file_rows(&file, Some(&[2, 3])).expect("rows");
+        assert_eq!(rows.runs, vec![8192..16384_u64]);
+        assert_eq!(rows.excluded.expect("excluded").len(), 2);
 
-        // A batch places the second chunk after the first one's rows.
-        let mut positions = Vec::new();
-        let next = segment_positions(&file, Some(&[0]), 0, &mut positions).expect("positions");
-        let next = segment_positions(&file, Some(&[2]), next, &mut positions).expect("positions");
-        assert_eq!((next, positions), (8192, vec![4096, 8191]));
+        let rows = decoded_file_rows(&file, Some(&[1])).expect("rows");
+        assert_eq!(rows.runs, vec![4096..8192_u64]);
+        assert!(rows.excluded.is_none());
     }
 }

@@ -179,7 +179,7 @@ fn parquet_partial_row_selection_lowers_to_excluded_rows_on_one_source() {
     assert_eq!(source.files[0].row_groups.as_deref(), Some(&[0][..]));
     assert_eq!(source.files[0].row_group_rows.as_deref(), Some(&[3][..]));
     let excluded = source.files[0].excluded_rows.as_ref().expect("the skipped row is excluded");
-    assert_eq!(excluded.ranges(), std::slice::from_ref(&(1..2)));
+    assert_eq!((excluded.row_count(), excluded.covers(1..2)), (1, true));
     assert!(source.reader_predicate.is_none());
 
     fs::remove_dir_all(dir).unwrap();

@@ -143,6 +143,12 @@ pub(in crate::native) fn required_parquet_column_requirements_for_scan_columns(
         pure_filter_columns.push(carrier);
     }
     let required_source_columns = filter_columns.union(&output_columns).cloned().collect::<BTreeSet<_>>();
+    // A virtual column, such as the Parquet row number, is neither stored nor
+    // a partition value; resolving it as a missing column would emit nulls.
+    let virtual_columns = file_scan.file_source().table_schema().virtual_columns();
+    if virtual_columns.iter().any(|field| required_source_columns.contains(field.name())) {
+        return Err(CapabilityReason::NativeSourceSchemaMapping);
+    }
     let projected_output_columns = ordered_output_columns;
     let (partition_columns, partition_column_indices) =
         native_required_partition_columns(file_scan, &required_source_columns)?;

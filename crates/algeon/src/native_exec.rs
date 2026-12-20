@@ -36,6 +36,7 @@ pub use query_planning::{
     execution_contracts::SourceChunkPlanningMode,
     mode::StatisticalAggregateExecutionMode,
     policy::PlanningPolicy,
+    source::ExcludedRows,
 };
 pub use query_runtime::{
     observability::{RuntimeObservationConfig, RuntimeObservationLimits},
@@ -64,6 +65,7 @@ pub(crate) mod child_inputs;
 mod common;
 mod composed;
 mod config;
+mod excluded_rows;
 mod explain_display;
 mod fragment;
 pub(crate) mod graph;
@@ -98,6 +100,7 @@ pub(crate) use self::{
 };
 pub use self::{
     config::{LakehouseByteCache, LakehouseByteCacheFill, NativeExecutionConfig, SourceChunking},
+    excluded_rows::ExcludedRowsExpr,
     fragment::AlgeonNativeExec,
     metrics::{
         GraphClaimCalibrationExecution, GraphClaimCalibrationNonPhysicalReason, NATIVE_ALGEON_DATAFUSION_METRIC_NAMES,

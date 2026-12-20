@@ -8,102 +8,104 @@ use std::{
     sync::Arc,
 };
 
-/// Sorted, disjoint, non-empty ranges of physical row positions in one
-/// Parquet file, counted from 0 at the first row of the first row group.
+use roaring::RoaringTreemap;
+
+/// Physical row positions in one Parquet file, counted from 0 at the first
+/// row of the first row group, held as a 64-bit Roaring bitmap.
 ///
 /// A frontend states these rows when the table format removes them from the
-/// file without rewriting it, such as Iceberg position deletes. The positions
-/// are independent of the row groups a scan selects: execution maps them to
-/// the rows of each decoded chunk and removes them before any row predicate,
-/// limit or count observes the chunk. Footer statistics of the file still
-/// describe the removed rows, so only row-group selection may use them.
+/// file without rewriting it, such as Iceberg position deletes and deletion
+/// vectors. The positions are independent of the row groups a scan selects:
+/// execution maps each decoded chunk's rows to file positions and removes the
+/// excluded ones before any row predicate, limit or count observes the chunk.
+/// Footer statistics of the file still describe the removed rows, so only
+/// row-group selection may use them.
 ///
-/// Hashing, ordering and [`Self::digest_hex`] use a blake3 digest of the
-/// ranges computed once, so plan identities and grouping keys do not walk
-/// every range. Equality compares the ranges.
+/// The bitmap stays compressed from planning to execution: dense deletes cost
+/// bytes per run or container, not per row. Hashing, ordering and
+/// [`Self::digest_hex`] use a blake3 digest computed once, so plan identities
+/// do not walk the rows. Equality compares the bitmaps.
 #[derive(Clone)]
 pub struct ExcludedRows {
-    ranges: Arc<[Range<u64>]>,
-    row_count: u64,
+    rows: Arc<RoaringTreemap>,
     digest: [u8; 32],
 }
 
 impl ExcludedRows {
-    /// Builds the set from ranges sorted by start, merging adjacent ranges.
-    ///
-    /// Returns `None` for an empty set, an empty range, or ranges that are
-    /// unsorted or overlap.
-    pub fn new(ranges: impl IntoIterator<Item = Range<u64>>) -> Option<Self> {
-        let ranges = ranges.into_iter();
-        let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.size_hint().0);
-        let mut row_count = 0u64;
-        for range in ranges {
-            if range.start >= range.end {
-                return None;
-            }
-            row_count = row_count.checked_add(range.end - range.start)?;
-            match merged.last_mut() {
-                Some(last) if range.start < last.end => return None,
-                Some(last) if range.start == last.end => last.end = range.end,
-                _ => merged.push(range),
-            }
-        }
-        if merged.is_empty() {
+    /// Wraps a bitmap of excluded positions, choosing its smallest container
+    /// forms. Returns `None` when it is empty.
+    pub fn from_bitmap(mut rows: RoaringTreemap) -> Option<Self> {
+        if rows.is_empty() {
             return None;
         }
-        // Millions of ranges are common, so hash them in blocks: one
-        // `update` per range costs more than hashing the bytes.
+        rows.optimize();
+        // The digest covers the set, not how it was built: `insert_range`
+        // makes run containers where single inserts make arrays, and
+        // `optimize` keeps either form when their sizes tie. Without runs,
+        // the cardinality alone picks each container's form.
         let mut hasher = blake3::Hasher::new();
-        let mut block = Vec::with_capacity(16 * 4096);
-        for chunk in merged.chunks(4096) {
-            block.clear();
-            for range in chunk {
-                block.extend_from_slice(&range.start.to_le_bytes());
-                block.extend_from_slice(&range.end.to_le_bytes());
-            }
-            hasher.update(&block);
+        let mut bytes = Vec::new();
+        for (bucket, bitmap) in rows.bitmaps() {
+            let mut plain = bitmap.clone();
+            plain.remove_run_compression();
+            bytes.clear();
+            plain.serialize_into(&mut bytes).expect("serializing into a Vec cannot fail");
+            hasher.update(&bucket.to_le_bytes());
+            hasher.update(&bytes);
         }
-        Some(Self { ranges: merged.into(), row_count, digest: *hasher.finalize().as_bytes() })
+        Some(Self { rows: Arc::new(rows), digest: *hasher.finalize().as_bytes() })
     }
 
-    /// Lowercase hexadecimal digest of the ranges, for string identities.
+    /// Builds the set from ranges, such as the skipped runs of a row
+    /// selection. Returns `None` for an empty set, an empty range, or ranges
+    /// that are unsorted or overlap.
+    pub fn from_ranges(ranges: impl IntoIterator<Item = Range<u64>>) -> Option<Self> {
+        let mut rows = RoaringTreemap::new();
+        let mut previous_end = 0;
+        for range in ranges {
+            if range.start >= range.end || range.start < previous_end {
+                return None;
+            }
+            previous_end = range.end;
+            rows.insert_range(range);
+        }
+        Self::from_bitmap(rows)
+    }
+
+    /// Lowercase hexadecimal digest of the bitmap, for string identities.
     pub fn digest_hex(&self) -> String {
         self.digest.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// The merged ranges in ascending order.
-    pub fn ranges(&self) -> &[Range<u64>] {
-        &self.ranges
+    /// The excluded positions.
+    pub fn bitmap(&self) -> &RoaringTreemap {
+        &self.rows
     }
 
     /// Number of excluded rows.
     pub fn row_count(&self) -> u64 {
-        self.row_count
+        self.rows.len()
     }
 
     /// One past the last excluded row position.
     pub fn end(&self) -> u64 {
-        self.ranges.last().map_or(0, |range| range.end)
-    }
-
-    /// The ranges that intersect `rows`, clipped to it.
-    pub fn within(&self, rows: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
-        let first = self.ranges.partition_point(|range| range.end <= rows.start);
-        self.ranges[first..]
-            .iter()
-            .take_while(move |range| range.start < rows.end)
-            .map(move |range| range.start.max(rows.start)..range.end.min(rows.end))
+        self.rows.max().map_or(0, |max| max + 1)
     }
 
     /// Number of excluded rows within `rows`.
     pub fn count_within(&self, rows: Range<u64>) -> u64 {
-        self.within(rows).map(|range| range.end - range.start).sum()
+        if rows.is_empty() { 0 } else { self.rows.range_cardinality(rows) }
+    }
+
+    /// Whether every row of `rows` is excluded.
+    pub fn covers(&self, rows: Range<u64>) -> bool {
+        self.count_within(rows.clone()) == rows.end.saturating_sub(rows.start)
     }
 }
 
 impl PartialEq for ExcludedRows {
     fn eq(&self, other: &Self) -> bool {
-        self.digest == other.digest && self.ranges == other.ranges
+        self.digest == other.digest && (Arc::ptr_eq(&self.rows, &other.rows) || self.rows == other.rows)
     }
 }
 
@@ -123,42 +125,62 @@ impl PartialOrd for ExcludedRows {
 
 impl Ord for ExcludedRows {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.digest.cmp(&other.digest).then_with(|| {
-            let key = |range: &Range<u64>| (range.start, range.end);
-            self.ranges.iter().map(key).cmp(other.ranges.iter().map(key))
-        })
+        // Equal digests almost always mean equal sets, which the bitmaps
+        // confirm container by container. Only a digest collision between
+        // different sets walks their positions, to keep `Ord` consistent
+        // with `Eq`.
+        self.digest
+            .cmp(&other.digest)
+            .then_with(|| if self == other { Ordering::Equal } else { self.rows.iter().cmp(other.rows.iter()) })
     }
 }
 
 impl fmt::Debug for ExcludedRows {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExcludedRows")
-            .field("ranges", &self.ranges.len())
-            .field("rows", &self.row_count)
+            .field("rows", &self.row_count())
             .field("end", &self.end())
+            .field("serialized_bytes", &self.rows.serialized_size())
             .finish()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use roaring::RoaringTreemap;
+
     use super::ExcludedRows;
 
     #[test]
-    fn merges_adjacent_ranges_and_clips_queries() {
-        let rows = ExcludedRows::new([0..1, 1..3, 10..12, 4095..4097]).expect("valid ranges");
-        assert_eq!(rows.ranges(), &[0..3, 10..12, 4095..4097]);
-        assert_eq!(rows.row_count(), 7);
-        assert_eq!(rows.within(2..4096).collect::<Vec<_>>(), vec![2..3, 10..12, 4095..4096]);
-        assert_eq!(rows.count_within(4096..8192), 1);
-        assert_eq!(rows.within(3..10).count(), 0);
+    fn counts_and_covers_ranges_across_bitmap_buckets() {
+        let rows =
+            ExcludedRows::from_ranges([0..3, 10..12, 4095..4097, (1 << 32) - 1..(1 << 32) + 1]).expect("valid ranges");
+        assert_eq!(rows.row_count(), 9);
+        assert_eq!(rows.end(), (1 << 32) + 1);
+        assert_eq!(rows.count_within(2..4096), 4);
+        assert_eq!(rows.count_within(3..10), 0);
+        assert!(rows.covers(10..12) && !rows.covers(9..12) && rows.covers(5..5));
+        assert!(rows.covers((1 << 32) - 1..(1 << 32) + 1));
     }
 
     #[test]
     fn rejects_empty_unsorted_and_overlapping_ranges() {
-        assert!(ExcludedRows::new(std::iter::empty()).is_none());
-        assert!(ExcludedRows::new(std::iter::once(3..3)).is_none());
-        assert!(ExcludedRows::new([5..6, 1..2]).is_none());
-        assert!(ExcludedRows::new([1..5, 4..6]).is_none());
+        assert!(ExcludedRows::from_ranges(std::iter::empty()).is_none());
+        assert!(ExcludedRows::from_ranges(std::iter::once(3..3)).is_none());
+        assert!(ExcludedRows::from_ranges([5..6, 1..2]).is_none());
+        assert!(ExcludedRows::from_ranges([1..5, 4..6]).is_none());
+        assert!(ExcludedRows::from_bitmap(RoaringTreemap::new()).is_none());
+    }
+
+    /// Equal bitmaps built differently share a digest; a different bitmap
+    /// does not.
+    #[test]
+    fn digest_follows_the_positions() {
+        let ranges = ExcludedRows::from_ranges(std::iter::once(2..5)).expect("valid ranges");
+        let bitmap = ExcludedRows::from_bitmap([4, 2, 3].into_iter().collect()).expect("non-empty");
+        let other = ExcludedRows::from_bitmap([2, 3].into_iter().collect()).expect("non-empty");
+        assert_eq!(ranges, bitmap);
+        assert_eq!(ranges.digest_hex(), bitmap.digest_hex());
+        assert_ne!(ranges.digest_hex(), other.digest_hex());
     }
 }

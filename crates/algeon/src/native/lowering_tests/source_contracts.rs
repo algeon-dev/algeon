@@ -4,11 +4,12 @@ use arrow::{
 };
 use cudf::testing;
 use datafusion::{
+    datasource::table_schema::TableSchema,
     execution::SessionStateBuilder,
     object_store::{ObjectStoreExt, memory::InMemory, path::Path as ObjectStorePath},
     physical_optimizer::PhysicalOptimizerRule,
 };
-use parquet::arrow::ArrowWriter;
+use parquet::arrow::{ArrowWriter, RowNumber};
 use query_planning::source::CredentialMode;
 use query_runtime::runtime::{S3SourceStorageProfile, SourceStorageProfile};
 
@@ -1224,6 +1225,39 @@ fn files_with_different_column_types_are_a_file_schema_mismatch() {
     let diagnostics = &result.source_diagnostics[0];
     assert_eq!(diagnostics.schema_mapping_disposition.as_str(), "rejected");
     assert!(diagnostics.rejected_features.iter().any(|feature| feature.as_str() == "schema_mapping"));
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A virtual column has no Parquet column to decode; without the rejection it
+/// would read as a missing nullable column of nulls.
+#[test]
+fn a_scan_that_reads_a_virtual_column_is_rejected() {
+    let dir = unique_temp_dir("algeon-datafusion-native-lowering-virtual-column");
+    let path = dir.join("input.parquet");
+    write_single_int64_column_parquet_file(&path, Field::new("value", DataType::Int64, false));
+    let scan = parquet_scan(&path);
+    let data_source = scan.downcast_ref::<DataSourceExec>().expect("parquet scan should be DataSourceExec");
+    let (file_scan, _parquet_source) =
+        data_source.downcast_to_file_source::<ParquetSource>().expect("parquet scan should use ParquetSource");
+    let row = Field::new("row", DataType::Int64, false).with_extension_type(RowNumber);
+    let table_schema =
+        TableSchema::builder(Arc::clone(file_scan.file_schema())).with_virtual_columns(vec![Arc::new(row)]).build();
+    let scan = DataSourceExec::from_data_source(
+        FileScanConfigBuilder::new(file_scan.object_store_url.clone(), Arc::new(ParquetSource::new(table_schema)))
+            .with_file_groups(file_scan.file_groups.clone())
+            .with_projection_indices(Some(vec![0, 1]))
+            .unwrap()
+            .build(),
+    );
+
+    let result = lower_physical_plan_to_native(scan, &ParquetReadStrategyConfig::default()).unwrap();
+
+    assert!(result.plan.is_none());
+    assert!(matches!(
+        result.report.outcomes()[0],
+        CandidateOutcome::NotSupported { capability_reason: CapabilityReason::NativeSourceSchemaMapping, .. }
+    ));
 
     fs::remove_dir_all(dir).unwrap();
 }

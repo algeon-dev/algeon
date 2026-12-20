@@ -17,6 +17,7 @@
 //!
 //! The translation contract lives in `website/docs/design/native-lowering.mdx`.
 
+mod excluded_rows;
 mod expression_contract;
 mod footers;
 pub(crate) mod lakehouse_pruning;
@@ -40,6 +41,7 @@ use datafusion::{
     physical_expr_common::physical_expr::fmt_sql,
     physical_plan::ExecutionPlan,
 };
+use excluded_rows::attach_excluded_rows;
 pub(crate) use expression_contract::{
     ExpressionCapability, ExpressionRejection, ExpressionRejectionKind, ExpressionRejectionSubject,
 };
@@ -74,7 +76,7 @@ use validate::{native_zero_column_count_source_is_safe, validate_sort_ordering};
 
 use crate::{
     capability::CapabilityReason,
-    error::{Error, Result},
+    error::{Error, ErrorCode, Result},
     report::{GpuCandidate, NotSupportedDetail, PlanBlocker, PlanningReport, UnsupportedColumnDetail},
 };
 
@@ -270,6 +272,14 @@ fn lower_physical_plan_to_native_with_mode(
     source_reads: &ParquetReadStrategyConfig,
 ) -> Result<NativeLoweringResult> {
     let _footers = FooterScope::enter();
+    let plan = attach_excluded_rows(plan).map_err(|error| {
+        Error::new(
+            ErrorCode::Internal,
+            "algeon_datafusion.native.lower",
+            "failed to attach excluded rows to Parquet scans",
+        )
+        .with_source(error)
+    })?;
     let normalized = normalize_native_plan(plan.as_ref()).map(|normalized| match mode {
         NativeLoweringMode::Final => make_declared_ordered_hash_join_fetch_explicit(
             normalized,

@@ -324,6 +324,9 @@ fn normalize_native_input(
             let input = normalize_native_input(input, candidate, child_allows_ordered_multi_partition_memory_source)?;
             NormalizedNativeInput::Filter(NormalizedNativeFilter { filter, input: Box::new(input) })
         };
+        // DataFusion's limit pushdown gives a filter with several partitions
+        // a fetch only below a merge that enforces the same fetch on all of
+        // them, so the fetch is read as one over the whole result.
         if let Some(fetch) = filter.fetch() {
             return Ok(with_limit(
                 "GlobalLimitExec",

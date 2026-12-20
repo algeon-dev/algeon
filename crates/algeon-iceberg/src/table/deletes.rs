@@ -3,25 +3,34 @@
 //! A shared delete file is streamed once per scan, before any data is exposed.
 //! A deletion vector is one blob of a Puffin file, read by its manifest
 //! coordinates, and yields the same file positions as a Parquet delete file.
+//! Positions are collected into one 64-bit Roaring bitmap per data file and
+//! stay compressed through planning and execution.
 
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 
-use algeon::error::{Error, ErrorCode, QueryFailure, Result};
+use algeon::{
+    error::{Error, ErrorCode, QueryFailure, Result},
+    native_exec::{ExcludedRows, ExcludedRowsExpr},
+};
 use arrow::{
     array::{Array, DictionaryArray, Int64Array, StringArray},
-    datatypes::{DataType, Int32Type, Schema},
+    datatypes::{DataType, Field, Int32Type, Schema},
 };
 use datafusion::{
-    common::DataFusionError,
+    common::{DataFusionError, Result as DataFusionResult, ScalarValue},
     datasource::{
         listing::PartitionedFile,
-        physical_plan::parquet::{DefaultParquetFileReaderFactory, ParquetAccessPlan, ParquetFileReaderFactory},
+        physical_plan::parquet::{
+            DefaultParquetFileReaderFactory, ParquetAccessPlan, ParquetFileReaderFactory, RowGroupAccess,
+        },
+        table_schema::TableSchema,
     },
     object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, path::Path as ObjectPath},
-    physical_plan::metrics::ExecutionPlanMetricsSet,
+    physical_expr::{PhysicalExpr, expressions::Column},
+    physical_plan::{ExecutionPlan, filter::FilterExecBuilder, metrics::ExecutionPlanMetricsSet},
 };
 use futures::{StreamExt, TryStreamExt, future::Either, stream};
 use iceberg::{
@@ -31,15 +40,16 @@ use iceberg::{
 };
 use parquet::{
     arrow::{
-        ParquetRecordBatchStreamBuilder, ProjectionMask,
-        arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, RowSelection},
+        ParquetRecordBatchStreamBuilder, ProjectionMask, RowNumber,
+        arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions},
         async_reader::AsyncFileReader,
     },
     file::metadata::{ColumnChunkMetaData, ParquetMetaData},
 };
+use roaring::RoaringTreemap;
 
 use super::{FOOTER_FETCH_CONCURRENCY, split_location};
-use crate::error::SCAN_OPERATION;
+use crate::{binding::BoundProjection, error::SCAN_OPERATION};
 
 fn read_error() -> Error {
     // Foreign errors can carry object locations and signed request details.
@@ -57,7 +67,7 @@ fn storage_error(error: impl Into<DataFusionError>) -> Error {
 pub(super) async fn load(
     store: &Arc<dyn ObjectStore>,
     tasks: &[(FileScanTask, ObjectPath)],
-) -> Result<HashMap<String, Vec<usize>>> {
+) -> Result<HashMap<String, RoaringTreemap>> {
     let mut inputs = HashMap::new();
     // One deletion vector per data file and blob, even if Iceberg plans the
     // data file in more than one task.
@@ -82,8 +92,7 @@ pub(super) async fn load(
     }
     // Delete objects are independent requests; reading them one at a time
     // costs one object-store round trip chain per file before planning ends.
-    // Each read collects its own positions, merged in any order because
-    // `access_plan` sorts and deduplicates them.
+    // Each read collects its own bitmaps, merged by union in any order.
     let parquet = inputs.into_values().map(|(delete, targets)| {
         Either::Left(async move {
             let mut positions = HashMap::new();
@@ -106,9 +115,9 @@ pub(super) async fn load(
     let reads = parquet.chain(puffin).collect::<Vec<_>>();
     stream::iter(reads)
         .buffer_unordered(FOOTER_FETCH_CONCURRENCY)
-        .try_fold(HashMap::<String, Vec<usize>>::new(), |mut positions, read| async move {
-            for (target, mut list) in read {
-                positions.entry(target).or_default().append(&mut list);
+        .try_fold(HashMap::<String, RoaringTreemap>::new(), |mut positions, read| async move {
+            for (target, bitmap) in read {
+                *positions.entry(target).or_default() |= bitmap;
             }
             Ok(positions)
         })
@@ -127,15 +136,15 @@ async fn object_meta(store: &Arc<dyn ObjectStore>, delete: &FileScanTaskDeleteFi
 
 /// Reads one deletion vector blob of a Puffin file of `size` bytes.
 /// `DeleteVector::deserialize` checks the length prefix, magic, CRC and
-/// Roaring layout; the bitmap cardinality must equal the manifest
-/// record count. Positions past the data file's end fail later, against
-/// its footer.
+/// Roaring layout, including key order; the bitmap cardinality must equal
+/// the manifest record count. Positions past the data file's end fail later,
+/// against its footer.
 async fn read_vector(
     store: &Arc<dyn ObjectStore>,
     delete: &FileScanTaskDeleteFile,
     size: u64,
     target: &str,
-    positions: &mut HashMap<String, Vec<usize>>,
+    positions: &mut HashMap<String, RoaringTreemap>,
 ) -> Result<()> {
     let (_, path) = split_location(delete.file_path()).ok_or_else(read_error)?;
     let (Some(offset), Some(length)) = (delete.content_offset(), delete.content_size_in_bytes()) else {
@@ -147,11 +156,13 @@ async fn read_vector(
     if delete.record_count() != Some(vector.len()) {
         return Err(read_error());
     }
-    let list = positions.entry(target.to_owned()).or_default();
-    list.reserve(usize::try_from(vector.len()).map_err(|_| read_error())?);
-    for position in vector.iter() {
-        list.push(usize::try_from(position).map_err(|_| read_error())?);
-    }
+    // `DeleteVector` keeps its bitmap private and yields only positions. The
+    // validated vector between the 4-byte length and magic and the 4-byte
+    // CRC is the portable Roaring64 layout, so decoding it again yields the
+    // bitmap without visiting every position.
+    let vector = blob.get(8..blob.len().saturating_sub(4)).ok_or_else(read_error)?;
+    let bitmap = RoaringTreemap::deserialize_from(vector).map_err(|_| read_error())?;
+    *positions.entry(target.to_owned()).or_default() |= bitmap;
     Ok(())
 }
 
@@ -159,7 +170,7 @@ async fn read_file(
     store: &Arc<dyn ObjectStore>,
     delete: &FileScanTaskDeleteFile,
     targets: &HashSet<&str>,
-    positions: &mut HashMap<String, Vec<usize>>,
+    positions: &mut HashMap<String, RoaringTreemap>,
 ) -> Result<()> {
     let object = object_meta(store, delete).await?;
     let factory = DefaultParquetFileReaderFactory::new(Arc::clone(store));
@@ -201,7 +212,7 @@ async fn read_file(
         }
     }
     for (target, groups) in single {
-        let list = positions.entry(target.to_owned()).or_default();
+        let bitmap = positions.entry(target.to_owned()).or_default();
         let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(open()?, metadata.clone());
         let projection = ProjectionMask::roots(builder.parquet_schema(), [1]);
         let mut stream =
@@ -211,10 +222,7 @@ async fn read_file(
             if offsets.null_count() > 0 {
                 return Err(read_error());
             }
-            list.reserve(offsets.len());
-            for &offset in offsets.values() {
-                list.push(usize::try_from(offset).map_err(|_| read_error())?);
-            }
+            add_positions(bitmap, offsets.values())?;
         }
     }
     if mixed.is_empty() {
@@ -233,7 +241,7 @@ async fn read_file(
     let projection = ProjectionMask::roots(builder.parquet_schema(), [0, 1]);
     let mut stream = builder.with_projection(projection).with_row_groups(mixed).build().map_err(|_| read_error())?;
     // Rows go to one list per target, found through each batch's dictionary.
-    let mut lists: Vec<Vec<usize>> = Vec::new();
+    let mut lists: Vec<Vec<i64>> = Vec::new();
     let mut list_of = HashMap::<&str, usize>::new();
     let mut slots = Vec::new();
     while let Some(batch) = stream.try_next().await.map_err(storage_error)? {
@@ -255,12 +263,13 @@ async fn read_file(
         for (&key, &offset) in paths.keys().values().iter().zip(offsets.values()) {
             let slot = usize::try_from(key).ok().and_then(|key| slots.get(key)).ok_or_else(read_error)?;
             if let Some(list) = *slot {
-                lists[list].push(usize::try_from(offset).map_err(|_| read_error())?);
+                lists[list].push(offset);
             }
         }
-    }
-    for (target, list) in list_of {
-        positions.entry(target.to_owned()).or_default().append(&mut lists[list]);
+        for (&target, &list) in &list_of {
+            add_positions(positions.entry(target.to_owned()).or_default(), &lists[list])?;
+            lists[list].clear();
+        }
     }
     Ok(())
 }
@@ -276,20 +285,94 @@ fn single_path(column: &ColumnChunkMetaData) -> Option<&str> {
     (Some(min) == statistics.max_bytes_opt()).then(|| std::str::from_utf8(min).ok()).flatten()
 }
 
-pub(super) fn access_plan(mut positions: Vec<usize>, footer: &ParquetMetaData) -> Result<(ParquetAccessPlan, u64)> {
-    let rows = usize::try_from(footer.file_metadata().num_rows()).map_err(|_| read_error())?;
-    positions.sort_unstable();
-    positions.dedup();
-    if positions.last().is_some_and(|&p| p >= rows) {
+/// Adds `positions` of one batch to `bitmap`. Writers sort a delete file by
+/// path and position, so a batch usually extends the bitmap in order and
+/// appends without a search per position.
+fn add_positions(bitmap: &mut RoaringTreemap, positions: &[i64]) -> Result<()> {
+    if positions.iter().any(|&position| position < 0) {
         return Err(read_error());
     }
-    let visible = (rows - positions.len()) as u64;
-    // Compute gaps in file coordinates before any byte-range or predicate
-    // pruning. DataFusion splits the result on the original footer boundaries.
-    let starts = std::iter::once(0).chain(positions.iter().map(|p| p + 1));
-    let ends = positions.iter().copied().chain(std::iter::once(rows));
-    let selection = RowSelection::from_consecutive_ranges(starts.zip(ends).map(|(start, end)| start..end), rows);
-    let plan = ParquetAccessPlan::try_new_from_overall_row_selection(selection, footer.row_groups())
-        .map_err(|_| read_error())?;
-    Ok((plan, visible))
+    let ascending = positions.windows(2).all(|pair| pair[0] < pair[1])
+        && positions.first().is_none_or(|&first| bitmap.max().is_none_or(|max| first as u64 > max));
+    if ascending {
+        bitmap.append(positions.iter().map(|&position| position as u64)).map_err(|_| read_error())?;
+    } else {
+        bitmap.extend(positions.iter().map(|&position| position as u64));
+    }
+    Ok(())
+}
+
+/// Checks a data file's deleted positions against its footer and returns an
+/// access plan that skips the row groups they delete entirely, when there is
+/// one, with the file's visible row count.
+pub(super) fn access_plan(
+    positions: &RoaringTreemap,
+    footer: &ParquetMetaData,
+) -> Result<(Option<ParquetAccessPlan>, u64)> {
+    let rows = u64::try_from(footer.file_metadata().num_rows()).map_err(|_| read_error())?;
+    if positions.max().is_some_and(|max| max >= rows) {
+        return Err(read_error());
+    }
+    let mut start = 0_u64;
+    let mut access = Vec::with_capacity(footer.num_row_groups());
+    for group in footer.row_groups() {
+        let count = u64::try_from(group.num_rows()).map_err(|_| read_error())?;
+        let end = start.checked_add(count).ok_or_else(read_error)?;
+        let deleted = if count == 0 { 0 } else { positions.range_cardinality(start..end) };
+        access.push(if count > 0 && deleted == count { RowGroupAccess::Skip } else { RowGroupAccess::Scan });
+        start = end;
+    }
+    if start != rows {
+        return Err(read_error());
+    }
+    let plan =
+        access.iter().any(|access| matches!(access, RowGroupAccess::Skip)).then(|| ParquetAccessPlan::new(access));
+    Ok((plan, rows - positions.len()))
+}
+
+/// Name of the hidden partition column that holds a data file's ordinal.
+const FILE_ORDINAL_COLUMN: &str = "__algeon_iceberg_file";
+/// Name of the hidden virtual column that holds a row's Parquet row number.
+const ROW_NUMBER_COLUMN: &str = "__algeon_iceberg_row";
+
+/// Binds the two hidden columns [`ExcludedRowsExpr`] reads after the scan's
+/// other outputs: the file's `ordinal` as a constant partition value and the
+/// Parquet row number as a virtual column. Returns `false`, binding nothing,
+/// when a column of the binding already takes one of their names.
+pub(super) fn add_row_identity(binding: &mut BoundProjection, file: &mut PartitionedFile, ordinal: u32) -> bool {
+    let file_schema = Arc::clone(binding.schema.file_schema());
+    let mut partitions = binding.schema.table_partition_cols().to_vec();
+    if file_schema
+        .fields()
+        .iter()
+        .chain(&partitions)
+        .any(|field| field.name() == FILE_ORDINAL_COLUMN || field.name() == ROW_NUMBER_COLUMN)
+    {
+        return false;
+    }
+    binding.indices.push(file_schema.fields().len() + partitions.len());
+    partitions.push(Arc::new(Field::new(FILE_ORDINAL_COLUMN, DataType::UInt32, false)));
+    file.partition_values.push(ScalarValue::UInt32(Some(ordinal)));
+    binding.indices.push(file_schema.fields().len() + partitions.len());
+    let row = Field::new(ROW_NUMBER_COLUMN, DataType::Int64, false).with_extension_type(RowNumber);
+    binding.schema = TableSchema::builder(file_schema)
+        .with_table_partition_cols(partitions)
+        .with_virtual_columns(vec![Arc::new(row)])
+        .build();
+    true
+}
+
+/// Keeps the scan rows no file bitmap names. The scan's last two outputs are
+/// the columns [`add_row_identity`] binds. The filter keeps the scan's row
+/// estimate, which already counts only visible rows.
+pub(super) fn filter_excluded_rows(
+    scan: Arc<dyn ExecutionPlan>,
+    files: Arc<[Option<ExcludedRows>]>,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let schema = scan.schema();
+    let count = schema.fields().len();
+    let column = |index: usize| -> Arc<dyn PhysicalExpr> { Arc::new(Column::new(schema.field(index).name(), index)) };
+    let predicate = ExcludedRowsExpr::new(column(count - 2), column(count - 1), files);
+    let filter = FilterExecBuilder::new(Arc::new(predicate), scan).with_default_selectivity(100).build()?;
+    Ok(Arc::new(filter))
 }

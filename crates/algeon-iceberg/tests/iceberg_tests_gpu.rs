@@ -211,6 +211,68 @@ async fn native_reads_preserve_evolution_and_position_deletes() {
     backend.close_and_wait(Duration::from_secs(10)).unwrap();
 }
 
+/// Native scans with position deletes answer as the CPU plan does across
+/// several files, limits and offsets above and below aggregates, and a
+/// self-join of two delete formats. `NativeRequired` plans one partition;
+/// `NativePreferred` keeps four, so a limit DataFusion pushes into the delete
+/// filter sits below a merge of byte-range partitions. An unordered limit may
+/// return any rows the table keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_scans_match_the_cpu_plan_across_partitions_and_limits() {
+    let warehouse = Warehouse::new().await;
+    warehouse.deleted_people().await;
+    warehouse.retry_deletes().await;
+    let cpu = SessionContext::new_with_config(
+        SessionConfig::new().with_target_partitions(4).with_repartition_file_min_size(1),
+    );
+    warehouse.register(&cpu).await;
+    let exact = [
+        "SELECT id FROM iceberg.ns.deleted ORDER BY id LIMIT 4 OFFSET 3",
+        "SELECT id FROM iceberg.ns.dv_deleted ORDER BY id DESC LIMIT 5 OFFSET 2",
+        "SELECT id % 3 AS r, COUNT(*) AS n, SUM(id) AS s FROM iceberg.ns.dv_deleted GROUP BY id % 3 ORDER BY r",
+        "SELECT COUNT(*) FROM (SELECT id FROM iceberg.ns.deleted LIMIT 5 OFFSET 4)",
+        "SELECT COUNT(*), SUM(id) FROM iceberg.ns.retry_deleted WHERE id % 7 = 0",
+        "SELECT id FROM iceberg.ns.retry_dv_deleted ORDER BY id LIMIT 3 OFFSET 4090",
+        "SELECT COUNT(*) FROM (SELECT id FROM iceberg.ns.retry_deleted WHERE id > 10 LIMIT 100)",
+        "SELECT COUNT(*), SUM(a.id) FROM iceberg.ns.retry_deleted a JOIN iceberg.ns.retry_dv_deleted b ON a.id = b.id",
+    ];
+    // (limited query, the same query without its limit, limit)
+    let unordered = [
+        ("SELECT id FROM iceberg.ns.deleted LIMIT 4", "SELECT id FROM iceberg.ns.deleted", 4),
+        (
+            "SELECT id FROM iceberg.ns.deleted WHERE id % 2 = 0 LIMIT 4",
+            "SELECT id FROM iceberg.ns.deleted WHERE id % 2 = 0",
+            4,
+        ),
+        (
+            "SELECT id FROM iceberg.ns.retry_deleted WHERE id % 3 = 0 LIMIT 5 OFFSET 2",
+            "SELECT id FROM iceberg.ns.retry_deleted WHERE id % 3 = 0",
+            5,
+        ),
+    ];
+    let ids = |batches: &[RecordBatch]| {
+        batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec())
+            .collect::<Vec<_>>()
+    };
+    for mode in [GpuExecutionMode::NativeRequired, GpuExecutionMode::NativePreferred] {
+        let (backend, ctx) = session(mode);
+        warehouse.register(&ctx).await;
+        for sql in exact {
+            let expected = sorted_text(&cpu.sql(sql).await.unwrap().collect().await.unwrap());
+            assert_eq!(sorted_text(&collect_native(&backend, &ctx, sql).await), expected, "{mode}: {sql}");
+        }
+        for (sql, unlimited, limit) in unordered {
+            let kept = ids(&cpu.sql(unlimited).await.unwrap().collect().await.unwrap());
+            let actual = ids(&collect_native(&backend, &ctx, sql).await);
+            assert_eq!(actual.len(), limit, "{mode}: {sql}");
+            assert!(actual.iter().all(|id| kept.contains(id)), "{mode}: {sql} returned {actual:?}");
+        }
+        backend.close_and_wait(Duration::from_secs(10)).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn position_deletes_keep_file_offsets_across_chunks_and_scan_limits() {
     let warehouse = Warehouse::new().await;
@@ -325,23 +387,25 @@ async fn position_deletes_stream_a_file_larger_than_the_grant() {
     // last rows sit at output positions 0 and 65,535 of its chunk.
     let (middle, tail) = (10 * STREAMED_ROWS_PER_GROUP, 30 * STREAMED_ROWS_PER_GROUP);
     let in_middle_or_tail = |id: i64| (middle..middle + STREAMED_ROWS_PER_GROUP).contains(&id) || id >= tail;
-    // Each chunk uploads the frame positions of the deleted rows it decoded.
+    // Each chunk uploads the part of the file bitmap its row groups cover.
+    // Groups 0 to 3 each fill one 8 KiB bitmap container; group 10 is one
+    // run. A chunk adds at most 64 bytes of headers.
     let deleted_outside_group_20 =
         rows.clone().filter(|&id| streamed_row_is_deleted(id) && id / STREAMED_ROWS_PER_GROUP != 20).count();
     let deleted_in_group_10 = STREAMED_ROWS_PER_GROUP as usize - 2;
     let cases = [
-        ("SELECT SUM(id) FROM @".to_string(), survivors().sum::<i64>(), 31, deleted_outside_group_20),
+        ("SELECT SUM(id) FROM @".to_string(), survivors().sum::<i64>(), 31, (deleted_outside_group_20, 4)),
         (
             "SELECT COUNT(*) FROM @ WHERE id > 7".to_string(),
             survivors().filter(|&id| id > 7).count() as i64,
             31,
-            deleted_outside_group_20,
+            (deleted_outside_group_20, 4),
         ),
         (
             format!("SELECT SUM(id) FROM @ WHERE id < {upper}"),
             survivors().filter(|&id| id < upper).sum(),
             20,
-            deleted_outside_group_20,
+            (deleted_outside_group_20, 4),
         ),
         (
             format!(
@@ -350,12 +414,12 @@ async fn position_deletes_stream_a_file_larger_than_the_grant() {
             ),
             survivors().filter(|&id| in_middle_or_tail(id)).sum(),
             3,
-            deleted_in_group_10,
+            (deleted_in_group_10, 0),
         ),
     ];
     // The Parquet deletes and the dense deletion vector name the same rows.
     let tables = ["iceberg.ns.streamed_deleted", "iceberg.ns.streamed_dv_deleted"];
-    for (table, (sql, expected, row_groups, uploaded_positions)) in
+    for (table, (sql, expected, row_groups, (uploaded_rows, dense_containers))) in
         tables.into_iter().flat_map(|table| cases.clone().map(|case| (table, case)))
     {
         let sql = sql.replace('@', table);
@@ -372,8 +436,11 @@ async fn position_deletes_stream_a_file_larger_than_the_grant() {
         assert!(metric("source_chunks_committed") > 1, "{sql}");
         // Only the one-row aggregate result leaves the device.
         assert_eq!(metric("device_to_host_materialized_rows"), 1, "{sql}");
-        assert_eq!(metric("host_to_device_uploaded_rows"), uploaded_positions, "{sql}");
-        assert_eq!(metric("host_to_device_uploaded_bytes"), 4 * uploaded_positions, "{sql}");
+        assert_eq!(metric("host_to_device_uploaded_rows"), uploaded_rows, "{sql}");
+        let uploaded_bytes = metric("host_to_device_uploaded_bytes");
+        let chunks = metric("source_chunks_committed");
+        let containers = dense_containers * 8192;
+        assert!((containers..=containers + 64 * chunks).contains(&uploaded_bytes), "{sql}: {uploaded_bytes}");
         let rows = concat_batches(&batches[0].schema(), &batches).unwrap();
         let actual = rows.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
         assert_eq!(actual, &Int64Array::from(vec![expected]), "{sql}");

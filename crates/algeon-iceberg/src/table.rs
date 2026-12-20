@@ -12,7 +12,7 @@ use std::{
 
 use algeon::{
     error::{Error, ErrorCode, Result},
-    native_exec::{S3SourceStorageProfile, cache_remote_parquet_footer, cached_remote_parquet_footer},
+    native_exec::{ExcludedRows, S3SourceStorageProfile, cache_remote_parquet_footer, cached_remote_parquet_footer},
 };
 use async_trait::async_trait;
 use datafusion::{
@@ -49,6 +49,7 @@ use parquet::{
         metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder},
     },
 };
+use roaring::RoaringTreemap;
 use tokio::sync::OnceCell;
 
 use self::equality::EqualityDeletes;
@@ -265,8 +266,9 @@ impl IcebergTableProvider {
         let scan_schema = equality.as_ref().map_or_else(|| Arc::clone(&projected_schema), EqualityDeletes::data_schema);
         let read_fields =
             equality.as_ref().map_or_else(|| projected_schema.fields().clone(), EqualityDeletes::read_fields);
-        let files = stream::iter(located)
-            .map(|(task, path)| {
+        let file_count = located.len();
+        let files = stream::iter(located.into_iter().enumerate())
+            .map(|(ordinal, (task, path))| {
                 let store = Arc::clone(&store);
                 let store_url = &store_url;
                 let metadata_cache = Arc::clone(&metadata_cache);
@@ -275,7 +277,7 @@ impl IcebergTableProvider {
                 let equality = equality.as_ref();
                 let positions = deletes.remove(task.data_file_path());
                 async move {
-                    let (physical, mut binding, mut file) = context
+                    let mut scan = context
                         .partitioned_file(
                             &store,
                             store_url,
@@ -289,15 +291,28 @@ impl IcebergTableProvider {
                         )
                         .await?;
                     if let Some(equality) = equality {
-                        equality.add_data_constants(task.data_file_path(), &mut binding, &mut file);
+                        equality.add_data_constants(task.data_file_path(), &mut scan.binding, &mut scan.file);
                     }
-                    Ok((physical, binding, file))
+                    if scan.excluded.is_some() {
+                        let bound = u32::try_from(ordinal)
+                            .is_ok_and(|ordinal| deletes::add_row_identity(&mut scan.binding, &mut scan.file, ordinal));
+                        if !bound {
+                            return Err(context
+                                .rejection(
+                                    UnsupportedReason::DeleteFiles,
+                                    "the scan cannot bind the hidden row identity of a file with position deletes",
+                                )
+                                .with_fact("path", task.data_file_path())
+                                .into());
+                        }
+                    }
+                    Ok((ordinal, scan))
                 }
             })
             .buffered(FOOTER_FETCH_CONCURRENCY);
         // A scan limit below the anti-joins could stop at deleted rows.
         let scan_limit = if equality.is_some() { None } else { limit };
-        let data = union_scan(state, &store_url, files, &scan_schema, scan_limit).await?;
+        let data = union_scan(state, &store_url, files, file_count, &scan_schema, scan_limit).await?;
         match equality {
             None => Ok(data),
             Some(equality) => {
@@ -315,29 +330,44 @@ impl IcebergTableProvider {
     }
 }
 
+/// One data file of the scan: its physical Parquet fields, column binding,
+/// DataFusion file and the rows its position deletes remove.
+struct ScanFile {
+    physical: Fields,
+    binding: BoundProjection,
+    file: PartitionedFile,
+    excluded: Option<ExcludedRows>,
+}
+
 /// Scans `files` as one `ParquetSource` per physical layout and column
-/// binding, under a union when there is more than one layout.
+/// binding, under a union when there is more than one layout. Files with
+/// position deletes bind two more hidden columns, so they form layouts of
+/// their own and files without deletes keep the plain scan.
 async fn union_scan(
     state: &dyn Session,
     store_url: &ObjectStoreUrl,
-    files: impl Stream<Item = DataFusionResult<(Fields, BoundProjection, PartitionedFile)>>,
+    files: impl Stream<Item = DataFusionResult<(usize, ScanFile)>>,
+    file_count: usize,
     schema: &ArrowSchemaRef,
     limit: Option<usize>,
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     let mut files = pin!(files);
     let mut layouts = HashMap::new();
     let mut groups = Vec::new();
-    while let Some((physical, binding, file)) = files.try_next().await? {
-        let key = (physical, binding.indices.clone(), binding.schema.table_partition_cols().clone());
+    let mut excluded = vec![None; file_count];
+    while let Some((ordinal, scan)) = files.try_next().await? {
+        let key = (scan.physical, scan.binding.indices.clone(), scan.binding.schema.table_partition_cols().clone());
         let index = *layouts.entry(key).or_insert_with(|| {
-            groups.push((binding, Vec::new()));
+            groups.push((scan.binding, Vec::new()));
             groups.len() - 1
         });
-        groups[index].1.push(file);
+        groups[index].1.push(scan.file);
+        excluded[ordinal] = scan.excluded;
     }
+    let excluded: Arc<[Option<ExcludedRows>]> = excluded.into();
     let mut inputs = Vec::with_capacity(groups.len());
     for (binding, files) in groups {
-        inputs.push(parquet_scan(state, store_url.clone(), binding, files, schema, limit).await?);
+        inputs.push(parquet_scan(state, store_url.clone(), binding, files, schema, limit, &excluded).await?);
     }
     UnionExec::try_new(inputs)
 }
@@ -349,7 +379,12 @@ async fn parquet_scan(
     files: Vec<PartitionedFile>,
     projected_schema: &ArrowSchemaRef,
     limit: Option<usize>,
+    excluded: &Arc<[Option<ExcludedRows>]>,
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    // Only files with position deletes bind a virtual column: the row number
+    // the filter above the scan reads. A limit must wait for that filter.
+    let has_row_identity = !binding.schema.virtual_columns().is_empty();
+    let limit = if has_row_identity { None } else { limit };
     let format = ParquetFormat::default().with_options(state.table_options().parquet.clone());
     // Statistics are merged per file group and for the whole scan, as
     // `ListingTable` reports them, so join planning sees the same figures for
@@ -377,6 +412,9 @@ async fn parquet_scan(
         .with_limit(limit)
         .build();
     let mut input = format.create_physical_plan(state, config).await?;
+    if has_row_identity {
+        input = deletes::filter_excluded_rows(input, Arc::clone(excluded))?;
+    }
     let schema = input.schema();
     if &schema != projected_schema {
         let aliases = projected_schema.fields().iter().enumerate().map(|(index, field)| {
@@ -482,8 +520,8 @@ impl ScanContext<'_> {
         task: &FileScanTask,
         path: ObjectPath,
         projected: &Fields,
-        positions: Option<Vec<usize>>,
-    ) -> DataFusionResult<(Fields, BoundProjection, PartitionedFile)> {
+        positions: Option<RoaringTreemap>,
+    ) -> DataFusionResult<ScanFile> {
         let (object, footer) = self
             .fetch_object_and_footer(
                 store,
@@ -527,18 +565,27 @@ impl ScanContext<'_> {
             })?;
         let mut file =
             PartitionedFile::new_from_meta(object).with_partition_values(std::mem::take(&mut bound.constants));
+        let mut excluded = None;
         let statistics = if let Some(positions) = positions {
-            let (plan, visible) = deletes::access_plan(positions, &footer)?;
-            file = file.with_extension(plan);
+            let (plan, visible) = deletes::access_plan(&positions, &footer)?;
+            if let Some(plan) = plan {
+                file = file.with_extension(plan);
+            }
+            excluded = ExcludedRows::from_bitmap(positions);
             // Deleted rows may contain extrema or nulls. Only cardinality
-            // is exact after the file's positions have been deduplicated.
+            // is exact for a set of positions.
             row_count_statistics(Some(visible), bound.schema.file_schema())
         } else if collect_statistics {
             DFParquetMetadata::statistics_from_parquet_metadata(&footer, bound.schema.file_schema())?
         } else {
             row_count_statistics(task.record_count(), bound.schema.file_schema())
         };
-        Ok((file_schema.fields, bound, file.with_statistics(Arc::new(statistics))))
+        Ok(ScanFile {
+            physical: file_schema.fields,
+            binding: bound,
+            file: file.with_statistics(Arc::new(statistics)),
+            excluded,
+        })
     }
 
     /// Resolves `(ObjectMeta, ParquetMetaData)` for an immutable Iceberg data

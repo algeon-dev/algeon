@@ -45,7 +45,7 @@ use iceberg::{
 };
 use parquet::arrow::parquet_to_arrow_schema;
 
-use super::{FOOTER_FETCH_CONCURRENCY, ScanContext, row_count_statistics, split_location, union_scan};
+use super::{FOOTER_FETCH_CONCURRENCY, ScanContext, ScanFile, row_count_statistics, split_location, union_scan};
 use crate::{
     binding::{BoundProjection, FileBinding},
     error::UnsupportedReason,
@@ -346,9 +346,16 @@ impl EqualityDeletes {
         // Collected first: a mapping closure in the stream type would make
         // the `async_trait` scan future fail its higher-ranked `Send` check.
         let reads =
-            group.files.iter().map(|file| self.bound_delete_file(inputs, group, file, keys)).collect::<Vec<_>>();
+            group
+                .files
+                .iter()
+                .enumerate()
+                .map(|(ordinal, file)| async move {
+                    Ok((ordinal, self.bound_delete_file(inputs, group, file, keys).await?))
+                })
+                .collect::<Vec<_>>();
         let files = stream::iter(reads).buffered(FOOTER_FETCH_CONCURRENCY);
-        union_scan(inputs.state, inputs.store_url, files, &schema, None).await
+        union_scan(inputs.state, inputs.store_url, files, group.files.len(), &schema, None).await
     }
 
     /// [`Self::delete_file`] with the sequence number and scope that
@@ -359,12 +366,12 @@ impl EqualityDeletes {
         group: &DeleteGroup,
         file: &DeleteFile,
         keys: &Fields,
-    ) -> DataFusionResult<(Fields, BoundProjection, PartitionedFile)> {
+    ) -> DataFusionResult<ScanFile> {
         let (physical, mut binding, mut scan_file) = self.delete_file(inputs, &file.delete, keys).await?;
         let sequence = group.sequenced.then(|| (Arc::clone(&self.delete_sequence), file.sequence));
         let scope = self.scope.iter().filter(|_| group.scoped).map(|field| (Arc::clone(field), file.scope));
         append_constants(&mut binding, &mut scan_file, sequence.into_iter().chain(scope));
-        Ok((physical, binding, scan_file))
+        Ok(ScanFile { physical, binding, file: scan_file, excluded: None })
     }
 
     /// Binds one delete file's key columns by field id. Every key must be a

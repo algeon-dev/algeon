@@ -293,10 +293,13 @@ offset and length in the manifest. Its length prefix, magic, checksum and
 bitmap must be valid, its cardinality must equal the manifest record count,
 and its positions must lie inside the data file. For affected files, the
 scan reports the exact surviving row count and discards pre-delete column
-statistics. Both CPU and GPU scans apply the positions before SQL filters
-and limits. Native execution removes deleted rows from each decoded chunk on
-the device, so a partially deleted file streams through the attempt's
-device memory grant chunk by chunk like any other file.
+statistics. A row group whose rows are all deleted is not read. The
+positions of each file stay a compressed bitmap from planning through
+execution, and both CPU and GPU scans apply them before SQL filters and
+limits. Native execution removes deleted rows from each decoded chunk on the
+device, so a partially deleted file streams through the attempt's device
+memory grant chunk by chunk like any other file. See
+[Excluded rows](../design/native-lowering.mdx#excluded-rows).
 
 Parquet equality deletes whose keys are top-level `int`, `long` or `string`
 columns become hash anti-joins above the data scan: one per key set for
