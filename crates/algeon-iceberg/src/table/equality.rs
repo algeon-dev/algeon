@@ -41,7 +41,7 @@ use datafusion::{
 use futures::{StreamExt, stream};
 use iceberg::{
     scan::{FileScanTask, FileScanTaskDeleteFile},
-    spec::{PrimitiveType, SchemaRef as IcebergSchemaRef, Struct, TableMetadata, Type},
+    spec::{DataContentType, PrimitiveType, SchemaRef as IcebergSchemaRef, Struct, TableMetadata, Type},
 };
 use parquet::arrow::parquet_to_arrow_schema;
 
@@ -118,7 +118,8 @@ impl EqualityDeletes {
     ) -> Result<Option<Self>> {
         let mut deletes = BTreeMap::<&str, (&FileScanTaskDeleteFile, HashSet<&str>)>::new();
         for (task, _) in tasks {
-            for delete in task.deletes().iter().filter(|delete| delete.equality_ids().is_some()) {
+            for delete in task.deletes().iter().filter(|delete| delete.file_type() == DataContentType::EqualityDeletes)
+            {
                 deletes
                     .entry(delete.file_path())
                     .or_insert_with(|| (delete, HashSet::new()))
@@ -155,6 +156,9 @@ impl EqualityDeletes {
             let mut keys = delete.equality_ids().unwrap_or_default().to_vec();
             keys.sort_unstable();
             keys.dedup();
+            if keys.is_empty() {
+                return Err(reject("an equality delete file has no equality field ids"));
+            }
             for &id in &keys {
                 let field = current.as_struct().fields().iter().find(|field| field.id == id);
                 let comparable = field.is_some_and(|field| {
@@ -423,7 +427,10 @@ fn column_pair(name: &str, left: usize, right: usize) -> (Arc<dyn PhysicalExpr>,
 }
 
 /// Appends per-file `Int64` constant columns after the binding's partition
-/// columns.
+/// columns. Each constant takes a name distinct from the file's physical and
+/// partition columns so DataFusion's name-based partition substitution cannot
+/// shadow a renamed physical column; `parquet_scan` restores the canonical
+/// hidden name by position.
 fn append_constants(
     binding: &mut BoundProjection,
     file: &mut PartitionedFile,
@@ -432,9 +439,52 @@ fn append_constants(
     let file_schema = Arc::clone(binding.schema.file_schema());
     let mut columns = binding.schema.table_partition_cols().to_vec();
     for (field, value) in constants {
+        let mut name = field.name().clone();
+        while file_schema.fields().iter().chain(&columns).any(|existing| existing.name() == &name) {
+            name.push('_');
+        }
+        let field = if name == *field.name() { field } else { Arc::new(field.as_ref().clone().with_name(name)) };
         binding.indices.push(file_schema.fields().len() + columns.len());
         columns.push(field);
         file.partition_values.push(ScalarValue::Int64(Some(value)));
     }
     binding.schema = TableSchema::builder(file_schema).with_table_partition_cols(columns).build();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::{
+        arrow::datatypes::{DataType, Field, Schema},
+        common::ScalarValue,
+        datasource::{listing::PartitionedFile, table_schema::TableSchema},
+    };
+
+    use super::append_constants;
+    use crate::binding::BoundProjection;
+
+    #[test]
+    fn append_constants_disambiguates_colliding_physical_column_names() {
+        let file_schema = Arc::new(Schema::new(vec![
+            Field::new("_iceberg_data_sequence", DataType::Int64, false),
+            Field::new("_iceberg_delete_scope", DataType::Utf8, true),
+        ]));
+        let mut binding =
+            BoundProjection { schema: TableSchema::from(file_schema), indices: vec![0, 1], constants: Vec::new() };
+        let mut file = PartitionedFile::new("part-0.parquet", 10);
+        append_constants(
+            &mut binding,
+            &mut file,
+            [
+                (Arc::new(Field::new("_iceberg_data_sequence", DataType::Int64, false)), 7),
+                (Arc::new(Field::new("_iceberg_delete_scope", DataType::Int64, false)), 3),
+            ],
+        );
+        let partition_names: Vec<_> =
+            binding.schema.table_partition_cols().iter().map(|field| field.name().as_str()).collect();
+        assert_eq!(partition_names, ["_iceberg_data_sequence_", "_iceberg_delete_scope_"]);
+        assert_eq!(binding.indices, [0, 1, 2, 3]);
+        assert_eq!(file.partition_values, [ScalarValue::Int64(Some(7)), ScalarValue::Int64(Some(3))]);
+    }
 }

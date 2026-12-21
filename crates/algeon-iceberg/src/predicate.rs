@@ -146,8 +146,8 @@ fn scalar_to_datum(value: &ScalarValue, column_type: Option<&PrimitiveType>) -> 
         ScalarValue::Int16(Some(value)) => Some(Datum::int(i32::from(*value))),
         ScalarValue::Int32(Some(value)) => Some(Datum::int(*value)),
         ScalarValue::Int64(Some(value)) => Some(Datum::long(*value)),
-        ScalarValue::Float32(Some(value)) => Some(Datum::float(*value)),
-        ScalarValue::Float64(Some(value)) => Some(Datum::double(*value)),
+        ScalarValue::Float32(Some(value)) if !value.is_nan() => Some(Datum::float(*value)),
+        ScalarValue::Float64(Some(value)) if !value.is_nan() => Some(Datum::double(*value)),
         ScalarValue::Utf8(Some(value)) | ScalarValue::LargeUtf8(Some(value)) | ScalarValue::Utf8View(Some(value)) => {
             Some(Datum::string(value))
         },
@@ -325,5 +325,13 @@ mod tests {
         assert!(convert(like("a#b%", false, Some('#'), false)).is_none());
         assert!(convert(like("ab%", false, None, true)).is_none());
         assert!(convert(col("id").like(lit("1%"))).is_none());
+    }
+
+    #[test]
+    fn nan_float_literals_do_not_convert() {
+        assert!(convert(col("id").eq(lit(f64::NAN))).is_none());
+        assert!(convert(col("id").eq(lit(f32::NAN))).is_none());
+        assert!(convert(col("id").in_list(vec![lit(1.0_f64), lit(f64::NAN)], false)).is_none());
+        assert!(convert(col("id").in_list(vec![lit(1.0_f32), lit(f32::NAN)], true)).is_none());
     }
 }

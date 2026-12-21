@@ -113,6 +113,9 @@ pub(super) async fn load(
             let mut positions = HashMap::new();
             let size = object_meta(&store, &blobs[0].1).await?.size;
             for (target, delete) in &blobs {
+                if delete.file_size_in_bytes().is_some_and(|expected| expected != size) {
+                    return Err(read_error());
+                }
                 read_vector(&store, delete, size, target, &mut positions).await?;
             }
             Ok(positions)

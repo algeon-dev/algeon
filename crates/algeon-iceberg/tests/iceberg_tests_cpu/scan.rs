@@ -45,8 +45,8 @@ use tokio::{
 };
 
 use crate::support::{
-    Warehouse, data_file, delete_cases, file_scan, people_arrow_schema, people_batch, people_schema, plan, sorted_ids,
-    write_parquet, write_parquet_bytes, write_people,
+    Warehouse, data_file, delete_cases, field_with_id, file_scan, people_arrow_schema, people_batch, people_schema,
+    plan, sorted_ids, write_parquet, write_parquet_bytes, write_people,
 };
 
 fn long_schema(columns: &[(i32, &str)]) -> IcebergSchema {
@@ -666,4 +666,54 @@ async fn cancelling_a_delete_read_releases_the_request_and_replans_from_scratch(
     .await
     .expect("the cancelled delete read keeps its request");
     assert_eq!(sorted_ids(&ctx, sql).await, [1, 2, 3, 4, 6, 7, 101, 102, 103, 104, 106, 107]);
+}
+
+/// Avro manifest writers can encode an unset `equality_ids` field on a
+/// position delete entry as an empty array (`Some([])`). Such a file must
+/// apply only as a position delete, never as an empty-key equality delete.
+#[tokio::test]
+async fn position_delete_with_empty_equality_ids_only_deletes_named_positions() {
+    use arrow::array::StringArray;
+    use iceberg::spec::{DataContentType, Literal, Struct, Transform, UnboundPartitionField, UnboundPartitionSpec};
+
+    let warehouse = Warehouse::new().await;
+    let year = UnboundPartitionField::builder()
+        .source_ids(vec![3])
+        .name("year".to_string())
+        .transform(Transform::Identity)
+        .build()
+        .unwrap();
+    let spec = UnboundPartitionSpec::builder().add_partition_field(year).unwrap().build();
+    let table = warehouse.create_table("pos_empty_eq_base", people_schema(), Some(spec), HashMap::new()).await;
+    let spec_id = table.metadata().default_partition_spec_id();
+    let partition = Struct::from_iter([Some(Literal::int(2000))]);
+    let data_path = warehouse.local_path("pos-empty-eq-data.parquet");
+    let data_batch = people_batch(&people_arrow_schema(Some([1, 2, 3])), &[10, 11, 12, 13]);
+    let data_size = write_parquet(data_path.as_ref(), &data_batch);
+    let data_location = format!("file://{data_path}");
+    let mut data_builder = data_file(&data_location, data_size, 4);
+    data_builder.partition(partition.clone()).partition_spec_id(spec_id);
+    let table = warehouse.append(&table, vec![data_builder.build().unwrap()]).await;
+
+    let delete_schema = Arc::new(ArrowSchema::new(vec![
+        field_with_id("file_path", DataType::Utf8, false, 2_147_483_546),
+        field_with_id("pos", DataType::Int64, false, 2_147_483_545),
+    ]));
+    let delete_batch = RecordBatch::try_new(
+        delete_schema,
+        vec![Arc::new(StringArray::from(vec![data_location.as_str()])), Arc::new(Int64Array::from(vec![1]))],
+    )
+    .unwrap();
+    let delete_path = warehouse.local_path("pos-empty-eq-del.parquet");
+    let delete_size = write_parquet(delete_path.as_ref(), &delete_batch);
+    let mut delete_builder = data_file(&format!("file://{delete_path}"), delete_size, 1);
+    delete_builder
+        .content(DataContentType::PositionDeletes)
+        .partition(partition)
+        .partition_spec_id(spec_id)
+        .equality_ids(Some(Vec::new()));
+    warehouse.commit_deletes(&table, "pos_empty_eq", vec![delete_builder.build().unwrap()]).await;
+
+    let ctx = warehouse.session().await;
+    assert_eq!(sorted_ids(&ctx, "SELECT id FROM iceberg.ns.pos_empty_eq").await, [10, 12, 13]);
 }

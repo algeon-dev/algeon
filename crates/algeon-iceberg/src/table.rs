@@ -260,7 +260,20 @@ impl IcebergTableProvider {
         let metadata_size_hint = state.table_options().parquet.global.metadata_size_hint;
         let collect_statistics = state.config().collect_statistics();
         let equality = EqualityDeletes::plan(&context, metadata, &located, &self.schema, &projected_schema)?;
-        let mut deletes = deletes::load(&store, &located).await?;
+        let located = {
+            let deletes = deletes::load(&store, &located)
+                .await?
+                .into_iter()
+                .map(|(path, bitmap)| (path, Arc::new(bitmap)))
+                .collect::<HashMap<_, _>>();
+            located
+                .into_iter()
+                .map(|(task, path)| {
+                    let positions = deletes.get(task.data_file_path()).cloned();
+                    (task, path, positions)
+                })
+                .collect::<Vec<_>>()
+        };
         // Equality keys the query does not project are read and dropped after
         // the anti-joins, which also need each file's sequence and scope.
         let scan_schema = equality.as_ref().map_or_else(|| Arc::clone(&projected_schema), EqualityDeletes::data_schema);
@@ -268,14 +281,13 @@ impl IcebergTableProvider {
             equality.as_ref().map_or_else(|| projected_schema.fields().clone(), EqualityDeletes::read_fields);
         let file_count = located.len();
         let files = stream::iter(located.into_iter().enumerate())
-            .map(|(ordinal, (task, path))| {
+            .map(|(ordinal, (task, path, positions))| {
                 let store = Arc::clone(&store);
                 let store_url = &store_url;
                 let metadata_cache = Arc::clone(&metadata_cache);
                 let context = &context;
                 let read_fields = &read_fields;
                 let equality = equality.as_ref();
-                let positions = deletes.remove(task.data_file_path());
                 async move {
                     let mut scan = context
                         .partitioned_file(
@@ -520,7 +532,7 @@ impl ScanContext<'_> {
         task: &FileScanTask,
         path: ObjectPath,
         projected: &Fields,
-        positions: Option<RoaringTreemap>,
+        positions: Option<Arc<RoaringTreemap>>,
     ) -> DataFusionResult<ScanFile> {
         let (object, footer) = self
             .fetch_object_and_footer(
@@ -571,7 +583,7 @@ impl ScanContext<'_> {
             if let Some(plan) = plan {
                 file = file.with_extension(plan);
             }
-            excluded = ExcludedRows::from_bitmap(positions);
+            excluded = ExcludedRows::from_bitmap(Arc::unwrap_or_clone(positions));
             // Deleted rows may contain extrema or nulls. Only cardinality
             // is exact for a set of positions.
             row_count_statistics(Some(visible), bound.schema.file_schema())
