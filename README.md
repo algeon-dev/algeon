@@ -155,7 +155,7 @@ on the Flight SQL server.
 
 `GROUP BY` queries can [spill to host memory](https://algeon.dev/design/admission#host-spill)
 when GPU memory runs short. Set
-[`host_spill_limit_bytes`](https://algeon.dev/reference/server-configuration)
+[`host_spill_limit_bytes`](https://algeon.dev/integration/configuration#admission)
 to enable it. Joins, sorts and GPU table functions do not spill yet, and
 nothing spills to disk.
 
