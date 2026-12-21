@@ -10,6 +10,7 @@ use crate::exec::{
         BoundedExecutionAttempt, GpuDataFrame, ResidentGpuFrame, attach_budget_token_failure_facts,
         compiled::{
             ResidentFrameStreamPayload,
+            frame_stream::chained_source_streams_frame_stream,
             helpers::{invalid, plan_node},
             resource::CompiledGpuResourcePayload,
         },
@@ -65,7 +66,13 @@ impl CompiledGpuTaskExecutor<'_> {
             {
                 Ok(CompiledGpuResourcePayload::JoinLeafLocalParquetSource(stream.clone()))
             },
+            CompiledGpuResourcePayload::SourceStreamUnion(streams)
+                if sharing == ResourceSharing::IndependentCursorStream =>
+            {
+                Ok(CompiledGpuResourcePayload::SourceStreamUnion(streams.clone()))
+            },
             CompiledGpuResourcePayload::JoinLeafLocalParquetSource(_)
+            | CompiledGpuResourcePayload::SourceStreamUnion(_)
             | CompiledGpuResourcePayload::PendingJoinLeafLocalParquetSource(_) => Err(shared_input_error(
                 "compiled shared resource holds a deferred source read its consumers may not replay",
                 task,
@@ -132,6 +139,22 @@ impl CompiledGpuTaskExecutor<'_> {
                 let stream = self.apply_dynamic_filters_to_source_stream(*stream)?;
                 materialize_bounded_join_leaf_local_parquet_source_stream(&mut self.execution, stream)
                     .map(CompiledGpuResource::new)
+            },
+            CompiledGpuResourcePayload::SourceStreamUnion(streams) if form != ResidentDataForm::SourceStream => {
+                let node_id = plan_node(task)?;
+                let num_columns = self.plan.node(node_id).map_or(0, |node| node.output_schema().fields().len());
+                let streams = streams
+                    .into_iter()
+                    .map(|stream| self.apply_dynamic_filters_to_source_stream(stream))
+                    .collect::<Result<Vec<_>>>()?;
+                let stream = chained_source_streams_frame_stream(streams, num_columns);
+                if form == ResidentDataForm::Frame {
+                    self.settle_unary_frame_stream(node_id, stream).map(CompiledGpuResource::new)
+                } else if sharing == ResourceSharing::SharedImmutableFrame {
+                    stream.into_remaining_frames_owned(&mut self.execution).map(CompiledGpuResource::frame_stream)
+                } else {
+                    Ok(CompiledGpuResource::frame_stream_payload(stream))
+                }
             },
             CompiledGpuResourcePayload::PendingJoinLeafLocalParquetSource(prefetch)
                 if form != ResidentDataForm::SourceStream || sharing != ResourceSharing::SingleConsume =>

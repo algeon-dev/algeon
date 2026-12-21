@@ -121,7 +121,7 @@ against extracted packages, see [Building for an Application](../build/rust-depe
 ```toml
 [package]
 name = "orders"
-version = "0.1.0"
+version = "0.0.0"
 edition = "2024"
 
 [dependencies]
@@ -143,55 +143,6 @@ export ALGEON_NATIVE_DIR="$(cd ../algeon/target/native && pwd)"
 export LD_LIBRARY_PATH="$ALGEON_NATIVE_DIR/cudf-install/lib"
 cargo run
 ```
-
-### Migrate from `algeon-datafusion` {/* #migrate-from-algeon-datafusion */}
-
-Replace the `algeon-datafusion` dependency key with `algeon` using
-the path above. Update any feature forwarding, such as
-`algeon-datafusion/cuvs` to `algeon/cuvs`. Use DataFusion 56 and build the
-native libraries from the same checkout as the Rust crate.
-
-Change Rust imports from `algeon_datafusion` to `algeon` and use these
-type names:
-
-| Previous type | Type in `algeon` |
-| --- | --- |
-| `AlgeonGpuBackend` | `GpuBackend` |
-| `AlgeonGpuBackendBuilder` | `GpuBackendBuilder` |
-| `AlgeonGpuDeviceConfig` | `GpuDeviceConfig` |
-| `AlgeonGpuDeviceProfile` | `GpuDeviceProfile` |
-| `AlgeonGpuDeviceInstallationBounds` | `GpuDeviceInstallationBounds` |
-| `AlgeonGpuQueuePolicy` | `GpuQueuePolicy` |
-| `AlgeonGpuExecutionMode` | `GpuExecutionMode` |
-| `AlgeonNativeExecutionConfig` | `NativeExecutionConfig` |
-| `AlgeonNativeOptimizerConfig` | `NativeOptimizerConfig` |
-| `AlgeonAttempt` | `QueryAttempt` |
-| `RuntimeTerminalOutcome` | `AttemptOutcome` |
-
-Update calls that use the previous builder and attempt methods.
-
-| Previous call | Call in `algeon` |
-| --- | --- |
-| `builder.with_exclusive_device(0)` | `builder.add_exclusive_device(0)` |
-| `builder.devices(devices)` | `builder.with_devices(devices)` |
-| `builder.queue_policy(policy)` | `builder.with_queue_policy(policy)` |
-| `builder.with_optimizer_config(config)` | Set `with_execution_mode`, `with_native_execution_config`, and `with_native_optimizer_options` separately. |
-| `optimizer_config.with_statistical_aggregate_execution_mode(mode)` | Set the mode on `NativeExecutionConfig` before passing it to `with_native_execution_config`. |
-| `backend.backend_metrics_snapshot()` | `backend.metrics_snapshot()` |
-| `query.with_options(options)` | Set the query ID, trace context, deadline, GPU memory cap, and observation policy on `Query` as needed. |
-| `AttemptOptions { ... }` | Start with `AttemptOptions::default()` and call the same setters on the options. |
-| `backend.begin_attempt_with_query_cap_bytes(options, bytes)` | `backend.begin_attempt(options.with_query_cap_bytes(bytes))` |
-| `attempt.sql(&ctx, sql)` | `attempt.execute_sql(&ctx, sql)` |
-| `builder.try_with_cuml_sql()` or `builder.try_with_cuml_sql_config(config)` | `builder.try_with_cuml_sql(CumlSqlConfig::default())` or `builder.try_with_cuml_sql(config)` |
-
-`GpuBackendBuilder::validate()` now borrows the builder, so you can call
-`build()` afterward. Import `AttemptDisposition`, `AttemptOutcome`,
-`QueryAttemptReport`, `GpuQueuePolicy`, and `GpuDeviceMemoryLimit` from the
-crate root or their respective modules.
-
-The [0.1.1 application guide](https://github.com/algeon-dev/algeon/blob/b665b001d969b77805af533347e7032730223020/website/docs/build/rust-dependency.md)
-pairs the released `algeon-datafusion` 0.1.1 package with DataFusion 55.1
-and native libraries built from `v0.1.1`.
 
 ## Share one backend {/* #build-one-backend */}
 

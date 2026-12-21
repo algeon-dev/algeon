@@ -39,24 +39,25 @@ use crate::{
     },
 };
 
-pub(super) fn accumulate_source(
+pub(super) fn accumulate_sources(
     execution: &mut BoundedExecutionAttempt<'_>,
     target: &Arc<AggregateTarget>,
-    stream: BoundedJoinLeafLocalParquetSourceStream,
+    streams: Vec<BoundedJoinLeafLocalParquetSourceStream>,
     dispatch: &AggregateLaneDispatch,
     topk: Option<&SourceAggregateTopK<'_>>,
     preserve_output_stream: bool,
 ) -> Result<CompiledGpuResource> {
-    let planned_chunks = stream.chunk_count() as u64;
+    let planned_chunks = streams.iter().map(|stream| stream.chunk_count() as u64).sum::<u64>();
     let accumulation = AggregateAccumulation::new(execution, target)?;
-    let queue = SourceQueue::new(execution, &stream, dispatch.width())?;
+    let queue = SourceQueue::new(execution, &streams, dispatch.width())?;
     let mut run = SourceRun { queue, accumulation, committed_row_groups: 0 };
     let work = {
-        let (target, stream) = (Arc::clone(target), Arc::new(stream));
+        let (target, streams) = (Arc::clone(target), Arc::new(streams));
         move |execution: &mut BoundedExecutionAttempt<'_>, work: SourceWork| match work {
             SourceWork::Batch(batch) => {
                 let share = batch.share;
-                stage_batch(execution, &target, &stream, batch).map(|pieces| SourceOutput::Batch { pieces, share })
+                let stream = &streams[batch.stream_index];
+                stage_batch(execution, &target, stream, batch).map(|pieces| SourceOutput::Batch { pieces, share })
             },
             SourceWork::Partition(partition) => {
                 reduce_partition(execution, &target, partition).map(SourceOutput::States)
@@ -64,6 +65,7 @@ pub(super) fn accumulate_source(
         }
     };
 
+    let dispatch = dispatch.acquire_lanes()?;
     dispatch.execute_work(
         execution,
         &mut run,
@@ -82,6 +84,9 @@ pub(super) fn accumulate_source(
         work,
         SourceRun::commit,
     )?;
+    // Release lane auxiliary permits before finalization runs so downstream
+    // work or top-k steps do not hold idle lane leases past accumulation.
+    drop(dispatch);
     execution.metrics().record_source_chunk_commit_count(planned_chunks, run.committed_row_groups);
     run.accumulation.finish(execution, topk, preserve_output_stream)
 }
@@ -99,6 +104,7 @@ enum SourceWork {
 }
 
 struct BatchWork {
+    stream_index: usize,
     batch: SourceChunkBatch,
     treatment: InputTreatment,
     /// `None` while no committed piece had rows.
@@ -151,12 +157,20 @@ impl SourceRun {
         let counts = self.accumulation.counts();
         let treatment = self.accumulation.next_treatment();
         self.accumulation.refresh_next_uses();
-        let Some((batch, room)) = self.queue.next_batch(self.accumulation.stored_bytes(), treatment) else {
+        let Some((stream_index, batch, room)) = self.queue.next_batch(self.accumulation.stored_bytes(), treatment)
+        else {
             return Ok(None);
         };
         execution.evict(room.bytes, room.spare)?;
         let share = self.queue.measure.share_of(&batch.chunks);
-        Ok(Some(SourceWork::Batch(BatchWork { batch, treatment, counts, measure: self.queue.measure, share })))
+        Ok(Some(SourceWork::Batch(BatchWork {
+            stream_index,
+            batch,
+            treatment,
+            counts,
+            measure: self.queue.measure,
+            share,
+        })))
     }
 
     fn commit(&mut self, execution: &mut BoundedExecutionAttempt<'_>, output: SourceOutput) -> Result<()> {
@@ -240,9 +254,14 @@ enum InputMeasure {
 }
 
 impl InputMeasure {
-    fn of(chunks: &[SourceChunk]) -> Self {
-        planned_bytes(chunks)
-            .map_or_else(|| Self::Chunks { whole: chunks.len() as u64 }, |whole| Self::PlannedBytes { whole })
+    fn of(streams: &[BoundedJoinLeafLocalParquetSourceStream]) -> Self {
+        let mut total_bytes = Some(0u64);
+        let mut total_chunks = 0u64;
+        for stream in streams {
+            total_chunks += stream.chunks().len() as u64;
+            total_bytes = total_bytes.and_then(|acc| planned_bytes(stream.chunks()).map(|b| acc + b));
+        }
+        total_bytes.map_or_else(|| Self::Chunks { whole: total_chunks }, |whole| Self::PlannedBytes { whole })
     }
 
     fn share_of(self, chunks: &[SourceChunk]) -> InputShare {
@@ -285,10 +304,15 @@ struct Room {
 /// batch. Before a batch is dispatched, the coordinator moves the states counted as free until the
 /// batches that stay on the device, what the attempt held at the start and the working sets of all
 /// lanes, each at the size of this batch, fit the grant.
-struct SourceQueue {
+struct QueuedSourceStream {
+    stream_index: usize,
     chunks: VecDeque<SourceChunk>,
     /// Why every batch holds one chunk, when the reader cannot combine chunks.
     singleton_reason: Option<&'static str>,
+}
+
+struct SourceQueue {
+    streams: VecDeque<QueuedSourceStream>,
     measure: InputMeasure,
     policy: BoundedSourceBatchingPolicy,
     memory_policy: MemoryControlPolicy,
@@ -305,20 +329,34 @@ struct SourceQueue {
 impl SourceQueue {
     fn new(
         execution: &BoundedExecutionAttempt<'_>,
-        stream: &BoundedJoinLeafLocalParquetSourceStream,
+        streams: &[BoundedJoinLeafLocalParquetSourceStream],
         lanes: usize,
     ) -> Result<Self> {
-        let chunks = stream.chunks();
         let held = execution.context().attempt_allocation_domain_usage()?;
         let stored_bytes = execution.context().attempt_batches().usage().stored_bytes;
+        let largest_chunk_bytes = streams
+            .iter()
+            .flat_map(|stream| stream.chunks().iter())
+            .filter_map(SourceChunk::planning_bytes)
+            .max()
+            .unwrap_or(0);
+        let queued = streams
+            .iter()
+            .enumerate()
+            .filter(|(_, stream)| !stream.chunks().is_empty())
+            .map(|(stream_index, stream)| QueuedSourceStream {
+                stream_index,
+                chunks: stream.chunks().iter().cloned().collect(),
+                singleton_reason: stream.batching_disabled_reason(),
+            })
+            .collect();
         Ok(Self {
-            chunks: chunks.iter().cloned().collect(),
-            singleton_reason: stream.batching_disabled_reason(),
-            measure: InputMeasure::of(chunks),
+            streams: queued,
+            measure: InputMeasure::of(streams),
             policy: BoundedSourceBatchingPolicy::default(),
             memory_policy: execution.context().memory_control_policy(),
             lanes,
-            largest_chunk_bytes: chunks.iter().filter_map(SourceChunk::planning_bytes).max().unwrap_or(0),
+            largest_chunk_bytes,
             decoded_bytes_per_row: 0,
             staged_bytes_per_row: 0,
             held_bytes_at_start: held.map_or(0, |usage| usage.current_bytes.saturating_sub(stored_bytes)),
@@ -326,13 +364,24 @@ impl SourceQueue {
         })
     }
 
-    fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
+    fn prune_empty_front(&mut self) {
+        while self.streams.front().is_some_and(|stream| stream.chunks.is_empty()) {
+            self.streams.pop_front();
+        }
     }
 
-    /// The next batch while the attempt stores `stored`, and the room to make on the device before
-    /// it runs.
-    fn next_batch(&mut self, stored: StoredBytes, treatment: InputTreatment) -> Option<(SourceChunkBatch, Room)> {
+    fn is_empty(&self) -> bool {
+        self.streams.iter().all(|stream| stream.chunks.is_empty())
+    }
+
+    /// The next source batch while the attempt stores `stored`, and the room to make on the device
+    /// before it runs. Batches never span two distinct source streams.
+    fn next_batch(
+        &mut self,
+        stored: StoredBytes,
+        treatment: InputTreatment,
+    ) -> Option<(usize, SourceChunkBatch, Room)> {
+        self.prune_empty_front();
         let hash_partitioned = treatment != InputTreatment::Reduce;
         let max_bytes = self
             .policy
@@ -354,9 +403,11 @@ impl SourceQueue {
         if let Some(fitting_rows) = rows_within(free_bytes) {
             self.split_front_chunk(fitting_rows);
         }
-        let batch = match self.singleton_reason {
+        let front = self.streams.front_mut()?;
+        let stream_index = front.stream_index;
+        let batch = match front.singleton_reason {
             Some(reason) => {
-                let chunk = self.chunks.front()?.clone();
+                let chunk = front.chunks.front()?.clone();
                 SourceChunkBatch {
                     batch_index: 0,
                     estimated_source_read_bytes: chunk.estimated_source_read_bytes,
@@ -364,9 +415,10 @@ impl SourceQueue {
                     source_batching_reason: reason.to_string(),
                 }
             },
-            None => next_source_chunk_batch(self.chunks.make_contiguous(), Some(max_bytes), max_rows)?,
+            None => next_source_chunk_batch(front.chunks.make_contiguous(), Some(max_bytes), max_rows)?,
         };
-        self.chunks.drain(..batch.chunks.len());
+        front.chunks.drain(..batch.chunks.len());
+        self.prune_empty_front();
         let batch_index = self.batches;
         self.batches += 1;
         let batch_rows = batch.chunks.iter().map(|chunk| chunk.known_row_count).sum::<Option<u64>>();
@@ -374,12 +426,12 @@ impl SourceQueue {
             .zip(batch_rows)
             .map(|(row_bytes, rows)| rows.saturating_mul(row_bytes).saturating_mul(self.lanes as u64));
         let bytes = lanes_bytes.map_or(0, |bytes| held_bytes.saturating_add(bytes).saturating_sub(budget_bytes));
-        Some((SourceChunkBatch { batch_index, ..batch }, Room { bytes, spare }))
+        Some((stream_index, SourceChunkBatch { batch_index, ..batch }, Room { bytes, spare }))
     }
 
     /// Rows of one row group of the front chunk, at the chunk's mean.
     fn front_row_group_rows(&self) -> Option<u64> {
-        let front = self.chunks.front()?;
+        let front = self.streams.front()?.chunks.front()?;
         let row_groups = front.known_read_row_group_count()?.max(1) as u64;
         front.known_row_count.map(|rows| rows.div_ceil(row_groups))
     }
@@ -390,8 +442,9 @@ impl SourceQueue {
             (self.decoded_bytes_per_row, self.staged_bytes_per_row)
         } else {
             let (rows, bytes) = self
-                .chunks
+                .streams
                 .iter()
+                .flat_map(|stream| stream.chunks.iter())
                 .filter_map(|chunk| Some((chunk.known_row_count?, chunk.estimated_decoded_bytes?)))
                 .fold((0u64, 0u64), |(rows, bytes), chunk| (rows + chunk.0, bytes + chunk.1));
             let decoded = bytes.checked_div(rows)?.max(1);
@@ -404,15 +457,16 @@ impl SourceQueue {
     /// at the chunk's mean row-group size, or one row group each. The first part goes first. The
     /// others stay one chunk, because the parts of a chunk are never combined into one batch.
     fn split_front_chunk(&mut self, max_rows: u64) {
-        let Some(front) = self.chunks.front() else { return };
+        let Some(front_stream) = self.streams.front_mut() else { return };
+        let Some(front) = front_stream.chunks.front() else { return };
         let Some(rows) = front.known_row_count.filter(|&rows| rows > max_rows) else { return };
         let row_groups = front.row_group_indexes.len();
         let fitting = (row_groups as u128 * u128::from(max_rows) / u128::from(rows)).max(1) as usize;
         let parts = row_groups.div_ceil(fitting).max(1);
         if let Some((head, rest)) = split_chunk_at(front, row_groups.div_ceil(parts)) {
-            self.chunks.pop_front();
-            self.chunks.push_front(rest);
-            self.chunks.push_front(head);
+            front_stream.chunks.pop_front();
+            front_stream.chunks.push_front(rest);
+            front_stream.chunks.push_front(head);
             if let InputMeasure::Chunks { whole } = &mut self.measure {
                 *whole += 1;
             }

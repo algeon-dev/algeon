@@ -623,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_s3_credentials_are_reused_per_key_within_the_reuse_window() {
+    fn resolved_s3_credentials_expire_and_are_replaced_per_key() {
         let registry = SourceObjectStoreRegistry::new();
         let key = S3ObjectStoreKey {
             bucket: "bucket".to_string(),
@@ -643,6 +643,24 @@ mod tests {
         let reused = registry.recently_resolved_s3_credential(&key).expect("fresh credential is reused");
         assert!(Arc::ptr_eq(&reused, &credential));
         assert!(registry.recently_resolved_s3_credential(&other_key).is_none());
+
+        let rotated = Arc::new(AwsCredential {
+            key_id: "rotated-access-key".to_string(),
+            secret_key: "rotated-secret-key".to_string(),
+            token: Some("rotated-session-token".to_string()),
+        });
+        registry.record_resolved_s3_credential(other_key.clone(), Arc::clone(&credential));
+
+        // Age just this entry so expiration does not depend on a wall-clock wait.
+        registry.resolved_credentials.lock().unwrap().get_mut(&key).unwrap().resolved_at =
+            time::Instant::now().checked_sub(RESOLVED_SOURCE_CREDENTIAL_REUSE_WINDOW).unwrap();
+        assert!(registry.recently_resolved_s3_credential(&key).is_none());
+
+        registry.record_resolved_s3_credential(key.clone(), Arc::clone(&rotated));
+        let reused = registry.recently_resolved_s3_credential(&key).expect("rotated credential is reused");
+        assert!(Arc::ptr_eq(&reused, &rotated));
+        let other = registry.recently_resolved_s3_credential(&other_key).expect("other key remains cached");
+        assert!(Arc::ptr_eq(&other, &credential));
     }
 
     #[test]

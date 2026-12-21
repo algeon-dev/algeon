@@ -1003,6 +1003,7 @@ pub const algeon::gpu_functions::GPU_LIST_FUNCTIONS_FUNCTION: &str
 pub const algeon::gpu_functions::GPU_VALIDATE_CALL_FUNCTION: &str
 pub mod algeon::native_exec
 pub use algeon::native_exec::DynamicFilterExecutionOptions
+pub use algeon::native_exec::ExcludedRows
 pub use algeon::native_exec::KeyedHashJoinStrategyOptions
 pub use algeon::native_exec::LakehouseCacheFillConfig
 pub use algeon::native_exec::PlanningPolicy
@@ -1040,6 +1041,26 @@ pub fn algeon::native_exec::AlgeonNativeExec::metrics(&self) -> core::option::Op
 pub fn algeon::native_exec::AlgeonNativeExec::name(&self) -> &str
 pub fn algeon::native_exec::AlgeonNativeExec::properties(&self) -> &alloc::sync::Arc<datafusion_physical_plan::execution_plan::PlanProperties>
 pub fn algeon::native_exec::AlgeonNativeExec::with_new_children(alloc::sync::Arc<Self>, alloc::vec::Vec<alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>>) -> datafusion_common::error::Result<alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>>
+pub struct algeon::native_exec::ExcludedRowsExpr
+impl algeon::native_exec::ExcludedRowsExpr
+pub fn algeon::native_exec::ExcludedRowsExpr::excluded_rows(&self, u32) -> core::option::Option<&query_planning::source::excluded_rows::ExcludedRows>
+pub fn algeon::native_exec::ExcludedRowsExpr::file(&self) -> &alloc::sync::Arc<dyn datafusion_physical_expr_common::physical_expr::PhysicalExpr>
+pub fn algeon::native_exec::ExcludedRowsExpr::new(alloc::sync::Arc<dyn datafusion_physical_expr_common::physical_expr::PhysicalExpr>, alloc::sync::Arc<dyn datafusion_physical_expr_common::physical_expr::PhysicalExpr>, alloc::sync::Arc<[core::option::Option<query_planning::source::excluded_rows::ExcludedRows>]>) -> Self
+pub fn algeon::native_exec::ExcludedRowsExpr::row(&self) -> &alloc::sync::Arc<dyn datafusion_physical_expr_common::physical_expr::PhysicalExpr>
+impl core::cmp::Eq for algeon::native_exec::ExcludedRowsExpr
+impl core::cmp::PartialEq for algeon::native_exec::ExcludedRowsExpr
+pub fn algeon::native_exec::ExcludedRowsExpr::eq(&self, &Self) -> bool
+impl core::fmt::Display for algeon::native_exec::ExcludedRowsExpr
+pub fn algeon::native_exec::ExcludedRowsExpr::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for algeon::native_exec::ExcludedRowsExpr
+pub fn algeon::native_exec::ExcludedRowsExpr::hash<H: core::hash::Hasher>(&self, &mut H)
+impl datafusion_physical_expr_common::physical_expr::PhysicalExpr for algeon::native_exec::ExcludedRowsExpr
+pub fn algeon::native_exec::ExcludedRowsExpr::children(&self) -> alloc::vec::Vec<&alloc::sync::Arc<dyn datafusion_physical_expr_common::physical_expr::PhysicalExpr>>
+pub fn algeon::native_exec::ExcludedRowsExpr::data_type(&self, &arrow_schema::schema::Schema) -> datafusion_common::error::Result<arrow_schema::datatype::DataType>
+pub fn algeon::native_exec::ExcludedRowsExpr::evaluate(&self, &arrow_array::record_batch::RecordBatch) -> datafusion_common::error::Result<datafusion_expr_common::columnar_value::ColumnarValue>
+pub fn algeon::native_exec::ExcludedRowsExpr::fmt_sql(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn algeon::native_exec::ExcludedRowsExpr::nullable(&self, &arrow_schema::schema::Schema) -> datafusion_common::error::Result<bool>
+pub fn algeon::native_exec::ExcludedRowsExpr::with_new_children(alloc::sync::Arc<Self>, alloc::vec::Vec<alloc::sync::Arc<dyn datafusion_physical_expr_common::physical_expr::PhysicalExpr>>) -> datafusion_common::error::Result<alloc::sync::Arc<dyn datafusion_physical_expr_common::physical_expr::PhysicalExpr>>
 pub struct algeon::native_exec::LakehouseByteCache
 impl algeon::native_exec::LakehouseByteCache
 pub fn algeon::native_exec::LakehouseByteCache::ignoring_hits(self) -> Self

@@ -12,7 +12,7 @@ fn remote_parquet_device_read_orders_external_device_write_after_requested_strea
     assert!(
         source_contract_support::contains_normalized(
             async_body,
-            "stream.sync(); cudf_record_synchronized_stream(stream); return handle_.pread(dst, read_size, offset, read_size);"
+            "stream.sync(); cudf_record_synchronized_stream(stream); return remote_pread(dst, read_size, offset);"
         ),
         "remote Parquet device_read_async must wait for prior requested-stream work before KvikIO writes into the supplied device pointer"
     );
@@ -20,14 +20,14 @@ fn remote_parquet_device_read_orders_external_device_write_after_requested_strea
         source_contract_support::contains_normalized(
             sync_pointer_body,
             "return device_read_async(offset, size, dst, stream).get();"
-        ) && !sync_pointer_body.contains("handle_.pread"),
+        ) && !sync_pointer_body.contains("remote_pread"),
         "remote Parquet synchronous pointer device_read must delegate through synchronized device_read_async"
     );
     assert!(
         source_contract_support::contains_normalized(
             owned_buffer_body,
             "device_read(offset, read_size, reinterpret_cast<uint8_t*>(out.data()), stream);"
-        ) && !owned_buffer_body.contains("handle_.pread"),
+        ) && !owned_buffer_body.contains("remote_pread"),
         "remote Parquet owned-buffer device_read must delegate through synchronized pointer device_read"
     );
 }

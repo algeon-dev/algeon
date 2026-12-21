@@ -7,28 +7,24 @@ description: Connect with ADBC, rank four vertices without a dataset and verify 
 # Flight SQL Server
 
 Run PageRank on four edges supplied directly in SQL. If a server is
-already running, [connect with ADBC](#connect-with-adbc). For a local
-trial, start the image below. You need no checkout or data files.
+already running, [connect with ADBC](#connect-with-adbc).
 
-## Run the published image {/* #run-the-published-image */}
+## Start a local server {/* #build-and-start */}
 
-Check the [Docker host and GPU requirements](../build/docker.md#run-the-published-image).
-On a trusted host, run this in one terminal. It publishes port 50051 on
-loopback with authentication disabled.
+Check the [Docker host requirements](../build/docker.md#container-host-requirements)
+and run the published image on a trusted host. This command publishes port
+50051 on loopback with authentication disabled.
 
 ```bash
-docker run --rm --gpus all -p 127.0.0.1:50051:50051 ghcr.io/algeon-dev/algeon-server:0.1.4
+docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
+  ghcr.io/algeon-dev/algeon-server:latest
 ```
 
-<span id="build-and-start" />
+For a source build, follow [Server Deployment](./server-deployment.mdx#build-and-start)
+with `cugraph` enabled, then run `target/release/algeon_server` from the build shell.
 
-Wait for `starting Algeon Flight SQL server`. The published 0.1.4 image
-uses DataFusion 55.1.0. Check the commit and DataFusion version as well as
-the Algeon version when comparing with a checkout build.
-
-For a source build follow
-[Server Deployment](./server-deployment.mdx#build-and-start) with `cugraph`
-enabled. Before exposing the listener to other users,
+Wait for `starting Algeon Flight SQL server`. Before exposing the listener
+to other users,
 [configure access and TLS](./server-deployment.mdx#decide-who-shares-the-server).
 
 ## PageRank quickstart {/* #quickstart */}
@@ -78,8 +74,9 @@ with dbapi.connect(uri=uri, autocommit=True) as conn, conn.cursor() as cur:
     print(rank["function_name"], rank["available"])
 ```
 
-Expect `[{'one': 1}]`, a version row and `cugraph_pagerank True`. The
-published image lists `cugraph` in `features` and uses `native_required`.
+Expect `[{'one': 1}]`, a version row and `cugraph_pagerank True`. In the
+version row, look for `cugraph` in `features` and `native_required` in
+`execution_mode`.
 If the function check fails, [check the server build and registration](#if-pagerank-is-unavailable).
 
 ### Rank four vertices
@@ -136,8 +133,7 @@ If you see `Cannot verify this attempt`, keep the rows and check
 ### Inspect the plan
 
 `EXPLAIN GPU` plans the SQL without running PageRank. It gets a separate
-query ID. On the default image the summary should show `gpu_path=native`
-and `cpu_boundaries=0`.
+query ID. The summary should show `gpu_path=native` and `cpu_boundaries=0`.
 
 ```python
 with dbapi.connect(uri=uri, autocommit=True) as conn, conn.cursor() as cur:

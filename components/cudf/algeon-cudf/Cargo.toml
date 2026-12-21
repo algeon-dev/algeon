@@ -37,6 +37,7 @@ arrow = { workspace = true, features = ["ffi"] }
 bitflags.workspace = true
 indexmap.workspace = true
 parquet.workspace = true
+roaring.workspace = true
 smallvec.workspace = true
 typed-builder.workspace = true
 

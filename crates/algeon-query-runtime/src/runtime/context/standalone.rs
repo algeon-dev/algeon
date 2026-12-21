@@ -28,7 +28,8 @@ use super::{
         object_store::{SourceObjectStoreRegistry, default_object_store_control_runtime},
         service_stream::{default_service_stream_pool_size_for_device, validate_service_stream_pool_size},
     },
-    AttemptJobActivity, DeviceRuntime, ExecutionCancellation, ExecutionContext, PlanScope, QueryScope, StreamBinding,
+    AttemptJobActivity, DeviceRuntime, ExecutionCancellation, ExecutionContext, PlanScope, QueryScope,
+    ReadAheadRegistry, StreamBinding,
     scope::StandaloneQuery,
     validate_service_stream_pool_device,
 };
@@ -368,6 +369,7 @@ impl StandaloneScopes {
             cancellation,
             job_activity: AttemptJobActivity::new(),
             parquet_footers: ParquetFooterCache::new(),
+            read_ahead: ReadAheadRegistry::default(),
             observation_owner: None,
         };
         let stream = query.bind_root(runtime)?;

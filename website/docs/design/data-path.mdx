@@ -149,13 +149,17 @@ request that targets device memory must fit in one bounce buffer, so a task
 size above `KVIKIO_BOUNCE_BUFFER_SIZE` (16 MiB) fails the read. Direct
 storage-to-VRAM transfers via cuObject RDMA are not supported.
 
-The cuDF reader parses the footer of each object it reads. A read of several
-`s3://` objects first fetches the last 512 KiB of every object in one round
-of concurrent requests, and the reader takes each footer from that copy. A
-runtime dynamic filter that prunes the row groups of an `s3://` source needs
-the footers' statistics at execution and fetches the footers of all the
-source's files concurrently. The reader's requests go through KvikIO. The
-engine's footer reads and cache fills for `s3://` sources run on a
+The cuDF reader needs the footer of each object it reads. When the session's
+DataFusion file metadata cache holds a footer that the Iceberg provider read
+during planning, dynamic-filter replanning, lakehouse footer pruning, and the
+cuDF reader reuse it in memory without another remote tail fetch. These lookups
+have no current object metadata to compare, and the cache key carries no
+bucket, so a footer is reused only for the store URL and path the provider read
+it from, with the size the manifest records. A footer from another bucket, or
+one DataFusion cached, is not reused this way.
+When a footer is not cached, a read of several `s3://` objects fetches the last
+512 KiB of each uncached object in one round of concurrent KvikIO requests, and
+a runtime dynamic filter fetches missing footers concurrently on the
 process-wide `algeon-object-store-control` Tokio runtime
 ([Runtimes and threads](./index.mdx#runtimes-and-threads)).
 

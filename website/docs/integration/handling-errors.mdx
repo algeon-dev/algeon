@@ -193,7 +193,7 @@ Either may be a byte string.
 <summary>Python example for reading ADBC errors and looking up retry advice</summary>
 
 The helper consumes the result and returns a decision. It never retries.
-Run it against the [local server](./flight-sql-server.mdx#run-the-published-image)
+Run it against the [local server](./flight-sql-server.mdx#build-and-start)
 with an empty catalog to trigger a planning error.
 
 ```python
@@ -619,14 +619,8 @@ reference has the remaining rules.
 The built-in server writes one failure event per failed Flight SQL statement,
 `converted adapter error to Flight SQL status`, followed by the statement's
 terminal line, `failed Flight SQL statement`. Both lines carry the statement's
-`query_id`; the failure event starts with its query span, which also carries
-the `correlation_id` when the client set one. This example was captured with
-the `algeon-datafusion` crate:
-
-~~~text
-INFO algeon_datafusion.flight_sql.query{query_id="d4b0794e-1560-43f7-9ff8-709894078bd5" correlation_id="d06-required-list-decimal" operation="do_get_statement"}: algeon_datafusion::server::error: converted adapter error to Flight SQL status error_code="final_plan_requirement_unsatisfied" error_kind="planning" error_status="permanent" error_operation="algeon_datafusion.planner.final_plan_requirement" error_message="GPU execution does not support a projected column with an unsupported Arrow type" client_message="native_required mode rejected a plan that needs DataFusion CPU: GPU execution does not support a projected column with an unsupported Arrow type" error_facts="blocking_kind=column_type, reason=unsupported_type"
-INFO algeon_datafusion.flight_sql.query{query_id="d4b0794e-1560-43f7-9ff8-709894078bd5" correlation_id="d06-required-list-decimal" operation="do_get_statement"}: algeon_datafusion::server::flight::status: failed Flight SQL statement query_id="d4b0794e-1560-43f7-9ff8-709894078bd5" outcome="failed" stage="execute_stream" grpc_code=InvalidArgument error_code="final_plan_requirement_unsatisfied" reason="unsupported_type" elapsed_ms=5
-~~~
+`query_id`. The failure event starts with its query span, which also carries
+the `correlation_id` when the client set one.
 
 | Field | Content |
 | --- | --- |

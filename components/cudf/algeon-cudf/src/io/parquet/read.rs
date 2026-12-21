@@ -228,6 +228,7 @@ fn invoke_single_read(inputs: &SingleReadInputs<'_>, outputs: &mut SingleReadOut
                 rg_ptr,
                 num_rg,
                 inputs.predicate,
+                inputs.footer,
                 &mut outputs.table_handle,
                 &mut outputs.names_ptr,
                 &mut outputs.num_names,
@@ -421,12 +422,12 @@ fn validate_multi_inputs(options: &ParquetMultiTableReadOptions) -> Result<()> {
     // The native reader reads one footer per file, so a shorter list would be
     // read past its end.
     if let Some(footers) = &options.footers
-        && (footers.len() != options.inputs.len() || options.inputs.iter().any(|input| input.remote_source().is_some()))
+        && footers.len() != options.inputs.len()
     {
         return Err(Error::new_with(
             ErrorCode::ColumnLengthMismatch,
             OPERATION,
-            "multi-file Parquet footers must name every input, and every input must be local",
+            "multi-file Parquet footers must name every input",
         )
         .with_detail("reason", "footer_input_mismatch")
         .with_detail("file_count", options.inputs.len().to_string())
@@ -637,6 +638,7 @@ pub(crate) fn read_parquet_multi_table(options: &ParquetMultiTableReadOptions) -
                 row_groups_ptr,
                 num_row_groups,
                 predicate,
+                footer_handles.as_ref().map_or(ptr::null(), |handles| handles.as_ptr()),
                 &mut table_handle,
                 &mut names_ptr,
                 &mut num_names,

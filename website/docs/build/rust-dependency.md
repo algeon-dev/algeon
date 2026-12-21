@@ -13,8 +13,6 @@ to build and where the compiler and runtime loader need to find them.
 This example uses unreleased `algeon` 0.2.0 with DataFusion 56.0 and the
 package archives from this checkout. For a path dependency, use the
 [checkout quickstart](../integration/datafusion-session.mdx#dependencies).
-For released [`algeon-datafusion` 0.1.1](https://crates.io/crates/algeon-datafusion/0.1.1),
-use the [previous build guide](https://github.com/algeon-dev/algeon/blob/b665b001d969b77805af533347e7032730223020/website/docs/build/rust-dependency.md).
 
 ## 1. Select the release and configure the native build
 

@@ -19,9 +19,9 @@ use crate::exec::{
             resource::CompiledGpuResourcePayload,
         },
         execute_bounded_unary, execute_compiled_bounded_aggregate_from_frame,
-        execute_compiled_bounded_aggregate_from_source_stream, execute_compiled_bounded_aggregate_from_stream,
-        execute_final_sort_node_from_committed_with_retry, execute_final_sort_node_from_frame_with_retry,
-        execute_final_sort_node_from_stream_with_retry,
+        execute_compiled_bounded_aggregate_from_source_stream, execute_compiled_bounded_aggregate_from_source_streams,
+        execute_compiled_bounded_aggregate_from_stream, execute_final_sort_node_from_committed_with_retry,
+        execute_final_sort_node_from_frame_with_retry, execute_final_sort_node_from_stream_with_retry,
     },
     operators::execute_window,
 };
@@ -85,6 +85,23 @@ impl CompiledGpuTaskExecutor<'_> {
                     )
                 })
             },
+            CompiledGpuResourcePayload::SourceStreamUnion(streams) => streams
+                .into_iter()
+                .map(|stream| self.apply_dynamic_filters_to_source_stream(stream))
+                .collect::<Result<Vec<_>>>()
+                .and_then(|streams| {
+                    execute_compiled_bounded_aggregate_from_source_streams(
+                        &mut self.execution,
+                        node_id,
+                        aggregate,
+                        input_schema,
+                        node.output_schema(),
+                        streams,
+                        preserve_output_stream,
+                        self.aggregate_dispatch.as_ref(),
+                        topk.as_ref(),
+                    )
+                }),
             CompiledGpuResourcePayload::ResidentFrame { frame, .. } => execute_compiled_bounded_aggregate_from_frame(
                 &mut self.execution,
                 node_id,
@@ -107,6 +124,7 @@ impl CompiledGpuTaskExecutor<'_> {
             },
             CompiledGpuResourcePayload::ResidentFrameStream(stream) => stream.complete_group_key_state(),
             CompiledGpuResourcePayload::JoinLeafLocalParquetSource(_)
+            | CompiledGpuResourcePayload::SourceStreamUnion(_)
             | CompiledGpuResourcePayload::PendingJoinLeafLocalParquetSource(_) => None,
         };
         self.produce_aggregate_group_key_dynamic_filters(node_id, node.output_schema(), group_key_state)?;

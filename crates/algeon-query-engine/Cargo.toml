@@ -57,6 +57,7 @@ query-planning = { workspace = true }
 query-runtime = { workspace = true }
 object_store = { workspace = true }
 parquet = { workspace = true, features = ["arrow"] }
+roaring = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

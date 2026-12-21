@@ -173,8 +173,7 @@ impl LakehouseFooterPruningResolver for FooterPruningResolver<'_> {
         let mut per_file_row_group_key_ranges = Vec::with_capacity(source.files.len());
         for file in &source.files {
             let object = object_store_file(&file.location)?;
-            let store = self.object_stores.store_for_file(&object, source_node_id)?;
-            let metadata = parquet_metadata(store, object.path, file.file_size_bytes, source_node_id).await?;
+            let metadata = parquet_metadata(&self.object_stores, &object, file.file_size_bytes, source_node_id).await?;
             let selected_row_groups = file.selected_or_all_row_groups(metadata.num_row_groups());
             per_file_row_group_key_ranges.push(row_group_key_ranges(
                 metadata.as_ref(),
@@ -201,8 +200,7 @@ async fn static_reader_predicate_row_group_selections(
                 stable_log_field(&error)
             )
         })?;
-        let store = object_stores.store_for_file(&object, source_node_id)?;
-        let metadata = parquet_metadata(store, object.path, file.file_size_bytes, source_node_id)
+        let metadata = parquet_metadata(object_stores, &object, file.file_size_bytes, source_node_id)
             .await
             .map_err(|error| format!("static_reader_predicate_footer_unavailable {error}"))?;
         let total_row_groups = metadata.num_row_groups();
@@ -614,17 +612,55 @@ async fn derive_dimension_key_filter(
     // Fold object-store dimension batches through the same accumulator the
     // in-engine local pass uses, so both derive identical set-aware filters.
     let policy = TableFormatPruningPolicy::default();
+
+    // Check known row counts from lowering facts or cached footers before
+    // fetching any dimension data pages so large fact/dimension tables skip
+    // with zero remote reads.
+    let mut planned_rows = 0usize;
+    for file in &source.files {
+        let file_rows = if let Some(row_group_rows) = file.row_group_rows.as_ref() {
+            let selected = file.selected_or_all_row_groups(row_group_rows.len());
+            selected.into_iter().try_fold(0usize, |acc, idx| {
+                let rg_rows = usize::try_from(*row_group_rows.get(idx)?).ok()?;
+                Some(acc.saturating_add(rg_rows))
+            })
+        } else if let Ok(object) = object_store_file(&file.location)
+            && let Some(metadata) = object_stores.cached_parquet_metadata(&object, file.file_size_bytes)
+        {
+            let selected = file.selected_or_all_row_groups(metadata.num_row_groups());
+            selected.into_iter().try_fold(0usize, |acc, idx| {
+                let rg_rows = usize::try_from(metadata.row_group(idx).num_rows()).ok()?;
+                Some(acc.saturating_add(rg_rows))
+            })
+        } else {
+            None
+        };
+        if let Some(file_rows) = file_rows {
+            planned_rows = planned_rows.saturating_add(file_rows);
+            if policy.dimension_row_guard_exceeded(planned_rows) {
+                return Ok(None);
+            }
+        }
+    }
+
     let mut accumulator = DimensionKeyAccumulator::default();
     let mut total_rows = 0usize;
     for file in &source.files {
         let object = object_store_file(&file.location)?;
         let object_context = object_error_context(source_node_id, &object.path);
         let store = object_stores.store_for_file(&object, source_node_id)?;
-        let object_meta = store
-            .head(&object.path)
-            .await
-            .map_err(|error| object_store_pruning_error(error, &object_context, &object.path))?;
-        let reader = ObjectStoreParquetReader::new(store, object.path.clone(), object_meta.size);
+        let cached_metadata = object_stores.cached_parquet_metadata(&object, file.file_size_bytes);
+        let file_size = match file.file_size_bytes {
+            Some(size) => size,
+            None => {
+                store
+                    .head(&object.path)
+                    .await
+                    .map_err(|error| object_store_pruning_error(error, &object_context, &object.path))?
+                    .size
+            },
+        };
+        let reader = ObjectStoreParquetReader::new(store, object.path.clone(), file_size, cached_metadata);
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await.map_err(|error| {
             foreign_error_diagnostic("parquet_record_batch_stream_builder", &error, &object_context, Some(&object.path))
         })?;
@@ -654,33 +690,51 @@ async fn derive_dimension_key_filter(
 }
 
 async fn parquet_metadata(
-    store: Arc<dyn ObjectStore>,
-    path: ObjectStorePath,
+    object_stores: &FooterObjectStoreRegistry<'_>,
+    object: &object_store::ObjectStoreFile,
     file_size_bytes: Option<u64>,
     source_node_id: NodeId,
 ) -> std::result::Result<Arc<ParquetMetaData>, String> {
-    let object_context = object_error_context(source_node_id, &path);
-    let object_meta =
-        store.head(&path).await.map_err(|error| object_store_pruning_error(error, &object_context, &path))?;
-    let reader = ObjectStoreParquetReader::new(store, path.clone(), file_size_bytes.unwrap_or(object_meta.size));
+    if let Some(metadata) = object_stores.cached_parquet_metadata(object, file_size_bytes) {
+        return Ok(metadata);
+    }
+    let object_context = object_error_context(source_node_id, &object.path);
+    let store = object_stores.store_for_file(object, source_node_id)?;
+    let file_size = match file_size_bytes {
+        Some(size) => size,
+        None => {
+            store
+                .head(&object.path)
+                .await
+                .map_err(|error| object_store_pruning_error(error, &object_context, &object.path))?
+                .size
+        },
+    };
+    let reader = ObjectStoreParquetReader::new(store, object.path.clone(), file_size, None);
     let builder = ParquetRecordBatchStreamBuilder::new(reader).await.map_err(|error| {
-        foreign_error_diagnostic("parquet_record_batch_stream_builder", &error, &object_context, Some(&path))
+        foreign_error_diagnostic("parquet_record_batch_stream_builder", &error, &object_context, Some(&object.path))
     })?;
     Ok(Arc::clone(builder.metadata()))
 }
 
-/// Direct [`AsyncFileReader`] over one object-store location. The file size
-/// is known from the preceding `head`, so the footer loads without suffix
-/// probing.
+/// Direct [`AsyncFileReader`] over one object-store location. Uses cached
+/// session metadata when present and known file sizes to avoid `HEAD` and
+/// duplicate footer round trips.
 struct ObjectStoreParquetReader {
     store: Arc<dyn ObjectStore>,
     path: ObjectStorePath,
     file_size: u64,
+    cached_metadata: Option<Arc<ParquetMetaData>>,
 }
 
 impl ObjectStoreParquetReader {
-    fn new(store: Arc<dyn ObjectStore>, path: ObjectStorePath, file_size: u64) -> Self {
-        Self { store, path, file_size }
+    fn new(
+        store: Arc<dyn ObjectStore>,
+        path: ObjectStorePath,
+        file_size: u64,
+        cached_metadata: Option<Arc<ParquetMetaData>>,
+    ) -> Self {
+        Self { store, path, file_size, cached_metadata }
     }
 }
 
@@ -701,6 +755,9 @@ impl AsyncFileReader for ObjectStoreParquetReader {
         &'a mut self,
         options: Option<&'a ArrowReaderOptions>,
     ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
+        if let Some(metadata) = self.cached_metadata.clone() {
+            return async move { Ok(metadata) }.boxed();
+        }
         let file_size = self.file_size;
         async move {
             let metadata = ParquetMetaDataReader::new()
@@ -1027,7 +1084,7 @@ mod tests {
         let object_path = ObjectStorePath::parse("warehouse/test.parquet").expect("valid path");
         store.put(&object_path, bytes.clone().into()).await.expect("put should succeed");
 
-        let mut reader = ObjectStoreParquetReader::new(Arc::clone(&store) as _, object_path.clone(), file_size);
+        let mut reader = ObjectStoreParquetReader::new(Arc::clone(&store) as _, object_path.clone(), file_size, None);
 
         let metadata = reader.get_metadata(None).await.expect("metadata should load");
         assert_eq!(metadata.file_metadata().num_rows(), 2);
@@ -1048,7 +1105,7 @@ mod tests {
     async fn object_store_parquet_reader_maps_errors_to_parquet_external() {
         let store = Arc::new(memory::InMemory::new());
         let missing_path = ObjectStorePath::parse("warehouse/missing.parquet").expect("valid path");
-        let mut reader = ObjectStoreParquetReader::new(store, missing_path, 100);
+        let mut reader = ObjectStoreParquetReader::new(store, missing_path, 100, None);
 
         let result = reader.get_bytes(0..10).await;
         let err = result.expect_err("reading missing object must fail");

@@ -84,7 +84,18 @@ typedef struct cudf_io_parquet_footer_handle_state* cudf_io_parquet_footer_handl
 /// responsible for knowing the file has not changed since.
 cudf_status_t cudf_io_read_parquet_footer(char const* filepath, cudf_io_parquet_footer_handle* out);
 
-/// Destroy a footer returned by `cudf_io_read_parquet_footer`. NULL is a no-op.
+/// Parse a Parquet footer from Thrift-compact-encoded `FileMetaData` bytes
+/// associated with `filepath` (a local path or `s3://` URI).
+///
+/// This is host work and takes no execution scope. On success `*out` owns the
+/// footer; release it with `cudf_io_parquet_footer_destroy`.
+cudf_status_t cudf_io_read_parquet_footer_from_bytes(char const* filepath,
+                                                     uint8_t const* footer_bytes,
+                                                     size_t footer_bytes_len,
+                                                     cudf_io_parquet_footer_handle* out);
+
+/// Destroy a footer returned by `cudf_io_read_parquet_footer` or
+/// `cudf_io_read_parquet_footer_from_bytes`. NULL is a no-op.
 cudf_status_t cudf_io_parquet_footer_destroy(cudf_io_parquet_footer_handle handle);
 
 /// Read a Parquet file into a table. `columns` is an optional array of
@@ -192,6 +203,10 @@ cudf_status_t cudf_io_read_parquet_with_metadata_filter_ex(
 
 /// Read remote Parquet through an explicit KvikIO-backed datasource with
 /// scoped, non-global S3 options and read evidence.
+///
+/// `footer` may be NULL, in which case the reader fetches and parses the
+/// object's footer over KvikIO. When non-NULL, it must match `uri` and is
+/// borrowed for this call, skipping the remote footer fetch.
 cudf_status_t cudf_io_read_remote_parquet_with_metadata_filter_ex(
   char const* uri,
   cudf_io_remote_parquet_profile_t const* profile,
@@ -202,6 +217,7 @@ cudf_status_t cudf_io_read_remote_parquet_with_metadata_filter_ex(
   int32_t const* row_groups,
   int32_t num_row_groups,
   cudf_ast_expression_handle predicate,
+  cudf_io_parquet_footer_handle footer,
   cudf_table_handle* out_table,
   char*** out_names,
   int32_t* out_num_names,
@@ -248,6 +264,8 @@ cudf_status_t cudf_io_read_parquet_multi_with_metadata_filter_ex(
 /// evidence. `remote_source_flags` has `num_files` entries; non-zero entries
 /// use the matching `profiles` entry as a remote datasource, and zero entries
 /// use libcudf's ordinary path datasource for that file.
+/// `footers` is NULL or holds `num_files` non-NULL footers matching
+/// `filepaths`; when non-NULL, remote tail prefetches are skipped.
 cudf_status_t cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
   char const** filepaths,
   int32_t const* remote_source_flags,
@@ -260,6 +278,7 @@ cudf_status_t cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
   int32_t const* row_groups,
   int32_t num_row_groups,
   cudf_ast_expression_handle predicate,
+  cudf_io_parquet_footer_handle const* footers,
   cudf_table_handle* out_table,
   char*** out_names,
   int32_t* out_num_names,

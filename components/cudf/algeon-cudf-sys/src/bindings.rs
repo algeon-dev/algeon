@@ -131,6 +131,8 @@ pub type _bindgen_ty_11 = core::ffi::c_uint;
 pub type cudf_reservation_handle = *mut cudf_reservation_handle_state;
 #[doc = " Opaque handle to one query-scoped CUDA memory domain."]
 pub type cudf_query_memory_domain_handle = *mut cudf_query_memory_domain_handle_state;
+#[doc = " Opaque handle to a materialized libcudf 64-bit roaring bitmap."]
+pub type cudf_roaring_bitmap64_handle = *mut cudf_roaring_bitmap64_handle_state;
 #[doc = " Column sort order."]
 pub type cudf_order_t = core::ffi::c_uint;
 #[doc = " Null ordering within sorted output."]
@@ -595,6 +597,19 @@ pub struct cudf_query_memory_domain_allocation_t {
     pub aligned_bytes: usize,
     pub alignment: usize,
     pub reserved: [u64; 2usize],
+}
+#[repr(C)]
+#[derive(Debug)]
+pub struct cudf_roaring_bitmap64_handle_state {
+    _unused: [u8; 0],
+}
+#[doc = " One run of consecutive row positions for `cudf_roaring_bitmap64_keep_mask_ex`.\n\n Row `i` of the segment, for `i` in `[0, row_count)`, has position\n `first_row + i`. A NULL `bitmap` keeps every row of the segment."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cudf_roaring_bitmap64_row_segment_t {
+    pub bitmap: cudf_roaring_bitmap64_handle,
+    pub first_row: u64,
+    pub row_count: u64,
 }
 #[repr(C)]
 #[derive(Debug)]
@@ -1941,7 +1956,14 @@ unsafe extern "C" {
         filepath: *const core::ffi::c_char,
         out: *mut cudf_io_parquet_footer_handle,
     ) -> cudf_status_t;
-    #[doc = " Destroy a footer returned by `cudf_io_read_parquet_footer`. NULL is a no-op."]
+    #[doc = " Parse a Parquet footer from Thrift-compact-encoded `FileMetaData` bytes\n associated with `filepath` (a local path or `s3://` URI).\n\n This is host work and takes no execution scope. On success `*out` owns the\n footer; release it with `cudf_io_parquet_footer_destroy`."]
+    pub fn cudf_io_read_parquet_footer_from_bytes(
+        filepath: *const core::ffi::c_char,
+        footer_bytes: *const u8,
+        footer_bytes_len: usize,
+        out: *mut cudf_io_parquet_footer_handle,
+    ) -> cudf_status_t;
+    #[doc = " Destroy a footer returned by `cudf_io_read_parquet_footer` or\n `cudf_io_read_parquet_footer_from_bytes`. NULL is a no-op."]
     pub fn cudf_io_parquet_footer_destroy(handle: cudf_io_parquet_footer_handle) -> cudf_status_t;
     #[doc = " Read a Parquet file into a table. `columns` is an optional array of\n null-terminated column name strings (pass NULL to read all columns).\n `num_columns` is the length of the `columns` array.\n\n `row_groups` is an optional array of zero-based row group indices to read\n (for the single source file). Pass NULL with `num_row_groups` = 0 to read\n all row groups. Cannot be combined with `skip_rows > 0` or `num_rows >= 0`.\n\n Preconditions:\n - `filepath` must be non-NULL\n - `num_columns` must be >= 0\n - if `num_columns > 0`, `columns` must be non-NULL\n - `skip_rows` must be >= 0\n - `num_rows` must be >= -1 (`-1` means read all remaining rows)\n - if `num_row_groups > 0`, `row_groups` must be non-NULL\n - if `num_row_groups > 0`, `skip_rows` must be 0 and `num_rows` must be -1\n\n `exec_options` must name an explicit valid device and non-NULL stream/MR.\n `exec_options->mr` must outlive the returned table."]
     pub fn cudf_io_read_parquet_ex(
@@ -1999,7 +2021,7 @@ unsafe extern "C" {
         out_pruning_evidence: *mut cudf_io_parquet_pruning_evidence_t,
         exec_options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
-    #[doc = " Read remote Parquet through an explicit KvikIO-backed datasource with\n scoped, non-global S3 options and read evidence."]
+    #[doc = " Read remote Parquet through an explicit KvikIO-backed datasource with\n scoped, non-global S3 options and read evidence.\n\n `footer` may be NULL, in which case the reader fetches and parses the\n object's footer over KvikIO. When non-NULL, it must match `uri` and is\n borrowed for this call, skipping the remote footer fetch."]
     pub fn cudf_io_read_remote_parquet_with_metadata_filter_ex(
         uri: *const core::ffi::c_char,
         profile: *const cudf_io_remote_parquet_profile_t,
@@ -2010,6 +2032,7 @@ unsafe extern "C" {
         row_groups: *const i32,
         num_row_groups: i32,
         predicate: cudf_ast_expression_handle,
+        footer: cudf_io_parquet_footer_handle,
         out_table: *mut cudf_table_handle,
         out_names: *mut *mut *mut core::ffi::c_char,
         out_num_names: *mut i32,
@@ -2035,7 +2058,7 @@ unsafe extern "C" {
         out_pruning_evidence: *mut cudf_io_parquet_pruning_evidence_t,
         exec_options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
-    #[doc = " Read multiple Parquet files, allowing selected files to use explicit\n KvikIO-backed remote datasources with scoped S3 options and aggregate read\n evidence. `remote_source_flags` has `num_files` entries; non-zero entries\n use the matching `profiles` entry as a remote datasource, and zero entries\n use libcudf's ordinary path datasource for that file."]
+    #[doc = " Read multiple Parquet files, allowing selected files to use explicit\n KvikIO-backed remote datasources with scoped S3 options and aggregate read\n evidence. `remote_source_flags` has `num_files` entries; non-zero entries\n use the matching `profiles` entry as a remote datasource, and zero entries\n use libcudf's ordinary path datasource for that file.\n `footers` is NULL or holds `num_files` non-NULL footers matching\n `filepaths`; when non-NULL, remote tail prefetches are skipped."]
     pub fn cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
         filepaths: *mut *const core::ffi::c_char,
         remote_source_flags: *const i32,
@@ -2048,6 +2071,7 @@ unsafe extern "C" {
         row_groups: *const i32,
         num_row_groups: i32,
         predicate: cudf_ast_expression_handle,
+        footers: *const cudf_io_parquet_footer_handle,
         out_table: *mut cudf_table_handle,
         out_names: *mut *mut *mut core::ffi::c_char,
         out_num_names: *mut i32,
@@ -2973,6 +2997,29 @@ unsafe extern "C" {
         column_major: i32,
         options: *const cudf_exec_options_t,
         out: *mut cudf_column_handle,
+    ) -> cudf_status_t;
+    #[doc = " Copy a serialized 64-bit roaring bitmap to the device.\n\n `bytes[0..len)` must hold one bitmap in the portable 64-bit format: a\n little-endian `uint64_t` bucket count, then for each bucket in ascending\n order a `uint32_t` high key followed by a 32-bit portable roaring bitmap.\n The shim validates the portable structure, key ordering, container offsets\n and exact buffer length before calling libcudf, rejecting malformed buffers\n with CUDF_ERROR_INVALID_ARGUMENT.\n\n The bitmap allocates through the device's current resource, the device\n memory domain adaptor, on `options->stream`: a query-domain member attached\n to that stream is charged, and otherwise `options->mr` receives the bytes.\n The host bytes are copied asynchronously and the stream is synchronized\n before the call returns, so `bytes` may be released afterwards. The handle\n retains the stream and memory resource; its device memory is released on\n that stream by `cudf_roaring_bitmap64_destroy`.\n\n `options` must name an explicit valid device and non-NULL stream/MR."]
+    pub fn cudf_roaring_bitmap64_create_ex(
+        bytes: *const u8,
+        len: usize,
+        out: *mut cudf_roaring_bitmap64_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Return the serialized bitmap bytes held on the device. The bucket directory\n libcudf allocates beside them, one small descriptor per bucket, is not\n included."]
+    pub fn cudf_roaring_bitmap64_device_allocated_size(
+        handle: cudf_roaring_bitmap64_handle,
+        out: *mut usize,
+    ) -> cudf_status_t;
+    #[doc = " Return the number of keys in the bitmap."]
+    pub fn cudf_roaring_bitmap64_cardinality(handle: cudf_roaring_bitmap64_handle, out: *mut u64) -> cudf_status_t;
+    #[doc = " Destroy a bitmap under its creation device; its device memory is released\n on the creation stream. Ownership is consumed on call; failure quarantines\n the handle and must not be retried."]
+    pub fn cudf_roaring_bitmap64_destroy(handle: cudf_roaring_bitmap64_handle) -> cudf_status_t;
+    #[doc = " Build a non-null BOOL8 keep mask over `segments[0..num_segments)`.\n\n The output has the sum of the segments' `row_count` rows, in segment\n order. Row `i` of segment `s` is true unless `s.bitmap` is non-NULL and\n contains `s.first_row + i`. A total above the cudf row limit, or a segment\n whose last position exceeds UINT64_MAX, fails with CUDF_ERROR_SIZE_OVERFLOW\n before any allocation. A bitmap on a device other than `options->device`\n fails with CUDF_ERROR_INVALID_ARGUMENT.\n\n The output is allocated from `options->mr`. Each segment with a bitmap\n also allocates a temporary UINT64 key column of `row_count` rows through\n the device's current resource on `options->stream`; it is released on that\n stream before the next segment's keys are allocated, so the transient\n device memory is 8 bytes per row of the largest such segment plus the\n output. The bitmaps must stay alive until the enqueued work completes.\n\n `options` must name an explicit valid device and non-NULL stream/MR."]
+    pub fn cudf_roaring_bitmap64_keep_mask_ex(
+        segments: *const cudf_roaring_bitmap64_row_segment_t,
+        num_segments: usize,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
     #[doc = " Check if elements of `needles` exist in `haystack` with explicit execution\n context.\n\n `options` must be non-NULL, name an explicit valid device, provide a\n non-NULL stream, and provide a non-NULL memory resource. `options->mr` must\n outlive the returned column."]
     pub fn cudf_contains_ex(

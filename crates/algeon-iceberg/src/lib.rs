@@ -7,10 +7,12 @@
 //! data files are read with the session's `[s3]` storage, never with
 //! credentials a catalog returns.
 //!
-//! Snapshots the Parquet scan would read incorrectly (delete files, ambiguous
-//! column bindings, partition values kept only in
-//! metadata) fail with `unsupported_table_feature`; there is no other read
-//! path.
+//! Scans apply Parquet position deletes, V3 Puffin deletion vectors and
+//! equality deletes on top-level `int`, `long` and `string` keys, widen
+//! compatible numeric columns, and supply missing top-level values from
+//! identity partitions or initial defaults. Unsupported delete forms and
+//! ambiguous column bindings fail with `unsupported_table_feature` in every
+//! execution mode.
 
 mod binding;
 mod catalog;

@@ -6,7 +6,7 @@
 //! pass's `FooterScope`, remote ones from the session's file metadata cache;
 //! nothing here opens data pages.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "cugraph")]
 use std::sync::Arc;
 
@@ -22,15 +22,19 @@ use datafusion::{
     object_store::ObjectMeta,
     physical_plan::filter::FilterExec,
 };
-use parquet::file::metadata::{KeyValue, ParquetMetaData};
+use parquet::{
+    arrow::arrow_reader::RowSelection,
+    file::metadata::{KeyValue, ParquetMetaData},
+};
 use query_planning::{
-    chunk::decoded::row_group_decoded_bytes_from_footer,
+    chunk::{decoded::row_group_decoded_bytes_from_footer, row_group::parquet_schema_digest},
     expr::LiteralValue as NativeLiteralValue,
     parquet_stats::{ColumnByteKind, row_group_column_bytes, row_group_null_counts_for_root_column},
     source::{
-        GRAPH_SIMPLE_DIRECTED_EDGE_TOPOLOGY_PARQUET_METADATA_KEY, GRAPH_VERTEX_UPPER_BOUND_PARQUET_METADATA_KEY,
-        GraphSimpleDirectedEdgeTopology, LocalParquetFile as NativeLocalParquetFile,
-        PartitionColumnDisposition as NativePartitionColumnDisposition, SourceColumnRef as NativeSourceColumnRef,
+        ExcludedRows, GRAPH_SIMPLE_DIRECTED_EDGE_TOPOLOGY_PARQUET_METADATA_KEY,
+        GRAPH_VERTEX_UPPER_BOUND_PARQUET_METADATA_KEY, GraphSimpleDirectedEdgeTopology,
+        LocalParquetFile as NativeLocalParquetFile, PartitionColumnDisposition as NativePartitionColumnDisposition,
+        SourceColumnRef as NativeSourceColumnRef,
     },
 };
 #[cfg(feature = "cugraph")]
@@ -46,8 +50,8 @@ use super::{
     footers::object_parquet_footer,
     literal::{NativeLiteralContext, native_literal_value},
     pruning::{
-        coalesced_local_parquet_scan_files, explicit_row_group_selection, local_object_path_to_filesystem,
-        metadata_row_group_selections, scan_predicate_is_dynamic_filter_hint, validate_pruning_only_parquet_predicate,
+        coalesced_local_parquet_scan_files, local_object_path_to_filesystem, metadata_row_group_selections,
+        scan_predicate_is_dynamic_filter_hint, validate_pruning_only_parquet_predicate,
     },
 };
 use crate::capability::CapabilityReason;
@@ -64,6 +68,8 @@ pub(super) use diagnostics::{SourceRead, local_parquet_source_diagnostics, sourc
 pub(crate) use s3_parquet::{ParquetReadStrategyConfig, S3_STORAGE_PROFILE_ID, ambient_s3_endpoint};
 use s3_parquet::{ParquetSourceMetadata, resolve_parquet_source_with_metadata};
 
+/// Checks that the native source can read the scan and returns its native
+/// files, so lowering builds per-file facts such as excluded rows once.
 /// `ordered` says whether the scan's parent reads its rows in the declared
 /// order.
 pub(super) fn validate_slice1_parquet_scan(
@@ -74,7 +80,7 @@ pub(super) fn validate_slice1_parquet_scan(
     column_requirements: &NativeParquetColumnRequirements,
     ordered: bool,
     source_reads: &ParquetReadStrategyConfig,
-) -> Result<(), CapabilityReason> {
+) -> Result<Vec<NativeLocalParquetFile>, CapabilityReason> {
     if !native_parquet_object_store_scan_is_supported(file_scan) {
         return Err(CapabilityReason::NativeSourceNonLocalObjectStore);
     }
@@ -97,8 +103,7 @@ pub(super) fn validate_slice1_parquet_scan(
     {
         validate_pruning_only_parquet_predicate(parquet_source, filter, &source_schema)?;
     }
-    local_parquet_files(file_scan, parquet_source, filter, source_schema, column_requirements, source_reads)?;
-    Ok(())
+    local_parquet_files(file_scan, parquet_source, filter, source_schema, column_requirements, source_reads)
 }
 
 /// DataFusion keeps file order when the scan declares an ordering or its
@@ -284,6 +289,9 @@ fn graph_residency_local_parquet_scan_source(
     let files =
         local_parquet_files(file_scan, parquet_source, None, Arc::clone(&source_schema), &requirements, source_reads)?;
 
+    if files.iter().any(|file| file.excluded_rows.is_some()) {
+        return Err(CapabilityReason::NativeSourceRowSelection);
+    }
     Ok(NativeLocalParquetSource::from_files(files, source_schema, requirements.read_columns)
         .with_column_roles(requirements.projected_output_columns, requirements.pure_filter_columns)
         .with_column_source_refs(
@@ -315,7 +323,7 @@ pub(super) fn local_parquet_files(
     }
     let scan_files = coalesced_local_parquet_scan_files(&file_scan.object_store_url, &files)?;
     let metadata_row_group_selections =
-        metadata_row_group_selections(&files, file_scan, parquet_source, filter, &source_schema);
+        metadata_row_group_selections(&scan_files, file_scan, parquet_source, filter, &source_schema);
     let mut native_files = Vec::with_capacity(scan_files.len());
     for (file_index, scan_file) in scan_files.iter().enumerate() {
         let file = scan_file.file;
@@ -324,15 +332,8 @@ pub(super) fn local_parquet_files(
             native_file = native_file
                 .with_partition_values(native_partition_values(file, &column_requirements.partition_column_indices)?);
         }
-        if let Some(row_groups) = scan_file.byte_range_row_groups.clone() {
-            native_file = native_file.with_row_groups(row_groups);
-        } else if let Some(row_groups) = explicit_row_group_selection(file)? {
-            native_file = native_file.with_row_groups(row_groups);
-        } else if let Some(row_groups) =
-            metadata_row_group_selections.as_ref().and_then(|selections| selections.get(file_index))
-        {
-            native_file = native_file.with_row_groups(row_groups.clone());
-        }
+        native_file.row_groups = scan_file
+            .selected_groups(metadata_row_group_selections.as_ref().and_then(|selections| selections.get(file_index)));
         native_file = attach_row_group_byte_metadata(
             native_file,
             &file_scan.object_store_url,
@@ -340,9 +341,96 @@ pub(super) fn local_parquet_files(
             &source_schema,
             column_requirements,
         );
+        if !scan_file.selections.is_empty() {
+            native_file = with_excluded_rows(native_file, &scan_file.selections, column_requirements)?;
+        }
+        if let Some(excluded) = file.extensions.get::<ExcludedRows>() {
+            // The two would need merging; a table format that attaches a
+            // bitmap only skips or scans whole groups in its access plan.
+            if !scan_file.selections.is_empty() {
+                return Err(CapabilityReason::NativeSourceRowSelection);
+            }
+            native_file = with_file_excluded_rows(native_file, excluded, column_requirements)?;
+        }
         native_files.push(native_file);
     }
     Ok(native_files)
+}
+
+/// States the rows that partial row-group selections skip as file-relative
+/// positions. A source that decodes no column never sees the skipped rows,
+/// so it takes each partial group's selected row count in their place.
+fn with_excluded_rows(
+    mut native_file: NativeLocalParquetFile,
+    selections: &BTreeMap<usize, &RowSelection>,
+    column_requirements: &NativeParquetColumnRequirements,
+) -> Result<NativeLocalParquetFile, CapabilityReason> {
+    let invalid = || CapabilityReason::NativeSourceRowSelection;
+    let selected = native_file.row_groups.clone().ok_or_else(invalid)?;
+    let rows = native_file.row_group_rows.as_mut().ok_or_else(invalid)?;
+    let mut starts = Vec::with_capacity(rows.len());
+    let mut file_rows = 0_u64;
+    for count in rows.iter() {
+        starts.push(file_rows);
+        file_rows = file_rows.checked_add(*count).ok_or_else(invalid)?;
+    }
+    let mut excluded = Vec::new();
+    for group in selected {
+        let Some(selection) = selections.get(&group) else {
+            continue;
+        };
+        if column_requirements.read_columns.is_empty() {
+            *rows.get_mut(group).ok_or_else(invalid)? = selection.row_count() as u64;
+            continue;
+        }
+        let mut position = *starts.get(group).ok_or_else(invalid)?;
+        for run in selection.iter() {
+            let end = position.checked_add(run.row_count as u64).ok_or_else(invalid)?;
+            if run.skip {
+                excluded.push(position..end);
+            }
+            position = end;
+        }
+    }
+    if !excluded.is_empty() {
+        native_file = native_file.with_excluded_rows(ExcludedRows::from_ranges(excluded).ok_or_else(invalid)?);
+    }
+    Ok(native_file)
+}
+
+/// Adds the excluded rows a table format attached to the file. A source that
+/// decodes no column takes each selected group's remaining row count instead,
+/// read from the bitmap without decoding.
+fn with_file_excluded_rows(
+    mut native_file: NativeLocalParquetFile,
+    excluded: &ExcludedRows,
+    column_requirements: &NativeParquetColumnRequirements,
+) -> Result<NativeLocalParquetFile, CapabilityReason> {
+    let invalid = || CapabilityReason::NativeSourceRowSelection;
+    // Execution maps positions through the decoded groups, so they are named.
+    let rows = native_file.row_group_rows.as_mut().ok_or_else(invalid)?;
+    let mut start = 0_u64;
+    let mut starts = Vec::with_capacity(rows.len());
+    for count in rows.iter() {
+        starts.push(start);
+        start = start.checked_add(*count).ok_or_else(invalid)?;
+    }
+    if excluded.bitmap().max().is_some_and(|max| max >= start) {
+        return Err(invalid());
+    }
+    let group_count = rows.len();
+    let selected = native_file.row_groups.get_or_insert_with(|| (0..group_count).collect()).clone();
+    if column_requirements.read_columns.is_empty() {
+        let rows = native_file.row_group_rows.as_mut().ok_or_else(invalid)?;
+        for group in selected {
+            let (Some(&start), Some(count)) = (starts.get(group), rows.get_mut(group)) else {
+                return Err(invalid());
+            };
+            *count -= excluded.count_within(start..start + *count);
+        }
+        return Ok(native_file);
+    }
+    Ok(native_file.with_excluded_rows(excluded.clone()))
 }
 
 pub(super) fn local_parquet_scan_is_empty(file_scan: &FileScanConfig) -> bool {
@@ -472,6 +560,7 @@ pub(super) fn attach_row_group_byte_metadata(
     {
         native_file = native_file.with_row_group_rows(row_group_rows);
     }
+    native_file = native_file.with_parquet_schema_digest(parquet_schema_digest(metadata));
     if let Some(vertex_upper_bound) = graph_vertex_upper_bound_from_footer(metadata) {
         native_file = native_file.with_graph_vertex_upper_bound(vertex_upper_bound);
     }

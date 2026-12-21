@@ -217,6 +217,9 @@ pub struct SourceFileRowGroupFacts {
     pub row_group_column_elements: Option<Vec<u64>>,
     /// Row count per row group.
     pub row_group_rows: Option<Vec<u64>>,
+    /// Digest of the footer schema, from [`parquet_schema_digest`](super::row_group::parquet_schema_digest).
+    /// `None` when no footer was read.
+    pub parquet_schema_digest: Option<[u8; 32]>,
 }
 
 impl SourceFileRowGroupFacts {

@@ -636,3 +636,278 @@ fn unique_test_dir(prefix: &str) -> PathBuf {
 fn remove_fixture(dir: PathBuf) {
     fs::remove_dir_all(dir).expect("temporary lakehouse pruning directory should be removable");
 }
+
+#[tokio::test]
+async fn product_dimension_pruning_reuses_cached_footers_without_heads_and_prunes_remote_row_groups() {
+    use std::sync::Mutex;
+
+    use arrow::array::StringArray;
+    use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+    use query_planning::{
+        expr::ColumnRef,
+        plan::{JoinKey, JoinOutputColumn, JoinSide, JoinSpec, JoinType},
+    };
+
+    use crate::native::cache_remote_parquet_footer;
+
+    #[derive(Debug)]
+    struct PathCountingStore {
+        inner: InMemory,
+        head_calls: Arc<AtomicUsize>,
+        get_paths: Arc<Mutex<Vec<String>>>,
+    }
+    impl fmt::Display for PathCountingStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("PathCountingStore")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for PathCountingStore {
+        async fn put_opts(
+            &self,
+            location: &ObjectStorePath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> ObjectStoreResult<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjectStorePath,
+            opts: PutMultipartOptions,
+        ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(&self, location: &ObjectStorePath, options: GetOptions) -> ObjectStoreResult<GetResult> {
+            if options.head {
+                self.head_calls.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.get_paths.lock().unwrap().push(location.to_string());
+            }
+            self.inner.get_opts(location, options).await
+        }
+        async fn get_ranges(&self, location: &ObjectStorePath, ranges: &[Range<u64>]) -> ObjectStoreResult<Vec<Bytes>> {
+            self.get_paths.lock().unwrap().push(location.to_string());
+            self.inner.get_ranges(location, ranges).await
+        }
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, ObjectStoreResult<ObjectStorePath>>,
+        ) -> BoxStream<'static, ObjectStoreResult<ObjectStorePath>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(&self, prefix: Option<&ObjectStorePath>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectStorePath>) -> ObjectStoreResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &ObjectStorePath,
+            to: &ObjectStorePath,
+            options: CopyOptions,
+        ) -> ObjectStoreResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    let dir = unique_test_dir("lakehouse-dim-pruning-cached-footers");
+    fs::create_dir_all(&dir).unwrap();
+
+    // Dimension file: 4 rows; only EUROPE -> key 200.
+    let dim_schema = Arc::new(Schema::new(vec![
+        Field::new("d_key", DataType::Int64, false),
+        Field::new("d_name", DataType::Utf8, false),
+    ]));
+    let dim_path = dir.join("dim.parquet");
+    {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&dim_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 100, 200, 300])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["AFRICA", "ASIA", "EUROPE", "AMERICA"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let file = File::create(&dim_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, Arc::clone(&dim_schema), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    let dim_bytes = fs::read(&dim_path).unwrap();
+
+    // Fact file: 4 row groups with disjoint f_key ranges [10..11], [100..101], [200..201], [300..301].
+    let fact_schema = Arc::new(Schema::new(vec![
+        Field::new("f_key", DataType::Int64, false),
+        Field::new("f_val", DataType::Int64, false),
+    ]));
+    let fact_path = dir.join("fact.parquet");
+    {
+        let file = File::create(&fact_path).unwrap();
+        let props = WriterProperties::builder().set_max_row_group_row_count(Some(2)).build();
+        let mut writer = ArrowWriter::try_new(file, Arc::clone(&fact_schema), Some(props)).unwrap();
+        for base in [10_i64, 100, 200, 300] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&fact_schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![base, base + 1])) as ArrayRef,
+                    Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                ],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+        }
+        writer.close().unwrap();
+    }
+    let fact_bytes = fs::read(&fact_path).unwrap();
+
+    let head_calls = Arc::new(AtomicUsize::new(0));
+    let get_paths = Arc::new(Mutex::new(Vec::new()));
+    let store = Arc::new(PathCountingStore {
+        inner: InMemory::new(),
+        head_calls: Arc::clone(&head_calls),
+        get_paths: Arc::clone(&get_paths),
+    });
+    let dim_obj = ObjectStorePath::from("warehouse/dim.parquet");
+    let fact_obj = ObjectStorePath::from("warehouse/fact.parquet");
+    store.put(&dim_obj, Bytes::copy_from_slice(&dim_bytes).into()).await.unwrap();
+    store.put(&fact_obj, Bytes::copy_from_slice(&fact_bytes).into()).await.unwrap();
+
+    let runtime_env = Arc::new(RuntimeEnv::default());
+    let store_url = ObjectStoreUrl::parse("s3://lakehouse").unwrap();
+    runtime_env.register_object_store(store_url.as_ref(), store);
+
+    // Populate FileMetadataCache as the Iceberg provider does.
+    let cache = runtime_env.cache_manager.get_file_metadata_cache();
+    for (obj, local_path, len) in [(&dim_obj, &dim_path, dim_bytes.len()), (&fact_obj, &fact_path, fact_bytes.len())] {
+        let reader = SerializedFileReader::try_from(local_path.as_path()).unwrap();
+        let md = Arc::new(reader.metadata().clone());
+        let meta = ObjectMeta {
+            location: obj.clone(),
+            last_modified: Default::default(),
+            size: len as u64,
+            e_tag: None,
+            version: None,
+        };
+        cache_remote_parquet_footer(cache.as_ref(), &store_url, meta, md);
+    }
+
+    let dim_source = LocalParquetSource::from_files(
+        vec![
+            LocalParquetFile::object_store_uri("s3://lakehouse/warehouse/dim.parquet")
+                .unwrap()
+                .with_file_size_bytes(dim_bytes.len() as u64),
+        ],
+        Arc::clone(&dim_schema),
+        vec!["d_key".into(), "d_name".into()],
+    )
+    .with_reader_predicate(Expr::binary(
+        Expr::column("d_name"),
+        BinaryOp::Eq,
+        Expr::Literal(LiteralValue::Utf8("EUROPE".to_string())),
+    ));
+    let fact_source = LocalParquetSource::from_files(
+        vec![
+            LocalParquetFile::object_store_uri("s3://lakehouse/warehouse/fact.parquet")
+                .unwrap()
+                .with_file_size_bytes(fact_bytes.len() as u64),
+        ],
+        Arc::clone(&fact_schema),
+        vec!["f_key".into(), "f_val".into()],
+    );
+
+    let mut builder = QueryPlanBuilder::new();
+    let dim_node = builder.add_source(SourceNode::LocalParquet(dim_source));
+    let fact_node = builder.add_source(SourceNode::LocalParquet(fact_source));
+    let join_schema = Arc::new(Schema::new(vec![Field::new("f_val", DataType::Int64, false)]));
+    let join_node = builder
+        .add_join(
+            dim_node,
+            fact_node,
+            JoinSpec::new(
+                JoinType::Inner,
+                vec![JoinKey::new(ColumnRef::input(0, "d_key", "d_key"), ColumnRef::input(1, "f_key", "f_key"))],
+            )
+            .with_build_side(JoinSide::Left)
+            .with_output_projection(vec![JoinOutputColumn::new(
+                JoinSide::Right,
+                ColumnRef::input(1, "f_val", "f_val"),
+                "f_val",
+            )]),
+            join_schema,
+        )
+        .unwrap();
+    let plan = builder.finish_with_host_sink(join_node).unwrap();
+
+    let pruned = prune_native_query_plan(plan, &runtime_env, PlanningPolicy::default()).await.unwrap();
+    let pruned_fact = local_parquet_source(&pruned, fact_node).expect("fact source present");
+    assert_eq!(
+        pruned_fact.files[0].row_groups.as_deref(),
+        Some(&[2][..]),
+        "dimension key 200 must prune the remote fact file down to row group 2"
+    );
+    assert_eq!(head_calls.load(Ordering::Relaxed), 0, "known sizes + cached footers must send zero HEADs");
+    {
+        let gets = get_paths.lock().unwrap();
+        assert!(
+            gets.iter().all(|path| path == "warehouse/dim.parquet"),
+            "fact file must use cached footer with zero remote GETs, saw {gets:?}"
+        );
+    }
+
+    // Oversized dimension source (row_group_rows > max_dimension_rows) skips with zero GETs.
+    get_paths.lock().unwrap().clear();
+    let oversized_dim = LocalParquetSource::from_files(
+        vec![
+            LocalParquetFile::object_store_uri("s3://lakehouse/warehouse/dim.parquet")
+                .unwrap()
+                .with_file_size_bytes(dim_bytes.len() as u64)
+                .with_row_group_rows(vec![2_000_000]),
+        ],
+        Arc::clone(&dim_schema),
+        vec!["d_key".into(), "d_name".into()],
+    )
+    .with_reader_predicate(Expr::binary(
+        Expr::column("d_name"),
+        BinaryOp::Eq,
+        Expr::Literal(LiteralValue::Utf8("EUROPE".to_string())),
+    ));
+    let fact_source = LocalParquetSource::from_files(
+        vec![
+            LocalParquetFile::object_store_uri("s3://lakehouse/warehouse/fact.parquet")
+                .unwrap()
+                .with_file_size_bytes(fact_bytes.len() as u64),
+        ],
+        Arc::clone(&fact_schema),
+        vec!["f_key".into(), "f_val".into()],
+    );
+    let mut builder = QueryPlanBuilder::new();
+    let dim_node = builder.add_source(SourceNode::LocalParquet(oversized_dim));
+    let fact_node = builder.add_source(SourceNode::LocalParquet(fact_source));
+    let join_schema = Arc::new(Schema::new(vec![Field::new("f_val", DataType::Int64, false)]));
+    let join_node = builder
+        .add_join(
+            dim_node,
+            fact_node,
+            JoinSpec::new(
+                JoinType::Inner,
+                vec![JoinKey::new(ColumnRef::input(0, "d_key", "d_key"), ColumnRef::input(1, "f_key", "f_key"))],
+            )
+            .with_build_side(JoinSide::Left)
+            .with_output_projection(vec![JoinOutputColumn::new(
+                JoinSide::Right,
+                ColumnRef::input(1, "f_val", "f_val"),
+                "f_val",
+            )]),
+            join_schema,
+        )
+        .unwrap();
+    let oversized_plan = builder.finish_with_host_sink(join_node).unwrap();
+    let unpruned = prune_native_query_plan(oversized_plan, &runtime_env, PlanningPolicy::default()).await.unwrap();
+    assert_eq!(local_parquet_source(&unpruned, fact_node).unwrap().files[0].row_groups, None);
+    assert!(get_paths.lock().unwrap().is_empty(), "oversized dimension must skip before any remote GET");
+    assert_eq!(head_calls.load(Ordering::Relaxed), 0);
+
+    remove_fixture(dir);
+}

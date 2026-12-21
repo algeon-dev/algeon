@@ -10,6 +10,7 @@ use std::{
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
 use super::{
+    ExcludedRows,
     diagnostics::{
         LocalParquetDiagnosticColumns, PredicateDisposition, RejectedSourceFeature, SourceDiagnostics,
         ZeroColumnCountDisposition, files_have_proven_direct_device_read, redacted_debug_value,
@@ -529,7 +530,10 @@ impl LocalParquetSource {
     /// Returns true if `predicate` can be lowered to the cuDF Parquet reader AST
     /// using this source's read-column projection.
     pub fn reader_predicate_is_supported(&self, predicate: &Expr, ctx: AnalysisContext<'_>) -> bool {
-        reader_predicate_root_is_supported(predicate)
+        // The reader would drop rows before execution removes excluded rows
+        // by their position in the decoded chunk.
+        self.files.iter().all(|file| file.excluded_rows.is_none())
+            && reader_predicate_root_is_supported(predicate)
             && reader_predicate_expr_is_supported(self, predicate, ctx)
             && (!reader_predicate_references_decimal_column(self, predicate)
                 || reader_predicate_source_contract_shape_is_supported(self, predicate))
@@ -711,7 +715,7 @@ impl LocalParquetSource {
     fn has_complete_untransformed_graph_rowset(&self) -> bool {
         self.scan_limit.is_none()
             && self.reader_predicate.is_none()
-            && self.files.iter().all(|file| file.row_groups.is_none())
+            && self.files.iter().all(|file| file.row_groups.is_none() && file.excluded_rows.is_none())
     }
 
     /// Whether diagnostics indicate that direct device read is supported.
@@ -852,6 +856,16 @@ pub struct LocalParquetFile {
     pub reader_decimal_types: Vec<ParquetReaderDecimalType>,
     /// Values for `LocalParquetSource::partition_columns` in source order.
     pub partition_values: Vec<LiteralValue>,
+    /// Physical rows the scan must not emit. A file with excluded rows needs
+    /// an explicit `row_groups` selection, footer `row_group_rows` and a
+    /// source that decodes at least one column; see [`ExcludedRows`].
+    pub excluded_rows: Option<ExcludedRows>,
+    /// Digest of the footer schema, from
+    /// [`parquet_schema_digest`](crate::chunk::row_group::parquet_schema_digest).
+    /// Chunks of files with different digests never share a batched read.
+    /// `None` when the frontend did not read the footer; chunk planning then
+    /// takes it from the footer it loads.
+    pub parquet_schema_digest: Option<[u8; 32]>,
 }
 
 impl fmt::Debug for LocalParquetFile {
@@ -875,6 +889,11 @@ impl fmt::Debug for LocalParquetFile {
             .field("row_group_null_counts", &self.row_group_null_counts)
             .field("reader_decimal_types", &self.reader_decimal_types)
             .field("partition_values", &self.partition_values)
+            .field("excluded_rows", &self.excluded_rows)
+            .field(
+                "parquet_schema_digest",
+                &self.parquet_schema_digest.map(|digest| blake3::Hash::from(digest).to_hex()),
+            )
             .finish()
     }
 }
@@ -917,6 +936,8 @@ impl LocalParquetFile {
             row_group_null_counts: BTreeMap::new(),
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
+            excluded_rows: None,
+            parquet_schema_digest: None,
         }
     }
 
@@ -944,6 +965,8 @@ impl LocalParquetFile {
             row_group_null_counts: BTreeMap::new(),
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
+            excluded_rows: None,
+            parquet_schema_digest: None,
         })
     }
 
@@ -970,6 +993,8 @@ impl LocalParquetFile {
             row_group_null_counts: BTreeMap::new(),
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
+            excluded_rows: None,
+            parquet_schema_digest: None,
         })
     }
 
@@ -1081,6 +1106,18 @@ impl LocalParquetFile {
     /// Sets per-read-column decimal storage types proven from Parquet metadata.
     pub fn with_reader_decimal_types(mut self, reader_decimal_types: Vec<ParquetReaderDecimalType>) -> Self {
         self.reader_decimal_types = reader_decimal_types;
+        self
+    }
+
+    /// Sets the footer schema digest.
+    pub fn with_parquet_schema_digest(mut self, digest: [u8; 32]) -> Self {
+        self.parquet_schema_digest = Some(digest);
+        self
+    }
+
+    /// Sets the physical rows the scan must not emit.
+    pub fn with_excluded_rows(mut self, excluded_rows: ExcludedRows) -> Self {
+        self.excluded_rows = Some(excluded_rows);
         self
     }
 

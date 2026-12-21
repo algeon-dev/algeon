@@ -29,6 +29,25 @@ impl SourceReadUnit {
         Self::Batch(batch)
     }
 
+    pub(in crate::exec::bounded) fn to_batch(&self) -> SourceChunkBatch {
+        match self {
+            Self::Batch(batch) => batch.clone(),
+            Self::Chunk { chunk, .. } => SourceChunkBatch {
+                batch_index: chunk.chunk_index,
+                estimated_source_read_bytes: chunk.estimated_source_read_bytes,
+                source_batching_reason: "read_ahead_singleton".to_string(),
+                chunks: vec![(**chunk).clone()],
+            },
+        }
+    }
+
+    pub(in crate::exec::bounded) fn chunks(&self) -> &[SourceChunk] {
+        match self {
+            Self::Batch(batch) => &batch.chunks,
+            Self::Chunk { chunk, .. } => std::slice::from_ref(chunk),
+        }
+    }
+
     /// The units that replace this one after a query-cap rejection. A batch halves by chunk
     /// and records `SourceReadFact::ChunkRetried`; a chunk shrinks as [`shrink_source_chunk`]
     /// describes.
@@ -339,6 +358,7 @@ mod tests {
                 row_group_decoded_bytes: Some(vec![200, 200, 200, 200]),
                 row_group_column_elements: None,
                 row_group_rows: Some(vec![10, 10, 10, 10]),
+                parquet_schema_digest: None,
             }),
             reader_decimal_types: vec![ParquetReaderDecimalType::new(
                 "price",

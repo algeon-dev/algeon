@@ -30,13 +30,14 @@ query-runtime = { workspace = true }
 # Typed cause of Iceberg FileIO errors, read by error classification.
 opendal = { version = "0.59", default-features = false }
 parquet = { workspace = true, features = ["arrow"] }
+roaring = { workspace = true }
 # iceberg-rust builds reqwest without TLS; REST catalogs behind HTTPS need it.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [build-dependencies]
 rapids-build-support = { workspace = true }

@@ -112,6 +112,17 @@ impl<U> RetryWork<U> {
         &mut self,
         execution: &mut BoundedExecutionAttempt<'_>,
         mut run: impl FnMut(&mut BoundedExecutionAttempt<'_>, &U) -> Result<T>,
+        shrink: impl FnMut(&mut BoundedExecutionAttempt<'_>, U, QueryError) -> Result<Vec<U>>,
+    ) -> Option<Result<T>> {
+        self.next_with_peek(execution, |execution, unit, _next| run(execution, unit), shrink)
+    }
+
+    /// Like [`Self::next`], passing the next queued unit (if any) to `run` so
+    /// a source driver can start reading it ahead of the current unit.
+    pub(in crate::exec) fn next_with_peek<T>(
+        &mut self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+        mut run: impl FnMut(&mut BoundedExecutionAttempt<'_>, &U, Option<&U>) -> Result<T>,
         mut shrink: impl FnMut(&mut BoundedExecutionAttempt<'_>, U, QueryError) -> Result<Vec<U>>,
     ) -> Option<Result<T>> {
         let result = 'work: loop {
@@ -121,7 +132,8 @@ impl<U> RetryWork<U> {
                 if let Err(error) = execution.context().check_cancellation(self.stage) {
                     break 'work Err(error);
                 }
-                let error = match run(execution, &unit) {
+                let peek = self.pending.front();
+                let error = match run(execution, &unit, peek) {
                     Ok(output) => return Some(Ok(output)),
                     Err(error) => error,
                 };
@@ -129,6 +141,9 @@ impl<U> RetryWork<U> {
                     break 'work Err(error);
                 }
                 execution.metrics().record_retry_resource_exhausted();
+                if execution.context().release_read_ahead() {
+                    continue;
+                }
                 match room.after(execution, &error) {
                     Ok(true) => {},
                     Ok(false) => break room.annotate(error),
@@ -193,6 +208,9 @@ pub(in crate::exec) fn run_step<T>(
             return Err(error);
         }
         execution.metrics().record_retry_resource_exhausted();
+        if execution.context().release_read_ahead() {
+            continue;
+        }
         if !room.after(execution, &error)? && !execution.wait_for_attempt_job_end(Some(since), stage)? {
             return Err(room.annotate(error));
         }

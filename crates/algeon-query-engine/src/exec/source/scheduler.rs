@@ -38,8 +38,18 @@ use query_runtime::{
 use super::{
     BoundedExecutionAttempt, ExecutionContext, ExecutionMetrics, GpuDataFrame, LocalParquetSource, QueryError,
     QueryErrorCode, Result, SourceChunk, attach_row_group_facts, cudf_query_error, observed_chunk_row_group_count,
-    parquet_chunk_path_fact, read_local_parquet_chunk,
+    parquet_chunk_path_fact, read_local_parquet_chunk, read_local_parquet_chunk_batch,
 };
+use crate::chunk::SourceChunkBatch;
+
+/// What one scheduled batch read decodes and the budget it runs under.
+pub(in crate::exec) struct ScheduledSourceRead {
+    pub(in crate::exec) source: LocalParquetSource,
+    pub(in crate::exec) batch: SourceChunkBatch,
+    pub(in crate::exec) budget_bytes: u64,
+    pub(in crate::exec) budget_boundary: &'static str,
+    pub(in crate::exec) reader_dynamic_filter_count: usize,
+}
 
 /// Process-wide span ids for source-read observations. The plan span is id 1 and operator-stage
 /// spans start at `1 << 32`, so this range sits between them.
@@ -141,12 +151,12 @@ impl ReadinessEvent {
 fn observe_abandoned_readiness(
     result: Result<(GpuDataFrame, Option<ReadinessEvent>)>,
     chunk: &SourceChunk,
-    execution: &BoundedExecutionAttempt<'_>,
+    context: &ExecutionContext,
 ) {
     let Ok((_, readiness)) = result else { return };
     let Some(readiness) = readiness else { return };
     if let Err(error) = readiness.synchronize_for_commit(chunk) {
-        if let Some(scope) = execution.context().runtime_execution_scope() {
+        if let Some(scope) = context.runtime_execution_scope() {
             let summary = CleanupFailureSummary::from_native_error(CleanupFailurePhase::TaskExecution, &error);
             scope.observation().record_attempt_cleanup_failure(summary);
         } else {
@@ -344,6 +354,66 @@ where
 /// `finish` can attach the chunk facts at the join. It records one terminal lifecycle
 /// event: `ReadFinished`, `Cancelled` for `QueryErrorCode::Cancelled`, `ReadFailed` otherwise, or
 /// `Panicked` from `SourceReadWorkerGuard::drop` on unwind.
+fn read_local_parquet_batch_worker(
+    context: ExecutionContext,
+    read: ScheduledSourceRead,
+    metrics: ExecutionMetrics,
+) -> impl FnOnce(Duration, Option<Arc<SourceReadObservation>>) -> ScheduledLocalParquetReadResult + Send + 'static {
+    move |_queue_wait, observation| {
+        let ScheduledSourceRead { source, batch, budget_bytes, budget_boundary, reader_dynamic_filter_count } = read;
+        let first_chunk = batch.chunks[0].clone();
+        let read_started_at = Instant::now();
+        let mut observation_guard = SourceReadWorkerGuard::new(observation);
+        let frame = read_local_parquet_chunk_batch(
+            &context,
+            &source,
+            &batch,
+            budget_bytes,
+            budget_boundary,
+            reader_dynamic_filter_count,
+            &metrics,
+        )
+        .and_then(|frame| match ReadinessEvent::record_on_worker_stream(&context) {
+            Ok(readiness) => Ok((frame, Some(readiness))),
+            Err(record_error) => {
+                eprintln!(
+                    "[query_engine::source_scheduler] warning: failed to record source read readiness on the worker stream, falling back to host synchronization: {record_error}"
+                );
+                context.runtime()?.synchronize().map_err(|error| {
+                    attach_row_group_facts(
+                        cudf_query_error(
+                            "query_engine.source_scheduler.worker_sync",
+                            "failed to synchronize scheduled source read worker stream",
+                            error,
+                        ),
+                        &first_chunk,
+                    )
+                })?;
+                Ok((frame, None))
+            },
+        });
+        let observed_row_group_count = frame.is_ok().then(|| {
+            batch
+                .chunks
+                .iter()
+                .map(|chunk| observed_chunk_row_group_count(chunk).unwrap_or_else(|| chunk.row_group_count()) as u64)
+                .sum()
+        });
+        let read_duration_ns = read_started_at.elapsed().as_nanos() as u64;
+        match &frame {
+            Ok(_) => observation_guard.terminal(SourceReadLifecycleState::ReadFinished { read_duration_ns }),
+            Err(error) if error.code() == QueryErrorCode::Cancelled => {
+                observation_guard.terminal(SourceReadLifecycleState::Cancelled)
+            },
+            Err(error) => observation_guard.terminal(SourceReadLifecycleState::ReadFailed {
+                error_code: error.code().to_string(),
+                read_duration_ns,
+            }),
+        }
+        ScheduledLocalParquetReadResult { frame, observed_row_group_count }
+    }
+}
+
 fn read_local_parquet_chunk_worker(
     context: ExecutionContext,
     source: LocalParquetSource,
@@ -540,6 +610,51 @@ impl ScheduledLocalParquetRead {
         .map(Some)
     }
 
+    /// Starts an optional background read of a single- or multi-chunk batch on
+    /// a free attempt auxiliary permit, returning `Ok(None)` when running
+    /// inside an attempt work lease or when no auxiliary permit is free.
+    pub(in crate::exec) fn spawn_batch_prefetch(
+        context: ExecutionContext,
+        metrics: ExecutionMetrics,
+        read: ScheduledSourceRead,
+        attempt: usize,
+    ) -> Result<Option<Self>> {
+        if context.is_attempt_work_lease_context() || read.batch.chunks.is_empty() {
+            return Ok(None);
+        }
+        let first_chunk = read.batch.chunks[0].clone();
+        let Some((lease, observation)) = try_acquire_source_read_lease(&context, &first_chunk, attempt)? else {
+            return Ok(None);
+        };
+        let consumer = context.runtime()?;
+        let queue_start = SourceReadQueueStart::new(observation.as_deref());
+        let thread_context = lease.context().clone();
+        let worker_cancellation = thread_context.cancellation().clone();
+        let worker_executor = thread_context.gpu_executor()?;
+        let job_context = thread_context.clone();
+        let worker_body = read_local_parquet_batch_worker(thread_context, read, metrics);
+        let worker = spawn_registered_source_read_worker(
+            queue_start,
+            observation.clone(),
+            worker_cancellation,
+            &worker_executor,
+            move |queue_wait, observation| {
+                let _job = job_context.begin_attempt_job();
+                worker_body(queue_wait, observation)
+            },
+        )?;
+        Ok(Some(Self {
+            chunk: first_chunk,
+            state: ScheduledLocalParquetReadState::Running {
+                worker,
+                source_read_lease: Box::new(lease),
+                consumer,
+                observation,
+            },
+            prefetch: true,
+        }))
+    }
+
     // A read issued from an attempt work lease already holds that attempt's auxiliary permit,
     // and a root context with no permit free may be the holder of every one through its own
     // lanes. Leasing, or waiting for, another permit could then make a permit holder wait on
@@ -721,12 +836,19 @@ impl ScheduledLocalParquetRead {
     /// still uses it. A read error or worker panic is not returned; a late decode failure is
     /// recorded as an attempt cleanup failure by `observe_abandoned_readiness`.
     pub(in crate::exec) fn abandon(self, execution: &mut BoundedExecutionAttempt<'_>) {
+        let context = execution.context().clone();
+        self.abandon_in(&context, execution.metrics());
+    }
+
+    /// Joins and discards the read outside a mutable attempt borrow, counting one
+    /// `PrefetchAbandoned` on `metrics`.
+    pub(in crate::exec) fn abandon_in(self, context: &ExecutionContext, metrics: &ExecutionMetrics) {
         let ScheduledLocalParquetRead { chunk, state, .. } = self;
         match state {
             // The inline read already completed and reported itself; an
             // abandoned read's frame is discarded unconsumed.
             ScheduledLocalParquetReadState::Inline { result, observation, .. } => {
-                observe_abandoned_readiness(result.frame, &chunk, execution);
+                observe_abandoned_readiness(result.frame, &chunk, context);
                 if let Some(observation) = &observation {
                     observation.record(SourceReadLifecycleState::ConsumerJoinStarted);
                     observation.record(SourceReadLifecycleState::ConsumerJoinFinished { join_duration_ns: 0 });
@@ -742,7 +864,7 @@ impl ScheduledLocalParquetRead {
                 // readiness is still observed so a late decode failure is
                 // attributed to its chunk and does not leak to an unrelated later fence.
                 if let Some(SupervisedWorkerJoin::Completed(result)) = worker.join() {
-                    observe_abandoned_readiness(result.frame, &chunk, execution);
+                    observe_abandoned_readiness(result.frame, &chunk, context);
                 }
                 if let Some(observation) = &observation {
                     observation.record(SourceReadLifecycleState::ConsumerJoinFinished {
@@ -751,7 +873,7 @@ impl ScheduledLocalParquetRead {
                 }
             },
         }
-        execution.record_source_read(SourceReadFact::PrefetchAbandoned);
+        metrics.record_source_read_prefetch_abandoned();
     }
 }
 

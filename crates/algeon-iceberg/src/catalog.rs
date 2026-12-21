@@ -1,6 +1,10 @@
 //! Iceberg REST and Glue catalogs as DataFusion catalogs.
 
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use algeon::{
     error::{ErrorCode, Result},
@@ -153,6 +157,7 @@ impl IcebergCatalogProvider {
                 namespace: namespace.clone(),
                 table_names: tables.into_iter().map(|table| table.name().to_string()).collect(),
                 storage: storage.clone(),
+                cached_tables: Mutex::new(HashMap::new()),
             };
             schemas.insert(name.clone(), Arc::new(schema));
         }
@@ -178,6 +183,10 @@ pub struct IcebergSchemaProvider {
     namespace: NamespaceIdent,
     table_names: Vec<String>,
     storage: Option<S3SourceStorageProfile>,
+    /// Last loaded provider per table, reused while the catalog returns the
+    /// same metadata and snapshot so Iceberg's per-table manifest cache
+    /// survives across planning passes without hiding new commits.
+    cached_tables: Mutex<HashMap<String, Arc<IcebergTableProvider>>>,
 }
 
 impl fmt::Debug for IcebergSchemaProvider {
@@ -197,11 +206,30 @@ impl SchemaProvider for IcebergSchemaProvider {
 
     async fn table(&self, name: &str) -> DataFusionResult<Option<Arc<dyn TableProvider>>> {
         let ident = TableIdent::new(self.namespace.clone(), name.to_string());
-        match IcebergTableProvider::try_new(Arc::clone(&self.catalog), ident, self.storage.clone()).await {
-            Ok(provider) => Ok(Some(Arc::new(provider))),
-            Err(error) if error.code() == ErrorCode::ObjectNotFound => Ok(None),
-            Err(error) => Err(DataFusionError::from(error)),
+        let loaded = match self.catalog.load_table(&ident).await {
+            Ok(table) => table,
+            Err(source) => {
+                let error = iceberg_error("algeon_iceberg.load_table", "failed to load the Iceberg table", source)
+                    .with_fact("table", &ident);
+                if error.code() == ErrorCode::ObjectNotFound {
+                    self.cached_tables.lock().unwrap_or_else(PoisonError::into_inner).remove(name);
+                    return Ok(None);
+                }
+                return Err(DataFusionError::from(error));
+            },
+        };
+        if let Some(cached) = self.cached_tables.lock().unwrap_or_else(PoisonError::into_inner).get(name).cloned()
+            && cached.matches_loaded(&loaded)
+        {
+            return Ok(Some(cached as Arc<dyn TableProvider>));
         }
+        let provider =
+            Arc::new(IcebergTableProvider::from_loaded(loaded, self.storage.clone()).map_err(DataFusionError::from)?);
+        self.cached_tables
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_string(), Arc::clone(&provider));
+        Ok(Some(provider as Arc<dyn TableProvider>))
     }
 
     fn table_exist(&self, name: &str) -> bool {

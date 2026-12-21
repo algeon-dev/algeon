@@ -5,9 +5,8 @@ description: Check CPU and GPU requirements and install the Linux tools for sour
 
 # Prerequisites
 
-Algeon supports Linux only. To skip the source build, check the
-[CPU requirement](#cpu-requirement) and the GPU, driver and container runtime
-requirements for the [published server image](./docker.md#run-the-published-image).
+Algeon supports Linux only. To run the server in Docker, check the
+[container host requirements](./docker.md#container-host-requirements).
 
 For a source build, use the [RAPIDS install guide](https://docs.rapids.ai/install/)
 to check GPU support and compatible versions of the NVIDIA driver, CUDA toolkit,

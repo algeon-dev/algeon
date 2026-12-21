@@ -32,9 +32,9 @@ use crate::{
         WindowNode, WindowSpec,
     },
     source::{
-        GpuResidentSource, GraphSimpleDirectedEdgeTopology, LiteralBatchSource, LocalParquetFile, LocalParquetSource,
-        MissingColumn, ParquetReaderDecimalType, ParquetSourceLocation, PartitionColumn, ResolvedParquetSource,
-        SourceColumnRef, SourceNode,
+        ExcludedRows, GpuResidentSource, GraphSimpleDirectedEdgeTopology, LiteralBatchSource, LocalParquetFile,
+        LocalParquetSource, MissingColumn, ParquetReaderDecimalType, ParquetSourceLocation, PartitionColumn,
+        ResolvedParquetSource, SourceColumnRef, SourceNode,
     },
 };
 
@@ -488,7 +488,13 @@ impl StableHash for JoinSpec {
     }
 }
 
-stable_hash_via_hash!(ParquetReaderDecimalType, SourceColumnRef, ParquetSourceLocation, ResolvedParquetSource);
+stable_hash_via_hash!(
+    ParquetReaderDecimalType,
+    SourceColumnRef,
+    ParquetSourceLocation,
+    ResolvedParquetSource,
+    ExcludedRows
+);
 
 stable_hash_fields! {
     LiteralBatchSource { schema, batches }
@@ -512,6 +518,8 @@ stable_hash_fields! {
         row_group_null_counts,
         reader_decimal_types,
         partition_values,
+        excluded_rows,
+        parquet_schema_digest,
     }
     PartitionColumn { name, data_type, nullable }
     MissingColumn { name, data_type, nullable }

@@ -50,6 +50,13 @@ impl CompiledGpuTaskExecutor<'_> {
                     )
                 })
             },
+            (PlanNode::Filter(filter), CompiledGpuResourcePayload::SourceStreamUnion(streams)) => {
+                self.apply_dynamic_filters_to_filter_source_streams(node_id, filter, streams).map(|streams| {
+                    CompiledGpuResource::source_stream_union(
+                        streams.into_iter().map(|stream| stream.with_filter_stage(node_id, filter.clone())).collect(),
+                    )
+                })
+            },
             (PlanNode::Filter(filter), CompiledGpuResourcePayload::ResidentFrame { frame, .. }) => self
                 .apply_dynamic_filters_to_filter_frame(node_id, filter, *frame)
                 .and_then(|frame| {
@@ -76,6 +83,14 @@ impl CompiledGpuTaskExecutor<'_> {
             (PlanNode::Projection(projection), CompiledGpuResourcePayload::JoinLeafLocalParquetSource(stream)) => {
                 Ok(CompiledGpuResource::join_leaf_local_parquet_source(
                     stream.with_projection_stage(node_id, projection.clone()),
+                ))
+            },
+            (PlanNode::Projection(projection), CompiledGpuResourcePayload::SourceStreamUnion(streams)) => {
+                Ok(CompiledGpuResource::source_stream_union(
+                    streams
+                        .into_iter()
+                        .map(|stream| stream.with_projection_stage(node_id, projection.clone()))
+                        .collect(),
                 ))
             },
             (PlanNode::Projection(projection), CompiledGpuResourcePayload::ResidentFrame { frame, .. }) => {

@@ -53,10 +53,17 @@ fn chunk(index: usize, row_groups: usize, bytes: u64, rows: Option<u64>) -> Sour
 
 /// A queue over `chunks` under a budget of `budget_mib`.
 fn queue(chunks: &[SourceChunk], lanes: usize, budget_mib: u64) -> SourceQueue {
+    let measure = planned_bytes(chunks).map_or_else(
+        || InputMeasure::Chunks { whole: chunks.len() as u64 },
+        |whole| InputMeasure::PlannedBytes { whole },
+    );
     SourceQueue {
-        chunks: chunks.iter().cloned().collect(),
-        singleton_reason: None,
-        measure: InputMeasure::of(chunks),
+        streams: VecDeque::from([QueuedSourceStream {
+            stream_index: 0,
+            chunks: chunks.iter().cloned().collect(),
+            singleton_reason: None,
+        }]),
+        measure,
         policy: BoundedSourceBatchingPolicy::default(),
         memory_policy: MemoryControlPolicy {
             device_budget_bytes: budget_mib * MIB,
@@ -77,7 +84,7 @@ fn queue(chunks: &[SourceChunk], lanes: usize, budget_mib: u64) -> SourceQueue {
 /// The batches of hash-partitioned rows the queue hands out while nothing is stored.
 fn partitioned_batches(queue: &mut SourceQueue) -> Vec<SourceChunkBatch> {
     std::iter::from_fn(|| queue.next_batch(StoredBytes::default(), InputTreatment::Partition))
-        .map(|(batch, _)| batch)
+        .map(|(_, batch, _)| batch)
         .collect()
 }
 
@@ -108,12 +115,12 @@ fn batches_fill_a_lane_by_planned_bytes_and_keep_every_chunk_once() {
 
     let mut reduced = queue(&chunks, 2, 1200);
     assert_eq!(
-        reduced.next_batch(StoredBytes::default(), InputTreatment::Reduce).expect("first batch").0.chunk_count(),
+        reduced.next_batch(StoredBytes::default(), InputTreatment::Reduce).expect("first batch").1.chunk_count(),
         5
     );
 
     let mut singletons = queue(&chunks, 2, 1200);
-    singletons.singleton_reason = Some("partition_columns");
+    singletons.streams[0].singleton_reason = Some("partition_columns");
     assert_eq!(chunk_counts(&partitioned_batches(&mut singletons)), [1; 7]);
 }
 
@@ -129,7 +136,7 @@ fn the_widest_observed_rows_and_the_held_bytes_bound_a_batch() {
         queue.observe(&read_of(10, 10 * KIB, 10 * KIB));
         queue.observe(&read_of(1_000, 1_000, 1_000));
         let stored = StoredBytes { device: held_mib / 2 * MIB, ..StoredBytes::default() };
-        std::iter::from_fn(|| queue.next_batch(stored, treatment)).map(|(batch, _)| batch).collect::<Vec<_>>()
+        std::iter::from_fn(|| queue.next_batch(stored, treatment)).map(|(_, batch, _)| batch).collect::<Vec<_>>()
     };
 
     // Half of 768 MiB holds 128 Ki partitioned rows or 192 Ki reduced ones.
@@ -156,7 +163,7 @@ fn batches_beside_states(chunks: &[SourceChunk], after_input_mib: u64) -> Vec<(u
     queue.observe(&read_of(1_000, 1_000, 1_000));
     let stored = StoredBytes { device: 512 * MIB, after_input: after_input_mib * MIB, states: 512 * MIB };
     std::iter::from_fn(|| queue.next_batch(stored, InputTreatment::Partition))
-        .map(|(batch, room)| (row_groups(&batch).len(), room.bytes / MIB, room.spare))
+        .map(|(_, batch, room)| (row_groups(&batch).len(), room.bytes / MIB, room.spare))
         .collect()
 }
 

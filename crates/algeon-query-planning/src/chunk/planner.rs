@@ -35,6 +35,10 @@ fn source_read_bytes_for_batch_chunks(chunks: &[SourceChunk]) -> Option<u64> {
 
 /// Groups compatible adjacent chunks for multi-source Parquet reads.
 ///
+/// Chunks of files whose footer schemas differ never share a batch, since the
+/// multi-source reader requires one schema; see
+/// [`parquet_schema_digest`](super::row_group::parquet_schema_digest).
+///
 /// Incompatible chunks remain singleton batches. `max_batch_source_read_bytes`
 /// is a planning target compared with each chunk's decoded estimate, or its
 /// source-read bytes when it has none; chunks without either estimate are kept
@@ -129,8 +133,8 @@ fn chunk_multi_source_batch_rejection(chunk: &SourceChunk) -> Option<&'static st
     if chunk.read_columns.is_empty() {
         return Some("ineligible_empty_read_columns");
     }
-    if !chunk.partition_values.is_empty() {
-        return Some("ineligible_partition_values");
+    if !chunk.partition_values.is_empty() && chunk.known_row_count.is_none() {
+        return Some("ineligible_partition_values_unknown_rows");
     }
     if chunk.scan_limit_rows.is_some() {
         return Some("ineligible_scan_limit");
@@ -181,6 +185,9 @@ fn source_chunk_batch_extension_rejection(
     }
     if left.resolved_source.read_strategy() != right.resolved_source.read_strategy() {
         return Some("incompatible_read_strategy");
+    }
+    if left.source_file.parquet_schema_digest != right.source_file.parquet_schema_digest {
+        return Some("incompatible_parquet_schema");
     }
     let Some(current_bytes) = current_bytes else {
         return Some("incompatible_missing_current_bytes");

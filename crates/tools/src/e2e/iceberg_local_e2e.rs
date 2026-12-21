@@ -8,8 +8,8 @@
 //! `iceberg` feature, and checks the catalogs through a Flight SQL client:
 //! the catalog, namespace and table listings, a native aggregate over a
 //! REST table and a Glue table, metadata-only schema changes and the
-//! rejection of a position-delete file. Every namespace, table and object
-//! it wrote is removed at the end.
+//! visible rows of a snapshot with a position-delete file. The runner removes
+//! every namespace, table and object it wrote.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -25,9 +25,10 @@ use std::{
 
 use algeon::{
     backend::GpuMemoryOwnership,
+    planner::GpuExecutionMode,
     server::{
-        ALGEON_SERVER_CONFIG_FILE_ENV, ERROR_CODE_METADATA_KEY, FlightSqlServer, REASON_METADATA_KEY, ServerConfig,
-        ServerShutdown, backend_from_server_config, build_session_context_with_backend,
+        ALGEON_SERVER_CONFIG_FILE_ENV, FlightSqlServer, ServerConfig, ServerShutdown, backend_from_server_config,
+        build_session_context_with_backend,
     },
 };
 use algeon_iceberg::{connect_catalog, register_iceberg_catalogs};
@@ -64,7 +65,7 @@ use iceberg::{
 };
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use tokio_util::sync::CancellationToken;
-use tonic::{Code, Status, transport::Channel};
+use tonic::transport::Channel;
 
 use crate::connection_retry::{ConnectionRetryConfig, connect_with_retry};
 
@@ -116,7 +117,14 @@ pub async fn run(args: Vec<String>) -> E2eResult<()> {
     let mut written = Written::default();
     let result = async {
         write_tables(&rest, &glue, &namespace, &mut written).await?;
-        serve_and_check(config, &namespace, rest.as_ref()).await
+        for mode in
+            [GpuExecutionMode::FunctionsOnly, GpuExecutionMode::NativePreferred, GpuExecutionMode::NativeRequired]
+        {
+            let mut config = config.clone();
+            config.native_optimizer_config = config.native_optimizer_config.with_execution_mode(mode);
+            serve_and_check(config, &namespace, rest.as_ref()).await?;
+        }
+        E2eResult::Ok(())
     }
     .await;
     let cleanup = remove(written).await;
@@ -132,9 +140,9 @@ fn print_usage() {
     println!(
         "Usage: iceberg-local-e2e\n\n\
          Writes Iceberg tables through a REST catalog and a Glue catalog, serves both from an in-process\n\
-         Flight SQL server in native_required mode, checks listings, native aggregates, metadata-only\n\
-         schema changes and position-delete rejection, and removes what it wrote. It needs the\n\
-         services of crates/tools/fixtures/iceberg-local/compose.yaml: RustFS at {S3_ENDPOINT}, the REST\n\
+         Flight SQL server, and removes what it wrote. It checks listings, aggregates and metadata-only\n\
+         schema changes in native_required mode and checks visible rows after a position delete in all\n\
+         three modes. It needs the services of crates/tools/fixtures/iceberg-local/compose.yaml: RustFS at {S3_ENDPOINT}, the REST\n\
          catalog at {REST_URI} and moto as Glue at {GLUE_ENDPOINT}. S3 and Glue credentials come from the\n\
          default AWS chain.\n\n\
            docker compose -f crates/tools/fixtures/iceberg-local/compose.yaml up -d --wait\n\
@@ -372,6 +380,7 @@ async fn remove(written: Written) -> E2eResult<()> {
 /// from `config`, the Iceberg catalogs registered on that session, then the
 /// Flight SQL server around both.
 async fn serve_and_check(config: ServerConfig, namespace: &str, rest: &dyn Catalog) -> E2eResult<()> {
+    let mode = config.native_optimizer_config.execution_mode();
     let backend = backend_from_server_config(&config)?;
     let ctx = build_session_context_with_backend(&config, &backend).await?;
     register_iceberg_catalogs(&ctx, &config).await?;
@@ -387,7 +396,7 @@ async fn serve_and_check(config: ServerConfig, namespace: &str, rest: &dyn Catal
         .build()
         .await?;
     let serving = tokio::spawn(server.serve());
-    let checks = check_server(addr, namespace, rest).await;
+    let checks = check_server(addr, namespace, rest, mode).await;
     shutdown.cancel();
     let served = serving.await?;
     checks?;
@@ -395,7 +404,7 @@ async fn serve_and_check(config: ServerConfig, namespace: &str, rest: &dyn Catal
     Ok(())
 }
 
-async fn check_server(addr: SocketAddr, namespace: &str, rest: &dyn Catalog) -> E2eResult<()> {
+async fn check_server(addr: SocketAddr, namespace: &str, rest: &dyn Catalog, mode: GpuExecutionMode) -> E2eResult<()> {
     let url = format!("http://{addr}");
     let mut client = connect_with_retry(
         &url,
@@ -404,6 +413,11 @@ async fn check_server(addr: SocketAddr, namespace: &str, rest: &dyn Catalog) -> 
         |error| format!("no Flight SQL server accepted connections at {url}: {error}"),
     )
     .await?;
+
+    check_position_delete(&mut client, namespace, mode).await?;
+    if mode != GpuExecutionMode::NativeRequired {
+        return Ok(());
+    }
 
     let info = client.get_catalogs().await?;
     let catalogs = string_column(&fetch(&mut client, info).await?, "catalog_name")?;
@@ -468,8 +482,6 @@ async fn check_server(addr: SocketAddr, namespace: &str, rest: &dyn Catalog) -> 
         println!("{catalog} aggregate ok: native plan, {} rows over {} ids", rows.len(), ids.len());
     }
 
-    let query = format!("SELECT COUNT(*) FROM {REST_CATALOG}.{namespace}.{DELETES_TABLE}");
-    check_rejection(&mut client, &query, "iceberg_delete_files").await?;
     check_schema_changes(&mut client, rest, namespace).await
 }
 
@@ -543,23 +555,38 @@ async fn check_schema_changes(
     Ok(())
 }
 
-async fn check_rejection(client: &mut FlightSqlServiceClient<Channel>, query: &str, expected: &str) -> E2eResult<()> {
-    let status = match execute(client, query).await {
-        Ok(_) => return Err(format!("{query} succeeded; expected {expected}").into()),
-        Err(FlightError::Tonic(status)) => *status,
-        Err(other) => return Err(format!("{query} failed without a gRPC status: {other}").into()),
-    };
-    let code = metadata_value(&status, ERROR_CODE_METADATA_KEY);
-    let reason = metadata_value(&status, REASON_METADATA_KEY);
-    if status.code() != Code::Unimplemented || code != Some("unsupported_table_feature") || reason != Some(expected) {
-        return Err(format!(
-            "{query} failed with {:?}, {ERROR_CODE_METADATA_KEY}={code:?}, {REASON_METADATA_KEY}={reason:?}: {}",
-            status.code(),
-            status.message()
-        )
-        .into());
+async fn check_position_delete(
+    client: &mut FlightSqlServiceClient<Channel>,
+    namespace: &str,
+    mode: GpuExecutionMode,
+) -> E2eResult<()> {
+    let table = format!("{REST_CATALOG}.{namespace}.{DELETES_TABLE}");
+    // The writer deletes row zero of the first file, whose ids start at zero.
+    let expected_ids = REST_FILES.iter().flat_map(Clone::clone).skip(1).collect::<Vec<_>>();
+    let count = i64::try_from(expected_ids.len())?;
+    for (query, expected) in [
+        (format!("SELECT id AS event_id FROM {table}"), expected_ids),
+        (format!("SELECT COUNT(*) AS n FROM {table}"), vec![count]),
+    ] {
+        if mode != GpuExecutionMode::FunctionsOnly {
+            let (path, reason, detail) = explain_gpu(client, &query).await?;
+            if path != "native" {
+                return Err(format!("{mode:?}: {query} reports {path}, reason {reason}: {detail}").into());
+            }
+        }
+        let batches = execute(client, &query).await?;
+        let mut actual = Vec::new();
+        for batch in &batches {
+            let column = batch.column(0).as_any().downcast_ref::<Int64Array>().ok_or("result column is not Int64")?;
+            actual.extend(column.iter());
+        }
+        actual.sort_unstable();
+        let expected = expected.into_iter().map(Some).collect::<Vec<_>>();
+        if actual != expected {
+            return Err(format!("{mode:?}: {query} returned {actual:?}, expected {expected:?}").into());
+        }
     }
-    println!("{query} rejected ok: UNIMPLEMENTED, unsupported_table_feature, {expected}");
+    println!("{mode:?}: position delete returned {count} visible rows");
     Ok(())
 }
 
@@ -628,8 +655,4 @@ fn expected_rows(ids: &[i64]) -> Vec<(i64, i64, i64)> {
         entry.1 += id * 3;
     }
     groups.into_iter().map(|(grp, (count, total))| (grp, count, total)).collect()
-}
-
-fn metadata_value<'a>(status: &'a Status, key: &str) -> Option<&'a str> {
-    status.metadata().get(key).and_then(|value| value.to_str().ok())
 }

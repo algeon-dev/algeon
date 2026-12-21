@@ -1,23 +1,16 @@
 ---
 sidebar_position: 5
 sidebar_label: Docker
-description: Run the published Flight SQL server image or package a local build, then test the connection.
+description: Run the published Flight SQL server image or package a local build and test the connection.
 ---
 
 # Docker
 
-The published image `ghcr.io/algeon-dev/algeon-server` runs the standalone
-Flight SQL server with cuGraph, cuVS and cuML. Build your own image to use
-a different GPU architecture, change features or package a modified server
-with your local RAPIDS libraries.
+[Run the published image](#run-the-server) or [build an image](#build-the-image)
+from your checkout and its local RAPIDS libraries. The default feature set
+includes cuGraph, cuVS, cuML and Iceberg.
 
-## Run the published image
-
-From the directory that holds your Parquet files:
-
-```bash
-docker run --rm --gpus all -p 127.0.0.1:50051:50051 -v "$PWD:/data:ro" ghcr.io/algeon-dev/algeon-server
-```
+## Container host requirements
 
 The host needs:
 
@@ -26,11 +19,11 @@ The host needs:
 - an NVIDIA driver R580 or newer, the first branch that supports CUDA 13;
 - the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
   which `--gpus all` uses to expose the driver to the container;
-- a GPU from the table below.
+- a GPU supported by the kernel images you bundle.
 
-The image carries kernel images for five targets. A GPU of compute capability
-8.9 runs the `sm_86` kernels, because a kernel image runs on GPUs of the same
-major version and an equal or higher minor version.
+The [release architecture list](#gpu-architectures) targets the GPUs below.
+It uses `sm_86` kernels for GPUs of compute capability 8.9 because those
+GPUs can run kernels built for a lower minor version of the same major version.
 
 | Compute capability | Kernel image | GPUs |
 | --- | --- | --- |
@@ -46,16 +39,6 @@ their first GPU query fails with `no kernel image is available for execution
 on the device`. Only compute capability 12.0 has been verified on hardware.
 The other rows follow from the kernel images in the release build and have not
 run on those GPUs.
-
-Each Parquet file and each directory of Parquet files at the top level of the
-mounted `/data` becomes a table at startup, so `events.parquet` is queried as
-`events`. [Data root](../reference/server-configuration.mdx#data-root)
-gives the naming rules. Without a mount the server starts with no tables. The
-server listens on host loopback port 50051 with authentication disabled;
-submit a query with the
-[client quickstart](../integration/flight-sql-server.mdx#quickstart).
-Configuration files, authentication and TLS work as described under
-[Run the server](#run-the-server).
 
 ## Build your own image
 
@@ -158,8 +141,8 @@ into `payload-manifest.json` and the requested value into the
 `dev.algeon.cuda-architectures` label, and refuses to stage a cuDF install
 without a record.
 
-The published image covers the [supported GPU table](#run-the-published-image)
-with this list, exported before the first native build:
+Export the release architecture list before the first native build to target
+the GPUs in the [host requirements](#container-host-requirements).
 
 ```bash
 export CMAKE_CUDA_ARCHITECTURES="80-real;86-real;90a-real;100f-real;120a-real"
@@ -297,13 +280,16 @@ before `main`. See [CPU requirement](./prerequisites.md#cpu-requirement).
 
 The image starts with the server defaults: GPU 0, authentication disabled,
 and a listener on port 50051 inside the container. Publish the port on host
-loopback only, and mount the directory that holds your Parquet files:
+loopback only, and mount the directory that holds your Parquet files.
 
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
   -v "$PWD/data:/data:ro" \
-  algeon-server:0.2.0-x86-64-v3
+  ghcr.io/algeon-dev/algeon-server:latest
 ```
+
+For a local build, use the [image tag printed by the build script](#build-the-image)
+in these commands.
 
 The image sets `ALGEON_SERVER_BIND=0.0.0.0:50051` because a loopback listener
 inside the container is unreachable through `-p`. The `127.0.0.1:` prefix on
@@ -311,6 +297,11 @@ inside the container is unreachable through `-p`. The `127.0.0.1:` prefix on
 publishing it more widely, enable
 [authentication](../reference/server-configuration.mdx#authentication) and
 [TLS](../reference/server-configuration.mdx#tls).
+
+The server registers top-level Parquet files and directories in `/data` as
+tables. For example, query `events.parquet` as `events`. See
+[data root](../reference/server-configuration.mdx#data-root) for naming rules.
+Omit the mount to start with an empty catalog.
 
 For settings beyond the defaults, mount a TOML file and name it with
 `ALGEON_SERVER_CONFIG_FILE`:
@@ -320,7 +311,7 @@ docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
   -v "$PWD/data:/data:ro" \
   -v "$PWD/server.toml:/etc/algeon/server.toml:ro" \
   -e ALGEON_SERVER_CONFIG_FILE=/etc/algeon/server.toml \
-  algeon-server:0.2.0-x86-64-v3
+  ghcr.io/algeon-dev/algeon-server:latest
 ```
 
 Arguments after the image name go to `algeon_server`. Validate a mounted
@@ -330,7 +321,7 @@ file without starting the server or touching a GPU:
 docker run --rm \
   -v "$PWD/server.toml:/etc/algeon/server.toml:ro" \
   -e ALGEON_SERVER_CONFIG_FILE=/etc/algeon/server.toml \
-  algeon-server:0.2.0-x86-64-v3 --check-config
+  ghcr.io/algeon-dev/algeon-server:latest --check-config
 ```
 
 It prints the effective configuration with the source of each value and exits
@@ -373,7 +364,7 @@ starting Algeon Flight SQL server
 The image has a TCP healthcheck for `ALGEON_SERVER_BIND`:
 
 ```bash
-docker ps --filter ancestor=algeon-server:0.2.0-x86-64-v3
+docker ps --filter ancestor=ghcr.io/algeon-dev/algeon-server:latest
 ```
 
 On `SIGTERM` the server allows `observability.shutdown_grace_secs`, 30 s by

@@ -264,6 +264,7 @@ pub use ops::{
     },
     reduction::ReduceAgg,
     replace::FillPolicy,
+    roaring_bitmap::{RoaringBitmap64, RowMaskSegment},
     sorting::SortOptions,
     stream_compaction::DuplicateKeepOption,
     strings::{

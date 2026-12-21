@@ -61,7 +61,8 @@ pub(super) use final_merge::reduce_merge_fan_in;
 use hash_partition::aggregate_partition_count;
 pub(super) use plan::{BoundedUnaryStage, SourceAggregateTopK};
 pub(in crate::exec::bounded) use stream::{
-    execute_compiled_bounded_aggregate_from_source_stream, execute_compiled_bounded_aggregate_from_stream,
+    execute_compiled_bounded_aggregate_from_source_stream, execute_compiled_bounded_aggregate_from_source_streams,
+    execute_compiled_bounded_aggregate_from_stream,
 };
 use whole_input::{aggregate_frame_by_partition, aggregates_by_partition};
 

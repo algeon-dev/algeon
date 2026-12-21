@@ -1,12 +1,13 @@
 //! Resolve Iceberg field ids to the physical names both Parquet readers use.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
-use arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
-use iceberg::spec::{MappedField, NestedField, PartitionSpec, Schema as IcebergSchema, Transform, Type};
+use arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema, TimeUnit};
+use datafusion::{datasource::table_schema::TableSchema, scalar::ScalarValue};
+use iceberg::spec::{
+    Literal, MappedField, NestedField, PartitionSpec, PrimitiveLiteral, Schema as IcebergSchema, Struct, Transform,
+    Type,
+};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
 use crate::error::UnsupportedReason;
@@ -22,15 +23,15 @@ pub(crate) struct BindingRejection {
 /// The binding facts of one data file.
 pub(crate) struct FileBinding<'a> {
     pub(crate) last_column_id: i32,
-    /// Field ids of identity partition sources, whose values Iceberg keeps
-    /// in partition data when the file lacks the column.
-    pub(crate) identity_partition_sources: HashSet<i32>,
+    pub(crate) spec: Option<&'a PartitionSpec>,
+    pub(crate) partition: Option<&'a Struct>,
     /// The table's name mapping, consulted for files without field ids.
     pub(crate) name_mapping: Option<&'a [MappedField]>,
 }
 
 pub(crate) struct BoundProjection {
-    pub(crate) schema: ArrowSchemaRef,
+    pub(crate) schema: TableSchema,
+    pub(crate) constants: Vec<ScalarValue>,
     pub(crate) indices: Vec<usize>,
 }
 
@@ -46,12 +47,13 @@ impl FileBinding<'_> {
     ) -> Result<BoundProjection, BindingRejection> {
         if projected.is_empty() {
             return Ok(BoundProjection {
-                schema: Arc::new(ArrowSchema::new(file_fields.clone())),
+                schema: TableSchema::from(Arc::new(ArrowSchema::new(file_fields.clone()))),
+                constants: Vec::new(),
                 indices: Vec::new(),
             });
         }
         let has_field_ids = fields_have_ids(physical_fields);
-        let checker = Checker { identity_partition_sources: &self.identity_partition_sources, has_field_ids };
+        let checker = Checker { spec: self.spec, has_field_ids };
         let mismatch =
             if has_field_ids { UnsupportedReason::FieldIdMismatch } else { UnsupportedReason::MissingFieldIds };
         let mut by_id = HashMap::new();
@@ -78,6 +80,9 @@ impl FileBinding<'_> {
         }
         let mut fields = file_fields.to_vec();
         let mut indices = Vec::with_capacity(projected.len());
+        let mut constant_fields = Vec::new();
+        let mut constants = Vec::new();
+        let mut constant_indices = Vec::new();
         for logical in projected {
             let field = schema
                 .as_struct()
@@ -86,27 +91,65 @@ impl FileBinding<'_> {
             if let Some(&(index, mapped)) = by_id.get(&field.id) {
                 let physical = &physical_fields[index];
                 checker.check_nested(&field.field_type, physical, &children(mapped), &field.name)?;
-                if !same_stored_type(logical.data_type(), file_fields[index].data_type()) {
-                    return Err(checker.rejection(UnsupportedReason::ColumnTypeMismatch, &field.name));
+                let stored = file_fields[index].data_type();
+                let mut bound = logical.as_ref().clone().with_name(physical.name());
+                if !same_stored_type(logical.data_type(), stored) {
+                    if !can_promote(stored, logical.data_type()) {
+                        return Err(checker.rejection(UnsupportedReason::ColumnTypeMismatch, &field.name));
+                    }
+                    // Footer bounds and the decoder use the stored type. The
+                    // projection above this layout widens before the union.
+                    bound = bound.with_data_type(stored.clone());
                 }
-                fields[index] = Arc::new(logical.as_ref().clone().with_name(physical.name()));
+                fields[index] = Arc::new(bound);
                 indices.push(index);
             } else {
                 if by_name.get(&field.name).is_some_and(|id| *id > self.last_column_id) {
                     return Err(checker.rejection(mismatch, &field.name));
                 }
-                checker.check_missing(field, &field.name)?;
-                // A dropped column can occupy the logical name. Both readers
-                // supply a typed null only for names absent from the file.
+                // A dropped column can occupy the logical name. A constant
+                // must not shadow it in the reader's name-based lookup.
                 let mut name = field.name.clone();
-                while fields.iter().any(|physical| physical.name() == &name) {
+                while fields.iter().chain(&constant_fields).any(|physical| physical.name() == &name) {
                     name.push('_');
                 }
-                indices.push(fields.len());
-                fields.push(Arc::new(logical.as_ref().clone().with_name(name)));
+                let missing = Arc::new(logical.as_ref().clone().with_name(name));
+                let value = if let Some(index) = checker.identity_index(field.id) {
+                    let invalid = || checker.rejection(UnsupportedReason::PartitionColumnAbsent, &field.name);
+                    let value = self.partition.and_then(|data| data.iter().nth(index)).ok_or_else(invalid)?;
+                    match value {
+                        Some(value) => Some(constant(value, logical.data_type()).ok_or_else(invalid)?),
+                        None if !field.required => None,
+                        None => return Err(invalid()),
+                    }
+                } else if let Some(value) = &field.initial_default {
+                    Some(
+                        constant(value, logical.data_type())
+                            .ok_or_else(|| checker.rejection(UnsupportedReason::RequiredColumnAbsent, &field.name))?,
+                    )
+                } else {
+                    checker.check_missing(field, &field.name)?;
+                    None
+                };
+                if let Some(value) = value {
+                    constant_indices.push(indices.len());
+                    indices.push(constants.len());
+                    constants.push(value);
+                    constant_fields.push(missing);
+                } else {
+                    indices.push(fields.len());
+                    fields.push(missing);
+                }
             }
         }
-        Ok(BoundProjection { schema: Arc::new(ArrowSchema::new(fields)), indices })
+        // DataFusion appends partition columns after all file columns,
+        // including the nullable columns synthesized by the Parquet reader.
+        for index in constant_indices {
+            indices[index] += fields.len();
+        }
+        let schema =
+            TableSchema::builder(Arc::new(ArrowSchema::new(fields))).with_table_partition_cols(constant_fields).build();
+        Ok(BoundProjection { schema, constants, indices })
     }
 }
 
@@ -114,13 +157,17 @@ impl FileBinding<'_> {
 type Mapping<'a> = [&'a MappedField];
 
 struct Checker<'a> {
-    identity_partition_sources: &'a HashSet<i32>,
+    spec: Option<&'a PartitionSpec>,
     has_field_ids: bool,
 }
 
 impl Checker<'_> {
+    fn identity_index(&self, id: i32) -> Option<usize> {
+        self.spec?.fields().iter().position(|f| f.source_id == id && f.transform == Transform::Identity)
+    }
+
     fn check_missing(&self, field: &NestedField, path: &str) -> Result<(), BindingRejection> {
-        if self.identity_partition_sources.contains(&field.id) {
+        if self.identity_index(field.id).is_some() {
             Err(self.rejection(UnsupportedReason::PartitionColumnAbsent, path))
         } else if field.required || field.initial_default.is_some() {
             Err(self.rejection(UnsupportedReason::RequiredColumnAbsent, path))
@@ -216,9 +263,38 @@ fn children(entry: Option<&MappedField>) -> Vec<&MappedField> {
     entry.map(|entry| entry.fields().iter().map(AsRef::as_ref).collect()).unwrap_or_default()
 }
 
-/// Field ids of the identity partition sources of a partition spec.
-pub(crate) fn identity_partition_sources(spec: &PartitionSpec) -> HashSet<i32> {
-    spec.fields().iter().filter(|field| field.transform == Transform::Identity).map(|field| field.source_id).collect()
+fn can_promote(stored: &DataType, table: &DataType) -> bool {
+    match (stored, table) {
+        (DataType::Int32, DataType::Int64) | (DataType::Float32, DataType::Float64) => true,
+        (DataType::Decimal128(p, s), DataType::Decimal128(q, t)) => s == t && p < q,
+        _ => false,
+    }
+}
+
+/// Interpret the Iceberg literal in the source field's logical type. A day
+/// transform also produces an integer, but cannot supply the source value.
+fn constant(value: &Literal, ty: &DataType) -> Option<ScalarValue> {
+    let Literal::Primitive(value) = value else { return None };
+    Some(match (ty, value) {
+        (DataType::Boolean, PrimitiveLiteral::Boolean(v)) => ScalarValue::Boolean(Some(*v)),
+        (DataType::Int32, PrimitiveLiteral::Int(v)) => ScalarValue::Int32(Some(*v)),
+        (DataType::Int64, PrimitiveLiteral::Long(v)) => ScalarValue::Int64(Some(*v)),
+        (DataType::Int64, PrimitiveLiteral::Int(v)) => ScalarValue::Int64(Some(i64::from(*v))),
+        (DataType::Float32, PrimitiveLiteral::Float(v)) => ScalarValue::Float32(Some(v.0)),
+        (DataType::Float64, PrimitiveLiteral::Double(v)) => ScalarValue::Float64(Some(v.0)),
+        (DataType::Float64, PrimitiveLiteral::Float(v)) => ScalarValue::Float64(Some(f64::from(v.0))),
+        (DataType::Date32, PrimitiveLiteral::Int(v)) => ScalarValue::Date32(Some(*v)),
+        (DataType::Timestamp(TimeUnit::Microsecond, zone), PrimitiveLiteral::Long(v)) => {
+            ScalarValue::TimestampMicrosecond(Some(*v), zone.clone())
+        },
+        (DataType::Timestamp(TimeUnit::Nanosecond, zone), PrimitiveLiteral::Long(v)) => {
+            ScalarValue::TimestampNanosecond(Some(*v), zone.clone())
+        },
+        (DataType::Decimal128(p, s), PrimitiveLiteral::Int128(v)) => ScalarValue::Decimal128(Some(*v), *p, *s),
+        (DataType::Utf8View, PrimitiveLiteral::String(v)) => ScalarValue::Utf8View(Some(v.clone())),
+        (DataType::BinaryView, PrimitiveLiteral::Binary(v)) => ScalarValue::BinaryView(Some(v.clone())),
+        _ => return None,
+    })
 }
 
 fn field_id(field: &Field) -> Option<i32> {

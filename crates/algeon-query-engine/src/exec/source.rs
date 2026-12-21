@@ -51,6 +51,7 @@ use crate::{chunk::SourceChunkBatch, rapids_backend::rapids_analysis_context};
 
 mod cache_runtime;
 mod cudf_contract;
+mod excluded_rows;
 mod gpu_resident;
 mod lakehouse_cache;
 mod metrics;
@@ -70,6 +71,7 @@ use cache_runtime::{
 use cudf_contract::{
     cudf_local_parquet_source_chunk, cudf_local_parquet_source_chunk_batch, cudf_local_parquet_source_file_selection,
 };
+use excluded_rows::{remove_excluded_chunk_rows, remove_excluded_source_rows};
 pub(in crate::exec) use gpu_resident::read_gpu_resident_source;
 use lakehouse_cache::{
     BackgroundLakehouseCacheFillEnqueue, LakehouseOptimizedBatchCacheEntry, acquire_lakehouse_cache_chunk_read_pin,
@@ -96,7 +98,7 @@ use read_runtime_metrics::{
 };
 pub(in crate::exec) use scan_limit::apply_source_scan_limit_to_frame;
 use scan_limit::{apply_source_chunk_scan_limit, empty_local_parquet_execution_frame};
-pub(in crate::exec) use scheduler::{ScheduledLocalParquetRead, ScheduledLocalParquetReadOutput};
+pub(in crate::exec) use scheduler::{ScheduledLocalParquetRead, ScheduledLocalParquetReadOutput, ScheduledSourceRead};
 use schema::{coerce_local_parquet_source_schema, materialize_missing_columns};
 use zero_column_count::{read_zero_column_count_source, zero_column_count_chunk_frame_with_budget};
 
@@ -134,15 +136,18 @@ pub(in crate::exec) fn read_local_parquet_source(
     // The resident value has a stable source schema, so a scope-dependent frame
     // bypasses the cache. This preserves the existing exact-order contract
     // without adding a second schema producer to the cache.
+    // The cache holds decoded physical rows; excluded rows belong to the
+    // current scan and are removed on every hit and miss.
     let Some(cache) = resident_source_cache(context) else {
-        return read_local_parquet_source_uncached(context, source_node_id, source, metrics);
+        let frame = read_local_parquet_source_uncached(context, source_node_id, source, metrics)?;
+        return remove_excluded_source_rows(context, source, frame, metrics);
     };
     let cache_schema = source_cache_frame_schema(source)?;
     let key = GpuLocalParquetSourceCacheKey::from_source(source);
-    match cache.checkout_or_claim(key, context, &cache_schema)? {
+    let frame = match cache.checkout_or_claim(key, context, &cache_schema)? {
         GpuLocalParquetSourceCacheLoad::Hit(handle) => {
             record_source_read(context, SourceReadFact::InputBatch { rows: handle.num_rows() as u64 });
-            Ok(handle.into_gpu_frame())
+            handle.into_gpu_frame()
         },
         GpuLocalParquetSourceCacheLoad::Leader(claim) => {
             let frame = match read_local_parquet_source_uncached(context, source_node_id, source, metrics) {
@@ -153,9 +158,10 @@ pub(in crate::exec) fn read_local_parquet_source(
                 },
             };
             promote_source_cache_load(&cache, claim, context, &frame, &cache_schema)?;
-            Ok(frame)
+            frame
         },
-    }
+    };
+    remove_excluded_source_rows(context, source, frame, metrics)
 }
 
 /// Returns the one ordinal-local source cache only when the cached frame has
@@ -413,7 +419,7 @@ pub(super) fn read_local_parquet_chunk_with_reader_dynamic_filter_count(
     let cacheable =
         !source.is_count_star_probe_source() && !chunk.zero_column_count && chunk.scan_limit_rows != Some(0);
     let Some(cache) = cacheable.then(|| resident_source_cache(context)).flatten() else {
-        return read_local_parquet_chunk_uncached(
+        let frame = read_local_parquet_chunk_uncached(
             context,
             source,
             chunk,
@@ -421,14 +427,15 @@ pub(super) fn read_local_parquet_chunk_with_reader_dynamic_filter_count(
             budget_boundary,
             reader_dynamic_filter_count,
             metrics,
-        );
+        )?;
+        return remove_excluded_chunk_rows(context, source, slice::from_ref(chunk), frame, metrics);
     };
     let cache_schema = source_cache_frame_schema(source)?;
     let key = GpuLocalParquetSourceCacheKey::from_chunk(source, chunk);
-    match cache.checkout_or_claim(key, context, &cache_schema)? {
+    let frame = match cache.checkout_or_claim(key, context, &cache_schema)? {
         GpuLocalParquetSourceCacheLoad::Hit(handle) => {
             record_source_read(context, SourceReadFact::InputBatch { rows: handle.num_rows() as u64 });
-            Ok(handle.into_gpu_frame())
+            handle.into_gpu_frame()
         },
         GpuLocalParquetSourceCacheLoad::Leader(claim) => {
             let frame = match read_local_parquet_chunk_uncached(
@@ -447,9 +454,10 @@ pub(super) fn read_local_parquet_chunk_with_reader_dynamic_filter_count(
                 },
             };
             promote_source_cache_load(&cache, claim, context, &frame, &cache_schema)?;
-            Ok(frame)
+            frame
         },
-    }
+    };
+    remove_excluded_chunk_rows(context, source, slice::from_ref(chunk), frame, metrics)
 }
 
 /// The chunk read itself.
@@ -688,7 +696,7 @@ pub(super) fn read_local_parquet_chunk_batch(
     let cacheable = !source.is_count_star_probe_source()
         && batch.chunks.iter().all(|chunk| !chunk.zero_column_count && chunk.scan_limit_rows != Some(0));
     let Some(cache) = cacheable.then(|| resident_source_cache(context)).flatten() else {
-        return read_local_parquet_chunk_batch_uncached(
+        let frame = read_local_parquet_chunk_batch_uncached(
             context,
             source,
             batch,
@@ -696,14 +704,15 @@ pub(super) fn read_local_parquet_chunk_batch(
             budget_boundary,
             reader_dynamic_filter_count,
             metrics,
-        );
+        )?;
+        return remove_excluded_chunk_rows(context, source, &batch.chunks, frame, metrics);
     };
     let cache_schema = source_cache_frame_schema(source)?;
     let key = GpuLocalParquetSourceCacheKey::from_chunk_batch(source, batch);
-    match cache.checkout_or_claim(key, context, &cache_schema)? {
+    let frame = match cache.checkout_or_claim(key, context, &cache_schema)? {
         GpuLocalParquetSourceCacheLoad::Hit(handle) => {
             record_source_read(context, SourceReadFact::InputBatch { rows: handle.num_rows() as u64 });
-            Ok(handle.into_gpu_frame())
+            handle.into_gpu_frame()
         },
         GpuLocalParquetSourceCacheLoad::Leader(claim) => {
             let frame = match read_local_parquet_chunk_batch_uncached(
@@ -722,9 +731,10 @@ pub(super) fn read_local_parquet_chunk_batch(
                 },
             };
             promote_source_cache_load(&cache, claim, context, &frame, &cache_schema)?;
-            Ok(frame)
+            frame
         },
-    }
+    };
+    remove_excluded_chunk_rows(context, source, &batch.chunks, frame, metrics)
 }
 
 /// The batch read itself.
@@ -880,13 +890,22 @@ fn read_local_parquet_chunk_batch_uncached(
     Ok(GpuDataFrame::new(frame))
 }
 
+/// Whether a source's partition columns let its chunks share one batched read.
+/// The batched read places each chunk's partition values by the chunk's
+/// planned row count, and a reader predicate drops rows inside the reader, so
+/// the two cannot meet.
+pub(crate) fn partition_columns_allow_chunk_batching(source: &LocalParquetSource) -> bool {
+    source.partition_columns.is_empty() || source.reader_predicate.is_none()
+}
+
 /// Rejects batches the multi-source cuDF read cannot reproduce row for row.
 ///
 /// The batched reader takes one explicit row-group list per member and one
 /// column set for all of them, so a chunk that reads whole files without a
-/// list, carries partition values or a scan limit, or has no read columns
-/// would need per-file handling the single-chunk path provides and this path
-/// does not.
+/// list, carries a scan limit, or has no read columns would need per-file
+/// handling the single-chunk path provides and this path does not. Partition
+/// values are placed by each chunk's planned row count, so a chunk carrying
+/// them needs that count.
 fn validate_local_parquet_chunk_batch(source: &LocalParquetSource, batch: &SourceChunkBatch) -> Result<()> {
     if source.reader_predicate.as_ref().is_some_and(|predicate| {
         !source.reader_predicate_is_supported(predicate, rapids_analysis_context(PlanningPolicy::default()))
@@ -898,13 +917,13 @@ fn validate_local_parquet_chunk_batch(source: &LocalParquetSource, batch: &Sourc
         )
         .with_fact("reason", "unsupported_reader_predicate"));
     }
-    if !source.partition_columns.is_empty() {
+    if !partition_columns_allow_chunk_batching(source) {
         return Err(QueryError::new(
             QueryErrorCode::InvalidPlan,
             "query_engine.local_parquet_chunk_batch",
-            "source chunk batching does not yet materialize per-file partition columns",
+            "source chunk batching cannot place partition values under a reader predicate",
         )
-        .with_fact("reason", "partition_columns_not_supported")
+        .with_fact("reason", "partition_columns_with_reader_predicate")
         .with_fact("partition_column_count", source.partition_columns.len()));
     }
     for chunk in &batch.chunks {
@@ -919,7 +938,7 @@ fn validate_local_parquet_chunk_batch(source: &LocalParquetSource, batch: &Sourc
             || chunk.reads_all_row_groups
             || chunk.row_group_indexes.is_empty()
             || chunk.read_columns.is_empty()
-            || !chunk.partition_values.is_empty()
+            || (!chunk.partition_values.is_empty() && chunk.known_row_count.is_none())
         {
             return Err(attach_row_group_facts(
                 QueryError::new(

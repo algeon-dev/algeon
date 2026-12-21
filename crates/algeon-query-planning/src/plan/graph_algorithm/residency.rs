@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     error::{QueryError, QueryErrorCode, Result},
-    source::{LocalParquetFile, LocalParquetSource, ParquetSourceLocation, SourceColumnRef, SourceNode},
+    source::{ExcludedRows, LocalParquetFile, LocalParquetSource, ParquetSourceLocation, SourceColumnRef, SourceNode},
     util::{StableFnv1a64, escape_kv_delimited},
 };
 
@@ -544,6 +544,12 @@ fn graph_residency_descriptor_for_local_parquet_source_with_bindings(
             file.file_size_bytes.map_or_else(|| "unknown".to_string(), |bytes| bytes.to_string()),
         );
         push_graph_optional_usize_vec(&mut fingerprint, format!("file.{index}.row_groups"), file.row_groups.as_deref());
+        // A table format's deletes change the edges a file contributes.
+        push_graph_fingerprint_token(
+            &mut fingerprint,
+            format!("file.{index}.excluded_rows"),
+            file.excluded_rows.as_ref().map_or_else(|| "none".to_string(), ExcludedRows::digest_hex),
+        );
         let partition_values = file.partition_values.iter().map(ToString::to_string).collect::<Vec<_>>();
         push_graph_string_vec(&mut fingerprint, format!("file.{index}.partition_values"), &partition_values);
     }

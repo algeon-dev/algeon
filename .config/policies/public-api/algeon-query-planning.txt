@@ -434,6 +434,7 @@ pub fn query_planning::chunk::SourceChunkPlanningPolicy::from(query_planning::ex
 impl core::default::Default for query_planning::chunk::SourceChunkPlanningPolicy
 pub fn query_planning::chunk::SourceChunkPlanningPolicy::default() -> Self
 pub struct query_planning::chunk::SourceFileRowGroupFacts
+pub query_planning::chunk::SourceFileRowGroupFacts::parquet_schema_digest: core::option::Option<[u8; 32]>
 pub query_planning::chunk::SourceFileRowGroupFacts::projected_compressed_bytes: core::option::Option<alloc::vec::Vec<u64>>
 pub query_planning::chunk::SourceFileRowGroupFacts::projected_uncompressed_bytes: core::option::Option<alloc::vec::Vec<u64>>
 pub query_planning::chunk::SourceFileRowGroupFacts::pure_filter_compressed_bytes: core::option::Option<alloc::vec::Vec<u64>>
@@ -3428,6 +3429,27 @@ pub query_planning::source::ZeroColumnCountDisposition::Rejected
 pub query_planning::source::ZeroColumnCountDisposition::Represented
 impl query_planning::source::ZeroColumnCountDisposition
 pub const fn query_planning::source::ZeroColumnCountDisposition::as_str(self) -> &'static str
+pub struct query_planning::source::ExcludedRows
+impl query_planning::source::ExcludedRows
+pub fn query_planning::source::ExcludedRows::bitmap(&self) -> &roaring::treemap::RoaringTreemap
+pub fn query_planning::source::ExcludedRows::count_within(&self, core::ops::range::Range<u64>) -> u64
+pub fn query_planning::source::ExcludedRows::covers(&self, core::ops::range::Range<u64>) -> bool
+pub fn query_planning::source::ExcludedRows::digest_hex(&self) -> alloc::string::String
+pub fn query_planning::source::ExcludedRows::end(&self) -> u64
+pub fn query_planning::source::ExcludedRows::from_bitmap(roaring::treemap::RoaringTreemap) -> core::option::Option<Self>
+pub fn query_planning::source::ExcludedRows::from_ranges(impl core::iter::traits::collect::IntoIterator<Item = core::ops::range::Range<u64>>) -> core::option::Option<Self>
+pub fn query_planning::source::ExcludedRows::row_count(&self) -> u64
+impl core::cmp::Eq for query_planning::source::ExcludedRows
+impl core::cmp::Ord for query_planning::source::ExcludedRows
+pub fn query_planning::source::ExcludedRows::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for query_planning::source::ExcludedRows
+pub fn query_planning::source::ExcludedRows::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for query_planning::source::ExcludedRows
+pub fn query_planning::source::ExcludedRows::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for query_planning::source::ExcludedRows
+pub fn query_planning::source::ExcludedRows::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for query_planning::source::ExcludedRows
+pub fn query_planning::source::ExcludedRows::hash<H: core::hash::Hasher>(&self, &mut H)
 pub struct query_planning::source::GpuResidentSource
 pub query_planning::source::GpuResidentSource::graph_vertex_upper_bound: core::option::Option<u64>
 pub query_planning::source::GpuResidentSource::input_name: alloc::string::String
@@ -3450,9 +3472,11 @@ pub fn query_planning::source::LiteralBatchSource::new(arrow_schema::schema::Sch
 pub fn query_planning::source::LiteralBatchSource::placeholder_row() -> Self
 pub fn query_planning::source::LiteralBatchSource::row_count(&self) -> usize
 pub struct query_planning::source::LocalParquetFile
+pub query_planning::source::LocalParquetFile::excluded_rows: core::option::Option<query_planning::source::ExcludedRows>
 pub query_planning::source::LocalParquetFile::file_size_bytes: core::option::Option<u64>
 pub query_planning::source::LocalParquetFile::graph_vertex_upper_bound: core::option::Option<u64>
 pub query_planning::source::LocalParquetFile::location: query_planning::source::ParquetSourceLocation
+pub query_planning::source::LocalParquetFile::parquet_schema_digest: core::option::Option<[u8; 32]>
 pub query_planning::source::LocalParquetFile::partition_values: alloc::vec::Vec<query_planning::expr::LiteralValue>
 pub query_planning::source::LocalParquetFile::path: std::path::PathBuf
 pub query_planning::source::LocalParquetFile::projected_row_group_compressed_bytes: core::option::Option<alloc::vec::Vec<u64>>
@@ -3473,9 +3497,11 @@ pub fn query_planning::source::LocalParquetFile::new(impl core::convert::Into<st
 pub fn query_planning::source::LocalParquetFile::object_store_uri(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, alloc::string::String>
 pub fn query_planning::source::LocalParquetFile::selected_or_all_row_groups(&self, usize) -> alloc::vec::Vec<usize>
 pub fn query_planning::source::LocalParquetFile::selected_row_group_count(&self) -> usize
+pub fn query_planning::source::LocalParquetFile::with_excluded_rows(self, query_planning::source::ExcludedRows) -> Self
 pub fn query_planning::source::LocalParquetFile::with_file_size_bytes(self, u64) -> Self
 pub fn query_planning::source::LocalParquetFile::with_graph_simple_directed_edge_topology(self, query_planning::source::GraphSimpleDirectedEdgeTopology) -> Self
 pub fn query_planning::source::LocalParquetFile::with_graph_vertex_upper_bound(self, u64) -> Self
+pub fn query_planning::source::LocalParquetFile::with_parquet_schema_digest(self, [u8; 32]) -> Self
 pub fn query_planning::source::LocalParquetFile::with_partition_values(self, alloc::vec::Vec<query_planning::expr::LiteralValue>) -> Self
 pub fn query_planning::source::LocalParquetFile::with_projected_row_group_bytes(self, alloc::vec::Vec<u64>, alloc::vec::Vec<u64>) -> Self
 pub fn query_planning::source::LocalParquetFile::with_pure_filter_row_group_bytes(self, alloc::vec::Vec<u64>, alloc::vec::Vec<u64>) -> Self

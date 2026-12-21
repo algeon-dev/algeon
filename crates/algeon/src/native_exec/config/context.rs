@@ -9,6 +9,10 @@
 
 use std::sync::Arc;
 
+use datafusion::{
+    execution::{cache::cache_manager::FileMetadataCache, object_store::ObjectStoreUrl},
+    object_store::path as object_store_path,
+};
 use query_planning::error::{QueryError, Result as QueryEngineResult};
 
 use super::{
@@ -17,12 +21,17 @@ use super::{
 };
 use crate::{
     error::{Error, ErrorCode, Result},
+    native::cached_remote_parquet_footer,
     native_exec::admission::task_context_with_query_admission_ticket,
 };
 
 impl AlgeonNativeExecutionContext {
     pub(super) fn ticket_bound(ticket_context: TicketAdmissionContext) -> Self {
         let context = ticket_context.context().context().clone();
+        install_session_parquet_footer_lookup(
+            &context,
+            ticket_context.task_context().runtime_env().cache_manager.get_file_metadata_cache(),
+        );
         let admission_facts = ticket_context.admission_facts();
         Self {
             context,
@@ -146,4 +155,32 @@ impl NativeExecutionConfig {
         }
         error
     }
+}
+
+/// Connects DataFusion's session [`FileMetadataCache`] to the attempt's
+/// [`cudf::io::parquet::ParquetFooterCache`] so dynamic-filter replanning and
+/// remote cuDF reads reuse footers parsed at planning time. Only a footer
+/// Algeon read from the URI's own bucket and path is reused; see
+/// [`cached_remote_parquet_footer`].
+fn install_session_parquet_footer_lookup(context: &ExecutionContext, cache: Arc<FileMetadataCache>) {
+    context.parquet_footer_cache().set_session_metadata_lookup(Arc::new(move |uri, expected_size| {
+        let (store_url, path) = remote_uri_object(uri)?;
+        cached_remote_parquet_footer(cache.as_ref(), &store_url, &path, expected_size).map(|(_, footer)| footer)
+    }));
+}
+
+/// The store URL and in-store path of a remote `s3://` URI. `s3a://` and
+/// `s3n://` map to the `s3://` bucket URL, as the Iceberg provider registers
+/// its footers.
+fn remote_uri_object(uri: &str) -> Option<(ObjectStoreUrl, object_store_path::Path)> {
+    let (scheme, rest) = uri.split_once("://")?;
+    if !matches!(scheme, "s3" | "s3a" | "s3n") {
+        return None;
+    }
+    let (bucket, key) = rest.split_once('/')?;
+    if bucket.is_empty() {
+        return None;
+    }
+    let store_url = ObjectStoreUrl::parse(format!("s3://{bucket}")).ok()?;
+    Some((store_url, object_store_path::Path::parse(key.trim_start_matches('/')).ok()?))
 }

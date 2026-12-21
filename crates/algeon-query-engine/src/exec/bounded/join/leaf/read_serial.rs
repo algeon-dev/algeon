@@ -8,9 +8,10 @@
 //! failed attempt records none.
 
 use super::{
-    BoundedExecutionAttempt, BoundedJoinLeafSourceStreamDynamicFilterStage, GpuDataFrame, LocalParquetSource, NodeId,
-    Result, SourceChunk, SourceChunkBatch, SourceReadUnit, attach_join_source_read_resource_facts,
-    join_leaf_source_chunk_batches_for_execution, observe_device_memory_bytes, read_local_parquet_chunk_batch,
+    BoundedExecutionAttempt, BoundedJoinLeafSourceStreamDynamicFilterStage, GpuDataFrame,
+    JOIN_LEAF_READ_AHEAD_BOUNDARY, LocalParquetSource, NodeId, Result, SourceChunk, SourceChunkBatch, SourceReadAhead,
+    SourceReadUnit, attach_join_source_read_resource_facts, join_leaf_source_chunk_batches_for_execution,
+    observe_device_memory_bytes, read_local_parquet_chunk_batch,
     read_local_parquet_chunk_with_reader_dynamic_filter_count, record_dynamic_filter_reader_predicate_batch_rows,
     record_dynamic_filter_reader_predicate_rows, source_chunk_batch_target_bytes,
 };
@@ -62,29 +63,83 @@ pub(super) fn read_join_leaf_source_batches_serial(
     max_attempts: usize,
     min_retry_chunk_row_groups: usize,
 ) -> Result<Vec<(GpuDataFrame, u64)>> {
+    let read_ahead = (batches.len() > 1)
+        .then(|| {
+            SourceReadAhead::try_new(
+                execution,
+                Some(execution.context().memory_control_policy().max_source_chunk_bytes),
+                JOIN_LEAF_READ_AHEAD_BOUNDARY,
+            )
+        })
+        .flatten();
     let limits = RetryLimits { max_attempts, min_split_row_groups: min_retry_chunk_row_groups };
-    RetryWork::new(
+    let mut work = RetryWork::new(
         "query_engine.exec.bounded.join_leaf_source_split_retry",
         batches.into_iter().map(SourceReadUnit::of),
-    )
-    .run_to_end(
+    );
+    let mut outputs = Vec::new();
+    while let Some(result) = work.next_with_peek(
         execution,
-        |execution, unit| match unit {
-            SourceReadUnit::Batch(batch) => {
-                read_join_leaf_source_batch_attempt(execution, source, batch, reader_dynamic_filters)
-            },
-            SourceReadUnit::Chunk { chunk, attempt } => read_join_leaf_source_chunk_attempt(
-                execution,
-                source,
-                node_id,
-                chunk,
-                reader_dynamic_filters,
-                *attempt,
-                max_attempts,
-            ),
+        |execution, unit, next| {
+            if let Some(read_ahead) = read_ahead.as_ref()
+                && let Some(prefetched) = read_ahead.take_and_prefetch_next(
+                    execution,
+                    source,
+                    unit.chunks(),
+                    next.map(SourceReadUnit::to_batch),
+                    reader_dynamic_filters.len(),
+                )?
+            {
+                let observed_bytes = observe_device_memory_bytes(&prefetched.frame, execution.metrics())?;
+                match unit {
+                    SourceReadUnit::Batch(batch) => {
+                        record_dynamic_filter_reader_predicate_batch_rows(
+                            reader_dynamic_filters,
+                            batch,
+                            &prefetched.frame,
+                            execution.metrics(),
+                        );
+                        execution.metrics().record_source_chunk_commit_count(
+                            batch.chunk_count() as u64,
+                            prefetched.observed_row_group_count.unwrap_or_else(|| batch.row_group_count() as u64),
+                        );
+                    },
+                    SourceReadUnit::Chunk { chunk, .. } => {
+                        record_dynamic_filter_reader_predicate_rows(
+                            reader_dynamic_filters,
+                            chunk,
+                            &prefetched.frame,
+                            execution.metrics(),
+                        );
+                        execution.metrics().record_source_chunk_commit(
+                            prefetched
+                                .observed_row_group_count
+                                .unwrap_or_else(|| committed_join_source_chunk_row_groups(chunk)),
+                        );
+                    },
+                }
+                return Ok((prefetched.frame, observed_bytes));
+            }
+            match unit {
+                SourceReadUnit::Batch(batch) => {
+                    read_join_leaf_source_batch_attempt(execution, source, batch, reader_dynamic_filters)
+                },
+                SourceReadUnit::Chunk { chunk, attempt } => read_join_leaf_source_chunk_attempt(
+                    execution,
+                    source,
+                    node_id,
+                    chunk,
+                    reader_dynamic_filters,
+                    *attempt,
+                    max_attempts,
+                ),
+            }
         },
         |execution, unit, error| unit.shrink(execution, error, limits),
-    )
+    ) {
+        outputs.push(result?);
+    }
+    Ok(outputs)
 }
 
 /// One read of a batch that records the commit of all its chunks once the decode succeeds.

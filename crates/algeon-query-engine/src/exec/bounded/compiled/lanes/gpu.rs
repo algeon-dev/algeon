@@ -20,6 +20,7 @@ use cudf::testing::{event::EventSynchronizeFault, stream::StreamSynchronizeBlock
 use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
 use query_planning::{
     admission::{AttemptCapabilityEvidence, admit},
+    chunk::{SourceChunk, SourceChunkBatch, plan_source_chunk_batches},
     error::{QueryErrorCode, Result},
     execution_contracts::SourceChunkPlanningMode,
     expr::{AggregateExpr, AggregateFunction, AggregateSpec, ColumnRef, Expr, LimitSpec},
@@ -1420,4 +1421,509 @@ fn host_sink_handoff_never_reports_success_early_or_releases_its_grant() {
         );
     }
     assert_eq!(reacquired.len(), capacity);
+}
+
+/// Parquet union branches feeding an aggregate or a join probe stay deferred
+/// `SourceStream` resources through `Union`, keeping source-adjacent partial
+/// aggregation and lazy streaming join probes without materializing branches.
+#[test]
+fn parquet_union_streams_source_branches_through_aggregate_and_join_probe() {
+    use query_planning::{
+        expr::{AggregateExpr, AggregateFunction, AggregateSpec, ColumnRef},
+        pipeline::{SourceOutput, TaskPhysical},
+        plan::{JoinKey, JoinOutputColumn, JoinSide, JoinSpec, JoinType, ProjectionOutput},
+        source::LocalParquetFile,
+    };
+
+    let backend = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    let dir = unique_temp_dir("query-engine-parquet-union-source-stream");
+    let left_path = dir.join("branch_a.parquet");
+    let right_path = dir.join("branch_b.parquet");
+    write_row_grouped_key_value_parquet(&left_path, &[1, 2, 1, 2], &[10, 20, 30, 40], 2);
+    write_row_grouped_key_value_parquet(&right_path, &[2, 3, 3, 1], &[50, 60, 70, 80], 2);
+
+    let branch_schema =
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false), Field::new("v", DataType::Int64, true)]));
+    let union_schema =
+        Arc::new(Schema::new(vec![Field::new("uk", DataType::Int32, false), Field::new("uv", DataType::Int64, true)]));
+
+    let parquet_source = |path: &Path| {
+        SourceNode::LocalParquet(LocalParquetSource::from_files(
+            vec![LocalParquetFile::new(path).with_file_size_bytes(std::fs::metadata(path).unwrap().len())],
+            Arc::clone(&branch_schema),
+            vec!["k".into(), "v".into()],
+        ))
+    };
+
+    // 1. Union -> Projection -> Aggregate keeps SourceStream + AggregateInputStream.
+    let agg_plan = {
+        let mut builder = QueryPlanBuilder::new();
+        let left = builder.add_source(parquet_source(&left_path));
+        let right = builder.add_source(parquet_source(&right_path));
+        let union = builder.add_union(vec![left, right], Arc::clone(&union_schema)).unwrap();
+        let proj = builder
+            .add_projection(
+                union,
+                vec![ProjectionOutput::new(Expr::column("uv"), Field::new("uv", DataType::Int64, true))],
+            )
+            .unwrap();
+        let sum_schema = Arc::new(Schema::new(vec![Field::new("total", DataType::Int64, true)]));
+        let agg = builder
+            .add_aggregate(
+                proj,
+                AggregateSpec::new(
+                    Vec::new(),
+                    vec![AggregateExpr::new(AggregateFunction::Sum, Expr::column("uv"), "total")],
+                ),
+                sum_schema,
+            )
+            .unwrap();
+        builder.finish_with_host_sink(agg).unwrap()
+    };
+    let agg_pipeline = admitted_pipeline(&agg_plan);
+    assert_eq!(
+        union_output_data_form(&agg_pipeline, PipelineTaskKind::Union),
+        ResidentDataForm::SourceStream,
+        "parquet union feeding projection + aggregate must stay a SourceStream"
+    );
+    let agg_source_outputs = agg_pipeline
+        .tasks()
+        .iter()
+        .filter(|task| task.kind() == PipelineTaskKind::SourceRead)
+        .map(|task| match task.physical() {
+            TaskPhysical::SourceRead(read) => matches!(read.output, SourceOutput::AggregateInputStream { .. }),
+            _ => false,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(agg_source_outputs, vec![true, true], "both union source branches must plan AggregateInputStream");
+
+    {
+        let test_context = backend.admit(&agg_plan, None).expect("parquet union aggregate admits");
+        let metrics = ExecutionMetrics::detached("parquet-union-source-agg");
+        let metrics_context = metrics.scope_context(test_context.context.context()).expect("metrics scope applies");
+        let gpu_inputs = GpuResidentInputMap::new();
+        let scheduler = CompiledPipelineScheduler::new(&agg_pipeline).expect("pipeline schedulable");
+        let mut executor = CompiledGpuTaskExecutor::new(
+            &metrics_context,
+            &agg_plan,
+            PlanningPolicy::default(),
+            &agg_pipeline,
+            &gpu_inputs,
+            &metrics,
+        )
+        .unwrap();
+        let state = scheduler.run(&mut executor).expect("parquet union aggregate executes");
+        assert_eq!(state.live_resource_count(), 0);
+        let batch = executor.take_host_output().expect("compiled host sink materializes");
+        assert_eq!(int64_values(&batch, 0), vec![Some(360)]);
+    }
+
+    // 2. Union -> JoinProbe keeps SourceStream + JoinLeafStream and matches exact join sum.
+    let join_plan = {
+        let mut builder = QueryPlanBuilder::new();
+        let build_schema = Arc::new(Schema::new(vec![Field::new("bk", DataType::Int32, false)]));
+        let build_batch =
+            RecordBatch::try_new(Arc::clone(&build_schema), vec![Arc::new(Int32Array::from(vec![1, 3])) as ArrayRef])
+                .unwrap();
+        let build = builder.add_source(SourceNode::LiteralBatch(LiteralBatchSource::new(
+            Arc::clone(&build_schema),
+            vec![build_batch],
+        )));
+        let left = builder.add_source(parquet_source(&left_path));
+        let right = builder.add_source(parquet_source(&right_path));
+        let union = builder.add_union(vec![left, right], Arc::clone(&union_schema)).unwrap();
+        let join_out_schema = Arc::new(Schema::new(vec![Field::new("uv", DataType::Int64, true)]));
+        let join = builder
+            .add_join(
+                build,
+                union,
+                JoinSpec::new(
+                    JoinType::Inner,
+                    vec![JoinKey::new(ColumnRef::input(0, "bk", "bk"), ColumnRef::input(1, "uk", "uk"))],
+                )
+                .with_build_side(JoinSide::Left)
+                .with_output_projection(vec![JoinOutputColumn::new(
+                    JoinSide::Right,
+                    ColumnRef::input(1, "uv", "uv"),
+                    "uv",
+                )]),
+                join_out_schema,
+            )
+            .unwrap();
+        let sum_schema = Arc::new(Schema::new(vec![Field::new("total", DataType::Int64, true)]));
+        let agg = builder
+            .add_aggregate(
+                join,
+                AggregateSpec::new(
+                    Vec::new(),
+                    vec![AggregateExpr::new(AggregateFunction::Sum, Expr::column("uv"), "total")],
+                ),
+                sum_schema,
+            )
+            .unwrap();
+        builder.finish_with_host_sink(agg).unwrap()
+    };
+    let join_pipeline = admitted_pipeline(&join_plan);
+    assert_eq!(
+        union_output_data_form(&join_pipeline, PipelineTaskKind::Union),
+        ResidentDataForm::SourceStream,
+        "parquet union feeding join probe must stay a SourceStream"
+    );
+    let join_source_outputs = join_pipeline
+        .tasks()
+        .iter()
+        .filter(|task| task.kind() == PipelineTaskKind::SourceRead)
+        .map(|task| match task.physical() {
+            TaskPhysical::SourceRead(read) => matches!(read.output, SourceOutput::JoinLeafStream { .. }),
+            _ => false,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(join_source_outputs, vec![true, true], "both union probe branches must plan JoinLeafStream");
+
+    let test_context = backend.admit(&join_plan, None).expect("parquet union join admits");
+    let metrics = ExecutionMetrics::detached("parquet-union-source-join");
+    let metrics_context = metrics.scope_context(test_context.context.context()).expect("metrics scope applies");
+    let gpu_inputs = GpuResidentInputMap::new();
+    let scheduler = CompiledPipelineScheduler::new(&join_pipeline).expect("pipeline schedulable");
+    let mut executor = CompiledGpuTaskExecutor::new(
+        &metrics_context,
+        &join_plan,
+        PlanningPolicy::default(),
+        &join_pipeline,
+        &gpu_inputs,
+        &metrics,
+    )
+    .unwrap();
+    let state = scheduler.run(&mut executor).expect("parquet union join executes");
+    assert_eq!(state.live_resource_count(), 0);
+    let batch = executor.take_host_output().expect("compiled host sink materializes");
+    // Matching keys 1 (10+30+80=120) and 3 (60+70=130) => 250.
+    assert_eq!(int64_values(&batch, 0), vec![Some(250)]);
+}
+
+/// A streamed Parquet union whose branches have every row group pruned still
+/// gives each join consumer an empty frame with the union schema, as a single
+/// pruned leaf does: a LEFT JOIN keeps its probe rows against an empty union
+/// build, and an empty union probe joins to nothing.
+#[test]
+fn parquet_union_with_every_row_group_pruned_reaches_joins_as_an_empty_input() {
+    let backend = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    let dir = unique_temp_dir("query-engine-parquet-union-all-pruned");
+    let left_path = dir.join("branch_a.parquet");
+    let right_path = dir.join("branch_b.parquet");
+    write_row_grouped_key_value_parquet(&left_path, &[1, 2, 1, 2], &[10, 20, 30, 40], 2);
+    write_row_grouped_key_value_parquet(&right_path, &[2, 3, 3, 1], &[50, 60, 70, 80], 2);
+    let branch_schema =
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false), Field::new("v", DataType::Int64, true)]));
+    let union_schema =
+        Arc::new(Schema::new(vec![Field::new("uk", DataType::Int32, false), Field::new("uv", DataType::Int64, true)]));
+    let pruned_source = |path: &Path| {
+        SourceNode::LocalParquet(LocalParquetSource::from_files(
+            vec![
+                LocalParquetFile::new(path)
+                    .with_file_size_bytes(std::fs::metadata(path).unwrap().len())
+                    .with_row_group_rows(vec![2, 2])
+                    .with_row_groups(Vec::new()),
+            ],
+            Arc::clone(&branch_schema),
+            vec!["k".into(), "v".into()],
+        ))
+    };
+    let literal_keys = |builder: &mut QueryPlanBuilder| {
+        let schema = Arc::new(Schema::new(vec![Field::new("bk", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int32Array::from(vec![1, 3])) as ArrayRef])
+            .unwrap();
+        builder.add_source(SourceNode::LiteralBatch(LiteralBatchSource::new(schema, vec![batch])))
+    };
+    // SUM over one output column of `join_type` between the literal keys and
+    // the pruned union; `union_builds` puts the union on the build side.
+    let join_sum_plan = |join_type: JoinType, union_builds: bool, output: JoinOutputColumn, output_type: DataType| {
+        let mut builder = QueryPlanBuilder::new();
+        let keys = literal_keys(&mut builder);
+        let left = builder.add_source(pruned_source(&left_path));
+        let right = builder.add_source(pruned_source(&right_path));
+        let union = builder.add_union(vec![left, right], Arc::clone(&union_schema)).unwrap();
+        let output_field = Field::new("out", output_type, true);
+        let join = builder
+            .add_join(
+                keys,
+                union,
+                JoinSpec::new(
+                    join_type,
+                    vec![JoinKey::new(ColumnRef::input(0, "bk", "bk"), ColumnRef::input(1, "uk", "uk"))],
+                )
+                .with_build_side(if union_builds { JoinSide::Right } else { JoinSide::Left })
+                .with_output_projection(vec![output]),
+                Arc::new(Schema::new(vec![output_field])),
+            )
+            .unwrap();
+        let sum_schema = Arc::new(Schema::new(vec![Field::new("total", DataType::Int64, true)]));
+        let agg = builder
+            .add_aggregate(
+                join,
+                AggregateSpec::new(
+                    Vec::new(),
+                    vec![AggregateExpr::new(AggregateFunction::Sum, Expr::column("out"), "total")],
+                ),
+                sum_schema,
+            )
+            .unwrap();
+        builder.finish_with_host_sink(agg).unwrap()
+    };
+    let run = |plan: &QueryPlan, label: &str| {
+        let pipeline = admitted_pipeline(plan);
+        assert_eq!(
+            union_output_data_form(&pipeline, PipelineTaskKind::Union),
+            ResidentDataForm::SourceStream,
+            "{label}: the pruned union must stay a SourceStream"
+        );
+        let test_context = backend.admit(plan, None).expect("pruned union join admits");
+        let metrics = ExecutionMetrics::detached("parquet-union-all-pruned");
+        let metrics_context = metrics.scope_context(test_context.context.context()).expect("metrics scope applies");
+        let gpu_inputs = GpuResidentInputMap::new();
+        let scheduler = CompiledPipelineScheduler::new(&pipeline).expect("pipeline schedulable");
+        let mut executor = CompiledGpuTaskExecutor::new(
+            &metrics_context,
+            plan,
+            PlanningPolicy::default(),
+            &pipeline,
+            &gpu_inputs,
+            &metrics,
+        )
+        .unwrap();
+        let state = scheduler.run(&mut executor).unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(state.live_resource_count(), 0);
+        let batch = executor.take_host_output().expect("compiled host sink materializes");
+        int64_values(&batch, 0)
+    };
+
+    // The probe side keeps both literal keys (1 + 3) against the empty build.
+    let probe_key = || JoinOutputColumn::new(JoinSide::Left, ColumnRef::input(0, "bk", "bk"), "out");
+    let left_join_build = join_sum_plan(JoinType::Left, true, probe_key(), DataType::Int32);
+    assert_eq!(run(&left_join_build, "left join, union build"), vec![Some(4)]);
+    let inner_join_build = join_sum_plan(JoinType::Inner, true, probe_key(), DataType::Int32);
+    assert_eq!(run(&inner_join_build, "inner join, union build"), vec![None]);
+    let union_value = JoinOutputColumn::new(JoinSide::Right, ColumnRef::input(1, "uv", "uv"), "out");
+    let inner_join_probe = join_sum_plan(JoinType::Inner, false, union_value, DataType::Int64);
+    assert_eq!(run(&inner_join_probe, "inner join, union probe"), vec![None]);
+}
+
+/// Writes `files` one-row-group Parquet files of 100 key/value rows, the
+/// layout a Spark writer leaves on S3, and returns a source that declares
+/// `row_group_bytes` for each, so every file is one chunk and several chunks
+/// share a batch.
+fn single_row_group_files_source(
+    dir: &Path,
+    files: usize,
+    row_group_bytes: u64,
+    schema: &Arc<Schema>,
+) -> (Vec<PathBuf>, LocalParquetSource) {
+    let paths = (0..files).map(|index| dir.join(format!("part-{index}.parquet"))).collect::<Vec<_>>();
+    let files = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let first = i32::try_from(index * 100).unwrap();
+            let keys = (first..first + 100).collect::<Vec<i32>>();
+            let values = keys.iter().copied().map(i64::from).collect::<Vec<i64>>();
+            write_row_grouped_key_value_parquet(path, &keys, &values, 100);
+            LocalParquetFile::new(path)
+                .with_file_size_bytes(std::fs::metadata(path).unwrap().len())
+                .with_row_group_bytes(vec![row_group_bytes])
+                .with_projected_row_group_bytes(vec![row_group_bytes], vec![row_group_bytes])
+                .with_row_group_decoded_bytes(vec![row_group_bytes])
+                .with_row_group_rows(vec![100])
+        })
+        .collect();
+    (paths, LocalParquetSource::from_files(files, Arc::clone(schema), vec!["k".into(), "v".into()]))
+}
+
+/// Chunk bytes that fit four chunks into one batch, well inside device
+/// headroom so read-ahead admits.
+fn read_ahead_chunk_bytes(context: &ExecutionContext) -> u64 {
+    let policy = context.memory_control_policy();
+    (policy.max_source_chunk_bytes.min(policy.device_budget_bytes / 16) / 4).max(1)
+}
+
+/// Multi-chunk join-leaf read-ahead prefetches subsequent batches across
+/// auxiliary permits and releases any pending prefetch cleanly on early stop.
+#[test]
+fn multi_chunk_join_leaf_read_ahead_prefetches_and_releases_on_early_stop() {
+    use query_planning::plan::NodeId;
+
+    use crate::exec::bounded::{
+        BoundedExecutionAttempt, join::bounded_join_leaf_local_parquet_source_frame_stream,
+        plan_bounded_join_leaf_local_parquet_source_stream,
+    };
+
+    let backend = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    let dir = unique_temp_dir("query-engine-join-leaf-read-ahead");
+    let schema =
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false), Field::new("v", DataType::Int64, true)]));
+    let (paths, _) = single_row_group_files_source(&dir, 1, 1, &schema);
+    let plan = row_grouped_count_plan(&paths[0], &schema);
+    let test_context = backend.admit(&plan, None).expect("multi-file plan admits");
+    let context: &ExecutionContext = test_context.context.context();
+    let capacity = context.attempt_stream_provider_route().expect("fork route").lane_capacity();
+    let source_node_id = NodeId::from_index_for_test(0);
+    let (_, source) = single_row_group_files_source(&dir, 12, read_ahead_chunk_bytes(context), &schema);
+
+    // 1. Full drain with read-ahead reads every batch (1,200 rows) and records prefetches.
+    let metrics = ExecutionMetrics::detached("join-leaf-read-ahead-full");
+    let metrics_context = metrics.scope_context(context).expect("metrics scope applies");
+    let mut execution = BoundedExecutionAttempt::new(&metrics_context, metrics_context.device_budget_bytes(), &metrics);
+    let leaf =
+        plan_bounded_join_leaf_local_parquet_source_stream(&metrics_context, &source, source_node_id, false, &metrics)
+            .expect("leaf plans");
+    assert_eq!(leaf.chunk_count(), 12);
+    let mut stream = bounded_join_leaf_local_parquet_source_frame_stream(&execution, leaf);
+    let (mut rows, mut frames) = (0usize, 0usize);
+    while let Some(frame) = stream.next_frame(&mut execution) {
+        rows += frame.expect("batch reads cleanly").frame.num_rows();
+        frames += 1;
+    }
+    stream.release_all(&mut execution);
+    assert_eq!(rows, 1_200, "full drain yields every row once");
+    assert!((2..12).contains(&frames), "batches must hold several chunks, got {frames} frames for 12 chunks");
+    assert!(
+        metrics.snapshot().source_read_prefetches_completed >= 1,
+        "multi-chunk read-ahead should complete at least one prefetched batch"
+    );
+
+    // 2. Early stop after 1 batch releases pending read-ahead and frees all auxiliary permits.
+    let metrics = ExecutionMetrics::detached("join-leaf-read-ahead-early-stop");
+    let metrics_context = metrics.scope_context(context).expect("metrics scope applies");
+    let mut execution = BoundedExecutionAttempt::new(&metrics_context, metrics_context.device_budget_bytes(), &metrics);
+    let leaf =
+        plan_bounded_join_leaf_local_parquet_source_stream(&metrics_context, &source, source_node_id, false, &metrics)
+            .expect("leaf plans");
+    let mut stream = bounded_join_leaf_local_parquet_source_frame_stream(&execution, leaf);
+    let first = stream.next_frame(&mut execution).expect("first batch").expect("first batch ok");
+    assert!(first.frame.num_rows() > 100, "the first batch holds several one-row-group chunks");
+    drop(first);
+    stream.release_all(&mut execution);
+    drop(execution);
+
+    let mut reacquired = Vec::new();
+    for _ in 0..capacity {
+        reacquired.push(
+            context
+                .try_acquire_attempt_work_lease(|| None)
+                .expect("lease reacquire ok")
+                .expect("early stop released every auxiliary permit"),
+        );
+    }
+    assert_eq!(reacquired.len(), capacity);
+}
+
+/// The batches a join leaf over `source` reads, cut the way its pull stream
+/// cuts them: up to four of the fixture's chunks per batch.
+fn read_ahead_test_batches(context: &ExecutionContext, chunks: &[SourceChunk]) -> Vec<SourceChunkBatch> {
+    let batches = plan_source_chunk_batches(chunks, Some(4 * read_ahead_chunk_bytes(context)));
+    assert!(batches.len() >= 3 && batches.iter().all(|batch| batch.chunk_count() > 1));
+    batches
+}
+
+/// A read-ahead that fails to start the next batch while it holds the
+/// current one joins the current read before returning the failure, and a
+/// prefetched batch whose decode fails returns that failure instead of
+/// reading the batch again inline.
+#[test]
+fn join_leaf_read_ahead_joins_its_pending_read_and_keeps_non_retryable_failures() {
+    use query_planning::plan::NodeId;
+
+    use crate::exec::bounded::{
+        BoundedExecutionAttempt, JOIN_LEAF_READ_AHEAD_BOUNDARY, SourceReadAhead,
+        plan_bounded_join_leaf_local_parquet_source_stream,
+    };
+
+    let backend = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    let dir = unique_temp_dir("query-engine-join-leaf-read-ahead-failures");
+    let schema =
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false), Field::new("v", DataType::Int64, true)]));
+    let (paths, _) = single_row_group_files_source(&dir, 1, 1, &schema);
+    let plan = row_grouped_count_plan(&paths[0], &schema);
+    let source_node_id = NodeId::from_index_for_test(0);
+
+    // 1. Cancellation while the next batch's read starts.
+    {
+        let cancellation = ExecutionCancellation::new();
+        let test_context =
+            backend.admit_with_cancellation(&plan, None, cancellation.clone()).expect("multi-file plan admits");
+        let context: &ExecutionContext = test_context.context.context();
+        let (_, source) = single_row_group_files_source(&dir, 12, read_ahead_chunk_bytes(context), &schema);
+        let metrics = ExecutionMetrics::detached("join-leaf-read-ahead-cancel");
+        let metrics_context = metrics.scope_context(context).expect("metrics scope applies");
+        let execution = BoundedExecutionAttempt::new(&metrics_context, metrics_context.device_budget_bytes(), &metrics);
+        let leaf = plan_bounded_join_leaf_local_parquet_source_stream(
+            &metrics_context,
+            &source,
+            source_node_id,
+            false,
+            &metrics,
+        )
+        .expect("leaf plans");
+        let batches = read_ahead_test_batches(context, leaf.chunks());
+        let read_ahead = SourceReadAhead::try_new(&execution, None, JOIN_LEAF_READ_AHEAD_BOUNDARY)
+            .expect("prefetch is enabled on the attempt root");
+        let current = read_ahead
+            .take_and_prefetch_next(&execution, &source, &batches[0].chunks, Some(batches[1].clone()), 0)
+            .expect("nothing is pending for the first batch");
+        assert!(current.is_none(), "the first batch is read inline by the caller");
+        assert_eq!(metrics.snapshot().source_read_prefetches_started, 1);
+
+        cancellation.cancel();
+        let error = match read_ahead.take_and_prefetch_next(
+            &execution,
+            &source,
+            &batches[1].chunks,
+            Some(batches[2].clone()),
+            0,
+        ) {
+            Ok(_) => panic!("starting the next batch must observe the cancellation"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), QueryErrorCode::Cancelled);
+        assert_eq!(
+            metrics.snapshot().source_read_prefetches_abandoned,
+            1,
+            "the pending read of the second batch must be joined and discarded, not dropped"
+        );
+    }
+
+    // 2. A prefetched batch whose readiness fails.
+    let test_context = backend.admit(&plan, None).expect("multi-file plan admits");
+    let context: &ExecutionContext = test_context.context.context();
+    let (_, source) = single_row_group_files_source(&dir, 12, read_ahead_chunk_bytes(context), &schema);
+    let metrics = ExecutionMetrics::detached("join-leaf-read-ahead-readiness-failure");
+    let metrics_context = metrics.scope_context(context).expect("metrics scope applies");
+    let execution = BoundedExecutionAttempt::new(&metrics_context, metrics_context.device_budget_bytes(), &metrics);
+    let leaf =
+        plan_bounded_join_leaf_local_parquet_source_stream(&metrics_context, &source, source_node_id, false, &metrics)
+            .expect("leaf plans");
+    let batches = read_ahead_test_batches(context, leaf.chunks());
+    let read_ahead = SourceReadAhead::try_new(&execution, None, JOIN_LEAF_READ_AHEAD_BOUNDARY)
+        .expect("prefetch is enabled on the attempt root");
+    read_ahead
+        .take_and_prefetch_next(&execution, &source, &batches[0].chunks, Some(batches[1].clone()), 0)
+        .expect("nothing is pending for the first batch");
+    assert_eq!(metrics.snapshot().source_read_prefetches_started, 1);
+    let error = {
+        let _fault = EventSynchronizeFault::inject();
+        let result = read_ahead.take_and_prefetch_next(&execution, &source, &batches[1].chunks, None, 0);
+        match result {
+            Ok(_) => panic!("a failed readiness of the prefetched batch must be returned"),
+            Err(error) => error,
+        }
+    };
+    assert_eq!(error.operation(), "query_engine.source_scheduler.readiness_sync");
+    assert_eq!(metrics.snapshot().source_read_prefetches_abandoned, 0);
+    drop(read_ahead);
+    drop(execution);
+
+    let capacity = context.attempt_stream_provider_route().expect("fork route").lane_capacity();
+    let reacquired = (0..capacity)
+        .map(|_| context.try_acquire_attempt_work_lease(|| None).expect("lease reacquire ok"))
+        .collect::<Vec<_>>();
+    assert!(reacquired.iter().all(Option::is_some), "the failed prefetch released its auxiliary permit");
 }

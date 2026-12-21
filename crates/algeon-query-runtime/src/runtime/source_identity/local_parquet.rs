@@ -6,9 +6,8 @@ use query_planning::{
 };
 
 use super::fingerprint::{
-    push_optional_u64, push_optional_u64_vec, push_optional_usize_vec, push_reader_decimal_types,
+    FingerprintView, push_optional_u64, push_optional_u64_vec, push_optional_usize_vec, push_reader_decimal_types,
     push_resolved_source_contract, push_source_scan_contract, push_string_vec, push_token, push_usize_vec,
-    redact_source_cache_fingerprint,
 };
 
 /// Stable identity for one GPU-local Parquet source scan or chunk.
@@ -39,12 +38,7 @@ impl GpuLocalParquetSourceCacheKey {
     /// Build a key for an unbounded local-Parquet source scan.
     #[doc(hidden)]
     pub fn from_source(source: &LocalParquetSource) -> Self {
-        let mut fingerprint = String::new();
-        push_token(&mut fingerprint, "mode", "unbounded_local_parquet_source");
-        push_complete_source_contract(&mut fingerprint, source);
-        let mut diagnostic_fingerprint = fingerprint.clone();
-        redact_source_cache_fingerprint(&mut diagnostic_fingerprint, source);
-        Self { fingerprint, diagnostic_fingerprint }
+        Self::build(source, "unbounded_local_parquet_source", |_| {})
     }
 
     /// Build a key for one bounded local-Parquet chunk.
@@ -55,13 +49,7 @@ impl GpuLocalParquetSourceCacheKey {
     /// the executed chunk boundary is therefore the cache identity.
     #[doc(hidden)]
     pub fn from_chunk(source: &LocalParquetSource, chunk: &SourceChunk) -> Self {
-        let mut fingerprint = String::new();
-        push_token(&mut fingerprint, "mode", "bounded_local_parquet_chunk");
-        push_complete_source_contract(&mut fingerprint, source);
-        push_chunk_contract(&mut fingerprint, "chunk", chunk);
-        let mut diagnostic_fingerprint = fingerprint.clone();
-        redact_source_cache_fingerprint(&mut diagnostic_fingerprint, source);
-        Self { fingerprint, diagnostic_fingerprint }
+        Self::build(source, "bounded_local_parquet_chunk", |output| push_chunk_contract(output, "chunk", chunk))
     }
 
     /// Build a key for one bounded physical read containing adjacent chunks.
@@ -72,28 +60,41 @@ impl GpuLocalParquetSourceCacheKey {
     /// concat/row-order contract.
     #[doc(hidden)]
     pub fn from_chunk_batch(source: &LocalParquetSource, batch: &SourceChunkBatch) -> Self {
-        let mut fingerprint = String::new();
-        push_token(&mut fingerprint, "mode", "bounded_local_parquet_chunk_batch");
-        push_complete_source_contract(&mut fingerprint, source);
-        push_token(&mut fingerprint, "batch.index", batch.batch_index);
-        push_token(&mut fingerprint, "batch.chunk_count", batch.chunks.len());
-        for (index, chunk) in batch.chunks.iter().enumerate() {
-            push_chunk_contract(&mut fingerprint, format!("batch.chunk.{index}"), chunk);
-        }
-        let mut diagnostic_fingerprint = fingerprint.clone();
-        redact_source_cache_fingerprint(&mut diagnostic_fingerprint, source);
-        Self { fingerprint, diagnostic_fingerprint }
+        Self::build(source, "bounded_local_parquet_chunk_batch", |output| {
+            push_token(output, "batch.index", batch.batch_index);
+            push_token(output, "batch.chunk_count", batch.chunks.len());
+            for (index, chunk) in batch.chunks.iter().enumerate() {
+                push_chunk_contract(output, format!("batch.chunk.{index}"), chunk);
+            }
+        })
+    }
+
+    /// Writes the exact and the diagnostic fingerprint. `scope` appends the
+    /// tokens after the source contract, which carry no private values.
+    fn build(source: &LocalParquetSource, mode: &str, scope: impl Fn(&mut String)) -> Self {
+        let write = |view| {
+            let mut output = String::new();
+            push_token(&mut output, "mode", mode);
+            push_complete_source_contract(&mut output, source, view);
+            scope(&mut output);
+            output
+        };
+        Self { fingerprint: write(FingerprintView::Exact), diagnostic_fingerprint: write(FingerprintView::Diagnostic) }
     }
 }
 
-fn push_complete_source_contract(output: &mut String, source: &LocalParquetSource) {
+fn push_complete_source_contract(output: &mut String, source: &LocalParquetSource, view: FingerprintView) {
     push_source_scan_contract(output, source);
     push_token(output, "scan_limit", source.scan_limit.map_or_else(|| "none".to_string(), |limit| limit.to_string()));
     push_token(output, "file_count", source.files.len().to_string());
     for (index, file) in source.files.iter().enumerate() {
         push_token(output, format!("file.{index}.location"), file.location.diagnostic_location());
-        push_token(output, format!("file.{index}.stable_id"), &file.stable_id);
-        push_resolved_source_contract(output, format!("file.{index}.resolved"), &file.resolved_source);
+        let stable_id = match view {
+            FingerprintView::Exact => file.stable_id.clone(),
+            FingerprintView::Diagnostic => file.location.diagnostic_stable_id(&file.stable_id),
+        };
+        push_token(output, format!("file.{index}.stable_id"), stable_id);
+        push_resolved_source_contract(output, format!("file.{index}.resolved"), &file.resolved_source, view);
         push_token(
             output,
             format!("file.{index}.size"),

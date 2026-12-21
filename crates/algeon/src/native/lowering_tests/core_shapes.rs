@@ -160,7 +160,33 @@ fn explicit_parquet_row_group_access_plan_lowers_to_native_row_groups() {
 }
 
 #[test]
-fn parquet_row_level_access_plan_is_rejected_with_source_reason() {
+fn parquet_partial_row_selection_lowers_to_excluded_rows_on_one_source() {
+    let dir = unique_temp_dir("algeon-datafusion-native-lowering-excluded-rows");
+    let path = dir.join("input.parquet");
+    write_numeric_parquet_file(&path);
+    let selection = RowSelection::from(vec![RowSelector::select(1), RowSelector::skip(1), RowSelector::select(1)]);
+    let access_plan = ParquetAccessPlan::new(vec![RowGroupAccess::Selection(selection)]);
+    let plan = aggregate_sort_limit_plan(parquet_scan_with_access_plan(&path, access_plan), Operator::Plus);
+
+    let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
+
+    assert_eq!(result.selected_count(), 1, "outcomes={:?}", result.report.outcomes());
+    let native_plan = result.selected_plan();
+    let sources = native_plan.nodes().iter().filter(|node| matches!(node.kind, PlanNode::Source(_))).count();
+    assert_eq!(sources, 1, "{native_plan}");
+    assert!(!native_plan.nodes().iter().any(|node| matches!(node.kind, PlanNode::Window(_))), "{native_plan}");
+    let source = native_local_parquet_source(native_plan);
+    assert_eq!(source.files[0].row_groups.as_deref(), Some(&[0][..]));
+    assert_eq!(source.files[0].row_group_rows.as_deref(), Some(&[3][..]));
+    let excluded = source.files[0].excluded_rows.as_ref().expect("the skipped row is excluded");
+    assert_eq!((excluded.row_count(), excluded.covers(1..2)), (1, true));
+    assert!(source.reader_predicate.is_none());
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn parquet_row_selection_with_wrong_row_count_is_rejected_with_source_reason() {
     let dir = unique_temp_dir("algeon-datafusion-native-lowering-row-selection");
     let path = dir.join("input.parquet");
     write_numeric_parquet_file(&path);

@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use cudf::Series;
 use query_planning::{
     dynamic_filter::{
@@ -32,10 +33,11 @@ use query_runtime::metrics::DynamicFilterSourceSnapshot;
 
 use super::{
     BoundedExecutionAttempt, BoundedSourceBatchingPolicy, ExecutionContext, ExecutionMetrics, FilterNode, GpuDataFrame,
-    Instant, LocalParquetSource, MemoryControlPolicy, NodeId, ProjectionNode, QueryError, ResidentGpuFrame, Result,
-    SourceChunk, SourceChunkBatch, SourceChunkPlanningPolicy, SourceReadUnit, SourceTaskMemoryModel,
-    annotate_source_chunk_batching_reasons, apply_source_adjacent_aggregate_chunk_caps, cudf_query_error,
-    is_retryable_chunk_error, join_leaf_prefetch_admitted, observe_device_memory_bytes, plan_source_chunk_batches,
+    Instant, JOIN_LEAF_READ_AHEAD_BOUNDARY, LocalParquetSource, MemoryControlPolicy, NodeId, ProjectionNode,
+    QueryError, ResidentGpuFrame, Result, SourceChunk, SourceChunkBatch, SourceChunkPlanningPolicy, SourceReadAhead,
+    SourceReadUnit, SourceTaskMemoryModel, annotate_source_chunk_batching_reasons,
+    apply_source_adjacent_aggregate_chunk_caps, cudf_query_error, is_retryable_chunk_error,
+    join_leaf_prefetch_admitted, observe_device_memory_bytes, plan_source_chunk_batches,
     record_bounded_parquet_source_metrics, validate_local_parquet_source,
 };
 use crate::{
@@ -91,7 +93,7 @@ use stages::apply_join_leaf_source_stream_stages;
 pub(in crate::exec::bounded) use stream::bounded_join_leaf_local_parquet_source_frame_stream;
 use stream::{
     UncommittedSourceRead, read_uncommitted_source_batch, stream_join_leaf_source_chunks_serial,
-    stream_join_leaf_source_chunks_with_scheduler, stream_retry_limits,
+    stream_join_leaf_source_chunks_with_read_ahead, stream_join_leaf_source_chunks_with_scheduler, stream_retry_limits,
 };
 
 /// Names the join source read as the failing boundary so a resource error
@@ -160,6 +162,10 @@ enum BoundedJoinLeafSourceStreamStage {
     Projection {
         node_id: NodeId,
         node: ProjectionNode,
+    },
+    Rename {
+        node_id: NodeId,
+        output_schema: ArrowSchemaRef,
     },
 }
 
@@ -231,6 +237,7 @@ impl BoundedJoinLeafLocalParquetSourceStream {
             .rev()
             .find_map(|stage| match stage {
                 BoundedJoinLeafSourceStreamStage::Projection { node, .. } => Some(node.output_schema().fields().len()),
+                BoundedJoinLeafSourceStreamStage::Rename { output_schema, .. } => Some(output_schema.fields().len()),
                 BoundedJoinLeafSourceStreamStage::Filter { .. } => None,
             })
             .unwrap_or_else(|| self.source.schema.fields().len())
@@ -272,6 +279,15 @@ impl BoundedJoinLeafLocalParquetSourceStream {
 
     pub(in crate::exec::bounded) fn with_projection_stage(mut self, node_id: NodeId, node: ProjectionNode) -> Self {
         self.stages.push(BoundedJoinLeafSourceStreamStage::Projection { node_id, node });
+        self
+    }
+
+    pub(in crate::exec::bounded) fn with_rename_stage(
+        mut self,
+        node_id: NodeId,
+        output_schema: ArrowSchemaRef,
+    ) -> Self {
+        self.stages.push(BoundedJoinLeafSourceStreamStage::Rename { node_id, output_schema });
         self
     }
 
@@ -516,7 +532,7 @@ where
     F: FnMut(ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
 {
     if stream_has_multi_source_batches(execution.context(), &stream) {
-        stream_join_leaf_source_chunks_serial(execution, &stream, &mut consume)
+        stream_join_leaf_source_chunks_with_read_ahead(execution, &stream, &mut consume)
     } else if execution.context().source_scheduler_policy().enables_prefetch() && stream.chunks.len() > 1 {
         stream_join_leaf_source_chunks_with_scheduler(execution, &stream, &mut consume)
     } else {

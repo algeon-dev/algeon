@@ -19,14 +19,17 @@ use arrow::datatypes::DataType;
 use super::{
     api::{SHARED_SUBPLAN_MATERIALIZATION_RULE_NAME, SharedSubplanMaterializationResult},
     diagnostics::{SharedSubplanMaterializationCandidateDiagnostics, SharedSubplanMaterializationDiagnostics},
-    signature::{aggregate_expr_signature, collect_local_parquet_sources, resolved_source_contract_signature},
+    signature::{
+        aggregate_expr_signature, collect_local_parquet_sources, resolved_source_contract_signature,
+        row_group_rows_signature,
+    },
 };
 use crate::{
     error::QueryError,
     expr::{AggregateExpr, AggregateFunction, AggregateSpec, Expr},
     optimizer::{NativeOptimizerChange, rewrite as optimizer_rewrite},
     plan::{AggregateNode, JoinType, NodeId, PlanFacts, PlanNode, QueryNode, QueryPlan, RewrittenNodes},
-    source::{LocalParquetFile, LocalParquetSource, SourceNode},
+    source::{ExcludedRows, LocalParquetFile, LocalParquetSource, SourceNode},
     util::{fnv1a64, sum_optional_u64},
 };
 
@@ -315,6 +318,9 @@ fn local_parquet_rowset_signature(source: &LocalParquetSource) -> String {
     )
 }
 
+/// The rows a file contributes: which groups it reads, how many rows each
+/// group holds, and which rows a table format deleted. A count read from
+/// metadata carries its deletes in the group row counts.
 fn local_parquet_file_rowset_signature(file: &LocalParquetFile) -> String {
     let row_groups = file
         .row_groups
@@ -322,12 +328,14 @@ fn local_parquet_file_rowset_signature(file: &LocalParquetFile) -> String {
         .map(|row_groups| row_groups.iter().map(ToString::to_string).collect::<Vec<_>>().join(","))
         .unwrap_or_else(|| "all".to_string());
     format!(
-        "stable_id={};location={};resolved_contract={};row_groups={};partition_values={:?}",
+        "stable_id={};location={};resolved_contract={};row_groups={};row_group_rows={};partition_values={:?};excluded_rows={}",
         file.location.diagnostic_stable_id(file.stable_id.as_str()),
         file.location.diagnostic_location(),
         resolved_source_contract_signature(&file.resolved_source),
         row_groups,
-        file.partition_values
+        row_group_rows_signature(file),
+        file.partition_values,
+        file.excluded_rows.as_ref().map_or_else(|| "none".to_string(), ExcludedRows::digest_hex),
     )
 }
 

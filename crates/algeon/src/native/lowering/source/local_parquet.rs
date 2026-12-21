@@ -35,10 +35,10 @@ use crate::{
         },
         pruning::scan_predicate_without_dynamic_filter_hints,
         source::{
-            NativeParquetColumnRequirements, SourceRead, local_parquet_files, local_parquet_scan_is_empty,
-            local_parquet_source_diagnostics, native_parquet_object_store_scan_is_supported,
-            native_source_output_schema, parquet_source_has_row_level_predicate,
-            required_parquet_column_requirements_for_scan_columns, validate_slice1_parquet_scan,
+            NativeParquetColumnRequirements, SourceRead, local_parquet_scan_is_empty, local_parquet_source_diagnostics,
+            native_parquet_object_store_scan_is_supported, native_source_output_schema,
+            parquet_source_has_row_level_predicate, required_parquet_column_requirements_for_scan_columns,
+            validate_slice1_parquet_scan,
         },
         validate::validate_schema,
     },
@@ -116,7 +116,7 @@ pub(super) fn lower_local_parquet_source_input(
         }
         return lower_empty_local_parquet_source_input(source_exec, filter, builder, required_output_fields);
     }
-    validate_slice1_parquet_scan(
+    let native_files = validate_slice1_parquet_scan(
         file_scan,
         parquet_source,
         filter,
@@ -125,20 +125,14 @@ pub(super) fn lower_local_parquet_source_input(
         demand.ordered,
         source_reads,
     )?;
-
-    let native_files = local_parquet_files(
-        file_scan,
-        parquet_source,
-        filter,
-        Arc::clone(&table_schema),
-        &column_requirements,
-        source_reads,
-    )?;
     let scan_only_row_predicate = filter.is_none()
         && parquet_source.filter().as_ref().and_then(scan_predicate_without_dynamic_filter_hints).is_some();
     let effective_scan_limit =
         if filter.is_none() { combine_scan_limits(file_scan.limit, pushed_scan_limit) } else { file_scan.limit };
-    let source_scan_limit = if scan_only_row_predicate { None } else { effective_scan_limit };
+    // Execution removes excluded rows by position after decoding, so a scan
+    // limit runs above the source and no SQL predicate enters the reader.
+    let selects_rows = native_files.iter().any(|file| file.excluded_rows.is_some());
+    let source_scan_limit = if scan_only_row_predicate || selects_rows { None } else { effective_scan_limit };
     let post_predicate_scan_limit = scan_only_row_predicate.then_some(effective_scan_limit).flatten();
 
     let source_bindings = source_bindings_for_schema(&source_output_schema, source_exec.schema());
@@ -162,14 +156,16 @@ pub(super) fn lower_local_parquet_source_input(
     .with_unique_key_columns(source_unique_key_columns(source_exec, &source_bindings))
     .with_scan_limit(source_scan_limit);
     let mut reader_pushdown_covers_filter = false;
-    if let Some(predicate) = source_reader_pushdown_predicate(
-        parquet_source,
-        filter,
-        source_scan_limit,
-        &source_output_schema,
-        Arc::clone(&table_schema),
-        &native_source,
-    )? {
+    if !selects_rows
+        && let Some(predicate) = source_reader_pushdown_predicate(
+            parquet_source,
+            filter,
+            source_scan_limit,
+            &source_output_schema,
+            Arc::clone(&table_schema),
+            &native_source,
+        )?
+    {
         reader_pushdown_covers_filter = predicate.covers_filter;
         let max_rows = if reader_predicate_proves_local_parquet_at_most_one_row(
             table_schema.as_ref(),
@@ -195,12 +191,18 @@ pub(super) fn lower_local_parquet_source_input(
         source_reads,
     );
     preserve_resolved_source_diagnostics(&mut native_source.diagnostics, &source_contract_diagnostics);
-    if source_scan_limit.is_none() && post_predicate_scan_limit.is_some() {
+    if source_scan_limit.is_none() && effective_scan_limit.is_some() {
         native_source.diagnostics.scan_limit_disposition = NativeScanLimitDisposition::Absent;
     }
     native_source.diagnostics.selected_row_group_stats = selected_row_group_stats;
 
-    let source_node = builder.add_source(NativeSourceNode::LocalParquet(native_source));
+    let mut source_node = builder.add_source(NativeSourceNode::LocalParquet(native_source));
+    if selects_rows
+        && !scan_only_row_predicate
+        && let Some(limit) = effective_scan_limit
+    {
+        source_node = builder.add_limit(source_node, NativeLimitSpec::fetch(limit))?;
+    }
     let scan_only_post_scan_predicate = if filter.is_none() && !reader_pushdown_covers_filter {
         parquet_source.filter().and_then(|predicate| scan_predicate_without_dynamic_filter_hints(&predicate))
     } else {
@@ -275,21 +277,13 @@ fn lower_local_parquet_row_count(
     let table_schema = Arc::clone(file_scan.file_source().table_schema().table_schema());
     let column_requirements = NativeParquetColumnRequirements::row_count_only();
     // A parent that reads only the row count reads no order.
-    validate_slice1_parquet_scan(
+    let native_files = validate_slice1_parquet_scan(
         file_scan,
         parquet_source,
         None,
         Arc::clone(&table_schema),
         &column_requirements,
         false,
-        source_reads,
-    )?;
-    let native_files = local_parquet_files(
-        file_scan,
-        parquet_source,
-        None,
-        Arc::clone(&table_schema),
-        &column_requirements,
         source_reads,
     )?;
     let mut source = NativeLocalParquetSource::zero_column_count(native_files).with_scan_limit(file_scan.limit);

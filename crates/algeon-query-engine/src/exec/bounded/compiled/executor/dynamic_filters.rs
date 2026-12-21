@@ -696,11 +696,24 @@ impl CompiledGpuTaskExecutor<'_> {
         &mut self,
         filter_node_id: NodeId,
         filter: &FilterNode,
-        mut stream: BoundedJoinLeafLocalParquetSourceStream,
+        stream: BoundedJoinLeafLocalParquetSourceStream,
     ) -> Result<BoundedJoinLeafLocalParquetSourceStream> {
+        let mut streams = self.apply_dynamic_filters_to_filter_source_streams(filter_node_id, filter, vec![stream])?;
+        Ok(streams.pop().expect("single filter source stream preserved"))
+    }
+
+    /// Appends the routes whose consumer is this filter to every deferred source
+    /// branch in a union, recording each route once while attaching the filter
+    /// stage to every branch.
+    pub(super) fn apply_dynamic_filters_to_filter_source_streams(
+        &mut self,
+        filter_node_id: NodeId,
+        filter: &FilterNode,
+        mut streams: Vec<BoundedJoinLeafLocalParquetSourceStream>,
+    ) -> Result<Vec<BoundedJoinLeafLocalParquetSourceStream>> {
         let routes = self.filter_dynamic_filter_routes(filter_node_id);
         if routes.is_empty() {
-            return Ok(stream);
+            return Ok(streams);
         }
         self.ensure_dynamic_filter_routes_ready(filter_node_id, &routes)?;
         let input_schema = self.dynamic_filter_consumer_input_schema(filter_node_id, filter.input)?;
@@ -710,15 +723,17 @@ impl CompiledGpuTaskExecutor<'_> {
             else {
                 continue;
             };
-            stream = stream.with_filter_dynamic_filter_stage(
-                filter_node_id,
-                predicate,
-                route.clone(),
-                dynamic_filter.clone(),
-            );
+            for stream in &mut streams {
+                *stream = stream.clone().with_filter_dynamic_filter_stage(
+                    filter_node_id,
+                    predicate.clone(),
+                    route.clone(),
+                    dynamic_filter.clone(),
+                );
+            }
             self.execution.metrics().record_dynamic_filter_applied_post_decode(route, &dynamic_filter, None, None);
         }
-        Ok(stream)
+        Ok(streams)
     }
 
     pub(super) fn apply_dynamic_filters_to_join_probe_stream(

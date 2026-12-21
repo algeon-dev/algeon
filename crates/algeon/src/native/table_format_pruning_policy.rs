@@ -10,7 +10,7 @@ pub(in crate::native) struct TableFormatPruningPolicy {
 }
 
 impl TableFormatPruningPolicy {
-    pub(in crate::native) const DEFAULT_MAX_DIMENSION_ROWS: usize = 25_000_000;
+    pub(in crate::native) const DEFAULT_MAX_DIMENSION_ROWS: usize = 1_000_000;
     pub(in crate::native) const DEFAULT_MAX_TARGET_FILES_ACROSS_REQUESTS: usize = 4_000;
 
     pub(in crate::native) fn dimension_row_guard_exceeded(self, total_rows: usize) -> bool {

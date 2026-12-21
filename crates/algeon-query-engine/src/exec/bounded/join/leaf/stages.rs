@@ -4,7 +4,7 @@ use super::{
     BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, BoundedJoinLeafSourceStreamStage,
     ResidentGpuFrame, Result,
 };
-use crate::exec::bounded::{execute_bounded_projection, run_budgeted};
+use crate::exec::bounded::{execute_bounded_projection, run_budgeted, union_branch_with_output_names};
 
 /// Runs the stream's post-decode filter and projection stages on `input` in order on the
 /// calling thread, each under a budget token labeled `join_source_filter` or
@@ -54,6 +54,9 @@ pub(super) fn apply_join_leaf_source_stream_stages(
             },
             BoundedJoinLeafSourceStreamStage::Projection { node_id, node } => {
                 execute_bounded_projection(execution, *node_id, "join_source_projection", node, input)
+            },
+            BoundedJoinLeafSourceStreamStage::Rename { node_id, output_schema } => {
+                union_branch_with_output_names(*node_id, input, output_schema)
             },
         }?;
     }

@@ -14,7 +14,7 @@ use super::{
     ResidentFrameStreamPayload, ResidentGpuFrame, Result, SourceAggregateTopK,
     accumulation::{AggregateAccumulation, AggregateTarget, BatchKind, InputShare, next_use},
     aggregate_spec_requires_whole_input,
-    source::accumulate_source,
+    source::accumulate_sources,
     whole_input::{aggregate_statistical_partials, aggregate_whole_input},
 };
 use crate::exec::{
@@ -163,11 +163,41 @@ pub(in crate::exec::bounded) fn execute_compiled_bounded_aggregate_from_source_s
     dispatch: Option<&AggregateLaneDispatch>,
     topk: Option<&SourceAggregateTopK<'_>>,
 ) -> Result<CompiledGpuResource> {
+    execute_compiled_bounded_aggregate_from_source_streams(
+        execution,
+        node_id,
+        aggregate,
+        input_schema,
+        output_schema,
+        vec![stream],
+        preserve_output_stream,
+        dispatch,
+        topk,
+    )
+}
+
+/// Aggregates one or more deferred Parquet leaves (for example branches of a
+/// schema-evolution union) into the final output using one shared accumulation.
+#[expect(clippy::too_many_arguments, reason = "compiled aggregate carries its sources and borrowed run lanes")]
+pub(in crate::exec::bounded) fn execute_compiled_bounded_aggregate_from_source_streams(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
+    aggregate: &AggregateNode,
+    input_schema: &ArrowSchemaRef,
+    output_schema: &ArrowSchemaRef,
+    streams: Vec<BoundedJoinLeafLocalParquetSourceStream>,
+    preserve_output_stream: bool,
+    dispatch: Option<&AggregateLaneDispatch>,
+    topk: Option<&SourceAggregateTopK<'_>>,
+) -> Result<CompiledGpuResource> {
     if aggregate_spec_requires_whole_input(&aggregate.spec) {
-        // The pull stream reads on this thread. Prefetch workers would compete with the compiled
-        // run for the attempt's lane leases.
-        let frames = bounded_join_leaf_local_parquet_source_frame_stream(execution, stream)
-            .into_remaining_frames_owned(execution)?;
+        let mut frames = Vec::new();
+        for stream in streams {
+            frames.extend(
+                bounded_join_leaf_local_parquet_source_frame_stream(execution, stream)
+                    .into_remaining_frames_owned(execution)?,
+            );
+        }
         return aggregate_whole_input(
             execution,
             node_id,
@@ -179,9 +209,11 @@ pub(in crate::exec::bounded) fn execute_compiled_bounded_aggregate_from_source_s
         );
     }
     let target = AggregateTarget::new(node_id, aggregate, input_schema, output_schema)?;
+    let max_concurrent_chunks =
+        streams.iter().map(BoundedJoinLeafLocalParquetSourceStream::planned_concurrent_chunks).min().unwrap_or(1);
     let accumulate = |dispatch: &AggregateLaneDispatch, execution: &mut BoundedExecutionAttempt<'_>| {
-        let dispatch = dispatch.limited_to(stream.planned_concurrent_chunks());
-        accumulate_source(execution, &target, stream, &dispatch, topk, preserve_output_stream)
+        let dispatch = dispatch.limited_to(max_concurrent_chunks);
+        accumulate_sources(execution, &target, streams, &dispatch, topk, preserve_output_stream)
     };
     match dispatch {
         Some(dispatch) => accumulate(dispatch, execution),

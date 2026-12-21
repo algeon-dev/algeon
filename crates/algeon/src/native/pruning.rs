@@ -5,7 +5,7 @@
 //! whole-file read or an explicit row-group selection, and evaluates
 //! pruning-only predicates against row-group statistics.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use arrow::datatypes::SchemaRef;
 use datafusion::{
@@ -32,7 +32,11 @@ use datafusion::{
     },
     physical_plan::filter::FilterExec,
 };
-use query_planning::{expr::BinaryOp, source::PredicateDisposition as NativePredicateDisposition};
+use parquet::arrow::arrow_reader::RowSelection;
+use query_planning::{
+    expr::BinaryOp,
+    source::{ExcludedRows, PredicateDisposition as NativePredicateDisposition},
+};
 
 use super::{
     expression_contract::validate_physical_expr_contract,
@@ -135,6 +139,25 @@ pub(super) struct CoalescedLocalParquetFile<'a> {
     pub(super) file: &'a PartitionedFile,
     pub(super) byte_range_representation: LocalParquetByteRangeRepresentation,
     pub(super) byte_range_row_groups: Option<Vec<usize>>,
+    pub(super) selections: BTreeMap<usize, &'a RowSelection>,
+}
+
+impl CoalescedLocalParquetFile<'_> {
+    pub(super) fn selected_groups(&self, pruned: Option<&Vec<usize>>) -> Option<Vec<usize>> {
+        let explicit = self.byte_range_row_groups.clone().or_else(|| explicit_row_group_selection(self.file));
+        // Preserve explicit whole-group reads. For partial groups or a file
+        // with excluded rows, remove groups ruled out by the predicate before
+        // assigning row numbers.
+        let selects_rows = !self.selections.is_empty() || self.file.extensions.get::<ExcludedRows>().is_some();
+        match (explicit, pruned) {
+            (Some(mut groups), Some(pruned)) if selects_rows => {
+                groups.retain(|index| pruned.binary_search(index).is_ok());
+                Some(groups)
+            },
+            (Some(groups), _) => Some(groups),
+            (None, groups) => groups.cloned(),
+        }
+    }
 }
 
 /// Meaning assigned to DataFusion byte ranges after pruning analysis.
@@ -156,6 +179,7 @@ struct FileCoverage<'a> {
     ranges: Vec<RangeCoverage<'a>>,
     byte_range_representation: LocalParquetByteRangeRepresentation,
     byte_range_row_groups: Option<Vec<usize>>,
+    selections: BTreeMap<usize, &'a RowSelection>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -196,6 +220,7 @@ pub(super) fn coalesced_local_parquet_scan_files<'a>(
                 ranges: Vec::new(),
                 byte_range_representation: LocalParquetByteRangeRepresentation::WholeFile,
                 byte_range_row_groups: None,
+                selections: BTreeMap::new(),
             });
             coverages.len() - 1
         };
@@ -222,6 +247,19 @@ pub(super) fn coalesced_local_parquet_scan_files<'a>(
             if coverage.entry_count != 1 || !coverage.ranges.is_empty() {
                 return Err(CapabilityReason::NativeSourceByteRange);
             }
+            let file = coverage.representative;
+            if let Some(plan) = file.extensions.get::<ParquetAccessPlan>()
+                && has_row_level_selection(file)
+            {
+                let footer = object_parquet_footer(object_store_url, &file.object_meta)
+                    .map_err(|_| CapabilityReason::NativeSourceRowSelection)?;
+                if plan.len() != footer.num_row_groups() {
+                    return Err(CapabilityReason::NativeSourceRowSelection);
+                }
+                for (index, group) in footer.row_groups().iter().enumerate() {
+                    record_row_selection(file, index, group, &mut coverage.selections)?;
+                }
+            }
             continue;
         }
 
@@ -240,6 +278,7 @@ pub(super) fn coalesced_local_parquet_scan_files<'a>(
             file: coverage.representative,
             byte_range_representation: coverage.byte_range_representation,
             byte_range_row_groups: coverage.byte_range_row_groups,
+            selections: coverage.selections,
         })
         .collect())
 }
@@ -293,7 +332,10 @@ fn row_groups_for_byte_ranges(
         };
         let mut selected = false;
         for range in &ranges {
-            if range.start <= start && start < range.end && range_access_plan_selects_row_group(range, index)? {
+            if range.start <= start
+                && start < range.end
+                && record_row_selection(range.file, index, row_group, &mut coverage.selections)?
+            {
                 selected = true;
                 break;
             }
@@ -317,17 +359,41 @@ fn ranges_are_non_overlapping(coverage: &mut FileCoverage<'_>) -> bool {
     true
 }
 
-fn range_access_plan_selects_row_group(range: &RangeCoverage<'_>, index: usize) -> Result<bool, CapabilityReason> {
-    let Some(access_plan) = range.file.extensions.get::<ParquetAccessPlan>() else {
+// Only the split containing the first page owns this group. A different
+// split may carry a different access plan for the same object.
+fn record_row_selection<'a>(
+    file: &'a PartitionedFile,
+    index: usize,
+    group: &RowGroupMetaData,
+    selections: &mut BTreeMap<usize, &'a RowSelection>,
+) -> Result<bool, CapabilityReason> {
+    let Some(plan) = file.extensions.get::<ParquetAccessPlan>() else {
         return Ok(true);
     };
-    let Some(access) = access_plan.inner().get(index) else {
-        return Err(CapabilityReason::NativeSourceByteRange);
-    };
-    match access {
+    match &plan.inner()[index] {
         RowGroupAccess::Skip => Ok(false),
         RowGroupAccess::Scan => Ok(true),
-        RowGroupAccess::Selection(_) => Err(CapabilityReason::NativeSourceRowSelection),
+        RowGroupAccess::Selection(selection) => {
+            // One pass: a selection of a dense delete set has a selector per
+            // deleted run, and each count walks all of them.
+            let (mut total, mut skipped) = (0_usize, 0_usize);
+            for run in selection.iter() {
+                total += run.row_count;
+                if run.skip {
+                    skipped += run.row_count;
+                }
+            }
+            if usize::try_from(group.num_rows()).ok() != Some(total) {
+                return Err(CapabilityReason::NativeSourceRowSelection);
+            }
+            if skipped == total {
+                return Ok(false);
+            }
+            if skipped > 0 {
+                selections.insert(index, selection);
+            }
+            Ok(true)
+        },
     }
 }
 
@@ -341,10 +407,15 @@ fn first_dictionary_or_data_page_offset(column: &ColumnChunkMetaData) -> i64 {
 }
 
 fn range_extensions_are_supported(file: &PartitionedFile) -> Result<bool, CapabilityReason> {
-    if file.extensions.is_empty() {
-        return Ok(true);
-    }
-    Ok(file.extensions.len() == 1 && file.extensions.get::<ParquetAccessPlan>().is_some())
+    Ok(has_only_native_file_extensions(file))
+}
+
+/// Whether every extension of `file` is one native lowering reads: a
+/// DataFusion access plan, or the excluded rows a table format attached.
+pub(super) fn has_only_native_file_extensions(file: &PartitionedFile) -> bool {
+    let known = usize::from(file.extensions.get::<ParquetAccessPlan>().is_some())
+        + usize::from(file.extensions.get::<ExcludedRows>().is_some());
+    file.extensions.len() == known
 }
 
 pub(super) fn parquet_predicate_disposition(
@@ -559,20 +630,19 @@ fn physical_expr_slices_eq(left: &[Arc<dyn PhysicalExpr>], right: &[Arc<dyn Phys
         && left.iter().zip(right).all(|(left, right)| physical_expr_eq(left.as_ref(), right.as_ref()))
 }
 
-pub(super) fn explicit_row_group_selection(file: &PartitionedFile) -> Result<Option<Vec<usize>>, CapabilityReason> {
-    let Some(access_plan) = file.extensions.get::<ParquetAccessPlan>() else {
-        return Ok(None);
-    };
-
-    let mut row_groups = Vec::new();
-    for (index, access) in access_plan.inner().iter().enumerate() {
-        match access {
-            RowGroupAccess::Skip => {},
-            RowGroupAccess::Scan => row_groups.push(index),
-            RowGroupAccess::Selection(_) => return Err(CapabilityReason::NativeSourceRowSelection),
-        }
-    }
-    Ok(Some(row_groups))
+fn explicit_row_group_selection(file: &PartitionedFile) -> Option<Vec<usize>> {
+    let plan = file.extensions.get::<ParquetAccessPlan>()?;
+    Some(
+        plan.inner()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, access)| match access {
+                RowGroupAccess::Skip => None,
+                RowGroupAccess::Selection(selection) if selection.row_count() == 0 => None,
+                _ => Some(index),
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn selected_row_groups_from_access_plans(files: &[&PartitionedFile]) -> Option<usize> {

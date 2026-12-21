@@ -928,9 +928,7 @@ fn prune_source_row_groups_by_key_filter(
         return Ok(());
     }
     if retained_total == 0 {
-        for file in &mut source.files {
-            file.row_groups = Some(Vec::new());
-        }
+        mark_source_row_groups_empty(source);
         source.scan_limit = Some(0);
     } else {
         for (file, selection) in source.files.iter_mut().zip(selections) {
@@ -946,6 +944,7 @@ fn prune_source_row_groups_by_key_filter(
 fn mark_source_row_groups_empty(source: &mut LocalParquetSource) {
     for file in &mut source.files {
         file.row_groups = Some(Vec::new());
+        file.excluded_rows = None;
     }
 }
 
@@ -1133,5 +1132,97 @@ mod tests {
     fn dynamic_filter_i64_values_rejects_uint64_beyond_i64_max() {
         let array = UInt64Array::from(vec![Some(1), None, Some(u64::MAX)]);
         assert_eq!(dynamic_filter_i64_values(&array), None);
+    }
+
+    #[test]
+    fn dynamic_filter_empty_clears_excluded_rows_and_preserves_source_validation() {
+        use std::{iter, sync::Arc};
+
+        use arrow::datatypes::{DataType, Field, Schema};
+        use roaring::RoaringTreemap;
+
+        use crate::{
+            backend::{AggregateBinding, AnalysisContext, BackendCapabilities, ExpressionUse},
+            expr::{AggregateSpec, BinaryOp, Expr},
+            plan::{NodeId, ProjectionOutput},
+            policy::PlanningPolicy,
+            source::{ExcludedRows, LocalParquetFile, LocalParquetSource, validate_local_parquet_source},
+        };
+
+        #[derive(Debug)]
+        struct StubBackend;
+
+        impl BackendCapabilities for StubBackend {
+            fn supports_type(&self, _: &DataType) -> bool {
+                true
+            }
+            fn max_column_elements(&self) -> u64 {
+                i32::MAX as u64
+            }
+            fn binary_output_type(&self, _: BinaryOp, left: &DataType, _: &DataType) -> Result<DataType> {
+                Ok(left.clone())
+            }
+            fn check_expression(&self, _: &Expr, _: ExpressionUse) -> Result<()> {
+                Ok(())
+            }
+            fn check_projection_output(&self, _: &ProjectionOutput) -> Result<()> {
+                Ok(())
+            }
+            fn aggregate_output_names(&self, _: &AggregateSpec, _: AggregateBinding) -> Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let ctx = AnalysisContext::new(&StubBackend, PlanningPolicy::default());
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+
+        // `u64::MAX` in `ExcludedRows` must not wrap to 0 and bypass bounds validation.
+        let mut max_bitmap = RoaringTreemap::new();
+        max_bitmap.insert(u64::MAX);
+        let invalid_file = LocalParquetFile::new("/tmp/max.parquet")
+            .with_row_group_rows(vec![10])
+            .with_row_groups(vec![0])
+            .with_excluded_rows(ExcludedRows::from_bitmap(max_bitmap).expect("non-empty"));
+        let invalid_source = LocalParquetSource::from_files(vec![invalid_file], Arc::clone(&schema), vec!["id".into()]);
+        assert_eq!(
+            validate_local_parquet_source(&invalid_source, ctx).unwrap_err().code(),
+            QueryErrorCode::InvalidPlan
+        );
+
+        let file = LocalParquetFile::new("/tmp/deleted.parquet")
+            .with_row_group_rows(vec![10])
+            .with_row_groups(vec![0])
+            .with_excluded_rows(ExcludedRows::from_ranges(iter::once(2..3)).expect("valid range"));
+        let mut source = LocalParquetSource::from_files(vec![file], schema, vec!["id".into()]);
+        validate_local_parquet_source(&source, ctx).expect("initial source must validate");
+
+        let route = DynamicFilterRoute::new(
+            DynamicFilterId::new(1),
+            DynamicFilterProducer::HashJoinBuild {
+                join_node_id: NodeId(1),
+                build_side: JoinSide::Left,
+                build_input: NodeId(0),
+            },
+            DynamicFilterConsumer::LocalParquetSource { source_node_id: NodeId(2) },
+            vec!["id".to_string()],
+            vec!["id".to_string()],
+            vec![DynamicFilterKind::Range],
+            DynamicFilterConsumerLowering::PostDecodeOnly,
+        );
+        apply_dynamic_filter_to_source(
+            &mut source,
+            &route,
+            "id",
+            &DynamicFilter::Empty,
+            false,
+            ctx,
+            SourceFooterFacts::default(),
+        )
+        .expect("empty dynamic filter must apply");
+
+        assert_eq!(source.scan_limit, Some(0));
+        assert!(source.files[0].excluded_rows.is_none());
+        assert_eq!(source.files[0].row_groups.as_deref(), Some(&[][..]));
+        validate_local_parquet_source(&source, ctx).expect("emptied source must still validate");
     }
 }

@@ -1180,6 +1180,7 @@ cudf_status_t cudf_io_read_remote_parquet_with_metadata_filter_ex(
   int32_t const* row_groups,
   int32_t num_row_groups,
   cudf_ast_expression_handle predicate,
+  cudf_io_parquet_footer_handle footer,
   cudf_table_handle* out_table,
   char*** out_names,
   int32_t* out_num_names,
@@ -1201,6 +1202,10 @@ cudf_status_t cudf_io_read_remote_parquet_with_metadata_filter_ex(
   cudf_status_t const args_status = validate_parquet_reader_args(
     columns, num_columns, skip_rows, num_rows, row_groups, num_row_groups);
   if (args_status != CUDF_SUCCESS) { return args_status; }
+  if (footer != nullptr) {
+    cudf_status_t const footer_status = validate_footer_path(footer, uri);
+    if (footer_status != CUDF_SUCCESS) { return footer_status; }
+  }
 #ifndef CUDF_RUST_LIBCUDF_KVIKIO_REMOTE_IO_ENABLED
   set_error("libcudf was not built with KvikIO remote IO");
   return CUDF_ERROR_UNSUPPORTED;
@@ -1217,9 +1222,12 @@ cudf_status_t cudf_io_read_remote_parquet_with_metadata_filter_ex(
     std::vector<std::unique_ptr<cudf::io::datasource>> sources;
     sources.push_back(cudf::io::datasource::create(remote_source.get()));
 
-    auto builder                      = cudf::io::parquet_reader_options::builder();
+    auto builder = cudf::io::parquet_reader_options::builder();
+    std::vector<cudf::size_type> selection(row_groups, row_groups + num_row_groups);
+    std::vector<cudf::io::parquet::FileMetaData> footers;
+    if (footer != nullptr) { footers.push_back(footer_for_selection(footer->metadata, selection)); }
     cudf_status_t const config_status = configure_parquet_reader_builder(
-      builder, columns, num_columns, skip_rows, num_rows, row_groups, num_row_groups);
+      builder, columns, num_columns, skip_rows, num_rows, selection.data(), num_row_groups);
     if (config_status != CUDF_SUCCESS) { return config_status; }
 
     if (predicate != nullptr) { builder.filter(cudf_ast_expression_from_handle(predicate)); }
@@ -1227,7 +1235,7 @@ cudf_status_t cudf_io_read_remote_parquet_with_metadata_filter_ex(
     cudf::io::table_with_metadata result;
     {
       auto options = builder.build();
-      result = read_parquet_bounded(std::move(sources), {}, options, *exec);
+      result = read_parquet_bounded(std::move(sources), std::move(footers), options, *exec);
     }
     write_remote_read_evidence(out_evidence, evidence_sources);
     write_parquet_pruning_evidence(out_pruning_evidence, result.metadata);
@@ -1378,6 +1386,7 @@ cudf_status_t cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
   int32_t const* row_groups,
   int32_t num_row_groups,
   cudf_ast_expression_handle predicate,
+  cudf_io_parquet_footer_handle const* footers,
   cudf_table_handle* out_table,
   char*** out_names,
   int32_t* out_num_names,
@@ -1405,6 +1414,13 @@ cudf_status_t cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
                                                                        row_groups,
                                                                        num_row_groups);
   if (args_status != CUDF_SUCCESS) { return args_status; }
+  if (footers != nullptr) {
+    for (int32_t i = 0; i < num_files; ++i) {
+      CUDF_RUST_NULL_CHECK(footers[i], "footers entry is null");
+      cudf_status_t const footer_status = validate_footer_path(footers[i], filepaths[i]);
+      if (footer_status != CUDF_SUCCESS) { return footer_status; }
+    }
+  }
 
   bool has_remote_sources = false;
   for (int32_t i = 0; i < num_files; ++i) {
@@ -1423,7 +1439,7 @@ cudf_status_t cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
                                                               row_groups,
                                                               num_row_groups,
                                                               predicate,
-                                                              /*footers=*/nullptr,
+                                                              footers,
                                                               out_table,
                                                               out_names,
                                                               out_num_names,
@@ -1459,7 +1475,7 @@ cudf_status_t cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
         sources.push_back(cudf::io::datasource::create(std::string(filepaths[i])));
       }
     }
-    prefetch_remote_tails(evidence_sources);
+    if (footers == nullptr) { prefetch_remote_tails(evidence_sources); }
 
     auto builder = cudf::io::parquet_reader_options::builder();
 
@@ -1472,28 +1488,29 @@ cudf_status_t cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
       builder.column_names(col_names);
     }
 
+    std::vector<std::vector<cudf::size_type>> grouped_row_groups(num_files);
     if (num_row_group_offsets > 0) {
-      std::vector<std::vector<cudf::size_type>> grouped_row_groups;
-      grouped_row_groups.reserve(num_files);
       for (int32_t file_index = 0; file_index < num_files; ++file_index) {
-        auto const begin = row_group_offsets[file_index];
-        auto const end   = row_group_offsets[file_index + 1];
-        std::vector<cudf::size_type> file_row_groups;
-        file_row_groups.reserve(end - begin);
-        for (int32_t row_group_index = begin; row_group_index < end; ++row_group_index) {
-          file_row_groups.push_back(static_cast<cudf::size_type>(row_groups[row_group_index]));
-        }
-        grouped_row_groups.push_back(std::move(file_row_groups));
+        grouped_row_groups[file_index].assign(row_groups + row_group_offsets[file_index],
+                                              row_groups + row_group_offsets[file_index + 1]);
       }
-      builder.row_groups(std::move(grouped_row_groups));
     }
+    std::vector<cudf::io::parquet::FileMetaData> selected_footers;
+    if (footers != nullptr) {
+      selected_footers.reserve(num_files);
+      for (int32_t file_index = 0; file_index < num_files; ++file_index) {
+        selected_footers.push_back(
+          footer_for_selection(footers[file_index]->metadata, grouped_row_groups[file_index]));
+      }
+    }
+    if (num_row_group_offsets > 0) { builder.row_groups(std::move(grouped_row_groups)); }
 
     if (predicate != nullptr) { builder.filter(cudf_ast_expression_from_handle(predicate)); }
 
     cudf::io::table_with_metadata result;
     {
       auto options = builder.build();
-      result = read_parquet_bounded(std::move(sources), {}, options, *exec);
+      result = read_parquet_bounded(std::move(sources), std::move(selected_footers), options, *exec);
     }
     write_remote_read_evidence(out_evidence, evidence_sources);
     write_parquet_pruning_evidence(out_pruning_evidence, result.metadata);
@@ -1745,6 +1762,86 @@ cudf_status_t cudf_io_read_parquet_footer(char const* filepath, cudf_io_parquet_
     auto sources = cudf::io::make_datasources(cudf::io::source_info(std::string(filepath)));
     auto footers = cudf::io::read_parquet_footers(sources);
     CUDF_EXPECTS(footers.size() == 1, "expected one footer for one Parquet file");
+    auto footer = std::make_unique<cudf_io_parquet_footer_handle_state>(
+      cudf_io_parquet_footer_handle_state{std::string(filepath), std::move(footers.front())});
+    *out = footer.release();
+    return CUDF_SUCCESS;
+  }
+  CUDF_RUST_IO_CATCH
+}
+
+cudf_status_t cudf_io_read_parquet_footer_from_bytes(char const* filepath,
+                                                     uint8_t const* footer_bytes,
+                                                     size_t footer_bytes_len,
+                                                     cudf_io_parquet_footer_handle* out)
+{
+  CUDF_RUST_NULL_CHECK(out, "out is null");
+  *out = nullptr;
+  CUDF_RUST_NULL_CHECK(filepath, "filepath is null");
+  if (footer_bytes_len == 0 || footer_bytes_len > std::numeric_limits<uint32_t>::max()) {
+    set_error("footer_bytes_len must be in 1..=u32::MAX");
+    return CUDF_ERROR_INVALID_OPERATION;
+  }
+  CUDF_RUST_NULL_CHECK(footer_bytes, "footer_bytes is null");
+  CUDF_RUST_TRY
+  {
+    // Wrap the Thrift FileMetaData in a minimal Parquet frame
+    // (`PAR1` + footer + u32_le(len) + `PAR1`) so `read_parquet_footers`
+    // runs libcudf's full `decode_footer_and_init_schema` initialization.
+    // Expose the framed bytes through a footer-only datasource so libcudf's
+    // optional page-index lookup (which checks `range.end <= source->size()`)
+    // never reads garbage offsets out of the synthetic framed buffer when raw
+    // FileMetaData bytes still carry original file page-index offsets.
+    std::vector<uint8_t> framed;
+    framed.reserve(footer_bytes_len + 12);
+    static constexpr std::array<uint8_t, 4> magic{'P', 'A', 'R', '1'};
+    framed.insert(framed.end(), magic.begin(), magic.end());
+    framed.insert(framed.end(), footer_bytes, footer_bytes + footer_bytes_len);
+    auto const footer_len = static_cast<uint32_t>(footer_bytes_len);
+    std::array<uint8_t, 4> len_bytes{};
+    std::memcpy(len_bytes.data(), &footer_len, sizeof(footer_len));
+    framed.insert(framed.end(), len_bytes.begin(), len_bytes.end());
+    framed.insert(framed.end(), magic.begin(), magic.end());
+
+    class footer_only_datasource final : public cudf::io::datasource {
+     public:
+      explicit footer_only_datasource(std::vector<uint8_t> bytes) : framed_{std::move(bytes)} {}
+
+      std::unique_ptr<buffer> host_read(size_t offset, size_t size) override
+      {
+        std::vector<uint8_t> out(checked_read_size(offset, size));
+        if (!out.empty()) { std::memcpy(out.data(), framed_.data() + offset, out.size()); }
+        if (offset <= 4) { footer_delivered_ = true; }
+        return buffer::create(std::move(out));
+      }
+
+      size_t host_read(size_t offset, size_t size, uint8_t* dst) override
+      {
+        auto const read_size = checked_read_size(offset, size);
+        if (read_size > 0) { std::memcpy(dst, framed_.data() + offset, read_size); }
+        if (offset <= 4) { footer_delivered_ = true; }
+        return read_size;
+      }
+
+      [[nodiscard]] size_t size() const override { return footer_delivered_ ? 0 : framed_.size(); }
+
+     private:
+      size_t checked_read_size(size_t offset, size_t size) const
+      {
+        CUDF_EXPECTS(!footer_delivered_, "footer-only datasource does not serve non-footer reads");
+        CUDF_EXPECTS(offset <= framed_.size() && size <= framed_.size() - offset,
+                     "footer-only datasource read is out of bounds");
+        return size;
+      }
+
+      std::vector<uint8_t> framed_;
+      bool footer_delivered_ = false;
+    };
+
+    std::vector<std::unique_ptr<cudf::io::datasource>> sources;
+    sources.push_back(std::make_unique<footer_only_datasource>(std::move(framed)));
+    auto footers = cudf::io::read_parquet_footers(sources);
+    CUDF_EXPECTS(footers.size() == 1, "expected one footer for one Parquet buffer");
     auto footer = std::make_unique<cudf_io_parquet_footer_handle_state>(
       cudf_io_parquet_footer_handle_state{std::string(filepath), std::move(footers.front())});
     *out = footer.release();

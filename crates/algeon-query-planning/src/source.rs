@@ -19,6 +19,7 @@ use arrow::{
 use crate::error::{QueryError, QueryErrorCode, Result};
 
 mod diagnostics;
+mod excluded_rows;
 mod footer_facts;
 mod location;
 mod parquet;
@@ -38,6 +39,7 @@ pub use diagnostics::{
     local_parquet_file_row_group_metadata_count, parquet_file_path_fact, parquet_file_stable_id_fact,
     parquet_source_path_fact, redacted_object_store_path_diagnostic, redacted_path_diagnostic,
 };
+pub use excluded_rows::ExcludedRows;
 pub use footer_facts::SourceFooterFacts;
 pub use location::ParquetSourceLocation;
 pub use parquet::{

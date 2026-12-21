@@ -28,8 +28,8 @@ Substrait input and adapters for engines other than DataFusion are
 
 ## Mid term
 
-- Iceberg reads beyond the current Parquet path: tables with delete files,
-  column binding by field id, tables spanning several buckets, per-table
+- Iceberg reads beyond the current Parquet path: equality deletes on other
+  key types or on evolved keys, column binding by field id, tables spanning several buckets, per-table
   catalog credentials and SigV4-signed REST catalogs. Today these are
   [rejected](../integration/data-sources.mdx#iceberg-rejections) or unsupported.
   `algeon-iceberg` moves from a pinned iceberg-rust Git revision to a

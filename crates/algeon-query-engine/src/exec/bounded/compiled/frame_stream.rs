@@ -11,6 +11,7 @@
 
 use std::collections::VecDeque;
 
+use arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use cudf::DataFrame;
 use query_planning::{
     dynamic_filter::{DynamicFilter, DynamicFilterRoute},
@@ -21,7 +22,11 @@ use query_runtime::runtime::{BatchPin, StoredBatch, resident::GpuDataFrame};
 
 use crate::exec::{
     ExecutionMetrics,
-    bounded::{BoundedExecutionAttempt, ResidentGpuFrame, execute_bounded_projection, run_budgeted},
+    bounded::{
+        BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourcePrefetch, BoundedJoinLeafLocalParquetSourceStream,
+        ResidentGpuFrame, execute_bounded_projection, join::bounded_join_leaf_local_parquet_source_frame_stream,
+        materialize_bounded_join_leaf_local_parquet_source_stream, run_budgeted, union_branch_with_output_names,
+    },
     operators::{PreparedDynamicFilter, execute_filter_with_budget},
     retry::run_step,
 };
@@ -507,5 +512,162 @@ pub(super) fn map_projection_resident_frame_stream(
         aggregate_num_rows,
         num_columns,
         Box::new(UnaryMappedResidentFrameStreamSource::from_projection(node_id, stream, projection)),
+    )
+}
+
+/// One branch queued inside a lazy union frame stream.
+///
+/// Deferred source streams are converted to pull streams only when their branch
+/// becomes active, so read-ahead state and decoded frames stay bounded to one
+/// branch at a time and each finished branch releases before the next starts.
+pub(super) enum UnionBranchStreamInput {
+    Frame(ResidentGpuFrame),
+    FrameStream(ResidentFrameStreamPayload),
+    SourceStream(BoundedJoinLeafLocalParquetSourceStream),
+    PendingSourcePrefetch(BoundedJoinLeafLocalParquetSourcePrefetch),
+}
+
+/// Pulls union branches in order.
+///
+/// A source branch whose row groups were all pruned yields no frame. When no
+/// branch yields one, the stream ends with the first such branch's empty
+/// frame instead, as a single pruned leaf does, so consumers that need the
+/// input schema (a join build, a preserved outer side) still receive it.
+struct ChainedUnionFrameStreamSource {
+    rename: Option<(NodeId, ArrowSchemaRef)>,
+    active: Option<ResidentFrameStreamPayload>,
+    pending: VecDeque<UnionBranchStreamInput>,
+    yielded: bool,
+    pruned: Option<BoundedJoinLeafLocalParquetSourceStream>,
+}
+
+impl ChainedUnionFrameStreamSource {
+    fn rename_frame(&mut self, frame: ResidentGpuFrame) -> Result<ResidentGpuFrame> {
+        self.yielded = true;
+        match &self.rename {
+            Some((node_id, output_schema)) => union_branch_with_output_names(*node_id, frame, output_schema),
+            None => Ok(frame),
+        }
+    }
+}
+
+impl ResidentFrameStreamSource for ChainedUnionFrameStreamSource {
+    fn next_frame(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Option<Result<ResidentGpuFrame>> {
+        loop {
+            if let Some(active) = self.active.as_mut() {
+                match active.next_frame(execution) {
+                    Some(Ok(frame)) => return Some(self.rename_frame(frame)),
+                    Some(Err(error)) => return Some(Err(error)),
+                    None => {
+                        if let Some(active) = self.active.take() {
+                            active.release_all(execution);
+                        }
+                    },
+                }
+            }
+            let Some(next) = self.pending.pop_front() else {
+                let pruned = self.pruned.take().filter(|_| !self.yielded)?;
+                return Some(
+                    materialize_bounded_join_leaf_local_parquet_source_stream(execution, pruned)
+                        .and_then(|frame| self.rename_frame(frame)),
+                );
+            };
+            match next {
+                UnionBranchStreamInput::Frame(frame) => return Some(self.rename_frame(frame)),
+                UnionBranchStreamInput::FrameStream(stream) => self.active = Some(stream),
+                UnionBranchStreamInput::SourceStream(stream) if stream.chunk_count() == 0 => {
+                    self.pruned.get_or_insert(stream);
+                },
+                UnionBranchStreamInput::SourceStream(stream) => {
+                    self.active = Some(bounded_join_leaf_local_parquet_source_frame_stream(execution, stream));
+                },
+                UnionBranchStreamInput::PendingSourcePrefetch(prefetch) => {
+                    return Some(prefetch.finish(execution).and_then(|frame| self.rename_frame(frame)));
+                },
+            }
+        }
+    }
+
+    fn release(&mut self, execution: &mut BoundedExecutionAttempt<'_>) {
+        if let Some(active) = self.active.take() {
+            active.release_all(execution);
+        }
+        while let Some(branch) = self.pending.pop_front() {
+            match branch {
+                UnionBranchStreamInput::Frame(_) | UnionBranchStreamInput::SourceStream(_) => {},
+                UnionBranchStreamInput::FrameStream(stream) => stream.release_all(execution),
+                UnionBranchStreamInput::PendingSourcePrefetch(prefetch) => prefetch.abandon(execution),
+            }
+        }
+    }
+}
+
+/// Chains union branches lazily in branch order without materializing branches
+/// simultaneously. When `rename` is `Some`, each yielded frame's columns are
+/// aligned to the union's output schema names.
+pub(super) fn chained_union_frame_stream(
+    rename: Option<(NodeId, ArrowSchemaRef)>,
+    num_columns: usize,
+    branches: Vec<UnionBranchStreamInput>,
+) -> ResidentFrameStreamPayload {
+    let mut max_frame_bytes_hint: Option<u64> = None;
+    let mut total_bytes_hint: Option<u64> = Some(0);
+    let mut aggregate_num_rows = 0_u64;
+    for branch in &branches {
+        match branch {
+            UnionBranchStreamInput::Frame(frame) => {
+                let bytes = frame.device_bytes();
+                max_frame_bytes_hint = Some(max_frame_bytes_hint.map_or(bytes, |max| max.max(bytes)));
+                total_bytes_hint = total_bytes_hint.map(|total| total.saturating_add(bytes));
+                aggregate_num_rows = aggregate_num_rows.saturating_add(frame.frame.num_rows() as u64);
+            },
+            UnionBranchStreamInput::FrameStream(stream) => {
+                if let Some(bytes) = stream.max_frame_bytes_hint() {
+                    max_frame_bytes_hint = Some(max_frame_bytes_hint.map_or(bytes, |max| max.max(bytes)));
+                }
+                total_bytes_hint =
+                    total_bytes_hint.zip(stream.total_bytes_hint()).map(|(total, bytes)| total.saturating_add(bytes));
+                aggregate_num_rows = aggregate_num_rows.saturating_add(stream.num_rows());
+            },
+            UnionBranchStreamInput::SourceStream(stream) => {
+                let branch_max = stream.chunks().iter().filter_map(|chunk| chunk.estimated_source_read_bytes).max();
+                if let Some(bytes) = branch_max {
+                    max_frame_bytes_hint = Some(max_frame_bytes_hint.map_or(bytes, |max| max.max(bytes)));
+                }
+                total_bytes_hint = total_bytes_hint
+                    .zip(stream.estimated_source_read_bytes())
+                    .map(|(total, bytes)| total.saturating_add(bytes));
+                aggregate_num_rows = aggregate_num_rows.saturating_add(stream.estimated_source_rows().unwrap_or(0));
+            },
+            UnionBranchStreamInput::PendingSourcePrefetch(_) => {
+                total_bytes_hint = None;
+            },
+        }
+    }
+    ResidentFrameStreamPayload::from_producer(
+        max_frame_bytes_hint,
+        total_bytes_hint,
+        aggregate_num_rows,
+        num_columns,
+        Box::new(ChainedUnionFrameStreamSource {
+            rename,
+            active: None,
+            pending: branches.into(),
+            yielded: false,
+            pruned: None,
+        }),
+    )
+}
+
+/// Chains deferred Parquet leaf streams that already carry any required union
+/// rename and post-union unary stages into one lazy frame stream.
+pub(super) fn chained_source_streams_frame_stream(
+    streams: Vec<BoundedJoinLeafLocalParquetSourceStream>,
+    num_columns: usize,
+) -> ResidentFrameStreamPayload {
+    chained_union_frame_stream(
+        None,
+        num_columns,
+        streams.into_iter().map(UnionBranchStreamInput::SourceStream).collect(),
     )
 }

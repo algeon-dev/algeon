@@ -18,7 +18,7 @@ use super::{
     BoundedSourceBatchingPolicy, ExecutionContext, LocalParquetSource, MemoryControlPolicy, SourceChunk,
     SourceChunkBatch, annotate_source_chunk_batching_reasons, plan_source_chunk_batches,
 };
-use crate::rapids_backend::rapids_analysis_context;
+use crate::{exec::source::partition_columns_allow_chunk_batching, rapids_backend::rapids_analysis_context};
 
 /// Whether the planned-cap batching groups any chunks. A stream that does is read serially,
 /// because the scheduler reads one chunk per job.
@@ -107,8 +107,8 @@ pub(super) fn join_leaf_source_batching_disabled_reason(source: &LocalParquetSou
     if !source_chunk_batching_reader_predicate_supported(source) {
         return Some("source_gate:unsupported_reader_predicate");
     }
-    if !source.partition_columns.is_empty() {
-        return Some("source_gate:partition_columns");
+    if !partition_columns_allow_chunk_batching(source) {
+        return Some("source_gate:partition_columns_with_reader_predicate");
     }
     None
 }

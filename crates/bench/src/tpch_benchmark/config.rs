@@ -228,7 +228,7 @@ impl NativeTpchBenchmarkConfig {
         let mut execution_config =
             self.native_execution_config_with_resources(&NativeTpchRuntimeResources::unavailable());
         if let Some(storage) = s3_storage {
-            execution_config = execution_config.with_s3_storage(storage.clone());
+            execution_config = execution_config.with_s3_storage(storage.clone()).with_lakehouse_footer_pruning(true);
         }
         let optimizer_config = NativeOptimizerConfig::default().with_native_execution_config(execution_config);
         let backend = build_installed_gpu_backend(

@@ -365,8 +365,9 @@ itself.
   drops a REST table column, checks `SELECT *`, then adds the name back with
   a new field id. It checks native `COUNT(*)`, `COUNT(val)` and `SUM(val)`
   before and after an append. Only new files contribute non-null values.
-  A position-delete file still raises `unsupported_table_feature` with
-  `iceberg_delete_files`. Its compose file adds the Iceberg REST fixture on
+  In all three execution modes it compares the surviving IDs and `COUNT(*)`
+  after a REST position delete. Both GPU modes must report a native plan.
+  Its compose file adds the Iceberg REST fixture on
   `http://127.0.0.1:8181` and moto as Glue on `http://127.0.0.1:5001` to the
   RustFS service below. Both compose files bind port 9000; stop one stack
   before starting the other.

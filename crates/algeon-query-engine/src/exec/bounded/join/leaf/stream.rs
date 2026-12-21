@@ -24,17 +24,17 @@
 use std::collections::VecDeque;
 
 use super::{
-    BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, ResidentGpuFrame, Result, SourceChunk,
-    SourceChunkBatch, SourceReadUnit, abandon_join_leaf_reads, apply_join_leaf_source_stream_stages,
-    attach_join_source_read_resource_facts, attach_source_batch_resource_facts, fill_optional_join_leaf_reads,
-    is_retryable_chunk_error, join_leaf_source_chunk_batches_for_execution, observe_device_memory_bytes,
-    read_join_leaf_source_batch_attempt, read_join_leaf_source_chunk_attempt,
+    BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, JOIN_LEAF_READ_AHEAD_BOUNDARY, ResidentGpuFrame,
+    Result, SourceChunk, SourceChunkBatch, SourceReadAhead, SourceReadUnit, abandon_join_leaf_reads,
+    apply_join_leaf_source_stream_stages, attach_join_source_read_resource_facts, attach_source_batch_resource_facts,
+    fill_optional_join_leaf_reads, is_retryable_chunk_error, join_leaf_source_chunk_batches_for_execution,
+    observe_device_memory_bytes, read_join_leaf_source_batch_attempt, read_join_leaf_source_chunk_attempt,
     read_serial::{
         committed_join_source_chunk_row_groups, read_join_leaf_source_batch_attempt_uncommitted,
         read_join_leaf_source_chunk_attempt_uncommitted,
     },
-    record_dynamic_filter_reader_predicate_rows, source_chunk_batch_target_bytes, source_chunk_batches,
-    start_next_required_join_leaf_read,
+    record_dynamic_filter_reader_predicate_batch_rows, record_dynamic_filter_reader_predicate_rows,
+    source_chunk_batch_target_bytes, source_chunk_batches, start_next_required_join_leaf_read,
 };
 use crate::exec::{
     bounded::compiled::{ResidentFrameStreamPayload, ResidentFrameStreamSource},
@@ -59,6 +59,15 @@ pub(in crate::exec::bounded) fn bounded_join_leaf_local_parquet_source_frame_str
     let total_bytes_hint = stream.estimated_source_read_bytes();
     let aggregate_num_rows = stream.estimated_source_rows().unwrap_or(0);
     let num_columns = stream.output_column_count();
+    let read_ahead = (batches.len() > 1)
+        .then(|| {
+            SourceReadAhead::try_new(
+                execution,
+                stream.planning_policy.max_source_chunk_bytes,
+                JOIN_LEAF_READ_AHEAD_BOUNDARY,
+            )
+        })
+        .flatten();
     ResidentFrameStreamPayload::from_producer(
         max_frame_bytes_hint,
         total_bytes_hint,
@@ -71,6 +80,7 @@ pub(in crate::exec::bounded) fn bounded_join_leaf_local_parquet_source_frame_str
                 "query_engine.exec.bounded.join_leaf_stream_source_split_retry",
                 batches.into_iter().map(SourceReadUnit::of),
             ),
+            read_ahead,
         }),
     )
 }
@@ -78,34 +88,137 @@ pub(in crate::exec::bounded) fn bounded_join_leaf_local_parquet_source_frame_str
 /// Pull source over the planned batches of one leaf stream.
 ///
 /// A retry split replaces a batch with its halves. The next pull yields the first half, and
-/// its sibling is not read until the consumer asks again. The source owns no device frames: a
-/// yielded frame belongs to the consumer, and `release` only discards pending work.
+/// its sibling is not read until the consumer asks again. A yielded frame belongs to the
+/// consumer; the source owns at most one pending background read-ahead, joined and discarded
+/// by `release` or `Drop`.
 struct JoinLeafSourceFrameStreamSource {
     stream: BoundedJoinLeafLocalParquetSourceStream,
     limits: RetryLimits,
     work: RetryWork<SourceReadUnit>,
+    read_ahead: Option<SourceReadAhead>,
 }
 
 impl ResidentFrameStreamSource for JoinLeafSourceFrameStreamSource {
     /// Reads, decodes and applies the stages for the next pending batch on the calling
-    /// thread. `None` means every batch was yielded or an earlier pull failed.
+    /// thread, taking a background read-ahead when ready and starting the next batch ahead.
+    /// `None` means every batch was yielded or an earlier pull failed.
     fn next_frame(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Option<Result<ResidentGpuFrame>> {
         let stream = &self.stream;
         let limits = self.limits;
-        self.work.next(
+        let read_ahead = self.read_ahead.as_ref();
+        self.work.next_with_peek(
             execution,
-            |execution, unit| match unit {
-                SourceReadUnit::Batch(batch) => read_join_leaf_source_batch_with_stages(execution, stream, batch),
-                SourceReadUnit::Chunk { chunk, attempt } => {
-                    read_join_leaf_source_chunk_with_stages(execution, stream, chunk, *attempt)
-                },
+            |execution, unit, next| {
+                read_join_leaf_unit_with_stages_and_read_ahead(execution, stream, unit, next, read_ahead)
             },
             |execution, unit, error| unit.shrink(execution, error, limits),
         )
     }
 
     fn release(&mut self, _execution: &mut BoundedExecutionAttempt<'_>) {
+        if let Some(read_ahead) = &self.read_ahead {
+            read_ahead.release();
+        }
         self.work.clear();
+    }
+}
+
+/// Pushes every chunk of `stream` to `consume`, keeping one multi-chunk batch
+/// read ahead of `consume` when auxiliary permits and grant headroom allow.
+pub(super) fn stream_join_leaf_source_chunks_with_read_ahead<F>(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    stream: &BoundedJoinLeafLocalParquetSourceStream,
+    consume: &mut F,
+) -> Result<()>
+where
+    F: FnMut(ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
+{
+    let batches = join_leaf_source_chunk_batches_for_execution(
+        &stream.source,
+        &stream.chunks,
+        &stream.reader_dynamic_filters,
+        source_chunk_batch_target_bytes(execution.context().memory_control_policy()),
+    );
+    let read_ahead = (batches.len() > 1)
+        .then(|| {
+            SourceReadAhead::try_new(
+                execution,
+                stream.planning_policy.max_source_chunk_bytes,
+                JOIN_LEAF_READ_AHEAD_BOUNDARY,
+            )
+        })
+        .flatten();
+    let limits = stream_retry_limits(stream);
+    let mut work = RetryWork::new(
+        "query_engine.exec.bounded.join_leaf_stream_split_retry",
+        batches.into_iter().map(SourceReadUnit::of),
+    );
+    while let Some(result) = work.next_with_peek(
+        execution,
+        |execution, unit, next| {
+            let output =
+                read_join_leaf_unit_with_stages_and_read_ahead(execution, stream, unit, next, read_ahead.as_ref())?;
+            consume(output, execution)
+        },
+        |execution, unit, error| unit.shrink(execution, error, limits),
+    ) {
+        result?;
+    }
+    Ok(())
+}
+
+fn read_join_leaf_unit_with_stages_and_read_ahead(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    stream: &BoundedJoinLeafLocalParquetSourceStream,
+    unit: &SourceReadUnit,
+    next: Option<&SourceReadUnit>,
+    read_ahead: Option<&SourceReadAhead>,
+) -> Result<ResidentGpuFrame> {
+    if let Some(read_ahead) = read_ahead
+        && let Some(prefetched) = read_ahead.take_and_prefetch_next(
+            execution,
+            &stream.source,
+            unit.chunks(),
+            next.map(SourceReadUnit::to_batch),
+            stream.reader_dynamic_filters.len(),
+        )?
+    {
+        let device_bytes = observe_device_memory_bytes(&prefetched.frame, execution.metrics())?;
+        match unit {
+            SourceReadUnit::Batch(batch) => {
+                record_dynamic_filter_reader_predicate_batch_rows(
+                    &stream.reader_dynamic_filters,
+                    batch,
+                    &prefetched.frame,
+                    execution.metrics(),
+                );
+                execution.metrics().record_source_chunk_commit_count(
+                    batch.chunk_count() as u64,
+                    prefetched.observed_row_group_count.unwrap_or_else(|| batch.row_group_count() as u64),
+                );
+            },
+            SourceReadUnit::Chunk { chunk, .. } => {
+                record_dynamic_filter_reader_predicate_rows(
+                    &stream.reader_dynamic_filters,
+                    chunk,
+                    &prefetched.frame,
+                    execution.metrics(),
+                );
+                execution.metrics().record_source_chunk_commit(
+                    prefetched
+                        .observed_row_group_count
+                        .unwrap_or_else(|| committed_join_source_chunk_row_groups(chunk)),
+                );
+            },
+        }
+        let input = ResidentGpuFrame::with_device_bytes(prefetched.frame, device_bytes);
+        return apply_join_leaf_source_stream_stages(execution, stream, input);
+    }
+    match unit {
+        SourceReadUnit::Batch(batch) => read_join_leaf_source_batch_with_stages(execution, stream, batch),
+        SourceReadUnit::Chunk { chunk, attempt } => {
+            read_join_leaf_source_chunk_with_stages(execution, stream, chunk, *attempt)
+        },
     }
 }
 

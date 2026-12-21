@@ -30,7 +30,7 @@ mounts the entire directory read-only. Include only files all clients may read.
 
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
-  -v "$PWD:/data:ro" ghcr.io/algeon-dev/algeon-server:0.1.4
+  -v "$PWD:/data:ro" ghcr.io/algeon-dev/algeon-server:latest
 ```
 
 The image sets `data.root` to `/data`. A source build needs that setting
@@ -224,6 +224,13 @@ If the FileIO endpoint differs from `[s3]`, loading the table fails with
 path style when both sides set them. Algeon neither requests nor uses
 per-table credentials from the catalog.
 
+The Glue client, Iceberg metadata reader and S3 data reader resolve credentials
+separately. For remote-direct reads, Algeon reuses a resolved default-chain
+credential for up to 60 seconds per bucket, region and storage profile.
+Subsequent lookups ask the provider again. Each KvikIO read keeps the
+credential it received when the read started. A fixed session token in the
+environment cannot renew itself. Use a refreshable provider for long jobs.
+
 ### When do new commits appear?
 
 Access is read-only. When planning a query, DataFusion resolves each Iceberg
@@ -244,12 +251,24 @@ query a new table by name before it appears in the listings.
 
 ### How schema changes affect old files
 
-Iceberg predicates prune manifests and data files. Every filter still applies
-to the rows. For each file the provider resolves top-level columns by Parquet
-field id. Only files without ids use `schema.name-mapping.default`. Renaming
+Filters on a top-level column prune manifests and data files through Iceberg
+predicates: comparisons and `IN` lists with literals, `IS [NOT] NULL` and
+`LIKE 'prefix%'`. Literals convert for boolean, integer, floating-point,
+string, date, decimal and microsecond timestamp columns, with or without a
+time zone. Every filter still applies to the rows. For each file the provider
+resolves top-level columns by Parquet field id. Only files without ids use `schema.name-mapping.default`. Renaming
 or reordering a column keeps its values. Dropping `amount` and adding a new
 optional `amount` with a different id and no default gives `NULL` for old
 rows, even when the file still contains the old `amount`.
+
+For an absent top-level column, an identity partition in the file's own
+partition spec supplies its value by source id. A bucket, day or truncate
+transform cannot recover the original value. Otherwise the reader uses
+the initial default, or `NULL` for an optional column without one. A write
+default only applies to new writes. An explicit `NULL` in a data file remains
+`NULL`. A projection can widen `int` to `long`, `float` to `double`, or
+decimal precision at the same scale. The reader evaluates footer bounds
+in the stored type.
 
 Files with the same layout and bindings share a standard Parquet scan. Each
 file contributes a whole-file entry, the column statistics of its footer and
@@ -260,6 +279,40 @@ in the requested order with current names, types and nullability before
 `UNION ALL` combines their rows. String and binary columns use the view types
 that a `ListingTable` infers. See [Parquet source schema](../design/native-lowering.mdx#parquet-source-schema)
 and [Object storage and libcurl](../design/data-path.mdx#object-storage-and-libcurl).
+
+### Delete files
+
+The scan applies the unencrypted delete files that Iceberg pairs with each
+data file. A missing, invalid or inconsistent delete file fails the scan
+before it returns data.
+
+Parquet position deletes and V3 deletion vectors are read through the
+session object store during planning. Repeated positions for the same file
+remove one row. A deletion vector is read from its Puffin file by the blob
+offset and length in the manifest. Its length prefix, magic, checksum and
+bitmap must be valid, its cardinality must equal the manifest record count,
+and its positions must lie inside the data file. For affected files, the
+scan reports the exact surviving row count and discards pre-delete column
+statistics. A row group whose rows are all deleted is not read. The
+positions of each file stay a compressed bitmap from planning through
+execution, and both CPU and GPU scans apply them before SQL filters and
+limits. Native execution removes deleted rows from each decoded chunk on the
+device, so a partially deleted file streams through the attempt's device
+memory grant chunk by chunk like any other file. See
+[Excluded rows](../design/native-lowering.mdx#excluded-rows).
+
+Parquet equality deletes whose keys are top-level `int`, `long` or `string`
+columns become hash anti-joins above the data scan: one per key set for
+global deletes and one per key set for partition-scoped deletes. A data row
+is removed when a delete row with equal keys, `NULL` matching `NULL`,
+applies to its file: the delete has a larger data sequence number and is
+either global or in the file's partition spec and partition. Each data row
+carries its file's sequence number and partition as constants, so the join
+count does not grow with the number of commits. Keys the query does not
+select are read and dropped after the joins, and `COUNT(*)` counts the rows
+the joins keep. Equality deletes apply after position deletes, and a query
+limit applies after both. Floating-point, nested and other key types, and
+delete files that lack a key column, are rejected.
 
 ### Rejected table features {/* #iceberg-rejections */}
 
@@ -272,17 +325,17 @@ they apply in every execution mode, and no CPU fallback exists.
 
 | `reason` | Raised when |
 | --- | --- |
-| `iceberg_delete_files` | A data file of the snapshot has delete files attached. |
+| `iceberg_delete_files` | A task requires a delete format or equality key described as rejected in [Delete files](#delete-files). |
 | `iceberg_field_id_mismatch` | Top-level field ids are partial or duplicated, a name collision involves an id beyond the table's last assigned id, or a nested field cannot bind by both name and id. |
 | `iceberg_missing_field_ids` | A file without field ids has no default name mapping or the mapping cannot resolve its columns unambiguously. |
-| `iceberg_partition_column_absent` | A file lacks an identity-partition column, whose value Iceberg keeps only in partition data. |
-| `iceberg_required_column_absent` | A file lacks a required column or one with a non-null initial default. |
-| `iceberg_encrypted_file` | A data file has encryption key metadata. |
+| `iceberg_partition_column_absent` | An absent identity column has no usable partition value. |
+| `iceberg_required_column_absent` | An absent required column has no value, or its initial default cannot be materialized. |
+| `iceberg_encrypted_file` | A data or delete file has encryption key metadata. |
 | `iceberg_non_parquet_file` | A data file is not Parquet. |
-| `iceberg_multiple_buckets` | The data files left after pruning span more than one bucket. |
-| `iceberg_unsupported_location_scheme` | A data file location uses a scheme other than `s3://`, `s3a://`, `s3n://` or `file://` (local disk). |
+| `iceberg_multiple_buckets` | Data and delete files left after pruning span more than one bucket. |
+| `iceberg_unsupported_location_scheme` | A data or delete file location uses a scheme other than `s3://`, `s3a://`, `s3n://`, `file://` or `file:/` (local disk). |
 | `iceberg_storage_properties_mismatch` | The table's FileIO storage properties disagree with `[s3]`, as described above. |
-| `iceberg_column_type_mismatch` | A file stores a projected column with another type than the table declares, as after an `int` to `long` promotion. String and binary widths and dictionary encoding count as the same type. |
+| `iceberg_column_type_mismatch` | The projected type differs from the stored type outside the supported promotions. String and binary widths and dictionary encoding count as the same type. |
 
 Catalog and storage failures keep the existing codes. A missing namespace or
 table is `object_not_found`. Credential and access failures from the catalog or

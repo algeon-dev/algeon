@@ -73,3 +73,4 @@ algeon::cuml_sql::MlForestModelSnapshot	query_planning::plan::ml_forest::MlFores
 algeon::cuvs_sql::VectorAlgorithmParams	query_planning::plan::vector_algorithm::VectorAlgorithmParams	cuVS SQL	RE-EXPORT	algeon::cuvs_sql::VectorAlgorithmParams	validated vector algorithm parameters
 algeon::native_exec::PlanningPolicy	query_planning::policy::PlanningPolicy	execution config	RE-EXPORT	algeon::native_exec::PlanningPolicy	closed planning policy vocabulary
 algeon::report::Rejection	query_planning::capability::rejection::Rejection	planning reports	RE-EXPORT	algeon::report::Rejection	typed admission rejection detail
+algeon::native_exec::ExcludedRows	query_planning::source::excluded_rows::ExcludedRows	execution plan wrappers	RE-EXPORT	algeon::native_exec::ExcludedRows	immutable per-file deleted-row set the delete filter carries
