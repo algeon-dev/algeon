@@ -13,8 +13,8 @@
 //! Host synchronization fences on the context stream acquire no resources and proceed
 //! without gating (see `synchronize_stream`), while standalone contexts bypass epoch tracking.
 //! Governing admission and lifecycle contracts reside in
-//! `website/docs/design/admission.mdx#from-capability-validation-to-admission` and
-//! `website/docs/design/admission.mdx#resident-handoff-and-release`.
+//! `website/docs/design/memory-and-query-lifetime.mdx#from-capability-validation-to-admission` and
+//! `website/docs/design/memory-and-query-lifetime.mdx#resident-handoff-and-release`.
 
 use std::sync::{Arc, Weak};
 

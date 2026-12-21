@@ -126,7 +126,7 @@ class RegistryConsumerTests(unittest.TestCase):
         (fixture / "src").mkdir(parents=True)
         (fixture / "Cargo.toml").write_text('[dependencies]\nalgeon = "=0.2.0"\n')
         (fixture / "src/main.rs").write_text("fn main() {}\n")
-        document = self.output / "website/docs/build/rust-dependency.md"
+        document = self.output / "website/docs/build/application-build.md"
         document.parent.mkdir(parents=True)
         matching = "\n".join(
             "{/* registry-consumer:" + filename + " */}\n```text\n" +

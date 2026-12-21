@@ -6,7 +6,7 @@
 //! execution pools, resident caches). `backend_core` initializes the service within
 //! a resource generation and executes shutdown through the coordinated quiescence
 //! sequence defined in this module. The design contract is documented in
-//! `website/docs/design/admission.mdx#from-capability-validation-to-admission`.
+//! `website/docs/design/memory-and-query-lifetime.mdx#from-capability-validation-to-admission`.
 //!
 //! Submodules partition operational responsibilities: `controller` coordinates
 //! scheduling state without directly manipulating CUDA objects; `admission` manages

@@ -9,7 +9,7 @@
 //! [`ErrorCode`] values suitable for DataFusion.
 //!
 //! The boundary rules this module enforces are owned by
-//! `website/docs/design/errors.mdx`:
+//! `website/docs/design/error-ownership.mdx`:
 //!
 //! - An [`Error`] crosses into DataFusion once, as `DataFusionError::External`,
 //!   through `From`. There is no conversion back; `find_algeon_error` walks

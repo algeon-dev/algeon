@@ -2,7 +2,7 @@
 //!
 //! The estimate is a diagnostic artifact and never an admission input: the
 //! query domain's allocator enforces allocation limits during execution
-//! (`website/docs/design/admission.mdx#allocation-enforcement`). Overlap is
+//! (`website/docs/design/memory-and-query-lifetime.mdx#allocation-enforcement`). Overlap is
 //! derived from the edge relation alone. Two tasks neither of which reaches the
 //! other may run at the same time, so their workspaces and live resources are
 //! summed; the envelope therefore bounds a schedule the executor may never

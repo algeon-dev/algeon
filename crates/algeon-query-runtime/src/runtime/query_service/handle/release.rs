@@ -9,7 +9,7 @@
 //! commit (health, disposition, seal), then the envelope drop that returns
 //! the lane, grant, backend permit, and lifecycle ticket in that order.
 //! Report-ready therefore always precedes capacity reuse, which is the
-//! ordering `website/docs/design/admission.mdx#resident-handoff-and-release` requires.
+//! ordering `website/docs/design/memory-and-query-lifetime.mdx#resident-handoff-and-release` requires.
 //!
 //! Every path is consuming. A release that cannot reach its fence, because a
 //! queued callback was dropped or a thread unwound, commits with

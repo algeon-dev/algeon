@@ -157,7 +157,7 @@ fn parse_env_value(leaf: &ScalarLeaf, raw: &str) -> Result<toml::Value> {
 fn unknown_variable_error(name: &str) -> ServerError {
     let known = scalar_leaves().iter().map(|leaf| leaf.env_name.as_str()).chain(PROCESS_LEVEL_NAMES);
     let rule = "Overrides are ALGEON_SERVER_ followed by a TOML path in upper case with `.` written as `_`; \
-                https://algeon.dev/integration/configuration#complete-example lists every one";
+                https://algeon.dev/reference/server-configuration#complete-example lists every one";
     let error = match closest_name(name, ENV_PREFIX, known) {
         Some(suggestion) => ServerError::configuration(format!(
             "unknown environment variable {name}; the closest known name is {suggestion}. {rule}"

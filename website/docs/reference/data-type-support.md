@@ -74,7 +74,7 @@ path. `gpu_describe_function('<udtf>')` returns the contract and
 ### cuGraph edge columns
 
 - Source and destination columns use a numeric type listed for the UDTF in
-  the [vertex ID matrix](../cugraph/graph-options.mdx#vertex-id-support-by-udtf),
+  the [vertex ID matrix](../cugraph/graph-inputs.mdx#vertex-id-support-by-udtf),
   or both are strings (`Utf8`, `LargeUtf8`, `Utf8View`) when the UDTF lists
   logical string support. String endpoints share one codebook even when their
   physical types differ, and vertex identity outputs are returned as `Utf8`.

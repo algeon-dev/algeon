@@ -8,10 +8,10 @@ from the declarations fails at build time.
 
 [`algeon-cuvs`](https://docs.rs/algeon-cuvs) builds its resource handle and
 index types on these declarations; applications use
-[`algeon`](https://algeon.dev/integration/datafusion-session).
+[`algeon`](https://algeon.dev/integration/rust-and-datafusion).
 
 The build script selects the cuVS prefix from `CUVS_ROOT` or, when that is
 unset, from `cuvs-install` under `ALGEON_NATIVE_DIR`, as
-[Building for an application](https://algeon.dev/build/rust-dependency) sets
+[Application Build](https://algeon.dev/build/application-build) sets
 it up. Discovery needs Linux, CMake and a CUDA toolkit, found through
 `CUDAToolkit_ROOT`, `CUDA_HOME`, `CUDA_PATH` or `nvcc` on `PATH`.

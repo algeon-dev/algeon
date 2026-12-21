@@ -14,7 +14,7 @@ dataset downloads or running services are needed.
 
 ## Run
 
-Use a checkout configured according to [Building from Source](../../website/docs/build/from-source.md).
+Use a checkout configured according to [Build from Source](../../website/docs/build/from-source.md).
 All programs use CUDA device 0 and declare `WholeDeviceExclusive` GPU memory
 ownership. The [prerequisites](../../website/docs/build/prerequisites.md) describe
 the GPU, CPU and toolchain requirements. Build cuDF for `query_parquet`, add
@@ -150,7 +150,7 @@ carries the report. `query_parquet` prints the recovery advice on that path.
 node metrics, so it produces no attempt report. All four programs wait for
 backend shutdown even if the query fails.
 
-For application integration, see [DataFusion sessions](../../website/docs/integration/datafusion-session.mdx)
+For application integration, see [DataFusion sessions](../../website/docs/integration/rust-and-datafusion.mdx)
 and [handling errors](../../website/docs/integration/handling-errors.mdx).
 For remote clients, see [Flight SQL](../../website/docs/integration/flight-sql-server.mdx)
 and [query statistics](../../website/docs/integration/observability.mdx#query-stats).

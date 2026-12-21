@@ -1,6 +1,6 @@
 ---
 sidebar_position: 2
-sidebar_label: Rust & DataFusion
+title: Rust and DataFusion
 description: Run a Parquet aggregate on the GPU, read the report, then stream batches or add cuGraph to a DataFusion session.
 ---
 
@@ -133,7 +133,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Build the [native libraries](../build/rust-dependency.md#2-build-the-required-native-libraries)
+Build the [native libraries](../build/application-build.md#2-build-the-required-native-libraries)
 in that checkout, then run these commands from the application directory.
 The program needs a writable temporary directory.
 
@@ -228,7 +228,7 @@ between the SQL subquery and the registered name in `gpu_validate_call`.
 ### Enable other functions
 
 Enable the corresponding `algeon` features in the application's
-manifest and add their [native libraries](../build/rust-dependency.md#2-build-the-required-native-libraries)
+manifest and add their [native libraries](../build/application-build.md#2-build-the-required-native-libraries)
 from the same checkout to the loader path. For example, to use all three
 families, use `algeon = { version = "0.2.0", features = ["cugraph", "cuvs", "cuml"] }`.
 

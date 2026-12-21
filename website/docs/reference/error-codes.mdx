@@ -47,7 +47,7 @@ and source text for trusted in-process use.
 Every status returned by the built-in Flight SQL server for an adapter error or
 a classified DataFusion error carries `x-algeon-error-code`,
 `x-algeon-error-kind`, `x-algeon-error-status` and `x-algeon-error-operation`,
-followed by the [projected facts](../design/errors.mdx#projected-facts) that
+followed by the [projected facts](../design/error-ownership.mdx#projected-facts) that
 apply.
 
 | Error kind | gRPC code | Client message |

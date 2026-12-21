@@ -24,7 +24,7 @@ const NATIVE_VERTEX_COLUMN: &str = "__vertex_id";
 /// Remedy of a query memory cap failure in the vertex mapping of a
 /// string-vertex call. The mapping holds the string bytes of the edge relation
 /// in its union, codebook and joins, which Int64 vertex ids avoid. The wording
-/// follows the vertex codebook section of `website/docs/cugraph/graph-options.mdx`.
+/// follows the vertex codebook section of `website/docs/cugraph/graph-inputs.mdx`.
 const STRING_VERTEX_MEMORY_REMEDY: &str = "assign Int64 surrogate ids to the string vertices in the edge subquery";
 
 /// The per-call vertex codebook: one row per distinct vertex with its logical

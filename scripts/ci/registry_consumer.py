@@ -23,7 +23,7 @@ NVML_PACKAGES = ("nvml-wrapper", "nvml-wrapper-sys")
 
 
 def check_quickstart() -> None:
-    document = (ROOT / "website/docs/build/rust-dependency.md").read_text()
+    document = (ROOT / "website/docs/build/application-build.md").read_text()
     for filename in ("Cargo.toml", "src/main.rs"):
         marker = "{/* registry-consumer:" + filename + " */}"
         match = re.search(re.escape(marker) + r"\s*```[^\n]*\n(.*?)\n```", document, re.S)

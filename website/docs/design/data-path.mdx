@@ -1,12 +1,12 @@
 ---
 sidebar_position: 3
-title: From Parquet to GPU memory
+title: Data Path
 description: See which bytes a query reads, how they reach the GPU and what a second run can reuse.
 ---
 
 import {ParquetRead, StorageRoutes} from '@site/src/components/design/GuideDiagrams';
 
-# From Parquet to GPU memory
+# Data Path <span className="heading-subtitle">From Parquet to GPU memory</span>
 
 The [paid orders query](./native-lowering.mdx#translate-the-work) needs
 customer IDs, amounts and order status. It can skip the notes column
@@ -46,7 +46,7 @@ follows three queries from `EXPLAIN` to the reader. When available, compare
 
 A Parquet writer divides a file into **row groups**. The planner combines
 selected groups from one file into a **chunk** that targets a share of the
-[query's memory grant](./admission.mdx#device-profiles-and-grants).
+[query's memory grant](./memory-and-query-lifetime.mdx#device-profiles-and-grants).
 It estimates decoded size because compressed strings can expand in memory.
 
 The reader can batch compatible chunks into one cuDF table. Rows and list

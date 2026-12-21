@@ -11,7 +11,7 @@
 //! 3. Read the stream to the end or drop it, then await completion.
 //!
 //! Starting an attempt does not reserve GPU memory. The first native stream
-//! requests [admission](https://algeon.dev/design/admission#from-capability-validation-to-admission)
+//! requests [admission](https://algeon.dev/design/memory-and-query-lifetime#from-capability-validation-to-admission)
 //! when polled. All native fragments in the attempt share one grant.
 //!
 //! [`QueryAttemptReport`] records the plan's [`AttemptDisposition`] separately

@@ -74,7 +74,7 @@ PYTHON
 
 Expect four rows in any order, each with a `vertex` (1 through 4) and its
 PageRank score in `value`. Follow the [Flight SQL quickstart](https://algeon.dev/integration/flight-sql-server#quickstart)
-to collect execution statistics, or [embed Algeon in Rust](https://algeon.dev/integration/datafusion-session#quickstart).
+to collect execution statistics, or [embed Algeon in Rust](https://algeon.dev/integration/rust-and-datafusion#quickstart).
 
 ## Supported algorithms
 
@@ -153,9 +153,9 @@ on the Flight SQL server.
 
 ## Spilling
 
-`GROUP BY` queries can [spill to host memory](https://algeon.dev/design/admission#host-spill)
+`GROUP BY` queries can [spill to host memory](https://algeon.dev/design/memory-and-query-lifetime#host-spill)
 when GPU memory runs short. Set
-[`host_spill_limit_bytes`](https://algeon.dev/integration/configuration#admission)
+[`host_spill_limit_bytes`](https://algeon.dev/reference/server-configuration#admission)
 to enable it. Joins, sorts and GPU table functions do not spill yet, and
 nothing spills to disk.
 
@@ -247,7 +247,7 @@ included <!-- capture:merrec-scale-audience-funnel.json:records.5.pokemon_buyers
 ## How it works
 
 Connect over [Arrow Flight SQL](https://algeon.dev/integration/flight-sql-server)
-or use a [DataFusion session](https://algeon.dev/integration/datafusion-session)
+or use a [DataFusion session](https://algeon.dev/integration/rust-and-datafusion)
 in Rust. Algeon uses [cuDF](https://docs.rapids.ai/api/cudf/stable/) for
 supported relational operations and cuGraph, cuVS and cuML for algorithms.
 Within a GPU fragment, intermediate rows stay in device memory. Results

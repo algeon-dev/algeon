@@ -13,7 +13,7 @@ runs on the GPU and returns rows you can join or filter.
 
 Browse the [cuVS functions](./udtfs/index.mdx) or
 [check a call](../guides/gpu-udtf-discovery.mdx) in your session with the
-[GPU UDTF Catalog API](../reference/gpu-udtf-catalog.mdx).
+[GPU UDTF Catalog](../reference/gpu-udtf-catalog.mdx).
 
 ## Questions to explore
 
@@ -68,7 +68,7 @@ To run a `cuvs_*` call:
    as unavailable and calls return `required_feature_disabled`.
 2. Register cuVS with `with_cuvs_sql()` on the backend's session builder or
    `try_with_cuvs_sql()` on a DataFusion `SessionStateBuilder`. See
-   [DataFusion Session](../integration/datafusion-session.mdx#add-cugraph-and-cuvs-sql).
+   [Rust and DataFusion](../integration/rust-and-datafusion.mdx#add-cugraph-and-cuvs-sql).
    The Flight SQL server registers cuVS in every session.
 3. Install a `GpuBackend` to manage query admission and memory.
 

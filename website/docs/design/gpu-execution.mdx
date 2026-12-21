@@ -1,12 +1,12 @@
 ---
 sidebar_position: 4
-title: Inside GPU execution
+title: GPU Execution
 description: How a GPU processes chunks, shares columns between tasks and returns Arrow batches.
 ---
 
 import {ResultEgress, StreamSchedule} from '@site/src/components/design/GuideDiagrams';
 
-# Inside GPU execution
+# GPU Execution
 
 Suppose a customer's paid orders appear in two different
 [Parquet chunks](./data-path.mdx#row-groups-source-chunks-and-io-tasks).
@@ -34,7 +34,7 @@ lanes when at least two are available and there's enough work.
    chunk finishes first.
 
 All [lanes](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-engine/src/exec/bounded/compiled/lanes.rs)
-share one [memory grant](./admission.mdx). More simultaneous chunks leave
+share one [memory grant](./memory-and-query-lifetime.mdx). More simultaneous chunks leave
 less space for each one. An aggregate can use fewer lanes to keep chunks
 large enough to read efficiently.
 
@@ -46,7 +46,7 @@ build, Algeon can split both inputs by the same hash of the customer ID.
 Each order needs to search only its matching partition.
 
 When orders arrive in chunks, the join can reuse a partition's table across
-chunks. If the [retained tables reach their limit](./admission.mdx#kept-join-tables),
+chunks. If the [retained tables reach their limit](./memory-and-query-lifetime.mdx#kept-join-tables),
 the join batches probe rows for the remaining partitions and builds a table
 per batch. The [join implementation](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-engine/src/exec/bounded/join.rs)
 chooses the strategy as it counts incoming rows and bytes.
@@ -80,5 +80,5 @@ The [DataFusion wrapper](https://github.com/algeon-dev/algeon/blob/main/crates/a
 holds one host memory reservation per stream. A GPU worker waits for the
 copy to finish before returning a `RecordBatch`. The application can do other
 work while it waits. An open stream can keep the
-[GPU grant](./admission.mdx#resident-handoff-and-release) until the caller
+[GPU grant](./memory-and-query-lifetime.mdx#resident-handoff-and-release) until the caller
 finishes reading or drops it.

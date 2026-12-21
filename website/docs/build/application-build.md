@@ -1,10 +1,10 @@
 ---
 sidebar_position: 6
-sidebar_label: Application Build
+title: Application Build
 description: Build the native libraries an external Rust application needs from the matching Algeon release, then configure its build and runtime loader environment.
 ---
 
-# Building for an Application
+# Application Build
 
 Build the native RAPIDS libraries and Algeon shims from the same source
 revision as your Rust package. Your Cargo features determine which libraries
@@ -12,7 +12,7 @@ to build and where the compiler and runtime loader need to find them.
 
 This example uses `algeon` 0.2.0 from crates.io with DataFusion 56.0 and
 native libraries built from the `v0.2.0` tag. For a shorter first program, use
-the [quickstart](../integration/datafusion-session.mdx#dependencies).
+the [quickstart](../integration/rust-and-datafusion.mdx#dependencies).
 
 ## 1. Select the release and configure the native build
 
@@ -112,7 +112,7 @@ A missing value stays `None`, or `null` in JSON. It is never reported as zero.
 not `nvml` is selected. NVML initialization or sampling failures leave query
 execution unchanged. Query allocation and pool statistics, admission and the
 device ledger use CUDA and RMM data only; see
-[Memory and query lifetime](../design/admission.mdx#device-observations).
+[Memory and query lifetime](../design/memory-and-query-lifetime.mdx#device-observations).
 
 ## 3. Create an external application
 
@@ -535,5 +535,5 @@ Direct binary execution confirms the query's result assertions on the available
 GPU.
 
 For development against the current source tree, switch to the
-[checkout manifest and program](../integration/datafusion-session.mdx#dependencies)
+[checkout manifest and program](../integration/rust-and-datafusion.mdx#dependencies)
 and rebuild the native libraries from that tree.

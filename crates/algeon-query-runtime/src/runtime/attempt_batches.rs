@@ -18,7 +18,7 @@
 //! and a reader that needs it waits until the mover settles it, whatever happens to the mover.
 //!
 //! The store also owns the shares of the grant that bound what the attempt holds across input
-//! pieces ([`HoldShare`], `website/docs/design/admission.mdx#kept-join-tables`). Join hash tables
+//! pieces ([`HoldShare`], `website/docs/design/memory-and-query-lifetime.mdx#kept-join-tables`). Join hash tables
 //! are not frames and cannot enter the store, so their owners charge a share with [`HoldCharge`],
 //! as holders of stored batches do.
 //!

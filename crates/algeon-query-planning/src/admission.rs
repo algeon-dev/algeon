@@ -12,7 +12,7 @@
 //! Admission allocates neither device memory nor attempt capacity, and missing
 //! size estimates do not trigger plan rejections; memory limits are enforced
 //! by the query domain allocator during execution
-//! (`website/docs/design/admission.mdx#allocation-enforcement`).
+//! (`website/docs/design/memory-and-query-lifetime.mdx#allocation-enforcement`).
 //! The `scope` module provides the plan and schema identities required by execution
 //! to verify conformity with the admitted plan.
 

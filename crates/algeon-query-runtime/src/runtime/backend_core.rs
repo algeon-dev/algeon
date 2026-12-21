@@ -18,7 +18,7 @@
 //! owner lease after the query service achieves quiescence and all active holders
 //! terminate. The lifecycle gate resides in `backend_lifecycle`, while generation
 //! cleanup executes in `backend_close`. The governing admission contract is defined in
-//! `website/docs/design/admission.mdx#from-capability-validation-to-admission`, and thread
+//! `website/docs/design/memory-and-query-lifetime.mdx#from-capability-validation-to-admission`, and thread
 //! and runtime ownership rules are described in `website/docs/design/index.mdx#runtimes-and-threads`.
 
 use std::{

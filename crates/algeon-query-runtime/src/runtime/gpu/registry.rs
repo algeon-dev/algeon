@@ -12,7 +12,7 @@
 //! facts and re-resolved once after the memory manager exists, because the
 //! manager's own installation consumes device memory the earlier facts could
 //! not see. `M` only moves down in that step. The capacity table in
-//! `website/docs/design/admission.mdx#device-profiles-and-grants` owns the derived counts.
+//! `website/docs/design/memory-and-query-lifetime.mdx#device-profiles-and-grants` owns the derived counts.
 //!
 //! The device memory manager and cuDF's device health are process-lifetime
 //! state, while the backend can be constructed more than once per process.

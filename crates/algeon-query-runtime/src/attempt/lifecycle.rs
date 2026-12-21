@@ -11,7 +11,7 @@
 //! `Claimed` and `Admitted`; a request rejected or cancelled in the queue
 //! skips `Admitted`. `Terminal` fixes the outcome and every later phase
 //! carries that same value. `Ready` is absorbing. The design contract lives in
-//! `website/docs/design/admission.mdx#from-capability-validation-to-admission`.
+//! `website/docs/design/memory-and-query-lifetime.mdx#from-capability-validation-to-admission`.
 
 use std::{error::Error, fmt};
 

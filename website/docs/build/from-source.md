@@ -1,12 +1,13 @@
 ---
 sidebar_position: 3
+title: Build from Source
 description: Clone Algeon and its submodules, configure the build shell and build cuDF/RMM, cuVS, cuGraph, cuML and the Rust workspace.
 ---
 
-# Building from Source
+# Build from Source
 
 If your Rust application uses published crates, follow
-[Building for an Application](./rust-dependency.md) instead. Build only the
+[Application Build](./application-build.md) instead. Build only the
 native libraries you need from the matching tag, then build your application
 in its own directory.
 
@@ -92,7 +93,7 @@ export CUTILE_PYTHON=/absolute/path/to/cutile-venv/bin/python
 # them keeps another checkout's libraries out and gives every shell the same
 # build fingerprint. Repository binaries receive native rpath arguments from
 # their package build scripts. External applications need their own loader
-# environment as described in Building for an Application.
+# environment as described in Application Build.
 unset ALGEON_NATIVE_DIR CUDF_CPP_BUILD_DIR CUDF_INSTALL_DIR INSTALL_PREFIX \
   CUVS_CPP_BUILD_DIR CUVS_INSTALL_DIR CUVS_ROOT CUML_CPP_BUILD_DIR CUML_INSTALL_DIR \
   CUGRAPH_CMAKE_BUILD_DIR CUGRAPH_INSTALL_DIR CUGRAPH_NATIVE_INCLUDE_DIRS \
@@ -217,7 +218,7 @@ ls "$ALGEON_ROOT"/target/native/cuml-install/lib/{libcuml.so,libcuml_rust.so}
 ### Use the native stack from registry crates
 
 The build scripts install the artifacts consumed by registry crates. Continue
-with [Building for an Application](./rust-dependency.md#3-create-an-external-application)
+with [Application Build](./application-build.md#3-create-an-external-application)
 to copy the complete example into an application outside the checkout, select
 `ALGEON_NATIVE_DIR`, build, and directly execute its binary with the required
 loader directories. The guide defines each feature's native install closure and
@@ -238,7 +239,7 @@ cargo build --release -p algeon-server --features cugraph,cuvs,cuml
 ```
 
 Append `,nvml` for NVML device diagnostics
-([NVML diagnostics](./rust-dependency.md#nvml-diagnostics)).
+([NVML diagnostics](./application-build.md#nvml-diagnostics)).
 
 For development, after all four native layers exist, build the unified
 workspace with one feature selection:
@@ -308,7 +309,7 @@ Set one only to point a step at a prefix outside the checkout.
 | `CUML_CPP_BUILD_DIR` / `CUML_INSTALL_DIR` | cuML build tree and native install. Defaults to `target/native/cuml-build` and `target/native/cuml-install`. |
 | `CUGRAPH_CMAKE_BUILD_DIR` | cuGraph CMake build and runtime-library directory. Defaults to `target/native/cugraph-build`. |
 | `CUGRAPH_INSTALL_DIR` | Installed cuGraph libraries, headers, and crate-version marker. Defaults to `target/native/cugraph-install`. |
-| `LD_LIBRARY_PATH` | Runtime library directories for the selected feature closure and CUDA. The build shell clears it, because the loader searches it before the RUNPATH of repository binaries and a value naming another checkout would shadow this one's libraries. Repository binaries receive rpath arguments from their own package build scripts; downstream application binaries do not inherit those arguments from dependency crates. External applications and rustdoc doctests need an explicit loader environment or application-owned RUNPATH. See [Building for an Application](./rust-dependency.md#4-build-and-run-the-application). |
+| `LD_LIBRARY_PATH` | Runtime library directories for the selected feature closure and CUDA. The build shell clears it, because the loader searches it before the RUNPATH of repository binaries and a value naming another checkout would shadow this one's libraries. Repository binaries receive rpath arguments from their own package build scripts; downstream application binaries do not inherit those arguments from dependency crates. External applications and rustdoc doctests need an explicit loader environment or application-owned RUNPATH. See [Application Build](./application-build.md#4-build-and-run-the-application). |
 
 ### Choosing CUDA architectures
 

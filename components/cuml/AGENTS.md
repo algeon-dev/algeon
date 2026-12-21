@@ -3,7 +3,7 @@
 [README.md](README.md) and [algeon-cuml-sys/README.md](algeon-cuml-sys/README.md)
 name the crates, the supported algorithms, the upstream pin and native
 discovery. The `CumlResources` rustdoc owns the runtime, memory and stream-pool
-contracts; [Fork changes](../../website/docs/reference/forks.md) records the
+contracts; [Forks](../../website/docs/reference/forks.md) records the
 nvForest patch the native build applies, and
 [Building from source](../../website/docs/build/from-source.md#build-cuml)
 the native build.

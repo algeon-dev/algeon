@@ -31,7 +31,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 No features are enabled by default. You need [Linux, an NVIDIA GPU and a
 CUDA toolkit](https://algeon.dev/build/prerequisites). Cargo does not build the
-RAPIDS libraries. [Build them](https://algeon.dev/build/rust-dependency) from
+RAPIDS libraries. [Build them](https://algeon.dev/build/application-build) from
 the source tag that matches the `algeon` version in your `Cargo.lock`, such as
 `v0.2.0` for `0.2.0`, before running Cargo. Set `ALGEON_NATIVE_DIR` and
 `LD_LIBRARY_PATH` as that guide shows.
@@ -40,7 +40,7 @@ the source tag that matches the `algeon` version in your `Cargo.lock`, such as
 
 This example checks session setup and result collection. `NativePreferred`
 allows the query to run entirely on the CPU. To verify GPU execution,
-[run the Parquet example](https://algeon.dev/integration/datafusion-session#quickstart).
+[run the Parquet example](https://algeon.dev/integration/rust-and-datafusion#quickstart).
 
 Use `add_exclusive_device` only if your process owns the entire device's allocator.
 

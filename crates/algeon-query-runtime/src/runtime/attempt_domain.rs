@@ -6,7 +6,7 @@
 //! both equal the grant bytes, which `create` verifies against the cudf domain
 //! it built. The fork streams libcudf's `fork_streams` provider creates are
 //! members of the same domain, so their allocations count against the grant.
-//! The allocation path contract is in `website/docs/design/admission.mdx#allocation-enforcement`.
+//! The allocation path contract is in `website/docs/design/memory-and-query-lifetime.mdx#allocation-enforcement`.
 
 use std::sync::{
     Arc,

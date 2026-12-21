@@ -27,7 +27,7 @@ import styles from '@site/src/css/homepage.module.css';
 
 Algeon is a query engine built on Apache DataFusion. It exposes
 cuGraph, cuVS and cuML as SQL table functions and runs supported relational
-operations on cuDF. Embed it in [Rust](./integration/datafusion-session.mdx#quickstart) or connect over
+operations on cuDF. Embed it in [Rust](./integration/rust-and-datafusion.mdx#quickstart) or connect over
 [Arrow Flight SQL](./integration/flight-sql-server.mdx).
 
 See [how a query runs](./design/index.mdx) or read
@@ -92,7 +92,7 @@ A Flight SQL client can run on a separate machine.
 
 - [Run PageRank in Docker](./integration/flight-sql-server.mdx) or
   [connect to an existing server](./integration/flight-sql-server.mdx#connect-with-adbc).
-- [Query Parquet in Rust](./integration/datafusion-session.mdx#quickstart) and read the execution report.
+- [Query Parquet in Rust](./integration/rust-and-datafusion.mdx#quickstart) and read the execution report.
 - [Build the server](./build/overview.md#run-as-a-flight-sql-server) or
   [the full workspace](./build/overview.md) from source.
 
@@ -116,8 +116,8 @@ reference and check the [roadmap](./reference/roadmap.md) for planned changes.
 
 ## Scope and non-goals {/* #scope */}
 
-- **Memory**. Each query runs on one GPU within a fixed [memory grant](./design/admission.mdx#device-profiles-and-grants).
-  Only stored aggregate batches can [spill to host memory](./design/admission.mdx#host-spill).
+- **Memory**. Each query runs on one GPU within a fixed [memory grant](./design/memory-and-query-lifetime.mdx#device-profiles-and-grants).
+  Only stored aggregate batches can [spill to host memory](./design/memory-and-query-lifetime.mdx#host-spill).
   There is no disk spill.
 - **Data**. GPU scans read Parquet, including [Iceberg tables](./integration/data-sources.mdx#iceberg-support)
   in REST and Glue catalogs. Check [SQL coverage](./reference/native-sql-support.mdx)

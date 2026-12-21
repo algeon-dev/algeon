@@ -1,9 +1,10 @@
 ---
 sidebar_position: 7
+title: Error Ownership
 description: How a failure reaches Rust and Flight SQL clients, which details are safe to share and what determines retry advice.
 ---
 
-# Error ownership
+# Error Ownership
 
 A full queue and a query over its memory limit both return
 `RESOURCE_EXHAUSTED` in Flight SQL. Waiting can help the first query.

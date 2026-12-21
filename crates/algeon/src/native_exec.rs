@@ -15,7 +15,7 @@
 //! execution started ends the attempt without a CPU replay. A GPU-resident
 //! producer's output belongs to the context of the composed root that runs it
 //! and is released with that root's stream. The lifetime contract is in
-//! `website/docs/design/admission.mdx#resident-handoff-and-release`.
+//! `website/docs/design/memory-and-query-lifetime.mdx#resident-handoff-and-release`.
 
 use std::{collections::HashSet, sync::Arc};
 

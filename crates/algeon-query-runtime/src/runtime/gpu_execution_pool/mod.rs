@@ -11,7 +11,7 @@
 //! admission envelope of a placed attempt, which serves as a bounded waiter.
 //! Capacities derive from the device profile (`A_d` active attempts, `S_d` auxiliary
 //! slots per attempt); the design contract is documented in
-//! `website/docs/design/admission.mdx#device-profiles-and-grants`.
+//! `website/docs/design/memory-and-query-lifetime.mdx#device-profiles-and-grants`.
 //!
 //! An async job (`run*`, `spawn*`) wraps synchronous GPU execution within an asynchronous task.
 //! The runtime functions as a fixed-width worker pool; tasks await one of `worker_count`

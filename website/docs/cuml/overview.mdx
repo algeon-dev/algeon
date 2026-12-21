@@ -14,7 +14,7 @@ or Treelite forest, use `cuml_forest_predict`. Each result includes
 
 Browse the [cuML functions](./udtfs/index.mdx) or
 [check a call](../guides/gpu-udtf-discovery.mdx) in your session with the
-[GPU UDTF Catalog API](../reference/gpu-udtf-catalog.mdx).
+[GPU UDTF Catalog](../reference/gpu-udtf-catalog.mdx).
 
 ## Questions to explore
 
@@ -65,7 +65,7 @@ it for each session by default. GPU execution requires a binary built with
 the `cuml` Cargo feature and an installed `GpuBackend`. Otherwise
 catalog entries remain discoverable with `available=false` and
 `required_feature_disabled`. The [DataFusion session
-guide](../integration/datafusion-session.mdx) describes backend,
+guide](../integration/rust-and-datafusion.mdx) describes backend,
 execution-mode, and `CumlSqlConfig` setup.
 
 The six fitting functions release models and transforms after each call.

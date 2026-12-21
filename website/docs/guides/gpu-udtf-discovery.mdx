@@ -1,8 +1,6 @@
 ---
 sidebar_position: 2
-slug: /guides/gpu-udtf-discovery
-title: Discover & Validate GPU UDTFs
-sidebar_label: Discover & Validate GPU UDTFs
+title: GPU UDTF Discovery
 description: Find installed GPU UDTFs, inspect their contracts, validate a call, verify whole-query GPU coverage, and see the sequence on a recorded session.
 ---
 
@@ -18,11 +16,11 @@ export const wholeMs = value => Math.round(value * 1000).toLocaleString('en-US')
 export const asJson = row => JSON.stringify(Object.fromEntries(Object.entries(row).map(([key, value]) => [key, key.endsWith('_json') ? JSON.parse(value) : value])), null, 2);
 export const described = ['signature', 'relation_roles_json', 'options_schema_json', 'result_schemas_json', 'limitations_json'];
 
-# Discover & Validate GPU UDTFs
+# GPU UDTF Discovery
 
 Use the same SQL in an embedded session or over Flight SQL to find a cuGraph,
 cuVS or cuML function, check its arguments and run it. Then check GPU coverage
-for the whole query. The [GPU UDTF Catalog API](../reference/gpu-udtf-catalog.mdx)
+for the whole query. The [GPU UDTF Catalog](../reference/gpu-udtf-catalog.mdx)
 defines the result columns, JSON schemas and validation rules.
 
 ## 1. List installed UDTFs

@@ -39,6 +39,6 @@ Out of scope:
   call introduces the problem, report it here.
 - The server running with authentication disabled or without TLS. Both are
   the documented defaults for a trusted local network; see
-  [Configuration](https://algeon.dev/integration/configuration#authentication).
+  [Configuration](https://algeon.dev/reference/server-configuration#authentication).
 - Any authenticated user reading or replacing any registered table. The DDL
   namespace is server-wide by design; there is no per-user authorization yet.

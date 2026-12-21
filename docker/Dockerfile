@@ -211,7 +211,7 @@ ENV LD_LIBRARY_PATH=/app/lib \
     ALGEON_SERVER_DATA_ROOT=/data
 
 # Configuration reference: website/docs/reference/server-configuration.mdx
-# (https://algeon.dev/integration/configuration).
+# (https://algeon.dev/reference/server-configuration).
 # The image sets ALGEON_SERVER_BIND=0.0.0.0:50051 so `docker run -p` reaches the listener,
 # and ALGEON_SERVER_DATA_ROOT=/data so files mounted there register as tables; the
 # empty /data directory starts the server with no tables.
