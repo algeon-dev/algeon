@@ -10,9 +10,9 @@ description: Run the Flight SQL server, build an embedded Rust application or co
 **Flight SQL server.** [Run the published Docker image](./docker.md#run-the-server)
 or [build the server from source](#run-as-a-flight-sql-server).
 
-**Rust application.** Use the [checkout quickstart](../integration/datafusion-session.mdx#quickstart)
-for unreleased `algeon` 0.2.0 and DataFusion 56.0. To build against
-local package archives, follow [Building for an Application](./rust-dependency.md).
+**Rust application.** Run the [quickstart](../integration/datafusion-session.mdx#quickstart)
+with `algeon` 0.2.0 and DataFusion 56.0. [Building for an Application](./rust-dependency.md)
+covers the native libraries for each Cargo feature.
 
 **Repository development.** Check the [prerequisites](./prerequisites.md),
 [build from source](./from-source.md) and run [focused tests](./tests.md).
