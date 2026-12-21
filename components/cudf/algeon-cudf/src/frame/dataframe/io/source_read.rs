@@ -298,7 +298,7 @@ pub(super) fn read_parquet_source_chunk_frame(
                         .map(|cache| {
                             cache.remote_footer(
                                 remote_source.reader_path(),
-                                chunk.known_file_bytes(),
+                                remote_source.known_size_bytes(),
                                 !chunk.selects_all_known_file_row_groups(),
                                 operation,
                             )
@@ -571,7 +571,16 @@ fn partition_value_runs<'a>(
             .with_detail("path", source_chunk_diagnostic_path(chunk))
         })?;
         match runs.last_mut() {
-            Some(run) if run.chunk.partition_values() == chunk.partition_values() => run.rows += rows,
+            Some(run) if run.chunk.partition_values() == chunk.partition_values() => {
+                run.rows = run.rows.checked_add(rows).ok_or_else(|| {
+                    Error::new_with(
+                        ErrorCode::InvariantViolation,
+                        operation,
+                        "multi-chunk Parquet source read partition run row count exceeds usize",
+                    )
+                    .with_detail("reason", "partition_batch_row_count_overflow")
+                })?;
+            },
             _ => runs.push(PartitionValueRun { chunk, rows }),
         }
     }
@@ -588,7 +597,14 @@ fn materialize_partition_value_runs(
     runs: &[PartitionValueRun<'_>],
     operation: &'static str,
 ) -> Result<DataFrame> {
-    let planned_rows: usize = runs.iter().map(|run| run.rows).sum();
+    let planned_rows = runs.iter().try_fold(0_usize, |total, run| total.checked_add(run.rows)).ok_or_else(|| {
+        Error::new_with(
+            ErrorCode::InvariantViolation,
+            operation,
+            "multi-chunk Parquet source read planned row count exceeds usize",
+        )
+        .with_detail("reason", "partition_batch_row_count_overflow")
+    })?;
     if planned_rows != frame.num_rows() {
         return Err(Error::new_with(
             ErrorCode::InvariantViolation,

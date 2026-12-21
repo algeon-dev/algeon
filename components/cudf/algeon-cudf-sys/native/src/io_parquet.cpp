@@ -1788,21 +1788,58 @@ cudf_status_t cudf_io_read_parquet_footer_from_bytes(char const* filepath,
     // Wrap the Thrift FileMetaData in a minimal Parquet frame
     // (`PAR1` + footer + u32_le(len) + `PAR1`) so `read_parquet_footers`
     // runs libcudf's full `decode_footer_and_init_schema` initialization.
-    std::vector<std::byte> framed;
+    // Expose the framed bytes through a footer-only datasource so libcudf's
+    // optional page-index lookup (which checks `range.end <= source->size()`)
+    // never reads garbage offsets out of the synthetic framed buffer when raw
+    // FileMetaData bytes still carry original file page-index offsets.
+    std::vector<uint8_t> framed;
     framed.reserve(footer_bytes_len + 12);
-    static constexpr std::array<std::byte, 4> magic{
-      std::byte{'P'}, std::byte{'A'}, std::byte{'R'}, std::byte{'1'}};
+    static constexpr std::array<uint8_t, 4> magic{'P', 'A', 'R', '1'};
     framed.insert(framed.end(), magic.begin(), magic.end());
-    auto const* bytes_ptr = reinterpret_cast<std::byte const*>(footer_bytes);
-    framed.insert(framed.end(), bytes_ptr, bytes_ptr + footer_bytes_len);
+    framed.insert(framed.end(), footer_bytes, footer_bytes + footer_bytes_len);
     auto const footer_len = static_cast<uint32_t>(footer_bytes_len);
-    std::array<std::byte, 4> len_bytes{};
+    std::array<uint8_t, 4> len_bytes{};
     std::memcpy(len_bytes.data(), &footer_len, sizeof(footer_len));
     framed.insert(framed.end(), len_bytes.begin(), len_bytes.end());
     framed.insert(framed.end(), magic.begin(), magic.end());
 
-    auto span    = cudf::host_span<std::byte const>{framed.data(), framed.size()};
-    auto sources = cudf::io::make_datasources(cudf::io::source_info(span));
+    class footer_only_datasource final : public cudf::io::datasource {
+     public:
+      explicit footer_only_datasource(std::vector<uint8_t> bytes) : framed_{std::move(bytes)} {}
+
+      std::unique_ptr<buffer> host_read(size_t offset, size_t size) override
+      {
+        std::vector<uint8_t> out(checked_read_size(offset, size));
+        if (!out.empty()) { std::memcpy(out.data(), framed_.data() + offset, out.size()); }
+        if (offset <= 4) { footer_delivered_ = true; }
+        return buffer::create(std::move(out));
+      }
+
+      size_t host_read(size_t offset, size_t size, uint8_t* dst) override
+      {
+        auto const read_size = checked_read_size(offset, size);
+        if (read_size > 0) { std::memcpy(dst, framed_.data() + offset, read_size); }
+        if (offset <= 4) { footer_delivered_ = true; }
+        return read_size;
+      }
+
+      [[nodiscard]] size_t size() const override { return footer_delivered_ ? 0 : framed_.size(); }
+
+     private:
+      size_t checked_read_size(size_t offset, size_t size) const
+      {
+        CUDF_EXPECTS(!footer_delivered_, "footer-only datasource does not serve non-footer reads");
+        CUDF_EXPECTS(offset <= framed_.size() && size <= framed_.size() - offset,
+                     "footer-only datasource read is out of bounds");
+        return size;
+      }
+
+      std::vector<uint8_t> framed_;
+      bool footer_delivered_ = false;
+    };
+
+    std::vector<std::unique_ptr<cudf::io::datasource>> sources;
+    sources.push_back(std::make_unique<footer_only_datasource>(std::move(framed)));
     auto footers = cudf::io::read_parquet_footers(sources);
     CUDF_EXPECTS(footers.size() == 1, "expected one footer for one Parquet buffer");
     auto footer = std::make_unique<cudf_io_parquet_footer_handle_state>(

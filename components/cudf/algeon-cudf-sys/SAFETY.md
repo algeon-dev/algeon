@@ -167,14 +167,15 @@ independently of state destruction.
 
 ## Roaring bitmaps
 
-`cudf_roaring_bitmap64_create_ex` hands its bytes to libcudf, which parses
-them without bounds or format checks. Pass only a well-formed portable 64-bit
-serialization; the safe API serializes a `roaring::RoaringTreemap`. The shim
-rejects fewer than 8 bytes and a parse whose size differs from `len`, after
-the parse has read the buffer. libcudf allocates the bitmap through its
-current device resource, which the strict exec resolver has verified is the
-device domain adaptor routed for the call's stream, and the shim synchronizes
-that stream before returning, so the bytes may be released afterwards.
+`cudf_roaring_bitmap64_create_ex` validates the portable 64-bit roaring layout
+against `len` (bucket count, strictly ascending bucket and container keys,
+container offsets, and container payload bounds) before handing bytes to
+libcudf, rejecting malformed buffers with `CUDF_ERROR_INVALID_ARGUMENT`. The
+safe API serializes a `roaring::RoaringTreemap`. libcudf allocates the bitmap
+through its current device resource, which the strict exec resolver has
+verified is the device domain adaptor routed for the call's stream, and the
+shim synchronizes that stream before returning, so the bytes may be released
+afterwards.
 
 The handle releases its device memory on the creation stream and retains that
 stream and resource. A keep mask on another stream reads the bitmap; make the

@@ -30,9 +30,9 @@ typedef struct cudf_roaring_bitmap64_row_segment_t {
 /// `bytes[0..len)` must hold one bitmap in the portable 64-bit format: a
 /// little-endian `uint64_t` bucket count, then for each bucket in ascending
 /// order a `uint32_t` high key followed by a 32-bit portable roaring bitmap.
-/// libcudf reads the bytes without bounds or format checks, so a malformed
-/// buffer is undefined behavior; the shim only rejects `len < 8` and a parse
-/// whose size differs from `len`, both with CUDF_ERROR_INVALID_ARGUMENT.
+/// The shim validates the portable structure, key ordering, container offsets
+/// and exact buffer length before calling libcudf, rejecting malformed buffers
+/// with CUDF_ERROR_INVALID_ARGUMENT.
 ///
 /// The bitmap allocates through the device's current resource, the device
 /// memory domain adaptor, on `options->stream`: a query-domain member attached

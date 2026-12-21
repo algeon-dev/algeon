@@ -213,15 +213,11 @@ impl ParquetFooterCache {
         operation: &'static str,
     ) -> Result<Option<Arc<ParquetFooter>>> {
         let key = RemoteFooterKey { uri: uri.to_string(), size: known_size };
-        let slot = {
-            let mut footers = self.remote_footers.lock().unwrap_or_else(PoisonError::into_inner);
-            match footers.get(&key) {
-                Some(slot) => Some(Arc::clone(slot)),
-                None if retain => Some(Arc::clone(footers.entry(key).or_default())),
-                None => None,
-            }
+        let existing = {
+            let footers = self.remote_footers.lock().unwrap_or_else(PoisonError::into_inner);
+            footers.get(&key).cloned()
         };
-        if let Some(slot) = slot {
+        if let Some(slot) = existing {
             let mut footer = slot.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(footer) = footer.as_ref() {
                 return Ok(Some(Arc::clone(footer)));
@@ -233,10 +229,25 @@ impl ParquetFooterCache {
             *footer = Some(Arc::clone(&parsed));
             return Ok(Some(parsed));
         }
+        // Check session metadata before inserting a slot so misses do not
+        // accumulate empty entries in `self.remote_footers`.
         let Some(metadata) = self.session_metadata(uri, known_size) else {
             return Ok(None);
         };
-        self.parse_from_metadata(uri, metadata.as_ref(), operation).map(Arc::new).map(Some)
+        if !retain {
+            return self.parse_from_metadata(uri, metadata.as_ref(), operation).map(Arc::new).map(Some);
+        }
+        let slot = {
+            let mut footers = self.remote_footers.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(footers.entry(key).or_default())
+        };
+        let mut footer = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(footer) = footer.as_ref() {
+            return Ok(Some(Arc::clone(footer)));
+        }
+        let parsed = Arc::new(self.parse_from_metadata(uri, metadata.as_ref(), operation)?);
+        *footer = Some(Arc::clone(&parsed));
+        Ok(Some(parsed))
     }
 
     fn parse_from_metadata(
@@ -298,7 +309,7 @@ impl ParquetFooterCache {
 }
 
 /// Serializes `ParquetMetaData` into the Thrift-compact-encoded `FileMetaData`
-/// payload expected by `cudf::io::parquet::experimental::read_parquet_footer_bytes`.
+/// payload expected by `cudf_io_read_parquet_footer_from_bytes`.
 fn encode_parquet_metadata_thrift_bytes(metadata: &ParquetMetaData, operation: &'static str) -> Result<Vec<u8>> {
     // Strip loaded page indexes and reset page-index locations so libcudf's
     // in-memory `read_parquet_footers` decodes and initializes the schema

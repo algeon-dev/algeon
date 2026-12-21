@@ -195,6 +195,36 @@ fn test_owning_handle_size_arithmetic_overflow_is_typed_and_does_not_wrap() {
     assert!(last_error_message().contains("overflow"));
 }
 
+fn test_roaring_bitmap64_rejects_malformed_bytes() {
+    let (_stream, _mr, exec) = io_exec_options();
+    let cases: [&[u8]; 5] = [
+        // Shorter than 8-byte bucket count.
+        &[0, 0, 0, 0],
+        // 1 bucket declared, truncated immediately after count.
+        &1_u64.to_le_bytes(),
+        // Huge bucket count that must fail before reserving host memory.
+        &u64::MAX.to_le_bytes(),
+        // Valid empty bitmap followed by trailing garbage byte.
+        &[0, 0, 0, 0, 0, 0, 0, 0, 0xFF],
+        // Two empty buckets with non-ascending keys (0, 0).
+        &[
+            2, 0, 0, 0, 0, 0, 0, 0, // num_buckets = 2
+            0, 0, 0, 0, // bucket 0 key = 0
+            0x3a, 0x30, 0, 0, // serial_cookie_no_runcontainer = 12346
+            0, 0, 0, 0, // num_containers = 0
+            0, 0, 0, 0, // bucket 1 key = 0 (duplicate!)
+            0x3a, 0x30, 0, 0, // serial_cookie_no_runcontainer = 12346
+            0, 0, 0, 0, // num_containers = 0
+        ],
+    ];
+    for (idx, bytes) in cases.iter().enumerate() {
+        let mut out = std::ptr::dangling_mut::<cudf_sys::cudf_roaring_bitmap64_handle_state>();
+        let status = unsafe { cudf_sys::cudf_roaring_bitmap64_create_ex(bytes.as_ptr(), bytes.len(), &mut out, &exec) };
+        assert_eq!(status, cudf_sys::CUDF_ERROR_INVALID_ARGUMENT, "case {idx} must reject malformed roaring64 bytes");
+        assert!(out.is_null(), "case {idx} must null output handle on error");
+    }
+}
+
 fn test_io_read_parquet_with_metadata_invalid_args_clear_outputs() {
     let (_stream, _mr, exec) = io_exec_options();
     let path = unique_missing_path("parquet");
@@ -778,6 +808,7 @@ fn io_and_dictionary_tests_cases() {
             "test_shim_invariant_error_publishes_invariant_status_with_unknown_source",
             test_shim_invariant_error_publishes_invariant_status_with_unknown_source,
         ),
+        ("test_roaring_bitmap64_rejects_malformed_bytes", test_roaring_bitmap64_rejects_malformed_bytes),
         ("test_table_view_null_handle_clears_out", test_table_view_null_handle_clears_out),
     ]);
 }
