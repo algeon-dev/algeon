@@ -6,9 +6,19 @@ description: Run your first GPU query from Rust or Flight SQL and verify the res
 
 # Integration
 
-- [Run a Parquet query in Rust](./rust-and-datafusion.mdx#quickstart). Sum four orders and check both regional totals.
-- [Run PageRank over Flight SQL](./flight-sql-server.mdx). Start a local server or [connect to an existing one](./flight-sql-server.mdx#connect-with-adbc).
-- [Deploy a shared server](./server-deployment.mdx) and verify access to your data.
+## Run your first query {/* #first-query */}
+
+Pick how to run Algeon. Every option needs Linux and a
+[supported NVIDIA GPU](../build/prerequisites.md).
+
+| Run with | What you build | First query |
+| --- | --- | --- |
+| **Docker** (quickest) | Nothing | [Start the image and run PageRank](./flight-sql-server.mdx) |
+| **Server from source** | The server and four native libraries | [Build the server](../build/overview.md#run-as-a-flight-sql-server), then run the same PageRank query |
+| **Rust application** | The example and cuDF | [Sum four orders from a Parquet file](./rust-and-datafusion.mdx#quickstart) |
+
+If a server is already running, [connect with ADBC](./flight-sql-server.mdx#connect-with-adbc).
+To share one with other users, see [Server Deployment](./server-deployment.mdx).
 
 ## Did the query run on the GPU? {/* #common-flow */}
 

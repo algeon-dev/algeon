@@ -48,16 +48,6 @@
   background: var(--ifm-color-emphasis-200);
 }
 
-.actions a:last-child {
-  color: var(--ifm-heading-color);
-  text-align: center;
-  white-space: nowrap;
-}
-
-.actions a:last-child::after {
-  content: ' →';
-}
-
 .actions a:focus-visible {
   outline: 2px solid var(--ifm-link-color);
   outline-offset: 4px;

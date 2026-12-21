@@ -20,7 +20,6 @@ import styles from '@site/src/css/homepage.module.css';
 <div className={styles.actions}>
   <Link className="button button--primary" to="/integration">Run your first query</Link>
   <Link className="button button--outline button--secondary" to="/reference/algorithms">See supported algorithms</Link>
-  <Link to="/build/from-source">Build from source</Link>
 </div>
 
 </div>
@@ -84,17 +83,6 @@ See the [demo datasets](./guides/datasets/index.mdx) for worked examples and
 | Graph analysis | [`cugraph_*`](./cugraph/overview.mdx) | Graph traversal, centrality, community detection, components, similarity, core structure, and ForceAtlas2 layout. |
 | Vector analysis | [`cuvs_*`](./cuvs/overview.mdx) | Exact and approximate kNN, pairwise distances, per-row top-k, KMeans, and PCA over vector columns. |
 | Machine learning | [`cuml_*`](./cuml/overview.mdx) | Fit models within a query, or score features with a pretrained XGBoost, LightGBM, or Treelite forest. |
-
-## Build and run {/* #start-exploring */}
-
-The server and embedded Rust application require Linux and an NVIDIA GPU.
-A Flight SQL client can run on a separate machine.
-
-- [Run PageRank in Docker](./integration/flight-sql-server.mdx) or
-  [connect to an existing server](./integration/flight-sql-server.mdx#connect-with-adbc).
-- [Query Parquet in Rust](./integration/rust-and-datafusion.mdx#quickstart) and read the execution report.
-- [Build the server](./build/overview.md#run-as-a-flight-sql-server) or
-  [the full workspace](./build/overview.md) from source.
 
 ## DataFusion integration {/* #how-it-fits-into-datafusion */}
 
