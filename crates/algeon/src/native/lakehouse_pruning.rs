@@ -4,7 +4,7 @@ mod object_store;
 #[cfg(test)]
 mod product_path_tests;
 
-use std::{cmp::Ordering, mem, ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
 use arrow::datatypes::DataType;
 use bytes::Bytes;
@@ -17,11 +17,7 @@ use datafusion::{
             async_reader::AsyncFileReader,
         },
         errors::{ParquetError, Result as ParquetResult},
-        file::{
-            metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData},
-            statistics::Statistics,
-        },
-        schema::types::SchemaDescriptor,
+        file::metadata::{ParquetMetaData, ParquetMetaDataReader},
     },
 };
 use futures::{FutureExt, TryStreamExt, future::BoxFuture};
@@ -33,9 +29,7 @@ use query_planning::{
         LakehouseFooterPruningOptions, LakehouseFooterPruningResolver, LocalParquetRowGroupSelection,
         optimize_lakehouse_footer_pruning,
     },
-    parquet_stats::{
-        integer_statistics_range, leaf_column_chunk, leaf_column_statistics, row_group_i64_range_for_root_column,
-    },
+    parquet_stats::row_group_i64_range_for_root_column,
     plan::{NodeId, QueryPlan},
     policy::PlanningPolicy,
     source::{LocalParquetSource, SourceColumnRef},
@@ -45,10 +39,7 @@ use self::object_store::{
     FooterObjectStoreRegistry, foreign_error_diagnostic, object_error_context, object_store_file,
     object_store_pruning_error, stable_log_field,
 };
-use super::pruning::{
-    and_may_satisfy, float_range_may_satisfy, in_list_may_satisfy, is_not_null_may_satisfy, is_null_may_satisfy,
-    or_may_satisfy, ordered_range_may_satisfy, range_comparison_from_binary_op,
-};
+use super::pruning::{ColumnComparison, PruningLiteral, RowGroupPruningExpr, value_preserving_pruning_cast};
 use crate::{
     error::{Error, Result},
     native::table_format_pruning_policy::TableFormatPruningPolicy,
@@ -189,7 +180,7 @@ async fn static_reader_predicate_row_group_selections(
     object_stores: &mut FooterObjectStoreRegistry<'_>,
     source_node_id: NodeId,
     source: &LocalParquetSource,
-    predicate: &StaticRowGroupPruningExpr,
+    predicate: &RowGroupPruningExpr,
 ) -> std::result::Result<Vec<LocalParquetRowGroupSelection>, String> {
     let mut selections = Vec::with_capacity(source.files.len());
     for file in &source.files {
@@ -223,9 +214,7 @@ async fn static_reader_predicate_row_group_selections(
             let Some(row_group) = metadata.row_groups().get(row_group_index) else {
                 return Err("static_reader_predicate_row_group_out_of_range".to_string());
             };
-            if static_row_group_may_satisfy_expr(row_group, metadata.file_metadata().schema_descr(), predicate)
-                .unwrap_or(true)
-            {
+            if predicate.may_match(row_group, metadata.file_metadata().schema_descr()) {
                 row_groups.push(row_group_index);
             }
         }
@@ -235,47 +224,20 @@ async fn static_reader_predicate_row_group_selections(
 }
 
 #[derive(Debug, Clone)]
-enum StaticRowGroupPruningExpr {
-    Atom(StaticRowGroupPruningAtom),
-    And(Box<StaticRowGroupPruningExpr>, Box<StaticRowGroupPruningExpr>),
-    Or(Box<StaticRowGroupPruningExpr>, Box<StaticRowGroupPruningExpr>),
-}
-
-#[derive(Debug, Clone)]
-enum StaticRowGroupPruningAtom {
-    Comparison { column_index: usize, op: BinaryOp, literal: StaticPruningLiteral },
-    InList { column_index: usize, literals: Vec<StaticPruningLiteral> },
-    IsNull { column_index: usize },
-    IsNotNull { column_index: usize },
-}
-
-#[derive(Debug, Clone)]
-enum StaticPruningLiteral {
-    Int64(i64),
-    Decimal128(i128),
-    Float64(f64),
-    Bytes(Vec<u8>),
-}
-
-#[derive(Debug, Clone)]
 struct StaticPruningColumn {
     column_index: usize,
     data_type: DataType,
 }
 
-fn static_row_group_pruning_expr(source: &LocalParquetSource, expr: &Expr) -> Option<StaticRowGroupPruningExpr> {
+fn static_row_group_pruning_expr(source: &LocalParquetSource, expr: &Expr) -> Option<RowGroupPruningExpr> {
     match expr {
         Expr::IsNull(expr) => {
             let column = static_pruning_column(source, expr)?;
-            Some(StaticRowGroupPruningExpr::Atom(StaticRowGroupPruningAtom::IsNull {
-                column_index: column.column_index,
-            }))
+            Some(RowGroupPruningExpr::IsNull { column_index: column.column_index })
         },
         Expr::IsNotNull(expr) => {
             let column = static_pruning_column(source, expr)?;
-            Some(StaticRowGroupPruningExpr::Atom(StaticRowGroupPruningAtom::IsNotNull {
-                column_index: column.column_index,
-            }))
+            Some(RowGroupPruningExpr::IsNotNull { column_index: column.column_index })
         },
         Expr::InList { expr, list, negated: false } => {
             let column = static_pruning_column(source, expr)?;
@@ -286,33 +248,27 @@ fn static_row_group_pruning_expr(source: &LocalParquetSource, expr: &Expr) -> Op
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()?;
-            Some(StaticRowGroupPruningExpr::Atom(StaticRowGroupPruningAtom::InList {
-                column_index: column.column_index,
-                literals,
-            }))
+            Some(RowGroupPruningExpr::in_list(column.column_index, Some(literals)))
         },
         Expr::InList { negated: true, .. } => None,
-        Expr::Binary { left, op: BinaryOp::And, right, .. } => static_pruning_conjunction(source, left, right),
-        Expr::Binary { left, op: BinaryOp::Or, right, .. } => {
-            let left = static_row_group_pruning_expr(source, left)?;
-            let right = static_row_group_pruning_expr(source, right)?;
-            Some(StaticRowGroupPruningExpr::Or(Box::new(left), Box::new(right)))
-        },
+        Expr::Binary { left, op: BinaryOp::And, right, .. } => RowGroupPruningExpr::conjunction(
+            static_row_group_pruning_expr(source, left),
+            static_row_group_pruning_expr(source, right),
+        ),
+        Expr::Binary { left, op: BinaryOp::Or, right, .. } => RowGroupPruningExpr::disjunction(
+            static_row_group_pruning_expr(source, left),
+            static_row_group_pruning_expr(source, right),
+        ),
         Expr::Binary { left, op, right, .. } => {
-            if let Some((column, literal, op)) = static_column_literal_predicate(source, left, *op, right) {
-                return Some(StaticRowGroupPruningExpr::Atom(StaticRowGroupPruningAtom::Comparison {
-                    column_index: column.column_index,
-                    op,
-                    literal: static_pruning_literal(literal, &column.data_type)?,
-                }));
-            }
-            let inverted_op = invert_static_comparison_operator(*op)?;
-            let (column, literal, op) = static_column_literal_predicate(source, right, inverted_op, left)?;
-            Some(StaticRowGroupPruningExpr::Atom(StaticRowGroupPruningAtom::Comparison {
-                column_index: column.column_index,
-                op,
-                literal: static_pruning_literal(literal, &column.data_type)?,
-            }))
+            let op = static_column_comparison(*op)?;
+            let (column, literal, op) = match (left.as_ref(), right.as_ref()) {
+                (column, Expr::Literal(literal)) => (column, literal, op),
+                (Expr::Literal(literal), column) => (column, literal, op.inverted()),
+                _ => return None,
+            };
+            let column = static_pruning_column(source, column)?;
+            let literal = static_pruning_literal(literal, &column.data_type);
+            Some(RowGroupPruningExpr::comparison(column.column_index, op, literal))
         },
         Expr::Column(_)
         | Expr::Literal(_)
@@ -344,36 +300,10 @@ fn static_row_group_pruning_expr(source: &LocalParquetSource, expr: &Expr) -> Op
     }
 }
 
-fn static_pruning_conjunction(
-    source: &LocalParquetSource,
-    left: &Expr,
-    right: &Expr,
-) -> Option<StaticRowGroupPruningExpr> {
-    match (static_row_group_pruning_expr(source, left), static_row_group_pruning_expr(source, right)) {
-        (Some(left), Some(right)) => Some(StaticRowGroupPruningExpr::And(Box::new(left), Box::new(right))),
-        (Some(expr), None) | (None, Some(expr)) => Some(expr),
-        (None, None) => None,
-    }
-}
-
-fn static_column_literal_predicate<'a>(
-    source: &LocalParquetSource,
-    left: &Expr,
-    op: BinaryOp,
-    right: &'a Expr,
-) -> Option<(StaticPruningColumn, &'a LiteralValue, BinaryOp)> {
-    let column = static_pruning_column(source, left)?;
-    let Expr::Literal(literal) = right else {
-        return None;
-    };
-    matches!(op, BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq)
-        .then_some((column, literal, op))
-}
-
 fn static_pruning_column(source: &LocalParquetSource, expr: &Expr) -> Option<StaticPruningColumn> {
     if let Expr::Cast { expr, target_type } = expr {
         let column = static_pruning_column(source, expr)?;
-        if static_order_preserving_pruning_cast(&column.data_type, target_type) {
+        if value_preserving_pruning_cast(&column.data_type, target_type) {
             return Some(StaticPruningColumn { data_type: target_type.clone(), ..column });
         }
         return None;
@@ -388,62 +318,41 @@ fn static_pruning_column(source: &LocalParquetSource, expr: &Expr) -> Option<Sta
     Some(StaticPruningColumn { column_index, data_type })
 }
 
-fn static_order_preserving_pruning_cast(source_type: &DataType, target_type: &DataType) -> bool {
-    source_type == target_type
-        || static_signed_integer_rank(source_type)
-            .zip(static_signed_integer_rank(target_type))
-            .is_some_and(|(source, target)| source <= target)
-}
-
-fn static_signed_integer_rank(data_type: &DataType) -> Option<u8> {
-    match data_type {
-        DataType::Int8 => Some(0),
-        DataType::Int16 => Some(1),
-        DataType::Int32 => Some(2),
-        DataType::Int64 => Some(3),
-        _ => None,
-    }
-}
-
-fn invert_static_comparison_operator(op: BinaryOp) -> Option<BinaryOp> {
+fn static_column_comparison(op: BinaryOp) -> Option<ColumnComparison> {
     match op {
-        BinaryOp::Eq => Some(BinaryOp::Eq),
-        BinaryOp::Lt => Some(BinaryOp::Gt),
-        BinaryOp::LtEq => Some(BinaryOp::GtEq),
-        BinaryOp::Gt => Some(BinaryOp::Lt),
-        BinaryOp::GtEq => Some(BinaryOp::LtEq),
+        BinaryOp::Eq => Some(ColumnComparison::Eq),
+        BinaryOp::NotEq => Some(ColumnComparison::NotEq),
+        BinaryOp::Lt => Some(ColumnComparison::Lt),
+        BinaryOp::LtEq => Some(ColumnComparison::LtEq),
+        BinaryOp::Gt => Some(ColumnComparison::Gt),
+        BinaryOp::GtEq => Some(ColumnComparison::GtEq),
         _ => None,
     }
 }
 
-fn static_pruning_literal(value: &LiteralValue, column_type: &DataType) -> Option<StaticPruningLiteral> {
+fn static_pruning_literal(value: &LiteralValue, column_type: &DataType) -> Option<PruningLiteral> {
     match value {
-        LiteralValue::Int8(value) => Some(StaticPruningLiteral::Int64(i64::from(*value))),
-        LiteralValue::Int16(value) => Some(StaticPruningLiteral::Int64(i64::from(*value))),
-        LiteralValue::Int32(value) => Some(StaticPruningLiteral::Int64(i64::from(*value))),
-        LiteralValue::Int64(value) => Some(StaticPruningLiteral::Int64(*value)),
-        LiteralValue::UInt8(value) => Some(StaticPruningLiteral::Int64(i64::from(*value))),
-        LiteralValue::UInt16(value) => Some(StaticPruningLiteral::Int64(i64::from(*value))),
-        LiteralValue::UInt32(value) => Some(StaticPruningLiteral::Int64(i64::from(*value))),
-        LiteralValue::UInt64(value) => i64::try_from(*value).ok().map(StaticPruningLiteral::Int64),
-        LiteralValue::Date32(value) => Some(StaticPruningLiteral::Int64(i64::from(*value))),
-        LiteralValue::Date64(value) => Some(StaticPruningLiteral::Int64(*value)),
-        LiteralValue::Timestamp { raw, .. } => Some(StaticPruningLiteral::Int64(*raw)),
-        LiteralValue::Float32(value) => Some(StaticPruningLiteral::Float64(f64::from(*value))),
-        LiteralValue::Float64(value) => Some(StaticPruningLiteral::Float64(*value)),
-        LiteralValue::Decimal128 { raw, scale, .. } => match column_type {
-            DataType::Decimal128(_, column_scale) => {
-                rescale_decimal_raw(*raw, *scale, *column_scale).map(StaticPruningLiteral::Decimal128)
-            },
-            _ => None,
-        },
+        LiteralValue::Boolean(value) => Some(PruningLiteral::Boolean(*value)),
+        LiteralValue::Int8(value) => Some(PruningLiteral::integer(*value)),
+        LiteralValue::Int16(value) => Some(PruningLiteral::integer(*value)),
+        LiteralValue::Int32(value) => Some(PruningLiteral::integer(*value)),
+        LiteralValue::Int64(value) => Some(PruningLiteral::integer(*value)),
+        LiteralValue::UInt8(value) => Some(PruningLiteral::integer(*value)),
+        LiteralValue::UInt16(value) => Some(PruningLiteral::integer(*value)),
+        LiteralValue::UInt32(value) => Some(PruningLiteral::integer(*value)),
+        LiteralValue::UInt64(value) => Some(PruningLiteral::integer(*value)),
+        LiteralValue::Date32(raw) => Some(PruningLiteral::temporal(*raw, value.data_type())),
+        LiteralValue::Date64(raw) => Some(PruningLiteral::temporal(*raw, value.data_type())),
+        LiteralValue::Timestamp { raw, .. } => Some(PruningLiteral::temporal(*raw, value.data_type())),
+        LiteralValue::Float32(value) => Some(PruningLiteral::Float64(f64::from(*value))),
+        LiteralValue::Float64(value) => Some(PruningLiteral::Float64(*value)),
+        LiteralValue::Decimal128 { raw, scale, .. } => Some(PruningLiteral::Exact { raw: *raw, scale: *scale }),
         LiteralValue::Utf8(value) | LiteralValue::LargeUtf8(value)
             if matches!(column_type, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) =>
         {
-            Some(StaticPruningLiteral::Bytes(value.as_bytes().to_vec()))
+            Some(PruningLiteral::Bytes(value.as_bytes().to_vec()))
         },
-        LiteralValue::Boolean(_)
-        | LiteralValue::Utf8(_)
+        LiteralValue::Utf8(_)
         | LiteralValue::LargeUtf8(_)
         | LiteralValue::Time32 { .. }
         | LiteralValue::Time64 { .. }
@@ -451,154 +360,6 @@ fn static_pruning_literal(value: &LiteralValue, column_type: &DataType) -> Optio
         | LiteralValue::IntervalMonthDayNano { .. }
         | LiteralValue::Null(_) => None,
     }
-}
-
-fn rescale_decimal_raw(raw: i128, source_scale: i8, target_scale: i8) -> Option<i128> {
-    match target_scale.cmp(&source_scale) {
-        Ordering::Equal => Some(raw),
-        Ordering::Greater => {
-            let factor = decimal_scale_factor(target_scale.checked_sub(source_scale)?)?;
-            raw.checked_mul(factor)
-        },
-        Ordering::Less => {
-            let factor = decimal_scale_factor(source_scale.checked_sub(target_scale)?)?;
-            (raw % factor == 0).then_some(raw / factor)
-        },
-    }
-}
-
-fn decimal_scale_factor(scale_delta: i8) -> Option<i128> {
-    let scale_delta = u32::try_from(scale_delta).ok()?;
-    10_i128.checked_pow(scale_delta)
-}
-
-fn static_row_group_may_satisfy_expr(
-    row_group: &RowGroupMetaData,
-    schema: &SchemaDescriptor,
-    expr: &StaticRowGroupPruningExpr,
-) -> Option<bool> {
-    match expr {
-        StaticRowGroupPruningExpr::Atom(atom) => static_row_group_may_satisfy_atom(row_group, schema, atom),
-        StaticRowGroupPruningExpr::And(left, right) => {
-            let left = static_row_group_may_satisfy_expr(row_group, schema, left);
-            let right = static_row_group_may_satisfy_expr(row_group, schema, right);
-            Some(and_may_satisfy(left, right))
-        },
-        StaticRowGroupPruningExpr::Or(left, right) => {
-            let left = static_row_group_may_satisfy_expr(row_group, schema, left);
-            let right = static_row_group_may_satisfy_expr(row_group, schema, right);
-            Some(or_may_satisfy(left, right))
-        },
-    }
-}
-
-fn static_row_group_may_satisfy_atom(
-    row_group: &RowGroupMetaData,
-    schema: &SchemaDescriptor,
-    atom: &StaticRowGroupPruningAtom,
-) -> Option<bool> {
-    match atom {
-        StaticRowGroupPruningAtom::Comparison { column_index, op, literal } => {
-            let column = leaf_column_chunk(row_group, schema, *column_index)?;
-            static_row_group_may_satisfy_comparison(column, *op, literal)
-        },
-        StaticRowGroupPruningAtom::InList { column_index, literals } => {
-            let column = leaf_column_chunk(row_group, schema, *column_index)?;
-            static_row_group_may_satisfy_in_list(column, literals)
-        },
-        StaticRowGroupPruningAtom::IsNull { column_index } => {
-            let statistics = leaf_column_statistics(row_group, schema, *column_index)?;
-            is_null_may_satisfy(statistics)
-        },
-        StaticRowGroupPruningAtom::IsNotNull { column_index } => {
-            let statistics = leaf_column_statistics(row_group, schema, *column_index)?;
-            let row_count = u64::try_from(row_group.num_rows()).ok()?;
-            is_not_null_may_satisfy(statistics, row_count)
-        },
-    }
-}
-
-fn static_row_group_may_satisfy_in_list(
-    column: &ColumnChunkMetaData,
-    literals: &[StaticPruningLiteral],
-) -> Option<bool> {
-    in_list_may_satisfy(literals, |literal| static_row_group_may_satisfy_comparison(column, BinaryOp::Eq, literal))
-}
-
-fn static_row_group_may_satisfy_comparison(
-    column: &ColumnChunkMetaData,
-    op: BinaryOp,
-    literal: &StaticPruningLiteral,
-) -> Option<bool> {
-    let statistics = column.statistics()?;
-    let comparison = range_comparison_from_binary_op(op);
-    match statistics {
-        Statistics::Int32(_) | Statistics::Int64(_) => {
-            let range = integer_statistics_range(column)?;
-            static_integer_or_decimal_literal(literal)
-                .map(|literal| ordered_range_may_satisfy(range.min, range.max, comparison, literal))
-        },
-        Statistics::Float(stats) => {
-            let min = f64::from(*stats.min_opt()?);
-            let max = f64::from(*stats.max_opt()?);
-            let StaticPruningLiteral::Float64(literal) = literal else {
-                return None;
-            };
-            Some(float_range_may_satisfy(min, max, comparison, *literal))
-        },
-        Statistics::Double(stats) => {
-            let min = *stats.min_opt()?;
-            let max = *stats.max_opt()?;
-            let StaticPruningLiteral::Float64(literal) = literal else {
-                return None;
-            };
-            Some(float_range_may_satisfy(min, max, comparison, *literal))
-        },
-        Statistics::ByteArray(stats) => {
-            let min = stats.min_opt()?.data();
-            let max = stats.max_opt()?.data();
-            match literal {
-                StaticPruningLiteral::Bytes(literal) => {
-                    Some(ordered_range_may_satisfy(min, max, comparison, literal.as_slice()))
-                },
-                StaticPruningLiteral::Decimal128(literal) => {
-                    let min = decimal_i128_from_be_bytes(min)?;
-                    let max = decimal_i128_from_be_bytes(max)?;
-                    Some(ordered_range_may_satisfy(min, max, comparison, *literal))
-                },
-                StaticPruningLiteral::Int64(_) | StaticPruningLiteral::Float64(_) => None,
-            }
-        },
-        Statistics::FixedLenByteArray(stats) => {
-            let min = stats.min_opt()?.data();
-            let max = stats.max_opt()?.data();
-            let StaticPruningLiteral::Decimal128(literal) = literal else {
-                return None;
-            };
-            let min = decimal_i128_from_be_bytes(min)?;
-            let max = decimal_i128_from_be_bytes(max)?;
-            Some(ordered_range_may_satisfy(min, max, comparison, *literal))
-        },
-        _ => None,
-    }
-}
-
-fn static_integer_or_decimal_literal(literal: &StaticPruningLiteral) -> Option<i128> {
-    match literal {
-        StaticPruningLiteral::Int64(value) => Some(i128::from(*value)),
-        StaticPruningLiteral::Decimal128(value) => Some(*value),
-        StaticPruningLiteral::Float64(_) | StaticPruningLiteral::Bytes(_) => None,
-    }
-}
-
-fn decimal_i128_from_be_bytes(bytes: &[u8]) -> Option<i128> {
-    if bytes.is_empty() || bytes.len() > mem::size_of::<i128>() {
-        return None;
-    }
-    let sign_extension = if bytes[0] & 0x80 == 0 { 0x00 } else { 0xff };
-    let mut value = [sign_extension; mem::size_of::<i128>()];
-    value[mem::size_of::<i128>() - bytes.len()..].copy_from_slice(bytes);
-    Some(i128::from_be_bytes(value))
 }
 
 async fn derive_dimension_key_filter(
@@ -806,25 +567,14 @@ mod tests {
         object_store::memory,
         parquet::{
             arrow::ArrowWriter,
-            data_type::FixedLenByteArray,
             file::{
                 properties::WriterProperties,
                 reader::{FileReader, SerializedFileReader},
             },
         },
     };
-    use parquet::{file::metadata::ColumnChunkMetaData, schema::parser::parse_message_type};
 
     use super::{object_store::stable_hash_hex, *};
-
-    fn column_chunk_with_statistics(schema_body: &str, statistics: Statistics) -> ColumnChunkMetaData {
-        let parquet_type = parse_message_type(schema_body).expect("test Parquet schema should parse");
-        let schema = Arc::new(SchemaDescriptor::new(Arc::new(parquet_type)));
-        ColumnChunkMetaData::builder(Arc::clone(&schema.columns()[0]))
-            .set_statistics(statistics)
-            .build()
-            .expect("test column metadata should build")
-    }
 
     #[derive(Debug)]
     struct TestSourceError {
@@ -921,73 +671,6 @@ mod tests {
     }
 
     #[test]
-    fn static_pruning_literal_rescales_decimal128_to_column_scale() {
-        let literal = LiteralValue::Decimal128 { raw: 5, precision: 15, scale: 2 };
-
-        let pruning_literal = static_pruning_literal(&literal, &DataType::Decimal128(15, 3))
-            .expect("decimal literal should be rescaled for finer column scale");
-
-        assert!(matches!(pruning_literal, StaticPruningLiteral::Decimal128(50)));
-        assert!(matches!(
-            static_pruning_literal(&literal, &DataType::Decimal128(15, 2)),
-            Some(StaticPruningLiteral::Decimal128(5))
-        ));
-        assert!(static_pruning_literal(&literal, &DataType::Decimal128(15, 1)).is_none());
-    }
-
-    #[test]
-    fn static_row_group_comparison_uses_decimal128_literals_against_int64_stats() {
-        let column = column_chunk_with_statistics(
-            "message schema { required int64 k; }",
-            Statistics::int64(Some(5), Some(7), None, Some(0), false),
-        );
-
-        assert_eq!(
-            static_row_group_may_satisfy_comparison(&column, BinaryOp::Eq, &StaticPruningLiteral::Decimal128(6)),
-            Some(true)
-        );
-        assert_eq!(
-            static_row_group_may_satisfy_comparison(&column, BinaryOp::Eq, &StaticPruningLiteral::Decimal128(8)),
-            Some(false)
-        );
-        assert_eq!(
-            static_row_group_may_satisfy_comparison(&column, BinaryOp::Lt, &StaticPruningLiteral::Decimal128(5)),
-            Some(false)
-        );
-        assert_eq!(
-            static_row_group_may_satisfy_comparison(&column, BinaryOp::GtEq, &StaticPruningLiteral::Decimal128(7)),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn static_row_group_comparison_uses_decimal128_literals_against_fixed_len_byte_array_stats() {
-        let column = column_chunk_with_statistics(
-            "message schema { required fixed_len_byte_array(16) k; }",
-            Statistics::fixed_len_byte_array(
-                Some(FixedLenByteArray::from((-10_i128).to_be_bytes().to_vec())),
-                Some(FixedLenByteArray::from(10_i128.to_be_bytes().to_vec())),
-                None,
-                Some(0),
-                false,
-            ),
-        );
-
-        assert_eq!(
-            static_row_group_may_satisfy_comparison(&column, BinaryOp::Eq, &StaticPruningLiteral::Decimal128(0)),
-            Some(true)
-        );
-        assert_eq!(
-            static_row_group_may_satisfy_comparison(&column, BinaryOp::Lt, &StaticPruningLiteral::Decimal128(-10)),
-            Some(false)
-        );
-        assert_eq!(
-            static_row_group_may_satisfy_comparison(&column, BinaryOp::Gt, &StaticPruningLiteral::Decimal128(10)),
-            Some(false)
-        );
-    }
-
-    #[test]
     fn static_row_group_comparison_decodes_unsigned_uint32_statistics_as_unsigned() {
         let dir = unique_test_dir("lakehouse-static-uint32");
         fs::create_dir_all(&dir).expect("temporary lakehouse pruning directory should be created");
@@ -998,12 +681,12 @@ mod tests {
         assert_eq!(metadata.num_row_groups(), 1);
         let schema = metadata.file_metadata().schema_descr();
 
-        let predicate = StaticRowGroupPruningExpr::Atom(StaticRowGroupPruningAtom::Comparison {
+        let predicate = RowGroupPruningExpr::Comparison {
             column_index: 0,
-            op: BinaryOp::Eq,
-            literal: StaticPruningLiteral::Int64(3_000_000_000),
-        });
-        assert_eq!(static_row_group_may_satisfy_expr(metadata.row_group(0), schema, &predicate), Some(true));
+            op: ColumnComparison::Eq,
+            literal: PruningLiteral::integer(3_000_000_000_i64),
+        };
+        assert!(predicate.may_match(metadata.row_group(0), schema));
 
         assert_eq!(row_group_key_ranges(metadata, 0, &[0]), vec![Some(KeyRange { min: 100, max: 3_000_000_000 })]);
 
@@ -1020,15 +703,15 @@ mod tests {
         let metadata = reader.metadata();
         assert_eq!(metadata.num_row_groups(), 2);
 
-        let predicate = StaticRowGroupPruningExpr::Atom(StaticRowGroupPruningAtom::Comparison {
+        let predicate = RowGroupPruningExpr::Comparison {
             column_index: 1,
-            op: BinaryOp::Eq,
-            literal: StaticPruningLiteral::Int64(5),
-        });
+            op: ColumnComparison::Eq,
+            literal: PruningLiteral::integer(5),
+        };
         let schema = metadata.file_metadata().schema_descr();
 
-        assert_eq!(static_row_group_may_satisfy_expr(metadata.row_group(0), schema, &predicate), Some(false));
-        assert_eq!(static_row_group_may_satisfy_expr(metadata.row_group(1), schema, &predicate), Some(true));
+        assert!(!predicate.may_match(metadata.row_group(0), schema));
+        assert!(predicate.may_match(metadata.row_group(1), schema));
 
         fs::remove_dir_all(dir).expect("temporary lakehouse pruning directory should be removable");
     }
@@ -1057,14 +740,14 @@ mod tests {
         write_nested_key_parquet(&path);
         let reader = SerializedFileReader::try_from(path.as_path()).expect("test parquet file should be readable");
         let metadata = reader.metadata();
-        let predicate = StaticRowGroupPruningExpr::Atom(StaticRowGroupPruningAtom::Comparison {
+        let predicate = RowGroupPruningExpr::Comparison {
             column_index: 0,
-            op: BinaryOp::Eq,
-            literal: StaticPruningLiteral::Int64(5),
-        });
+            op: ColumnComparison::Eq,
+            literal: PruningLiteral::integer(5),
+        };
         let schema = metadata.file_metadata().schema_descr();
 
-        assert_eq!(static_row_group_may_satisfy_expr(metadata.row_group(0), schema, &predicate), None);
+        assert!(predicate.may_match(metadata.row_group(0), schema));
         assert_eq!(row_group_key_ranges(metadata, 0, &[0, 1]), vec![None, None]);
 
         fs::remove_dir_all(dir).expect("temporary lakehouse pruning directory should be removable");

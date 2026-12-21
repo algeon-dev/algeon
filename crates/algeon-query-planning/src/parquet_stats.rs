@@ -126,10 +126,15 @@ pub struct IntegerStatisticsRange {
 }
 
 /// Decodes Int32/Int64 Parquet statistics into an inclusive range, reading
-/// unsigned-sorted columns as unsigned. Other physical types return `None`.
+/// unsigned-sorted columns as unsigned. Other physical types return `None`, as
+/// do unsigned columns whose footer has only the deprecated `min`/`max`
+/// fields, which writers ordered as signed values.
 pub fn integer_statistics_range(column: &ColumnChunkMetaData) -> Option<IntegerStatisticsRange> {
     let statistics = column.statistics()?;
     let unsigned = column.column_descr().sort_order() == SortOrder::UNSIGNED;
+    if unsigned && statistics.is_min_max_deprecated() {
+        return None;
+    }
     match statistics {
         Statistics::Int32(stats) => {
             let min = *stats.min_opt()?;

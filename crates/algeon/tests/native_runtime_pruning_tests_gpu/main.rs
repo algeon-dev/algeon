@@ -69,6 +69,7 @@ mod tpch_session;
 mod checked_operation_rewrites;
 mod datafusion_exec;
 mod fixtures;
+mod row_group_statistics;
 mod scalar_expressions;
 mod sql;
 mod support;

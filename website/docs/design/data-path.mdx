@@ -30,6 +30,20 @@ filters reduce row groups before decompression. Footer pruning of `s3://` source
 is an embedded-session setting, `NativeExecutionConfig::with_lakehouse_footer_pruning`;
 Flight SQL server sessions do not expose object-store pruning options.
 
+Planning-time row-group pruning keeps a row group whose statistics are missing
+or incomparable and still prunes the other groups in the scan. A group whose
+null count equals its row count is skipped by comparisons, `IN` and
+`IS NOT NULL`; a group with no recorded null count is not treated as all null.
+Statistics are compared for signed and unsigned integers (including `UInt64`
+above the signed maximum), Boolean columns (`paid` and `NOT paid`), decimals,
+floats, strings, dates and timestamps without a time zone. A decimal literal is
+compared at the scale the file stores, and a literal with no exact form at that
+scale, such as `100.005` against two decimals, keeps the group. Dates and
+timestamps are compared only when the table declares the unit the file stores.
+The deprecated
+`min` and `max` footer fields are not used for strings, byte-array decimals or
+unsigned integers.
+
 Source-read observations report `pruning_input_row_groups`,
 `row_groups_after_stats_filter` and `row_groups_after_bloom_filter` when the
 reader supplies pruning evidence. Compare these counts with `output_rows`
