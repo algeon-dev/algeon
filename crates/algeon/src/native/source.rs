@@ -408,19 +408,20 @@ fn with_file_excluded_rows(
 ) -> Result<NativeLocalParquetFile, CapabilityReason> {
     let invalid = || CapabilityReason::NativeSourceRowSelection;
     // Execution maps positions through the decoded groups, so they are named.
-    let group_count = native_file.row_group_rows.as_ref().ok_or_else(invalid)?.len();
+    let rows = native_file.row_group_rows.as_mut().ok_or_else(invalid)?;
+    let mut start = 0_u64;
+    let mut starts = Vec::with_capacity(rows.len());
+    for count in rows.iter() {
+        starts.push(start);
+        start = start.checked_add(*count).ok_or_else(invalid)?;
+    }
+    if excluded.bitmap().max().is_some_and(|max| max >= start) {
+        return Err(invalid());
+    }
+    let group_count = rows.len();
     let selected = native_file.row_groups.get_or_insert_with(|| (0..group_count).collect()).clone();
     if column_requirements.read_columns.is_empty() {
         let rows = native_file.row_group_rows.as_mut().ok_or_else(invalid)?;
-        let mut start = 0_u64;
-        let mut starts = Vec::with_capacity(rows.len());
-        for count in rows.iter() {
-            starts.push(start);
-            start = start.checked_add(*count).ok_or_else(invalid)?;
-        }
-        if excluded.end() > start {
-            return Err(invalid());
-        }
         for group in selected {
             let (Some(&start), Some(count)) = (starts.get(group), rows.get_mut(group)) else {
                 return Err(invalid());

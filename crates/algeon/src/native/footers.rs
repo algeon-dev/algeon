@@ -123,11 +123,12 @@ impl FooterCache {
         }
     }
 
-    /// The session cache's footer of `object`. DataFusion keys the cache by
-    /// the path inside the store, without the bucket, and validates an entry
-    /// by size and modification time; an entry whose e_tag or version differs
-    /// from the object's is also refused.
-    fn session_footer(&self, object: &ObjectMeta) -> Option<Arc<ParquetMetaData>> {
+    /// The session cache's footer of `object` from `store_url`. DataFusion
+    /// keys the cache by the path inside the store, without the bucket, and
+    /// validates an entry by size and modification time; an entry whose e_tag
+    /// or version differs from the object's, or whose recorded origin belongs
+    /// to another store URL or path, is refused.
+    fn session_footer(&self, store_url: &ObjectStoreUrl, object: &ObjectMeta) -> Option<Arc<ParquetMetaData>> {
         let entry = self.session.as_ref()?.get(&object.location)?;
         let same_identity = |cached: &Option<String>, current: &Option<String>| match (cached, current) {
             (Some(cached), Some(current)) => cached == current,
@@ -139,8 +140,14 @@ impl FooterCache {
         {
             return None;
         }
-        let footer = entry.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>()?;
-        Some(Arc::clone(footer.parquet_metadata()))
+        let footer =
+            Arc::clone(entry.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>()?.parquet_metadata());
+        let canonical = canonical_store_url(store_url);
+        FOOTER_ORIGINS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .matches_if_recorded(&footer, &canonical, &object.location)
+            .then_some(footer)
     }
 
     /// The footer of the local file at `path`, which the store names
@@ -157,7 +164,7 @@ impl FooterCache {
             e_tag: None,
             version: None,
         };
-        if let Some(footer) = self.session_footer(&on_disk) {
+        if let Some(footer) = self.session_footer(&ObjectStoreUrl::local_filesystem(), &on_disk) {
             return Ok(footer);
         }
         let key = FooterKey { path: path.to_path_buf(), size: file_metadata.len(), modified };
@@ -271,7 +278,7 @@ pub(crate) fn object_parquet_footer(
         };
         return footer.map_err(|_error| FooterUnavailable::Local);
     }
-    cache.and_then(|cache| cache.session_footer(object)).ok_or(FooterUnavailable::RemoteNotCached)
+    cache.and_then(|cache| cache.session_footer(object_store_url, object)).ok_or(FooterUnavailable::RemoteNotCached)
 }
 
 /// Number of origin records kept before dead ones are swept; the sweep then
@@ -315,6 +322,26 @@ impl FooterOrigins {
             .get(&footer_address(footer))
             .is_some_and(|origin| origin.store_url == *store_url && origin.path == *path)
     }
+
+    fn matches_if_recorded(
+        &self,
+        footer: &Arc<ParquetMetaData>,
+        store_url: &ObjectStoreUrl,
+        path: &ObjectStorePath,
+    ) -> bool {
+        self.records
+            .get(&footer_address(footer))
+            .is_none_or(|origin| origin.store_url == *store_url && origin.path == *path)
+    }
+}
+
+fn canonical_store_url(store_url: &ObjectStoreUrl) -> ObjectStoreUrl {
+    let raw = store_url.as_str();
+    let normalized = raw
+        .strip_prefix("s3a://")
+        .or_else(|| raw.strip_prefix("s3n://"))
+        .and_then(|rest| ObjectStoreUrl::parse(format!("s3://{rest}")).ok());
+    normalized.unwrap_or_else(|| store_url.clone())
 }
 
 fn footer_address(footer: &Arc<ParquetMetaData>) -> usize {
@@ -333,7 +360,8 @@ pub fn cache_remote_parquet_footer(
     object: ObjectMeta,
     footer: Arc<ParquetMetaData>,
 ) {
-    FOOTER_ORIGINS.lock().unwrap_or_else(PoisonError::into_inner).record(&footer, store_url, &object.location);
+    let canonical = canonical_store_url(store_url);
+    FOOTER_ORIGINS.lock().unwrap_or_else(PoisonError::into_inner).record(&footer, &canonical, &object.location);
     let location = object.location.clone();
     cache.put(&location, CachedFileMetadataEntry::new(object, Arc::new(CachedParquetMetaData::new(footer))));
 }
@@ -356,10 +384,11 @@ pub fn cached_remote_parquet_footer(
         return None;
     }
     let footer = Arc::clone(entry.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>()?.parquet_metadata());
+    let canonical = canonical_store_url(store_url);
     FOOTER_ORIGINS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .read_from(&footer, store_url, path)
+        .read_from(&footer, &canonical, path)
         .then_some((entry.meta, footer))
 }
 
@@ -547,5 +576,21 @@ mod tests {
         assert_eq!(max_value(&served), max_value(&footer_b));
         assert_ne!(max_value(&served), max_value(&footer_a));
         assert!(cached_remote_parquet_footer(cache.as_ref(), &url_a, &location, None).is_none());
+
+        // `s3a://` and `s3n://` normalize to `s3://` for origin matching.
+        let url_b_s3a = ObjectStoreUrl::parse("s3a://b").unwrap();
+        assert!(cached_remote_parquet_footer(cache.as_ref(), &url_b_s3a, &location, Some(object_b.size)).is_some());
+
+        // `object_parquet_footer` also checks recorded origins so a footer
+        // cached for bucket b cannot answer for bucket a even with matching
+        // path, size, last_modified and empty e_tag.
+        let _scope = FooterScope::join(Arc::new(FooterCache::for_scope(Some(Arc::clone(&cache)))));
+        let matching_meta = ObjectMeta { e_tag: None, version: None, ..object_b.clone() };
+        assert!(object_parquet_footer(&url_b, &matching_meta).is_ok());
+        assert_eq!(
+            object_parquet_footer(&url_a, &matching_meta).unwrap_err(),
+            FooterUnavailable::RemoteNotCached,
+            "object_parquet_footer must refuse a footer recorded for another bucket"
+        );
     }
 }

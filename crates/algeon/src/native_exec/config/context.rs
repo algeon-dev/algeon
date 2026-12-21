@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use datafusion::{
     execution::{cache::cache_manager::FileMetadataCache, object_store::ObjectStoreUrl},
-    object_store::path::Path as ObjectPath,
+    object_store::path as object_store_path,
 };
 use query_planning::error::{QueryError, Result as QueryEngineResult};
 
@@ -172,7 +172,7 @@ fn install_session_parquet_footer_lookup(context: &ExecutionContext, cache: Arc<
 /// The store URL and in-store path of a remote `s3://` URI. `s3a://` and
 /// `s3n://` map to the `s3://` bucket URL, as the Iceberg provider registers
 /// its footers.
-fn remote_uri_object(uri: &str) -> Option<(ObjectStoreUrl, ObjectPath)> {
+fn remote_uri_object(uri: &str) -> Option<(ObjectStoreUrl, object_store_path::Path)> {
     let (scheme, rest) = uri.split_once("://")?;
     if !matches!(scheme, "s3" | "s3a" | "s3n") {
         return None;
@@ -182,5 +182,5 @@ fn remote_uri_object(uri: &str) -> Option<(ObjectStoreUrl, ObjectPath)> {
         return None;
     }
     let store_url = ObjectStoreUrl::parse(format!("s3://{bucket}")).ok()?;
-    Some((store_url, ObjectPath::parse(key.trim_start_matches('/')).ok()?))
+    Some((store_url, object_store_path::Path::parse(key.trim_start_matches('/')).ok()?))
 }

@@ -87,9 +87,9 @@ impl ExcludedRows {
         self.rows.len()
     }
 
-    /// One past the last excluded row position.
+    /// One past the last excluded row position, saturating at `u64::MAX`.
     pub fn end(&self) -> u64 {
-        self.rows.max().map_or(0, |max| max + 1)
+        self.rows.max().map_or(0, |max| max.saturating_add(1))
     }
 
     /// Number of excluded rows within `rows`.
@@ -182,5 +182,13 @@ mod tests {
         assert_eq!(ranges, bitmap);
         assert_eq!(ranges.digest_hex(), bitmap.digest_hex());
         assert_ne!(ranges.digest_hex(), other.digest_hex());
+    }
+
+    #[test]
+    fn end_saturates_at_u64_max() {
+        let mut bitmap = RoaringTreemap::new();
+        bitmap.insert(u64::MAX);
+        let rows = ExcludedRows::from_bitmap(bitmap).expect("non-empty");
+        assert_eq!(rows.end(), u64::MAX);
     }
 }

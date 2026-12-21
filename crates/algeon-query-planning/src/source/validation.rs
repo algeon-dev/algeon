@@ -257,7 +257,7 @@ fn validate_excluded_rows(source: &LocalParquetSource) -> Result<()> {
             (Some(_), Some(rows)) => rows.iter().try_fold(0u64, |total, rows| total.checked_add(*rows)),
             _ => None,
         };
-        if rows.is_none_or(|rows| excluded.end() > rows) {
+        if rows.is_none_or(|rows| excluded.bitmap().max().is_some_and(|max| max >= rows)) {
             return Err(invalid(
                 "excluded_rows_outside_row_groups",
                 "local parquet excluded rows require selected row groups whose footer row counts cover them",

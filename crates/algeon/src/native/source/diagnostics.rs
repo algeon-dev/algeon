@@ -7,10 +7,11 @@ use datafusion::{
     physical_plan::filter::FilterExec,
 };
 use query_planning::source::{
-    ByteRangeDisposition as NativeByteRangeDisposition, PartitionColumnDisposition as NativePartitionColumnDisposition,
-    PredicateDisposition as NativePredicateDisposition, RejectedSourceFeature as NativeRejectedSourceFeature,
-    ScanLimitDisposition as NativeScanLimitDisposition, SchemaMappingDisposition as NativeSchemaMappingDisposition,
-    SourceDiagnostics as NativeSourceDiagnostics, ZeroColumnCountDisposition as NativeZeroColumnCountDisposition,
+    ByteRangeDisposition as NativeByteRangeDisposition, ExcludedRows,
+    PartitionColumnDisposition as NativePartitionColumnDisposition, PredicateDisposition as NativePredicateDisposition,
+    RejectedSourceFeature as NativeRejectedSourceFeature, ScanLimitDisposition as NativeScanLimitDisposition,
+    SchemaMappingDisposition as NativeSchemaMappingDisposition, SourceDiagnostics as NativeSourceDiagnostics,
+    ZeroColumnCountDisposition as NativeZeroColumnCountDisposition,
 };
 
 use super::{
@@ -189,7 +190,11 @@ pub(in crate::native) fn local_parquet_source_diagnostics(
             let explicit = coalesced.iter().any(|file| {
                 file.byte_range_row_groups.is_some() || file.file.extensions.get::<ParquetAccessPlan>().is_some()
             });
-            let pruned = if explicit && coalesced.iter().all(|file| file.selections.is_empty()) {
+            let pruned = if explicit
+                && coalesced
+                    .iter()
+                    .all(|file| file.selections.is_empty() && file.file.extensions.get::<ExcludedRows>().is_none())
+            {
                 None
             } else {
                 metadata_row_group_selections(coalesced, file_scan, parquet_source, filter, &source_schema)

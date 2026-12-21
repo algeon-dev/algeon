@@ -5,8 +5,8 @@ use std::{error::Error as StdError, sync::Arc};
 use datafusion::{
     execution::{object_store::ObjectStoreUrl, runtime_env::RuntimeEnv},
     object_store::{Error as ObjectStoreError, ObjectStore, path::Path as ObjectStorePath},
-    parquet::file::metadata::ParquetMetaData,
 };
+use parquet::file::metadata::ParquetMetaData;
 use query_planning::{plan::NodeId, source::ParquetSourceLocation, util::fnv1a64};
 use query_runtime::object_store_error::{object_store_error_detail, object_store_error_kind};
 

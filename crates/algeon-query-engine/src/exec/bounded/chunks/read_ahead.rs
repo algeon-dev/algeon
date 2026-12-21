@@ -17,7 +17,10 @@
 //! `ExecutionContext::release_read_ahead` (called on any query-cap retry) or
 //! `Drop` joins and discards any pending read.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError, Weak,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use query_planning::error::QueryErrorCode;
 use query_runtime::runtime::ReadAheadRelease;
@@ -60,6 +63,7 @@ struct ReadAheadSlot {
     context: ExecutionContext,
     metrics: ExecutionMetrics,
     state: Mutex<ReadAheadState>,
+    next_attempt: AtomicUsize,
 }
 
 impl ReadAheadSlot {
@@ -110,6 +114,7 @@ impl SourceReadAhead {
             context: context.clone(),
             metrics: execution.metrics().clone(),
             state: Mutex::new(ReadAheadState::default()),
+            next_attempt: AtomicUsize::new(1),
         });
         let registered: Weak<dyn ReadAheadRelease> = Arc::downgrade(&slot) as Weak<dyn ReadAheadRelease>;
         context.register_read_ahead(registered);
@@ -152,19 +157,14 @@ impl SourceReadAhead {
             // Try starting `next_batch` before awaiting `current_read` so two
             // auxiliary permits overlap consecutive remote fetches without
             // counting a skip if only one permit exists. `current_read` has
-            // already left the slot, so a failed start must join it here:
+            // already left the slot, so the guard joins it on error or unwind:
             // neither `release` nor `Drop` can reach it any more.
+            let mut current_guard = DetachedReadGuard { slot: &self.slot, read: Some(current_read) };
             let started_early = match &next_batch {
-                Some(next) => match self.try_start(execution, source, next.clone(), reader_dynamic_filter_count, false)
-                {
-                    Ok(started) => started,
-                    Err(error) => {
-                        current_read.abandon_in(&self.slot.context, &self.slot.metrics);
-                        return Err(error);
-                    },
-                },
+                Some(next) => self.try_start(execution, source, next.clone(), reader_dynamic_filter_count, false)?,
                 None => false,
             };
+            let current_read = current_guard.take();
 
             let output = match current_read.finish() {
                 Ok(output) => output,
@@ -179,8 +179,12 @@ impl SourceReadAhead {
                 },
                 // Any other failure (worker panic, readiness synchronize,
                 // device fault, source I/O, cancellation) is the batch's own
-                // error and keeps its facts.
-                Err(error) => return Err(error),
+                // error and keeps its facts; abandon any early-started next
+                // batch now so it does not hold a permit or VRAM until drop.
+                Err(error) => {
+                    self.abandon_pending();
+                    return Err(error);
+                },
             };
             self.slot.metrics.record_source_read_prefetch_completed();
             if !started_early && let Some(next) = next_batch {
@@ -230,11 +234,12 @@ impl SourceReadAhead {
             budget_boundary: self.budget_boundary,
             reader_dynamic_filter_count,
         };
+        let attempt = self.slot.next_attempt.fetch_add(1, Ordering::Relaxed);
         let spawned = match ScheduledLocalParquetRead::spawn_batch_prefetch(
             execution.context().clone(),
             metrics.clone(),
             read,
-            1,
+            attempt,
         ) {
             Ok(Some(read)) => read,
             Err(error) if error.code() == QueryErrorCode::Cancelled => return Err(error),
@@ -276,6 +281,27 @@ impl SourceReadAhead {
     /// Joins and discards any pending read and stops starting further reads.
     pub(in crate::exec::bounded) fn release(&self) -> bool {
         self.slot.release_pending()
+    }
+}
+
+/// Joins a detached read if `try_start` returns an error or unwinds before
+/// `current_read.finish()` takes ownership of it.
+struct DetachedReadGuard<'a> {
+    slot: &'a ReadAheadSlot,
+    read: Option<ScheduledLocalParquetRead>,
+}
+
+impl DetachedReadGuard<'_> {
+    fn take(&mut self) -> ScheduledLocalParquetRead {
+        self.read.take().expect("detached read guard taken once")
+    }
+}
+
+impl Drop for DetachedReadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(read) = self.read.take() {
+            read.abandon_in(&self.slot.context, &self.slot.metrics);
+        }
     }
 }
 

@@ -140,7 +140,12 @@ fn with_excluded_rows_on_scan(
             };
             let mut file = file.clone();
             if let Some(excluded) = expr.excluded_rows(*ordinal) {
-                file = file.with_extension::<ExcludedRows>(excluded.clone());
+                let merged = match file.extensions.get::<ExcludedRows>() {
+                    Some(existing) => ExcludedRows::from_bitmap(existing.bitmap() | excluded.bitmap())
+                        .expect("union of non-empty excluded row bitmaps is non-empty"),
+                    None => excluded.clone(),
+                };
+                file = file.with_extension::<ExcludedRows>(merged);
             }
             files.push(file);
         }

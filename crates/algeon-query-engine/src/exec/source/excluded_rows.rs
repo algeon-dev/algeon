@@ -13,7 +13,7 @@
 use std::{borrow::Cow, ops::Range, time::Instant};
 
 use cudf::RowMaskSegment;
-use roaring::RoaringTreemap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 
 use super::{
     ExecutionContext, ExecutionMetrics, GpuDataFrame, LocalParquetFile, LocalParquetSource, QueryError, QueryErrorCode,
@@ -39,12 +39,16 @@ pub(super) fn remove_excluded_chunk_rows(
             let file = chunk_file(source, chunk).ok_or_else(|| {
                 invalid("a source chunk does not name a file of its source").with_fact("file_index", chunk.file_index)
             })?;
-            let groups = if chunk.reads_all_row_groups && chunk.row_group_indexes.is_empty() {
-                None
-            } else {
-                Some(Cow::Borrowed(chunk.row_group_indexes.as_slice()))
-            };
-            Ok((file, groups))
+            let row_group_rows = chunk.source_file.row_group_rows.as_deref().or(file.row_group_rows.as_deref());
+            if file.excluded_rows.is_none()
+                && row_group_rows.is_none()
+                && let Some(rows) = chunk.known_row_count
+            {
+                let runs = (rows > 0).then_some(0..rows).into_iter().collect();
+                return Ok(DecodedFileRows { runs, excluded: None });
+            }
+            let groups = if chunk.reads_all_row_groups { None } else { Some(chunk.row_group_indexes.as_slice()) };
+            decoded_file_rows(file, row_group_rows, groups)
         })
         .collect::<Result<Vec<_>>>()?;
     remove_rows(context, segments, frame, metrics)
@@ -58,15 +62,15 @@ pub(super) fn remove_excluded_source_rows(
     frame: GpuDataFrame,
     metrics: &ExecutionMetrics,
 ) -> Result<GpuDataFrame> {
-    if source.files.iter().all(|file| file.excluded_rows.is_none()) {
+    let selected =
+        source.files.iter().filter(|file| !file.row_groups.as_ref().is_some_and(Vec::is_empty)).collect::<Vec<_>>();
+    if selected.iter().all(|file| file.excluded_rows.is_none()) {
         return Ok(frame);
     }
-    let segments = source
-        .files
-        .iter()
-        .filter(|file| !file.row_groups.as_ref().is_some_and(Vec::is_empty))
-        .map(|file| (file, file.row_groups.as_deref().map(Cow::Borrowed)))
-        .collect();
+    let segments = selected
+        .into_iter()
+        .map(|file| decoded_file_rows(file, file.row_group_rows.as_deref(), file.row_groups.as_deref()))
+        .collect::<Result<Vec<_>>>()?;
     remove_rows(context, segments, frame, metrics)
 }
 
@@ -81,17 +85,12 @@ struct DecodedFileRows<'a> {
     excluded: Option<Cow<'a, RoaringTreemap>>,
 }
 
-/// `groups` of `None` reads every row group of the file.
 fn remove_rows(
     context: &ExecutionContext,
-    segments: Vec<(&LocalParquetFile, Option<Cow<'_, [usize]>>)>,
+    segments: Vec<DecodedFileRows<'_>>,
     frame: GpuDataFrame,
     metrics: &ExecutionMetrics,
 ) -> Result<GpuDataFrame> {
-    let segments = segments
-        .into_iter()
-        .map(|(file, groups)| decoded_file_rows(file, groups.as_deref()))
-        .collect::<Result<Vec<_>>>()?;
     let decoded_rows = segments.iter().flat_map(|segment| &segment.runs).map(|run| run.end - run.start).sum::<u64>();
     if decoded_rows != frame.num_rows() as u64 {
         return Err(invalid("decoded rows differ from the footer row counts of the decoded row groups")
@@ -147,11 +146,13 @@ fn remove_rows(
 
 /// Maps `file`'s decoded `groups` to file positions and cuts its bitmap to
 /// them. Consecutive groups form one run.
-fn decoded_file_rows<'a>(file: &'a LocalParquetFile, groups: Option<&[usize]>) -> Result<DecodedFileRows<'a>> {
+fn decoded_file_rows<'a>(
+    file: &'a LocalParquetFile,
+    row_group_rows: Option<&[u64]>,
+    groups: Option<&[usize]>,
+) -> Result<DecodedFileRows<'a>> {
     let file_invalid = |message: &'static str| invalid(message).with_fact("path", parquet_file_path_fact(file));
-    let rows = file
-        .row_group_rows
-        .as_deref()
+    let rows = row_group_rows
         .ok_or_else(|| file_invalid("a source with excluded rows requires footer row counts for every file"))?;
     let mut file_starts = Vec::with_capacity(rows.len());
     let mut file_rows = 0u64;
@@ -183,13 +184,59 @@ fn decoded_file_rows<'a>(file: &'a LocalParquetFile, groups: Option<&[usize]>) -
         if runs.len() == 1 && runs[0] == (0..file_rows) {
             return Some(Cow::Borrowed(bitmap));
         }
-        let mut decoded = RoaringTreemap::new();
-        for run in &runs {
-            decoded.insert_range(run.clone());
-        }
-        Some(Cow::Owned(decoded & bitmap))
+        Some(Cow::Owned(cut_bitmap_to_runs(bitmap, &runs)))
     });
     Ok(DecodedFileRows { runs, excluded })
+}
+
+/// Restricts `bitmap` to positions covered by `runs` without allocating
+/// containers for un-deleted ranges.
+fn cut_bitmap_to_runs(bitmap: &RoaringTreemap, runs: &[Range<u64>]) -> RoaringTreemap {
+    let mut kept_buckets: Vec<(u32, RoaringBitmap)> = Vec::new();
+    for (high, low_bitmap) in bitmap.bitmaps() {
+        let bucket_start = u64::from(high) << 32;
+        let bucket_end = bucket_start | u64::from(u32::MAX);
+        let mut intervals: Vec<(u32, u32)> = Vec::new();
+        for run in runs {
+            if run.start >= run.end || run.end <= bucket_start || run.start > bucket_end {
+                continue;
+            }
+            let lo_start = run.start.saturating_sub(bucket_start) as u32;
+            let lo_end = (run.end - 1).min(bucket_end).saturating_sub(bucket_start) as u32;
+            intervals.push((lo_start, lo_end));
+        }
+        if intervals.is_empty() {
+            continue;
+        }
+        intervals.sort_unstable_by_key(|&(start, _)| start);
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+        for (start, end) in intervals {
+            match merged.last_mut() {
+                Some((_, prev_end)) if start <= prev_end.saturating_add(1) => {
+                    *prev_end = (*prev_end).max(end);
+                },
+                _ => merged.push((start, end)),
+            }
+        }
+        if merged.iter().all(|&(start, end)| low_bitmap.range_cardinality(start..=end) == 0) {
+            continue;
+        }
+        let mut clipped = low_bitmap.clone();
+        if merged[0].0 > 0 {
+            clipped.remove_range(0..merged[0].0);
+        }
+        for pair in merged.windows(2) {
+            clipped.remove_range(pair[0].1 + 1..pair[1].0);
+        }
+        let last_end = merged.last().expect("merged intervals are non-empty").1;
+        if last_end < u32::MAX {
+            clipped.remove_range(last_end + 1..=u32::MAX);
+        }
+        if !clipped.is_empty() {
+            kept_buckets.push((high, clipped));
+        }
+    }
+    RoaringTreemap::from_bitmaps(kept_buckets)
 }
 
 fn invalid(message: &'static str) -> QueryError {
@@ -199,8 +246,9 @@ fn invalid(message: &'static str) -> QueryError {
 #[cfg(test)]
 mod tests {
     use query_planning::source::{ExcludedRows, LocalParquetFile};
+    use roaring::RoaringTreemap;
 
-    use super::decoded_file_rows;
+    use super::{cut_bitmap_to_runs, decoded_file_rows};
 
     /// The example from the plan: groups of 4,096 rows, rows 8,192 and
     /// 12,287 excluded. Reading groups 0 and 2 keeps both in the cut and
@@ -212,16 +260,34 @@ mod tests {
             .with_row_groups(vec![0, 2])
             .with_excluded_rows(ExcludedRows::from_ranges([8192..8193, 12287..12288]).expect("valid ranges"));
 
-        let rows = decoded_file_rows(&file, Some(&[0, 2])).expect("rows");
+        let rows = decoded_file_rows(&file, file.row_group_rows.as_deref(), Some(&[0, 2])).expect("rows");
         assert_eq!(rows.runs, [0..4096, 8192..12288]);
         assert_eq!(rows.excluded.expect("excluded").iter().collect::<Vec<_>>(), [8192, 12287]);
 
-        let rows = decoded_file_rows(&file, Some(&[2, 3])).expect("rows");
+        let rows = decoded_file_rows(&file, file.row_group_rows.as_deref(), Some(&[2, 3])).expect("rows");
         assert_eq!(rows.runs, vec![8192..16384_u64]);
         assert_eq!(rows.excluded.expect("excluded").len(), 2);
 
-        let rows = decoded_file_rows(&file, Some(&[1])).expect("rows");
+        let rows = decoded_file_rows(&file, file.row_group_rows.as_deref(), Some(&[1])).expect("rows");
         assert_eq!(rows.runs, vec![4096..8192_u64]);
         assert!(rows.excluded.is_none());
+
+        // Non-deleted companion files in a mixed batch can supply footer row
+        // counts from chunk planning even when `source.files[i].row_group_rows`
+        // is `None`.
+        let uncached_companion = LocalParquetFile::new("/tmp/companion.parquet");
+        let rows = decoded_file_rows(&uncached_companion, Some(&[100, 200]), Some(&[1])).expect("rows");
+        assert_eq!(rows.runs, vec![100..300_u64]);
+        assert!(rows.excluded.is_none());
+    }
+
+    #[test]
+    fn cut_bitmap_to_runs_handles_multi_bucket_and_non_contiguous_runs() {
+        let bucket = 1_u64 << 32;
+        let bitmap: RoaringTreemap =
+            [0, 5, 10, 15, bucket - 1, bucket, bucket + 5, bucket + 50, 2 * bucket + 7].into_iter().collect();
+        let runs = [bucket - 2..bucket + 6, 4..11, 2 * bucket..2 * bucket + 5];
+        let cut = cut_bitmap_to_runs(&bitmap, &runs);
+        assert_eq!(cut.iter().collect::<Vec<_>>(), [5, 10, bucket - 1, bucket, bucket + 5]);
     }
 }

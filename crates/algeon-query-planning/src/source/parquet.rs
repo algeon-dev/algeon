@@ -715,7 +715,7 @@ impl LocalParquetSource {
     fn has_complete_untransformed_graph_rowset(&self) -> bool {
         self.scan_limit.is_none()
             && self.reader_predicate.is_none()
-            && self.files.iter().all(|file| file.row_groups.is_none())
+            && self.files.iter().all(|file| file.row_groups.is_none() && file.excluded_rows.is_none())
     }
 
     /// Whether diagnostics indicate that direct device read is supported.

@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use parquet::{
+    basic::Repetition,
     file::metadata::ParquetMetaData,
     schema::types::{Type, TypePtr},
 };
@@ -128,17 +129,24 @@ impl RowGroupMetadata {
 /// before a type promotion, so one table's files can fail that check. The
 /// digest covers those fields and the logical type: arrow-rs fills a missing
 /// converted type from the logical type on read, and the logical type keeps
-/// such a file apart from one that wrote only a converted type. Repetition is left out because the reader accepts a column that is
-/// required in one source and optional in another.
+/// such a file apart from one that wrote only a converted type. `REQUIRED` and
+/// `OPTIONAL` share a digest because the reader accepts a column that is
+/// required in one source and optional in another; `REPEATED` stays distinct.
 #[doc(hidden)]
 pub fn parquet_schema_digest(metadata: &ParquetMetaData) -> [u8; 32] {
     fn visit(hasher: &mut blake3::Hasher, node: &TypePtr) {
         let info = node.get_basic_info();
         let name = info.name();
         let id = info.has_id().then(|| info.id());
+        let repeated = info.has_repetition() && info.repetition() == Repetition::REPEATED;
         hasher.update(
-            format!("{}:{name}|{:?}|{:?}|{id:?}|", name.len(), info.converted_type(), info.logical_type_ref())
-                .as_bytes(),
+            format!(
+                "{}:{name}|{:?}|{:?}|{id:?}|{repeated}|",
+                name.len(),
+                info.converted_type(),
+                info.logical_type_ref()
+            )
+            .as_bytes(),
         );
         match node.as_ref() {
             Type::PrimitiveType { physical_type, type_length, scale, precision, .. } => {
