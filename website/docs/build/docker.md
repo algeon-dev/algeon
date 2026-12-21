@@ -6,24 +6,18 @@ description: Run the published Flight SQL server image or package a local build 
 
 # Docker
 
-[Run the published image](#run-the-server) or [build an image](#build-the-image)
-from your checkout and its local RAPIDS libraries. The default feature set
-includes cuGraph, cuVS, cuML and Iceberg.
+[Run the published server](#run-the-server) with cuGraph, cuVS, cuML and
+Iceberg, or [package a local build](#build-your-own-image).
 
 ## Container host requirements
 
-The host needs:
+You need an [x86-64-v3 CPU](./prerequisites.md#cpu-requirement), an NVIDIA
+R580 or newer driver, Docker Engine and the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
+Turing (T4, RTX 20 series) and older GPUs are unsupported.
 
-- a CPU that implements x86-64-v3, as described under
-  [CPU requirement](./prerequisites.md#cpu-requirement);
-- an NVIDIA driver R580 or newer, the first branch that supports CUDA 13;
-- the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
-  which `--gpus all` uses to expose the driver to the container;
-- a GPU supported by the kernel images you bundle.
-
-The [release architecture list](#gpu-architectures) targets the GPUs below.
-It uses `sm_86` kernels for GPUs of compute capability 8.9 because those
-GPUs can run kernels built for a lower minor version of the same major version.
+<details>
+<summary>Check GPU models and compute capabilities</summary>
 
 | Compute capability | Kernel image | GPUs |
 | --- | --- | --- |
@@ -34,253 +28,15 @@ GPUs can run kernels built for a lower minor version of the same major version.
 | 10.0, 10.3 | `sm_100f` | B200, B300 |
 | 12.0 | `sm_120a` | RTX PRO 6000 Blackwell, GeForce RTX 50 series |
 
-Turing GPUs (T4, GeForce RTX 20 series) and older ones are not supported;
-their first GPU query fails with `no kernel image is available for execution
-on the device`. Only compute capability 12.0 has been verified on hardware.
-The other rows follow from the kernel images in the release build and have not
-run on those GPUs.
+Only compute capability 12.0 has been tested on hardware. The other rows
+reflect the bundled kernels.
 
-## Build your own image
-
-:::note[Building an image requires a source build]
-
-Complete [Building from Source](./from-source.md) before following this
-section. `docker/build-image.sh` packages the locally built native libraries.
-It cannot create their cuDF, cuVS, cuML, or cuGraph artifacts itself.
-
-:::
-
-The image build selects `cugraph`, `cuvs`, `cuml` and `iceberg` by default. NVML device
-diagnostics are opt-in through `FEATURES`. A `FEATURES=cuml` payload also
-stages the canonical cuVS runtime dependency.
-
-`docker/build-image.sh` is the single entry point. On the host it builds
-`algeon_server`, stages the binary and the locally built cuDF/RMM libraries
-into `docker/dist`, then adds cuVS, cuGraph, and cuML libraries for the
-selected features. cuGraph always brings its cuVS runtime dependency. When
-`strip` is available it runs `strip --strip-unneeded` on the staged files, so
-they can be smaller than the source install; `NO_STRIP=1` keeps the symbols.
-When `patchelf` is available it rewrites RUNPATHs to `/app/lib` and
-`$ORIGIN`.
-
-The script then checks the staged loader closure with
-`docker/validate-loader-closure.sh`, stages the [license texts](#licenses),
-writes `payload-manifest.json` and `SHA256SUMS`, and runs `docker build` with
-`docker/dist` as the build context. Inside the build, the harvest stage checks
-the manifest and `SHA256SUMS` against the hashes verified on the host and
-every other file against `SHA256SUMS`, rejects a CUDA runtime image older than
-the toolkit that built the payload, reruns the closure check, and copies out
-only the CUDA toolkit libraries the server links or dlopens. The runtime stage
-starts from `ubuntu:24.04`, the OS of the CUDA images, and reruns the closure
-check on the assembled image. The `nvidia/cuda` base images would add only the
-CUDA forward-compatibility libraries, which an R580 or newer driver does not
-need.
-
-## Prerequisites
-
-The default full image expects these root-owned artifacts, plus the matching
-`cudf-build`, `cuvs-build`, `cugraph-build` and `cuml-build` trees, which
-hold the license files of the fetched native dependencies:
-
-```text
-algeon/
-├── target/native/cudf-install/lib/libcudf.so
-├── target/native/cudf-install/lib/librmm.so
-├── target/native/cudf-install/lib/libcudf_rust.so
-├── target/native/cuvs-install/lib/libcuvs.so
-├── target/native/cugraph-install/lib/libcugraph.so
-├── target/native/cuml-install/lib/libcuml.so
-├── target/native/cuml-install/lib/libcuml_rust.so
-├── target/native/cuml-install/lib/libtreelite.so
-└── target/native/cuml-install/lib/libnvforest.so
-```
-
-The cuDF script also installs `libcudf_rust_rmm_interop.so` beside the shim.
-`docker/build-image.sh` stages both automatically. It reads the
-matching install prefixes and build trees under `ALGEON_NATIVE_DIR`; the
-`CUDF_CPP_BUILD_DIR`, `CUVS_CPP_BUILD_DIR`, `CUGRAPH_CMAKE_BUILD_DIR` and
-`CUML_CPP_BUILD_DIR` selectors of the native build scripts move a build tree.
-
-The cuDF-only `FEATURES=''` and `FEATURES=nvml` images omit cuVS, cuML, and
-cuGraph, so they need none of those native artifacts. `nvml` adds GPU
-utilization, NVML framebuffer and device identity diagnostics. It loads
-`libnvidia-ml.so.1` from the driver at run time, and admission never reads it.
-
-`readelf` and `ldd` are required for the loader-closure checks. `patchelf` and
-`strip` (binutils) are recommended. Without `patchelf` the image resolves its
-libraries through `LD_LIBRARY_PATH=/app/lib`. The build records the CUDA
-toolkit release of the `nvcc` found through `CUDA_HOME`, `CUDA_PATH` or
-`PATH`, in that order. The native install prefixes carry no toolkit record,
-so the native libraries are assumed to come from that same toolkit.
-
-Install Docker Engine with the `buildx` plugin and configure GPU containers
-with the
-[NVIDIA Container Toolkit documentation](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
-The Dockerfile needs BuildKit, which Docker 23 and newer use by default, and
-`docker/build-image.sh` checks for `docker buildx` before its Cargo build.
-nerdctl and podman are not supported; their `ps --filter ancestor` and
-HEALTHCHECK handling differ from Docker Engine's.
-The default CUDA runtime image is CUDA 13.2.1. The harvest stage fails when
-the `CUDA_RUNTIME_IMAGE` major differs from the build toolkit's or its minor
-is older. The harvested runtime libraries are minor-version compatible within
-CUDA 13, so the host needs an NVIDIA driver that supports CUDA 13 (R580 or
-newer).
-
-### GPU architectures
-
-The bundled cuDF, cuVS, cuGraph, and cuML libraries contain kernels only for
-the `CMAKE_CUDA_ARCHITECTURES` value they were built with. The default
-`NATIVE` value covers the build host's GPU and nothing else. To package an
-image for other GPUs, choose the architecture list before the first native
-build, as described in
-[Choosing CUDA architectures](./from-source.md#choosing-cuda-architectures),
-and inspect the recorded value with the commands in
-[The architecture contract record](./from-source.md#the-architecture-contract-record).
-`docker/build-image.sh` copies the requested and real values of the cuDF record
-into `payload-manifest.json` and the requested value into the
-`dev.algeon.cuda-architectures` label, and refuses to stage a cuDF install
-without a record.
-
-Export the release architecture list before the first native build to target
-the GPUs in the [host requirements](#container-host-requirements).
-
-```bash
-export CMAKE_CUDA_ARCHITECTURES="80-real;86-real;90a-real;100f-real;120a-real"
-```
-
-## Build the image
-
-From the `algeon` checkout:
-
-```bash
-cd "$ALGEON_ROOT"
-bash docker/build-image.sh
-```
-
-The default image carries the Flight SQL server with cuVS, cuGraph and cuML
-SQL and Iceberg catalogs. An unset `FEATURES` selects that list;
-`FEATURES=''` selects no optional feature and builds the cuDF-only server. Add `nvml` to any list for device
-diagnostics:
-
-```bash
-FEATURES='' bash docker/build-image.sh
-FEATURES=nvml bash docker/build-image.sh
-FEATURES=cugraph,cuml,cuvs,iceberg,nvml bash docker/build-image.sh
-```
-
-The tag is `<version>-<cpu baseline>` for the default feature set, such as
-`algeon-server:0.2.0-x86-64-v3`. The empty feature list appends `-cudf`, and
-any other feature set appends its sorted features joined by `-`. The builds
-above produce `algeon-server:0.2.0-x86-64-v3-cudf`,
-`algeon-server:0.2.0-x86-64-v3-nvml` and
-`algeon-server:0.2.0-x86-64-v3-cugraph-cuml-cuvs-iceberg-nvml`, and leave the
-default image in place. The build record, payload manifest and `dev.algeon.features`
-label record the selected list, which is empty for `FEATURES=''`.
-`IMAGE_REPOSITORY` replaces `algeon-server`. The image labels record the
-version, source revision, whether the worktree had uncommitted changes,
-repository URL, creation time, features, CUDA toolkit release, requested CUDA
-architectures, CPU baseline, and the two base images.
-`dev.algeon.worktree-dirty` is `true` when either the payload build or the
-later image build saw uncommitted tracked changes, and the script then also
-prints a `warning:` line:
-
-```bash
-docker inspect --format '{{json .Config.Labels}}' algeon-server:0.2.0-x86-64-v3
-```
-
-A server built without the `cugraph` feature still installs the cuGraph SQL
-frontend and returns a structured `required_feature_disabled` error when
-cuGraph execution is requested. Set `ALGEON_SERVER_CUGRAPH_ENABLED=false` to
-hide it.
-
-The script always runs its own clean build of `algeon_server`, from an
-isolated working directory and a clean `CARGO_HOME` (an `iceberg` build
-fetches iceberg-rust from GitHub into it), with the fixed target
-triple and `target-cpu=x86-64-v3` from `.config/policies/cpu-packaging.toml`.
-That file also fixes the tool paths `/usr/bin/gcc-14`, `/usr/bin/g++-14`,
-`/usr/bin/ar`, `/usr/bin/cmake` and `/usr/bin/ninja`. The build shell and
-Cargo `[env]` do not apply, so those paths must exist as described in
-[Native build environment](./prerequisites.md#native-build-environment).
-It writes a build record (binary hash, policy fingerprint, features, target
-triple, codegen flags, version, source revision and CUDA toolkit release)
-beside the binary. An ordinary `target/release` build has no such record and
-is not reused. A packaging build with `FEATURES=cugraph,cuml,cuvs,iceberg,nvml`
-typically takes 7 to 8 minutes with a warm native prefix and compiler cache,
-or 3 minutes when built with `FEATURES=nvml`.
-
-`SKIP_CARGO_BUILD=1` re-stages a payload from a previous packaging build only:
-
-```bash
-SKIP_CARGO_BUILD=1 bash docker/build-image.sh
-```
-
-It reuses the artifact only when the recorded build record still agrees, and
-refuses a payload whose recorded source revision differs from the current
-`HEAD`. Re-staging an existing payload takes under a minute.
-`docker/dist/payload-manifest.json` records the staged files, checksums and
-policy fingerprint. The script fails before `docker build` when the staged
-files or `SHA256SUMS` disagree with that manifest. `CPU_PACKAGE_DIST_DIR`
-moves the staging directory, which is also the build context.
-
-What ends up in the image:
-
-| Layer | Source | How it gets in |
-| --- | --- | --- |
-| cuDF, RMM, and cuGraph `.so` | `target/native/cudf-install`, `target/native/cugraph-install` | bundled by `build-image.sh` |
-| cuVS `.so` | `target/native/cuvs-install` | bundled: `libcuvs.so` for any GPU SQL feature, `libcuvs_c.so` for `cuvs` |
-| cuML `.so` | `target/native/cuml-install` | bundled for `cuml`: `libcuml.so`, `libcuml_rust.so`, `libtreelite.so`, `libnvforest.so` |
-| `libcudf_rust*.so` FFI bridges | cudf-sys CMake `OUT_DIR` | bundled by `build-image.sh` |
-| CUDA toolkit (`libcudart`, `libcublas`, `libnvrtc`, and others) | `nvidia/cuda:*-runtime` (`CUDA_RUNTIME_IMAGE`) | harvested in the Dockerfile through `ldd` |
-| License texts | native build trees, Cargo registry, `nvidia/cuda:*-runtime` | `/app/licenses`, see [Licenses](#licenses) |
-| Base OS | `ubuntu:24.04` (`RUNTIME_BASE_IMAGE`) | runtime stage base |
-| `libgomp1`, `tini` | Ubuntu apt | installed in the runtime stage |
-
-The image size depends on the features and the CUDA architecture list, so it
-is measured per build with `docker image ls`.
-
-### Licenses
-
-`/app/licenses` holds the license texts of everything the image bundles.
-`INVENTORY.tsv` lists each component with its version, declared license,
-the staged files that bundle it, and its license files. `FORKS.tsv` names the
-repository and the checked-out commit of each staged cuDF, cuVS, cuGraph or
-cuML submodule, and links to [Fork changes](https://algeon.dev/reference/forks)
-for what the forks change:
-
-| Directory | Contents |
-| --- | --- |
-| `algeon/` | Algeon `LICENSE` and `NOTICE` |
-| `rapids/<layer>/` | `LICENSE` of the cuDF, cuVS, cuGraph or cuML submodule for each staged layer |
-| `native/<layer>/<package>/` | license files of each package that CPM or FetchContent fetched into the layer's build tree, except GoogleTest and rapids-cmake, which never reach a staged library |
-| `rust/<crate>-<version>/` | license files of each crate that `cargo metadata` shows linked into `algeon_server`; a crate that ships none gets the standard text of its declared license, from `docker/license-texts` or, for Apache-2.0, the repository `LICENSE`; MIT and BSD-3-Clause texts name the crate's `cargo metadata` authors as copyright holders, or `the <crate> authors` and its repository when it lists none |
-| `cuda/` | `NGC-DL-CONTAINER-LICENSE` and the copyright file, which holds the CUDA EULA, of each Debian package that ships a harvested CUDA library; `LIBRARIES.tsv` maps each library to its package and license file |
-
-`LIBRARIES.tsv` maps `libnvtx3interop.so.1` to `native/cudf/nvtx3/LICENSE.txt`
-instead of its package's copyright file. NVTX is Apache-2.0 WITH
-LLVM-exception, as the SPDX line of `nvToolsExt.h` in the same package
-states, and the CUDA EULA's list of redistributable files does not name it.
-The Dockerfile keeps such exceptions in one commented table in the harvest
-stage and fails the build when the package stops declaring that license.
-
-The canonical build captures `cargo metadata` beside the binary and binds its
-hash to the build record, so `SKIP_CARGO_BUILD=1` reuses the same crate list.
-Staging fails when a staged library belongs to no listed component, a
-component has no license source, or a staged submodule has modified tracked
-files. The host-staged files are part of
-`payload-manifest.json` and `SHA256SUMS`; the harvest stage fails when a
-harvested CUDA library has no owning package with a copyright file.
-
-:::warning[Build machine versus target host CPU]
-This image targets x86-64-v3. Both the build machine and every target host must
-support that instruction set. Otherwise the binary may terminate with `SIGILL`
-before `main`. See [CPU requirement](./prerequisites.md#cpu-requirement).
-:::
+</details>
 
 ## Run the server
 
-The image starts with the server defaults: GPU 0, authentication disabled,
-and a listener on port 50051 inside the container. Publish the port on host
-loopback only, and mount the directory that holds your Parquet files.
+The server uses GPU 0 and **starts without authentication**. Bind port 50051
+to host loopback only. Mount your Parquet directory read-only.
 
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
@@ -291,20 +47,46 @@ docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
 For a local build, use the [image tag printed by the build script](#build-the-image)
 in these commands.
 
-The image sets `ALGEON_SERVER_BIND=0.0.0.0:50051` because a loopback listener
-inside the container is unreachable through `-p`. The `127.0.0.1:` prefix on
-`-p` keeps the unauthenticated endpoint off other host interfaces. Before
-publishing it more widely, enable
-[authentication](../reference/server-configuration.mdx#authentication) and
-[TLS](../reference/server-configuration.mdx#tls).
+Enable [authentication](../reference/server-configuration.mdx#authentication)
+and [TLS](../reference/server-configuration.mdx#tls) before exposing the port
+beyond `127.0.0.1`.
 
 The server registers top-level Parquet files and directories in `/data` as
 tables. For example, query `events.parquet` as `events`. See
 [data root](../reference/server-configuration.mdx#data-root) for naming rules.
 Omit the mount to start with an empty catalog.
 
-For settings beyond the defaults, mount a TOML file and name it with
-`ALGEON_SERVER_CONFIG_FILE`:
+## Smoke-test Flight SQL
+
+Run the repository client in another terminal. It needs no native libraries.
+Alternatively, [connect with ADBC](../integration/flight-sql-server.mdx#connect-with-adbc).
+
+```bash
+cargo run -p tools -- \
+  flight-sql-query grpc://127.0.0.1:50051 "SELECT 1 AS one"
+```
+
+The query should return one row.
+
+```text
+one
+1
+```
+
+With cuGraph enabled, test PageRank on four vertices.
+
+```bash
+cargo run -p tools -- \
+  flight-sql-query grpc://127.0.0.1:50051 \
+  "SELECT * FROM cugraph_pagerank(edges => (SELECT * FROM (VALUES (1,2),(2,3),(3,1),(3,4)) AS t(src, dst)))"
+```
+
+The result has a `vertex` and a `value` column with one row per vertex.
+
+## Configure the container
+
+Mount a [server configuration](../reference/server-configuration.mdx#complete-example)
+file readable by the container user (UID 1001).
 
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
@@ -314,8 +96,7 @@ docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
   ghcr.io/algeon-dev/algeon-server:latest
 ```
 
-Arguments after the image name go to `algeon_server`. Validate a mounted
-file without starting the server or touching a GPU:
+Check the file without starting the server or using a GPU.
 
 ```bash
 docker run --rm \
@@ -324,25 +105,12 @@ docker run --rm \
   ghcr.io/algeon-dev/algeon-server:latest --check-config
 ```
 
-It prints the effective configuration with the source of each value and exits
-1 on an invalid file. `--version` and `hash-password` work the same way; give
-`hash-password` stdin with `docker run -i`. The
-[command line](../reference/server-configuration.mdx#command-line) reference lists
-the arguments.
+[`--check-config`](../reference/server-configuration.mdx#command-line) prints
+effective settings and exits with status 1 for an invalid file.
 
-The [configuration reference](../reference/server-configuration.mdx#complete-example)
-lists every key. Any scalar key can also be passed as an `ALGEON_SERVER_*`
-variable with `-e`. Because the image's `ALGEON_SERVER_BIND` overrides `bind` in a
-mounted file, the container port is set with
-`-e ALGEON_SERVER_BIND=0.0.0.0:<port>`. The healthcheck reads that variable.
-The image's `ALGEON_SERVER_DATA_ROOT=/data` likewise overrides `[data] root`.
-The server runs as UID 1001 in the container; mounted
-files must be readable by that user.
-
-The top-level Parquet files and directories under `/data` become tables at
-startup, as described under
-[Data root](../reference/server-configuration.mdx#data-root). Other
-table locations are paths inside the container too:
+Environment variables override TOML. The image sets
+`ALGEON_SERVER_BIND=0.0.0.0:50051` and `ALGEON_SERVER_DATA_ROOT=/data`.
+Use `docker run -e` to override either. Use container paths in SQL.
 
 ```sql
 CREATE OR REPLACE EXTERNAL TABLE archived_events
@@ -353,51 +121,110 @@ To register tables at every start, mount a SQL file of DDL statements and
 point [`init_sql`](../reference/server-configuration.mdx#startup-sql) at its
 container path.
 
-Startup is eager: CUDA/RMM admission initializes before the Flight SQL port is
-opened. The server is ready when logs include:
+GPU initialization happens before the port opens. Look for these log lines.
 
 ```text
 query admission controller initialized
 starting Algeon Flight SQL server
 ```
 
-The image has a TCP healthcheck for `ALGEON_SERVER_BIND`:
+Check container health from the host.
 
 ```bash
 docker ps --filter ancestor=ghcr.io/algeon-dev/algeon-server:latest
 ```
 
-On `SIGTERM` the server allows `observability.shutdown_grace_secs`, 30 s by
-default, to finalize runtime artifacts. `docker stop` sends `SIGKILL` after
-10 s unless told otherwise, so stop the container with `docker stop -t 30`, or
-with a timeout longer than a configured `shutdown_grace_secs`.
+Use `docker stop -t 30 <container>` to allow the default 30 seconds for
+shutdown. Increase the timeout if you raise `observability.shutdown_grace_secs`.
 
-## Smoke-test Flight SQL
+## Build your own image
 
-With the container running on `127.0.0.1:50051`, use the repository client.
-It needs only the default `tools` features and no native libraries:
+The [packaging script](https://github.com/algeon-dev/algeon/blob/main/docker/build-image.sh)
+builds the server and bundles local RAPIDS libraries. Follow
+[Building from Source](./from-source.md) first. For a different target GPU,
+[choose architectures](#gpu-architectures) before building.
+
+## Prerequisites
+
+- Use an x86-64-v3 build machine with the [required compiler paths](./prerequisites.md#native-build-environment),
+  Docker BuildKit, `buildx`, `readelf` and `ldd`. Install `patchelf` and
+  `strip` if available. Set `NO_STRIP=1` to keep symbols.
+- Keep native install prefixes and build trees together under `target/native`
+  or `ALGEON_NATIVE_DIR`. Packaging reads license files from the build trees.
+  Both cuGraph and cuML require cuVS. A cuDF-only image needs none of these three.
+- Use the same CUDA toolkit as the native build. The script finds `nvcc` via
+  `CUDA_HOME`, `CUDA_PATH` or `PATH`, in that order. The default runtime is
+  CUDA 13.2.1. Match the toolkit major and use the same or a newer minor.
+- Allow GitHub access for the isolated Cargo build with Iceberg enabled.
+
+### GPU architectures
+
+`NATIVE` targets the build host's GPU. For the [release GPU list](#container-host-requirements),
+export this setting before building any native library. Check the
+[recorded architectures](./from-source.md#the-architecture-contract-record)
+before packaging.
 
 ```bash
-cargo run -p tools -- \
-  flight-sql-query grpc://127.0.0.1:50051 "SELECT 1 AS one"
+export CMAKE_CUDA_ARCHITECTURES="80-real;86-real;90a-real;100f-real;120a-real"
 ```
 
-Expected output:
+## Build the image
 
-```text
-one
-1
-```
-
-For a full-feature image, run PageRank over inline rows:
+Run the packaging script from the checkout.
 
 ```bash
-cargo run -p tools -- \
-  flight-sql-query grpc://127.0.0.1:50051 \
-  "SELECT * FROM cugraph_pagerank(edges => (SELECT * FROM (VALUES (1,2),(2,3),(3,1),(3,4)) AS t(src, dst)))"
+cd "$ALGEON_ROOT"
+bash docker/build-image.sh
 ```
 
-The result has a `vertex` and a `value` column with one row per vertex.
+The default includes cuGraph, cuVS, cuML and Iceberg. For cuDF only, set
+`FEATURES=''`. Add `nvml` for optional device diagnostics.
+
+```bash
+FEATURES='' bash docker/build-image.sh
+FEATURES=nvml bash docker/build-image.sh
+FEATURES=cugraph,cuml,cuvs,iceberg,nvml bash docker/build-image.sh
+```
+
+Use the tag printed by the script. The default looks like
+`algeon-server:0.2.0-x86-64-v3`. Other builds append `-cudf` or the sorted
+feature names. Set `IMAGE_REPOSITORY` to change the repository name.
+Inspect the labels for the revision, features and target GPU architectures.
+
+```bash
+docker inspect --format '{{json .Config.Labels}}' algeon-server:0.2.0-x86-64-v3
+```
+
+A server built without the `cugraph` feature still installs the cuGraph SQL
+frontend and returns a structured `required_feature_disabled` error when
+cuGraph execution is requested. Set `ALGEON_SERVER_CUGRAPH_ENABLED=false` to
+hide it.
+
+To reuse a matching packaging build at the same revision, run the following
+command. An ordinary `target/release` build lacks the required record.
+
+```bash
+SKIP_CARGO_BUILD=1 bash docker/build-image.sh
+```
+
+For details on staging, checksums and library resolution, see
+[the Dockerfile](https://github.com/algeon-dev/algeon/blob/main/docker/Dockerfile)
+and [loader checks](https://github.com/algeon-dev/algeon/blob/main/docker/validate-loader-closure.sh).
+`CPU_PACKAGE_DIST_DIR` overrides the default `docker/dist` staging directory.
+
+### Licenses
+
+See `/app/licenses` in the image for license texts, Algeon's `NOTICE` and
+these inventories.
+
+| File | Contents |
+| --- | --- |
+| `INVENTORY.tsv` | Component versions, declared licenses, bundled files and license paths |
+| `FORKS.tsv` | RAPIDS repositories and commits, with [fork changes](https://algeon.dev/reference/forks) |
+| `cuda/LIBRARIES.tsv` | CUDA libraries and their package or license files, including the NVTX exception |
+
+Packaging fails for missing license sources or modified tracked files in a
+staged submodule. See [license staging](https://github.com/algeon-dev/algeon/blob/main/docker/stage_licenses.py).
 
 ## Publish a release image
 
@@ -414,51 +241,20 @@ bash docker/publish-image.sh --dry-run algeon-server:<version>-x86-64-v3
 bash docker/publish-image.sh algeon-server:<version>-x86-64-v3
 ```
 
-`docker/publish-image.sh` neither rebuilds nor logs in. It refuses an image
-unless `dev.algeon.worktree-dirty` is `false`, the revision label equals the
-commit of tag `v<version>` in the checkout, the features are the shipped
-default list, `dev.algeon.cuda-architectures` equals the release list, and
-both base image labels carry a digest. It also tags and pushes `:latest` when
-`v<version>` is the highest `vX.Y.Z` tag in the checkout by numeric
-comparison, ignoring pre-release tags; for an older release it pushes only
-`:<version>` and says that `:latest` stays. `--dry-run` runs the same checks
-and prints the planned tags; otherwise the script tags and pushes and prints
-the pushed digest. `--repository` replaces `ghcr.io/algeon-dev/algeon-server`.
+Log in before publishing. [The script](https://github.com/algeon-dev/algeon/blob/main/docker/publish-image.sh)
+checks the revision, clean worktree, default features, GPU targets and base
+image digests. Preview tags with `--dry-run`. Only the highest stable version
+also updates `:latest`. Set `--repository` to choose another registry path.
 
 ## Troubleshooting
 
-- The container exits at startup with `no NVIDIA driver is available to this
-  process`: it was started without `--gpus all`, or the host lacks the
-  [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
-- The host driver predates CUDA 13. Install driver R580 or newer. The symptom
-  depends on how the NVIDIA Container Toolkit injects the GPU. With its
-  default runtime hook, `docker run` fails before the server starts with
-  `unsatisfied condition: cuda>=13.0`, from the image's `NVIDIA_REQUIRE_CUDA`.
-  In CDI mode the toolkit ignores `NVIDIA_REQUIRE_*`, so the container starts
-  and the server exits with `cudaGetDeviceCount failed: ...; the NVIDIA driver
-  supports CUDA X.Y and the CUDA runtime is 13.2`, where X.Y is the driver's
-  CUDA version.
-- `docker/build-image.sh` cannot find `libcudf.so`, `librmm.so`, or
-  `libcugraph.so`: finish the source build first, or set `ALGEON_NATIVE_DIR` to
-  the root containing the matching install prefixes.
-- Staging fails with `ldd could not resolve libcugraph.so to a canonical
-  libcuvs.so` (or `libcuml.so`): the installed library's RUNPATH does not name
-  the cuVS prefix it was built against. `scripts/build/build_libcugraph.sh`
-  and `build_libcuml.sh` write that RUNPATH at install time. Rebuild the
-  library with the current scripts, in the order on
-  [Building from Source](./from-source.md#3-build-the-native-stack).
-- The container starts but the first GPU query fails with
-  `cudaErrorNoKernelImageForDevice`: the native libraries were built without
-  the deployment GPU's architecture. Rebuild them as described under
-  [GPU architectures](#gpu-architectures).
-- The harvest stage fails with `the payload was built with CUDA toolkit`:
-  set the `CUDA_RUNTIME_IMAGE` environment variable to an image of the
-  toolkit's CUDA major and the same or a newer minor.
-- Staging fails with `license staging failed`: the message names the build
-  tree, fetched package or crate without a license source, or the staged
-  library without a listed component. Keep the native build trees beside their
-  install prefixes, and add a standard text to `docker/license-texts` for a
-  crate that declares a license there is no text for.
-- A plain `docker build` fails with `missing packaging build args`: the image
-  needs the verified payload and build arguments that `docker/build-image.sh`
-  supplies.
+| Symptom | What to check |
+| --- | --- |
+| No NVIDIA driver | Pass `--gpus all` and install the NVIDIA Container Toolkit. |
+| `cuda>=13.0` or a driver mismatch at `cudaGetDeviceCount` | Upgrade the host driver to R580 or newer. |
+| `cudaErrorNoKernelImageForDevice` | Check the [GPU architectures](#gpu-architectures) used for the native libraries. |
+| Missing RAPIDS library | Check the install prefixes under `ALGEON_NATIVE_DIR`. |
+| `ldd` cannot resolve cuVS | Verify that cuGraph and cuML use the same cuVS prefix and [build order](./from-source.md#3-build-the-native-stack). |
+| Runtime older than the build toolkit | Choose a compatible `CUDA_RUNTIME_IMAGE`. |
+| `license staging failed` | Check the named build tree, crate or library against the [license inventory](#licenses). |
+| `missing packaging build args` | Use `bash docker/build-image.sh` to stage the payload and supply the build arguments. |

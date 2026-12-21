@@ -49,18 +49,21 @@ reads only the top-level validity of the column.
 | `List`, `LargeList`, `FixedSizeList` with any other child | None | No implicit cast of the child type. |
 | `Null` | None | The untyped null column type. |
 
-Native lists use Int32 offsets. Every offset, child length and `rows * D`
-must fit the nonnegative Int32 range. A `LargeList` outside that range is
-rejected. The range bounds one relation or intermediate result, such as a
-UDTF relation argument, a join build side or a sort input: at most
-2,147,483,647 child values per list column, or 1,048,575 rows of a 2048-wide
-`FixedSizeList`. A Parquet scan over a larger file reads it in parts that each
-fit. A result above the limit fails with `size_overflow`, naming the column
-and the row count that fits; filter it, or split it into row ranges combined
-with `UNION ALL`. A single Parquet row group above the limit fails planning,
-and the message gives the row group size to rewrite the file with. Each non-null `FixedSizeList` row holds exactly `D` child
-positions. NaN, infinities, signed zero, root and child nulls, and empty valid
-lists are payload values that carry paths preserve.
+## List column limits
+
+A GPU column can hold at most **2,147,483,647 rows**. For lists, the same
+limit applies to the total number of child elements in each result, including
+intermediate results. At 2,048 elements per row, that gives 1,048,575 rows.
+Offsets and child lengths must fit in a nonnegative `Int32`, even for `LargeList`.
+
+- **`size_overflow`**. Filter the input to the row count in the error,
+  or process ranges separately if the operation allows it.
+- **Oversized Parquet row group**. Scans can split large files. If a single
+  row group exceeds the limit, rewrite the file with the smaller row group
+  size in the planning error.
+
+Each non-null `FixedSizeList` row has exactly `D` positions. Carry operations
+preserve null lists, null elements, empty lists, NaN, infinities and signed zero.
 
 ## UDTF inputs
 
@@ -76,8 +79,8 @@ path. `gpu_describe_function('<udtf>')` returns the contract and
   logical string support. String endpoints share one codebook even when their
   physical types differ, and vertex identity outputs are returned as `Utf8`.
 - Edge weights, when supplied, are `Float32` or `Float64`.
-- `edge_id_col` uses the same numeric domain as the endpoints. String vertex
-  mapping does not support `edge_id_col` or the `include_edge_id*` options.
+- `edge_id` uses the same numeric domain as the endpoints. String vertex
+  mapping does not support `edge_id` or the `include_edge_id*` options.
 
 ### cuVS vector elements
 

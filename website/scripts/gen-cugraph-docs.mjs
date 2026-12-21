@@ -48,6 +48,7 @@ const ALGORITHMS = {
       'api_docs/cugraph_c/centrality/#_CPPv430cugraph_betweenness_centralityPK25cugraph_resource_handle_tP15cugraph_graph_tPK39cugraph_type_erased_device_array_view_t6bool_t6bool_t6bool_tPP27cugraph_centrality_result_tPP15cugraph_error_t',
   },
   cugraph_bfs: {
+    purpose: 'Find the fewest hops from one or more starting vertices, or return a path to a single target.',
     family: 'traversal',
     officialApi: 'C API',
     officialPath:
@@ -72,6 +73,7 @@ const ALGORITHMS = {
       'api_docs/cugraph_c/graph/#_CPPv415cugraph_degreesPK25cugraph_resource_handle_tP15cugraph_graph_tPK39cugraph_type_erased_device_array_view_t6bool_tPP24cugraph_degrees_result_tPP15cugraph_error_t',
   },
   cugraph_ecg: {
+    purpose: 'Combine several randomized Louvain runs to find communities that recur across runs.',
     family: 'community',
     officialApi: 'C API',
     officialPath:
@@ -96,6 +98,7 @@ const ALGORITHMS = {
       'api_docs/cugraph_c/layout/#_CPPv420cugraph_force_atlas2PK25cugraph_resource_handle_tP19cugraph_rng_state_tP15cugraph_graph_tiP39cugraph_type_erased_device_array_view_tP39cugraph_type_erased_device_array_view_tP39cugraph_type_erased_device_array_view_t6bool_t6bool_t6bool_tP39cugraph_type_erased_device_array_view_tP39cugraph_type_erased_device_array_view_tddd6bool_tdd6bool_tdP39cugraph_type_erased_device_array_view_tP39cugraph_type_erased_device_array_view_tP39cugraph_type_erased_device_array_view_tP39cugraph_type_erased_device_array_view_t6bool_t6bool_tPP23cugraph_layout_result_tPP15cugraph_error_t',
   },
   cugraph_hits: {
+    purpose: 'Score hubs and authorities. Good hubs link to strong authorities, and strong authorities attract links from good hubs.',
     family: 'centrality',
     officialApi: 'C API',
     officialPath:
@@ -126,6 +129,7 @@ const ALGORITHMS = {
       'api_docs/cugraph_c/core/#_CPPv414cugraph_k_corePK25cugraph_resource_handle_tP15cugraph_graph_t6size_t28cugraph_k_core_degree_type_tPK21cugraph_core_result_t6bool_tPP23cugraph_k_core_result_tPP15cugraph_error_t',
   },
   cugraph_leiden: {
+    purpose: 'Find communities whose members are connected to each other by paths within the community.',
     family: 'community',
     officialApi: 'C API',
     officialPath:
@@ -156,12 +160,14 @@ const ALGORITHMS = {
       'api_docs/cugraph_c/similarity/#_CPPv428cugraph_overlap_coefficientsPK25cugraph_resource_handle_tP15cugraph_graph_tPK22cugraph_vertex_pairs_t6bool_t6bool_tPP27cugraph_similarity_result_tPP15cugraph_error_t',
   },
   cugraph_pagerank: {
+    purpose: 'Rank vertices by how often a random walk visits them, with occasional restarts.',
     family: 'centrality',
     officialApi: 'C API',
     officialPath:
       'api_docs/cugraph_c/centrality/#_CPPv416cugraph_pagerankPK25cugraph_resource_handle_tP15cugraph_graph_tPK39cugraph_type_erased_device_array_view_tPK39cugraph_type_erased_device_array_view_tPK39cugraph_type_erased_device_array_view_tPK39cugraph_type_erased_device_array_view_tdd6size_t6bool_tPP27cugraph_centrality_result_tPP15cugraph_error_t',
   },
   cugraph_personalized_pagerank: {
+    purpose: 'Rank vertices with PageRank, restarting the walk more often at the vertices you weight most.',
     family: 'centrality',
     officialApi: 'C API',
     officialPath:
@@ -174,12 +180,14 @@ const ALGORITHMS = {
       'api_docs/cugraph_c/similarity/#_CPPv429cugraph_sorensen_coefficientsPK25cugraph_resource_handle_tP15cugraph_graph_tPK22cugraph_vertex_pairs_t6bool_t6bool_tPP27cugraph_similarity_result_tPP15cugraph_error_t',
   },
   cugraph_spectral_modularity_maximization: {
+    purpose: 'Group vertices with k-means on graph Laplacian eigenvectors. It does not maximize modularity directly.',
     family: 'community',
     officialApi: 'C API',
     officialPath:
       'api_docs/cugraph_c/community/#_CPPv440cugraph_spectral_modularity_maximizationPK25cugraph_resource_handle_tP19cugraph_rng_state_tP15cugraph_graph_t6size_t6size_tdidi6bool_tPP27cugraph_clustering_result_tPP15cugraph_error_t',
   },
   cugraph_sssp: {
+    purpose: 'Find the shortest paths from one vertex. Each edge costs its weight, or 1 if you omit the weight column.',
     family: 'traversal',
     officialApi: 'C API',
     officialPath:
@@ -521,14 +529,6 @@ function descriptorValueOptions(spec) {
     }));
 }
 
-function renderInputs(spec) {
-  return [
-    `Every relation is a named parenthesized ${code('SELECT')} subquery. The required ${code('edges')} role uses canonical ${code('src')} and ${code('dst')} columns. Every role, its canonical columns, and their accepted Arrow types are listed under [Relation arguments](#relation-arguments). Metadata validation resolves registered tables named in its JSON request.`,
-    '',
-    `The vertex-ID types this UDTF accepts, the numeric types a per-call codebook maps to native ids, and its string-key limits are listed in [Vertex ID support](../../graph-options.mdx#vertex-id-support-by-udtf); the concrete call-specific schema comes from ${code(vertexIdContract(spec).call_specific_authority)}.`,
-  ].join('\n');
-}
-
 function renderTypeList(types) {
   return types.map(type => code(type)).join(', ');
 }
@@ -550,20 +550,18 @@ function logicalStringSideInputLimitations(spec, contract) {
 
 
 function renderLimitations(spec) {
-  const limitations = spec.limitations.filter(limitation => !limitation.startsWith('dry-run'));
+  const limitations = spec.limitations.filter(limitation => !limitation.startsWith('dry-run') && !limitation.startsWith('descriptor option schema'));
   return limitations.map(limitation => `- ${prose(docsText(limitation))}`).join('\n');
 }
 
 function renderGraphOptionsNote(spec) {
   const directed = spec.options_schema.properties?.directed;
-  const link = '[Graph Construction Options](../../graph-options.mdx)';
+  const link = '[Graph options](../../graph-options.mdx)';
   if (directed?.enum?.length === 1 && directed.enum[0] === false) {
-    return `This UDTF requires ${code('directed=false')} (undirected/symmetric graph). All other graph construction options follow the shared defaults documented in ${link}.`;
+    return `Requires an undirected graph (${code('directed=false')}). ${link}`;
   }
-  if (directed?.default === false) {
-    return `This UDTF builds an undirected graph by default (${code('directed=false')}). All other graph construction options follow the shared defaults documented in ${link}.`;
-  }
-  return `Graph construction follows the shared defaults (${code('directed=true')}, renumbering, ${code('python_cugraph')} policy) documented in ${link}.`;
+  const value = directed?.default === false ? 'directed=false' : 'directed=true';
+  return `Defaults to ${code(value)}. ${link}`;
 }
 
 function renderRelationColumns(role) {
@@ -583,46 +581,47 @@ function renderRelationColumns(role) {
 
 function renderDomainRules(spec) {
   const contract = vertexIdContract(spec);
-  const supportsLogicalStrings = contract.logical_string_endpoint_types.length > 0;
-  const fieldsOfType = type => spec.relation_roles.flatMap(role => role.fields
-    .filter(field => field.type === type)
-    .map(field => ({ role: role.name, field: field.name })));
-  const sideVertexRoles = [...new Set(fieldsOfType('vertex_id')
-    .filter(({ role }) => role !== 'edges')
-    .map(({ role }) => role))];
-  const rules = [];
-  if (sideVertexRoles.length > 0) {
-    const domain = supportsLogicalStrings
-      ? `the integer type of ${code('src')} and ${code('dst')}, or any listed string type when the endpoints are strings`
-      : `the integer type of ${code('src')} and ${code('dst')}`;
-    rules.push(`Vertex columns of ${sideVertexRoles.map(code).join(', ')} must use the same vertex domain as ${code('edges')}: ${domain}.`);
-  }
-  if (fieldsOfType('integer_edge_id').length > 0) {
-    rules.push(`Every ${code('edge_id')} column must have the integer type of ${code('src')} and ${code('dst')}${supportsLogicalStrings ? '; string-keyed graphs accept no edge IDs' : ''}.`);
+  const hasEdgeIds = spec.relation_roles.some(role => role.fields.some(field => field.type === 'integer_edge_id'));
+  const rules = [hasEdgeIds
+    ? 'Use one integer type for all vertex and edge IDs.'
+    : 'Use one integer type for all vertex IDs.'];
+  if (contract.logical_string_endpoint_types.length) {
+    rules.push(hasEdgeIds && !contract.edge_id_supported_for_logical_string
+      ? 'For string vertices, mix the listed string types as needed and omit edge IDs.'
+      : 'For string vertices, you can mix the listed string types.');
   }
   return rules.join(' ');
 }
 
-function renderArguments(spec) {
-  const relationFields = spec.relation_roles.map(role => [
-    code(role.name),
-    role.required === false ? 'no' : 'yes',
-    renderRelationColumns(role),
-    cell(docsText(role.description)),
-  ]);
-  const domainRules = renderDomainRules(spec);
-  const valueOptions = descriptorValueOptions(spec);
-  const optionSections = [
-    '### Relation arguments',
+function renderInputs(spec) {
+  const [edges, ...others] = spec.relation_roles;
+  return [
+    '<span id="relation-arguments" />',
     '',
-    table(['Argument', 'Required', 'Columns', 'Description'], relationFields),
-    ...(domainRules ? ['', domainRules] : []),
-  ];
-  if (Object.keys(valueOptions).length > 0) {
-    optionSections.push('', '### Named value arguments', '', optionTable(valueOptions));
-  }
-  optionSections.push('', '### Graph construction options', '', renderGraphOptionsNote(spec));
-  return optionSections.join('\n');
+    'Select these columns in `edges`. See [vertex ID limits](../../graph-options.mdx#vertex-id-support-by-udtf).',
+    '',
+    table(['Column', 'Required', 'Type', 'Use'], edges.fields.map(field => [
+      code(field.name), field.required ? 'yes' : 'no', renderTypeList(field.data_types), cell(field.description),
+    ])),
+    ...(others.length ? [
+      '',
+      table(['Input', 'Required', 'Columns', 'Description'], others.map(role => [
+        code(role.name), role.required === false ? 'no' : 'yes', renderRelationColumns(role), cell(docsText(role.description)),
+      ])),
+    ] : []),
+    '',
+    renderDomainRules(spec),
+  ].join('\n');
+}
+
+function renderArguments(spec) {
+  const options = descriptorValueOptions(spec);
+  return [
+    ...(Object.keys(options).length ? ['<span id="named-value-arguments" />', '', optionTable(options), ''] : []),
+    '<span id="graph-construction-options" />',
+    '',
+    renderGraphOptionsNote(spec),
+  ].join('\n');
 }
 
 function renderSchemas(spec) {
@@ -639,7 +638,6 @@ function renderSchemas(spec) {
       code(field.name), code(field.data_type), field.nullable ? 'yes' : 'no', cell(descriptions[field.name]),
     ]));
   });
-  blocks.push('These are generic descriptor schemas. Run [`gpu_validate_call`](../../../reference/gpu-udtf-catalog.mdx) to get the concrete, table-specific output schema.');
   return blocks.join('\n\n');
 }
 
@@ -655,23 +653,8 @@ function firstExample(spec) {
 function quickstartPrerequisite(spec, example) {
   const edges = example.call.relations?.edges?.table;
   if (typeof edges !== 'string' || edges.length === 0) throw new Error(`${spec.function_name}: example call names no edges table`);
-  const edgeRole = spec.relation_roles.find(role => role.name === 'edges');
-  const edgeColumns = (edgeRole?.fields || []).map(field => field.name);
-  let sentence = `The call below supplies ${code('edges')} from registered relation ${code(edges)} with canonical ${code('src')} and ${code('dst')} columns`;
-  if (edgeColumns.includes('weight')) sentence += ` and may include ${code('weight')}`;
-  const sideInputs = [];
-  for (const role of spec.relation_roles.filter(role => role.name !== 'edges')) {
-    const tableName = example.call.relations?.[role.name]?.table;
-    if (typeof tableName !== 'string') continue;
-    const columns = (role.fields || []).map(field => field.name);
-    sideInputs.push(`${code(tableName)} (the ${code(role.name)} relation${columns.length ? ` with columns ${columns.map(code).join(', ')}` : ''})`);
-  }
-  if (sideInputs.length > 0) sentence += `, plus the registered relation${sideInputs.length > 1 ? 's' : ''} ${sideInputs.join(' and ')}`;
-  const options = example.call.options || {};
-  if (options.source_vertex !== undefined && options.source_vertex !== null) {
-    sentence += `, and starts from source vertex ${code(JSON.stringify(options.source_vertex))}`;
-  }
-  return `${sentence}.`;
+  const tables = Object.values(example.call.relations).map(relation => code(relation.table));
+  return `Register ${tables.join(' and ')} before running this query.`;
 }
 
 function renderPage(spec) {
@@ -692,7 +675,8 @@ function renderPage(spec) {
     spec: documentationSpec,
     title,
     slug: `/cugraph/udtfs/${spec.function_name}`,
-    reference: `Official cuGraph reference: [${documentation.officialApi}](${officialDocsUrl})`,
+    purpose: documentation.purpose,
+    reference: `[cuGraph ${documentation.officialApi}](${officialDocsUrl})`,
     quickstart: {
       prerequisite: quickstartPrerequisite(spec, example),
       sql: formatFunctionQuickstartSql(example.execution_sql),
@@ -714,7 +698,7 @@ function renderCheatsheet(specs) {
       return [
         `[${cell(displayName(spec))}](./udtfs/${spec.family}/${spec.function_name}.mdx)`,
         cell(FAMILIES[spec.family].label),
-        cell(docsText(spec.summary)),
+        cell(documentation.purpose ?? docsText(spec.summary)),
         `[${cell(documentation.officialApi)}](${OFFICIAL_DOCS_ROOT}${documentation.officialPath})`,
       ];
     })),
@@ -742,13 +726,16 @@ function renderVertexIdSupport(specs) {
     '',
     '## Vertex ID support by UDTF',
     '',
-    'This matrix is generated from each UDTF descriptor’s structured `edges.vertex_id_contract`. It is the authoritative overview of numeric endpoint inputs, the numeric types a per-call codebook maps to native ids, logical string endpoint inputs, canonical string output, the native vertex id type, and side-input limitations.',
+    'Use matching `Int32` or `Int64` endpoints, or mix `Utf8`, `LargeUtf8` and `Utf8View` for string vertices. String results use `Utf8`. Omit edge IDs and edge-ID filters for string graphs.',
     '',
-    'Logical string input means any `Utf8`, `LargeUtf8`, or `Utf8View` edge endpoint. The physical string types may be mixed within one graph call. Vertex-identity outputs use the declared canonical string type. A per-call codebook maps string vertices, and numeric vertices the native graph cannot index, to dense native ids and decodes results back to the input vertex type.',
+    '<details>',
+    '<summary>Check ID types and restrictions for each algorithm</summary>',
     '',
     table(['UDTF', 'Numeric endpoint types', 'Numeric types mapped by codebook', 'Logical string endpoint types', 'Canonical string output', 'Native vertex id type', 'Logical side-input limitation'], rows),
     '',
-    'Use `gpu_describe_function` for the full descriptor and `gpu_validate_call` for the concrete call-specific schema and side-input validation.',
+    '</details>',
+    '',
+    'Check the output columns for your tables with [`gpu_validate_call`](../reference/gpu-udtf-catalog.mdx).',
   ].join('\n');
 }
 

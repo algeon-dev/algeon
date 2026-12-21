@@ -2,21 +2,21 @@
 sidebar_position: 2
 slug: /design/native-lowering
 title: From SQL to a GPU plan
-description: "Translate a DataFusion physical plan into GPU work while preserving its ordering and partition contracts."
+description: Follow a grouped sum from SQL to GPU tasks and check which parts of the plan will run on the GPU.
 ---
 
 import {PlanTranslation, PlanSelection} from '@site/src/components/design/GuideDiagrams';
 
 # From SQL to a GPU plan
 
-DataFusion partitions input streams for CPU execution. Algeon's adapter
-translates supported parts of the physical plan into a native intermediate
-representation (IR) and replaces those subtrees with GPU execution wrappers.
+DataFusion decides how to compute a SQL result. Algeon then checks which
+parts of that physical plan it can translate into GPU operations. This
+translation is called **lowering**.
 
 ## Walk through a grouped aggregate {/* #translate-the-work */}
 
-Consider `orders` registered from local Parquet files, with `customer_id`
-stored as `Int32`, `amount` as `Int64` cents and `status` as UTF-8 strings:
+How much has each customer paid? Suppose `orders` is a Parquet table with
+integer customer IDs, amounts in cents and a text status.
 
 ```sql
 SELECT customer_id, SUM(amount) AS total
@@ -25,136 +25,57 @@ WHERE status = 'paid'
 GROUP BY customer_id;
 ```
 
+With several input partitions, DataFusion can sum each partition separately,
+then combine the totals for each customer. Algeon translates both stages into
+one grouped sum. The GPU can still process the input in chunks.
+
 <PlanTranslation />
 
-The plan represents a distributed aggregate with a separate row filter.
-Select an operator to display its native IR representation and observation fields.
+## Select an execution path {/* #selection-fallback-and-mixed-execution */}
 
-<details>
-<summary>Compare the physical tree, native IR and final DataFusion wrapper</summary>
+Algeon first tries to translate the whole query. If an operator is
+unsupported, it can try smaller parts of the plan, called **fragments**.
+The [execution mode](../integration/execution-modes.mdx) determines which
+plans the client can run.
 
-The relevant DataFusion operator parameters are shown below. `P` is the
-physical plan's hash partition count. Input data flows from the leaf upward.
+| Mode | Where the work runs |
+| --- | --- |
+| `native_required` (default) | Reject the plan if any DataFusion CPU operators remain. |
+| `native_preferred` | Allow GPU, mixed or CPU plans. Each CPU boundary uses host Arrow batches. |
+| `functions_only` | Run relational SQL on the CPU and explicit GPU functions on the GPU. |
 
-```text
-ProjectionExec: customer_id, sum(orders.amount) AS total
-  AggregateExec: mode=FinalPartitioned, group=[customer_id], merge=[SUM state]
-    RepartitionExec: Hash(customer_id), partitions=P
-      AggregateExec: mode=Partial, group=[customer_id], aggr=[SUM(amount)]
-        FilterExec: status = 'paid'
-          DataSourceExec: Parquet, projection=[customer_id, amount, status]
-```
+<PlanSelection />
 
-Lowering models partial state and final merge explicitly to reconstruct the SQL
-aggregate. The native IR retains a grouped aggregate plus the row
-predicate and result projection. Before compilation, the adapter changes the
-sink to `DeferredHostArrow`, preserving the host result contract while leaving
-materialization to the wrapper. The simplified native shape is:
+### Require GPU execution {/* #baseline-preservation-and-final-plan-requirements */}
 
-```text
-Sink: deferred_host_arrow (materialization by the wrapper)
-  Projection: customer_id, sum(orders.amount) AS total
-    Aggregate: group=[customer_id], SUM(amount)
-      Filter: status = 'paid'
-        LocalParquetSource: read_columns=[customer_id, amount, status]
-```
+Use `EXPLAIN GPU` to check the **completed plan**. A selected fragment alone
+tells you only that part of the query can run on the GPU. The
+[coverage report](../reference/gpu-coverage-report.mdx) shows what blocked
+other candidates and which operators remain on the CPU.
 
-A final aggregate reaches its partial stage through a repartition, a coalesce,
-or a merge of sorted partitions without a fetch. Each operator merely
-redistributes or interleaves rows, allowing lowering to bypass it and preserve
-the partial aggregate as the executable operator under the final schema. DataFusion places the merge below a final
-aggregate that streams over sorted groups, which happens when a Parquet source
-declares its sort order. A merge with a fetch drops rows and stays unsupported,
-as does any other operator below the final stage. The rejection names that
-operator.
-
-Once this whole-query candidate is selected, the completed DataFusion tree
-contains the attempt's admission wrapper and the native execution wrapper:
-
-```text
-NativeAdmissionExec
-  AlgeonNativeExec
-```
-
-`AlgeonNativeExec` holds the native IR and compiled pipeline internally.
-During execution, the native operators remain inside `AlgeonNativeExec` and are
-not DataFusion child nodes. For `EXPLAIN` and `EXPLAIN FORMAT TREE`,
-`AlgeonQueryPlanner` projects each `AlgeonNativeExec` in the final physical
-plan into a display-only subtree with one node per native IR operator and
-sink, so indent depth, join branches and tree boxes reflect the native plan
-structure. `EXPLAIN VERBOSE` is planned and rendered by DataFusion and keeps
-the native IR on the `AlgeonNativeExec` line.
-
-The
-[distributed aggregate lowering tests](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/native/lowering_tests/sql_aggregate_shapes/default_distributed.rs)
-cover partial/final reconstruction, and the
-[native IR goldens](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/native/lowering_tests/goldens/representative_query_plans.txt)
-show the scan, aggregate and projection nodes lowering produces for related
-queries, before the optimizer moves a scan's predicate into a filter
-([Scan predicates](#scan-predicates)).
-
-</details>
+Even a fully native plan uses the CPU for planning, I/O and coordination.
+The optional [DataFusion-exact statistics mode](../reference/server-configuration.mdx#native-settings)
+also accumulates variance and standard deviation on the host.
 
 ## What the GPU compiler produces
 
-The native optimizer rewrites the IR before capability validation and pipeline
-compilation. Pipeline compilation produces an execution schedule over GPU tasks
-(`source_read`, `unary`, `aggregate`, `join`). The schedule records data
-dependencies, completion barriers, and resident resource lifetimes.
+The [compiler](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-planning/src/pipeline/compile.rs)
+turns the native plan into tasks and records which results each task needs.
+For the orders query, the filter needs the decoded status column. The final
+projection waits until the aggregate has combined every customer's partial
+sums. Each buffer stays alive until its last consumer finishes.
 
-An aggregate barrier prevents consumers from reading incomplete group state.
-A resource between tasks tracks its producer and consumers, remaining live until
-all downstream consumers finish. During chunk execution, a compiled aggregate
-task accumulates multiple partial batches into its working state.
+### Where does the filter run? {/* #scan-predicates */}
 
-At deferred host sinks, output buffers remain GPU-resident until `AlgeonNativeExec`
-materializes host Arrow batches incrementally.
+Parquet statistics can rule out [whole row groups](./data-path.mdx#projection-and-scan-pruning).
+The remaining rows still need a check. Usually `EXPLAIN` shows a native
+`Filter` above the scan and `pruning_only` on the source. If a query renames
+a column, lowering follows the alias back to the original file column.
 
-A native join expands into build, probe and materialization tasks, with a
-build-before-probe barrier. The
-[pipeline compiler](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-planning/src/pipeline/compile.rs)
-owns these task and resource relationships.
-
-### Scan predicates {/* #scan-predicates */}
-
-A `WHERE` predicate over a Parquet scan selects rows in two steps. Lowering
-compares it with footer statistics to choose the row groups the source
-reads, and the GPU evaluates it on the rows of those groups. Lowering
-attaches the predicate to the native source as its reader predicate when the
-reader can evaluate it. DataFusion keeps a `FilterExec` above the scan when
-`datafusion.execution.parquet.pushdown_filters` is off, its default, and
-moves the predicate into the scan when the option is on; both plans lower to
-the same native plan. The conjuncts the reader cannot evaluate stay in a
-`Filter` above the source. When the scan projects an alias, lowering maps
-the filter back through that projection before comparing footer statistics
-or building a reader predicate. For `payload AS key`, filtering `key` uses
-the bounds of `payload`, even if the file also has a column named `key`.
-
-The optimizer rules read a source's row selection from its reader predicate.
-Shared-subplan materialization folds aggregates that select different rows
-of one scan into one scan with the union of their predicates, and
-dimension-derived pruning reads the key range of a filtered dimension scan.
-Source reuse and dynamic-filter route discovery compare and route sources
-by their predicates too. After these rules, and before
-[shared-resident extraction](#shared-resident-subplans), source predicate
-placement moves each reader predicate into a `Filter` directly above its
-source. The source then reads its row groups without a reader predicate, and
-the native filter operator evaluates the rows. A `Filter` that already reads
-the source and holds every conjunct, as when the reader could evaluate only
-part of the `WHERE` predicate, evaluates it without a second filter. When the predicate reads a
-column the source no longer emits, the source emits it again and a
-projection above the filter restores the source's output. `EXPLAIN` shows
-the filter, and the source reports the predicate as `pruning_only`.
-
-The cuDF reader applies a predicate to the row groups it has decoded, after
-its statistics and Bloom filters, and planning has already pruned row groups
-by those statistics. A source keeps its reader predicate when it applies something
-after the predicate: a scan limit, which keeps the first rows the predicate
-admits, or a row count that it emits in place of columns. Dynamic filters
-reach the reader at run time ([Runtime dynamic filters](./gpu-execution.mdx#runtime-dynamic-filters)).
-
-The reader also looks up an equality such as `id = 42` in Bloom filters when
-all these conditions hold.
+The [scan](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-planning/src/source/parquet.rs)
+keeps a predicate in the cuDF reader when it must filter before applying
+a scan limit or returning a row count. The reader can also look up an
+equality such as `id = 42` in Bloom filters when all these conditions hold.
 
 - Every file is local. cuDF reads the filters one at a time, and on S3 those
   requests took as long as the column reads they avoided.
@@ -179,419 +100,87 @@ of filters and the file in the page cache:
 | 45 | 144 ms | 91 ms |
 
 With the file on local NVMe and out of the page cache, the 45-byte case fell
-from 1,334 ms to 188 ms. For `id = 42 AND name LIKE '%a%'`, the reader can
-still look up the ID while the filter above the scan checks the full condition.
+from 1,334 ms to 188 ms.
 
-### Shared probe inputs {/* #shared-probe-inputs */}
+For
+`id = 42 AND name LIKE '%a%'`, the reader can still look up the ID while the
+[filter above the scan](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-planning/src/optimizer/source_predicate_placement.rs)
+checks the full condition.
 
-A node read by several joins is collected into one device frame, and that frame
-stays resident until its last reader finishes. The `stream_fanout_replay` rule
-copies such a node's subtree once for each join when three conditions hold:
-each reader is a join probe that pulls its input chunk by chunk under every
-strategy that can run the join, the node has no other reader, and the subtree
-contains only scans, filters, projections and inner joins without residuals.
-Each join then streams its own copy, and the attempt repeats the scan and
-filter work.
+### When can joins read the same input? {/* #shared-probe-inputs */}
 
-When a reading join has a residual predicate, the rule replays the node only
-when one shared frame would not fit. Two conservative estimates decide it: a
-row estimate at or above the most rows one backend column holds (2^31 - 1 for
-cuDF), or a byte estimate at or above a quarter of the device budget
-(`MemoryControlPolicy::retained_state_share_bytes`). Below both, and for a node
-with neither estimate, the node stays shared. A filter keeps its input's
-estimate; the comparison counts the rows a scan selects before its predicate.
+Two joins can share one GPU table. If both can stream their probe input,
+the [optimizer](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-planning/src/optimizer/stream_fanout_replay.rs)
+may repeat the scan and filter for each join to avoid holding the whole
+table in memory. For joins with extra conditions, the estimated input must
+reach a column or memory limit before Algeon repeats that work.
 
-The adapter plans against the attempt's requested cap, or else the smallest
-default query grant among the backend's devices. Resident data frozen at
-admission can lower the actual grant below that value. Planning without a
-backend has no budget, and then only the row limit replays a node.
+### When can a result be reused? {/* #shared-resident-subplans */}
 
-TPC-H Q21 shows both outcomes. At SF10 and larger scales, an inner join and an
-anti join with a residual both probe its filtered `lineitem` scan. At SF10 the
-scan selects about 60 million rows and stays shared; replaying it at that
-scale read 4,656 row groups in about 450 ms, against 3,189 row groups in
-314 ms when shared. At SF100 the estimate is about 600 million rows and
-9.6 GB, below a quarter of a 94 GiB grant, and the query took about 965 ms
-shared against 1,360 ms replayed. At SF500 one shared frame would hold about
-1.9 billion rows and 30 GB, and the rule replays the scan. At SF1000 it would
-need about 3.8 billion rows, more than a cuDF column holds.
+If two parts of a query use the same grouped totals, Algeon can compute
+them once and keep them on the GPU until the last reader finishes.
+Look for `shared_consumers` in `EXPLAIN`. The
+[sharing rules](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-planning/src/optimizer/shared_resident_extraction.rs)
+also allow different filters when each reader can recover its groups from
+the shared result without changing which expressions can fail.
 
-The rule's planning report row lists `estimated_rows`, `estimated_bytes`,
-`budget_share_bytes` (`none` without a budget) and `column_row_limit` for each
-candidate, with a `selection_basis` (`residual_free_consumers`,
-`column_row_limit` or `budget_share_bytes`) when the node is selected and a
-`rejected_reason` when it stays shared. A node kept shared for size reports
-`ResidualConsumerBelowLimits`, `ResidualConsumerBudgetUnknown` or
-`ResidualConsumerUnestimated`. A selected node outside the subtree the sink
-reaches reports `NotReachableFromSink`.
+## What must stay the same? {/* #partitions-and-result-semantics */}
 
-### Shared resident subplans {/* #shared-resident-subplans */}
+A GPU fragment returns one bounded partition to DataFusion. The
+[planner](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/planner/native.rs)
+checks the parent operator's schema, ordering and distribution requirements.
+CPU partition counts don't determine how many CUDA streams run.
 
-When DataFusion inlines a CTE or common subquery across physical units,
-projection pruning retains only referenced columns in each copy. When two or
-more native units of one attempt contain an identical closed subplan whose root
-reduces rows (such as an aggregate or a limit with a fetch), native optimization
-extracts a single GPU-resident producer.
+For example, `SELECT id FROM t ORDER BY b OFFSET 10` must still sort by
+`b` even though the output contains only `id`. A join must also preserve
+[when checked expressions run](../reference/native-evaluation-semantics.mdx#where-checked-operations-are-not-evaluated)
+so an unmatched row can't trigger a division by zero.
 
-Copies still count as identical when they differ only in the names that
-projections give values other projections read, such as the `__common_expr_N`
-aliases that DataFusion numbers separately in every inlined copy. Two copies
-of an aggregate inside one unit are not closed when another operator of that
-unit reads the join below them. Shared-subplan materialization first combines
-such copies into one aggregate over its own clone of the join. That aggregate
-is closed and becomes the producer that copies in the other units read as well.
+### Parquet schema {/* #parquet-source-schema */}
 
-The first reading unit computes the result, which remains resident on the
-device under the attempt's grant until all registered units have read it.
-Streaming chains of scans, filters, projections and joins continue to execute
-chunk by chunk for each reader. In `EXPLAIN` output, the extracted producer
-reports `shared_consumers`, and `shared_resident_extraction` diagnostics record
-per-candidate decisions.
-
-Copies of one aggregate can also differ in what their Parquet sources select.
-DataFusion pushes each reader's `WHERE` clause into its copy of a CTE, and
-row-group pruning then selects different row groups for each copy. A source's
-selection predicate is its reader predicate together with the filter directly
-above it, which holds the predicate once [placement](#scan-predicates) has
-moved it there. When the copies agree everywhere else, they share one
-producer under two conditions:
-
-- For every source, one copy's selected row groups contain those of every
-  other copy, file by file, and that copy's reader predicate holds only
-  conjuncts every copy shares or implies. The producer reads that copy's scan
-  unchanged, so the attempt reads no row group it would not have read without
-  sharing. Its result stays resident until the last copy has read it, and
-  admission of the producer still bounds that memory. A source with a scan
-  limit, which keeps the first rows of whatever the selection admits, or a
-  count-star probe, which emits row-count weights, takes part only when every
-  copy selects the same rows from it.
-- Each conjunct a copy does not share can be restated over the aggregate's
-  group outputs: a predicate over group columns emitted unchanged, an integer
-  comparison on a group column defined as a widening integer cast, or a
-  boolean group column defined as that comparison (read as `k`) or its
-  negation (`NOT k`). Filtering groups by their keys keeps the groups that
-  filtering the input rows first would produce, for `DISTINCT` and for grouped
-  aggregates. The restatement covers one read of the source, so every node
-  from a source whose selection differs up to the aggregate must have a
-  single reader; a selection that both inputs of a self-join read keeps the
-  copies separate.
-
-A conjunct counts as shared when a copy holds a comparison of the same column
-with a literal of the column's type whose admitted range lies inside the
-conjunct's. Floating-point columns take no part in this comparison or in
-negation, because NaN breaks `NOT (x >= t) = x < t`. The widened predicate is
-the shared conjuncts and the `OR` of the copies' remaining conjuncts. It
-replaces the selection filter above the producer's scan, and every column it
-reads must reach that filter. When the widened predicate is empty because a
-copy selects every row, the producer drops that filter. When no copy has a
-filter above a source, the covering copy's reader predicate must itself
-select the widened rows. Copies that select by reader predicate alone
-therefore stay separate unless one copy's reader predicate holds only shared
-conjuncts. The producer's scan keeps its reader predicate and its proven row
-bound as lowering set them.
-
-When the selections of two or more sources differ, the producer joins rows
-of those sources that no copy joins. Copy 1 may read `a[k = 1] ⋈ b[k = 1]` and
-copy 2 `a[k = 2] ⋈ b[k = 2]`, while the producer reads
-`a[k ∈ {1, 2}] ⋈ b[k ∈ {1, 2}]`. The extra pairs change no result, because each
-copy keeps only its own groups, but an expression evaluated on them can fail
-the query. Such copies share a producer only when no expression in the subplan
-can fail, as defined by
-[checked operations](../reference/native-evaluation-semantics.mdx#checked-operations).
-With one differing source, every pair the producer joins is one some copy
-joins.
-
-Each copy reads the producer through a `Filter` over its restated conjuncts,
-which `EXPLAIN` shows above the copy's `GpuResidentSource`. Diagnostics report
-such a copy as `ExtractedUnderResidualFilter`, and they report copies that
-stay separate as `WidenedScanNotCovered`, `ResidualNotMappedToOutput` or
-`WidenedRowsCanFail`.
-
-## Partitions and result semantics
-
-Native execution replaces DataFusion CPU partition streams with chunk-based
-execution and dedicated worker lanes. Upstream repartition and coalescing
-operators bypass into the native pipeline without mapping partition counts to
-CUDA streams.
-
-Lowering reconstructs operations whose semantics span chunks, such as multi-pass
-aggregates (`AVG` retaining sums and counts for final division) and distributed
-sort and limit merges. A merge of sorted partitions lowers as one native sort by
-the merge's keys, expression keys included. An `InterleaveExec`, which
-DataFusion plans for a `UNION ALL` whose branches share a hash partitioning,
-lowers as a union.
-
-A window with `ORDER BY` keys, or one that numbers rows by position inside
-partitions, reads its input ordered by its partition keys, then its `ORDER BY`
-keys. DataFusion supplies that ordering with a sort and may push the sort
-below a hash join under the assumption that probe ordering is preserved. Because
-native joins do not preserve probe order, lowering inserts an explicit sort
-before the window operator when the input is a join, aggregate, union or
-GPU-resident relation, and it drops a sort without a `fetch` below an operator
-that does not read row order, such as a join input.
-
-The client reads the root's rows in order, and a limit keeps the first rows of
-its input. Both read the order that a sort or an ordered scan gave the rows,
-through any operators between them that keep their input's order. That holds
-even when a projection removed an `ORDER BY` key and
-DataFusion reports no ordering for the root, as in
-`SELECT id FROM t ORDER BY b OFFSET 10`. Lowering keeps such a sort, and the
-optimized plan must still read it at the root, since no sort over the output
-columns can reproduce it.
-
-The native host-output wrapper exposes one bounded output partition. When
-native fragments sit under CPU operators, the adapter verifies the parent's
-schema, ordering and distribution requirements, including co-partitioned join
-inputs. Incompatible replacements remain on CPU execution.
-
-## Connect the plan to an execution
-
-Use the same SQL and session settings when inspecting the example. On the
-Flight SQL server, `EXPLAIN` displays the indented native IR tree under each
-`AlgeonNativeExec` wrapper, `EXPLAIN VERBOSE` adds the intermediate physical
-optimizer steps with the native IR of each wrapper on one line, and `EXPLAIN FORMAT TREE`
-renders each native IR node in its own box. `EXPLAIN GPU` returns native
-candidate outcomes and coverage of the completed plan:
-
-```sql
-EXPLAIN GPU
-SELECT customer_id, SUM(amount) AS total
-FROM orders
-WHERE status = 'paid'
-GROUP BY customer_id;
-```
-
-`EXPLAIN GPU` plans its inner query without executing it, so its query ID
-carries no execution observations. After consuming the query's Flight `DoGet`
-result, retrieve `GetQueryStats` with that execution's query ID. Its
-`[planning]` section describes
-selection; `[execution]` contains the attempt's observed work. Available
-`[physical_plan]` and `[native_explain]` sections retain the projected textual
-plans in default and verbose forms.
-
-| Diagnostic focus | Fields to inspect | Interpretation |
-| --- | --- | --- |
-| Subtree replacement | `physical_root`, `post_native_plan_root`, `native_plan_fragment_count`, `host_datafusion_boundary_count` | Candidate selection and final executable coverage are separate facts. |
-| Operator task mapping | `plan_task_mapping_rows`, `task_operator_rows`, `task_runtime_rows` | Correlate native plan nodes with compiled tasks and their observations. |
-| Row reduction | `row_groups_selected`, `source_chunks_committed`, `partial_aggregate_input_rows`, `output_rows` | Row groups, chunks, aggregate input rows and result rows have different scopes. |
-| Aggregation merge execution | `partial_aggregate_count`, `final_merge_attempts`, `final_merge_levels` | Explain the native chunk-and-merge path without inferring it from CPU partitions. |
-| Memory limits | `query_grant_bytes`, `allocator_high_water_bytes`, `resident_dataframe_peak_bytes` | The grant is the allocation cap. Allocator and resident-dataframe peaks measure different memory scopes. The allocator peak covers the attempt's whole allocation domain and is present for failed attempts. |
-| Lifecycle and cleanup | `attempt_outcome`, `attempt_cleanup_disposition`, `attempt_capacity_disposition` | Distinguish the query result from cleanup and the capacity's reuse state. |
-
-For task edges, barriers and a timeline, `GetQueryRuntimeArtifact` returns a
-control frame followed by JSONL when the sealed artifact is available. The
-artifact includes native plan nodes, task definitions, resource relationships
-and runtime events. Correlate `(plan_execution_id, plan_node_id)` with the task
-definitions, then use `(plan_execution_id, task_id)` for task observations.
-IDs are local to their plan execution. The DataFusion tree and native task
-graph do not have a one-to-one node mapping.
-
-<details>
-<summary>Retrieve the statistics and runtime artifact with a Flight client</summary>
-
-Here, `client` is the authenticated `pyarrow.flight.FlightClient`, `options`
-contains the same call headers used for the query, and `query_id` comes from
-its Flight SQL statement ticket. Consume its `DoGet` stream before requesting
-the terminal artifact.
-
-```python
-import json
-from pyarrow import flight
-
-stats = b"".join(
-    bytes(result.body)
-    for result in client.do_action(
-        flight.Action("GetQueryStats", query_id.encode()), options
-    )
-).decode()
-
-frames = [
-    bytes(result.body)
-    for result in client.do_action(
-        flight.Action("GetQueryRuntimeArtifact", query_id.encode()), options
-    )
-]
-control = json.loads(frames[0])
-if control["runtime_jsonl_follows"]:
-    runtime_records = [json.loads(line) for line in frames[1].splitlines()]
-```
-
-The control frame describes artifact availability. Capture is bounded: check
-`incomplete`, `artifact_truncated` and `metric_projection_truncated` in the
-statistics, and completeness information in the runtime artifact. An absent
-observation does not establish that its work took zero time or used zero bytes.
-Component timers and attempt elapsed time also have different scopes. Their
-sum is not a kernel-only GPU duration.
-
-The [Flight action handlers](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/server/flight/rpc.rs)
-define retrieval and ownership checks. The
-[runtime JSONL exporter](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-runtime/src/observability/jsonl.rs)
-writes the retained topology, events and completeness footer.
-
-</details>
-
-## Select an execution path {/* #selection-fallback-and-mixed-execution */}
-
-<PlanSelection />
-
-Every mode that lowers relational SQL first attempts whole-query lowering.
-Under `native_preferred`, unsupported operators, types or semantics leave CPU
-work in the completed plan; supported subtrees may still become GPU
-fragments. Explicit graph, vector and ML functions also form GPU fragments.
-Transfers at CPU/GPU boundaries are part of the cost of such a mixed plan.
-The default, `native_required`, rejects a plan with CPU work instead, as
-[Require GPU execution](#baseline-preservation-and-final-plan-requirements)
-describes.
-
-A join condition that reads both inputs stays on the join. Each part of it
-that reads one input and that the cuDF join AST cannot evaluate, such as
-`LIKE`, a string function or `IS DISTINCT FROM`, becomes a column of that
-input computed before the join, as an expression join key does. Only a part
-that cannot fail moves, because DataFusion evaluates the condition on
-key-matched pairs alone. [Native Evaluation Semantics](../reference/native-evaluation-semantics.mdx#where-checked-operations-are-not-evaluated)
-states where a part with a checked operation runs.
-
-A keyed inner join predicate, or a keyed semi join predicate that builds its
-right input, with a [checked operation](../reference/native-evaluation-semantics.mdx#checked-operations)
-over one input or both uses the native GPU post-join filter. Equality keys
-first select candidate row pairs. The GPU column evaluator then checks each
-such operation, and preserves `CASE` branch activation through the shared
-expression lowering contract. Unmatched rows do not evaluate the residual,
-and inactive branches cannot trigger division by zero, overflow or a cast
-failure. The filter evaluates the predicate's top-level `AND` operands in order, each on
-the pairs the earlier ones keep (`JoinSpec::residual_predicate`). Lowering
-therefore guards a checked operation only by the `CASE`, `AND` and `OR` inside
-its own operand, the size bound on guards applies per operand, and the lowered
-predicate grows linearly with the number of operands. A semi join keeps the
-distinct left rows of the passing pairs. Outer, anti and keyless joins retain
-their existing residual capability restrictions; a residual with a checked
-operation in one of them is reported with that operation.
-
-`PlanningReport` records each candidate once as selected, unsupported with the first unmet
-contract, or supported but kept on DataFusion by a
-[preference rule](../reference/gpu-coverage-report.mdx#candidate-outcomes), with structured reasons.
-An unsupported candidate also names the [element that blocked it](../reference/gpu-coverage-report.mdx#what-blocked-a-candidate),
-such as one cast between two types, a scalar or aggregate function, or an
-operator, at the site that rejected it.
-A missing memory estimate cannot reject a candidate. Allocation limits are
-enforced during [execution](./admission.mdx#allocation-enforcement).
-
-### Parquet source schema {/* #parquet-source-schema */}
-
-Lowering reads the footer of every distinct object in a Parquet scan, local or
-remote, and counts byte-range entries of one object once. All footers must
-hold the same columns in the same order with the same Arrow types; metadata on
-nested fields is ignored. A column may be required in one file and optional in
-another when the table schema declares it nullable. Any other difference,
-including a file that declares a column optional while the table declares it
-non-null, rejects the scan with `native_source_file_schema_mismatch`. The
-source diagnostics then report `schema_mapping_disposition` as `rejected` with
-rejected feature `schema_mapping`. Column indices, byte metadata and
-row-group statistics follow the footer's column order, which can differ from
-DataFusion's file schema. A remote scan of one object whose footer is not
-cached takes its schema from DataFusion's file schema and gets no footer
-pruning or byte metadata.
-
-The [Iceberg provider](../integration/data-sources.mdx#iceberg-support) groups
-files by layout and field binding before lowering. The same footer checks
-apply to each scan. A scan that emits only missing nullable columns uses
-footer row counts to produce typed nulls for every selected row. It does
-not emit the row-count weights used for `COUNT(*)`.
-
-A Parquet access plan can skip whole groups or select runs of rows within
-a group. Lowering checks each partial selection against its footer row count
-and uses the split containing the group's first page. It intersects the
-selected groups with footer pruning. For a metadata-only scan, each group's
-visible row count supplies the weight or the number of constant values to
-emit.
-
-For a partial group with decoded columns, the native file records the
-skipped runs as [excluded rows](#excluded-rows).
+Within a scan, files must agree on column order and types. A required field
+can be optional in another file if the table allows nulls. Incompatible
+layouts produce `native_source_file_schema_mismatch`.
+[Iceberg](../integration/data-sources.mdx#iceberg-support) groups files by
+layout before lowering. [Remote scans](./data-path.mdx#object-storage-and-libcurl)
+depend on which footers the session has cached.
 
 ### Excluded rows {/* #excluded-rows */}
 
-A file's excluded rows are a 64-bit Roaring bitmap of positions counted
-from the file's first row. A table provider that removes rows without
-rewriting the file, such as Iceberg position deletes and deletion vectors,
-states them as a filter above its Parquet scan. The filter's
-`ExcludedRowsExpr` reads two hidden scan columns, a `UInt32` file ordinal
-bound as a partition value and the Parquet row number as a virtual column,
-and keeps the rows that the ordinal's bitmap does not name. DataFusion runs
-that filter on the CPU. Before lowering, a filter with exactly one
-`ExcludedRowsExpr` over a Parquet scan, directly or through a repartition,
-gives each file its bitmap as a file extension and keeps its other
-conjuncts. The two hidden columns are then unused. A native scan that would
-still read a virtual column is rejected with `native_source_schema_mapping`.
+Iceberg position deletes mark rows by file position. The
+[native scan](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-engine/src/exec/source/excluded_rows.rs)
+skips fully deleted groups and removes deleted rows before SQL filters or
+limits, even on a cache hit. Metadata-only counts subtract deleted rows too.
 
-Row counts and byte estimates stay physical, so chunk planning and admission
-size reads by what is decoded. A row group the bitmap covers entirely is
-skipped by the provider's access plan before any read. A metadata-only scan
-subtracts the bitmap's count within each selected group from the group's
-row count. Otherwise execution cuts the bitmap down to the row groups each
-decoded chunk or batch read, container by container, and uploads that part.
-The device looks up every decoded position in it to build the keep mask and
-filters the frame, so neither side expands the bitmap row by row, and a
-file's chunks upload its bitmap once between them. The device bitmap is an
-allocation of the chunk's query domain and is freed when the chunk's rows
-are filtered. A retry child cuts its own part.
+### Scalar subqueries {/* #uncorrelated-scalar-subqueries */}
 
-The scan carries no reader predicate and no source scan limit, so SQL row
-predicates, dynamic filters and limits see only the remaining rows. Planning
-rules that would drop the last decoded column, or answer a count from footer
-row counts, leave such a source unchanged. The resident source cache holds
-decoded physical rows, and each scan removes its own excluded rows on a hit
-and on a miss.
+For `amount > (SELECT AVG(amount) FROM orders)`, the inner query produces
+one value. In both native relational modes, Algeon disables DataFusion's
+physical uncorrelated scalar subquery operator so DataFusion can rewrite
+the query as a join with that one-row result. `functions_only` keeps
+DataFusion's default.
 
-Byte ranges that cover a whole object coalesce on any store. A partial range
-maps to row groups through the footer, so a remote partial range needs the
-cached footer described under
-[Object storage](./data-path.mdx#object-storage-and-libcurl). A remote scan
-without its footers is rejected with `native_source_remote_footer_unavailable`
-and rejected feature `remote_footer_unavailable`. A rejected remote scan still
-reports the read strategy and credential mode of the read it would make, such
-as `remote_direct` and `shared_process_env`. Both reasons carry a
-[remedy](../reference/gpu-coverage-report.mdx#remedies-for-sources) and a
-[`source` blocking subject](../reference/gpu-coverage-report.mdx#what-blocked-a-candidate).
+## Connect the plan to an execution
 
-### Uncorrelated scalar subqueries {/* #uncorrelated-scalar-subqueries */}
+1. Put `EXPLAIN` before the orders query to see the operators inside
+   `AlgeonNativeExec`. Use `EXPLAIN GPU` for coverage. Neither runs the query.
+2. Run the query and read its results. Use **that execution's query ID**
+   for [Flight SQL statistics](../integration/observability.mdx#query-stats).
+3. Compare `row_groups_selected`, `partial_aggregate_input_rows` and
+   `output_rows` to follow the data from storage to paid orders to customers.
+   The [runtime artifact](../integration/observability.mdx#runtime-artifact)
+   connects individual tasks to plan nodes.
 
-DataFusion plans an uncorrelated scalar subquery as a `ScalarSubqueryExec`
-by default (`datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery`
-is `true`). Native lowering has no counterpart for that operator. When the
-execution mode lowers relational SQL (`native_preferred` or
-`native_required`), installing the native optimizer sets the option to
-`false`, and DataFusion rewrites each such subquery into a join with its
-one-row aggregate. Installation covers the Flight SQL server session and
-embedded sessions built with `GpuBackend::install_on` or
-`with_algeon_native`. The server installs the optimizer after reading
-`SessionConfig::from_env()`, and in those modes
-`DATAFUSION_OPTIMIZER_ENABLE_PHYSICAL_UNCORRELATED_SCALAR_SUBQUERY` has no
-effect. `functions_only` keeps DataFusion's default.
+<details>
+<summary>Which fields connect a plan to its runtime statistics?</summary>
 
-The join form lowers natively for a scalar aggregate in a projection, an
-arithmetic expression, a `HAVING` clause or a filter, and for several
-subqueries in one query. The subquery may aggregate the scan the outer query
-reads with a computed argument, as `x > (SELECT AVG(x) FROM t)` does by
-averaging `CAST(x AS DOUBLE)`. With `datafusion.execution.collect_statistics`
-at its default `true`, DataFusion answers an unfiltered `MIN`, `MAX` or `COUNT`
-over a Parquet table from file statistics as literals projected over a
-`PlaceholderRowExec`. Native lowering evaluates those literals over a one-row
-source.
+| Question | Compare |
+| --- | --- |
+| Which tasks ran? | `plan_task_mapping_rows` links plan nodes to tasks in `task_runtime_rows`. |
+| How much memory did they share? | `query_grant_bytes` is the attempt's limit and `allocator_high_water_bytes` is its peak. |
+| Can the next query use that capacity? | Compare `attempt_outcome` with `attempt_cleanup_disposition` and `attempt_capacity_disposition`. |
 
-## Require GPU execution {/* #baseline-preservation-and-final-plan-requirements */}
+Task and node IDs apply only within a single `plan_execution_id`. If the
+report is incomplete, missing values don't imply zero work.
 
-The default, `NativeRequired`, rejects a completed plan containing DataFusion
-CPU operators, and its error names the blocking element of the first
-unsupported candidate. `FunctionsOnly` retains CPU relational processing
-around explicit GPU functions. `NativePreferred` permits a CPU or mixed plan.
-These modes classify DataFusion plan nodes. CPU orchestration and I/O metadata
-remain part of native execution. The default statistical mode uses GPU kernels;
-an optional [DataFusion-exact mode](../reference/server-configuration.mdx#native-settings)
-for variance and standard deviation uses host accumulation inside the native
-wrapper. Plan coverage alone does not certify that all computation stays on
-the GPU.
-
-Use [GPU coverage validation](../integration/gpu-coverage-validation.mdx) to
-inspect the completed plan without running it. `EXPLAIN` does not claim a GPU
-grant.
-
+</details>

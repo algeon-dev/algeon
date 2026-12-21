@@ -6,9 +6,10 @@ description: Which native expressions can fail a query, on which rows, and how C
 
 # Native Evaluation Semantics
 
-For [supported expressions](./native-sql-support.mdx), GPU evaluation must
-fail on the same rows as DataFusion. A row with a null operand never fails.
-The table lists the failure conditions and where results can differ.
+A checked operation can fail the query even if just one row is invalid.
+A null operand does not trigger the error. Use [`CASE` or a filter](#guarded-evaluation)
+to exclude unsafe inputs. See [supported expressions](./native-sql-support.mdx)
+for GPU availability.
 
 ## Checked operations
 
@@ -28,18 +29,7 @@ The table lists the failure conditions and where results can differ.
 
 ## Guarded evaluation
 
-DataFusion evaluates a `CASE` branch only on the rows its condition selects:
-`ELSE` where no condition is true, each `WHEN` after the first where no earlier
-`WHEN` selected the row, and in `CASE base WHEN value` the `value` only where
-`base` is not null. A null condition counts as not true. For `l AND r` it skips
-`r` on some batches where `l` is false, and for `l OR r` where `l` is true.
-
-The native evaluator visits every row. Lowering therefore sets the fallible
-operand to null on the rows DataFusion would not evaluate: the divisor of an
-integer `/` or `%`, the right operand of a timestamp `+` or `-`, and the input
-of a cast that range-checks. For `AND` the operation runs where the left
-operand is true or null, and for `OR` where it is false or null. A decided row
-takes its value from the left operand alone, so results do not change.
+For integer division, exclude zero before evaluating the quotient.
 
 ```sql
 CASE WHEN n <> 0 THEN total / n END     -- never divides by zero
@@ -48,60 +38,42 @@ WHERE n <> 0 AND total / n > 1          -- never divides by zero
 WHERE n >= 0 AND total / n > 1          -- fails on a row with n = 0, as on DataFusion
 ```
 
-- A decimal `/` and a timestamp `+` or `-` are always guarded, whatever
-  the operands. A literal integer divisor other than `0` and
-  `-1`, and a cast whose target holds every value of the source type, cannot
-  fail and are evaluated as they are.
-- A nested `CASE` applies the restrictions of every enclosing branch.
-- Each `WHEN` condition, or `AND`/`OR` branch, that performs division, type
-  casting, or timestamp arithmetic doubles the constraints applied to subsequent
-  expressions. A chain of about eight such conditions stays on DataFusion. In
-  a join condition evaluated after matching (see below), the limit applies
-  within each top-level `AND` operand.
-- An aggregate's `FILTER (WHERE …)` limits where its argument is checked in
-  the same way, to the rows where the filter is true, so
-  `SUM(total / n) FILTER (WHERE n <> 0)` never divides by zero.
-- Native evaluation is more permissive in one case. DataFusion skips the
-  right operand only on some batches, and when it evaluates a decided row that
-  fails, DataFusion fails the query while native evaluation returns the
-  result.
+| Expression | Rows checked on the GPU |
+| --- | --- |
+| `CASE` | Only rows selected by the branch. A null condition skips that branch. Nested cases inherit outer conditions. |
+| `CASE base WHEN value` | Evaluate `value` only for a non-null `base` and no earlier match. |
+| `left AND right` | Check `right` when `left` is true or null. |
+| `left OR right` | Check `right` when `left` is false or null. |
+| `SUM(total / n) FILTER (WHERE n <> 0)` | Only rows where the filter is true. |
+
+DataFusion can evaluate the right side of `AND` or `OR` on additional rows
+in some batches. That can raise an error the GPU avoids. Long chains of
+checked conditions can also keep an expression on DataFusion.
 
 ## Where checked operations are not evaluated
 
-Integer `/`, any `%`, and timestamp `+` or `-` are not evaluated inside reader
-predicates. A reader predicate with one of them stays a filter after the scan.
+**Parquet scans** keep integer division, any remainder and timestamp
+addition or subtraction out of reader predicates. Filters using these
+operations run after the scan.
 
-DataFusion evaluates a join condition that reads both inputs only on the row
-pairs whose equality keys match. Native lowering moves each part of the
-condition that reads one input and contains no checked operation before the
-join, where it is computed on every row of that input. Such a part cannot
-fail, and the extra rows change no result. Integer `/` and `%` by a literal
-other than `0` and `-1`, and floating-point `%`, can move this way.
+**Joins** check operations that can fail only on pairs with matching equality
+keys. This works for inner joins and semi joins that build the right input.
+Each top-level `AND` condition sees only the pairs that passed earlier conditions.
+For other join shapes, check the [coverage report](./gpu-coverage-report.mdx#what-blocked-a-candidate)
+for the operation that kept the join on DataFusion.
 
-A checked operation stays in the condition, whether it reads one input or
-both. A condition that keeps one is evaluated after matching, on the matched
-pairs only, with the guards described above, when it belongs to an inner
-join with equality keys or to a semi join with equality keys that builds its
-right input. Its top-level `AND` operands are evaluated in order, each on the
-pairs the earlier ones keep, so an operand needs no guard built from the
-operands before it. `EXISTS`, `IN` and a correlated scalar subquery
-comparison plan to a semi join, which keeps each left row with at least one
-passing pair. The same condition in any other join keeps the join on
-DataFusion, and the report names the checked operation.
+<details>
+<summary>Expressions that can move before a join</summary>
 
-A floating-point `%`, an integer `/` or `%` by a literal, and a cast that
-the cuDF join AST does not evaluate can read both inputs only in a condition
-evaluated after matching. Without a checked operation the condition would
-run in the AST, so the join stays on DataFusion.
+A single-input expression can run before matching if it cannot fail.
+Examples include floating-point remainder and integer division or remainder
+by a literal other than `0` or `-1`.
 
-The native optimizer derives filters from a join condition and applies them
-to one input before the join, and it computes some aggregates below a join.
-Neither contains a checked operation that can fail. A decimal `/` whose
-divisor is a nonzero literal of scale 0 or more cannot fail when its result
-precision is below 38, because the scaled dividend then has at most 37
-digits. When copies of an aggregate that select different rows share one
-computation, a checked operation in it that can fail runs only on rows, and
-pairs of joined rows, that some copy runs it on.
+When these operations or unsupported join casts read both inputs, they
+require a separate check after matching. Without a checked operation to
+trigger that step, the join stays on DataFusion.
+
+</details>
 
 <div className="fineprint">
 

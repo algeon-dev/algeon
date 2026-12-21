@@ -84,7 +84,7 @@ export function GuideFigure({height, width = 800, maxWidth = 680, label, title, 
 export function QueryArchitecture() {
   return <GuideFigure title="Query flow and module boundaries" height={808}
     label="Query flow and module boundaries. DataFusion plans SQL on the CPU. algeon lowers the physical plan and invokes query-engine. Query-planning owns IR, capability proof and the compiled schedule. Query-runtime owns the attempt, device grant and cache. Query-engine submits GPU operations through RAPIDS, reading Parquet from local NVMe or S3 and returning host Arrow batches through the adapter and DataFusion. Dashed arrows show direct imports: the adapter imports DataFusion and all three query crates; the engine imports planning and runtime; runtime imports planning."
-    caption="Follow the solid arrows from SQL to the result. Dashed arrows point to imported crates. The native query crates orchestrate GPU work from the CPU; RAPIDS operations run on the device.">
+    caption="Solid arrows trace the query. Dashed arrows show which crates import each other.">
 
     <Region x={16} y={192} w={768} h={280} label="DataFusion-free query crates · CPU orchestration" labelOffset={192} tone="engine" />
     <Arrow id="architecture:physical-plan" points={[[296, 68], [448, 68]]} />
@@ -131,53 +131,36 @@ export function PlanTranslation() {
   const [selected, select] = useState<'source' | 'filter' | 'aggregate' | 'partitions' | 'result'>('aggregate');
   const details = {
     source: {
-      title: 'A Parquet source becomes a source_read task',
-      body: <><code>DataSourceExec</code> supplies file groups, the scan schema and projected columns.
-        Lowering constructs a <code>LocalParquetSource</code> with the source-read contract.
-        The <code>source_read</code> task produces GPU columns. Its source-chunk barrier
-        separates planned input chunks. The CPU partition count does not set the number of chunks.</>,
-      observe: <><code>read_columns</code>, <code>row_groups_selected</code> and{' '}
-        <code>source_chunks_committed</code> describe different units: columns, row groups and native chunks.</>,
+      title: 'Read only the columns the query needs',
+      body: <>The scan reads customer IDs, amounts and status. Parquet statistics can rule out
+        whole row groups before decoding.</>,
+      observe: <><code>row_groups_selected</code> counts groups selected for reading.
+        A single chunk can contain several groups.</>,
     },
     filter: {
-      title: 'The row predicate remains part of the native plan',
-      body: <>The <code>status = 'paid'</code> expression lowers to a native <code>Filter</code>,
-        represented by a <code>unary</code> task. Parquet statistics may exclude row groups before
-        decoding. Remaining rows still need the predicate unless the source reader already applies
-        it under a compatible contract. The diagram shows the separate-filter form.</>,
-      observe: <><code>plan_task_mapping_rows</code> connects the native Filter node to its task.
-        Source pruning counts and post-decode filtering counts describe different reductions.</>,
+      title: 'Keep paid orders',
+      body: <>A row group can contain both paid and unpaid orders.
+        The GPU checks <code>status = 'paid'</code> on the decoded rows.</>,
+      observe: <><code>partial_aggregate_input_rows</code> counts the rows that reach the sum.</>,
     },
     aggregate: {
-      title: 'Partial + final aggregates lower to one grouped SUM',
-      body: <>For a compatible partial/final pair, lowering recovers <code>SUM(amount)</code> and
-        the <code>customer_id</code> grouping key as one native <code>Aggregate</code>.
-        Its compiled task has kind <code>aggregate</code>. Chunk execution may produce partial
-        states and merge them before downstream output. Those runtime partials do not add a
-        separate compiled task for each chunk.</>,
-      observe: <><code>partial_aggregate_count</code>, <code>partial_aggregate_input_rows</code> and{' '}
-        <code>final_merge_attempts</code> explain chunk execution. Use <code>task_runtime_rows</code>{' '}
-        for the compiled task's observations.</>,
+      title: 'Combine the totals for each customer',
+      body: <>DataFusion splits the sum into partial and final stages. One GPU task handles
+        both stages, even when the customer has orders in several chunks.</>,
+      observe: <><code>partial_aggregate_count</code> counts partial aggregations.
+        Check <code>final_merge_attempts</code> for merges.</>,
     },
     partitions: {
-      title: 'Hash partitioning is a DataFusion input contract',
-      body: <><code>RepartitionExec</code> routes equal keys to the same final aggregate partition.
-        After the complete aggregate subtree is replaced, native grouping and final merging preserve
-        that SQL result. There is no corresponding GPU hash-repartition task in this example.
-        The replacement exposes one bounded output partition. A retained CPU parent must accept
-        its distribution and ordering.</>,
-      observe: <>Inspect <code>post_native_plan_root</code> and <code>host_datafusion_boundary_count</code>{' '}
-        to check the completed plan. A selected candidate alone does not establish whole-query GPU coverage.</>,
+      title: 'Group orders by customer',
+      body: <>DataFusion uses a hash of the customer ID to send matching rows to the same
+        partition. The GPU groups by ID and merges partial sums within the aggregate.</>,
+      observe: <>The final GPU result has one output partition, regardless of the input partition count.</>,
     },
     result: {
-      title: 'The result crosses one host Arrow boundary',
-      body: <>A native <code>Projection</code> preserves the requested field names and order, including{' '}
-        <code>total</code>. The adapter uses a <code>DeferredHostArrow</code> sink: the compiled
-        schedule produces a GPU-resident result, and <code>AlgeonNativeExec</code> materializes it
-        incrementally as host Arrow batches. This wrapper step is outside the compiled GPU tasks.
-        The admission wrapper associates execution with the query attempt.</>,
-      observe: <>Compare <code>output_rows</code> with <code>device_to_host_materialized_rows</code>.
-        Output bytes describe result batches. They do not measure peak device allocation.</>,
+      title: 'Return customer IDs and totals',
+      body: <>The projection names the sum <code>total</code>. Once the result is ready,
+        the wrapper copies it to the host in Arrow batches.</>,
+      observe: <><code>output_rows</code> counts customers with paid orders.</>,
     },
   };
   const detail = details[selected];
@@ -188,12 +171,12 @@ export function PlanTranslation() {
   }
   return <Figure title="Grouped aggregate lowering" svgW={800} svgH={744} maxW={680} center interactive
     ariaLabel="Interactive grouped-sum lowering example. Data flows upward from Parquet. Select a DataFusion operator or native task to inspect its mapping and related observation fields."
-    caption="Select a node to inspect its mapping. Data flows upward. The two dashed arrows map the partial and final aggregates to one native aggregate. Host Arrow materialization belongs to the wrapper. Batching and scan-repartition wrappers are omitted."
+    caption="Read from the bottom up. Select an operator to see how it contributes to the result."
     panel={<div className={styles.panel} aria-live="polite">
       <div className={styles.panelHead}><span className={styles.panelName}>{detail.title}</span></div>
       <div className={styles.panelBody}>
         <p>{detail.body}</p>
-        <p><strong>Observe this boundary.</strong> {detail.observe}</p>
+        <p>{detail.observe}</p>
       </div>
     </div>}>
 
@@ -231,7 +214,7 @@ export function PlanTranslation() {
 export function PlanSelection() {
   return <GuideFigure title="Native plan selection" height={384}
     label="Under NativePreferred, a supported whole-query candidate selected by cost becomes native. A cost-declined candidate keeps the CPU plan. If whole-query lowering is unsupported, the adapter can try supported child fragments and preserve valid parent contracts, producing a CPU or mixed plan."
-    caption="Selection happens before execution. A running native query reports failures to its caller without replaying the query on CPU.">
+    caption="In native_preferred mode, Algeon can keep parts of a query on the CPU.">
 
     <Arrow id="selection:selected" points={[[272, 72], [496, 72]]} />
     <EdgeLabel x={384} y={56} text="selected" />
@@ -252,7 +235,7 @@ export function PlanSelection() {
 export function ParquetRead() {
   return <GuideFigure title="Parquet projection and pruning" height={408}
     label="Illustrative Parquet scan after file selection. Each grid cell is a column chunk in a row group. Projection excludes notes; footer-based row-group pruning excludes all of RG 1. Retained compressed pages pass through KvikIO into GPU memory, then cuDF decodes them into columns."
-    caption="In this single-file example, projection omits the notes column and metadata pruning skips all of RG 1. The retained row groups still require predicate evaluation.">
+    caption="The scan skips the notes column and all of row group 1. It still checks the remaining rows.">
 
     <Region x={16} y={16} w={360} h={376} label="Selected Parquet file" tone="lake" />
     <Arrow id="parquet:metadata" points={[[352, 340], [400, 340], [400, 56], [480, 56]]} />
@@ -273,7 +256,7 @@ export function ParquetRead() {
         </g>;
       })}
     </g>)}
-    <Label x={40} y={276}>Projection skips notes; statistics skip RG 1.</Label>
+    <Label x={40} y={276}>The shaded cells are read.</Label>
     <Card x={40} y={304} w={312} h={72} name="Footer metadata" note="Schema, offsets, statistics" tone="lake" />
     <Card x={480} y={16} w={296} h={80} name="Project and prune" note="Columns · row groups" tone="plan" />
     <Card x={480} y={164} w={296} h={80} name="Read selected pages" note="KvikIO → GPU byte buffers" tone="bridge" />
@@ -282,15 +265,14 @@ export function ParquetRead() {
 }
 
 export function StorageRoutes() {
-  return <GuideFigure title="Storage payload routes" width={960} maxWidth={816} height={640}
-    label="Payload routes for a PCIe-attached GPU. Default local compatibility path: NVMe file, POSIX read to pinned host bounce buffer, PCIe copy to VRAM. Conditional GDS path: storage DMA through cuFile to GPU memory. S3 path: HTTP range request through libcurl host buffers, copy to pinned host staging, PCIe copy to VRAM. cuObject path, drawn dashed and not yet supported by Algeon: an object server with cuObject writes the payload by RDMA over InfiniBand or RoCE into a registered VRAM buffer. Each route occupies one horizontal row."
-    caption="The diagram shows a PCIe-attached GPU. Payload ends in VRAM; metadata and I/O submission remain on the CPU. The GDS row requires a supported and configured direct path. The dashed cuObject row shows a route Algeon does not support yet.">
+  return <GuideFigure title="Storage to GPU memory" width={960} maxWidth={816} height={480}
+    label="Payload routes for a PCIe-attached GPU. Default local compatibility path: NVMe file, POSIX read to pinned host bounce buffer, PCIe copy to VRAM. Conditional GDS path: storage DMA through cuFile to GPU memory. S3 path: HTTP range request through libcurl host buffers, copy to pinned host staging, PCIe copy to VRAM."
+    caption="Local files and S3 normally pass through host memory. GPUDirect Storage can skip that copy.">
 
     {[
       'Local file · default compatibility path',
       'Local file · conditional GPUDirect Storage path',
       'S3 · HTTP range reads',
-      'S3 · cuObject RDMA · not yet supported',
     ].map((label, i) => <g key={label}>
       <Label x={24} y={28 + i * 160}>{label}</Label>
       {i > 0 && drawLine(24, i * 160 - 8, 936, i * 160 - 8,
@@ -309,9 +291,6 @@ export function StorageRoutes() {
     <EdgeLabel x={476} y={400} text="host copy" />
     <Arrow id="io:remote-copy" points={[[712, 416], [800, 416]]} />
     <EdgeLabel x={756} y={400} text="PCIe copy" />
-    <Arrow id="io:cuobject" points={[[184, 576], [800, 576]]} dashed />
-    <EdgeLabel x={492} y={560} text="RDMA write" />
-    <Label x={492} y={608} textAnchor="middle">cuObject over InfiniBand / RoCE</Label>
     <Card x={24} y={56} w={160} h={80} name="NVMe file" note="Compressed pages" tone="lake" />
     <Card x={512} y={56} w={200} h={80} name="Pinned host buffer" note="Reusable bounce buffer" tone="bridge" />
     <Card x={800} y={56} w={136} h={80} name="GPU VRAM" note="For decoding" tone="gpu" />
@@ -321,8 +300,6 @@ export function StorageRoutes() {
     <Card x={280} y={376} w={160} h={80} name="libcurl buffers" note="Host memory" tone="plan" />
     <Card x={512} y={376} w={200} h={80} name="Pinned staging" note="Batched curl chunks" tone="bridge" />
     <Card x={800} y={376} w={136} h={80} name="GPU VRAM" note="For decoding" tone="gpu" />
-    <Card x={24} y={536} w={160} h={80} name="S3 object" note="cuObject server" tone="lake" dashed />
-    <Card x={800} y={536} w={136} h={80} name="GPU VRAM" note="For decoding" tone="gpu" dashed />
   </GuideFigure>;
 }
 
@@ -383,9 +360,9 @@ export function ColumnLayout() {
 
 export function StreamSchedule({parallel = false}: {parallel?: boolean}) {
   if (!parallel) {
-    return <GuideFigure title="Default inline chunk execution" height={400}
+    return <GuideFigure title="Summing orders in chunks" height={400}
       label="Default chunk execution with source_work_per_attempt set to one. The coordinator submits chunk work on the root CUDA stream and synchronizes that stream before accepting each chunk's output. Partial states are merged on the root stream under the query's grant."
-      caption="The default chunk dispatcher runs inline on the coordinator. It accepts each chunk's output after synchronizing its execution stream. This drawing follows chunk work; source prefetch and RAPIDS internal streams are omitted.">
+      caption="Each chunk produces a partial sum. The last step adds the sums for each customer.">
       <Region x={16} y={16} w={768} h={132}
         label="CPU · coordinator on the GPU execution runtime" />
       <Region x={16} y={224} w={768} h={156}
@@ -400,11 +377,11 @@ export function StreamSchedule({parallel = false}: {parallel?: boolean}) {
         note={['Enqueue work on the root CUDA stream',
           'Wait in cudaStreamSynchronize before accepting the output']} tone="engine" />
       <Card x={40} y={272} w={216} h={88} name="Chunk 1"
-        note={['Decode input columns', 'Compute partial state']} tone="gpu" />
+        note={['Decode input columns', 'Sum paid orders by customer']} tone="gpu" />
       <Card x={292} y={272} w={216} h={88} name="Chunk 2"
-        note={['Decode input columns', 'Compute partial state']} tone="gpu" />
+        note={['Decode input columns', 'Sum paid orders by customer']} tone="gpu" />
       <Card x={544} y={272} w={216} h={88} name="Merge partials"
-        note={['Combine completed states', 'Produce the grouped result']} tone="engine" />
+        note={['Add the partial sums', 'Produce the grouped result']} tone="engine" />
     </GuideFigure>;
   }
 
@@ -471,12 +448,12 @@ export function StreamSchedule({parallel = false}: {parallel?: boolean}) {
 }
 
 export function ResultEgress() {
-  return <GuideFigure title="Result egress and host synchronization" height={568}
-    label="Result egress for one native fragment. On the host runtime, the first poll of the DataFusion result stream runs admission and the native schedule. Each chunk then takes one GPU pool job on algeon-gpu-{d}. The job sizes the chunk to at most 4 MiB of Arrow buffers and reserves that estimate in DataFusion's MemoryPool, enqueues cudaMemcpyAsync on the execution stream after the upstream kernels, waits in cudaStreamSynchronize, wraps the host buffers as Arrow arrays and shrinks the reservation to the batch size. The stream yields the RecordBatch, the next poll moves the next chunk, and the last chunk ends the stream."
-    caption="Each chunk is one GPU pool job. The job reserves its size estimate before the copy, enqueues the copy on the execution stream and holds its worker in cudaStreamSynchronize until the copy completes. The result stream keeps one chunk reservation at a time.">
+  return <GuideFigure title="Returning Arrow batches" height={568}
+    label="For each batch the worker reserves up to 4 MiB of host memory, copies the result from the GPU, waits for the copy and returns an Arrow RecordBatch to DataFusion."
+    caption="The client requests one batch at a time. A worker waits for each copy to finish.">
 
     <Region x={16} y={16} w={768} h={144} label="Host runtime · DataFusion result stream" />
-    <Region x={16} y={216} w={768} h={144} label="GPU pool · one algeon-gpu-{d} job per chunk" labelOffset={256} />
+    <Region x={16} y={216} w={768} h={144} label="GPU worker · one batch per job" labelOffset={256} />
     <Region x={16} y={416} w={768} h={136} label="GPU VRAM · execution stream" tone="gpu" />
     <Arrow id="egress:next-poll" points={[[488, 104], [312, 104]]} dashed />
     <EdgeLabel x={400} y={88} text="next poll" />
@@ -492,13 +469,13 @@ export function ResultEgress() {
     <EdgeLabel x={448} y={396} text="copy complete" anchor="start" />
     <Arrow id="egress:stream-order" points={[[248, 504], [288, 504]]} />
     <Card x={24} y={64} w={288} h={80} name="DataFusion poll"
-      note={['First poll: admission, native schedule', 'Each chunk: one pool job']} />
+      note={['Start the query on the first poll', 'Request a batch on later polls']} />
     <Card x={488} y={64} w={288} h={80} name="RecordBatch to the caller" tone="bridge"
       note={['Holds one chunk reservation', 'Last chunk ends the stream']} />
     <Card x={24} y={264} w={224} h={80} name="1. Size and reserve"
-      note={['Estimate ≤ 4 MiB of Arrow', 'try_grow in MemoryPool']} />
+      note={['Estimate ≤ 4 MiB of Arrow', 'Reserve host memory']} />
     <Card x={288} y={264} w={224} h={80} name="2. Copy and wait"
-      note={['Enqueue cudaMemcpyAsync', 'cudaStreamSynchronize']} />
+      note={['Copy to host memory', 'Wait for completion']} />
     <Card x={552} y={264} w={224} h={80} name="3. Build the batch"
       note={['Wrap host buffers as Arrow', 'Shrink reservation to size']} />
     <Card x={24} y={464} w={224} h={72} name="Result columns" tone="gpu"
@@ -511,7 +488,7 @@ export function ResultEgress() {
 export function GpuUdtfFlow() {
   return <GuideFigure title="PageRank inside a SQL query" height={824}
     label="GPU UDTF execution flow for PageRank within a SQL query. The relational pipeline on the left filters edge columns in cuDF. A zero-copy read lease passes edge buffers to cuGraph for graph construction and PageRank. The result is copied in device memory into independently owned cuDF columns for downstream filtering, joining, and aggregation, while native graph memory is settled and freed."
-      caption="Relational SQL operators (left) and the graph algorithm (right) share VRAM under one admission grant. Edge inputs are borrowed via a zero-copy read lease; algorithm results are copied into owned cuDF columns so native graph memory can be freed for downstream relational operators.">
+    caption="cuGraph borrows the edge columns. The scores go back to cuDF in a copy on the same GPU.">
 
     <Region x={8} y={8} w={784} h={800}
       label="GPU VRAM · one admitted attempt · shared memory cap" tone="engine" />
@@ -537,18 +514,18 @@ export function GpuUdtfFlow() {
       note={['to_dataframe → owned cuDF columns', 'vertex, value · SQL schema normalization']} tone="gpu" />
     <Card x={40} y={688} w={304} h={88} name="5. Downstream SQL"
       note={['Filter: value > 0.0001', 'Join: papers ON paper_id = vertex', 'Aggregate: GROUP BY field']} tone="gpu" />
-    <Card x={456} y={688} w={304} h={88} name="Settle and free"
-      note={['Free PageRank arrays; release read lease', 'Return VRAM to query pool', 'Capacity available for the hash join']} />
+    <Card x={456} y={688} w={304} h={88} name="Release graph memory"
+      note={['Release PageRank arrays', 'Return VRAM to query pool', 'Capacity available for the hash join']} />
   </GuideFigure>;
 }
 
 export function AttemptLifetime() {
   return <GuideFigure title="Query attempt lifetime" width={824} height={560}
-    label="Attempt lifecycle across three thread contexts. On the host runtime, the capability proof precedes execution and the attempt waits in the admission queue on the caller's task. On the device's algeon-gpu-{d} runtime, an envelope lifecycle job takes the lane, root stream and allocation domain, one QueryExecution job runs the whole GPU schedule on one worker, and each poll submits one job that materializes a chunk of at most 4 MiB, which the host runtime receives as an Arrow batch. The next poll loops back to the materialize job. When the stream reaches EOF, is dropped or is cancelled, the cleanup thread synchronizes the attempt's streams and returns capacity."
-    caption="The first poll waits for admission on the caller's task, then runs the whole GPU schedule as one pool job. Each later poll submits one job that moves at most 4 MiB to the host. Release follows the terminal outcome and the cleanup thread's synchronize.">
+    label="The caller waits for admission. A GPU worker runs the plan and copies the result to the host in batches of up to 4 MiB. After completion or cancellation, cleanup waits for GPU work before releasing capacity."
+    caption="The first poll starts the work. Later polls return batches. Cleanup runs after the attempt ends.">
 
     <Region x={8} y={16} w={784} h={140} label="Host runtime · caller task" tone="plan" />
-    <Region x={8} y={224} w={784} h={140} label="algeon-gpu-{d} runtime" labelOffset={280} tone="gpu" />
+    <Region x={8} y={224} w={784} h={140} label="GPU worker pool" labelOffset={280} tone="gpu" />
     <Region x={8} y={432} w={784} h={112} label="Cleanup thread" tone="engine" />
     <Arrow id="attempt:proof-queue" points={[[216, 108], [272, 108]]} />
     <Arrow id="attempt:queue-envelope" points={[[380, 148], [380, 192], [132, 192], [132, 272]]} />
@@ -560,24 +537,24 @@ export function AttemptLifetime() {
     <EdgeLabel x={696} y={192} text="next poll" anchor="end" />
     <Arrow id="attempt:release" points={[[760, 108], [808, 108], [808, 488], [760, 488]]} />
     <EdgeLabel x={792} y={404} text="EOF · drop · cancel" anchor="end" />
-    <Card x={24} y={68} w={192} h={80} name="Capability proof" note="Before execution" tone="plan" />
+    <Card x={24} y={68} w={192} h={80} name="Check the plan" note="Which GPUs qualify?" tone="plan" />
     <Card x={272} y={68} w={216} h={80} name="Admission queue"
-      note={['Wait for capacity', "On the caller's task"]} tone="plan" />
+      note={['Wait for capacity', 'Get a GPU and grant']} tone="plan" />
     <Card x={584} y={68} w={176} h={80} name="Arrow batch" note="≤ 4 MiB per poll" tone="bridge" />
-    <Card x={24} y={272} w={216} h={80} name="Envelope"
-      note={['Lifecycle job', 'Lane, root stream, domain']} tone="gpu" />
+    <Card x={24} y={272} w={216} h={80} name="Set up"
+      note={['Get a CUDA stream', 'Apply the memory limit']} tone="gpu" />
     <Card x={288} y={272} w={196} h={80} name="Execute"
-      note={['QueryExecution job', 'One worker']} tone="gpu" />
-    <Card x={532} y={272} w={228} h={80} name="Materialize chunk" note="One job per poll" tone="gpu" />
+      note={['Run the GPU plan', 'Keep results on the GPU']} tone="gpu" />
+    <Card x={532} y={272} w={228} h={80} name="Copy to the host" note="One batch per poll" tone="gpu" />
     <Card x={424} y={464} w={336} h={64} name="Synchronize, return capacity"
-      note="After the attempt's terminal outcome" tone="engine" />
+      note="Wait for pending GPU work" tone="engine" />
   </GuideFigure>;
 }
 
 export function AllocationPath() {
   return <GuideFigure title="Query allocation path" height={312}
     label="GPU operations allocate through the query's DeviceMemoryResource. The query resource checks the immutable cap. Accepted allocations use the device RMM resource and GPU storage; an allocation beyond the cap returns a typed failure."
-    caption="The grant authorizes a byte limit. Physical buffers are obtained as operations allocate. Unused grant capacity is still committed in the device ledger.">
+    caption="The allocator checks the limit before asking the GPU memory pool for space.">
 
     <Arrow id="allocation:request" points={[[232, 72], [296, 72]]} />
     <Arrow id="allocation:accept" points={[[504, 72], [568, 72]]} />
@@ -586,9 +563,9 @@ export function AllocationPath() {
     <Arrow id="allocation:reject" points={[[400, 112], [400, 208]]} dashed />
     <EdgeLabel x={416} y={164} text="over cap" anchor="start" />
     <Card x={24} y={32} w={208} h={80} name="GPU operation" note="cuDF / graph / vector / ML" tone="gpu" />
-    <Card x={296} y={32} w={208} h={80} name="Query resource" note="Enforce the immutable cap" tone="engine" />
-    <Card x={568} y={32} w={208} h={80} name="RMM resource" note="Reuse or allocate" tone="bridge" />
-    <Card x={296} y={208} w={208} h={80} name="Typed failure" note="Allocation rejected" tone="reject" />
+    <Card x={296} y={32} w={208} h={80} name="Check the grant" note="All lanes share one limit" tone="engine" />
+    <Card x={568} y={32} w={208} h={80} name="GPU memory pool" note="Reuse or allocate" tone="bridge" />
+    <Card x={296} y={208} w={208} h={80} name="Request declined" note="The operator may retry" tone="reject" />
     <Card x={568} y={208} w={208} h={80} name="GPU storage" note="Columns and scratch" tone="gpu" />
   </GuideFigure>;
 }

@@ -1,318 +1,100 @@
 ---
 sidebar_position: 7
-description: Which layer owns each Algeon error, how errors are created and wrapped, what each diagnostic surface may disclose, and how to extend the contract.
+description: How a failure reaches Rust and Flight SQL clients, which details are safe to share and what determines retry advice.
 ---
 
 # Error ownership
 
-If you're handling errors in an application, see
-[Handling Errors](../integration/handling-errors.mdx) for retry steps and
-[Error Codes](../reference/error-codes.mdx) for Flight SQL statuses. If
-you're adding an error, follow the ownership, conversion and disclosure
-rules here. The construction rules are in the
-rustdoc for `crates/algeon-query-planning/src/error.rs` and
-`crates/algeon/src/error.rs`.
+A full queue and a query over its memory limit both return
+`RESOURCE_EXHAUSTED` in Flight SQL. Waiting can help the first query.
+The second needs a smaller working set or a different limit.
+**Read the [error code](../reference/error-codes.mdx) to tell them apart.**
 
-## Ownership by layer {/* #ownership-by-layer */}
+## Where does the error come from? {/* #ownership-by-layer */}
 
-Algeon keeps an error typed at the layer that owns the failure and converts it
-only when crossing a layer boundary.
+The layer that detects a failure gives it a code. As the error crosses
+each boundary, Algeon keeps the cause and adds context for the next caller.
 
-| Layer | Error type | Responsibility |
-| --- | --- | --- |
-| `query-planning` | `QueryError` | Canonical DataFusion-independent error taxonomy, plus IR, optimizer, capability, proof and admission failures. |
-| `query-runtime` | planning's `QueryError` | Attempt lifecycle, query service, device ledger, grant, cache, observation and metric failures, with no taxonomy of its own. |
-| `query-engine` | planning's `QueryError` | Native execution failures. |
-| DataFusion adapter | `algeon::error::Error` | DataFusion planning and execution context, and projection of native errors into the public adapter taxonomy. |
-| DataFusion traits | `DataFusionError` | Framework boundary only. Algeon errors cross it as a typed `External` source. |
-| Embedded queries | `QueryFailure` | Original `DataFusionError` plus the sealed attempt report when a query started. |
-| DataFusion server module | `ServerError` / `tonic::Status` | Server lifecycle, client-safe messages, gRPC codes, metadata and retained diagnostics under `algeon::server`. |
-
-- The `algeon-server` package only launches the server module.
-- Fix a missing classification at its owner. If a cuDF or cuGraph error lacks
-  the typed information Algeon needs, extend the owning component crate. The
-  adapter does not parse its message.
-- In-process, ordinary DataFusion errors carry no Algeon adapter identity:
-  `find_algeon_error()` and `QueryFailure::algeon_error()` return `None`, and
-  the original `DataFusionError` stays unchanged. At presentation boundaries
-  (`QueryFailure::code()` and the built-in Flight SQL server), Algeon
-  classifies ordinary DataFusion errors into public codes such as
-  `datafusion_planning` or `field_not_found`, and Flight emits
-  `x-algeon-error-*` metadata on the resulting gRPC status. Receiving
-  `x-algeon-error-code` therefore proves server classification, not that an
-  Algeon adapter error was in the original chain.
-- Transport errors below the server carry no `x-algeon-*` metadata and keep
-  the client's transport policy.
-- Protocol policy outside the built-in server belongs to the host application.
-
-A native candidate declined during standard physical planning is not an
-error. `NotSupported` and `NotSelectedByCost` are candidate
-outcomes in a `PlanningReport`, never error codes or `DataFusionError`s, and the
-original DataFusion plan remains executable. A malformed plan, a plan that `native_required` mode rejects
-because it needs DataFusion CPU, or a runtime failure is an error.
-
-## Creating and wrapping errors {/* #creating-and-wrapping-errors */}
-
-Create the error where the failed contract is known:
-
-- Use the shared `QueryError` for DataFusion-independent planning, runtime and
-  engine behavior, and add its canonical code and mappings in
-  `query-planning`.
-- Use adapter `Error` for DataFusion-specific planning, wrappers and public
-  integration behavior.
-- A `QueryError` reaching the adapter is converted at that boundary. The
-  constructor is internal to contributors and does not serve as a public
-  integration entry point.
-  The conversion maps the native code and preserves native code, kind, status,
-  operation, message, non-colliding facts and source. Integrators need only the
-  public constructors and `find_algeon_error()`.
-- Use the existing typed lower-layer constructors and provenance at cuDF,
-  cuGraph, cuVS or cuML boundaries. Their mappings use enums and status, never
-  message text. Each component crate owns its error model. A cuGraph or cuVS
-  status can record later CUDA probe evidence, so it is not derived from the
-  component code.
-- `kind` and `status` are mappings derived from `code`. Add a new `code` first,
-  then update the exhaustive mappings and contract tests.
-
-Configuration validation failures use `invalid_configuration` at both layers,
-never a plan code. The input is a service, backend, device or server setting.
-The code has kind `invalid_input` and status `permanent`. The runtime reports
-the setting name from the device profile (the same name as the TOML key under
-`[[admission.device_profiles]]`), the configured value, the limit it was
-checked against, and the largest accepted value where one exists. Byte values
-print as exact bytes followed by GiB truncated to two decimals, for example
-`102005473280 bytes (95.00 GiB)`. `invalid_plan` and `invalid_execution_plan`
-remain for malformed query plans and engine-internal consistency checks.
-
-Operations are stable dotted identifiers. Error messages state the failed
-contract condition, facts provide machine-readable diagnostic context, and
-sources preserve root causes. Feature modules and transport adapters do not
-introduce secondary error taxonomies.
-
-Use the result type owned by the current layer: native `Result<T>` across
-planning, runtime and engine, adapter `Result<T>` before DataFusion, and
-DataFusion's result type in DataFusion traits. Let `?` perform the single
-adapter-to-DataFusion conversion, `DataFusionError::External(Box::new(algeon_error))`.
-There is deliberately no blanket conversion in the other direction.
-
-`QueryResult<T>` is for application code. `QueryFailure` accepts an adapter
-error through that same `External` conversion, or a DataFusion error unchanged.
-It projects a code for both using the existing classifier without Flight's DDL
-context. This does not give a foreign error an adapter identity
-(`algeon_error()` returns `None`). The built-in Flight SQL server applies the
-same classifier with DDL context when converting a plain `DataFusionError` to a
-gRPC status with `x-algeon-error-*` metadata, while keeping the `DataFusionError`
-as the internal source. `Error::find` searches standard error chains and
-DataFusion collections with the same bounds as `find_algeon_error`.
-`Error::native_error` borrows the immediate native source without changing its
-classification.
-
-Correlation validation names `query_id` or `trace_context` and the failed
-condition, including the UTF-8 byte limit for oversized values. The runtime
-does not include the submitted value in the message or facts, so the adapter
-can reuse that message when an attempt cannot start.
-
-`QueryFailure` formatting includes the classification and a sanitized adapter
-message or a fixed DataFusion sentence. Its caller text uses the same detail
-and remedy rules as Flight without Flight metadata or action pointers.
-The original source is for trusted inspection. See
-[embedded failures](../integration/handling-errors.mdx#embedded-failures).
-
-## Retry evidence {/* #retry-evidence */}
-
-Once native GPU execution starts, a failure closes the attempt, and Algeon does
-not replay the retained CPU plan. Native-owned failures stay typed, while a
-DataFusion-owned boundary failure keeps its DataFusion identity.
-Engine-internal bounded retries are owned by the exact execution operator and
-recognize only their explicit resource cases.
-
-`QueryAdmissionOutcome` projections are policy-neutral; the application still
-decides whether to queue, shed or return a protocol error. A post-admission OOM
-goes through `from_execution_error`, because it is an execution failure and
-an active attempt cannot retroactively wait for admission queue capacity.
-
-The sealed `QueryAttemptReport::retry_advice` is the authoritative recovery
-signal for an attempted query. It is derived only after terminal outcome, GPU
-cleanup, capacity disposition, device health, native-fault isolation and
-resource evidence are committed. Backend health checks (`BackendUnhealthy`,
-`Unknown` fault isolation, or a primary failure with reason `backend_unhealthy`)
-take precedence over the terminal outcome, including `Succeeded`, cancellation,
-drop, panic or other failures. Each `AttemptRetryRecovery` determines one
-canonical `AttemptRetryPrerequisite` (read through `recovery()` and
-`prerequisite()`); serialized projections still emit both fields and reject
-inconsistent pairs on deserialization.
-
-| Evidence in the sealed report | Advice it can give |
+| Layer | What it returns |
 | --- | --- |
-| Admission queue full, queue wait elapsed or memory grant wait timed out (`ServiceOverloaded`) | `Backoff` (`CapacityAvailable`). |
-| An exact reservation or allocation limit | `ChangeConfiguration` (`ConfigurationChanged`). |
-| Proven device-local quarantine | `RetryAnotherEligibleDevice` (`QuarantinedDeviceAndEligibleAlternate`) when an alternate device is eligible, `DoNotRetry` when none is eligible, or `Indeterminate` when eligibility evidence is unavailable. |
-| Unknown isolation | `RecoverBackend` (`BackendRecovered`), including after a succeeded query whose cleanup isolation could not be established. |
-| Missing evidence | `Indeterminate` (`EvidenceUnavailable`). |
+| Planning, runtime and execution | A shared [`QueryError`](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-planning/src/error.rs) with the native cause. |
+| DataFusion adapter | An [`Error`](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/error.rs) wrapped once in `DataFusionError::External`. |
+| Embedded Rust | A `QueryFailure` with the original DataFusion error and a report if the attempt started. |
+| Flight SQL | A gRPC status, a caller-facing message and selected metadata. |
 
-If backend recovery is unnecessary, success yields `NoRetryNeeded` and
-cancellation, drop or panic yields `DoNotRetry`. A transport delivery failure
-does not change the sealed attempt outcome.
+### Wrapping errors {/* #creating-and-wrapping-errors */}
 
-The engine never retries from this advice. Before resubmitting a failed
-attempt, satisfy the paired prerequisite, account for any stream batches
-already delivered and verify idempotency for operations with side effects.
-A rejected start, setup failure or planning failure before an attempt starts
-produces no attempt report. Without that report, stop automatic resubmission
-even if `sealed=true` or `status=temporary`.
+Use the adapter's conversion into `DataFusionError::External` at the
+DataFusion boundary. In Rust, `find_algeon_error()` finds the typed
+source inside the wrapper.
 
-## Disclosure model {/* #disclosure-model */}
+Ordinary DataFusion errors keep their original type. The server can still
+assign a code such as `field_not_found`. In Rust, `failure.algeon_error()`
+returns `None` for these errors.
 
-Raw facts and source chains are trusted in-process diagnostics. They may
-contain query literals, object paths, identifiers, backend messages or
-credentials. Each surface below carries a different projection of one error,
-and tests compare each surface on its own terms, never as equal strings.
+### What if a plan can't run on the GPU?
 
-| Surface | Raw facts | Log-safe facts | Blocking text and column names | Non-ASCII text | Source chain |
-| --- | --- | --- | --- | --- | --- |
-| Flight status message | Only `native_message`, for the kinds metadata projects it for. | No. | Yes, in full. | Kept. | No. Narrowed kinds get static text. |
-| gRPC metadata | Only the [projected facts](#projected-facts). | Selection ignores `with_log_safe_fact`. | Yes, as `x-algeon-blocking-subject` and the `unsupported_column` keys. | Omitted and listed under `x-algeon-omitted-facts`. | No. It is retained locally. |
-| Operational logs and adapter `Debug` | No. `with_fact` stays hidden. | Yes, sanitized and truncated as defense in depth. | No. Only `blocking_kind` and `reason`. | Sanitized. | Only bounded cause diagnostics. |
-| `GetQueryStats` structured error | No. Log-safe facts plus caller-visible schema details, as `fact.<name>`. | Yes. | Yes, as `fact.blocking_subject` and `fact.unsupported_column`. | Kept, without wire limits. | Capped source diagnostics. |
-| Sealed attempt report | A bounded allowlist from the primary failure. | Its own closed allowlist. | No. | Not applicable. | No. |
-| Trusted in-process diagnostics | Yes. | Yes. | Yes. | Kept. | Yes. |
+An unsupported operator is a [planning decision](./native-lowering.mdx#selection-fallback-and-mixed-execution).
+In `native_preferred` mode the operator can stay on the CPU.
+In `native_required` mode a completed plan that still needs CPU operators
+fails. Once GPU execution starts, Algeon never replays the query on the CPU.
 
-- Trusted in-process diagnostics are native `QueryError` formatting,
-  `QueryError::to_json()`, adapter `Error::trusted_diagnostic()` and the
-  coverage API's `trusted_diagnostic`. None of them is a client response or a
-  log line.
-- Adapter `with_fact` stays hidden from log and retained-diagnostic
-  projections. `with_log_safe_fact` is an explicit opt-in for bounded
-  operational classifications.
-- Native facts are raw at the adapter too, with two exceptions that
-  `from_native` copies into the log-safe projection: the byte counts of a
-  memory failure (carried as typed integers from `FailureContext`, or validated
-  once on ingestion for raw string facts) and `rapids_library`, whose value
-  each RAPIDS library wrapper writes from a closed vocabulary.
-- `Error::message()` never carries blocking text or caller column names.
-  `blocking_kind` is a log-safe fact next to `reason`, and so is the `rule`
-  of a plan-validation rejection.
-- For the kinds whose metadata carries `native_message`, a status message
-  that is the error message gets `: <native_message>` appended; the logged
-  `client_message` does not. A message that already quotes the native message
-  is not extended, and a fixed sentence such as a source failure's stays
-  fixed.
-- DataFusion's own text for a statement it rejected reaches the status message
-  and query stats as `ClientDetail::DataFusionText`, never the log. The adapter
-  message of such a failure is a fixed sentence for its code.
-- Log lines carry no statement text. Query stats retain it with `OPTIONS`
-  values masked.
-- The sealed attempt report does not copy arbitrary messages or facts.
-- The Flight status and the rejected `EXPLAIN GPU` summary row read their code
-  and text from the same client projection. That projection opens every
-  `final_plan_requirement_unsatisfied` text with
-  `native_required mode rejected a plan that needs DataFusion CPU: `, so the
-  caller sees the mode it configured rather than the planner's requirement
-  name.
-- Metadata and query stats are machine-readable projections beside the status
-  message and do not replace it. The allowlist and masking rules apply to
-  them, and neither the status message nor metadata exposes raw facts or the
-  source chain.
-- Preserve the typed source for internal diagnosis unless the owning boundary
-  deliberately omits it because the foreign text can expose a sensitive
-  location.
+## Is it safe to retry? {/* #retry-evidence */}
 
-## Projected facts and wire limits {/* #projected-facts */}
+Check the [final attempt report](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-runtime/src/observability/attempt_report.rs).
+The runtime issues retry advice after it knows the outcome, cleanup status
+and whether the device can safely accept work.
 
-The Flight server projects only these facts into metadata, and only when the
-error carries them:
+- **Queue full.** `Backoff` means wait for capacity.
+- **Query limit exceeded.** `ChangeConfiguration` means the same request
+  under the same limit can fail again.
+- **Device fault.** A retry on another device requires evidence that the
+  fault is isolated and another eligible GPU is available.
+- **Backend recovery required.** Recover before the next request, even if
+  the query succeeded. Keep the successful result.
 
-| Facts | Condition |
+Without a report, stop automatic retries. Before submitting a new attempt,
+account for any batches already delivered and check that repeating the
+statement is safe. [Handling errors](../integration/handling-errors.mdx#retry-and-recovery-are-evidence-based)
+shows how to read the advice in Rust and Flight SQL.
+
+## Who can see the details? {/* #disclosure-model */}
+
+A failed query can contain SQL literals, paths or credentials. Use the
+diagnostics intended for each audience.
+
+| Audience | What they can see |
 | --- | --- |
-| `unsupported_column`, `unsupported_column_type`, `unsupported_column_role`, `blocking_kind`, `blocking_subject`, `predicate_role`, `reason`, `rule`, `required_option` | Always when present. |
-| `algorithm`, `iterations`, `max_iterations`, `epsilon` | Always when present. |
-| `native_message` | Only for cancellation, not-found, permission, auth, planning, invalid-input and unsupported kinds. |
-| `native_operation`, `budget_operation`, `requested_allocation_bytes`, `budget_bytes`, `budget_current_bytes`, `budget_peak_bytes` | Only for the resource-exhausted kind. |
+| Submitting caller | A client message that may name columns or quote SQL, plus the caller's query statistics. |
+| Operators | Sanitized classifications and explicitly log-safe facts. Logs omit statement text and caller column names. |
+| Retry logic | A limited set of facts in the sealed report. |
+| Trusted local tools | Raw facts and the original error chain. Keep these out of logs and client responses. |
 
-- Each key is the fact name with `x-algeon-` prepended and each `_` written as
-  `-`, for example `x-algeon-requested-allocation-bytes`.
-- Operation values are code identifiers. Byte values are formatted from the
-  adapter's typed memory diagnostics; a raw `with_fact` value that is not an
-  unsigned integer is rejected on ingestion and omitted.
-- `rule` names the planner check that refused a plan, such as
-  `regexp_replace_replacement_must_not_be_empty`. Planning records a
-  validator's own `reason` fact under that key in its rejection facts, so
-  `reason` on a `final_plan_requirement_unsatisfied` error is the capability
-  reason code.
-- Internal, dependency, invariant, and execution failures never expose raw
-  native text in metadata, regardless of what appears in their status messages.
-- A cuGraph precondition failure is invalid input. Its `native_message` ends
-  with libcugraph's reason without source location, for example
-  `SSSP source vertex is not in the graph`.
-- Client-visible fact selection is independent of `with_log_safe_fact`. A
-  producer attaches `native_message` as a trusted in-process diagnostic whose
-  content is already safe to expose on the allowlisted validation paths, and
-  the server gate decides the projection.
-- The statement boundary adds query and correlation identifiers.
-- `GetQueryStats` retains projected facts as `fact.<name>`, such as
-  `fact.reason`, `fact.unsupported_column`, `fact.unsupported_column_type`,
-  `fact.unsupported_column_role`, `fact.blocking_kind` and
-  `fact.blocking_subject`.
+### What goes into Flight metadata? {/* #projected-facts */}
 
-Metadata values must be transmittable ASCII and are capped at 256 bytes per
-value with a `...` marker. A value that cannot cross the wire, such as a
-non-ASCII schema detail or column name, is omitted and listed under
-`x-algeon-omitted-facts`. The full diagnosis stays available in the status
-message and query stats.
+The [Flight server](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/server/error.rs)
+selects facts independently of the logging rules. These can include a
+blocking column, a planner rule or algorithm parameters. The [error kind](../reference/error-codes.mdx#flight-sql-reference)
+determines whether `native_message` is visible. Resource errors can include
+the operation and allocation sizes.
 
-### Memory failure facts {/* #memory-failure-facts */}
+Each fact uses an `x-algeon-` key with hyphens in place of underscores.
+Values must be ASCII and are capped at 256 bytes. For example, a non-ASCII
+column name can appear in the status message while its key appears in
+`x-algeon-omitted-facts`. Check `GetQueryStats` for the full detail.
 
-- A query-domain allocation failure reaches Rust with status
-  `CUDF_ERROR_OUT_OF_MEMORY`, its failure source (`RESERVATION_LIMIT` or
-  `PHYSICAL`), the domain and member identity, and the requested bytes. libcudf
-  calls that allocate through CUB's environment API receive the failure as
-  `cudaErrorMemoryAllocation` and rethrow it as a CUDA error
-  ([NVIDIA/cudf#25993](https://github.com/NVIDIA/cudf/issues/25993)). The cuDF
-  shim records each attributed failure for the calling thread and reports such
-  a CUDA error with the recorded attribution.
+### Which memory number matters? {/* #memory-failure-facts */}
 
-- The allocation peak is the highest byte count the allocator recorded for the
-  query memory domain, including the working set of the failing operation. A
-  request that failed against the grant did not fit beside it.
-- Both paths report counters for the attempt's query memory domain (all stream
-  members of the query together, bounded by the attempt grant): an operation
-  running under a budget token captures `query_usage` inside the cuDF budget
-  scope, while any other operation samples `attempt_allocation_domain_usage` at
-  the engine boundary.
-- The message carries no current-usage figure, because a sample taken once the
-  error is returned reflects the working set the failing operation has already
-  released. A figure the error does not carry is left out of the message.
-- `GetQueryStats` keeps the requested, peak, grant and current byte counts as
-  facts of its `[structured_error]` section. The `allocator_high_water_bytes`
-  column of its `[execution]` row holds the peak of the attempt's allocation
-  domain, for failed attempts as well as successful ones.
+Compare the failed request, peak allocation and grant. Current usage can
+already have fallen by the time the error reaches the caller. The
+[memory failure guide](../integration/handling-errors.mdx#memory-failures)
+distinguishes the query cap from physical GPU exhaustion.
 
-## Extending the contract {/* #extending-the-contract */}
+## Adding an error {/* #extending-the-contract */}
 
-When adding an error:
-
-1. Add the most specific code at the owning layer.
-2. Update the code-to-kind and code-to-status mappings. Never infer either from
-   the variant name.
-3. Map native codes exhaustively at the adapter boundary while preserving the
-   original native classification. For adapter codes that share native
-   semantics without translation (currently `query_memory_limit_exceeded`,
-   `device_out_of_memory` and `device_allocation_failed`), delegate the label,
-   `kind` and `status` directly to `QueryErrorCode` in `ErrorCode`; keep
-   protocol-kind translations, name conversions and many-to-one projections
-   explicit at the adapter boundary.
-4. Decide explicitly whether each fact is raw, log-safe, attempt-report-safe or
-   Flight-visible. Each is a separate choice in the
-   [disclosure model](#disclosure-model).
-5. Extend the existing error, admission, attempt-report or Flight contract
-   tests. A useful regression test fails when the mapping or boundary behavior
-   is reverted.
-
-The canonical implementation points are:
-
-- `crates/algeon/src/error.rs`
-- `crates/algeon/src/error/code.rs`
-- `crates/algeon-query-planning/src/error.rs`
-- `crates/algeon-query-runtime/src/observability/attempt_report.rs`
-- `crates/algeon-query-engine/src/exec/`
-- `crates/algeon/src/server/error.rs`
+1. Define the code where the failure occurs. Derive its kind and status
+   from the code. Use typed component errors instead of parsing messages.
+2. Update the [adapter mappings](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/error/code.rs)
+   and preserve the original classification and cause.
+3. Choose which facts each audience can see. Test the mapping and the
+   disclosure rules at each affected boundary.

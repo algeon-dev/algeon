@@ -1,25 +1,22 @@
 ---
 sidebar_position: 5
 title: GPU table functions
-description: "Follow GPU UDTF inputs, buffer ownership and completion from cuDF through cuGraph, cuVS or cuML and back into SQL."
+description: Follow a PageRank query through cuDF and cuGraph, see which buffers move and learn when repeated calls can differ.
 ---
 
 import {GpuUdtfFlow} from '@site/src/components/design/GuideDiagrams';
-import styles from '@site/src/components/design/styles.module.css';
 
 # GPU table functions
 
-Algeon adds a GPU table function's input subqueries to the DataFusion plan,
-runs the algorithm on the GPU and passes its output columns to the next SQL
-operator. At each handoff, the transfer contract determines who owns the device
-buffers and when a consumer can read or release them.
+A GPU table function takes a SQL query as input and returns a table you
+can filter, join or aggregate. The inputs and outputs can stay on the GPU
+throughout the query.
 
 ## An algorithm inside a query
 
-Assume registered relations `citations(src, dst, citation_year)` and
-`papers(paper_id, field)`, with matching integer vertex IDs. This example
-filters the graph's edges before PageRank, filters the scores afterward, then
-joins paper metadata and aggregates by field:
+How many papers in each field score above a given threshold? This query
+uses citations from 2020 onward to compute PageRank, then joins the scores
+to the paper metadata.
 
 ```sql
 WITH ranked AS (
@@ -40,238 +37,103 @@ WHERE r.value > 0.0001
 GROUP BY p.field;
 ```
 
-The edge predicate changes the graph on which PageRank runs. The score
-predicate applies to its output. The same predicate placed before the algorithm
-would change the query's meaning. See the [PageRank reference](../cugraph/udtfs/centrality/cugraph_pagerank.mdx)
-for a captured dataset example and the full argument contract.
-
-Each SQL family registers a DataFusion `RelationPlanner`. Named relation
-arguments become logical plan children, including separate roles such as
-cuVS `dataset` and `queries`, or cuML `training` and `predict`. Extension
-planning creates the GPU execution nodes. Native lowering represents the
-operation as `GraphAlgorithm`, `VectorAlgorithm` or `MlAlgorithm`, with
-explicit inputs and a result schema. The compiled schedule contains the
-corresponding algorithm task.
-
-The illustration below follows an uncached call with supported surrounding
-SQL selected for native execution. Separate native fragments can exchange
-GPU-resident results within the attempt. Each fragment has its own compiled
-schedule.
+**Filter placement changes the answer.** The year filter determines which
+edges [PageRank](../cugraph/udtfs/centrality/cugraph_pagerank.mdx) sees.
+The score filter runs after PageRank, so even papers below the threshold
+can influence other papers' scores.
 
 <GpuUdtfFlow />
 
-Execution mode determines the host boundaries. In
-[`functions_only`](../integration/execution-modes.mdx),
-ordinary input subqueries and surrounding SQL execute on DataFusion CPU.
-Their Arrow batches require upload, and a CPU consumer requires host result
-materialization. A supported native consumer can continue from GPU columns
-without that intermediate round trip over PCIe.
+In [`functions_only` mode](../integration/execution-modes.mdx#functions-only),
+DataFusion runs the surrounding SQL on the CPU. The edge columns travel to
+the GPU and the scores come back as Arrow batches.
 
-## From cuDF columns to a cuGraph result
+## Which data gets copied? {/* #from-cudf-columns-to-a-cugraph-result */}
 
-The cuDF frame retains ownership of its edge columns. Calling
-`try_prepare_device_table_export()` creates a `PreparedTableExport` containing
-the column layout, buffer ranges and device placement, together with producer
-readiness. The export also retains a shared owner of the frame. The preparation does
-not copy the edge values or transfer their allocation to cuGraph.
+cuGraph borrows the edge columns from cuDF and builds its own graph.
+[Normalizing vertex IDs](../cugraph/graph-options.mdx#vertex-id-width)
+can allocate temporary columns.
 
-The cuGraph resource handle binds to the execution runtime's device, CUDA
-stream and memory resource. Before graph construction, a read lease orders
-consumer access after the producer's work. The import checks the selected
-column types, active ranges and null contract. Graph construction then
-creates its own representation, including renumbering when requested.
-Before the export, the graph node casts Int64 vertex id columns whose values
-fit Int32 to Int32, one column at a time, and releases each Int64 column once
-its Int32 copy exists; the rule is in
-[Vertex id width](../cugraph/graph-options.mdx#vertex-id-width).
-The `python_cugraph` construction path can first copy edge columns into owned
-cuDF storage for normalization. These steps can allocate and copy within
-VRAM. Their precise semantics are covered by
-[Graph Inputs and Construction](../cugraph/graph-options.mdx).
+PageRank owns its output arrays. Algeon copies them into cuDF columns on
+the same GPU so the SQL join can use the scores after cuGraph frees its
+arrays. Both copies occupy GPU memory during that handoff.
 
-For PageRank, the native result object owns its vertex and score arrays.
-`to_dataframe(runtime)` copies those arrays into independently owned cuDF
-columns on the same GPU. The result can then outlive the cuGraph result
-object. Result-schema normalization supplies the SQL-facing `vertex` and
-`value` columns, widening the vertex column of a graph built with Int32 ids
-to the declared type, and the native consumer can apply its filter, join or
-aggregate to the resulting `GpuDataFrame`.
+### When can the buffers be freed? {/* #ownership-lasts-through-gpu-completion */}
 
-The PageRank result copy consumes device-memory bandwidth and temporarily
-requires both allocations. Because this boundary stays in VRAM, no host
-materialization occurs, but the graph preparation and result conversion still
-have measurable costs.
+A CUDA call can return while the GPU is still reading. A
+[read lease](https://github.com/algeon-dev/algeon/blob/main/components/algeon-interop/src/lease.rs)
+makes the consumer wait for the producer and keeps the buffers alive until
+the read completes. If completion can't be confirmed, retained storage
+stays allocated and [cleanup](./admission.mdx#resident-handoff-and-release)
+can take the device out of service.
 
-## Ownership lasts through GPU completion
+### What about vectors and models? {/* #cuvs-and-cuml-layouts-and-result-ownership */}
 
-Rust lifetimes protect the borrowed view during submission. CUDA operations
-can finish after a Rust call returns, so the interop contract also carries
-completion evidence. `algeon-interop` owns this contract. The cuDF adapters
-provide its CUDA implementation and expose the types through
-`cudf::interop::contract`.
+- **[cuVS](../cuvs/vector-inputs.mdx)** can borrow compatible list vectors
+  directly. Separate feature columns need packing into a matrix. For kNN,
+  the output maps neighbor positions back to the original IDs.
+- **[cuML](../cuml/ml-inputs.mdx)** packs features into the layout the
+  algorithm requires. Prediction keeps the model and input matrix alive
+  through the last read.
 
-| State | Storage owner and ordering |
-| --- | --- |
-| Prepared export | The producer still owns the allocation. The description records its layout and readiness, and can retain a shared producer owner. |
-| Active read lease | The consumer stream is ordered after producer readiness, using a CUDA event when needed. The lease bounds access to the export. |
-| Read submitted | `complete()` records completion after the consumer's reads. A pending `LeaseCompletion` retains its witness and producer owner until those reads finish. |
-| Owner release | Explicit synchronization or destruction settles the pending completion before releasing its retained owner. The allocation remains live while other owners still use it. |
+Both can hand compatible output buffers to cuDF directly. SQL vector indexes
+and models fitted by a function last only for that execution.
 
-`complete()` can return while the GPU is still reading. A cuGraph graph can
-retain the pending input completion, allowing construction to return without
-an immediate host wait on that lease. Graph parking settles these input
-completions before the graph enters a reusable cache. An export without a
-retained owner requires synchronization before lease completion returns.
+## What counts toward the memory limit? {/* #resident-results-and-the-query-memory-cap */}
 
-The cleanup paths cover early returns as well. A dropped incomplete read
-lease invokes the backend completion fallback; a dropped pending
-`LeaseCompletion` waits on its witness. If that wait fails, the retained owner
-is deliberately leaked because queued reads may still reference it. Attempt
-cleanup and device capacity reuse follow the
-[completion and release contract](./admission.mdx#resident-handoff-and-release).
+Input matrices, temporary storage and results share the query's
+[GPU grant](./admission.mdx#device-profiles-and-grants) with the surrounding
+SQL. A [cached graph](../cugraph/overview.mdx#reuse-in-bounded-servers)
+has a separate charge. Running PageRank on it still uses the query's budget.
 
-Active cuGraph, cuVS and cuML resources are bound to their runtime context.
-Their Rust wrappers restrict transfer between threads. The engine creates them
-inside the attempt's execution job on an `algeon-gpu-{d}` worker, and a `!Send`
-handle cannot leave that job. `ParkedGraph` (`Send + !Sync`) is the form that
-moves between attempts. A graph prepared for cache transfer uses `ParkedGraph`
-with a completion event. When an attempt resumes it on its stream, that event
-establishes the dependency before algorithm execution.
+## Does a repeated call run twice? {/* #one-evaluation-per-invocation */}
 
-## cuVS and cuML layouts and result ownership
+Two calls written separately run separately, even with identical arguments.
+Two references to the same call in a CTE or view can share one result.
 
-Columnar SQL input and an algorithm's matrix layout can differ. The supported
-element types, null checks and shape checks are part of the library boundary.
-For list vectors, Algeon validates the active offsets and common vector
-dimension before exposing a tensor view.
-
-<div className={styles.algorithmComparison}>
-
-| Boundary | cuGraph | cuVS | cuML |
-| --- | --- | --- | --- |
-| Algorithm input | Edge columns become a constructed graph. Normalization and renumbering can create additional storage. | Separate feature columns are packed into a dense matrix. Supported, validated list children can be borrowed as tensors when the runtime binding matches. Other paths copy or pack. | SQL execution packs feature relations into the matrix layout required by the operation, such as column-major TSVD or row-major prediction input. |
-| Result to cuDF | PageRank copies cuGraph-owned result arrays into cuDF columns on the device. | Runtime-owned output buffers can be consumed as cuDF columns without copying that allocation. Relational assembly can still gather IDs, sort or create other columns. | Validated runtime-owned output buffers can become cuDF columns. Matrix unpacking and output ID assembly can require further device work. |
-| Algorithm state | An eligible constructed graph can use the server's accounted graph cache. | SQL indexes and fitted transforms are local to one query execution. There is no persistent SQL vector-index cache. | Fitting UDTFs release their model after the call. Forest inference binds an imported model. SQL does not expose a reusable fitted-model cache. |
-
-</div>
-
-kNN output assembly maps neighbor ordinals back to relation IDs and orders
-the returned neighbors on the GPU. A cuML
-prediction retains its model and feature matrix through the native read
-lifetime, even though the output becomes a separate relation.
-
-The input contracts are documented in [Vector Inputs](../cuvs/vector-inputs.mdx)
-and [ML Inputs](../cuml/ml-inputs.mdx). The API references describe
-[cuVS index lifetimes](../cuvs/overview.mdx#execution) and
-[cuML model lifetimes](../cuml/overview.mdx#execution-and-lifetime).
-
-## Resident results and the query memory cap
-
-For an uncached UDTF, graph workspaces, packed matrices and algorithm outputs
-allocate through the query domain under the attempt's immutable grant,
-alongside relational intermediate buffers. cuML pool streams also allocate
-within that domain and share the query memory limit.
-
-Reusable cached graphs have separate device-ledger charges. On a cache hit,
-the attempt stream synchronizes with the parked graph, while algorithm
-workspaces and outputs allocate under the borrowing attempt. Graph insertion
-copies edges into the cache allocation scope, constructs the graph, and copies
-the algorithm result into the attempt domain. The
-[Memory and query lifetime page](./admission.mdx#resident-handoff-and-release)
-governs device buffer leases, column-level identity tracking and ledger charges.
-
-Shared relational subplans across GPU function inputs and query roots
-(including inlined CTEs) follow
-[Shared resident subplans](./native-lowering.mdx#shared-resident-subplans).
-Edge inputs that filter one `DISTINCT` CTE by period, and a root aggregate
-over all of that CTE, read one producer when the root's copy scans the row
-groups both periods select; each reader filters the producer's output by its
-own period. Separate graph invocations that read an identical edge relation
-build separate graph instances.
-
-### One evaluation for each call site {/* #one-evaluation-per-invocation */}
-
-The relation planner gives each SQL call of a GPU function an invocation
-identity. DataFusion copies a CTE or view at every reference, and each copy
-keeps that identity, while two calls with identical text receive different
-ones. Within one query execution, the references of one call read a single
-evaluation. A function in the [reproducibility table](#reproducibility) then
-returns one relation to every reader, apart from the separate evaluations
-listed below.
-
-Inside a composed island, the first occurrence to run computes the
-GPU-resident result. Later occurrences read that result and skip their own
-input subplans. The handle stays under the attempt's grant until the final
-reader completes. A result option pushed into one occurrence, such as a
-`LIMIT` absorbed by a cuGraph producer, changes the relation that occurrence
-computes and gives it a separate evaluation.
-
-References that cross into DataFusion operators as host Arrow share one
-evaluation as well. The first reference that DataFusion polls runs the
-function, and every reference replays the retained batches; the attempt
-manifest records one host occurrence for them. The batches stay in host
-memory until the last reference finishes and count against the DataFusion
-memory pool when host output accounting is enabled.
-
-A composed island and the host boundaries keep separate results. When one
-reference is read inside an island and another crosses into DataFusion, or
-two islands each read a reference, the call runs once in each of them.
-Separate queries, including repeated executions of one prepared statement,
-evaluate it again.
+Within one group of connected GPU operators, the first reader computes
+the result and the last reader releases it. References that return to
+DataFusion share their own set of Arrow batches. Separate GPU groups,
+a different pushed-down limit or a new query each require a new evaluation.
 
 ## Reproducibility
 
-Two runs of the same query on the same data, options and GPU return the same relation for some GPU functions and different relations for others. Several cuGraph, cuVS and cuML kernels add floating-point values with atomic operations, or let the first thread to arrive decide a tie. The order of those operations changes between runs, and Algeon adds no ordering to them. A `seed` option fixes the random draws of an algorithm and leaves the accumulation order of atomic operations unconstrained.
+A seed fixes the random draws for a given input order. Parallel additions
+can still happen in a different order, and ties can have several valid
+answers. Compare floating-point scores with a tolerance and compare
+communities by membership.
 
-| Function | Seed option | Between runs |
-| --- | --- | --- |
-| `cugraph_force_atlas2` | `seed`: initial positions | Coordinates differ in every run, because force accumulation uses atomics. |
-| `cugraph_spectral_modularity_maximization` | `seed`: Lanczos start vector and k-means initialization | The partition can differ with the same seed, because k-means centroid sums use atomics. |
-| `cugraph_ecg` | `seed`: initial community labels of each Louvain pass | Identical communities are not guaranteed. |
-| `cugraph_leiden` | `seed`: random choices in the refinement step | Identical communities are not guaranteed; community identifiers are arbitrary integers. |
-| `cugraph_bfs` | none | Distances repeat. The predecessor of a vertex with several shortest-path parents can differ. |
-| `cugraph_sssp` | none | Distances and predecessors repeat. Which of several equal-cost parents becomes the predecessor is unspecified. |
-| `cugraph_hits` | none | Scores differ in the last digits, because the hub update uses atomics. |
-| `cugraph_pagerank`, `cugraph_personalized_pagerank` | none | Identical without an edge `weight` column. With edge weights, scores differ in the least significant digits due to floating-point atomic additions. |
-| `cuvs_kmeans` | none (the native seed is fixed at 0) | Cluster sizes differ slightly, because centroid sums use atomics. |
-| `cuvs_cagra`, `cuvs_ivf_flat`, `cuvs_ivf_pq` | none | Neighbors and distances differ slightly, because index construction uses atomics. |
-| `cuvs_brute_force_knn` | none | Distances repeat. Neighbors tied at the k-th distance can differ. |
-| `cuvs_top_k` | none | The positions chosen among values tied across rank k are unspecified. |
-| `cuml_logistic_regression` | none | Coefficients and scores differ slightly, because the loss reduction uses atomics. |
-| `cuml_random_forest_classifier` | `seed`: bootstrap rows and feature subsets | The same seed, input row order and GPU grow the same forest. |
-| `cuml_random_forest_regressor` | `seed`: bootstrap rows and feature subsets | Not guaranteed to be bit-identical, because regression histograms use floating-point atomics. |
-| `cuml_umap` | `random_state`: spectral initialization, edge shuffle and negative sampling | Runs in cuML's deterministic mode and is expected to repeat. |
-| `cuml_forest_predict` | none | Identical for the same model file, input row order and GPU. Inference draws no random numbers. |
+<details>
+<summary>Which results can change between runs?</summary>
 
-Connected-component labels (the minimum vertex ID of each component), degrees, triangle counts and core numbers involve no floating-point accumulation and repeat. The similarity functions `cugraph_jaccard`, `cugraph_sorensen`, `cugraph_overlap` and `cugraph_cosine` contain no atomic accumulation. None of the remaining functions has a `seed` option (the `seeds` argument of the betweenness functions lists source vertices and draws no random numbers).
+For the same inputs, options and GPU, watch for these differences.
 
-Floating-point results from atomic reductions require tolerance comparisons rather than bitwise equality. Community and cluster identifiers are arbitrary integers; validation checks partition membership rather than label values.
+- **Graph paths.** BFS distances repeat, but a tied predecessor can change.
+  SSSP distances and predecessors repeat without specifying which equal-cost
+  parent wins.
+- **Graph scores.** HITS and weighted PageRank (including personalized
+  PageRank) can differ in the last digits. Unweighted PageRank repeats.
+  Connected components, degrees, triangle counts and core numbers repeat.
+- **Graph layouts and communities.** Even with a seed, ForceAtlas2 positions,
+  spectral modularity partitions, ECG and Leiden communities can differ.
+- **Vector search.** CAGRA, IVF-Flat and IVF-PQ can return slightly different
+  neighbors or distances. Brute-force kNN distances repeat. Ties at the
+  cutoff can change which items kNN and top-k return. K-means cluster sizes
+  can vary even with its fixed seed.
+- **Machine learning.** Logistic regression and random forest regression
+  can vary slightly. With fixed row order and seed, random forest
+  classification repeats. Seeded UMAP uses deterministic mode. Forest
+  inference repeats with the same model.
 
-The table compares separate executions. Within one query, the references of one CTE or view read [one evaluation](#one-evaluation-per-invocation) and agree with each other, except where that section lists separate evaluations. Two calls written separately with the same arguments are two evaluations and can disagree. To preserve non-deterministic results across queries, materialize the relation using `CREATE TABLE ... AS` ([Reuse algorithm results](../cugraph/graph-options.mdx#reuse-algorithm-results)).
+</details>
 
-A seed fixes random draws over one row order. Without a top-level `ORDER BY`, the row order of an input subquery can change between runs, thereby shifting seeded results as well. See [Input order](../cuml/ml-inputs.mdx#input-order) and [Relation identity](../cuvs/vector-inputs.mdx#relation-identity).
+Use [`CREATE TABLE ... AS`](../cugraph/graph-options.mdx#reuse-algorithm-results)
+to reuse the same result across queries.
 
-## Observe the boundaries
+## How can I check for copies? {/* #observe-the-boundaries */}
 
-Use the [plan and runtime artifacts](./native-lowering.mdx#connect-the-plan-to-an-execution)
-to distinguish native composition from host boundaries.
-
-Graph runtime rows include `gpu_resident_input_handoffs`,
-`host_to_device_uploads` and `device_to_host_materializations`. These counters
-describe input and output boundaries; a resident handoff does not prove the
-absence of device copies during normalization or result conversion. PageRank's
-`algorithm_metadata` records iteration count and convergence information.
-
-cuVS operator stages separate `vector_pack`, `vector_native` and
-`vector_assemble`; cuML uses `ml_pack`, `ml_native` and `ml_assemble`. Stage
-identity includes the algorithm, relation role where applicable, and runtime
-binding. The pack stage also records matrix layout and dimension. A pack
-stage can cover validation and a borrowed tensor view, so its output bytes
-alone do not establish the number of bytes copied.
-
-Elapsed counters measure host scopes around execution and library calls.
-CUDA work can complete after its submitting scope returns, and a task that
-consumes streamed input can include upstream execution in its elapsed time.
-Stage counters and graph runtime rows therefore do not establish exclusive
-kernel durations. Use the statement's elapsed time for end-to-end comparisons
-and a GPU profiler to attribute time to individual kernels.
+Compare `gpu_resident_input_handoffs`, `host_to_device_uploads` and
+`device_to_host_materializations` in the
+[query statistics](../integration/observability.mdx#query-stats).
+A resident handoff can still involve copies within GPU memory, as the
+PageRank example shows.

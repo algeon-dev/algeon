@@ -32,8 +32,14 @@ before the server reads TOML and have no corresponding file keys.
 
 ## Complete example {/* #complete-example */}
 
-Every field with its default and its environment variable. Commented lines
-are unset by default.
+Jump to [GPU limits](#admission), [execution mode](#execution-mode),
+[authentication](#authentication), [TLS](#tls), [Parquet](#data-root),
+[S3](#s3-storage) or [Iceberg](#iceberg-catalogs).
+
+<details>
+<summary>Show server.toml with defaults and environment overrides</summary>
+
+Commented settings are unset by default.
 
 ```toml
 # server.toml
@@ -122,6 +128,8 @@ kind = "disabled"                               # ALGEON_SERVER_AUTH_MODE_KIND
 The commented byte values in `[[admission.device_profiles]]` and
 `[observability]` illustrate the units. Their defaults depend on the GPU.
 
+</details>
+
 ## Server {/* #server */}
 
 | Field | Default | Purpose |
@@ -152,19 +160,12 @@ its application built, so the application sets
 | `admission.max_queued_attempts` | `64` | Maximum queued admission waiters |
 | `admission.max_queue_wait_ms` | `30000` | Maximum wait in milliseconds for a compatible device |
 
-- Both settings must be positive. The queue serves compatible waiters in FIFO
-  order. See [Memory and Concurrency](../integration/memory-and-concurrency.mdx).
-- The queue wait ends when a device grant is placed. The query's own deadline
-  and cancellation bound the execution-context build after that.
-- Capabilities and memory ownership are not file settings. The shipped server
-  declares `WholeDeviceExclusive` ownership for every selected GPU; custom
-  embedders declare it through the Rust API.
+Use positive queue limits. Compatible requests run in arrival order.
+The wait limit ends when a device grants capacity. Query deadlines and
+cancellation still apply. See [Memory and Concurrency](../integration/memory-and-concurrency.mdx).
 
-The selected GPUs are the `device_ordinal` values of the
-`[[admission.device_profiles]]` entries, in file order. Without any entry the
-server selects GPU 0 with a profile that sets nothing, and the startup log
-says the profile was defaulted. Each entry takes the fields below. A rejected
-value stops startup with `invalid_configuration`.
+The server uses GPU 0 by default and assumes exclusive ownership.
+Add one `[[admission.device_profiles]]` entry per GPU in selection order.
 
 | Field | Default | Constraint |
 |---|---|---|
@@ -183,17 +184,12 @@ value stops startup with `invalid_configuration`.
 
 Set all three of `worker_count`, `stream_pool_size` and `lane_count` or omit all three.
 
-- `worker_count` counts the device's GPU execution workers. One is reserved
-  for context setup and release cleanup, letting queries start and finish
-  while the others execute queries.
-- Automatic capacity already subtracts a driver reserve. An explicit limit
-  declares its own `backend_reserve_bytes`, where `0` is a deliberate choice.
-- The shipped server owns the whole device. Its `memory_limit_bytes` ceiling
-  is the CUDA-visible total, below the nominal card size.
-- `default_query_limit_bytes` is the immutable cap for a query whose embedding
-  caller supplies none. Planner estimates do not resize it.
-- Each attempt's pinned host budget is `host_spill_limit_bytes / max_active_attempts`,
-  rounded down. See [Host memory for stored batches](../design/admission.mdx#host-spill).
+- One worker handles setup and cleanup.
+- Automatic capacity includes a driver reserve. For an explicit limit, use
+  the CUDA-visible total as the ceiling and specify `backend_reserve_bytes`.
+- Query caps stay fixed. Each attempt gets
+  `host_spill_limit_bytes / max_active_attempts` rounded down for
+  [host spill](../design/admission.mdx#host-spill).
 
 ## Native execution {/* #native-execution */}
 
@@ -305,11 +301,8 @@ reaches. The server does not refuse a plaintext bind on a non-loopback address.
 
 ## Runtime observation retention {/* #runtime-observation-retention */}
 
-See [Observability](../integration/observability.mdx) to retrieve retained
-statistics and artifacts. A data statement's
-runtime observation belongs to its execution attempt. A metadata statement,
-such as a catalog query, runs no native work. Its runtime artifact is the
-control frame, and its query stats come from the server's own capture.
+These limits control how long [query statistics](../integration/observability.mdx)
+remain available.
 
 | `[observability]` field | Default |
 |---|---|
@@ -321,10 +314,9 @@ control frame, and its query stats come from the server's own capture.
 | `sealed_ttl_secs` | `3600` |
 | `shutdown_grace_secs` | `30` |
 
-All values must be positive. The capture budget never refuses a query. One
-that does not fit runs without capture, its SQL text is not kept, and its query
-stats report `unavailable_reason=active_capture_budget` during and after the
-run. Admission alone decides overload.
+Use positive values. If a query exceeds the remaining capture budget,
+it still runs. The server skips recording its SQL and reports
+`unavailable_reason=active_capture_budget`.
 
 <details>
 <summary>How the capture budget is computed</summary>
@@ -345,15 +337,11 @@ can still run without capture.
 
 </details>
 
-The server registers at most 1024 live Flight SQL statements, counting every
-statement that is planning, ticketed but unread, executing (CPU-only and
-metadata included) or finalizing. Startup and `FlightSqlServerBuilder::build`
-fail with `admission_exceeds_live_query_capacity` when the admission bounds
-alone hold 1024 attempts or more. Its `config_field` is
-`admission.max_queued_attempts`, or
-`admission.device_profiles.max_active_attempts` when the profiles fill the cap
-alone. Because statements outside admission share the cap, registration can
-refuse one while admission has room.
+**Live statements** have a separate limit of 1,024, including planning,
+unread tickets, CPU and metadata queries, and finalization. Registration can
+fail even with free GPU slots. Keep `max_queued_attempts` plus the sum of
+`max_active_attempts` below 1,024 to avoid `admission_exceeds_live_query_capacity`
+at startup.
 
 ## GPU SQL UDTFs {/* #gpu-sql-udtfs */}
 
@@ -423,25 +411,14 @@ Table names keep the case and every character of the file or directory name,
 including glob characters such as `[`, `*` and `?`. Query `Orders.parquet` as
 `"Orders"` and `sales[2024].parquet` as `"sales[2024]"`.
 
-The server logs a warning naming the path and skips:
+- **Skipped with a warning**. Unreadable entries, invalid UTF-8 names and
+  directories that fail to list before a Parquet file is found.
+- **Startup fails**. Duplicate table names such as `sales.parquet` and
+  `sales/`, unreadable schemas or failed table registration.
 
-- an entry it cannot inspect, such as a symbolic link whose target is outside
-  a container bind mount;
-- an entry whose name is not valid UTF-8;
-- a directory whose listing fails, for example on a subdirectory without read
-  permission, before a Parquet file is found.
-
-These stop startup with `invalid_configuration` naming the paths:
-
-- two entries that map to one table name, such as `sales.parquet` and
-  `sales/`;
-- a Parquet file or a directory holding Parquet files whose schema cannot be
-  read or that cannot be registered, with the reader error in the message.
-
-The log prints one `registered data root table` line with the table name and
-path for each table, then the total count. The tables live in the
-[shared catalog](../integration/flight-sql-server.mdx#shared-catalog). Startup SQL can build
-views over them or replace one with `CREATE OR REPLACE EXTERNAL TABLE`.
+Check `registered data root table` in the log for the name and path.
+[Startup SQL](#startup-sql) can create views over these
+[shared tables](../integration/flight-sql-server.mdx#shared-catalog).
 
 ## S3 storage {/* #s3-storage */}
 
@@ -454,11 +431,8 @@ region = "us-east-1"
 path_style = true
 ```
 
-An `[s3]` table lets `CREATE EXTERNAL TABLE`, [startup SQL](#startup-sql)
-and queries read `s3://` Parquet locations. Without the table those
-locations fail. An empty `[s3]` enables them with the defaults below, and so
-does setting any `ALGEON_SERVER_S3_*` variable. Native reads, footer pruning
-and DataFusion scans of `s3://` sources all use these settings.
+Add `[s3]`, even empty, or set an `ALGEON_SERVER_S3_*` variable to
+enable `s3://` locations for scans and [startup SQL](#startup-sql).
 
 | `[s3]` field | Default | Environment variable |
 |---|---|---|
@@ -502,12 +476,9 @@ kind = "glue"
 warehouse = "s3://bucket/warehouse"
 ```
 
-Each `[[iceberg.catalogs]]` entry names an Iceberg catalog that becomes a
-DataFusion catalog called `name`. A server binary reads these catalogs only
-when it is built with the `iceberg` feature; a server without it refuses a
-non-empty `[[iceberg.catalogs]]` at startup. Supported catalogs, scan behavior
-and rejected table features are in
-[Iceberg support](../integration/data-sources.mdx#iceberg-support).
+Use a server built with `iceberg`. Add one entry per catalog to TOML
+and configure [S3](#s3-storage). See [Iceberg support](../integration/data-sources.mdx#iceberg-support)
+for queries and limitations.
 
 | Key | Kind | Default | Meaning |
 |---|---|---|---|
@@ -531,26 +502,18 @@ and rejected table features are in
 A Glue catalog uses the default AWS credential chain described under
 [S3 storage](#s3-storage).
 
-The `iceberg` table is file-only. An array of tables has no environment form,
-and no `ALGEON_SERVER_ICEBERG_*` variable exists. `credential` and `token`
-can therefore be set only in the file. `--check-config` prints
-`# credential is set` or `# token is set` in their place, and the `Debug`
-output of `ServerConfig` prints `<redacted>`.
+Catalogs and their secrets are file-only. `--check-config` and
+`ServerConfig` debug output mask credentials and tokens.
 
-Startup and `--check-config` stop with `invalid_configuration` when:
+| Startup or `--check-config` error | Fix |
+| --- | --- |
+| `iceberg_catalogs_require_s3` | Add `[s3]`. |
+| `duplicate_iceberg_catalog` | Use a unique name for each catalog. |
+| `iceberg_catalog_name_reserved` | Avoid empty names and `datafusion`. |
+| `iceberg_glue_endpoint_requires_s3_endpoint` | Set `s3.endpoint` when overriding the Glue endpoint. |
 
-- an entry is present without an [`[s3]` table](#s3-storage), which the
-  server reads Iceberg data files through (reason
-  `iceberg_catalogs_require_s3`);
-- an entry lacks a required key, or holds a key that belongs to the other
-  kind, to another `auth.kind`, or to neither, such as a property map;
-- two entries share a `name` (`duplicate_iceberg_catalog`), or a `name` is
-  empty or `datafusion`, the default DataFusion catalog
-  (`iceberg_catalog_name_reserved`);
-- a Glue entry sets `endpoint` while `[s3]` names no `endpoint`
-  (`iceberg_glue_endpoint_requires_s3_endpoint`). iceberg-rust's Glue catalog
-  then reads table metadata through the Glue endpoint, so set `s3.endpoint`,
-  for example to the regional S3 endpoint.
+Missing required keys and keys for the wrong catalog or authentication
+type also fail with `invalid_configuration`.
 
 Embedded Rust reads the validated entries from `ServerConfig::iceberg_catalogs`.
 

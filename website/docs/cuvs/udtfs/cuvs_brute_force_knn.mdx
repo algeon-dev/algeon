@@ -10,15 +10,13 @@ sidebar_position: 2
 
 # Brute-force kNN
 
-UDTF: `cuvs_brute_force_knn`
+Find the exact nearest neighbors by comparing each query vector with every dataset vector.
 
-Official cuVS reference: [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-neighbors-brute-force)
-
-Exact brute-force nearest-neighbor search over dense vectors.
+UDTF: `cuvs_brute_force_knn` · [cuVS C API](https://docs.nvidia.com/cuvs/api-reference/c-api-neighbors-brute-force)
 
 ## Quickstart
 
-The call below expects the registered relations `dataset_vectors` (the `dataset` role) and `query_vectors` (the `queries` role), each passed as a parenthesized `SELECT` subquery.
+Register `dataset_vectors` and `query_vectors` before running this query.
 
 ```sql
 SELECT *
@@ -32,12 +30,14 @@ FROM cuvs_brute_force_knn(
 
 ## Inputs
 
-Each relation argument is a parenthesized `SELECT` subquery that the planner keeps as an operator child. Metadata validation resolves a registered table or view for the same role. See [Vector Inputs](../vector-inputs.mdx) for the relation identity rules and the ID, dense-vector type, null, finite-value, and runtime-dimension contract.
+| Role | Required | Description |
+| --- | --- | --- |
+| `dataset` | yes | Dense-vector rows indexed for nearest-neighbor search. |
+| `queries` | yes | Dense-vector query rows matched against the evaluated dataset. |
 
-| Role | Required | Validation reference | Description |
-| --- | --- | --- | --- |
-| `dataset` | yes | `table` | Dense-vector rows indexed for nearest-neighbor search. |
-| `queries` | yes | `table` | Dense-vector query rows matched against the evaluated dataset. |
+### Feature columns {/* #vector-binding-shapes */}
+
+Select `id` and either ordered feature columns or one list column. See [vector inputs](../vector-inputs.mdx) for dimensions and nulls.
 
 ### Vector element types
 
@@ -47,18 +47,12 @@ Each relation argument is a parenthesized `SELECT` subquery that the planner kee
 
 ## Arguments and options
 
-### Scalar SQL arguments
+<span id="scalar-sql-arguments" />
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
 | `k` | `integer` | yes | No default | minimum 1; maximum 4294967295 | Number of neighbors returned for each evaluated query row. |
 | `metric` | `string` | yes | No default | one of `"l2_expanded"`, `"l2_sqrt_expanded"`, `"cosine"`, `"inner_product"` | Distance or score metric. Distance metrics rank lower values first; inner product ranks higher values first. |
-
-### Vector binding shapes
-
-Each relation subquery must project an `id` field followed by either one or more feature fields of a supported element type (`Float32`) or one list field of a supported element type, under any name.
-
-For wide vectors, the projection order defines the feature dimensions. A list vector relation must contain no feature field beside `id` and its list field. Nullable field types are accepted. A null ID, feature value, list row, or list element fails the query.
 
 ## Output
 
@@ -70,8 +64,6 @@ For wide vectors, the projection order defines the feature dimensions. A list ve
 | `neighbor_id` | `same_as_dataset.id` | no | Logical ID copied from the matched dataset row. |
 | `rank` | `UInt32` | no | One-based neighbor rank within a query. Order consumers explicitly by query_ordinal, rank. |
 | `distance` | `Float32` | no | Metric value; smaller is better for distance metrics, while inner_product prefers larger values. |
-
-The output schema depends on the call. Run [`gpu_validate_call`](../../reference/gpu-udtf-catalog.mdx) against registered relations to inspect the schema that the validated ID types and literal options produce.
 
 ## Examples
 

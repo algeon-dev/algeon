@@ -10,15 +10,13 @@ sidebar_position: 6
 
 # TSVD
 
-UDTF: `cuml_tsvd`
+Reduce the number of features with truncated singular value decomposition.
 
-Official cuML reference: [Python API](https://docs.nvidia.com/cuml/latest/api/generated/cuml.decomposition.TruncatedSVD/)
-
-cuML truncated SVD fits and transforms dense feature rows.
+UDTF: `cuml_tsvd` · [cuML Python API](https://docs.nvidia.com/cuml/latest/api/generated/cuml.decomposition.TruncatedSVD/)
 
 ## Quickstart
 
-Register the relations referenced by the parenthesized `SELECT` clauses below. For metadata validation, the descriptor names `input_vectors`.
+Register `t` with an `id` and two feature columns.
 
 ```sql
 SELECT id, pc_0, pc_1
@@ -31,11 +29,13 @@ ORDER BY row_ordinal;
 
 ## Inputs
 
-Each relation argument is a parenthesized `SELECT` subquery. Metadata validation resolves a registered table or view for the same role without scanning its rows. See [ML Inputs](../ml-inputs.mdx) for the ID, feature element, Float64 narrowing, null, finite-value, and runtime-dimension contract.
+| Role | Required | Description |
+| --- | --- | --- |
+| `input` | yes | Dense feature rows evaluated by the call. |
 
-| Role | Required | Validation reference | Description |
-| --- | --- | --- | --- |
-| `input` | yes | `table` | Dense feature rows evaluated by the call. |
+### Feature columns {/* #vector-binding-shapes */}
+
+Select `id` and either ordered feature columns or one list column. See [ML inputs](../ml-inputs.mdx) for nulls, precision and ordering.
 
 ### Vector element types
 
@@ -43,7 +43,7 @@ Feature values must be `Float32` or `Float64`.
 
 ## Arguments and options
 
-### Scalar SQL arguments
+<span id="scalar-sql-arguments" />
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
@@ -52,12 +52,6 @@ Feature values must be `Float32` or `Float64`.
 | `solver` | `string` | no | `"cov_eig_dq"` | one of `"cov_eig_dq"`, `"cov_eig_jacobi"` | Covariance eigensolver used by the query-local fit. |
 | `tol` | `number` | no | `0` | minimum 0 | Finite nonnegative eigensolver tolerance. |
 
-### Vector binding shapes
-
-Each relation subquery projects an `id` and either feature columns in dimension order or one list column, with the element types listed under Vector element types. Nullable field types are accepted. A null ID, feature value, list row, or list element fails the query.
-
-The list-column shape excludes other feature columns. See [ML Inputs](../ml-inputs.mdx) for the allowed list containers and runtime checks.
-
 ## Output
 
 | Column | Type | Nullable | Description |
@@ -65,8 +59,6 @@ The list-column shape excludes other feature columns. See [ML Inputs](../ml-inpu
 | `row_ordinal` | `UInt64` | no | Evaluated input row position, including when IDs repeat. Follows the input's top-level ORDER BY on output columns; unspecified without one. |
 | `id` | `same_as_input.id` | no | Logical input ID. |
 | `pc_<index>` | `Float32` | no | Transformed component value, repeated n_components times. The output contains `n_components` such columns, `pc_0` through `pc_&lt;n_components - 1&gt;`. |
-
-The output schema depends on the call. Run [`gpu_validate_call`](../../reference/gpu-udtf-catalog.mdx) against registered relations to inspect the schema that the validated ID types and literal options produce.
 
 ## Examples
 

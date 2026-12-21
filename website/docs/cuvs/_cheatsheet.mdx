@@ -3,10 +3,10 @@
 | UDTF | Family | Description | Official API |
 | --- | --- | --- | --- |
 | [Vector Top-K](./udtfs/cuvs_top_k.mdx) | Selection | Select the smallest or largest values in every dense vector row. | [C++ API](https://docs.nvidia.com/cuvs/api-reference/cpp-api-selection-select-k) |
-| [Brute-force kNN](./udtfs/cuvs_brute_force_knn.mdx) | Nearest Neighbors | Exact brute-force nearest-neighbor search over dense vectors. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-neighbors-brute-force) |
-| [CAGRA](./udtfs/cuvs_cagra.mdx) | Nearest Neighbors | Query-local graph approximate nearest-neighbor search. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-neighbors-cagra) |
-| [IVF-Flat](./udtfs/cuvs_ivf_flat.mdx) | Nearest Neighbors | Query-local inverted-file approximate nearest-neighbor search. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-neighbors-ivf-flat) |
-| [IVF-PQ](./udtfs/cuvs_ivf_pq.mdx) | Nearest Neighbors | Query-local product-quantized inverted-file nearest-neighbor search. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-neighbors-ivf-pq) |
-| [KMeans](./udtfs/cuvs_kmeans.mdx) | Cluster | K-means clustering assignments for dense vector rows. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-cluster-kmeans) |
-| [Pairwise Distance](./udtfs/cuvs_pairwise_distance.mdx) | Distance | Pairwise distance or similarity for every x and y vector row. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-distance-pairwise-distance) |
-| [PCA](./udtfs/cuvs_pca.mdx) | Preprocessing | Principal-component analysis transform for dense vector rows. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-preprocessing-pca) |
+| [Brute-force kNN](./udtfs/cuvs_brute_force_knn.mdx) | Nearest Neighbors | Find the exact nearest neighbors by comparing each query vector with every dataset vector. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-neighbors-brute-force) |
+| [CAGRA](./udtfs/cuvs_cagra.mdx) | Nearest Neighbors | Find approximate neighbors by searching a graph built from the dataset for this query. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-neighbors-cagra) |
+| [IVF-Flat](./udtfs/cuvs_ivf_flat.mdx) | Nearest Neighbors | Search the closest groups of vectors for approximate neighbors. Probe more groups to improve recall. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-neighbors-ivf-flat) |
+| [IVF-PQ](./udtfs/cuvs_ivf_pq.mdx) | Nearest Neighbors | Find approximate neighbors using compressed vectors. Compression saves index space but can miss matches. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-neighbors-ivf-pq) |
+| [KMeans](./udtfs/cuvs_kmeans.mdx) | Cluster | Group similar vectors into clusters and return a cluster ID for each row. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-cluster-kmeans) |
+| [Pairwise Distance](./udtfs/cuvs_pairwise_distance.mdx) | Distance | Compare every vector in one table with every vector in another. Each pair produces one row. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-distance-pairwise-distance) |
+| [PCA](./udtfs/cuvs_pca.mdx) | Preprocessing | Reduce the number of features by projecting each vector onto its principal components. | [C API](https://docs.nvidia.com/cuvs/api-reference/c-api-preprocessing-pca) |

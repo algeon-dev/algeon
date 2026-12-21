@@ -10,15 +10,13 @@ sidebar_position: 4
 
 # Random Forest Classifier
 
-UDTF: `cuml_random_forest_classifier`
+Train a forest of decision trees and predict a class and probability for each new row.
 
-Official cuML reference: [Python API](https://docs.nvidia.com/cuml/latest/api/generated/cuml.ensemble.RandomForestClassifier/)
-
-Fit a query-local cuML random forest classifier and score independent rows.
+UDTF: `cuml_random_forest_classifier` · [cuML Python API](https://docs.nvidia.com/cuml/latest/api/generated/cuml.ensemble.RandomForestClassifier/)
 
 ## Quickstart
 
-Register the relations referenced by the parenthesized `SELECT` clauses below. For metadata validation, the descriptor names `training_vectors` and `predict_vectors`.
+Register `train` with labels and `test` with the same features in the same order.
 
 ```sql
 SELECT id, prediction, probability
@@ -31,12 +29,14 @@ ORDER BY row_ordinal;
 
 ## Inputs
 
-Each relation argument is a parenthesized `SELECT` subquery. Metadata validation resolves a registered table or view for the same role without scanning its rows. See [ML Inputs](../ml-inputs.mdx) for the ID, feature element, Float64 narrowing, null, finite-value, and runtime-dimension contract.
+| Role | Required | Description |
+| --- | --- | --- |
+| `training` | yes | Dense features and an Int32 label used to fit the query-local model. |
+| `predict` | yes | Independent dense feature rows scored with the query-local model; must omit label. |
 
-| Role | Required | Validation reference | Description |
-| --- | --- | --- | --- |
-| `training` | yes | `table` | Dense features and an Int32 label used to fit the query-local model. |
-| `predict` | yes | `table` | Independent dense feature rows scored with the query-local model; must omit label. |
+### Feature columns {/* #vector-binding-shapes */}
+
+Select `id` and either ordered feature columns or one list column. Include a Int32 `label` only in `training`. See [ML inputs](../ml-inputs.mdx) for nulls, precision and ordering.
 
 ### Vector element types
 
@@ -44,7 +44,7 @@ Feature values must be `Float32` or `Float64`.
 
 ## Arguments and options
 
-### Scalar SQL arguments
+<span id="scalar-sql-arguments" />
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
@@ -62,12 +62,6 @@ Feature values must be `Float32` or `Float64`.
 | `seed` | `integer` | no | `0` | minimum 0; maximum 18446744073709551615 | Training random seed. |
 | `split_criterion` | `string` | no | `"gini"` | one of `"gini"`, `"entropy"` | Classification split criterion. |
 
-### Vector binding shapes
-
-Each relation subquery projects an `id` and either feature columns in dimension order or one list column, with the element types listed under Vector element types. The `training` relation also projects an Int32 `label`; the `predict` relation omits it. Nullable field types are accepted. A null ID, feature value, list row, list element, or label fails the query.
-
-The list-column shape excludes other feature columns. See [ML Inputs](../ml-inputs.mdx) for the allowed list containers and runtime checks.
-
 ## Output
 
 | Column | Type | Nullable | Description |
@@ -76,8 +70,6 @@ The list-column shape excludes other feature columns. See [ML Inputs](../ml-inpu
 | `id` | `same_as_predict.id` | no | Logical ID from the predict relation. |
 | `prediction` | `Int32` | no | Predicted zero-based class index; a tie between classes takes the lowest index. |
 | `probability` | `Float32` | no | Probability of the predicted class: its leaf probability averaged over the trees. |
-
-The output schema depends on the call. Run [`gpu_validate_call`](../../reference/gpu-udtf-catalog.mdx) against registered relations to inspect the schema that the validated ID types and literal options produce.
 
 ## Examples
 

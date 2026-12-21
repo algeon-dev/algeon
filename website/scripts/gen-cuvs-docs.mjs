@@ -13,14 +13,13 @@ import {
   assertRenderableOptions,
   assertRenderableOutputFields,
   densePresentation as presentation,
-  denseQuickstartPrerequisite as quickstartPrerequisite,
   loadProviderSpecs,
   narrativeExampleImport,
   renderDenseArguments as renderArguments,
   renderDenseOutputSchema as renderOutputSchema,
   prose,
   renderFunctionPage,
-  renderVectorElementTypes,
+  renderDenseInputs,
   table,
   write,
 } from './gpu-docs-common.mjs';
@@ -68,22 +67,27 @@ function listingOrder(specs) {
 
 const FUNCTIONS = {
   cuvs_brute_force_knn: {
+    purpose: 'Find the exact nearest neighbors by comparing each query vector with every dataset vector.',
     officialApi: 'C API',
     officialPath: 'api-reference/c-api-neighbors-brute-force',
   },
   cuvs_cagra: {
+    purpose: 'Find approximate neighbors by searching a graph built from the dataset for this query.',
     officialApi: 'C API',
     officialPath: 'api-reference/c-api-neighbors-cagra',
   },
   cuvs_ivf_flat: {
+    purpose: 'Search the closest groups of vectors for approximate neighbors. Probe more groups to improve recall.',
     officialApi: 'C API',
     officialPath: 'api-reference/c-api-neighbors-ivf-flat',
   },
   cuvs_ivf_pq: {
+    purpose: 'Find approximate neighbors using compressed vectors. Compression saves index space but can miss matches.',
     officialApi: 'C API',
     officialPath: 'api-reference/c-api-neighbors-ivf-pq',
   },
   cuvs_pairwise_distance: {
+    purpose: 'Compare every vector in one table with every vector in another. Each pair produces one row.',
     officialApi: 'C API',
     officialPath: 'api-reference/c-api-distance-pairwise-distance',
   },
@@ -92,10 +96,12 @@ const FUNCTIONS = {
     officialPath: 'api-reference/cpp-api-selection-select-k',
   },
   cuvs_kmeans: {
+    purpose: 'Group similar vectors into clusters and return a cluster ID for each row.',
     officialApi: 'C API',
     officialPath: 'api-reference/c-api-cluster-kmeans',
   },
   cuvs_pca: {
+    purpose: 'Reduce the number of features by projecting each vector onto its principal components.',
     officialApi: 'C API',
     officialPath: 'api-reference/c-api-preprocessing-pca',
   },
@@ -151,32 +157,16 @@ function loadSpecs() {
   });
 }
 
-function vectorElementTypes(spec) {
-  return spec.relation_roles[0].fields.features.element_types;
-}
-
-function renderInputs(spec) {
-  return [
-    'Each relation argument is a parenthesized `SELECT` subquery that the planner keeps as an operator child. Metadata validation resolves a registered table or view for the same role. See [Vector Inputs](../vector-inputs.mdx) for the relation identity rules and the ID, dense-vector type, null, finite-value, and runtime-dimension contract.',
-    '',
-    table(['Role', 'Required', 'Validation reference', 'Description'], spec.relation_roles.map(role => [
-      code(role.name), role.required === false ? 'no' : 'yes', code(role.reference?.type || 'table'), cell(role.description),
-    ])),
-    '',
-    '### Vector element types',
-    '',
-    renderVectorElementTypes(spec.relation_roles[0].fields.features.element_metric_support),
-  ].join('\n');
+function quickstartPrerequisite(spec, entry) {
+  const tables = Object.values(entry.validation.call.relations || {});
+  if (!tables.length) throw new Error(`${spec.function_name}: validation call names no relations`);
+  return `Register ${tables.map(relation => code(relation.table)).join(' and ')} before running this query.`;
 }
 
 function renderVectorBindingShapes(spec) {
   const bindingOption = Object.values(spec.options_schema.properties || {}).find(option => option?.properties?.vector?.oneOf);
   if (!bindingOption) {
-    return [
-      `Each relation subquery must project an ${code('id')} field followed by either one or more feature fields of a supported element type (${vectorElementTypes(spec).map(code).join(', ')}) or one list field of a supported element type, under any name.`,
-      '',
-      'For wide vectors, the projection order defines the feature dimensions. A list vector relation must contain no feature field beside `id` and its list field. Nullable field types are accepted. A null ID, feature value, list row, or list element fails the query.',
-    ].join('\n');
+    return 'Select `id` and either ordered feature columns or one list column. See [vector inputs](../vector-inputs.mdx) for dimensions and nulls.';
   }
   const binding = bindingOption.properties;
   const alternatives = binding.vector.oneOf;
@@ -215,10 +205,11 @@ function renderPage(spec, sidebarPosition) {
     title: entry.quickstart.display_name,
     slug: `/cuvs/udtfs/${spec.function_name}`,
     sidebarPosition,
-    reference: `Official cuVS reference: [${documentation.officialApi}](${officialDocsUrl})`,
+    purpose: documentation.purpose,
+    reference: `[cuVS ${documentation.officialApi}](${officialDocsUrl})`,
     quickstart: { prerequisite: quickstartPrerequisite(spec, entry), sql: entry.quickstart.sql },
-    inputs: renderInputs(spec),
-    argumentsAndOptions: renderArguments(spec, renderVectorBindingShapes(spec)),
+    inputs: renderDenseInputs(spec, renderVectorBindingShapes(spec), spec.relation_roles[0].fields.features.element_metric_support),
+    argumentsAndOptions: renderArguments(spec),
     output: renderOutputSchema(spec),
     examples: existsSync(join(DOCS_DIR, '_examples', `${spec.function_name}.mdx`))
       ? narrativeExampleImport(`../_examples/${spec.function_name}.mdx`) : null,
@@ -236,7 +227,7 @@ function renderCheatsheet(specs) {
       return [
         `[${cell(entry.quickstart.display_name)}](./udtfs/${spec.function_name}.mdx)`,
         cell(FAMILIES[spec.family].label),
-        cell(spec.summary),
+        cell(documentation.purpose ?? spec.summary),
         `[${cell(documentation.officialApi)}](${OFFICIAL_DOCS_ROOT}${documentation.officialPath})`,
       ];
     })),

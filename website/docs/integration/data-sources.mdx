@@ -203,125 +203,71 @@ an existing name cannot be replaced.
 
 ### Catalog access and snapshots
 
-A server built with the `iceberg` feature registers each
-[`[[iceberg.catalogs]]`](../reference/server-configuration.mdx#iceberg-catalogs) entry as a
-DataFusion catalog. Choose **Iceberg REST** for catalogs that don't require
-SigV4 signing, such as `iceberg-rest-fixture`, Polaris and Lakekeeper. REST
-authentication options are `none`, OAuth2 client credentials and bearer tokens.
-Choose **AWS Glue** to use the default AWS credential chain.
+| Catalog | Authentication |
+| --- | --- |
+| Iceberg REST | None, OAuth2 client credentials or bearer token |
+| AWS Glue | Default AWS credential chain |
 
-Glue's Iceberg REST endpoint and S3 Tables REST require SigV4, which
-iceberg-rust does not implement. Algeon does not support those endpoints or
-GCP catalogs.
+Use the Glue catalog directly. The Glue and S3 Tables REST endpoints require
+SigV4 signing, which the REST client lacks. GCP catalogs are unsupported.
 
-Server catalogs require an [`[s3]` table](../reference/server-configuration.mdx#s3-storage).
-KvikIO reads S3 data files. Iceberg-rust's FileIO reads table metadata,
-manifest lists and manifests using the same endpoint, region and path style.
-In an embedded session, use `NativeExecutionConfig::with_s3_storage`.
+Match the metadata reader's endpoint, region and path style to
+[`[s3]`](../reference/server-configuration.mdx#s3-storage) or
+`NativeExecutionConfig::with_s3_storage`. Mismatches can raise
+`iceberg_storage_properties_mismatch`.
 
-If the FileIO endpoint differs from `[s3]`, loading the table fails with
-`iceberg_storage_properties_mismatch`. The same check applies to region and
-path style when both sides set them. Algeon neither requests nor uses
-per-table credentials from the catalog.
-
-The Glue client, Iceberg metadata reader and S3 data reader resolve credentials
-separately. For remote-direct reads, Algeon reuses a resolved default-chain
-credential for up to 60 seconds per bucket, region and storage profile.
-Subsequent lookups ask the provider again. Each KvikIO read keeps the
-credential it received when the read started. A fixed session token in the
-environment cannot renew itself. Use a refreshable provider for long jobs.
+Use a refreshable credential provider for long jobs. Glue, metadata and data
+reads resolve credentials separately. Remote-direct reads can reuse credentials
+for up to 60 seconds. Fixed environment tokens cannot renew, and Algeon
+does not use per-table credentials from the catalog.
 
 ### When do new commits appear?
 
-Access is read-only. When planning a query, DataFusion resolves each Iceberg
-table once through the catalog. All scans of that table share its snapshot,
-current schema and manifest cache, even if another writer commits between
-scans. Projection and pruning use that schema even when the latest schema
-change wrote no data. A table without a snapshot reads as empty.
+**The next query sees new commits.** Algeon reads Iceberg tables without
+writing to them. All scans
+of one table in a query share its snapshot and current schema. A table without
+a snapshot reads as empty. Time travel and metadata tables are unsupported.
 
-The next query sees new commits. The Flight SQL server also replans prepared
-statements on each execution. In an embedded session, registering an
-`IcebergTableProvider` directly with `SessionContext::register_table` keeps
-the schema and snapshot from provider creation across queries. Create and
-register a new provider to see updates. Time travel and metadata tables are
-unsupported.
-
-The server lists tables and single-level namespaces once at startup. You can
-query a new table by name before it appears in the listings.
+- **Flight SQL** replans prepared statements on each execution. Table and
+  single-level namespace listings refresh at startup. Query new tables by name.
+- **Embedded Rust** keeps the original snapshot and schema if you register
+  an `IcebergTableProvider` directly. Recreate and register it to refresh.
 
 ### How schema changes affect old files
 
-Filters on a top-level column prune manifests and data files through Iceberg
-predicates: comparisons and `IN` lists with literals, `IS [NOT] NULL` and
-`LIKE 'prefix%'` or `starts_with(column, 'prefix')`. Literals convert for boolean, integer, floating-point,
-string, date, decimal and microsecond timestamp columns, with or without a
-time zone. Every filter still applies to the rows. For each file the provider
-resolves top-level columns by Parquet field id. Only files without ids use `schema.name-mapping.default`. Renaming
-or reordering a column keeps its values. Dropping `amount` and adding a new
-optional `amount` with a different id and no default gives `NULL` for old
-rows, even when the file still contains the old `amount`.
+| Change | What old rows return |
+| --- | --- |
+| Rename or reorder | Original values, matched by field ID. Files without IDs need `schema.name-mapping.default`. |
+| Drop and re-add `amount` | A new ID means a new column. An optional column without a default returns `NULL` for old rows. |
+| Add a column | The identity partition value if available, then the initial default, then `NULL` for an optional column. Write defaults affect new writes only. |
+| Widen a type | `int` to `long`, `float` to `double` or greater decimal precision at the same scale. |
 
-For an absent top-level column, an identity partition in the file's own
-partition spec supplies its value by source id. A bucket, day or truncate
-transform cannot recover the original value. Otherwise the reader uses
-the initial default, or `NULL` for an optional column without one. A write
-default only applies to new writes. An explicit `NULL` in a data file remains
-`NULL`. A projection can widen `int` to `long`, `float` to `double`, or
-decimal precision at the same scale. The reader evaluates footer bounds
-in the stored type.
+Explicit nulls stay null. Bucket, day and truncate partitions cannot recover
+an absent source value.
 
-Files with the same layout and bindings share a standard Parquet scan. Each
-file contributes a whole-file entry, the column statistics of its footer and
-a footer in the session's metadata cache. With
-`datafusion.execution.collect_statistics` set to false a file reports only
-its manifest row count. The scans use physical names and return columns
-in the requested order with current names, types and nullability before
-`UNION ALL` combines their rows. String and binary columns use the view types
-that a `ListingTable` infers. See [Parquet source schema](../design/native-lowering.mdx#parquet-source-schema)
-and [Object storage and libcurl](../design/data-path.mdx#object-storage-and-libcurl).
+**Filter pruning** can skip manifests and files for top-level comparisons
+with literals, `IN` lists, `IS [NOT] NULL`, `LIKE 'prefix%'` and
+`starts_with(column, 'prefix')`. Supported literals include booleans,
+integers, floats, strings, dates, decimals and microsecond timestamps with
+or without a time zone. All filters still apply to the rows.
 
 ### Delete files
 
-The scan applies the unencrypted delete files that Iceberg pairs with each
-data file. A missing, invalid or inconsistent delete file fails the scan
-before it returns data.
+Algeon applies deletes before `LIMIT`. `COUNT(*)` counts surviving rows.
+Missing, invalid or inconsistent delete files fail the scan.
 
-Parquet position deletes and V3 deletion vectors are read through the
-session object store during planning. Repeated positions for the same file
-remove one row. A deletion vector is read from its Puffin file by the blob
-offset and length in the manifest. Its length prefix, magic, checksum and
-bitmap must be valid, its cardinality must equal the manifest record count,
-and its positions must lie inside the data file. For affected files, the
-scan reports the exact surviving row count and discards pre-delete column
-statistics. A row group whose rows are all deleted is not read. The
-positions of each file stay a compressed bitmap from planning through
-execution, and both CPU and GPU scans apply them before SQL filters and
-limits. Native execution removes deleted rows from each decoded chunk on the
-device, so a partially deleted file streams through the attempt's device
-memory grant chunk by chunk like any other file. See
-[Excluded rows](../design/native-lowering.mdx#excluded-rows).
-
-Parquet equality deletes whose keys are top-level `int`, `long` or `string`
-columns become hash anti-joins above the data scan: one per key set for
-global deletes and one per key set for partition-scoped deletes. A data row
-is removed when a delete row with equal keys, `NULL` matching `NULL`,
-applies to its file: the delete has a larger data sequence number and is
-either global or in the file's partition spec and partition. Each data row
-carries its file's sequence number and partition as constants, so the join
-count does not grow with the number of commits. Keys the query does not
-select are read and dropped after the joins, and `COUNT(*)` counts the rows
-the joins keep. Equality deletes apply after position deletes, and a query
-limit applies after both. Floating-point, nested and other key types, and
-delete files that lack a key column, are rejected.
+1. **Parquet position deletes and V3 deletion vectors** remove rows by file
+   position before filtering. Duplicate positions remove a row once.
+   Scans skip fully deleted row groups.
+2. **Parquet equality deletes** match top-level `int`, `long` or `string`
+   keys, including null to null. A delete must have a higher data sequence
+   number and be global or match the file's partition spec and partition.
+   Missing keys and other key types fail the scan.
 
 ### Rejected table features {/* #iceberg-rejections */}
 
-A snapshot that a Parquet scan would read incorrectly fails with
-`unsupported_table_feature`; the
-[error page](./handling-errors.mdx#unsupported-table-feature) lists its
-metadata. The provider checks storage at table load and files during scan
-planning. Both checks run before native lowering, so
-they apply in every execution mode, and no CPU fallback exists.
+These [`unsupported_table_feature` errors](./handling-errors.mdx#unsupported-table-feature)
+apply in every execution mode. Changing to CPU execution cannot bypass them.
 
 | `reason` | Raised when |
 | --- | --- |

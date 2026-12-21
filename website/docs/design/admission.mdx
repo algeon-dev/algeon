@@ -2,407 +2,115 @@
 sidebar_position: 6
 slug: /design/admission
 title: Memory and query lifetime
-description: "How a native query attempt binds to one device, runs under a memory cap and releases its resources."
+description: Why a query can wait on a GPU with free memory, what happens at its limit and when the next query can start.
 ---
 
 import {AttemptLifetime, AllocationPath} from '@site/src/components/design/GuideDiagrams';
 
 # Memory and query lifetime
 
-At admission, the runtime assigns the query a fixed device memory budget in
-bytes. During execution, the query allocator enforces that limit.
+A query can wait even when the GPU has free memory. Each running query
+gets a fixed budget, called a **grant**. Even the unused part counts
+against the GPU's available capacity.
 
-## Admission {/* #from-capability-validation-to-admission */}
+## How much can one query use? {/* #device-profiles-and-grants */}
+
+Suppose a GPU has **48 GiB** left after reserves and the cache, with two
+active slots and no other resident data. By default each query gets
+**24 GiB**. Here's what happens if each uses just 3 GiB.
+
+| Running | In use | Committed |
+| --- | --- | --- |
+| A | 3 GiB | 24 GiB |
+| A and B | 6 GiB | 48 GiB |
+
+**A third query waits.** When B finishes, the next query can use its slot.
+A keeps its original 24 GiB limit.
+
+The [device ledger](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-runtime/src/runtime/gpu/ledger.rs)
+tracks grants, slots and resident data. By default Algeon divides capacity
+after reserves and cache by the configured slot count, rounding down.
+Data already resident at admission can reduce this limit. Each GPU needs
+at least one more worker than active slots so cleanup can run even at full
+capacity. See [sizing a grant](../integration/memory-and-concurrency.mdx)
+and [device settings](../reference/server-configuration.mdx#admission).
+
+## When does a query get a GPU? {/* #from-capability-validation-to-admission */}
+
+One run of a query is an **attempt**. When the client first polls the
+result stream, Algeon looks for a compatible GPU with a free slot and room
+for the grant. This step is **admission**. All native fragments in the
+attempt share that GPU and grant. `EXPLAIN` stops before admission.
+
+Sessions on the same backend share a queue. Compatible requests wait in
+arrival order. A full queue or an expired wait returns `service_overloaded`.
+If no device supports the plan, admission fails.
 
 <AttemptLifetime />
 
-An **attempt** is one execution lifecycle. Its first native work claims one
-compatible device and one immutable **grant**. A process-scoped backend shares
-admission across sessions, including embedded and server use. The bounded
-queue preserves request order. A waiting attempt holds a task on the caller's
-runtime until a grant is placed, the attempt is cancelled or the
-[queue deadline](../reference/server-configuration.mdx#admission) passes. Missing
-device capabilities produce a structured error.
+## What happens at the limit? {/* #allocation-enforcement */}
 
-Below, `A_d` is the device's `max_active_attempts` and `S_d` its
-`source_work_per_attempt`.
-
-| Step | Runs on | Waits on | Bounded by |
-| --- | --- | --- | --- |
-| Plan and admission | The task polling the result stream on the [host runtime](./index.mdx#runtimes-and-threads). | The admission queue. | `max_queued_attempts` waiters and `max_queue_wait_ms`. |
-| Envelope | A `ContextSetup` job on the [GPU execution pool](./index.mdx#runtimes-and-threads). | A lifecycle job permit. Cancellation ends the wait. | `A_d` lifecycle job permits. |
-| Execute the schedule | A `QueryExecution` job on one pool worker, plus [blocking-lane jobs](./gpu-execution.mdx#cuda-streams-and-dependencies) for chunk work. | Joins on lane jobs and source reads. | `A_d` lifecycle permits, and `S_d` auxiliary permits for lanes and reads. |
-| Each result chunk | One pool job per poll ([result egress](./gpu-execution.mdx#result-egress)). | `cudaStreamSynchronize` for the device-to-host copy. | 4 MiB per chunk and one `MemoryPool` reservation per stream. |
-| Terminal and release | A `Cleanup` job on the pool, then the stream cleanup thread. | `cudaStreamSynchronize` on each leased stream. | `A_d` release cleanup permits. |
-
-The first poll of a fragment's DataFusion stream obtains the attempt's grant
-and runs the fragment's whole GPU schedule. The result stays on the device.
-Each later poll submits one job that moves at most 4 MiB to host memory. The
-device result and the grant are held until the stream reaches EOF, errors or is
-dropped.
-
-Every production query-engine execution belongs to an attempt. Plain
-DataFusion execution creates an internal attempt at its execution boundary.
-
-An attempt owns one admission claim. All its native fragments share the
-resulting grant, including sequential execution of a CTAS input and its result.
-Deferred refinement stays within that grant. A fragment planned after the claim
-joins when the granted device provides all its required capabilities. Otherwise
-it returns a typed error. Each fragment runs one compiled schedule.
-
-A second claim returns `AttemptLifecycleError::AdmissionAlreadyClaimed` before
-any queue or ledger mutation. The existing grant and attempt lifecycle remain
-unchanged. The
-[admission claim contract](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-runtime/src/attempt/owner.rs)
-and the
-[release tests](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-runtime/src/runtime/query_service/tests/release_commit.rs)
-cover this boundary.
-
-Admission uses operator capability requirements. `query-planning` proves
-executability; `query-runtime` admits the attempt against the selected
-device's ledger.
-
-An attempt executes entirely on its assigned GPU; ledger capacity and grants do not span devices.
-
-## Capacity and allocation {/* #device-profiles-and-grants */}
-
-Each device has one authoritative **ledger** for committed grants, cached
-resident data and active-attempt slots. Its integer accounting does not infer
-which allocations are resident. Admission commits the service-configured cap
-without predicting the query's peak. For example, with 16 GiB available for grants
-and an 8 GiB query cap, memory accounting permits two grants, even when their
-current allocations total only 3 GiB. Other service limits can reduce that
-concurrency.
-
-With no explicit `default_query_limit_bytes`, the installed profile derives
-the default cap as `floor((M - K) / A_d)`. `M` is managed device capacity after
-reserved memory, `K` is the configured cache share, and `A_d` is
-`max_active_attempts`. Admission can adjust that cap for frozen resident data;
-an explicitly configured default is validated against the available capacity.
-The [admission settings](../reference/server-configuration.mdx#admission) define
-those capacity controls.
-
-For example, suppose `M - K` is 48 GiB and there is no frozen resident data or
-explicit query cap. A profile with `A_d = 1` derives a 48 GiB default grant;
-`A_d = 2` derives 24 GiB. The latter remains 24 GiB when only one client is
-active: the calculation uses the installed concurrency limit. Admission
-commits the grant in the ledger, and device allocations occur as the query
-executes. Source planning uses that grant to derive the
-[chunk target](./gpu-execution.mdx#cuda-streams-and-dependencies).
-
-Unless a profile sets `worker_count`, `stream_pool_size` and `lane_count`,
-each device derives these counts from `A_d` and `S_d`.
-
-| Resource | Count | Scope | Purpose |
-| --- | --- | --- | --- |
-| Worker threads | `A_d + 1` | Device | Pool workers, one kept free for lifecycle jobs. |
-| Lifecycle job permits | `A_d` | Device | Context setup and query execution jobs. Release cleanup has its own `A_d`. |
-| Execution job permits | `A_d * S_d` | Device | Lane and source-read jobs. |
-| Stream pool | `A_d * (1 + S_d)` | Device | `A_d` root and `A_d * S_d` auxiliary streams, each created on first use. |
-| Attempt lanes | `A_d` | Device | One index per admitted attempt (`lane_count`). |
-| Auxiliary slots | `S_d` | Attempt | Permits behind each [execution lane](./gpu-execution.mdx#cuda-streams-and-dependencies) and source read. |
-| Native fork streams | `S_d + 1` | Attempt | Streams for libcudf's `fork_streams`, one reserved for the root stream. |
-| Source reads | `max_source_reads_in_flight`, default 2 | Attempt | A value above 1 enables source-read prefetch. |
-| Source I/O threads | 64 | Process | KvikIO pool shared by local and S3 reads; `KVIKIO_NTHREADS` overrides. |
-
-### The allocation path {/* #allocation-enforcement */}
+All execution lanes draw from the same grant. The allocator checks each
+request as the query runs. Parquet footers and host I/O buffers use system RAM
+outside this limit.
 
 <AllocationPath />
 
-`DeviceMemoryResource` is the allocation interface bound to GPU work. The
-query domain checks allocations against its grant and obtains storage through
-the device's RMM memory resource. RMM is RAPIDS' memory-management library.
-A pool can reuse GPU allocations across operations.
+If a request exceeds the grant, an operator can move eligible batches to
+host memory, wait for other work in the attempt to finish or retry a smaller
+piece. For example, a scan can split a chunk along row-group boundaries.
 
-The grant covers allocations in device VRAM. I/O bounce buffers, other host
-staging and the Parquet footers an attempt
-[keeps for its reads](./data-path.mdx#row-groups-source-chunks-and-io-tasks)
-occupy system RAM, outside this GPU cap. A host buffer pinned for DMA is not
-charged as a device allocation.
+**The final result still has to fit.** A scan can run out of space on its
+last chunk because the GPU holds the full result before sending the first
+Arrow batch to the client.
+[Operator retries](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-engine/src/exec/retry.rs)
+are bounded. A failure ends the attempt without CPU replay.
 
-The query domain's allocator alone enforces the query cap shared by all
-execution lanes. An allocation exceeding the cap returns a typed failure at
-its source. An allocation within the cap that the pool cannot map, because
-other lanes' frees have not run on the device yet, waits for the device and
-retries once after the pool releases its unused memory. Chunking can reduce live intermediates. When the cap rejects an
-allocation and the attempt has stored batches that can wait in host memory,
-they [move there first](#host-spill) and the rejected work runs again
-unchanged. The steps below follow once nothing more can move. When the cap
-rejects an allocation while a source chunk is read, staged through the filters and
-projections that run on it, or partitioned for an aggregate, the chunk splits
-in half by row group and runs again, up to the configured retry attempts.
-Join output slices, top-k merges and final merges shrink the same way. Before
-the smaller unit runs, the operator waits until another lane or scheduled
-source read of the same attempt finishes, when one is running, because within
-one attempt only finished work returns memory to the grant. With none running,
-it retries at once. A step that cannot shrink runs again whole after such a
-rejection, once another job of the attempt has ended since the step began.
-These steps are the concatenation of aggregate input slices, each hash
-partition and each copy of one partition, a partial aggregate, the cut of a
-stored state, the finalization of a merged state, the concatenation of the
-finalized outputs and the read of stored batches. Each keeps its input until
-its output exists and releases it before the next step allocates. With no
-other job running and none ended, the rejection fails the query. An input,
-hash table or result that cannot fit can still fail. A projection of a
-source larger than the cap fails at the last chunk read, because the device
-result is complete before egress copies it to the client. Nothing moves to
-disk.
+### What stays on the GPU? {/* #kept-join-tables */}
 
-### Kept join tables and held aggregate input {/* #kept-join-tables */}
+A [join](./gpu-execution.mdx#partitioned-joins) can keep a hash table across
+input chunks. A grouped aggregate can hold rows and partial sums for a later
+merge. Together, the charges for retained tables and aggregate batches can
+use up to a quarter of the grant. All live GPU allocations still count toward
+the full limit.
 
-A [partitioned hash join](./gpu-execution.mdx#partitioned-joins) that streams
-its probe side keeps the hash table of each build partition from its first
-probe piece until the probe ends. The tables are allocations of the attempt's
-query domain and count against its grant like any other allocation. In
-addition, the tables an attempt keeps and the input its grouped aggregates
-hold total at most a quarter of its grant at one time, across every plan
-fragment of the attempt. One batch store per attempt holds the aggregate rows
-and states that wait and carries these charges. Coordinators store batches;
-execution lanes read the stored batches they are given and return their output
-to the coordinator. The store is empty once the attempt ends, whether it
-succeeds, fails, is cancelled or panics. Each table is charged at
-cuDF's pre-build size plus the key columns the table copies, before it is
-built. A partition whose charge does not fit keeps no table. When the allocator
-rejects a kept table, that partition and the ones after it keep none. The
-tables are released with the build partitions when the probe stream ends,
-stops early or fails, and their charge returns to the attempt then.
+### What can move to host memory? {/* #host-spill */}
 
-A grouped aggregate keeps input rows and partial states until a later step
-consumes them. It samples the group keys of a source batch or resident frame.
-When at most half of the sampled keys are distinct, it aggregates the batch
-whole and partitions the resulting state by key. Otherwise it partitions the
-rows themselves, and the slices of each partition wait until they reach the
-partition batch size, an eighth of the grant clamped to between 64 MiB and
-1 GiB, or until the input ends. Batches that shrink by half are followed by
-more whole aggregates without a sample. After a sample chose partitioning, the
-number of batches until the next sample doubles each time.
+With `host_spill_limit_bytes` enabled, the
+[batch store](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-runtime/src/runtime/attempt_batches.rs)
+can move idle, unshared aggregate batches into pinned RAM. Each attempt gets
+an equal share based on the configured slot count. A batch must fit back on
+the GPU when needed.
 
-The first batch with rows fixes how many partitions the input rows are cut
-into. The other lanes may already run by then, and the coordinator partitions
-what their first batches return. The count divides the estimated input by the aggregate partition target,
-a thirty-second of the grant clamped to between 128 MiB and 1 GiB, and stays
-within the full partition batches that the uncharged bytes and the quarter
-hold together. More partitions would only make each batch smaller. For a
-Parquet source, the estimate scales the first batch, measured after its filters
-and projections, to the planned bytes of the whole source. For a stream of
-resident frames, the aggregate first pulls frames up to one partition batch
-size and measures them, because the rows a join declares can differ from the
-rows it returns by any factor. When the partial state of the first rows can be
-larger than those rows, for example COUNT or AVG state beside narrow keys, the
-estimate grows by that ratio, because a partition holds its input and produces
-that state.
+Spill is off by default. Join tables, cached data and resident results stay
+on the device. Nothing spills to disk.
 
-Partial states start with as many partitions as the input rows, or, when the
-first batch was aggregated whole, with the count that its state gives when
-scaled to the whole input. The final merge keeps each partition's partial
-states until they reach 16 partials or the larger of one target and the
-partition's merged state. When a merged state passes twice the target, or the
-cap still rejects a merge of the fewest states, the number of partitions rises
-and all states are partitioned again, one stored state at a time. The
-partitioned copy of a state replaces it in the store, and that copy leaves the
-store after its last partition is stored, so a cut that fails leaves every
-state stored.
+## When can the next query start? {/* #resident-handoff-and-release */}
 
-Waiting rows carry no charge up to the partition batch size, and the partial
-states of one partition carry none up to the larger of an eighth of the target
-and its merged state. What waits beyond that amount counts toward the quarter.
-When the quarter is full, the aggregate takes the partition with the most
-waiting bytes and reduces it, until the rest fits, and the final merge merges
-the partition that asked for more. The charge returns when a step consumes the
-batches, or when the aggregate fails or is dropped. The merged state is the
-aggregate's result and carries no charge. While the attempt's
-[HOST share](#host-spill) has room for every stored batch that could move plus
-the one being stored, partial states carry no charge at all, and the quarter
-causes no early merge. When the HOST share is used up, the charges work as
-without it.
+**Read the stream to the end or drop it.** An unread result can hold a slot.
+Dropping the stream requests cancellation. Algeon stops submitting new work
+at the next cancellation check and lets CUDA calls already in progress finish.
 
-The same quarter of the grant bounds the build chunks that a
-[streaming join build](./gpu-execution.mdx#partitioned-joins) holds whole while
-its estimate allows a large build and its counted size does not prove one. The
-held chunks are ordinary allocations of the query domain. When they reach the
-quarter, the build commits to partitions and partitions each held chunk.
-Until the last held chunk is partitioned, the chunks and their partition slices
-are resident together, up to twice the held bytes plus one chunk's partitioned
-copy. A build input that ends undecided is concatenated and holds twice its
-bytes during the concatenation. The coordinator consumes one build input at a
-time, and holds of different joins do not add up.
+The [runtime releases the grant](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-runtime/src/attempt/owner.rs)
+once the attempt ends and its last fragment stops. Shared columns stay alive
+through their last reader. Cleanup synchronizes streams before reuse. A
+failed synchronization or leftover allocation closes admission on that GPU.
+If the runtime can't isolate the fault, the backend stops accepting GPU work.
 
-A partition without a kept table holds its probe rows until they form a batch.
-The held rows are copies in the query domain. The rows that the attempt's joins
-hold at one time total at most one partitioned-join target, a sixteenth of the
-grant clamped to between 128 MiB and 8 GiB. For a grant of 2 GiB or more, kept
-tables and held rows together take at most five sixteenths of it across probe
-pieces. Joining one batch adds its concatenated copy, at most one more target,
-a table over one build partition, which the partition count sizes to about
-one target, and the batch's gather maps and output. These and the current probe
-piece use the rest of the grant. When the allocator rejects part of that work,
-the batch retries like any partition pair, by splitting its probe rows or
-repartitioning the pair. Held rows are released when their batch is joined, or
-with the probe state when the stream stops early or fails. Execution lanes keep
-no tables and hold no rows; they return their rows to the coordinator.
+## Which number should I check? {/* #runtime-observations */}
 
-### Host memory for stored batches {/* #host-spill */}
+### One query {/* #reports-and-metrics */}
 
-A device whose `host_spill_limit_bytes` is above 0 owns one pool of pinned
-host memory of that size, pinned in 64 MiB regions of 1 MiB slabs when a batch
-first needs them. Each attempt may fill `host_spill_limit_bytes /
-max_active_attempts` of it, rounded down. The [configuration
-reference](../reference/server-configuration.mdx#admission) lists the setting. With
-0, no batch moves and execution is the same as without the pool.
+Compare `query_grant_bytes` with `allocator_high_water_bytes` in
+[query statistics](../integration/observability.mdx#query-stats) to see the
+limit and the peak, even for a failed attempt. For an allocation error, check
+[which limit failed](../integration/handling-errors.mdx#memory-failures)
+before raising the cap.
 
-Only batches of the attempt's batch store move, and so far only aggregates
-store batches: the input frames they pull ahead, waiting input slices, partial
-states and merged states. A batch moves only while no step reads it, while its
-frame holds its columns alone, and while it carries no resident owner,
-retained source, source-cache pin, graph residency or shared execution scope.
-Kept join tables, held probe rows, resident results, cached source data and
-frames that share columns stay on the device.
+### The whole GPU {/* #device-observations */}
 
-Batches move at two points: before the coordinator dispatches a source batch
-of an aggregate, and after a query-cap rejection. Once the attempt's HOST share
-is used up, nothing more moves, and the retained-state charges and the folds
-they cause work as without the pool.
-
-Before a source batch, the coordinator moves the states that no fold reads
-before the input ends, until the batches that stay, what the attempt held when
-the aggregate started and the estimated working sets of all lanes fit the
-grant. The batch is sized with those states counted as free, up to the HOST
-bytes the attempt has left. The states of a partition that folds again before
-the input ends stay and the batch is cut instead, because the copy out and back
-for that fold costs more than one more read call. When even one row group of
-the front chunk on every lane does not fit, every partial and merged state
-counts as free for that batch. Pulled frames and waiting slices stay, because
-the next partial aggregates read them.
-
-After a query-cap rejection, a retry unit or step moves batches of any kind
-worth the bytes the rejected allocation asked for, twice as many on each
-further rejection of the same work up to the grant, and runs the work again.
-The batches that work reads stay. When nothing can move, or the work was
-rejected again after a request for the whole grant, a unit shrinks, and a step
-waits for another job of the attempt to end or returns the rejection.
-An eviction that finds nothing to move while another thread moves a batch out
-waits for that move and counts the bytes it frees. When host memory cannot be
-pinned, the batch stays on the device, and the rejection that the work ends
-with carries the failure as the `host_spill_pin_failure` fact.
-
-The batch whose next use is furthest moves first. A fold reads the partial and
-merged states of its partition together, so a state is read at its partition's
-next fold, whatever its kind. Batches move in this order:
-
-1. states that only the output reads
-2. states of partitions that fold once more after the input ended
-3. states of partitions that fold again before the input ends
-4. waiting slices
-5. pulled frames
-
-Within one of these groups the highest partition or the latest pulled frame
-moves first, because the final merges and the streamed output go through the
-partitions in ascending order. Among batches of the same group and partition,
-the smallest one that frees the missing bytes moves, or else the largest.
-
-A partition folds again before the input ends when its waiting states and its
-even share of the states still to come reach the bounds of a fold. The states
-still to come are what all partitions received so far, scaled by the input rows
-still to come over the rows already aggregated. The rows of the whole input are
-estimated from the committed rows and the share of the input they cover. With
-nothing aggregated yet, or a stream whose end is unknown, every state counts as
-read before the input ends.
-
-A read of a moved batch copies it back to the device on the reading thread,
-within the grant, and returns its slabs once the copy completes. When the cap
-rejects that copy, the batch stays in host memory and the read fails like any
-rejected allocation, so its unit or step moves other batches or shrinks. A
-merge of several states, and the partial aggregate of one partition's input
-slices, need all their batches on the device at once.
-
-A copy whose completion cannot be proven, in either direction, quarantines the
-device. The batch is then lost, and every later read of it reports the fault.
-When an attempt ends, its store holds no batch and no host bytes, whether it
-succeeded, failed, was cancelled or panicked. A batch left in the store
-quarantines the device, as residual attempt-domain bytes do. Each move counts
-in `host_spilled_batches`, `host_spilled_bytes`, `host_spill_time` and
-`host_pin_time`, and each copy back in `host_restored_bytes` and
-`host_restore_time`.
-
-## Completion and resident data {/* #resident-handoff-and-release */}
-
-An output may remain on the GPU for another native consumer. Its resident
-lease retains the backing buffers and completion dependencies through the
-last borrow. `GpuDataFrame` records placement and retained owners, while
-`GpuResultHandle` exposes a resident result with its completion dependencies.
-Derived frames track surviving columns using `ColumnMemoryIdentity`. A
-downstream projection preserves that lease while referenced columns survive,
-releasing transitive leases when only fresh columns remain.
-
-Source and graph caches retain reusable data under their own device-ledger
-charges. Cached allocations remain accounted for within the device ledger.
-Output and resident facts carry scope, occurrence, schema and provenance.
-
-Cancellation halts new task submissions while active GPU operations run to completion.
-`ExecutionCancellation` is a token with an optional deadline. The engine checks
-it at native boundaries (the next source chunk, task, operator or
-materialization step) and does not interrupt a CUDA call already running.
-When the caller drops the result stream, the attempt is cancelled without
-blocking the caller's runtime, and the terminal outcome records `Dropped`, `Cancelled` or `Panicked`.
-The chunk coordinator joins its lane jobs and synchronizes their readiness
-events before the lane leases return. A stream lease returns to the pool only
-after the cleanup thread synchronizes it. Flight
-[connection loss](../integration/flight-sql-server.mdx#connection-loss) takes
-the same path through a per-statement token.
-
-The embedded `Query` API takes a completion receiver before planning.
-`collect` waits for publication on success or failure. `QueryStream` waits
-for publication before returning a failing item. `finish` consumes the
-stream, releasing unread output before the caller awaits completion.
-Setup and start errors precede attempt creation and have no report.
-See [DataFusion sessions](../integration/datafusion-session.mdx#execute-one-attempt-per-query).
-
-The attempt releases its grant once its outcome is terminal and no fragment is
-running. The end of one fragment's stream does not release the grant. Retained
-outputs and pending GPU work must settle before their resources can be reused.
-At release, the attempt's cleanup stream is synchronized and its memory domain
-sampled. A failed synchronization, a persistent CUDA fault, or memory still
-charged to the attempt closes admission on that device. A cleanup callback
-dropped before it ran, or a domain sample that fails on a healthy device,
-leaves fault isolation unknown, and the backend then rejects new GPU work. A
-failed fence inside a task is recorded in the attempt report and does not
-change admission by itself.
-
-Shared interop final cleanup follows the
-[`algeon-interop` lease contract](https://github.com/algeon-dev/algeon/blob/main/components/algeon-interop/src/lease.rs).
-cuDF records a failed final read fence or incomplete cleanup through device-health
-quarantine, which rejects new device work. Retained producer allocations remain
-charged to their memory domain for process lifetime when completion cannot be
-proved; cleanup does not report those bytes as reclaimed. Borrowed storage with
-no retained owner requires a successful fallback before its borrow ends.
-
-## Runtime observations
-
-### Device observations
-
-Three sources describe device memory, and their scopes differ. The query
-domain reports its current and peak allocation, allocation count and
-failures for one grant. Each CUDA async pool reports reserved and used bytes
-with their high-water marks. `rmm::available_device_memory()` reports the
-CUDA-visible free and total bytes of the device. These sources, the device
-profile and the ledger supply every admission input, independent of the `nvml`
-feature.
-
-The optional `nvml` feature adds GPU and memory-controller utilization, the
-NVML framebuffer total, reserved, used and free bytes, and the startup model,
-UUID and physical total. These values are diagnostics. Admission, grants and
-resident accounting do not read them, and CUDA totals are not copied into NVML
-fields. An unsampled NVML value is `None`. `nvml_status` reports
-`FeatureDisabled` when the feature was not compiled and `Unavailable` when
-initialization, device lookup or sampling failed. The CUDA sample keeps its own
-`cuda_status`. `install_telemetry` controls both CUDA and NVML sampling for a
-device.
-
-### Reports and metrics
-
-Reports, TSV, DataFusion metrics and `QueryMetrics` are projections of one
-runtime observation snapshot, in which allocation failures retain their typed
-source and cleanup disposition. Metric names in
-[`NATIVE_ALGEON_DATAFUSION_METRIC_NAMES`](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/native_exec/metrics/contract.rs)
-describe the metric meaning and unit, and are updated whenever the underlying definitions change.
-
+Live allocations count the bytes still in use. A CUDA pool can keep freed
+memory for reuse, so its reserved bytes can stay high after the query ends.
+CUDA reports how much memory is free across the device. Optional
+[NVML diagnostics](../integration/observability.mdx#backend-diagnostics)
+show device utilization and memory use without affecting admission.

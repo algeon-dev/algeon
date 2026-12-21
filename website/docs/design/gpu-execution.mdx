@@ -1,184 +1,84 @@
 ---
 sidebar_position: 4
 title: Inside GPU execution
-description: "Column buffers, task dependencies and CUDA streams explain how native operators share one GPU."
+description: How a GPU processes chunks, shares columns between tasks and returns Arrow batches.
 ---
 
 import {ResultEgress, StreamSchedule} from '@site/src/components/design/GuideDiagrams';
 
 # Inside GPU execution
 
-A worker in the device's [GPU execution pool](./index.mdx#runtimes-and-threads)
-coordinates the compiled schedule for each native fragment. GPU kernels operate
-on decoded columns in VRAM. The engine keeps intermediate results until the
-last consumer finishes.
+Suppose a customer's paid orders appear in two different
+[Parquet chunks](./data-path.mdx#row-groups-source-chunks-and-io-tasks).
+The GPU can sum each chunk independently. It must combine both sums
+before returning that customer's total.
 
-## CUDA streams and dependencies
+## How do tasks share columns? {/* #cuda-streams-and-dependencies */}
 
-`CudaStream` identifies an ordered queue of GPU work. Work on separate
-streams requires explicit completion dependencies before exchanging data.
+A **CUDA stream** is an ordered queue of GPU work. One
+[coordinator](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-engine/src/exec/bounded/compiled/scheduler.rs)
+runs the tasks in a fragment on its main stream. By default it processes
+chunks one at a time.
 
 <StreamSchedule />
 
-The coordinator runs as a `QueryExecution` job on one pool worker, executing
-root tasks on the attempt's root stream. Expanded chunk work (aggregate chunks,
-join probes, and fused top-k candidates) executes on blocking-lane jobs. An
-execution **lane** consists of one auxiliary permit, one leased CUDA stream, and
-a derived context. Its width is bounded by `source_work_per_attempt`, available
-permits, and pending work items; runs allocated fewer than two lanes execute
-inline on the coordinator. At the default `source_work_per_attempt = 1`, chunk
-work executes inline. The coordinator merges lane outputs in dispatch order
-under the required SQL semantics; DataFusion CPU partitions do not dictate
-lane allocation or stream width. A lane's stream lease remains held for the
-entire run, while chunk jobs may execute on any blocking-lane thread.
-When the coordinator takes a lane output, the root stream waits on an event
-recorded on the lane stream, and the output's columns then release on the root
-stream. Their buffers are not copied; a column that another owner still shares
-is copied instead. Committed results therefore stay valid after the lane's
-stream returns to the pool and serves another attempt.
+Inside a task, several chunks can run at once. Each **execution lane** gets
+a permit, its own stream and an execution context. The coordinator uses
+lanes when at least two are available and there's enough work.
+`source_work_per_attempt` defaults to one.
 
-Related terms distinguish lane scopes:
+1. A lane records a CUDA event after submitting its work.
+2. The main stream waits on that event before using the output. It takes
+   ownership of the columns, copying any that another owner still shares.
+3. The coordinator accepts results in dispatch order, even if a later
+   chunk finishes first.
 
-- An attempt lane (`lane_count`, which equals `max_active_attempts`) is the
-  identity slot an admitted attempt holds for its lifetime ([Capacity and allocation](./admission.mdx#device-profiles-and-grants)).
-- An execution lane is the permit, stream, and context described above.
-- Chunk lane work is a blocking-lane job executing on an execution lane.
+All [lanes](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-engine/src/exec/bounded/compiled/lanes.rs)
+share one [memory grant](./admission.mdx). More simultaneous chunks leave
+less space for each one. An aggregate can use fewer lanes to keep chunks
+large enough to read efficiently.
 
-Cross-stream dependencies use completion fences such as CUDA events. Buffer
-ownership lasts through final consumption, and all lanes allocate within
-[one query memory cap](./admission.mdx). An aggregate's source chunks on
-separate lanes are live at the same time, so its chunk target divides the
-grant by the regions one chunk keeps live times the number of chunks it runs
-at once; two lanes halve the target a serial run plans. That number is the
-run's lane width, lowered while a chunk's target would fall below 2 GiB,
-because each reader call has a fixed cost that small calls repeat. The
-aggregate then uses only that many of the run's lanes. A free lane takes a
-[partition whose rows are ready](./admission.mdx#kept-join-tables) to be
-aggregated, and the next source batch when there is none. Before it hands
-out a source batch, the coordinator moves the stored states that no fold reads
-before the input ends to [host memory](./admission.mdx#host-spill) until the
-batch's working set on every lane fits the grant. A filter or projection over
-an aggregate reads its output one partition at a time. When the operator after
-the filter or projection needs one frame, the filter or projection concatenates
-its own outputs in partition order, so a `HAVING` never concatenates the groups
-it drops.
-Within composed
-island executions, shared execution scopes coordinate multi-reader lifecycles,
-retaining resident handles until the final reader completes.
+## How does a large join fit? {/* #partitioned-joins */}
 
-## Partitioned joins {/* #partitioned-joins */}
+Consider joining orders to customers by ID. A hash join builds a lookup
+table for one input, then probes it with rows from the other. For a large
+build, Algeon can split both inputs by the same hash of the customer ID.
+Each order needs to search only its matching partition.
 
-A partitioned hash join splits its build side by key hash into one frame per
-partition and splits each probe piece the same way, so each pair holds only
-matching keys. When the probe side streams in, the join builds the hash table
-of each build partition at the first probe piece and probes it with every later
-piece. The attempt's kept tables stay within the share of its grant described
-in [kept join tables](./admission.mdx#kept-join-tables). A partition outside
-that share builds one table per batch of probe input instead of one per piece.
-The join copies that partition's rows out of each probe piece and holds them.
-When the rows held by the attempt's joins would pass one partitioned-join
-target, the join concatenates the rows of its partition holding the most bytes,
-joins them against a table built for that batch, and drops the table. It
-repeats until the rest fits, and joins the rows still held when the probe input
-ends. A probe of a single piece keeps no table and holds no rows. A retry that
-repartitions a pair builds its own tables for the smaller pairs.
+When orders arrive in chunks, the join can reuse a partition's table across
+chunks. If the [retained tables reach their limit](./admission.mdx#kept-join-tables),
+the join batches probe rows for the remaining partitions and builds a table
+per batch. The [join implementation](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-engine/src/exec/bounded/join.rs)
+chooses the strategy as it counts incoming rows and bytes.
 
-A build side that streams in chunk by chunk decides after each chunk whether to
-partition. Plan row and byte estimates bound the build from above and may far
-exceed it, for example after a `LIKE` filter over a large dimension. The build
-commits to partitions once its counted rows or bytes reach the large-build
-thresholds of `KeyedHashJoinStrategyOptions`. It also commits when its estimate
-allows a large build and the whole chunks it holds reach the quarter of the
-grant that also bounds [kept join tables](./admission.mdx#kept-join-tables).
-From then on each chunk is hash-partitioned as it arrives. A build that never
-commits is concatenated, and its strategy is chosen from the counted rows and
-bytes alone, where a large estimate no longer counts as large-build evidence.
-A build of medium size whose probe is large still ends partitioned, after that
-one concatenation.
+## Can a join skip rows before it runs? {/* #runtime-dynamic-filters */}
 
-The coordinator builds the kept tables on the root stream before probe chunks
-reach execution lanes. Lanes probe them concurrently on their own streams,
-which only read the table. A lane returns its rows of partitions without a kept
-table to the coordinator, which holds them and joins their batches on the root
-stream. The outputs of one probe piece's partitions, with the batches its rows
-pushed out, are concatenated into one frame. The next operator therefore
-receives at most one frame per probe piece, none for a piece whose rows were
-all held, and one for the batches joined at the end of the input. That
-concatenation holds the piece's output twice at its peak.
+For an inner join against customers in Taiwan, the GPU can use the completed
+set of matching customer IDs to discard unrelated orders. This is a
+**dynamic filter** because the values come from the running query.
 
-## Runtime dynamic filters
+The [planner](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-planning/src/optimizer/dynamic_filter.rs)
+only sends a filter to an input where the join can discard unmatched rows.
+For `orders LEFT JOIN customers`, every order must survive, even when there's
+no matching customer. Filtering the orders that way would lose results.
 
-The compiled executor derives dynamic filters from the producer's complete
-join build or aggregate group-key state. `max_build_rows` bounds the producer
-rows admitted to this work. Exact membership payloads retain distinct non-null
-keys in the attempt's query memory domain and share them across consumers and
-chunks. Empty and dense range payloads retain no key column. cuDF orders
-membership reads against the retained producer stream and retains completion
-dependencies until consumption ends.
+## What if the query calls a GPU algorithm? {/* #gpu-algorithms */}
 
-Route discovery places a consumer only on a join input whose unmatched rows
-the join discards. Inner and semi joins discard them on both inputs. A left
-outer, anti or mark join discards them on its right input alone; each left row
-reaches the output, or the mark column, whether it matches or not. A
-null-aware anti join reads the nulls and the emptiness of its right input and
-takes no route on either input. Only single-key joins under
-`NullsDoNotMatch` produce a key route. Native execution builds the right input
-of every keyed left outer and mark join. Build-side selection may move a keyed
-semi or anti join's build to its left input, and the route then reduces the
-right input. A join built on its left input keeps one match flag per left row:
-each right chunk marks the left rows it matches and is released, and the
-output is one gather of the marked rows for a semi join or the unmarked rows
-for an anti join. The join retains no right chunk after marking it. A
-null-aware anti join always builds its right input. A key route at a left
-outer or mark join, or at an anti join that builds its right input, would
-consume the left input and is rejected as `UnsupportedJoinShape`.
+A [GPU table function](./gpu-table-functions.mdx) can pass cuDF columns
+to cuGraph, cuVS or cuML and feed the result to the next SQL operator
+without a round trip through host memory.
 
-Integer bounds and distinct counts classify empty, dense range, small-IN-list
-and larger exact keysets without copying the key column to the host. Resident
-exact payload metadata carries the existing kind, count and range diagnostics;
-host predicate helpers cannot apply that payload. A source route requiring
-reader or row-group pruning downloads the distinct keys, retains the device
-keyset for post-decode membership, and preserves the source pruning policy.
-The large reader-only producer policy continues to derive a scalar range.
-Producer key limits and consumer type bounds follow
-[native lowering contracts](./native-lowering.mdx#selection-fallback-and-mixed-execution).
+## How do results reach the client? {/* #result-egress */}
 
-## Relational data into GPU algorithms {/* #gpu-algorithms */}
-
-SQL table functions integrate cuGraph, cuVS, and cuML within queries. cuDF
-columns supply input relations, and algorithm output columns feed downstream
-relational operators. [GPU table functions](./gpu-table-functions.mdx) details
-buffer ownership, zero-copy interop, and layout requirements across RAPIDS libraries.
-
-## Result egress and host synchronization {/* #result-egress */}
-
-When a query fragment completes its relational and algorithmic stages,
-execution reaches its terminal sink (`ResultSink::HostArrow` or a deferred host
-batch cursor). The engine transfers the output column buffers from VRAM to host
-memory, packaging them into Arrow `RecordBatch` instances for DataFusion.
+The first poll of a native stream runs the fragment's schedule. Its complete
+result stays on the GPU. Each later poll asks a GPU worker to copy up to
+4 MiB of Arrow buffers into host memory.
 
 <ResultEgress />
 
-The device-to-host copy is queued on the execution stream after the upstream
-kernels and starts once they complete.
-
-The host runtime polls the DataFusion stream and awaits each pool job without
-blocking a host worker. The first poll runs admission and the fragment's
-schedule. Each chunk then takes one pool job, which sizes a row range of the
-result to at most 4 MiB of Arrow buffers, reserves that estimate from
-DataFusion's `MemoryPool` (one live reservation per stream), enqueues the
-device-to-host copy and waits in `cudaStreamSynchronize`. Sizing reads only
-the string and list offsets of the range, and the copy reads each column
-through a view of it instead of first copying the range on the device. The wait holds the pool worker until the copy
-completes. Algeon sets no CUDA device scheduling flag. Under the runtime
-default, `cudaDeviceScheduleAuto`, the waiting thread spins on its CPU core
-while the process has no more active CUDA contexts than logical processors,
-and yields to other threads otherwise.
-
-Once `cudaStreamSynchronize` returns, the worker hands fixed-width values and
-packed null masks to Arrow arrays without another copy. Boolean values are
-packed to bits, Decimal32 and Decimal64 columns are widened when the schema
-asks for Decimal128, and string columns are rebuilt row by row. The last chunk
-ends the result stream,
-and the attempt [releases its grant](./admission.mdx#resident-handoff-and-release)
-once no fragment is running.
+The [DataFusion wrapper](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/native_exec.rs)
+holds one host memory reservation per stream. A GPU worker waits for the
+copy to finish before returning a `RecordBatch`. The application can do other
+work while it waits. An open stream can keep the
+[GPU grant](./admission.mdx#resident-handoff-and-release) until the caller
+finishes reading or drops it.

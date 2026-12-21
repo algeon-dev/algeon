@@ -9,15 +9,13 @@ slug: /cugraph/udtfs/cugraph_in_degrees_all
 
 # In Degrees All
 
-UDTF: `cugraph_in_degrees_all`
-
-Official cuGraph reference: [C API](https://docs.nvidia.com/cugraph/latest/api_docs/cugraph_c/graph/#_CPPv418cugraph_in_degreesPK25cugraph_resource_handle_tP15cugraph_graph_tPK39cugraph_type_erased_device_array_view_t6bool_tPP24cugraph_degrees_result_tPP15cugraph_error_t)
-
 Count incoming edges for every vertex in the graph.
+
+UDTF: `cugraph_in_degrees_all` · [cuGraph C API](https://docs.nvidia.com/cugraph/latest/api_docs/cugraph_c/graph/#_CPPv418cugraph_in_degreesPK25cugraph_resource_handle_tP15cugraph_graph_tPK39cugraph_type_erased_device_array_view_t6bool_tPP24cugraph_degrees_result_tPP15cugraph_error_t)
 
 ## Quickstart
 
-The call below supplies `edges` from registered relation `target_edges` with canonical `src` and `dst` columns and may include `weight`.
+Register `target_edges` before running this query.
 
 ```sql
 SELECT *
@@ -28,23 +26,24 @@ FROM cugraph_in_degrees_all(
 
 ## Inputs
 
-Every relation is a named parenthesized `SELECT` subquery. The required `edges` role uses canonical `src` and `dst` columns. Every role, its canonical columns, and their accepted Arrow types are listed under [Relation arguments](#relation-arguments). Metadata validation resolves registered tables named in its JSON request.
+<span id="relation-arguments" />
 
-The vertex-ID types this UDTF accepts, the numeric types a per-call codebook maps to native ids, and its string-key limits are listed in [Vertex ID support](../../graph-options.mdx#vertex-id-support-by-udtf); the concrete call-specific schema comes from `gpu_validate_call`.
+Select these columns in `edges`. See [vertex ID limits](../../graph-options.mdx#vertex-id-support-by-udtf).
+
+| Column | Required | Type | Use |
+| --- | --- | --- | --- |
+| `src` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | source vertex identifier |
+| `dst` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | destination vertex identifier |
+| `weight` | no | `Float32`, `Float64` | edge weight, accepted and ignored by this algorithm |
+| `edge_id` | no | `Int32`, `Int64` | optional edge identifier |
+
+Use one integer type for all vertex and edge IDs. For string vertices, mix the listed string types as needed and omit edge IDs.
 
 ## Arguments and options
 
-### Relation arguments
+<span id="graph-construction-options" />
 
-| Argument | Required | Columns | Description |
-| --- | --- | --- | --- |
-| `edges` | yes | <ul><li>`src`, `dst`: `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View`</li><li>`weight` (optional): `Float32`, `Float64`</li><li>`edge_id` (optional): `Int32`, `Int64`</li></ul> | edge relation with canonical src and dst columns, plus optional weight and edge_id columns; this algorithm ignores weight |
-
-Every `edge_id` column must have the integer type of `src` and `dst`; string-keyed graphs accept no edge IDs.
-
-### Graph construction options
-
-Graph construction follows the shared defaults (`directed=true`, renumbering, `python_cugraph` policy) documented in [Graph Construction Options](../../graph-options.mdx).
+Defaults to `directed=true`. [Graph options](../../graph-options.mdx)
 
 ## Output
 
@@ -52,8 +51,6 @@ Graph construction follows the shared defaults (`directed=true`, renumbering, `p
 | --- | --- | --- | --- |
 | `vertex` | `Int64\|Utf8` | no | Vertex whose in-degree count is reported. |
 | `in_degree` | `Int64` | no | Number of incoming edges for the vertex. |
-
-These are generic descriptor schemas. Run [`gpu_validate_call`](../../../reference/gpu-udtf-catalog.mdx) to get the concrete, table-specific output schema.
 
 ## Examples
 
