@@ -19,7 +19,7 @@ import {
   renderDenseArguments,
   renderDenseOutputSchema,
   renderFunctionPage,
-  renderVectorElementTypes,
+  renderDenseInputs,
   table,
   write,
 } from './gpu-docs-common.mjs';
@@ -40,26 +40,32 @@ const FAMILIES = {
 };
 const FUNCTIONS = {
   cuml_tsvd: {
+    purpose: 'Reduce the number of features with truncated singular value decomposition.',
     officialApi: 'Python API',
     officialPath: 'api/generated/cuml.decomposition.TruncatedSVD/',
   },
   cuml_hdbscan: {
+    purpose: 'Find dense groups of rows and return a cluster label and membership probability for each row.',
     officialApi: 'Python API',
     officialPath: 'api/generated/cuml.cluster.hdbscan.HDBSCAN/',
   },
   cuml_umap: {
+    purpose: 'Map high-dimensional rows into fewer dimensions while preserving local neighborhoods.',
     officialApi: 'Python API',
     officialPath: 'api/generated/cuml.manifold.UMAP/',
   },
   cuml_logistic_regression: {
+    purpose: 'Train a classifier on labeled rows and predict the class of each new row.',
     officialApi: 'Python API',
     officialPath: 'api/generated/cuml.linear_model.LogisticRegression/',
   },
   cuml_random_forest_classifier: {
+    purpose: 'Train a forest of decision trees and predict a class and probability for each new row.',
     officialApi: 'Python API',
     officialPath: 'api/generated/cuml.ensemble.RandomForestClassifier/',
   },
   cuml_random_forest_regressor: {
+    purpose: 'Train a forest of decision trees and predict a numeric value for each new row.',
     officialApi: 'Python API',
     officialPath: 'api/generated/cuml.ensemble.RandomForestRegressor/',
   },
@@ -110,33 +116,14 @@ function loadSpecs() {
 }
 
 function renderInputs(spec) {
-  return [
-    'Each relation argument is a parenthesized `SELECT` subquery. Metadata validation resolves a registered table or view for the same role without scanning its rows. See [ML Inputs](../ml-inputs.mdx) for the ID, feature element, Float64 narrowing, null, finite-value, and runtime-dimension contract.',
-    '',
-    table(['Role', 'Required', 'Validation reference', 'Description'], spec.relation_roles.map(role => [
-      code(role.name), role.required === false ? 'no' : 'yes', code(role.reference?.type || 'table'), cell(role.description),
-    ])),
-    '',
-    '### Vector element types',
-    '',
-    renderVectorElementTypes(spec.relation_roles[0].fields.features.element_types.map(element => ({ element, metrics: [] }))),
-  ].join('\n');
-}
-
-// Only the supervised UDTFs take a `training` relation with a label column;
-// its type follows the family.
-function renderBindingShapes(spec) {
-  const label = spec.family === 'classification'
-    ? ' The `training` relation also projects an Int32 `label`; the `predict` relation omits it.'
-    : spec.family === 'regression'
-      ? ' The `training` relation also projects a finite Float32 `label`; the `predict` relation omits it.'
-      : '';
-  const nulls = label ? 'A null ID, feature value, list row, list element, or label fails the query.' : 'A null ID, feature value, list row, or list element fails the query.';
-  return [
-    `Each relation subquery projects an \`id\` and either feature columns in dimension order or one list column, with the element types listed under Vector element types.${label} Nullable field types are accepted. ${nulls}`,
-    '',
-    'The list-column shape excludes other feature columns. See [ML Inputs](../ml-inputs.mdx) for the allowed list containers and runtime checks.',
-  ].join('\n');
+  const label = spec.family === 'classification' ? 'Int32' : spec.family === 'regression' ? 'Float32' : null;
+  const shape = [
+    'Select `id` and either ordered feature columns or one list column.',
+    ...(label ? [`Include a ${label} ${code('label')} only in ${code('training')}.`] : []),
+    'See [ML inputs](../ml-inputs.mdx) for nulls, precision and ordering.',
+  ].join(' ');
+  const types = spec.relation_roles[0].fields.features.element_types;
+  return renderDenseInputs(spec, shape, types.map(element => ({ element, metrics: [] })));
 }
 
 function renderPage(spec, sidebarPosition) {
@@ -148,13 +135,18 @@ function renderPage(spec, sidebarPosition) {
     title: entry.quickstart.display_name,
     slug: `/cuml/udtfs/${spec.function_name}`,
     sidebarPosition,
-    reference: `Official cuML reference: [${documentation.officialApi}](${officialRefUrl(documentation)})`,
+    purpose: documentation.purpose,
+    reference: `[cuML ${documentation.officialApi}](${officialRefUrl(documentation)})`,
     quickstart: {
-      prerequisite: `Register the relations referenced by the parenthesized ${code('SELECT')} clauses below. For metadata validation, the descriptor names ${Object.values(entry.validation.call.relations).map(relation => code(relation.table)).join(' and ')}.`,
+      prerequisite: spec.function_name === 'cuml_forest_predict'
+        ? 'Register `t` and place `scorer.json` under the configured [models root](../../reference/server-configuration.mdx#models-and-forest-inference).'
+        : entry.validation.call.relations.training
+          ? 'Register `train` with labels and `test` with the same features in the same order.'
+          : 'Register `t` with an `id` and two feature columns.',
       sql: formatFunctionQuickstartSql(entry.quickstart.sql),
     },
     inputs: renderInputs(spec),
-    argumentsAndOptions: renderDenseArguments(spec, renderBindingShapes(spec)),
+    argumentsAndOptions: renderDenseArguments(spec),
     output: renderDenseOutputSchema(spec),
     notes: existsSync(join(DOCS_DIR, '_notes', `${spec.function_name}.mdx`))
       ? narrativePartialImport(`../_notes/${spec.function_name}.mdx`, 'Notes') : null,
@@ -173,7 +165,7 @@ function renderCheatsheet(specs) {
       return [
         `[${cell(densePresentation(spec).quickstart.display_name)}](./udtfs/${spec.function_name}.mdx)`,
         cell(FAMILIES[spec.family].label),
-        cell(spec.summary),
+        cell(documentation.purpose ?? spec.summary),
         `[${cell(documentation.officialApi)}](${officialRefUrl(documentation)})`,
       ];
     })),

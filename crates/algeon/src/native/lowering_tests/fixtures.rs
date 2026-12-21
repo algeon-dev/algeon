@@ -1,4 +1,8 @@
-use std::{fs::File, sync::Arc};
+use std::{
+    fs::{self, File},
+    io::Write,
+    sync::Arc,
+};
 
 use arrow::{
     array::{
@@ -13,7 +17,11 @@ use arrow::{
 };
 use datafusion::parquet::{
     arrow::ArrowWriter,
-    file::{metadata::SortingColumn, properties::WriterProperties},
+    file::{
+        metadata::{ParquetMetaDataReader, ParquetMetaDataWriter, SortingColumn},
+        properties::WriterProperties,
+        writer::TrackedWrite,
+    },
 };
 
 pub(super) fn write_numeric_parquet_file(path: &std::path::Path) {
@@ -635,6 +643,39 @@ pub(super) fn write_row_group_pruning_parquet_file(path: &std::path::Path) {
     let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
+}
+
+/// Writes `column` beside an `Int64` column `v`, one row group per array.
+pub(super) fn write_column_row_groups(path: &std::path::Path, column: &str, groups: &[ArrayRef]) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(column, groups[0].data_type().clone(), true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), Arc::clone(&schema), None).unwrap();
+    for group in groups {
+        let v = Arc::new(Int64Array::from_iter_values(0..i64::try_from(group.len()).unwrap()));
+        writer.write(&RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(group), v]).unwrap()).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+}
+
+/// Rewrites the footer without the statistics of one column chunk.
+pub(super) fn clear_column_chunk_statistics(path: &std::path::Path, row_group: usize, column: usize) {
+    let bytes = fs::read(path).unwrap();
+    let metadata = ParquetMetaDataReader::new().parse_and_finish(&File::open(path).unwrap()).unwrap();
+    let mut row_groups = metadata.row_groups().to_vec();
+    let mut columns = row_groups[row_group].columns().to_vec();
+    columns[column] = columns[column].clone().into_builder().clear_statistics().build().unwrap();
+    row_groups[row_group] = row_groups[row_group].clone().into_builder().set_column_metadata(columns).build().unwrap();
+    let metadata = metadata.into_builder().set_row_groups(row_groups).build();
+
+    // The file ends with the footer, its length and the magic bytes.
+    let length_offset = bytes.len() - 8;
+    let footer_length = u32::from_le_bytes(bytes[length_offset..length_offset + 4].try_into().unwrap());
+    let mut file = TrackedWrite::new(File::create(path).unwrap());
+    file.write_all(&bytes[..length_offset - footer_length as usize]).unwrap();
+    ParquetMetaDataWriter::new_with_tracked(file, &metadata).finish().unwrap();
 }
 
 pub(super) fn write_nullable_row_group_pruning_parquet_file(path: &std::path::Path) {

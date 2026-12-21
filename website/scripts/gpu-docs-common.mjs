@@ -133,6 +133,7 @@ export function renderFunctionPage({
   generator,
   spec,
   title,
+  purpose = spec.summary,
   slug,
   sidebarPosition,
   reference,
@@ -167,10 +168,10 @@ export function renderFunctionPage({
     '',
     `# ${title}`,
     '',
-    `UDTF: ${code(spec.function_name)}`,
+    prose(purpose),
+    '',
+    `UDTF: ${code(spec.function_name)} · ${reference}`,
   );
-  if (reference != null) parts.push('', reference);
-  parts.push('', prose(spec.summary));
   const headings = ['Quickstart', 'Inputs', 'Arguments and options', 'Output'];
   parts.push(
     '',
@@ -282,7 +283,7 @@ function optionType(option) {
 // Every scalar argument appears once in the descriptor's argument list and
 // once in its JSON option schema; the SQL-facing description wins and the
 // schema supplies literal shape, default and constraints.
-export function renderDenseArguments(spec, bindingShapes) {
+export function renderDenseArguments(spec) {
   const descriptions = new Map(spec.argument_descriptions.map(argument => [argument.name, argument]));
   const required = new Set(spec.options_schema.required || []);
   const rows = Object.entries(spec.options_schema.properties || {})
@@ -299,15 +300,11 @@ export function renderDenseArguments(spec, bindingShapes) {
       ];
     });
   return [
-    '### Scalar SQL arguments',
+    '<span id="scalar-sql-arguments" />',
     '',
     rows.length === 0
       ? '_This UDTF has no scalar SQL arguments beyond its relation arguments._'
       : table(['Argument', 'Type', 'Required', 'Default', 'Constraints', 'Description'], rows),
-    '',
-    '### Vector binding shapes',
-    '',
-    bindingShapes,
   ].join('\n');
 }
 
@@ -321,7 +318,7 @@ function repeatedFieldSentence(field) {
 
 // The metric column only carries information when some element has valid
 // metrics; element types alone read as one sentence.
-export function renderVectorElementTypes(support) {
+function renderVectorElementTypes(support) {
   if (support.some(entry => entry.metrics.length > 0)) {
     return table(['Element type', 'Valid metrics'], support.map(entry => [
       code(entry.element), entry.metrics.length ? entry.metrics.map(code).join(', ') : 'None',
@@ -332,23 +329,27 @@ export function renderVectorElementTypes(support) {
   return `Feature values must be ${list}.`;
 }
 
-export function renderDenseOutputSchema(spec) {
+export function renderDenseInputs(spec, shape, support) {
   return [
-    table(['Column', 'Type', 'Nullable', 'Description'], spec.result_schemas.fields.map(field => [
-      code(field.name),
-      code(field.data_type),
-      field.nullable ? 'yes' : 'no',
-      cell(field.repeats ? `${field.description} ${repeatedFieldSentence(field)}` : field.description),
+    table(['Role', 'Required', 'Description'], spec.relation_roles.map(role => [
+      code(role.name), role.required === false ? 'no' : 'yes', cell(role.description),
     ])),
     '',
-    'The output schema depends on the call. Run [`gpu_validate_call`](../../reference/gpu-udtf-catalog.mdx) against registered relations to inspect the schema that the validated ID types and literal options produce.',
+    '### Feature columns {/* #vector-binding-shapes */}',
+    '',
+    shape,
+    '',
+    '### Vector element types',
+    '',
+    renderVectorElementTypes(support),
   ].join('\n');
 }
 
-export function denseQuickstartPrerequisite(spec, entry) {
-  const relations = Object.entries(entry.validation.call.relations || {});
-  if (relations.length === 0) throw new Error(`${spec.function_name}: validation call names no relations`);
-  const named = relations.map(([role, relation]) => `${code(relation.table)} (the ${code(role)} role)`);
-  const passed = named.length > 1 ? 'each passed' : 'passed';
-  return `The call below expects the registered relation${named.length > 1 ? 's' : ''} ${named.join(' and ')}, ${passed} as a parenthesized ${code('SELECT')} subquery.`;
+export function renderDenseOutputSchema(spec) {
+  return table(['Column', 'Type', 'Nullable', 'Description'], spec.result_schemas.fields.map(field => [
+    code(field.name),
+    code(field.data_type),
+    field.nullable ? 'yes' : 'no',
+    cell(field.repeats ? `${field.description} ${repeatedFieldSentence(field)}` : field.description),
+  ]));
 }

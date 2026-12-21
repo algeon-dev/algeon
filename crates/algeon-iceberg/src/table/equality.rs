@@ -164,7 +164,13 @@ impl EqualityDeletes {
                 let comparable = field.is_some_and(|field| {
                     matches!(
                         *field.field_type,
-                        Type::Primitive(PrimitiveType::Int | PrimitiveType::Long | PrimitiveType::String)
+                        Type::Primitive(
+                            PrimitiveType::Boolean
+                                | PrimitiveType::Int
+                                | PrimitiveType::Long
+                                | PrimitiveType::Date
+                                | PrimitiveType::String
+                        )
                     )
                 });
                 if !comparable {

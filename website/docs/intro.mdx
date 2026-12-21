@@ -60,36 +60,22 @@ you can join, filter or pass to another function in the same query.
   caption="The subquery must return the columns and data types the function requires."
 />
 
-Which 5,000 shoppers should a Pokemon campaign reach? The
-[MerRec SQL example](./guides/datasets/merrec.mdx#barbie) uses 1.27 billion Mercari events
-to [compare audiences](./guides/datasets/merrec.mdx#audience-funnel) in one query:
+Which 5,000 shoppers should a Pokémon campaign reach? The
+[MerRec example](./guides/datasets/merrec.mdx#audience-funnel) compares three
+audiences using 1.27 billion Mercari events.
 
-- `cugraph_personalized_pagerank` ranks shoppers by their connection to Pokemon
-  in a graph of shoppers and the brands they liked.
-- `cuvs_brute_force_knn` finds shoppers with preferences similar to past Pokemon buyers.
-- `cuml_forest_predict` scores eligible shoppers with a pretrained XGBoost model.
-- `GROUP BY` counts how many shoppers in each audience later bought Pokemon items.
+- `cugraph_personalized_pagerank` ranks shoppers by their connections to the brand.
+- `cuvs_brute_force_knn` finds shoppers similar to past Pokémon buyers.
+- `cuml_forest_predict` scores shoppers with a pretrained XGBoost model.
 
-The other [demo datasets](./guides/datasets/index.mdx) apply the same pattern
-to a citation graph, a product catalog and a malware benchmark.
+A final `GROUP BY` counts how many people in each audience later bought Pokémon items.
 
 ## Where Algeon fits {/* #where-it-fits */}
 
-- **Lakehouse analysis.** Run [graph, vector and ML queries](./guides/datasets/index.mdx)
-  alongside your existing engine without exporting data to a graph or vector database.
-- **Exploratory queries.** Analysts and AI agents can test a hypothesis by changing
-  seeds, filters or controls in SQL, as in the [MerRec case study](./guides/datasets/merrec.mdx).
-- **Data services.** The [Flight SQL server](./integration/flight-sql-server.mdx)
-  queues concurrent queries, lists functions in its catalog and returns structured errors.
-- **Parquet joins and aggregations.** Compare cuDF and CPU execution in the
-  [benchmarks](./reference/benchmarks/index.mdx).
-- **DataFusion applications.** Add GPU execution and table functions to an existing
-  [DataFusion session](./integration/datafusion-session.mdx).
-
-**Not a fit yet:** queries that need more device memory than one GPU can
-provide, GPU scans of non-Parquet files and persistent vector indexes or
-fitted models. See
-[scope and non-goals](#scope).
+Use it to explore [Parquet or Iceberg data](./integration/data-sources.mdx)
+with SQL, add GPU algorithms to a DataFusion app, or serve queries over Flight SQL.
+See the [demo datasets](./guides/datasets/index.mdx) for worked examples and
+[benchmarks](./reference/benchmarks/index.mdx) for GPU and CPU timings.
 
 ## Algorithm families {/* #available-building-blocks */}
 
@@ -130,27 +116,11 @@ reference and check the [roadmap](./reference/roadmap.md) for planned changes.
 
 ## Scope and non-goals {/* #scope */}
 
-Algeon runs in one process and uses one GPU per query.
-
-- Each query runs inside a fixed memory
-  [grant](./design/admission.mdx#device-profiles-and-grants) on its GPU.
-  Only the batches an aggregate stores can
-  [move to host memory](./design/admission.mdx#host-spill), and nothing
-  moves to disk. Graph construction and algorithm scratch space count
-  toward the grant.
-- GPU scans are read-only and support Parquet on local disk or S3-compatible storage.
-  GPU execution supports a subset of [SQL](./reference/native-sql-support.mdx) and
-  [data types](./reference/data-type-support.md). Algeon scans Iceberg tables from
-  REST and Glue catalogs as Parquet; see
-  [Iceberg support](./integration/data-sources.mdx#iceberg-support).
-- Indexes and fitted models last for one query. Graphs do too, unless a
-  bounded server [caches them for reuse](./cugraph/overview.mdx#reuse-in-bounded-servers).
-- DataFusion parses SQL, optimizes the logical plan and produces the physical plan.
-  Algeon [translates supported fragments](./design/native-lowering.mdx) of the
-  physical plan into GPU operations and optimizes those operations.
-- Relational operators come from cuDF and the algorithms from cuGraph, cuVS
-  and cuML. Algeon writes no GPU kernels beyond a few element-wise routines
-  in its cuDF bindings.
-- Algeon targets exploratory queries on a shared GPU. Its
-  [design priorities](./design/index.mdx#priorities) are plan selection,
-  structured failures and memory limits rather than sub-millisecond latency.
+- **Memory**. Each query runs on one GPU within a fixed [memory grant](./design/admission.mdx#device-profiles-and-grants).
+  Only stored aggregate batches can [spill to host memory](./design/admission.mdx#host-spill).
+  There is no disk spill.
+- **Data**. GPU scans read Parquet, including [Iceberg tables](./integration/data-sources.mdx#iceberg-support)
+  in REST and Glue catalogs. Check [SQL coverage](./reference/native-sql-support.mdx)
+  and [supported types](./reference/data-type-support.md) before porting a query.
+- **Reuse**. Indexes and fitted models last for one query. Bounded servers
+  can [reuse graphs](./cugraph/overview.mdx#reuse-in-bounded-servers).

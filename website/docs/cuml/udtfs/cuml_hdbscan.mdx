@@ -10,15 +10,13 @@ sidebar_position: 2
 
 # HDBSCAN
 
-UDTF: `cuml_hdbscan`
+Find dense groups of rows and return a cluster label and membership probability for each row.
 
-Official cuML reference: [Python API](https://docs.nvidia.com/cuml/latest/api/generated/cuml.cluster.hdbscan.HDBSCAN/)
-
-cuML HDBSCAN fits density-based clusters and returns query-local labels and membership probabilities.
+UDTF: `cuml_hdbscan` · [cuML Python API](https://docs.nvidia.com/cuml/latest/api/generated/cuml.cluster.hdbscan.HDBSCAN/)
 
 ## Quickstart
 
-Register the relations referenced by the parenthesized `SELECT` clauses below. For metadata validation, the descriptor names `input_vectors`.
+Register `t` with an `id` and two feature columns.
 
 ```sql
 SELECT id, cluster_id, probability
@@ -31,11 +29,13 @@ ORDER BY row_ordinal;
 
 ## Inputs
 
-Each relation argument is a parenthesized `SELECT` subquery. Metadata validation resolves a registered table or view for the same role without scanning its rows. See [ML Inputs](../ml-inputs.mdx) for the ID, feature element, Float64 narrowing, null, finite-value, and runtime-dimension contract.
+| Role | Required | Description |
+| --- | --- | --- |
+| `input` | yes | Dense feature rows evaluated by the call. |
 
-| Role | Required | Validation reference | Description |
-| --- | --- | --- | --- |
-| `input` | yes | `table` | Dense feature rows evaluated by the call. |
+### Feature columns {/* #vector-binding-shapes */}
+
+Select `id` and either ordered feature columns or one list column. See [ML inputs](../ml-inputs.mdx) for nulls, precision and ordering.
 
 ### Vector element types
 
@@ -43,7 +43,7 @@ Feature values must be `Float32` or `Float64`.
 
 ## Arguments and options
 
-### Scalar SQL arguments
+<span id="scalar-sql-arguments" />
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
@@ -55,12 +55,6 @@ Feature values must be `Float32` or `Float64`.
 | `min_cluster_size` | `integer` | no | `5` | minimum 2; maximum 2147483647 | Minimum size of a selected cluster. |
 | `min_samples` | `integer` | no | `5` | minimum 1; maximum 2147483647 | Minimum samples in a core-distance neighborhood. |
 
-### Vector binding shapes
-
-Each relation subquery projects an `id` and either feature columns in dimension order or one list column, with the element types listed under Vector element types. Nullable field types are accepted. A null ID, feature value, list row, or list element fails the query.
-
-The list-column shape excludes other feature columns. See [ML Inputs](../ml-inputs.mdx) for the allowed list containers and runtime checks.
-
 ## Output
 
 | Column | Type | Nullable | Description |
@@ -69,8 +63,6 @@ The list-column shape excludes other feature columns. See [ML Inputs](../ml-inpu
 | `id` | `same_as_input.id` | no | Logical input ID. |
 | `cluster_id` | `Int64` | no | Selected cluster ID; -1 indicates noise. |
 | `probability` | `Float32` | no | Membership probability for the selected cluster. |
-
-The output schema depends on the call. Run [`gpu_validate_call`](../../reference/gpu-udtf-catalog.mdx) against registered relations to inspect the schema that the validated ID types and literal options produce.
 
 ## Examples
 

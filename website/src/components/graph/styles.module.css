@@ -26,10 +26,43 @@
 }
 
 .canvas {
+  position: relative;
   height: 420px;
   border: 1px solid var(--ifm-color-emphasis-300);
   border-radius: 8px;
   overflow: hidden;
+}
+
+.stage {
+  position: relative;
+  height: 100%;
+}
+
+.label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: max-content;
+  max-width: min(26rem, 100% - 16px);
+  pointer-events: none;
+  padding: 0.3rem 0.55rem;
+  border: 1px solid var(--ifm-color-emphasis-300);
+  border-radius: 6px;
+  background: var(--ifm-background-surface-color);
+  color: var(--ifm-font-color-base);
+  box-shadow: var(--ifm-global-shadow-lw);
+  font-size: 0.875rem;
+  line-height: 1.35;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.label[data-pinned='true'] {
+  border-color: var(--ifm-color-primary);
+}
+
+.label:empty {
+  display: none;
 }
 
 .caption {
@@ -37,5 +70,10 @@
   margin-top: 0.5rem;
   font-size: 0.8rem;
   line-height: 1.3;
-  color: var(--ifm-color-emphasis-600);
+  color: var(--ifm-color-emphasis-800);
+}
+
+.hint {
+  margin-top: 0.35rem;
+  color: var(--ifm-color-emphasis-700);
 }

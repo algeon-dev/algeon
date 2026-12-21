@@ -10,15 +10,13 @@ sidebar_position: 7
 
 # UMAP
 
-UDTF: `cuml_umap`
+Map high-dimensional rows into fewer dimensions while preserving local neighborhoods.
 
-Official cuML reference: [Python API](https://docs.nvidia.com/cuml/latest/api/generated/cuml.manifold.UMAP/)
-
-cuML UMAP fits a deterministic, query-local manifold embedding for dense feature rows.
+UDTF: `cuml_umap` · [cuML Python API](https://docs.nvidia.com/cuml/latest/api/generated/cuml.manifold.UMAP/)
 
 ## Quickstart
 
-Register the relations referenced by the parenthesized `SELECT` clauses below. For metadata validation, the descriptor names `input_vectors`.
+Register `t` with an `id` and two feature columns.
 
 ```sql
 SELECT id, dim_0, dim_1
@@ -31,11 +29,13 @@ ORDER BY row_ordinal;
 
 ## Inputs
 
-Each relation argument is a parenthesized `SELECT` subquery. Metadata validation resolves a registered table or view for the same role without scanning its rows. See [ML Inputs](../ml-inputs.mdx) for the ID, feature element, Float64 narrowing, null, finite-value, and runtime-dimension contract.
+| Role | Required | Description |
+| --- | --- | --- |
+| `input` | yes | Dense feature rows evaluated by the call. |
 
-| Role | Required | Validation reference | Description |
-| --- | --- | --- | --- |
-| `input` | yes | `table` | Dense feature rows evaluated by the call. |
+### Feature columns {/* #vector-binding-shapes */}
+
+Select `id` and either ordered feature columns or one list column. See [ML inputs](../ml-inputs.mdx) for nulls, precision and ordering.
 
 ### Vector element types
 
@@ -43,7 +43,7 @@ Feature values must be `Float32` or `Float64`.
 
 ## Arguments and options
 
-### Scalar SQL arguments
+<span id="scalar-sql-arguments" />
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
@@ -60,12 +60,6 @@ Feature values must be `Float32` or `Float64`.
 | `set_op_mix_ratio` | `number` | no | `1` | minimum 0; maximum 1 | Fuzzy-set intersection/union mix in [0, 1]. |
 | `spread` | `number` | no | `1` | greater than 0 | Positive scale for embedded point distances. |
 
-### Vector binding shapes
-
-Each relation subquery projects an `id` and either feature columns in dimension order or one list column, with the element types listed under Vector element types. Nullable field types are accepted. A null ID, feature value, list row, or list element fails the query.
-
-The list-column shape excludes other feature columns. See [ML Inputs](../ml-inputs.mdx) for the allowed list containers and runtime checks.
-
 ## Output
 
 | Column | Type | Nullable | Description |
@@ -73,8 +67,6 @@ The list-column shape excludes other feature columns. See [ML Inputs](../ml-inpu
 | `row_ordinal` | `UInt64` | no | Evaluated input row position, including when IDs repeat. Follows the input's top-level ORDER BY on output columns; unspecified without one. |
 | `id` | `same_as_input.id` | no | Logical input ID. |
 | `dim_<index>` | `Float32` | no | Embedded dimension value, repeated n_components times. The output contains `n_components` such columns, `dim_0` through `dim_&lt;n_components - 1&gt;`. |
-
-The output schema depends on the call. Run [`gpu_validate_call`](../../reference/gpu-udtf-catalog.mdx) against registered relations to inspect the schema that the validated ID types and literal options produce.
 
 ## Examples
 

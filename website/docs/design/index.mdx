@@ -1,128 +1,79 @@
 ---
 sidebar_position: 1
 slug: /design
-description: "Architecture, component boundaries, and runtime threading model for native GPU execution."
+description: Follow a query from DataFusion to the GPU and back to Arrow, or find the code behind each step.
 ---
 
 import {QueryArchitecture} from '@site/src/components/design/GuideDiagrams';
+import styles from '@site/src/components/design/styles.module.css';
 
 # Design
 
-DataFusion manages the catalog, parses SQL and builds the physical plan.
-Algeon translates supported parts of that plan into GPU operations and
-returns Arrow record batches. These guides call the GPU path **native execution**.
+DataFusion turns SQL into a physical plan. Algeon translates supported parts
+of that plan into GPU work and returns the results as Arrow batches. We call
+the GPU path **native execution**.
 
-## A query through the system {/* #how-a-query-runs */}
+<nav className={styles.guideLinks} aria-label="Design guides">
+
+- [What runs on the GPU?](./native-lowering.mdx)
+- [What can a Parquet scan skip?](./data-path.mdx)
+- [How do GPU tasks share data?](./gpu-execution.mdx)
+- [How does PageRank fit into SQL?](./gpu-table-functions.mdx)
+- [Why is my query waiting for memory?](./admission.mdx)
+- [When is it safe to retry?](./errors.mdx#retry-evidence)
+
+</nav>
+
+## How a query runs {/* #how-a-query-runs */}
+
+The CPU plans the query, reads metadata and submits work. One GPU runs the
+native parts of a query. Embedded applications and the Flight SQL server
+use the same path.
 
 <QueryArchitecture />
 
-The CPU handles planning, metadata reads and task submission. The host
-application's Tokio runtime coordinates the query. A
-[per-device worker pool](#runtimes-and-threads) submits work to one GPU per
-attempt, where kernels filter, join and aggregate columns. Embedded applications
-and the Flight SQL server use the same execution path.
+### Design priorities {/* #priorities */}
 
-## Priorities {/* #priorities */}
+- **Preserve SQL results.** Each GPU replacement must satisfy the parent
+  operator's requirements for columns, ordering and partitioning.
+- **Bound memory use.** Each native query gets a [fixed grant](./admission.mdx#device-profiles-and-grants)
+  shared by all its native operators.
+- **Report failures.** Once GPU execution starts, a failure ends the attempt.
+  The caller gets a [typed error](./errors.mdx) and decides whether to retry.
 
-- **Plan selection.** Algeon's physical optimizer rule determines which
-  candidates [lower to native execution](./native-lowering.mdx#selection-fallback-and-mixed-execution)
-  and which fragments remain on DataFusion CPU execution.
-- **Structured errors.** Native failures retain typed codes
-  across DataFusion and Flight boundaries with
-  [evidence for retry decisions](../integration/handling-errors.mdx#retry-and-recovery-are-evidence-based).
-  GPU execution does not fall back to CPU replay once started.
-- **Memory limits.** At admission, each attempt receives an
-  [immutable grant](./admission.mdx#device-profiles-and-grants) committed
-  against the per-device ledger. Allocations exceeding the grant fail without
-  reclaiming memory from concurrent attempts.
+## Where the code lives {/* #crates-and-ownership */}
 
-## Module boundaries {/* #crates-and-ownership */}
-
-The intermediate representation (**IR**) describes sources, operations and
-their dependencies.
-
-| Crate | Contracts it owns | Source directory |
-| --- | --- | --- |
-| `algeon` | DataFusion-dependent lowering, execution wrappers and integration | `crates/algeon` |
-| `query-planning` | IR, optimizer, capability, proof, admission contracts and compiled pipeline | `crates/algeon-query-planning` |
-| `query-runtime` | Attempt lifecycle, query service, device ledger, immutable grants, cache, observation and metrics | `crates/algeon-query-runtime` |
-| `query-engine` | Native execution composition | `crates/algeon-query-engine` |
-| `algeon-iceberg` | Iceberg REST and Glue catalogs as DataFusion catalogs, and each table as a Parquet scan of its current snapshot with the `unsupported_table_feature` rejections | `crates/algeon-iceberg` |
-
-The adapter imports each query crate directly. The engine imports planning
-and runtime. Runtime imports planning. These three query crates have no
-DataFusion dependency. Imports come from the crate that owns the item.
-`algeon-iceberg` imports the adapter and iceberg-rust. `algeon-server`
-imports it behind its `iceberg` feature, and the unpublished `bench` and
-`tools` crates behind their `iceberg` and `iceberg-local-e2e` features.
-
-Below them, the GPU component crates provide Rust APIs over NVIDIA's RAPIDS
-libraries:
-
-| Component | Work performed on the GPU |
+| Crate | Responsibility |
 | --- | --- |
-| `cudf` | Parquet decoding and column operations, including joins and aggregation. |
-| `cugraph` | Graph construction and algorithms such as PageRank. |
-| `cuvs` | Vector search, clustering and dimensionality reduction. |
-| `cuml` | Machine learning operations and forest inference. |
+| [algeon](https://github.com/algeon-dev/algeon/tree/main/crates/algeon/src) | Connects DataFusion plans, GPU execution and Arrow results. |
+| [query-planning](https://github.com/algeon-dev/algeon/tree/main/crates/algeon-query-planning/src) | Defines the intermediate representation (IR), checks support and compiles a schedule. |
+| [query-runtime](https://github.com/algeon-dev/algeon/tree/main/crates/algeon-query-runtime/src) | Assigns GPUs, tracks memory and reports each attempt's outcome. |
+| [query-engine](https://github.com/algeon-dev/algeon/tree/main/crates/algeon-query-engine/src) | Executes the schedule using RAPIDS libraries. |
+| [algeon-iceberg](https://github.com/algeon-dev/algeon/tree/main/crates/algeon-iceberg/src) | Exposes Iceberg catalogs and snapshots as DataFusion tables. |
 
-The adapter, runtime and engine call the components they need directly.
-Component APIs bind operations to a CUDA stream and memory resource. Native
-RAPIDS libraries perform the work. Shared interop contracts preserve buffer
-ownership across library boundaries. The
-[cuDF binding design](https://github.com/algeon-dev/algeon/blob/main/components/cudf/DESIGN.md)
-shows how one binding meets these rules: its layers, handle ownership, stream
-provenance and memory domains.
+The adapter imports all three query crates. The engine uses planning and
+runtime, and runtime uses planning. All three are independent of DataFusion.
 
-## API documentation
+The GPU bindings cover columns (cuDF), graphs (cuGraph), vector search
+(cuVS) and machine learning (cuML). The [cuDF binding design](https://github.com/algeon-dev/algeon/blob/main/components/cudf/DESIGN.md)
+shows how they manage streams and buffers.
 
-`algeon` is the application-facing Rust crate; the query and GPU
-component crates, interop and build support are implementation dependencies
-published with it. Visible adapter APIs, and the workspace-owned types they
-expose, carry rustdoc at the defining item. The
-[API documentation boundary](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#api-documentation-boundary)
-defines that scope, and the [documentation checks](../build/tests.md) enforce it.
+### API documentation
 
-## Runtimes and threads {/* #runtimes-and-threads */}
+Start with the [Rust API](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/lib.rs) for application code.
+The [API documentation boundary](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#api-documentation-boundary)
+covers the adapter and the types it exposes.
 
-Three Tokio runtimes serve a query.
+## Where work runs {/* #runtimes-and-threads */}
 
-| Runtime | Created by | Threads | Work |
-| --- | --- | --- | --- |
-| Host | The application (`#[tokio::main]` in `algeon_server`) | The host's choice | Planning, admission waits, result streams |
-| GPU pool, one per device | `GpuExecutionPool` at backend build | `worker_count` workers plus blocking-lane threads, named `algeon-gpu-{d}` | cuDF, cuGraph, cuVS and cuML calls |
-| Object-store control | First query service in the process | Tokio default, named `algeon-object-store-control` | Footer and cache-fill fetches |
+- **Application runtime.** The host supplies Tokio with its time driver
+  enabled. It handles planning, admission waits and result streams.
+- **One pool per GPU.** Workers submit synchronous GPU calls. One worker
+  stays available for setup and cleanup. Chunk jobs and source reads use the
+  pool's blocking threads.
+- **Object storage.** A separate Tokio runtime fetches remote metadata and
+  fills caches across the process.
 
-The library builds no host runtime. The host's runtime needs the time driver
-for admission waits and deadlines. The pool uses Tokio as a fixed-width thread
-pool that keeps synchronous GPU calls off the host runtime. A job is an `async`
-block with a synchronous GPU body and holds its worker until the body returns.
-Query execution jobs take at most `worker_count - 1` workers, which leaves one
-for context setup and release cleanup. Chunk lane jobs and source reads use the
-blocking lane of the same runtime.
-
-A submission acquires a job-class permit immediately. When a class is
-saturated, the service returns `service_overloaded`. Bounded waiting occurs
-only within the admission queue. A pool worker waiting on asynchronous
-completion parks in `block_until` without blocking the host runtime. A job
-submitted from inside the same pool executes inline. Host-side `spawn_blocking`
-covers backend close, server shutdown drains, the query-stats lease and
-password verification.
-
-<details>
-<summary>Threads Algeon creates</summary>
-
-| Thread | Count | Work |
-| --- | --- | --- |
-| `algeon-gpu-{d}-supervisor` | One per device | Builds and drops the pool runtime |
-| `algeon-stream-cleanup-d{d}-p{p}` | One per stream pool | Synchronizes returned streams |
-| `algeon-gpu-close` | One per backend | Backend close cleanup |
-| `algeon-observation-completion-observation`, `algeon-observation-completion-activity-tail` | One each per backend | Observation delivery |
-| `algeon-parquet-footer-release` | One per process, started by the first release | Frees the parsed Parquet footers that source reads kept |
-| KvikIO thread pool | 64 per process, started at backend build | Compatibility-mode `pread` tasks and `s3://` range reads |
-
-An `atexit` hook joins registered CUDA-capable workers before libcudart tears
-down.
-
-</details>
-
+The admission queue allows a bounded wait. If a
+[GPU pool](https://github.com/algeon-dev/algeon/tree/main/crates/algeon-query-runtime/src/runtime/gpu_execution_pool)
+job can't get its permit, submission returns `service_overloaded` immediately.

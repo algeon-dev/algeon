@@ -20,13 +20,16 @@ function color(group: string, mode: 'light' | 'dark'): string {
 
 function EgoCanvas(): React.ReactElement {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const labelRef = useRef<HTMLDivElement | null>(null);
   const {colorMode} = useColorMode();
-  const [selected, setSelected] = useState<string | null>(null);
-  const [hovered, setHovered] = useState<string | null>(null);
+  const [focus, setFocus] = useState<{id: string | null; pinned: boolean}>({id: null, pinned: false});
+  // Sigma's event handlers and reducers outlive individual React renders.
+  const focusRef = useRef(focus);
 
   useEffect(() => {
     const container = containerRef.current;
-    if (container == null) {
+    const label = labelRef.current;
+    if (container == null || label == null) {
       return undefined;
     }
     let disposed = false;
@@ -44,7 +47,6 @@ function EgoCanvas(): React.ReactElement {
             x: n.x,
             y: n.y,
             size: 3 + 11 * Math.sqrt(n.degree / maxDegree),
-            label: `${n.title} (${n.year})`,
             color: color(n.group, colorMode),
           });
         }
@@ -57,66 +59,64 @@ function EgoCanvas(): React.ReactElement {
         const edgeColor = dark ? '#343b4a' : '#d9d8d3';
         const dimmed = dark ? '#1b1f29' : '#e4e3de';
         const highlight = dark ? '#e6b450' : '#52514e';
-        // Mutable interaction state closed over by the reducers. The reducers run
-        // during Sigma's constructor render, before the instance binding exists.
-        const state: {
-          selected: string | null;
-          hovered: string | null;
-        } = {
-          selected: null,
-          hovered: null,
-        };
         const sigma = new Sigma(graph, container, {
           settings: {
             // Physics can refresh the graph while its tab has zero width.
             allowInvalidContainer: true,
-            renderLabels: true,
+            // Moving an outer node must not rescale the rest of the graph.
+            autoRescale: 'once',
+            renderLabels: false,
             itemSizesReference: 'screen',
           },
           styles: {
-            nodes: [DEFAULT_STYLES.nodes, {
-              labelVisibility: 'hidden',
-              labelColor: dark ? '#e6e1cf' : '#0b0b0b',
-              labelFont: getComputedStyle(container).fontFamily,
-              labelSize: 17,
-              backdropColor: dark ? '#141821' : '#ffffff',
-              backdropShadowColor: dark ? 'rgba(0, 0, 0, 0.55)' : '#000000',
-              backdropShadowBlur: 8,
-              backdropPadding: 2,
-            }],
+            nodes: [DEFAULT_STYLES.nodes, {backdropVisibility: 'hidden'}],
             edges: [DEFAULT_STYLES.edges, {color: edgeColor}],
           },
-          nodeReducer: (node, attrs) => {
-            const active = state.selected ?? state.hovered;
-            if (active == null) {
-              return attrs;
-            }
+          nodeReducer: (node) => {
+            const active = focusRef.current.id;
+            if (active == null) return {};
             if (node === active) {
-              return {
-                ...attrs,
-                highlighted: true,
-                depth: 'topNodes',
-                labelVisibility: 'visible',
-                backdropVisibility: 'visible',
-                zIndex: 1,
-              };
+              return {highlighted: true, depth: 'topNodes', zIndex: 1};
             }
-            if (graph.areNeighbors(node, active)) {
-              return {...attrs, zIndex: 1};
-            }
-            return {...attrs, color: dimmed, label: '', zIndex: 0};
+            return graph.areNeighbors(node, active) ? {zIndex: 1} : {color: dimmed};
           },
-          edgeReducer: (edge, attrs) => {
-            const active = state.selected ?? state.hovered;
-            if (active == null) {
-              return attrs;
-            }
-            if (graph.hasExtremity(edge, active)) {
-              return {...attrs, color: highlight, zIndex: 1};
-            }
-            return {...attrs, visibility: 'hidden'};
+          edgeReducer: (edge) => {
+            const active = focusRef.current.id;
+            if (active == null) return {};
+            return graph.hasExtremity(edge, active)
+              ? {color: highlight, zIndex: 1}
+              : {visibility: 'hidden'};
           },
         });
+
+        // A single HTML label can wrap long titles and stays above the WebGL
+        // layers when Sigma drops its hover state. Track pan, zoom and dragging
+        // without a React render or a layout measurement on every frame.
+        const positionLabel = () => {
+          const active = focusRef.current.id;
+          const node = active == null ? null : sigma.getNodeDisplayData(active);
+          if (!node) {
+            label.hidden = true;
+            return;
+          }
+          const {x, y} = sigma.framedGraphToViewport(node);
+          const {width, height} = sigma.getDimensions();
+          label.hidden = x < 0 || x > width || y < 0 || y > height;
+          const gap = sigma.scaleSize(node.size) + 6;
+          const top = y < height / 2 ? `${y + gap}px` : `calc(${y - gap}px - 100%)`;
+          label.style.transform = `translate(clamp(8px, ${x}px - 50%, ${width - 8}px - 100%), ${top})`;
+        };
+        sigma.on('afterRender', positionLabel);
+        positionLabel();
+
+        const showNode = (id: string | null, pinned = false) => {
+          const previous = focusRef.current;
+          if (id === previous.id && pinned === previous.pinned) return;
+          focusRef.current = {id, pinned};
+          setFocus(focusRef.current);
+          if (id !== previous.id) sigma.scheduleRefresh();
+        };
+
         // Viscoelastic jelly physics simulation
         interface PhysicsNode {
           id: string;
@@ -150,23 +150,25 @@ function EgoCanvas(): React.ReactElement {
           });
         }
 
+        const K_EDGE = 0.015;
         const physicsEdges = data.edges.map(([src, dst]) => {
           const u = physicsNodes.get(src)!;
           const v = physicsNodes.get(dst)!;
           return {
-            source: src,
-            target: dst,
+            u,
+            v,
+            stiffness: K_EDGE / Math.sqrt(Math.max(u.degree, v.degree, 1)),
             restLength: Math.hypot(v.homeX - u.homeX, v.homeY - u.homeY),
           };
         });
 
+        let hovered: string | null = null;
         let draggedNodeId: string | null = null;
         let hasDragged = false;
         let dragStartPos: {x: number; y: number} | null = null;
         let animFrameId: number | null = null;
 
         const K_ANCHOR = 0.05;
-        const K_EDGE = 0.015;
         const DAMPING = 0.91;
 
         // The physics advances in fixed steps so the motion does not depend on
@@ -194,19 +196,12 @@ function EgoCanvas(): React.ReactElement {
           }
 
           // Viscoelastic edge spring coupling with soft saturation and degree scaling
-          for (const e of physicsEdges) {
-            const u = physicsNodes.get(e.source);
-            const v = physicsNodes.get(e.target);
-            if (!u || !v) continue;
+          for (const {u, v, stiffness, restLength} of physicsEdges) {
             const dx = v.x - u.x;
             const dy = v.y - u.y;
             const dist = Math.hypot(dx, dy) || 0.001;
-            const displacement = dist - e.restLength;
-
-            const maxDeg = Math.max(u.degree, v.degree, 1);
-            const edgeFactor =
-              K_EDGE / Math.sqrt(maxDeg) / (1 + Math.abs(displacement) / 15);
-            const force = edgeFactor * displacement;
+            const displacement = dist - restLength;
+            const force = stiffness * displacement / (1 + Math.abs(displacement) / 15);
 
             const fx = (dx / dist) * force;
             const fy = (dy / dist) * force;
@@ -236,9 +231,6 @@ function EgoCanvas(): React.ReactElement {
             p.x += p.vx;
             p.y += p.vy;
 
-            graph.setNodeAttribute(p.id, 'x', p.x);
-            graph.setNodeAttribute(p.id, 'y', p.y);
-
             const speed = Math.hypot(p.vx, p.vy);
             const dMag = Math.hypot(p.x - p.homeX, p.y - p.homeY);
             if (speed > maxVelocity) maxVelocity = speed;
@@ -261,18 +253,22 @@ function EgoCanvas(): React.ReactElement {
             settled = integrate();
             accumulatedMs -= STEP_MS;
           }
-          sigma.refresh();
-
-          if (settled) {
-            for (const p of physicsNodes.values()) {
+          // One Graphology event per frame schedules Sigma's node update, even
+          // when several physics steps were needed to catch up.
+          graph.updateEachNodeAttributes((id, attrs) => {
+            const p = physicsNodes.get(id)!;
+            if (settled) {
               p.x = p.homeX;
               p.y = p.homeY;
               p.vx = 0;
               p.vy = 0;
-              graph.setNodeAttribute(p.id, 'x', p.homeX);
-              graph.setNodeAttribute(p.id, 'y', p.homeY);
             }
-            sigma.refresh();
+            attrs.x = p.x;
+            attrs.y = p.y;
+            return attrs;
+          }, {attributes: ['x', 'y']});
+
+          if (settled) {
             animFrameId = null;
             lastFrameMs = null;
             accumulatedMs = 0;
@@ -288,31 +284,6 @@ function EgoCanvas(): React.ReactElement {
             animFrameId = requestAnimationFrame(stepSimulation);
           }
         };
-
-        const triggerImpulse = (centerId: string, strength: number) => {
-          const center = physicsNodes.get(centerId);
-          if (!center) return;
-          center.vx += (Math.random() - 0.5) * strength;
-          center.vy += (Math.random() - 0.5) * strength;
-
-          graph.forEachNeighbor(centerId, (neighborId) => {
-            const n = physicsNodes.get(neighborId);
-            if (!n) return;
-            const dx = n.x - center.x;
-            const dy = n.y - center.y;
-            const dist = Math.hypot(dx, dy) || 1;
-            n.vx += (dx / dist) * strength * 0.75;
-            n.vy += (dy / dist) * strength * 0.75;
-          });
-          startSimulation();
-        };
-
-        // Entrance animation: gentle initial jelly ripple
-        for (const p of physicsNodes.values()) {
-          p.vx = (Math.random() - 0.5) * 0.4;
-          p.vy = (Math.random() - 0.5) * 0.4;
-        }
-        startSimulation();
 
         sigma.on('downNode', ({node, event}) => {
           draggedNodeId = node;
@@ -340,8 +311,6 @@ function EgoCanvas(): React.ReactElement {
               p.vy = (pos.y - p.y) * 0.4;
               p.x = pos.x;
               p.y = pos.y;
-              graph.setNodeAttribute(draggedNodeId, 'x', pos.x);
-              graph.setNodeAttribute(draggedNodeId, 'y', pos.y);
               startSimulation();
             }
           }
@@ -350,9 +319,8 @@ function EgoCanvas(): React.ReactElement {
         const handlePointerUp = () => {
           if (draggedNodeId) {
             draggedNodeId = null;
-            container.style.cursor = state.hovered ? 'grab' : 'default';
+            container.style.cursor = hovered ? 'grab' : 'default';
             sigma.getCamera().enabledPanning = true;
-            startSimulation();
           }
         };
 
@@ -373,50 +341,35 @@ function EgoCanvas(): React.ReactElement {
         window.addEventListener('touchend', handlePointerUp);
 
         sigma.on('enterNode', ({node}) => {
-          if (!draggedNodeId) {
-            container.style.cursor = 'grab';
-          }
-          state.hovered = node;
-          setHovered(node);
-          triggerImpulse(node, 0.2);
-          sigma.refresh();
+          hovered = node;
+          if (draggedNodeId != null) return;
+          container.style.cursor = 'grab';
+          if (!focusRef.current.pinned) showNode(node);
         });
         sigma.on('leaveNode', () => {
-          if (!draggedNodeId) {
-            container.style.cursor = 'default';
-          }
-          state.hovered = null;
-          setHovered(null);
-          sigma.refresh();
-        });
-        sigma.on('clickNode', ({node}) => {
-          if (hasDragged) {
-            hasDragged = false;
-            return;
-          }
-          state.selected = state.selected === node ? null : node;
-          setSelected(state.selected);
-          triggerImpulse(node, 0.8);
-          sigma.refresh();
-        });
-        sigma.on('clickStage', () => {
-          if (state.selected != null) {
-            state.selected = null;
-            setSelected(null);
-            sigma.refresh();
-          }
+          hovered = null;
+          if (draggedNodeId == null) container.style.cursor = 'default';
         });
 
-        const handleDocumentClick = (event: MouseEvent) => {
-          if (container && !container.contains(event.target as Node)) {
-            if (state.selected != null) {
-              state.selected = null;
-              setSelected(null);
-              sigma.refresh();
-            }
-          }
+        const selectNode = ({node}: {node: string}) => {
+          if (hasDragged) return;
+          const current = focusRef.current;
+          if (current.pinned && current.id === node) showNode(null);
+          else showNode(node, true);
         };
-        document.addEventListener('click', handleDocumentClick);
+        sigma.on('clickNode', selectNode);
+        // Sigma also reports two quick clicks on different nodes as a double click.
+        sigma.on('doubleClickNode', (event) => {
+          event.preventSigmaDefault();
+          selectNode(event);
+        });
+        const reset = () => showNode(null);
+        sigma.on('clickStage', reset);
+        sigma.on('doubleClickStage', (event) => {
+          if (focusRef.current.id == null) return;
+          event.preventSigmaDefault();
+          reset();
+        });
 
         renderer = {
           kill: () => {
@@ -429,7 +382,6 @@ function EgoCanvas(): React.ReactElement {
             touchCaptor.off('touchup', handlePointerUp);
             window.removeEventListener('mouseup', handlePointerUp);
             window.removeEventListener('touchend', handlePointerUp);
-            document.removeEventListener('click', handleDocumentClick);
             sigma.kill();
           },
           redraw: () => sigma.refresh(),
@@ -461,9 +413,8 @@ function EgoCanvas(): React.ReactElement {
     };
   }, [colorMode]);
 
-  const activeId = hovered ?? selected;
   const activeNode =
-    activeId == null ? null : data.nodes.find((n) => n.id === activeId) ?? null;
+    focus.id == null ? null : data.nodes.find((n) => n.id === focus.id);
 
   return (
     <figure className={styles.figure}>
@@ -478,7 +429,12 @@ function EgoCanvas(): React.ReactElement {
           </span>
         ))}
       </div>
-      <div ref={containerRef} className={styles.canvas} />
+      <div className={styles.canvas}>
+        <div ref={containerRef} className={styles.stage} />
+        <div ref={labelRef} className={styles.label} data-pinned={focus.pinned} aria-hidden="true">
+          {activeNode && `${activeNode.title} (${activeNode.year})`}
+        </div>
+      </div>
       <figcaption className={styles.caption}>
         {activeNode ? (
           <>
@@ -489,11 +445,14 @@ function EgoCanvas(): React.ReactElement {
           <>
             Ego network of <em>Attention Is All You Need</em> (133 papers, 393
             citation edges). Positions from <code>cugraph_force_atlas2</code>,
-            colors from <code>cugraph_louvain</code>. Click, hover, or drag
-            nodes to explore connections. Click the background to reset. Scroll to
-            zoom.
+            colors from <code>cugraph_louvain</code>.
           </>
         )}
+        <div className={styles.hint}>
+          {focus.pinned
+            ? 'Pinned. Click another node to switch or the background to reset.'
+            : 'Hover to preview. Click to pin. Drag a node to move it. Scroll to zoom.'}
+        </div>
       </figcaption>
     </figure>
   );

@@ -147,82 +147,41 @@ Step 4 of the [session capture](/data/merrec-agent-session.json) holds the full 
 
 ## Read the result {/* #read-the-result */}
 
-The summary row's `gpu_path` is read from the completed executable plan:
+Read **`gpu_path` on the summary row** first.
 
-| `gpu_path` | Completed plan |
+| `gpu_path` | What to check next |
 | --- | --- |
-| `native` | The planned path contains no known DataFusion CPU execution. |
-| `partial_native` | GPU work and at least one DataFusion CPU boundary share the plan. |
-| `cpu` | The plan has no selected GPU runtime node. |
+| `native` | No known DataFusion CPU work. Verify runtime results after execution. |
+| `partial_native` | Check `cpu_boundaries` to see how many CPU boundaries remain. |
+| `cpu` | No GPU work selected. Check `blocking` and `remedy` on candidate rows. |
+| `rejected` | No executable plan. Read `reason_code` and `detail_json.detail`. |
 
-A statement that produces no executable plan reports the terminal `rejected`
-value, described [below](#rejected-statements).
-
-Candidate rows explain selection, and `gpu_path` describes the completed plan.
-One report can list a `not_supported` candidate under a `native` summary when
-another selected candidate covers the executable path.
-
-`reason_code` says which contract a candidate missed. The `blocking` column
-names the part of the query that missed it, in one line such as
-``cast from Int64 to Int32 in `CAST(buys AS INT)` ``, and is null when the
-producing site could not name it. The structured form is listed under
-[what blocked a candidate](../reference/gpu-coverage-report.mdx#what-blocked-a-candidate).
-
-Each non-selected candidate also carries `remedy_code`, a readable `remedy` and
-one of four `remedy_kind` values:
-
-| `remedy_kind` | Suggested change |
-| --- | --- |
-| `user_action` | Change the query or its input, for example `rewrite_expression`. |
-| `config_action` | Change a session setting, for example `set_target_partitions_one`. |
-| `engine_gap` | Native lowering lacks the capability. The remedy names the blocking shape. |
-| `cpu_preferred` | A preference rule kept the DataFusion plan. |
-
-The [remedies for plan shapes](../reference/gpu-coverage-report.mdx#remedies-for-plan-shapes)
-table lists when a partition setting removes the blocker and when it does not.
+A `not_supported` candidate can appear under `native` when another candidate
+covers the query. For a mixed plan, look for the expression in `blocking`,
+such as `CAST(buys AS INT)`. The [coverage report](../reference/gpu-coverage-report.mdx#remedies-for-plan-shapes)
+explains when a setting can help.
 
 ## Rejected statements {/* #rejected-statements */}
 
-A statement that fails parsing, logical planning, physical planning or a
-final-plan requirement returns one `rejected` summary row. Its `gpu_fragments`
-and `cpu_boundaries` cells are null. Candidate rows follow only when native
-planning recorded candidates before it failed:
+For example, this query needs a `label` column in its training input.
 
 ~~~json
 {"planning_outcome":"rejected","reason_code":"invalid_request","detail":"cuML training relation requires a 'label' column","confidence":"plan_time_only","planning_did_io":false,"runtime_caveat_count":0}
 ~~~
 
-`reason_code` and `detail` match the code and status message returned upon
-executing the statement. [Handling Errors](./handling-errors.mdx#rejections-in-explain-gpu)
-defines the correspondence between rejection fields and runtime errors. A few rejections exist only in the validator:
-empty input, multiple statements, a non-query statement, and a direct or
-view-indirect recursive call to `algeon_explain_coverage`. None of these
-validator rejections has an execution counterpart, and each carries its own
-stable `reason_code` and message.
+See [rejection fields](./handling-errors.mdx#rejections-in-explain-gpu)
+to match an execution error. Validation accepts a single query and rejects
+empty input, multiple statements, non-query statements and recursive calls,
+including through views.
 
 ## cuGraph input relations {/* #cugraph-input-relations */}
 
-A cuGraph function plans each input relation in its own nested session. The
-relation's candidate is reported with the function and the relation it feeds,
-such as `cugraph_pagerank.edges`, `cugraph_bfs.sources` or
-`cugraph_bfs.include_edges`. The label wraps the candidate shape in
-`candidate_shape` (`cugraph_pagerank.edges(ProjectionExec(FilterExec(...)))`),
-and `candidate_family` describes the shape under the label. When a relation
-cannot lower, its `not_supported` row follows the outer candidate and names the
-blocking subject, and a `NativeRequired` error names the same subject.
-
-Each entry of `coverage_json.cugraph_calls` has `algorithm`, `statically_valid`,
-`notes` and `inputs_native`. `inputs_native` is `true` when every input
-relation reaches the graph as a native GPU-resident producer. It is `false`
-when at least one input runs on DataFusion and is staged through host Arrow.
-The labelled candidate rows give the reason.
+Check `coverage_json.cugraph_calls[].inputs_native`. If false, at least one
+input passes through host Arrow. Find the candidate labelled with the
+function and input, such as `cugraph_pagerank.edges`, and read its `blocking` field.
 
 ## Relationship to `gpu_validate_call` {/* #relationship-to-gpu_validate_call */}
 
-[`gpu_validate_call`](../reference/gpu-udtf-catalog.mdx#gpu_validate_callfunction_name-call_json)
-validates one installed GPU UDTF call's named relations and provider-owned
-options. Its result does not inspect the surrounding physical plan.
-`algeon_explain_coverage` inspects the whole planned query, including DataFusion
-boundaries feeding or consuming an explicit GPU island. Use both when composing
-graph SQL: validate the UDTF call, then check coverage for the query that
-will execute.
+Use [`gpu_validate_call`](../reference/gpu-udtf-catalog.mdx#gpu_validate_callfunction_name-call_json)
+for one function's registered inputs and options. Use `algeon_explain_coverage`
+for the whole query, including the SQL that feeds and consumes the function.

@@ -21,12 +21,33 @@ use super::{
         reader_predicate_root_is_supported, reader_predicate_source_contract_shape_is_supported,
         rewrite_fixed_prefix_substring_reader_predicate,
     },
-    read_policy::{CredentialMode, ResolvedParquetSource},
+    read_policy::{CredentialMode, ParquetReadStrategy, ResolvedParquetSource},
 };
 use crate::{
     backend::AnalysisContext,
-    expr::{Expr, LiteralValue},
+    expr::{BinaryOp, Expr, LiteralValue},
 };
+
+/// Read bytes per Bloom filter byte from which a lookup is worth its filters.
+///
+/// The [measurements](https://algeon.dev/design/native-lowering#scan-predicates)
+/// with the file in the page cache, where reading columns is cheapest, put the
+/// break-even between 24 and 28.
+const MIN_READ_BYTES_PER_BLOOM_FILTER_BYTE: u64 = 32;
+
+/// Bloom filter bits per row from which a key counts as mostly distinct.
+///
+/// Writers size a filter by its distinct values, at 6 bits or more for each
+/// with a false-positive rate of 5% or lower.
+const MIN_BLOOM_FILTER_BITS_PER_ROW: u64 = 4;
+
+/// What a Bloom filter lookup loads and what it can save.
+#[derive(Default)]
+struct BloomFilterFootprint {
+    read_bytes: u64,
+    filter_bytes: u64,
+    rows: u64,
+}
 
 /// Synthetic output column used for Parquet plans that only need a row count.
 ///
@@ -456,13 +477,84 @@ impl LocalParquetSource {
         self.refresh_diagnostics();
     }
 
-    /// Whether the cuDF reader has to evaluate the reader predicate because the
-    /// source applies something after it: a scan limit keeps the first rows the
-    /// predicate admits, and a zero-column count or count-star probe source
-    /// emits row-count weights, which carry no column a filter could read.
+    /// Whether the cuDF reader evaluates the reader predicate instead of a
+    /// native filter above the source.
+    ///
+    /// It has to when the source applies something after the predicate: a scan
+    /// limit keeps the first rows the predicate admits, and a zero-column count
+    /// or count-star probe source emits row-count weights, which carry no
+    /// column a filter could read. It also does for an equality that can skip
+    /// row groups by Bloom filter, when the source reads enough to be worth it.
     pub fn reader_predicate_runs_in_reader(&self) -> bool {
-        self.reader_predicate.is_some()
-            && (self.scan_limit.is_some() || self.count_star_probe || self.is_zero_column_count_source())
+        self.reader_predicate.as_ref().is_some_and(|predicate| {
+            self.scan_limit.is_some()
+                || self.count_star_probe
+                || self.is_zero_column_count_source()
+                || self.is_bloom_filter_lookup(predicate)
+        })
+    }
+
+    /// Whether the reader can skip row groups for `predicate` by Bloom filter:
+    /// it is `column = literal`, and every file has Bloom filters of that
+    /// column which a literal of its type can probe.
+    ///
+    /// Every file also has to be local. libcudf reads the filters one after
+    /// another, so on S3 the round trips take as long as the column bytes the
+    /// lookup avoids.
+    ///
+    /// The sizes in the footers also have to make a saving likely:
+    ///
+    /// - The source reads at least [`MIN_READ_BYTES_PER_BLOOM_FILTER_BYTE`]
+    ///   times the bytes of those filters. A lookup loads the filters of every
+    ///   selected row group, which takes longer than decoding a few narrow
+    ///   columns.
+    /// - The filters hold at least [`MIN_BLOOM_FILTER_BITS_PER_ROW`]. A smaller
+    ///   filter was sized for a key that repeats within a row group, and such a
+    ///   key tends to occur in every group.
+    fn is_bloom_filter_lookup(&self, predicate: &Expr) -> bool {
+        let Expr::Binary { left, op: BinaryOp::Eq, right, .. } = predicate else {
+            return false;
+        };
+        let ((Expr::Column(column), Expr::Literal(literal)) | (Expr::Literal(literal), Expr::Column(column))) =
+            (left.as_ref(), right.as_ref())
+        else {
+            return false;
+        };
+        let Some(SourceColumnRef::File(file_index)) = self.source_column_ref(column.name()) else {
+            return false;
+        };
+        let literal_has_column_type =
+            self.schema.field_with_name(column.name()).is_ok_and(|field| match (field.data_type(), literal) {
+                (
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+                    LiteralValue::Utf8(_) | LiteralValue::LargeUtf8(_),
+                ) => true,
+                (data_type, literal) => *data_type == literal.data_type(),
+            });
+        literal_has_column_type
+            && self.files.iter().all(|file| file.resolved_source.read_strategy() != ParquetReadStrategy::RemoteDirect)
+            && self.selected_bloom_filter_footprint(file_index).is_some_and(|footprint| {
+                footprint.filter_bytes > 0
+                    && footprint.read_bytes / footprint.filter_bytes >= MIN_READ_BYTES_PER_BLOOM_FILTER_BYTE
+                    && footprint.filter_bytes.saturating_mul(8) / MIN_BLOOM_FILTER_BITS_PER_ROW >= footprint.rows
+            })
+    }
+
+    /// Footer sizes for a lookup in the Bloom filters of `file_index`, over the
+    /// selected row groups of every file. `None` when a file lacks one of them.
+    fn selected_bloom_filter_footprint(&self, file_index: usize) -> Option<BloomFilterFootprint> {
+        let mut total = BloomFilterFootprint::default();
+        for file in &self.files {
+            let read_bytes = file.row_group_bytes.as_ref()?;
+            let rows = file.row_group_rows.as_ref()?;
+            let filter_bytes = file.bloom_filter_bytes.get(&file_index)?;
+            for row_group in file.selected_or_all_row_groups(filter_bytes.len()) {
+                total.read_bytes = total.read_bytes.checked_add(*read_bytes.get(row_group)?)?;
+                total.filter_bytes = total.filter_bytes.checked_add(*filter_bytes.get(row_group)?)?;
+                total.rows = total.rows.checked_add(*rows.get(row_group)?)?;
+            }
+        }
+        Some(total)
     }
 
     /// Removes the reader predicate for a native filter directly above the
@@ -852,6 +944,12 @@ pub struct LocalParquetFile {
     /// indexed by selected row-group position. `None` means the footer did not
     /// prove a null count for that column chunk.
     pub row_group_null_counts: BTreeMap<usize, Vec<Option<u64>>>,
+    /// Stored Bloom filter bytes by physical row group, keyed by physical root
+    /// column index, for the columns a reader can probe with a literal of their
+    /// declared type. From
+    /// [`root_column_bloom_filter_bytes`](crate::parquet_stats::root_column_bloom_filter_bytes);
+    /// empty when the frontend did not read the footer.
+    pub bloom_filter_bytes: BTreeMap<usize, Vec<u64>>,
     /// Per-read-column decimal storage types proven from Parquet metadata.
     pub reader_decimal_types: Vec<ParquetReaderDecimalType>,
     /// Values for `LocalParquetSource::partition_columns` in source order.
@@ -887,6 +985,7 @@ impl fmt::Debug for LocalParquetFile {
             .field("graph_vertex_upper_bound", &self.graph_vertex_upper_bound)
             .field("graph_simple_directed_edge_topology", &self.graph_simple_directed_edge_topology)
             .field("row_group_null_counts", &self.row_group_null_counts)
+            .field("bloom_filter_bytes", &self.bloom_filter_bytes)
             .field("reader_decimal_types", &self.reader_decimal_types)
             .field("partition_values", &self.partition_values)
             .field("excluded_rows", &self.excluded_rows)
@@ -934,6 +1033,7 @@ impl LocalParquetFile {
             graph_vertex_upper_bound: None,
             graph_simple_directed_edge_topology: None,
             row_group_null_counts: BTreeMap::new(),
+            bloom_filter_bytes: BTreeMap::new(),
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
             excluded_rows: None,
@@ -963,6 +1063,7 @@ impl LocalParquetFile {
             graph_vertex_upper_bound: None,
             graph_simple_directed_edge_topology: None,
             row_group_null_counts: BTreeMap::new(),
+            bloom_filter_bytes: BTreeMap::new(),
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
             excluded_rows: None,
@@ -991,6 +1092,7 @@ impl LocalParquetFile {
             graph_vertex_upper_bound: None,
             graph_simple_directed_edge_topology: None,
             row_group_null_counts: BTreeMap::new(),
+            bloom_filter_bytes: BTreeMap::new(),
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
             excluded_rows: None,
@@ -1090,6 +1192,12 @@ impl LocalParquetFile {
     /// Sets row-group null-count metadata for one physical file column.
     pub fn with_row_group_null_counts(mut self, file_column_index: usize, null_counts: Vec<Option<u64>>) -> Self {
         self.row_group_null_counts.insert(file_column_index, null_counts);
+        self
+    }
+
+    /// Sets the Bloom filter bytes per physical row group of one file column.
+    pub fn with_bloom_filter_bytes(mut self, file_column_index: usize, bloom_filter_bytes: Vec<u64>) -> Self {
+        self.bloom_filter_bytes.insert(file_column_index, bloom_filter_bytes);
         self
     }
 

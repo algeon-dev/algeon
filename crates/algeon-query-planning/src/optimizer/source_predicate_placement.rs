@@ -10,8 +10,9 @@
 //! a column only the predicate reads, it emits that column and a projection
 //! above the filter restores the source's former output. When the source's
 //! only consumer is a filter that holds every conjunct of the predicate, that
-//! filter evaluates it and the stage adds none. A source whose
-//! predicate the reader has to evaluate keeps it
+//! filter evaluates it and the stage adds none. A source keeps a predicate
+//! that the reader has to evaluate, and an equality that the reader can look
+//! up in Bloom filters
 //! ([`LocalParquetSource::reader_predicate_runs_in_reader`]).
 //!
 //! The rewrite keeps dynamic-filter routes and advisory bindings on their

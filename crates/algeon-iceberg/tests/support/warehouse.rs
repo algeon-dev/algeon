@@ -19,7 +19,7 @@ use algeon::error::{DataFusionErrorExt, Error as AlgeonError, ErrorCode};
 use algeon_iceberg::IcebergCatalogProvider;
 use datafusion::{
     arrow::{
-        array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray},
+        array::{ArrayRef, BooleanArray, Date32Array, Int32Array, Int64Array, RecordBatch, StringArray},
         datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef},
     },
     common::Result as DataFusionResult,
@@ -27,6 +27,7 @@ use datafusion::{
     parquet::{
         arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY, arrow_writer::ArrowWriterOptions},
         file::properties::WriterProperties,
+        schema::types::ColumnPath,
     },
     physical_plan::ExecutionPlan,
     prelude::SessionContext,
@@ -246,6 +247,8 @@ impl Warehouse {
     ///   as int, a delete of year 1 stored as int, then `year` promoted to
     ///   long, ids 10..20 stored as long and a delete of year 2 stored as
     ///   long.
+    ///
+    /// It ends with [`Self::flag_and_date_deletes`].
     pub(crate) async fn equality_deletes(&self) {
         let year = UnboundPartitionField::builder()
             .source_ids(vec![3])
@@ -383,6 +386,113 @@ impl Warehouse {
         let mut long_key = long_years("eq-promoted-long-key.parquet", 2..3, true);
         long_key.content(DataContentType::EqualityDeletes).equality_ids(Some(vec![3]));
         self.commit_deletes(&table, "eq_promoted", vec![long_key.build().unwrap()]).await;
+        self.flag_and_date_deletes().await;
+    }
+
+    /// Equality deletes on Boolean and Date keys over one base table
+    /// partitioned by `region`, with `(flag, day)` pairs `(true, d0)`,
+    /// `(false, d0)`, `(NULL, d1)`, `(true, NULL)`, `(false, d1)` and
+    /// `(NULL, NULL)`, where `d0` is before the epoch. Region `x` holds ids
+    /// 1 to 6 and region `y` ids 11 to 16, both at sequence 1.
+    ///
+    /// - `eq_flag`: a delete of `flag` in (true, true, NULL) in region `x`,
+    ///   with a same-sequence file of ids 21 `(true, d0)` and 22
+    ///   `(NULL, NULL)` that it does not reach.
+    /// - `eq_day`: a delete of `day` in (`d0`, NULL) in region `x`, with the
+    ///   same file.
+    /// - `eq_flag_day_region`: after the spec becomes unpartitioned, one
+    ///   global delete on `(flag, day, region)` of `(true, d0, 'x')`,
+    ///   `(NULL, NULL, 'y')` and `(false, d1, 'z')`. It removes ids 1 and 16.
+    pub(crate) async fn flag_and_date_deletes(&self) {
+        const D0: i32 = -1;
+        const D1: i32 = 20_000;
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(2, "flag", Type::Primitive(PrimitiveType::Boolean)).into(),
+                NestedField::optional(3, "day", Type::Primitive(PrimitiveType::Date)).into(),
+                NestedField::optional(4, "region", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap();
+        let region = UnboundPartitionField::builder()
+            .source_ids(vec![4])
+            .name("region".to_string())
+            .transform(Transform::Identity)
+            .build()
+            .unwrap();
+        let by_region = UnboundPartitionSpec::builder().add_partition_field(region).unwrap().build();
+        let table = self.create_table("eq_flag_original", schema, Some(by_region), HashMap::new()).await;
+        let spec_id = table.metadata().default_partition_spec_id();
+
+        let ids = |ids: Vec<i64>| {
+            (field_with_id("id", DataType::Int64, false, 1), Arc::new(Int64Array::from(ids)) as ArrayRef)
+        };
+        let flags = |flags: Vec<Option<bool>>| {
+            (field_with_id("flag", DataType::Boolean, true, 2), Arc::new(BooleanArray::from(flags)) as ArrayRef)
+        };
+        let days = |days: Vec<Option<i32>>| {
+            (field_with_id("day", DataType::Date32, true, 3), Arc::new(Date32Array::from(days)) as ArrayRef)
+        };
+        let regions = |regions: Vec<&str>| {
+            (field_with_id("region", DataType::Utf8, true, 4), Arc::new(StringArray::from(regions)) as ArrayRef)
+        };
+        let write = |name: &str, columns: Vec<(Field, ArrayRef)>| {
+            let (fields, columns): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+            let rows = columns[0].len() as u64;
+            let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+            let path = self.local_path(name);
+            let size = write_parquet(path.as_ref(), &batch);
+            data_file(&format!("file://{path}"), size, rows)
+        };
+        let in_region = |mut file: DataFileBuilder, region: &str| {
+            file.partition(Struct::from_iter([Some(Literal::string(region))]));
+            file.partition_spec_id(spec_id).build().unwrap()
+        };
+        let pairs = [
+            (Some(true), Some(D0)),
+            (Some(false), Some(D0)),
+            (None, Some(D1)),
+            (Some(true), None),
+            (Some(false), Some(D1)),
+            (None, None),
+        ];
+        let data = |name: &str, region: &str, first: i64, pairs: &[(Option<bool>, Option<i32>)]| {
+            let rows = (first..).take(pairs.len()).collect();
+            let columns = vec![
+                ids(rows),
+                flags(pairs.iter().map(|pair| pair.0).collect()),
+                days(pairs.iter().map(|pair| pair.1).collect()),
+                regions(vec![region; pairs.len()]),
+            ];
+            in_region(write(name, columns), region)
+        };
+        let base = vec![data("flag-x.parquet", "x", 1, &pairs), data("flag-y.parquet", "y", 11, &pairs)];
+        let table = self.append(&table, base).await;
+        let same_sequence = vec![data("flag-x-same.parquet", "x", 21, &[(Some(true), Some(D0)), (None, None)])];
+        let delete = |name: &str, keys: &[i32], columns: Vec<(Field, ArrayRef)>| {
+            let mut file = write(name, columns);
+            file.content(DataContentType::EqualityDeletes).equality_ids(Some(keys.to_vec()));
+            file
+        };
+
+        let flag_keys = delete("flag-keys.parquet", &[2], vec![flags(vec![Some(true), Some(true), None])]);
+        let flag_keys = in_region(flag_keys, "x");
+        self.commit_deletes_with_data(&table, "eq_flag", vec![flag_keys], same_sequence.clone()).await;
+        let day_keys = delete("day-keys.parquet", &[3], vec![days(vec![Some(D0), None])]);
+        let day_keys = in_region(day_keys, "x");
+        self.commit_deletes_with_data(&table, "eq_day", vec![day_keys], same_sequence).await;
+
+        // Replacing the default spec replaces the catalog entry of `table`.
+        let table = self.set_default_spec(&table, UnboundPartitionSpec::builder().build()).await;
+        let keys = vec![
+            flags(vec![Some(true), None, Some(false)]),
+            days(vec![Some(D0), None, Some(D1)]),
+            regions(vec!["x", "y", "z"]),
+        ];
+        let mut global = delete("flag-day-region-keys.parquet", &[2, 3, 4], keys);
+        global.partition_spec_id(table.metadata().default_partition_spec_id());
+        self.commit_deletes(&table, "eq_flag_day_region", vec![global.build().unwrap()]).await;
     }
 
     /// A data file of `(id, name, year)` rows written with field ids.
@@ -490,6 +600,49 @@ impl Warehouse {
         self.commit_deletes(&deleted, "retry_more_deleted", vec![more]).await;
         let positions = deleted_positions.iter().map(|(_, position)| u32::try_from(*position).unwrap());
         self.vector_twin("retry_dv", file, positions).await;
+    }
+
+    /// One file of four row groups of 256 rows. Group `g` holds ids `g`,
+    /// `g + 4`, and so on, so every group's bounds hold most ids and a Bloom
+    /// filter on `id` tells the groups apart.
+    /// - `bloom`: no deletes.
+    /// - `bloom_position`: a position delete removes id 42.
+    /// - `bloom_equality`: an equality delete removes id 42.
+    pub(crate) async fn bloom_filters(&self) {
+        const GROUPS: i64 = 4;
+        const ROWS_PER_GROUP: i64 = 256;
+        let schema = people_arrow_schema(Some([1, 2, 3]));
+        let id = ColumnPath::from("id");
+        let properties = WriterProperties::builder()
+            .set_column_bloom_filter_enabled(id.clone(), true)
+            .set_column_bloom_filter_fpp(id.clone(), 0.0001)
+            .set_column_bloom_filter_max_ndv(id, ROWS_PER_GROUP as u64)
+            .build();
+        let path = self.local_path("bloom.parquet");
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), Arc::clone(&schema), Some(properties)).unwrap();
+        for group in 0..GROUPS {
+            let ids = (0..ROWS_PER_GROUP).map(|row| group + GROUPS * row).collect::<Vec<_>>();
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(ids.clone())),
+                Arc::new(StringArray::from_iter_values(ids.iter().map(|id| format!("{id:0400}")))),
+                Arc::new(Int32Array::from_iter_values(ids.iter().map(|id| *id as i32))),
+            ];
+            writer.write(&RecordBatch::try_new(Arc::clone(&schema), columns).unwrap()).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        let location = format!("file://{path}");
+        let rows = (GROUPS * ROWS_PER_GROUP) as u64;
+        let file = data_file(&location, fs::metadata(&path).unwrap().len(), rows).build().unwrap();
+        let table = self.create_table("bloom", people_schema(), None, HashMap::new()).await;
+        let table = self.append(&table, vec![file]).await;
+        // Id 42 is row 10 of group 2.
+        let position =
+            self.write_position_deletes("bloom-pos.parquet", &[(location.as_str(), 2 * ROWS_PER_GROUP + 10)]);
+        self.commit_deletes(&table, "bloom_position", vec![position]).await;
+        let equality = self.write_equality_deletes("bloom-eq.parquet", &[1], &[(Some(42), None, None)]);
+        self.commit_deletes(&table, "bloom_equality", vec![equality.build().unwrap()]).await;
     }
 
     /// Files whose footers name the Parquet root group differently, as
@@ -1115,5 +1268,20 @@ pub(crate) fn delete_cases() -> Vec<(&'static str, Vec<i64>)> {
         ("SELECT id FROM iceberg.ns.eq_promoted", vec![0, 3, 4, 5, 8, 9, 10, 11, 13, 14, 15, 16, 18, 19]),
         ("SELECT COUNT(*) FROM iceberg.ns.eq_promoted WHERE year <> 0", vec![10]),
         ("SELECT a.id FROM iceberg.ns.eq_deleted a JOIN iceberg.ns.eq_composite b ON a.id = b.id", vec![3]),
+        // Boolean and Date keys. Region `x` rows with a matching key disappear;
+        // the same-sequence ids 21 and 22 stay.
+        ("SELECT id FROM iceberg.ns.eq_flag", vec![2, 5, 11, 12, 13, 14, 15, 16, 21, 22]),
+        ("SELECT COUNT(*) FROM iceberg.ns.eq_flag", vec![10]),
+        ("SELECT id FROM iceberg.ns.eq_flag ORDER BY id LIMIT 2", vec![2, 5]),
+        ("SELECT COUNT(*) FROM (SELECT id FROM iceberg.ns.eq_flag LIMIT 9)", vec![9]),
+        ("SELECT id FROM iceberg.ns.eq_flag WHERE flag", vec![11, 14, 21]),
+        ("SELECT COUNT(flag) FROM iceberg.ns.eq_flag", vec![7]),
+        ("SELECT id FROM iceberg.ns.eq_day", vec![3, 5, 11, 12, 13, 14, 15, 16, 21, 22]),
+        ("SELECT COUNT(*) FROM iceberg.ns.eq_day", vec![10]),
+        ("SELECT id FROM iceberg.ns.eq_day ORDER BY id LIMIT 2", vec![3, 5]),
+        ("SELECT id FROM iceberg.ns.eq_day WHERE day IS NULL", vec![14, 16, 22]),
+        ("SELECT id FROM iceberg.ns.eq_flag_day_region", vec![2, 3, 4, 5, 6, 11, 12, 13, 14, 15]),
+        ("SELECT COUNT(*) FROM iceberg.ns.eq_flag_day_region", vec![10]),
+        ("SELECT id FROM iceberg.ns.eq_flag_day_region ORDER BY id LIMIT 2", vec![2, 3]),
     ]
 }

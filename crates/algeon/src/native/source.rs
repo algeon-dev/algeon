@@ -29,7 +29,9 @@ use parquet::{
 use query_planning::{
     chunk::{decoded::row_group_decoded_bytes_from_footer, row_group::parquet_schema_digest},
     expr::LiteralValue as NativeLiteralValue,
-    parquet_stats::{ColumnByteKind, row_group_column_bytes, row_group_null_counts_for_root_column},
+    parquet_stats::{
+        ColumnByteKind, root_column_bloom_filter_bytes, row_group_column_bytes, row_group_null_counts_for_root_column,
+    },
     source::{
         ExcludedRows, GRAPH_SIMPLE_DIRECTED_EDGE_TOPOLOGY_PARQUET_METADATA_KEY,
         GRAPH_VERTEX_UPPER_BOUND_PARQUET_METADATA_KEY, GraphSimpleDirectedEdgeTopology,
@@ -566,6 +568,16 @@ pub(super) fn attach_row_group_byte_metadata(
     }
     if let Some(topology) = graph_simple_directed_edge_topology_from_footer(metadata) {
         native_file = native_file.with_graph_simple_directed_edge_topology(topology);
+    }
+    for (column, file_index) in
+        column_requirements.read_columns.iter().zip(&column_requirements.read_column_file_indices)
+    {
+        let Ok(field) = source_schema.field_with_name(column) else {
+            continue;
+        };
+        if let Some(bytes) = root_column_bloom_filter_bytes(metadata, *file_index, field.data_type()) {
+            native_file = native_file.with_bloom_filter_bytes(*file_index, bytes);
+        }
     }
     for column_index in read_column_indexes {
         let Some(null_counts) = row_group_null_counts_for_root_column(metadata, column_index) else {

@@ -516,6 +516,7 @@ stable_hash_fields! {
         graph_vertex_upper_bound,
         graph_simple_directed_edge_topology,
         row_group_null_counts,
+        bloom_filter_bytes,
         reader_decimal_types,
         partition_values,
         excluded_rows,

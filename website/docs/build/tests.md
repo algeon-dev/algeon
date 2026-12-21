@@ -10,52 +10,34 @@ Run [targeted checks](#targeted-edit-loops) during development. Reserve the
 [full gate](#the-full-gate) for pre-merge validation or an explicit request.
 Documentation-only changes need no Cargo or GPU checks.
 
-Run GPU checks locally. GitHub Actions runs only the
-[native-free checks](#native-free-checks) because hosted runners have no
-NVIDIA GPU. For test placement, see
-[Test layout](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#test-layout).
-For validation scripts, see the
-[harness reference](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md).
+| Goal | Command | Environment |
+| --- | --- | --- |
+| [One package](#targeted-edit-loops) | `cargo nt -E 'package(<package>)'` | Native libraries, GPU for GPU tests |
+| [Broader CPU checks](#broader-cpu-checks) | `bash scripts/check_all.sh --fast` | Native libraries |
+| [GitHub Actions checks](#native-free-checks) | `bash scripts/check_all.sh --native-free` | All four submodules, no GPU needed |
+| [Pre-merge validation](#the-full-gate) | `bash scripts/check_all.sh` | Native libraries and GPU |
 
-Before running Cargo checks:
+Install the [test tools](./prerequisites.md#rust-toolchain-and-test-runner).
+For native tests, [configure the build shell](./from-source.md#2-configure-the-build-shell)
+and build the native libraries first. GPU tests wait on `/tmp/cudf-gpu.lock`.
+Stop competing benchmarks or servers before running them.
 
-- The [build shell](./from-source.md#2-configure-the-build-shell) is
-  configured and all four native layers plus the Rust workspace are built.
-- The gate tools from
-  [Prerequisites](./prerequisites.md#rust-toolchain-and-test-runner) are
-  installed: the pinned nightly toolchain, the latest stable `cargo-nextest`,
-  `cargo-hack` 0.6.45, `cargo-public-api`, `bindgen-cli`, and PyYAML. The gate
-  checks that nextest runs and prints its version. Nextest is not pinned.
-  The full and `--native-free` modes also check the exact `cargo-hack`
-  version, and the full mode checks `cargo-public-api`.
-- No benchmark, running Flight SQL server, or other checkout's gate holds
-  `/tmp/cudf-gpu.lock`, since GPU tests wait on that lock until it is free.
-
-Set the native loader directories once before the Cargo commands below. The
-gate exports this same value for every phase, replacing any caller value:
+From the checkout root, set the loader paths for direct Cargo commands.
+The gate sets them automatically.
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/target/native/cudf-install/lib:$PWD/target/native/cuvs-install/lib:$PWD/target/native/cugraph-install/lib:$PWD/target/native/cuml-install/lib:$PWD/target/native/cugraph-build"
 ```
 
-Repository executables receive native rpath arguments from their own package
-build scripts. Installed cuGraph and cuML libraries also name their cuVS and
-RMM dependency prefixes in RUNPATH. The gate exports the loader directories for
-all phases, including doctests whose binaries carry no native rpath.
-A downstream application does not inherit dependency build-script rpath
-arguments. Its build and direct execution are covered separately by the
-[Building for an Application](./rust-dependency.md#4-build-and-run-the-application)
-and the [registry consumer check](https://github.com/algeon-dev/algeon/blob/main/scripts/ci/check_registry_consumer.sh).
+For downstream applications, follow [Building for an Application](./rust-dependency.md#4-build-and-run-the-application).
+For new tests, see the [test layout](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#test-layout).
 
 ## Development checks
 
 ### Targeted edit loops
 
-Ordinary Cargo build, check, lint and test commands run from the repository
-root with `--workspace --all-features`. `cargo nt` is the alias for
-`cargo nextest run --workspace --all-features` defined in
-[`.cargo/config.toml`](https://github.com/algeon-dev/algeon/blob/main/.cargo/config.toml).
-Select tests with filtersets, never `-p`, to reuse that build configuration:
+`cargo nt` runs nextest across the workspace with all features. Select tests
+with `-E` to reuse that build. Repeat the same filter with `-R latest`.
 
 ```bash
 cargo nt -E 'package(<package>)'                              # what you changed
@@ -66,17 +48,11 @@ cargo nt -E 'package(bench)'                                  # the non-default 
 cargo nt -E '<same filterset>' -R latest                      # rerun only failures
 ```
 
-A rerun must repeat the original filterset, because nextest treats binaries
-that a different or missing `-E` skipped earlier as new and reruns the whole
-suite. Plain `cargo test` is reserved for doctests. Because libtest executes
-test cases as concurrent threads within a single process, it cannot reliably
-restore the process-global allocator or backend policy fixtures; full validation
-therefore relies on `cargo-nextest` for per-process isolation. The
-[test lanes](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#harness-internals) live in
-`.config/nextest.toml`.
+Nextest isolates process-wide allocator and backend state. Reserve
+`cargo test` for [doctests](#doctests).
 
-Formatting, lints, and docs match the gate's phases. Scope `DOCS_RS` to the
-compile checks. The native test build needs the build scripts' link output.
+For formatting, lint and documentation checks, scope `DOCS_RS` to the
+commands shown. Native test builds need linking enabled.
 
 ```bash
 cargo +"$(cat .config/policies/nightly-toolchain.txt)" fmt --all --check
@@ -85,11 +61,8 @@ DOCS_RS=1 CARGO_TARGET_DIR=target/native-free RUSTDOCFLAGS="-D warnings" cargo d
 DOCS_RS=1 CARGO_TARGET_DIR=target/check-all/public-api bash scripts/ci/check_public_api_surface.sh check --all-features
 ```
 
-The public API check enforces the
-[API documentation boundary](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#api-documentation-boundary)
-alongside the signature snapshots. Updating a snapshot does not waive missing
-documentation on a reachable owner type. The isolated documentation regression
-tests run as part of the snapshot policy self-test:
+Run the [public API](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#api-documentation-boundary)
+policy tests separately.
 
 ```bash
 bash scripts/ci/tests/check_public_api_surface_tests.sh
@@ -97,14 +70,8 @@ bash scripts/ci/tests/check_public_api_surface_tests.sh
 
 ### Broader CPU checks
 
-`--fast` runs rustfmt, the native-source check, the policy self-test scripts,
-and the CPU nextest tests (`cargo nt -E 'not group(gpu) & not
-group(gpu-exclusive)'`). It skips `msrv`, feature-isolation, the
-shipped-server clippy lane, all GPU tests, doctests, rustdoc, the public API
-snapshot, the hidden-API consumer probe, and clippy.
-The test wrapper hides CUDA devices from CPU tests in every mode. These
-tests still link native libraries, so use `--native-free` on a host without
-the native installs.
+This runs formatting, native source checks, policy tests and CPU nextest
+cases. CPU tests still link native libraries.
 
 ```bash
 bash scripts/check_all.sh --fast
@@ -112,18 +79,8 @@ bash scripts/check_all.sh --fast
 
 ### Native-free checks
 
-`--native-free` runs the checks that need neither a GPU nor the native RAPIDS
-builds. GitHub Actions runs this mode on every pull request. Every Cargo phase
-runs with `DOCS_RS=1`, which makes the `-sys` build scripts skip native
-discovery and linking, and uses `target/native-free` as its target directory.
-The mode runs rustfmt, the native-source check, the policy self-test scripts,
-clippy with orphan-source verification, strict rustdoc, shipped-server
-clippy, `msrv`, `docsrs-native-free`, the API consumer probe and the
-publication policy. Its tests are those of the packages whose test builds
-reach no workspace member with a `links` key, such as
-`algeon-query-planning`. It skips the GPU tests, doctests, every other CPU
-test, checked bindings, feature-isolation and the public API snapshots. The
-native-source check needs all four submodules checked out.
+Use this on hosts without RAPIDS. It runs static checks and tests that
+can build without native dependencies. Check out all four submodules first.
 
 ```bash
 bash scripts/check_all.sh --native-free
@@ -142,53 +99,17 @@ servers and tools, take the lock separately.
 bash scripts/check_all.sh
 ```
 
-For a run that outlives a terminal or tool call, launch it with `nohup` and
-poll `summary.tsv` in the printed run directory. With no arguments the script
-starts policy checks and the `test-build` phase, which captures Cargo metadata
-and builds the test binaries once. The other groups start after that phase
-completes:
+Follow `target/check-all/latest/summary.tsv` for progress. A failed phase
+fails the gate. See [the harness](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#harness-internals)
+for scheduling and build reuse.
 
-| Group | What runs | Order |
-| --- | --- | --- |
-| policy | rustfmt, native-source verification, checked bindings, and the policy self-test scripts | Independent, in parallel |
-| tests | `cargo nextest run -P gate` reusing that run's Cargo and binaries metadata, then doctests through the GPU lock wrapper | Doctests start after nextest finishes. A failed test build skips nextest execution and still runs doctests |
-| static | Locked workspace clippy with `-D warnings`, layout and source coverage, then strict rustdoc | Public API snapshots and application documentation checks run in parallel with this sequence |
-| hygiene | Feature matrix verification and seven shards, shipped-server clippy, `msrv`, packaged `docsrs-native-free` rustdoc, API consumer probe and publication policy | Independent after the test build. Static and hygiene compilation use `nice -n 10` and separate target directories |
-
-- A failed phase in any group fails the gate.
-- Tests, doctests and shipped-server clippy use native build scripts. The
-  [compile checks](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#native-builds-and-compile-checks)
-  use `DOCS_RS=1` to avoid compiling native shims in each target directory.
-  Workspace clippy includes the all-targets native-free compile check.
-- Nextest reuses the test build's Cargo and binaries metadata, which fix the
-  same full-workspace, all-features graph as `cargo nt`.
-- Workspace Cargo phases normally use `--workspace --all-features`.
-  Feature-isolation and shipped-server clippy use their defined feature
-  selections ([Feature coverage](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#feature-coverage)).
-  `docsrs-native-free` extracts the release archives and documents each crate
-  separately with its own docs.rs metadata features, an isolated native-free
-  environment and strict warnings. The
-  [packaged release checks](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#doctests-and-build-support)
-  define that archive lane. The feature-off clippy supplement is described under
-  [Layout checks](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#layout-checks).
-
-The full pre-merge gate includes packaged native-free rustdoc. The native
-archive consumer gate runs separately:
+To test external applications against packaged archives, run the separate
+[consumer check](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#doctests-and-build-support)
+with native installs and a GPU.
 
 ```bash
 bash scripts/ci/check_registry_consumer.sh
 ```
-
-It requires the production native installs and a GPU. Its complete matrix
-builds external applications against extracted release archives, checks loader
-resolution and directly executes result assertions from another working
-directory. See the
-[packaged release checks](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#doctests-and-build-support)
-for native/toolchain selectors, evidence output and the fresh-resolution and
-source-lockfile lanes. A focused `--features` or `--lane` rerun covers that
-selection; the default complete matrix establishes the archive consumer
-contract. Registry downloads without patches and hosted docs.rs results remain
-post-publication checks.
 
 ### Investigate a slow run
 
@@ -205,51 +126,32 @@ before changing the test suite.
 
 ### Passing run
 
-Each phase logs to `target/check-all/run.*/<phase>.log`, and
-`target/check-all/latest` symlinks the newest run. Its `summary.tsv` has the
-columns `phase`, `status`, `started`, `duration` and `log`, with `gate` as the
-first row, and the script rewrites it every time a phase starts or finishes.
-A passing full run ends with:
+Find phase logs under `target/check-all/run.*/`. A successful full run ends
+with this line.
 
 ```text
 OK: full pre-merge gate passed.
 ```
 
-Only a complete gate run on the final source state is full validation;
-`--fast` ends with
-`OK: fast checks passed. PARTIAL: this is not full pre-merge validation.`
+`--fast` provides partial coverage only.
 
 ### On failure
 
-The run continues past a failed phase, prints each phase's status and
-duration, then lists the failed phases with their log paths. A failed `tests`
-or `cpu-tests` phase also prints its nextest summary and the rerun command:
-`cargo nt -P gate -R latest` for `tests`, or
-`cargo nt -E 'not group(gpu) & not group(gpu-exclusive)' -R latest` for
-`cpu-tests`. Either reruns only what that run left failed or unfinished. The
-script exits non-zero after:
+Read the failed phase's log. Exit status 2 before any phase indicates
+an argument, tool or environment error. For native library errors, check
+prefixes and GPU architecture settings.
 
-```text
-FAIL: full pre-merge gate reported problems.
-```
+| Failed phase | Rerun unfinished or failed tests |
+| --- | --- |
+| `tests` | `cargo nt -P gate -R latest` |
+| `cpu-tests` | `cargo nt -E 'not group(gpu) & not group(gpu-exclusive)' -R latest` |
 
-- A native-library or CUDA-architecture failure in the `tests` phase usually
-  means a stale or mismatched prefix.
-- A single failing phase is fastest to iterate on with the
-  [targeted edit loops](#targeted-edit-loops). Rerun the full gate when
-  completing pre-merge validation.
-- Exit status 2 before any phase means an argument or environment error, a
-  missing tool, or a tool-version mismatch, and the message names the fix.
-- `cargo nextest replay` replays a stored run's results for each test
-  without rerunning anything.
+Use `cargo nextest replay` to view stored results without rerunning tests.
+Repeat the full gate for final pre-merge validation.
 
 ## Doctests
 
-Doctests run as a separate command through the GPU lock wrapper, since
-rustdoc does not build through nextest. rustdoc does not pass the build
-scripts' rpath link arguments to doctest binaries, and runs them from
-temporary directories. The loader therefore needs absolute native library
-directories.
+Doctests need the absolute loader paths above and the GPU lock wrapper.
 
 <details>
 <summary>Doctest command</summary>
@@ -288,21 +190,15 @@ invocation reports a precondition failure.
 | `cuml` | cuML UDTFs (truncated SVD, HDBSCAN, UMAP, logistic regression, random forests) and their GPU execution, which requires the native cuML install from `scripts/build/build_libcuml.sh` |
 | `nvml` | Optional NVML device diagnostics; see [NVML diagnostics](./rust-dependency.md#nvml-diagnostics) |
 
-The Arrow Flight SQL server is launched by the separate `algeon-server`
-package. Its `cugraph`, `cuvs`, `cuml`, and `nvml` features forward the
-corresponding adapter and engine capabilities. `bench` and `tools` also
-declare `nvml`. Their run features do not enable it, and `tools/nvml` forwards
-only to a backend that another selected feature already includes:
+Add `nvml` explicitly to `bench` or `tools` for diagnostics. Select a
+backend feature alongside it for `tools`.
 
 ```bash
 cargo build -p bench --features nvml
 cargo build -p tools --features single-node-multi-gpu-validate-run,nvml
 ```
 
-Cargo merges the features of one invocation. `--workspace --all-features`
-therefore always includes NVML. The feature-isolation phase runs
-`scripts/ci/check_nvml_opt_in.py`, which resolves each package selection
-separately and rejects NVML outside an `nvml` selection.
+To start the server with every feature, including NVML, run the following.
 
 ```bash
 cargo run -p algeon-server --all-features --bin algeon_server
@@ -310,71 +206,98 @@ cargo run -p algeon-server --all-features --bin algeon_server
 
 ## Acceptance runs outside the gate
 
-Runs that need a real dataset, cloud account, running catalog, or Python
-cuGraph stay outside Cargo test targets, and each one takes the GPU lock
-itself.
+These checks need external data or services. Run each from the repository
+root. The commands include GPU locking.
 
-| Purpose | Command | Requires |
-| --- | --- | --- |
-| TPC-DS parity report | `ALGEON_PARQUET_DIR=/path/to/complete/tpcds-sf1 flock /tmp/cudf-gpu.lock cargo run -p bench --all-features --bin native_tpcds_parity_report` | A complete TPC-DS dataset. `ALGEON_TPCDS_CPU_TARGET_PARTITIONS` (default 16) and `ALGEON_TPCDS_CPU_BATCH_SIZE` (default 8192) configure the CPU oracle, with the same meaning as in `tpcds_gpu_cpu_bench` |
-| TPC-H execution report | `ALGEON_PARQUET_DIR=/path/to/complete/tpch-sf1 flock /tmp/cudf-gpu.lock cargo run -p bench --all-features --bin native_tpch_execution_report` | A complete TPC-H dataset |
-| TPC-H benchmark | `bash scripts/dev/bench_one.sh tpch all --scale 500 --parquet-dir /path/to/complete/tpch-sf500` | A complete TPC-H dataset at scale 1, 10, 100, 300, 500 or 1000. Scales 300, 500 and 1000 have no in-repo fixture root and need `--parquet-dir` or `ALGEON_PARQUET_DIR`. `ALGEON_TPCH_CPU_TARGET_PARTITIONS` sets the CPU baseline's target partitions (default: available parallelism). `cpu_wall_ms` and `native_wall_ms` are medians over the measured iterations, from `SessionContext::sql` through the last collected batch; `*_planning_ms` and `*_execution_ms` split that span, and session construction and table registration run before the timer. `parity_status` compares the last measured CPU and GPU outputs under the query's `ORDER BY`; Float32 and Float64 values match within `ALGEON_TPCH_BENCH_PARITY_FLOAT_ABS_TOLERANCE` or `ALGEON_TPCH_BENCH_PARITY_FLOAT_REL_TOLERANCE` (default `1e-8` each), and every other value must be equal |
-| TPC-H benchmark over Iceberg | `bash scripts/dev/bench_one.sh tpch all --scale 1 --iceberg-config server.toml --iceberg-schema rest.tpch_sf1` | An Algeon server TOML file with `[s3]` and the named `[[iceberg.catalogs]]` entry, and the eight TPC-H tables at the declared scale in that namespace |
-| Sustained-load goodput (`query_service_goodput`) | `crates/bench/scripts/run_goodput_matrix.sh calibrate g1` | The GPU and dataset recorded by `calibrate` |
-| Python-cuGraph comparison | `flock /tmp/cudf-gpu.lock cargo run -p tools --all-features -- cugraph-fixture-e2e bfs-include-edges` | A host with Python cuGraph installed |
-| S3 Parquet scans | `ALGEON_S3_PARQUET_E2E_BUCKET=<bucket> flock /tmp/cudf-gpu.lock cargo run -p tools --features s3-parquet-e2e -- s3-parquet-e2e` | An existing bucket and credentials from the default AWS chain. `ALGEON_S3_PARQUET_E2E_REGION` defaults to `AWS_REGION`, then `us-east-1` |
-| Iceberg REST and Glue catalogs | `AWS_ACCESS_KEY_ID=algeon-e2e AWS_SECRET_ACCESS_KEY=algeon-e2e-secret flock /tmp/cudf-gpu.lock cargo run -p tools --features iceberg-local-e2e -- iceberg-local-e2e` | The services of `crates/tools/fixtures/iceberg-local/compose.yaml` |
+<details>
+<summary>TPC-DS parity report</summary>
 
-- Scale-factor workloads validate their dataset before starting and fail when
-  it is incomplete. The TPC-DS report emits one row per attempted query.
-- The Iceberg run of `native_tpch_benchmark` takes the catalog and namespace
-  from `ALGEON_TPCH_BENCH_ICEBERG_CONFIG` and `ALGEON_TPCH_BENCH_ICEBERG_SCHEMA`,
-  which the bench crate's `iceberg` feature reads. Before the first query it
-  checks each table's current snapshot, required columns and row count, the
-  sum of the data files' `record_count`. The CPU baseline and the GPU path
-  read through the same `algeon-iceberg` provider and share one runtime
-  environment with the server's S3 object store and file metadata cache.
-  Each query loads its tables inside `SessionContext::sql`, so table loading
-  and footer reads count as planning time. With
-  `ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR` set, each query also runs once on
-  DataFusion CPU over that local Parquet root, outside the timers, and
-  `parity_status=reference_mismatched` marks an output that differs from it.
-  With `ALGEON_TPCH_BENCH_SKIP_CPU` set, the native output is compared with
-  the reference alone.
-- The goodput driver script pins every factor except the one under comparison
-  and records source, GPU, and native-library identity next to the results.
-  `calibrate` freezes each item's single-flight median latency and output
-  fingerprint. The measurement groups refuse to run if the live GPU or
-  dataset differs from that calibration.
-- An unavailable Python cuGraph oracle fails the run. The run does not skip
-  it. Replace `bfs-include-edges` with `pagerank`, `bfs-utf8-include-edges`,
-  `bfs-utf8-path`, or `bfs-utf8-predicates` for the other provisioned cases.
-- External-service E2E tests are invoked explicitly through
-  `cargo run -p tools --all-features`.
-- `s3-parquet-e2e` uploads generated Parquet objects under a unique key prefix,
-  scans one object, a prefix of three objects, one object with a 24 MiB
-  column chunk and one object split into byte ranges in library and
-  server-configured sessions, compares each result with the generated data,
-  and deletes the objects. Setting
-  `ALGEON_S3_PARQUET_E2E_ENDPOINT` selects an S3-compatible service with
-  path-style addressing; without it the run uses real S3.
-- `iceberg-local-e2e` writes Iceberg tables through a REST catalog and a Glue
-  catalog, serves both from an in-process Flight SQL server in
-  `native_required` mode, and checks the Flight SQL catalog, schema and table
-  listings and a native aggregate over each catalog. On the same server it
-  drops a REST table column, checks `SELECT *`, then adds the name back with
-  a new field id. It checks native `COUNT(*)`, `COUNT(val)` and `SUM(val)`
-  before and after an append. Only new files contribute non-null values.
-  In all three execution modes it compares the surviving IDs and `COUNT(*)`
-  after a REST position delete. Both GPU modes must report a native plan.
-  Its compose file adds the Iceberg REST fixture on
-  `http://127.0.0.1:8181` and moto as Glue on `http://127.0.0.1:5001` to the
-  RustFS service below. Both compose files bind port 9000; stop one stack
-  before starting the other.
+Provide the complete dataset. Set `ALGEON_TPCDS_CPU_TARGET_PARTITIONS` (default 16) and `ALGEON_TPCDS_CPU_BATCH_SIZE` (default 8192) for the CPU baseline.
 
-A local RustFS service for that run starts from the compose file in
-`crates/tools/fixtures/s3-local`. It listens on `http://127.0.0.1:9000` with
-bucket `algeon-e2e`, access key `algeon-e2e` and secret key `algeon-e2e-secret`.
+```bash
+ALGEON_PARQUET_DIR=/path/to/complete/tpcds-sf1 flock /tmp/cudf-gpu.lock cargo run -p bench --all-features --bin native_tpcds_parity_report
+```
+
+</details>
+
+<details>
+<summary>TPC-H execution report</summary>
+
+Provide a complete TPC-H dataset.
+
+```bash
+ALGEON_PARQUET_DIR=/path/to/complete/tpch-sf1 flock /tmp/cudf-gpu.lock cargo run -p bench --all-features --bin native_tpch_execution_report
+```
+
+</details>
+
+<details>
+<summary>TPC-H benchmark</summary>
+
+Use scale 1, 10, 100, 300, 500 or 1000. For 300 and above, set `--parquet-dir` or `ALGEON_PARQUET_DIR`. `ALGEON_TPCH_CPU_TARGET_PARTITIONS` defaults to available parallelism. The absolute and relative tolerances `ALGEON_TPCH_BENCH_PARITY_FLOAT_ABS_TOLERANCE` and `ALGEON_TPCH_BENCH_PARITY_FLOAT_REL_TOLERANCE` each default to `1e-8`.
+
+```bash
+bash scripts/dev/bench_one.sh tpch all --scale 500 --parquet-dir /path/to/complete/tpch-sf500
+```
+
+</details>
+
+<details>
+<summary>TPC-H benchmark over Iceberg</summary>
+
+Configure `[s3]` and `[[iceberg.catalogs]]` and supply all eight tables. The binary reads `ALGEON_TPCH_BENCH_ICEBERG_CONFIG` and `ALGEON_TPCH_BENCH_ICEBERG_SCHEMA`. Set `ALGEON_TPCH_BENCH_REFERENCE_PARQUET_DIR` for a local reference and `ALGEON_TPCH_BENCH_SKIP_CPU` to compare only against that reference.
+
+```bash
+bash scripts/dev/bench_one.sh tpch all --scale 1 --iceberg-config server.toml --iceberg-schema rest.tpch_sf1
+```
+
+</details>
+
+<details>
+<summary>Sustained-load goodput</summary>
+
+Use the same GPU and dataset for calibration and measurement.
+
+```bash
+crates/bench/scripts/run_goodput_matrix.sh calibrate g1
+```
+
+</details>
+
+<details>
+<summary>Python-cuGraph comparison</summary>
+
+Install Python cuGraph. Other cases include `pagerank`, `bfs-utf8-include-edges`, `bfs-utf8-path` and `bfs-utf8-predicates`.
+
+```bash
+flock /tmp/cudf-gpu.lock cargo run -p tools --all-features -- cugraph-fixture-e2e bfs-include-edges
+```
+
+</details>
+
+<details>
+<summary>S3 Parquet scans</summary>
+
+Replace `<bucket>` and configure AWS credentials. The test writes and deletes objects. `ALGEON_S3_PARQUET_E2E_REGION` defaults to `AWS_REGION` or `us-east-1`. Set `ALGEON_S3_PARQUET_E2E_ENDPOINT` for a path-style service.
+
+```bash
+ALGEON_S3_PARQUET_E2E_BUCKET='<bucket>' flock /tmp/cudf-gpu.lock cargo run -p tools --features s3-parquet-e2e -- s3-parquet-e2e
+```
+
+</details>
+
+<details>
+<summary>Iceberg REST and Glue catalogs</summary>
+
+Start `crates/tools/fixtures/iceberg-local/compose.yaml` first. It shares port 9000 with the standalone RustFS fixture below.
+
+```bash
+AWS_ACCESS_KEY_ID=algeon-e2e AWS_SECRET_ACCESS_KEY=algeon-e2e-secret flock /tmp/cudf-gpu.lock cargo run -p tools --features iceberg-local-e2e -- iceberg-local-e2e
+```
+
+</details>
+
+To run the S3 checks locally with RustFS, use the fixture credentials below.
 
 ```bash
 docker compose -f crates/tools/fixtures/s3-local/compose.yaml up -d --wait

@@ -17,7 +17,8 @@
 use std::{net::SocketAddr, sync::Arc, time::Instant};
 
 use arrow_flight::flight_service_server::FlightServiceServer;
-use datafusion::prelude::SessionContext;
+use async_trait::async_trait;
+use datafusion::{catalog::SchemaProvider, prelude::SessionContext};
 use futures::future::BoxFuture;
 use query_runtime::runtime::GpuBackendDeviceStartupRecord;
 use tokio::{
@@ -105,6 +106,22 @@ pub enum ServerShutdown {
     Token(CancellationToken),
 }
 
+/// Updates the table names of schemas backed by an external catalog.
+///
+/// `SchemaProvider::table_names` is synchronous, so a schema over a remote
+/// catalog answers it from names it fetched earlier. The server calls
+/// [`Self::refresh`] for each schema a Flight SQL `GetTables` request selects,
+/// before it reads that schema's names.
+#[async_trait]
+pub trait TableListRefresher: Send + Sync {
+    /// Fetches the current table names of `schema`. Succeeds without effect
+    /// for a provider type the implementation does not recognize.
+    ///
+    /// A failure must leave the names `schema` already lists in place: the
+    /// server logs the error and answers `GetTables` from them.
+    async fn refresh(&self, schema: &dyn SchemaProvider) -> adapter_error::Result<()>;
+}
+
 /// Builder for the embeddable Flight SQL server.
 #[derive(Default)]
 pub struct FlightSqlServerBuilder {
@@ -112,6 +129,7 @@ pub struct FlightSqlServerBuilder {
     sources: Option<ConfigSources>,
     backend: Option<GpuBackend>,
     session_context: Option<Arc<SessionContext>>,
+    table_list_refresher: Option<Arc<dyn TableListRefresher>>,
     listener: Option<std::net::TcpListener>,
     shutdown: ServerShutdown,
 }
@@ -194,6 +212,14 @@ impl FlightSqlServerBuilder {
     /// and SQL families registered on the session are used as supplied.
     pub fn session_context(mut self, ctx: Arc<SessionContext>) -> Self {
         self.session_context = Some(ctx);
+        self
+    }
+
+    /// Refreshes the table names of external catalogs on each Flight SQL
+    /// `GetTables` request. Without one, `GetTables` returns the names each
+    /// registered schema already holds.
+    pub fn table_list_refresher(mut self, refresher: Arc<dyn TableListRefresher>) -> Self {
+        self.table_list_refresher = Some(refresher);
         self
     }
 
@@ -290,7 +316,8 @@ impl FlightSqlServerBuilder {
             auth_interceptor,
             io_lifecycle,
         )
-        .with_server_config_diagnostics(&effective_config, active_logical_capture_budget_bytes);
+        .with_server_config_diagnostics(&effective_config, active_logical_capture_budget_bytes)
+        .with_table_list_refresher(self.table_list_refresher);
         let local_addr = matches!(&listen, Listen::Prebound(_)).then_some(addr);
         Ok(FlightSqlServer {
             transport,

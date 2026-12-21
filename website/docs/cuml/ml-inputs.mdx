@@ -6,81 +6,32 @@ description: Canonical ID, Float32 and narrowed Float64 features, and supervised
 
 # ML Inputs
 
-`cuml_tsvd`, `cuml_hdbscan`, `cuml_umap`, and `cuml_forest_predict` accept one
-`input` relation. `cuml_logistic_regression`, `cuml_random_forest_classifier`,
-and `cuml_random_forest_regressor` require both `training` and `predict`
-relations. `cuml_forest_predict` accepts the same wide or list layout but
-scores rows with a pretrained model.
-
-Pass each relation as a parenthesized `SELECT`. To check the schema with
-`gpu_validate_call`, register a matching table or view. Validation does
-not scan rows.
+Pass each table as a parenthesized `SELECT`. To fit a classifier or regressor,
+supply `training` and `predict`. For TSVD, HDBSCAN, UMAP or a pretrained
+forest, supply `input`.
 
 ## Identity and feature projection
 
-Each input must project a column named `id`. Its Arrow type must be `Int32`,
-`Int64`, `Utf8`, `LargeUtf8`, or `Utf8View`, and no ID may be null. Duplicate
-IDs are allowed. The output `row_ordinal` distinguishes rows with the same ID
-and records their position in the evaluated relation.
+Select an `id` (`Int32`, `Int64`, `Utf8`, `LargeUtf8` or `Utf8View`).
+Duplicate IDs are allowed. Use `row_ordinal` to tell rows apart.
 
-## Input order
+| Layout | Example | Rule |
+| --- | --- | --- |
+| Wide | `SELECT id, d0, d1 FROM t` | Select at least one feature in dimension order. |
+| List | `SELECT id, embedding FROM t` | Use one `FixedSizeList`, `List` or `LargeList` column. All rows need the same positive length. |
 
-A relation argument's top-level `ORDER BY` fixes the evaluated row order, so
-`row_ordinal` follows it and the model fits rows in that order. Each sort key
-must be an output column of the subquery, named or given by 1-based position.
-Any other key is rejected with `input_ordering_key_not_projected`, except
-under `LIMIT`, `OFFSET`, or `FETCH`, where the `ORDER BY` only selects rows.
-Without a top-level `ORDER BY`, input order is unspecified and can change
-between runs. Rows that tie on every key have no stable order, so a
-reproducible fit with a fixed `random_state` needs a key that is unique per
-row, such as `ORDER BY id` over distinct IDs.
+Only `training` takes a separate `label`. In unsupervised `input`, a column
+called `label` is a feature. Mixing list and wide features fails with
+`list_vector_with_additional_features`.
 
-The relation projects exactly one of these dense-feature shapes:
+### Precision
 
-- Wide features: every column other than `id` is a `Float32` or `Float64`
-  feature. For `training`, the canonical `label` column is excluded from
-  features.
-  The order of columns in the `SELECT` projection fixes the dimension order.
-  At least one feature is required.
-- List features: the only column besides `id` (and the `training` label) is
-  a `FixedSizeList<T, D>`, `List<T>`, or `LargeList<T>` whose element `T` is
-  `Float32` or `Float64`, under any name. A list column next to other feature
-  columns is rejected with `list_vector_with_additional_features`.
-  `FixedSizeList` requires positive `D`; variable-length lists must have the
-  same positive length for every evaluated row.
+**`cuml_forest_predict` requires `Float32`.** Other functions also accept
+`Float64` and convert it to `Float32`, keeping about seven significant digits.
+NaN, infinity and values that overflow during conversion fail the query.
 
-### Null values
-
-Schema nullability does not matter. A nullable field type is accepted for the
-ID, for every feature column, for a list column and its elements, and for the
-`training` label. Results of aggregates, Parquet columns, and lists built in
-SQL therefore need no rewrite. The contract applies to values. A null ID,
-feature value, list row, list element, or label fails the query with an
-invalid-input error (`rapids_invalid_input`) that names the function, the
-relation role, and the column.
-
-Add `COALESCE(column, CAST(0 AS REAL))` only when the data contains nulls and a
-fallback value is correct, or drop the offending rows with
-`WHERE column IS NOT NULL`.
-
-A list vector built in SQL with `ARRAY_AGG`, `MAKE_ARRAY`, or
-`COALESCE(..., ARRAY_REPEAT(...))` is computed by DataFusion on the CPU,
-because native lowering does not build lists. Its result is uploaded as the
-relation and accepted when it contains no null rows or elements.
-
-cuML trains and predicts on `Float32`. Every function except
-`cuml_forest_predict` narrows `Float64` features, wide columns and list
-elements alike, to `Float32` on the device before the native call, so SQL
-literals, `make_array` over `DOUBLE` values, and `DOUBLE` Parquet columns need
-no cast. Each value rounds to the nearest `Float32`, which keeps about seven
-significant digits, and a value beyond the `Float32` range becomes infinite
-and fails the finite-value check. `cuml_forest_predict` takes `Float32`
-features only, because the model's own precision decides the width on the
-device.
-Narrowing packs the `Float64` values first and then writes the `Float32` copy,
-so the pack stage briefly holds both under the query's memory cap. A `CAST`
-to `REAL` in the subquery avoids that when a query runs close to its cap.
-Apply `CAST` in the subquery for any other numeric type:
+Cast other numeric types in the subquery. Casting doubles to `REAL` there
+also avoids holding both copies during conversion on the GPU.
 
 ```sql
 SELECT id, pc_0
@@ -90,27 +41,34 @@ FROM cuml_tsvd(
 );
 ```
 
-Float32 feature values must be finite. The unsupervised `input` role treats a
-column named `label` as an ordinary feature.
+## Input order
+
+Use a unique `ORDER BY` key in the subquery for repeatable training order and
+`row_ordinal`, even with a fixed `random_state`. Ties can change order.
+Name a projected column or its 1-based position to avoid
+`input_ordering_key_not_projected`. With `LIMIT`, `OFFSET` or `FETCH`, the
+sort only selects rows.
+
+### Null values
+
+Nullable columns are fine. Null IDs, features, lists, list elements or labels
+fail with `rapids_invalid_input`. Filter missing rows or use `COALESCE` if a
+replacement value makes sense. Building lists with `ARRAY_AGG` or `MAKE_ARRAY`
+requires an [execution mode](../integration/execution-modes.mdx) that allows CPU operators.
 
 ## Supervised classification and regression
 
-For classification, `training` projects a canonical `Int32` column named `label` alongside
-its ID and features. Evaluated training labels must contain at least
-two classes with contiguous indices `0..C-1`. Two classes use logistic loss;
-more classes use softmax for logistic regression. A fit that reaches `max_iter` remains a result.
-Random forest classification accepts the same class indices. For random forest
-regression, `training.label` must be finite `Float32`. Its output
-`prediction` is `Float32`.
-The model is released after the call returns its predictions.
+Match the feature count and order in `training` and `predict`. Omit `label`
+from `predict`. Output IDs come from `predict` and can differ in type from
+training IDs. An empty `predict` returns zero rows with the same schema.
 
-`predict` projects its own `id` and features, without `label`. Its
-feature dimension must match `training`. Known dimensions are checked at
-planning, and evaluated dimensions are checked after packing. Output `id`
-comes from `predict`, including when the training and predict ID types differ.
-An empty evaluated `predict` relation produces zero rows with the stable
-`prediction Int32` and `probability Float32` schema for classification or
-`prediction Float32` for regression without calling the native model.
+| Task | `training.label` | `prediction` |
+| --- | --- | --- |
+| Classification | `Int32` classes numbered `0` through `C - 1`, with at least two classes | `Int32` class index |
+| Regression | Finite `Float32` | `Float32` value |
+
+The model lasts for one call. Logistic regression still returns a result if
+it reaches `max_iter`.
 
 ### Classifier probabilities
 
@@ -140,31 +98,21 @@ score instead of `prediction`, which cuts at 0.5.
 
 ## Relation size
 
-cuDF indexes the values of a list column with 32-bit offsets. One relation
-argument, or one intermediate result inside its subquery, can hold at most
-2,147,483,647 list values per column: 1,048,575 rows of a 2048-wide
-`FixedSizeList` feature. Scans and filters over larger Parquet files run. The
-source planner reads each file in parts under the limit, sized from the
-footer's value counts or, without a footer, from fixed list widths. A larger
-relation fails with `size_overflow`, naming the column, the value count and
-the row count that fits. Filter or sample the training relation below that
-row count, since one call trains one model. A `predict` or `input` relation
-can be split into row ranges, one call each, and combined with `UNION ALL`.
+If you hit the [list column limit](../reference/data-type-support.md#list-column-limits),
+filter or sample the training data. Splitting a fit trains different models.
+For a pretrained forest, you can score independent batches and combine them
+with `UNION ALL`.
 
 ## Validation boundary
 
-SQL planning and `gpu_validate_call` check names, static Arrow types, list
-shape, option ranges, and known dimensions. A known dimension smaller than
-`n_components` is rejected before execution. Metadata validation reads no
-values, so it cannot find nulls.
+[`gpu_validate_call`](../reference/gpu-udtf-catalog.mdx) checks registered
+schemas, options and known dimensions without reading values. SQL planning
+can also reject invalid row counts when known. Execution checks actual rows.
 
-Execution checks evaluated row count and values: no nulls in IDs, features, or
-labels, finite features, and uniform positive list length. An empty evaluated
-input produces zero rows with the UDTF's stable output schema without calling
-cuML. For a nonempty input, TSVD requires at least two rows and two feature
-dimensions, and `n_components` cannot exceed the evaluated dimension. HDBSCAN
-requires at least two rows, `min_samples < rows`, `min_cluster_size <= rows`,
-and `max_cluster_size <= rows` when the latter is nonzero. UMAP requires at
-least two rows and `n_neighbors < rows`. When an exact row count is known, SQL
-planning can reject invalid counts. Otherwise the execution error carries a
-specific reason for the violated row-dependent condition.
+Empty `input` returns zero rows. For nonempty input, check these minimums.
+
+| Function | Requirements |
+| --- | --- |
+| TSVD | At least two rows and two dimensions. `n_components` cannot exceed the dimension. |
+| HDBSCAN | At least two rows. `min_samples < rows`. Neither `min_cluster_size` nor a nonzero `max_cluster_size` may exceed the row count. |
+| UMAP | At least two rows and `n_neighbors < rows`. |

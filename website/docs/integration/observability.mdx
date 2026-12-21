@@ -17,6 +17,12 @@ For a stream, read to EOF and await `finish()`. On a terminal error inspect
 `QueryFailure::report()`. A rejected start has no report. Keep the report
 with the request before releasing the result to another task.
 
+To see how many Parquet row groups statistics and Bloom filters excluded in
+each read, run the plan and read its source-read metrics, as the
+[`scan_pruning` example](https://github.com/algeon-dev/algeon/blob/main/crates/examples/README.md#2-follow-a-filter-into-the-reader)
+does. Flight SQL reports the number of row groups planning selected, not these
+per-read counts.
+
 ## Flight SQL query statistics {/* #query-stats */}
 
 Continue in the Python session from [Verify this execution](./flight-sql-server.mdx#verify-this-execution).

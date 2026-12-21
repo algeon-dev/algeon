@@ -19,8 +19,37 @@
   text-wrap: pretty;
 }
 
-.algorithmComparison table {
-  min-width: 48rem;
+.guideLinks ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr));
+  gap: 0.5rem 1.5rem;
+  list-style: none;
+  padding: 0;
+}
+
+.guideLinks ul > li {
+  margin: 0;
+  border-bottom: 1px solid var(--ag-dg-border);
+}
+
+.guideLinks li > a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  height: 100%;
+  padding: 0.65rem 0;
+  font-weight: 500;
+  line-height: 1.4;
+  text-decoration: none;
+}
+
+.guideLinks li > a::after {
+  content: '→';
+}
+
+.guideLinks li > a:is(:hover, :focus-visible) {
+  text-decoration: underline;
 }
 
 /* ===== Enlarge control and dialog ======================================== */

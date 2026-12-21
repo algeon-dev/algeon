@@ -10,6 +10,41 @@ description: Columns, JSON fields, blocking kinds, candidate outcomes, remedies 
 fields and codes. For example calls, interpretation and runtime limits, see
 [GPU Coverage Validation](../integration/gpu-coverage-validation.mdx).
 
+## Final disposition and GPU path {/* #final-disposition-and-gpu-path */}
+
+Start with `gpu_path` on the summary row. It describes the completed plan.
+Individual candidate rows explain the choices made during planning.
+
+| Final disposition | `gpu_path` | Meaning |
+| --- | --- | --- |
+| `native` | `native` | The planned path contains no known DataFusion CPU execution. |
+| `mixed` | `partial_native` | The same executable plan contains GPU runtime work and at least one DataFusion CPU boundary. |
+| `datafusion` | `cpu` | The executable plan has no selected GPU runtime node. |
+
+A `native` count includes both GPU fragments and explicit GPU functions.
+A `not_supported` candidate can still appear if another candidate covers
+the same work.
+
+### Rejected summary row {/* #rejected-summary-row */}
+
+`gpu_path=rejected` means there is no executable plan. Both counts are null.
+Read the phase in `coverage_json` and the message in `detail_json.detail`.
+Candidates appear only if planning reached them.
+
+`reason_code` matches the [Flight error code](../integration/handling-errors.mdx#rejections-in-explain-gpu),
+including DataFusion classifications such as `sql_parse` or `field_not_found`.
+Messages keep the same redactions and omit the trailing `EXPLAIN GPU` hint.
+
+For example, `SELECT APPROX_PERCENTILE_CONT(x, 0.5) FROM t` under `native_required`
+returns this message.
+
+```text
+native_required mode rejected a plan that needs DataFusion CPU: GPU execution does not support aggregate function approx_percentile_cont
+```
+
+Its `not_supported` candidate row repeats the subject in `blocking` as
+`aggregate function approx_percentile_cont`.
+
 ## Columns {/* #columns */}
 
 | Column | Meaning |
@@ -26,25 +61,15 @@ fields and codes. For example calls, interpretation and runtime limits, see
 | `detail_json` | Summary metadata or candidate detail, and its structured `blocking` subject. |
 | `coverage_json` | The complete structured result on the summary row, or null on candidate rows. |
 
-- `physical_root` is the authoritative pre-native root captured by the retained
-  optimizer diagnostics, and it is null when no native optimizer diagnostic
-  exists. `post_native_plan_root` is the completed executable plan's root.
-- A candidate row's `outcome` is `selected`, `not_supported` or
-  `not_selected_by_cost`. The summary row's `outcome` is `accepted_replaced`,
-  `retained_datafusion` or `rejected_before_execution`.
-- When planning produces no executable plan, the summary `gpu_fragments` and
-  `cpu_boundaries` cells are null. They are never reported as zero in that case.
-- A rejected summary adds `detail`, the rejection text, to `detail_json`.
-- Validation accepts one query statement only. Empty input, multiple
-  statements, non-query statements, and direct or view-indirect recursive calls
-  to `algeon_explain_coverage` return a structured terminal result.
+`physical_root` is the root before native optimization, or null without
+optimizer diagnostics. `post_native_plan_root` is the final root. Summary
+outcomes are `accepted_replaced`, `retained_datafusion` and `rejected_before_execution`.
 
 ## What blocked a candidate {/* #what-blocked-a-candidate */}
 
-`reason_code` says which contract a candidate missed. The `blocking` column and
-the `blocking` object in `detail_json` and in each `coverage_json` candidate
-outcome say which part of the query missed it. The object has a stable `kind`,
-the one-line `text`, and structured fields for that kind:
+`reason_code` identifies the failed check. `blocking` names the offending
+part of the query. Its JSON form in `detail_json` and `coverage_json`
+contains `kind`, `text` and the fields below.
 
 | `kind` | Names | Fields |
 | --- | --- | --- |
@@ -79,68 +104,9 @@ The text and the type names can quote the query's own SQL and identifiers.
 [disclosure model](../design/errors.mdx#disclosure-model) keeps them out of
 operational logs.
 
-## Final disposition and GPU path {/* #final-disposition-and-gpu-path */}
-
-The final disposition is derived by walking the executable final physical plan.
-Whether an optimizer attempted a native rewrite does not decide it, and
-neither does a single candidate outcome. One report can hold selected and
-not-supported candidates while the completed plan stays mixed.
-
-| Final disposition | `gpu_path` | Meaning |
-| --- | --- | --- |
-| `native` | `native` | The planned path contains no known DataFusion CPU execution. |
-| `mixed` | `partial_native` | The same executable plan contains GPU runtime work and at least one DataFusion CPU boundary. |
-| `datafusion` | `cpu` | The executable plan has no selected GPU runtime node. |
-
-GPU fragments and explicit GPU islands are counted together for `native`.
-
-`rejected` is the planning outcome when no executable plan exists and has no
-final disposition. It is projected as `gpu_path=rejected` with null fragment
-and boundary cells, carries the phase, `reason_code` and `detail` in
-`coverage_json`, and repeats the code and text in the summary row.
-
-Terminal source-resolution failures, an unsupported required GPU island, and a
-failed final-plan requirement are planning errors. An ordinary relational
-capability miss is no error. The unsupported operator stays on DataFusion, and
-when DataFusion CPU execution is allowed each supported subtree below it runs
-as a native fragment if its DataFusion parent keeps its input contracts. The
-final disposition is `mixed` when a fragment is kept and `datafusion`
-otherwise.
-
-### Rejected summary row {/* #rejected-summary-row */}
-
-The fields a rejected row shares with the execution status are described in
-[Rejections in EXPLAIN GPU](../integration/handling-errors.mdx#rejections-in-explain-gpu).
-The remaining rules:
-
-- A failure with an Algeon identity reports its `x-algeon-error-code` as
-  `reason_code`.
-- A DataFusion error without one is classified as the Flight SQL boundary
-  classifies it, for example `sql_parse` or `field_not_found`.
-- `detail` names the caller's field or column where the error does.
-- For a failure whose raw text the server withholds, `detail` is the static
-  internal-failure message. A masked error stays masked in the report.
-- When the status message names a blocking plan element, it ends with
-  `; EXPLAIN GPU lists every blocking candidate`, and `detail` ends before that
-  clause.
-- `detail` can quote the query's own SQL and identifiers. It reaches the
-  session that ran the statement and stays out of operational logs.
-
-Under `native_required`, `SELECT APPROX_PERCENTILE_CONT(x, 0.5) FROM t` returns
-this `detail`:
-
-```text
-native_required mode rejected a plan that needs DataFusion CPU: GPU execution does not support aggregate function approx_percentile_cont
-```
-
-Its `not_supported` candidate row repeats the subject in `blocking` as
-`aggregate function approx_percentile_cont`.
-
 ## Candidate outcomes {/* #candidate-outcomes */}
 
-`coverage_json.candidate_outcomes` retains relational candidate-selection
-diagnostics from the native optimizer. Each entry has one of these `outcome`
-values:
+Each entry in `coverage_json.candidate_outcomes` includes a `candidate_family`.
 
 | Outcome | Meaning | Evidence |
 | --- | --- | --- |
@@ -148,26 +114,13 @@ values:
 | `not_supported` | The candidate is outside the native capability contract, or its DataFusion parent could not keep it. | `reason_code`, `reason_kind`, candidate shape (`detail`) and category. |
 | `not_selected_by_cost` | The candidate is native-capable, but a preference rule retained the DataFusion plan. | The same fields as `not_supported`. |
 
-- A fragment its parent could not keep has reason
-  `native_fragment_parent_contract_unsupported`. The fragment would change the
-  input schema, boundedness, ordering, distribution or co-partitioning the
-  parent relies on.
-- Two preference rules apply whenever DataFusion CPU execution is allowed. The
-  first matches a plan that reads no column data, because every source is a
-  literal with no columns or no rows and no GPU algorithm runs (reason
-  `native_no_column_data_not_selected_by_cost`).
-- The second matches a plan whose every node is a literal source. Native
-  execution would only copy host rows to the device and back (reason
-  `native_host_literal_passthrough_not_selected_by_cost`).
-- A subtree whose candidate either rule declines stays on DataFusion whole.
+| Reason | Why DataFusion kept the work |
+| --- | --- |
+| `native_fragment_parent_contract_unsupported` | The parent needs a particular schema, boundedness, ordering, distribution or co-partitioning. |
+| `native_no_column_data_not_selected_by_cost` | Literal sources have no rows or columns and there is no GPU algorithm. |
+| `native_host_literal_passthrough_not_selected_by_cost` | The plan only returns literal rows already on the host. |
 
-Every candidate carries its stable `candidate_family`, and every non-selected
-candidate carries `remedy_code`, `remedy_kind` and `remedy` in both its table
-row and `coverage_json`. These fields are independent of `final_disposition`.
-The final plan can be native beside candidate diagnostics when another selected
-candidate covers the executable path. A `not_supported` or
-`not_selected_by_cost` outcome keeps that candidate's operators on DataFusion
-inside an executable plan, and the statement is not rejected.
+The last two rules apply only when CPU execution is allowed.
 
 ### Remedies for plan shapes {/* #remedies-for-plan-shapes */}
 
@@ -182,25 +135,13 @@ inside an executable plan, and the statement is not rejected.
 | `native_partition_preserving_sort_unsupported`, `native_fragment_parent_contract_unsupported`, `native_ordered_output_unsupported` | `partition_sort_gap`, `fragment_parent_contract_gap`, `ordered_output_gap` (`engine_gap`) | The remedy names the DataFusion operator shape native lowering cannot reproduce. |
 | `native_bounded_join_unsupported`, `native_compiled_pipeline_unsupported` | `compiled_contract_gap` (`engine_gap`) | The remedy points at the blocking subject and the capability decision rows. |
 
-- When the extra partitions come from the setting,
-  `SET datafusion.execution.target_partitions = 1` makes DataFusion plan one
-  sort, a single-stage aggregate, and a limit over one partition, all of which
-  lower natively. The Flight SQL server already sets one partition under the
-  `native_required` execution mode.
-- Each branch of a `UNION ALL` is a partition at any setting. An aggregate
-  that reads a union directly, or through the probe side of a join, keeps its
-  partial and final stages at `target_partitions = 1`, and a sort over such a
-  union keeps the merge of its sorted partitions.
-- DataFusion does not merge the stages of a grouping set aggregate (`ROLLUP`,
-  `CUBE`, `GROUPING SETS`).
-- A single-stage aggregate fails native validation when, for example, an
-  aggregate function has no native kernel or a `MEDIAN` sits next to a
-  standard deviation.
-- A sort key fails native validation on the single sort DataFusion plans at one
-  partition for `ORDER BY random()`. After the setting, that query reports
-  `unsupported_expression` for the key.
-- A union on the collected side of a join is merged into one partition, and the
-  setting still removes the stages or the merge there.
+In an embedded session, try `SET datafusion.execution.target_partitions = 1`
+for `set_target_partitions_one`. [Flight SQL rejects SET](../integration/execution-modes.mdx).
+`native_required` already sets one partition.
+
+One partition cannot fix unsupported expressions such as `ORDER BY random()`
+or merge grouping-set stages. `UNION ALL` branches also keep their partitions
+when read directly or on the probe side of a join. The collected side merges them.
 
 ### Remedies for sources {/* #remedies-for-sources */}
 
@@ -224,13 +165,7 @@ inside an executable plan, and the statement is not rejected.
 
 ## Validation context {/* #validated-under */}
 
-Validation clones the caller's `SessionState`. If that state has an Algeon
-native optimizer rule, the clone receives an isolated copy of the exact
-optimizer configuration after the cloned DataFusion options are applied. Its
-completed-plan requirements are copied too. Validation does not install a
-diagnostic policy and does not plan a second time under another configuration.
-
-`coverage_json.validated_under` records:
+`coverage_json.validated_under` records the session settings used for planning.
 
 | Field | Meaning |
 | --- | --- |
@@ -257,10 +192,8 @@ fingerprints do not claim that source metadata or table contents are unchanged.
 
 ## Rust surface {/* #rust-surface */}
 
-The SQL UDTF and the Rust API use the same validation primitive,
-`validate_query`. The API is `async` because source planning can perform I/O
-against the sources. It never executes the returned plan or performs GPU
-admission.
+`validate_query` can read source metadata. It neither runs the query nor
+reserves GPU memory.
 
 <details>
 <summary>Rust API</summary>
@@ -305,14 +238,6 @@ println!("{}", coverage.to_json());
 
 </details>
 
-A rejection has two texts. `detail` is the client-safe message described under
-[Rejected statements](../integration/gpu-coverage-validation.mdx#rejected-statements).
-For a failure whose raw text a server withholds, such as an Arrow, Parquet or
-I/O error raised while planning, it is the static internal-failure message. That
-message points at `GetQueryStats` and a query id, which an embedded session
-does not have. `trusted_diagnostic` holds the source-chain text of the same
-failure for the process that planned it, including foreign error messages and
-local paths. A rejection that only the validator makes repeats `detail` there.
-`to_json`, the `EXPLAIN GPU` rows and the Flight status never carry
-`trusted_diagnostic`. A caller that forwards a rejection to a client forwards
-`detail`.
+Forward only `detail` to clients. `trusted_diagnostic` can include raw
+errors and local paths. It stays out of JSON, SQL rows and Flight statuses.
+A masked message may point to a server query ID even in an embedded session.

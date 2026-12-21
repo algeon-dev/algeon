@@ -2,13 +2,14 @@
 
 use std::collections::BTreeSet;
 
+use arrow::datatypes::DataType;
 use parquet::{
-    basic::SortOrder,
+    basic::{ConvertedType, SortOrder, Type as PhysicalType},
     file::{
         metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData},
         statistics::Statistics,
     },
-    schema::types::SchemaDescriptor,
+    schema::types::{ColumnDescriptor, SchemaDescriptor},
 };
 
 /// Returns the leaf column indexes of a top-level root column, in footer
@@ -126,10 +127,15 @@ pub struct IntegerStatisticsRange {
 }
 
 /// Decodes Int32/Int64 Parquet statistics into an inclusive range, reading
-/// unsigned-sorted columns as unsigned. Other physical types return `None`.
+/// unsigned-sorted columns as unsigned. Other physical types return `None`, as
+/// do unsigned columns whose footer has only the deprecated `min`/`max`
+/// fields, which writers ordered as signed values.
 pub fn integer_statistics_range(column: &ColumnChunkMetaData) -> Option<IntegerStatisticsRange> {
     let statistics = column.statistics()?;
     let unsigned = column.column_descr().sort_order() == SortOrder::UNSIGNED;
+    if unsigned && statistics.is_min_max_deprecated() {
+        return None;
+    }
     match statistics {
         Statistics::Int32(stats) => {
             let min = *stats.min_opt()?;
@@ -184,21 +190,81 @@ pub fn row_group_i64_range_for_root_column(
     row_group_i64_range(row_group, leaf_column_index)
 }
 
+/// Returns the exclusive upper bound, in byte order, of the strings that start
+/// with an ASCII `prefix`: every such string lies in `[prefix, bound)`. An
+/// empty or non-ASCII prefix, or one that ends in `0x7f`, has no bound here.
+pub fn ascii_prefix_upper_bound(prefix: &str) -> Option<String> {
+    if !prefix.is_ascii() {
+        return None;
+    }
+    let mut bytes = prefix.as_bytes().to_vec();
+    let last = bytes.last_mut()?;
+    if *last == 0x7f {
+        return None;
+    }
+    *last += 1;
+    String::from_utf8(bytes).ok()
+}
+
+/// Stored bytes of the Bloom filter in each row group of a top-level primitive
+/// root column, when a reader can look up a `data_type` literal in them.
+///
+/// `None` unless every row group records a filter with its length and the file
+/// stores the column as `data_type`, so the literal needs no conversion before
+/// it is hashed. Only 32-bit and 64-bit integers and strings qualify. Narrower
+/// integers have too few distinct values for a membership test to rule out a
+/// row group.
+pub fn root_column_bloom_filter_bytes(
+    metadata: &ParquetMetaData,
+    root_column_index: usize,
+    data_type: &DataType,
+) -> Option<Vec<u64>> {
+    let schema = metadata.file_metadata().schema_descr();
+    let leaf_index = single_leaf_primitive_root_column_index(schema, root_column_index)?;
+    if !stores_integer_or_string(&schema.column(leaf_index), data_type) {
+        return None;
+    }
+    metadata
+        .row_groups()
+        .iter()
+        .map(|row_group| {
+            let column = row_group.columns().get(leaf_index)?;
+            column.bloom_filter_offset()?;
+            u64::try_from(column.bloom_filter_length()?).ok()
+        })
+        .collect()
+}
+
+fn stores_integer_or_string(column: &ColumnDescriptor, data_type: &DataType) -> bool {
+    let unannotated = column.logical_type_ref().is_none() && column.converted_type() == ConvertedType::NONE;
+    match (data_type, column.physical_type()) {
+        (DataType::Int32, PhysicalType::INT32) => unannotated || column.converted_type() == ConvertedType::INT_32,
+        (DataType::Int64, PhysicalType::INT64) => unannotated || column.converted_type() == ConvertedType::INT_64,
+        (DataType::UInt32, PhysicalType::INT32) => column.converted_type() == ConvertedType::UINT_32,
+        (DataType::UInt64, PhysicalType::INT64) => column.converted_type() == ConvertedType::UINT_64,
+        (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, PhysicalType::BYTE_ARRAY) => {
+            column.converted_type() == ConvertedType::UTF8
+        },
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeSet, sync::Arc};
 
+    use arrow::datatypes::DataType;
     use parquet::{
         file::{
-            metadata::{ColumnChunkMetaData, RowGroupMetaData},
+            metadata::{ColumnChunkMetaData, FileMetaData, ParquetMetaData, RowGroupMetaData},
             statistics::Statistics,
         },
         schema::{parser::parse_message_type, types::SchemaDescriptor},
     };
 
     use super::{
-        ColumnByteKind, I64StatisticsRange, row_group_column_bytes, row_group_i64_range,
-        single_leaf_primitive_root_column_index,
+        ColumnByteKind, I64StatisticsRange, root_column_bloom_filter_bytes, row_group_column_bytes,
+        row_group_i64_range, single_leaf_primitive_root_column_index,
     };
 
     fn row_group_with_statistics(schema_body: &str, statistics: Statistics) -> RowGroupMetaData {
@@ -242,6 +308,48 @@ mod tests {
         );
         let range = row_group_i64_range(&row_group, 0).expect("signed int32 stats should decode");
         assert_eq!(range, I64StatisticsRange { min: -5, max: 42 });
+    }
+
+    #[test]
+    fn bloom_filters_serve_only_a_literal_type_the_file_stores() {
+        let cases = [
+            ("required int32 k", DataType::Int32, true),
+            ("required int32 k (INTEGER(32,true))", DataType::Int32, true),
+            ("required int32 k (UINT_32)", DataType::UInt32, true),
+            ("required int64 k", DataType::Int64, true),
+            ("required int64 k (INTEGER(64,false))", DataType::UInt64, true),
+            ("required binary k (STRING)", DataType::Utf8View, true),
+            ("required int32 k", DataType::Int64, false),
+            ("required int32 k (UINT_32)", DataType::Int32, false),
+            ("required int32 k (INTEGER(16,true))", DataType::Int16, false),
+            // Its converted type is NONE, like that of a plain integer.
+            ("required int64 k (TIMESTAMP(NANOS,false))", DataType::Int64, false),
+            ("required binary k", DataType::Utf8, false),
+        ];
+        for (field, data_type, expected) in cases {
+            let parquet_type = parse_message_type(&format!("message schema {{ {field}; }}")).unwrap();
+            let schema = Arc::new(SchemaDescriptor::new(Arc::new(parquet_type)));
+            let bytes = |filters: &[(Option<i64>, Option<i32>)]| {
+                let row_groups = filters
+                    .iter()
+                    .map(|(offset, length)| {
+                        let column = ColumnChunkMetaData::builder(schema.column(0))
+                            .set_bloom_filter_offset(*offset)
+                            .set_bloom_filter_length(*length);
+                        RowGroupMetaData::builder(Arc::clone(&schema))
+                            .add_column_metadata(column.build().unwrap())
+                            .build()
+                            .unwrap()
+                    })
+                    .collect();
+                let file = FileMetaData::new(1, 0, None, None, Arc::clone(&schema), None);
+                root_column_bloom_filter_bytes(&ParquetMetaData::new(file, row_groups), 0, &data_type)
+            };
+            let filter = (Some(4), Some(48));
+            assert_eq!(bytes(&[filter, filter]), expected.then(|| vec![48, 48]), "{field} {data_type}");
+            assert_eq!(bytes(&[filter, (None, None)]), None, "{field}: one row group has no filter");
+            assert_eq!(bytes(&[filter, (Some(4), None)]), None, "{field}: one filter has no length");
+        }
     }
 
     #[test]

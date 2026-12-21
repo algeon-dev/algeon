@@ -323,35 +323,43 @@ registration run before the timer starts.
   use DataFusion's Arrow Parquet reader.
 - DataFusion version `55.1`.
 
-Both paths read the Parquet files through the OS page cache. Before each
-dataset ran, the other datasets' files were evicted from the cache, and the
-resident share of the dataset's own files, by bytes, was recorded:
-{tpchDatasets.map((dataset) => `${dataset.label} ${residency(dataset.pageCache)}`).join('; ')};
-TPC-DS {residency(tpcdsSf100Benchmark.pageCache)}. The SF500 files total
-{gib(tpchDataset('sf500').pageCache.totalBytes)} GiB on a host with 256 GiB of memory,
-which also holds the CPU path's working set. No cold-storage run was measured.
-The GPU keeps no data between queries (`cache_cap_bytes = 0`), so each measured
-iteration reads the column pages again, copies them to the device and decodes
-them. Each TPC-H query ran in its own process and built a new session for every
-iteration. The TPC-DS CPU and GPU runs each reuse one DataFusion session for all
-99 queries, so planning on either path can find a file's footer in the
-session's metadata cache from the warm-up; the GPU path's cuDF reader still
-parses the footer of each file it reads once per query. [Caches along the
-path](../../design/data-path.mdx#caches) describes what each layer holds.
+Both paths used the OS page cache. These runs did not measure cold storage.
+The GPU cache was disabled (`cache_cap_bytes = 0`), so every iteration read,
+copied and decoded the column pages again.
+
+<details>
+<summary>Page cache residency and session reuse</summary>
+
+Before each run, files from other datasets were evicted. The resident shares
+by bytes were {tpchDatasets.map((dataset) => `${dataset.label} ${residency(dataset.pageCache)}`).join(', ')}
+and TPC-DS {residency(tpcdsSf100Benchmark.pageCache)}. SF500 occupied
+{gib(tpchDataset('sf500').pageCache.totalBytes)} GiB on a 256 GiB host
+that also held the CPU working set.
+
+- **TPC-H** used one process per query and a new session per iteration.
+- **TPC-DS** reused one session per path for all 99 queries. Planning could
+  reuse footers from warm-up. The GPU reader still parsed each file's footer
+  once per query.
+
+See [caches along the path](../../design/data-path.mdx#caches).
+
+</details>
 
 ### TPC-H
 
-TPC-H ran at SF100 and SF500. Both datasets are the Parquet files that
-tpchgen-rs writes when
-[`fixture/tpc-h/generate.py`](https://github.com/algeon-dev/algeon/blob/main/fixture/tpc-h/generate.py)
-runs it with `--variant raw`, with no rewrite step. Each table is one file
-with Snappy compression and row groups sized by tpchgen's `--row-group-bytes`,
-an approximate uncompressed size. Rows stay in the order tpchgen generates them,
-ascending by the leading primary-key column (`l_orderkey` for `lineitem`,
-`o_orderkey` for `orders`) and not sorted by date. Every column is REQUIRED in
-the Parquet schema, matching the NOT NULL columns of the TPC-H DDL, and
-`fixture/tpc/describe_layout.py` rejects a file with an OPTIONAL column. The
-TPC-DS files are written by DuckDB.
+Both SF100 and SF500 used the raw Parquet files from
+[tpchgen-rs](https://github.com/algeon-dev/algeon/blob/main/fixture/tpc-h/generate.py).
+
+<details>
+<summary>File generation and row order</summary>
+
+`generate.py --variant raw` writes one Snappy-compressed file per table.
+`--row-group-bytes` approximates uncompressed size. Rows follow the leading
+primary key (`l_orderkey` or `o_orderkey`), without a date sort.
+`fixture/tpc/describe_layout.py` rejects optional columns because the TPC-H
+schema requires every field. DuckDB writes the TPC-DS files.
+
+</details>
 
 The benchmark compares the measured CPU and GPU outputs of each query value
 by value, with the ordering rules of the TPC-DS check below.
@@ -562,23 +570,20 @@ rose from {levelOff(gpuSeries(2)).p50Seconds.median.toFixed(1)} s to
 default completed {(gpuSeries(2).peak.completedQps / cpuSeries.peak.completedQps).toFixed(1)}
 times as many.
 
-The admission setting `max_active_attempts` sets where throughput levels off.
-The server runs up to that many queries at once and queues later submissions
-in FIFO order. Each admitted query receives a
-fixed memory cap equal to device managed capacity divided by `max_active_attempts`:
-{gib(gpuSeries(1).queryLimitBytes)} GiB at concurrency limit 1,
-{gib(gpuSeries(2).queryLimitBytes)} GiB at the default limit 2, and
-{gib(gpuSeries(3).queryLimitBytes)} GiB at limit 3 on this GPU. Concurrency limit 1
-stayed near {gpuSeries(1).peak.completedQps.toFixed(2)} queries per second from
-{levelOff(gpuSeries(1)).streams} streams up. Concurrency limit 3 reached
-{gpuSeries(3).peak.completedQps.toFixed(2)},
-{Math.round((gpuSeries(3).peak.completedQps / gpuSeries(2).peak.completedQps - 1) * 100)}%
-above the default. All 22 queries completed under each of the three caps. A
-query that allocates more than its cap fails with `query_memory_limit_exceeded`
-while the other admitted queries continue. Raising `max_active_attempts` raises
-throughput for queries that fit the smaller cap and lowers the largest query the
-server can admit. [Memory and query lifetime](../../design/admission.mdx)
-describes the queue, the caps and how the allocator enforces them.
+All 22 queries fit at each concurrency limit. In this run, increasing
+[`max_active_attempts`](../../design/admission.mdx) from two to three raised
+peak throughput by {Math.round((gpuSeries(3).peak.completedQps / gpuSeries(2).peak.completedQps - 1) * 100)}%
+and reduced the memory available per query.
+
+| Active queries | GiB per query | Peak queries per second |
+| --- | --- | --- |
+| 1 | {gib(gpuSeries(1).queryLimitBytes)} | {gpuSeries(1).peak.completedQps.toFixed(2)} |
+| 2 (default) | {gib(gpuSeries(2).queryLimitBytes)} | {gpuSeries(2).peak.completedQps.toFixed(2)} |
+| 3 | {gib(gpuSeries(3).queryLimitBytes)} | {gpuSeries(3).peak.completedQps.toFixed(2)} |
+
+At limit 1, throughput stayed near its peak from {levelOff(gpuSeries(1)).streams}
+streams up. A query exceeding its cap fails with `query_memory_limit_exceeded`.
+Other admitted queries continue.
 
 ### Server overload and admission queue behavior
 

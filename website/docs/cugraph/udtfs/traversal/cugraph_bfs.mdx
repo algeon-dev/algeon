@@ -9,15 +9,13 @@ slug: /cugraph/udtfs/cugraph_bfs
 
 # BFS
 
-UDTF: `cugraph_bfs`
+Find the fewest hops from one or more starting vertices, or return a path to a single target.
 
-Official cuGraph reference: [C API](https://docs.nvidia.com/cugraph/latest/api_docs/cugraph_c/traversal/#_CPPv411cugraph_bfsPK25cugraph_resource_handle_tP15cugraph_graph_tP39cugraph_type_erased_device_array_view_t6bool_t6size_t6bool_t6bool_tPP22cugraph_paths_result_tPP15cugraph_error_t)
-
-Run unweighted BFS from one or more sources, returning nullable vertex distances and predecessors with reachable, or one source-to-target path.
+UDTF: `cugraph_bfs` · [cuGraph C API](https://docs.nvidia.com/cugraph/latest/api_docs/cugraph_c/traversal/#_CPPv411cugraph_bfsPK25cugraph_resource_handle_tP15cugraph_graph_tP39cugraph_type_erased_device_array_view_t6bool_t6size_t6bool_t6bool_tPP22cugraph_paths_result_tPP15cugraph_error_t)
 
 ## Quickstart
 
-The call below supplies `edges` from registered relation `target_edges` with canonical `src` and `dst` columns and may include `weight`, and starts from source vertex `123`.
+Register `target_edges` before running this query.
 
 ```sql
 SELECT *
@@ -30,17 +28,19 @@ FROM cugraph_bfs(
 
 ## Inputs
 
-Every relation is a named parenthesized `SELECT` subquery. The required `edges` role uses canonical `src` and `dst` columns. Every role, its canonical columns, and their accepted Arrow types are listed under [Relation arguments](#relation-arguments). Metadata validation resolves registered tables named in its JSON request.
+<span id="relation-arguments" />
 
-The vertex-ID types this UDTF accepts, the numeric types a per-call codebook maps to native ids, and its string-key limits are listed in [Vertex ID support](../../graph-options.mdx#vertex-id-support-by-udtf); the concrete call-specific schema comes from `gpu_validate_call`.
+Select these columns in `edges`. See [vertex ID limits](../../graph-options.mdx#vertex-id-support-by-udtf).
 
-## Arguments and options
-
-### Relation arguments
-
-| Argument | Required | Columns | Description |
+| Column | Required | Type | Use |
 | --- | --- | --- | --- |
-| `edges` | yes | <ul><li>`src`, `dst`: `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View`</li><li>`weight` (optional): `Float32`, `Float64`</li><li>`edge_id` (optional): `Int32`, `Int64`</li></ul> | edge relation with canonical src and dst columns, plus optional weight and edge_id columns; this algorithm ignores weight |
+| `src` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | source vertex identifier |
+| `dst` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | destination vertex identifier |
+| `weight` | no | `Float32`, `Float64` | edge weight, accepted and ignored by this algorithm |
+| `edge_id` | no | `Int32`, `Int64` | optional edge identifier |
+
+| Input | Required | Columns | Description |
+| --- | --- | --- | --- |
 | `sources` | no | <ul><li>`vertex`: `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View`</li></ul> | optional BFS source relation; exactly one of sources, source_vertex, and source_vertices is required |
 | `include_vertices` | no | <ul><li>`vertex`: `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View`</li></ul> | vertices retained by BFS predicate filtering |
 | `exclude_vertices` | no | <ul><li>`vertex`: `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View`</li></ul> | vertices removed by BFS predicate filtering |
@@ -48,9 +48,11 @@ The vertex-ID types this UDTF accepts, the numeric types a per-call codebook map
 | `include_edge_ids` | no | <ul><li>`edge_id`: `Int32`, `Int64`</li></ul> | edge identifiers retained by BFS predicate filtering |
 | `include_edges` | no | <ul><li>`src`, `dst`: `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View`</li><li>`edge_id` (optional): `Int32`, `Int64`</li></ul> | edge predicate relation with src, dst, and optional edge_id columns |
 
-Vertex columns of `sources`, `include_vertices`, `exclude_vertices`, `target_vertices`, `include_edges` must use the same vertex domain as `edges`: the integer type of `src` and `dst`, or any listed string type when the endpoints are strings. Every `edge_id` column must have the integer type of `src` and `dst`; string-keyed graphs accept no edge IDs.
+Use one integer type for all vertex and edge IDs. For string vertices, mix the listed string types as needed and omit edge IDs.
 
-### Named value arguments
+## Arguments and options
+
+<span id="named-value-arguments" />
 
 | Option | Type | Default | Constraints | Description |
 | --- | --- | --- | --- | --- |
@@ -59,9 +61,9 @@ Vertex columns of `sources`, `include_vertices`, `exclude_vertices`, `target_ver
 | `source_vertex` | `integer\|string` | No default |  | scalar source vertex; BFS source selectors are mutually exclusive |
 | `source_vertices` | `array` | No default |  | non-empty homogeneous BFS source vertex array; mutually exclusive with source_vertex and sources |
 
-### Graph construction options
+<span id="graph-construction-options" />
 
-Graph construction follows the shared defaults (`directed=true`, renumbering, `python_cugraph` policy) documented in [Graph Construction Options](../../graph-options.mdx).
+Defaults to `directed=true`. [Graph options](../../graph-options.mdx)
 
 ## Output
 
@@ -83,8 +85,6 @@ Graph construction follows the shared defaults (`directed=true`, renumbering, `p
 | `target` | `Int32\|Int64\|Utf8` | no | Target vertex for the reconstructed BFS path. |
 | `vertex` | `Int32\|Int64\|Utf8` | no | Vertex reached or considered by the BFS traversal. |
 | `distance` | `Int64` | no | Hop-count distance from the nearest selected BFS source vertex within the predicates and depth limit; null when unreached in vertices output. |
-
-These are generic descriptor schemas. Run [`gpu_validate_call`](../../../reference/gpu-udtf-catalog.mdx) to get the concrete, table-specific output schema.
 
 ## Examples
 

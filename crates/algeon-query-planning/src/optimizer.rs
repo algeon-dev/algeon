@@ -373,7 +373,7 @@ const STEPS: [(Pass, When); 18] = [
 /// [`NativeOptimizerOptions::validate`]. Two stages run after the pass table.
 /// Source predicate placement, when enabled, moves each local Parquet
 /// source's reader predicate into a native filter above the source, except
-/// where the reader has to evaluate it
+/// where the reader evaluates it
 /// ([`LocalParquetSource::reader_predicate_runs_in_reader`]). Shared-resident
 /// extraction, which always runs, may then split the plan into producers and
 /// a consumer. Either counts as a change even when no pass changed anything.

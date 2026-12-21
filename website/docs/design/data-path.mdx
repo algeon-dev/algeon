@@ -1,220 +1,110 @@
 ---
 sidebar_position: 3
 title: From Parquet to GPU memory
-description: "Follow metadata and column bytes through KvikIO, host staging, GPUDirect Storage and cuDF decoding."
+description: See which bytes a query reads, how they reach the GPU and what a second run can reuse.
 ---
 
 import {ParquetRead, StorageRoutes} from '@site/src/components/design/GuideDiagrams';
 
 # From Parquet to GPU memory
 
-The scan identifies the byte ranges it needs from each Parquet file. KvikIO
-reads those bytes and cuDF decodes them into columns in GPU memory. Host
-staging buffers remain in system RAM.
+The [paid orders query](./native-lowering.mdx#translate-the-work) needs
+customer IDs, amounts and order status. It can skip the notes column
+entirely. If a row group's statistics rule out `'paid'`, it can skip every
+column in that group.
 
-## Projection and scan pruning
+## What can a scan skip? {/* #projection-and-scan-pruning */}
 
 <ParquetRead />
 
-Scans can skip entire files, column chunks, row groups or individual rows:
+DataFusion supplies the files after partition pruning.
+[Iceberg](../integration/data-sources.mdx#iceberg-support) can narrow that
+list using its manifests. Algeon then uses the Parquet footer to find the
+columns and row groups to read.
 
-| Unit | How the scan is reduced |
-| --- | --- |
-| Files | Native lowering preserves the file set supplied by DataFusion's scan, including upstream partition pruning. An [Iceberg table](../integration/data-sources.mdx#iceberg-support) reaches lowering as a standard `s3://` Parquet scan, and Iceberg manifest pruning has already reduced its file set. |
-| Column chunks | Projection keeps only columns referenced by downstream operators and predicates. |
-| Row groups | Lowering evaluates footer statistics (min/max and null counts) to prune row groups for supported predicates. Bloom filters apply only inside the cuDF reader, to a predicate the reader evaluates. An `s3://` scan prunes at planning time only when the session [holds its footers](#object-storage-and-libcurl). |
-| Rows | A native filter above the source evaluates the scan's predicate on the decoded rows ([Scan predicates](./native-lowering.mdx#scan-predicates)). The cuDF reader evaluates a predicate for a source with a scan limit or a row count, and the dynamic filters of a running query. |
+- **Statistics** can rule out groups by minimum, maximum or null count.
+  Missing or incomparable statistics keep that group in the scan.
+- **Bloom filters** let the cuDF reader skip more groups before decoding
+  for [eligible predicates](./native-lowering.mdx#scan-predicates).
+- **Row filters** check the decoded values. The reader can do this for a
+  scan limit, a row count, a Bloom lookup or a runtime filter. Otherwise
+  a native filter above the scan checks the rows.
 
-When the cuDF reader evaluates a predicate, its statistics and Bloom
-filters reduce row groups before decompression. Footer pruning of `s3://` sources before admission
-is an embedded-session setting, `NativeExecutionConfig::with_lakehouse_footer_pruning`;
-Flight SQL server sessions do not expose object-store pruning options.
+For example, `code LIKE 'TW%'` and `starts_with(code, 'TW')` cover the
+range from `'TW'` up to but excluding `'TX'`. This
+[prefix check](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/native/pruning/row_groups.rs)
+requires a plain ASCII prefix without `_` or escapes. `ILIKE` and other
+wildcard patterns keep every group.
 
-Source-read observations report `pruning_input_row_groups`,
-`row_groups_after_stats_filter` and `row_groups_after_bloom_filter` when the
-reader supplies pruning evidence. Compare these counts with `output_rows`
-to distinguish metadata pruning from row filtering.
+The [scan pruning example](https://github.com/algeon-dev/algeon/blob/main/crates/examples/README.md#2-follow-a-filter-into-the-reader)
+follows three queries from `EXPLAIN` to the reader. When available, compare
+`pruning_input_row_groups`, `row_groups_after_stats_filter` and
+`row_groups_after_bloom_filter` to see how many groups each step skipped.
+`output_rows` counts individual rows.
 
-## Row groups, source chunks and I/O tasks
+## How large is a read? {/* #row-groups-source-chunks-and-io-tasks */}
 
-| Unit | Defined by | Size describes |
-| --- | --- | --- |
-| Parquet row group | The file writer | A set of rows stored as separate column chunks, with footer metadata |
-| Source chunk | Algeon's source planner | Selected row groups from one file, grouped against a decoded-byte target, a row-group cap and the backend's per-column element limit |
-| KvikIO I/O task | The I/O layer | A range of stored bytes to read, bounded by `KVIKIO_TASK_SIZE` |
+A Parquet writer divides a file into **row groups**. The planner combines
+selected groups from one file into a **chunk** that targets a share of the
+[query's memory grant](./admission.mdx#device-profiles-and-grants).
+It estimates decoded size because compressed strings can expand in memory.
 
-The planner can combine several row groups into one source chunk. Compatible
-source chunks can then be batched into a reader call. The reader selects the
-column byte ranges, and KvikIO divides reads into I/O tasks on its shared
-pool. One source chunk can therefore require many I/O tasks. The
-I/O task size controls the read subdivision; the source-chunk target still
-comes from the query's memory policy. Throughput grouping also widens chunks
-of `s3://` files whose footers chunk planning reads, the same footers that
-size the chunks. A chunk never spans files.
+The reader can batch compatible chunks into one cuDF table. Rows and list
+elements must fit cuDF's column limit. A single oversized group fails with
+`size_overflow`. KvikIO splits the stored bytes into **I/O tasks**.
+Changing the task size changes how reads are split, leaving the GPU budget
+unchanged.
 
-Every planned read, and every batch of chunks read together, decodes into
-one cuDF table. Its row count and the child value count of each list column
-stay within the 2,147,483,647 elements one cuDF column indexes, counted from
-the footer's per-leaf `num_values`. A row group that alone exceeds that count
-fails planning with `size_overflow` and the row group size that fits.
-
-The cuDF reader needs the footer of each file it reads. Within one query
-attempt, the first read of part of a file parses that file's footer, and later
-reads of the file, retries included, reuse the parsed copy. Each read gives the
-reader a copy holding only its own row groups. A read that covers a whole file
-is that file's only read in its source and parses the footer for itself alone.
-Parsed footers occupy host memory outside the query's device grant until the
-attempt ends. A parsed footer stays current while the file keeps the size and
-modification time it had when the footer was parsed; a rewrite that keeps both
-is not detected.
-
-Source sizing uses estimates of decoded columns because dictionary-encoded
-strings can expand substantially during decoding. The
-[native settings](../reference/server-configuration.mdx#native-settings) define
-throughput grouping, byte targets and their overrides. Follow
-[chunk execution](./gpu-execution.mdx#cuda-streams-and-dependencies) to see
-how a query's grant constrains that planning.
-
-## The transport depends on the source
+## How do bytes reach the GPU? {/* #the-transport-depends-on-the-source */}
 
 <StorageRoutes />
 
-### Local NVMe and compatibility mode
+### Local files {/* #local-nvme-and-compatibility-mode */}
 
-Local reads use KvikIO compatibility mode. KvikIO issues POSIX reads such as
-`pread` into a pinned host **bounce buffer**, reused across chunks, then
-copies the bytes to device memory. That copy crosses the host/device link
-(PCIe in the diagram, [NVLink-C2C](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/understanding-memory.html)
-on some CPU/GPU systems) into VRAM, and selecting fewer column pages reduces
-both storage reads and that traffic.
-
-Buffered POSIX reads can pass through the operating system's page cache.
-Where enabled and supported, `O_DIRECT` bypasses that cache. The host staging
-and GPU copy still belong to this compatibility path. Larger range reads
-amortize syscall and submission overhead.
-Source reads run as `SupervisedWorker` jobs on the blocking
-lane of the GPU execution runtime, each backed by an attempt auxiliary
-permit. A read issued from an execution lane executes inline on that
-lane. When auxiliary permits are unavailable, a required read executes inline on
-the coordinator while prefetch pauses. Source read tasks do not
-execute on the host runtime. A `max_source_reads_in_flight` value above 1
-enables prefetch.
-
-KvikIO's settings are global to the process. Algeon's cuDF component applies
-them once, while `GpuBackend::build()` builds the backend and before any
-source read runs. The server, library embedders and the benchmark binaries all
-build their backend through that call. The defaults are compatibility mode
-`ON` (also
-[libcudf's default](https://github.com/algeon-dev/cudf/blob/algeon-26.12/cpp/src/io/utilities/config_utils.cpp#L22-L47)),
-64 I/O threads and a 4 MiB task size. KvikIO's environment variables
-`KVIKIO_COMPAT_MODE`, `KVIKIO_NTHREADS` and `KVIKIO_TASK_SIZE` override their
-fields; a field whose variable is unset keeps the Algeon default. At startup the
-server logs one `source I/O ready` line, and its `kvikio_compat_mode`,
-`kvikio_threads` and `kvikio_task_size_bytes` fields give the effective values.
-
-KvikIO splits a local read into tasks no larger than the task size and runs
-them on its thread pool. A process has one such pool, shared by all devices of
-a multi-GPU backend. Each
-compatibility-mode task borrows a 16 MiB pinned bounce buffer from a separate
-KvikIO buffer pool. With all threads busy, that buffer pool holds up to 16 MiB
-per thread, or 1 GiB at the default 64 threads. KvikIO keeps the buffers for
-later reads. The server releases them at shutdown, after the last source read
-ends; a library process keeps them until it calls
-`cudf::io::drain_kvikio_bounce_buffer_pools` or exits.
+By default KvikIO reads into a reusable buffer in pinned host RAM, then
+copies the bytes to GPU memory. Even a hit in the OS page cache needs that
+copy. The server logs the effective mode, thread count and task size at
+startup under `source I/O ready`.
 
 ### GPUDirect Storage
 
-With a suitable filesystem, driver and device configuration, KvikIO can use
-cuFile and **GPUDirect Storage (GDS)**. Storage hardware transfers the payload
-to GPU memory through **DMA**, direct memory access, avoiding the host payload
-bounce buffer. CPU code still opens files and submits requests.
+On supported systems, [GPUDirect Storage](https://docs.nvidia.com/gpudirect-storage/overview-guide/)
+can transfer bytes directly to GPU memory. With KvikIO in `AUTO` mode,
+a read can still take the host path, for example on an unaligned request.
 
-`AUTO` permits a POSIX fallback, and cuFile also has its own compatibility
-mode. Small or unaligned requests may use alternate paths. An enabled setting
-alone therefore does not establish that a read used direct DMA.
-See [KvikIO's mode controls](https://docs.nvidia.com/kvikio/latest/runtime_settings/#compatibility-mode-kvikio-compat-mode)
-and the [GDS overview](https://docs.nvidia.com/gpudirect-storage/overview-guide/).
+### S3 and remote metadata {/* #object-storage-and-libcurl */}
 
-### Object storage and libcurl
+KvikIO requests byte ranges over HTTP. libcurl receives the bytes in host
+memory before KvikIO copies them to the GPU.
 
-Algeon's native S3 datasource reads through KvikIO HTTP range requests.
-KvikIO splits each read into requests no larger than the task size. Its
-default remote backend, `MULTI_POLL`, runs them on 8 reactor threads that keep
-up to 256 requests in flight (`KVIKIO_REMOTE_IO_NUM_REACTORS`,
-`KVIKIO_REMOTE_IO_MAX_CONCURRENT_REQUESTS`). With
-`KVIKIO_REMOTE_IO_BACKEND=EASY_THREADPOOL` they run on the shared thread pool
-instead, one thread per request. libcurl receives each request into a pinned
-bounce buffer, and KvikIO copies it to device VRAM. Under `MULTI_POLL` a
-request that targets device memory must fit in one bounce buffer, so a task
-size above `KVIKIO_BOUNCE_BUFFER_SIZE` (16 MiB) fails the read. Direct
-storage-to-VRAM transfers via cuObject RDMA are not supported.
+**Planning never waits for a remote footer.** The
+[planner](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/native/source.rs)
+uses validated entries in the session's metadata cache. An uncached
+single-object scan covering the whole file can use DataFusion's schema
+and skip footer pruning. Multiple objects or partial byte ranges need
+their footers. A missing one produces
+[`native_source_remote_footer_unavailable`](../reference/gpu-coverage-report.mdx#remedies-for-sources).
 
-The cuDF reader needs the footer of each object it reads. When the session's
-DataFusion file metadata cache holds a footer that the Iceberg provider read
-during planning, dynamic-filter replanning, lakehouse footer pruning, and the
-cuDF reader reuse it in memory without another remote tail fetch. These lookups
-have no current object metadata to compare, and the cache key carries no
-bucket, so a footer is reused only for the store URL and path the provider read
-it from, with the size the manifest records. A footer from another bucket, or
-one DataFusion cached, is not reused this way.
-When a footer is not cached, a read of several `s3://` objects fetches the last
-512 KiB of each uncached object in one round of concurrent KvikIO requests, and
-a runtime dynamic filter fetches missing footers concurrently on the
-process-wide `algeon-object-store-control` Tokio runtime
-([Runtimes and threads](./index.mdx#runtimes-and-threads)).
+Plain `ctx.sql(...)` after `install_on` doesn't give native planning access
+to that cache. Embedded sessions can enable pre-admission pruning with
+`with_lakehouse_footer_pruning`. Flight SQL has no equivalent setting.
+The reader can fetch missing metadata during execution.
 
-A physical optimizer rule cannot wait on the network, so planning never reads
-a remote footer from the store. It reads the footer of an `s3://` object from
-the session's DataFusion file metadata cache, which DataFusion's `ListingTable`
-fills during its async scan when `datafusion.execution.collect_statistics` is
-true (the default). Planning reaches that cache through its invocation, so it
-exists for `QueryAttempt` planning, Flight SQL server statements,
-`plan_with_native_diagnostics` and `validate_query`. A plain `ctx.sql(...)` on
-a session from `install_on` plans without an invocation and has no remote
-footers. DataFusion keys the cache by the object path inside the store, without
-the bucket, and validates an entry by size and last-modified time. Algeon also
-refuses an entry whose e_tag or version differs from the scanned object's when
-both have one. A scan of several remote objects with a missing or refused
-footer is rejected with `native_source_remote_footer_unavailable`
-([remedies](../reference/gpu-coverage-report.mdx#remedies-for-sources)).
+## What does a second run reuse? {/* #caches */}
 
-KvikIO's
-[remote transfer implementation](https://github.com/rapidsai/kvikio/blob/0f6900f08c5a7ca150689e5454ae28562f875eec/cpp/src/remote_handle.cpp#L37-L133)
-reflects this host staging and device copy sequence.
+| Cache | What it saves |
+| --- | --- |
+| OS page cache | Repeated storage reads for buffered local files. |
+| Session metadata | Parsing or fetching Parquet footers again. |
+| GPU cache | Decoding local Parquet data or rebuilding eligible graphs. Off by default. |
+| Memory pools | Allocating new buffers. The query still reads its own data. |
 
-## Caches along the path {/* #caches */}
+Within an attempt, repeated reads of part of the same file can also reuse a
+parsed footer in host RAM. See [benchmark conditions](../reference/benchmarks/index.mdx)
+for which caches were warm in each run.
 
-A first run of a query leaves state in four places, and each one covers a
-different part of the next read.
+## Does a view change the file? {/* #lakehouse-and-workspace-boundary */}
 
-- The OS page cache holds file pages from buffered `pread`. A hit skips the
-  NVMe read; host staging, the device copy and decoding still run.
-- Planning looks up local and remote Parquet footers in the session's
-  DataFusion file metadata cache, which outlives the query and is keyed by
-  object path without the bucket
-  ([Object storage](#object-storage-and-libcurl)). DataFusion fills it while
-  it infers a table's schema and statistics. A local footer missing there is
-  parsed once per planning pass and put back for the session's next query; a
-  remote one is unavailable. The cache is charged for decoded footers, so a
-  footer larger than the limit is parsed again on every planning pass. The
-  Flight SQL server limits it to 1 GiB by default
-  ([`metadata_cache_limit_bytes`](../reference/server-configuration.mdx#server)).
-  DataFusion's own default, 50 MB, applies to an embedded session until its
-  `RuntimeEnvBuilder` sets `with_metadata_cache_limit`.
-- Decoded local-Parquet sources and constructed graphs can stay on the device
-  under `cache_cap_bytes` ([Admission settings](../reference/server-configuration.mdx#admission)).
-  The default is `0`, so queries share nothing on the GPU unless a server sets
-  a cap. See [Reuse in bounded servers](../cugraph/overview.mdx#reuse-in-bounded-servers)
-  and [Completion and resident data](./admission.mdx#resident-handoff-and-release).
-- The RMM memory resource pool and the KvikIO bounce buffer pool keep their
-  allocations after a query. The next query reuses that memory and reads its
-  own bytes into it.
-
-The [benchmarks](../reference/benchmarks/index.mdx) page states which of
-these layers held data for each published run.
-
-## Source and workspace {/* #lakehouse-and-workspace-boundary */}
-
-Local and S3 Parquet are read-only sources. SQL views belong to the mutable
-DataFusion workspace; creating a view does not rewrite a Parquet file or
-materialize it on the GPU.
+Local and S3 Parquet sources are read-only. Creating a SQL view stores a
+definition in DataFusion. It leaves the file unchanged and allocates no GPU
+table for the view.

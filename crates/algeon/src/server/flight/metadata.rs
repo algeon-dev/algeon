@@ -340,7 +340,13 @@ mod get_tables_prefilter_tests {
     };
 
     use super::*;
-    use crate::server::flight::{DatafusionAlgeonFlightSqlService, QueryAdmission, SessionContext};
+    use crate::{
+        error::{Error, ErrorCode, Result as AdapterResult},
+        server::{
+            TableListRefresher,
+            flight::{DatafusionAlgeonFlightSqlService, QueryAdmission, SessionContext},
+        },
+    };
 
     #[derive(Debug)]
     struct CountingCatalog {
@@ -522,5 +528,123 @@ mod get_tables_prefilter_tests {
         assert!(!metadata_like_filter_matches(Some("target%"), "other"));
         assert!(metadata_like_filter_matches(Some(r"foo\_%"), "foo_bar"));
         assert!(!metadata_like_filter_matches(Some(r"foo\_%"), "fooXbar"));
+    }
+
+    /// One schema whose listed names trail the names its remote catalog has.
+    #[derive(Debug)]
+    struct RemoteSchema {
+        name: &'static str,
+        listed: Mutex<Vec<String>>,
+        remote: Mutex<Vec<String>>,
+    }
+
+    impl RemoteSchema {
+        fn new(name: &'static str, tables: &[&str]) -> Arc<Self> {
+            let tables = tables.iter().map(ToString::to_string).collect::<Vec<_>>();
+            Arc::new(Self { name, listed: Mutex::new(tables.clone()), remote: Mutex::new(tables) })
+        }
+
+        fn set_remote(&self, tables: &[&str]) {
+            *self.remote.lock().unwrap() = tables.iter().map(ToString::to_string).collect();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SchemaProvider for RemoteSchema {
+        fn table_names(&self) -> Vec<String> {
+            self.listed.lock().unwrap().clone()
+        }
+
+        async fn table(&self, _name: &str) -> DataFusionResult<Option<Arc<dyn TableProvider>>> {
+            panic!("a listing without schemas loads no table")
+        }
+
+        async fn table_type(&self, _name: &str) -> DataFusionResult<Option<TableType>> {
+            Ok(Some(TableType::Base))
+        }
+
+        fn table_exist(&self, name: &str) -> bool {
+            self.table_names().iter().any(|table| table == name)
+        }
+    }
+
+    #[derive(Debug)]
+    struct RemoteCatalog(Vec<Arc<RemoteSchema>>);
+
+    impl CatalogProvider for RemoteCatalog {
+        fn schema_names(&self) -> Vec<String> {
+            self.0.iter().map(|schema| schema.name.to_string()).collect()
+        }
+
+        fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
+            let schema = self.0.iter().find(|schema| schema.name == name)?;
+            Some(Arc::clone(schema) as Arc<dyn SchemaProvider>)
+        }
+    }
+
+    /// Copies the remote names of every schema except `unreachable`.
+    #[derive(Default)]
+    struct RemoteRefresher {
+        unreachable: Mutex<Option<&'static str>>,
+        refreshed: Mutex<Vec<&'static str>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TableListRefresher for RemoteRefresher {
+        async fn refresh(&self, schema: &dyn SchemaProvider) -> AdapterResult<()> {
+            let schema = schema.downcast_ref::<RemoteSchema>().unwrap();
+            self.refreshed.lock().unwrap().push(schema.name);
+            if *self.unreachable.lock().unwrap() == Some(schema.name) {
+                return Err(Error::new(ErrorCode::SourceTemporaryFailure, "test.refresh", "catalog unreachable"));
+            }
+            *schema.listed.lock().unwrap() = schema.remote.lock().unwrap().clone();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn get_tables_refreshes_the_selected_schemas_and_survives_a_failed_refresh() {
+        let sales = RemoteSchema::new("sales", &["orders", "old_orders"]);
+        let hr = RemoteSchema::new("hr", &["people"]);
+        let ctx = Arc::new(SessionContext::new());
+        for catalog in ["lake", "other"] {
+            ctx.register_catalog(catalog, Arc::new(RemoteCatalog(vec![Arc::clone(&sales), Arc::clone(&hr)])));
+        }
+        let refresher = Arc::new(RemoteRefresher::default());
+        let service = DatafusionAlgeonFlightSqlService::new(
+            ctx,
+            Arc::new(QueryAdmission::new_for_tests()),
+            Duration::from_secs(30),
+        )
+        .with_table_list_refresher(Some(Arc::clone(&refresher) as Arc<dyn TableListRefresher>));
+        let list = async |schemas: Option<&str>, tables: Option<&str>| {
+            let query = CommandGetTables {
+                catalog: Some("lake".to_string()),
+                db_schema_filter_pattern: schemas.map(str::to_string),
+                table_name_filter_pattern: tables.map(str::to_string),
+                table_types: vec![],
+                include_schema: false,
+            };
+            let mut names = table_names_from_batch(&service.build_get_tables_response(query).await.unwrap().1);
+            names.sort();
+            (names, std::mem::take(&mut *refresher.refreshed.lock().unwrap()))
+        };
+
+        // An external writer drops `old_orders` and creates two tables.
+        sales.set_remote(&["orders", "refunds", "new_orders"]);
+        hr.set_remote(&["people", "teams"]);
+        let names = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(list(Some("sales"), Some("%orders")).await, (names(&["new_orders", "orders"]), vec!["sales"]));
+        assert_eq!(hr.table_names(), ["people"], "a schema the filter excludes is not refreshed");
+
+        // A failed refresh lists the last names of that schema only.
+        *refresher.unreachable.lock().unwrap() = Some("sales");
+        sales.set_remote(&[]);
+        assert_eq!(
+            list(None, None).await,
+            (names(&["new_orders", "orders", "people", "refunds", "teams"]), vec!["sales", "hr"])
+        );
+        *refresher.unreachable.lock().unwrap() = None;
+        assert_eq!(list(Some("sales"), None).await, (vec![], vec!["sales"]));
     }
 }

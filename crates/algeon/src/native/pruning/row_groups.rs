@@ -2,19 +2,14 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use parquet::{
-    file::metadata::{ColumnChunkMetaData, RowGroupMetaData},
-    schema::types::SchemaDescriptor,
-};
-use query_planning::parquet_stats::{integer_statistics_range, leaf_column_chunk, leaf_column_statistics};
+use query_planning::parquet_stats::ascii_prefix_upper_bound;
 
 use super::{
-    BinaryExpr, CastExpr, CoalescedLocalParquetFile, Column, FileScanConfig, FileSource, FilterExec, InListExpr,
-    IsNotNullExpr, IsNullExpr, Literal, Operator, ParquetSource, PartitionedFile, PhysicalExpr, ScalarValue, SchemaRef,
-    Statistics, and_may_satisfy, filter_on_scan_input, float_range_may_satisfy, has_only_native_file_extensions,
-    in_list_may_satisfy, is_not_null_may_satisfy, is_null_may_satisfy, object_parquet_footer, or_may_satisfy,
-    ordered_range_may_satisfy, range_comparison_from_operator, scan_predicate_without_dynamic_filter_hints,
-    validate_pruning_only_parquet_predicate,
+    BinaryExpr, CastExpr, CoalescedLocalParquetFile, Column, ColumnComparison, FileScanConfig, FileSource, FilterExec,
+    InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal, NotExpr, Operator, ParquetSource, PartitionedFile,
+    PhysicalExpr, PruningLiteral, RowGroupPruningExpr, ScalarValue, SchemaRef, filter_on_scan_input,
+    has_only_native_file_extensions, object_parquet_footer, scan_predicate_without_dynamic_filter_hints,
+    validate_pruning_only_parquet_predicate, value_preserving_pruning_cast,
 };
 use crate::native::source::native_physical_file_schema;
 
@@ -53,7 +48,7 @@ pub(in crate::native) fn metadata_row_group_selections(
     let predicate = row_group_pruning_expr(&row_predicate, &physical_schema)?;
     let selections = files
         .iter()
-        .map(|file| metadata_row_group_selection(&file_scan.object_store_url, file, predicate.clone()))
+        .map(|file| metadata_row_group_selection(&file_scan.object_store_url, file, &predicate))
         .collect::<Option<Vec<_>>>()?;
     let selected_row_groups = selections.iter().map(|selection| selection.row_groups.len()).sum::<usize>();
     let total_row_groups = selections.iter().map(|selection| selection.total_row_groups).sum::<usize>();
@@ -75,7 +70,7 @@ struct MetadataRowGroupSelection {
 fn metadata_row_group_selection(
     object_store_url: &ObjectStoreUrl,
     file: &PartitionedFile,
-    predicate: RowGroupPruningExpr,
+    predicate: &RowGroupPruningExpr,
 ) -> Option<MetadataRowGroupSelection> {
     let metadata = object_parquet_footer(object_store_url, &file.object_meta).ok()?;
     let schema = metadata.file_metadata().schema_descr();
@@ -87,34 +82,9 @@ fn metadata_row_group_selection(
         .row_groups()
         .iter()
         .enumerate()
-        .map(|(index, row_group)| {
-            row_group_may_satisfy_expr(row_group, schema, &predicate).map(|may_satisfy| may_satisfy.then_some(index))
-        })
-        .collect::<Option<Vec<_>>>()
-        .map(|row_groups| row_groups.into_iter().flatten().collect())?;
+        .filter_map(|(index, row_group)| predicate.may_match(row_group, schema).then_some(index))
+        .collect();
     Some(MetadataRowGroupSelection { row_groups, total_row_groups })
-}
-
-#[derive(Debug, Clone)]
-enum RowGroupPruningExpr {
-    Atom(RowGroupPruningAtom),
-    And(Box<RowGroupPruningExpr>, Box<RowGroupPruningExpr>),
-    Or(Box<RowGroupPruningExpr>, Box<RowGroupPruningExpr>),
-}
-
-#[derive(Debug, Clone)]
-enum RowGroupPruningAtom {
-    Comparison { column_index: usize, op: Operator, literal: PruningLiteral },
-    InList { column_index: usize, literals: Vec<PruningLiteral> },
-    IsNull { column_index: usize },
-    IsNotNull { column_index: usize },
-}
-
-#[derive(Debug, Clone)]
-enum PruningLiteral {
-    Int64(i64),
-    Float64(f64),
-    Bytes(Vec<u8>),
 }
 
 #[derive(Debug, Clone)]
@@ -126,96 +96,113 @@ struct PruningColumn {
 fn row_group_pruning_expr(expr: &Arc<dyn PhysicalExpr>, file_schema: &SchemaRef) -> Option<RowGroupPruningExpr> {
     if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
         let column = pruning_column(is_null.arg(), file_schema)?;
-        return Some(RowGroupPruningExpr::Atom(RowGroupPruningAtom::IsNull { column_index: column.column_index }));
+        return Some(RowGroupPruningExpr::IsNull { column_index: column.column_index });
     }
     if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>() {
         let column = pruning_column(is_not_null.arg(), file_schema)?;
-        return Some(RowGroupPruningExpr::Atom(RowGroupPruningAtom::IsNotNull { column_index: column.column_index }));
+        return Some(RowGroupPruningExpr::IsNotNull { column_index: column.column_index });
     }
     if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
         if in_list.negated() {
             return None;
         }
         let column = pruning_column(in_list.expr(), file_schema)?;
-        let mut literals = Vec::new();
+        let mut values = Vec::with_capacity(in_list.list().len());
         for expr in in_list.list() {
-            let literal = expr.downcast_ref::<Literal>()?;
-            if literal.value().is_null() {
-                continue;
+            let value = expr.downcast_ref::<Literal>()?.value();
+            if !value.is_null() {
+                values.push(value);
             }
-            literals.push(pruning_literal(literal.value(), &column.data_type)?);
         }
-        return Some(RowGroupPruningExpr::Atom(RowGroupPruningAtom::InList {
-            column_index: column.column_index,
-            literals,
-        }));
+        let literals = values.into_iter().map(|value| pruning_literal(value, &column.data_type)).collect();
+        return Some(RowGroupPruningExpr::in_list(column.column_index, literals));
     }
-
-    let binary = expr.downcast_ref::<BinaryExpr>()?;
+    if let Some(like) = expr.downcast_ref::<LikeExpr>() {
+        return prefix_pattern_predicate(like, file_schema);
+    }
+    // DataFusion simplifies `flag = true` to `flag` and `flag = false` to
+    // `NOT flag`.
+    if let Some(not) = expr.downcast_ref::<NotExpr>() {
+        return boolean_column_predicate(not.arg(), false, file_schema);
+    }
+    let Some(binary) = expr.downcast_ref::<BinaryExpr>() else {
+        return boolean_column_predicate(expr, true, file_schema);
+    };
     match binary.op() {
-        Operator::And => return pruning_conjunction(binary.left(), binary.right(), file_schema),
-        Operator::Or => return pruning_disjunction(binary.left(), binary.right(), file_schema),
+        Operator::And => {
+            return RowGroupPruningExpr::conjunction(
+                row_group_pruning_expr(binary.left(), file_schema),
+                row_group_pruning_expr(binary.right(), file_schema),
+            );
+        },
+        Operator::Or => {
+            return RowGroupPruningExpr::disjunction(
+                row_group_pruning_expr(binary.left(), file_schema),
+                row_group_pruning_expr(binary.right(), file_schema),
+            );
+        },
         _ => {},
     }
-    if let Some((column, literal, op)) =
-        column_literal_predicate(binary.left(), binary.op(), binary.right(), file_schema)
-    {
-        return Some(RowGroupPruningExpr::Atom(RowGroupPruningAtom::Comparison {
-            column_index: column.column_index,
-            op,
-            literal: pruning_literal(literal.value(), &column.data_type)?,
-        }));
-    }
-    let inverted_op = invert_comparison_operator(binary.op())?;
-    let (column, literal, op) = column_literal_predicate(binary.right(), &inverted_op, binary.left(), file_schema)?;
-    Some(RowGroupPruningExpr::Atom(RowGroupPruningAtom::Comparison {
-        column_index: column.column_index,
-        op,
-        literal: pruning_literal(literal.value(), &column.data_type)?,
-    }))
+    let op = column_comparison(*binary.op())?;
+    let (column, literal, op) = match binary.right().downcast_ref::<Literal>() {
+        Some(literal) => (binary.left(), literal, op),
+        None => (binary.right(), binary.left().downcast_ref::<Literal>()?, op.inverted()),
+    };
+    let column = pruning_column(column, file_schema)?;
+    let literal = pruning_literal(literal.value(), &column.data_type);
+    Some(RowGroupPruningExpr::comparison(column.column_index, op, literal))
 }
 
-fn pruning_conjunction(
-    left: &Arc<dyn PhysicalExpr>,
-    right: &Arc<dyn PhysicalExpr>,
+/// `column LIKE 'prefix%'` as the range of strings that start with `prefix`.
+///
+/// Only a case-sensitive pattern of ASCII characters whose one wildcard is the
+/// final `%` has that form. DataFusion plans no escape character other than
+/// `\`, so a prefix without one is literal.
+fn prefix_pattern_predicate(like: &LikeExpr, file_schema: &SchemaRef) -> Option<RowGroupPruningExpr> {
+    if like.negated() || like.case_insensitive() {
+        return None;
+    }
+    let pattern = like.pattern().downcast_ref::<Literal>()?.value().try_as_str()??;
+    let prefix = pattern.strip_suffix('%').filter(|prefix| !prefix.contains(['%', '_', '\\']))?;
+    let upper_bound = ascii_prefix_upper_bound(prefix)?;
+    let column = pruning_column(like.expr(), file_schema)?;
+    let bound = |op, value: &str| {
+        let literal = pruning_literal(&ScalarValue::from(value), &column.data_type);
+        RowGroupPruningExpr::comparison(column.column_index, op, literal)
+    };
+    RowGroupPruningExpr::conjunction(
+        Some(bound(ColumnComparison::GtEq, prefix)),
+        Some(bound(ColumnComparison::Lt, &upper_bound)),
+    )
+}
+
+fn boolean_column_predicate(
+    expr: &Arc<dyn PhysicalExpr>,
+    value: bool,
     file_schema: &SchemaRef,
 ) -> Option<RowGroupPruningExpr> {
-    match (row_group_pruning_expr(left, file_schema), row_group_pruning_expr(right, file_schema)) {
-        (Some(left), Some(right)) => Some(RowGroupPruningExpr::And(Box::new(left), Box::new(right))),
-        (Some(expr), None) | (None, Some(expr)) => Some(expr),
-        (None, None) => None,
-    }
+    let column = pruning_column(expr, file_schema)?;
+    (column.data_type == DataType::Boolean).then(|| {
+        RowGroupPruningExpr::comparison(column.column_index, ColumnComparison::Eq, Some(PruningLiteral::Boolean(value)))
+    })
 }
 
-fn pruning_disjunction(
-    left: &Arc<dyn PhysicalExpr>,
-    right: &Arc<dyn PhysicalExpr>,
-    file_schema: &SchemaRef,
-) -> Option<RowGroupPruningExpr> {
-    let left = row_group_pruning_expr(left, file_schema)?;
-    let right = row_group_pruning_expr(right, file_schema)?;
-    Some(RowGroupPruningExpr::Or(Box::new(left), Box::new(right)))
-}
-
-fn column_literal_predicate<'a>(
-    left: &Arc<dyn PhysicalExpr>,
-    op: &Operator,
-    right: &'a Arc<dyn PhysicalExpr>,
-    file_schema: &SchemaRef,
-) -> Option<(PruningColumn, &'a Literal, Operator)> {
-    let column = pruning_column(left, file_schema)?;
-    let literal = right.downcast_ref::<Literal>()?;
-    if matches!(op, Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq) {
-        Some((column, literal, *op))
-    } else {
-        None
+fn column_comparison(op: Operator) -> Option<ColumnComparison> {
+    match op {
+        Operator::Eq => Some(ColumnComparison::Eq),
+        Operator::NotEq => Some(ColumnComparison::NotEq),
+        Operator::Lt => Some(ColumnComparison::Lt),
+        Operator::LtEq => Some(ColumnComparison::LtEq),
+        Operator::Gt => Some(ColumnComparison::Gt),
+        Operator::GtEq => Some(ColumnComparison::GtEq),
+        _ => None,
     }
 }
 
 fn pruning_column(expr: &Arc<dyn PhysicalExpr>, file_schema: &SchemaRef) -> Option<PruningColumn> {
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
         let column = pruning_column(cast.expr(), file_schema)?;
-        if order_preserving_pruning_cast(&column.data_type, cast.cast_type()) {
+        if value_preserving_pruning_cast(&column.data_type, cast.cast_type()) {
             return Some(PruningColumn { data_type: cast.cast_type().clone(), ..column });
         }
         return None;
@@ -226,148 +213,36 @@ fn pruning_column(expr: &Arc<dyn PhysicalExpr>, file_schema: &SchemaRef) -> Opti
     Some(PruningColumn { column_index, data_type })
 }
 
-fn order_preserving_pruning_cast(source_type: &DataType, target_type: &DataType) -> bool {
-    source_type == target_type
-        || signed_integer_rank(source_type)
-            .zip(signed_integer_rank(target_type))
-            .is_some_and(|(source, target)| source <= target)
-}
-
-fn signed_integer_rank(data_type: &DataType) -> Option<u8> {
-    match data_type {
-        DataType::Int8 => Some(0),
-        DataType::Int16 => Some(1),
-        DataType::Int32 => Some(2),
-        DataType::Int64 => Some(3),
-        _ => None,
-    }
-}
-
-fn invert_comparison_operator(op: &Operator) -> Option<Operator> {
-    match op {
-        Operator::Eq => Some(Operator::Eq),
-        Operator::Lt => Some(Operator::Gt),
-        Operator::LtEq => Some(Operator::GtEq),
-        Operator::Gt => Some(Operator::Lt),
-        Operator::GtEq => Some(Operator::LtEq),
-        _ => None,
-    }
-}
-
 fn pruning_literal(value: &ScalarValue, column_type: &DataType) -> Option<PruningLiteral> {
     match value {
-        ScalarValue::Int8(Some(value)) => Some(PruningLiteral::Int64(i64::from(*value))),
-        ScalarValue::Int16(Some(value)) => Some(PruningLiteral::Int64(i64::from(*value))),
-        ScalarValue::Int32(Some(value)) => Some(PruningLiteral::Int64(i64::from(*value))),
-        ScalarValue::Int64(Some(value)) => Some(PruningLiteral::Int64(*value)),
-        ScalarValue::Date32(Some(value)) => Some(PruningLiteral::Int64(i64::from(*value))),
-        ScalarValue::Date64(Some(value)) => Some(PruningLiteral::Int64(*value)),
-        ScalarValue::TimestampSecond(Some(value), None)
-        | ScalarValue::TimestampMillisecond(Some(value), None)
-        | ScalarValue::TimestampMicrosecond(Some(value), None)
-        | ScalarValue::TimestampNanosecond(Some(value), None) => Some(PruningLiteral::Int64(*value)),
+        ScalarValue::Boolean(Some(value)) => Some(PruningLiteral::Boolean(*value)),
+        ScalarValue::Int8(Some(value)) => Some(PruningLiteral::integer(*value)),
+        ScalarValue::Int16(Some(value)) => Some(PruningLiteral::integer(*value)),
+        ScalarValue::Int32(Some(value)) => Some(PruningLiteral::integer(*value)),
+        ScalarValue::Int64(Some(value)) => Some(PruningLiteral::integer(*value)),
+        ScalarValue::UInt8(Some(value)) => Some(PruningLiteral::integer(*value)),
+        ScalarValue::UInt16(Some(value)) => Some(PruningLiteral::integer(*value)),
+        ScalarValue::UInt32(Some(value)) => Some(PruningLiteral::integer(*value)),
+        ScalarValue::UInt64(Some(value)) => Some(PruningLiteral::integer(*value)),
+        ScalarValue::Decimal32(Some(raw), _, scale) => {
+            Some(PruningLiteral::Exact { raw: (*raw).into(), scale: *scale })
+        },
+        ScalarValue::Decimal64(Some(raw), _, scale) => {
+            Some(PruningLiteral::Exact { raw: (*raw).into(), scale: *scale })
+        },
+        ScalarValue::Decimal128(Some(raw), _, scale) => Some(PruningLiteral::Exact { raw: *raw, scale: *scale }),
+        ScalarValue::Date32(Some(raw)) => Some(PruningLiteral::temporal(*raw, value.data_type())),
+        ScalarValue::Date64(Some(raw)) => Some(PruningLiteral::temporal(*raw, value.data_type())),
+        ScalarValue::TimestampSecond(Some(raw), None)
+        | ScalarValue::TimestampMillisecond(Some(raw), None)
+        | ScalarValue::TimestampMicrosecond(Some(raw), None)
+        | ScalarValue::TimestampNanosecond(Some(raw), None) => Some(PruningLiteral::temporal(*raw, value.data_type())),
         ScalarValue::Float32(Some(value)) => Some(PruningLiteral::Float64(f64::from(*value))),
         ScalarValue::Float64(Some(value)) => Some(PruningLiteral::Float64(*value)),
         ScalarValue::Utf8(Some(value)) | ScalarValue::LargeUtf8(Some(value)) | ScalarValue::Utf8View(Some(value))
             if matches!(column_type, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) =>
         {
             Some(PruningLiteral::Bytes(value.as_bytes().to_vec()))
-        },
-        _ => None,
-    }
-}
-
-fn row_group_may_satisfy_expr(
-    row_group: &RowGroupMetaData,
-    schema: &SchemaDescriptor,
-    expr: &RowGroupPruningExpr,
-) -> Option<bool> {
-    match expr {
-        RowGroupPruningExpr::Atom(atom) => row_group_may_satisfy_atom(row_group, schema, atom),
-        RowGroupPruningExpr::And(left, right) => {
-            let left = row_group_may_satisfy_expr(row_group, schema, left);
-            let right = row_group_may_satisfy_expr(row_group, schema, right);
-            Some(and_may_satisfy(left, right))
-        },
-        RowGroupPruningExpr::Or(left, right) => {
-            let left = row_group_may_satisfy_expr(row_group, schema, left);
-            let right = row_group_may_satisfy_expr(row_group, schema, right);
-            Some(or_may_satisfy(left, right))
-        },
-    }
-}
-
-fn row_group_may_satisfy_atom(
-    row_group: &RowGroupMetaData,
-    schema: &SchemaDescriptor,
-    atom: &RowGroupPruningAtom,
-) -> Option<bool> {
-    match atom {
-        RowGroupPruningAtom::Comparison { column_index, op, literal } => {
-            let column = leaf_column_chunk(row_group, schema, *column_index)?;
-            row_group_may_satisfy_comparison(column, *op, literal)
-        },
-        RowGroupPruningAtom::InList { column_index, literals } => {
-            let column = leaf_column_chunk(row_group, schema, *column_index)?;
-            row_group_may_satisfy_in_list(column, literals)
-        },
-        RowGroupPruningAtom::IsNull { column_index } => {
-            let statistics = leaf_column_statistics(row_group, schema, *column_index)?;
-            is_null_may_satisfy(statistics)
-        },
-        RowGroupPruningAtom::IsNotNull { column_index } => {
-            let statistics = leaf_column_statistics(row_group, schema, *column_index)?;
-            let row_count = u64::try_from(row_group.num_rows()).ok()?;
-            is_not_null_may_satisfy(statistics, row_count)
-        },
-    }
-}
-
-fn row_group_may_satisfy_in_list(column: &ColumnChunkMetaData, literals: &[PruningLiteral]) -> Option<bool> {
-    in_list_may_satisfy(literals, |literal| row_group_may_satisfy_comparison(column, Operator::Eq, literal))
-}
-
-fn row_group_may_satisfy_comparison(
-    column: &ColumnChunkMetaData,
-    op: Operator,
-    literal: &PruningLiteral,
-) -> Option<bool> {
-    let statistics = column.statistics()?;
-    let comparison = range_comparison_from_operator(op);
-    match statistics {
-        // A UInt64 range above `i64::MAX` does not fit the i64 comparison, so the row group is unknown.
-        Statistics::Int32(_) | Statistics::Int64(_) => {
-            let range = integer_statistics_range(column)?;
-            let min = i64::try_from(range.min).ok()?;
-            let max = i64::try_from(range.max).ok()?;
-            let PruningLiteral::Int64(literal) = literal else {
-                return None;
-            };
-            Some(ordered_range_may_satisfy(min, max, comparison, *literal))
-        },
-        Statistics::Float(stats) => {
-            let min = f64::from(*stats.min_opt()?);
-            let max = f64::from(*stats.max_opt()?);
-            let PruningLiteral::Float64(literal) = literal else {
-                return None;
-            };
-            Some(float_range_may_satisfy(min, max, comparison, *literal))
-        },
-        Statistics::Double(stats) => {
-            let min = *stats.min_opt()?;
-            let max = *stats.max_opt()?;
-            let PruningLiteral::Float64(literal) = literal else {
-                return None;
-            };
-            Some(float_range_may_satisfy(min, max, comparison, *literal))
-        },
-        Statistics::ByteArray(stats) => {
-            let min = stats.min_opt()?.data();
-            let max = stats.max_opt()?.data();
-            let PruningLiteral::Bytes(literal) = literal else {
-                return None;
-            };
-            Some(ordered_range_may_satisfy(min, max, comparison, literal.as_slice()))
         },
         _ => None,
     }

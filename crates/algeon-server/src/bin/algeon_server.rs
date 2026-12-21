@@ -227,7 +227,10 @@ async fn serve(mut loaded: LoadedServerConfig) -> Result<(), ServerError> {
         algeon_iceberg::register_iceberg_catalogs(&ctx, &loaded.config)
             .await
             .map_err(|error| ServerError::session("failed to register the Iceberg catalogs", error))?;
-        builder.backend(backend).session_context(Arc::new(ctx))
+        builder
+            .backend(backend)
+            .session_context(Arc::new(ctx))
+            .table_list_refresher(Arc::new(algeon_iceberg::IcebergTableListRefresher))
     };
     #[cfg(not(feature = "iceberg"))]
     if !loaded.config.iceberg_catalogs.is_empty() {
