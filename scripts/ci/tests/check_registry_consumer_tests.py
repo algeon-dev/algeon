@@ -121,6 +121,18 @@ class RegistryConsumerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "loader selected.*librmm.so"):
             consumer.verify_loader("\n".join(loader.splitlines()[:-1]), native, "")
 
+    def test_build_script_rerun_is_found_in_both_cargo_layouts(self):
+        old = "     Running `OUT_DIR=/t/x /t/debug/build/algeon-cuml-sys-1a2b/build-script-build`\n"
+        new = "     Running `OUT_DIR=/t/x /t/debug/build/algeon-cuml-sys/1a2b/out/build_script_build`\n"
+        for ran in (old, new):
+            self.assertTrue(consumer.ran_cuml_build_script(ran))
+        for other in (
+            "     Running `rustc --crate-name build_script_build --out-dir /t/debug/build/algeon-cuml-sys/1a2b/out`\n",
+            new.replace("algeon-cuml-sys", "algeon-cudf-sys"),
+            old.replace("algeon-cuml-sys", "algeon-cudf-sys"),
+        ):
+            self.assertFalse(consumer.ran_cuml_build_script(other))
+
     def test_quickstart_rejects_drift_and_missing_snippet(self):
         fixture = self.output / "fixture"
         (fixture / "src").mkdir(parents=True)
