@@ -148,10 +148,39 @@ the filter, and the source reports the predicate as `pruning_only`.
 
 The cuDF reader applies a predicate to the row groups it has decoded, after
 its statistics and Bloom filters, and planning has already pruned row groups
-by those statistics. A source keeps its reader predicate only when it applies something
+by those statistics. A source keeps its reader predicate when it applies something
 after the predicate: a scan limit, which keeps the first rows the predicate
 admits, or a row count that it emits in place of columns. Dynamic filters
 reach the reader at run time ([Runtime dynamic filters](./gpu-execution.mdx#runtime-dynamic-filters)).
+
+The reader also looks up an equality such as `id = 42` in Bloom filters when
+all these conditions hold.
+
+- Every file is local. cuDF reads the filters one at a time, and on S3 those
+  requests took as long as the column reads they avoided.
+- Every row group in every file has a Bloom filter for the key.
+- The literal, table and file agree on a 32-bit integer, 64-bit integer or string type.
+- The filters hold at least 4 bits per row. A smaller filter was sized for a
+  key that repeats within a row group, and such a key tends to occur in every
+  group.
+- The selected columns store at least 32 bytes per byte of Bloom filter.
+
+The last condition keeps narrow scans on the native filter. A lookup loads
+the filters of every selected row group before it can skip any. This was
+measured on an RTX PRO 6000 with 100 million rows in 100 row groups, 105 MB
+of filters and the file in the page cache:
+
+| Column bytes per filter byte | Native filter | Bloom lookup |
+| ---: | ---: | ---: |
+| 16 | 55 ms | 83 ms |
+| 23 | 73 ms | 85 ms |
+| 28 | 96 ms | 88 ms |
+| 36 | 116 ms | 94 ms |
+| 45 | 144 ms | 91 ms |
+
+With the file on local NVMe and out of the page cache, the 45-byte case fell
+from 1,334 ms to 188 ms. For `id = 42 AND name LIKE '%a%'`, the reader can
+still look up the ID while the filter above the scan checks the full condition.
 
 ### Shared probe inputs {/* #shared-probe-inputs */}
 

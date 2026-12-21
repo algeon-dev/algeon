@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use query_planning::parquet_stats::ascii_prefix_upper_bound;
 
 use super::{
     BinaryExpr, CastExpr, CoalescedLocalParquetFile, Column, ColumnComparison, FileScanConfig, FileSource, FilterExec,
-    InListExpr, IsNotNullExpr, IsNullExpr, Literal, NotExpr, Operator, ParquetSource, PartitionedFile, PhysicalExpr,
-    PruningLiteral, RowGroupPruningExpr, ScalarValue, SchemaRef, filter_on_scan_input, has_only_native_file_extensions,
-    object_parquet_footer, scan_predicate_without_dynamic_filter_hints, validate_pruning_only_parquet_predicate,
-    value_preserving_pruning_cast,
+    InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal, NotExpr, Operator, ParquetSource, PartitionedFile,
+    PhysicalExpr, PruningLiteral, RowGroupPruningExpr, ScalarValue, SchemaRef, filter_on_scan_input,
+    has_only_native_file_extensions, object_parquet_footer, scan_predicate_without_dynamic_filter_hints,
+    validate_pruning_only_parquet_predicate, value_preserving_pruning_cast,
 };
 use crate::native::source::native_physical_file_schema;
 
@@ -116,6 +117,9 @@ fn row_group_pruning_expr(expr: &Arc<dyn PhysicalExpr>, file_schema: &SchemaRef)
         let literals = values.into_iter().map(|value| pruning_literal(value, &column.data_type)).collect();
         return Some(RowGroupPruningExpr::in_list(column.column_index, literals));
     }
+    if let Some(like) = expr.downcast_ref::<LikeExpr>() {
+        return prefix_pattern_predicate(like, file_schema);
+    }
     // DataFusion simplifies `flag = true` to `flag` and `flag = false` to
     // `NOT flag`.
     if let Some(not) = expr.downcast_ref::<NotExpr>() {
@@ -147,6 +151,29 @@ fn row_group_pruning_expr(expr: &Arc<dyn PhysicalExpr>, file_schema: &SchemaRef)
     let column = pruning_column(column, file_schema)?;
     let literal = pruning_literal(literal.value(), &column.data_type);
     Some(RowGroupPruningExpr::comparison(column.column_index, op, literal))
+}
+
+/// `column LIKE 'prefix%'` as the range of strings that start with `prefix`.
+///
+/// Only a case-sensitive pattern of ASCII characters whose one wildcard is the
+/// final `%` has that form. DataFusion plans no escape character other than
+/// `\`, so a prefix without one is literal.
+fn prefix_pattern_predicate(like: &LikeExpr, file_schema: &SchemaRef) -> Option<RowGroupPruningExpr> {
+    if like.negated() || like.case_insensitive() {
+        return None;
+    }
+    let pattern = like.pattern().downcast_ref::<Literal>()?.value().try_as_str()??;
+    let prefix = pattern.strip_suffix('%').filter(|prefix| !prefix.contains(['%', '_', '\\']))?;
+    let upper_bound = ascii_prefix_upper_bound(prefix)?;
+    let column = pruning_column(like.expr(), file_schema)?;
+    let bound = |op, value: &str| {
+        let literal = pruning_literal(&ScalarValue::from(value), &column.data_type);
+        RowGroupPruningExpr::comparison(column.column_index, op, literal)
+    };
+    RowGroupPruningExpr::conjunction(
+        Some(bound(ColumnComparison::GtEq, prefix)),
+        Some(bound(ColumnComparison::Lt, &upper_bound)),
+    )
 }
 
 fn boolean_column_predicate(

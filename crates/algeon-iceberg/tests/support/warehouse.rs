@@ -27,6 +27,7 @@ use datafusion::{
     parquet::{
         arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY, arrow_writer::ArrowWriterOptions},
         file::properties::WriterProperties,
+        schema::types::ColumnPath,
     },
     physical_plan::ExecutionPlan,
     prelude::SessionContext,
@@ -490,6 +491,49 @@ impl Warehouse {
         self.commit_deletes(&deleted, "retry_more_deleted", vec![more]).await;
         let positions = deleted_positions.iter().map(|(_, position)| u32::try_from(*position).unwrap());
         self.vector_twin("retry_dv", file, positions).await;
+    }
+
+    /// One file of four row groups of 256 rows. Group `g` holds ids `g`,
+    /// `g + 4`, and so on, so every group's bounds hold most ids and a Bloom
+    /// filter on `id` tells the groups apart.
+    /// - `bloom`: no deletes.
+    /// - `bloom_position`: a position delete removes id 42.
+    /// - `bloom_equality`: an equality delete removes id 42.
+    pub(crate) async fn bloom_filters(&self) {
+        const GROUPS: i64 = 4;
+        const ROWS_PER_GROUP: i64 = 256;
+        let schema = people_arrow_schema(Some([1, 2, 3]));
+        let id = ColumnPath::from("id");
+        let properties = WriterProperties::builder()
+            .set_column_bloom_filter_enabled(id.clone(), true)
+            .set_column_bloom_filter_fpp(id.clone(), 0.0001)
+            .set_column_bloom_filter_max_ndv(id, ROWS_PER_GROUP as u64)
+            .build();
+        let path = self.local_path("bloom.parquet");
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), Arc::clone(&schema), Some(properties)).unwrap();
+        for group in 0..GROUPS {
+            let ids = (0..ROWS_PER_GROUP).map(|row| group + GROUPS * row).collect::<Vec<_>>();
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(ids.clone())),
+                Arc::new(StringArray::from_iter_values(ids.iter().map(|id| format!("{id:0400}")))),
+                Arc::new(Int32Array::from_iter_values(ids.iter().map(|id| *id as i32))),
+            ];
+            writer.write(&RecordBatch::try_new(Arc::clone(&schema), columns).unwrap()).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        let location = format!("file://{path}");
+        let rows = (GROUPS * ROWS_PER_GROUP) as u64;
+        let file = data_file(&location, fs::metadata(&path).unwrap().len(), rows).build().unwrap();
+        let table = self.create_table("bloom", people_schema(), None, HashMap::new()).await;
+        let table = self.append(&table, vec![file]).await;
+        // Id 42 is row 10 of group 2.
+        let position =
+            self.write_position_deletes("bloom-pos.parquet", &[(location.as_str(), 2 * ROWS_PER_GROUP + 10)]);
+        self.commit_deletes(&table, "bloom_position", vec![position]).await;
+        let equality = self.write_equality_deletes("bloom-eq.parquet", &[1], &[(Some(42), None, None)]);
+        self.commit_deletes(&table, "bloom_equality", vec![equality.build().unwrap()]).await;
     }
 
     /// Files whose footers name the Parquet root group differently, as

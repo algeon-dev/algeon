@@ -22,8 +22,8 @@ Scans can skip entire files, column chunks, row groups or individual rows:
 | --- | --- |
 | Files | Native lowering preserves the file set supplied by DataFusion's scan, including upstream partition pruning. An [Iceberg table](../integration/data-sources.mdx#iceberg-support) reaches lowering as a standard `s3://` Parquet scan, and Iceberg manifest pruning has already reduced its file set. |
 | Column chunks | Projection keeps only columns referenced by downstream operators and predicates. |
-| Row groups | Lowering evaluates footer statistics (min/max and null counts) to prune row groups for supported predicates. Bloom filters apply only inside the cuDF reader, to a predicate the reader evaluates. An `s3://` scan prunes at planning time only when the session [holds its footers](#object-storage-and-libcurl). |
-| Rows | A native filter above the source evaluates the scan's predicate on the decoded rows ([Scan predicates](./native-lowering.mdx#scan-predicates)). The cuDF reader evaluates a predicate for a source with a scan limit or a row count, and the dynamic filters of a running query. |
+| Row groups | Lowering evaluates footer statistics (min/max and null counts) to prune row groups for supported predicates. Bloom filters apply only inside the cuDF reader, to a predicate the reader evaluates, such as an [eligible equality](./native-lowering.mdx#scan-predicates) on a local file. An `s3://` scan prunes at planning time only when the session [holds its footers](#object-storage-and-libcurl). |
+| Rows | A native filter above the source evaluates the scan's predicate on the decoded rows ([Scan predicates](./native-lowering.mdx#scan-predicates)). The cuDF reader evaluates a predicate for a source with a scan limit, a row count or a Bloom lookup, and the dynamic filters of a running query. |
 
 When the cuDF reader evaluates a predicate, its statistics and Bloom
 filters reduce row groups before decompression. Footer pruning of `s3://` sources before admission
@@ -40,6 +40,9 @@ floats, strings, dates and timestamps without a time zone. A decimal literal is
 compared at the scale the file stores, and a literal with no exact form at that
 scale, such as `100.005` against two decimals, keeps the group. Dates and
 timestamps are compared only when the table declares the unit the file stores.
+`code LIKE 'TW%'` and `starts_with(code, 'TW')` compare with the range from
+`'TW'` up to but excluding `'TX'`. The prefix must be plain ASCII without `_`
+or escapes. `ILIKE` and other patterns keep every group.
 The deprecated
 `min` and `max` footer fields are not used for strings, byte-array decimals or
 unsigned integers.

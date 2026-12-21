@@ -5,7 +5,7 @@
 
 use std::{io::Write, path::Path};
 
-use arrow::array::{BooleanArray, Int64Array, UInt64Array};
+use arrow::array::{BooleanArray, Int64Array, StringArray, UInt64Array};
 use bytes::Bytes;
 use datafusion::parquet::{
     arrow::ArrowWriter,
@@ -342,6 +342,53 @@ async fn decimal_bounds_prune_exactly() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// Groups: below `TW%`, a maximum equal to the lower bound, multi-byte
+/// characters after the prefix, a minimum equal to the exclusive upper bound
+/// `TX`, only nulls, and a null with `TWa`.
+async fn prefix_patterns_prune_by_string_bounds() {
+    let dir = unique_temp_dir("algeon-native-runtime-row-group-statistics-prefix");
+    let schema = table_schema(Field::new("code", DataType::Utf8, true));
+    let codes = |values: &[Option<&str>]| -> ArrayRef { Arc::new(StringArray::from(values.to_vec())) };
+    write_table(
+        &dir,
+        "input.parquet",
+        &[
+            row_group(&schema, codes(&[Some("TV9"), Some("TVzz")]), &[1, 2]),
+            row_group(&schema, codes(&[Some("SZ"), Some("TW")]), &[3, 4]),
+            row_group(&schema, codes(&[Some("TW台北"), Some("TW高雄")]), &[5, 6]),
+            row_group(&schema, codes(&[Some("TX"), Some("TY")]), &[7, 8]),
+            row_group(&schema, codes(&[None, None]), &[9, 10]),
+            row_group(&schema, codes(&[None, Some("TWa")]), &[11, 12]),
+        ],
+    );
+
+    assert_cases(
+        &dir,
+        6,
+        &[
+            Case {
+                sql: "SELECT COUNT(*) AS n, SUM(v) AS s FROM bench WHERE code LIKE 'TW%'",
+                rows: &[&["4", "27"]],
+                selected_row_groups: Some(3),
+            },
+            Case {
+                sql: "SELECT COUNT(*) AS n FROM bench WHERE code LIKE 'ZZ%'",
+                rows: &[&["0"]],
+                selected_row_groups: Some(0),
+            },
+            // The pattern is not a prefix range, so every group stays.
+            Case {
+                sql: "SELECT COUNT(*) AS n, SUM(v) AS s FROM bench WHERE code NOT LIKE 'TW%'",
+                rows: &[&["5", "21"]],
+                selected_row_groups: None,
+            },
+        ],
+    )
+    .await;
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn block_on(case: impl std::future::Future<Output = ()>) {
     TestRuntimeBuilder::new_current_thread().enable_all().build().expect("case runtime").block_on(case)
 }
@@ -358,5 +405,6 @@ fn row_group_statistics_cases() {
         ("boolean_column_predicates_prune_by_bounds", || block_on(boolean_column_predicates_prune_by_bounds())),
         ("unsigned_bounds_above_i64_max_prune_exactly", || block_on(unsigned_bounds_above_i64_max_prune_exactly())),
         ("decimal_bounds_prune_exactly", || block_on(decimal_bounds_prune_exactly())),
+        ("prefix_patterns_prune_by_string_bounds", || block_on(prefix_patterns_prune_by_string_bounds())),
     ]);
 }

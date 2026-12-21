@@ -1783,9 +1783,11 @@ pub query_planning::parquet_stats::I64StatisticsRange::min: i64
 pub struct query_planning::parquet_stats::IntegerStatisticsRange
 pub query_planning::parquet_stats::IntegerStatisticsRange::max: i128
 pub query_planning::parquet_stats::IntegerStatisticsRange::min: i128
+pub fn query_planning::parquet_stats::ascii_prefix_upper_bound(&str) -> core::option::Option<alloc::string::String>
 pub fn query_planning::parquet_stats::integer_statistics_range(&parquet::file::metadata::ColumnChunkMetaData) -> core::option::Option<query_planning::parquet_stats::IntegerStatisticsRange>
 pub fn query_planning::parquet_stats::leaf_column_chunk<'a>(&'a parquet::file::metadata::RowGroupMetaData, &parquet::schema::types::SchemaDescriptor, usize) -> core::option::Option<&'a parquet::file::metadata::ColumnChunkMetaData>
 pub fn query_planning::parquet_stats::leaf_column_statistics<'a>(&'a parquet::file::metadata::RowGroupMetaData, &parquet::schema::types::SchemaDescriptor, usize) -> core::option::Option<&'a parquet::file::statistics::Statistics>
+pub fn query_planning::parquet_stats::root_column_bloom_filter_bytes(&parquet::file::metadata::ParquetMetaData, usize, &arrow_schema::datatype::DataType) -> core::option::Option<alloc::vec::Vec<u64>>
 pub fn query_planning::parquet_stats::row_group_column_bytes(&parquet::file::metadata::RowGroupMetaData, &alloc::collections::btree::set::BTreeSet<usize>, query_planning::parquet_stats::ColumnByteKind) -> core::option::Option<u64>
 pub fn query_planning::parquet_stats::row_group_i64_range_for_root_column(&parquet::file::metadata::RowGroupMetaData, &parquet::schema::types::SchemaDescriptor, usize) -> core::option::Option<query_planning::parquet_stats::I64StatisticsRange>
 pub fn query_planning::parquet_stats::row_group_null_counts_for_root_column(&parquet::file::metadata::ParquetMetaData, usize) -> core::option::Option<alloc::vec::Vec<core::option::Option<u64>>>
@@ -3472,6 +3474,7 @@ pub fn query_planning::source::LiteralBatchSource::new(arrow_schema::schema::Sch
 pub fn query_planning::source::LiteralBatchSource::placeholder_row() -> Self
 pub fn query_planning::source::LiteralBatchSource::row_count(&self) -> usize
 pub struct query_planning::source::LocalParquetFile
+pub query_planning::source::LocalParquetFile::bloom_filter_bytes: alloc::collections::btree::map::BTreeMap<usize, alloc::vec::Vec<u64>>
 pub query_planning::source::LocalParquetFile::excluded_rows: core::option::Option<query_planning::source::ExcludedRows>
 pub query_planning::source::LocalParquetFile::file_size_bytes: core::option::Option<u64>
 pub query_planning::source::LocalParquetFile::graph_vertex_upper_bound: core::option::Option<u64>
@@ -3497,6 +3500,7 @@ pub fn query_planning::source::LocalParquetFile::new(impl core::convert::Into<st
 pub fn query_planning::source::LocalParquetFile::object_store_uri(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, alloc::string::String>
 pub fn query_planning::source::LocalParquetFile::selected_or_all_row_groups(&self, usize) -> alloc::vec::Vec<usize>
 pub fn query_planning::source::LocalParquetFile::selected_row_group_count(&self) -> usize
+pub fn query_planning::source::LocalParquetFile::with_bloom_filter_bytes(self, usize, alloc::vec::Vec<u64>) -> Self
 pub fn query_planning::source::LocalParquetFile::with_excluded_rows(self, query_planning::source::ExcludedRows) -> Self
 pub fn query_planning::source::LocalParquetFile::with_file_size_bytes(self, u64) -> Self
 pub fn query_planning::source::LocalParquetFile::with_graph_simple_directed_edge_topology(self, query_planning::source::GraphSimpleDirectedEdgeTopology) -> Self

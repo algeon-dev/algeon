@@ -1,4 +1,4 @@
-//! Manifest pruning of timestamp, decimal, `IN` and `LIKE` filters: the
+//! Manifest pruning of timestamp, decimal, `IN`, `LIKE` and `starts_with` filters: the
 //! provider plans the data files that Iceberg's own `plan_files` keeps for
 //! an equivalent hand-written predicate, and no matching row is lost.
 
@@ -173,6 +173,7 @@ async fn timestamp_decimal_in_and_like_filters_plan_the_files_of_an_independent_
             vec![1, 11],
         ),
         ("code LIKE 'ban%'", Reference::new("code").starts_with(Datum::string("ban")), vec![11, 12]),
+        ("starts_with(code, 'ban')", Reference::new("code").starts_with(Datum::string("ban")), vec![11, 12]),
         // Every value of the 2024-01-03 file starts with `c`.
         ("code NOT LIKE 'c%'", Reference::new("code").not_starts_with(Datum::string("c")), vec![1, 2, 11, 12, 31, 32]),
     ];

@@ -36,6 +36,11 @@ path = "src/bin/query_parquet.rs"
 test = false
 
 [[bin]]
+name = "scan_pruning"
+path = "src/bin/scan_pruning.rs"
+test = false
+
+[[bin]]
 name = "graph_pagerank"
 path = "src/bin/graph_pagerank.rs"
 required-features = ["cugraph"]

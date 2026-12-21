@@ -253,7 +253,7 @@ query a new table by name before it appears in the listings.
 
 Filters on a top-level column prune manifests and data files through Iceberg
 predicates: comparisons and `IN` lists with literals, `IS [NOT] NULL` and
-`LIKE 'prefix%'`. Literals convert for boolean, integer, floating-point,
+`LIKE 'prefix%'` or `starts_with(column, 'prefix')`. Literals convert for boolean, integer, floating-point,
 string, date, decimal and microsecond timestamp columns, with or without a
 time zone. Every filter still applies to the rows. For each file the provider
 resolves top-level columns by Parquet field id. Only files without ids use `schema.name-mapping.default`. Renaming

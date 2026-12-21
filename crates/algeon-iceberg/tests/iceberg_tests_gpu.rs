@@ -12,6 +12,7 @@ use algeon::{
     backend::{GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership},
     error::{ErrorCode, QueryFailure},
     native_exec::{NativeExecutionConfig, SourceChunking, below_native_admission},
+    native_report::NativeDataFusionExecutionMetrics,
     planner::GpuExecutionMode,
 };
 use datafusion::{
@@ -509,6 +510,41 @@ async fn batched_reads_keep_writer_schemas_and_sequence_numbers_apart() {
         let sum = batches[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
         let rows = batches[0].column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
         assert_eq!((sum, rows), expected, "{sql}");
+    }
+    backend.close_and_wait(Duration::from_secs(10)).unwrap();
+}
+
+/// The reader looks `id` up in the Bloom filters of a table without position
+/// deletes. Position deletes count physical rows, so that scan filters after
+/// them. Either way the deleted id is gone and its neighbor is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bloom_filter_lookups_keep_deletes() {
+    let warehouse = Warehouse::new().await;
+    warehouse.bloom_filters().await;
+    let (backend, ctx) = session(GpuExecutionMode::NativeRequired);
+    warehouse.register(&ctx).await;
+    for (table, id, rows, after_bloom_filter) in [
+        ("bloom", 42, 1, Some(1)),
+        ("bloom", 5000, 0, None),
+        ("bloom_position", 42, 0, None),
+        ("bloom_position", 46, 1, None),
+        ("bloom_equality", 42, 0, Some(1)),
+        ("bloom_equality", 46, 1, Some(1)),
+    ] {
+        let sql = format!("SELECT id, name FROM iceberg.ns.{table} WHERE id = {id}");
+        let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
+        let plan = attempt.plan_sql(&ctx, &sql).await.unwrap();
+        let batches =
+            attempt.execute_physical_plan(Arc::clone(&plan), &ctx).unwrap().try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(attempt.completion().await.disposition, AttemptDisposition::Native, "{sql}");
+        let ids = batches.iter().flat_map(|batch| {
+            batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().iter().map(Option::unwrap)
+        });
+        assert_eq!(ids.collect::<Vec<_>>(), vec![id; rows], "{sql}");
+        let metrics = below_native_admission(&plan).metrics().unwrap();
+        let reads = NativeDataFusionExecutionMetrics::from_metrics(&metrics).source_read_runtime_rows;
+        let after = reads.iter().find_map(|read| read.parquet_row_groups_after_bloom_filter);
+        assert_eq!(after, after_bloom_filter, "{sql}: {reads:?}");
     }
     backend.close_and_wait(Duration::from_secs(10)).unwrap();
 }

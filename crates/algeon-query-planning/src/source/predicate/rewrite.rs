@@ -2,7 +2,10 @@
 
 use arrow::datatypes::DataType;
 
-use crate::expr::{BinaryOp, Expr, LiteralValue};
+use crate::{
+    expr::{BinaryOp, Expr, LiteralValue},
+    parquet_stats::ascii_prefix_upper_bound,
+};
 
 pub(in crate::source) fn rewrite_fixed_prefix_substring_reader_predicate(expr: &Expr) -> Option<Expr> {
     match expr {
@@ -70,7 +73,7 @@ fn fixed_ascii_prefix_literal(expr: &Expr, length: usize) -> Option<&str> {
 }
 
 fn fixed_ascii_prefix_range(column: Expr, prefix: &str) -> Option<Expr> {
-    let upper = ascii_prefix_successor(prefix)?;
+    let upper = ascii_prefix_upper_bound(prefix)?;
     let lower_bound = Expr::binary_with_output_type(
         column.clone(),
         BinaryOp::GtEq,
@@ -84,14 +87,4 @@ fn fixed_ascii_prefix_range(column: Expr, prefix: &str) -> Option<Expr> {
         DataType::Boolean,
     );
     Some(Expr::binary_with_output_type(lower_bound, BinaryOp::And, upper_bound, DataType::Boolean))
-}
-
-fn ascii_prefix_successor(prefix: &str) -> Option<String> {
-    let mut bytes = prefix.as_bytes().to_vec();
-    let last = bytes.last_mut()?;
-    if !last.is_ascii() || *last == 0x7f {
-        return None;
-    }
-    *last += 1;
-    String::from_utf8(bytes).ok()
 }

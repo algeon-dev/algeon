@@ -1,5 +1,6 @@
 use arrow::array::{
-    ArrayRef, BooleanArray, Decimal128Array, Int64Array, TimestampMicrosecondArray, UInt32Array, UInt64Array,
+    ArrayRef, BooleanArray, Decimal128Array, Int64Array, StringArray, TimestampMicrosecondArray, UInt32Array,
+    UInt64Array,
 };
 use cudf::testing;
 use tokio::runtime::Builder as TestRuntimeBuilder;
@@ -511,6 +512,43 @@ async fn decimal_predicates_prune_with_exact_bounds() {
         )
         .await;
     }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn prefix_patterns_prune_row_groups_by_string_bounds() {
+    let dir = unique_temp_dir("algeon-datafusion-native-lowering-prefix-pruning");
+    let path = dir.join("input.parquet");
+    let groups = [
+        vec![Some("TV9"), Some("TVzz")],
+        // The maximum equals the lower bound of `TW%`.
+        vec![Some("SZ"), Some("TW")],
+        // Multi-byte characters follow the prefix.
+        vec![Some("TW台北"), Some("TW高雄")],
+        // The minimum equals the exclusive upper bound `TX`.
+        vec![Some("TX"), Some("TY")],
+        vec![None, None],
+        vec![None, Some("TWa")],
+    ];
+    write_column_row_groups(&path, "code", &groups.map(|code| Arc::new(StringArray::from(code)) as ArrayRef));
+
+    assert_selected_row_groups(
+        &path,
+        &[
+            ("code LIKE 'TW%'", Some(&[1, 2, 5])),
+            ("starts_with(code, 'TW')", Some(&[1, 2, 5])),
+            ("code LIKE 'ZZ%'", Some(&[])),
+            ("code LIKE 'T%'", Some(&[0, 1, 2, 3, 5])),
+            // These patterns keep every group.
+            ("code NOT LIKE 'TW%'", None),
+            ("code LIKE 'T%W%'", None),
+            ("code LIKE 'T_%'", None),
+            ("code LIKE 'TW\\_%'", None),
+            ("code LIKE '台%'", None),
+        ],
+    )
+    .await;
 
     fs::remove_dir_all(dir).unwrap();
 }

@@ -111,6 +111,63 @@ fn placement_leaves_the_reader_predicate_of_a_source_with_a_scan_limit() {
     assert!(!placed.nodes().iter().any(|node| matches!(node.kind, PlanNode::Filter(_))));
 }
 
+/// The reader keeps `key = 5` only when every file is local and has Bloom filters of `key`
+/// and the selected row groups hold at least 32 read bytes per filter byte and
+/// 4 filter bits per row.
+/// Ranges, conjunctions and a literal of another type leave the source.
+#[test]
+fn placement_leaves_an_equality_the_reader_can_look_up_in_bloom_filters() {
+    let key_at_least = |value| Expr::binary(Expr::column("key"), BinaryOp::GtEq, Expr::literal(value));
+    let reversed = Expr::binary(Expr::literal(LiteralValue::Int32(5)), BinaryOp::Eq, Expr::column("key"));
+    let wide = Expr::binary(Expr::column("key"), BinaryOp::Eq, Expr::literal(LiteralValue::Int64(5)));
+    let both = Expr::binary(key_equals(5), BinaryOp::And, key_at_least(LiteralValue::Int32(0)));
+    // Two row groups with filters of 100 bytes each on one column.
+    let with_filters = |file: LocalParquetFile, filtered_column: usize, read_bytes: [u64; 2]| {
+        file.with_row_group_bytes(read_bytes.to_vec())
+            .with_row_group_rows(vec![200, 200])
+            .with_bloom_filter_bytes(filtered_column, vec![100, 100])
+    };
+    let file =
+        |filtered_column, read_bytes| with_filters(LocalParquetFile::new("fact.parquet"), filtered_column, read_bytes);
+    let enough = || file(0, [3200, 3200]);
+    let on_s3 =
+        || with_filters(LocalParquetFile::object_store_uri("s3://bucket/fact.parquet").unwrap(), 0, [3200, 3200]);
+    let without_filter =
+        || LocalParquetFile::new("plain.parquet").with_row_group_bytes(vec![3200]).with_row_group_rows(vec![200]);
+    let cases = [
+        ("one file", key_equals(5), vec![enough()], true),
+        ("literal first", reversed, vec![enough()], true),
+        ("large and small file", key_equals(5), vec![file(0, [9000, 9000]), file(0, [100, 100])], true),
+        ("one byte short", key_equals(5), vec![file(0, [3200, 3199])], false),
+        ("too few bytes in the selection", key_equals(5), vec![file(0, [100, 9000]).with_row_groups(vec![0])], false),
+        ("enough bytes in the selection", key_equals(5), vec![file(0, [100, 9000]).with_row_groups(vec![1])], true),
+        ("filter for a repeated key", key_equals(5), vec![enough().with_row_group_rows(vec![200, 201])], false),
+        ("no row group selected", key_equals(5), vec![enough().with_row_groups(vec![])], false),
+        ("one file without the filter", key_equals(5), vec![enough(), without_filter()], false),
+        ("file on S3", key_equals(5), vec![on_s3()], false),
+        ("one of two files on S3", key_equals(5), vec![enough(), on_s3()], false),
+        ("filter of another column", key_equals(5), vec![file(1, [3200, 3200])], false),
+        ("range", key_at_least(LiteralValue::Int32(5)), vec![enough()], false),
+        ("conjunction", both, vec![enough()], false),
+        ("wider literal", wide, vec![enough()], false),
+    ];
+    for (name, predicate, files, stays) in cases {
+        let columns = vec!["key".to_string(), "value".to_string()];
+        let source = LocalParquetSource::from_files(files, schema(&["key", "value"]), columns)
+            .with_reader_predicate(predicate.clone());
+        let mut builder = QueryPlanBuilder::new();
+        let source = builder.add_source(SourceNode::LocalParquet(source));
+        let plan = builder.finish_gpu_resident(source).unwrap();
+
+        let placed = optimize(plan, &placement_only());
+
+        let [(_, source)] = local_sources(&placed)[..] else { panic!("one source: {placed:?}") };
+        assert_eq!(source.reader_predicate, stays.then_some(predicate), "{name}");
+        let disposition = if stays { PredicateDisposition::ReaderPushdown } else { PredicateDisposition::PruningOnly };
+        assert_eq!(source.diagnostics.predicate_disposition, disposition, "{name}");
+    }
+}
+
 #[test]
 fn placement_emits_a_column_only_the_predicate_reads_and_restores_the_source_output() {
     let SourceNode::LocalParquet(source) =
