@@ -3,21 +3,25 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use algeon::{
-    error::{ErrorCode, Result},
+    error::{Error, ErrorCode, Result},
     native_exec::S3SourceStorageProfile,
     server::{
         ServerIcebergCatalogConfig, ServerIcebergCatalogKind, ServerIcebergGlueCatalogConfig, ServerIcebergRestAuth,
-        ServerIcebergRestCatalogConfig,
+        ServerIcebergRestCatalogConfig, TableListRefresher,
     },
 };
 use async_trait::async_trait;
 use datafusion::{
     catalog::{CatalogProvider, SchemaProvider, TableProvider},
     common::{DataFusionError, Result as DataFusionResult},
+    datasource::TableType,
 };
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
 use iceberg_catalog_glue::{
@@ -121,10 +125,11 @@ fn glue_properties(glue: &ServerIcebergGlueCatalogConfig) -> HashMap<String, Str
 /// A DataFusion catalog over one Iceberg catalog, with one schema per
 /// top-level namespace.
 ///
-/// Namespaces and table names are listed once, when the provider is built;
-/// nested namespaces are not listed. [`SchemaProvider::table`] loads the
-/// table from the catalog on every call, so a table created later is
-/// queryable by name although it is missing from the listing.
+/// Namespaces are listed once, when the provider is built, and nested
+/// namespaces are not listed. Table names are listed then and again by each
+/// [`IcebergSchemaProvider::refresh_table_names`]. [`SchemaProvider::table`]
+/// loads the table from the catalog on every call, so a table created later
+/// is queryable by name before a refresh lists it.
 #[derive(Debug)]
 pub struct IcebergCatalogProvider {
     schemas: HashMap<String, Arc<IcebergSchemaProvider>>,
@@ -144,18 +149,18 @@ impl IcebergCatalogProvider {
     /// Lists the namespaces and tables of a connected `catalog`. `storage`
     /// is the S3 storage the session reads data files with.
     pub async fn try_new(catalog: Arc<dyn Catalog>, storage: Option<S3SourceStorageProfile>) -> Result<Self> {
-        let list_error = |source| iceberg_error(LIST_OPERATION, "failed to list the Iceberg catalog", source);
         let namespaces = catalog.list_namespaces(None).await.map_err(list_error)?;
         let mut schemas = HashMap::new();
         for namespace in namespaces {
             let [name] = namespace.as_ref().as_slice() else {
                 continue;
             };
-            let tables = catalog.list_tables(&namespace).await.map_err(list_error)?;
+            let names = list_table_names(catalog.as_ref(), &namespace).await?;
             let schema = IcebergSchemaProvider {
                 catalog: Arc::clone(&catalog),
                 namespace: namespace.clone(),
-                table_names: tables.into_iter().map(|table| table.name().to_string()).collect(),
+                listing: Mutex::new(TableListing { refresh: 0, names }),
+                refreshes: AtomicU64::new(0),
                 storage: storage.clone(),
                 cached_tables: Mutex::new(HashMap::new()),
             };
@@ -163,6 +168,15 @@ impl IcebergCatalogProvider {
         }
         Ok(Self { schemas })
     }
+}
+
+fn list_error(source: iceberg::Error) -> Error {
+    iceberg_error(LIST_OPERATION, "failed to list the Iceberg catalog", source)
+}
+
+async fn list_table_names(catalog: &dyn Catalog, namespace: &NamespaceIdent) -> Result<Vec<String>> {
+    let tables = catalog.list_tables(namespace).await.map_err(list_error)?;
+    Ok(tables.into_iter().map(|table| table.name().to_string()).collect())
 }
 
 impl CatalogProvider for IcebergCatalogProvider {
@@ -177,11 +191,20 @@ impl CatalogProvider for IcebergCatalogProvider {
     }
 }
 
+/// The table names of one namespace, replaced as a whole.
+struct TableListing {
+    /// The refresh that listed `names`, 0 for the listing at construction.
+    refresh: u64,
+    names: Vec<String>,
+}
+
 /// One Iceberg namespace as a DataFusion schema.
 pub struct IcebergSchemaProvider {
     catalog: Arc<dyn Catalog>,
     namespace: NamespaceIdent,
-    table_names: Vec<String>,
+    listing: Mutex<TableListing>,
+    /// Refreshes started so far. Numbers them in the order they were started.
+    refreshes: AtomicU64,
     storage: Option<S3SourceStorageProfile>,
     /// Last loaded provider per table, reused while the catalog returns the
     /// same metadata and snapshot so Iceberg's per-table manifest cache
@@ -189,11 +212,49 @@ pub struct IcebergSchemaProvider {
     cached_tables: Mutex<HashMap<String, Arc<IcebergTableProvider>>>,
 }
 
+impl IcebergSchemaProvider {
+    /// Lists the namespace's tables again and replaces the names
+    /// [`SchemaProvider::table_names`] returns.
+    ///
+    /// A namespace the catalog no longer has lists no tables. Any other
+    /// failure keeps the current names. When refreshes overlap, the names
+    /// of the one started last stay, whichever finishes last. Tables already
+    /// resolved for a query are unaffected.
+    pub async fn refresh_table_names(&self) -> Result<()> {
+        let refresh = self.refreshes.fetch_add(1, Ordering::Relaxed) + 1;
+        let names = match list_table_names(self.catalog.as_ref(), &self.namespace).await {
+            Ok(names) => names,
+            Err(error) if error.code() == ErrorCode::ObjectNotFound => Vec::new(),
+            Err(error) => return Err(error.with_fact("namespace", &self.namespace)),
+        };
+        let mut listing = self.listing.lock().unwrap_or_else(PoisonError::into_inner);
+        if refresh > listing.refresh {
+            *listing = TableListing { refresh, names };
+        }
+        Ok(())
+    }
+}
+
+/// Refreshes the table names of [`IcebergSchemaProvider`] schemas when the
+/// Flight SQL server answers `GetTables`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct IcebergTableListRefresher;
+
+#[async_trait]
+impl TableListRefresher for IcebergTableListRefresher {
+    async fn refresh(&self, schema: &dyn SchemaProvider) -> Result<()> {
+        match schema.downcast_ref::<IcebergSchemaProvider>() {
+            Some(schema) => schema.refresh_table_names().await,
+            None => Ok(()),
+        }
+    }
+}
+
 impl fmt::Debug for IcebergSchemaProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IcebergSchemaProvider")
             .field("namespace", &self.namespace)
-            .field("table_names", &self.table_names)
+            .field("table_names", &self.table_names())
             .finish_non_exhaustive()
     }
 }
@@ -201,7 +262,7 @@ impl fmt::Debug for IcebergSchemaProvider {
 #[async_trait]
 impl SchemaProvider for IcebergSchemaProvider {
     fn table_names(&self) -> Vec<String> {
-        self.table_names.clone()
+        self.listing.lock().unwrap_or_else(PoisonError::into_inner).names.clone()
     }
 
     async fn table(&self, name: &str) -> DataFusionResult<Option<Arc<dyn TableProvider>>> {
@@ -232,7 +293,15 @@ impl SchemaProvider for IcebergSchemaProvider {
         Ok(Some(provider as Arc<dyn TableProvider>))
     }
 
+    /// Answers for listed names without loading each table's metadata.
+    async fn table_type(&self, name: &str) -> DataFusionResult<Option<TableType>> {
+        if self.table_exist(name) {
+            return Ok(Some(TableType::Base));
+        }
+        Ok(self.table(name).await?.map(|table| table.table_type()))
+    }
+
     fn table_exist(&self, name: &str) -> bool {
-        self.table_names.iter().any(|table| table == name)
+        self.listing.lock().unwrap_or_else(PoisonError::into_inner).names.iter().any(|table| table == name)
     }
 }

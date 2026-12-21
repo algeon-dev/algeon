@@ -11,6 +11,11 @@ use super::{
     RuntimeObservationConfig, Schema, SessionContext, Status, adapter_error_status,
     arrow_flight_error_to_status_for_operation, datafusion_error_to_status_for_operation, table_type_to_flight_sql,
 };
+use crate::server::{
+    TableListRefresher,
+    config::{ServerConfig, ServerObservabilityConfig},
+    io_lifecycle::ServerIoLifecycle,
+};
 #[cfg(test)]
 use crate::server::{
     auth::{AuthMode, TokenStore},
@@ -18,10 +23,6 @@ use crate::server::{
         GpuBackend, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy,
     },
     native_exec::{NativeExecutionConfig, SourceChunking},
-};
-use crate::server::{
-    config::{ServerConfig, ServerObservabilityConfig},
-    io_lifecycle::ServerIoLifecycle,
 };
 
 pub struct DatafusionAlgeonFlightSqlService {
@@ -51,6 +52,8 @@ pub struct DatafusionAlgeonFlightSqlService {
     /// Flight/application-layer bearer-token validator. The underlying token
     /// store is shared with the handshake path and never reaches GPU control.
     pub(super) auth: AuthInterceptor,
+    /// Updates external catalogs' table names before `GetTables` reads them.
+    table_list_refresher: Option<Arc<dyn TableListRefresher>>,
 }
 
 impl DatafusionAlgeonFlightSqlService {
@@ -155,7 +158,13 @@ impl DatafusionAlgeonFlightSqlService {
             statement_ticket_ttl,
             shutdown_token: CancellationToken::new(),
             auth,
+            table_list_refresher: None,
         }
+    }
+
+    pub(crate) fn with_table_list_refresher(mut self, refresher: Option<Arc<dyn TableListRefresher>>) -> Self {
+        self.table_list_refresher = refresher;
+        self
     }
 
     pub(crate) fn with_server_config_diagnostics(
@@ -210,6 +219,23 @@ impl DatafusionAlgeonFlightSqlService {
                 let Some(schema_provider) = catalog.schema(&schema_name) else {
                     continue;
                 };
+                if let Some(refresher) = &self.table_list_refresher
+                    && let Err(error) = refresher.refresh(schema_provider.as_ref()).await
+                {
+                    let diagnostics = ErrorLogDiagnostics::from_error(&error);
+                    tracing::warn!(
+                        catalog = %catalog_name,
+                        schema = %schema_name,
+                        error_code = error.code().as_str(),
+                        error_kind = error.kind().as_str(),
+                        error_status = error.status().as_str(),
+                        error_operation = error.operation(),
+                        error_message = error.message(),
+                        error_cause = diagnostics.cause().filter(|cause| *cause != error.message()),
+                        error_diagnostics_truncated = diagnostics.truncated().then_some(true),
+                        "failed to refresh table names for Flight SQL GetTables; using the last names listed"
+                    );
+                }
                 for table_name in schema_provider.table_names() {
                     if !filters.table_name_matches(&table_name) {
                         continue;

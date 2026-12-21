@@ -8,11 +8,11 @@
 //! credentials a catalog returns.
 //!
 //! Scans apply Parquet position deletes, V3 Puffin deletion vectors and
-//! equality deletes on top-level `int`, `long` and `string` keys, widen
-//! compatible numeric columns, and supply missing top-level values from
-//! identity partitions or initial defaults. Unsupported delete forms and
-//! ambiguous column bindings fail with `unsupported_table_feature` in every
-//! execution mode.
+//! equality deletes on top-level `boolean`, `int`, `long`, `date` and
+//! `string` keys, widen compatible numeric columns, and supply missing
+//! top-level values from identity partitions or initial defaults. Unsupported
+//! delete forms and ambiguous column bindings fail with
+//! `unsupported_table_feature` in every execution mode.
 
 mod binding;
 mod catalog;
@@ -31,7 +31,7 @@ use algeon::{
 use datafusion::prelude::SessionContext;
 
 pub use crate::{
-    catalog::{IcebergCatalogProvider, IcebergSchemaProvider, connect_catalog},
+    catalog::{IcebergCatalogProvider, IcebergSchemaProvider, IcebergTableListRefresher, connect_catalog},
     table::IcebergTableProvider,
 };
 
@@ -43,6 +43,9 @@ pub use crate::{
 /// failure is returned and leaves the catalogs registered before it in
 /// place. A name the session already holds, such as its default catalog,
 /// fails with `invalid_configuration` instead of replacing that catalog.
+///
+/// Pass [`IcebergTableListRefresher`] to the Flight SQL server builder so that
+/// `GetTables` lists the tables the catalog holds at the time of the request.
 pub async fn register_iceberg_catalogs(ctx: &SessionContext, config: &ServerConfig) -> Result<()> {
     for options in &config.iceberg_catalogs {
         if ctx.catalog(&options.name).is_some() {

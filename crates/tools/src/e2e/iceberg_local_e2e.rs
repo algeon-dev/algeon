@@ -6,7 +6,8 @@
 //! the same catalog connections the server makes, starts the Flight SQL
 //! server in process the way the `algeon_server` launcher does with the
 //! `iceberg` feature, and checks the catalogs through a Flight SQL client:
-//! the catalog, namespace and table listings, a native aggregate over a
+//! the catalog, namespace and table listings, tables created and dropped
+//! behind the running server, a native aggregate over a
 //! REST table and a Glue table, metadata-only schema changes and the
 //! visible rows of a snapshot with a position-delete file. The runner removes
 //! every namespace, table and object it wrote.
@@ -31,7 +32,7 @@ use algeon::{
         build_session_context_with_backend,
     },
 };
-use algeon_iceberg::{connect_catalog, register_iceberg_catalogs};
+use algeon_iceberg::{IcebergTableListRefresher, connect_catalog, register_iceberg_catalogs};
 use arrow::{
     array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray},
     compute::{cast, concat_batches},
@@ -81,6 +82,8 @@ const REST_CATALOG: &str = "rest";
 const GLUE_CATALOG: &str = "glue";
 const TABLE: &str = "events";
 const DELETES_TABLE: &str = "events_with_deletes";
+/// Created and dropped while the server runs.
+const CREATED_TABLE: &str = "created_later";
 const GROUPS: i64 = 7;
 /// Ids of the two data files of the REST table.
 const REST_FILES: [std::ops::Range<i64>; 2] = [0..1_000, 1_000..2_500];
@@ -122,7 +125,7 @@ pub async fn run(args: Vec<String>) -> E2eResult<()> {
         {
             let mut config = config.clone();
             config.native_optimizer_config = config.native_optimizer_config.with_execution_mode(mode);
-            serve_and_check(config, &namespace, rest.as_ref()).await?;
+            serve_and_check(config, &namespace, rest.as_ref(), glue.as_ref()).await?;
         }
         E2eResult::Ok(())
     }
@@ -379,7 +382,12 @@ async fn remove(written: Written) -> E2eResult<()> {
 /// Builds the server as the launcher does: the backend and shared session
 /// from `config`, the Iceberg catalogs registered on that session, then the
 /// Flight SQL server around both.
-async fn serve_and_check(config: ServerConfig, namespace: &str, rest: &dyn Catalog) -> E2eResult<()> {
+async fn serve_and_check(
+    config: ServerConfig,
+    namespace: &str,
+    rest: &dyn Catalog,
+    glue: &dyn Catalog,
+) -> E2eResult<()> {
     let mode = config.native_optimizer_config.execution_mode();
     let backend = backend_from_server_config(&config)?;
     let ctx = build_session_context_with_backend(&config, &backend).await?;
@@ -391,12 +399,13 @@ async fn serve_and_check(config: ServerConfig, namespace: &str, rest: &dyn Catal
         .config(config)
         .backend(backend)
         .session_context(Arc::new(ctx))
+        .table_list_refresher(Arc::new(IcebergTableListRefresher))
         .listener(listener)
         .shutdown(ServerShutdown::Token(shutdown.clone()))
         .build()
         .await?;
     let serving = tokio::spawn(server.serve());
-    let checks = check_server(addr, namespace, rest, mode).await;
+    let checks = check_server(addr, namespace, rest, glue, mode).await;
     shutdown.cancel();
     let served = serving.await?;
     checks?;
@@ -404,7 +413,13 @@ async fn serve_and_check(config: ServerConfig, namespace: &str, rest: &dyn Catal
     Ok(())
 }
 
-async fn check_server(addr: SocketAddr, namespace: &str, rest: &dyn Catalog, mode: GpuExecutionMode) -> E2eResult<()> {
+async fn check_server(
+    addr: SocketAddr,
+    namespace: &str,
+    rest: &dyn Catalog,
+    glue: &dyn Catalog,
+    mode: GpuExecutionMode,
+) -> E2eResult<()> {
     let url = format!("http://{addr}");
     let mut client = connect_with_retry(
         &url,
@@ -440,25 +455,26 @@ async fn check_server(addr: SocketAddr, namespace: &str, rest: &dyn Catalog, mod
     }
 
     for (catalog, expected) in [(REST_CATALOG, vec![TABLE, DELETES_TABLE]), (GLUE_CATALOG, vec![TABLE])] {
-        let info = client
-            .get_tables(CommandGetTables {
-                catalog: Some(catalog.into()),
-                db_schema_filter_pattern: Some(namespace.into()),
-                table_name_filter_pattern: None,
-                table_types: vec![],
-                include_schema: false,
-            })
-            .await?;
-        let mut tables = string_column(&fetch(&mut client, info).await?, "table_name")?;
-        tables.sort();
-        let mut expected = expected.into_iter().map(str::to_string).collect::<Vec<_>>();
-        expected.sort();
-        if tables != expected {
-            return Err(
-                format!("GetTables for {catalog}.{namespace} returned {tables:?}, expected {expected:?}").into()
-            );
+        check_tables(&mut client, catalog, namespace, None, &expected).await?;
+    }
+
+    // The catalogs change behind the running server.
+    let created = TableIdent::new(NamespaceIdent::new(namespace.into()), CREATED_TABLE.into());
+    for (catalog, external, others) in
+        [(REST_CATALOG, rest, vec![TABLE, DELETES_TABLE]), (GLUE_CATALOG, glue, vec![TABLE])]
+    {
+        let creation = TableCreation::builder().name(CREATED_TABLE.to_string()).schema(events_schema()?).build();
+        let table = external.create_table(created.namespace(), creation).await?;
+        let listed = async {
+            let all = others.iter().copied().chain([CREATED_TABLE]).collect::<Vec<_>>();
+            check_tables(&mut client, catalog, namespace, None, &all).await?;
+            check_tables(&mut client, catalog, namespace, Some("created%"), &[CREATED_TABLE]).await
         }
-        println!("{catalog} tables listed ok: {}", tables.join(", "));
+        .await;
+        external.drop_table(&created).await?;
+        table.file_io().delete_prefix(table.metadata().location()).await?;
+        listed?;
+        check_tables(&mut client, catalog, namespace, None, &others).await?;
     }
 
     let rest_ids = REST_FILES.iter().flat_map(Clone::clone).collect::<Vec<_>>();
@@ -483,6 +499,34 @@ async fn check_server(addr: SocketAddr, namespace: &str, rest: &dyn Catalog, mod
     }
 
     check_schema_changes(&mut client, rest, namespace).await
+}
+
+/// `GetTables` for `catalog.namespace` returns exactly `expected`.
+async fn check_tables(
+    client: &mut FlightSqlServiceClient<Channel>,
+    catalog: &str,
+    namespace: &str,
+    pattern: Option<&str>,
+    expected: &[&str],
+) -> E2eResult<()> {
+    let info = client
+        .get_tables(CommandGetTables {
+            catalog: Some(catalog.into()),
+            db_schema_filter_pattern: Some(namespace.into()),
+            table_name_filter_pattern: pattern.map(str::to_string),
+            table_types: vec![],
+            include_schema: false,
+        })
+        .await?;
+    let mut tables = string_column(&fetch(client, info).await?, "table_name")?;
+    tables.sort();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    if tables != expected {
+        return Err(format!("GetTables for {catalog}.{namespace} returned {tables:?}, expected {expected:?}").into());
+    }
+    println!("{catalog} tables listed ok: {}", tables.join(", "));
+    Ok(())
 }
 
 async fn check_schema_changes(

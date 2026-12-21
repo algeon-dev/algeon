@@ -5,6 +5,7 @@
 mod evolution;
 #[path = "../support/evolution.rs"]
 mod evolution_fixture;
+mod listing;
 mod native_planning;
 mod pruning;
 mod register;

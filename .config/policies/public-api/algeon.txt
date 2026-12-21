@@ -2057,6 +2057,7 @@ pub fn algeon::server::FlightSqlServerBuilder::listener(self, std::net::tcp::Tcp
 pub fn algeon::server::FlightSqlServerBuilder::loaded_config(self, algeon::server::LoadedServerConfig) -> Self
 pub fn algeon::server::FlightSqlServerBuilder::session_context(self, alloc::sync::Arc<datafusion::execution::context::SessionContext>) -> Self
 pub fn algeon::server::FlightSqlServerBuilder::shutdown(self, algeon::server::ServerShutdown) -> Self
+pub fn algeon::server::FlightSqlServerBuilder::table_list_refresher(self, alloc::sync::Arc<dyn algeon::server::TableListRefresher>) -> Self
 pub struct algeon::server::Http2Keepalive
 pub algeon::server::Http2Keepalive::interval: core::time::Duration
 pub algeon::server::Http2Keepalive::timeout: core::time::Duration
@@ -2164,6 +2165,8 @@ pub const algeon::server::REQUIRED_OPTION_METADATA_KEY: &str
 pub const algeon::server::UNSUPPORTED_COLUMN_METADATA_KEY: &str
 pub const algeon::server::UNSUPPORTED_COLUMN_ROLE_METADATA_KEY: &str
 pub const algeon::server::UNSUPPORTED_COLUMN_TYPE_METADATA_KEY: &str
+pub trait algeon::server::TableListRefresher: core::marker::Send + core::marker::Sync
+pub fn algeon::server::TableListRefresher::refresh<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 dyn datafusion_session::schema::SchemaProvider) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = algeon::error::Result<()>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn algeon::server::backend_from_server_config(&algeon::server::ServerConfig) -> algeon::server::Result<algeon::backend::GpuBackend>
 pub async fn algeon::server::build_session_context_with_backend(&algeon::server::ServerConfig, &algeon::backend::GpuBackend) -> algeon::server::Result<datafusion::execution::context::SessionContext>
 pub fn algeon::server::hash_password(&str) -> core::result::Result<alloc::string::String, algeon::server::PasswordHashError>

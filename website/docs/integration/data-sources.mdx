@@ -228,10 +228,15 @@ writing to them. All scans
 of one table in a query share its snapshot and current schema. A table without
 a snapshot reads as empty. Time travel and metadata tables are unsupported.
 
-- **Flight SQL** replans prepared statements on each execution. Table and
-  single-level namespace listings refresh at startup. Query new tables by name.
+- **Flight SQL** replans prepared statements on each execution. `GetTables`
+  lists the current tables of each namespace it selects. If the catalog
+  can't be reached, it logs a warning and returns the last names it listed.
+  `information_schema` shows the names from the last `GetTables` or startup.
+  Single-level namespaces are listed at startup only.
 - **Embedded Rust** keeps the original snapshot and schema if you register
   an `IcebergTableProvider` directly. Recreate and register it to refresh.
+  For `GetTables` in an embedded server, pass `IcebergTableListRefresher` to
+  `FlightSqlServerBuilder::table_list_refresher`.
 
 ### How schema changes affect old files
 
@@ -259,10 +264,10 @@ Missing, invalid or inconsistent delete files fail the scan.
 1. **Parquet position deletes and V3 deletion vectors** remove rows by file
    position before filtering. Duplicate positions remove a row once.
    Scans skip fully deleted row groups.
-2. **Parquet equality deletes** match top-level `int`, `long` or `string`
-   keys, including null to null. A delete must have a higher data sequence
-   number and be global or match the file's partition spec and partition.
-   Missing keys and other key types fail the scan.
+2. **Parquet equality deletes** match top-level `boolean`, `int`, `long`,
+   `date` or `string` keys, including null to null. A delete must have a
+   higher data sequence number and be global or match the file's partition
+   spec and partition. Missing keys and other key types fail the scan.
 
 ### Rejected table features {/* #iceberg-rejections */}
 

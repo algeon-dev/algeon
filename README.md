@@ -148,7 +148,7 @@ on the Flight SQL server.
 | Manifest and file pruning | ✅ Yes | Top-level comparisons, `IN`, null checks, `LIKE 'prefix%'` and `starts_with` |
 | [Schema evolution](https://algeon.dev/integration/data-sources#how-schema-changes-affect-old-files) | 🟡 Limited | Top-level additions, renames, reordering and numeric widening. Requires field IDs or a default name mapping. |
 | [Position deletes](https://algeon.dev/integration/data-sources#delete-files) | ✅ Yes | Parquet delete files |
-| Equality deletes | 🟡 Limited | Top-level `int`, `long` or `string` keys |
+| Equality deletes | 🟡 Limited | Top-level `boolean`, `int`, `long`, `date` or `string` keys |
 | V3 deletion vectors | ✅ Yes | Puffin files |
 | Time travel, metadata tables and writes | ❌ No | Current snapshot only |
 
