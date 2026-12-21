@@ -135,7 +135,8 @@ fn main() {
     let output_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let architectures = env::var("DEP_CUGRAPH_CUDA_ARCHITECTURES")
         .expect("cugraph-sys must publish the resolved real CUDA architectures");
-    build_cuda_shim(&compile_layout, &output_dir, &architectures).unwrap_or_else(|error| panic!("{error}"));
+    build_cuda_shim(&compile_layout, &output_dir, &architectures, &cuda_toolkit_root)
+        .unwrap_or_else(|error| panic!("{error}"));
     emit_link_search_path(&output_dir.display().to_string());
     println!("cargo:rustc-link-lib=static=cugraph_rs_edge_count");
 

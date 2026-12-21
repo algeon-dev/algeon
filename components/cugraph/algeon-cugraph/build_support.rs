@@ -82,6 +82,16 @@ pub(crate) fn cuda_toolkit_lib_dirs(toolkit_root: &Path) -> Vec<PathBuf> {
     lib_dirs
 }
 
+/// The compiler for the CUDA shim: `CUDACXX` when set, otherwise the `nvcc` of
+/// the toolkit that supplies this crate's headers and libraries. `None` leaves
+/// CMake to search `PATH`.
+pub(crate) fn cuda_compiler(explicit: Option<OsString>, toolkit_root: &Path) -> Option<OsString> {
+    explicit.filter(|value| !value.is_empty()).or_else(|| {
+        let nvcc = toolkit_root.join("bin").join("nvcc");
+        nvcc.is_file().then(|| nvcc.into_os_string())
+    })
+}
+
 fn is_rapids_cccl_include_dir(dir: &Path) -> bool {
     dir.join("cuda").join("std").join("version").is_file()
         || dir.join("cub").join("version.cuh").is_file()
@@ -104,15 +114,20 @@ pub(crate) fn build_cuda_shim(
     layout: &ShimCompileLayout,
     output_dir: &Path,
     architectures: &str,
+    cuda_toolkit_root: &Path,
 ) -> Result<(), String> {
     let build_dir = output_dir.join("edge-count-build");
     let include_dirs =
         layout.native_include_dirs.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join(";");
     let mut configure = Command::new("cmake");
-    for (selector, cache_key) in
-        [("CUDACXX", "CMAKE_CUDA_COMPILER"), ("CUDAHOSTCXX", "CMAKE_CUDA_HOST_COMPILER"), ("CXX", "CMAKE_CXX_COMPILER")]
-    {
-        if let Some(compiler) = env::var_os(selector).filter(|value| !value.is_empty()) {
+    // CMake drops other cache entries when a compiler changes between builds.
+    configure.arg("--fresh");
+    for (cache_key, compiler) in [
+        ("CMAKE_CUDA_COMPILER", cuda_compiler(env::var_os("CUDACXX"), cuda_toolkit_root)),
+        ("CMAKE_CUDA_HOST_COMPILER", env::var_os("CUDAHOSTCXX")),
+        ("CMAKE_CXX_COMPILER", env::var_os("CXX")),
+    ] {
+        if let Some(compiler) = compiler.filter(|value| !value.is_empty()) {
             let mut argument = OsString::from(format!("-D{cache_key}="));
             argument.push(compiler);
             configure.arg(argument);

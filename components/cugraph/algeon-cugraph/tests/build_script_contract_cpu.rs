@@ -9,7 +9,8 @@ use std::{
 };
 
 use build_support::{
-    cuda_toolkit_include_dirs, cuda_toolkit_lib_dirs, prioritize_rapids_cccl_include_dirs, resolve_shim_compile_layout,
+    cuda_compiler, cuda_toolkit_include_dirs, cuda_toolkit_lib_dirs, prioritize_rapids_cccl_include_dirs,
+    resolve_shim_compile_layout,
 };
 
 fn read_build_rs() -> String {
@@ -122,6 +123,20 @@ fn cuda_toolkit_lib_roots_cover_native_and_per_target_layouts() {
     fs::create_dir_all(&target_lib).expect("create CUDA per-target lib");
 
     assert_eq!(cuda_toolkit_lib_dirs(root.path()), vec![lib64, target_lib]);
+}
+
+#[test]
+fn cuda_compiler_comes_from_the_selected_toolkit_unless_named() {
+    let root = TestDir::new();
+    assert_eq!(cuda_compiler(None, root.path()), None);
+
+    let nvcc = root.path().join("bin").join("nvcc");
+    fs::create_dir_all(nvcc.parent().expect("nvcc directory")).expect("create CUDA bin");
+    fs::write(&nvcc, []).expect("nvcc");
+
+    assert_eq!(cuda_compiler(None, root.path()), Some(nvcc.clone().into_os_string()));
+    assert_eq!(cuda_compiler(Some("".into()), root.path()), Some(nvcc.into_os_string()));
+    assert_eq!(cuda_compiler(Some("/other/nvcc".into()), root.path()), Some("/other/nvcc".into()));
 }
 
 #[test]
