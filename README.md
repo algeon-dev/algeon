@@ -151,6 +151,14 @@ on the Flight SQL server.
 | V3 deletion vectors | ✅ | Puffin files |
 | Time travel, metadata tables and writes | ❌ | Current snapshot only |
 
+## Spilling
+
+`GROUP BY` queries can [spill to host memory](https://algeon.dev/design/admission#host-spill)
+when GPU memory runs short. Set
+[`host_spill_limit_bytes`](https://algeon.dev/reference/server-configuration)
+to enable it. Joins, sorts and GPU table functions do not spill yet, and
+nothing spills to disk.
+
 ## Performance
 
 The [item–user PageRank query](https://algeon.dev/reference/benchmarks#item-user-pagerank)
