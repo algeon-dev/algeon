@@ -19,7 +19,6 @@ use datafusion::{
     },
     execution::object_store::ObjectStoreUrl,
     logical_expr::Operator,
-    parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData},
     physical_expr::{
         PhysicalExpr, ScalarFunctionExpr,
         expressions::{
@@ -29,7 +28,10 @@ use datafusion::{
     },
     physical_plan::filter::FilterExec,
 };
-use parquet::arrow::arrow_reader::RowSelection;
+use parquet::{
+    arrow::arrow_reader::RowSelection,
+    file::metadata::{ColumnChunkMetaData, RowGroupMetaData},
+};
 use query_planning::source::{ExcludedRows, PredicateDisposition as NativePredicateDisposition};
 
 use super::{
