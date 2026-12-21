@@ -30,6 +30,7 @@ fn emit_value(key: &str, value: &str) {
 }
 
 struct CudaToolkit {
+    root: PathBuf,
     include_dir: PathBuf,
     lib_dir: PathBuf,
 }
@@ -58,7 +59,7 @@ fn checked_cuda_toolkit(root: PathBuf, selector: &str) -> Result<CudaToolkit, St
             root.display()
         ));
     }
-    Ok(CudaToolkit { include_dir, lib_dir: lib_dirs.into_iter().next().expect("one CUDA library directory") })
+    Ok(CudaToolkit { root, include_dir, lib_dir: lib_dirs.into_iter().next().expect("one CUDA library directory") })
 }
 
 fn cuda_toolkit() -> Result<CudaToolkit, String> {
@@ -201,11 +202,11 @@ fn main() {
     if let Some(git_index) = cmake::recorded_cuvs_gitlink_input() {
         println!("cargo::rerun-if-changed={}", git_index.display());
     }
-    let metadata = cmake::locate_cuvs().unwrap_or_else(|error| panic!("{error:#}"));
+    let cuda = cuda_toolkit().unwrap_or_else(|error| panic!("{error}"));
+    let metadata = cmake::locate_cuvs(&cuda.root).unwrap_or_else(|error| panic!("{error:#}"));
     cmake::check_libcuvs_staleness(&manifest_dir, &metadata);
     println!("cargo::rerun-if-changed={}", metadata.libcuvs_c.display());
     println!("cargo::rerun-if-changed={}", metadata.libcuvs.display());
-    let cuda = cuda_toolkit().unwrap_or_else(|error| panic!("{error}"));
     let dlpack_include = dlpack_include_dir(&metadata.include_dirs).unwrap_or_else(|error| panic!("{error}"));
     let include_dirs =
         dedup_paths(metadata.include_dirs.iter().cloned().chain([cuda.include_dir.clone(), dlpack_include]));

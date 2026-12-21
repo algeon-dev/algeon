@@ -290,7 +290,7 @@ entry points use checked arithmetic, and an overflow returns
 `CUDF_ERROR_SIZE_OVERFLOW`. `ops::materialization::table_upper_bound_preflight`
 bounds a materialized table from row counts and string payload evidence.
 Admission in the query engine consumes these facts; see [Memory and query
-lifetime](https://algeon.dev/design/admission#allocation-enforcement).
+lifetime](https://algeon.dev/design/memory-and-query-lifetime#allocation-enforcement).
 
 ## Host residency
 
@@ -365,7 +365,7 @@ boundaries it passed. `classify_cudf_error` turns an allocation failure into
 physical or reservation attribution for the engine. Query-wide observations
 belong to the query runtime; a cuDF operation does not fail because diagnostic
 evidence could not be recorded. Ownership of errors across crates is defined
-in [Error ownership](https://algeon.dev/design/errors#ownership-by-layer).
+in [Error ownership](https://algeon.dev/design/error-ownership#ownership-by-layer).
 
 ## ABI discipline
 

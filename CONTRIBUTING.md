@@ -10,7 +10,7 @@ participation follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Getting started
 
-- [Building from Source](website/docs/build/from-source.md) covers the
+- [Build from Source](website/docs/build/from-source.md) covers the
   recursive checkout, the four native builds and the Rust workspace.
 - The [module ownership map](website/docs/design/index.mdx#crates-and-ownership)
   names the crate responsible for each area. Fix a gap in that crate instead

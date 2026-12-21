@@ -11,7 +11,7 @@
 //! that reads a handle on its own stream wraps these owners with `for_reader`, so
 //! the owner's final release also waits for that stream's work; dropping a handle
 //! therefore never frees buffers a stream may still read. The release rules are
-//! owned by `website/docs/design/admission.mdx#resident-handoff-and-release`.
+//! owned by `website/docs/design/memory-and-query-lifetime.mdx#resident-handoff-and-release`.
 
 use std::{
     collections::{BTreeMap, HashSet},

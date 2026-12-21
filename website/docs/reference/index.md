@@ -1,6 +1,5 @@
 ---
 sidebar_position: 1
-slug: /reference
 description: Check GPU support for SQL and Arrow types, look up table functions and coverage reports, or compare benchmark results.
 ---
 
@@ -16,7 +15,7 @@ description: Check GPU support for SQL and Arrow types, look up table functions 
   can process or pass through and which types each UDTF family accepts.
 - [Supported algorithms](./algorithms.mdx): find a graph, vector or machine
   learning algorithm and open its SQL examples.
-- [GPU UDTF Catalog API](./gpu-udtf-catalog.mdx): look up the schemas for
+- [GPU UDTF Catalog](./gpu-udtf-catalog.mdx): look up the schemas for
   listing, describing and validating cuGraph, cuVS and cuML functions.
 - [GPU Coverage Report](./gpu-coverage-report.mdx): interpret the columns, JSON
   fields, blocking reasons, remedies and runtime caveats returned by

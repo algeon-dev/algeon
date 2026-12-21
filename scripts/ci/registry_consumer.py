@@ -23,7 +23,7 @@ NVML_PACKAGES = ("nvml-wrapper", "nvml-wrapper-sys")
 
 
 def check_quickstart() -> None:
-    document = (ROOT / "website/docs/build/rust-dependency.md").read_text()
+    document = (ROOT / "website/docs/build/application-build.md").read_text()
     for filename in ("Cargo.toml", "src/main.rs"):
         marker = "{/* registry-consumer:" + filename + " */}"
         match = re.search(re.escape(marker) + r"\s*```[^\n]*\n(.*?)\n```", document, re.S)
@@ -119,10 +119,18 @@ def verify_nvml_selection(metadata: dict, features: str) -> None:
         raise RuntimeError(f"feature row {features or 'default'!r} resolved {present} without selecting nvml")
 
 
+def ran_cuml_build_script(log: str) -> bool:
+    # Cargo 1.100 moved the binary from build/<package>-<hash>/build-script-build
+    # to build/<package>/<hash>/out/build_script_build.
+    return re.search(
+        r"^\s*Running .*/build/algeon-cuml-sys(?:-[^/\s]+/build-script-build|/[^/\s]+/out/build_script_build)`$", log, re.M
+    ) is not None
+
+
 def discovery_regressions(output: Path, archives: Path, env: dict[str, str], native: Path, version: str) -> None:
     def check(label: str, selected: dict[str, str], *, failure: str | None = None) -> str:
         text = run(command, probe, selected, logs / f"discovery-{label}.log", failure=failure)
-        if not re.search(r"Running .*algeon-cuml-sys-[^/]+/build-script-build", text):
+        if not ran_cuml_build_script(text):
             raise RuntimeError(f"{label}: Cargo did not rerun the cuML discovery build script")
         return text
 
@@ -139,9 +147,7 @@ def discovery_regressions(output: Path, archives: Path, env: dict[str, str], nat
     command = ["cargo", "check", "--locked", "--offline", "-vv"]
     check("root-only", env)
     unchanged = run(command, probe, env, logs / "discovery-unchanged.log")
-    if not re.search(r"Fresh algeon-cuml-sys ", unchanged) or re.search(
-        r"Running .*algeon-cuml-sys-[^/]+/build-script-build", unchanged
-    ):
+    if not re.search(r"Fresh algeon-cuml-sys ", unchanged) or ran_cuml_build_script(unchanged):
         raise RuntimeError("unchanged native selectors and marker must keep cuML discovery fresh")
     for component in ("cudf", "cuvs"):
         override = output / f"override-{component}"

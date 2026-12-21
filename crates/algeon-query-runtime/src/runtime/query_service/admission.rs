@@ -9,7 +9,7 @@
 //! defines the envelope), removes it with a terminal
 //! error, or leaves it queued. Placement ends only queue membership; the
 //! attempt's grant is held until its terminal commit, as
-//! `website/docs/design/admission.mdx#from-capability-validation-to-admission` specifies.
+//! `website/docs/design/memory-and-query-lifetime.mdx#from-capability-validation-to-admission` specifies.
 //!
 //! Three lock rules hold throughout. The admission mutex
 //! (`AdmissionController::state`) protects the queue, the pending-preflight

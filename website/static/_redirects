@@ -1,0 +1,14 @@
+# Cloudflare Pages redirects for renamed pages. Browsers keep the #fragment.
+# A rule matches one exact path, so each page needs both forms.
+/build/rust-dependency /build/application-build/ 301
+/build/rust-dependency/ /build/application-build/ 301
+/cugraph/graph-options /cugraph/graph-inputs/ 301
+/cugraph/graph-options/ /cugraph/graph-inputs/ 301
+/design/admission /design/memory-and-query-lifetime/ 301
+/design/admission/ /design/memory-and-query-lifetime/ 301
+/design/errors /design/error-ownership/ 301
+/design/errors/ /design/error-ownership/ 301
+/integration/configuration /reference/server-configuration/ 301
+/integration/configuration/ /reference/server-configuration/ 301
+/integration/datafusion-session /integration/rust-and-datafusion/ 301
+/integration/datafusion-session/ /integration/rust-and-datafusion/ 301

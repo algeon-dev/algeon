@@ -35,7 +35,7 @@
 //! signalling that the request should await admission. `Err` indicates an invariant
 //! violation rather than a transient capacity constraint, with the `reason` fact
 //! identifying the specific failure. The capacity contract is defined in
-//! `website/docs/design/admission.mdx#device-profiles-and-grants`.
+//! `website/docs/design/memory-and-query-lifetime.mdx#device-profiles-and-grants`.
 
 use std::{
     cell::Cell,

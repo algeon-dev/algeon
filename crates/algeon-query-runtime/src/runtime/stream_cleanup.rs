@@ -9,7 +9,7 @@
 //! owns one thread, `algeon-stream-cleanup-d{device}-p{pool}`, that receives
 //! `StreamCleanupJob`s over a channel, synchronizes, and either idles or
 //! destroys the runtime. The release row of the admission table in
-//! `website/docs/design/admission.mdx#from-capability-validation-to-admission`
+//! `website/docs/design/memory-and-query-lifetime.mdx#from-capability-validation-to-admission`
 //! names this thread as the place where `cudaStreamSynchronize` runs for each
 //! leased stream.
 //!

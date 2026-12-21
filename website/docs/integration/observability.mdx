@@ -7,7 +7,7 @@ description: Find a query by ID, check its execution and diagnose missing statis
 
 ## Embedded query reports
 
-The [Rust quickstart](./datafusion-session.mdx#quickstart) returns the
+The [Rust quickstart](./rust-and-datafusion.mdx#quickstart) returns the
 batches and `QueryOutput.report` together. Compare `report.disposition`
 with `report.outcome`. In the example, `Native` describes the execution
 path and `Succeeded` confirms completion. `report.admission` records the GPU
@@ -133,6 +133,6 @@ which plan ran for one caller.
 | `backend.metrics_snapshot()` | Backend metrics for your exporter. Your application owns export and retention. |
 | `backend.device_telemetry_snapshots()?` | CUDA and optional NVML samples. Check sampling status before interpreting missing values. |
 
-See [device observations](../design/admission.mdx#device-observations)
+See [device observations](../design/memory-and-query-lifetime.mdx#device-observations)
 for the difference between live allocations, CUDA pool reservations and
 available device memory.

@@ -16,7 +16,7 @@
 //! No step here reserves memory. The attempt's device budget is a batching input that sizes
 //! batches, partitions and fan-in, and the query allocator enforces the grant when a step
 //! allocates. Admission terms (attempt, grant) are defined in
-//! `website/docs/design/admission.mdx#from-capability-validation-to-admission`.
+//! `website/docs/design/memory-and-query-lifetime.mdx#from-capability-validation-to-admission`.
 
 use arrow::datatypes::{DataType as ArrowDataType, SchemaRef as ArrowSchemaRef};
 use query_planning::pipeline::AggregateInputHints;

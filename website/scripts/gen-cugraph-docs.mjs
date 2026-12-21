@@ -556,7 +556,7 @@ function renderLimitations(spec) {
 
 function renderGraphOptionsNote(spec) {
   const directed = spec.options_schema.properties?.directed;
-  const link = '[Graph options](../../graph-options.mdx)';
+  const link = '[Graph Inputs](../../graph-inputs.mdx)';
   if (directed?.enum?.length === 1 && directed.enum[0] === false) {
     return `Requires an undirected graph (${code('directed=false')}). ${link}`;
   }
@@ -598,7 +598,7 @@ function renderInputs(spec) {
   return [
     '<span id="relation-arguments" />',
     '',
-    'Select these columns in `edges`. See [vertex ID limits](../../graph-options.mdx#vertex-id-support-by-udtf).',
+    'Select these columns in `edges`. See [vertex ID limits](../../graph-inputs.mdx#vertex-id-support-by-udtf).',
     '',
     table(['Column', 'Required', 'Type', 'Use'], edges.fields.map(field => [
       code(field.name), field.required ? 'yes' : 'no', renderTypeList(field.data_types), cell(field.description),

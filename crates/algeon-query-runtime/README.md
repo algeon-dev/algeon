@@ -7,6 +7,6 @@ observation snapshot that reports and metrics read. It depends on
 `algeon` build on it. Applications depend on `algeon`,
 which re-exports the runtime types they need.
 
-[Memory and query lifetime](https://algeon.dev/design/admission) and
+[Memory and query lifetime](https://algeon.dev/design/memory-and-query-lifetime) and
 [runtimes and threads](https://algeon.dev/design#runtimes-and-threads)
 document the contracts.

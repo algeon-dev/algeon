@@ -5,7 +5,7 @@
 //! resource profile: `A_d` root slots, `A_d * S_d` auxiliary slots, and a
 //! physical `pool_size` that bounds how many cuDF runtimes (each owning one CUDA
 //! stream) exist at once. The capacity table in
-//! `website/docs/design/admission.mdx#device-profiles-and-grants` owns that
+//! `website/docs/design/memory-and-query-lifetime.mdx#device-profiles-and-grants` owns that
 //! contract; the lease and lane vocabulary comes from
 //! `website/docs/design/gpu-execution.mdx#cuda-streams-and-dependencies`.
 //!

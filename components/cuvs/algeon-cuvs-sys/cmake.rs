@@ -260,7 +260,7 @@ fn find_python_package_dir() -> Result<PathBuf> {
     Ok(package_dir)
 }
 
-pub(crate) fn locate_cuvs() -> Result<CuvsMetadata> {
+pub(crate) fn locate_cuvs(cuda_root: &Path) -> Result<CuvsMetadata> {
     let required: Version = NATIVE_CUVS_VERSION.try_into().expect("valid native cuVS version");
     let explicit_root = std::env::var_os("CUVS_ROOT")
         .map(|path| canonical_existing_dir(PathBuf::from(path), "CUVS_ROOT"))
@@ -274,7 +274,10 @@ pub(crate) fn locate_cuvs() -> Result<CuvsMetadata> {
     let mut query = find_package("cuvs")
         .version(required)
         .components([CUVS_COMPONENT.to_owned()])
-        .define("CMAKE_FIND_PACKAGE_PREFER_CONFIG", "TRUE");
+        .define("CMAKE_FIND_PACKAGE_PREFER_CONFIG", "TRUE")
+        // FindCUDAToolkit ignores CUDA_HOME and otherwise takes the first nvcc
+        // on PATH, which can belong to another toolkit or be a bare symlink.
+        .define("CUDAToolkit_ROOT", cuda_root.display().to_string());
     if let Some(prefix) = explicit_root.as_ref().or(python_root.as_ref()) {
         query = query.prefix_paths(vec![prefix.clone()]);
     }

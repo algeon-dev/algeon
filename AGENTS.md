@@ -25,8 +25,8 @@ affected tests together. Link to a contract wherever else it is needed.
 | --- | --- |
 | Query crate or GPU component ownership, dependencies, runtimes or threads | [Module boundaries](website/docs/design/index.mdx#crates-and-ownership) and [Runtimes and threads](website/docs/design/index.mdx#runtimes-and-threads) |
 | Native operators, lowering, planning reports or schedules | [Native lowering](website/docs/design/native-lowering.mdx) and [GPU execution](website/docs/design/gpu-execution.mdx) |
-| Admission, allocation, attempt lifecycle, worker pools, cancellation, resident facts or metrics | [Memory and query lifetime](website/docs/design/admission.mdx) |
-| Error types, mappings or DataFusion error boundaries | [Error ownership](website/docs/design/errors.mdx) and [Handling errors](website/docs/integration/handling-errors.mdx) |
+| Admission, allocation, attempt lifecycle, worker pools, cancellation, resident facts or metrics | [Memory and query lifetime](website/docs/design/memory-and-query-lifetime.mdx) |
+| Error types, mappings or DataFusion error boundaries | [Error ownership](website/docs/design/error-ownership.mdx) and [Handling errors](website/docs/integration/handling-errors.mdx) |
 | Workspace manifests, publication or native builds | [Workspace and publication contracts](scripts/test-harness.md#workspace-and-publication-contracts), [Build overview](website/docs/build/overview.md) and [Prerequisites](website/docs/build/prerequisites.md) |
 | Third-party data, NOTICE or license terms | [Third-party data](scripts/test-harness.md#third-party-data) |
 | Running checks | [Tests](website/docs/build/tests.md) |

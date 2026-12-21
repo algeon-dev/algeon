@@ -1,6 +1,6 @@
 ---
 sidebar_position: 3
-sidebar_label: Flight SQL
+title: Flight SQL Server
 description: Connect with ADBC, rank four vertices without a dataset and verify the execution with Flight SQL statistics.
 ---
 
@@ -277,7 +277,7 @@ Read or cancel every result stream before returning the connection to a pool.
   without inbound traffic and closes the connection if the ping goes
   unanswered for 10 seconds. Losing the connection drops the stream and
   requests cancellation. The GPU grant stays committed until
-  [native cleanup finishes](../design/admission.mdx#resident-handoff-and-release).
+  [native cleanup finishes](../design/memory-and-query-lifetime.mdx#resident-handoff-and-release).
 - **The client answers pings but stops reading.** Unread chunks (up to 4 MiB
   each) trigger HTTP/2 flow control. The stream can hold its grant indefinitely.
   Keepalive sets no query idle deadline.

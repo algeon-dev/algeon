@@ -50,8 +50,15 @@ owner-crate declarations supply exact values and API signatures; reconcile any
 disagreement before changing behavior. Blog posts and illustrative examples
 do not define implementation contracts.
 
-Content pages are served at the site root, so a file's URL mirrors its source
-tree path unless overridden by a `slug`.
+**Page URLs.** A page's URL is its path under `docs/`, and its last segment is
+the page's sidebar name in kebab case: "Data Path" is `design/data-path.mdx`
+at `/design/data-path`. The page title contains the sidebar name. `index` and
+`overview` files are section pages at their folder's URL, and function pages
+are named by SQL function. To rename a page, rename the file and its title
+together, then add the old URL to [`static/_redirects`](static/_redirects).
+`npm run build` runs `check:urls`, which enforces these rules and checks that
+every `https://algeon.dev` link and `website/docs` path in the repository
+names an existing page and heading.
 
 **Adding a page.** Create a `.md` (plain Markdown) or `.mdx` (Markdown + React
 components) file in the content tree. Use `.mdx` when you need to import
@@ -71,7 +78,9 @@ import {StackDiagram} from '@site/src/components/design/Diagram';
 **Frontmatter.** Common fields used in this site:
 
 - `sidebar_position`: orders the page within its sidebar group (lower first).
-- `slug`: overrides the URL path (e.g. `slug: /` makes `intro.mdx` the homepage).
+- `title`: the page name. Add `sidebar_label` only when the title is too long
+  for the sidebar.
+- `slug`: only for section pages, function pages and the homepage.
 - `description`: short summary for SEO and generated category index pages.
 
 **Sidebar.** The sidebar is auto-generated from the content tree

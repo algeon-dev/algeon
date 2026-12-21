@@ -1,6 +1,6 @@
 ---
 sidebar_position: 2
-sidebar_label: Rust & DataFusion
+title: Rust and DataFusion
 description: Run a Parquet aggregate on the GPU, read the report, then stream batches or add cuGraph to a DataFusion session.
 ---
 
@@ -113,10 +113,9 @@ async fn run(backend: &GpuBackend) -> Result<()> {
 
 ### Choose compatible dependencies {/* #dependencies */}
 
-This checkout provides unreleased `algeon` 0.2.0 and uses DataFusion
-56.0. Create an application directory beside `algeon`. Save the program
-above as `src/main.rs` and this manifest as `Cargo.toml`. For a build
-against extracted packages, see [Building for an Application](../build/rust-dependency.md).
+`algeon` 0.2.0 uses DataFusion 56.0. Create an application directory beside
+an `algeon` checkout of tag `v0.2.0`. Save the program above as `src/main.rs`
+and this manifest as `Cargo.toml`.
 
 ```toml
 [package]
@@ -125,7 +124,7 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-algeon = { path = "../algeon/crates/algeon" }
+algeon = "0.2.0"
 anyhow = "1"
 arrow = { version = "60.2", features = ["prettyprint"] }
 datafusion = "56.0"
@@ -134,8 +133,8 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Run these commands from the application directory. Use the same checkout
-for the Rust dependency and [native libraries](../build/rust-dependency.md#4-build-and-run-the-application).
+Build the [native libraries](../build/application-build.md#2-build-the-required-native-libraries)
+in that checkout, then run these commands from the application directory.
 The program needs a writable temporary directory.
 
 ```bash
@@ -229,9 +228,9 @@ between the SQL subquery and the registered name in `gpu_validate_call`.
 ### Enable other functions
 
 Enable the corresponding `algeon` features in the application's
-manifest and add their [native libraries](../build/rust-dependency.md#2-build-the-required-native-libraries)
+manifest and add their [native libraries](../build/application-build.md#2-build-the-required-native-libraries)
 from the same checkout to the loader path. For example, to use all three
-families, add `features = ["cugraph", "cuvs", "cuml"]` alongside `path`.
+families, use `algeon = { version = "0.2.0", features = ["cugraph", "cuvs", "cuml"] }`.
 
 `backend.session()` registers no algorithm families. Select the ones you need
 on `session_builder()`. Registration runs in order and `build()` returns the

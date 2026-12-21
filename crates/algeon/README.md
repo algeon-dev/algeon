@@ -12,11 +12,9 @@ may change between releases.
 
 ## Dependencies
 
-The workspace checkout is the unreleased `algeon` 0.2.0 with DataFusion 56.
-
 ```toml
 [dependencies]
-algeon = { path = "../algeon/crates/algeon" }
+algeon = "0.2.0"
 datafusion = "56.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -32,16 +30,17 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 | `iceberg` | Set by `algeon-iceberg` so `algeon_version()` lists Iceberg support; enabling it directly adds nothing | none |
 
 No features are enabled by default. You need [Linux, an NVIDIA GPU and a
-CUDA toolkit](https://algeon.dev/build/prerequisites). The manifest assumes a
-sibling Algeon checkout. [Build the native libraries](https://algeon.dev/build/from-source)
-from that checkout before running Cargo. Set `ALGEON_NATIVE_DIR` and
-`LD_LIBRARY_PATH` as shown in the [application example](https://algeon.dev/integration/datafusion-session#dependencies).
+CUDA toolkit](https://algeon.dev/build/prerequisites). Cargo does not build the
+RAPIDS libraries. [Build them](https://algeon.dev/build/application-build) from
+the source tag that matches the `algeon` version in your `Cargo.lock`, such as
+`v0.2.0` for `0.2.0`, before running Cargo. Set `ALGEON_NATIVE_DIR` and
+`LD_LIBRARY_PATH` as that guide shows.
 
 ## Example
 
 This example checks session setup and result collection. `NativePreferred`
 allows the query to run entirely on the CPU. To verify GPU execution,
-[run the Parquet example](https://algeon.dev/integration/datafusion-session#quickstart).
+[run the Parquet example](https://algeon.dev/integration/rust-and-datafusion#quickstart).
 
 Use `add_exclusive_device` only if your process owns the entire device's allocator.
 

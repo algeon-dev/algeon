@@ -19,7 +19,7 @@ repeat the statement.
 | Investigate locally | Log `Display` or `Debug`. Reserve `trusted_diagnostic()` and `datafusion_error()` for trusted tools. | Find the [server log](#server-log) entries by `query_id`. |
 
 See [Error Codes](../reference/error-codes.mdx) for gRPC mappings and
-[Error ownership](../design/errors.mdx) for which details each audience can see.
+[Error ownership](../design/error-ownership.mdx) for which details each audience can see.
 
 ## Decide whether to retry {/* #retry-and-recovery-are-evidence-based */}
 
@@ -43,7 +43,7 @@ Read `recovery()` and `prerequisite()` from Rust's `retry_advice()`, or
 
 Before resubmitting a failed attempt, satisfy its prerequisite, account
 for batches already delivered and make sure any side effects are idempotent
-or deduplicated. The [runtime derives the advice](../design/errors.mdx#retry-evidence)
+or deduplicated. The [runtime derives the advice](../design/error-ownership.mdx#retry-evidence)
 after cleanup. Algeon never resubmits the statement for you.
 
 ## Handle an embedded query failure {/* #embedded-failures */}
@@ -427,7 +427,7 @@ The client message names the operation and shows the request size, peak and
 grant in bytes and GiB when available.
 
 If mapping string vertices exceeds the cap, try
-[integer IDs](../cugraph/graph-options.mdx#vertex-codebook) in the edge subquery.
+[integer IDs](../cugraph/graph-inputs.mdx#vertex-codebook) in the edge subquery.
 
 <details>
 <summary>Allocation fields in Flight metadata and GetQueryStats</summary>

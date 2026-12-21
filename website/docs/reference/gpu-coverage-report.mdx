@@ -101,7 +101,7 @@ contains `kind`, `text` and the fields below.
 
 The text and the type names can quote the query's own SQL and identifiers.
 `EXPLAIN GPU` returns them to the session that ran the statement, and the
-[disclosure model](../design/errors.mdx#disclosure-model) keeps them out of
+[disclosure model](../design/error-ownership.mdx#disclosure-model) keeps them out of
 operational logs.
 
 ## Candidate outcomes {/* #candidate-outcomes */}

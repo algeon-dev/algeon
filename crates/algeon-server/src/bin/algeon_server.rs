@@ -48,7 +48,7 @@ Environment:
   path in upper case with `.` written as `_`, for example native.execution_mode is
   ALGEON_SERVER_NATIVE_EXECUTION_MODE.
 
-Reference: https://algeon.dev/integration/configuration
+Reference: https://algeon.dev/reference/server-configuration
 ";
 
 #[derive(Debug, Default, PartialEq, Eq)]

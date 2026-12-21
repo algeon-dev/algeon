@@ -470,7 +470,7 @@ GPU runs use the `sf100_gpu_throughput` profile with
 `parquet_throughput` source planning, an explicit 32 GiB
 `max_source_chunk_bytes` target and at most 1,024 row groups per chunk.
 The byte target groups source data; the query's separate
-[memory grant](../../design/admission.mdx#device-profiles-and-grants) limits
+[memory grant](../../design/memory-and-query-lifetime.mdx#device-profiles-and-grants) limits
 device allocations. This benchmark profile sets its row-group cap directly.
 The server's [default chunk policy](../../reference/server-configuration.mdx#native-settings)
 derives its byte target from the admitted grant. Statistical aggregates use
@@ -571,7 +571,7 @@ default completed {(gpuSeries(2).peak.completedQps / cpuSeries.peak.completedQps
 times as many.
 
 All 22 queries fit at each concurrency limit. In this run, increasing
-[`max_active_attempts`](../../design/admission.mdx) from two to three raised
+[`max_active_attempts`](../../design/memory-and-query-lifetime.mdx) from two to three raised
 peak throughput by {Math.round((gpuSeries(3).peak.completedQps / gpuSeries(2).peak.completedQps - 1) * 100)}%
 and reduced the memory available per query.
 

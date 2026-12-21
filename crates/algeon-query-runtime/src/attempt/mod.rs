@@ -1,7 +1,7 @@
 //! Execution-attempt lifecycle contracts.
 //!
 //! An attempt represents an isolated execution lifecycle, with contracts documented in
-//! `website/docs/design/admission.mdx#from-capability-validation-to-admission`.
+//! `website/docs/design/memory-and-query-lifetime.mdx#from-capability-validation-to-admission`.
 //! `lifecycle` contains the underlying state machine, `owner` supplies drive capabilities,
 //! `queue` buffers uncollected reports, and `execution` tracks occurrence claims within
 //! an invocation round. Query service completion interfaces remain `pub(crate)`, exposing

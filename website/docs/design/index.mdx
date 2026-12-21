@@ -1,6 +1,5 @@
 ---
 sidebar_position: 1
-slug: /design
 description: Follow a query from DataFusion to the GPU and back to Arrow, or find the code behind each step.
 ---
 
@@ -19,8 +18,8 @@ the GPU path **native execution**.
 - [What can a Parquet scan skip?](./data-path.mdx)
 - [How do GPU tasks share data?](./gpu-execution.mdx)
 - [How does PageRank fit into SQL?](./gpu-table-functions.mdx)
-- [Why is my query waiting for memory?](./admission.mdx)
-- [When is it safe to retry?](./errors.mdx#retry-evidence)
+- [Why is my query waiting for memory?](./memory-and-query-lifetime.mdx)
+- [When is it safe to retry?](./error-ownership.mdx#retry-evidence)
 
 </nav>
 
@@ -36,10 +35,10 @@ use the same path.
 
 - **Preserve SQL results.** Each GPU replacement must satisfy the parent
   operator's requirements for columns, ordering and partitioning.
-- **Bound memory use.** Each native query gets a [fixed grant](./admission.mdx#device-profiles-and-grants)
+- **Bound memory use.** Each native query gets a [fixed grant](./memory-and-query-lifetime.mdx#device-profiles-and-grants)
   shared by all its native operators.
 - **Report failures.** Once GPU execution starts, a failure ends the attempt.
-  The caller gets a [typed error](./errors.mdx) and decides whether to retry.
+  The caller gets a [typed error](./error-ownership.mdx) and decides whether to retry.
 
 ## Where the code lives {/* #crates-and-ownership */}
 

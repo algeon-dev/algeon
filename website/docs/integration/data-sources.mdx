@@ -14,7 +14,7 @@ description: Register local and S3 Parquet files or query a read-only Iceberg sn
 ### Register a local file in Rust
 
 Use a file named `orders.parquet` with `region`, `amount` and `paid` columns
-like the [Rust quickstart](./datafusion-session.mdx#quickstart). In its
+like the [Rust quickstart](./rust-and-datafusion.mdx#quickstart). In its
 `run` function, replace the temporary file creation and registration with
 the following and keep `SQL` and the collection step.
 
@@ -176,10 +176,18 @@ and Glue. It removes the tables after the test.
 
 ### Register catalogs in Rust
 
-Add `algeon-iceberg = { path = "../algeon/crates/algeon-iceberg" }` to
-the checkout application's dependencies. This unpublished crate brings
-the server configuration types and the catalog implementation. Setting
-the adapter's `iceberg` feature alone only changes feature reporting.
+`algeon-iceberg` is not on crates.io. Take it and `algeon` from the same
+checkout, because a registry `algeon` would be a second copy with different
+types:
+
+```toml
+algeon = { path = "../algeon/crates/algeon" }
+algeon-iceberg = { path = "../algeon/crates/algeon-iceberg" }
+```
+
+The crate brings the server configuration types and the catalog
+implementation. Setting the adapter's `iceberg` feature alone only changes
+feature reporting.
 
 For the S3 backend above, use the same storage settings in `server.toml`.
 Replace the body of `run` with the following. No listener is required.

@@ -29,7 +29,7 @@ The gate sets them automatically.
 export LD_LIBRARY_PATH="$PWD/target/native/cudf-install/lib:$PWD/target/native/cuvs-install/lib:$PWD/target/native/cugraph-install/lib:$PWD/target/native/cuml-install/lib:$PWD/target/native/cugraph-build"
 ```
 
-For downstream applications, follow [Building for an Application](./rust-dependency.md#4-build-and-run-the-application).
+For downstream applications, follow [Application Build](./application-build.md#4-build-and-run-the-application).
 For new tests, see the [test layout](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#test-layout).
 
 ## Development checks
@@ -188,7 +188,7 @@ invocation reports a precondition failure.
 | `cugraph` | cuGraph graph algorithms callable from SQL |
 | `cuvs` | cuVS UDTFs (exact kNN, KMeans, PCA) and their GPU execution |
 | `cuml` | cuML UDTFs (truncated SVD, HDBSCAN, UMAP, logistic regression, random forests) and their GPU execution, which requires the native cuML install from `scripts/build/build_libcuml.sh` |
-| `nvml` | Optional NVML device diagnostics; see [NVML diagnostics](./rust-dependency.md#nvml-diagnostics) |
+| `nvml` | Optional NVML device diagnostics; see [NVML diagnostics](./application-build.md#nvml-diagnostics) |
 
 Add `nvml` explicitly to `bench` or `tools` for diagnostics. Select a
 backend feature alongside it for `tools`.

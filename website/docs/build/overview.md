@@ -10,9 +10,9 @@ description: Run the Flight SQL server, build an embedded Rust application or co
 **Flight SQL server.** [Run the published Docker image](./docker.md#run-the-server)
 or [build the server from source](#run-as-a-flight-sql-server).
 
-**Rust application.** Use the [checkout quickstart](../integration/datafusion-session.mdx#quickstart)
-for unreleased `algeon` 0.2.0 and DataFusion 56.0. To build against
-local package archives, follow [Building for an Application](./rust-dependency.md).
+**Rust application.** Run the [quickstart](../integration/rust-and-datafusion.mdx#quickstart)
+with `algeon` 0.2.0 and DataFusion 56.0. [Application Build](./application-build.md)
+covers the native libraries for each Cargo feature.
 
 **Repository development.** Check the [prerequisites](./prerequisites.md),
 [build from source](./from-source.md) and run [focused tests](./tests.md).
@@ -27,7 +27,7 @@ To build only the server and its dependencies:
    [Prerequisites](./prerequisites.md). The pinned nightly toolchain,
    `cargo-nextest`, `cargo-hack`, and the other gate tools are not needed.
 2. Clone the repository and configure the build shell as in steps 1 and 2 of
-   [Building from Source](./from-source.md#1-clone-and-initialize-the-repository).
+   [Build from Source](./from-source.md#1-clone-and-initialize-the-repository).
 3. Build the native libraries in order:
    [cuDF](./from-source.md#build-cudf-and-the-shared-rmm-prefix),
    [cuVS](./from-source.md#build-cuvs),
@@ -40,7 +40,7 @@ To build only the server and its dependencies:
    ```
 
    For device diagnostics, build with `--features cugraph,cuvs,cuml,nvml`
-   instead ([NVML diagnostics](./rust-dependency.md#nvml-diagnostics)).
+   instead ([NVML diagnostics](./application-build.md#nvml-diagnostics)).
 
 5. Start `target/release/algeon_server`. It needs no configuration file and
    listens on `127.0.0.1:50051`. Start it from the build shell, which clears

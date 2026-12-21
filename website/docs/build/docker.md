@@ -141,7 +141,7 @@ shutdown. Increase the timeout if you raise `observability.shutdown_grace_secs`.
 
 The [packaging script](https://github.com/algeon-dev/algeon/blob/main/docker/build-image.sh)
 builds the server and bundles local RAPIDS libraries. Follow
-[Building from Source](./from-source.md) first. For a different target GPU,
+[Build from Source](./from-source.md) first. For a different target GPU,
 [choose architectures](#gpu-architectures) before building.
 
 ## Prerequisites

@@ -24,7 +24,7 @@ rounding down in bytes.
 Both `add_exclusive_device(0)` and the standalone server declare whole-device
 allocator ownership. Each attempt takes a single compatible GPU. Spare memory
 on another device cannot enlarge its grant. See
-[Capacity and allocation](../design/admission.mdx#device-profiles-and-grants)
+[Capacity and allocation](../design/memory-and-query-lifetime.mdx#device-profiles-and-grants)
 for frozen data, reserves and worker requirements.
 
 ## Read the ledger and the peak
@@ -52,7 +52,7 @@ pool may impose a lower limit. Project and filter before staging. GPU-resident
 inputs bypass host input staging.
 
 Separately, `host_spill_limit_bytes` can reserve pinned host space for
-[stored batches](../design/admission.mdx#host-spill). The default is zero.
+[stored batches](../design/memory-and-query-lifetime.mdx#host-spill). The default is zero.
 Neither host budget increases the GPU grant.
 
 ## Bound waiting
@@ -64,7 +64,7 @@ queue or expired wait returns `service_overloaded`. Read results to EOF
 or cancel them. An unread stream can keep a slot occupied until cleanup.
 
 Use the [admission settings](../reference/server-configuration.mdx#admission)
-or [Rust device profiles](./datafusion-session.mdx#admission-configuration).
+or [Rust device profiles](./rust-and-datafusion.mdx#admission-configuration).
 Check the server's startup log for each GPU's effective capacity, query limit,
 active attempts and workers. Check [backend diagnostics](./observability.mdx#backend-diagnostics)
 for current commitments.

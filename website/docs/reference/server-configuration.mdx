@@ -1,6 +1,6 @@
 ---
 sidebar_position: 6.1
-slug: /integration/configuration
+title: Server Configuration
 description: Configure Flight SQL server settings in TOML and override individual values with environment variables.
 ---
 
@@ -10,7 +10,7 @@ description: Configure Flight SQL server settings in TOML and override individua
 
 For a working `server.toml` and startup checks, see
 [Server Deployment](../integration/server-deployment.mdx). To configure
-an embedded application, use the [Rust backend builder](../integration/datafusion-session.mdx#admission-configuration).
+an embedded application, use the [Rust backend builder](../integration/rust-and-datafusion.mdx#admission-configuration).
 
 The server applies defaults, then the TOML file, then environment overrides.
 `--config` takes precedence over `ALGEON_SERVER_CONFIG_FILE`.
@@ -189,7 +189,7 @@ Set all three of `worker_count`, `stream_pool_size` and `lane_count` or omit all
   the CUDA-visible total as the ceiling and specify `backend_reserve_bytes`.
 - Query caps stay fixed. Each attempt gets
   `host_spill_limit_bytes / max_active_attempts` rounded down for
-  [host spill](../design/admission.mdx#host-spill).
+  [host spill](../design/memory-and-query-lifetime.mdx#host-spill).
 
 ## Native execution {/* #native-execution */}
 
@@ -357,7 +357,7 @@ at startup.
 - A binary without the `cugraph` feature can expose the frontend, but
   execution returns a structured `required_feature_disabled` error.
 - Per-call graph values, such as a named `construction_policy`, override these
-  defaults ([Graph Inputs and Construction](../cugraph/graph-options.mdx)).
+  defaults ([Graph Inputs](../cugraph/graph-inputs.mdx)).
 - Input buffers shared by slices or by different source partitions count once
   across retained batches. GPU-resident inputs bypass host input staging.
 - Staging limits apply to host RAM apart from the device grant, and the

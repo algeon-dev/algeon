@@ -1,10 +1,10 @@
 ---
 unlisted: true
-title: Fork changes
+title: Forks
 description: What Algeon's pinned cuDF, cuGraph and cuVS forks add to upstream 26.12, and the nvForest build patch applied with the unforked cuML pin.
 ---
 
-# Fork changes
+# Forks
 
 Algeon pins cuDF, cuGraph and cuVS as Git submodules of its own forks, each
 on an `algeon-26.12` branch over upstream `v26.12.00`. The generic bug fixes

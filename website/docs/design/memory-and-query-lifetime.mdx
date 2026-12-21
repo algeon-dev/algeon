@@ -1,13 +1,12 @@
 ---
 sidebar_position: 6
-slug: /design/admission
-title: Memory and query lifetime
+title: Memory and Query Lifetime
 description: Why a query can wait on a GPU with free memory, what happens at its limit and when the next query can start.
 ---
 
 import {AttemptLifetime, AllocationPath} from '@site/src/components/design/GuideDiagrams';
 
-# Memory and query lifetime
+# Memory and Query Lifetime
 
 A query can wait even when the GPU has free memory. Each running query
 gets a fixed budget, called a **grant**. Even the unused part counts

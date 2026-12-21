@@ -1,12 +1,12 @@
 ---
 sidebar_position: 5
-title: GPU table functions
+title: GPU Table Functions
 description: Follow a PageRank query through cuDF and cuGraph, see which buffers move and learn when repeated calls can differ.
 ---
 
 import {GpuUdtfFlow} from '@site/src/components/design/GuideDiagrams';
 
-# GPU table functions
+# GPU Table Functions
 
 A GPU table function takes a SQL query as input and returns a table you
 can filter, join or aggregate. The inputs and outputs can stay on the GPU
@@ -51,7 +51,7 @@ the GPU and the scores come back as Arrow batches.
 ## Which data gets copied? {/* #from-cudf-columns-to-a-cugraph-result */}
 
 cuGraph borrows the edge columns from cuDF and builds its own graph.
-[Normalizing vertex IDs](../cugraph/graph-options.mdx#vertex-id-width)
+[Normalizing vertex IDs](../cugraph/graph-inputs.mdx#vertex-id-width)
 can allocate temporary columns.
 
 PageRank owns its output arrays. Algeon copies them into cuDF columns on
@@ -64,7 +64,7 @@ A CUDA call can return while the GPU is still reading. A
 [read lease](https://github.com/algeon-dev/algeon/blob/main/components/algeon-interop/src/lease.rs)
 makes the consumer wait for the producer and keeps the buffers alive until
 the read completes. If completion can't be confirmed, retained storage
-stays allocated and [cleanup](./admission.mdx#resident-handoff-and-release)
+stays allocated and [cleanup](./memory-and-query-lifetime.mdx#resident-handoff-and-release)
 can take the device out of service.
 
 ### What about vectors and models? {/* #cuvs-and-cuml-layouts-and-result-ownership */}
@@ -82,7 +82,7 @@ and models fitted by a function last only for that execution.
 ## What counts toward the memory limit? {/* #resident-results-and-the-query-memory-cap */}
 
 Input matrices, temporary storage and results share the query's
-[GPU grant](./admission.mdx#device-profiles-and-grants) with the surrounding
+[GPU grant](./memory-and-query-lifetime.mdx#device-profiles-and-grants) with the surrounding
 SQL. A [cached graph](../cugraph/overview.mdx#reuse-in-bounded-servers)
 has a separate charge. Running PageRank on it still uses the query's budget.
 
@@ -127,7 +127,7 @@ For the same inputs, options and GPU, watch for these differences.
 
 </details>
 
-Use [`CREATE TABLE ... AS`](../cugraph/graph-options.mdx#reuse-algorithm-results)
+Use [`CREATE TABLE ... AS`](../cugraph/graph-inputs.mdx#reuse-algorithm-results)
 to reuse the same result across queries.
 
 ## How can I check for copies? {/* #observe-the-boundaries */}

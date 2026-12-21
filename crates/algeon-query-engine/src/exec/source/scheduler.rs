@@ -14,7 +14,7 @@
 //! for an admitted attempt, its auxiliary permits also bound the worker arm. The worker does not
 //! host-synchronize the decode; see `ReadinessEvent`. Design owner:
 //! `website/docs/design/data-path.mdx` and
-//! `website/docs/design/admission.mdx#device-profiles-and-grants`.
+//! `website/docs/design/memory-and-query-lifetime.mdx#device-profiles-and-grants`.
 
 use std::{
     sync::{

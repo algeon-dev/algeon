@@ -7,11 +7,11 @@ the failure detail for the caller to copy out.
 
 [`algeon-cuml`](https://docs.rs/algeon-cuml) owns the handles, models and
 stream pools these functions create; applications use
-[`algeon`](https://algeon.dev/integration/datafusion-session).
+[`algeon`](https://algeon.dev/integration/rust-and-datafusion).
 
 On Linux, the build script links an installed shim from `CUML_INSTALL_DIR` or from
 `cuml-install` under `ALGEON_NATIVE_DIR`, and takes the matching cuDF and
 cuVS prefixes from `CUDF_INSTALL_DIR` and `CUVS_INSTALL_DIR` or the same
 root, the layout that
-[Building for an application](https://algeon.dev/build/rust-dependency)
+[Application Build](https://algeon.dev/build/application-build)
 produces.

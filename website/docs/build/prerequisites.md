@@ -165,12 +165,12 @@ Changing architectures also requires rebuilding the native libraries.
 
 Native binaries target the build GPU by default. When they must run on a
 different GPU, choose the architecture list before the first native build as
-described in [Building from Source](./from-source.md#choosing-cuda-architectures).
+described in [Build from Source](./from-source.md#choosing-cuda-architectures).
 
 ## Registry application build environment
 
 An application using packaged `algeon` still needs the
-[feature-selected native installations](./rust-dependency.md#2-build-the-required-native-libraries),
+[feature-selected native installations](./application-build.md#2-build-the-required-native-libraries),
 a CUDA toolkit and a compatible host toolchain. The `cuvs` dependency, also
 required by `cugraph` and `cuml`, uses CMake package discovery and compiles a C
 ABI probe. cuGraph discovery uses `readelf` and `ldd`. Install binutils and the
@@ -245,4 +245,4 @@ enabled = true
 
 Retention defaults to 30 days, 100 runs, or 1 GB, whichever comes first.
 
-Continue with [Building from Source](./from-source.md).
+Continue with [Build from Source](./from-source.md).

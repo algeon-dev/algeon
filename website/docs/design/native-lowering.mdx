@@ -1,13 +1,12 @@
 ---
 sidebar_position: 2
-slug: /design/native-lowering
-title: From SQL to a GPU plan
+title: Native Lowering
 description: Follow a grouped sum from SQL to GPU tasks and check which parts of the plan will run on the GPU.
 ---
 
 import {PlanTranslation, PlanSelection} from '@site/src/components/design/GuideDiagrams';
 
-# From SQL to a GPU plan
+# Native Lowering <span className="heading-subtitle">From SQL to a GPU plan</span>
 
 DataFusion decides how to compute a SQL result. Algeon then checks which
 parts of that physical plan it can translate into GPU operations. This

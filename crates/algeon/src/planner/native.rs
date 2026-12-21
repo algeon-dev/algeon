@@ -100,7 +100,7 @@ fn enforce_no_datafusion_cpu(plan: &dyn ExecutionPlan, report: Option<&PlanningR
 /// candidate's column or blocking element travels as `ClientDetail`, its
 /// bounded classification as log-safe facts, and the admission rejection's
 /// own facts as raw facts, following the disclosure model in
-/// `website/docs/design/errors.mdx`.
+/// `website/docs/design/error-ownership.mdx`.
 pub(crate) fn final_plan_requirement_error(
     plan: &dyn ExecutionPlan,
     disposition: FinalPlanDisposition,

@@ -234,7 +234,7 @@ the GPU. Native stages can keep intermediate relations there until the
 final rows return as Arrow record batches. Execution mode controls whether
 unsupported operators stay on DataFusion's CPU path or cause planning to
 fail; the examples here require native execution. Each GPU query attempt
-receives a fixed [memory grant](/design/admission), enforced during execution.
+receives a fixed [memory grant](/design/memory-and-query-lifetime), enforced during execution.
 
 ## Beside the engines already on the lake
 
@@ -260,7 +260,7 @@ excludes adapters for engines other than DataFusion.
 
 The table describes the October 2026 runs. For current support, see
 [Iceberg catalogs](/integration/data-sources#iceberg-support), [object storage](/design/data-path#object-storage-and-libcurl)
-and [aggregate spill to host memory](/design/admission#host-spill).
+and [aggregate spill to host memory](/design/memory-and-query-lifetime#host-spill).
 
 <Table>
 <thead><tr><th>Gap</th><th>At publication</th><th>Plans at publication</th></tr></thead>

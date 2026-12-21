@@ -1,7 +1,7 @@
 //! Byte and row caps for bounded source reads and source-adjacent aggregate batches.
 //!
 //! The query domain's allocator is the only enforcer of the attempt's cap (see
-//! `website/docs/design/admission.mdx#allocation-enforcement`, "The allocation
+//! `website/docs/design/memory-and-query-lifetime.mdx#allocation-enforcement`, "The allocation
 //! path"). The policy here decides how much input one read or one raw batch
 //! requests at a time, measured by the planner's decoded estimate
 //! (`query_planning::chunk::decoded`), so that the decoded columns, staged

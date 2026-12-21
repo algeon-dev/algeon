@@ -74,7 +74,7 @@ PYTHON
 
 Expect four rows in any order, each with a `vertex` (1 through 4) and its
 PageRank score in `value`. Follow the [Flight SQL quickstart](https://algeon.dev/integration/flight-sql-server#quickstart)
-to collect execution statistics, or [embed Algeon in Rust](https://algeon.dev/integration/datafusion-session#quickstart).
+to collect execution statistics, or [embed Algeon in Rust](https://algeon.dev/integration/rust-and-datafusion#quickstart).
 
 ## Supported algorithms
 
@@ -106,15 +106,14 @@ of Parquet files becomes a table. Query `events.parquet` as `events`.
 
 | Feature | Support | Notes |
 | --- | :---: | --- |
-| [Local files and directories](https://algeon.dev/integration/data-sources#parquet) | ✅ Yes | Single or multiple files |
-| [S3 and compatible storage](https://algeon.dev/integration/data-sources#s3) | ✅ Yes | Configure `[s3]`. Multi-file GPU scans need [cached footers](https://algeon.dev/design/data-path#object-storage-and-libcurl). |
-| [Mixed file schemas](https://algeon.dev/design/native-lowering#parquet-source-schema) | 🟡 Limited | Names, order and Arrow types must match. Nullable columns can be required in some files. |
-| [Projection pushdown](https://algeon.dev/design/data-path#projection-and-scan-pruning) | ✅ Yes | Skips columns unused by the query. |
-| [Row-group pruning](https://algeon.dev/design/data-path#projection-and-scan-pruning) | ✅ Yes | Uses min/max and null counts to skip groups that cannot match. |
-| [Filter pushdown](https://algeon.dev/design/native-lowering#scan-predicates) | 🟡 Limited | cuDF can filter before a scan limit or row count, or by Bloom filter. Most `WHERE` filters run after decoding. |
-| [Bloom filters](https://algeon.dev/design/data-path#projection-and-scan-pruning) | 🟡 Limited | Local files only. Equality on one mostly distinct integer or string column, such as `id = 42`, when every row group stores a Bloom filter that is small next to the columns read. |
-| [Dynamic filters](https://algeon.dev/design/gpu-execution#runtime-dynamic-filters) | 🟡 Limited | Eligible single-key joins can narrow a scan at runtime. |
-| Writes | ❌ No | Read-only |
+| [Local files and directories](https://algeon.dev/integration/data-sources#parquet) | ✅ | Single or multiple files |
+| [S3 and compatible storage](https://algeon.dev/integration/data-sources#s3) | ✅ | Configure `[s3]`. Multi-file GPU scans need [cached footers](https://algeon.dev/design/data-path#object-storage-and-libcurl). |
+| [Mixed file schemas](https://algeon.dev/design/native-lowering#parquet-source-schema) | 🟡 | Names, order and Arrow types must match. Nullable columns can be required in some files. |
+| [Projection pushdown](https://algeon.dev/design/data-path#projection-and-scan-pruning) | ✅ | Skips columns unused by the query. |
+| [Row-group pruning](https://algeon.dev/design/data-path#projection-and-scan-pruning) | ✅ | Uses min/max and null counts to skip groups that cannot match. |
+| [Filter pushdown](https://algeon.dev/design/native-lowering#scan-predicates) | 🟡 | cuDF can filter before a scan limit or row count, or by Bloom filter. Most `WHERE` filters run after decoding. |
+| [Bloom filters](https://algeon.dev/design/data-path#projection-and-scan-pruning) | 🟡 | Local files only. Equality on one mostly distinct integer or string column, such as `id = 42`, when every row group stores a Bloom filter that is small next to the columns read. |
+| [Dynamic filters](https://algeon.dev/design/gpu-execution#runtime-dynamic-filters) | 🟡 | Eligible single-key joins can narrow a scan at runtime. |
 
 <details>
 <summary>Which filters can skip row groups?</summary>
@@ -141,16 +140,24 @@ on the Flight SQL server.
 
 | Feature | Support | Notes |
 | --- | :---: | --- |
-| [Iceberg REST](https://algeon.dev/integration/data-sources#catalog-access-and-snapshots) | 🟡 Limited | Anonymous, OAuth2 or bearer token. No SigV4, including Glue REST and S3 Tables REST. |
-| [AWS Glue](https://algeon.dev/integration/data-sources#connect-a-catalog) | ✅ Yes | Uses the AWS credential chain. |
-| [Snapshot reads](https://algeon.dev/integration/data-sources#when-do-new-commits-appear) | ✅ Yes | One current snapshot per table per query. The next catalog query sees new commits. |
-| [Data and delete files](https://algeon.dev/integration/data-sources#iceberg-rejections) | 🟡 Limited | Unencrypted files only. All S3 files in a scan must share one bucket after pruning. |
-| Manifest and file pruning | ✅ Yes | Top-level comparisons, `IN`, null checks, `LIKE 'prefix%'` and `starts_with` |
-| [Schema evolution](https://algeon.dev/integration/data-sources#how-schema-changes-affect-old-files) | 🟡 Limited | Top-level additions, renames, reordering and numeric widening. Requires field IDs or a default name mapping. |
-| [Position deletes](https://algeon.dev/integration/data-sources#delete-files) | ✅ Yes | Parquet delete files |
-| Equality deletes | 🟡 Limited | Top-level `boolean`, `int`, `long`, `date` or `string` keys |
-| V3 deletion vectors | ✅ Yes | Puffin files |
-| Time travel, metadata tables and writes | ❌ No | Current snapshot only |
+| [Iceberg REST](https://algeon.dev/integration/data-sources#catalog-access-and-snapshots) | 🟡 | Anonymous, OAuth2 or bearer token. No SigV4, including Glue REST and S3 Tables REST. |
+| [AWS Glue](https://algeon.dev/integration/data-sources#connect-a-catalog) | ✅ | Uses the AWS credential chain. |
+| [Snapshot reads](https://algeon.dev/integration/data-sources#when-do-new-commits-appear) | ✅ | One current snapshot per table per query. The next catalog query sees new commits. |
+| [Data and delete files](https://algeon.dev/integration/data-sources#iceberg-rejections) | 🟡 | Unencrypted files only. All S3 files in a scan must share one bucket after pruning. |
+| Manifest and file pruning | ✅ | Top-level comparisons, `IN`, null checks, `LIKE 'prefix%'` and `starts_with` |
+| [Schema evolution](https://algeon.dev/integration/data-sources#how-schema-changes-affect-old-files) | 🟡 | Top-level additions, renames, reordering and numeric widening. Requires field IDs or a default name mapping. |
+| [Position deletes](https://algeon.dev/integration/data-sources#delete-files) | ✅ | Parquet delete files |
+| Equality deletes | 🟡 | Top-level `boolean`, `int`, `long`, `date` or `string` keys |
+| V3 deletion vectors | ✅ | Puffin files |
+| Time travel, metadata tables and writes | ❌ | Current snapshot only |
+
+## Spilling
+
+`GROUP BY` queries can [spill to host memory](https://algeon.dev/design/memory-and-query-lifetime#host-spill)
+when GPU memory runs short. Set
+[`host_spill_limit_bytes`](https://algeon.dev/reference/server-configuration#admission)
+to enable it. Joins, sorts and GPU table functions do not spill yet, and
+nothing spills to disk.
 
 ## Performance
 
@@ -240,7 +247,7 @@ included <!-- capture:merrec-scale-audience-funnel.json:records.5.pokemon_buyers
 ## How it works
 
 Connect over [Arrow Flight SQL](https://algeon.dev/integration/flight-sql-server)
-or use a [DataFusion session](https://algeon.dev/integration/datafusion-session)
+or use a [DataFusion session](https://algeon.dev/integration/rust-and-datafusion)
 in Rust. Algeon uses [cuDF](https://docs.rapids.ai/api/cudf/stable/) for
 supported relational operations and cuGraph, cuVS and cuML for algorithms.
 Within a GPU fragment, intermediate rows stay in device memory. Results

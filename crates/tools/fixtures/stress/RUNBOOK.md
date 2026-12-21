@@ -14,7 +14,7 @@ ordinal `0`, its CUDA-visible capacity of
 enables a 6 GiB resident cap. The capacity comes from the current 96 GB GPU's
 CUDA total; NVML reports a different total. On another Linux
 CUDA/NVML host, set an explicit device limit within its CUDA-visible total.
-Device limits and resident charges follow [memory and query lifetime](../../../../website/docs/design/admission.mdx).
+Device limits and resident charges follow [memory and query lifetime](../../../../website/docs/design/memory-and-query-lifetime.mdx).
 
 | Profile | Service check | Submission window |
 | --- | --- | --- |

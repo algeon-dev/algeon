@@ -1,18 +1,18 @@
 ---
 sidebar_position: 6
-sidebar_label: Application Build
+title: Application Build
 description: Build the native libraries an external Rust application needs from the matching Algeon release, then configure its build and runtime loader environment.
 ---
 
-# Building for an Application
+# Application Build
 
 Build the native RAPIDS libraries and Algeon shims from the same source
 revision as your Rust package. Your Cargo features determine which libraries
 to build and where the compiler and runtime loader need to find them.
 
-This example uses unreleased `algeon` 0.2.0 with DataFusion 56.0 and the
-package archives from this checkout. For a path dependency, use the
-[checkout quickstart](../integration/datafusion-session.mdx#dependencies).
+This example uses `algeon` 0.2.0 from crates.io with DataFusion 56.0 and
+native libraries built from the `v0.2.0` tag. For a shorter first program, use
+the [quickstart](../integration/rust-and-datafusion.mdx#dependencies).
 
 ## 1. Select the release and configure the native build
 
@@ -22,15 +22,18 @@ A registry application that enables `cugraph` also compiles a C++20 shim against
 the installed headers. See
 [Registry application build environment](./prerequisites.md#registry-application-build-environment).
 
-Use the checkout that produced the package archives, or the matching source
-tag for a published package. Keep the checkout in a separate directory from
-the application. Initialize the pinned submodules before building:
+Clone the source tag that matches the package version, with its pinned
+submodules. Keep the checkout in a separate directory from the application:
 
 ```bash
-cd /absolute/path/to/algeon
-git submodule sync --recursive
-git submodule update --init --recursive
+git clone --branch v0.2.0 --recurse-submodules \
+  https://github.com/algeon-dev/algeon.git
+cd algeon
 ```
+
+In an existing checkout, run `git checkout v0.2.0`, then
+`git submodule sync --recursive` and
+`git submodule update --init --recursive`.
 
 Run the [build shell block](./from-source.md#2-configure-the-build-shell) from
 that checkout. It sets the absolute `ALGEON_ROOT`, CUDA paths and host compiler
@@ -109,7 +112,7 @@ A missing value stays `None`, or `null` in JSON. It is never reported as zero.
 not `nvml` is selected. NVML initialization or sampling failures leave query
 execution unchanged. Query allocation and pool statistics, admission and the
 device ledger use CUDA and RMM data only; see
-[Memory and query lifetime](../design/admission.mdx#device-observations).
+[Memory and query lifetime](../design/memory-and-query-lifetime.mdx#device-observations).
 
 ## 3. Create an external application
 
@@ -532,5 +535,5 @@ Direct binary execution confirms the query's result assertions on the available
 GPU.
 
 For development against the current source tree, switch to the
-[checkout manifest and program](../integration/datafusion-session.mdx#dependencies)
+[checkout manifest and program](../integration/rust-and-datafusion.mdx#dependencies)
 and rebuild the native libraries from that tree.

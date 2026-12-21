@@ -53,7 +53,7 @@ Substrait input and adapters for engines other than DataFusion are
 
 ## Longer term
 
-- Moving more state to [host memory](../design/admission.mdx#host-spill):
+- Moving more state to [host memory](../design/memory-and-query-lifetime.mdx#host-spill):
   frame streams, shared sources and sinks, join partitions and sorts, so a
   working set larger than the memory grant does not fail. Aggregates move
   their stored batches today.

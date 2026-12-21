@@ -11,7 +11,7 @@
 //! sizing boundaries are excluded from capability admission; missing size estimates
 //! do not trigger candidate rejections, as query limits are enforced by the
 //! query domain allocator during execution
-//! (`website/docs/design/admission.mdx#allocation-enforcement`).
+//! (`website/docs/design/memory-and-query-lifetime.mdx#allocation-enforcement`).
 //! The analysis pass is exhaustive. Every node receives a classification, and
 //! rejections preserve diagnostic facts identifying the first blocking contract
 //! for inclusion in planning reports.
