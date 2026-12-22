@@ -30,9 +30,19 @@ cudf-sys = { workspace = true }
 cugraph-sys = { workspace = true, optional = true }
 cuvs-sys = { workspace = true, optional = true }
 cuml-sys = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false }
+tonic = { workspace = true }
+tonic-health = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+tempfile = { workspace = true }
 
 [build-dependencies]
 rapids-build-support = { workspace = true }

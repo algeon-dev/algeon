@@ -134,6 +134,10 @@ Check container health from the host.
 docker ps --filter ancestor=ghcr.io/algeon-dev/algeon-server:latest
 ```
 
+The image runs [`algeon_server health-check`](../integration/server-deployment.mdx#health-checks)
+every 30 seconds. The check reads the container's environment, so name a TOML
+file with `ALGEON_SERVER_CONFIG_FILE` rather than with a `--config` argument.
+
 Use `docker stop -t 35 <container>` to allow the default 30 seconds for
 shutdown and the [forced exit](../integration/server-deployment.mdx#shut-down)
 after it. Increase the timeout if you raise `observability.shutdown_grace_secs`.

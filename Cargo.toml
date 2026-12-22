@@ -128,6 +128,7 @@ tempfile = "3.27"
 tokio = "1.52"
 tokio-util = "0.7"
 tonic = "0.14"
+tonic-health = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 typed-builder = "0.23"

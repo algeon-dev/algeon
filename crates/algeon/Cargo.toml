@@ -39,6 +39,7 @@ server = [
   "dep:tokio-util",
   "dep:toml",
   "dep:tonic",
+  "dep:tonic-health",
   "dep:uuid",
 ]
 # Application/test support surface; not part of the normal embedded/server report contract.
@@ -93,6 +94,7 @@ toml = { version = "1.1", optional = true }
 # feature already links aws-lc-rs.
 rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "std"] }
 tonic = { workspace = true, optional = true, features = ["tls-aws-lc", "tls-native-roots"] }
+tonic-health = { workspace = true, optional = true }
 tracing = { workspace = true }
 url = "2.5"
 uuid = { version = "1.23", features = ["v4"], optional = true }

@@ -6,6 +6,8 @@ use std::{
     env,
     error::Error as StdError,
     io::{BufRead, IsTerminal, Write},
+    net::SocketAddr,
+    path::PathBuf,
     process::ExitCode,
 };
 
@@ -20,6 +22,9 @@ use algeon::{
         hash_password,
     },
 };
+use health_check::Transport;
+
+mod health_check;
 
 const USAGE: &str = "\
 Usage:
@@ -27,6 +32,8 @@ Usage:
   algeon_server --version
   algeon_server --help
   algeon_server hash-password
+  algeon_server health-check [--config <path>] [--addr <ip:port>]
+                             [--client-cert <pem> --client-key <pem>]
 
 Options:
   --config <path>   TOML server configuration (overrides ALGEON_SERVER_CONFIG_FILE)
@@ -40,6 +47,10 @@ Options:
 Commands:
   hash-password     read a password from stdin and print its Argon2 PHC string for
                     [[auth.mode.users]] password_hash
+  health-check      ask the running server for its grpc.health.v1 status; exits 0 when it
+                    is SERVING and 1 otherwise. The configuration gives the address and
+                    whether to use TLS. --addr replaces the address. --client-cert and
+                    --client-key are for a server with tls.client_ca_path.
 
 Environment:
   ALGEON_SERVER_CONFIG_FILE   same as --config
@@ -64,6 +75,46 @@ enum Command {
     Version,
     Help,
     HashPassword,
+    HealthCheck(HealthCheckArgs),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HealthCheckArgs {
+    config: Option<String>,
+    addr: Option<SocketAddr>,
+    client_identity: Option<(PathBuf, PathBuf)>,
+}
+
+fn parse_health_check_args(args: impl IntoIterator<Item = String>) -> Result<HealthCheckArgs, String> {
+    let mut args = args.into_iter();
+    let mut parsed = HealthCheckArgs::default();
+    let (mut client_cert, mut client_key) = (None, None);
+    while let Some(arg) = args.next() {
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name.to_string(), Some(value.to_string())),
+            None => (arg, None),
+        };
+        if !matches!(name.as_str(), "--config" | "--addr" | "--client-cert" | "--client-key") {
+            return Err(format!("unknown health-check argument `{name}`"));
+        }
+        let value = value.or_else(|| args.next()).ok_or_else(|| format!("{name} needs a value"))?;
+        match name.as_str() {
+            "--config" => parsed.config = Some(value),
+            "--client-cert" => client_cert = Some(PathBuf::from(value)),
+            "--client-key" => client_key = Some(PathBuf::from(value)),
+            _ => {
+                let addr =
+                    value.parse().map_err(|_| format!("--addr must be an IP address and port, got `{value}`"))?;
+                parsed.addr = Some(addr);
+            },
+        }
+    }
+    parsed.client_identity = match (client_cert, client_key) {
+        (Some(cert), Some(key)) => Some((cert, key)),
+        (None, None) => None,
+        _ => return Err("--client-cert and --client-key need each other".to_string()),
+    };
+    Ok(parsed)
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
@@ -78,6 +129,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                     None => Ok(Command::HashPassword),
                     Some(extra) => Err(format!("hash-password takes no arguments, got `{extra}`")),
                 };
+            },
+            "health-check" if serve == ServeArgs::default() => {
+                return parse_health_check_args(args).map(Command::HealthCheck);
             },
             "--check-config" => serve.check_config = true,
             "--config" | "--log" => {
@@ -113,6 +167,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         },
         Command::HashPassword => hash_password_main(),
+        Command::HealthCheck(args) => health_check_main(args),
         Command::Serve(args) => serve_main(args),
     }
 }
@@ -154,6 +209,45 @@ fn hash_password_main() -> ExitCode {
             ExitCode::FAILURE
         },
     }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn health_check_main(args: HealthCheckArgs) -> ExitCode {
+    let config = match load_config(args.config) {
+        Ok(loaded) => loaded.config,
+        Err(error) => {
+            eprintln!("algeon_server health-check: {}", error.message());
+            return ExitCode::FAILURE;
+        },
+    };
+    let addr = args.addr.unwrap_or_else(|| health_check::local_addr(config.bind_addr));
+    let transport = match config.tls {
+        Some(_) => Transport::Tls {
+            identity: args.client_identity.as_ref().map(|(cert, key)| (cert.as_path(), key.as_path())),
+        },
+        None => Transport::Plaintext,
+    };
+    match health_check::check(addr, transport).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("algeon_server health-check: {addr}: {}", with_causes(error.as_ref()));
+            ExitCode::FAILURE
+        },
+    }
+}
+
+/// The message of `error` and of every cause that adds text.
+fn with_causes(error: &(dyn StdError + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text = format!("{text}: {cause_text}");
+        }
+        source = cause.source();
+    }
+    text
 }
 
 #[tokio::main]
@@ -344,6 +438,17 @@ mod tests {
         assert!(parse(&["--confg", "x"]).is_err());
         assert!(parse(&["serve"]).is_err());
         assert!(parse(&["hash-password", "extra"]).is_err());
+        assert_eq!(
+            parse(&["health-check", "--addr", "127.0.0.1:50052", "--client-cert=c.pem", "--client-key", "k.pem"]),
+            Ok(Command::HealthCheck(HealthCheckArgs {
+                config: None,
+                addr: Some("127.0.0.1:50052".parse().unwrap()),
+                client_identity: Some(("c.pem".into(), "k.pem".into())),
+            }))
+        );
+        assert!(parse(&["health-check", "--addr", "localhost:50051"]).is_err());
+        assert!(parse(&["health-check", "--client-cert", "c.pem"]).is_err());
+        assert!(parse(&["health-check", "--log", "debug"]).is_err());
     }
 
     #[test]

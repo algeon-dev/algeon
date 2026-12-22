@@ -29,6 +29,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Server, server::TcpIncoming};
+use tonic_health::pb::health_server::HealthServer;
 
 pub(crate) use crate::{
     attempt, backend, capability, cugraph_sql, cuml_sql, error as adapter_error, gpu_coverage, native_exec,
@@ -41,6 +42,7 @@ use crate::{
         config::{ConfigSources, non_default_settings},
         cugraph_sql::CUGRAPH_OPERATION_REGISTRY,
         forced_exit::ExitWatchdog,
+        health::ServerHealth,
         otlp::MetricsExportTask,
     },
 };
@@ -54,6 +56,7 @@ mod diagnostics;
 mod error;
 mod flight;
 mod forced_exit;
+mod health;
 mod io_lifecycle;
 mod observability;
 mod otlp;
@@ -146,7 +149,7 @@ pub struct FlightSqlServer {
     listen: Listen,
     shutdown: ServerShutdown,
     ctx: Arc<SessionContext>,
-    backend: Option<GpuBackend>,
+    backend: GpuBackend,
     otlp: Option<ServerOtlpConfig>,
     local_addr: Option<SocketAddr>,
 }
@@ -164,7 +167,7 @@ impl FlightSqlServer {
 
     /// Shared backend used by the server, when bounded query-service admission is active.
     pub fn backend(&self) -> Option<&GpuBackend> {
-        self.backend.as_ref()
+        Some(&self.backend)
     }
 
     /// Address of an adopted listener, when the caller pre-bound the socket.
@@ -331,7 +334,7 @@ impl FlightSqlServerBuilder {
             listen,
             shutdown: self.shutdown,
             ctx,
-            backend: Some(backend),
+            backend,
             otlp: effective_config.observability.otlp,
             local_addr,
         })
@@ -498,16 +501,17 @@ async fn serve_built_server(server: FlightSqlServer) -> Result<()> {
     };
     tracing::info!(bind_addr = %addr, tls_enabled, "starting Algeon Flight SQL server");
 
-    let metrics_export = match (&otlp, backend) {
-        (Some(otlp), Some(backend)) => Some(MetricsExportTask::start(otlp, backend)?),
-        _ => None,
-    };
+    let health = ServerHealth::new(backend.clone(), shutdown_supervisor.trigger.started.clone());
+    let metrics_export = otlp.as_ref().map(|otlp| MetricsExportTask::start(otlp, backend)).transpose()?;
 
     let (shutdown, watchdog_rx) =
         shutdown_future(shutdown, shutdown_supervisor.trigger(), cancellations, shutdown_token);
 
-    let server_result =
-        transport.add_service(FlightServiceServer::new(service)).serve_with_incoming_shutdown(incoming, shutdown).await;
+    let server_result = transport
+        .add_service(HealthServer::new(health))
+        .add_service(FlightServiceServer::new(service))
+        .serve_with_incoming_shutdown(incoming, shutdown)
+        .await;
 
     // The serve future can return before its shutdown future runs (for
     // example, on a transport error). Start the same supervised shutdown path

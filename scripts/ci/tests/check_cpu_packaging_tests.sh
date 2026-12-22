@@ -17,7 +17,7 @@ fail() {
   exit 1
 }
 
-if rg -n 'ensure_cpu_baseline|is_x86_feature_detected!' crates/algeon-server/src/bin/algeon_server.rs; then
+if rg -n 'ensure_cpu_baseline|is_x86_feature_detected!' crates/algeon-server/src/bin/algeon_server/*.rs; then
   fail "server still contains an in-process CPU feature check"
 fi
 echo "PASS: server has no in-process CPU feature detection"

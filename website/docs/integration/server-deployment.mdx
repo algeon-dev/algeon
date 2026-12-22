@@ -96,6 +96,34 @@ target/release/algeon_server --config server.toml
 4. If you enabled cuGraph, [run PageRank](./flight-sql-server.mdx#quickstart)
    and [check its execution statistics](./observability.mdx#query-stats).
 
+## Health checks {/* #health-checks */}
+
+The server answers the standard `grpc.health.v1.Health` service on the Flight
+SQL port, for the service names `""` and `arrow.flight.protocol.FlightService`.
+It needs no username or token.
+
+| Status | Condition |
+|---|---|
+| `SERVING` | At least one GPU admits queries. |
+| `NOT_SERVING` | Admission is closed on every GPU, or the drain has started. |
+
+The port opens after GPU startup, so a refused connection means that the server
+is still starting or has stopped. Configure a Kubernetes `grpc` probe with the
+Flight SQL port, or run the built-in client beside the server.
+
+```bash
+algeon_server health-check --config server.toml
+```
+
+The command takes the address and the use of TLS from the server's own
+configuration, and waits up to three seconds. `--addr` replaces the address.
+Over TLS it does not verify the server certificate, and it sends no
+credentials.
+
+A listener with `tls.client_ca_path` also asks a health client for a
+certificate. Pass `--client-cert` and `--client-key` to the command, and
+override the health check of the Docker image with them.
+
 ## Shut down
 
 Stop sending new requests and let clients finish or cancel streams. Send
