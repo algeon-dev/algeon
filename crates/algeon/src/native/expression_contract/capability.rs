@@ -16,7 +16,9 @@ use datafusion::{
         unicode::{character_length::CharacterLengthFunc, substr::SubstrFunc},
     },
     functions_aggregate::{
+        approx_distinct::ApproxDistinct,
         average::Avg,
+        bool_and_or::{BoolAnd, BoolOr},
         count::Count,
         median::Median,
         min_max::{Max, Min},
@@ -213,16 +215,22 @@ fn is_builtin_scalar_impl(fun: &ScalarUDF, builtin: &ScalarUDF) -> bool {
 /// Maps an aggregate function to its native lowering by implementation type,
 /// not by name: a user UDAF registered under a builtin name resolves to
 /// `None` and falls back to CPU.
+///
+/// `bool_and` and `bool_or` are the minimum and maximum over booleans, where
+/// false orders before true. `approx_distinct` is an estimate in DataFusion
+/// and exact natively.
 pub(in crate::native) fn native_aggregate_function_kind(fun: &AggregateUDF) -> Option<NativeAggregateFunction> {
     let implementation = fun.inner().as_ref() as &dyn Any;
     if implementation.is::<Sum>() {
         Some(NativeAggregateFunction::Sum)
-    } else if implementation.is::<Min>() {
+    } else if implementation.is::<Min>() || implementation.is::<BoolAnd>() {
         Some(NativeAggregateFunction::Min)
-    } else if implementation.is::<Max>() {
+    } else if implementation.is::<Max>() || implementation.is::<BoolOr>() {
         Some(NativeAggregateFunction::Max)
     } else if implementation.is::<Count>() {
         Some(NativeAggregateFunction::Count)
+    } else if implementation.is::<ApproxDistinct>() {
+        Some(NativeAggregateFunction::NUnique)
     } else if implementation.is::<Avg>() {
         Some(NativeAggregateFunction::Avg)
     } else if implementation.is::<Median>() {

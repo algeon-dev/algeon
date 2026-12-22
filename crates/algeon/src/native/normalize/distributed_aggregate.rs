@@ -261,6 +261,7 @@ fn distributed_aggregate_function_is_native_safe(kind: Option<NativeAggregateFun
                 | NativeAggregateFunction::Min
                 | NativeAggregateFunction::Max
                 | NativeAggregateFunction::Count
+                | NativeAggregateFunction::NUnique
                 | NativeAggregateFunction::Avg
         )
     )

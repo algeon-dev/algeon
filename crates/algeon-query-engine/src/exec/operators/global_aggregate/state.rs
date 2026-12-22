@@ -58,7 +58,9 @@ pub(in crate::exec) fn partial_global_aggregate_output_schema(
                 fields.push(Field::new(state.count(), AVG_COUNT_STATE_TYPE, false));
             },
             AggregateFunction::Count | AggregateFunction::NUnique => {
-                fields.push(Field::new(expr.alias.as_str(), ArrowDataType::Int64, false));
+                // The merged state is the output column, so it has the declared count type.
+                let output_field = global_aggregate_output_field(expr.alias.as_str(), aggregate_output_schema)?;
+                fields.push(output_field.with_nullable(false));
             },
             AggregateFunction::Sum | AggregateFunction::Min | AggregateFunction::Max => {
                 fields.push(global_aggregate_output_field(expr.alias.as_str(), aggregate_output_schema)?);

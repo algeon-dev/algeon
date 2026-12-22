@@ -105,15 +105,17 @@ reading the list values.
 
 ## Aggregates
 
-Native aggregate functions are `sum`, `min`, `max`, `count`, `avg`, `median`,
-`stddev`/`stddev_samp`, `stddev_pop`, `var`/`variance`/`var_samp`/`var_sample`
-and `var_pop`/`var_population`. `COUNT(DISTINCT expression)` is supported;
+Native aggregate functions are `sum`, `min`, `max`, `count`, `avg`, `bool_and`,
+`bool_or`, `approx_distinct`, `median`, `stddev`/`stddev_samp`, `stddev_pop`,
+`var`/`variance`/`var_samp`/`var_sample` and `var_pop`/`var_population`. `COUNT(DISTINCT expression)` is supported;
 other distinct aggregates and ordered aggregate arguments are not.
 
 - `avg` keeps sum and count state for partial/final execution and divides as
   DataFusion does: a `Decimal128` average truncates toward zero at its output
   scale. `avg` over a `Decimal128` with precision above 25 is not native,
   because DataFusion sums it as `Decimal256`.
+- `approx_distinct` returns the exact number of distinct non-null values, where
+  DataFusion returns an estimate.
 - `median` is single-stage, and a plan that mixes it with floating statistical
   aggregates is rejected.
 - `SELECT DISTINCT` and a distinct `UNION` are grouped aggregates over every

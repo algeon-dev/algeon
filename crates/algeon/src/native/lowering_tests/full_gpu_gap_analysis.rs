@@ -50,11 +50,13 @@ const AGGREGATE_FUNCTION_CASES: &[GpuGapCase] = &[
         id: "aggregate_approx_distinct",
 
         sql: "SELECT APPROX_DISTINCT(name) AS distinct_names FROM bench",
-        expected: ExpectedGpuCoverageOutcome::NotSupported {
-            reason: CapabilityReason::UnsupportedOperator,
-            unsupported_category: "aggregate_approx_distinct",
-            blocking: ("aggregate_function", "aggregate function approx_distinct"),
-        },
+        expected: ExpectedGpuCoverageOutcome::Selected,
+    },
+    GpuGapCase {
+        id: "aggregate_bool_and_or",
+
+        sql: "SELECT key, BOOL_AND(flag) AS every_flag, BOOL_OR(flag) AS any_flag FROM bench GROUP BY key",
+        expected: ExpectedGpuCoverageOutcome::Selected,
     },
     GpuGapCase {
         id: "aggregate_approx_percentile_cont",

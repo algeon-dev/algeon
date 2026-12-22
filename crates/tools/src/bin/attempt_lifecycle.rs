@@ -79,11 +79,11 @@ async fn run() -> anyhow::Result<()> {
         .collect()
         .await?;
 
-    // approx_distinct runs on DataFusion CPU; its Parquet input can execute natively.
+    // bit_xor runs on DataFusion CPU; its Parquet input can execute natively.
     run_and_print(
         &backend.begin_attempt(AttemptOptions::default())?,
         &ctx_a,
-        "SELECT approx_distinct(value) FROM fallback_values",
+        "SELECT bit_xor(value) FROM fallback_values",
     )
     .await?;
 

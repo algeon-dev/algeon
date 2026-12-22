@@ -3,11 +3,18 @@
 //! Each case runs over `t`, which holds NULLs, NaN, ties and boundary values,
 //! and over the empty table `e` with the same schema.
 
-use std::{fs::File, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs::{File, create_dir},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use algeon::{
     GpuExecutionMode,
-    backend::{GpuBackend, GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership},
+    backend::{
+        GpuBackend, GpuBackendBuilder, GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership,
+    },
 };
 use arrow::{
     array::{
@@ -15,20 +22,22 @@ use arrow::{
         StringArray, TimestampMicrosecondArray,
     },
     datatypes::{DataType, Field, Schema, TimeUnit},
-    util::display::array_value_to_string,
+    util::display::{ArrayFormatter, FormatOptions},
 };
 use datafusion::{
     error::DataFusionError,
     execution::SessionStateBuilder,
+    physical_plan::displayable,
     prelude::{ParquetReadOptions, SessionConfig, SessionContext},
 };
-use parquet::arrow::ArrowWriter;
+use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
 
 const ROWS: usize = 240;
+const ROW_GROUP_ROWS: usize = 8192;
 
 /// One value in seven is NULL, at rows that differ per column.
 fn nullable<T>(row: usize, column: usize, value: T) -> Option<T> {
-    ((row * 5 + column * 3) % 7 != 0).then_some(value)
+    (!(row * 5 + column * 3).is_multiple_of(7)).then_some(value)
 }
 
 /// `k` partitions, `o` orders with ties, and the other columns carry values.
@@ -105,7 +114,8 @@ fn fixture() -> RecordBatch {
 }
 
 fn write(path: &Path, batch: &RecordBatch) {
-    let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
+    let properties = WriterProperties::builder().set_max_row_group_row_count(Some(ROW_GROUP_ROWS)).build();
+    let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), Some(properties)).unwrap();
     writer.write(batch).unwrap();
     writer.close().unwrap();
 }
@@ -119,19 +129,28 @@ struct Sessions {
 
 impl Sessions {
     async fn new(mode: GpuExecutionMode) -> Self {
+        let batch = fixture();
+        let tables = [("t", vec![batch.clone()]), ("e", vec![batch.slice(0, 0)])];
+        Self::over(GpuBackend::builder().with_execution_mode(mode), GpuDeviceProfile::new(0), &tables).await
+    }
+
+    /// Registers each table as a directory with one Parquet file per batch.
+    async fn over(builder: GpuBackendBuilder, profile: GpuDeviceProfile, tables: &[(&str, Vec<RecordBatch>)]) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
-        let backend = GpuBackend::builder().with_devices([device]).with_execution_mode(mode).build().unwrap();
+        let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
+        let backend = builder.with_devices([device]).build().unwrap();
         let gpu = SessionContext::new_with_state(
             backend.install_on(SessionStateBuilder::new_with_default_features()).unwrap().build(),
         );
         let cpu = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
-        let batch = fixture();
-        for (table, batch) in [("t", batch.clone()), ("e", batch.slice(0, 0))] {
-            let path = directory.path().join(format!("{table}.parquet"));
-            write(&path, &batch);
+        for (table, files) in tables {
+            let path = directory.path().join(table);
+            create_dir(&path).unwrap();
+            for (file, batch) in files.iter().enumerate() {
+                write(&path.join(format!("{file}.parquet")), batch);
+            }
             for context in [&gpu, &cpu] {
-                context.register_parquet(table, path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+                context.register_parquet(*table, path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
             }
         }
         Self { _directory: directory, backend, gpu, cpu }
@@ -140,7 +159,7 @@ impl Sessions {
     async fn on_gpu(&self, sql: &str) -> Result<Vec<String>, String> {
         let result = self.backend.sql(&self.gpu, sql).collect().await.map_err(|failure| {
             let rule = failure.algeon_error().and_then(|error| error.fact_value("rule")).unwrap_or_default();
-            format!("{failure} {rule}")
+            format!("{} {rule}", failure.client_message())
         })?;
         Ok(render(&result.batches))
     }
@@ -151,11 +170,19 @@ impl Sessions {
 
     /// Runs every case and reports all the differences at once.
     async fn assert_parity(&self, cases: &[&str]) {
+        self.assert_equivalent(&cases.iter().map(|case| (*case, *case)).collect::<Vec<_>>()).await;
+    }
+
+    /// Runs the first query of each pair on the GPU and compares it with the
+    /// second one on the CPU, for functions DataFusion only estimates.
+    async fn assert_equivalent(&self, cases: &[(&str, &str)]) {
         let mut failures = Vec::new();
-        for case in cases {
+        for (gpu_case, cpu_case) in cases {
             for table in ["t", "e"] {
-                let sql = case.replace("{t}", table);
-                let expected = self.on_cpu(&sql).await.unwrap_or_else(|error| panic!("CPU rejects `{sql}`: {error}"));
+                let sql = gpu_case.replace("{t}", table);
+                let cpu_sql = cpu_case.replace("{t}", table);
+                let expected =
+                    self.on_cpu(&cpu_sql).await.unwrap_or_else(|error| panic!("CPU rejects `{cpu_sql}`: {error}"));
                 match self.on_gpu(&sql).await {
                     Err(error) => failures.push(format!("{sql}\n  {error}")),
                     Ok(actual) if actual != expected => {
@@ -191,7 +218,8 @@ fn render(batches: &[RecordBatch]) -> Vec<String> {
                     if column.is_null(row) {
                         "NULL".to_string()
                     } else {
-                        format!("{:?}", array_value_to_string(column, row).unwrap())
+                        let options = FormatOptions::default().with_null("NULL");
+                        format!("{:?}", ArrayFormatter::try_new(column, &options).unwrap().value(row).to_string())
                     }
                 })
                 .collect::<Vec<_>>()
@@ -227,5 +255,93 @@ async fn regexp_replace_runs_natively_only_when_the_pattern_matches_once() {
     let sessions = Sessions::new(GpuExecutionMode::NativePreferred).await;
     let sql = "SELECT DISTINCT s, regexp_replace(s, 'a', 'x') AS r FROM t WHERE s IN ('banana', 'aaa') ORDER BY s";
     assert_eq!(sessions.on_gpu(sql).await.unwrap()[1..], [r#""aaa" "xaa""#, r#""banana" "bxnana""#]);
+    sessions.close().await;
+}
+
+/// `bool_and` and `bool_or` skip NULL and are NULL without a value, and
+/// `approx_distinct` is the exact distinct count.
+#[tokio::test]
+async fn boolean_and_distinct_aggregates_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT k, bool_and(b) AS a, bool_or(b) AS o FROM {t} GROUP BY k ORDER BY k",
+            "SELECT bool_and(b) AS a, bool_or(b) AS o, sum(v) AS s, count(*) AS c FROM {t}",
+            "SELECT bool_and(v > -60) AS a, bool_or(v > 60) AS o, bool_and(b) FILTER (WHERE v > 1000) AS n FROM {t}",
+            "SELECT k, bool_and(b) FILTER (WHERE v > 45) AS a, bool_or(v > 0) FILTER (WHERE b) AS o, count(b) AS c \
+             FROM {t} GROUP BY k ORDER BY k",
+            "SELECT id, bool_or(b) AS o, bool_and(b) AS a FROM {t} GROUP BY id ORDER BY id",
+            "SELECT k, count(*) AS c FROM {t} GROUP BY k HAVING bool_or(v = 50) ORDER BY k",
+            "SELECT count(*) AS c FROM (SELECT o, bool_and(b) AS a FROM {t} GROUP BY o) WHERE a IS NOT NULL AND NOT a",
+            "SELECT k, o, bool_and(b) AS a, bool_or(b) AS r FROM {t} GROUP BY ROLLUP (k, o) \
+             ORDER BY k, o, grouping(k), grouping(o)",
+            "SELECT id, k, bool_and(b) OVER (PARTITION BY k) AS a, bool_or(b) OVER (PARTITION BY k ORDER BY id ROWS UNBOUNDED PRECEDING) AS o \
+             FROM {t} ORDER BY id",
+            "SELECT k, stddev(v) AS s, bool_and(b) AS a FROM {t} GROUP BY k HAVING stddev(v) < 0 ORDER BY k",
+        ])
+        .await;
+    let exact = |column: &str| format!("arrow_cast(count(DISTINCT {column}), 'UInt64')");
+    let mut cases = Vec::new();
+    for column in ["v", "s", "d", "m", "b", "ts"] {
+        let count = exact(column);
+        cases.push((
+            format!("SELECT approx_distinct({column}) AS n FROM {{t}}"),
+            format!("SELECT {count} AS n FROM {{t}}"),
+        ));
+        cases.push((
+            format!("SELECT k, approx_distinct({column}) AS n FROM {{t}} GROUP BY k ORDER BY k"),
+            format!("SELECT k, {count} AS n FROM {{t}} GROUP BY k ORDER BY k"),
+        ));
+    }
+    cases.push((
+        "SELECT k, o, approx_distinct(s) AS n FROM {t} GROUP BY ROLLUP (k, o) ORDER BY k, o, grouping(k), grouping(o)"
+            .to_string(),
+        "SELECT k, o, arrow_cast(count(DISTINCT s), 'UInt64') AS n FROM {t} GROUP BY ROLLUP (k, o) \
+         ORDER BY k, o, grouping(k), grouping(o)"
+            .to_string(),
+    ));
+    cases.push((
+        "SELECT k, approx_distinct(s) FILTER (WHERE v > 0) AS n, sum(v) AS t, avg(v) AS a, count(DISTINCT s) AS c, \
+         bool_or(b) AS o FROM {t} GROUP BY k HAVING approx_distinct(s) > 3 ORDER BY approx_distinct(s), k"
+            .to_string(),
+        "SELECT k, arrow_cast(count(DISTINCT s) FILTER (WHERE v > 0), 'UInt64') AS n, sum(v) AS t, avg(v) AS a, \
+         count(DISTINCT s) AS c, bool_or(b) AS o FROM {t} GROUP BY k HAVING count(DISTINCT s) > 3 \
+         ORDER BY count(DISTINCT s), k"
+            .to_string(),
+    ));
+    let cases = cases.iter().map(|(gpu, cpu)| (gpu.as_str(), cpu.as_str())).collect::<Vec<_>>();
+    sessions.assert_equivalent(&cases).await;
+    sessions.close().await;
+}
+
+/// DataFusion plans partial and final stages over several files. They run as
+/// one native aggregate, so no DataFusion aggregate is left in the plan. The
+/// files also give the global aggregate several states to merge.
+#[tokio::test]
+async fn distributed_boolean_and_distinct_aggregates_run_as_one_native_aggregate() {
+    let _serial = super::root_gpu_fixture::lock();
+    let batch = fixture();
+    let files = (0..3).map(|file| batch.slice(file * ROWS / 3, ROWS / 3)).collect::<Vec<_>>();
+    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativePreferred);
+    let tables = [("t", files), ("e", vec![batch.slice(0, 0)])];
+    let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &tables).await;
+    let cases = [
+        (
+            "SELECT k, bool_and(b) AS a, bool_or(b) AS o, approx_distinct(s) AS n FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, bool_and(b) AS a, bool_or(b) AS o, arrow_cast(count(DISTINCT s), 'UInt64') AS n FROM {t} \
+             GROUP BY k ORDER BY k",
+        ),
+        (
+            "SELECT bool_and(b) AS a, bool_or(b) AS o, approx_distinct(v) AS n FROM {t}",
+            "SELECT bool_and(b) AS a, bool_or(b) AS o, arrow_cast(count(DISTINCT v), 'UInt64') AS n FROM {t}",
+        ),
+    ];
+    for (gpu_sql, _) in cases {
+        let plan = sessions.gpu.sql(&gpu_sql.replace("{t}", "t")).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(plan.contains("AlgeonNativeExec") && !plan.contains("AggregateExec"), "{plan}");
+    }
+    sessions.assert_equivalent(&cases).await;
     sessions.close().await;
 }
