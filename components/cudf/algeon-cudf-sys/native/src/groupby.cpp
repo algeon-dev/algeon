@@ -134,6 +134,50 @@ cudf_status_t cudf_aggregation_create_variance(int32_t ddof, cudf_aggregation_ha
   CUDF_RUST_CATCH
 }
 
+cudf_status_t cudf_aggregation_create_quantile(double quantile,
+                                               cudf_interpolation_t interpolation,
+                                               cudf_aggregation_handle* out)
+{
+  CUDF_RUST_NULL_CHECK(out, "out is null");
+  *out = nullptr;
+  // The comparison is false for NaN as well.
+  if (!(quantile >= 0.0 && quantile <= 1.0)) {
+    set_error("quantile must be in [0, 1]");
+    return CUDF_ERROR_INVALID_OPERATION;
+  }
+  cudf::interpolation cudf_interpolation;
+  switch (interpolation) {
+    case CUDF_INTERPOLATION_LOWER: cudf_interpolation = cudf::interpolation::LOWER; break;
+    case CUDF_INTERPOLATION_HIGHER: cudf_interpolation = cudf::interpolation::HIGHER; break;
+    default: set_error("invalid interpolation"); return CUDF_ERROR_INVALID_OPERATION;
+  }
+  CUDF_RUST_TRY
+  {
+    auto agg =
+      cudf::make_quantile_aggregation<cudf::groupby_aggregation>({quantile}, cudf_interpolation);
+    *out = reinterpret_cast<cudf_aggregation_handle>(agg.release());
+    return CUDF_SUCCESS;
+  }
+  CUDF_RUST_CATCH
+}
+
+cudf_status_t cudf_aggregation_create_collect_list(cudf_null_policy_t null_policy,
+                                                   cudf_aggregation_handle* out)
+{
+  CUDF_RUST_NULL_CHECK(out, "out is null");
+  *out = nullptr;
+  cudf::null_policy policy;
+  cudf_status_t status = to_cudf_null_policy(null_policy, &policy, "null_policy");
+  if (status != CUDF_SUCCESS) { return status; }
+  CUDF_RUST_TRY
+  {
+    auto agg = cudf::make_collect_list_aggregation<cudf::groupby_aggregation>(policy);
+    *out     = reinterpret_cast<cudf_aggregation_handle>(agg.release());
+    return CUDF_SUCCESS;
+  }
+  CUDF_RUST_CATCH
+}
+
 cudf_status_t cudf_aggregation_destroy(cudf_aggregation_handle handle)
 {
   try {

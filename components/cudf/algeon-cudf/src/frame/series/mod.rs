@@ -9,6 +9,7 @@ mod context;
 mod datetime;
 mod display;
 mod host_column_data;
+mod lists;
 mod owned;
 pub(crate) mod reduction;
 mod strings;
@@ -21,6 +22,7 @@ pub(crate) use context::{
 };
 pub use datetime::SeriesDatetimeOps;
 pub use host_column_data::HostColumnData;
+pub use lists::SeriesListOps;
 pub use owned::{IntoSeries, Series};
 pub use reduction::{ScalarReductionOutput, ScalarReductionOutputShape, SeriesPreparedScalarReduction};
 pub use strings::SeriesStringOps;

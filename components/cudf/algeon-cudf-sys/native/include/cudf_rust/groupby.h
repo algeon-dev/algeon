@@ -43,6 +43,13 @@ typedef enum {
   CUDF_NULL_POLICY_INCLUDE = 1,
 } cudf_null_policy_t;
 
+/// Which element a QUANTILE aggregation returns when the quantile falls between
+/// two elements.
+typedef enum {
+  CUDF_INTERPOLATION_LOWER  = 1,
+  CUDF_INTERPOLATION_HIGHER = 2,
+} cudf_interpolation_t;
+
 /// Create a simple aggregation (SUM, MIN, MAX, MEAN, MEDIAN, NUNIQUE).
 cudf_status_t cudf_aggregation_create(cudf_aggregation_kind_t kind, cudf_aggregation_handle* out);
 
@@ -55,6 +62,19 @@ cudf_status_t cudf_aggregation_create_std(int32_t ddof, cudf_aggregation_handle*
 
 /// Create a VARIANCE aggregation with ddof.
 cudf_status_t cudf_aggregation_create_variance(int32_t ddof, cudf_aggregation_handle* out);
+
+/// Create a QUANTILE aggregation over the non-null values of each group.
+///
+/// `quantile` lies in [0, 1] and selects position `quantile * (n - 1)` of the
+/// `n` sorted values. The result type is FLOAT64.
+cudf_status_t cudf_aggregation_create_quantile(double quantile,
+                                               cudf_interpolation_t interpolation,
+                                               cudf_aggregation_handle* out);
+
+/// Create a COLLECT_LIST aggregation. Each list holds the values of its group in
+/// input row order; `null_policy` says whether null values are collected.
+cudf_status_t cudf_aggregation_create_collect_list(cudf_null_policy_t null_policy,
+                                                   cudf_aggregation_handle* out);
 
 /// Destroy an aggregation handle. Ownership is consumed on call; success
 /// means cleanup completed and failure means the handle remains quarantined.

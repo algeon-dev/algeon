@@ -19,6 +19,7 @@
 #include "groupby.h"
 #include "io.h"
 #include "join.h"
+#include "lists.h"
 #include "memory_manager.h"
 #include "memory_resource.h"
 #include "partitioning.h"

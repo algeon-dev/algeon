@@ -269,6 +269,7 @@ add_library(
   src/join_mixed.cpp
   src/join_filter.cpp
   src/join_left_match.cu
+  src/lists.cpp
   src/unary.cpp
   src/binary.cpp
   src/decimal_arithmetic.cu

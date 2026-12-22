@@ -1,7 +1,8 @@
-use cudf::{AggSpec, DataFrame, ErrorCode, ErrorKind, Exec, GroupByAgg};
+use cudf::{AggSpec, DataFrame, ErrorCode, ErrorKind, Exec, GroupByAgg, QuantileInterpolation, Series, SortOptions};
 
 use crate::common::{
     assert_missing_column_error, column_from_slice, column_from_strs, dataframe_from_columns, error_context_value,
+    nullable_series, series,
 };
 
 fn assert_groupby_validation_error(err: &cudf::Error, operation: &str, reason: &str, remedy: &str) {
@@ -342,6 +343,82 @@ fn groupby_median() {
     assert_eq!(pairs, vec![(Some(1), Some(20.0)), (Some(2), Some(150.0))]);
 }
 
+fn groupby_quantile_returns_the_elements_around_the_position() {
+    let keys = column_from_slice(&[1i32, 2, 1, 1, 2, 3]).unwrap();
+    let vals = column_from_slice(&[f64::NAN, 5.0, f64::INFINITY, 1.0, 9.0, 4.0]).unwrap();
+    let df = dataframe_from_columns(vec!["key".into(), "value".into()], vec![keys, vals]).unwrap();
+    let quantile = |interpolation, alias: &str| {
+        AggSpec::new("value", GroupByAgg::Quantile { quantile: 0.5, interpolation }).with_alias(alias)
+    };
+
+    let result = df
+        .groupby(["key"])
+        .on(Exec::RETAINED)
+        .agg(&[quantile(QuantileInterpolation::Lower, "lower"), quantile(QuantileInterpolation::Higher, "higher")])
+        .unwrap()
+        .on(Exec::RETAINED)
+        .sort_values(["key"], SortOptions::new())
+        .unwrap();
+
+    let column = |name: &str| result.series(name).unwrap().to_vec_strict::<f64>().unwrap();
+    assert_eq!(column("lower"), vec![f64::INFINITY, 5.0, 4.0]);
+    assert_eq!(column("higher"), vec![f64::INFINITY, 9.0, 4.0]);
+
+    let outside =
+        AggSpec::new("value", GroupByAgg::Quantile { quantile: 1.5, interpolation: QuantileInterpolation::Lower });
+    assert!(df.groupby(["key"]).on(Exec::RETAINED).agg(&[outside]).is_err());
+}
+
+/// Lists hold a group's rows in input order. Joining skips nulls, and a list
+/// without a string or without a retained element becomes null.
+fn groupby_collected_lists_join_and_retain() {
+    let df = DataFrame::from_series([
+        ("key", series("key", &[1i32, 2, 1, 3, 1]).unwrap()),
+        ("s", nullable_series("s", &["a", "b", "", "", "c"], &[true, true, false, false, true]).unwrap()),
+        ("keep", series("keep", &[true, false, true, true, false]).unwrap()),
+    ])
+    .unwrap();
+    let collect = |column: &str, include_nulls, alias: &str| {
+        AggSpec::new(column, GroupByAgg::CollectList { include_nulls }).with_alias(alias)
+    };
+
+    let result = df
+        .groupby(["key"])
+        .on(Exec::RETAINED)
+        .agg(&[collect("s", true, "all"), collect("s", false, "valid"), collect("keep", true, "keep")])
+        .unwrap()
+        .on(Exec::RETAINED)
+        .sort_values(["key"], SortOptions::new())
+        .unwrap();
+
+    let column = |name: &str| result.series(name).unwrap();
+    let join = |lists: &Series, separator: &str| {
+        lists.on(Exec::RETAINED).list().join_strings(separator).unwrap().to_optional_strings().unwrap()
+    };
+    for name in ["all", "valid"] {
+        assert_eq!(join(&column(name), " - "), vec![Some("a - c".to_string()), Some("b".to_string()), None], "{name}");
+    }
+
+    let retained = column("all").on(Exec::RETAINED).list().retain(&column("keep")).unwrap();
+    assert_eq!(retained.null_count(), 1, "the second group keeps no element, the third keeps a null");
+    assert_eq!(join(&retained, ","), vec![Some("a".to_string()), None, None]);
+}
+
+fn joined_string_longer_than_i32_max_is_a_size_overflow() {
+    const ROWS: usize = 1 << 17;
+    let df = DataFrame::from_series([
+        ("key", series("key", &vec![1i32; ROWS]).unwrap()),
+        ("s", series("s", &vec!["x"; ROWS]).unwrap()),
+    ])
+    .unwrap();
+    let spec = AggSpec::new("s", GroupByAgg::CollectList { include_nulls: false }).with_alias("list");
+    let lists = df.groupby(["key"]).on(Exec::RETAINED).agg(&[spec]).unwrap().series("list").unwrap();
+
+    let error = lists.on(Exec::RETAINED).list().join_strings(&"-".repeat(1 << 15)).unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::SizeOverflow);
+}
+
 fn groupby_median_shortcut() {
     let keys = column_from_slice(&[1i32, 1, 1, 2, 2]).unwrap();
     let vals = column_from_slice(&[10.0f64, 20.0, 30.0, 100.0, 200.0]).unwrap();
@@ -646,6 +723,15 @@ pub(super) const CASES: &[(&str, fn())] = &[
     ("high_level_groupby_tests::groupby_with_options_include_null_keys", groupby_with_options_include_null_keys),
     ("high_level_groupby_tests::groupby_median", groupby_median),
     ("high_level_groupby_tests::groupby_median_shortcut", groupby_median_shortcut),
+    (
+        "high_level_groupby_tests::groupby_quantile_returns_the_elements_around_the_position",
+        groupby_quantile_returns_the_elements_around_the_position,
+    ),
+    ("high_level_groupby_tests::groupby_collected_lists_join_and_retain", groupby_collected_lists_join_and_retain),
+    (
+        "high_level_groupby_tests::joined_string_longer_than_i32_max_is_a_size_overflow",
+        joined_string_longer_than_i32_max_is_a_size_overflow,
+    ),
     ("high_level_groupby_tests::groupby_nunique", groupby_nunique),
     ("high_level_groupby_tests::groupby_nunique_shortcut", groupby_nunique_shortcut),
     (

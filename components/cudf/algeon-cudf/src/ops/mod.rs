@@ -29,6 +29,7 @@ pub(crate) mod factorization;
 pub mod filter;
 pub mod groupby;
 pub mod join;
+pub(crate) mod lists;
 pub mod lookup;
 pub mod materialization;
 pub mod partitioning;
