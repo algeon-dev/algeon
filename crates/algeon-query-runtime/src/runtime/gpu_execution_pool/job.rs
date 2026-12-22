@@ -370,9 +370,15 @@ impl Drop for JobTerminalGuard {
 /// it cannot cross the `JoinHandle` as a value; the awaiting side maps the
 /// error to `job_panic_error`, and detached jobs ignore it. The seat is held
 /// until this future completes, including through the panic path.
+///
+/// `_seat` precedes `guard` because parameters drop in reverse order. The job
+/// must leave the active count before its seat is free, or the next job is
+/// counted beside it and the peaks exceed the worker count. The guard's
+/// completion hook therefore runs on the seat and must not wait for a worker
+/// of the same pool.
 pub(super) async fn run_counted_job<F, T>(
-    mut guard: JobCounterGuard,
     _seat: WorkerSeat,
+    mut guard: JobCounterGuard,
     future: F,
 ) -> std::result::Result<T, ()>
 where
@@ -393,10 +399,10 @@ where
 
 /// [`run_counted_job`] for a body built from the job's worker correlation.
 /// The builder runs after `activate`, so the scope it receives names the
-/// seat the body will run on.
+/// seat the body will run on. The parameter order carries the same drop order.
 pub(super) async fn run_counted_job_scoped<B, F, T>(
-    mut guard: JobCounterGuard,
     _seat: WorkerSeat,
+    mut guard: JobCounterGuard,
     build_future: B,
 ) -> std::result::Result<T, ()>
 where

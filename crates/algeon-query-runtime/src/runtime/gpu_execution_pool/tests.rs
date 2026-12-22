@@ -783,6 +783,43 @@ fn completion_runs_without_drain_lock_and_precedes_zero_counter_transition() {
     assert!(completion_finished.load(Ordering::Acquire));
 }
 
+/// A seat freed before its job leaves the active count lets the next job start
+/// while both are counted, which pushes the peaks above the worker count.
+#[tokio::test(flavor = "current_thread")]
+async fn finished_job_leaves_the_active_count_before_its_seat_is_free() {
+    let pool = GpuExecutionPool::new(32, 2).unwrap();
+    let kind = GpuExecutionJobKind::QueryExecution;
+    let occupancy = |pool: &GpuExecutionPool| {
+        let free_workers = pool.inner.concurrency.available_permits();
+        let free_execution_workers = pool.inner.execution_workers.available_permits();
+        (pool.snapshot().active_jobs, free_workers, free_execution_workers)
+    };
+
+    for scoped in [false, true] {
+        // The completion hook runs in the guard's drop, just before the
+        // counters are released, so a seat freed too early is visible here.
+        let (sender, receiver) = mpsc::channel();
+        let hook_pool = pool.clone();
+        let guard = JobCounterGuard::new_with_completion(
+            kind,
+            Arc::clone(&pool.inner.counters),
+            Arc::clone(&pool.inner.drain),
+            pool.inner.query_tracker.clone(),
+            pool.new_job_observation(kind, RuntimeObservationHandle::disabled()),
+            Box::new(move || sender.send(occupancy(&hook_pool)).expect("test receives the occupancy")),
+        );
+        let seat = pool.inner.worker_seats().occupy(kind).await;
+        if scoped {
+            run_counted_job_scoped(seat, guard, |_scope| async {}).await.expect("scoped job completes");
+        } else {
+            run_counted_job(seat, guard, async {}).await.expect("job completes");
+        }
+
+        assert_eq!(receiver.recv().unwrap(), (1, 1, 0), "a counted job still holds its seat (scoped: {scoped})");
+        assert_eq!(occupancy(&pool), (0, 2, 1), "a finished job returns its count and seat (scoped: {scoped})");
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn final_pool_drop_is_safe_inside_current_thread_runtime() {
     let pool = GpuExecutionPool::new(3, 2).unwrap();
