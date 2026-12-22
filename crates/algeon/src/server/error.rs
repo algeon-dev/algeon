@@ -458,6 +458,7 @@ pub(crate) fn adapter_error_to_status(error: &Error) -> Status {
     }
     let status = match error.code() {
         ErrorCode::AlgorithmDidNotConverge => Status::failed_precondition(message),
+        ErrorCode::QueryTimeout => Status::deadline_exceeded(message),
         _ => match error.kind() {
             ErrorKind::Cancelled => Status::cancelled(message),
             ErrorKind::NotFound => Status::not_found(message),
@@ -990,8 +991,10 @@ mod tests {
         // server now shares the adapter crate, this match is exhaustive and a
         // new kind fails compilation until its Flight mapping is declared.
         fn expected_flight_code(code: ErrorCode) -> Code {
-            if code == ErrorCode::AlgorithmDidNotConverge {
-                return Code::FailedPrecondition;
+            match code {
+                ErrorCode::AlgorithmDidNotConverge => return Code::FailedPrecondition,
+                ErrorCode::QueryTimeout => return Code::DeadlineExceeded,
+                _ => {},
             }
             match code.kind() {
                 ErrorKind::Cancelled => Code::Cancelled,

@@ -316,7 +316,7 @@ impl FlightSqlServerBuilder {
             auth_interceptor,
             io_lifecycle,
         )
-        .with_server_config_diagnostics(&effective_config, active_logical_capture_budget_bytes)
+        .with_server_config(&effective_config, active_logical_capture_budget_bytes)
         .with_table_list_refresher(self.table_list_refresher);
         let local_addr = matches!(&listen, Listen::Prebound(_)).then_some(addr);
         Ok(FlightSqlServer {

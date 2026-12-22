@@ -749,6 +749,7 @@ pub algeon::error::ErrorCode::ObjectNotFound
 pub algeon::error::ErrorCode::PlanningTimeout
 pub algeon::error::ErrorCode::QueryBudgetUnavailable
 pub algeon::error::ErrorCode::QueryMemoryLimitExceeded
+pub algeon::error::ErrorCode::QueryTimeout
 pub algeon::error::ErrorCode::RapidsDependencyFailure
 pub algeon::error::ErrorCode::RapidsInvalidInput
 pub algeon::error::ErrorCode::RapidsInvariantViolation
@@ -2086,6 +2087,7 @@ pub algeon::server::ServerConfig::metadata_cache_limit_bytes: usize
 pub algeon::server::ServerConfig::models: core::option::Option<algeon::cuml_sql::CumlModelStoreConfig>
 pub algeon::server::ServerConfig::native_optimizer_config: algeon::planner::NativeOptimizerConfig
 pub algeon::server::ServerConfig::observability: algeon::server::ServerObservabilityConfig
+pub algeon::server::ServerConfig::query_timeout: core::option::Option<core::time::Duration>
 pub algeon::server::ServerConfig::queue_policy: algeon::backend::GpuQueuePolicy
 pub algeon::server::ServerConfig::statement_ticket_ttl: core::time::Duration
 pub algeon::server::ServerConfig::tls: core::option::Option<tonic::transport::server::tls::ServerTlsConfig>
@@ -2233,6 +2235,7 @@ pub algeon::ErrorCode::ObjectNotFound
 pub algeon::ErrorCode::PlanningTimeout
 pub algeon::ErrorCode::QueryBudgetUnavailable
 pub algeon::ErrorCode::QueryMemoryLimitExceeded
+pub algeon::ErrorCode::QueryTimeout
 pub algeon::ErrorCode::RapidsDependencyFailure
 pub algeon::ErrorCode::RapidsInvalidInput
 pub algeon::ErrorCode::RapidsInvariantViolation

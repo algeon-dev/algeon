@@ -38,6 +38,7 @@ fn project(config: &ServerConfig, tls: Option<&ServerTlsFileConfig>) -> ServerFi
         admission: ServerAdmissionFileConfig {
             max_queued_attempts: Some(config.queue_policy.max_queued_attempts()),
             max_queue_wait_ms: Some(saturating_millis(config.queue_policy.max_queue_wait())),
+            query_timeout_ms: config.query_timeout.map(saturating_millis),
             device_profiles: config.gpu_device_profiles.iter().map(project_profile).collect(),
         },
         native: ServerNativeFileConfig {

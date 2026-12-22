@@ -53,6 +53,7 @@ metadata_cache_limit_bytes = 1073741824         # ALGEON_SERVER_METADATA_CACHE_L
 [admission]
 max_queued_attempts = 64                        # ALGEON_SERVER_ADMISSION_MAX_QUEUED_ATTEMPTS
 max_queue_wait_ms = 30000                       # ALGEON_SERVER_ADMISSION_MAX_QUEUE_WAIT_MS
+# query_timeout_ms = 600000                     # ALGEON_SERVER_ADMISSION_QUERY_TIMEOUT_MS
 
 [[admission.device_profiles]]                   # file only; one entry per GPU
 device_ordinal = 0
@@ -159,9 +160,10 @@ its application built, so the application sets
 |---|---|---|
 | `admission.max_queued_attempts` | `64` | Maximum queued admission waiters |
 | `admission.max_queue_wait_ms` | `30000` | Maximum wait in milliseconds for a compatible device |
+| `admission.query_timeout_ms` | Unset: no limit | Maximum run time in milliseconds of one statement ([Query timeout](#query-timeout)) |
 
 Use positive queue limits. Compatible requests run in arrival order.
-The wait limit ends when a device grants capacity. Query deadlines and
+The wait limit ends when a device grants capacity. The query timeout and
 cancellation still apply. See [Memory and Concurrency](../integration/memory-and-concurrency.mdx).
 
 The server uses GPU 0 by default and assumes exclusive ownership.
@@ -190,6 +192,26 @@ Set all three of `worker_count`, `stream_pool_size` and `lane_count` or omit all
 - Query caps stay fixed. Each attempt gets
   `host_spill_limit_bytes / max_active_attempts` rounded down for
   [host spill](../design/memory-and-query-lifetime.mdx#host-spill).
+
+### Query timeout {/* #query-timeout */}
+
+`admission.query_timeout_ms` bounds statement queries, prepared statements and
+updates. It must be positive. The clock starts when the client redeems the
+ticket with `DoGet`, or sends an update with `DoPut`.
+
+| Counted | Not counted |
+|---|---|
+| Planning in `DoGet` or `DoPut` | Planning in `GetFlightInfo` |
+| The admission queue, up to `max_queue_wait_ms` | The time a ticket waits for `DoGet` (`statement_ticket_ttl_secs`) |
+| Execution and result delivery, including a client that stops reading | Cleanup after the statement ends |
+
+An expired statement fails with `query_timeout` and gRPC `DEADLINE_EXCEEDED`.
+A client cancel returns `cancelled` and `CANCELLED`. The attempt report
+records the outcome `cancelled` with the reason `deadline_expired`.
+
+The client gets the error at the timeout. A single libcudf call that is
+already running cannot be interrupted, so the statement can hold its GPU grant
+and slot until that call returns.
 
 ## Native execution {/* #native-execution */}
 
@@ -580,6 +602,7 @@ statement_ticket_ttl_secs = 300  # source: default
 [admission]
 max_queue_wait_ms = 30000  # source: default
 max_queued_attempts = 64  # source: default
+# query_timeout_ms is unset  # source: default
 
 [[admission.device_profiles]]  # defaulted
 device_ordinal = 0  # source: default

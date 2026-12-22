@@ -40,7 +40,7 @@ mod observability;
 mod s3;
 mod tls;
 
-use admission::{server_device_profiles, server_queue_policy};
+use admission::{server_device_profiles, server_query_timeout, server_queue_policy};
 pub use cugraph::CugraphServerConfig;
 use cugraph::cugraph_config;
 use data::data_root;
@@ -91,6 +91,16 @@ pub struct ServerConfig {
     /// Queue-only admission policy. Device-local bounds live in
     /// `gpu_device_profiles` and are never duplicated here.
     pub queue_policy: GpuQueuePolicy,
+    /// Longest time one Flight SQL statement may run, from
+    /// `admission.query_timeout_ms`. `None`, the default, sets no limit.
+    ///
+    /// The clock starts at `DoGet` for a query and at `DoPut` for an update.
+    /// It covers planning, the admission queue, execution and result
+    /// delivery, and excludes `GetFlightInfo` and the time a ticket waits for
+    /// `DoGet`. An expired statement fails with `query_timeout` and gRPC
+    /// `DEADLINE_EXCEEDED`. A libcudf call that is already running is not
+    /// interrupted, so its GPU memory grant can outlive the error.
+    pub query_timeout: Option<Duration>,
     /// One resource profile per selected GPU, in selection order. The
     /// profile ordinals are the selected GPUs; see [`Self::gpu_devices`].
     /// The server never applies one scalar admission setting to several GPUs.
@@ -234,6 +244,7 @@ impl ServerConfig {
             return Err(sources.invalid("metadata_cache_limit_bytes", "must be greater than zero"));
         }
         let queue_policy = server_queue_policy(&file.admission, sources)?;
+        let query_timeout = server_query_timeout(&file.admission, sources)?;
         let (gpu_device_profiles, device_profiles_defaulted) = server_device_profiles(&file.admission)?;
         let observability = server_observability_config(&file.observability, sources)?;
         let s3_storage = s3_storage(file.s3.as_ref(), sources)?;
@@ -249,6 +260,7 @@ impl ServerConfig {
         let config = Self {
             bind_addr,
             queue_policy,
+            query_timeout,
             gpu_device_profiles,
             gpu_memory_ownership: Vec::new(),
             statement_ticket_ttl,

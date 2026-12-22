@@ -160,6 +160,7 @@ pub(super) struct ServerObservabilityFileConfig {
 pub(super) struct ServerAdmissionFileConfig {
     pub(super) max_queued_attempts: Option<usize>,
     pub(super) max_queue_wait_ms: Option<u64>,
+    pub(super) query_timeout_ms: Option<u64>,
     pub(super) device_profiles: Vec<ServerAdmissionDeviceProfileFileConfig>,
 }
 
@@ -210,6 +211,7 @@ impl ServerFile {
             admission: ServerAdmissionFileConfig {
                 max_queued_attempts: Some(0),
                 max_queue_wait_ms: Some(0),
+                query_timeout_ms: Some(0),
                 device_profiles: Vec::new(),
             },
             native: ServerNativeFileConfig {

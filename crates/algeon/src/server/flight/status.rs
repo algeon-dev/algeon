@@ -14,9 +14,10 @@ use prost::bytes::Bytes;
 
 use super::{
     CORRELATION_ID_METADATA_KEY, CancellationToken, CapturedError, Code, CoordinatorExecutionTerminal, DataFusionError,
-    DdlStatement, Error, ErrorCode, FailedStatement, IpcMessage, LogicalPlan, MetadataValue, QUERY_ID_METADATA_KEY,
-    Schema, SchemaAsIpc, Statement, StatementTicketKind, Status, adapter_error_to_status,
-    datafusion_error_to_captured_error, datafusion_error_to_status_for_operation,
+    DataFusionErrorExt, DdlStatement, Error, ErrorCode, FailedStatement, IpcMessage, LogicalPlan, MetadataValue,
+    QUERY_ID_METADATA_KEY, Schema, SchemaAsIpc, Statement, StatementTicketKind, Status, adapter_error_to_status,
+    datafusion_error_to_captured_error, datafusion_error_to_status_for_operation, is_expired_deadline,
+    query_timeout_error,
 };
 use crate::{
     error::Result,
@@ -41,6 +42,9 @@ pub(super) fn datafusion_error_to_status_and_capture(
     operation: &'static str,
     statement: FailedStatement,
 ) -> (Status, CapturedError) {
+    if error.find_algeon_error().is_some_and(is_expired_deadline) {
+        return adapter_error_to_status_and_capture(query_timeout_error().with_source(error));
+    }
     let captured = datafusion_error_to_captured_error(&error, operation, statement);
     let status = datafusion_error_to_status_for_operation(error, operation, statement);
     (status, captured)

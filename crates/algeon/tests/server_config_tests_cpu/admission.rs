@@ -300,3 +300,21 @@ fn server_config_parses_http2_keepalive_and_rejects_invalid_durations() {
         env.insert(field, original);
     }
 }
+
+#[test]
+fn query_timeout_is_unset_by_default_and_takes_file_and_environment_values() {
+    assert_eq!(load(BTreeMap::new()).unwrap().query_timeout, None);
+
+    let (_dir, mut env) = env_with_server_toml("[admission]\nquery_timeout_ms = 60000\n");
+    let loaded = LoadedServerConfig::from_vars(env.clone()).unwrap();
+    assert_eq!(loaded.config.query_timeout, Some(Duration::from_secs(60)));
+    assert!(loaded.effective_toml().contains("query_timeout_ms = 60000  # source: file"));
+
+    env.insert("ALGEON_SERVER_ADMISSION_QUERY_TIMEOUT_MS", "1500".to_string());
+    assert_eq!(load(env.clone()).unwrap().query_timeout, Some(Duration::from_millis(1500)));
+
+    env.insert("ALGEON_SERVER_ADMISSION_QUERY_TIMEOUT_MS", "0".to_string());
+    let error = load(env).expect_err("zero is not a timeout").to_string();
+    assert!(error.contains("admission.query_timeout_ms must be greater than zero"), "{error}");
+    assert!(error.contains("ALGEON_SERVER_ADMISSION_QUERY_TIMEOUT_MS"), "{error}");
+}

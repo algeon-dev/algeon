@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use arrow::record_batch::RecordBatch;
 #[cfg(test)]
@@ -44,6 +47,9 @@ pub struct DatafusionAlgeonFlightSqlService {
     /// cannot redeem, cancel, or read another principal's query.
     pub(super) ownership: Arc<QueryOwnership>,
     pub(super) statement_ticket_ttl: Duration,
+    /// Longest time from `DoGet`, or from `DoPut` for an update, until the
+    /// statement finishes. `None` sets no limit.
+    query_timeout: Option<Duration>,
     /// Parent token that every per-statement token is derived from. Cancelled
     /// by [`crate::server::serve`] on SIGINT/SIGTERM so statements already
     /// registered for execution and tickets still waiting for `DoGet` see
@@ -156,6 +162,7 @@ impl DatafusionAlgeonFlightSqlService {
             prepared_statements: Arc::default(),
             ownership: Arc::default(),
             statement_ticket_ttl,
+            query_timeout: None,
             shutdown_token: CancellationToken::new(),
             auth,
             table_list_refresher: None,
@@ -167,7 +174,7 @@ impl DatafusionAlgeonFlightSqlService {
         self
     }
 
-    pub(crate) fn with_server_config_diagnostics(
+    pub(crate) fn with_server_config(
         mut self,
         config: &ServerConfig,
         active_logical_capture_budget_bytes: u64,
@@ -177,7 +184,14 @@ impl DatafusionAlgeonFlightSqlService {
             &config.observability,
             active_logical_capture_budget_bytes,
         ));
+        self.query_timeout = config.query_timeout;
         self
+    }
+
+    /// The deadline of a statement that starts executing now. A timeout past
+    /// the end of the monotonic clock sets none.
+    pub(super) fn query_deadline(&self) -> Option<Instant> {
+        self.query_timeout.and_then(|timeout| Instant::now().checked_add(timeout))
     }
 
     /// Validate the bearer token on a Flight request and resolve the caller to

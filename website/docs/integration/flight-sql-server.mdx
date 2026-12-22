@@ -279,8 +279,11 @@ Read or cancel every result stream before returning the connection to a pool.
   requests cancellation. The GPU grant stays committed until
   [native cleanup finishes](../design/memory-and-query-lifetime.mdx#resident-handoff-and-release).
 - **The client answers pings but stops reading.** Unread chunks (up to 4 MiB
-  each) trigger HTTP/2 flow control. The stream can hold its grant indefinitely.
-  Keepalive sets no query idle deadline.
+  each) trigger HTTP/2 flow control. The stream holds its grant until the
+  [query timeout](../reference/server-configuration.mdx#query-timeout), which is
+  unset by default. Keepalive sets no query idle deadline.
+- **The query timeout expires.** With `admission.query_timeout_ms` set, the
+  statement fails with `query_timeout` and gRPC `DEADLINE_EXCEEDED`.
 - **The server shuts down.** On the next poll, the result stream observes
   cancellation and drops the underlying stream.
 

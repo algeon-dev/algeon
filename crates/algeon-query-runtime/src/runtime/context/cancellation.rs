@@ -1,6 +1,9 @@
 //! Cooperative cancellation token for native query execution.
 
-use std::time::Instant;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 
 use query_planning::error::{QueryError, QueryErrorCode, Result};
 use tokio::time::sleep_until;
@@ -19,7 +22,7 @@ use crate::observability::{PlanExecutionId, RuntimeExecutionStageContext, Runtim
 #[derive(Debug, Clone)]
 pub struct ExecutionCancellation {
     token: CancellationToken,
-    deadline: Option<Instant>,
+    deadline: Arc<OnceLock<Instant>>,
 }
 
 impl ExecutionCancellation {
@@ -35,7 +38,21 @@ impl ExecutionCancellation {
     /// already in flight, but it prevents the next safe boundary from
     /// starting more native work after the deadline has elapsed.
     pub fn with_deadline(deadline: Option<Instant>) -> Self {
-        Self { token: CancellationToken::new(), deadline }
+        Self {
+            token: CancellationToken::new(),
+            deadline: Arc::new(deadline.map_or_else(OnceLock::new, OnceLock::from)),
+        }
+    }
+
+    /// Sets the deadline of every clone, unless one is already set.
+    ///
+    /// Boundary checks observe it at once. A wait that is already parked in
+    /// [`Self::cancelled_or_expired`] does not, so the owner arms the deadline
+    /// before it hands the token to work that waits.
+    pub(crate) fn arm_deadline(&self, deadline: Instant) {
+        // The first deadline stays: a later one could extend a limit that
+        // native work already observed.
+        let _ = self.deadline.set(deadline);
     }
 
     /// Marks the execution as cancelled and wakes every
@@ -49,7 +66,7 @@ impl ExecutionCancellation {
     /// still tells the two apart. Must run inside a Tokio runtime with the
     /// time driver enabled when a deadline is set.
     pub async fn cancelled_or_expired(&self) {
-        match self.deadline {
+        match self.deadline() {
             Some(deadline) => tokio::select! {
                 () = self.token.cancelled() => {},
                 () = sleep_until(deadline.into()) => {},
@@ -90,12 +107,12 @@ impl ExecutionCancellation {
 
     /// Returns the optional absolute deadline shared by every clone.
     pub fn deadline(&self) -> Option<Instant> {
-        self.deadline
+        self.deadline.get().copied()
     }
 
     /// Returns whether the optional deadline has elapsed.
     pub fn is_expired(&self) -> bool {
-        self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        self.deadline().is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     /// Returns a structured native error if cancellation has been requested or the deadline has

@@ -72,6 +72,7 @@ mod rpc;
 mod service;
 mod statement;
 mod status;
+mod stop;
 #[cfg(test)]
 mod tests;
 mod tickets;
@@ -100,6 +101,7 @@ use status::{
     server_shutdown_error, status_with_query_id, status_with_query_id_and_correlation_id, verify_flight_info_plan,
     verify_sql_statement_namespace, verify_update_plan,
 };
+use stop::{StatementStop, is_expired_deadline, query_timeout_error};
 use tickets::{
     CoordinatorExecutionTerminal, CoordinatorReportHandoffTerminal, QueryExecutionGuard, StatementTicketKind,
     UpdateStatementKind,
