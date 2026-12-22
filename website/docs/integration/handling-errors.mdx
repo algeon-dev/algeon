@@ -587,3 +587,24 @@ If `error_facts_truncated` or `error_diagnostics_truncated` is true, use
 Its `[structured_error]` section includes caller-visible details and a capped
 source chain. For the planning report, start the server with
 `--log info,algeon=debug`.
+
+### JSON logs {/* #json-logs */}
+
+`--log-format json`, or `ALGEON_SERVER_LOG_FORMAT=json`, writes each log event
+as one JSON object on one line. The object carries the same fields as the text
+format.
+
+| Key | Content |
+| --- | --- |
+| `timestamp`, `level`, `target` | UTC time, level and Rust module of the event |
+| `fields` | The event's fields. The text is in `fields.message` |
+| `spans` | The enclosing spans, outermost first, each with its `name` and fields |
+| `span` | The innermost entry of `spans` |
+
+`query_id` can be a field of the event or of a span. This command selects
+both.
+
+```bash
+algeon_server --log-format json | jq -c --arg id "$QUERY_ID" \
+  'select(.fields.query_id == $id or any(.spans[]?; .query_id == $id))'
+```

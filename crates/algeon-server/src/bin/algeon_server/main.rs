@@ -18,17 +18,19 @@ use algeon::{
     build_info::build_info,
     error::ErrorLogDiagnostics,
     server::{
-        ALGEON_SERVER_CONFIG_FILE_ENV, ALGEON_SERVER_LOG_ENV, FlightSqlServer, LoadedServerConfig, ServerError,
-        hash_password,
+        ALGEON_SERVER_CONFIG_FILE_ENV, ALGEON_SERVER_LOG_ENV, ALGEON_SERVER_LOG_FORMAT_ENV, FlightSqlServer,
+        LoadedServerConfig, ServerError, hash_password,
     },
 };
 use health_check::Transport;
+use tracing::Subscriber;
+use tracing_subscriber::{fmt::MakeWriter, util::SubscriberInitExt};
 
 mod health_check;
 
 const USAGE: &str = "\
 Usage:
-  algeon_server [--config <path>] [--log <filter>] [--check-config]
+  algeon_server [--config <path>] [--log <filter>] [--log-format <format>] [--check-config]
   algeon_server --version
   algeon_server --help
   algeon_server hash-password
@@ -38,6 +40,8 @@ Usage:
 Options:
   --config <path>   TOML server configuration (overrides ALGEON_SERVER_CONFIG_FILE)
   --log <filter>    tracing filter such as info or debug (overrides ALGEON_SERVER_LOG)
+  --log-format <format>
+                    text or json, one object per line (overrides ALGEON_SERVER_LOG_FORMAT)
   --check-config    load and validate the configuration, including the TLS files, without
                     touching the GPU, then print the effective configuration as TOML with
                     the source of each value
@@ -55,6 +59,7 @@ Commands:
 Environment:
   ALGEON_SERVER_CONFIG_FILE   same as --config
   ALGEON_SERVER_LOG           same as --log (default: info)
+  ALGEON_SERVER_LOG_FORMAT    same as --log-format (default: text)
   Every other setting has a TOML path; its override is ALGEON_SERVER_ followed by the
   path in upper case with `.` written as `_`, for example native.execution_mode is
   ALGEON_SERVER_NATIVE_EXECUTION_MODE.
@@ -62,10 +67,36 @@ Environment:
 Reference: https://algeon.dev/reference/server-configuration
 ";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogFormat {
+    Text,
+    Json,
+}
+
+impl LogFormat {
+    /// `source` names the flag or variable that holds `value`.
+    fn parse(value: &str, source: &str) -> Result<Self, String> {
+        match value {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            _ => Err(format!("{source} must be `text` or `json`, got `{value}`")),
+        }
+    }
+
+    /// Blank counts as unset, as for every other `ALGEON_SERVER_*` variable.
+    fn from_env(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim) {
+            None | Some("") => Ok(Self::Text),
+            Some(value) => Self::parse(value, ALGEON_SERVER_LOG_FORMAT_ENV),
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ServeArgs {
     config: Option<String>,
     log: Option<String>,
+    log_format: Option<LogFormat>,
     check_config: bool,
 }
 
@@ -134,14 +165,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                 return parse_health_check_args(args).map(Command::HealthCheck);
             },
             "--check-config" => serve.check_config = true,
-            "--config" | "--log" => {
+            "--config" | "--log" | "--log-format" => {
                 let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
-                let slot = if arg == "--config" { &mut serve.config } else { &mut serve.log };
-                *slot = Some(value);
+                match arg.as_str() {
+                    "--config" => serve.config = Some(value),
+                    "--log" => serve.log = Some(value),
+                    _ => serve.log_format = Some(LogFormat::parse(&value, &arg)?),
+                }
             },
             other => match other.split_once('=') {
                 Some(("--config", value)) => serve.config = Some(value.to_string()),
                 Some(("--log", value)) => serve.log = Some(value.to_string()),
+                Some((flag @ "--log-format", value)) => serve.log_format = Some(LogFormat::parse(value, flag)?),
                 _ => return Err(format!("unknown argument `{other}`")),
             },
         }
@@ -253,7 +288,7 @@ fn with_causes(error: &(dyn StdError + 'static)) -> String {
 #[tokio::main]
 async fn serve_main(args: ServeArgs) -> ExitCode {
     // `--check-config` prints TOML on stdout, so its log lines go to stderr.
-    if let Err(error) = init_tracing(args.log.as_deref(), args.check_config) {
+    if let Err(error) = init_tracing(args.log.as_deref(), args.log_format, args.check_config) {
         eprintln!("ERROR Algeon Flight SQL server failed to initialize logging: {error}");
         return ExitCode::FAILURE;
     }
@@ -384,23 +419,50 @@ fn repeats_message(message: &str, cause: &str) -> bool {
     squash(message).contains(&squash(cause))
 }
 
-fn init_tracing(log_flag: Option<&str>, to_stderr: bool) -> Result<(), Box<dyn StdError + Send + Sync>> {
+fn init_tracing(
+    log_flag: Option<&str>,
+    format_flag: Option<LogFormat>,
+    to_stderr: bool,
+) -> Result<(), Box<dyn StdError + Send + Sync>> {
+    let format = match format_flag {
+        Some(format) => format,
+        None => LogFormat::from_env(env::var(ALGEON_SERVER_LOG_FORMAT_ENV).ok().as_deref())?,
+    };
     let configured_log_filter = log_flag
         .map(str::to_string)
         .or_else(|| env::var(ALGEON_SERVER_LOG_ENV).ok())
         .unwrap_or_else(|| "info".to_string());
     let log_filter = format!("{configured_log_filter},algeon_server_bin=error");
-    let builder = tracing_subscriber::fmt().with_env_filter(log_filter);
     if to_stderr {
-        builder.with_writer(std::io::stderr).with_ansi(std::io::stderr().is_terminal()).try_init()?;
+        log_subscriber(format, log_filter, std::io::stderr().is_terminal(), std::io::stderr).try_init()?;
     } else {
-        builder.with_ansi(std::io::stdout().is_terminal()).try_init()?;
+        log_subscriber(format, log_filter, std::io::stdout().is_terminal(), std::io::stdout).try_init()?;
     }
     Ok(())
 }
 
+fn log_subscriber(
+    format: LogFormat,
+    filter: String,
+    terminal: bool,
+    writer: impl for<'a> MakeWriter<'a> + Send + Sync + 'static,
+) -> Box<dyn Subscriber + Send + Sync> {
+    let builder = tracing_subscriber::fmt().with_env_filter(filter).with_writer(writer);
+    match format {
+        LogFormat::Text => Box::new(builder.with_ansi(terminal).finish()),
+        LogFormat::Json => Box::new(builder.json().finish()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs::{File, read_to_string},
+        sync::Mutex,
+    };
+
+    use tracing::subscriber::with_default;
+
     use super::*;
 
     #[test]
@@ -429,6 +491,7 @@ mod tests {
             Ok(Command::Serve(ServeArgs {
                 config: Some("/etc/algeon/server.toml".to_string()),
                 log: Some("debug".to_string()),
+                log_format: None,
                 check_config: true,
             }))
         );
@@ -449,6 +512,51 @@ mod tests {
         assert!(parse(&["health-check", "--addr", "localhost:50051"]).is_err());
         assert!(parse(&["health-check", "--client-cert", "c.pem"]).is_err());
         assert!(parse(&["health-check", "--log", "debug"]).is_err());
+    }
+
+    #[test]
+    fn the_log_format_is_text_or_json() {
+        let parsed = |args: &[&str]| match parse(args) {
+            Ok(Command::Serve(serve)) => Ok(serve.log_format),
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => Err(error),
+        };
+        assert_eq!(parsed(&["--log-format", "json"]), Ok(Some(LogFormat::Json)));
+        assert_eq!(parsed(&["--log-format=text"]), Ok(Some(LogFormat::Text)));
+        assert_eq!(
+            parsed(&["--log-format", "yaml"]),
+            Err("--log-format must be `text` or `json`, got `yaml`".to_string())
+        );
+
+        assert_eq!(LogFormat::from_env(None), Ok(LogFormat::Text));
+        assert_eq!(LogFormat::from_env(Some("  ")), Ok(LogFormat::Text));
+        assert_eq!(LogFormat::from_env(Some("json")), Ok(LogFormat::Json));
+        let error = LogFormat::from_env(Some("JSONL")).unwrap_err();
+        assert_eq!(error, "ALGEON_SERVER_LOG_FORMAT must be `text` or `json`, got `JSONL`");
+    }
+
+    #[test]
+    fn json_logs_are_one_object_per_line_with_the_event_and_span_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.log");
+        let writer = Mutex::new(File::create(&path).unwrap());
+        with_default(log_subscriber(LogFormat::Json, "info".to_string(), true, writer), || {
+            tracing::info_span!("flight_sql_query", query_id = "q-1").in_scope(|| {
+                tracing::warn!(error_code = "sql_parse", elapsed_ms = 7, "failed\nstatement");
+                tracing::debug!("below the filter");
+            });
+            tracing::info!("second");
+        });
+
+        let log = read_to_string(&path).unwrap();
+        let lines = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect::<Vec<serde_json::Value>>();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert_eq!(lines[0]["level"], "WARN");
+        assert_eq!(lines[0]["fields"]["message"], "failed\nstatement");
+        assert_eq!(lines[0]["fields"]["error_code"], "sql_parse");
+        assert_eq!(lines[0]["fields"]["elapsed_ms"], 7);
+        assert_eq!(lines[0]["spans"][0]["name"], "flight_sql_query");
+        assert_eq!(lines[0]["spans"][0]["query_id"], "q-1");
     }
 
     #[test]

@@ -65,7 +65,8 @@ max_active_attempts = 2
 
 Defaults apply first, then the selected TOML file, then environment overrides.
 `--config` selects a file ahead of `ALGEON_SERVER_CONFIG_FILE`. `--log`
-overrides `ALGEON_SERVER_LOG`. Configure arrays in TOML and DataFusion
+overrides `ALGEON_SERVER_LOG` and `--log-format` overrides
+`ALGEON_SERVER_LOG_FORMAT`. Configure arrays in TOML and DataFusion
 session options through `DATAFUSION_*` before startup.
 
 ```bash

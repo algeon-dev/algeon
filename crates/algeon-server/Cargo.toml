@@ -42,6 +42,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [build-dependencies]

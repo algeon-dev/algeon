@@ -195,3 +195,12 @@ fn client_ddl_is_allowed_by_default_and_takes_file_and_environment_values() {
     let error = LoadedServerConfig::from_vars(env).unwrap_err();
     assert_eq!(error.fact_value("config_env"), Some("ALGEON_SERVER_ALLOW_CLIENT_DDL"), "{error}");
 }
+
+/// The binary reads these before the configuration loads.
+#[test]
+fn log_variables_are_known_and_have_no_toml_location() {
+    let env =
+        BTreeMap::from([("ALGEON_SERVER_LOG", "debug".to_string()), ("ALGEON_SERVER_LOG_FORMAT", "json".to_string())]);
+    LoadedServerConfig::from_vars(env).unwrap();
+    load_toml("log_format = \"json\"\n").unwrap_err();
+}

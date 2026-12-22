@@ -27,8 +27,9 @@ An unknown TOML field or `ALGEON_SERVER_*` variable stops startup with
 `invalid_configuration`. The error lists valid keys for the table or suggests
 the closest matching variable, if one exists.
 
-`ALGEON_SERVER_CONFIG_FILE` and `ALGEON_SERVER_LOG` (default `info`) apply
-before the server reads TOML and have no corresponding file keys.
+`ALGEON_SERVER_CONFIG_FILE`, `ALGEON_SERVER_LOG` (default `info`) and
+`ALGEON_SERVER_LOG_FORMAT` (default `text`) apply before the server reads TOML
+and have no corresponding file keys.
 
 ## Complete example {/* #complete-example */}
 
@@ -608,7 +609,7 @@ Tables from [`init_sql`](#startup-sql), [`[data] root`](#data-root) and
 ## Command line {/* #command-line */}
 
 ```text
-algeon_server [--config <path>] [--log <filter>] [--check-config]
+algeon_server [--config <path>] [--log <filter>] [--log-format <format>] [--check-config]
 algeon_server --version
 algeon_server --help
 algeon_server hash-password
@@ -618,6 +619,7 @@ algeon_server hash-password
 |---|---|
 | `--config <path>` | TOML file. Overrides `ALGEON_SERVER_CONFIG_FILE` |
 | `--log <filter>` | Tracing filter such as `info` or `algeon=debug`. Overrides `ALGEON_SERVER_LOG`. [Server log](../integration/handling-errors.mdx#server-log) lists the fields of a failure event |
+| `--log-format <format>` | `text` or `json`. Overrides `ALGEON_SERVER_LOG_FORMAT`. Any other value stops startup. [JSON logs](../integration/handling-errors.mdx#json-logs) describes the object |
 | `--check-config` | Loads and validates the configuration, including the TLS files, without touching a GPU, prints it, exits 0, or prints the error and exits 1 |
 | `--version` | Prints the version, commit, enabled features and DataFusion version |
 | `hash-password` | Reads one line from stdin and prints its Argon2 PHC string ([Authentication](#authentication)) |

@@ -2166,6 +2166,7 @@ pub algeon::server::StaticUserConfig::password_hash: alloc::string::String
 pub algeon::server::StaticUserConfig::username: alloc::string::String
 pub const algeon::server::ALGEON_SERVER_CONFIG_FILE_ENV: &str
 pub const algeon::server::ALGEON_SERVER_LOG_ENV: &str
+pub const algeon::server::ALGEON_SERVER_LOG_FORMAT_ENV: &str
 pub const algeon::server::BLOCKING_KIND_METADATA_KEY: &str
 pub const algeon::server::BLOCKING_SUBJECT_METADATA_KEY: &str
 pub const algeon::server::ERROR_CODE_METADATA_KEY: &str

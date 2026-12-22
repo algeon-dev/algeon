@@ -45,7 +45,7 @@ pub use cugraph::CugraphServerConfig;
 use cugraph::cugraph_config;
 use data::data_root;
 pub(crate) use effective::non_default_settings;
-pub use env::{ALGEON_SERVER_CONFIG_FILE_ENV, ALGEON_SERVER_LOG_ENV};
+pub use env::{ALGEON_SERVER_CONFIG_FILE_ENV, ALGEON_SERVER_LOG_ENV, ALGEON_SERVER_LOG_FORMAT_ENV};
 use env::{EnvOverride, ServerEnvironment};
 use file::{ServerFile, ServerTlsFileConfig, load_file};
 use iceberg::iceberg_catalogs;
