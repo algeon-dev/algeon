@@ -1675,6 +1675,8 @@ pub fn cudf::FrameOps<'_>::cross_join_projected(&self, &cudf::DataFrame, cudf::D
 pub fn cudf::FrameOps<'_>::drop_consecutive_duplicates(&self, cudf::frame::dataframe::DropDuplicatesOptions) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::drop_duplicates(&self, cudf::frame::dataframe::DropDuplicatesOptions) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::dropna(&self, cudf::frame::dataframe::DropNaOptions) -> cudf::core::error::Result<cudf::DataFrame>
+pub fn cudf::FrameOps<'_>::explode(&self, &str, core::ops::range::Range<usize>) -> cudf::core::error::Result<cudf::DataFrame>
+pub fn cudf::FrameOps<'_>::explode_outer(&self, &str, core::ops::range::Range<usize>) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::factorize(&self, &str) -> cudf::core::error::Result<cudf::frame::factorization::Factorized>
 pub fn cudf::FrameOps<'_>::filter(&self, &cudf::Series) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::filter_all<I>(&self, I) -> cudf::core::error::Result<cudf::DataFrame> where I: core::iter::traits::collect::IntoIterator<Item = cudf::Expr>
@@ -1724,6 +1726,7 @@ pub fn cudf::FrameOps<'_>::fillna_with_scalar(&self, &str, &cudf::core::scalar::
 pub fn cudf::FrameOps<'_>::fillna_with_series(&self, &str, &cudf::Series) -> cudf::core::error::Result<cudf::DataFrame>
 impl cudf::FrameOps<'_>
 pub fn cudf::FrameOps<'_>::group_cumcount<I, S>(&self, I) -> cudf::core::error::Result<cudf::Series> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
+pub fn cudf::FrameOps<'_>::group_rolling_sorted<I, S>(&self, I, &str, cudf::ops::rolling::RollingWindow, cudf::ops::rolling::RollingAgg) -> cudf::core::error::Result<cudf::Series> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
 pub fn cudf::FrameOps<'_>::group_scan_sorted<I, S>(&self, I, &str, cudf::ops::reduction::ScanAgg) -> cudf::core::error::Result<cudf::Series> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
 pub fn cudf::FrameOps<'_>::nlargest(&self, usize, &str) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::nsmallest(&self, usize, &str) -> cudf::core::error::Result<cudf::DataFrame>
@@ -2036,6 +2039,10 @@ pub fn cudf::SeriesDatetimeOps<'_>::minute(&self) -> cudf::core::error::Result<c
 pub fn cudf::SeriesDatetimeOps<'_>::month(&self) -> cudf::core::error::Result<cudf::Series>
 pub fn cudf::SeriesDatetimeOps<'_>::second(&self) -> cudf::core::error::Result<cudf::Series>
 pub fn cudf::SeriesDatetimeOps<'_>::year(&self) -> cudf::core::error::Result<cudf::Series>
+pub struct cudf::frame::series::SeriesListOps<'a>
+impl cudf::SeriesListOps<'_>
+pub fn cudf::SeriesListOps<'_>::join_strings(&self, &str) -> cudf::core::error::Result<cudf::Series>
+pub fn cudf::SeriesListOps<'_>::retain(&self, &cudf::Series) -> cudf::core::error::Result<cudf::Series>
 pub struct cudf::frame::series::SeriesOps<'a>
 impl cudf::SeriesOps<'_>
 pub fn cudf::SeriesOps<'_>::abs(&self) -> cudf::core::error::Result<cudf::Series>
@@ -2123,6 +2130,8 @@ pub fn cudf::SeriesOps<'_>::unique(&self) -> cudf::core::error::Result<cudf::Ser
 pub fn cudf::SeriesOps<'_>::value_counts(&self) -> cudf::core::error::Result<cudf::DataFrame>
 impl<'a> cudf::SeriesOps<'a>
 pub fn cudf::SeriesOps<'a>::dt(&self) -> cudf::SeriesDatetimeOps<'a>
+impl<'a> cudf::SeriesOps<'a>
+pub fn cudf::SeriesOps<'a>::list(&self) -> cudf::SeriesListOps<'a>
 impl<'a> cudf::SeriesOps<'a>
 pub fn cudf::SeriesOps<'a>::str(&self) -> cudf::SeriesStringOps<'a>
 pub struct cudf::frame::series::SeriesPreparedScalarReduction<'a>
@@ -2899,8 +2908,12 @@ pub cudf::ops::datetime::DatetimeRoundingFrequency::Hour = 1
 pub cudf::ops::datetime::DatetimeRoundingFrequency::Microsecond = 5
 pub cudf::ops::datetime::DatetimeRoundingFrequency::Millisecond = 4
 pub cudf::ops::datetime::DatetimeRoundingFrequency::Minute = 2
+pub cudf::ops::datetime::DatetimeRoundingFrequency::Month = 8
 pub cudf::ops::datetime::DatetimeRoundingFrequency::Nanosecond = 6
+pub cudf::ops::datetime::DatetimeRoundingFrequency::Quarter = 9
 pub cudf::ops::datetime::DatetimeRoundingFrequency::Second = 3
+pub cudf::ops::datetime::DatetimeRoundingFrequency::Week = 7
+pub cudf::ops::datetime::DatetimeRoundingFrequency::Year = 10
 pub mod cudf::ops::dictionary
 pub mod cudf::ops::expr
 pub enum cudf::ops::expr::Expr
@@ -2951,6 +2964,9 @@ pub cudf::ops::expr::Expr::InList::negated: bool
 pub cudf::ops::expr::Expr::InList::values: alloc::vec::Vec<cudf::Expr>
 pub cudf::ops::expr::Expr::IsNotNull(alloc::boxed::Box<cudf::Expr>)
 pub cudf::ops::expr::Expr::IsNull(alloc::boxed::Box<cudf::Expr>)
+pub cudf::ops::expr::Expr::ListOp
+pub cudf::ops::expr::Expr::ListOp::input: alloc::boxed::Box<cudf::Expr>
+pub cudf::ops::expr::Expr::ListOp::op: cudf::ops::expr::ListOperator
 pub cudf::ops::expr::Expr::Literal(cudf::core::scalar::ScalarValue)
 pub cudf::ops::expr::Expr::Reduce
 pub cudf::ops::expr::Expr::Reduce::agg: cudf::ops::reduction::ReduceAgg
@@ -3001,6 +3017,7 @@ pub fn cudf::Expr::is_not_in_list(self, alloc::vec::Vec<cudf::Expr>) -> cudf::Ex
 pub fn cudf::Expr::is_not_null(self) -> cudf::Expr
 pub fn cudf::Expr::is_null(self) -> cudf::Expr
 pub fn cudf::Expr::le(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
+pub fn cudf::Expr::list(self) -> cudf::ops::expr::ExprListNamespace
 pub fn cudf::Expr::log(self) -> cudf::Expr
 pub fn cudf::Expr::lt(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::ne(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
@@ -3197,10 +3214,15 @@ pub fn cudf::Expr::bitand(self, R) -> cudf::Expr
 impl<R: cudf::ops::expr::IntoExpr> core::ops::bit::BitOr<R> for cudf::Expr
 pub type cudf::Expr::Output = cudf::Expr
 pub fn cudf::Expr::bitor(self, R) -> cudf::Expr
+pub enum cudf::ops::expr::ListOperator
+pub cudf::ops::expr::ListOperator::Element(i32)
+pub cudf::ops::expr::ListOperator::Len
 pub enum cudf::ops::expr::StringOperator
 pub cudf::ops::expr::StringOperator::ByteCount
 pub cudf::ops::expr::StringOperator::Contains(alloc::string::String)
+pub cudf::ops::expr::StringOperator::ContainsRe(alloc::string::String)
 pub cudf::ops::expr::StringOperator::EndsWith(alloc::string::String)
+pub cudf::ops::expr::StringOperator::Find(alloc::string::String)
 pub cudf::ops::expr::StringOperator::LStrip(alloc::string::String)
 pub cudf::ops::expr::StringOperator::Len
 pub cudf::ops::expr::StringOperator::Like
@@ -3208,10 +3230,16 @@ pub cudf::ops::expr::StringOperator::Like::escape: core::option::Option<alloc::s
 pub cudf::ops::expr::StringOperator::Like::pattern: alloc::string::String
 pub cudf::ops::expr::StringOperator::Lower
 pub cudf::ops::expr::StringOperator::RStrip(alloc::string::String)
+pub cudf::ops::expr::StringOperator::Replace
+pub cudf::ops::expr::StringOperator::Replace::replacement: alloc::string::String
+pub cudf::ops::expr::StringOperator::Replace::target: alloc::string::String
 pub cudf::ops::expr::StringOperator::ReplaceWithBackrefs
 pub cudf::ops::expr::StringOperator::ReplaceWithBackrefs::pattern: alloc::string::String
 pub cudf::ops::expr::StringOperator::ReplaceWithBackrefs::replacement: alloc::string::String
 pub cudf::ops::expr::StringOperator::Slice(cudf::ops::strings::StringSliceOptions)
+pub cudf::ops::expr::StringOperator::SplitPart
+pub cudf::ops::expr::StringOperator::SplitPart::delimiter: alloc::string::String
+pub cudf::ops::expr::StringOperator::SplitPart::index: i32
 pub cudf::ops::expr::StringOperator::StartsWith(alloc::string::String)
 pub cudf::ops::expr::StringOperator::Strip(alloc::string::String)
 pub cudf::ops::expr::StringOperator::Upper
@@ -3239,21 +3267,29 @@ pub fn cudf::ops::expr::ExprDatetimeNamespace::month(self) -> cudf::Expr
 pub fn cudf::ops::expr::ExprDatetimeNamespace::offset(self, i32, i32, i64) -> cudf::Expr
 pub fn cudf::ops::expr::ExprDatetimeNamespace::second(self) -> cudf::Expr
 pub fn cudf::ops::expr::ExprDatetimeNamespace::year(self) -> cudf::Expr
+pub struct cudf::ops::expr::ExprListNamespace(_)
+impl cudf::ops::expr::ExprListNamespace
+pub fn cudf::ops::expr::ExprListNamespace::element(self, i32) -> cudf::Expr
+pub fn cudf::ops::expr::ExprListNamespace::len(self) -> cudf::Expr
 pub struct cudf::ops::expr::ExprStringNamespace(_)
 impl cudf::ops::expr::ExprStringNamespace
 pub fn cudf::ops::expr::ExprStringNamespace::byte_count(self) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::contains(self, impl core::convert::Into<alloc::string::String>) -> cudf::Expr
+pub fn cudf::ops::expr::ExprStringNamespace::contains_re(self, impl core::convert::Into<alloc::string::String>) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::ends_with(self, impl core::convert::Into<alloc::string::String>) -> cudf::Expr
+pub fn cudf::ops::expr::ExprStringNamespace::find(self, impl core::convert::Into<alloc::string::String>) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::len(self) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::like(self, impl core::convert::Into<alloc::string::String>) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::like_escape(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::lower(self) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::lstrip(self) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::lstrip_chars(self, impl core::convert::Into<alloc::string::String>) -> cudf::Expr
+pub fn cudf::ops::expr::ExprStringNamespace::replace(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::replace_with_backrefs(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::rstrip(self) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::rstrip_chars(self, impl core::convert::Into<alloc::string::String>) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::slice(self, cudf::ops::strings::StringSliceOptions) -> cudf::Expr
+pub fn cudf::ops::expr::ExprStringNamespace::split_part(self, impl core::convert::Into<alloc::string::String>, i32) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::starts_with(self, impl core::convert::Into<alloc::string::String>) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::strip(self) -> cudf::Expr
 pub fn cudf::ops::expr::ExprStringNamespace::strip_chars(self, impl core::convert::Into<alloc::string::String>) -> cudf::Expr
@@ -3278,6 +3314,8 @@ pub fn cudf::ops::expr::when(cudf::Expr) -> cudf::ops::expr::WhenBuilder
 pub mod cudf::ops::filter
 pub mod cudf::ops::groupby
 pub enum cudf::ops::groupby::GroupByAgg
+pub cudf::ops::groupby::GroupByAgg::CollectList
+pub cudf::ops::groupby::GroupByAgg::CollectList::include_nulls: bool
 pub cudf::ops::groupby::GroupByAgg::Count
 pub cudf::ops::groupby::GroupByAgg::Count::include_nulls: bool
 pub cudf::ops::groupby::GroupByAgg::Max
@@ -3285,6 +3323,9 @@ pub cudf::ops::groupby::GroupByAgg::Mean
 pub cudf::ops::groupby::GroupByAgg::Median
 pub cudf::ops::groupby::GroupByAgg::Min
 pub cudf::ops::groupby::GroupByAgg::NUnique
+pub cudf::ops::groupby::GroupByAgg::Quantile
+pub cudf::ops::groupby::GroupByAgg::Quantile::interpolation: cudf::QuantileInterpolation
+pub cudf::ops::groupby::GroupByAgg::Quantile::quantile: f64
 pub cudf::ops::groupby::GroupByAgg::Std
 pub cudf::ops::groupby::GroupByAgg::Std::ddof: u32
 pub cudf::ops::groupby::GroupByAgg::Sum
@@ -3293,6 +3334,9 @@ pub cudf::ops::groupby::GroupByAgg::Variance::ddof: u32
 #[repr(i32)] pub enum cudf::ops::groupby::NullPolicy
 pub cudf::ops::groupby::NullPolicy::Exclude = 0
 pub cudf::ops::groupby::NullPolicy::Include = 1
+pub enum cudf::ops::groupby::QuantileInterpolation
+pub cudf::ops::groupby::QuantileInterpolation::Higher
+pub cudf::ops::groupby::QuantileInterpolation::Lower
 pub struct cudf::ops::groupby::AggSpec
 impl cudf::AggSpec
 pub fn cudf::AggSpec::agg(&self) -> &cudf::GroupByAgg
@@ -3469,6 +3513,15 @@ pub struct cudf::ops::roaring_bitmap::RowMaskSegment<'a>
 pub cudf::ops::roaring_bitmap::RowMaskSegment::bitmap: core::option::Option<&'a cudf::ops::roaring_bitmap::RoaringBitmap64>
 pub cudf::ops::roaring_bitmap::RowMaskSegment::first_row: u64
 pub cudf::ops::roaring_bitmap::RowMaskSegment::row_count: u64
+pub mod cudf::ops::rolling
+pub enum cudf::ops::rolling::RollingAgg
+pub cudf::ops::rolling::RollingAgg::Count
+pub cudf::ops::rolling::RollingAgg::Max
+pub cudf::ops::rolling::RollingAgg::Min
+pub cudf::ops::rolling::RollingAgg::Sum
+pub struct cudf::ops::rolling::RollingWindow
+pub cudf::ops::rolling::RollingWindow::end: core::option::Option<i32>
+pub cudf::ops::rolling::RollingWindow::start: core::option::Option<i32>
 pub mod cudf::ops::search
 pub mod cudf::ops::sorting
 #[repr(i32)] pub enum cudf::ops::sorting::NullOrder
@@ -3613,6 +3666,9 @@ pub cudf::ops::Expr::InList::negated: bool
 pub cudf::ops::Expr::InList::values: alloc::vec::Vec<cudf::Expr>
 pub cudf::ops::Expr::IsNotNull(alloc::boxed::Box<cudf::Expr>)
 pub cudf::ops::Expr::IsNull(alloc::boxed::Box<cudf::Expr>)
+pub cudf::ops::Expr::ListOp
+pub cudf::ops::Expr::ListOp::input: alloc::boxed::Box<cudf::Expr>
+pub cudf::ops::Expr::ListOp::op: cudf::ops::expr::ListOperator
 pub cudf::ops::Expr::Literal(cudf::core::scalar::ScalarValue)
 pub cudf::ops::Expr::Reduce
 pub cudf::ops::Expr::Reduce::agg: cudf::ops::reduction::ReduceAgg
@@ -3663,6 +3719,7 @@ pub fn cudf::Expr::is_not_in_list(self, alloc::vec::Vec<cudf::Expr>) -> cudf::Ex
 pub fn cudf::Expr::is_not_null(self) -> cudf::Expr
 pub fn cudf::Expr::is_null(self) -> cudf::Expr
 pub fn cudf::Expr::le(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
+pub fn cudf::Expr::list(self) -> cudf::ops::expr::ExprListNamespace
 pub fn cudf::Expr::log(self) -> cudf::Expr
 pub fn cudf::Expr::lt(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::ne(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
@@ -4521,6 +4578,9 @@ pub cudf::Expr::InList::negated: bool
 pub cudf::Expr::InList::values: alloc::vec::Vec<cudf::Expr>
 pub cudf::Expr::IsNotNull(alloc::boxed::Box<cudf::Expr>)
 pub cudf::Expr::IsNull(alloc::boxed::Box<cudf::Expr>)
+pub cudf::Expr::ListOp
+pub cudf::Expr::ListOp::input: alloc::boxed::Box<cudf::Expr>
+pub cudf::Expr::ListOp::op: cudf::ops::expr::ListOperator
 pub cudf::Expr::Literal(cudf::core::scalar::ScalarValue)
 pub cudf::Expr::Reduce
 pub cudf::Expr::Reduce::agg: cudf::ops::reduction::ReduceAgg
@@ -4571,6 +4631,7 @@ pub fn cudf::Expr::is_not_in_list(self, alloc::vec::Vec<cudf::Expr>) -> cudf::Ex
 pub fn cudf::Expr::is_not_null(self) -> cudf::Expr
 pub fn cudf::Expr::is_null(self) -> cudf::Expr
 pub fn cudf::Expr::le(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
+pub fn cudf::Expr::list(self) -> cudf::ops::expr::ExprListNamespace
 pub fn cudf::Expr::log(self) -> cudf::Expr
 pub fn cudf::Expr::lt(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::ne(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
@@ -4779,6 +4840,8 @@ pub cudf::FrameMemoryEffect::NewAllocation::output: cudf::DataFrameMemoryIdentit
 impl cudf::FrameMemoryEffect
 pub fn cudf::FrameMemoryEffect::is_alias_of_input(&self) -> bool
 pub enum cudf::GroupByAgg
+pub cudf::GroupByAgg::CollectList
+pub cudf::GroupByAgg::CollectList::include_nulls: bool
 pub cudf::GroupByAgg::Count
 pub cudf::GroupByAgg::Count::include_nulls: bool
 pub cudf::GroupByAgg::Max
@@ -4786,6 +4849,9 @@ pub cudf::GroupByAgg::Mean
 pub cudf::GroupByAgg::Median
 pub cudf::GroupByAgg::Min
 pub cudf::GroupByAgg::NUnique
+pub cudf::GroupByAgg::Quantile
+pub cudf::GroupByAgg::Quantile::interpolation: cudf::QuantileInterpolation
+pub cudf::GroupByAgg::Quantile::quantile: f64
 pub cudf::GroupByAgg::Std
 pub cudf::GroupByAgg::Std::ddof: u32
 pub cudf::GroupByAgg::Sum
@@ -4814,6 +4880,9 @@ pub cudf::NullEquality::Unequal = 1
 #[repr(i32)] pub enum cudf::NullPolicy
 pub cudf::NullPolicy::Exclude = 0
 pub cudf::NullPolicy::Include = 1
+pub enum cudf::QuantileInterpolation
+pub cudf::QuantileInterpolation::Higher
+pub cudf::QuantileInterpolation::Lower
 pub enum cudf::ReduceAgg
 pub cudf::ReduceAgg::All
 pub cudf::ReduceAgg::Any
@@ -5583,6 +5652,8 @@ pub fn cudf::FrameOps<'_>::cross_join_projected(&self, &cudf::DataFrame, cudf::D
 pub fn cudf::FrameOps<'_>::drop_consecutive_duplicates(&self, cudf::frame::dataframe::DropDuplicatesOptions) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::drop_duplicates(&self, cudf::frame::dataframe::DropDuplicatesOptions) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::dropna(&self, cudf::frame::dataframe::DropNaOptions) -> cudf::core::error::Result<cudf::DataFrame>
+pub fn cudf::FrameOps<'_>::explode(&self, &str, core::ops::range::Range<usize>) -> cudf::core::error::Result<cudf::DataFrame>
+pub fn cudf::FrameOps<'_>::explode_outer(&self, &str, core::ops::range::Range<usize>) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::factorize(&self, &str) -> cudf::core::error::Result<cudf::frame::factorization::Factorized>
 pub fn cudf::FrameOps<'_>::filter(&self, &cudf::Series) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::filter_all<I>(&self, I) -> cudf::core::error::Result<cudf::DataFrame> where I: core::iter::traits::collect::IntoIterator<Item = cudf::Expr>
@@ -5632,6 +5703,7 @@ pub fn cudf::FrameOps<'_>::fillna_with_scalar(&self, &str, &cudf::core::scalar::
 pub fn cudf::FrameOps<'_>::fillna_with_series(&self, &str, &cudf::Series) -> cudf::core::error::Result<cudf::DataFrame>
 impl cudf::FrameOps<'_>
 pub fn cudf::FrameOps<'_>::group_cumcount<I, S>(&self, I) -> cudf::core::error::Result<cudf::Series> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
+pub fn cudf::FrameOps<'_>::group_rolling_sorted<I, S>(&self, I, &str, cudf::ops::rolling::RollingWindow, cudf::ops::rolling::RollingAgg) -> cudf::core::error::Result<cudf::Series> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
 pub fn cudf::FrameOps<'_>::group_scan_sorted<I, S>(&self, I, &str, cudf::ops::reduction::ScanAgg) -> cudf::core::error::Result<cudf::Series> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
 pub fn cudf::FrameOps<'_>::nlargest(&self, usize, &str) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::nsmallest(&self, usize, &str) -> cudf::core::error::Result<cudf::DataFrame>
@@ -5971,6 +6043,10 @@ pub fn cudf::SeriesDatetimeOps<'_>::minute(&self) -> cudf::core::error::Result<c
 pub fn cudf::SeriesDatetimeOps<'_>::month(&self) -> cudf::core::error::Result<cudf::Series>
 pub fn cudf::SeriesDatetimeOps<'_>::second(&self) -> cudf::core::error::Result<cudf::Series>
 pub fn cudf::SeriesDatetimeOps<'_>::year(&self) -> cudf::core::error::Result<cudf::Series>
+pub struct cudf::SeriesListOps<'a>
+impl cudf::SeriesListOps<'_>
+pub fn cudf::SeriesListOps<'_>::join_strings(&self, &str) -> cudf::core::error::Result<cudf::Series>
+pub fn cudf::SeriesListOps<'_>::retain(&self, &cudf::Series) -> cudf::core::error::Result<cudf::Series>
 pub struct cudf::SeriesOps<'a>
 impl cudf::SeriesOps<'_>
 pub fn cudf::SeriesOps<'_>::abs(&self) -> cudf::core::error::Result<cudf::Series>
@@ -6058,6 +6134,8 @@ pub fn cudf::SeriesOps<'_>::unique(&self) -> cudf::core::error::Result<cudf::Ser
 pub fn cudf::SeriesOps<'_>::value_counts(&self) -> cudf::core::error::Result<cudf::DataFrame>
 impl<'a> cudf::SeriesOps<'a>
 pub fn cudf::SeriesOps<'a>::dt(&self) -> cudf::SeriesDatetimeOps<'a>
+impl<'a> cudf::SeriesOps<'a>
+pub fn cudf::SeriesOps<'a>::list(&self) -> cudf::SeriesListOps<'a>
 impl<'a> cudf::SeriesOps<'a>
 pub fn cudf::SeriesOps<'a>::str(&self) -> cudf::SeriesStringOps<'a>
 pub struct cudf::SeriesPreparedReplaceWithBackrefs

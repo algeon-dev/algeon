@@ -27,6 +27,7 @@ const MAX_CLASS_RANGES: usize = 4_096;
 /// The translation answers only whether the pattern matches somewhere in a
 /// string. It keeps neither capture groups nor the preference between a greedy
 /// and a lazy repetition.
+#[doc(hidden)]
 pub fn libcudf_regex_pattern(pattern: &str) -> Result<String, &'static str> {
     let hir = regex_syntax::parse(pattern).map_err(|_| "regexp_pattern_must_parse")?;
     let mut translation = Translation::default();

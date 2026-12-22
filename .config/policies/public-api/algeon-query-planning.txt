@@ -147,6 +147,8 @@ pub query_planning::capability::NodeOperator::Source
 pub query_planning::capability::NodeOperator::Source::format: query_planning::capability::SourceFormatCapability
 pub query_planning::capability::NodeOperator::Union
 pub query_planning::capability::NodeOperator::Union::input_count: usize
+pub query_planning::capability::NodeOperator::Unnest
+pub query_planning::capability::NodeOperator::Unnest::keep_empty_lists: bool
 pub query_planning::capability::NodeOperator::VectorAlgorithm
 pub query_planning::capability::NodeOperator::VectorAlgorithm::algorithm: query_planning::plan::VectorAlgorithm
 pub query_planning::capability::NodeOperator::Window
@@ -865,20 +867,25 @@ impl core::convert::From<query_planning::execution_contracts::MemoryControlPolic
 pub fn query_planning::chunk::SourceChunkPlanningPolicy::from(query_planning::execution_contracts::MemoryControlPolicy) -> Self
 pub mod query_planning::expr
 pub enum query_planning::expr::AggregateFunction
+pub query_planning::expr::AggregateFunction::ArrayAgg
 pub query_planning::expr::AggregateFunction::Avg
 pub query_planning::expr::AggregateFunction::Count
 pub query_planning::expr::AggregateFunction::Max
 pub query_planning::expr::AggregateFunction::Median
 pub query_planning::expr::AggregateFunction::Min
 pub query_planning::expr::AggregateFunction::NUnique
+pub query_planning::expr::AggregateFunction::Percentile
 pub query_planning::expr::AggregateFunction::StddevPop
 pub query_planning::expr::AggregateFunction::StddevSamp
+pub query_planning::expr::AggregateFunction::StringAgg
 pub query_planning::expr::AggregateFunction::Sum
 pub query_planning::expr::AggregateFunction::VarPop
 pub query_planning::expr::AggregateFunction::VarSamp
 impl query_planning::expr::AggregateFunction
 pub const fn query_planning::expr::AggregateFunction::as_str(self) -> &'static str
 pub const fn query_planning::expr::AggregateFunction::is_floating_statistical(self) -> bool
+pub const fn query_planning::expr::AggregateFunction::is_order_sensitive(self) -> bool
+pub const fn query_planning::expr::AggregateFunction::reads_whole_group(self) -> bool
 pub const fn query_planning::expr::AggregateFunction::statistical_ddof(self) -> core::option::Option<u32>
 pub enum query_planning::expr::BinaryOp
 pub query_planning::expr::BinaryOp::Add
@@ -918,12 +925,14 @@ pub query_planning::expr::DatePart::Millisecond
 pub query_planning::expr::DatePart::Minute
 pub query_planning::expr::DatePart::Month
 pub query_planning::expr::DatePart::Nanosecond
+pub query_planning::expr::DatePart::Quarter
 pub query_planning::expr::DatePart::Second
+pub query_planning::expr::DatePart::Week
 pub query_planning::expr::DatePart::Year
 impl query_planning::expr::DatePart
-pub const query_planning::expr::DatePart::DATE_TRUNC_FIELDS: [Self; 7]
-pub const query_planning::expr::DatePart::EXTRACT_DATE_FIELDS: [Self; 3]
-pub const query_planning::expr::DatePart::EXTRACT_FIELDS: [Self; 8]
+pub const query_planning::expr::DatePart::DATE_TRUNC_FIELDS: [Self; 11]
+pub const query_planning::expr::DatePart::EXTRACT_DATE_FIELDS: [Self; 4]
+pub const query_planning::expr::DatePart::EXTRACT_FIELDS: [Self; 9]
 pub const query_planning::expr::DatePart::EXTRACT_TIME_FIELDS: [Self; 5]
 pub fn query_planning::expr::DatePart::from_sql_name(&str) -> core::option::Option<Self>
 impl core::fmt::Display for query_planning::expr::DatePart
@@ -956,6 +965,10 @@ pub query_planning::expr::Expr::EndsWith::suffix: alloc::string::String
 pub query_planning::expr::Expr::Extract
 pub query_planning::expr::Expr::Extract::expr: alloc::boxed::Box<query_planning::expr::Expr>
 pub query_planning::expr::Expr::Extract::field: query_planning::expr::DatePart
+pub query_planning::expr::Expr::Extremum
+pub query_planning::expr::Expr::Extremum::exprs: alloc::vec::Vec<query_planning::expr::Expr>
+pub query_planning::expr::Expr::Extremum::kind: query_planning::expr::ExtremumKind
+pub query_planning::expr::Expr::Extremum::output_type: arrow_schema::datatype::DataType
 pub query_planning::expr::Expr::InList
 pub query_planning::expr::Expr::InList::expr: alloc::boxed::Box<query_planning::expr::Expr>
 pub query_planning::expr::Expr::InList::list: alloc::vec::Vec<query_planning::expr::Expr>
@@ -976,6 +989,10 @@ pub query_planning::expr::Expr::Like::escape: core::option::Option<alloc::string
 pub query_planning::expr::Expr::Like::expr: alloc::boxed::Box<query_planning::expr::Expr>
 pub query_planning::expr::Expr::Like::negated: bool
 pub query_planning::expr::Expr::Like::pattern: alloc::string::String
+pub query_planning::expr::Expr::ListFunction
+pub query_planning::expr::Expr::ListFunction::expr: alloc::boxed::Box<query_planning::expr::Expr>
+pub query_planning::expr::Expr::ListFunction::function: query_planning::expr::ListFunction
+pub query_planning::expr::Expr::ListFunction::output_type: arrow_schema::datatype::DataType
 pub query_planning::expr::Expr::Literal(query_planning::expr::LiteralValue)
 pub query_planning::expr::Expr::Lower(alloc::boxed::Box<query_planning::expr::Expr>)
 pub query_planning::expr::Expr::Not(alloc::boxed::Box<query_planning::expr::Expr>)
@@ -997,6 +1014,10 @@ pub query_planning::expr::Expr::StartsWith::prefix: alloc::string::String
 pub query_planning::expr::Expr::StringContains
 pub query_planning::expr::Expr::StringContains::expr: alloc::boxed::Box<query_planning::expr::Expr>
 pub query_planning::expr::Expr::StringContains::pattern: alloc::string::String
+pub query_planning::expr::Expr::StringFunction
+pub query_planning::expr::Expr::StringFunction::expr: alloc::boxed::Box<query_planning::expr::Expr>
+pub query_planning::expr::Expr::StringFunction::function: query_planning::expr::StringFunction
+pub query_planning::expr::Expr::StringFunction::output_type: arrow_schema::datatype::DataType
 pub query_planning::expr::Expr::StringLength
 pub query_planning::expr::Expr::StringLength::expr: alloc::boxed::Box<query_planning::expr::Expr>
 pub query_planning::expr::Expr::StringLength::output_type: arrow_schema::datatype::DataType
@@ -1033,6 +1054,7 @@ pub fn query_planning::expr::Expr::contains_regexp_replace(&self) -> bool
 pub fn query_planning::expr::Expr::date_trunc(query_planning::expr::DatePart, Self, arrow_schema::datatype::DataType) -> Self
 pub fn query_planning::expr::Expr::ends_with(Self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn query_planning::expr::Expr::extract(query_planning::expr::DatePart, Self) -> Self
+pub fn query_planning::expr::Expr::extremum(query_planning::expr::ExtremumKind, alloc::vec::Vec<Self>, arrow_schema::datatype::DataType) -> Self
 pub fn query_planning::expr::Expr::in_list(Self, alloc::vec::Vec<Self>) -> Self
 pub fn query_planning::expr::Expr::input_column(usize, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn query_planning::expr::Expr::is_distinct_from(Self, Self) -> Self
@@ -1041,6 +1063,7 @@ pub fn query_planning::expr::Expr::is_not_null(Self) -> Self
 pub fn query_planning::expr::Expr::is_null(Self) -> Self
 pub fn query_planning::expr::Expr::like(Self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn query_planning::expr::Expr::like_escape(Self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn query_planning::expr::Expr::list_function(query_planning::expr::ListFunction, Self, arrow_schema::datatype::DataType) -> Self
 pub fn query_planning::expr::Expr::literal(query_planning::expr::LiteralValue) -> Self
 pub fn query_planning::expr::Expr::logical_not(Self) -> Self
 pub fn query_planning::expr::Expr::lower(Self) -> Self
@@ -1054,6 +1077,7 @@ pub fn query_planning::expr::Expr::round(Self, i32, arrow_schema::datatype::Data
 pub fn query_planning::expr::Expr::rtrim(Self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn query_planning::expr::Expr::starts_with(Self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn query_planning::expr::Expr::string_contains(Self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn query_planning::expr::Expr::string_function(query_planning::expr::StringFunction, Self, arrow_schema::datatype::DataType) -> Self
 pub fn query_planning::expr::Expr::string_length(Self, arrow_schema::datatype::DataType) -> Self
 pub fn query_planning::expr::Expr::substring(Self, i32, core::option::Option<i32>) -> Self
 pub fn query_planning::expr::Expr::trim(Self, impl core::convert::Into<alloc::string::String>) -> Self
@@ -1068,6 +1092,13 @@ pub fn query_planning::expr::Expr::fmt(&self, &mut core::fmt::Formatter<'_>) -> 
 impl core::ops::bit::Not for query_planning::expr::Expr
 pub type query_planning::expr::Expr::Output = query_planning::expr::Expr
 pub fn query_planning::expr::Expr::not(self) -> Self::Output
+pub enum query_planning::expr::ExtremumKind
+pub query_planning::expr::ExtremumKind::Greatest
+pub query_planning::expr::ExtremumKind::Least
+pub enum query_planning::expr::ListFunction
+pub query_planning::expr::ListFunction::Element
+pub query_planning::expr::ListFunction::Element::index: i32
+pub query_planning::expr::ListFunction::Length
 pub enum query_planning::expr::LiteralValue
 pub query_planning::expr::LiteralValue::Boolean(bool)
 pub query_planning::expr::LiteralValue::Date32(i32)
@@ -1099,6 +1130,7 @@ pub query_planning::expr::LiteralValue::Time64::raw: i64
 pub query_planning::expr::LiteralValue::Time64::unit: arrow_schema::datatype::TimeUnit
 pub query_planning::expr::LiteralValue::Timestamp
 pub query_planning::expr::LiteralValue::Timestamp::raw: i64
+pub query_planning::expr::LiteralValue::Timestamp::timezone: core::option::Option<alloc::sync::Arc<str>>
 pub query_planning::expr::LiteralValue::Timestamp::unit: arrow_schema::datatype::TimeUnit
 pub query_planning::expr::LiteralValue::UInt16(u16)
 pub query_planning::expr::LiteralValue::UInt32(u32)
@@ -1109,6 +1141,21 @@ impl query_planning::expr::LiteralValue
 pub fn query_planning::expr::LiteralValue::data_type(&self) -> arrow_schema::datatype::DataType
 impl core::fmt::Display for query_planning::expr::LiteralValue
 pub fn query_planning::expr::LiteralValue::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum query_planning::expr::StringFunction
+pub query_planning::expr::StringFunction::Left
+pub query_planning::expr::StringFunction::Left::count: i32
+pub query_planning::expr::StringFunction::Position
+pub query_planning::expr::StringFunction::Position::substring: alloc::string::String
+pub query_planning::expr::StringFunction::RegexpMatch
+pub query_planning::expr::StringFunction::RegexpMatch::pattern: alloc::string::String
+pub query_planning::expr::StringFunction::Replace
+pub query_planning::expr::StringFunction::Replace::replacement: alloc::string::String
+pub query_planning::expr::StringFunction::Replace::target: alloc::string::String
+pub query_planning::expr::StringFunction::Right
+pub query_planning::expr::StringFunction::Right::count: i32
+pub query_planning::expr::StringFunction::SplitPart
+pub query_planning::expr::StringFunction::SplitPart::delimiter: alloc::string::String
+pub query_planning::expr::StringFunction::SplitPart::position: i32
 pub enum query_planning::expr::StringLengthUnit
 pub query_planning::expr::StringLengthUnit::Bytes
 pub query_planning::expr::StringLengthUnit::Characters
@@ -1127,10 +1174,12 @@ pub query_planning::expr::AggregateExpr::distinct: bool
 pub query_planning::expr::AggregateExpr::expr: query_planning::expr::Expr
 pub query_planning::expr::AggregateExpr::filter: core::option::Option<query_planning::expr::Expr>
 pub query_planning::expr::AggregateExpr::function: query_planning::expr::AggregateFunction
+pub query_planning::expr::AggregateExpr::parameter: core::option::Option<query_planning::expr::LiteralValue>
 impl query_planning::expr::AggregateExpr
 pub fn query_planning::expr::AggregateExpr::new(query_planning::expr::AggregateFunction, query_planning::expr::Expr, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn query_planning::expr::AggregateExpr::with_distinct(self, bool) -> Self
 pub fn query_planning::expr::AggregateExpr::with_filter(self, core::option::Option<query_planning::expr::Expr>) -> Self
+pub fn query_planning::expr::AggregateExpr::with_parameter(self, core::option::Option<query_planning::expr::LiteralValue>) -> Self
 pub struct query_planning::expr::AggregateSpec
 pub query_planning::expr::AggregateSpec::aggr_exprs: alloc::vec::Vec<query_planning::expr::AggregateExpr>
 pub query_planning::expr::AggregateSpec::group_exprs: alloc::vec::Vec<query_planning::expr::Expr>
@@ -1783,15 +1832,19 @@ pub query_planning::parquet_stats::I64StatisticsRange::min: i64
 pub struct query_planning::parquet_stats::IntegerStatisticsRange
 pub query_planning::parquet_stats::IntegerStatisticsRange::max: i128
 pub query_planning::parquet_stats::IntegerStatisticsRange::min: i128
+pub struct query_planning::parquet_stats::StructFieldColumn
+pub query_planning::parquet_stats::StructFieldColumn::field: arrow_schema::field::Field
+pub query_planning::parquet_stats::StructFieldColumn::path: alloc::vec::Vec<alloc::string::String>
 pub fn query_planning::parquet_stats::ascii_prefix_upper_bound(&str) -> core::option::Option<alloc::string::String>
+pub fn query_planning::parquet_stats::file_column_bloom_filter_bytes(&parquet::file::metadata::ParquetMetaData, usize, &arrow_schema::datatype::DataType) -> core::option::Option<alloc::vec::Vec<u64>>
 pub fn query_planning::parquet_stats::integer_statistics_range(&parquet::file::metadata::ColumnChunkMetaData) -> core::option::Option<query_planning::parquet_stats::IntegerStatisticsRange>
 pub fn query_planning::parquet_stats::leaf_column_chunk<'a>(&'a parquet::file::metadata::RowGroupMetaData, &parquet::schema::types::SchemaDescriptor, usize) -> core::option::Option<&'a parquet::file::metadata::ColumnChunkMetaData>
 pub fn query_planning::parquet_stats::leaf_column_statistics<'a>(&'a parquet::file::metadata::RowGroupMetaData, &parquet::schema::types::SchemaDescriptor, usize) -> core::option::Option<&'a parquet::file::statistics::Statistics>
-pub fn query_planning::parquet_stats::root_column_bloom_filter_bytes(&parquet::file::metadata::ParquetMetaData, usize, &arrow_schema::datatype::DataType) -> core::option::Option<alloc::vec::Vec<u64>>
+pub fn query_planning::parquet_stats::primitive_file_column_leaf_index(&parquet::schema::types::SchemaDescriptor, usize) -> core::option::Option<usize>
 pub fn query_planning::parquet_stats::row_group_column_bytes(&parquet::file::metadata::RowGroupMetaData, &alloc::collections::btree::set::BTreeSet<usize>, query_planning::parquet_stats::ColumnByteKind) -> core::option::Option<u64>
-pub fn query_planning::parquet_stats::row_group_i64_range_for_root_column(&parquet::file::metadata::RowGroupMetaData, &parquet::schema::types::SchemaDescriptor, usize) -> core::option::Option<query_planning::parquet_stats::I64StatisticsRange>
-pub fn query_planning::parquet_stats::row_group_null_counts_for_root_column(&parquet::file::metadata::ParquetMetaData, usize) -> core::option::Option<alloc::vec::Vec<core::option::Option<u64>>>
-pub fn query_planning::parquet_stats::single_leaf_primitive_root_column_index(&parquet::schema::types::SchemaDescriptor, usize) -> core::option::Option<usize>
+pub fn query_planning::parquet_stats::row_group_i64_range_for_file_column(&parquet::file::metadata::RowGroupMetaData, &parquet::schema::types::SchemaDescriptor, usize) -> core::option::Option<query_planning::parquet_stats::I64StatisticsRange>
+pub fn query_planning::parquet_stats::row_group_null_counts_for_file_column(&parquet::file::metadata::ParquetMetaData, usize) -> core::option::Option<alloc::vec::Vec<core::option::Option<u64>>>
+pub fn query_planning::parquet_stats::struct_field_columns(&arrow_schema::schema::Schema) -> alloc::vec::Vec<query_planning::parquet_stats::StructFieldColumn>
 pub mod query_planning::pipeline
 pub enum query_planning::pipeline::AcceptedInputForm
 pub query_planning::pipeline::AcceptedInputForm::AnyProducedForm
@@ -1836,6 +1889,7 @@ pub query_planning::pipeline::PipelineTaskKind::SinkMaterialize
 pub query_planning::pipeline::PipelineTaskKind::SourceRead
 pub query_planning::pipeline::PipelineTaskKind::Unary
 pub query_planning::pipeline::PipelineTaskKind::Union
+pub query_planning::pipeline::PipelineTaskKind::Unnest
 pub query_planning::pipeline::PipelineTaskKind::VectorAlgorithm
 pub query_planning::pipeline::PipelineTaskKind::Window
 impl query_planning::pipeline::PipelineTaskKind
@@ -1906,6 +1960,7 @@ pub query_planning::pipeline::TaskPhysical::SinkMaterialize
 pub query_planning::pipeline::TaskPhysical::SourceRead(query_planning::pipeline::SourceReadPlan)
 pub query_planning::pipeline::TaskPhysical::Unary
 pub query_planning::pipeline::TaskPhysical::Union
+pub query_planning::pipeline::TaskPhysical::Unnest
 pub query_planning::pipeline::TaskPhysical::VectorAlgorithm
 pub query_planning::pipeline::TaskPhysical::Window
 impl query_planning::pipeline::TaskPhysical
@@ -2427,6 +2482,7 @@ pub query_planning::plan::PlanNode::Projection(query_planning::plan::ProjectionN
 pub query_planning::plan::PlanNode::Sort(query_planning::plan::SortNode)
 pub query_planning::plan::PlanNode::Source(alloc::boxed::Box<query_planning::source::SourceNode>)
 pub query_planning::plan::PlanNode::Union(query_planning::plan::UnionNode)
+pub query_planning::plan::PlanNode::Unnest(query_planning::plan::UnnestNode)
 pub query_planning::plan::PlanNode::VectorAlgorithm(query_planning::plan::VectorAlgorithmNode)
 pub query_planning::plan::PlanNode::Window(query_planning::plan::WindowNode)
 pub enum query_planning::plan::RelationIdType
@@ -2525,14 +2581,22 @@ pub query_planning::plan::VectorRowIdBinding::RowIndex
 impl query_planning::plan::VectorRowIdBinding
 pub fn query_planning::plan::VectorRowIdBinding::column(impl core::convert::Into<alloc::string::String>) -> Self
 pub enum query_planning::plan::WindowFrame
+pub query_planning::plan::WindowFrame::RangeUnboundedPrecedingToCurrent
+pub query_planning::plan::WindowFrame::Rows
+pub query_planning::plan::WindowFrame::Rows::end: i32
+pub query_planning::plan::WindowFrame::Rows::start: i32
 pub query_planning::plan::WindowFrame::RowsUnboundedPrecedingToCurrent
 pub query_planning::plan::WindowFrame::WholePartition
+impl query_planning::plan::WindowFrame
+pub fn query_planning::plan::WindowFrame::supports_argument(self, &arrow_schema::datatype::DataType) -> bool
 pub enum query_planning::plan::WindowFunction
 pub query_planning::plan::WindowFunction::Aggregate
 pub query_planning::plan::WindowFunction::Aggregate::expr: query_planning::expr::Expr
 pub query_planning::plan::WindowFunction::Aggregate::frame: query_planning::plan::WindowFrame
 pub query_planning::plan::WindowFunction::Aggregate::function: query_planning::expr::AggregateFunction
 pub query_planning::plan::WindowFunction::Aggregate::output: arrow_schema::field::Field
+pub query_planning::plan::WindowFunction::DenseRank
+pub query_planning::plan::WindowFunction::DenseRank::output: arrow_schema::field::Field
 pub query_planning::plan::WindowFunction::LagLead
 pub query_planning::plan::WindowFunction::LagLead::default: core::option::Option<query_planning::expr::LiteralValue>
 pub query_planning::plan::WindowFunction::LagLead::direction: query_planning::plan::ShiftDirection
@@ -2547,6 +2611,7 @@ impl query_planning::plan::WindowFunction
 pub fn query_planning::plan::WindowFunction::aggregate(query_planning::expr::AggregateFunction, query_planning::expr::Expr, arrow_schema::field::Field) -> Self
 pub fn query_planning::plan::WindowFunction::alias(&self) -> &str
 pub fn query_planning::plan::WindowFunction::cumulative_aggregate(query_planning::expr::AggregateFunction, query_planning::expr::Expr, arrow_schema::field::Field) -> Self
+pub fn query_planning::plan::WindowFunction::dense_rank(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn query_planning::plan::WindowFunction::lag(query_planning::expr::Expr, u32, core::option::Option<query_planning::expr::LiteralValue>, arrow_schema::field::Field) -> Self
 pub fn query_planning::plan::WindowFunction::lead(query_planning::expr::Expr, u32, core::option::Option<query_planning::expr::LiteralValue>, arrow_schema::field::Field) -> Self
 pub fn query_planning::plan::WindowFunction::output(&self) -> &arrow_schema::field::Field
@@ -3117,6 +3182,7 @@ pub fn query_planning::plan::QueryPlanBuilder::add_projection(&mut self, query_p
 pub fn query_planning::plan::QueryPlanBuilder::add_sort(&mut self, query_planning::plan::NodeId, query_planning::expr::SortSpec) -> query_planning::error::Result<query_planning::plan::NodeId>
 pub fn query_planning::plan::QueryPlanBuilder::add_source(&mut self, query_planning::source::SourceNode) -> query_planning::plan::NodeId
 pub fn query_planning::plan::QueryPlanBuilder::add_union(&mut self, alloc::vec::Vec<query_planning::plan::NodeId>, arrow_schema::schema::SchemaRef) -> query_planning::error::Result<query_planning::plan::NodeId>
+pub fn query_planning::plan::QueryPlanBuilder::add_unnest(&mut self, query_planning::plan::NodeId, impl core::convert::Into<alloc::string::String>, arrow_schema::field::Field, bool) -> query_planning::error::Result<query_planning::plan::NodeId>
 pub fn query_planning::plan::QueryPlanBuilder::add_vector_algorithm(&mut self, alloc::vec::Vec<query_planning::plan::NodeId>, query_planning::plan::VectorAlgorithmSpec) -> query_planning::error::Result<query_planning::plan::NodeId>
 pub fn query_planning::plan::QueryPlanBuilder::add_window(&mut self, query_planning::plan::NodeId, query_planning::plan::WindowSpec) -> query_planning::error::Result<query_planning::plan::NodeId>
 pub fn query_planning::plan::QueryPlanBuilder::finish_gpu_resident(self, query_planning::plan::NodeId) -> query_planning::error::Result<query_planning::plan::QueryPlan>
@@ -3141,6 +3207,11 @@ pub query_planning::plan::SortNode::input: query_planning::plan::NodeId
 pub query_planning::plan::SortNode::spec: query_planning::expr::SortSpec
 pub struct query_planning::plan::UnionNode
 pub query_planning::plan::UnionNode::inputs: alloc::vec::Vec<query_planning::plan::NodeId>
+pub struct query_planning::plan::UnnestNode
+pub query_planning::plan::UnnestNode::column: alloc::string::String
+pub query_planning::plan::UnnestNode::input: query_planning::plan::NodeId
+pub query_planning::plan::UnnestNode::keep_empty_lists: bool
+pub query_planning::plan::UnnestNode::output: arrow_schema::field::Field
 pub struct query_planning::plan::VectorAlgorithmNode
 pub query_planning::plan::VectorAlgorithmNode::inputs: alloc::vec::Vec<query_planning::plan::NodeId>
 pub query_planning::plan::VectorAlgorithmNode::spec: query_planning::plan::VectorAlgorithmSpec
