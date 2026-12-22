@@ -14,22 +14,23 @@ use query_runtime::runtime::cache_observation_fingerprint;
 use super::{
     AlgeonNativeMetrics, Boundedness, BoxFuture, CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_ID_COLUMN,
     CUGRAPH_EDGE_SOURCE_COLUMN, CUGRAPH_EDGE_WEIGHT_COLUMN, Column, CugraphAlgorithmParams, CugraphAlgorithmSpec,
-    CugraphBfsOutputMode, CugraphEdgeCanonicalFacts, CugraphInputRowBounds, CugraphPlanDefinition,
-    CugraphResultPlanOptions, DataFusionError, DataFusionResult, DisplayAs, DisplayFormatType, EagerCugraphHostOutput,
-    EmissionType, EquivalenceProperties, Error, ErrorCode, ExecutionContext, ExecutionPlan, ExecutionPlanMetricsSet,
-    GpuDataFrame, GpuIslandHostBoundaryConfig, GpuResidentProducer, GpuResultHandle, GraphAlgorithmRuntimeMetrics,
-    GraphBfsFollowerOutcome, GraphBfsFollowerRoute, GraphBfsLeader, GraphBfsPublishedResult, GraphBfsSingleflightJoin,
-    GraphBfsSingleflightKey, GraphExecutionMetrics, GraphExecutionPlan, GraphResidencyDescriptor, MetricsSet,
-    NativeExecutionConfig, NativeExecutionMetricsCapture, NativeExpr, Partitioning, PhysicalExpr, PhysicalSortExpr,
-    PlanNode, PlanProperties, RecordBatch, RecordBatchStreamAdapter, Result, Schema, SchemaRef,
-    SendableRecordBatchStream, SortOptions, SourceNode, StagedCugraphInputs, TaskContext, TreeNodeRecursion,
-    TryStreamExt, UploadedCugraphInputs, attach_graph_residency, check_host_staging_cancellation,
-    collect_cugraph_inputs, counted_cudf_runtime, cugraph_edge_canonical_facts, cugraph_edge_normalize_inserted,
-    cugraph_execution_capability_evidence, cugraph_execution_config_after_staging, cugraph_graph_residency_descriptor,
-    cugraph_schema_query_plan, edge_source_graph_vertex_estimate, execute_cugraph_query_to_gpu_with_options,
-    graph_uses_logical_mapping, materialize_gpu_output_eagerly, native_graph_spec_for_placement_hint, plan,
-    planned_resident_graph_key, preflight_cugraph_query_plan, prepare_cugraph_source_metadata, record_batches_to_gpu,
-    run_gpu_execution_task, task_context_with_cugraph_execution_ticket, validate_cugraph_graph_owner_preflight,
+    CugraphBfsOutputMode, CugraphDuplicateEdges, CugraphEdgeCanonicalFacts, CugraphInputRowBounds,
+    CugraphPlanDefinition, CugraphResultPlanOptions, DataFusionError, DataFusionResult, DisplayAs, DisplayFormatType,
+    EagerCugraphHostOutput, EmissionType, EquivalenceProperties, Error, ErrorCode, ExecutionContext, ExecutionPlan,
+    ExecutionPlanMetricsSet, GpuDataFrame, GpuIslandHostBoundaryConfig, GpuResidentProducer, GpuResultHandle,
+    GraphAlgorithmRuntimeMetrics, GraphBfsFollowerOutcome, GraphBfsFollowerRoute, GraphBfsLeader,
+    GraphBfsPublishedResult, GraphBfsSingleflightJoin, GraphBfsSingleflightKey, GraphExecutionMetrics,
+    GraphExecutionPlan, GraphResidencyDescriptor, MetricsSet, NativeExecutionConfig, NativeExecutionMetricsCapture,
+    NativeExpr, Partitioning, PhysicalExpr, PhysicalSortExpr, PlanNode, PlanProperties, RecordBatch,
+    RecordBatchStreamAdapter, Result, Schema, SchemaRef, SendableRecordBatchStream, SortOptions, SourceNode,
+    StagedCugraphInputs, TaskContext, TreeNodeRecursion, TryStreamExt, UploadedCugraphInputs, attach_graph_residency,
+    check_host_staging_cancellation, collect_cugraph_inputs, counted_cudf_runtime, cugraph_edge_canonical_facts,
+    cugraph_edge_normalize_inserted, cugraph_execution_capability_evidence, cugraph_execution_config_after_staging,
+    cugraph_graph_residency_descriptor, cugraph_schema_query_plan, edge_source_graph_vertex_estimate,
+    execute_cugraph_query_to_gpu_with_options, graph_uses_logical_mapping, materialize_gpu_output_eagerly,
+    native_graph_spec_for_placement_hint, plan, planned_resident_graph_key, preflight_cugraph_query_plan,
+    prepare_cugraph_source_metadata, record_batches_to_gpu, run_gpu_execution_task,
+    task_context_with_cugraph_execution_ticket, validate_cugraph_graph_owner_preflight,
     validate_standalone_bounded_cugraph_sources,
 };
 use crate::{
@@ -1179,10 +1180,11 @@ impl DisplayAs for CugraphAlgoExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let weight_column = if self.spec.has_weight { CUGRAPH_EDGE_WEIGHT_COLUMN } else { "<none>" };
         let edge_id_column = if self.spec.has_edge_id { CUGRAPH_EDGE_ID_COLUMN } else { "<none>" };
+        let duplicate_edges = self.spec.duplicate_edges().map_or("unchecked", CugraphDuplicateEdges::as_str);
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => write!(
                 f,
-                "CugraphAlgoExec: algorithm={:?}, src_col={}, dst_col={}, weight_col={}, edge_id_col={}, predicate_source_count={}, construction_policy={}, edge_normalize_inserted={}, distinct_edge_pairs={}, output_boundary=device_resident_or_device_to_host, gpu_result_input={}",
+                "CugraphAlgoExec: algorithm={:?}, src_col={}, dst_col={}, weight_col={}, edge_id_col={}, predicate_source_count={}, construction_policy={}, duplicate_edges={}, edge_normalize_inserted={}, distinct_edge_pairs={}, output_boundary=device_resident_or_device_to_host, gpu_result_input={}",
                 self.spec.algorithm,
                 CUGRAPH_EDGE_SOURCE_COLUMN,
                 CUGRAPH_EDGE_DESTINATION_COLUMN,
@@ -1190,6 +1192,7 @@ impl DisplayAs for CugraphAlgoExec {
                 edge_id_column,
                 self.predicate_sources.len(),
                 self.spec.graph_options.construction_policy.as_str(),
+                duplicate_edges,
                 self.edge_normalize_inserted(),
                 self.distinct_edge_pairs(),
                 self.gpu_result_input_name,
@@ -1202,6 +1205,7 @@ impl DisplayAs for CugraphAlgoExec {
                 writeln!(f, "edge_id_col={}", edge_id_column)?;
                 writeln!(f, "predicate_source_count={}", self.predicate_sources.len())?;
                 writeln!(f, "construction_policy={}", self.spec.graph_options.construction_policy.as_str())?;
+                writeln!(f, "duplicate_edges={duplicate_edges}")?;
                 writeln!(f, "edge_normalize_inserted={}", self.edge_normalize_inserted())?;
                 writeln!(f, "distinct_edge_pairs={}", self.distinct_edge_pairs())?;
                 writeln!(f, "output_boundary=device_resident_or_device_to_host")?;

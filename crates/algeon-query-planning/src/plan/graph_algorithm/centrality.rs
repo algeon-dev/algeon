@@ -11,17 +11,20 @@ use super::GraphPredicateInput;
 pub struct GraphPageRankParams {
     /// Finite damping factor in [0, 1]; the default is 0.85.
     pub alpha: f64,
-    /// Non-negative convergence tolerance; the default is 1e-5. Zero runs
-    /// exactly `max_iterations` iterations.
+    /// Non-negative convergence tolerance; the default is 1e-5. A run with
+    /// zero never converges and takes `max_iterations` iterations.
     pub epsilon: f64,
     /// Positive iteration cap; the default is 100.
     pub max_iterations: u32,
+    /// Whether a run that does not converge fails the query; the default is
+    /// `true`. When `false`, the last iterate is returned.
+    pub fail_on_nonconvergence: bool,
 }
 
 impl Default for GraphPageRankParams {
     fn default() -> Self {
         // Matches cugraph::centrality::PageRankParams::default().
-        Self { alpha: 0.85, epsilon: 1e-5, max_iterations: 100 }
+        Self { alpha: 0.85, epsilon: 1e-5, max_iterations: 100, fail_on_nonconvergence: true }
     }
 }
 
@@ -82,12 +85,15 @@ pub struct GraphEigenvectorCentralityParams {
     pub epsilon: f64,
     /// Maximum power-iteration count. Must be >= 1.
     pub max_iterations: u32,
+    /// Whether a run that does not converge fails the query; the default is
+    /// `true`. When `false`, the last iterate is returned.
+    pub fail_on_nonconvergence: bool,
 }
 
 impl Default for GraphEigenvectorCentralityParams {
     fn default() -> Self {
         // Matches cugraph::centrality::EigenvectorCentralityParams::default().
-        Self { epsilon: 1.0e-6, max_iterations: 200 }
+        Self { epsilon: 1.0e-6, max_iterations: 200, fail_on_nonconvergence: true }
     }
 }
 
@@ -111,12 +117,15 @@ pub struct GraphKatzCentralityParams {
     pub epsilon: f64,
     /// Maximum number of power-iteration steps. Must be >= 1.
     pub max_iterations: u32,
+    /// Whether a run that does not converge fails the query; the default is
+    /// `true`. When `false`, the last iterate is returned.
+    pub fail_on_nonconvergence: bool,
 }
 
 impl Default for GraphKatzCentralityParams {
     fn default() -> Self {
         // Matches cugraph::centrality::KatzCentralityParams::default().
-        Self { alpha: 0.01, beta: 1.0, epsilon: 1.0e-6, max_iterations: 1000 }
+        Self { alpha: 0.01, beta: 1.0, epsilon: 1.0e-6, max_iterations: 1000, fail_on_nonconvergence: true }
     }
 }
 
@@ -132,6 +141,9 @@ pub struct GraphHitsParams {
     pub epsilon: f64,
     /// Maximum number of power-iteration steps. Must be >= 1.
     pub max_iterations: u32,
+    /// Whether a run that does not converge fails the query; the default is
+    /// `true`. When `false`, the last iterate is returned.
+    pub fail_on_nonconvergence: bool,
     /// Whether to normalize the resulting hub/authority scores so their
     /// L1 norm sums to 1. Off by default to match the `cugraph` crate's
     /// `HitsParams::default()`.
@@ -141,7 +153,7 @@ pub struct GraphHitsParams {
 impl Default for GraphHitsParams {
     fn default() -> Self {
         // Matches cugraph::centrality::HitsParams::default().
-        Self { epsilon: 1.0e-5, max_iterations: 100, normalize: false }
+        Self { epsilon: 1.0e-5, max_iterations: 100, fail_on_nonconvergence: true, normalize: false }
     }
 }
 

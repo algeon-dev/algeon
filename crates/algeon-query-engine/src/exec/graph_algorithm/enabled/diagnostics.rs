@@ -36,13 +36,17 @@ pub(super) fn graph_algorithm_metadata_with_null_drops(metadata: String, null_ed
 pub(super) fn graph_algorithm_parameters(params: &GraphAlgorithmParams) -> String {
     match params {
         GraphAlgorithmParams::PageRank(params) => {
-            format!("alpha={},epsilon={},max_iterations={}", params.alpha, params.epsilon, params.max_iterations)
+            format!(
+                "alpha={},epsilon={},max_iterations={},fail_on_nonconvergence={}",
+                params.alpha, params.epsilon, params.max_iterations, params.fail_on_nonconvergence
+            )
         },
         GraphAlgorithmParams::PersonalizedPageRank(params) => format!(
-            "alpha={},epsilon={},max_iterations={},personalization_input={},personalization_vertex_col={},personalization_value_col={}",
+            "alpha={},epsilon={},max_iterations={},fail_on_nonconvergence={},personalization_input={},personalization_vertex_col={},personalization_value_col={}",
             params.pagerank.alpha,
             params.pagerank.epsilon,
             params.pagerank.max_iterations,
+            params.pagerank.fail_on_nonconvergence,
             params.personalization.input,
             params.personalization.vertex,
             params.personalization.value,
@@ -56,15 +60,18 @@ pub(super) fn graph_algorithm_parameters(params: &GraphAlgorithmParams) -> Strin
             format!("max_level={},threshold={},resolution={}", params.max_level, params.threshold, params.resolution)
         },
         GraphAlgorithmParams::EigenvectorCentrality(params) => {
-            format!("epsilon={},max_iterations={}", params.epsilon, params.max_iterations)
+            format!(
+                "epsilon={},max_iterations={},fail_on_nonconvergence={}",
+                params.epsilon, params.max_iterations, params.fail_on_nonconvergence
+            )
         },
         GraphAlgorithmParams::KatzCentrality(params) => format!(
-            "alpha={},beta={},epsilon={},max_iterations={}",
-            params.alpha, params.beta, params.epsilon, params.max_iterations,
+            "alpha={},beta={},epsilon={},max_iterations={},fail_on_nonconvergence={}",
+            params.alpha, params.beta, params.epsilon, params.max_iterations, params.fail_on_nonconvergence,
         ),
         GraphAlgorithmParams::Hits(params) => format!(
-            "epsilon={},max_iterations={},normalize={}",
-            params.epsilon, params.max_iterations, params.normalize,
+            "epsilon={},max_iterations={},fail_on_nonconvergence={},normalize={}",
+            params.epsilon, params.max_iterations, params.fail_on_nonconvergence, params.normalize,
         ),
         GraphAlgorithmParams::BetweennessCentrality(params) => format!(
             "seeds={},k={},normalized={},include_endpoints={},exact_vertex_threshold={}",

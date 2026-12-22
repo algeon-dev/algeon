@@ -24,6 +24,10 @@ pub struct HitsParams {
     pub max_iterations: IterationCount,
     /// Whether to normalize the resulting hub and authority scores.
     pub normalize: bool,
+    /// Whether a run that does not converge is an error (default: `true`).
+    /// When `false`, the last iterate is returned and `converged()` on the
+    /// result reports the outcome.
+    pub fail_on_nonconvergence: bool,
     /// Whether to run expensive input validation checks in the C library.
     pub do_expensive_check: bool,
 }
@@ -34,6 +38,7 @@ impl Default for HitsParams {
             epsilon: NonNegativeF64::new(1e-5).expect("literal is non-negative"),
             max_iterations: IterationCount::new(100).expect("literal is non-zero"),
             normalize: false,
+            fail_on_nonconvergence: true,
             do_expensive_check: false,
         }
     }
@@ -102,14 +107,14 @@ pub(crate) fn hits<V: CugraphElement, W: CugraphElement>(
     let result = require_non_null(result, "hits", "hits_result")?;
     // SAFETY: on success, cuGraph returns ownership of `result` to the caller.
     let result = unsafe { HitsResult::from_raw(result, handle.device(), handle.runtime_bound_lease())? };
-    if !result.converged()? {
+    if params.fail_on_nonconvergence && !result.converged()? {
         // HITS stops once the hub-score change falls below the vertex count times epsilon.
         return Err(non_convergence_error(
             "hits",
             result.number_of_iterations(),
             params.max_iterations,
             params.epsilon,
-            "raise max_iterations or epsilon".to_string(),
+            "raise max_iterations or epsilon",
         ));
     }
     Ok(result)

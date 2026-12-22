@@ -27,7 +27,7 @@ pub(super) fn bfs_drops_null_edge_rows_before_graph_construction() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Bfs(Box::new(GraphBfsParams::new(0, None))),
     );
@@ -120,7 +120,7 @@ pub(super) fn bfs_keeps_null_weight_edges_but_drops_null_edge_id_rows() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Bfs(Box::new(GraphBfsParams::new(0, None))),
     );
@@ -210,7 +210,7 @@ pub(super) fn bfs_null_weight_does_not_drop_reachable_edges() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Bfs(Box::new(GraphBfsParams::new(0, None))),
     );
@@ -304,7 +304,7 @@ pub(super) fn bfs_include_edge_ids_filters_edges() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Bfs(Box::new(params)),
     );
@@ -408,7 +408,7 @@ pub(super) fn bfs_include_edges_relation_filters_by_source_destination() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Bfs(Box::new(params)),
     );
@@ -494,7 +494,7 @@ pub(super) fn bfs_source_vertices_side_input_accepts_multiple_rows() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Bfs(Box::new(params)),
     );
@@ -579,7 +579,7 @@ pub(super) fn bfs_source_vertices_side_input_rejects_empty_source_set() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Bfs(Box::new(params)),
     );
@@ -679,7 +679,7 @@ pub(super) fn bfs_empty_path_endpoint_policy_returns_empty_after_edge_filter() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Bfs(Box::new(params)),
     );
@@ -754,7 +754,7 @@ pub(super) fn bfs_target_predicate_keeps_raw_output_and_target_diagnostics() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         params,
         Arc::clone(&output_schema),

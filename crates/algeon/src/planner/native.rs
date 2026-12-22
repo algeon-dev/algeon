@@ -1034,6 +1034,7 @@ mod tests {
                 directed: false,
                 renumber: true,
                 construction_policy: CugraphGraphConstructionPolicy::PythonCugraph,
+                ..Default::default()
             },
             output_schema: result_schema_for_params(CugraphAlgorithm::TriangleCountAll, &params),
             params,

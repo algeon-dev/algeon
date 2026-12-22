@@ -230,8 +230,9 @@ pub(super) fn execute_hits(
             let result = graph
                 .hits(entered, &h_params)
                 .map_err(map_cugraph_error("query_engine.graph_algorithm.hits", "cuGraph HITS failed"))?;
+            let converged = result.converged().map_or_else(|_| "unknown".to_string(), |value| value.to_string());
             let algorithm_metadata = format!(
-                "iterations={},hub_score_differences={}",
+                "converged={converged},iterations={},hub_score_differences={}",
                 result.number_of_iterations(),
                 result.hub_score_differences(),
             );

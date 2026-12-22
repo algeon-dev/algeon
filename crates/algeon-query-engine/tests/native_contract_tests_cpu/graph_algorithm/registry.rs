@@ -4,7 +4,12 @@ use super::*;
 fn graph_algorithm_builder_records_ir_contracts_and_display_summary() {
     let plan = graph_plan(
         GraphAlgorithm::PageRank,
-        GraphAlgorithmParams::PageRank(GraphPageRankParams { alpha: 0.7, epsilon: 0.001, max_iterations: 25 }),
+        GraphAlgorithmParams::PageRank(GraphPageRankParams {
+            alpha: 0.7,
+            epsilon: 0.001,
+            max_iterations: 25,
+            fail_on_nonconvergence: true,
+        }),
         edge_schema(DataType::Int64, DataType::Float64, false),
     );
     assert!(plan.contains_edge_normalize());
@@ -31,8 +36,8 @@ fn graph_algorithm_builder_records_ir_contracts_and_display_summary() {
     };
     assert_eq!(edge_normalize.input.index(), 0);
     assert!(!edge_normalize.spec.add_reverse);
-    assert_eq!(edge_normalize.spec.dedup.as_str(), "keep_last");
-    assert_eq!(edge_normalize.spec.weight_combiner.as_str(), "keep_last_input_order");
+    assert_eq!(edge_normalize.spec.duplicate_edges, GraphDuplicateEdges::Last);
+    assert_eq!(edge_normalize.spec.edge_columns.weight.as_deref(), Some("weight"));
 }
 
 #[test]
@@ -63,7 +68,7 @@ fn graph_algorithm_builder_rejects_missing_edge_normalize_columns() {
 }
 
 #[test]
-fn undirected_weighted_python_graph_construction_uses_min_weight_normalization() {
+fn edge_normalization_carries_the_duplicate_rule_and_drops_an_unread_weight() {
     let mut builder = QueryPlanBuilder::new();
     let input = builder.add_source(SourceNode::GpuResident(GpuResidentSource::new(
         "edges",
@@ -72,7 +77,7 @@ fn undirected_weighted_python_graph_construction_uses_min_weight_normalization()
     let spec = GraphAlgorithmSpec::with_stable_schema(
         GraphAlgorithm::Louvain,
         GraphEdgeColumnBindings::new("src", "dst", Some("weight")),
-        GraphConstructionOptions { directed: false, ..Default::default() },
+        GraphConstructionOptions { directed: false, duplicate_edges: GraphDuplicateEdges::Error, ..Default::default() },
         GraphAlgorithmParams::Louvain(Default::default()),
     );
     let graph = builder.add_graph_algorithm(input, Vec::new(), spec).unwrap();
@@ -86,8 +91,8 @@ fn undirected_weighted_python_graph_construction_uses_min_weight_normalization()
         panic!("expected edge normalize input");
     };
     assert!(edge_normalize.spec.add_reverse);
-    assert_eq!(edge_normalize.spec.dedup.as_str(), "keep_first");
-    assert_eq!(edge_normalize.spec.weight_combiner.as_str(), "min_weight");
+    assert_eq!(edge_normalize.spec.duplicate_edges, GraphDuplicateEdges::Error);
+    assert_eq!(edge_normalize.spec.edge_columns.weight, None);
 }
 
 #[test]
@@ -338,7 +343,7 @@ fn edge_id_binding_is_preserved_through_python_edge_normalize() {
     assert_eq!(edge_normalize.spec.edge_columns.edge_id.as_deref(), Some("edge_id"));
     assert_eq!(
         normalize_node.output_schema().fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>(),
-        vec!["src", "dst", "weight", "edge_id"]
+        vec!["src", "dst", "edge_id"]
     );
 
     let display = plan.to_string();

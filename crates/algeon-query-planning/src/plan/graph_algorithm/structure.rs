@@ -5,98 +5,67 @@ use super::{GraphConstructionOptions, GraphEdgeColumnBindings};
 
 /// Edge-list normalization inserted before raw cuGraph construction.
 ///
-/// The Python-compatible policy drops duplicate directed edges and inserts
-/// reverse edges for undirected graphs before cuGraph construction. Weighted
-/// duplicate conflicts use [`EdgeWeightCombiner`] to define the retained value.
+/// The Python-compatible policy leaves one edge per vertex pair and, for an
+/// undirected graph, adds the reverse of every edge that is not a self loop.
+/// `duplicate_edges` decides what happens to edges that share a pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeNormalizeSpec {
     /// Edge-list columns used by normalization.
     pub edge_columns: GraphEdgeColumnBindings,
-    /// Whether reverse edges are inserted before deduplication.
+    /// Whether the graph is undirected. `(a, b)` and `(b, a)` then name the
+    /// same edge, and the output holds both directions of it.
     pub add_reverse: bool,
-    /// Duplicate-edge retention policy.
-    pub dedup: EdgeDedupStrategy,
-    /// Duplicate-weight conflict policy.
-    pub weight_combiner: EdgeWeightCombiner,
+    /// Rule for edges that share a vertex pair.
+    pub duplicate_edges: GraphDuplicateEdges,
     /// Whether the input holds each `(source, destination)` pair at most
     /// once, as proven by the planner. Without reverse edges there is then
-    /// nothing to deduplicate. With reverse edges, deduplication still runs
-    /// unless the source and destination value ranges are disjoint, because
-    /// only overlapping ranges let a reversed edge or a self loop repeat a
-    /// pair.
+    /// no duplicate. With reverse edges, the duplicate rule still runs unless
+    /// the source and destination value ranges are disjoint, because only
+    /// overlapping ranges let the input hold both directions of an edge.
     pub distinct_edge_pairs: bool,
 }
 
 impl EdgeNormalizeSpec {
     /// Build the Python-compatible edge normalization spec.
     pub fn python_cugraph(edge_columns: GraphEdgeColumnBindings, graph_options: &GraphConstructionOptions) -> Self {
-        let has_weight = edge_columns.weight.is_some();
-        let (dedup, weight_combiner) = match (graph_options.directed, has_weight) {
-            (_, false) => (EdgeDedupStrategy::KeepLast, EdgeWeightCombiner::None),
-            (true, true) => (EdgeDedupStrategy::KeepLast, EdgeWeightCombiner::KeepLastInputOrder),
-            (false, true) => (EdgeDedupStrategy::KeepFirst, EdgeWeightCombiner::MinWeight),
-        };
         Self {
             edge_columns,
             add_reverse: !graph_options.directed,
-            dedup,
-            weight_combiner,
+            duplicate_edges: graph_options.duplicate_edges,
             distinct_edge_pairs: graph_options.distinct_edge_pairs,
         }
     }
 }
 
-/// Duplicate-edge handling applied by edge-list normalization.
+/// Rule for edges that share a vertex pair, applied by edge-list
+/// normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EdgeDedupStrategy {
-    /// Keep duplicate edges.
-    None,
-    /// Keep the first duplicate edge in input order.
-    KeepFirst,
-    /// Keep the last duplicate edge in input order.
-    KeepLast,
+pub enum GraphDuplicateEdges {
+    /// Fail when two edges share a vertex pair.
+    Error,
+    /// Replace the edges with one edge whose weight is their sum. The edge has
+    /// no input row to take an id from, so the rule needs a bound weight column
+    /// and no bound edge id.
+    Sum,
+    /// Keep the last edge in input order.
+    Last,
 }
 
-impl EdgeDedupStrategy {
-    /// Stable lowercase duplicate-edge policy code.
+impl GraphDuplicateEdges {
+    /// Every rule, in documentation order.
+    pub const ALL: [Self; 3] = [Self::Error, Self::Sum, Self::Last];
+
+    /// Stable lowercase duplicate-edge rule code.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::None => "none",
-            Self::KeepFirst => "keep_first",
-            Self::KeepLast => "keep_last",
+            Self::Error => "error",
+            Self::Sum => "sum",
+            Self::Last => "last",
         }
     }
 }
 
-impl fmt::Display for EdgeDedupStrategy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Weighted duplicate-edge conflict policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EdgeWeightCombiner {
-    /// No weight combination is required.
-    None,
-    /// Keep the minimum weight among duplicate edges.
-    MinWeight,
-    /// Keep the weight from the last duplicate in input order.
-    KeepLastInputOrder,
-}
-
-impl EdgeWeightCombiner {
-    /// Stable lowercase weight-combiner code.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::MinWeight => "min_weight",
-            Self::KeepLastInputOrder => "keep_last_input_order",
-        }
-    }
-}
-
-impl fmt::Display for EdgeWeightCombiner {
+impl fmt::Display for GraphDuplicateEdges {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }

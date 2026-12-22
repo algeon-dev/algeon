@@ -3,9 +3,9 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 use algeon::{
     cugraph_sql::{
         CUGRAPH_BFS_FUNCTION, CUGRAPH_ECG_FUNCTION, CUGRAPH_EIGENVECTOR_CENTRALITY_FUNCTION, CUGRAPH_HITS_FUNCTION,
-        CUGRAPH_KATZ_CENTRALITY_FUNCTION, CUGRAPH_LEIDEN_FUNCTION, CUGRAPH_LOUVAIN_FUNCTION, CUGRAPH_PAGERANK_FUNCTION,
-        CUGRAPH_PERSONALIZED_PAGERANK_FUNCTION, CUGRAPH_SPECTRAL_MODULARITY_MAXIMIZATION_FUNCTION,
-        CUGRAPH_SSSP_FUNCTION, CugraphSqlConfig,
+        CUGRAPH_KATZ_CENTRALITY_FUNCTION, CUGRAPH_LEIDEN_FUNCTION, CUGRAPH_LOUVAIN_FUNCTION,
+        CUGRAPH_MINIMUM_SPANNING_TREE_FUNCTION, CUGRAPH_PAGERANK_FUNCTION, CUGRAPH_PERSONALIZED_PAGERANK_FUNCTION,
+        CUGRAPH_SPECTRAL_MODULARITY_MAXIMIZATION_FUNCTION, CUGRAPH_SSSP_FUNCTION, CugraphSqlConfig,
     },
     error::{DataFusionErrorExt, ErrorCode},
     gpu_functions::{GPU_DESCRIBE_FUNCTION_FUNCTION, GPU_LIST_FUNCTIONS_FUNCTION, GPU_VALIDATE_CALL_FUNCTION},
@@ -238,12 +238,16 @@ fn cases(schema: &Value, numeric: &str) -> Vec<Case> {
 }
 
 /// Options whose acceptance depends on another option. libcugraph requires
-/// `n_eigenvectors <= n_clusters`, so probing one raises the other with it.
+/// `n_eigenvectors <= n_clusters`, so probing one raises the other with it. An
+/// epsilon of zero never converges, so probing it allows that.
 fn companion_options(function: &str, option: &str, value: &Value) -> Map<String, Value> {
     let mut companions = Map::new();
     if function == CUGRAPH_SPECTRAL_MODULARITY_MAXIMIZATION_FUNCTION && option == "n_eigenvectors" {
         let clusters = value.as_i64().unwrap_or(2).clamp(2, i64::from(i32::MAX));
         companions.insert("n_clusters".to_string(), json!(clusters));
+    }
+    if option == "epsilon" && value.as_f64() == Some(0.0) {
+        companions.insert("fail_on_nonconvergence".to_string(), json!(false));
     }
     companions
 }
@@ -333,10 +337,11 @@ async fn cugraph_community_descriptors_state_the_native_ranges() {
     assert_eq!(advertised(&louvain, "threshold", "maximum"), None);
 }
 
-/// PageRank returns its scores when it does not converge, so `epsilon => 0`
-/// requests exactly `max_iterations` iterations. Eigenvector centrality, Katz
-/// centrality and HITS fail a call that does not converge, and at zero their
-/// convergence test never passes. The descriptors must say so.
+/// At `epsilon => 0` no convergence test passes. PageRank accepts it when
+/// `fail_on_nonconvergence => false` lets the call return, which requests
+/// exactly `max_iterations` iterations. Eigenvector centrality, Katz
+/// centrality and HITS take a positive epsilon only. The descriptors must say
+/// so.
 #[tokio::test]
 async fn cugraph_epsilon_admits_zero_only_for_pagerank() {
     let ctx = cugraph_context();
@@ -344,11 +349,95 @@ async fn cugraph_epsilon_admits_zero_only_for_pagerank() {
         let schema = describe(&ctx, function).await.options_schema;
         assert_eq!(advertised(&schema, "epsilon", "minimum"), Some(0.0), "{function}");
         assert_eq!(advertised(&schema, "epsilon", "exclusiveMinimum"), None, "{function}");
+        let described = describe(&ctx, function).await;
+        let mut overrides = Map::from_iter([("epsilon".to_string(), json!(0))]);
+        let rejection = plan_rejection(&ctx, &described, &overrides).await.expect("a call that cannot converge");
+        assert!(rejection.message.contains("fail_on_nonconvergence"), "{function}: {}", rejection.message);
+        overrides.insert("fail_on_nonconvergence".to_string(), json!(false));
+        assert!(plan_rejection(&ctx, &described, &overrides).await.is_none(), "{function}");
     }
     for function in [CUGRAPH_EIGENVECTOR_CENTRALITY_FUNCTION, CUGRAPH_KATZ_CENTRALITY_FUNCTION, CUGRAPH_HITS_FUNCTION] {
         let schema = describe(&ctx, function).await.options_schema;
         assert_eq!(advertised(&schema, "epsilon", "exclusiveMinimum"), Some(0.0), "{function}");
         assert_eq!(advertised(&schema, "epsilon", "minimum"), None, "{function}");
+    }
+}
+
+/// A weight under another name must not leave the graph unweighted without a
+/// diagnostic, in SQL or in catalog validation.
+#[tokio::test]
+async fn cugraph_rejects_edge_columns_it_does_not_recognize() {
+    let ctx = cugraph_context();
+    register_table(
+        &ctx,
+        "usd_edges",
+        &[("src", DataType::Int64), ("dst", DataType::Int64), ("usd", DataType::Float64)],
+    );
+    for call in [
+        "cugraph_pagerank(edges => (SELECT src, dst, usd FROM usd_edges))",
+        "cugraph_minimum_spanning_tree(edges => (SELECT src, dst, usd AS weight, usd FROM usd_edges))",
+        "cugraph_weakly_connected_components(edges => (SELECT src, dst, usd FROM usd_edges))",
+    ] {
+        let error = ctx.state().create_logical_plan(&format!("SELECT * FROM {call}")).await.expect_err(call);
+        let error = error.find_algeon_error().unwrap();
+        assert_eq!(error.code(), ErrorCode::InvalidRequest, "{call}");
+        assert_eq!(error.fact_value("reason"), Some("unrecognized_relation_column"), "{call}");
+        assert_eq!(error.client_detail().and_then(|detail| detail.value("column")), Some("usd"), "{call}");
+        assert!(error.message().contains("src, dst, weight"), "{call}: {}", error.message());
+    }
+    let renamed = "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, usd AS weight FROM usd_edges))";
+    ctx.state().create_logical_plan(renamed).await.expect("the renamed column is the weight");
+
+    let call = json!({"relations": {"edges": {"table": "usd_edges"}}, "options": {}});
+    let batch =
+        collect(&ctx, &format!("SELECT valid, message FROM gpu_validate_call('cugraph_pagerank', '{call}')")).await;
+    assert!(!batch.column(0).as_any().downcast_ref::<BooleanArray>().unwrap().value(0));
+    assert!(text(&batch, "message", 0).unwrap().contains("weight"));
+}
+
+/// `duplicate_edges` rejects a rule that graph construction would not apply,
+/// and the descriptor default follows whether the function reads weights.
+#[tokio::test]
+async fn cugraph_duplicate_edges_rejects_rules_without_an_effect() {
+    let ctx = cugraph_context();
+    let plan = async |call: &str| ctx.state().create_logical_plan(&format!("SELECT * FROM {call}")).await;
+    for (call, expected) in [
+        ("cugraph_pagerank(edges => (SELECT src, dst FROM edges), duplicate_edges => 'sum')", "no weight column"),
+        (
+            "cugraph_louvain(edges => (SELECT src, dst, weight FROM target_edges), duplicate_edges => 'sum')",
+            "duplicate_edges",
+        ),
+        (
+            "cugraph_pagerank(edges => (SELECT src, dst FROM edges), duplicate_edges => 'last', \
+             construction_policy => 'raw_libcugraph')",
+            "raw_libcugraph",
+        ),
+        (
+            "cugraph_pagerank(edges => (SELECT src, dst, weight, src AS edge_id FROM target_edges), \
+             duplicate_edges => 'sum')",
+            "edge_id",
+        ),
+        ("cugraph_pagerank(edges => (SELECT src, dst FROM edges), duplicate_edges => 'first')", "duplicate_edges"),
+    ] {
+        let error = plan(call).await.expect_err(call);
+        let error = error.find_algeon_error().unwrap();
+        assert_eq!(error.code(), ErrorCode::InvalidRequest, "{call}");
+        assert!(error.message().contains(expected), "{call}: {}", error.message());
+    }
+    for call in [
+        "cugraph_pagerank(edges => (SELECT src, dst, weight FROM target_edges), duplicate_edges => 'sum')",
+        "cugraph_pagerank(edges => (SELECT src, dst FROM edges), duplicate_edges => 'error')",
+        "cugraph_louvain(edges => (SELECT src, dst, weight FROM target_edges), duplicate_edges => 'last')",
+    ] {
+        plan(call).await.expect(call);
+    }
+    for (function, default) in [
+        (CUGRAPH_LOUVAIN_FUNCTION, Some("last")),
+        (CUGRAPH_MINIMUM_SPANNING_TREE_FUNCTION, Some("error")),
+        (CUGRAPH_PAGERANK_FUNCTION, None),
+    ] {
+        let schema = describe(&ctx, function).await.options_schema;
+        assert_eq!(schema["properties"]["duplicate_edges"]["default"].as_str(), default, "{function}");
     }
 }
 

@@ -38,6 +38,7 @@ pub cugraph::centrality::hits::HitsInitialHubs::vertices: &'a cugraph::array::De
 pub struct cugraph::centrality::hits::HitsParams
 pub cugraph::centrality::hits::HitsParams::do_expensive_check: bool
 pub cugraph::centrality::hits::HitsParams::epsilon: cugraph::params::NonNegativeF64
+pub cugraph::centrality::hits::HitsParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::hits::HitsParams::max_iterations: cugraph::params::IterationCount
 pub cugraph::centrality::hits::HitsParams::normalize: bool
 impl core::default::Default for cugraph::centrality::hits::HitsParams
@@ -50,6 +51,7 @@ pub struct cugraph::centrality::pagerank::PageRankParams
 pub cugraph::centrality::pagerank::PageRankParams::alpha: cugraph::params::ClosedUnitF64
 pub cugraph::centrality::pagerank::PageRankParams::do_expensive_check: bool
 pub cugraph::centrality::pagerank::PageRankParams::epsilon: cugraph::params::NonNegativeF64
+pub cugraph::centrality::pagerank::PageRankParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::pagerank::PageRankParams::max_iterations: cugraph::params::IterationCount
 impl core::default::Default for cugraph::centrality::pagerank::PageRankParams
 pub fn cugraph::centrality::pagerank::PageRankParams::default() -> Self
@@ -60,6 +62,7 @@ pub struct cugraph::centrality::pagerank::PersonalizedPageRankParams
 pub cugraph::centrality::pagerank::PersonalizedPageRankParams::alpha: cugraph::params::ClosedUnitF64
 pub cugraph::centrality::pagerank::PersonalizedPageRankParams::do_expensive_check: bool
 pub cugraph::centrality::pagerank::PersonalizedPageRankParams::epsilon: cugraph::params::NonNegativeF64
+pub cugraph::centrality::pagerank::PersonalizedPageRankParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::pagerank::PersonalizedPageRankParams::max_iterations: cugraph::params::IterationCount
 impl core::default::Default for cugraph::centrality::pagerank::PersonalizedPageRankParams
 pub fn cugraph::centrality::pagerank::PersonalizedPageRankParams::default() -> Self
@@ -70,6 +73,7 @@ pub mod cugraph::centrality::vertex
 pub struct cugraph::centrality::vertex::EigenvectorCentralityParams
 pub cugraph::centrality::vertex::EigenvectorCentralityParams::do_expensive_check: bool
 pub cugraph::centrality::vertex::EigenvectorCentralityParams::epsilon: cugraph::params::NonNegativeF64
+pub cugraph::centrality::vertex::EigenvectorCentralityParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::vertex::EigenvectorCentralityParams::max_iterations: cugraph::params::IterationCount
 impl core::default::Default for cugraph::centrality::vertex::EigenvectorCentralityParams
 pub fn cugraph::centrality::vertex::EigenvectorCentralityParams::default() -> Self
@@ -78,6 +82,7 @@ pub cugraph::centrality::vertex::KatzCentralityParams::alpha: cugraph::params::N
 pub cugraph::centrality::vertex::KatzCentralityParams::beta: cugraph::params::NonNegativeF64
 pub cugraph::centrality::vertex::KatzCentralityParams::do_expensive_check: bool
 pub cugraph::centrality::vertex::KatzCentralityParams::epsilon: cugraph::params::NonNegativeF64
+pub cugraph::centrality::vertex::KatzCentralityParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::vertex::KatzCentralityParams::max_iterations: cugraph::params::IterationCount
 impl core::default::Default for cugraph::centrality::vertex::KatzCentralityParams
 pub fn cugraph::centrality::vertex::KatzCentralityParams::default() -> Self
@@ -123,6 +128,7 @@ pub fn cugraph::centrality::EdgeBetweennessCentralityResult::fmt(&self, &mut cor
 pub struct cugraph::centrality::EigenvectorCentralityParams
 pub cugraph::centrality::EigenvectorCentralityParams::do_expensive_check: bool
 pub cugraph::centrality::EigenvectorCentralityParams::epsilon: cugraph::params::NonNegativeF64
+pub cugraph::centrality::EigenvectorCentralityParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::EigenvectorCentralityParams::max_iterations: cugraph::params::IterationCount
 impl core::default::Default for cugraph::centrality::vertex::EigenvectorCentralityParams
 pub fn cugraph::centrality::vertex::EigenvectorCentralityParams::default() -> Self
@@ -132,6 +138,7 @@ pub cugraph::centrality::HitsInitialHubs::vertices: &'a cugraph::array::DeviceAr
 pub struct cugraph::centrality::HitsParams
 pub cugraph::centrality::HitsParams::do_expensive_check: bool
 pub cugraph::centrality::HitsParams::epsilon: cugraph::params::NonNegativeF64
+pub cugraph::centrality::HitsParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::HitsParams::max_iterations: cugraph::params::IterationCount
 pub cugraph::centrality::HitsParams::normalize: bool
 impl core::default::Default for cugraph::centrality::hits::HitsParams
@@ -157,6 +164,7 @@ pub cugraph::centrality::KatzCentralityParams::alpha: cugraph::params::NonNegati
 pub cugraph::centrality::KatzCentralityParams::beta: cugraph::params::NonNegativeF64
 pub cugraph::centrality::KatzCentralityParams::do_expensive_check: bool
 pub cugraph::centrality::KatzCentralityParams::epsilon: cugraph::params::NonNegativeF64
+pub cugraph::centrality::KatzCentralityParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::KatzCentralityParams::max_iterations: cugraph::params::IterationCount
 impl core::default::Default for cugraph::centrality::vertex::KatzCentralityParams
 pub fn cugraph::centrality::vertex::KatzCentralityParams::default() -> Self
@@ -164,6 +172,7 @@ pub struct cugraph::centrality::PageRankParams
 pub cugraph::centrality::PageRankParams::alpha: cugraph::params::ClosedUnitF64
 pub cugraph::centrality::PageRankParams::do_expensive_check: bool
 pub cugraph::centrality::PageRankParams::epsilon: cugraph::params::NonNegativeF64
+pub cugraph::centrality::PageRankParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::PageRankParams::max_iterations: cugraph::params::IterationCount
 impl core::default::Default for cugraph::centrality::pagerank::PageRankParams
 pub fn cugraph::centrality::pagerank::PageRankParams::default() -> Self
@@ -174,6 +183,7 @@ pub struct cugraph::centrality::PersonalizedPageRankParams
 pub cugraph::centrality::PersonalizedPageRankParams::alpha: cugraph::params::ClosedUnitF64
 pub cugraph::centrality::PersonalizedPageRankParams::do_expensive_check: bool
 pub cugraph::centrality::PersonalizedPageRankParams::epsilon: cugraph::params::NonNegativeF64
+pub cugraph::centrality::PersonalizedPageRankParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::PersonalizedPageRankParams::max_iterations: cugraph::params::IterationCount
 impl core::default::Default for cugraph::centrality::pagerank::PersonalizedPageRankParams
 pub fn cugraph::centrality::pagerank::PersonalizedPageRankParams::default() -> Self

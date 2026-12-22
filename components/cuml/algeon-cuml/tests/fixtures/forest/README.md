@@ -135,7 +135,13 @@ outputs) and prints the max deviation; all six pass at generation time.
    exercises the multi-target rejection path. The generator asserts
    `treelite.frontend.load_xgboost_model(...).dump_as_json()["num_target"] == 2`.
 
-9. **`corrupt.json`**: the first half of `xgb_binary_logistic.json`'s bytes
+9. **`xgb_named_features`** (`.json`), **`xgb_named_features_ubj`** (`.ubj`)
+   and **`lgb_named_features`** (`.txt`). The models of fixtures 1 and 5
+   retrained on the same data with the feature names `amount`, `Country`,
+   `age_days` and `visits`. They reuse the CSV files of fixtures 1 and 5, and
+   the generator asserts that the predictions match.
+
+10. **`corrupt.json`**: the first half of `xgb_binary_logistic.json`'s bytes
    (byte-truncated, not JSON-truncated), for JSON parse-error tests. Not
    valid JSON by construction (confirmed: `json.load` raises
    `JSONDecodeError`).

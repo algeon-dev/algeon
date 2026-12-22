@@ -9,28 +9,28 @@ use crate::{
         UnaryMathOp,
     },
     plan::{
-        AggregateNode, DenseVectorBinding, EdgeDedupStrategy, EdgeNormalizeNode, EdgeNormalizeSpec, EdgeWeightCombiner,
-        FilterNode, GraphAlgorithm, GraphAlgorithmNode, GraphAlgorithmParams, GraphAlgorithmSpec,
-        GraphBetweennessCentralityParams, GraphBetweennessSeeds, GraphBfsEndpointPolicy, GraphBfsParams,
-        GraphBfsPathOutput, GraphBfsPredicateInputs, GraphConstructionOptions, GraphConstructionPolicy,
-        GraphCoreNumberParams, GraphDegreesAllParams, GraphEcgParams, GraphEdgeBetweennessCentralityParams,
-        GraphEdgeColumnBindings, GraphEdgePredicateInput, GraphEigenvectorCentralityParams,
-        GraphForceAtlas2InitialPositionsInput, GraphForceAtlas2Params, GraphForceAtlas2VertexAttributesInput,
-        GraphHitsParams, GraphInDegreesAllParams, GraphKCoreDegreeType, GraphKCoreParams, GraphKatzCentralityParams,
-        GraphLeidenParams, GraphLouvainParams, GraphMstParams, GraphOutDegreesAllParams, GraphPageRankParams,
-        GraphPageRankPersonalizationInput, GraphPersonalizedPageRankParams, GraphPredicateInput, GraphSccParams,
-        GraphSimilarityParams, GraphSpectralClusteringParams, GraphSsspParams, GraphSsspSource,
-        GraphTriangleCountAllParams, GraphVertexPairInput, GraphWccParams, HashJoinBuildArtifactId, JoinKey, JoinNode,
-        JoinNullEquality, JoinOutputColumn, JoinSide, JoinSpec, JoinType, LimitNode, MlAlgorithm, MlAlgorithmNode,
-        MlAlgorithmParams, MlAlgorithmSpec, MlClusterSelectionMethod, MlDecompositionSolver, MlForestModelSnapshot,
-        MlForestPredictParams, MlHdbscanParams, MlLogisticRegressionParams, MlRandomForestParams, MlRelationBinding,
-        MlSplitCriterion, MlTsvdParams, MlUmapInit, MlUmapParams, NodeId, PlanFacts, PlanNode, ProjectionNode,
-        ProjectionOutput, QueryNode, ShiftDirection, SortNode, UnionNode, UnnestNode, VectorAlgorithm,
-        VectorAlgorithmNode, VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams,
-        VectorCagraBuildAlgo, VectorCagraParams, VectorCagraSearchAlgo, VectorDistanceMetric, VectorIvfFlatParams,
-        VectorIvfPqCodebookKind, VectorIvfPqParams, VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams,
-        VectorPairwiseDistanceParams, VectorPcaParams, VectorPcaSolver, VectorRelationBinding, VectorRowIdBinding,
-        VectorTopKParams, WindowFrame, WindowFunction, WindowNode, WindowSpec,
+        AggregateNode, DenseVectorBinding, EdgeNormalizeNode, EdgeNormalizeSpec, FilterNode, GraphAlgorithm,
+        GraphAlgorithmNode, GraphAlgorithmParams, GraphAlgorithmSpec, GraphBetweennessCentralityParams,
+        GraphBetweennessSeeds, GraphBfsEndpointPolicy, GraphBfsParams, GraphBfsPathOutput, GraphBfsPredicateInputs,
+        GraphConstructionOptions, GraphConstructionPolicy, GraphCoreNumberParams, GraphDegreesAllParams,
+        GraphDuplicateEdges, GraphEcgParams, GraphEdgeBetweennessCentralityParams, GraphEdgeColumnBindings,
+        GraphEdgePredicateInput, GraphEigenvectorCentralityParams, GraphForceAtlas2InitialPositionsInput,
+        GraphForceAtlas2Params, GraphForceAtlas2VertexAttributesInput, GraphHitsParams, GraphInDegreesAllParams,
+        GraphKCoreDegreeType, GraphKCoreParams, GraphKatzCentralityParams, GraphLeidenParams, GraphLouvainParams,
+        GraphMstParams, GraphOutDegreesAllParams, GraphPageRankParams, GraphPageRankPersonalizationInput,
+        GraphPersonalizedPageRankParams, GraphPredicateInput, GraphSccParams, GraphSimilarityParams,
+        GraphSpectralClusteringParams, GraphSsspParams, GraphSsspSource, GraphTriangleCountAllParams,
+        GraphVertexPairInput, GraphWccParams, HashJoinBuildArtifactId, JoinKey, JoinNode, JoinNullEquality,
+        JoinOutputColumn, JoinSide, JoinSpec, JoinType, LimitNode, MlAlgorithm, MlAlgorithmNode, MlAlgorithmParams,
+        MlAlgorithmSpec, MlClusterSelectionMethod, MlDecompositionSolver, MlForestModelSnapshot, MlForestPredictParams,
+        MlHdbscanParams, MlLogisticRegressionParams, MlRandomForestParams, MlRelationBinding, MlSplitCriterion,
+        MlTsvdParams, MlUmapInit, MlUmapParams, NodeId, PlanFacts, PlanNode, ProjectionNode, ProjectionOutput,
+        QueryNode, ShiftDirection, SortNode, UnionNode, UnnestNode, VectorAlgorithm, VectorAlgorithmNode,
+        VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams, VectorCagraBuildAlgo, VectorCagraParams,
+        VectorCagraSearchAlgo, VectorDistanceMetric, VectorIvfFlatParams, VectorIvfPqCodebookKind, VectorIvfPqParams,
+        VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams, VectorPcaParams,
+        VectorPcaSolver, VectorRelationBinding, VectorRowIdBinding, VectorTopKParams, WindowFrame, WindowFunction,
+        WindowNode, WindowSpec,
     },
     source::{
         ExcludedRows, GpuResidentSource, GraphSimpleDirectedEdgeTopology, LiteralBatchSource, LocalParquetFile,
@@ -640,8 +640,7 @@ stable_hash_via_hash!(DynamicFilterRoute);
 stable_hash_via_hash!(
     GraphAlgorithm,
     GraphConstructionPolicy,
-    EdgeDedupStrategy,
-    EdgeWeightCombiner,
+    GraphDuplicateEdges,
     GraphKCoreDegreeType,
     GraphBfsPathOutput
 );
@@ -650,13 +649,13 @@ stable_hash_fields! {
     GraphAlgorithmNode { inputs, spec }
     GraphAlgorithmSpec { algorithm, edge_columns, graph_options, edge_normalize_inserted, params, output_schema }
     GraphEdgeColumnBindings { source, destination, weight, edge_id }
-    GraphConstructionOptions { directed, renumber, policy, distinct_edge_pairs }
-    GraphPageRankParams { alpha, epsilon, max_iterations }
+    GraphConstructionOptions { directed, renumber, policy, duplicate_edges, distinct_edge_pairs }
+    GraphPageRankParams { alpha, epsilon, max_iterations, fail_on_nonconvergence }
     GraphPersonalizedPageRankParams { pagerank, personalization }
     GraphPageRankPersonalizationInput { input, vertex, value }
-    GraphEigenvectorCentralityParams { epsilon, max_iterations }
-    GraphKatzCentralityParams { alpha, beta, epsilon, max_iterations }
-    GraphHitsParams { epsilon, max_iterations, normalize }
+    GraphEigenvectorCentralityParams { epsilon, max_iterations, fail_on_nonconvergence }
+    GraphKatzCentralityParams { alpha, beta, epsilon, max_iterations, fail_on_nonconvergence }
+    GraphHitsParams { epsilon, max_iterations, fail_on_nonconvergence, normalize }
     GraphBetweennessCentralityParams { seeds, k, normalized, include_endpoints, exact_vertex_threshold }
     GraphEdgeBetweennessCentralityParams { seeds, k, normalized, exact_vertex_threshold }
     GraphLouvainParams { max_level, threshold, resolution }
@@ -687,7 +686,7 @@ stable_hash_fields! {
     GraphForceAtlas2InitialPositionsInput { input, vertex, x, y }
     GraphVertexPairInput { input, first_column, second_column }
     GraphSimilarityParams { vertex_pairs }
-    EdgeNormalizeSpec { edge_columns, add_reverse, dedup, weight_combiner, distinct_edge_pairs }
+    EdgeNormalizeSpec { edge_columns, add_reverse, duplicate_edges, distinct_edge_pairs }
     GraphDegreesAllParams {}
     GraphInDegreesAllParams {}
     GraphOutDegreesAllParams {}
@@ -994,6 +993,7 @@ stable_hash_fields! {
         penalty_normalized,
         grad_tol,
         change_tol,
+        fail_on_nonconvergence,
     }
     MlRandomForestParams {
         training,

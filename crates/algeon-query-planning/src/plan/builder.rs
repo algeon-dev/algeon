@@ -219,7 +219,8 @@ impl QueryPlanBuilder {
     /// inputs; a side-input binding in `spec` names its relation by position,
     /// counting the edge-list input as position 0. A
     /// [`GraphConstructionPolicy::PythonCugraph`] spec gets an explicit edge
-    /// normalization below it.
+    /// normalization below it, which binds the weight column only for an
+    /// algorithm that reads it.
     pub fn add_graph_algorithm(
         &mut self,
         input: NodeId,
@@ -227,6 +228,9 @@ impl QueryPlanBuilder {
         mut spec: GraphAlgorithmSpec,
     ) -> Result<NodeId> {
         let input = if spec.graph_options.policy == GraphConstructionPolicy::PythonCugraph {
+            if !spec.algorithm.consumes_weight() {
+                spec.edge_columns.weight = None;
+            }
             let normalize_spec = EdgeNormalizeSpec::python_cugraph(spec.edge_columns.clone(), &spec.graph_options);
             spec.graph_options.policy = GraphConstructionPolicy::RawLibcugraph;
             spec.edge_normalize_inserted = true;

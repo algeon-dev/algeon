@@ -47,6 +47,7 @@ pub(super) fn hits_params(params: &GraphHitsParams) -> Result<HitsParams> {
             "query_engine.graph_algorithm.hits_params",
             "invalid cuGraph HITS max_iterations",
         ))?,
+        fail_on_nonconvergence: params.fail_on_nonconvergence,
         normalize: params.normalize,
         do_expensive_check: false,
     })
@@ -84,6 +85,7 @@ pub(super) fn katz_centrality_params(params: &GraphKatzCentralityParams) -> Resu
             "query_engine.graph_algorithm.katz_centrality_params",
             "invalid cuGraph Katz centrality max_iterations",
         ))?,
+        fail_on_nonconvergence: params.fail_on_nonconvergence,
         do_expensive_check: false,
     })
 }
@@ -100,6 +102,7 @@ pub(super) fn eigenvector_centrality_params(
             "query_engine.graph_algorithm.eigenvector_centrality_params",
             "invalid cuGraph eigenvector centrality max_iterations",
         ))?,
+        fail_on_nonconvergence: params.fail_on_nonconvergence,
         do_expensive_check: false,
     })
 }
@@ -118,6 +121,7 @@ pub(super) fn pagerank_params(params: &GraphPageRankParams) -> Result<PageRankPa
             "query_engine.graph_algorithm.pagerank_params",
             "invalid cuGraph PageRank max_iterations",
         ))?,
+        fail_on_nonconvergence: params.fail_on_nonconvergence,
         do_expensive_check: false,
     })
 }
@@ -136,6 +140,7 @@ pub(super) fn personalized_pagerank_params(params: &GraphPageRankParams) -> Resu
             "query_engine.graph_algorithm.personalized_pagerank_params",
             "invalid cuGraph personalized PageRank max_iterations",
         ))?,
+        fail_on_nonconvergence: params.fail_on_nonconvergence,
         do_expensive_check: false,
     })
 }

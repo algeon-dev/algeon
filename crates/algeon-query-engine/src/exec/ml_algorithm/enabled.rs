@@ -437,6 +437,7 @@ fn execute_logistic_regression(
         penalty_normalized: params.penalty_normalized,
         grad_tol: params.grad_tol,
         change_tol: params.change_tol,
+        fail_on_nonconvergence: params.fail_on_nonconvergence,
     };
     let (observation, execution_id, parent) = stage_context_from_execution(context);
     let guard = RuntimeOperatorStageGuard::start(

@@ -498,6 +498,7 @@ fn triangle_spec() -> CugraphAlgorithmSpec {
             directed: false,
             renumber: true,
             construction_policy: CugraphGraphConstructionPolicy::PythonCugraph,
+            ..Default::default()
         },
         output_schema: result_schema_for_params(CugraphAlgorithm::TriangleCountAll, &params),
         params,
@@ -514,6 +515,7 @@ fn pagerank_spec() -> CugraphAlgorithmSpec {
             directed: true,
             renumber: true,
             construction_policy: CugraphGraphConstructionPolicy::RawLibcugraph,
+            ..Default::default()
         },
         output_schema: result_schema_for_params(CugraphAlgorithm::PageRank, &params),
         params,
@@ -570,6 +572,7 @@ fn bfs_spec() -> CugraphAlgorithmSpec {
             directed: true,
             renumber: true,
             construction_policy: CugraphGraphConstructionPolicy::RawLibcugraph,
+            ..Default::default()
         },
         output_schema: result_schema_for_params(CugraphAlgorithm::Bfs, &params),
         params,
@@ -591,6 +594,7 @@ fn bfs_utf8_spec() -> CugraphAlgorithmSpec {
             directed: true,
             renumber: true,
             construction_policy: CugraphGraphConstructionPolicy::RawLibcugraph,
+            ..Default::default()
         },
         output_schema: result_schema_for_params(CugraphAlgorithm::Bfs, &params),
         params,
@@ -2188,12 +2192,7 @@ fn cugraph_algo_exec_records_graph_residency_for_native_edge_source() {
 
     assert!(descriptor.source_fingerprint.as_str().starts_with("graph-source-v1-fnv64-"));
     assert_eq!(descriptor.vertex_data_type, DataType::Int64);
-    assert_eq!(
-        descriptor.weight_data_type,
-        Some(DataType::Float64),
-        "Python-compatible edge normalization must keep weight in the source fingerprint even for algorithms \
-         that do not consume weights directly",
-    );
+    assert_eq!(descriptor.weight_data_type, None, "BFS ignores the weight, so its graph is the unweighted one");
 }
 
 #[test]

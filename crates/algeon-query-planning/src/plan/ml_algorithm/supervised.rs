@@ -25,6 +25,9 @@ pub struct MlLogisticRegressionParams {
     pub grad_tol: f64,
     /// Nonnegative convergence tolerance on objective change.
     pub change_tol: f64,
+    /// Whether a fit that reaches `max_iter` fails instead of scoring with the
+    /// last iterate.
+    pub fail_on_nonconvergence: bool,
 }
 
 impl MlLogisticRegressionParams {
@@ -44,6 +47,7 @@ impl MlLogisticRegressionParams {
             penalty_normalized: true,
             grad_tol: 1e-4,
             change_tol: 1e-5,
+            fail_on_nonconvergence: true,
         }
     }
 }

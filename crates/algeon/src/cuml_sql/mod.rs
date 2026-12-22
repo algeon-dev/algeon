@@ -7,6 +7,8 @@ mod config;
 mod error;
 mod exec;
 mod extension_planner;
+#[cfg(feature = "cuml")]
+mod forest_features;
 mod gpu_family;
 mod logical;
 mod model_store;

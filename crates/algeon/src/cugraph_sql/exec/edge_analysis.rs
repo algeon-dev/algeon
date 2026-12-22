@@ -5,8 +5,9 @@ use query_planning::plan::edge_plan_has_simple_directed_edge_topology;
 
 use super::{
     AggregateExec, AggregateMode, CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_SOURCE_COLUMN,
-    CUGRAPH_EDGE_WEIGHT_COLUMN, Column, CugraphAlgorithmSpec, CugraphGraphConstructionPolicy, DataSourceExec,
-    ExecutionPlan, FileScanConfig, MemorySourceConfig, ProjectionExec, RepartitionExec, Schema, SortExec, UnionExec,
+    CUGRAPH_EDGE_WEIGHT_COLUMN, Column, CugraphAlgorithmSpec, CugraphDuplicateEdges, CugraphGraphConstructionPolicy,
+    DataSourceExec, ExecutionPlan, FileScanConfig, MemorySourceConfig, ProjectionExec, RepartitionExec, Schema,
+    SortExec, UnionExec,
 };
 use crate::native::{ParquetReadStrategyConfig, datafusion_local_parquet_scan_has_simple_directed_edge_topology};
 
@@ -25,7 +26,12 @@ impl CugraphEdgeCanonicalFacts {
     }
 
     fn satisfies_python_options(self, spec: &CugraphAlgorithmSpec) -> bool {
-        self.distinct_edge_pairs && !spec.has_weight && (spec.graph_options.directed || self.add_reverse_present)
+        // An undirected graph counts both directions of an edge as duplicates,
+        // which only the rule that keeps one of them can leave unnormalized.
+        self.distinct_edge_pairs
+            && !spec.has_weight
+            && (spec.graph_options.directed
+                || self.add_reverse_present && spec.duplicate_edges() == Some(CugraphDuplicateEdges::Last))
     }
 }
 

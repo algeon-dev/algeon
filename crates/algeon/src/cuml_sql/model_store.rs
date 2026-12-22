@@ -12,11 +12,14 @@ use query_planning::plan::{MlForestModelFormat, MlForestModelSnapshot};
 #[cfg(feature = "cuml")]
 use query_planning::{plan::MlForestModelFacts, plan::MlForestOutputContract, plan::MlForestPrecision};
 
-#[cfg(feature = "cuml")]
-use super::error::invalid_option;
 use super::{
     CumlModelStoreConfig, CumlOperation, CumlValidatedOptions,
     error::{feature_disabled, invalid_call},
+};
+#[cfg(feature = "cuml")]
+use super::{
+    error::invalid_option,
+    forest_features::{UnreadableFeatureNames, read_feature_names},
 };
 use crate::error::{Error, ErrorCode, Result};
 
@@ -37,13 +40,22 @@ pub(crate) enum ForestOutputRequest {
     ClassIndex,
 }
 
-/// Validated `model`, `model_format`, and `output` options of one call.
+/// How the columns of a wide input map to model features.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForestFeatureBinding {
+    /// By the names the model file stores; by position when it stores none.
+    Name,
+    Position,
+}
+
+/// Validated model options of one call.
 #[derive(Debug, Clone)]
 #[cfg_attr(not(feature = "cuml"), expect(dead_code, reason = "only the cuml model loader reads the reference"))]
 pub(crate) struct ForestModelReference {
     pub(crate) path: String,
     pub(crate) format: MlForestModelFormat,
     pub(crate) output: ForestOutputRequest,
+    pub(crate) feature_binding: ForestFeatureBinding,
 }
 
 /// Models root that `cuml_forest_predict` reads model files from.
@@ -199,9 +211,26 @@ fn load_snapshot(
             ForestPrecision::Double => MlForestPrecision::Double,
         },
     };
-    MlForestModelSnapshot::new(&bytes, checkpoint, reference.format, facts, output).map_err(|error| {
-        Error::from_native(INSPECT, "forest model facts are inconsistent with the requested output", error)
-    })
+    let snapshot =
+        MlForestModelSnapshot::new(&bytes, checkpoint, reference.format, facts, output).map_err(|error| {
+            Error::from_native(INSPECT, "forest model facts are inconsistent with the requested output", error)
+        })?;
+    if reference.feature_binding == ForestFeatureBinding::Position {
+        return Ok(snapshot);
+    }
+    let names_rejected = || {
+        invalid_call(
+            operation,
+            "model_feature_names_rejected",
+            "the model file does not store one readable, distinct name per feature; set feature_binding => 'position' \
+             to bind columns in input order",
+        )
+        .with_log_safe_fact("model_format", reference.format.as_str())
+    };
+    match read_feature_names(&bytes, reference.format).map_err(|UnreadableFeatureNames| names_rejected())? {
+        Some(names) => snapshot.with_feature_names(names).map_err(|error| names_rejected().with_source(error)),
+        None => Ok(snapshot),
+    }
 }
 
 #[cfg(feature = "cuml")]

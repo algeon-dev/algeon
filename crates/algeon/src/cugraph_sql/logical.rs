@@ -13,13 +13,13 @@ use super::{
     CugraphAlgorithm, CugraphAlgorithmParams, CugraphAlgorithmSpec, CugraphBfsOutputMode, CugraphBfsSource,
     CugraphForceAtlas2InitialPositionsTable, CugraphForceAtlas2VertexAttributesTable, CugraphGraphEdgePredicateTable,
     CugraphGraphPredicateTable, CugraphSqlConfig,
-    definitions::{CugraphArgumentKind, arguments_for_algorithm},
+    definitions::{CugraphArgumentKind, CugraphRelationColumnDefinition, arguments_for_algorithm},
     error::invalid_option,
     options, plan,
     planning::{validate_edge_source_schema, validate_predicate_source_schema},
     result_schema_for_params, result_schema_for_vertex_domain,
 };
-use crate::error::Result;
+use crate::error::{ClientDetail, Error, ErrorCode, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CugraphRelationRole {
@@ -125,19 +125,22 @@ fn validated_spec(
     validate_contract_column_uniqueness(algorithm, inputs, roles)?;
     let (mut graph_options, mut params) = options::default_options(algorithm, config, source)?;
     let edge_schema = inputs[0].schema();
-    let has_weight = edge_schema.field_with_unqualified_name("weight").is_ok();
+    let weight_policy = algorithm.native_algorithm().weight_policy();
+    let has_weight = weight_policy.consumes_weight() && edge_schema.field_with_unqualified_name("weight").is_ok();
     let has_edge_id = edge_schema.field_with_unqualified_name("edge_id").is_ok();
     options::apply_options(algorithm, values, &mut graph_options, &mut params)?;
     apply_relation_roles(roles, inputs, &mut params, has_edge_id)?;
     options::validate_graph_directedness(algorithm, &graph_options)
         .map_err(|error| error.with_fact("argument", "directed"))?;
-    if algorithm.native_algorithm().weight_policy().requires_weight() && !has_weight {
+    if weight_policy.requires_weight() && !has_weight {
         return Err(plan(format!(
             "{} requires the edges relation to contain a weight field",
             algorithm.function_name()
         ))
         .with_fact("relation_role", CugraphRelationRole::Edges.as_str()));
     }
+    options::validate_duplicate_edges(algorithm, &graph_options, has_weight, has_edge_id)
+        .map_err(|error| error.with_fact("argument", "duplicate_edges"))?;
     let mut spec = CugraphAlgorithmSpec {
         algorithm,
         has_weight,
@@ -174,7 +177,18 @@ fn validate_inputs(
         validate_predicate_source_schema(spec, source, &schema, &vertex_domain)
             .map_err(|error| error.with_fact("relation_role", role.as_str()))?;
     }
+    reject_unrecognized_columns(spec.algorithm, inputs, roles)?;
     Ok(vertex_domain)
+}
+
+fn relation_columns(
+    algorithm: CugraphAlgorithm,
+    role: CugraphRelationRole,
+) -> Option<&'static [CugraphRelationColumnDefinition]> {
+    arguments_for_algorithm(algorithm).iter().find_map(|argument| match argument.kind {
+        CugraphArgumentKind::Relation { columns } if argument.name == role.as_str() => Some(columns),
+        _ => None,
+    })
 }
 
 /// Contract columns are matched by unqualified name, so a relation child that
@@ -187,12 +201,7 @@ fn validate_contract_column_uniqueness(
     roles: &[CugraphRelationRole],
 ) -> Result<()> {
     for (role, input) in roles.iter().zip(inputs) {
-        let Some(columns) = arguments_for_algorithm(algorithm).iter().find_map(|argument| match argument.kind {
-            CugraphArgumentKind::Relation { columns } if argument.name == role.as_str() => Some(columns),
-            _ => None,
-        }) else {
-            continue;
-        };
+        let Some(columns) = relation_columns(algorithm, *role) else { continue };
         for column in columns {
             let matches = input.schema().qualified_fields_with_unqualified_name(column.name);
             if matches.len() > 1 {
@@ -211,6 +220,53 @@ fn validate_contract_column_uniqueness(
         }
     }
     Ok(())
+}
+
+/// Rejects a column that a relation with optional columns does not declare. A
+/// weight supplied under another name would otherwise leave the graph
+/// unweighted without a diagnostic. A relation whose columns are all required
+/// already reports a misnamed one as missing.
+fn reject_unrecognized_columns(
+    algorithm: CugraphAlgorithm,
+    inputs: &[LogicalPlan],
+    roles: &[CugraphRelationRole],
+) -> Result<()> {
+    for (role, input) in roles.iter().zip(inputs) {
+        let Some(columns) = relation_columns(algorithm, *role) else { continue };
+        if columns.iter().any(|column| !column.required)
+            && let Some(field) =
+                input.schema().fields().iter().find(|field| columns.iter().all(|column| column.name != field.name()))
+        {
+            return Err(unrecognized_column(algorithm, *role, columns, field.name()));
+        }
+    }
+    Ok(())
+}
+
+fn unrecognized_column(
+    algorithm: CugraphAlgorithm,
+    role: CugraphRelationRole,
+    columns: &[CugraphRelationColumnDefinition],
+    name: &str,
+) -> Error {
+    let accepted = columns
+        .iter()
+        .map(|column| if column.required { column.name.to_string() } else { format!("{} (optional)", column.name) })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Error::new(
+        ErrorCode::InvalidRequest,
+        "algeon_datafusion.cugraph_sql.relation",
+        format!(
+            "{} does not recognize a column of its {} relation; it accepts {accepted}. Rename the column with AS or \
+             remove it from the relation",
+            algorithm.function_name(),
+            role.as_str(),
+        ),
+    )
+    .with_log_safe_fact("reason", "unrecognized_relation_column")
+    .with_fact("relation_role", role.as_str())
+    .with_client_detail(ClientDetail::Column { name: name.to_string() })
 }
 
 fn apply_relation_roles(

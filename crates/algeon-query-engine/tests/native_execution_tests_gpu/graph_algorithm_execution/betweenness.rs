@@ -26,7 +26,7 @@ pub(super) fn betweenness_with_explicit_seeds_records_approximate_metadata() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::BetweennessCentrality(GraphBetweennessCentralityParams {
             seeds: Some(GraphBetweennessSeeds::I64(vec![0, 2])),
@@ -89,7 +89,7 @@ pub(super) fn betweenness_k_selects_deterministic_approximate_seed_count() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::BetweennessCentrality(GraphBetweennessCentralityParams {
             k: Some(2),
@@ -149,7 +149,7 @@ pub(super) fn exact_betweenness_above_threshold_is_refused_before_cugraph() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::BetweennessCentrality(GraphBetweennessCentralityParams {
             exact_vertex_threshold: 1,
@@ -209,7 +209,7 @@ pub(super) fn bounded_exact_betweenness_above_threshold_is_refused_before_graph_
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::BetweennessCentrality(GraphBetweennessCentralityParams {
             exact_vertex_threshold: 1,
@@ -298,7 +298,7 @@ pub(super) fn betweenness_k_resolves_to_sorted_first_vertices() {
                     directed: true,
                     renumber: true,
                     policy: GraphConstructionPolicy::RawLibcugraph,
-                    distinct_edge_pairs: false,
+                    ..Default::default()
                 },
                 GraphAlgorithmParams::BetweennessCentrality(GraphBetweennessCentralityParams {
                     k: Some(2),
@@ -374,7 +374,7 @@ pub(super) fn exact_betweenness_threshold_uses_actual_vertices_not_edge_upper_bo
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::BetweennessCentrality(GraphBetweennessCentralityParams {
             exact_vertex_threshold: 3,

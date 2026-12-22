@@ -124,6 +124,23 @@ fn logistic_regression_fit_and_predict_binary_and_multiclass() {
 /// Overlapping classes keep fitted probabilities away from 0 and 1, so the
 /// comparison with the host decision function exercises the transformation.
 #[test]
+fn logistic_regression_fails_at_the_iteration_limit_unless_allowed() {
+    let runtime = Arc::new(Runtime::new().expect("runtime"));
+    let resources = CumlResources::for_runtime(Arc::clone(&runtime)).expect("cuML resources");
+    let column = runtime.column_from_slice(&[-4.0_f32, -3.0, -2.0, -1.0, 1.0, 2.0, 3.0, 4.0]).expect("features");
+    let packed = runtime.pack_columns(&[&column], DenseMatrixLayout::ColumnMajor).expect("matrix");
+    let packed = packed.validate().expect("finite features");
+    let input = DeviceMatrix::from_validated(&packed).expect("matrix view");
+    let labels = runtime.series(&[0_i32, 0, 0, 0, 1, 1, 1, 1]).expect("labels");
+    let params = LogisticRegressionParams { max_iter: 1, ..Default::default() };
+    let error = LogisticRegressionModel::fit(&resources, &input, &labels, params).err().expect("one iteration");
+    assert_eq!(error.code(), ErrorCode::NonConvergence);
+    let params = LogisticRegressionParams { fail_on_nonconvergence: false, ..params };
+    let (_, fit) = LogisticRegressionModel::fit(&resources, &input, &labels, params).expect("allowed fit");
+    assert_eq!((fit.iterations, fit.converged), (1, false));
+}
+
+#[test]
 fn logistic_regression_probabilities_follow_the_decision_function() {
     let runtime = Arc::new(Runtime::new().expect("runtime"));
     let resources = CumlResources::for_runtime(Arc::clone(&runtime)).expect("cuML resources");
@@ -266,7 +283,7 @@ fn run_logistic_fit_for_debug_log_test() {
         &resources,
         &input,
         &labels,
-        LogisticRegressionParams { max_iter: 20, ..Default::default() },
+        LogisticRegressionParams { max_iter: 20, fail_on_nonconvergence: false, ..Default::default() },
     )
     .expect("logistic fit");
 }

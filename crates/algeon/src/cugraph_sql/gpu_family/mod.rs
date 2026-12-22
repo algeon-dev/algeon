@@ -22,7 +22,7 @@ use super::{
     CUGRAPH_EDGE_WEIGHT_COLUMN, CUGRAPH_OPERATION_REGISTRY, CugraphAlgorithm, CugraphBfsSource, CugraphBfsSourceVertex,
     CugraphLogicalNode, CugraphRelationRole, CugraphSqlConfig, CugraphVertexIdDomain,
     definitions::{
-        CugraphAllowedValue, CugraphArgumentDefinition, CugraphArgumentKind, CugraphArgumentType, CugraphDefaultValue,
+        CugraphAllowedValue, CugraphArgumentDefinition, CugraphArgumentKind, CugraphArgumentType,
         CugraphRelationColumnType, CugraphValueDefinition, CugraphValueRange, arguments_for_algorithm,
     },
     error::invalid_option,
@@ -672,13 +672,7 @@ fn configured_default(
     definition: CugraphValueDefinition,
     config: &CugraphSqlConfig,
 ) -> Option<Value> {
-    let graph = algorithm.effective_default_graph_options(&config.default_graph_options);
-    match definition.default {
-        CugraphDefaultValue::GraphDirected => Some(json!(graph.directed)),
-        CugraphDefaultValue::GraphRenumber => Some(json!(graph.renumber)),
-        CugraphDefaultValue::GraphConstructionPolicy => Some(json!(graph.construction_policy.as_str())),
-        default => default.resolve(algorithm),
-    }
+    definition.default.resolve(algorithm, &config.default_graph_options)
 }
 
 fn relation_column_type(column_type: CugraphRelationColumnType) -> &'static str {

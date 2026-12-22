@@ -203,6 +203,7 @@ fn classify_cuml_error(
             ErrorStatus::Persistent => QueryErrorCode::DeviceFault,
             ErrorStatus::Permanent => QueryErrorCode::RapidsDependencyFailure,
         },
+        ErrorKind::NonConvergence => QueryErrorCode::AlgorithmDidNotConverge,
         ErrorKind::InvariantViolation => QueryErrorCode::RapidsInvariantViolation,
     }
 }
@@ -236,6 +237,10 @@ pub fn cuml_query_error(operation: &'static str, message: impl Into<String>, sou
                 | "resource_binding_id"
                 | "matrix_device"
                 | "resource_device"
+                | "algorithm"
+                | "iterations"
+                | "max_iterations"
+                | "remedy"
         )
     }) {
         error = error.with_fact(key, value);

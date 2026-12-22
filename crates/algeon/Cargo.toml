@@ -49,7 +49,7 @@ bench-support = []
 qualification = ["query-engine/qualification"]
 cugraph = ["dep:cugraph", "dep:cugraph-sys", "query-engine/cugraph"]
 cuvs = ["dep:cuvs", "dep:cuvs-sys", "query-engine/cuvs"]
-cuml = ["dep:cuml", "dep:cuml-sys", "dep:libc", "query-engine/cuml"]
+cuml = ["dep:cuml", "dep:cuml-sys", "dep:libc", "dep:serde", "query-engine/cuml"]
 # Optional live NVML diagnostics; admission capacity and SM count remain on cudf CUDA/RMM inventory.
 nvml = ["query-engine/nvml"]
 # Set by algeon-iceberg so `algeon_version()` reports Iceberg catalog support; enabling it directly adds nothing.

@@ -20,7 +20,7 @@ use query_planning::{
         AcceptedInputForm, CompiledPipeline, JoinPlan, OrderingScope, PipelineTask, PipelineTaskKind, ResidentDataForm,
         ResourceSharing, SortStrategy, SourceOutput, SourceReadPlan, TaskPhysical, compile_pipeline,
     },
-    plan::{EdgeDedupStrategy, EdgeNormalizeSpec, EdgeWeightCombiner, GraphEdgeColumnBindings, QueryPlan},
+    plan::{EdgeNormalizeSpec, GraphDuplicateEdges, GraphEdgeColumnBindings, QueryPlan},
     policy::PlanningPolicy,
 };
 use root_topk::{compositional_inner_join_base, compositional_join_row_number_plan};

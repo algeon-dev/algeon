@@ -668,8 +668,7 @@ fn compositional_edge_normalize_plan() -> (QueryPlan, NodeId) {
             EdgeNormalizeSpec {
                 edge_columns: GraphEdgeColumnBindings::new("src", "dst", None::<String>),
                 add_reverse: false,
-                dedup: EdgeDedupStrategy::KeepLast,
-                weight_combiner: EdgeWeightCombiner::None,
+                duplicate_edges: GraphDuplicateEdges::Last,
                 distinct_edge_pairs: false,
             },
         )
@@ -782,8 +781,7 @@ fn bounded_compositional_compile_rejects_shared_exclusive_consumer() {
             EdgeNormalizeSpec {
                 edge_columns: GraphEdgeColumnBindings::new("src", "dst", None::<String>),
                 add_reverse: false,
-                dedup: EdgeDedupStrategy::KeepLast,
-                weight_combiner: EdgeWeightCombiner::None,
+                duplicate_edges: GraphDuplicateEdges::Last,
                 distinct_edge_pairs: false,
             },
         )

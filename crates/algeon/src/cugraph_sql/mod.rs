@@ -72,7 +72,7 @@ pub(crate) use types::{
 pub use types::{
     CugraphAlgorithmParams, CugraphAlgorithmSpec, CugraphBetweennessCentralityParams, CugraphBetweennessSeeds,
     CugraphBfsOutputMode, CugraphBfsOutputOptions, CugraphBfsParams, CugraphBfsPredicateInputs, CugraphBfsSource,
-    CugraphBfsSourceVertex, CugraphCoreNumberParams, CugraphDegreesAllParams, CugraphEcgParams,
+    CugraphBfsSourceVertex, CugraphCoreNumberParams, CugraphDegreesAllParams, CugraphDuplicateEdges, CugraphEcgParams,
     CugraphEdgeBetweennessCentralityParams, CugraphEigenvectorCentralityParams,
     CugraphForceAtlas2InitialPositionsTable, CugraphForceAtlas2Params, CugraphForceAtlas2VertexAttributesTable,
     CugraphGraphConstructionPolicy, CugraphGraphEdgePredicateTable, CugraphGraphOptions, CugraphGraphPredicateTable,

@@ -45,6 +45,7 @@ Use one integer type for all vertex and edge IDs. For string vertices, mix the l
 
 | Option | Type | Default | Constraints | Description |
 | --- | --- | --- | --- | --- |
+| `duplicate_edges` | `string` | `"last"` | one of `"error"`, `"last"` | rule for edges that share a vertex pair: 'error' fails the query, 'last' keeps the last input row |
 | `exact_vertex_threshold` | `integer` | `100000` | min 0; max 18446744073709552000 | vertex count threshold for exact betweenness |
 | `k` | `integer\|null` | `null` | min 1; max 18446744073709552000 | optional sample count, at least 1 |
 | `normalized` | `boolean` | `true` |  | whether centrality scores are normalized |

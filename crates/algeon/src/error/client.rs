@@ -234,12 +234,13 @@ pub(crate) fn datafusion_error_variant(error: &DataFusionError) -> &'static str 
 fn client_status_message(error: &Error, internal_message: &str) -> String {
     match error.code() {
         // The native layer supplies `remedy` with the parameters to change for the algorithm.
+        // Only a solver with one tolerance has an `epsilon`.
         ErrorCode::AlgorithmDidNotConverge => format!(
-            "{} did not converge after {} iterations (max_iterations={}, epsilon={})",
+            "{} did not converge after {} iterations (max_iterations={}{})",
             error.fact_value("algorithm").unwrap_or("native algorithm"),
             error.fact_value("iterations").unwrap_or("unknown"),
             error.fact_value("max_iterations").unwrap_or("unknown"),
-            error.fact_value("epsilon").unwrap_or("unknown"),
+            error.fact_value("epsilon").map(|epsilon| format!(", epsilon={epsilon}")).unwrap_or_default(),
         ),
         ErrorCode::SqlParse | ErrorCode::FieldNotFound | ErrorCode::ObjectNotFound | ErrorCode::DataFusionPlanning => {
             error.message().to_string()
@@ -420,6 +421,11 @@ fn client_schema_detail_message(detail: &ClientDetail, client_message: &str) -> 
         },
         ClientDetail::Field { name } => format!("{client_message} (field '{name}')"),
         ClientDetail::Column { name } => format!("{client_message} (column '{name}')"),
+        ClientDetail::FeatureNames { missing, extra } => {
+            let missing = (!missing.is_empty()).then(|| format!("missing from the input: {missing}"));
+            let extra = (!extra.is_empty()).then(|| format!("not in the model: {extra}"));
+            format!("{client_message} ({})", [missing, extra].into_iter().flatten().collect::<Vec<_>>().join("; "))
+        },
         ClientDetail::OrderingKey { name } => format!("{client_message} (ORDER BY key '{name}')"),
         ClientDetail::BlockingSubject { text } => format!("GPU execution does not support {text}"),
         ClientDetail::DataFusionText { text } => text.clone(),

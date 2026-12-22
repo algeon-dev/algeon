@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use query_planning::plan::GraphWeightPolicy;
 use serde_json::{Number, Value, json};
 
 use super::{
@@ -19,7 +20,7 @@ use super::{
     CUGRAPH_SPECTRAL_MODULARITY_MAXIMIZATION_FUNCTION, CUGRAPH_SSSP_FUNCTION,
     CUGRAPH_STRONGLY_CONNECTED_COMPONENTS_FUNCTION, CUGRAPH_TRIANGLE_COUNT_ALL_FUNCTION,
     CUGRAPH_WEAKLY_CONNECTED_COMPONENTS_FUNCTION, CugraphAlgorithm,
-    types::{CugraphAlgorithmParams, CugraphGraphOptions},
+    types::{CugraphAlgorithmParams, CugraphDuplicateEdges, CugraphGraphOptions},
 };
 use crate::error::Result;
 
@@ -125,6 +126,7 @@ pub enum CugraphNativeDefault {
     Alpha,
     Epsilon,
     MaxIterations,
+    FailOnNonconvergence,
     MaxLevel,
     DepthLimit,
     OutputMode,
@@ -166,24 +168,18 @@ pub enum CugraphDefaultValue {
     GraphDirected,
     GraphRenumber,
     GraphConstructionPolicy,
+    GraphDuplicateEdges,
     Native(CugraphNativeDefault),
 }
 
 impl CugraphDefaultValue {
-    pub fn resolve(self, algorithm: CugraphAlgorithm) -> Option<Value> {
-        self.resolve_with_graph_options(algorithm, &CugraphGraphOptions::default())
-    }
-
-    pub fn resolve_with_graph_options(
-        self,
-        algorithm: CugraphAlgorithm,
-        defaults: &CugraphGraphOptions,
-    ) -> Option<Value> {
+    pub fn resolve(self, algorithm: CugraphAlgorithm, defaults: &CugraphGraphOptions) -> Option<Value> {
         match self {
             Self::None => None,
             Self::GraphDirected => Some(json!(algorithm.effective_default_graph_options(defaults).directed)),
             Self::GraphRenumber => Some(json!(defaults.renumber)),
             Self::GraphConstructionPolicy => Some(json!(defaults.construction_policy.as_str())),
+            Self::GraphDuplicateEdges => default_duplicate_edges(algorithm, defaults).map(|rule| json!(rule.as_str())),
             Self::Native(field) => native_default(field, algorithm).ok(),
         }
     }
@@ -226,6 +222,10 @@ const ALLOWED_FALSE: &[CugraphAllowedValue] = &[CugraphAllowedValue::Boolean(fal
 const ALLOWED_TRUE: &[CugraphAllowedValue] = &[CugraphAllowedValue::Boolean(true)];
 const CONSTRUCTION_POLICIES: &[CugraphAllowedValue] =
     &[CugraphAllowedValue::Text("python_cugraph"), CugraphAllowedValue::Text("raw_libcugraph")];
+const WEIGHTED_DUPLICATE_EDGE_RULES: &[CugraphAllowedValue] =
+    &[CugraphAllowedValue::Text("error"), CugraphAllowedValue::Text("sum"), CugraphAllowedValue::Text("last")];
+const UNWEIGHTED_DUPLICATE_EDGE_RULES: &[CugraphAllowedValue] =
+    &[CugraphAllowedValue::Text("error"), CugraphAllowedValue::Text("last")];
 const OUTPUT_MODES: &[CugraphAllowedValue] =
     &[CugraphAllowedValue::Text("vertices"), CugraphAllowedValue::Text("path")];
 const DEGREE_TYPES: &[CugraphAllowedValue] =
@@ -460,6 +460,24 @@ const ARG_CONSTRUCTION_POLICY: CugraphArgumentDefinition = value_arg(
     CONSTRUCTION_POLICIES,
     "graph construction policy",
 );
+const ARG_DUPLICATE_EDGES: CugraphArgumentDefinition = value_arg(
+    "duplicate_edges",
+    CugraphArgumentType::Utf8,
+    false,
+    CugraphDefaultValue::GraphDuplicateEdges,
+    None,
+    WEIGHTED_DUPLICATE_EDGE_RULES,
+    "rule for edges that share a vertex pair: 'error' fails the query, 'sum' adds their weights, 'last' keeps the last input row; when absent, 'error' if edges has a weight column, otherwise 'last'",
+);
+/// For algorithms that ignore weights, which leaves nothing to sum.
+const ARG_DUPLICATE_EDGES_UNWEIGHTED: CugraphArgumentDefinition = CugraphArgumentDefinition {
+    kind: CugraphArgumentKind::Value(CugraphValueDefinition {
+        allowed_values: UNWEIGHTED_DUPLICATE_EDGE_RULES,
+        ..match_value(ARG_DUPLICATE_EDGES)
+    }),
+    description: "rule for edges that share a vertex pair: 'error' fails the query, 'last' keeps the last input row",
+    ..ARG_DUPLICATE_EDGES
+};
 
 const ARG_PERSONALIZATION: CugraphArgumentDefinition = relation_arg(
     "personalization",
@@ -581,9 +599,10 @@ const ARG_EPSILON: CugraphArgumentDefinition = value_arg(
     EMPTY_ALLOWED,
     "positive convergence tolerance",
 );
-// PageRank stops when the summed absolute score change is below epsilon and
-// returns its scores when it does not converge. No change is below zero, so
-// zero runs exactly `max_iterations` iterations.
+// PageRank stops when the summed absolute score change is below epsilon. No
+// change is below zero, so zero runs exactly `max_iterations` iterations and
+// never converges. It is a fixed iteration count, which `validate_pagerank_options`
+// accepts only together with `fail_on_nonconvergence => false`.
 const ARG_PAGERANK_EPSILON: CugraphArgumentDefinition = value_arg(
     "epsilon",
     CugraphArgumentType::Float64,
@@ -591,7 +610,7 @@ const ARG_PAGERANK_EPSILON: CugraphArgumentDefinition = value_arg(
     CugraphDefaultValue::Native(CugraphNativeDefault::Epsilon),
     Some(CugraphValueRange::MinInclusiveF64(0.0)),
     EMPTY_ALLOWED,
-    "convergence tolerance; 0 runs all max_iterations iterations",
+    "convergence tolerance; 0 runs all max_iterations iterations and requires fail_on_nonconvergence => false",
 );
 const ARG_MAX_ITERATIONS: CugraphArgumentDefinition = value_arg(
     "max_iterations",
@@ -601,6 +620,15 @@ const ARG_MAX_ITERATIONS: CugraphArgumentDefinition = value_arg(
     Some(CugraphValueRange::MinInclusiveU64(1)),
     EMPTY_ALLOWED,
     "maximum iteration count, at least 1",
+);
+const ARG_FAIL_ON_NONCONVERGENCE: CugraphArgumentDefinition = value_arg(
+    "fail_on_nonconvergence",
+    CugraphArgumentType::Boolean,
+    false,
+    CugraphDefaultValue::Native(CugraphNativeDefault::FailOnNonconvergence),
+    None,
+    EMPTY_ALLOWED,
+    "whether a run that reaches max_iterations without converging is an error; false returns the last iterate",
 );
 const ARG_DEPTH_LIMIT: CugraphArgumentDefinition = value_arg(
     "depth_limit",
@@ -1029,25 +1057,30 @@ const PAGERANK_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_DIRECTED,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES,
     ARG_ALPHA,
     ARG_PAGERANK_EPSILON,
     ARG_MAX_ITERATIONS,
+    ARG_FAIL_ON_NONCONVERGENCE,
 ];
 const PERSONALIZED_PAGERANK_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_EDGES,
     ARG_DIRECTED,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES,
     ARG_PERSONALIZATION,
     ARG_ALPHA,
     ARG_PAGERANK_EPSILON,
     ARG_MAX_ITERATIONS,
+    ARG_FAIL_ON_NONCONVERGENCE,
 ];
 const BFS_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_EDGES,
     ARG_DIRECTED,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_SOURCES,
     ARG_INCLUDE_VERTICES,
     ARG_EXCLUDE_VERTICES,
@@ -1064,29 +1097,50 @@ const LOUVAIN_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_DIRECTED_FALSE,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_MAX_LEVEL,
     ARG_THRESHOLD,
     ARG_RESOLUTION,
 ];
-const EIGENVECTOR_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_EPSILON, ARG_MAX_ITERATIONS];
+const EIGENVECTOR_ARGUMENTS: &[CugraphArgumentDefinition] = &[
+    ARG_EDGES,
+    ARG_DIRECTED,
+    ARG_RENUMBER,
+    ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
+    ARG_EPSILON,
+    ARG_MAX_ITERATIONS,
+    ARG_FAIL_ON_NONCONVERGENCE,
+];
 const KATZ_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_EDGES,
     ARG_DIRECTED,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_KATZ_ALPHA,
     ARG_BETA,
     ARG_EPSILON,
     ARG_MAX_ITERATIONS,
+    ARG_FAIL_ON_NONCONVERGENCE,
 ];
-const HITS_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_EPSILON, ARG_MAX_ITERATIONS, ARG_NORMALIZE];
+const HITS_ARGUMENTS: &[CugraphArgumentDefinition] = &[
+    ARG_EDGES,
+    ARG_DIRECTED,
+    ARG_RENUMBER,
+    ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
+    ARG_EPSILON,
+    ARG_MAX_ITERATIONS,
+    ARG_FAIL_ON_NONCONVERGENCE,
+    ARG_NORMALIZE,
+];
 const BETWEENNESS_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_EDGES,
     ARG_DIRECTED,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_SEEDS,
     ARG_K,
     ARG_NORMALIZED,
@@ -1098,35 +1152,65 @@ const EDGE_BETWEENNESS_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_DIRECTED,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_SEEDS,
     ARG_K,
     ARG_NORMALIZED,
     ARG_EXACT_VERTEX_THRESHOLD,
 ];
-const SSSP_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_SSSP_SOURCE_VERTEX, ARG_CUTOFF];
+const SSSP_ARGUMENTS: &[CugraphArgumentDefinition] = &[
+    ARG_EDGES,
+    ARG_DIRECTED,
+    ARG_RENUMBER,
+    ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES,
+    ARG_SSSP_SOURCE_VERTEX,
+    ARG_CUTOFF,
+];
 const DEGREES_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY];
+    &[ARG_EDGES, ARG_DIRECTED, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_DUPLICATE_EDGES_UNWEIGHTED];
 const IN_DEGREES_ARGUMENTS: &[CugraphArgumentDefinition] = DEGREES_ARGUMENTS;
 const OUT_DEGREES_ARGUMENTS: &[CugraphArgumentDefinition] = DEGREES_ARGUMENTS;
 const WCC_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY];
+    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_DUPLICATE_EDGES_UNWEIGHTED];
 const SCC_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED_TRUE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY];
+    &[ARG_EDGES, ARG_DIRECTED_TRUE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_DUPLICATE_EDGES_UNWEIGHTED];
 const TRIANGLE_ARGUMENTS: &[CugraphArgumentDefinition] = WCC_ARGUMENTS;
-const CORE_NUMBER_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_DEGREE_TYPE];
-const K_CORE_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_K_CORE, ARG_DEGREE_TYPE];
+const CORE_NUMBER_ARGUMENTS: &[CugraphArgumentDefinition] = &[
+    ARG_EDGES,
+    ARG_DIRECTED_FALSE,
+    ARG_RENUMBER,
+    ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
+    ARG_DEGREE_TYPE,
+];
+const K_CORE_ARGUMENTS: &[CugraphArgumentDefinition] = &[
+    ARG_EDGES,
+    ARG_DIRECTED_FALSE,
+    ARG_RENUMBER,
+    ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
+    ARG_K_CORE,
+    ARG_DEGREE_TYPE,
+];
 const MST_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES_WEIGHTED, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY];
-const LEIDEN_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_MAX_LEVEL, ARG_RESOLUTION, ARG_SEED];
+    &[ARG_EDGES_WEIGHTED, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_DUPLICATE_EDGES];
+const LEIDEN_ARGUMENTS: &[CugraphArgumentDefinition] = &[
+    ARG_EDGES,
+    ARG_DIRECTED_FALSE,
+    ARG_RENUMBER,
+    ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
+    ARG_MAX_LEVEL,
+    ARG_RESOLUTION,
+    ARG_SEED,
+];
 const ECG_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_EDGES,
     ARG_DIRECTED_FALSE,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_MIN_WEIGHT,
     ARG_ENSEMBLE_SIZE,
     ARG_MAX_LEVEL,
@@ -1139,6 +1223,7 @@ const SPECTRAL_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_DIRECTED_FALSE,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_N_CLUSTERS,
     ARG_N_EIGENVECTORS,
     ARG_EVS_TOLERANCE,
@@ -1149,6 +1234,7 @@ const FORCE_ATLAS2_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_DIRECTED_FALSE,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES,
     ARG_VERTEX_ATTRIBUTES,
     ARG_INITIAL_POSITIONS,
     ARG_MAX_ITER,
@@ -1167,7 +1253,7 @@ const FORCE_ATLAS2_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_SEED,
 ];
 const SIMILARITY_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_VERTEX_PAIRS];
+    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_DUPLICATE_EDGES, ARG_VERTEX_PAIRS];
 
 pub const CUGRAPH_ARGUMENT_DEFINITIONS: &[CugraphFunctionDefinition] = &[
     CugraphFunctionDefinition {
@@ -1318,6 +1404,19 @@ pub fn arguments_for_algorithm(algorithm: CugraphAlgorithm) -> &'static [Cugraph
     definition_for_algorithm(algorithm).arguments
 }
 
+/// The rule a call without `duplicate_edges` gets, or `None` when it depends on
+/// whether the call supplies the optional weight column.
+fn default_duplicate_edges(
+    algorithm: CugraphAlgorithm,
+    defaults: &CugraphGraphOptions,
+) -> Option<CugraphDuplicateEdges> {
+    defaults.duplicate_edges.or(match algorithm.native_algorithm().weight_policy() {
+        GraphWeightPolicy::Ignored => Some(CugraphDuplicateEdges::Last),
+        GraphWeightPolicy::Optional => None,
+        GraphWeightPolicy::Required => Some(CugraphDuplicateEdges::Error),
+    })
+}
+
 fn native_default(field: CugraphNativeDefault, algorithm: CugraphAlgorithm) -> Result<Value> {
     let params = CugraphAlgorithmParams::from_native_defaults(algorithm, None)?;
     Ok(match (field, params) {
@@ -1344,6 +1443,21 @@ fn native_default(field: CugraphNativeDefault, algorithm: CugraphAlgorithm) -> R
             json!(params.max_iterations)
         },
         (CugraphNativeDefault::MaxIterations, CugraphAlgorithmParams::Hits(params)) => json!(params.max_iterations),
+        (CugraphNativeDefault::FailOnNonconvergence, CugraphAlgorithmParams::PageRank(params)) => {
+            json!(params.fail_on_nonconvergence)
+        },
+        (CugraphNativeDefault::FailOnNonconvergence, CugraphAlgorithmParams::PersonalizedPageRank(params)) => {
+            json!(params.pagerank.fail_on_nonconvergence)
+        },
+        (CugraphNativeDefault::FailOnNonconvergence, CugraphAlgorithmParams::EigenvectorCentrality(params)) => {
+            json!(params.fail_on_nonconvergence)
+        },
+        (CugraphNativeDefault::FailOnNonconvergence, CugraphAlgorithmParams::KatzCentrality(params)) => {
+            json!(params.fail_on_nonconvergence)
+        },
+        (CugraphNativeDefault::FailOnNonconvergence, CugraphAlgorithmParams::Hits(params)) => {
+            json!(params.fail_on_nonconvergence)
+        },
         (CugraphNativeDefault::MaxLevel, CugraphAlgorithmParams::Louvain(params)) => json!(params.max_level),
         (CugraphNativeDefault::MaxLevel, CugraphAlgorithmParams::Leiden(params)) => json!(params.max_level),
         (CugraphNativeDefault::MaxLevel, CugraphAlgorithmParams::Ecg(params)) => json!(params.max_level),

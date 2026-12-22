@@ -46,6 +46,7 @@ Use one integer type for all vertex and edge IDs. For string vertices, mix the l
 | Option | Type | Default | Constraints | Description |
 | --- | --- | --- | --- | --- |
 | `degree_type` | `string` | `"in_out"` | one of `"in"`, `"out"`, `"in_out"` | degree direction |
+| `duplicate_edges` | `string` | `"last"` | one of `"error"`, `"last"` | rule for edges that share a vertex pair: 'error' fails the query, 'last' keeps the last input row |
 
 <span id="graph-construction-options" />
 

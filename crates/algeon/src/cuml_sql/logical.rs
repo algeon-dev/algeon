@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, fmt, hash::Hash, sync::Arc};
+use std::{cmp::Ordering, collections::HashSet, fmt, hash::Hash, sync::Arc};
 
 use arrow::datatypes::{DataType, FieldRef, SchemaRef};
 #[cfg(feature = "server")]
@@ -18,10 +18,11 @@ use query_planning::plan::{
 use super::{
     CumlOperation, CumlValidatedOptions, DenseVectorBinding,
     error::{field_not_found, invalid_call, unsupported_type},
+    model_store::ForestFeatureBinding,
     options::{CumlParams, dense_relation_function, validate_options},
 };
 use crate::{
-    error::Result,
+    error::{ClientDetail, Result},
     gpu_functions::{
         GpuFunctionInvocation, dense_relation::known_row_count, fmt_input_orderings, input_ordering_expressions,
         input_orderings_with_expressions,
@@ -95,7 +96,7 @@ impl CumlLogicalNode {
                 ),
             ));
         }
-        let options = validate_options(operation, options_json)?;
+        let options = bind_forest_features(operation, validate_options(operation, options_json)?, model)?;
         if model.is_some() && !matches!(options.params(), CumlParams::ForestPredict { .. }) {
             return Err(invalid_call(
                 operation,
@@ -354,6 +355,63 @@ pub(crate) fn forest_model_digests(plan: &LogicalPlan) -> Vec<MlForestModelDiges
     digests
 }
 
+/// The model's feature names when they decide the order of the input columns:
+/// the model stores names, the call does not ask for positional binding, and
+/// the input has a column per feature.
+fn model_feature_order<'a>(options: &CumlValidatedOptions, model: &'a MlForestModelSnapshot) -> Option<&'a [String]> {
+    let by_name = options
+        .forest_model_reference()
+        .is_some_and(|reference| reference.feature_binding == ForestFeatureBinding::Name);
+    let wide = options.bindings().iter().all(|binding| matches!(binding.features(), DenseVectorBinding::Columns(_)));
+    model.feature_names().filter(|_| by_name && wide)
+}
+
+/// Puts the feature columns of a wide forest input into the model's feature
+/// order, which is the order execution packs them in.
+fn bind_forest_features(
+    operation: CumlOperation,
+    options: CumlValidatedOptions,
+    model: Option<&MlForestModelSnapshot>,
+) -> Result<CumlValidatedOptions> {
+    let Some(names) = model.and_then(|model| model_feature_order(&options, model)) else {
+        return Ok(options);
+    };
+    let [binding] = options.bindings() else {
+        return Ok(options);
+    };
+    let DenseVectorBinding::Columns(columns) = binding.features() else {
+        return Ok(options);
+    };
+    let absent_from = |names: &[String], others: &[String]| {
+        let others = others.iter().collect::<HashSet<_>>();
+        names.iter().filter(|name| !others.contains(name)).cloned().collect::<Vec<_>>()
+    };
+    let missing = absent_from(names, columns);
+    let extra = absent_from(columns, names);
+    if !missing.is_empty() || !extra.is_empty() {
+        let case = if missing.iter().any(|name| extra.iter().any(|column| column.eq_ignore_ascii_case(name))) {
+            " Names are case-sensitive; quote an alias to keep its case."
+        } else {
+            ""
+        };
+        return Err(invalid_call(
+            operation,
+            "forest_feature_names_mismatch",
+            format!(
+                "input columns do not match the feature names stored in the model.{case} Rename or project the columns, \
+                 or set feature_binding => 'position' to bind them in input order"
+            ),
+        )
+        .with_log_safe_fact("missing_feature_count", missing.len())
+        .with_log_safe_fact("extra_feature_count", extra.len())
+        .with_client_detail(ClientDetail::feature_names(&missing, &extra)));
+    }
+    if names == columns.as_slice() {
+        return Ok(options);
+    }
+    options.with_feature_columns(operation, binding.relation_role(), names)
+}
+
 fn resolve_feature<'a>(
     operation: CumlOperation,
     input: &'a LogicalPlan,
@@ -443,7 +501,8 @@ impl UserDefinedLogicalNodeCore for CumlLogicalNode {
             self.options.canonical_json()
         )?;
         if let Some(model) = &self.model {
-            write!(f, ", model=sha256:{}", model.digest().short_hex())?;
+            let bound_by = if model_feature_order(&self.options, model).is_some() { "name" } else { "position" };
+            write!(f, ", model=sha256:{}, features_bound_by={bound_by}", model.digest().short_hex())?;
         }
         fmt_input_orderings(
             f,

@@ -12,7 +12,7 @@ fn graph_residency_descriptor_sees_through_edge_projection() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::PageRank(GraphPageRankParams::default()),
     );
@@ -152,7 +152,7 @@ fn graph_residency_descriptor_ignores_unconsumed_weight_without_python_normaliza
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Bfs(Box::new(GraphBfsParams::new(7, None))),
     );
@@ -172,22 +172,33 @@ fn graph_residency_descriptor_ignores_unconsumed_weight_without_python_normaliza
     assert_eq!(with_extra_weight.weight_data_type, None);
 }
 
+/// The duplicate rule selects the weights of the built graph, so it is part of
+/// the key of a weighted graph. A graph that ignores the weight column shares
+/// its key with the unweighted source.
 #[test]
-fn graph_residency_descriptor_includes_weight_used_by_python_normalization() {
+fn graph_residency_key_follows_the_duplicate_rule_and_the_consumed_weight() {
     let plan = graph_edge_source_plan(&["src", "dst", "weight"], Some(&["src", "dst", "weight"]));
-    let spec = GraphAlgorithmSpec::with_stable_schema(
-        GraphAlgorithm::Bfs,
-        GraphEdgeColumnBindings::new("src", "dst", Some("weight")),
-        GraphConstructionOptions::default(),
-        GraphAlgorithmParams::Bfs(Box::new(GraphBfsParams::new(7, None))),
-    )
-    .with_edge_normalize_inserted(true);
-
-    let GraphResidencyPlanAnalysis::Keyable(descriptor) = graph_residency_descriptor_for_edge_plan(&plan, &spec) else {
-        panic!("python-normalized weighted source should be keyable");
+    let descriptor = |algorithm, duplicate_edges, params| {
+        let spec = GraphAlgorithmSpec::with_stable_schema(
+            algorithm,
+            GraphEdgeColumnBindings::new("src", "dst", Some("weight")),
+            GraphConstructionOptions { duplicate_edges, ..Default::default() },
+            params,
+        )
+        .with_edge_normalize_inserted(true);
+        let key = graph_keyable_descriptor(&plan, &spec);
+        (key.weight_data_type.clone(), key.resident_key(&spec, GraphResidencyOrientation::Transposed))
     };
+    let pagerank = |rule| {
+        descriptor(GraphAlgorithm::PageRank, rule, GraphAlgorithmParams::PageRank(GraphPageRankParams::default()))
+    };
+    let rules = [GraphDuplicateEdges::Error, GraphDuplicateEdges::Sum, GraphDuplicateEdges::Last];
+    let keys = rules.map(|rule| pagerank(rule).1);
+    assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2], "{keys:?}");
+    assert_eq!(pagerank(GraphDuplicateEdges::Sum).0, Some(DataType::Float64));
 
-    assert_eq!(descriptor.weight_data_type, Some(DataType::Float64));
+    let bfs = GraphAlgorithmParams::Bfs(Box::new(GraphBfsParams::new(7, None)));
+    assert_eq!(descriptor(GraphAlgorithm::Bfs, GraphDuplicateEdges::Last, bfs).0, None);
 }
 
 #[test]
@@ -200,7 +211,7 @@ fn planned_resident_graph_key_matches_cached_execution_or_bypasses() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::PageRank(GraphPageRankParams::default()),
     );
@@ -227,7 +238,7 @@ fn planned_resident_graph_key_matches_cached_execution_or_bypasses() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Bfs(Box::new(include_edges_params)),
     );
@@ -361,7 +372,7 @@ fn graph_residency_descriptor_bypasses_unstable_identity_and_scan_limit() {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Bfs(Box::new(GraphBfsParams::new(7, None))),
     );
