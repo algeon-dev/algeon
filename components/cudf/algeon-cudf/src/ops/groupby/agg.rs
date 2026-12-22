@@ -4,8 +4,8 @@ use std::{marker::PhantomData, ptr, ptr::NonNull, sync::Arc};
 
 use cudf_sys::{
     CUDF_AGG_MAX, CUDF_AGG_MEAN, CUDF_AGG_MEDIAN, CUDF_AGG_MIN, CUDF_AGG_NUNIQUE, CUDF_AGG_SUM,
-    CUDF_NULL_POLICY_EXCLUDE, CUDF_NULL_POLICY_INCLUDE, CUDF_REDUCE_AGG_MAX, CUDF_REDUCE_AGG_MIN,
-    CUDF_REDUCE_AGG_PRODUCT, CUDF_REDUCE_AGG_SUM,
+    CUDF_INTERPOLATION_HIGHER, CUDF_INTERPOLATION_LOWER, CUDF_NULL_POLICY_EXCLUDE, CUDF_NULL_POLICY_INCLUDE,
+    CUDF_REDUCE_AGG_MAX, CUDF_REDUCE_AGG_MIN, CUDF_REDUCE_AGG_PRODUCT, CUDF_REDUCE_AGG_SUM,
 };
 use smallvec::SmallVec;
 
@@ -33,6 +33,16 @@ const GROUPBY_VALUE_HANDLE_INLINE_CAPACITY: usize = 8;
 const GROUPBY_AGG_COUNT_INLINE_CAPACITY: usize = 8;
 const GROUPBY_AGG_HANDLE_INLINE_CAPACITY: usize = 16;
 
+/// Which element a grouped quantile returns when its position falls between two
+/// elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantileInterpolation {
+    /// The element before the position.
+    Lower,
+    /// The element after the position.
+    Higher,
+}
+
 /// Shared aggregation vocabulary for high-level and low-level groupby APIs.
 #[derive(Debug, Clone)]
 pub enum GroupByAgg {
@@ -53,6 +63,17 @@ pub enum GroupByAgg {
     /// Variance with degrees-of-freedom correction.
     Variance {
         ddof: u32,
+    },
+    /// Element at position `quantile * (n - 1)` of the `n` sorted non-null
+    /// values, as FLOAT64. `quantile` lies in `[0, 1]`, the values are numeric,
+    /// and NaN sorts last.
+    Quantile {
+        quantile: f64,
+        interpolation: QuantileInterpolation,
+    },
+    /// The group's values as a list, in input row order.
+    CollectList {
+        include_nulls: bool,
     },
 }
 
@@ -655,6 +676,25 @@ unsafe fn create_agg_handle(agg: &GroupByAgg) -> Result<cudf_sys::cudf_aggregati
                     )
                 },
                 "groupby::create_agg_handle(variance)",
+            )?;
+        },
+        GroupByAgg::Quantile { quantile, interpolation } => {
+            let interpolation = match interpolation {
+                QuantileInterpolation::Lower => CUDF_INTERPOLATION_LOWER,
+                QuantileInterpolation::Higher => CUDF_INTERPOLATION_HIGHER,
+            };
+            error::check_status_in(
+                // SAFETY: the interpolation and out-pointer are valid.
+                unsafe { cudf_sys::cudf_aggregation_create_quantile(*quantile, interpolation, &mut handle) },
+                "groupby::create_agg_handle(quantile)",
+            )?;
+        },
+        GroupByAgg::CollectList { include_nulls } => {
+            let policy = if *include_nulls { CUDF_NULL_POLICY_INCLUDE } else { CUDF_NULL_POLICY_EXCLUDE };
+            error::check_status_in(
+                // SAFETY: the null policy and out-pointer are valid.
+                unsafe { cudf_sys::cudf_aggregation_create_collect_list(policy, &mut handle) },
+                "groupby::create_agg_handle(collect_list)",
             )?;
         },
     }

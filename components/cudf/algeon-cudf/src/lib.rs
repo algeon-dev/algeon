@@ -248,15 +248,16 @@ pub use frame::{
         ParquetSourceReadPreflight, SourceRead, SourceReadInput,
     },
     series::{
-        IntoSeries, ScalarReductionOutput, ScalarReductionOutputShape, Series, SeriesDatetimeOps, SeriesOps,
-        SeriesPreparedScalarReduction, SeriesStringOps,
+        IntoSeries, ScalarReductionOutput, ScalarReductionOutputShape, Series, SeriesDatetimeOps, SeriesListOps,
+        SeriesOps, SeriesPreparedScalarReduction, SeriesStringOps,
     },
 };
 //; High-level operations;
 pub use ops::Expr;
 pub use ops::{
     groupby::{
-        AggSpec, GroupBy, GroupByAgg, GroupByOptions, PreparedDataFrameGroupBy, PreparedGroupByFacts, ShiftSpec,
+        AggSpec, GroupBy, GroupByAgg, GroupByOptions, PreparedDataFrameGroupBy, PreparedGroupByFacts,
+        QuantileInterpolation, ShiftSpec,
     },
     join::{
         DataFrameHashLeftMatchFinalized, DataFrameHashLeftMatchState, DataFrameMixedLeftJoinFinalized,

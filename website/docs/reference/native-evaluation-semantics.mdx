@@ -51,6 +51,21 @@ DataFusion can evaluate the right side of `AND` or `OR` on additional rows
 in some batches. That can raise an error the GPU avoids. Long chains of
 checked conditions can also keep an expression on DataFusion.
 
+## Percentiles and collected values
+
+| Aggregate | Result |
+| --- | --- |
+| `median`, `percentile_cont` and their approximate forms | `NULL` values are skipped and `NaN` sorts last. A position between two values interpolates in `Float64` with the fraction truncated to six decimal digits, as DataFusion does. The approximate forms use the same rule, so they differ from DataFusion's estimate. `-0.0` and `0.0` sort as equal, so a percentile that selects a zero can have the other sign. |
+| `approx_distinct` | The number of distinct non-null values. |
+| `array_agg` | One element per row, `NULL` elements included. |
+| `string_agg` | The non-null strings with the delimiter between them. A `NULL` delimiter is empty. |
+
+`array_agg` and `string_agg` follow the order of the input rows, which for a
+Parquet scan is the file and row order. All of these except `approx_distinct`
+return `NULL` for a group in which the `FILTER` keeps no row, and for empty
+input without `GROUP BY`. `approx_distinct` returns 0. DataFusion rewrites
+`percentile_cont` at 0 and 1 to `min` and `max`.
+
 ## Where checked operations are not evaluated
 
 **Parquet scans** keep integer division, any remainder and timestamp

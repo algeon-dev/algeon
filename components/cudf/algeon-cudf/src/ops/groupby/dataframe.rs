@@ -156,6 +156,8 @@ impl GroupByAgg {
             GroupByAgg::NUnique => "nunique",
             GroupByAgg::Std { .. } => "std",
             GroupByAgg::Variance { .. } => "var",
+            GroupByAgg::Quantile { .. } => "quantile",
+            GroupByAgg::CollectList { .. } => "list",
         }
     }
 }

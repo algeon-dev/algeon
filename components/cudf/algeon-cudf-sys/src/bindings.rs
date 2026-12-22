@@ -82,6 +82,8 @@ pub type cudf_prepared_groupby_handle = *mut cudf_prepared_groupby_handle_state;
 pub type cudf_aggregation_kind_t = core::ffi::c_uint;
 #[doc = " Null handling policy for groupby keys and for COUNT aggregations."]
 pub type cudf_null_policy_t = core::ffi::c_uint;
+#[doc = " Which element a QUANTILE aggregation returns when the quantile falls between\n two elements."]
+pub type cudf_interpolation_t = core::ffi::c_uint;
 pub type cudf_io_kvikio_compat_mode_t = core::ffi::c_uint;
 #[doc = " The parsed footer of one local Parquet file: its schema, key-value\n metadata, row groups and, when the file has BYTE_ARRAY columns, its page\n indexes. The footer is immutable after creation, so concurrent reads may\n share one handle."]
 pub type cudf_io_parquet_footer_handle = *mut cudf_io_parquet_footer_handle_state;
@@ -862,6 +864,8 @@ pub const CUDF_AGG_STD: cudf_aggregation_kind_t = 8;
 pub const CUDF_AGG_VARIANCE: cudf_aggregation_kind_t = 9;
 pub const CUDF_NULL_POLICY_EXCLUDE: cudf_null_policy_t = 0;
 pub const CUDF_NULL_POLICY_INCLUDE: cudf_null_policy_t = 1;
+pub const CUDF_INTERPOLATION_LOWER: cudf_interpolation_t = 1;
+pub const CUDF_INTERPOLATION_HIGHER: cudf_interpolation_t = 2;
 pub const CUDF_IO_KVIKIO_COMPAT_MODE_AUTO: cudf_io_kvikio_compat_mode_t = 0;
 pub const CUDF_IO_KVIKIO_COMPAT_MODE_ON: cudf_io_kvikio_compat_mode_t = 1;
 pub const CUDF_IO_KVIKIO_COMPAT_MODE_OFF: cudf_io_kvikio_compat_mode_t = 2;
@@ -1783,6 +1787,17 @@ unsafe extern "C" {
     pub fn cudf_aggregation_create_std(ddof: i32, out: *mut cudf_aggregation_handle) -> cudf_status_t;
     #[doc = " Create a VARIANCE aggregation with ddof."]
     pub fn cudf_aggregation_create_variance(ddof: i32, out: *mut cudf_aggregation_handle) -> cudf_status_t;
+    #[doc = " Create a QUANTILE aggregation over the non-null values of each group.\n\n `quantile` lies in [0, 1] and selects position `quantile * (n - 1)` of the\n `n` sorted values. The result type is FLOAT64."]
+    pub fn cudf_aggregation_create_quantile(
+        quantile: f64,
+        interpolation: cudf_interpolation_t,
+        out: *mut cudf_aggregation_handle,
+    ) -> cudf_status_t;
+    #[doc = " Create a COLLECT_LIST aggregation. Each list holds the values of its group in\n input row order; `null_policy` says whether null values are collected."]
+    pub fn cudf_aggregation_create_collect_list(
+        null_policy: cudf_null_policy_t,
+        out: *mut cudf_aggregation_handle,
+    ) -> cudf_status_t;
     #[doc = " Destroy an aggregation handle. Ownership is consumed on call; success\n means cleanup completed and failure means the handle remains quarantined."]
     pub fn cudf_aggregation_destroy(handle: cudf_aggregation_handle) -> cudf_status_t;
     #[doc = " Create a grouped scan aggregation (SUM, MIN, MAX, PRODUCT)."]
@@ -2671,6 +2686,20 @@ unsafe extern "C" {
         join: cudf_hash_join_handle,
         probe: cudf_table_view_handle,
         out: *mut usize,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Join the strings of each list into one string, with `separator` between\n neighbors.\n\n `input` is a LIST column of STRING and `separator` a valid STRING scalar.\n Null strings add neither text nor a separator. A null list, an empty list\n and a list of nulls give a null string. Fails with\n `CUDF_ERROR_SIZE_OVERFLOW` when one joined string exceeds the largest INT32.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_lists_join_strings_ex(
+        input: cudf_column_view_handle,
+        separator: cudf_scalar_handle,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Keep the elements of each list whose `mask` element is true, in order.\n\n `mask` is a LIST column of BOOL8 with the list sizes of `input`; a null mask\n element drops its element. A list that keeps no element becomes null.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_lists_retain_ex(
+        input: cudf_column_view_handle,
+        mask: cudf_column_view_handle,
+        out: *mut cudf_column_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
     pub fn cudf_memory_manager_for_device(device: i32, out: *mut cudf_memory_manager_handle) -> cudf_status_t;

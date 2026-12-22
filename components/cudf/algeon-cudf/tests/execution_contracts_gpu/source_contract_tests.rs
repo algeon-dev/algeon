@@ -56,7 +56,9 @@ const MATRIX_RS: &str = include_str!("../../src/runtime/matrix.rs");
 const SAFE_LAYER_NON_EXECUTION_FFI_ALLOWLIST: &[(&str, &str)] = &[
     ("cudf_query_memory_domain_attach_raw_stream", "reservation attachment lifecycle and accounting"),
     ("cudf_aggregation_create", "descriptor-only aggregation factory"),
+    ("cudf_aggregation_create_collect_list", "descriptor-only aggregation factory"),
     ("cudf_aggregation_create_count", "descriptor-only aggregation factory"),
+    ("cudf_aggregation_create_quantile", "descriptor-only aggregation factory"),
     ("cudf_aggregation_create_std", "descriptor-only aggregation factory"),
     ("cudf_aggregation_create_variance", "descriptor-only aggregation factory"),
     ("cudf_aggregation_destroy", "pure lifecycle"),

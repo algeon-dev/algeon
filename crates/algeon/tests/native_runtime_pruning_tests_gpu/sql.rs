@@ -146,8 +146,8 @@ ORDER BY avg_m00 DESC, key ASC
 LIMIT 3
 ";
 
-pub(super) const SQL_UNSUPPORTED_APPROX_DISTINCT_QUERY: &str = "
-SELECT APPROX_DISTINCT(payload) AS approx_payload
+pub(super) const SQL_UNSUPPORTED_AGGREGATE_QUERY: &str = "
+SELECT BIT_XOR(payload) AS xor_payload
 FROM bench
 ";
 

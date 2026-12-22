@@ -66,5 +66,5 @@ pub use model::{
     SubgraphInvariant, SubgraphInvariantKind, VectorInputRole,
 };
 #[doc(hidden)]
-pub use node::is_cudf_median_input_type;
+pub use node::is_whole_group_input_type;
 pub use rejection::{Reason, Rejection, RejectionOwner, UnsupportedPart};

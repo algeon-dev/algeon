@@ -1,21 +1,23 @@
 //! Aggregates that need every row of a group at once.
 //!
-//! A median, an exact DISTINCT count and a floating statistical aggregate have no partial state
-//! that merges with another one through the aggregate itself. Their input is joined into one frame
-//! first. When that frame is larger than one aggregate partition it is cut by the group keys, and
-//! each partition is aggregated alone, because it holds every row of its groups. Grouping sets are
-//! the exception: a set that rolls a key up gathers its groups from several partitions.
+//! A percentile, a collected list or string, an exact DISTINCT count and a floating statistical
+//! aggregate have no partial state that merges with another one through the aggregate itself. Their
+//! input is joined into one frame first. When that frame is larger than one aggregate partition it
+//! is cut by the group keys, and each partition is aggregated alone, because it holds every row of
+//! its groups. Grouping sets are the exception: a set that rolls a key up gathers its groups from
+//! several partitions.
 //!
 //! GPU-native floating statistical aggregates over resident frames avoid the joined input. Their
 //! moment states merge through a kernel of their own.
 
 use arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use query_planning::naming::unique_name_with_suffix_from;
 
 use super::{
-    AggregateNode, BoundedExecutionAttempt, NodeId, ResidentFrameStreamPayload, ResidentGpuFrame, Result,
-    aggregate_frame_in_one_stage, aggregate_spec_requires_whole_input, execute_bounded_union,
-    execute_compiled_bounded_aggregate_from_empty_input, execute_compiled_bounded_aggregate_from_frame,
-    execution_budget_token_for_boundary,
+    AggregateNode, BoundedExecutionAttempt, CudfSortOptions, GpuDataFrame, NodeId, ResidentFrameStreamPayload,
+    ResidentGpuFrame, Result, aggregate_frame_in_one_stage, aggregate_spec_requires_whole_input, budgeted_value,
+    cudf_query_error, execute_bounded_union, execute_compiled_bounded_aggregate_from_empty_input,
+    execute_compiled_bounded_aggregate_from_frame, execution_budget_token_for_boundary,
     hash_partition::{concatenate_rows, hash_partition_rows},
     lower_aggregate_spec_keys, observe_device_memory_bytes, run_budgeted,
 };
@@ -77,6 +79,15 @@ pub(super) fn aggregate_frame_by_partition(
     partition_count: usize,
 ) -> Result<ResidentGpuFrame> {
     let key_columns = lower_aggregate_spec_keys(&aggregate.spec)?.key_columns;
+    // libcudf does not fix the row order inside a hash partition.
+    let row_order = aggregate.spec.aggr_exprs.iter().any(|expr| expr.function.is_order_sensitive()).then(|| {
+        let names = input.frame.frame().column_names();
+        unique_name_with_suffix_from("__algeon_native_aggregate_input_row", 0, |name| names.contains(&name))
+    });
+    let input = match &row_order {
+        Some(column) => with_row_order(execution, node_id, input, column)?,
+        None => input,
+    };
     let partitions = hash_partition_rows(
         execution,
         node_id,
@@ -88,19 +99,57 @@ pub(super) fn aggregate_frame_by_partition(
     let outputs = partitions
         .into_iter()
         .map(|partition| {
-            aggregate_frame_in_one_stage(
-                execution,
-                node_id,
-                aggregate,
-                input_schema,
-                output_schema,
-                partition.frame.frame,
-            )
-            .map(|output| output.frame)
-            .map_err(|error| error.with_fact_if_absent("partition", partition.partition))
+            let rows = match &row_order {
+                Some(column) => restore_row_order(execution, node_id, partition.frame, column)?,
+                None => partition.frame,
+            };
+            aggregate_frame_in_one_stage(execution, node_id, aggregate, input_schema, output_schema, rows.frame)
+                .map(|output| output.frame)
+                .map_err(|error| error.with_fact_if_absent("partition", partition.partition))
         })
         .collect::<Result<Vec<_>>>()?;
     concatenate_rows(execution, node_id, "compiled_aggregate_output_concat", &outputs)
+}
+
+/// Adds the position of each row to `input` as the column `column`.
+fn with_row_order(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
+    input: ResidentGpuFrame,
+    column: &str,
+) -> Result<ResidentGpuFrame> {
+    const OPERATION: &str = "query_engine.bounded.aggregate.row_order";
+    run_budgeted(execution, node_id, "compiled_aggregate_row_order", input.frame, |_, input, token, metrics| {
+        let frame = input.into_frame();
+        let positions = token
+            .run("dataframe::row_positions", |exec| frame.on(exec).row_positions())
+            .map_err(|error| cudf_query_error(OPERATION, "failed to number aggregate input rows", error))?;
+        frame
+            .with_column(column, budgeted_value(positions, metrics, OPERATION))
+            .map(GpuDataFrame::new)
+            .map_err(|error| cudf_query_error(OPERATION, "failed to add aggregate row positions", error))
+    })
+}
+
+/// Puts the rows of one partition back in the order [`with_row_order`] recorded in `column`, and
+/// removes that column.
+fn restore_row_order(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
+    rows: ResidentGpuFrame,
+    column: &str,
+) -> Result<ResidentGpuFrame> {
+    const OPERATION: &str = "query_engine.bounded.aggregate.restore_row_order";
+    run_budgeted(execution, node_id, "compiled_aggregate_restore_row_order", rows.frame, |_, rows, token, metrics| {
+        let frame = rows.into_frame();
+        let sorted = token
+            .run("dataframe::sort_values", |exec| frame.on(exec).sort_values([column], CudfSortOptions::new()))
+            .map_err(|error| cudf_query_error(OPERATION, "failed to restore aggregate row order", error))?;
+        budgeted_value(sorted, metrics, OPERATION)
+            .without_columns([column])
+            .map(GpuDataFrame::new)
+            .map_err(|error| cudf_query_error(OPERATION, "failed to remove aggregate row positions", error))
+    })
 }
 
 /// Computes one moment state per frame and merges them in one step. Every state is resident until

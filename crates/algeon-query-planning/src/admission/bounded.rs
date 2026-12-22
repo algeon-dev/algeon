@@ -321,7 +321,8 @@ fn datafusion_exact_host_aggregate_rejection(
             Some(_) => continue,
             None => {},
         }
-        let part = if expr.distinct || matches!(expr.function, AggregateFunction::NUnique | AggregateFunction::Median) {
+        let part = if expr.distinct || expr.function == AggregateFunction::NUnique || expr.function.reads_whole_group()
+        {
             UnsupportedPart::Operator
         } else {
             UnsupportedPart::DataType

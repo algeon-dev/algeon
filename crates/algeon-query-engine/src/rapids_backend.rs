@@ -22,7 +22,7 @@ use query_runtime::native_error::cudf_query_error;
 use crate::{
     native_error::cudf_unsupported_type_error,
     prepared::{
-        lower_aggregate_spec, lower_expr, lower_filter_predicate_expr, lower_final_aggregate_spec,
+        grouped_aggregate_output_names, lower_expr, lower_filter_predicate_expr, lower_final_aggregate_spec,
         lower_projection_output_expr,
     },
 };
@@ -102,11 +102,10 @@ impl BackendCapabilities for RapidsBackend {
     }
 
     fn aggregate_output_names(&self, spec: &AggregateSpec, binding: AggregateBinding) -> Result<Vec<String>> {
-        let lowered = match binding {
-            AggregateBinding::SingleStage => lower_aggregate_spec(spec)?,
-            AggregateBinding::FinalMerge => lower_final_aggregate_spec(spec)?,
-        };
-        Ok(lowered.output_names)
+        match binding {
+            AggregateBinding::SingleStage => grouped_aggregate_output_names(spec),
+            AggregateBinding::FinalMerge => Ok(lower_final_aggregate_spec(spec)?.output_names),
+        }
     }
 }
 

@@ -7,13 +7,15 @@
 //! (`website/docs/design/native-lowering.mdx#partitions-and-result-semantics`). State is shaped so
 //! that a merge is again a cuDF aggregate over the state columns: COUNT states are summed, SUM, MIN
 //! and MAX merge with themselves, and AVG travels as a (sum, count) pair (`AvgStateAliases`) that is
-//! divided only after the last merge. MEDIAN has no mergeable state and exists only in single-stage
-//! grouped execution. Distinct aggregates are not merged from partial state; the bounded coordinator
-//! concatenates their raw input and runs them single-stage.
+//! divided only after the last merge. Percentiles, `array_agg` and `string_agg` have no mergeable
+//! state and exist only in single-stage execution (`whole_group.rs`). Distinct aggregates are not
+//! merged from partial state; the bounded coordinator concatenates their raw input and runs them
+//! single-stage.
 //!
 //! A FILTER clause never reaches lowering. `prepare_aggregate_input_frame` first materializes
 //! each filtered argument as a column that is NULL where the predicate is not true, and the
-//! rewritten spec carries no filter.
+//! rewritten spec carries no filter. `array_agg` keeps NULL elements, so it is the exception: its
+//! filter becomes a column that is collected beside the values.
 //!
 //! Variance and standard deviation take a separate path chosen by the context's statistical
 //! mode. `statistical.rs` computes them on the GPU from summable moments. `host_exact.rs`
@@ -35,20 +37,21 @@ use query_planning::{
 };
 
 use super::{
-    AggregateExpr, AggregateFunction, AggregateNode, AggregateSpec, ArrowDataType, AvgStateAliases, BinaryOp, CaseWhen,
-    CudfAggSpec, DataFrame, DropDuplicatesOptions, DuplicateKeepOption, Exec, ExecutionBudgetToken, ExecutionContext,
-    ExecutionMetrics, Expr, Field, GpuDataFrame, GpuResultHandle, GroupByAgg, GroupByOptions, LiteralValue,
-    LoweredAggregate, NodeId, QueryError, QueryErrorCode, RecordBatch, Result, Schema, aggregate_spec_has_avg,
-    aggregate_spec_has_distinct, aggregate_spec_has_filters, aggregate_spec_has_floating_statistical_aggregate,
-    attach_budget_token_failure_facts, budgeted_value, cast_count_output_columns,
-    cast_count_output_columns_with_budget, cast_reduction_output_columns, cast_reduction_output_columns_with_budget,
-    col, cudf_dtype_from_arrow_type, cudf_query_error, cudf_unsupported_type_error, execute_global_aggregate,
-    execute_global_aggregate_with_budget, final_global_aggregate_spec, final_global_aggregate_state_output_schema,
-    finalize_avg_output_columns, finalize_avg_output_columns_with_budget, global_count_star_expr,
-    global_valid_count_state_alias, lit, lit_null, lower_aggregate_function, lower_aggregate_spec_keys,
-    lower_column_expr, lower_expr, lower_final_aggregate_spec, lower_named_column_expr, lower_partial_aggregate_spec,
-    lower_single_stage_grouped_aggregate_spec, partial_global_aggregate_output_schema, partial_global_aggregate_spec,
-    schema_with_datafusion_order_columns, sort_by_datafusion_order_if_present, validate_avg_output_fields,
+    AggregateExpr, AggregateFunction, AggregateNode, AggregateSpec, ArrowDataType, AvgStateAliases, BinaryOp,
+    BudgetedOutput, CaseWhen, CudfAggSpec, DataFrame, DropDuplicatesOptions, DuplicateKeepOption, Exec,
+    ExecutionBudgetToken, ExecutionContext, ExecutionMetrics, Expr, Field, GpuDataFrame, GpuResultHandle, GroupByAgg,
+    GroupByOptions, LiteralValue, LoweredAggregate, NodeId, QueryError, QueryErrorCode, RecordBatch, Result, Schema,
+    aggregate_spec_has_avg, aggregate_spec_has_distinct, aggregate_spec_has_filters,
+    aggregate_spec_has_floating_statistical_aggregate, attach_budget_token_failure_facts, budgeted_value,
+    cast_count_output_columns, cast_count_output_columns_with_budget, cast_reduction_output_columns,
+    cast_reduction_output_columns_with_budget, col, cudf_dtype_from_arrow_type, cudf_query_error,
+    cudf_unsupported_type_error, execute_global_aggregate, execute_global_aggregate_with_budget,
+    final_global_aggregate_spec, final_global_aggregate_state_output_schema, finalize_avg_output_columns,
+    finalize_avg_output_columns_with_budget, global_count_star_expr, global_valid_count_state_alias, lit, lit_null,
+    lower_aggregate_function, lower_aggregate_spec_keys, lower_column_expr, lower_expr, lower_final_aggregate_spec,
+    lower_named_column_expr, lower_partial_aggregate_spec, lower_single_stage_grouped_aggregate_spec,
+    partial_global_aggregate_output_schema, partial_global_aggregate_spec, schema_with_datafusion_order_columns,
+    sort_by_datafusion_order_if_present, unique_temp_column_name, validate_avg_output_fields,
 };
 use crate::materialization_sizing::{PER_COLUMN_ALIGNMENT_PADDING_BYTES, STRING_OFFSET_BYTES_CONSERVATIVE};
 
@@ -64,6 +67,7 @@ mod partial_strategy;
 mod statistical;
 #[cfg(test)]
 mod tests;
+mod whole_group;
 
 pub(in crate::exec) use filter_inputs::prepare_aggregate_input_frame;
 use filtered_global::{
@@ -95,6 +99,7 @@ pub(in crate::exec) use statistical::{
     execute_gpu_native_statistical_partial_aggregate_with_budget,
     should_execute_gpu_native_statistical_partial_aggregate,
 };
+pub(in crate::exec) use whole_group::{execute_global_whole_group_aggregates, finalize_whole_group_output_columns};
 
 /// Source/chunk evidence available at a partial aggregate strategy decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,8 +160,8 @@ pub(in crate::exec::operators::aggregate) fn add_floating_statistical_aggregate_
 /// After `prepare_aggregate_input_frame` the spec goes to the first matching branch: the
 /// DataFusion-exact host path, the GPU-native statistical path (grouped, no grouping sets),
 /// global reductions (no group keys), grouping sets, and otherwise one libcudf groupby. The
-/// grouped branch finalizes AVG after the groupby, casts count and reduction columns to the
-/// output schema's types and selects the schema's columns in order.
+/// grouped branch finalizes AVG and the whole-group aggregates after the groupby, casts count and
+/// reduction columns to the output schema's types and selects the schema's columns in order.
 pub(in crate::exec) fn execute_aggregate(
     context: &ExecutionContext,
     node: &AggregateNode,
@@ -206,8 +211,7 @@ pub(in crate::exec) fn execute_aggregate(
     // truncates the division remainder, so a `Decimal128(7, 2)` input averaged
     // to a `Decimal128(11, 6)` output truncates `34.65 / 2` to `17.32`; the
     // exact quotient is `17.325`. Route AVG through explicit `sum + count + finalize`
-    // state even in single-stage grouped execution, while keeping non-mergeable
-    // aggregates such as MEDIAN on their true single-stage cuDF operators.
+    // state even in single-stage grouped execution.
     let aggregate = lower_single_stage_grouped_aggregate_spec(&spec)?;
     if aggregate_spec_has_avg(&spec) {
         validate_avg_output_fields(&spec, output_schema)?;
@@ -220,6 +224,7 @@ pub(in crate::exec) fn execute_aggregate(
     let timer = Instant::now();
     let mut output = execute_groupby_aggregate(overrides, frame, &aggregate, "query_engine.aggregate.execute")?;
     output = finalize_avg_output_columns(context, output, &spec, output_schema)?;
+    output = finalize_whole_group_output_columns(context, output, &spec, output_schema, None)?;
     output = cast_reduction_output_columns(output, &spec, output_schema)?;
     output = cast_count_output_columns(output, &spec, output_schema)?;
     output = output.select(expected_output_names.iter().map(String::as_str).collect::<Vec<_>>()).map_err(|error| {
@@ -504,6 +509,7 @@ pub(in crate::exec) fn execute_aggregate_with_budget_for_node(
         },
     };
     output = finalize_avg_output_columns_with_budget(context, output, &spec, output_schema, token, metrics)?;
+    output = finalize_whole_group_output_columns(context, output, &spec, output_schema, Some((token, metrics)))?;
     output = cast_reduction_output_columns_with_budget(output, &spec, output_schema, token, metrics)?;
     output = cast_count_output_columns_with_budget(output, &spec, output_schema, token, metrics)?;
     output = output.select(expected_output_names.iter().map(String::as_str).collect::<Vec<_>>()).map_err(|error| {

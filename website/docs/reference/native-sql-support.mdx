@@ -125,17 +125,36 @@ reading the list values.
 
 ## Aggregates
 
-Native aggregate functions are `sum`, `min`, `max`, `count`, `avg`, `median`,
-`stddev`/`stddev_samp`, `stddev_pop`, `var`/`variance`/`var_samp`/`var_sample`
-and `var_pop`/`var_population`. `COUNT(DISTINCT expression)` is supported;
-other distinct aggregates and ordered aggregate arguments are not.
+Native aggregate functions are `sum`, `min`, `max`, `count`, `avg`, `bool_and`,
+`bool_or`, `approx_distinct`, `median`, `approx_median`, `percentile_cont`,
+`approx_percentile_cont`, `array_agg`, `string_agg`, `stddev`/`stddev_samp`,
+`stddev_pop`, `var`/`variance`/`var_samp`/`var_sample` and
+`var_pop`/`var_population`. `COUNT(DISTINCT expression)` is supported; other
+distinct aggregates are not. DataFusion rewrites some queries with a single
+`DISTINCT` argument, such as `SELECT array_agg(DISTINCT x)`, to a `GROUP BY`
+first, and those run natively.
 
 - `avg` keeps sum and count state for partial/final execution and divides as
   DataFusion does: a `Decimal128` average truncates toward zero at its output
   scale. `avg` over a `Decimal128` with precision above 25 is not native,
   because DataFusion sums it as `Decimal256`.
-- `median` is single-stage, and a plan that mixes it with floating statistical
-  aggregates is rejected.
+- `approx_distinct`, `approx_median` and `approx_percentile_cont` return the
+  exact value, where DataFusion returns an estimate.
+- `percentile_cont` and `approx_percentile_cont` need a literal percentile
+  between 0 and 1. `WITHIN GROUP (ORDER BY x)` accepts either direction. The
+  value is numeric; `Decimal128` values are rejected, also for `median`.
+  `approx_percentile_cont_with_weight` is not native.
+- `array_agg` collects Booleans, integers, `Float32`, `Float64` and strings.
+  `IGNORE NULLS` is rejected.
+- `array_agg` and `string_agg` accept `ORDER BY`. The rows are sorted once per
+  query level, so each list must be a prefix of the longest one. Rows that tie
+  have no defined order.
+- `string_agg` needs a literal delimiter. A joined string longer than 2 GiB
+  fails the query.
+- The percentile functions, `array_agg` and `string_agg` run in one stage over
+  their whole input, which must fit the memory grant. They are rejected over
+  partitioned input, in grouping sets, and beside a floating statistical
+  aggregate. Only `median` and `approx_median` have a window form.
 - `SELECT DISTINCT` and a distinct `UNION` are grouped aggregates over every
   output column. The final stage may read the partial stage through a
   repartition, a coalesce, or a merge of sorted partitions without a fetch.
@@ -145,8 +164,8 @@ other distinct aggregates and ordered aggregate arguments are not.
   grouping, and that input must fit the memory grant. The optimizer splits it
   into two streaming groupings when every distinct count reads the same
   expression without `FILTER`, the other aggregates are `sum`, `min`, `max`,
-  `count` or `avg`, and there are no grouping sets. A `median` or statistical
-  aggregate beside the distinct count keeps the whole-input form.
+  `count` or `avg`, and there are no grouping sets. Any other aggregate beside
+  the distinct count keeps the whole-input form.
 - Floating statistical aggregates run under the GPU-tolerant policy by default
   and can differ from DataFusion. The exact-host policy matches DataFusion with
   fewer supported key and aggregate types. See

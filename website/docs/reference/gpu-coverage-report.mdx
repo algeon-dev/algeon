@@ -35,15 +35,15 @@ Candidates appear only if planning reached them.
 including DataFusion classifications such as `sql_parse` or `field_not_found`.
 Messages keep the same redactions and omit the trailing `EXPLAIN GPU` hint.
 
-For example, `SELECT APPROX_PERCENTILE_CONT(x, 0.5) FROM t` under `native_required`
-returns this message.
+For example, `SELECT BIT_XOR(x) FROM t` under `native_required` returns this
+message.
 
 ```text
-native_required mode rejected a plan that needs DataFusion CPU: GPU execution does not support aggregate function approx_percentile_cont
+native_required mode rejected a plan that needs DataFusion CPU: GPU execution does not support aggregate function bit_xor
 ```
 
 Its `not_supported` candidate row repeats the subject in `blocking` as
-`aggregate function approx_percentile_cont`.
+`aggregate function bit_xor`.
 
 ## Columns {/* #columns */}
 
@@ -90,8 +90,10 @@ contains `kind`, `text` and the fields below.
 | `compiled_contract` | A rule of the compiled pipeline or plan validation contract, when no operator or expression is the cause. | `reason`, `boundary` |
 
 - An `aggregate_function` defect is the function itself, `DISTINCT`,
-  `ORDER BY`, a `FILTER` that differs between stages, an argument count, a
-  partial stage, grouping sets, or a partitioned input.
+  `ORDER BY`, `IGNORE NULLS`, a `FILTER` that differs between stages, an
+  argument count, a percentile or delimiter that is not a valid constant, a
+  partial stage, a statistical aggregate beside it, grouping sets, or a
+  partitioned input.
 - A `window_function` defect is the function, a missing `ORDER BY`, a frame,
   `FILTER`, `IGNORE NULLS`, or a non-constant offset or default.
 - An `expression` subject includes the type it produced where that type is the

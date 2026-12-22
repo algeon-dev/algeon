@@ -317,6 +317,10 @@ static_assert(sizeof(cudf_null_policy_t) == sizeof(int32_t), "cudf_null_policy_t
 static_assert(CUDF_NULL_POLICY_EXCLUDE == static_cast<int>(cudf::null_policy::EXCLUDE));
 static_assert(CUDF_NULL_POLICY_INCLUDE == static_cast<int>(cudf::null_policy::INCLUDE));
 
+static_assert(sizeof(cudf_interpolation_t) == sizeof(int32_t), "cudf_interpolation_t must be 32-bit");
+static_assert(CUDF_INTERPOLATION_LOWER == static_cast<int>(cudf::interpolation::LOWER));
+static_assert(CUDF_INTERPOLATION_HIGHER == static_cast<int>(cudf::interpolation::HIGHER));
+
 static_assert(sizeof(cudf_null_equality_t) == sizeof(int32_t), "cudf_null_equality_t must be 32-bit");
 static_assert(CUDF_NULL_EQUALITY_EQUAL == static_cast<int>(cudf::null_equality::EQUAL));
 static_assert(CUDF_NULL_EQUALITY_UNEQUAL == static_cast<int>(cudf::null_equality::UNEQUAL));

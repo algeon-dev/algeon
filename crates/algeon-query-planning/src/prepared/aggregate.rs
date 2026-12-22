@@ -9,14 +9,14 @@ pub fn aggregate_spec_has_floating_statistical_aggregate(spec: &AggregateSpec) -
     spec.aggr_exprs.iter().any(|expr| expr.function.is_floating_statistical())
 }
 
-fn aggregate_spec_has_median(spec: &AggregateSpec) -> bool {
-    spec.aggr_exprs.iter().any(|expr| expr.function == AggregateFunction::Median)
+pub fn aggregate_spec_reads_whole_groups(spec: &AggregateSpec) -> bool {
+    spec.aggr_exprs.iter().any(|expr| expr.function.reads_whole_group())
 }
 
 pub fn aggregate_spec_requires_whole_input(spec: &AggregateSpec) -> bool {
     aggregate_spec_has_floating_statistical_aggregate(spec)
         || aggregate_spec_has_distinct(spec)
-        || aggregate_spec_has_median(spec)
+        || aggregate_spec_reads_whole_groups(spec)
 }
 
 pub fn aggregate_spec_has_distinct(spec: &AggregateSpec) -> bool {

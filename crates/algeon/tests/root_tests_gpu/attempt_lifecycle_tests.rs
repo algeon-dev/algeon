@@ -262,7 +262,7 @@ async fn correlation_is_bounded_and_cpu_attempt_waits_for_eof() {
 
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
     let first_id = attempt.attempt_id();
-    let mut stream = attempt.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let mut stream = attempt.execute_sql(&cpu_ctx, "SELECT bit_xor(v) FROM cpu_rows").await.unwrap();
     assert!(!attempt.completion().is_ready(), "success is terminal only at EOF");
     while let Some(batch) = stream.next().await {
         batch.unwrap();
@@ -298,7 +298,7 @@ async fn planning_failure_cancellation_drop_and_disabled_observation_publish_rep
     let dropped = backend
         .begin_attempt(AttemptOptions::default().with_observation(RuntimeObservationConfig::disabled()))
         .unwrap();
-    let stream = dropped.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let stream = dropped.execute_sql(&cpu_ctx, "SELECT bit_xor(v) FROM cpu_rows").await.unwrap();
     drop(stream);
     let report = dropped.completion().await;
     assert!(matches!(report.outcome, AttemptOutcome::Dropped));
@@ -613,7 +613,7 @@ async fn abandoned_reports_are_best_effort_delivery_loss_only() {
     let first = backend.begin_attempt(AttemptOptions::default()).unwrap();
     let first_id = first.attempt_id();
     drop(first.completion());
-    let mut stream = first.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let mut stream = first.execute_sql(&cpu_ctx, "SELECT bit_xor(v) FROM cpu_rows").await.unwrap();
     while let Some(batch) = stream.next().await {
         batch.unwrap();
     }
@@ -631,7 +631,7 @@ async fn abandoned_reports_are_best_effort_delivery_loss_only() {
     for _ in 0..2 {
         let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
         drop(attempt.completion());
-        let mut stream = attempt.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+        let mut stream = attempt.execute_sql(&cpu_ctx, "SELECT bit_xor(v) FROM cpu_rows").await.unwrap();
         while let Some(batch) = stream.next().await {
             batch.unwrap();
         }
@@ -652,7 +652,7 @@ async fn close_before_planning_seals_backend_closing_without_admission() {
 
     assert!(backend.close(), "the close signal wins after the attempt starts");
     let error = attempt
-        .plan_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows")
+        .plan_sql(&cpu_ctx, "SELECT bit_xor(v) FROM cpu_rows")
         .await
         .expect_err("a pre-planning attempt cannot create a plan after close");
     let algeon_error = DataFusionErrorExt::find_algeon_error(&error).expect("structured close error");
@@ -680,10 +680,8 @@ async fn close_during_cpu_result_drain_times_out_then_recovers_after_one_report(
     let cpu_ctx = cpu_only_context(&backend);
     let attempt = backend.begin_attempt(AttemptOptions::default()).expect("attempt begins before close");
     let completion = attempt.completion();
-    let mut stream = attempt
-        .execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows")
-        .await
-        .expect("CPU result stream starts");
+    let mut stream =
+        attempt.execute_sql(&cpu_ctx, "SELECT bit_xor(v) FROM cpu_rows").await.expect("CPU result stream starts");
 
     assert!(backend.close(), "the result drain starts before backend close");
     let timeout = backend
@@ -743,7 +741,7 @@ async fn cancellation_before_execute_and_mid_drain_are_cooperative() {
     let cpu_ctx = cpu_only_context(&backend);
     // Cancellation before execution starts records no physical start boundary.
     let planned = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let plan = planned.plan_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let plan = planned.plan_sql(&cpu_ctx, "SELECT bit_xor(v) FROM cpu_rows").await.unwrap();
     planned.cancellation().cancel();
     let _error = match planned.execute_physical_plan(plan, &cpu_ctx) {
         Ok(_) => panic!("a cancelled attempt must not execute"),
@@ -756,7 +754,7 @@ async fn cancellation_before_execute_and_mid_drain_are_cooperative() {
 
     // Cancellation during CPU result drain terminalizes the attempt.
     let draining = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let mut stream = draining.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let mut stream = draining.execute_sql(&cpu_ctx, "SELECT bit_xor(v) FROM cpu_rows").await.unwrap();
     draining.cancellation().cancel();
     let cancellation = stream.next().await.expect("cancellation produces one terminal stream item");
     assert!(cancellation.is_err(), "the drain surfaces the cancellation");
@@ -771,7 +769,7 @@ async fn cancellation_before_execute_and_mid_drain_are_cooperative() {
     // cancelled and records `Cancelled`, so a client drop cannot overwrite it
     // with `Dropped`.
     let cancelled_then_dropped = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let stream = cancelled_then_dropped.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let stream = cancelled_then_dropped.execute_sql(&cpu_ctx, "SELECT bit_xor(v) FROM cpu_rows").await.unwrap();
     cancelled_then_dropped.cancellation().cancel();
     drop(stream);
     let report = cancelled_then_dropped.completion().await;
@@ -784,7 +782,7 @@ async fn dataframe_invocation_and_partial_drain_drop_terminalize() {
     // The DataFrame path has the same lifecycle coverage through the explicit adapter.
     let ctx = cpu_only_context(&backend);
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let df = ctx.sql("SELECT approx_distinct(v) FROM cpu_rows").await.expect("aggregate dataframe");
+    let df = ctx.sql("SELECT bit_xor(v) FROM cpu_rows").await.expect("aggregate dataframe");
     let mut stream = attempt.execute_dataframe(df).await.unwrap();
     while let Some(batch) = stream.next().await {
         batch.unwrap();
@@ -796,7 +794,7 @@ async fn dataframe_invocation_and_partial_drain_drop_terminalize() {
 
     // Dropping after a partial drain terminalizes as dropped exactly once.
     let partial = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let mut stream = partial.execute_sql(&ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let mut stream = partial.execute_sql(&ctx, "SELECT bit_xor(v) FROM cpu_rows").await.unwrap();
     let first = stream.next().await;
     assert!(matches!(first, Some(Ok(_)) | None));
     drop(stream);
@@ -814,7 +812,7 @@ async fn deadline_expiry_cancels_planning_and_drain_with_typed_reason() {
             AttemptOptions::default().with_deadline(std::time::Instant::now() - std::time::Duration::from_millis(1)),
         )
         .unwrap();
-    let error = expired.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap_err();
+    let error = expired.execute_sql(&cpu_ctx, "SELECT bit_xor(v) FROM cpu_rows").await.unwrap_err();
     let algeon_error = DataFusionErrorExt::find_algeon_error(&error).expect("typed error");
     assert_eq!(algeon_error.fact_value("reason"), Some("deadline_expired"));
     let report = expired.completion().await;
@@ -832,7 +830,7 @@ async fn deadline_expiry_cancels_planning_and_drain_with_typed_reason() {
             AttemptOptions::default().with_deadline(std::time::Instant::now() + std::time::Duration::from_millis(500)),
         )
         .unwrap();
-    let mut stream = draining.execute_sql(&cpu_ctx, "SELECT approx_distinct(v) FROM cpu_rows").await.unwrap();
+    let mut stream = draining.execute_sql(&cpu_ctx, "SELECT bit_xor(v) FROM cpu_rows").await.unwrap();
     sleep(std::time::Duration::from_millis(700)).await;
     let mut saw_error = false;
     while let Some(batch) = stream.next().await {
@@ -1074,10 +1072,10 @@ fn native_fragments(plan: &dyn ExecutionPlan) -> usize {
         + plan.children().into_iter().map(|child| native_fragments(child.as_ref())).sum::<usize>()
 }
 
-/// Each union branch keeps its `approx_distinct` on DataFusion over a native
+/// Each union branch keeps its `bit_xor` on DataFusion over a native
 /// fragment of the filtered scan.
-const TWO_FRAGMENT_SQL: &str = "SELECT approx_distinct(v) AS d FROM native_rows WHERE v > 15 \
-                                UNION ALL SELECT approx_distinct(v) AS d FROM native_rows WHERE v < 35";
+const TWO_FRAGMENT_SQL: &str = "SELECT bit_xor(v) AS d FROM native_rows WHERE v > 15 \
+                                UNION ALL SELECT bit_xor(v) AS d FROM native_rows WHERE v < 35";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_fragments_under_datafusion_operators_share_the_attempts_one_grant() {

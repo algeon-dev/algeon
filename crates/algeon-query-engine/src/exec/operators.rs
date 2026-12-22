@@ -25,12 +25,12 @@ use query_planning::{
 
 use super::{
     AggregateExpr, AggregateFunction, AggregateNode, AggregateSpec, ArrowDataType, AvgStateAliases, BinaryOp,
-    BudgetedExecutionOutcome, CaseWhen, CudfAggSpec, CudfScalar, CudfShiftSpec, CudfSortOptions, DataFrame,
-    DropDuplicatesOptions, DuplicateKeepOption, Exec, ExecutionBudgetRequest, ExecutionBudgetToken, ExecutionContext,
-    ExecutionMetrics, Expr, Field, FilterNode, GpuDataFrame, GpuResultHandle, GroupByAgg, GroupByOptions, LimitNode,
-    LimitSpec, LiteralValue, LoweredAggregate, NodeId, ProjectionNode, QueryError, QueryErrorCode, RecordBatch,
-    ReduceAgg, Result, ScanAgg, Schema, WindowFrame, WindowNode, aggregate_expr_is_exact_nunique,
-    aggregate_spec_has_avg, aggregate_spec_has_distinct, aggregate_spec_has_filters,
+    BudgetedExecutionOutcome, BudgetedOutput, CaseWhen, CudfAggSpec, CudfScalar, CudfShiftSpec, CudfSortOptions,
+    DataFrame, DropDuplicatesOptions, DuplicateKeepOption, Exec, ExecutionBudgetRequest, ExecutionBudgetToken,
+    ExecutionContext, ExecutionMetrics, Expr, Field, FilterNode, GpuDataFrame, GpuResultHandle, GroupByAgg,
+    GroupByOptions, LimitNode, LimitSpec, LiteralValue, LoweredAggregate, NodeId, ProjectionNode, QueryError,
+    QueryErrorCode, RecordBatch, ReduceAgg, Result, ScanAgg, Schema, WindowFrame, WindowNode,
+    aggregate_expr_is_exact_nunique, aggregate_spec_has_avg, aggregate_spec_has_distinct, aggregate_spec_has_filters,
     aggregate_spec_has_floating_statistical_aggregate, col, cudf_dtype_from_arrow_type, cudf_query_error,
     cudf_unsupported_type_error, datafusion_order_columns, global_count_star_expr, global_valid_count_state_alias,
     is_supported_arrow_implicit_cast, limit_slice, lit, lit_null, lower_aggregate_function, lower_aggregate_spec_keys,
@@ -47,7 +47,8 @@ mod projection;
 mod window_frame;
 pub(super) use aggregate::{
     PartialAggregateInputEvidence, execute_aggregate, execute_aggregate_with_budget_for_node,
-    execute_datafusion_exact_host_aggregate_batch, execute_gpu_native_statistical_final_merge_with_budget,
+    execute_datafusion_exact_host_aggregate_batch, execute_global_whole_group_aggregates,
+    execute_gpu_native_statistical_final_merge_with_budget,
     execute_gpu_native_statistical_partial_aggregate_with_budget, execute_groupby_aggregate_with_budget_observed,
     execute_partial_aggregate_with_budget, materialize_datafusion_exact_host_aggregate_input,
     prepare_aggregate_input_frame, prepare_datafusion_exact_host_aggregate_input_frame,

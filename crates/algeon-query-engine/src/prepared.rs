@@ -27,7 +27,7 @@ use crate::{
 mod aggregate;
 
 pub(crate) use aggregate::{
-    LoweredAggregate, lower_aggregate_function, lower_aggregate_spec, lower_aggregate_spec_keys,
+    LoweredAggregate, grouped_aggregate_output_names, lower_aggregate_function, lower_aggregate_spec_keys,
     lower_avg_state_aggregations, lower_final_aggregate_spec, lower_partial_aggregate_spec,
     lower_single_stage_grouped_aggregate_spec,
 };
