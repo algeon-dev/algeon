@@ -766,6 +766,7 @@ pub algeon::error::ErrorCode::SourceObjectNotFound
 pub algeon::error::ErrorCode::SourceTemporaryFailure
 pub algeon::error::ErrorCode::SourceUnauthenticated
 pub algeon::error::ErrorCode::SqlParse
+pub algeon::error::ErrorCode::StatementNotPermitted
 pub algeon::error::ErrorCode::UnsupportedExpression
 pub algeon::error::ErrorCode::UnsupportedOperator
 pub algeon::error::ErrorCode::UnsupportedTableFeature
@@ -2078,6 +2079,7 @@ impl algeon::server::OtlpMetricsExporter
 pub async fn algeon::server::OtlpMetricsExporter::export(&self) -> algeon::server::Result<()>
 pub fn algeon::server::OtlpMetricsExporter::new(&str, &str, &str, impl core::ops::function::Fn() -> query_runtime::runtime::backend_metrics::BackendMetricsSnapshot + core::marker::Send + core::marker::Sync + 'static) -> algeon::server::Result<Self>
 pub struct algeon::server::ServerConfig
+pub algeon::server::ServerConfig::allow_client_ddl: bool
 pub algeon::server::ServerConfig::auth: algeon::server::AuthConfig
 pub algeon::server::ServerConfig::bind_addr: core::net::socket_addr::SocketAddr
 pub algeon::server::ServerConfig::cugraph: core::option::Option<algeon::server::CugraphServerConfig>
@@ -2262,6 +2264,7 @@ pub algeon::ErrorCode::SourceObjectNotFound
 pub algeon::ErrorCode::SourceTemporaryFailure
 pub algeon::ErrorCode::SourceUnauthenticated
 pub algeon::ErrorCode::SqlParse
+pub algeon::ErrorCode::StatementNotPermitted
 pub algeon::ErrorCode::UnsupportedExpression
 pub algeon::ErrorCode::UnsupportedOperator
 pub algeon::ErrorCode::UnsupportedTableFeature

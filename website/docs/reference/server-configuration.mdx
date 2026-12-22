@@ -48,6 +48,7 @@ statement_ticket_ttl_secs = 300                 # ALGEON_SERVER_STATEMENT_TICKET
 http2_keepalive_interval_secs = 30              # ALGEON_SERVER_HTTP2_KEEPALIVE_INTERVAL_SECS
 http2_keepalive_timeout_secs = 10               # ALGEON_SERVER_HTTP2_KEEPALIVE_TIMEOUT_SECS
 # init_sql = "/etc/algeon/init.sql"             # ALGEON_SERVER_INIT_SQL
+allow_client_ddl = true                         # ALGEON_SERVER_ALLOW_CLIENT_DDL
 metadata_cache_limit_bytes = 1073741824         # ALGEON_SERVER_METADATA_CACHE_LIMIT_BYTES
 
 [admission]
@@ -144,6 +145,7 @@ The commented byte values in `[[admission.device_profiles]]` and
 | `http2_keepalive_interval_secs` | `30` | Seconds without inbound HTTP/2 traffic before a keepalive ping |
 | `http2_keepalive_timeout_secs` | `10` | Seconds to acknowledge a ping before the connection closes |
 | `init_sql` | unset | SQL file of DDL statements run at startup ([Startup SQL](#startup-sql)) |
+| `allow_client_ddl` | `true` | Whether Flight SQL clients may run DDL ([Client DDL](#client-ddl)) |
 | `metadata_cache_limit_bytes` | `1073741824` (1 GiB) | Host-memory limit of the session's DataFusion file metadata cache for Parquet footers |
 
 `bind` takes an IP socket address such as `127.0.0.1:50051` or
@@ -593,6 +595,16 @@ CREATE VIEW recent_lineitem AS SELECT * FROM lineitem WHERE l_shipdate >= DATE '
   SQL resolve against the server's working directory.
 - Objects created here share the server-wide namespace with client DDL.
 
+## Client DDL {/* #client-ddl */}
+
+With `allow_client_ddl = false`, the server refuses every DDL statement that a
+Flight SQL client sends as a query, an update or a prepared statement. The
+statement fails with `statement_not_permitted` and gRPC `PERMISSION_DENIED`
+before it changes the catalog. The setting applies to every user.
+
+Tables from [`init_sql`](#startup-sql), [`[data] root`](#data-root) and
+[`[[iceberg.catalogs]]`](#iceberg-catalogs) are registered as before.
+
 ## Command line {/* #command-line */}
 
 ```text
@@ -621,6 +633,7 @@ value carries its source, and log lines go to stderr:
 ```text
 $ ALGEON_SERVER_NATIVE_EXECUTION_MODE=native_preferred target/release/algeon_server --check-config
 # Effective Algeon server configuration. Config file: none
+allow_client_ddl = true  # source: default
 bind = "127.0.0.1:50051"  # source: default
 http2_keepalive_interval_secs = 30  # source: default
 http2_keepalive_timeout_secs = 10  # source: default

@@ -353,7 +353,10 @@ impl DatafusionAlgeonFlightSqlService {
             planning_lease.finish_captured("planning", &status, captured);
             return Err(status);
         }
-        if let Err(error) = verify_flight_info_plan(&logical_plan, ticket_kind) {
+        let plan_verdict = self
+            .verify_client_ddl(&logical_plan, ticket_kind.create_logical_plan_operation())
+            .and_then(|()| verify_flight_info_plan(&logical_plan, ticket_kind));
+        if let Err(error) = plan_verdict {
             if let Some(attempt) = attempt.as_ref() {
                 attempt.planning_failed_adapter(&error);
             }

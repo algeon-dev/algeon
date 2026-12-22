@@ -206,20 +206,16 @@ impl PreparedStatementLimit {
 
 impl DatafusionAlgeonFlightSqlService {
     pub(super) fn verify_prepared_statement_plan(&self, plan: &LogicalPlan) -> Result<()> {
+        const OPERATION: &str = "algeon_datafusion.server.flight.do_action_create_prepared_statement.verify_plan";
+        self.verify_client_ddl(plan, OPERATION)?;
         match plan {
-            LogicalPlan::Ddl(ddl) => verify_update_ddl(
-                ddl,
-                "algeon_datafusion.server.flight.do_action_create_prepared_statement.verify_plan",
-            ),
+            LogicalPlan::Ddl(ddl) => verify_update_ddl(ddl, OPERATION),
             LogicalPlan::Dml(_) | LogicalPlan::Copy(_) => Err(Error::new(
                 ErrorCode::UnsupportedOperator,
-                "algeon_datafusion.server.flight.do_action_create_prepared_statement.verify_plan",
+                OPERATION,
                 "Flight SQL prepared DML and COPY statements are not supported",
             )),
-            LogicalPlan::Statement(statement) => verify_sql_statement_namespace(
-                statement,
-                "algeon_datafusion.server.flight.do_action_create_prepared_statement.verify_plan",
-            ),
+            LogicalPlan::Statement(statement) => verify_sql_statement_namespace(statement, OPERATION),
             _ => Ok(()),
         }
     }

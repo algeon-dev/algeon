@@ -89,6 +89,9 @@ error_codes! {
     /// An embedded attempt that passes its own deadline reports
     /// [`Self::Cancelled`] with the fact `reason=deadline_expired`.
     QueryTimeout => "query_timeout", Cancelled, Permanent;
+    /// The server configuration does not permit this kind of statement, such
+    /// as client DDL with `allow_client_ddl = false`.
+    StatementNotPermitted => "statement_not_permitted", PermissionDenied, Permanent;
     /// SQL text could not be parsed.
     SqlParse => "sql_parse", InvalidInput, Permanent;
     /// The server request envelope or handle was invalid for the operation.

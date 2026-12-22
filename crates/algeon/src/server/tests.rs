@@ -66,6 +66,7 @@ fn base_config() -> ServerConfig {
         data_root: None,
         tls: None,
         init_sql: None,
+        allow_client_ddl: true,
         metadata_cache_limit_bytes: RECOMMENDED_METADATA_CACHE_LIMIT_BYTES,
         iceberg_catalogs: Vec::new(),
     }

@@ -34,7 +34,10 @@ Applications embedding Flight SQL use `algeon::server`.
   proxy. Restrict direct access to a plaintext listener behind a proxy.
   The server permits plaintext non-loopback binds.
 - Every user shares the [catalog](./flight-sql-server.mdx#shared-catalog).
-  Prefixes help avoid accidental replacement. For separate trust domains
+  Prefixes help avoid accidental replacement. To fix the catalog at startup,
+  register tables with `init_sql` or `[data] root` and
+  [refuse client DDL](../reference/server-configuration.mdx#client-ddl).
+  For separate trust domains
   isolate the services, data permissions and GPU ownership. Basic credentials
   alone provide no per-table isolation.
 - Check [device grants and queue limits](./memory-and-concurrency.mdx).

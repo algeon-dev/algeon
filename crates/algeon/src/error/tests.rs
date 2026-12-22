@@ -689,6 +689,7 @@ fn adapter_and_native_boundaries_agree_on_cudf_allocation_attribution() {
 const ADAPTER_STATUS_CASES: &[(ErrorCode, ErrorStatus)] = &[
     (ErrorCode::Cancelled, ErrorStatus::Permanent),
     (ErrorCode::QueryTimeout, ErrorStatus::Permanent),
+    (ErrorCode::StatementNotPermitted, ErrorStatus::Permanent),
     (ErrorCode::SqlParse, ErrorStatus::Permanent),
     (ErrorCode::InvalidRequest, ErrorStatus::Permanent),
     (ErrorCode::InvalidConfiguration, ErrorStatus::Permanent),

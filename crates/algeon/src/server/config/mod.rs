@@ -166,6 +166,11 @@ pub struct ServerConfig {
     ///
     /// [`FlightSqlServerBuilder::build`]: crate::server::FlightSqlServerBuilder::build
     pub init_sql: Option<PathBuf>,
+    /// Whether Flight SQL clients may run DDL, from `allow_client_ddl`.
+    /// Defaults to `true`. With `false`, client DDL fails with
+    /// `statement_not_permitted` and gRPC `PERMISSION_DENIED`, while
+    /// [`Self::init_sql`] and [`Self::data_root`] still register tables.
+    pub allow_client_ddl: bool,
     /// Limit, in bytes of host memory, of the DataFusion file metadata cache
     /// in the server's session, from `metadata_cache_limit_bytes`. The cache
     /// is charged for decoded Parquet footers; a footer larger than the limit
@@ -273,6 +278,7 @@ impl ServerConfig {
             data_root,
             tls,
             init_sql,
+            allow_client_ddl: file.allow_client_ddl.unwrap_or(true),
             metadata_cache_limit_bytes,
             iceberg_catalogs,
         };

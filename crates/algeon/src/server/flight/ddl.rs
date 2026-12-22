@@ -166,7 +166,9 @@ impl DatafusionAlgeonFlightSqlService {
                 coordinator_terminal.wait_finished().await;
                 return Err(status);
             }
-            if let Err(error) = verify_update_plan(&plan) {
+            let plan_verdict =
+                self.verify_client_ddl(&plan, statement_kind.sql_operation()).and_then(|()| verify_update_plan(&plan));
+            if let Err(error) = plan_verdict {
                 if let Some(attempt) = attempt.as_ref() {
                     attempt.planning_failed_adapter(&error);
                 }

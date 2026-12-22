@@ -8,14 +8,16 @@ use arrow::record_batch::RecordBatch;
 use datafusion::execution::SessionStateBuilder;
 
 use super::{
-    AuthInterceptor, CancellationToken, CommandGetTables, DataFusionError, DataFusionErrorExt, ErrorLogDiagnostics,
-    FailedStatement, GetTablesBuilder, GetTablesPrefilters, Owner, PreparedStatementStore, QueryAdmission,
-    QueryCancellation, QueryCoordinator, QueryCoordinatorConfig, QueryOwnership, QueryPlanningLease, Request,
-    RuntimeObservationConfig, Schema, SessionContext, Status, adapter_error_status,
-    arrow_flight_error_to_status_for_operation, datafusion_error_to_status_for_operation, table_type_to_flight_sql,
+    AuthInterceptor, CancellationToken, CommandGetTables, DataFusionError, DataFusionErrorExt, Error, ErrorCode,
+    ErrorLogDiagnostics, FailedStatement, GetTablesBuilder, GetTablesPrefilters, LogicalPlan, Owner,
+    PreparedStatementStore, QueryAdmission, QueryCancellation, QueryCoordinator, QueryCoordinatorConfig,
+    QueryOwnership, QueryPlanningLease, Request, RuntimeObservationConfig, Schema, SessionContext, Status,
+    adapter_error_status, arrow_flight_error_to_status_for_operation, datafusion_error_to_status_for_operation,
+    table_type_to_flight_sql,
 };
 use crate::server::{
     TableListRefresher,
+    adapter_error::Result as AdapterResult,
     config::{ServerConfig, ServerObservabilityConfig},
     io_lifecycle::ServerIoLifecycle,
 };
@@ -50,6 +52,7 @@ pub struct DatafusionAlgeonFlightSqlService {
     /// Longest time from `DoGet`, or from `DoPut` for an update, until the
     /// statement finishes. `None` sets no limit.
     query_timeout: Option<Duration>,
+    allow_client_ddl: bool,
     /// Parent token that every per-statement token is derived from. Cancelled
     /// by [`crate::server::serve`] on SIGINT/SIGTERM so statements already
     /// registered for execution and tickets still waiting for `DoGet` see
@@ -163,6 +166,7 @@ impl DatafusionAlgeonFlightSqlService {
             ownership: Arc::default(),
             statement_ticket_ttl,
             query_timeout: None,
+            allow_client_ddl: true,
             shutdown_token: CancellationToken::new(),
             auth,
             table_list_refresher: None,
@@ -185,6 +189,7 @@ impl DatafusionAlgeonFlightSqlService {
             active_logical_capture_budget_bytes,
         ));
         self.query_timeout = config.query_timeout;
+        self.allow_client_ddl = config.allow_client_ddl;
         self
     }
 
@@ -192,6 +197,19 @@ impl DatafusionAlgeonFlightSqlService {
     /// the end of the monotonic clock sets none.
     pub(super) fn query_deadline(&self) -> Option<Instant> {
         self.query_timeout.and_then(|timeout| Instant::now().checked_add(timeout))
+    }
+
+    /// Refuses DDL when the server does not allow it from clients. `init_sql`
+    /// runs its DDL before the service exists and does not pass here.
+    pub(super) fn verify_client_ddl(&self, plan: &LogicalPlan, operation: &'static str) -> AdapterResult<()> {
+        if self.allow_client_ddl || !matches!(plan, LogicalPlan::Ddl(_)) {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::StatementNotPermitted,
+            operation,
+            "this server does not allow DDL from clients (allow_client_ddl = false)",
+        ))
     }
 
     /// Validate the bearer token on a Flight request and resolve the caller to
