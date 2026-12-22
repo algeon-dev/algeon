@@ -21,7 +21,7 @@ typed allocation error if device memory runs out.
 | Sources | Local and S3 object-store Parquet. Projected columns, row-group selection, partition columns, reader predicates and scan limits when their contracts are supported. |
 | Row operations | Filters, projections, stable or unstable sorts, `LIMIT`/`OFFSET`, and schema-compatible `UNION ALL`. A merge of sorted partitions lowers as one sort by its keys, and a `UNION ALL` that DataFusion plans as `InterleaveExec` lowers as a union. A distinct `UNION` and `SELECT DISTINCT` are grouped aggregates. |
 | Aggregation | Global and grouped aggregation, admitted grouping sets, aggregate filters, and partial/final state when the state is explicitly modeled. |
-| Windows | `rank`, `row_number`, `lag`, `lead`, whole-partition aggregate windows, and cumulative `sum`/`min`/`max` over `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`. `rank`, `lag` and `lead` require `ORDER BY`; `row_number` does not. An empty `OVER ()` aggregates the whole input as one partition. |
+| Windows | `rank`, `dense_rank`, `row_number`, `lag`, `lead`, and aggregates over the [frames below](#windows). `rank`, `dense_rank`, `lag` and `lead` require `ORDER BY`; `row_number` does not. |
 | Joins | Equi joins and admitted residual or keyless forms for inner, outer, semi, anti, mark and cross joins. Build side, output projection, key types and residual expressions can narrow an otherwise supported join kind. |
 | Graph, vector, ML | UDTFs are separate GPU execution domains. See the [cuGraph](../cugraph/overview.mdx), [cuVS](../cuvs/overview.mdx) and [cuML](../cuml/overview.mdx) SQL APIs. |
 
@@ -132,6 +132,30 @@ other distinct aggregates and ordered aggregate arguments are not.
   fewer supported key and aggregate types. See
   `statistical_aggregate_execution_mode` in
   [configuration](./server-configuration.mdx).
+
+## Windows
+
+| Frame | Aggregates |
+| --- | --- |
+| The whole partition: no `ORDER BY`, or `BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | The aggregates above, without `DISTINCT` |
+| `ORDER BY` without a frame, or `RANGE UNBOUNDED PRECEDING` | `sum`, `min`, `max`, `count`, `avg` |
+| `ROWS UNBOUNDED PRECEDING` | `sum`, `min`, `max`, `count`, `avg` |
+| `ROWS` between two finite bounds, such as `ROWS 6 PRECEDING` | `sum`, `min`, `max`, `count`, `avg`; no string `min` or `max` |
+
+An empty `OVER ()` aggregates the whole input as one partition. With `ORDER BY`
+and no frame, SQL ends the frame at the last row with equal order keys, so such
+rows share one result.
+
+Other frames, `FILTER` on a window aggregate and `IGNORE NULLS` stay on
+DataFusion.
+
+- A `ROWS` frame between finite bounds reads its rows again for each output
+  row, so its cost grows with the frame length.
+- For a floating `sum` or `avg` over such a frame, DataFusion subtracts the rows
+  that leave the frame. After a `NaN` or an infinity it keeps returning `NaN`,
+  while the GPU result depends only on the rows in the frame.
+- The GPU treats `-0.0` and `0.0` as equal order keys. DataFusion orders `-0.0`
+  first.
 
 ## Sources
 

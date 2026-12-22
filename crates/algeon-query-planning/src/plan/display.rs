@@ -502,6 +502,7 @@ fn format_window_functions(functions: &[super::WindowFunction]) -> String {
                     format!("{function:?}({expr}) {frame:?} AS {}", output.name())
                 },
                 super::WindowFunction::Rank { output } => format!("RANK() AS {}", output.name()),
+                super::WindowFunction::DenseRank { output } => format!("DENSE_RANK() AS {}", output.name()),
                 super::WindowFunction::RowNumber { output } => {
                     format!("ROW_NUMBER()::{:?} AS {}", output.data_type(), output.name())
                 },

@@ -1089,6 +1089,7 @@ fn format_window_functions_spaced(functions: &[WindowFunction]) -> String {
                     format!("{function:?}({expr}) {frame:?} AS {}", output.name())
                 },
                 WindowFunction::Rank { output } => format!("RANK() AS {}", output.name()),
+                WindowFunction::DenseRank { output } => format!("DENSE_RANK() AS {}", output.name()),
                 WindowFunction::RowNumber { output } => {
                     format!("ROW_NUMBER()::{:?} AS {}", output.data_type(), output.name())
                 },

@@ -19,6 +19,7 @@ use crate::{
         groupby::{GroupByScanRequest, NullPolicy, groupby_scan_sorted},
         join::MergeOptions,
         reduction::ScanAgg,
+        rolling::{RollingAgg, RollingWindow, grouped_rolling_window},
         sorting::{self, SortOptions},
         stream_compaction::{self, DuplicateKeepOption, StreamCompactionExecution},
     },
@@ -503,18 +504,7 @@ impl FrameOps<'_> {
         S: AsRef<str>,
     {
         let operation = "dataframe::group_scan_sorted";
-        let columns = &self.df.columns;
-        let keys: SmallVec<[String; SORT_KEY_INLINE_CAPACITY]> =
-            keys.into_iter().map(|key| key.as_ref().to_string()).collect();
-        require_non_empty_group_keys(keys.len(), operation)?;
-
-        let key_refs: SmallVec<[&str; SORT_KEY_INLINE_CAPACITY]> = keys.iter().map(|key| key.as_str()).collect();
-        let key_indices = resolve_column_names(columns, &key_refs, operation)?;
-        let value_indices = resolve_column_names(columns, &[value], operation)?;
-        let value_column = columns.get_index(value_indices[0]).expect("resolved scan value index remains valid");
-
-        let keys_table = build_borrowed_table_view_from_columns(columns, &key_indices)?;
-        let value_view = value_column.1.view()?;
+        let (keys_table, value_view) = self.sorted_group_views(keys, value, operation)?;
         let aggregations = [agg];
         let requests = [GroupByScanRequest { values: &value_view, aggregations: &aggregations }];
         let mut output = groupby_scan_sorted(&keys_table, &requests, NullPolicy::Include, self.ctx)?;
@@ -523,6 +513,54 @@ impl FrameOps<'_> {
                 .with_detail("requested_aggregations", "1")
         })?;
         Series::from_column(result)
+    }
+
+    /// Aggregate `value` over a row window around each row, within its group.
+    ///
+    /// Rows with equal `keys` must be adjacent and in the window order. The
+    /// returned series is row-aligned to this frame. Null values are skipped,
+    /// and a window without a non-null value is null. [`RollingAgg::Count`] is
+    /// null only for a window without rows.
+    ///
+    /// A window bounded on one side or both reads its rows again for each
+    /// output row, so the work grows with the window length. A window
+    /// unbounded on both sides aggregates each group once.
+    pub fn group_rolling_sorted<I, S>(
+        &self,
+        keys: I,
+        value: &str,
+        window: RollingWindow,
+        agg: RollingAgg,
+    ) -> Result<Series>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let operation = "dataframe::group_rolling_sorted";
+        let (keys_table, value_view) = self.sorted_group_views(keys, value, operation)?;
+        Series::from_column(grouped_rolling_window(&keys_table, &value_view, window, agg, self.ctx)?)
+    }
+
+    fn sorted_group_views<I, S>(
+        &self,
+        keys: I,
+        value: &str,
+        operation: &'static str,
+    ) -> Result<(TableView<'_>, ColumnView<'_>)>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let columns = &self.df.columns;
+        let keys: SmallVec<[String; SORT_KEY_INLINE_CAPACITY]> =
+            keys.into_iter().map(|key| key.as_ref().to_string()).collect();
+        require_non_empty_group_keys(keys.len(), operation)?;
+
+        let key_refs: SmallVec<[&str; SORT_KEY_INLINE_CAPACITY]> = keys.iter().map(|key| key.as_str()).collect();
+        let key_indices = resolve_column_names(columns, &key_refs, operation)?;
+        let value_indices = resolve_column_names(columns, &[value], operation)?;
+        let value_column = columns.get_index(value_indices[0]).expect("resolved value index remains valid");
+        Ok((build_borrowed_table_view_from_columns(columns, &key_indices)?, value_column.1.view()?))
     }
 }
 

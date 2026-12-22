@@ -92,8 +92,8 @@ contains `kind`, `text` and the fields below.
 - An `aggregate_function` defect is the function itself, `DISTINCT`,
   `ORDER BY`, a `FILTER` that differs between stages, an argument count, a
   partial stage, grouping sets, or a partitioned input.
-- A `window_function` defect is the function, a missing `ORDER BY`, a frame, or
-  a non-constant offset or default.
+- A `window_function` defect is the function, a missing `ORDER BY`, a frame,
+  `FILTER`, `IGNORE NULLS`, or a non-constant offset or default.
 - An `expression` subject includes the type it produced where that type is the
   cause.
 - `expression` holds the rejected expression in SQL form without column

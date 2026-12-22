@@ -3,7 +3,7 @@
 //! Each case runs over `t`, which holds NULLs, NaN, ties and boundary values,
 //! and over the empty table `e` with the same schema.
 
-use std::{fs::File, path::Path, sync::Arc, time::Duration};
+use std::{error::Error, fs::File, path::Path, sync::Arc, time::Duration};
 
 use algeon::{
     GpuExecutionMode,
@@ -28,7 +28,7 @@ const ROWS: usize = 240;
 
 /// One value in seven is NULL, at rows that differ per column.
 fn nullable<T>(row: usize, column: usize, value: T) -> Option<T> {
-    ((row * 5 + column * 3) % 7 != 0).then_some(value)
+    (!(row * 5 + column * 3).is_multiple_of(7)).then_some(value)
 }
 
 /// `k` partitions, `o` orders with ties, and the other columns carry values.
@@ -140,7 +140,18 @@ impl Sessions {
     async fn on_gpu(&self, sql: &str) -> Result<Vec<String>, String> {
         let result = self.backend.sql(&self.gpu, sql).collect().await.map_err(|failure| {
             let rule = failure.algeon_error().and_then(|error| error.fact_value("rule")).unwrap_or_default();
-            format!("{failure} {rule}")
+            let blocking = failure
+                .algeon_error()
+                .and_then(|error| error.client_detail())
+                .and_then(|detail| detail.value("blocking_subject"))
+                .unwrap_or_default();
+            let mut text = format!("{failure} {rule} {blocking}");
+            let mut source = failure.source();
+            while let Some(error) = source {
+                text = format!("{text}\n    {error}");
+                source = error.source();
+            }
+            text
         })?;
         Ok(render(&result.batches))
     }
@@ -227,5 +238,88 @@ async fn regexp_replace_runs_natively_only_when_the_pattern_matches_once() {
     let sessions = Sessions::new(GpuExecutionMode::NativePreferred).await;
     let sql = "SELECT DISTINCT s, regexp_replace(s, 'a', 'x') AS r FROM t WHERE s IN ('banana', 'aaa') ORDER BY s";
     assert_eq!(sessions.on_gpu(sql).await.unwrap()[1..], [r#""aaa" "xaa""#, r#""banana" "bxnana""#]);
+    sessions.close().await;
+}
+
+/// Every aggregate over the default `RANGE` frame, the `ROWS` frames and the
+/// whole partition. `o` has ties and NULLs, so a `RANGE` frame ends past the
+/// current row.
+#[tokio::test]
+async fn window_aggregates_match_datafusion_over_every_native_frame() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    let calls = "sum(v) OVER w AS a, count(v) OVER w AS b, count(*) OVER w AS c, avg(v) OVER w AS d, \
+        min(v) OVER w AS e, max(v) OVER w AS f, sum(m) OVER w AS g, avg(m) OVER w AS h, max(m) OVER w AS i, \
+        max(d) OVER w AS j, min(ts) OVER w AS k, max(b) OVER w AS l, sum(o) OVER w AS m, avg(o) OVER w AS n";
+    let windows = [
+        "PARTITION BY k ORDER BY o",
+        "PARTITION BY k ORDER BY o DESC NULLS LAST, b",
+        "ORDER BY s",
+        "PARTITION BY k, b ORDER BY id",
+        "PARTITION BY k ORDER BY o RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+        "PARTITION BY k ORDER BY id ROWS UNBOUNDED PRECEDING",
+        "PARTITION BY k ORDER BY id ROWS 6 PRECEDING",
+        "ORDER BY id DESC ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING",
+        "PARTITION BY k ORDER BY id ROWS BETWEEN 5 PRECEDING AND 2 PRECEDING",
+        "PARTITION BY k ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 4 FOLLOWING",
+        "PARTITION BY k ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW",
+        "PARTITION BY k",
+    ];
+    let cases = windows.map(|window| format!("SELECT id, {calls} FROM {{t}} WINDOW w AS ({window}) ORDER BY id"));
+    sessions.assert_parity(&cases.each_ref().map(String::as_str)).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, min(s) OVER w AS a, max(s) OVER w AS b FROM {t} WINDOW w AS (PARTITION BY k ORDER BY o) ORDER BY id",
+            "SELECT id, min(s) OVER w AS a, max(s) OVER w AS b FROM {t} WINDOW w AS (ORDER BY id ROWS UNBOUNDED PRECEDING) ORDER BY id",
+        ])
+        .await;
+    sessions.close().await;
+}
+
+/// NaN is the largest float: `max` returns it and `min` skips it.
+#[tokio::test]
+async fn window_min_and_max_order_nan_last() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, min(f) OVER w AS a, max(f) OVER w AS b, count(f) OVER w AS c \
+             FROM {t} WINDOW w AS (PARTITION BY k ORDER BY id) ORDER BY id",
+            "SELECT id, min(f) OVER w AS a, max(f) OVER w AS b \
+             FROM {t} WINDOW w AS (PARTITION BY k ORDER BY id ROWS 2 PRECEDING) ORDER BY id",
+            "SELECT id, min(CAST(f AS REAL)) OVER w AS a, max(CAST(f AS REAL)) OVER w AS b \
+             FROM {t} WINDOW w AS (ORDER BY id ROWS UNBOUNDED PRECEDING) ORDER BY id",
+        ])
+        .await;
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn window_functions_run_natively_together_and_reject_what_they_cannot_evaluate() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, dense_rank() OVER (PARTITION BY k ORDER BY o) AS r FROM {t} ORDER BY id",
+            "SELECT id, dense_rank() OVER (ORDER BY s DESC, k) AS r FROM {t} ORDER BY id",
+            "SELECT id, rank() OVER w AS a, dense_rank() OVER w AS b, sum(v) OVER w AS c, count(*) OVER w AS d \
+             FROM {t} WINDOW w AS (PARTITION BY k ORDER BY o DESC) ORDER BY id",
+            "SELECT id, dense_rank() OVER (PARTITION BY k ORDER BY sum(v)) AS r FROM {t} GROUP BY k, id ORDER BY id",
+            "SELECT id, r FROM (SELECT id, dense_rank() OVER (PARTITION BY b ORDER BY o) AS r FROM {t}) \
+             WHERE r <= 3 ORDER BY id",
+        ])
+        .await;
+    for (call, blocked) in [
+        ("sum(v) FILTER (WHERE b) OVER (PARTITION BY k)", "window function sum with a FILTER clause"),
+        ("sum(v) FILTER (WHERE b) OVER (ORDER BY id ROWS 2 PRECEDING)", "window function sum with a FILTER clause"),
+        ("lag(v) IGNORE NULLS OVER (ORDER BY id)", "window function lag with IGNORE NULLS"),
+        ("sum(v) OVER (ORDER BY id RANGE 2 PRECEDING)", "over frame RANGE BETWEEN 2 PRECEDING AND CURRENT ROW"),
+        ("sum(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)", "over frame ROWS"),
+        ("min(s) OVER (ORDER BY id ROWS 2 PRECEDING)", "window function min over frame ROWS"),
+        ("percent_rank() OVER (ORDER BY id)", "window function percent_rank"),
+    ] {
+        let error = sessions.on_gpu(&format!("SELECT {call} AS r FROM t")).await.unwrap_err();
+        assert!(error.contains(blocked), "{call}: {error}");
+    }
     sessions.close().await;
 }

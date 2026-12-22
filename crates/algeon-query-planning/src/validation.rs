@@ -317,11 +317,26 @@ pub(crate) fn check_node(
             }
             for function in &window.spec.functions {
                 match function {
-                    WindowFunction::Aggregate { expr, .. } => {
+                    WindowFunction::Aggregate { function, expr, output, frame } => {
                         let data_type = validate_expr(expr, input.output_schema(), input_available, ctx)?;
                         require_scalar_operator_value(&data_type, "window aggregate input")?;
+                        if !frame.supports_argument(&data_type) {
+                            return Err(QueryError::new(
+                                QueryErrorCode::UnsupportedType,
+                                "query_engine.window.validate",
+                                "window aggregate input type is unsupported over a bounded frame",
+                            )
+                            .with_fact("alias", output.name())
+                            .with_fact("data_type", format!("{data_type:?}")));
+                        }
+                        if *function == AggregateFunction::Avg {
+                            avg_declared_sum_state_type(&data_type, output.data_type())
+                                .map_err(|error| error.with_fact("alias", output.name()))?;
+                        }
                     },
-                    WindowFunction::Rank { .. } | WindowFunction::RowNumber { .. } => {},
+                    WindowFunction::Rank { .. }
+                    | WindowFunction::DenseRank { .. }
+                    | WindowFunction::RowNumber { .. } => {},
                     WindowFunction::LagLead { expr, .. } => {
                         let data_type = validate_expr(expr, input.output_schema(), input_available, ctx)?;
                         require_scalar_operator_value(&data_type, "window LAG / LEAD input")?;
@@ -344,7 +359,9 @@ pub(crate) fn check_node(
                     WindowFunction::LagLead { expr, .. } => {
                         require_expression_capability(validate_column_expr_capability(expr), expr)?;
                     },
-                    WindowFunction::Rank { .. } | WindowFunction::RowNumber { .. } => {},
+                    WindowFunction::Rank { .. }
+                    | WindowFunction::DenseRank { .. }
+                    | WindowFunction::RowNumber { .. } => {},
                 }
             }
         },
@@ -1223,11 +1240,9 @@ fn validate_union_node(
 
 /// Frame, ordering and output-type rules of each window function.
 ///
-/// A whole-partition aggregate is accepted only without `ORDER BY`: with one,
-/// SQL's default frame is `RANGE ... UNBOUNDED PRECEDING AND CURRENT ROW`, a
-/// different result that the IR spells as `RowsUnboundedPrecedingToCurrent`.
-/// Rank, row number and LAG / LEAD read positions in window order and so need
-/// an `ORDER BY`.
+/// Every aggregate frame that depends on the current row needs an `ORDER BY`,
+/// and so do rank, dense rank and LAG / LEAD, which read positions in window
+/// order.
 fn validate_window_capability(window: &WindowNode) -> Result<()> {
     if window.spec.functions.is_empty() {
         return Err(QueryError::new(
@@ -1240,40 +1255,46 @@ fn validate_window_capability(window: &WindowNode) -> Result<()> {
         let field = function.output();
         match function {
             WindowFunction::Aggregate { function, frame, .. } => {
-                match frame {
-                    WindowFrame::WholePartition => {
-                        if !window.spec.order_by.is_empty() {
-                            return Err(QueryError::new(
-                                QueryErrorCode::UnsupportedOperator,
-                                "query_engine.window.validate",
-                                "native whole-partition aggregate windows require no ORDER BY",
-                            ));
-                        }
-                    },
-                    WindowFrame::RowsUnboundedPrecedingToCurrent => {
-                        if window.spec.order_by.is_empty() {
-                            return Err(QueryError::new(
-                                QueryErrorCode::UnsupportedOperator,
-                                "query_engine.window.validate",
-                                "native cumulative aggregate windows require ORDER BY",
-                            ));
-                        }
-                        if !matches!(function, AggregateFunction::Sum | AggregateFunction::Min | AggregateFunction::Max)
-                        {
-                            return Err(QueryError::new(
-                                QueryErrorCode::UnsupportedOperator,
-                                "query_engine.window.validate",
-                                "native cumulative aggregate window function is unsupported",
-                            )
-                            .with_fact("function", format!("{function:?}")));
-                        }
-                    },
+                if *frame != WindowFrame::WholePartition {
+                    if window.spec.order_by.is_empty() {
+                        return Err(QueryError::new(
+                            QueryErrorCode::UnsupportedOperator,
+                            "query_engine.window.validate",
+                            "native aggregate windows over an ordered frame require ORDER BY",
+                        ));
+                    }
+                    if !matches!(
+                        function,
+                        AggregateFunction::Sum
+                            | AggregateFunction::Min
+                            | AggregateFunction::Max
+                            | AggregateFunction::Count
+                            | AggregateFunction::Avg
+                    ) {
+                        return Err(QueryError::new(
+                            QueryErrorCode::UnsupportedOperator,
+                            "query_engine.window.validate",
+                            "native aggregate window function is unsupported over an ordered frame",
+                        )
+                        .with_fact("function", format!("{function:?}")));
+                    }
+                }
+                if let WindowFrame::Rows { start, end } = frame
+                    && (start > end || *start <= i32::MIN + 1)
+                {
+                    return Err(QueryError::new(
+                        QueryErrorCode::InvalidPlan,
+                        "query_engine.window.validate",
+                        "window frame start must not exceed its end or the native offset range",
+                    )
+                    .with_fact("start", start)
+                    .with_fact("end", end));
                 }
                 for expr in &window.spec.partition_by {
                     lower_column_expr(expr, "query_engine.window.validate_partition")?;
                 }
             },
-            WindowFunction::Rank { .. } => {
+            WindowFunction::Rank { .. } | WindowFunction::DenseRank { .. } => {
                 if window.spec.order_by.is_empty() {
                     return Err(QueryError::new(
                         QueryErrorCode::UnsupportedOperator,

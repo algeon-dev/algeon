@@ -1,4 +1,4 @@
-use std::{any::Any, collections::BTreeSet, sync::Arc};
+use std::{any::Any, collections::BTreeSet, fmt::Debug, sync::Arc};
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use cudf::interop::arrow_host::is_supported_arrow_type;
@@ -12,6 +12,7 @@ use datafusion::{
     logical_expr::{WindowFrame, WindowFrameBound, WindowFrameUnits},
     physical_expr::{
         PhysicalExpr,
+        aggregate::AggregateFunctionExpr,
         expressions::{Column, Literal},
         window::{PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr, WindowExpr},
     },
@@ -232,8 +233,8 @@ fn validate_window_exprs(
         for sort_expr in window_expr.order_by() {
             validate_window_value_expr(&sort_expr.expr, input_schema)?;
         }
-        if let Some(plain) = window_expr.as_any().downcast_ref::<PlainAggregateWindowExpr>() {
-            validate_plain_aggregate_window(plain, input_schema)?;
+        if let Some(aggregate) = window_aggregate(window_expr.as_ref()) {
+            validate_aggregate_window(window_expr.as_ref(), aggregate, input_schema)?;
         } else if let Some(standard) = window_expr.as_any().downcast_ref::<StandardWindowExpr>() {
             validate_standard_window(standard, input_schema)?;
         } else {
@@ -243,46 +244,41 @@ fn validate_window_exprs(
     Ok(())
 }
 
-/// The rejection for a window expression that is neither a plain aggregate nor
-/// a standard function. A sliding aggregate window is the one DataFusion plans
-/// for a bounded frame.
+/// The rejection for a window expression that is neither an aggregate nor a
+/// standard function.
 fn unsupported_window_expr(window_expr: &Arc<dyn WindowExpr>) -> LoweringFailure {
-    match window_expr.as_any().downcast_ref::<SlidingAggregateWindowExpr>() {
-        Some(sliding) => window_blocked(
-            CapabilityReason::UnsupportedOperator,
-            sliding.get_aggregate_expr().fun().name(),
-            WindowDefect::UnsupportedFrame(Box::new(WindowFrame::clone(sliding.get_window_frame()))),
-        ),
-        None => {
-            window_blocked(CapabilityReason::UnsupportedOperator, window_expr.name(), WindowDefect::UnsupportedFunction)
-        },
-    }
+    window_blocked(CapabilityReason::UnsupportedOperator, window_expr.name(), WindowDefect::UnsupportedFunction)
 }
 
-fn validate_plain_aggregate_window(
-    plain: &PlainAggregateWindowExpr,
+/// The aggregate of a window expression. DataFusion plans a frame that starts
+/// at `UNBOUNDED PRECEDING` as a plain aggregate window and any other frame as
+/// a sliding one.
+fn window_aggregate(window_expr: &dyn WindowExpr) -> Option<&AggregateFunctionExpr> {
+    let window_expr = window_expr.as_any();
+    window_expr.downcast_ref::<PlainAggregateWindowExpr>().map(PlainAggregateWindowExpr::get_aggregate_expr).or_else(
+        || window_expr.downcast_ref::<SlidingAggregateWindowExpr>().map(SlidingAggregateWindowExpr::get_aggregate_expr),
+    )
+}
+
+/// Whether the derived `Debug` text of `value` ends with `field`, its last
+/// field.
+///
+/// DataFusion keeps the `FILTER` of a window aggregate and the `IGNORE NULLS`
+/// of a window function private. The callers accept a function only when the
+/// text states that the clause is absent, so a changed representation rejects
+/// the function.
+fn last_debug_field_is(value: &dyn Debug, field: &str) -> bool {
+    format!("{value:?}").strip_suffix(" }").is_some_and(|text| text.ends_with(field))
+}
+
+fn validate_aggregate_window(
+    window_expr: &dyn WindowExpr,
+    aggregate: &AggregateFunctionExpr,
     input_schema: &SchemaRef,
 ) -> Result<(), LoweringFailure> {
-    let aggregate = plain.get_aggregate_expr();
     let function = aggregate.fun().name();
-    let frame = plain.get_window_frame();
-    let whole_partition = is_whole_partition_frame(frame);
-    let cumulative = is_rows_unbounded_preceding_to_current_frame(frame);
-    let unsupported_frame = || {
-        window_blocked(
-            CapabilityReason::UnsupportedOperator,
-            function,
-            WindowDefect::UnsupportedFrame(Box::new(WindowFrame::clone(frame))),
-        )
-    };
-    if !whole_partition && !cumulative {
-        return Err(unsupported_frame());
-    }
-    if !plain.order_by().is_empty() && !cumulative {
-        return Err(unsupported_frame());
-    }
-    if plain.order_by().is_empty() && !whole_partition {
-        return Err(unsupported_frame());
+    if !last_debug_field_is(&window_expr, ", filter: None") {
+        return Err(window_blocked(CapabilityReason::UnsupportedOperator, function, WindowDefect::Filter));
     }
     if aggregate.is_distinct() {
         return Err(
@@ -292,16 +288,7 @@ fn validate_plain_aggregate_window(
     if !aggregate.order_bys().is_empty() {
         return Err(aggregate_blocked(CapabilityReason::UnsupportedOperator, function, AggregateDefect::OrderBy).into());
     }
-    // The cumulative kernel is a grouped scan, which exists for these three.
-    let native_function = lower_native_aggregate_function(aggregate.fun())?;
-    if cumulative
-        && !matches!(
-            native_function,
-            NativeAggregateFunction::Sum | NativeAggregateFunction::Min | NativeAggregateFunction::Max
-        )
-    {
-        return Err(unsupported_frame());
-    }
+    let frame = lower_window_frame(window_expr, aggregate)?;
     let expressions = aggregate.expressions();
     let [arg] = expressions.as_slice() else {
         return Err(aggregate_blocked(
@@ -311,7 +298,46 @@ fn validate_plain_aggregate_window(
         )
         .into());
     };
-    validate_window_value_expr(arg, input_schema)
+    validate_window_value_expr(arg, input_schema)?;
+    let data_type = arg.data_type(input_schema.as_ref()).map_err(|_error| CapabilityReason::UnsupportedExpression)?;
+    if frame.supports_argument(&data_type) { Ok(()) } else { Err(unsupported_frame(window_expr, aggregate)) }
+}
+
+fn unsupported_frame(window_expr: &dyn WindowExpr, aggregate: &AggregateFunctionExpr) -> LoweringFailure {
+    window_blocked(
+        CapabilityReason::UnsupportedOperator,
+        aggregate.fun().name(),
+        WindowDefect::UnsupportedFrame(Box::new(WindowFrame::clone(window_expr.get_window_frame()))),
+    )
+}
+
+/// The native frame of an aggregate window, or the rejection of a frame that
+/// has none for this function.
+fn lower_window_frame(
+    window_expr: &dyn WindowExpr,
+    aggregate: &AggregateFunctionExpr,
+) -> Result<NativeWindowFrame, LoweringFailure> {
+    let native_function = lower_native_aggregate_function(aggregate.fun())?;
+    let native_frame =
+        native_window_frame(window_expr.get_window_frame()).ok_or_else(|| unsupported_frame(window_expr, aggregate))?;
+    if native_frame == NativeWindowFrame::WholePartition {
+        return Ok(native_frame);
+    }
+    if window_expr.order_by().is_empty() {
+        return Err(window_blocked(
+            CapabilityReason::UnsupportedOperator,
+            aggregate.fun().name(),
+            WindowDefect::MissingOrderBy,
+        ));
+    }
+    match native_function {
+        NativeAggregateFunction::Sum
+        | NativeAggregateFunction::Min
+        | NativeAggregateFunction::Max
+        | NativeAggregateFunction::Count
+        | NativeAggregateFunction::Avg => Ok(native_frame),
+        _ => Err(unsupported_frame(window_expr, aggregate)),
+    }
 }
 
 /// The SQL function name of a standard window function, such as `rank`.
@@ -323,6 +349,7 @@ fn standard_function_name(standard: &StandardWindowExpr) -> &str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StandardWindowKind {
     Rank,
+    DenseRank,
     RowNumber,
     Lag,
     Lead,
@@ -338,11 +365,20 @@ fn validate_standard_window(standard: &StandardWindowExpr, input_schema: &Schema
         )
     };
     match kind {
-        StandardWindowKind::Rank if standard.order_by().is_empty() => Err(missing_order_by()),
-        StandardWindowKind::Rank | StandardWindowKind::RowNumber => Ok(()),
+        StandardWindowKind::Rank | StandardWindowKind::DenseRank if standard.order_by().is_empty() => {
+            Err(missing_order_by())
+        },
+        StandardWindowKind::Rank | StandardWindowKind::DenseRank | StandardWindowKind::RowNumber => Ok(()),
         StandardWindowKind::Lag | StandardWindowKind::Lead => {
             if standard.order_by().is_empty() {
                 return Err(missing_order_by());
+            }
+            if !last_debug_field_is(standard.get_standard_func_expr(), ", ignore_nulls: false") {
+                return Err(window_blocked(
+                    CapabilityReason::UnsupportedOperator,
+                    standard_function_name(standard),
+                    WindowDefect::IgnoreNulls,
+                ));
             }
             // Parsing the offset and default literals here keeps validation and
             // lowering in sync. A parse failure returns the structured window
@@ -362,10 +398,16 @@ fn standard_window_kind(standard: &StandardWindowExpr) -> Result<StandardWindowK
         .downcast_ref::<WindowUDFExpr>()
         .ok_or_else(|| unsupported_function(standard_function_name(standard)))?;
     let implementation = udf.fun().inner().as_ref() as &dyn Any;
-    // `dense_rank()` and `percent_rank()` are the same `Rank` type with a
-    // private rank kind; only `rank()` has a native kernel.
-    if implementation.downcast_ref::<Rank>().is_some_and(|rank| *rank == Rank::basic()) {
-        Ok(StandardWindowKind::Rank)
+    // `rank()`, `dense_rank()` and `percent_rank()` are one type with a
+    // private rank kind.
+    if let Some(rank) = implementation.downcast_ref::<Rank>() {
+        if *rank == Rank::basic() {
+            Ok(StandardWindowKind::Rank)
+        } else if *rank == Rank::dense_rank() {
+            Ok(StandardWindowKind::DenseRank)
+        } else {
+            Err(unsupported_function(udf.fun().name()))
+        }
     } else if implementation.is::<RowNumber>() {
         Ok(StandardWindowKind::RowNumber)
     } else if let Some(shift) = implementation.downcast_ref::<WindowShift>() {
@@ -555,16 +597,46 @@ fn parse_lag_lead_default(
     }
 }
 
-fn is_whole_partition_frame(frame: &WindowFrame) -> bool {
-    matches!(frame.units, WindowFrameUnits::Rows | WindowFrameUnits::Range)
-        && matches!(&frame.start_bound, WindowFrameBound::Preceding(value) if scalar_is_unbounded(value))
-        && matches!(&frame.end_bound, WindowFrameBound::Following(value) if scalar_is_unbounded(value))
+/// The native form of `frame`, if it has one: the whole partition, the start
+/// of the partition to the current row in `ROWS` or `RANGE` units, or `ROWS`
+/// between two finite offsets.
+fn native_window_frame(frame: &WindowFrame) -> Option<NativeWindowFrame> {
+    let starts_unbounded =
+        matches!(&frame.start_bound, WindowFrameBound::Preceding(value) if scalar_is_unbounded(value));
+    let ends_unbounded = matches!(&frame.end_bound, WindowFrameBound::Following(value) if scalar_is_unbounded(value));
+    let ends_at_current = matches!(frame.end_bound, WindowFrameBound::CurrentRow);
+    match frame.units {
+        WindowFrameUnits::Rows | WindowFrameUnits::Range if starts_unbounded && ends_unbounded => {
+            Some(NativeWindowFrame::WholePartition)
+        },
+        WindowFrameUnits::Rows if starts_unbounded && ends_at_current => {
+            Some(NativeWindowFrame::RowsUnboundedPrecedingToCurrent)
+        },
+        WindowFrameUnits::Range if starts_unbounded && ends_at_current => {
+            Some(NativeWindowFrame::RangeUnboundedPrecedingToCurrent)
+        },
+        WindowFrameUnits::Rows => {
+            let start = row_offset(&frame.start_bound)?;
+            let end = row_offset(&frame.end_bound)?;
+            (start <= end).then_some(NativeWindowFrame::Rows { start, end })
+        },
+        WindowFrameUnits::Range | WindowFrameUnits::Groups => None,
+    }
 }
 
-fn is_rows_unbounded_preceding_to_current_frame(frame: &WindowFrame) -> bool {
-    frame.units == WindowFrameUnits::Rows
-        && matches!(&frame.start_bound, WindowFrameBound::Preceding(value) if scalar_is_unbounded(value))
-        && matches!(frame.end_bound, WindowFrameBound::CurrentRow)
+/// The finite offset of a `ROWS` bound from the current row, negative for a
+/// preceding row. `None` for an unbounded bound and for an offset of
+/// `i32::MAX` rows or more, which libcudf cannot represent.
+fn row_offset(bound: &WindowFrameBound) -> Option<i32> {
+    let offset = |value: &ScalarValue| match value {
+        ScalarValue::UInt64(Some(rows)) => i32::try_from(*rows).ok().filter(|rows| *rows < i32::MAX),
+        _ => None,
+    };
+    match bound {
+        WindowFrameBound::Preceding(value) => offset(value).map(|rows| -rows),
+        WindowFrameBound::CurrentRow => Some(0),
+        WindowFrameBound::Following(value) => offset(value),
+    }
 }
 
 fn scalar_is_unbounded(value: &ScalarValue) -> bool {
@@ -687,8 +759,8 @@ fn window_function_argument(
     window_expr: &dyn WindowExpr,
     input_schema: &SchemaRef,
 ) -> Result<Option<Arc<dyn PhysicalExpr>>, LoweringFailure> {
-    if let Some(plain) = window_expr.as_any().downcast_ref::<PlainAggregateWindowExpr>() {
-        return match plain.get_aggregate_expr().expressions().as_slice() {
+    if let Some(aggregate) = window_aggregate(window_expr) {
+        return match aggregate.expressions().as_slice() {
             [argument] => Ok(Some(Arc::clone(argument))),
             _ => Ok(None),
         };
@@ -785,8 +857,7 @@ fn lower_window_spec(
             .ok_or(CapabilityReason::UnsupportedExpression)?
             .as_ref()
             .clone();
-        if let Some(plain) = window_expr.as_any().downcast_ref::<PlainAggregateWindowExpr>() {
-            let aggregate = plain.get_aggregate_expr();
+        if let Some(aggregate) = window_aggregate(window_expr.as_ref()) {
             let argument_count = aggregate.expressions().len();
             let expr = match &keys.argument {
                 Some(argument) if argument_count == 1 => argument.clone(),
@@ -799,17 +870,7 @@ fn lower_window_spec(
                     .into());
                 },
             };
-            let frame = if is_whole_partition_frame(plain.get_window_frame()) {
-                NativeWindowFrame::WholePartition
-            } else if is_rows_unbounded_preceding_to_current_frame(plain.get_window_frame()) {
-                NativeWindowFrame::RowsUnboundedPrecedingToCurrent
-            } else {
-                return Err(window_blocked(
-                    CapabilityReason::UnsupportedOperator,
-                    aggregate.fun().name(),
-                    WindowDefect::UnsupportedFrame(Box::new(WindowFrame::clone(plain.get_window_frame()))),
-                ));
-            };
+            let frame = lower_window_frame(window_expr.as_ref(), aggregate)?;
             functions.push(NativeWindowFunction::Aggregate {
                 function: lower_native_aggregate_function(aggregate.fun())?,
                 expr,
@@ -820,6 +881,7 @@ fn lower_window_spec(
             let kind = standard_window_kind(standard)?;
             match kind {
                 StandardWindowKind::Rank => functions.push(NativeWindowFunction::Rank { output }),
+                StandardWindowKind::DenseRank => functions.push(NativeWindowFunction::DenseRank { output }),
                 StandardWindowKind::RowNumber => functions.push(NativeWindowFunction::RowNumber { output }),
                 StandardWindowKind::Lag | StandardWindowKind::Lead => {
                     let direction = if kind == StandardWindowKind::Lag {

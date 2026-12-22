@@ -98,10 +98,23 @@ const WINDOW_CASES: &[GpuGapCase] = &[
         id: "window_bounded_sum",
 
         sql: "SELECT id, SUM(payload) OVER (PARTITION BY key ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM bench",
+        expected: ExpectedGpuCoverageOutcome::Selected,
+    },
+    GpuGapCase {
+        id: "window_default_frame_sum",
+        sql: "SELECT id, SUM(payload) OVER (PARTITION BY key ORDER BY id) AS s FROM bench",
+        expected: ExpectedGpuCoverageOutcome::Selected,
+    },
+    GpuGapCase {
+        id: "window_open_ended_sum",
+        sql: "SELECT id, SUM(payload) OVER (PARTITION BY key ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s FROM bench",
         expected: ExpectedGpuCoverageOutcome::NotSupported {
             reason: CapabilityReason::UnsupportedOperator,
-            unsupported_category: "window_frame_rows_1_preceding_to_current_row",
-            blocking: ("window_function", "window function sum over frame ROWS BETWEEN 1 PRECEDING AND CURRENT ROW"),
+            unsupported_category: "window_frame_rows_current_row_to_unbounded_following",
+            blocking: (
+                "window_function",
+                "window function sum over frame ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+            ),
         },
     },
     GpuGapCase {
@@ -114,14 +127,7 @@ const WINDOW_CASES: &[GpuGapCase] = &[
         id: "window_cumulative_count",
 
         sql: "SELECT id, COUNT(payload) OVER (PARTITION BY key ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS c FROM bench",
-        expected: ExpectedGpuCoverageOutcome::NotSupported {
-            reason: CapabilityReason::UnsupportedOperator,
-            unsupported_category: "window_frame_rows_unbounded_preceding_to_current_row",
-            blocking: (
-                "window_function",
-                "window function count over frame ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
-            ),
-        },
+        expected: ExpectedGpuCoverageOutcome::Selected,
     },
     GpuGapCase {
         id: "window_lag_without_order_by",
@@ -137,11 +143,7 @@ const WINDOW_CASES: &[GpuGapCase] = &[
         id: "window_dense_rank",
 
         sql: "SELECT id, DENSE_RANK() OVER (PARTITION BY key ORDER BY payload) AS r FROM bench",
-        expected: ExpectedGpuCoverageOutcome::NotSupported {
-            reason: CapabilityReason::UnsupportedOperator,
-            unsupported_category: "window_function_dense_rank",
-            blocking: ("window_function", "window function dense_rank"),
-        },
+        expected: ExpectedGpuCoverageOutcome::Selected,
     },
 ];
 

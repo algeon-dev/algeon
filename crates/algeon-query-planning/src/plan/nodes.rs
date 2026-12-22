@@ -117,13 +117,13 @@ impl WindowSpec {
     }
 
     /// Whether a function numbers rows by their position in the input: rank
-    /// under an ORDER BY, and row-number under an ORDER BY or a PARTITION BY.
-    /// Positional numbering needs each partition's rows adjacent, in the
-    /// window's order. Cumulative aggregates and LAG/LEAD sort by the window
-    /// keys themselves.
+    /// and dense-rank under an ORDER BY, and row-number under an ORDER BY or a
+    /// PARTITION BY. Positional numbering needs each partition's rows
+    /// adjacent, in the window's order. Aggregates over an ordered frame and
+    /// LAG/LEAD sort by the window keys themselves.
     pub(crate) fn counts_rows_in_input_order(&self) -> bool {
         self.functions.iter().any(|function| match function {
-            WindowFunction::Rank { .. } => !self.order_by.is_empty(),
+            WindowFunction::Rank { .. } | WindowFunction::DenseRank { .. } => !self.order_by.is_empty(),
             WindowFunction::RowNumber { .. } => !self.order_by.is_empty() || !self.partition_by.is_empty(),
             _ => false,
         })
@@ -135,8 +135,7 @@ impl WindowSpec {
 /// Each function owns the output field it appends to the window input.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WindowFunction {
-    /// Full-partition aggregate window. The frame must be constant for every
-    /// row in the partition.
+    /// Aggregate over `frame`.
     Aggregate {
         /// Aggregate function evaluated over the frame.
         function: AggregateFunction,
@@ -151,6 +150,12 @@ pub enum WindowFunction {
     /// SQL `rank()` over the window peer groups. Its output is a non-nullable
     /// UInt64.
     Rank {
+        /// Output field.
+        output: Field,
+    },
+    /// SQL `dense_rank()`: the one-based number of the row's peer group in its
+    /// partition. Its output is a non-nullable UInt64.
+    DenseRank {
         /// Output field.
         output: Field,
     },
@@ -201,12 +206,40 @@ pub enum ShiftDirection {
 }
 
 /// Supported native aggregate window frames.
+///
+/// Every frame but [`WholePartition`](Self::WholePartition) requires an
+/// `ORDER BY` and takes `SUM`, `MIN`, `MAX`, `COUNT` and `AVG`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowFrame {
-    /// `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`.
+    /// `BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`, in `ROWS` or
+    /// `RANGE` units. The window order does not affect the result.
     WholePartition,
     /// `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
     RowsUnboundedPrecedingToCurrent,
+    /// `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, the frame SQL uses
+    /// under an `ORDER BY` without an explicit one. It ends at the last row
+    /// whose order keys equal those of the current row, so such peers share
+    /// one result. Null order keys are equal.
+    RangeUnboundedPrecedingToCurrent,
+    /// `ROWS` between two finite offsets from the current row, both inclusive.
+    /// A negative offset precedes the current row, and `start <= end`.
+    Rows {
+        /// Offset of the first row.
+        start: i32,
+        /// Offset of the last row.
+        end: i32,
+    },
+}
+
+impl WindowFrame {
+    /// Whether an aggregate over this frame can read arguments of `data_type`.
+    ///
+    /// libcudf's rolling `MIN` and `MAX` over strings match the result to a row
+    /// by its character pointer. An empty string shares that pointer with the
+    /// string after it, so the result can be the wrong row.
+    pub fn supports_argument(self, data_type: &DataType) -> bool {
+        !matches!(self, Self::Rows { .. }) || !data_type.is_string()
+    }
 }
 
 impl WindowFunction {
@@ -223,6 +256,11 @@ impl WindowFunction {
     /// Create a `rank()` window function.
     pub fn rank(alias: impl Into<String>) -> Self {
         Self::Rank { output: Field::new(alias, DataType::UInt64, false) }
+    }
+
+    /// Create a `dense_rank()` window function.
+    pub fn dense_rank(alias: impl Into<String>) -> Self {
+        Self::DenseRank { output: Field::new(alias, DataType::UInt64, false) }
     }
 
     /// Create a `row_number()` window function.
@@ -256,6 +294,7 @@ impl WindowFunction {
         match self {
             Self::Aggregate { output, .. }
             | Self::Rank { output }
+            | Self::DenseRank { output }
             | Self::RowNumber { output }
             | Self::LagLead { output, .. } => output,
         }

@@ -139,6 +139,10 @@ impl StableHash for WindowFunction {
                 hasher.tag("rank");
                 output.stable_hash(hasher);
             },
+            Self::DenseRank { output } => {
+                hasher.tag("dense_rank");
+                output.stable_hash(hasher);
+            },
             Self::RowNumber { output } => {
                 hasher.tag("row_number");
                 output.stable_hash(hasher);
@@ -169,6 +173,12 @@ impl StableHash for WindowFrame {
         match self {
             Self::WholePartition => hasher.tag("whole_partition"),
             Self::RowsUnboundedPrecedingToCurrent => hasher.tag("rows_unbounded_preceding_to_current"),
+            Self::RangeUnboundedPrecedingToCurrent => hasher.tag("range_unbounded_preceding_to_current"),
+            Self::Rows { start, end } => {
+                hasher.tag("rows");
+                start.stable_hash(hasher);
+                end.stable_hash(hasher);
+            },
         }
     }
 }

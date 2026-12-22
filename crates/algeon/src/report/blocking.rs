@@ -95,6 +95,10 @@ pub(crate) enum WindowDefect {
     UnsupportedFunction,
     MissingOrderBy,
     UnsupportedFrame(Box<WindowFrame>),
+    /// A `FILTER` clause.
+    Filter,
+    /// An `IGNORE NULLS` clause.
+    IgnoreNulls,
     /// An offset or default argument that is not a constant.
     Arguments,
 }
@@ -105,6 +109,8 @@ impl WindowDefect {
             Self::UnsupportedFunction => "unsupported_function",
             Self::MissingOrderBy => "missing_order_by",
             Self::UnsupportedFrame(_) => "unsupported_frame",
+            Self::Filter => "filter",
+            Self::IgnoreNulls => "ignore_nulls",
             Self::Arguments => "arguments",
         }
     }
@@ -321,6 +327,8 @@ fn plan_blocking(blocker: &PlanBlocker) -> Blocking {
                     fields.push(("frame", frame.to_string()));
                     format!("window function {function} over frame {frame}")
                 },
+                WindowDefect::Filter => format!("window function {function} with a FILTER clause"),
+                WindowDefect::IgnoreNulls => format!("window function {function} with IGNORE NULLS"),
                 WindowDefect::Arguments => {
                     format!("window function {function} with an offset or default that is not a constant")
                 },

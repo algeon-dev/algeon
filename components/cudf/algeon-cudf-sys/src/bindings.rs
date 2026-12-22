@@ -2857,6 +2857,16 @@ unsafe extern "C" {
         out: *mut cudf_column_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
+    #[doc = " Aggregate `values` over a row window around each row, within its group.\n\n Rows of one group must be adjacent in `group_keys`; null keys are equal.\n The window of row `i` holds the rows `[i + *start, i + *end]` of the group\n of `i`, so a negative offset is a row before `i`. A null `start` or `end`\n extends the window to the first or last row of the group. `*start` must not\n exceed `*end`.\n\n `kind` is CUDF_AGG_SUM, CUDF_AGG_MIN, CUDF_AGG_MAX or CUDF_AGG_COUNT_VALID.\n Null values are skipped. A window with fewer than one row is null, and so is\n a SUM, MIN or MAX without a non-null value.\n\n A window bounded on at least one side aggregates its rows independently for\n each output row, so the work grows with the window length. With both bounds\n null each group is aggregated once.\n\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_grouped_rolling_window_ex(
+        group_keys: cudf_table_view_handle,
+        values: cudf_column_view_handle,
+        start: *const i32,
+        end: *const i32,
+        kind: cudf_aggregation_kind_t,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
     #[doc = " Check if elements of `needles` exist in `haystack` with explicit execution\n context.\n\n `options` must be non-NULL, name an explicit valid device, provide a\n non-NULL stream, and provide a non-NULL memory resource. `options->mr` must\n outlive the returned column."]
     pub fn cudf_contains_ex(
         haystack: cudf_column_view_handle,

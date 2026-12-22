@@ -153,6 +153,8 @@ fn plan_blocker_category(blocker: &PlanBlocker) -> Option<String> {
                 Some(format!("window_function_{}_without_order", stable_identifier(function)))
             },
             WindowDefect::UnsupportedFrame(frame) => Some(format!("window_frame_{}", window_frame_identifier(frame))),
+            WindowDefect::Filter => Some("window_filter".to_string()),
+            WindowDefect::IgnoreNulls => Some("window_ignore_nulls".to_string()),
             WindowDefect::Arguments => None,
         },
         PlanBlocker::ParentOperator(_)
