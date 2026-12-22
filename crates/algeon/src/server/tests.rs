@@ -53,6 +53,7 @@ fn base_config() -> ServerConfig {
     ServerConfig {
         bind_addr: "127.0.0.1:0".parse().expect("test bind address"),
         queue_policy: GpuQueuePolicy::default(),
+        query_timeout: None,
         gpu_device_profiles: vec![GpuDeviceProfile::new(0)],
         gpu_memory_ownership: vec![(0, GpuMemoryOwnership::WholeDeviceExclusive)],
         statement_ticket_ttl: Duration::from_secs(60),
@@ -65,6 +66,7 @@ fn base_config() -> ServerConfig {
         data_root: None,
         tls: None,
         init_sql: None,
+        allow_client_ddl: true,
         metadata_cache_limit_bytes: RECOMMENDED_METADATA_CACHE_LIMIT_BYTES,
         iceberg_catalogs: Vec::new(),
     }

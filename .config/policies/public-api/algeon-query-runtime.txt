@@ -26,6 +26,7 @@ impl core::fmt::Debug for query_runtime::attempt::AttemptBegin
 pub fn query_runtime::attempt::AttemptBegin::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct query_runtime::attempt::AttemptCancellation
 impl query_runtime::attempt::AttemptCancellation
+pub fn query_runtime::attempt::AttemptCancellation::arm_deadline(&self, std::time::Instant)
 pub fn query_runtime::attempt::AttemptCancellation::cancel(&self)
 pub fn query_runtime::attempt::AttemptCancellation::check(&self, &'static str) -> query_planning::error::Result<()>
 pub fn query_runtime::attempt::AttemptCancellation::deadline(&self) -> core::option::Option<std::time::Instant>

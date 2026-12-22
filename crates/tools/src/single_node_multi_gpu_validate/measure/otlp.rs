@@ -3,16 +3,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 #[cfg(feature = "single-node-multi-gpu-validate-run-otlp")]
-use opentelemetry::global;
-#[cfg(feature = "single-node-multi-gpu-validate-run-otlp")]
-use opentelemetry_proto::tonic::resource::v1::Resource;
+use algeon::{build_info::build_info, server::OtlpMetricsExporter};
 #[cfg(feature = "single-node-multi-gpu-validate-run-otlp")]
 use tokio::runtime::Builder;
-#[cfg(feature = "single-node-multi-gpu-validate-run-otlp")]
-use tools::otlp_metrics::BackendMetricsOtlpExporter;
 
-#[cfg(feature = "single-node-multi-gpu-validate-run-otlp")]
-use super::unix_epoch_ns;
 use super::{GpuBackend, OtlpExportEvidence, ToolResult};
 
 /// Runtime-only OTLP exporter input. Its full endpoint is deliberately never
@@ -73,23 +67,22 @@ impl OtlpExportWorker {
                 Ok(runtime) => runtime,
                 Err(_) => return OtlpExportEvidence::requested(endpoint_host_port, interval_ms, 0, 0, 1),
             };
-            let meter = global::meter("algeon-datafusion-stress");
-            let snapshot_backend = backend.clone();
-            let exporter = BackendMetricsOtlpExporter::new(&meter, move || snapshot_backend.metrics_snapshot());
-            let resource = Resource::default();
-            let start_time_unix_nano = unix_epoch_ns();
+            let exporter = {
+                let _context = runtime.enter();
+                OtlpMetricsExporter::new(&endpoint, "algeon-multi-gpu-validate", build_info().version, move || {
+                    backend.metrics_snapshot()
+                })
+            };
+            let Ok(exporter) = exporter else {
+                return OtlpExportEvidence::requested(endpoint_host_port, interval_ms, 0, 0, 1);
+            };
             let mut export_attempts = 0_u64;
             let mut successful_exports = 0_u64;
             let mut failed_exports = 0_u64;
 
             loop {
                 export_attempts += 1;
-                match runtime.block_on(exporter.export_histograms(
-                    &endpoint,
-                    &resource,
-                    start_time_unix_nano,
-                    unix_epoch_ns(),
-                )) {
+                match runtime.block_on(exporter.export()) {
                     Ok(()) => successful_exports += 1,
                     Err(_) => failed_exports += 1,
                 }

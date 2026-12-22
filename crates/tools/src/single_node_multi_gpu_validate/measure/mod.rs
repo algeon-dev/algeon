@@ -4,8 +4,6 @@
 //! samples public snapshot accessors, and projects attempt reports into pure
 //! aggregation reductions in [`super::aggregate`].
 
-#[cfg(feature = "single-node-multi-gpu-validate-run-otlp")]
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::BTreeMap,
     sync::Arc,
@@ -205,11 +203,6 @@ pub(super) struct ProbeSelection {
     /// The intentionally serialized public completion receiver. The sink is
     /// a probe-only consumer delay. It does not set execution or admission policy.
     pub(super) slow_report_sink: Option<Duration>,
-}
-
-#[cfg(feature = "single-node-multi-gpu-validate-run-otlp")]
-fn unix_epoch_ns() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
 /// Runs the measurement on a dedicated multi-threaded runtime.

@@ -130,9 +130,40 @@ which plan ran for one caller.
 | Method | Scope |
 | --- | --- |
 | `backend.diagnostics()?` | Admission, device ledgers, cache, memory failures and execution pools. Use the ledgers for committed grants. |
-| `backend.metrics_snapshot()` | Backend metrics for your exporter. Your application owns export and retention. |
+| `backend.metrics_snapshot()` | Backend metrics for your exporter, or for [`OtlpMetricsExporter`](#export-metrics). |
 | `backend.device_telemetry_snapshots()?` | CUDA and optional NVML samples. Check sampling status before interpreting missing values. |
 
 See [device observations](../design/memory-and-query-lifetime.mdx#device-observations)
 for the difference between live allocations, CUDA pool reservations and
 available device memory.
+
+## Export metrics {/* #export-metrics */}
+
+Set [`observability.otlp.endpoint`](../reference/server-configuration.mdx#metrics-export)
+to send the backend metrics to an OpenTelemetry collector over OTLP/gRPC.
+
+| Metric | Kind | Unit | Attributes |
+| --- | --- | --- | --- |
+| `algeon.gpu.admission.active_attempts` | Gauge | `1` | `device.ordinal` |
+| `algeon.gpu.admission.live_grant` | Gauge | `By` | `device.ordinal` |
+| `algeon.gpu.admission.resident_owner` | Gauge | `By` | `device.ordinal` |
+| `algeon.gpu.admission.max_resident_owner` | Gauge | `By` | `device.ordinal` |
+| `algeon.gpu.cache.evictable.resident` | Gauge | `By` | `device.ordinal` |
+| `algeon.gpu.cache.pinned.in_use` | Gauge | `By` | `device.ordinal` |
+| `algeon.gpu.attempts.completed` | Cumulative sum | `1` | `attempt.outcome`, `attempt.disposition` |
+| `algeon.gpu.attempts.duration` | Cumulative histogram | `s` | The same two and `attempt.duration` |
+
+Each export carries the resource attributes `service.name=algeon-server` and
+`service.version`. The metrics contain no SQL, user names or query IDs. To
+tell several servers apart, add an attribute such as `host.name` in the
+collector.
+
+The server exports once at startup, then at the configured interval, and once
+more after a clean shutdown has drained. Exports run beside the queries and do
+not wait for them. When the collector is down, the server logs the first
+failure as a warning and the recovery with the number of failed exports.
+Repeated failures appear at the `debug` level. A failed export loses no counts,
+because sums and histograms are cumulative.
+
+An embedded application creates an `algeon::server::OtlpMetricsExporter` with
+its own service name and calls `export()` on its own schedule.

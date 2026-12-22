@@ -1,5 +1,5 @@
 use super::{
-    ConfigSources, Duration, GpuDeviceProfile, GpuQueuePolicy, Result, ServerError,
+    ConfigSources, Duration, GpuDeviceProfile, GpuQueuePolicy, Result, ServerError, checked_config_duration,
     file::{ServerAdmissionDeviceProfileFileConfig, ServerAdmissionFileConfig},
 };
 use crate::server::backend::{GpuDeviceInstallationBounds, GpuDeviceMemoryLimit};
@@ -19,6 +19,18 @@ pub(super) fn server_queue_policy(file: &ServerAdmissionFileConfig, sources: &Co
         policy = policy.with_max_queue_wait(Duration::from_millis(wait_ms));
     }
     Ok(policy)
+}
+
+pub(super) fn server_query_timeout(
+    file: &ServerAdmissionFileConfig,
+    sources: &ConfigSources,
+) -> Result<Option<Duration>> {
+    const PATH: &str = "admission.query_timeout_ms";
+    match file.query_timeout_ms {
+        None => Ok(None),
+        Some(0) => Err(sources.invalid(PATH, "must be greater than zero")),
+        Some(timeout_ms) => checked_config_duration(sources, PATH, Duration::from_millis(timeout_ms)).map(Some),
+    }
 }
 
 /// One profile per `[[admission.device_profiles]]` entry, in file order. The

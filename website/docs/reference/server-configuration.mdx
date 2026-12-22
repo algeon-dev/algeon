@@ -27,8 +27,9 @@ An unknown TOML field or `ALGEON_SERVER_*` variable stops startup with
 `invalid_configuration`. The error lists valid keys for the table or suggests
 the closest matching variable, if one exists.
 
-`ALGEON_SERVER_CONFIG_FILE` and `ALGEON_SERVER_LOG` (default `info`) apply
-before the server reads TOML and have no corresponding file keys.
+`ALGEON_SERVER_CONFIG_FILE`, `ALGEON_SERVER_LOG` (default `info`) and
+`ALGEON_SERVER_LOG_FORMAT` (default `text`) apply before the server reads TOML
+and have no corresponding file keys.
 
 ## Complete example {/* #complete-example */}
 
@@ -48,11 +49,13 @@ statement_ticket_ttl_secs = 300                 # ALGEON_SERVER_STATEMENT_TICKET
 http2_keepalive_interval_secs = 30              # ALGEON_SERVER_HTTP2_KEEPALIVE_INTERVAL_SECS
 http2_keepalive_timeout_secs = 10               # ALGEON_SERVER_HTTP2_KEEPALIVE_TIMEOUT_SECS
 # init_sql = "/etc/algeon/init.sql"             # ALGEON_SERVER_INIT_SQL
+allow_client_ddl = true                         # ALGEON_SERVER_ALLOW_CLIENT_DDL
 metadata_cache_limit_bytes = 1073741824         # ALGEON_SERVER_METADATA_CACHE_LIMIT_BYTES
 
 [admission]
 max_queued_attempts = 64                        # ALGEON_SERVER_ADMISSION_MAX_QUEUED_ATTEMPTS
 max_queue_wait_ms = 30000                       # ALGEON_SERVER_ADMISSION_MAX_QUEUE_WAIT_MS
+# query_timeout_ms = 600000                     # ALGEON_SERVER_ADMISSION_QUERY_TIMEOUT_MS
 
 [[admission.device_profiles]]                   # file only; one entry per GPU
 device_ordinal = 0
@@ -85,6 +88,10 @@ global_sealed_max_count = 1024                  # ALGEON_SERVER_OBSERVABILITY_GL
 global_sealed_max_bytes = 1073741824            # ALGEON_SERVER_OBSERVABILITY_GLOBAL_SEALED_MAX_BYTES
 sealed_ttl_secs = 3600                          # ALGEON_SERVER_OBSERVABILITY_SEALED_TTL_SECS
 shutdown_grace_secs = 30                        # ALGEON_SERVER_OBSERVABILITY_SHUTDOWN_GRACE_SECS
+
+[observability.otlp]
+# endpoint = "http://127.0.0.1:4317"            # ALGEON_SERVER_OBSERVABILITY_OTLP_ENDPOINT
+# export_interval_secs = 60                     # ALGEON_SERVER_OBSERVABILITY_OTLP_EXPORT_INTERVAL_SECS
 
 [cugraph]
 enabled = true                                  # ALGEON_SERVER_CUGRAPH_ENABLED
@@ -139,6 +146,7 @@ The commented byte values in `[[admission.device_profiles]]` and
 | `http2_keepalive_interval_secs` | `30` | Seconds without inbound HTTP/2 traffic before a keepalive ping |
 | `http2_keepalive_timeout_secs` | `10` | Seconds to acknowledge a ping before the connection closes |
 | `init_sql` | unset | SQL file of DDL statements run at startup ([Startup SQL](#startup-sql)) |
+| `allow_client_ddl` | `true` | Whether Flight SQL clients may run DDL ([Client DDL](#client-ddl)) |
 | `metadata_cache_limit_bytes` | `1073741824` (1 GiB) | Host-memory limit of the session's DataFusion file metadata cache for Parquet footers |
 
 `bind` takes an IP socket address such as `127.0.0.1:50051` or
@@ -159,9 +167,10 @@ its application built, so the application sets
 |---|---|---|
 | `admission.max_queued_attempts` | `64` | Maximum queued admission waiters |
 | `admission.max_queue_wait_ms` | `30000` | Maximum wait in milliseconds for a compatible device |
+| `admission.query_timeout_ms` | Unset: no limit | Maximum run time in milliseconds of one statement ([Query timeout](#query-timeout)) |
 
 Use positive queue limits. Compatible requests run in arrival order.
-The wait limit ends when a device grants capacity. Query deadlines and
+The wait limit ends when a device grants capacity. The query timeout and
 cancellation still apply. See [Memory and Concurrency](../integration/memory-and-concurrency.mdx).
 
 The server uses GPU 0 by default and assumes exclusive ownership.
@@ -190,6 +199,26 @@ Set all three of `worker_count`, `stream_pool_size` and `lane_count` or omit all
 - Query caps stay fixed. Each attempt gets
   `host_spill_limit_bytes / max_active_attempts` rounded down for
   [host spill](../design/memory-and-query-lifetime.mdx#host-spill).
+
+### Query timeout {/* #query-timeout */}
+
+`admission.query_timeout_ms` bounds statement queries, prepared statements and
+updates. It must be positive. The clock starts when the client redeems the
+ticket with `DoGet`, or sends an update with `DoPut`.
+
+| Counted | Not counted |
+|---|---|
+| Planning in `DoGet` or `DoPut` | Planning in `GetFlightInfo` |
+| The admission queue, up to `max_queue_wait_ms` | The time a ticket waits for `DoGet` (`statement_ticket_ttl_secs`) |
+| Execution and result delivery, including a client that stops reading | Cleanup after the statement ends |
+
+An expired statement fails with `query_timeout` and gRPC `DEADLINE_EXCEEDED`.
+A client cancel returns `cancelled` and `CANCELLED`. The attempt report
+records the outcome `cancelled` with the reason `deadline_expired`.
+
+The client gets the error at the timeout. A single libcudf call that is
+already running cannot be interrupted, so the statement can hold its GPU grant
+and slot until that call returns.
 
 ## Native execution {/* #native-execution */}
 
@@ -260,6 +289,8 @@ binary. It reads one line from stdin and prints the PHC string:
 
 ```bash
 printf '%s\n' 'correct horse battery staple' | target/release/algeon_server hash-password
+algeon_server health-check [--config <path>] [--addr <ip:port>]
+                           [--client-cert <pem> --client-key <pem>]
 ```
 
 Run interactively, `hash-password` prompts on stderr. Because the standard library
@@ -314,6 +345,9 @@ remain available.
 | `sealed_ttl_secs` | `3600` |
 | `shutdown_grace_secs` | `30` |
 
+`shutdown_grace_secs` also bounds the drain
+([Shut down](../integration/server-deployment.mdx#shut-down)).
+
 Use positive values. If a query exceeds the remaining capture budget,
 it still runs. The server skips recording its SQL and reports
 `unavailable_reason=active_capture_budget`.
@@ -342,6 +376,22 @@ unread tickets, CPU and metadata queries, and finalization. Registration can
 fail even with free GPU slots. Keep `max_queued_attempts` plus the sum of
 `max_active_attempts` below 1,024 to avoid `admission_exceeds_live_query_capacity`
 at startup.
+
+## Metrics export {/* #metrics-export */}
+
+```toml
+[observability.otlp]
+endpoint = "http://collector:4317"
+export_interval_secs = 60
+```
+
+| `[observability.otlp]` field | Default | Constraint |
+|---|---|---|
+| `endpoint` | Unset: no export | `http` or `https` URL of an OTLP/gRPC collector, without credentials or a path |
+| `export_interval_secs` | `60` | Positive, and only valid with `endpoint` |
+
+[Backend metrics](../integration/observability.mdx#export-metrics) lists the
+exported metrics and the behavior when the collector is down.
 
 ## GPU SQL UDTFs {/* #gpu-sql-udtfs */}
 
@@ -546,10 +596,20 @@ CREATE VIEW recent_lineitem AS SELECT * FROM lineitem WHERE l_shipdate >= DATE '
   SQL resolve against the server's working directory.
 - Objects created here share the server-wide namespace with client DDL.
 
+## Client DDL {/* #client-ddl */}
+
+With `allow_client_ddl = false`, the server refuses every DDL statement that a
+Flight SQL client sends as a query, an update or a prepared statement. The
+statement fails with `statement_not_permitted` and gRPC `PERMISSION_DENIED`
+before it changes the catalog. The setting applies to every user.
+
+Tables from [`init_sql`](#startup-sql), [`[data] root`](#data-root) and
+[`[[iceberg.catalogs]]`](#iceberg-catalogs) are registered as before.
+
 ## Command line {/* #command-line */}
 
 ```text
-algeon_server [--config <path>] [--log <filter>] [--check-config]
+algeon_server [--config <path>] [--log <filter>] [--log-format <format>] [--check-config]
 algeon_server --version
 algeon_server --help
 algeon_server hash-password
@@ -559,11 +619,15 @@ algeon_server hash-password
 |---|---|
 | `--config <path>` | TOML file. Overrides `ALGEON_SERVER_CONFIG_FILE` |
 | `--log <filter>` | Tracing filter such as `info` or `algeon=debug`. Overrides `ALGEON_SERVER_LOG`. [Server log](../integration/handling-errors.mdx#server-log) lists the fields of a failure event |
+| `--log-format <format>` | `text` or `json`. Overrides `ALGEON_SERVER_LOG_FORMAT`. Any other value stops startup. [JSON logs](../integration/handling-errors.mdx#json-logs) describes the object |
 | `--check-config` | Loads and validates the configuration, including the TLS files, without touching a GPU, prints it, exits 0, or prints the error and exits 1 |
 | `--version` | Prints the version, commit, enabled features and DataFusion version |
 | `hash-password` | Reads one line from stdin and prints its Argon2 PHC string ([Authentication](#authentication)) |
+| `health-check` | Asks a running server for its [health](../integration/server-deployment.mdx#health-checks), exits 0 when it is `SERVING` and 1 otherwise |
 
 An unknown argument prints the usage to stderr and exits with status 2.
+[Shut down](../integration/server-deployment.mdx#shut-down) lists the exit
+codes of a running server.
 
 `--check-config` prints the effective configuration as TOML on stdout. Each
 value carries its source, and log lines go to stderr:
@@ -571,6 +635,7 @@ value carries its source, and log lines go to stderr:
 ```text
 $ ALGEON_SERVER_NATIVE_EXECUTION_MODE=native_preferred target/release/algeon_server --check-config
 # Effective Algeon server configuration. Config file: none
+allow_client_ddl = true  # source: default
 bind = "127.0.0.1:50051"  # source: default
 http2_keepalive_interval_secs = 30  # source: default
 http2_keepalive_timeout_secs = 10  # source: default
@@ -580,6 +645,7 @@ statement_ticket_ttl_secs = 300  # source: default
 [admission]
 max_queue_wait_ms = 30000  # source: default
 max_queued_attempts = 64  # source: default
+# query_timeout_ms is unset  # source: default
 
 [[admission.device_profiles]]  # defaulted
 device_ordinal = 0  # source: default

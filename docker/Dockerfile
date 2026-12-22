@@ -159,11 +159,11 @@ USER root
 
 # Runtime system libs the bundled RAPIDS libs need that are NOT in
 # ubuntu:24.04: libgomp1 (OpenMP, cuVS/cuGraph). libcudf's libssl3 and zlib
-# come with the base. tini = correct PID 1 / signals. The server makes no
-# outbound TLS connections, so no CA bundle is installed.
+# come with the base. tini = correct PID 1 / signals. ca-certificates holds the
+# trust roots for an https observability.otlp.endpoint.
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        libgomp1 tini && \
+        ca-certificates libgomp1 tini && \
     rm -rf /var/lib/apt/lists/*
 
 ARG USERNAME=appuser
@@ -220,11 +220,12 @@ ENV LD_LIBRARY_PATH=/app/lib \
 
 EXPOSE 50051
 
-# The gRPC port opens only after CUDA and RMM initialization succeed, so a TCP
-# connect signals readiness. The start period has to cover CUDA initialization
+# The check reads the server's own ALGEON_SERVER_* variables and config file for
+# the address and TLS. The gRPC port opens only after CUDA and RMM
+# initialization succeed, so the start period has to cover CUDA initialization
 # on a cold GPU and the first load of the cuDF libraries.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
-    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/${ALGEON_SERVER_BIND##*:}' || exit 1
+    CMD ["/app/algeon_server", "health-check"]
 
 # Provenance comes from the payload manifest that docker/build-image.sh
 # verified before passing these build args.

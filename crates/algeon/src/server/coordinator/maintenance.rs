@@ -18,7 +18,7 @@ use super::{
     },
     finalization::{ShutdownDiscarded, ShutdownTimeoutOutput, ShutdownTimeoutSnapshot},
     retention::checked_deadline,
-    types::{QueryPhase, QueryTerminal, QueryTerminalOutcome, RetainedUnavailableReason},
+    types::{QueryPhase, QueryTerminal, QueryTerminalOutcome, RetainedUnavailableReason, UnfinishedQuery},
 };
 use crate::server::adapter_error::{Error, ErrorCode};
 
@@ -249,10 +249,7 @@ impl QueryCoordinator {
             let mut tickets_to_cancel = Vec::new();
             let mut executions_to_cancel = Vec::new();
             for record in state.records.values_mut() {
-                if !matches!(
-                    record.phase,
-                    QueryPhase::Planning | QueryPhase::Ticketed | QueryPhase::Executing | QueryPhase::Finalizing
-                ) {
+                if !record.phase.is_live() {
                     continue;
                 }
                 if let Some(ticket) = record.ticket.take() {
@@ -325,18 +322,21 @@ impl QueryCoordinator {
         self.lock_state().shutdown_forced
     }
 
+    /// Queries that have not finished: the live ones, and those the shutdown
+    /// deadline has already retired from the registry.
+    pub(crate) fn unfinished_queries(&self) -> Vec<UnfinishedQuery> {
+        let state = self.lock_state();
+        let live = state.records.values().filter(|record| record.phase.is_live()).map(UnfinishedQuery::of);
+        state.unfinished_at_deadline.iter().cloned().chain(live).collect()
+    }
+
     pub(crate) fn force_shutdown_timeout(&self, now: Instant) -> usize {
         let snapshots = {
             let state = self.lock_state();
             state
                 .records
                 .iter()
-                .filter(|(_, record)| {
-                    matches!(
-                        record.phase,
-                        QueryPhase::Planning | QueryPhase::Ticketed | QueryPhase::Executing | QueryPhase::Finalizing
-                    )
-                })
+                .filter(|(_, record)| record.phase.is_live())
                 .map(|(key, record)| ShutdownTimeoutSnapshot {
                     key: key.clone(),
                     captured: record.captured.as_ref().map(CapturedQuery::shutdown_snapshot),
@@ -417,16 +417,13 @@ impl QueryCoordinator {
             let mut converted = 0usize;
             let mut discarded = Vec::new();
             for output in outputs {
-                let is_live = state.records.get(&output.key).is_some_and(|record| {
-                    matches!(
-                        record.phase,
-                        QueryPhase::Planning | QueryPhase::Ticketed | QueryPhase::Executing | QueryPhase::Finalizing
-                    )
-                });
+                let is_live = state.records.get(&output.key).is_some_and(|record| record.phase.is_live());
                 if !is_live {
                     output.live_stats_cache.abandon();
                     continue;
                 }
+                let unfinished = UnfinishedQuery::of(&state.records[&output.key]);
+                state.unfinished_at_deadline.push(unfinished);
                 let charge_bytes = output.bundle.as_ref().map_or(0, |bundle| bundle.charge_bytes);
                 let tombstone_bytes = output.tombstone_stats.as_ref().map_or(0, |stats| stats.len() as u64);
                 let terminal_stats = output

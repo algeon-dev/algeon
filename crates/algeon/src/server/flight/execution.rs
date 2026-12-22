@@ -3,7 +3,7 @@ use std::{
     pin::Pin,
     str::from_utf8,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
@@ -19,52 +19,79 @@ use futures::{
     stream::{BoxStream, empty, once, poll_fn},
 };
 use query_runtime::attempt::AttemptCancellation;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::{
-    CancellationToken, CapturedError, CommandPreparedStatementQuery, CoordinatorExecutionTerminal,
-    CoordinatorReportHandoffTerminal, CoordinatorTicketPayload, DataFusionError, DatafusionAlgeonFlightSqlService,
-    Error, ErrorCode, FailedStatement, FlightError, FlightInfo, FlightService, Instrument, LogicalPlan, Message, Owner,
-    QueryExecutionGuard, Response, Schema, SendableRecordBatchStream, StatementExecutionDomain, StatementTicketKind,
-    Status, Stream, StreamExt, TicketStatementQuery, TryStreamExt, adapter_error_status,
-    adapter_error_to_status_and_capture, arrow_flight_error_to_status_and_capture,
-    arrow_flight_error_to_status_for_operation, cancellation_error, coverage_batch, coverage_schema,
-    datafusion_error_to_flight_error, datafusion_error_to_status_and_capture, encode_flight_data_stream,
-    execute_stream, flight_result_schema, forest_model_digests, log_native_planning_report_for_tables,
-    log_statement_status, referenced_table_names, status_with_query_id_and_correlation_id, tracing_correlation_id,
-    validate_query, verify_ddl_targets, verify_forest_model_identity,
+    CapturedError, CommandPreparedStatementQuery, CoordinatorExecutionTerminal, CoordinatorReportHandoffTerminal,
+    CoordinatorTicketPayload, DataFusionError, DatafusionAlgeonFlightSqlService, Error, ErrorCode, FailedStatement,
+    FlightError, FlightInfo, FlightService, Instrument, LogicalPlan, Message, Owner, QueryExecutionGuard, Response,
+    Schema, SendableRecordBatchStream, StatementExecutionDomain, StatementStop, StatementTicketKind, Status, Stream,
+    StreamExt, TicketStatementQuery, TryStreamExt, adapter_error_status, adapter_error_to_status_and_capture,
+    arrow_flight_error_to_status_and_capture, arrow_flight_error_to_status_for_operation, bind_parameters,
+    cancellation_error, coverage_batch, coverage_schema, datafusion_error_to_flight_error,
+    datafusion_error_to_status_and_capture, encode_flight_data_stream, execute_stream, flight_result_schema,
+    forest_model_digests, log_native_planning_report_for_tables, log_statement_status, query_timeout_error,
+    referenced_table_names, status_with_query_id_and_correlation_id, tracing_correlation_id, validate_query,
+    verify_ddl_targets, verify_forest_model_identity,
 };
 use crate::server::attempt::QueryAttempt;
 
 /// Keeps a Flight-owned cancellation path ahead of the attempt stream's drop
-/// implementation. `take_until` and client disconnects may discard this
-/// wrapper at any poll boundary; its `Drop` cancels the attempt before Rust
+/// implementation. A client disconnect may discard this wrapper at any poll
+/// boundary; its `Drop` cancels the attempt before Rust
 /// drops the inner [`crate::server::attempt::AttemptStream`], so terminalization observes
-/// `Cancelled` before any client-drop outcome can be recorded.
+/// `Cancelled` before any client-drop outcome can be recorded. A statement
+/// that must stop ends the stream with that error as its last item.
 struct FlightExecutionBody {
-    inner: Option<SendableRecordBatchStream>,
-    cancellation: BoxFuture<'static, ()>,
+    inner: SharedExecutionStream,
+    stopped: BoxFuture<'static, Error>,
     attempt_cancellation: Option<AttemptCancellation>,
     delivery_started: Arc<AtomicBool>,
     terminal: Arc<CoordinatorExecutionTerminal>,
     native_execution_span: tracing::Span,
+    /// Set once the body has yielded its last item.
+    finished: bool,
+    /// Aborted with the body.
+    _expiry: Option<AbortOnDropHandle<()>>,
+}
+
+/// Shared with the expiry task, which releases the stream at the query timeout.
+type SharedExecutionStream = Arc<Mutex<Option<SendableRecordBatchStream>>>;
+
+/// Takes the execution stream out of its slot. Dropping the returned stream
+/// terminalizes the attempt, so callers let it go outside the lock.
+fn take_execution_stream(inner: &Mutex<Option<SendableRecordBatchStream>>) -> Option<SendableRecordBatchStream> {
+    inner.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 impl FlightExecutionBody {
     fn new(
         inner: SendableRecordBatchStream,
-        flight_token: CancellationToken,
+        stop: StatementStop,
         attempt_cancellation: Option<AttemptCancellation>,
         delivery_started: Arc<AtomicBool>,
         terminal: Arc<CoordinatorExecutionTerminal>,
         native_execution_span: tracing::Span,
     ) -> Self {
+        let inner = Arc::new(Mutex::new(Some(inner)));
+        // Tonic does not poll the body while the client leaves the HTTP/2
+        // window full, so the body's own timer cannot end a stalled result.
+        let expiry = stop.expired().map(|expired| {
+            let inner = Arc::clone(&inner);
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                expired.await;
+                let _released = take_execution_stream(&inner);
+            }))
+        });
         Self {
-            inner: Some(inner),
-            cancellation: Box::pin(flight_token.cancelled_owned()),
+            inner,
+            stopped: Box::pin(stop.stopped()),
             attempt_cancellation,
             delivery_started,
             terminal,
             native_execution_span,
+            finished: false,
+            _expiry: expiry,
         }
     }
 }
@@ -75,29 +102,44 @@ impl Stream for FlightExecutionBody {
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         let _native_enter = this.native_execution_span.enter();
-        if this.cancellation.as_mut().poll(context).is_ready() {
-            if let Some(attempt_cancellation) = &this.attempt_cancellation {
-                attempt_cancellation.cancel();
-            }
-            // `take_until` retains its inner stream after its stop future
-            // resolves. Release ours now so AttemptStream terminalizes and
-            // the report handoff completes before the cancellation tail can
-            // release the coordinator execution lease.
-            this.inner = None;
+        if this.finished {
             return Poll::Ready(None);
         }
-        let poll = this.inner.as_mut().map_or(Poll::Ready(None), |stream| {
-            this.delivery_started.store(true, Ordering::Release);
-            stream.as_mut().poll_next(context)
-        });
+        if let Poll::Ready(error) = this.stopped.as_mut().poll(context) {
+            this.finished = true;
+            // An elapsed deadline already stops native work, and cancelling
+            // on top of it would replace that reason in the attempt report.
+            if let Some(attempt_cancellation) = &this.attempt_cancellation
+                && !attempt_cancellation.is_expired()
+            {
+                attempt_cancellation.cancel();
+            }
+            // Release the stream before the error reaches the client, so
+            // AttemptStream terminalizes and the report handoff completes
+            // before the response can release the coordinator execution lease.
+            let _released = take_execution_stream(&this.inner);
+            return Poll::Ready(Some(Err(DataFusionError::from(error))));
+        }
+        let poll = match this.inner.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            Some(stream) => {
+                this.delivery_started.store(true, Ordering::Release);
+                stream.as_mut().poll_next(context)
+            },
+            // The expiry task released the stream after the check above.
+            None => {
+                this.finished = true;
+                return Poll::Ready(Some(Err(DataFusionError::from(query_timeout_error()))));
+            },
+        };
         if matches!(&poll, Poll::Ready(None)) {
             // Reaching EOF is the execution-resource boundary. Do not retain
             // the exhausted DataFusion stream (and its admission ticket)
             // until tonic later drops the response wrapper. This is also the
-            // only reliable Flight success boundary. An empty synthetic tail
-            // may not be polled after stream encoding finishes, which would
-            // otherwise drop the coordinator lease as `Dropped`.
-            this.inner = None;
+            // only reliable Flight success boundary: the end of the encoded
+            // response may not be polled, which would otherwise drop the
+            // coordinator lease as `Dropped`.
+            this.finished = true;
+            let _released = take_execution_stream(&this.inner);
             this.terminal.finish_success("stream");
         }
         poll
@@ -106,7 +148,8 @@ impl Stream for FlightExecutionBody {
 
 impl Drop for FlightExecutionBody {
     fn drop(&mut self) {
-        if self.inner.is_some()
+        let inner = take_execution_stream(&self.inner);
+        if inner.is_some()
             && let Some(attempt_cancellation) = &self.attempt_cancellation
         {
             attempt_cancellation.cancel();
@@ -271,6 +314,7 @@ impl DatafusionAlgeonFlightSqlService {
             mut attempt,
             started_at,
             forest_model_digests: planned_forest_model_digests,
+            parameters,
             ..
         } = ticket;
         let sql: Arc<str> = sql.into();
@@ -300,6 +344,13 @@ impl DatafusionAlgeonFlightSqlService {
         async {
             let output_counters = execution_lease.hot_counters();
             let attempt_cancellation = attempt.as_ref().map(QueryAttempt::cancellation);
+            // The clock starts when the client redeems the ticket: the time a
+            // ticket waited for `DoGet` is the client's, not the query's.
+            let deadline = self.query_deadline();
+            if let (Some(attempt_cancellation), Some(deadline)) = (&attempt_cancellation, deadline) {
+                attempt_cancellation.arm_deadline(deadline);
+            }
+            let stop = StatementStop::new(token.clone(), self.shutdown_token.clone(), deadline);
             self.cancellations.insert(query_id.clone(), token.clone(), attempt_cancellation.clone());
             let attempt_cancellation_for_stream = attempt_cancellation.clone();
             let coordinator_terminal = CoordinatorExecutionTerminal::new_with_attempt_report(
@@ -376,11 +427,11 @@ impl DatafusionAlgeonFlightSqlService {
                             return Err(status);
                         },
                     },
-                    _ = token.cancelled() => {
+                    error = stop.clone().stopped() => {
                         if let Some(attempt) = attempt.as_ref() {
                             attempt.cancel_before_stream();
                         }
-                        let (status, captured) = adapter_error_to_status_and_capture(cancellation_error(&self.shutdown_token));
+                        let (status, captured) = adapter_error_to_status_and_capture(error);
                         let status = status_with_query_id_and_correlation_id(
                             status,
                             &query_id,
@@ -471,11 +522,17 @@ impl DatafusionAlgeonFlightSqlService {
                 },
             };
             let query_state = query_ctx.state();
-            let parsed_statement = self.parse_flight_statement(&sql);
+            let parsed_statement = match ticket_kind {
+                StatementTicketKind::PreparedStatement => self
+                    .parse_prepared_statement(&sql, ticket_kind.sql_operation())
+                    .map(|(statement, _parameter_count)| statement),
+                _ => self.parse_flight_statement(&sql),
+            };
             let logical_plan = tokio::select! {
                 result = async {
                     let statement = parsed_statement?;
-                    query_state.statement_to_plan(statement).await
+                    let plan = query_state.statement_to_plan(statement).await?;
+                    bind_parameters(plan, parameters.as_deref(), ticket_kind.sql_operation())
                 }
                     .instrument(Self::query_stage_span(&query_span, "planning")) => match result {
                     Ok(plan) => plan,
@@ -491,11 +548,11 @@ impl DatafusionAlgeonFlightSqlService {
                         return Err(status);
                     },
                 },
-                _ = token.cancelled() => {
+                error = stop.clone().stopped() => {
                     if let Some(attempt) = attempt.as_ref() {
                         attempt.cancel_before_stream();
                     }
-                    let (status, captured) = adapter_error_to_status_and_capture(cancellation_error(&self.shutdown_token));
+                    let (status, captured) = adapter_error_to_status_and_capture(error);
                     let status = status_with_query_id_and_correlation_id(
                         status,
                         &query_id,
@@ -514,9 +571,11 @@ impl DatafusionAlgeonFlightSqlService {
                 coordinator_terminal.finish_captured("planning", &status, captured);
                 return Err(status);
             }
-            if let Err(error) =
-                verify_ddl_targets(&query_ctx, &logical_plan, ticket_kind.sql_operation()).await
-            {
+            let ddl_targets = tokio::select! {
+                result = verify_ddl_targets(&query_ctx, &logical_plan, ticket_kind.sql_operation()) => result,
+                error = stop.clone().stopped() => Err(error),
+            };
+            if let Err(error) = ddl_targets {
                 if let Some(attempt) = attempt.as_ref() {
                     attempt.planning_failed_adapter(&error);
                 }
@@ -556,11 +615,11 @@ impl DatafusionAlgeonFlightSqlService {
                         return Err(status);
                     },
                 },
-                _ = token.cancelled() => {
+                error = stop.clone().stopped() => {
                     if let Some(attempt) = attempt.as_ref() {
                         attempt.cancel_before_stream();
                     }
-                    let (status, captured) = adapter_error_to_status_and_capture(cancellation_error(&self.shutdown_token));
+                    let (status, captured) = adapter_error_to_status_and_capture(error);
                     let status = status_with_query_id_and_correlation_id(
                         status,
                         &query_id,
@@ -631,11 +690,11 @@ impl DatafusionAlgeonFlightSqlService {
                         return Err(status);
                     },
                 },
-                _ = token.cancelled() => {
+                error = stop.clone().stopped() => {
                     if let Some(attempt) = attempt.as_ref() {
                         attempt.cancel_before_stream();
                     }
-                    let (status, captured) = adapter_error_to_status_and_capture(cancellation_error(&self.shutdown_token));
+                    let (status, captured) = adapter_error_to_status_and_capture(error);
                     let status = status_with_query_id_and_correlation_id(
                         status,
                         &query_id,
@@ -683,16 +742,12 @@ impl DatafusionAlgeonFlightSqlService {
             };
             let stream = FlightExecutionBody::new(
                 stream,
-                token.clone(),
+                stop,
                 attempt_cancellation_for_stream.clone(),
                 Arc::clone(&guard.delivery_started),
                 Arc::clone(&coordinator_terminal),
                 execution_span,
             );
-            let cancel_token_for_tail = token.clone();
-            let shutdown_token_for_tail = self.shutdown_token.clone();
-            let query_id_for_tail = query_id.clone();
-            let correlation_id_for_tail = correlation_id.clone();
             let terminal_for_body = Arc::clone(&coordinator_terminal);
             let query_id_for_body = query_id.clone();
             let correlation_id_for_body = correlation_id.clone();
@@ -702,8 +757,6 @@ impl DatafusionAlgeonFlightSqlService {
             let streaming_span_for_output = streaming_span.clone();
             let streaming_span_for_error = streaming_span.clone();
             let stream_operation = ticket_kind.stream_operation();
-            // `take_until` ends cleanly on cancellation, so append a one-shot tail
-            // that emits CANCELLED as the gRPC trailer when the token fired.
             let body: BoxStream<'static, Result<RecordBatch, FlightError>> = Box::pin(
                 stream
                     .map_ok(move |batch| {
@@ -722,28 +775,13 @@ impl DatafusionAlgeonFlightSqlService {
                         )
                     }),
             );
-            let terminal_for_tail = Arc::clone(&coordinator_terminal);
-            let tail = once(async move {
-                cancel_token_for_tail.is_cancelled().then(|| {
-                    let (status, captured) =
-                        adapter_error_to_status_and_capture(cancellation_error(&shutdown_token_for_tail));
-                    let status = status_with_query_id_and_correlation_id(
-                        status,
-                        &query_id_for_tail,
-                        correlation_id_for_tail.as_deref(),
-                    );
-                    terminal_for_tail.finish_captured("stream", &status, captured);
-                    Err(FlightError::from(status))
-                })
-            })
-            .filter_map(|opt| async move { opt });
             let terminal_for_end = Arc::clone(&coordinator_terminal);
             let end = once(async move {
                 terminal_for_end.wait_finished().await;
                 None::<Result<RecordBatch, FlightError>>
             })
             .filter_map(|opt| async move { opt });
-            let stream = body.chain(tail).chain(end).map(move |batch| {
+            let stream = body.chain(end).map(move |batch| {
                 let _guard = &guard;
                 batch
             });

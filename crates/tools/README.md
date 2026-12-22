@@ -54,16 +54,8 @@ size and uses CUDA device 0.
 flock /tmp/cudf-gpu.lock cargo run -p tools --features attempt-lifecycle-probe --bin attempt_lifecycle
 ```
 
-## OTLP metrics adapter
+## OTLP metrics export
 
-[`otlp_metrics`](src/otlp_metrics.rs) is used by the
-`single-node-multi-gpu-validate-run-otlp` feature. It exports the backend's
-metric descriptors and cumulative histogram projections without changing their
-names, units or buckets. The application owns its SDK provider, resource
-attributes, export schedule and endpoint. The adapter is also available under
-the `otlp-metrics` feature; its existing protobuf contract tests live in
-[`tests/otlp_metrics_exporter_cpu.rs`](tests/otlp_metrics_exporter_cpu.rs).
-
-```bash
-cargo nt -E 'binary_id(tools::otlp_metrics_exporter_cpu)'
-```
+The `single-node-multi-gpu-validate-run-otlp` feature exports the backend
+metrics during a measured run through the server's
+[`OtlpMetricsExporter`](../algeon/src/server/otlp.rs).

@@ -83,6 +83,15 @@ macro_rules! error_codes {
 error_codes! {
     /// Query execution was canceled by the caller.
     Cancelled => "cancelled", Cancelled, Permanent;
+    /// The Flight SQL server stopped the statement at its configured
+    /// `admission.query_timeout_ms`.
+    ///
+    /// An embedded attempt that passes its own deadline reports
+    /// [`Self::Cancelled`] with the fact `reason=deadline_expired`.
+    QueryTimeout => "query_timeout", Cancelled, Permanent;
+    /// The server configuration does not permit this kind of statement, such
+    /// as client DDL with `allow_client_ddl = false`.
+    StatementNotPermitted => "statement_not_permitted", PermissionDenied, Permanent;
     /// SQL text could not be parsed.
     SqlParse => "sql_parse", InvalidInput, Permanent;
     /// The server request envelope or handle was invalid for the operation.
@@ -214,7 +223,8 @@ error_codes! {
     /// project a smaller value or otherwise change the request. The server
     /// must not raise tonic's message-size limit to hide this condition.
     FlightFrameTooLarge => "flight_frame_too_large", ResourceExhausted, Permanent;
-    /// The Flight SQL server transport failed outside request handling.
+    /// The Flight SQL server transport or its OTLP metrics export failed
+    /// outside request handling.
     ServerTransportFailure => "server_transport_failure", DependencyFailure, Permanent;
     /// An internal adapter bug or unreachable condition.
     Internal => "internal", Internal, Permanent;
@@ -230,7 +240,7 @@ impl fmt::Display for ErrorCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    /// Caller-requested cancellation stopped execution.
+    /// Caller-requested cancellation or an expired deadline stopped execution.
     Cancelled,
     /// Requested catalog, schema, table, table function, or similar named object was not found.
     NotFound,

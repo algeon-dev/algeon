@@ -16,6 +16,7 @@ pub(super) struct ServerFile {
     pub(super) http2_keepalive_interval_secs: Option<u64>,
     pub(super) http2_keepalive_timeout_secs: Option<u64>,
     pub(super) init_sql: Option<PathBuf>,
+    pub(super) allow_client_ddl: Option<bool>,
     pub(super) metadata_cache_limit_bytes: Option<usize>,
     pub(super) admission: ServerAdmissionFileConfig,
     pub(super) native: ServerNativeFileConfig,
@@ -153,6 +154,15 @@ pub(super) struct ServerObservabilityFileConfig {
     pub(super) global_sealed_max_bytes: Option<u64>,
     pub(super) sealed_ttl_secs: Option<u64>,
     pub(super) shutdown_grace_secs: Option<u64>,
+    pub(super) otlp: ServerOtlpFileConfig,
+}
+
+/// `[observability.otlp]`: the collector that receives the backend metrics.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct ServerOtlpFileConfig {
+    pub(super) endpoint: Option<String>,
+    pub(super) export_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -160,6 +170,7 @@ pub(super) struct ServerObservabilityFileConfig {
 pub(super) struct ServerAdmissionFileConfig {
     pub(super) max_queued_attempts: Option<usize>,
     pub(super) max_queue_wait_ms: Option<u64>,
+    pub(super) query_timeout_ms: Option<u64>,
     pub(super) device_profiles: Vec<ServerAdmissionDeviceProfileFileConfig>,
 }
 
@@ -206,10 +217,12 @@ impl ServerFile {
             http2_keepalive_interval_secs: Some(0),
             http2_keepalive_timeout_secs: Some(0),
             init_sql: Some(PathBuf::new()),
+            allow_client_ddl: Some(true),
             metadata_cache_limit_bytes: Some(0),
             admission: ServerAdmissionFileConfig {
                 max_queued_attempts: Some(0),
                 max_queue_wait_ms: Some(0),
+                query_timeout_ms: Some(0),
                 device_profiles: Vec::new(),
             },
             native: ServerNativeFileConfig {
@@ -229,6 +242,7 @@ impl ServerFile {
                 global_sealed_max_bytes: Some(0),
                 sealed_ttl_secs: Some(0),
                 shutdown_grace_secs: Some(0),
+                otlp: ServerOtlpFileConfig { endpoint: Some(String::new()), export_interval_secs: Some(0) },
             },
             cugraph: ServerCugraphFileConfig {
                 enabled: Some(false),

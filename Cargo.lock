@@ -93,6 +93,7 @@ dependencies = [
  "futures",
  "hex",
  "libc",
+ "opentelemetry-proto",
  "parquet",
  "proptest",
  "prost",
@@ -108,6 +109,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tonic",
+ "tonic-health",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -310,7 +312,16 @@ dependencies = [
  "algeon-cuml-sys",
  "algeon-cuvs-sys",
  "algeon-iceberg",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
+ "tonic",
+ "tonic-health",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]
@@ -6230,6 +6241,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]
@@ -6304,6 +6316,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "rustls-native-certs",
  "socket2",
  "sync_wrapper",
  "tokio",
@@ -6314,6 +6327,19 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
+]
+
+[[package]]
+name = "tonic-health"
+version = "0.14.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc97d645691d64d96db1afe386d0d2918ac84ab56e2c91e153f22f6349a378cd"
+dependencies = [
+ "prost",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
 ]
 
 [[package]]
@@ -6351,8 +6377,6 @@ dependencies = [
  "datafusion",
  "futures",
  "iceberg",
- "opentelemetry",
- "opentelemetry-proto",
  "parquet",
  "prost",
  "reqwest",
@@ -6463,6 +6487,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-serde"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704b1aeb7be0d0a84fc9828cae51dab5970fee5088f83d1dd7ee6f6246fc6ff1"
+dependencies = [
+ "serde",
+ "tracing-core",
+]
+
+[[package]]
 name = "tracing-subscriber"
 version = "0.3.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6472,12 +6506,15 @@ dependencies = [
  "nu-ansi-term",
  "once_cell",
  "regex-automata",
+ "serde",
+ "serde_json",
  "sharded-slab",
  "smallvec",
  "thread_local",
  "tracing",
  "tracing-core",
  "tracing-log",
+ "tracing-serde",
 ]
 
 [[package]]

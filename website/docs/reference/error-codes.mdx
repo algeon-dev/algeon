@@ -65,6 +65,11 @@ apply.
   An error message that already quotes the native message is not extended.
 - `invalid_configuration` has kind `invalid_input`. `algorithm_did_not_converge`
   returns `FAILED_PRECONDITION`.
+- `query_timeout` has kind `cancelled` and returns `DEADLINE_EXCEEDED`. The
+  server's [query timeout](./server-configuration.mdx#query-timeout) stopped
+  the statement. A client cancel is `cancelled` with `CANCELLED`.
+- `statement_not_permitted` has kind `permission_denied`. The server
+  [does not allow DDL from clients](./server-configuration.mdx#client-ddl).
 - A query that names an unknown table or column fails in DataFusion's planner,
   so the server classifies it as `datafusion_planning` or `field_not_found` and
   returns DataFusion's text. `DROP` of a missing object and an unknown GPU

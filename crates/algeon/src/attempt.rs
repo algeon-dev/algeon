@@ -1072,8 +1072,19 @@ impl QueryAttempt {
         let _ = self.state.handle.record_planning_finished();
     }
 
-    /// Cancels the attempt's cancellation token and commits `Cancelled`.
+    /// Cancels the attempt's cancellation token and commits `Cancelled`. An
+    /// elapsed deadline commits first, so the report keeps its reason.
     pub(crate) fn cancel_before_stream(&self) {
+        {
+            let owner = self.owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(owner) = owner.as_ref() {
+                let _ = commit_effective_cancellation(
+                    owner,
+                    &self.state.cancellation,
+                    "algeon_datafusion.attempt.cancel_before_stream",
+                );
+            }
+        }
         self.state.cancellation.cancel();
         self.commit(AttemptOutcome::Cancelled);
     }

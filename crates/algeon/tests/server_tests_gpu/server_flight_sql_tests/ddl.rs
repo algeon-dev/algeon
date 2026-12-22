@@ -592,3 +592,47 @@ async fn prepared_ddl_double_execute_is_deduplicated_on_query_channel() {
     assert_eq!(batches.len(), 1);
     assert_eq!(int_value(batches[0].column(0)), Some(2));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_client_ddl_leaves_the_catalog_as_the_operator_registered_it() {
+    let (listener, addr) = free_local_addr();
+    let dir = tempfile::tempdir().unwrap();
+    let data_root = dir.path().join("data");
+    std::fs::create_dir(&data_root).unwrap();
+    write_update_edges_parquet(&data_root.join("edges.parquet"));
+    let init_sql = dir.path().join("init.sql");
+    std::fs::write(&init_sql, "CREATE VIEW edge_view AS SELECT src FROM edges").unwrap();
+    let mut config = test_server_config();
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    config.data_root = Some(data_root);
+    config.init_sql = Some(init_sql);
+    config.allow_client_ddl = false;
+
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    let mut client = connect_with_retry(addr).await;
+
+    for ddl in ["DROP VIEW edge_view", "CREATE VIEW added AS SELECT 1 AS x", "CREATE SCHEMA added"] {
+        let failures = [
+            client.execute(ddl.to_string(), None).await.map(drop),
+            client.execute_update(ddl.to_string(), None).await.map(drop),
+            client.prepare(ddl.to_string(), None).await.map(drop),
+        ];
+        for failure in failures {
+            let status = unwrap_flight_status(failure.expect_err(ddl));
+            assert_eq!(status.code(), Code::PermissionDenied, "{ddl}: {status:?}");
+            assert_error_metadata(&status, "statement_not_permitted", "permission_denied", "permanent");
+        }
+    }
+
+    let edges = execute_batches(&mut client, "SELECT COUNT(*) FROM edge_view").await;
+    assert_eq!(int_value(edges[0].column(0)), Some(2));
+    let added = execute_batches(
+        &mut client,
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'added' OR table_schema = 'added'",
+    )
+    .await;
+    assert_eq!(int_value(added[0].column(0)), Some(0));
+
+    server.abort();
+}

@@ -4,16 +4,22 @@ use super::{PathBuf, Result, ServerError, file::ServerFile};
 use crate::name_suggestion::closest_name;
 
 /// Path to the TOML server config file; `--config` on the `algeon_server`
-/// command line takes precedence. This and [`ALGEON_SERVER_LOG_ENV`] are the
-/// two `ALGEON_SERVER_*` variables without a TOML location.
+/// command line takes precedence. This, [`ALGEON_SERVER_LOG_ENV`] and
+/// [`ALGEON_SERVER_LOG_FORMAT_ENV`] are the `ALGEON_SERVER_*` variables
+/// without a TOML location.
 pub const ALGEON_SERVER_CONFIG_FILE_ENV: &str = "ALGEON_SERVER_CONFIG_FILE";
 /// Tracing log filter for the `algeon_server` process, defaulting to `info`.
 /// `--log` takes precedence. Logging starts before the configuration loads,
 /// so this variable has no TOML location.
 pub const ALGEON_SERVER_LOG_ENV: &str = "ALGEON_SERVER_LOG";
+/// Log format of the `algeon_server` process, `text` (the default) or `json`.
+/// `--log-format` takes precedence. It has no TOML location, like
+/// [`ALGEON_SERVER_LOG_ENV`].
+pub const ALGEON_SERVER_LOG_FORMAT_ENV: &str = "ALGEON_SERVER_LOG_FORMAT";
 
 const ENV_PREFIX: &str = "ALGEON_SERVER_";
-const PROCESS_LEVEL_NAMES: [&str; 2] = [ALGEON_SERVER_CONFIG_FILE_ENV, ALGEON_SERVER_LOG_ENV];
+const PROCESS_LEVEL_NAMES: [&str; 3] =
+    [ALGEON_SERVER_CONFIG_FILE_ENV, ALGEON_SERVER_LOG_ENV, ALGEON_SERVER_LOG_FORMAT_ENV];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeafKind {
@@ -94,7 +100,7 @@ impl ServerEnvironment {
                 environment.config_file = (!value.is_empty()).then(|| PathBuf::from(value));
                 continue;
             }
-            if name == ALGEON_SERVER_LOG_ENV {
+            if name == ALGEON_SERVER_LOG_ENV || name == ALGEON_SERVER_LOG_FORMAT_ENV {
                 continue;
             }
             let Some(leaf) = leaves.iter().find(|leaf| leaf.env_name == name) else {

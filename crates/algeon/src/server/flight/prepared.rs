@@ -1,14 +1,14 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
 
 use super::{
-    DatafusionAlgeonFlightSqlService, Error, ErrorCode, LogicalPlan, MlForestModelDigest, StatementExecutionDomain,
-    ownership::Owner, verify_sql_statement_namespace, verify_update_ddl,
+    DatafusionAlgeonFlightSqlService, Error, ErrorCode, LogicalPlan, MlForestModelDigest, ParameterBinding,
+    StatementExecutionDomain, StatementParameters, ownership::Owner, verify_sql_statement_namespace, verify_update_ddl,
 };
 use crate::server::adapter_error::Result;
 
@@ -49,6 +49,10 @@ pub(super) struct PreparedStatementEntry {
     /// Set after the first successful execution. Only consulted for
     /// `no_result_ddl` handles, to turn a repeat execution into a no-op.
     pub(super) executed: AtomicBool,
+    pub(super) parameters: StatementParameters,
+    /// Row of the last `DoPut` for this handle. `GetFlightInfo` copies it into
+    /// the ticket.
+    binding: Mutex<Option<Arc<ParameterBinding>>>,
 }
 
 impl PreparedStatementEntry {
@@ -57,8 +61,25 @@ impl PreparedStatementEntry {
         no_result_ddl: bool,
         execution_domain: StatementExecutionDomain,
         forest_model_digests: Vec<MlForestModelDigest>,
+        parameters: StatementParameters,
     ) -> Self {
-        Self { sql, no_result_ddl, execution_domain, forest_model_digests, executed: AtomicBool::new(false) }
+        Self {
+            sql,
+            no_result_ddl,
+            execution_domain,
+            forest_model_digests,
+            executed: AtomicBool::new(false),
+            parameters,
+            binding: Mutex::default(),
+        }
+    }
+
+    pub(super) fn binding(&self) -> Option<Arc<ParameterBinding>> {
+        self.binding.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(super) fn set_binding(&self, binding: Option<Arc<ParameterBinding>>) {
+        *self.binding.lock().unwrap_or_else(PoisonError::into_inner) = binding;
     }
 
     /// True when this is a no-result-set DDL handle that has already executed
@@ -129,7 +150,7 @@ impl PreparedStatementStore {
         owner: Owner,
         entry: PreparedStatementEntry,
     ) -> std::result::Result<(), PreparedStatementLimit> {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.entries.len() >= MAX_PREPARED_STATEMENTS {
             return Err(PreparedStatementLimit::Global);
         }
@@ -151,7 +172,7 @@ impl PreparedStatementStore {
 
     /// Resolve `handle` for a caller that has already been authorized.
     pub(super) fn get(&self, handle: &str) -> Option<Arc<PreparedStatementEntry>> {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.entries.get(handle).map(Arc::clone)
     }
 
@@ -159,7 +180,7 @@ impl PreparedStatementStore {
     /// handle was removed, so closing an unknown handle is a traceable no-op
     /// that returns `false`.
     pub(super) fn remove(&self, handle: &str, owner: &Owner) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.entries.remove(handle).is_none() {
             return false;
         }
@@ -175,7 +196,7 @@ impl PreparedStatementStore {
     /// Live handle count. Test-only hook for asserting that quota is released.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entries.len()
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).entries.len()
     }
 }
 
@@ -206,26 +227,18 @@ impl PreparedStatementLimit {
 
 impl DatafusionAlgeonFlightSqlService {
     pub(super) fn verify_prepared_statement_plan(&self, plan: &LogicalPlan) -> Result<()> {
+        const OPERATION: &str = "algeon_datafusion.server.flight.do_action_create_prepared_statement.verify_plan";
+        self.verify_client_ddl(plan, OPERATION)?;
         match plan {
-            LogicalPlan::Ddl(ddl) => verify_update_ddl(
-                ddl,
-                "algeon_datafusion.server.flight.do_action_create_prepared_statement.verify_plan",
-            ),
+            LogicalPlan::Ddl(ddl) => verify_update_ddl(ddl, OPERATION),
             LogicalPlan::Dml(_) | LogicalPlan::Copy(_) => Err(Error::new(
                 ErrorCode::UnsupportedOperator,
-                "algeon_datafusion.server.flight.do_action_create_prepared_statement.verify_plan",
+                OPERATION,
                 "Flight SQL prepared DML and COPY statements are not supported",
             )),
-            LogicalPlan::Statement(statement) => verify_sql_statement_namespace(
-                statement,
-                "algeon_datafusion.server.flight.do_action_create_prepared_statement.verify_plan",
-            ),
+            LogicalPlan::Statement(statement) => verify_sql_statement_namespace(statement, OPERATION),
             _ => Ok(()),
         }
-    }
-
-    pub(super) fn prepared_statement_has_result_set(&self, plan: &LogicalPlan) -> bool {
-        !matches!(plan, LogicalPlan::Ddl(_))
     }
 }
 
@@ -239,7 +252,13 @@ mod tests {
     }
 
     fn entry() -> PreparedStatementEntry {
-        PreparedStatementEntry::new("SELECT 1".to_string(), false, StatementExecutionDomain::Data, Vec::new())
+        PreparedStatementEntry::new(
+            "SELECT 1".to_string(),
+            false,
+            StatementExecutionDomain::Data,
+            Vec::new(),
+            StatementParameters::default(),
+        )
     }
 
     fn fill(store: &PreparedStatementStore, owner: &Owner, count: usize) {

@@ -3,6 +3,7 @@ use std::{
     fs,
     net::TcpListener,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -135,6 +136,25 @@ async fn cugraph_dsl_metadata_and_dry_run_work_over_flight_sql_view() {
     ] {
         client.execute(sql, None).await.unwrap().try_decode_schema().unwrap();
     }
+
+    // A parameter can filter the relation of a graph function, but the
+    // function reads its options before parameters are bound.
+    let sql = "SELECT * FROM cugraph_bfs(edges => (SELECT src, dst, weight FROM target_edges WHERE src >= $1), source_vertex => 0)";
+    let mut prepared = client.prepare(sql.to_string(), None).await.unwrap();
+    let parameters = RecordBatch::try_from_iter([("src", Arc::new(Int64Array::from(vec![0])) as ArrayRef)]).unwrap();
+    prepared.set_parameters(parameters).unwrap();
+    let info = prepared.execute().await.unwrap();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let bound = client.do_get(ticket).await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+    let literal = execute_batches(&mut client, &sql.replace("$1", "0")).await;
+    let rows = |batches: &[RecordBatch]| batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+    assert_eq!(rows(&bound), rows(&literal));
+    assert!(rows(&bound) > 0);
+    let option = "SELECT * FROM cugraph_bfs(edges => (SELECT src, dst, weight FROM target_edges), source_vertex => $1)";
+    let FlightError::Tonic(status) = client.prepare(option.to_string(), None).await.map(drop).unwrap_err() else {
+        panic!("a planning failure is a gRPC status");
+    };
+    assert!(status.message().contains("source_vertex or source_vertices must be a literal"), "{status:?}");
 
     execute_batches(
         &mut client,
@@ -500,17 +520,17 @@ fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
 }
 
 fn write_edge_parquet(path: &Path) {
-    let schema = std::sync::Arc::new(Schema::new(vec![
+    let schema = Arc::new(Schema::new(vec![
         Field::new("src", DataType::Int64, false),
         Field::new("dst", DataType::Int64, false),
         Field::new("weight", DataType::Float64, false),
     ]));
     let batch = RecordBatch::try_new(
-        std::sync::Arc::clone(&schema),
+        Arc::clone(&schema),
         vec![
-            std::sync::Arc::new(Int64Array::from(vec![0_i64, 1, 0])) as ArrayRef,
-            std::sync::Arc::new(Int64Array::from(vec![1_i64, 2, 3])) as ArrayRef,
-            std::sync::Arc::new(Float64Array::from(vec![1.0_f64, 1.0, 1.0])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![0_i64, 1, 0])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![1_i64, 2, 3])) as ArrayRef,
+            Arc::new(Float64Array::from(vec![1.0_f64, 1.0, 1.0])) as ArrayRef,
         ],
     )
     .unwrap();
@@ -522,17 +542,17 @@ fn write_edge_parquet(path: &Path) {
 }
 
 fn write_nullable_edge_parquet(path: &Path) {
-    let schema = std::sync::Arc::new(Schema::new(vec![
+    let schema = Arc::new(Schema::new(vec![
         Field::new("src", DataType::Int64, true),
         Field::new("dst", DataType::Int64, true),
         Field::new("weight", DataType::Float64, true),
     ]));
     let batch = RecordBatch::try_new(
-        std::sync::Arc::clone(&schema),
+        Arc::clone(&schema),
         vec![
-            std::sync::Arc::new(Int64Array::from(vec![0_i64, 1, 0])) as ArrayRef,
-            std::sync::Arc::new(Int64Array::from(vec![1_i64, 2, 3])) as ArrayRef,
-            std::sync::Arc::new(Float64Array::from(vec![1.0_f64, 1.0, 1.0])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![0_i64, 1, 0])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![1_i64, 2, 3])) as ArrayRef,
+            Arc::new(Float64Array::from(vec![1.0_f64, 1.0, 1.0])) as ArrayRef,
         ],
     )
     .unwrap();
@@ -544,17 +564,17 @@ fn write_nullable_edge_parquet(path: &Path) {
 }
 
 fn write_disconnected_edge_parquet(path: &Path) {
-    let schema = std::sync::Arc::new(Schema::new(vec![
+    let schema = Arc::new(Schema::new(vec![
         Field::new("src", DataType::Int64, false),
         Field::new("dst", DataType::Int64, false),
         Field::new("weight", DataType::Float64, false),
     ]));
     let batch = RecordBatch::try_new(
-        std::sync::Arc::clone(&schema),
+        Arc::clone(&schema),
         vec![
-            std::sync::Arc::new(Int64Array::from(vec![0_i64, 0, 2, 10, 99])) as ArrayRef,
-            std::sync::Arc::new(Int64Array::from(vec![1_i64, 2, 3, 11, 3])) as ArrayRef,
-            std::sync::Arc::new(Float64Array::from(vec![1.0_f64, 1.0, 1.0, 1.0, 1.0])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![0_i64, 0, 2, 10, 99])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![1_i64, 2, 3, 11, 3])) as ArrayRef,
+            Arc::new(Float64Array::from(vec![1.0_f64, 1.0, 1.0, 1.0, 1.0])) as ArrayRef,
         ],
     )
     .unwrap();
@@ -566,16 +586,15 @@ fn write_disconnected_edge_parquet(path: &Path) {
 }
 
 fn write_vertex_key_parquet(path: &Path, vertex_col: &str, key_col: &str, rows: &[(i64, i64)]) {
-    let schema = std::sync::Arc::new(Schema::new(vec![
+    let schema = Arc::new(Schema::new(vec![
         Field::new(vertex_col, DataType::Int64, false),
         Field::new(key_col, DataType::Int64, false),
     ]));
     let batch = RecordBatch::try_new(
-        std::sync::Arc::clone(&schema),
+        Arc::clone(&schema),
         vec![
-            std::sync::Arc::new(Int64Array::from(rows.iter().map(|(vertex, _)| *vertex).collect::<Vec<_>>()))
-                as ArrayRef,
-            std::sync::Arc::new(Int64Array::from(rows.iter().map(|(_, key)| *key).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(Int64Array::from(rows.iter().map(|(vertex, _)| *vertex).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(Int64Array::from(rows.iter().map(|(_, key)| *key).collect::<Vec<_>>())) as ArrayRef,
         ],
     )
     .unwrap();
@@ -587,12 +606,9 @@ fn write_vertex_key_parquet(path: &Path, vertex_col: &str, key_col: &str, rows: 
 }
 
 fn write_key_parquet(path: &Path, key_col: &str, keys: &[i64]) {
-    let schema = std::sync::Arc::new(Schema::new(vec![Field::new(key_col, DataType::Int64, false)]));
-    let batch = RecordBatch::try_new(
-        std::sync::Arc::clone(&schema),
-        vec![std::sync::Arc::new(Int64Array::from(keys.to_vec())) as ArrayRef],
-    )
-    .unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(key_col, DataType::Int64, false)]));
+    let batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(keys.to_vec())) as ArrayRef]).unwrap();
     let file = fs::File::create(path).unwrap();
     let props = WriterProperties::builder().build();
     let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
