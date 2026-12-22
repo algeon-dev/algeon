@@ -1,4 +1,5 @@
 use cudf::testing;
+use datafusion::physical_expr::expressions::cast;
 
 use super::*;
 use crate::native::ParquetReadStrategyConfig;
@@ -6,12 +7,12 @@ use crate::native::ParquetReadStrategyConfig;
 fn timestamp_timezone_residual_hash_join_plan(
     left: Arc<dyn ExecutionPlan>,
     right: Arc<dyn ExecutionPlan>,
-    include_in_list: bool,
+    residual: fn(&SchemaRef) -> Arc<dyn PhysicalExpr>,
 ) -> Arc<dyn ExecutionPlan> {
     let left_schema = left.schema();
     let right_schema = right.schema();
-    let (filter_expr, filter_schema) =
-        timestamp_timezone_residual_filter_expr(&left_schema, &right_schema, include_in_list);
+    let filter_schema = timestamp_timezone_residual_filter_schema(&left_schema, &right_schema);
+    let filter_expr = residual(&filter_schema);
     let filter =
         timestamp_timezone_residual_join_filter(filter_expr, Arc::clone(&filter_schema), &left_schema, &right_schema);
     let join: Arc<dyn ExecutionPlan> = Arc::new(
@@ -136,7 +137,8 @@ fn timestamp_timezone_residual_nested_loop_join_plan(
 ) -> Arc<dyn ExecutionPlan> {
     let left_schema = left.schema();
     let right_schema = right.schema();
-    let (filter_expr, filter_schema) = timestamp_timezone_residual_filter_expr(&left_schema, &right_schema, false);
+    let filter_schema = timestamp_timezone_residual_filter_schema(&left_schema, &right_schema);
+    let filter_expr = timestamp_timezone_residual_comparison(&filter_schema);
     let filter =
         timestamp_timezone_residual_join_filter(filter_expr, Arc::clone(&filter_schema), &left_schema, &right_schema);
     let join: Arc<dyn ExecutionPlan> = Arc::new(
@@ -156,33 +158,42 @@ fn timestamp_timezone_residual_nested_loop_join_plan(
     aggregate_sort_limit_join_plan(join)
 }
 
-fn timestamp_timezone_residual_filter_expr(
-    left_schema: &SchemaRef,
-    right_schema: &SchemaRef,
-    include_in_list: bool,
-) -> (Arc<dyn PhysicalExpr>, SchemaRef) {
-    let filter_schema = Arc::new(Schema::new(vec![
+fn timestamp_timezone_residual_filter_schema(left_schema: &SchemaRef, right_schema: &SchemaRef) -> SchemaRef {
+    Arc::new(Schema::new(vec![
         left_schema.field_with_name("l_event_ts").unwrap().clone(),
         right_schema.field_with_name("r_event_ts").unwrap().clone(),
-    ]));
-    let comparison = binary(
-        col("l_event_ts", &filter_schema).unwrap(),
+    ]))
+}
+
+fn timestamp_timezone_residual_comparison(filter_schema: &SchemaRef) -> Arc<dyn PhysicalExpr> {
+    binary(
+        col("l_event_ts", filter_schema).unwrap(),
         Operator::Lt,
-        col("r_event_ts", &filter_schema).unwrap(),
-        &filter_schema,
+        col("r_event_ts", filter_schema).unwrap(),
+        filter_schema,
     )
-    .unwrap();
-    if !include_in_list {
-        return (comparison, filter_schema);
-    }
+    .unwrap()
+}
+
+fn timestamp_timezone_residual_in_list_and_comparison(filter_schema: &SchemaRef) -> Arc<dyn PhysicalExpr> {
     let in_list_expr = in_list(
-        col("l_event_ts", &filter_schema).unwrap(),
+        col("l_event_ts", filter_schema).unwrap(),
         vec![lit(ScalarValue::TimestampMicrosecond(Some(100), Some("UTC".into())))],
         &false,
         filter_schema.as_ref(),
     )
     .unwrap();
-    (binary(in_list_expr, Operator::And, comparison, &filter_schema).unwrap(), filter_schema)
+    binary(in_list_expr, Operator::And, timestamp_timezone_residual_comparison(filter_schema), filter_schema).unwrap()
+}
+
+fn timezone_to_timezone_free_residual_comparison(filter_schema: &SchemaRef) -> Arc<dyn PhysicalExpr> {
+    let wall_clock = cast(
+        col("r_event_ts", filter_schema).unwrap(),
+        filter_schema,
+        DataType::Timestamp(TimeUnit::Microsecond, None),
+    )
+    .unwrap();
+    binary(col("l_event_ts", filter_schema).unwrap(), Operator::Lt, wall_clock, filter_schema).unwrap()
 }
 
 fn timestamp_timezone_residual_join_filter(
@@ -201,27 +212,17 @@ fn timestamp_timezone_residual_join_filter(
     )
 }
 
-fn hash_join_filter_rejects_timestamp_timezone_residual_comparison() {
+fn hash_join_filter_rejects_timezone_to_timezone_free_residual_comparison() {
     let dir = unique_temp_dir("algeon-datafusion-native-lowering-hash-join-filter-timestamp-tz");
     let left_path = dir.join("left.parquet");
     let right_path = dir.join("right.parquet");
     write_join_left_timestamp_tz_parquet_file(&left_path);
     write_join_right_timestamp_tz_parquet_file(&right_path);
-    let plan = timestamp_timezone_residual_hash_join_plan(parquet_scan(&left_path), parquet_scan(&right_path), false);
-
-    let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
-
-    assert_native_rejection(&result, CapabilityReason::UnsupportedType);
-    fs::remove_dir_all(dir).unwrap();
-}
-
-fn hash_join_filter_rejects_timestamp_timezone_residual_in_list() {
-    let dir = unique_temp_dir("algeon-datafusion-native-lowering-hash-join-filter-timestamp-tz-in-list");
-    let left_path = dir.join("left.parquet");
-    let right_path = dir.join("right.parquet");
-    write_join_left_timestamp_tz_parquet_file(&left_path);
-    write_join_right_timestamp_tz_parquet_file(&right_path);
-    let plan = timestamp_timezone_residual_hash_join_plan(parquet_scan(&left_path), parquet_scan(&right_path), true);
+    let plan = timestamp_timezone_residual_hash_join_plan(
+        parquet_scan(&left_path),
+        parquet_scan(&right_path),
+        timezone_to_timezone_free_residual_comparison,
+    );
 
     let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
 
@@ -237,16 +238,8 @@ fn residual_variants_tc_resrej_cases_1() {
             hash_join_filter_rejects_list_null_predicate_residual,
         ),
         (
-            "hash_join_filter_rejects_timestamp_timezone_residual_comparison",
-            hash_join_filter_rejects_timestamp_timezone_residual_comparison,
-        ),
-        (
-            "hash_join_filter_rejects_timestamp_timezone_residual_in_list",
-            hash_join_filter_rejects_timestamp_timezone_residual_in_list,
-        ),
-        (
-            "nested_loop_join_filter_rejects_timestamp_timezone_residual_comparison",
-            nested_loop_join_filter_rejects_timestamp_timezone_residual_comparison,
+            "hash_join_filter_rejects_timezone_to_timezone_free_residual_comparison",
+            hash_join_filter_rejects_timezone_to_timezone_free_residual_comparison,
         ),
         ("hash_join_filter_rejects_integer_divide_residual", hash_join_filter_rejects_integer_divide_residual),
     ]);
@@ -280,7 +273,37 @@ fn hash_join_filter_rejects_integer_divide_residual() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn nested_loop_join_filter_rejects_timestamp_timezone_residual_comparison() {
+#[test]
+fn hash_join_filter_timestamp_timezone_comparison_and_in_list_lower_to_native_residual_predicate() {
+    let dir = unique_temp_dir("algeon-datafusion-native-lowering-hash-join-filter-timestamp-tz-in-list");
+    let left_path = dir.join("left.parquet");
+    let right_path = dir.join("right.parquet");
+    write_join_left_timestamp_tz_parquet_file(&left_path);
+    write_join_right_timestamp_tz_parquet_file(&right_path);
+    let plan = timestamp_timezone_residual_hash_join_plan(
+        parquet_scan(&left_path),
+        parquet_scan(&right_path),
+        timestamp_timezone_residual_in_list_and_comparison,
+    );
+
+    let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
+
+    assert_eq!(result.selected_count(), 1, "outcomes={:?}", result.report.outcomes());
+    assert_eq!(result.not_selected_count(), 0, "outcomes={:?}", result.report.outcomes());
+    let join = rewritten_native_join(&result);
+    let residual = join.spec.residual_predicate.as_ref().expect("join filter should lower as residual predicate");
+    assert!(matches!(
+        residual,
+        Expr::Binary { left, right, op: BinaryOp::And, .. }
+            if matches!(left.as_ref(), Expr::InList { list, negated: false, .. } if list.len() == 1)
+                && matches!(right.as_ref(), Expr::Binary { op: BinaryOp::Lt, .. })
+    ));
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn nested_loop_join_filter_timestamp_timezone_comparison_lowers_to_native_residual_predicate() {
     let dir = unique_temp_dir("algeon-datafusion-native-lowering-nested-loop-filter-timestamp-tz");
     let left_path = dir.join("left.parquet");
     let right_path = dir.join("right.parquet");
@@ -290,7 +313,12 @@ fn nested_loop_join_filter_rejects_timestamp_timezone_residual_comparison() {
 
     let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
 
-    assert_native_rejection(&result, CapabilityReason::UnsupportedType);
+    assert_eq!(result.selected_count(), 1, "outcomes={:?}", result.report.outcomes());
+    assert_eq!(result.not_selected_count(), 0, "outcomes={:?}", result.report.outcomes());
+    let join = rewritten_native_join(&result);
+    let residual = join.spec.residual_predicate.as_ref().expect("join filter should lower as residual predicate");
+    assert!(matches!(residual, Expr::Binary { op: BinaryOp::Lt, .. }), "{residual:?}");
+
     fs::remove_dir_all(dir).unwrap();
 }
 

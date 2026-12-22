@@ -19,7 +19,7 @@ use datafusion::{
     physical_plan::windows::WindowUDFExpr,
 };
 use query_planning::{
-    datatypes::{is_supported_list_carry_type, is_timestamp_with_timezone},
+    datatypes::is_supported_list_carry_type,
     expr::{
         AggregateFunction as NativeAggregateFunction, Expr as NativeExpr, LimitSpec as NativeLimitSpec,
         LiteralValue as NativeLiteralValue, SortExpr as NativeSortExpr, SortSpec as NativeSortSpec,
@@ -463,10 +463,7 @@ fn parse_lag_lead_args(
     validate_physical_expr_contract(&value_expr, input_schema)?;
     let value_type =
         value_expr.data_type(input_schema.as_ref()).map_err(|_error| CapabilityReason::UnsupportedExpression)?;
-    if !is_supported_arrow_type(&value_type)
-        || is_timestamp_with_timezone(&value_type)
-        || is_supported_list_carry_type(&value_type)
-    {
+    if !is_supported_arrow_type(&value_type) || is_supported_list_carry_type(&value_type) {
         return Err(ExpressionRejection::unsupported_value_type(&value_expr, value_type).into());
     }
     let offset = match args.get(1) {
@@ -483,10 +480,7 @@ fn parse_lag_lead_args(
 fn validate_window_value_expr(expr: &Arc<dyn PhysicalExpr>, input_schema: &SchemaRef) -> Result<(), LoweringFailure> {
     validate_physical_expr_contract(expr, input_schema)?;
     let data_type = expr.data_type(input_schema.as_ref()).map_err(|_error| CapabilityReason::UnsupportedExpression)?;
-    if is_supported_arrow_type(&data_type)
-        && !is_timestamp_with_timezone(&data_type)
-        && !is_supported_list_carry_type(&data_type)
-    {
+    if is_supported_arrow_type(&data_type) && !is_supported_list_carry_type(&data_type) {
         Ok(())
     } else {
         Err(ExpressionRejection::unsupported_value_type(expr, data_type).into())

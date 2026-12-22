@@ -26,8 +26,8 @@ use super::{
     },
     types::{
         is_integral_type, require_arithmetic_type, require_boolean, require_comparable_types, require_compatible_types,
-        require_date_or_timestamp, require_integral_type, require_remainder_type, require_scalar_operator_value,
-        require_string, require_timezone_free_operator_key, temporal_duration_binary_output_type,
+        require_date_or_timestamp, require_integral_type, require_remainder_type, require_scalar_operator_key,
+        require_scalar_operator_value, require_string, temporal_duration_binary_output_type,
     },
 };
 use crate::{
@@ -143,8 +143,8 @@ pub(crate) fn validate_join_capability(
         validate_join_column_ref(&key.right, JoinSide::Right)?;
         let left_type = validate_column(key.left.name(), left_schema, left_available, ctx)?;
         let right_type = validate_column(key.right.name(), right_schema, right_available, ctx)?;
-        require_timezone_free_operator_key(&left_type, "join left key")?;
-        require_timezone_free_operator_key(&right_type, "join right key")?;
+        require_scalar_operator_key(&left_type, "join left key")?;
+        require_scalar_operator_key(&right_type, "join right key")?;
         require_comparable_types(&left_type, &right_type)?;
     }
     // The AST checker runs first. Only when it refuses and the join form runs

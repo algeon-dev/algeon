@@ -348,7 +348,7 @@ fn temporal_unit_cast_overflows(source_type: &ArrowDataType, target_type: &Arrow
     };
     let int64_counts = (i128::from(i64::MIN), i128::from(i64::MAX));
     let (source_nanoseconds, (lowest_count, highest_count), target_nanoseconds) = match (source_type, target_type) {
-        (ArrowDataType::Timestamp(source, None), ArrowDataType::Timestamp(target, None))
+        (ArrowDataType::Timestamp(source, _), ArrowDataType::Timestamp(target, _))
         | (ArrowDataType::Duration(source), ArrowDataType::Duration(target)) => {
             (unit_nanoseconds(source), int64_counts, unit_nanoseconds(target))
         },
@@ -517,9 +517,7 @@ fn is_supported_integral_to_string_cast(source_type: &ArrowDataType, target_type
 
 /// Timestamp without a time zone, or duration, to `Int64`. Arrow reinterprets
 /// the stored count in the type's own unit, so the value is not rescaled to a
-/// common unit and a null stays null. A time zone does not change the stored
-/// count, but timezone-aware timestamps are carry types and are not expression
-/// values, so they stay outside the matrix.
+/// common unit and a null stays null.
 fn is_supported_temporal_count_cast(source_type: &ArrowDataType, target_type: &ArrowDataType) -> bool {
     matches!(
         (source_type, target_type),
@@ -555,12 +553,20 @@ fn is_supported_string_cast(source_type: &ArrowDataType, target_type: &ArrowData
     )
 }
 
+/// A timestamp with a timezone stores an instant in UTC, so a cast from it only
+/// changes the unit, and Arrow keeps the UTC count when the target has no
+/// timezone. A timestamp without one is wall clock time, which equals the
+/// instant only in a UTC target.
 fn is_supported_timestamp_cast(source_type: &ArrowDataType, target_type: &ArrowDataType) -> bool {
+    if let (ArrowDataType::Timestamp(_, source_zone), ArrowDataType::Timestamp(_, target_zone)) =
+        (source_type, target_type)
+    {
+        return source_zone.is_some() || target_zone.as_deref().is_none_or(|zone| matches!(zone, "UTC" | "+00:00"));
+    }
     matches!(
         (source_type, target_type),
         (ArrowDataType::Date32, ArrowDataType::Timestamp(_, None))
             | (ArrowDataType::Timestamp(_, None), ArrowDataType::Date32)
-            | (ArrowDataType::Timestamp(_, None), ArrowDataType::Timestamp(_, None))
             | (
                 ArrowDataType::Int8
                     | ArrowDataType::Int16

@@ -35,7 +35,7 @@ DataFusion, the DataFusion baseline remains in place.
 | Values | Columns and literals. |
 | Arithmetic | `+`, `-`, `*`, `/`, `%` and unary minus. Decimal `%` is not native. Integer `/`, any `%` and timestamp `+`/`-` are not evaluated in reader predicates; [join conditions](./native-evaluation-semantics.mdx#where-checked-operations-are-not-evaluated) evaluate them only in parts that cannot fail. |
 | Timestamp arithmetic | Two timezone-free timestamps of one unit subtract to a `Duration` of that unit. Such a timestamp plus or minus a duration gives a timestamp. Duration plus duration, date plus or minus duration, and date minus date are not native. |
-| Comparison and logic | Comparisons, `AND`, `OR`, `NOT`, null tests. |
+| Comparison and logic | Comparisons, `AND`, `OR`, `NOT`, null tests. Two timestamps compare when both have a time zone or neither has one. |
 | Conditionals | `CASE`. |
 | Strings and lists | `LIKE` and `ILIKE` with a literal pattern, `~`, `~*`, `!~` and `!~*` with a [regular expression](#regular-expressions), and literal `IN` lists. |
 | `TRY_CAST` | String to integer. |
@@ -53,7 +53,8 @@ states those rows, and how `CASE`, `AND` and `OR` limit them.
 | `Decimal128(p, 0)` | Any integer type. |
 | `Decimal128` | `Decimal128` of another precision or scale, `Float32`, or `Float64`. |
 | `Boolean` | Any integer type, `Float32` or `Float64`, as 0 and 1. |
-| Timestamp without a time zone | Another resolution, `DATE`, `BIGINT`, or a string. |
+| Timestamp without a time zone | Another resolution, `DATE`, `BIGINT`, a string, or a timestamp with the time zone `UTC` or `+00:00`. |
+| Timestamp with a time zone | Another resolution or time zone, or no time zone. The result keeps the UTC instant. |
 | `Duration` | Another resolution or `BIGINT`. |
 | `DATE` | A timestamp or a string. |
 | `Utf8`, `LargeUtf8`, `Utf8View` | `DATE`, or a timestamp without a time zone. |
@@ -64,7 +65,8 @@ is converted to UTC. Text with a zone name other than `UTC` or `GMT` fails the
 query on the GPU, where DataFusion looks the zone up.
 
 Not native: a float or boolean to a string, a timestamp to a numeric type
-other than `BIGINT`, and any cast from a timezone-aware timestamp. A cast to
+other than `BIGINT`, a timestamp with a time zone to anything but a timestamp,
+and a timestamp without one to a zone other than UTC. A cast to
 `BIGINT` yields the stored count in the type's own unit, so
 `CAST(next_view - event_time AS BIGINT)` over `TIMESTAMP(3)` columns is a
 millisecond difference.

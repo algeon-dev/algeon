@@ -28,7 +28,6 @@ use datafusion::{
 };
 use query_planning::{
     capability::is_cudf_median_input_type,
-    datatypes::is_timestamp_with_timezone,
     expr::AggregateFunction as NativeAggregateFunction,
     validation::{AggregateArgumentUse, is_validity_count_input_type},
 };
@@ -318,7 +317,7 @@ fn validate_operator_value_expr(
     input_schema: &SchemaRef,
 ) -> Result<(), LoweringRejection> {
     let data_type = expr.data_type(input_schema.as_ref()).map_err(|_error| CapabilityReason::UnsupportedExpression)?;
-    if is_timestamp_with_timezone(&data_type) || is_list_carry_type(&data_type) || is_narrow_decimal_carry(&data_type) {
+    if is_list_carry_type(&data_type) || is_narrow_decimal_carry(&data_type) {
         Err(ExpressionRejection::unsupported_value_type(expr, data_type).into())
     } else {
         Ok(())

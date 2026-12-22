@@ -120,15 +120,14 @@ impl SupportedBinaryOperator {
         }
     }
 
-    pub(super) const fn rejects_timestamp_timezone(self) -> bool {
+    pub(super) const fn is_arithmetic(self) -> bool {
+        matches!(self, Self::Add | Self::Subtract | Self::Multiply | Self::Divide | Self::Modulo)
+    }
+
+    pub(super) const fn is_comparison(self) -> bool {
         matches!(
             self,
-            Self::Add
-                | Self::Subtract
-                | Self::Multiply
-                | Self::Divide
-                | Self::Modulo
-                | Self::Eq
+            Self::Eq
                 | Self::NotEq
                 | Self::Lt
                 | Self::LtEq
@@ -137,10 +136,6 @@ impl SupportedBinaryOperator {
                 | Self::IsDistinctFrom
                 | Self::IsNotDistinctFrom
         )
-    }
-
-    pub(super) const fn rejects_list_carry(self) -> bool {
-        self.rejects_timestamp_timezone()
     }
 }
 
@@ -367,8 +362,7 @@ pub(in crate::native) fn is_numeric_or_decimal_type(data_type: &DataType) -> boo
 }
 
 pub(in crate::native) fn compatible_types(left: &DataType, right: &DataType) -> bool {
-    !is_timestamp_with_timezone(left)
-        && !is_timestamp_with_timezone(right)
+    is_timestamp_with_timezone(left) == is_timestamp_with_timezone(right)
         && !is_list_carry_type(left)
         && !is_list_carry_type(right)
         && !is_narrow_decimal_carry(left)

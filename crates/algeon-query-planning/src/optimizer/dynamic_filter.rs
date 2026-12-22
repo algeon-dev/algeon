@@ -37,7 +37,7 @@ use super::{
 };
 use crate::{
     backend::AnalysisContext,
-    datatypes::{is_supported_list_carry_type, is_timestamp_with_timezone},
+    datatypes::is_supported_list_carry_type,
     dynamic_filter::{
         DynamicFilterConsumer, DynamicFilterConsumerLowering, DynamicFilterConsumerReductionStage,
         DynamicFilterExecutionOptions, DynamicFilterId, DynamicFilterKind, DynamicFilterProducer, DynamicFilterRoute,
@@ -439,9 +439,7 @@ fn post_decode_consumer_for_orientation(
 }
 
 fn dynamic_filter_key_type_is_supported(field: &Field, ctx: AnalysisContext<'_>) -> bool {
-    ctx.backend().supports_type(field.data_type())
-        && !is_timestamp_with_timezone(field.data_type())
-        && !is_supported_list_carry_type(field.data_type())
+    ctx.backend().supports_type(field.data_type()) && !is_supported_list_carry_type(field.data_type())
 }
 
 fn populate_selected_consumer_diagnostics(

@@ -38,7 +38,7 @@ reads only the top-level validity of the column.
 | `Time32`, `Time64` | Full | At their Arrow resolutions. |
 | `Timestamp` without a time zone | Full | Second to nanosecond resolution. |
 | `Duration` | Full | Second to nanosecond resolution. |
-| `Timestamp` with a time zone | Carry | |
+| `Timestamp` with a time zone | Full | Compared, sorted and grouped as UTC instants. Date functions, arithmetic and conversion to text or `DATE` are not native. |
 | `Decimal32(P, S)`, `Decimal64(P, S)` | Carry | Returned as declared when the query has an Arrow schema. Untyped cuDF output maps to `Decimal128(38, S)`. |
 | `List<T>`, `LargeList<T>` | Carry | `T` is `Boolean`, an integer type, `Float32`, `Float64` or a string type. Output keeps `List` versus `LargeList`, the child field and nullability. |
 | `FixedSizeList<T, D>` | Carry | `T` is an integer type, `Float32` or `Float64`. `D` is positive. Output keeps `D`, the child field and nullability. |

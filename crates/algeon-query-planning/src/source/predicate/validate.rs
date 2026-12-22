@@ -8,7 +8,7 @@ use crate::{
     backend::AnalysisContext,
     datatypes::{
         arrow_decimal_scale_to_cudf_scale, is_narrow_decimal_carry_type, is_supported_ast_cast,
-        is_supported_list_carry_type, is_timestamp_with_timezone, temporal_arithmetic_can_fail_at_runtime,
+        is_supported_list_carry_type, temporal_arithmetic_can_fail_at_runtime,
     },
     expr::{BinaryOp, Expr, LiteralValue},
     source::{
@@ -167,7 +167,6 @@ fn reader_predicate_operator_outputs_boolean(op: BinaryOp) -> bool {
 
 fn reader_predicate_column_type_is_supported(data_type: &DataType, ctx: AnalysisContext<'_>) -> bool {
     ctx.backend().supports_type(data_type)
-        && !is_timestamp_with_timezone(data_type)
         && !is_supported_list_carry_type(data_type)
         && !is_narrow_decimal_carry_type(data_type)
 }
@@ -333,8 +332,12 @@ fn reader_predicate_literal_is_supported_for_type(
         DataType::Time64(unit) => {
             matches!(value, LiteralValue::Time64 { unit: literal_unit, .. } if literal_unit == unit)
         },
-        DataType::Timestamp(unit, None) => {
-            matches!(value, LiteralValue::Timestamp { unit: literal_unit, .. } if literal_unit == unit)
+        DataType::Timestamp(unit, timezone) => {
+            matches!(
+                value,
+                LiteralValue::Timestamp { unit: literal_unit, timezone: literal_timezone, .. }
+                    if literal_unit == unit && literal_timezone.is_some() == timezone.is_some()
+            )
         },
         DataType::Duration(unit) => {
             matches!(value, LiteralValue::Duration { unit: literal_unit, .. } if literal_unit == unit)

@@ -401,7 +401,7 @@ mod tests {
     }
 
     fn t(op: BinaryOp, raw: i64) -> Expr {
-        compare("t", op, LiteralValue::Timestamp { raw, unit: TimeUnit::Millisecond })
+        compare("t", op, LiteralValue::Timestamp { raw, unit: TimeUnit::Millisecond, timezone: None })
     }
 
     #[test]

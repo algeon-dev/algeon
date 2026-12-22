@@ -74,7 +74,7 @@ pub(crate) use join::walk_join_residual_column_sides;
 #[doc(hidden)]
 pub use types::{is_integral_type, is_string_type, is_validity_count_input_type};
 pub(crate) use types::{require_boolean, temporal_duration_binary_output_type};
-use types::{require_scalar_operator_value, require_timezone_free_operator_key, require_validity_count_input};
+use types::{require_scalar_operator_key, require_scalar_operator_value, require_validity_count_input};
 
 #[doc(hidden)]
 pub fn projection_schema_mismatch_error(
@@ -275,7 +275,7 @@ pub(crate) fn check_node(
             let input_available = available_columns(available_columns_by_node, aggregate.input)?;
             for expr in &aggregate.spec.group_exprs {
                 let data_type = validate_expr(expr, input.output_schema(), input_available, ctx)?;
-                require_timezone_free_operator_key(&data_type, "aggregate group key")?;
+                require_scalar_operator_key(&data_type, "aggregate group key")?;
             }
             let mut avg_input_types = Vec::new();
             for expr in &aggregate.spec.aggr_exprs {
@@ -283,7 +283,7 @@ pub(crate) fn check_node(
                 if aggregate_argument_use(&aggregate.spec, expr).reads_only_top_level_validity() {
                     require_validity_count_input(&data_type, "aggregate input")?;
                 } else {
-                    require_timezone_free_operator_key(&data_type, "aggregate input")?;
+                    require_scalar_operator_key(&data_type, "aggregate input")?;
                 }
                 if let Some(filter) = &expr.filter {
                     let filter_type = validate_expr(filter, input.output_schema(), input_available, ctx)?;
@@ -309,11 +309,11 @@ pub(crate) fn check_node(
             let input_available = available_columns(available_columns_by_node, window.input)?;
             for expr in &window.spec.partition_by {
                 let data_type = validate_expr(expr, input.output_schema(), input_available, ctx)?;
-                require_timezone_free_operator_key(&data_type, "window partition key")?;
+                require_scalar_operator_key(&data_type, "window partition key")?;
             }
             for sort_expr in &window.spec.order_by {
                 let data_type = validate_expr(&sort_expr.expr, input.output_schema(), input_available, ctx)?;
-                require_timezone_free_operator_key(&data_type, "window order key")?;
+                require_scalar_operator_key(&data_type, "window order key")?;
             }
             for function in &window.spec.functions {
                 match function {
@@ -370,7 +370,7 @@ pub(crate) fn check_node(
             let input_available = available_columns(available_columns_by_node, sort.input)?;
             for sort_expr in &sort.spec.expressions {
                 let data_type = validate_expr(&sort_expr.expr, input.output_schema(), input_available, ctx)?;
-                require_timezone_free_operator_key(&data_type, "sort key")?;
+                require_scalar_operator_key(&data_type, "sort key")?;
             }
             lower_sort_spec(&sort.spec)?;
         },

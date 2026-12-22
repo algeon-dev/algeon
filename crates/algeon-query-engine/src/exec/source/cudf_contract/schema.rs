@@ -261,7 +261,7 @@ pub(in crate::exec::source) fn cudf_partition_value(value: &LiteralValue) -> Res
         LiteralValue::Time64 { raw, unit } => {
             Ok(CudfPartitionValue::Duration { raw: *raw, resolution: timestamp_unit_to_cudf_resolution(unit) })
         },
-        LiteralValue::Timestamp { raw, unit } => {
+        LiteralValue::Timestamp { raw, unit, .. } => {
             Ok(CudfPartitionValue::Timestamp { raw: *raw, resolution: timestamp_unit_to_cudf_resolution(unit) })
         },
         LiteralValue::Duration { raw, unit } => {

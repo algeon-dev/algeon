@@ -762,7 +762,7 @@ mod tests {
 
     use arrow::{
         compute::SortOptions as ArrowSortOptions,
-        datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
+        datatypes::{DataType, Field, Schema, SchemaRef},
         record_batch::RecordBatch,
     };
     use cudf::testing;
@@ -917,12 +917,12 @@ mod tests {
     #[test]
     fn declared_output_ordering_sort_spec_reuses_native_sort_key_type_admission() {
         let schema = Arc::new(Schema::new(vec![Field::new(
-            "event_ts",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            "tags",
+            DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
             false,
         )]));
         let ordering = LexOrdering::new([PhysicalSortExpr::new(
-            col("event_ts", &schema).unwrap(),
+            col("tags", &schema).unwrap(),
             ArrowSortOptions::new(false, false),
         )])
         .expect("test ordering should be non-empty");
@@ -932,7 +932,7 @@ mod tests {
         let plan = builder.finish_with_host_sink(source).unwrap();
 
         let rejection = declared_output_ordering_sort_spec(&ordering, plan.root_node())
-            .expect_err("timestamp-with-timezone keys must stay rejected for appended declared-output ordering sorts");
+            .expect_err("list keys must stay rejected for appended declared-output ordering sorts");
 
         assert_eq!(rejection.reason(), CapabilityReason::UnsupportedType);
     }

@@ -523,3 +523,43 @@ async fn greatest_least_and_boolean_casts_match_datafusion() {
         .await;
     sessions.close().await;
 }
+
+/// `tz` holds instants. Each session time zone reads the literals differently.
+#[tokio::test]
+async fn timestamps_with_a_time_zone_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    for zone in ["+00:00", "+08:00", "America/New_York"] {
+        for session in [&sessions.gpu, &sessions.cpu] {
+            session.sql(&format!("SET datafusion.execution.time_zone = '{zone}'")).await.unwrap();
+        }
+        sessions
+            .assert_parity(&[
+                "SELECT id, tz FROM {t} WHERE tz >= TIMESTAMPTZ '2024-02-29T00:00:00Z' ORDER BY id",
+                "SELECT id, tz FROM {t} WHERE tz < '1970-01-01T00:00:00+05:00' OR tz IS NULL ORDER BY id",
+                "SELECT id FROM {t} WHERE tz BETWEEN '1969-12-31' AND '2000-03-10' ORDER BY id",
+                "SELECT id FROM {t} WHERE tz IN (TIMESTAMPTZ '1970-01-01T00:00:00Z', TIMESTAMPTZ '2020-03-01T00:00:00Z') ORDER BY id",
+                "SELECT id, tz IS DISTINCT FROM TIMESTAMPTZ '1970-01-01T00:00:00Z' AS a, \
+                 CASE WHEN tz > TIMESTAMPTZ '2000-01-01T00:00:00Z' THEN tz END AS b, coalesce(tz, TIMESTAMPTZ '2001-01-01T00:00:00Z') AS c, \
+                 greatest(tz, TIMESTAMPTZ '2000-01-01T00:00:00Z') AS d FROM {t} ORDER BY id",
+                "SELECT tz, id FROM {t} ORDER BY tz DESC NULLS LAST, id",
+                "SELECT tz, count(*) AS n, min(id) AS a FROM {t} GROUP BY tz ORDER BY tz",
+                "SELECT k, min(tz) AS a, max(tz) AS b, count(tz) AS c, count(DISTINCT tz) AS d FROM {t} GROUP BY k ORDER BY k",
+                "SELECT DISTINCT tz FROM {t} ORDER BY tz",
+                "SELECT count(*) AS n FROM {t} l JOIN {t} r ON l.tz = r.tz",
+                "SELECT count(*) AS n FROM {t} l JOIN {t} r ON l.k = r.k AND l.tz < r.tz",
+                "SELECT id, lag(tz) OVER (PARTITION BY k ORDER BY tz, id) AS a, max(tz) OVER (PARTITION BY k) AS b, \
+                 row_number() OVER (PARTITION BY tz ORDER BY id) AS c FROM {t} ORDER BY id",
+                "SELECT id, arrow_cast(tz, 'Timestamp(Second, None)') AS a, arrow_cast(tz, 'Timestamp(Nanosecond, Some(\"+02:00\"))') AS b, \
+                 date_trunc('month', arrow_cast(tz, 'Timestamp(Microsecond, None)')) AS c, \
+                 arrow_cast(ts, 'Timestamp(Millisecond, Some(\"UTC\"))') AS d FROM {t} ORDER BY id",
+            ])
+            .await;
+    }
+    // Wall clock time in another zone needs that zone's offset.
+    sessions
+        .on_gpu("SELECT arrow_cast(ts, 'Timestamp(Microsecond, Some(\"America/New_York\"))') AS r FROM t")
+        .await
+        .expect_err("a zone other than UTC");
+    sessions.close().await;
+}

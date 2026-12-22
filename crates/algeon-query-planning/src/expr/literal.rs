@@ -6,7 +6,7 @@
 //! whether a literal is supported in a given expression context is decided
 //! during expression lowering. This module does not make that decision.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 
@@ -78,14 +78,17 @@ pub enum LiteralValue {
         /// Time resolution. Arrow permits only microseconds and nanoseconds.
         unit: TimeUnit,
     },
-    /// Arrow timestamp scalar without a timezone.
+    /// Arrow timestamp scalar.
     ///
-    /// `raw` is the count of `unit` intervals since the Unix epoch.
+    /// `raw` is the count of `unit` intervals since the Unix epoch, in UTC when
+    /// the type has a timezone.
     Timestamp {
         /// Epoch-relative timestamp value in the given unit.
         raw: i64,
         /// Timestamp resolution.
         unit: TimeUnit,
+        /// Timezone of the Arrow type. It does not change `raw`.
+        timezone: Option<Arc<str>>,
     },
     /// Arrow duration scalar.
     ///
@@ -131,7 +134,7 @@ impl LiteralValue {
             Self::Date64(_) => DataType::Date64,
             Self::Time32 { unit, .. } => DataType::Time32(*unit),
             Self::Time64 { unit, .. } => DataType::Time64(*unit),
-            Self::Timestamp { unit, .. } => DataType::Timestamp(*unit, None),
+            Self::Timestamp { unit, timezone, .. } => DataType::Timestamp(*unit, timezone.clone()),
             Self::Duration { unit, .. } => DataType::Duration(*unit),
             Self::IntervalMonthDayNano { .. } => DataType::Interval(IntervalUnit::MonthDayNano),
             Self::Null(data_type) => data_type.clone(),
@@ -177,7 +180,10 @@ impl fmt::Display for LiteralValue {
             Self::Date64(value) => write!(f, "DATE64({value})"),
             Self::Time32 { raw, unit } => write!(f, "TIME32({raw}, {unit:?})"),
             Self::Time64 { raw, unit } => write!(f, "TIME64({raw}, {unit:?})"),
-            Self::Timestamp { raw, unit } => write!(f, "TIMESTAMP({raw}, {unit:?})"),
+            Self::Timestamp { raw, unit, timezone: None } => write!(f, "TIMESTAMP({raw}, {unit:?})"),
+            Self::Timestamp { raw, unit, timezone: Some(timezone) } => {
+                write!(f, "TIMESTAMP({raw}, {unit:?}, {timezone})")
+            },
             Self::Duration { raw, unit } => write!(f, "DURATION({raw}, {unit:?})"),
             Self::IntervalMonthDayNano { months, days, nanoseconds } => {
                 write!(f, "INTERVAL(months={months}, days={days}, nanoseconds={nanoseconds})")

@@ -460,10 +460,11 @@ impl StableHash for LiteralValue {
                 raw.stable_hash(hasher);
                 unit.stable_hash(hasher);
             },
-            Self::Timestamp { raw, unit } => {
+            Self::Timestamp { raw, unit, timezone } => {
                 hasher.tag("timestamp");
                 raw.stable_hash(hasher);
                 unit.stable_hash(hasher);
+                timezone.stable_hash(hasher);
             },
             Self::Duration { raw, unit } => {
                 hasher.tag("duration");

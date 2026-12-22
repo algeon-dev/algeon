@@ -6,10 +6,11 @@
 //! backend represents are refused as operator inputs here. Lists and narrow
 //! decimals are carry types: a node may read and project them unchanged but no
 //! kernel computes on them. The one exception is a validity-only global
-//! `COUNT`, which reads no values and so admits list carry types. Timestamps
-//! with a timezone have no cuDF representation beyond the raw instant. Keys,
-//! comparison operands and arithmetic operands must therefore be scalar,
-//! timezone-free types.
+//! `COUNT`, which reads no values and so admits list carry types. cuDF holds a
+//! timestamp with a timezone as its UTC instant. That orders, groups and
+//! compares it with another instant, but calendar fields, arithmetic and a
+//! comparison with a timezone-free timestamp would need the zone, so they are
+//! refused.
 
 use arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
 
@@ -75,12 +76,10 @@ pub(crate) fn require_timestamp_preserving_output(
     }
 }
 
-/// Rule for group, sort, join, partition and order keys: scalar and
-/// timezone-free. Carry types cannot be hashed or compared by a kernel.
-pub(crate) fn require_timezone_free_operator_key(data_type: &ArrowDataType, context: &'static str) -> Result<()> {
-    if is_timestamp_with_timezone(data_type) {
-        unsupported_type(context, data_type, "expected timezone-free operator key")
-    } else if is_supported_list_carry_type(data_type) || is_narrow_decimal_carry_type(data_type) {
+/// Rule for group, sort, join, partition and order keys. Carry types cannot be
+/// hashed or compared by a kernel.
+pub(crate) fn require_scalar_operator_key(data_type: &ArrowDataType, context: &'static str) -> Result<()> {
+    if is_supported_list_carry_type(data_type) || is_narrow_decimal_carry_type(data_type) {
         unsupported_type(context, data_type, "expected scalar operator key")
     } else {
         Ok(())
@@ -89,10 +88,10 @@ pub(crate) fn require_timezone_free_operator_key(data_type: &ArrowDataType, cont
 
 /// Whether a column of this type is a valid argument of a global `COUNT` that
 /// reads only top-level validity. Such a count reads no values, so supported
-/// list carry types qualify; timezone timestamps and narrow decimals keep the
-/// value contract and are rejected.
+/// list carry types qualify; narrow decimals keep the value contract and are
+/// rejected.
 pub fn is_validity_count_input_type(data_type: &ArrowDataType) -> bool {
-    !is_timestamp_with_timezone(data_type) && !is_narrow_decimal_carry_type(data_type)
+    !is_narrow_decimal_carry_type(data_type)
 }
 
 pub(crate) fn require_validity_count_input(data_type: &ArrowDataType, context: &'static str) -> Result<()> {
@@ -106,9 +105,7 @@ pub(crate) fn require_validity_count_input(data_type: &ArrowDataType, context: &
 /// The key rule applied to a value operand (`IS NULL` input, window aggregate
 /// input); it differs only in the wording of the expectation.
 pub(crate) fn require_scalar_operator_value(data_type: &ArrowDataType, context: &'static str) -> Result<()> {
-    if is_timestamp_with_timezone(data_type) {
-        unsupported_type(context, data_type, "expected timezone-free scalar operator value")
-    } else if is_supported_list_carry_type(data_type) || is_narrow_decimal_carry_type(data_type) {
+    if is_supported_list_carry_type(data_type) || is_narrow_decimal_carry_type(data_type) {
         unsupported_type(context, data_type, "expected scalar operator value")
     } else {
         Ok(())
@@ -138,6 +135,7 @@ pub(crate) fn require_arithmetic_type(data_type: &ArrowDataType, context: &'stat
 /// Operands of arithmetic, `IN` lists and `CASE` branches may differ only by
 /// an implicit cast the backend supports in either direction. The carry and
 /// timezone rejections come first, so their `reason` fact names the family.
+/// Two timestamps must both have a timezone or both have none.
 /// Other mismatches carry no `reason` fact.
 pub(crate) fn require_compatible_types(
     left: &ArrowDataType,
@@ -145,8 +143,7 @@ pub(crate) fn require_compatible_types(
     context: &'static str,
     ctx: AnalysisContext<'_>,
 ) -> Result<()> {
-    if is_timestamp_with_timezone(left)
-        || is_timestamp_with_timezone(right)
+    if is_timestamp_with_timezone(left) != is_timestamp_with_timezone(right)
         || carry_only_operand(left)
         || carry_only_operand(right)
     {
@@ -178,12 +175,12 @@ pub(crate) fn require_compatible_types(
 }
 
 /// Comparison admits any two numeric or decimal types, any two string
-/// representations (Utf8, LargeUtf8 and Utf8View compare by value), and any two
-/// temporal types, without consulting the backend; the engine casts the
+/// representations (Utf8, LargeUtf8 and Utf8View compare by value), two
+/// timestamps with a timezone as instants, and any two temporal types without
+/// one, without consulting the backend; the engine casts the
 /// operands to a common type when the kernel needs one.
 pub(crate) fn require_comparable_types(left: &ArrowDataType, right: &ArrowDataType) -> Result<()> {
-    if is_timestamp_with_timezone(left)
-        || is_timestamp_with_timezone(right)
+    if is_timestamp_with_timezone(left) != is_timestamp_with_timezone(right)
         || carry_only_operand(left)
         || carry_only_operand(right)
     {
@@ -222,7 +219,7 @@ fn carry_operand_rejection_reason(
     right: &ArrowDataType,
     operation: &'static str,
 ) -> &'static str {
-    if is_timestamp_with_timezone(left) || is_timestamp_with_timezone(right) {
+    if is_timestamp_with_timezone(left) != is_timestamp_with_timezone(right) {
         match operation {
             "comparison" => "timestamp_timezone_comparison_unsupported",
             _ => "timestamp_timezone_operator_unsupported",

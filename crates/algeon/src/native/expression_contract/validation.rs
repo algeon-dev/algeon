@@ -228,7 +228,7 @@ fn validate_null_predicate_arg(
 ) -> Result<(), ExpressionRejection> {
     validate_physical_expr(expr, input_schema)?;
     let data_type = physical_expr_data_type(expr, input_schema)?;
-    if is_timestamp_with_timezone(&data_type) || is_list_carry_type(&data_type) || is_narrow_decimal_carry(&data_type) {
+    if is_list_carry_type(&data_type) || is_narrow_decimal_carry(&data_type) {
         Err(unsupported_type().with_subject(ExpressionRejectionSubject::UnaryOperator { operator, operand: data_type }))
     } else {
         Ok(())
@@ -653,7 +653,7 @@ fn validate_extremum_function(
     let output_type = function.data_type(input_schema.as_ref()).map_err(|_error| unsupported_expression())?;
     let has_native_order = is_numeric_or_decimal_type(&output_type)
         || is_string_type(&output_type)
-        || matches!(output_type, DataType::Boolean | DataType::Date32 | DataType::Timestamp(_, None));
+        || matches!(output_type, DataType::Boolean | DataType::Date32 | DataType::Timestamp(_, _));
     if !has_native_order || !is_supported_arrow_type(&output_type) {
         return Err(unsupported_type());
     }
@@ -886,12 +886,16 @@ fn validate_binary_operator_contract(binary: &BinaryExpr, input_schema: &SchemaR
     let operator = SupportedBinaryOperator::from_datafusion(binary.op())?;
     let left_type = physical_expr_data_type(binary.left(), input_schema)?;
     let right_type = physical_expr_data_type(binary.right(), input_schema)?;
-    if operator.rejects_timestamp_timezone()
-        && (is_timestamp_with_timezone(&left_type) || is_timestamp_with_timezone(&right_type))
+    // Two timestamps with a timezone compare as instants. Arithmetic on one, and
+    // a comparison with wall clock time, would need the zone.
+    let left_is_zoned = is_timestamp_with_timezone(&left_type);
+    let right_is_zoned = is_timestamp_with_timezone(&right_type);
+    if (operator.is_arithmetic() && (left_is_zoned || right_is_zoned))
+        || (operator.is_comparison() && left_is_zoned != right_is_zoned)
     {
         return Err(unsupported_type());
     }
-    if operator.rejects_list_carry()
+    if (operator.is_arithmetic() || operator.is_comparison())
         && (is_list_carry_type(&left_type)
             || is_list_carry_type(&right_type)
             || is_narrow_decimal_carry(&left_type)

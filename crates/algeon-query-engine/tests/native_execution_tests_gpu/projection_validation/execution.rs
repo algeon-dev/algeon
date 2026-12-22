@@ -130,7 +130,7 @@ fn native_query_executes_filter_projection_over_tpch_like_types() {
             Expr::binary(
                 Expr::column("event_ts"),
                 BinaryOp::Lt,
-                Expr::literal(LiteralValue::Timestamp { raw: 400, unit: TimeUnit::Nanosecond }),
+                Expr::literal(LiteralValue::Timestamp { raw: 400, unit: TimeUnit::Nanosecond, timezone: None }),
             ),
         ),
         BinaryOp::And,

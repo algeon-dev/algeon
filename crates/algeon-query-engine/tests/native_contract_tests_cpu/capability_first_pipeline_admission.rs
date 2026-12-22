@@ -732,28 +732,26 @@ fn capability_admission_refuses_a_plan_reading_a_column_its_input_does_not_produ
 
 #[test]
 fn capability_admission_rejects_a_type_the_backend_does_not_support_with_its_validation_code() {
-    // A timezone-aware timestamp is a valid Arrow group key that the native
-    // aggregate cannot key on. Validation reports it as unsupported, which is
+    // A list is a valid Arrow group key that the native aggregate cannot key
+    // on. Validation reports it as unsupported, which is
     // a rejection a frontend may fall back from, and the plan itself is well formed.
-    let timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-    let input_schema = Arc::new(Schema::new(vec![
-        Field::new("ts", timestamp.clone(), false),
-        Field::new("v", DataType::Int64, false),
-    ]));
+    let list = DataType::List(Arc::new(Field::new("item", DataType::Int64, true)));
+    let input_schema =
+        Arc::new(Schema::new(vec![Field::new("tags", list.clone(), false), Field::new("v", DataType::Int64, false)]));
     let mut builder = QueryPlanBuilder::new();
     let source = builder.add_source(SourceNode::LocalParquet(LocalParquetSource::new(
-        "/tmp/capability-first-timezone-group-key.parquet",
+        "/tmp/capability-first-list-group-key.parquet",
         Arc::clone(&input_schema),
-        vec!["ts".to_string(), "v".to_string()],
+        vec!["tags".to_string(), "v".to_string()],
     )));
     let aggregate = builder
         .add_aggregate(
             source,
             AggregateSpec::new(
-                vec![Expr::column("ts")],
+                vec![Expr::column("tags")],
                 vec![AggregateExpr::new(AggregateFunction::Sum, Expr::column("v"), "total")],
             ),
-            Arc::new(Schema::new(vec![Field::new("ts", timestamp, false), Field::new("total", DataType::Int64, true)])),
+            Arc::new(Schema::new(vec![Field::new("tags", list, false), Field::new("total", DataType::Int64, true)])),
         )
         .unwrap();
     let plan = builder.finish_with_host_sink(aggregate).unwrap();
@@ -850,29 +848,27 @@ fn capability_admission_rejects_an_unsupported_regexp_replace_in_a_post_join_res
 
 #[test]
 fn capability_admission_reports_a_malformed_node_behind_an_unsupported_one() {
-    // The aggregate keys on a timezone-aware timestamp the backend cannot run;
+    // The aggregate keys on a list the backend cannot run;
     // the projection above it reads a column the aggregate does not produce.
     // The plan is malformed, so it has no admission decision even though the
     // unsupported node comes first.
-    let timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-    let input_schema = Arc::new(Schema::new(vec![
-        Field::new("ts", timestamp.clone(), false),
-        Field::new("v", DataType::Int64, false),
-    ]));
+    let list = DataType::List(Arc::new(Field::new("item", DataType::Int64, true)));
+    let input_schema =
+        Arc::new(Schema::new(vec![Field::new("tags", list.clone(), false), Field::new("v", DataType::Int64, false)]));
     let mut builder = QueryPlanBuilder::new();
     let source = builder.add_source(SourceNode::LocalParquet(LocalParquetSource::new(
         "/tmp/capability-first-malformed-behind-unsupported.parquet",
         Arc::clone(&input_schema),
-        vec!["ts".to_string(), "v".to_string()],
+        vec!["tags".to_string(), "v".to_string()],
     )));
     let aggregate = builder
         .add_aggregate(
             source,
             AggregateSpec::new(
-                vec![Expr::column("ts")],
+                vec![Expr::column("tags")],
                 vec![AggregateExpr::new(AggregateFunction::Sum, Expr::column("v"), "total")],
             ),
-            Arc::new(Schema::new(vec![Field::new("ts", timestamp, false), Field::new("total", DataType::Int64, true)])),
+            Arc::new(Schema::new(vec![Field::new("tags", list, false), Field::new("total", DataType::Int64, true)])),
         )
         .unwrap();
     let projection_schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
