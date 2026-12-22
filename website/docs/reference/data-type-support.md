@@ -71,7 +71,8 @@ These stay on DataFusion:
 - a list or map inside a struct
 - a field below a list, such as a list of structs
 - a field whose path has a name containing a dot, or whose dotted path is
-  also the name of a column
+  also the name of a column. A file with a column `c.y` and a struct `c` with a
+  field `y` keeps both the field and the column on DataFusion.
 - struct columns of in-memory tables
 
 ## List column limits
