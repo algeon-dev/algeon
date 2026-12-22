@@ -2,15 +2,33 @@ use std::time::Duration;
 
 use query_runtime::observability::RuntimeObservationConfig;
 
-use super::{ConfigSources, Result, ServerError, checked_config_duration, file::ServerObservabilityFileConfig};
-use crate::server::coordinator::logical_capture_reservation_bytes;
+use super::{
+    ConfigSources, Result, ServerError, checked_config_duration,
+    file::{ServerObservabilityFileConfig, ServerOtlpFileConfig},
+    positive_secs,
+};
+use crate::server::{coordinator::logical_capture_reservation_bytes, otlp::endpoint_problem};
 
 const DEFAULT_GLOBAL_SEALED_MAX_COUNT: usize = 1_024;
 const DEFAULT_GLOBAL_SEALED_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const DEFAULT_SEALED_TTL_SECS: u64 = 60 * 60;
 const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 30;
 
-/// Validated server policy for native runtime artifacts.
+/// OTLP/gRPC export of the backend metrics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerOtlpConfig {
+    /// Collector URL, `http` or `https`, without credentials or a path.
+    pub endpoint: String,
+    /// Time between two exports. Must be positive.
+    pub export_interval: Duration,
+}
+
+impl ServerOtlpConfig {
+    /// Export interval of `[observability.otlp]` without `export_interval_secs`.
+    pub const DEFAULT_EXPORT_INTERVAL: Duration = Duration::from_secs(60);
+}
+
+/// Validated server policy for native runtime artifacts and metrics export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerObservabilityConfig {
     /// Maximum runtime observation records retained for one query.
@@ -29,8 +47,13 @@ pub struct ServerObservabilityConfig {
     pub global_sealed_max_bytes: u64,
     /// Maximum retention duration for a sealed query artifact.
     pub sealed_ttl: Duration,
-    /// Time allowed for runtime-artifact finalization during server shutdown.
+    /// Time allowed for the drain after a shutdown starts. With
+    /// [`ServerShutdown::OsSignals`] the process ends when it runs out.
+    ///
+    /// [`ServerShutdown::OsSignals`]: crate::server::ServerShutdown::OsSignals
     pub shutdown_grace: Duration,
+    /// Metrics export, from `[observability.otlp]`. `None` exports nothing.
+    pub otlp: Option<ServerOtlpConfig>,
 }
 
 impl Default for ServerObservabilityConfig {
@@ -43,6 +66,7 @@ impl Default for ServerObservabilityConfig {
             global_sealed_max_bytes: DEFAULT_GLOBAL_SEALED_MAX_BYTES,
             sealed_ttl: Duration::from_secs(DEFAULT_SEALED_TTL_SECS),
             shutdown_grace: Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS),
+            otlp: None,
         }
     }
 }
@@ -145,5 +169,22 @@ pub(super) fn server_observability_config(
             "observability.shutdown_grace_secs",
             Duration::from_secs(shutdown_grace_secs),
         )?,
+        otlp: otlp_config(&file.otlp, sources)?,
     })
+}
+
+fn otlp_config(file: &ServerOtlpFileConfig, sources: &ConfigSources) -> Result<Option<ServerOtlpConfig>> {
+    const INTERVAL_PATH: &str = "observability.otlp.export_interval_secs";
+    let Some(endpoint) = &file.endpoint else {
+        if file.export_interval_secs.is_some() {
+            return Err(sources.invalid(INTERVAL_PATH, "requires observability.otlp.endpoint"));
+        }
+        return Ok(None);
+    };
+    if let Some(problem) = endpoint_problem(endpoint) {
+        return Err(sources.invalid("observability.otlp.endpoint", problem));
+    }
+    let export_interval_secs = file.export_interval_secs.unwrap_or(ServerOtlpConfig::DEFAULT_EXPORT_INTERVAL.as_secs());
+    let export_interval = positive_secs(sources, INTERVAL_PATH, export_interval_secs)?;
+    Ok(Some(ServerOtlpConfig { endpoint: endpoint.clone(), export_interval }))
 }

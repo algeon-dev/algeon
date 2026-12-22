@@ -114,7 +114,6 @@ iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust.git", 
 indexmap = "2"
 libc = "0.2"
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
-opentelemetry = { version = "0.32.0", default-features = false, features = ["metrics"] }
 opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["gen-tonic-messages", "metrics", "gen-tonic"] }
 parquet = { version = "60.2", default-features = false, features = ["async", "object_store"] }
 prost = "0.14"

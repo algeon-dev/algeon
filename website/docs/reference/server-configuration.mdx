@@ -87,6 +87,10 @@ global_sealed_max_bytes = 1073741824            # ALGEON_SERVER_OBSERVABILITY_GL
 sealed_ttl_secs = 3600                          # ALGEON_SERVER_OBSERVABILITY_SEALED_TTL_SECS
 shutdown_grace_secs = 30                        # ALGEON_SERVER_OBSERVABILITY_SHUTDOWN_GRACE_SECS
 
+[observability.otlp]
+# endpoint = "http://127.0.0.1:4317"            # ALGEON_SERVER_OBSERVABILITY_OTLP_ENDPOINT
+# export_interval_secs = 60                     # ALGEON_SERVER_OBSERVABILITY_OTLP_EXPORT_INTERVAL_SECS
+
 [cugraph]
 enabled = true                                  # ALGEON_SERVER_CUGRAPH_ENABLED
 construction_policy = "python_cugraph"          # ALGEON_SERVER_CUGRAPH_CONSTRUCTION_POLICY
@@ -336,6 +340,9 @@ remain available.
 | `sealed_ttl_secs` | `3600` |
 | `shutdown_grace_secs` | `30` |
 
+`shutdown_grace_secs` also bounds the drain
+([Shut down](../integration/server-deployment.mdx#shut-down)).
+
 Use positive values. If a query exceeds the remaining capture budget,
 it still runs. The server skips recording its SQL and reports
 `unavailable_reason=active_capture_budget`.
@@ -364,6 +371,22 @@ unread tickets, CPU and metadata queries, and finalization. Registration can
 fail even with free GPU slots. Keep `max_queued_attempts` plus the sum of
 `max_active_attempts` below 1,024 to avoid `admission_exceeds_live_query_capacity`
 at startup.
+
+## Metrics export {/* #metrics-export */}
+
+```toml
+[observability.otlp]
+endpoint = "http://collector:4317"
+export_interval_secs = 60
+```
+
+| `[observability.otlp]` field | Default | Constraint |
+|---|---|---|
+| `endpoint` | Unset: no export | `http` or `https` URL of an OTLP/gRPC collector, without credentials or a path |
+| `export_interval_secs` | `60` | Positive, and only valid with `endpoint` |
+
+[Backend metrics](../integration/observability.mdx#export-metrics) lists the
+exported metrics and the behavior when the collector is down.
 
 ## GPU SQL UDTFs {/* #gpu-sql-udtfs */}
 

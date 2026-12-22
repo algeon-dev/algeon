@@ -55,8 +55,8 @@ pub use iceberg::{
 };
 use models::models_config;
 use native::native_optimizer_config;
-pub use observability::ServerObservabilityConfig;
 use observability::server_observability_config;
+pub use observability::{ServerObservabilityConfig, ServerOtlpConfig};
 use s3::s3_storage;
 pub(super) use tls::install_rustls_crypto_provider;
 use tls::tls_config;

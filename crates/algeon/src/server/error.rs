@@ -247,6 +247,17 @@ impl ServerError {
         .with_source(source)
     }
 
+    /// The message carries the cause, because the exporter's log line is the
+    /// only place the failure appears.
+    pub(crate) fn metrics_export(message: &str, source: impl StdError + Send + Sync + 'static) -> Self {
+        Self::new(
+            ErrorCode::ServerTransportFailure,
+            "algeon_datafusion.server.metrics_export",
+            format!("{message}: {source}"),
+        )
+        .with_source(source)
+    }
+
     fn new(code: ErrorCode, operation: &'static str, message: impl Into<String>) -> Self {
         Self { inner: Error::new(code, operation, message) }
     }

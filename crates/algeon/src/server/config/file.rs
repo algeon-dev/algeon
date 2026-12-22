@@ -153,6 +153,15 @@ pub(super) struct ServerObservabilityFileConfig {
     pub(super) global_sealed_max_bytes: Option<u64>,
     pub(super) sealed_ttl_secs: Option<u64>,
     pub(super) shutdown_grace_secs: Option<u64>,
+    pub(super) otlp: ServerOtlpFileConfig,
+}
+
+/// `[observability.otlp]`: the collector that receives the backend metrics.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct ServerOtlpFileConfig {
+    pub(super) endpoint: Option<String>,
+    pub(super) export_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -231,6 +240,7 @@ impl ServerFile {
                 global_sealed_max_bytes: Some(0),
                 sealed_ttl_secs: Some(0),
                 shutdown_grace_secs: Some(0),
+                otlp: ServerOtlpFileConfig { endpoint: Some(String::new()), export_interval_secs: Some(0) },
             },
             cugraph: ServerCugraphFileConfig {
                 enabled: Some(false),

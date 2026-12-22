@@ -220,7 +220,8 @@ error_codes! {
     /// project a smaller value or otherwise change the request. The server
     /// must not raise tonic's message-size limit to hide this condition.
     FlightFrameTooLarge => "flight_frame_too_large", ResourceExhausted, Permanent;
-    /// The Flight SQL server transport failed outside request handling.
+    /// The Flight SQL server transport or its OTLP metrics export failed
+    /// outside request handling.
     ServerTransportFailure => "server_transport_failure", DependencyFailure, Permanent;
     /// An internal adapter bug or unreachable condition.
     Internal => "internal", Internal, Permanent;

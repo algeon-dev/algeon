@@ -12,7 +12,7 @@ use super::{
     file::{
         ServerAdmissionDeviceProfileFileConfig, ServerAdmissionFileConfig, ServerCugraphFileConfig,
         ServerDataFileConfig, ServerIcebergFileConfig, ServerModelsFileConfig, ServerNativeFileConfig,
-        ServerObservabilityFileConfig, ServerS3FileConfig,
+        ServerObservabilityFileConfig, ServerOtlpFileConfig, ServerS3FileConfig,
     },
     table_lookup,
 };
@@ -60,6 +60,13 @@ fn project(config: &ServerConfig, tls: Option<&ServerTlsFileConfig>) -> ServerFi
             global_sealed_max_bytes: Some(observability.global_sealed_max_bytes),
             sealed_ttl_secs: Some(observability.sealed_ttl.as_secs()),
             shutdown_grace_secs: Some(observability.shutdown_grace.as_secs()),
+            otlp: match &observability.otlp {
+                Some(otlp) => ServerOtlpFileConfig {
+                    endpoint: Some(otlp.endpoint.clone()),
+                    export_interval_secs: Some(otlp.export_interval.as_secs()),
+                },
+                None => ServerOtlpFileConfig { endpoint: None, export_interval_secs: None },
+            },
         },
         cugraph: match &config.cugraph {
             Some(cugraph) => ServerCugraphFileConfig {

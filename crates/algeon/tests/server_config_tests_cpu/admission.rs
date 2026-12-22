@@ -318,3 +318,38 @@ fn query_timeout_is_unset_by_default_and_takes_file_and_environment_values() {
     assert!(error.contains("admission.query_timeout_ms must be greater than zero"), "{error}");
     assert!(error.contains("ALGEON_SERVER_ADMISSION_QUERY_TIMEOUT_MS"), "{error}");
 }
+
+#[test]
+fn otlp_export_takes_file_and_environment_values_and_needs_an_endpoint() {
+    let default = LoadedServerConfig::from_vars(BTreeMap::<&str, String>::new()).unwrap();
+    assert_eq!(default.config.observability.otlp, None);
+    assert!(default.effective_toml().contains("# [observability.otlp]\n# endpoint is unset"));
+
+    let (_dir, mut env) = env_with_server_toml("[observability.otlp]\nendpoint = \"http://collector:4317\"\n");
+    let loaded = LoadedServerConfig::from_vars(env.clone()).unwrap();
+    let otlp = loaded.config.observability.otlp.clone().unwrap();
+    assert_eq!(otlp.endpoint, "http://collector:4317");
+    assert_eq!(otlp.export_interval, Duration::from_secs(60));
+    assert!(loaded.effective_toml().contains("endpoint = \"http://collector:4317\"  # source: file"));
+
+    env.insert("ALGEON_SERVER_OBSERVABILITY_OTLP_EXPORT_INTERVAL_SECS", "5".to_string());
+    assert_eq!(load(env.clone()).unwrap().observability.otlp.unwrap().export_interval, Duration::from_secs(5));
+    env.insert("ALGEON_SERVER_OBSERVABILITY_OTLP_EXPORT_INTERVAL_SECS", "0".to_string());
+    let error = load(env).unwrap_err().to_string();
+    assert!(error.contains("observability.otlp.export_interval_secs must be greater than zero"), "{error}");
+
+    let (_dir, env) = env_with_server_toml("[observability.otlp]\nexport_interval_secs = 5\n");
+    let error = load(env).unwrap_err().to_string();
+    assert!(error.contains("export_interval_secs requires observability.otlp.endpoint"), "{error}");
+
+    for (endpoint, problem) in [
+        ("collector:4317", "must use http or https"),
+        ("not a url", "must be an absolute URL"),
+        ("http://user:secret@collector:4317", "must not contain credentials"),
+        ("http://collector:4318/v1/metrics", "must not contain a path"),
+    ] {
+        let env = BTreeMap::from([("ALGEON_SERVER_OBSERVABILITY_OTLP_ENDPOINT", endpoint.to_string())]);
+        let error = load(env).unwrap_err().to_string();
+        assert!(error.contains(problem) && !error.contains("secret"), "{endpoint}: {error}");
+    }
+}

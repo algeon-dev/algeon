@@ -159,11 +159,11 @@ USER root
 
 # Runtime system libs the bundled RAPIDS libs need that are NOT in
 # ubuntu:24.04: libgomp1 (OpenMP, cuVS/cuGraph). libcudf's libssl3 and zlib
-# come with the base. tini = correct PID 1 / signals. The server makes no
-# outbound TLS connections, so no CA bundle is installed.
+# come with the base. tini = correct PID 1 / signals. ca-certificates holds the
+# trust roots for an https observability.otlp.endpoint.
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        libgomp1 tini && \
+        ca-certificates libgomp1 tini && \
     rm -rf /var/lib/apt/lists/*
 
 ARG USERNAME=appuser

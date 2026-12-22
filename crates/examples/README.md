@@ -154,5 +154,5 @@ For application integration, see [DataFusion sessions](../../website/docs/integr
 and [handling errors](../../website/docs/integration/handling-errors.mdx).
 For remote clients, see [Flight SQL](../../website/docs/integration/flight-sql-server.mdx)
 and [query statistics](../../website/docs/integration/observability.mdx#query-stats).
-The previous REST/Flight acceptance fixture, lifecycle profiling probe and OTLP
-adapter now live in [tools](../tools/README.md).
+The previous REST/Flight acceptance fixture and lifecycle profiling probe now
+live in [tools](../tools/README.md).

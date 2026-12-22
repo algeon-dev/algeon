@@ -41,6 +41,7 @@ use crate::{
         config::{ConfigSources, non_default_settings},
         cugraph_sql::CUGRAPH_OPERATION_REGISTRY,
         forced_exit::ExitWatchdog,
+        otlp::MetricsExportTask,
     },
 };
 
@@ -55,6 +56,7 @@ mod flight;
 mod forced_exit;
 mod io_lifecycle;
 mod observability;
+mod otlp;
 mod session;
 
 pub use auth::{AuthConfig, AuthMode, PasswordHashError, StaticUserConfig, hash_password, verify_password};
@@ -62,7 +64,7 @@ pub use config::{
     ALGEON_SERVER_CONFIG_FILE_ENV, ALGEON_SERVER_LOG_ENV, ConfigValueSource, CugraphServerConfig, Http2Keepalive,
     LoadedServerConfig, ServerConfig, ServerIcebergCatalogConfig, ServerIcebergCatalogKind,
     ServerIcebergGlueCatalogConfig, ServerIcebergRestAuth, ServerIcebergRestCatalogConfig, ServerIcebergSecret,
-    ServerObservabilityConfig,
+    ServerObservabilityConfig, ServerOtlpConfig,
 };
 pub use error::{
     BLOCKING_KIND_METADATA_KEY, BLOCKING_SUBJECT_METADATA_KEY, ERROR_CODE_METADATA_KEY, ERROR_KIND_METADATA_KEY,
@@ -70,6 +72,7 @@ pub use error::{
     REASON_METADATA_KEY, REQUIRED_OPTION_METADATA_KEY, Result, ServerError, UNSUPPORTED_COLUMN_METADATA_KEY,
     UNSUPPORTED_COLUMN_ROLE_METADATA_KEY, UNSUPPORTED_COLUMN_TYPE_METADATA_KEY,
 };
+pub use otlp::OtlpMetricsExporter;
 pub use session::build_session_context_with_backend;
 
 /// Build the server's bounded query-service backend from a validated config.
@@ -144,6 +147,7 @@ pub struct FlightSqlServer {
     shutdown: ServerShutdown,
     ctx: Arc<SessionContext>,
     backend: Option<GpuBackend>,
+    otlp: Option<ServerOtlpConfig>,
     local_addr: Option<SocketAddr>,
 }
 
@@ -328,6 +332,7 @@ impl FlightSqlServerBuilder {
             shutdown: self.shutdown,
             ctx,
             backend: Some(backend),
+            otlp: effective_config.observability.otlp,
             local_addr,
         })
     }
@@ -358,6 +363,9 @@ pub fn init_cuda_device(ordinal: usize) -> Result<()> {
 ///    for `DoGet`.
 /// 3. Let tonic stop accepting new connections and drain existing RPCs; the
 ///    `serve_with_shutdown` future returns once the last RPC finishes.
+///
+/// [`ServerShutdown::OsSignals`] describes the forced exit of a drain that
+/// does not finish.
 pub async fn serve(config: ServerConfig) -> Result<()> {
     FlightSqlServer::builder().config(config).build().await?.serve().await
 }
@@ -463,7 +471,7 @@ fn transport_server(config: &ServerConfig) -> Result<Server> {
 }
 
 async fn serve_built_server(server: FlightSqlServer) -> Result<()> {
-    let FlightSqlServer { service, listen, shutdown, mut transport, tls_enabled, .. } = server;
+    let FlightSqlServer { service, listen, shutdown, mut transport, tls_enabled, backend, otlp, .. } = server;
     let admission = Arc::clone(service.admission());
     let io_lifecycle = Arc::clone(service.io_lifecycle());
     let cancellations = Arc::clone(service.cancellations());
@@ -490,6 +498,11 @@ async fn serve_built_server(server: FlightSqlServer) -> Result<()> {
     };
     tracing::info!(bind_addr = %addr, tls_enabled, "starting Algeon Flight SQL server");
 
+    let metrics_export = match (&otlp, backend) {
+        (Some(otlp), Some(backend)) => Some(MetricsExportTask::start(otlp, backend)?),
+        _ => None,
+    };
+
     let (shutdown, watchdog_rx) =
         shutdown_future(shutdown, shutdown_supervisor.trigger(), cancellations, shutdown_token);
 
@@ -499,8 +512,13 @@ async fn serve_built_server(server: FlightSqlServer) -> Result<()> {
     // The serve future can return before its shutdown future runs (for
     // example, on a transport error). Start the same supervised shutdown path
     // there too; begin is idempotent and preserves the first absolute deadline.
-    shutdown_supervisor.begin_shutdown(Instant::now());
+    let shutdown_plan = shutdown_supervisor.begin_shutdown(Instant::now());
     let shutdown_result = shutdown_supervisor.finish().await;
+    if shutdown_result.is_ok()
+        && let Some(metrics_export) = metrics_export
+    {
+        metrics_export.finish(shutdown_plan.deadline()).await;
+    }
     // The sender is gone without a value unless a signal started the drain.
     if let Ok(watchdog) = watchdog_rx.await {
         match &shutdown_result {
