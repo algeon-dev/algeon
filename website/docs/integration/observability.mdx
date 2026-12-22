@@ -111,7 +111,7 @@ to interpret the sealed recovery fields.
 
 | Observation | What you can conclude |
 | --- | --- |
-| `sealed=false` | The record can still change. Check again after the stream ends. |
+| `sealed=false` | The record can still change. Check [`attempt_state`](#attempt-state), then check again after the stream ends. |
 | `unavailable_reason=active_capture_budget` | A query ran without capture. The summary can include `query_id`, `sealed=true` and `outcome=succeeded` while omitting `correlation_id`, SQL and attempt fields. |
 | `NOT_FOUND` | Check the caller and ID. Registration may have failed, or a retained record may have expired or been evicted. |
 | `incomplete`, `artifact_truncated` or `metric_projection_truncated` is true | Missing events or metrics cannot establish zero work, bytes or time. |
@@ -120,6 +120,29 @@ Without attempt fields you cannot confirm the attempt's execution path,
 device or outcome from a plan or result count alone. Review the
 [retention limits](../reference/server-configuration.mdx#runtime-observation-retention)
 if records disappear before collection.
+
+### A query that ended but still holds the GPU {/* #attempt-state */}
+
+A cancelled statement returns its error before its GPU work ends. While
+`sealed=false`, the header states both sides:
+
+```text
+# outcome=cancelled
+# delivery_outcome=failed
+# sealed=false
+# attempt_state=stopping
+```
+
+| `attempt_state` | Meaning |
+| --- | --- |
+| `running` | The statement has not ended. |
+| `stopping` | The statement ended by cancellation, timeout, failure or completion, and its attempt has not reported yet. It can still hold its GPU slot and grant. |
+| `finished` | The attempt released its GPU state and the `attempt_*` report fields are present. The record seals once the result stream ends. |
+
+`stopping` lasts until the [segment in progress](../design/memory-and-query-lifetime.mdx#resident-handoff-and-release)
+and cleanup finish. No request shortens it, because a libcudf call cannot be
+interrupted. Sealed records omit the field, and so do statements without an
+attempt, such as metadata queries.
 
 ## Backend diagnostics
 

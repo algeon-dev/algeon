@@ -193,6 +193,14 @@ impl QueryTerminal {
         Self::Failed { stage, error: Arc::new(error) }
     }
 
+    pub(crate) fn from_status(stage: &'static str, status: &tonic::Status, error: CapturedError) -> Self {
+        if status.code() == tonic::Code::Cancelled {
+            Self::Cancelled { stage, error: Arc::new(error) }
+        } else {
+            Self::failed(stage, error)
+        }
+    }
+
     pub(crate) const fn compact_outcome(&self) -> QueryTerminalOutcome {
         match self {
             Self::Succeeded => QueryTerminalOutcome::Succeeded,
@@ -253,6 +261,52 @@ impl QueryPhase {
             Self::Planning | Self::Ticketed | Self::Executing | Self::Finalizing => true,
             Self::Retained | Self::Tombstone => false,
         }
+    }
+}
+
+/// Where the attempt of a query stands while the query's stats are live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveAttemptState {
+    /// The query has not ended.
+    Running,
+    /// The query ended, by cancellation for example, and its attempt has not reported yet. The
+    /// attempt can still be inside a libcudf call and hold its device slot and grant.
+    Stopping,
+    /// The attempt released its GPU state and published its report.
+    Finished,
+}
+
+impl LiveAttemptState {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Finished => "finished",
+        }
+    }
+}
+
+/// What live stats state about a query beyond its capture.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LiveQueryState {
+    /// How the query ended, once it did.
+    pub(crate) terminal: Option<QueryTerminalOutcome>,
+    /// `None` for a query without an attempt.
+    pub(crate) attempt: Option<LiveAttemptState>,
+}
+
+impl LiveQueryState {
+    pub(crate) fn of(record: &QueryRecord) -> Self {
+        let attempt = record.requires_attempt_report.then(|| {
+            if record.attempt_report.is_some() {
+                LiveAttemptState::Finished
+            } else if record.terminal_outcome.is_some() {
+                LiveAttemptState::Stopping
+            } else {
+                LiveAttemptState::Running
+            }
+        });
+        Self { terminal: record.terminal_outcome, attempt }
     }
 }
 

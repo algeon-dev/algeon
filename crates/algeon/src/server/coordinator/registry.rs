@@ -38,6 +38,8 @@ pub(crate) struct QueryRecord {
     pub(crate) phase: QueryPhase,
     pub(crate) terminal: Option<QueryTerminal>,
     pub(crate) terminal_outcome: Option<QueryTerminalOutcome>,
+    /// The execution lease recorded the outcome and is held until the attempt reports.
+    pub(crate) terminal_deferred: bool,
     pub(crate) active_leases: usize,
     /// Whether the statement's runtime observation belongs to an attempt.
     /// A coordinator-only statement (metadata, or a fixture without a
@@ -246,6 +248,7 @@ impl QueryCoordinator {
                 phase: QueryPhase::Planning,
                 terminal: None,
                 terminal_outcome: None,
+                terminal_deferred: false,
                 active_leases: 1,
                 attempt_owned,
                 correlation_id: record_correlation_id,
@@ -378,6 +381,7 @@ impl QueryCoordinator {
         let Some(key) = state.current.get(query_id).cloned() else { return };
         let Some(record) = state.records.get_mut(&key) else { return };
         record.requires_attempt_report = false;
+        Self::bump_capture_version(record);
     }
 
     /// Stops awaiting an attempt report that sealed successfully but could not
@@ -394,6 +398,11 @@ impl QueryCoordinator {
                 record.attempt_outcome = attempt_outcome;
             }
             record.requires_attempt_report = false;
+            // The delivery failure replaces the outcome that waited for the report.
+            if std::mem::take(&mut record.terminal_deferred) {
+                record.terminal_outcome = None;
+                record.terminal = None;
+            }
             record.unavailable = Some(RetainedUnavailableReason::AttemptReportDeliveryFailed);
             Self::bump_capture_version(record);
             record.terminal_outcome.is_some()
@@ -436,12 +445,8 @@ impl QueryCoordinator {
                 return false;
             }
             let ticket = record.ticket.take();
-            if record.terminal_outcome.is_none() {
-                let mut terminal = QueryTerminal::Cancelled { stage: "cancel_query", error: Arc::new(error) };
-                Self::apply_terminal_to_capture(record, &mut terminal, Instant::now());
-                record.terminal_outcome = Some(terminal.compact_outcome());
-                record.terminal = Some(terminal);
-            }
+            let terminal = QueryTerminal::Cancelled { stage: "cancel_query", error: Arc::new(error) };
+            Self::record_terminal(record, terminal, Instant::now());
             record.phase = QueryPhase::Finalizing;
             state.ticketed_count = state.ticketed_count.checked_sub(1).expect("cancelled ticket count underflow");
             ticket
@@ -487,10 +492,23 @@ impl QueryCoordinator {
         record.ticket.as_ref()?.attempt.as_ref().map(QueryAttempt::cancellation)
     }
 
+    /// Records how the query ended and shows it in live stats. The first outcome wins; returns
+    /// whether this one was recorded.
+    pub(crate) fn record_terminal(record: &mut QueryRecord, mut terminal: QueryTerminal, now: Instant) -> bool {
+        if record.terminal_outcome.is_some() {
+            return false;
+        }
+        Self::apply_terminal_to_capture(record, &mut terminal, now);
+        record.terminal_outcome = Some(terminal.compact_outcome());
+        record.terminal = Some(terminal);
+        Self::bump_capture_version(record);
+        true
+    }
+
     /// Applies a terminal outcome to the record's captured stats. A cancelled
     /// query that still requires an attempt report is captured as a failure.
     /// Otherwise it is captured as a cancellation.
-    pub(crate) fn apply_terminal_to_capture(record: &mut QueryRecord, terminal: &mut QueryTerminal, now: Instant) {
+    fn apply_terminal_to_capture(record: &mut QueryRecord, terminal: &mut QueryTerminal, now: Instant) {
         match terminal {
             QueryTerminal::Succeeded => {
                 if let Some(captured) = &mut record.captured {

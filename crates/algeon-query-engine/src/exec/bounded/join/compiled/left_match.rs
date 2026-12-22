@@ -121,7 +121,7 @@ pub(super) fn execute_compiled_left_match_join_probe_from_frame_stream(
     mut inputs: ResidentFrameStreamPayload,
 ) -> Result<BoundedCompiledJoinProbeState> {
     let result: Result<_> = (|| {
-        execution.context().check_cancellation("query_engine.bounded.join.left_match_build")?;
+        execution.check_cancellation("query_engine.bounded.join.left_match_build")?;
         let probe_columns = compiled_join_input_columns(node, build.strategy, JoinSide::Right)?;
         let exec_runtime = execution.context().runtime()?;
         let overrides = exec_runtime.exec();
@@ -134,7 +134,7 @@ pub(super) fn execute_compiled_left_match_join_probe_from_frame_stream(
         let mut probe_bytes = 0_u64;
         while let Some(input) = inputs.next_frame(execution) {
             let input = input?;
-            execution.context().check_cancellation("query_engine.bounded.join.left_match_probe")?;
+            execution.check_cancellation("query_engine.bounded.join.left_match_probe")?;
             let probe =
                 prepare_bounded_join_side_input_from_resident_frame(execution, input, &probe_columns, JoinSide::Right)?;
             let timer = Instant::now();
@@ -145,7 +145,7 @@ pub(super) fn execute_compiled_left_match_join_probe_from_frame_stream(
             probe_rows = probe_rows.saturating_add(probe.rows);
             probe_bytes = probe_bytes.saturating_add(probe.bytes);
         }
-        execution.context().check_cancellation("query_engine.bounded.join.left_match_finalize")?;
+        execution.check_cancellation("query_engine.bounded.join.left_match_finalize")?;
         let timer = Instant::now();
         // Unmatched left rows become anti output only after every right batch has completed.
         let finalized = state

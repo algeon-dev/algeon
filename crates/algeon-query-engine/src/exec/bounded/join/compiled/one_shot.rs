@@ -346,6 +346,7 @@ pub(super) fn materialize_compiled_one_shot_equi_join_probe_chunk(
     probe: BoundedJoinSideFrame,
     summary: &mut StreamedOneShotJoinSummary,
 ) -> Result<ResidentGpuFrame> {
+    execution.check_cancellation("query_engine.bounded.join.one_shot_probe_chunk")?;
     let left_keys = node.spec.keys.iter().map(|key| key.left.name().to_string()).collect::<Vec<_>>();
     let right_keys = node.spec.keys.iter().map(|key| key.right.name().to_string()).collect::<Vec<_>>();
     let exec_runtime = execution.context().runtime()?;

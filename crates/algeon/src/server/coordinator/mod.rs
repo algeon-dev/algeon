@@ -31,7 +31,7 @@ pub(crate) use self::artifacts::install_coordinator_render_probe;
 #[cfg(test)]
 use self::artifacts::{FinalizationTestGate, run_coordinator_render_probe};
 #[cfg(test)]
-pub(crate) use self::types::{CoordinatorArtifact, QueryTerminalOutcome, RetainedUnavailableReason};
+pub(crate) use self::types::{CoordinatorArtifact, RetainedUnavailableReason};
 use self::{
     artifacts::ArtifactEgressLimiter,
     registry::{QueryRegistryState, normalized_correlation_id},
@@ -40,8 +40,9 @@ pub(crate) use self::{
     maintenance::{QueryCoordinatorMaintenance, QueryCoordinatorShutdownPlan},
     ticket::{QueryExecutionLease, QueryPlanningLease, QueryPlanningReportDeliveryTerminal},
     types::{
-        CoordinatorTicketPayload, QueryCoordinatorConfig, QueryCoordinatorError, QueryCoordinatorErrorKind, QueryKey,
-        StatementExecutionDomain, logical_capture_reservation_bytes,
+        CoordinatorTicketPayload, LiveQueryState, QueryCoordinatorConfig, QueryCoordinatorError,
+        QueryCoordinatorErrorKind, QueryKey, QueryTerminal, QueryTerminalOutcome, StatementExecutionDomain,
+        logical_capture_reservation_bytes,
     },
 };
 use super::observability::CapturedQuery;

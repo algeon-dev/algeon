@@ -341,6 +341,7 @@ fn join_partitioned_probe_piece(
             && tables.table(partition).is_none()
         {
             match partition_row_range(probe_partitioned, partition).and_then(|range| {
+                execution.check_cancellation("query_engine.bounded.join.deferred_probe_slice")?;
                 slice_partition_join_side_range(
                     execution,
                     probe_side(plan.node.spec.build_side),
@@ -478,6 +479,7 @@ fn concatenate_deferred_probe_slices(
     if slices.len() == 1 {
         return Ok(slices.pop().expect("one deferred probe slice checked"));
     }
+    execution.check_cancellation("query_engine.bounded.join.deferred_probe_concat")?;
     let slice_count = slices.len();
     let rows = slices.iter().map(|slice| slice.rows).sum();
     let frames = slices.into_iter().map(|slice| slice.frame).collect::<Vec<_>>();
