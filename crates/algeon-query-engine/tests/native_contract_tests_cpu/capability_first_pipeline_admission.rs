@@ -771,7 +771,7 @@ fn capability_admission_rejects_a_type_the_backend_does_not_support_with_its_val
 #[test]
 fn capability_admission_rejects_regexp_replace_with_an_empty_replacement() {
     // libcudf's back-reference replacement refuses an empty template.
-    // Deleting matches therefore has no native form in a projection or a
+    // Deleting a match therefore has no native form in a projection or a
     // filter.
     let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
     let delete_b = || Expr::regexp_replace(Expr::column("s"), "b", "", DataType::Utf8);
@@ -797,7 +797,7 @@ fn capability_admission_rejects_regexp_replace_with_an_empty_replacement() {
 }
 
 #[test]
-fn capability_admission_rejects_regexp_replace_with_an_empty_replacement_in_a_post_join_residual() {
+fn capability_admission_rejects_an_unsupported_regexp_replace_in_a_post_join_residual() {
     // `IS DISTINCT FROM` has no mixed-join AST form, so the residual runs as a
     // filter over the matched pairs, which admits REGEXP_REPLACE.
     let left_schema =
@@ -805,7 +805,7 @@ fn capability_admission_rejects_regexp_replace_with_an_empty_replacement_in_a_po
     let right_schema =
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false), Field::new("t", DataType::Utf8, true)]));
     let join_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-    let plan_with_replacement = |replacement: &str| {
+    let plan_with_replacement = |pattern: &str, replacement: &str| {
         let mut builder = QueryPlanBuilder::new();
         let left = builder.add_source(SourceNode::LocalParquet(LocalParquetSource::new(
             "/tmp/post-join-residual-left.parquet",
@@ -817,7 +817,7 @@ fn capability_admission_rejects_regexp_replace_with_an_empty_replacement_in_a_po
             Arc::clone(&right_schema),
             vec!["id".to_string(), "t".to_string()],
         )));
-        let rewritten = Expr::regexp_replace(Expr::input_column(0, "s", "s"), "b", replacement, DataType::Utf8);
+        let rewritten = Expr::regexp_replace(Expr::input_column(0, "s", "s"), pattern, replacement, DataType::Utf8);
         let join = builder
             .add_join(
                 left,
@@ -835,12 +835,17 @@ fn capability_admission_rejects_regexp_replace_with_an_empty_replacement_in_a_po
         builder.finish_with_host_sink(join).unwrap()
     };
 
-    let admitted = admit_default(&plan_with_replacement("c")).expect("a non-empty replacement is a decision");
+    let admitted = admit_default(&plan_with_replacement("^b", "c")).expect("an anchored pattern is a decision");
     assert!(admitted.rejection().is_none(), "the residual form admits REGEXP_REPLACE");
-    let decision = admit_default(&plan_with_replacement("")).expect("an empty replacement is a decision");
-    let rejection = decision.rejection().expect("an empty REGEXP_REPLACE replacement is rejected in the residual");
-    assert_eq!(rejection.facts.get("rule").map(String::as_str), Some("regexp_replace_replacement_must_not_be_empty"));
-    assert_eq!(rejection.facts.get("expression_family").map(String::as_str), Some("regexp_replace"));
+    for (pattern, replacement, rule) in [
+        ("^b", "", "regexp_replace_replacement_must_not_be_empty"),
+        ("b", "c", "regexp_replace_pattern_must_start_with_anchor"),
+    ] {
+        let decision = admit_default(&plan_with_replacement(pattern, replacement)).expect("the call is a decision");
+        let rejection = decision.rejection().expect("the unsupported REGEXP_REPLACE is rejected in the residual");
+        assert_eq!(rejection.facts.get("rule").map(String::as_str), Some(rule));
+        assert_eq!(rejection.facts.get("expression_family").map(String::as_str), Some("regexp_replace"));
+    }
 }
 
 #[test]

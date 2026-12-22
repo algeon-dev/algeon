@@ -396,6 +396,13 @@ const EXISTING_COVERAGE_CASES: &[GpuGapCase] = &[
     GpuGapCase {
         id: "regexp_replace",
 
+        sql: "SELECT id, regexp_replace(name, '^a', 'x') AS rewritten_name FROM bench",
+        expected: ExpectedGpuCoverageOutcome::Selected,
+    },
+    // The expression lowers, and admission rejects its pattern.
+    GpuGapCase {
+        id: "regexp_replace_unanchored",
+
         sql: "SELECT id, regexp_replace(name, 'a', 'x') AS rewritten_name FROM bench",
         expected: ExpectedGpuCoverageOutcome::Selected,
     },
@@ -740,16 +747,19 @@ fn assert_native_ir_details(case: &GpuGapCase, lowering: &NativeLoweringResult) 
                 "the cast that can fail stays in the semi join residual instead of a pre-join column"
             );
         },
-        "regexp_replace_nested" => {
-            let plan = lowering.plan.as_ref().expect("nested REGEXP_REPLACE case should lower to a native plan");
+        "regexp_replace" | "regexp_replace_unanchored" | "regexp_replace_nested" => {
+            let plan = lowering.plan.as_ref().expect("REGEXP_REPLACE case should lower to a native plan");
             let decision = admit(
                 plan,
                 Default::default(),
                 PlanningPolicy::default(),
                 rapids_analysis_context(PlanningPolicy::default()),
             )
-            .expect("nested REGEXP_REPLACE plan admission should not fail");
-            assert!(decision.admission().is_some(), "the lowered nested REGEXP_REPLACE plan should be admitted");
+            .expect("REGEXP_REPLACE plan admission should not fail");
+            let rule = decision.rejection().and_then(|rejection| rejection.facts.get("rule")).map(String::as_str);
+            let expected =
+                (case.id == "regexp_replace_unanchored").then_some("regexp_replace_pattern_must_start_with_anchor");
+            assert_eq!(rule, expected, "{}", case.id);
         },
         "literal_only_projection" | "values_table" => {
             let plan = lowering.plan.as_ref().expect("literal source case should lower to a native plan");

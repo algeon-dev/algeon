@@ -77,10 +77,24 @@ CAST(CAST(TIMESTAMP '2026-11-03 00:00:00' AS TIMESTAMP(6)) - pwd_changed AS BIGI
 
 | Family | Functions and limits |
 | --- | --- |
-| Strings | `substring`/`substr`, `lower`, `upper`, `trim`/`btrim`, `ltrim`, `rtrim`, `contains`, `starts_with`, `ends_with`, `character_length`/`length`, `octet_length`, `regexp_replace`, `concat`. A substring start and optional length are literal integers with start >= 1 and length >= 0. Pattern, trim and replacement arguments are literals, and a `regexp_replace` replacement is not empty. `octet_length` counts UTF-8 bytes without normalization, so it differs from `character_length` on multi-byte and combining characters. |
+| Strings | `substring`/`substr`, `lower`, `upper`, `trim`/`btrim`, `ltrim`, `rtrim`, `contains`, `starts_with`, `ends_with`, `character_length`/`length`, `octet_length`, `regexp_replace`, `concat`. A substring start and optional length are literal integers with start >= 1 and length >= 0. Pattern, trim and replacement arguments are literals. `regexp_replace` has [further limits](#regexp-replace). `octet_length` counts UTF-8 bytes without normalization, so it differs from `character_length` on multi-byte and combining characters. |
 | Numeric | `abs`, `sqrt`, `ln`, `exp`, `floor`, `ceil`, `round` with an optional literal integer scale. `floor` and `ceil` take `Float32` or `Float64` and pass `NaN` and infinities through. Decimal arguments are not native. `ln` and `exp` follow IEEE results and can differ from DataFusion CPU in the last bits. |
 | Nulls | `nullif` for compatible native types. |
 | Temporal | `date_part`/`extract` for `year`, `month` and `day` over `DATE` or timezone-free timestamps, and for `hour`, `minute`, `second`, `millisecond` and `microsecond` over timezone-free timestamps of any resolution, each returning `INT` with DataFusion's values (`millisecond` and `microsecond` include the whole seconds of the minute). `date_trunc` for day through microsecond units on timezone-free timestamps, `to_timestamp_seconds` for supported integer inputs. `date_part('epoch', ...)` and `nanosecond` are not native. DataFusion drops the fractional seconds of a duration longer than about 2.1 seconds there, so cast to `BIGINT` and divide instead. |
+
+#### `regexp_replace` {/* #regexp-replace */}
+
+DataFusion replaces the first match and cuDF replaces every match, so a call is
+native only when its pattern cannot match twice:
+
+- The pattern starts with `^`, and no quantifier follows it directly.
+- No `|` stands outside every group and character class. `^(a|b)` is native
+  and `^a|b` is not.
+- The replacement is not empty and holds no `$`. Refer to a group as `\1`.
+
+A character class that starts with `]` or contains an unescaped `[` is not
+native. If a pattern ends with `$` and a value ends with a newline, cuDF
+matches before that newline and DataFusion does not.
 
 Carry types from [Data Type Support](./data-type-support.md) can be selected
 and returned but are not valid expression values, keys, sort or partition

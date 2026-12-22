@@ -166,9 +166,9 @@ pub(crate) fn validate_general_expr_capability(expr: &Expr) -> std::result::Resu
         | Expr::StartsWith { expr, .. }
         | Expr::EndsWith { expr, .. }
         | Expr::StringLength { expr, .. } => validate_general_expr_capability(expr),
-        Expr::RegexpReplace { expr, replacement, .. } => {
+        Expr::RegexpReplace { expr, pattern, replacement, .. } => {
             validate_general_expr_capability(expr)?;
-            validate_regexp_replace_replacement_capability(replacement)
+            validate_regexp_replace_capability(pattern, replacement)
         },
         Expr::Extract { field, expr } => {
             validate_general_expr_capability(expr)?;
@@ -348,9 +348,9 @@ pub(super) fn validate_post_join_residual_expr_capability(
         | Expr::StringLength { expr, .. }
         | Expr::Abs(expr)
         | Expr::UnaryMath { expr, .. } => validate_post_join_residual_expr_capability(expr),
-        Expr::RegexpReplace { expr, replacement, .. } => {
+        Expr::RegexpReplace { expr, pattern, replacement, .. } => {
             validate_post_join_residual_expr_capability(expr)?;
-            validate_regexp_replace_replacement_capability(replacement)
+            validate_regexp_replace_capability(pattern, replacement)
         },
         Expr::Extract { field, expr } => {
             validate_post_join_residual_expr_capability(expr)?;
@@ -409,19 +409,64 @@ pub(super) fn validate_post_join_residual_expr_capability(
     }
 }
 
-/// Native `REGEXP_REPLACE` runs libcudf's back-reference replacement, which
-/// rejects an empty replacement template.
-fn validate_regexp_replace_replacement_capability(
+/// Whether libcudf's back-reference replacement gives the SQL result.
+///
+/// libcudf replaces every match and SQL replaces the first one, so the pattern
+/// must be unable to match twice: it starts with an anchor that every match
+/// needs. SQL also reads `$1` and `$$` in a replacement, which libcudf reads
+/// differently, and libcudf rejects an empty replacement.
+fn validate_regexp_replace_capability(
+    pattern: &str,
     replacement: &str,
 ) -> std::result::Result<(), ExpressionCapabilityRejection> {
-    if replacement.is_empty() {
-        Err(ExpressionCapabilityRejection {
-            reason: "regexp_replace_replacement_must_not_be_empty",
-            expression_family: "regexp_replace",
-        })
+    let reason = if replacement.is_empty() {
+        "regexp_replace_replacement_must_not_be_empty"
+    } else if replacement.contains('$') {
+        "regexp_replace_replacement_must_not_contain_dollar"
+    } else if !pattern.strip_prefix('^').is_some_and(|rest| !rest.starts_with(['*', '+', '?', '{'])) {
+        "regexp_replace_pattern_must_start_with_anchor"
+    } else if may_have_top_level_alternation(pattern) {
+        "regexp_replace_pattern_must_not_alternate_at_top_level"
     } else {
-        Ok(())
+        return Ok(());
+    };
+    Err(ExpressionCapabilityRejection { reason, expression_family: "regexp_replace" })
+}
+
+/// Whether `pattern` has a `|` outside every group and character class. A class
+/// that starts with `]` or holds an unescaped `[` ends at different places in
+/// different regex dialects, so it counts as an alternation.
+fn may_have_top_level_alternation(pattern: &str) -> bool {
+    let mut group_depth = 0_usize;
+    let mut chars = pattern.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => {
+                chars.next();
+            },
+            '(' => group_depth += 1,
+            ')' => group_depth = group_depth.saturating_sub(1),
+            '|' if group_depth == 0 => return true,
+            '[' => {
+                chars.next_if_eq(&'^');
+                if chars.peek() == Some(&']') {
+                    return true;
+                }
+                while let Some(member) = chars.next() {
+                    match member {
+                        '\\' => {
+                            chars.next();
+                        },
+                        '[' => return true,
+                        ']' => break,
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
     }
+    false
 }
 
 fn validate_extract_field_capability(field: DatePart) -> std::result::Result<(), ExpressionCapabilityRejection> {
@@ -636,5 +681,44 @@ pub(super) fn expr_family(expr: &Expr) -> &'static str {
         Expr::Extract { .. } => "extract",
         Expr::DateTrunc { .. } => "date_trunc",
         Expr::Alias { .. } => "alias",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::datatypes::DataType;
+
+    use super::*;
+
+    #[test]
+    fn regexp_replace_admits_only_patterns_that_match_once() {
+        const ANCHOR: &str = "regexp_replace_pattern_must_start_with_anchor";
+        const ALTERNATION: &str = "regexp_replace_pattern_must_not_alternate_at_top_level";
+        const DOLLAR: &str = "regexp_replace_replacement_must_not_contain_dollar";
+        for (pattern, replacement, reason) in [
+            (r"^https?://(?:www\.)?([^/]+)/.*$", r"\1", None),
+            ("^a(.*)$", r"\1", None),
+            (r"^a\|b", "x", None),
+            ("^(a|b)", "x", None),
+            ("^[a|(]b", "x", None),
+            ("a", "x", Some(ANCHOR)),
+            ("(^a)", "x", Some(ANCHOR)),
+            ("^*a", "x", Some(ANCHOR)),
+            ("^?a", "x", Some(ANCHOR)),
+            ("^{0,1}a", "x", Some(ANCHOR)),
+            ("^a|b", "x", Some(ALTERNATION)),
+            ("^(a)|b", "x", Some(ALTERNATION)),
+            ("^[(]a|b", "x", Some(ALTERNATION)),
+            ("^[](]|b", "x", Some(ALTERNATION)),
+            ("^[[a](]|b", "x", Some(ALTERNATION)),
+            (r"^\(a|b", "x", Some(ALTERNATION)),
+            ("^(a)", "$1", Some(DOLLAR)),
+            ("^a", "$$", Some(DOLLAR)),
+            ("^a", "", Some("regexp_replace_replacement_must_not_be_empty")),
+        ] {
+            let expr = Expr::regexp_replace(Expr::column("s"), pattern, replacement, DataType::Utf8);
+            let rejected = validate_general_expr_capability(&expr).err().map(|rejection| rejection.reason);
+            assert_eq!(rejected, reason, "{pattern} -> {replacement}");
+        }
     }
 }

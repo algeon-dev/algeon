@@ -174,12 +174,12 @@ fn builder_computes_nested_regexp_replace_as_column_outputs_of_earlier_projectio
             Expr::literal(LiteralValue::Null(ArrowDataType::Utf8)),
         ),
         Expr::regexp_replace(
-            Expr::regexp_replace(Expr::upper(Expr::column("s")), "A", "b", ArrowDataType::Utf8),
-            "b",
+            Expr::regexp_replace(Expr::upper(Expr::column("s")), "^A", "b", ArrowDataType::Utf8),
+            "^b",
             "c",
             ArrowDataType::Utf8,
         ),
-        Expr::regexp_replace(Expr::column("s"), "x", "y", ArrowDataType::Utf8).alias("direct"),
+        Expr::regexp_replace(Expr::column("s"), "^x", "y", ArrowDataType::Utf8).alias("direct"),
     ];
     let mut builder = QueryPlanBuilder::new();
     let source = builder.add_source(SourceNode::LiteralBatch(LiteralBatchSource::empty(input_schema)));
@@ -202,10 +202,10 @@ fn builder_computes_equal_regexp_replace_inputs_and_replacements_once() {
         Field::new("direct", ArrowDataType::Utf8, true),
         Field::new("lowered", ArrowDataType::Utf8, true),
     ]));
-    let strip_p = || Expr::regexp_replace(Expr::column("s"), "p", "r", ArrowDataType::Utf8);
+    let strip_p = || Expr::regexp_replace(Expr::column("s"), "^p", "r", ArrowDataType::Utf8);
     let outputs = vec![
-        Expr::regexp_replace(Expr::upper(Expr::column("s")), "A", "b", ArrowDataType::Utf8),
-        Expr::regexp_replace(Expr::upper(Expr::column("s")), "C", "d", ArrowDataType::Utf8),
+        Expr::regexp_replace(Expr::upper(Expr::column("s")), "^A", "b", ArrowDataType::Utf8),
+        Expr::regexp_replace(Expr::upper(Expr::column("s")), "^C", "d", ArrowDataType::Utf8),
         strip_p().alias("direct"),
         Expr::lower(strip_p()),
     ];
