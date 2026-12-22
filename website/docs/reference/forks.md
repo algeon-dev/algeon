@@ -60,6 +60,11 @@ Bug fixes:
   operations fail an internal check. The port builds the row bitmask from
   column and struct-field masks only, so those rows are inserted and match
   nothing. The fork drops it at the first base that contains #25654.
+- Regex patterns whose compiled program is exactly 2048 bytes, the limit for
+  copying a program into shared memory. Upstream requests no shared memory at
+  that size but still writes the program there, and the kernel fails with
+  `cudaErrorIllegalAddress`. The process cannot use the GPU afterwards. The
+  fork requests the 2048 bytes.
 - The chunked Parquet reader sizes decompression scratch space by resolving
   each codec's decompressor once per read. Upstream resolves it again for
   every page and reads `LIBCUDF_HOST_DECOMPRESSION` and

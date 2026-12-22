@@ -470,6 +470,49 @@ fn test_expr_literal_search_replace_and_split() {
     assert_eq!(one_field.to_optional_vec::<bool>().unwrap(), vec![Some(false), Some(false), Some(true), None]);
 }
 
+/// Patterns whose compiled regex program grows by one 8-byte class range per
+/// step, from below to above libcudf's 2048-byte shared-memory limit. `tail`
+/// follows the class. Rows: a class member then `b`, a non-member then `b`,
+/// and NULL.
+fn regex_programs_across_shared_memory_limit(tail: &str) -> (cudf::Series, Vec<String>) {
+    // Every second code point, so libcudf cannot merge the members into ranges.
+    let members = (0..255).map(|index| char::from_u32(0x4E00 + 2 * index).unwrap()).collect::<Vec<_>>();
+    let patterns = (215..=255).map(|count| format!("[{}]{tail}", members[..count].iter().collect::<String>()));
+    let rows = nullable_series("s", &["\u{4E00}b", "\u{4E01}b", "x"], &[true, true, false]).unwrap();
+    (rows, patterns.collect())
+}
+
+// A fault here leaves the device unusable for the rest of the process, so the
+// two sweeps stay out of the shared case table.
+#[test]
+fn replace_with_backrefs_runs_programs_across_the_shared_memory_limit() {
+    let (rows, patterns) = regex_programs_across_shared_memory_limit("(b)");
+    for pattern in patterns {
+        let members = pattern.chars().count() - "[](b)".len();
+        let replaced = rows.prepare_replace_with_backrefs(&pattern, r"\1!").and_then(|prepared| prepared.execute());
+        let replaced = replaced.unwrap_or_else(|error| panic!("{members} class members: {error}"));
+        let expected = vec![Some("b!".to_string()), Some("\u{4E01}b".to_string()), None];
+        assert_eq!(replaced.to_optional_strings().unwrap(), expected, "{members} class members");
+    }
+}
+
+#[test]
+fn contains_re_runs_programs_across_the_shared_memory_limit() {
+    use cudf::{DataFrame, ops::expr::col};
+
+    // The `$` assertion keeps the pattern off libcudf's Glushkov engine, which
+    // does not have the limit.
+    let (rows, patterns) = regex_programs_across_shared_memory_limit("b$");
+    let df = DataFrame::from_series([("s", rows)]).unwrap();
+    for pattern in patterns {
+        let members = pattern.chars().count() - "[]b$".len();
+        let matched = df.on(Exec::RETAINED).with_columns(vec![col("s").str().contains_re(&pattern).alias("matched")]);
+        let matched = matched.unwrap_or_else(|error| panic!("{members} class members: {error}"));
+        let matched = matched.series("matched").unwrap().to_optional_vec::<bool>().unwrap();
+        assert_eq!(matched, vec![Some(true), Some(false), None], "{members} class members");
+    }
+}
+
 fn test_expr_cast_between_strings_and_temporal_types() {
     use cudf::{DataFrame, ErrorCode, ops::expr::col};
 
