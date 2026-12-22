@@ -6,10 +6,10 @@
 use std::sync::Arc;
 
 use arrow::{
-    array::{ArrayRef, Decimal64Array, Decimal128Array, Int32Array, ListArray},
+    array::{ArrayRef, AsArray, Decimal64Array, Decimal128Array, Int32Array, ListArray, StringArray},
     buffer::{NullBuffer, OffsetBuffer, ScalarBuffer},
     compute::kernels::numeric,
-    datatypes::{DataType as ArrowDataType, Field, Schema},
+    datatypes::{DataType as ArrowDataType, Field, Int32Type, Schema},
     record_batch::RecordBatch,
 };
 use cudf::{
@@ -1159,6 +1159,50 @@ fn list_expression_reads_elements_and_lengths() {
     assert_eq!(lengths, [Some(2), Some(0), None, Some(1)]);
 }
 
+fn explode_repeats_rows_and_skips_elements_under_null_lists() {
+    let lists = ListArray::new(
+        Arc::new(Field::new("item", ArrowDataType::Int32, true)),
+        OffsetBuffer::from_lengths([1, 2, 0, 2, 1]),
+        Arc::new(Int32Array::from(vec![Some(9), Some(10), None, Some(30), Some(40), Some(50)])),
+        Some(NullBuffer::from(vec![true, true, true, false, true])),
+    );
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])) as ArrayRef),
+        ("v", Arc::new(lists) as ArrayRef),
+        ("name", Arc::new(StringArray::from(vec![Some("z"), Some("a"), Some("b"), Some("c"), None])) as ArrayRef),
+    ])
+    .unwrap();
+    let runtime = Runtime::builder().build().unwrap();
+    let df = DataFrame::from_record_batch(&runtime, &batch).unwrap();
+    let columns = |frame: &DataFrame| {
+        assert_eq!(frame.column_names(), ["id", "v", "name"]);
+        let batch = frame.to_record_batch().unwrap();
+        let ids = batch.column(0).as_primitive::<Int32Type>().values().to_vec();
+        let elements = batch.column(1).as_primitive::<Int32Type>().iter().collect::<Vec<_>>();
+        let names = batch.column(2).as_string::<i32>().iter().map(|name| name.map(str::to_owned)).collect::<Vec<_>>();
+        (ids, elements, names)
+    };
+    let name = |name: &str| Some(name.to_string());
+
+    assert_eq!(
+        columns(&df.on(Exec::RETAINED).explode("v", 1..5).unwrap()),
+        (vec![1, 1, 4], vec![Some(10), None, Some(50)], vec![name("a"), name("a"), None]),
+    );
+    assert_eq!(
+        columns(&df.on(Exec::RETAINED).explode_outer("v", 1..5).unwrap()),
+        (
+            vec![1, 1, 2, 3, 4],
+            vec![Some(10), None, None, None, Some(50)],
+            vec![name("a"), name("a"), name("b"), name("c"), None],
+        ),
+    );
+    assert_eq!(df.on(Exec::RETAINED).explode_outer("v", 2..2).unwrap().num_rows(), 0);
+    for (column, rows) in [("v", 3..6), ("id", 0..5)] {
+        let error = df.on(Exec::RETAINED).explode(column, rows).unwrap_err();
+        assert_eq!((error.code(), error.operation()), (ErrorCode::ForeignInvalidArgument, "dataframe::explode"));
+    }
+}
+
 fn in_list_expression_rejects_empty_haystack() {
     let df = i32_df("v", &[1, 2, 3]);
 
@@ -1717,6 +1761,10 @@ pub(super) const CASES: &[(&str, fn())] = &[
     (
         "expr_tests::in_list_expression_evaluates_literal_membership_with_nulls",
         in_list_expression_evaluates_literal_membership_with_nulls,
+    ),
+    (
+        "expr_tests::explode_repeats_rows_and_skips_elements_under_null_lists",
+        explode_repeats_rows_and_skips_elements_under_null_lists,
     ),
     ("expr_tests::list_expression_reads_elements_and_lengths", list_expression_reads_elements_and_lengths),
     ("expr_tests::in_list_expression_rejects_empty_haystack", in_list_expression_rejects_empty_haystack),

@@ -178,6 +178,7 @@ fn push_filter_conjunct_to_reader_source(
         PlanNode::Limit(_)
         | PlanNode::Window(_)
         | PlanNode::Union(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)

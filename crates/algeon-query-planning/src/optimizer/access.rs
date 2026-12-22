@@ -240,7 +240,9 @@ pub(super) fn subplan_can_fail(plan: &QueryPlan, root: NodeId) -> bool {
         };
         let column_type = |column: &ColumnRef| input_column_type(&inputs, column);
         let mut expressions: Box<dyn Iterator<Item = &Expr>> = match &node.kind {
-            PlanNode::Source(_) | PlanNode::Limit(_) | PlanNode::Union(_) => Box::new(std::iter::empty()),
+            PlanNode::Source(_) | PlanNode::Limit(_) | PlanNode::Union(_) | PlanNode::Unnest(_) => {
+                Box::new(std::iter::empty())
+            },
             PlanNode::Filter(filter) => Box::new(std::iter::once(&filter.predicate)),
             PlanNode::Projection(projection) => Box::new(projection.expressions()),
             PlanNode::Aggregate(aggregate) => Box::new(

@@ -74,7 +74,9 @@ pub(crate) use join::walk_join_residual_column_sides;
 #[doc(hidden)]
 pub use types::{is_integral_type, is_string_type, is_validity_count_input_type};
 pub(crate) use types::{require_boolean, temporal_duration_binary_output_type};
-use types::{require_scalar_operator_key, require_scalar_operator_value, require_validity_count_input};
+use types::{
+    require_list_element_type, require_scalar_operator_key, require_scalar_operator_value, require_validity_count_input,
+};
 
 #[doc(hidden)]
 pub fn projection_schema_mismatch_error(
@@ -168,6 +170,11 @@ impl PlanColumns {
                 | PlanNode::Sort(SortNode { input, .. })
                 | PlanNode::Limit(LimitNode { input, .. }) => {
                     filter_available_columns(&available[input.index()], node.output_schema())
+                },
+                PlanNode::Unnest(unnest) => {
+                    let mut columns = filter_available_columns(&available[unnest.input.index()], node.output_schema());
+                    columns.insert(unnest.output.name().clone());
+                    columns
                 },
                 _ => schema_column_names(node.output_schema()),
             };
@@ -398,6 +405,25 @@ pub(crate) fn check_node(
         PlanNode::Union(union) => {
             validate_union_node(union, node.id, plan, available_columns_by_node)?;
         },
+        PlanNode::Unnest(unnest) => {
+            let input = input_node(plan, unnest.input, node.id)?;
+            let input_available = available_columns(available_columns_by_node, unnest.input)?;
+            let list = Expr::column(&unnest.column);
+            let list_type = validate_expr(&list, input.output_schema(), input_available, ctx)?;
+            let element_type = require_list_element_type(&list_type, "unnest input")?;
+            if unnest.output.data_type() != element_type || !unnest.output.is_nullable() {
+                return Err(QueryError::new(
+                    QueryErrorCode::InvalidPlan,
+                    "query_engine.plan.validate_unnest",
+                    "unnest output field must be nullable and have the element type of its list",
+                )
+                .with_fact("node_id", node.id)
+                .with_fact("column", &unnest.column)
+                .with_fact("element_type", format!("{element_type:?}"))
+                .with_fact("output_type", format!("{:?}", unnest.output.data_type()))
+                .with_fact("output_nullable", unnest.output.is_nullable()));
+            }
+        },
         PlanNode::EdgeNormalize(edge_normalize) => {
             let input = input_node(plan, edge_normalize.input, node.id)?;
             let input_available = available_columns(available_columns_by_node, edge_normalize.input)?;
@@ -458,6 +484,7 @@ fn validate_node_references(
             }
         },
         PlanNode::Sort(sort) => sort.spec.expressions.iter().for_each(|sort_expr| read(0, &sort_expr.expr)),
+        PlanNode::Unnest(unnest) => reads.push((0, unnest.column.clone())),
         PlanNode::Join(join) => {
             for key in &join.spec.keys {
                 reads.push((0, key.left.name().to_string()));
@@ -628,6 +655,7 @@ pub fn plan_node_kind(node: &PlanNode) -> &'static str {
         PlanNode::Limit(_) => "limit",
         PlanNode::Join(_) => "join",
         PlanNode::Union(_) => "union",
+        PlanNode::Unnest(_) => "unnest",
         PlanNode::EdgeNormalize(_) => "edge_normalize",
         PlanNode::GraphAlgorithm(_) => "graph_algorithm",
         PlanNode::VectorAlgorithm(_) => "vector_algorithm",

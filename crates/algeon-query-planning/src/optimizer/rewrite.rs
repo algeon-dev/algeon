@@ -44,7 +44,7 @@ mod tests {
             GraphAlgorithmSpec, GraphBfsEndpointPolicy, GraphBfsParams, GraphBfsPredicateInputs,
             GraphConstructionOptions, GraphEdgeColumnBindings, GraphEdgePredicateInput, GraphPredicateInput, JoinKey,
             JoinNode, JoinOutputColumn, JoinSide, JoinSpec, JoinType, LimitNode, NodeId, PlanNode, ProjectionNode,
-            ProjectionOutput, QueryNode, QueryPlanBuilder, ResultSink, RewrittenNodes, SortNode, UnionNode,
+            ProjectionOutput, QueryNode, QueryPlanBuilder, ResultSink, RewrittenNodes, SortNode, UnionNode, UnnestNode,
             VectorAlgorithm, VectorAlgorithmNode, VectorAlgorithmParams, VectorAlgorithmSpec,
             VectorBruteForceKnnParams, VectorDistanceMetric, VectorKMeansParams, VectorPcaParams,
             VectorRelationBinding, VectorRowIdBinding, WindowNode, WindowSpec, remap_plan_node_inputs,
@@ -284,6 +284,16 @@ mod tests {
                 "union",
                 PlanNode::Union(UnionNode { inputs: vec![node_id(8), node_id(9), node_id(10)] }),
                 vec![remapped(node_id(8)), remapped(node_id(9)), remapped(node_id(10))],
+            ),
+            (
+                "unnest",
+                PlanNode::Unnest(UnnestNode {
+                    input: node_id(11),
+                    column: "v".to_string(),
+                    output: Field::new("element", DataType::Int32, true),
+                    keep_empty_lists: false,
+                }),
+                vec![remapped(node_id(11))],
             ),
             (
                 "edge_normalize",

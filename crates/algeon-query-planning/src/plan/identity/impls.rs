@@ -25,12 +25,12 @@ use crate::{
         MlAlgorithmParams, MlAlgorithmSpec, MlClusterSelectionMethod, MlDecompositionSolver, MlForestModelSnapshot,
         MlForestPredictParams, MlHdbscanParams, MlLogisticRegressionParams, MlRandomForestParams, MlRelationBinding,
         MlSplitCriterion, MlTsvdParams, MlUmapInit, MlUmapParams, NodeId, PlanFacts, PlanNode, ProjectionNode,
-        ProjectionOutput, QueryNode, ShiftDirection, SortNode, UnionNode, VectorAlgorithm, VectorAlgorithmNode,
-        VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams, VectorCagraBuildAlgo, VectorCagraParams,
-        VectorCagraSearchAlgo, VectorDistanceMetric, VectorIvfFlatParams, VectorIvfPqCodebookKind, VectorIvfPqParams,
-        VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams, VectorPcaParams,
-        VectorPcaSolver, VectorRelationBinding, VectorRowIdBinding, VectorTopKParams, WindowFrame, WindowFunction,
-        WindowNode, WindowSpec,
+        ProjectionOutput, QueryNode, ShiftDirection, SortNode, UnionNode, UnnestNode, VectorAlgorithm,
+        VectorAlgorithmNode, VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams,
+        VectorCagraBuildAlgo, VectorCagraParams, VectorCagraSearchAlgo, VectorDistanceMetric, VectorIvfFlatParams,
+        VectorIvfPqCodebookKind, VectorIvfPqParams, VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams,
+        VectorPairwiseDistanceParams, VectorPcaParams, VectorPcaSolver, VectorRelationBinding, VectorRowIdBinding,
+        VectorTopKParams, WindowFrame, WindowFunction, WindowNode, WindowSpec,
     },
     source::{
         ExcludedRows, GpuResidentSource, GraphSimpleDirectedEdgeTopology, LiteralBatchSource, LocalParquetFile,
@@ -85,6 +85,10 @@ impl StableHash for PlanNode {
                 hasher.tag("union");
                 node.stable_hash(hasher);
             },
+            Self::Unnest(node) => {
+                hasher.tag("unnest");
+                node.stable_hash(hasher);
+            },
             Self::EdgeNormalize(node) => {
                 hasher.tag("edge_normalize");
                 node.stable_hash(hasher);
@@ -114,6 +118,7 @@ stable_hash_fields! {
     SortNode { input, spec }
     LimitNode { input, spec }
     UnionNode { inputs }
+    UnnestNode { input, column, output, keep_empty_lists }
     EdgeNormalizeNode { input, spec }
 }
 

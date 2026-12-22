@@ -452,6 +452,7 @@ fn unsupported_column_for_input(input: &NormalizedNativeInput<'_>) -> Option<Uns
         NormalizedNativeInput::NestedLoopJoin(join) => {
             unsupported_column_for_input(&join.left).or_else(|| unsupported_column_for_input(&join.right))
         },
+        NormalizedNativeInput::Unnest(unnest) => unsupported_column_for_input(&unnest.input),
         NormalizedNativeInput::Union(union) => unsupported_column_for_schema(&union.union.schema(), "union")
             .or_else(|| union.inputs.iter().find_map(unsupported_column_for_input)),
     }
@@ -630,6 +631,7 @@ fn native_plan_output_is_sorted(plan: &NativeQueryPlan) -> bool {
             Some(NativePlanNode::Projection(projection)) => projection.input,
             Some(NativePlanNode::Limit(limit)) => limit.input,
             Some(NativePlanNode::Window(window)) => window.input,
+            Some(NativePlanNode::Unnest(unnest)) => unnest.input,
             _ => return false,
         };
     }
@@ -667,6 +669,9 @@ fn native_node_allows_declared_output_ordering_sort_append(
         NativePlanNode::Filter(filter) => {
             native_node_allows_declared_output_ordering_sort_append(plan, filter.input, stack)
         },
+        NativePlanNode::Unnest(unnest) => {
+            native_node_allows_declared_output_ordering_sort_append(plan, unnest.input, stack)
+        },
         NativePlanNode::Projection(projection) => {
             native_node_allows_declared_output_ordering_sort_append(plan, projection.input, stack)
         },
@@ -702,6 +707,7 @@ fn native_node_reproduces_declared_output_ordering(
             NativeSourceNode::GpuResident(_) => false,
         },
         NativePlanNode::Filter(filter) => native_node_reproduces_declared_output_ordering(plan, filter.input, stack),
+        NativePlanNode::Unnest(unnest) => native_node_reproduces_declared_output_ordering(plan, unnest.input, stack),
         NativePlanNode::Projection(projection) => {
             native_node_reproduces_declared_output_ordering(plan, projection.input, stack)
         },
@@ -738,6 +744,7 @@ fn native_node_reproduces_limit_output_ordering(
             NativeSourceNode::GpuResident(_) => false,
         },
         NativePlanNode::Filter(filter) => native_node_reproduces_limit_output_ordering(plan, filter.input, stack),
+        NativePlanNode::Unnest(unnest) => native_node_reproduces_limit_output_ordering(plan, unnest.input, stack),
         NativePlanNode::Projection(projection) => {
             native_node_reproduces_limit_output_ordering(plan, projection.input, stack)
         },

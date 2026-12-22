@@ -162,6 +162,7 @@ pub(super) fn task_kind_within_migrated_contract(kind: PipelineTaskKind) -> bool
             | PipelineTaskKind::FinalSort
             | PipelineTaskKind::Limit
             | PipelineTaskKind::Union
+            | PipelineTaskKind::Unnest
             | PipelineTaskKind::EdgeNormalize
             | PipelineTaskKind::GraphAlgorithm
             | PipelineTaskKind::VectorAlgorithm
@@ -198,6 +199,7 @@ fn unsupported_shared_resident_producer(pipeline: &CompiledPipeline) -> Option<(
                 | PipelineTaskKind::Aggregate
                 | PipelineTaskKind::Window
                 | PipelineTaskKind::Limit
+                | PipelineTaskKind::Unnest
                 | PipelineTaskKind::JoinMaterialize
                 | PipelineTaskKind::Union
                 | PipelineTaskKind::VectorAlgorithm
@@ -221,6 +223,7 @@ fn computed_shared_resident_producer_tasks(pipeline: &CompiledPipeline) -> Vec<&
                     | PipelineTaskKind::Aggregate
                     | PipelineTaskKind::Window
                     | PipelineTaskKind::Limit
+                    | PipelineTaskKind::Unnest
                     | PipelineTaskKind::JoinMaterialize
                     | PipelineTaskKind::Union
                     | PipelineTaskKind::VectorAlgorithm
@@ -347,6 +350,7 @@ fn stage_task_kind_can_feed_sink_path_union(kind: PipelineTaskKind) -> bool {
             | PipelineTaskKind::Window
             | PipelineTaskKind::FinalSort
             | PipelineTaskKind::Limit
+            | PipelineTaskKind::Unnest
             | PipelineTaskKind::Union
     )
 }

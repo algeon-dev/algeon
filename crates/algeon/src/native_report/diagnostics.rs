@@ -159,6 +159,7 @@ fn plan_blocker_category(blocker: &PlanBlocker) -> Option<String> {
             WindowDefect::IgnoreNulls => Some("window_ignore_nulls".to_string()),
             WindowDefect::Arguments => None,
         },
+        PlanBlocker::Unnest(defect) => Some(format!("unnest_{}", defect.code())),
         PlanBlocker::ParentOperator(_)
         | PlanBlocker::DistributedAggregate(_)
         | PlanBlocker::Ordering { .. }

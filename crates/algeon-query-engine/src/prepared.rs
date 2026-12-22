@@ -907,6 +907,7 @@ mod tests {
             CudfExpr::Scan { .. } => "scan",
             CudfExpr::Reduce { .. } => "reduce",
             CudfExpr::StringOp { .. } => "string_op",
+            CudfExpr::ListOp { .. } => "list_op",
             CudfExpr::StringConcat(_) => "string_concat",
             CudfExpr::DateTimeComponent { .. } => "datetime_component",
             CudfExpr::DateTimeFloor { .. } => "datetime_floor",

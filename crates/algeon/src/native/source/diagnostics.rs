@@ -93,6 +93,9 @@ fn collect_source_diagnostics_for_input(
             collect_source_diagnostics_for_input(&join.left, None, source_reads, diagnostics);
             collect_source_diagnostics_for_input(&join.right, None, source_reads, diagnostics);
         },
+        NormalizedNativeInput::Unnest(unnest) => {
+            collect_source_diagnostics_for_input(&unnest.input, None, source_reads, diagnostics);
+        },
         NormalizedNativeInput::Union(union) => {
             for input in &union.inputs {
                 collect_source_diagnostics_for_input(input, None, source_reads, diagnostics);

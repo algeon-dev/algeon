@@ -195,6 +195,7 @@ pub(super) fn lineages_for_column(
             .map(mark_shared)
             .collect(),
         PlanNode::Window(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)
@@ -287,6 +288,7 @@ pub(super) fn producer_input_is_direct_aggregate_keyset_alias(
         | PlanNode::Limit(_)
         | PlanNode::Join(_)
         | PlanNode::Union(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)
@@ -419,6 +421,7 @@ fn local_parquet_lineages_for_column(
         PlanNode::Aggregate(_)
         | PlanNode::Limit(_)
         | PlanNode::Window(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)

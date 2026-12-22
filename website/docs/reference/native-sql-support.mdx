@@ -20,6 +20,7 @@ typed allocation error if device memory runs out.
 | --- | --- |
 | Sources | Local and S3 object-store Parquet. Projected columns, row-group selection, partition columns, reader predicates and scan limits when their contracts are supported. |
 | Row operations | Filters, projections, stable or unstable sorts, `LIMIT`/`OFFSET`, and schema-compatible `UNION ALL`. A merge of sorted partitions lowers as one sort by its keys, and a `UNION ALL` that DataFusion plans as `InterleaveExec` lowers as a union. A distinct `UNION` and `SELECT DISTINCT` are grouped aggregates. |
+| Lists | `unnest` of one list column per `SELECT` level. See [Unnest](#unnest). |
 | Aggregation | Global and grouped aggregation, admitted grouping sets, aggregate filters, and partial/final state when the state is explicitly modeled. |
 | Windows | `rank`, `dense_rank`, `row_number`, `lag`, `lead`, and aggregates over the [frames below](#windows). `rank`, `dense_rank`, `lag` and `lead` require `ORDER BY`; `row_number` does not. |
 | Joins | Equi joins and admitted residual or keyless forms for inner, outer, semi, anti, mark and cross joins. Build side, output projection, key types and residual expressions can narrow an otherwise supported join kind. |
@@ -123,6 +124,27 @@ values, or aggregate and window inputs. A global `COUNT(column)` without
 `DISTINCT`, `FILTER` or `GROUP BY` over a `List`, `LargeList` or
 `FixedSizeList` column is accepted and counts the non-null rows without
 reading the list values.
+
+## Unnest {/* #unnest */}
+
+`unnest(list)` gives one row per element, including null elements, and repeats
+the other selected columns. A null or empty list gives no row. The argument is
+a `List` or `LargeList` that a query [can carry](./data-type-support.md),
+including the result of `array_agg`, and the elements can be used like any
+other column.
+
+These forms are not native:
+
+- `unnest` of several different lists in one `SELECT`. DataFusion places their elements side
+  by side. An `unnest` in a subquery below another one is native.
+- `unnest` of a list literal, a struct, a `FixedSizeList` or a list of lists.
+- The DataFrame option `NullHandling::Preserve`, which keeps a row for a null
+  list and drops an empty one. `NullHandling::PreserveAndExpandEmpty` is
+  native.
+
+The GPU computes the output size first and expands the input rows in slices, so
+the whole output can exceed the memory grant. The rows of a single list, with
+their repeated columns, must fit.
 
 ## Aggregates
 

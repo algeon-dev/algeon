@@ -127,6 +127,8 @@ pub(crate) fn hard_row_upper_bound_for_plan_node(
         // depending on the algorithm, and this module derives no bound from the
         // source vertex facts, so it proves nothing here.
         PlanNode::GraphAlgorithm(_) => None,
+        // The list lengths are data, and nothing in the plan bounds them.
+        PlanNode::Unnest(_) => None,
         PlanNode::EdgeNormalize(_) | PlanNode::VectorAlgorithm(_) | PlanNode::MlAlgorithm(_) => None,
     }
 }

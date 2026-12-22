@@ -22,10 +22,11 @@ The table uses two levels of support.
 A candidate that uses a Carry column as an expression value, a key, a sort or
 partition value, a literal, or an aggregate or window input keeps the
 DataFusion baseline, except as the argument of a [list
-function](./native-sql-support.mdx#scalar-functions), which returns a `Full`
-type. A global `COUNT(column)` without `DISTINCT`, `FILTER` or
-`GROUP BY` over a `List`, `LargeList` or `FixedSizeList` column is native: it
-reads only the top-level validity of the column.
+function](./native-sql-support.mdx#scalar-functions) or of
+[`unnest`](./native-sql-support.mdx#unnest), which return a `Full` type. A
+global `COUNT(column)` without `DISTINCT`, `FILTER` or `GROUP BY` over a
+`List`, `LargeList` or `FixedSizeList` column is native: it reads only the
+top-level validity of the column.
 
 ## Relational columns
 

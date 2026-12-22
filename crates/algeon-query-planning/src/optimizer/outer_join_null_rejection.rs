@@ -529,6 +529,7 @@ fn trace_right_origins_inner(
         },
         PlanNode::Source(_)
         | PlanNode::Window(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)

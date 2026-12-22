@@ -117,6 +117,7 @@ pub(super) fn node_operator_fact(kind: &PlanNode) -> &'static str {
         PlanNode::Limit(_) => "limit",
         PlanNode::Join(_) => "join",
         PlanNode::Union(_) => "union",
+        PlanNode::Unnest(_) => "unnest",
         PlanNode::EdgeNormalize(_) => "edge_normalize",
         PlanNode::GraphAlgorithm(_) => "graph_algorithm",
         PlanNode::VectorAlgorithm(_) => "vector_algorithm",
@@ -134,7 +135,7 @@ pub(crate) fn input_role(kind: &PlanNode, input_index: usize) -> InputRole {
         PlanNode::Sort(_) => InputRole::SortInput,
         PlanNode::Limit(_) => InputRole::LimitInput,
         PlanNode::Union(_) => InputRole::UnionInput { input_index },
-        PlanNode::EdgeNormalize(_) => InputRole::UnaryInput,
+        PlanNode::Unnest(_) | PlanNode::EdgeNormalize(_) => InputRole::UnaryInput,
         PlanNode::GraphAlgorithm(_) => InputRole::GraphAlgorithmInput,
         PlanNode::VectorAlgorithm(vector) => {
             InputRole::VectorAlgorithmInput { role: VectorInputRole::for_vector_input(vector, input_index) }

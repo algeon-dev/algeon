@@ -120,6 +120,7 @@ pub(super) fn node_operator(kind: &PlanNode) -> NodeOperator {
             build_side: join.spec.build_side,
         },
         PlanNode::Union(union) => NodeOperator::Union { input_count: union.inputs.len() },
+        PlanNode::Unnest(unnest) => NodeOperator::Unnest { keep_empty_lists: unnest.keep_empty_lists },
         PlanNode::EdgeNormalize(node) => NodeOperator::EdgeNormalize {
             add_reverse: node.spec.add_reverse,
             dedup: node.spec.dedup,
@@ -141,7 +142,7 @@ pub(super) fn source_format_capability(source: &SourceNode) -> SourceFormatCapab
 
 /// Whether a native executor runs this node's operator form.
 ///
-/// Source, projection, window and limit nodes have no capability rule beyond
+/// Source, projection, window, limit and unnest nodes have no capability rule beyond
 /// the validator's, so their decision replays `check_node` and reports its
 /// failure under `PlanValidation`; a standalone analysis (reports, `EXPLAIN
 /// GPU`) thereby agrees with admission, which validates first. A join runs its
@@ -154,9 +155,11 @@ fn node_executable_decision(
     ctx: AnalysisContext<'_>,
 ) -> CapabilityDecision {
     match &node.kind {
-        PlanNode::Source(_) | PlanNode::Projection(_) | PlanNode::Window(_) | PlanNode::Limit(_) => {
-            checked_node_decision(node.id, check_node(plan, node, columns, ctx))
-        },
+        PlanNode::Source(_)
+        | PlanNode::Projection(_)
+        | PlanNode::Window(_)
+        | PlanNode::Limit(_)
+        | PlanNode::Unnest(_) => checked_node_decision(node.id, check_node(plan, node, columns, ctx)),
         PlanNode::Filter(filter) => expression_node_decision(
             node.id,
             Reason::UnsupportedFilterExpressionCapability,

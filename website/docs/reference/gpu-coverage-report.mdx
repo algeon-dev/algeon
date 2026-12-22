@@ -78,6 +78,7 @@ contains `kind`, `text` and the fields below.
 | `aggregate_function` | An aggregate function and the unsupported part of its use (listed below the table). | `function`, `defect` |
 | `distributed_aggregate` | Partial and final aggregate stages that differ in group keys, state fields or output type. | `difference` |
 | `window_function` | A window function and the unsupported part of its use (listed below the table). | `function`, `defect`, `frame` |
+| `unnest` | The part of an `unnest` with no native form (listed below the table). | `defect` |
 | `scalar_function` | A scalar function with no native kernel. | `function`, `expression` |
 | `cast` | A `CAST` or `TRY_CAST` between types with no native conversion. | `source_type`, `target_type`, `expression` |
 | `binary_operator` | A binary operator over operand types it does not support natively, such as `%` on decimals. | `operator`, `left_type`, `right_type`, `expression` |
@@ -96,6 +97,8 @@ contains `kind`, `text` and the fields below.
   partitioned input.
 - A `window_function` defect is the function, a missing `ORDER BY`, a frame,
   `FILTER`, `IGNORE NULLS`, or a non-constant offset or default.
+- An `unnest` defect is several list columns, a nested list, a struct column, a
+  list type, or a null list that keeps a row where an empty list does not.
 - An `expression` subject includes the type it produced where that type is the
   cause.
 - `expression` holds the rejected expression in SQL form without column

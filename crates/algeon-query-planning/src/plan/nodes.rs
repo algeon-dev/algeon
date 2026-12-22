@@ -324,6 +324,27 @@ pub struct LimitNode {
     pub spec: LimitSpec,
 }
 
+/// Expansion of one list column into one row per element.
+///
+/// The output keeps the input's column positions: `output` replaces the list
+/// column, and every other column repeats its value for each element. Rows of
+/// one list are adjacent and in element order, and lists keep their input
+/// order, so an input ordering that does not read the list column still holds.
+/// No input fact bounds the output row count, and a unique input key repeats.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnnestNode {
+    /// Input whose lists are expanded.
+    pub input: NodeId,
+    /// Name of the list column in the input schema.
+    pub column: String,
+    /// Name and element type of the column that replaces the list. A null
+    /// element gives a null value, so the field is nullable.
+    pub output: Field,
+    /// Whether a null or empty list gives one row with a null element. When
+    /// false, such a list gives no row.
+    pub keep_empty_lists: bool,
+}
+
 /// Row-wise concatenation of schema-compatible inputs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnionNode {

@@ -10,8 +10,8 @@ use std::{
 
 use super::{
     AggregateNode, EdgeNormalizeNode, FilterNode, GraphAlgorithmNode, JoinNode, LimitNode, MlAlgorithmNode, NodeRemap,
-    PlanFacts, ProjectionNode, ResultSink, SchemaRef, SortNode, SortSpec, SourceNode, UnionNode, VectorAlgorithmNode,
-    WindowNode, compact_reachable_nodes,
+    PlanFacts, ProjectionNode, ResultSink, SchemaRef, SortNode, SortSpec, SourceNode, UnionNode, UnnestNode,
+    VectorAlgorithmNode, WindowNode, compact_reachable_nodes,
     graph::{check_node_order, validated_plan_parts},
     uniqueness::partial_plan_node_is_unique_on,
 };
@@ -550,6 +550,8 @@ pub enum PlanNode {
     Join(JoinNode),
     /// Concatenates N schema-compatible inputs in order.
     Union(UnionNode),
+    /// Expands one list column into one row per element.
+    Unnest(UnnestNode),
     /// Canonicalizes an edge-list before cuGraph raw construction.
     EdgeNormalize(EdgeNormalizeNode),
     /// Runs a graph algorithm over an edge-list input.
@@ -577,6 +579,7 @@ impl PlanNode {
             Self::Limit(node) => std::slice::from_ref(&node.input),
             Self::Join(node) => &node.inputs,
             Self::Union(node) => &node.inputs,
+            Self::Unnest(node) => std::slice::from_ref(&node.input),
             Self::EdgeNormalize(node) => std::slice::from_ref(&node.input),
             Self::GraphAlgorithm(node) => &node.inputs,
             Self::VectorAlgorithm(node) => &node.inputs,

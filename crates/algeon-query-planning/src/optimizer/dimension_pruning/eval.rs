@@ -123,6 +123,7 @@ fn derive_i64_expr_range_from_filtered_subtree_inner(
         | PlanNode::Limit(_)
         | PlanNode::Window(_)
         | PlanNode::Union(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)

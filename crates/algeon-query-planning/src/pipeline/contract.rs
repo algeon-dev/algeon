@@ -79,15 +79,18 @@ struct ContractGraph<'a> {
 }
 
 impl ContractGraph<'_> {
-    /// Accepted input form by task kind. Unary and aggregate tasks pull a
-    /// source or frame stream; join build and probe accept every produced form
-    /// because the join executor stages whatever arrives; a fused top-k sort
-    /// consumes a stream while a full sort needs the whole frame; a window and
-    /// everything else take one complete frame.
+    /// Accepted input form by task kind. Unary, unnest and aggregate tasks
+    /// pull a source or frame stream; join build and probe accept every
+    /// produced form because the join executor stages whatever arrives; a fused
+    /// top-k sort consumes a stream while a full sort needs the whole frame; a
+    /// window and everything else take one complete frame.
     fn with_task_contracts(mut self) -> Self {
         for index in 0..self.tasks.len() {
             let contract = match self.tasks[index].kind() {
-                PipelineTaskKind::Unary | PipelineTaskKind::Aggregate | PipelineTaskKind::Union => {
+                PipelineTaskKind::Unary
+                | PipelineTaskKind::Unnest
+                | PipelineTaskKind::Aggregate
+                | PipelineTaskKind::Union => {
                     self.tasks[index].clone().with_accepted_input_form(AcceptedInputForm::FrameStreamOrSourceStream)
                 },
                 PipelineTaskKind::JoinBuild | PipelineTaskKind::JoinProbe => {
@@ -147,9 +150,10 @@ impl ContractGraph<'_> {
     ///
     /// A final sort establishes the global order of its sort keys either by
     /// sorting the whole input or by fusing the downstream limit into a
-    /// global top-k. Filters, limits, and windows preserve their input ordering;
-    /// a projection preserves it only when every key column passes through,
-    /// possibly renamed. Every other producer makes no ordering promise.
+    /// global top-k. Filters, limits, and windows preserve their input ordering,
+    /// and so does an unnest whose list column is not a key; a projection
+    /// preserves it only when every key column passes through, possibly
+    /// renamed. Every other producer makes no ordering promise.
     fn resource_ordering(&self, resource: &ResidentResource) -> Option<ResourceOrdering> {
         let producer = self.task(resource.producer())?;
         match producer.kind() {
@@ -171,6 +175,17 @@ impl ContractGraph<'_> {
             },
             PipelineTaskKind::Window => self.single_input_ordering(producer).cloned(),
             PipelineTaskKind::Limit => self.single_input_ordering(producer).cloned(),
+            PipelineTaskKind::Unnest => {
+                let PlanNode::Unnest(unnest) = self.plan.node(producer.plan_node()?).map(|node| &node.kind)? else {
+                    return None;
+                };
+                self.single_input_ordering(producer)
+                    .filter(|ordering| {
+                        let mut read = ordering.keys().iter().flat_map(|key| key.expr.columns());
+                        read.all(|column| column.name() != unnest.column)
+                    })
+                    .cloned()
+            },
             PipelineTaskKind::VectorAlgorithm | PipelineTaskKind::MlAlgorithm => None,
             _ => None,
         }
@@ -532,7 +547,10 @@ impl ContractGraph<'_> {
             {
                 ResidentDataForm::SourceStream
             },
-            PipelineTaskKind::Unary | PipelineTaskKind::Aggregate | PipelineTaskKind::JoinMaterialize => {
+            PipelineTaskKind::Unary
+            | PipelineTaskKind::Unnest
+            | PipelineTaskKind::Aggregate
+            | PipelineTaskKind::JoinMaterialize => {
                 if self.consumers_accept_frame_stream(resource) {
                     ResidentDataForm::FrameStream
                 } else {

@@ -2,6 +2,7 @@
 
 #include "execution_context_internal.hpp"
 #include "handle_provenance.hpp"
+#include "owning_handle_fwd.hpp"
 #include "scalar_handle.hpp"
 #include "shim_common.h"
 
@@ -9,7 +10,9 @@
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/lists/count_elements.hpp>
+#include <cudf/lists/explode.hpp>
 #include <cudf/lists/extract.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/lists/stream_compaction.hpp>
@@ -18,6 +21,8 @@
 #include <cudf/strings/attributes.hpp>
 #include <cudf/strings/combine.hpp>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/table/table.hpp>
+#include <cudf/table/table_view.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -28,6 +33,7 @@
 #include <memory>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace {
 constexpr int64_t max_string_bytes = std::numeric_limits<cudf::size_type>::max();
@@ -70,6 +76,57 @@ void require_joined_strings_fit(cudf::lists_column_view const& lists,
   if (bytes.is_valid(exec.stream) &&
       bytes.value(exec.stream) - separator_bytes > max_string_bytes) {
     throw std::overflow_error{"a joined string exceeds the largest INT32 byte length"};
+  }
+}
+
+// A list column whose null rows own no elements. libcudf makes only such
+// columns, but an Arrow import keeps the elements that a producer left under a
+// null row, and explode reads elements through the offsets.
+class sanitized_lists {
+ public:
+  sanitized_lists(cudf::column_view const& input, cudf_exec_context const& exec) : view_{input}
+  {
+    if (input.has_nulls() && cudf::has_nonempty_nulls(input, exec.stream)) {
+      purged_ = cudf::purge_nonempty_nulls(input, exec.stream, exec_mrs(exec));
+      view_   = purged_->view();
+    }
+  }
+
+  [[nodiscard]] cudf::column_view const& view() const { return view_; }
+
+ private:
+  std::unique_ptr<cudf::column> purged_{};
+  cudf::column_view view_;
+};
+
+// `cudf::explode_outer` adds one row per null or empty list to the element
+// count in a size_type and does not check the sum.
+void require_outer_rows_fit(cudf::lists_column_view const& lists, cudf_exec_context const& exec)
+{
+  constexpr int64_t max_rows = std::numeric_limits<cudf::size_type>::max();
+  int64_t const elements     = lists.get_sliced_child(exec.stream).size();
+  if (elements + lists.size() <= max_rows) { return; }
+
+  auto const mrs   = exec_mrs(exec);
+  auto const sizes = cudf::lists::count_elements(lists, exec.stream, mrs);
+  cudf::numeric_scalar<cudf::size_type> const zero{0, true, exec.stream, mrs};
+  auto const occupied      = cudf::binary_operation(sizes->view(),
+                                               zero,
+                                               cudf::binary_operator::GREATER,
+                                               cudf::data_type{cudf::type_id::BOOL8},
+                                               exec.stream,
+                                               mrs);
+  auto const occupied_rows = cudf::reduce(occupied->view(),
+                                          *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
+                                          cudf::data_type{cudf::type_id::INT64},
+                                          exec.stream,
+                                          mrs);
+  auto const& occupied_sum = static_cast<cudf::numeric_scalar<int64_t> const&>(*occupied_rows);
+  // The sum is null when every list is null, and then no list has elements.
+  int64_t const added_rows =
+    lists.size() - (occupied_sum.is_valid(exec.stream) ? occupied_sum.value(exec.stream) : 0);
+  if (elements + added_rows > max_rows) {
+    throw std::overflow_error{"the exploded table exceeds the largest INT32 row count"};
   }
 }
 }  // namespace
@@ -207,6 +264,61 @@ cudf_status_t cudf_lists_count_elements_ex(cudf_column_view_handle input,
       cudf::lists_column_view const lists{*reinterpret_cast<cudf::column_view*>(input)};
       auto result = cudf::lists::count_elements(lists, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
+    }
+    return CUDF_SUCCESS;
+  }
+  CUDF_RUST_CATCH
+}
+
+cudf_status_t cudf_lists_explode_ex(cudf_table_view_handle input,
+                                    int32_t column,
+                                    int32_t row_offset,
+                                    int32_t row_count,
+                                    cudf_explode_empty_list_t empty_list,
+                                    cudf_table_handle* out,
+                                    cudf_exec_options_t const* options)
+{
+  CUDF_RUST_NULL_CHECK(out, "out is null");
+  *out = nullptr;
+  CUDF_RUST_NULL_CHECK(input, "input is null");
+  bool outer = false;
+  switch (empty_list) {
+    case CUDF_EXPLODE_EMPTY_LIST_NO_ROW: break;
+    case CUDF_EXPLODE_EMPTY_LIST_NULL_ROW: outer = true; break;
+    default: set_error("invalid empty_list option"); return CUDF_ERROR_INVALID_OPERATION;
+  }
+  CUDF_RUST_TRY
+  {
+    auto const& table = *reinterpret_cast<cudf::table_view*>(input);
+    if (column < 0 || column >= table.num_columns()) {
+      set_error("column index out of bounds");
+      return CUDF_ERROR_INVALID_OPERATION;
+    }
+    if (row_offset < 0 || row_count < 0 || row_offset > table.num_rows() - row_count) {
+      set_error("row range out of bounds");
+      return CUDF_ERROR_INVALID_OPERATION;
+    }
+    if (table.column(column).type().id() != cudf::type_id::LIST) {
+      set_error("column is not a list");
+      return CUDF_ERROR_TYPE;
+    }
+    auto exec                       = std::unique_ptr<cudf_exec_context>{};
+    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
+    if (exec_status != CUDF_SUCCESS) { return exec_status; }
+
+    {
+      auto const rows =
+        cudf::slice(table, {row_offset, row_offset + row_count}, exec->stream).front();
+      sanitized_lists const lists{rows.column(column), *exec};
+      std::vector<cudf::column_view> columns{rows.begin(), rows.end()};
+      columns[column] = lists.view();
+      cudf::table_view const source{columns};
+      if (outer && row_count > 0) {
+        require_outer_rows_fit(cudf::lists_column_view{lists.view()}, *exec);
+      }
+      auto result = outer ? cudf::explode_outer(source, column, exec->stream, exec_mrs(*exec))
+                          : cudf::explode(source, column, exec->stream, exec_mrs(*exec));
+      *out        = cudf_release_table_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
   }

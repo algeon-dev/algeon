@@ -414,6 +414,7 @@ pub(super) fn solve_resident_unary_chain_preserves_residency_invariant(
             | PlanNode::Sort(_)
             | PlanNode::Limit(_)
             | PlanNode::Union(_)
+            | PlanNode::Unnest(_)
             | PlanNode::EdgeNormalize(_)
             | PlanNode::GraphAlgorithm(_)
             | PlanNode::VectorAlgorithm(_)
