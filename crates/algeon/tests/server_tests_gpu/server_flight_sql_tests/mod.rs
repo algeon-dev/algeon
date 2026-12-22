@@ -93,6 +93,7 @@ mod explain_gpu;
 mod metadata;
 mod prepared;
 mod query_stats;
+mod shutdown;
 mod smoke;
 mod support;
 mod tickets;

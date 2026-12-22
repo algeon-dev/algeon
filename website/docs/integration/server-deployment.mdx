@@ -101,6 +101,22 @@ target/release/algeon_server --config server.toml
 Stop sending new requests and let clients finish or cancel streams. Send
 SIGTERM or press Ctrl+C once. The server signals cancellation and drains
 work. Allow for cleanup and the configured `observability.shutdown_grace_secs`
-before restarting. A second signal during the drain forces immediate exit.
-Recreate shared objects at the next start with
+before restarting. Recreate shared objects at the next start with
 [startup SQL](../reference/server-configuration.mdx#startup-sql).
+
+A running libcudf call cannot be interrupted, so a drain can outlast the grace.
+`algeon_server` then logs each unfinished query with its ID, phase and age, and
+ends the process without waiting for the GPU threads. A second signal during
+the drain does the same immediately.
+
+| Exit code | Cause |
+|---|---|
+| `0` | The server drained after a signal. |
+| `1` | The configuration, the startup or the server failed. |
+| `2` | The command line is invalid. |
+| `124` | `shutdown_grace_secs` ran out before the drain finished. |
+| `130` | A second SIGTERM or SIGINT arrived during the drain. |
+
+Give the process manager a stop timeout longer than `shutdown_grace_secs`, so
+that it does not send SIGKILL before the log lines are written. An embedded
+server built with `ServerShutdown::Token` never ends its host process.

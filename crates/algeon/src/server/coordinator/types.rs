@@ -11,6 +11,7 @@ use std::{
 
 use query_planning::plan::MlForestModelDigest;
 
+use super::registry::QueryRecord;
 use crate::server::{
     adapter_error::{Error, ErrorCode},
     attempt::QueryAttempt,
@@ -232,6 +233,52 @@ pub(crate) enum QueryPhase {
     Finalizing,
     Retained,
     Tombstone,
+}
+
+impl QueryPhase {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planning => "planning",
+            Self::Ticketed => "ticketed",
+            Self::Executing => "executing",
+            Self::Finalizing => "finalizing",
+            Self::Retained => "retained",
+            Self::Tombstone => "tombstone",
+        }
+    }
+
+    pub(crate) const fn is_live(self) -> bool {
+        match self {
+            Self::Planning | Self::Ticketed | Self::Executing | Self::Finalizing => true,
+            Self::Retained | Self::Tombstone => false,
+        }
+    }
+}
+
+/// What the coordinator knows about a query that has not finished.
+#[derive(Debug, Clone)]
+pub(crate) struct UnfinishedQuery {
+    pub(crate) query_id: Arc<str>,
+    pub(crate) correlation_id: Option<Arc<str>>,
+    pub(crate) phase: QueryPhase,
+    /// Operation at which the query was cancelled or failed.
+    pub(crate) stopped_at: Option<&'static str>,
+    pub(crate) registered_at: Instant,
+}
+
+impl UnfinishedQuery {
+    pub(crate) fn of(record: &QueryRecord) -> Self {
+        Self {
+            query_id: Arc::clone(&record.key.query_id),
+            correlation_id: record.correlation_id.clone(),
+            phase: record.phase,
+            stopped_at: match &record.terminal {
+                Some(QueryTerminal::Failed { stage, .. } | QueryTerminal::Cancelled { stage, .. }) => Some(stage),
+                Some(QueryTerminal::Succeeded | QueryTerminal::Dropped | QueryTerminal::Panicked) | None => None,
+            },
+            registered_at: record.registered_at,
+        }
+    }
 }
 
 #[derive(Debug, Default)]

@@ -30,6 +30,7 @@ server = [
   "dep:arrow-flight",
   "dep:base64",
   "dep:dashmap",
+  "dep:libc",
   "dep:prost",
   "dep:rand",
   "dep:rustls",

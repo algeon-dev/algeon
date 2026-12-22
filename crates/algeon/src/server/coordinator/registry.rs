@@ -23,7 +23,7 @@ use super::{
     types::{
         CoordinatorTicketPayload, QueryCoordinatorError, QueryCoordinatorErrorKind, QueryHotCounters, QueryKey,
         QueryPhase, QueryTerminal, QueryTerminalOutcome, RetainedQueryBundle, RetainedUnavailableReason,
-        logical_capture_reservation_bytes,
+        UnfinishedQuery, logical_capture_reservation_bytes,
     },
 };
 #[cfg(test)]
@@ -33,6 +33,7 @@ use crate::native_report::NativeDataFusionExecutionMetrics;
 #[derive(Debug)]
 pub(crate) struct QueryRecord {
     pub(crate) key: QueryKey,
+    pub(crate) registered_at: Instant,
     pub(crate) captured: Option<CapturedQuery>,
     pub(crate) phase: QueryPhase,
     pub(crate) terminal: Option<QueryTerminal>,
@@ -91,6 +92,8 @@ pub(crate) struct QueryRegistryState {
     pub(crate) next_retention_order: u64,
     pub(crate) shutdown_deadline: Option<Instant>,
     pub(crate) shutdown_forced: bool,
+    /// Queries the shutdown deadline retired while they still ran.
+    pub(crate) unfinished_at_deadline: Vec<UnfinishedQuery>,
 }
 
 impl QueryCoordinator {
@@ -173,27 +176,18 @@ impl QueryCoordinator {
                 "query registration is closed",
             ));
         }
-        if state.current.get(&query_id).and_then(|key| state.records.get(key)).is_some_and(|record| {
-            matches!(
-                record.phase,
-                QueryPhase::Planning | QueryPhase::Ticketed | QueryPhase::Executing | QueryPhase::Finalizing
-            )
-        }) {
+        if state
+            .current
+            .get(&query_id)
+            .and_then(|key| state.records.get(key))
+            .is_some_and(|record| record.phase.is_live())
+        {
             return Err(QueryCoordinatorError::new(
                 QueryCoordinatorErrorKind::DuplicateLiveQueryId,
                 "query id is already registered to a live query",
             ));
         }
-        let live_count = state
-            .records
-            .values()
-            .filter(|record| {
-                matches!(
-                    record.phase,
-                    QueryPhase::Planning | QueryPhase::Ticketed | QueryPhase::Executing | QueryPhase::Finalizing
-                )
-            })
-            .count();
+        let live_count = state.records.values().filter(|record| record.phase.is_live()).count();
         if live_count >= self.config.max_live_queries {
             return Err(QueryCoordinatorError::new(
                 QueryCoordinatorErrorKind::RegistrationCapacity,
@@ -247,6 +241,7 @@ impl QueryCoordinator {
             key.clone(),
             QueryRecord {
                 key: key.clone(),
+                registered_at: Instant::now(),
                 captured,
                 phase: QueryPhase::Planning,
                 terminal: None,
@@ -315,16 +310,7 @@ impl QueryCoordinator {
     }
 
     pub(crate) fn live_count_locked(state: &QueryRegistryState) -> usize {
-        state
-            .records
-            .values()
-            .filter(|record| {
-                matches!(
-                    record.phase,
-                    QueryPhase::Planning | QueryPhase::Ticketed | QueryPhase::Executing | QueryPhase::Finalizing
-                )
-            })
-            .count()
+        state.records.values().filter(|record| record.phase.is_live()).count()
     }
 
     /// Attach the report published by the single execution-attempt owner,
