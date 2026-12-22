@@ -609,7 +609,9 @@ fn compiled_pairwise_output_allocation_failure_records_task_and_releases_attempt
         Err(error) => error,
         Ok(_) => panic!("pairwise N*M allocation must exceed query cap"),
     };
-    assert_eq!(error.code(), QueryErrorCode::DeviceAllocationFailed, "{error:?}");
+    assert_eq!(error.code(), QueryErrorCode::QueryMemoryLimitExceeded, "{error:?}");
+    // The 256 x 256 Float32 distance matrix.
+    assert_eq!(error.context().failed_allocation_bytes, Some(256 * 256 * 4), "{error:?}");
     assert!(
         metrics.plan_task_mappings().iter().any(|mapping| mapping.operator_kind.as_deref() == Some("vector_algorithm"))
     );
@@ -681,7 +683,7 @@ fn compiled_cagra_build_allocation_failure_records_task_and_releases_attempt() {
         Err(error) => error,
         Ok(_) => panic!("CAGRA build must exceed the query cap"),
     };
-    assert_eq!(error.code(), QueryErrorCode::DeviceAllocationFailed, "{error:?}");
+    assert_eq!(error.code(), QueryErrorCode::QueryMemoryLimitExceeded, "{error:?}");
     assert_eq!(error.fact_value("cuvs_operation"), Some("CagraIndex::build"));
     assert!(
         metrics.plan_task_mappings().iter().any(|mapping| mapping.operator_kind.as_deref() == Some("vector_algorithm"))

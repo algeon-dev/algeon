@@ -135,22 +135,6 @@ cudf_status_t cudf_prepared_groupby_aggregate_ex(cudf_prepared_groupby_handle gr
 ///                        total is zero, `*out_values` is NULL. Caller must
 ///                        free each column and then the array with cudf_free_column_array.
 /// @param out_total_columns  Output: total number of result columns. Set to 0 on failure.
-/// `options` must name an explicit valid device and non-NULL stream/MR.
-/// `options->mr` must outlive the returned keys table and every returned
-/// result column.
-cudf_status_t cudf_groupby_aggregate_ex(cudf_table_view_handle keys,
-                                        cudf_column_view_handle const* values,
-                                        cudf_aggregation_handle const* aggregations,
-                                        int32_t const* agg_counts,
-                                        int32_t num_requests,
-                                        int32_t num_aggregations,
-                                        cudf_null_policy_t keys_null_policy,
-                                        cudf_table_handle* out_keys,
-                                        cudf_column_handle** out_values,
-                                        int32_t* out_total_columns,
-                                        cudf_exec_options_t const* options);
-
-/// Perform a groupby aggregation with a sorted-key contract.
 ///
 /// If `keys_are_sorted` is non-zero, the caller asserts that key columns are
 /// ascending with nulls after, matching cuDF's pre-sorted key contract.

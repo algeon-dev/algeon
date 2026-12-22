@@ -73,10 +73,10 @@ follow the same steps.
    is on a different device
  fill cudf_exec_options_t
    struct_size, device, flags,
-   stream, mr, reserved = {0}
+   stream, mr, parquet pass read limit
  cudf_sort_ex(view, ..., &opts, &out) -->   cudf_clear_error()
                                             validate struct_size, flags,
-                                              reserved slots, stream, mr
+                                              device, stream, mr
                                             cudf_device_guard.activate(device)
                                             try {
                                               cudf::sort(view, stream, mr)
@@ -98,12 +98,12 @@ follow the same steps.
  guard drop restores the prior device
 ```
 
-`cudf_exec_options_t` carries its own `struct_size` and four reserved slots. A
-field can be added to the struct without changing a function signature, and the
-shim rejects flag bits outside the defined set and reserved slots that are not
-zero. The production entry points, the `_ex` functions, refuse a null options
-pointer, a missing device flag, a null stream or a null memory resource.
-Permissive variants exist for narrow diagnostics and regression hooks.
+The shim rejects a `cudf_exec_options_t` whose `struct_size` is not the size it
+was compiled with, before it reads another field, and rejects flag bits outside
+the defined set. The production entry points, the `_ex` functions, refuse a null
+options pointer, a missing device flag, a null stream or a null memory resource.
+`parquet_pass_read_limit_bytes` bounds Parquet read scratch; zero leaves reads
+unbounded.
 
 The shim clears the thread's error state when a call starts. When the call
 fails, it writes a fixed, copyable record: the status, the failure source of an
@@ -111,7 +111,9 @@ allocation, the query domain and member identity, the requested bytes and
 alignment, the CUDA error code, and a message of at most
 `CUDF_ERROR_MESSAGE_CAPACITY` bytes. The record stays valid until the next shim
 call on the same thread. Rust copies it into `CudfErrorDetail` before it makes
-another shim call.
+another shim call. A caller that runs foreign allocations on the shim's memory
+resources, and learns only that one failed, takes the attributed record with
+`cudf_take_allocation_failure`.
 
 ## Ownership and lifetime
 
@@ -373,14 +375,21 @@ The C headers under `algeon-cudf-sys/native/include/cudf_rust` are the source
 of truth. `src/bindings.rs` is generated from them with the bindgen-cli version
 pinned in `Cargo.toml`, is checked in, and is compared against a fresh run by
 `scripts/dev/bindings.sh cudf --check` in the full gate. Consumer builds do not
-run bindgen.
+run bindgen. The shim and the Rust crates are always built from one version, so
+each struct has one layout and changes in place with its consumers. A prebuilt
+shim whose installed headers differ from the crate's is rejected by the build
+script. `include/cudf_rust/memory_resource_compat.hpp` defines the memory
+resource base class whose vtable the cuDF, cuGraph and cuML shims share, and
+this crate's header directory is its only copy.
 
 `native/src/abi_checks.cpp` holds the compile-time assertions behind that
 contract. Each shared enum is 32 bits wide. Each `cudf_type_id_t` value equals
 the `cudf::type_id` it mirrors, and a pin on `NUM_TYPE_IDS` fails the build
-when a cuDF release adds a type id. Each size-tagged struct is standard layout
-with the field offsets Rust expects, and exported function pointers match their
-declared signatures. `c_header_smoke.c` compiles the umbrella header as C and
+when a cuDF release adds a type id. The structs Rust fills or reads are standard
+layout with the field offsets Rust expects, and exported function pointers match
+their declared signatures. `struct_size` is compared for equality to catch an
+uninitialized or foreign struct, and a zeroed size marks a result record that
+was not written. `c_header_smoke.c` compiles the umbrella header as C and
 checks the declared function pointer types.
 
 The shim links with a version script that exports `cudf_*` symbols only, and it

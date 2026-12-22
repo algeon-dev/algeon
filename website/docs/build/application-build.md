@@ -82,8 +82,11 @@ bash scripts/build/build_libcuml.sh
 The scripts install libraries, headers and build metadata under
 `$ALGEON_ROOT/target/native`. The cuDF, cuGraph and cuML installations carry
 Algeon crate-version markers. Their Rust crates reject missing or incompatible
-markers. Copy complete prefixes when staging artifacts, including `include/`,
-CMake exports and `share/` metadata. All layers use the cuDF prefix's shared RMM.
+markers. The cuDF and cuML crates also compare the installed shim headers with
+their own and reject a prefix whose headers differ, so rebuild cuML after the
+cuDF shim headers it was compiled with change. Copy complete prefixes when
+staging artifacts, including `include/`, CMake exports and `share/` metadata.
+All layers use the cuDF prefix's shared RMM.
 The [source-build reference](./from-source.md#3-build-the-native-stack) lists
 installation checks for each component.
 

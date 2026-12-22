@@ -1,7 +1,7 @@
 use std::{error::Error as StdError, ffi::CStr, fmt};
 
 use cudf::{
-    ErrorCode,
+    CudfAllocationAttribution, CudfErrorDetail, CudfErrorFailureSource, ErrorCode,
     interop::contract::{InteropError, InteropErrorKind},
 };
 use cuvs_sys::{cuvsError_t, cuvsErrorKind_t};
@@ -51,6 +51,7 @@ pub struct Error {
     operation: &'static str,
     message: String,
     context: Vec<(&'static str, String)>,
+    allocation_failure: Option<Box<CudfErrorDetail>>,
     source: Option<Box<dyn StdError + Send + Sync + 'static>>,
 }
 
@@ -62,6 +63,7 @@ impl Error {
             operation,
             message: String::new(),
             context: Vec::new(),
+            allocation_failure: None,
             source: None,
         }
     }
@@ -81,6 +83,12 @@ impl Error {
 
     pub fn with_context(mut self, key: &'static str, value: impl ToString) -> Self {
         self.context.push((key, value.to_string()));
+        self
+    }
+
+    /// Records the cuDF shim payload that [`allocation_attribution`] reads.
+    pub fn with_ffi_detail(mut self, detail: CudfErrorDetail) -> Self {
+        self.allocation_failure = Some(Box::new(detail));
         self
     }
 
@@ -125,6 +133,13 @@ impl Error {
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// The cuDF shim payload of the failure: the one attributed to a device
+    /// allocation that cuVS reported as exhausted, or the one of the wrapped
+    /// cuDF error.
+    pub fn ffi_detail(&self) -> Option<&CudfErrorDetail> {
+        self.allocation_failure.as_deref()
     }
 
     /// Structured diagnostic facts forwarded from cudf/interop/native error
@@ -208,6 +223,20 @@ impl StdError for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Attributes the allocation origin of a cuVS failure.
+///
+/// Only the failure source that the cuDF memory resources recorded proves a
+/// query-limit or physical rejection; an allocation failure without one stays
+/// unattributed.
+pub fn allocation_attribution(error: &Error) -> CudfAllocationAttribution {
+    match error.ffi_detail().map(|detail| detail.failure_source) {
+        Some(CudfErrorFailureSource::ReservationLimit) => CudfAllocationAttribution::ConfirmedQueryLimit,
+        Some(CudfErrorFailureSource::Physical) => CudfAllocationAttribution::ConfirmedPhysical,
+        _ if error.kind == ErrorKind::OutOfMemory => CudfAllocationAttribution::UnattributedAllocationFailure,
+        _ => CudfAllocationAttribution::NonAllocationFailure,
+    }
+}
+
 pub(crate) fn invalid_input(operation: &'static str, message: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidInput, operation).with_message(message)
 }
@@ -247,6 +276,9 @@ pub(crate) fn from_cudf(operation: &'static str, error: cudf::Error) -> Error {
         .with_context("cudf_kind", error.kind())
         .with_context("cudf_status", status)
         .with_context("cudf_operation", error.operation());
+    if let Some(detail) = error.ffi_detail() {
+        mapped = mapped.with_ffi_detail(detail.clone());
+    }
     mapped = match status {
         cudf::ErrorStatus::Permanent => mapped.set_permanent(),
         cudf::ErrorStatus::Temporary => mapped.set_temporary(),
@@ -282,7 +314,13 @@ pub(crate) fn require_nonzero(value: usize, operation: &'static str, name: &'sta
     if value == 0 { Err(invalid_input(operation, format!("{name} must be greater than zero"))) } else { Ok(value) }
 }
 
-pub(crate) fn check_cuvs(status: cuvsError_t, operation: &'static str) -> Result<()> {
+/// Runs one cuVS C API call and converts a failure status into an [`Error`].
+///
+/// cuVS reports only that a device allocation failed. Its allocations go
+/// through the cuDF device resource, so the failure source comes from the cuDF
+/// shim's record of this thread, scoped to exactly this call.
+pub(crate) fn check_cuvs(operation: &'static str, call: impl FnOnce() -> cuvsError_t) -> Result<()> {
+    let (status, allocation_failure) = cudf::with_allocation_failure_record(call);
     if status == cuvsError_t::CUVS_SUCCESS {
         return Ok(());
     }
@@ -297,7 +335,7 @@ pub(crate) fn check_cuvs(status: cuvsError_t, operation: &'static str) -> Result
         }
     };
 
-    Err(native_error(status, kind, operation, message))
+    Err(native_error(status, kind, operation, message, allocation_failure))
 }
 
 fn native_error(
@@ -305,31 +343,40 @@ fn native_error(
     native_kind: cuvsErrorKind_t,
     operation: &'static str,
     message: impl Into<String>,
+    allocation_failure: Option<CudfErrorDetail>,
 ) -> Error {
+    let status = match status {
+        cuvsError_t::CUVS_ERROR => "CUVS_ERROR".to_string(),
+        unknown => format!("{unknown:?}"),
+    };
     let kind = match native_kind {
         cuvsErrorKind_t::CUVS_ERROR_KIND_DEVICE_OUT_OF_MEMORY => ErrorKind::OutOfMemory,
-        // OutOfMemory projects to DeviceAllocationFailed, so host OOM remains a temporary dependency failure.
-        cuvsErrorKind_t::CUVS_ERROR_KIND_HOST_OUT_OF_MEMORY => ErrorKind::Unexpected,
-        cuvsErrorKind_t::CUVS_ERROR_KIND_NONE | cuvsErrorKind_t::CUVS_ERROR_KIND_UNKNOWN => ErrorKind::Unexpected,
+        // Host OOM included: OutOfMemory projects to a device allocation
+        // failure, so host OOM remains a temporary dependency failure.
+        _ => ErrorKind::Unexpected,
     };
-    let error = Error::new(kind, operation).with_message(message).with_context("native_status", format!("{status:?}"));
+    let error = Error::new(kind, operation).with_message(message).with_context("native_status", status);
     match native_kind {
-        cuvsErrorKind_t::CUVS_ERROR_KIND_DEVICE_OUT_OF_MEMORY | cuvsErrorKind_t::CUVS_ERROR_KIND_HOST_OUT_OF_MEMORY => {
-            error.set_temporary()
+        cuvsErrorKind_t::CUVS_ERROR_KIND_DEVICE_OUT_OF_MEMORY => match allocation_failure {
+            Some(detail) => error.with_ffi_detail(detail).set_temporary(),
+            None => error.set_temporary(),
         },
-        cuvsErrorKind_t::CUVS_ERROR_KIND_NONE | cuvsErrorKind_t::CUVS_ERROR_KIND_UNKNOWN => error,
+        cuvsErrorKind_t::CUVS_ERROR_KIND_HOST_OUT_OF_MEMORY => error.set_temporary(),
+        _ => error,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use cudf::testing::error::{new_with_for_test, with_ffi_detail_for_test};
+
     use super::*;
 
     #[test]
     fn native_message_text_never_changes_error_kind() {
         for message in ["out of memory", "invalid argument", "unsupported dtype", "arbitrary localized native text"] {
             let error =
-                native_error(cuvsError_t::CUVS_ERROR, cuvsErrorKind_t::CUVS_ERROR_KIND_UNKNOWN, "test", message);
+                native_error(cuvsError_t::CUVS_ERROR, cuvsErrorKind_t::CUVS_ERROR_KIND_UNKNOWN, "test", message, None);
             assert_eq!(error.kind(), ErrorKind::Unexpected);
             assert_eq!(error.message(), message);
         }
@@ -342,10 +389,48 @@ mod tests {
             (cuvsErrorKind_t::CUVS_ERROR_KIND_HOST_OUT_OF_MEMORY, ErrorKind::Unexpected, ErrorStatus::Temporary),
             (cuvsErrorKind_t::CUVS_ERROR_KIND_NONE, ErrorKind::Unexpected, ErrorStatus::Permanent),
             (cuvsErrorKind_t::CUVS_ERROR_KIND_UNKNOWN, ErrorKind::Unexpected, ErrorStatus::Permanent),
+            (cuvsErrorKind_t(u32::MAX), ErrorKind::Unexpected, ErrorStatus::Permanent),
         ] {
-            let error = native_error(cuvsError_t::CUVS_ERROR, native_kind, "test", "not an allocation message");
+            let error = native_error(cuvsError_t::CUVS_ERROR, native_kind, "test", "not an allocation message", None);
             assert_eq!((error.kind(), error.status()), (kind, status));
         }
+    }
+
+    #[test]
+    fn allocation_attribution_follows_the_recorded_failure_source() {
+        use CudfAllocationAttribution::{
+            ConfirmedPhysical, ConfirmedQueryLimit, NonAllocationFailure, UnattributedAllocationFailure,
+        };
+
+        let detail = |failure_source| CudfErrorDetail {
+            status: 0,
+            failure_source,
+            domain_id: 7,
+            member_id: 3,
+            generation: 1,
+            requested_bytes: 4096,
+            alignment: 256,
+            cuda_error: -1,
+            message: "synthetic allocation failure".to_string(),
+        };
+        let device = cuvsErrorKind_t::CUVS_ERROR_KIND_DEVICE_OUT_OF_MEMORY;
+        let host = cuvsErrorKind_t::CUVS_ERROR_KIND_HOST_OUT_OF_MEMORY;
+        for (native_kind, source, expected) in [
+            (device, Some(CudfErrorFailureSource::ReservationLimit), ConfirmedQueryLimit),
+            (device, Some(CudfErrorFailureSource::Physical), ConfirmedPhysical),
+            (device, Some(CudfErrorFailureSource::Unknown), UnattributedAllocationFailure),
+            (device, None, UnattributedAllocationFailure),
+            (host, Some(CudfErrorFailureSource::ReservationLimit), NonAllocationFailure),
+        ] {
+            let error = native_error(cuvsError_t::CUVS_ERROR, native_kind, "test", "oom", source.map(detail));
+            assert_eq!(allocation_attribution(&error), expected, "{native_kind:?} {source:?}");
+        }
+
+        let wrapped = with_ffi_detail_for_test(
+            new_with_for_test(ErrorCode::OutOfMemory, "cudf.test", "oom"),
+            detail(CudfErrorFailureSource::ReservationLimit),
+        );
+        assert_eq!(allocation_attribution(&from_cudf("test", wrapped)), ConfirmedQueryLimit);
     }
 
     #[test]

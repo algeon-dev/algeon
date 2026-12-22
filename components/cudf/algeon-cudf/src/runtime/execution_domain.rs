@@ -86,11 +86,7 @@ impl EnteredExecution {
     /// Bound the Parquet read and decompression scratch of this execution to
     /// `limit` bytes; `None` leaves reads unbounded.
     pub(crate) fn with_parquet_pass_read_limit(mut self, limit: Option<u64>) -> Self {
-        // The shim rejects the flag paired with a zero limit.
-        if let Some(limit) = limit.filter(|limit| *limit > 0) {
-            self.options.flags |= cudf_sys::CUDF_EXEC_FLAG_PARQUET_PASS_READ_LIMIT;
-            self.options.reserved[0] = limit;
-        }
+        self.options.parquet_pass_read_limit_bytes = limit.unwrap_or(0);
         self
     }
 }
@@ -330,7 +326,7 @@ impl ExecutionDomain {
                 flags: cudf_sys::CUDF_EXEC_FLAG_DEVICE_EXPLICIT,
                 stream: self.stream.as_raw(),
                 mr: self.mr.as_raw(),
-                reserved: [0; cudf_sys::CUDF_EXEC_OPTIONS_RESERVED_SLOTS],
+                parquet_pass_read_limit_bytes: 0,
             },
         })
     }

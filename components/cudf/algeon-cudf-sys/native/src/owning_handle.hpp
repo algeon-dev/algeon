@@ -85,10 +85,6 @@ struct cudf_table_handle_state {
   [[nodiscard]] virtual std::unique_ptr<cudf::table> deep_copy(cuda::stream_ref stream,
                                                                cudf::memory_resources mr) const = 0;
 
-  [[nodiscard]] virtual std::size_t payload_size(cuda::stream_ref stream) const = 0;
-
-  [[nodiscard]] virtual std::size_t device_allocated_size() const = 0;
-
   [[nodiscard]] virtual std::optional<cudf_handle_provenance> destroy_provenance() const noexcept;
 
   virtual std::vector<std::unique_ptr<cudf_column_handle_state>> release_columns();

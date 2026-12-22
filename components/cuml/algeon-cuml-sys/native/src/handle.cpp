@@ -1,7 +1,7 @@
 #include "cuml_rust/handle.h"
 #include "shim_common.hpp"
-#include "memory_resource_compat.hpp"
 
+#include <cudf_rust/memory_resource_compat.hpp>
 #include <raft/core/handle.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 

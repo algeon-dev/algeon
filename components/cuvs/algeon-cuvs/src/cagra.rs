@@ -168,36 +168,29 @@ impl<'data, T: CagraElement> CagraIndex<'data, T> {
             let mut padded = ptr::null_mut();
             // common.hpp:634-644,784-792 rejects an owning copy when the
             // device row width already has the required 16-byte alignment.
-            unsafe {
-                if row_pitch_aligned {
-                    check_cuvs(
-                        cuvs_sys::cuvsDatasetMakePaddedView(native, tensor.as_mut_ptr(), &mut padded),
-                        operation,
-                    )?;
-                } else {
-                    check_cuvs(
-                        cuvs_sys::cuvsDatasetMakePadded(
-                            native,
-                            tensor.as_mut_ptr(),
-                            cuvs_sys::cuvsDatasetMemType_t::CUVS_DATASET_MEM_TYPE_DEVICE,
-                            &mut padded,
-                        ),
-                        operation,
-                    )?;
-                }
+            if row_pitch_aligned {
+                check_cuvs(operation, || unsafe {
+                    cuvs_sys::cuvsDatasetMakePaddedView(native, tensor.as_mut_ptr(), &mut padded)
+                })?;
+            } else {
+                check_cuvs(operation, || unsafe {
+                    cuvs_sys::cuvsDatasetMakePadded(
+                        native,
+                        tensor.as_mut_ptr(),
+                        cuvs_sys::cuvsDatasetMemType_t::CUVS_DATASET_MEM_TYPE_DEVICE,
+                        &mut padded,
+                    )
+                })?;
             };
             let padded = DatasetHandle(
                 NonNull::new(padded).ok_or_else(|| invalid_state(operation, "cuVS returned a null padded dataset"))?,
             );
             let mut raw = ptr::null_mut();
-            unsafe { check_cuvs(cuvs_sys::cuvsCagraIndexCreate(&mut raw), operation)? };
+            check_cuvs(operation, || unsafe { cuvs_sys::cuvsCagraIndexCreate(&mut raw) })?;
             let raw = NonNull::new(raw).ok_or_else(|| invalid_state(operation, "cuVS returned a null CAGRA index"))?;
-            let built = unsafe {
-                check_cuvs(
-                    cuvs_sys::cuvsCagraBuild(native, config.as_ptr(), padded.0.as_ptr(), raw.as_ptr()),
-                    operation,
-                )
-            };
+            let built = check_cuvs(operation, || unsafe {
+                cuvs_sys::cuvsCagraBuild(native, config.as_ptr(), padded.0.as_ptr(), raw.as_ptr())
+            });
             let closed = config.close(operation);
             if let Err(error) = built.and(closed) {
                 unsafe {
@@ -281,20 +274,17 @@ impl<'data, T: CagraElement> CagraIndex<'data, T> {
             let mut neighbor = DlpackTensor::from_mut(&mut neighbors_view);
             let mut distance = DlpackTensor::from_mut(&mut distances_view);
             let filter = cuvs_sys::cuvsFilter { addr: 0, type_: cuvs_sys::cuvsFilterType::NO_FILTER };
-            let result = unsafe {
-                check_cuvs(
-                    cuvs_sys::cuvsCagraSearch(
-                        native,
-                        config.as_ptr(),
-                        raw.as_ptr(),
-                        query.as_mut_ptr(),
-                        neighbor.as_mut_ptr(),
-                        distance.as_mut_ptr(),
-                        filter,
-                    ),
-                    operation,
+            let result = check_cuvs(operation, || unsafe {
+                cuvs_sys::cuvsCagraSearch(
+                    native,
+                    config.as_ptr(),
+                    raw.as_ptr(),
+                    query.as_mut_ptr(),
+                    neighbor.as_mut_ptr(),
+                    distance.as_mut_ptr(),
+                    filter,
                 )
-            };
+            });
             result.and(config.close(operation))
         })?;
         // Native CAGRA writes UINT32_MAX and FLT_MAX for exhausted graph slots,
@@ -331,8 +321,8 @@ impl<'data, T: CagraElement> CagraIndex<'data, T> {
 
     fn close_inner(&mut self, operation: &'static str) -> Result<()> {
         let Some(raw) = self.raw.take() else { return Ok(()) };
-        let result = self.resources.with_native(operation, |_| unsafe {
-            check_cuvs(cuvs_sys::cuvsCagraIndexDestroy(raw.as_ptr()), operation)
+        let result = self.resources.with_native(operation, |_| {
+            check_cuvs(operation, || unsafe { cuvs_sys::cuvsCagraIndexDestroy(raw.as_ptr()) })
         });
         if result.is_err() {
             self.raw = Some(raw);

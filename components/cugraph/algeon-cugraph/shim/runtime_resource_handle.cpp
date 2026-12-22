@@ -1,11 +1,13 @@
 #include "runtime_resource_handle.h"
+#include "error_translation.hpp"
+#ifdef CUGRAPH_RS_ENABLE_TEST_HOOKS
+#include "test_support.h"
+#endif
 
-// cudf passes its runtime memory resource through a project-local compat
-// base. Keep memory_resource_compat.hpp byte-identical to cudf, then wrap the
-// borrowed pointer as the RAFT device_resource expected by handle_t.
-#include "memory_resource_compat.hpp"
-
+// cudf passes its runtime memory resource through a project-local compat base.
+// Wrap the borrowed pointer as the RAFT device_resource expected by handle_t.
 #include <cudf_rust/memory_resource.h>
+#include <cudf_rust/memory_resource_compat.hpp>
 #include <cugraph/detail/effective_device_memory.hpp>
 #include <cugraph_c/algorithms.h>
 #include <cugraph_c/array.h>
@@ -28,9 +30,11 @@
 extern "C" void cugraph_layout_result_free(cugraph_layout_result_t *result);
 
 namespace {
+#ifdef CUGRAPH_RS_ENABLE_TEST_HOOKS
 thread_local cugraph_rs_destroy_status_t g_next_destroy_status =
     CUGRAPH_RS_DESTROY_SUCCESS;
 thread_local int32_t g_next_destroy_cuda_status = 0;
+#endif
 
 cugraph_rs_destroy_status_t typed_cuda_destroy_status(int32_t *cuda_status) {
   if (cudaPeekAtLastError() == cudaSuccess) {
@@ -121,34 +125,32 @@ struct cugraph_rs_runtime_resource_handle {
   ~cugraph_rs_runtime_resource_handle() noexcept = default;
 };
 
-extern "C" cugraph_rs_runtime_resource_handle_t *
-cugraph_rs_runtime_resource_handle_create(void *cuda_stream,
-                                          void *device_memory_resource,
-                                          void *memory_resource_owner) {
-  if ((cuda_stream == nullptr) || (device_memory_resource == nullptr) ||
-      (memory_resource_owner == nullptr)) {
-    return nullptr;
+extern "C" cugraph_error_code_t cugraph_rs_runtime_resource_handle_create(
+    void *cuda_stream, void *device_memory_resource,
+    void *memory_resource_owner, cugraph_rs_runtime_resource_handle_t **out,
+    cugraph_rs_error_detail_t *error) {
+  if (out != nullptr) {
+    *out = nullptr;
   }
-
-  try {
-    return new cugraph_rs_runtime_resource_handle(
-        cuda_stream, device_memory_resource, memory_resource_owner);
-  } catch (...) {
-    return nullptr;
-  }
-}
-
-extern "C" int32_t cugraph_rs_runtime_resource_handle_effective_device_memory(
-    cugraph_rs_runtime_resource_handle_t *handle, size_t *out) {
-  if (handle == nullptr || out == nullptr || handle->raft_handle == nullptr) {
-    return 1;
-  }
-  try {
-    *out = cugraph::detail::effective_device_memory(*handle->raft_handle);
-    return 0;
-  } catch (...) {
-    return 2;
-  }
+  return cugraph_rs::with_error_detail(
+      error, "unknown runtime-bound cuGraph handle creation failure",
+      [&]() -> cugraph_error_code_t {
+        if (out == nullptr) {
+          return cugraph_rs::record_error(
+              error, CUGRAPH_INVALID_INPUT,
+              "runtime-bound cuGraph handle creation requires an output pointer");
+        }
+        if ((cuda_stream == nullptr) || (device_memory_resource == nullptr) ||
+            (memory_resource_owner == nullptr)) {
+          return cugraph_rs::record_error(
+              error, CUGRAPH_INVALID_INPUT,
+              "runtime-bound cuGraph handle creation requires a CUDA stream, "
+              "a memory resource and its cudf owner");
+        }
+        *out = new cugraph_rs_runtime_resource_handle(
+            cuda_stream, device_memory_resource, memory_resource_owner);
+        return CUGRAPH_SUCCESS;
+      });
 }
 
 extern "C" cugraph_resource_handle_t *cugraph_rs_runtime_resource_handle_get(
@@ -194,6 +196,7 @@ cugraph_rs_destroy_device_resource(
   }
   *cuda_status = static_cast<int32_t>(cudaSuccess);
 
+#ifdef CUGRAPH_RS_ENABLE_TEST_HOOKS
   if (g_next_destroy_status != CUGRAPH_RS_DESTROY_SUCCESS) {
     auto const injected_status = g_next_destroy_status;
     *cuda_status = g_next_destroy_cuda_status;
@@ -201,6 +204,7 @@ cugraph_rs_destroy_device_resource(
     g_next_destroy_cuda_status = 0;
     return injected_status;
   }
+#endif
 
   try {
     switch (kind) {
@@ -307,8 +311,23 @@ cugraph_rs_destroy_device_resource(
   return typed_cuda_destroy_status(cuda_status);
 }
 
+#ifdef CUGRAPH_RS_ENABLE_TEST_HOOKS
+extern "C" int32_t cugraph_rs_test_runtime_resource_handle_effective_device_memory(
+    cugraph_rs_runtime_resource_handle_t *handle, size_t *out) {
+  if (handle == nullptr || out == nullptr || handle->raft_handle == nullptr) {
+    return 1;
+  }
+  try {
+    *out = cugraph::detail::effective_device_memory(*handle->raft_handle);
+    return 0;
+  } catch (...) {
+    return 2;
+  }
+}
+
 extern "C" void cugraph_rs_test_fail_next_device_resource_destroy(
     cugraph_rs_destroy_status_t status, int32_t cuda_status) {
   g_next_destroy_status = status;
   g_next_destroy_cuda_status = cuda_status;
 }
+#endif

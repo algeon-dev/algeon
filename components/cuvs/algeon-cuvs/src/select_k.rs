@@ -38,19 +38,16 @@ pub fn select_k_into(
         let mut input = DlpackTensor::from_const(values.as_tensor());
         let mut output_values = DlpackTensor::from_mut(&mut output_values);
         let mut output_positions = DlpackTensor::from_mut(&mut output_positions);
-        unsafe {
-            check_cuvs(
-                cuvs_sys::cuvsSelectKBatched(
-                    native,
-                    input.as_mut_ptr(),
-                    output_values.as_mut_ptr(),
-                    output_positions.as_mut_ptr(),
-                    select_min,
-                    true,
-                ),
-                operation,
+        check_cuvs(operation, || unsafe {
+            cuvs_sys::cuvsSelectKBatched(
+                native,
+                input.as_mut_ptr(),
+                output_values.as_mut_ptr(),
+                output_positions.as_mut_ptr(),
+                select_min,
+                true,
             )
-        }
+        })
     })?;
     out_positions.validate_native_index_range(
         0,

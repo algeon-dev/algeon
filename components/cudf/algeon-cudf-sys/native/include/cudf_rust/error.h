@@ -65,6 +65,21 @@ typedef struct {
 /// shim call on the same thread; Rust must copy it immediately.
 cudf_error_detail_t const* cudf_last_error_detail(void);
 
+/// Take the allocation failure that the shim's memory resources attributed on
+/// the calling thread, for a caller that runs foreign allocations on those
+/// resources and learns only that an allocation failed.
+///
+/// The record holds the latest such failure raised on the calling thread since
+/// the last shim call that cleared it; `cudf_clear_error` clears it, as does
+/// every shim call that runs through the exception boundary. A failure raised
+/// on another thread is not visible. When a record exists, `*found` is 1 and
+/// `*out` holds its payload, and the record is cleared. Otherwise `*found` is 0
+/// and `*out` is not written. The last-error state is unchanged.
+///
+/// Returns CUDF_ERROR_INVALID_ARGUMENT, leaving the record in place, when
+/// either pointer is NULL.
+cudf_status_t cudf_take_allocation_failure(cudf_error_detail_t* out, int32_t* found);
+
 /// Retrieve the thread-local error message from the last failed call.
 /// Returns NULL if no error is pending. The returned pointer is valid until the
 /// next C shim call on the same thread.

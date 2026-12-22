@@ -144,46 +144,46 @@ pub struct QueryMemoryDomainUsage {
     pub largest_failed_allocation_bytes: u64,
 }
 
-impl From<cudf_sys::cudf_memory_resource_usage_t> for ReservationUsage {
-    fn from(value: cudf_sys::cudf_memory_resource_usage_t) -> Self {
+impl From<cudf_sys::cudf_reservation_usage_t> for ReservationUsage {
+    fn from(value: cudf_sys::cudf_reservation_usage_t) -> Self {
         Self {
-            reservation_id: value.reserved[0],
-            attached: value.reserved[1] != 0,
-            direct_total_allocations: value.reserved[2],
-            routed_total_allocations: value.reserved[3],
-            allocation_limit_bytes: value.allocation_limit_bytes,
-            current_bytes: value.current_bytes,
-            peak_bytes: value.peak_bytes,
-            total_bytes: value.total_bytes,
-            current_aligned_bytes: value.current_aligned_bytes,
-            peak_aligned_bytes: value.peak_aligned_bytes,
-            total_allocations: value.total_allocations,
-            current_allocations: value.current_allocations,
-            peak_allocations: value.peak_allocations,
-            failed_allocation_count: value.failed_allocation_count,
-            largest_failed_allocation_bytes: value.largest_failed_allocation_bytes,
+            reservation_id: value.reservation_id,
+            attached: value.attached != 0,
+            direct_total_allocations: value.direct_total_allocations,
+            routed_total_allocations: value.routed_total_allocations,
+            allocation_limit_bytes: value.resource.allocation_limit_bytes,
+            current_bytes: value.resource.current_bytes,
+            peak_bytes: value.resource.peak_bytes,
+            total_bytes: value.resource.total_bytes,
+            current_aligned_bytes: value.resource.current_aligned_bytes,
+            peak_aligned_bytes: value.resource.peak_aligned_bytes,
+            total_allocations: value.resource.total_allocations,
+            current_allocations: value.resource.current_allocations,
+            peak_allocations: value.resource.peak_allocations,
+            failed_allocation_count: value.resource.failed_allocation_count,
+            largest_failed_allocation_bytes: value.resource.largest_failed_allocation_bytes,
         }
     }
 }
 
-impl From<cudf_sys::cudf_memory_resource_usage_t> for QueryMemoryDomainUsage {
-    fn from(value: cudf_sys::cudf_memory_resource_usage_t) -> Self {
+impl From<cudf_sys::cudf_query_memory_domain_usage_t> for QueryMemoryDomainUsage {
+    fn from(value: cudf_sys::cudf_query_memory_domain_usage_t) -> Self {
         Self {
-            domain_id: value.reserved[0],
-            active: value.reserved[1] != 0,
-            active_members: value.reserved[2],
-            ceiling_bytes: value.reserved[3],
-            allocation_limit_bytes: value.allocation_limit_bytes,
-            current_bytes: value.current_bytes,
-            peak_bytes: value.peak_bytes,
-            total_bytes: value.total_bytes,
-            current_aligned_bytes: value.current_aligned_bytes,
-            peak_aligned_bytes: value.peak_aligned_bytes,
-            total_allocations: value.total_allocations,
-            current_allocations: value.current_allocations,
-            peak_allocations: value.peak_allocations,
-            failed_allocation_count: value.failed_allocation_count,
-            largest_failed_allocation_bytes: value.largest_failed_allocation_bytes,
+            domain_id: value.domain_id,
+            active: value.active != 0,
+            active_members: value.active_members,
+            ceiling_bytes: value.ceiling_bytes,
+            allocation_limit_bytes: value.resource.allocation_limit_bytes,
+            current_bytes: value.resource.current_bytes,
+            peak_bytes: value.resource.peak_bytes,
+            total_bytes: value.resource.total_bytes,
+            current_aligned_bytes: value.resource.current_aligned_bytes,
+            peak_aligned_bytes: value.resource.peak_aligned_bytes,
+            total_allocations: value.resource.total_allocations,
+            current_allocations: value.resource.current_allocations,
+            peak_allocations: value.resource.peak_allocations,
+            failed_allocation_count: value.resource.failed_allocation_count,
+            largest_failed_allocation_bytes: value.resource.largest_failed_allocation_bytes,
         }
     }
 }

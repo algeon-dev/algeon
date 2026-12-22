@@ -307,7 +307,8 @@ if [[ "${shim_hooks_value}" != OFF ]]; then
 fi
 cmake --build "${shim_build_dir}" --parallel "${PARALLEL_LEVEL:-$(nproc)}"
 cmake --install "${shim_build_dir}" --prefix "${install_dir}"
-for required in "${shim_library}" "${shim_manifest}" "${install_dir}/include/cuml_rust/cuml_rust.h"; do
+for required in "${shim_library}" "${shim_manifest}" "${install_dir}/include/cuml_rust/cuml_rust.h" \
+    "${install_dir}/share/cuml_rust/cudf_rust/"{error_boundary.hpp,memory_resource_compat.hpp,memory_resource.h,error.h,stream.h}; do
     [[ -f "${required}" ]] || {
         echo "error: production shim install is missing '${required}'." >&2
         exit 1

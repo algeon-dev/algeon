@@ -130,14 +130,6 @@ fn make_string_dictionary_i32_column(data: &[&str]) -> (cudf_sys::cudf_column_ha
     (out, mr)
 }
 
-fn make_table(columns: &mut [cudf_sys::cudf_column_handle]) -> cudf_sys::cudf_table_handle {
-    let mut out: cudf_sys::cudf_table_handle = ptr::null_mut();
-    let status = unsafe { cudf_sys::cudf_table_create(columns.as_mut_ptr(), columns.len() as i32, &mut out) };
-    assert_eq!(status, cudf_sys::CUDF_SUCCESS);
-    assert!(!out.is_null());
-    out
-}
-
 fn column_payload_size(handle: cudf_sys::cudf_column_handle) -> usize {
     let (_stream, _mr, options) = required_test_exec();
     let mut out = 0usize;
@@ -149,26 +141,6 @@ fn column_payload_size(handle: cudf_sys::cudf_column_handle) -> usize {
 fn column_device_allocated_size(handle: cudf_sys::cudf_column_handle) -> usize {
     let mut out = 0usize;
     let status = unsafe { cudf_sys::cudf_column_device_allocated_size(handle, &mut out) };
-    assert_eq!(status, cudf_sys::CUDF_SUCCESS);
-    out
-}
-
-fn table_payload_size(handle: cudf_sys::cudf_table_handle) -> usize {
-    let stream = OwnedStream::new();
-    let mr = OwnedMemoryResource::new_cuda();
-    let borrowed_stream = stream.borrowed();
-    let borrowed_mr = mr.borrowed();
-    let options = required_exec_options(&borrowed_stream, &borrowed_mr);
-
-    let mut out = 0usize;
-    let status = unsafe { cudf_sys::cudf_table_payload_size_ex(handle, &options, &mut out) };
-    assert_eq!(status, cudf_sys::CUDF_SUCCESS);
-    out
-}
-
-fn table_device_allocated_size(handle: cudf_sys::cudf_table_handle) -> usize {
-    let mut out = 0usize;
-    let status = unsafe { cudf_sys::cudf_table_device_allocated_size(handle, &mut out) };
     assert_eq!(status, cudf_sys::CUDF_SUCCESS);
     out
 }
@@ -225,36 +197,6 @@ fn dictionary_column_size_hooks_include_indices_and_recursive_key_payload() {
     unsafe { cudf_sys::cudf_column_destroy(col) };
 }
 
-fn table_size_hooks_sum_column_payloads() {
-    let int_col = make_i32_column(&[1, 2, 3]);
-    let str_col = make_string_column(&["ab", "cde", ""]);
-    let int_payload = column_payload_size(int_col);
-    let str_payload = column_payload_size(str_col);
-
-    let mut columns = [int_col, str_col];
-    let table = make_table(&mut columns);
-
-    let payload = table_payload_size(table);
-    let device_allocated = table_device_allocated_size(table);
-
-    assert_eq!(payload, int_payload + str_payload);
-    assert!(device_allocated >= payload);
-
-    unsafe { cudf_sys::cudf_table_destroy(table) };
-}
-
-fn empty_table_size_hooks_return_zero() {
-    let mut out: cudf_sys::cudf_table_handle = ptr::null_mut();
-    let status = unsafe { cudf_sys::cudf_table_create(ptr::null_mut(), 0, &mut out) };
-    assert_eq!(status, cudf_sys::CUDF_SUCCESS);
-    assert!(!out.is_null());
-
-    assert_eq!(table_payload_size(out), 0);
-    assert_eq!(table_device_allocated_size(out), 0);
-
-    unsafe { cudf_sys::cudf_table_destroy(out) };
-}
-
 fn column_payload_size_ex_uses_explicit_stream_for_string_columns() {
     let col = make_string_column(&["ab", "cde", ""]);
     let stream = OwnedStream::new();
@@ -276,11 +218,7 @@ fn column_payload_size_ex_uses_explicit_stream_for_string_columns() {
     unsafe { cudf_sys::cudf_column_destroy(col) };
 }
 
-pub(super) const CASES: &[(&str, fn())] = &[
-    (
-        "metadata_size_hooks_tests::column_payload_size_ex_uses_explicit_stream_for_string_columns",
-        column_payload_size_ex_uses_explicit_stream_for_string_columns,
-    ),
-    ("metadata_size_hooks_tests::empty_table_size_hooks_return_zero", empty_table_size_hooks_return_zero),
-    ("metadata_size_hooks_tests::table_size_hooks_sum_column_payloads", table_size_hooks_sum_column_payloads),
-];
+pub(super) const CASES: &[(&str, fn())] = &[(
+    "metadata_size_hooks_tests::column_payload_size_ex_uses_explicit_stream_for_string_columns",
+    column_payload_size_ex_uses_explicit_stream_for_string_columns,
+)];

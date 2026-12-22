@@ -16,7 +16,9 @@ RMM_NAMESPACE_BEGIN
 namespace mr {
 
 /// Project-local compatibility base preserving the RMM resource pointer and
-/// vtable identity shared by cuDF and cuGraph interop.
+/// vtable identity shared by the cuDF, cuGraph and cuML shims. A resource crosses
+/// those libraries as `void*` and is called through this vtable, so every shim
+/// loaded into a process must be compiled against this one definition.
 class device_memory_resource {
  public:
   device_memory_resource()                                         = default;

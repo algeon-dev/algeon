@@ -79,6 +79,7 @@ static_assert(offsetof(cudf_error_detail_t, cuda_error) == offsetof(cudf_error_d
 static_assert(offsetof(cudf_error_detail_t, message) == offsetof(cudf_error_detail_t, cuda_error) + sizeof(std::int32_t), "cudf_error_detail_t::message ordering changed");
 static_assert(sizeof(static_cast<cudf_error_detail_t*>(nullptr)->message) == CUDF_ERROR_MESSAGE_CAPACITY, "cudf_error_detail_t::message capacity changed");
 static_assert(std::is_same_v<decltype(&cudf_last_error_detail), cudf_error_detail_t const* (*)(void)>, "cudf_last_error_detail ABI signature changed");
+static_assert(std::is_same_v<decltype(&cudf_take_allocation_failure), cudf_status_t (*)(cudf_error_detail_t*, int32_t*)>, "cudf_take_allocation_failure ABI signature changed");
 
 // Type IDs
 static_assert(sizeof(cudf_type_id_t) == sizeof(int32_t), "cudf_type_id_t must be 32-bit");
@@ -133,7 +134,7 @@ static_assert(sizeof(static_cast<cudf_exec_options_t*>(nullptr)->flags) == sizeo
 static_assert(offsetof(cudf_exec_options_t, flags) > offsetof(cudf_exec_options_t, device), "cudf_exec_options_t::flags must follow device");
 static_assert(offsetof(cudf_exec_options_t, stream) > offsetof(cudf_exec_options_t, flags), "cudf_exec_options_t::stream must follow flags");
 static_assert(offsetof(cudf_exec_options_t, mr) > offsetof(cudf_exec_options_t, stream), "cudf_exec_options_t::mr must follow stream");
-static_assert(sizeof(static_cast<cudf_exec_options_t*>(nullptr)->reserved) == sizeof(uint64_t) * 4, "cudf_exec_options_t::reserved must expose four 64-bit slots");
+static_assert(sizeof(static_cast<cudf_exec_options_t*>(nullptr)->parquet_pass_read_limit_bytes) == sizeof(uint64_t), "cudf_exec_options_t::parquet_pass_read_limit_bytes must be 64-bit");
 
 // Memory manager, resources, and failure reporting
 static_assert(sizeof(cudf_memory_manager_base_kind_t) == sizeof(int32_t), "cudf_memory_manager_base_kind_t must be 32-bit");
@@ -155,25 +156,24 @@ static_assert(CUDF_MEMORY_FAILURE_DOMAIN_QUERY_MEMORY_DOMAIN == 3);
 
 static_assert(std::is_standard_layout_v<cudf_memory_resource_usage_t>, "cudf_memory_resource_usage_t must be standard layout");
 static_assert(offsetof(cudf_memory_resource_usage_t, struct_size) == 0, "cudf_memory_resource_usage_t::struct_size must be the first field");
-static_assert(sizeof(static_cast<cudf_memory_resource_usage_t*>(nullptr)->reserved) == sizeof(uint64_t) * CUDF_MEMORY_RESOURCE_USAGE_RESERVED_SLOTS, "cudf_memory_resource_usage_t::reserved must expose the advertised slots");
+
+static_assert(std::is_standard_layout_v<cudf_query_memory_domain_usage_t>, "cudf_query_memory_domain_usage_t must be standard layout");
+static_assert(std::is_standard_layout_v<cudf_reservation_usage_t>, "cudf_reservation_usage_t must be standard layout");
 
 static_assert(std::is_standard_layout_v<cudf_memory_pool_usage_t>, "cudf_memory_pool_usage_t must be standard layout");
 static_assert(offsetof(cudf_memory_pool_usage_t, struct_size) == 0, "cudf_memory_pool_usage_t::struct_size must be the first field");
-static_assert(sizeof(static_cast<cudf_memory_pool_usage_t*>(nullptr)->reserved) == sizeof(uint64_t) * CUDF_MEMORY_POOL_USAGE_RESERVED_SLOTS, "cudf_memory_pool_usage_t::reserved must expose the advertised slots");
 
 static_assert(std::is_standard_layout_v<cudf_memory_failure_info_t>, "cudf_memory_failure_info_t must be standard layout");
 static_assert(offsetof(cudf_memory_failure_info_t, struct_size) == 0, "cudf_memory_failure_info_t::struct_size must be the first field");
 static_assert(sizeof(static_cast<cudf_memory_failure_info_t*>(nullptr)->device_ordinal) == sizeof(int32_t), "cudf_memory_failure_info_t::device_ordinal must be 32-bit");
 static_assert(sizeof(static_cast<cudf_memory_failure_info_t*>(nullptr)->flags) == sizeof(uint32_t), "cudf_memory_failure_info_t::flags must be 32-bit");
 static_assert(sizeof(static_cast<cudf_memory_failure_info_t*>(nullptr)->failure_source) == sizeof(uint32_t), "cudf_memory_failure_info_t::failure_source must be 32-bit");
-static_assert(sizeof(static_cast<cudf_memory_failure_info_t*>(nullptr)->reserved_failure_info_padding) == sizeof(uint32_t), "cudf_memory_failure_info_t::reserved_failure_info_padding must be 32-bit");
-static_assert(sizeof(static_cast<cudf_memory_failure_info_t*>(nullptr)->failure_source) + sizeof(static_cast<cudf_memory_failure_info_t*>(nullptr)->reserved_failure_info_padding) + sizeof(static_cast<cudf_memory_failure_info_t*>(nullptr)->reserved) == sizeof(uint64_t) * CUDF_MEMORY_FAILURE_INFO_RESERVED_SLOTS, "cudf_memory_failure_info_t failure source must fit in the advertised reserved slots");
+static_assert(sizeof(static_cast<cudf_memory_failure_info_t*>(nullptr)->domain_kind) == sizeof(uint32_t), "cudf_memory_failure_info_t::domain_kind must be 32-bit");
 
 static_assert(std::is_standard_layout_v<cudf_memory_manager_options_t>, "cudf_memory_manager_options_t must be standard layout");
 static_assert(offsetof(cudf_memory_manager_options_t, struct_size) == 0, "cudf_memory_manager_options_t::struct_size must be the first field");
 static_assert(sizeof(static_cast<cudf_memory_manager_options_t*>(nullptr)->base_kind) == sizeof(int32_t), "cudf_memory_manager_options_t::base_kind must be 32-bit");
 static_assert(sizeof(static_cast<cudf_memory_manager_options_t*>(nullptr)->flags) == sizeof(uint32_t), "cudf_memory_manager_options_t::flags must be 32-bit");
-static_assert(sizeof(static_cast<cudf_memory_manager_options_t*>(nullptr)->reserved) == sizeof(uint64_t) * CUDF_MEMORY_MANAGER_OPTIONS_RESERVED_SLOTS, "cudf_memory_manager_options_t::reserved must expose the advertised slots");
 
 // AST and row predicates
 static_assert(sizeof(cudf_ast_table_reference_t) == sizeof(int32_t), "cudf_ast_table_reference_t must be 32-bit");

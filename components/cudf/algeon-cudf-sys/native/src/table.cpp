@@ -168,38 +168,6 @@ cudf_status_t cudf_table_copy_ex(cudf_table_handle src,
   CUDF_RUST_CATCH
 }
 
-cudf_status_t cudf_table_payload_size_ex(cudf_table_handle handle,
-                                         cudf_exec_options_t const* options,
-                                         size_t* out)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = 0;
-  CUDF_RUST_NULL_CHECK(handle, "handle is null");
-  CUDF_RUST_TRY
-  {
-    auto exec                       = std::unique_ptr<cudf_exec_context>{};
-    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
-    if (exec_status != CUDF_SUCCESS) { return exec_status; }
-
-    *out = cudf_table_state_from_handle(handle).payload_size(exec->stream);
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
-cudf_status_t cudf_table_device_allocated_size(cudf_table_handle handle, size_t* out)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = 0;
-  CUDF_RUST_NULL_CHECK(handle, "handle is null");
-  CUDF_RUST_TRY
-  {
-    *out = cudf_table_state_from_handle(handle).device_allocated_size();
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
 cudf_status_t cudf_table_destroy(cudf_table_handle handle)
 {
   // Ownership is consumed on every return path. A failure means cleanup did

@@ -11,8 +11,11 @@ use std::{
 };
 
 const CUDA_ARCHITECTURE_CONTRACT: &str = "share/algeon-native/cuda-architectures.env";
-const CUDF_RUST_PUBLIC_HEADERS: [&str; 2] =
-    ["include/cudf_rust/error_boundary.hpp", "include/cudf_rust/memory_resource.h"];
+const CUDF_RUST_PUBLIC_HEADERS: [&str; 3] = [
+    "include/cudf_rust/error_boundary.hpp",
+    "include/cudf_rust/memory_resource.h",
+    "include/cudf_rust/memory_resource_compat.hpp",
+];
 
 struct WorkspaceNativeBuildLayout {
     repo_root: PathBuf,

@@ -3,7 +3,7 @@
 
 #include "cudf_rust/execution_context.h"
 #include "cudf_rust/memory_manager.h"
-#include "memory_resource_compat.hpp"
+#include "cudf_rust/memory_resource_compat.hpp"
 
 #include <cudf/null_mask.hpp>
 #include <cudf/types.hpp>
@@ -21,7 +21,7 @@
 #include <memory>
 
 /// RAII guard that saves the calling thread's current CUDA device and restores
-/// it on destruction. Used inside `cudf_resolve_exec_options()` to activate
+/// it on destruction. Used inside `cudf_resolve_required_exec_options()` to activate
 /// the device requested by `cudf_exec_options_t::device`.
 class cudf_device_guard {
  public:
@@ -131,8 +131,6 @@ inline cudf::memory_resources exec_mrs(cudf_exec_context const& exec)
 {
   return cudf::memory_resources{*exec.mr, *exec.temporary_mr};
 }
-
-cudf_status_t cudf_resolve_exec_options(cudf_exec_options_t const* options, cudf_exec_context* out);
 
 cudf_status_t cudf_resolve_required_exec_options(cudf_exec_options_t const* options,
                                                  std::unique_ptr<cudf_exec_context>* out);

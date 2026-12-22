@@ -14,12 +14,9 @@ pub type cudf_stream_handle = *mut cudf_stream_handle_state;
 #[doc = " Opaque handle to an owning RMM device memory resource."]
 pub type cudf_memory_resource_handle = *mut cudf_memory_resource_handle_state;
 pub type _bindgen_ty_2 = core::ffi::c_uint;
-pub type _bindgen_ty_3 = core::ffi::c_uint;
-pub type _bindgen_ty_4 = core::ffi::c_uint;
-pub type _bindgen_ty_5 = core::ffi::c_uint;
 pub type cudf_memory_failure_action_t = core::ffi::c_uint;
 #[doc = " Reserved for the Rust unwind guard. Native callback adaptors must treat\n this as a permanent callback-health failure, never as a user action."]
-pub type _bindgen_ty_6 = core::ffi::c_int;
+pub type _bindgen_ty_3 = core::ffi::c_int;
 pub type cudf_memory_failure_source_t = core::ffi::c_uint;
 pub type cudf_memory_failure_domain_t = core::ffi::c_uint;
 #[doc = " Observation callback invoked after an upstream RMM allocation failure.\n The return value is reserved and does not change allocation control flow;\n callbacks must not allocate through the same resource."]
@@ -111,22 +108,20 @@ pub type cudf_mixed_left_join_state_handle = *mut cudf_mixed_left_join_state_han
 #[doc = " Owning cumulative keyed left semi/anti membership state without a residual."]
 pub type cudf_hash_left_match_state_handle = *mut cudf_hash_left_match_state_handle_state;
 #[doc = " Number of fixed slots retained by every device-memory-manager allocator\n event ring. The producer path never allocates or waits for a reader."]
-pub type _bindgen_ty_7 = core::ffi::c_uint;
-pub type _bindgen_ty_8 = core::ffi::c_uint;
-pub type _bindgen_ty_9 = core::ffi::c_uint;
+pub type _bindgen_ty_4 = core::ffi::c_uint;
+pub type _bindgen_ty_5 = core::ffi::c_uint;
 #[doc = " Result of reading one exact sequence from a device-manager event ring."]
 pub type cudf_allocator_event_read_status_t = core::ffi::c_uint;
 #[doc = " Opaque handle to the process-local memory manager for one CUDA device."]
 pub type cudf_memory_manager_handle = *mut cudf_memory_manager_handle_state;
 #[doc = " Opaque lease that routes current-RMM allocations for one CUDA stream to an\n explicit memory resource without replacing the device's current resource."]
 pub type cudf_current_resource_route_handle = *mut cudf_current_resource_route_handle_state;
-pub type _bindgen_ty_10 = core::ffi::c_uint;
 pub type cudf_memory_manager_base_kind_t = core::ffi::c_uint;
 pub type cudf_memory_manager_installation_status_t = core::ffi::c_uint;
 pub type cudf_memory_manager_installation_retry_t = core::ffi::c_uint;
 #[doc = " Closed reason carried by every authoritative install/inspect record."]
 pub type cudf_memory_manager_installation_cause_t = core::ffi::c_uint;
-pub type _bindgen_ty_11 = core::ffi::c_uint;
+pub type _bindgen_ty_6 = core::ffi::c_uint;
 #[doc = " Opaque handle to one stream-bound query-memory-domain member."]
 pub type cudf_reservation_handle = *mut cudf_reservation_handle_state;
 #[doc = " Opaque handle to one query-scoped CUDA memory domain."]
@@ -187,7 +182,6 @@ pub struct cudf_memory_resource_usage_t {
     pub peak_allocations: u64,
     pub failed_allocation_count: u64,
     pub largest_failed_allocation_bytes: u64,
-    pub reserved: [u64; 8usize],
 }
 #[doc = " Physical CUDA async-pool counters."]
 #[repr(C)]
@@ -198,7 +192,6 @@ pub struct cudf_memory_pool_usage_t {
     pub reserved_high_bytes: u64,
     pub used_current_bytes: u64,
     pub used_high_bytes: u64,
-    pub reserved: [u64; 4usize],
 }
 #[doc = " Allocation-failure payload passed to observation callbacks."]
 #[repr(C)]
@@ -215,11 +208,12 @@ pub struct cudf_memory_failure_info_t {
     pub pool_used_current_bytes: u64,
     pub pool_used_high_bytes: u64,
     pub failure_source: u32,
-    pub reserved_failure_info_padding: u32,
-    #[doc = " With `CUDF_MEMORY_FAILURE_INFO_HAS_ALLOCATION_DOMAIN`, `reserved[0]`\n stores a `cudf_memory_failure_domain_t`, then primary and member ids."]
-    pub reserved: [u64; 3usize],
+    #[doc = " The allocation domain, set with\n `CUDF_MEMORY_FAILURE_INFO_HAS_ALLOCATION_DOMAIN`: a\n `cudf_memory_failure_domain_t` kind, the query memory domain id and the\n member id."]
+    pub domain_kind: u32,
+    pub domain_primary_id: u64,
+    pub domain_secondary_id: u64,
 }
-#[doc = " Versioned execution options for compute and host-materialization APIs.\n\n Set `struct_size` to `sizeof(cudf_exec_options_t)`.\n\n Execution-sensitive production entry points require a non-NULL options\n pointer, `CUDF_EXEC_FLAG_DEVICE_EXPLICIT`, a non-NULL `stream`, and a\n non-NULL `mr`. Passing NULL for the options pointer, clearing the explicit\n device flag, or leaving `stream` / `mr` NULL is only accepted by narrow\n permissive diagnostics and legacy regression hooks.\n\n `device`:  CUDA device ordinal to execute on.  When\n            `CUDF_EXEC_FLAG_DEVICE_EXPLICIT` is set in `flags`, the shim\n            switches to this device before entering libcudf. Production\n            operation paths reject options with the flag clear.\n\n `mr` must outlive any outputs allocated through it.\n\n `reserved[0]` carries the Parquet pass read limit in bytes when\n `CUDF_EXEC_FLAG_PARQUET_PASS_READ_LIMIT` is set in `flags`; it must be zero\n otherwise. The remaining `reserved` entries must be zero in this version."]
+#[doc = " Execution options for compute and host-materialization APIs.\n\n Set `struct_size` to `sizeof(cudf_exec_options_t)`.\n\n Execution-sensitive production entry points require a non-NULL options\n pointer, `CUDF_EXEC_FLAG_DEVICE_EXPLICIT`, a non-NULL `stream`, and a\n non-NULL `mr`. A NULL options pointer, a clear device flag, or a NULL\n `stream` / `mr` is rejected.\n\n `device`:  CUDA device ordinal to execute on.  When\n            `CUDF_EXEC_FLAG_DEVICE_EXPLICIT` is set in `flags`, the shim\n            switches to this device before entering libcudf. Production\n            operation paths reject options with the flag clear.\n\n `mr` must outlive any outputs allocated through it.\n\n `parquet_pass_read_limit_bytes` bounds the read and decompression scratch of\n Parquet reads, which row-group selection alone cannot bound; zero leaves\n reads unbounded. The rows returned are unchanged. The limit is a hint: a\n single row group that does not fit within it is still loaded."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct cudf_exec_options_t {
@@ -228,7 +222,7 @@ pub struct cudf_exec_options_t {
     pub flags: u32,
     pub stream: cudf_stream_handle,
     pub mr: cudf_memory_resource_handle,
-    pub reserved: [u64; 4usize],
+    pub parquet_pass_read_limit_bytes: u64,
 }
 #[repr(C)]
 #[derive(Debug)]
@@ -492,7 +486,6 @@ pub struct cudf_allocator_event_ring_bounds_t {
     pub first_available_sequence: u64,
     #[doc = " First sequence not yet reserved by a producer. All produced sequences are\n strictly smaller than this value."]
     pub next_sequence: u64,
-    pub reserved: [u64; 4usize],
 }
 #[doc = " One bounded, allocation-free allocator callback record.\n\n `domain_id` and `domain_generation` are meaningful only with\n `CUDF_ALLOCATOR_EVENT_COMPLETENESS_HAS_DOMAIN_IDENTITY`. A missing pool\n sample is represented by clearing its completeness bit, never by treating a\n zero-valued sample as observed data."]
 #[repr(C)]
@@ -516,7 +509,6 @@ pub struct cudf_allocator_event_t {
     pub pool_reserved_high_bytes: u64,
     pub pool_used_current_bytes: u64,
     pub pool_used_high_bytes: u64,
-    pub reserved: [u64; 4usize],
 }
 #[repr(C)]
 #[derive(Debug)]
@@ -540,14 +532,12 @@ pub struct cudf_memory_manager_options_t {
     pub release_threshold_bytes: u64,
     #[doc = " Optional manager-wide live-allocation limit. Zero means unbounded."]
     pub allocation_limit_bytes: u64,
-    pub reserved: [u64; 3usize],
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct cudf_memory_manager_installation_identity_t {
     pub owner_fingerprint: [u8; 16usize],
     pub callback_version: u32,
-    pub reserved_padding: u32,
     pub partition_fingerprint: [u8; 16usize],
 }
 #[doc = " Atomic process installation record for one device manager."]
@@ -560,16 +550,39 @@ pub struct cudf_memory_manager_installation_record_t {
     pub status: cudf_memory_manager_installation_status_t,
     pub retry: cudf_memory_manager_installation_retry_t,
     pub cause: cudf_memory_manager_installation_cause_t,
-    pub reserved_padding: u32,
     pub installation_generation: u64,
     pub effective_options: cudf_memory_manager_options_t,
     pub identity: cudf_memory_manager_installation_identity_t,
-    pub reserved: [u64; 3usize],
 }
 #[repr(C)]
 #[derive(Debug)]
 pub struct cudf_reservation_handle_state {
     _unused: [u8; 0],
+}
+#[doc = " Usage of one query memory domain, across all of its members."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cudf_query_memory_domain_usage_t {
+    pub resource: cudf_memory_resource_usage_t,
+    pub domain_id: u64,
+    pub active_members: u64,
+    #[doc = " Ceiling requested when the domain was created, in bytes."]
+    pub ceiling_bytes: u64,
+    #[doc = " Non-zero while the domain is active."]
+    pub active: i32,
+}
+#[doc = " Usage of one query-domain stream member."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cudf_reservation_usage_t {
+    pub resource: cudf_memory_resource_usage_t,
+    pub reservation_id: u64,
+    #[doc = " Allocations made through the member's direct resource."]
+    pub direct_total_allocations: u64,
+    #[doc = " Allocations routed from the device current resource into the member."]
+    pub routed_total_allocations: u64,
+    #[doc = " Non-zero while the member is attached to its stream."]
+    pub attached: i32,
 }
 #[repr(C)]
 #[derive(Debug)]
@@ -582,10 +595,8 @@ pub struct cudf_query_memory_domain_handle_state {
 pub struct cudf_query_memory_domain_identity_t {
     pub struct_size: usize,
     pub device_ordinal: i32,
-    pub reserved_padding: u32,
     pub domain_id: u64,
     pub generation: u64,
-    pub reserved: [u64; 4usize],
 }
 #[doc = " One surviving allocation owned by a query memory domain.\n\n `device_pointer` is the base pointer the allocator registered. It is not an\n interior column pointer. Owner attestation compares published output\n buffers against these base allocations."]
 #[repr(C)]
@@ -596,7 +607,6 @@ pub struct cudf_query_memory_domain_allocation_t {
     pub bytes: usize,
     pub aligned_bytes: usize,
     pub alignment: usize,
-    pub reserved: [u64; 2usize],
 }
 #[repr(C)]
 #[derive(Debug)]
@@ -617,7 +627,6 @@ pub struct cudf_prepared_replace_with_backrefs_handle_state {
     _unused: [u8; 0],
 }
 pub const CUDF_EXEC_FLAG_DEVICE_EXPLICIT: u32 = 1;
-pub const CUDF_EXEC_FLAG_PARQUET_PASS_READ_LIMIT: u32 = 2;
 pub const CUDF_SUCCESS: cudf_status_t = 0;
 pub const CUDF_ERROR_INVALID_OPERATION: cudf_status_t = 1;
 pub const CUDF_ERROR_CUDA: cudf_status_t = 2;
@@ -639,15 +648,12 @@ pub const CUDF_ERROR_MESSAGE_CAPACITY: _bindgen_ty_1 = 512;
 pub const CUDF_ERROR_FAILURE_SOURCE_PHYSICAL: cudf_error_failure_source_t = 0;
 pub const CUDF_ERROR_FAILURE_SOURCE_RESERVATION_LIMIT: cudf_error_failure_source_t = 1;
 pub const CUDF_ERROR_FAILURE_SOURCE_UNKNOWN: cudf_error_failure_source_t = 2;
-pub const CUDF_MEMORY_RESOURCE_USAGE_RESERVED_SLOTS: _bindgen_ty_2 = 8;
-pub const CUDF_MEMORY_POOL_USAGE_RESERVED_SLOTS: _bindgen_ty_3 = 4;
-pub const CUDF_MEMORY_FAILURE_INFO_RESERVED_SLOTS: _bindgen_ty_4 = 4;
-pub const CUDF_MEMORY_FAILURE_INFO_HAS_POOL_USAGE: _bindgen_ty_5 = 1;
-pub const CUDF_MEMORY_FAILURE_INFO_HAS_ALLOCATION_DOMAIN: _bindgen_ty_5 = 2;
+pub const CUDF_MEMORY_FAILURE_INFO_HAS_POOL_USAGE: _bindgen_ty_2 = 1;
+pub const CUDF_MEMORY_FAILURE_INFO_HAS_ALLOCATION_DOMAIN: _bindgen_ty_2 = 2;
 pub const CUDF_MEMORY_FAILURE_ACTION_DECLINE: cudf_memory_failure_action_t = 0;
 pub const CUDF_MEMORY_FAILURE_ACTION_RETRY: cudf_memory_failure_action_t = 1;
 pub const CUDF_MEMORY_FAILURE_ACTION_TRIM_AND_RETRY: cudf_memory_failure_action_t = 2;
-pub const CUDF_MEMORY_FAILURE_ACTION_CALLBACK_PANICKED: _bindgen_ty_6 = -2147483648;
+pub const CUDF_MEMORY_FAILURE_ACTION_CALLBACK_PANICKED: _bindgen_ty_3 = -2147483648;
 pub const CUDF_MEMORY_FAILURE_SOURCE_PHYSICAL: cudf_memory_failure_source_t = 0;
 pub const CUDF_MEMORY_FAILURE_SOURCE_RESERVATION_LIMIT: cudf_memory_failure_source_t = 1;
 pub const CUDF_MEMORY_FAILURE_DOMAIN_NONE: cudf_memory_failure_domain_t = 0;
@@ -860,16 +866,15 @@ pub const CUDF_JOIN_KIND_LEFT_JOIN: cudf_join_kind_t = 1;
 pub const CUDF_JOIN_KIND_FULL_JOIN: cudf_join_kind_t = 2;
 pub const CUDF_JOIN_KIND_LEFT_SEMI_JOIN: cudf_join_kind_t = 3;
 pub const CUDF_JOIN_KIND_LEFT_ANTI_JOIN: cudf_join_kind_t = 4;
-pub const CUDF_ALLOCATOR_EVENT_RING_CAPACITY: _bindgen_ty_7 = 256;
-pub const CUDF_ALLOCATOR_EVENT_RESERVED_SLOTS: _bindgen_ty_8 = 4;
+pub const CUDF_ALLOCATOR_EVENT_RING_CAPACITY: _bindgen_ty_4 = 256;
 #[doc = " A monotonic timestamp was captured while handling the allocation failure."]
-pub const CUDF_ALLOCATOR_EVENT_COMPLETENESS_HAS_TIMESTAMP: _bindgen_ty_9 = 1;
+pub const CUDF_ALLOCATOR_EVENT_COMPLETENESS_HAS_TIMESTAMP: _bindgen_ty_5 = 1;
 #[doc = " The event carries a complete domain identity, including its generation."]
-pub const CUDF_ALLOCATOR_EVENT_COMPLETENESS_HAS_DOMAIN_IDENTITY: _bindgen_ty_9 = 2;
+pub const CUDF_ALLOCATOR_EVENT_COMPLETENESS_HAS_DOMAIN_IDENTITY: _bindgen_ty_5 = 2;
 #[doc = " The event carries one bounded CUDA-pool usage sample."]
-pub const CUDF_ALLOCATOR_EVENT_COMPLETENESS_HAS_POOL_USAGE: _bindgen_ty_9 = 4;
+pub const CUDF_ALLOCATOR_EVENT_COMPLETENESS_HAS_POOL_USAGE: _bindgen_ty_5 = 4;
 #[doc = " The event carries the allocator's terminal action."]
-pub const CUDF_ALLOCATOR_EVENT_COMPLETENESS_HAS_ACTION: _bindgen_ty_9 = 8;
+pub const CUDF_ALLOCATOR_EVENT_COMPLETENESS_HAS_ACTION: _bindgen_ty_5 = 8;
 #[doc = " The requested sequence was copied into the supplied event record."]
 pub const CUDF_ALLOCATOR_EVENT_READ_AVAILABLE: cudf_allocator_event_read_status_t = 0;
 #[doc = " The sequence has no stable record at the instant of this read."]
@@ -878,7 +883,6 @@ pub const CUDF_ALLOCATOR_EVENT_READ_PENDING: cudf_allocator_event_read_status_t 
 pub const CUDF_ALLOCATOR_EVENT_READ_OVERWRITTEN: cudf_allocator_event_read_status_t = 2;
 #[doc = " The requested sequence has not been reserved by a producer yet."]
 pub const CUDF_ALLOCATOR_EVENT_READ_NOT_YET_RECORDED: cudf_allocator_event_read_status_t = 3;
-pub const CUDF_MEMORY_MANAGER_OPTIONS_RESERVED_SLOTS: _bindgen_ty_10 = 3;
 pub const CUDF_MEMORY_MANAGER_BASE_CUDA_ASYNC: cudf_memory_manager_base_kind_t = 0;
 pub const CUDF_MEMORY_MANAGER_BASE_POOL: cudf_memory_manager_base_kind_t = 1;
 pub const CUDF_MEMORY_MANAGER_INSTALLATION_UNINSTALLED: cudf_memory_manager_installation_status_t = 0;
@@ -903,13 +907,13 @@ pub const CUDF_MEMORY_MANAGER_INSTALLATION_CAUSE_OPTIONS_MISMATCH: cudf_memory_m
 pub const CUDF_MEMORY_MANAGER_INSTALLATION_CAUSE_IDENTITY_MISMATCH: cudf_memory_manager_installation_cause_t = 7;
 pub const CUDF_MEMORY_MANAGER_INSTALLATION_CAUSE_CALLBACK_BINDING_MISMATCH: cudf_memory_manager_installation_cause_t =
     8;
-pub const CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_EXISTS: _bindgen_ty_11 = 1;
-pub const CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_FAILURE_CALLBACK_INSTALLED: _bindgen_ty_11 = 2;
-pub const CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_CURRENT_RESOURCE_INSTALLED: _bindgen_ty_11 = 4;
-pub const CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_CALLBACK_PANICKED: _bindgen_ty_11 = 8;
-pub const CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_HAS_IDENTITY: _bindgen_ty_11 = 16;
+pub const CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_EXISTS: _bindgen_ty_6 = 1;
+pub const CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_FAILURE_CALLBACK_INSTALLED: _bindgen_ty_6 = 2;
+pub const CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_CURRENT_RESOURCE_INSTALLED: _bindgen_ty_6 = 4;
+pub const CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_CALLBACK_PANICKED: _bindgen_ty_6 = 8;
+pub const CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_HAS_IDENTITY: _bindgen_ty_6 = 16;
 #[doc = " The manager was created by this install call, even if its current-resource\n switch remained incomplete."]
-pub const CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_CREATED_BY_CALL: _bindgen_ty_11 = 32;
+pub const CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_CREATED_BY_CALL: _bindgen_ty_6 = 32;
 pub const CUDF_ORDER_ASCENDING: cudf_order_t = 0;
 pub const CUDF_ORDER_DESCENDING: cudf_order_t = 1;
 pub const CUDF_NULL_ORDER_AFTER: cudf_null_order_t = 0;
@@ -928,6 +932,8 @@ pub const CUDF_STRIP_BOTH: cudf_strip_side_t = 2;
 unsafe extern "C" {
     #[doc = " Retrieve the fixed per-call error payload from the last failed call.\n Returns NULL if no error is pending. The pointer is valid until the next C\n shim call on the same thread; Rust must copy it immediately."]
     pub fn cudf_last_error_detail() -> *const cudf_error_detail_t;
+    #[doc = " Take the allocation failure that the shim's memory resources attributed on\n the calling thread, for a caller that runs foreign allocations on those\n resources and learns only that an allocation failed.\n\n The record holds the latest such failure raised on the calling thread since\n the last shim call that cleared it; `cudf_clear_error` clears it, as does\n every shim call that runs through the exception boundary. A failure raised\n on another thread is not visible. When a record exists, `*found` is 1 and\n `*out` holds its payload, and the record is cleared. Otherwise `*found` is 0\n and `*out` is not written. The last-error state is unchanged.\n\n Returns CUDF_ERROR_INVALID_ARGUMENT, leaving the record in place, when\n either pointer is NULL."]
+    pub fn cudf_take_allocation_failure(out: *mut cudf_error_detail_t, found: *mut i32) -> cudf_status_t;
     #[doc = " Retrieve the thread-local error message from the last failed call.\n Returns NULL if no error is pending. The returned pointer is valid until the\n next C shim call on the same thread."]
     pub fn cudf_last_error_message() -> *const core::ffi::c_char;
     #[doc = " Clear the thread-local error state."]
@@ -944,9 +950,7 @@ unsafe extern "C" {
     pub fn cudf_stream_is_ready(handle: cudf_stream_handle, out: *mut i32) -> cudf_status_t;
     #[doc = " Borrow the underlying raw CUDA stream pointer from an owning stream handle.\n\n This does not transfer ownership. `*out` is valid only while `handle`\n remains alive."]
     pub fn cudf_stream_raw(handle: cudf_stream_handle, out: *mut *mut core::ffi::c_void) -> cudf_status_t;
-    #[doc = " Install Algeon's attempt-owned fork-stream provider.\n\n Installation is process-local and idempotent. Before installation,\n libcudf retains its upstream global-pool behavior. After installation,\n every parent passed to `fork_streams` must have an active attempt route."]
-    pub fn cudf_stream_provider_install() -> cudf_status_t;
-    #[doc = " Register the parent and bounded fork stream set for one attempt.\n\n The last element of `fork_streams` is the parent's reserved fork: the\n parent stream is served only from it, and it is never handed to an alias.\n The preceding `fork_count - 1` entries are the auxiliary forks, one per\n attached alias. `fork_count` must therefore be at least two.\n\n The caller retains ownership of every raw stream. The registration remains\n active until `cudf_stream_provider_unregister_attempt` returns, and the\n caller must keep the streams alive through that point and through any\n worker/stream drain that follows it."]
+    #[doc = " Register the parent and bounded fork stream set for one attempt.\n\n The first registration installs Algeon's attempt-owned fork-stream provider\n for the process. Before installation, libcudf retains its upstream\n global-pool behavior. After it, every parent passed to `fork_streams` must\n have an active attempt route.\n\n The last element of `fork_streams` is the parent's reserved fork: the\n parent stream is served only from it, and it is never handed to an alias.\n The preceding `fork_count - 1` entries are the auxiliary forks, one per\n attached alias. `fork_count` must therefore be at least two.\n\n The caller retains ownership of every raw stream. The registration remains\n active until `cudf_stream_provider_unregister_attempt` returns, and the\n caller must keep the streams alive through that point and through any\n worker/stream drain that follows it."]
     pub fn cudf_stream_provider_register_attempt(
         parent_stream: *mut core::ffi::c_void,
         fork_streams: *const *mut core::ffi::c_void,
@@ -1015,10 +1019,6 @@ unsafe extern "C" {
     ) -> cudf_status_t;
     #[doc = " Destroy a data_type handle. Ownership is consumed on call; success means\n cleanup completed and failure quarantines the handle."]
     pub fn cudf_data_type_destroy(handle: cudf_data_type_handle) -> cudf_status_t;
-    #[doc = " Get the type_id from a data_type."]
-    pub fn cudf_data_type_id(handle: cudf_data_type_handle, out: *mut cudf_type_id_t) -> cudf_status_t;
-    #[doc = " Get the scale from a data_type."]
-    pub fn cudf_data_type_scale(handle: cudf_data_type_handle, out: *mut i32) -> cudf_status_t;
     #[doc = " Return the size in bytes of a fixed-width type. Returns 0 for variable-width."]
     pub fn cudf_type_size(type_id: cudf_type_id_t, out: *mut i32) -> cudf_status_t;
     #[doc = " Create a numeric scalar with explicit execution options.\n\n `value` is reinterpreted according to `type_id`. `options` must name an\n explicit valid device and non-NULL stream/MR.\n This helper does not add an extra stream synchronization barrier before\n returning. `options->mr` must outlive the returned scalar."]
@@ -1069,8 +1069,6 @@ unsafe extern "C" {
     ) -> cudf_status_t;
     #[doc = " Destroy a scalar handle. Ownership is consumed on call, including on\n failure; a failed cleanup is quarantined and the handle must not be reused."]
     pub fn cudf_scalar_destroy(handle: cudf_scalar_handle) -> cudf_status_t;
-    #[doc = " Get the type_id of a scalar."]
-    pub fn cudf_scalar_type(handle: cudf_scalar_handle, out: *mut cudf_type_id_t) -> cudf_status_t;
     #[doc = " Get the full logical type of a scalar, including decimal scale."]
     pub fn cudf_scalar_data_type(
         handle: cudf_scalar_handle,
@@ -1229,8 +1227,6 @@ unsafe extern "C" {
     pub fn cudf_column_view(handle: cudf_column_handle, out: *mut cudf_column_view_handle) -> cudf_status_t;
     #[doc = " Destroy a column_view handle."]
     pub fn cudf_column_view_destroy(handle: cudf_column_view_handle) -> cudf_status_t;
-    #[doc = " Get the type_id of a column_view."]
-    pub fn cudf_column_view_type(handle: cudf_column_view_handle, out: *mut cudf_type_id_t) -> cudf_status_t;
     #[doc = " Get the full logical type of a column_view, including decimal scale."]
     pub fn cudf_column_view_data_type(
         handle: cudf_column_view_handle,
@@ -1304,14 +1300,7 @@ unsafe extern "C" {
         buf_size: usize,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
-    #[doc = " Create a column by copying data from an existing device (GPU) pointer.\n\n `device_data` must point to GPU memory with `size` elements of `type_id`.\n Performs a device-to-device copy; the new column owns its own memory.\n\n For `size == 0`, `device_data` may be NULL.\n For `size > 0`, `device_data` must be non-NULL.\n\n Execution-sensitive production callers must use\n `cudf_column_create_from_device_data_ex`; this wrapper rejects calls because\n explicit execution options are required."]
-    pub fn cudf_column_create_from_device_data(
-        type_id: cudf_type_id_t,
-        device_data: *const core::ffi::c_void,
-        size: i32,
-        out: *mut cudf_column_handle,
-    ) -> cudf_status_t;
-    #[doc = " Create a column by copying data from an existing device (GPU) pointer with\n explicit execution options.\n\n `options` must be non-NULL and must name an explicit valid device, a\n non-NULL stream, and a non-NULL memory resource. `options->mr` must outlive\n the returned column.\n\n Unlike `cudf_column_create_from_device_data`, this `_ex` variant does not\n synchronize before returning. The caller must keep `device_data` valid until\n work on the selected stream has completed, and must establish any required\n cross-stream ordering for later consumers of the returned column."]
+    #[doc = " Create a column by copying data from an existing device (GPU) pointer with\n explicit execution options.\n\n `options` must be non-NULL and must name an explicit valid device, a\n non-NULL stream, and a non-NULL memory resource. `options->mr` must outlive\n the returned column.\n\n The copy is enqueued on the selected stream and the call does not\n synchronize before returning. The caller must keep `device_data` valid until\n work on the selected stream has completed, and must establish any required\n cross-stream ordering for later consumers of the returned column."]
     pub fn cudf_column_create_from_device_data_ex(
         type_id: cudf_type_id_t,
         device_data: *const core::ffi::c_void,
@@ -1394,15 +1383,6 @@ unsafe extern "C" {
         out: *mut cudf_column_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
-    #[doc = " Applies a binary operator to a scalar and a column.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
-    pub fn cudf_binary_operation_sv_ex(
-        lhs: cudf_scalar_handle,
-        rhs: cudf_column_view_handle,
-        op: cudf_binary_operator_t,
-        output_type: cudf_data_type_handle,
-        out: *mut cudf_column_handle,
-        options: *const cudf_exec_options_t,
-    ) -> cudf_status_t;
     #[doc = " Divides the raw values of two decimal columns as\n `lhs * 10^digits / rhs`, truncated toward zero, where the scaled dividend may\n exceed every decimal storage type. `digits` is between 0 and 38. The result\n is labeled with the scale of `output_type`, whatever the operand scales are.\n A row is null where either operand is null.\n Sets `out_overflow` to 1 and returns no column when a valid row has a zero\n divisor or a quotient outside the storage type of `output_type`.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
     pub fn cudf_decimal_scaled_divide_ex(
         lhs: cudf_column_view_handle,
@@ -1452,14 +1432,6 @@ unsafe extern "C" {
         options: *const cudf_exec_options_t,
         out: *mut cudf_table_handle,
     ) -> cudf_status_t;
-    #[doc = " Return payload bytes for this owning table with explicit execution options.\n\n This sums payload accounting for each owning column.\n `options` must be non-NULL and must name an explicit valid device, a\n non-NULL stream, and a non-NULL memory resource."]
-    pub fn cudf_table_payload_size_ex(
-        handle: cudf_table_handle,
-        options: *const cudf_exec_options_t,
-        out: *mut usize,
-    ) -> cudf_status_t;
-    #[doc = " Return the total device allocation size of this owning table.\n\n This forwards to libcudf `table::alloc_size()` and includes padding."]
-    pub fn cudf_table_device_allocated_size(handle: cudf_table_handle, out: *mut usize) -> cudf_status_t;
     #[doc = " Destroy an owning table handle.\n\n Ownership is consumed on call, including on failure. CUDF_SUCCESS means\n cleanup completed; any error means the allocation was quarantined and the\n handle must not be reused or destroyed again."]
     pub fn cudf_table_destroy(handle: cudf_table_handle) -> cudf_status_t;
     #[doc = " Get an immutable view of a table. The view is heap-allocated and must\n be freed with cudf_table_view_destroy. Borrows from `handle`."]
@@ -1526,27 +1498,11 @@ unsafe extern "C" {
         out: *mut cudf_table_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
-    #[doc = " Scatter rows from `source` into `target` by index with explicit execution\n options.\n\n `scatter_map` must be a non-nullable integral column. libcudf rejects null\n maps, but duplicate or out-of-bounds indices are undefined behavior and\n must be validated by safe callers before using this C entry point.\n\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned table."]
-    pub fn cudf_scatter_ex(
-        source: cudf_table_view_handle,
-        scatter_map: cudf_column_view_handle,
-        target: cudf_table_view_handle,
-        out: *mut cudf_table_handle,
-        options: *const cudf_exec_options_t,
-    ) -> cudf_status_t;
     #[doc = " Conditionally select elements from two columns based on a boolean mask with\n explicit execution options.\n\n `output[i] = (boolean_mask.valid(i) && boolean_mask[i]) ? lhs[i] : rhs[i]`\n\n `lhs` and `rhs` must have the same type and length as `boolean_mask`.\n `boolean_mask` must be of type BOOL8.\n\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
     pub fn cudf_copy_if_else_vv_ex(
         lhs: cudf_column_view_handle,
         rhs: cudf_column_view_handle,
         boolean_mask: cudf_column_view_handle,
-        out: *mut cudf_column_handle,
-        options: *const cudf_exec_options_t,
-    ) -> cudf_status_t;
-    #[doc = " Shift the rows of `input` by `offset` positions with explicit execution\n options, filling indeterminate outputs with `fill_value`.\n\n `output[i] = input[i - offset]` when `i - offset` is in `[0, input.size())`,\n otherwise `output[i] = fill_value`. A positive `offset` shifts forward\n (rows move toward larger indices); a negative `offset` shifts backward.\n\n libcudf requires `input` to be a fixed-width or string column. `fill_value`\n must have the same data type as `input`. A null fill value forces the\n output to be nullable. If `input` itself is nullable, the output is also\n nullable regardless of `fill_value`.\n\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
-    pub fn cudf_shift_ex(
-        input: cudf_column_view_handle,
-        offset: i32,
-        fill_value: cudf_scalar_handle,
         out: *mut cudf_column_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
@@ -1646,12 +1602,6 @@ unsafe extern "C" {
         out: *mut cudf_column_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
-    #[doc = " Decode a dictionary column back to a regular column.\n\n The input must be a DICTIONARY32 column. The result is a regular column\n with the same type as the dictionary keys.\n\n The caller must free the result with `cudf_column_destroy`.\n\n `options` must be non-NULL, name an explicit valid device, provide a\n non-NULL stream, and provide a non-NULL memory resource. `options->mr` must\n outlive the returned column."]
-    pub fn cudf_dictionary_decode_ex(
-        dict_column: cudf_column_view_handle,
-        out: *mut cudf_column_handle,
-        options: *const cudf_exec_options_t,
-    ) -> cudf_status_t;
     #[doc = " Get the keys column view from a dictionary column.\n\n The input must be a DICTIONARY32 column. The returned view borrows from\n the input and must not outlive it. Free with `cudf_column_view_destroy`."]
     pub fn cudf_dictionary_keys(
         dict_column: cudf_column_view_handle,
@@ -1661,21 +1611,6 @@ unsafe extern "C" {
     pub fn cudf_dictionary_indices(
         dict_column: cudf_column_view_handle,
         out: *mut cudf_column_view_handle,
-    ) -> cudf_status_t;
-    #[doc = " Replace the keys of a dictionary column.\n\n Any new elements found in `keys` are added; any existing keys not in\n `keys` are removed (rows that referenced removed keys become null).\n The indices are updated to reflect the new key positions.\n\n The caller must free the result with `cudf_column_destroy`.\n\n `options` must be non-NULL, name an explicit valid device, provide a\n non-NULL stream, and provide a non-NULL memory resource. `options->mr` must\n outlive the returned column."]
-    pub fn cudf_dictionary_set_keys_ex(
-        dict_column: cudf_column_view_handle,
-        keys: cudf_column_view_handle,
-        out: *mut cudf_column_handle,
-        options: *const cudf_exec_options_t,
-    ) -> cudf_status_t;
-    #[doc = " Align multiple dictionary columns to a shared key set.\n\n The keys from all input dictionary columns are concatenated, deduplicated,\n and used to re-key each column via `set_keys`. After this call every\n output column shares the same key set, so their indices are directly\n comparable.\n\n `dict_columns` is an array of `num_columns` dictionary column views.\n `out_columns` receives a heap-allocated array of `out_count` column\n handles. Each matched column must be freed with `cudf_column_destroy`,\n then the array itself must be freed with `cudf_free_column_array`.\n\n Preconditions:\n - `num_columns` must be > 0\n - `dict_columns` must point to at least `num_columns` entries\n - `out_columns` must be non-NULL\n - `out_count` must be non-NULL\n - on failure, `*out_columns` is set to NULL and `*out_count` is set to 0\n\n `options` must be non-NULL, name an explicit valid device, provide a\n non-NULL stream, and provide a non-NULL memory resource. `options->mr` must\n outlive all returned columns."]
-    pub fn cudf_dictionary_match_dictionaries_ex(
-        dict_columns: *const cudf_column_view_handle,
-        num_columns: i32,
-        out_columns: *mut *mut cudf_column_handle,
-        out_count: *mut i32,
-        options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
     #[doc = " Create a new CUDA event."]
     pub fn cudf_event_create(out: *mut cudf_event_handle) -> cudf_status_t;
@@ -1880,21 +1815,7 @@ unsafe extern "C" {
         out_total_columns: *mut i32,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
-    #[doc = " Perform a groupby aggregation.\n\n @param keys          Table view of grouping key columns.\n @param values         Array of column view handles for value columns.\n @param aggregations   Flat array of aggregation handles. For request `i`,\n                        the aggregations start at offset sum(agg_counts[0..i]).\n @param agg_counts     Array of length `num_requests`. `agg_counts[i]` is the\n                        number of aggregations for value column `i`.\n @param num_requests   Number of aggregation requests (length of values/agg_counts).\n @param num_aggregations Total length of the flat `aggregations` array. Must\n                        equal `sum(agg_counts)`.\n @param keys_null_policy  Null handling for keys (EXCLUDE or INCLUDE).\n @param out_keys       Output: table of unique key groups. Set to NULL on failure.\n @param out_values     Output: array of column handles for aggregation results.\n                        The array has `sum(agg_counts)` entries. When the\n                        total is zero, `*out_values` is NULL. Caller must\n                        free each column and then the array with cudf_free_column_array.\n @param out_total_columns  Output: total number of result columns. Set to 0 on failure.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned keys table and every returned\n result column."]
-    pub fn cudf_groupby_aggregate_ex(
-        keys: cudf_table_view_handle,
-        values: *const cudf_column_view_handle,
-        aggregations: *const cudf_aggregation_handle,
-        agg_counts: *const i32,
-        num_requests: i32,
-        num_aggregations: i32,
-        keys_null_policy: cudf_null_policy_t,
-        out_keys: *mut cudf_table_handle,
-        out_values: *mut *mut cudf_column_handle,
-        out_total_columns: *mut i32,
-        options: *const cudf_exec_options_t,
-    ) -> cudf_status_t;
-    #[doc = " Perform a groupby aggregation with a sorted-key contract.\n\n If `keys_are_sorted` is non-zero, the caller asserts that key columns are\n ascending with nulls after, matching cuDF's pre-sorted key contract.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned keys table and every returned\n result column."]
+    #[doc = " Perform a groupby aggregation.\n\n @param keys          Table view of grouping key columns.\n @param values         Array of column view handles for value columns.\n @param aggregations   Flat array of aggregation handles. For request `i`,\n                        the aggregations start at offset sum(agg_counts[0..i]).\n @param agg_counts     Array of length `num_requests`. `agg_counts[i]` is the\n                        number of aggregations for value column `i`.\n @param num_requests   Number of aggregation requests (length of values/agg_counts).\n @param num_aggregations Total length of the flat `aggregations` array. Must\n                        equal `sum(agg_counts)`.\n @param keys_null_policy  Null handling for keys (EXCLUDE or INCLUDE).\n @param out_keys       Output: table of unique key groups. Set to NULL on failure.\n @param out_values     Output: array of column handles for aggregation results.\n                        The array has `sum(agg_counts)` entries. When the\n                        total is zero, `*out_values` is NULL. Caller must\n                        free each column and then the array with cudf_free_column_array.\n @param out_total_columns  Output: total number of result columns. Set to 0 on failure.\n\n If `keys_are_sorted` is non-zero, the caller asserts that key columns are\n ascending with nulls after, matching cuDF's pre-sorted key contract.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned keys table and every returned\n result column."]
     pub fn cudf_groupby_aggregate_with_keys_are_sorted_ex(
         keys: cudf_table_view_handle,
         values: *const cudf_column_view_handle,
@@ -1937,20 +1858,6 @@ unsafe extern "C" {
         out_values: *mut cudf_table_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
-    #[doc = " Compute MurmurHash3 32-bit hash of each row in a table with explicit\n execution context.\n\n `options` must be non-NULL and must carry an explicit device, stream, and\n memory resource. `options->mr` must outlive the returned column."]
-    pub fn cudf_hashing_murmurhash3_x86_32_ex(
-        input: cudf_table_view_handle,
-        seed: u32,
-        out: *mut cudf_column_handle,
-        options: *const cudf_exec_options_t,
-    ) -> cudf_status_t;
-    #[doc = " Compute XXHash 64-bit hash of each row in a table with explicit execution\n context.\n\n `options` must be non-NULL and must carry an explicit device, stream, and\n memory resource. `options->mr` must outlive the returned column."]
-    pub fn cudf_hashing_xxhash_64_ex(
-        input: cudf_table_view_handle,
-        seed: u64,
-        out: *mut cudf_column_handle,
-        options: *const cudf_exec_options_t,
-    ) -> cudf_status_t;
     #[doc = " Read and parse the footer of the local Parquet file at `filepath`, the\n same parse a path read performs on each call without a footer.\n\n This is host work and takes no execution scope. On success `*out` owns the\n footer; release it with `cudf_io_parquet_footer_destroy`. The footer\n describes the file as it was when read; a caller that reuses it is\n responsible for knowing the file has not changed since."]
     pub fn cudf_io_read_parquet_footer(
         filepath: *const core::ffi::c_char,
@@ -1965,46 +1872,7 @@ unsafe extern "C" {
     ) -> cudf_status_t;
     #[doc = " Destroy a footer returned by `cudf_io_read_parquet_footer` or\n `cudf_io_read_parquet_footer_from_bytes`. NULL is a no-op."]
     pub fn cudf_io_parquet_footer_destroy(handle: cudf_io_parquet_footer_handle) -> cudf_status_t;
-    #[doc = " Read a Parquet file into a table. `columns` is an optional array of\n null-terminated column name strings (pass NULL to read all columns).\n `num_columns` is the length of the `columns` array.\n\n `row_groups` is an optional array of zero-based row group indices to read\n (for the single source file). Pass NULL with `num_row_groups` = 0 to read\n all row groups. Cannot be combined with `skip_rows > 0` or `num_rows >= 0`.\n\n Preconditions:\n - `filepath` must be non-NULL\n - `num_columns` must be >= 0\n - if `num_columns > 0`, `columns` must be non-NULL\n - `skip_rows` must be >= 0\n - `num_rows` must be >= -1 (`-1` means read all remaining rows)\n - if `num_row_groups > 0`, `row_groups` must be non-NULL\n - if `num_row_groups > 0`, `skip_rows` must be 0 and `num_rows` must be -1\n\n `exec_options` must name an explicit valid device and non-NULL stream/MR.\n `exec_options->mr` must outlive the returned table."]
-    pub fn cudf_io_read_parquet_ex(
-        filepath: *const core::ffi::c_char,
-        columns: *mut *const core::ffi::c_char,
-        num_columns: i32,
-        skip_rows: i64,
-        num_rows: i64,
-        row_groups: *const i32,
-        num_row_groups: i32,
-        out: *mut cudf_table_handle,
-        exec_options: *const cudf_exec_options_t,
-    ) -> cudf_status_t;
-    #[doc = " Read a Parquet payload borrowed from host memory into a table.\n\n `host_buffer` is borrowed only for the duration of this call. The returned\n table must not retain a pointer into the host buffer.\n\n `host_buffer` must be non-NULL and `host_buffer_len` must be > 0.\n `columns`, `skip_rows`, `num_rows`, `row_groups`, and `exec_options` have\n the same contract as `cudf_io_read_parquet_ex`."]
-    pub fn cudf_io_read_parquet_from_host_buffer_ex(
-        host_buffer: *const core::ffi::c_void,
-        host_buffer_len: usize,
-        columns: *mut *const core::ffi::c_char,
-        num_columns: i32,
-        skip_rows: i64,
-        num_rows: i64,
-        row_groups: *const i32,
-        num_row_groups: i32,
-        out: *mut cudf_table_handle,
-        exec_options: *const cudf_exec_options_t,
-    ) -> cudf_status_t;
-    #[doc = " Read a Parquet file, returning the table and column names.\n `out_names` is populated with `out_num_names` null-terminated strings.\n When `out_num_names` is zero, `*out_names` is NULL.\n The caller must free the names with `cudf_io_free_column_names()`.\n\n `row_groups` and `num_row_groups` have the same semantics as `cudf_io_read_parquet_ex`.\n\n Preconditions:\n - `filepath` must be non-NULL\n - `num_columns` must be >= 0\n - if `num_columns > 0`, `columns` must be non-NULL\n - `skip_rows` must be >= 0\n - `num_rows` must be >= -1 (`-1` means read all remaining rows)\n - if `num_row_groups > 0`, `row_groups` must be non-NULL\n - if `num_row_groups > 0`, `skip_rows` must be 0 and `num_rows` must be -1\n\n `exec_options` must name an explicit valid device and non-NULL stream/MR.\n `exec_options->mr` must outlive the returned table."]
-    pub fn cudf_io_read_parquet_with_metadata_ex(
-        filepath: *const core::ffi::c_char,
-        columns: *mut *const core::ffi::c_char,
-        num_columns: i32,
-        skip_rows: i64,
-        num_rows: i64,
-        row_groups: *const i32,
-        num_row_groups: i32,
-        out_table: *mut cudf_table_handle,
-        out_names: *mut *mut *mut core::ffi::c_char,
-        out_num_names: *mut i32,
-        exec_options: *const cudf_exec_options_t,
-    ) -> cudf_status_t;
-    #[doc = " Read Parquet with metadata and an optional libcudf AST reader predicate.\n\n `predicate` may be NULL. When non-NULL, it must outlive this call.\n `footer` may be NULL, in which case the reader reads and parses the file's\n footer itself. When non-NULL, it must have been read from the same\n `filepath` string and is borrowed for this call; the read neither reads nor\n parses the footer again. Pruning evidence counts are the same either way.\n `exec_options` must name an explicit valid device and non-NULL stream/MR.\n `exec_options->mr` must outlive the returned table."]
+    #[doc = " Read a Parquet file, returning the table and column names, with an optional\n libcudf AST reader predicate.\n\n `columns` is an optional array of `num_columns` null-terminated column names\n (pass NULL to read all columns). `row_groups` is an optional array of\n zero-based row group indices (pass NULL with `num_row_groups` = 0 to read\n all row groups). `out_names` is populated with `out_num_names`\n null-terminated strings; when `out_num_names` is zero, `*out_names` is NULL.\n The caller must free the names with `cudf_io_free_column_names()`.\n\n Preconditions:\n - `filepath` must be non-NULL\n - `num_columns` must be >= 0\n - if `num_columns > 0`, `columns` must be non-NULL\n - `skip_rows` must be >= 0\n - `num_rows` must be >= -1 (`-1` means read all remaining rows)\n - if `num_row_groups > 0`, `row_groups` must be non-NULL\n - if `num_row_groups > 0`, `skip_rows` must be 0 and `num_rows` must be -1\n\n `predicate` may be NULL. When non-NULL, it must outlive this call.\n `footer` may be NULL, in which case the reader reads and parses the file's\n footer itself. When non-NULL, it must have been read from the same\n `filepath` string and is borrowed for this call; the read neither reads nor\n parses the footer again. Pruning evidence counts are the same either way.\n `exec_options` must name an explicit valid device and non-NULL stream/MR.\n `exec_options->mr` must outlive the returned table."]
     pub fn cudf_io_read_parquet_with_metadata_filter_ex(
         filepath: *const core::ffi::c_char,
         columns: *mut *const core::ffi::c_char,
@@ -2113,12 +1981,6 @@ unsafe extern "C" {
     pub fn cudf_io_kvikio_drain_bounce_buffer_pools(
         out_cleared_bytes: *mut u64,
         out_active_io: *mut u64,
-    ) -> cudf_status_t;
-    #[doc = " Opens a path datasource and reports datasource-level read capability without\n launching a Parquet decode. `preferred_read_size` controls the\n `is_device_read_preferred` query; pass -1 when no size is known."]
-    pub fn cudf_io_probe_path_datasource(
-        filepath: *const core::ffi::c_char,
-        preferred_read_size: i64,
-        out: *mut cudf_io_datasource_probe_result_t,
     ) -> cudf_status_t;
     #[doc = " Opens a scoped remote datasource and reports datasource-level read\n capability without launching a Parquet decode. This may contact the remote\n service to resolve file size."]
     pub fn cudf_io_probe_remote_parquet_datasource(
@@ -2245,13 +2107,6 @@ unsafe extern "C" {
         null_equality: cudf_null_equality_t,
         out_left: *mut cudf_table_handle,
         out_right: *mut cudf_table_handle,
-        options: *const cudf_exec_options_t,
-    ) -> cudf_status_t;
-    #[doc = " Cross join of two tables.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned table."]
-    pub fn cudf_cross_join_ex(
-        left: cudf_table_view_handle,
-        right: cudf_table_view_handle,
-        out: *mut cudf_table_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
     #[doc = " Projected cross join of two selected tables with explicit row counts.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned table."]
@@ -2649,14 +2504,6 @@ unsafe extern "C" {
         out: *mut usize,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
-    #[doc = " Return exact retained filtered-join build bytes from fixed-width schema metadata."]
-    pub fn cudf_filtered_join_fixed_width_metadata_pre_build_reservation_size(
-        build_key_types: *const cudf_type_id_t,
-        build_key_count: usize,
-        build_rows: usize,
-        load_factor: f64,
-        out: *mut usize,
-    ) -> cudf_status_t;
     #[doc = " Destroy a reusable filtered-join handle under its build-time device and\n memory resource. Ownership is consumed on call; failure quarantines it."]
     pub fn cudf_filtered_join_destroy(handle: cudf_filtered_join_handle) -> cudf_status_t;
     #[doc = " Return device bytes retained by a reusable filtered-join build artifact."]
@@ -2833,17 +2680,6 @@ unsafe extern "C" {
         device: i32,
         out: *mut cudf_memory_manager_installation_record_t,
     ) -> cudf_status_t;
-    pub fn cudf_memory_manager_failure_callback_state(
-        device: i32,
-        exists: *mut i32,
-        failure_callback_installed: *mut i32,
-    ) -> cudf_status_t;
-    pub fn cudf_memory_manager_installation_state(
-        device: i32,
-        exists: *mut i32,
-        failure_callback_installed: *mut i32,
-        current_resource_installed: *mut i32,
-    ) -> cudf_status_t;
     pub fn cudf_memory_manager_options_for_device(
         device: i32,
         exists: *mut i32,
@@ -2897,12 +2733,12 @@ unsafe extern "C" {
     ) -> cudf_status_t;
     pub fn cudf_reservation_usage(
         reservation: cudf_reservation_handle,
-        out: *mut cudf_memory_resource_usage_t,
+        out: *mut cudf_reservation_usage_t,
     ) -> cudf_status_t;
     #[doc = " Usage of the query memory domain the member belongs to, across all of the\n domain's members."]
     pub fn cudf_reservation_query_domain_usage(
         reservation: cudf_reservation_handle,
-        out: *mut cudf_memory_resource_usage_t,
+        out: *mut cudf_query_memory_domain_usage_t,
     ) -> cudf_status_t;
     pub fn cudf_reservation_detach(reservation: cudf_reservation_handle) -> cudf_status_t;
     #[doc = " Create a domain with an immutable grant and pool ceiling."]
@@ -2932,7 +2768,7 @@ unsafe extern "C" {
     ) -> cudf_status_t;
     pub fn cudf_query_memory_domain_usage(
         domain: cudf_query_memory_domain_handle,
-        out: *mut cudf_memory_resource_usage_t,
+        out: *mut cudf_query_memory_domain_usage_t,
     ) -> cudf_status_t;
     pub fn cudf_query_memory_domain_identity(
         domain: cudf_query_memory_domain_handle,
@@ -3074,15 +2910,6 @@ unsafe extern "C" {
         num_keys: i32,
         stable: i32,
         out: *mut cudf_column_handle,
-        options: *const cudf_exec_options_t,
-    ) -> cudf_status_t;
-    #[doc = " Check whether the table is already sorted with explicit execution context.\n\n `options` must be non-NULL and carry an explicit device, stream, and memory\n resource."]
-    pub fn cudf_is_sorted_ex(
-        input: cudf_table_view_handle,
-        column_order: *const cudf_order_t,
-        null_precedence: *const cudf_null_order_t,
-        num_keys: i32,
-        out: *mut i32,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
     #[doc = " BOOL8 mask of the rows a single-key sort places among its first `k`, plus\n every row equal to the `k`-th, with explicit execution context.\n\n `order` and `null_order` mean what they mean for one key of\n `cudf_sort_ex`; `null_order` is relative to ascending values. Equality is\n the sort's: nulls equal nulls, NaNs equal NaNs and sort after every other\n value, and -0.0 equals 0.0. The mask has no nulls. `k >= rows` selects every\n row and `k == 0` none. `input` must be fixed-width (numeric, BOOL8,\n timestamp, duration or decimal); other types fail with `CUDF_ERROR_TYPE`,\n and a negative `k` with `CUDF_ERROR_INVALID_ARGUMENT`. The `k`-th value comes\n from a partial selection, also for floating point; no call sorts every row.\n `options` must be non-NULL and carry an explicit device, stream, and memory\n resource. `options->mr` must outlive the returned column."]

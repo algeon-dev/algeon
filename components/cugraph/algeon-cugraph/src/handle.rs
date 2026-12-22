@@ -5,7 +5,14 @@
 //! work on the current thread. Both types are **not** `Send` or `Sync`
 //! because GPU state is thread-local.
 
-use std::{fmt, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull, sync::Arc};
+use std::{
+    ffi::c_void,
+    fmt,
+    marker::PhantomData,
+    mem::ManuallyDrop,
+    ptr::{self, NonNull},
+    sync::Arc,
+};
 
 use cudf::{
     CurrentResourceRouteLease, DeviceId, DeviceMemoryManager,
@@ -14,9 +21,15 @@ use cudf::{
 };
 use cugraph_sys::{cugraph_resource_handle_get_comm_size, cugraph_resource_handle_get_rank, cugraph_resource_handle_t};
 
+#[cfg(all(test, feature = "test-hooks"))]
+use crate::shim_test_support::cugraph_rs_test_runtime_resource_handle_effective_device_memory;
 use crate::{
     cuda::{DeviceGuard, DeviceResourceKind, drop_device_resource},
-    error::{Error, ErrorKind, Result},
+    error::{Error, ErrorKind, Result, check_error_detail},
+    shim_bindings::{
+        cugraph_rs_error_detail_t, cugraph_rs_runtime_resource_handle_create, cugraph_rs_runtime_resource_handle_get,
+        cugraph_rs_runtime_resource_handle_t,
+    },
 };
 
 enum ResourceHandleState {
@@ -84,25 +97,42 @@ impl ResourceHandleState {
     }
 }
 
-#[repr(C)]
-struct cugraph_rs_runtime_resource_handle_t {
-    _private: [u8; 0],
-}
-
-unsafe extern "C" {
-    fn cugraph_rs_runtime_resource_handle_create(
-        cuda_stream: *mut std::ffi::c_void,
-        device_memory_resource: *mut std::ffi::c_void,
-        memory_resource_owner: *mut std::ffi::c_void,
-    ) -> *mut cugraph_rs_runtime_resource_handle_t;
-    fn cugraph_rs_runtime_resource_handle_get(
-        handle: *mut cugraph_rs_runtime_resource_handle_t,
-    ) -> *mut cugraph_resource_handle_t;
-    #[cfg(test)]
-    fn cugraph_rs_runtime_resource_handle_effective_device_memory(
-        handle: *mut cugraph_rs_runtime_resource_handle_t,
-        out: *mut usize,
-    ) -> i32;
+/// Create the runtime-bound shim handle, keeping the native code, allocation
+/// facts and message of a failure.
+///
+/// # Safety
+///
+/// Each pointer must be null or live, and non-null pointers must stay valid for
+/// the lifetime of the returned handle. The caller holds owner-device entry for
+/// `device`.
+unsafe fn create_shim_handle(
+    cuda_stream: *mut c_void,
+    device_memory_resource: *mut c_void,
+    memory_resource_owner: *mut c_void,
+    device: i32,
+    operation: &'static str,
+) -> Result<NonNull<cugraph_rs_runtime_resource_handle_t>> {
+    let mut raw = ptr::null_mut();
+    let mut detail = cugraph_rs_error_detail_t::new();
+    // SAFETY: the caller guarantees the input pointers; both outputs are
+    // writable stack storage that the shim does not retain.
+    let code = unsafe {
+        cugraph_rs_runtime_resource_handle_create(
+            cuda_stream,
+            device_memory_resource,
+            memory_resource_owner,
+            &mut raw,
+            &mut detail,
+        )
+    };
+    // SAFETY: the shim filled `detail`, and owner-device entry is still live.
+    unsafe { check_error_detail(code, &detail, device, operation) }
+        .map_err(|error| error.with_context("device", device.to_string()))?;
+    NonNull::new(raw).ok_or_else(|| {
+        Error::new(ErrorKind::Unexpected, operation)
+            .with_message("runtime-bound handle shim reported success without a handle")
+            .with_context("device", device.to_string())
+    })
 }
 
 struct RuntimeResourceHandleOwner {
@@ -143,18 +173,15 @@ impl RuntimeResourceHandleOwner {
         // SAFETY: `binding` is borrowed from a live explicit cudf runtime. The
         // shim borrows the stream and memory-resource handles for the lifetime
         // guarded by the binding-extension lease's retained domain.
-        let shim = unsafe {
-            cugraph_rs_runtime_resource_handle_create(
+        let raw = unsafe {
+            create_shim_handle(
                 binding.cuda_stream().as_raw(),
                 binding.memory_resource().as_raw(),
                 runtime.memory_resource().as_borrowed_sys().as_raw().cast(),
+                runtime_device,
+                operation,
             )
-        };
-        let raw = NonNull::new(shim).ok_or_else(|| {
-            Error::new(ErrorKind::Unexpected, operation)
-                .with_message("failed to create runtime-bound cuGraph resource handle shim")
-                .with_context("device", runtime_device.to_string())
-        })?;
+        }?;
 
         // SAFETY: `raw` is a newly created live shim handle.
         let resource_handle = unsafe { cugraph_rs_runtime_resource_handle_get(raw.as_ptr()) };
@@ -174,12 +201,13 @@ impl RuntimeResourceHandleOwner {
         unsafe { cugraph_rs_runtime_resource_handle_get(self.raw.as_ptr()) }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-hooks"))]
     fn effective_device_memory(&self) -> Result<usize> {
         let mut out = 0;
         // SAFETY: the binding-extension lease retains the shim and its RAFT
         // handle for this call.
-        let status = unsafe { cugraph_rs_runtime_resource_handle_effective_device_memory(self.raw.as_ptr(), &mut out) };
+        let status =
+            unsafe { cugraph_rs_test_runtime_resource_handle_effective_device_memory(self.raw.as_ptr(), &mut out) };
         if status == 0 {
             Ok(out)
         } else {
@@ -635,16 +663,16 @@ mod tests {
         sync::atomic::{AtomicBool, Ordering},
     };
 
-    use cudf::{
-        DeviceMemoryResource, QueryMemoryDomainOptions,
-        testing::{
-            device_safety::{DeviceEntryTestCall as TestCudaCall, DeviceSafetyTestScope as TestCudaHooks},
-            run_named_cases,
-        },
+    use cudf::testing::{
+        device_safety::{DeviceEntryTestCall as TestCudaCall, DeviceSafetyTestScope as TestCudaHooks},
+        run_named_cases,
     };
+    #[cfg(feature = "test-hooks")]
+    use cudf::{DeviceMemoryResource, QueryMemoryDomainOptions};
     use cugraph_sys::cugraph_create_resource_handle;
 
     use super::*;
+    #[cfg(feature = "test-hooks")]
     use crate::DeviceArray;
 
     struct ReleaseProbe(Arc<AtomicBool>);
@@ -667,6 +695,7 @@ mod tests {
         (Arc::new(runtime), released)
     }
 
+    #[cfg(feature = "test-hooks")]
     fn budgeted_runtime(capacity_bytes: usize) -> (Arc<cudf::Runtime>, DeviceMemoryResource) {
         let device = DeviceId::current().expect("current device");
         let upstream = DeviceMemoryResource::cuda_async_on(device, None, Some(0)).expect("CUDA async resource");
@@ -676,6 +705,7 @@ mod tests {
         (runtime, budget)
     }
 
+    #[cfg(feature = "test-hooks")]
     fn effective_device_memory(entered: &EnteredContext<'_>) -> usize {
         entered
             .runtime_extension
@@ -732,10 +762,12 @@ mod tests {
                 "handle::tests::test_entered_context_exposes_runtime_provenance",
                 test_entered_context_exposes_runtime_provenance,
             ),
+            #[cfg(feature = "test-hooks")]
             (
                 "handle::tests::runtime_handle_effective_memory_tracks_aligned_domain_charge",
                 runtime_handle_effective_memory_tracks_aligned_domain_charge,
             ),
+            #[cfg(feature = "test-hooks")]
             (
                 "handle::tests::runtime_handles_keep_distinct_effective_memory_providers",
                 runtime_handles_keep_distinct_effective_memory_providers,
@@ -851,6 +883,19 @@ mod tests {
             },
             state => panic!("expected runtime-bound state variant, got {}", state_variant_name(state)),
         }
+    }
+
+    #[test]
+    fn failed_shim_handle_creation_keeps_native_code_and_message() {
+        // SAFETY: the shim rejects null inputs before reading any of them.
+        let error = unsafe {
+            create_shim_handle(ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0, "create_without_stream")
+        }
+        .expect_err("a null stream must be rejected");
+
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.operation(), "create_without_stream");
+        assert!(error.to_string().contains("requires a CUDA stream"), "{error}");
     }
 
     #[test]
@@ -992,6 +1037,7 @@ mod tests {
         assert_eq!(session_runtime.device().ordinal(), runtime.device().ordinal());
     }
 
+    #[cfg(feature = "test-hooks")]
     fn runtime_handle_effective_memory_tracks_aligned_domain_charge() {
         const CAPACITY_BYTES: usize = 1 << 20;
         let (runtime, budget) = budgeted_runtime(CAPACITY_BYTES);
@@ -1012,6 +1058,7 @@ mod tests {
         assert_eq!(effective_device_memory(&entered), CAPACITY_BYTES);
     }
 
+    #[cfg(feature = "test-hooks")]
     #[test]
     fn runtime_handle_effective_memory_accepts_query_domain_member_resource() {
         const CAPACITY_BYTES: usize = 1 << 20;
@@ -1049,6 +1096,7 @@ mod tests {
         assert_eq!(effective_device_memory(&entered), CAPACITY_BYTES);
     }
 
+    #[cfg(feature = "test-hooks")]
     fn runtime_handles_keep_distinct_effective_memory_providers() {
         const SMALL_CAPACITY_BYTES: usize = 1 << 20;
         const LARGE_CAPACITY_BYTES: usize = 2 << 20;

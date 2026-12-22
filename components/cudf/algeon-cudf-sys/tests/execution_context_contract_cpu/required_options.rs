@@ -130,9 +130,9 @@ fn violations(definitions: &BTreeMap<String, Vec<Definition>>) -> Vec<String> {
         }
         assert_eq!(entries.len(), 1, "duplicate native _ex definition: {name}");
         let required = calls_resolver(name, "cudf_resolve_required_exec_options", definitions, &mut BTreeSet::new());
-        let ambient = ["cudf_resolve_exec_options", "cudf_make_exec_context"]
-            .iter()
-            .any(|resolver| calls_resolver(name, resolver, definitions, &mut BTreeSet::new()));
+        // `cudf_make_exec_context` resolves the calling thread's ambient stream
+        // and resource, which an `_ex` entry must never reach.
+        let ambient = calls_resolver(name, "cudf_make_exec_context", definitions, &mut BTreeSet::new());
         if !required || ambient {
             failures.push(format!("{}: {name} requires strict explicit execution options", entries[0].path.display()));
         }
@@ -165,12 +165,14 @@ fn resolver_scan_follows_delegates_and_rejects_comment_and_string_decoys() {
             return delegated_impl(options);
         }
         cudf_status_t cudf_missing_ex(cudf_exec_options_t* options) {
+            // cudf_resolve_required_exec_options(options, &exec)
+            set_error("cudf_resolve_required_exec_options(options, &exec)");
             return CUDF_SUCCESS;
         }
         cudf_status_t cudf_ambient_ex(cudf_exec_options_t* options) {
-            // cudf_resolve_required_exec_options(options, &exec)
-            set_error("cudf_resolve_required_exec_options(options, &exec)");
-            return cudf_resolve_exec_options(options, &exec);
+            cudf_resolve_required_exec_options(options, &exec);
+            auto ambient = cudf_make_exec_context();
+            return CUDF_SUCCESS;
         }
     "#,
         &mut definitions,

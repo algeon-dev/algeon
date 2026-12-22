@@ -65,20 +65,55 @@ fn test_table_view_null_handle_clears_out() {
 fn test_io_read_parquet_missing_file_clears_out() {
     let (_stream, _mr, exec) = io_exec_options();
     let path = unique_missing_path("parquet");
-    let mut out = std::ptr::dangling_mut::<cudf_sys::cudf_table_handle_state>();
+    let mut out_table = std::ptr::dangling_mut::<cudf_sys::cudf_table_handle_state>();
+    let mut out_names = std::ptr::dangling_mut::<*mut c_char>();
+    let mut out_num_names = -1;
+    let mut pruning_evidence = cudf_sys::cudf_io_parquet_pruning_evidence_t {
+        input_row_groups: -99,
+        has_row_groups_after_stats_filter: -99,
+        row_groups_after_stats_filter: -99,
+        has_row_groups_after_bloom_filter: -99,
+        row_groups_after_bloom_filter: -99,
+    };
     let status = unsafe {
-        cudf_sys::cudf_io_read_parquet_ex(path.as_ptr(), ptr::null_mut(), 0, 0, -1, ptr::null(), 0, &mut out, &exec)
+        cudf_sys::cudf_io_read_parquet_with_metadata_filter_ex(
+            path.as_ptr(),
+            ptr::null_mut(),
+            0,
+            0,
+            -1,
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut out_table,
+            &mut out_names,
+            &mut out_num_names,
+            &mut pruning_evidence,
+            &exec,
+        )
     };
 
     assert_eq!(status, cudf_sys::CUDF_ERROR_IO);
-    assert!(out.is_null());
+    assert!(out_table.is_null());
+    assert!(out_names.is_null());
+    assert_eq!(out_num_names, 0);
 }
 
 fn test_io_read_parquet_from_host_buffer_invalid_args_clear_out() {
     let (_stream, _mr, exec) = io_exec_options();
-    let mut out = std::ptr::dangling_mut::<cudf_sys::cudf_table_handle_state>();
+    let mut out_table = std::ptr::dangling_mut::<cudf_sys::cudf_table_handle_state>();
+    let mut out_names = std::ptr::dangling_mut::<*mut c_char>();
+    let mut out_num_names = -1;
+    let mut pruning_evidence = cudf_sys::cudf_io_parquet_pruning_evidence_t {
+        input_row_groups: -99,
+        has_row_groups_after_stats_filter: -99,
+        row_groups_after_stats_filter: -99,
+        has_row_groups_after_bloom_filter: -99,
+        row_groups_after_bloom_filter: -99,
+    };
     let status = unsafe {
-        cudf_sys::cudf_io_read_parquet_from_host_buffer_ex(
+        cudf_sys::cudf_io_read_parquet_from_host_buffer_with_metadata_filter_ex(
             ptr::null_mut(),
             16,
             ptr::null_mut(),
@@ -87,21 +122,36 @@ fn test_io_read_parquet_from_host_buffer_invalid_args_clear_out() {
             -1,
             ptr::null_mut(),
             0,
-            &mut out,
+            ptr::null_mut(),
+            &mut out_table,
+            &mut out_names,
+            &mut out_num_names,
+            &mut pruning_evidence,
             &exec,
         )
     };
 
     assert_eq!(status, cudf_sys::CUDF_ERROR_NULL);
-    assert!(out.is_null());
+    assert!(out_table.is_null());
+    assert!(out_names.is_null());
+    assert_eq!(out_num_names, 0);
 }
 
 fn test_io_read_parquet_from_host_buffer_empty_buffer_rejected() {
     let (_stream, _mr, exec) = io_exec_options();
     let bytes = [0u8; 1];
-    let mut out = std::ptr::dangling_mut::<cudf_sys::cudf_table_handle_state>();
+    let mut out_table = std::ptr::dangling_mut::<cudf_sys::cudf_table_handle_state>();
+    let mut out_names = std::ptr::dangling_mut::<*mut c_char>();
+    let mut out_num_names = -1;
+    let mut pruning_evidence = cudf_sys::cudf_io_parquet_pruning_evidence_t {
+        input_row_groups: -99,
+        has_row_groups_after_stats_filter: -99,
+        row_groups_after_stats_filter: -99,
+        has_row_groups_after_bloom_filter: -99,
+        row_groups_after_bloom_filter: -99,
+    };
     let status = unsafe {
-        cudf_sys::cudf_io_read_parquet_from_host_buffer_ex(
+        cudf_sys::cudf_io_read_parquet_from_host_buffer_with_metadata_filter_ex(
             bytes.as_ptr().cast(),
             0,
             ptr::null_mut(),
@@ -110,13 +160,19 @@ fn test_io_read_parquet_from_host_buffer_empty_buffer_rejected() {
             -1,
             ptr::null_mut(),
             0,
-            &mut out,
+            ptr::null_mut(),
+            &mut out_table,
+            &mut out_names,
+            &mut out_num_names,
+            &mut pruning_evidence,
             &exec,
         )
     };
 
     assert_eq!(status, cudf_sys::CUDF_ERROR_INVALID_OPERATION);
-    assert!(out.is_null());
+    assert!(out_table.is_null());
+    assert!(out_names.is_null());
+    assert_eq!(out_num_names, 0);
 }
 
 fn test_non_io_runtime_error_maps_to_unknown() {
@@ -225,34 +281,6 @@ fn test_roaring_bitmap64_rejects_malformed_bytes() {
     }
 }
 
-fn test_io_read_parquet_with_metadata_invalid_args_clear_outputs() {
-    let (_stream, _mr, exec) = io_exec_options();
-    let path = unique_missing_path("parquet");
-    let mut out_table = std::ptr::dangling_mut::<cudf_sys::cudf_table_handle_state>();
-    let mut out_names = std::ptr::dangling_mut::<*mut c_char>();
-    let mut out_num_names = -1;
-    let status = unsafe {
-        cudf_sys::cudf_io_read_parquet_with_metadata_ex(
-            path.as_ptr(),
-            ptr::null_mut(),
-            -1,
-            0,
-            -1,
-            ptr::null_mut(),
-            0,
-            &mut out_table,
-            &mut out_names,
-            &mut out_num_names,
-            &exec,
-        )
-    };
-
-    assert_eq!(status, cudf_sys::CUDF_ERROR_INVALID_OPERATION);
-    assert!(out_table.is_null());
-    assert!(out_names.is_null());
-    assert_eq!(out_num_names, 0);
-}
-
 fn test_io_read_parquet_multi_mixed_all_local_flags_allow_null_profiles() {
     let (_stream, _mr, exec) = io_exec_options();
     let path = unique_missing_path("parquet");
@@ -352,61 +380,6 @@ fn test_io_read_parquet_from_host_buffer_with_metadata_invalid_args_clear_output
     assert_eq!(pruning_evidence.input_row_groups, -1);
 }
 
-fn test_io_read_parquet_negative_num_columns_rejected() {
-    let (_stream, _mr, exec) = io_exec_options();
-    let path = unique_missing_path("parquet");
-    let mut out: cudf_sys::cudf_table_handle = ptr::null_mut();
-    let status = unsafe {
-        cudf_sys::cudf_io_read_parquet_ex(path.as_ptr(), ptr::null_mut(), -1, 0, -1, ptr::null(), 0, &mut out, &exec)
-    };
-    assert_eq!(status, cudf_sys::CUDF_ERROR_INVALID_OPERATION);
-    assert!(out.is_null());
-}
-
-fn test_io_read_parquet_null_column_name_entry_rejected() {
-    let (_stream, _mr, exec) = io_exec_options();
-    let path = unique_missing_path("parquet");
-    let mut columns = [ptr::null()];
-    let mut out: cudf_sys::cudf_table_handle = ptr::null_mut();
-    let status = unsafe {
-        cudf_sys::cudf_io_read_parquet_ex(
-            path.as_ptr(),
-            columns.as_mut_ptr(),
-            1,
-            0,
-            -1,
-            ptr::null(),
-            0,
-            &mut out,
-            &exec,
-        )
-    };
-    assert_eq!(status, cudf_sys::CUDF_ERROR_NULL);
-    assert!(out.is_null());
-}
-
-fn test_io_read_parquet_negative_skip_rows_rejected() {
-    let (_stream, _mr, exec) = io_exec_options();
-    let path = unique_missing_path("parquet");
-    let mut out: cudf_sys::cudf_table_handle = ptr::null_mut();
-    let status = unsafe {
-        cudf_sys::cudf_io_read_parquet_ex(path.as_ptr(), ptr::null_mut(), 0, -1, -1, ptr::null(), 0, &mut out, &exec)
-    };
-    assert_eq!(status, cudf_sys::CUDF_ERROR_INVALID_OPERATION);
-    assert!(out.is_null());
-}
-
-fn test_io_read_parquet_invalid_num_rows_rejected() {
-    let (_stream, _mr, exec) = io_exec_options();
-    let path = unique_missing_path("parquet");
-    let mut out: cudf_sys::cudf_table_handle = ptr::null_mut();
-    let status = unsafe {
-        cudf_sys::cudf_io_read_parquet_ex(path.as_ptr(), ptr::null_mut(), 0, 0, -2, ptr::null(), 0, &mut out, &exec)
-    };
-    assert_eq!(status, cudf_sys::CUDF_ERROR_INVALID_OPERATION);
-    assert!(out.is_null());
-}
-
 fn test_io_write_parquet_negative_num_columns_rejected() {
     let (_stream, _mr, exec) = io_exec_options();
     let col = make_i32_column(&[1, 2]);
@@ -466,171 +439,58 @@ fn test_io_write_parquet_ex_uses_explicit_memory_resource_for_writer_temporaries
     }
 }
 
-fn test_io_probe_path_datasource_reports_local_file_capability_and_size() {
+fn test_io_read_parquet_invalid_reader_args_clear_outputs() {
+    use cudf_sys::{CUDF_ERROR_INVALID_OPERATION, CUDF_ERROR_NULL};
+
     let (_stream, _mr, exec) = io_exec_options();
-    let col = make_i32_column(&[10, 20, 30]);
-    let tbl = make_table_from_one_column(col);
-    let tv = make_table_view(tbl);
     let path = unique_missing_path("parquet");
-    let path_buf = std::path::PathBuf::from(path.as_c_str().to_string_lossy().into_owned());
-
-    let status = unsafe { cudf_sys::cudf_io_write_parquet_ex(tv, path.as_ptr(), ptr::null_mut(), 0, 0, -1, &exec) };
-    assert_eq!(status, cudf_sys::CUDF_SUCCESS, "{}", last_error_message());
-
-    let mut probe = cudf_sys::cudf_io_datasource_probe_result_t {
-        can_open: -1,
-        supports_device_read: -1,
-        device_read_preferred: -1,
-        size_bytes: -1,
-    };
-    let status = unsafe { cudf_sys::cudf_io_probe_path_datasource(path.as_ptr(), 4096, &mut probe) };
-    assert_eq!(status, cudf_sys::CUDF_SUCCESS, "{}", last_error_message());
-    assert_eq!(probe.can_open, 1);
-    assert!(probe.size_bytes > 0);
-    assert_eq!(probe.size_bytes as u64, std::fs::metadata(&path_buf).unwrap().len());
-    assert!(matches!(probe.supports_device_read, 0 | 1));
-    assert!(matches!(probe.device_read_preferred, 0 | 1));
-
-    let mut null_path_probe = cudf_sys::cudf_io_datasource_probe_result_t {
-        can_open: -1,
-        supports_device_read: -1,
-        device_read_preferred: -1,
-        size_bytes: -2,
-    };
-    let status = unsafe { cudf_sys::cudf_io_probe_path_datasource(ptr::null(), 4096, &mut null_path_probe) };
-    assert_eq!(status, cudf_sys::CUDF_ERROR_NULL);
-    assert_eq!(null_path_probe.can_open, 0);
-    assert_eq!(null_path_probe.supports_device_read, 0);
-    assert_eq!(null_path_probe.device_read_preferred, 0);
-    assert_eq!(null_path_probe.size_bytes, -1);
-
-    let _ = std::fs::remove_file(path_buf);
-    unsafe {
-        cudf_sys::cudf_table_view_destroy(tv);
-        cudf_sys::cudf_table_destroy(tbl);
+    let mut null_name = [ptr::null()];
+    // (input, column names, num_columns, skip_rows, num_rows, status)
+    let cases = [
+        ("negative num_columns", ptr::null_mut(), -1, 0, -1, CUDF_ERROR_INVALID_OPERATION),
+        ("null column name entry", null_name.as_mut_ptr(), 1, 0, -1, CUDF_ERROR_NULL),
+        ("negative skip_rows", ptr::null_mut(), 0, -1, -1, CUDF_ERROR_INVALID_OPERATION),
+        ("num_rows below -1", ptr::null_mut(), 0, 0, -2, CUDF_ERROR_INVALID_OPERATION),
+    ];
+    for (input, columns, num_columns, skip_rows, num_rows, expected) in cases {
+        let mut out_table = std::ptr::dangling_mut::<cudf_sys::cudf_table_handle_state>();
+        let mut out_names = std::ptr::dangling_mut::<*mut c_char>();
+        let mut out_num_names = -1;
+        let mut pruning_evidence = cudf_sys::cudf_io_parquet_pruning_evidence_t {
+            input_row_groups: -99,
+            has_row_groups_after_stats_filter: -99,
+            row_groups_after_stats_filter: -99,
+            has_row_groups_after_bloom_filter: -99,
+            row_groups_after_bloom_filter: -99,
+        };
+        let status = unsafe {
+            cudf_sys::cudf_io_read_parquet_with_metadata_filter_ex(
+                path.as_ptr(),
+                columns,
+                num_columns,
+                skip_rows,
+                num_rows,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut out_table,
+                &mut out_names,
+                &mut out_num_names,
+                &mut pruning_evidence,
+                &exec,
+            )
+        };
+        assert_eq!(status, expected, "{input}");
+        assert!(out_table.is_null(), "{input}");
+        assert!(out_names.is_null(), "{input}");
+        assert_eq!(out_num_names, 0, "{input}");
+        assert_eq!(pruning_evidence.input_row_groups, -1, "{input}");
+        assert_eq!(pruning_evidence.has_row_groups_after_stats_filter, 0, "{input}");
+        assert_eq!(pruning_evidence.row_groups_after_stats_filter, -1, "{input}");
+        assert_eq!(pruning_evidence.has_row_groups_after_bloom_filter, 0, "{input}");
+        assert_eq!(pruning_evidence.row_groups_after_bloom_filter, -1, "{input}");
     }
-}
-
-#[test]
-fn test_io_read_parquet_with_metadata_negative_num_columns_rejected() {
-    let (_stream, _mr, exec) = io_exec_options();
-    let path = unique_missing_path("parquet");
-    let mut out_table: cudf_sys::cudf_table_handle = ptr::null_mut();
-    let mut out_names: *mut *mut i8 = ptr::null_mut();
-    let mut out_num_names: i32 = -1;
-    let status = unsafe {
-        cudf_sys::cudf_io_read_parquet_with_metadata_ex(
-            path.as_ptr(),
-            ptr::null_mut(),
-            -1,
-            0,
-            -1,
-            ptr::null(),
-            0,
-            &mut out_table,
-            &mut out_names,
-            &mut out_num_names,
-            &exec,
-        )
-    };
-    assert_eq!(status, cudf_sys::CUDF_ERROR_INVALID_OPERATION);
-    assert!(out_table.is_null());
-    assert!(out_names.is_null());
-}
-
-fn test_io_read_parquet_with_metadata_null_column_name_entry_rejected() {
-    let (_stream, _mr, exec) = io_exec_options();
-    let path = unique_missing_path("parquet");
-    let mut columns = [ptr::null()];
-    let mut out_table: cudf_sys::cudf_table_handle = std::ptr::dangling_mut::<cudf_sys::cudf_table_handle_state>();
-    let mut out_names: *mut *mut i8 = std::ptr::dangling_mut::<*mut i8>();
-    let mut out_num_names: i32 = -1;
-    let status = unsafe {
-        cudf_sys::cudf_io_read_parquet_with_metadata_ex(
-            path.as_ptr(),
-            columns.as_mut_ptr(),
-            1,
-            0,
-            -1,
-            ptr::null(),
-            0,
-            &mut out_table,
-            &mut out_names,
-            &mut out_num_names,
-            &exec,
-        )
-    };
-    assert_eq!(status, cudf_sys::CUDF_ERROR_NULL);
-    assert!(out_table.is_null());
-    assert!(out_names.is_null());
-    assert_eq!(out_num_names, 0);
-}
-
-fn test_io_read_parquet_with_metadata_negative_skip_rows_rejected() {
-    let (_stream, _mr, exec) = io_exec_options();
-    let path = unique_missing_path("parquet");
-    let mut out_table: cudf_sys::cudf_table_handle = ptr::null_mut();
-    let mut out_names: *mut *mut i8 = ptr::null_mut();
-    let mut out_num_names: i32 = -1;
-    let status = unsafe {
-        cudf_sys::cudf_io_read_parquet_with_metadata_ex(
-            path.as_ptr(),
-            ptr::null_mut(),
-            0,
-            -1,
-            -1,
-            ptr::null(),
-            0,
-            &mut out_table,
-            &mut out_names,
-            &mut out_num_names,
-            &exec,
-        )
-    };
-    assert_eq!(status, cudf_sys::CUDF_ERROR_INVALID_OPERATION);
-    assert!(out_table.is_null());
-    assert!(out_names.is_null());
-}
-
-fn test_io_read_parquet_with_metadata_invalid_num_rows_rejected() {
-    let (_stream, _mr, exec) = io_exec_options();
-    let path = unique_missing_path("parquet");
-    let mut out_table: cudf_sys::cudf_table_handle = ptr::null_mut();
-    let mut out_names: *mut *mut i8 = ptr::null_mut();
-    let mut out_num_names: i32 = -1;
-    let status = unsafe {
-        cudf_sys::cudf_io_read_parquet_with_metadata_ex(
-            path.as_ptr(),
-            ptr::null_mut(),
-            0,
-            0,
-            -2,
-            ptr::null(),
-            0,
-            &mut out_table,
-            &mut out_names,
-            &mut out_num_names,
-            &exec,
-        )
-    };
-    assert_eq!(status, cudf_sys::CUDF_ERROR_INVALID_OPERATION);
-    assert!(out_table.is_null());
-    assert!(out_names.is_null());
-}
-
-fn test_dictionary_match_dictionaries_invalid_num_columns_clears_outputs() {
-    let dict_columns = std::ptr::NonNull::<cudf_sys::cudf_column_view_handle>::dangling().as_ptr();
-    let mut out_columns = std::ptr::NonNull::<cudf_sys::cudf_column_handle>::dangling().as_ptr();
-    let mut out_count: i32 = -1;
-
-    let (_stream, _mr, exec) = io_exec_options();
-    let status = unsafe {
-        cudf_sys::cudf_dictionary_match_dictionaries_ex(dict_columns, 0, &mut out_columns, &mut out_count, &exec)
-    };
-
-    assert_eq!(status, cudf_sys::CUDF_ERROR_INVALID_OPERATION);
-    assert!(out_columns.is_null());
-    assert_eq!(out_count, 0);
 }
 
 fn test_replace_nulls_policy_rejects_invalid_policy_value() {
@@ -655,100 +515,13 @@ fn test_replace_nulls_policy_rejects_invalid_policy_value() {
     }
 }
 
-fn test_dictionary_match_dictionaries_null_entry_clears_outputs() {
-    let dict = make_dictionary_i32_column(&[1, 2, 1]);
-    let dict_view = make_column_view(dict);
-    let dict_columns = [dict_view, ptr::null_mut()];
-
-    let mut out_columns = std::ptr::NonNull::<cudf_sys::cudf_column_handle>::dangling().as_ptr();
-    let mut out_count: i32 = -1;
-    let (_stream, _mr, exec) = io_exec_options();
-    let status = unsafe {
-        cudf_sys::cudf_dictionary_match_dictionaries_ex(
-            dict_columns.as_ptr(),
-            dict_columns.len() as i32,
-            &mut out_columns,
-            &mut out_count,
-            &exec,
-        )
-    };
-
-    assert_eq!(status, cudf_sys::CUDF_ERROR_NULL);
-    assert!(out_columns.is_null());
-    assert_eq!(out_count, 0);
-
-    unsafe {
-        cudf_sys::cudf_column_view_destroy(dict_view);
-        cudf_sys::cudf_column_destroy(dict);
-    }
-}
-
-fn test_dictionary_match_dictionaries_returns_heap_array() {
-    let left = make_dictionary_i32_column(&[10, 20, 10, 30]);
-    let right = make_dictionary_i32_column(&[20, 30, 40, 20]);
-    let left_view = make_column_view(left);
-    let right_view = make_column_view(right);
-    let dict_columns = [left_view, right_view];
-    let stream = OwnedStream::new();
-    let mr = OwnedMemoryResource::new_test_stats();
-    let borrowed_stream = stream.borrowed();
-    let borrowed_mr = mr.borrowed();
-    let exec = required_exec_options(&borrowed_stream, &borrowed_mr);
-
-    let mut out_columns: *mut cudf_sys::cudf_column_handle = ptr::null_mut();
-    let mut out_count: i32 = -1;
-    let status = unsafe {
-        cudf_sys::cudf_dictionary_match_dictionaries_ex(
-            dict_columns.as_ptr(),
-            dict_columns.len() as i32,
-            &mut out_columns,
-            &mut out_count,
-            &exec,
-        )
-    };
-
-    assert_eq!(status, cudf_sys::CUDF_SUCCESS);
-    assert_eq!(out_count, dict_columns.len() as i32);
-    assert!(!out_columns.is_null());
-
-    let matched = unsafe { std::slice::from_raw_parts(out_columns, out_count as usize) };
-    stream.synchronize();
-    assert_eq!(decode_dictionary_i32_column(matched[0], 4), vec![10, 20, 10, 30]);
-    assert_eq!(decode_dictionary_i32_column(matched[1], 4), vec![20, 30, 40, 20]);
-
-    unsafe {
-        for &col in matched {
-            cudf_sys::cudf_column_destroy(col);
-        }
-        cudf_sys::cudf_free_column_array(out_columns);
-        cudf_sys::cudf_column_view_destroy(right_view);
-        cudf_sys::cudf_column_view_destroy(left_view);
-        cudf_sys::cudf_column_destroy(right);
-        cudf_sys::cudf_column_destroy(left);
-    }
-}
-
 #[test]
 fn io_and_dictionary_tests_cases() {
     run_named_cases(&[
         (
-            "test_dictionary_match_dictionaries_null_entry_clears_outputs",
-            test_dictionary_match_dictionaries_null_entry_clears_outputs,
-        ),
-        (
-            "test_dictionary_match_dictionaries_returns_heap_array",
-            test_dictionary_match_dictionaries_returns_heap_array,
-        ),
-        (
-            "test_io_probe_path_datasource_reports_local_file_capability_and_size",
-            test_io_probe_path_datasource_reports_local_file_capability_and_size,
-        ),
-        ("test_io_read_parquet_invalid_num_rows_rejected", test_io_read_parquet_invalid_num_rows_rejected),
-        (
             "test_io_read_parquet_from_host_buffer_invalid_args_clear_out",
             test_io_read_parquet_from_host_buffer_invalid_args_clear_out,
         ),
-        ("test_io_read_parquet_null_column_name_entry_rejected", test_io_read_parquet_null_column_name_entry_rejected),
         (
             "test_io_write_parquet_ex_uses_explicit_memory_resource_for_writer_temporaries",
             test_io_write_parquet_ex_uses_explicit_memory_resource_for_writer_temporaries,
@@ -762,37 +535,19 @@ fn io_and_dictionary_tests_cases() {
             test_io_read_parquet_multi_mixed_all_local_flags_allow_null_profiles,
         ),
         (
-            "test_io_read_parquet_with_metadata_invalid_num_rows_rejected",
-            test_io_read_parquet_with_metadata_invalid_num_rows_rejected,
-        ),
-        (
-            "test_io_read_parquet_with_metadata_negative_skip_rows_rejected",
-            test_io_read_parquet_with_metadata_negative_skip_rows_rejected,
-        ),
-        (
-            "test_io_read_parquet_with_metadata_null_column_name_entry_rejected",
-            test_io_read_parquet_with_metadata_null_column_name_entry_rejected,
-        ),
-        (
             "test_io_write_parquet_null_column_name_entry_rejected",
             test_io_write_parquet_null_column_name_entry_rejected,
         ),
-        (
-            "test_dictionary_match_dictionaries_invalid_num_columns_clears_outputs",
-            test_dictionary_match_dictionaries_invalid_num_columns_clears_outputs,
-        ),
         ("test_io_write_parquet_negative_num_columns_rejected", test_io_write_parquet_negative_num_columns_rejected),
-        (
-            "test_io_read_parquet_with_metadata_invalid_args_clear_outputs",
-            test_io_read_parquet_with_metadata_invalid_args_clear_outputs,
-        ),
         ("test_io_read_parquet_missing_file_clears_out", test_io_read_parquet_missing_file_clears_out),
-        ("test_io_read_parquet_negative_skip_rows_rejected", test_io_read_parquet_negative_skip_rows_rejected),
+        (
+            "test_io_read_parquet_invalid_reader_args_clear_outputs",
+            test_io_read_parquet_invalid_reader_args_clear_outputs,
+        ),
         (
             "test_replace_nulls_policy_rejects_invalid_policy_value",
             test_replace_nulls_policy_rejects_invalid_policy_value,
         ),
-        ("test_io_read_parquet_negative_num_columns_rejected", test_io_read_parquet_negative_num_columns_rejected),
         (
             "test_io_read_parquet_from_host_buffer_with_metadata_invalid_args_clear_outputs",
             test_io_read_parquet_from_host_buffer_with_metadata_invalid_args_clear_outputs,

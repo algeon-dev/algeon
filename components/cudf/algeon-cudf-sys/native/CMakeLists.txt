@@ -209,6 +209,7 @@ add_library(cudf_rust_rmm_interop SHARED src/rmm_interop_bridge.cpp)
 target_include_directories(
   cudf_rust_rmm_interop
   PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
@@ -279,7 +280,6 @@ add_library(
   src/validation.cu
   src/dictionary.cpp
   src/datetime.cpp
-  src/hashing.cpp
   src/replace.cpp
   src/search.cpp
   src/copying.cpp
@@ -403,13 +403,14 @@ install(
     endif()
   ]]
 )
-if(NOT CUDF_RUST_ENABLE_TEST_HOOKS)
-  install(
-    CODE [[
-      file(REMOVE "${CMAKE_INSTALL_PREFIX}/include/cudf_rust/test_support.h")
-    ]]
-  )
-endif()
+# Prebuilt discovery compares the installed headers with the crate's, so a
+# header that left the source tree (or test_support.h from an earlier
+# test-hooks install) must not survive in the prefix.
+install(
+  CODE [[
+    file(REMOVE_RECURSE "${CMAKE_INSTALL_PREFIX}/include/cudf_rust")
+  ]]
+)
 install(DIRECTORY include/cudf_rust/ DESTINATION include/cudf_rust PATTERN "test_support.h" EXCLUDE)
 if(CUDF_RUST_ENABLE_TEST_HOOKS)
   install(FILES include/cudf_rust/test_support.h DESTINATION include/cudf_rust)

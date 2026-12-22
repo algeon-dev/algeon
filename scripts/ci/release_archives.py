@@ -101,6 +101,8 @@ def native_build_inputs(original: Path) -> list[str]:
                 inputs.append(str(source.relative_to(original)))
     if original.name.endswith("-sys"):
         inputs.append("src/bindings.rs")
+    # A crate that compiles its own shim checks in the generated declarations.
+    inputs.extend(str(source.relative_to(original)) for source in original.glob("src/shim_*.rs"))
     return sorted(inputs)
 
 

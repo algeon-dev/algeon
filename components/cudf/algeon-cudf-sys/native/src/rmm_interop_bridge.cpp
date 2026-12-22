@@ -1,6 +1,6 @@
 #include "rmm_interop_bridge.hpp"
 
-#include "memory_resource_compat.hpp"
+#include "cudf_rust/memory_resource_compat.hpp"
 
 #include <rmm/mr/per_device_resource.hpp>
 

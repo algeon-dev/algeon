@@ -15,7 +15,7 @@ impl<T> ParamsHandle<T> {
         name: &'static str,
     ) -> Result<Self> {
         let mut raw = ptr::null_mut();
-        unsafe { check_cuvs(create(&mut raw), operation)? };
+        check_cuvs(operation, || unsafe { create(&mut raw) })?;
         Ok(Self {
             raw: Some(NonNull::new(raw).ok_or_else(|| invalid_state(operation, format!("cuVS returned null {name}")))?),
             destroy,
@@ -28,7 +28,7 @@ impl<T> ParamsHandle<T> {
 
     pub(crate) fn close(&mut self, operation: &'static str) -> Result<()> {
         let Some(raw) = self.raw.take() else { return Ok(()) };
-        let result = unsafe { check_cuvs((self.destroy)(raw.as_ptr()), operation) };
+        let result = check_cuvs(operation, || unsafe { (self.destroy)(raw.as_ptr()) });
         if result.is_err() {
             self.raw = Some(raw);
         }

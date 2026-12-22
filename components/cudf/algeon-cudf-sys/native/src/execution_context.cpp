@@ -12,7 +12,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -52,27 +51,6 @@ std::shared_ptr<void> make_exec_mr_lifetime(
   return lifetime;
 }
 
-/// Validates the flag bits and the `reserved` tail shared by both resolvers.
-cudf_status_t validate_exec_options_flags_and_reserved(cudf_exec_options_t const* options)
-{
-  if ((options->flags & ~(CUDF_EXEC_FLAG_DEVICE_EXPLICIT | CUDF_EXEC_FLAG_PARQUET_PASS_READ_LIMIT)) != 0) {
-    set_error("exec options flags contains unknown bits");
-    return CUDF_ERROR_INVALID_OPERATION;
-  }
-  bool const pass_read_limit_set = (options->flags & CUDF_EXEC_FLAG_PARQUET_PASS_READ_LIMIT) != 0;
-  if (pass_read_limit_set && options->reserved[0] == 0) {
-    set_error("exec options pass read limit flag requires a non-zero reserved[0]");
-    return CUDF_ERROR_INVALID_OPERATION;
-  }
-  for (size_t index = 0; index < std::size(options->reserved); ++index) {
-    if (index == 0 && pass_read_limit_set) { continue; }
-    if (options->reserved[index] != 0) {
-      set_error("exec options reserved fields must be zero");
-      return CUDF_ERROR_INVALID_OPERATION;
-    }
-  }
-  return CUDF_SUCCESS;
-}
 }  // namespace
 
 cudf_status_t cudf_device_guard::activate(int32_t target)
@@ -150,83 +128,6 @@ cudf_exec_context cudf_make_exec_context()
   return exec;
 }
 
-cudf_status_t cudf_resolve_exec_options(cudf_exec_options_t const* options, cudf_exec_context* out)
-{
-  if (out == nullptr) {
-    set_error("out is null");
-    return CUDF_ERROR_NULL;
-  }
-
-  // With no options struct there are no fields to read: resolve the calling
-  // thread's current device and its defaults.
-  if (options == nullptr) {
-    int32_t dev                        = 0;
-    cudf_status_t const current_status = get_current_device_or_error(&dev);
-    if (current_status != CUDF_SUCCESS) { return current_status; }
-    out->device          = dev;
-    out->stream          = cudf::get_default_stream();
-    out->stream_lifetime = {};
-    out->mr_raw          = cudf_tracked_current_device_resource_raw();
-    out->mr              = make_exec_mr_ref(out->mr_raw);
-    out->mr_lifetime =
-      make_exec_mr_lifetime(cudf_memory_resource_lifetime_from_raw(out->mr_raw), out->mr);
-    out->temporary_mr = out->mr;
-    cudf::rust::test_support::record_exec_context(
-      reinterpret_cast<std::uintptr_t>(out->stream.get()), out->mr_raw);
-    return CUDF_SUCCESS;
-  }
-
-  // ABI prefix rule: `struct_size` is the only field a caller built against an
-  // older layout is guaranteed to have written, so it is validated before any
-  // other field is read. Rejecting invalid options here also keeps them from
-  // switching the device below.
-  if (options->struct_size < sizeof(cudf_exec_options_t)) {
-    set_error("exec options struct_size is smaller than cudf_exec_options_t");
-    return CUDF_ERROR_INVALID_OPERATION;
-  }
-  if (cudf_status_t const status = validate_exec_options_flags_and_reserved(options); status != CUDF_SUCCESS) {
-    return status;
-  }
-
-  // CUDF_EXEC_FLAG_DEVICE_EXPLICIT activates the requested device through the
-  // RAII guard stored in `out`, which restores the previous device when `out`
-  // is destroyed; otherwise the calling thread's current device is used.
-  if ((options->flags & CUDF_EXEC_FLAG_DEVICE_EXPLICIT) != 0) {
-    cudf_status_t const device_status = out->guard.activate(options->device);
-    if (device_status != CUDF_SUCCESS) { return device_status; }
-    out->device = options->device;
-  } else {
-    int32_t dev                        = 0;
-    cudf_status_t const current_status = get_current_device_or_error(&dev);
-    if (current_status != CUDF_SUCCESS) { return current_status; }
-    out->device = dev;
-  }
-
-  // The default stream and memory resource belong to the active device, so
-  // they are resolved only after device activation.
-  out->stream = cudf::get_default_stream();
-  out->mr_raw = cudf_tracked_current_device_resource_raw();
-  out->mr     = make_exec_mr_ref(out->mr_raw);
-  out->mr_lifetime =
-    make_exec_mr_lifetime(cudf_memory_resource_lifetime_from_raw(out->mr_raw), out->mr);
-  out->temporary_mr = out->mr;
-
-  if (options->stream != nullptr) {
-    out->stream          = cudf_stream_view_from_handle(options->stream);
-    out->stream_lifetime = cudf_stream_lifetime_from_handle(options->stream);
-  }
-  if (options->mr != nullptr) {
-    out->mr_raw = cudf_memory_resource_raw_from_handle(options->mr);
-    out->mr     = make_exec_mr_ref(out->mr_raw);
-    out->mr_lifetime =
-      make_exec_mr_lifetime(cudf_memory_resource_lifetime_from_handle(options->mr), out->mr);
-  }
-
-  cudf::rust::test_support::record_exec_context(reinterpret_cast<std::uintptr_t>(out->stream.get()),
-                                                out->mr_raw);
-  return CUDF_SUCCESS;
-}
-
 cudf_status_t cudf_resolve_required_exec_options(cudf_exec_options_t const* options,
                                                  std::unique_ptr<cudf_exec_context>* out)
 {
@@ -239,12 +140,15 @@ cudf_status_t cudf_resolve_required_exec_options(cudf_exec_options_t const* opti
     return CUDF_ERROR_INVALID_OPERATION;
   }
 
-  if (options->struct_size < sizeof(cudf_exec_options_t)) {
-    set_error("exec options struct_size is smaller than cudf_exec_options_t");
+  // `struct_size` is validated before any other field is read, so an
+  // uninitialized or foreign struct is not interpreted.
+  if (options->struct_size != sizeof(cudf_exec_options_t)) {
+    set_error("exec options struct_size does not match cudf_exec_options_t");
     return CUDF_ERROR_INVALID_OPERATION;
   }
-  if (cudf_status_t const status = validate_exec_options_flags_and_reserved(options); status != CUDF_SUCCESS) {
-    return status;
+  if ((options->flags & ~CUDF_EXEC_FLAG_DEVICE_EXPLICIT) != 0) {
+    set_error("exec options flags contains unknown bits");
+    return CUDF_ERROR_INVALID_OPERATION;
   }
   if ((options->flags & CUDF_EXEC_FLAG_DEVICE_EXPLICIT) == 0) {
     set_error("exec options must carry an explicit device");
@@ -288,9 +192,8 @@ cudf_status_t cudf_resolve_required_exec_options(cudf_exec_options_t const* opti
                                              std::move(mr_lifetime),
                                              options->device,
                                              std::move(guard));
-  if ((options->flags & CUDF_EXEC_FLAG_PARQUET_PASS_READ_LIMIT) != 0) {
-    (*out)->parquet_pass_read_limit = static_cast<std::size_t>(options->reserved[0]);
-  }
+  (*out)->parquet_pass_read_limit =
+    static_cast<std::size_t>(options->parquet_pass_read_limit_bytes);
 
   cudf_memory_manager_handle manager = nullptr;
   cudf_status_t const manager_status =

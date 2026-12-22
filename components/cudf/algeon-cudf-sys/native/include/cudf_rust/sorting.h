@@ -78,16 +78,6 @@ cudf_status_t cudf_sorted_order_ex(cudf_table_view_handle input,
                                    int32_t num_keys, int32_t stable, cudf_column_handle *out,
                                    cudf_exec_options_t const *options);
 
-/// Check whether the table is already sorted with explicit execution context.
-///
-/// `options` must be non-NULL and carry an explicit device, stream, and memory
-/// resource.
-cudf_status_t cudf_is_sorted_ex(cudf_table_view_handle input,
-                                cudf_order_t const *column_order,
-                                cudf_null_order_t const *null_precedence,
-                                int32_t num_keys, int32_t *out,
-                                cudf_exec_options_t const *options);
-
 /// BOOL8 mask of the rows a single-key sort places among its first `k`, plus
 /// every row equal to the `k`-th, with explicit execution context.
 ///

@@ -221,7 +221,7 @@ impl QueryMemoryDomain {
     /// Snapshot usage counters for this query memory domain.
     pub fn usage(&self) -> Result<QueryMemoryDomainUsage> {
         let _guard = DeviceGuard::new(self.device())?;
-        let mut usage = cudf_sys::cudf_memory_resource_usage_t::default();
+        let mut usage = cudf_sys::cudf_query_memory_domain_usage_t::default();
         error::check_status_in(
             unsafe { cudf_sys::cudf_query_memory_domain_usage(self.handle.raw(), &mut usage) },
             "memory::query_memory_domain::usage",
@@ -271,7 +271,6 @@ impl QueryMemoryDomain {
                     bytes: 0,
                     aligned_bytes: 0,
                     alignment: 0,
-                    reserved: [0; 2],
                 };
                 capacity
             ];
@@ -321,7 +320,7 @@ impl RawStreamReservationLease {
     /// Snapshot usage counters for this reservation.
     pub fn usage(&self) -> Result<ReservationUsage> {
         let _guard = DeviceGuard::new(self.manager.device())?;
-        let mut usage = cudf_sys::cudf_memory_resource_usage_t::default();
+        let mut usage = cudf_sys::cudf_reservation_usage_t::default();
         error::check_status_in(
             unsafe { cudf_sys::cudf_reservation_usage(self.reservation.raw(), &mut usage) },
             "memory::raw_stream_reservation_lease::usage",
@@ -354,7 +353,7 @@ impl StreamReservationLease {
     /// Snapshot usage counters for this reservation.
     pub fn usage(&self) -> Result<ReservationUsage> {
         let _guard = DeviceGuard::new(self.manager.device())?;
-        let mut usage = cudf_sys::cudf_memory_resource_usage_t::default();
+        let mut usage = cudf_sys::cudf_reservation_usage_t::default();
         error::check_status_in(
             unsafe { cudf_sys::cudf_reservation_usage(self.reservation.raw(), &mut usage) },
             "memory::stream_reservation_lease::usage",
@@ -366,7 +365,7 @@ impl StreamReservationLease {
     /// belongs to, across all of its members.
     pub fn query_domain_usage(&self) -> Result<QueryMemoryDomainUsage> {
         let _guard = DeviceGuard::new(self.manager.device())?;
-        let mut usage = cudf_sys::cudf_memory_resource_usage_t::default();
+        let mut usage = cudf_sys::cudf_query_memory_domain_usage_t::default();
         error::check_status_in(
             unsafe { cudf_sys::cudf_reservation_query_domain_usage(self.reservation.raw(), &mut usage) },
             "memory::stream_reservation_lease::query_domain_usage",

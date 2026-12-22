@@ -22,9 +22,19 @@ rapids_find_package(CUDAToolkit 12.9 REQUIRED)
 set(CUDF_INSTALL_DIR "$ENV{CUDF_INSTALL_DIR}" CACHE PATH "Canonical cuDF install prefix")
 find_path(CUDF_RUST_INCLUDE_DIR cudf_rust/error_boundary.hpp
   PATHS "${CUDF_INSTALL_DIR}/include" NO_DEFAULT_PATH)
-if(NOT CUDF_RUST_INCLUDE_DIR OR IS_SYMLINK "${CUDF_RUST_INCLUDE_DIR}/cudf_rust/error_boundary.hpp")
-  message(FATAL_ERROR "CUDF_INSTALL_DIR must provide a non-symlink cudf_rust/error_boundary.hpp")
-endif()
+# Every cuDF header this shim compiles, including those reached through
+# error_boundary.hpp. The install records them so that prebuilt discovery can
+# reject a companion cuDF prefix whose definitions differ.
+set(CUML_RUST_CUDF_HEADERS
+  error_boundary.hpp memory_resource_compat.hpp memory_resource.h error.h stream.h)
+set(CUML_RUST_CUDF_HEADER_PATHS)
+foreach(header IN LISTS CUML_RUST_CUDF_HEADERS)
+  set(path "${CUDF_RUST_INCLUDE_DIR}/cudf_rust/${header}")
+  if(NOT EXISTS "${path}" OR IS_SYMLINK "${path}")
+    message(FATAL_ERROR "CUDF_INSTALL_DIR must provide a non-symlink cudf_rust/${header}")
+  endif()
+  list(APPEND CUML_RUST_CUDF_HEADER_PATHS "${path}")
+endforeach()
 find_library(CUDF_RUST_RMM_INTEROP_LIB cudf_rust_rmm_interop
   PATHS "${CUDF_INSTALL_DIR}/lib" NO_DEFAULT_PATH REQUIRED)
 
@@ -57,6 +67,14 @@ target_link_libraries(cuml_rust PUBLIC cuml::cuml PRIVATE CUDA::cudart CUDA::cud
 target_link_options(cuml_rust PRIVATE "-Wl,--no-undefined" "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/cuml-rust.map")
 
 install(TARGETS cuml_rust LIBRARY DESTINATION "${lib_dir}")
+# Prebuilt discovery compares both directories, so a header that is no longer
+# installed must not survive in the prefix.
+install(CODE [[
+  file(REMOVE_RECURSE
+    "${CMAKE_INSTALL_PREFIX}/include/cuml_rust"
+    "${CMAKE_INSTALL_PREFIX}/share/cuml_rust/cudf_rust")
+]])
+install(FILES ${CUML_RUST_CUDF_HEADER_PATHS} DESTINATION share/cuml_rust/cudf_rust)
 install(DIRECTORY include/cuml_rust/ DESTINATION include/cuml_rust
   PATTERN "test_support.h" EXCLUDE)
 if(CUML_RUST_ENABLE_TEST_HOOKS)

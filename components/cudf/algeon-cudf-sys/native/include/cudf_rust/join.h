@@ -158,14 +158,6 @@ cudf_status_t cudf_full_join_ex(cudf_table_view_handle left_keys,
                                 cudf_table_handle* out_right,
                                 cudf_exec_options_t const* options);
 
-/// Cross join of two tables.
-/// `options` must name an explicit valid device and non-NULL stream/MR.
-/// `options->mr` must outlive the returned table.
-cudf_status_t cudf_cross_join_ex(cudf_table_view_handle left,
-                                 cudf_table_view_handle right,
-                                 cudf_table_handle* out,
-                                 cudf_exec_options_t const* options);
-
 /// Projected cross join of two selected tables with explicit row counts.
 /// `options` must name an explicit valid device and non-NULL stream/MR.
 /// `options->mr` must outlive the returned table.
@@ -582,14 +574,6 @@ cudf_status_t cudf_filtered_join_pre_build_reservation_size_ex(cudf_table_view_h
                                                                double load_factor,
                                                                size_t* out,
                                                                cudf_exec_options_t const* options);
-
-/// Return exact retained filtered-join build bytes from fixed-width schema metadata.
-cudf_status_t cudf_filtered_join_fixed_width_metadata_pre_build_reservation_size(
-  cudf_type_id_t const* build_key_types,
-  size_t build_key_count,
-  size_t build_rows,
-  double load_factor,
-  size_t* out);
 
 /// Destroy a reusable filtered-join handle under its build-time device and
 /// memory resource. Ownership is consumed on call; failure quarantines it.

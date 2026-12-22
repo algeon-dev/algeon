@@ -451,17 +451,6 @@ cudf_status_t cudf_stream_raw(cudf_stream_handle handle, void** out)
   CUDF_RUST_CATCH
 }
 
-/// Install the Algeon attempt-owned fork-stream provider.
-cudf_status_t cudf_stream_provider_install(void)
-{
-  CUDF_RUST_TRY
-  {
-    install_attempt_stream_provider();
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
 /// Register one attempt's parent stream and bounded fork stream set.
 cudf_status_t cudf_stream_provider_register_attempt(void* parent_stream,
                                                     void* const* fork_streams,

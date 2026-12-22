@@ -881,91 +881,6 @@ void write_remote_read_evidence(cudf_io_remote_parquet_read_evidence_t* out,
 }  // namespace
 
 extern "C" {
-cudf_status_t cudf_io_read_parquet_ex(char const* filepath,
-                                      char const** columns,
-                                      int32_t num_columns,
-                                      int64_t skip_rows,
-                                      int64_t num_rows,
-                                      int32_t const* row_groups,
-                                      int32_t num_row_groups,
-                                      cudf_table_handle* out,
-                                      cudf_exec_options_t const* exec_options)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = nullptr;
-  CUDF_RUST_NULL_CHECK(filepath, "filepath is null");
-  cudf_status_t const args_status = validate_parquet_reader_args(
-    columns, num_columns, skip_rows, num_rows, row_groups, num_row_groups);
-  if (args_status != CUDF_SUCCESS) { return args_status; }
-  kvikio_active_io_guard const active_io;
-  CUDF_RUST_TRY
-  {
-    auto exec                       = std::unique_ptr<cudf_exec_context>{};
-    cudf_status_t const exec_status = cudf_resolve_required_exec_options(exec_options, &exec);
-    if (exec_status != CUDF_SUCCESS) { return exec_status; }
-
-    auto source  = cudf::io::source_info(std::string(filepath));
-    auto builder = cudf::io::parquet_reader_options::builder(source);
-
-    cudf_status_t const config_status = configure_parquet_reader_builder(
-      builder, columns, num_columns, skip_rows, num_rows, row_groups, num_row_groups);
-    if (config_status != CUDF_SUCCESS) { return config_status; }
-
-    {
-      auto options         = builder.build();
-      auto [tbl, metadata] = read_parquet_bounded(options, {}, *exec);
-
-      *out = cudf_release_table_handle(std::move(tbl), cudf_capture_exec_provenance(*exec));
-    }
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_IO_CATCH
-}
-
-cudf_status_t cudf_io_read_parquet_from_host_buffer_ex(void const* host_buffer,
-                                                       size_t host_buffer_len,
-                                                       char const** columns,
-                                                       int32_t num_columns,
-                                                       int64_t skip_rows,
-                                                       int64_t num_rows,
-                                                       int32_t const* row_groups,
-                                                       int32_t num_row_groups,
-                                                       cudf_table_handle* out,
-                                                       cudf_exec_options_t const* exec_options)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out                              = nullptr;
-  cudf_status_t const buffer_status = validate_host_parquet_buffer(host_buffer, host_buffer_len);
-  if (buffer_status != CUDF_SUCCESS) { return buffer_status; }
-  cudf_status_t const args_status = validate_parquet_reader_args(
-    columns, num_columns, skip_rows, num_rows, row_groups, num_row_groups);
-  if (args_status != CUDF_SUCCESS) { return args_status; }
-  CUDF_RUST_TRY
-  {
-    auto exec                       = std::unique_ptr<cudf_exec_context>{};
-    cudf_status_t const exec_status = cudf_resolve_required_exec_options(exec_options, &exec);
-    if (exec_status != CUDF_SUCCESS) { return exec_status; }
-
-    auto bytes =
-      cudf::host_span<std::byte const>{static_cast<std::byte const*>(host_buffer), host_buffer_len};
-    auto source  = cudf::io::source_info(bytes);
-    auto builder = cudf::io::parquet_reader_options::builder(source);
-
-    cudf_status_t const config_status = configure_parquet_reader_builder(
-      builder, columns, num_columns, skip_rows, num_rows, row_groups, num_row_groups);
-    if (config_status != CUDF_SUCCESS) { return config_status; }
-
-    {
-      auto options         = builder.build();
-      auto [tbl, metadata] = read_parquet_bounded(options, {}, *exec);
-
-      *out = cudf_release_table_handle(std::move(tbl), cudf_capture_exec_provenance(*exec));
-    }
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_IO_CATCH
-}
-
 cudf_status_t cudf_io_write_parquet_ex(cudf_table_view_handle table,
                                        char const* filepath,
                                        char const** column_names,
@@ -1022,69 +937,6 @@ cudf_status_t cudf_io_write_parquet_ex(cudf_table_view_handle table,
     {
       cudf::io::write_parquet(options, exec->stream);
     }
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_IO_CATCH
-}
-
-cudf_status_t cudf_io_read_parquet_with_metadata_ex(char const* filepath,
-                                                    char const** columns,
-                                                    int32_t num_columns,
-                                                    int64_t skip_rows,
-                                                    int64_t num_rows,
-                                                    int32_t const* row_groups,
-                                                    int32_t num_row_groups,
-                                                    cudf_table_handle* out_table,
-                                                    char*** out_names,
-                                                    int32_t* out_num_names,
-                                                    cudf_exec_options_t const* exec_options)
-{
-  CUDF_RUST_NULL_CHECK(out_table, "out_table is null");
-  *out_table = nullptr;
-  CUDF_RUST_NULL_CHECK(out_names, "out_names is null");
-  *out_names = nullptr;
-  CUDF_RUST_NULL_CHECK(out_num_names, "out_num_names is null");
-  *out_num_names = 0;
-  CUDF_RUST_NULL_CHECK(filepath, "filepath is null");
-  cudf_status_t const args_status = validate_parquet_reader_args(
-    columns, num_columns, skip_rows, num_rows, row_groups, num_row_groups);
-  if (args_status != CUDF_SUCCESS) { return args_status; }
-  kvikio_active_io_guard const active_io;
-  CUDF_RUST_TRY
-  {
-    auto exec                       = std::unique_ptr<cudf_exec_context>{};
-    cudf_status_t const exec_status = cudf_resolve_required_exec_options(exec_options, &exec);
-    if (exec_status != CUDF_SUCCESS) { return exec_status; }
-
-    auto source  = cudf::io::source_info(std::string(filepath));
-    auto builder = cudf::io::parquet_reader_options::builder(source);
-
-    cudf_status_t const config_status = configure_parquet_reader_builder(
-      builder, columns, num_columns, skip_rows, num_rows, row_groups, num_row_groups);
-    if (config_status != CUDF_SUCCESS) { return config_status; }
-
-    cudf::io::table_with_metadata result;
-    {
-      auto options = builder.build();
-      result       = read_parquet_bounded(options, {}, *exec);
-    }
-
-    auto const fault = cudf::rust::test_support::take_io_metadata_fault();
-    if (fault != 0) {
-      cudf_status_t const fault_status =
-        cudf::rust::test_support::apply_io_metadata_fault(fault, out_names, out_num_names);
-      if (fault_status != CUDF_SUCCESS) { return fault_status; }
-      *out_table =
-        cudf_release_table_handle(std::move(result.tbl), cudf_capture_exec_provenance(*exec));
-      return CUDF_SUCCESS;
-    }
-
-    char** names = copy_schema_names(result.metadata, out_num_names);
-    if (*out_num_names > 0 && names == nullptr) { return CUDF_ERROR_OUT_OF_MEMORY; }
-
-    *out_table =
-      cudf_release_table_handle(std::move(result.tbl), cudf_capture_exec_provenance(*exec));
-    *out_names = names;
     return CUDF_SUCCESS;
   }
   CUDF_RUST_IO_CATCH
@@ -1858,39 +1710,6 @@ cudf_status_t cudf_io_parquet_footer_destroy(cudf_io_parquet_footer_handle handl
   } catch (...) {
     return cudf_translate_cleanup_exception_noexcept();
   }
-}
-
-cudf_status_t cudf_io_probe_path_datasource(const char* filepath,
-                                            int64_t preferred_read_size,
-                                            cudf_io_datasource_probe_result_t* out)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  out->can_open              = 0;
-  out->supports_device_read  = 0;
-  out->device_read_preferred = 0;
-  out->size_bytes            = -1;
-  CUDF_RUST_NULL_CHECK(filepath, "filepath is null");
-  if (preferred_read_size < -1) {
-    set_error("preferred_read_size must be >= -1");
-    return CUDF_ERROR_INVALID_OPERATION;
-  }
-  kvikio_active_io_guard const active_io;
-  CUDF_RUST_TRY
-  {
-    auto source               = cudf::io::datasource::create(std::string(filepath));
-    out->can_open             = 1;
-    out->supports_device_read = source->supports_device_read() ? 1 : 0;
-    if (preferred_read_size >= 0) {
-      out->device_read_preferred =
-        source->is_device_read_preferred(static_cast<size_t>(preferred_read_size)) ? 1 : 0;
-    }
-    auto const source_size = source->size();
-    out->size_bytes        = source_size > static_cast<size_t>(std::numeric_limits<int64_t>::max())
-                               ? std::numeric_limits<int64_t>::max()
-                               : static_cast<int64_t>(source_size);
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_IO_CATCH
 }
 
 cudf_status_t cudf_io_probe_remote_parquet_datasource(

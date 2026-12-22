@@ -69,52 +69,6 @@ cudf_status_t to_null_order_vec(cudf_null_order_t const *orders, int32_t n,
   return CUDF_SUCCESS;
 }
 
-cudf_status_t is_sorted_impl(cudf_table_view_handle input,
-                             cudf_order_t const *column_order,
-                             cudf_null_order_t const *null_precedence,
-                             int32_t num_keys, int32_t *out,
-                             cudf_exec_options_t const *options) {
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = 0;
-  CUDF_RUST_NULL_CHECK(input, "input is null");
-  if (num_keys < 0) {
-    set_error("num_keys must be >= 0");
-    return CUDF_ERROR_INVALID_OPERATION;
-  }
-  CUDF_RUST_TRY {
-    auto exec = std::unique_ptr<cudf_exec_context>{};
-    cudf_status_t const exec_status =
-        cudf_resolve_required_exec_options(options, &exec);
-    if (exec_status != CUDF_SUCCESS) {
-      return exec_status;
-    }
-
-    auto *view = reinterpret_cast<cudf::table_view *>(input);
-
-    std::vector<cudf::order> orders;
-    std::vector<cudf::null_order> null_orders;
-    if (column_order != nullptr && num_keys > 0) {
-      cudf_status_t status = to_order_vec(column_order, num_keys, &orders);
-      if (status != CUDF_SUCCESS) {
-        return status;
-      }
-    }
-    if (null_precedence != nullptr && num_keys > 0) {
-      cudf_status_t status =
-          to_null_order_vec(null_precedence, num_keys, &null_orders);
-      if (status != CUDF_SUCCESS) {
-        return status;
-      }
-    }
-
-    {
-      *out = cudf::is_sorted(*view, orders, null_orders, exec->stream) ? 1 : 0;
-    }
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
 std::unique_ptr<cudf::column> constant_bool_column(cudf::size_type rows,
                                                    bool value,
                                                    cuda::stream_ref stream,
@@ -508,15 +462,6 @@ cudf_status_t cudf_sorted_order_ex(cudf_table_view_handle input,
     return CUDF_SUCCESS;
   }
   CUDF_RUST_CATCH
-}
-
-cudf_status_t cudf_is_sorted_ex(cudf_table_view_handle input,
-                                cudf_order_t const *column_order,
-                                cudf_null_order_t const *null_precedence,
-                                int32_t num_keys, int32_t *out,
-                                cudf_exec_options_t const *options) {
-  return is_sorted_impl(input, column_order, null_precedence, num_keys, out,
-                        options);
 }
 
 cudf_status_t cudf_top_k_with_ties_mask_ex(cudf_column_view_handle input,

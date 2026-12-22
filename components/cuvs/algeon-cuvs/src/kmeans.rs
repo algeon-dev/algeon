@@ -205,20 +205,17 @@ impl<T: KMeansElement> KMeansModel<T> {
             let mut params_handle = create_params(&params, operation)?;
             let mut data_tensor = DlpackTensor::from_const(data.as_tensor());
             let mut centroids_tensor = DlpackTensor::from_mut(&mut centroids_view);
-            let call_result = unsafe {
-                check_cuvs(
-                    cuvs_sys::cuvsKMeansFit(
-                        native,
-                        params_handle.as_ptr(),
-                        data_tensor.as_mut_ptr(),
-                        ptr::null_mut(),
-                        centroids_tensor.as_mut_ptr(),
-                        &mut inertia,
-                        &mut n_iter,
-                    ),
-                    operation,
+            let call_result = check_cuvs(operation, || unsafe {
+                cuvs_sys::cuvsKMeansFit(
+                    native,
+                    params_handle.as_ptr(),
+                    data_tensor.as_mut_ptr(),
+                    ptr::null_mut(),
+                    centroids_tensor.as_mut_ptr(),
+                    &mut inertia,
+                    &mut n_iter,
                 )
-            };
+            });
             finish_params_call(call_result, params_handle.close(operation))
         })?;
         if !inertia.is_finite() || inertia < 0.0 {
@@ -269,21 +266,18 @@ impl<T: KMeansElement> KMeansModel<T> {
             let mut data_tensor = DlpackTensor::from_const(data.as_tensor());
             let mut centroids_tensor = DlpackTensor::from_const(centroids_view.as_tensor());
             let mut labels_tensor = DlpackTensor::from_mut(&mut labels_view);
-            let call_result = unsafe {
-                check_cuvs(
-                    cuvs_sys::cuvsKMeansPredict(
-                        native,
-                        params_handle.as_ptr(),
-                        data_tensor.as_mut_ptr(),
-                        ptr::null_mut(),
-                        centroids_tensor.as_mut_ptr(),
-                        labels_tensor.as_mut_ptr(),
-                        false,
-                        &mut inertia,
-                    ),
-                    operation,
+            let call_result = check_cuvs(operation, || unsafe {
+                cuvs_sys::cuvsKMeansPredict(
+                    native,
+                    params_handle.as_ptr(),
+                    data_tensor.as_mut_ptr(),
+                    ptr::null_mut(),
+                    centroids_tensor.as_mut_ptr(),
+                    labels_tensor.as_mut_ptr(),
+                    false,
+                    &mut inertia,
                 )
-            };
+            });
             finish_params_call(call_result, params_handle.close(operation))
         })?;
         if !inertia.is_finite() || inertia < 0.0 {

@@ -112,9 +112,8 @@ impl BorrowedMemoryResource<'_> {
 
 /// Typed builder for `cudf_exec_options_t`.
 ///
-/// Null stream / memory-resource fields preserve cuDF defaults for permissive
-/// `_ex` calls. Strict `_ex` calls require an explicit device, stream, and
-/// memory resource. If an explicit memory resource is attached, it must outlive
+/// Production `_ex` calls require an explicit device, stream, and memory
+/// resource and reject a partial context. If an explicit memory resource is attached, it must outlive
 /// any outputs allocated through the `_ex` call that consumes this context.
 #[derive(Debug, Clone, Copy)]
 pub struct ExecutionContext<'a> {

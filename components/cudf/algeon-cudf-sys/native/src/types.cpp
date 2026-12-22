@@ -44,34 +44,6 @@ cudf_status_t cudf_data_type_destroy(cudf_data_type_handle handle)
   }
 }
 
-cudf_status_t cudf_data_type_id(cudf_data_type_handle handle, cudf_type_id_t* out)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = CUDF_TYPE_EMPTY;
-  CUDF_RUST_NULL_CHECK(handle, "handle is null");
-  CUDF_RUST_TRY
-  {
-    auto* dt = reinterpret_cast<cudf::data_type*>(handle);
-    *out     = static_cast<cudf_type_id_t>(dt->id());
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
-cudf_status_t cudf_data_type_scale(cudf_data_type_handle handle, int32_t* out)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = 0;
-  CUDF_RUST_NULL_CHECK(handle, "handle is null");
-  CUDF_RUST_TRY
-  {
-    auto* dt = reinterpret_cast<cudf::data_type*>(handle);
-    *out     = dt->scale();
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
 cudf_status_t cudf_type_size(cudf_type_id_t type_id, int32_t* out)
 {
   CUDF_RUST_NULL_CHECK(out, "out is null");

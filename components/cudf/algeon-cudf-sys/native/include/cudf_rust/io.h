@@ -98,61 +98,16 @@ cudf_status_t cudf_io_read_parquet_footer_from_bytes(char const* filepath,
 /// `cudf_io_read_parquet_footer_from_bytes`. NULL is a no-op.
 cudf_status_t cudf_io_parquet_footer_destroy(cudf_io_parquet_footer_handle handle);
 
-/// Read a Parquet file into a table. `columns` is an optional array of
-/// null-terminated column name strings (pass NULL to read all columns).
-/// `num_columns` is the length of the `columns` array.
+/// Read a Parquet file, returning the table and column names, with an optional
+/// libcudf AST reader predicate.
 ///
-/// `row_groups` is an optional array of zero-based row group indices to read
-/// (for the single source file). Pass NULL with `num_row_groups` = 0 to read
-/// all row groups. Cannot be combined with `skip_rows > 0` or `num_rows >= 0`.
-///
-/// Preconditions:
-/// - `filepath` must be non-NULL
-/// - `num_columns` must be >= 0
-/// - if `num_columns > 0`, `columns` must be non-NULL
-/// - `skip_rows` must be >= 0
-/// - `num_rows` must be >= -1 (`-1` means read all remaining rows)
-/// - if `num_row_groups > 0`, `row_groups` must be non-NULL
-/// - if `num_row_groups > 0`, `skip_rows` must be 0 and `num_rows` must be -1
-///
-/// `exec_options` must name an explicit valid device and non-NULL stream/MR.
-/// `exec_options->mr` must outlive the returned table.
-cudf_status_t cudf_io_read_parquet_ex(char const* filepath,
-                                      char const** columns,
-                                      int32_t num_columns,
-                                      int64_t skip_rows,
-                                      int64_t num_rows,
-                                      int32_t const* row_groups,
-                                      int32_t num_row_groups,
-                                      cudf_table_handle* out,
-                                      cudf_exec_options_t const* exec_options);
-
-/// Read a Parquet payload borrowed from host memory into a table.
-///
-/// `host_buffer` is borrowed only for the duration of this call. The returned
-/// table must not retain a pointer into the host buffer.
-///
-/// `host_buffer` must be non-NULL and `host_buffer_len` must be > 0.
-/// `columns`, `skip_rows`, `num_rows`, `row_groups`, and `exec_options` have
-/// the same contract as `cudf_io_read_parquet_ex`.
-cudf_status_t cudf_io_read_parquet_from_host_buffer_ex(void const* host_buffer,
-                                                       size_t host_buffer_len,
-                                                       char const** columns,
-                                                       int32_t num_columns,
-                                                       int64_t skip_rows,
-                                                       int64_t num_rows,
-                                                       int32_t const* row_groups,
-                                                       int32_t num_row_groups,
-                                                       cudf_table_handle* out,
-                                                       cudf_exec_options_t const* exec_options);
-
-/// Read a Parquet file, returning the table and column names.
-/// `out_names` is populated with `out_num_names` null-terminated strings.
-/// When `out_num_names` is zero, `*out_names` is NULL.
+/// `columns` is an optional array of `num_columns` null-terminated column names
+/// (pass NULL to read all columns). `row_groups` is an optional array of
+/// zero-based row group indices (pass NULL with `num_row_groups` = 0 to read
+/// all row groups). `out_names` is populated with `out_num_names`
+/// null-terminated strings; when `out_num_names` is zero, `*out_names` is NULL.
 /// The caller must free the names with `cudf_io_free_column_names()`.
 ///
-/// `row_groups` and `num_row_groups` have the same semantics as `cudf_io_read_parquet_ex`.
-///
 /// Preconditions:
 /// - `filepath` must be non-NULL
 /// - `num_columns` must be >= 0
@@ -161,22 +116,6 @@ cudf_status_t cudf_io_read_parquet_from_host_buffer_ex(void const* host_buffer,
 /// - `num_rows` must be >= -1 (`-1` means read all remaining rows)
 /// - if `num_row_groups > 0`, `row_groups` must be non-NULL
 /// - if `num_row_groups > 0`, `skip_rows` must be 0 and `num_rows` must be -1
-///
-/// `exec_options` must name an explicit valid device and non-NULL stream/MR.
-/// `exec_options->mr` must outlive the returned table.
-cudf_status_t cudf_io_read_parquet_with_metadata_ex(char const* filepath,
-                                                    char const** columns,
-                                                    int32_t num_columns,
-                                                    int64_t skip_rows,
-                                                    int64_t num_rows,
-                                                    int32_t const* row_groups,
-                                                    int32_t num_row_groups,
-                                                    cudf_table_handle* out_table,
-                                                    char*** out_names,
-                                                    int32_t* out_num_names,
-                                                    cudf_exec_options_t const* exec_options);
-
-/// Read Parquet with metadata and an optional libcudf AST reader predicate.
 ///
 /// `predicate` may be NULL. When non-NULL, it must outlive this call.
 /// `footer` may be NULL, in which case the reader reads and parses the file's
@@ -344,13 +283,6 @@ cudf_status_t cudf_io_kvikio_process_config(cudf_io_kvikio_process_config_t* out
 /// Repeated idle calls are safe and report zero cleared bytes after the first.
 cudf_status_t cudf_io_kvikio_drain_bounce_buffer_pools(uint64_t* out_cleared_bytes,
                                                        uint64_t* out_active_io);
-
-/// Opens a path datasource and reports datasource-level read capability without
-/// launching a Parquet decode. `preferred_read_size` controls the
-/// `is_device_read_preferred` query; pass -1 when no size is known.
-cudf_status_t cudf_io_probe_path_datasource(char const* filepath,
-                                            int64_t preferred_read_size,
-                                            cudf_io_datasource_probe_result_t* out);
 
 /// Opens a scoped remote datasource and reports datasource-level read
 /// capability without launching a Parquet decode. This may contact the remote

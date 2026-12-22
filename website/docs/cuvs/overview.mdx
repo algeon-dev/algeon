@@ -72,8 +72,10 @@ To run a `cuvs_*` call:
    The Flight SQL server registers cuVS in every session.
 3. Install a `GpuBackend` to manage query admission and memory.
 
-If a cuVS allocation exceeds the query's memory grant, the call returns a
-typed allocation error. cuVS inputs cannot spill to host memory.
+If a cuVS allocation exceeds the query's memory limit, the query fails with
+`QueryMemoryLimitExceeded`. An allocation that fails on a thread cuVS started
+itself is reported as `DeviceAllocationFailed`, because its cause is not
+recorded. cuVS inputs cannot spill to host memory.
 
 Indexes, KMeans models, PCA transforms and result rows last for one execution.
 The server's source and graph caches do not store them. See

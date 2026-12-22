@@ -62,17 +62,9 @@ unsafe extern "C" {
         out: *mut *mut c_void,
         options: *const cudf_sys::cudf_exec_options_t,
     ) -> i32;
-    #[link_name = "cudf_scatter_ex"]
-    pub(crate) fn cudf_scatter_raw(
-        source: *mut c_void,
-        scatter_map: *mut c_void,
-        target: *mut c_void,
-        out: *mut *mut c_void,
-        options: *const cudf_sys::cudf_exec_options_t,
-    ) -> i32;
     #[link_name = "cudf_aggregation_create_count"]
     pub(crate) fn cudf_aggregation_create_count_raw(null_policy: i32, out: *mut *mut c_void) -> i32;
-    #[link_name = "cudf_groupby_aggregate_ex"]
+    #[link_name = "cudf_groupby_aggregate_with_keys_are_sorted_ex"]
     pub(crate) fn cudf_groupby_aggregate_raw(
         keys: *mut c_void,
         values: *const *mut c_void,
@@ -81,6 +73,7 @@ unsafe extern "C" {
         num_requests: i32,
         num_aggregations: i32,
         keys_null_policy: i32,
+        keys_are_sorted: i32,
         out_keys: *mut *mut c_void,
         out_values: *mut *mut *mut c_void,
         out_total_columns: *mut i32,
@@ -415,15 +408,6 @@ unsafe extern "C" {
         out: *mut *mut c_void,
         options: *const cudf_sys::cudf_exec_options_t,
     ) -> i32;
-    #[link_name = "cudf_binary_operation_sv_ex"]
-    pub(crate) fn cudf_binary_operation_sv_raw(
-        lhs: *mut c_void,
-        rhs: *mut c_void,
-        op: i32,
-        output_type: *mut c_void,
-        out: *mut *mut c_void,
-        options: *const cudf_sys::cudf_exec_options_t,
-    ) -> i32;
 }
 
 pub(crate) fn make_i32_column(data: &[i32]) -> Column {
@@ -687,45 +671,6 @@ pub(crate) fn make_i32_data_type() -> DataType {
     assert_eq!(st, cudf_sys::CUDF_SUCCESS);
     assert!(!out.is_null());
     out
-}
-
-pub(crate) fn make_dictionary_i32_column(data: &[i32]) -> Column {
-    let col = make_i32_column(data);
-    let view = make_column_view(col);
-    let stream = OwnedStream::new();
-    let mr = make_stats_memory_resource();
-    let borrowed_stream = stream.borrowed();
-    let borrowed_mr = mr.borrowed();
-    let exec = required_exec_options(&borrowed_stream, &borrowed_mr);
-    let mut out: Column = ptr::null_mut();
-    let st = unsafe { cudf_sys::cudf_dictionary_encode_ex(view, cudf_sys::CUDF_TYPE_INT32, &mut out, &exec) };
-    assert_eq!(st, cudf_sys::CUDF_SUCCESS);
-    assert!(!out.is_null());
-    stream.synchronize();
-    unsafe {
-        cudf_sys::cudf_column_view_destroy(view);
-        cudf_sys::cudf_column_destroy(col);
-    }
-    out
-}
-
-pub(crate) fn decode_dictionary_i32_column(dict_col: Column, expected_len: usize) -> Vec<i32> {
-    let dict_view = make_column_view(dict_col);
-    let stream = OwnedStream::new();
-    let mr = make_stats_memory_resource();
-    let borrowed_stream = stream.borrowed();
-    let borrowed_mr = mr.borrowed();
-    let exec = required_exec_options(&borrowed_stream, &borrowed_mr);
-    let mut decoded: Column = ptr::null_mut();
-    let st = unsafe { cudf_sys::cudf_dictionary_decode_ex(dict_view, &mut decoded, &exec) };
-    assert_eq!(st, cudf_sys::CUDF_SUCCESS);
-    assert!(!decoded.is_null());
-    stream.synchronize();
-    unsafe { cudf_sys::cudf_column_view_destroy(dict_view) };
-
-    let data = read_i32_column_data(decoded, expected_len);
-    unsafe { cudf_sys::cudf_column_destroy(decoded) };
-    data
 }
 
 pub(crate) fn make_sliced_column_view(col: Column, offset: usize, len: usize) -> ColumnView {

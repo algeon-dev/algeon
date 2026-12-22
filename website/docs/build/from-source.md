@@ -147,7 +147,10 @@ The script drives `components/cudf/cudf`, keeps its CMake cache under
 `target/native/cudf-install`, and completes the exported RMM dependency
 closure (`rapids_logger`, `nvtx3`, `spdlog`) that cuVS and cuGraph
 need. It then builds and installs the production Rust shim and its crate-version
-marker into the same prefix. After the script finishes, these paths exist:
+marker into the same prefix. The cuDF and cuML crates also compare the installed
+shim headers with their own and reject a prefix whose headers differ, so rebuild
+cuML after the cuDF shim headers it was compiled with change. After the script
+finishes, these paths exist:
 
 ```bash
 ls "$ALGEON_ROOT"/target/native/cudf-install/lib/libcudf.so \

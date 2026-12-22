@@ -93,16 +93,13 @@ impl<T: IvfElement> IvfFlatIndex<T> {
                 (*config_ptr).kmeans_trainset_fraction = params.kmeans_trainset_fraction;
             }
             let mut raw = ptr::null_mut();
-            unsafe { check_cuvs(cuvs_sys::cuvsIvfFlatIndexCreate(&mut raw), operation)? };
+            check_cuvs(operation, || unsafe { cuvs_sys::cuvsIvfFlatIndexCreate(&mut raw) })?;
             let raw =
                 NonNull::new(raw).ok_or_else(|| invalid_state(operation, "cuVS returned a null IVF-Flat index"))?;
             let mut tensor = DlpackTensor::from_const(dataset.as_tensor());
-            let built = unsafe {
-                check_cuvs(
-                    cuvs_sys::cuvsIvfFlatBuild(native, config.as_ptr(), tensor.as_mut_ptr(), raw.as_ptr()),
-                    operation,
-                )
-            };
+            let built = check_cuvs(operation, || unsafe {
+                cuvs_sys::cuvsIvfFlatBuild(native, config.as_ptr(), tensor.as_mut_ptr(), raw.as_ptr())
+            });
             let closed = config.close(operation);
             if let Err(error) = built.and(closed) {
                 unsafe {
@@ -178,20 +175,17 @@ impl<T: IvfElement> IvfFlatIndex<T> {
             let mut neighbor = DlpackTensor::from_mut(&mut neighbors_view);
             let mut distance = DlpackTensor::from_mut(&mut distances_view);
             let filter = cuvs_sys::cuvsFilter { addr: 0, type_: cuvs_sys::cuvsFilterType::NO_FILTER };
-            let result = unsafe {
-                check_cuvs(
-                    cuvs_sys::cuvsIvfFlatSearch(
-                        native,
-                        config.as_ptr(),
-                        raw.as_ptr(),
-                        query.as_mut_ptr(),
-                        neighbor.as_mut_ptr(),
-                        distance.as_mut_ptr(),
-                        filter,
-                    ),
-                    operation,
+            let result = check_cuvs(operation, || unsafe {
+                cuvs_sys::cuvsIvfFlatSearch(
+                    native,
+                    config.as_ptr(),
+                    raw.as_ptr(),
+                    query.as_mut_ptr(),
+                    neighbor.as_mut_ptr(),
+                    distance.as_mut_ptr(),
+                    filter,
                 )
-            };
+            });
             result.and(config.close(operation))
         })?;
         let indexed_rows =
@@ -220,8 +214,8 @@ impl<T: IvfElement> IvfFlatIndex<T> {
 
     fn close_inner(&mut self, operation: &'static str) -> Result<()> {
         let Some(raw) = self.raw.take() else { return Ok(()) };
-        let result = self.resources.with_native(operation, |_| unsafe {
-            check_cuvs(cuvs_sys::cuvsIvfFlatIndexDestroy(raw.as_ptr()), operation)
+        let result = self.resources.with_native(operation, |_| {
+            check_cuvs(operation, || unsafe { cuvs_sys::cuvsIvfFlatIndexDestroy(raw.as_ptr()) })
         });
         if result.is_err() {
             self.raw = Some(raw);

@@ -98,11 +98,11 @@ query_domain_resource::query_domain_resource(
 {
 }
 
-[[nodiscard]] cudf_memory_resource_usage_t query_domain_resource::usage(
+[[nodiscard]] cudf_query_memory_domain_usage_t query_domain_resource::usage(
   bool active, std::size_t active_members) const
 {
-  cudf_memory_resource_usage_t out{};
-  fill_usage(out,
+  cudf_query_memory_domain_usage_t out{};
+  fill_usage(out.resource,
              grant_bytes_.load(std::memory_order_relaxed),
              current_bytes_.load(std::memory_order_relaxed),
              peak_bytes_.load(std::memory_order_relaxed),
@@ -114,10 +114,10 @@ query_domain_resource::query_domain_resource(
              peak_allocations_.load(std::memory_order_relaxed),
              failed_allocation_count_.load(std::memory_order_relaxed),
              largest_failed_allocation_bytes_.load(std::memory_order_relaxed));
-  out.reserved[0] = domain_id_;
-  out.reserved[1] = active ? 1 : 0;
-  out.reserved[2] = active_members;
-  out.reserved[3] = requested_ceiling_bytes_;
+  out.domain_id      = domain_id_;
+  out.active         = active ? 1 : 0;
+  out.active_members = active_members;
+  out.ceiling_bytes  = requested_ceiling_bytes_;
   return out;
 }
 
@@ -131,11 +131,11 @@ query_domain_resource::query_domain_resource(
   return grant - current;
 }
 
-[[nodiscard]] cudf_memory_resource_usage_t query_domain_resource::member_usage(
+[[nodiscard]] cudf_reservation_usage_t query_domain_resource::member_usage(
   std::shared_ptr<query_domain_member_counters> const& member, bool attached) const
 {
-  cudf_memory_resource_usage_t out{};
-  fill_usage(out,
+  cudf_reservation_usage_t out{};
+  fill_usage(out.resource,
              member->allocation_limit.load(std::memory_order_relaxed),
              member->current_bytes.load(std::memory_order_relaxed),
              member->peak_bytes.load(std::memory_order_relaxed),
@@ -147,10 +147,12 @@ query_domain_resource::query_domain_resource(
              member->peak_allocations.load(std::memory_order_relaxed),
              member->failed_allocation_count.load(std::memory_order_relaxed),
              member->largest_failed_allocation_bytes.load(std::memory_order_relaxed));
-  out.reserved[0] = member->id;
-  out.reserved[1] = attached ? 1 : 0;
-  out.reserved[2] = member->direct_total_allocations.load(std::memory_order_relaxed);
-  out.reserved[3] = member->routed_total_allocations.load(std::memory_order_relaxed);
+  out.reservation_id = member->id;
+  out.attached       = attached ? 1 : 0;
+  out.direct_total_allocations =
+    member->direct_total_allocations.load(std::memory_order_relaxed);
+  out.routed_total_allocations =
+    member->routed_total_allocations.load(std::memory_order_relaxed);
   return out;
 }
 
@@ -777,7 +779,7 @@ reservation_aware_resource_adaptor::live_query_domain_allocations(
   return query_domain_allocations_->live_for_domain(state);
 }
 
-cudf_memory_resource_usage_t reservation_aware_resource_adaptor::query_domain_usage(
+cudf_query_memory_domain_usage_t reservation_aware_resource_adaptor::query_domain_usage(
   std::shared_ptr<query_domain_state> const& state)
 {
   std::shared_lock lock{query_domain_mutex_};
@@ -794,7 +796,7 @@ cudf_memory_resource_usage_t reservation_aware_resource_adaptor::query_domain_us
     [domain_id](auto const& entry) { return entry.second->id == domain_id; }));
 }
 
-cudf_memory_resource_usage_t reservation_aware_resource_adaptor::query_domain_member_usage(
+cudf_reservation_usage_t reservation_aware_resource_adaptor::query_domain_member_usage(
   std::shared_ptr<query_domain_member_state> const& state)
 {
   std::shared_lock lock{query_domain_mutex_};
@@ -1055,7 +1057,7 @@ cudf_status_t cudf_query_memory_domain_attach_raw_stream(cudf_query_memory_domai
 }
 
 cudf_status_t cudf_query_memory_domain_usage(cudf_query_memory_domain_handle domain,
-                                             cudf_memory_resource_usage_t* out)
+                                             cudf_query_memory_domain_usage_t* out)
 {
   CUDF_RUST_NULL_CHECK(out, "out is null");
   *out = {};
@@ -1146,8 +1148,7 @@ cudf_status_t cudf_query_memory_domain_live_allocations(
                        ptr,
                        record.bytes,
                        record.aligned_bytes,
-                       record.alignment,
-                       {0, 0}};
+                       record.alignment};
     }
     return CUDF_SUCCESS;
   }

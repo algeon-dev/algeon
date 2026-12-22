@@ -14,11 +14,6 @@ typedef struct cudf_memory_manager_handle_state* cudf_memory_manager_handle;
 /// explicit memory resource without replacing the device's current resource.
 typedef struct cudf_current_resource_route_handle_state* cudf_current_resource_route_handle;
 
-// allocation_limit_bytes consumes the first reserved slot from the original
-// version of this ABI. Keep the complete options record at 72 bytes so callers
-// compiled against the original four-slot layout remain binary-compatible.
-enum { CUDF_MEMORY_MANAGER_OPTIONS_RESERVED_SLOTS = 3 };
-
 typedef enum {
   CUDF_MEMORY_MANAGER_BASE_CUDA_ASYNC = 0,
   CUDF_MEMORY_MANAGER_BASE_POOL       = 1,
@@ -34,13 +29,11 @@ typedef struct {
   uint64_t release_threshold_bytes;
   /// Optional manager-wide live-allocation limit. Zero means unbounded.
   uint64_t allocation_limit_bytes;
-  uint64_t reserved[CUDF_MEMORY_MANAGER_OPTIONS_RESERVED_SLOTS];
 } cudf_memory_manager_options_t;
 
 typedef struct {
   uint8_t owner_fingerprint[16];
   uint32_t callback_version;
-  uint32_t reserved_padding;
   uint8_t partition_fingerprint[16];
 } cudf_memory_manager_installation_identity_t;
 
@@ -91,11 +84,9 @@ typedef struct {
   cudf_memory_manager_installation_status_t status;
   cudf_memory_manager_installation_retry_t retry;
   cudf_memory_manager_installation_cause_t cause;
-  uint32_t reserved_padding;
   uint64_t installation_generation;
   cudf_memory_manager_options_t effective_options;
   cudf_memory_manager_installation_identity_t identity;
-  uint64_t reserved[3];
 } cudf_memory_manager_installation_record_t;
 
 cudf_status_t cudf_memory_manager_for_device(int32_t device, cudf_memory_manager_handle* out);
@@ -115,13 +106,6 @@ cudf_status_t cudf_memory_manager_install(
   cudf_memory_manager_installation_record_t* installation);
 cudf_status_t cudf_memory_manager_installation_record(
   int32_t device, cudf_memory_manager_installation_record_t* out);
-cudf_status_t cudf_memory_manager_failure_callback_state(int32_t device,
-                                                         int32_t* exists,
-                                                         int32_t* failure_callback_installed);
-cudf_status_t cudf_memory_manager_installation_state(int32_t device,
-                                                     int32_t* exists,
-                                                     int32_t* failure_callback_installed,
-                                                     int32_t* current_resource_installed);
 cudf_status_t cudf_memory_manager_options_for_device(int32_t device,
                                                      int32_t* exists,
                                                      cudf_memory_manager_options_t* out);

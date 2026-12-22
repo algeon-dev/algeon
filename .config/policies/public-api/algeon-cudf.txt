@@ -415,6 +415,7 @@ pub fn cudf::core::error::classify_cudf_error(&cudf::core::error::Error) -> cudf
 pub fn cudf::core::error::find_cudf_error_in_chain<'a>(&'a (dyn core::error::Error + 'static)) -> core::option::Option<&'a cudf::core::error::Error>
 pub const fn cudf::core::error::kind_for_code(cudf::core::error::code::ErrorCode) -> cudf::core::error::code::ErrorKind
 pub const fn cudf::core::error::status_for_code(cudf::core::error::code::ErrorCode) -> cudf::core::error::code::ErrorStatus
+pub fn cudf::core::error::with_allocation_failure_record<T>(impl core::ops::function::FnOnce() -> T) -> (T, core::option::Option<cudf::CudfErrorDetail>)
 pub type cudf::core::error::Result<T> = core::result::Result<T, cudf::core::error::Error>
 pub mod cudf::core::memory
 pub enum cudf::core::memory::AllocatorEventAction
@@ -659,8 +660,8 @@ pub cudf::core::memory::QueryMemoryDomainUsage::peak_allocations: u64
 pub cudf::core::memory::QueryMemoryDomainUsage::peak_bytes: u64
 pub cudf::core::memory::QueryMemoryDomainUsage::total_allocations: u64
 pub cudf::core::memory::QueryMemoryDomainUsage::total_bytes: u64
-impl core::convert::From<cudf_sys::bindings::cudf_memory_resource_usage_t> for cudf::QueryMemoryDomainUsage
-pub fn cudf::QueryMemoryDomainUsage::from(cudf_sys::bindings::cudf_memory_resource_usage_t) -> Self
+impl core::convert::From<cudf_sys::bindings::cudf_query_memory_domain_usage_t> for cudf::QueryMemoryDomainUsage
+pub fn cudf::QueryMemoryDomainUsage::from(cudf_sys::bindings::cudf_query_memory_domain_usage_t) -> Self
 pub struct cudf::core::memory::RawCurrentResourceRouteLease
 impl core::ops::drop::Drop for cudf::RawCurrentResourceRouteLease
 pub fn cudf::RawCurrentResourceRouteLease::drop(&mut self)
@@ -687,8 +688,8 @@ pub cudf::core::memory::ReservationUsage::total_allocations: u64
 pub cudf::core::memory::ReservationUsage::total_bytes: u64
 impl core::convert::From<cudf::ReservationUsage> for cudf::DeviceMemoryResourceUsage
 pub fn cudf::DeviceMemoryResourceUsage::from(cudf::ReservationUsage) -> Self
-impl core::convert::From<cudf_sys::bindings::cudf_memory_resource_usage_t> for cudf::ReservationUsage
-pub fn cudf::ReservationUsage::from(cudf_sys::bindings::cudf_memory_resource_usage_t) -> Self
+impl core::convert::From<cudf_sys::bindings::cudf_reservation_usage_t> for cudf::ReservationUsage
+pub fn cudf::ReservationUsage::from(cudf_sys::bindings::cudf_reservation_usage_t) -> Self
 pub struct cudf::core::memory::StreamReservationLease
 impl cudf::StreamReservationLease
 pub unsafe fn cudf::StreamReservationLease::attach_sibling_raw_stream(&self, *mut core::ffi::c_void, u64, usize) -> cudf::core::error::Result<cudf::RawStreamReservationLease>
@@ -5781,8 +5782,8 @@ pub cudf::QueryMemoryDomainUsage::peak_allocations: u64
 pub cudf::QueryMemoryDomainUsage::peak_bytes: u64
 pub cudf::QueryMemoryDomainUsage::total_allocations: u64
 pub cudf::QueryMemoryDomainUsage::total_bytes: u64
-impl core::convert::From<cudf_sys::bindings::cudf_memory_resource_usage_t> for cudf::QueryMemoryDomainUsage
-pub fn cudf::QueryMemoryDomainUsage::from(cudf_sys::bindings::cudf_memory_resource_usage_t) -> Self
+impl core::convert::From<cudf_sys::bindings::cudf_query_memory_domain_usage_t> for cudf::QueryMemoryDomainUsage
+pub fn cudf::QueryMemoryDomainUsage::from(cudf_sys::bindings::cudf_query_memory_domain_usage_t) -> Self
 pub struct cudf::RawCurrentResourceRouteLease
 impl core::ops::drop::Drop for cudf::RawCurrentResourceRouteLease
 pub fn cudf::RawCurrentResourceRouteLease::drop(&mut self)
@@ -5822,8 +5823,8 @@ pub cudf::ReservationUsage::total_allocations: u64
 pub cudf::ReservationUsage::total_bytes: u64
 impl core::convert::From<cudf::ReservationUsage> for cudf::DeviceMemoryResourceUsage
 pub fn cudf::DeviceMemoryResourceUsage::from(cudf::ReservationUsage) -> Self
-impl core::convert::From<cudf_sys::bindings::cudf_memory_resource_usage_t> for cudf::ReservationUsage
-pub fn cudf::ReservationUsage::from(cudf_sys::bindings::cudf_memory_resource_usage_t) -> Self
+impl core::convert::From<cudf_sys::bindings::cudf_reservation_usage_t> for cudf::ReservationUsage
+pub fn cudf::ReservationUsage::from(cudf_sys::bindings::cudf_reservation_usage_t) -> Self
 pub struct cudf::RoaringBitmap64
 impl cudf::ops::roaring_bitmap::RoaringBitmap64
 pub fn cudf::ops::roaring_bitmap::RoaringBitmap64::device_bytes(&self) -> usize
@@ -6197,4 +6198,5 @@ impl cudf::IntoSeries for cudf::frame::factorization::EncodedSeries
 pub fn cudf::frame::factorization::EncodedSeries::into_series(self) -> cudf::core::error::Result<cudf::Series>
 pub fn cudf::allocation_attribution(&cudf::core::error::Error) -> cudf::core::error::classification::CudfAllocationAttribution
 pub fn cudf::classify_cudf_error(&cudf::core::error::Error) -> cudf::core::error::classification::CudfErrorClassification
+pub fn cudf::with_allocation_failure_record<T>(impl core::ops::function::FnOnce() -> T) -> (T, core::option::Option<cudf::CudfErrorDetail>)
 pub type cudf::Result<T> = core::result::Result<T, cudf::core::error::Error>

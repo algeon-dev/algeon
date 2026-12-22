@@ -60,6 +60,9 @@ fn main() {
     }
     if let Ok(root) = env::var("DEP_CUDF_RUST_ROOT") {
         let include = PathBuf::from(root).join("include");
+        println!("cargo:rerun-if-changed={}", include.join("cudf_rust").display());
+        // Inserted before the cuGraph include dirs, which can name an older
+        // cuDF install prefix with its own copy of the cudf_rust headers.
         insert_include_dir(&mut native_include_dirs, include.join("rapids"));
         insert_include_dir(&mut native_include_dirs, include);
     }
@@ -107,16 +110,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed={env_var}");
     }
 
-    for path in [
-        manifest_dir.join("shim").join("CMakeLists.txt"),
-        manifest_dir.join("shim").join("edge_count.cu"),
-        manifest_dir.join("shim").join("edge_count.h"),
-        manifest_dir.join("shim").join("runtime_resource_handle.cpp"),
-        manifest_dir.join("shim").join("runtime_resource_handle.h"),
-        manifest_dir.join("shim").join("memory_resource_compat.hpp"),
-    ] {
-        println!("cargo:rerun-if-changed={}", path.display());
-    }
+    println!("cargo:rerun-if-changed={}", manifest_dir.join("shim").display());
 
     for path in &native_link_dirs {
         emit_link_search_path(&path.display().to_string());
@@ -145,6 +139,10 @@ fn main() {
     build.std("c++20");
     build.file(&compile_layout.source_file);
     build.include(&compile_layout.local_include_dir);
+
+    if env::var_os("CARGO_FEATURE_TEST_HOOKS").is_some() {
+        build.define("CUGRAPH_RS_ENABLE_TEST_HOOKS", "1");
+    }
 
     for include_dir in &compile_layout.native_include_dirs {
         for arg in system_include_args(include_dir) {

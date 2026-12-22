@@ -2,38 +2,39 @@
 
 use crate::{cudaDataType_t, cudaStream_t};
 
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum DLDeviceType {
+impl DLDeviceType {
     #[doc = " \\brief CPU device"]
-    kDLCPU = 1,
+    pub const kDLCPU: DLDeviceType = DLDeviceType(1);
     #[doc = " \\brief CUDA GPU device"]
-    kDLCUDA = 2,
+    pub const kDLCUDA: DLDeviceType = DLDeviceType(2);
     #[doc = " \\brief Pinned CUDA CPU memory by cudaMallocHost"]
-    kDLCUDAHost = 3,
+    pub const kDLCUDAHost: DLDeviceType = DLDeviceType(3);
     #[doc = " \\brief OpenCL devices."]
-    kDLOpenCL = 4,
+    pub const kDLOpenCL: DLDeviceType = DLDeviceType(4);
     #[doc = " \\brief Vulkan buffer for next generation graphics."]
-    kDLVulkan = 7,
+    pub const kDLVulkan: DLDeviceType = DLDeviceType(7);
     #[doc = " \\brief Metal for Apple GPU."]
-    kDLMetal = 8,
+    pub const kDLMetal: DLDeviceType = DLDeviceType(8);
     #[doc = " \\brief Verilog simulator buffer"]
-    kDLVPI = 9,
+    pub const kDLVPI: DLDeviceType = DLDeviceType(9);
     #[doc = " \\brief ROCm GPUs for AMD GPUs"]
-    kDLROCM = 10,
+    pub const kDLROCM: DLDeviceType = DLDeviceType(10);
     #[doc = " \\brief Pinned ROCm CPU memory allocated by hipMallocHost"]
-    kDLROCMHost = 11,
+    pub const kDLROCMHost: DLDeviceType = DLDeviceType(11);
     #[doc = " \\brief Reserved extension device type,\n used for quickly test extension device\n The semantics can differ depending on the implementation."]
-    kDLExtDev = 12,
+    pub const kDLExtDev: DLDeviceType = DLDeviceType(12);
     #[doc = " \\brief CUDA managed/unified memory allocated by cudaMallocManaged"]
-    kDLCUDAManaged = 13,
+    pub const kDLCUDAManaged: DLDeviceType = DLDeviceType(13);
     #[doc = " \\brief Unified shared memory allocated on a oneAPI non-partititioned\n device. Call to oneAPI runtime is required to determine the device\n type, the USM allocation type and the sycl context it is bound to.\n"]
-    kDLOneAPI = 14,
+    pub const kDLOneAPI: DLDeviceType = DLDeviceType(14);
     #[doc = " \\brief GPU support for next generation WebGPU standard."]
-    kDLWebGPU = 15,
+    pub const kDLWebGPU: DLDeviceType = DLDeviceType(15);
     #[doc = " \\brief Qualcomm Hexagon DSP"]
-    kDLHexagon = 16,
+    pub const kDLHexagon: DLDeviceType = DLDeviceType(16);
 }
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct DLDeviceType(pub ::std::os::raw::c_uint);
 #[doc = " \\brief A Device for Tensor and operator."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -50,25 +51,26 @@ const _: () = {
     ["Offset of field: DLDevice::device_type"][::std::mem::offset_of!(DLDevice, device_type) - 0usize];
     ["Offset of field: DLDevice::device_id"][::std::mem::offset_of!(DLDevice, device_id) - 4usize];
 };
-#[repr(u32)]
+impl DLDataTypeCode {
+    #[doc = " \\brief signed integer"]
+    pub const kDLInt: DLDataTypeCode = DLDataTypeCode(0);
+    #[doc = " \\brief unsigned integer"]
+    pub const kDLUInt: DLDataTypeCode = DLDataTypeCode(1);
+    #[doc = " \\brief IEEE floating point"]
+    pub const kDLFloat: DLDataTypeCode = DLDataTypeCode(2);
+    #[doc = " \\brief Opaque handle type, reserved for testing purposes.\n Frameworks need to agree on the handle data type for the exchange to be well-defined."]
+    pub const kDLOpaqueHandle: DLDataTypeCode = DLDataTypeCode(3);
+    #[doc = " \\brief bfloat16"]
+    pub const kDLBfloat: DLDataTypeCode = DLDataTypeCode(4);
+    #[doc = " \\brief complex number\n (C/C++/Python layout: compact struct per complex number)"]
+    pub const kDLComplex: DLDataTypeCode = DLDataTypeCode(5);
+    #[doc = " \\brief boolean"]
+    pub const kDLBool: DLDataTypeCode = DLDataTypeCode(6);
+}
+#[repr(transparent)]
 #[doc = " \\brief The type code options DLDataType."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum DLDataTypeCode {
-    #[doc = " \\brief signed integer"]
-    kDLInt = 0,
-    #[doc = " \\brief unsigned integer"]
-    kDLUInt = 1,
-    #[doc = " \\brief IEEE floating point"]
-    kDLFloat = 2,
-    #[doc = " \\brief Opaque handle type, reserved for testing purposes.\n Frameworks need to agree on the handle data type for the exchange to be well-defined."]
-    kDLOpaqueHandle = 3,
-    #[doc = " \\brief bfloat16"]
-    kDLBfloat = 4,
-    #[doc = " \\brief complex number\n (C/C++/Python layout: compact struct per complex number)"]
-    kDLComplex = 5,
-    #[doc = " \\brief boolean"]
-    kDLBool = 6,
-}
+pub struct DLDataTypeCode(pub ::std::os::raw::c_uint);
 #[doc = " \\brief The data type the tensor can hold. The data type is assumed to follow the\n native endian-ness. An explicit error message should be raised when attempting to\n export an array with non-native endianness\n\n  Examples\n   - float: type_code = 2, bits = 32, lanes = 1\n   - float4(vectorized 4 float): type_code = 2, bits = 32, lanes = 4\n   - int8: type_code = 0, bits = 8, lanes = 1\n   - std::complex<float>: type_code = 5, bits = 64, lanes = 1\n   - bool: type_code = 6, bits = 8, lanes = 1 (as per common array library convention, the underlying storage size of bool is 8 bits)"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -138,23 +140,25 @@ const _: () = {
     ["Offset of field: DLManagedTensor::manager_ctx"][::std::mem::offset_of!(DLManagedTensor, manager_ctx) - 48usize];
     ["Offset of field: DLManagedTensor::deleter"][::std::mem::offset_of!(DLManagedTensor, deleter) - 56usize];
 };
-#[repr(u32)]
+impl cuvsError_t {
+    pub const CUVS_ERROR: cuvsError_t = cuvsError_t(0);
+    pub const CUVS_SUCCESS: cuvsError_t = cuvsError_t(1);
+}
+#[repr(transparent)]
 #[doc = " @defgroup error_c cuVS Error Messages\n @{\n/\n/**\n @brief An enum denoting error statuses for function calls\n"]
 #[must_use]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsError_t {
-    CUVS_ERROR = 0,
-    CUVS_SUCCESS = 1,
+pub struct cuvsError_t(pub ::std::os::raw::c_uint);
+impl cuvsErrorKind_t {
+    pub const CUVS_ERROR_KIND_NONE: cuvsErrorKind_t = cuvsErrorKind_t(0);
+    pub const CUVS_ERROR_KIND_UNKNOWN: cuvsErrorKind_t = cuvsErrorKind_t(1);
+    pub const CUVS_ERROR_KIND_DEVICE_OUT_OF_MEMORY: cuvsErrorKind_t = cuvsErrorKind_t(2);
+    pub const CUVS_ERROR_KIND_HOST_OUT_OF_MEMORY: cuvsErrorKind_t = cuvsErrorKind_t(3);
 }
-#[repr(u32)]
+#[repr(transparent)]
 #[doc = " @brief The kind of error from a C API call that passed through the exception boundary."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsErrorKind_t {
-    CUVS_ERROR_KIND_NONE = 0,
-    CUVS_ERROR_KIND_UNKNOWN = 1,
-    CUVS_ERROR_KIND_DEVICE_OUT_OF_MEMORY = 2,
-    CUVS_ERROR_KIND_HOST_OUT_OF_MEMORY = 3,
-}
+pub struct cuvsErrorKind_t(pub ::std::os::raw::c_uint);
 unsafe extern "C" {
     #[doc = " @brief Returns the calling thread's error kind for the most recent C API call that\n         passed through the exception boundary. Returns CUVS_ERROR_KIND_NONE after success."]
     pub fn cuvsGetLastErrorKind() -> cuvsErrorKind_t;
@@ -167,18 +171,19 @@ unsafe extern "C" {
     #[doc = " @brief Sets a string describing an error seen on the thread. Passing NULL\n        clears any previously seen error message."]
     pub fn cuvsSetLastErrorText(error: *const ::std::os::raw::c_char);
 }
-#[repr(u32)]
+impl cuvsLogLevel_t {
+    pub const CUVS_LOG_LEVEL_TRACE: cuvsLogLevel_t = cuvsLogLevel_t(0);
+    pub const CUVS_LOG_LEVEL_DEBUG: cuvsLogLevel_t = cuvsLogLevel_t(1);
+    pub const CUVS_LOG_LEVEL_INFO: cuvsLogLevel_t = cuvsLogLevel_t(2);
+    pub const CUVS_LOG_LEVEL_WARN: cuvsLogLevel_t = cuvsLogLevel_t(3);
+    pub const CUVS_LOG_LEVEL_ERROR: cuvsLogLevel_t = cuvsLogLevel_t(4);
+    pub const CUVS_LOG_LEVEL_CRITICAL: cuvsLogLevel_t = cuvsLogLevel_t(5);
+    pub const CUVS_LOG_LEVEL_OFF: cuvsLogLevel_t = cuvsLogLevel_t(6);
+}
+#[repr(transparent)]
 #[doc = " @brief An enum denoting log levels\n"]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsLogLevel_t {
-    CUVS_LOG_LEVEL_TRACE = 0,
-    CUVS_LOG_LEVEL_DEBUG = 1,
-    CUVS_LOG_LEVEL_INFO = 2,
-    CUVS_LOG_LEVEL_WARN = 3,
-    CUVS_LOG_LEVEL_ERROR = 4,
-    CUVS_LOG_LEVEL_CRITICAL = 5,
-    CUVS_LOG_LEVEL_OFF = 6,
-}
+pub struct cuvsLogLevel_t(pub ::std::os::raw::c_uint);
 unsafe extern "C" {
     #[doc = " @brief Returns the current log level"]
     pub fn cuvsGetLogLevel() -> cuvsLogLevel_t;
@@ -351,22 +356,24 @@ unsafe extern "C" {
         dst: *mut DLManagedTensor,
     ) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsDatasetLayout_t {
+    pub const CUVS_DATASET_LAYOUT_STANDARD: cuvsDatasetLayout_t = cuvsDatasetLayout_t(0);
+    pub const CUVS_DATASET_LAYOUT_PADDED: cuvsDatasetLayout_t = cuvsDatasetLayout_t(1);
+    pub const CUVS_DATASET_LAYOUT_PQ: cuvsDatasetLayout_t = cuvsDatasetLayout_t(2);
+    pub const CUVS_DATASET_LAYOUT_BBQ: cuvsDatasetLayout_t = cuvsDatasetLayout_t(3);
+}
+#[repr(transparent)]
 #[doc = " @brief Generic dataset layout kind for C API dataset handles."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsDatasetLayout_t {
-    CUVS_DATASET_LAYOUT_STANDARD = 0,
-    CUVS_DATASET_LAYOUT_PADDED = 1,
-    CUVS_DATASET_LAYOUT_PQ = 2,
-    CUVS_DATASET_LAYOUT_BBQ = 3,
+pub struct cuvsDatasetLayout_t(pub ::std::os::raw::c_uint);
+impl cuvsDatasetMemType_t {
+    pub const CUVS_DATASET_MEM_TYPE_HOST: cuvsDatasetMemType_t = cuvsDatasetMemType_t(0);
+    pub const CUVS_DATASET_MEM_TYPE_DEVICE: cuvsDatasetMemType_t = cuvsDatasetMemType_t(1);
 }
-#[repr(u32)]
+#[repr(transparent)]
 #[doc = " @brief Memory space holding a C API dataset handle's data."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsDatasetMemType_t {
-    CUVS_DATASET_MEM_TYPE_HOST = 0,
-    CUVS_DATASET_MEM_TYPE_DEVICE = 1,
-}
+pub struct cuvsDatasetMemType_t(pub ::std::os::raw::c_uint);
 #[doc = " @brief Dataset handle representing owning storage or a non-owning view.\n\n `addr` points to C++ dataset storage or view metadata managed by the C API. `mem_type`\n identifies the memory space, `layout` identifies the data layout, and `is_owning` indicates\n whether the handle owns its backing data."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -474,68 +481,70 @@ unsafe extern "C" {
     #[doc = " @brief Get the element dtype of a dataset handle."]
     pub fn cuvsDatasetGetDtype(dataset: cuvsDataset_t, dtype: *mut DLDataType) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsDistanceType {
+    #[doc = " evaluate as dist_ij = sum(x_ik^2) + sum(y_ij)^2 - 2*sum(x_ik * y_jk)"]
+    pub const L2Expanded: cuvsDistanceType = cuvsDistanceType(0);
+    #[doc = " same as above, but inside the epilogue, perform square root operation"]
+    pub const L2SqrtExpanded: cuvsDistanceType = cuvsDistanceType(1);
+    #[doc = " cosine distance"]
+    pub const CosineExpanded: cuvsDistanceType = cuvsDistanceType(2);
+    #[doc = " L1 distance"]
+    pub const L1: cuvsDistanceType = cuvsDistanceType(3);
+    #[doc = " evaluate as dist_ij += (x_ik - y-jk)^2"]
+    pub const L2Unexpanded: cuvsDistanceType = cuvsDistanceType(4);
+    #[doc = " same as above, but inside the epilogue, perform square root operation"]
+    pub const L2SqrtUnexpanded: cuvsDistanceType = cuvsDistanceType(5);
+    #[doc = " basic inner product"]
+    pub const InnerProduct: cuvsDistanceType = cuvsDistanceType(6);
+    #[doc = " Chebyshev (Linf) distance"]
+    pub const Linf: cuvsDistanceType = cuvsDistanceType(7);
+    #[doc = " Canberra distance"]
+    pub const Canberra: cuvsDistanceType = cuvsDistanceType(8);
+    #[doc = " Generalized Minkowski distance"]
+    pub const LpUnexpanded: cuvsDistanceType = cuvsDistanceType(9);
+    #[doc = " Correlation distance"]
+    pub const CorrelationExpanded: cuvsDistanceType = cuvsDistanceType(10);
+    #[doc = " Jaccard distance"]
+    pub const JaccardExpanded: cuvsDistanceType = cuvsDistanceType(11);
+    #[doc = " Hellinger distance"]
+    pub const HellingerExpanded: cuvsDistanceType = cuvsDistanceType(12);
+    #[doc = " Haversine distance"]
+    pub const Haversine: cuvsDistanceType = cuvsDistanceType(13);
+    #[doc = " Bray-Curtis distance"]
+    pub const BrayCurtis: cuvsDistanceType = cuvsDistanceType(14);
+    #[doc = " Jensen-Shannon distance"]
+    pub const JensenShannon: cuvsDistanceType = cuvsDistanceType(15);
+    #[doc = " Hamming distance"]
+    pub const HammingUnexpanded: cuvsDistanceType = cuvsDistanceType(16);
+    #[doc = " KLDivergence"]
+    pub const KLDivergence: cuvsDistanceType = cuvsDistanceType(17);
+    #[doc = " RusselRao"]
+    pub const RusselRaoExpanded: cuvsDistanceType = cuvsDistanceType(18);
+    #[doc = " Dice-Sorensen distance"]
+    pub const DiceExpanded: cuvsDistanceType = cuvsDistanceType(19);
+    #[doc = " Bitstring Hamming distance"]
+    pub const BitwiseHamming: cuvsDistanceType = cuvsDistanceType(20);
+    #[doc = " Bitstring Jaccard distance"]
+    pub const BitwiseJaccard: cuvsDistanceType = cuvsDistanceType(21);
+    #[doc = " Precomputed (special value)"]
+    pub const Precomputed: cuvsDistanceType = cuvsDistanceType(100);
+}
+#[repr(transparent)]
 #[doc = " enum to tell how to compute distance"]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsDistanceType {
-    #[doc = " evaluate as dist_ij = sum(x_ik^2) + sum(y_ij)^2 - 2*sum(x_ik * y_jk)"]
-    L2Expanded = 0,
-    #[doc = " same as above, but inside the epilogue, perform square root operation"]
-    L2SqrtExpanded = 1,
-    #[doc = " cosine distance"]
-    CosineExpanded = 2,
-    #[doc = " L1 distance"]
-    L1 = 3,
-    #[doc = " evaluate as dist_ij += (x_ik - y-jk)^2"]
-    L2Unexpanded = 4,
-    #[doc = " same as above, but inside the epilogue, perform square root operation"]
-    L2SqrtUnexpanded = 5,
-    #[doc = " basic inner product"]
-    InnerProduct = 6,
-    #[doc = " Chebyshev (Linf) distance"]
-    Linf = 7,
-    #[doc = " Canberra distance"]
-    Canberra = 8,
-    #[doc = " Generalized Minkowski distance"]
-    LpUnexpanded = 9,
-    #[doc = " Correlation distance"]
-    CorrelationExpanded = 10,
-    #[doc = " Jaccard distance"]
-    JaccardExpanded = 11,
-    #[doc = " Hellinger distance"]
-    HellingerExpanded = 12,
-    #[doc = " Haversine distance"]
-    Haversine = 13,
-    #[doc = " Bray-Curtis distance"]
-    BrayCurtis = 14,
-    #[doc = " Jensen-Shannon distance"]
-    JensenShannon = 15,
-    #[doc = " Hamming distance"]
-    HammingUnexpanded = 16,
-    #[doc = " KLDivergence"]
-    KLDivergence = 17,
-    #[doc = " RusselRao"]
-    RusselRaoExpanded = 18,
-    #[doc = " Dice-Sorensen distance"]
-    DiceExpanded = 19,
-    #[doc = " Bitstring Hamming distance"]
-    BitwiseHamming = 20,
-    #[doc = " Bitstring Jaccard distance"]
-    BitwiseJaccard = 21,
-    #[doc = " Precomputed (special value)"]
-    Precomputed = 100,
+pub struct cuvsDistanceType(pub ::std::os::raw::c_uint);
+impl cuvsKMeansInitMethod {
+    #[doc = " Sample the centroids using the kmeans++ strategy"]
+    pub const KMeansPlusPlus: cuvsKMeansInitMethod = cuvsKMeansInitMethod(0);
+    #[doc = " Sample the centroids uniformly at random"]
+    pub const Random: cuvsKMeansInitMethod = cuvsKMeansInitMethod(1);
+    #[doc = " User provides the array of initial centroids"]
+    pub const Array: cuvsKMeansInitMethod = cuvsKMeansInitMethod(2);
 }
-#[repr(u32)]
+#[repr(transparent)]
 #[doc = " @defgroup kmeans_c_params k-means hyperparameters\n @{"]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsKMeansInitMethod {
-    #[doc = " Sample the centroids using the kmeans++ strategy"]
-    KMeansPlusPlus = 0,
-    #[doc = " Sample the centroids uniformly at random"]
-    Random = 1,
-    #[doc = " User provides the array of initial centroids"]
-    Array = 2,
-}
+pub struct cuvsKMeansInitMethod(pub ::std::os::raw::c_uint);
 #[doc = " @brief Hyper-parameters for the kmeans algorithm"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -601,13 +610,14 @@ unsafe extern "C" {
     #[doc = " @brief De-allocate KMeans params\n\n @param[in] params\n @return cuvsError_t"]
     pub fn cuvsKMeansParamsDestroy(params: cuvsKMeansParams_t) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsKMeansType {
+    pub const CUVS_KMEANS_TYPE_KMEANS: cuvsKMeansType = cuvsKMeansType(0);
+    pub const CUVS_KMEANS_TYPE_KMEANS_BALANCED: cuvsKMeansType = cuvsKMeansType(1);
+}
+#[repr(transparent)]
 #[doc = " @brief Type of k-means algorithm."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsKMeansType {
-    CUVS_KMEANS_TYPE_KMEANS = 0,
-    CUVS_KMEANS_TYPE_KMEANS_BALANCED = 1,
-}
+pub struct cuvsKMeansType(pub ::std::os::raw::c_uint);
 unsafe extern "C" {
     #[must_use]
     #[doc = " @brief Find clusters with k-means algorithm.\n\n   Initial centroids are chosen with k-means++ algorithm. Empty\n   clusters are reinitialized by choosing new centroids with\n   k-means++ algorithm.\n\n   X may reside on either host (CPU) or device (GPU) memory.\n   When X is on the host the data is buffered to the GPU in\n   batches controlled by params->device_buffer_samples.\n   Multiple batches use one input buffer by default. For transfer/compute\n   overlap, call cuvsResourcesSetStreamPool(res, 1); this enables\n   double-buffering. Without it the result is unchanged, but transfers and\n   compute are serialized. Pinned host memory (for example, from\n   cuvsRMMHostAlloc) is crucial for OOC performance; pageable or unregistered\n   mmap-backed input degrades throughput rapidly.\n\n   A memory pool is optional but recommended, especially for repeated fits:\n @code{.c}\n   cuvsResourcesSetMemoryPool(res, 80);\n   cuvsResourcesSetStreamPool(res, 1);\n   cuvsKMeansFit(res, params, X, sample_weight, centroids, &inertia, &n_iter);\n @endcode\n\n @param[in]     res           opaque C handle\n @param[in]     params        Parameters for KMeans model.\n @param[in]     X             Training instances to cluster. The data must\n                              be in row-major format. May be on host or\n                              device memory.\n                              [dim = n_samples x n_features]\n @param[in]     sample_weight Optional weights for each observation in X.\n                              Must be on the same memory space as X.\n                              [len = n_samples]\n @param[inout]  centroids     [in] When init is InitMethod::Array, use\n                              centroids as the initial cluster centers.\n                              [out] The generated centroids from the\n                              kmeans algorithm are stored at the address\n                              pointed by 'centroids'. Must be on device.\n                              [dim = n_clusters x n_features]\n @param[out]    inertia       Sum of squared distances of samples to their\n                              closest cluster center.\n @param[out]    n_iter        Number of iterations run."]
@@ -657,20 +667,22 @@ unsafe extern "C" {
         metric_arg: f32,
     ) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsIvfPqCodebookGen {
+    pub const CUVS_IVF_PQ_CODEBOOK_GEN_PER_SUBSPACE: cuvsIvfPqCodebookGen = cuvsIvfPqCodebookGen(0);
+    pub const CUVS_IVF_PQ_CODEBOOK_GEN_PER_CLUSTER: cuvsIvfPqCodebookGen = cuvsIvfPqCodebookGen(1);
+}
+#[repr(transparent)]
 #[doc = " @defgroup ivf_pq_c_index_params IVF-PQ index build parameters\n @{\n/\n/**\n @brief A type for specifying how PQ codebooks are created\n"]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsIvfPqCodebookGen {
-    CUVS_IVF_PQ_CODEBOOK_GEN_PER_SUBSPACE = 0,
-    CUVS_IVF_PQ_CODEBOOK_GEN_PER_CLUSTER = 1,
+pub struct cuvsIvfPqCodebookGen(pub ::std::os::raw::c_uint);
+impl cuvsIvfPqListLayout {
+    pub const CUVS_IVF_PQ_LIST_LAYOUT_FLAT: cuvsIvfPqListLayout = cuvsIvfPqListLayout(0);
+    pub const CUVS_IVF_PQ_LIST_LAYOUT_INTERLEAVED: cuvsIvfPqListLayout = cuvsIvfPqListLayout(1);
 }
-#[repr(u32)]
+#[repr(transparent)]
 #[doc = " @brief A type for specifying the memory layout of IVF-PQ list data\n"]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsIvfPqListLayout {
-    CUVS_IVF_PQ_LIST_LAYOUT_FLAT = 0,
-    CUVS_IVF_PQ_LIST_LAYOUT_INTERLEAVED = 1,
-}
+pub struct cuvsIvfPqListLayout(pub ::std::os::raw::c_uint);
 #[doc = " @brief Supplemental parameters to build IVF-PQ Index\n"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -967,14 +979,15 @@ unsafe extern "C" {
         output_dataset: *mut DLManagedTensor,
     ) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsNNDescentDistCompDtype {
+    pub const NND_DIST_COMP_AUTO: cuvsNNDescentDistCompDtype = cuvsNNDescentDistCompDtype(0);
+    pub const NND_DIST_COMP_FP32: cuvsNNDescentDistCompDtype = cuvsNNDescentDistCompDtype(1);
+    pub const NND_DIST_COMP_FP16: cuvsNNDescentDistCompDtype = cuvsNNDescentDistCompDtype(2);
+}
+#[repr(transparent)]
 #[doc = " @brief Dtype to use for distance computation\n - `NND_DIST_COMP_AUTO`: Automatically determine the best dtype for distance computation based on the dataset dimensions.\n - `NND_DIST_COMP_FP32`: Use fp32 distance computation for better precision at the cost of performance and memory usage.\n - `NND_DIST_COMP_FP16`: Use fp16 distance computation."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsNNDescentDistCompDtype {
-    NND_DIST_COMP_AUTO = 0,
-    NND_DIST_COMP_FP32 = 1,
-    NND_DIST_COMP_FP16 = 2,
-}
+pub struct cuvsNNDescentDistCompDtype(pub ::std::os::raw::c_uint);
 #[doc = " @defgroup nn_descent_c_index_params The nn-descent algorithm parameters.\n @{\n/\n/**\n @brief Parameters used to build an nn-descent index\n\n `metric`: The distance metric to use\n `metric_arg`: The argument used by distance metrics like Minkowskidistance\n `graph_degree`: For an input dataset of dimensions (N, D),\n determines the final dimensions of the all-neighbors knn graph\n which turns out to be of dimensions (N, graph_degree)\n `intermediate_graph_degree`: Internally, nn-descent builds an\n all-neighbors knn graph of dimensions (N, intermediate_graph_degree)\n before selecting the final `graph_degree` neighbors. It's recommended\n that `intermediate_graph_degree` >= 1.5 * graph_degree\n `max_iterations`: The number of iterations that nn-descent will refine\n the graph for. More iterations produce a better quality graph at cost of performance\n `termination_threshold`: NN-descent terminates when the number of graph updates in an iteration\n is less than `termination_threshold * internal_graph_degree * dataset_size`, where\n `internal_graph_degree` is the expanded and padded working degree derived from `graph_degree`.\n Set to `0.0` to disable early termination. Defaults to `0.001`.\n `return_distances`: Boolean to decide whether to return distances array\n `dist_comp_dtype`: dtype to use for distance computation. Defaults to `NND_DIST_COMP_AUTO` which automatically determines the best dtype for distance computation based on the dataset dimensions. Use `NND_DIST_COMP_FP32` for better precision at the cost of performance and memory usage. This option is only valid when data type is fp32. Use `NND_DIST_COMP_FP16` for better performance and memory usage at the cost of precision."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1074,17 +1087,18 @@ unsafe extern "C" {
         distances: *mut DLManagedTensor,
     ) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsAllNeighborsAlgo {
+    #[doc = "< Use Brute Force for local kNN subgraphs"]
+    pub const CUVS_ALL_NEIGHBORS_ALGO_BRUTE_FORCE: cuvsAllNeighborsAlgo = cuvsAllNeighborsAlgo(0);
+    #[doc = "< Use IVF-PQ for local kNN subgraphs (host dataset only)"]
+    pub const CUVS_ALL_NEIGHBORS_ALGO_IVF_PQ: cuvsAllNeighborsAlgo = cuvsAllNeighborsAlgo(1);
+    #[doc = "< Use NN-Descent for local kNN subgraphs"]
+    pub const CUVS_ALL_NEIGHBORS_ALGO_NN_DESCENT: cuvsAllNeighborsAlgo = cuvsAllNeighborsAlgo(2);
+}
+#[repr(transparent)]
 #[doc = " @brief Graph build algorithm selection."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsAllNeighborsAlgo {
-    #[doc = "< Use Brute Force for local kNN subgraphs"]
-    CUVS_ALL_NEIGHBORS_ALGO_BRUTE_FORCE = 0,
-    #[doc = "< Use IVF-PQ for local kNN subgraphs (host dataset only)"]
-    CUVS_ALL_NEIGHBORS_ALGO_IVF_PQ = 1,
-    #[doc = "< Use NN-Descent for local kNN subgraphs"]
-    CUVS_ALL_NEIGHBORS_ALGO_NN_DESCENT = 2,
-}
+pub struct cuvsAllNeighborsAlgo(pub ::std::os::raw::c_uint);
 #[doc = " @brief Parameters controlling SNMG all-neighbors build."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1143,14 +1157,15 @@ unsafe extern "C" {
         alpha: f32,
     ) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsFilterType {
+    pub const NO_FILTER: cuvsFilterType = cuvsFilterType(0);
+    pub const BITSET: cuvsFilterType = cuvsFilterType(1);
+    pub const BITMAP: cuvsFilterType = cuvsFilterType(2);
+}
+#[repr(transparent)]
 #[doc = " @brief Enum to denote filter type."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsFilterType {
-    NO_FILTER = 0,
-    BITSET = 1,
-    BITMAP = 2,
-}
+pub struct cuvsFilterType(pub ::std::os::raw::c_uint);
 #[doc = " @brief Struct to hold address of cuvs::neighbors::prefilter and its type\n\n `addr` points to a filter object owned by the caller; the library performs no caching of the\n underlying bitset across search calls. Allocating and populating the device bitset may be more\n expensive than a single filtered search, so callers that issue repeated searches against the same\n filter (e.g. many queries over one index) should build the bitset once and reuse the same\n cuvsFilter across those calls rather than rebuild it per search. Reusing the bitset is essential\n for realizing the full throughput of filtered search."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1165,15 +1180,16 @@ const _: () = {
     ["Offset of field: cuvsFilter::addr"][::std::mem::offset_of!(cuvsFilter, addr) - 0usize];
     ["Offset of field: cuvsFilter::type_"][::std::mem::offset_of!(cuvsFilter, type_) - 8usize];
 };
-#[repr(u32)]
+impl cuvsMergeStrategy {
+    #[doc = "< Merge indices physically"]
+    pub const MERGE_STRATEGY_PHYSICAL: cuvsMergeStrategy = cuvsMergeStrategy(0);
+    #[doc = "< Merge indices logically"]
+    pub const MERGE_STRATEGY_LOGICAL: cuvsMergeStrategy = cuvsMergeStrategy(1);
+}
+#[repr(transparent)]
 #[doc = " @brief Strategy for merging indices."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsMergeStrategy {
-    #[doc = "< Merge indices physically"]
-    MERGE_STRATEGY_PHYSICAL = 0,
-    #[doc = "< Merge indices logically"]
-    MERGE_STRATEGY_LOGICAL = 1,
-}
+pub struct cuvsMergeStrategy(pub ::std::os::raw::c_uint);
 #[doc = " @defgroup bruteforce_c_index Bruteforce index\n @{\n/\n/**\n @brief Struct to hold address of cuvs::neighbors::brute_force::index and its active trained dtype\n"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1240,26 +1256,29 @@ unsafe extern "C" {
         index: cuvsBruteForceIndex_t,
     ) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsCagraGraphBuildAlgo {
+    pub const AUTO_SELECT: cuvsCagraGraphBuildAlgo = cuvsCagraGraphBuildAlgo(0);
+    pub const IVF_PQ: cuvsCagraGraphBuildAlgo = cuvsCagraGraphBuildAlgo(1);
+    pub const NN_DESCENT: cuvsCagraGraphBuildAlgo = cuvsCagraGraphBuildAlgo(2);
+    pub const ITERATIVE_CAGRA_SEARCH: cuvsCagraGraphBuildAlgo = cuvsCagraGraphBuildAlgo(3);
+    #[doc = " Experimental, use ACE (Augmented Core Extraction) to build the graph. ACE partitions the\n dataset into core and augmented partitions and builds a sub-index for each partition. This\n enables building indices for datasets too large to fit in GPU or host memory.\n See cuvsAceParams for more details about the ACE algorithm and its parameters."]
+    pub const ACE: cuvsCagraGraphBuildAlgo = cuvsCagraGraphBuildAlgo(4);
+}
+#[repr(transparent)]
 #[doc = " @brief Enum to denote which ANN algorithm is used to build CAGRA graph\n"]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsCagraGraphBuildAlgo {
-    AUTO_SELECT = 0,
-    IVF_PQ = 1,
-    NN_DESCENT = 2,
-    ITERATIVE_CAGRA_SEARCH = 3,
-    #[doc = " Experimental, use ACE (Augmented Core Extraction) to build the graph. ACE partitions the\n dataset into core and augmented partitions and builds a sub-index for each partition. This\n enables building indices for datasets too large to fit in GPU or host memory.\n See cuvsAceParams for more details about the ACE algorithm and its parameters."]
-    ACE = 4,
+pub struct cuvsCagraGraphBuildAlgo(pub ::std::os::raw::c_uint);
+impl cuvsCagraHnswHeuristicType {
+    #[doc = " Create a graph that is very similar to an HNSW graph in terms of the number of nodes and\n search performance.\n Unlike HNSW, the maximum degree of the graph is not fixed to 2*M, but is decided according\n the internal logic (smaller than 2*M). The edge selection criteria of the\n two algorithms also differ, so there's always a difference in the performance of the two.\n\n This function attempts to produce such a graph that the QPS and recall of the two graphs being\n searched by HNSW are close for any search parameter combination. The CAGRA-produced graph tends\n to have a \"longer tail\" on the low recall side (that is being slightly faster and less\n precise).\n"]
+    pub const CUVS_CAGRA_HEURISTIC_SIMILAR_SEARCH_PERFORMANCE: cuvsCagraHnswHeuristicType =
+        cuvsCagraHnswHeuristicType(0);
+    #[doc = " Create a graph that has the same binary size as an HNSW graph with the given parameters\n (graph_degree = 2 * M) while trying to match the search performance as closely as possible.\n\n The reference HNSW index and the corresponding from-CAGRA generated HNSW index will NOT produce\n the same recalls and QPS for the same parameter ef. The graphs are different internally. For\n the same ef, the from-CAGRA index likely has a slightly higher recall and slightly lower QPS.\n However, the Recall-QPS curves should be similar (i.e. the points are just shifted along the\n curve)."]
+    pub const CUVS_CAGRA_HEURISTIC_SAME_GRAPH_FOOTPRINT: cuvsCagraHnswHeuristicType = cuvsCagraHnswHeuristicType(1);
 }
-#[repr(u32)]
+#[repr(transparent)]
 #[doc = " @brief A strategy for selecting the graph build parameters based on similar HNSW index\n parameters.\n\n Define how cuvsCagraIndexParamsFromHnswParams should construct a graph to construct a graph\n that is to be converted to (used by) a CPU HNSW index."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsCagraHnswHeuristicType {
-    #[doc = " Create a graph that is very similar to an HNSW graph in terms of the number of nodes and\n search performance.\n Unlike HNSW, the maximum degree of the graph is not fixed to 2*M, but is decided according\n the internal logic (smaller than 2*M). The edge selection criteria of the\n two algorithms also differ, so there's always a difference in the performance of the two.\n\n This function attempts to produce such a graph that the QPS and recall of the two graphs being\n searched by HNSW are close for any search parameter combination. The CAGRA-produced graph tends\n to have a \"longer tail\" on the low recall side (that is being slightly faster and less\n precise).\n"]
-    CUVS_CAGRA_HEURISTIC_SIMILAR_SEARCH_PERFORMANCE = 0,
-    #[doc = " Create a graph that has the same binary size as an HNSW graph with the given parameters\n (graph_degree = 2 * M) while trying to match the search performance as closely as possible.\n\n The reference HNSW index and the corresponding from-CAGRA generated HNSW index will NOT produce\n the same recalls and QPS for the same parameter ef. The graphs are different internally. For\n the same ef, the from-CAGRA index likely has a slightly higher recall and slightly lower QPS.\n However, the Recall-QPS curves should be similar (i.e. the points are just shifted along the\n curve)."]
-    CUVS_CAGRA_HEURISTIC_SAME_GRAPH_FOOTPRINT = 1,
-}
+pub struct cuvsCagraHnswHeuristicType(pub ::std::os::raw::c_uint);
 #[doc = " Parameters for PQ dataset compression.\n\n The `cuvsCagraCompressionParams` name is retained for ABI compatibility and is planned for\n removal in the 27.02 ABI-breaking release. Use `cuvsPqParams` in new code."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1387,14 +1406,15 @@ const _: () = {
         [::std::mem::offset_of!(cuvsCagraIndexParams, guarantee_connectivity) - 56usize];
 };
 pub type cuvsCagraIndexParams_t = *mut cuvsCagraIndexParams;
-#[repr(u32)]
+impl cuvsCagraMergeAlgo {
+    pub const CUVS_CAGRA_MERGE_AUTO: cuvsCagraMergeAlgo = cuvsCagraMergeAlgo(0);
+    pub const CUVS_CAGRA_MERGE_FASTENER: cuvsCagraMergeAlgo = cuvsCagraMergeAlgo(1);
+    pub const CUVS_CAGRA_MERGE_REBUILD: cuvsCagraMergeAlgo = cuvsCagraMergeAlgo(2);
+}
+#[repr(transparent)]
 #[doc = " Algorithm used to merge physical CAGRA indices."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsCagraMergeAlgo {
-    CUVS_CAGRA_MERGE_AUTO = 0,
-    CUVS_CAGRA_MERGE_FASTENER = 1,
-    CUVS_CAGRA_MERGE_REBUILD = 2,
-}
+pub struct cuvsCagraMergeAlgo(pub ::std::os::raw::c_uint);
 #[doc = " Parameters controlling how physical CAGRA indices are merged."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1518,27 +1538,29 @@ unsafe extern "C" {
     #[doc = " @brief De-allocate CAGRA Extend params\n\n @param[in] params\n @return cuvsError_t"]
     pub fn cuvsCagraExtendParamsDestroy(params: cuvsCagraExtendParams_t) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsCagraSearchAlgo {
+    #[doc = " For large batch sizes."]
+    pub const SINGLE_CTA: cuvsCagraSearchAlgo = cuvsCagraSearchAlgo(0);
+    #[doc = " For small batch sizes."]
+    pub const MULTI_CTA: cuvsCagraSearchAlgo = cuvsCagraSearchAlgo(1);
+    #[doc = " For small batch sizes."]
+    pub const MULTI_KERNEL: cuvsCagraSearchAlgo = cuvsCagraSearchAlgo(2);
+    #[doc = " For small batch sizes."]
+    pub const AUTO: cuvsCagraSearchAlgo = cuvsCagraSearchAlgo(100);
+}
+#[repr(transparent)]
 #[doc = " @brief Enum to denote algorithm used to search CAGRA Index\n"]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsCagraSearchAlgo {
-    #[doc = " For large batch sizes."]
-    SINGLE_CTA = 0,
-    #[doc = " For small batch sizes."]
-    MULTI_CTA = 1,
-    #[doc = " For small batch sizes."]
-    MULTI_KERNEL = 2,
-    #[doc = " For small batch sizes."]
-    AUTO = 100,
+pub struct cuvsCagraSearchAlgo(pub ::std::os::raw::c_uint);
+impl cuvsCagraHashMode {
+    pub const HASH: cuvsCagraHashMode = cuvsCagraHashMode(0);
+    pub const SMALL: cuvsCagraHashMode = cuvsCagraHashMode(1);
+    pub const AUTO_HASH: cuvsCagraHashMode = cuvsCagraHashMode(100);
 }
-#[repr(u32)]
+#[repr(transparent)]
 #[doc = " @brief Enum to denote Hash Mode used while searching CAGRA index\n"]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsCagraHashMode {
-    HASH = 0,
-    SMALL = 1,
-    AUTO_HASH = 100,
-}
+pub struct cuvsCagraHashMode(pub ::std::os::raw::c_uint);
 #[doc = " @brief Supplemental parameters to search CAGRA index\n"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -2162,14 +2184,15 @@ unsafe extern "C" {
         distances: *mut DLManagedTensor,
     ) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsTieredIndexANNAlgo {
+    pub const CUVS_TIERED_INDEX_ALGO_CAGRA: cuvsTieredIndexANNAlgo = cuvsTieredIndexANNAlgo(0);
+    pub const CUVS_TIERED_INDEX_ALGO_IVF_FLAT: cuvsTieredIndexANNAlgo = cuvsTieredIndexANNAlgo(1);
+    pub const CUVS_TIERED_INDEX_ALGO_IVF_PQ: cuvsTieredIndexANNAlgo = cuvsTieredIndexANNAlgo(2);
+}
+#[repr(transparent)]
 #[doc = " @brief Enum to hold which ANN algorithm is being used in the tiered index"]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsTieredIndexANNAlgo {
-    CUVS_TIERED_INDEX_ALGO_CAGRA = 0,
-    CUVS_TIERED_INDEX_ALGO_IVF_FLAT = 1,
-    CUVS_TIERED_INDEX_ALGO_IVF_PQ = 2,
-}
+pub struct cuvsTieredIndexANNAlgo(pub ::std::os::raw::c_uint);
 #[doc = " @defgroup tiered_index_c_index Tiered Index\n @{\n/\n/**\n @brief Struct to hold address of cuvs::neighbors::tiered_index::index and its active trained\n dtype\n"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -2392,14 +2415,15 @@ unsafe extern "C" {
         include_dataset: bool,
     ) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsHnswHierarchy {
+    pub const NONE: cuvsHnswHierarchy = cuvsHnswHierarchy(0);
+    pub const CPU: cuvsHnswHierarchy = cuvsHnswHierarchy(1);
+    pub const GPU: cuvsHnswHierarchy = cuvsHnswHierarchy(2);
+}
+#[repr(transparent)]
 #[doc = " @brief Hierarchy for HNSW index when converting from CAGRA index\n\n NOTE: When the value is `NONE`, the HNSW index is built as a base-layer-only index."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsHnswHierarchy {
-    NONE = 0,
-    CPU = 1,
-    GPU = 2,
-}
+pub struct cuvsHnswHierarchy(pub ::std::os::raw::c_uint);
 #[doc = " Parameters for ACE (Augmented Core Extraction) graph build for HNSW.\n ACE enables building indexes for datasets too large to fit in GPU memory by:\n 1. Partitioning the dataset in core and augmented partitions using balanced k-means\n 2. Building sub-indexes for each partition independently\n 3. Concatenating sub-graphs into a final unified index"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -2629,15 +2653,16 @@ unsafe extern "C" {
         index: cuvsHnswIndex_t,
     ) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsPcaSolver {
+    #[doc = " Covariance + divide-and-conquer eigen decomposition"]
+    pub const CUVS_PCA_COV_EIG_DQ: cuvsPcaSolver = cuvsPcaSolver(0);
+    #[doc = " Covariance + Jacobi eigen decomposition"]
+    pub const CUVS_PCA_COV_EIG_JACOBI: cuvsPcaSolver = cuvsPcaSolver(1);
+}
+#[repr(transparent)]
 #[doc = " @brief Solver algorithm for PCA eigen decomposition."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsPcaSolver {
-    #[doc = " Covariance + divide-and-conquer eigen decomposition"]
-    CUVS_PCA_COV_EIG_DQ = 0,
-    #[doc = " Covariance + Jacobi eigen decomposition"]
-    CUVS_PCA_COV_EIG_JACOBI = 1,
-}
+pub struct cuvsPcaSolver(pub ::std::os::raw::c_uint);
 #[doc = " @brief Parameters for PCA decomposition."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -2736,14 +2761,15 @@ unsafe extern "C" {
         output: *mut DLManagedTensor,
     ) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsBinaryQuantizerThreshold {
+    pub const ZERO: cuvsBinaryQuantizerThreshold = cuvsBinaryQuantizerThreshold(0);
+    pub const MEAN: cuvsBinaryQuantizerThreshold = cuvsBinaryQuantizerThreshold(1);
+    pub const SAMPLING_MEDIAN: cuvsBinaryQuantizerThreshold = cuvsBinaryQuantizerThreshold(2);
+}
+#[repr(transparent)]
 #[doc = " @defgroup preprocessing_c_binary C API for Binary Quantizer\n @{\n/\n/**\n @brief In the cuvsBinaryQuantizerTransform function, a bit is set if the corresponding element in\n the dataset vector is greater than the corresponding element in the threshold vector. The mean\n and sampling_median thresholds are calculated separately for each dimension.\n"]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsBinaryQuantizerThreshold {
-    ZERO = 0,
-    MEAN = 1,
-    SAMPLING_MEDIAN = 2,
-}
+pub struct cuvsBinaryQuantizerThreshold(pub ::std::os::raw::c_uint);
 #[doc = " @brief Binary quantizer parameters."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -2825,17 +2851,18 @@ unsafe extern "C" {
         out: *mut DLManagedTensor,
     ) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsBbqCodeLayout_t {
+    pub const CUVS_BBQ_CODE_LAYOUT_PACKED_1B: cuvsBbqCodeLayout_t = cuvsBbqCodeLayout_t(0);
+    pub const CUVS_BBQ_CODE_LAYOUT_TRANSPOSED_2B: cuvsBbqCodeLayout_t = cuvsBbqCodeLayout_t(1);
+    pub const CUVS_BBQ_CODE_LAYOUT_TRANSPOSED_4B: cuvsBbqCodeLayout_t = cuvsBbqCodeLayout_t(2);
+    pub const CUVS_BBQ_CODE_LAYOUT_PACKED_4B: cuvsBbqCodeLayout_t = cuvsBbqCodeLayout_t(3);
+    pub const CUVS_BBQ_CODE_LAYOUT_PACKED_7B: cuvsBbqCodeLayout_t = cuvsBbqCodeLayout_t(4);
+    pub const CUVS_BBQ_CODE_LAYOUT_PACKED_8B: cuvsBbqCodeLayout_t = cuvsBbqCodeLayout_t(5);
+}
+#[repr(transparent)]
 #[doc = " Storage layout of BBQ/OSQ quantized component codes in each dataset row.\n CUVS_BBQ_CODE_LAYOUT_PACKED_1B: Each dimension is quantized to a single bit and packed into bytes. Reflects\n Lucene's OptimizedScalarQuantizer.packAsBinary.\n CUVS_BBQ_CODE_LAYOUT_TRANSPOSED_2B: Each dimension is quantized to 2 bits, stored as 2 bitplanes.\n Reflects Lucene's OptimizedScalarQuantizer.transposeDibit. SIMT popc path only\n (paired with a transposed_4b or packed_1b operand);\n CUVS_BBQ_CODE_LAYOUT_TRANSPOSED_4B: Each dimension is quantized to 4 bits, optimized for bitwise operations.\n Reflects Lucene's OptimizedScalarQuantizer.transposeHalfByte. the first bit of\n every dimension is in the first set dimensions bits, or (dimensions/8)\n bytes. The second, third, and fourth bits are in the second, third, and\n fourth set of dimensions bits, respectively. Format used for queries.\n CUVS_BBQ_CODE_LAYOUT_PACKED_4B: Each dimension is quantized to 4 bits, two values are packed into each output\n byte.\n CUVS_BBQ_CODE_LAYOUT_PACKED_7B: Each dimension is quantized to 7 bits and treated as a signed value.\n CUVS_BBQ_CODE_LAYOUT_PACKED_8B: Each dimension is quantized to 8 bits and treated as an unsigned value."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsBbqCodeLayout_t {
-    CUVS_BBQ_CODE_LAYOUT_PACKED_1B = 0,
-    CUVS_BBQ_CODE_LAYOUT_TRANSPOSED_2B = 1,
-    CUVS_BBQ_CODE_LAYOUT_TRANSPOSED_4B = 2,
-    CUVS_BBQ_CODE_LAYOUT_PACKED_4B = 3,
-    CUVS_BBQ_CODE_LAYOUT_PACKED_7B = 4,
-    CUVS_BBQ_CODE_LAYOUT_PACKED_8B = 5,
-}
+pub struct cuvsBbqCodeLayout_t(pub ::std::os::raw::c_uint);
 #[doc = " @brief Better Binary Quantization\n ([BBQ](https://www.elastic.co/search-labs/blog/better-binary-quantization-lucene-elasticsearch))\n is a vector-quantization approach used in Elasticsearch and Apache Lucene. It builds on ideas\n introduced in RaBitQ([Gao and Long](https://arxiv.org/pdf/2405.12497, [Gao et\n al.](https://arxiv.org/pdf/2409.09913)): residual binary codes around a centroid, corrective\n factors, and efficient bitwise comparison of codes at different bit widths. Lucene implements\n this as optimized scalar quantization (OSQ) with packed and bit-plane layouts; Elasticsearch\n exposes it as BBQ.\n\n BBQ in cuVS designed to be compatible with the Lucene/Elasticsearch dataset: a single shared\n centroid, no random rotation, and OSQ codes.\n\n RaBitQ and BBQ in cuVS both compress centroid-relative vectors to low-bit codes and retain\n additional per-vector information so search is better than naïve sign-bit comparison. They differ\n in transformation and scale representation. RaBitQ commonly separates residual magnitude from\n direction, then applies a random orthogonal rotation before binary coding; BBQ uses per-vector\n scalar intervals to interpret the compressed residual codes."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -3096,23 +3123,25 @@ unsafe extern "C" {
     #[doc = " @brief Get whether VQ is used.\n\n @param[in] quantizer product quantizer\n @param[out] use_vq whether VQ is used"]
     pub fn cuvsProductQuantizerGetUseVq(quantizer: cuvsProductQuantizer_t, use_vq: *mut bool) -> cuvsError_t;
 }
-#[repr(u32)]
+impl cuvsRabitqRotatorKind {
+    #[doc = " Dense `padded_dim x padded_dim` random orthogonal matrix (cuBLAS GEMM), O(n * dim^2)."]
+    pub const CUVS_RABITQ_ROTATOR_KIND_MATMUL: cuvsRabitqRotatorKind = cuvsRabitqRotatorKind(0);
+    #[doc = " Fast Hadamard Transform combined with Kac's walk, O(n * dim * log(dim))."]
+    pub const CUVS_RABITQ_ROTATOR_KIND_FHT_KAC: cuvsRabitqRotatorKind = cuvsRabitqRotatorKind(1);
+}
+#[repr(transparent)]
 #[doc = " @brief Random-rotation implementation used before quantization.\n\n Both kinds produce an orthogonal transform of the padded working dimension;\n they differ only in cost and in the amount of state they carry."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsRabitqRotatorKind {
-    #[doc = " Dense `padded_dim x padded_dim` random orthogonal matrix (cuBLAS GEMM), O(n * dim^2)."]
-    CUVS_RABITQ_ROTATOR_KIND_MATMUL = 0,
-    #[doc = " Fast Hadamard Transform combined with Kac's walk, O(n * dim * log(dim))."]
-    CUVS_RABITQ_ROTATOR_KIND_FHT_KAC = 1,
+pub struct cuvsRabitqRotatorKind(pub ::std::os::raw::c_uint);
+impl cuvsRabitqDeltaKind {
+    pub const CUVS_RABITQ_DELTA_KIND_RECONSTRUCTION: cuvsRabitqDeltaKind = cuvsRabitqDeltaKind(0);
+    pub const CUVS_RABITQ_DELTA_KIND_UNBIASED: cuvsRabitqDeltaKind = cuvsRabitqDeltaKind(1);
+    pub const CUVS_RABITQ_DELTA_KIND_PLAIN: cuvsRabitqDeltaKind = cuvsRabitqDeltaKind(2);
 }
-#[repr(u32)]
+#[repr(transparent)]
 #[doc = " @brief Rule used to derive the per-vector reconstruction scale `delta`.\n\n Only relevant for cuvsRabitqTransform / cuvsRabitqTransformResiduals, which\n emit `(codes, delta, vl)`; the full-factor entry points emit\n `(f_add, f_rescale, f_error)` instead and ignore this setting.\n\n In the formulas below, `code` means the signed levels `c - (2^ex_bits - 0.5)` of the stored\n code values `c`, not `c` itself.\n\n - `CUVS_RABITQ_DELTA_KIND_RECONSTRUCTION`: `delta = (|residual| / |code|) * cos(residual, code)`;\n   minimizes reconstruction error.\n - `CUVS_RABITQ_DELTA_KIND_UNBIASED`: `delta = (|residual| / |code|) / cos(residual, code)`;\n   unbiased inner-product estimate.\n - `CUVS_RABITQ_DELTA_KIND_PLAIN`: `delta = |residual| / |code|`; preserves the residual norm,\n   no angular correction."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum cuvsRabitqDeltaKind {
-    CUVS_RABITQ_DELTA_KIND_RECONSTRUCTION = 0,
-    CUVS_RABITQ_DELTA_KIND_UNBIASED = 1,
-    CUVS_RABITQ_DELTA_KIND_PLAIN = 2,
-}
+pub struct cuvsRabitqDeltaKind(pub ::std::os::raw::c_uint);
 #[doc = " @brief RaBitQ quantizer parameters.\n\n These parameters fully describe both the rotator and the encoder: RaBitQ is\n data-oblivious, so none of them are learned from a dataset. This is why the\n factories below take a `dim` instead of a training dataset."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

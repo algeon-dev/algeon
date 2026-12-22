@@ -1,9 +1,9 @@
+#include "cudf_rust/memory_resource_compat.hpp"
 #include "cudf_rust/test_support.h"
 
 #include "execution_context_internal.hpp"
 #include "handle_access.hpp"
 #include "memory/internal.hpp"
-#include "memory_resource_compat.hpp"
 #include "rmm_interop_bridge.hpp"
 #include "shim_common.h"
 

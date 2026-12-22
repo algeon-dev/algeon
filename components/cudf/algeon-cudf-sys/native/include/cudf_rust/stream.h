@@ -44,14 +44,12 @@ cudf_status_t cudf_stream_is_ready(cudf_stream_handle handle, int32_t* out);
 /// remains alive.
 cudf_status_t cudf_stream_raw(cudf_stream_handle handle, void** out);
 
-/// Install Algeon's attempt-owned fork-stream provider.
-///
-/// Installation is process-local and idempotent. Before installation,
-/// libcudf retains its upstream global-pool behavior. After installation,
-/// every parent passed to `fork_streams` must have an active attempt route.
-cudf_status_t cudf_stream_provider_install(void);
-
 /// Register the parent and bounded fork stream set for one attempt.
+///
+/// The first registration installs Algeon's attempt-owned fork-stream provider
+/// for the process. Before installation, libcudf retains its upstream
+/// global-pool behavior. After it, every parent passed to `fork_streams` must
+/// have an active attempt route.
 ///
 /// The last element of `fork_streams` is the parent's reserved fork: the
 /// parent stream is served only from it, and it is never handed to an alias.

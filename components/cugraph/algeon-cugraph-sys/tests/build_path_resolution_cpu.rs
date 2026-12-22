@@ -63,6 +63,8 @@ fn create_cudf_public_headers(prefix: &Path) {
         .expect("write error boundary header");
     fs::write(include_dir.join("memory_resource.h"), "// test memory resource header\n")
         .expect("write memory resource header");
+    fs::write(include_dir.join("memory_resource_compat.hpp"), "// test memory resource compat header\n")
+        .expect("write memory resource compat header");
     let architecture_contract = prefix.join("share/algeon-native/cuda-architectures.env");
     fs::create_dir_all(architecture_contract.parent().expect("architecture contract parent"))
         .expect("create architecture contract directory");
