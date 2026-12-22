@@ -833,11 +833,11 @@ fn capability_admission_rejects_an_unsupported_regexp_replace_in_a_post_join_res
         builder.finish_with_host_sink(join).unwrap()
     };
 
-    let admitted = admit_default(&plan_with_replacement("^b", "c")).expect("an anchored pattern is a decision");
+    let admitted = admit_default(&plan_with_replacement("b", "c")).expect("a translatable pattern is a decision");
     assert!(admitted.rejection().is_none(), "the residual form admits REGEXP_REPLACE");
     for (pattern, replacement, rule) in [
-        ("^b", "", "regexp_replace_replacement_must_not_be_empty"),
-        ("b", "c", "regexp_replace_pattern_must_start_with_anchor"),
+        ("b", "", "regexp_replace_replacement_must_not_be_empty"),
+        (r"\bb", "c", "regexp_pattern_must_not_use_line_or_word_boundaries"),
     ] {
         let decision = admit_default(&plan_with_replacement(pattern, replacement)).expect("the call is a decision");
         let rejection = decision.rejection().expect("the unsupported REGEXP_REPLACE is rejected in the residual");

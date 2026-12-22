@@ -427,14 +427,14 @@ const EXISTING_COVERAGE_CASES: &[GpuGapCase] = &[
     GpuGapCase {
         id: "regexp_replace",
 
-        sql: "SELECT id, regexp_replace(name, '^a', 'x') AS rewritten_name FROM bench",
+        sql: "SELECT id, regexp_replace(name, 'a', 'x') AS rewritten_name FROM bench",
         expected: ExpectedGpuCoverageOutcome::Selected,
     },
     // The expression lowers, and admission rejects its pattern.
     GpuGapCase {
-        id: "regexp_replace_unanchored",
+        id: "regexp_replace_word_boundary",
 
-        sql: "SELECT id, regexp_replace(name, 'a', 'x') AS rewritten_name FROM bench",
+        sql: "SELECT id, regexp_replace(name, '\\ba', 'x') AS rewritten_name FROM bench",
         expected: ExpectedGpuCoverageOutcome::Selected,
     },
     GpuGapCase {
@@ -778,7 +778,7 @@ fn assert_native_ir_details(case: &GpuGapCase, lowering: &NativeLoweringResult) 
                 "the cast that can fail stays in the semi join residual instead of a pre-join column"
             );
         },
-        "regexp_replace" | "regexp_replace_unanchored" | "regexp_replace_nested" => {
+        "regexp_replace" | "regexp_replace_word_boundary" | "regexp_replace_nested" => {
             let plan = lowering.plan.as_ref().expect("REGEXP_REPLACE case should lower to a native plan");
             let decision = admit(
                 plan,
@@ -788,8 +788,8 @@ fn assert_native_ir_details(case: &GpuGapCase, lowering: &NativeLoweringResult) 
             )
             .expect("REGEXP_REPLACE plan admission should not fail");
             let rule = decision.rejection().and_then(|rejection| rejection.facts.get("rule")).map(String::as_str);
-            let expected =
-                (case.id == "regexp_replace_unanchored").then_some("regexp_replace_pattern_must_start_with_anchor");
+            let expected = (case.id == "regexp_replace_word_boundary")
+                .then_some("regexp_pattern_must_not_use_line_or_word_boundaries");
             assert_eq!(rule, expected, "{}", case.id);
         },
         "literal_only_projection" | "values_table" => {

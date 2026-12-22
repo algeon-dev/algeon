@@ -4,6 +4,7 @@ use cudf::{Exec, interop::arrow_host::arrow_type_from_cudf_dtype};
 use query_planning::{
     expr::{alias_wrapped_column, representation_cast_column},
     plan::ProjectionOutput,
+    regex_pattern::LibcudfRegexReplacement,
 };
 use query_runtime::observability::{
     RuntimeOperatorStageGuard, RuntimeOperatorStageIdentity, RuntimeOperatorStageKind, stage_context_from_execution,
@@ -15,7 +16,7 @@ use super::{
     cudf_dtype_from_arrow_type, cudf_query_error, datafusion_order_columns, is_supported_arrow_implicit_cast,
     lower_projection_output_expr, projection_schema_mismatch_error,
 };
-use crate::rapids_backend::rapids_backend;
+use crate::{prepared::lower_regex_replacement, rapids_backend::rapids_backend};
 
 pub(in crate::exec) fn execute_projection_with_budget(
     context: &ExecutionContext,
@@ -179,6 +180,11 @@ fn prepare_projection_regexp_replace(
                 },
                 RegexpReplacePreflightClass::DirectColumn { column_name, pattern, replacement } => {
                     saw_supported_regexp = true;
+                    let LibcudfRegexReplacement { pattern, template } = lower_regex_replacement(
+                        pattern,
+                        replacement,
+                        "query_engine.projection.regexp_replace_preflight",
+                    )?;
                     let series = frame.series(column_name).map_err(|error| {
                         cudf_query_error(
                             "query_engine.projection.regexp_replace_preflight",
@@ -194,7 +200,7 @@ fn prepare_projection_regexp_replace(
                     // separate token rebinds provenance and prevents reinsertion
                     // into the input frame.
                     let timer = Instant::now();
-                    let prepared = series.prepare_replace_with_backrefs(pattern, replacement).map_err(|error| {
+                    let prepared = series.prepare_replace_with_backrefs(&pattern, &template).map_err(|error| {
                         cudf_query_error(
                             "query_engine.projection.regexp_replace_preflight",
                             "failed to prepare REGEXP_REPLACE reusable size state",
