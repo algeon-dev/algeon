@@ -74,6 +74,12 @@ pub(crate) fn validate_aggregate_expr_capability(
             expression_family: "aggregate",
         });
     }
+    if !parameter_is_valid(aggregate_expr) {
+        return Err(ExpressionCapabilityRejection {
+            reason: "aggregate_parameter_does_not_match_function",
+            expression_family: "aggregate",
+        });
+    }
     if let Some(filter) = &aggregate_expr.filter {
         validate_general_expr_capability(filter).map_err(|rejection| ExpressionCapabilityRejection {
             reason: rejection.reason,
@@ -94,6 +100,15 @@ pub(crate) fn validate_aggregate_expr_capability(
         });
     }
     validate_column_expr_capability(&aggregate_expr.expr)
+}
+
+fn parameter_is_valid(aggregate_expr: &AggregateExpr) -> bool {
+    match (aggregate_expr.function, &aggregate_expr.parameter) {
+        (AggregateFunction::Percentile, Some(LiteralValue::Float64(fraction))) => (0.0..=1.0).contains(fraction),
+        (AggregateFunction::StringAgg, Some(LiteralValue::Utf8(_))) => true,
+        (AggregateFunction::Percentile | AggregateFunction::StringAgg, _) => false,
+        (_, parameter) => parameter.is_none(),
+    }
 }
 
 /// A non-null literal, possibly aliased: the planner's count-star argument.

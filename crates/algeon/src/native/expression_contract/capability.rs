@@ -17,12 +17,17 @@ use datafusion::{
     },
     functions_aggregate::{
         approx_distinct::ApproxDistinct,
+        approx_median::ApproxMedian,
+        approx_percentile_cont::ApproxPercentileCont,
+        array_agg::ArrayAgg,
         average::Avg,
         bool_and_or::{BoolAnd, BoolOr},
         count::Count,
         median::Median,
         min_max::{Max, Min},
+        percentile_cont::PercentileCont,
         stddev::{Stddev, StddevPop},
+        string_agg::StringAgg,
         sum::Sum,
         variance::{VariancePopulation, VarianceSample},
     },
@@ -217,8 +222,8 @@ fn is_builtin_scalar_impl(fun: &ScalarUDF, builtin: &ScalarUDF) -> bool {
 /// `None` and falls back to CPU.
 ///
 /// `bool_and` and `bool_or` are the minimum and maximum over booleans, where
-/// false orders before true. `approx_distinct` is an estimate in DataFusion
-/// and exact natively.
+/// false orders before true. `approx_distinct`, `approx_median` and
+/// `approx_percentile_cont` are estimates in DataFusion and exact natively.
 pub(in crate::native) fn native_aggregate_function_kind(fun: &AggregateUDF) -> Option<NativeAggregateFunction> {
     let implementation = fun.inner().as_ref() as &dyn Any;
     if implementation.is::<Sum>() {
@@ -233,8 +238,14 @@ pub(in crate::native) fn native_aggregate_function_kind(fun: &AggregateUDF) -> O
         Some(NativeAggregateFunction::NUnique)
     } else if implementation.is::<Avg>() {
         Some(NativeAggregateFunction::Avg)
-    } else if implementation.is::<Median>() {
+    } else if implementation.is::<Median>() || implementation.is::<ApproxMedian>() {
         Some(NativeAggregateFunction::Median)
+    } else if implementation.is::<PercentileCont>() || implementation.is::<ApproxPercentileCont>() {
+        Some(NativeAggregateFunction::Percentile)
+    } else if implementation.is::<ArrayAgg>() {
+        Some(NativeAggregateFunction::ArrayAgg)
+    } else if implementation.is::<StringAgg>() {
+        Some(NativeAggregateFunction::StringAgg)
     } else if implementation.is::<Stddev>() {
         Some(NativeAggregateFunction::StddevSamp)
     } else if implementation.is::<StddevPop>() {

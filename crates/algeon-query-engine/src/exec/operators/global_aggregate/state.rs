@@ -26,8 +26,11 @@ pub(in crate::exec) fn partial_global_aggregate_spec(spec: &AggregateSpec) -> Ag
                         global_valid_count_state_alias(expr.alias.as_str()),
                     ),
                 ],
-                AggregateFunction::Median => {
-                    unreachable!("median aggregate does not have a native global partial/final state")
+                AggregateFunction::Median
+                | AggregateFunction::Percentile
+                | AggregateFunction::ArrayAgg
+                | AggregateFunction::StringAgg => {
+                    unreachable!("a whole-group aggregate does not have a native global partial/final state")
                 },
                 AggregateFunction::Count | AggregateFunction::NUnique => {
                     vec![expr.clone()]
@@ -70,11 +73,14 @@ pub(in crate::exec) fn partial_global_aggregate_output_schema(
                     false,
                 ));
             },
-            AggregateFunction::Median => {
+            AggregateFunction::Median
+            | AggregateFunction::Percentile
+            | AggregateFunction::ArrayAgg
+            | AggregateFunction::StringAgg => {
                 return Err(QueryError::new(
                     QueryErrorCode::UnsupportedOperator,
                     "query_engine.global_aggregate.state_schema",
-                    "median aggregate does not have a native global partial/final state",
+                    "a whole-group aggregate does not have a native global partial/final state",
                 )
                 .with_fact("alias", expr.alias.as_str()));
             },
@@ -126,8 +132,11 @@ pub(in crate::exec) fn final_global_aggregate_spec(spec: &AggregateSpec) -> Aggr
                         ),
                     ]
                 },
-                AggregateFunction::Median => {
-                    unreachable!("median aggregate does not have a native global final-merge state")
+                AggregateFunction::Median
+                | AggregateFunction::Percentile
+                | AggregateFunction::ArrayAgg
+                | AggregateFunction::StringAgg => {
+                    unreachable!("a whole-group aggregate does not have a native global final-merge state")
                 },
                 AggregateFunction::StddevSamp
                 | AggregateFunction::StddevPop

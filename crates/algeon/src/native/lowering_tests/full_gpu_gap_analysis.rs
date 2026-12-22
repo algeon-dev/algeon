@@ -62,11 +62,29 @@ const AGGREGATE_FUNCTION_CASES: &[GpuGapCase] = &[
         id: "aggregate_approx_percentile_cont",
 
         sql: "SELECT APPROX_PERCENTILE_CONT(score, 0.5) AS median_score FROM bench",
+        expected: ExpectedGpuCoverageOutcome::Selected,
+    },
+    GpuGapCase {
+        id: "aggregate_approx_percentile_cont_with_weight",
+
+        sql: "SELECT APPROX_PERCENTILE_CONT_WITH_WEIGHT(score, payload, 0.5) AS median_score FROM bench",
         expected: ExpectedGpuCoverageOutcome::NotSupported {
             reason: CapabilityReason::UnsupportedOperator,
-            unsupported_category: "aggregate_approx_percentile_cont",
-            blocking: ("aggregate_function", "aggregate function approx_percentile_cont"),
+            unsupported_category: "aggregate_approx_percentile_cont_with_weight",
+            blocking: ("aggregate_function", "aggregate function approx_percentile_cont_with_weight"),
         },
+    },
+    GpuGapCase {
+        id: "aggregate_array_agg",
+
+        sql: "SELECT key, ARRAY_AGG(name) AS names FROM bench GROUP BY key",
+        expected: ExpectedGpuCoverageOutcome::Selected,
+    },
+    GpuGapCase {
+        id: "aggregate_string_agg",
+
+        sql: "SELECT key, STRING_AGG(name, ',') AS names FROM bench GROUP BY key",
+        expected: ExpectedGpuCoverageOutcome::Selected,
     },
 ];
 

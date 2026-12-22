@@ -40,7 +40,7 @@ use crate::{
         graph_result_schema_for_vertex_type,
     },
     prepared::{
-        AvgStateAliases, aggregate_spec_has_avg, aggregate_spec_has_distinct,
+        AvgStateAliases, WholeGroupStateAliases, aggregate_spec_has_avg, aggregate_spec_has_distinct,
         aggregate_spec_has_floating_statistical_aggregate, avg_declared_sum_state_type, avg_division_type,
         lower_column_expr, lower_named_column_expr, lower_sort_spec,
     },

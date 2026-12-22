@@ -63,10 +63,14 @@ pub(crate) enum AggregateDefect {
     /// The filters of the final and partial stages differ.
     Filter,
     ArgumentCount(usize),
+    /// A percentile, delimiter or centroid count that is not a valid constant.
+    Arguments,
+    IgnoreNulls,
     /// The function has no partial-stage native kernel.
     PartialStage,
-    /// `MEDIAN` next to a floating-point statistical aggregate.
-    MedianWithStatistical,
+    /// An aggregate that reads whole groups, such as `MEDIAN`, next to a
+    /// floating-point statistical aggregate.
+    WholeGroupWithStatistical,
     /// The function has no native kernel for grouping sets.
     GroupingSets,
     /// DataFusion reads the aggregate input through more than one partition,
@@ -82,8 +86,10 @@ impl AggregateDefect {
             Self::OrderBy => "order_by",
             Self::Filter => "filter",
             Self::ArgumentCount(_) => "argument_count",
+            Self::Arguments => "arguments",
+            Self::IgnoreNulls => "ignore_nulls",
             Self::PartialStage => "partial_stage",
-            Self::MedianWithStatistical => "median_with_statistical",
+            Self::WholeGroupWithStatistical => "whole_group_with_statistical",
             Self::GroupingSets => "grouping_sets",
             Self::PartitionedInput => "partitioned_input",
         }
@@ -288,10 +294,16 @@ fn plan_blocking(blocker: &PlanBlocker) -> Blocking {
                 AggregateDefect::ArgumentCount(count) => {
                     format!("aggregate function {function} with {count} arguments")
                 },
+                AggregateDefect::Arguments => {
+                    format!(
+                        "aggregate function {function} with a second or third argument that is not a valid constant"
+                    )
+                },
+                AggregateDefect::IgnoreNulls => format!("aggregate function {function} with IGNORE NULLS"),
                 AggregateDefect::PartialStage => {
                     format!("aggregate function {function} in a partial aggregation stage")
                 },
-                AggregateDefect::MedianWithStatistical => {
+                AggregateDefect::WholeGroupWithStatistical => {
                     format!("aggregate function {function} next to a standard deviation or variance aggregate")
                 },
                 AggregateDefect::GroupingSets => {

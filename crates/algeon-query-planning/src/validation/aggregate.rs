@@ -6,8 +6,9 @@
 //! binding produces (`BackendCapabilities::aggregate_output_names`); the
 //! declared output schema must list those names in that order, so the proof
 //! and the schema check read one result. Two state contracts reserve internal
-//! aliases a visible output may not reuse: AVG expands into sum and count
-//! state columns (`AvgStateAliases`), and a global SUM, MIN or MAX partial
+//! aliases a visible output may not reuse: AVG and the whole-group aggregates
+//! expand into state columns (`AvgStateAliases`, `WholeGroupStateAliases`), and
+//! a global SUM, MIN or MAX partial
 //! carries a valid-count column (`global_valid_count_state_alias`) that the
 //! final merge sums to learn whether any non-null input existed.
 
@@ -15,7 +16,7 @@ use arrow::datatypes::SchemaRef as ArrowSchemaRef;
 
 use super::{
     AggregateExpr, AggregateFunction, AggregateNode, AggregateSpec, ArrowDataType, AvgStateAliases, Expr, LiteralValue,
-    QueryError, QueryErrorCode, Result, aggregate_spec_has_avg, aggregate_spec_has_distinct,
+    QueryError, QueryErrorCode, Result, WholeGroupStateAliases, aggregate_spec_has_avg, aggregate_spec_has_distinct,
     aggregate_spec_has_floating_statistical_aggregate, avg_division_type, lower_column_expr, lower_named_column_expr,
 };
 use crate::{
@@ -105,18 +106,22 @@ pub(crate) fn aggregate_argument_use(spec: &AggregateSpec, expr: &AggregateExpr)
     }
 }
 
-pub(crate) fn validate_avg_state_alias_collisions(spec: &AggregateSpec, operation: &'static str) -> Result<()> {
-    if !aggregate_spec_has_avg(spec) {
-        return Ok(());
-    }
+/// Rejects a visible output that takes the name of a state column an AVG or a
+/// whole-group aggregate of `spec` adds to the aggregation.
+fn validate_state_alias_collisions(spec: &AggregateSpec, operation: &'static str) -> Result<()> {
     let reserved_aliases = spec
         .aggr_exprs
         .iter()
         .enumerate()
-        .filter(|(_, expr)| expr.function == AggregateFunction::Avg)
-        .flat_map(|(index, _)| AvgStateAliases::for_aggregate_index(index).output_names())
+        .flat_map(|(index, expr)| match expr.function {
+            AggregateFunction::Avg => AvgStateAliases::for_aggregate_index(index).output_names().to_vec(),
+            function if function.reads_whole_group() => {
+                WholeGroupStateAliases::for_aggregate_index(index).output_names().to_vec()
+            },
+            _ => Vec::new(),
+        })
         .collect::<Vec<_>>();
-    validate_reserved_aggregate_aliases(spec, operation, &reserved_aliases, "AVG")
+    validate_reserved_aggregate_aliases(spec, operation, &reserved_aliases, "aggregate")
 }
 
 pub fn validate_avg_output_fields(spec: &AggregateSpec, output_schema: &ArrowSchemaRef) -> Result<()> {
@@ -235,6 +240,7 @@ pub(super) fn validate_aggregate_capability(
         }
         return Ok(());
     }
+    validate_state_alias_collisions(&node.spec, "query_engine.aggregate.validate_state_alias")?;
     let validation_spec = aggregate_validation_spec(&node.spec);
     let output_names = ctx.backend().aggregate_output_names(&validation_spec, AggregateBinding::SingleStage)?;
     validate_aggregate_output_names(
@@ -269,9 +275,7 @@ fn aggregate_validation_spec(spec: &AggregateSpec) -> AggregateSpec {
 }
 
 pub fn validate_global_aggregate_capability(spec: &AggregateSpec, output_schema: &ArrowSchemaRef) -> Result<()> {
-    if aggregate_spec_has_avg(spec) {
-        validate_avg_state_alias_collisions(spec, "query_engine.global_aggregate.validate_avg_state_alias")?;
-    }
+    validate_state_alias_collisions(spec, "query_engine.global_aggregate.validate_state_alias")?;
     let expected_output_names = spec.aggr_exprs.iter().map(|expr| expr.alias.clone()).collect::<Vec<_>>();
     let schema_output_names = output_schema.fields().iter().map(|field| field.name().clone()).collect::<Vec<_>>();
     if expected_output_names != schema_output_names {

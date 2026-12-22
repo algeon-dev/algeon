@@ -39,7 +39,10 @@ fn scalar_filtered_aggregate_expr_supported(expr: &AggregateExpr) -> bool {
         | AggregateFunction::Min
         | AggregateFunction::Max
         | AggregateFunction::Avg => scalar_aggregate_value_expr_supported(&expr.expr),
-        AggregateFunction::Median => false,
+        AggregateFunction::Median
+        | AggregateFunction::Percentile
+        | AggregateFunction::ArrayAgg
+        | AggregateFunction::StringAgg => false,
         AggregateFunction::StddevSamp
         | AggregateFunction::StddevPop
         | AggregateFunction::VarSamp

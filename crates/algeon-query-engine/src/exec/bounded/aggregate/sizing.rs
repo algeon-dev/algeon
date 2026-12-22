@@ -150,8 +150,11 @@ fn global_partial_aggregate_upper_bound_columns(
                     "global aggregate valid-count state",
                 )?));
             },
-            // A median has no partial state, so no partial size bounds it.
-            AggregateFunction::Median => return Ok(None),
+            // A whole-group aggregate has no partial state, so no partial size bounds it.
+            AggregateFunction::Median
+            | AggregateFunction::Percentile
+            | AggregateFunction::ArrayAgg
+            | AggregateFunction::StringAgg => return Ok(None),
             AggregateFunction::Count | AggregateFunction::NUnique => {
                 columns.push(partial_column_for_field_and_optional_input(
                     execution,
@@ -274,7 +277,10 @@ fn grouped_partial_aggregate_upper_bound_columns(
                     input,
                 )?);
             },
-            AggregateFunction::Median => return Ok(None),
+            AggregateFunction::Median
+            | AggregateFunction::Percentile
+            | AggregateFunction::ArrayAgg
+            | AggregateFunction::StringAgg => return Ok(None),
             AggregateFunction::StddevSamp
             | AggregateFunction::StddevPop
             | AggregateFunction::VarSamp

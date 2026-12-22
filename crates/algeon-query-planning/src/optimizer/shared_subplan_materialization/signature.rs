@@ -672,10 +672,13 @@ fn push_contract_value(output: &mut String, key: &str, value: &str) {
 /// source expression under different aliases compare equal.
 pub(super) fn aggregate_expr_signature(plan: &QueryPlan, input: NodeId, expr: &AggregateExpr) -> String {
     format!(
-        "fn={};distinct={};arg={};filter={};alias={}",
+        "fn={};distinct={};arg={};parameter={};filter={};alias={}",
         aggregate_function_signature(expr.function),
         expr.distinct,
         aggregate_input_expr_signature(plan, input, &expr.expr),
+        expr.parameter
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |parameter| Expr::literal(parameter.clone()).to_string()),
         expr.filter
             .as_ref()
             .map_or_else(|| "none".to_string(), |filter| aggregate_input_expr_signature(plan, input, filter)),

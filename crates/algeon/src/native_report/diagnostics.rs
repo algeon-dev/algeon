@@ -141,10 +141,12 @@ fn plan_blocker_category(blocker: &PlanBlocker) -> Option<String> {
             AggregateDefect::OrderBy => "aggregate_order_by".to_string(),
             AggregateDefect::Filter => "aggregate_filter".to_string(),
             AggregateDefect::ArgumentCount(_) => "aggregate_argument_count".to_string(),
+            AggregateDefect::Arguments => "aggregate_arguments".to_string(),
+            AggregateDefect::IgnoreNulls => "aggregate_ignore_nulls".to_string(),
             AggregateDefect::PartitionedInput => "aggregate_partitioned_input".to_string(),
             AggregateDefect::UnsupportedFunction
             | AggregateDefect::PartialStage
-            | AggregateDefect::MedianWithStatistical
+            | AggregateDefect::WholeGroupWithStatistical
             | AggregateDefect::GroupingSets => format!("aggregate_{}", stable_identifier(function)),
         }),
         PlanBlocker::Window { function, defect } => match defect {

@@ -49,6 +49,9 @@ reads only the top-level validity of the column.
 | `List`, `LargeList`, `FixedSizeList` with any other child | None | No implicit cast of the child type. |
 | `Null` | None | The untyped null column type. |
 
+`array_agg` returns `List<T>` for the element types that `List<T>` carries and
+is rejected for any other input type.
+
 ## List column limits
 
 A GPU column can hold at most **2,147,483,647 rows**. For lists, the same

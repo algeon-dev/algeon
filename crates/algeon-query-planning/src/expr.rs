@@ -1096,12 +1096,16 @@ pub struct AggregateExpr {
     pub distinct: bool,
     /// Optional per-aggregate SQL `FILTER (WHERE ...)` predicate.
     pub filter: Option<Expr>,
+    /// Constant second argument of the function; see
+    /// [`AggregateFunction::Percentile`] and [`AggregateFunction::StringAgg`].
+    /// Every other function has none.
+    pub parameter: Option<LiteralValue>,
 }
 
 impl AggregateExpr {
     /// Creates a non-DISTINCT aggregate expression.
     pub fn new(function: AggregateFunction, expr: Expr, alias: impl Into<String>) -> Self {
-        Self { function, expr, alias: alias.into(), distinct: false, filter: None }
+        Self { function, expr, alias: alias.into(), distinct: false, filter: None, parameter: None }
     }
 
     /// Sets the SQL DISTINCT flag.
@@ -1113,6 +1117,12 @@ impl AggregateExpr {
     /// Sets an optional SQL aggregate filter predicate.
     pub fn with_filter(mut self, filter: Option<Expr>) -> Self {
         self.filter = filter;
+        self
+    }
+
+    /// Sets the constant second argument of the function.
+    pub fn with_parameter(mut self, parameter: Option<LiteralValue>) -> Self {
+        self.parameter = parameter;
         self
     }
 }
@@ -1149,6 +1159,22 @@ pub enum AggregateFunction {
     /// state model and must remain single-stage unless an explicit state
     /// representation is added.
     Median,
+    /// Value at a fraction of the sorted non-null inputs, interpolated between
+    /// the two nearest values.
+    ///
+    /// The parameter is the fraction as a `Float64` in `[0, 1]`, counted from
+    /// the smallest value; a descending percentile `p` is the fraction `1 - p`.
+    /// `Median` is the fraction 0.5.
+    Percentile,
+    /// The inputs of a group as a list in input row order, nulls included.
+    ///
+    /// A group without a retained row produces null instead of an empty list.
+    ArrayAgg,
+    /// The non-null string inputs of a group joined in input row order.
+    ///
+    /// The parameter is the delimiter as a `Utf8` literal. A group without a
+    /// non-null input produces null.
+    StringAgg,
     /// SQL sample standard deviation.
     StddevSamp,
     /// SQL population standard deviation.
@@ -1164,6 +1190,21 @@ impl AggregateFunction {
     /// governed by the statistical aggregate execution contract.
     pub const fn is_floating_statistical(self) -> bool {
         matches!(self, Self::StddevSamp | Self::StddevPop | Self::VarSamp | Self::VarPop)
+    }
+
+    /// Returns true for a function without mergeable partial state: every value
+    /// of a group must reach one aggregation.
+    ///
+    /// An exact distinct count reads whole groups too. It is described by
+    /// [`AggregateExpr::distinct`] and [`Self::NUnique`], because it runs in
+    /// grouping sets and beside other functions these cannot join.
+    pub const fn reads_whole_group(self) -> bool {
+        matches!(self, Self::Median | Self::Percentile | Self::ArrayAgg | Self::StringAgg)
+    }
+
+    /// Returns true when the result depends on the order of the input rows.
+    pub const fn is_order_sensitive(self) -> bool {
+        matches!(self, Self::ArrayAgg | Self::StringAgg)
     }
 
     /// Degrees-of-freedom correction for floating statistical aggregates.
@@ -1185,6 +1226,9 @@ impl AggregateFunction {
             Self::NUnique => "nunique",
             Self::Avg => "avg",
             Self::Median => "median",
+            Self::Percentile => "percentile",
+            Self::ArrayAgg => "array_agg",
+            Self::StringAgg => "string_agg",
             Self::StddevSamp => "stddev_samp",
             Self::StddevPop => "stddev_pop",
             Self::VarSamp => "var_samp",

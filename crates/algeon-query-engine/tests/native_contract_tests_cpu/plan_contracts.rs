@@ -125,7 +125,7 @@ fn aggregate_strategy_capability_treats_median_as_single_stage_only() {
     assert_eq!(final_merge.selected_strategy, AggregateExecutionStrategy::LibcudfGroupby);
     assert_eq!(
         final_merge.facts.get("partitioned_merge_rejected_reason").map(String::as_str),
-        Some("partitioned_merge_median_unsupported")
+        Some("partitioned_merge_whole_group_aggregate_unsupported")
     );
 }
 
@@ -155,32 +155,59 @@ fn aggregate_node_capability_rejects_mixed_median_and_floating_statistical_funct
         panic!("mixed median/statistical aggregate should reject, got {:?}", node.executable);
     };
     assert_eq!(*reason, Reason::UnsupportedAggregateExpressionCapability);
-    assert_eq!(facts.get("rule").map(String::as_str), Some("median_floating_statistical_mixed_unsupported"));
+    assert_eq!(facts.get("rule").map(String::as_str), Some("whole_group_floating_statistical_mixed_unsupported"));
     assert_eq!(facts.get("expression_family").map(String::as_str), Some("aggregate"));
 }
 
 #[test]
-fn aggregate_node_capability_rejects_decimal_median_input_type() {
-    let input_schema = Arc::new(Schema::new(vec![Field::new("amount", DataType::Decimal128(15, 2), false)]));
-    let output_schema = Arc::new(Schema::new(vec![Field::new("median_amount", DataType::Decimal128(15, 2), true)]));
-    let aggregate = AggregateSpec::new(
-        vec![],
-        vec![AggregateExpr::new(AggregateFunction::Median, Expr::column("amount"), "median_amount")],
-    );
+fn aggregate_node_capability_rejects_whole_group_aggregates_it_cannot_run() {
+    let fraction = |value| Some(LiteralValue::Float64(value));
+    let delimiter = || Some(LiteralValue::Utf8(",".to_string()));
+    let timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+    let input_type = "unsupported_whole_group_aggregate_input_type";
+    let parameter = "aggregate_parameter_does_not_match_function";
+    for (function, value, data_type, rejection) in [
+        (AggregateFunction::Median, None, DataType::Float32, None),
+        (AggregateFunction::Median, None, DataType::Decimal128(15, 2), Some(input_type)),
+        (AggregateFunction::Median, fraction(0.5), DataType::Float64, Some(parameter)),
+        (AggregateFunction::Percentile, fraction(0.0), DataType::Float64, None),
+        (AggregateFunction::Percentile, fraction(1.0), DataType::Int64, None),
+        (AggregateFunction::Percentile, fraction(1.5), DataType::Float64, Some(parameter)),
+        (AggregateFunction::Percentile, fraction(f64::NAN), DataType::Float64, Some(parameter)),
+        (AggregateFunction::Percentile, None, DataType::Float64, Some(parameter)),
+        (AggregateFunction::Percentile, fraction(0.5), DataType::Utf8, Some(input_type)),
+        (AggregateFunction::StringAgg, delimiter(), DataType::Utf8View, None),
+        (AggregateFunction::StringAgg, None, DataType::Utf8, Some(parameter)),
+        (AggregateFunction::StringAgg, delimiter(), DataType::Int64, Some(input_type)),
+        (AggregateFunction::ArrayAgg, None, DataType::Utf8, None),
+        (AggregateFunction::ArrayAgg, None, timestamp, Some(input_type)),
+        (AggregateFunction::Sum, delimiter(), DataType::Int64, Some(parameter)),
+    ] {
+        let case = format!("{function:?} {value:?} over {data_type:?}");
+        let schema = |data_type: &DataType| Arc::new(Schema::new(vec![Field::new("value", data_type.clone(), true)]));
+        let output_type = match function {
+            AggregateFunction::ArrayAgg => DataType::new_list(data_type.clone(), true),
+            AggregateFunction::StringAgg => DataType::LargeUtf8,
+            _ => data_type.clone(),
+        };
+        let expr = AggregateExpr::new(function, Expr::column("value"), "value").with_parameter(value);
+        let mut builder = QueryPlanBuilder::new();
+        let source = builder.add_source(SourceNode::GpuResident(GpuResidentSource::new("input", schema(&data_type))));
+        let aggregate_id =
+            builder.add_aggregate(source, AggregateSpec::new(vec![], vec![expr]), schema(&output_type)).unwrap();
+        let plan = builder.finish_gpu_resident(aggregate_id).unwrap();
+        let analysis = plan.capability_analysis(rapids_analysis_context(PlanningPolicy::default()));
 
-    let mut builder = QueryPlanBuilder::new();
-    let source = builder.add_source(SourceNode::GpuResident(GpuResidentSource::new("input", input_schema)));
-    let aggregate_id = builder.add_aggregate(source, aggregate, output_schema).unwrap();
-    let plan = builder.finish_gpu_resident(aggregate_id).unwrap();
-    let analysis = plan.capability_analysis(rapids_analysis_context(PlanningPolicy::default()));
-
-    let node = analysis.nodes.iter().find(|node| node.node_id == aggregate_id).expect("aggregate node capability");
-    let CapabilityDecision::Rejected { reason, facts } = &node.executable else {
-        panic!("Decimal median aggregate should reject, got {:?}", node.executable);
-    };
-    assert_eq!(*reason, Reason::UnsupportedAggregateExpressionCapability);
-    assert_eq!(facts.get("rule").map(String::as_str), Some("unsupported_median_input_type"));
-    assert_eq!(facts.get("data_type").map(String::as_str), Some("Decimal128(15, 2)"));
+        let node = analysis.nodes.iter().find(|node| node.node_id == aggregate_id).expect("aggregate node capability");
+        let actual = match &node.executable {
+            CapabilityDecision::Rejected { reason, facts } => {
+                assert_eq!(*reason, Reason::UnsupportedAggregateExpressionCapability, "{case}");
+                facts.get("rule").map(String::as_str)
+            },
+            _ => None,
+        };
+        assert_eq!(actual, rejection, "{case}");
+    }
 }
 
 fn aggregate_strategy_capability_keeps_libcudf_groupby_for_single_stage() {

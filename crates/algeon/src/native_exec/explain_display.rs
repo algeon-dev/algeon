@@ -1056,7 +1056,12 @@ fn format_aggregate_exprs_spaced(expressions: &[AggregateExpr]) -> String {
             .map(|expr| {
                 let distinct = if expr.distinct { "DISTINCT " } else { "" };
                 let filter = expr.filter.as_ref().map(|filter| format!(" FILTER ({filter})")).unwrap_or_default();
-                format!("{:?}({distinct}{}){filter} AS {}", expr.function, expr.expr, expr.alias)
+                let parameter = expr
+                    .parameter
+                    .as_ref()
+                    .map(|parameter| format!(", {}", Expr::literal(parameter.clone())))
+                    .unwrap_or_default();
+                format!("{:?}({distinct}{}{parameter}){filter} AS {}", expr.function, expr.expr, expr.alias)
             })
             .collect::<Vec<_>>()
             .join(", ")

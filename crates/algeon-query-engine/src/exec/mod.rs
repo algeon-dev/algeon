@@ -26,8 +26,8 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use cudf::{
-    AggSpec as CudfAggSpec, BudgetedExecutionOutcome, DataFrame, DuplicateKeepOption, Exec, ExecutionBudgetRequest,
-    ExecutionBudgetToken, GroupByAgg, GroupByOptions, ReduceAgg, ShiftSpec as CudfShiftSpec,
+    AggSpec as CudfAggSpec, BudgetedExecutionOutcome, BudgetedOutput, DataFrame, DuplicateKeepOption, Exec,
+    ExecutionBudgetRequest, ExecutionBudgetToken, GroupByAgg, GroupByOptions, ReduceAgg, ShiftSpec as CudfShiftSpec,
     SortOptions as CudfSortOptions,
     core::Scalar as CudfScalar,
     frame::dataframe::{DropDuplicatesOptions, InfoDetail, ParquetReadOptions, SourceRead},
