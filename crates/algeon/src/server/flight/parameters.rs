@@ -18,7 +18,7 @@ use datafusion::{
     logical_expr::Expr,
     optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule},
     sql::{
-        parser::Statement as DataFusionSqlStatement,
+        parser::{CopyToSource, Statement as DataFusionSqlStatement},
         sqlparser::ast::{Expr as SqlExpr, Value as SqlValue, visit_expressions, visit_expressions_mut},
     },
 };
@@ -51,19 +51,45 @@ fn invalid(operation: &'static str, message: impl Into<String>) -> Error {
     Error::new(ErrorCode::InvalidRequest, operation, message)
 }
 
-/// Unwraps `EXPLAIN`, the only DataFusion statement that contains another one.
-fn explained(mut statement: &DataFusionSqlStatement) -> &DataFusionSqlStatement {
+/// Visits the expressions of an SQL statement, also below the DataFusion
+/// statements that contain one, `EXPLAIN` and `COPY`.
+fn visit_statement(
+    mut statement: &DataFusionSqlStatement,
+    visitor: impl FnMut(&SqlExpr) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     while let DataFusionSqlStatement::Explain(explain) = statement {
         statement = &explain.statement;
     }
-    statement
+    match statement {
+        DataFusionSqlStatement::Statement(statement) => visit_expressions(statement.as_ref(), visitor),
+        DataFusionSqlStatement::CopyTo(copy) => match &copy.source {
+            CopyToSource::Query(query) => visit_expressions(query.as_ref(), visitor),
+            CopyToSource::Relation(_) => ControlFlow::Continue(()),
+        },
+        _ => ControlFlow::Continue(()),
+    }
+}
+
+/// [`visit_statement`] for changes.
+fn visit_statement_mut(
+    mut statement: &mut DataFusionSqlStatement,
+    visitor: impl FnMut(&mut SqlExpr) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    while let DataFusionSqlStatement::Explain(explain) = statement {
+        statement = &mut explain.statement;
+    }
+    match statement {
+        DataFusionSqlStatement::Statement(statement) => visit_expressions_mut(statement.as_mut(), visitor),
+        DataFusionSqlStatement::CopyTo(copy) => match &mut copy.source {
+            CopyToSource::Query(query) => visit_expressions_mut(query.as_mut(), visitor),
+            CopyToSource::Relation(_) => ControlFlow::Continue(()),
+        },
+        _ => ControlFlow::Continue(()),
+    }
 }
 
 pub(super) fn has_placeholders(statement: &DataFusionSqlStatement) -> bool {
-    let DataFusionSqlStatement::Statement(statement) = explained(statement) else {
-        return false;
-    };
-    visit_expressions(statement.as_ref(), |expression| match expression {
+    visit_statement(statement, |expression| match expression {
         SqlExpr::Value(value) if matches!(value.value, SqlValue::Placeholder(_)) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     })
@@ -73,19 +99,10 @@ pub(super) fn has_placeholders(statement: &DataFusionSqlStatement) -> bool {
 /// Rewrites `?` placeholders to `$1`, `$2` and so on in the order of the SQL
 /// text, and returns the number of parameters. DataFusion identifies a
 /// parameter by its number only.
-pub(super) fn number_placeholders(
-    mut statement: &mut DataFusionSqlStatement,
-    operation: &'static str,
-) -> Result<usize> {
-    while let DataFusionSqlStatement::Explain(explain) = statement {
-        statement = &mut explain.statement;
-    }
-    let DataFusionSqlStatement::Statement(statement) = statement else {
-        return Ok(0);
-    };
+pub(super) fn number_placeholders(statement: &mut DataFusionSqlStatement, operation: &'static str) -> Result<usize> {
     let mut numbers = HashSet::new();
     let mut positions = Vec::new();
-    let named = visit_expressions(statement.as_ref(), |expression| {
+    let named = visit_statement(statement, |expression| {
         if let SqlExpr::Value(value) = expression
             && let SqlValue::Placeholder(name) = &value.value
         {
@@ -111,14 +128,14 @@ pub(super) fn number_placeholders(
     // The visitor follows the syntax tree, which for example puts LIMIT before
     // OFFSET whatever the text says.
     positions.sort_unstable();
-    let _ = visit_expressions_mut(statement.as_mut(), |expression| {
+    let _ = visit_statement_mut(statement, |expression| {
         if let SqlExpr::Value(value) = expression
             && matches!(value.value, SqlValue::Placeholder(_))
             && let Ok(index) = positions.binary_search(&value.span.start)
         {
             value.value = SqlValue::Placeholder(placeholder_name(index));
         }
-        ControlFlow::<()>::Continue(())
+        ControlFlow::Continue(())
     });
     Ok(positions.len())
 }

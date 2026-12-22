@@ -64,6 +64,7 @@ fn base_config() -> ServerConfig {
         cugraph: None,
         models: None,
         data_root: None,
+        copy_targets: Vec::new(),
         tls: None,
         init_sql: None,
         allow_client_ddl: true,

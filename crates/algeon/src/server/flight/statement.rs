@@ -378,7 +378,7 @@ impl DatafusionAlgeonFlightSqlService {
         }
         let plan_verdict = self
             .verify_client_ddl(&logical_plan, ticket_kind.create_logical_plan_operation())
-            .and_then(|()| verify_flight_info_plan(&logical_plan, ticket_kind));
+            .and_then(|()| verify_flight_info_plan(&logical_plan, ticket_kind, self.copy_outputs.enabled()));
         if let Err(error) = plan_verdict {
             if let Some(attempt) = attempt.as_ref() {
                 attempt.planning_failed_adapter(&error);
@@ -388,9 +388,14 @@ impl DatafusionAlgeonFlightSqlService {
             planning_lease.finish_captured("planning", &status, captured);
             return Err(status);
         }
-        if let Err(error) =
-            verify_ddl_targets(&query_ctx, &logical_plan, ticket_kind.create_logical_plan_operation()).await
-        {
+        // A `COPY` is checked here for early feedback. `DoGet` plans the
+        // statement again and checks it again before it writes.
+        let targets = async {
+            let operation = ticket_kind.create_logical_plan_operation();
+            verify_ddl_targets(&query_ctx, &logical_plan, operation).await?;
+            self.plan_copy(&logical_plan, &query_state, operation).await.map(drop)
+        };
+        if let Err(error) = targets.await {
             if let Some(attempt) = attempt.as_ref() {
                 attempt.planning_failed_adapter(&error);
             }

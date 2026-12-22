@@ -10,9 +10,9 @@ use super::{
     ServerIcebergCatalogKind, ServerIcebergRestAuth, ServerTlsFileConfig,
     env::scalar_leaves,
     file::{
-        ServerAdmissionDeviceProfileFileConfig, ServerAdmissionFileConfig, ServerCugraphFileConfig,
-        ServerDataFileConfig, ServerIcebergFileConfig, ServerModelsFileConfig, ServerNativeFileConfig,
-        ServerObservabilityFileConfig, ServerOtlpFileConfig, ServerS3FileConfig,
+        ServerAdmissionDeviceProfileFileConfig, ServerAdmissionFileConfig, ServerCopyFileConfig,
+        ServerCugraphFileConfig, ServerDataFileConfig, ServerIcebergFileConfig, ServerModelsFileConfig,
+        ServerNativeFileConfig, ServerObservabilityFileConfig, ServerOtlpFileConfig, ServerS3FileConfig,
     },
     table_lookup,
 };
@@ -92,6 +92,7 @@ fn project(config: &ServerConfig, tls: Option<&ServerTlsFileConfig>) -> ServerFi
             None => ServerModelsFileConfig { root: None, max_model_bytes: None },
         },
         data: ServerDataFileConfig { root: config.data_root.clone() },
+        copy: ServerCopyFileConfig { allowed_targets: config.copy_targets.iter().map(ToString::to_string).collect() },
         s3: native.s3_storage().map(|storage| ServerS3FileConfig {
             endpoint: storage.endpoint.clone(),
             region: storage.region.clone(),
@@ -206,8 +207,18 @@ pub(super) fn render(config: &ServerConfig, sources: &ConfigSources) -> String {
             _ => {},
         }
     }
+    render_copy(&mut out, &effective, sources);
     render_iceberg_catalogs(&mut out, &config.iceberg_catalogs, sources);
     out
+}
+
+/// `[copy]`, whose only key is an array and so has no scalar leaf.
+fn render_copy(out: &mut String, effective: &toml::Table, sources: &ConfigSources) {
+    const PATH: &str = "copy.allowed_targets";
+    if let Some(targets) = table_lookup(effective, PATH) {
+        let _ =
+            writeln!(out, "\n[copy]\nallowed_targets = {}  # source: {}", render_value(targets), sources.source(PATH));
+    }
 }
 
 /// `[[iceberg.catalogs]]` from the typed config. `credential` and `token`

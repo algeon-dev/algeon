@@ -157,7 +157,7 @@ impl DatafusionAlgeonFlightSqlService {
                 return Err(status);
             }
             let plan_verdict =
-                self.verify_client_ddl(&plan, statement_kind.sql_operation()).and_then(|()| verify_update_plan(&plan));
+                self.verify_client_ddl(&plan, statement_kind.sql_operation()).and_then(|()| verify_update_plan(&plan, self.copy_outputs.enabled()));
             if let Err(error) = plan_verdict {
                 if let Some(attempt) = attempt.as_ref() {
                     attempt.planning_failed_adapter(&error);

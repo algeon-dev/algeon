@@ -4,6 +4,7 @@ use std::{
 };
 
 use arrow::record_batch::RecordBatch;
+use datafusion::execution::SessionState;
 #[cfg(test)]
 use datafusion::execution::SessionStateBuilder;
 
@@ -20,6 +21,7 @@ use crate::server::{
     adapter_error::Result as AdapterResult,
     attempt::{AttemptOptions, QueryAttempt},
     config::{ServerConfig, ServerObservabilityConfig},
+    copy::{CopyJob, CopyOutputs},
     io_lifecycle::ServerIoLifecycle,
 };
 #[cfg(test)]
@@ -54,6 +56,8 @@ pub struct DatafusionAlgeonFlightSqlService {
     /// statement finishes. `None` sets no limit.
     query_timeout: Option<Duration>,
     allow_client_ddl: bool,
+    /// Where `COPY` may write. Without a location every `COPY` is refused.
+    pub(super) copy_outputs: CopyOutputs,
     /// Parent token that every per-statement token is derived from. Cancelled
     /// when the server starts to drain, so statements already registered for
     /// execution and tickets still waiting for `DoGet` see cancellation at the
@@ -173,6 +177,7 @@ impl DatafusionAlgeonFlightSqlService {
             statement_ticket_ttl,
             query_timeout: None,
             allow_client_ddl: true,
+            copy_outputs: CopyOutputs::default(),
             shutdown_token: ServerShutdownToken::default(),
             auth,
             table_list_refresher: None,
@@ -181,6 +186,11 @@ impl DatafusionAlgeonFlightSqlService {
 
     pub(crate) fn with_table_list_refresher(mut self, refresher: Option<Arc<dyn TableListRefresher>>) -> Self {
         self.table_list_refresher = refresher;
+        self
+    }
+
+    pub(in crate::server) fn with_copy_outputs(mut self, outputs: CopyOutputs) -> Self {
+        self.copy_outputs = outputs;
         self
     }
 
@@ -216,6 +226,19 @@ impl DatafusionAlgeonFlightSqlService {
             operation,
             "this server does not allow DDL from clients (allow_client_ddl = false)",
         ))
+    }
+
+    /// Checks a `COPY` and prepares its write. `None` for any other plan.
+    pub(super) async fn plan_copy(
+        &self,
+        plan: &LogicalPlan,
+        state: &SessionState,
+        operation: &'static str,
+    ) -> AdapterResult<Option<CopyJob>> {
+        match plan {
+            LogicalPlan::Copy(copy) => self.copy_outputs.plan(copy, state, operation).await.map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// Validate the bearer token on a Flight request and resolve the caller to

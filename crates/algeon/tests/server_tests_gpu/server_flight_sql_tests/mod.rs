@@ -87,6 +87,7 @@ use tonic::{
 };
 
 mod admission;
+mod copy;
 mod ddl;
 mod errors;
 mod explain_gpu;

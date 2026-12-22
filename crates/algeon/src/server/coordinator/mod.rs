@@ -38,7 +38,7 @@ use self::{
 };
 pub(crate) use self::{
     maintenance::{QueryCoordinatorMaintenance, QueryCoordinatorShutdownPlan},
-    ticket::{QueryExecutionLease, QueryPlanningLease, QueryPlanningReportDeliveryTerminal},
+    ticket::{QueryBackgroundLease, QueryExecutionLease, QueryPlanningLease, QueryPlanningReportDeliveryTerminal},
     types::{
         CoordinatorTicketPayload, LiveQueryState, QueryCoordinatorConfig, QueryCoordinatorError,
         QueryCoordinatorErrorKind, QueryKey, QueryTerminal, QueryTerminalOutcome, StatementExecutionDomain,

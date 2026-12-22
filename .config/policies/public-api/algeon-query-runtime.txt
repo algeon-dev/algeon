@@ -2107,6 +2107,11 @@ pub query_runtime::runtime::QueueBounds::max_wait: core::time::Duration
 pub query_runtime::runtime::QueueBounds::max_waiters: usize
 impl core::default::Default for query_runtime::runtime::QueueBounds
 pub fn query_runtime::runtime::QueueBounds::default() -> Self
+pub struct query_runtime::runtime::S3CreateOnlyStore
+impl query_runtime::runtime::S3CreateOnlyStore
+pub async fn query_runtime::runtime::S3CreateOnlyStore::exists(&self, &object_store::path::Path) -> object_store::Result<bool>
+pub async fn query_runtime::runtime::S3CreateOnlyStore::put(&self, &object_store::path::Path, object_store::payload::PutPayload) -> object_store::Result<object_store::PutResult>
+pub async fn query_runtime::runtime::S3CreateOnlyStore::put_multipart(&self, &object_store::path::Path) -> object_store::Result<alloc::boxed::Box<dyn object_store::upload::MultipartUpload>>
 pub struct query_runtime::runtime::S3SourceStorageProfile
 pub query_runtime::runtime::S3SourceStorageProfile::credential: query_runtime::runtime::S3SourceStorageCredential
 pub query_runtime::runtime::S3SourceStorageProfile::endpoint: core::option::Option<alloc::string::String>
@@ -2138,6 +2143,7 @@ impl core::default::Default for query_runtime::runtime::SourceSchedulerPolicy
 pub fn query_runtime::runtime::SourceSchedulerPolicy::default() -> Self
 pub struct query_runtime::runtime::SourceStorageProfile
 impl query_runtime::runtime::SourceStorageProfile
+pub fn query_runtime::runtime::SourceStorageProfile::build_s3_create_only_store(&self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> query_planning::error::Result<query_runtime::runtime::S3CreateOnlyStore>
 pub fn query_runtime::runtime::SourceStorageProfile::build_s3_object_store(&self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> query_planning::error::Result<alloc::sync::Arc<dyn object_store::ObjectStore>>
 pub fn query_runtime::runtime::SourceStorageProfile::id(&self) -> &str
 pub fn query_runtime::runtime::SourceStorageProfile::requires_scoped_remote_direct_profile(&self) -> bool

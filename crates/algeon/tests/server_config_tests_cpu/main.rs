@@ -17,6 +17,7 @@ use query_planning::{execution_contracts::SourceChunkPlanningMode, mode::Statist
 use support::{env_with_server_toml, load, load_toml};
 
 mod admission;
+mod copy;
 mod cugraph;
 mod data;
 mod feature_gates;

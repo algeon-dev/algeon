@@ -40,6 +40,7 @@ use crate::{
     server::{
         backend::{GpuBackend, GpuDeviceInstallationBounds, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy},
         config::{ConfigSources, non_default_settings},
+        copy::CopyOutputs,
         cugraph_sql::CUGRAPH_OPERATION_REGISTRY,
         forced_exit::{ExitWatchdog, exit_after_gpu_fault},
         health::ServerHealth,
@@ -53,6 +54,7 @@ mod auth;
 mod cancel;
 mod config;
 mod coordinator;
+mod copy;
 mod diagnostics;
 mod error;
 mod flight;
@@ -71,6 +73,7 @@ pub use config::{
     ServerIcebergCatalogKind, ServerIcebergGlueCatalogConfig, ServerIcebergRestAuth, ServerIcebergRestCatalogConfig,
     ServerIcebergSecret, ServerObservabilityConfig, ServerOtlpConfig,
 };
+pub use copy::CopyTarget;
 pub use error::{
     BLOCKING_KIND_METADATA_KEY, BLOCKING_SUBJECT_METADATA_KEY, ERROR_CODE_METADATA_KEY, ERROR_KIND_METADATA_KEY,
     ERROR_OPERATION_METADATA_KEY, ERROR_STATUS_METADATA_KEY, NATIVE_MESSAGE_METADATA_KEY, PREDICATE_ROLE_METADATA_KEY,
@@ -284,6 +287,7 @@ impl FlightSqlServerBuilder {
         // Unusable TLS material must fail startup before the backend below
         // initializes CUDA, so the transport is built from the config first.
         let transport = transport_server(&config)?;
+        let copy_outputs = CopyOutputs::new(&config)?;
         ensure_single_librmm_runtime_mapping()?;
         let listen = match self.listener {
             Some(listener) => Listen::Prebound(listener),
@@ -340,6 +344,7 @@ impl FlightSqlServerBuilder {
             io_lifecycle,
         )
         .with_server_config(&effective_config, active_logical_capture_budget_bytes)
+        .with_copy_outputs(copy_outputs)
         .with_table_list_refresher(self.table_list_refresher);
         let local_addr = matches!(&listen, Listen::Prebound(_)).then_some(addr);
         Ok(FlightSqlServer {

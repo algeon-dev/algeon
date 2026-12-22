@@ -2059,6 +2059,11 @@ pub algeon::server::ServerShutdown::OsSignalsOrGpuFault
 pub algeon::server::ServerShutdown::Token(tokio_util::sync::cancellation_token::CancellationToken)
 pub struct algeon::server::AuthConfig
 pub algeon::server::AuthConfig::mode: algeon::server::AuthMode
+pub struct algeon::server::CopyTarget(_)
+impl algeon::server::CopyTarget
+pub fn algeon::server::CopyTarget::parse(&str) -> algeon::server::Result<Self>
+impl core::fmt::Display for algeon::server::CopyTarget
+pub fn algeon::server::CopyTarget::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct algeon::server::CugraphServerConfig
 pub algeon::server::CugraphServerConfig::default_graph_options: algeon::cugraph_sql::CugraphGraphOptions
 pub algeon::server::CugraphServerConfig::host_boundary_config: algeon::cugraph_sql::GpuIslandHostBoundaryConfig
@@ -2101,6 +2106,7 @@ pub struct algeon::server::ServerConfig
 pub algeon::server::ServerConfig::allow_client_ddl: bool
 pub algeon::server::ServerConfig::auth: algeon::server::AuthConfig
 pub algeon::server::ServerConfig::bind_addr: core::net::socket_addr::SocketAddr
+pub algeon::server::ServerConfig::copy_targets: alloc::vec::Vec<algeon::server::CopyTarget>
 pub algeon::server::ServerConfig::cugraph: core::option::Option<algeon::server::CugraphServerConfig>
 pub algeon::server::ServerConfig::data_root: core::option::Option<std::path::PathBuf>
 pub algeon::server::ServerConfig::exit_on_gpu_fault: bool

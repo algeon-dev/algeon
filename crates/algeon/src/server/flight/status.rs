@@ -17,6 +17,10 @@ use crate::{
     server::error::{ERROR_CODE_METADATA_KEY, REASON_METADATA_KEY, statement_status_log_level},
 };
 
+/// Shared by both checks of a prepared statement.
+pub(super) const PREPARED_DATA_WRITE_UNSUPPORTED: &str =
+    "Flight SQL prepared DML and COPY statements are not supported";
+
 pub(super) fn datafusion_error_to_flight_error(
     error: DataFusionError,
     query_id: &str,
@@ -113,10 +117,41 @@ pub(super) fn explained_statement(mut plan: &LogicalPlan) -> &LogicalPlan {
     }
 }
 
-pub(super) fn verify_flight_info_plan(plan: &LogicalPlan, ticket_kind: StatementTicketKind) -> Result<()> {
+/// Refuses a statement that writes data. `COPY` passes when the server allows
+/// a target, and [`crate::server::copy`] then checks which one.
+///
+/// A `COPY` inside `EXPLAIN` is refused whatever the configuration, because the
+/// target check covers only a `COPY` that is the whole statement.
+pub(super) fn verify_no_data_write(
+    plan: &LogicalPlan,
+    copy_enabled: bool,
+    operation: &'static str,
+    unsupported: &'static str,
+) -> Result<()> {
+    let message = match explained_statement(plan) {
+        LogicalPlan::Copy(_) if copy_enabled => {
+            if matches!(plan, LogicalPlan::Copy(_)) {
+                return Ok(());
+            }
+            "COPY is not supported inside EXPLAIN; use EXPLAIN GPU with the query that COPY writes"
+        },
+        LogicalPlan::Dml(_) if copy_enabled => {
+            "DML statements are not supported over Flight SQL; COPY writes a query result to a location in copy.allowed_targets"
+        },
+        LogicalPlan::Dml(_) | LogicalPlan::Copy(_) => unsupported,
+        _ => return Ok(()),
+    };
+    Err(Error::new(ErrorCode::UnsupportedOperator, operation, message))
+}
+
+pub(super) fn verify_flight_info_plan(
+    plan: &LogicalPlan,
+    ticket_kind: StatementTicketKind,
+    copy_enabled: bool,
+) -> Result<()> {
     match ticket_kind {
-        StatementTicketKind::Statement => verify_statement_query_plan(plan),
-        StatementTicketKind::PreparedStatement => verify_prepared_query_plan(plan),
+        StatementTicketKind::Statement => verify_statement_query_plan(plan, copy_enabled),
+        StatementTicketKind::PreparedStatement => verify_prepared_query_plan(plan, copy_enabled),
         StatementTicketKind::ExplainGpuRows | StatementTicketKind::ExplainGpuJson => Err(Error::new(
             ErrorCode::Internal,
             "algeon_datafusion.server.flight.get_flight_info_statement.explain_gpu",
@@ -140,16 +175,17 @@ pub(super) fn flight_result_schema(state: &SessionState, plan: &LogicalPlan) -> 
     }
 }
 
-pub(super) fn verify_statement_query_plan(plan: &LogicalPlan) -> Result<()> {
+pub(super) fn verify_statement_query_plan(plan: &LogicalPlan, copy_enabled: bool) -> Result<()> {
+    verify_no_data_write(
+        plan,
+        copy_enabled,
+        "algeon_datafusion.server.flight.get_flight_info_statement.verify_plan",
+        "Flight SQL statement query does not support DML or COPY statements",
+    )?;
     match explained_statement(plan) {
         LogicalPlan::Ddl(DdlStatement::CreateExternalCatalog(_) | DdlStatement::DropCatalog(_)) => {
             Err(catalog_ddl_unsupported_error("algeon_datafusion.server.flight.get_flight_info_statement.verify_plan"))
         },
-        LogicalPlan::Dml(_) | LogicalPlan::Copy(_) => Err(Error::new(
-            ErrorCode::UnsupportedOperator,
-            "algeon_datafusion.server.flight.get_flight_info_statement.verify_plan",
-            "Flight SQL statement query does not support DML or COPY statements",
-        )),
         LogicalPlan::Statement(statement) => verify_sql_statement_namespace(
             statement,
             "algeon_datafusion.server.flight.get_flight_info_statement.verify_plan",
@@ -158,7 +194,13 @@ pub(super) fn verify_statement_query_plan(plan: &LogicalPlan) -> Result<()> {
     }
 }
 
-pub(super) fn verify_prepared_query_plan(plan: &LogicalPlan) -> Result<()> {
+pub(super) fn verify_prepared_query_plan(plan: &LogicalPlan, copy_enabled: bool) -> Result<()> {
+    verify_no_data_write(
+        plan,
+        copy_enabled,
+        "algeon_datafusion.server.flight.get_flight_info_prepared_statement.verify_plan",
+        PREPARED_DATA_WRITE_UNSUPPORTED,
+    )?;
     match explained_statement(plan) {
         // DDL carries no result set, but DataFusion executes it eagerly in
         // `execute_logical_plan` and yields an empty stream. The shared do_get
@@ -173,11 +215,6 @@ pub(super) fn verify_prepared_query_plan(plan: &LogicalPlan) -> Result<()> {
         LogicalPlan::Ddl(ddl) => {
             verify_update_ddl(ddl, "algeon_datafusion.server.flight.get_flight_info_prepared_statement.verify_plan")
         },
-        LogicalPlan::Dml(_) | LogicalPlan::Copy(_) => Err(Error::new(
-            ErrorCode::UnsupportedOperator,
-            "algeon_datafusion.server.flight.get_flight_info_prepared_statement.verify_plan",
-            "Flight SQL prepared DML and COPY statements are not supported",
-        )),
         LogicalPlan::Statement(statement) => verify_sql_statement_namespace(
             statement,
             "algeon_datafusion.server.flight.get_flight_info_prepared_statement.verify_plan",
@@ -186,8 +223,13 @@ pub(super) fn verify_prepared_query_plan(plan: &LogicalPlan) -> Result<()> {
     }
 }
 
-pub(super) fn verify_update_plan(plan: &LogicalPlan) -> Result<()> {
+pub(super) fn verify_update_plan(plan: &LogicalPlan, copy_enabled: bool) -> Result<()> {
     match plan {
+        LogicalPlan::Copy(_) if copy_enabled => Err(Error::new(
+            ErrorCode::UnsupportedOperator,
+            "algeon_datafusion.server.flight.do_put_update.verify_plan",
+            "COPY returns its row count as a query result; use the statement query endpoint",
+        )),
         LogicalPlan::Ddl(ddl) => verify_update_ddl(ddl, "algeon_datafusion.server.flight.do_put_update.verify_plan"),
         LogicalPlan::Dml(_) | LogicalPlan::Copy(_) => Err(Error::new(
             ErrorCode::UnsupportedOperator,

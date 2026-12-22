@@ -276,7 +276,7 @@ flock /tmp/cudf-gpu.lock cargo run -p tools --all-features -- cugraph-fixture-e2
 </details>
 
 <details>
-<summary>S3 Parquet scans</summary>
+<summary>S3 Parquet scans and COPY</summary>
 
 Replace `<bucket>` and configure AWS credentials. The test writes and deletes objects. `ALGEON_S3_PARQUET_E2E_REGION` defaults to `AWS_REGION` or `us-east-1`. Set `ALGEON_S3_PARQUET_E2E_ENDPOINT` for a path-style service.
 

@@ -30,6 +30,7 @@ mod query_service;
 mod reservation;
 /// Frontend-neutral GPU-resident data and reusable build handles.
 pub mod resident;
+mod s3_create;
 mod service_stream;
 #[doc(hidden)]
 pub mod source_identity;
@@ -104,6 +105,7 @@ pub use query_service::{
 };
 #[doc(hidden)]
 pub use reservation::RetryFacts;
+pub use s3_create::S3CreateOnlyStore;
 #[doc(hidden)]
 pub use service_stream::AttemptWorkLease;
 pub use service_stream::ServiceStreamPool;

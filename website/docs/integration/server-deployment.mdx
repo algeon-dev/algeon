@@ -37,6 +37,9 @@ Applications embedding Flight SQL use `algeon::server`.
   Prefixes help avoid accidental replacement. To fix the catalog at startup,
   register tables with `init_sql` or `[data] root` and
   [refuse client DDL](../reference/server-configuration.mdx#client-ddl).
+  Clients can write files only where
+  [`copy.allowed_targets`](../reference/server-configuration.mdx#copy-targets)
+  permits it, and every user can write there.
   For separate trust domains
   isolate the services, data permissions and GPU ownership. Basic credentials
   alone provide no per-table isolation.

@@ -118,6 +118,41 @@ impl QueryCoordinator {
         record.terminal_deferred |= Self::record_terminal(record, terminal, Instant::now());
     }
 
+    /// Keeps an executing query live, and with it the shutdown drain, until the
+    /// returned lease is dropped. The query's outcome stays with its
+    /// [`QueryExecutionLease`].
+    pub(crate) fn lease_background_work(
+        self: &Arc<Self>,
+        key: &QueryKey,
+    ) -> Result<QueryBackgroundLease, QueryCoordinatorError> {
+        let mut state = self.lock_state();
+        let record = Self::record_mut(&mut state, key)?;
+        if record.phase != QueryPhase::Executing || record.active_leases == 0 {
+            return Err(QueryCoordinatorError::new(
+                QueryCoordinatorErrorKind::InvalidTransition,
+                "query is not executing",
+            ));
+        }
+        record.active_leases = record.active_leases.checked_add(1).expect("active lease count overflow");
+        Ok(QueryBackgroundLease { coordinator: Arc::downgrade(self), key: key.clone() })
+    }
+
+    fn release_background_work(&self, key: &QueryKey) {
+        let should_finalize = {
+            let mut state = self.lock_state();
+            let Ok(record) = Self::record_mut(&mut state, key) else { return };
+            // A forced shutdown has already released every lease.
+            if record.phase != QueryPhase::Executing || record.active_leases == 0 {
+                return;
+            }
+            record.active_leases -= 1;
+            record.active_leases == 0
+        };
+        if should_finalize {
+            self.finalize_ready();
+        }
+    }
+
     pub(crate) fn set_terminal(&self, key: &QueryKey, terminal: QueryTerminal) {
         let should_finalize = {
             let mut state = self.lock_state();
@@ -298,6 +333,21 @@ impl Drop for QueryPlanningLease {
     fn drop(&mut self) {
         let terminal = if std::thread::panicking() { QueryTerminal::Panicked } else { QueryTerminal::Dropped };
         self.finish(terminal);
+    }
+}
+
+/// Covers work of an executing query that can outlive its response stream.
+#[derive(Debug)]
+pub(crate) struct QueryBackgroundLease {
+    coordinator: Weak<QueryCoordinator>,
+    key: QueryKey,
+}
+
+impl Drop for QueryBackgroundLease {
+    fn drop(&mut self) {
+        if let Some(coordinator) = self.coordinator.upgrade() {
+            coordinator.release_background_work(&self.key);
+        }
     }
 }
 

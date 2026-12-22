@@ -597,19 +597,33 @@ impl DatafusionAlgeonFlightSqlService {
                 coordinator_terminal.finish_captured("planning", &status, captured);
                 return Err(status);
             }
-            let ddl_targets = tokio::select! {
-                result = verify_ddl_targets(&query_ctx, &logical_plan, ticket_kind.sql_operation()) => result,
+            let targets = async {
+                let operation = ticket_kind.sql_operation();
+                verify_ddl_targets(&query_ctx, &logical_plan, operation).await?;
+                self.plan_copy(&logical_plan, &query_state, operation).await
+            };
+            let targets = tokio::select! {
+                result = targets => result,
                 error = stop.clone().stopped() => Err(error),
             };
-            if let Err(error) = ddl_targets {
-                if let Some(attempt) = attempt.as_ref() {
-                    attempt.planning_failed_adapter(&error);
-                }
-                let (status, captured) = adapter_error_to_status_and_capture(error);
-                let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
-                coordinator_terminal.finish_captured("planning", &status, captured);
-                return Err(status);
-            }
+            let copy = match targets {
+                Ok(copy) => copy,
+                Err(error) => {
+                    if let Some(attempt) = attempt.as_ref() {
+                        attempt.planning_failed_adapter(&error);
+                    }
+                    let (status, captured) = adapter_error_to_status_and_capture(error);
+                    let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
+                    coordinator_terminal.finish_captured("planning", &status, captured);
+                    return Err(status);
+                },
+            };
+            // The query of a `COPY` plans and runs like the same query on its
+            // own. Its result stream goes to the file, not to the client.
+            let logical_plan = match logical_plan {
+                LogicalPlan::Copy(copy) => Arc::unwrap_or_clone(copy.input),
+                plan => plan,
+            };
             if let Err(error) = verify_forest_model_identity(
                 &planned_forest_model_digests,
                 &forest_model_digests(&logical_plan),
@@ -689,7 +703,10 @@ impl DatafusionAlgeonFlightSqlService {
             // retained DataFusion baselines.
             let (schema, plan) = tokio::select! {
                 result = async {
-                    let schema = flight_result_schema(&query_state, df.logical_plan())?;
+                    let schema = match &copy {
+                        Some(copy) => copy.result_schema().as_ref().clone(),
+                        None => flight_result_schema(&query_state, df.logical_plan())?,
+                    };
                     Ok::<_, DataFusionError>((schema, df.create_physical_plan().await?))
                 }
                     .instrument(Self::query_stage_span(&query_span, "planning")) => match result {
@@ -761,6 +778,16 @@ impl DatafusionAlgeonFlightSqlService {
                     .execute_physical_plan(Arc::clone(&plan), &query_ctx)
                     .map(|stream| Box::pin(stream) as SendableRecordBatchStream),
                 None => execute_stream(Arc::clone(&plan), Arc::new(df.task_ctx())),
+            };
+            let stream_result = match copy {
+                Some(copy) => stream_result.and_then(|stream| {
+                    let work = self
+                        .coordinator
+                        .lease_background_work(coordinator_terminal.key())
+                        .map_err(|error| error.adapter_error(ticket_kind.execute_stream_operation()))?;
+                    copy.write(stream, &query_state, work)
+                }),
+                None => stream_result,
             };
             let stream = match stream_result {
                 Ok(stream) => stream,

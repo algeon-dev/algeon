@@ -25,6 +25,7 @@ pub(super) struct ServerFile {
     pub(super) cugraph: ServerCugraphFileConfig,
     pub(super) models: ServerModelsFileConfig,
     pub(super) data: ServerDataFileConfig,
+    pub(super) copy: ServerCopyFileConfig,
     pub(super) s3: Option<ServerS3FileConfig>,
     pub(super) iceberg: ServerIcebergFileConfig,
     pub(super) auth: AuthConfig,
@@ -66,6 +67,14 @@ pub(super) struct ServerModelsFileConfig {
 #[serde(deny_unknown_fields, default)]
 pub(super) struct ServerDataFileConfig {
     pub(super) root: Option<PathBuf>,
+}
+
+/// `[copy]`: the locations `COPY` may write to. An array has no environment
+/// override form.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct ServerCopyFileConfig {
+    pub(super) allowed_targets: Vec<String>,
 }
 
 /// `[s3]`: the storage every `s3://` source reads through. Its presence,
@@ -254,6 +263,7 @@ impl ServerFile {
             },
             models: ServerModelsFileConfig { root: Some(PathBuf::new()), max_model_bytes: Some(0) },
             data: ServerDataFileConfig { root: Some(PathBuf::new()) },
+            copy: ServerCopyFileConfig { allowed_targets: Vec::new() },
             s3: Some(ServerS3FileConfig {
                 endpoint: Some(String::new()),
                 region: Some(String::new()),

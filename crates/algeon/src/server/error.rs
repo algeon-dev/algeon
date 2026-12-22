@@ -2067,7 +2067,7 @@ mod tests {
         );
         assert_eq!(
             adapter_error_to_status(&source).message(),
-            "source object storage object was not found while processing the request"
+            "object storage object was not found while processing the request"
         );
     }
 

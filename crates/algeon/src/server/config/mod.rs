@@ -13,6 +13,7 @@ use tonic::transport::ServerTlsConfig;
 
 use super::{
     auth::{AuthConfig, AuthMode},
+    copy::{CopyTarget, copy_targets_require_s3},
     error::{Result, ServerError},
 };
 use crate::{
@@ -149,6 +150,11 @@ pub struct ServerConfig {
     ///
     /// [`FlightSqlServerBuilder::build`]: crate::server::FlightSqlServerBuilder::build
     pub data_root: Option<PathBuf>,
+    /// Locations that clients may write to with
+    /// `COPY (SELECT ...) TO '<target>' STORED AS PARQUET`, from
+    /// `[copy] allowed_targets`. Empty, the default, refuses every `COPY`.
+    /// An S3 entry requires `[s3]`.
+    pub copy_targets: Vec<CopyTarget>,
     /// TLS for the Flight SQL listener, from the `[tls]` table. `None` serves
     /// plaintext. The value must carry an identity, because tonic panics when
     /// it builds a listener from a config without one. A client CA makes the
@@ -263,6 +269,11 @@ impl ServerConfig {
         let observability = server_observability_config(&file.observability, sources)?;
         let s3_storage = s3_storage(file.s3.as_ref(), sources)?;
         let iceberg_catalogs = iceberg_catalogs(file.iceberg, s3_storage.as_ref(), sources)?;
+        let copy_targets =
+            file.copy.allowed_targets.iter().map(|entry| CopyTarget::parse(entry)).collect::<Result<Vec<_>>>()?;
+        if s3_storage.is_none() && copy_targets.iter().any(|target| target.bucket().is_some()) {
+            return Err(copy_targets_require_s3());
+        }
         let native_optimizer_config = native_optimizer_config(&file.native, s3_storage, sources)?;
         let cugraph = cugraph_config(&file.cugraph, sources)?;
         let models = models_config(&file.models, sources)?;
@@ -285,6 +296,7 @@ impl ServerConfig {
             cugraph,
             models,
             data_root,
+            copy_targets,
             tls,
             init_sql,
             allow_client_ddl: file.allow_client_ddl.unwrap_or(true),
@@ -440,7 +452,8 @@ impl fmt::Display for ConfigValueSource {
 /// scalar TOML leaf has one override named `ALGEON_SERVER_` followed by its
 /// path in upper case with `.` written as `_`; `native.execution_mode` is
 /// `ALGEON_SERVER_NATIVE_EXECUTION_MODE`. Arrays of tables
-/// (`admission.device_profiles`, `auth.mode.users`) are file-only. Any other
+/// (`admission.device_profiles`, `auth.mode.users`) and `copy.allowed_targets`
+/// are file-only. Any other
 /// `ALGEON_SERVER_*` variable fails loading with `invalid_configuration`,
 /// as an unknown TOML field does, and the error names the closest known
 /// variable.

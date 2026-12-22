@@ -10,9 +10,14 @@ use std::{
 };
 
 use bytes::Bytes;
-use object_store::aws::{AmazonS3, AmazonS3Builder, AwsCredential, AwsCredentialProvider};
+use object_store::{
+    aws::{AmazonS3, AmazonS3Builder, AwsCredential, AwsCredentialProvider},
+    client::{HttpConnector, ReqwestConnector},
+};
 use query_planning::error::{QueryError, QueryErrorCode, Result};
 use tokio::runtime::{Builder, Runtime as TokioRuntime};
+
+use super::s3_create::{CreateOnlyConnector, S3CreateOnlyStore};
 
 /// Storage profile used by native remote reads and cache maintenance.
 ///
@@ -51,13 +56,25 @@ impl SourceStorageProfile {
         bucket: impl Into<String>,
         fallback_region: impl Into<String>,
     ) -> Result<Arc<dyn object_store::ObjectStore>> {
-        let key = S3ObjectStoreKey {
-            bucket: bucket.into(),
-            region: fallback_region.into(),
-            storage_profile_id: Some(self.id.clone()),
-        };
-        let store: Arc<dyn object_store::ObjectStore> = Arc::new(build_s3_store(&key, Some(self))?);
+        let key = self.object_store_key(bucket.into(), fallback_region.into());
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(build_s3_store(&key, Some(self), ReqwestConnector::default())?);
         Ok(store)
+    }
+
+    /// Builds a store that writes new objects of one bucket and never replaces
+    /// an existing one, under the settings of [`Self::build_s3_object_store`].
+    pub fn build_s3_create_only_store(
+        &self,
+        bucket: impl Into<String>,
+        fallback_region: impl Into<String>,
+    ) -> Result<S3CreateOnlyStore> {
+        let key = self.object_store_key(bucket.into(), fallback_region.into());
+        Ok(S3CreateOnlyStore::new(build_s3_store(&key, Some(self), CreateOnlyConnector)?))
+    }
+
+    fn object_store_key(&self, bucket: String, region: String) -> S3ObjectStoreKey {
+        S3ObjectStoreKey { bucket, region, storage_profile_id: Some(self.id.clone()) }
     }
 
     /// Whether this profile needs per-profile settings that libcudf/KvikIO
@@ -337,7 +354,7 @@ impl SourceObjectStoreRegistry {
                 })
             })
             .transpose()?;
-        let store = Arc::new(build_s3_store(&key, profile)?);
+        let store = Arc::new(build_s3_store(&key, profile, ReqwestConnector::default())?);
         stores.insert(key, Arc::clone(&store));
         Ok(store)
     }
@@ -354,7 +371,11 @@ impl SourceObjectStoreRegistry {
     }
 }
 
-fn build_s3_store(key: &S3ObjectStoreKey, profile: Option<&SourceStorageProfile>) -> Result<AmazonS3> {
+fn build_s3_store(
+    key: &S3ObjectStoreKey,
+    profile: Option<&SourceStorageProfile>,
+    connector: impl HttpConnector,
+) -> Result<AmazonS3> {
     let s3_profile = profile.map(SourceStorageProfile::s3_profile);
     let region = s3_profile
         .and_then(|profile| profile.region.as_deref())
@@ -373,7 +394,8 @@ fn build_s3_store(key: &S3ObjectStoreKey, profile: Option<&SourceStorageProfile>
         _ => AmazonS3Builder::from_env(),
     }
     .with_bucket_name(key.bucket.as_str())
-    .with_region(region);
+    .with_region(region)
+    .with_http_connector(connector);
     if let Some(profile) = s3_profile {
         if let Some(endpoint) = profile.endpoint.as_ref().filter(|endpoint| !endpoint.trim().is_empty()) {
             if endpoint_authority_contains_userinfo(endpoint) {
@@ -582,7 +604,7 @@ mod tests {
             storage_profile_id: Some("bad-endpoint".to_string()),
         };
 
-        let error = build_s3_store(&key, Some(&profile)).unwrap_err();
+        let error = build_s3_store(&key, Some(&profile), ReqwestConnector::default()).unwrap_err();
         let rendered = format!("{error:?}\n{error}");
 
         assert_eq!(error.code(), QueryErrorCode::InvalidConfiguration);
@@ -677,7 +699,7 @@ mod tests {
             storage_profile_id: Some("bad-endpoint".to_string()),
         };
 
-        let error = build_s3_store(&key, Some(&profile)).unwrap_err();
+        let error = build_s3_store(&key, Some(&profile), ReqwestConnector::default()).unwrap_err();
 
         assert_eq!(error.code(), QueryErrorCode::InvalidConfiguration);
         assert_eq!(error.fact_value("reason"), Some("endpoint_userinfo_unsupported"));

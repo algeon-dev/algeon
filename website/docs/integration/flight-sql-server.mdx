@@ -301,11 +301,13 @@ def sql_string(value: str) -> str:
 Use [`EXPLAIN GPU`](./gpu-coverage-validation.mdx) in a statement query or a
 prepared statement without parameters, including Python's `cursor.execute()`.
 
-DML and `COPY` are rejected. A statement query returns
+DML is rejected, and so is [`COPY`](#copy) until the server allows a target. A
+statement query returns
 `Flight SQL statement query does not support DML or COPY statements`, and a
 prepared statement returns
-`Flight SQL prepared DML and COPY statements are not supported`. The same
-applies to a write inside `EXPLAIN` or `EXPLAIN ANALYZE`.
+`Flight SQL prepared DML and COPY statements are not supported`. A write inside
+`EXPLAIN` or `EXPLAIN ANALYZE` is rejected too, even when the server allows
+`COPY`.
 
 `SET` and `RESET` are rejected on every endpoint with:
 
@@ -316,6 +318,70 @@ SET and RESET are not supported over Flight SQL; configure DataFusion session op
 Set DataFusion session options through
 [`DATAFUSION_*` variables](../reference/server-configuration.mdx#datafusion-session-configuration)
 before the server starts.
+
+### Write a result to Parquet {/* #copy */}
+
+`COPY` writes the result of a query to one Parquet file and returns one row
+with the number of rows written, in the column `count`. The operator first
+lists the [allowed targets](../reference/server-configuration.mdx#copy-targets).
+
+```sql
+COPY (
+  SELECT region, SUM(amount) AS revenue FROM orders GROUP BY region
+) TO '/data/exports/revenue.parquet' STORED AS PARQUET
+```
+
+Send it as a statement query or a prepared statement. The update endpoint
+rejects it. The path is on the server.
+
+- **The target** is an absolute path, a `file://` URL or an `s3://` URL, and
+  ends in `.parquet`. The server creates missing directories. Other formats and
+  `PARTITIONED BY` fail with `unsupported_operator`. A target outside the
+  allowed locations fails with `statement_not_permitted`.
+- **An existing file or object is never replaced.** The statement fails with
+  `invalid_request`. Choose a new name for each run.
+- **The query** plans and runs as it does without `COPY`, with the same
+  [execution mode](./execution-modes.mdx), query timeout and statistics. The
+  server encodes the file on the CPU while the query runs, and the query holds
+  its GPU grant until the last batch is encoded.
+- **Output columns** need unique names.
+
+`OPTIONS` accepts two settings, as in
+`OPTIONS (compression 'zstd(3)', max_row_group_size 100000)`. Any other option
+or value fails with `invalid_request`.
+
+| Option | Values | Default |
+|---|---|---|
+| `compression` | `uncompressed`, `snappy`, `lz4`, `lz4_raw`, `gzip(0..9)`, `brotli(0..11)`, `zstd(0..22)` | `zstd(3)` |
+| `max_row_group_size` | `1` to `1048576` rows | `1048576` |
+
+The server encodes a row group in host memory before it writes it. A statement
+that needs more than 4 GiB for this fails with `host_memory_exhausted`. A
+result with wide rows, such as long vectors, can reach that limit. Set a lower
+`max_row_group_size` for it. A file holds at most 32,767 row groups, and a
+result that needs more fails with `invalid_request`.
+
+The target name appears only after the whole file is written. A statement that
+fails, times out or is cancelled before that leaves no target. On local disk
+the server writes a file whose name starts with `.copy-` beside the target and
+then links it to the target name, so the file system must support hard links.
+On S3 the object appears with the final request.
+
+The server removes the temporary file, or aborts the multipart upload, when the
+statement does not succeed. [Shutdown](./server-deployment.mdx#shut-down) waits
+for this cleanup and for a last step that has started. A crash or an expired
+shutdown grace can leave the file or the upload behind.
+
+An error or lost connection during that last step does not show whether the
+target appeared. If it exists, it holds the complete result. S3 can also refuse
+the write because of a concurrent delete of the same key. The statement then
+fails with `source_temporary_failure`, and a new run can succeed.
+
+On S3 the check for an existing object relies on `If-None-Match` for
+`PutObject` and `CompleteMultipartUpload`. A compatible store that ignores the
+header can replace an object that was created while the query ran.
+
+To see the plan or its GPU coverage, use `EXPLAIN GPU` with the query alone.
 
 ### Cancellation and result backpressure {/* #connection-loss */}
 

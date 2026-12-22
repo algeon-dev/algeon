@@ -25,7 +25,8 @@ configuration. The HTTP routes remain `/healthz`, `/api/pipelines`,
 ## S3 and Iceberg acceptance runs
 
 [`s3-parquet-e2e`](src/e2e/s3_parquet_e2e.rs) scans generated Parquet objects
-through the `[s3]` storage against real S3 or the RustFS service in
+through the `[s3]` storage and writes results back with `COPY`, against real
+S3 or the RustFS service in
 [`fixtures/s3-local`](fixtures/s3-local/compose.yaml).
 [`iceberg-local-e2e`](src/e2e/iceberg_local_e2e.rs) writes Iceberg tables
 through a REST and a Glue catalog and queries them over an in-process Flight

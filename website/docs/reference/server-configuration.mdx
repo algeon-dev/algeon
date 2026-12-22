@@ -18,8 +18,8 @@ The server applies defaults, then the TOML file, then environment overrides.
 - For scalar settings, uppercase the TOML path, replace dots with underscores
   and prepend `ALGEON_SERVER_`. For example, `native.execution_mode` becomes
   `ALGEON_SERVER_NATIVE_EXECUTION_MODE`.
-- Set `[[admission.device_profiles]]`, `[[iceberg.catalogs]]` and
-  `[[auth.mode.users]]` in TOML only.
+- Set `[[admission.device_profiles]]`, `[[iceberg.catalogs]]`,
+  `[[auth.mode.users]]` and `copy.allowed_targets` in TOML only.
 - Set [DataFusion session options](#datafusion-session-configuration) with
   `DATAFUSION_*` before startup.
 
@@ -35,7 +35,7 @@ and have no corresponding file keys.
 
 Jump to [GPU limits](#admission), [execution mode](#execution-mode),
 [authentication](#authentication), [TLS](#tls), [Parquet](#data-root),
-[S3](#s3-storage) or [Iceberg](#iceberg-catalogs).
+[COPY](#copy-targets), [S3](#s3-storage) or [Iceberg](#iceberg-catalogs).
 
 <details>
 <summary>Show server.toml with defaults and environment overrides</summary>
@@ -106,6 +106,9 @@ max_output_staging_bytes = 1073741824           # ALGEON_SERVER_CUGRAPH_MAX_OUTP
 
 [data]
 # root = "/data"                                # ALGEON_SERVER_DATA_ROOT
+
+[copy]
+allowed_targets = []                            # file only; empty refuses COPY
 
 # [s3]                                          # absent: s3:// locations fail
 # endpoint = "http://127.0.0.1:9000"            # ALGEON_SERVER_S3_ENDPOINT
@@ -471,6 +474,47 @@ including glob characters such as `[`, `*` and `?`. Query `Orders.parquet` as
 Check `registered data root table` in the log for the name and path.
 [Startup SQL](#startup-sql) can create views over these
 [shared tables](../integration/flight-sql-server.mdx#shared-catalog).
+
+## COPY targets {/* #copy-targets */}
+
+```toml
+[copy]
+allowed_targets = ["/data/exports", "s3://results/algeon"]
+```
+
+`allowed_targets` lists the locations that Flight SQL clients may write query
+results to with [`COPY`](../integration/flight-sql-server.mdx#copy). The
+default is an empty list, which refuses every `COPY`.
+
+| Entry | Allows |
+|---|---|
+| `/data/exports` | Files below that directory. It must be an absolute path of a directory that exists when the configuration loads. |
+| `s3://results/algeon` | Objects whose key starts with `algeon/`. Requires [`[s3]`](#s3-storage). |
+| `s3://results` | Every object in the bucket. |
+
+The server resolves a target before it compares it with the list. A target
+outside every entry fails with `statement_not_permitted`.
+
+- Local symbolic links, `.` and `..` are followed to the real path. A link
+  inside `/data/exports` that points elsewhere does not extend the entry.
+- Names match by whole path segments and with their case. `/data/exports`
+  does not allow `/data/exports-old`, and `s3://results/algeon` does not allow
+  `s3://results/algeon2`.
+- Percent-encoding in a URL is decoded once before the comparison, as in a
+  `LOCATION`.
+
+Every client that can run a statement can write to every entry. The server
+writes with its own operating system user and AWS credentials. Use a directory
+that no other local user can change, because a link created between the check
+and the write is not detected. Do not list a directory that a table or
+[`[data] root`](#data-root) reads unless clients may add data to it.
+
+On S3 the credentials need `s3:PutObject` and `s3:AbortMultipartUpload`. A
+crash, an expired shutdown grace or a failed abort leaves an incomplete
+multipart upload. Configure a bucket lifecycle rule that removes those.
+
+`--check-config` fails with the reason `copy_targets_require_s3` for an `s3://`
+entry without `[s3]`. Embedded servers set `ServerConfig::copy_targets`.
 
 ## S3 storage {/* #s3-storage */}
 

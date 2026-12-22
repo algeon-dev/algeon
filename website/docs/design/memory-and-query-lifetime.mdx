@@ -89,6 +89,14 @@ on the device. Nothing spills to disk.
 **Read the stream to the end or drop it.** An unread result can hold a slot.
 Dropping the stream requests cancellation. Algeon stops submitting new work
 at the next cancellation check and lets CUDA calls already in progress finish.
+A Flight SQL [`COPY`](../integration/flight-sql-server.mdx#copy) reads the
+stream on the server and holds the slot until the last batch is encoded.
+Encoded row groups stay in system RAM until they are written. Each statement
+may reserve 4 GiB for them and fails with `host_memory_exhausted` beyond that.
+The attempt report covers the query. Publishing the file comes after it, so a
+failure there reaches the client while the report says `succeeded`. The
+shutdown drain waits until the file is published or its partial output is
+removed.
 
 Each GPU task checks before it starts. A join task also checks before each of
 its segments:

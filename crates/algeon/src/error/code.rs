@@ -90,7 +90,8 @@ error_codes! {
     /// [`Self::Cancelled`] with the fact `reason=deadline_expired`.
     QueryTimeout => "query_timeout", Cancelled, Permanent;
     /// The server configuration does not permit this kind of statement, such
-    /// as client DDL with `allow_client_ddl = false`.
+    /// as client DDL with `allow_client_ddl = false`, or a `COPY` target
+    /// outside `copy.allowed_targets`.
     StatementNotPermitted => "statement_not_permitted", PermissionDenied, Permanent;
     /// SQL text could not be parsed.
     SqlParse => "sql_parse", InvalidInput, Permanent;
@@ -112,15 +113,15 @@ error_codes! {
     PlanningTimeout => "planning_timeout", Planning, Permanent;
     /// A requested catalog, schema, table, table function, or similar named object was not found.
     ObjectNotFound => "object_not_found", NotFound, Permanent;
-    /// Source object storage denied access to the requested object or metadata.
+    /// Object storage denied access to a source object, its metadata or a `COPY` target.
     SourceAccessDenied => "source_access_denied", PermissionDenied, Permanent;
-    /// Source object storage lacked valid authentication credentials.
+    /// Object storage lacked valid authentication credentials.
     SourceUnauthenticated => "source_unauthenticated", Unauthenticated, Permanent;
-    /// Source object storage could not find the requested object.
+    /// Object storage could not find a source object or the bucket of a `COPY` target.
     SourceObjectNotFound => "source_object_not_found", NotFound, Permanent;
-    /// Source object storage failed with a retryable transport or service error.
+    /// Object storage failed with a retryable transport or service error.
     SourceTemporaryFailure => "source_temporary_failure", DependencyFailure, Temporary;
-    /// A source reader or source dependency failed permanently while serving the request.
+    /// A source reader, source dependency or `COPY` target failed permanently while serving the request.
     SourceDependencyFailure => "source_dependency_failure", DependencyFailure, Permanent;
     /// A named field was not present in a resolved schema.
     FieldNotFound => "field_not_found", InvalidInput, Permanent;

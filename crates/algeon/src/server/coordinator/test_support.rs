@@ -9,6 +9,22 @@ use query_runtime::observability::{
     RuntimeObservationConfig, RuntimeObservationOwner, SealedRuntimeObservationSnapshot,
 };
 
+use super::{QueryCoordinator, QueryCoordinatorConfig, QueryExecutionLease};
+use crate::server::config::ServerObservabilityConfig;
+
+/// A coordinator with one executing query.
+pub(crate) fn executing_query() -> (Arc<QueryCoordinator>, QueryExecutionLease) {
+    let coordinator = QueryCoordinator::new(QueryCoordinatorConfig::from_observability(
+        &ServerObservabilityConfig::default(),
+        1024 * 1024,
+    ));
+    let query = coordinator
+        .register_with_id("query", "select 1", None, RuntimeObservationConfig::bounded(16, 4096))
+        .and_then(|planning| planning.into_execution())
+        .expect("an empty coordinator admits a query");
+    (coordinator, query)
+}
+
 /// A succeeded, not-admitted attempt report for `query_id`.
 pub(crate) fn cpu_attempt_report(query_id: &str) -> QueryAttemptReport {
     QueryAttemptReport {

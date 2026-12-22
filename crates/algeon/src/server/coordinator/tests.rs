@@ -1480,6 +1480,34 @@ async fn maintenance_shutdown_joins_after_last_execution_and_attempt_report() {
     assert!(matches!(coordinator.artifact("graceful-shutdown"), Some(CoordinatorArtifact::Retained(_))));
 }
 
+#[test]
+fn background_work_keeps_a_query_live_until_its_lease_drops() {
+    let coordinator = QueryCoordinator::new(config());
+    let planning = register(&coordinator, "background");
+    let key = planning.key().clone();
+    assert!(coordinator.lease_background_work(&key).is_err(), "a planning query has not started its work");
+    let execution = planning.into_execution().unwrap();
+    let first = coordinator.lease_background_work(&key).unwrap();
+    drop(first);
+    assert_eq!(phase(&coordinator, "background"), Some(QueryPhase::Executing));
+
+    let work = coordinator.lease_background_work(&key).unwrap();
+    execution.succeed();
+    assert!(!coordinator.is_drained());
+    drop(work);
+    assert!(coordinator.is_drained());
+    assert!(matches!(coordinator.terminal("background"), Some(QueryTerminalOutcome::Succeeded)));
+
+    // A forced shutdown releases every lease, so a late drop changes nothing.
+    let execution = register(&coordinator, "forced").into_execution().unwrap();
+    let work = coordinator.lease_background_work(&execution.key).unwrap();
+    coordinator.begin_shutdown(Instant::now(), ShutdownCause::Requested);
+    coordinator.force_shutdown_timeout(Instant::now());
+    drop(work);
+    drop(execution);
+    assert!(coordinator.is_drained());
+}
+
 #[tokio::test]
 async fn maintenance_rejects_quiescence_first_observed_at_absolute_deadline() {
     let coordinator = QueryCoordinator::new(config());
