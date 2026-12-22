@@ -292,6 +292,7 @@ pub(super) fn remap_unqualified_columns(
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
         | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
         | Expr::Extremum { .. }

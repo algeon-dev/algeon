@@ -43,6 +43,7 @@ pub(in crate::source) fn reader_predicate_root_is_supported(expr: &Expr) -> bool
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
         | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
         | Expr::Extremum { .. }
@@ -116,6 +117,7 @@ pub(in crate::source) fn reader_predicate_expr_is_supported(
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
         | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
         | Expr::Extremum { .. }
@@ -269,6 +271,7 @@ fn reader_predicate_expr_type(source: &LocalParquetSource, expr: &Expr) -> Optio
         | Expr::Concat(_) => Some(DataType::Utf8),
         Expr::StringLength { output_type, .. }
         | Expr::StringFunction { output_type, .. }
+        | Expr::ListFunction { output_type, .. }
         | Expr::Extremum { output_type, .. } => Some(output_type.clone()),
         Expr::RegexpReplace { output_type, .. } => Some(output_type.clone()),
         Expr::DateTrunc { output_type, .. } => Some(output_type.clone()),
@@ -419,6 +422,7 @@ pub(in crate::source) fn reader_predicate_source_contract_shape_is_supported(
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
         | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
         | Expr::Extremum { .. }

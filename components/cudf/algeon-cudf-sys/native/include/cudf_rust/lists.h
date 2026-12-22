@@ -37,6 +37,27 @@ cudf_status_t cudf_lists_retain_ex(cudf_column_view_handle input,
                                    cudf_column_handle* out,
                                    cudf_exec_options_t const* options);
 
+/// Take the element at `index` of each list.
+///
+/// `index` counts from 0, or from the end of the list when it is negative. A
+/// null list, and a list without an element at `index`, give null. The output
+/// has the element type of `input`.
+/// `options` must name an explicit valid device and non-NULL stream/MR.
+/// `options->mr` must outlive the returned column.
+cudf_status_t cudf_lists_extract_element_ex(cudf_column_view_handle input,
+                                            int32_t index,
+                                            cudf_column_handle* out,
+                                            cudf_exec_options_t const* options);
+
+/// Count the elements of each list, null elements included, as INT32.
+///
+/// An empty list gives 0 and a null list gives null.
+/// `options` must name an explicit valid device and non-NULL stream/MR.
+/// `options->mr` must outlive the returned column.
+cudf_status_t cudf_lists_count_elements_ex(cudf_column_view_handle input,
+                                           cudf_column_handle* out,
+                                           cudf_exec_options_t const* options);
+
 #ifdef __cplusplus
 }
 #endif

@@ -214,6 +214,15 @@ pub enum Expr {
         /// Declared frontend output type.
         output_type: DataType,
     },
+    /// A function of one list column. A null list produces null.
+    ListFunction {
+        /// Function applied to each list.
+        function: ListFunction,
+        /// List expression the function reads.
+        expr: Box<Expr>,
+        /// Declared frontend output type.
+        output_type: DataType,
+    },
     /// SQL `REGEXP_REPLACE(expr, pattern, replacement)` string expression.
     RegexpReplace {
         /// String expression being transformed.
@@ -362,6 +371,7 @@ impl Expr {
             | Self::EndsWith { expr, .. }
             | Self::StringLength { expr, .. }
             | Self::StringFunction { expr, .. }
+            | Self::ListFunction { expr, .. }
             | Self::RegexpReplace { expr, .. }
             | Self::Abs(expr)
             | Self::UnaryMath { expr, .. }
@@ -404,6 +414,7 @@ impl Expr {
             | Self::EndsWith { expr, .. }
             | Self::StringLength { expr, .. }
             | Self::StringFunction { expr, .. }
+            | Self::ListFunction { expr, .. }
             | Self::RegexpReplace { expr, .. }
             | Self::Abs(expr)
             | Self::UnaryMath { expr, .. }
@@ -617,6 +628,11 @@ impl Expr {
         Self::StringFunction { function, expr: Box::new(expr), output_type }
     }
 
+    /// Build an [`Expr::ListFunction`] node.
+    pub fn list_function(function: ListFunction, expr: Self, output_type: DataType) -> Self {
+        Self::ListFunction { function, expr: Box::new(expr), output_type }
+    }
+
     /// SQL `REGEXP_REPLACE`; `replacement` may contain back-references.
     pub fn regexp_replace(
         expr: Self,
@@ -805,6 +821,10 @@ impl fmt::Display for Expr {
                 }?;
                 write!(f, "::{output_type}")
             },
+            Self::ListFunction { function, expr, output_type } => match function {
+                ListFunction::Element { index } => write!(f, "{expr}[{index}]::{output_type}"),
+                ListFunction::Length => write!(f, "ARRAY_LENGTH({expr})::{output_type}"),
+            },
             Self::RegexpReplace { expr, pattern, replacement, output_type } => {
                 write!(f, "REGEXP_REPLACE({expr}, {pattern:?}, {replacement:?})::{output_type}")
             },
@@ -924,6 +944,20 @@ pub enum StringFunction {
         /// Number of characters.
         count: i32,
     },
+}
+
+/// Function applied by [`Expr::ListFunction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ListFunction {
+    /// The element at a position. Produces the list's element type, and null
+    /// when the list has no such position.
+    Element {
+        /// One-based position from the start, or from the end when negative.
+        /// No list has a position `0`.
+        index: i32,
+    },
+    /// The number of elements, null elements included. Produces an integer.
+    Length,
 }
 
 /// Unit counted by [`Expr::StringLength`].

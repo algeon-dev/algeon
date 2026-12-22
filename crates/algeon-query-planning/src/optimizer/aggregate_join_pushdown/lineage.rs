@@ -231,6 +231,7 @@ pub(in crate::optimizer::aggregate_join_pushdown) fn collect_unqualified_column_
         | Expr::Substring { expr, .. }
         | Expr::StringLength { expr, .. }
         | Expr::StringFunction { expr, .. }
+        | Expr::ListFunction { expr, .. }
         | Expr::RegexpReplace { expr, .. }
         | Expr::UnaryMath { expr, .. }
         | Expr::Round { expr, .. }

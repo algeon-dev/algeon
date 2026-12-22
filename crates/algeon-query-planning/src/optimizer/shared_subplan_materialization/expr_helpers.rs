@@ -172,6 +172,7 @@ fn collect_expr_columns(expr: &Expr, columns: &mut BTreeSet<String>) {
         | Expr::EndsWith { expr, .. }
         | Expr::StringLength { expr, .. }
         | Expr::StringFunction { expr, .. }
+        | Expr::ListFunction { expr, .. }
         | Expr::Abs(expr)
         | Expr::UnaryMath { expr, .. }
         | Expr::Round { expr, .. }

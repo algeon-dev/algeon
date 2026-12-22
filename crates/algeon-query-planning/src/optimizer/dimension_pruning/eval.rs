@@ -419,6 +419,7 @@ fn eval_scalar<'a>(expr: &'a Expr, batch: &'a RecordBatch, row: usize) -> Option
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
         | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
         | Expr::Extremum { .. }

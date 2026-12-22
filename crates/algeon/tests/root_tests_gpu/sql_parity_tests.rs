@@ -6,6 +6,7 @@
 use std::{
     error::Error,
     fs::{File, create_dir},
+    ops::Range,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -20,8 +21,9 @@ use algeon::{
 };
 use arrow::{
     array::{
-        ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatch,
-        StringArray, TimestampMicrosecondArray,
+        ArrayRef, BooleanArray, BooleanBuilder, Date32Array, Decimal128Array, Float64Array, Float64Builder, Int32Array,
+        Int32Builder, Int64Array, Int64Builder, LargeListBuilder, ListBuilder, RecordBatch, StringArray, StringBuilder,
+        TimestampMicrosecondArray,
     },
     datatypes::{DataType, Field, Schema, TimeUnit},
     util::display::{ArrayFormatter, FormatOptions},
@@ -113,6 +115,49 @@ fn fixture() -> RecordBatch {
     );
     assert_eq!(schema.field(6).data_type(), &DataType::Timestamp(TimeUnit::Microsecond, None));
     RecordBatch::try_new(Arc::new(schema), columns.into_iter().map(|(_, column)| column).collect()).unwrap()
+}
+
+/// Rows with list columns of every length from 0 to 6. One list in seven is
+/// NULL, at rows that differ per column, and so is one element in seven.
+fn list_fixture(rows: Range<usize>) -> RecordBatch {
+    macro_rules! lists {
+        ($list:ident, $values:expr, $column:expr, $value:expr) => {{
+            let mut builder = $list::new($values);
+            for row in rows.clone() {
+                for element in 0..row * 3 % 7 {
+                    builder.values().append_option(nullable(row + element, $column, $value(row * 7 + element)));
+                }
+                builder.append(nullable(row, $column + 1, ()).is_some());
+            }
+            Arc::new(builder.finish()) as ArrayRef
+        }};
+    }
+    let strings = ["pear", "", "naïve café", "a,b", "日本語", "x"];
+    let floats = [1.5, f64::NAN, -0.0, 7.25];
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("id", Arc::new(Int64Array::from_iter_values(rows.clone().map(|row| row as i64)))),
+        ("k", Arc::new(rows.clone().map(|row| nullable(row, 1, (row % 5) as i32)).collect::<Int32Array>())),
+        (
+            "s",
+            Arc::new(rows.clone().map(|row| nullable(row, 2, strings[row % strings.len()])).collect::<StringArray>()),
+        ),
+        ("li", lists!(ListBuilder, Int32Builder::new(), 3, |value| (value % 23) as i32 - 9)),
+        ("lf", lists!(ListBuilder, Float64Builder::new(), 5, |value| floats[value % floats.len()])),
+        ("ls", lists!(ListBuilder, StringBuilder::new(), 0, |value| strings[value % strings.len()])),
+        ("lb", lists!(ListBuilder, BooleanBuilder::new(), 2, |value| value % 3 == 0)),
+        ("ll", lists!(LargeListBuilder, Int64Builder::new(), 4, |value| value as i64 * 1_000_000_007)),
+    ];
+    RecordBatch::try_from_iter(columns).unwrap()
+}
+
+/// `t` holds list columns in three files, one of them with two row groups, and
+/// `e` is empty.
+fn list_tables() -> [(&'static str, Vec<RecordBatch>); 2] {
+    let end = ROW_GROUP_ROWS + 1200;
+    [
+        ("t", vec![list_fixture(0..end), list_fixture(end..end + 90), list_fixture(end + 90..end + 700)]),
+        ("e", vec![list_fixture(0..0)]),
+    ]
 }
 
 fn write(path: &Path, batch: &RecordBatch) {
@@ -884,5 +929,45 @@ async fn aggregates_without_a_native_form_are_rejected_at_planning() {
         }
     }
     assert!(accepted.is_empty(), "{}", accepted.join("\n"));
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn list_elements_and_lengths_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let native = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let sessions = Sessions::over(native, GpuDeviceProfile::new(0), &list_tables()).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, li[1] AS a, li[3] AS b, li[-1] AS c, li[-6] AS d, li[0] AS e, li[7] AS f, \
+             li[-7] AS g FROM {t} ORDER BY id",
+            "SELECT id, li[2147483647] AS a, li[-2147483647] AS b, li[-2147483648] AS c FROM {t} ORDER BY id",
+            "SELECT id, lf[2] AS a, ls[1] AS b, ls[-2] AS c, lb[1] AS d, ll[-1] AS e FROM {t} ORDER BY id",
+            "SELECT id, array_length(li) AS a, cardinality(ls) AS b, array_length(ll, 1) AS c, \
+             list_length(lb) AS d FROM {t} ORDER BY id",
+            "SELECT id, upper(ls[1]) || 'x' AS a, li[1] + li[2] AS b, li[1] IS NULL AS c, \
+             CASE WHEN cardinality(li) > 2 THEN li[3] ELSE -1 END AS d FROM {t} ORDER BY id",
+            "SELECT id, li FROM {t} WHERE li[1] > 3 AND ls[2] = 'pear' ORDER BY id",
+            "SELECT id FROM {t} WHERE array_length(li) = 0 OR ls[1] IS NULL ORDER BY id",
+            "SELECT ls[1] AS a, count(*) AS n, sum(li[1]) AS b, min(ll[2]) AS c FROM {t} GROUP BY ls[1] ORDER BY a",
+            "SELECT id, row_number() OVER (PARTITION BY ls[1] ORDER BY li[2], id) AS r FROM {t} ORDER BY id",
+            "SELECT id, ls[1] AS a FROM {t} ORDER BY ls[1] DESC NULLS LAST, id LIMIT 20",
+            "SELECT count(*) AS n, sum(b.id) AS s FROM {t} a JOIN {t} b ON a.li[1] = b.k AND a.id = b.id",
+            "SELECT a.id, b.id AS o FROM {t} a JOIN {t} b ON a.id = b.id AND a.li[1] < b.li[2] ORDER BY a.id",
+            "SELECT a.id, b.li[2] AS o FROM {t} a LEFT JOIN {t} b ON a.id = b.id + 5 ORDER BY a.id",
+            "SELECT k, a[1] AS a, a[-1] AS b, cardinality(a) AS c \
+             FROM (SELECT k, array_agg(id ORDER BY id) AS a FROM {t} GROUP BY k) ORDER BY k",
+        ])
+        .await;
+
+    for (call, subject) in [
+        ("li[k]", "array_element"),
+        ("li[4294967296]", "array_element"),
+        ("array_length(li, 2)", "array_length"),
+        ("make_array(id, id)[1]", "make_array"),
+    ] {
+        let error = sessions.on_gpu(&format!("SELECT id, {call} AS r FROM t")).await.unwrap_err();
+        assert!(error.contains(subject), "{call}: {error}");
+    }
     sessions.close().await;
 }

@@ -133,6 +133,7 @@ pub fn reader_predicate_expr_references_decimal_column(
             | Expr::EndsWith { expr, .. }
             | Expr::StringLength { expr, .. }
             | Expr::StringFunction { expr, .. }
+            | Expr::ListFunction { expr, .. }
             | Expr::RegexpReplace { expr, .. }
             | Expr::Abs(expr)
             | Expr::UnaryMath { expr, .. }

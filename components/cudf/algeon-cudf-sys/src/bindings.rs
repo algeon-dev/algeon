@@ -2702,6 +2702,19 @@ unsafe extern "C" {
         out: *mut cudf_column_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
+    #[doc = " Take the element at `index` of each list.\n\n `index` counts from 0, or from the end of the list when it is negative. A\n null list, and a list without an element at `index`, give null. The output\n has the element type of `input`.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_lists_extract_element_ex(
+        input: cudf_column_view_handle,
+        index: i32,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Count the elements of each list, null elements included, as INT32.\n\n An empty list gives 0 and a null list gives null.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_lists_count_elements_ex(
+        input: cudf_column_view_handle,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
     pub fn cudf_memory_manager_for_device(device: i32, out: *mut cudf_memory_manager_handle) -> cudf_status_t;
     #[doc = " Explicitly install or reuse a device manager with immutable physical options.\n `identity` requires a callback. Callback state is borrowed for the process\n lifetime once the returned record reports creation, including an incomplete\n current-resource switch. A transaction that reaches the registry returns\n its locked record; identified reuse requires the original callback binding.\n A failure before registry access leaves the record zeroed (`struct_size=0`)."]
     pub fn cudf_memory_manager_install(

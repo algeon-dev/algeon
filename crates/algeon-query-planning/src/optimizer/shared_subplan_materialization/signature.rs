@@ -752,6 +752,9 @@ fn canonicalize_aggregate_input_expr(plan: &QueryPlan, input: NodeId, expr: &Exp
             canonicalize_aggregate_input_expr(plan, input, expr),
             output_type.clone(),
         ),
+        Expr::ListFunction { function, expr, output_type } => {
+            Expr::list_function(*function, canonicalize_aggregate_input_expr(plan, input, expr), output_type.clone())
+        },
         Expr::StringLength { expr, unit, output_type } => Expr::StringLength {
             expr: Box::new(canonicalize_aggregate_input_expr(plan, input, expr)),
             unit: *unit,

@@ -593,6 +593,7 @@ fn expr_references_any_column_name(expr: &Expr, column_names: &[&str]) -> bool {
         | Expr::Substring { expr, .. }
         | Expr::StringLength { expr, .. }
         | Expr::StringFunction { expr, .. }
+        | Expr::ListFunction { expr, .. }
         | Expr::RegexpReplace { expr, .. } => expr_references_any_column_name(expr, column_names),
         Expr::Concat(exprs) | Expr::Extremum { exprs, .. } => {
             exprs.iter().any(|expr| expr_references_any_column_name(expr, column_names))

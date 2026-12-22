@@ -185,6 +185,7 @@ fn lower_expr(
         | Expr::Scan { .. }
         | Expr::Reduce { .. }
         | Expr::StringOp { .. }
+        | Expr::ListOp { .. }
         | Expr::StringConcat(_)
         | Expr::DateTimeComponent { .. }
         | Expr::DateTimeFloor { .. }
@@ -541,6 +542,7 @@ fn expr_kind(expr: &Expr) -> &'static str {
         Expr::Scan { .. } => "scan",
         Expr::Reduce { .. } => "reduce",
         Expr::StringOp { .. } => "string_op",
+        Expr::ListOp { .. } => "list_op",
         Expr::StringConcat(_) => "string_concat",
         Expr::DateTimeComponent { .. } => "datetime_component",
         Expr::DateTimeFloor { .. } => "datetime_floor",

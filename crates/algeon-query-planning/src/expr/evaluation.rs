@@ -50,6 +50,7 @@ impl Expr {
             | Self::IsNotDistinctFrom { .. } => Some(DataType::Boolean),
             Self::StringLength { output_type, .. }
             | Self::StringFunction { output_type, .. }
+            | Self::ListFunction { output_type, .. }
             | Self::Extremum { output_type, .. }
             | Self::RegexpReplace { output_type, .. }
             | Self::UnaryMath { output_type, .. }

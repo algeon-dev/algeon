@@ -5,7 +5,8 @@ use crate::{
     dynamic_filter::DynamicFilterRoute,
     expr::{
         AggregateExpr, AggregateFunction, AggregateSpec, BinaryOp, CaseWhen, ColumnRef, DatePart, Expr, ExtremumKind,
-        GroupingSetsSpec, LimitSpec, LiteralValue, SortExpr, SortSpec, StringFunction, StringLengthUnit, UnaryMathOp,
+        GroupingSetsSpec, LimitSpec, ListFunction, LiteralValue, SortExpr, SortSpec, StringFunction, StringLengthUnit,
+        UnaryMathOp,
     },
     plan::{
         AggregateNode, DenseVectorBinding, EdgeDedupStrategy, EdgeNormalizeNode, EdgeNormalizeSpec, EdgeWeightCombiner,
@@ -188,6 +189,7 @@ stable_hash_via_hash!(
     UnaryMathOp,
     StringLengthUnit,
     StringFunction,
+    ListFunction,
     ExtremumKind,
     BinaryOp,
     AggregateFunction,
@@ -303,6 +305,12 @@ impl StableHash for Expr {
             },
             Self::StringFunction { function, expr, output_type } => {
                 hasher.tag("string_function");
+                function.stable_hash(hasher);
+                expr.stable_hash(hasher);
+                output_type.stable_hash(hasher);
+            },
+            Self::ListFunction { function, expr, output_type } => {
+                hasher.tag("list_function");
                 function.stable_hash(hasher);
                 expr.stable_hash(hasher);
                 output_type.stable_hash(hasher);

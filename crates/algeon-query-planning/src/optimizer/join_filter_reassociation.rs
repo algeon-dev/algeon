@@ -1046,6 +1046,9 @@ fn remap_unqualified_columns(expr: &Expr, map_column: &mut impl FnMut(&ColumnRef
             remap_unqualified_columns(expr, map_column)?,
             output_type.clone(),
         )),
+        Expr::ListFunction { function, expr, output_type } => {
+            Some(Expr::list_function(*function, remap_unqualified_columns(expr, map_column)?, output_type.clone()))
+        },
         Expr::StringLength { expr, unit, output_type } => Some(Expr::StringLength {
             expr: Box::new(remap_unqualified_columns(expr, map_column)?),
             unit: *unit,
@@ -1151,6 +1154,7 @@ fn expression_scope(plan: &QueryPlan, join: &JoinNode, expr: &Expr) -> Expressio
         | Expr::EndsWith { expr, .. }
         | Expr::StringLength { expr, .. }
         | Expr::StringFunction { expr, .. }
+        | Expr::ListFunction { expr, .. }
         | Expr::RegexpReplace { expr, .. }
         | Expr::Abs(expr)
         | Expr::UnaryMath { expr, .. }
@@ -1244,6 +1248,9 @@ fn strip_input_qualifiers(expr: &Expr) -> Expr {
         Expr::EndsWith { expr, suffix } => Expr::ends_with(strip_input_qualifiers(expr), suffix.clone()),
         Expr::StringFunction { function, expr, output_type } => {
             Expr::string_function(function.clone(), strip_input_qualifiers(expr), output_type.clone())
+        },
+        Expr::ListFunction { function, expr, output_type } => {
+            Expr::list_function(*function, strip_input_qualifiers(expr), output_type.clone())
         },
         Expr::StringLength { expr, unit, output_type } => Expr::StringLength {
             expr: Box::new(strip_input_qualifiers(expr)),

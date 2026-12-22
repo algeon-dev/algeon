@@ -10,6 +10,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/lists/count_elements.hpp>
+#include <cudf/lists/extract.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/lists/stream_compaction.hpp>
 #include <cudf/reduction.hpp>
@@ -152,6 +153,59 @@ cudf_status_t cudf_lists_retain_ex(cudf_column_view_handle input,
         auto [validity, null_count] = cudf::bools_to_mask(kept->view(), exec->stream, mrs);
         if (null_count > 0) { result->set_null_mask(std::move(*validity), null_count); }
       }
+      *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
+    }
+    return CUDF_SUCCESS;
+  }
+  CUDF_RUST_CATCH
+}
+
+cudf_status_t cudf_lists_extract_element_ex(cudf_column_view_handle input,
+                                            int32_t index,
+                                            cudf_column_handle* out,
+                                            cudf_exec_options_t const* options)
+{
+  CUDF_RUST_NULL_CHECK(out, "out is null");
+  *out = nullptr;
+  CUDF_RUST_NULL_CHECK(input, "input is null");
+  CUDF_RUST_TRY
+  {
+    auto exec                       = std::unique_ptr<cudf_exec_context>{};
+    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
+    if (exec_status != CUDF_SUCCESS) { return exec_status; }
+
+    {
+      cudf::lists_column_view const lists{*reinterpret_cast<cudf::column_view*>(input)};
+      // The bounds check of `extract_list_element` negates a negative index,
+      // which overflows for the smallest INT32. No list has an element there
+      // or at the largest INT32.
+      constexpr auto smallest = std::numeric_limits<int32_t>::min();
+      constexpr auto largest  = std::numeric_limits<int32_t>::max();
+      auto result             = cudf::lists::extract_list_element(
+        lists, index == smallest ? largest : index, exec->stream, exec_mrs(*exec));
+      *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
+    }
+    return CUDF_SUCCESS;
+  }
+  CUDF_RUST_CATCH
+}
+
+cudf_status_t cudf_lists_count_elements_ex(cudf_column_view_handle input,
+                                           cudf_column_handle* out,
+                                           cudf_exec_options_t const* options)
+{
+  CUDF_RUST_NULL_CHECK(out, "out is null");
+  *out = nullptr;
+  CUDF_RUST_NULL_CHECK(input, "input is null");
+  CUDF_RUST_TRY
+  {
+    auto exec                       = std::unique_ptr<cudf_exec_context>{};
+    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
+    if (exec_status != CUDF_SUCCESS) { return exec_status; }
+
+    {
+      cudf::lists_column_view const lists{*reinterpret_cast<cudf::column_view*>(input)};
+      auto result = cudf::lists::count_elements(lists, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;

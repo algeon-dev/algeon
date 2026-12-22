@@ -514,6 +514,9 @@ pub(super) fn substitute_unqualified_columns(expr: Expr, map: &dyn Fn(&str) -> O
         Expr::StringFunction { function, expr, output_type } => {
             Expr::string_function(function, substitute_unqualified_columns(*expr, map), output_type)
         },
+        Expr::ListFunction { function, expr, output_type } => {
+            Expr::list_function(function, substitute_unqualified_columns(*expr, map), output_type)
+        },
         Expr::StringLength { expr, unit, output_type } => {
             Expr::StringLength { expr: Box::new(substitute_unqualified_columns(*expr, map)), unit, output_type }
         },

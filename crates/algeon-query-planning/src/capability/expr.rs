@@ -186,6 +186,7 @@ pub(crate) fn validate_general_expr_capability(expr: &Expr) -> std::result::Resu
             validate_general_expr_capability(expr)?;
             validate_string_function_capability(function)
         },
+        Expr::ListFunction { expr, .. } => validate_general_expr_capability(expr),
         Expr::Extremum { exprs, .. } => {
             if exprs.is_empty() {
                 return Err(ExpressionCapabilityRejection {
@@ -340,6 +341,7 @@ pub(super) fn validate_join_residual_expr_capability(
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
         | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
         | Expr::Extremum { .. }
@@ -383,6 +385,7 @@ pub(super) fn validate_post_join_residual_expr_capability(
             validate_post_join_residual_expr_capability(expr)?;
             validate_string_function_capability(function)
         },
+        Expr::ListFunction { expr, .. } => validate_post_join_residual_expr_capability(expr),
         Expr::Extremum { exprs, .. } => {
             if exprs.is_empty() {
                 return Err(ExpressionCapabilityRejection {
@@ -736,6 +739,7 @@ pub(super) fn expr_family(expr: &Expr) -> &'static str {
         Expr::EndsWith { .. } => "ends_with",
         Expr::StringLength { .. } => "string_length",
         Expr::StringFunction { .. } => "string_function",
+        Expr::ListFunction { .. } => "list_function",
         Expr::RegexpReplace { .. } => "regexp_replace",
         Expr::Concat(_) => "concat",
         Expr::Extremum { .. } => "extremum",

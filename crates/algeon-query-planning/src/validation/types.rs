@@ -112,6 +112,19 @@ pub(crate) fn require_scalar_operator_value(data_type: &ArrowDataType, context: 
     }
 }
 
+/// The element type of a variable-length list that native execution carries.
+pub(crate) fn require_list_element_type<'a>(
+    data_type: &'a ArrowDataType,
+    context: &'static str,
+) -> Result<&'a ArrowDataType> {
+    match data_type {
+        ArrowDataType::List(field) | ArrowDataType::LargeList(field) if is_supported_list_carry_type(data_type) => {
+            Ok(field.data_type())
+        },
+        _ => unsupported_type(context, data_type, "expected list"),
+    }
+}
+
 pub(crate) fn require_integral_type(data_type: &ArrowDataType, context: &'static str) -> Result<()> {
     if is_integral_type(data_type) { Ok(()) } else { unsupported_type(context, data_type, "expected integral") }
 }
@@ -305,7 +318,7 @@ fn unsupported_temporal_arithmetic(left: &ArrowDataType, right: &ArrowDataType, 
     .with_fact("reason", reason)
 }
 
-fn unsupported_type(context: &'static str, data_type: &ArrowDataType, expected: &'static str) -> Result<()> {
+fn unsupported_type<T>(context: &'static str, data_type: &ArrowDataType, expected: &'static str) -> Result<T> {
     Err(QueryError::new(
         QueryErrorCode::UnsupportedType,
         "query_engine.plan.validate_expr",

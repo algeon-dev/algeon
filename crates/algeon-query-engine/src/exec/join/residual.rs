@@ -228,6 +228,7 @@ pub(in crate::exec) fn walk_join_residual_columns(
         | Expr::RTrim { .. }
         | Expr::StringLength { .. }
         | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::Extremum { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Extract { .. } => Err(QueryError::new(
@@ -432,6 +433,7 @@ fn lower_join_ast_expr(
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
         | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
         | Expr::Extremum { .. }
@@ -635,6 +637,7 @@ fn expr_contains_interval_literal(expr: &Expr) -> bool {
         | Expr::EndsWith { expr, .. }
         | Expr::StringLength { expr, .. }
         | Expr::StringFunction { expr, .. }
+        | Expr::ListFunction { expr, .. }
         | Expr::RegexpReplace { expr, .. }
         | Expr::Extract { expr, .. }
         | Expr::DateTrunc { expr, .. }

@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use arrow::{
-    array::{Decimal64Array, Decimal128Array},
-    buffer::{NullBuffer, ScalarBuffer},
+    array::{ArrayRef, Decimal64Array, Decimal128Array, Int32Array, ListArray},
+    buffer::{NullBuffer, OffsetBuffer, ScalarBuffer},
     compute::kernels::numeric,
     datatypes::{DataType as ArrowDataType, Field, Schema},
     record_batch::RecordBatch,
@@ -1132,6 +1132,33 @@ fn in_list_expression_evaluates_literal_membership_with_nulls() {
     assert_eq!(result.to_optional_vec::<bool>().unwrap(), vec![Some(false), None, Some(true), Some(false)]);
 }
 
+/// The third list is null and owns the elements 30 and 40, which no operation
+/// may read. The smallest `i32` index overflows when libcudf negates it.
+fn list_expression_reads_elements_and_lengths() {
+    let lists = ListArray::new(
+        Arc::new(Field::new("item", ArrowDataType::Int32, true)),
+        OffsetBuffer::from_lengths([2, 0, 2, 1]),
+        Arc::new(Int32Array::from(vec![Some(10), None, Some(30), Some(40), Some(50)])),
+        Some(NullBuffer::from(vec![true, true, false, true])),
+    );
+    let batch = RecordBatch::try_from_iter([("v", Arc::new(lists) as ArrayRef)]).unwrap();
+    let runtime = Runtime::builder().build().unwrap();
+    let df = DataFrame::from_record_batch(&runtime, &batch).unwrap();
+
+    for (index, expected) in [
+        (0, [Some(10), None, None, Some(50)]),
+        (1, [None; 4]),
+        (-1, [None, None, None, Some(50)]),
+        (-2, [Some(10), None, None, None]),
+        (i32::MAX, [None; 4]),
+        (i32::MIN, [None; 4]),
+    ] {
+        assert_eq!(eval(col("v").list().element(index), &df).to_optional_vec::<i32>().unwrap(), expected, "{index}");
+    }
+    let lengths = eval(col("v").list().len(), &df).to_optional_vec::<i32>().unwrap();
+    assert_eq!(lengths, [Some(2), Some(0), None, Some(1)]);
+}
+
 fn in_list_expression_rejects_empty_haystack() {
     let df = i32_df("v", &[1, 2, 3]);
 
@@ -1691,6 +1718,7 @@ pub(super) const CASES: &[(&str, fn())] = &[
         "expr_tests::in_list_expression_evaluates_literal_membership_with_nulls",
         in_list_expression_evaluates_literal_membership_with_nulls,
     ),
+    ("expr_tests::list_expression_reads_elements_and_lengths", list_expression_reads_elements_and_lengths),
     ("expr_tests::in_list_expression_rejects_empty_haystack", in_list_expression_rejects_empty_haystack),
     (
         "expr_tests::is_not_in_list_expression_propagates_nulls_for_all_null_input",

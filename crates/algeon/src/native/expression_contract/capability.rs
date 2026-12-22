@@ -39,6 +39,7 @@ use datafusion::{
         sum::Sum,
         variance::{VariancePopulation, VarianceSample},
     },
+    functions_nested::{cardinality::Cardinality, extract::ArrayElement, length::ArrayLength},
     logical_expr::{AggregateUDF, Operator, ScalarUDF},
     physical_expr::{PhysicalExpr, ScalarFunctionExpr, expressions::Literal},
 };
@@ -171,6 +172,10 @@ pub(in crate::native) enum ScalarFunctionKind {
     Position,
     Left,
     Right,
+    ListElement,
+    /// `array_length` and `cardinality`, which count the same elements in the
+    /// lists of scalars that native execution carries.
+    ListLength,
     Extremum(ExtremumKind),
     Abs,
     UnaryMath(UnaryMathOp),
@@ -230,6 +235,10 @@ impl ScalarFunctionKind {
             Ok(Self::Left)
         } else if implementation.is::<RightFunc>() {
             Ok(Self::Right)
+        } else if implementation.is::<ArrayElement>() {
+            Ok(Self::ListElement)
+        } else if implementation.is::<ArrayLength>() || implementation.is::<Cardinality>() {
+            Ok(Self::ListLength)
         } else if implementation.is::<GreatestFunc>() {
             Ok(Self::Extremum(ExtremumKind::Greatest))
         } else if implementation.is::<LeastFunc>() {

@@ -11,7 +11,7 @@ use query_planning::{
     error::{QueryError, QueryErrorCode, Result},
     expr::{
         AggregateExpr, AggregateFunction, AggregateSpec, BinaryOp, CaseWhen, DatePart, Expr, ExtremumKind,
-        LiteralValue, StringFunction, StringLengthUnit, UnaryMathOp, interval_month_day_nano,
+        ListFunction, LiteralValue, StringFunction, StringLengthUnit, UnaryMathOp, interval_month_day_nano,
     },
     expression_lowering_policy::ExpressionLoweringPolicy,
     plan::ProjectionOutput,
@@ -85,6 +85,7 @@ pub(crate) fn lower_expr(expr: &Expr) -> Result<CudfExpr> {
         Expr::EndsWith { expr, suffix } => Ok(lower_expr(expr)?.str().ends_with(suffix.clone())),
         Expr::StringLength { expr, unit, output_type } => lower_string_length(expr, *unit, output_type),
         Expr::StringFunction { function, expr, output_type } => lower_string_function(function, expr, output_type),
+        Expr::ListFunction { function, expr, output_type } => lower_list_function(*function, expr, output_type),
         Expr::RegexpReplace { expr, pattern, replacement, output_type } => {
             lower_regexp_replace(expr, pattern, replacement, output_type)
         },
@@ -319,6 +320,7 @@ fn expr_declared_type(expr: &Expr) -> Option<ArrowDataType> {
         Expr::Substring { .. } => Some(ArrowDataType::Utf8),
         Expr::StringLength { output_type, .. }
         | Expr::StringFunction { output_type, .. }
+        | Expr::ListFunction { output_type, .. }
         | Expr::Extremum { output_type, .. }
         | Expr::RegexpReplace { output_type, .. }
         | Expr::UnaryMath { output_type, .. }
@@ -483,6 +485,20 @@ fn lower_string_function(function: &StringFunction, expr: &Expr, output_type: &A
         // Position `-0` is the start of the string, not its end.
         StringFunction::Right { count: 0 } => input.slice(StringSliceOptions::new(Some(0), Some(0))),
         StringFunction::Right { count } => input.slice(StringSliceOptions::new(Some(-count), None)),
+    })
+}
+
+fn lower_list_function(function: ListFunction, expr: &Expr, output_type: &ArrowDataType) -> Result<CudfExpr> {
+    let input = lower_expr(expr)?.list();
+    Ok(match function {
+        // libcudf counts from 0. No list has an element at `i32::MAX`, so that
+        // index reads null from every list, as SQL position 0 does.
+        ListFunction::Element { index: 0 } => input.element(i32::MAX),
+        ListFunction::Element { index } if index > 0 => input.element(index - 1),
+        ListFunction::Element { index } => input.element(index),
+        ListFunction::Length => {
+            input.len().cast(declared_output_dtype(output_type, "query_engine.expr.lower_list_function")?)
+        },
     })
 }
 
