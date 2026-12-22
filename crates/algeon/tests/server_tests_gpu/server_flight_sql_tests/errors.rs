@@ -252,3 +252,75 @@ fn server_startup_rejects_a_device_memory_limit_above_owned_memory_with_the_figu
         "{message}"
     );
 }
+
+/// `EXPLAIN ANALYZE` runs the statement below it, so a write has to be refused
+/// at any depth of `EXPLAIN`, not only as the outermost statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_inside_explain_is_refused_like_the_bare_write() {
+    let (listener, addr) = free_local_addr();
+    let dir = tempfile::tempdir().unwrap();
+    let edges = dir.path().join("edges.parquet");
+    write_update_edges_parquet(&edges);
+    let sink = dir.path().join("sink");
+    std::fs::create_dir(&sink).unwrap();
+    write_update_edges_parquet(&sink.join("part-0.parquet"));
+    let copied = dir.path().join("copied.parquet");
+    // `native_required` rejects the sink operator when it plans, so only the
+    // other modes get as far as writing.
+    let mut config = test_server_config_with_env(std::collections::BTreeMap::from([(
+        "ALGEON_SERVER_NATIVE_EXECUTION_MODE",
+        "native_preferred".to_string(),
+    )]));
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    let mut client = connect_with_retry(addr).await;
+    for (table, location) in [("edges", edges.display().to_string()), ("sink", format!("{}/", sink.display()))] {
+        let ddl = format!("CREATE EXTERNAL TABLE {table} STORED AS PARQUET LOCATION '{location}'");
+        execute_batches(&mut client, &ddl).await;
+    }
+
+    let mut problems = Vec::new();
+    for write in [
+        format!("COPY (SELECT src FROM edges) TO '{}' STORED AS PARQUET", copied.display()),
+        "INSERT INTO sink SELECT src, dst FROM edges".to_string(),
+        "DELETE FROM sink WHERE src = 0".to_string(),
+        "UPDATE sink SET dst = 9".to_string(),
+    ] {
+        for explain in [
+            "",
+            "EXPLAIN ",
+            "EXPLAIN VERBOSE ",
+            "EXPLAIN ANALYZE ",
+            "EXPLAIN ANALYZE VERBOSE ",
+            "EXPLAIN (ANALYZE) ",
+            "EXPLAIN EXPLAIN ANALYZE ",
+            "EXPLAIN ANALYZE EXPLAIN ANALYZE ",
+        ] {
+            let sql = format!("{explain}{write}");
+            let statement = async {
+                let info = client.execute(sql.clone(), None).await?;
+                let ticket = info.endpoint[0].ticket.clone().unwrap();
+                client.do_get(ticket).await?.try_collect::<Vec<_>>().await.map(drop)
+            }
+            .await;
+            let prepared = client.prepare(sql.clone(), None).await.map(drop);
+            for (channel, result, message) in [
+                ("statement", statement, "Flight SQL statement query does not support DML or COPY statements"),
+                ("prepared", prepared, "Flight SQL prepared DML and COPY statements are not supported"),
+            ] {
+                match result.map_err(unwrap_flight_status) {
+                    Err(status) if status.message() == message => {
+                        assert_error_metadata(&status, "unsupported_operator", "unsupported", "permanent");
+                    },
+                    other => problems.push(format!("{channel}, {sql}: {other:?}")),
+                }
+            }
+            if copied.exists() || std::fs::read_dir(&sink).unwrap().count() != 1 {
+                problems.push(format!("{sql}: a file was written by this or an earlier statement"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    server.abort();
+}
