@@ -33,7 +33,7 @@ Read `recovery()` and `prerequisite()` from Rust's `retry_advice()`, or
 
 | Rust recovery | Prerequisite in Flight SQL | What to do |
 | --- | --- | --- |
-| `RecoverBackend` | `backend_recovered` | Recover the backend before the next request, even after success. Keep successful results. |
+| `RecoverBackend` | `backend_recovered` | Recover the backend before the next request, even after success. Keep successful results. If no GPU can recover, only a new process helps, so `algeon_server` [exits](./server-deployment.mdx#gpu-faults). |
 | `Backoff` | `capacity_available` | Wait for capacity. |
 | `RetryAnotherEligibleDevice` | `quarantined_device_and_eligible_alternate` | Confirm the affected GPU is quarantined and an eligible alternative exists. |
 | `ChangeConfiguration` | `configuration_changed` | Change the request or configuration first. |

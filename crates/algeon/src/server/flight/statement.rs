@@ -23,10 +23,10 @@ use super::{
     ParameterBinding, ProstMessageExt, QueryCoordinatorError, QueryCoordinatorErrorKind, QueryPlanningLease,
     SessionContext, SessionStateBuilder, StatementExecutionDomain, StatementTicketKind, Status, Ticket,
     TicketStatementQuery, adapter_error_status, adapter_error_to_status_and_capture, arrow_error_to_status_and_capture,
-    bind_parameters, coverage_schema, datafusion_error_to_status_and_capture, flight_result_schema,
-    forest_model_digests, has_placeholders, number_placeholders, placeholders_not_accepted,
-    query_error_to_status_and_capture, server_shutdown_error, status_with_query_id_and_correlation_id,
-    verify_ddl_targets, verify_flight_info_plan,
+    bind_parameters, coverage_schema, datafusion_attempt_refusal, datafusion_error_to_status_and_capture,
+    flight_result_schema, forest_model_digests, has_placeholders, number_placeholders, placeholders_not_accepted,
+    query_error_to_status_and_capture, status_with_query_id_and_correlation_id, verify_ddl_targets,
+    verify_flight_info_plan,
 };
 use crate::{
     build_info::{ALGEON_VERSION_FUNCTION, is_algeon_version_table_source},
@@ -189,7 +189,9 @@ impl DatafusionAlgeonFlightSqlService {
             invocation.install(state.config_mut(), &runtime_env);
             return Ok(SessionContext::new_with_state(state));
         };
-        attempt.planning_context(&self.ctx, execution)
+        attempt
+            .planning_context(&self.ctx, execution)
+            .map_err(|error| datafusion_attempt_refusal(error, &self.shutdown_token))
     }
 
     /// Retain the immutable report at the attempt-owned seal point.
@@ -283,7 +285,7 @@ impl DatafusionAlgeonFlightSqlService {
         let mut attempt = match execution_domain {
             StatementExecutionDomain::Metadata => None,
             StatementExecutionDomain::Data => {
-                match self.admission.begin_attempt(AttemptOptions {
+                match self.begin_attempt(AttemptOptions {
                     query_id: Some(query_id.clone()),
                     trace_context: correlation_id.clone(),
                     observation: planning_lease.observation_config(),
@@ -355,7 +357,7 @@ impl DatafusionAlgeonFlightSqlService {
                 if let Some(attempt) = attempt.as_ref() {
                     attempt.cancel_before_stream();
                 }
-                let (status, captured) = adapter_error_to_status_and_capture(server_shutdown_error());
+                let (status, captured) = adapter_error_to_status_and_capture(self.shutdown_token.cause().statement_error());
                 let status = status_with_query_id_and_correlation_id(
                     status,
                     &query_id,
@@ -523,7 +525,7 @@ impl DatafusionAlgeonFlightSqlService {
             planning_lease.finish_captured("planning", &status, captured);
             return Err(status);
         }
-        let mut attempt = match self.admission.begin_attempt(AttemptOptions {
+        let mut attempt = match self.begin_attempt(AttemptOptions {
             query_id: Some(query_id.clone()),
             trace_context: correlation_id.clone(),
             observation: planning_lease.observation_config(),

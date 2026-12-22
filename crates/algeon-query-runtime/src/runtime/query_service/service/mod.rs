@@ -7,13 +7,17 @@ use std::{
     time::Duration,
 };
 
+use query_planning::error::Result;
 #[cfg(feature = "qualification")]
-use query_planning::error::{QueryError, QueryErrorCode, Result};
+use query_planning::error::{QueryError, QueryErrorCode};
 
 use super::{config::QueryExecutionConfig, controller::AdmissionController, resources::QueryServiceResources};
 #[cfg(feature = "qualification")]
 use crate::runtime::gpu::DeviceAdmissionHealth;
-use crate::runtime::{allocator_correlation::AllocatorEventCorrelationIndex, context::QueryServiceEpoch};
+use crate::runtime::{
+    allocator_correlation::AllocatorEventCorrelationIndex, backend_fault::BackendFaultSignal,
+    context::QueryServiceEpoch,
+};
 
 mod api;
 mod build;
@@ -109,6 +113,11 @@ impl Drop for TestPauseHandle {
 }
 
 impl QueryService {
+    /// Reports the admission closure of every installed device to `signal`.
+    pub(crate) fn observe_admission_closures(&self, signal: &BackendFaultSignal) -> Result<()> {
+        self.inner.admission.devices.ledgers().try_for_each(|ledger| signal.observe(ledger))
+    }
+
     /// Performs an explicit, controlled device-local quarantine transition.
     ///
     /// This is intentionally an engine capability. Backend configuration does

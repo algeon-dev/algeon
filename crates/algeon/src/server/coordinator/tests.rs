@@ -40,6 +40,7 @@ use crate::server::{
     error::adapter_error_to_status,
     planner::NativePlanningDiagnostics,
     report::{GpuCandidate, PlanningReport},
+    shutdown_token::ShutdownCause,
 };
 
 #[derive(Debug)]
@@ -741,7 +742,7 @@ fn forced_shutdown_with_undersized_cap_installs_stats_free_tombstone() {
     let coordinator = QueryCoordinator::new(tiny);
     let execution = register(&coordinator, query_id).into_execution().unwrap();
     let now = Instant::now();
-    coordinator.begin_shutdown(now);
+    coordinator.begin_shutdown(now, ShutdownCause::Requested);
 
     assert_eq!(coordinator.force_shutdown_timeout(now + Duration::from_secs(5)), 1);
     assert_eq!(phase(&coordinator, query_id), Some(QueryPhase::Tombstone));
@@ -933,7 +934,7 @@ fn assert_stopping(coordinator: &QueryCoordinator, query_id: &str, outcome: &str
 fn live_stats_follow_the_outcome_a_drain_records() {
     let (coordinator, planning) = register_with_cached_stats("drained");
     let _execution = planning.into_execution().unwrap();
-    coordinator.begin_shutdown(Instant::now());
+    coordinator.begin_shutdown(Instant::now(), ShutdownCause::Requested);
     assert_stopping(&coordinator, "drained", "cancelled");
 }
 
@@ -1320,10 +1321,10 @@ fn shutdown_race_into_execution_is_structured_cancelled_and_preserves_terminal()
     let coordinator = QueryCoordinator::new(config());
     let planning = register(&coordinator, "do-put-shutdown-race");
 
-    assert_eq!(coordinator.begin_shutdown(Instant::now()).live_count(), 1);
+    assert_eq!(coordinator.begin_shutdown(Instant::now(), ShutdownCause::Requested).live_count(), 1);
     let error = planning.into_execution().unwrap_err();
 
-    assert_eq!(error.kind(), QueryCoordinatorErrorKind::Shutdown);
+    assert_eq!(error.kind(), QueryCoordinatorErrorKind::Shutdown(ShutdownCause::Requested));
     let adapter = error.adapter_error("algeon_datafusion.server.flight.do_put_statement_update.into_execution");
     assert_eq!(adapter.code(), AdapterErrorCode::Cancelled);
     assert_eq!(adapter.fact_value("query_coordinator_error"), Some("shutdown"));
@@ -1332,6 +1333,43 @@ fn shutdown_race_into_execution_is_structured_cancelled_and_preserves_terminal()
         coordinator.artifact("do-put-shutdown-race"),
         Some(CoordinatorArtifact::Retained(_) | CoordinatorArtifact::Unavailable(_))
     ));
+}
+
+/// A dead GPU backend is the failure of every statement its drain stops. The
+/// cancellation that the stopped attempt reports afterwards does not replace it.
+#[test]
+fn a_gpu_fault_drain_fails_running_and_unstarted_queries_with_device_fault() {
+    let coordinator =
+        QueryCoordinator::new(QueryCoordinatorConfig { max_live_queries: 4, retained_max_count: 4, ..config() });
+    let now = Instant::now();
+    let mut streaming = register(&coordinator, "streaming").into_execution().unwrap();
+    streaming.hot_counters().record_output(3, 64);
+    register(&coordinator, "ticketed").issue_ticket(ticket_payload(now, now + Duration::from_secs(60))).unwrap();
+    let planning_update = register(&coordinator, "planning-update");
+    let planning_ticket = register(&coordinator, "planning-ticket");
+
+    assert_eq!(coordinator.begin_shutdown(now, ShutdownCause::GpuFault).live_count(), 4);
+
+    let unfinished = coordinator.unfinished_queries();
+    assert_eq!(unfinished.len(), 4);
+    assert!(unfinished.iter().all(|query| query.stopped_at == Some("gpu_fault")), "{unfinished:?}");
+    let refusals = [
+        coordinator.consume_ticket("ticketed", now).unwrap_err(),
+        planning_update.into_execution().unwrap_err(),
+        planning_ticket.issue_ticket(ticket_payload(now, now + Duration::from_secs(60))).unwrap_err(),
+    ];
+    for refusal in refusals {
+        assert_eq!(refusal.adapter_error("test.refusal").code(), AdapterErrorCode::DeviceFault, "{refusal:?}");
+    }
+    let cancelled = CapturedError::from_adapter_error(&ShutdownCause::Requested.statement_error());
+    streaming.finish(QueryTerminal::Cancelled { stage: "stream", error: Arc::new(cancelled) });
+    coordinator.finalize_ready();
+
+    for query_id in ["streaming", "ticketed", "planning-update", "planning-ticket"] {
+        let stats = String::from_utf8(coordinator.query_stats(query_id).unwrap().to_vec()).unwrap();
+        assert!(stats.contains("# outcome=failed\n"), "{stats}");
+        assert!(stats.contains("device_fault") && !stats.contains("cancelled"), "{stats}");
+    }
 }
 
 #[tokio::test]
@@ -1380,7 +1418,7 @@ async fn manual_clock_expires_exact_ticket_retention_and_tombstone_boundaries_wi
     wait_for_phase(&coordinator, "ticket", None).await;
 
     assert!(clock.sleepers.load(Ordering::SeqCst) >= 3, "maintenance must sleep on every exact deadline");
-    let plan = coordinator.begin_shutdown(clock.now());
+    let plan = coordinator.begin_shutdown(clock.now(), ShutdownCause::Requested);
     assert!(!maintenance.finish(plan).await.unwrap());
 }
 
@@ -1425,7 +1463,7 @@ async fn maintenance_shutdown_joins_after_last_execution_and_attempt_report() {
     let key = planning.key().clone();
     let execution = planning.into_execution().unwrap();
 
-    let plan = coordinator.begin_shutdown(clock.now());
+    let plan = coordinator.begin_shutdown(clock.now(), ShutdownCause::Requested);
     assert_eq!(plan.live_count(), 1);
     let error = coordinator
         .register_with_id("closed", "select 2", None, RuntimeObservationConfig::bounded(16, 4096))
@@ -1452,7 +1490,7 @@ async fn maintenance_rejects_quiescence_first_observed_at_absolute_deadline() {
     );
     let execution = register(&coordinator, "late-graceful-shutdown").into_execution().unwrap();
 
-    let plan = coordinator.begin_shutdown(clock.now());
+    let plan = coordinator.begin_shutdown(clock.now(), ShutdownCause::Requested);
     let finish = tokio::spawn(maintenance.finish(plan));
     clock.wait_for_sleepers(1).await;
     clock.advance_without_notifying(config().shutdown_grace);
@@ -1485,7 +1523,7 @@ async fn maintenance_shutdown_timeout_retains_bounded_incomplete_diagnostic_and_
     let execution = planning.into_execution().unwrap();
     execution.hot_counters().record_output(3, 64);
 
-    let plan = coordinator.begin_shutdown(clock.now());
+    let plan = coordinator.begin_shutdown(clock.now(), ShutdownCause::Requested);
     assert_eq!(plan.live_count(), 1);
     let finish = tokio::spawn(maintenance.finish(plan));
     clock.wait_for_sleepers(1).await;

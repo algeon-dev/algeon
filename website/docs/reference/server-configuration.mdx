@@ -50,6 +50,7 @@ http2_keepalive_interval_secs = 30              # ALGEON_SERVER_HTTP2_KEEPALIVE_
 http2_keepalive_timeout_secs = 10               # ALGEON_SERVER_HTTP2_KEEPALIVE_TIMEOUT_SECS
 # init_sql = "/etc/algeon/init.sql"             # ALGEON_SERVER_INIT_SQL
 allow_client_ddl = true                         # ALGEON_SERVER_ALLOW_CLIENT_DDL
+exit_on_gpu_fault = true                        # ALGEON_SERVER_EXIT_ON_GPU_FAULT
 metadata_cache_limit_bytes = 1073741824         # ALGEON_SERVER_METADATA_CACHE_LIMIT_BYTES
 
 [admission]
@@ -147,6 +148,7 @@ The commented byte values in `[[admission.device_profiles]]` and
 | `http2_keepalive_timeout_secs` | `10` | Seconds to acknowledge a ping before the connection closes |
 | `init_sql` | unset | SQL file of DDL statements run at startup ([Startup SQL](#startup-sql)) |
 | `allow_client_ddl` | `true` | Whether Flight SQL clients may run DDL ([Client DDL](#client-ddl)) |
+| `exit_on_gpu_fault` | `true` | Whether the process exits once no GPU can recover ([GPU faults](../integration/server-deployment.mdx#gpu-faults)) |
 | `metadata_cache_limit_bytes` | `1073741824` (1 GiB) | Host-memory limit of the session's DataFusion file metadata cache for Parquet footers |
 
 `bind` takes an IP socket address such as `127.0.0.1:50051` or
@@ -638,6 +640,7 @@ $ ALGEON_SERVER_NATIVE_EXECUTION_MODE=native_preferred target/release/algeon_ser
 # Effective Algeon server configuration. Config file: none
 allow_client_ddl = true  # source: default
 bind = "127.0.0.1:50051"  # source: default
+exit_on_gpu_fault = true  # source: default
 http2_keepalive_interval_secs = 30  # source: default
 http2_keepalive_timeout_secs = 10  # source: default
 # init_sql is unset  # source: default

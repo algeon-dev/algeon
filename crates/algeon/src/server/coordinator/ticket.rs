@@ -25,6 +25,10 @@ impl QueryCoordinator {
         now: Instant,
     ) -> Result<(QueryExecutionLease, CoordinatorTicketPayload), QueryCoordinatorError> {
         let mut state = self.lock_state();
+        // The drain has released every ticket that no client redeemed.
+        if let Some(cause) = state.shutdown {
+            return Err(QueryCoordinatorError::shutdown(cause));
+        }
         let key = state.current.get(query_id).cloned().ok_or_else(|| {
             QueryCoordinatorError::new(QueryCoordinatorErrorKind::UnknownQuery, "unknown query ticket")
         })?;
@@ -66,6 +70,9 @@ impl QueryCoordinator {
         payload: CoordinatorTicketPayload,
     ) -> Result<(), QueryCoordinatorError> {
         let mut state = self.lock_state();
+        if let Some(cause) = state.shutdown {
+            return Err(QueryCoordinatorError::shutdown(cause));
+        }
         if state.ticketed_count >= self.config.max_ticketed_queries {
             return Err(QueryCoordinatorError::new(
                 QueryCoordinatorErrorKind::TicketCapacity,
@@ -89,13 +96,10 @@ impl QueryCoordinator {
 
     pub(crate) fn promote_execution(&self, key: &QueryKey) -> Result<(), QueryCoordinatorError> {
         let mut state = self.lock_state();
-        let record = Self::record_mut(&mut state, key)?;
-        if matches!(record.terminal, Some(QueryTerminal::Cancelled { stage: "server_shutdown", .. })) {
-            return Err(QueryCoordinatorError::new(
-                QueryCoordinatorErrorKind::Shutdown,
-                "server shutdown cancelled query before execution began",
-            ));
+        if let Some(cause) = state.shutdown {
+            return Err(QueryCoordinatorError::shutdown(cause));
         }
+        let record = Self::record_mut(&mut state, key)?;
         if record.phase != QueryPhase::Planning || record.active_leases != 1 || record.terminal_outcome.is_some() {
             return Err(QueryCoordinatorError::new(
                 QueryCoordinatorErrorKind::InvalidTransition,

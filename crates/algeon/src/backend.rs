@@ -42,7 +42,7 @@ use crate::{
     native_exec::{NativeExecutionConfig, QueryAdmissionSource, SourceChunking},
     observability::{
         BackendDiagnostics, BackendMetricsSnapshot, DeviceTelemetrySnapshot, GpuBackendCloseSnapshot,
-        GpuBackendDeviceStartupRecord, KvikioProcessConfig,
+        GpuBackendDeviceStartupRecord, GpuBackendFault, KvikioProcessConfig,
     },
     planner::{GpuExecutionMode, NativeOptimizerConfig, NativeOptimizerOptions},
     s3_storage::install_s3_storage,
@@ -211,6 +211,25 @@ impl GpuBackend {
                 error,
             )
         })
+    }
+
+    /// Returns why this backend can no longer run GPU work, or `None` while
+    /// at least one GPU admits queries.
+    ///
+    /// A fault is permanent: every later GPU query fails with `device_fault`
+    /// until you start a new process. Out-of-memory errors and failed queries
+    /// are not faults. The state stays readable after shutdown.
+    pub fn unrecoverable_fault(&self) -> Option<GpuBackendFault> {
+        self.core.unrecoverable_fault()
+    }
+
+    /// Waits until this backend can no longer run GPU work. Returns at once
+    /// if that has already happened, and never returns on a healthy backend.
+    ///
+    /// Algeon does not end your process. Await this in a task to stop your
+    /// service and let its supervisor start a new process.
+    pub async fn wait_for_unrecoverable_fault(&self) -> GpuBackendFault {
+        self.core.wait_for_unrecoverable_fault().await
     }
 
     /// Starts shutdown without waiting. Returns `true` only for the call

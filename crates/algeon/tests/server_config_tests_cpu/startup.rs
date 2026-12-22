@@ -196,6 +196,19 @@ fn client_ddl_is_allowed_by_default_and_takes_file_and_environment_values() {
     assert_eq!(error.fact_value("config_env"), Some("ALGEON_SERVER_ALLOW_CLIENT_DDL"), "{error}");
 }
 
+#[test]
+fn exit_on_gpu_fault_is_on_by_default_and_takes_file_and_environment_values() {
+    let loaded = LoadedServerConfig::from_vars(BTreeMap::<&str, String>::new()).unwrap();
+    assert!(loaded.config.exit_on_gpu_fault);
+    assert!(loaded.effective_toml().contains("exit_on_gpu_fault = true  # source: default"));
+
+    let (_dir, mut env) = env_with_server_toml("exit_on_gpu_fault = false\n");
+    assert!(!LoadedServerConfig::from_vars(env.clone()).unwrap().config.exit_on_gpu_fault);
+
+    env.insert("ALGEON_SERVER_EXIT_ON_GPU_FAULT", "true".to_string());
+    assert!(LoadedServerConfig::from_vars(env).unwrap().config.exit_on_gpu_fault);
+}
+
 /// The binary reads these before the configuration loads.
 #[test]
 fn log_variables_are_known_and_have_no_toml_location() {

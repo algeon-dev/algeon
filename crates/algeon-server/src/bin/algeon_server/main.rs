@@ -19,7 +19,7 @@ use algeon::{
     error::ErrorLogDiagnostics,
     server::{
         ALGEON_SERVER_CONFIG_FILE_ENV, ALGEON_SERVER_LOG_ENV, ALGEON_SERVER_LOG_FORMAT_ENV, FlightSqlServer,
-        LoadedServerConfig, ServerError, hash_password,
+        LoadedServerConfig, ServerError, ServerShutdown, hash_password,
     },
 };
 use health_check::Transport;
@@ -337,6 +337,10 @@ fn load_config(config_flag: Option<String>) -> Result<LoadedServerConfig, Server
     LoadedServerConfig::from_vars(vars)
 }
 
+fn shutdown_source(loaded: &LoadedServerConfig) -> ServerShutdown {
+    if loaded.config.exit_on_gpu_fault { ServerShutdown::OsSignalsOrGpuFault } else { ServerShutdown::OsSignals }
+}
+
 async fn serve(mut loaded: LoadedServerConfig) -> Result<(), ServerError> {
     // The standalone server owns every GPU it selects.
     let ownership = loaded
@@ -346,7 +350,7 @@ async fn serve(mut loaded: LoadedServerConfig) -> Result<(), ServerError> {
         .map(|ordinal| (ordinal, GpuMemoryOwnership::WholeDeviceExclusive))
         .collect::<Vec<_>>();
     loaded.config = loaded.config.with_gpu_memory_ownership(ownership);
-    let builder = FlightSqlServer::builder();
+    let builder = FlightSqlServer::builder().shutdown(shutdown_source(&loaded));
     #[cfg(feature = "iceberg")]
     let builder = {
         // Iceberg catalogs register on the shared session, which each
@@ -477,6 +481,17 @@ mod tests {
             rendered_other_facts(message, distinct.into_iter()),
             "native_message=the native layer said something else"
         );
+    }
+
+    #[test]
+    fn the_server_exits_on_a_gpu_fault_unless_the_configuration_turns_it_off() {
+        let source = |vars: &[(&str, &str)]| {
+            shutdown_source(
+                &LoadedServerConfig::from_vars(vars.iter().map(|(name, value)| (*name, value.to_string()))).unwrap(),
+            )
+        };
+        assert!(matches!(source(&[]), ServerShutdown::OsSignalsOrGpuFault));
+        assert!(matches!(source(&[("ALGEON_SERVER_EXIT_ON_GPU_FAULT", "false")]), ServerShutdown::OsSignals));
     }
 
     fn parse(args: &[&str]) -> Result<Command, String> {

@@ -45,6 +45,7 @@ use super::{
     BackendDiagnostics, DeviceCapabilities, DeviceFacts, DeviceResourceProfile, DeviceTelemetrySnapshot,
     QueryAdmissionRequest, QueryExecutionConfig, QueryHandle, QueueBounds,
     backend_close::{CloseCoordinator, ConstructionRollback, reject_reentrant_observation_close},
+    backend_fault::{BackendFaultSignal, GpuBackendFault},
     backend_lifecycle::{
         BackendLifecycle, GpuLifecyclePermit, ObservationPermit, PublicHandleLease, PublicHandleTracker,
     },
@@ -1051,6 +1052,7 @@ impl GpuBackendCore {
                 .and_then(AttemptCompletionQueue::new)
                 .map(Arc::new),
             backend_metrics: backend_metrics.clone(),
+            fault: BackendFaultSignal::new(ordinals.len()),
             completion_executor: spawn_completion_executor()?,
         });
 
@@ -1062,6 +1064,7 @@ impl GpuBackendCore {
             probe.checkpoint(GpuBackendConstructionCheckpoint::AfterCleanupWorker)?;
             let token = generation.owner_lease.token();
             let service = QueryService::install_for_backend(&config, &token, probe, &journal, &backend_metrics)?;
+            service.observe_admission_closures(&observation_core.fault)?;
             generation.service.set(service).map_err(|_service| {
                 QueryError::new(
                     QueryErrorCode::Internal,
@@ -1401,6 +1404,18 @@ impl GpuBackendCore {
         self.observation_core.backend_metrics.snapshot()
     }
 
+    /// The fault that ended GPU work on this backend, or `None` while at least
+    /// one device admits work. Readable after close.
+    pub fn unrecoverable_fault(&self) -> Option<GpuBackendFault> {
+        self.observation_core.fault.fault()
+    }
+
+    /// Resolves once every device has permanently closed admission, and at
+    /// once if that has already happened. Close does not resolve it.
+    pub async fn wait_for_unrecoverable_fault(&self) -> GpuBackendFault {
+        self.observation_core.fault.wait().await
+    }
+
     /// Signals close without waiting. Returns `true` only for the caller that
     /// won the lifecycle gate; later calls, and a last-handle drop after an
     /// explicit close, return `false` and change nothing.
@@ -1681,8 +1696,8 @@ pub(crate) struct ResourceCore {
 }
 
 /// State that outlives the GPU resources: the lifecycle gate, attempt
-/// counters, the abandoned-report queue, metrics, and the observation
-/// delivery executor.
+/// counters, the abandoned-report queue, metrics, the backend fault signal,
+/// and the observation delivery executor.
 ///
 /// Sessions hold this strongly so attempt begin and report delivery keep
 /// working after GPU quiescence. The `lifecycle` clone is shared with the
@@ -1694,6 +1709,7 @@ pub(crate) struct ObservationCore {
     attempt_counters: Arc<AttemptBackendCounters>,
     attempt_completion_queue: Option<Arc<AttemptCompletionQueue>>,
     backend_metrics: BackendMetricsStore,
+    fault: BackendFaultSignal,
     completion_executor: ObservationCompletionExecutor,
 }
 
@@ -1959,6 +1975,7 @@ mod tests {
             attempt_completion_queue: None,
             backend_metrics: BackendMetricsStore::new(generation_id, &[])
                 .expect("test backend metrics store accepts the inert generation"),
+            fault: BackendFaultSignal::new(1),
             completion_executor: ObservationCompletionExecutor::spawn().expect("test creates observation executor"),
         });
         let coordinator = CloseCoordinator::spawn(Arc::clone(&resource_core), Arc::clone(&observation_core))
@@ -2621,6 +2638,7 @@ mod tests {
             attempt_completion_queue: None,
             backend_metrics: BackendMetricsStore::new(next_backend_identity(), &[])
                 .expect("test backend metrics store accepts an empty device set"),
+            fault: BackendFaultSignal::new(1),
             completion_executor: ObservationCompletionExecutor::spawn().unwrap(),
         });
         let coordinator = CloseCoordinator::spawn(Arc::clone(&resource_core), Arc::clone(&observation_core)).unwrap();
@@ -2672,6 +2690,7 @@ mod tests {
             attempt_completion_queue: None,
             backend_metrics: BackendMetricsStore::new(next_backend_identity(), &[])
                 .expect("test backend metrics store accepts an empty device set"),
+            fault: BackendFaultSignal::new(1),
             completion_executor: ObservationCompletionExecutor::spawn().expect("test observation executor"),
         });
         let coordinator = CloseCoordinator::spawn(Arc::clone(&resource_core), Arc::clone(&observation_core))

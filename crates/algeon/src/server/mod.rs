@@ -41,9 +41,10 @@ use crate::{
         backend::{GpuBackend, GpuDeviceInstallationBounds, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy},
         config::{ConfigSources, non_default_settings},
         cugraph_sql::CUGRAPH_OPERATION_REGISTRY,
-        forced_exit::ExitWatchdog,
+        forced_exit::{ExitWatchdog, exit_after_gpu_fault},
         health::ServerHealth,
         otlp::MetricsExportTask,
+        shutdown_token::{ServerShutdownToken, ShutdownCause},
     },
 };
 
@@ -61,6 +62,7 @@ mod io_lifecycle;
 mod observability;
 mod otlp;
 mod session;
+mod shutdown_token;
 
 pub use auth::{AuthConfig, AuthMode, PasswordHashError, StaticUserConfig, hash_password, verify_password};
 pub use config::{
@@ -106,10 +108,23 @@ fn backend_build_error(error: adapter_error::Error) -> ServerError {
 pub enum ServerShutdown {
     /// Drain on SIGINT or SIGTERM. For a process that only runs this server:
     /// a drain that outlives `observability.shutdown_grace_secs`, or a second
-    /// signal, ends the process without running its `atexit` hooks.
+    /// signal, ends the process without running its `atexit` hooks. If the
+    /// GPU backend cannot recover by the end of the drain, the process ends
+    /// the same way with exit code 69.
     #[default]
     OsSignals,
-    /// Drain when the caller-controlled token is cancelled.
+    /// [`Self::OsSignals`], and drain when the GPU backend can no longer run
+    /// work in this process. The drain after such a fault always ends the
+    /// process with exit code 69, so that a supervisor restarts it.
+    ///
+    /// `algeon_server` selects this variant unless `exit_on_gpu_fault` is
+    /// `false`. With the other variants a fault does not start a drain: the
+    /// server keeps running, rejects GPU queries and reports `NOT_SERVING`;
+    /// its owner learns of the fault from
+    /// [`GpuBackend::wait_for_unrecoverable_fault`].
+    OsSignalsOrGpuFault,
+    /// Drain when the caller-controlled token is cancelled. Never ends the
+    /// process.
     Token(CancellationToken),
 }
 
@@ -487,6 +502,7 @@ async fn serve_built_server(server: FlightSqlServer) -> Result<()> {
         Arc::clone(&io_lifecycle),
         Arc::clone(&coordinator),
         maintenance,
+        shutdown_token.clone(),
     );
     let (addr, incoming) = match listen.incoming().await {
         Ok(bound) => bound,
@@ -502,10 +518,10 @@ async fn serve_built_server(server: FlightSqlServer) -> Result<()> {
     tracing::info!(bind_addr = %addr, tls_enabled, "starting Algeon Flight SQL server");
 
     let health = ServerHealth::new(backend.clone(), shutdown_supervisor.trigger.started.clone());
-    let metrics_export = otlp.as_ref().map(|otlp| MetricsExportTask::start(otlp, backend)).transpose()?;
+    let metrics_export = otlp.as_ref().map(|otlp| MetricsExportTask::start(otlp, backend.clone())).transpose()?;
 
     let (shutdown, watchdog_rx) =
-        shutdown_future(shutdown, shutdown_supervisor.trigger(), cancellations, shutdown_token);
+        shutdown_future(shutdown, backend, shutdown_supervisor.trigger(), cancellations, shutdown_token);
 
     let server_result = transport
         .add_service(HealthServer::new(health))
@@ -523,12 +539,10 @@ async fn serve_built_server(server: FlightSqlServer) -> Result<()> {
     {
         metrics_export.finish(shutdown_plan.deadline()).await;
     }
-    // The sender is gone without a value unless a signal started the drain.
+    // The sender is gone without a value unless a signal or a GPU fault
+    // started the drain.
     if let Ok(watchdog) = watchdog_rx.await {
-        match &shutdown_result {
-            Ok(()) => watchdog.disarm(),
-            Err(error) => watchdog.settle_incomplete_drain(error),
-        }
+        watchdog.settle(&shutdown_result);
     }
     server_result.map_err(|error| ServerError::transport_at_addr(addr, error))?;
     shutdown_result?;
@@ -553,13 +567,17 @@ struct ShutdownSupervisorTrigger {
     coordinator: Arc<coordinator::QueryCoordinator>,
     plan: Arc<std::sync::OnceLock<coordinator::QueryCoordinatorShutdownPlan>>,
     started: CancellationToken,
+    /// Holds the cause of the drain, which a GPU fault sets before it begins.
+    shutdown_token: ServerShutdownToken,
 }
 
 impl ShutdownSupervisorTrigger {
     fn begin_shutdown(&self, now: Instant) -> coordinator::QueryCoordinatorShutdownPlan {
         let plan = *self.plan.get_or_init(|| {
             self.io_lifecycle.close();
-            after_closing_admission(&self.admission, || self.coordinator.begin_shutdown(now))
+            after_closing_admission(&self.admission, || {
+                self.coordinator.begin_shutdown(now, self.shutdown_token.cause())
+            })
         });
         self.started.cancel();
         plan
@@ -594,6 +612,7 @@ impl ShutdownSupervisor {
         io_lifecycle: Arc<io_lifecycle::ServerIoLifecycle>,
         coordinator: Arc<coordinator::QueryCoordinator>,
         maintenance: coordinator::QueryCoordinatorMaintenance,
+        shutdown_token: ServerShutdownToken,
     ) -> Self {
         let trigger = ShutdownSupervisorTrigger {
             admission: Arc::clone(&admission),
@@ -601,6 +620,7 @@ impl ShutdownSupervisor {
             coordinator: Arc::clone(&coordinator),
             plan: Arc::new(std::sync::OnceLock::new()),
             started: CancellationToken::new(),
+            shutdown_token,
         };
         let worker_trigger = trigger.clone();
         let task = tokio::spawn(async move {
@@ -650,7 +670,7 @@ impl ShutdownSupervisor {
         maintenance: coordinator::QueryCoordinatorMaintenance,
         plan: coordinator::QueryCoordinatorShutdownPlan,
     ) -> Self {
-        let supervisor = Self::start(admission, io_lifecycle, coordinator, maintenance);
+        let supervisor = Self::start(admission, io_lifecycle, coordinator, maintenance, ServerShutdownToken::default());
         supervisor.trigger.install_shutdown_plan(plan);
         supervisor
     }
@@ -692,36 +712,56 @@ type ShutdownFuture = BoxFuture<'static, ()>;
 
 fn shutdown_future(
     shutdown: ServerShutdown,
+    backend: GpuBackend,
     supervisor: ShutdownSupervisorTrigger,
     cancellations: Arc<cancel::QueryCancellation>,
-    shutdown_token: CancellationToken,
+    shutdown_token: ServerShutdownToken,
 ) -> (ShutdownFuture, oneshot::Receiver<ExitWatchdog>) {
-    // Only the signal path sends a watchdog, once the first signal arrives.
+    // A drain that the server's own token starts sends no watchdog.
     let (watchdog_tx, watchdog_rx) = oneshot::channel();
     let shutdown = async move {
-        let (source, force_exit) = match shutdown {
+        let (source, cause, owns_process) = match shutdown {
             ServerShutdown::OsSignals => {
                 shutdown_signal().await;
-                ("signal", true)
+                ("signal", ShutdownCause::Requested, true)
+            },
+            ServerShutdown::OsSignalsOrGpuFault => {
+                tokio::select! {
+                    () = shutdown_signal() => ("signal", ShutdownCause::Requested, true),
+                    fault = backend.wait_for_unrecoverable_fault() => {
+                        tracing::error!(%fault, "the GPU backend cannot recover; the server process will exit");
+                        ("GPU fault", ShutdownCause::GpuFault, true)
+                    },
+                }
             },
             ServerShutdown::Token(token) => {
                 token.cancelled().await;
-                ("token", false)
+                ("token", ShutdownCause::Requested, false)
             },
         };
         let coordinator = Arc::clone(&supervisor.coordinator);
+        let in_flight = cancellations.len();
+        if cause == ShutdownCause::GpuFault {
+            // Before `begin_shutdown`, which cancels the running attempts and
+            // records the token's cause: a statement must see the fault before
+            // its attempt reports an ordinary cancellation.
+            shutdown_token.cancel_for_gpu_fault();
+        }
         let shutdown_plan = supervisor.begin_shutdown(Instant::now());
-        if force_exit {
-            match ExitWatchdog::arm(coordinator, shutdown_plan.deadline()) {
+        if owns_process {
+            match ExitWatchdog::arm(Arc::clone(&coordinator), backend.clone(), shutdown_plan.deadline()) {
                 Ok(watchdog) => {
                     let _ = watchdog_tx.send(watchdog);
+                },
+                Err(error) if backend.unrecoverable_fault().is_some() => {
+                    tracing::error!(%error, "failed to start the exit watchdog; exiting without a drain");
+                    exit_after_gpu_fault(&coordinator, &backend);
                 },
                 Err(error) => {
                     tracing::error!(%error, "failed to start the exit watchdog; a stuck query can block process exit");
                 },
             }
         }
-        let in_flight = cancellations.len();
         shutdown_token.cancel();
         tracing::info!(
             in_flight,

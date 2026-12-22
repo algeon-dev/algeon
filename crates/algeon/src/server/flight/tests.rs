@@ -31,6 +31,7 @@ use crate::{
             ERROR_CODE_METADATA_KEY, ERROR_KIND_METADATA_KEY, ERROR_OPERATION_METADATA_KEY, ERROR_STATUS_METADATA_KEY,
             REASON_METADATA_KEY,
         },
+        shutdown_token::ShutdownCause,
     },
     session::AlgeonSessionStateBuilderExt,
 };
@@ -373,7 +374,7 @@ fn guard_drop_cancellation_is_logged_in_the_query_span() {
             cancellations: Arc::clone(&service.cancellations),
             flight_token: CancellationToken::new(),
             attempt_cancellation: None,
-            shutdown_token: CancellationToken::new(),
+            shutdown_token: ServerShutdownToken::default(),
             delivery_started: Arc::new(AtomicBool::new(true)),
             terminal: Arc::clone(&terminal),
             span: DatafusionAlgeonFlightSqlService::query_span("dropped-stream-query", None, "do_get_statement"),
@@ -415,7 +416,7 @@ fn guard_drop_after_a_deferred_stream_failure_logs_no_cancellation() {
         cancellations: Arc::clone(&service.cancellations),
         flight_token: CancellationToken::new(),
         attempt_cancellation: None,
-        shutdown_token: CancellationToken::new(),
+        shutdown_token: ServerShutdownToken::default(),
         delivery_started: Arc::new(AtomicBool::new(true)),
         terminal: Arc::clone(&terminal),
         span: tracing::Span::none(),
@@ -1052,7 +1053,7 @@ async fn prepared_update_shutdown_promotion_preserves_operation_and_request_meta
     let planning_lease = service
         .register_query(query_id.clone(), sql.clone(), Some(correlation_id.clone()))
         .expect("prepared update planning lease");
-    assert_eq!(service.coordinator.begin_shutdown(Instant::now()).live_count(), 1);
+    assert_eq!(service.coordinator.begin_shutdown(Instant::now(), ShutdownCause::Requested).live_count(), 1);
 
     let status = service
         .execute_update_sql(
@@ -1080,6 +1081,64 @@ async fn prepared_update_shutdown_promotion_preserves_operation_and_request_meta
         Some(correlation_id.as_str())
     );
     assert_eq!(service.coordinator.terminal(&query_id), Some(QueryTerminalOutcome::Cancelled));
+}
+
+/// The order of the drain after a GPU fault: the token, the backend, then the
+/// coordinator. Each statement is at another step when it starts, and its
+/// client gets the error that its statistics record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gpu_fault_drain_returns_and_records_device_fault_at_every_statement_step() {
+    let service = super::service::bounded_test_service(Duration::from_secs(30));
+    // Large enough for several Flight messages, so the first one leaves the
+    // result unfinished.
+    let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Int64, false)]));
+    let values = Arc::new(Int64Array::from_iter_values(0..2_000_000));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values]).unwrap();
+    service.ctx.register_table("numbers", Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap())).unwrap();
+    let sql = "SELECT value + 1 AS value FROM numbers";
+    let streaming = query_id_from_flight_info(&issue_statement_ticket(&service, sql).await.unwrap());
+    let mut results = FlightRecordBatchStream::new_from_flight_data(
+        service
+            .execute_ticket(streaming.clone(), None)
+            .await
+            .expect("DoGet returns a stream")
+            .into_inner()
+            .map_err(FlightError::from),
+    );
+    results.try_next().await.unwrap().expect("the query delivers before the fault");
+    let ticketed = query_id_from_flight_info(&issue_statement_ticket(&service, "SELECT 1").await.unwrap());
+    let update = "CREATE VIEW faulted_view AS SELECT 1".to_string();
+    let planning = service.register_query("planning".to_string(), update.clone(), None).unwrap();
+
+    service.shutdown_token.cancel_for_gpu_fault();
+    service.admission.close();
+    service.coordinator.begin_shutdown(Instant::now(), service.shutdown_token.cause());
+
+    let stream_status = loop {
+        match results.try_next().await {
+            Ok(batch) => assert!(batch.is_some(), "the fault must not look like the end of the result"),
+            Err(FlightError::Tonic(status)) => break *status,
+            Err(error) => panic!("the stream must fail with a gRPC status: {error}"),
+        }
+    };
+    drop(results);
+    let ticket_status = service.execute_ticket(ticketed.clone(), None).await.err().expect("the drain took the ticket");
+    let planning_status = service
+        .execute_update_sql(planning, update, None, UpdateStatementKind::Statement, None)
+        .await
+        .expect_err("the drain stops the update before it runs");
+
+    let stopped = [(streaming, stream_status), (ticketed, ticket_status), ("planning".to_string(), planning_status)];
+    for (query_id, status) in stopped {
+        assert_status_metadata(&status, "device_fault", "dependency_failure", "persistent");
+        assert_eq!(service.coordinator.terminal(&query_id), Some(QueryTerminalOutcome::Failed));
+        let payload = query_stats_payload(&service, &query_id);
+        // Only a statement that had begun an attempt keeps a structured error.
+        match payload.split_once("[structured_error]") {
+            Some((_, error)) => assert!(error.contains("device_fault") && !error.contains("cancelled"), "{payload}"),
+            None => assert!(query_id == "planning" && payload.contains("# outcome=failed"), "{payload}"),
+        }
+    }
 }
 
 fn assert_masked_status_points_at_query_id(status: &Status, query_id: &str) {

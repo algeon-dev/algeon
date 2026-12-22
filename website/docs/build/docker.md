@@ -138,6 +138,10 @@ The image runs [`algeon_server health-check`](../integration/server-deployment.m
 every 30 seconds. The check reads the container's environment, so name a TOML
 file with `ALGEON_SERVER_CONFIG_FILE` rather than with a `--config` argument.
 
+The server [exits with code 69](../integration/server-deployment.mdx#gpu-faults)
+when no GPU can recover. Replace `--rm` with `--restart on-failure` to start it
+again. Docker doesn't restart a container because its health check fails.
+
 Use `docker stop -t 35 <container>` to allow the default 30 seconds for
 shutdown and the [forced exit](../integration/server-deployment.mdx#shut-down)
 after it. Increase the timeout if you raise `observability.shutdown_grace_secs`.

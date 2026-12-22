@@ -1,23 +1,34 @@
-// Forced exit of a standalone server whose query never leaves native work.
+// Forced exit of a standalone server, for a query that never leaves native
+// work or a GPU backend that cannot recover.
 //
 // `_exit` ends the whole process, so each case runs this test binary again as
-// a child, which serves with `ServerShutdown::OsSignals`.
+// a child, which serves with a shutdown source that owns the process.
 
 use std::{
     env,
-    io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
+    io::{BufRead, BufReader, Write, stdin},
+    net::SocketAddr,
+    process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{Receiver, RecvTimeoutError, channel},
     thread,
 };
 
+use cudf::{
+    DeviceId,
+    runtime::{DeviceFaultKind, report_device_fault},
+};
 use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
 use tokio::runtime::Builder;
+use tonic::Streaming;
+use tonic_health::pb::{
+    HealthCheckRequest, HealthCheckResponse, health_check_response::ServingStatus, health_client::HealthClient,
+};
 
 use super::*;
 
 const CHILD_GRACE_ENV: &str = "TEST_FORCED_EXIT_CHILD_GRACE_SECS";
 const STUCK_MARKER: &str = "forced-exit-child: query is stuck";
+const ADDR_MARKER: &str = "forced-exit-child: listening on ";
 /// Covers server startup, the stuck query and the forced exit.
 const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -25,9 +36,19 @@ extern "C" fn block_in_atexit() {
     std::thread::sleep(Duration::MAX);
 }
 
-/// Serves one query that blocks its CPU thread for good, and an `atexit` hook that
-/// blocks as well, as the engine's hook does while a CUDA worker is stuck.
-fn run_stuck_server(grace: Duration) -> ! {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunningQuery {
+    /// Delivers results to a client of the parent process.
+    Streaming,
+    /// Blocks a thread of the child for good.
+    Stuck,
+}
+
+/// Serves until the process is forced to exit. A stuck query blocks its CPU
+/// thread for good, and an `atexit` hook blocks as well, as the engine's hook
+/// does while a CUDA worker is stuck. A line on stdin reports a device fault,
+/// as a fatal CUDA status from a native call does.
+fn run_child_server(grace: Duration, shutdown: ServerShutdown, query: RunningQuery) -> ! {
     // The child handles SIGTERM, so it would outlive a parent that is killed
     // and keep the GPU lock it inherited.
     // SAFETY: the call takes no pointers.
@@ -44,13 +65,8 @@ fn run_stuck_server(grace: Duration) -> ! {
         config.observability.shutdown_grace = grace;
         config.native_optimizer_config =
             config.native_optimizer_config.clone().with_execution_mode(GpuExecutionMode::NativePreferred);
-        let server = FlightSqlServer::builder()
-            .config(config)
-            .listener(listener)
-            .shutdown(ServerShutdown::OsSignals)
-            .build()
-            .await
-            .unwrap();
+        let server =
+            FlightSqlServer::builder().config(config).listener(listener).shutdown(shutdown).build().await.unwrap();
         server.session_context().register_udf(create_udf(
             "block_forever",
             vec![DataType::Int64],
@@ -63,39 +79,58 @@ fn run_stuck_server(grace: Duration) -> ! {
                 }
             }),
         ));
-        tokio::spawn(async move {
-            let mut client = connect_with_retry(addr).await;
-            execute_batches(&mut client, "SELECT block_forever(value) FROM (VALUES (1), (2)) AS t(value)").await
+        println!("{ADDR_MARKER}{addr}");
+        thread::spawn(|| {
+            if stdin().lines().next().is_some() {
+                report_device_fault(
+                    DeviceId::new(0).unwrap(),
+                    DeviceFaultKind::FatalDeviceOperation,
+                    "injected_device_fault",
+                    None,
+                );
+            }
         });
+        if query == RunningQuery::Stuck {
+            tokio::spawn(async move {
+                let mut client = connect_with_retry(addr).await;
+                // The native aggregate holds its device grant while the CPU
+                // projection above it is stuck.
+                let sql = "SELECT block_forever(value) FROM (SELECT DISTINCT value FROM (VALUES (1), (2)) AS t(value))";
+                execute_batches(&mut client, sql).await
+            });
+        }
         server.serve().await
     });
     // A panic would end in the `atexit` hook above and never exit.
-    eprintln!("a stuck server must not return: {result:?}");
+    eprintln!("the child server must not return: {result:?}");
     // SAFETY: `_exit` has no preconditions and does not return.
     unsafe { libc::_exit(1) }
 }
 
 /// The child server. Dropping it kills and reaps the process, so a timeout or
 /// a failed assertion leaves none behind.
-struct StuckServer {
+struct ChildServer {
     child: Child,
+    stdin: ChildStdin,
     lines: Receiver<String>,
     deadline: Instant,
     output: String,
 }
 
-impl StuckServer {
+impl ChildServer {
     fn spawn(test_name: &str, grace: Duration) -> Self {
         let mut child = Command::new(env::current_exe().unwrap())
             .args([&format!("{}::{test_name}", module_path!().split_once("::").unwrap().1), "--exact", "--nocapture"])
             .env(CHILD_GRACE_ENV, grace.as_secs().to_string())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let (sender, lines) = channel();
         thread::spawn(move || stdout.lines().map_while(Result::ok).try_for_each(|line| sender.send(line)));
-        Self { child, lines, deadline: Instant::now() + CHILD_TIMEOUT, output: String::new() }
+        Self { child, stdin, lines, deadline: Instant::now() + CHILD_TIMEOUT, output: String::new() }
     }
 
     /// Reads the next line, or `None` once the child has closed its output.
@@ -113,37 +148,100 @@ impl StuckServer {
         }
     }
 
-    fn read_until(&mut self, marker: &str) {
+    /// Reads up to the line that contains `marker` and returns the text after it.
+    fn read_until(&mut self, marker: &str) -> String {
         while let Some(line) = self.next_line() {
-            if line.contains(marker) {
-                return;
+            if let Some((_, rest)) = line.split_once(marker) {
+                return rest.to_string();
             }
         }
         panic!("child ended before `{marker}`:\n{}", self.output);
     }
+
+    /// Reads the rest of the output, then returns the exit code and all of it.
+    fn wait(mut self) -> (Option<i32>, String) {
+        while self.next_line().is_some() {}
+        (self.child.wait().unwrap().code(), std::mem::take(&mut self.output))
+    }
 }
 
-impl Drop for StuckServer {
+impl Drop for ChildServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
+/// Sends SIGTERM to `server`.
+fn terminate(server: &ChildServer) {
+    let status = Command::new("kill").args(["-TERM", &server.child.id().to_string()]).status().unwrap();
+    assert!(status.success());
+}
+
+/// Opens a health `Watch` on `server` and reads its first status.
+async fn watch_serving(addr: SocketAddr) -> Streaming<HealthCheckResponse> {
+    let channel = Endpoint::from_shared(format!("http://{addr}")).unwrap().connect().await.unwrap();
+    let request = HealthCheckRequest { service: String::new() };
+    let mut health = HealthClient::new(channel).watch(request).await.unwrap().into_inner();
+    assert_eq!(health.message().await.unwrap().unwrap().status(), ServingStatus::Serving);
+    health
+}
+
+/// Reports a device fault to `server` and waits until its health shows it.
+async fn inject_fault(server: &mut ChildServer, health: &mut Streaming<HealthCheckResponse>) {
+    writeln!(server.stdin, "fault").unwrap();
+    let changed = timeout(Duration::from_secs(10), health.message()).await.expect("the fault changes the status");
+    assert_eq!(changed.unwrap().unwrap().status(), ServingStatus::NotServing);
+}
+
 /// Runs the named test as a child, signals it `signals` times once its query
 /// is stuck, and returns its exit code and output.
 fn stuck_server_exit(test_name: &str, grace: Duration, signals: usize) -> (Option<i32>, String) {
-    let mut server = StuckServer::spawn(test_name, grace);
+    let mut server = ChildServer::spawn(test_name, grace);
     server.read_until(STUCK_MARKER);
     for sent in 0..signals {
         if sent > 0 {
             server.read_until("received shutdown signal; draining");
         }
-        let status = Command::new("kill").args(["-TERM", &server.child.id().to_string()]).status().unwrap();
-        assert!(status.success());
+        terminate(&server);
     }
-    while server.next_line().is_some() {}
-    (server.child.wait().unwrap().code(), std::mem::take(&mut server.output))
+    server.wait()
+}
+
+/// Runs the named test as a child, reports a device fault to it while `query`
+/// runs, and returns the child once its clients have seen the fault.
+fn faulted_child_server(test_name: &str, grace: Duration, query: RunningQuery) -> ChildServer {
+    let mut server = ChildServer::spawn(test_name, grace);
+    let addr = server.read_until(ADDR_MARKER).parse().unwrap();
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let mut health = watch_serving(addr).await;
+        let mut results = None;
+        match query {
+            RunningQuery::Streaming => {
+                let mut client = connect_with_retry(addr).await;
+                let sql = "SELECT value FROM generate_series(1, 1000000000000)";
+                let info = client.execute(sql.to_string(), None).await.unwrap();
+                let mut stream = client.do_get(info.endpoint[0].ticket.clone().unwrap()).await.unwrap();
+                stream.try_next().await.unwrap().expect("the query delivers before the fault");
+                results = Some(stream);
+            },
+            RunningQuery::Stuck => {
+                server.read_until(STUCK_MARKER);
+            },
+        }
+        inject_fault(&mut server, &mut health).await;
+        if let Some(mut results) = results {
+            let error = loop {
+                match results.try_next().await {
+                    Ok(batch) => assert!(batch.is_some(), "the fault must not look like the end of the result"),
+                    Err(error) => break unwrap_flight_status(error),
+                }
+            };
+            assert_eq!(error.metadata().get(ERROR_CODE_METADATA_KEY).unwrap(), "device_fault", "{error:?}");
+        }
+    });
+    server
 }
 
 fn child_grace() -> Option<Duration> {
@@ -153,7 +251,7 @@ fn child_grace() -> Option<Duration> {
 #[test]
 fn expired_shutdown_grace_names_the_stuck_query_and_exits_with_124() {
     if let Some(grace) = child_grace() {
-        run_stuck_server(grace);
+        run_child_server(grace, ServerShutdown::OsSignals, RunningQuery::Stuck);
     }
     let (code, output) =
         stuck_server_exit("expired_shutdown_grace_names_the_stuck_query_and_exits_with_124", Duration::from_secs(1), 1);
@@ -166,7 +264,7 @@ fn expired_shutdown_grace_names_the_stuck_query_and_exits_with_124() {
 #[test]
 fn second_shutdown_signal_names_the_stuck_query_and_exits_with_130() {
     if let Some(grace) = child_grace() {
-        run_stuck_server(grace);
+        run_child_server(grace, ServerShutdown::OsSignals, RunningQuery::Stuck);
     }
     let (code, output) = stuck_server_exit(
         "second_shutdown_signal_names_the_stuck_query_and_exits_with_130",
@@ -176,4 +274,86 @@ fn second_shutdown_signal_names_the_stuck_query_and_exits_with_130() {
     assert_eq!(code, Some(130), "{output}");
     assert!(output.contains("query still running at forced exit"), "{output}");
     assert!(output.contains("reason=\"second_signal\""), "{output}");
+}
+
+/// The grace is longer than the test, so the exit cannot come from the
+/// watchdog.
+#[test]
+fn a_gpu_fault_turns_health_off_fails_the_running_query_and_exits_with_69() {
+    if let Some(grace) = child_grace() {
+        run_child_server(grace, ServerShutdown::OsSignalsOrGpuFault, RunningQuery::Streaming);
+    }
+    let server = faulted_child_server(
+        "a_gpu_fault_turns_health_off_fails_the_running_query_and_exits_with_69",
+        Duration::from_secs(600),
+        RunningQuery::Streaming,
+    );
+    let (code, output) = server.wait();
+    assert_eq!(code, Some(69), "{output}");
+    assert!(output.contains("injected_device_fault"), "the log names the first fault: {output}");
+    assert!(output.contains("reason=\"gpu_fault\"") && output.contains("unfinished_queries=0"), "{output}");
+}
+
+#[test]
+fn a_gpu_fault_with_a_stuck_query_exits_with_69_when_the_grace_runs_out() {
+    if let Some(grace) = child_grace() {
+        run_child_server(grace, ServerShutdown::OsSignalsOrGpuFault, RunningQuery::Stuck);
+    }
+    let server = faulted_child_server(
+        "a_gpu_fault_with_a_stuck_query_exits_with_69_when_the_grace_runs_out",
+        Duration::from_secs(1),
+        RunningQuery::Stuck,
+    );
+    let (code, output) = server.wait();
+    assert_eq!(code, Some(69), "{output}");
+    let stuck = output.lines().find(|line| line.contains("query still running at forced exit")).expect(&output);
+    assert!(stuck.contains("stopped_at=\"gpu_fault\""), "{stuck}");
+    assert!(output.contains("reason=\"gpu_fault\""), "{output}");
+}
+
+/// `exit_on_gpu_fault = false` keeps the process up. Its next SIGTERM still
+/// must not reach the `atexit` hook, which would never return here.
+#[test]
+fn a_signal_after_a_gpu_fault_that_did_not_stop_the_server_exits_with_69() {
+    if let Some(grace) = child_grace() {
+        run_child_server(grace, ServerShutdown::OsSignals, RunningQuery::Streaming);
+    }
+    let mut server = ChildServer::spawn(
+        "a_signal_after_a_gpu_fault_that_did_not_stop_the_server_exits_with_69",
+        Duration::from_secs(600),
+    );
+    let addr = server.read_until(ADDR_MARKER).parse().unwrap();
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let mut health = watch_serving(addr).await;
+        inject_fault(&mut server, &mut health).await;
+        let mut client = connect_with_retry(addr).await;
+        let sql = "SELECT value FROM (VALUES (1)) AS t(value)".to_string();
+        let info = client.execute(sql, None).await.unwrap();
+        let status = match client.do_get(info.endpoint[0].ticket.clone().unwrap()).await {
+            Ok(stream) => unwrap_flight_status(stream.try_collect::<Vec<_>>().await.unwrap_err()),
+            Err(error) => unwrap_flight_status(error),
+        };
+        assert_eq!(status.metadata().get(ERROR_CODE_METADATA_KEY).unwrap(), "device_fault", "{status:?}");
+    });
+    terminate(&server);
+    let (code, output) = server.wait();
+    assert_eq!(code, Some(69), "{output}");
+    assert!(output.contains("received shutdown signal; draining"), "{output}");
+    assert!(output.contains("reason=\"gpu_fault\"") && output.contains("injected_device_fault"), "{output}");
+}
+
+/// The fault arrives while the drain waits for the stuck query.
+#[test]
+fn a_gpu_fault_during_a_signal_drain_exits_with_69() {
+    if let Some(grace) = child_grace() {
+        run_child_server(grace, ServerShutdown::OsSignalsOrGpuFault, RunningQuery::Stuck);
+    }
+    let mut server = ChildServer::spawn("a_gpu_fault_during_a_signal_drain_exits_with_69", Duration::from_secs(3));
+    server.read_until(STUCK_MARKER);
+    terminate(&server);
+    server.read_until("received shutdown signal; draining");
+    writeln!(server.stdin, "fault").unwrap();
+    let (code, output) = server.wait();
+    assert_eq!(code, Some(69), "{output}");
+    assert!(output.contains("reason=\"gpu_fault\"") && output.contains("injected_device_fault"), "{output}");
 }

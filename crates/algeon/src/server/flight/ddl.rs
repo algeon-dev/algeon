@@ -29,7 +29,7 @@ impl DatafusionAlgeonFlightSqlService {
         let query_id = planning_lease.key().query_id().to_string();
         let deadline = self.query_deadline();
         let sql: Arc<str> = sql.into();
-        let attempt = match self.admission.begin_attempt(AttemptOptions {
+        let attempt = match self.begin_attempt(AttemptOptions {
             query_id: Some(query_id.clone()),
             trace_context: correlation_id.clone(),
             observation: planning_lease.observation_config(),
@@ -77,7 +77,7 @@ impl DatafusionAlgeonFlightSqlService {
                 CoordinatorReportHandoffTerminal::execution(Arc::clone(&coordinator_terminal)),
             );
         }
-        let stop = StatementStop::new(self.shutdown_token.clone(), self.shutdown_token.clone(), deadline);
+        let stop = StatementStop::new(self.shutdown_token.child_token(), self.shutdown_token.clone(), deadline);
         let query_span = Self::query_span(&query_id, correlation_id.as_deref(), "update_statement");
         let _query_enter = query_span.enter();
         tracing::info!(
@@ -261,7 +261,7 @@ impl DatafusionAlgeonFlightSqlService {
         correlation_id: Option<String>,
     ) -> Result<i64, Status> {
         let query_id = planning_lease.key().query_id().to_string();
-        let attempt = match self.admission.begin_attempt(AttemptOptions {
+        let attempt = match self.begin_attempt(AttemptOptions {
             query_id: Some(query_id.clone()),
             trace_context: correlation_id.clone(),
             observation: planning_lease.observation_config(),

@@ -17,6 +17,7 @@ pub(super) struct ServerFile {
     pub(super) http2_keepalive_timeout_secs: Option<u64>,
     pub(super) init_sql: Option<PathBuf>,
     pub(super) allow_client_ddl: Option<bool>,
+    pub(super) exit_on_gpu_fault: Option<bool>,
     pub(super) metadata_cache_limit_bytes: Option<usize>,
     pub(super) admission: ServerAdmissionFileConfig,
     pub(super) native: ServerNativeFileConfig,
@@ -218,6 +219,7 @@ impl ServerFile {
             http2_keepalive_timeout_secs: Some(0),
             init_sql: Some(PathBuf::new()),
             allow_client_ddl: Some(true),
+            exit_on_gpu_fault: Some(true),
             metadata_cache_limit_bytes: Some(0),
             admission: ServerAdmissionFileConfig {
                 max_queued_attempts: Some(0),

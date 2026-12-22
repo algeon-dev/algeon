@@ -54,6 +54,14 @@ and whether the device can safely accept work.
 - **Backend recovery required.** Recover before the next request, even if
   the query succeeded. Keep the successful result.
 
+When no GPU can recover, `algeon_server` stops every unfinished query with
+`device_fault`, the same code as for the query that caused the fault. A
+shutdown by signal reports `cancelled`. The client status, the query statistics
+and the server log name the same cause, also for a query whose ticket was not
+redeemed. The statistics of a query that had not begun an attempt hold only
+`outcome=failed`. The attempt report of a stopped query still says `cancelled`,
+because the server cancelled that attempt.
+
 Without a report, stop automatic retries. Before submitting a new attempt,
 account for any batches already delivered and check that repeating the
 statement is safe. [Handling errors](../integration/handling-errors.mdx#retry-and-recovery-are-evidence-based)

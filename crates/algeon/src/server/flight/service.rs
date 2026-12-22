@@ -8,16 +8,17 @@ use arrow::record_batch::RecordBatch;
 use datafusion::execution::SessionStateBuilder;
 
 use super::{
-    AuthInterceptor, CancellationToken, CommandGetTables, DataFusionError, DataFusionErrorExt, Error, ErrorCode,
-    ErrorLogDiagnostics, FailedStatement, GetTablesBuilder, GetTablesPrefilters, LogicalPlan, Owner,
-    PreparedStatementStore, QueryAdmission, QueryCancellation, QueryCoordinator, QueryCoordinatorConfig,
-    QueryOwnership, QueryPlanningLease, Request, RuntimeObservationConfig, Schema, SessionContext, Status,
-    adapter_error_status, arrow_flight_error_to_status_for_operation, datafusion_error_to_status_for_operation,
+    AuthInterceptor, CommandGetTables, DataFusionError, DataFusionErrorExt, Error, ErrorCode, ErrorLogDiagnostics,
+    FailedStatement, GetTablesBuilder, GetTablesPrefilters, LogicalPlan, Owner, PreparedStatementStore, QueryAdmission,
+    QueryCancellation, QueryCoordinator, QueryCoordinatorConfig, QueryOwnership, QueryPlanningLease, Request,
+    RuntimeObservationConfig, Schema, ServerShutdownToken, SessionContext, Status, adapter_error_status,
+    arrow_flight_error_to_status_for_operation, attempt_refusal, datafusion_error_to_status_for_operation,
     explained_statement, table_type_to_flight_sql,
 };
 use crate::server::{
     TableListRefresher,
     adapter_error::Result as AdapterResult,
+    attempt::{AttemptOptions, QueryAttempt},
     config::{ServerConfig, ServerObservabilityConfig},
     io_lifecycle::ServerIoLifecycle,
 };
@@ -54,10 +55,10 @@ pub struct DatafusionAlgeonFlightSqlService {
     query_timeout: Option<Duration>,
     allow_client_ddl: bool,
     /// Parent token that every per-statement token is derived from. Cancelled
-    /// by [`crate::server::serve`] on SIGINT/SIGTERM so statements already
-    /// registered for execution and tickets still waiting for `DoGet` see
-    /// cancellation at the first await.
-    pub(super) shutdown_token: CancellationToken,
+    /// when the server starts to drain, so statements already registered for
+    /// execution and tickets still waiting for `DoGet` see cancellation at the
+    /// first await.
+    pub(super) shutdown_token: ServerShutdownToken,
     /// Flight/application-layer bearer-token validator. The underlying token
     /// store is shared with the handshake path and never reaches GPU control.
     pub(super) auth: AuthInterceptor,
@@ -108,6 +109,11 @@ impl DatafusionAlgeonFlightSqlService {
                 adapter_error_status(error.adapter_error("algeon_datafusion.server.flight.query_coordinator.register"));
             (query_id, status)
         })
+    }
+
+    /// Begins the attempt that owns a registered statement.
+    pub(super) fn begin_attempt(&self, options: AttemptOptions) -> AdapterResult<Option<QueryAttempt>> {
+        self.admission.begin_attempt(options).map_err(|error| attempt_refusal(error, &self.shutdown_token))
     }
 
     #[cfg(test)]
@@ -167,7 +173,7 @@ impl DatafusionAlgeonFlightSqlService {
             statement_ticket_ttl,
             query_timeout: None,
             allow_client_ddl: true,
-            shutdown_token: CancellationToken::new(),
+            shutdown_token: ServerShutdownToken::default(),
             auth,
             table_list_refresher: None,
         }
@@ -419,7 +425,7 @@ impl DatafusionAlgeonFlightSqlService {
         &self.coordinator
     }
 
-    pub(crate) fn shutdown_token(&self) -> &CancellationToken {
+    pub(crate) fn shutdown_token(&self) -> &ServerShutdownToken {
         &self.shutdown_token
     }
 }

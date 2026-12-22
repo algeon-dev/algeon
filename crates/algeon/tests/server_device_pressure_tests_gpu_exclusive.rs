@@ -67,6 +67,7 @@ async fn a_physically_exhausted_device_fails_the_query_without_quarantining_itse
         let report = server.backend.diagnostics().expect("ledger report").ledgers.remove(0);
         if report.grants.is_empty() && report.live_grants_bytes == 0 {
             assert_eq!(report.health, "open", "a physical OOM must not quarantine the device: {report:?}");
+            assert_eq!(server.backend.unrecoverable_fault(), None, "a physical OOM must not stop the server");
             break;
         }
         assert!(Instant::now() < deadline, "capacity was not returned after physical OOM: {report:?}");

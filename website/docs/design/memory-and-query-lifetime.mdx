@@ -119,6 +119,13 @@ through their last reader. Cleanup synchronizes streams before reuse. A
 failed synchronization or leftover allocation closes admission on that GPU.
 If the runtime can't isolate the fault, the backend stops accepting GPU work.
 
+A closed GPU never reopens in the same process. Once every GPU is closed, the
+backend reports the fault to its owner through
+`GpuBackend::wait_for_unrecoverable_fault`. The runtime doesn't end the
+process. The standalone server [drains and exits](../integration/server-deployment.mdx#gpu-faults).
+A faulted GPU closes even if a panic has already made its accounting unusable.
+Exceeding a grant or running out of device memory doesn't close a GPU.
+
 ## Which number should I check? {/* #runtime-observations */}
 
 ### One query {/* #reports-and-metrics */}

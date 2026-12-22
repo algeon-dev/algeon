@@ -6,11 +6,11 @@ use datafusion::{common::Result as DataFusionResult, execution::SessionState};
 use prost::bytes::Bytes;
 
 use super::{
-    CORRELATION_ID_METADATA_KEY, CancellationToken, CapturedError, Code, CoordinatorExecutionTerminal, DataFusionError,
+    CORRELATION_ID_METADATA_KEY, CapturedError, Code, CoordinatorExecutionTerminal, DataFusionError,
     DataFusionErrorExt, DdlStatement, Error, ErrorCode, FailedStatement, IpcMessage, LogicalPlan, MetadataValue,
-    QUERY_ID_METADATA_KEY, Schema, SchemaAsIpc, Statement, StatementTicketKind, Status, adapter_error_to_status,
-    datafusion_error_to_captured_error, datafusion_error_to_status_for_operation, is_expired_deadline,
-    query_timeout_error,
+    QUERY_ID_METADATA_KEY, Schema, SchemaAsIpc, ServerShutdownToken, Statement, StatementTicketKind, Status,
+    adapter_error_to_status, datafusion_error_to_captured_error, datafusion_error_to_status_for_operation,
+    is_expired_deadline, query_timeout_error,
 };
 use crate::{
     error::Result,
@@ -308,20 +308,37 @@ pub(super) fn flight_sql_transactions_unsupported_error() -> Error {
     )
 }
 
-pub(super) fn server_shutdown_error() -> Error {
-    Error::new(
-        ErrorCode::Cancelled,
-        "algeon_datafusion.server.flight.shutdown",
-        "server shutting down; statement aborted",
-    )
+/// `error` from an attempt that refused to begin, plan or start. A drain
+/// closes the backend, and the attempt then reports `cancelled` without the
+/// cause of the drain.
+pub(super) fn attempt_refusal(error: Error, shutdown_token: &ServerShutdownToken) -> Error {
+    if shutdown_token.is_cancelled() && error.code() == ErrorCode::Cancelled {
+        shutdown_token.cause().statement_error()
+    } else {
+        error
+    }
+}
+
+/// [`attempt_refusal`] for an error that DataFusion carries.
+pub(super) fn datafusion_attempt_refusal(
+    error: DataFusionError,
+    shutdown_token: &ServerShutdownToken,
+) -> DataFusionError {
+    if shutdown_token.is_cancelled()
+        && error.find_algeon_error().is_some_and(|error| error.code() == ErrorCode::Cancelled)
+    {
+        shutdown_token.cause().statement_error().into()
+    } else {
+        error
+    }
 }
 
 /// Disambiguate per-statement cancellation: if the parent shutdown token has
 /// been cancelled the whole server is going away; otherwise it was an
 /// `ActionCancelQuery` or dropped DoGet stream from the client.
-pub(super) fn cancellation_error(shutdown_token: &CancellationToken) -> Error {
+pub(super) fn cancellation_error(shutdown_token: &ServerShutdownToken) -> Error {
     if shutdown_token.is_cancelled() {
-        server_shutdown_error()
+        shutdown_token.cause().statement_error()
     } else {
         Error::new(ErrorCode::Cancelled, "algeon_datafusion.server.flight.cancel_query", "statement was cancelled")
     }

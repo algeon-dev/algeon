@@ -274,6 +274,10 @@ and [validate the full query](./gpu-coverage-validation.mdx) separately.
 Keep the backend open between queries. At shutdown, stop accepting requests
 and finish or drop active streams. Idle sessions can stay alive.
 
+After a GPU fault that needs a new process, `GpuBackend` keeps rejecting GPU
+queries and leaves your process running. Await
+`GpuBackend::wait_for_unrecoverable_fault` in a task to stop your service.
+
 Use `close_and_wait_async` on Tokio or `close_and_wait` on a synchronous
 thread. A timeout leaves cleanup running. Check `close_snapshot()` or wait
 again before building a replacement. See [backend diagnostics](./observability.mdx#backend-diagnostics).

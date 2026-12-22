@@ -29,6 +29,7 @@ algeon::cuvs_sql::DenseVectorBinding	query_planning::plan::gpu_function_options:
 algeon::cuvs_sql::CuvsOperation	query_planning::plan::vector_algorithm::definition::CuvsOperation	cuVS SQL	RE-EXPORT	algeon::cuvs_sql::CuvsOperation	canonical operation registry identity
 algeon::cuvs_sql::CuvsRelationRole	query_planning::plan::vector_algorithm::definition::CuvsRelationRole	cuVS SQL	RE-EXPORT	algeon::cuvs_sql::CuvsRelationRole	canonical relation role vocabulary
 algeon::observability::GpuBackendCloseSnapshot	query_runtime::runtime::backend_close::GpuBackendCloseSnapshot	backend lifecycle	RE-EXPORT	algeon::observability::GpuBackendCloseSnapshot	immutable close observation
+algeon::observability::GpuBackendFault	query_runtime::runtime::backend_fault::GpuBackendFault	backend lifecycle	RE-EXPORT	algeon::observability::GpuBackendFault	immutable report that a backend needs a new process
 algeon::observability::GpuBackendDeviceStartupRecord	query_runtime::runtime::backend_core::GpuBackendDeviceStartupRecord	backend observability	RE-EXPORT	algeon::observability::GpuBackendDeviceStartupRecord	immutable startup observation
 algeon::backend::GpuDeviceMemoryLimit	query_runtime::runtime::backend_core::GpuDeviceMemoryLimit	backend config	RE-EXPORT	algeon::backend::GpuDeviceMemoryLimit	closed device memory vocabulary
 algeon::backend::GpuMemoryOwnership	query_runtime::runtime::backend_core::GpuMemoryOwnership	backend config	RE-EXPORT	algeon::backend::GpuMemoryOwnership	closed device ownership vocabulary

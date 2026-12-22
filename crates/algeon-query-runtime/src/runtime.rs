@@ -11,6 +11,7 @@ mod attempt_batches;
 mod attempt_domain;
 mod backend_close;
 mod backend_core;
+mod backend_fault;
 mod backend_lifecycle;
 mod backend_metrics;
 pub mod cache;
@@ -53,6 +54,7 @@ pub use backend_core::{
     probe_device_capacity,
 };
 pub(crate) use backend_core::{GpuBackendConstructionCheckpoint, GpuBackendConstructionProbe};
+pub use backend_fault::{GpuBackendFault, GpuDeviceClosure};
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) use backend_lifecycle::BackendLifecycle;
 pub(crate) use backend_lifecycle::ObservationPermit;

@@ -2,7 +2,10 @@ use query_planning::error::QueryErrorCode;
 use tokio::time;
 
 use super::*;
-use crate::runtime::query_service::{admission::DeviceAdmissionEntries, service::QueryAdmissionOutcome};
+use crate::runtime::{
+    backend_fault::BackendFaultSignal,
+    query_service::{admission::DeviceAdmissionEntries, service::QueryAdmissionOutcome},
+};
 
 #[test]
 fn query_service_reports_overload_when_queue_is_full() {
@@ -659,6 +662,56 @@ fn device_local_closure_is_not_backend_unhealthy_whatever_its_text_says() {
     let error = service.admit_query().unwrap_err();
     assert_eq!(error.fact_value("reason"), Some("no_healthy_compatible_device"));
     assert_eq!(error.fact_value("detail"), None);
+}
+
+/// One closed device leaves the other one serving. Which closure came first
+/// is kept, and a closure from before the observation counts.
+#[tokio::test]
+async fn the_backend_fault_waits_for_every_device_and_keeps_the_first_reason() {
+    let ledgers = [0, 1].map(|ordinal| test_ledger_for_ordinal(ordinal, 1024, 1, Default::default()));
+    let service =
+        AdmissionTestController::new_with_ledgers(QueueBounds { max_waiters: 1, max_wait: Duration::ZERO }, ledgers)
+            .unwrap();
+    let ledgers = service.controller.devices.ledgers().cloned().collect::<Vec<_>>();
+    ledgers[1].close_admission("first fault").unwrap();
+    let signal = BackendFaultSignal::new(ledgers.len());
+    ledgers.iter().try_for_each(|ledger| signal.observe(ledger)).unwrap();
+    assert_eq!(signal.fault(), None);
+
+    let waiting = tokio::spawn({
+        let signal = signal.clone();
+        async move { signal.wait().await }
+    });
+    service.controller.close_unknown_isolation_admission("later fault");
+
+    let fault =
+        time::timeout(Duration::from_secs(2), waiting).await.expect("the last closure wakes the waiter").unwrap();
+    assert_eq!(signal.fault(), Some(fault.clone()));
+    let closures = fault.closures().iter().map(|closure| (closure.device_ordinal, closure.reason.as_str()));
+    assert_eq!(closures.collect::<Vec<_>>(), [(1, "first fault"), (0, "later fault")]);
+}
+
+/// A panic inside a ledger's critical section leaves its mutex poisoned. A
+/// device that then faults still closes, on both closure paths.
+#[test]
+fn the_backend_fault_includes_devices_whose_ledger_mutex_is_poisoned() {
+    let ledgers = [0, 1].map(|ordinal| test_ledger_for_ordinal(ordinal, 1024, 1, Default::default()));
+    let service =
+        AdmissionTestController::new_with_ledgers(QueueBounds { max_waiters: 1, max_wait: Duration::ZERO }, ledgers)
+            .unwrap();
+    let ledgers = service.controller.devices.ledgers().cloned().collect::<Vec<_>>();
+    let signal = BackendFaultSignal::new(ledgers.len());
+    ledgers.iter().try_for_each(|ledger| signal.observe(ledger)).unwrap();
+    ledgers.iter().for_each(|ledger| ledger.poison_for_test());
+    assert_eq!(signal.fault(), None, "a poisoned mutex alone is not a device fault");
+
+    assert!(ledgers[0].close_admission_if_open("native fault").unwrap());
+    assert_eq!(signal.fault(), None);
+    service.controller.close_unknown_isolation_admission("unknown isolation");
+
+    let fault = signal.fault().expect("every device has closed");
+    let closures = fault.closures().iter().map(|closure| (closure.device_ordinal, closure.reason.as_str()));
+    assert_eq!(closures.collect::<Vec<_>>(), [(0, "native fault"), (1, "unknown isolation")]);
 }
 
 #[test]

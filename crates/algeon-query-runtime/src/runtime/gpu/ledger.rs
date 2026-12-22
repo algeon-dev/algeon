@@ -469,6 +469,20 @@ impl DeviceLedger {
         Self::new(profile)
     }
 
+    /// Poisons the state mutex, as a panic inside a critical section does.
+    #[cfg(test)]
+    pub(crate) fn poison_for_test(&self) {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _state = self.inner.state.lock().unwrap();
+                    panic!("poison the ledger state mutex");
+                })
+                .join()
+                .expect_err("the poisoning thread panics while holding the ledger lock");
+        });
+    }
+
     /// Test convenience: admit one attempt with an explicit query cap.
     #[cfg(test)]
     pub(crate) fn admit_with_configured_floor_and_soft_working_set_hint_for_test(
@@ -529,6 +543,17 @@ impl DeviceLedger {
                 .with_fact("action", action)
                 .with_fact("reason", "ledger_mutex_poisoned")
         })
+    }
+
+    /// [`Self::lock_state`] for reading and closing admission health. It also
+    /// succeeds after a panic inside an earlier critical section: health is
+    /// one value that every transition replaces whole, and a device whose
+    /// accounting is unknown must still be able to close and report it.
+    fn lock_health(&self, action: &'static str) -> Result<MutexGuard<'_, DeviceLedgerState>> {
+        if self.in_transition_observer() {
+            return Err(self.transition_observer_reentrancy_error(action));
+        }
+        Ok(self.inner.state.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     // Registration replaces each observer list as a whole, so a guard
@@ -694,7 +719,7 @@ impl DeviceLedger {
     }
 
     pub(crate) fn health(&self) -> Result<DeviceAdmissionHealth> {
-        let state = self.lock_state("health")?;
+        let state = self.lock_health("health")?;
         Ok(state.health.clone())
     }
 
@@ -711,7 +736,7 @@ impl DeviceLedger {
     }
 
     fn close_admission_with(&self, isolation: AttemptFaultIsolation, reason: String) -> Result<u64> {
-        let mut state = self.lock_state("close_admission")?;
+        let mut state = self.lock_health("close_admission")?;
         let generation = match &state.health {
             DeviceAdmissionHealth::Open => 1,
             DeviceAdmissionHealth::Closed { generation, .. } => generation.saturating_add(1),
@@ -731,7 +756,7 @@ impl DeviceLedger {
     /// observation may advance the ledger health generation and define its
     /// closure reason.
     pub(crate) fn close_admission_if_open(&self, reason: impl Into<String>) -> Result<bool> {
-        let mut state = self.lock_state("close_admission_if_open")?;
+        let mut state = self.lock_health("close_admission_if_open")?;
         if !matches!(state.health, DeviceAdmissionHealth::Open) {
             return Ok(false);
         }
@@ -2046,13 +2071,7 @@ mod tests {
         let resident = grant.retain_resident_owner(120).unwrap().expect("resident owner retains its charge");
         assert_eq!(grant.resident_owner_bytes(), 120);
 
-        let poisoner = ledger.clone();
-        std::thread::spawn(move || {
-            let _state = poisoner.inner.state.lock().unwrap();
-            panic!("poison the ledger state mutex");
-        })
-        .join()
-        .expect_err("the poisoning thread panics while holding the ledger lock");
+        ledger.poison_for_test();
         assert!(ledger.snapshot().is_err(), "a poisoned ledger refuses snapshots and admission");
 
         drop(resident);

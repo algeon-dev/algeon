@@ -35,6 +35,7 @@ fn project(config: &ServerConfig, tls: Option<&ServerTlsFileConfig>) -> ServerFi
         http2_keepalive_timeout_secs: Some(config.http2_keepalive.timeout.as_secs()),
         init_sql: config.init_sql.clone(),
         allow_client_ddl: Some(config.allow_client_ddl),
+        exit_on_gpu_fault: Some(config.exit_on_gpu_fault),
         metadata_cache_limit_bytes: Some(config.metadata_cache_limit_bytes),
         admission: ServerAdmissionFileConfig {
             max_queued_attempts: Some(config.queue_policy.max_queued_attempts()),

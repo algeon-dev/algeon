@@ -27,8 +27,7 @@ use super::{
     flight_sql_transactions_unsupported_error, forest_model_digests, handle_handshake, has_placeholders,
     log_statement_status, metadata_flight_info, metadata_record_batch_stream, parse_explain_gpu,
     placeholders_not_accepted, read_parameter_rows, reject_ddl_placeholders, request_correlation_id,
-    schema_to_ipc_bytes, server_shutdown_error, sql_info_data, status_with_query_id_and_correlation_id,
-    tracing_correlation_id,
+    schema_to_ipc_bytes, sql_info_data, status_with_query_id_and_correlation_id, tracing_correlation_id,
 };
 use crate::server::{attempt::AttemptOptions, error::adapter_error_to_status};
 
@@ -83,7 +82,7 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
         let explain_gpu = match parse_explain_gpu(&sql) {
             Ok(statement) => statement,
             Err(error) => {
-                let attempt = match self.admission.begin_attempt(AttemptOptions {
+                let attempt = match self.begin_attempt(AttemptOptions {
                     query_id: Some(query_id.clone()),
                     trace_context: correlation_id.clone(),
                     observation: planning_lease.observation_config(),
@@ -846,7 +845,7 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
             },
             _ = self.shutdown_token.cancelled() => {
                 let _query_enter = query_span.enter();
-                let (status, captured) = adapter_error_to_status_and_capture(server_shutdown_error());
+                let (status, captured) = adapter_error_to_status_and_capture(self.shutdown_token.cause().statement_error());
                 let status = status_with_query_id_and_correlation_id(
                     status,
                     &query_id,

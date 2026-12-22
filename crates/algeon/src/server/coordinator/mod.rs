@@ -67,7 +67,7 @@ impl QueryCoordinator {
         );
         Arc::new(Self {
             config,
-            state: Mutex::new(QueryRegistryState { accepting: true, ..QueryRegistryState::default() }),
+            state: Mutex::new(QueryRegistryState::default()),
             artifact_egress,
             notify: Notify::new(),
             #[cfg(test)]

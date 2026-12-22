@@ -171,6 +171,15 @@ pub struct ServerConfig {
     /// `statement_not_permitted` and gRPC `PERMISSION_DENIED`, while
     /// [`Self::init_sql`] and [`Self::data_root`] still register tables.
     pub allow_client_ddl: bool,
+    /// Whether the `algeon_server` process exits once its GPU backend cannot
+    /// recover, from `exit_on_gpu_fault`. Defaults to `true`, because only a
+    /// new process can use the GPU again.
+    ///
+    /// The launcher reads it to choose the [`ServerShutdown`]. An embedded
+    /// server ignores it; the application chooses the shutdown source.
+    ///
+    /// [`ServerShutdown`]: crate::server::ServerShutdown
+    pub exit_on_gpu_fault: bool,
     /// Limit, in bytes of host memory, of the DataFusion file metadata cache
     /// in the server's session, from `metadata_cache_limit_bytes`. The cache
     /// is charged for decoded Parquet footers; a footer larger than the limit
@@ -279,6 +288,7 @@ impl ServerConfig {
             tls,
             init_sql,
             allow_client_ddl: file.allow_client_ddl.unwrap_or(true),
+            exit_on_gpu_fault: file.exit_on_gpu_fault.unwrap_or(true),
             metadata_cache_limit_bytes,
             iceberg_catalogs,
         };

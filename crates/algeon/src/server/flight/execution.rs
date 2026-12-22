@@ -23,17 +23,17 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::{
     CapturedError, CommandPreparedStatementQuery, CoordinatorExecutionTerminal, CoordinatorReportHandoffTerminal,
-    CoordinatorTicketPayload, DataFusionError, DatafusionAlgeonFlightSqlService, Error, ErrorCode, FailedStatement,
-    FlightError, FlightInfo, FlightService, Instrument, LogicalPlan, Message, NameComputedJoinKeys, Owner,
-    QueryExecutionGuard, Response, Schema, SendableRecordBatchStream, StatementExecutionDomain, StatementStop,
-    StatementTicketKind, Status, Stream, StreamExt, TicketStatementQuery, TryStreamExt, adapter_error_status,
-    adapter_error_to_status_and_capture, arrow_flight_error_to_status_and_capture,
+    CoordinatorTicketPayload, DataFusionError, DataFusionErrorExt, DatafusionAlgeonFlightSqlService, Error, ErrorCode,
+    FailedStatement, FlightError, FlightInfo, FlightService, Instrument, LogicalPlan, Message, NameComputedJoinKeys,
+    Owner, QueryCoordinatorErrorKind, QueryExecutionGuard, Response, Schema, SendableRecordBatchStream,
+    StatementExecutionDomain, StatementStop, StatementTicketKind, Status, Stream, StreamExt, TicketStatementQuery,
+    TryStreamExt, adapter_error_status, adapter_error_to_status_and_capture, arrow_flight_error_to_status_and_capture,
     arrow_flight_error_to_status_for_operation, bind_parameters, cancellation_error, coverage_batch, coverage_schema,
-    datafusion_error_to_flight_error, datafusion_error_to_status_and_capture, encode_flight_data_stream,
-    execute_stream, flight_result_schema, forest_model_digests, log_native_planning_report_for_tables,
-    log_statement_status, query_error_to_status_and_capture, query_timeout_error, referenced_table_names,
-    status_with_query_id_and_correlation_id, tracing_correlation_id, validate_query, verify_ddl_targets,
-    verify_forest_model_identity,
+    datafusion_attempt_refusal, datafusion_error_to_flight_error, datafusion_error_to_status_and_capture,
+    encode_flight_data_stream, execute_stream, flight_result_schema, forest_model_digests,
+    log_native_planning_report_for_tables, log_statement_status, query_error_to_status_and_capture,
+    query_timeout_error, referenced_table_names, status_with_query_id_and_correlation_id, tracing_correlation_id,
+    validate_query, verify_ddl_targets, verify_forest_model_identity,
 };
 use crate::server::attempt::QueryAttempt;
 
@@ -132,6 +132,16 @@ impl Stream for FlightExecutionBody {
                 return Poll::Ready(Some(Err(DataFusionError::from(query_timeout_error()))));
             },
         };
+        // The statement can be stopped while the poll above runs, and its
+        // attempt then reports a cancellation without the reason.
+        if let Poll::Ready(Some(Err(error))) = &poll
+            && error.find_algeon_error().is_some_and(|error| error.code() == ErrorCode::Cancelled)
+            && let Poll::Ready(stopped) = this.stopped.as_mut().poll(context)
+        {
+            this.finished = true;
+            let _released = take_execution_stream(&this.inner);
+            return Poll::Ready(Some(Err(DataFusionError::from(stopped))));
+        }
         if matches!(&poll, Poll::Ready(None)) {
             // Reaching EOF is the execution-resource boundary. Do not retain
             // the exhausted DataFusion stream (and its admission ticket)
@@ -287,15 +297,18 @@ impl DatafusionAlgeonFlightSqlService {
         self.expire_stale_tickets(Instant::now());
         let (mut execution_lease, ticket) =
             self.coordinator.consume_ticket(&query_id, Instant::now()).map_err(|error| {
+                const OPERATION: &str = "algeon_datafusion.server.flight.execute_ticket.resolve";
+                let error = match error.kind() {
+                    QueryCoordinatorErrorKind::Shutdown(_) => error.adapter_error(OPERATION),
+                    kind => Error::new(
+                        ErrorCode::InvalidRequest,
+                        OPERATION,
+                        "unknown, expired, or already consumed statement ticket",
+                    )
+                    .with_log_safe_fact("query_coordinator_error", kind.as_str()),
+                };
                 let status = status_with_query_id_and_correlation_id(
-                    adapter_error_status(
-                        Error::new(
-                            ErrorCode::InvalidRequest,
-                            "algeon_datafusion.server.flight.execute_ticket.resolve",
-                            "unknown, expired, or already consumed statement ticket",
-                        )
-                        .with_log_safe_fact("query_coordinator_error", error.kind().as_str()),
-                    ),
+                    adapter_error_status(error),
                     &query_id,
                     request_correlation_id.as_deref(),
                 );
@@ -753,7 +766,7 @@ impl DatafusionAlgeonFlightSqlService {
                 Ok(stream) => stream,
                 Err(error) => {
                     let (status, captured) = query_error_to_status_and_capture(
-                        error,
+                        datafusion_attempt_refusal(error, &self.shutdown_token),
                         ticket_kind.execute_stream_operation(),
                         FailedStatement::Other,
                         has_bound_values,

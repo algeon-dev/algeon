@@ -15,7 +15,6 @@ use tonic_health::pb::{
 };
 
 use super::{backend::GpuBackend, flight::DatafusionAlgeonFlightSqlService};
-use crate::observability::BackendAdmissionHealth;
 
 const FLIGHT_SERVICE_NAME: &str = FlightServiceServer::<DatafusionAlgeonFlightSqlService>::NAME;
 
@@ -40,10 +39,7 @@ impl ServerHealth {
         if !matches!(service, "" | FLIGHT_SERVICE_NAME) {
             return ServingStatus::ServiceUnknown;
         }
-        let admits = |health| health == BackendAdmissionHealth::Open;
-        let a_device_admits =
-            self.backend.metrics_snapshot().devices.iter().flatten().any(|device| admits(device.admission.health));
-        if a_device_admits && !self.shutdown.is_cancelled() {
+        if self.backend.unrecoverable_fault().is_none() && !self.shutdown.is_cancelled() {
             ServingStatus::Serving
         } else {
             ServingStatus::NotServing
