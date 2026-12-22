@@ -132,13 +132,16 @@ pub fn reader_predicate_expr_references_decimal_column(
             | Expr::StartsWith { expr, .. }
             | Expr::EndsWith { expr, .. }
             | Expr::StringLength { expr, .. }
+            | Expr::StringFunction { expr, .. }
             | Expr::RegexpReplace { expr, .. }
             | Expr::Abs(expr)
             | Expr::UnaryMath { expr, .. }
             | Expr::Round { expr, .. }
             | Expr::Extract { expr, .. }
             | Expr::DateTrunc { expr, .. } => visit(expr, column_is_decimal),
-            Expr::Concat(exprs) => exprs.iter().any(|expr| visit(expr, column_is_decimal)),
+            Expr::Concat(exprs) | Expr::Extremum { exprs, .. } => {
+                exprs.iter().any(|expr| visit(expr, column_is_decimal))
+            },
             Expr::IsDistinctFrom { left, right } | Expr::IsNotDistinctFrom { left, right } => {
                 visit(left, column_is_decimal) || visit(right, column_is_decimal)
             },

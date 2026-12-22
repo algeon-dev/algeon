@@ -459,6 +459,11 @@ pub(super) fn rewrite_join_residual_for_candidate(
         Expr::EndsWith { expr, suffix } => {
             Ok(Expr::ends_with(rewrite_join_residual_for_candidate(expr, residual_output_names)?, suffix.clone()))
         },
+        Expr::StringFunction { function, expr, output_type } => Ok(Expr::string_function(
+            function.clone(),
+            rewrite_join_residual_for_candidate(expr, residual_output_names)?,
+            output_type.clone(),
+        )),
         Expr::StringLength { expr, unit, output_type } => Ok(Expr::StringLength {
             expr: Box::new(rewrite_join_residual_for_candidate(expr, residual_output_names)?),
             unit: *unit,
@@ -474,6 +479,14 @@ pub(super) fn rewrite_join_residual_for_candidate(
         Expr::UnaryMath { op, expr, output_type } => Ok(Expr::unary_math(
             *op,
             rewrite_join_residual_for_candidate(expr, residual_output_names)?,
+            output_type.clone(),
+        )),
+        Expr::Extremum { kind, exprs, output_type } => Ok(Expr::extremum(
+            *kind,
+            exprs
+                .iter()
+                .map(|expr| rewrite_join_residual_for_candidate(expr, residual_output_names))
+                .collect::<Result<Vec<_>>>()?,
             output_type.clone(),
         )),
         Expr::Concat(exprs) => Ok(Expr::concat(

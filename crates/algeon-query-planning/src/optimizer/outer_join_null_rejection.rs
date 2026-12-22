@@ -592,8 +592,11 @@ fn expr_references_any_column_name(expr: &Expr, column_names: &[&str]) -> bool {
         Expr::Like { expr, .. }
         | Expr::Substring { expr, .. }
         | Expr::StringLength { expr, .. }
+        | Expr::StringFunction { expr, .. }
         | Expr::RegexpReplace { expr, .. } => expr_references_any_column_name(expr, column_names),
-        Expr::Concat(exprs) => exprs.iter().any(|expr| expr_references_any_column_name(expr, column_names)),
+        Expr::Concat(exprs) | Expr::Extremum { exprs, .. } => {
+            exprs.iter().any(|expr| expr_references_any_column_name(expr, column_names))
+        },
         Expr::Case { branches, else_expr } => {
             branches.iter().any(|branch| {
                 expr_references_any_column_name(&branch.when, column_names)

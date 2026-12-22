@@ -4,16 +4,24 @@ use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::{
     common::ScalarValue,
     functions::{
-        core::nullif::NullIfFunc,
-        datetime::{date_part::DatePartFunc, date_trunc::DateTruncFunc, to_timestamp::ToTimestampSecondsFunc},
+        core::{greatest::GreatestFunc, least::LeastFunc, nullif::NullIfFunc},
+        datetime::{
+            date_part::DatePartFunc,
+            date_trunc::DateTruncFunc,
+            to_date::ToDateFunc,
+            to_timestamp::{ToTimestampFunc, ToTimestampSecondsFunc},
+        },
         math::{self, abs::AbsFunc, ceil::CeilFunc, floor::FloorFunc, round::RoundFunc},
         regex::regexpreplace::RegexpReplaceFunc,
         string::{
             btrim::BTrimFunc, concat::ConcatFunc, contains::ContainsFunc, ends_with::EndsWithFunc, lower::LowerFunc,
-            ltrim::LtrimFunc, octet_length::OctetLengthFunc, rtrim::RtrimFunc, starts_with::StartsWithFunc,
-            upper::UpperFunc,
+            ltrim::LtrimFunc, octet_length::OctetLengthFunc, replace::ReplaceFunc, rtrim::RtrimFunc,
+            split_part::SplitPartFunc, starts_with::StartsWithFunc, upper::UpperFunc,
         },
-        unicode::{character_length::CharacterLengthFunc, substr::SubstrFunc},
+        unicode::{
+            character_length::CharacterLengthFunc, left::LeftFunc, right::RightFunc, strpos::StrposFunc,
+            substr::SubstrFunc,
+        },
     },
     functions_aggregate::{
         average::Avg,
@@ -32,7 +40,7 @@ use query_planning::{
     datatypes::{
         is_narrow_decimal_carry_type, is_supported_arrow_cast, is_supported_list_carry_type, is_timestamp_with_timezone,
     },
-    expr::{AggregateFunction as NativeAggregateFunction, UnaryMathOp},
+    expr::{AggregateFunction as NativeAggregateFunction, ExtremumKind, UnaryMathOp},
     validation::{is_integral_type, is_string_type},
 };
 
@@ -62,6 +70,14 @@ pub(in crate::native) enum SupportedBinaryOperator {
     StringConcat,
     IsDistinctFrom,
     IsNotDistinctFrom,
+    RegexMatch(RegexMatchOperator),
+}
+
+/// PostgreSQL `~`, `~*`, `!~` and `!~*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::native) struct RegexMatchOperator {
+    pub(in crate::native) case_insensitive: bool,
+    pub(in crate::native) negated: bool,
 }
 
 impl SupportedBinaryOperator {
@@ -88,6 +104,18 @@ impl SupportedBinaryOperator {
             Operator::StringConcat => Ok(Self::StringConcat),
             Operator::IsDistinctFrom => Ok(Self::IsDistinctFrom),
             Operator::IsNotDistinctFrom => Ok(Self::IsNotDistinctFrom),
+            Operator::RegexMatch => {
+                Ok(Self::RegexMatch(RegexMatchOperator { case_insensitive: false, negated: false }))
+            },
+            Operator::RegexIMatch => {
+                Ok(Self::RegexMatch(RegexMatchOperator { case_insensitive: true, negated: false }))
+            },
+            Operator::RegexNotMatch => {
+                Ok(Self::RegexMatch(RegexMatchOperator { case_insensitive: false, negated: true }))
+            },
+            Operator::RegexNotIMatch => {
+                Ok(Self::RegexMatch(RegexMatchOperator { case_insensitive: true, negated: true }))
+            },
             _ => Err(ExpressionRejection::unsupported_expression(ExpressionCapability::BinaryOperator)),
         }
     }
@@ -122,6 +150,8 @@ pub(in crate::native) enum ScalarFunctionKind {
     Extract,
     DateTrunc,
     ToTimestampSeconds,
+    ToDate,
+    ToTimestamp,
     Lower,
     Upper,
     Trim,
@@ -134,6 +164,12 @@ pub(in crate::native) enum ScalarFunctionKind {
     OctetLength,
     RegexpReplace,
     Concat,
+    Replace,
+    SplitPart,
+    Position,
+    Left,
+    Right,
+    Extremum(ExtremumKind),
     Abs,
     UnaryMath(UnaryMathOp),
     Round,
@@ -154,6 +190,10 @@ impl ScalarFunctionKind {
             Ok(Self::DateTrunc)
         } else if implementation.is::<ToTimestampSecondsFunc>() {
             Ok(Self::ToTimestampSeconds)
+        } else if implementation.is::<ToDateFunc>() {
+            Ok(Self::ToDate)
+        } else if implementation.is::<ToTimestampFunc>() {
+            Ok(Self::ToTimestamp)
         } else if implementation.is::<LowerFunc>() {
             Ok(Self::Lower)
         } else if implementation.is::<UpperFunc>() {
@@ -178,6 +218,20 @@ impl ScalarFunctionKind {
             Ok(Self::RegexpReplace)
         } else if implementation.is::<ConcatFunc>() {
             Ok(Self::Concat)
+        } else if implementation.is::<ReplaceFunc>() {
+            Ok(Self::Replace)
+        } else if implementation.is::<SplitPartFunc>() {
+            Ok(Self::SplitPart)
+        } else if implementation.is::<StrposFunc>() {
+            Ok(Self::Position)
+        } else if implementation.is::<LeftFunc>() {
+            Ok(Self::Left)
+        } else if implementation.is::<RightFunc>() {
+            Ok(Self::Right)
+        } else if implementation.is::<GreatestFunc>() {
+            Ok(Self::Extremum(ExtremumKind::Greatest))
+        } else if implementation.is::<LeastFunc>() {
+            Ok(Self::Extremum(ExtremumKind::Least))
         } else if implementation.is::<AbsFunc>() {
             Ok(Self::Abs)
         } else if function.name().eq_ignore_ascii_case("sqrt") && is_builtin_scalar_impl(function.fun(), &math::sqrt())

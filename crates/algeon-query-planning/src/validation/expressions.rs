@@ -27,7 +27,7 @@ use super::{
 use crate::{
     backend::AnalysisContext,
     datatypes::is_supported_arrow_cast,
-    expr::{CaseWhen, DatePart, UnaryMathOp},
+    expr::{CaseWhen, DatePart, StringFunction, UnaryMathOp},
     plan::ProjectionOutput,
 };
 
@@ -89,6 +89,18 @@ pub(crate) fn validate_expr(
             let data_type = validate_expr(expr, input_schema, available_columns, ctx)?;
             require_string(&data_type, "string length input")?;
             require_integral_type(output_type, "string length output")?;
+            Ok(output_type.clone())
+        },
+        Expr::StringFunction { function, expr, output_type } => {
+            let data_type = validate_expr(expr, input_schema, available_columns, ctx)?;
+            validate_string_function_types(function, &data_type, output_type)?;
+            Ok(output_type.clone())
+        },
+        Expr::Extremum { exprs, output_type, .. } => {
+            for expr in exprs {
+                let data_type = validate_expr(expr, input_schema, available_columns, ctx)?;
+                validate_extremum_types(&data_type, output_type)?;
+            }
             Ok(output_type.clone())
         },
         Expr::RegexpReplace { expr, output_type, .. } => {
@@ -177,6 +189,39 @@ pub(crate) fn validate_expr(
         },
         Expr::Alias { expr, .. } => validate_expr(expr, input_schema, available_columns, ctx),
     }
+}
+
+/// A string function reads a string and declares the type its SQL form has.
+pub(super) fn validate_string_function_types(
+    function: &StringFunction,
+    input_type: &ArrowDataType,
+    output_type: &ArrowDataType,
+) -> Result<()> {
+    require_string(input_type, "string function input")?;
+    match function {
+        StringFunction::RegexpMatch { .. } => require_boolean(output_type, "regular expression match output"),
+        StringFunction::Position { .. } => require_integral_type(output_type, "string position output"),
+        StringFunction::Replace { .. }
+        | StringFunction::SplitPart { .. }
+        | StringFunction::Left { .. }
+        | StringFunction::Right { .. } => require_string(output_type, "string function output"),
+    }
+}
+
+/// `GREATEST` and `LEAST` compare values of one type, which the frontend casts
+/// every argument to. Any two string representations count as one.
+pub(super) fn validate_extremum_types(input_type: &ArrowDataType, output_type: &ArrowDataType) -> Result<()> {
+    require_comparable_types(input_type, output_type)?;
+    if input_type == output_type || (is_string_arrow_type(input_type) && is_string_arrow_type(output_type)) {
+        return Ok(());
+    }
+    Err(QueryError::new(
+        QueryErrorCode::UnsupportedType,
+        "query_engine.plan.validate_expr",
+        "native GREATEST and LEAST arguments must already have the output type",
+    )
+    .with_fact("input_type", format!("{input_type:?}"))
+    .with_fact("output_type", format!("{output_type:?}")))
 }
 
 /// `TRY_CAST` runs natively only from a string to an integer, the one pair the

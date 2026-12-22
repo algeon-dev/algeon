@@ -37,7 +37,7 @@ DataFusion, the DataFusion baseline remains in place.
 | Timestamp arithmetic | Two timezone-free timestamps of one unit subtract to a `Duration` of that unit. Such a timestamp plus or minus a duration gives a timestamp. Duration plus duration, date plus or minus duration, and date minus date are not native. |
 | Comparison and logic | Comparisons, `AND`, `OR`, `NOT`, null tests. |
 | Conditionals | `CASE`. |
-| Strings and lists | Case-sensitive `LIKE` and literal `IN` lists. |
+| Strings and lists | `LIKE` and `ILIKE` with a literal pattern, `~`, `~*`, `!~` and `!~*` with a [regular expression](#regular-expressions), and literal `IN` lists. |
 | `TRY_CAST` | String to integer. |
 
 Integer division, checked casts and timestamp arithmetic can fail the query
@@ -52,9 +52,16 @@ states those rows, and how `CASE`, `AND` and `OR` limit them.
 | `Float32`, `Float64` | Any integer type or `Decimal128`. |
 | `Decimal128(p, 0)` | Any integer type. |
 | `Decimal128` | `Decimal128` of another precision or scale, `Float32`, or `Float64`. |
-| Timestamp without a time zone | Another resolution, `DATE`, or `BIGINT`. |
+| `Boolean` | Any integer type, `Float32` or `Float64`, as 0 and 1. |
+| Timestamp without a time zone | Another resolution, `DATE`, `BIGINT`, or a string. |
 | `Duration` | Another resolution or `BIGINT`. |
-| `DATE` | A timestamp. |
+| `DATE` | A timestamp or a string. |
+| `Utf8`, `LargeUtf8`, `Utf8View` | `DATE`, or a timestamp without a time zone. |
+
+A string is read and written in the ISO 8601 forms DataFusion uses, such as
+`2026-12-22` and `2026-12-22T09:30:00.5`. Text with an offset (`Z`, `+08:00`)
+is converted to UTC. Text with a zone name other than `UTC` or `GMT` fails the
+query on the GPU, where DataFusion looks the zone up.
 
 Not native: a float or boolean to a string, a timestamp to a numeric type
 other than `BIGINT`, and any cast from a timezone-aware timestamp. A cast to
@@ -77,10 +84,21 @@ CAST(CAST(TIMESTAMP '2026-11-03 00:00:00' AS TIMESTAMP(6)) - pwd_changed AS BIGI
 
 | Family | Functions and limits |
 | --- | --- |
-| Strings | `substring`/`substr`, `lower`, `upper`, `trim`/`btrim`, `ltrim`, `rtrim`, `contains`, `starts_with`, `ends_with`, `character_length`/`length`, `octet_length`, `regexp_replace`, `concat`. A substring start and optional length are literal integers with start >= 1 and length >= 0. Pattern, trim and replacement arguments are literals. `regexp_replace` has [further limits](#regexp-replace). `octet_length` counts UTF-8 bytes without normalization, so it differs from `character_length` on multi-byte and combining characters. |
+| Strings | `substring`/`substr`, `lower`, `upper`, `trim`/`btrim`, `ltrim`, `rtrim`, `contains`, `starts_with`, `ends_with`, `character_length`/`length`, `octet_length`, `replace`, `split_part`, `strpos`/`position`, `left`, `right`, `regexp_replace`, `concat`. A substring start and optional length are literal integers with start >= 1 and length >= 0. Every argument after the first is a literal in all of them except `concat`. `replace` needs a non-empty search text, and `split_part` a non-empty delimiter and a positive field number. `regexp_replace` has [further limits](#regexp-replace). `octet_length` counts UTF-8 bytes without normalization, so it differs from `character_length` on multi-byte and combining characters. |
 | Numeric | `abs`, `sqrt`, `ln`, `exp`, `floor`, `ceil`, `round` with an optional literal integer scale. `floor` and `ceil` take `Float32` or `Float64` and pass `NaN` and infinities through. Decimal arguments are not native. `ln` and `exp` follow IEEE results and can differ from DataFusion CPU in the last bits. |
-| Nulls | `nullif` for compatible native types. |
-| Temporal | `date_part`/`extract` for `year`, `month` and `day` over `DATE` or timezone-free timestamps, and for `hour`, `minute`, `second`, `millisecond` and `microsecond` over timezone-free timestamps of any resolution, each returning `INT` with DataFusion's values (`millisecond` and `microsecond` include the whole seconds of the minute). `date_trunc` for day through microsecond units on timezone-free timestamps, `to_timestamp_seconds` for supported integer inputs. `date_part('epoch', ...)` and `nanosecond` are not native. DataFusion drops the fractional seconds of a duration longer than about 2.1 seconds there, so cast to `BIGINT` and divide instead. |
+| Comparison | `greatest` and `least` skip nulls and place `NaN` above every other value. `nullif` for compatible native types. |
+| Temporal | `date_part`/`extract` for `year`, `quarter`, `month` and `day` over `DATE` or timezone-free timestamps, and for `hour`, `minute`, `second`, `millisecond` and `microsecond` over timezone-free timestamps of any resolution, each returning `INT` with DataFusion's values (`millisecond` and `microsecond` include the whole seconds of the minute). `date_trunc` for year, quarter, month and week (from Monday) through microsecond units on timezone-free timestamps, `to_timestamp_seconds` for supported integer inputs, and `to_date` and `to_timestamp` for a string without a format argument. `date_part('epoch', ...)` and `nanosecond` are not native. DataFusion drops the fractional seconds of a duration longer than about 2.1 seconds there, so cast to `BIGINT` and divide instead. |
+
+#### Regular expressions {/* #regular-expressions */}
+
+`~` and its variants give DataFusion's matches, including Unicode classes and
+case folding. These patterns stay on DataFusion:
+
+- Word boundaries (`\b`, `\B`) and line anchors under the `m` flag.
+- An unlimited repetition of a part that can match nothing, such as `(a*)*`.
+- Patterns of more than 1,000 characters and classes after counted repetitions
+  are written out.
+- A pattern that is not a literal.
 
 #### `regexp_replace` {/* #regexp-replace */}
 

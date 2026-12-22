@@ -59,7 +59,7 @@ fn assert_validation_lowering_parity(label: &str, expr: &Arc<dyn PhysicalExpr>, 
 
 #[test]
 fn binary_capability_rejection_is_structured_and_preserves_public_reason() {
-    let rejection = SupportedBinaryOperator::from_datafusion(&Operator::RegexMatch).unwrap_err();
+    let rejection = SupportedBinaryOperator::from_datafusion(&Operator::AtArrow).unwrap_err();
     assert_eq!(rejection.kind(), super::rejection::ExpressionRejectionKind::UnsupportedExpression);
     assert_eq!(rejection.capability(), ExpressionCapability::BinaryOperator);
     assert_eq!(rejection.capability_reason(), CapabilityReason::UnsupportedExpression);

@@ -279,8 +279,10 @@ fn lower_source_reader_ast_expr(
         | Expr::StartsWith { .. }
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }

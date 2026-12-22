@@ -16,7 +16,7 @@ use datafusion::{
 use query_planning::{
     expr::{
         BinaryOp as NativeBinaryOp, CaseWhen as NativeCaseWhen, ColumnRef, DatePart as NativeDatePart,
-        Expr as NativeExpr, LiteralValue as NativeLiteralValue, UnaryMathOp,
+        Expr as NativeExpr, ExtremumKind, LiteralValue as NativeLiteralValue, StringFunction, UnaryMathOp,
     },
     validation::substring_stop_position,
 };
@@ -27,8 +27,9 @@ use crate::{
         LoweringRejection,
         expression_contract::{
             MAX_ACTIVATION_NODES, ResolvedColumn, ScalarFunctionKind, SupportedBinaryOperator, ValidatedPhysicalExpr,
-            contains_fallible_operation, declared_decimal_divide_output_type, fallible_operand, is_list_carry_type,
-            oversized_activation_rejection, physical_expr_data_type, resolve_column, validate_physical_expr_contract,
+            contains_fallible_operation, declared_decimal_divide_output_type, fallible_operand, ilike_regex_pattern,
+            is_list_carry_type, oversized_activation_rejection, physical_expr_data_type, regex_match_pattern,
+            resolve_column, validate_physical_expr_contract,
         },
         literal::{NativeLiteralContext, literal_i32, literal_string, native_literal_value, parse_yyyy_mm_dd_date32},
         lowering::FieldBinding,
@@ -200,6 +201,11 @@ fn lower_validated_physical_expr(
     }
     if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         let left = lower_validated_child_expr(binary.left(), validated, scope)?;
+        if let Ok(SupportedBinaryOperator::RegexMatch(regex)) = SupportedBinaryOperator::from_datafusion(binary.op()) {
+            let pattern =
+                regex_match_pattern(regex, binary.right()).expect("validated regular expression must be a literal");
+            return Ok(lower_regex_match(left, pattern, regex.negated));
+        }
         let mut right = lower_binary_right_operand(binary, &left, validated, scope)?;
         if let Some(divisor) = fallible_operand(expr, input_schema) {
             let divisor_type =
@@ -368,13 +374,20 @@ fn lower_like_expr(
     scope: LoweringScope<'_>,
 ) -> Result<NativeExpr, LoweringRejection> {
     let pattern = literal_string(like.pattern()).expect("validated LIKE pattern must be a string literal");
-    debug_assert!(!like.case_insensitive(), "case-insensitive LIKE cannot carry a validation proof");
     let expr = lower_validated_child_expr(like.expr(), validated, scope)?;
+    if like.case_insensitive() {
+        return Ok(lower_regex_match(expr, ilike_regex_pattern(&pattern), like.negated()));
+    }
     Ok(if like.negated() {
         NativeExpr::not_like_escape(expr, pattern, "\\")
     } else {
         NativeExpr::like_escape(expr, pattern, "\\")
     })
+}
+
+fn lower_regex_match(expr: NativeExpr, pattern: String, negated: bool) -> NativeExpr {
+    let matches = NativeExpr::string_function(StringFunction::RegexpMatch { pattern }, expr, ArrowDataType::Boolean);
+    if negated { !matches } else { matches }
 }
 
 fn lower_in_list_expr(
@@ -496,6 +509,9 @@ fn lower_scalar_function_expr(
         ScalarFunctionKind::Extract => lower_extract_function(function, validated, scope),
         ScalarFunctionKind::DateTrunc => lower_date_trunc_function(function, validated, scope),
         ScalarFunctionKind::ToTimestampSeconds => lower_to_timestamp_seconds_function(function, validated, scope),
+        ScalarFunctionKind::ToDate | ScalarFunctionKind::ToTimestamp => {
+            lower_string_to_temporal_function(function, validated, scope)
+        },
         ScalarFunctionKind::Lower => lower_string_case_function(function, validated, scope, NativeExpr::lower),
         ScalarFunctionKind::Upper => lower_string_case_function(function, validated, scope, NativeExpr::upper),
         ScalarFunctionKind::Trim => lower_trim_function(function, validated, scope, NativeExpr::trim),
@@ -518,6 +534,12 @@ fn lower_scalar_function_expr(
         },
         ScalarFunctionKind::RegexpReplace => lower_regexp_replace_function(function, validated, scope),
         ScalarFunctionKind::Concat => lower_concat_function(function, validated, scope),
+        ScalarFunctionKind::Replace
+        | ScalarFunctionKind::SplitPart
+        | ScalarFunctionKind::Position
+        | ScalarFunctionKind::Left
+        | ScalarFunctionKind::Right => lower_string_function(kind, function, validated, scope),
+        ScalarFunctionKind::Extremum(kind) => lower_extremum_function(kind, function, validated, scope),
         ScalarFunctionKind::Abs => lower_abs_function(function, validated, scope),
         ScalarFunctionKind::UnaryMath(op) => lower_unary_math_function(op, function, validated, scope),
         ScalarFunctionKind::Round => lower_round_function(function, validated, scope),
@@ -581,6 +603,58 @@ fn lower_to_timestamp_seconds_function(
     let [expr] = function.args() else { unreachable!("validated TO_TIMESTAMP_SECONDS must have one argument") };
     let output_type = validated_scalar_output_type(function, validated);
     Ok(NativeExpr::cast(lower_validated_child_expr(expr, validated, scope)?, output_type))
+}
+
+fn lower_string_to_temporal_function(
+    function: &ScalarFunctionExpr,
+    validated: &ValidatedPhysicalExpr,
+    scope: LoweringScope<'_>,
+) -> Result<NativeExpr, LoweringRejection> {
+    let [text] = function.args() else { unreachable!("validated TO_DATE and TO_TIMESTAMP have one argument") };
+    let input_schema = validated.input_schema();
+    let source_type = physical_expr_data_type(text, input_schema).expect("validated text must have a resolved type");
+    let output_type = validated_scalar_output_type(function, validated);
+    let text = lower_validated_child_expr(text, validated, scope)?;
+    let text = scope
+        .restrict(text, source_type)
+        .ok_or_else(|| oversized_activation_rejection(validated.expr(), input_schema))?;
+    Ok(NativeExpr::cast(text, output_type))
+}
+
+fn lower_string_function(
+    kind: ScalarFunctionKind,
+    function: &ScalarFunctionExpr,
+    validated: &ValidatedPhysicalExpr,
+    scope: LoweringScope<'_>,
+) -> Result<NativeExpr, LoweringRejection> {
+    let args = function.args();
+    let text = |index: usize| literal_string(&args[index]).expect("validated argument must be a string literal");
+    let number = |index: usize| literal_i32(&args[index]).expect("validated argument must be an i32 literal");
+    let native = match kind {
+        ScalarFunctionKind::Replace => StringFunction::Replace { target: text(1), replacement: text(2) },
+        ScalarFunctionKind::SplitPart => StringFunction::SplitPart { delimiter: text(1), position: number(2) },
+        ScalarFunctionKind::Position => StringFunction::Position { substring: text(1) },
+        ScalarFunctionKind::Left => StringFunction::Left { count: number(1) },
+        ScalarFunctionKind::Right => StringFunction::Right { count: number(1) },
+        _ => unreachable!("{kind:?} is not a string function with literal arguments"),
+    };
+    let output_type = validated_scalar_output_type(function, validated);
+    Ok(NativeExpr::string_function(native, lower_validated_child_expr(&args[0], validated, scope)?, output_type))
+}
+
+fn lower_extremum_function(
+    kind: ExtremumKind,
+    function: &ScalarFunctionExpr,
+    validated: &ValidatedPhysicalExpr,
+    scope: LoweringScope<'_>,
+) -> Result<NativeExpr, LoweringRejection> {
+    let output_type = validated_scalar_output_type(function, validated);
+    let arguments = function
+        .args()
+        .iter()
+        .map(|argument| lower_validated_child_expr(argument, validated, scope))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(NativeExpr::extremum(kind, arguments, output_type))
 }
 
 fn lower_string_case_function(
@@ -861,7 +935,8 @@ pub(super) fn lower_binary_operator(op: &Operator) -> NativeBinaryOp {
         SupportedBinaryOperator::Or => NativeBinaryOp::Or,
         SupportedBinaryOperator::StringConcat
         | SupportedBinaryOperator::IsDistinctFrom
-        | SupportedBinaryOperator::IsNotDistinctFrom => {
+        | SupportedBinaryOperator::IsNotDistinctFrom
+        | SupportedBinaryOperator::RegexMatch(_) => {
             unreachable!("special validated binary operators have dedicated lowering branches")
         },
     }

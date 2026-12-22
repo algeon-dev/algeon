@@ -768,7 +768,7 @@ mod tests {
         planner::{FinalPlanDisposition, native::final_plan_requirement_error},
     };
 
-    /// Plan validation refuses a cumulative COUNT window, which the engine has
+    /// Plan validation refuses a cumulative MEDIAN window, which the engine has
     /// no scan kernel for. Every operator of the DataFusion candidate lowered,
     /// so the report must not blame the union at its root.
     #[test]
@@ -783,9 +783,9 @@ mod tests {
                     Vec::new(),
                     vec![SortExpr::new(Expr::column("value"), false, false)],
                     vec![WindowFunction::cumulative_aggregate(
-                        AggregateFunction::Count,
+                        AggregateFunction::Median,
                         Expr::column("value"),
-                        Field::new("running_count", DataType::Int64, false),
+                        Field::new("running_median", DataType::Float64, true),
                     )],
                 ),
             )
@@ -797,7 +797,7 @@ mod tests {
         let AdmissionDecision::Rejected(rejection) =
             native_admission_decision(&native_plan, &execution_config).expect("the candidate is decidable")
         else {
-            panic!("a cumulative COUNT window is refused by plan validation");
+            panic!("a cumulative MEDIAN window is refused by plan validation");
         };
         assert!(rejection.validation_error().is_some());
         let union = UnionExec::try_new(vec![

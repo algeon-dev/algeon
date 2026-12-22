@@ -118,6 +118,7 @@ opentelemetry = { version = "0.32.0", default-features = false, features = ["met
 opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["gen-tonic-messages", "metrics", "gen-tonic"] }
 parquet = { version = "60.2", default-features = false, features = ["async", "object_store"] }
 prost = "0.14"
+regex-syntax = "0.8"
 roaring = "0.12"
 serde = { version = "1", features = ["derive"] }
 # The JSON that Algeon emits, such as cuGraph function specs, keeps its written key order.

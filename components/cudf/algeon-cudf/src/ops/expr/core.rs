@@ -662,6 +662,46 @@ impl Expr {
                         ctx.required_exec_options(),
                         ctx.operation,
                     )?,
+                    StringOperator::ContainsRe(pattern) => string_ops::contains_re_impl(
+                        &cv,
+                        pattern,
+                        &ctx.output_domain,
+                        ctx.required_exec_options(),
+                        ctx.operation,
+                    )?,
+                    StringOperator::Replace { target, replacement } => {
+                        let target = Scalar::from_str_in_domain(target, &ctx.output_domain)?;
+                        let replacement = Scalar::from_str_in_domain(replacement, &ctx.output_domain)?;
+                        string_ops::replace_impl(
+                            &cv,
+                            &target,
+                            &replacement,
+                            &ctx.output_domain,
+                            ctx.required_exec_options(),
+                            ctx.operation,
+                        )?
+                    },
+                    StringOperator::SplitPart { delimiter, index } => {
+                        let delimiter = Scalar::from_str_in_domain(delimiter, &ctx.output_domain)?;
+                        string_ops::split_part_impl(
+                            &cv,
+                            &delimiter,
+                            *index,
+                            &ctx.output_domain,
+                            ctx.required_exec_options(),
+                            ctx.operation,
+                        )?
+                    },
+                    StringOperator::Find(target) => {
+                        let target = Scalar::from_str_in_domain(target, &ctx.output_domain)?;
+                        string_ops::find_impl(
+                            &cv,
+                            &target,
+                            &ctx.output_domain,
+                            ctx.required_exec_options(),
+                            ctx.operation,
+                        )?
+                    },
                     StringOperator::ReplaceWithBackrefs { pattern, replacement } => {
                         string_ops::replace_with_backrefs_impl(
                             &cv,

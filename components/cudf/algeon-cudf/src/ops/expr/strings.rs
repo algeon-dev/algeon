@@ -14,7 +14,11 @@ pub enum StringOperator {
     StartsWith(String),
     EndsWith(String),
     Like { pattern: String, escape: Option<String> },
+    ContainsRe(String),
     ReplaceWithBackrefs { pattern: String, replacement: String },
+    Replace { target: String, replacement: String },
+    SplitPart { delimiter: String, index: i32 },
+    Find(String),
     Slice(StringSliceOptions),
 }
 
@@ -106,6 +110,33 @@ impl ExprStringNamespace {
         }
     }
 
+    /// Regex search in libcudf's syntax. Returns BOOL8, true where the pattern
+    /// matches anywhere in the string.
+    pub fn contains_re(self, pattern: impl Into<String>) -> Expr {
+        Expr::StringOp { input: Box::new(self.0), op: StringOperator::ContainsRe(pattern.into()) }
+    }
+
+    /// Replace every occurrence of a literal substring, which must not be empty.
+    pub fn replace(self, target: impl Into<String>, replacement: impl Into<String>) -> Expr {
+        Expr::StringOp {
+            input: Box::new(self.0),
+            op: StringOperator::Replace { target: target.into(), replacement: replacement.into() },
+        }
+    }
+
+    /// Split on a literal delimiter, which must not be empty, and return the
+    /// field at the zero-based `index`. A string with fewer fields gives an
+    /// empty string.
+    pub fn split_part(self, delimiter: impl Into<String>, index: i32) -> Expr {
+        Expr::StringOp { input: Box::new(self.0), op: StringOperator::SplitPart { delimiter: delimiter.into(), index } }
+    }
+
+    /// Zero-based character position of the first occurrence of a literal
+    /// substring, or -1. Returns INT32.
+    pub fn find(self, target: impl Into<String>) -> Expr {
+        Expr::StringOp { input: Box::new(self.0), op: StringOperator::Find(target.into()) }
+    }
+
     /// Regex replacement using a back-reference replacement template.
     pub fn replace_with_backrefs(self, pattern: impl Into<String>, replacement: impl Into<String>) -> Expr {
         Expr::StringOp {
@@ -114,7 +145,8 @@ impl ExprStringNamespace {
         }
     }
 
-    /// Slice strings using zero-based character positions.
+    /// Slice strings using zero-based character positions. A negative position
+    /// counts from the end of the string.
     pub fn slice(self, options: StringSliceOptions) -> Expr {
         Expr::StringOp { input: Box::new(self.0), op: StringOperator::Slice(options) }
     }

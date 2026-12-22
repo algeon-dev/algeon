@@ -285,6 +285,7 @@ add_library(
   src/search.cpp
   src/copying.cpp
   src/strings.cpp
+  src/temporal_strings.cu
   src/stream_compaction.cpp
   src/ordered_unique.cu
   src/device.cpp

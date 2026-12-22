@@ -249,7 +249,7 @@ async fn flight_sql_explain_gpu_reports_native_and_partial_native_local_parquet_
     config.native_optimizer_config =
         config.native_optimizer_config.clone().with_execution_mode(GpuExecutionMode::NativePreferred);
     let backend = build_injected_test_backend(&mut config);
-    // Match the certified mixed shape, a CPU ILIKE filter directly over the
+    // Match the certified mixed shape, a CPU `reverse` filter directly over the
     // local-Parquet native leaf. The server's normal multi-partition defaults
     // insert RepartitionExec and correctly make this candidate unsupported.
     let single_partition_config = SessionConfig::new()
@@ -307,7 +307,7 @@ async fn flight_sql_explain_gpu_reports_native_and_partial_native_local_parquet_
     assert!(coverage_string_array(native, &native_schema, "candidate_family").is_valid(native_selected));
 
     let partial_info = client
-        .execute("EXPLAIN GPU SELECT label FROM explain_gpu_labels WHERE label ILIKE 'al%'".to_string(), None)
+        .execute("EXPLAIN GPU SELECT label FROM explain_gpu_labels WHERE reverse(label) ILIKE '%la'".to_string(), None)
         .await
         .unwrap();
     let (partial_schema, partial_batches) = execute_flight_info_with_stream_schema(&mut client, partial_info).await;
@@ -324,11 +324,11 @@ async fn flight_sql_explain_gpu_reports_native_and_partial_native_local_parquet_
     assert!(cpu_boundaries.value(partial_summary) > 0, "partial summary={partial:?}");
 
     // The mixed-boundary certificate clears the duplicated Parquet pruning hint only
-    // after keeping the exact CPU ILIKE filter. Execute the query as a
+    // after keeping the exact CPU filter. Execute the query as a
     // semantic regression check that inspects the result rows, in addition to
     // the coverage shape asserted above.
     let result_batches =
-        execute_batches(&mut client, "SELECT label FROM explain_gpu_labels WHERE label ILIKE 'al%'").await;
+        execute_batches(&mut client, "SELECT label FROM explain_gpu_labels WHERE reverse(label) ILIKE '%la'").await;
     let mut labels = result_batches.iter().flat_map(|batch| utf8_values(batch.column(0))).collect::<Vec<_>>();
     labels.sort_unstable();
     assert_eq!(labels, ["ALMANAC", "Alpha"]);

@@ -237,8 +237,11 @@ async fn query_collection_keeps_the_native_grant_and_report_on_success_and_drain
     let sql_output = backend.sql(&ctx, NATIVE_AGGREGATE_SQL).collect().await?;
     assert_ne!(sql_output.report.admission.as_ref().unwrap().grant_bytes, cap);
 
-    let failure =
-        backend.sql(&ctx, "SELECT to_timestamp(k), SUM(v) FROM native_rows GROUP BY k").collect().await.unwrap_err();
+    let failure = backend
+        .sql(&ctx, "SELECT to_timestamp(reverse(k)), SUM(v) FROM native_rows GROUP BY k")
+        .collect()
+        .await
+        .unwrap_err();
     let report = failure.report().unwrap();
     assert_ne!(report.attempt_id, output.report.attempt_id);
     assert!(matches!(report.outcome, AttemptOutcome::Failed { .. }));
@@ -1102,10 +1105,11 @@ async fn failure_of_a_datafusion_operator_over_a_native_fragment_fails_the_attem
     let backend = backend();
     let ctx = native_context(&backend).await;
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    // The aggregate runs as a native fragment. Its keys "a" and "b" do not
-    // parse as timestamps, so the DataFusion projection above it fails.
+    // The aggregate runs as a native fragment. `reverse` keeps the projection
+    // above it on DataFusion, where the keys "a" and "b" do not parse as
+    // timestamps.
     let mut stream = attempt
-        .execute_sql(&ctx, "SELECT to_timestamp(k) AS t, SUM(v) AS s FROM native_rows GROUP BY k")
+        .execute_sql(&ctx, "SELECT to_timestamp(reverse(k)) AS t, SUM(v) AS s FROM native_rows GROUP BY k")
         .await
         .unwrap();
     let mut failed = false;
@@ -1149,7 +1153,8 @@ async fn limit_over_a_native_fragment_stops_early_and_succeeds() {
     let backend = backend();
     let ctx = native_context(&backend).await;
     let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
-    let mut stream = attempt.execute_sql(&ctx, "SELECT k FROM native_rows WHERE k ILIKE 'A' LIMIT 1").await.unwrap();
+    let mut stream =
+        attempt.execute_sql(&ctx, "SELECT k FROM native_rows WHERE reverse(k) ILIKE 'A' LIMIT 1").await.unwrap();
     let mut rows = 0;
     while let Some(batch) = stream.next().await {
         rows += batch.unwrap().num_rows();

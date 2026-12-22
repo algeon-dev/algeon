@@ -158,8 +158,8 @@ fn native_optimizer_ilike_filter_over_native_scan_fragment_is_mixed_and_idempote
         diagnostics,
     )]);
 
-    // The root filter's ILIKE has no native expression; the scan below it is
-    // the one native fragment.
+    // The root filter's `reverse` has no native expression; the scan below it
+    // is the one native fragment.
     let [root, fragment] = report.rows.as_slice() else {
         panic!("expected the root rejection and the fragment: {:?}", report.rows);
     };
@@ -877,8 +877,8 @@ fn native_exec_cases_2() {
 fn native_exec_cases_3() {
     testing::run_named_cases(&[
         (
-            "dense_rank_and_percent_rank_windows_stay_in_datafusion",
-            dense_rank_and_percent_rank_windows_stay_in_datafusion,
+            "percent_rank_and_cume_dist_windows_stay_in_datafusion",
+            percent_rank_and_cume_dist_windows_stay_in_datafusion,
         ),
         (
             "native_preferred_keeps_an_admission_refusal_on_datafusion",
@@ -1721,11 +1721,11 @@ fn window_agg_over_partition_preserving_sort_in_multi_partition_session() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// DataFusion's `rank()`, `dense_rank()`, and `percent_rank()` are one `Rank`
-/// type that differs only in a private rank kind. Only `rank()` has a native
-/// kernel, so the other two stay in DataFusion under NativePreferred and
-/// NativeRequired rejects the completed plan.
-fn dense_rank_and_percent_rank_windows_stay_in_datafusion() {
+/// DataFusion's `percent_rank()` is the same `Rank` type as the native `rank()`
+/// and `dense_rank()` and differs only in a private rank kind. It has no native
+/// kernel, and neither has `cume_dist()`, so both stay in DataFusion under
+/// NativePreferred and NativeRequired rejects the completed plan.
+fn percent_rank_and_cume_dist_windows_stay_in_datafusion() {
     let dir = unique_temp_dir("algeon-datafusion-native-exec-rank-family");
     let path = dir.join("input.parquet");
     {
@@ -1734,7 +1734,7 @@ fn dense_rank_and_percent_rank_windows_stay_in_datafusion() {
             Field::new("key", DataType::Int32, false),
             Field::new("payload", DataType::Int32, false),
         ]));
-        // The tie inside partition 1 is where rank() and dense_rank() differ.
+        // The tie inside partition 1 is where the rank functions differ.
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
@@ -1767,7 +1767,7 @@ fn dense_rank_and_percent_rank_windows_stay_in_datafusion() {
         block_on(ctx.register_parquet("input", path.to_str().unwrap(), ParquetReadOptions::default())).unwrap();
     }
 
-    for function in ["dense_rank", "percent_rank"] {
+    for function in ["percent_rank", "cume_dist"] {
         let query =
             format!("SELECT id, {function}() OVER (PARTITION BY key ORDER BY payload) AS r FROM input ORDER BY id");
         let plan = block_on(block_on(preferred.sql(&query)).unwrap().create_physical_plan()).unwrap();

@@ -62,12 +62,12 @@ const EXECUTION_CASES: &[ExecutionCase] = &[
         expected_path: FinalPlanDisposition::Mixed,
         expected_native_fragment_count: 2,
     },
-    // ILIKE has no native expression. DataFusion copies the filter's predicate
+    // `reverse` has no native expression. DataFusion copies the filter's predicate
     // into the Parquet scan for pruning; the fragment reads the scan without
     // the copy while the filter evaluates it.
     ExecutionCase {
-        id: "ilike_filter_over_scan_fragment",
-        sql: "SELECT key, name FROM bench WHERE name ILIKE 'NAME_1%' ORDER BY key, name",
+        id: "unsupported_filter_over_scan_fragment",
+        sql: "SELECT key, name FROM bench WHERE reverse(name) LIKE '%1_eman' ORDER BY key, name",
         expected_path: FinalPlanDisposition::Mixed,
         expected_native_fragment_count: 1,
     },
@@ -218,8 +218,8 @@ async fn fragment_that_breaks_a_co_partitioned_join_is_abandoned_for_fragments_b
             write_execution_input_parquet(&table.join(format!("part-{file}.parquet")), salt + 2 * file);
         }
     }
-    // The ILIKE join filter has no native expression, so the join stays on
-    // DataFusion; without a size threshold DataFusion partitions it by key.
+    // An ILIKE pattern read from a column has no native form, so the join stays
+    // on DataFusion; without a size threshold DataFusion partitions it by key.
     let sql = "SELECT a.key, a.name, b.payload FROM bench a JOIN bench2 b \
                ON a.key = b.key AND a.name ILIKE b.name ORDER BY a.key, a.name, b.payload";
     let mut session_config = SessionConfig::new().with_target_partitions(4);

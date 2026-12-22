@@ -4,8 +4,8 @@ use super::{PlanHasher, StableHash, stable_hash_fields, stable_hash_via_hash};
 use crate::{
     dynamic_filter::DynamicFilterRoute,
     expr::{
-        AggregateExpr, AggregateFunction, AggregateSpec, BinaryOp, CaseWhen, ColumnRef, DatePart, Expr,
-        GroupingSetsSpec, LimitSpec, LiteralValue, SortExpr, SortSpec, StringLengthUnit, UnaryMathOp,
+        AggregateExpr, AggregateFunction, AggregateSpec, BinaryOp, CaseWhen, ColumnRef, DatePart, Expr, ExtremumKind,
+        GroupingSetsSpec, LimitSpec, LiteralValue, SortExpr, SortSpec, StringFunction, StringLengthUnit, UnaryMathOp,
     },
     plan::{
         AggregateNode, DenseVectorBinding, EdgeDedupStrategy, EdgeNormalizeNode, EdgeNormalizeSpec, EdgeWeightCombiner,
@@ -183,7 +183,17 @@ impl StableHash for WindowFrame {
     }
 }
 
-stable_hash_via_hash!(DatePart, UnaryMathOp, StringLengthUnit, BinaryOp, AggregateFunction, LimitSpec, ColumnRef);
+stable_hash_via_hash!(
+    DatePart,
+    UnaryMathOp,
+    StringLengthUnit,
+    StringFunction,
+    ExtremumKind,
+    BinaryOp,
+    AggregateFunction,
+    LimitSpec,
+    ColumnRef
+);
 
 stable_hash_fields! {
     CaseWhen { when, then }
@@ -291,6 +301,12 @@ impl StableHash for Expr {
                 unit.stable_hash(hasher);
                 output_type.stable_hash(hasher);
             },
+            Self::StringFunction { function, expr, output_type } => {
+                hasher.tag("string_function");
+                function.stable_hash(hasher);
+                expr.stable_hash(hasher);
+                output_type.stable_hash(hasher);
+            },
             Self::RegexpReplace { expr, pattern, replacement, output_type } => {
                 hasher.tag("regexp_replace");
                 expr.stable_hash(hasher);
@@ -301,6 +317,12 @@ impl StableHash for Expr {
             Self::Concat(exprs) => {
                 hasher.tag("concat");
                 exprs.stable_hash(hasher);
+            },
+            Self::Extremum { kind, exprs, output_type } => {
+                hasher.tag("extremum");
+                kind.stable_hash(hasher);
+                exprs.stable_hash(hasher);
+                output_type.stable_hash(hasher);
             },
             Self::Abs(expr) => {
                 hasher.tag("abs");

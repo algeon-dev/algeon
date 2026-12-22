@@ -286,8 +286,10 @@ fn static_row_group_pruning_expr(source: &LocalParquetSource, expr: &Expr) -> Op
         | Expr::Lower(_)
         | Expr::Upper(_)
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }

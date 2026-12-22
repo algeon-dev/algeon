@@ -323,3 +323,203 @@ async fn window_functions_run_natively_together_and_reject_what_they_cannot_eval
     }
     sessions.close().await;
 }
+
+/// `CASE id % n WHEN 0 THEN 'first' ...`, a string column that holds each value.
+fn cycle(values: &[&str]) -> String {
+    let branches = values.iter().enumerate().map(|(index, value)| format!(" WHEN {index} THEN '{value}'"));
+    format!("CASE id % {}{} END", values.len(), branches.collect::<String>())
+}
+
+#[tokio::test]
+async fn string_functions_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, replace(s, 'a', 'xy') AS a, replace(s, 'aa', '') AS b, replace(s, '日本', 'é') AS c FROM {t} ORDER BY id",
+            "SELECT id, split_part(s, ',', 1) AS a, split_part(s, ',', 2) AS b, split_part(s, 'an', 3) AS c, \
+             split_part(s, ',', 9) AS d FROM {t} ORDER BY id",
+            "SELECT id, strpos(s, 'a') AS a, strpos(s, '') AS b, strpos(s, 'テ') AS c, strpos(s, 'zz') AS d FROM {t} ORDER BY id",
+            "SELECT id, left(s, 2) AS a, left(s, 0) AS b, left(s, -2) AS c, left(s, 100) AS d, left(s, -100) AS e FROM {t} ORDER BY id",
+            "SELECT id, right(s, 2) AS a, right(s, 0) AS b, right(s, -2) AS c, right(s, 100) AS d, right(s, -100) AS e FROM {t} ORDER BY id",
+            "SELECT split_part(s, ',', 1) AS a, count(*) AS n FROM {t} WHERE strpos(s, 'a') > 0 GROUP BY 1 ORDER BY 1",
+        ])
+        .await;
+    for call in ["replace(s, '', 'x')", "split_part(s, ',', -1)", "split_part(s, '', 1)", "left(s, o)"] {
+        sessions.on_gpu(&format!("SELECT {call} AS r FROM t")).await.expect_err(call);
+    }
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn pattern_predicates_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    let regexes = [
+        "a",
+        "^a",
+        "a$",
+        "^$",
+        "^a+$",
+        "a.b",
+        "e.b",
+        "(?s)e.b",
+        "e\\nb",
+        "k$",
+        "\\d",
+        "\\D",
+        "\\w+",
+        "\\W",
+        "\\s",
+        "\\S\\s\\S",
+        "[^a-z]",
+        "[^a]$",
+        "^[^,]*$",
+        "[a-c]{3,}",
+        "(an){2}",
+        "(b|ap)(a|p)",
+        "^(a|)b",
+        "na*na",
+        "é",
+        "caf.$",
+        "^.{5}$",
+        "^..., ",
+        "日|x",
+        "[ぁ-ヶ]+$",
+        "\\p{Han}{3}",
+        "100%",
+        "_b\\\\c",
+        "(?i)APPLE",
+        "a*",
+        "(?i:P)ie",
+        "[[:punct:]]",
+        "x?$",
+    ];
+    let mut cases = Vec::new();
+    for pattern in regexes {
+        cases.push(format!(
+            "SELECT id, s ~ '{pattern}' AS a, s !~ '{pattern}' AS b, s ~* '{pattern}' AS c, s !~* '{pattern}' AS d \
+             FROM {{t}} ORDER BY id"
+        ));
+    }
+    for pattern in [
+        "",
+        "%",
+        "_",
+        "%%",
+        "A%",
+        "%A",
+        "%AN%",
+        "aaa",
+        "AAA",
+        "a_a",
+        "%É",
+        "%_é%",
+        "%B%K",
+        "100\\%",
+        "a\\_b\\\\C",
+        "  PAD  ",
+        "%p%",
+        "日本%",
+        "a.%",
+        "%\\",
+        "%,%,%",
+        "_%_",
+    ] {
+        cases.push(format!("SELECT id, s ILIKE '{pattern}' AS a, s NOT ILIKE '{pattern}' AS b FROM {{t}} ORDER BY id"));
+    }
+    cases.push("SELECT count(*) AS n FROM {t} WHERE s ILIKE '%A%' AND s !~ '^b'".to_string());
+    // libcudf cannot fold these the way the two engines do unless the parsed classes carry the folding.
+    let folded = cycle(&["K", "\u{212a}", "k", "ſ", "S", "ß", "ẞ", "SS", "İ", "i", "Σ", "ς"]);
+    for pattern in ["k", "s", "ß", "i", "σ", "ss"] {
+        cases.push(format!(
+            "SELECT id, {folded} ILIKE '{pattern}' AS a, {folded} ~* '^{pattern}$' AS b FROM {{t}} ORDER BY id"
+        ));
+    }
+    sessions.assert_parity(&cases.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    for predicate in ["s ~ '\\bword'", "s ~ '(a*)*'", "s ILIKE lower(s)", "s ~ s"] {
+        sessions.on_gpu(&format!("SELECT {predicate} AS r FROM t")).await.expect_err(predicate);
+    }
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn date_functions_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, date_trunc('week', ts) AS a, date_trunc('month', ts) AS b, date_trunc('quarter', ts) AS c, \
+             date_trunc('year', ts) AS d, date_trunc('day', ts) AS e FROM {t} ORDER BY id",
+            "SELECT id, date_trunc('week', d) AS a, date_trunc('month', d) AS b, date_trunc('quarter', d) AS c, \
+             date_trunc('year', d) AS d FROM {t} ORDER BY id",
+            "SELECT id, extract(quarter FROM ts) AS a, extract(quarter FROM d) AS b, date_part('quarter', d) AS c FROM {t} ORDER BY id",
+            "SELECT date_trunc('month', ts) AS a, count(*) AS n FROM {t} GROUP BY 1 ORDER BY 1",
+            "SELECT id, CAST(d AS VARCHAR) AS a, CAST(ts AS VARCHAR) AS b, CAST(CAST(ts AS TIMESTAMP(0)) AS VARCHAR) AS c, \
+             CAST(CAST(ts AS TIMESTAMP(3)) AS VARCHAR) AS d, CAST(arrow_cast(ts, 'Timestamp(Nanosecond, None)') AS VARCHAR) AS e \
+             FROM {t} ORDER BY id",
+            "SELECT id, CAST(CAST(d AS VARCHAR) AS DATE) AS a, CAST(CAST(ts AS VARCHAR) AS TIMESTAMP) AS b FROM {t} ORDER BY id",
+        ])
+        .await;
+    let dates = cycle(&[
+        "2024-02-29",
+        "1969-12-31",
+        "2024-2-9",
+        "0001-01-01",
+        "2024-02-29T10:00:00",
+        "20240229",
+        "-0005-03-04",
+    ]);
+    let instants = cycle(&[
+        "2024-02-29",
+        "2024-02-29T01:02:03",
+        "2024-02-29 01:02:03.123456789",
+        "1969-12-31 23:59:59.999999",
+        "2024-02-29T01:02:03Z",
+        "2024-02-29 01:02:03+05:30",
+        "2024-02-29T01:02:03.5-0800",
+        "2024-02-29 01:02",
+    ]);
+    let cases = [
+        format!("SELECT id, CAST({dates} AS DATE) AS a, to_date({dates}) AS b FROM {{t}} ORDER BY id"),
+        format!(
+            "SELECT id, CAST({instants} AS TIMESTAMP) AS a, CAST({instants} AS TIMESTAMP(0)) AS b, \
+             CAST({instants} AS TIMESTAMP(3)) AS c, CAST({instants} AS TIMESTAMP(6)) AS d, to_timestamp({instants}) AS e \
+             FROM {{t}} ORDER BY id"
+        ),
+        // A guarded row that does not parse is never read.
+        "SELECT id, CASE WHEN s = 'banana' THEN NULL WHEN s ~ '^[0-9]{4}-' THEN CAST(s AS DATE) END AS a FROM {t} ORDER BY id"
+            .to_string(),
+        "SELECT id, CASE WHEN s ~ '^[0-9]{4}-' THEN to_timestamp(s) END AS a FROM {t} ORDER BY id".to_string(),
+    ];
+    sessions.assert_parity(&cases.each_ref().map(String::as_str)).await;
+    for expression in ["CAST(s AS DATE)", "CAST(s AS TIMESTAMP)", "to_date(s)", "to_timestamp(s)"] {
+        let sql = format!("SELECT {expression} AS r FROM t");
+        sessions.on_cpu(&sql).await.expect_err(expression);
+        let error = sessions.on_gpu(&sql).await.unwrap_err();
+        assert!(error.contains("not a date or timestamp"), "{expression}: {error}");
+    }
+    sessions.close().await;
+}
+
+/// NULL is skipped and NaN is the largest value.
+#[tokio::test]
+async fn greatest_least_and_boolean_casts_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, greatest(v, o) AS a, least(v, o, 3) AS b, greatest(v, NULL) AS c, least(m, 12.5) AS d, greatest(v) AS e FROM {t} ORDER BY id",
+            "SELECT id, greatest(f, 2.0) AS a, least(f, 2.0) AS b, greatest(f, CAST(o AS DOUBLE), CAST(v AS DOUBLE)) AS c, \
+             least(f, CAST(o AS DOUBLE), CAST(v AS DOUBLE)) AS d, least(f, f) AS e, greatest(CAST(f AS REAL), CAST(o AS REAL)) AS g \
+             FROM {t} WHERE f IS NULL OR f <> 0 ORDER BY id",
+            "SELECT id, greatest(s, 'b') AS a, least(s, 'b') AS b, greatest(d, DATE '1990-01-01') AS c, least(ts, TIMESTAMP '2000-01-01') AS d, \
+             greatest(b, false) AS e, least(b, true) AS g FROM {t} ORDER BY id",
+            "SELECT id, CAST(b AS INT) AS a, CAST(b AS BIGINT) AS b, CAST(b AS TINYINT) AS c, CAST(b AS DOUBLE) AS d, \
+             CAST(b AS REAL) AS e, CAST(b AS BIGINT UNSIGNED) AS f FROM {t} ORDER BY id",
+            "SELECT k, sum(CAST(b AS INT)) AS a, max(greatest(v, o)) AS b FROM {t} GROUP BY k ORDER BY k",
+            "SELECT count(*) AS n FROM {t} l JOIN {t} r ON l.id = r.id AND greatest(l.v, l.o) < r.v AND l.s ~ 'a' AND left(r.s, 1) = 'b'",
+        ])
+        .await;
+    sessions.close().await;
+}

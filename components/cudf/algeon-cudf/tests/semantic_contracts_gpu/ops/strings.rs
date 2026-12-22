@@ -445,6 +445,61 @@ fn test_expr_try_cast_unsupported_pair_returns_error() {
     assert!(format!("{err}").contains("STRING"), "error should mention STRING source: {err}");
 }
 
+fn test_expr_literal_search_replace_and_split() {
+    use cudf::{DataFrame, ops::expr::col};
+
+    let s = nullable_series("s", &["a,bé,a", "", "日本", "x"], &[true, true, true, false]).unwrap();
+    let df = DataFrame::from_series([("s", s)]).unwrap();
+    let result = df
+        .on(Exec::RETAINED)
+        .with_columns(vec![
+            col("s").str().replace("a", "éé").alias("replaced"),
+            col("s").str().split_part(",", 1).alias("second"),
+            col("s").str().find("é").alias("position"),
+            col("s").str().contains_re("^[^,]+$").alias("one_field"),
+        ])
+        .unwrap();
+
+    let text = |name: &str| result.series(name).unwrap().to_optional_strings().unwrap();
+    let owned = |values: [Option<&str>; 4]| values.map(|value| value.map(str::to_string)).to_vec();
+    assert_eq!(text("replaced"), owned([Some("éé,bé,éé"), Some(""), Some("日本"), None]));
+    assert_eq!(text("second"), owned([Some("bé"), Some(""), Some(""), None]));
+    let position = result.series("position").unwrap();
+    assert_eq!(position.to_optional_vec::<i32>().unwrap(), vec![Some(3), Some(-1), Some(-1), None]);
+    let one_field = result.series("one_field").unwrap();
+    assert_eq!(one_field.to_optional_vec::<bool>().unwrap(), vec![Some(false), Some(false), Some(true), None]);
+}
+
+fn test_expr_cast_between_strings_and_temporal_types() {
+    use cudf::{DataFrame, ErrorCode, ops::expr::col};
+
+    let text = ["1969-12-31T23:59:59.500", "2024-02-29T12:30:00+05:30", "2024-02-29 07:00", "skipped"];
+    let s = nullable_series("s", &text, &[true, true, true, false]).unwrap();
+    let df = DataFrame::from_series([("s", s)]).unwrap();
+    let result = df
+        .on(Exec::RETAINED)
+        .with_columns(vec![
+            col("s").cast(TypeId::TimestampMilliseconds).cast(TypeId::String).alias("timestamp"),
+            col("s").cast(TypeId::TimestampDays).cast(TypeId::String).alias("date"),
+        ])
+        .unwrap();
+
+    let read = |name: &str| result.series(name).unwrap().to_optional_strings().unwrap();
+    let owned = |values: [Option<&str>; 4]| values.map(|value| value.map(str::to_string)).to_vec();
+    assert_eq!(
+        read("timestamp"),
+        owned([Some("1969-12-31T23:59:59.500"), Some("2024-02-29T07:00:00"), Some("2024-02-29T07:00:00"), None])
+    );
+    assert_eq!(read("date"), owned([Some("1969-12-31"), Some("2024-02-29"), Some("2024-02-29"), None]));
+
+    let unparsed = DataFrame::from_series([("s", series("s", &["2024-02-29", "2023-02-29"]).unwrap())]).unwrap();
+    let error =
+        unparsed.on(Exec::RETAINED).with_columns(vec![col("s").cast(TypeId::TimestampDays).alias("v")]).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+    assert_eq!(error.detail_value("reason"), Some("unparsed_temporal_text"));
+    assert_eq!(error.detail_value("row"), Some("1"));
+}
+
 pub(super) const CASES: &[(&str, fn())] = &[
     ("strings_tests::test_str_lower", test_str_lower),
     ("strings_tests::test_str_upper", test_str_upper),
@@ -521,6 +576,11 @@ pub(super) const CASES: &[(&str, fn())] = &[
     (
         "strings_tests::test_expr_try_cast_unsupported_pair_returns_error",
         test_expr_try_cast_unsupported_pair_returns_error,
+    ),
+    ("strings_tests::test_expr_literal_search_replace_and_split", test_expr_literal_search_replace_and_split),
+    (
+        "strings_tests::test_expr_cast_between_strings_and_temporal_types",
+        test_expr_cast_between_strings_and_temporal_types,
     ),
 ];
 

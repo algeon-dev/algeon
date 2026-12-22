@@ -43,6 +43,8 @@ pub mod plan;
 pub mod policy;
 #[doc(hidden)]
 pub mod prepared;
+#[doc(hidden)]
+pub mod regex_pattern;
 pub mod source;
 pub mod triage;
 #[doc(hidden)]

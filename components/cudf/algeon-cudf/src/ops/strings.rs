@@ -670,6 +670,144 @@ pub(crate) fn from_integers_impl(
     unsafe { Column::from_raw_with_domain(out, Arc::clone(output_domain)) }
 }
 
+pub(crate) fn contains_re_impl(
+    input: &ColumnView<'_>,
+    pattern: &str,
+    output_domain: &Arc<ExecutionDomain>,
+    exec_options: &cudf_sys::cudf_exec_options_t,
+    operation: &'static str,
+) -> Result<Column> {
+    let pattern_len = error::usize_to_i32(pattern.len(), operation, "pattern_len")?;
+    let mut out = ptr::null_mut();
+    // SAFETY: the shim reads `pattern` only until the call returns.
+    let status = unsafe {
+        cudf_sys::cudf_strings_contains_re_ex(
+            input.raw_handle(),
+            pattern.as_ptr() as *const c_char,
+            pattern_len,
+            &mut out,
+            exec_options,
+        )
+    };
+    error::check_status_in(status, operation)?;
+    unsafe { Column::from_raw_with_domain(out, Arc::clone(output_domain)) }
+}
+
+pub(crate) fn replace_impl(
+    input: &ColumnView<'_>,
+    target: &Scalar,
+    replacement: &Scalar,
+    output_domain: &Arc<ExecutionDomain>,
+    exec_options: &cudf_sys::cudf_exec_options_t,
+    operation: &'static str,
+) -> Result<Column> {
+    let mut out = ptr::null_mut();
+    let status = unsafe {
+        cudf_sys::cudf_strings_replace_ex(
+            input.raw_handle(),
+            target.raw_handle(),
+            replacement.raw_handle(),
+            &mut out,
+            exec_options,
+        )
+    };
+    error::check_status_in(status, operation)?;
+    unsafe { Column::from_raw_with_domain(out, Arc::clone(output_domain)) }
+}
+
+pub(crate) fn split_part_impl(
+    input: &ColumnView<'_>,
+    delimiter: &Scalar,
+    index: i32,
+    output_domain: &Arc<ExecutionDomain>,
+    exec_options: &cudf_sys::cudf_exec_options_t,
+    operation: &'static str,
+) -> Result<Column> {
+    let mut out = ptr::null_mut();
+    let status = unsafe {
+        cudf_sys::cudf_strings_split_part_ex(input.raw_handle(), delimiter.raw_handle(), index, &mut out, exec_options)
+    };
+    error::check_status_in(status, operation)?;
+    unsafe { Column::from_raw_with_domain(out, Arc::clone(output_domain)) }
+}
+
+pub(crate) fn find_impl(
+    input: &ColumnView<'_>,
+    target: &Scalar,
+    output_domain: &Arc<ExecutionDomain>,
+    exec_options: &cudf_sys::cudf_exec_options_t,
+    operation: &'static str,
+) -> Result<Column> {
+    let mut out = ptr::null_mut();
+    let status =
+        unsafe { cudf_sys::cudf_strings_find_ex(input.raw_handle(), target.raw_handle(), &mut out, exec_options) };
+    error::check_status_in(status, operation)?;
+    unsafe { Column::from_raw_with_domain(out, Arc::clone(output_domain)) }
+}
+
+/// Parses text into `output_type`, a timestamp type, as Arrow's string casts
+/// do. Fails with `ValueOutOfRange` when a valid row does not parse or does not
+/// fit.
+pub(crate) fn to_temporal_impl(
+    input: &ColumnView<'_>,
+    output_type: &DataType,
+    output_domain: &Arc<ExecutionDomain>,
+    exec_options: &cudf_sys::cudf_exec_options_t,
+    operation: &'static str,
+) -> Result<Column> {
+    let dtype_handle = output_type.to_raw_handle_for(operation)?;
+    let mut out = ptr::null_mut();
+    let mut invalid_row = -1;
+    let status = unsafe {
+        cudf_sys::cudf_strings_to_temporal_ex(
+            input.raw_handle(),
+            dtype_handle,
+            &mut out,
+            &mut invalid_row,
+            exec_options,
+        )
+    };
+    unsafe { cudf_sys::cudf_data_type_destroy(dtype_handle) };
+    error::check_status_in(status, operation)?;
+    if invalid_row >= 0 {
+        return Err(Error::new_with(
+            ErrorCode::ValueOutOfRange,
+            operation,
+            "cast input text is not a date or timestamp that the target type holds",
+        )
+        .with_detail("reason", "unparsed_temporal_text")
+        .with_detail("row", invalid_row.to_string())
+        .with_detail("target_type_id", format!("{:?}", output_type.id()).to_lowercase()));
+    }
+    unsafe { Column::from_raw_with_domain(out, Arc::clone(output_domain)) }
+}
+
+/// Formats a timestamp column as Arrow's string casts do. Fails with
+/// `ValueOutOfRange` when a valid row is outside the years Arrow formats.
+pub(crate) fn from_temporal_impl(
+    input: &ColumnView<'_>,
+    output_domain: &Arc<ExecutionDomain>,
+    exec_options: &cudf_sys::cudf_exec_options_t,
+    operation: &'static str,
+) -> Result<Column> {
+    let mut out = ptr::null_mut();
+    let mut invalid_row = -1;
+    let status = unsafe {
+        cudf_sys::cudf_strings_from_temporal_ex(input.raw_handle(), &mut out, &mut invalid_row, exec_options)
+    };
+    error::check_status_in(status, operation)?;
+    if invalid_row >= 0 {
+        return Err(Error::new_with(
+            ErrorCode::ValueOutOfRange,
+            operation,
+            "cast input is outside the years that a date or timestamp formats to",
+        )
+        .with_detail("reason", "unformatted_temporal_value")
+        .with_detail("row", invalid_row.to_string()));
+    }
+    unsafe { Column::from_raw_with_domain(out, Arc::clone(output_domain)) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

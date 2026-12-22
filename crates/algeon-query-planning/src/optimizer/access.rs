@@ -189,12 +189,13 @@ fn collect_expr_columns(expr: &Expr, columns: &mut Vec<String>) {
         Expr::Like { expr, .. }
         | Expr::Substring { expr, .. }
         | Expr::StringLength { expr, .. }
+        | Expr::StringFunction { expr, .. }
         | Expr::RegexpReplace { expr, .. }
         | Expr::UnaryMath { expr, .. }
         | Expr::Round { expr, .. }
         | Expr::Extract { expr, .. }
         | Expr::DateTrunc { expr, .. } => collect_expr_columns(expr, columns),
-        Expr::Concat(exprs) => {
+        Expr::Concat(exprs) | Expr::Extremum { exprs, .. } => {
             for expr in exprs {
                 collect_expr_columns(expr, columns);
             }

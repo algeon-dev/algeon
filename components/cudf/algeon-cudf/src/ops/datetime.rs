@@ -40,7 +40,7 @@ pub enum DatetimeComponent {
     Microsecond = 7,
 }
 
-/// Datetime floor/ceil/round frequencies supported by cudf.
+/// Datetime floor frequencies. Week and longer follow the calendar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum DatetimeRoundingFrequency {
@@ -51,6 +51,11 @@ pub enum DatetimeRoundingFrequency {
     Millisecond = 4,
     Microsecond = 5,
     Nanosecond = 6,
+    /// ISO week, which starts on Monday.
+    Week = 7,
+    Month = 8,
+    Quarter = 9,
+    Year = 10,
 }
 
 impl DatetimeRoundingFrequency {
@@ -63,6 +68,10 @@ impl DatetimeRoundingFrequency {
             DatetimeRoundingFrequency::Millisecond => "millisecond",
             DatetimeRoundingFrequency::Microsecond => "microsecond",
             DatetimeRoundingFrequency::Nanosecond => "nanosecond",
+            DatetimeRoundingFrequency::Week => "week",
+            DatetimeRoundingFrequency::Month => "month",
+            DatetimeRoundingFrequency::Quarter => "quarter",
+            DatetimeRoundingFrequency::Year => "year",
         }
     }
 
@@ -75,6 +84,10 @@ impl DatetimeRoundingFrequency {
             DatetimeRoundingFrequency::Millisecond => cudf_sys::CUDF_DATETIME_ROUNDING_MILLISECOND,
             DatetimeRoundingFrequency::Microsecond => cudf_sys::CUDF_DATETIME_ROUNDING_MICROSECOND,
             DatetimeRoundingFrequency::Nanosecond => cudf_sys::CUDF_DATETIME_ROUNDING_NANOSECOND,
+            DatetimeRoundingFrequency::Week => cudf_sys::CUDF_DATETIME_ROUNDING_WEEK,
+            DatetimeRoundingFrequency::Month => cudf_sys::CUDF_DATETIME_ROUNDING_MONTH,
+            DatetimeRoundingFrequency::Quarter => cudf_sys::CUDF_DATETIME_ROUNDING_QUARTER,
+            DatetimeRoundingFrequency::Year => cudf_sys::CUDF_DATETIME_ROUNDING_YEAR,
         }
     }
 }

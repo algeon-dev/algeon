@@ -195,6 +195,7 @@ async fn native_runtime_nullable_scalar_expressions_match_cpu() {
 async fn native_runtime_null_semantics_match_cpu_by_expression_family() {
     let cases = [
         ("like", SQL_NULL_SEMANTICS_LIKE_QUERY),
+        ("ilike", SQL_NULL_SEMANTICS_ILIKE_QUERY),
         ("substring", SQL_NULL_SEMANTICS_SUBSTRING_QUERY),
         ("string-case", SQL_NULL_SEMANTICS_STRING_CASE_QUERY),
         ("string-predicates", SQL_NULL_SEMANTICS_STRING_PREDICATES_QUERY),
@@ -204,6 +205,8 @@ async fn native_runtime_null_semantics_match_cpu_by_expression_family() {
         ("case-no-else", SQL_NULL_SEMANTICS_CASE_NO_ELSE_QUERY),
         ("extract", SQL_NULL_SEMANTICS_EXTRACT_QUERY),
         ("date-trunc-fixed-grains", SQL_DATE_TRUNC_FIXED_GRAINS_QUERY),
+        ("date-trunc-month", SQL_DATE_TRUNC_MONTH_QUERY),
+        ("date-trunc-year", SQL_DATE_TRUNC_YEAR_QUERY),
         ("interval", SQL_NULL_SEMANTICS_INTERVAL_QUERY),
         ("modulo", SQL_NULL_SEMANTICS_MODULO_QUERY),
         ("bitwise", SQL_BITWISE_SCALAR_QUERY),
@@ -426,28 +429,6 @@ fn f32_ulp_distance(expected: f64, actual: f64) -> u64 {
     u64::from((expected as f32).to_bits().abs_diff((actual as f32).to_bits()))
 }
 
-async fn native_runtime_ilike_rejects_before_native_execution() {
-    let dir = unique_temp_dir("algeon-datafusion-native-runtime-ilike-reject");
-    let path = dir.join("input.parquet");
-    write_nullable_scalar_expression_input_parquet(&path);
-
-    let native_physical_plan = sql_plan(&path, SessionConfig::new(), SQL_NULL_SEMANTICS_ILIKE_QUERY).await;
-    let optimization = optimize_with_pruning_template(native_physical_plan);
-
-    assert_eq!(optimization.report.selected_count(), 0, "outcomes={:?}", optimization.report.outcomes());
-    assert_eq!(optimization.report.not_selected_count(), 1, "outcomes={:?}", optimization.report.outcomes());
-    assert!(
-        matches!(
-            optimization.report.outcomes()[0],
-            CandidateOutcome::NotSupported { capability_reason: CapabilityReason::UnsupportedExpression, .. }
-        ),
-        "outcomes={:?}",
-        optimization.report.outcomes()
-    );
-
-    fs::remove_dir_all(dir).unwrap();
-}
-
 async fn native_runtime_invalid_scalar_expressions_reject_before_native_execution() {
     for (name, sql) in [
         ("substring-zero-start", SQL_INVALID_SUBSTRING_ZERO_START_QUERY),
@@ -459,43 +440,6 @@ async fn native_runtime_invalid_scalar_expressions_reject_before_native_executio
         let dir = unique_temp_dir(format!("algeon-datafusion-native-runtime-invalid-{name}").as_str());
         let path = dir.join("input.parquet");
         write_scalar_expression_input_parquet(&path);
-
-        let native_physical_plan = sql_plan(&path, SessionConfig::new(), sql).await;
-        let optimization = optimize_with_pruning_template(native_physical_plan);
-
-        assert_eq!(
-            optimization.report.selected_count(),
-            0,
-            "{name} should not rewrite: {:?}",
-            optimization.report.outcomes()
-        );
-        assert_eq!(
-            optimization.report.not_selected_count(),
-            1,
-            "{name} should reject: {:?}",
-            optimization.report.outcomes()
-        );
-        assert!(
-            matches!(
-                optimization.report.outcomes()[0],
-                CandidateOutcome::NotSupported { capability_reason: CapabilityReason::UnsupportedExpression, .. }
-            ),
-            "{name} outcomes={:?}",
-            optimization.report.outcomes()
-        );
-
-        fs::remove_dir_all(dir).unwrap();
-    }
-}
-
-async fn native_runtime_date_trunc_calendrical_grains_reject_before_native_execution() {
-    for (name, sql) in [
-        ("date-trunc-month", SQL_DATE_TRUNC_MONTH_UNSUPPORTED_QUERY),
-        ("date-trunc-year", SQL_DATE_TRUNC_YEAR_UNSUPPORTED_QUERY),
-    ] {
-        let dir = unique_temp_dir(format!("algeon-datafusion-native-runtime-invalid-{name}").as_str());
-        let path = dir.join("input.parquet");
-        write_nullable_scalar_expression_input_parquet(&path);
 
         let native_physical_plan = sql_plan(&path, SessionConfig::new(), sql).await;
         let optimization = optimize_with_pruning_template(native_physical_plan);
@@ -1281,26 +1225,12 @@ fn scalar_expressions_cases_2() {
 #[test]
 fn scalar_expressions_cases_3() {
     testing::run_named_cases(&[
-        ("native_runtime_ilike_rejects_before_native_execution", || {
-            TestRuntimeBuilder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("case runtime")
-                .block_on(native_runtime_ilike_rejects_before_native_execution())
-        }),
         ("native_runtime_invalid_scalar_expressions_reject_before_native_execution", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("case runtime")
                 .block_on(native_runtime_invalid_scalar_expressions_reject_before_native_execution())
-        }),
-        ("native_runtime_date_trunc_calendrical_grains_reject_before_native_execution", || {
-            TestRuntimeBuilder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("case runtime")
-                .block_on(native_runtime_date_trunc_calendrical_grains_reject_before_native_execution())
         }),
         ("native_runtime_substring_max_start_length_one_is_in_contract", || {
             TestRuntimeBuilder::new_current_thread()

@@ -155,10 +155,8 @@ async fn flight_sql_datafusion_baseline_statement_never_enters_gpu_ledger() {
     let server = tokio::spawn(async move { server.serve().await });
     let mut client = connect_with_retry(addr).await;
 
-    // Case-insensitive LIKE remains a structured native expression rejection.
-    // Keep this independent of regexp_replace lowering coverage so the test
-    // continues to exercise DataFusion-baseline execution that never enters the
-    // GPU ledger.
+    // A source-less constant SELECT runs on the DataFusion baseline and never
+    // enters the GPU ledger.
     let attempts_before = backend.attempt_counters_snapshot().attempts_begun;
     let flight_info = client.execute("select 'ABC' ilike 'a%' as label_match".to_string(), None).await.unwrap();
     assert_eq!(

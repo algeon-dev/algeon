@@ -9,7 +9,8 @@ use super::{
 };
 use crate::{
     error::{QueryErrorCode, Result},
-    expr::{ColumnQualifier, DatePart, UnaryMathOp},
+    expr::{ColumnQualifier, DatePart, StringFunction, UnaryMathOp},
+    regex_pattern::libcudf_regex_pattern,
 };
 
 /// Stable report facts for an expression capability miss. Both strings are
@@ -166,6 +167,19 @@ pub(crate) fn validate_general_expr_capability(expr: &Expr) -> std::result::Resu
         | Expr::StartsWith { expr, .. }
         | Expr::EndsWith { expr, .. }
         | Expr::StringLength { expr, .. } => validate_general_expr_capability(expr),
+        Expr::StringFunction { function, expr, .. } => {
+            validate_general_expr_capability(expr)?;
+            validate_string_function_capability(function)
+        },
+        Expr::Extremum { exprs, .. } => {
+            if exprs.is_empty() {
+                return Err(ExpressionCapabilityRejection {
+                    reason: "extremum_requires_argument",
+                    expression_family: "extremum",
+                });
+            }
+            exprs.iter().try_for_each(validate_general_expr_capability)
+        },
         Expr::RegexpReplace { expr, pattern, replacement, .. } => {
             validate_general_expr_capability(expr)?;
             validate_regexp_replace_capability(pattern, replacement)
@@ -310,8 +324,10 @@ pub(super) fn validate_join_residual_expr_capability(
         | Expr::StartsWith { .. }
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Case { .. }
         | Expr::Extract { .. }
         | Expr::DateTrunc { .. } => Err(ExpressionCapabilityRejection {
@@ -348,6 +364,19 @@ pub(super) fn validate_post_join_residual_expr_capability(
         | Expr::StringLength { expr, .. }
         | Expr::Abs(expr)
         | Expr::UnaryMath { expr, .. } => validate_post_join_residual_expr_capability(expr),
+        Expr::StringFunction { function, expr, .. } => {
+            validate_post_join_residual_expr_capability(expr)?;
+            validate_string_function_capability(function)
+        },
+        Expr::Extremum { exprs, .. } => {
+            if exprs.is_empty() {
+                return Err(ExpressionCapabilityRejection {
+                    reason: "extremum_requires_argument",
+                    expression_family: "extremum",
+                });
+            }
+            exprs.iter().try_for_each(validate_post_join_residual_expr_capability)
+        },
         Expr::RegexpReplace { expr, pattern, replacement, .. } => {
             validate_post_join_residual_expr_capability(expr)?;
             validate_regexp_replace_capability(pattern, replacement)
@@ -407,6 +436,33 @@ pub(super) fn validate_post_join_residual_expr_capability(
             expression_family: expr_family(expr),
         }),
     }
+}
+
+/// Whether the literal arguments of a string function have a libcudf form with
+/// the SQL result. libcudf splits on whitespace for an empty delimiter and
+/// rejects an empty replacement target, SQL counts fields from one, and only
+/// some regular expressions translate.
+fn validate_string_function_capability(
+    function: &StringFunction,
+) -> std::result::Result<(), ExpressionCapabilityRejection> {
+    let reason = match function {
+        StringFunction::RegexpMatch { pattern } => match libcudf_regex_pattern(pattern) {
+            Ok(_) => return Ok(()),
+            Err(reason) => reason,
+        },
+        StringFunction::Replace { target, .. } if target.is_empty() => "replace_target_must_not_be_empty",
+        StringFunction::SplitPart { delimiter, .. } if delimiter.is_empty() => "split_part_delimiter_must_not_be_empty",
+        StringFunction::SplitPart { position, .. } if *position < 1 => "split_part_position_must_be_positive",
+        StringFunction::Left { count } | StringFunction::Right { count } if *count == i32::MIN => {
+            "left_right_count_must_be_in_range"
+        },
+        StringFunction::Replace { .. }
+        | StringFunction::SplitPart { .. }
+        | StringFunction::Position { .. }
+        | StringFunction::Left { .. }
+        | StringFunction::Right { .. } => return Ok(()),
+    };
+    Err(ExpressionCapabilityRejection { reason, expression_family: "string_function" })
 }
 
 /// Whether libcudf's back-reference replacement gives the SQL result.
@@ -664,8 +720,10 @@ pub(super) fn expr_family(expr: &Expr) -> &'static str {
         Expr::StartsWith { .. } => "starts_with",
         Expr::EndsWith { .. } => "ends_with",
         Expr::StringLength { .. } => "string_length",
+        Expr::StringFunction { .. } => "string_function",
         Expr::RegexpReplace { .. } => "regexp_replace",
         Expr::Concat(_) => "concat",
+        Expr::Extremum { .. } => "extremum",
         Expr::Abs(_) => "abs",
         Expr::UnaryMath { op: UnaryMathOp::Negate, .. } => "negate",
         Expr::UnaryMath { op: UnaryMathOp::Sqrt, .. } => "sqrt",

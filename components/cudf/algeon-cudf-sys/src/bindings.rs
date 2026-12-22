@@ -52,7 +52,7 @@ pub type cudf_table_view_handle = *mut cudf_table_view_handle_state;
 pub type cudf_out_of_bounds_policy_t = core::ffi::c_uint;
 #[doc = " Datetime components wrapped by cudf."]
 pub type cudf_datetime_component_t = core::ffi::c_uint;
-#[doc = " Datetime rounding frequencies wrapped by cudf."]
+#[doc = " Datetime floor frequencies. libcudf rounds to DAY and finer; the shim floors\n to the calendar frequencies from the date fields."]
 pub type cudf_datetime_rounding_frequency_t = core::ffi::c_uint;
 #[doc = " Device attributes exposed by the cudf CUDA inventory shim."]
 pub type cudf_device_attribute_t = core::ffi::c_uint;
@@ -800,6 +800,14 @@ pub const CUDF_DATETIME_ROUNDING_SECOND: cudf_datetime_rounding_frequency_t = 3;
 pub const CUDF_DATETIME_ROUNDING_MILLISECOND: cudf_datetime_rounding_frequency_t = 4;
 pub const CUDF_DATETIME_ROUNDING_MICROSECOND: cudf_datetime_rounding_frequency_t = 5;
 pub const CUDF_DATETIME_ROUNDING_NANOSECOND: cudf_datetime_rounding_frequency_t = 6;
+#[doc = " ISO week, which starts on Monday."]
+pub const CUDF_DATETIME_ROUNDING_WEEK: cudf_datetime_rounding_frequency_t = 7;
+#[doc = " ISO week, which starts on Monday."]
+pub const CUDF_DATETIME_ROUNDING_MONTH: cudf_datetime_rounding_frequency_t = 8;
+#[doc = " ISO week, which starts on Monday."]
+pub const CUDF_DATETIME_ROUNDING_QUARTER: cudf_datetime_rounding_frequency_t = 9;
+#[doc = " ISO week, which starts on Monday."]
+pub const CUDF_DATETIME_ROUNDING_YEAR: cudf_datetime_rounding_frequency_t = 10;
 pub const CUDF_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: cudf_device_attribute_t = 1;
 pub const CUDF_DEVICE_ATTRIBUTE_MANAGED_MEMORY: cudf_device_attribute_t = 2;
 pub const CUDF_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS: cudf_device_attribute_t = 3;
@@ -3125,6 +3133,52 @@ unsafe extern "C" {
     pub fn cudf_strings_from_integers_ex(
         input: cudf_column_view_handle,
         out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Element-wise regex search. Returns a BOOL8 column that is true where the\n pattern matches anywhere in the string.\n\n `pattern` is a borrowed host byte range in libcudf's regex syntax, compiled\n without flags. A null pointer is accepted only when `pattern_len` is zero.\n On success, synchronizes the selected stream before returning so borrowed\n `pattern` host memory is no longer in use.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_strings_contains_re_ex(
+        input: cudf_column_view_handle,
+        pattern: *const core::ffi::c_char,
+        pattern_len: i32,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Replaces every occurrence of a literal substring. Returns STRING column.\n `target` and `replacement` are string scalars, and `target` must not be\n empty.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_strings_replace_ex(
+        input: cudf_column_view_handle,
+        target: cudf_scalar_handle,
+        replacement: cudf_scalar_handle,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Splits each string on a literal delimiter and returns the field at the\n zero-based `index`, or an empty string where the string has fewer fields.\n Null rows stay null. `delimiter` must not be empty and `index` must not be\n negative.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_strings_split_part_ex(
+        input: cudf_column_view_handle,
+        delimiter: cudf_scalar_handle,
+        index: i32,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Zero-based character position of the first occurrence of `target`, or -1.\n Returns INT32 column.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_strings_find_ex(
+        input: cudf_column_view_handle,
+        target: cudf_scalar_handle,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Parses dates or timestamps with the grammar of Arrow's string casts.\n\n `output_type` is a timestamp type; TIMESTAMP_DAYS reads a date. A UTC offset\n is applied, and a zone name other than UTC or GMT does not parse. Null rows\n stay null. When a valid row does not parse or its value does not fit\n `output_type`, returns no column and writes the first such row to\n `out_invalid_row`, which is -1 otherwise.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_strings_to_temporal_ex(
+        input: cudf_column_view_handle,
+        output_type: cudf_data_type_handle,
+        out: *mut cudf_column_handle,
+        out_invalid_row: *mut i32,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Formats a timestamp column as Arrow's string casts do: `YYYY-MM-DD` for\n TIMESTAMP_DAYS, and `YYYY-MM-DDTHH:MM:SS` with three, six or nine fraction\n digits when the fraction is not zero for the other types. A year outside 0\n to 9999 carries its sign. Null rows stay null. When a valid row is outside\n the years -262143 to 262142, returns no column and writes the first such row\n to `out_invalid_row`, which is -1 otherwise.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_strings_from_temporal_ex(
+        input: cudf_column_view_handle,
+        out: *mut cudf_column_handle,
+        out_invalid_row: *mut i32,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
     #[doc = " Count null, NaN, and infinite values in a FLOAT32 column on the explicit\n execution stream and return only the bounded host-visible count scalar."]

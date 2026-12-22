@@ -23,7 +23,8 @@ typedef enum {
   CUDF_DATETIME_COMPONENT_MICROSECOND = 7,
 } cudf_datetime_component_t;
 
-/// Datetime rounding frequencies wrapped by cudf.
+/// Datetime floor frequencies. libcudf rounds to DAY and finer; the shim floors
+/// to the calendar frequencies from the date fields.
 typedef enum {
   CUDF_DATETIME_ROUNDING_DAY         = 0,
   CUDF_DATETIME_ROUNDING_HOUR        = 1,
@@ -32,6 +33,11 @@ typedef enum {
   CUDF_DATETIME_ROUNDING_MILLISECOND = 4,
   CUDF_DATETIME_ROUNDING_MICROSECOND = 5,
   CUDF_DATETIME_ROUNDING_NANOSECOND  = 6,
+  /// ISO week, which starts on Monday.
+  CUDF_DATETIME_ROUNDING_WEEK    = 7,
+  CUDF_DATETIME_ROUNDING_MONTH   = 8,
+  CUDF_DATETIME_ROUNDING_QUARTER = 9,
+  CUDF_DATETIME_ROUNDING_YEAR    = 10,
 } cudf_datetime_rounding_frequency_t;
 
 /// Extract a datetime component as an INT16 column.

@@ -198,6 +198,12 @@ pub(crate) fn cast_impl(
     if input_type.id().is_integral() && output_type.id() == TypeId::String {
         return string_ops::from_integers_impl(input, output_domain, exec_options, operation);
     }
+    if input_type.id() == TypeId::String && output_type.id().is_timestamp() {
+        return string_ops::to_temporal_impl(input, output_type, output_domain, exec_options, operation);
+    }
+    if input_type.id().is_timestamp() && output_type.id() == TypeId::String {
+        return string_ops::from_temporal_impl(input, output_domain, exec_options, operation);
+    }
     if is_temporal_count_cast(input_type.id(), output_type.id()) {
         return temporal_count_cast(input, &input_type, output_type, output_domain, exec_options, operation);
     }

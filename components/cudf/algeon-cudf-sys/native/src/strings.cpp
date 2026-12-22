@@ -9,6 +9,8 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/null_mask.hpp>
+#include <cudf/replace.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/strings/attributes.hpp>
@@ -18,8 +20,10 @@
 #include <cudf/strings/convert/convert_integers.hpp>
 #include <cudf/strings/find.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
+#include <cudf/strings/replace.hpp>
 #include <cudf/strings/replace_re.hpp>
 #include <cudf/strings/slice.hpp>
+#include <cudf/strings/split/split.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/strings/strip.hpp>
 #include <cudf/table/table_view.hpp>
@@ -796,8 +800,148 @@ cudf_status_t cudf_strings_from_integers_ex(cudf_column_view_handle input,
 
     {
       auto result = cudf::strings::from_integers(*view, exec->stream, exec_mrs(*exec));
-      *out        = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
+      *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
+    return CUDF_SUCCESS;
+  }
+  CUDF_RUST_CATCH
+}
+
+cudf_status_t cudf_strings_contains_re_ex(cudf_column_view_handle input,
+                                          char const* pattern,
+                                          int32_t pattern_len,
+                                          cudf_column_handle* out,
+                                          cudf_exec_options_t const* options)
+{
+  CUDF_RUST_NULL_CHECK(out, "out is null");
+  *out = nullptr;
+  CUDF_RUST_NULL_CHECK(input, "input is null");
+  if (pattern_len < 0 || (pattern == nullptr && pattern_len != 0)) {
+    set_error("pattern must be a valid host byte range");
+    return CUDF_ERROR_INVALID_ARGUMENT;
+  }
+  CUDF_RUST_TRY
+  {
+    auto exec                       = std::unique_ptr<cudf_exec_context>{};
+    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
+    if (exec_status != CUDF_SUCCESS) { return exec_status; }
+
+    auto const program =
+      cudf::strings::regex_program::create(make_host_string_view(pattern, pattern_len),
+                                           cudf::strings::regex_flags::DEFAULT,
+                                           cudf::strings::capture_groups::NON_CAPTURE);
+    auto result =
+      cudf::strings::contains_re(to_strings_view(input), *program, exec->stream, exec_mrs(*exec));
+    exec->stream.sync();
+    cudf_record_synchronized_stream(exec->stream);
+    *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
+    return CUDF_SUCCESS;
+  }
+  CUDF_RUST_CATCH
+}
+
+cudf_status_t cudf_strings_replace_ex(cudf_column_view_handle input,
+                                      cudf_scalar_handle target,
+                                      cudf_scalar_handle replacement,
+                                      cudf_column_handle* out,
+                                      cudf_exec_options_t const* options)
+{
+  CUDF_RUST_NULL_CHECK(out, "out is null");
+  *out = nullptr;
+  CUDF_RUST_NULL_CHECK(input, "input is null");
+  CUDF_RUST_NULL_CHECK(target, "target is null");
+  CUDF_RUST_NULL_CHECK(replacement, "replacement is null");
+  CUDF_RUST_TRY
+  {
+    auto exec                       = std::unique_ptr<cudf_exec_context>{};
+    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
+    if (exec_status != CUDF_SUCCESS) { return exec_status; }
+
+    cudf::string_scalar* target_scalar = nullptr;
+    cudf_status_t const target_status  = check_string_scalar(target, &target_scalar);
+    if (target_status != CUDF_SUCCESS) { return target_status; }
+
+    cudf::string_scalar* replacement_scalar = nullptr;
+    cudf_status_t const replacement_status  = check_string_scalar(replacement, &replacement_scalar);
+    if (replacement_status != CUDF_SUCCESS) { return replacement_status; }
+
+    auto result = cudf::strings::replace(to_strings_view(input),
+                                         *target_scalar,
+                                         *replacement_scalar,
+                                         -1,
+                                         exec->stream,
+                                         exec_mrs(*exec));
+    *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
+    return CUDF_SUCCESS;
+  }
+  CUDF_RUST_CATCH
+}
+
+cudf_status_t cudf_strings_split_part_ex(cudf_column_view_handle input,
+                                         cudf_scalar_handle delimiter,
+                                         int32_t index,
+                                         cudf_column_handle* out,
+                                         cudf_exec_options_t const* options)
+{
+  CUDF_RUST_NULL_CHECK(out, "out is null");
+  *out = nullptr;
+  CUDF_RUST_NULL_CHECK(input, "input is null");
+  CUDF_RUST_NULL_CHECK(delimiter, "delimiter is null");
+  if (index < 0) {
+    set_error("index must not be negative");
+    return CUDF_ERROR_INVALID_ARGUMENT;
+  }
+  CUDF_RUST_TRY
+  {
+    auto exec                       = std::unique_ptr<cudf_exec_context>{};
+    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
+    if (exec_status != CUDF_SUCCESS) { return exec_status; }
+
+    cudf::string_scalar* delimiter_scalar = nullptr;
+    cudf_status_t const delimiter_status  = check_string_scalar(delimiter, &delimiter_scalar);
+    if (delimiter_status != CUDF_SUCCESS) { return delimiter_status; }
+
+    if (delimiter_scalar->size() == 0) {
+      // libcudf splits on whitespace for an empty delimiter.
+      set_error("delimiter must not be empty");
+      return CUDF_ERROR_INVALID_ARGUMENT;
+    }
+    auto const strings = to_strings_view(input);
+    auto const fields =
+      cudf::strings::split_part(strings, *delimiter_scalar, index, exec->stream, exec_mrs(*exec));
+    // libcudf returns null for a missing field, which only a null input row is here.
+    auto const empty = cudf::string_scalar("", true, exec->stream, exec_mrs(*exec));
+    auto result      = cudf::replace_nulls(fields->view(), empty, exec->stream, exec_mrs(*exec));
+    result->set_null_mask(cudf::copy_bitmask(strings.parent(), exec->stream, exec_mrs(*exec)),
+                          strings.null_count());
+    *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
+    return CUDF_SUCCESS;
+  }
+  CUDF_RUST_CATCH
+}
+
+cudf_status_t cudf_strings_find_ex(cudf_column_view_handle input,
+                                   cudf_scalar_handle target,
+                                   cudf_column_handle* out,
+                                   cudf_exec_options_t const* options)
+{
+  CUDF_RUST_NULL_CHECK(out, "out is null");
+  *out = nullptr;
+  CUDF_RUST_NULL_CHECK(input, "input is null");
+  CUDF_RUST_NULL_CHECK(target, "target is null");
+  CUDF_RUST_TRY
+  {
+    auto exec                       = std::unique_ptr<cudf_exec_context>{};
+    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
+    if (exec_status != CUDF_SUCCESS) { return exec_status; }
+
+    cudf::string_scalar* target_scalar = nullptr;
+    cudf_status_t const target_status  = check_string_scalar(target, &target_scalar);
+    if (target_status != CUDF_SUCCESS) { return target_status; }
+
+    auto result = cudf::strings::find(
+      to_strings_view(input), *target_scalar, 0, -1, exec->stream, exec_mrs(*exec));
+    *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     return CUDF_SUCCESS;
   }
   CUDF_RUST_CATCH

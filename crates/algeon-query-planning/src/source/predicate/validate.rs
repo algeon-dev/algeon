@@ -42,8 +42,10 @@ pub(in crate::source) fn reader_predicate_root_is_supported(expr: &Expr) -> bool
         | Expr::StartsWith { .. }
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }
@@ -113,8 +115,10 @@ pub(in crate::source) fn reader_predicate_expr_is_supported(
         | Expr::StartsWith { .. }
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }
@@ -264,7 +268,9 @@ fn reader_predicate_expr_type(source: &LocalParquetSource, expr: &Expr) -> Optio
         | Expr::LTrim { .. }
         | Expr::RTrim { .. }
         | Expr::Concat(_) => Some(DataType::Utf8),
-        Expr::StringLength { output_type, .. } => Some(output_type.clone()),
+        Expr::StringLength { output_type, .. }
+        | Expr::StringFunction { output_type, .. }
+        | Expr::Extremum { output_type, .. } => Some(output_type.clone()),
         Expr::RegexpReplace { output_type, .. } => Some(output_type.clone()),
         Expr::DateTrunc { output_type, .. } => Some(output_type.clone()),
         Expr::Substring { .. }
@@ -409,8 +415,10 @@ pub(in crate::source) fn reader_predicate_source_contract_shape_is_supported(
         | Expr::StartsWith { .. }
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }

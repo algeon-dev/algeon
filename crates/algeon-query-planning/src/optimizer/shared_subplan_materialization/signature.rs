@@ -744,6 +744,11 @@ fn canonicalize_aggregate_input_expr(plan: &QueryPlan, input: NodeId, expr: &Exp
         Expr::EndsWith { expr, suffix } => {
             Expr::ends_with(canonicalize_aggregate_input_expr(plan, input, expr), suffix.clone())
         },
+        Expr::StringFunction { function, expr, output_type } => Expr::string_function(
+            function.clone(),
+            canonicalize_aggregate_input_expr(plan, input, expr),
+            output_type.clone(),
+        ),
         Expr::StringLength { expr, unit, output_type } => Expr::StringLength {
             expr: Box::new(canonicalize_aggregate_input_expr(plan, input, expr)),
             unit: *unit,
@@ -755,6 +760,11 @@ fn canonicalize_aggregate_input_expr(plan: &QueryPlan, input: NodeId, expr: &Exp
             replacement: replacement.clone(),
             output_type: output_type.clone(),
         },
+        Expr::Extremum { kind, exprs, output_type } => Expr::extremum(
+            *kind,
+            exprs.iter().map(|expr| canonicalize_aggregate_input_expr(plan, input, expr)).collect(),
+            output_type.clone(),
+        ),
         Expr::Concat(exprs) => {
             Expr::Concat(exprs.iter().map(|expr| canonicalize_aggregate_input_expr(plan, input, expr)).collect())
         },

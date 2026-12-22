@@ -168,6 +168,7 @@ fn collect_expr_columns(expr: &Expr, columns: &mut BTreeSet<String>) {
         | Expr::StartsWith { expr, .. }
         | Expr::EndsWith { expr, .. }
         | Expr::StringLength { expr, .. }
+        | Expr::StringFunction { expr, .. }
         | Expr::Abs(expr)
         | Expr::UnaryMath { expr, .. }
         | Expr::Round { expr, .. }
@@ -175,7 +176,7 @@ fn collect_expr_columns(expr: &Expr, columns: &mut BTreeSet<String>) {
         | Expr::DateTrunc { expr, .. }
         | Expr::Alias { expr, .. } => collect_expr_columns(expr, columns),
         Expr::RegexpReplace { expr, .. } => collect_expr_columns(expr, columns),
-        Expr::Concat(exprs) => {
+        Expr::Concat(exprs) | Expr::Extremum { exprs, .. } => {
             for expr in exprs {
                 collect_expr_columns(expr, columns);
             }

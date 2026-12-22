@@ -1041,6 +1041,11 @@ fn remap_unqualified_columns(expr: &Expr, map_column: &mut impl FnMut(&ColumnRef
         Expr::EndsWith { expr, suffix } => {
             Some(Expr::ends_with(remap_unqualified_columns(expr, map_column)?, suffix.clone()))
         },
+        Expr::StringFunction { function, expr, output_type } => Some(Expr::string_function(
+            function.clone(),
+            remap_unqualified_columns(expr, map_column)?,
+            output_type.clone(),
+        )),
         Expr::StringLength { expr, unit, output_type } => Some(Expr::StringLength {
             expr: Box::new(remap_unqualified_columns(expr, map_column)?),
             unit: *unit,
@@ -1050,6 +1055,11 @@ fn remap_unqualified_columns(expr: &Expr, map_column: &mut impl FnMut(&ColumnRef
             remap_unqualified_columns(expr, map_column)?,
             pattern.clone(),
             replacement.clone(),
+            output_type.clone(),
+        )),
+        Expr::Extremum { kind, exprs, output_type } => Some(Expr::extremum(
+            *kind,
+            exprs.iter().map(|expr| remap_unqualified_columns(expr, map_column)).collect::<Option<Vec<_>>>()?,
             output_type.clone(),
         )),
         Expr::Concat(exprs) => Some(Expr::concat(
@@ -1140,6 +1150,7 @@ fn expression_scope(plan: &QueryPlan, join: &JoinNode, expr: &Expr) -> Expressio
         | Expr::StartsWith { expr, .. }
         | Expr::EndsWith { expr, .. }
         | Expr::StringLength { expr, .. }
+        | Expr::StringFunction { expr, .. }
         | Expr::RegexpReplace { expr, .. }
         | Expr::Abs(expr)
         | Expr::UnaryMath { expr, .. }
@@ -1155,9 +1166,11 @@ fn expression_scope(plan: &QueryPlan, join: &JoinNode, expr: &Expr) -> Expressio
         Expr::InList { expr, list, .. } => list.iter().fold(expression_scope(plan, join, expr), |scope, item| {
             merge_expression_scopes(scope, expression_scope(plan, join, item))
         }),
-        Expr::Concat(exprs) => exprs.iter().fold(ExpressionScope::NoColumns, |scope, expr| {
-            merge_expression_scopes(scope, expression_scope(plan, join, expr))
-        }),
+        Expr::Concat(exprs) | Expr::Extremum { exprs, .. } => {
+            exprs.iter().fold(ExpressionScope::NoColumns, |scope, expr| {
+                merge_expression_scopes(scope, expression_scope(plan, join, expr))
+            })
+        },
         Expr::Case { branches, else_expr } => {
             branches.iter().fold(expression_scope(plan, join, else_expr), |scope, branch| {
                 merge_expression_scopes(
@@ -1229,6 +1242,9 @@ fn strip_input_qualifiers(expr: &Expr) -> Expr {
         Expr::StringContains { expr, pattern } => Expr::string_contains(strip_input_qualifiers(expr), pattern.clone()),
         Expr::StartsWith { expr, prefix } => Expr::starts_with(strip_input_qualifiers(expr), prefix.clone()),
         Expr::EndsWith { expr, suffix } => Expr::ends_with(strip_input_qualifiers(expr), suffix.clone()),
+        Expr::StringFunction { function, expr, output_type } => {
+            Expr::string_function(function.clone(), strip_input_qualifiers(expr), output_type.clone())
+        },
         Expr::StringLength { expr, unit, output_type } => Expr::StringLength {
             expr: Box::new(strip_input_qualifiers(expr)),
             unit: *unit,
@@ -1241,6 +1257,9 @@ fn strip_input_qualifiers(expr: &Expr) -> Expr {
             output_type.clone(),
         ),
         Expr::Concat(exprs) => Expr::concat(exprs.iter().map(strip_input_qualifiers).collect()),
+        Expr::Extremum { kind, exprs, output_type } => {
+            Expr::extremum(*kind, exprs.iter().map(strip_input_qualifiers).collect(), output_type.clone())
+        },
         Expr::Abs(expr) => Expr::abs(strip_input_qualifiers(expr)),
         Expr::UnaryMath { op, expr, output_type } => {
             Expr::unary_math(*op, strip_input_qualifiers(expr), output_type.clone())

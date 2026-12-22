@@ -177,6 +177,7 @@ fn collect_reader_predicate_decimal_columns(source: &LocalParquetSource, expr: &
         | Expr::StartsWith { expr: inner, .. }
         | Expr::EndsWith { expr: inner, .. }
         | Expr::StringLength { expr: inner, .. }
+        | Expr::StringFunction { expr: inner, .. }
         | Expr::RegexpReplace { expr: inner, .. }
         | Expr::Abs(inner)
         | Expr::UnaryMath { expr: inner, .. }
@@ -195,7 +196,7 @@ fn collect_reader_predicate_decimal_columns(source: &LocalParquetSource, expr: &
                 collect_reader_predicate_decimal_columns(source, item, columns);
             }
         },
-        Expr::Concat(exprs) => {
+        Expr::Concat(exprs) | Expr::Extremum { exprs, .. } => {
             for item in exprs {
                 collect_reader_predicate_decimal_columns(source, item, columns);
             }
