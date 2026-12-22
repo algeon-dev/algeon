@@ -46,6 +46,12 @@ Use one integer type for all vertex and edge IDs. For string vertices, mix the l
 
 ## Arguments and options
 
+<span id="named-value-arguments" />
+
+| Option | Type | Default | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `duplicate_edges` | `string` | No default | one of `"error"`, `"sum"`, `"last"` | rule for edges that share a vertex pair: 'error' fails the query, 'sum' adds their weights, 'last' keeps the last input row; when absent, 'error' if edges has a weight column, otherwise 'last' |
+
 <span id="graph-construction-options" />
 
 Requires an undirected graph (`directed=false`). [Graph Inputs](../../graph-inputs.mdx)

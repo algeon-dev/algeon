@@ -7,7 +7,7 @@ use super::{
     CugraphAlgorithmSpec, DataType, ExecutionPlan, GpuDataFrame, GraphAlgorithmSpec, GraphConstructionOptions,
     GraphConstructionPolicy, GraphEdgeColumnBindings, GraphResidencyDescriptor, GraphResidencyPlanAnalysis,
     GraphSourceFingerprintBypassReason, Result, Schema, SchemaRef, graph_residency_descriptor_for_edge_plan,
-    graph_uses_logical_mapping, lowered_native_edge_plan, native_algorithm,
+    graph_uses_logical_mapping, lowered_native_edge_plan, native_algorithm, native_duplicate_edges,
 };
 use crate::native::{
     FooterScope, ParquetReadStrategyConfig, graph_residency_descriptor_for_datafusion_local_parquet_scan,
@@ -88,6 +88,7 @@ pub(super) fn native_graph_spec_for_residency(
             } else {
                 GraphConstructionPolicy::RawLibcugraph
             },
+            duplicate_edges: native_duplicate_edges(spec),
             // Resident graph keys leave this fact out; see `GraphEdgePreparationKey`.
             distinct_edge_pairs: false,
         },

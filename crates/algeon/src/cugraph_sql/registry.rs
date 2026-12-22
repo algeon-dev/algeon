@@ -1,5 +1,8 @@
 use arrow::datatypes::DataType;
-use query_planning::plan::{GraphAlgorithm as NativeGraphAlgorithm, GraphVertexIdTypeSupport};
+use query_planning::plan::{
+    GraphAlgorithm as NativeGraphAlgorithm, GraphConstructionOptions as NativeGraphConstructionOptions,
+    GraphVertexIdTypeSupport,
+};
 
 use super::types::CugraphGraphOptions;
 
@@ -160,9 +163,9 @@ impl CugraphAlgorithm {
     }
 
     pub(crate) fn effective_default_graph_options(self, defaults: &CugraphGraphOptions) -> CugraphGraphOptions {
-        CugraphGraphOptions::from_native(
-            &self.native_algorithm().definition().default_graph_options(&defaults.to_native()),
-        )
+        let native = NativeGraphConstructionOptions { directed: defaults.directed, ..Default::default() };
+        let directed = self.native_algorithm().definition().default_graph_options(&native).directed;
+        CugraphGraphOptions { directed, ..defaults.clone() }
     }
 }
 

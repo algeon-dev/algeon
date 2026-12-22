@@ -126,7 +126,7 @@ impl GraphCall {
                 directed: self.directed,
                 renumber: true,
                 policy: self.policy,
-                distinct_edge_pairs: false,
+                ..Default::default()
             },
             (self.params)(offset),
             &DataType::Int64,

@@ -43,6 +43,10 @@ pub struct LogisticRegressionParams {
     pub penalty_normalized: bool,
     pub grad_tol: f64,
     pub change_tol: f64,
+    /// Whether a fit that reaches `max_iter` fails with
+    /// [`ErrorCode::NonConvergence`]. When false, the model holds the last
+    /// iterate and [`LogisticRegressionFit::converged`] is false.
+    pub fail_on_nonconvergence: bool,
 }
 
 impl Default for LogisticRegressionParams {
@@ -57,6 +61,7 @@ impl Default for LogisticRegressionParams {
             penalty_normalized: true,
             grad_tol: 1e-4,
             change_tol: 1e-5,
+            fail_on_nonconvergence: true,
         }
     }
 }
@@ -90,6 +95,9 @@ impl LogisticRegressionParams {
 pub struct LogisticRegressionFit {
     pub objective: f64,
     pub iterations: usize,
+    /// Whether the solver stopped before `max_iter`. libcuml returns the
+    /// iteration count but not the stop reason, so a fit that meets a
+    /// tolerance in its last allowed iteration counts as not converged.
     pub converged: bool,
 }
 
@@ -100,6 +108,24 @@ pub struct LogisticRegressionModel {
     fit_intercept: bool,
     loss: i32,
     binding_id: ExecutionBindingId,
+}
+
+/// The details are the facts a caller needs to change the call.
+fn non_convergence_error(op: &'static str, params: LogisticRegressionParams, fit: LogisticRegressionFit) -> Error {
+    error(
+        ErrorCode::NonConvergence,
+        FailurePhase::OutputValidation,
+        op,
+        format!("logistic regression did not converge within {} iterations", fit.iterations),
+    )
+    .with_detail("algorithm", "logistic_regression")
+    .with_detail("iterations", fit.iterations)
+    .with_detail("max_iterations", params.max_iter)
+    .with_detail(
+        "remedy",
+        "scale the features, raise max_iter, or raise grad_tol or change_tol, or set fail_on_nonconvergence to false \
+         to accept the last iterate",
+    )
 }
 
 impl LogisticRegressionModel {
@@ -206,6 +232,9 @@ impl LogisticRegressionModel {
             iterations: iterations as usize,
             converged: (iterations as usize) < params.max_iter,
         };
+        if params.fail_on_nonconvergence && !fit.converged {
+            return Err(non_convergence_error(OP, params, fit));
+        }
         Ok((
             Self {
                 coefficients,

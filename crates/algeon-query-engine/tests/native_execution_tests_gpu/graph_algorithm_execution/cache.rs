@@ -32,7 +32,7 @@ pub(super) fn source_alias_residency_does_not_preserve_graph_residency_descripto
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Bfs(Box::new(GraphBfsParams::new(0, None))),
     );

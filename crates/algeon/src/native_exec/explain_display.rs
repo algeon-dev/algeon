@@ -768,8 +768,11 @@ fn format_node_default(node: &QueryNode) -> String {
         PlanNode::Union(union) => format!("inputs={}", union.inputs.len()),
         PlanNode::Unnest(unnest) => format!("column={}, keep_empty_lists={}", unnest.column, unnest.keep_empty_lists),
         PlanNode::EdgeNormalize(edge) => format!(
-            "src_col={}, dst_col={}, add_reverse={}, dedup={}",
-            edge.spec.edge_columns.source, edge.spec.edge_columns.destination, edge.spec.add_reverse, edge.spec.dedup,
+            "src_col={}, dst_col={}, add_reverse={}, duplicate_edges={}",
+            edge.spec.edge_columns.source,
+            edge.spec.edge_columns.destination,
+            edge.spec.add_reverse,
+            edge.spec.duplicate_edges,
         ),
         PlanNode::GraphAlgorithm(graph) => {
             format!("algorithm={}, directed={}", graph.spec.algorithm, graph.spec.graph_options.directed)
@@ -906,15 +909,14 @@ fn format_node_verbose(node: &QueryNode) -> String {
             unnest.keep_empty_lists,
         ),
         PlanNode::EdgeNormalize(edge) => format!(
-            "input={}, src_col={}, dst_col={}, weight_col={}, edge_id_col={}, add_reverse={}, dedup={}, weight_combiner={}, distinct_edge_pairs={}",
+            "input={}, src_col={}, dst_col={}, weight_col={}, edge_id_col={}, add_reverse={}, duplicate_edges={}, distinct_edge_pairs={}",
             edge.input,
             edge.spec.edge_columns.source,
             edge.spec.edge_columns.destination,
             edge.spec.edge_columns.weight.as_deref().unwrap_or("none"),
             edge.spec.edge_columns.edge_id.as_deref().unwrap_or("none"),
             edge.spec.add_reverse,
-            edge.spec.dedup,
-            edge.spec.weight_combiner,
+            edge.spec.duplicate_edges,
             edge.spec.distinct_edge_pairs,
         ),
         PlanNode::GraphAlgorithm(graph) => format!(
@@ -1011,7 +1013,7 @@ fn format_node_tree_fields(node: &QueryNode) -> Vec<(&'static str, String)> {
         PlanNode::EdgeNormalize(edge) => vec![
             ("src", edge.spec.edge_columns.source.clone()),
             ("dst", edge.spec.edge_columns.destination.clone()),
-            ("dedup", edge.spec.dedup.to_string()),
+            ("duplicate_edges", edge.spec.duplicate_edges.to_string()),
         ],
         PlanNode::GraphAlgorithm(graph) => vec![
             ("algo", graph.spec.algorithm.to_string()),

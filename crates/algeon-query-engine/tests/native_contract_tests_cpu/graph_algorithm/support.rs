@@ -8,7 +8,7 @@ pub(super) fn graph_residency_bfs_spec(edge_columns: GraphEdgeColumnBindings) ->
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Bfs(Box::new(GraphBfsParams::new(7, None))),
     )

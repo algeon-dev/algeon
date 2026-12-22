@@ -36,7 +36,7 @@ fn similarity_spec_for_pair_columns_and_vertex_type(
             directed: false,
             renumber: true,
             policy: GraphConstructionPolicy::PythonCugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         GraphAlgorithmParams::Similarity(GraphSimilarityParams::new(GraphVertexPairInput::new(
             SIMILARITY_PAIR_INPUT_ORDINAL,

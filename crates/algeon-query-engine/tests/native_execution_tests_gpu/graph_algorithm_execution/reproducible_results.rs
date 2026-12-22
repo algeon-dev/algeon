@@ -24,7 +24,7 @@ fn run_vertex_keyed_algorithm(
             directed,
             renumber: true,
             policy: GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         params,
     );

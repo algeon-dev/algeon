@@ -12,9 +12,7 @@ use query_planning::{
     error::QueryErrorCode,
     optimizer::DynamicFilterRouteDiscoveryOptions,
     pipeline::SortStrategy,
-    plan::{
-        EdgeDedupStrategy, EdgeNormalizeSpec, EdgeWeightCombiner, GraphConstructionOptions, GraphEdgeColumnBindings,
-    },
+    plan::{EdgeNormalizeSpec, GraphConstructionOptions, GraphDuplicateEdges, GraphEdgeColumnBindings},
 };
 use query_runtime::{
     observability::{RuntimeObservationPayload, RuntimeTopologyRecord},
@@ -1183,7 +1181,7 @@ fn graph_statistics_sizing_avoids_unused_work_and_counts_distinct_endpoint_union
         directed: true,
         renumber: true,
         policy: GraphConstructionPolicy::RawLibcugraph,
-        distinct_edge_pairs: false,
+        ..Default::default()
     };
     let params = GraphAlgorithmParams::PageRank(GraphPageRankParams::default());
     let pagerank = GraphAlgorithmSpec::new(
@@ -1800,6 +1798,7 @@ type EdgeRow = (i64, i64, Option<f64>, Option<i64>);
 struct EdgeNormalizeCase {
     directed: bool,
     distinct_edge_pairs: bool,
+    duplicate_edges: GraphDuplicateEdges,
     weighted: bool,
     edge_ids: bool,
     vertex_type: DataType,
@@ -1812,7 +1811,15 @@ impl EdgeNormalizeCase {
         if !weighted {
             rows.iter_mut().for_each(|row| row.2 = None);
         }
-        Self { directed, distinct_edge_pairs: false, weighted, edge_ids: true, vertex_type: DataType::Int64, rows }
+        Self {
+            directed,
+            distinct_edge_pairs: false,
+            duplicate_edges: GraphDuplicateEdges::Last,
+            weighted,
+            edge_ids: true,
+            vertex_type: DataType::Int64,
+            rows,
+        }
     }
 
     /// Drops the edge-id column, and with it the edge ids in `rows`.
@@ -1831,47 +1838,47 @@ impl EdgeNormalizeCase {
             edge_columns,
             &GraphConstructionOptions {
                 directed: self.directed,
+                duplicate_edges: self.duplicate_edges,
                 distinct_edge_pairs: self.distinct_edge_pairs,
                 ..Default::default()
             },
         )
     }
 
-    /// The Python-compatible result: reversed rows appended for an undirected
-    /// graph, then for each pair the first or last row of a stable sort by
-    /// source, destination and, for a minimum-weight combiner, weight with
-    /// nulls last.
+    /// The rows with a weight, when the case is weighted, grouped by vertex
+    /// pair, which an undirected graph reads in either order. The rule makes
+    /// one row of each group, and an undirected graph adds its reverse unless
+    /// it is a self loop.
     fn expected(&self) -> Vec<EdgeRow> {
-        let spec = self.spec();
-        let mut rows = self.rows.clone();
-        if spec.add_reverse {
-            rows.extend(
-                self.rows.iter().map(|&(source, destination, weight, edge_id)| (destination, source, weight, edge_id)),
-            );
+        let mut rows = self.rows.iter().copied().filter(|row| !self.weighted || row.2.is_some()).collect::<Vec<_>>();
+        if !self.directed {
+            rows.iter_mut().for_each(|row| (row.0, row.1) = (row.0.min(row.1), row.0.max(row.1)));
         }
-        rows.sort_by(|left, right| {
-            (left.0, left.1).cmp(&(right.0, right.1)).then_with(|| {
-                if spec.weight_combiner != EdgeWeightCombiner::MinWeight {
-                    return std::cmp::Ordering::Equal;
-                }
-                match (left.2, right.2) {
-                    (Some(left), Some(right)) => left.partial_cmp(&right).expect("test weights are not NaN"),
-                    (left, right) => left.is_none().cmp(&right.is_none()),
-                }
-            })
-        });
-        let kept = rows
+        rows.sort_by_key(|row| (row.0, row.1));
+        let mut resolved = rows
             .chunk_by(|left, right| (left.0, left.1) == (right.0, right.1))
-            .map(|group| match spec.dedup {
-                EdgeDedupStrategy::KeepFirst => group[0],
-                EdgeDedupStrategy::KeepLast => group[group.len() - 1],
-                EdgeDedupStrategy::None => unreachable!("python_cugraph always deduplicates"),
+            .map(|group| {
+                let last = group[group.len() - 1];
+                match self.duplicate_edges {
+                    GraphDuplicateEdges::Error => {
+                        assert_eq!(group.len(), 1, "the case has a duplicate edge");
+                        last
+                    },
+                    GraphDuplicateEdges::Sum => {
+                        (last.0, last.1, Some(group.iter().filter_map(|row| row.2).sum()), None)
+                    },
+                    GraphDuplicateEdges::Last => last,
+                }
             })
-            .collect();
-        sorted_edge_rows(kept)
+            .collect::<Vec<_>>();
+        if !self.directed {
+            let reversed = resolved.iter().filter(|row| row.0 != row.1).map(|row| (row.1, row.0, row.2, row.3));
+            resolved.extend(reversed.collect::<Vec<_>>());
+        }
+        sorted_edge_rows(resolved)
     }
 
-    fn execute(&self, runtime: &Arc<suite_backend::Runtime>) -> Vec<EdgeRow> {
+    fn output(&self, runtime: &Arc<suite_backend::Runtime>) -> Result<RecordBatch> {
         let mut fields = vec![
             Field::new("src", self.vertex_type.clone(), false),
             Field::new("dst", self.vertex_type.clone(), false),
@@ -1904,10 +1911,15 @@ impl EdgeNormalizeCase {
         let normalize = builder.add_edge_normalize(source, self.spec()).unwrap();
         let plan = builder.finish_with_host_sink(normalize).unwrap();
         let context = runtime.acquire_context_for_plan(&plan).expect("edge plan acquires a context");
-        let result = execute_query_plan(&context, &plan).expect("edge normalization should execute");
+        let result = execute_query_plan(&context, &plan)?;
         let QueryOutput::HostArrow(output) = result.output() else {
             panic!("host sink should materialize one RecordBatch");
         };
+        Ok(output.clone())
+    }
+
+    fn execute(&self, runtime: &Arc<suite_backend::Runtime>) -> Vec<EdgeRow> {
+        let output = &self.output(runtime).expect("edge normalization should execute");
         let vertex_values = |column: usize| -> Vec<i64> {
             match self.vertex_type {
                 DataType::Int32 => {
@@ -1935,7 +1947,7 @@ impl EdgeNormalizeCase {
         )
     }
 
-    fn assert_matches_python_cugraph(&self, runtime: &Arc<suite_backend::Runtime>, label: &str) {
+    fn assert_matches_expected(&self, runtime: &Arc<suite_backend::Runtime>, label: &str) {
         assert_eq!(self.execute(runtime), self.expected(), "{label}");
     }
 }
@@ -1966,10 +1978,10 @@ fn edge_normalize_deduplicates_full_range_ids_and_a_33_bit_source() {
         (-1, -1, None, Some(5)),
         (-(1_i64 << 40), 1_i64 << 40, None, Some(6)),
     ];
-    EdgeNormalizeCase::new(false, false, rows.clone()).assert_matches_python_cugraph(&runtime, "undirected Int64");
-    EdgeNormalizeCase::new(true, false, rows).assert_matches_python_cugraph(&runtime, "directed Int64");
+    EdgeNormalizeCase::new(false, false, rows.clone()).assert_matches_expected(&runtime, "undirected Int64");
+    EdgeNormalizeCase::new(true, false, rows).assert_matches_expected(&runtime, "directed Int64");
     let two_pow_32 = vec![(0, 0, None, Some(0)), (1_i64 << 32, 0, None, Some(1)), (0, 0, None, Some(2))];
-    EdgeNormalizeCase::new(true, false, two_pow_32).assert_matches_python_cugraph(&runtime, "33-bit source");
+    EdgeNormalizeCase::new(true, false, two_pow_32).assert_matches_expected(&runtime, "33-bit source");
 }
 
 /// Int32 ids from `i32::MIN` to `i32::MAX` span `2^32 - 1`, the widest range
@@ -1986,28 +1998,81 @@ fn edge_normalize_packs_int32_ids_spanning_the_whole_type() {
     ];
     let mut case = EdgeNormalizeCase::new(false, false, rows);
     case.vertex_type = DataType::Int32;
-    case.assert_matches_python_cugraph(&runtime, "undirected Int32");
+    case.assert_matches_expected(&runtime, "undirected Int32");
 }
 
-/// An undirected graph keeps the minimum weight of each pair after reverse
-/// expansion. Nulls sort after every weight, a pair with only null weights
-/// keeps a null, and equal minimums keep the earlier row.
-fn edge_normalize_keeps_the_first_minimum_weight_with_nulls_last() {
-    let runtime = edge_normalize_runtime();
-    let rows = vec![
+/// Edges that share a pair in either direction, for a directed graph and an
+/// undirected one. A row without a weight takes no part.
+fn weighted_duplicate_edges() -> Vec<EdgeRow> {
+    vec![
         (1, 2, Some(5.0), Some(0)),
         (2, 1, Some(3.0), Some(1)),
-        (1, 2, None, Some(2)),
-        (3, 4, None, Some(3)),
-        (4, 3, None, Some(4)),
+        (1, 2, Some(4.0), Some(2)),
+        (1, 2, None, Some(3)),
+        (3, 4, None, Some(4)),
         (5, 6, Some(2.0), Some(5)),
-        (6, 5, Some(2.0), Some(6)),
-        (5, 6, Some(2.0), Some(7)),
-        (7, 7, Some(1.0), Some(8)),
+        (6, 5, Some(1.5), Some(6)),
+        (7, 7, Some(1.0), Some(7)),
+        (7, 7, Some(8.0), Some(8)),
         (8, 9, None, Some(9)),
         (9, 8, Some(4.0), Some(10)),
-    ];
-    EdgeNormalizeCase::new(false, true, rows).assert_matches_python_cugraph(&runtime, "undirected weighted");
+    ]
+}
+
+/// The last row of an undirected pair wins in whichever direction it is, and
+/// both directions carry its weight and edge id.
+fn edge_normalize_keeps_the_last_row_of_an_undirected_pair() {
+    let runtime = edge_normalize_runtime();
+    let case = EdgeNormalizeCase::new(false, true, weighted_duplicate_edges());
+    case.assert_matches_expected(&runtime, "undirected weighted");
+    let pair = |rows: Vec<EdgeRow>| rows.into_iter().filter(|row| row.0 + row.1 == 11).collect::<Vec<_>>();
+    assert_eq!(pair(case.execute(&runtime)), [(5, 6, Some(1.5), Some(6)), (6, 5, Some(1.5), Some(6))]);
+}
+
+/// The sum covers both directions of an undirected pair once. The last input
+/// has endpoints too far apart for a packed key.
+fn edge_normalize_sums_the_weights_of_duplicate_edges() {
+    let runtime = edge_normalize_runtime();
+    let mut wide = weighted_duplicate_edges();
+    wide.push((i64::MIN, i64::MAX, Some(1.0), None));
+    let disjoint = vec![(100, 1, Some(2.0), None), (100, 1, Some(0.5), None), (101, 2, Some(1.0), None)];
+    for (label, rows) in [("packed", weighted_duplicate_edges()), ("disjoint", disjoint), ("wide", wide)] {
+        for directed in [true, false] {
+            let mut case = EdgeNormalizeCase::new(directed, true, rows.clone()).without_edge_ids();
+            case.duplicate_edges = GraphDuplicateEdges::Sum;
+            case.assert_matches_expected(&runtime, &format!("{label} directed={directed}"));
+        }
+    }
+}
+
+/// The error rule counts the rows that repeat a pair, passes a graph without
+/// one, and treats `(1, 2)` and `(2, 1)` as one pair only when undirected.
+fn edge_normalize_rejects_duplicate_edges() {
+    let runtime = edge_normalize_runtime();
+    let with_rule = |directed, weighted, rows| {
+        let mut case = EdgeNormalizeCase::new(directed, weighted, rows);
+        case.duplicate_edges = GraphDuplicateEdges::Error;
+        case
+    };
+    let mut wide = weighted_duplicate_edges();
+    wide.push((i64::MIN, i64::MAX, Some(1.0), Some(11)));
+    for (label, rows, extra) in [("packed", weighted_duplicate_edges(), 0), ("wide", wide, 1)] {
+        for (directed, duplicates) in [(true, 2), (false, 4)] {
+            let label = format!("{label} directed={directed}");
+            let error = with_rule(directed, true, rows.clone()).output(&runtime).expect_err(&label);
+            assert_eq!(error.code(), QueryErrorCode::GraphInputInvalid, "{label}");
+            assert_eq!(error.fact_value("duplicate_edge_rows"), Some(duplicates.to_string().as_str()), "{label}");
+            assert_eq!(error.fact_value("edge_rows"), Some((8 + extra).to_string().as_str()), "{label}");
+            assert!(error.fact_value("remedy").is_some_and(|remedy| remedy.contains("'sum'")), "{label}");
+        }
+    }
+    let both_directions = vec![(1, 2, None, Some(0)), (2, 1, None, Some(1)), (3, 3, None, Some(2))];
+    with_rule(true, false, both_directions.clone()).assert_matches_expected(&runtime, "distinct directed");
+    let error = with_rule(false, false, both_directions).output(&runtime).expect_err("undirected pair");
+    assert_eq!(error.fact_value("duplicate_edge_rows"), Some("1"));
+    assert!(error.fact_value("remedy").is_some_and(|remedy| !remedy.contains("'sum'")));
+    let distinct = vec![(1, 2, Some(1.0), Some(0)), (2, 3, Some(2.0), Some(1)), (3, 3, Some(2.0), Some(2))];
+    with_rule(false, true, distinct).assert_matches_expected(&runtime, "distinct undirected");
 }
 
 /// A directed weighted graph keeps the last duplicate row in input order.
@@ -2021,13 +2086,13 @@ fn edge_normalize_keeps_the_last_directed_weighted_row() {
         (3, 3, Some(2.0), Some(4)),
         (3, 3, Some(9.0), Some(5)),
     ];
-    EdgeNormalizeCase::new(true, true, rows).assert_matches_python_cugraph(&runtime, "directed weighted");
+    EdgeNormalizeCase::new(true, true, rows).assert_matches_expected(&runtime, "directed weighted");
 }
 
-/// Distinct input pairs still need deduplication after reverse expansion when
-/// the source and destination ranges overlap: `(1, 2)` meets the reverse of
-/// `(2, 1)`. In the second input the ranges `[0, 5]` and `[5, 9]` share only
-/// the value 5, and the self loop `(5, 5)` meets its own reverse.
+/// Distinct input pairs still hold duplicates of an undirected graph when the
+/// source and destination ranges overlap: `(1, 2)` and `(2, 1)` are one pair.
+/// In the second input the ranges `[0, 5]` and `[5, 9]` share only the value
+/// 5, and the self loop `(5, 5)` gets no reverse.
 fn edge_normalize_deduplicates_distinct_pairs_whose_ranges_overlap() {
     let runtime = edge_normalize_runtime();
     let crossing = vec![(1, 2, Some(4.0), Some(0)), (2, 1, Some(3.0), Some(1)), (0, 7, Some(1.0), Some(2))];
@@ -2036,7 +2101,7 @@ fn edge_normalize_deduplicates_distinct_pairs_whose_ranges_overlap() {
         for weighted in [false, true] {
             let mut case = EdgeNormalizeCase::new(false, weighted, rows.clone());
             case.distinct_edge_pairs = true;
-            case.assert_matches_python_cugraph(&runtime, &format!("{label} weighted={weighted}"));
+            case.assert_matches_expected(&runtime, &format!("{label} weighted={weighted}"));
         }
     }
 }
@@ -2054,7 +2119,7 @@ fn edge_normalize_appends_reverse_edges_to_distinct_pairs_with_disjoint_ranges()
     for (directed, weighted) in [(false, false), (false, true), (true, true)] {
         let mut case = EdgeNormalizeCase::new(directed, weighted, rows.clone());
         case.distinct_edge_pairs = true;
-        case.assert_matches_python_cugraph(&runtime, &format!("directed={directed} weighted={weighted}"));
+        case.assert_matches_expected(&runtime, &format!("directed={directed} weighted={weighted}"));
     }
 }
 
@@ -2077,7 +2142,7 @@ fn edge_normalize_deduplicates_endpoint_only_edges() {
     {
         let mut case = EdgeNormalizeCase::new(directed, false, rows.clone()).without_edge_ids();
         case.vertex_type = vertex_type.clone();
-        case.assert_matches_python_cugraph(&runtime, &format!("{vertex_type} directed={directed}"));
+        case.assert_matches_expected(&runtime, &format!("{vertex_type} directed={directed}"));
     }
 }
 
@@ -2114,7 +2179,7 @@ fn edge_normalize_packs_far_apart_ranges_per_column() {
             let mut case = EdgeNormalizeCase::new(directed, weighted, rows.clone());
             case.vertex_type = vertex_type.clone();
             let label = format!("{vertex_type} directed={directed} weighted={weighted}");
-            case.assert_matches_python_cugraph(&runtime, &label);
+            case.assert_matches_expected(&runtime, &label);
         }
     }
 }
@@ -2138,7 +2203,7 @@ fn edge_normalize_packs_field_widths_summing_to_64_bits() {
         ];
         for directed in [true, false] {
             let label = format!("destination_bits={destination_bits} directed={directed}");
-            EdgeNormalizeCase::new(directed, false, rows.clone()).assert_matches_python_cugraph(&runtime, &label);
+            EdgeNormalizeCase::new(directed, false, rows.clone()).assert_matches_expected(&runtime, &label);
         }
     }
 }
@@ -2176,15 +2241,14 @@ fn edge_normalize_packs_single_valued_columns() {
     ];
     for (label, rows, directed) in cases {
         let label = format!("{label} directed={directed}");
-        EdgeNormalizeCase::new(directed, false, rows).assert_matches_python_cugraph(&runtime, &label);
+        EdgeNormalizeCase::new(directed, false, rows).assert_matches_expected(&runtime, &label);
     }
 }
 
 /// With disjoint ranges and no distinct-pair proof, the input rows are
-/// deduplicated before the reversed rows are appended. Each pair keeps the
-/// first minimum weight with nulls last, or the last row when unweighted, and
-/// its reversed pair keeps the reversed copy of that row. The narrow ranges
-/// pack. The wide ones, at `i64::MIN` and `i64::MAX`, need 73 bits and sort on
+/// deduplicated before the reversed rows are appended. Each pair keeps its
+/// last row, and its reversed pair the reversed copy of that row. The narrow
+/// ranges pack. The wide ones, at `i64::MIN` and `i64::MAX`, need 73 bits and sort on
 /// the endpoint columns.
 fn edge_normalize_deduplicates_input_rows_before_appending_reversed_rows() {
     let runtime = edge_normalize_runtime();
@@ -2207,14 +2271,13 @@ fn edge_normalize_deduplicates_input_rows_before_appending_reversed_rows() {
     for (label, rows) in [("narrow", narrow), ("wide", wide)] {
         for weighted in [false, true] {
             let label = format!("{label} weighted={weighted}");
-            EdgeNormalizeCase::new(false, weighted, rows.clone()).assert_matches_python_cugraph(&runtime, &label);
+            EdgeNormalizeCase::new(false, weighted, rows.clone()).assert_matches_expected(&runtime, &label);
         }
     }
 }
 
-/// Ranges that share one value overlap, and the rows are deduplicated with
-/// their reversed rows included: the repeated self loop `(5, 5)` meets its
-/// own reverse and keeps one row.
+/// Ranges that share one value overlap, and the repeated self loop `(5, 5)`
+/// keeps one row and gets no reverse.
 fn edge_normalize_deduplicates_ranges_that_share_one_value() {
     let runtime = edge_normalize_runtime();
     let rows = vec![
@@ -2226,7 +2289,7 @@ fn edge_normalize_deduplicates_ranges_that_share_one_value() {
     ];
     for weighted in [false, true] {
         let label = format!("weighted={weighted}");
-        EdgeNormalizeCase::new(false, weighted, rows.clone()).assert_matches_python_cugraph(&runtime, &label);
+        EdgeNormalizeCase::new(false, weighted, rows.clone()).assert_matches_expected(&runtime, &label);
     }
 }
 
@@ -2235,7 +2298,7 @@ fn edge_normalize_returns_no_rows_for_an_empty_input() {
     for distinct_edge_pairs in [false, true] {
         let mut case = EdgeNormalizeCase::new(false, true, Vec::new());
         case.distinct_edge_pairs = distinct_edge_pairs;
-        case.assert_matches_python_cugraph(&runtime, &format!("distinct_edge_pairs={distinct_edge_pairs}"));
+        case.assert_matches_expected(&runtime, &format!("distinct_edge_pairs={distinct_edge_pairs}"));
     }
 }
 
@@ -2251,8 +2314,16 @@ fn edge_normalize_cases() {
             edge_normalize_packs_int32_ids_spanning_the_whole_type,
         ),
         (
-            "exec::bounded::compiled::execution_tests::gpu_execution::edge_normalize_keeps_the_first_minimum_weight_with_nulls_last",
-            edge_normalize_keeps_the_first_minimum_weight_with_nulls_last,
+            "exec::bounded::compiled::execution_tests::gpu_execution::edge_normalize_keeps_the_last_row_of_an_undirected_pair",
+            edge_normalize_keeps_the_last_row_of_an_undirected_pair,
+        ),
+        (
+            "exec::bounded::compiled::execution_tests::gpu_execution::edge_normalize_sums_the_weights_of_duplicate_edges",
+            edge_normalize_sums_the_weights_of_duplicate_edges,
+        ),
+        (
+            "exec::bounded::compiled::execution_tests::gpu_execution::edge_normalize_rejects_duplicate_edges",
+            edge_normalize_rejects_duplicate_edges,
         ),
         (
             "exec::bounded::compiled::execution_tests::gpu_execution::edge_normalize_keeps_the_last_directed_weighted_row",

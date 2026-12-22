@@ -24,6 +24,10 @@ pub struct EigenvectorCentralityParams {
     pub epsilon: NonNegativeF64,
     /// Maximum number of power iterations. Must be at least 1.
     pub max_iterations: IterationCount,
+    /// Whether a run that does not converge is an error (default: `true`).
+    /// When `false`, the last iterate is returned and `converged()` on the
+    /// result reports the outcome.
+    pub fail_on_nonconvergence: bool,
     /// Whether to run expensive input validation checks in the C library.
     pub do_expensive_check: bool,
 }
@@ -33,6 +37,7 @@ impl Default for EigenvectorCentralityParams {
         Self {
             epsilon: NonNegativeF64::new(1e-6).expect("literal is non-negative"),
             max_iterations: IterationCount::new(200).expect("literal is non-zero"),
+            fail_on_nonconvergence: true,
             do_expensive_check: false,
         }
     }
@@ -51,6 +56,10 @@ pub struct KatzCentralityParams {
     pub epsilon: NonNegativeF64,
     /// Maximum number of iterations. Must be at least 1.
     pub max_iterations: IterationCount,
+    /// Whether a run that does not converge is an error (default: `true`).
+    /// When `false`, the last iterate is returned and `converged()` on the
+    /// result reports the outcome.
+    pub fail_on_nonconvergence: bool,
     /// Whether to run expensive input validation checks in the C library.
     pub do_expensive_check: bool,
 }
@@ -62,6 +71,7 @@ impl Default for KatzCentralityParams {
             beta: NonNegativeF64::new(1.0).expect("literal is non-negative"),
             epsilon: NonNegativeF64::new(1e-6).expect("literal is non-negative"),
             max_iterations: IterationCount::new(1000).expect("literal is non-zero"),
+            fail_on_nonconvergence: true,
             do_expensive_check: false,
         }
     }
@@ -94,13 +104,13 @@ pub(crate) fn eigenvector_centrality(
     let result = require_non_null(result, "eigenvector_centrality", "centrality_result")?;
     // SAFETY: on success, cuGraph returns ownership of `result` to the caller.
     let result = unsafe { CentralityResult::from_raw(result, handle.device(), handle.runtime_bound_lease())? };
-    if !result.converged()? {
+    if params.fail_on_nonconvergence && !result.converged()? {
         return Err(non_convergence_error(
             "eigenvector_centrality",
             result.num_iterations(),
             params.max_iterations,
             params.epsilon,
-            "raise max_iterations or epsilon".to_string(),
+            "raise max_iterations or epsilon",
         ));
     }
     Ok(result)
@@ -137,7 +147,7 @@ pub(crate) fn katz_centrality(
     let result = require_non_null(result, "katz_centrality", "centrality_result")?;
     // SAFETY: on success, cuGraph returns ownership of `result` to the caller.
     let result = unsafe { CentralityResult::from_raw(result, handle.device(), handle.runtime_bound_lease())? };
-    if !result.converged()? {
+    if params.fail_on_nonconvergence && !result.converged()? {
         // The Katz series converges only for alpha below 1/lambda_max, the reciprocal of the
         // adjacency matrix's largest eigenvalue; above it the iteration diverges at any
         // max_iterations.
@@ -146,7 +156,7 @@ pub(crate) fn katz_centrality(
             result.num_iterations(),
             params.max_iterations,
             params.epsilon,
-            format!(
+            &format!(
                 "lower alpha (currently {}) below 1/lambda_max, the reciprocal of the largest eigenvalue of the \
                  adjacency matrix, or raise max_iterations",
                 params.alpha.get()

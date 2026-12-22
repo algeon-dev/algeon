@@ -126,6 +126,14 @@ pub enum ClientDetail {
         /// Caller column identifier named by native validation or execution.
         name: String,
     },
+    /// The difference between a relation's columns and the feature names a
+    /// model stores. Each list is quoted, comma-separated, and shortened.
+    FeatureNames {
+        /// Model features the relation has no column for; empty when none.
+        missing: String,
+        /// Relation columns the model has no feature for; empty when none.
+        extra: String,
+    },
     /// An input ORDER BY key that is not an output column of its input.
     OrderingKey {
         /// ORDER BY expression that could not bind to the input's output columns.
@@ -148,6 +156,19 @@ pub enum ClientDetail {
 }
 
 impl ClientDetail {
+    /// Names each list in full up to ten entries and counts the rest.
+    pub(crate) fn feature_names(missing: &[String], extra: &[String]) -> Self {
+        const LISTED: usize = 10;
+        let list = |names: &[String]| {
+            let mut text = names.iter().take(LISTED).map(|name| format!("'{name}'")).collect::<Vec<_>>().join(", ");
+            if names.len() > LISTED {
+                text.push_str(&format!(" and {} more", names.len() - LISTED));
+            }
+            text
+        };
+        Self::FeatureNames { missing: list(missing), extra: list(extra) }
+    }
+
     /// The detail as wire facts, under the keys query stats and Flight
     /// metadata carry.
     pub fn entries(&self) -> Vec<(&'static str, &str)> {
@@ -162,6 +183,12 @@ impl ClientDetail {
             },
             Self::Field { name } => vec![("field", name.as_str())],
             Self::Column { name } => vec![("column", name.as_str())],
+            Self::FeatureNames { missing, extra } => {
+                [("missing_features", missing.as_str()), ("extra_features", extra.as_str())]
+                    .into_iter()
+                    .filter(|(_, names)| !names.is_empty())
+                    .collect()
+            },
             Self::OrderingKey { name } => vec![("key", name.as_str())],
             Self::BlockingSubject { text } => vec![("blocking_subject", text.as_str())],
             // The status message is the only wire surface of this text.
@@ -184,6 +211,7 @@ impl fmt::Debug for ClientDetail {
             Self::RelationField { .. } => f.debug_struct("RelationField").finish_non_exhaustive(),
             Self::Field { .. } => f.debug_struct("Field").finish_non_exhaustive(),
             Self::Column { .. } => f.debug_struct("Column").finish_non_exhaustive(),
+            Self::FeatureNames { .. } => f.debug_struct("FeatureNames").finish_non_exhaustive(),
             Self::OrderingKey { .. } => f.debug_struct("OrderingKey").finish_non_exhaustive(),
             Self::BlockingSubject { .. } => f.debug_struct("BlockingSubject").finish_non_exhaustive(),
             Self::DataFusionText { .. } => f.debug_struct("DataFusionText").finish_non_exhaustive(),

@@ -1,61 +1,51 @@
 use std::time::Instant;
 
 use cudf::{DataType, Expr, Series, TypeId, ops::binary::BinaryOperator};
-use query_planning::plan::{EdgeDedupStrategy, EdgeNormalizeNode, EdgeNormalizeSpec, EdgeWeightCombiner};
+use query_planning::plan::{EdgeNormalizeNode, EdgeNormalizeSpec, GraphDuplicateEdges};
 
 use super::{
-    CudfSortOptions, DataFrame, DropDuplicatesOptions, DuplicateKeepOption, Exec, ExecutionContext, ExecutionMetrics,
-    GpuDataFrame, NodeId, Result, col, cudf_query_error, lit,
+    CudfAggSpec, CudfSortOptions, DataFrame, DropDuplicatesOptions, DuplicateKeepOption, Exec, ExecutionContext,
+    ExecutionMetrics, GpuDataFrame, GroupByAgg, NodeId, QueryError, QueryErrorCode, Result, col, cudf_query_error, lit,
 };
 
 /// Applies `node.spec` to the edge rows that pass the null filter.
 ///
-/// The output holds the edge set and, for each `(source, destination)` pair,
-/// the weight and edge id of the row that a stable sort by source,
-/// destination and, for [`EdgeWeightCombiner::MinWeight`], weight (nulls
-/// last) places first or last. The output row order is unspecified.
+/// The output holds one edge per vertex pair and, for an undirected graph, the
+/// reverse of every edge that is not a self loop, with the same weight and
+/// edge id. The spec's [`GraphDuplicateEdges`] rule resolves edges that share a
+/// pair. The output row order is unspecified.
 ///
-/// Deduplication is skipped where it cannot remove a row: when the spec
-/// declares distinct pairs and either no reverse edges are added or the source
-/// and destination value ranges are disjoint. With disjoint ranges and no such
-/// declaration, the input rows are deduplicated and the reversed copies of the
-/// kept rows are appended. No reversed edge can then equal an input edge. The
-/// reversed rows of a pair `(v, u)` are the copies of the input rows of
-/// `(u, v)` in the same order, and the kept reversed row is the copy of the
-/// kept input row. Other undirected inputs are deduplicated after the reversed
-/// rows are appended.
+/// The rule is skipped where no row can meet it: when the spec declares
+/// distinct pairs and either the graph is directed or the source and
+/// destination value ranges are disjoint. Disjoint ranges rule out self loops
+/// and an input that holds both directions of an edge, so the input rows are
+/// resolved as they are and every reverse is appended. Undirected rows with
+/// overlapping ranges are first rewritten to hold the smaller endpoint as the
+/// source. Both directions of an edge then have equal endpoints, and the rule
+/// sees them in input order.
 ///
-/// When both endpoint columns are Int32 or Int64, the rows to deduplicate are
+/// When both endpoint columns are Int32 or Int64, the rows to resolve are
 /// packed into one `UInt64` key per edge if the key fits in 64 bits
-/// ([`EdgeKeyPacking`]), and a key-only sort takes libcudf's radix path. Input
-/// rows pack each column over its own value range. Rows that include reversed
-/// rows pack both columns over the union of the two ranges, because a reversed
-/// row holds a destination value in the source column. Other inputs sort the
-/// endpoint columns through libcudf's row comparator. `MinWeight` inputs sort
-/// the same columns, and a pass over each run of equal keys in the sorted
-/// order selects the row that the weight, as a further sort key, would place
-/// first or last.
+/// ([`EdgeKeyPacking`]), and a key-only sort takes libcudf's radix path. Rows
+/// with disjoint or directed endpoints pack each column over its own value
+/// range. Rewritten rows pack both columns over the union of the two ranges,
+/// because either column can supply the smaller endpoint. Other inputs sort or
+/// hash the endpoint columns.
 ///
-/// Peak device memory stays at or below that of the row-comparator sort of
-/// the expanded rows. For `n` rows after reverse expansion, that sort holds the
-/// 16-byte endpoint columns, the 4-byte kept-row map and their 16-byte copies
-/// during its final gather (36 bytes per row before payload columns). The
-/// packed path drops the endpoint columns before sorting. With payload
-/// columns, its radix sort holds the 8-byte key and libcudf's 28-byte
+/// Device memory for `n` input rows, before payload columns: packing holds the
+/// endpoint columns and two 8-byte intermediates (32 bytes per row), or three
+/// for rewritten rows (40). [`GraphDuplicateEdges::Last`] then sorts. With
+/// payload columns, the radix sort holds the 8-byte key and libcudf's 28-byte
 /// temporaries for an 8-byte key (index map, key copy, identity map and CUB's
-/// alternate key and index buffers). Selecting the kept rows, by key alone or
-/// by weight, holds the key or endpoint columns, the 4-byte sorted order and
-/// a 4-byte kept-row map (16 or 24 bytes per row), plus CUB tile states of
+/// alternate key and index buffers), and selecting the kept rows holds the key,
+/// the 4-byte sorted order and a 4-byte kept-row map, plus CUB tile states of
 /// under one byte per row. Without payload columns, the key is sorted by
 /// value: the key, its sorted copy and CUB's alternate key buffer take 24
-/// bytes per row, and unpacking peaks at 32 (the kept keys, both
-/// endpoint columns and one 8-byte intermediate). Packing the input rows alone
-/// holds their endpoint columns and two 8-byte intermediates (32 bytes per
-/// row). Packing them with their reversed rows peaks at 24 bytes per expanded
-/// row while it concatenates the two keys. Deduplicating only the `n / 2`
-/// input rows of an undirected graph halves each count above per row of `n`.
-/// The append that follows holds the at most `n / 2` kept rows and the
-/// concatenated output, 48 bytes per kept row or at most 24 per row of `n`.
+/// bytes per row. The other rules hold the key and a hash set of row indices.
+/// Unpacking peaks at 32 bytes per row. The append that follows holds the at
+/// most `n` kept rows, their reversed copies and the concatenated output, 64
+/// bytes per kept row. An undirected graph outputs up to `2n` rows, so these
+/// counts are at most 32 bytes per output row.
 pub(super) fn execute_edge_normalize(
     context: &ExecutionContext,
     node_id: NodeId,
@@ -65,10 +55,10 @@ pub(super) fn execute_edge_normalize(
 ) -> Result<GpuDataFrame> {
     let retained_normalization_source = input.take_resident_owner();
     let graph_residency = input.graph_residency().cloned();
-    // Edge normalization only restructures topology (reverse/dedup); a null
-    // weight or edge_id must not drop an edge here. Weight-null conflicts are
-    // resolved by the weight combiner during deduplication; the null filter keeps those rows.
-    let null_filter_scope = super::edge_null_filter::EdgeNullFilterScope { weight: false, edge_id: false };
+    // A bound weight is read by the algorithm, which drops an edge without one.
+    // Dropping it before the duplicate rule keeps it from replacing an edge that
+    // has a weight. The null edge ids stay until graph construction.
+    let null_filter_scope = super::edge_null_filter::EdgeNullFilterScope { weight: true, edge_id: false };
     let frame = super::edge_null_filter::filter_null_edge_rows(
         context,
         node_id,
@@ -87,13 +77,14 @@ pub(super) fn execute_edge_normalize(
     // Each stage replaces `input`, so the previous stage's columns are freed
     // when no other owner holds them.
     match EdgeNormalization::choose(spec, || endpoint_ranges(input.frame(), spec, node_id, overrides))? {
-        EdgeNormalization::AppendReverse => append_reverse_edges(&mut input, spec, node_id, overrides)?,
-        EdgeNormalization::DeduplicateInput(packing) => {
-            deduplicate_edges(&mut input, spec, packing.as_ref(), false, node_id, overrides)?;
-            append_reverse_edges(&mut input, spec, node_id, overrides)?;
+        EdgeNormalization::AppendReverse => append_reverse_edges(&mut input, spec, false, node_id, overrides)?,
+        EdgeNormalization::ResolvePairs(packing) => {
+            resolve_duplicate_edges(&mut input, spec, packing.as_ref(), false, node_id, overrides)?;
+            append_reverse_edges(&mut input, spec, false, node_id, overrides)?;
         },
-        EdgeNormalization::DeduplicateExpanded(packing) => {
-            deduplicate_edges(&mut input, spec, packing.as_ref(), true, node_id, overrides)?;
+        EdgeNormalization::ResolveUnorderedPairs(packing) => {
+            resolve_duplicate_edges(&mut input, spec, packing.as_ref(), true, node_id, overrides)?;
+            append_reverse_edges(&mut input, spec, true, node_id, overrides)?;
         },
     }
 
@@ -113,74 +104,129 @@ fn advance(input: &mut GpuDataFrame, next: DataFrame) -> Result<()> {
 /// The steps that normalize the edge rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EdgeNormalization {
-    /// No row repeats a pair. The reversed rows are appended when the spec
-    /// adds them.
+    /// No row repeats a pair and none is a self loop. The reversed rows are
+    /// appended when the spec adds them.
     AppendReverse,
-    /// The input rows are deduplicated, then the reversed copies of the kept
-    /// rows are appended when the spec adds them.
-    DeduplicateInput(Option<EdgeKeyPacking>),
-    /// The reversed rows are appended, then all rows are deduplicated.
-    DeduplicateExpanded(Option<EdgeKeyPacking>),
+    /// The duplicate rule resolves rows with equal `(source, destination)`,
+    /// then the reversed rows are appended when the spec adds them.
+    ResolvePairs(Option<EdgeKeyPacking>),
+    /// The duplicate rule resolves rows with the same endpoints in either
+    /// order, then the reversed rows are appended except for self loops.
+    ResolveUnorderedPairs(Option<EdgeKeyPacking>),
 }
 
 impl EdgeNormalization {
     /// Chooses the steps for `spec`. `read_ranges` runs only when the choice
     /// depends on the endpoint ranges.
     fn choose(spec: &EdgeNormalizeSpec, read_ranges: impl FnOnce() -> Result<Option<EndpointRanges>>) -> Result<Self> {
-        if spec.dedup == EdgeDedupStrategy::None || spec.distinct_edge_pairs && !spec.add_reverse {
+        if spec.distinct_edge_pairs && !spec.add_reverse {
             return Ok(Self::AppendReverse);
         }
         Ok(match read_ranges()? {
-            None if spec.add_reverse => Self::DeduplicateExpanded(None),
-            None => Self::DeduplicateInput(None),
-            Some(ranges) if !spec.add_reverse => Self::DeduplicateInput(ranges.packing()),
-            Some(ranges) if !ranges.are_disjoint() => Self::DeduplicateExpanded(ranges.union_packing()),
+            None if spec.add_reverse => Self::ResolveUnorderedPairs(None),
+            None => Self::ResolvePairs(None),
+            Some(ranges) if !spec.add_reverse => Self::ResolvePairs(ranges.packing()),
+            Some(ranges) if !ranges.are_disjoint() => Self::ResolveUnorderedPairs(ranges.union_packing()),
             Some(_) if spec.distinct_edge_pairs => Self::AppendReverse,
-            Some(ranges) => Self::DeduplicateInput(ranges.packing()),
+            Some(ranges) => Self::ResolvePairs(ranges.packing()),
         })
     }
 }
 
+/// Appends the reverse of each edge when the spec adds them. A self loop is its
+/// own reverse, so `skip_self_loops` leaves it out.
 fn append_reverse_edges(
     input: &mut GpuDataFrame,
     spec: &EdgeNormalizeSpec,
+    skip_self_loops: bool,
     node_id: NodeId,
     overrides: Exec<'_>,
 ) -> Result<()> {
     if !spec.add_reverse {
         return Ok(());
     }
-    let expanded = with_reverse_edges(input.frame(), spec, node_id, overrides)?;
+    let mut reverse = reverse_edges(input.frame(), spec, node_id)?;
+    if skip_self_loops {
+        let differs = col(&spec.edge_columns.source).ne(col(&spec.edge_columns.destination));
+        reverse = reverse.on(overrides).filter_expr(differs).map_err(|error| {
+            cudf_query_error(
+                "query_engine.edge_normalize.reverse_self_loops",
+                "failed to leave self loops out of the reversed edges for native edge normalization",
+                error,
+            )
+            .with_fact("node_id", node_id)
+        })?;
+    }
+    let expanded = input.frame().on(overrides).concat_many(&[&reverse]).map_err(|error| {
+        cudf_query_error(
+            "query_engine.edge_normalize.reverse_concat",
+            "failed to append reverse edges for native edge normalization",
+            error,
+        )
+        .with_fact("node_id", node_id)
+    })?;
     advance(input, expanded)
 }
 
-/// Keeps one row per pair of `input`, after appending the reversed rows when
-/// `reverse` is set. A `packing` sorts the packed keys instead of the
-/// endpoint columns.
-fn deduplicate_edges(
+/// Applies the duplicate rule to rows with equal endpoints. `unordered` counts
+/// endpoints in either order as equal, and the kept rows hold the smaller one
+/// as the source. A `packing` works on the packed keys instead of the endpoint
+/// columns.
+fn resolve_duplicate_edges(
     input: &mut GpuDataFrame,
     spec: &EdgeNormalizeSpec,
     packing: Option<&EdgeKeyPacking>,
-    reverse: bool,
+    unordered: bool,
     node_id: NodeId,
     overrides: Exec<'_>,
 ) -> Result<()> {
     let Some(packing) = packing else {
-        if reverse {
-            let expanded = with_reverse_edges(input.frame(), spec, node_id, overrides)?;
-            advance(input, expanded)?;
+        if unordered {
+            let ordered = ordered_endpoints(input.frame(), spec, node_id, overrides)?;
+            advance(input, ordered)?;
         }
         let endpoints = [spec.edge_columns.source.as_str(), spec.edge_columns.destination.as_str()];
-        let deduplicated = drop_duplicate_edges(input.frame(), spec, &endpoints, node_id, overrides)?;
-        return advance(input, deduplicated);
+        let resolved = apply_duplicate_rule(input.frame(), spec, &endpoints, node_id, overrides)?;
+        return advance(input, resolved);
     };
-    let keyed = packed_edge_rows(input.frame(), spec, packing, reverse, node_id, overrides)?;
+    let keyed = packed_edge_rows(input.frame(), spec, packing, unordered, node_id, overrides)?;
     advance(input, keyed)?;
-    let deduplicated =
-        drop_duplicate_edges(input.frame(), spec, &[spec.edge_columns.source.as_str()], node_id, overrides)?;
-    advance(input, deduplicated)?;
+    let resolved = apply_duplicate_rule(input.frame(), spec, &[spec.edge_columns.source.as_str()], node_id, overrides)?;
+    advance(input, resolved)?;
     let unpacked = unpacked_edge_rows(input.frame(), spec, packing, node_id, overrides)?;
     advance(input, unpacked)
+}
+
+/// The edge rows with the smaller endpoint of each row as the source.
+fn ordered_endpoints(
+    frame: &DataFrame,
+    spec: &EdgeNormalizeSpec,
+    node_id: NodeId,
+    overrides: Exec<'_>,
+) -> Result<DataFrame> {
+    let order_error = |error| {
+        cudf_query_error(
+            "query_engine.edge_normalize.order_endpoints",
+            "failed to order edge endpoints for native edge normalization",
+            error,
+        )
+        .with_fact("node_id", node_id)
+    };
+    let source = spec.edge_columns.source.as_str();
+    let destination = spec.edge_columns.destination.as_str();
+    let vertex_type = frame.series(source).and_then(|series| series.dtype()).map_err(order_error)?;
+    let mut columns = Vec::new();
+    for (name, bound) in [(source, BinaryOperator::NullMin), (destination, BinaryOperator::NullMax)] {
+        let endpoint = col(source)
+            .binary_op_with_type(col(destination), bound, vertex_type)
+            .eval_in(frame, overrides)
+            .map_err(order_error)?;
+        columns.push((name.to_owned(), endpoint));
+    }
+    for payload in payload_columns(spec) {
+        columns.push((payload.to_owned(), col(payload).eval_in(frame, overrides).map_err(order_error)?));
+    }
+    DataFrame::from_series(columns).map_err(order_error)
 }
 
 /// Inclusive value ranges of the source and destination columns.
@@ -191,8 +237,8 @@ struct EndpointRanges {
 }
 
 impl EndpointRanges {
-    /// With disjoint ranges no reversed edge equals an input edge and no edge
-    /// is a self loop.
+    /// With disjoint ranges the input does not hold both directions of an edge
+    /// and no edge is a self loop.
     fn are_disjoint(&self) -> bool {
         self.source.1 < self.destination.0 || self.destination.1 < self.source.0
     }
@@ -203,8 +249,8 @@ impl EndpointRanges {
         EdgeKeyPacking::new(self.vertex_type, self.source, self.destination)
     }
 
-    /// The key of rows that include reversed rows, whose source column also
-    /// holds destination values.
+    /// The key of rows whose endpoints can be in either order, so each field
+    /// holds values of both ranges.
     fn union_packing(&self) -> Option<EdgeKeyPacking> {
         let union = (self.source.0.min(self.destination.0), self.source.1.max(self.destination.1));
         EdgeKeyPacking::new(self.vertex_type, union, union)
@@ -321,15 +367,16 @@ impl EdgeKeyPacking {
     }
 }
 
-/// The edge rows, reversed rows appended when `reverse` is set, with the
-/// packed key in place of both endpoint columns. The key keeps the source
-/// column's name; payload columns follow it unchanged. With `reverse`, row
-/// `i` corresponds to row `i` of [`with_reverse_edges`].
+/// The edge rows with the packed key in place of both endpoint columns. The key
+/// keeps the source column's name; payload columns follow it unchanged. With
+/// `unordered`, the key is the one of the direction whose source is the smaller
+/// endpoint: both fields then have the same low and width, so that direction
+/// has the smaller key.
 fn packed_edge_rows(
     frame: &DataFrame,
     spec: &EdgeNormalizeSpec,
     packing: &EdgeKeyPacking,
-    reverse: bool,
+    unordered: bool,
     node_id: NodeId,
     overrides: Exec<'_>,
 ) -> Result<DataFrame> {
@@ -345,20 +392,13 @@ fn packed_edge_rows(
     };
     // Every column is produced through `overrides`: a frame holds columns of
     // one provenance, and the input frame can have another.
-    let forward = packing.key(source, destination).eval_in(frame, overrides).map_err(pack_error)?;
-    let mut columns = Vec::new();
-    if reverse {
-        let reverse = packing.key(destination, source).eval_in(frame, overrides).map_err(pack_error)?;
-        columns.push((source.to_owned(), Series::concat(&[&forward, &reverse], overrides).map_err(pack_error)?));
-        for payload in payload_columns(spec) {
-            let values = frame.series(payload).map_err(pack_error)?;
-            columns.push((payload.to_owned(), Series::concat(&[&values, &values], overrides).map_err(pack_error)?));
-        }
-    } else {
-        columns.push((source.to_owned(), forward));
-        for payload in payload_columns(spec) {
-            columns.push((payload.to_owned(), col(payload).eval_in(frame, overrides).map_err(pack_error)?));
-        }
+    let mut key = packing.key(source, destination);
+    if unordered {
+        key = key.binary_op_with_type(packing.key(destination, source), BinaryOperator::NullMin, TypeId::UInt64);
+    }
+    let mut columns = vec![(source.to_owned(), key.eval_in(frame, overrides).map_err(pack_error)?)];
+    for payload in payload_columns(spec) {
+        columns.push((payload.to_owned(), col(payload).eval_in(frame, overrides).map_err(pack_error)?));
     }
     DataFrame::from_series(columns).map_err(pack_error)
 }
@@ -391,59 +431,124 @@ fn unpacked_edge_rows(
     DataFrame::from_series(columns).map_err(unpack_error)
 }
 
-/// Keeps one row per distinct `keys` value: the first or last in stable
-/// `keys` order, with the weight as the last sort key for
-/// [`EdgeWeightCombiner::MinWeight`].
-///
-/// A frame that holds only one key column has identical duplicate rows, so
-/// it is sorted by value and collapsed with no row-index map or gather.
-/// Other frames sort an index map by `keys` and gather the kept rows. For
-/// `MinWeight`, a pass over each run of equal keys in that map selects the
-/// row that the weight would place first or last as the extra sort key.
-fn drop_duplicate_edges(
+/// Applies the spec's duplicate rule to rows with equal `keys`.
+fn apply_duplicate_rule(
     frame: &DataFrame,
     spec: &EdgeNormalizeSpec,
     keys: &[&str],
     node_id: NodeId,
     overrides: Exec<'_>,
 ) -> Result<DataFrame> {
-    let sort_error = |error| {
-        cudf_query_error(
-            "query_engine.edge_normalize.sort",
-            "failed to sort edges for native edge normalization",
-            error,
-        )
-        .with_fact("node_id", node_id)
-    };
-    let dedup_error = |error| {
-        cudf_query_error(
-            "query_engine.edge_normalize.dedup",
-            "failed to collapse duplicate edges for native edge normalization",
-            error,
-        )
-        .with_fact("node_id", node_id)
-    };
-    let options = DropDuplicatesOptions::builder()
-        .subset(keys)
-        .keep(match spec.dedup {
-            EdgeDedupStrategy::None => DuplicateKeepOption::KeepAny,
-            EdgeDedupStrategy::KeepFirst => DuplicateKeepOption::KeepFirst,
-            EdgeDedupStrategy::KeepLast => DuplicateKeepOption::KeepLast,
+    match spec.duplicate_edges {
+        GraphDuplicateEdges::Error => {
+            reject_duplicate_edges(frame, spec, keys, node_id, overrides)?;
+            Ok(frame.clone())
+        },
+        GraphDuplicateEdges::Sum => sum_duplicate_edges(frame, spec, keys, node_id, overrides),
+        GraphDuplicateEdges::Last => keep_last_duplicate_edges(frame, keys, node_id, overrides),
+    }
+}
+
+fn duplicate_rule_error(error: cudf::Error, node_id: NodeId) -> QueryError {
+    cudf_query_error(
+        "query_engine.edge_normalize.duplicates",
+        "failed to resolve duplicate edges for native edge normalization",
+        error,
+    )
+    .with_fact("node_id", node_id)
+}
+
+fn reject_duplicate_edges(
+    frame: &DataFrame,
+    spec: &EdgeNormalizeSpec,
+    keys: &[&str],
+    node_id: NodeId,
+    overrides: Exec<'_>,
+) -> Result<()> {
+    let distinct = frame
+        .select(keys)
+        .and_then(|keyed| {
+            keyed
+                .on(overrides)
+                .drop_duplicates(DropDuplicatesOptions::builder().keep(DuplicateKeepOption::KeepAny).build())
         })
-        .build();
+        .map_err(|error| duplicate_rule_error(error, node_id))?;
+    let edges = frame.num_rows();
+    let duplicates = edges - distinct.num_rows();
+    if duplicates == 0 {
+        return Ok(());
+    }
+    let pair = if spec.add_reverse {
+        "vertex pair of another edge; in an undirected graph (a, b) and (b, a) are the same pair"
+    } else {
+        "source and destination of another edge"
+    };
+    let remedy = if spec.edge_columns.weight.is_some() {
+        "aggregate the edges to one row per pair, or set duplicate_edges to 'sum' to add their weights or 'last' to \
+         keep the last input row"
+    } else {
+        "select one row per pair, or set duplicate_edges to 'last'"
+    };
+    Err(QueryError::new(
+        QueryErrorCode::GraphInputInvalid,
+        "query_engine.edge_normalize.duplicates",
+        format!("{duplicates} of {edges} graph edges repeat the {pair}"),
+    )
+    .with_fact("node_id", node_id)
+    .with_fact("duplicate_edge_rows", duplicates)
+    .with_fact("edge_rows", edges)
+    .with_fact("remedy", remedy))
+}
+
+/// One row per distinct `keys` value with the sum of the weights. The spec
+/// binds a weight and no edge id; the planner rejects other `Sum` nodes.
+fn sum_duplicate_edges(
+    frame: &DataFrame,
+    spec: &EdgeNormalizeSpec,
+    keys: &[&str],
+    node_id: NodeId,
+    overrides: Exec<'_>,
+) -> Result<DataFrame> {
+    let weight = spec.edge_columns.weight.as_deref().ok_or_else(|| {
+        QueryError::new(
+            QueryErrorCode::InvalidPlan,
+            "query_engine.edge_normalize.duplicates",
+            "summing duplicate edges requires a bound weight column",
+        )
+        .with_fact("node_id", node_id)
+    })?;
+    frame
+        .groupby(keys)
+        .on(overrides)
+        .agg(&[CudfAggSpec::new(weight, GroupByAgg::Sum).with_alias(weight)])
+        .map_err(|error| duplicate_rule_error(error, node_id))
+}
+
+/// Keeps the last input row of each distinct `keys` value.
+///
+/// A frame that holds only one key column has identical duplicate rows, so
+/// it is sorted by value and collapsed with no row-index map or gather.
+/// Other frames sort an index map by `keys` and gather the kept rows.
+fn keep_last_duplicate_edges(
+    frame: &DataFrame,
+    keys: &[&str],
+    node_id: NodeId,
+    overrides: Exec<'_>,
+) -> Result<DataFrame> {
+    let options = DropDuplicatesOptions::builder().subset(keys).keep(DuplicateKeepOption::KeepLast).build();
     let stable = CudfSortOptions::new().with_stable(true);
     if keys.len() == 1 && frame.column_names() == keys {
-        let sorted = frame.on(overrides).sort_values(keys, stable).map_err(sort_error)?;
-        return sorted.on(overrides).drop_consecutive_duplicates(options).map_err(dedup_error);
+        return frame
+            .on(overrides)
+            .sort_values(keys, stable)
+            .and_then(|sorted| sorted.on(overrides).drop_consecutive_duplicates(options))
+            .map_err(|error| duplicate_rule_error(error, node_id));
     }
-    let prepared = frame.on(overrides).prepare_sort_values(keys, stable).map_err(sort_error)?;
-    match spec.edge_columns.weight.as_deref() {
-        Some(weight) if spec.weight_combiner == EdgeWeightCombiner::MinWeight => {
-            prepared.materialize_drop_consecutive_duplicates_by_value(options, weight, overrides)
-        },
-        _ => prepared.materialize_drop_consecutive_duplicates(options, overrides),
-    }
-    .map_err(dedup_error)
+    frame
+        .on(overrides)
+        .prepare_sort_values(keys, stable)
+        .and_then(|prepared| prepared.materialize_drop_consecutive_duplicates(options, overrides))
+        .map_err(|error| duplicate_rule_error(error, node_id))
 }
 
 fn payload_columns(spec: &EdgeNormalizeSpec) -> impl Iterator<Item = &str> {
@@ -466,23 +571,6 @@ fn project_edge_columns(frame: DataFrame, spec: &EdgeNormalizeSpec, node_id: Nod
         .with_fact("dst_col", &spec.edge_columns.destination)
         .with_fact("weight_col", spec.edge_columns.weight.as_deref().unwrap_or("<none>"))
         .with_fact("edge_id_col", spec.edge_columns.edge_id.as_deref().unwrap_or("<none>"))
-    })
-}
-
-fn with_reverse_edges(
-    frame: &DataFrame,
-    spec: &EdgeNormalizeSpec,
-    node_id: NodeId,
-    overrides: Exec<'_>,
-) -> Result<DataFrame> {
-    let reverse = reverse_edges(frame, spec, node_id)?;
-    frame.on(overrides).concat_many(&[&reverse]).map_err(|error| {
-        cudf_query_error(
-            "query_engine.edge_normalize.reverse_concat",
-            "failed to append reverse edges for native edge normalization",
-            error,
-        )
-        .with_fact("node_id", node_id)
     })
 }
 

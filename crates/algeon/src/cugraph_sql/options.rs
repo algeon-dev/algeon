@@ -2,8 +2,8 @@ use serde_json::{Map, Value};
 
 use super::{
     CugraphAlgorithm, CugraphAlgorithmParams, CugraphBetweennessSeeds, CugraphBfsOutputMode, CugraphBfsSource,
-    CugraphGraphConstructionPolicy, CugraphGraphOptions, CugraphKCoreDegreeType, CugraphPageRankParams,
-    CugraphSpectralClusteringParams, CugraphSqlConfig, CugraphVertexSelector,
+    CugraphDuplicateEdges, CugraphGraphConstructionPolicy, CugraphGraphOptions, CugraphKCoreDegreeType,
+    CugraphPageRankParams, CugraphSpectralClusteringParams, CugraphSqlConfig, CugraphVertexSelector,
     definitions::{CugraphArgumentKind, CugraphValueDefinition, arguments_for_algorithm},
     error::{invalid_option, plan, unknown_option, unsupported_option},
 };
@@ -70,6 +70,40 @@ pub(super) fn validate_graph_directedness(
     Err(unsupported_option(message))
 }
 
+/// Rejects a `duplicate_edges` rule that graph construction would not apply.
+pub(super) fn validate_duplicate_edges(
+    algorithm: CugraphAlgorithm,
+    graph_options: &CugraphGraphOptions,
+    has_weight: bool,
+    has_edge_id: bool,
+) -> Result<()> {
+    let Some(rule) = graph_options.duplicate_edges else {
+        return Ok(());
+    };
+    if graph_options.construction_policy == CugraphGraphConstructionPolicy::RawLibcugraph {
+        return Err(invalid_option(format!(
+            "duplicate_edges => '{}' has no effect with construction_policy => 'raw_libcugraph', which passes \
+             duplicate edges to libcugraph; remove one of the two options",
+            rule.as_str()
+        )));
+    }
+    if rule == CugraphDuplicateEdges::Sum && !has_weight {
+        let message = if algorithm.native_algorithm().consumes_weight() {
+            "duplicate_edges => 'sum' adds edge weights, but the edges relation has no weight column".to_string()
+        } else {
+            format!("{} ignores edge weights, so duplicate_edges must be 'error' or 'last'", algorithm.function_name())
+        };
+        return Err(invalid_option(message));
+    }
+    if rule == CugraphDuplicateEdges::Sum && has_edge_id {
+        return Err(invalid_option(
+            "duplicate_edges => 'sum' merges edges, which leaves no single edge_id; remove edge_id from the edges \
+             relation",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn apply_options(
     algorithm: CugraphAlgorithm,
     object: &Map<String, Value>,
@@ -81,15 +115,20 @@ pub(super) fn apply_options(
             .map_err(|error| annotate_option_error(error, algorithm, key))?;
     }
 
-    let cross_option = match params {
-        CugraphAlgorithmParams::BetweennessCentrality(_) | CugraphAlgorithmParams::EdgeBetweennessCentrality(_) => {
-            validate_betweenness_options(params).map_err(|error| error.with_log_safe_fact("argument", "seeds"))
-        },
-        CugraphAlgorithmParams::SpectralModularityMaximization(params) => {
-            validate_spectral_options(params).map_err(|error| error.with_log_safe_fact("argument", "n_eigenvectors"))
-        },
-        _ => Ok(()),
-    };
+    let cross_option =
+        match params {
+            CugraphAlgorithmParams::PageRank(params) => {
+                validate_pagerank_options(params).map_err(|error| error.with_log_safe_fact("argument", "epsilon"))
+            },
+            CugraphAlgorithmParams::PersonalizedPageRank(params) => validate_pagerank_options(&params.pagerank)
+                .map_err(|error| error.with_log_safe_fact("argument", "epsilon")),
+            CugraphAlgorithmParams::BetweennessCentrality(_) | CugraphAlgorithmParams::EdgeBetweennessCentrality(_) => {
+                validate_betweenness_options(params).map_err(|error| error.with_log_safe_fact("argument", "seeds"))
+            },
+            CugraphAlgorithmParams::SpectralModularityMaximization(params) => validate_spectral_options(params)
+                .map_err(|error| error.with_log_safe_fact("argument", "n_eigenvectors")),
+            _ => Ok(()),
+        };
     cross_option.map_err(|error| error.with_log_safe_fact("cugraph_operation", algorithm.function_name()))
 }
 
@@ -130,6 +169,17 @@ fn apply_option(
                 },
             };
         },
+        "duplicate_edges" => {
+            let rule = json_string(value, key)?;
+            graph_options.duplicate_edges =
+                Some(CugraphDuplicateEdges::ALL.into_iter().find(|candidate| candidate.as_str() == rule).ok_or_else(
+                    || {
+                        invalid_option(format!(
+                            "unsupported cuGraph duplicate_edges '{rule}', expected 'error', 'sum' or 'last'"
+                        ))
+                    },
+                )?);
+        },
         "alpha" if is_pagerank_algorithm(algorithm) => {
             let alpha = json_f64(value, key)?;
             if let Some(params) = pagerank_params_mut(params) {
@@ -146,6 +196,23 @@ fn apply_option(
             let max_iterations = json_u32(value, key)?;
             if let Some(params) = pagerank_params_mut(params) {
                 params.max_iterations = max_iterations;
+            }
+        },
+        "fail_on_nonconvergence" => {
+            let fail_on_nonconvergence = json_bool(value, key)?;
+            match params {
+                CugraphAlgorithmParams::PageRank(params) => params.fail_on_nonconvergence = fail_on_nonconvergence,
+                CugraphAlgorithmParams::PersonalizedPageRank(params) => {
+                    params.pagerank.fail_on_nonconvergence = fail_on_nonconvergence
+                },
+                CugraphAlgorithmParams::EigenvectorCentrality(params) => {
+                    params.fail_on_nonconvergence = fail_on_nonconvergence
+                },
+                CugraphAlgorithmParams::KatzCentrality(params) => {
+                    params.fail_on_nonconvergence = fail_on_nonconvergence
+                },
+                CugraphAlgorithmParams::Hits(params) => params.fail_on_nonconvergence = fail_on_nonconvergence,
+                _ => {},
             }
         },
         "depth_limit" if algorithm == CugraphAlgorithm::Bfs => {
@@ -500,6 +567,18 @@ fn validate_betweenness_options(params: &CugraphAlgorithmParams) -> Result<()> {
             return Err(invalid_option("betweenness seeds and k are mutually exclusive"));
         },
         _ => {},
+    }
+    Ok(())
+}
+
+/// PageRank with `epsilon => 0` runs a fixed iteration count and never
+/// converges, so it succeeds only when the call accepts that outcome.
+fn validate_pagerank_options(params: &CugraphPageRankParams) -> Result<()> {
+    if params.epsilon == 0.0 && params.fail_on_nonconvergence {
+        return Err(invalid_option(
+            "epsilon => 0 runs all max_iterations iterations and never converges; add \
+             fail_on_nonconvergence => false to accept the last iterate, or use a positive epsilon",
+        ));
     }
     Ok(())
 }

@@ -8,12 +8,12 @@ use query_planning::plan::{
     MlLogisticRegressionParams, MlRandomForestParams, MlRelationBinding, MlSplitCriterion, MlTsvdParams, MlUmapInit,
     MlUmapParams, VectorRowIdBinding,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::{
     CumlOperation, DenseVectorBinding, MlRelationRole, canonicalize_cuml_options,
     error::{ERRORS, invalid_option},
-    model_store::{ForestModelReference, ForestOutputRequest},
+    model_store::{ForestFeatureBinding, ForestModelReference, ForestOutputRequest},
 };
 use crate::{
     error::Result,
@@ -78,6 +78,29 @@ impl CumlValidatedOptions {
     /// Returns validated relation bindings in the operation descriptor's role order.
     pub fn bindings(&self) -> &[CumlRelationBinding] {
         &self.bindings
+    }
+
+    /// These options with the feature columns of `role` in the order `columns`.
+    pub(super) fn with_feature_columns(
+        &self,
+        operation: CumlOperation,
+        role: MlRelationRole,
+        columns: &[String],
+    ) -> Result<Self> {
+        let mut options = self.value_options.clone();
+        for binding in &self.bindings {
+            let vector = match binding.features() {
+                _ if binding.relation_role == role => json!({"columns": columns}),
+                DenseVectorBinding::Columns(columns) => json!({"columns": columns}),
+                DenseVectorBinding::VectorColumn(column) => json!({"column": column}),
+            };
+            let mut relation = json!({"id": binding.id(), "vector": vector});
+            if let Some(label) = binding.label() {
+                relation["label"] = json!(label);
+            }
+            options.insert(binding.relation_role.as_str().to_owned(), relation);
+        }
+        validate_options(operation, &Value::Object(options).to_string())
     }
 
     pub(crate) fn params(&self) -> &CumlParams {
@@ -199,6 +222,7 @@ fn algorithm_params(
             params.penalty_normalized = options.bool("penalty_normalized")?;
             params.grad_tol = options.f64("grad_tol")?;
             params.change_tol = options.f64("change_tol")?;
+            params.fail_on_nonconvergence = options.bool("fail_on_nonconvergence")?;
             MlAlgorithmParams::LogisticRegression(params)
         },
         CumlOperation::RandomForestClassifier | CumlOperation::RandomForestRegressor => {
@@ -233,6 +257,10 @@ fn algorithm_params(
                 output: options.choice(
                     "output",
                     &[("scores", ForestOutputRequest::Scores), ("class_index", ForestOutputRequest::ClassIndex)],
+                )?,
+                feature_binding: options.choice(
+                    "feature_binding",
+                    &[("name", ForestFeatureBinding::Name), ("position", ForestFeatureBinding::Position)],
                 )?,
             };
             return Ok(CumlParams::ForestPredict { input: relation(0), model });

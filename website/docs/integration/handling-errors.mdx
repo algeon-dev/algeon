@@ -513,10 +513,20 @@ and build side. Only the client message names the column.
 
 ### Non-converged algorithms {/* #algorithm-did-not-converge */}
 
-For `algorithm_did_not_converge`, check `iterations`, `max_iterations` and
-`epsilon`. Raise `max_iterations`, lower `alpha` for Katz centrality
-(below the reciprocal of the largest adjacency eigenvalue), or raise
-`epsilon` for HITS and eigenvector centrality.
+PageRank, personalized PageRank, eigenvector centrality, Katz centrality, HITS
+and logistic regression fail with `algorithm_did_not_converge` when they reach
+their iteration limit. Check `iterations`, `max_iterations` and, for the graph
+functions, `epsilon`.
+
+| Function | Change |
+| --- | --- |
+| PageRank, eigenvector centrality, HITS | Raise `max_iterations` or `epsilon`. |
+| Katz centrality | Lower `alpha` below the reciprocal of the largest adjacency eigenvalue. |
+| Logistic regression | Scale the features, or raise `max_iter`, `grad_tol` or `change_tol`. |
+
+To accept the last iterate, set `fail_on_nonconvergence => false`. Query stats
+then report `converged=false` for a graph function and the strategy label
+`qn_logistic:max_iter` or `qn_softmax:max_iter` for logistic regression.
 
 ### Strict unsupported rejection {/* #strict-unsupported-rejection */}
 

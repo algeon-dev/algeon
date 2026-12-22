@@ -22,6 +22,7 @@ pub cuml::ErrorCode::LabelOutOfRange
 pub cuml::ErrorCode::MemoryResourceUnsupported
 pub cuml::ErrorCode::ModelClosed
 pub cuml::ErrorCode::NativeReleaseFailed
+pub cuml::ErrorCode::NonConvergence
 pub cuml::ErrorCode::NonFiniteInput
 pub cuml::ErrorCode::NullUnexpected
 pub cuml::ErrorCode::OutOfMemory
@@ -43,6 +44,7 @@ pub cuml::ErrorKind::DependencyFailure
 pub cuml::ErrorKind::ExecutionContext
 pub cuml::ErrorKind::InvalidInput
 pub cuml::ErrorKind::InvariantViolation
+pub cuml::ErrorKind::NonConvergence
 pub cuml::ErrorKind::ResourceExhausted
 pub cuml::ErrorKind::Unsupported
 impl core::fmt::Display for cuml::ErrorKind
@@ -222,6 +224,7 @@ pub fn cuml::LogisticRegressionModel::n_features(&self) -> usize
 pub fn cuml::LogisticRegressionModel::predict(&self, &cuml::CumlResources, &cuml::DeviceMatrix<'_>) -> cuml::Result<cuml::ClassPrediction>
 pub struct cuml::LogisticRegressionParams
 pub cuml::LogisticRegressionParams::change_tol: f64
+pub cuml::LogisticRegressionParams::fail_on_nonconvergence: bool
 pub cuml::LogisticRegressionParams::fit_intercept: bool
 pub cuml::LogisticRegressionParams::grad_tol: f64
 pub cuml::LogisticRegressionParams::lbfgs_memory: usize

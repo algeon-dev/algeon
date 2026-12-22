@@ -18,6 +18,7 @@ beneath `root` are followed, and only regular files are accepted.
 | The path names a FIFO, a directory or another special file. | `model_path_rejected`, rejection `not_regular_file` |
 | The file is larger than `max_model_bytes`. | `model_too_large` |
 | nvForest cannot parse the file, or the model is multi-target. | `model_rejected` |
+| The stored feature names are unreadable, repeated, or fewer or more than the features. `feature_binding => 'position'` skips them. | `model_feature_names_rejected` |
 | The lookup keeps racing concurrent renames or mounts under `root`. | `model_path_rejected`, rejection `resolution_retry_exhausted` |
 | Over Flight SQL, the file changes between `GetFlightInfo` and `DoGet`, or between preparing and executing a prepared statement. | `model_changed` |
 
@@ -25,7 +26,8 @@ beneath `root` are followed, and only regular files are accepted.
 - A statement that fails with `model_changed` must be planned again.
 
 Planning reads and binds the model, and `EXPLAIN` shows
-its SHA-256 digest as `model=sha256:<first 12 hex>`. The server reads and
+its SHA-256 digest as `model=sha256:<first 12 hex>`, followed by how
+[feature columns are bound](../ml-inputs.mdx#forest-feature-names). The server reads and
 parses the file synchronously on each planning pass (`GetFlightInfo`, `DoGet`,
 and prepared statement creation). A large model therefore adds its read and
 parse time to the planning latency of every query that names it.

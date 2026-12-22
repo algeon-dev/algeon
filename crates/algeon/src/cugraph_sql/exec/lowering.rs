@@ -15,22 +15,23 @@ use super::{
     BinaryOp, CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_ID_COLUMN, CUGRAPH_EDGE_SOURCE_COLUMN,
     CUGRAPH_EDGE_WEIGHT_COLUMN, CUGRAPH_MASS_COLUMN, CUGRAPH_MOBILITY_COLUMN, CUGRAPH_RADIUS_COLUMN,
     CUGRAPH_VALUE_COLUMN, CUGRAPH_VERTEX_COLUMN, CUGRAPH_X_COLUMN, CUGRAPH_Y_COLUMN, CaseWhen, CugraphAlgorithm,
-    CugraphAlgorithmParams, CugraphAlgorithmSpec, CugraphBetweennessSeeds, CugraphBfsOutputMode, CugraphGpuFrame,
-    CugraphGraphConstructionPolicy, CugraphKCoreDegreeType, CugraphResultPlanOptions, CugraphVertexSelector, DataType,
-    Error, ErrorCode, ExecutionContext, ExecutionPlan, GpuDataFrame, GpuResidentInputMap, GpuResidentSource,
-    GpuResultHandle, GraphAlgorithm, GraphAlgorithmParams, GraphAlgorithmSpec, GraphBetweennessCentralityParams,
-    GraphBfsEndpointPolicy, GraphBfsLeader, GraphBfsParams, GraphConstructionOptions, GraphConstructionPolicy,
-    GraphCoreNumberParams, GraphDegreesAllParams, GraphEcgParams, GraphEdgeBetweennessCentralityParams,
-    GraphEdgeColumnBindings, GraphEigenvectorCentralityParams, GraphExecutionMetrics,
-    GraphForceAtlas2InitialPositionsInput, GraphForceAtlas2Params, GraphForceAtlas2VertexAttributesInput,
-    GraphHitsParams, GraphInDegreesAllParams, GraphKCoreDegreeType, GraphKCoreParams, GraphKatzCentralityParams,
-    GraphLeidenParams, GraphLouvainParams, GraphMstParams, GraphOutDegreesAllParams, GraphPageRankParams,
-    GraphPersonalizedPageRankParams, GraphSccParams, GraphSpectralClusteringParams, GraphSsspParams, GraphSsspSource,
-    GraphTriangleCountAllParams, GraphWccParams, LimitSpec, LiteralValue, NativeExpr, NativeGraphBetweennessSeeds,
-    NativeGraphBfsPredicateInputs, NativeGraphEdgePredicateInput, NativeGraphPageRankPersonalizationInput,
-    NativeGraphPredicateInput, ProjectionOutput, QueryExecutionRequest, QueryOutput, QueryPlanBuilder, Result,
-    SchemaRef, SortExpr, SortSpec, SourceNode, StringVertexMappingNodes, add_logical_mapping_plan,
-    decode_logical_graph_result, execute_query_plan, finalize_graph_query_outcome, graph_uses_logical_mapping, plan,
+    CugraphAlgorithmParams, CugraphAlgorithmSpec, CugraphBetweennessSeeds, CugraphBfsOutputMode, CugraphDuplicateEdges,
+    CugraphGpuFrame, CugraphGraphConstructionPolicy, CugraphKCoreDegreeType, CugraphResultPlanOptions,
+    CugraphVertexSelector, DataType, Error, ErrorCode, ExecutionContext, ExecutionPlan, GpuDataFrame,
+    GpuResidentInputMap, GpuResidentSource, GpuResultHandle, GraphAlgorithm, GraphAlgorithmParams, GraphAlgorithmSpec,
+    GraphBetweennessCentralityParams, GraphBfsEndpointPolicy, GraphBfsLeader, GraphBfsParams, GraphConstructionOptions,
+    GraphConstructionPolicy, GraphCoreNumberParams, GraphDegreesAllParams, GraphDuplicateEdges, GraphEcgParams,
+    GraphEdgeBetweennessCentralityParams, GraphEdgeColumnBindings, GraphEigenvectorCentralityParams,
+    GraphExecutionMetrics, GraphForceAtlas2InitialPositionsInput, GraphForceAtlas2Params,
+    GraphForceAtlas2VertexAttributesInput, GraphHitsParams, GraphInDegreesAllParams, GraphKCoreDegreeType,
+    GraphKCoreParams, GraphKatzCentralityParams, GraphLeidenParams, GraphLouvainParams, GraphMstParams,
+    GraphOutDegreesAllParams, GraphPageRankParams, GraphPersonalizedPageRankParams, GraphSccParams,
+    GraphSpectralClusteringParams, GraphSsspParams, GraphSsspSource, GraphTriangleCountAllParams, GraphWccParams,
+    LimitSpec, LiteralValue, NativeExpr, NativeGraphBetweennessSeeds, NativeGraphBfsPredicateInputs,
+    NativeGraphEdgePredicateInput, NativeGraphPageRankPersonalizationInput, NativeGraphPredicateInput,
+    ProjectionOutput, QueryExecutionRequest, QueryOutput, QueryPlanBuilder, Result, SchemaRef, SortExpr, SortSpec,
+    SourceNode, StringVertexMappingNodes, add_logical_mapping_plan, decode_logical_graph_result, execute_query_plan,
+    finalize_graph_query_outcome, graph_uses_logical_mapping, plan,
 };
 
 /// The graph-fragment definition shared by preflight, plan construction, and
@@ -343,6 +344,12 @@ pub(super) fn bind_predicate_gpu_inputs(
     Ok(())
 }
 
+/// The rule edge normalization applies. Without normalization, the native spec
+/// carries its default and nothing reads it.
+pub(super) fn native_duplicate_edges(spec: &CugraphAlgorithmSpec) -> GraphDuplicateEdges {
+    spec.duplicate_edges().map_or(GraphConstructionOptions::default().duplicate_edges, CugraphDuplicateEdges::to_native)
+}
+
 pub(super) fn native_graph_spec(
     spec: &CugraphAlgorithmSpec,
     edge_normalize_inserted: bool,
@@ -379,6 +386,7 @@ pub(super) fn native_graph_spec(
                     },
                 }
             },
+            duplicate_edges: native_duplicate_edges(spec),
             distinct_edge_pairs,
         },
         params,
@@ -518,6 +526,7 @@ pub(super) fn native_algorithm_params(
             alpha: params.alpha,
             epsilon: params.epsilon,
             max_iterations: params.max_iterations,
+            fail_on_nonconvergence: params.fail_on_nonconvergence,
         }),
         CugraphAlgorithmParams::PersonalizedPageRank(params) => {
             let personalization_input = predicate_ordinals.first().copied().expect("personalization node missing");
@@ -526,6 +535,7 @@ pub(super) fn native_algorithm_params(
                     alpha: params.pagerank.alpha,
                     epsilon: params.pagerank.epsilon,
                     max_iterations: params.pagerank.max_iterations,
+                    fail_on_nonconvergence: params.pagerank.fail_on_nonconvergence,
                 },
                 personalization: NativeGraphPageRankPersonalizationInput::new(
                     personalization_input,
@@ -546,6 +556,7 @@ pub(super) fn native_algorithm_params(
             GraphAlgorithmParams::EigenvectorCentrality(GraphEigenvectorCentralityParams {
                 epsilon: params.epsilon,
                 max_iterations: params.max_iterations,
+                fail_on_nonconvergence: params.fail_on_nonconvergence,
             })
         },
         CugraphAlgorithmParams::KatzCentrality(params) => {
@@ -554,11 +565,13 @@ pub(super) fn native_algorithm_params(
                 beta: params.beta,
                 epsilon: params.epsilon,
                 max_iterations: params.max_iterations,
+                fail_on_nonconvergence: params.fail_on_nonconvergence,
             })
         },
         CugraphAlgorithmParams::Hits(params) => GraphAlgorithmParams::Hits(GraphHitsParams {
             epsilon: params.epsilon,
             max_iterations: params.max_iterations,
+            fail_on_nonconvergence: params.fail_on_nonconvergence,
             normalize: params.normalize,
         }),
         CugraphAlgorithmParams::BetweennessCentrality(params) => {
@@ -783,6 +796,7 @@ mod tests {
                 directed: true,
                 renumber: true,
                 construction_policy: CugraphGraphConstructionPolicy::RawLibcugraph,
+                ..Default::default()
             },
             output_schema: result_schema_for_params(CugraphAlgorithm::Bfs, &params),
             params,

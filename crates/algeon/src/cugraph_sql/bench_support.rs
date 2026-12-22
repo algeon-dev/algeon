@@ -202,7 +202,8 @@ pub async fn run_pagerank_filter_sort_limit_acceptance(before_collect: impl FnOn
     let df = ctx
         .sql(
             "SELECT vertex, value \
-             FROM cugraph_pagerank(edges => (SELECT src, dst, weight FROM graph_edges)) \
+             FROM cugraph_pagerank(edges => (SELECT src, dst, weight FROM graph_edges), \
+                                   duplicate_edges => 'last') \
              WHERE value > 0 \
              ORDER BY value DESC, vertex ASC \
              LIMIT 3",

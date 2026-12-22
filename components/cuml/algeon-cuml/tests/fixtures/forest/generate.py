@@ -305,6 +305,45 @@ def build_lgb_regression_double():
 # Fixture 5: xgb_multiclass_tie (handcrafted)
 
 
+FEATURE_NAMES = ["amount", "Country", "age_days", "visits"]
+
+
+def build_named_features():
+    """The boosters of xgb_binary_logistic and lgb_regression_double, retrained
+    on the same data with feature names, so their CSV files apply unchanged.
+    """
+    rng = np.random.default_rng(101)
+    X = rng.uniform(-3.0, 3.0, size=(200, 4)).astype(np.float32)
+    logit = 1.5 * X[:, 0] - 2.0 * X[:, 1] + 0.5 * X[:, 2] * X[:, 3]
+    y = (rng.random(200) < 1.0 / (1.0 + np.exp(-logit))).astype(np.int32)
+    params = dict(XGB_BASE_PARAMS, objective="binary:logistic", max_depth=3, eta=0.3)
+    xgb_bst = xgb.train(params, xgb.DMatrix(X, label=y, feature_names=FEATURE_NAMES), num_boost_round=4)
+
+    rng = np.random.default_rng(301)
+    X = rng.uniform(-3.0, 3.0, size=(200, 4)).astype(np.float64)
+    y = (2.0 * X[:, 0] - X[:, 1] + 0.5 * X[:, 2] * X[:, 3]) + rng.normal(scale=0.1, size=200)
+    params = {"objective": "regression", "num_leaves": 8, "max_depth": 3, "min_data_in_leaf": 5, "verbosity": -1}
+    lgb_bst = lgb.train(params, lgb.Dataset(X, label=y, feature_name=FEATURE_NAMES), num_boost_round=4)
+
+    rows = []
+    for name, suffix, fmt, bst, source in [
+        ("xgb_named_features", "json", "xgboost_json", xgb_bst, "xgb_binary_logistic"),
+        ("xgb_named_features_ubj", "ubj", "xgboost_ubjson", xgb_bst, "xgb_binary_logistic"),
+        ("lgb_named_features", "txt", "lightgbm", lgb_bst, "lgb_regression_double"),
+    ]:
+        model_path = HERE / f"{name}.{suffix}"
+        bst.save_model(str(model_path))
+        record(model_path)
+        X_in = np.loadtxt(HERE / f"{source}.input.csv", delimiter=",", dtype=np.float32)
+        expected = np.loadtxt(HERE / f"{source}.expected.csv")
+        actual = bst.predict(xgb.DMatrix(X_in, feature_names=FEATURE_NAMES)) if fmt != "lightgbm" else bst.predict(X_in)
+        print(f"{name}:")
+        assert_close(name, expected, actual)
+        notes = f"{source} retrained with feature names; reuses {source}.input.csv/.expected.csv/.gtil.csv"
+        rows.append((name, model_path.name, fmt, 16, 4, 1, notes))
+    return rows
+
+
 def _leaf_only_tree(value, tree_id):
     return {
         "base_weights": [value],
@@ -573,6 +612,7 @@ def main():
     manifest_rows.append(build_xgb_multiclass_softprob_ubj(softprob_bst, X_mc_in))
 
     manifest_rows.append(build_lgb_regression_double())
+    manifest_rows.extend(build_named_features())
     manifest_rows.append(build_xgb_multiclass_tie())
     manifest_rows.append(build_lgb_threshold_boundary())
     manifest_rows.append(build_xgb_multi_target())

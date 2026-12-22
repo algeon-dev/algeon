@@ -30,7 +30,7 @@ use crate::{
     error::{QueryError, Result},
     ml_validation::validate_ml_algorithm_node,
     plan::{
-        AggregateNode, EdgeNormalizeNode, EdgeWeightCombiner, GraphAlgorithmNode, GraphAlgorithmParams,
+        AggregateNode, EdgeNormalizeNode, GraphAlgorithmNode, GraphAlgorithmParams, GraphDuplicateEdges,
         GraphVertexPairInput, SortNode, graph_result_schema_for_vertex_type,
     },
     validation::{PlanColumns, algorithm_input, check_node},
@@ -123,8 +123,7 @@ pub(super) fn node_operator(kind: &PlanNode) -> NodeOperator {
         PlanNode::Unnest(unnest) => NodeOperator::Unnest { keep_empty_lists: unnest.keep_empty_lists },
         PlanNode::EdgeNormalize(node) => NodeOperator::EdgeNormalize {
             add_reverse: node.spec.add_reverse,
-            dedup: node.spec.dedup,
-            weight_combiner: node.spec.weight_combiner,
+            duplicate_edges: node.spec.duplicate_edges,
         },
         PlanNode::GraphAlgorithm(graph) => NodeOperator::GraphAlgorithm { algorithm: graph.spec.algorithm },
         PlanNode::VectorAlgorithm(vector) => NodeOperator::VectorAlgorithm { algorithm: vector.spec.algorithm },
@@ -746,15 +745,18 @@ fn edge_normalize_node_executable_decision(
         }
     }
 
-    if matches!(
-        edge_normalize.spec.weight_combiner,
-        EdgeWeightCombiner::MinWeight | EdgeWeightCombiner::KeepLastInputOrder
-    ) && edge_normalize.spec.edge_columns.weight.is_none()
-    {
-        return CapabilityDecision::rejected(
-            Reason::UnsupportedEdgeNormalizeNodeCapability(UnsupportedPart::Operator),
-            [("node_id", node_id.to_string()), ("rule", "weight_combiner_without_weight_column".to_string())],
-        );
+    if edge_normalize.spec.duplicate_edges == GraphDuplicateEdges::Sum {
+        let rule = match (&edge_normalize.spec.edge_columns.weight, &edge_normalize.spec.edge_columns.edge_id) {
+            (None, _) => Some("duplicate_edge_sum_without_weight_column"),
+            (Some(_), Some(_)) => Some("duplicate_edge_sum_with_edge_id_column"),
+            (Some(_), None) => None,
+        };
+        if let Some(rule) = rule {
+            return CapabilityDecision::rejected(
+                Reason::UnsupportedEdgeNormalizeNodeCapability(UnsupportedPart::Operator),
+                [("node_id", node_id.to_string()), ("rule", rule.to_string())],
+            );
+        }
     }
 
     if let Some(weight_col) = edge_normalize.spec.edge_columns.weight.as_deref() {

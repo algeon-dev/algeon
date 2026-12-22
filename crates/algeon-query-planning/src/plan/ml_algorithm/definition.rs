@@ -399,6 +399,12 @@ const LOGISTIC_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::NonnegativeNumber { default: 1e-5 },
         description: "QN objective change tolerance.",
     },
+    GpuOptionDefinition {
+        name: "fail_on_nonconvergence",
+        required: false,
+        kind: GpuOptionKind::Boolean { default: Some(true) },
+        description: "Fail the query when the fit reaches max_iter; false scores with the last iterate.",
+    },
 ];
 const RF_CLASSIFIER_FIELDS: &[GpuOutputFieldDefinition] = &[
     PREDICTION_FIELDS[0],
@@ -533,7 +539,7 @@ const RF_LIMITATIONS: &[&str] = &[
 ];
 const LOGISTIC_LIMITATIONS: &[&str] = &[
     "Training labels must be Int32 contiguous classes 0..C-1 and must not be null; predict must omit label and match the feature dimension.",
-    "Binary labels use logistic loss; three or more classes use softmax. Reaching max_iter is not an error.",
+    "Binary labels use logistic loss; three or more classes use softmax. A fit that reaches max_iter fails unless fail_on_nonconvergence is false. The solver does not report why it stopped, so a fit that meets a tolerance in its last allowed iteration also counts as not converged.",
     "probability covers only the predicted class; per-class probabilities are not returned. Class weights are not exposed, so threshold probability to trade precision for recall.",
     "The model is query-local. An empty predict relation returns an empty result without a native call.",
     "Coefficients and scores can differ slightly between runs, because the loss reduction accumulates with floating-point atomics; there is no seed option.",
@@ -614,6 +620,7 @@ const OUTPUT_FIELDS: &[GpuOutputFieldDefinition] = &[
 ];
 const FOREST_MODEL_FORMATS: &[&str] = &["xgboost_json", "xgboost_ubjson", "xgboost_legacy", "lightgbm", "treelite"];
 const FOREST_OUTPUTS: &[&str] = &["scores", "class_index"];
+const FOREST_FEATURE_BINDINGS: &[&str] = &["name", "position"];
 const FOREST_OPTIONS: &[GpuOptionDefinition] = &[
     COMMON_OPTIONS[0],
     GpuOptionDefinition {
@@ -633,6 +640,12 @@ const FOREST_OPTIONS: &[GpuOptionDefinition] = &[
         required: false,
         kind: GpuOptionKind::Enum { values: FOREST_OUTPUTS, default: Some("scores") },
         description: "Return the model's postprocessed scores, or the index of the largest class score.",
+    },
+    GpuOptionDefinition {
+        name: "feature_binding",
+        required: false,
+        kind: GpuOptionKind::Enum { values: FOREST_FEATURE_BINDINGS, default: Some("name") },
+        description: "How feature columns map to model features. 'name' matches the feature names stored in the model file and ignores column order; 'position' uses column order. A list column and a model without stored names always use position.",
     },
 ];
 const FOREST_FIELDS: &[GpuOutputFieldDefinition] = &[
@@ -656,6 +669,7 @@ const FOREST_FIELDS: &[GpuOutputFieldDefinition] = &[
 const FOREST_LIMITATIONS: &[&str] = &[
     "Scores pretrained XGBoost (JSON, UBJSON, legacy binary), LightGBM text, and Treelite checkpoint forests with nvForest. Multi-target models are rejected at planning.",
     "Features must be Float32 without null values and match the model feature count. Forests with double-precision thresholds widen the features to Float64 on the device.",
+    "XGBoost JSON, XGBoost UBJSON, and LightGBM files store feature names; the input must then have exactly those columns, matched case-sensitively, and a missing or extra column is rejected at planning. XGBoost legacy binary and Treelite files store none, and LightGBM's generated Column_0, Column_1, ... count as none.",
     "output => 'class_index' requires a model with at least two outputs and resolves ties to the lowest class index.",
     "model resolves under the server-configured models root, and files above max_model_bytes are rejected. The model is read and imported each time a query is planned; there is no model cache.",
 ];

@@ -1092,8 +1092,10 @@ async fn cugraph_sql_planning_skips_edge_normalize_for_precanonicalized_edge_vie
     let weighted_plan = weighted_df.create_physical_plan().await.unwrap();
     let weighted_display = displayable(weighted_plan.as_ref()).indent(false).to_string();
     assert!(
-        weighted_display.contains("edge_normalize_inserted=true"),
-        "weighted MIN(weight) aggregate must not prove Python cuGraph keep-last duplicate semantics:\n{weighted_display}"
+        weighted_display.contains("edge_normalize_inserted=true")
+            && weighted_display.contains("duplicate_edges=error")
+            && weighted_display.contains("distinct_edge_pairs=true"),
+        "GROUP BY src,dst proves distinct pairs, and a weighted graph still drops rows with a null weight:\n{weighted_display}"
     );
 
     let grouped_by_extra_df = ctx

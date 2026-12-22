@@ -17,39 +17,39 @@ fn packing(source_low: i64, destination_low: i64, destination_bits: u32) -> Opti
 }
 
 /// MerRec's shape: user ids offset by `10^10` span 26 bits and item ids 28
-/// bits. Their union spans 34 bits, but each column packs from its own
-/// minimum when the rows hold no reversed rows: directed input, or disjoint
-/// undirected input whose reversed rows are appended after deduplication.
+/// bits. Their union spans 34 bits, but each column packs from its own minimum
+/// when it keeps its endpoint: in a directed graph, and in an undirected graph
+/// whose disjoint ranges hold each edge in one direction.
 #[test]
 fn far_apart_ranges_pack_each_column_from_its_own_minimum() {
     let users = (10_000_000_000, 10_000_000_000 + (1 << 26) - 1);
     let items = (0, (1 << 28) - 1);
-    let per_column = EdgeNormalization::DeduplicateInput(packing(users.0, items.0, 28));
+    let per_column = EdgeNormalization::ResolvePairs(packing(users.0, items.0, 28));
     assert_eq!(choose(true, false, users, items), per_column);
     assert_eq!(choose(false, false, users, items), per_column);
     assert_eq!(choose(false, true, users, items), EdgeNormalization::AppendReverse);
 }
 
-/// Disjoint undirected ranges too wide for one key still deduplicate only the
-/// input rows, on the endpoint columns.
+/// Disjoint undirected ranges too wide for one key resolve duplicates on the
+/// endpoint columns, without ordering the endpoints.
 #[test]
-fn disjoint_undirected_ranges_deduplicate_the_input_rows_without_a_key() {
+fn disjoint_undirected_ranges_resolve_the_input_pairs_without_a_key() {
     let source = (i64::MIN, i64::MIN + (1 << 40));
     let destination = (i64::MAX - (1 << 31), i64::MAX);
-    assert_eq!(choose(false, false, source, destination), EdgeNormalization::DeduplicateInput(None));
+    assert_eq!(choose(false, false, source, destination), EdgeNormalization::ResolvePairs(None));
 }
 
-/// Reversed rows put destination values in the source column, so ranges that
-/// overlap, even in one value, pack both fields over their union.
+/// Either column can supply the smaller endpoint, so ranges that overlap, even
+/// in one value, pack both fields over their union.
 #[test]
 fn overlapping_undirected_ranges_pack_both_fields_over_the_union() {
     let source = (0, 5);
     assert_eq!(
         choose(false, false, source, (5, (1 << 32) - 1)),
-        EdgeNormalization::DeduplicateExpanded(packing(0, 0, 32))
+        EdgeNormalization::ResolveUnorderedPairs(packing(0, 0, 32))
     );
-    assert_eq!(choose(false, false, source, (5, 1 << 32)), EdgeNormalization::DeduplicateExpanded(None));
-    assert_eq!(choose(true, false, source, (5, 1 << 32)), EdgeNormalization::DeduplicateInput(packing(0, 5, 32)));
+    assert_eq!(choose(false, false, source, (5, 1 << 32)), EdgeNormalization::ResolveUnorderedPairs(None));
+    assert_eq!(choose(true, false, source, (5, 1 << 32)), EdgeNormalization::ResolvePairs(packing(0, 5, 32)));
 }
 
 /// The field widths sum to at most 64 bits. A single value takes 0 bits. The
@@ -60,16 +60,13 @@ fn field_widths_pack_up_to_64_bits_with_a_destination_below_64() {
     let forty_bits = (1 << 50, (1 << 50) + (1 << 40) - 1);
     assert_eq!(
         choose(true, false, forty_bits, (0, (1 << 24) - 1)),
-        EdgeNormalization::DeduplicateInput(packing(1 << 50, 0, 24))
+        EdgeNormalization::ResolvePairs(packing(1 << 50, 0, 24))
     );
-    assert_eq!(choose(true, false, forty_bits, (0, 1 << 24)), EdgeNormalization::DeduplicateInput(None));
+    assert_eq!(choose(true, false, forty_bits, (0, 1 << 24)), EdgeNormalization::ResolvePairs(None));
     assert_eq!(
         choose(true, false, (i64::MIN, i64::MAX), (3, 3)),
-        EdgeNormalization::DeduplicateInput(packing(i64::MIN, 3, 0))
+        EdgeNormalization::ResolvePairs(packing(i64::MIN, 3, 0))
     );
-    assert_eq!(
-        choose(true, false, (7, 7), (i64::MIN, -1)),
-        EdgeNormalization::DeduplicateInput(packing(7, i64::MIN, 63))
-    );
-    assert_eq!(choose(true, false, (7, 7), (i64::MIN, i64::MAX)), EdgeNormalization::DeduplicateInput(None));
+    assert_eq!(choose(true, false, (7, 7), (i64::MIN, -1)), EdgeNormalization::ResolvePairs(packing(7, i64::MIN, 63)));
+    assert_eq!(choose(true, false, (7, 7), (i64::MIN, i64::MAX)), EdgeNormalization::ResolvePairs(None));
 }
