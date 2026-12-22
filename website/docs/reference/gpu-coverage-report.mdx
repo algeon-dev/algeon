@@ -87,7 +87,7 @@ contains `kind`, `text` and the fields below.
 | `column_type` | A column whose Arrow type is not native. | `column`, `data_type`, `role` |
 | `ordering` | The declared output ordering, or the input ordering a window needs, that the native plan cannot reproduce. | `required_by`, `ordering` |
 | `source` | A Parquet scan the native source contract cannot read. The candidate's `native_source_*` reason names the feature. | `object_store_url`, `object_count` |
-| `compiled_contract` | A rule of the compiled pipeline or plan validation contract, when no operator or expression is the cause. | `reason`, `boundary` |
+| `compiled_contract` | A rule of the compiled pipeline or plan validation contract, when no operator or expression is the cause. | `reason`, `boundary`, and `rule` when the reason covers several rules |
 
 - An `aggregate_function` defect is the function itself, `DISTINCT`,
   `ORDER BY`, `IGNORE NULLS`, a `FILTER` that differs between stages, an

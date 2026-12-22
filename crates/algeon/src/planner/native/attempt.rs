@@ -864,13 +864,15 @@ mod tests {
             &execution_config,
         )
         .unwrap();
-        let [CandidateOutcome::NotSupported { capability_reason, .. }] = attempt.report.outcomes() else {
+        let [CandidateOutcome::NotSupported { capability_reason, detail, .. }] = attempt.report.outcomes() else {
             panic!("the candidate is not supported: {:?}", attempt.report.outcomes());
         };
 
         let error =
             final_plan_requirement_error(plan.as_ref(), FinalPlanDisposition::DataFusion, Some(&attempt.report));
 
+        let blocking = detail.blocking().expect("the refusal names a subject");
+        assert!(blocking.text().contains("`regexp_replace_replacement_must_not_be_empty`"), "{}", blocking.text());
         assert_eq!(error.fact_value("reason"), Some(capability_reason.code()));
         assert_eq!(error.fact_value("rule"), Some("regexp_replace_replacement_must_not_be_empty"));
         assert_eq!(error.fact_value("fact_collision_keys"), None);

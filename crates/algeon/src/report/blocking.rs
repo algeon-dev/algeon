@@ -192,10 +192,15 @@ impl NotSupportedDetail {
         self.admission.as_ref().map(|admission| {
             let reason = admission.reason.as_str();
             let boundary = admission.boundary();
+            let mut fields = vec![("reason", reason.to_string()), ("boundary", boundary.to_string())];
+            // One reason covers many local rules, and only the rule tells the
+            // caller what to change.
+            let rule = admission.facts.get("rule").map_or(reason, String::as_str);
+            fields.extend(admission.facts.get("rule").map(|rule| ("rule", rule.clone())));
             Blocking::new(
                 "compiled_contract",
-                format!("compiled contract rule `{reason}` at the {boundary} boundary"),
-                vec![("reason", reason.to_string()), ("boundary", boundary.to_string())],
+                format!("compiled contract rule `{rule}` at the {boundary} boundary"),
+                fields,
             )
         })
     }
