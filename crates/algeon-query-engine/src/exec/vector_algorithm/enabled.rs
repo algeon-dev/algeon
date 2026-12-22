@@ -35,8 +35,8 @@ use crate::exec::{
     ExecutionContext, GpuDataFrame, NodeId, QueryError, QueryErrorCode, Result, cudf_interop_query_error,
     cudf_query_error, cuvs_query_error,
     dense_relation::{
-        DenseRelationInputs, RelationColumns, VECTOR_OPERATIONS, checked_output_rows, list_export_error,
-        locate_non_finite_input, matrix_bytes_for, pack_dense_relation_for, relation_dimension,
+        DenseRelationInputs, FeatureRule, RelationColumns, VECTOR_OPERATIONS, checked_output_rows, list_export_error,
+        locate_rejected_input, matrix_bytes_for, pack_dense_relation_for, relation_dimension,
         relation_element_type_for, relation_input_for, require_null_free_relation, size_overflow_for,
     },
     invalid_node_reference,
@@ -125,6 +125,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
             input: binding.input,
             row_id: &binding.row_id,
             vector: &binding.vector,
+            feature_rule: FeatureRule::Finite,
             label: None,
         })
     };
@@ -428,9 +429,10 @@ pub(in crate::exec) fn execute_vector_algorithm(
         }
     }
     result.map_err(|error| {
-        locate_non_finite_input(
+        locate_rejected_input(
             &VECTOR_OPERATIONS,
             resources.runtime(),
+            plan,
             inputs,
             node_id,
             node.spec.algorithm.as_str(),

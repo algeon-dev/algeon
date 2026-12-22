@@ -53,7 +53,7 @@ class RuntimeSummaryTests(unittest.TestCase):
         begin = self.event("plan", 1, 100, "started", "ml_native")
         finish = self.event("plan", 1, 200, "finished", "ml_native")
         for event in (begin, finish):
-            event["data"]["payload"]["strategy_label"] = "forest_import:model:float32"
+            event["data"]["payload"]["strategy_label"] = "forest_import:model:single:cache_miss"
         summary = self.summary([begin, finish])
         self.assertEqual(summary["stages"]["ml_native:forest_import"]["invocations"], 1)
         self.assertIsNone(summary["native_host_span_union_s"])

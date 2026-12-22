@@ -1,6 +1,7 @@
 use std::{any::Any, sync::Arc};
 
 use datafusion::{catalog::Session, common::DataFusionError};
+use query_planning::plan::CumlFeatureConversion;
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -198,7 +199,20 @@ fn descriptor_for_operation(
     let operation = descriptor.operation;
     let supervised = descriptor.relation_roles.contains(&MlRelationRole::Training);
     let elements = descriptor.vector_element_support.iter().map(|element| element.as_str()).collect::<Vec<_>>();
-    let element_types = elements.join(" or ");
+    let (element_types, null_values, wide_nulls, list_nulls) = match descriptor.feature_conversion {
+        CumlFeatureConversion::Uniform => (
+            elements.join(" or "),
+            NULL_VALUES_CONTRACT,
+            "A nullable field type is accepted and a null value fails the query.",
+            "Nullable field and element types are accepted and a null row or element fails the query.",
+        ),
+        CumlFeatureConversion::PerColumn => (
+            elements.join(", "),
+            "scored_as_missing",
+            "Columns can have different types. A null or NaN value is missing and takes the branch the model stores for missing values.",
+            "A null or NaN element is missing and takes the branch the model stores for missing values. A null row fails the query.",
+        ),
+    };
     let features = if supervised { "Every non-id, non-label field" } else { "Every non-id field" };
     let list_field = if supervised { "The only non-id, non-label field" } else { "The only non-id field" };
     let dimension_order = if operation == CumlOperation::ForestPredict {
@@ -209,10 +223,10 @@ fn descriptor_for_operation(
     let relation_roles = descriptor.relation_roles.iter().map(|role| {
         let mut fields = json!({
             "id": {"required": true, "null_values": NULL_VALUES_CONTRACT, "data_types": ["Int32", "Int64", "Utf8", "LargeUtf8", "Utf8View"]},
-            "features": {"null_values": NULL_VALUES_CONTRACT, "element_types": elements,
+            "features": {"null_values": null_values, "element_types": elements,
                 "one_of": [
-                    {"shape": "wide", "rule": format!("{features} is a {element_types} feature; {dimension_order}. A nullable field type is accepted and a null value fails the query.")},
-                    {"shape": "list", "rule": format!("{list_field} is a FixedSizeList, List, or LargeList of {element_types} elements, under any name. Nullable field and element types are accepted and a null row or element fails the query.")}
+                    {"shape": "wide", "rule": format!("{features} is a {element_types} feature; {dimension_order}. {wide_nulls}")},
+                    {"shape": "list", "rule": format!("{list_field} is a FixedSizeList, List, or LargeList of {element_types} elements, under any name. {list_nulls}")}
                 ]},
         });
         if supervised {

@@ -877,6 +877,7 @@ impl CuvsOperationDescriptor {
                 option.kind,
                 &dense_relation_binding_schema(
                     &self.vector_element_support.iter().map(|support| support.element).collect::<Vec<_>>(),
+                    false,
                 ),
             );
             schema["description"] = Value::String(option.description.to_string());
@@ -912,7 +913,10 @@ impl CuvsOperationDescriptor {
 fn option_schema(kind: GpuOptionKind, element_support: &[CuvsVectorElementSupport]) -> Value {
     gpu_option_schema(
         kind,
-        &dense_relation_binding_schema(&element_support.iter().map(|support| support.element).collect::<Vec<_>>()),
+        &dense_relation_binding_schema(
+            &element_support.iter().map(|support| support.element).collect::<Vec<_>>(),
+            false,
+        ),
     )
 }
 

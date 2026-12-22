@@ -26,12 +26,12 @@ mod enabled {
     use query_planning::{
         error::{QueryError, QueryErrorCode},
         plan::{
-            MlAlgorithm, MlAlgorithmParams, MlAlgorithmSpec, MlForestModelFacts, MlForestModelFormat,
-            MlForestModelSnapshot, MlForestOutputContract, MlForestPrecision, MlForestPredictParams, MlHdbscanParams,
-            MlLogisticRegressionParams, MlRandomForestParams, MlRelationBinding, MlTsvdParams, MlUmapInit,
-            MlUmapParams, QueryPlan, QueryPlanBuilder, VectorRowIdBinding, ml_classification_output_schema,
-            ml_embedding_output_schema, ml_forest_output_schema, ml_hdbscan_output_schema, ml_regression_output_schema,
-            vector_pca_output_schema,
+            MlAlgorithm, MlAlgorithmParams, MlAlgorithmSpec, MlForestModelCacheOutcome, MlForestModelDigest,
+            MlForestModelFacts, MlForestModelFormat, MlForestModelSnapshot, MlForestOutputContract, MlForestPrecision,
+            MlForestPredictParams, MlHdbscanParams, MlLogisticRegressionParams, MlRandomForestParams,
+            MlRelationBinding, MlTsvdParams, MlUmapInit, MlUmapParams, QueryPlan, QueryPlanBuilder, VectorRowIdBinding,
+            ml_classification_output_schema, ml_embedding_output_schema, ml_forest_output_schema,
+            ml_hdbscan_output_schema, ml_regression_output_schema, vector_pca_output_schema,
         },
         source::{GpuResidentSource, SourceNode},
     };
@@ -512,8 +512,8 @@ mod enabled {
                 umap_embedding_is_finite_and_observation_is_row_major,
             ),
             (
-                "ml_algorithm_execution::enabled::double_forest_widens_features_and_matches_the_reference",
-                double_forest_widens_features_and_matches_the_reference,
+                "ml_algorithm_execution::enabled::double_forest_scores_at_its_own_precision_and_matches_the_reference",
+                double_forest_scores_at_its_own_precision_and_matches_the_reference,
             ),
             (
                 "ml_algorithm_execution::enabled::forest_predict_scores_fixture_models_after_one_import_stage",
@@ -974,7 +974,15 @@ mod enabled {
                 ForestPrecision::Double => MlForestPrecision::Double,
             },
         };
-        MlForestModelSnapshot::new(&bytes, checkpoint, format, facts, contract).unwrap()
+        MlForestModelSnapshot::new(
+            MlForestModelDigest::of(&bytes),
+            checkpoint.into(),
+            format,
+            facts,
+            contract,
+            MlForestModelCacheOutcome::Miss,
+        )
+        .unwrap()
     }
 
     /// Scores `rows` with `model` and asserts the attempt domain holds no
@@ -1106,7 +1114,7 @@ mod enabled {
         assert_eq!(
             forest_stages(&observation),
             [
-                (RuntimeOperatorStageKind::MlNative, Some(format!("forest_import:{digest}:single")), None),
+                (RuntimeOperatorStageKind::MlNative, Some(format!("forest_import:{digest}:single:cache_miss")), None),
                 (RuntimeOperatorStageKind::MlPack, None, Some(0)),
                 (RuntimeOperatorStageKind::MlNative, Some(format!("forest_predict:{digest}")), Some(0)),
                 (RuntimeOperatorStageKind::MlAssemble, None, None),
@@ -1161,9 +1169,17 @@ mod enabled {
         }
     }
 
-    fn double_forest_widens_features_and_matches_the_reference() {
-        let snapshot =
-            forest_snapshot("lgb_regression_double.txt", MlForestModelFormat::LightGbm, ForestOutput::Scores);
+    fn double_forest_scores_at_its_own_precision_and_matches_the_reference() {
+        let parsed = forest_snapshot("lgb_regression_double.txt", MlForestModelFormat::LightGbm, ForestOutput::Scores);
+        let snapshot = MlForestModelSnapshot::new(
+            parsed.digest(),
+            parsed.checkpoint().into(),
+            parsed.format(),
+            parsed.facts(),
+            parsed.output(),
+            MlForestModelCacheOutcome::Hit,
+        )
+        .unwrap();
         assert_eq!(snapshot.precision(), MlForestPrecision::Double);
         let digest = snapshot.digest().short_hex();
         let (result, observation) = execute_forest(snapshot, &forest_csv::<f32>("lgb_regression_double.input.csv"));
@@ -1173,7 +1189,7 @@ mod enabled {
             expected.iter().map(|row| row[0]),
             "double regression",
         );
-        assert_eq!(forest_stages(&observation)[0].1, Some(format!("forest_import:{digest}:double")));
+        assert_eq!(forest_stages(&observation)[0].1, Some(format!("forest_import:{digest}:double:cache_hit")));
 
         // A Float32 copy of this model's threshold equals 1.0 and flips the branch for input 1.0.
         let snapshot =
@@ -1243,11 +1259,12 @@ mod enabled {
         let planned =
             forest_snapshot("xgb_binary_logistic.json", MlForestModelFormat::XgboostJson, ForestOutput::Scores);
         let tampered = MlForestModelSnapshot::new(
-            &forest_fixture("xgb_binary_logistic.json"),
-            planned.checkpoint().to_vec(),
+            planned.digest(),
+            planned.checkpoint().into(),
             planned.format(),
             MlForestModelFacts { num_trees: planned.facts().num_trees + 1, ..planned.facts() },
             planned.output(),
+            planned.cache_outcome(),
         )
         .unwrap();
         let (result, observation) = execute_forest(tampered, &forest_csv::<f32>("xgb_binary_logistic.input.csv"));

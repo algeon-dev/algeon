@@ -55,8 +55,20 @@ pub enum VectorElementType {
     Float64,
     /// Signed 8-bit vector elements.
     Int8,
+    /// Signed 16-bit vector elements.
+    Int16,
+    /// Signed 32-bit vector elements.
+    Int32,
+    /// Signed 64-bit vector elements.
+    Int64,
     /// Unsigned 8-bit vector elements.
     UInt8,
+    /// Unsigned 16-bit vector elements.
+    UInt16,
+    /// Unsigned 32-bit vector elements.
+    UInt32,
+    /// Unsigned 64-bit vector elements.
+    UInt64,
 }
 
 impl VectorElementType {
@@ -66,7 +78,13 @@ impl VectorElementType {
             DataType::Float32 => Some(Self::Float32),
             DataType::Float64 => Some(Self::Float64),
             DataType::Int8 => Some(Self::Int8),
+            DataType::Int16 => Some(Self::Int16),
+            DataType::Int32 => Some(Self::Int32),
+            DataType::Int64 => Some(Self::Int64),
             DataType::UInt8 => Some(Self::UInt8),
+            DataType::UInt16 => Some(Self::UInt16),
+            DataType::UInt32 => Some(Self::UInt32),
+            DataType::UInt64 => Some(Self::UInt64),
             _ => None,
         }
     }
@@ -77,7 +95,13 @@ impl VectorElementType {
             Self::Float32 => "Float32",
             Self::Float64 => "Float64",
             Self::Int8 => "Int8",
+            Self::Int16 => "Int16",
+            Self::Int32 => "Int32",
+            Self::Int64 => "Int64",
             Self::UInt8 => "UInt8",
+            Self::UInt16 => "UInt16",
+            Self::UInt32 => "UInt32",
+            Self::UInt64 => "UInt64",
         }
     }
 }
@@ -298,7 +322,14 @@ impl GpuOptionValidationError {
     }
 }
 
-pub(crate) fn dense_relation_binding_schema(elements: &[VectorElementType]) -> Value {
+/// `missing_features` states that a null feature value is a missing value
+/// rather than an input error.
+pub(crate) fn dense_relation_binding_schema(elements: &[VectorElementType], missing_features: bool) -> Value {
+    let (column_nulls, list_nulls) = if missing_features {
+        ("; a null is a missing value", " without null rows; a null element is a missing value")
+    } else {
+        (" without null values", " without null rows or null elements")
+    };
     let elements_label = elements.iter().map(|element| element.as_str()).collect::<Vec<_>>().join(", ");
     let list_types = elements
         .iter()
@@ -320,10 +351,10 @@ pub(crate) fn dense_relation_binding_schema(elements: &[VectorElementType]) -> V
             "vector": {"description": "Choose exactly one dense-vector binding shape.", "oneOf": [
                 {"type": "object", "additionalProperties": false, "required": ["columns"], "properties": {
                     "columns": {"type": "array", "minItems": 1, "uniqueItems": true,
-                        "description": format!("Ordered, unique {elements_label} feature columns without null values; order defines vector dimensions."),
+                        "description": format!("Ordered, unique {elements_label} feature columns{column_nulls}; order defines vector dimensions."),
                         "items": {"type": "string", "minLength": 1}}}},
                 {"type": "object", "additionalProperties": false, "required": ["column"], "properties": {
-                    "column": {"type": "string", "minLength": 1, "description": format!("One {list_types} column without null rows or null elements.")}}}
+                    "column": {"type": "string", "minLength": 1, "description": format!("One {list_types} column{list_nulls}.")}}}
             ]}
         }
     })

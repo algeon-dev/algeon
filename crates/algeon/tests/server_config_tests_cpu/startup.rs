@@ -10,6 +10,7 @@ fn derived_environment_overrides_reach_leaves_in_every_section() {
         ("ALGEON_SERVER_CUGRAPH_MAX_OUTPUT_STAGING_BYTES", "4096".to_string()),
         ("ALGEON_SERVER_MODELS_ROOT", models.path().to_string_lossy().into_owned()),
         ("ALGEON_SERVER_MODELS_MAX_MODEL_BYTES", "8192".to_string()),
+        ("ALGEON_SERVER_MODELS_CACHE_LIMIT_BYTES", "0".to_string()),
         // A blank value counts as unset.
         ("ALGEON_SERVER_BIND", " ".to_string()),
     ]);
@@ -21,6 +22,7 @@ fn derived_environment_overrides_reach_leaves_in_every_section() {
     assert_eq!(config.observability.sealed_ttl, Duration::from_secs(60));
     assert_eq!(config.cugraph.as_ref().unwrap().host_boundary_config.max_output_staging_bytes(), 4096);
     assert_eq!(config.models.as_ref().unwrap().max_model_bytes, 8192);
+    assert_eq!(config.models.as_ref().unwrap().cache_limit_bytes, 0);
     assert_eq!(config.bind_addr.to_string(), "127.0.0.1:50051");
     assert_eq!(
         loaded.source("models.max_model_bytes"),

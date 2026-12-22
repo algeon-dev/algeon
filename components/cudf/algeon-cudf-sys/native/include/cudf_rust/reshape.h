@@ -48,6 +48,19 @@ cudf_status_t cudf_pack_borrowed_matrix_ex(void const* input,
                                            cudf_exec_options_t const* options,
                                            cudf_column_handle* out);
 
+/// Pack equal-length numeric columns into one row-major FLOAT32 or FLOAT64
+/// matrix, writing NaN for each null.
+///
+/// Each column converts to `element` while it is written into the output, so
+/// the inputs can have different types and the returned column is the only
+/// allocation. All work uses the explicit stream and memory resource carried
+/// by `options`.
+cudf_status_t cudf_pack_columns_nulls_as_nan_ex(cudf_column_view_handle const* columns,
+                                                int32_t num_columns,
+                                                int32_t element,
+                                                cudf_exec_options_t const* options,
+                                                cudf_column_handle* out);
+
 #ifdef __cplusplus
 }
 #endif

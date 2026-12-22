@@ -122,10 +122,12 @@ path. `gpu_describe_function('<udtf>')` returns the contract and
 ### cuML feature relations
 
 - Features are `Float32` or `Float64`, as wide columns or one list column
-  under any name: a `FixedSizeList`, or a uniform `List` or `LargeList`. Every
-  UDTF except `cuml_forest_predict` narrows `Float64` to `Float32` on the
-  device, and the values cuML reads must be finite. `cuml_forest_predict`
-  takes `Float32` only.
+  under any name: a `FixedSizeList`, or a uniform `List` or `LargeList`.
+  `Float64` is narrowed to `Float32` on the device, and the values cuML reads
+  must be finite and not null.
+- `cuml_forest_predict` also takes integers of 8 to 64 bits, mixed column
+  types, and null or NaN as a missing value. It converts each column to the
+  [model's precision](../cuml/ml-inputs.mdx#forest-values).
 - Every relation has an `id` of type `Int32`, `Int64`, `Utf8`, `LargeUtf8` or
   `Utf8View`. Repeated IDs are allowed. `row_ordinal UInt64` identifies each
   output row, beside an `id` of the input type.

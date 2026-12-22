@@ -1,16 +1,22 @@
 //! Planning-time model file resolution for `cuml_forest_predict`.
 
 #[cfg(feature = "cuml")]
-use std::os::fd::OwnedFd;
+use std::{
+    fs::File,
+    os::fd::OwnedFd,
+    time::{Instant, SystemTime},
+};
 use std::{path::PathBuf, sync::Arc};
 
 #[cfg(feature = "cuml")]
 use cuml::{ForestModelFormat, ForestOutput, ForestOutputKind, ForestPrecision};
 #[cfg(feature = "cuml")]
 use query_engine::native_error::cuml_query_error;
-use query_planning::plan::{MlForestModelFormat, MlForestModelSnapshot};
 #[cfg(feature = "cuml")]
-use query_planning::{plan::MlForestModelFacts, plan::MlForestOutputContract, plan::MlForestPrecision};
+use query_planning::plan::{
+    MlForestModelCacheOutcome, MlForestModelDigest, MlForestModelFacts, MlForestOutputContract, MlForestPrecision,
+};
+use query_planning::plan::{MlForestModelFormat, MlForestModelSnapshot};
 
 use super::{
     CumlModelStoreConfig, CumlOperation, CumlValidatedOptions,
@@ -20,12 +26,16 @@ use super::{
 use super::{
     error::invalid_option,
     forest_features::{UnreadableFeatureNames, read_feature_names},
+    model_cache::{ForestModelCache, ParsedForestModel},
 };
 use crate::error::{Error, ErrorCode, Result};
 
 /// Configuration key that supplies the models root, as the server reports it
 /// in `config_field` and the `required_option` rejection fact.
 pub(super) const MODELS_ROOT_OPTION: &str = "models.root";
+
+#[cfg(feature = "cuml")]
+const INSPECT: &str = "algeon_datafusion.cuml_sql.inspect_forest_model";
 
 /// Rejection text for a forest call or validation without a models root. It
 /// names both configuration surfaces, because the same session code serves the
@@ -64,13 +74,17 @@ pub(crate) struct ForestModelReference {
 /// mounts placed there, is trusted as a model source, so the root must not be
 /// writable by untrusted users. Symlinks must be relative and stay beneath
 /// the root. Each planning pass (`GetFlightInfo`, `DoGet`, and prepared
-/// statement creation) reads and parses the named file synchronously, so
-/// planning latency grows with model size.
+/// statement creation) resolves the named file synchronously. The first pass
+/// that sees a file's content also reads and parses it, so its latency grows
+/// with model size; later passes use the parsed model in the cache.
 #[derive(Debug)]
 pub(crate) struct CumlModelStore {
     /// Canonical absolute directory at install time.
     root: PathBuf,
     max_model_bytes: u64,
+    cache_limit_bytes: u64,
+    #[cfg(feature = "cuml")]
+    cache: ForestModelCache,
     /// `O_PATH` descriptor of `root` opened at install. Model paths resolve
     /// beneath this directory inode, so renaming the root or swapping a
     /// symlink among its ancestors after install cannot move the anchor.
@@ -78,11 +92,12 @@ pub(crate) struct CumlModelStore {
     root_fd: OwnedFd,
 }
 
-/// Installations compare by configuration; the descriptor identity is not
-/// part of it.
+/// Installations compare by configuration; the descriptor identity and the
+/// cached models are not part of it.
 impl PartialEq for CumlModelStore {
     fn eq(&self, other: &Self) -> bool {
-        (&self.root, self.max_model_bytes) == (&other.root, other.max_model_bytes)
+        (&self.root, self.max_model_bytes, self.cache_limit_bytes)
+            == (&other.root, other.max_model_bytes, other.cache_limit_bytes)
     }
 }
 
@@ -110,6 +125,9 @@ impl CumlModelStore {
                 .map_err(|error| invalid("cuML models root cannot be opened").with_source(error))?,
             root,
             max_model_bytes: config.max_model_bytes,
+            cache_limit_bytes: config.cache_limit_bytes,
+            #[cfg(feature = "cuml")]
+            cache: ForestModelCache::new(config.cache_limit_bytes),
         })
     }
 }
@@ -167,24 +185,8 @@ fn load_snapshot(
     store: &CumlModelStore,
     reference: &ForestModelReference,
 ) -> Result<MlForestModelSnapshot> {
-    const INSPECT: &str = "algeon_datafusion.cuml_sql.inspect_forest_model";
-    let bytes = open::read_model(operation, store, &reference.path)?;
-    let format = match reference.format {
-        MlForestModelFormat::XgboostJson => ForestModelFormat::XgboostJson,
-        MlForestModelFormat::XgboostUbjson => ForestModelFormat::XgboostUbjson,
-        MlForestModelFormat::XgboostLegacy => ForestModelFormat::XgboostLegacy,
-        MlForestModelFormat::LightGbm => ForestModelFormat::LightGbm,
-        MlForestModelFormat::TreeliteCheckpoint => ForestModelFormat::TreeliteCheckpoint,
-    };
-    let (info, checkpoint) = cuml::inspect_forest_model(&bytes, format).map_err(|error| {
-        Error::from_native(
-            INSPECT,
-            "nvForest rejected the model file",
-            cuml_query_error(INSPECT, "failed to inspect forest model", error),
-        )
-        .with_log_safe_fact("reason", "model_rejected")
-        .with_log_safe_fact("model_format", reference.format.as_str())
-    })?;
+    let (model, cache_outcome) = resolve_model(operation, store, reference)?;
+    let info = &model.info;
     let request = match reference.output {
         ForestOutputRequest::Scores => ForestOutput::Scores,
         ForestOutputRequest::ClassIndex => ForestOutput::ClassIndex,
@@ -211,10 +213,17 @@ fn load_snapshot(
             ForestPrecision::Double => MlForestPrecision::Double,
         },
     };
-    let snapshot =
-        MlForestModelSnapshot::new(&bytes, checkpoint, reference.format, facts, output).map_err(|error| {
-            Error::from_native(INSPECT, "forest model facts are inconsistent with the requested output", error)
-        })?;
+    let snapshot = MlForestModelSnapshot::new(
+        model.digest,
+        Arc::clone(&model.checkpoint),
+        reference.format,
+        facts,
+        output,
+        cache_outcome,
+    )
+    .map_err(|error| {
+        Error::from_native(INSPECT, "forest model facts are inconsistent with the requested output", error)
+    })?;
     if reference.feature_binding == ForestFeatureBinding::Position {
         return Ok(snapshot);
     }
@@ -227,10 +236,95 @@ fn load_snapshot(
         )
         .with_log_safe_fact("model_format", reference.format.as_str())
     };
-    match read_feature_names(&bytes, reference.format).map_err(|UnreadableFeatureNames| names_rejected())? {
-        Some(names) => snapshot.with_feature_names(names).map_err(|error| names_rejected().with_source(error)),
-        None => Ok(snapshot),
+    match &model.feature_names {
+        Ok(Some(names)) => {
+            snapshot.with_feature_names(Arc::clone(names)).map_err(|error| names_rejected().with_source(error))
+        },
+        Ok(None) => Ok(snapshot),
+        Err(UnreadableFeatureNames) => Err(names_rejected()),
     }
+}
+
+/// Finds the parsed model of the named file.
+#[cfg(feature = "cuml")]
+fn resolve_model(
+    operation: CumlOperation,
+    store: &CumlModelStore,
+    reference: &ForestModelReference,
+) -> Result<(Arc<ParsedForestModel>, MlForestModelCacheOutcome)> {
+    let file = open::open_model(operation, store, &reference.path)?;
+    resolve_file(&store.cache, &file, reference.format, SystemTime::now(), || {
+        open::read_bounded(operation, &file, store.max_model_bytes)
+    })
+}
+
+/// The parsed model of an open file, which `read` returns the content of. The
+/// file is read and hashed unless its stamp at `now` proves that a cached
+/// model came from the same content.
+#[cfg(feature = "cuml")]
+fn resolve_file(
+    cache: &ForestModelCache,
+    file: &File,
+    format: MlForestModelFormat,
+    now: SystemTime,
+    read: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<(Arc<ParsedForestModel>, MlForestModelCacheOutcome)> {
+    // The stamp must precede the read. A write after a settled stamp gives the
+    // file another one for good, so bytes that changed during the read are
+    // recorded under a stamp that no later lookup presents.
+    let stamp = open::settled_stamp(file, now)?;
+    if let Some(model) = stamp.and_then(|stamp| cache.by_stamp(&stamp, format)) {
+        return Ok((model, MlForestModelCacheOutcome::Hit));
+    }
+    let bytes = read()?;
+    let digest = MlForestModelDigest::of(&bytes);
+    cache.get_or_parse(digest, format, stamp, || parse_model(&bytes, digest, format))
+}
+
+#[cfg(feature = "cuml")]
+fn parse_model(bytes: &[u8], digest: MlForestModelDigest, format: MlForestModelFormat) -> Result<ParsedForestModel> {
+    let started = Instant::now();
+    let native_format = match format {
+        MlForestModelFormat::XgboostJson => ForestModelFormat::XgboostJson,
+        MlForestModelFormat::XgboostUbjson => ForestModelFormat::XgboostUbjson,
+        MlForestModelFormat::XgboostLegacy => ForestModelFormat::XgboostLegacy,
+        MlForestModelFormat::LightGbm => ForestModelFormat::LightGbm,
+        MlForestModelFormat::TreeliteCheckpoint => ForestModelFormat::TreeliteCheckpoint,
+    };
+    let (info, checkpoint) = cuml::inspect_forest_model(bytes, native_format).map_err(|error| {
+        // The caller sees this text. An importer message can quote the model
+        // file, so only a cause with fixed text is passed on.
+        let rejection = error.detail_value("rejection").map(str::to_owned);
+        let cause = match rejection {
+            Some(_) => error.message().to_owned(),
+            None => format!("nvForest cannot load it as a single-target {} model", format.as_str()),
+        };
+        let error = Error::from_native(
+            INSPECT,
+            "cuml_forest_predict cannot score the model file",
+            cuml_query_error(INSPECT, cause, error),
+        )
+        .with_log_safe_fact("reason", "model_rejected")
+        .with_log_safe_fact("model_format", format.as_str());
+        match rejection {
+            Some(rejection) => error.with_log_safe_fact("rejection", rejection),
+            None => error,
+        }
+    })?;
+    let model = ParsedForestModel {
+        digest,
+        checkpoint: checkpoint.into(),
+        info,
+        feature_names: read_feature_names(bytes, format).map(|names| names.map(Into::into)),
+    };
+    tracing::debug!(
+        model_digest = %digest,
+        model_format = format.as_str(),
+        model_bytes = bytes.len(),
+        parse_micros = started.elapsed().as_micros() as u64,
+        "parsed a forest model file"
+    );
+    Ok(model)
 }
 
 #[cfg(feature = "cuml")]
@@ -245,11 +339,12 @@ mod open {
             unix::fs::{MetadataExt, OpenOptionsExt},
         },
         path::{Component, Path},
+        time::{SystemTime, UNIX_EPOCH},
     };
 
     use super::CumlModelStore;
     use crate::{
-        cuml_sql::{CumlOperation, error::invalid_call},
+        cuml_sql::{CumlOperation, error::invalid_call, model_cache::FileStamp},
         error::{Error, ErrorCode, Result},
     };
 
@@ -264,7 +359,7 @@ mod open {
         OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(root).map(OwnedFd::from)
     }
 
-    /// Reads a model file named relative to the models root.
+    /// Opens a model file named relative to the models root for reading.
     ///
     /// The path resolves with `openat2(RESOLVE_BENEATH)` from the root
     /// descriptor opened at install, so the kernel rejects `..` escapes, absolute symlinks, and
@@ -273,7 +368,7 @@ mod open {
     /// resolve normally. The resolved file is held as an `O_PATH` descriptor,
     /// which opens no device and never blocks on a FIFO; only a regular file
     /// within `max_model_bytes` is then reopened for reading.
-    pub(super) fn read_model(operation: CumlOperation, store: &CumlModelStore, relative: &str) -> Result<Vec<u8>> {
+    pub(super) fn open_model(operation: CumlOperation, store: &CumlModelStore, relative: &str) -> Result<File> {
         let rejected = |rejection: &'static str, message: &str| -> Error {
             invalid_call(operation, "model_path_rejected", message)
                 .with_log_safe_fact("rejection", rejection)
@@ -337,7 +432,34 @@ mod open {
         if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
             return Err(Error::new(ErrorCode::Internal, OPEN, "reopened model file is a different inode"));
         }
-        read_bounded(operation, file, store.max_model_bytes)
+        Ok(file)
+    }
+
+    /// The stamp that identifies the file's current content, or `None` when
+    /// its times cannot prove that: on a file system whose times this kernel
+    /// does not maintain alone, such as NFS or FUSE, and soon after a change.
+    /// `now` must not be later than the call.
+    pub(super) fn settled_stamp(file: &File, now: SystemTime) -> Result<Option<FileStamp>> {
+        let stat = |error| io_error("failed to stat the model file", error);
+        // SAFETY: `statfs` is plain integers, so the all-zero value is valid.
+        let mut file_system: libc::statfs = unsafe { mem::zeroed() };
+        // SAFETY: the descriptor is open and the call only writes `file_system`.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut file_system) } != 0 {
+            return Err(stat(io::Error::last_os_error()));
+        }
+        let metadata = file.metadata().map_err(stat)?;
+        let stamp = FileStamp {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            bytes: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        };
+        // A clock before the epoch counts as time zero, which settles no file.
+        let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        let kernel_keeps_times =
+            matches!(file_system.f_type, libc::EXT4_SUPER_MAGIC | libc::XFS_SUPER_MAGIC | libc::BTRFS_SUPER_MAGIC);
+        Ok((kernel_keeps_times && stamp.settled(now)).then_some(stamp))
     }
 
     /// `openat2(2)` with `O_PATH | O_CLOEXEC` and
@@ -377,7 +499,7 @@ mod open {
         Err(error)
     }
 
-    fn read_bounded(operation: CumlOperation, file: File, max_model_bytes: u64) -> Result<Vec<u8>> {
+    pub(super) fn read_bounded(operation: CumlOperation, file: &File, max_model_bytes: u64) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         file.take(max_model_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
@@ -396,5 +518,154 @@ mod open {
 
     fn io_error(message: &'static str, error: io::Error) -> Error {
         Error::new(ErrorCode::Internal, OPEN, message).with_source(error)
+    }
+}
+
+#[cfg(all(test, feature = "cuml"))]
+mod tests {
+    use std::{
+        cell::Cell,
+        env,
+        fs::{self, File},
+        io::Read,
+        os::unix::fs::MetadataExt,
+        path::{Path, PathBuf},
+        time::{Duration, SystemTime},
+    };
+
+    use query_planning::plan::{MlForestModelCacheOutcome, MlForestModelDigest, MlForestModelFormat};
+    use tempfile::TempDir;
+
+    use super::resolve_file;
+    use crate::cuml_sql::model_cache::ForestModelCache;
+
+    const HIT: MlForestModelCacheOutcome = MlForestModelCacheOutcome::Hit;
+    const MISS: MlForestModelCacheOutcome = MlForestModelCacheOutcome::Miss;
+
+    /// A model file, and the cache of the store that serves it.
+    struct ModelFile {
+        cache: ForestModelCache,
+        path: PathBuf,
+        _directory: TempDir,
+    }
+
+    impl ModelFile {
+        fn new() -> Self {
+            // Build output is on a disk file system, whose times the kernel
+            // maintains. The default temporary directory can be a tmpfs.
+            let build_output = env::current_exe().unwrap().parent().unwrap().to_path_buf();
+            let directory = tempfile::tempdir_in(build_output).unwrap();
+            let path = directory.path().join("model.json");
+            let fixture = "../../components/cuml/algeon-cuml/tests/fixtures/forest/xgb_binary_logistic.json";
+            fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture), &path).unwrap();
+            Self { cache: ForestModelCache::new(1 << 20), path, _directory: directory }
+        }
+
+        /// Resolves the file as if `later` had passed since its last change.
+        /// Returns the digest, the cache outcome and whether the file was read.
+        fn resolve(
+            &self,
+            later: Duration,
+            read: impl Fn(&File) -> Vec<u8>,
+        ) -> (MlForestModelDigest, MlForestModelCacheOutcome, bool) {
+            let file = File::open(&self.path).unwrap();
+            let was_read = Cell::new(false);
+            let (model, outcome) =
+                resolve_file(&self.cache, &file, MlForestModelFormat::XgboostJson, SystemTime::now() + later, || {
+                    was_read.set(true);
+                    Ok(read(&file))
+                })
+                .unwrap();
+            (model.digest, outcome, was_read.get())
+        }
+
+        /// Writes the file in place. The tests do not wait out the settle time,
+        /// so the write repeats until the kernel's coarse clock has moved on.
+        fn rewrite(&self, content: &[u8]) {
+            let changed = || {
+                let metadata = fs::metadata(&self.path).unwrap();
+                (metadata.ctime(), metadata.ctime_nsec())
+            };
+            let before = changed();
+            while changed() == before {
+                fs::write(&self.path, content).unwrap();
+            }
+        }
+
+        fn content(&self) -> Vec<u8> {
+            fs::read(&self.path).unwrap()
+        }
+
+        /// The current content with its last digit changed, so the size stays.
+        fn other_content(&self) -> Vec<u8> {
+            let mut content = self.content();
+            let digit = content.iter().rposition(u8::is_ascii_digit).unwrap();
+            content[digit] = if content[digit] == b'0' { b'1' } else { b'0' };
+            content
+        }
+    }
+
+    fn read_all(mut file: &File) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// Long enough for a file that was just written to count as unchanged.
+    const SETTLED: Duration = Duration::from_secs(90);
+
+    #[test]
+    fn an_unchanged_file_is_read_once_after_it_settles() {
+        let model = ModelFile::new();
+        let digest = MlForestModelDigest::of(&model.content());
+        let recent = Duration::from_secs(30);
+        assert_eq!(model.resolve(recent, read_all), (digest, MISS, true));
+        assert_eq!(model.resolve(recent, read_all), (digest, HIT, true), "a later write could leave the same stamp");
+        assert_eq!(model.resolve(SETTLED, read_all), (digest, HIT, true), "the first settled stamp needs a read");
+        assert_eq!(model.resolve(SETTLED, read_all), (digest, HIT, false));
+    }
+
+    #[test]
+    fn new_content_of_equal_size_and_modification_time_is_read() {
+        let model = ModelFile::new();
+        let original = MlForestModelDigest::of(&model.content());
+        let modified = fs::metadata(&model.path).unwrap().modified().unwrap();
+        model.resolve(SETTLED, read_all);
+        assert_eq!(model.resolve(SETTLED, read_all), (original, HIT, false));
+
+        let content = model.other_content();
+        model.rewrite(&content);
+        File::options().write(true).open(&model.path).unwrap().set_modified(modified).unwrap();
+        let metadata = fs::metadata(&model.path).unwrap();
+        assert_eq!((metadata.modified().unwrap(), metadata.len()), (modified, content.len() as u64));
+        assert_eq!(model.resolve(SETTLED, read_all), (MlForestModelDigest::of(&content), MISS, true));
+    }
+
+    #[test]
+    fn a_change_during_the_read_is_seen_by_the_next_one() {
+        // A write in place after the read returned the old content.
+        let model = ModelFile::new();
+        let (old, new) = (model.content(), model.other_content());
+        let (old_digest, new_digest) = (MlForestModelDigest::of(&old), MlForestModelDigest::of(&new));
+        let written = model.resolve(SETTLED, |file| {
+            let bytes = read_all(file);
+            model.rewrite(&new);
+            bytes
+        });
+        assert_eq!(written, (old_digest, MISS, true));
+        assert_eq!(model.resolve(SETTLED, read_all), (new_digest, MISS, true));
+        assert_eq!(model.resolve(SETTLED, read_all), (new_digest, HIT, false));
+
+        // Another file renamed over the path before the read. The open file
+        // still has the content that its stamp describes.
+        let replaced = model.resolve(Duration::ZERO, |file| {
+            let staged = model.path.with_extension("new");
+            fs::write(&staged, &old).unwrap();
+            fs::rename(&staged, &model.path).unwrap();
+            read_all(file)
+        });
+        assert_eq!(replaced, (new_digest, HIT, true));
+        assert_eq!(model.resolve(SETTLED, read_all), (old_digest, HIT, true));
+        assert_eq!(model.resolve(SETTLED, read_all), (old_digest, HIT, false));
     }
 }

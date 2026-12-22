@@ -26,7 +26,7 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use cudf::{
-    DataFrame, DenseMatrixLayout, DeviceId, Exec, Runtime, TypeId,
+    DataFrame, DenseMatrixLayout, DeviceId, Exec, PackedMatrix, Runtime, TypeId,
     core::{
         DeviceMemoryResource,
         error::{ErrorCode, ErrorKind, ErrorStatus, FactKeyName, FactValue},
@@ -1792,6 +1792,51 @@ fn uniform_list_direct_pack_reorders_active_child_with_one_target_allocation() {
     assert_eq!(packed.into_column().to_vec::<f32>().unwrap(), vec![3.0, 5.0, 4.0, 6.0]);
 }
 
+fn list_pack_nulls_as_nan_converts_elements_and_rejects_null_rows() {
+    let producer_runtime = sample_runtime();
+    let target_runtime = sample_runtime();
+    let bits = |packed: &PackedMatrix| {
+        packed.as_column().to_vec::<f64>().unwrap().iter().map(|value| value.to_bits()).collect::<Vec<_>>()
+    };
+    let full = uniform_list_float32_gpu_batch(
+        &producer_runtime,
+        vec![0, 2, 4, 6],
+        vec![Some(9.0), Some(f32::INFINITY), None, Some(4.0), Some(5.0), Some(0.1)],
+        None,
+    );
+    let sliced = full.frame().on(Exec::RETAINED).slice(1, 2).unwrap();
+    let sliced = GpuRecordBatch::new(sliced, Arc::clone(full.schema())).unwrap();
+    let packed = sliced.pack_list_nulls_as_nan(&target_runtime, 0, TypeId::Float64).unwrap();
+    assert_eq!((packed.shape(), packed.layout()), ([2, 2], DenseMatrixLayout::RowMajor));
+    assert_eq!(packed.binding_id(), target_runtime.binding_id());
+    assert_eq!(bits(&packed), [f64::NAN, 4.0, 5.0, f64::from(0.1_f32)].map(f64::to_bits));
+    packed.validate_missing_as_nan().expect("the infinite value is outside the packed rows");
+
+    let item = Arc::new(Field::new("item", ArrowDataType::Int64, true));
+    let fixed = |validity: Vec<bool>| {
+        let values = Int64Array::from(vec![Some(i64::MAX), None, Some(3), Some(-4)]);
+        let list = FixedSizeListArray::new(Arc::clone(&item), 2, Arc::new(values), Some(NullBuffer::from(validity)));
+        let field = Field::new("values", ArrowDataType::FixedSizeList(Arc::clone(&item), 2), true);
+        let schema = Arc::new(Schema::new(vec![field]));
+        let host = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(list)]).unwrap();
+        GpuRecordBatch::new(DataFrame::from_record_batch(&producer_runtime, &host).unwrap(), schema).unwrap()
+    };
+    let packed = fixed(vec![true, true]).pack_list_nulls_as_nan(&target_runtime, 0, TypeId::Float64).unwrap();
+    assert_eq!(bits(&packed), [i64::MAX as f64, f64::NAN, 3.0, -4.0].map(f64::to_bits));
+
+    let null_row = uniform_list_float32_gpu_batch(
+        &producer_runtime,
+        vec![0, 2, 4],
+        vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0)],
+        Some(vec![true, false]),
+    );
+    for gpu in [null_row, fixed(vec![false, true])] {
+        let error = gpu.pack_list_nulls_as_nan(&target_runtime, 0, TypeId::Float32).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NullUnexpected);
+        assert_eq!(error.detail_value("reason"), Some("null_vector_row"));
+    }
+}
+
 fn uniform_list_export_fails_closed_when_empty_dimension_is_unavailable() {
     let runtime = sample_runtime();
     let gpu = uniform_list_float32_gpu_batch(&runtime, vec![0], vec![], None);
@@ -2325,6 +2370,10 @@ fn query_backend_contract_tests_cases() {
         (
             "uniform_list_export_fails_closed_when_empty_dimension_is_unavailable",
             uniform_list_export_fails_closed_when_empty_dimension_is_unavailable,
+        ),
+        (
+            "list_pack_nulls_as_nan_converts_elements_and_rejects_null_rows",
+            list_pack_nulls_as_nan_converts_elements_and_rejects_null_rows,
         ),
         (
             "uniform_list_export_rejects_zero_width_and_ragged_rows",

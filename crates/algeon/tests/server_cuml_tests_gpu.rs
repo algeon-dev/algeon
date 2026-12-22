@@ -5,8 +5,8 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     net::{SocketAddr, TcpListener},
-    path::Path,
-    sync::OnceLock,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -22,8 +22,13 @@ use arrow::{
     datatypes::DataType,
     record_batch::RecordBatch,
 };
-use arrow_flight::{error::FlightError, sql::client::FlightSqlServiceClient};
+use arrow_flight::{
+    Action, Ticket,
+    error::FlightError,
+    sql::{Any, CommandPreparedStatementQuery, TicketStatementQuery, client::FlightSqlServiceClient},
+};
 use futures::TryStreamExt;
+use prost::Message as _;
 use server_gpu_fixture::lock_async;
 use tokio::{task::JoinHandle, time::sleep};
 use tonic::{
@@ -183,26 +188,11 @@ const FOREST_SQL: &str = "SELECT id, prediction FROM cuml_forest_predict(input =
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flight_sql_forest_predict_rejects_model_bytes_that_change_after_planning() {
     let _guard = lock_async().await;
-    let (listener, addr) = free_local_addr();
     let models = tempfile::tempdir().unwrap();
     let model = models.path().join("scorer.json");
-    let fixtures =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../components/cuml/algeon-cuml/tests/fixtures/forest");
-    fs::copy(fixtures.join("xgb_binary_logistic.json"), &model).unwrap();
-    fs::copy(fixtures.join("xgb_named_features.json"), models.path().join("named.json")).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("server.toml");
-    fs::write(
-        &path,
-        format!("[models]\nroot = {:?}\n\n[[admission.device_profiles]]\ndevice_ordinal = 0\n", models.path()),
-    )
-    .unwrap();
-    let path = path.to_string_lossy().into_owned();
-    let mut config = ServerConfig::from_vars([(ALGEON_SERVER_CONFIG_FILE_ENV, path.clone())]).unwrap();
-    config.gpu_memory_ownership = vec![(0, GpuMemoryOwnership::WholeDeviceExclusive)];
-    config.bind_addr = addr;
-    let server = ScopedServer { handle: tokio::spawn(async move { serve_with_listener(config, listener).await }) };
-    let mut client = connect_with_retry(addr).await;
+    fs::copy(forest_fixture("xgb_binary_logistic.json"), &model).unwrap();
+    fs::copy(forest_fixture("xgb_named_features.json"), models.path().join("named.json")).unwrap();
+    let (mut client, server) = start_forest_server(models.path()).await;
     execute_batches(
         &mut client,
         "CREATE VIEW forest_vectors AS \
@@ -264,6 +254,119 @@ async fn flight_sql_forest_predict_rejects_model_bytes_that_change_after_plannin
     assert_eq!(flight_reason(&error), Some("model_changed"), "{error:?}");
     drop(client);
     drop(server);
+}
+
+/// Scores rows with null, NaN, integer and Float64 features through a prepared
+/// statement. Preparing it, `GetFlightInfo` and `DoGet` each plan the
+/// statement, and only the first of these passes parses the model file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flight_sql_forest_predict_scores_missing_values_and_parses_each_model_once() {
+    let _guard = lock_async().await;
+    let models = tempfile::tempdir().unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    tracing_subscriber::fmt()
+        .with_env_filter("algeon::cuml_sql=debug")
+        .with_ansi(false)
+        .with_writer(Arc::new(log.reopen().unwrap()))
+        .init();
+    let parses = || fs::read_to_string(log.path()).unwrap().matches("parsed a forest model file").count();
+    let (mut client, server) = start_forest_server(models.path()).await;
+    let rows = fs::read_to_string(forest_fixture("missing_values.input.csv"))
+        .unwrap()
+        .lines()
+        .enumerate()
+        .map(|(id, line)| {
+            let features = line
+                .split(',')
+                .zip(["REAL", "INT", "BIGINT", "DOUBLE", "DOUBLE"])
+                .enumerate()
+                .map(|(index, (cell, data_type))| {
+                    let value = if cell.is_empty() { "NULL".to_string() } else { format!("'{cell}'") };
+                    format!("CAST({value} AS {data_type}) AS f{index}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("SELECT CAST({id} AS BIGINT) AS id, {features}")
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    execute_batches(&mut client, &format!("CREATE VIEW missing_values AS {rows}")).await;
+
+    for (index, (name, file, format)) in [
+        ("xgb_missing_values", "xgb_missing_values.json", "xgboost_json"),
+        ("lgb_missing_values", "lgb_missing_values.txt", "lightgbm"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::copy(forest_fixture(file), models.path().join(file)).unwrap();
+        let sql = format!(
+            "SELECT prediction FROM cuml_forest_predict(input => (SELECT * FROM missing_values), \
+             model => '{file}', model_format => '{format}') ORDER BY id"
+        );
+        let mut prepared = client.prepare(sql, None).await.unwrap();
+        assert_eq!(parses(), index + 1, "{name}: preparing parses the new file");
+        let info = prepared.execute().await.unwrap();
+        let ticket = info.endpoint.first().and_then(|endpoint| endpoint.ticket.clone()).unwrap();
+        let batches = client.do_get(ticket.clone()).await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(parses(), index + 1, "{name}: GetFlightInfo and DoGet reuse the parsed model");
+
+        let scores = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_any().downcast_ref::<Float32Array>().unwrap().values().to_vec())
+            .collect::<Vec<_>>();
+        let expected = fs::read_to_string(forest_fixture(&format!("{name}.expected.csv"))).unwrap();
+        let expected = expected.lines().map(|line| line.parse::<f64>().unwrap()).collect::<Vec<_>>();
+        assert_eq!(scores.len(), expected.len(), "{name}");
+        for (row, (score, expected)) in scores.iter().zip(&expected).enumerate() {
+            assert!((f64::from(*score) - expected).abs() <= 1e-5, "{name} row {row}: {score} vs {expected}");
+        }
+        let label = forest_import_label(&mut client, &ticket).await;
+        assert!(label.ends_with(":cache_hit"), "{name}: {label}");
+    }
+    drop(client);
+    drop(server);
+}
+
+fn forest_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../components/cuml/algeon-cuml/tests/fixtures/forest").join(name)
+}
+
+/// Starts a server that reads forest models beneath `models`.
+async fn start_forest_server(models: &Path) -> (FlightSqlServiceClient<Channel>, ScopedServer) {
+    let (listener, addr) = free_local_addr();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.toml");
+    fs::write(&path, format!("[models]\nroot = {models:?}\n\n[[admission.device_profiles]]\ndevice_ordinal = 0\n"))
+        .unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let mut config = ServerConfig::from_vars([(ALGEON_SERVER_CONFIG_FILE_ENV, path)]).unwrap();
+    config.gpu_memory_ownership = vec![(0, GpuMemoryOwnership::WholeDeviceExclusive)];
+    config.bind_addr = addr;
+    let server = ScopedServer { handle: tokio::spawn(async move { serve_with_listener(config, listener).await }) };
+    (connect_with_retry(addr).await, server)
+}
+
+/// The `strategy_label` of the model import in the runtime artifact of the
+/// execution behind a statement ticket.
+async fn forest_import_label(client: &mut FlightSqlServiceClient<Channel>, ticket: &Ticket) -> String {
+    let ticket = Any::decode(&*ticket.ticket).unwrap();
+    let query_id = match ticket.unpack::<TicketStatementQuery>().unwrap() {
+        Some(statement) => statement.statement_handle,
+        None => ticket.unpack::<CommandPreparedStatementQuery>().unwrap().unwrap().prepared_statement_handle,
+    };
+    // The artifact is retained once the attempt report seals.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let action = Action { r#type: "GetQueryRuntimeArtifact".to_string(), body: query_id.clone() };
+        let frames = client.do_action(action).await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+        let artifact = frames.iter().map(|frame| String::from_utf8_lossy(&frame.body)).collect::<String>();
+        if let Some(label) = artifact.split('"').find(|text| text.starts_with("forest_import:")) {
+            return label.to_string();
+        }
+        assert!(Instant::now() < deadline, "no forest import in the runtime artifact:\n{artifact}");
+        sleep(Duration::from_millis(20)).await;
+    }
 }
 
 fn flight_reason(error: &FlightError) -> Option<&str> {

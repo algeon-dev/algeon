@@ -88,8 +88,9 @@ fn project(config: &ServerConfig, tls: Option<&ServerTlsFileConfig>) -> ServerFi
             Some(models) => ServerModelsFileConfig {
                 root: Some(models.root.clone()),
                 max_model_bytes: Some(models.max_model_bytes),
+                cache_limit_bytes: Some(models.cache_limit_bytes),
             },
-            None => ServerModelsFileConfig { root: None, max_model_bytes: None },
+            None => ServerModelsFileConfig::default(),
         },
         data: ServerDataFileConfig { root: config.data_root.clone() },
         copy: ServerCopyFileConfig { allowed_targets: config.copy_targets.iter().map(ToString::to_string).collect() },

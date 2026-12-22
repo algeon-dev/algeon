@@ -2104,6 +2104,9 @@ pub query_planning::plan::AdvisoryUnknownReason::MissingStatistics
 pub query_planning::plan::AdvisoryUnknownReason::OutputSchemaChanged
 pub query_planning::plan::AdvisoryUnknownReason::RewrittenSubtree
 pub query_planning::plan::AdvisoryUnknownReason::StatisticsComputationFailed
+pub enum query_planning::plan::CumlFeatureConversion
+pub query_planning::plan::CumlFeatureConversion::PerColumn
+pub query_planning::plan::CumlFeatureConversion::Uniform
 pub enum query_planning::plan::CumlOperation
 pub query_planning::plan::CumlOperation::ForestPredict
 pub query_planning::plan::CumlOperation::Hdbscan
@@ -2417,6 +2420,11 @@ impl query_planning::plan::MlDecompositionSolver
 pub const fn query_planning::plan::MlDecompositionSolver::as_str(self) -> &'static str
 impl core::fmt::Display for query_planning::plan::MlDecompositionSolver
 pub fn query_planning::plan::MlDecompositionSolver::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum query_planning::plan::MlForestModelCacheOutcome
+pub query_planning::plan::MlForestModelCacheOutcome::Hit
+pub query_planning::plan::MlForestModelCacheOutcome::Miss
+impl query_planning::plan::MlForestModelCacheOutcome
+pub const fn query_planning::plan::MlForestModelCacheOutcome::as_str(self) -> &'static str
 pub enum query_planning::plan::MlForestModelFormat
 pub query_planning::plan::MlForestModelFormat::LightGbm
 pub query_planning::plan::MlForestModelFormat::TreeliteCheckpoint
@@ -2545,7 +2553,13 @@ pub fn query_planning::plan::VectorDistanceMetric::fmt(&self, &mut core::fmt::Fo
 pub enum query_planning::plan::VectorElementType
 pub query_planning::plan::VectorElementType::Float32
 pub query_planning::plan::VectorElementType::Float64
+pub query_planning::plan::VectorElementType::Int16
+pub query_planning::plan::VectorElementType::Int32
+pub query_planning::plan::VectorElementType::Int64
 pub query_planning::plan::VectorElementType::Int8
+pub query_planning::plan::VectorElementType::UInt16
+pub query_planning::plan::VectorElementType::UInt32
+pub query_planning::plan::VectorElementType::UInt64
 pub query_planning::plan::VectorElementType::UInt8
 impl query_planning::plan::VectorElementType
 pub const fn query_planning::plan::VectorElementType::as_str(self) -> &'static str
@@ -2630,6 +2644,7 @@ pub query_planning::plan::AggregateNode::input: query_planning::plan::NodeId
 pub query_planning::plan::AggregateNode::spec: query_planning::expr::AggregateSpec
 pub struct query_planning::plan::CumlOperationDescriptor
 pub query_planning::plan::CumlOperationDescriptor::display_name: &'static str
+pub query_planning::plan::CumlOperationDescriptor::feature_conversion: query_planning::plan::CumlFeatureConversion
 pub query_planning::plan::CumlOperationDescriptor::limitations: &'static [&'static str]
 pub query_planning::plan::CumlOperationDescriptor::operation: query_planning::plan::CumlOperation
 pub query_planning::plan::CumlOperationDescriptor::options: &'static [query_planning::plan::GpuOptionDefinition]
@@ -3011,16 +3026,17 @@ pub query_planning::plan::MlForestModelFacts::num_trees: usize
 pub query_planning::plan::MlForestModelFacts::precision: query_planning::plan::MlForestPrecision
 pub struct query_planning::plan::MlForestModelSnapshot
 impl query_planning::plan::MlForestModelSnapshot
+pub fn query_planning::plan::MlForestModelSnapshot::cache_outcome(&self) -> query_planning::plan::MlForestModelCacheOutcome
 pub fn query_planning::plan::MlForestModelSnapshot::checkpoint(&self) -> &[u8]
 pub fn query_planning::plan::MlForestModelSnapshot::digest(&self) -> query_planning::plan::MlForestModelDigest
 pub fn query_planning::plan::MlForestModelSnapshot::facts(&self) -> query_planning::plan::MlForestModelFacts
 pub fn query_planning::plan::MlForestModelSnapshot::feature_names(&self) -> core::option::Option<&[alloc::string::String]>
 pub fn query_planning::plan::MlForestModelSnapshot::format(&self) -> query_planning::plan::MlForestModelFormat
-pub fn query_planning::plan::MlForestModelSnapshot::new(&[u8], impl core::convert::Into<alloc::sync::Arc<[u8]>>, query_planning::plan::MlForestModelFormat, query_planning::plan::MlForestModelFacts, query_planning::plan::MlForestOutputContract) -> query_planning::error::Result<Self>
+pub fn query_planning::plan::MlForestModelSnapshot::new(query_planning::plan::MlForestModelDigest, alloc::sync::Arc<[u8]>, query_planning::plan::MlForestModelFormat, query_planning::plan::MlForestModelFacts, query_planning::plan::MlForestOutputContract, query_planning::plan::MlForestModelCacheOutcome) -> query_planning::error::Result<Self>
 pub fn query_planning::plan::MlForestModelSnapshot::num_features(&self) -> usize
 pub fn query_planning::plan::MlForestModelSnapshot::output(&self) -> query_planning::plan::MlForestOutputContract
 pub fn query_planning::plan::MlForestModelSnapshot::precision(&self) -> query_planning::plan::MlForestPrecision
-pub fn query_planning::plan::MlForestModelSnapshot::with_feature_names(self, alloc::vec::Vec<alloc::string::String>) -> query_planning::error::Result<Self>
+pub fn query_planning::plan::MlForestModelSnapshot::with_feature_names(self, alloc::sync::Arc<[alloc::string::String]>) -> query_planning::error::Result<Self>
 impl core::cmp::Eq for query_planning::plan::MlForestModelSnapshot
 impl core::cmp::Ord for query_planning::plan::MlForestModelSnapshot
 pub fn query_planning::plan::MlForestModelSnapshot::cmp(&self, &Self) -> core::cmp::Ordering

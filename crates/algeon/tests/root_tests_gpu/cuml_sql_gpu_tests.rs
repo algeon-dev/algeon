@@ -1,7 +1,9 @@
 use std::{
+    fmt::Debug,
     fs::{self, File},
     iter,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -16,7 +18,10 @@ use algeon::{
     session::AlgeonSessionStateBuilderExt,
 };
 use arrow::{
-    array::{Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, Int64Array, StringArray, UInt64Array},
+    array::{
+        Array, ArrayRef, FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray,
+        UInt64Array,
+    },
     compute::concat_batches,
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
@@ -199,6 +204,13 @@ fn cuml_sql_gpu_tests_cases_1() {
                 .build()
                 .expect("case runtime")
                 .block_on(forest_predict_sql_matches_reference_scores_and_class_indices())
+        }),
+        ("forest_predict_sql_scores_missing_values_and_mixed_types_like_the_training_library", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(forest_predict_sql_scores_missing_values_and_mixed_types_like_the_training_library())
         }),
         ("forest_predict_sql_scores_named_columns_in_any_order", || {
             TestRuntimeBuilder::new_current_thread()
@@ -703,6 +715,99 @@ fn register_forest_input(ctx: &SessionContext, fixture: &str) {
         .collect();
     let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
     ctx.register_table(fixture, Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap())).unwrap();
+}
+
+/// The reference scores are the predictions of XGBoost and LightGBM on the CPU
+/// for the same typed columns, so they also pin how each type converts.
+async fn forest_predict_sql_scores_missing_values_and_mixed_types_like_the_training_library() {
+    fn column<T: FromStr<Err: Debug>>(text: &str, index: usize) -> impl Iterator<Item = Option<T>> {
+        text.lines().map(move |line| {
+            let cell = line.split(',').nth(index).unwrap();
+            (!cell.is_empty()).then(|| cell.parse().unwrap())
+        })
+    }
+    let models = tempfile::tempdir().unwrap();
+    for name in ["xgb_missing_values.json", "lgb_missing_values.txt"] {
+        fs::copy(forest_fixture(name), models.path().join(name)).unwrap();
+    }
+    let (backend, ctx) = context_with(CumlSqlConfig { model_store: Some(CumlModelStoreConfig::new(models.path())) });
+    let input = fs::read_to_string(forest_fixture("missing_values.input.csv")).unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int64Array::from_iter_values(0..input.lines().count() as i64)) as ArrayRef),
+        ("f0", Arc::new(column::<f32>(&input, 0).collect::<Float32Array>())),
+        ("f1", Arc::new(column::<i32>(&input, 1).collect::<Int32Array>())),
+        ("f2", Arc::new(column::<i64>(&input, 2).collect::<Int64Array>())),
+        ("f3", Arc::new(column::<f64>(&input, 3).collect::<Float64Array>())),
+        ("f4", Arc::new(column::<f64>(&input, 4).collect::<Float64Array>())),
+    ])
+    .unwrap();
+    assert!(batch.columns()[1..].iter().all(|column| column.null_count() > 0));
+    ctx.register_batch("missing_values", batch).unwrap();
+
+    let wide = "SELECT id, f0, f1, f2, f3, f4 FROM missing_values";
+    let list = "SELECT id, make_array(CAST(f0 AS DOUBLE), CAST(f1 AS DOUBLE), CAST(f2 AS DOUBLE), f3, f4) AS features \
+                FROM missing_values";
+    let call = |model: &str, format: &str, relation: &str| {
+        format!(
+            "SELECT prediction FROM cuml_forest_predict(input => ({relation}), model => '{model}', \
+             model_format => '{format}') ORDER BY id"
+        )
+    };
+    for (name, model, format) in [
+        ("xgb_missing_values", "xgb_missing_values.json", "xgboost_json"),
+        ("lgb_missing_values", "lgb_missing_values.txt", "lightgbm"),
+    ] {
+        let expected = forest_csv(&format!("{name}.expected.csv"));
+        for relation in [wide, list] {
+            let batches = collect(plan(&ctx, &call(model, format, relation)).await, ctx.task_ctx()).await.unwrap();
+            let result = concat_batches(&batches[0].schema(), &batches).unwrap();
+            let scores = result.column(0).as_any().downcast_ref::<Float32Array>().unwrap();
+            assert_eq!(scores.len(), expected.len(), "{name}");
+            for (row, (score, expected)) in scores.values().iter().zip(&expected).enumerate() {
+                assert!((f64::from(*score) - expected[0]).abs() <= 1e-5, "{name} row {row}: {score} vs {expected:?}");
+            }
+        }
+        for relation in [
+            "SELECT NULLIF(id, 3) AS id, f0, f1, f2, f3, f4 FROM missing_values",
+            "SELECT id, CASE WHEN id <> 3 THEN make_array(f3, f3, f3, f3, f4) END AS features FROM missing_values",
+        ] {
+            let error = collect(plan(&ctx, &call(model, format, relation)).await, ctx.task_ctx()).await.unwrap_err();
+            let typed = error.find_algeon_error().unwrap_or_else(|| panic!("{relation}: {error}"));
+            assert_eq!(typed.code(), ErrorCode::RapidsInvalidInput, "{relation}: {typed:?}");
+        }
+        // NaN values in the same column are not part of the count.
+        let infinite = "CASE WHEN id IN (3, 4) THEN CAST('-Infinity' AS DOUBLE) ELSE f4 END";
+        for (relation, column, reason) in [
+            (
+                format!("SELECT id, f0, f1, f2, f3, {infinite} AS f4 FROM missing_values"),
+                "f4",
+                "infinite_feature_value",
+            ),
+            (
+                format!("SELECT id, make_array(f3, f3, f3, f3, {infinite}) AS features FROM missing_values"),
+                "features",
+                "infinite_vector_value",
+            ),
+        ] {
+            let error = collect(plan(&ctx, &call(model, format, &relation)).await, ctx.task_ctx()).await.unwrap_err();
+            let typed = error.find_algeon_error().unwrap_or_else(|| panic!("{relation}: {error}"));
+            assert_eq!(typed.code(), ErrorCode::RapidsInvalidInput, "{relation}: {typed:?}");
+            for (fact, value) in
+                [("relation_role", "input"), ("column", column), ("reason", reason), ("infinite_count", "2")]
+            {
+                assert_eq!(typed.fact_value(fact), Some(value), "{relation}: {typed:?}");
+            }
+        }
+    }
+    // Only a model that compares Float32 rejects a finite value beyond its range.
+    let large = "SELECT id, f0, f1, f2, f3, CASE WHEN id = 3 THEN 1e300 ELSE f4 END AS f4 FROM missing_values";
+    let error = collect(plan(&ctx, &call("xgb_missing_values.json", "xgboost_json", large)).await, ctx.task_ctx())
+        .await
+        .unwrap_err();
+    let typed = error.find_algeon_error().unwrap();
+    assert_eq!((typed.fact_value("column"), typed.fact_value("infinite_count")), (Some("f4"), Some("1")), "{typed:?}");
+    collect(plan(&ctx, &call("lgb_missing_values.txt", "lightgbm", large)).await, ctx.task_ctx()).await.unwrap();
+    close(backend, ctx);
 }
 
 /// Columns in another order than the model's features score like the reference

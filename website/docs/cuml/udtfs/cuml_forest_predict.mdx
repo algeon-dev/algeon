@@ -1,7 +1,7 @@
 ---
 title: Forest Predict
 sidebar_label: Forest Predict
-description: "Score Float32 rows with a pretrained XGBoost, LightGBM, or Treelite forest through nvForest."
+description: "Score numeric rows with a pretrained XGBoost, LightGBM, or Treelite forest through nvForest."
 slug: /cuml/udtfs/cuml_forest_predict
 sidebar_position: 1
 ---
@@ -10,7 +10,7 @@ sidebar_position: 1
 
 # Forest Predict
 
-Score Float32 rows with a pretrained XGBoost, LightGBM, or Treelite forest through nvForest.
+Score numeric rows with a pretrained XGBoost, LightGBM, or Treelite forest through nvForest.
 
 UDTF: `cuml_forest_predict` · [cuML nvForest](https://docs.nvidia.com/nvforest/latest/)
 
@@ -40,7 +40,7 @@ Select `id` and either ordered feature columns or one list column. See [ML input
 
 ### Vector element types
 
-Feature values must be `Float32`.
+Feature values must be `Float32`, `Float64`, `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `UInt16`, `UInt32` or `UInt64`.
 
 ## Arguments and options
 
@@ -75,8 +75,10 @@ import Examples from '../_examples/cuml_forest_predict.mdx';
 ## Limits
 
 - Scores pretrained XGBoost (JSON, UBJSON, legacy binary), LightGBM text, and Treelite checkpoint forests with nvForest. Multi-target models are rejected at planning.
-- Features must be Float32 without null values and match the model feature count. Forests with double-precision thresholds widen the features to Float64 on the device.
+- The input must have the model's feature count. A null or NaN feature value takes the branch the model stores for missing values. An infinite value fails the query, and so does a Float64 value beyond the Float32 range when the model compares Float32.
+- Feature columns can have different types: Float32, Float64, and signed or unsigned integers. Each converts on the device to the type the model compares, Float32 for XGBoost and Float64 for LightGBM. Values the target type cannot hold exactly round to the nearest one: Float64 values and integers beyond 2^24 for Float32, integers beyond 2^53 for Float64.
+- LightGBM models trained with zero_as_missing=true are not supported. A LightGBM text file with that setting is rejected at planning. A Treelite checkpoint does not record it, so a checkpoint of such a model is accepted and its scores can differ from LightGBM's.
 - XGBoost JSON, XGBoost UBJSON, and LightGBM files store feature names; the input must then have exactly those columns, matched case-sensitively, and a missing or extra column is rejected at planning. XGBoost legacy binary and Treelite files store none, and LightGBM's generated Column_0, Column_1, ... count as none.
 - output =&gt; 'class_index' requires a model with at least two outputs and resolves ties to the lowest class index.
 - Every option must be a literal, because the model file is read when the query is planned and decides the result columns.
-- model resolves under the server-configured models root, and files above max_model_bytes are rejected. The model is read and imported each time a query is planned; there is no model cache.
+- model resolves under the server-configured models root, and files above max_model_bytes are rejected. Parsed models stay in host memory up to the configured cache limit, so a query on an unchanged file does not parse it again.

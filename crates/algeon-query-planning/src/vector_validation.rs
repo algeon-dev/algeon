@@ -579,6 +579,7 @@ fn validate_registry_maximum(
 pub(crate) struct DenseRelationValidation {
     pub(crate) id_type: DataType,
     pub(crate) dimension: Option<usize>,
+    /// Element type of the list column or the last feature column.
     pub(crate) element_type: VectorElementType,
 }
 
@@ -622,10 +623,10 @@ fn validate_element_metric(
 fn validate_vector_element_support(
     operation: CuvsOperation,
     role: &'static str,
-    relation: &DenseRelationValidation,
+    element: VectorElementType,
     node_id: NodeId,
 ) -> Result<()> {
-    if operation.descriptor().element_support(relation.element_type).is_none() {
+    if operation.descriptor().element_support(element).is_none() {
         return Err(QueryError::new(
             QueryErrorCode::UnsupportedType,
             "query_engine.vector_algorithm.validate",
@@ -634,7 +635,7 @@ fn validate_vector_element_support(
         .with_fact("node_id", node_id)
         .with_fact("relation_role", role)
         .with_fact("reason", "unsupported_feature_type")
-        .with_fact("data_type", relation.element_type.as_str())
+        .with_fact("data_type", element.as_str())
         .with_fact(
             "supported_types",
             operation
@@ -664,9 +665,18 @@ fn validate_vector_relation_binding(
         role,
         plan,
         available_columns_by_node,
-        None,
-        |relation| validate_vector_element_support(operation, role, relation, node_id),
+        RelationElements { supported_types: None, mixed: false },
+        |element| validate_vector_element_support(operation, role, element, node_id),
     )
+}
+
+/// Element types a relation consumer accepts across its feature columns.
+#[derive(Clone, Copy)]
+pub(crate) struct RelationElements<'a> {
+    /// Accepted type names, recorded on type errors.
+    pub(crate) supported_types: Option<&'a str>,
+    /// Whether feature columns can have different element types.
+    pub(crate) mixed: bool,
 }
 
 fn with_supported_types(error: QueryError, supported_types: Option<&str>) -> QueryError {
@@ -687,10 +697,11 @@ pub(crate) fn validate_dense_relation_binding(
     role: &'static str,
     plan: &QueryPlan,
     available_columns_by_node: &[BTreeSet<String>],
-    supported_types: Option<&str>,
-    validate_element: impl FnOnce(&DenseRelationValidation) -> Result<()>,
+    elements: RelationElements<'_>,
+    validate_element: impl Fn(VectorElementType) -> Result<()>,
 ) -> Result<DenseRelationValidation> {
     let node_id = consumer_id;
+    let RelationElements { supported_types, mixed } = elements;
     let (vector, row_id) = binding;
     let input = input_node(plan, input_id, consumer_id)?;
     let available = available_columns(available_columns_by_node, input_id)?;
@@ -743,7 +754,8 @@ pub(crate) fn validate_dense_relation_binding(
                     ));
                 }
                 let current_type = current_type.expect("validated vector element type");
-                if element_type.is_some_and(|element| element != current_type) {
+                validate_element(current_type)?;
+                if !mixed && element_type.is_some_and(|element| element != current_type) {
                     return Err(vector_algorithm_error("vector feature columns must have the same element type")
                         .with_fact("node_id", node_id)
                         .with_fact("relation_role", role)
@@ -799,11 +811,11 @@ pub(crate) fn validate_dense_relation_binding(
                     supported_types,
                 )
             })?;
+            validate_element(element_type)?;
             (dimension, element_type)
         },
     };
     let relation = DenseRelationValidation { id_type: DataType::Int64, dimension, element_type };
-    validate_element(&relation)?;
     match row_id {
         VectorRowIdBinding::RowIndex if role == "initial_centroids" => Ok(relation),
         VectorRowIdBinding::RowIndex => {

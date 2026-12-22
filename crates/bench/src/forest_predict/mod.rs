@@ -3,7 +3,8 @@
 //!
 //! Each test case executes a SQL statement with a designated model and Float32
 //! feature inputs. Parse and bind timings measure `SessionContext::sql` and
-//! physical planning with model metadata inspection. Operator stages
+//! physical planning. The warm-up run parses the model, and the timed runs take
+//! it from the model cache. Operator stages
 //! (import, pack, predict, assemble) derive from runtime observation snapshots;
 //! total wall-clock time additionally covers input scans and result downloads.
 //! Native scans read Parquet directly on device, whereas unlowered plans require

@@ -144,9 +144,10 @@ pub fn cuml::DeviceMatrix<'a>::binding_id(&self) -> cudf::runtime::binding_id::E
 pub fn cuml::DeviceMatrix<'a>::columns(&self) -> usize
 pub fn cuml::DeviceMatrix<'a>::element(&self) -> cudf::core::types::TypeId
 pub fn cuml::DeviceMatrix<'a>::from_validated(&'a cudf::runtime::matrix::ValidatedPackedMatrix<'_>) -> cuml::Result<Self>
-pub fn cuml::DeviceMatrix<'a>::from_validated_float64(&'a cudf::runtime::matrix::ValidatedPackedMatrix<'_>) -> cuml::Result<Self>
 pub fn cuml::DeviceMatrix<'a>::layout(&self) -> cuml::MatrixLayout
 pub fn cuml::DeviceMatrix<'a>::rows(&self) -> usize
+impl<'a> core::convert::From<&cuml::DeviceMatrix<'a>> for cuml::ForestFeatures<'a>
+pub fn cuml::ForestFeatures<'a>::from(&cuml::DeviceMatrix<'a>) -> Self
 pub struct cuml::Error
 impl cuml::Error
 pub fn cuml::Error::code(&self) -> cuml::ErrorCode
@@ -167,13 +168,18 @@ impl core::fmt::Debug for cuml::Error
 pub fn cuml::Error::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for cuml::Error
 pub fn cuml::Error::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct cuml::ForestFeatures<'a>(_)
+impl<'a> cuml::ForestFeatures<'a>
+pub fn cuml::ForestFeatures<'a>::from_missing_as_nan(&'a cudf::runtime::matrix::MissingAsNanMatrix<'_>) -> cuml::Result<Self>
+impl<'a> core::convert::From<&cuml::DeviceMatrix<'a>> for cuml::ForestFeatures<'a>
+pub fn cuml::ForestFeatures<'a>::from(&cuml::DeviceMatrix<'a>) -> Self
 pub struct cuml::ForestInferenceModel
 impl cuml::ForestInferenceModel
 pub fn cuml::ForestInferenceModel::close(&mut self) -> cuml::Result<()>
 pub fn cuml::ForestInferenceModel::import(&cuml::CumlResources, &[u8], cuml::ForestOutput) -> cuml::Result<Self>
 pub fn cuml::ForestInferenceModel::info(&self) -> cuml::ForestModelInfo
 pub fn cuml::ForestInferenceModel::output_kind(&self) -> cuml::ForestOutputKind
-pub fn cuml::ForestInferenceModel::predict(&self, &cuml::CumlResources, &cuml::DeviceMatrix<'_>) -> cuml::Result<cuml::ForestPrediction>
+pub fn cuml::ForestInferenceModel::predict<'a>(&self, &cuml::CumlResources, impl core::convert::Into<cuml::ForestFeatures<'a>>) -> cuml::Result<cuml::ForestPrediction>
 pub struct cuml::ForestModelInfo
 pub cuml::ForestModelInfo::native_output_stride: usize
 pub cuml::ForestModelInfo::num_features: usize

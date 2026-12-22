@@ -124,8 +124,8 @@ pub trait AlgeonSessionStateBuilderExt {
     /// Registers cuML functions. Use [`CumlSqlConfig::default`] unless
     /// you need a model store for `cuml_forest_predict`.
     /// A configured root must be an existing directory. Registration fails
-    /// for an opaque query planner or a change to the registered root or
-    /// `max_model_bytes`. Repeating the same settings has no effect.
+    /// for an opaque query planner or a change to a registered model-store
+    /// setting. Repeating the same settings has no effect.
     fn try_with_cuml_sql(self, config: CumlSqlConfig) -> DataFusionResult<Self>
     where Self: Sized;
 

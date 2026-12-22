@@ -18,6 +18,7 @@ beneath `root` are followed, and only regular files are accepted.
 | The path names a FIFO, a directory or another special file. | `model_path_rejected`, rejection `not_regular_file` |
 | The file is larger than `max_model_bytes`. | `model_too_large` |
 | nvForest cannot parse the file, or the model is multi-target. | `model_rejected` |
+| A LightGBM text file was trained with `zero_as_missing=true`. A [Treelite checkpoint](../ml-inputs.mdx#forest-values) does not record this. | `model_rejected`, rejection `zero_as_missing` |
 | The stored feature names are unreadable, repeated, or fewer or more than the features. `feature_binding => 'position'` skips them. | `model_feature_names_rejected` |
 | The lookup keeps racing concurrent renames or mounts under `root`. | `model_path_rejected`, rejection `resolution_retry_exhausted` |
 | Over Flight SQL, the file changes between `GetFlightInfo` and `DoGet`, or between preparing and executing a prepared statement. | `model_changed` |
@@ -27,10 +28,41 @@ beneath `root` are followed, and only regular files are accepted.
 
 Planning reads and binds the model, and `EXPLAIN` shows
 its SHA-256 digest as `model=sha256:<first 12 hex>`, followed by how
-[feature columns are bound](../ml-inputs.mdx#forest-feature-names). The server reads and
-parses the file synchronously on each planning pass (`GetFlightInfo`, `DoGet`,
-and prepared statement creation). A large model therefore adds its read and
-parse time to the planning latency of every query that names it.
+[feature columns are bound](../ml-inputs.mdx#forest-feature-names).
+
+### Parsed-model cache {/* #model-cache */}
+
+The first planning pass that sees a model's content parses the file. Later
+passes, in any session, reuse the parsed model from host memory. This includes
+the passes for `GetFlightInfo`, `DoGet` and preparing a statement.
+Concurrent first uses wait for one parse. The cache key is the SHA-256 digest
+of the file and the `model_format`, so copies of a file share one entry.
+
+The [`cache_limit_bytes`](../../reference/server-configuration.mdx#models-and-forest-inference)
+setting bounds the memory the cache keeps. The least recently used models leave
+first. A model larger than the limit is parsed on every planning pass.
+
+Each pass still opens the file and checks it for changes. It reads and hashes
+the file again unless all of these hold:
+
+- The device, inode, size, modification time and change time are the same as
+  when the file was last read. Programs can set a modification time, but not a
+  change time, so new content with the old size and modification time is
+  still read.
+- The file had not changed for 60 seconds when it was read.
+- The file is on ext4, XFS or Btrfs. In a container's overlay file system, on
+  tmpfs or on a network mount, every pass reads and hashes the file.
+
+To replace a model, write a new file and rename it over the old one.
+
+The [runtime artifact](../../integration/observability.mdx#runtime-artifact) of
+a query records the cache result in the `strategy_label` of its model import:
+`forest_import:<digest>:<precision>:cache_hit` or `cache_miss`. It covers the
+pass that planned the execution, so a first query can report `cache_hit` after
+`GetFlightInfo` parsed the model. Repeated `cache_miss` labels mean that the
+model does not stay in the cache.
+
+### Trust boundary
 
 Every file reachable beneath `root`, including hard links and bind mounts
 placed there, is trusted as a model source. `root` and its subdirectories must

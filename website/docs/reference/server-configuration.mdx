@@ -103,6 +103,7 @@ max_output_staging_bytes = 1073741824           # ALGEON_SERVER_CUGRAPH_MAX_OUTP
 [models]
 # root = "/srv/models"                          # ALGEON_SERVER_MODELS_ROOT
 # max_model_bytes = 268435456                   # ALGEON_SERVER_MODELS_MAX_MODEL_BYTES
+# cache_limit_bytes = 1073741824                # ALGEON_SERVER_MODELS_CACHE_LIMIT_BYTES
 
 [data]
 # root = "/data"                                # ALGEON_SERVER_DATA_ROOT
@@ -430,12 +431,17 @@ feature decides whether its UDTFs execute or return
 [models]
 root = "/srv/models"
 max_model_bytes = 268435456
+cache_limit_bytes = 1073741824
 ```
 
 | `[models]` field | Default | Constraint |
 |---|---|---|
 | `root` | unset | Enables `cuml_forest_predict` and must be an existing directory at startup. |
 | `max_model_bytes` | 256 MiB | Positive, and only valid with `root`. |
+| `cache_limit_bytes` | 1 GiB | Host memory for [parsed models](../cuml/udtfs/cuml_forest_predict.mdx#model-cache). `0` turns the cache off. Only valid with `root`. |
+
+The limit covers the models the cache keeps. Models being parsed, and evicted
+models that running queries still use, take memory on top of it.
 
 Without `root`, `gpu_list_functions()` lists `cuml_forest_predict` as
 unavailable with `model_root_unconfigured`. Embedded sessions use

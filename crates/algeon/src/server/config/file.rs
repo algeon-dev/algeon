@@ -53,12 +53,14 @@ pub(super) struct ServerTlsFileConfig {
     pub(super) client_ca_path: Option<PathBuf>,
 }
 
-/// `[models]`: the directory `cuml_forest_predict` reads model files from.
+/// `[models]`: the directory `cuml_forest_predict` reads model files from, and
+/// the host memory that parsed models may use.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct ServerModelsFileConfig {
     pub(super) root: Option<PathBuf>,
     pub(super) max_model_bytes: Option<u64>,
+    pub(super) cache_limit_bytes: Option<u64>,
 }
 
 /// `[data]`: the directory whose Parquet files and dataset directories the
@@ -261,7 +263,11 @@ impl ServerFile {
                 max_input_staging_bytes: Some(0),
                 max_output_staging_bytes: Some(0),
             },
-            models: ServerModelsFileConfig { root: Some(PathBuf::new()), max_model_bytes: Some(0) },
+            models: ServerModelsFileConfig {
+                root: Some(PathBuf::new()),
+                max_model_bytes: Some(0),
+                cache_limit_bytes: Some(0),
+            },
             data: ServerDataFileConfig { root: Some(PathBuf::new()) },
             copy: ServerCopyFileConfig { allowed_targets: Vec::new() },
             s3: Some(ServerS3FileConfig {

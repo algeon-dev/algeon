@@ -20,7 +20,7 @@ mod umap;
 
 pub use class_prediction::ClassPrediction;
 pub use decomposition::{PcaModel, PcaParams, PcaSolver, TsvdModel, TsvdParams};
-pub use device::{DeviceBuffer, DeviceElement, DeviceMatrix, MatrixLayout, OwnedFloat32Matrix};
+pub use device::{DeviceBuffer, DeviceElement, DeviceMatrix, ForestFeatures, MatrixLayout, OwnedFloat32Matrix};
 pub use error::{
     CumlErrorDetail, CumlErrorFailureSource, Error, ErrorCode, ErrorKind, ErrorStatus, FailurePhase, Result,
     allocation_attribution,

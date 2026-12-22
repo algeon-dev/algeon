@@ -1,7 +1,7 @@
 use std::{marker::PhantomData, mem, sync::Arc};
 
 use cudf::{
-    DenseMatrixLayout, PackedMatrix, Runtime, Series, TypeId, ValidatedPackedMatrix,
+    DenseMatrixLayout, MissingAsNanMatrix, PackedMatrix, Runtime, Series, TypeId, ValidatedPackedMatrix,
     core::{Column, DeviceBuffer as CudfDeviceBuffer},
     runtime::ExecutionBindingId,
 };
@@ -160,23 +160,16 @@ pub struct DeviceMatrix<'a> {
 
 impl<'a> DeviceMatrix<'a> {
     pub fn from_validated(matrix: &'a ValidatedPackedMatrix<'_>) -> Result<Self> {
-        Self::with_element(matrix, TypeId::Float32, "DeviceMatrix::from_validated")
-    }
-    /// Views Float64 values for consumers with a double-precision native
-    /// path, such as forest inference on a double-threshold model.
-    pub fn from_validated_float64(matrix: &'a ValidatedPackedMatrix<'_>) -> Result<Self> {
-        Self::with_element(matrix, TypeId::Float64, "DeviceMatrix::from_validated_float64")
-    }
-    fn with_element(matrix: &'a ValidatedPackedMatrix<'_>, element: TypeId, op: &'static str) -> Result<Self> {
-        if matrix.element() != element {
-            return Err(invalid_input(op, format!("matrix values must be {element:?}")));
+        let op = "DeviceMatrix::from_validated";
+        if matrix.element() != TypeId::Float32 {
+            return Err(invalid_input(op, "matrix values must be Float32"));
         }
         Ok(Self {
             ptr: matrix.as_ptr().map_err(|e| from_cudf(op, e))?,
             rows: matrix.rows(),
             columns: matrix.columns(),
             layout: matrix.layout().into(),
-            element,
+            element: TypeId::Float32,
             binding_id: matrix.binding_id(),
             _owner: PhantomData,
         })
@@ -198,6 +191,33 @@ impl<'a> DeviceMatrix<'a> {
     }
     pub fn as_ptr(&self) -> *const std::ffi::c_void {
         self.ptr
+    }
+}
+
+/// Features for forest prediction, in which NaN marks a missing value.
+///
+/// Every other model takes a [`DeviceMatrix`], whose values are proven finite.
+pub struct ForestFeatures<'a>(pub(crate) DeviceMatrix<'a>);
+
+impl<'a> ForestFeatures<'a> {
+    /// Views a Float32 or Float64 matrix proven to hold no infinite value.
+    pub fn from_missing_as_nan(matrix: &'a MissingAsNanMatrix<'_>) -> Result<Self> {
+        Ok(Self(DeviceMatrix {
+            ptr: matrix.as_ptr().map_err(|e| from_cudf("ForestFeatures::from_missing_as_nan", e))?,
+            rows: matrix.rows(),
+            columns: matrix.columns(),
+            layout: matrix.layout().into(),
+            element: matrix.element(),
+            binding_id: matrix.binding_id(),
+            _owner: PhantomData,
+        }))
+    }
+}
+
+/// A matrix without missing values is valid forest input.
+impl<'a> From<&DeviceMatrix<'a>> for ForestFeatures<'a> {
+    fn from(matrix: &DeviceMatrix<'a>) -> Self {
+        Self(DeviceMatrix { ..*matrix })
     }
 }
 

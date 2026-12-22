@@ -17,7 +17,7 @@ use crate::{
         ArrowHostRowRangeSizer, ArrowHostSchema, estimate_empty_arrow_host_record_batch_memory_bytes,
     },
     ops::validation,
-    runtime::{ExecutionPlacement, execution_domain::ExecutionDomain},
+    runtime::{ExecutionPlacement, PackedMatrix, Runtime, execution_domain::ExecutionDomain},
 };
 
 mod host_batch_cursor;
@@ -32,7 +32,7 @@ pub use list_export::{ValidatedFixedSizeListExport, ValidatedUniformListExport};
 pub(crate) use list_validation::{
     fixed_size_list_structural_proof_build_count_for_test, reset_fixed_size_list_structural_proof_build_count_for_test,
 };
-use list_validation::{validate_list_export, validate_uniform_list_offsets};
+use list_validation::{null_vector_row_error, validate_list_export, validate_uniform_list_offsets};
 use schema_contract::{record_batch_with_schema_contract, validate_frame_schema};
 
 fn validate_list_child_finite(
@@ -306,6 +306,47 @@ impl GpuRecordBatch {
         let view = producer.view().map_err(|error| error.reanchor(OPERATION))?;
         let proof = validate_uniform_list_offsets(&view, producer, field_index, OPERATION)?;
         self.try_prepare_uniform_list_export_with_proof(field_index, proof)
+    }
+
+    /// Pack one `FixedSizeList`, `List` or `LargeList` field of numeric
+    /// elements into a row-major matrix of the floating type `element` on
+    /// `runtime`, writing NaN for each null element.
+    ///
+    /// Rows must be non-null and have one positive width. Conversion and
+    /// out-of-range values follow [`Runtime::pack_columns_nulls_as_nan`].
+    pub fn pack_list_nulls_as_nan(
+        &self,
+        runtime: &Runtime,
+        field_index: usize,
+        element: TypeId,
+    ) -> Result<PackedMatrix> {
+        const OPERATION: &str = "dataframe::GpuRecordBatch::pack_list_nulls_as_nan";
+        let (_, producer) = self.frame.columns_map().get_index(field_index).ok_or_else(|| {
+            Error::new_with(ErrorCode::IndexOutOfBounds, OPERATION, "list field index is out of bounds")
+                .with_detail("field_index", field_index.to_string())
+                .with_detail("column_count", self.frame.num_columns().to_string())
+        })?;
+        let view = producer.view().map_err(|error| error.reanchor(OPERATION))?;
+        let (rows, dimension) = match self.schema.field(field_index).data_type() {
+            ArrowDataType::FixedSizeList(_, dimension) => {
+                if view.null_count().map_err(|error| error.reanchor(OPERATION))? != 0 {
+                    return Err(null_vector_row_error(field_index, OPERATION));
+                }
+                // Batch construction proved that every row has this width.
+                (self.num_rows(), *dimension as usize)
+            },
+            ArrowDataType::List(_) | ArrowDataType::LargeList(_) => {
+                let proof = validate_uniform_list_offsets(&view, producer, field_index, OPERATION)?;
+                (proof.rows, proof.dimension)
+            },
+            other => {
+                return Err(Error::new_with(ErrorCode::UnsupportedDtype, OPERATION, "field is not a list column")
+                    .with_detail("field_index", field_index.to_string())
+                    .with_detail("arrow_type", format!("{other:?}")));
+            },
+        };
+        let values = view.list_sliced_child().map_err(|error| error.reanchor(OPERATION))?;
+        runtime.pack_row_major_nulls_as_nan(&values, rows, dimension, element, OPERATION)
     }
 
     fn try_prepare_uniform_list_export_with_proof(

@@ -438,8 +438,8 @@ fn resolve_feature<'a>(
 }
 
 /// Accepts a wide feature column, or a list column's element field, of an
-/// element type the operation declares. Execution narrows Float64 features to
-/// Float32, the only element type cuML trains and predicts on.
+/// element type the operation declares. The descriptor's `feature_conversion`
+/// says how execution converts these features for the native call.
 fn require_feature_element(operation: CumlOperation, role: &'static str, name: &str, field: &FieldRef) -> Result<()> {
     let supported = operation.descriptor().vector_element_support;
     if VectorElementType::from_data_type(field.data_type()).is_none_or(|element| !supported.contains(&element)) {

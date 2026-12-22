@@ -6,12 +6,11 @@ use std::sync::{
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
 use cudf::{
-    DenseMatrixLayout, Exec, ExecutionBudgetRequest, PackedMatrix, Runtime, Series, TypeId,
-    interop::arrow_host::cudf_dtype_from_arrow_type,
+    DenseMatrixLayout, Exec, ExecutionBudgetRequest, Series, TypeId, interop::arrow_host::cudf_dtype_from_arrow_type,
 };
 use cuml::{
-    ClusterSelectionMethod, CumlResources, DeviceMatrix, ForestInferenceModel, ForestOutput, ForestOutputKind,
-    ForestPrecision, HdbscanFit, HdbscanParams, LogisticRegressionModel, LogisticRegressionParams,
+    ClusterSelectionMethod, CumlResources, DeviceMatrix, ForestFeatures, ForestInferenceModel, ForestOutput,
+    ForestOutputKind, ForestPrecision, HdbscanFit, HdbscanParams, LogisticRegressionModel, LogisticRegressionParams,
     LogisticRegressionStop, OwnedFloat32Matrix, PcaSolver, RandomForestClassifier, RandomForestParams,
     RandomForestRegressor, SplitCriterion, TsvdModel, TsvdParams, UmapInit, UmapModel, UmapParams,
 };
@@ -39,8 +38,8 @@ use crate::{
     exec::{
         GpuDataFrame,
         dense_relation::{
-            DenseRelationInputs, ML_OPERATIONS, RelationColumns, locate_non_finite_input, matrix_bytes_for,
-            pack_dense_relation_for, relation_element_type_for, relation_input_for, require_null_free_relation,
+            DenseRelationInputs, FeatureRule, ML_OPERATIONS, RelationColumns, locate_rejected_input, matrix_bytes_for,
+            pack_dense_relation_for, pack_relation_nulls_as_nan_for, relation_input_for, require_null_free_relation,
         },
     },
     native_error::{cudf_unsupported_type_error, cuml_query_error},
@@ -48,9 +47,8 @@ use crate::{
 
 const EXECUTE: &str = "query_engine.ml_algorithm.execute";
 const NATIVE: &str = "query_engine.ml_algorithm.native";
-/// Element type every cuML fit and prediction reads. Packing narrows a
-/// Float64 relation to it; forest prediction instead requires it at the input
-/// and widens on the device when the model has double-precision thresholds.
+/// Element type every cuML fit and prediction reads, except forest prediction,
+/// which reads the model's precision. Packing narrows a Float64 relation to it.
 const FEATURE_ELEMENT: TypeId = TypeId::Float32;
 
 fn invalid(node_id: NodeId, reason: &'static str, message: &'static str) -> QueryError {
@@ -141,12 +139,19 @@ pub(in crate::exec) fn execute_ml_algorithm(
     if relation_input_for(&ML_OPERATIONS, inputs, binding.input, node_id, "input")?.num_rows() == 0 {
         return empty_ml_output(context, ml);
     }
+    // A forest stores a branch for missing values, so its null features are
+    // valid input and packing turns them into NaN.
+    let feature_rule = match &ml.spec.params {
+        MlAlgorithmParams::ForestPredict(params) => FeatureRule::MissingAsNan(forest_element(&params.model)),
+        _ => FeatureRule::Finite,
+    };
     let relations = || {
         ml.spec.params.relation_bindings().map(|binding| RelationColumns {
             role: ml.spec.params.relation_role(binding.input).as_str(),
             input: binding.input,
             row_id: &binding.row_id,
             vector: &binding.features,
+            feature_rule,
             label: binding.label.as_deref(),
         })
     };
@@ -209,9 +214,10 @@ pub(in crate::exec) fn execute_ml_algorithm(
         },
     };
     result.map_err(|error| {
-        locate_non_finite_input(
+        locate_rejected_input(
             &ML_OPERATIONS,
             resources.runtime(),
+            plan,
             inputs,
             node_id,
             ml.spec.algorithm.as_str(),
@@ -1179,12 +1185,14 @@ fn verify_forest_snapshot(model: &ForestInferenceModel, snapshot: &MlForestModel
     .with_fact("imported_facts", format!("{imported:?} output={output}")))
 }
 
-/// Consumes the Float32 matrix so its device copy is released before the
-/// native call reads the Float64 copy.
-fn widen_forest_batch(runtime: &Runtime, packed: PackedMatrix) -> Result<PackedMatrix> {
-    runtime
-        .widen_packed_matrix_to_float64(&packed)
-        .map_err(|error| cudf_query_error(NATIVE, "failed to widen forest features to Float64", error))
+/// The type a forest compares, to which its features convert directly. A
+/// detour through Float32 would round Float64 features and large integers
+/// before a double-precision threshold sees them.
+fn forest_element(model: &MlForestModelSnapshot) -> TypeId {
+    match model.facts().precision {
+        MlForestPrecision::Single => TypeId::Float32,
+        MlForestPrecision::Double => TypeId::Float64,
+    }
 }
 
 fn execute_forest_predict(
@@ -1200,25 +1208,9 @@ fn execute_forest_predict(
     let snapshot = &params.model;
     let input = relation_input_for(&ML_OPERATIONS, inputs, binding.input, node_id, "input")?;
     let rows = input.num_rows();
-    let element = relation_element_type_for(
-        &ML_OPERATIONS,
-        plan,
-        inputs,
-        binding.input,
-        &binding.features,
-        node_id,
-        algorithm,
-        "input",
-    )?;
-    if element != FEATURE_ELEMENT {
-        return Err(QueryError::new(QueryErrorCode::UnsupportedType, EXECUTE, "cuML requires Float32 features")
-            .with_fact("node_id", node_id)
-            .with_fact("reason", "unsupported_feature_type")
-            .with_fact("element", element.name())
-            .with_fact("supported_types", "Float32"));
-    }
     let facts = snapshot.facts();
     let features = facts.num_features;
+    let element = forest_element(snapshot);
     let output = snapshot.output();
     let width = output.width();
     let digest = snapshot.digest().short_hex();
@@ -1243,7 +1235,11 @@ fn execute_forest_predict(
         RuntimeOperatorStageKind::MlNative,
         identity
             .clone()
-            .with_strategy_label(format!("forest_import:{digest}:{}", facts.precision))
+            .with_strategy_label(format!(
+                "forest_import:{digest}:{}:{}",
+                facts.precision,
+                snapshot.cache_outcome().as_str()
+            ))
             .with_input_bytes(snapshot.checkpoint().len() as u64),
         || {
             context.check_cancellation(NATIVE)?;
@@ -1272,7 +1268,7 @@ fn execute_forest_predict(
             })?))
         };
         let batch = sliced.as_ref().unwrap_or(input);
-        let (packed, dimension) = pack_dense_relation_for(
+        let packed = pack_relation_nulls_as_nan_for(
             &ML_OPERATIONS,
             context,
             resources.runtime(),
@@ -1283,31 +1279,24 @@ fn execute_forest_predict(
             inputs.node_id(binding.input),
             &binding.features,
             batch,
-            FEATURE_ELEMENT,
-            DenseMatrixLayout::RowMajor,
+            (element, features),
             identity.clone().with_chunk_index(batch_index).with_input_rows(len as u64),
             RuntimeOperatorStageKind::MlPack,
         )?;
-        if dimension != features {
+        if packed.columns() != features {
             return Err(invalid(
                 node_id,
                 "forest_feature_count_mismatch",
                 "forest feature count differs from the model",
             )
             .with_fact("expected", features)
-            .with_fact("actual", dimension));
+            .with_fact("actual", packed.columns()));
         }
-        let packed = match facts.precision {
-            MlForestPrecision::Single => packed,
-            MlForestPrecision::Double => widen_forest_batch(resources.runtime(), packed)?,
-        };
-        let validated =
-            packed.validate().map_err(|error| cudf_query_error(NATIVE, "invalid forest input matrix", error))?;
-        let matrix = match facts.precision {
-            MlForestPrecision::Single => DeviceMatrix::from_validated(&validated),
-            MlForestPrecision::Double => DeviceMatrix::from_validated_float64(&validated),
-        }
-        .map_err(|error| cuml_query_error(NATIVE, "invalid forest input matrix", error))?;
+        let validated = packed
+            .validate_missing_as_nan()
+            .map_err(|error| cudf_query_error(NATIVE, "invalid forest input matrix", error))?;
+        let matrix = ForestFeatures::from_missing_as_nan(&validated)
+            .map_err(|error| cuml_query_error(NATIVE, "invalid forest input matrix", error))?;
         let input_bytes = match facts.precision {
             MlForestPrecision::Single => matrix_bytes_for::<f32>(&ML_OPERATIONS, len, features, node_id, "input")?,
             MlForestPrecision::Double => matrix_bytes_for::<f64>(&ML_OPERATIONS, len, features, node_id, "input")?,
@@ -1330,7 +1319,7 @@ fn execute_forest_predict(
             // into_series validates the output on the host, so the model and
             // input matrix outlive the kernel that reads them.
             let series = model
-                .predict(resources, &matrix)
+                .predict(resources, matrix)
                 .and_then(|prediction| prediction.into_series())
                 .map_err(|error| cuml_query_error(NATIVE, "failed to predict with the forest model", error))?;
             context.check_cancellation(NATIVE)?;

@@ -3,18 +3,20 @@
 use std::sync::Arc;
 
 use ::arrow::{
-    array::{Array, FixedSizeListArray, Float64Array, Int8Array, ListArray},
+    array::{Array, FixedSizeListArray, Float64Array, Int8Array, Int64Array, ListArray},
     buffer::{OffsetBuffer, ScalarBuffer},
     datatypes::{DataType as ArrowDataType, Field, Schema},
     record_batch::RecordBatch,
 };
 use cudf::{
-    CudfType, DataFrame, DenseMatrixLayout, ErrorCode, Runtime, TypeId,
+    CudfType, DataFrame, DenseMatrixLayout, ErrorCode, ExecutionBudgetRequest, Runtime, TypeId,
     core::error::{FactKeyName, FactValue},
     frame::dataframe::GpuRecordBatch,
 };
 
-use crate::common::{last_exec_mr_value, last_exec_stream_value, last_sync_stream_value, reset_exec_observation};
+use crate::common::{
+    execution_budget_token, last_exec_mr_value, last_exec_stream_value, last_sync_stream_value, reset_exec_observation,
+};
 
 fn row_major_pack_interleaves_columns_on_target_runtime() {
     let input_runtime = Runtime::new().unwrap();
@@ -327,30 +329,84 @@ fn unpack_dense_matrix_recovers_columns_on_device() {
     }
 }
 
-fn widen_packed_matrix_to_float64_is_exact_on_target_runtime() {
+/// Bit patterns, so that a comparison covers NaN and signed zero.
+fn bits32(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|value| if value.is_nan() { f32::NAN.to_bits() } else { value.to_bits() }).collect()
+}
+
+fn bits64(values: &[f64]) -> Vec<u64> {
+    values.iter().map(|value| if value.is_nan() { f64::NAN.to_bits() } else { value.to_bits() }).collect()
+}
+
+fn nulls_as_nan_pack_converts_each_column_once_on_target_runtime() {
     let input_runtime = Runtime::new().unwrap();
     let output_runtime = Runtime::new().unwrap();
-    let values = [0.1f32, -3.5, 16_777_217.0, f32::MIN_POSITIVE, 7.25, -0.0];
-    let first = input_runtime.column_from_slice(&values[..3]).unwrap();
-    let second = input_runtime.column_from_slice(&values[3..]).unwrap();
-    for layout in [DenseMatrixLayout::RowMajor, DenseMatrixLayout::ColumnMajor] {
-        let narrow = input_runtime.pack_columns(&[&first, &second], layout).unwrap();
-        let wide = output_runtime.widen_packed_matrix_to_float64(&narrow).unwrap();
+    // 2^60 + 2^36 + 1 lies just above halfway between two Float32 values. It
+    // rounds up in one step, and down when Float64 absorbs the last bit first.
+    let large = (1_i64 << 60) + (1 << 36) + 1;
+    let singles = input_runtime.column_from_slice(&[0.5_f32, f32::NAN, -0.0]).unwrap();
+    let host = RecordBatch::try_from_iter([
+        ("integers", Arc::new(Int64Array::from(vec![Some(large), None, Some(-3)])) as Arc<dyn Array>),
+        ("doubles", Arc::new(Float64Array::from(vec![None, Some(16_777_217.0), Some(0.1)]))),
+    ])
+    .unwrap();
+    let nullable = DataFrame::from_record_batch(&input_runtime, &host).unwrap();
+    let (integers, doubles) = (nullable.series("integers").unwrap(), nullable.series("doubles").unwrap());
+    let columns = [&singles, integers.as_column(), doubles.as_column()];
 
-        assert_eq!(wide.shape(), [3, 2]);
-        assert_eq!(wide.layout(), layout);
-        assert_eq!(wide.element(), TypeId::Float64);
-        assert_eq!(wide.binding_id(), output_runtime.binding_id());
-        let expected = narrow.as_column().to_vec::<f32>().unwrap().into_iter().map(f64::from).collect::<Vec<_>>();
-        assert_eq!(wide.as_column().to_vec::<f64>().unwrap(), expected);
-        assert_eq!(wide.validate().unwrap().element(), TypeId::Float64);
-        assert_eq!(narrow.element(), TypeId::Float32);
-        assert_eq!(narrow.as_column().to_vec::<f32>().unwrap().len(), 6);
+    let packed = output_runtime.pack_columns_nulls_as_nan(&columns, TypeId::Float32).unwrap();
+    assert_eq!((packed.shape(), packed.layout()), ([3, 3], DenseMatrixLayout::RowMajor));
+    assert_eq!(packed.binding_id(), output_runtime.binding_id());
+    assert_eq!(
+        bits32(&packed.as_column().to_vec::<f32>().unwrap()),
+        bits32(&[0.5, large as f32, f32::NAN, f32::NAN, f32::NAN, 16_777_216.0, -0.0, -3.0, 0.1])
+    );
+    assert_ne!(large as f32, large as f64 as f32);
+    assert_eq!(packed.validate_missing_as_nan().unwrap().element(), TypeId::Float32);
+    assert_eq!(packed.validate().unwrap_err().detail_value("non_finite_count"), Some("3"));
+
+    let packed = output_runtime.pack_columns_nulls_as_nan(&columns, TypeId::Float64).unwrap();
+    assert_eq!(
+        bits64(&packed.as_column().to_vec::<f64>().unwrap()),
+        bits64(&[0.5, large as f64, f64::NAN, f64::NAN, f64::NAN, 16_777_217.0, -0.0, -3.0, 0.1])
+    );
+    packed.validate_missing_as_nan().unwrap();
+}
+
+fn nulls_as_nan_pack_allocates_only_its_output() {
+    const ROWS: usize = 1 << 16;
+    let input_runtime = Runtime::new().unwrap();
+    let singles = input_runtime.column_from_slice(&vec![0.5_f32; ROWS]).unwrap();
+    let validity = (0..ROWS).map(|row| row % 3 != 0).collect::<Vec<_>>();
+    let integers = input_runtime.column_from_slice_nullable(&vec![7_i64; ROWS], &validity).unwrap();
+    let doubles = input_runtime.column_from_slice_nullable(&vec![0.25_f64; ROWS], &validity).unwrap();
+    for (columns, element, element_bytes) in
+        [([&singles; 8], TypeId::Float64, 8), ([&integers; 8], TypeId::Float32, 4), ([&doubles; 8], TypeId::Float64, 8)]
+    {
+        let runtime = Runtime::builder().with_device_memory_manager().build().unwrap();
+        let output_bytes = ROWS * 8 * element_bytes;
+        let token = execution_budget_token(
+            &runtime,
+            ExecutionBudgetRequest::new(4 * output_bytes).with_boundary("nulls_as_nan_pack"),
+        )
+        .unwrap();
+        let packed = runtime.pack_columns_nulls_as_nan(&columns, element).unwrap();
+        assert_eq!(packed.shape(), [ROWS, 8]);
+        assert_eq!(token.reservation_usage().unwrap().peak_bytes, output_bytes as u64, "{element}");
     }
-    let double = input_runtime.column_from_slice(&[1.5f64, -2.0]).unwrap();
-    let double = input_runtime.pack_columns(&[&double], DenseMatrixLayout::RowMajor).unwrap();
-    let error = output_runtime.widen_packed_matrix_to_float64(&double).unwrap_err();
-    assert_eq!(error.code(), ErrorCode::TypeMismatch);
+}
+
+fn missing_as_nan_validation_rejects_infinite_and_out_of_range_values() {
+    let runtime = Runtime::new().unwrap();
+    let column = runtime.column_from_slice(&[f64::NAN, 1.0e300, f64::NEG_INFINITY, 1.0]).unwrap();
+    for (element, infinite) in [(TypeId::Float32, "2"), (TypeId::Float64, "1")] {
+        let packed = runtime.pack_columns_nulls_as_nan(&[&column], element).unwrap();
+        let error = packed.validate_missing_as_nan().unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+        assert_eq!(error.detail_value("infinite_count"), Some(infinite), "{element}");
+    }
+    let error = runtime.pack_columns_nulls_as_nan(&[], TypeId::Float32).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::EmptyInput);
 }
 
 fn narrow_packed_matrix_to_float32_rounds_on_target_runtime() {
@@ -390,8 +446,13 @@ pub(super) const CASES: &[(&str, fn())] = &[
     ),
     ("matrix_tests::column_major_pack_concatenates_columns", column_major_pack_concatenates_columns),
     (
-        "matrix_tests::widen_packed_matrix_to_float64_is_exact_on_target_runtime",
-        widen_packed_matrix_to_float64_is_exact_on_target_runtime,
+        "matrix_tests::nulls_as_nan_pack_converts_each_column_once_on_target_runtime",
+        nulls_as_nan_pack_converts_each_column_once_on_target_runtime,
+    ),
+    ("matrix_tests::nulls_as_nan_pack_allocates_only_its_output", nulls_as_nan_pack_allocates_only_its_output),
+    (
+        "matrix_tests::missing_as_nan_validation_rejects_infinite_and_out_of_range_values",
+        missing_as_nan_validation_rejects_infinite_and_out_of_range_values,
     ),
     (
         "matrix_tests::narrow_packed_matrix_to_float32_rounds_on_target_runtime",

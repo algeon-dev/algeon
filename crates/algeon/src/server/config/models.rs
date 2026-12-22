@@ -8,8 +8,12 @@ pub(super) fn models_config(
     sources: &ConfigSources,
 ) -> Result<Option<CumlModelStoreConfig>> {
     let Some(root) = &file.root else {
-        if file.max_model_bytes.is_some() {
-            return Err(sources.invalid("models.max_model_bytes", "requires models.root"));
+        for (field, value) in
+            [("models.max_model_bytes", file.max_model_bytes), ("models.cache_limit_bytes", file.cache_limit_bytes)]
+        {
+            if value.is_some() {
+                return Err(sources.invalid(field, "requires models.root"));
+            }
         }
         return Ok(None);
     };
@@ -23,5 +27,6 @@ pub(super) fn models_config(
     if !root.is_dir() {
         return Err(sources.invalid("models.root", format!("`{}` is not a directory", root.display())));
     }
-    Ok(Some(CumlModelStoreConfig { root, max_model_bytes }))
+    let cache_limit_bytes = file.cache_limit_bytes.unwrap_or(CumlModelStoreConfig::DEFAULT_CACHE_LIMIT_BYTES);
+    Ok(Some(CumlModelStoreConfig { root, max_model_bytes, cache_limit_bytes }))
 }

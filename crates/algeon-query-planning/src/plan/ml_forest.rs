@@ -104,8 +104,8 @@ impl fmt::Display for MlForestModelFormat {
     }
 }
 
-/// Floating-point type of the imported forest. Double forests score Float64
-/// features, so execution widens the Float32 input matrix.
+/// Floating-point type of the imported forest, which is the type execution
+/// converts every feature column to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MlForestPrecision {
     /// Forest scoring uses Float32 feature values.
@@ -171,6 +171,25 @@ impl fmt::Display for MlForestOutputContract {
     }
 }
 
+/// Whether the planning pass that bound a model parsed its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MlForestModelCacheOutcome {
+    /// The parsed model came from the model cache.
+    Hit,
+    /// The planning pass parsed the file.
+    Miss,
+}
+
+impl MlForestModelCacheOutcome {
+    /// Label recorded with the import stage in execution metrics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hit => "cache_hit",
+            Self::Miss => "cache_miss",
+        }
+    }
+}
+
 /// Facts nvForest's importer reported for the planned model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MlForestModelFacts {
@@ -190,7 +209,8 @@ pub struct MlForestModelFacts {
 /// file's digest, and the facts execution re-proves at import. `Debug`,
 /// equality, ordering, and hashing cover the digest and facts, never the
 /// checkpoint bytes, so plan fingerprints change with the source file without
-/// embedding it.
+/// embedding it. They leave out the cache outcome too, because it says how the
+/// model was obtained and not which model it is.
 #[derive(Clone)]
 pub struct MlForestModelSnapshot {
     checkpoint: Arc<[u8]>,
@@ -199,26 +219,28 @@ pub struct MlForestModelSnapshot {
     facts: MlForestModelFacts,
     output: MlForestOutputContract,
     feature_names: Option<Arc<[String]>>,
+    cache_outcome: MlForestModelCacheOutcome,
 }
 
 impl MlForestModelSnapshot {
-    /// Digests `source` and retains shared ownership of the derived checkpoint.
+    /// Binds the checkpoint derived from the source file whose SHA-256 is
+    /// `digest`. The snapshot shares ownership of the checkpoint bytes.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidPlan` for empty source or checkpoint bytes, zero feature,
+    /// Returns `InvalidPlan` for an empty checkpoint, zero feature,
     /// tree, or output-stride facts, or an output shape incompatible with the
     /// native stride. Vector and class-index outputs require a stride of at least two.
     pub fn new(
-        source: &[u8],
-        checkpoint: impl Into<Arc<[u8]>>,
+        digest: MlForestModelDigest,
+        checkpoint: Arc<[u8]>,
         format: MlForestModelFormat,
         facts: MlForestModelFacts,
         output: MlForestOutputContract,
+        cache_outcome: MlForestModelCacheOutcome,
     ) -> Result<Self> {
-        let checkpoint = checkpoint.into();
-        if source.is_empty() || checkpoint.is_empty() {
-            return Err(QueryError::new(QueryErrorCode::InvalidPlan, SNAPSHOT, "forest model bytes are empty")
+        if checkpoint.is_empty() {
+            return Err(QueryError::new(QueryErrorCode::InvalidPlan, SNAPSHOT, "forest checkpoint is empty")
                 .with_fact("reason", "empty_forest_model"));
         }
         if facts.num_features == 0 || facts.num_trees == 0 || facts.native_output_stride == 0 {
@@ -244,7 +266,7 @@ impl MlForestModelSnapshot {
             .with_fact("output", output)
             .with_fact("native_output_stride", stride));
         }
-        Ok(Self { checkpoint, digest: MlForestModelDigest::of(source), format, facts, output, feature_names: None })
+        Ok(Self { checkpoint, digest, format, facts, output, feature_names: None, cache_outcome })
     }
 
     /// Attaches the feature names the source file stores, in feature order.
@@ -253,7 +275,7 @@ impl MlForestModelSnapshot {
     /// # Errors
     ///
     /// Returns `InvalidPlan` unless there is one distinct name per feature.
-    pub fn with_feature_names(mut self, names: Vec<String>) -> Result<Self> {
+    pub fn with_feature_names(mut self, names: Arc<[String]>) -> Result<Self> {
         let distinct = names.iter().collect::<HashSet<_>>().len();
         if names.len() != self.facts.num_features || distinct != names.len() {
             return Err(QueryError::new(
@@ -266,7 +288,7 @@ impl MlForestModelSnapshot {
             .with_fact("names", names.len())
             .with_fact("distinct_names", distinct));
         }
-        self.feature_names = Some(names.into());
+        self.feature_names = Some(names);
         Ok(self)
     }
 
@@ -309,6 +331,11 @@ impl MlForestModelSnapshot {
     /// Returns the imported forest's feature arithmetic precision.
     pub fn precision(&self) -> MlForestPrecision {
         self.facts.precision
+    }
+
+    /// Whether the planning pass that bound this snapshot parsed the file.
+    pub fn cache_outcome(&self) -> MlForestModelCacheOutcome {
+        self.cache_outcome
     }
 
     fn identity(&self) -> (MlForestModelDigest, MlForestModelFormat, MlForestModelFacts, MlForestOutputContract) {
@@ -373,8 +400,8 @@ mod tests {
     use sha2::{Digest as _, Sha256};
 
     use super::{
-        MlForestModelDigest, MlForestModelFacts, MlForestModelFormat, MlForestModelSnapshot, MlForestOutputContract,
-        MlForestPrecision,
+        MlForestModelCacheOutcome, MlForestModelDigest, MlForestModelFacts, MlForestModelFormat, MlForestModelSnapshot,
+        MlForestOutputContract, MlForestPrecision,
     };
 
     const FACTS: MlForestModelFacts = MlForestModelFacts {
@@ -386,11 +413,12 @@ mod tests {
 
     fn snapshot(source: &[u8], checkpoint: &[u8]) -> MlForestModelSnapshot {
         MlForestModelSnapshot::new(
-            source,
-            checkpoint.to_vec(),
+            MlForestModelDigest::of(source),
+            checkpoint.into(),
             MlForestModelFormat::XgboostJson,
             FACTS,
             MlForestOutputContract::Score,
+            MlForestModelCacheOutcome::Miss,
         )
         .unwrap()
     }
@@ -422,23 +450,29 @@ mod tests {
     }
 
     #[test]
-    fn constructor_rejects_empty_bytes_zero_facts_and_contracts_the_stride_cannot_produce() {
-        let rejected = |source: &[u8], checkpoint: &[u8], facts: MlForestModelFacts, output| {
-            MlForestModelSnapshot::new(source, checkpoint.to_vec(), MlForestModelFormat::LightGbm, facts, output)
-                .unwrap_err()
-                .fact_value("reason")
-                .map(str::to_owned)
+    fn constructor_rejects_an_empty_checkpoint_zero_facts_and_contracts_the_stride_cannot_produce() {
+        let bind = |checkpoint: &[u8], facts, output| {
+            MlForestModelSnapshot::new(
+                MlForestModelDigest::of(b"s"),
+                checkpoint.into(),
+                MlForestModelFormat::LightGbm,
+                facts,
+                output,
+                MlForestModelCacheOutcome::Miss,
+            )
+        };
+        let rejected = |checkpoint: &[u8], facts: MlForestModelFacts, output| {
+            bind(checkpoint, facts, output).unwrap_err().fact_value("reason").map(str::to_owned)
         };
         let score = MlForestOutputContract::Score;
         let with_stride = |stride| MlForestModelFacts { native_output_stride: stride, ..FACTS };
-        assert_eq!(rejected(b"", b"c", FACTS, score).as_deref(), Some("empty_forest_model"));
-        assert_eq!(rejected(b"s", b"", FACTS, score).as_deref(), Some("empty_forest_model"));
+        assert_eq!(rejected(b"", FACTS, score).as_deref(), Some("empty_forest_model"));
         for facts in [
             MlForestModelFacts { num_features: 0, ..FACTS },
             MlForestModelFacts { num_trees: 0, ..FACTS },
             with_stride(0),
         ] {
-            assert_eq!(rejected(b"s", b"c", facts, score).as_deref(), Some("invalid_forest_facts"));
+            assert_eq!(rejected(b"c", facts, score).as_deref(), Some("invalid_forest_facts"));
         }
         for (facts, output) in [
             (with_stride(3), score),
@@ -447,24 +481,12 @@ mod tests {
             (with_stride(1), MlForestOutputContract::ClassIndex { classes: 1 }),
             (with_stride(3), MlForestOutputContract::ClassIndex { classes: 2 }),
         ] {
-            assert_eq!(
-                rejected(b"s", b"c", facts, output).as_deref(),
-                Some("forest_output_contract_mismatch"),
-                "{output}"
-            );
+            assert_eq!(rejected(b"c", facts, output).as_deref(), Some("forest_output_contract_mismatch"), "{output}");
         }
         for (stride, output) in
             [(1, score), (3, MlForestOutputContract::Vector(3)), (3, MlForestOutputContract::ClassIndex { classes: 3 })]
         {
-            let model = MlForestModelSnapshot::new(
-                b"s",
-                b"c".to_vec(),
-                MlForestModelFormat::XgboostJson,
-                with_stride(stride),
-                output,
-            )
-            .unwrap();
-            assert_eq!(model.output(), output);
+            assert_eq!(bind(b"c", with_stride(stride), output).unwrap().output(), output);
         }
     }
 }

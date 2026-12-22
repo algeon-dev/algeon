@@ -10,7 +10,7 @@ use std::{
 use std::{os::unix::fs::symlink, process::Command, sync::mpsc, thread, time::Duration};
 
 #[cfg(feature = "cuml")]
-use algeon::cuml_sql::DenseVectorBinding;
+use algeon::{cuml_sql::DenseVectorBinding, error::QueryFailure};
 use algeon::{
     cuml_sql::{
         CUML_FOREST_PREDICT_FUNCTION, CUML_HDBSCAN_FUNCTION, CUML_LOGISTIC_REGRESSION_FUNCTION,
@@ -50,12 +50,11 @@ use datafusion::{
         SendableRecordBatchStream,
     },
 };
-#[cfg(feature = "cuml")]
-use query_planning::plan::MlForestModelDigest;
 use query_planning::plan::{
-    CumlOutputContract, MlForestModelFacts, MlForestModelFormat, MlForestModelSnapshot, MlForestOutputContract,
-    MlForestPrecision, VectorElementType, ml_classification_output_schema, ml_embedding_output_schema,
-    ml_forest_output_schema, ml_hdbscan_output_schema, ml_regression_output_schema, vector_pca_output_schema,
+    CumlOutputContract, MlForestModelCacheOutcome, MlForestModelDigest, MlForestModelFacts, MlForestModelFormat,
+    MlForestModelSnapshot, MlForestOutputContract, MlForestPrecision, VectorElementType,
+    ml_classification_output_schema, ml_embedding_output_schema, ml_forest_output_schema, ml_hdbscan_output_schema,
+    ml_regression_output_schema, vector_pca_output_schema,
 };
 #[cfg(feature = "cuml")]
 use tokio::runtime::Builder;
@@ -271,8 +270,8 @@ async fn new_options_and_exact_row_count_have_structured_validation() {
         .unwrap();
     let model = Arc::new(
         MlForestModelSnapshot::new(
-            b"source",
-            b"checkpoint".to_vec(),
+            MlForestModelDigest::of(b"source"),
+            b"checkpoint".as_slice().into(),
             MlForestModelFormat::XgboostJson,
             MlForestModelFacts {
                 num_features: 2,
@@ -281,6 +280,7 @@ async fn new_options_and_exact_row_count_have_structured_validation() {
                 precision: MlForestPrecision::Single,
             },
             MlForestOutputContract::Score,
+            MlForestModelCacheOutcome::Miss,
         )
         .unwrap(),
     );
@@ -465,10 +465,19 @@ fn captured_specs_and_generated_reference_pages_match_the_canonical_registry() {
         for element in descriptor.vector_element_support {
             assert!(element_types.contains(&format!("`{}`", element.as_str())), "{}", page_path.display());
         }
-        // Float64 features are narrowed to Float32; a forest model keeps
-        // Float32 input, because its own precision decides the device width.
         let elements: &[VectorElementType] = if descriptor.operation == CumlOperation::ForestPredict {
-            &[VectorElementType::Float32]
+            &[
+                VectorElementType::Float32,
+                VectorElementType::Float64,
+                VectorElementType::Int8,
+                VectorElementType::Int16,
+                VectorElementType::Int32,
+                VectorElementType::Int64,
+                VectorElementType::UInt8,
+                VectorElementType::UInt16,
+                VectorElementType::UInt32,
+                VectorElementType::UInt64,
+            ]
         } else {
             &[VectorElementType::Float32, VectorElementType::Float64]
         };
@@ -951,7 +960,8 @@ async fn schema_rejections_preserve_structured_reasons_and_narrowed_float64_supp
             .unwrap();
         let elements = descriptor.vector_element_support.iter().map(|element| element.as_str()).collect::<Vec<_>>();
         assert_eq!(features["element_types"], serde_json::json!(elements), "{name}");
-        assert!(list_rule.contains(&format!("of {} elements", elements.join(" or "))), "{name}: {list_rule}");
+        let separator = if descriptor.operation == CumlOperation::ForestPredict { ", " } else { " or " };
+        assert!(list_rule.contains(&format!("of {} elements", elements.join(separator))), "{name}: {list_rule}");
     }
 }
 
@@ -1106,6 +1116,7 @@ impl ForestModels {
             "xgb_named_features.json",
             "xgb_named_features_ubj.ubj",
             "lgb_named_features.txt",
+            "lgb_zero_as_missing.txt",
             "corrupt.json",
         ] {
             fs::copy(forest_fixture(name), root.join(name)).unwrap();
@@ -1118,7 +1129,9 @@ impl ForestModels {
     }
 
     fn config(&self, max_model_bytes: u64) -> CumlSqlConfig {
-        CumlSqlConfig { model_store: Some(CumlModelStoreConfig { root: self.root(), max_model_bytes }) }
+        CumlSqlConfig {
+            model_store: Some(CumlModelStoreConfig { max_model_bytes, ..CumlModelStoreConfig::new(self.root()) }),
+        }
     }
 
     fn context(&self) -> SessionContext {
@@ -1252,6 +1265,50 @@ async fn forest_predict_rewrites_reuse_the_planned_model_without_rereading_the_f
     assert_eq!(rewritten.model().unwrap().digest(), node.model().unwrap().digest());
 }
 
+/// A planning pass parses a model only when no pass before it parsed the same
+/// content, whatever file and session the content came from.
+#[cfg(feature = "cuml")]
+#[tokio::test]
+async fn forest_predict_parses_each_model_content_once_per_store() {
+    async fn load(ctx: &SessionContext, model: &str) -> (MlForestModelDigest, MlForestModelCacheOutcome) {
+        let sql = forest_sql(model, "xgboost_json", "");
+        let logical = ctx.state().create_logical_plan(&sql).await.unwrap();
+        let model = find_logical(&logical).unwrap().model().unwrap();
+        (model.digest(), model.cache_outcome())
+    }
+    const HIT: MlForestModelCacheOutcome = MlForestModelCacheOutcome::Hit;
+    const MISS: MlForestModelCacheOutcome = MlForestModelCacheOutcome::Miss;
+    let models = ForestModels::new();
+    let path = models.root().join("xgb_binary_logistic.json");
+    let ctx = models.context();
+    let (original, outcome) = load(&ctx, "xgb_binary_logistic.json").await;
+    assert_eq!(outcome, MISS);
+    assert_eq!(load(&ctx, "xgb_binary_logistic.json").await, (original, HIT));
+    let other_session = SessionContext::new_with_state(ctx.state());
+    assert_eq!(load(&other_session, "xgb_binary_logistic.json").await, (original, HIT));
+    fs::copy(&path, models.root().join("copy.json")).unwrap();
+    assert_eq!(load(&ctx, "copy.json").await, (original, HIT));
+
+    // Same size and modification time, other content.
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut content = fs::read(&path).unwrap();
+    let digit = content.iter().rposition(u8::is_ascii_digit).unwrap();
+    content[digit] = if content[digit] == b'0' { b'1' } else { b'0' };
+    fs::write(&path, &content).unwrap();
+    fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    let (changed, outcome) = load(&ctx, "xgb_binary_logistic.json").await;
+    assert_eq!((changed, outcome), (MlForestModelDigest::of(&content), MISS));
+    assert_ne!(changed, original);
+    assert_eq!(load(&ctx, "copy.json").await, (original, HIT));
+
+    let mut config = models.config(CumlModelStoreConfig::DEFAULT_MAX_MODEL_BYTES);
+    config.model_store.as_mut().unwrap().cache_limit_bytes = 0;
+    let uncached = context_with(config);
+    for _ in 0..2 {
+        assert_eq!(load(&uncached, "copy.json").await, (original, MISS));
+    }
+}
+
 #[cfg(feature = "cuml")]
 #[tokio::test]
 async fn forest_predict_resolves_models_beneath_the_root_opened_at_install() {
@@ -1358,12 +1415,35 @@ async fn forest_predict_reports_structured_option_model_and_schema_rejections() 
         (forest_sql("corrupt.json", "xgboost_json", ""), "model_rejected"),
         (forest_sql("xgb_multi_target.json", "xgboost_json", ""), "model_rejected"),
         (forest_sql("xgb_binary_logistic.json", "lightgbm", ""), "model_rejected"),
+        (forest_sql("lgb_zero_as_missing.txt", "lightgbm", ""), "model_rejected"),
         (
             forest_sql("xgb_binary_logistic.json", "xgboost_json", ", output => 'class_index'"),
             "class_index_requires_multiple_outputs",
         ),
     ] {
         assert_eq!(forest_rejection(&ctx, &statement).await.0.as_deref(), Some(reason), "{statement:.200}");
+    }
+    // The caller learns a cause the engine found itself. An importer message
+    // can quote the model file, so the caller gets only the format it failed.
+    for (model, format, rejection, message) in [
+        (
+            "lgb_zero_as_missing.txt",
+            "lightgbm",
+            Some("zero_as_missing"),
+            "cuml_forest_predict cannot score the model file: LightGBM models trained with zero_as_missing=true are \
+             not supported; retrain the model with zero_as_missing=false",
+        ),
+        (
+            "corrupt.json",
+            "xgboost_json",
+            None,
+            "cuml_forest_predict cannot score the model file: nvForest cannot load it as a single-target \
+             xgboost_json model",
+        ),
+    ] {
+        let error = ctx.state().create_logical_plan(&forest_sql(model, format, "")).await.unwrap_err();
+        assert_eq!(error.find_algeon_error().unwrap().fact_value("rejection"), rejection, "{model}");
+        assert_eq!(QueryFailure::from(error).client_message(), message, "{model}");
     }
     let error = ctx
         .state()

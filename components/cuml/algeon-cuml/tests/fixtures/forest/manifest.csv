@@ -11,3 +11,6 @@ xgb_multiclass_tie,xgb_multiclass_tie.json,xgboost_json,16,4,1,handcrafted: 3 le
 lgb_threshold_boundary,lgb_threshold_boundary.txt,lightgbm,4,1,1,handcrafted single-split tree; 1 feature; threshold = 1 - 2**-26 = 0.99999998509883881 written with 17 significant digits; np.float32(threshold) == 1.0; so a float32 cast of the threshold flips the branch decision for input 1.0. Rows: 1.0; 0.99999994 (float32 just below 1); 0.5; 2.0
 xgb_multi_target,xgb_multi_target.json,xgboost_json,16,4,0,multi-target model (num_target=2); rejection-path fixture; no expected/gtil files
 corrupt,corrupt.json,xgboost_json,0,0,0,first half of xgb_binary_logistic.json bytes; for parse-error tests
+xgb_missing_values,xgb_missing_values.json,xgboost_json,64,5,1,missing values in every feature and mixed column types; input is missing_values.input.csv
+lgb_missing_values,lgb_missing_values.txt,lightgbm,64,5,1,missing values in every feature and mixed column types; input is missing_values.input.csv
+lgb_zero_as_missing,lgb_zero_as_missing.txt,lightgbm,0,5,0,trained with zero_as_missing; rejection fixture; no input/expected/gtil files

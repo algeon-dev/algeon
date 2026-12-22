@@ -1168,6 +1168,7 @@ impl Error {
             "relation_role",
             "training_rows",
             "non_finite_count",
+            "infinite_count",
             "null_count",
             "occurrence_id",
             "node_id",

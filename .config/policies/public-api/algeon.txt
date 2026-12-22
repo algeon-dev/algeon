@@ -607,9 +607,11 @@ pub fn algeon::cuml_sql::CumlLogicalNode::schema(&self) -> &datafusion_common::d
 pub fn algeon::cuml_sql::CumlLogicalNode::supports_limit_pushdown(&self) -> bool
 pub fn algeon::cuml_sql::CumlLogicalNode::with_exprs_and_inputs(&self, alloc::vec::Vec<datafusion_expr::expr::Expr>, alloc::vec::Vec<datafusion_expr::logical_plan::plan::LogicalPlan>) -> datafusion_common::error::Result<Self>
 pub struct algeon::cuml_sql::CumlModelStoreConfig
+pub algeon::cuml_sql::CumlModelStoreConfig::cache_limit_bytes: u64
 pub algeon::cuml_sql::CumlModelStoreConfig::max_model_bytes: u64
 pub algeon::cuml_sql::CumlModelStoreConfig::root: std::path::PathBuf
 impl algeon::cuml_sql::CumlModelStoreConfig
+pub const algeon::cuml_sql::CumlModelStoreConfig::DEFAULT_CACHE_LIMIT_BYTES: u64
 pub const algeon::cuml_sql::CumlModelStoreConfig::DEFAULT_MAX_MODEL_BYTES: u64
 pub fn algeon::cuml_sql::CumlModelStoreConfig::new(impl core::convert::Into<std::path::PathBuf>) -> Self
 pub struct algeon::cuml_sql::CumlRelationBinding
