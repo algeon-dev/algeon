@@ -17,7 +17,7 @@ use arrow::{
 };
 use arrow_flight::{FlightData, encode::FlightDataEncoderBuilder, error::FlightError};
 use cudf::frame::dataframe::HostBatchCursorConfig;
-use futures::{Stream, stream::iter, task::noop_waker_ref};
+use futures::{Stream, StreamExt, stream::iter, task::noop_waker_ref};
 use prost::Message;
 
 use super::{Array, BoxStream, Error, ErrorCode, adapter_error_status};
@@ -397,6 +397,28 @@ impl Stream for ExactFlightFrameGuard {
     }
 }
 
+/// Presents `batch` under the announced `schema` when they differ only in
+/// columns the batch promises are non-null and the schema does not.
+///
+/// The announced schema comes from the logical plan. Physical planning can
+/// narrow nullability, as when DataFusion answers `MIN` from Parquet
+/// statistics with a literal, and the Flight encoder accepts only an equal
+/// schema. Any other difference is returned unchanged for the encoder to
+/// reject.
+fn widen_nullability(batch: RecordBatch, schema: &Arc<Schema>) -> Result<RecordBatch, FlightError> {
+    let actual = batch.schema_ref();
+    if actual == schema {
+        return Ok(batch);
+    }
+    let differs_only_by_wider_nullability = actual.metadata() == schema.metadata()
+        && actual.fields().len() == schema.fields().len()
+        && actual.fields().iter().zip(schema.fields()).all(|(actual, announced)| {
+            actual == announced
+                || (announced.is_nullable() && actual.as_ref().clone().with_nullable(true) == **announced)
+        });
+    if differs_only_by_wider_nullability { Ok(batch.with_schema(Arc::clone(schema))?) } else { Ok(batch) }
+}
+
 pub(super) fn encode_flight_data_stream<S>(
     schema: Arc<Schema>,
     input: S,
@@ -404,6 +426,8 @@ pub(super) fn encode_flight_data_stream<S>(
 where
     S: Stream<Item = Result<RecordBatch, FlightError>> + Send + 'static,
 {
+    let announced = Arc::clone(&schema);
+    let input = input.map(move |batch| widen_nullability(batch?, &announced));
     let limited = FlightFrameLimiter::new(input, MAX_FLIGHT_FRAME_BYTES);
     let encoded =
         FlightDataEncoderBuilder::new().with_schema(schema).with_max_flight_data_size(usize::MAX).build(limited);
@@ -428,7 +452,7 @@ mod tests {
         ipc::{MessageHeader, root_as_message},
     };
     use arrow_flight::{decode::FlightRecordBatchStream, encode::DictionaryHandling};
-    use futures::{StreamExt, TryStreamExt};
+    use futures::TryStreamExt;
     use tonic::Code;
 
     use super::*;
@@ -711,6 +735,33 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(actual, values[32..128]);
+    }
+
+    #[tokio::test]
+    async fn announced_schema_may_widen_nullability_and_nothing_else() {
+        let value_field = |nullable| Field::new("value", DataType::Int32, nullable);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![value_field(false)])),
+            vec![Arc::new(Int32Array::from(vec![7]))],
+        )
+        .unwrap();
+        let encode = |field: Field, batch: RecordBatch| {
+            encode_flight_data_stream(Arc::new(Schema::new(vec![field])), iter([Ok::<_, FlightError>(batch)]))
+                .try_collect::<Vec<_>>()
+        };
+
+        let frames = encode(value_field(true), batch.clone()).await.unwrap();
+        let decoded = FlightRecordBatchStream::new_from_flight_data(iter(frames.into_iter().map(Ok)))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(decoded[0].schema().field(0).is_nullable());
+        assert_eq!(decoded[0].column(0).as_any().downcast_ref::<Int32Array>().unwrap().values(), &[7]);
+
+        encode(Field::new("renamed", DataType::Int32, true), batch.clone()).await.unwrap_err();
+        encode(Field::new("value", DataType::Int64, true), batch.clone()).await.unwrap_err();
+        let nullable = batch.with_schema(Arc::new(Schema::new(vec![value_field(true)]))).unwrap();
+        encode(value_field(false), nullable).await.unwrap_err();
     }
 
     #[tokio::test]

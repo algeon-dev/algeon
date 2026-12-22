@@ -409,3 +409,78 @@ async fn backend_clone_installed_sessions_share_identity_queue_and_worker_pool_r
     assert!(close.gpu_resource_quiescent);
     assert!(close.observation_quiescent);
 }
+
+// DataFusion answers these aggregates from Parquet statistics with literals,
+// so the result batches are non-null while FlightInfo announced nullable
+// columns.
+async fn assert_statistics_min_max_reach_the_client(mode: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("extremes.parquet");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("i", DataType::Int64, true),
+        Field::new("f", DataType::Float64, true),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("d", DataType::Date32, true),
+        Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+        Field::new("m", DataType::Decimal128(12, 2), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![Some(3), None, Some(-7)])),
+            Arc::new(Float64Array::from(vec![Some(2.5), None, Some(-0.5)])),
+            Arc::new(StringArray::from(vec![Some("pear"), None, Some("apple")])),
+            Arc::new(Date32Array::from(vec![Some(1), None, Some(0)])),
+            Arc::new(TimestampMicrosecondArray::from(vec![Some(1_000_000), None, Some(0)])),
+            Arc::new(Decimal128Array::from(vec![Some(1_234), None, Some(-5)]).with_precision_and_scale(12, 2).unwrap()),
+        ],
+    )
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let (listener, addr) = free_local_addr();
+    let env = std::collections::BTreeMap::from([("ALGEON_SERVER_NATIVE_EXECUTION_MODE", mode.to_string())]);
+    let mut config = test_server_config_with_env(env);
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    let mut client = connect_with_retry(addr).await;
+    execute_batches(
+        &mut client,
+        &format!("CREATE EXTERNAL TABLE extremes STORED AS PARQUET LOCATION '{}'", path.display()),
+    )
+    .await;
+
+    for (column, min, max) in [
+        ("i", "-7", "3"),
+        ("f", "-0.5", "2.5"),
+        ("s", "apple", "pear"),
+        ("d", "1970-01-01", "1970-01-02"),
+        ("ts", "1970-01-01T00:00:00", "1970-01-01T00:00:01"),
+        ("m", "-0.05", "12.34"),
+    ] {
+        let sql = format!("SELECT MIN({column}), MAX({column}) FROM extremes");
+        let batches = execute_batches(&mut client, &sql).await;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1, "{mode}: {sql}");
+        let value = |index| array_value_to_string(batches[0].column(index), 0).unwrap();
+        assert_eq!((value(0).as_str(), value(1).as_str()), (min, max), "{mode}: {sql}");
+    }
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_required_returns_min_max_answered_from_parquet_statistics() {
+    assert_statistics_min_max_reach_the_client("native_required").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_preferred_returns_min_max_answered_from_parquet_statistics() {
+    assert_statistics_min_max_reach_the_client("native_preferred").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn functions_only_returns_min_max_answered_from_parquet_statistics() {
+    assert_statistics_min_max_reach_the_client("functions_only").await;
+}
