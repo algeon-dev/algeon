@@ -16,7 +16,7 @@ fn test_groupby_negative_num_requests_rejected() {
 
     let (_stream, _mr, exec) = strict_exec_owners();
     let status = unsafe {
-        cudf_sys::cudf_groupby_aggregate_ex(
+        cudf_sys::cudf_groupby_aggregate_with_keys_are_sorted_ex(
             keys_view,
             ptr::null(),
             ptr::null(),
@@ -24,6 +24,7 @@ fn test_groupby_negative_num_requests_rejected() {
             -1,
             0,
             cudf_sys::CUDF_NULL_POLICY_EXCLUDE,
+            0,
             &mut out_keys,
             &mut out_vals,
             &mut out_total,
@@ -63,7 +64,7 @@ fn test_groupby_aggregation_count_mismatch_rejected() {
 
     let (_stream, _mr, exec) = strict_exec_owners();
     let status = unsafe {
-        cudf_sys::cudf_groupby_aggregate_ex(
+        cudf_sys::cudf_groupby_aggregate_with_keys_are_sorted_ex(
             keys_view,
             values.as_ptr(),
             aggregations.as_ptr(),
@@ -71,6 +72,7 @@ fn test_groupby_aggregation_count_mismatch_rejected() {
             1,
             0,
             cudf_sys::CUDF_NULL_POLICY_EXCLUDE,
+            0,
             &mut out_keys,
             &mut out_vals,
             &mut out_total,
@@ -129,6 +131,7 @@ fn test_groupby_invalid_keys_null_policy_rejected() {
             1,
             1,
             99,
+            0,
             raw_out_handle(&mut out_keys),
             (&mut out_vals as *mut *mut cudf_sys::cudf_column_handle).cast(),
             &mut out_total,
@@ -164,7 +167,7 @@ fn test_groupby_zero_aggregations_returns_null_output_array() {
     let mut out_total: i32 = -1;
 
     let status = unsafe {
-        cudf_sys::cudf_groupby_aggregate_ex(
+        cudf_sys::cudf_groupby_aggregate_with_keys_are_sorted_ex(
             keys_view,
             ptr::null(),
             ptr::null(),
@@ -172,6 +175,7 @@ fn test_groupby_zero_aggregations_returns_null_output_array() {
             0,
             0,
             cudf_sys::CUDF_NULL_POLICY_EXCLUDE,
+            0,
             &mut out_keys,
             &mut out_vals,
             &mut out_total,
@@ -217,7 +221,7 @@ fn test_groupby_aggregate_publish_failure_does_not_publish_partial_outputs() {
 
     unsafe { test_support::cudf_test_fail_column_handle_release_after(1) };
     let status = unsafe {
-        cudf_sys::cudf_groupby_aggregate_ex(
+        cudf_sys::cudf_groupby_aggregate_with_keys_are_sorted_ex(
             keys_view,
             values.as_ptr(),
             aggregations.as_ptr(),
@@ -225,6 +229,7 @@ fn test_groupby_aggregate_publish_failure_does_not_publish_partial_outputs() {
             1,
             2,
             cudf_sys::CUDF_NULL_POLICY_EXCLUDE,
+            0,
             &mut out_keys,
             &mut out_vals,
             &mut out_total,

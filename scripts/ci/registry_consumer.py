@@ -153,6 +153,8 @@ def discovery_regressions(output: Path, archives: Path, env: dict[str, str], nat
         override = output / f"override-{component}"
         override.mkdir()
         (override / "lib").symlink_to(native / f"{component}-install/lib", target_is_directory=True)
+        if component == "cudf":
+            (override / "include").symlink_to(native / "cudf-install/include", target_is_directory=True)
         selected = {**env, f"{component.upper()}_INSTALL_DIR": str(override)}
         check(f"{component}-override", selected)
         selector = f"{component.upper()}_INSTALL_DIR"
@@ -186,6 +188,7 @@ def discovery_regressions(output: Path, archives: Path, env: dict[str, str], nat
     marker.parent.mkdir(parents=True)
     (prefix / "lib").symlink_to(native / "cuml-install/lib", target_is_directory=True)
     (prefix / "share/cuml_rust").symlink_to(native / "cuml-install/share/cuml_rust", target_is_directory=True)
+    (prefix / "include").symlink_to(native / "cuml-install/include", target_is_directory=True)
     selected = {**env, "CUML_INSTALL_DIR": str(prefix)}
     marker.write_text(version + "\n")
     check("marker-match", selected)

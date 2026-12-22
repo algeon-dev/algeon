@@ -103,9 +103,6 @@ cudf_status_t cudf_scalar_copy_ex(cudf_scalar_handle src,
 /// failure; a failed cleanup is quarantined and the handle must not be reused.
 cudf_status_t cudf_scalar_destroy(cudf_scalar_handle handle);
 
-/// Get the type_id of a scalar.
-cudf_status_t cudf_scalar_type(cudf_scalar_handle handle, cudf_type_id_t* out);
-
 /// Get the full logical type of a scalar, including decimal scale.
 cudf_status_t cudf_scalar_data_type(cudf_scalar_handle handle,
                                     cudf_type_id_t* out_type_id,

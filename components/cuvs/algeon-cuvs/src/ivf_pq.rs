@@ -195,15 +195,12 @@ impl<T: IvfElement> IvfPqIndex<T> {
                 };
             }
             let mut raw = ptr::null_mut();
-            unsafe { check_cuvs(cuvs_sys::cuvsIvfPqIndexCreate(&mut raw), operation)? };
+            check_cuvs(operation, || unsafe { cuvs_sys::cuvsIvfPqIndexCreate(&mut raw) })?;
             let raw = NonNull::new(raw).ok_or_else(|| invalid_state(operation, "cuVS returned a null IVF-PQ index"))?;
             let mut tensor = DlpackTensor::from_const(dataset.as_tensor());
-            let built = unsafe {
-                check_cuvs(
-                    cuvs_sys::cuvsIvfPqBuild(native, config.as_ptr(), tensor.as_mut_ptr(), raw.as_ptr()),
-                    operation,
-                )
-            };
+            let built = check_cuvs(operation, || unsafe {
+                cuvs_sys::cuvsIvfPqBuild(native, config.as_ptr(), tensor.as_mut_ptr(), raw.as_ptr())
+            });
             let closed = config.close(operation);
             if let Err(error) = built.and(closed) {
                 unsafe {
@@ -279,19 +276,16 @@ impl<T: IvfElement> IvfPqIndex<T> {
             let mut query = DlpackTensor::from_const(queries.as_tensor());
             let mut neighbor = DlpackTensor::from_mut(&mut neighbors_view);
             let mut distance = DlpackTensor::from_mut(&mut distances_view);
-            let result = unsafe {
-                check_cuvs(
-                    cuvs_sys::cuvsIvfPqSearch(
-                        native,
-                        config.as_ptr(),
-                        raw.as_ptr(),
-                        query.as_mut_ptr(),
-                        neighbor.as_mut_ptr(),
-                        distance.as_mut_ptr(),
-                    ),
-                    operation,
+            let result = check_cuvs(operation, || unsafe {
+                cuvs_sys::cuvsIvfPqSearch(
+                    native,
+                    config.as_ptr(),
+                    raw.as_ptr(),
+                    query.as_mut_ptr(),
+                    neighbor.as_mut_ptr(),
+                    distance.as_mut_ptr(),
                 )
-            };
+            });
             result.and(config.close(operation))
         })?;
         let indexed_rows =
@@ -324,8 +318,8 @@ impl<T: IvfElement> IvfPqIndex<T> {
 
     fn close_inner(&mut self, operation: &'static str) -> Result<()> {
         let Some(raw) = self.raw.take() else { return Ok(()) };
-        let result = self.resources.with_native(operation, |_| unsafe {
-            check_cuvs(cuvs_sys::cuvsIvfPqIndexDestroy(raw.as_ptr()), operation)
+        let result = self.resources.with_native(operation, |_| {
+            check_cuvs(operation, || unsafe { cuvs_sys::cuvsIvfPqIndexDestroy(raw.as_ptr()) })
         });
         if result.is_err() {
             self.raw = Some(raw);

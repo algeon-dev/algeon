@@ -1146,19 +1146,6 @@ fn exec_options_unknown_flags_returns_error() {
     );
 }
 
-/// A `cudf_exec_options_t` with a non-zero reserved field is rejected with
-/// `CUDF_ERROR_INVALID_OPERATION`.
-fn exec_options_nonzero_reserved_returns_error() {
-    let mut opts = cudf_sys::cudf_exec_options_t::defaults();
-    opts.reserved[2] = 0xDEAD_BEEF;
-
-    assert_exec_options_copy_validation_error(
-        opts,
-        cudf_sys::CUDF_ERROR_INVALID_OPERATION,
-        "non-zero reserved field should return CUDF_ERROR_INVALID_OPERATION",
-    );
-}
-
 /// A `cudf_exec_options_t` with an explicit device ordinal that does not exist
 /// is rejected as invalid before any execution observation occurs.
 fn exec_options_invalid_explicit_device_returns_error_without_side_effects() {
@@ -1282,7 +1269,6 @@ fn execution_context_tests_cases() {
         ),
         ("exec_options_struct_size_too_small_returns_error", exec_options_struct_size_too_small_returns_error),
         ("exec_options_unknown_flags_returns_error", exec_options_unknown_flags_returns_error),
-        ("exec_options_nonzero_reserved_returns_error", exec_options_nonzero_reserved_returns_error),
         (
             "exec_options_invalid_explicit_device_returns_error_without_side_effects",
             exec_options_invalid_explicit_device_returns_error_without_side_effects,

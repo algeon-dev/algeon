@@ -12,7 +12,8 @@ fn read_bool8_column_data(col: cudf_sys::cudf_column_handle) -> Vec<u8> {
     let view = make_column_view(col);
 
     let mut type_id = cudf_sys::CUDF_TYPE_EMPTY;
-    let status = unsafe { cudf_sys::cudf_column_view_type(view, &mut type_id) };
+    let mut scale = 0;
+    let status = unsafe { cudf_sys::cudf_column_view_data_type(view, &mut type_id, &mut scale) };
     assert_eq!(status, cudf_sys::CUDF_SUCCESS);
     assert_eq!(type_id, cudf_sys::CUDF_TYPE_BOOL8);
 

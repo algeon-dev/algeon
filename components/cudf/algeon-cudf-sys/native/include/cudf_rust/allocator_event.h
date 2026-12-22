@@ -13,7 +13,6 @@ extern "C" {
 /// Number of fixed slots retained by every device-memory-manager allocator
 /// event ring. The producer path never allocates or waits for a reader.
 enum { CUDF_ALLOCATOR_EVENT_RING_CAPACITY = 256 };
-enum { CUDF_ALLOCATOR_EVENT_RESERVED_SLOTS = 4 };
 
 enum {
   /// A monotonic timestamp was captured while handling the allocation failure.
@@ -48,7 +47,6 @@ typedef struct {
   /// First sequence not yet reserved by a producer. All produced sequences are
   /// strictly smaller than this value.
   uint64_t next_sequence;
-  uint64_t reserved[CUDF_ALLOCATOR_EVENT_RESERVED_SLOTS];
 } cudf_allocator_event_ring_bounds_t;
 
 /// One bounded, allocation-free allocator callback record.
@@ -76,7 +74,6 @@ typedef struct {
   uint64_t pool_reserved_high_bytes;
   uint64_t pool_used_current_bytes;
   uint64_t pool_used_high_bytes;
-  uint64_t reserved[CUDF_ALLOCATOR_EVENT_RESERVED_SLOTS];
 } cudf_allocator_event_t;
 
 #ifdef __cplusplus

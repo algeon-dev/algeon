@@ -220,19 +220,6 @@ class native_table_handle_state final : public cudf_table_handle_state {
     return std::make_unique<cudf::table>(_table->view(), stream, mr);
   }
 
-  [[nodiscard]] std::size_t payload_size(cuda::stream_ref stream) const override
-  {
-    std::size_t total = 0;
-    for (auto const& column : _table->view()) {
-      total = checked_size_add(total,
-                               cudf_column_view_payload_size_bytes(column, stream),
-                               "accumulating table column payload");
-    }
-    return total;
-  }
-
-  [[nodiscard]] std::size_t device_allocated_size() const override { return _table->alloc_size(); }
-
   [[nodiscard]] std::optional<cudf_handle_provenance> destroy_provenance() const noexcept override
   {
     return _provenance;
@@ -317,26 +304,6 @@ class column_state_table_handle_state final : public cudf_table_handle_state {
   {
     auto table_view = view();
     return std::make_unique<cudf::table>(table_view, stream, mr);
-  }
-
-  [[nodiscard]] std::size_t payload_size(cuda::stream_ref stream) const override
-  {
-    std::size_t total = 0;
-    for (auto const& column : _columns) {
-      total = checked_size_add(
-        total, column->payload_size(stream), "accumulating foreign table column payload");
-    }
-    return total;
-  }
-
-  [[nodiscard]] std::size_t device_allocated_size() const override
-  {
-    std::size_t total = 0;
-    for (auto const& column : _columns) {
-      total = checked_size_add(
-        total, column->device_allocated_size(), "accumulating foreign table column allocation");
-    }
-    return total;
   }
 
   [[nodiscard]] std::optional<cudf_handle_provenance> destroy_provenance() const noexcept override

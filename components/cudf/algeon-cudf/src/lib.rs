@@ -216,7 +216,7 @@ pub use core::{
     error::{
         BudgetExhaustionDetail, CudfAllocationAttribution, CudfErrorClassification, CudfErrorDetail,
         CudfErrorFailureSource, Error, ErrorCode, ErrorKind, ErrorStatus, Result, allocation_attribution,
-        classify_cudf_error,
+        classify_cudf_error, with_allocation_failure_record,
     },
     memory::{
         AllocatorEvent, AllocatorEventAction, AllocatorEventCompleteness, AllocatorEventDomainIdentity,

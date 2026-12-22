@@ -151,6 +151,7 @@ pub struct cuvs::Error
 impl cuvs::Error
 pub fn cuvs::Error::context(&self) -> impl core::iter::traits::exact_size::ExactSizeIterator<Item = (&'static str, &str)>
 pub fn cuvs::Error::context_value(&self, &str) -> core::option::Option<&str>
+pub fn cuvs::Error::ffi_detail(&self) -> core::option::Option<&cudf::core::error::ffi::CudfErrorDetail>
 pub fn cuvs::Error::is_temporary(&self) -> bool
 pub fn cuvs::Error::kind(&self) -> cuvs::ErrorKind
 pub fn cuvs::Error::message(&self) -> &str
@@ -162,6 +163,7 @@ pub fn cuvs::Error::set_source<E>(self, E) -> Self where E: core::error::Error +
 pub fn cuvs::Error::set_temporary(self) -> Self
 pub fn cuvs::Error::status(&self) -> cuvs::ErrorStatus
 pub fn cuvs::Error::with_context(self, &'static str, impl alloc::string::ToString) -> Self
+pub fn cuvs::Error::with_ffi_detail(self, cudf::core::error::ffi::CudfErrorDetail) -> Self
 pub fn cuvs::Error::with_message(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn cuvs::Error::with_operation(self, &'static str) -> Self
 impl core::error::Error for cuvs::Error
@@ -363,6 +365,7 @@ impl cuvs::PairwiseElement for f32
 pub type f32::Distance = f32
 impl cuvs::PairwiseElement for f64
 pub type f64::Distance = f64
+pub fn cuvs::allocation_attribution(&cuvs::Error) -> cudf::core::error::classification::CudfAllocationAttribution
 pub fn cuvs::fit_transform_owned(&cuvs::CuvsResources, &mut cuvs::OwnedMatrix<f32>, &cuvs::PcaParams, &mut cuvs::PcaOutputBuffers) -> cuvs::Result<cuvs::PcaFitTransform>
 pub fn cuvs::pairwise_distance_into<T: cuvs::PairwiseElement>(&cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, &cuvs::ValidatedDeviceTensor<'_, T>, cuvs::DistanceMetric, &mut cuvs::DeviceBuffer<<T as cuvs::PairwiseElement>::Distance>) -> cuvs::Result<()>
 pub fn cuvs::select_k_into(&cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, f32>, usize, bool, &mut cuvs::DeviceBuffer<f32>, &mut cuvs::DeviceBuffer<i64>) -> cuvs::Result<()>

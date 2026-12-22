@@ -31,20 +31,6 @@ cudf_status_t cudf_dictionary_encode_ex(cudf_column_view_handle input,
                                         cudf_column_handle* out,
                                         cudf_exec_options_t const* options);
 
-/// Decode a dictionary column back to a regular column.
-///
-/// The input must be a DICTIONARY32 column. The result is a regular column
-/// with the same type as the dictionary keys.
-///
-/// The caller must free the result with `cudf_column_destroy`.
-///
-/// `options` must be non-NULL, name an explicit valid device, provide a
-/// non-NULL stream, and provide a non-NULL memory resource. `options->mr` must
-/// outlive the returned column.
-cudf_status_t cudf_dictionary_decode_ex(cudf_column_view_handle dict_column,
-                                        cudf_column_handle* out,
-                                        cudf_exec_options_t const* options);
-
 /// Get the keys column view from a dictionary column.
 ///
 /// The input must be a DICTIONARY32 column. The returned view borrows from
@@ -58,50 +44,6 @@ cudf_status_t cudf_dictionary_keys(cudf_column_view_handle dict_column,
 /// the input and must not outlive it. Free with `cudf_column_view_destroy`.
 cudf_status_t cudf_dictionary_indices(cudf_column_view_handle dict_column,
                                       cudf_column_view_handle* out);
-
-/// Replace the keys of a dictionary column.
-///
-/// Any new elements found in `keys` are added; any existing keys not in
-/// `keys` are removed (rows that referenced removed keys become null).
-/// The indices are updated to reflect the new key positions.
-///
-/// The caller must free the result with `cudf_column_destroy`.
-///
-/// `options` must be non-NULL, name an explicit valid device, provide a
-/// non-NULL stream, and provide a non-NULL memory resource. `options->mr` must
-/// outlive the returned column.
-cudf_status_t cudf_dictionary_set_keys_ex(cudf_column_view_handle dict_column,
-                                          cudf_column_view_handle keys,
-                                          cudf_column_handle* out,
-                                          cudf_exec_options_t const* options);
-
-/// Align multiple dictionary columns to a shared key set.
-///
-/// The keys from all input dictionary columns are concatenated, deduplicated,
-/// and used to re-key each column via `set_keys`. After this call every
-/// output column shares the same key set, so their indices are directly
-/// comparable.
-///
-/// `dict_columns` is an array of `num_columns` dictionary column views.
-/// `out_columns` receives a heap-allocated array of `out_count` column
-/// handles. Each matched column must be freed with `cudf_column_destroy`,
-/// then the array itself must be freed with `cudf_free_column_array`.
-///
-/// Preconditions:
-/// - `num_columns` must be > 0
-/// - `dict_columns` must point to at least `num_columns` entries
-/// - `out_columns` must be non-NULL
-/// - `out_count` must be non-NULL
-/// - on failure, `*out_columns` is set to NULL and `*out_count` is set to 0
-///
-/// `options` must be non-NULL, name an explicit valid device, provide a
-/// non-NULL stream, and provide a non-NULL memory resource. `options->mr` must
-/// outlive all returned columns.
-cudf_status_t cudf_dictionary_match_dictionaries_ex(cudf_column_view_handle const* dict_columns,
-                                                    int32_t num_columns,
-                                                    cudf_column_handle** out_columns,
-                                                    int32_t* out_count,
-                                                    cudf_exec_options_t const* options);
 
 #ifdef __cplusplus
 }

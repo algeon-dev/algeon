@@ -4,8 +4,12 @@
 // while cugraph needs to build a raft::handle_t from a cudf Runtime stream
 // and RMM memory resource before passing it to cugraph_create_resource_handle().
 
+#include "error_detail.h"
+
 #include <cugraph_c/graph.h>
 #include <cugraph_c/resource_handle.h>
+
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -56,16 +60,15 @@ typedef enum cugraph_rs_destroy_status {
   CUGRAPH_RS_DESTROY_INVALID_RESOURCE_KIND = 4
 } cugraph_rs_destroy_status_t;
 
-cugraph_rs_runtime_resource_handle_t *
-cugraph_rs_runtime_resource_handle_create(void *cuda_stream,
-                                          void *device_memory_resource,
-                                          void *memory_resource_owner);
+// On success `*out` owns a new handle. On failure `*out` is null and `error`
+// describes the cause.
+cugraph_error_code_t cugraph_rs_runtime_resource_handle_create(
+    void *cuda_stream, void *device_memory_resource,
+    void *memory_resource_owner, cugraph_rs_runtime_resource_handle_t **out,
+    cugraph_rs_error_detail_t *error);
 
 cugraph_resource_handle_t *cugraph_rs_runtime_resource_handle_get(
     cugraph_rs_runtime_resource_handle_t *handle);
-
-int32_t cugraph_rs_runtime_resource_handle_effective_device_memory(
-    cugraph_rs_runtime_resource_handle_t *handle, size_t *out);
 
 // Inspect CUDA's typed thread/context status after a failed cuGraph C API call.
 // This deliberately avoids classifying failures from human-readable messages.
@@ -77,11 +80,6 @@ cugraph_rs_classify_cuda_failure_after_error(int32_t *cuda_status);
 cugraph_rs_destroy_status_t cugraph_rs_destroy_device_resource(
     void *resource, cugraph_rs_device_resource_kind_t kind,
     int32_t *cuda_status);
-
-// Test-only fault injection. The next destroy on this host thread consumes the
-// owner without crossing the upstream void destructor boundary.
-void cugraph_rs_test_fail_next_device_resource_destroy(
-    cugraph_rs_destroy_status_t status, int32_t cuda_status);
 
 #ifdef __cplusplus
 }

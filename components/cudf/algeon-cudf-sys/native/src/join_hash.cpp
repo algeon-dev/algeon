@@ -180,33 +180,6 @@ cudf_status_t cudf_full_join_ex(cudf_table_view_handle left_keys,
   CUDF_RUST_CATCH
 }
 
-cudf_status_t cudf_cross_join_ex(cudf_table_view_handle left,
-                                 cudf_table_view_handle right,
-                                 cudf_table_handle* out,
-                                 cudf_exec_options_t const* options)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = nullptr;
-  CUDF_RUST_NULL_CHECK(left, "left is null");
-  CUDF_RUST_NULL_CHECK(right, "right is null");
-  CUDF_RUST_TRY
-  {
-    auto exec                       = std::unique_ptr<cudf_exec_context>{};
-    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
-    if (exec_status != CUDF_SUCCESS) { return exec_status; }
-
-    auto* left_view  = reinterpret_cast<cudf::table_view*>(left);
-    auto* right_view = reinterpret_cast<cudf::table_view*>(right);
-
-    {
-      auto result = cudf::cross_join(*left_view, *right_view, exec->stream, exec_mrs(*exec));
-      *out = cudf_release_table_handle(std::move(result), cudf_capture_exec_provenance(*exec));
-    }
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
 cudf_status_t cudf_projected_cross_join_ex(cudf_table_view_handle left_selected,
                                            cudf_table_view_handle right_selected,
                                            size_t left_num_rows,

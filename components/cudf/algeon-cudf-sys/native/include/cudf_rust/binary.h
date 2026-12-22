@@ -71,16 +71,6 @@ cudf_status_t cudf_binary_operation_vs_ex(cudf_column_view_handle lhs,
                                           cudf_column_handle* out,
                                           cudf_exec_options_t const* options);
 
-/// Applies a binary operator to a scalar and a column.
-/// `options` must name an explicit valid device and non-NULL stream/MR.
-/// `options->mr` must outlive the returned column.
-cudf_status_t cudf_binary_operation_sv_ex(cudf_scalar_handle lhs,
-                                          cudf_column_view_handle rhs,
-                                          cudf_binary_operator_t op,
-                                          cudf_data_type_handle output_type,
-                                          cudf_column_handle* out,
-                                          cudf_exec_options_t const* options);
-
 /// Divides the raw values of two decimal columns as
 /// `lhs * 10^digits / rhs`, truncated toward zero, where the scaled dividend may
 /// exceed every decimal storage type. `digits` is between 0 and 38. The result

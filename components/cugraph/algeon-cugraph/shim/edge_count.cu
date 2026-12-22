@@ -1,7 +1,7 @@
 #include "edge_count.h"
-#include "memory_resource_compat.hpp"
+#include "error_translation.hpp"
 
-#include <cudf_rust/error_boundary.hpp>
+#include <cudf_rust/memory_resource_compat.hpp>
 
 #include <rmm/device_uvector.hpp>
 #include <rmm/error.hpp>
@@ -20,24 +20,12 @@
 #include <cuda/stream>
 
 #include <algorithm>
-#include <cstring>
 #include <limits>
-#include <new>
-#include <stdexcept>
 
 namespace {
 
+using cugraph_rs::record_error;
 using DeviceResource = cuda::mr::any_resource<cuda::mr::device_accessible>;
-
-cugraph_error_code_t record_error(cugraph_rs_edge_count_error_t* error,
-                                   cugraph_error_code_t code,
-                                   char const* message)
-{
-  auto const length = std::min(std::strlen(message), sizeof(error->message) - 1);
-  std::memcpy(error->message, message, length);
-  error->message[length] = '\0';
-  return code;
-}
 
 struct logical_count_summary {
   size_t count;
@@ -54,7 +42,7 @@ cugraph_error_code_t count_logical_edges(
   size_t size,
   cugraph_graph_properties_t properties,
   cugraph_rs_edge_count_result_t* result,
-  cugraph_rs_edge_count_error_t* error)
+  cugraph_rs_error_detail_t* error)
 {
   if (size == 0 || (properties.is_multigraph && !properties.is_symmetric)) {
     result->count = size;
@@ -137,14 +125,9 @@ extern "C" cugraph_error_code_t cugraph_rs_count_logical_edges(
   cugraph_type_erased_device_array_view_t const* destinations,
   cugraph_graph_properties_t properties,
   cugraph_rs_edge_count_result_t* result,
-  cugraph_rs_edge_count_error_t* error)
+  cugraph_rs_error_detail_t* error)
 {
-  if (error == nullptr) { return CUGRAPH_INVALID_INPUT; }
-  *error = {};
-  error->allocation_source = CUGRAPH_ALLOCATION_SOURCE_UNKNOWN;
-  error->failure_source = CUGRAPH_ERROR_FAILURE_SOURCE_UNKNOWN;
-  error->cuda_error = -1;
-  try {
+  return cugraph_rs::with_error_detail(error, "unknown logical edge count failure", [&]() -> cugraph_error_code_t {
     if (device_memory_resource == nullptr || sources == nullptr || destinations == nullptr || result == nullptr) {
       return record_error(error, CUGRAPH_INVALID_INPUT, "edge counting requires explicit storage and memory resource");
     }
@@ -172,33 +155,5 @@ extern "C" cugraph_error_code_t cugraph_rs_count_logical_edges(
     }
     return record_error(error, CUGRAPH_UNSUPPORTED_TYPE_COMBINATION,
                         "decompressed edgelist endpoints must have an integer vertex dtype");
-  } catch (cudf::rust::memory::attributed_out_of_memory const& failure) {
-    auto const identity = failure.identity();
-    error->allocation_source = CUGRAPH_ALLOCATION_SOURCE_RMM_OUT_OF_MEMORY;
-    switch (failure.source()) {
-      case CUDF_MEMORY_FAILURE_SOURCE_PHYSICAL: error->failure_source = CUGRAPH_ERROR_FAILURE_SOURCE_PHYSICAL; break;
-      case CUDF_MEMORY_FAILURE_SOURCE_RESERVATION_LIMIT: error->failure_source = CUGRAPH_ERROR_FAILURE_SOURCE_RESERVATION_LIMIT; break;
-      default: break;
-    }
-    error->domain_id = identity.primary_id;
-    error->member_id = identity.secondary_id;
-    error->generation = identity.generation;
-    error->requested_bytes = failure.requested_bytes();
-    error->alignment = failure.alignment();
-    error->cuda_error = failure.cuda_error();
-    return record_error(error, CUGRAPH_ALLOC_ERROR, failure.what());
-  } catch (rmm::out_of_memory const& failure) {
-    error->allocation_source = CUGRAPH_ALLOCATION_SOURCE_RMM_OUT_OF_MEMORY;
-    return record_error(error, CUGRAPH_ALLOC_ERROR, failure.what());
-  } catch (rmm::bad_alloc const& failure) {
-    error->allocation_source = CUGRAPH_ALLOCATION_SOURCE_RMM_BAD_ALLOC;
-    return record_error(error, CUGRAPH_ALLOC_ERROR, failure.what());
-  } catch (std::bad_alloc const& failure) {
-    error->allocation_source = CUGRAPH_ALLOCATION_SOURCE_STD_BAD_ALLOC;
-    return record_error(error, CUGRAPH_ALLOC_ERROR, failure.what());
-  } catch (std::exception const& failure) {
-    return record_error(error, CUGRAPH_UNKNOWN_ERROR, failure.what());
-  } catch (...) {
-    return record_error(error, CUGRAPH_UNKNOWN_ERROR, "unknown logical edge count failure");
-  }
+  });
 }

@@ -350,9 +350,6 @@ cudf_status_t cudf_column_view(cudf_column_handle handle, cudf_column_view_handl
 /// Destroy a column_view handle.
 cudf_status_t cudf_column_view_destroy(cudf_column_view_handle handle);
 
-/// Get the type_id of a column_view.
-cudf_status_t cudf_column_view_type(cudf_column_view_handle handle, cudf_type_id_t* out);
-
 /// Get the full logical type of a column_view, including decimal scale.
 cudf_status_t cudf_column_view_data_type(cudf_column_view_handle handle,
                                          cudf_type_id_t* out_type_id,
@@ -481,22 +478,6 @@ cudf_status_t cudf_column_view_null_mask_to_host_ex(cudf_column_view_handle hand
                                                     size_t buf_size,
                                                     cudf_exec_options_t const* options);
 
-/// Create a column by copying data from an existing device (GPU) pointer.
-///
-/// `device_data` must point to GPU memory with `size` elements of `type_id`.
-/// Performs a device-to-device copy; the new column owns its own memory.
-///
-/// For `size == 0`, `device_data` may be NULL.
-/// For `size > 0`, `device_data` must be non-NULL.
-///
-/// Execution-sensitive production callers must use
-/// `cudf_column_create_from_device_data_ex`; this wrapper rejects calls because
-/// explicit execution options are required.
-cudf_status_t cudf_column_create_from_device_data(cudf_type_id_t type_id,
-                                                  void const* device_data,
-                                                  int32_t size,
-                                                  cudf_column_handle* out);
-
 /// Create a column by copying data from an existing device (GPU) pointer with
 /// explicit execution options.
 ///
@@ -504,7 +485,7 @@ cudf_status_t cudf_column_create_from_device_data(cudf_type_id_t type_id,
 /// non-NULL stream, and a non-NULL memory resource. `options->mr` must outlive
 /// the returned column.
 ///
-/// Unlike `cudf_column_create_from_device_data`, this `_ex` variant does not
+/// The copy is enqueued on the selected stream and the call does not
 /// synchronize before returning. The caller must keep `device_data` valid until
 /// work on the selected stream has completed, and must establish any required
 /// cross-stream ordering for later consumers of the returned column.

@@ -36,19 +36,16 @@ pub fn pairwise_distance_into<T: PairwiseElement>(
         let mut x_tensor = DlpackTensor::from_const(x.as_tensor());
         let mut y_tensor = DlpackTensor::from_const(y.as_tensor());
         let mut output_tensor = DlpackTensor::from_mut(&mut output);
-        unsafe {
-            check_cuvs(
-                cuvs_sys::cuvsPairwiseDistance(
-                    native,
-                    x_tensor.as_mut_ptr(),
-                    y_tensor.as_mut_ptr(),
-                    output_tensor.as_mut_ptr(),
-                    metric.raw(),
-                    0.0,
-                ),
-                operation,
+        check_cuvs(operation, || unsafe {
+            cuvs_sys::cuvsPairwiseDistance(
+                native,
+                x_tensor.as_mut_ptr(),
+                y_tensor.as_mut_ptr(),
+                output_tensor.as_mut_ptr(),
+                metric.raw(),
+                0.0,
             )
-        }
+        })
     })?;
     out.validate_native_input(operation)
 }

@@ -725,56 +725,6 @@ cudf_status_t cudf_memory_manager_installation_record(
   CUDF_RUST_CATCH
 }
 
-cudf_status_t cudf_memory_manager_failure_callback_state(int32_t device,
-                                                         int32_t* exists,
-                                                         int32_t* failure_callback_installed)
-{
-  CUDF_RUST_NULL_CHECK(exists, "exists is null");
-  *exists = 0;
-  CUDF_RUST_NULL_CHECK(failure_callback_installed, "failure_callback_installed is null");
-  *failure_callback_installed = 0;
-  CUDF_RUST_TRY
-  {
-    cudf_status_t const validation_status = validate_memory_manager_device(device);
-    if (validation_status != CUDF_SUCCESS) { return validation_status; }
-    std::scoped_lock lock{memory_manager_registry_mutex()};
-    auto const it = memory_manager_registry().find(device);
-    if (it == memory_manager_registry().end()) { return CUDF_SUCCESS; }
-    *exists                     = 1;
-    *failure_callback_installed = it->second->failure_callback_installed ? 1 : 0;
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
-cudf_status_t cudf_memory_manager_installation_state(int32_t device,
-                                                     int32_t* exists,
-                                                     int32_t* failure_callback_installed,
-                                                     int32_t* current_resource_installed)
-{
-  CUDF_RUST_NULL_CHECK(exists, "exists is null");
-  *exists = 0;
-  CUDF_RUST_NULL_CHECK(failure_callback_installed, "failure_callback_installed is null");
-  *failure_callback_installed = 0;
-  CUDF_RUST_NULL_CHECK(current_resource_installed, "current_resource_installed is null");
-  *current_resource_installed = 0;
-  CUDF_RUST_TRY
-  {
-    cudf_status_t const validation_status = validate_memory_manager_device(device);
-    if (validation_status != CUDF_SUCCESS) { return validation_status; }
-    std::scoped_lock lock{memory_manager_registry_mutex()};
-    auto const it = memory_manager_registry().find(device);
-    if (it == memory_manager_registry().end()) { return CUDF_SUCCESS; }
-    *exists                     = 1;
-    *failure_callback_installed = it->second->failure_callback_installed ? 1 : 0;
-    *current_resource_installed =
-      it->second->current_resource_installed && manager_is_actual_current_resource(*it->second) ? 1
-                                                                                                : 0;
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
 cudf_status_t cudf_memory_manager_options_for_device(int32_t device,
                                                      int32_t* exists,
                                                      cudf_memory_manager_options_t* out)

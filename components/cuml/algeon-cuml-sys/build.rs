@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rapids_build_support::{NativeComponent, NativeLinking, resolve_companion_prefix, verify_prebuilt_crate_version};
+use rapids_build_support::{
+    NativeComponent, NativeLinking, PrebuiltHeaders, resolve_companion_prefix, verify_prebuilt_crate_version,
+    verify_prebuilt_headers,
+};
 
 const NATIVE_COMPONENT: NativeComponent = NativeComponent {
     crate_name: "algeon-cuml-sys",
@@ -62,6 +65,7 @@ fn main() {
             println!("cargo:rerun-if-changed={}", prefix.join(marker).display());
             verify_prebuilt_crate_version(&NATIVE_COMPONENT, &prefix, marker, env!("CARGO_PKG_VERSION"))
                 .unwrap_or_else(|error| panic!("{error}"));
+            verify_headers(&manifest, &prefix);
             use_prefix(&manifest, &prefix, &prefix);
         },
         NativeLinking::SourceTree => build_from_source(&manifest),
@@ -70,6 +74,27 @@ fn main() {
 
 fn companion_prefix(component: &NativeComponent, manifest: &Path) -> PathBuf {
     resolve_companion_prefix(component, manifest, &|name| env::var_os(name)).unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn verify_headers(manifest: &Path, prefix: &Path) {
+    let crate_dir = manifest.join("native/include/cuml_rust");
+    let installed_dir = prefix.join("include/cuml_rust");
+    let recorded_dir = prefix.join("share/cuml_rust/cudf_rust");
+    let companion_dir = companion_prefix(&CUDF_COMPONENT, manifest).join("include/cudf_rust");
+    for dir in [&installed_dir, &recorded_dir, &companion_dir] {
+        println!("cargo:rerun-if-changed={}", dir.display());
+    }
+    for headers in [
+        PrebuiltHeaders::CrateTree {
+            crate_dir: &crate_dir,
+            installed_dir: &installed_dir,
+            excluded: &["test_support.h"],
+        },
+        PrebuiltHeaders::Recorded { recorded_dir: &recorded_dir, companion_dir: &companion_dir },
+    ] {
+        verify_prebuilt_headers(&NATIVE_COMPONENT, headers, env!("CARGO_PKG_VERSION"))
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
 }
 
 fn canonical_library(prefix: &Path, relative: &str) -> PathBuf {
@@ -143,6 +168,8 @@ fn build_from_source(manifest: &Path) {
         companion_prefix(&NativeComponent { required_library: "lib/libcuml.so", ..NATIVE_COMPONENT }, manifest);
     let cudf = companion_prefix(&CUDF_COMPONENT, manifest);
     let cuvs = companion_prefix(&CUVS_COMPONENT, manifest);
+    // The source-built shim compiles cuDF's installed headers.
+    println!("cargo:rerun-if-changed={}", cudf.join("include/cudf_rust").display());
     let shim_install = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("shim-install");
     let mut config = cmake::Config::new(manifest.join("native"));
     config.define("CMAKE_INSTALL_PREFIX", &shim_install);

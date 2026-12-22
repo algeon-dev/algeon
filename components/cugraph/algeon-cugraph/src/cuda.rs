@@ -3,7 +3,7 @@
 //! cuGraph owners do not maintain independent device health or thread poison:
 //! every normal entry and destructor uses cudf's process-lifetime authority.
 
-use std::{fmt, ptr};
+use std::{ffi::c_void, fmt, ptr};
 
 #[cfg(any(test, feature = "test-hooks"))]
 use cudf::testing::device_safety;
@@ -15,50 +15,61 @@ use cudf::{
     },
 };
 
-use crate::error::{Error, ErrorKind, Result};
-
-const CUGRAPH_RS_DESTROY_SUCCESS: i32 = 0;
-const CUGRAPH_RS_DESTROY_FATAL_CUDA: i32 = 2;
-
-unsafe extern "C" {
-    fn cugraph_rs_destroy_device_resource(resource: *mut std::ffi::c_void, kind: i32, cuda_status: *mut i32) -> i32;
-    #[cfg(test)]
-    fn cugraph_rs_test_fail_next_device_resource_destroy(status: i32, cuda_status: i32);
-}
+#[cfg(all(test, feature = "test-hooks"))]
+use crate::shim_test_support::cugraph_rs_test_fail_next_device_resource_destroy;
+use crate::{
+    error::{Error, ErrorKind, Result},
+    shim_bindings::{
+        CUGRAPH_RS_DESTROY_FATAL_CUDA, CUGRAPH_RS_DESTROY_SUCCESS, CUGRAPH_RS_DEVICE_RESOURCE_BFS_PREDICATE_RESULT,
+        CUGRAPH_RS_DEVICE_RESOURCE_CENTRALITY_RESULT, CUGRAPH_RS_DEVICE_RESOURCE_CLUSTERING_RESULT,
+        CUGRAPH_RS_DEVICE_RESOURCE_CORE_RESULT, CUGRAPH_RS_DEVICE_RESOURCE_DEGREES_RESULT,
+        CUGRAPH_RS_DEVICE_RESOURCE_DEVICE_ARRAY, CUGRAPH_RS_DEVICE_RESOURCE_EDGE_CENTRALITY_RESULT,
+        CUGRAPH_RS_DEVICE_RESOURCE_EDGELIST, CUGRAPH_RS_DEVICE_RESOURCE_EXTRACT_PATHS_RESULT,
+        CUGRAPH_RS_DEVICE_RESOURCE_GRAPH, CUGRAPH_RS_DEVICE_RESOURCE_HIERARCHICAL_CLUSTERING_RESULT,
+        CUGRAPH_RS_DEVICE_RESOURCE_HITS_RESULT, CUGRAPH_RS_DEVICE_RESOURCE_INDUCED_SUBGRAPH_RESULT,
+        CUGRAPH_RS_DEVICE_RESOURCE_K_CORE_RESULT, CUGRAPH_RS_DEVICE_RESOURCE_LABELING_RESULT,
+        CUGRAPH_RS_DEVICE_RESOURCE_LAYOUT_RESULT, CUGRAPH_RS_DEVICE_RESOURCE_PATHS_RESULT,
+        CUGRAPH_RS_DEVICE_RESOURCE_RANDOM_WALK_RESULT, CUGRAPH_RS_DEVICE_RESOURCE_RESOURCE_HANDLE,
+        CUGRAPH_RS_DEVICE_RESOURCE_RNG_STATE, CUGRAPH_RS_DEVICE_RESOURCE_RUNTIME_RESOURCE_HANDLE,
+        CUGRAPH_RS_DEVICE_RESOURCE_SAMPLE_RESULT, CUGRAPH_RS_DEVICE_RESOURCE_SIMILARITY_RESULT,
+        CUGRAPH_RS_DEVICE_RESOURCE_TRIANGLE_COUNT_RESULT, CUGRAPH_RS_DEVICE_RESOURCE_VERTEX_PAIRS,
+        cugraph_rs_destroy_device_resource, cugraph_rs_destroy_status_t, cugraph_rs_device_resource_kind_t,
+    },
+};
 
 /// Typed local-shim discriminator for every device-bound cuGraph owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(i32)]
+#[repr(u32)]
 pub(crate) enum DeviceResourceKind {
-    SimilarityResult = 1,
-    VertexPairs = 2,
-    RngState = 3,
-    CoreResult = 4,
-    KCoreResult = 5,
-    DegreesResult = 6,
-    InducedSubgraphResult = 7,
-    LayoutResult = 8,
-    HierarchicalClusteringResult = 9,
-    TriangleCountResult = 10,
-    RandomWalkResult = 11,
-    SampleResult = 12,
-    ClusteringResult = 13,
-    Edgelist = 14,
-    Graph = 15,
-    BfsPredicateResult = 16,
-    PathsResult = 17,
-    ExtractPathsResult = 18,
-    RuntimeResourceHandle = 19,
-    ResourceHandle = 20,
-    CentralityResult = 21,
-    EdgeCentralityResult = 22,
-    HitsResult = 23,
-    LabelingResult = 24,
-    DeviceArray = 26,
+    SimilarityResult = CUGRAPH_RS_DEVICE_RESOURCE_SIMILARITY_RESULT,
+    VertexPairs = CUGRAPH_RS_DEVICE_RESOURCE_VERTEX_PAIRS,
+    RngState = CUGRAPH_RS_DEVICE_RESOURCE_RNG_STATE,
+    CoreResult = CUGRAPH_RS_DEVICE_RESOURCE_CORE_RESULT,
+    KCoreResult = CUGRAPH_RS_DEVICE_RESOURCE_K_CORE_RESULT,
+    DegreesResult = CUGRAPH_RS_DEVICE_RESOURCE_DEGREES_RESULT,
+    InducedSubgraphResult = CUGRAPH_RS_DEVICE_RESOURCE_INDUCED_SUBGRAPH_RESULT,
+    LayoutResult = CUGRAPH_RS_DEVICE_RESOURCE_LAYOUT_RESULT,
+    HierarchicalClusteringResult = CUGRAPH_RS_DEVICE_RESOURCE_HIERARCHICAL_CLUSTERING_RESULT,
+    TriangleCountResult = CUGRAPH_RS_DEVICE_RESOURCE_TRIANGLE_COUNT_RESULT,
+    RandomWalkResult = CUGRAPH_RS_DEVICE_RESOURCE_RANDOM_WALK_RESULT,
+    SampleResult = CUGRAPH_RS_DEVICE_RESOURCE_SAMPLE_RESULT,
+    ClusteringResult = CUGRAPH_RS_DEVICE_RESOURCE_CLUSTERING_RESULT,
+    Edgelist = CUGRAPH_RS_DEVICE_RESOURCE_EDGELIST,
+    Graph = CUGRAPH_RS_DEVICE_RESOURCE_GRAPH,
+    BfsPredicateResult = CUGRAPH_RS_DEVICE_RESOURCE_BFS_PREDICATE_RESULT,
+    PathsResult = CUGRAPH_RS_DEVICE_RESOURCE_PATHS_RESULT,
+    ExtractPathsResult = CUGRAPH_RS_DEVICE_RESOURCE_EXTRACT_PATHS_RESULT,
+    RuntimeResourceHandle = CUGRAPH_RS_DEVICE_RESOURCE_RUNTIME_RESOURCE_HANDLE,
+    ResourceHandle = CUGRAPH_RS_DEVICE_RESOURCE_RESOURCE_HANDLE,
+    CentralityResult = CUGRAPH_RS_DEVICE_RESOURCE_CENTRALITY_RESULT,
+    EdgeCentralityResult = CUGRAPH_RS_DEVICE_RESOURCE_EDGE_CENTRALITY_RESULT,
+    HitsResult = CUGRAPH_RS_DEVICE_RESOURCE_HITS_RESULT,
+    LabelingResult = CUGRAPH_RS_DEVICE_RESOURCE_LABELING_RESULT,
+    DeviceArray = CUGRAPH_RS_DEVICE_RESOURCE_DEVICE_ARRAY,
 }
 
 struct NativeDestroyFailure {
-    status: i32,
+    status: cugraph_rs_destroy_status_t,
     cuda_status: i32,
 }
 
@@ -129,7 +140,11 @@ pub(crate) fn drop_device_resource<T>(
         // proved owner-device entry. The kind matches the pointer's native type,
         // and `cuda_status` is a valid stack out-pointer.
         let status = unsafe {
-            cugraph_rs_destroy_device_resource(owned.cast::<std::ffi::c_void>(), kind as i32, &mut cuda_status)
+            cugraph_rs_destroy_device_resource(
+                owned.cast::<c_void>(),
+                kind as cugraph_rs_device_resource_kind_t,
+                &mut cuda_status,
+            )
         };
         if status == CUGRAPH_RS_DESTROY_SUCCESS {
             return;
@@ -152,7 +167,7 @@ pub(crate) fn quarantine_device_drop(operation: &'static str, device: i32, reaso
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-hooks"))]
 pub(crate) fn fail_next_fatal_device_resource_destroy(cuda_status: i32) {
     // SAFETY: the native test hook stores two scalar values in thread-local
     // state and retains no Rust pointers.

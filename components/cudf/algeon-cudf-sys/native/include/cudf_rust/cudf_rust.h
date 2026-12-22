@@ -17,7 +17,6 @@
 #include "filter.h"
 #include "gds.h"
 #include "groupby.h"
-#include "hashing.h"
 #include "io.h"
 #include "join.h"
 #include "memory_manager.h"

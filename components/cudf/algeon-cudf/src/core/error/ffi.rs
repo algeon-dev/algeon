@@ -1,6 +1,6 @@
 //! Typed payload copied from the cuDF shim error boundary.
 
-use std::fmt;
+use std::{fmt, mem::MaybeUninit};
 
 /// Allocation-failure provenance reported by the native shim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,4 +75,31 @@ impl CudfErrorDetail {
             message: String::from_utf8_lossy(&message).into_owned(),
         }
     }
+}
+
+/// Runs `call` and returns the allocation failure that the cuDF memory
+/// resources attributed on the calling thread while it ran.
+///
+/// For components that run foreign RAPIDS calls on the cuDF device resource:
+/// such a library reports only that an allocation failed, and this record says
+/// whether the query limit or the device refused it. The record is cleared
+/// before `call`, so it never describes an earlier failure. A failure raised on
+/// another thread is not visible, and a cuDF shim call made by `call` after the
+/// failure clears the record. A returned record does not imply that `call`
+/// failed, because a library may recover from a rejected allocation.
+pub fn with_allocation_failure_record<T>(call: impl FnOnce() -> T) -> (T, Option<CudfErrorDetail>) {
+    // SAFETY: clearing only resets the calling thread's shim error state.
+    unsafe { cudf_sys::cudf_clear_error() };
+    let output = call();
+    (output, take_allocation_failure())
+}
+
+fn take_allocation_failure() -> Option<CudfErrorDetail> {
+    // SAFETY: the payload is plain integers and a byte array, so all zeroes is
+    // a valid value of it.
+    let mut raw = unsafe { MaybeUninit::<cudf_sys::cudf_error_detail_t>::zeroed().assume_init() };
+    let mut found = 0;
+    // SAFETY: both pointers are valid for writes for the duration of the call.
+    let status = unsafe { cudf_sys::cudf_take_allocation_failure(&mut raw, &mut found) };
+    (status == cudf_sys::CUDF_SUCCESS && found != 0).then(|| CudfErrorDetail::from_raw(&raw, raw.status))
 }

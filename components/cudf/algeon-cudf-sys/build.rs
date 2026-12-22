@@ -104,6 +104,7 @@ fn use_prebuilt(prefix: &Path) {
         );
     }
     verify_prebuilt_version(prefix);
+    verify_prebuilt_headers(prefix);
     if env::var_os("CUDF_INSTALL_DIR").is_none() {
         // SAFETY: Cargo build scripts are single-threaded, and dependency
         // discovery reads this selector only after this assignment.
@@ -129,6 +130,21 @@ fn verify_prebuilt_version(prefix: &Path) {
         env!("CARGO_PKG_VERSION"),
     )
     .unwrap_or_else(|error| panic!("{error}"));
+}
+
+fn verify_prebuilt_headers(prefix: &Path) {
+    let crate_dir =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("native/include/cudf_rust");
+    let installed_dir = prefix.join("include/cudf_rust");
+    println!("cargo:rerun-if-changed={}", crate_dir.display());
+    println!("cargo:rerun-if-changed={}", installed_dir.display());
+    let headers = rapids_build_support::PrebuiltHeaders::CrateTree {
+        crate_dir: &crate_dir,
+        installed_dir: &installed_dir,
+        excluded: &["test_support.h"],
+    };
+    rapids_build_support::verify_prebuilt_headers(&NATIVE_COMPONENT, headers, env!("CARGO_PKG_VERSION"))
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 /// Build the sibling production (test-hooks OFF) shim, then restore the

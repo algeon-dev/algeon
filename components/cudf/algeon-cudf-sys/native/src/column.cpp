@@ -126,7 +126,6 @@ static cudf_status_t create_column_from_device_data_impl(cudf_type_id_t type_id,
                                                          void const* device_data,
                                                          int32_t size,
                                                          cudf_exec_options_t const* options,
-                                                         bool synchronize_before_return,
                                                          cudf_column_handle* out)
 {
   CUDF_RUST_NULL_CHECK(out, "out is null");
@@ -155,11 +154,6 @@ static cudf_status_t create_column_from_device_data_impl(cudf_type_id_t type_id,
     rmm::device_buffer dev_data(data_bytes, exec->stream, *exec->mr);
     CUDF_CUDA_TRY(cudaMemcpyAsync(
       dev_data.data(), device_data, data_bytes, cudaMemcpyDeviceToDevice, exec->stream.get()));
-    if (synchronize_before_return) {
-      exec->stream.sync();
-      cudf_record_synchronized_stream(exec->stream);
-    }
-
     auto col = std::make_unique<cudf::column>(dtype,
                                               static_cast<cudf::size_type>(size),
                                               std::move(dev_data),
@@ -556,20 +550,6 @@ cudf_status_t cudf_column_view_destroy(cudf_column_view_handle handle)
   } catch (...) {
     return cudf_translate_cleanup_exception_noexcept();
   }
-}
-
-cudf_status_t cudf_column_view_type(cudf_column_view_handle handle, cudf_type_id_t* out)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = CUDF_TYPE_EMPTY;
-  CUDF_RUST_NULL_CHECK(handle, "handle is null");
-  CUDF_RUST_TRY
-  {
-    auto* view = reinterpret_cast<cudf::column_view*>(handle);
-    *out       = static_cast<cudf_type_id_t>(view->type().id());
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
 }
 
 cudf_status_t cudf_column_view_data_type(cudf_column_view_handle handle,
@@ -972,21 +952,13 @@ cudf_status_t cudf_column_view_null_mask_to_host_ex(cudf_column_view_handle hand
   CUDF_RUST_CATCH
 }
 
-cudf_status_t cudf_column_create_from_device_data(cudf_type_id_t type_id,
-                                                  void const* device_data,
-                                                  int32_t size,
-                                                  cudf_column_handle* out)
-{
-  return create_column_from_device_data_impl(type_id, device_data, size, nullptr, true, out);
-}
-
 cudf_status_t cudf_column_create_from_device_data_ex(cudf_type_id_t type_id,
                                                      void const* device_data,
                                                      int32_t size,
                                                      cudf_exec_options_t const* options,
                                                      cudf_column_handle* out)
 {
-  return create_column_from_device_data_impl(type_id, device_data, size, options, false, out);
+  return create_column_from_device_data_impl(type_id, device_data, size, options, out);
 }
 
 cudf_status_t cudf_column_create_strings_ex(char const** strings,

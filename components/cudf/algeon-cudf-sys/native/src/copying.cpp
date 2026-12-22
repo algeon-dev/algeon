@@ -2,20 +2,16 @@
 
 #include "execution_context_internal.hpp"
 #include "handle_provenance.hpp"
-#include "scalar_handle.hpp"
 #include "shim_common.h"
 
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
-#include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <limits>
 #include <memory>
-#include <vector>
 
 extern "C" {
 cudf_status_t cudf_gather_ex(cudf_table_view_handle input,
@@ -61,39 +57,6 @@ cudf_status_t cudf_gather_ex(cudf_table_view_handle input,
   CUDF_RUST_CATCH
 }
 
-cudf_status_t cudf_scatter_ex(cudf_table_view_handle source,
-                              cudf_column_view_handle scatter_map,
-                              cudf_table_view_handle target,
-                              cudf_table_handle *out,
-                              cudf_exec_options_t const *options) {
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = nullptr;
-  CUDF_RUST_NULL_CHECK(source, "source is null");
-  CUDF_RUST_NULL_CHECK(scatter_map, "scatter_map is null");
-  CUDF_RUST_NULL_CHECK(target, "target is null");
-
-  CUDF_RUST_TRY {
-    auto *source_view = reinterpret_cast<cudf::table_view *>(source);
-    auto *map_view = reinterpret_cast<cudf::column_view *>(scatter_map);
-    auto *target_view = reinterpret_cast<cudf::table_view *>(target);
-    auto exec = std::unique_ptr<cudf_exec_context>{};
-    cudf_status_t const exec_status =
-        cudf_resolve_required_exec_options(options, &exec);
-    if (exec_status != CUDF_SUCCESS) {
-      return exec_status;
-    }
-
-    {
-      auto result =
-        cudf::scatter(*source_view, *map_view, *target_view, exec->stream, exec_mrs(*exec));
-      *out = cudf_release_table_handle(std::move(result),
-                                       cudf_capture_exec_provenance(*exec));
-    }
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
 cudf_status_t cudf_copy_if_else_vv_ex(cudf_column_view_handle lhs,
                                       cudf_column_view_handle rhs,
                                       cudf_column_view_handle boolean_mask,
@@ -126,36 +89,4 @@ cudf_status_t cudf_copy_if_else_vv_ex(cudf_column_view_handle lhs,
   CUDF_RUST_CATCH
 }
 
-cudf_status_t cudf_shift_ex(cudf_column_view_handle input, int32_t offset,
-                            cudf_scalar_handle fill_value,
-                            cudf_column_handle *out,
-                            cudf_exec_options_t const *options) {
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = nullptr;
-  CUDF_RUST_NULL_CHECK(input, "input is null");
-  CUDF_RUST_NULL_CHECK(fill_value, "fill_value is null");
-
-  CUDF_RUST_TRY {
-    auto *input_view = reinterpret_cast<cudf::column_view *>(input);
-    auto const &fill_scalar = cudf_scalar_from_handle_const(fill_value);
-    auto exec = std::unique_ptr<cudf_exec_context>{};
-    cudf_status_t const exec_status =
-        cudf_resolve_required_exec_options(options, &exec);
-    if (exec_status != CUDF_SUCCESS) {
-      return exec_status;
-    }
-
-    {
-      auto result = cudf::shift(*input_view,
-                                static_cast<cudf::size_type>(offset),
-                                fill_scalar,
-                                exec->stream,
-                                exec_mrs(*exec));
-      *out = cudf_release_column_handle(std::move(result),
-                                        cudf_capture_exec_provenance(*exec));
-    }
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
 } // extern "C"

@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "test-hooks")]
+use cudf::runtime::{DeviceEntryGuard, DeviceFaultNativeStatus};
 use cudf::{
     DeviceId, DeviceMemoryResource, Runtime,
     interop::{
@@ -19,7 +21,7 @@ use cudf::{
         },
         cuda_stream_handle,
     },
-    runtime::{DeviceEntryGuard, DeviceFaultNativeStatus, DeviceHealthStatus},
+    runtime::DeviceHealthStatus,
     testing::{
         device_safety::{DeviceEntryTestCall as TestCudaCall, DeviceSafetyTestScope as TestCudaHooks},
         interop::column_export_with_lease_backend_for_test,
@@ -32,9 +34,10 @@ use cugraph_sys::{
 };
 
 use super::*;
+#[cfg(feature = "test-hooks")]
+use crate::cuda::fail_next_fatal_device_resource_destroy;
 use crate::{
     array::{DeviceArray, RawDeviceArrayView},
-    cuda::fail_next_fatal_device_resource_destroy,
     error::ErrorKind,
     handle::ResourceHandle,
 };
@@ -417,6 +420,7 @@ fn test_graph_drop_quarantines_native_pointer_when_device_entry_fails() {
     assert!(reset.health_snapshot(cudf::DeviceId::DEFAULT).quarantined_teardown_count() > before);
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn fatal_native_graph_destroy_is_contained_and_rejects_later_owner_work() {
     let runtime = Arc::new(cudf::Runtime::builder().build().expect("runtime"));

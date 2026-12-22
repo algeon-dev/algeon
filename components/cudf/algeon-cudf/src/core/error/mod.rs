@@ -36,7 +36,7 @@ pub(crate) use facts::{
     FACT_VALIDATION_STREAM, FactKey, IntoFactValue,
 };
 pub use facts::{FactKeyName, FactValue, Facts};
-pub use ffi::{CudfErrorDetail, CudfErrorFailureSource};
+pub use ffi::{CudfErrorDetail, CudfErrorFailureSource, with_allocation_failure_record};
 
 type BoxedSourceError = Box<dyn StdError + Send + Sync + 'static>;
 

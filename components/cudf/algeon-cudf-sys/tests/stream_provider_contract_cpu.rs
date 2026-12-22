@@ -44,7 +44,6 @@ fn native_route_registry_accepts_aliases_and_drains_by_parent() {
     // These registry operations only touch the native route map; no CUDA
     // stream is dereferenced until libcudf invokes the installed provider.
     unsafe {
-        assert_eq!(cudf_sys::cudf_stream_provider_install(), cudf_sys::CUDF_SUCCESS);
         assert_eq!(
             cudf_sys::cudf_stream_provider_register_attempt(parent, fork_streams.as_ptr(), fork_streams.len()),
             cudf_sys::CUDF_SUCCESS
@@ -122,7 +121,6 @@ fn every_caller_owns_one_fixed_disjoint_fork() {
     let reserved = pool[pool.len() - 1];
 
     unsafe {
-        assert_eq!(cudf_sys::cudf_stream_provider_install(), cudf_sys::CUDF_SUCCESS);
         assert_eq!(
             cudf_sys::cudf_stream_provider_register_attempt(parent, fork_streams.as_ptr(), fork_streams.len()),
             cudf_sys::CUDF_SUCCESS

@@ -169,7 +169,7 @@ impl ParamsHandle {
     fn new(params: &PcaParams, operation: &'static str) -> Result<Self> {
         validate_params(params, operation)?;
         let mut raw = ptr::null_mut();
-        unsafe { check_cuvs(cuvs_sys::cuvsPcaParamsCreate(&mut raw), operation)? };
+        check_cuvs(operation, || unsafe { cuvs_sys::cuvsPcaParamsCreate(&mut raw) })?;
         let raw = NonNull::new(raw).ok_or_else(|| invalid_state(operation, "cuVS returned null PCA params"))?;
         unsafe {
             let native = raw.as_ptr();
@@ -191,7 +191,7 @@ impl ParamsHandle {
         let Some(raw) = self.raw.take() else {
             return Ok(());
         };
-        let result = unsafe { check_cuvs(cuvs_sys::cuvsPcaParamsDestroy(raw.as_ptr()), operation) };
+        let result = check_cuvs(operation, || unsafe { cuvs_sys::cuvsPcaParamsDestroy(raw.as_ptr()) });
         if result.is_err() {
             self.raw = Some(raw);
         }
@@ -268,24 +268,22 @@ pub(crate) fn fit_transform_into(
         let mut singular_values_tensor = DlpackTensor::from_mut(&mut singular_values_view);
         let mut mean_tensor = DlpackTensor::from_mut(&mut mean_view);
         let mut noise_variance_tensor = DlpackTensor::from_mut(&mut noise_variance_view);
-        let call_result = unsafe {
-            check_cuvs(
-                cuvs_sys::cuvsPcaFitTransform(
-                    native,
-                    params_handle.as_ptr(operation)?,
-                    input_tensor.as_mut_ptr(),
-                    transformed_tensor.as_mut_ptr(),
-                    components_tensor.as_mut_ptr(),
-                    explained_variance_tensor.as_mut_ptr(),
-                    explained_variance_ratio_tensor.as_mut_ptr(),
-                    singular_values_tensor.as_mut_ptr(),
-                    mean_tensor.as_mut_ptr(),
-                    noise_variance_tensor.as_mut_ptr(),
-                    params.flip_signs_based_on_u,
-                ),
-                operation,
+        let native_params = params_handle.as_ptr(operation)?;
+        let call_result = check_cuvs(operation, || unsafe {
+            cuvs_sys::cuvsPcaFitTransform(
+                native,
+                native_params,
+                input_tensor.as_mut_ptr(),
+                transformed_tensor.as_mut_ptr(),
+                components_tensor.as_mut_ptr(),
+                explained_variance_tensor.as_mut_ptr(),
+                explained_variance_ratio_tensor.as_mut_ptr(),
+                singular_values_tensor.as_mut_ptr(),
+                mean_tensor.as_mut_ptr(),
+                noise_variance_tensor.as_mut_ptr(),
+                params.flip_signs_based_on_u,
             )
-        };
+        });
         match (call_result, params_handle.close(operation)) {
             (Err(error), _) => Err(error),
             (Ok(()), close) => close,

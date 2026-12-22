@@ -31,21 +31,6 @@ cudf_status_t cudf_gather_ex(cudf_table_view_handle input,
                              cudf_table_handle *out,
                              cudf_exec_options_t const *options);
 
-/// Scatter rows from `source` into `target` by index with explicit execution
-/// options.
-///
-/// `scatter_map` must be a non-nullable integral column. libcudf rejects null
-/// maps, but duplicate or out-of-bounds indices are undefined behavior and
-/// must be validated by safe callers before using this C entry point.
-///
-/// `options` must name an explicit valid device and non-NULL stream/MR.
-/// `options->mr` must outlive the returned table.
-cudf_status_t cudf_scatter_ex(cudf_table_view_handle source,
-                              cudf_column_view_handle scatter_map,
-                              cudf_table_view_handle target,
-                              cudf_table_handle *out,
-                              cudf_exec_options_t const *options);
-
 /// Conditionally select elements from two columns based on a boolean mask with
 /// explicit execution options.
 ///
@@ -61,25 +46,6 @@ cudf_status_t cudf_copy_if_else_vv_ex(cudf_column_view_handle lhs,
                                       cudf_column_view_handle boolean_mask,
                                       cudf_column_handle *out,
                                       cudf_exec_options_t const *options);
-
-/// Shift the rows of `input` by `offset` positions with explicit execution
-/// options, filling indeterminate outputs with `fill_value`.
-///
-/// `output[i] = input[i - offset]` when `i - offset` is in `[0, input.size())`,
-/// otherwise `output[i] = fill_value`. A positive `offset` shifts forward
-/// (rows move toward larger indices); a negative `offset` shifts backward.
-///
-/// libcudf requires `input` to be a fixed-width or string column. `fill_value`
-/// must have the same data type as `input`. A null fill value forces the
-/// output to be nullable. If `input` itself is nullable, the output is also
-/// nullable regardless of `fill_value`.
-///
-/// `options` must name an explicit valid device and non-NULL stream/MR.
-/// `options->mr` must outlive the returned column.
-cudf_status_t cudf_shift_ex(cudf_column_view_handle input, int32_t offset,
-                            cudf_scalar_handle fill_value,
-                            cudf_column_handle *out,
-                            cudf_exec_options_t const *options);
 
 #ifdef __cplusplus
 }

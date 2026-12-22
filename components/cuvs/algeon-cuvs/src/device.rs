@@ -39,7 +39,7 @@ pub trait DeviceElement: CudfType + Copy + 'static {
 }
 
 impl DeviceElement for f32 {
-    const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLFloat as u8;
+    const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLFloat.0 as u8;
     const DLPACK_BITS: u8 = 32;
     const INTEROP_TYPE: InteropTypeId = InteropTypeId::Float32;
 
@@ -54,7 +54,7 @@ impl DeviceElement for f32 {
 }
 
 impl DeviceElement for f64 {
-    const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLFloat as u8;
+    const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLFloat.0 as u8;
     const DLPACK_BITS: u8 = 64;
     const INTEROP_TYPE: InteropTypeId = InteropTypeId::Float64;
 
@@ -69,25 +69,25 @@ impl DeviceElement for f64 {
 }
 
 impl DeviceElement for i8 {
-    const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLInt as u8;
+    const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLInt.0 as u8;
     const DLPACK_BITS: u8 = 8;
     const INTEROP_TYPE: InteropTypeId = InteropTypeId::Int8;
 }
 
 impl DeviceElement for u8 {
-    const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLUInt as u8;
+    const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLUInt.0 as u8;
     const DLPACK_BITS: u8 = 8;
     const INTEROP_TYPE: InteropTypeId = InteropTypeId::UInt8;
 }
 
 impl DeviceElement for i32 {
-    const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLInt as u8;
+    const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLInt.0 as u8;
     const DLPACK_BITS: u8 = 32;
     const INTEROP_TYPE: InteropTypeId = InteropTypeId::Int32;
 }
 
 impl DeviceElement for i64 {
-    const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLInt as u8;
+    const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLInt.0 as u8;
     const DLPACK_BITS: u8 = 64;
     const INTEROP_TYPE: InteropTypeId = InteropTypeId::Int64;
 }

@@ -95,7 +95,11 @@ impl DeviceMemoryFailureInfo {
         };
         let allocation_domain = (value.flags & cudf_sys::CUDF_MEMORY_FAILURE_INFO_HAS_ALLOCATION_DOMAIN != 0)
             .then(|| {
-                DeviceMemoryFailureAllocationDomain::from_sys(value.reserved[0], value.reserved[1], value.reserved[2])
+                DeviceMemoryFailureAllocationDomain::from_sys(
+                    u64::from(value.domain_kind),
+                    value.domain_primary_id,
+                    value.domain_secondary_id,
+                )
             })
             .flatten();
         Self {

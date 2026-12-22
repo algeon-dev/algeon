@@ -6,11 +6,7 @@
 //! observation and does not grant permission to retry. Callers decide recovery
 //! only after cleanup and device-health checks.
 
-use std::{
-    error::Error as StdError,
-    ffi::{CStr, c_char},
-    fmt, ptr,
-};
+use std::{error::Error as StdError, ffi::CStr, fmt, ptr};
 
 #[cfg(any(test, feature = "test-hooks"))]
 use cudf::testing::device_safety;
@@ -25,20 +21,12 @@ use cugraph_sys::{
     cugraph_error_requested_bytes, cugraph_error_t,
 };
 
-#[repr(C)]
-pub(crate) struct EdgeCountErrorDetail {
-    allocation_source: cugraph_allocation_source_t,
-    failure_source: cugraph_error_failure_source_t,
-    domain_id: u64,
-    member_id: u64,
-    generation: u64,
-    requested_bytes: u64,
-    alignment: u64,
-    cuda_error: i32,
-    message: [c_char; 512],
-}
+use crate::shim_bindings::{
+    CUGRAPH_RS_CUDA_FAILURE_FATAL, CUGRAPH_RS_CUDA_FAILURE_NONE, cugraph_rs_classify_cuda_failure_after_error,
+    cugraph_rs_error_detail_t,
+};
 
-impl EdgeCountErrorDetail {
+impl cugraph_rs_error_detail_t {
     pub(crate) fn new() -> Self {
         Self {
             allocation_source: cugraph_allocation_source_t::CUGRAPH_ALLOCATION_SOURCE_UNKNOWN,
@@ -52,14 +40,6 @@ impl EdgeCountErrorDetail {
             message: [0; 512],
         }
     }
-}
-
-const CUGRAPH_RS_CUDA_FAILURE_NONE: i32 = 0;
-const CUGRAPH_RS_CUDA_FAILURE_RECOVERABLE: i32 = 1;
-const CUGRAPH_RS_CUDA_FAILURE_FATAL: i32 = 2;
-
-unsafe extern "C" {
-    fn cugraph_rs_classify_cuda_failure_after_error(cuda_status: *mut i32) -> i32;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -639,15 +619,15 @@ pub(crate) unsafe fn check_error(
     unsafe { check_error_with_payload(code, error_ptr, payload, Some((device, cuda_failure)), operation) }
 }
 
-/// Convert the crate-owned edge-count boundary without constructing an upstream error owner.
+/// Convert a local shim failure without constructing an upstream error owner.
 ///
 /// # Safety
 ///
 /// `detail` must be filled by the local shim, with a NUL-terminated message. The
 /// caller must retain owner-device entry until CUDA classification completes.
-pub(crate) unsafe fn check_edge_count_error(
+pub(crate) unsafe fn check_error_detail(
     code: cugraph_error_code_t,
-    detail: &EdgeCountErrorDetail,
+    detail: &cugraph_rs_error_detail_t,
     device: i32,
     operation: &'static str,
 ) -> Result<()> {
@@ -703,7 +683,7 @@ unsafe fn native_cuda_failure_after_error() -> NativeCudaFailure {
     match classification {
         CUGRAPH_RS_CUDA_FAILURE_NONE => NativeCudaFailure::None,
         CUGRAPH_RS_CUDA_FAILURE_FATAL => NativeCudaFailure::Fatal(cuda_status),
-        CUGRAPH_RS_CUDA_FAILURE_RECOVERABLE => NativeCudaFailure::Recoverable(cuda_status),
+        // RECOVERABLE, and any value this build does not know.
         _ => NativeCudaFailure::Recoverable(cuda_status),
     }
 }

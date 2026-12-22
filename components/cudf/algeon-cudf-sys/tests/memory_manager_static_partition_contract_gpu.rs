@@ -106,22 +106,20 @@ fn native_manager_limit_is_enforced_inspected_and_immutable() {
     assert_eq!(unsafe { cudf_sys::cudf_memory_manager_resource(manager, &mut resource) }, cudf_sys::CUDF_SUCCESS,);
     assert!(!resource.is_null());
 
-    let mut installation_exists = 0;
-    let mut _failure_callback_installed = 0;
-    let mut current_resource_installed = 0;
     assert_eq!(
-        unsafe {
-            cudf_sys::cudf_memory_manager_installation_state(
-                device,
-                &mut installation_exists,
-                &mut _failure_callback_installed,
-                &mut current_resource_installed,
-            )
-        },
+        unsafe { cudf_sys::cudf_memory_manager_installation_record(device, &mut installation) },
         cudf_sys::CUDF_SUCCESS,
     );
-    assert_eq!(installation_exists, 1, "the manager must have installed a device-domain resource");
-    assert_eq!(current_resource_installed, 1, "the manager limit must be installed as the device current resource");
+    assert_ne!(
+        installation.flags & cudf_sys::CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_EXISTS,
+        0,
+        "the manager must have installed a device-domain resource"
+    );
+    assert_ne!(
+        installation.flags & cudf_sys::CUDF_MEMORY_MANAGER_INSTALLATION_FLAG_CURRENT_RESOURCE_INSTALLED,
+        0,
+        "the manager limit must be installed as the device current resource"
+    );
 
     let mut stream = ptr::null_mut();
     assert_eq!(unsafe { cudf_sys::cudf_stream_create(&mut stream) }, cudf_sys::CUDF_SUCCESS);

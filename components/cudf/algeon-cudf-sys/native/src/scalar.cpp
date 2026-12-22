@@ -446,20 +446,6 @@ cudf_status_t cudf_scalar_destroy(cudf_scalar_handle handle)
   }
 }
 
-cudf_status_t cudf_scalar_type(cudf_scalar_handle handle, cudf_type_id_t* out)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = CUDF_TYPE_EMPTY;
-  CUDF_RUST_NULL_CHECK(handle, "handle is null");
-  CUDF_RUST_TRY
-  {
-    auto const& s = cudf_scalar_from_handle_const(handle);
-    *out          = static_cast<cudf_type_id_t>(s.type().id());
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
 cudf_status_t cudf_scalar_data_type(cudf_scalar_handle handle,
                                     cudf_type_id_t* out_type_id,
                                     int32_t* out_scale)

@@ -384,7 +384,7 @@ cudf_status_t cudf_current_resource_route_destroy(cudf_current_resource_route_ha
 }
 
 cudf_status_t cudf_reservation_usage(cudf_reservation_handle reservation,
-                                     cudf_memory_resource_usage_t* out)
+                                     cudf_reservation_usage_t* out)
 {
   CUDF_RUST_NULL_CHECK(out, "out is null");
   *out = {};
@@ -400,7 +400,7 @@ cudf_status_t cudf_reservation_usage(cudf_reservation_handle reservation,
 }
 
 cudf_status_t cudf_reservation_query_domain_usage(cudf_reservation_handle reservation,
-                                                  cudf_memory_resource_usage_t* out)
+                                                  cudf_query_memory_domain_usage_t* out)
 {
   CUDF_RUST_NULL_CHECK(out, "out is null");
   *out = {};

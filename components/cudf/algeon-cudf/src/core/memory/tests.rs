@@ -4,7 +4,9 @@ use super::*;
 fn failure_info_preserves_unknown_allocation_domain_identity() {
     let raw = cudf_sys::cudf_memory_failure_info_t {
         flags: cudf_sys::CUDF_MEMORY_FAILURE_INFO_HAS_ALLOCATION_DOMAIN,
-        reserved: [99, 1234, 5678],
+        domain_kind: 99,
+        domain_primary_id: 1234,
+        domain_secondary_id: 5678,
         ..Default::default()
     };
 

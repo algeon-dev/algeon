@@ -23,32 +23,6 @@ fn strict_exec_owners() -> (OwnedStream, OwnedMemoryResource, cudf_sys::cudf_exe
     (stream, mr, exec)
 }
 
-fn test_is_sorted_requires_explicit_exec_options() {
-    let col = make_i32_column(&[1, 2, 3, 4]);
-    let tbl = make_table_from_one_column(col);
-    let view = make_table_view(tbl);
-
-    let mut null_opts_out = -1;
-    let st = unsafe { cudf_sys::cudf_is_sorted_ex(view, ptr::null(), ptr::null(), 1, &mut null_opts_out, ptr::null()) };
-    assert_eq!(st, cudf_sys::CUDF_ERROR_INVALID_OPERATION);
-    assert_eq!(null_opts_out, 0);
-
-    let (stream, _mr, exec) = strict_exec_owners();
-    let explicit_stream = stream_value(stream.as_raw());
-    let mut explicit_out = 0;
-    reset_exec_observation();
-    let st = unsafe { cudf_sys::cudf_is_sorted_ex(view, ptr::null(), ptr::null(), 1, &mut explicit_out, &exec) };
-    assert_eq!(st, cudf_sys::CUDF_SUCCESS);
-    assert_eq!(explicit_out, 1);
-    assert_eq!(last_exec_stream_value(), explicit_stream);
-    assert_eq!(last_exec_sync_stream_value(), NO_SYNC_RECORDED);
-
-    unsafe {
-        cudf_sys::cudf_table_view_destroy(view);
-        cudf_sys::cudf_table_destroy(tbl);
-    }
-}
-
 fn test_device_buffer_copy_from_host_requires_explicit_exec_options_and_syncs() {
     let values = [1i32, 2, 3];
     let (stream, _mr, exec) = strict_exec_owners();
@@ -843,7 +817,7 @@ fn test_scalar_string_value_ex_uses_explicit_stream_without_extra_shim_sync() {
     unsafe { cudf_sys::cudf_scalar_destroy(scalar) };
 }
 
-fn test_column_create_from_device_data_sync_and_async_contracts() {
+fn test_column_create_from_device_data_does_not_synchronize() {
     let source = make_i32_column(&[21, 22, 23]);
     let source_view = make_column_view(source);
 
@@ -851,14 +825,6 @@ fn test_column_create_from_device_data_sync_and_async_contracts() {
     let st = unsafe { cudf_sys::cudf_column_view_data_ptr(source_view, &mut device_ptr) };
     assert_eq!(st, cudf_sys::CUDF_SUCCESS);
     assert!(!device_ptr.is_null());
-
-    reset_exec_observation();
-    let mut sync_out: cudf_sys::cudf_column_handle = ptr::null_mut();
-    let st = unsafe {
-        cudf_sys::cudf_column_create_from_device_data(cudf_sys::CUDF_TYPE_INT32, device_ptr, 3, &mut sync_out)
-    };
-    assert_eq!(st, cudf_sys::CUDF_ERROR_INVALID_OPERATION);
-    assert!(sync_out.is_null());
 
     let (stream, _mr, exec) = strict_exec_owners();
     let explicit_stream = stream_value(stream.as_raw());
@@ -915,8 +881,8 @@ fn test_memory_resource_has_no_effect_until_attached_to_execution_context() {
 fn execution_context_tests_cases() {
     run_named_cases(&[
         (
-            "test_column_create_from_device_data_sync_and_async_contracts",
-            test_column_create_from_device_data_sync_and_async_contracts,
+            "test_column_create_from_device_data_does_not_synchronize",
+            test_column_create_from_device_data_does_not_synchronize,
         ),
         (
             "test_scalar_string_value_ex_uses_explicit_stream_without_extra_shim_sync",
@@ -952,7 +918,6 @@ fn execution_context_tests_cases() {
             "test_scalar_create_numeric_ex_uses_explicit_stream_and_mr_without_syncing_before_return",
             test_scalar_create_numeric_ex_uses_explicit_stream_and_mr_without_syncing_before_return,
         ),
-        ("test_is_sorted_requires_explicit_exec_options", test_is_sorted_requires_explicit_exec_options),
         (
             "test_column_view_to_host_execution_context_defaults_and_sync_contract",
             test_column_view_to_host_execution_context_defaults_and_sync_contract,

@@ -62,13 +62,13 @@ impl<'data> BruteForceIndex<'data> {
 
         resources.with_native(operation, |native| {
             let mut raw = ptr::null_mut();
-            unsafe { check_cuvs(cuvs_sys::cuvsBruteForceIndexCreate(&mut raw), operation)? };
+            check_cuvs(operation, || unsafe { cuvs_sys::cuvsBruteForceIndexCreate(&mut raw) })?;
             let raw = NonNull::new(raw).ok_or_else(|| invalid_state(operation, "cuVS returned a null index"))?;
             let mut dataset_tensor = DlpackTensor::from_const(dataset.as_tensor());
-            let status = unsafe {
+            let built = check_cuvs(operation, || unsafe {
                 cuvs_sys::cuvsBruteForceBuild(native, dataset_tensor.as_mut_ptr(), metric.raw(), 0.0, raw.as_ptr())
-            };
-            if let Err(error) = check_cuvs(status, operation) {
+            });
+            if let Err(error) = built {
                 unsafe {
                     let _ = cuvs_sys::cuvsBruteForceIndexDestroy(raw.as_ptr());
                 }
@@ -130,19 +130,16 @@ impl<'data> BruteForceIndex<'data> {
             let mut neighbors_tensor = DlpackTensor::from_mut(&mut neighbors_view);
             let mut distances_tensor = DlpackTensor::from_mut(&mut distances_view);
             let prefilter = cuvs_sys::cuvsFilter { addr: 0, type_: cuvs_sys::cuvsFilterType::NO_FILTER };
-            unsafe {
-                check_cuvs(
-                    cuvs_sys::cuvsBruteForceSearch(
-                        native,
-                        raw.as_ptr(),
-                        queries_tensor.as_mut_ptr(),
-                        neighbors_tensor.as_mut_ptr(),
-                        distances_tensor.as_mut_ptr(),
-                        prefilter,
-                    ),
-                    operation,
+            check_cuvs(operation, || unsafe {
+                cuvs_sys::cuvsBruteForceSearch(
+                    native,
+                    raw.as_ptr(),
+                    queries_tensor.as_mut_ptr(),
+                    neighbors_tensor.as_mut_ptr(),
+                    distances_tensor.as_mut_ptr(),
+                    prefilter,
                 )
-            }
+            })
         })?;
         let indexed_rows = i64::try_from(self.rows)
             .map_err(|_| invalid_input(operation, "indexed row count exceeds the Int64 neighbor range"))?;
@@ -168,8 +165,8 @@ impl<'data> BruteForceIndex<'data> {
         let Some(raw) = self.raw.take() else {
             return Ok(());
         };
-        let result = self.resources.with_native(operation, |_| unsafe {
-            check_cuvs(cuvs_sys::cuvsBruteForceIndexDestroy(raw.as_ptr()), operation)
+        let result = self.resources.with_native(operation, |_| {
+            check_cuvs(operation, || unsafe { cuvs_sys::cuvsBruteForceIndexDestroy(raw.as_ptr()) })
         });
         if result.is_err() {
             self.raw = Some(raw);

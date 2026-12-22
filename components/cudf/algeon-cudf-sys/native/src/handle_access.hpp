@@ -2,8 +2,8 @@
 #define CUDF_RUST_HANDLE_ACCESS_HPP
 
 #include "cudf_rust/memory_resource.h"
+#include "cudf_rust/memory_resource_compat.hpp"
 #include "cudf_rust/stream.h"
-#include "memory_resource_compat.hpp"
 
 #include <rmm/resource_ref.hpp>
 

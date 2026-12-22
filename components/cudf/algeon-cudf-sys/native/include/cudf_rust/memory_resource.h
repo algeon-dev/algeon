@@ -14,10 +14,6 @@ extern "C" {
 /// Opaque handle to an owning RMM device memory resource.
 typedef struct cudf_memory_resource_handle_state* cudf_memory_resource_handle;
 
-enum { CUDF_MEMORY_RESOURCE_USAGE_RESERVED_SLOTS = 8 };
-enum { CUDF_MEMORY_POOL_USAGE_RESERVED_SLOTS = 4 };
-enum { CUDF_MEMORY_FAILURE_INFO_RESERVED_SLOTS = 4 };
-
 enum {
   CUDF_MEMORY_FAILURE_INFO_HAS_POOL_USAGE        = 1u << 0,
   CUDF_MEMORY_FAILURE_INFO_HAS_ALLOCATION_DOMAIN = 1u << 1,
@@ -57,7 +53,6 @@ typedef struct {
   uint64_t peak_allocations;
   uint64_t failed_allocation_count;
   uint64_t largest_failed_allocation_bytes;
-  uint64_t reserved[CUDF_MEMORY_RESOURCE_USAGE_RESERVED_SLOTS];
 } cudf_memory_resource_usage_t;
 
 /// Physical CUDA async-pool counters.
@@ -67,7 +62,6 @@ typedef struct {
   uint64_t reserved_high_bytes;
   uint64_t used_current_bytes;
   uint64_t used_high_bytes;
-  uint64_t reserved[CUDF_MEMORY_POOL_USAGE_RESERVED_SLOTS];
 } cudf_memory_pool_usage_t;
 
 /// Allocation-failure payload passed to observation callbacks.
@@ -83,10 +77,13 @@ typedef struct {
   uint64_t pool_used_current_bytes;
   uint64_t pool_used_high_bytes;
   uint32_t failure_source;
-  uint32_t reserved_failure_info_padding;
-  /// With `CUDF_MEMORY_FAILURE_INFO_HAS_ALLOCATION_DOMAIN`, `reserved[0]`
-  /// stores a `cudf_memory_failure_domain_t`, then primary and member ids.
-  uint64_t reserved[CUDF_MEMORY_FAILURE_INFO_RESERVED_SLOTS - 1];
+  /// The allocation domain, set with
+  /// `CUDF_MEMORY_FAILURE_INFO_HAS_ALLOCATION_DOMAIN`: a
+  /// `cudf_memory_failure_domain_t` kind, the query memory domain id and the
+  /// member id.
+  uint32_t domain_kind;
+  uint64_t domain_primary_id;
+  uint64_t domain_secondary_id;
 } cudf_memory_failure_info_t;
 
 /// Observation callback invoked after an upstream RMM allocation failure.

@@ -16,10 +16,8 @@ typedef struct cudf_query_memory_domain_handle_state* cudf_query_memory_domain_h
 typedef struct {
   size_t struct_size;
   int32_t device_ordinal;
-  uint32_t reserved_padding;
   uint64_t domain_id;
   uint64_t generation;
-  uint64_t reserved[4];
 } cudf_query_memory_domain_identity_t;
 
 /// Create a domain with an immutable grant and pool ceiling.
@@ -42,7 +40,7 @@ cudf_status_t cudf_query_memory_domain_attach_raw_stream(cudf_query_memory_domai
                                                          cudf_reservation_handle* out,
                                                          cudf_memory_resource_handle* out_resource);
 cudf_status_t cudf_query_memory_domain_usage(cudf_query_memory_domain_handle domain,
-                                             cudf_memory_resource_usage_t* out);
+                                             cudf_query_memory_domain_usage_t* out);
 cudf_status_t cudf_query_memory_domain_identity(cudf_query_memory_domain_handle domain,
                                                 cudf_query_memory_domain_identity_t* out);
 cudf_status_t cudf_query_memory_domain_pool_usage(cudf_query_memory_domain_handle domain,
@@ -60,7 +58,6 @@ typedef struct {
   size_t bytes;
   size_t aligned_bytes;
   size_t alignment;
-  uint64_t reserved[2];
 } cudf_query_memory_domain_allocation_t;
 
 /// Copies this domain's live allocation registry into `out`.

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 #[cfg(any(feature = "cuvs", feature = "cuml"))]
 use std::error::Error as StdError;
 
-#[cfg(feature = "cuml")]
+#[cfg(any(feature = "cuvs", feature = "cuml"))]
 use cudf::CudfAllocationAttribution;
 #[cfg(any(feature = "cuvs", feature = "cuml"))]
 use cudf::core::error::FactKeyName;
@@ -18,6 +18,8 @@ use cuml::{ErrorCode, ErrorKind, ErrorStatus};
 use query_planning::error::{MemoryFailure, MemoryUsage, QueryError, QueryErrorCode};
 #[cfg(any(feature = "cuvs", feature = "cuml"))]
 use query_planning::error::{RAPIDS_LIBRARY_FACT, redact_uri_tokens};
+#[cfg(feature = "cuvs")]
+use query_runtime::native_error::with_cudf_ffi_detail_facts;
 pub(crate) use query_runtime::native_error::{
     cudf_query_error_without_source, cudf_unsupported_type_error, memory_failure,
 };
@@ -67,8 +69,9 @@ pub(crate) fn with_attempt_domain_memory(context: &ExecutionContext, error: Quer
 
 /// Wraps a `cuvs::Error` at the native vector-execution boundary.
 ///
-/// Classification is derived only from the typed cuVS kind and status; foreign
-/// message text remains diagnostic and never drives retry policy.
+/// Classification is derived only from the typed allocation source, cuVS kind
+/// and status; foreign message text remains diagnostic and never drives retry
+/// policy.
 #[cfg(feature = "cuvs")]
 pub(crate) fn cuvs_query_error(operation: &'static str, message: impl Into<String>, source: cuvs::Error) -> QueryError {
     let code = query_error_code_for_cuvs_error(&source);
@@ -91,6 +94,9 @@ pub(crate) fn cuvs_query_error(operation: &'static str, message: impl Into<Strin
     }
     for (key, value) in effective_context {
         error = error.with_fact(key, value);
+    }
+    if let Some(detail) = source.ffi_detail() {
+        error = with_cudf_ffi_detail_facts(error, detail);
     }
     with_cudf_cause_facts(error, source.source()).with_source(source)
 }
@@ -121,12 +127,26 @@ where
 /// Classifies a `cuvs::Error` into the native-engine error taxonomy.
 #[cfg(feature = "cuvs")]
 pub(crate) fn query_error_code_for_cuvs_error(error: &cuvs::Error) -> QueryErrorCode {
-    match error.kind() {
+    classify_cuvs_error(error.kind(), error.status(), cuvs::allocation_attribution(error))
+}
+
+#[cfg(feature = "cuvs")]
+fn classify_cuvs_error(
+    kind: cuvs::ErrorKind,
+    status: cuvs::ErrorStatus,
+    attribution: CudfAllocationAttribution,
+) -> QueryErrorCode {
+    match attribution {
+        CudfAllocationAttribution::ConfirmedQueryLimit => return QueryErrorCode::QueryMemoryLimitExceeded,
+        CudfAllocationAttribution::ConfirmedPhysical => return QueryErrorCode::DeviceOutOfMemory,
+        CudfAllocationAttribution::UnattributedAllocationFailure => return QueryErrorCode::DeviceAllocationFailed,
+        CudfAllocationAttribution::NonAllocationFailure => {},
+    }
+    match kind {
         cuvs::ErrorKind::InvalidInput => QueryErrorCode::RapidsInvalidInput,
         cuvs::ErrorKind::Unsupported => QueryErrorCode::RapidsUnsupported,
-        cuvs::ErrorKind::OutOfMemory => QueryErrorCode::DeviceAllocationFailed,
         cuvs::ErrorKind::InvalidState => QueryErrorCode::InternalInvariantViolation,
-        cuvs::ErrorKind::Unexpected => match error.status() {
+        cuvs::ErrorKind::Unexpected => match status {
             cuvs::ErrorStatus::Temporary => QueryErrorCode::RapidsTemporaryFailure,
             cuvs::ErrorStatus::Persistent => QueryErrorCode::DeviceFault,
             cuvs::ErrorStatus::Permanent => QueryErrorCode::RapidsDependencyFailure,
@@ -304,16 +324,15 @@ fn with_cudf_cause_facts(mut error: QueryError, first_cause: Option<&(dyn StdErr
 
 #[cfg(all(test, any(feature = "cuvs", feature = "cuml")))]
 mod tests {
-    #[cfg(feature = "cuml")]
     use cudf::CudfAllocationAttribution;
     #[cfg(feature = "cuml")]
     use cuml::{ErrorCode, ErrorKind, ErrorStatus};
     use query_planning::error::QueryErrorCode;
 
-    #[cfg(feature = "cuvs")]
-    use super::cuvs_query_error;
     #[cfg(feature = "cuml")]
     use super::{classify_cuml_error, with_cuml_ffi_detail_facts};
+    #[cfg(feature = "cuvs")]
+    use super::{classify_cuvs_error, cuvs_query_error};
 
     #[cfg(feature = "cuml")]
     #[test]
@@ -489,6 +508,73 @@ mod tests {
             existing_conflicting_fact.wire_fact("fact_collision_keys"),
             Some("requested_allocation_bytes".into())
         );
+    }
+
+    #[cfg(feature = "cuvs")]
+    #[test]
+    fn cuvs_error_classification_prefers_the_allocation_source() {
+        use CudfAllocationAttribution::{ConfirmedPhysical, ConfirmedQueryLimit, UnattributedAllocationFailure};
+
+        for (attribution, expected) in [
+            (ConfirmedQueryLimit, QueryErrorCode::QueryMemoryLimitExceeded),
+            (ConfirmedPhysical, QueryErrorCode::DeviceOutOfMemory),
+            (UnattributedAllocationFailure, QueryErrorCode::DeviceAllocationFailed),
+        ] {
+            let code = classify_cuvs_error(cuvs::ErrorKind::OutOfMemory, cuvs::ErrorStatus::Temporary, attribution);
+            assert_eq!(code, expected, "{attribution:?}");
+        }
+    }
+
+    #[cfg(feature = "cuvs")]
+    #[test]
+    fn cuvs_query_error_projects_attributed_allocation_facts_once() {
+        use cudf::testing::error;
+
+        let detail = cudf::CudfErrorDetail {
+            status: 0,
+            failure_source: cudf::CudfErrorFailureSource::ReservationLimit,
+            domain_id: 7,
+            member_id: 3,
+            generation: 1,
+            requested_bytes: 4_096,
+            alignment: 256,
+            cuda_error: -1,
+            message: "synthetic allocation failure".to_string(),
+        };
+        let native = cuvs::Error::new(cuvs::ErrorKind::OutOfMemory, "cuvs.oom").with_ffi_detail(detail.clone());
+        // A wrapped cuDF error carries the same payload and the budget scope.
+        let cause = error::with_budget_exhaustion_for_test(
+            error::with_ffi_detail_for_test(
+                error::new_with_for_test(cudf::ErrorCode::OutOfMemory, "cudf.test.op", "oom"),
+                detail.clone(),
+            ),
+            error::budget_exhaustion_detail_for_test(
+                1024,
+                1024,
+                1024,
+                512,
+                512,
+                4096,
+                1,
+                "test_boundary",
+                "cudf.test.op",
+            ),
+        );
+        let wrapped = cuvs::Error::new(cuvs::ErrorKind::OutOfMemory, "cuvs.wrapped")
+            .with_context("cudf_operation", cause.operation())
+            .with_ffi_detail(detail)
+            .set_source(cause);
+
+        for (source, budget_bytes) in [(native, None), (wrapped, Some("1024"))] {
+            let error = cuvs_query_error("query_engine.test.from_cuvs", "wrapped cuVS failure", source);
+
+            assert_eq!(error.code(), QueryErrorCode::QueryMemoryLimitExceeded);
+            assert_eq!(error.context().failed_allocation_bytes, Some(4_096));
+            assert_eq!(error.wire_fact("requested_allocation_bytes"), Some("4096".into()));
+            assert_eq!(error.fact_value("failure_source"), Some("RESERVATION_LIMIT"));
+            assert_eq!(error.wire_fact("budget_bytes").as_deref(), budget_bytes);
+            assert_eq!(error.wire_fact("fact_collision_keys"), None);
+        }
     }
 
     #[cfg(feature = "cuvs")]

@@ -9,6 +9,7 @@ ownership across the cuDF boundary, and
 [Building from source](../../website/docs/build/from-source.md#build-cugraph)
 the native build.
 
-After a change to the fork's C headers, regenerate the checked-in bindings
-with `scripts/dev/bindings.sh cugraph`. Generated files are not edited by
+After a change to the fork's C headers or to the headers in
+`algeon-cugraph/shim`, regenerate the checked-in bindings with
+`scripts/dev/bindings.sh cugraph`. Generated files are not edited by
 hand, and no crate build runs bindgen.

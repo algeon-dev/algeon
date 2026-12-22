@@ -103,38 +103,4 @@ cudf_status_t cudf_binary_operation_vs_ex(cudf_column_view_handle lhs,
   CUDF_RUST_CATCH
 }
 
-cudf_status_t cudf_binary_operation_sv_ex(cudf_scalar_handle lhs,
-                                          cudf_column_view_handle rhs,
-                                          cudf_binary_operator_t op,
-                                          cudf_data_type_handle output_type,
-                                          cudf_column_handle* out,
-                                          cudf_exec_options_t const* options)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = nullptr;
-  CUDF_RUST_NULL_CHECK(lhs, "lhs is null");
-  CUDF_RUST_NULL_CHECK(rhs, "rhs is null");
-  CUDF_RUST_NULL_CHECK(output_type, "output_type is null");
-  cudf::binary_operator cudf_op;
-  cudf_status_t status = to_binary_operator(op, &cudf_op);
-  if (status != CUDF_SUCCESS) { return status; }
-  CUDF_RUST_TRY
-  {
-    auto exec                       = std::unique_ptr<cudf_exec_context>{};
-    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
-    if (exec_status != CUDF_SUCCESS) { return exec_status; }
-
-    auto& lhs_scalar = cudf_scalar_from_handle(lhs);
-    auto* rhs_view   = reinterpret_cast<cudf::column_view*>(rhs);
-    auto* dtype      = reinterpret_cast<cudf::data_type*>(output_type);
-
-    {
-      auto result = cudf::binary_operation(
-        lhs_scalar, *rhs_view, cudf_op, *dtype, exec->stream, exec_mrs(*exec));
-      *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
-    }
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
 }  // extern "C"

@@ -192,7 +192,8 @@ fn test_scalar_string_value_owned_output_survives_subsequent_shim_calls() {
     assert_eq!(st, cudf_sys::CUDF_SUCCESS);
 
     let mut type_id = cudf_sys::CUDF_TYPE_EMPTY;
-    let st = unsafe { cudf_sys::cudf_scalar_type(scalar, &mut type_id) };
+    let mut scale = 0;
+    let st = unsafe { cudf_sys::cudf_scalar_data_type(scalar, &mut type_id, &mut scale) };
     assert_eq!(st, cudf_sys::CUDF_SUCCESS);
     assert_eq!(type_id, cudf_sys::CUDF_TYPE_STRING);
 

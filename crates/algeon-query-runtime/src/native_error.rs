@@ -71,7 +71,9 @@ fn cudf_query_error_with_code(
         .with_fact("cudf_kind", source.kind())
         .with_fact("cudf_status", source.status())
         .with_fact("cudf_operation", source.operation());
-    error = with_cudf_ffi_detail_facts(error, source);
+    if let Some(detail) = source.ffi_detail() {
+        error = with_cudf_ffi_detail_facts(error, detail);
+    }
     error = with_cudf_column_element_limit_facts(error, source);
     if let Some(detail) = source.budget_exhaustion() {
         error = error.with_memory_failure(memory_failure(detail));
@@ -181,10 +183,11 @@ pub fn cudf_reported_requested_bytes(detail: &cudf::CudfErrorDetail) -> Option<u
     }
 }
 
-fn with_cudf_ffi_detail_facts(mut error: QueryError, source: &cudf::Error) -> QueryError {
-    let Some(detail) = source.ffi_detail() else {
-        return error;
-    };
+/// Projects the allocation facts of a cuDF shim payload onto `error`.
+///
+/// A component that runs foreign allocations on the cuDF device resource reports
+/// the same payload, so its failures carry the same facts as a cuDF failure.
+pub fn with_cudf_ffi_detail_facts(mut error: QueryError, detail: &cudf::CudfErrorDetail) -> QueryError {
     error = error
         .with_fact("failure_source", detail.failure_source)
         .with_fact("allocation_alignment", detail.alignment)

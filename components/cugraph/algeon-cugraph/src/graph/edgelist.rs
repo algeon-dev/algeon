@@ -1,40 +1,21 @@
 //! Transient decompressed-edgelist views for structural queries.
 
-use std::{ffi::c_void, marker::PhantomData};
+use std::marker::PhantomData;
 
 use cugraph_sys::{
     cugraph_edgelist_get_destinations, cugraph_edgelist_get_sources, cugraph_edgelist_t, cugraph_error_code_t,
-    cugraph_graph_properties_t, cugraph_type_erased_device_array_view_t,
+    cugraph_type_erased_device_array_view_t,
 };
 
 use crate::{
     array::RawDeviceArrayView,
     cuda::{DeviceResourceKind, drop_device_resource},
-    error::{EdgeCountErrorDetail, Error, ErrorKind, Result, check_edge_count_error, require_non_null},
+    error::{Error, ErrorKind, Result, check_error_detail, require_non_null},
     handle::{EnteredContext, ResourceHandleLease, map_runtime_execution_binding_error},
+    shim_bindings::{cugraph_rs_count_logical_edges, cugraph_rs_edge_count_result_t, cugraph_rs_error_detail_t},
     structure::VertexIds,
     types::GraphProperties,
 };
-
-#[repr(C)]
-struct EdgeCountResult {
-    count: usize,
-    source: i64,
-    destination: i64,
-    multiplicity: usize,
-}
-
-unsafe extern "C" {
-    fn cugraph_rs_count_logical_edges(
-        cuda_stream: *mut c_void,
-        device_memory_resource: *mut c_void,
-        sources: *const cugraph_type_erased_device_array_view_t,
-        destinations: *const cugraph_type_erased_device_array_view_t,
-        properties: cugraph_graph_properties_t,
-        result: *mut EdgeCountResult,
-        error: *mut EdgeCountErrorDetail,
-    ) -> cugraph_error_code_t;
-}
 
 pub(crate) struct DecompressedEdgelist {
     raw: *mut cugraph_edgelist_t,
@@ -125,8 +106,8 @@ impl DecompressedEdgelist {
             runtime.execution_binding().map_err(|error| map_runtime_execution_binding_error(error, operation))?;
         let sources = self.raw_view(cugraph_edgelist_get_sources, operation, "sources")?;
         let destinations = self.raw_view(cugraph_edgelist_get_destinations, operation, "destinations")?;
-        let mut result = EdgeCountResult { count: 0, source: 0, destination: 0, multiplicity: 0 };
-        let mut error = EdgeCountErrorDetail::new();
+        let mut result = cugraph_rs_edge_count_result_t { count: 0, source: 0, destination: 0, multiplicity: 0 };
+        let mut error = cugraph_rs_error_detail_t::new();
         // SAFETY: the entered runtime retains the explicit stream/MR and endpoint backing arrays;
         // both stack outputs stay writable until the shim returns.
         let code = unsafe {
@@ -141,7 +122,7 @@ impl DecompressedEdgelist {
             )
         };
         // SAFETY: the local shim filled this stack payload while owner-device entry remained live.
-        if let Err(error) = unsafe { check_edge_count_error(code, &error, handle.device(), operation) } {
+        if let Err(error) = unsafe { check_error_detail(code, &error, handle.device(), operation) } {
             return Err(if code == cugraph_error_code_t::CUGRAPH_INVALID_STATE && result.multiplicity != 0 {
                 error
                     .with_context("edge", format!("({}, {})", result.source, result.destination))

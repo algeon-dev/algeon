@@ -7,13 +7,10 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/dictionary/encode.hpp>
-#include <cudf/dictionary/update_keys.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <memory>
-#include <new>
-#include <vector>
 
 extern "C" {
 cudf_status_t cudf_dictionary_encode_ex(cudf_column_view_handle input,
@@ -33,29 +30,6 @@ cudf_status_t cudf_dictionary_encode_ex(cudf_column_view_handle input,
     if (exec_status != CUDF_SUCCESS) { return exec_status; }
     {
       auto result = cudf::dictionary::encode(*view, indices_type, exec->stream, exec_mrs(*exec));
-      *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
-    }
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
-cudf_status_t cudf_dictionary_decode_ex(cudf_column_view_handle dict_column,
-                                        cudf_column_handle* out,
-                                        cudf_exec_options_t const* options)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = nullptr;
-  CUDF_RUST_NULL_CHECK(dict_column, "dict_column is null");
-  CUDF_RUST_TRY
-  {
-    auto* view = reinterpret_cast<cudf::column_view*>(dict_column);
-    cudf::dictionary_column_view dict_view(*view);
-    auto exec                       = std::unique_ptr<cudf_exec_context>{};
-    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
-    if (exec_status != CUDF_SUCCESS) { return exec_status; }
-    {
-      auto result = cudf::dictionary::decode(dict_view, exec->stream, exec_mrs(*exec));
       *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
     }
     return CUDF_SUCCESS;
@@ -97,80 +71,4 @@ cudf_status_t cudf_dictionary_indices(cudf_column_view_handle dict_column,
   CUDF_RUST_CATCH
 }
 
-cudf_status_t cudf_dictionary_set_keys_ex(cudf_column_view_handle dict_column,
-                                          cudf_column_view_handle keys,
-                                          cudf_column_handle* out,
-                                          cudf_exec_options_t const* options)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = nullptr;
-  CUDF_RUST_NULL_CHECK(dict_column, "dict_column is null");
-  CUDF_RUST_NULL_CHECK(keys, "keys is null");
-  CUDF_RUST_TRY
-  {
-    auto* view = reinterpret_cast<cudf::column_view*>(dict_column);
-    cudf::dictionary_column_view dict_view(*view);
-    auto* keys_view                 = reinterpret_cast<cudf::column_view*>(keys);
-    auto exec                       = std::unique_ptr<cudf_exec_context>{};
-    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
-    if (exec_status != CUDF_SUCCESS) { return exec_status; }
-    {
-      auto result =
-        cudf::dictionary::set_keys(dict_view, *keys_view, exec->stream, exec_mrs(*exec));
-      *out = cudf_release_column_handle(std::move(result), cudf_capture_exec_provenance(*exec));
-    }
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
-cudf_status_t cudf_dictionary_match_dictionaries_ex(cudf_column_view_handle const* dict_columns,
-                                                    int32_t num_columns,
-                                                    cudf_column_handle** out_columns,
-                                                    int32_t* out_count,
-                                                    cudf_exec_options_t const* options)
-{
-  CUDF_RUST_NULL_CHECK(out_columns, "out_columns is null");
-  *out_columns = nullptr;
-  CUDF_RUST_NULL_CHECK(out_count, "out_count is null");
-  *out_count = 0;
-  CUDF_RUST_NULL_CHECK(dict_columns, "dict_columns is null");
-  if (num_columns <= 0) {
-    set_error("num_columns must be > 0");
-    return CUDF_ERROR_INVALID_OPERATION;
-  }
-  CUDF_RUST_TRY
-  {
-    std::vector<cudf::dictionary_column_view> dict_views;
-    dict_views.reserve(num_columns);
-    for (int32_t i = 0; i < num_columns; ++i) {
-      CUDF_RUST_NULL_CHECK(dict_columns[i], "dict column view handle is null");
-      auto* view = reinterpret_cast<cudf::column_view*>(dict_columns[i]);
-      dict_views.emplace_back(*view);
-    }
-    auto exec                       = std::unique_ptr<cudf_exec_context>{};
-    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
-    if (exec_status != CUDF_SUCCESS) { return exec_status; }
-    std::vector<std::unique_ptr<cudf::column>> results;
-    {
-      results = cudf::dictionary::match_dictionaries(dict_views, exec->stream, exec_mrs(*exec));
-    }
-
-    auto* columns = new (std::nothrow) cudf_column_handle[num_columns];
-    if (columns == nullptr) {
-      set_error("failed to allocate dictionary match result column handle array");
-      return CUDF_ERROR_OUT_OF_MEMORY;
-    }
-
-    for (int32_t i = 0; i < num_columns; ++i) {
-      columns[i] =
-        cudf_release_column_handle(std::move(results[i]), cudf_capture_exec_provenance(*exec));
-    }
-
-    *out_columns = columns;
-    *out_count   = num_columns;
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
 }  // extern "C"

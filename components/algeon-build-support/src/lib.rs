@@ -17,8 +17,10 @@
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
+    collections::BTreeSet,
     ffi::{OsStr, OsString},
     fmt,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
 };
 
@@ -270,6 +272,107 @@ pub fn resolve_native_linking(
     missing_search(component, searches)
 }
 
+fn rebuild_instructions(component: &NativeComponent, version: &str) -> String {
+    format!(
+        "Rebuild them from the matching tag:\n  cd <repo>\n  git checkout v{version}\n  git submodule update --init --recursive\n{}\nDocs: https://algeon.dev/build/from-source",
+        native_rebuild_commands(component.build_script)
+    )
+}
+
+/// Which native headers must be byte-identical before prebuilt artifacts are
+/// linked. The crate version alone does not identify them: headers change within
+/// one version, and a shim compiled against another signature or class layout is
+/// undefined behavior. Every directory is flat; only `.h` and `.hpp` files are
+/// compared.
+#[derive(Clone, Copy, Debug)]
+pub enum PrebuiltHeaders<'a> {
+    /// The installed directory holds exactly the crate's headers, apart from
+    /// the `excluded` file names, which are ignored on both sides.
+    CrateTree { crate_dir: &'a Path, installed_dir: &'a Path, excluded: &'a [&'a str] },
+    /// Each companion header that a shim recorded when it was built equals the
+    /// one in the selected companion prefix. Companion headers that were not
+    /// recorded are ignored.
+    Recorded { recorded_dir: &'a Path, companion_dir: &'a Path },
+}
+
+fn header_names(dir: &Path) -> io::Result<BTreeSet<OsString>> {
+    let mut names = BTreeSet::new();
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if Path::new(&name).extension().is_some_and(|extension| extension == "h" || extension == "hpp") {
+            names.insert(name);
+        }
+    }
+    Ok(names)
+}
+
+/// Verify that prebuilt artifacts were compiled from the headers that the
+/// consuming crate declares.
+pub fn verify_prebuilt_headers(
+    component: &NativeComponent,
+    headers: PrebuiltHeaders<'_>,
+    version: &str,
+) -> Result<(), String> {
+    let (expected_dir, actual_dir, excluded, exact) = match headers {
+        PrebuiltHeaders::CrateTree { crate_dir, installed_dir, excluded } => (crate_dir, installed_dir, excluded, true),
+        PrebuiltHeaders::Recorded { recorded_dir, companion_dir } => {
+            (recorded_dir, companion_dir, [].as_slice(), false)
+        },
+    };
+    let fail = |problem: String| {
+        let repair = match headers {
+            PrebuiltHeaders::CrateTree { .. } => String::new(),
+            PrebuiltHeaders::Recorded { companion_dir, .. } => format!(
+                "The shim must be rebuilt against the companion prefix that provides {}.\n",
+                companion_dir.display()
+            ),
+        };
+        format!("{} {version}: {problem}\n\n{repair}{}", component.crate_name, rebuild_instructions(component, version))
+    };
+
+    let expected = header_names(expected_dir)
+        .map_err(|error| fail(format!("cannot list the native headers in {}: {error}.", expected_dir.display())))?;
+    if expected.is_empty() {
+        return Err(fail(format!("{} contains no native headers.", expected_dir.display())));
+    }
+    let mut names = expected;
+    if exact {
+        // A missing installed directory reports every expected header below.
+        match header_names(actual_dir) {
+            Ok(actual) => names.extend(actual),
+            Err(error) if error.kind() == ErrorKind::NotFound => {},
+            Err(error) => {
+                return Err(fail(format!("cannot list the native headers in {}: {error}.", actual_dir.display())));
+            },
+        }
+    }
+
+    let mut differences = Vec::new();
+    for name in names.iter().filter(|name| !excluded.iter().any(|excluded| OsStr::new(excluded) == name.as_os_str())) {
+        let read = |dir: &Path| match std::fs::read(dir.join(name)) {
+            Ok(contents) => Ok(Some(contents)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(fail(format!("cannot read {}: {error}.", dir.join(name).display()))),
+        };
+        let state = match (read(expected_dir)?, read(actual_dir)?) {
+            (Some(expected), Some(actual)) if expected == actual => continue,
+            (Some(_), Some(_)) => "differs",
+            (Some(_), None) => "missing",
+            (None, _) => "extra",
+        };
+        differences.push(format!("  {} ({state})", name.to_string_lossy()));
+    }
+    if differences.is_empty() {
+        return Ok(());
+    }
+    Err(fail(format!(
+        "the native headers in {} do not match {}:\n{}",
+        actual_dir.display(),
+        expected_dir.display(),
+        differences.join("\n")
+    )))
+}
+
 /// Verify that an installed native prefix was produced for the consuming
 /// crate version.
 pub fn verify_prebuilt_crate_version(
@@ -279,10 +382,7 @@ pub fn verify_prebuilt_crate_version(
     expected: &str,
 ) -> Result<(), String> {
     let marker = prefix.join(marker_relative);
-    let rebuild = format!(
-        "Rebuild them from the matching tag:\n  cd <repo>\n  git checkout v{expected}\n  git submodule update --init --recursive\n{}\nDocs: https://algeon.dev/build/from-source",
-        native_rebuild_commands(component.build_script)
-    );
+    let rebuild = rebuild_instructions(component, expected);
     let installed = std::fs::read_to_string(&marker).map_err(|error| {
         format!(
             "{} {expected}: the prebuilt native artifacts under {} have no readable {marker_relative}: {error}.\n\n{rebuild}",
@@ -1532,6 +1632,68 @@ mod tests {
         assert!(diagnostic.contains(repair));
         std::fs::write(marker, "0.1.0\n").unwrap();
         verify_prebuilt_crate_version(&component, test_dir.path(), marker_relative, "0.1.0").unwrap();
+    }
+
+    #[test]
+    fn prebuilt_header_trees_must_match_apart_from_excluded_files() {
+        let test_dir = TestDir::new("native-header-tree");
+        let crate_dir = test_dir.path().join("crate");
+        let installed_dir = test_dir.path().join("installed");
+        for dir in [&crate_dir, &installed_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("api.h"), "int f(int);\n").unwrap();
+            std::fs::write(dir.join("abi.hpp"), "class base {};\n").unwrap();
+        }
+        std::fs::write(crate_dir.join("test_support.h"), "void hook();\n").unwrap();
+        let verify = || {
+            let headers = PrebuiltHeaders::CrateTree {
+                crate_dir: &crate_dir,
+                installed_dir: &installed_dir,
+                excluded: &["test_support.h"],
+            };
+            verify_prebuilt_headers(&TEST_COMPONENT, headers, "0.1.0")
+        };
+        verify().unwrap();
+
+        std::fs::write(installed_dir.join("api.h"), "int f(long);\n").unwrap();
+        let changed = verify().unwrap_err();
+        assert!(changed.contains("api.h (differs)"), "{changed}");
+        assert!(!changed.contains("abi.hpp"), "{changed}");
+        assert!(changed.ends_with(&rebuild_instructions(&TEST_COMPONENT, "0.1.0")), "{changed}");
+
+        std::fs::write(installed_dir.join("api.h"), "int f(int);\n").unwrap();
+        std::fs::remove_file(installed_dir.join("abi.hpp")).unwrap();
+        let missing = verify().unwrap_err();
+        assert!(missing.contains("abi.hpp (missing)"), "{missing}");
+
+        std::fs::write(installed_dir.join("abi.hpp"), "class base {};\n").unwrap();
+        std::fs::write(installed_dir.join("removed.h"), "void old();\n").unwrap();
+        let extra = verify().unwrap_err();
+        assert!(extra.contains("removed.h (extra)"), "{extra}");
+    }
+
+    #[test]
+    fn recorded_companion_headers_must_match_the_selected_companion() {
+        let test_dir = TestDir::new("native-header-record");
+        let recorded_dir = test_dir.path().join("recorded");
+        let companion_dir = test_dir.path().join("companion");
+        let verify = || {
+            let headers = PrebuiltHeaders::Recorded { recorded_dir: &recorded_dir, companion_dir: &companion_dir };
+            verify_prebuilt_headers(&TEST_COMPONENT, headers, "0.1.0")
+        };
+        assert!(verify().is_err(), "a shim without a header record must be rejected");
+
+        for dir in [&recorded_dir, &companion_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("abi.hpp"), "class base {};\n").unwrap();
+        }
+        std::fs::write(companion_dir.join("unrecorded.h"), "void f();\n").unwrap();
+        verify().unwrap();
+
+        std::fs::write(companion_dir.join("abi.hpp"), "class base { int x; };\n").unwrap();
+        let changed = verify().unwrap_err();
+        assert!(changed.contains("abi.hpp (differs)"), "{changed}");
+        assert!(changed.contains(&companion_dir.display().to_string()), "{changed}");
     }
 
     #[test]

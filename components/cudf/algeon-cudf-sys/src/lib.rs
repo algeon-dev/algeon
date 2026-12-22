@@ -20,8 +20,7 @@
 //! CUDA device ordinal, are attached to a size-tagged execution contract
 //! (`cudf_exec_options_t`) for production `_ex` entry points. Execution-
 //! sensitive production entries require non-null options with an explicit
-//! device, stream, and memory resource; null or partial options are reserved
-//! for narrow permissive diagnostics and legacy regression hooks.
+//! device, stream, and memory resource, and reject null or partial options.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(clippy::allow_attributes)] // reason = "raw C FFI bindings crate with module-level allows"
@@ -55,6 +54,5 @@ mod execution;
 )]
 pub mod test_support;
 
-pub use abi_ext::*;
 pub use bindings::*;
 pub use execution::*;

@@ -1,7 +1,7 @@
 #ifndef CUDF_RUST_RESERVATION_ACCOUNTING_HPP
 #define CUDF_RUST_RESERVATION_ACCOUNTING_HPP
 
-#include "memory_resource_compat.hpp"
+#include "cudf_rust/memory_resource_compat.hpp"
 
 #include <rmm/aligned.hpp>
 

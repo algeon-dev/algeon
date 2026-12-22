@@ -330,7 +330,7 @@ fn test_gather_ex_uses_explicit_memory_resource() {
     }
 }
 
-fn test_cross_join_ex_uses_explicit_memory_resource_for_allocations_and_provenance() {
+fn test_projected_cross_join_ex_uses_explicit_memory_resource_for_allocations_and_provenance() {
     let target_mr = OwnedMemoryResource::new_test_stats();
 
     let left_tbl = make_table_from_one_column(make_i32_column(&[1, 2, 3, 4]));
@@ -344,7 +344,7 @@ fn test_cross_join_ex_uses_explicit_memory_resource_for_allocations_and_provenan
     let target_before = target_mr.allocation_count();
 
     let mut out: cudf_sys::cudf_table_handle = ptr::null_mut();
-    let status = unsafe { cudf_sys::cudf_cross_join_ex(left_tv, right_tv, &mut out, &exec) };
+    let status = unsafe { cudf_sys::cudf_projected_cross_join_ex(left_tv, right_tv, 4, 3, &mut out, &exec) };
 
     assert_eq!(status, cudf_sys::CUDF_SUCCESS);
     assert!(!out.is_null());
@@ -361,71 +361,6 @@ fn test_cross_join_ex_uses_explicit_memory_resource_for_allocations_and_provenan
         cudf_sys::cudf_table_view_destroy(left_tv);
         cudf_sys::cudf_table_destroy(right_tbl);
         cudf_sys::cudf_table_destroy(left_tbl);
-    }
-}
-
-fn test_scatter_null_scatter_map_returns_libcudf_error() {
-    let stream = OwnedStream::new();
-    let mr = OwnedMemoryResource::new_cuda();
-    let exec = required_exec_options(&stream.borrowed(), &mr.borrowed());
-    let source_tbl = make_table_from_one_column(make_i32_column(&[10, 20]));
-    let target_tbl = make_table_from_one_column(make_i32_column(&[1, 2, 3, 4]));
-    let source_tv = make_table_view(source_tbl);
-    let target_tv = make_table_view(target_tbl);
-    let scatter_map = make_i32_column_nullable(&[0, 1], &[true, false]);
-    let scatter_map_view = make_column_view(scatter_map);
-
-    let mut out: cudf_sys::cudf_table_handle = ptr::null_mut();
-    let status = unsafe { cudf_sys::cudf_scatter_ex(source_tv, scatter_map_view, target_tv, &mut out, &exec) };
-
-    assert_eq!(status, cudf_sys::CUDF_ERROR_INVALID_ARGUMENT);
-    assert!(out.is_null());
-
-    unsafe {
-        cudf_sys::cudf_column_view_destroy(scatter_map_view);
-        cudf_sys::cudf_column_destroy(scatter_map);
-        cudf_sys::cudf_table_view_destroy(target_tv);
-        cudf_sys::cudf_table_view_destroy(source_tv);
-        cudf_sys::cudf_table_destroy(target_tbl);
-        cudf_sys::cudf_table_destroy(source_tbl);
-    }
-}
-
-fn test_scatter_ex_uses_explicit_memory_resource_for_allocations_and_provenance() {
-    let target_mr = OwnedMemoryResource::new_test_stats();
-
-    let source_tbl = make_table_from_one_column(make_i32_column(&[10, 20, 30]));
-    let target_tbl = make_table_from_one_column(make_i32_column(&[1, 2, 3, 4, 5]));
-    let source_tv = make_table_view(source_tbl);
-    let target_tv = make_table_view(target_tbl);
-    let scatter_map = make_i32_column(&[4, 2, 0]);
-    let scatter_map_view = make_column_view(scatter_map);
-    let stream = OwnedStream::new();
-    let target_stream = stream.borrowed();
-    let target_borrowed = target_mr.borrowed();
-    let exec = required_exec_options(&target_stream, &target_borrowed);
-    let target_before = target_mr.allocation_count();
-
-    let mut out: cudf_sys::cudf_table_handle = ptr::null_mut();
-    let status = unsafe { cudf_sys::cudf_scatter_ex(source_tv, scatter_map_view, target_tv, &mut out, &exec) };
-
-    assert_eq!(status, cudf_sys::CUDF_SUCCESS);
-    assert!(!out.is_null());
-    assert_eq!(last_exec_mr_raw(), target_mr.raw_device_resource());
-    assert!(
-        target_mr.allocation_count() > target_before,
-        "scatter allocations must be charged to the explicit execution memory resource"
-    );
-
-    stream.synchronize();
-    unsafe {
-        cudf_sys::cudf_table_destroy(out);
-        cudf_sys::cudf_column_view_destroy(scatter_map_view);
-        cudf_sys::cudf_column_destroy(scatter_map);
-        cudf_sys::cudf_table_view_destroy(target_tv);
-        cudf_sys::cudf_table_view_destroy(source_tv);
-        cudf_sys::cudf_table_destroy(target_tbl);
-        cudf_sys::cudf_table_destroy(source_tbl);
     }
 }
 
@@ -545,12 +480,8 @@ fn copying_cases() {
     run_named_cases(&[
         ("test_distinct_invalid_policy_values_rejected", test_distinct_invalid_policy_values_rejected),
         (
-            "test_scatter_ex_uses_explicit_memory_resource_for_allocations_and_provenance",
-            test_scatter_ex_uses_explicit_memory_resource_for_allocations_and_provenance,
-        ),
-        (
-            "test_cross_join_ex_uses_explicit_memory_resource_for_allocations_and_provenance",
-            test_cross_join_ex_uses_explicit_memory_resource_for_allocations_and_provenance,
+            "test_projected_cross_join_ex_uses_explicit_memory_resource_for_allocations_and_provenance",
+            test_projected_cross_join_ex_uses_explicit_memory_resource_for_allocations_and_provenance,
         ),
         ("test_distinct_negative_num_keys_rejected", test_distinct_negative_num_keys_rejected),
         ("test_sort_negative_num_keys_rejected", test_sort_negative_num_keys_rejected),
@@ -558,7 +489,6 @@ fn copying_cases() {
             "test_replace_nulls_policy_ex_uses_explicit_memory_resource",
             test_replace_nulls_policy_ex_uses_explicit_memory_resource,
         ),
-        ("test_scatter_null_scatter_map_returns_libcudf_error", test_scatter_null_scatter_map_returns_libcudf_error),
         ("test_distinct_ex_uses_explicit_memory_resource", test_distinct_ex_uses_explicit_memory_resource),
         (
             "test_concatenate_columns_null_element_returns_null_error",

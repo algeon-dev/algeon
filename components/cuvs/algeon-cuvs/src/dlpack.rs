@@ -75,7 +75,7 @@ mod tests {
         assert_eq!(raw.device.device_type, cuvs_sys::DLDeviceType::kDLCUDA);
         assert_eq!(raw.device.device_id, 7);
         assert_eq!(raw.ndim, 2);
-        assert_eq!(raw.dtype.code, cuvs_sys::DLDataTypeCode::kDLFloat as u8);
+        assert_eq!(raw.dtype.code, cuvs_sys::DLDataTypeCode::kDLFloat.0 as u8);
         assert_eq!(raw.dtype.bits, 32);
         assert_eq!(raw.dtype.lanes, 1);
         assert_eq!(unsafe { std::slice::from_raw_parts(raw.shape, 2) }, &[2, 3]);

@@ -44,39 +44,34 @@ void reset_error_detail() noexcept
   g_error.has_error              = false;
 }
 
-void copy_error_message(char const* message) noexcept
+void copy_error_message(cudf_error_detail_t& detail, char const* message) noexcept
 {
   auto const* source = message == nullptr ? "Unknown error" : message;
-  auto const length  = std::min(std::strlen(source), sizeof(g_error.detail.message) - 1);
-  std::memcpy(g_error.detail.message, source, length);
-  g_error.detail.message[length] = '\0';
+  auto const length  = std::min(std::strlen(source), sizeof(detail.message) - 1);
+  std::memcpy(detail.message, source, length);
+  detail.message[length] = '\0';
 }
 
-void copy_error_message(std::string const& message) noexcept
+void fill_error_detail(cudf_error_detail_t& detail,
+                       cudf_status_t status,
+                       cudf_error_failure_source_t source,
+                       std::uint64_t domain_id,
+                       std::uint64_t member_id,
+                       std::uint64_t generation,
+                       std::size_t requested_bytes,
+                       std::size_t alignment,
+                       std::int32_t cuda_error,
+                       char const* message) noexcept
 {
-  copy_error_message(message.c_str());
-}
-
-void set_error_detail(cudf_status_t status,
-                      cudf_error_failure_source_t source,
-                      std::uint64_t domain_id,
-                      std::uint64_t member_id,
-                      std::uint64_t generation,
-                      std::size_t requested_bytes,
-                      std::size_t alignment,
-                      std::int32_t cuda_error,
-                      char const* message) noexcept
-{
-  g_error.detail.status          = status;
-  g_error.detail.failure_source = source;
-  g_error.detail.domain_id      = domain_id;
-  g_error.detail.member_id      = member_id;
-  g_error.detail.generation     = generation;
-  g_error.detail.requested_bytes = static_cast<std::uint64_t>(requested_bytes);
-  g_error.detail.alignment      = static_cast<std::uint64_t>(alignment);
-  g_error.detail.cuda_error     = cuda_error;
-  copy_error_message(message);
-  g_error.has_error = true;
+  detail.status          = status;
+  detail.failure_source = source;
+  detail.domain_id      = domain_id;
+  detail.member_id      = member_id;
+  detail.generation     = generation;
+  detail.requested_bytes = static_cast<std::uint64_t>(requested_bytes);
+  detail.alignment      = static_cast<std::uint64_t>(alignment);
+  detail.cuda_error     = cuda_error;
+  copy_error_message(detail, message);
 }
 
 cudf_error_failure_source_t translate_failure_source(cudf_memory_failure_source_t source) noexcept
@@ -101,29 +96,33 @@ void set_exception_detail(cudf_status_t status,
                           std::size_t alignment = 0,
                           std::int32_t cuda_error = k_unknown_cuda_error) noexcept
 {
-  set_error_detail(status,
-                   source,
-                   domain_id,
-                   member_id,
-                   generation,
-                   requested_bytes,
-                   alignment,
-                   cuda_error,
-                   message);
+  fill_error_detail(g_error.detail,
+                    status,
+                    source,
+                    domain_id,
+                    member_id,
+                    generation,
+                    requested_bytes,
+                    alignment,
+                    cuda_error,
+                    message);
+  g_error.has_error = true;
 }
 
-void set_attributed_exception_detail(cudf::rust::memory::attributed_out_of_memory const& error) noexcept
+void fill_attributed_detail(cudf_error_detail_t& detail,
+                            cudf::rust::memory::attributed_out_of_memory const& error) noexcept
 {
   auto const identity = error.identity();
-  set_exception_detail(CUDF_ERROR_OUT_OF_MEMORY,
-                       error.what(),
-                       translate_failure_source(error.source()),
-                       identity.primary_id,
-                       identity.secondary_id,
-                       identity.generation,
-                       error.requested_bytes(),
-                       error.alignment(),
-                       error.cuda_error());
+  fill_error_detail(detail,
+                    CUDF_ERROR_OUT_OF_MEMORY,
+                    translate_failure_source(error.source()),
+                    identity.primary_id,
+                    identity.secondary_id,
+                    identity.generation,
+                    error.requested_bytes(),
+                    error.alignment(),
+                    error.cuda_error(),
+                    error.what());
 }
 
 }  // namespace
@@ -146,12 +145,12 @@ void set_error(std::string const& msg)
 {
   // Explicit validation paths do not pass their return status through this
   // helper; the caller's returned status is authoritative in Rust. Exception
-  // paths use set_error_detail instead so their allocation facts are kept.
+  // paths use set_exception_detail instead so their allocation facts are kept.
   g_error.detail                 = {};
   g_error.detail.status          = CUDF_ERROR_UNKNOWN;
   g_error.detail.failure_source = CUDF_ERROR_FAILURE_SOURCE_UNKNOWN;
   g_error.detail.cuda_error     = k_unknown_cuda_error;
-  copy_error_message(msg);
+  copy_error_message(g_error.detail, msg.c_str());
   g_error.has_error = true;
 }
 
@@ -161,7 +160,7 @@ void set_error(char const* msg)
   g_error.detail.status          = CUDF_ERROR_UNKNOWN;
   g_error.detail.failure_source = CUDF_ERROR_FAILURE_SOURCE_UNKNOWN;
   g_error.detail.cuda_error     = k_unknown_cuda_error;
-  copy_error_message(msg);
+  copy_error_message(g_error.detail, msg);
   g_error.has_error = true;
 }
 
@@ -185,13 +184,27 @@ void cudf_clear_error(void)
 {
   reset_error_detail();
 }
+
+// Not wrapped in CUDF_RUST_TRY, which clears the record this function reads.
+cudf_status_t cudf_take_allocation_failure(cudf_error_detail_t* out, int32_t* found)
+{
+  if (out == nullptr || found == nullptr) { return CUDF_ERROR_INVALID_ARGUMENT; }
+  *found = 0;
+  if (g_pending_attributed_out_of_memory.has_value()) {
+    fill_attributed_detail(*out, *g_pending_attributed_out_of_memory);
+    g_pending_attributed_out_of_memory.reset();
+    *found = 1;
+  }
+  return CUDF_SUCCESS;
+}
 }  // extern "C"
 
 namespace {
 cudf_status_t translate_attributed_exception(
   cudf::rust::memory::attributed_out_of_memory const& error) noexcept
 {
-  set_attributed_exception_detail(error);
+  fill_attributed_detail(g_error.detail, error);
+  g_error.has_error = true;
   return CUDF_ERROR_OUT_OF_MEMORY;
 }
 

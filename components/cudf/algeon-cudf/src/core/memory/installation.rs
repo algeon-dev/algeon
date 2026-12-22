@@ -58,7 +58,6 @@ pub(super) fn installation_identity_to_sys(
     cudf_sys::cudf_memory_manager_installation_identity_t {
         owner_fingerprint: identity.owner_fingerprint,
         callback_version: identity.callback_version,
-        reserved_padding: 0,
         partition_fingerprint: identity.partition_fingerprint,
     }
 }

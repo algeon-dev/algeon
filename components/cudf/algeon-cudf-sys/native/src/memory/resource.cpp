@@ -137,9 +137,9 @@ void fill_failure_info(cudf_memory_failure_info_t& out,
   out.failure_source   = static_cast<std::uint32_t>(failure_source);
   if (identity.kind != CUDF_MEMORY_FAILURE_DOMAIN_NONE) {
     out.flags |= CUDF_MEMORY_FAILURE_INFO_HAS_ALLOCATION_DOMAIN;
-    out.reserved[0] = static_cast<std::uint64_t>(identity.kind);
-    out.reserved[1] = identity.primary_id;
-    out.reserved[2] = identity.secondary_id;
+    out.domain_kind         = static_cast<std::uint32_t>(identity.kind);
+    out.domain_primary_id   = identity.primary_id;
+    out.domain_secondary_id = identity.secondary_id;
   }
   cudf_memory_pool_usage_t usage{};
   if (read_cuda_pool_usage_noexcept(pool, usage)) {

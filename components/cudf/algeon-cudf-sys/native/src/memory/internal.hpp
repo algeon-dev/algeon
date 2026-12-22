@@ -6,7 +6,7 @@
 #include "cudf_rust/query_memory_domain.h"
 #include "cudf_rust/reservation.h"
 #include "cudf_rust/error_boundary.hpp"
-#include "memory_resource_compat.hpp"
+#include "cudf_rust/memory_resource_compat.hpp"
 #include "reservation_accounting.hpp"
 
 #include <rmm/detail/export.hpp>
@@ -277,11 +277,11 @@ class query_domain_resource final : public rmm::mr::device_memory_resource {
                         std::size_t requested_ceiling_bytes,
                         std::shared_ptr<manager_allocation_limit_state> manager_allocation_limit);
 
-  [[nodiscard]] cudf_memory_resource_usage_t usage(bool active, std::size_t active_members) const;
+  [[nodiscard]] cudf_query_memory_domain_usage_t usage(bool active, std::size_t active_members) const;
 
   [[nodiscard]] std::size_t effective_device_memory() const;
 
-  [[nodiscard]] cudf_memory_resource_usage_t member_usage(
+  [[nodiscard]] cudf_reservation_usage_t member_usage(
     std::shared_ptr<query_domain_member_counters> const& member, bool attached) const;
 
   [[nodiscard]] std::uint64_t domain_id() const noexcept;
@@ -489,11 +489,12 @@ class reservation_aware_resource_adaptor final : public rmm::mr::device_memory_r
   [[nodiscard]] std::vector<std::pair<void*, query_domain_allocation_record>>
   live_query_domain_allocations(std::shared_ptr<query_domain_state> const& state);
 
-  cudf_memory_resource_usage_t query_domain_usage(std::shared_ptr<query_domain_state> const& state);
+  cudf_query_memory_domain_usage_t query_domain_usage(
+    std::shared_ptr<query_domain_state> const& state);
 
   [[nodiscard]] std::size_t query_domain_count_for_id(std::uint64_t domain_id);
 
-  cudf_memory_resource_usage_t query_domain_member_usage(
+  cudf_reservation_usage_t query_domain_member_usage(
     std::shared_ptr<query_domain_member_state> const& state);
 
   [[nodiscard]] std::optional<std::size_t> query_domain_effective_device_memory(

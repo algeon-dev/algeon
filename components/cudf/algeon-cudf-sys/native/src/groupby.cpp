@@ -185,32 +185,6 @@ cudf_status_t cudf_groupby_scan_aggregation_destroy(cudf_groupby_scan_aggregatio
   }
 }
 
-cudf_status_t cudf_groupby_aggregate_ex(cudf_table_view_handle keys,
-                                        cudf_column_view_handle const* values,
-                                        cudf_aggregation_handle const* aggregations,
-                                        int32_t const* agg_counts,
-                                        int32_t num_requests,
-                                        int32_t num_aggregations,
-                                        cudf_null_policy_t keys_null_policy,
-                                        cudf_table_handle* out_keys,
-                                        cudf_column_handle** out_values,
-                                        int32_t* out_total_columns,
-                                        cudf_exec_options_t const* options)
-{
-  return cudf_groupby_aggregate_with_keys_are_sorted_ex(keys,
-                                                        values,
-                                                        aggregations,
-                                                        agg_counts,
-                                                        num_requests,
-                                                        num_aggregations,
-                                                        keys_null_policy,
-                                                        0,
-                                                        out_keys,
-                                                        out_values,
-                                                        out_total_columns,
-                                                        options);
-}
-
 static cudf_status_t cudf_groupby_aggregate_from_groupby(
   cudf::groupby::groupby& gb,
   std::vector<cudf::groupby::aggregation_request>& requests,

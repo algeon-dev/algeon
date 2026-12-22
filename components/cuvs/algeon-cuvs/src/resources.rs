@@ -32,14 +32,14 @@ impl NativeResources {
         let _device =
             DeviceEntryGuard::enter(device, CREATE_OPERATION).map_err(|error| from_cudf(CREATE_OPERATION, error))?;
         let mut raw = 0;
-        unsafe { check_cuvs(cuvs_sys::cuvsResourcesCreate(&mut raw), CREATE_OPERATION)? };
+        check_cuvs(CREATE_OPERATION, || unsafe { cuvs_sys::cuvsResourcesCreate(&mut raw) })?;
         if raw == 0 {
             return Err(invalid_state(CREATE_OPERATION, "cuVS returned a null resources handle"));
         }
-        let set_stream =
-            unsafe { cuvs_sys::cuvsStreamSet(raw, (stream as *mut std::ffi::c_void).cast::<cuvs_sys::CUstream_st>()) };
-        let set_pool = check_cuvs(set_stream, CREATE_OPERATION)
-            .and_then(|()| unsafe { check_cuvs(cuvs_sys::cuvsResourcesSetStreamPool(raw, 1), CREATE_OPERATION) });
+        let set_pool = check_cuvs(CREATE_OPERATION, || unsafe {
+            cuvs_sys::cuvsStreamSet(raw, (stream as *mut std::ffi::c_void).cast::<cuvs_sys::CUstream_st>())
+        })
+        .and_then(|()| check_cuvs(CREATE_OPERATION, || unsafe { cuvs_sys::cuvsResourcesSetStreamPool(raw, 1) }));
         if let Err(error) = set_pool {
             unsafe {
                 let _ = cuvs_sys::cuvsResourcesDestroy(raw);
@@ -163,9 +163,7 @@ impl CuvsResources {
             .transpose()?;
         let count = self.with_native(operation, |native| {
             let mut count = 0;
-            unsafe {
-                check_cuvs(cuvs_sys::cuvsResourcesGetStreamPoolSize(native, &mut count), operation)?;
-            }
+            check_cuvs(operation, || unsafe { cuvs_sys::cuvsResourcesGetStreamPoolSize(native, &mut count) })?;
             Ok(count)
         })?;
         if count == 0 {
@@ -179,9 +177,9 @@ impl CuvsResources {
         for index in 0..count {
             let raw = self.with_native(operation, |native| {
                 let mut raw = ptr::null_mut();
-                unsafe {
-                    check_cuvs(cuvs_sys::cuvsResourcesGetStreamPoolStream(native, index, &mut raw), operation)?;
-                }
+                check_cuvs(operation, || unsafe {
+                    cuvs_sys::cuvsResourcesGetStreamPoolStream(native, index, &mut raw)
+                })?;
                 if raw.is_null() {
                     return Err(invalid_state(operation, "cuVS returned a null RAFT pool stream"));
                 }
