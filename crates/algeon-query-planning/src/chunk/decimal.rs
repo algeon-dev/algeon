@@ -178,6 +178,7 @@ fn collect_reader_predicate_decimal_columns(source: &LocalParquetSource, expr: &
         | Expr::EndsWith { expr: inner, .. }
         | Expr::StringLength { expr: inner, .. }
         | Expr::StringFunction { expr: inner, .. }
+        | Expr::ListFunction { expr: inner, .. }
         | Expr::RegexpReplace { expr: inner, .. }
         | Expr::Abs(inner)
         | Expr::UnaryMath { expr: inner, .. }

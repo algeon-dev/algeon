@@ -71,6 +71,7 @@ use super::{
     binary::{self, BinaryOperator},
     concatenate, copying,
     datetime::{self as datetime_ops, DatetimeComponent, DatetimeRoundingFrequency},
+    lists as list_ops,
     reduction::{self, ReduceAgg, ScanAgg, ScanType},
     replace::{self, FillPolicy},
     search,
@@ -198,6 +199,7 @@ pub(crate) fn eval_in_output_domain(
 mod agg;
 mod core;
 mod datetime;
+mod lists;
 mod lit;
 mod strings;
 mod when;
@@ -206,6 +208,7 @@ pub use core::{Expr, IntoExpr, col, concat};
 
 pub use agg::ExprAggNamespace;
 pub use datetime::ExprDatetimeNamespace;
+pub use lists::{ExprListNamespace, ListOperator};
 pub use lit::{lit, lit_null};
 pub use strings::{ExprStringNamespace, StringOperator};
 pub use when::{ThenBuilder, WhenBuilder, when};

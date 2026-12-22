@@ -756,6 +756,7 @@ fn collect_expr_columns(expr: &Expr, out: &mut BTreeSet<String>) {
         | Expr::Substring { expr, .. }
         | Expr::StringLength { expr, .. }
         | Expr::StringFunction { expr, .. }
+        | Expr::ListFunction { expr, .. }
         | Expr::RegexpReplace { expr, .. }
         | Expr::UnaryMath { expr, .. }
         | Expr::Round { expr, .. }

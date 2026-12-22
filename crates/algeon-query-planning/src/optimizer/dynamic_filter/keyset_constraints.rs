@@ -169,6 +169,7 @@ fn parent_constrains_or_carries_column(
         | PlanNode::Source(_)
         | PlanNode::Union(_)
         | PlanNode::Window(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)

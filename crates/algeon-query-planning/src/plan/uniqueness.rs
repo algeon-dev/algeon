@@ -77,6 +77,7 @@ fn unique_keys_by_node(nodes: &[QueryNode]) -> Vec<Vec<BTreeSet<String>>> {
                 }
             },
             PlanNode::Union(_)
+            | PlanNode::Unnest(_)
             | PlanNode::EdgeNormalize(_)
             | PlanNode::VectorAlgorithm(_)
             | PlanNode::MlAlgorithm(_) => Vec::new(),

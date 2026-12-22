@@ -16,7 +16,8 @@ use datafusion::{
 use query_planning::{
     expr::{
         BinaryOp as NativeBinaryOp, CaseWhen as NativeCaseWhen, ColumnRef, DatePart as NativeDatePart,
-        Expr as NativeExpr, ExtremumKind, LiteralValue as NativeLiteralValue, StringFunction, UnaryMathOp,
+        Expr as NativeExpr, ExtremumKind, ListFunction, LiteralValue as NativeLiteralValue, StringFunction,
+        UnaryMathOp,
     },
     validation::substring_stop_position,
 };
@@ -539,6 +540,9 @@ fn lower_scalar_function_expr(
         | ScalarFunctionKind::Position
         | ScalarFunctionKind::Left
         | ScalarFunctionKind::Right => lower_string_function(kind, function, validated, scope),
+        ScalarFunctionKind::ListElement | ScalarFunctionKind::ListLength => {
+            lower_list_function(kind, function, validated, scope)
+        },
         ScalarFunctionKind::Extremum(kind) => lower_extremum_function(kind, function, validated, scope),
         ScalarFunctionKind::Abs => lower_abs_function(function, validated, scope),
         ScalarFunctionKind::UnaryMath(op) => lower_unary_math_function(op, function, validated, scope),
@@ -640,6 +644,22 @@ fn lower_string_function(
     };
     let output_type = validated_scalar_output_type(function, validated);
     Ok(NativeExpr::string_function(native, lower_validated_child_expr(&args[0], validated, scope)?, output_type))
+}
+
+fn lower_list_function(
+    kind: ScalarFunctionKind,
+    function: &ScalarFunctionExpr,
+    validated: &ValidatedPhysicalExpr,
+    scope: LoweringScope<'_>,
+) -> Result<NativeExpr, LoweringRejection> {
+    let args = function.args();
+    let native = if kind == ScalarFunctionKind::ListElement {
+        ListFunction::Element { index: literal_i32(&args[1]).expect("validated list index must be an i32 literal") }
+    } else {
+        ListFunction::Length
+    };
+    let output_type = validated_scalar_output_type(function, validated);
+    Ok(NativeExpr::list_function(native, lower_validated_child_expr(&args[0], validated, scope)?, output_type))
 }
 
 fn lower_extremum_function(

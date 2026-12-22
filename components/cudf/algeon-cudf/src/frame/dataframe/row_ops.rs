@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use super::owned::DataFrame;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -10,10 +10,11 @@ use crate::{
         row_range,
     },
     frame::series::Series,
-    internal::resolve::missing_column_error,
+    internal::resolve::{missing_column_error, resolve_column_names},
     ops::{
         self, copying,
         filter::{self, MaskFilterOutput},
+        lists::{self, EmptyListRows},
     },
     runtime::{execution_context::Exec, execution_domain::ExecutionDomain, execution_resolver::ResolvedExecution},
 };
@@ -82,6 +83,38 @@ impl DataFrame {
         let start = offset.min(total);
         let take = length.min(total - start);
         self.gather_range_in_context(start, take, ctx, "dataframe::slice")
+    }
+
+    pub(crate) fn explode_in_context(&self, column: &str, rows: Range<usize>, ctx: Exec<'_>) -> Result<Self> {
+        self.explode_rows(column, rows, EmptyListRows::None, ctx, "dataframe::explode")
+    }
+
+    pub(crate) fn explode_outer_in_context(&self, column: &str, rows: Range<usize>, ctx: Exec<'_>) -> Result<Self> {
+        self.explode_rows(column, rows, EmptyListRows::Null, ctx, "dataframe::explode_outer")
+    }
+
+    fn explode_rows(
+        &self,
+        column: &str,
+        rows: Range<usize>,
+        empty_lists: EmptyListRows,
+        ctx: Exec<'_>,
+        operation: &'static str,
+    ) -> Result<Self> {
+        let output_domain = ctx.resolve_output_domain(&self.domain)?;
+        let execution = ResolvedExecution::with_output_domain(output_domain, [&self.domain], operation)?;
+        let index = resolve_column_names(&self.columns, &[column], operation)?[0];
+        let input = self.build_table_view()?;
+        let table = lists::explode_impl(
+            &input,
+            index,
+            rows,
+            empty_lists,
+            execution.output_domain(),
+            execution.exec_options(),
+            operation,
+        )?;
+        Self::from_table_with_names(table, self.column_names_owned())
     }
 
     pub(crate) fn filter_isin_in_context(&self, column: &str, values: &Series, ctx: Exec<'_>) -> Result<Self> {

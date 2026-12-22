@@ -4,7 +4,7 @@ use arrow::datatypes::SchemaRef;
 use datafusion::{
     datasource::source::DataSourceExec,
     physical_expr::window::WindowExpr,
-    physical_plan::{empty::EmptyExec, placeholder_row::PlaceholderRowExec, union::InterleaveExec},
+    physical_plan::{empty::EmptyExec, placeholder_row::PlaceholderRowExec, union::InterleaveExec, unnest::UnnestExec},
 };
 use query_planning::expr::LimitSpec;
 
@@ -51,6 +51,7 @@ pub(in crate::native) enum NormalizedNativeInput<'a> {
     CrossJoin(NormalizedNativeCrossJoin<'a>),
     NestedLoopJoin(NormalizedNativeNestedLoopJoin<'a>),
     Union(NormalizedNativeUnion<'a>),
+    Unnest(NormalizedNativeUnnest<'a>),
 }
 
 impl NormalizedNativeInput<'_> {
@@ -71,6 +72,7 @@ impl NormalizedNativeInput<'_> {
             Self::CrossJoin(join) => join.shape(),
             Self::NestedLoopJoin(join) => join.shape(),
             Self::Union(union) => union.shape(),
+            Self::Unnest(unnest) => unary_shape("UnnestExec", unnest.input.shape()),
         }
     }
 }
@@ -435,6 +437,18 @@ impl NormalizedNativeUnion<'_> {
     fn shape(&self) -> CandidateShape {
         CandidateShape::new(self.union.name(), self.inputs.iter().map(NormalizedNativeInput::shape).collect())
     }
+}
+
+/// Unnest of one list column. The output has the input's columns at their
+/// positions, with the elements in place of the list.
+#[derive(Debug, Clone)]
+pub(in crate::native) struct NormalizedNativeUnnest<'a> {
+    pub(in crate::native) unnest: &'a UnnestExec,
+    /// Position of the list column in the input and output schemas.
+    pub(in crate::native) list_index: usize,
+    /// Whether a null or empty list gives one row with a null element.
+    pub(in crate::native) keep_empty_lists: bool,
+    pub(in crate::native) input: Box<NormalizedNativeInput<'a>>,
 }
 
 /// Rejection paired with the candidate shape that was being tested and the

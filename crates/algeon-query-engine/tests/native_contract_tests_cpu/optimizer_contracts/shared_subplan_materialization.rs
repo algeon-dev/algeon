@@ -3645,6 +3645,7 @@ pub(super) fn assert_no_non_decimal_binary_output_types(expr: &Expr, message: &s
         | Expr::StringLength { expr: inner, .. }
         | Expr::RegexpReplace { expr: inner, .. }
         | Expr::StringFunction { expr: inner, .. }
+        | Expr::ListFunction { expr: inner, .. }
         | Expr::Abs(inner)
         | Expr::UnaryMath { expr: inner, .. }
         | Expr::Round { expr: inner, .. }

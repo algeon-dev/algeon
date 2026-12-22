@@ -1149,7 +1149,8 @@ fn assert_q16_join_leaf_subtree_has_no_aggregate_sort_or_limit(plan: &QueryPlan,
             | PlanNode::Filter(_)
             | PlanNode::Projection(_)
             | PlanNode::Join(_)
-            | PlanNode::Union(_) => {
+            | PlanNode::Union(_)
+            | PlanNode::Unnest(_) => {
                 stack.extend(node.input_ids().iter().copied());
             },
         }
@@ -1202,7 +1203,8 @@ fn source_tables_below(plan: &QueryPlan, root: NodeId) -> BTreeSet<String> {
             | PlanNode::VectorAlgorithm(_)
             | PlanNode::MlAlgorithm(_)
             | PlanNode::EdgeNormalize(_)
-            | PlanNode::Union(_) => stack.extend(node.input_ids().iter().copied()),
+            | PlanNode::Union(_)
+            | PlanNode::Unnest(_) => stack.extend(node.input_ids().iter().copied()),
         }
     }
     tables

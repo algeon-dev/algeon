@@ -738,6 +738,7 @@ fn dynamic_filter_downstream_work_boundary(node: &PlanNode) -> bool {
             | PlanNode::Window(_)
             | PlanNode::Join(_)
             | PlanNode::Union(_)
+            | PlanNode::Unnest(_)
             | PlanNode::EdgeNormalize(_)
             | PlanNode::GraphAlgorithm(_)
             | PlanNode::VectorAlgorithm(_)

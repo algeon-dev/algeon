@@ -280,6 +280,7 @@ fn lower_source_reader_ast_expr(
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
         | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
         | Expr::Extremum { .. }

@@ -11,7 +11,7 @@ use super::{
     AggregateNode, AggregateSpec, Annotations, DataType, EdgeNormalizeNode, EdgeNormalizeSpec, Expr, Field, FilterNode,
     GraphAlgorithmNode, GraphAlgorithmSpec, GraphConstructionPolicy, JoinNode, JoinSpec, LimitNode, LimitSpec,
     MlAlgorithmNode, MlAlgorithmSpec, NodeId, PlanFacts, PlanNode, ProjectionNode, ProjectionOutput, QueryNode,
-    QueryPlan, ResultSink, SchemaRef, SortNode, SortSpec, SourceNode, UnionNode, VectorAlgorithmNode,
+    QueryPlan, ResultSink, SchemaRef, SortNode, SortSpec, SourceNode, UnionNode, UnnestNode, VectorAlgorithmNode,
     VectorAlgorithmSpec, WindowNode, WindowSpec, graph::derive_output, uniqueness::partial_plan_node_is_unique_on,
 };
 use crate::{
@@ -189,6 +189,25 @@ impl QueryPlanBuilder {
     /// Arrow type, with no nullable input under a non-nullable output field.
     pub fn add_union(&mut self, inputs: Vec<NodeId>, output_schema: SchemaRef) -> Result<NodeId> {
         self.push(PlanNode::Union(UnionNode { inputs }), Some(output_schema), Vec::new())
+    }
+
+    /// Adds a node that expands one list column into one row per element.
+    ///
+    /// `output` takes the position of `column`, and every other input column
+    /// repeats its value for each element. The input's ordering facts hold up
+    /// to the first key that reads the list column.
+    pub fn add_unnest(
+        &mut self,
+        input: NodeId,
+        column: impl Into<String>,
+        output: Field,
+        keep_empty_lists: bool,
+    ) -> Result<NodeId> {
+        let column = column.into();
+        let mut ordering = self.input_ordering(input)?;
+        let kept = ordering.iter().take_while(|key| key.expr.columns().all(|read| read.name() != column)).count();
+        ordering.truncate(kept);
+        self.push(PlanNode::Unnest(UnnestNode { input, column, output, keep_empty_lists }), None, ordering)
     }
 
     /// Adds edge-list normalization before cuGraph raw graph construction.

@@ -68,6 +68,7 @@ pub(super) fn peel_resident_unary_chain_for_capability(
             | PlanNode::Sort(_)
             | PlanNode::Limit(_)
             | PlanNode::Union(_)
+            | PlanNode::Unnest(_)
             | PlanNode::EdgeNormalize(_)
             | PlanNode::GraphAlgorithm(_)
             | PlanNode::VectorAlgorithm(_)

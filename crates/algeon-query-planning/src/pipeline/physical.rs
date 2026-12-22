@@ -43,6 +43,8 @@ pub enum TaskPhysical {
     Limit,
     /// Combine the union's input resources.
     Union,
+    /// Expand one list column into one row per element.
+    Unnest,
     /// Normalize graph edges before graph construction.
     EdgeNormalize,
     /// Execute the graph operation represented by the plan node.
@@ -71,6 +73,7 @@ impl TaskPhysical {
             Self::FinalSort(_) => PipelineTaskKind::FinalSort,
             Self::Limit => PipelineTaskKind::Limit,
             Self::Union => PipelineTaskKind::Union,
+            Self::Unnest => PipelineTaskKind::Unnest,
             Self::EdgeNormalize => PipelineTaskKind::EdgeNormalize,
             Self::GraphAlgorithm => PipelineTaskKind::GraphAlgorithm,
             Self::VectorAlgorithm => PipelineTaskKind::VectorAlgorithm,

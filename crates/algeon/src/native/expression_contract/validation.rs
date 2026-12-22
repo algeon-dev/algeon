@@ -529,6 +529,9 @@ fn validate_scalar_function_kind(
         | ScalarFunctionKind::Position
         | ScalarFunctionKind::Left
         | ScalarFunctionKind::Right => validate_string_function(kind, function, input_schema),
+        ScalarFunctionKind::ListElement | ScalarFunctionKind::ListLength => {
+            validate_list_function(kind, function, input_schema)
+        },
         ScalarFunctionKind::Extremum(_) => validate_extremum_function(function, input_schema),
         ScalarFunctionKind::Abs => validate_abs_function(function, input_schema),
         ScalarFunctionKind::UnaryMath(UnaryMathOp::Floor | UnaryMathOp::Ceil) => {
@@ -643,6 +646,34 @@ fn validate_string_function(
     let input = &function.args()[0];
     validate_physical_expr(input, input_schema)?;
     validate_string_expr(input, input_schema)
+}
+
+/// Validates a function of one carried list whose other argument is a constant.
+///
+/// `array_length` may name a dimension, and only the first one counts the
+/// elements of a list of scalars. A fixed-size list is not a list these
+/// functions read, and the cast DataFusion plans over one has no native form.
+fn validate_list_function(
+    kind: ScalarFunctionKind,
+    function: &ScalarFunctionExpr,
+    input_schema: &SchemaRef,
+) -> Result<(), ExpressionRejection> {
+    let list = match (kind, function.args()) {
+        (ScalarFunctionKind::ListElement, [list, index]) => {
+            literal_i32_argument(index)?;
+            list
+        },
+        (ScalarFunctionKind::ListLength, [list]) => list,
+        (ScalarFunctionKind::ListLength, [list, dimension]) if literal_i32_argument(dimension)? == 1 => list,
+        _ => return Err(scalar_function_arguments()),
+    };
+    validate_physical_expr(list, input_schema)?;
+    let list_type = physical_expr_data_type(list, input_schema)?;
+    if matches!(list_type, DataType::List(_) | DataType::LargeList(_)) && is_list_carry_type(&list_type) {
+        Ok(())
+    } else {
+        Err(unsupported_type())
+    }
 }
 
 /// DataFusion coerces every argument of `greatest` and `least` to one type.

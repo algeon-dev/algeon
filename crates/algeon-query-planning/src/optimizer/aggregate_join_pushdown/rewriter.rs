@@ -651,6 +651,7 @@ impl<'a> AggregateJoinPushdownRewriter<'a> {
             | PlanNode::Aggregate(_)
             | PlanNode::Join(_)
             | PlanNode::Window(_)
+            | PlanNode::Unnest(_)
             | PlanNode::EdgeNormalize(_)
             | PlanNode::GraphAlgorithm(_)
             | PlanNode::VectorAlgorithm(_)
@@ -695,6 +696,7 @@ impl<'a> AggregateJoinPushdownRewriter<'a> {
             PlanNode::Aggregate(aggregate) if aggregate.spec.group_exprs.is_empty() => Some(1),
             PlanNode::Aggregate(_)
             | PlanNode::Join(_)
+            | PlanNode::Unnest(_)
             | PlanNode::EdgeNormalize(_)
             | PlanNode::GraphAlgorithm(_)
             | PlanNode::VectorAlgorithm(_)

@@ -414,6 +414,14 @@ fn build_tasks(
                         .with_output_resources(vec![output]),
                 );
             },
+            PlanNode::Unnest(_) => {
+                let task = single_task(task_ids, *node_id)?;
+                tasks.push(
+                    PipelineTask::for_plan_node(task, TaskPhysical::Unnest, *node_id)
+                        .with_input_resources(input_resources(*node_id, dependencies, resource_ids)?)
+                        .with_output_resources(vec![output]),
+                );
+            },
             PlanNode::EdgeNormalize(_) => {
                 let task = single_task(task_ids, *node_id)?;
                 tasks.push(
@@ -756,6 +764,7 @@ fn build_barriers(
             | PlanNode::Projection(_)
             | PlanNode::Limit(_)
             | PlanNode::Union(_)
+            | PlanNode::Unnest(_)
             | PlanNode::EdgeNormalize(_)
             | PlanNode::GraphAlgorithm(_)
             | PlanNode::VectorAlgorithm(_)

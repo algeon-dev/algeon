@@ -330,6 +330,8 @@ pub enum PipelineTaskKind {
     Limit,
     /// Concatenate ordered union inputs.
     Union,
+    /// Expand one list column into one row per element.
+    Unnest,
     /// Normalize an edge relation before graph execution.
     EdgeNormalize,
     /// Execute one graph algorithm after its edge and side-input frames are resident.
@@ -358,6 +360,7 @@ impl PipelineTaskKind {
             Self::FinalSort => "final_sort",
             Self::Limit => "limit",
             Self::Union => "union",
+            Self::Unnest => "unnest",
             Self::EdgeNormalize => "edge_normalize",
             Self::GraphAlgorithm => "graph_algorithm",
             Self::VectorAlgorithm => "vector_algorithm",

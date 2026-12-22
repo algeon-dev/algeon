@@ -807,7 +807,8 @@ fn normalized_input_is_scalar_single_row(input: &NormalizedNativeInput<'_>) -> b
         | NormalizedNativeInput::HashJoin(_)
         | NormalizedNativeInput::CrossJoin(_)
         | NormalizedNativeInput::NestedLoopJoin(_)
-        | NormalizedNativeInput::Union(_) => false,
+        | NormalizedNativeInput::Union(_)
+        | NormalizedNativeInput::Unnest(_) => false,
     }
 }
 

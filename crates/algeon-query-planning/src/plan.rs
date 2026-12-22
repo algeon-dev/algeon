@@ -89,7 +89,7 @@ pub use ml_forest::{
 };
 pub use nodes::{
     AggregateNode, EdgeNormalizeNode, FilterNode, LimitNode, ProjectionNode, ProjectionOutput, ShiftDirection,
-    SortNode, UnionNode, WindowFrame, WindowFunction, WindowNode, WindowSpec,
+    SortNode, UnionNode, UnnestNode, WindowFrame, WindowFunction, WindowNode, WindowSpec,
 };
 pub use preference::{NativePlanCostReason, native_plan_cost_decision};
 #[cfg(test)]

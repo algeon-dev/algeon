@@ -57,6 +57,60 @@ fn validate_accepts_whole_input_aggregate_window_without_partition_keys() {
 }
 
 #[test]
+fn validate_unnest_requires_a_list_and_its_nullable_element_type() {
+    let list = |element| ArrowDataType::List(Arc::new(Field::new("item", element, true)));
+    let validate = |column: ArrowDataType, output: Field| {
+        let schema = Arc::new(Schema::new(vec![Field::new("l", column, true)]));
+        let mut builder = QueryPlanBuilder::new();
+        let source = builder.add_source(SourceNode::LiteralBatch(LiteralBatchSource::empty(schema)));
+        let unnest = builder.add_unnest(source, "l", output, false).unwrap();
+        let plan = builder.finish_with_host_sink(unnest).unwrap();
+        validate_query_plan(&plan, rapids_analysis_context(PlanningPolicy::default())).map_err(|error| error.code())
+    };
+
+    assert_eq!(validate(list(ArrowDataType::Int64), Field::new("x", ArrowDataType::Int64, true)), Ok(()));
+    for output in [Field::new("x", ArrowDataType::Int32, true), Field::new("x", ArrowDataType::Int64, false)] {
+        assert_eq!(validate(list(ArrowDataType::Int64), output.clone()), Err(QueryErrorCode::InvalidPlan), "{output}");
+    }
+    assert_eq!(
+        validate(ArrowDataType::Int32, Field::new("x", ArrowDataType::Int32, true)),
+        Err(QueryErrorCode::UnsupportedType),
+    );
+}
+
+/// Rows of one input row stay together, so a sort below an unnest still orders
+/// its output, up to a key that reads the list. Input keys repeat, so no key
+/// stays unique.
+#[test]
+fn unnest_keeps_the_input_order_and_drops_uniqueness() {
+    let schema = Arc::new(Schema::new(vec![Field::new("k", ArrowDataType::Int32, false)]));
+    let mut builder = QueryPlanBuilder::new();
+    let source = builder.add_source(SourceNode::LiteralBatch(LiteralBatchSource::empty(schema)));
+    let grouped = builder
+        .add_aggregate(
+            source,
+            AggregateSpec::new(
+                vec![Expr::column("k")],
+                vec![AggregateExpr::new(AggregateFunction::ArrayAgg, Expr::column("k"), "l")],
+            ),
+            Arc::new(Schema::new(vec![
+                Field::new("k", ArrowDataType::Int32, false),
+                Field::new("l", ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Int32, true))), true),
+            ])),
+        )
+        .unwrap();
+    let key = SortExpr { expr: Expr::column("k"), descending: false, nulls_first: false };
+    let sorted = builder.add_sort(grouped, SortSpec::new(vec![key.clone()])).unwrap();
+    let unnest = builder.add_unnest(sorted, "l", Field::new("x", ArrowDataType::Int32, true), false).unwrap();
+    let keys = BTreeSet::from(["k".to_string()]);
+    assert!(builder.output_is_unique_on(sorted, &keys));
+    assert!(!builder.output_is_unique_on(unnest, &keys));
+
+    let plan = builder.finish_with_host_sink(unnest).unwrap();
+    assert_eq!(plan.node(unnest).unwrap().facts.output_ordering, [key]);
+}
+
+#[test]
 fn validate_graph_algorithm_rejects_incompatible_directedness() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("src", ArrowDataType::Int64, false),

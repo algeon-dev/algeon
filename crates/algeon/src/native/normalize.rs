@@ -10,8 +10,9 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::{
+    common::NullHandling,
     datasource::{memory::MemorySourceConfig, source::DataSourceExec},
     physical_expr::LexOrdering,
     physical_plan::{
@@ -28,10 +29,14 @@ use datafusion::{
         repartition::RepartitionExec,
         sorts::{sort::SortExec, sort_preserving_merge::SortPreservingMergeExec},
         union::{InterleaveExec, UnionExec},
+        unnest::UnnestExec,
         windows::{BoundedWindowAggExec, WindowAggExec},
     },
 };
-use query_planning::expr::LimitSpec as NativeLimitSpec;
+use query_planning::{
+    datatypes::{diagnostic_arrow_type, is_supported_list_carry_type},
+    expr::LimitSpec as NativeLimitSpec,
+};
 
 use crate::{
     capability::CapabilityReason,
@@ -40,7 +45,7 @@ use crate::{
         gpu_resident_producer_hard_output_row_upper_bound, gpu_resident_producer_input_name,
         gpu_resident_producer_unique_output_key,
     },
-    report::{GpuCandidate, PlanBlocker, SinglePartitionOutcome, UNSUPPORTED_NATIVE_PLAN_OPERATOR},
+    report::{GpuCandidate, PlanBlocker, SinglePartitionOutcome, UNSUPPORTED_NATIVE_PLAN_OPERATOR, UnnestDefect},
 };
 
 mod distributed_aggregate;
@@ -52,7 +57,8 @@ pub(in crate::native) use types::{
     NormalizedNativeGpuResidentSource, NormalizedNativeHashJoin, NormalizedNativeInput, NormalizedNativeLimit,
     NormalizedNativeLiteralSource, NormalizedNativeNestedLoopJoin, NormalizedNativePlan, NormalizedNativeProjection,
     NormalizedNativeSort, NormalizedNativeSortExprs, NormalizedNativeSortOrigin, NormalizedNativeSource,
-    NormalizedNativeUnion, NormalizedNativeUnionExec, NormalizedNativeWindow, NormalizedNativeWindowExec,
+    NormalizedNativeUnion, NormalizedNativeUnionExec, NormalizedNativeUnnest, NormalizedNativeWindow,
+    NormalizedNativeWindowExec,
 };
 
 /// Normalizes the physical subtree rooted at `plan` into one native input
@@ -72,6 +78,7 @@ fn root_operator_is_normalized(plan: &dyn ExecutionPlan) -> bool {
     plan.downcast_ref::<SortPreservingMergeExec>().is_some()
         || plan.downcast_ref::<LocalLimitExec>().is_some()
         || plan.downcast_ref::<GlobalLimitExec>().is_some()
+        || plan.downcast_ref::<UnnestExec>().is_some()
         || plan.downcast_ref::<SortExec>().is_some()
         || plan.downcast_ref::<ProjectionExec>().is_some()
         || plan.downcast_ref::<AggregateExec>().is_some()
@@ -480,6 +487,27 @@ fn normalize_native_input(
             right: Box::new(right),
         }));
     }
+    if let Some(unnest) = plan.downcast_ref::<UnnestExec>() {
+        let (list_index, keep_empty_lists) = match native_unnest(unnest) {
+            Ok(native) => native,
+            Err(defect) => {
+                return Err(NativePlanRejection {
+                    candidate,
+                    reason: CapabilityReason::UnsupportedOperator,
+                    blocker: Box::new(PlanBlocker::Unnest(defect)),
+                    single_partition: SinglePartitionOutcome::StillRejected,
+                });
+            },
+        };
+        let input =
+            normalize_native_input(unnest.input().as_ref(), candidate, allow_ordered_multi_partition_memory_source)?;
+        return Ok(NormalizedNativeInput::Unnest(NormalizedNativeUnnest {
+            unnest,
+            list_index,
+            keep_empty_lists,
+            input: Box::new(input),
+        }));
+    }
     let union = if let Some(union) = plan.downcast_ref::<UnionExec>() {
         Some(NormalizedNativeUnionExec::Union(union))
     } else {
@@ -501,6 +529,31 @@ fn normalize_native_input(
         blocker: Box::new(PlanBlocker::Operator(plan.name().to_string())),
         single_partition: SinglePartitionOutcome::Lowers,
     })
+}
+
+/// The list column of an unnest that has a native form, and whether a null or
+/// empty list gives a row.
+fn native_unnest(unnest: &UnnestExec) -> Result<(usize, bool), UnnestDefect> {
+    if !unnest.struct_column_indices().is_empty() {
+        return Err(UnnestDefect::StructColumn);
+    }
+    let [list] = unnest.list_column_indices() else {
+        return Err(UnnestDefect::SeveralLists(unnest.list_column_indices().len()));
+    };
+    if list.depth != 1 {
+        return Err(UnnestDefect::NestedList);
+    }
+    let input_schema = unnest.input().schema();
+    let list_type = input_schema.field(list.index_in_input_schema).data_type();
+    if !matches!(list_type, DataType::List(_) | DataType::LargeList(_)) || !is_supported_list_carry_type(list_type) {
+        return Err(UnnestDefect::ListType(diagnostic_arrow_type(list_type)));
+    }
+    let keep_empty_lists = match unnest.options().null_handling {
+        NullHandling::Drop => false,
+        NullHandling::PreserveAndExpandEmpty => true,
+        NullHandling::Preserve => return Err(UnnestDefect::NullListsOnly),
+    };
+    Ok((list.index_in_input_schema, keep_empty_lists))
 }
 
 fn peel_repartition(plan: &dyn ExecutionPlan) -> &dyn ExecutionPlan {

@@ -109,6 +109,8 @@ pub type cudf_mixed_join_size_data_handle = *mut cudf_mixed_join_size_data_handl
 pub type cudf_mixed_left_join_state_handle = *mut cudf_mixed_left_join_state_handle_state;
 #[doc = " Owning cumulative keyed left semi/anti membership state without a residual."]
 pub type cudf_hash_left_match_state_handle = *mut cudf_hash_left_match_state_handle_state;
+#[doc = " Rows that a null or empty list gives when its table is exploded."]
+pub type cudf_explode_empty_list_t = core::ffi::c_uint;
 #[doc = " Number of fixed slots retained by every device-memory-manager allocator\n event ring. The producer path never allocates or waits for a reader."]
 pub type _bindgen_ty_4 = core::ffi::c_uint;
 pub type _bindgen_ty_5 = core::ffi::c_uint;
@@ -878,6 +880,8 @@ pub const CUDF_JOIN_KIND_LEFT_JOIN: cudf_join_kind_t = 1;
 pub const CUDF_JOIN_KIND_FULL_JOIN: cudf_join_kind_t = 2;
 pub const CUDF_JOIN_KIND_LEFT_SEMI_JOIN: cudf_join_kind_t = 3;
 pub const CUDF_JOIN_KIND_LEFT_ANTI_JOIN: cudf_join_kind_t = 4;
+pub const CUDF_EXPLODE_EMPTY_LIST_NO_ROW: cudf_explode_empty_list_t = 0;
+pub const CUDF_EXPLODE_EMPTY_LIST_NULL_ROW: cudf_explode_empty_list_t = 1;
 pub const CUDF_ALLOCATOR_EVENT_RING_CAPACITY: _bindgen_ty_4 = 256;
 #[doc = " A monotonic timestamp was captured while handling the allocation failure."]
 pub const CUDF_ALLOCATOR_EVENT_COMPLETENESS_HAS_TIMESTAMP: _bindgen_ty_5 = 1;
@@ -2705,6 +2709,29 @@ unsafe extern "C" {
         input: cudf_column_view_handle,
         mask: cudf_column_view_handle,
         out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Take the element at `index` of each list.\n\n `index` counts from 0, or from the end of the list when it is negative. A\n null list, and a list without an element at `index`, give null. The output\n has the element type of `input`.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_lists_extract_element_ex(
+        input: cudf_column_view_handle,
+        index: i32,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Count the elements of each list, null elements included, as INT32.\n\n An empty list gives 0 and a null list gives null.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_lists_count_elements_ex(
+        input: cudf_column_view_handle,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Give one output row per list element of the input rows\n `[row_offset, row_offset + row_count)`.\n\n `column` is the index of a LIST column. The output keeps the column\n positions of `input`: the elements replace the list, and every other column\n repeats its value for each element. Rows of one list are adjacent and in\n element order, and lists keep their input order. Fails with\n `CUDF_ERROR_SIZE_OVERFLOW` when the output exceeds the largest INT32 row\n count, and when a repeated column exceeds the size limit of its type.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned table."]
+    pub fn cudf_lists_explode_ex(
+        input: cudf_table_view_handle,
+        column: i32,
+        row_offset: i32,
+        row_count: i32,
+        empty_list: cudf_explode_empty_list_t,
+        out: *mut cudf_table_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
     pub fn cudf_memory_manager_for_device(device: i32, out: *mut cudf_memory_manager_handle) -> cudf_status_t;

@@ -350,6 +350,15 @@ const ROOT_SOURCE_CASES: &[GpuGapCase] = &[
 
 const EXISTING_COVERAGE_CASES: &[GpuGapCase] = &[
     GpuGapCase {
+        id: "unnest_several_lists",
+        sql: "SELECT id, UNNEST(MAKE_ARRAY(id, key)) AS a, UNNEST(MAKE_ARRAY(key, id)) AS b FROM bench",
+        expected: ExpectedGpuCoverageOutcome::NotSupported {
+            reason: CapabilityReason::UnsupportedOperator,
+            unsupported_category: "unnest_several_lists",
+            blocking: ("unnest", "unnest of 2 list columns in one SELECT"),
+        },
+    },
+    GpuGapCase {
         id: "filter_projection",
 
         sql: "SELECT id, payload + 1 AS payload_plus FROM bench WHERE key = 10",

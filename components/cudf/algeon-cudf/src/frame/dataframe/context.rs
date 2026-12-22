@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use super::{
     ConcatByNameOptions, DataFrame, DataFrameConditionalFullJoinSizeData, DataFrameCrossJoinOptions,
@@ -717,6 +717,23 @@ impl FrameOps<'_> {
 
         /// Return `length` rows starting at `offset`.
         fn slice(offset: usize, length: usize) -> Result<DataFrame> => slice_in_context;
+
+        /// Give one row per element of the list column `column`, for the
+        /// input rows in `rows`.
+        ///
+        /// The elements replace the list under the same name and position,
+        /// and every other column repeats its value for each element. Rows of
+        /// one list are adjacent and in element order, and a null or empty
+        /// list gives no row. Fails with
+        /// [`ErrorCode::SizeOverflow`](crate::ErrorCode::SizeOverflow) when
+        /// the output exceeds `i32::MAX` rows.
+        ///
+        /// Equivalent to the libcudf `cudf::explode` over a row slice.
+        fn explode(column: &str, rows: Range<usize>) -> Result<DataFrame> => explode_in_context;
+
+        /// Like [`explode`](Self::explode), but a null or empty list gives one
+        /// row with a null element.
+        fn explode_outer(column: &str, rows: Range<usize>) -> Result<DataFrame> => explode_outer_in_context;
 
         /// Gather rows.
         fn gather(indices: &Series) -> Result<DataFrame> => gather_in_context;

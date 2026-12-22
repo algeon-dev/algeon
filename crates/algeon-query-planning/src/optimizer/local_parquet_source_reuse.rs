@@ -871,6 +871,9 @@ pub(super) fn reader_predicate_as_filter_predicate(predicate: Expr) -> Expr {
         Expr::StringFunction { function, expr, output_type } => {
             Expr::string_function(function, reader_predicate_as_filter_predicate(*expr), output_type)
         },
+        Expr::ListFunction { function, expr, output_type } => {
+            Expr::list_function(function, reader_predicate_as_filter_predicate(*expr), output_type)
+        },
         Expr::StringLength { expr, unit, output_type } => {
             Expr::StringLength { expr: Box::new(reader_predicate_as_filter_predicate(*expr)), unit, output_type }
         },

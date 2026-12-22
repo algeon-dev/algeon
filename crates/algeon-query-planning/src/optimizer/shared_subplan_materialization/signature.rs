@@ -752,6 +752,9 @@ fn canonicalize_aggregate_input_expr(plan: &QueryPlan, input: NodeId, expr: &Exp
             canonicalize_aggregate_input_expr(plan, input, expr),
             output_type.clone(),
         ),
+        Expr::ListFunction { function, expr, output_type } => {
+            Expr::list_function(*function, canonicalize_aggregate_input_expr(plan, input, expr), output_type.clone())
+        },
         Expr::StringLength { expr, unit, output_type } => Expr::StringLength {
             expr: Box::new(canonicalize_aggregate_input_expr(plan, input, expr)),
             unit: *unit,
@@ -840,6 +843,7 @@ fn canonicalize_aggregate_input_column(plan: &QueryPlan, input: NodeId, column: 
         | PlanNode::Aggregate(_)
         | PlanNode::Window(_)
         | PlanNode::Union(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)
@@ -863,6 +867,7 @@ fn aggregate_alias_canonicalization_input_is_rowset_preserving(plan: &QueryPlan,
         | PlanNode::Aggregate(_)
         | PlanNode::Window(_)
         | PlanNode::Union(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)

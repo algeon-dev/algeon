@@ -116,6 +116,11 @@ pub(crate) fn clone_plan_node_with_inputs(
             union.inputs = union.inputs.iter().map(|input| rewrite_input(*input)).collect();
             PlanNode::Union(union)
         },
+        PlanNode::Unnest(unnest) => {
+            let mut unnest = unnest.clone();
+            unnest.input = rewrite_input(unnest.input);
+            PlanNode::Unnest(unnest)
+        },
         PlanNode::EdgeNormalize(edge_normalize) => {
             let mut edge_normalize = edge_normalize.clone();
             edge_normalize.input = rewrite_input(edge_normalize.input);

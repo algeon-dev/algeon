@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 mod blocking;
 
 pub use blocking::Blocking;
-pub(crate) use blocking::{AggregateDefect, PlanBlocker, SinglePartitionOutcome, WindowDefect};
+pub(crate) use blocking::{AggregateDefect, PlanBlocker, SinglePartitionOutcome, UnnestDefect, WindowDefect};
 
 use crate::{capability::CapabilityReason, native::ExpressionRejection};
 

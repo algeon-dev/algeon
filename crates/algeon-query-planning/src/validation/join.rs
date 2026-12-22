@@ -21,8 +21,8 @@ use arrow::datatypes::{DataType as ArrowDataType, SchemaRef};
 use super::{
     Expr, QueryError, QueryErrorCode, Result,
     expressions::{
-        validate_column, validate_extremum_types, validate_literal, validate_string_function_types,
-        validate_unary_math_types,
+        validate_column, validate_extremum_types, validate_list_function_types, validate_literal,
+        validate_string_function_types, validate_unary_math_types,
     },
     types::{
         is_integral_type, require_arithmetic_type, require_boolean, require_comparable_types, require_compatible_types,
@@ -435,6 +435,7 @@ pub(crate) fn walk_join_residual_column_sides(
         | Expr::EndsWith { expr: inner, .. }
         | Expr::StringLength { expr: inner, .. }
         | Expr::StringFunction { expr: inner, .. }
+        | Expr::ListFunction { expr: inner, .. }
         | Expr::RegexpReplace { expr: inner, .. }
         | Expr::Extract { expr: inner, .. }
         | Expr::DateTrunc { expr: inner, .. }
@@ -633,6 +634,7 @@ fn validate_join_residual_expr(
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
         | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
         | Expr::Extremum { .. }
@@ -770,6 +772,18 @@ fn validate_post_join_residual_expr(
                 ctx,
             )?;
             validate_string_function_types(function, &data_type, output_type)?;
+            Ok(output_type.clone())
+        },
+        Expr::ListFunction { function, expr, output_type } => {
+            let data_type = validate_post_join_residual_expr(
+                expr,
+                left_schema,
+                left_available,
+                right_schema,
+                right_available,
+                ctx,
+            )?;
+            validate_list_function_types(function, &data_type, output_type)?;
             Ok(output_type.clone())
         },
         Expr::Extremum { exprs, output_type, .. } => {

@@ -6,6 +6,7 @@
 use std::{
     error::Error,
     fs::{File, create_dir},
+    ops::Range,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -20,17 +21,19 @@ use algeon::{
 };
 use arrow::{
     array::{
-        Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array, ListArray,
-        RecordBatch, StringArray, StructArray, TimestampMicrosecondArray,
+        Array, ArrayRef, BooleanArray, BooleanBuilder, Date32Array, Decimal128Array, Float64Array, Float64Builder,
+        Int32Array, Int32Builder, Int64Array, Int64Builder, LargeListBuilder, ListArray, ListBuilder, RecordBatch,
+        StringArray, StringBuilder, StructArray, TimestampMicrosecondArray,
     },
     datatypes::{DataType, Field, Fields, Int32Type, Schema, TimeUnit},
     util::display::{ArrayFormatter, FormatOptions},
 };
 use datafusion::{
+    common::{NullHandling, UnnestOptions},
     error::DataFusionError,
     execution::SessionStateBuilder,
     physical_plan::displayable,
-    prelude::{ParquetReadOptions, SessionConfig, SessionContext},
+    prelude::{ParquetReadOptions, SessionConfig, SessionContext, col},
 };
 use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
 
@@ -113,6 +116,49 @@ fn fixture() -> RecordBatch {
     );
     assert_eq!(schema.field(6).data_type(), &DataType::Timestamp(TimeUnit::Microsecond, None));
     RecordBatch::try_new(Arc::new(schema), columns.into_iter().map(|(_, column)| column).collect()).unwrap()
+}
+
+/// Rows with list columns of every length from 0 to 6. One list in seven is
+/// NULL, at rows that differ per column, and so is one element in seven.
+fn list_fixture(rows: Range<usize>) -> RecordBatch {
+    macro_rules! lists {
+        ($list:ident, $values:expr, $column:expr, $value:expr) => {{
+            let mut builder = $list::new($values);
+            for row in rows.clone() {
+                for element in 0..row * 3 % 7 {
+                    builder.values().append_option(nullable(row + element, $column, $value(row * 7 + element)));
+                }
+                builder.append(nullable(row, $column + 1, ()).is_some());
+            }
+            Arc::new(builder.finish()) as ArrayRef
+        }};
+    }
+    let strings = ["pear", "", "naïve café", "a,b", "日本語", "x"];
+    let floats = [1.5, f64::NAN, -0.0, 7.25];
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("id", Arc::new(Int64Array::from_iter_values(rows.clone().map(|row| row as i64)))),
+        ("k", Arc::new(rows.clone().map(|row| nullable(row, 1, (row % 5) as i32)).collect::<Int32Array>())),
+        (
+            "s",
+            Arc::new(rows.clone().map(|row| nullable(row, 2, strings[row % strings.len()])).collect::<StringArray>()),
+        ),
+        ("li", lists!(ListBuilder, Int32Builder::new(), 3, |value| (value % 23) as i32 - 9)),
+        ("lf", lists!(ListBuilder, Float64Builder::new(), 5, |value| floats[value % floats.len()])),
+        ("ls", lists!(ListBuilder, StringBuilder::new(), 0, |value| strings[value % strings.len()])),
+        ("lb", lists!(ListBuilder, BooleanBuilder::new(), 2, |value| value % 3 == 0)),
+        ("ll", lists!(LargeListBuilder, Int64Builder::new(), 4, |value| value as i64 * 1_000_000_007)),
+    ];
+    RecordBatch::try_from_iter(columns).unwrap()
+}
+
+/// `t` holds list columns in three files, one of them with two row groups, and
+/// `e` is empty.
+fn list_tables() -> [(&'static str, Vec<RecordBatch>); 2] {
+    let end = ROW_GROUP_ROWS + 1200;
+    [
+        ("t", vec![list_fixture(0..end), list_fixture(end..end + 90), list_fixture(end + 90..end + 700)]),
+        ("e", vec![list_fixture(0..0)]),
+    ]
 }
 
 fn write(path: &Path, batch: &RecordBatch) {
@@ -1001,5 +1047,169 @@ async fn struct_fields_of_a_partitioned_table_match_datafusion() {
     }
     let error = sessions.on_gpu("SELECT get_field(payload, 'user') AS u FROM clash").await.unwrap_err();
     assert!(error.contains("get_field"), "{error}");
+    sessions.close().await;
+}
+
+/// The rows of `table` with `li` unnested, which SQL plans only with nulls
+/// dropped.
+async fn unnest_li(
+    session: &SessionContext,
+    table: &str,
+    null_handling: NullHandling,
+) -> Result<Vec<RecordBatch>, DataFusionError> {
+    let options = UnnestOptions::new().with_null_handling(null_handling);
+    session
+        .table(table)
+        .await?
+        .select_columns(&["id", "li", "s"])?
+        .unnest_columns_with_options(&["li"], options)?
+        .sort(vec![col("id").sort(true, false), col("li").sort(true, false)])?
+        .collect()
+        .await
+}
+
+/// `unnest` gives the rows DataFusion gives, under every operator that reads
+/// them, and one without a native form names what blocks it.
+#[tokio::test]
+async fn unnest_matches_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let native = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let sessions = Sessions::over(native, GpuDeviceProfile::new(0), &list_tables()).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, unnest(li) AS x FROM {t} ORDER BY id, x",
+            "SELECT id, s, k, unnest(ls) AS x FROM {t} ORDER BY id, x",
+            "SELECT id, ls, unnest(ll) AS x FROM {t} ORDER BY id, x",
+            "SELECT unnest(lf) AS x, id FROM {t} ORDER BY id, x",
+            "SELECT id, li, unnest(li) AS x FROM {t} ORDER BY id, x",
+            "SELECT id, unnest(li) AS x, unnest(li) AS y FROM {t} ORDER BY id, x",
+            "SELECT id, li[1] AS a, cardinality(ls) AS n, unnest(li) + 1 AS x FROM {t} ORDER BY id, x",
+            "SELECT unnest(li) AS x FROM {t} ORDER BY x DESC NULLS LAST LIMIT 15",
+            "SELECT id, unnest(li) AS x FROM {t} ORDER BY id DESC, x LIMIT 11 OFFSET 3",
+            "SELECT count(*) AS n FROM (SELECT unnest(li) AS x FROM {t})",
+            "SELECT count(*) AS n FROM (SELECT unnest(li) AS x, id FROM {t} LIMIT 17)",
+            "SELECT count(*) AS n, count(x) AS c, sum(x) AS a, min(id) AS b FROM (SELECT id, unnest(li) AS x FROM {t})",
+            "SELECT x, count(*) AS n, count(DISTINCT id) AS ids, max(s) AS s \
+             FROM (SELECT id, s, unnest(ls) AS x FROM {t}) GROUP BY x ORDER BY x",
+            "SELECT k, array_agg(x) AS xs FROM (SELECT k, unnest(li) AS x FROM {t}) GROUP BY k ORDER BY k",
+            "SELECT k, median(x) AS a, min(id) AS b \
+             FROM (SELECT k, id, unnest(li) AS x FROM {t}) GROUP BY k ORDER BY k",
+            "SELECT id, x FROM (SELECT id, k, unnest(li) AS x FROM {t}) WHERE k = 2 AND x > 4 ORDER BY id, x",
+            "SELECT u.id, u.x, o.s FROM (SELECT id, unnest(li) AS x FROM {t}) u JOIN {t} o ON u.x = o.id \
+             ORDER BY u.id, u.x",
+            "SELECT o.id, count(u.x) AS n FROM {t} o LEFT JOIN (SELECT id, unnest(ls) AS x FROM {t}) u \
+             ON o.id = u.id AND u.x <> 'pear' GROUP BY o.id ORDER BY o.id",
+            "SELECT id FROM {t} WHERE id IN (SELECT unnest(ll) / 1000000007 FROM {t}) ORDER BY id",
+            "SELECT id, x, row_number() OVER (PARTITION BY id ORDER BY x) AS r \
+             FROM (SELECT id, unnest(lb) AS x FROM {t}) ORDER BY id, r",
+            "SELECT unnest(li) AS x FROM {t} UNION ALL SELECT k FROM {t} ORDER BY x",
+            "SELECT k, unnest(ids) AS id FROM (SELECT k, array_agg(id) AS ids FROM {t} GROUP BY k) ORDER BY k, id",
+            "SELECT id, x, unnest(ls) AS y FROM (SELECT id, ls, unnest(li) AS x FROM {t} WHERE id < 400) \
+             ORDER BY id, x, y",
+        ])
+        .await;
+
+    for table in ["t", "e"] {
+        let on_gpu = unnest_li(&sessions.gpu, table, NullHandling::PreserveAndExpandEmpty).await.unwrap();
+        let on_cpu = unnest_li(&sessions.cpu, table, NullHandling::PreserveAndExpandEmpty).await.unwrap();
+        assert_eq!(render(&on_gpu), render(&on_cpu), "{table}");
+    }
+    let error = format!("{:?}", unnest_li(&sessions.gpu, "t", NullHandling::Preserve).await.unwrap_err());
+    assert!(error.contains(r#"("blocking_kind", "unnest")"#), "{error}");
+
+    for (sql, subject) in [
+        ("SELECT unnest(li), unnest(ls) FROM t", "unnest of 2 list columns"),
+        ("SELECT unnest(unnest(ls)) FROM (SELECT array_agg(ls) AS ls FROM t)", "unnest of a nested list"),
+        (
+            "SELECT unnest(a) FROM (SELECT array_agg(to_timestamp_seconds(id)) AS a FROM t)",
+            "unnest of a list with type",
+        ),
+        ("SELECT unnest([1, 2, 3])", "literal"),
+    ] {
+        let error = sessions.on_gpu(sql).await.unwrap_err();
+        assert!(error.contains(subject), "{sql}: {error}");
+    }
+    sessions.close().await;
+}
+
+/// An unnest whose output is several times the memory limit runs in slices of
+/// its input rows.
+#[tokio::test]
+async fn unnest_output_larger_than_the_memory_limit_matches_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    const FILE_ROWS: usize = 768;
+    let texts = (0..8).map(|text| format!("{text}").repeat(8192)).collect::<Vec<_>>();
+    let files = (0..2)
+        .map(|file| {
+            let rows = file * FILE_ROWS..(file + 1) * FILE_ROWS;
+            let mut lists = ListBuilder::new(Int32Builder::new());
+            for row in rows.clone() {
+                // One list in 97 is a hundred times longer than the others.
+                let length = if row % 97 == 5 { 60_000 } else { row * 31 % 600 };
+                (0..length).for_each(|element| lists.values().append_value((row + element) as i32));
+                lists.append(true);
+            }
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int64Array::from_iter_values(rows.clone().map(|row| row as i64))) as ArrayRef),
+                ("l", Arc::new(lists.finish()) as ArrayRef),
+                ("wide", Arc::new(StringArray::from_iter_values(rows.map(|row| &texts[row % texts.len()])))),
+            ])
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let empty = vec![files[0].slice(0, 0)];
+    let limit = GpuDeviceMemoryLimit::Explicit { limit_bytes: 4 << 30 };
+    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let profile = GpuDeviceProfile::new(0).with_memory_limit(limit);
+    let sessions = Sessions::over(builder, profile, &[("t", files), ("e", empty)]).await;
+
+    sessions
+        .assert_parity(&[
+            "SELECT x % 5 AS g, count(*) AS n, sum(id) AS ids, max(wide) AS wide \
+             FROM (SELECT id, wide, unnest(l) AS x FROM {t}) GROUP BY x % 5 ORDER BY g",
+            "SELECT id, x FROM (SELECT id, wide, unnest(l) AS x FROM {t}) \
+             WHERE x % 1000 = 7 AND wide LIKE '%3' ORDER BY id, x",
+        ])
+        .await;
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn list_elements_and_lengths_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let native = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let sessions = Sessions::over(native, GpuDeviceProfile::new(0), &list_tables()).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, li[1] AS a, li[3] AS b, li[-1] AS c, li[-6] AS d, li[0] AS e, li[7] AS f, \
+             li[-7] AS g FROM {t} ORDER BY id",
+            "SELECT id, li[2147483647] AS a, li[-2147483647] AS b, li[-2147483648] AS c FROM {t} ORDER BY id",
+            "SELECT id, lf[2] AS a, ls[1] AS b, ls[-2] AS c, lb[1] AS d, ll[-1] AS e FROM {t} ORDER BY id",
+            "SELECT id, array_length(li) AS a, cardinality(ls) AS b, array_length(ll, 1) AS c, \
+             list_length(lb) AS d FROM {t} ORDER BY id",
+            "SELECT id, upper(ls[1]) || 'x' AS a, li[1] + li[2] AS b, li[1] IS NULL AS c, \
+             CASE WHEN cardinality(li) > 2 THEN li[3] ELSE -1 END AS d FROM {t} ORDER BY id",
+            "SELECT id, li FROM {t} WHERE li[1] > 3 AND ls[2] = 'pear' ORDER BY id",
+            "SELECT id FROM {t} WHERE array_length(li) = 0 OR ls[1] IS NULL ORDER BY id",
+            "SELECT ls[1] AS a, count(*) AS n, sum(li[1]) AS b, min(ll[2]) AS c FROM {t} GROUP BY ls[1] ORDER BY a",
+            "SELECT id, row_number() OVER (PARTITION BY ls[1] ORDER BY li[2], id) AS r FROM {t} ORDER BY id",
+            "SELECT id, ls[1] AS a FROM {t} ORDER BY ls[1] DESC NULLS LAST, id LIMIT 20",
+            "SELECT count(*) AS n, sum(b.id) AS s FROM {t} a JOIN {t} b ON a.li[1] = b.k AND a.id = b.id",
+            "SELECT a.id, b.id AS o FROM {t} a JOIN {t} b ON a.id = b.id AND a.li[1] < b.li[2] ORDER BY a.id",
+            "SELECT a.id, b.li[2] AS o FROM {t} a LEFT JOIN {t} b ON a.id = b.id + 5 ORDER BY a.id",
+            "SELECT k, a[1] AS a, a[-1] AS b, cardinality(a) AS c \
+             FROM (SELECT k, array_agg(id ORDER BY id) AS a FROM {t} GROUP BY k) ORDER BY k",
+        ])
+        .await;
+
+    for (call, subject) in [
+        ("li[k]", "array_element"),
+        ("li[4294967296]", "array_element"),
+        ("array_length(li, 2)", "array_length"),
+        ("make_array(id, id)[1]", "make_array"),
+    ] {
+        let error = sessions.on_gpu(&format!("SELECT id, {call} AS r FROM t")).await.unwrap_err();
+        assert!(error.contains(subject), "{call}: {error}");
+    }
     sessions.close().await;
 }

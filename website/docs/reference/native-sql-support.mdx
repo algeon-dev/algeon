@@ -20,6 +20,7 @@ typed allocation error if device memory runs out.
 | --- | --- |
 | Sources | Local and S3 object-store Parquet. Projected columns, [struct fields](./data-type-support.md#struct-fields), row-group selection, partition columns, reader predicates and scan limits when their contracts are supported. |
 | Row operations | Filters, projections, stable or unstable sorts, `LIMIT`/`OFFSET`, and schema-compatible `UNION ALL`. A merge of sorted partitions lowers as one sort by its keys, and a `UNION ALL` that DataFusion plans as `InterleaveExec` lowers as a union. A distinct `UNION` and `SELECT DISTINCT` are grouped aggregates. |
+| Lists | `unnest` of one list column per `SELECT` level. See [Unnest](#unnest). |
 | Aggregation | Global and grouped aggregation, admitted grouping sets, aggregate filters, and partial/final state when the state is explicitly modeled. |
 | Windows | `rank`, `dense_rank`, `row_number`, `lag`, `lead`, and aggregates over the [frames below](#windows). `rank`, `dense_rank`, `lag` and `lead` require `ORDER BY`; `row_number` does not. |
 | Joins | Equi joins and admitted residual or keyless forms for inner, outer, semi, anti, mark and cross joins. Build side, output projection, key types and residual expressions can narrow an otherwise supported join kind. |
@@ -88,6 +89,7 @@ CAST(CAST(TIMESTAMP '2026-11-03 00:00:00' AS TIMESTAMP(6)) - pwd_changed AS BIGI
 | --- | --- |
 | Strings | `substring`/`substr`, `lower`, `upper`, `trim`/`btrim`, `ltrim`, `rtrim`, `contains`, `starts_with`, `ends_with`, `character_length`/`length`, `octet_length`, `replace`, `split_part`, `strpos`/`position`, `left`, `right`, `regexp_replace`, `concat`. A substring start and optional length are literal integers with start >= 1 and length >= 0. Every argument after the first is a literal in all of them except `concat`. `replace` needs a non-empty search text, and `split_part` a non-empty delimiter and a positive field number. `regexp_replace` has [further limits](#regexp-replace). `octet_length` counts UTF-8 bytes without normalization, so it differs from `character_length` on multi-byte and combining characters. |
 | Numeric | `abs`, `sqrt`, `ln`, `exp`, `floor`, `ceil`, `round` with an optional literal integer scale. `floor` and `ceil` take `Float32` or `Float64` and pass `NaN` and infinities through. Decimal arguments are not native. `ln` and `exp` follow IEEE results and can differ from DataFusion CPU in the last bits. |
+| Lists | `array_element` (`list[i]`) with a literal `INT` index, and `array_length` and `cardinality` over one dimension. The argument is a `List` or `LargeList` that a query [can carry](./data-type-support.md). |
 | Comparison | `greatest` and `least` skip nulls and place `NaN` above every other value. `nullif` for compatible native types. |
 | Temporal | `date_part`/`extract` for `year`, `quarter`, `month` and `day` over `DATE` or timezone-free timestamps, and for `hour`, `minute`, `second`, `millisecond` and `microsecond` over timezone-free timestamps of any resolution, each returning `INT` with DataFusion's values (`millisecond` and `microsecond` include the whole seconds of the minute). `date_trunc` for year, quarter, month and week (from Monday) through microsecond units on timezone-free timestamps, `to_timestamp_seconds` for supported integer inputs, and `to_date` and `to_timestamp` for a string without a format argument. `date_part('epoch', ...)` and `nanosecond` are not native. DataFusion drops the fractional seconds of a duration longer than about 2.1 seconds there, so cast to `BIGINT` and divide instead. |
 
@@ -122,6 +124,27 @@ values, or aggregate and window inputs. A global `COUNT(column)` without
 `DISTINCT`, `FILTER` or `GROUP BY` over a `List`, `LargeList` or
 `FixedSizeList` column is accepted and counts the non-null rows without
 reading the list values.
+
+## Unnest {/* #unnest */}
+
+`unnest(list)` gives one row per element, including null elements, and repeats
+the other selected columns. A null or empty list gives no row. The argument is
+a `List` or `LargeList` that a query [can carry](./data-type-support.md),
+including the result of `array_agg`, and the elements can be used like any
+other column.
+
+These forms are not native:
+
+- `unnest` of several different lists in one `SELECT`. DataFusion places their elements side
+  by side. An `unnest` in a subquery below another one is native.
+- `unnest` of a list literal, a struct, a `FixedSizeList` or a list of lists.
+- The DataFrame option `NullHandling::Preserve`, which keeps a row for a null
+  list and drops an empty one. `NullHandling::PreserveAndExpandEmpty` is
+  native.
+
+The GPU computes the output size first and expands the input rows in slices, so
+the whole output can exceed the memory grant. The rows of a single list, with
+their repeated columns, must fit.
 
 ## Aggregates
 

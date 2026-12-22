@@ -459,6 +459,7 @@ fn proved_output_rows(plan: &QueryPlan, node_id: NodeId, joins: JoinRowBound) ->
         | PlanNode::Aggregate(_)
         | PlanNode::Union(_)
         | PlanNode::Join(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)
@@ -484,6 +485,7 @@ fn bounded_left_semijoin_bytes(plan: &QueryPlan, node_id: NodeId) -> Option<u64>
         | PlanNode::Limit(_)
         | PlanNode::Union(_)
         | PlanNode::Join(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)
@@ -542,6 +544,7 @@ fn output_field_is_grouped_aggregate_key(plan: &QueryPlan, node_id: NodeId, fiel
                 && output_field_is_grouped_aggregate_key(plan, window.input, field_index)
         }),
         PlanNode::Union(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)

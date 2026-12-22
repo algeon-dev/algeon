@@ -464,6 +464,11 @@ pub(super) fn rewrite_join_residual_for_candidate(
             rewrite_join_residual_for_candidate(expr, residual_output_names)?,
             output_type.clone(),
         )),
+        Expr::ListFunction { function, expr, output_type } => Ok(Expr::list_function(
+            *function,
+            rewrite_join_residual_for_candidate(expr, residual_output_names)?,
+            output_type.clone(),
+        )),
         Expr::StringLength { expr, unit, output_type } => Ok(Expr::StringLength {
             expr: Box::new(rewrite_join_residual_for_candidate(expr, residual_output_names)?),
             unit: *unit,

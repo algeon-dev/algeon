@@ -577,7 +577,8 @@ impl<'a> CompiledPipelineScheduler<'a> {
             | PipelineTaskKind::MlAlgorithm
             | PipelineTaskKind::EdgeNormalize
             | PipelineTaskKind::FinalSort
-            | PipelineTaskKind::Limit => 2,
+            | PipelineTaskKind::Limit
+            | PipelineTaskKind::Unnest => 2,
             PipelineTaskKind::Unary
             | PipelineTaskKind::JoinBuild
             | PipelineTaskKind::JoinProbe
@@ -769,7 +770,7 @@ fn operator_class_rank(kind: PipelineTaskKind) -> u8 {
     match kind {
         PipelineTaskKind::SinkMaterialize => 0,
         PipelineTaskKind::JoinBuild | PipelineTaskKind::JoinProbe => 1,
-        PipelineTaskKind::Unary | PipelineTaskKind::Window | PipelineTaskKind::Limit => 2,
+        PipelineTaskKind::Unary | PipelineTaskKind::Unnest | PipelineTaskKind::Window | PipelineTaskKind::Limit => 2,
         PipelineTaskKind::Aggregate
         | PipelineTaskKind::Union
         | PipelineTaskKind::GraphAlgorithm

@@ -594,6 +594,7 @@ fn validate_task_resource_arity(pipeline: &CompiledPipeline) -> Result<()> {
             | PipelineTaskKind::Window
             | PipelineTaskKind::FinalSort
             | PipelineTaskKind::Limit
+            | PipelineTaskKind::Unnest
             | PipelineTaskKind::EdgeNormalize => inputs == 1 && outputs == 1,
             PipelineTaskKind::Union
             | PipelineTaskKind::GraphAlgorithm

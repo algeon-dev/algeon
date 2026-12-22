@@ -20,6 +20,7 @@ mod sort;
 mod source;
 mod unary;
 mod union;
+mod unnest;
 mod window;
 
 use std::{collections::BTreeSet, sync::Arc};
@@ -150,6 +151,7 @@ fn lower_native_input(
         NormalizedNativeInput::NestedLoopJoin(join) => {
             join::lower_nested_loop_join_input(join, builder, fields, source_reads)
         },
+        NormalizedNativeInput::Unnest(unnest) => unnest::lower_unnest_input(unnest, builder, demand, source_reads),
         NormalizedNativeInput::Union(union) => union::lower_union_input(union, builder, fields, source_reads),
     }
     .map_err(|failure| failure.within_operator(|| input.shape().operator().to_string()))?;
