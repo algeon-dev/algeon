@@ -280,7 +280,8 @@ prepared statement without parameters, including Python's `cursor.execute()`.
 DML and `COPY` are rejected. A statement query returns
 `Flight SQL statement query does not support DML or COPY statements`, and a
 prepared statement returns
-`Flight SQL prepared DML and COPY statements are not supported`.
+`Flight SQL prepared DML and COPY statements are not supported`. The same
+applies to a write inside `EXPLAIN` or `EXPLAIN ANALYZE`.
 
 `SET` and `RESET` are rejected on every endpoint with:
 

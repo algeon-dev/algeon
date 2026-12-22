@@ -74,6 +74,19 @@ pub(super) fn arrow_flight_error_to_status_and_capture(
     }
 }
 
+/// The statement that the gates below judge: `plan` without the `EXPLAIN` and
+/// `EXPLAIN ANALYZE` around it. `EXPLAIN ANALYZE` runs its statement, and
+/// DataFusion accepts one inside another `EXPLAIN`.
+pub(super) fn explained_statement(mut plan: &LogicalPlan) -> &LogicalPlan {
+    loop {
+        plan = match plan {
+            LogicalPlan::Explain(explain) => &explain.plan,
+            LogicalPlan::Analyze(analyze) => &analyze.input,
+            _ => return plan,
+        };
+    }
+}
+
 pub(super) fn verify_flight_info_plan(plan: &LogicalPlan, ticket_kind: StatementTicketKind) -> Result<()> {
     match ticket_kind {
         StatementTicketKind::Statement => verify_statement_query_plan(plan),
@@ -102,7 +115,7 @@ pub(super) fn flight_result_schema(state: &SessionState, plan: &LogicalPlan) -> 
 }
 
 pub(super) fn verify_statement_query_plan(plan: &LogicalPlan) -> Result<()> {
-    match plan {
+    match explained_statement(plan) {
         LogicalPlan::Ddl(DdlStatement::CreateExternalCatalog(_) | DdlStatement::DropCatalog(_)) => {
             Err(catalog_ddl_unsupported_error("algeon_datafusion.server.flight.get_flight_info_statement.verify_plan"))
         },
@@ -120,7 +133,7 @@ pub(super) fn verify_statement_query_plan(plan: &LogicalPlan) -> Result<()> {
 }
 
 pub(super) fn verify_prepared_query_plan(plan: &LogicalPlan) -> Result<()> {
-    match plan {
+    match explained_statement(plan) {
         // DDL carries no result set, but DataFusion executes it eagerly in
         // `execute_logical_plan` and yields an empty stream. The shared do_get
         // path (`execute_ticket`) runs that identically for statement and
