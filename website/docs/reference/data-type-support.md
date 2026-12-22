@@ -45,12 +45,29 @@ reads only the top-level validity of the column.
 | `Float16`, `Decimal256` | None | |
 | `Binary`, `LargeBinary`, `FixedSizeBinary`, `BinaryView` | None | |
 | `Interval` | None | |
-| `Struct`, `Map`, `Union`, `Dictionary`, `ListView`, `LargeListView`, `RunEndEncoded` | None | |
+| `Struct` | None | A field of a Parquet struct column is native, see [Struct fields](#struct-fields). |
+| `Map`, `Union`, `Dictionary`, `ListView`, `LargeListView`, `RunEndEncoded` | None | |
 | `List`, `LargeList`, `FixedSizeList` with any other child | None | No implicit cast of the child type. |
 | `Null` | None | The untyped null column type. |
 
 `array_agg` returns `List<T>` for the element types that `List<T>` carries and
 is rejected for any other input type.
+
+## Struct fields
+
+`payload.user` and `payload.address.city` read one field of a Parquet struct
+column at any depth. The scan reads the field as a column of its own, so it
+has the support its own type has in the table above and the other fields are
+not decoded. The field is `NULL` where any struct above it is `NULL`.
+
+These stay on DataFusion:
+
+- the struct itself, as a result column or in `payload IS NOT NULL`
+- a list or map inside a struct
+- a field below a list, such as a list of structs
+- a field whose path has a name containing a dot, or whose dotted path is
+  also the name of a column
+- struct columns of in-memory tables
 
 ## List column limits
 

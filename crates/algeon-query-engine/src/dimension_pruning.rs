@@ -16,7 +16,7 @@ use query_planning::{
     optimizer::{
         DimensionKeyAccumulator, DimensionKeyFilter, I64ExprRangeAccumulator, KeyRange, LocalParquetPruningResolver,
     },
-    parquet_stats::row_group_i64_range_for_root_column,
+    parquet_stats::row_group_i64_range_for_file_column,
     source::LocalParquetSource,
 };
 
@@ -94,7 +94,7 @@ impl LocalParquetPruningResolver for LocalDimensionPruningResolver {
             let ranges = selected_row_groups
                 .into_iter()
                 .map(|row_group_index| {
-                    row_group_i64_range_for_root_column(metadata.row_group(row_group_index), schema, key_column_index)
+                    row_group_i64_range_for_file_column(metadata.row_group(row_group_index), schema, key_column_index)
                         .map(|range| KeyRange { min: range.min, max: range.max })
                 })
                 .collect();

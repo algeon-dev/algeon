@@ -95,7 +95,6 @@ pub(super) fn lower_local_parquet_source_input(
     let scan_projection = file_scan.file_source().projection();
     let source_output_schema = native_source_output_schema(file_scan, &column_requirements)?;
 
-    validate_schema(Arc::clone(&source_output_schema))?;
     if let Some(scan_projection) = scan_projection {
         for projection_expr in required_scan_projection(scan_projection, &column_requirements.scan_output_columns) {
             validate_physical_expr_contract(projection_expr.expr, &table_schema)?;
@@ -110,6 +109,9 @@ pub(super) fn lower_local_parquet_source_input(
     {
         validate_physical_expr_contract(&predicate, &table_schema)?;
     }
+    // Checked after the expressions, so a column that an unsupported function
+    // reads does not hide the function.
+    validate_schema(Arc::clone(&source_output_schema))?;
     if local_parquet_scan_is_empty(file_scan) {
         if !native_parquet_object_store_scan_is_supported(file_scan) {
             return Err(CapabilityReason::NativeSourceNonLocalObjectStore.into());
@@ -150,7 +152,7 @@ pub(super) fn lower_local_parquet_source_input(
         column_requirements.projected_output_column_source_refs.clone(),
         column_requirements.pure_filter_column_source_refs.clone(),
     )
-    .with_file_column_count(file_scan.file_schema().fields().len())
+    .with_file_column_count(column_requirements.file_column_count)
     .with_partition_columns(column_requirements.partition_columns.clone())
     .with_missing_columns(column_requirements.missing_columns.clone())
     .with_unique_key_columns(source_unique_key_columns(source_exec, &source_bindings))

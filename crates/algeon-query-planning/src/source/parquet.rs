@@ -219,9 +219,14 @@ pub struct LocalParquetSource {
     /// Partition columns are excluded because partition values come from file
     /// metadata and are emitted after `read_columns`.
     pub read_columns: Vec<String>,
-    /// File-schema indices for `read_columns`.
+    /// File column indices for `read_columns`: a root column of the Parquet
+    /// file schema, or a field of a struct column, as
+    /// [`struct_field_columns`](crate::parquet_stats::struct_field_columns)
+    /// numbers them.
     pub read_column_file_indices: Vec<usize>,
-    /// Total physical column count in the source Parquet file schema, when known.
+    /// Number of root columns in the source Parquet file schema. `None` when
+    /// the frontend did not state it, which also states that no read column is
+    /// a struct field.
     pub(crate) file_column_count: Option<usize>,
     /// Source columns expected to survive source-adjacent filters/projections.
     pub projected_output_columns: Vec<String>,
@@ -265,7 +270,6 @@ impl LocalParquetSource {
     /// partition columns or pure filter columns are represented.
     pub fn from_files(files: Vec<LocalParquetFile>, schema: SchemaRef, read_columns: Vec<String>) -> Self {
         let read_column_file_indices = schema_column_indices(&schema, &read_columns);
-        let file_column_count = Some(schema.fields().len());
         let projected_output_columns = read_columns.clone();
         let projected_output_column_source_refs =
             read_column_file_indices.iter().copied().map(SourceColumnRef::File).collect::<Vec<_>>();
@@ -293,7 +297,7 @@ impl LocalParquetSource {
             output_schema_override: None,
             read_columns,
             read_column_file_indices,
-            file_column_count,
+            file_column_count: None,
             projected_output_columns,
             projected_output_column_source_refs,
             pure_filter_columns,
@@ -427,7 +431,8 @@ impl LocalParquetSource {
         self
     }
 
-    /// Sets the total physical column count in the source Parquet file schema.
+    /// Sets the number of root columns in the source Parquet file schema, which
+    /// tells a struct field from a root column by its file index.
     pub fn with_file_column_count(mut self, file_column_count: usize) -> Self {
         self.file_column_count = Some(file_column_count);
         self
@@ -625,10 +630,18 @@ impl LocalParquetSource {
         // The reader would drop rows before execution removes excluded rows
         // by their position in the decoded chunk.
         self.files.iter().all(|file| file.excluded_rows.is_none())
+            // Reader predicates address the reader's root columns by position,
+            // and the fields read from one struct share a root column.
+            && !self.reads_struct_field()
             && reader_predicate_root_is_supported(predicate)
             && reader_predicate_expr_is_supported(self, predicate, ctx)
             && (!reader_predicate_references_decimal_column(self, predicate)
                 || reader_predicate_source_contract_shape_is_supported(self, predicate))
+    }
+
+    fn reads_struct_field(&self) -> bool {
+        self.file_column_count
+            .is_some_and(|roots| self.read_column_file_indices.iter().any(|file_index| *file_index >= roots))
     }
 
     /// Returns a reader-level predicate expression accepted by the cuDF Parquet
@@ -947,7 +960,7 @@ pub struct LocalParquetFile {
     /// Stored Bloom filter bytes by physical row group, keyed by physical root
     /// column index, for the columns a reader can probe with a literal of their
     /// declared type. From
-    /// [`root_column_bloom_filter_bytes`](crate::parquet_stats::root_column_bloom_filter_bytes);
+    /// [`file_column_bloom_filter_bytes`](crate::parquet_stats::file_column_bloom_filter_bytes);
     /// empty when the frontend did not read the footer.
     pub bloom_filter_bytes: BTreeMap<usize, Vec<u64>>,
     /// Per-read-column decimal storage types proven from Parquet metadata.

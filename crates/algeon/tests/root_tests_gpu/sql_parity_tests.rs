@@ -20,10 +20,10 @@ use algeon::{
 };
 use arrow::{
     array::{
-        ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatch,
-        StringArray, TimestampMicrosecondArray,
+        Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array, ListArray,
+        RecordBatch, StringArray, StructArray, TimestampMicrosecondArray,
     },
-    datatypes::{DataType, Field, Schema, TimeUnit},
+    datatypes::{DataType, Field, Fields, Int32Type, Schema, TimeUnit},
     util::display::{ArrayFormatter, FormatOptions},
 };
 use datafusion::{
@@ -884,5 +884,122 @@ async fn aggregates_without_a_native_form_are_rejected_at_planning() {
         }
     }
     assert!(accepted.is_empty(), "{}", accepted.join("\n"));
+    sessions.close().await;
+}
+
+/// Rows of `t` with a nested struct column whose NULLs sit at every level.
+fn struct_fixture() -> RecordBatch {
+    let rows = 0..ROWS;
+    let nulls = |column: usize| rows.clone().map(|row| nullable(row, column, ()).is_some()).collect::<Vec<bool>>();
+    let inner = StructArray::new(
+        Fields::from(vec![
+            Field::new("score", DataType::Float64, true),
+            Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, None), false),
+        ]),
+        vec![
+            Arc::new(rows.clone().map(|row| nullable(row, 2, row as f64 / 4.0)).collect::<Float64Array>()),
+            Arc::new(TimestampMicrosecondArray::from_iter_values(rows.clone().map(|row| row as i64 * 1_000_000_007))),
+        ],
+        Some(nulls(4).into()),
+    );
+    let tags =
+        ListArray::from_iter_primitive::<Int32Type, _, _>(rows.clone().map(|row| nullable(row, 6, [Some(row as i32)])));
+    let payload = StructArray::new(
+        Fields::from(vec![
+            Field::new("user", DataType::Int64, false),
+            Field::new("country", DataType::Utf8, true),
+            Field::new("inner", inner.data_type().clone(), true),
+            Field::new("tags", tags.data_type().clone(), true),
+        ]),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.clone().map(|row| (row % 17) as i64))),
+            Arc::new(
+                rows.clone().map(|row| nullable(row, 3, ["TW", "JP", "", "naïve"][row % 4])).collect::<StringArray>(),
+            ),
+            Arc::new(inner),
+            Arc::new(tags),
+        ],
+        Some(nulls(1).into()),
+    );
+    let country = StringArray::from_iter_values(rows.clone().map(|row| format!("c{row}")));
+    RecordBatch::try_from_iter_with_nullable([
+        ("id", Arc::new(Int64Array::from_iter_values(rows.clone().map(|row| row as i64))) as ArrayRef, false),
+        ("payload", Arc::new(payload), true),
+        ("country", Arc::new(country), false),
+    ])
+    .unwrap()
+}
+
+/// A field is null where any struct above it is null, and reads the same from
+/// a projection, a filter, a join key or a group key.
+#[tokio::test]
+async fn struct_fields_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let batch = struct_fixture();
+    let empty = vec![batch.slice(0, 0)];
+    let files = vec![batch.slice(0, 100), batch.slice(100, ROWS - 100)];
+    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &[("t", files), ("e", empty)]).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, payload.user, payload.country AS c, country, payload.inner.score, payload.inner.at FROM {t} \
+             ORDER BY id",
+            "SELECT id, country FROM {t} WHERE payload.country = 'TW' AND payload.inner.score > 3 ORDER BY id",
+            "SELECT payload.inner.at FROM {t} WHERE payload.inner.score IS NULL AND id > 20 ORDER BY id",
+            "SELECT payload.country AS c, count(*) AS n, sum(payload.user) AS s, max(payload.inner.score) AS m \
+             FROM {t} GROUP BY payload.country ORDER BY c",
+            "SELECT l.id, r.id AS r FROM {t} l JOIN {t} r ON l.payload.user = r.payload.user \
+             WHERE r.payload.inner.at > '1970-01-02' ORDER BY l.id, r.id",
+            "SELECT payload.user + id AS s FROM {t} WHERE id >= 200 ORDER BY id",
+            "SELECT payload.user AS u FROM {t} ORDER BY payload.inner.score DESC NULLS LAST, id LIMIT 7",
+            "SELECT count(payload.inner.score) AS n, count(payload.country) AS c FROM {t}",
+            "SELECT count(*) AS n FROM {t} WHERE payload.user < 0",
+        ])
+        .await;
+    for (sql, reason) in [
+        ("SELECT payload FROM t", "Struct"),
+        ("SELECT id FROM t WHERE payload IS NOT NULL", "Struct"),
+        ("SELECT payload.inner FROM t", "get_field"),
+        ("SELECT payload.tags FROM t", "get_field"),
+    ] {
+        let error = sessions.on_gpu(sql).await.expect_err(sql);
+        assert!(error.contains(reason), "{sql}: expected `{reason}` in {error}");
+    }
+    sessions.close().await;
+}
+
+/// A partition column keeps its value and declared position behind the fields
+/// the scan adds, and a field name that could mean two columns is not read.
+#[tokio::test]
+async fn struct_fields_of_a_partitioned_table_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let batch = struct_fixture();
+    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let clash = RecordBatch::try_from_iter_with_nullable([
+        ("payload", Arc::clone(batch.column(1)), true),
+        ("payload.user", Arc::clone(batch.column(0)), false),
+    ])
+    .unwrap();
+    let tables = [("t", vec![batch.clone()]), ("clash", vec![clash])];
+    let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &tables).await;
+    let directory = tempfile::tempdir().unwrap();
+    for (region, rows) in [(1, batch.slice(0, 90)), (2, batch.slice(90, 150))] {
+        let path = directory.path().join(format!("region={region}"));
+        create_dir(&path).unwrap();
+        write(&path.join("0.parquet"), &rows);
+    }
+    for context in [&sessions.gpu, &sessions.cpu] {
+        let options = ParquetReadOptions::default().table_partition_cols(vec![("region".into(), DataType::Int32)]);
+        context.register_parquet("p", directory.path().to_str().unwrap(), options).await.unwrap();
+    }
+    for sql in [
+        "SELECT region, payload.country AS c, sum(payload.user) AS s FROM p GROUP BY region, payload.country \
+         ORDER BY region, c",
+        "SELECT id, region, payload.inner.score FROM p WHERE region = 2 AND payload.user = 3 ORDER BY id",
+    ] {
+        assert_eq!(sessions.on_gpu(sql).await.unwrap(), sessions.on_cpu(sql).await.unwrap(), "{sql}");
+    }
+    let error = sessions.on_gpu("SELECT get_field(payload, 'user') AS u FROM clash").await.unwrap_err();
+    assert!(error.contains("get_field"), "{error}");
     sessions.close().await;
 }

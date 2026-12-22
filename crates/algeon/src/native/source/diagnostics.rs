@@ -239,7 +239,7 @@ pub(in crate::native) fn local_parquet_source_diagnostics(
     };
 
     let mut rejected_features = Vec::new();
-    if physical_schema == Err(CapabilityReason::NativeSourceRemoteFooterUnavailable) {
+    if matches!(physical_schema, Err(CapabilityReason::NativeSourceRemoteFooterUnavailable)) {
         rejected_features.push(NativeRejectedSourceFeature::RemoteFooterUnavailable);
     }
     if !native_parquet_object_store_scan_is_supported(file_scan) {

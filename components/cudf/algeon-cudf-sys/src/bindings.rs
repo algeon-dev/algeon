@@ -1895,11 +1895,12 @@ unsafe extern "C" {
     ) -> cudf_status_t;
     #[doc = " Destroy a footer returned by `cudf_io_read_parquet_footer` or\n `cudf_io_read_parquet_footer_from_bytes`. NULL is a no-op."]
     pub fn cudf_io_parquet_footer_destroy(handle: cudf_io_parquet_footer_handle) -> cudf_status_t;
-    #[doc = " Read a Parquet file, returning the table and column names, with an optional\n libcudf AST reader predicate.\n\n `columns` is an optional array of `num_columns` null-terminated column names\n (pass NULL to read all columns). `row_groups` is an optional array of\n zero-based row group indices (pass NULL with `num_row_groups` = 0 to read\n all row groups). `out_names` is populated with `out_num_names`\n null-terminated strings; when `out_num_names` is zero, `*out_names` is NULL.\n The caller must free the names with `cudf_io_free_column_names()`.\n\n Preconditions:\n - `filepath` must be non-NULL\n - `num_columns` must be >= 0\n - if `num_columns > 0`, `columns` must be non-NULL\n - `skip_rows` must be >= 0\n - `num_rows` must be >= -1 (`-1` means read all remaining rows)\n - if `num_row_groups > 0`, `row_groups` must be non-NULL\n - if `num_row_groups > 0`, `skip_rows` must be 0 and `num_rows` must be -1\n\n `predicate` may be NULL. When non-NULL, it must outlive this call.\n `footer` may be NULL, in which case the reader reads and parses the file's\n footer itself. When non-NULL, it must have been read from the same\n `filepath` string and is borrowed for this call; the read neither reads nor\n parses the footer again. Pruning evidence counts are the same either way.\n `exec_options` must name an explicit valid device and non-NULL stream/MR.\n `exec_options->mr` must outlive the returned table."]
+    #[doc = " Read a Parquet file, returning the table and column names, with an optional\n libcudf AST reader predicate.\n\n `columns` is an optional array of `num_columns` null-terminated column names\n (pass NULL to read all columns). `row_groups` is an optional array of\n zero-based row group indices (pass NULL with `num_row_groups` = 0 to read\n all row groups). `out_names` is populated with `out_num_names`\n null-terminated strings; when `out_num_names` is zero, `*out_names` is NULL.\n The caller must free the names with `cudf_io_free_column_names()`.\n\n libcudf returns a struct field requested as `parent.field` inside a STRUCT\n column. A nonzero `flatten_struct_fields` returns one column per entry of\n `columns` instead, in that order and under that name; a field is null where\n a struct above it is null. It must be zero when `predicate` is set and a\n field is requested, because predicates address the columns libcudf returns.\n\n Preconditions:\n - `filepath` must be non-NULL\n - `num_columns` must be >= 0\n - if `num_columns > 0`, `columns` must be non-NULL\n - `skip_rows` must be >= 0\n - `num_rows` must be >= -1 (`-1` means read all remaining rows)\n - if `num_row_groups > 0`, `row_groups` must be non-NULL\n - if `num_row_groups > 0`, `skip_rows` must be 0 and `num_rows` must be -1\n\n `predicate` may be NULL. When non-NULL, it must outlive this call.\n `footer` may be NULL, in which case the reader reads and parses the file's\n footer itself. When non-NULL, it must have been read from the same\n `filepath` string and is borrowed for this call; the read neither reads nor\n parses the footer again. Pruning evidence counts are the same either way.\n `exec_options` must name an explicit valid device and non-NULL stream/MR.\n `exec_options->mr` must outlive the returned table."]
     pub fn cudf_io_read_parquet_with_metadata_filter_ex(
         filepath: *const core::ffi::c_char,
         columns: *mut *const core::ffi::c_char,
         num_columns: i32,
+        flatten_struct_fields: i32,
         skip_rows: i64,
         num_rows: i64,
         row_groups: *const i32,
@@ -1918,6 +1919,7 @@ unsafe extern "C" {
         profile: *const cudf_io_remote_parquet_profile_t,
         columns: *mut *const core::ffi::c_char,
         num_columns: i32,
+        flatten_struct_fields: i32,
         skip_rows: i64,
         num_rows: i64,
         row_groups: *const i32,
@@ -1937,6 +1939,7 @@ unsafe extern "C" {
         num_files: i32,
         columns: *mut *const core::ffi::c_char,
         num_columns: i32,
+        flatten_struct_fields: i32,
         row_group_offsets: *const i32,
         num_row_group_offsets: i32,
         row_groups: *const i32,
@@ -1957,6 +1960,7 @@ unsafe extern "C" {
         num_files: i32,
         columns: *mut *const core::ffi::c_char,
         num_columns: i32,
+        flatten_struct_fields: i32,
         row_group_offsets: *const i32,
         num_row_group_offsets: i32,
         row_groups: *const i32,
@@ -1976,6 +1980,7 @@ unsafe extern "C" {
         host_buffer_len: usize,
         columns: *mut *const core::ffi::c_char,
         num_columns: i32,
+        flatten_struct_fields: i32,
         skip_rows: i64,
         num_rows: i64,
         row_groups: *const i32,

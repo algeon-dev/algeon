@@ -29,6 +29,7 @@ mod normalize;
 mod operator_support;
 mod pruning;
 mod source;
+mod struct_fields;
 mod table_format_pruning_policy;
 mod validate;
 
@@ -71,6 +72,7 @@ pub(crate) use source::{
     graph_residency_descriptor_for_datafusion_local_parquet_scan,
     graph_vertex_upper_bound_for_datafusion_local_parquet_scan,
 };
+use struct_fields::read_struct_fields_as_columns;
 pub(crate) use validate::floating_statistical_aggregate_input_is_partitioned;
 use validate::{native_zero_column_count_source_is_safe, validate_sort_ordering};
 
@@ -277,6 +279,14 @@ fn lower_physical_plan_to_native_with_mode(
             ErrorCode::Internal,
             "algeon_datafusion.native.lower",
             "failed to attach excluded rows to Parquet scans",
+        )
+        .with_source(error)
+    })?;
+    let plan = read_struct_fields_as_columns(plan).map_err(|error| {
+        Error::new(
+            ErrorCode::Internal,
+            "algeon_datafusion.native.lower",
+            "failed to read struct fields as columns of Parquet scans",
         )
         .with_source(error)
     })?;

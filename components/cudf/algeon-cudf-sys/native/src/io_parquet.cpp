@@ -6,6 +6,7 @@
 #include "test_support_internal.hpp"
 
 #include <cudf/concatenate.hpp>
+#include <cudf/detail/structs/utilities.hpp>
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_metadata.hpp>
@@ -34,6 +35,7 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -149,6 +151,84 @@ cudf::io::table_with_metadata collect_chunked_parquet_reader(cudf::io::chunked_p
   }
   auto combined = cudf::concatenate(views, exec.stream, exec_mrs(exec));
   return cudf::io::table_with_metadata{std::move(combined), std::move(metadata)};
+}
+
+/// One decoded column, or a decoded struct taken apart into its fields.
+struct decoded_field {
+  std::unique_ptr<cudf::column> column;
+  decltype(cudf::column::contents::null_mask) null_mask;
+  cudf::size_type null_count{0};
+  std::vector<decoded_field> children;
+};
+
+decoded_field take_apart(std::unique_ptr<cudf::column> column)
+{
+  decoded_field field;
+  if (column->type().id() != cudf::type_id::STRUCT) {
+    field.column = std::move(column);
+    return field;
+  }
+  field.null_count = column->null_count();
+  auto contents    = column->release();
+  field.null_mask  = std::move(contents.null_mask);
+  field.children.reserve(contents.children.size());
+  for (auto& child : contents.children) {
+    field.children.push_back(take_apart(std::move(child)));
+  }
+  return field;
+}
+
+/// Moves out the field `path` names, or returns null when it names none.
+///
+/// A struct can be null on a row where the reader leaves its field valid, so
+/// the field also takes the nulls of every struct above it.
+std::unique_ptr<cudf::column> take_field(std::vector<decoded_field>& fields,
+                                         std::vector<cudf::io::column_name_info> const& infos,
+                                         std::string_view path,
+                                         cudf_exec_context const& exec)
+{
+  CUDF_EXPECTS(fields.size() == infos.size(), "Parquet reader schema does not match its table");
+  for (size_t i = 0; i < fields.size(); ++i) {
+    std::string_view const name{infos[i].name};
+    if (path == name && fields[i].column != nullptr) { return std::move(fields[i].column); }
+    if (fields[i].children.empty() || path.size() <= name.size() + 1 || !path.starts_with(name) ||
+        path[name.size()] != '.') {
+      continue;
+    }
+    auto column =
+      take_field(fields[i].children, infos[i].children, path.substr(name.size() + 1), exec);
+    if (column == nullptr || fields[i].null_count == 0) { return column; }
+    return cudf::structs::detail::superimpose_and_sanitize_nulls(
+      fields[i].null_mask->data(),
+      fields[i].null_count,
+      std::move(column),
+      exec.stream,
+      exec_mrs(exec));
+  }
+  return nullptr;
+}
+
+/// Replaces the decoded table with one column per requested name, in request
+/// order, so a struct field read as `parent.field` is a column of that name.
+void take_requested_fields(cudf::io::table_with_metadata& result,
+                           char const** columns,
+                           int32_t num_columns,
+                           cudf_exec_context const& exec)
+{
+  std::vector<decoded_field> fields;
+  for (auto& column : result.tbl->release()) {
+    fields.push_back(take_apart(std::move(column)));
+  }
+  std::vector<std::unique_ptr<cudf::column>> taken;
+  std::vector<cudf::io::column_name_info> names;
+  for (int32_t i = 0; i < num_columns; ++i) {
+    auto column = take_field(fields, result.metadata.schema_info, columns[i], exec);
+    CUDF_EXPECTS(column != nullptr, "Parquet read returned no column for a requested name");
+    taken.push_back(std::move(column));
+    names.emplace_back(columns[i]);
+  }
+  result.tbl                  = std::make_unique<cudf::table>(std::move(taken));
+  result.metadata.schema_info = std::move(names);
 }
 
 /// Reads one Parquet table, bounding read and decompression scratch when the
@@ -946,6 +1026,7 @@ cudf_status_t cudf_io_read_parquet_with_metadata_filter_ex(
   char const* filepath,
   char const** columns,
   int32_t num_columns,
+  int32_t flatten_struct_fields,
   int64_t skip_rows,
   int64_t num_rows,
   int32_t const* row_groups,
@@ -1011,6 +1092,7 @@ cudf_status_t cudf_io_read_parquet_with_metadata_filter_ex(
       return CUDF_SUCCESS;
     }
 
+    if (flatten_struct_fields != 0) { take_requested_fields(result, columns, num_columns, *exec); }
     char** names = copy_schema_names(result.metadata, out_num_names);
     if (*out_num_names > 0 && names == nullptr) { return CUDF_ERROR_OUT_OF_MEMORY; }
 
@@ -1027,6 +1109,7 @@ cudf_status_t cudf_io_read_remote_parquet_with_metadata_filter_ex(
   cudf_io_remote_parquet_profile_t const* profile,
   char const** columns,
   int32_t num_columns,
+  int32_t flatten_struct_fields,
   int64_t skip_rows,
   int64_t num_rows,
   int32_t const* row_groups,
@@ -1102,6 +1185,7 @@ cudf_status_t cudf_io_read_remote_parquet_with_metadata_filter_ex(
       return CUDF_SUCCESS;
     }
 
+    if (flatten_struct_fields != 0) { take_requested_fields(result, columns, num_columns, *exec); }
     char** names = copy_schema_names(result.metadata, out_num_names);
     if (*out_num_names > 0 && names == nullptr) { return CUDF_ERROR_OUT_OF_MEMORY; }
 
@@ -1119,6 +1203,7 @@ cudf_status_t cudf_io_read_parquet_multi_with_metadata_filter_ex(
   int32_t num_files,
   char const** columns,
   int32_t num_columns,
+  int32_t flatten_struct_fields,
   int32_t const* row_group_offsets,
   int32_t num_row_group_offsets,
   int32_t const* row_groups,
@@ -1215,6 +1300,7 @@ cudf_status_t cudf_io_read_parquet_multi_with_metadata_filter_ex(
       return CUDF_SUCCESS;
     }
 
+    if (flatten_struct_fields != 0) { take_requested_fields(result, columns, num_columns, *exec); }
     char** names = copy_schema_names(result.metadata, out_num_names);
     if (*out_num_names > 0 && names == nullptr) { return CUDF_ERROR_OUT_OF_MEMORY; }
 
@@ -1233,6 +1319,7 @@ cudf_status_t cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
   int32_t num_files,
   char const** columns,
   int32_t num_columns,
+  int32_t flatten_struct_fields,
   int32_t const* row_group_offsets,
   int32_t num_row_group_offsets,
   int32_t const* row_groups,
@@ -1286,6 +1373,7 @@ cudf_status_t cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
                                                               num_files,
                                                               columns,
                                                               num_columns,
+                                                              flatten_struct_fields,
                                                               row_group_offsets,
                                                               num_row_group_offsets,
                                                               row_groups,
@@ -1377,6 +1465,7 @@ cudf_status_t cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
       return CUDF_SUCCESS;
     }
 
+    if (flatten_struct_fields != 0) { take_requested_fields(result, columns, num_columns, *exec); }
     char** names = copy_schema_names(result.metadata, out_num_names);
     if (*out_num_names > 0 && names == nullptr) { return CUDF_ERROR_OUT_OF_MEMORY; }
 
@@ -1394,6 +1483,7 @@ cudf_status_t cudf_io_read_parquet_from_host_buffer_with_metadata_filter_ex(
   size_t host_buffer_len,
   char const** columns,
   int32_t num_columns,
+  int32_t flatten_struct_fields,
   int64_t skip_rows,
   int64_t num_rows,
   int32_t const* row_groups,
@@ -1452,6 +1542,7 @@ cudf_status_t cudf_io_read_parquet_from_host_buffer_with_metadata_filter_ex(
       return CUDF_SUCCESS;
     }
 
+    if (flatten_struct_fields != 0) { take_requested_fields(result, columns, num_columns, *exec); }
     char** names = copy_schema_names(result.metadata, out_num_names);
     if (*out_num_names > 0 && names == nullptr) { return CUDF_ERROR_OUT_OF_MEMORY; }
 

@@ -51,6 +51,8 @@ pub struct ParquetTableReadOptions<'a> {
     #[builder(default, setter(skip))]
     pub(super) pass_read_limit: Option<u64>,
     #[builder(default, setter(skip))]
+    pub(super) flatten_struct_fields: bool,
+    #[builder(default, setter(skip))]
     pub(super) footer: Option<Arc<ParquetFooter>>,
     #[builder(default, setter(skip))]
     _lifetime: PhantomData<&'a [u8]>,
@@ -71,6 +73,7 @@ pub(crate) struct ParquetMultiTableReadOptions {
     pub(crate) predicate: Option<Arc<AstExpression>>,
     pub(crate) runtime: Runtime,
     pub(crate) pass_read_limit: Option<u64>,
+    pub(crate) flatten_struct_fields: bool,
     pub(crate) footers: Option<Vec<Arc<ParquetFooter>>>,
 }
 
@@ -104,7 +107,16 @@ impl ParquetMultiTableReadOptions {
         predicate: Option<Arc<AstExpression>>,
         runtime: Runtime,
     ) -> Self {
-        Self { inputs, columns, row_groups_per_file, predicate, runtime, pass_read_limit: None, footers: None }
+        Self {
+            inputs,
+            columns,
+            row_groups_per_file,
+            predicate,
+            runtime,
+            pass_read_limit: None,
+            flatten_struct_fields: false,
+            footers: None,
+        }
     }
 }
 
@@ -113,6 +125,13 @@ impl<'a> ParquetTableReadOptions<'a> {
     /// bytes; `None` leaves it unbounded.
     pub(crate) fn with_pass_read_limit(mut self, limit: Option<u64>) -> Self {
         self.pass_read_limit = limit;
+        self
+    }
+
+    /// Return a struct field requested as `parent.field` as a column of that
+    /// name instead of inside a struct column.
+    pub(crate) fn with_flattened_struct_fields(mut self, flatten: bool) -> Self {
+        self.flatten_struct_fields = flatten;
         self
     }
 
@@ -143,6 +162,7 @@ impl<'a> ParquetTableReadOptions<'a> {
             predicate,
             runtime,
             pass_read_limit: None,
+            flatten_struct_fields: false,
             footer: None,
             _lifetime: PhantomData,
         }
@@ -168,6 +188,7 @@ impl<'a> ParquetTableReadOptions<'a> {
             predicate,
             runtime,
             pass_read_limit: None,
+            flatten_struct_fields: false,
             footer: None,
             _lifetime: PhantomData,
         }
@@ -193,6 +214,7 @@ impl<'a> ParquetTableReadOptions<'a> {
             predicate,
             runtime,
             pass_read_limit: None,
+            flatten_struct_fields: false,
             footer: None,
             _lifetime: PhantomData,
         }

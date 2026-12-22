@@ -118,6 +118,13 @@ impl ParquetPhysicalReadPlan {
         }
     }
 
+    /// Whether a read column can be a struct field, whose name is its dotted
+    /// path. A root column can also have a dot in its name; the reader then
+    /// returns it as it is.
+    fn names_struct_field(&self) -> bool {
+        self.read_columns.iter().any(|column| column.contains('.'))
+    }
+
     fn per_chunk_batch(read_columns: Vec<String>) -> Self {
         Self { read_columns, all_null_read_columns: Vec::new(), row_count: None, requires_per_chunk_batch: true }
     }
@@ -345,7 +352,8 @@ pub(super) fn read_parquet_source_chunk_frame(
                 runtime.clone(),
             ),
         }
-        .with_pass_read_limit(pass_read_limit);
+        .with_pass_read_limit(pass_read_limit)
+        .with_flattened_struct_fields(physical_read_plan.names_struct_field());
         let result = parquet::read_parquet_table_with_evidence(&table_options).map_err(|error| {
             error
                 .reanchor(operation)
@@ -501,7 +509,9 @@ pub(super) fn read_parquet_source_chunks_frame(
             source.reader_predicate().cloned(),
             runtime.clone(),
         );
-        let table_options = ParquetMultiTableReadOptions { pass_read_limit, footers, ..table_options };
+        let flatten_struct_fields = physical_read_plan.names_struct_field();
+        let table_options =
+            ParquetMultiTableReadOptions { pass_read_limit, flatten_struct_fields, footers, ..table_options };
         let result = parquet::read_parquet_multi_table(&table_options).map_err(|error| error.reanchor(operation))?;
         let read_evidence = result.read_evidence().cloned();
         let (table, names) =

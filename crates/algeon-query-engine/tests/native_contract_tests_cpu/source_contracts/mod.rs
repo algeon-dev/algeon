@@ -106,6 +106,14 @@ fn local_parquet_source_reader_predicate_accepts_decimal_contract() {
     );
 
     assert!(source.reader_predicate_is_supported(&predicate, rapids_analysis_context(PlanningPolicy::default())));
+
+    // The reader counts the fields it reads from one struct as one column, so
+    // a position in the read list would name the wrong column.
+    let roots = source.read_column_file_indices.iter().max().unwrap() + 1;
+    let source = source.with_file_column_count(roots);
+    assert!(source.reader_predicate_is_supported(&predicate, rapids_analysis_context(PlanningPolicy::default())));
+    let source = source.with_file_column_count(roots - 1);
+    assert!(!source.reader_predicate_is_supported(&predicate, rapids_analysis_context(PlanningPolicy::default())));
 }
 
 #[test]

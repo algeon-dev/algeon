@@ -30,7 +30,7 @@ use query_planning::{
     chunk::{decoded::row_group_decoded_bytes_from_footer, row_group::parquet_schema_digest},
     expr::LiteralValue as NativeLiteralValue,
     parquet_stats::{
-        ColumnByteKind, root_column_bloom_filter_bytes, row_group_column_bytes, row_group_null_counts_for_root_column,
+        ColumnByteKind, file_column_bloom_filter_bytes, row_group_column_bytes, row_group_null_counts_for_file_column,
     },
     source::{
         ExcludedRows, GRAPH_SIMPLE_DIRECTED_EDGE_TOPOLOGY_PARQUET_METADATA_KEY,
@@ -301,7 +301,7 @@ fn graph_residency_local_parquet_scan_source(
             requirements.projected_output_column_source_refs,
             requirements.pure_filter_column_source_refs,
         )
-        .with_file_column_count(file_scan.file_schema().fields().len())
+        .with_file_column_count(requirements.file_column_count)
         .with_partition_columns(requirements.partition_columns)
         .with_missing_columns(requirements.missing_columns))
 }
@@ -575,12 +575,12 @@ pub(super) fn attach_row_group_byte_metadata(
         let Ok(field) = source_schema.field_with_name(column) else {
             continue;
         };
-        if let Some(bytes) = root_column_bloom_filter_bytes(metadata, *file_index, field.data_type()) {
+        if let Some(bytes) = file_column_bloom_filter_bytes(metadata, *file_index, field.data_type()) {
             native_file = native_file.with_bloom_filter_bytes(*file_index, bytes);
         }
     }
     for column_index in read_column_indexes {
-        let Some(null_counts) = row_group_null_counts_for_root_column(metadata, column_index) else {
+        let Some(null_counts) = row_group_null_counts_for_file_column(metadata, column_index) else {
             continue;
         };
         native_file = native_file.with_row_group_null_counts(column_index, null_counts);

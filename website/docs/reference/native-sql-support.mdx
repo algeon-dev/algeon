@@ -18,7 +18,7 @@ typed allocation error if device memory runs out.
 
 | Area | Native forms |
 | --- | --- |
-| Sources | Local and S3 object-store Parquet. Projected columns, row-group selection, partition columns, reader predicates and scan limits when their contracts are supported. |
+| Sources | Local and S3 object-store Parquet. Projected columns, [struct fields](./data-type-support.md#struct-fields), row-group selection, partition columns, reader predicates and scan limits when their contracts are supported. |
 | Row operations | Filters, projections, stable or unstable sorts, `LIMIT`/`OFFSET`, and schema-compatible `UNION ALL`. A merge of sorted partitions lowers as one sort by its keys, and a `UNION ALL` that DataFusion plans as `InterleaveExec` lowers as a union. A distinct `UNION` and `SELECT DISTINCT` are grouped aggregates. |
 | Aggregation | Global and grouped aggregation, admitted grouping sets, aggregate filters, and partial/final state when the state is explicitly modeled. |
 | Windows | `rank`, `dense_rank`, `row_number`, `lag`, `lead`, and aggregates over the [frames below](#windows). `rank`, `dense_rank`, `lag` and `lead` require `ORDER BY`; `row_number` does not. |

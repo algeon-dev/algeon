@@ -11,7 +11,7 @@ use crate::{
     datatypes::arrow_decimal_scale_to_cudf_scale,
     error::{QueryError, QueryErrorCode, Result},
     expr::Expr,
-    parquet_stats::single_leaf_primitive_root_column_index,
+    parquet_stats::primitive_file_column_leaf_index,
     source::{
         LocalParquetFile, LocalParquetSource, ParquetReadStrategy, ParquetReaderDecimalType,
         ParquetReaderDecimalTypeId, ParquetSourceLocation,
@@ -234,7 +234,7 @@ pub fn parquet_reader_decimal_types(
                 return None;
             }
             let schema = metadata.file_metadata().schema_descr();
-            let descriptor = schema.columns().get(single_leaf_primitive_root_column_index(schema, *file_index)?)?;
+            let descriptor = schema.columns().get(primitive_file_column_leaf_index(schema, *file_index)?)?;
             let (_precision, scale) = parquet_decimal_precision_scale(descriptor)?;
             let type_id = parquet_reader_decimal_type_id(descriptor)?;
             Some(ParquetReaderDecimalType::new(column_name.clone(), type_id, arrow_decimal_scale_to_cudf_scale(scale)))

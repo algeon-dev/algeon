@@ -45,7 +45,7 @@ pub(in crate::native) fn metadata_row_group_selections(
     // Footer statistics are addressed by physical column position, which the
     // footer schema gives; DataFusion's file schema may order columns otherwise.
     let physical_schema = native_physical_file_schema(file_scan).ok()?;
-    let predicate = row_group_pruning_expr(&row_predicate, &physical_schema)?;
+    let predicate = row_group_pruning_expr(&row_predicate, &physical_schema.columns)?;
     let selections = files
         .iter()
         .map(|file| metadata_row_group_selection(&file_scan.object_store_url, file, &predicate))
