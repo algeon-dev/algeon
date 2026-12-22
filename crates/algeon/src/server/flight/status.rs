@@ -1,15 +1,8 @@
-use std::{ops::ControlFlow, time::Instant};
+use std::time::Instant;
 
 use arrow::{error::ArrowError, ipc::writer};
 use arrow_flight::error::FlightError;
-use datafusion::{
-    common::Result as DataFusionResult,
-    execution::SessionState,
-    sql::{
-        parser::Statement as DataFusionSqlStatement,
-        sqlparser::ast::{Expr as SqlExpr, Value as SqlValue, visit_expressions},
-    },
-};
+use datafusion::{common::Result as DataFusionResult, execution::SessionState};
 use prost::bytes::Bytes;
 
 use super::{
@@ -232,42 +225,6 @@ pub(in crate::server) fn verify_update_ddl(ddl: &DdlStatement, operation: &'stat
         | DdlStatement::CreateFunction(_)
         | DdlStatement::DropFunction(_) => Ok(()),
     }
-}
-
-pub(super) fn reject_parameterized_plan(
-    plan: &LogicalPlan,
-    operation: &'static str,
-) -> std::result::Result<(), DataFusionError> {
-    let parameter_names = plan.get_parameter_names()?;
-    if parameter_names.is_empty() {
-        return Ok(());
-    }
-    Err(parameter_binding_unsupported_error(operation).into())
-}
-
-/// Placeholder check for a statement that prepares without a logical plan.
-/// A prepared `EXPLAIN GPU` plans its query only at execution, so its
-/// placeholders are found in the parsed query instead.
-pub(super) fn reject_parameterized_statement(
-    statement: &DataFusionSqlStatement,
-    operation: &'static str,
-) -> Result<()> {
-    let DataFusionSqlStatement::Statement(statement) = statement else {
-        return Ok(());
-    };
-    let placeholder = visit_expressions(statement.as_ref(), |expression| match expression {
-        SqlExpr::Value(value) if matches!(value.value, SqlValue::Placeholder(_)) => ControlFlow::Break(()),
-        _ => ControlFlow::Continue(()),
-    });
-    if placeholder.is_break() { Err(parameter_binding_unsupported_error(operation)) } else { Ok(()) }
-}
-
-fn parameter_binding_unsupported_error(operation: &'static str) -> Error {
-    Error::new(
-        ErrorCode::InvalidRequest,
-        operation,
-        "Flight SQL parameter binding is not supported; prepare statements without placeholders",
-    )
 }
 
 pub(super) fn arrow_error_to_status_for_operation(

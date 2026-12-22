@@ -1,0 +1,174 @@
+use super::*;
+
+fn row(values: Vec<ArrayRef>) -> RecordBatch {
+    RecordBatch::try_from_iter(values.into_iter().enumerate().map(|(index, value)| (format!("p{index}"), value)))
+        .unwrap()
+}
+
+fn int(value: i64) -> ArrayRef {
+    Arc::new(Int64Array::from(vec![value]))
+}
+
+fn text(value: &str) -> ArrayRef {
+    Arc::new(StringArray::from(vec![value]))
+}
+
+async fn fetch_ints(client: &mut FlightSqlServiceClient<Channel>, info: FlightInfo) -> Vec<i64> {
+    let (_schema, batches) = execute_flight_info_with_stream_schema(client, info).await;
+    let column = |batch: &RecordBatch| batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec();
+    batches.iter().flat_map(column).collect()
+}
+
+/// Serves `edges` with the rows (src, dst) = (0, 1), (1, 2) in the strict GPU
+/// mode, which fails a query that does not run on the GPU.
+async fn strict_edges_server() -> (tempfile::TempDir, JoinHandle<ServerResult<()>>, FlightSqlServiceClient<Channel>) {
+    let (listener, addr) = free_local_addr();
+    let env =
+        std::collections::BTreeMap::from([("ALGEON_SERVER_NATIVE_EXECUTION_MODE", "native_required".to_string())]);
+    let mut config = test_server_config_with_env(env);
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let dir = tempfile::tempdir().unwrap();
+    write_update_edges_parquet(&dir.path().join("edges.parquet"));
+    config.data_root = Some(dir.path().to_path_buf());
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    (dir, server, connect_with_retry(addr).await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bound_query_runs_on_the_gpu_and_can_be_bound_again() {
+    let (_dir, server, mut client) = strict_edges_server().await;
+
+    let mut prepared = client.prepare("SELECT dst FROM edges WHERE src = $1".to_string(), None).await.unwrap();
+    let parameters = prepared.parameter_schema().unwrap();
+    assert_eq!(parameters.fields().len(), 1);
+    assert_eq!(parameters.field(0).data_type(), &DataType::Int64);
+    assert_eq!(prepared.dataset_schema().unwrap().field(0).data_type(), &DataType::Int64);
+
+    prepared.set_parameters(row(vec![int(0)])).unwrap();
+    for _ in 0..2 {
+        let info = prepared.execute().await.unwrap();
+        let query_id = query_id_from_statement_flight_info(&info);
+        assert_eq!(fetch_ints(&mut client, info).await, [1]);
+        assert_single_sealed_attempt_report(&get_query_stats_raw(&mut client, &query_id).await);
+    }
+    // The client may send another integer width than the column has.
+    prepared.set_parameters(row(vec![Arc::new(Int32Array::from(vec![1]))])).unwrap();
+    let info = prepared.execute().await.unwrap();
+    assert_eq!(fetch_ints(&mut client, info).await, [2]);
+
+    // `?` counts in text order, although the syntax tree puts LIMIT first.
+    let mut page =
+        client.prepare("SELECT dst FROM edges ORDER BY src OFFSET ? LIMIT ?".to_string(), None).await.unwrap();
+    assert_eq!(page.parameter_schema().unwrap().fields().len(), 2);
+    page.set_parameters(row(vec![int(1), int(5)])).unwrap();
+    let info = page.execute().await.unwrap();
+    assert_eq!(fetch_ints(&mut client, info).await, [2]);
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ticket_keeps_the_binding_it_was_issued_with() {
+    let (_dir, server, mut client) = strict_edges_server().await;
+    let mut prepared = client.prepare("SELECT dst FROM edges WHERE src = ?".to_string(), None).await.unwrap();
+
+    prepared.set_parameters(row(vec![int(0)])).unwrap();
+    let first = prepared.execute().await.unwrap();
+    prepared.set_parameters(row(vec![int(1)])).unwrap();
+    let second = prepared.execute().await.unwrap();
+
+    assert_eq!(fetch_ints(&mut client, first).await, [1]);
+    assert_eq!(fetch_ints(&mut client, second).await, [2]);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unusable_bindings_fail_without_repeating_the_value() {
+    let (_dir, server, mut client) = strict_edges_server().await;
+    let mut prepared = client.prepare("SELECT dst FROM edges WHERE src = $1".to_string(), None).await.unwrap();
+
+    let missing = unwrap_flight_status(prepared.execute().await.unwrap_err());
+    assert!(missing.message().contains("bind its parameters with DoPut"), "{missing:?}");
+    assert_error_metadata(&missing, "invalid_request", "invalid_input", "permanent");
+
+    let two_rows = RecordBatch::try_from_iter([("p0", Arc::new(Int64Array::from(vec![0, 1])) as ArrayRef)]).unwrap();
+    let cases = [
+        (row(vec![int(0), int(1)]), "takes 1 parameters, got 2"),
+        (two_rows, "exactly one parameter row, got 2"),
+        (row(vec![text("secret-value")]), "parameter $1 has type Utf8 and does not convert to Int64"),
+        (row(vec![Arc::new(Float64Array::from(vec![8675309.5]))]), "has type Float64 and does not convert to Int64"),
+        (row(vec![text(&"x".repeat(2 * 1024 * 1024))]), "larger than 1048576 bytes"),
+    ];
+    for (binding, expected) in cases {
+        prepared.set_parameters(binding).unwrap();
+        let status = unwrap_flight_status(prepared.execute().await.expect_err(expected));
+        assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+        assert_error_metadata(&status, "invalid_request", "invalid_input", "permanent");
+        assert!(status.message().contains(expected), "{status:?}");
+        let stats = get_query_stats_raw(&mut client, &query_id_from_status(&status)).await;
+        for output in [status.message(), &stats] {
+            assert!(!output.contains("secret-value") && !output.contains("8675309"), "{output}");
+        }
+    }
+
+    // A rejected row leaves the handle usable.
+    prepared.set_parameters(row(vec![int(1)])).unwrap();
+    let info = prepared.execute().await.unwrap();
+    assert_eq!(fetch_ints(&mut client, info).await, [2]);
+
+    // A DDL statement has no parameters, whichever call carries them.
+    let mut view = client.prepare("CREATE VIEW v AS SELECT src FROM edges".to_string(), None).await.unwrap();
+    view.set_parameters(row(vec![int(1)])).unwrap();
+    let status = unwrap_flight_status(view.execute_update().await.unwrap_err());
+    assert!(status.message().contains("takes 0 parameters, got 1"), "{status:?}");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn placeholders_outside_prepared_queries_are_rejected() {
+    let (_dir, server, mut client) = strict_edges_server().await;
+    let mut rejected = Vec::new();
+    for sql in ["SELECT dst FROM edges WHERE src = $1", "SELECT dst FROM edges WHERE src = ?", "EXPLAIN GPU SELECT $1"]
+    {
+        let error = client.execute(sql.to_string(), None).await.expect_err(sql);
+        rejected.push((error, "accepted only in prepared queries"));
+    }
+    let ddl = "CREATE VIEW v AS SELECT dst FROM edges WHERE src = $1";
+    rejected.push((client.execute_update(ddl.to_string(), None).await.unwrap_err(), "DDL does not accept"));
+    for (sql, expected) in [
+        (ddl, "DDL does not accept placeholders"),
+        ("SELECT dst FROM edges WHERE src = $1 OR src = ?", "write every placeholder as `?`"),
+        ("SELECT dst FROM edges WHERE src = $source", "write every placeholder as `?`"),
+        ("SELECT dst FROM edges WHERE src = $2", "numbered from `$1` without gaps"),
+    ] {
+        rejected.push((client.prepare(sql.to_string(), None).await.map(drop).expect_err(sql), expected));
+    }
+    for (error, expected) in rejected {
+        let status = unwrap_flight_status(error);
+        assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+        assert_error_metadata(&status, "invalid_request", "invalid_input", "permanent");
+        assert!(status.message().contains(expected), "{expected}: {status:?}");
+    }
+    server.abort();
+}
+
+/// Metadata statements plan in another session than data statements.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_queries_and_unknown_types_accept_parameters() {
+    let (_dir, server, mut client) = strict_edges_server().await;
+
+    let sql = "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = $1";
+    let mut tables = client.prepare(sql.to_string(), None).await.unwrap();
+    tables.set_parameters(row(vec![text("edges")])).unwrap();
+    let info = tables.execute().await.unwrap();
+    assert_eq!(fetch_ints(&mut client, info).await, [1]);
+
+    let mut untyped = client.prepare("SELECT $1 AS v".to_string(), None).await.unwrap();
+    assert_eq!(untyped.parameter_schema().unwrap().field(0).data_type(), &DataType::Null);
+    untyped.set_parameters(row(vec![int(7)])).unwrap();
+    let info = untyped.execute().await.unwrap();
+    assert_eq!(info.clone().try_decode_schema().unwrap().field(0).data_type(), &DataType::Int64);
+    assert_eq!(fetch_ints(&mut client, info).await, [7]);
+    server.abort();
+}

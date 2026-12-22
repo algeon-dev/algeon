@@ -16,6 +16,7 @@ use crate::server::{
     adapter_error::{Error, ErrorCode},
     attempt::QueryAttempt,
     config::ServerObservabilityConfig,
+    flight::ParameterBinding,
     observability::CapturedError,
 };
 
@@ -343,6 +344,9 @@ pub(crate) struct CoordinatorTicketPayload {
     /// Forest models bound when the ticket was planned. DoGet replans the
     /// statement and rejects it with `model_changed` when these differ.
     pub(crate) forest_model_digests: Vec<MlForestModelDigest>,
+    /// Parameter row of the prepared statement when the ticket was issued. A
+    /// later `DoPut` on the handle does not change this ticket's result.
+    pub(crate) parameters: Option<Arc<ParameterBinding>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

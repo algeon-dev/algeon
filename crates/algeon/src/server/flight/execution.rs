@@ -27,12 +27,12 @@ use super::{
     FlightError, FlightInfo, FlightService, Instrument, LogicalPlan, Message, Owner, QueryExecutionGuard, Response,
     Schema, SendableRecordBatchStream, StatementExecutionDomain, StatementStop, StatementTicketKind, Status, Stream,
     StreamExt, TicketStatementQuery, TryStreamExt, adapter_error_status, adapter_error_to_status_and_capture,
-    arrow_flight_error_to_status_and_capture, arrow_flight_error_to_status_for_operation, cancellation_error,
-    coverage_batch, coverage_schema, datafusion_error_to_flight_error, datafusion_error_to_status_and_capture,
-    encode_flight_data_stream, execute_stream, flight_result_schema, forest_model_digests,
-    log_native_planning_report_for_tables, log_statement_status, query_timeout_error, referenced_table_names,
-    status_with_query_id_and_correlation_id, tracing_correlation_id, validate_query, verify_ddl_targets,
-    verify_forest_model_identity,
+    arrow_flight_error_to_status_and_capture, arrow_flight_error_to_status_for_operation, bind_parameters,
+    cancellation_error, coverage_batch, coverage_schema, datafusion_error_to_flight_error,
+    datafusion_error_to_status_and_capture, encode_flight_data_stream, execute_stream, flight_result_schema,
+    forest_model_digests, log_native_planning_report_for_tables, log_statement_status, query_timeout_error,
+    referenced_table_names, status_with_query_id_and_correlation_id, tracing_correlation_id, validate_query,
+    verify_ddl_targets, verify_forest_model_identity,
 };
 use crate::server::attempt::QueryAttempt;
 
@@ -314,6 +314,7 @@ impl DatafusionAlgeonFlightSqlService {
             mut attempt,
             started_at,
             forest_model_digests: planned_forest_model_digests,
+            parameters,
             ..
         } = ticket;
         let sql: Arc<str> = sql.into();
@@ -521,11 +522,17 @@ impl DatafusionAlgeonFlightSqlService {
                 },
             };
             let query_state = query_ctx.state();
-            let parsed_statement = self.parse_flight_statement(&sql);
+            let parsed_statement = match ticket_kind {
+                StatementTicketKind::PreparedStatement => self
+                    .parse_prepared_statement(&sql, ticket_kind.sql_operation())
+                    .map(|(statement, _parameter_count)| statement),
+                _ => self.parse_flight_statement(&sql),
+            };
             let logical_plan = tokio::select! {
                 result = async {
                     let statement = parsed_statement?;
-                    query_state.statement_to_plan(statement).await
+                    let plan = query_state.statement_to_plan(statement).await?;
+                    bind_parameters(plan, parameters.as_deref(), ticket_kind.sql_operation())
                 }
                     .instrument(Self::query_stage_span(&query_span, "planning")) => match result {
                     Ok(plan) => plan,

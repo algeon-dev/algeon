@@ -11,7 +11,7 @@ use super::{
     DdlStatement, Error, ErrorCode, FailedStatement, Instrument, LogicalPlan, MlForestModelDigest,
     NO_UPDATED_RECORDS_COUNT, QueryPlanningLease, SessionContext, StatementStop, Status, TableReference, TableType,
     UpdateStatementKind, adapter_error_status, adapter_error_to_status_and_capture,
-    datafusion_error_to_status_and_capture, forest_model_digests, reject_parameterized_plan,
+    datafusion_error_to_status_and_capture, forest_model_digests, reject_ddl_placeholders,
     status_with_query_id_and_correlation_id, table_type_to_flight_sql, tracing_correlation_id,
     verify_forest_model_identity, verify_update_plan,
 };
@@ -139,16 +139,6 @@ impl DatafusionAlgeonFlightSqlService {
                     return Err(status);
                 },
             };
-            if let Err(error) = reject_parameterized_plan(&plan, statement_kind.sql_operation()) {
-                if let Some(attempt) = attempt.as_ref() {
-                    attempt.planning_failed(&error);
-                }
-                let (status, captured) = datafusion_error_to_status_and_capture(error, statement_kind.sql_operation(), FailedStatement::Other);
-                let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
-                coordinator_terminal.finish_captured("planning", &status, captured);
-                coordinator_terminal.wait_finished().await;
-                return Err(status);
-            }
             if let Some(expected) = &expected_forest_model_digests
                 && let Err(error) =
                     verify_forest_model_identity(expected, &forest_model_digests(&plan), statement_kind.sql_operation())
@@ -178,6 +168,16 @@ impl DatafusionAlgeonFlightSqlService {
                     &query_id,
                     correlation_id.as_deref(),
                 );
+                coordinator_terminal.finish_captured("planning", &status, captured);
+                coordinator_terminal.wait_finished().await;
+                return Err(status);
+            }
+            if let Err(error) = reject_ddl_placeholders(&plan, statement_kind.sql_operation()) {
+                if let Some(attempt) = attempt.as_ref() {
+                    attempt.planning_failed(&error);
+                }
+                let (status, captured) = datafusion_error_to_status_and_capture(error, statement_kind.sql_operation(), FailedStatement::Other);
+                let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
                 coordinator_terminal.finish_captured("planning", &status, captured);
                 coordinator_terminal.wait_finished().await;
                 return Err(status);

@@ -233,7 +233,7 @@ async fn flight_sql_prepared_explain_gpu_plans_at_execution() {
     assert_eq!(parameter_status.code(), Code::InvalidArgument);
     assert_query_id_metadata(&parameter_status);
     assert!(
-        parameter_status.message().contains("Flight SQL parameter binding is not supported"),
+        parameter_status.message().contains("placeholders are accepted only in prepared queries"),
         "{parameter_status:?}"
     );
 

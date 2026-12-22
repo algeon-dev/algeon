@@ -607,6 +607,7 @@ fn ticket_payload(started_at: Instant, deadline: Instant) -> CoordinatorTicketPa
         started_at,
         deadline,
         forest_model_digests: Vec::new(),
+        parameters: None,
     }
 }
 

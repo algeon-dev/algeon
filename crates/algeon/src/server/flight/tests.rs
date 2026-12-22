@@ -1180,6 +1180,7 @@ async fn invalid_ticket_kind_status_carries_the_query_id_and_correlation_id() {
             started_at: now,
             deadline: now + Duration::from_secs(30),
             forest_model_digests: Vec::new(),
+            parameters: None,
         })
         .expect("ticket issues");
 

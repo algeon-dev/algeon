@@ -231,18 +231,43 @@ and server that disagree on TLS fail at connection time:
   Switch the URI to `grpc://`, or enable [TLS](../reference/server-configuration.mdx#tls) on the
   server.
 
-### Statement limits {/* #statement-limits */}
+### Query parameters {/* #query-parameters */}
 
-Flight SQL parameter binding is not supported. A prepared statement with
-placeholders fails with:
+A prepared query takes parameters. Write every placeholder as `?`, or number
+them `$1`, `$2` and so on. In ADBC pass the values to `execute`.
 
-```text
-Flight SQL parameter binding is not supported; prepare statements without placeholders
+```python
+with dbapi.connect(uri=uri, autocommit=True) as conn, conn.cursor() as cur:
+    cur.execute("SELECT * FROM orders WHERE region = ? AND amount >= ?", ("west", 100))
+    print(cur.fetch_arrow_table())
 ```
 
-If you construct SQL in the client, check table and column names against
-an allowlist or a strict pattern. For string literals, double each single
-quote.
+- `CreatePreparedStatement` returns one parameter field per placeholder, with
+  the type that DataFusion infers from the query. The type is `Null` when it
+  cannot infer one, as in `SELECT $1`. Write `CAST($1 AS BIGINT)` to set it.
+- Each execution uses one row of values. The server keeps the last row that
+  the client bound to the handle, up to 1 MiB, until the client binds another
+  or closes the handle. A ticket keeps the row from its `GetFlightInfo`.
+- A value converts to the inferred type only if it stays the same. `3.7` for a
+  `BIGINT` parameter and `0.055` for a `DECIMAL(15, 2)` parameter fail with
+  `invalid_request`. A `REAL` or `DOUBLE` parameter rounds to the nearest
+  value.
+- The bound values are literals to the GPU planner, so parameters do not
+  change which operators run on the GPU.
+- A parameter can filter the relation of a graph, vector or machine learning
+  function. The function's own options need literals.
+- DDL, `EXPLAIN GPU` and statements that are not prepared reject placeholders
+  with `invalid_request`.
+
+Error messages and the server log name the parameter and its type, and omit
+its value.
+
+### Statement limits {/* #statement-limits */}
+
+Pass values as [query parameters](#query-parameters). A placeholder cannot
+stand for a table or column name, so check names against an allowlist or a
+strict pattern. Where a statement takes no parameters, double each single
+quote in a string literal.
 
 ```python
 def sql_string(value: str) -> str:

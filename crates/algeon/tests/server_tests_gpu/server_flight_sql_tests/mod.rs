@@ -92,6 +92,7 @@ mod errors;
 mod explain_gpu;
 mod metadata;
 mod metrics_export;
+mod parameters;
 mod prepared;
 mod query_stats;
 mod shutdown;

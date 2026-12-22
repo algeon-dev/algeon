@@ -12,9 +12,10 @@ use arrow_flight::{
         CommandGetCrossReference, CommandGetDbSchemas, CommandGetExportedKeys, CommandGetImportedKeys,
         CommandGetPrimaryKeys, CommandGetSqlInfo, CommandGetTableTypes, CommandGetTables,
         CommandPreparedStatementQuery, CommandPreparedStatementUpdate, CommandStatementQuery, CommandStatementUpdate,
-        ProstMessageExt, SqlInfo, SqlNullOrdering, SqlOuterJoinsSupportLevel, SqlSupportedCaseSensitivity,
-        SqlSupportedGroupBy, SqlSupportedResultSetConcurrency, SqlSupportedResultSetType, SqlSupportedTransaction,
-        SqlSupportedUnions, SqlTransactionIsolationLevel, SupportedSqlGrammar, TicketStatementQuery,
+        DoPutPreparedStatementResult, ProstMessageExt, SqlInfo, SqlNullOrdering, SqlOuterJoinsSupportLevel,
+        SqlSupportedCaseSensitivity, SqlSupportedGroupBy, SqlSupportedResultSetConcurrency, SqlSupportedResultSetType,
+        SqlSupportedTransaction, SqlSupportedUnions, SqlTransactionIsolationLevel, SupportedSqlGrammar,
+        TicketStatementQuery,
         metadata::{GetDbSchemasBuilder, GetTablesBuilder, SqlInfoDataBuilder},
         server::{FlightSqlService, PeekableFlightDataStream},
     },
@@ -67,6 +68,7 @@ mod execution;
 mod frame_limiter;
 mod metadata;
 mod ownership;
+mod parameters;
 mod prepared;
 mod rpc;
 mod service;
@@ -88,6 +90,11 @@ use metadata::{
     metadata_flight_info, metadata_record_batch_stream, sql_info_data, table_type_to_flight_sql,
 };
 use ownership::{Owner, QueryOwnership};
+pub(in crate::server) use parameters::ParameterBinding;
+use parameters::{
+    StatementParameters, bind_parameters, has_placeholders, number_placeholders, placeholders_not_accepted,
+    read_parameter_rows, reject_ddl_placeholders,
+};
 use prepared::{PreparedStatementEntry, PreparedStatementStore};
 pub use service::DatafusionAlgeonFlightSqlService;
 use statement::verify_forest_model_identity;
@@ -97,9 +104,9 @@ use status::{
     arrow_error_to_status_for_operation, arrow_flight_error_to_status_and_capture,
     arrow_flight_error_to_status_for_operation, cancellation_error, datafusion_error_to_flight_error,
     datafusion_error_to_status_and_capture, flight_result_schema, flight_sql_transactions_unsupported_error,
-    log_statement_status, reject_parameterized_plan, reject_parameterized_statement, schema_to_ipc_bytes,
-    server_shutdown_error, status_with_query_id, status_with_query_id_and_correlation_id, verify_flight_info_plan,
-    verify_sql_statement_namespace, verify_update_plan,
+    log_statement_status, schema_to_ipc_bytes, server_shutdown_error, status_with_query_id,
+    status_with_query_id_and_correlation_id, verify_flight_info_plan, verify_sql_statement_namespace,
+    verify_update_plan,
 };
 use stop::{StatementStop, is_expired_deadline, query_timeout_error};
 use tickets::{
