@@ -110,6 +110,7 @@ impl PartitionedJoinHashTables {
             let exec_runtime = execution.context().runtime()?;
             let overrides = exec_runtime.exec();
             for (partition, frame) in partitions.iter().enumerate() {
+                execution.check_cancellation("query_engine.bounded.join.partition_hash_table_build")?;
                 let table_bytes = frame
                     .on(overrides)
                     .hash_join_pre_build_reservation_size_bytes(&build_keys, hash_options)

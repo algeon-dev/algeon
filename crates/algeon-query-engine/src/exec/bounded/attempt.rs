@@ -1,3 +1,6 @@
+#[cfg(test)]
+use std::cell::Cell;
+
 use query_planning::error::Result;
 use query_runtime::{
     observability::SourceReadFact,
@@ -8,6 +11,18 @@ use query_runtime::{
 
 use super::{ExecutionContext, ExecutionMetrics, ResidentGpuFrame, bounded_invariant_violation};
 use crate::exec::retry::run_step;
+
+#[cfg(test)]
+thread_local! {
+    static CANCEL_AT_CHECKPOINT: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+/// Cancels the query that next reaches the checkpoint `operation` on this thread, as the checkpoint
+/// runs. It stands for a cancellation that arrives at any time since the previous checkpoint.
+#[cfg(test)]
+pub(in crate::exec::bounded) fn cancel_at_checkpoint(operation: &'static str) {
+    CANCEL_AT_CHECKPOINT.set(Some(operation));
+}
 
 /// One admitted bounded execution attempt.
 ///
@@ -60,6 +75,17 @@ impl<'a> BoundedExecutionAttempt<'a> {
     /// its own; the plan execution's observation owner is the only store.
     pub(in crate::exec) const fn metrics(&self) -> &'a ExecutionMetrics {
         self.metrics
+    }
+
+    /// Stops the attempt between two segments of one task. `operation` names the segment that does
+    /// not start once the query is cancelled.
+    pub(in crate::exec::bounded) fn check_cancellation(&self, operation: &'static str) -> Result<()> {
+        #[cfg(test)]
+        if CANCEL_AT_CHECKPOINT.get() == Some(operation) {
+            CANCEL_AT_CHECKPOINT.set(None);
+            self.context.cancellation().cancel();
+        }
+        self.context.check_cancellation(operation)
     }
 
     /// Folds one source-read fact into this attempt's plan execution.

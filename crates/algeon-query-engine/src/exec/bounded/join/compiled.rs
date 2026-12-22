@@ -1260,6 +1260,7 @@ fn concatenate_streamed_hash_join_outputs(
         .with_fact("node_id", node_id));
     }
 
+    execution.check_cancellation("query_engine.bounded.join.streamed_hash_output_concat")?;
     let chunk_count = outputs.len();
     let mut frames = Vec::with_capacity(outputs.len());
     for output in outputs {

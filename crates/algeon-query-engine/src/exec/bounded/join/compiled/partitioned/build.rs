@@ -277,6 +277,7 @@ fn concatenate_join_build_input_frames(
         let BoundedJoinSideFrame { frame, bytes, .. } = frames.pop().expect("single frame checked");
         return Ok(ResidentGpuFrame::with_device_bytes(GpuDataFrame::new(frame), bytes));
     }
+    execution.check_cancellation("query_engine.bounded.join.build_input_concat")?;
     let chunk_count = frames.len();
     let mut inputs = frames.into_iter().map(|frame| frame.frame).collect::<Vec<_>>();
     let first = inputs.remove(0);
@@ -428,6 +429,7 @@ impl PartitionedJoinBuildAccumulator {
         let mut partitions: Vec<DataFrame> = Vec::with_capacity(partition_count);
         let mut device_bytes = 0u64;
         for (partition, mut partition_slices) in slices.into_iter().enumerate() {
+            execution.check_cancellation("query_engine.bounded.join.build_partition_concat")?;
             let frame = match partition_slices.len() {
                 0 => empty_template.clone(),
                 1 => partition_slices.pop().expect("single slice checked"),

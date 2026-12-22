@@ -125,6 +125,7 @@ fn materialize_compiled_mixed_join_probe_chunk(
     build: &BoundedJoinSideFrame,
     probe: BoundedJoinSideFrame,
 ) -> Result<ResidentGpuFrame> {
+    execution.check_cancellation("query_engine.bounded.join.mixed_probe_chunk")?;
     let build = alias_compiled_mixed_join_build_chunk(build);
     let probe_side = probe_side(build_side);
     let (left, right) = orient_prepared_inputs(build_side, build, probe_side, probe)?;

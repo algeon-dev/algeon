@@ -12,7 +12,7 @@ use super::{
     adapter_error_to_status_and_capture, cancellation_error, log_statement_status, status_with_query_id,
     status_with_query_id_and_correlation_id,
 };
-use crate::server::coordinator::QueryKey;
+use crate::server::coordinator::{QueryKey, QueryTerminal};
 
 /// Preserves which Flight SQL query path issued a ticket after the ticket bytes
 /// have collapsed to a per-execution `query_id`.
@@ -243,6 +243,19 @@ enum CoordinatorExecutionTerminalOutcome {
     Panicked { stage: &'static str },
 }
 
+impl CoordinatorExecutionTerminalOutcome {
+    fn query_terminal(&self) -> QueryTerminal {
+        match self {
+            Self::Succeeded { .. } => QueryTerminal::Succeeded,
+            Self::Captured { stage, status, captured } => {
+                QueryTerminal::from_status(stage, status, CapturedError::clone(captured))
+            },
+            Self::Dropped { .. } => QueryTerminal::Dropped,
+            Self::Panicked { .. } => QueryTerminal::Panicked,
+        }
+    }
+}
+
 impl CoordinatorExecutionTerminal {
     #[cfg(test)]
     pub(super) fn new(lease: QueryExecutionLease, query_id: String, started_at: Instant) -> Arc<Self> {
@@ -389,6 +402,11 @@ impl CoordinatorExecutionTerminal {
                 return;
             }
             if state.requires_attempt_report && !state.attempt_report_attached {
+                // The attempt can still run native work, so live stats show the outcome now.
+                // The coordinator never calls into this terminal under its own lock.
+                if let Some(lease) = &state.lease {
+                    lease.defer_finish(outcome.query_terminal());
+                }
                 state.pending = Some(outcome);
                 return;
             }

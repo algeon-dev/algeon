@@ -182,12 +182,7 @@ impl QueryCoordinator {
                     if let Some(ticket) = record.ticket.take() {
                         expired_ticket_payloads.push(ticket);
                     }
-                    if record.terminal_outcome.is_none() {
-                        let mut terminal = QueryTerminal::Dropped;
-                        Self::apply_terminal_to_capture(record, &mut terminal, now);
-                        record.terminal_outcome = Some(terminal.compact_outcome());
-                        record.terminal = Some(terminal);
-                    }
+                    Self::record_terminal(record, QueryTerminal::Dropped, now);
                     record.unavailable = Some(RetainedUnavailableReason::TicketExpired);
                     record.phase = QueryPhase::Finalizing;
                     state.ticketed_count = state.ticketed_count.checked_sub(1).expect("expired ticket count underflow");
@@ -259,13 +254,9 @@ impl QueryCoordinator {
                 if let Some(cancellation) = &record.execution_cancellation {
                     executions_to_cancel.push(cancellation.clone());
                 }
-                if record.terminal_outcome.is_none() {
-                    let mut terminal =
-                        QueryTerminal::Cancelled { stage: "server_shutdown", error: Arc::clone(&shutdown_error) };
-                    Self::apply_terminal_to_capture(record, &mut terminal, now);
-                    record.terminal_outcome = Some(terminal.compact_outcome());
-                    record.terminal = Some(terminal);
-                }
+                let terminal =
+                    QueryTerminal::Cancelled { stage: "server_shutdown", error: Arc::clone(&shutdown_error) };
+                Self::record_terminal(record, terminal, now);
                 if record.phase == QueryPhase::Ticketed {
                     record.phase = QueryPhase::Finalizing;
                 }

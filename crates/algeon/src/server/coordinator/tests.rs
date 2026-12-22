@@ -616,6 +616,10 @@ fn ticket_payload(started_at: Instant, deadline: Instant) -> CoordinatorTicketPa
     }
 }
 
+fn live_stats(coordinator: &QueryCoordinator, query_id: &str) -> String {
+    String::from_utf8(coordinator.query_stats(query_id).unwrap().to_vec()).unwrap()
+}
+
 fn phase(coordinator: &QueryCoordinator, query_id: &str) -> Option<QueryPhase> {
     let state = coordinator.state.lock().unwrap();
     let key = state.current.get(query_id)?;
@@ -857,6 +861,135 @@ fn stale_generation_cannot_mutate_replacement() {
             .is_none(),
         "stale report must not become the replacement generation's canonical outcome"
     );
+}
+
+/// A cancelled query answers its client before its GPU work ends. Until the attempt reports, live
+/// stats name the cancellation and the attempt that still runs, with and without a capture.
+#[test]
+fn live_stats_show_a_cancelled_query_as_stopping_until_its_attempt_reports() {
+    let mut without_capture = config();
+    without_capture.max_active_logical_capture_bytes = 0;
+    for (query_id, config) in [("stopping-captured", config()), ("stopping-uncaptured", without_capture)] {
+        let coordinator = QueryCoordinator::new(config);
+        let planning = coordinator
+            .register_with_id_with_attempt_observation(
+                query_id,
+                "select 1",
+                None,
+                RuntimeObservationConfig::bounded(16, 4096),
+            )
+            .unwrap();
+        let key = planning.key().clone();
+        let execution = planning.into_execution().unwrap();
+        let stats = || String::from_utf8(coordinator.query_stats(query_id).unwrap().to_vec()).unwrap();
+        let header = "# outcome=running\n# sealed=false\n# attempt_state=running\n";
+        assert!(stats().contains(header), "{}", stats());
+
+        let cancelled = AdapterError::new(AdapterErrorCode::Cancelled, "test.cancel_query", "statement was cancelled");
+        let error = Arc::new(CapturedError::from_adapter_error(&cancelled));
+        execution.defer_finish(QueryTerminal::Cancelled { stage: "stream", error });
+        let stopping = stats();
+        assert!(stopping.contains("# outcome=cancelled\n"), "{stopping}");
+        assert!(stopping.contains("# sealed=false\n# attempt_state=stopping\n"), "{stopping}");
+
+        let (report, snapshot) = cancelled_attempt_report_snapshot(query_id);
+        coordinator.attach_attempt_report(&key, Arc::new(report), Some(snapshot), None).unwrap();
+        assert!(stats().contains("# sealed=false\n# attempt_state=finished\n"), "{}", stats());
+
+        // The deferred outcome stays the first one, so the drop does not replace it.
+        drop(execution);
+        let sealed = stats();
+        assert!(sealed.contains("# outcome=cancelled\n"), "{sealed}");
+        assert!(sealed.contains("# sealed=true\n"), "{sealed}");
+        assert!(!sealed.contains("# attempt_state="), "{sealed}");
+    }
+}
+
+/// Registers a query that waits for an attempt report, and reads its live stats so that they are
+/// cached before the case changes them.
+fn register_with_cached_stats(query_id: &str) -> (Arc<QueryCoordinator>, QueryPlanningLease) {
+    let coordinator = QueryCoordinator::new(config());
+    let planning = coordinator
+        .register_with_id_with_attempt_observation(
+            query_id,
+            "select 1",
+            None,
+            RuntimeObservationConfig::bounded(16, 4096),
+        )
+        .unwrap();
+    let stats = live_stats(&coordinator, query_id);
+    assert!(stats.contains("# outcome=running\n"), "{stats}");
+    assert!(stats.contains("# sealed=false\n# attempt_state=running\n"), "{stats}");
+    (coordinator, planning)
+}
+
+fn assert_stopping(coordinator: &QueryCoordinator, query_id: &str, outcome: &str) {
+    let stats = live_stats(coordinator, query_id);
+    assert!(stats.contains(&format!("# outcome={outcome}\n")), "{stats}");
+    assert!(stats.contains("# sealed=false\n# attempt_state=stopping\n"), "{stats}");
+}
+
+#[test]
+fn live_stats_follow_the_outcome_a_drain_records() {
+    let (coordinator, planning) = register_with_cached_stats("drained");
+    let _execution = planning.into_execution().unwrap();
+    coordinator.begin_shutdown(Instant::now());
+    assert_stopping(&coordinator, "drained", "cancelled");
+}
+
+#[test]
+fn live_stats_follow_a_ticket_that_maintenance_expires() {
+    let (coordinator, planning) = register_with_cached_stats("expired-by-maintenance");
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(60);
+    planning.issue_ticket(ticket_payload(now, deadline)).unwrap();
+    live_stats(&coordinator, "expired-by-maintenance");
+    coordinator.maintenance_at(deadline);
+    assert_stopping(&coordinator, "expired-by-maintenance", "dropped");
+}
+
+#[test]
+fn live_stats_follow_a_ticket_that_expires_when_consumed() {
+    let (coordinator, planning) = register_with_cached_stats("expired-at-consume");
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(60);
+    planning.issue_ticket(ticket_payload(now, deadline)).unwrap();
+    live_stats(&coordinator, "expired-at-consume");
+    let error = coordinator.consume_ticket("expired-at-consume", deadline).expect_err("the ticket expired");
+    assert_eq!(error.kind(), QueryCoordinatorErrorKind::TicketExpired);
+    assert_stopping(&coordinator, "expired-at-consume", "dropped");
+}
+
+#[test]
+fn live_stats_drop_the_attempt_state_of_a_rejected_attempt_start() {
+    let (coordinator, _planning) = register_with_cached_stats("rejected-start");
+    coordinator.allow_missing_attempt_report("rejected-start");
+    let stats = live_stats(&coordinator, "rejected-start");
+    assert!(!stats.contains("# attempt_state="), "{stats}");
+}
+
+/// An attempt report the coordinator cannot retain fails the delivery, also after the statement's
+/// own outcome was recorded while it waited for that report.
+#[test]
+fn attempt_report_delivery_failure_replaces_a_deferred_outcome() {
+    let coordinator = QueryCoordinator::new(config());
+    let mut execution = coordinator
+        .register_with_id_with_attempt_observation(
+            "undelivered-report",
+            "select 1",
+            None,
+            RuntimeObservationConfig::bounded(16, 4096),
+        )
+        .unwrap()
+        .into_execution()
+        .unwrap();
+    execution.defer_finish(QueryTerminal::Succeeded);
+    let status = tonic::Status::internal("report rejected");
+    let error = CapturedError::from_status(&status);
+    execution.finish_attempt_report_delivery_failed("attempt_report_delivery", &status, error, None);
+    let stats = String::from_utf8(coordinator.query_stats("undelivered-report").unwrap().to_vec()).unwrap();
+    assert!(stats.contains("# outcome=failed\n"), "{stats}");
+    assert!(stats.contains("# unavailable_reason=attempt_report_delivery_failed\n"), "{stats}");
 }
 
 #[test]

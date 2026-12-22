@@ -323,6 +323,9 @@ To stop a running statement in Python, request cancellation with
 `cur.adbc_cancel()`. Flight SQL clients can send `CancelQuery` with the
 statement's FlightInfo. A cancellation request can race with completion.
 Check the [attempt outcome](./observability.mdx#query-stats) when available.
+The client gets the `CANCELLED` error at once, but the GPU slot and grant stay
+in use until the current native work ends. Query statistics report
+[`attempt_state=stopping`](./observability.mdx#attempt-state) during that time.
 
 Read or cancel every result stream before returning the connection to a pool.
 

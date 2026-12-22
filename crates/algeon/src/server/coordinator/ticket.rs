@@ -39,12 +39,7 @@ impl QueryCoordinator {
             let ticket = record.ticket.take().expect("ticketed query must own a ticket payload");
             let expired = now >= ticket.deadline;
             if expired {
-                if record.terminal_outcome.is_none() {
-                    let mut terminal = QueryTerminal::Dropped;
-                    Self::apply_terminal_to_capture(record, &mut terminal, now);
-                    record.terminal_outcome = Some(terminal.compact_outcome());
-                    record.terminal = Some(terminal);
-                }
+                Self::record_terminal(record, QueryTerminal::Dropped, now);
                 record.unavailable = Some(RetainedUnavailableReason::TicketExpired);
                 record.phase = QueryPhase::Finalizing;
             } else {
@@ -111,16 +106,19 @@ impl QueryCoordinator {
         Ok(())
     }
 
-    pub(crate) fn set_terminal(&self, key: &QueryKey, mut terminal: QueryTerminal) {
+    /// Records the outcome of a query whose execution lease stays held until the attempt reports.
+    /// Live stats then show the outcome while the attempt still releases its GPU state.
+    pub(crate) fn defer_terminal(&self, key: &QueryKey, terminal: QueryTerminal) {
+        let mut state = self.lock_state();
+        let Ok(record) = Self::record_mut(&mut state, key) else { return };
+        record.terminal_deferred |= Self::record_terminal(record, terminal, Instant::now());
+    }
+
+    pub(crate) fn set_terminal(&self, key: &QueryKey, terminal: QueryTerminal) {
         let should_finalize = {
             let mut state = self.lock_state();
             let Ok(record) = Self::record_mut(&mut state, key) else { return };
-            if record.terminal_outcome.is_none() {
-                Self::apply_terminal_to_capture(record, &mut terminal, Instant::now());
-                record.terminal_outcome = Some(terminal.compact_outcome());
-                record.terminal = Some(terminal);
-                Self::bump_capture_version(record);
-            }
+            Self::record_terminal(record, terminal, Instant::now());
             if record.active_leases > 0 {
                 record.active_leases -= 1;
             }
@@ -140,7 +138,7 @@ impl QueryCoordinator {
     /// This is deliberately distinct from `abandon_attempt_report_delivery`.
     /// There is no sealed report, so there is no delivery failure or canonical
     /// attempt outcome to preserve.
-    pub(crate) fn finish_planning_without_attempt_report(&self, key: &QueryKey, mut terminal: QueryTerminal) {
+    pub(crate) fn finish_planning_without_attempt_report(&self, key: &QueryKey, terminal: QueryTerminal) {
         let should_finalize = {
             let mut state = self.lock_state();
             let Ok(record) = Self::record_mut(&mut state, key) else { return };
@@ -150,12 +148,7 @@ impl QueryCoordinator {
             if record.phase == QueryPhase::Planning {
                 record.requires_attempt_report = false;
             }
-            if record.terminal_outcome.is_none() {
-                Self::apply_terminal_to_capture(record, &mut terminal, Instant::now());
-                record.terminal_outcome = Some(terminal.compact_outcome());
-                record.terminal = Some(terminal);
-                Self::bump_capture_version(record);
-            }
+            Self::record_terminal(record, terminal, Instant::now());
             if record.active_leases > 0 {
                 record.active_leases -= 1;
             }
@@ -330,12 +323,9 @@ impl QueryExecutionLease {
         self.finish(QueryTerminal::Succeeded);
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_failed(&mut self, stage: &'static str, error: CapturedError) {
         self.finish(QueryTerminal::failed(stage, error));
-    }
-
-    pub(crate) fn finish_cancelled(&mut self, stage: &'static str, error: CapturedError) {
-        self.finish(QueryTerminal::Cancelled { stage, error: Arc::new(error) });
     }
 
     pub(crate) fn finish_panicked(&mut self) {
@@ -349,10 +339,13 @@ impl QueryExecutionLease {
     }
 
     pub(crate) fn finish_captured(&mut self, stage: &'static str, status: &tonic::Status, error: CapturedError) {
-        if status.code() == tonic::Code::Cancelled {
-            self.finish_cancelled(stage, error);
-        } else {
-            self.finish_failed(stage, error);
+        self.finish(QueryTerminal::from_status(stage, status, error));
+    }
+
+    /// Records the outcome without releasing the lease.
+    pub(crate) fn defer_finish(&self, terminal: QueryTerminal) {
+        if let Some(coordinator) = self.coordinator.upgrade() {
+            coordinator.defer_terminal(&self.key, terminal);
         }
     }
 

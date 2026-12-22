@@ -210,6 +210,7 @@ pub(super) fn hash_partition_join_side(
     partition_count: usize,
     overrides: Exec<'_>,
 ) -> Result<PartitionedJoinSide> {
+    execution.check_cancellation("query_engine.bounded.join.hash_partition")?;
     let BoundedJoinSideFrame { frame, .. } = input;
     let partitioned =
         match frame.on(overrides).hash_partition_by(keys.iter().map(String::as_str), partition_count).map_err(|error| {
@@ -277,6 +278,7 @@ pub(super) fn split_partitioned_join_side(
     let mut partitions = Vec::with_capacity(partition_count);
     let mut device_bytes = 0u64;
     for partition in 0..partition_count {
+        execution.check_cancellation("query_engine.bounded.join.hash_partition_split")?;
         let start = offsets[partition];
         let len = offsets[partition + 1].saturating_sub(start);
         let partition_frame = frame.on(overrides).slice(start, len).map_err(|error| {

@@ -286,7 +286,7 @@ impl QueryCoordinator {
         };
         let Some(mut composed) =
             compose_terminal_artifact(control, jsonl.clone(), inputs.artifact_max_bytes, |remaining| {
-                captured.to_query_stats_payload(remaining)
+                captured.to_query_stats_payload(None, remaining)
             })
         else {
             return FinalizationOutput::unavailable(
@@ -308,7 +308,7 @@ impl QueryCoordinator {
                 Some(RetainedUnavailableReason::CaptureTruncated),
             );
             let Some(recomposed) = compose_terminal_artifact(control, jsonl, inputs.artifact_max_bytes, |remaining| {
-                captured.to_query_stats_payload(remaining)
+                captured.to_query_stats_payload(None, remaining)
             }) else {
                 return FinalizationOutput::unavailable(
                     inputs.key,

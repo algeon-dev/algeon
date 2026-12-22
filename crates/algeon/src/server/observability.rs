@@ -16,6 +16,7 @@ use tonic::metadata::MetadataMap;
 
 use crate::server::{
     adapter_error::{Error, ErrorCode, ErrorSourceDiagnostics, Facts},
+    coordinator::{LiveQueryState, QueryTerminalOutcome},
     error::{
         ERROR_CODE_METADATA_KEY, ERROR_KIND_METADATA_KEY, ERROR_OPERATION_METADATA_KEY, ERROR_STATUS_METADATA_KEY,
         status_source_diagnostics,
@@ -800,7 +801,9 @@ impl CapturedQuery {
         self.last_touched_at = now;
     }
 
-    pub(super) fn to_query_stats_payload(&self, max_bytes: usize) -> QueryStatsPayload {
+    /// Renders the stats of one query. `live` is the coordinator's state of a query whose stats
+    /// are not sealed.
+    pub(super) fn to_query_stats_payload(&self, live: Option<LiveQueryState>, max_bytes: usize) -> QueryStatsPayload {
         let loss_metadata_bytes =
             self.capture.losses.keys().map(|kind| kind.as_str().len().saturating_add(48)).sum::<usize>();
         let trailer_reserve = loss_metadata_bytes.saturating_add(512).min(max_bytes);
@@ -815,6 +818,7 @@ impl CapturedQuery {
             .attempt_report
             .as_ref()
             .map(|report| report.sealed_projection().labels().outcome)
+            .or_else(|| live?.terminal.map(QueryTerminalOutcome::stats_outcome))
             .unwrap_or(delivery_outcome);
         let _ = writeln!(output, "# outcome={outcome}");
         // A Flight coordinator may report how response delivery ended, but it
@@ -824,6 +828,9 @@ impl CapturedQuery {
             let _ = writeln!(output, "# delivery_outcome={delivery_outcome}");
         }
         let _ = writeln!(output, "# sealed={}", self.sealed);
+        if let Some(attempt) = live.and_then(|live| live.attempt) {
+            let _ = writeln!(output, "# attempt_state={}", attempt.as_str());
+        }
         let _ = writeln!(
             output,
             "# elapsed_ms={}",
@@ -1452,7 +1459,7 @@ mod tests {
             .to_string();
         let captured = CapturedQuery::new("query-redacted".to_string(), sql, None, now, 4096, 64);
 
-        let payload = String::from_utf8(captured.to_query_stats_payload(4096).bytes.to_vec()).unwrap();
+        let payload = String::from_utf8(captured.to_query_stats_payload(None, 4096).bytes.to_vec()).unwrap();
         assert!(!payload.contains("super-secret"), "{payload}");
         assert!(payload.contains("'aws.secret_access_key' '***'"), "{payload}");
     }
@@ -1468,7 +1475,7 @@ mod tests {
                 .to_string(),
         );
 
-        let payload = String::from_utf8(captured.to_query_stats_payload(4096).bytes.to_vec()).unwrap();
+        let payload = String::from_utf8(captured.to_query_stats_payload(None, 4096).bytes.to_vec()).unwrap();
         assert!(!payload.contains("super-secret"), "{payload}");
         assert!(payload.contains("'aws.secret_access_key' '***'"), "{payload}");
     }
@@ -1496,7 +1503,7 @@ mod tests {
         captured.set_attempt_report(Arc::new(cancelled_attempt_report()), None);
         captured.seal(now);
 
-        let payload = String::from_utf8(captured.to_query_stats_payload(4096).bytes.to_vec()).unwrap();
+        let payload = String::from_utf8(captured.to_query_stats_payload(None, 4096).bytes.to_vec()).unwrap();
         assert!(payload.contains("# outcome=cancelled\n"), "{payload}");
         assert!(payload.contains("# delivery_outcome=failed\n"), "{payload}");
         assert!(payload.contains("# attempt_disposition=native\n"), "{payload}");
@@ -1549,7 +1556,7 @@ mod tests {
             64,
         );
         captured.install_planning(rendered);
-        let payload = String::from_utf8(captured.to_query_stats_payload(16_384).bytes.to_vec()).unwrap();
+        let payload = String::from_utf8(captured.to_query_stats_payload(None, 16_384).bytes.to_vec()).unwrap();
 
         assert!(payload.contains("\n[physical_plan]\nAlgeonNativeExec:"), "{payload}");
         assert!(payload.contains("\n  Sink: mode=deferred_host_arrow\n    n0 LocalParquetSource:"), "{payload}");

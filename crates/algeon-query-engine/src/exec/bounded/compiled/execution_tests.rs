@@ -114,6 +114,7 @@ pub(in crate::exec::bounded) mod fixtures_parquet;
 #[expect(dead_code, reason = "fixture constructors cover more plan shapes than these cases use")]
 mod fixtures_plans;
 mod gpu_execution;
+mod join_cancellation;
 mod lane_execution;
 #[path = "../../../../tests/support/remaining_topologies.rs"]
 // Shared with the CPU contract target; these cases call three constructors.
