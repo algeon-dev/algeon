@@ -95,6 +95,15 @@ pub(crate) struct UploadedNativeChildren {
     pub(crate) host_to_device_uploads: Vec<HostToDeviceUpload>,
 }
 
+impl UploadedNativeChildren {
+    /// Puts a child that ran separately back at its position `index`.
+    pub(crate) fn insert(&mut self, index: usize, child: Self) {
+        self.inputs.extend(child.inputs);
+        self.bindings.splice(index..index, child.bindings);
+        self.host_to_device_uploads.extend(child.host_to_device_uploads);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HostToDeviceUpload {
     pub(crate) rows: u64,
@@ -165,6 +174,16 @@ pub(crate) async fn stage_native_children(
 }
 
 impl StagedNativeChildren {
+    /// Takes the unexecuted producer child at `index` out of the staged set,
+    /// so that its caller can run it after the other children or not at all.
+    /// Returns `None` for a child that was staged on the host.
+    pub(crate) fn split_producer(&mut self, index: usize) -> Option<Self> {
+        if !matches!(self.children.get(index), Some(StagedNativeChild::Producer { .. })) {
+            return None;
+        }
+        Some(Self { children: vec![self.children.remove(index)], reservation: self.reservation.new_empty() })
+    }
+
     pub(crate) async fn upload(
         self,
         context: &ExecutionContext,

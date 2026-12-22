@@ -70,7 +70,7 @@ pub use metrics::{
     NativeDynamicFilterPostDecodeReductionStage, NativeDynamicFilterRuntimeMetricRow,
     NativeDynamicFilterWorkAvoidanceStatus, NativeGraphRuntimeMetricRow, NativeJoinStrategyMetricRow,
     NativeLakehouseCacheFillEventMetricRow, NativePlanTaskMappingMetricRow, NativeSourceReadRuntimeMetricRow,
-    NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow,
+    NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow, NativeVectorIndexCacheMetricRow,
 };
 pub use reports::{
     NativeDataFusionExecutionReport, NativeDataFusionExecutionTsvTemplate, NativeDataFusionPlanningReport,

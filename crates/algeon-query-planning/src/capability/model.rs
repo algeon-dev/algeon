@@ -395,6 +395,7 @@ impl VectorInputRole {
                 | VectorAlgorithmParams::Cagra(_),
                 1,
             ) => Self::Queries,
+            (VectorAlgorithmParams::ResidentIndexSearch(_), _) => Self::Queries,
             (VectorAlgorithmParams::PairwiseDistance(_), 0) => Self::X,
             (VectorAlgorithmParams::PairwiseDistance(_), 1) => Self::Y,
             (VectorAlgorithmParams::TopK(_), 0) => Self::Input,

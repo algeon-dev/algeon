@@ -28,7 +28,7 @@ use super::{
     CandidateOutcomeKind, FinalPlanDisposition, NATIVE_DATAFUSION_EXECUTION_TSV_HEADER,
     NativeDataFusionExecutionMetrics, NativeDataFusionExecutionReport, NativeDataFusionExecutionWorkloadItem,
     NativeDataFusionPlanningReport, NativeDataFusionPlanningWorkloadItem, NativeDataFusionRuntime,
-    NativeDataFusionRuntimeOutcome, NativeDynamicFilterRuntimeMetricRow,
+    NativeDataFusionRuntimeOutcome, NativeDynamicFilterRuntimeMetricRow, NativeVectorIndexCacheMetricRow,
 };
 use crate::{
     capability::CapabilityReason,
@@ -98,6 +98,13 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     assert_eq!(row.metrics.graph_runtime_rows[0].algorithm_metadata, "converged=true,iterations=12");
     assert_eq!(row.metrics.graph_runtime_rows[0].output_device_bytes, Some(320));
     assert_eq!(row.metrics.graph_runtime_rows[0].graph_peak_bytes, Some(2048));
+    assert_eq!(
+        row.metrics.vector_index_cache_rows,
+        [NativeVectorIndexCacheMetricRow {
+            outcome: "bypass".to_string(),
+            bypass_reason: Some("filtered_input".to_string()),
+        }]
+    );
     assert_eq!(row.metrics.task_operator_rows.len(), 1);
     assert_eq!(row.metrics.task_operator_rows[0].operator_kind, "source_read");
     assert_eq!(row.metrics.task_operator_rows[0].task_count, 3);
@@ -197,7 +204,7 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     assert_eq!(row.metrics.join_strategy_rows[0].build_key_uniqueness_probe_status.as_deref(), Some("measured"));
     assert_eq!(row.metrics.join_strategy_rows[0].build_key_uniqueness_probe_error_code, None);
     let text = report.to_tsv();
-    assert_eq!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.split('\t').count(), 104);
+    assert_eq!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.split('\t').count(), 105);
     assert!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.starts_with("query_id\t"));
     assert!(text.contains("\nq01\t"));
     assert!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.contains(
@@ -208,8 +215,12 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
             .contains("\tcapability_decision_rows\tcapability_compiled_graphs\tpost_native_plan_root\t")
     );
     assert!(text.starts_with(&format!("{NATIVE_DATAFUSION_EXECUTION_TSV_HEADER}\n")));
+    assert!(text.contains("\toutcome=bypass,bypass_reason=filtered_input\t"));
     assert!(text.contains(&format!("{NATIVE_DATAFUSION_EXECUTION_TSV_HEADER}\n")));
-    assert!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.contains("\tgraph_runtime_rows\ttask_operator_rows\t"));
+    assert!(
+        NATIVE_DATAFUSION_EXECUTION_TSV_HEADER
+            .contains("\tgraph_runtime_rows\tvector_index_cache_rows\ttask_operator_rows\t")
+    );
     assert!(
         NATIVE_DATAFUSION_EXECUTION_TSV_HEADER
             .contains("\tdynamic_filter_produced_count\tdynamic_filter_skipped_count\tdynamic_filter_applied_count\t")
@@ -1267,6 +1278,12 @@ fn native_execution_metrics_set() -> MetricsSet {
         .with_new_label("host_to_device_uploads", "0")
         .with_new_label("device_to_host_materializations", "0")
         .global_counter("native_graph_runtime_rows")
+        .add(1);
+    MetricBuilder::new(&metrics)
+        .with_type(MetricType::Summary)
+        .with_new_label("outcome", "bypass")
+        .with_new_label("bypass_reason", "filtered_input")
+        .global_counter("native_vector_index_cache_rows")
         .add(1);
     MetricBuilder::new(&metrics)
         .with_type(MetricType::Summary)

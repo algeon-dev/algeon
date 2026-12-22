@@ -31,7 +31,7 @@ use super::{
         AttemptBatchStore, CacheFillByteBudget, GpuExecutionPool, LakehouseCacheFillConfig, MemoryGrant,
         ServiceStreamPool, SourceSchedulerPolicy, StreamLease,
         attempt_domain::{AttemptAllocationDomain, AttemptStreamProviderRoute},
-        cache::local_parquet::GpuLocalParquetSourceCache,
+        cache::{local_parquet::GpuLocalParquetSourceCache, resident_vector_index::GpuResidentVectorIndexCache},
         cache_fill::CacheFillConcurrencyGate,
         io_lifecycle::IoLifecycle,
         object_store::SourceObjectStoreRegistry,
@@ -62,6 +62,7 @@ pub(in crate::runtime) struct DeviceRuntime {
     pub(in crate::runtime) resident_source_cache: Option<GpuLocalParquetSourceCache>,
     #[cfg(feature = "cugraph")]
     pub(in crate::runtime) resident_graph_cache: Option<GpuResidentGraphCache>,
+    pub(in crate::runtime) resident_vector_index_cache: Option<GpuResidentVectorIndexCache>,
     pub(in crate::runtime) lakehouse_cache_fill_config: LakehouseCacheFillConfig,
     /// Service-wide byte budget for complete-object lakehouse cache fills.
     pub(in crate::runtime) lakehouse_cache_fill_budget: CacheFillByteBudget,

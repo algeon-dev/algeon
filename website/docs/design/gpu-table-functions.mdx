@@ -76,15 +76,80 @@ can take the device out of service.
   algorithm requires. Prediction keeps the model and input matrix alive
   through the last read.
 
-Both can hand compatible output buffers to cuDF directly. SQL vector indexes
-and models fitted by a function last only for that execution.
+Both can hand compatible output buffers to cuDF directly. Models fitted by a
+function last only for that execution. A vector index can
+[outlive it](#vector-index-reuse).
 
 ## What counts toward the memory limit? {/* #resident-results-and-the-query-memory-cap */}
 
 Input matrices, temporary storage and results share the query's
 [GPU grant](./memory-and-query-lifetime.mdx#device-profiles-and-grants) with the surrounding
-SQL. A [cached graph](../cugraph/overview.mdx#reuse-in-bounded-servers)
-has a separate charge. Running PageRank on it still uses the query's budget.
+SQL. A [cached graph](../cugraph/overview.mdx#reuse-in-bounded-servers) or
+vector index has a separate charge. Running PageRank on the graph or searching
+the index still uses the query's budget. The build of a cached index is charged
+to the cache.
+
+## When is a vector index reused? {/* #vector-index-reuse */}
+
+`cuvs_cagra`, `cuvs_ivf_flat` and `cuvs_ivf_pq` build an index before they
+search. With a GPU cache, a later query searches the retained index. It doesn't
+scan, pack or upload the dataset.
+
+**Index reuse is off by default.** Set `cache_cap_bytes` on the
+[device profile](../reference/server-configuration.mdx#vector-index-cache-size)
+to turn it on.
+
+The dataset can be one Parquet or Iceberg table, or a `UNION ALL` of several,
+without a `WHERE`. Two calls share an index when all of these match:
+
+- the Parquet files of the dataset, by identity and size, with their selected
+  row groups and deleted rows. The identity is the modification time of a
+  local file and the ETag or version of an object, also for Iceberg data files;
+- the ID column, the vector columns and their types;
+- the metric and every option that shapes the index, such as `graph_degree`
+  or `n_lists`;
+- the cuVS version.
+
+`k` and search options such as `itopk_size` and `n_probes` aren't part of the
+key. A bound statement parameter counts like the same literal value, so a
+prepared search finds the index too. Changing a data file changes the key. The old index leaves the cache when
+another entry needs its space.
+
+A table over a directory or object prefix keeps the file list of its first
+query. After you add or rewrite files there, run `CREATE OR REPLACE EXTERNAL
+TABLE` again. Tables over one file and Iceberg tables need no such step.
+
+Queries search one index at the same time. When several queries need the same
+missing index, one builds it and the others wait. If that query fails or is
+cancelled, one of the waiting queries builds instead.
+
+`EXPLAIN` shows `index_cache=eligible` or `index_cache=bypass(<reason>)` on
+`CuvsAlgoExec`. `eligible` describes the plan only. The state of the device
+cache is known after admission, so its four reasons, last in the table, appear
+only after execution. `vector_index_cache_rows` in the
+[query statistics](../integration/observability.mdx#query-stats) then shows
+`hit`, `built` or `bypass` with its reason.
+
+| Bypass reason | Cause |
+| --- | --- |
+| `host_staged_input` | DataFusion reads or computes the dataset, as in `functions_only` mode. |
+| `non_parquet_source` | The dataset isn't read directly from Parquet. Tables in memory and results of other GPU functions are examples. |
+| `filtered_input` | A `WHERE` selects part of the dataset. |
+| `transformed_input` | A join, aggregate, sort or limit changes the dataset rows. Iceberg equality deletes are applied with a join. |
+| `computed_column` | An ID or vector column is an expression. |
+| `unstable_source_identity` | A file has no identity that changes with its content. An object with a weak ETag (`W/"..."`) is an example. |
+| `cache_disabled` | The device has no GPU cache. |
+| `entry_larger_than_cache_share` | The index, or the memory its build needs, exceeds `cache_cap_bytes`. |
+| `cache_share_in_use` | Entries in use and other builds leave too little of the cache. |
+| `build_exceeded_reservation` | The build needed more cache memory than its estimate. The next build of the same index reserves twice as much. |
+
+When several reasons apply, `EXPLAIN` shows the one nearest to the function.
+A bypassed query builds its own index and frees it at the end.
+
+The first CAGRA build and the first batched search on a machine also compile
+GPU kernels, about 3 s each. In a container,
+[keep the compiled kernels](../build/docker.md#gpu-kernel-cache) so that a
+restart doesn't repeat it.
 
 ## Does a repeated call run twice? {/* #one-evaluation-per-invocation */}
 

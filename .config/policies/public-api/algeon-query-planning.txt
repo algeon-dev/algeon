@@ -2531,8 +2531,10 @@ pub query_planning::plan::VectorAlgorithmParams::IvfPq(query_planning::plan::Vec
 pub query_planning::plan::VectorAlgorithmParams::KMeans(query_planning::plan::VectorKMeansParams)
 pub query_planning::plan::VectorAlgorithmParams::PairwiseDistance(query_planning::plan::VectorPairwiseDistanceParams)
 pub query_planning::plan::VectorAlgorithmParams::Pca(query_planning::plan::VectorPcaParams)
+pub query_planning::plan::VectorAlgorithmParams::ResidentIndexSearch(query_planning::plan::VectorResidentIndexSearchParams)
 pub query_planning::plan::VectorAlgorithmParams::TopK(query_planning::plan::VectorTopKParams)
 impl query_planning::plan::VectorAlgorithmParams
+pub const fn query_planning::plan::VectorAlgorithmParams::index_dataset(&self) -> core::option::Option<&query_planning::plan::VectorRelationBinding>
 pub fn query_planning::plan::VectorAlgorithmParams::relation_bindings(&self) -> alloc::boxed::Box<(dyn core::iter::traits::iterator::Iterator<Item = &query_planning::plan::VectorRelationBinding> + '_)>
 pub const fn query_planning::plan::VectorAlgorithmParams::supports_algorithm(&self, query_planning::plan::VectorAlgorithm) -> bool
 pub enum query_planning::plan::VectorCagraBuildAlgo
@@ -2564,6 +2566,35 @@ pub query_planning::plan::VectorElementType::UInt8
 impl query_planning::plan::VectorElementType
 pub const fn query_planning::plan::VectorElementType::as_str(self) -> &'static str
 pub fn query_planning::plan::VectorElementType::from_data_type(&arrow_schema::datatype::DataType) -> core::option::Option<Self>
+pub enum query_planning::plan::VectorIndexCacheBypass
+pub query_planning::plan::VectorIndexCacheBypass::BuildExceededReservation
+pub query_planning::plan::VectorIndexCacheBypass::CacheDisabled
+pub query_planning::plan::VectorIndexCacheBypass::CacheShareInUse
+pub query_planning::plan::VectorIndexCacheBypass::ComputedColumn
+pub query_planning::plan::VectorIndexCacheBypass::EntryLargerThanCacheShare
+pub query_planning::plan::VectorIndexCacheBypass::FilteredInput
+pub query_planning::plan::VectorIndexCacheBypass::HostStagedInput
+pub query_planning::plan::VectorIndexCacheBypass::NonParquetSource
+pub query_planning::plan::VectorIndexCacheBypass::TransformedInput
+pub query_planning::plan::VectorIndexCacheBypass::UnstableSourceIdentity
+impl query_planning::plan::VectorIndexCacheBypass
+pub const fn query_planning::plan::VectorIndexCacheBypass::as_str(self) -> &'static str
+impl core::fmt::Display for query_planning::plan::VectorIndexCacheBypass
+pub fn query_planning::plan::VectorIndexCacheBypass::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum query_planning::plan::VectorIndexSearch
+pub query_planning::plan::VectorIndexSearch::Cagra
+pub query_planning::plan::VectorIndexSearch::Cagra::itopk_size: u32
+pub query_planning::plan::VectorIndexSearch::Cagra::max_iterations: u32
+pub query_planning::plan::VectorIndexSearch::Cagra::search_algo: query_planning::plan::VectorCagraSearchAlgo
+pub query_planning::plan::VectorIndexSearch::Cagra::search_width: u32
+pub query_planning::plan::VectorIndexSearch::IvfFlat
+pub query_planning::plan::VectorIndexSearch::IvfFlat::n_probes: u32
+pub query_planning::plan::VectorIndexSearch::IvfPq
+pub query_planning::plan::VectorIndexSearch::IvfPq::n_probes: u32
+impl query_planning::plan::VectorIndexSearch
+pub const fn query_planning::plan::VectorIndexSearch::cagra(&query_planning::plan::VectorCagraParams) -> Self
+pub const fn query_planning::plan::VectorIndexSearch::ivf_flat(&query_planning::plan::VectorIvfFlatParams) -> Self
+pub const fn query_planning::plan::VectorIndexSearch::ivf_pq(&query_planning::plan::VectorIvfPqParams) -> Self
 pub enum query_planning::plan::VectorIvfPqCodebookKind
 pub query_planning::plan::VectorIvfPqCodebookKind::PerCluster
 pub query_planning::plan::VectorIvfPqCodebookKind::PerSubspace
@@ -2920,7 +2951,7 @@ impl query_planning::plan::GraphPredicateInput
 pub fn query_planning::plan::GraphPredicateInput::new(usize, impl core::convert::Into<alloc::string::String>) -> Self
 pub struct query_planning::plan::GraphResidencyDescriptor
 pub query_planning::plan::GraphResidencyDescriptor::edge_id_data_type: core::option::Option<arrow_schema::datatype::DataType>
-pub query_planning::plan::GraphResidencyDescriptor::source_fingerprint: query_planning::plan::GraphSourceFingerprint
+pub query_planning::plan::GraphResidencyDescriptor::source_fingerprint: query_planning::plan::SourceRowsetFingerprint
 pub query_planning::plan::GraphResidencyDescriptor::vertex_data_type: arrow_schema::datatype::DataType
 pub query_planning::plan::GraphResidencyDescriptor::weight_data_type: core::option::Option<arrow_schema::datatype::DataType>
 impl query_planning::plan::GraphResidencyDescriptor
@@ -2935,11 +2966,6 @@ impl query_planning::plan::GraphSimilarityParams
 pub fn query_planning::plan::GraphSimilarityParams::new(query_planning::plan::GraphVertexPairInput) -> Self
 impl core::default::Default for query_planning::plan::GraphSimilarityParams
 pub fn query_planning::plan::GraphSimilarityParams::default() -> Self
-pub struct query_planning::plan::GraphSourceFingerprint
-impl query_planning::plan::GraphSourceFingerprint
-pub fn query_planning::plan::GraphSourceFingerprint::as_str(&self) -> &str
-impl core::fmt::Debug for query_planning::plan::GraphSourceFingerprint
-pub fn query_planning::plan::GraphSourceFingerprint::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct query_planning::plan::GraphSpectralClusteringParams
 pub query_planning::plan::GraphSpectralClusteringParams::n_clusters: u32
 pub query_planning::plan::GraphSpectralClusteringParams::n_eigenvectors: u32
@@ -3214,6 +3240,9 @@ pub fn query_planning::plan::QueryPlanBuilder::set_advisory_output(&mut self, qu
 pub struct query_planning::plan::ResidentGraphKey
 pub query_planning::plan::ResidentGraphKey::orientation: query_planning::plan::GraphResidencyOrientation
 pub query_planning::plan::ResidentGraphKey::weight_column: core::option::Option<alloc::string::String>
+pub struct query_planning::plan::ResidentVectorIndexKey
+impl query_planning::plan::ResidentVectorIndexKey
+pub fn query_planning::plan::ResidentVectorIndexKey::new(query_planning::plan::SourceRowsetFingerprint, &query_planning::plan::VectorAlgorithmParams, (u16, u16, u16)) -> core::option::Option<Self>
 pub struct query_planning::plan::SchemaFingerprint(_)
 impl query_planning::plan::SchemaFingerprint
 pub fn query_planning::plan::SchemaFingerprint::of(&arrow_schema::schema::Schema) -> Self
@@ -3224,6 +3253,11 @@ pub fn query_planning::plan::SchemaFingerprint::fmt(&self, &mut core::fmt::Forma
 pub struct query_planning::plan::SortNode
 pub query_planning::plan::SortNode::input: query_planning::plan::NodeId
 pub query_planning::plan::SortNode::spec: query_planning::expr::SortSpec
+pub struct query_planning::plan::SourceRowsetFingerprint
+impl query_planning::plan::SourceRowsetFingerprint
+pub fn query_planning::plan::SourceRowsetFingerprint::as_str(&self) -> &str
+impl core::fmt::Debug for query_planning::plan::SourceRowsetFingerprint
+pub fn query_planning::plan::SourceRowsetFingerprint::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct query_planning::plan::UnionNode
 pub query_planning::plan::UnionNode::inputs: alloc::vec::Vec<query_planning::plan::NodeId>
 pub struct query_planning::plan::UnnestNode
@@ -3321,6 +3355,15 @@ pub query_planning::plan::VectorRelationBinding::vector: query_planning::plan::D
 impl query_planning::plan::VectorRelationBinding
 pub fn query_planning::plan::VectorRelationBinding::new(usize, query_planning::plan::VectorRowIdBinding, impl core::iter::traits::collect::IntoIterator<Item = impl core::convert::Into<alloc::string::String>>) -> Self
 pub fn query_planning::plan::VectorRelationBinding::new_vector_column(usize, query_planning::plan::VectorRowIdBinding, impl core::convert::Into<alloc::string::String>) -> Self
+pub struct query_planning::plan::VectorResidentIndexSearchParams
+pub query_planning::plan::VectorResidentIndexSearchParams::k: usize
+pub query_planning::plan::VectorResidentIndexSearchParams::metric: query_planning::plan::VectorDistanceMetric
+pub query_planning::plan::VectorResidentIndexSearchParams::neighbor_id_type: arrow_schema::datatype::DataType
+pub query_planning::plan::VectorResidentIndexSearchParams::queries: query_planning::plan::VectorRelationBinding
+pub query_planning::plan::VectorResidentIndexSearchParams::search: query_planning::plan::VectorIndexSearch
+impl query_planning::plan::VectorResidentIndexSearchParams
+pub const fn query_planning::plan::VectorResidentIndexSearchParams::algorithm(&self) -> query_planning::plan::VectorAlgorithm
+pub fn query_planning::plan::VectorResidentIndexSearchParams::from_params(&query_planning::plan::VectorAlgorithmParams, arrow_schema::datatype::DataType) -> core::option::Option<Self>
 pub struct query_planning::plan::VectorTopKParams
 pub query_planning::plan::VectorTopKParams::input: query_planning::plan::VectorRelationBinding
 pub query_planning::plan::VectorTopKParams::k: usize
@@ -3371,6 +3414,7 @@ pub fn query_planning::plan::native_plan_cost_decision(&query_planning::plan::Qu
 pub fn query_planning::plan::planned_resident_graph_key(&query_planning::plan::GraphResidencyDescriptor, &query_planning::plan::GraphAlgorithmSpec) -> core::option::Option<query_planning::plan::ResidentGraphKey>
 pub fn query_planning::plan::quoted_alternatives(&[&str]) -> alloc::string::String
 pub fn query_planning::plan::stable_graph_result_schema(query_planning::plan::GraphAlgorithm) -> arrow_schema::schema::SchemaRef
+pub fn query_planning::plan::vector_dataset_fingerprint<'a>(&'a query_planning::plan::QueryPlan, &query_planning::plan::VectorRelationBinding, impl core::ops::function::Fn(&str) -> core::option::Option<&'a query_planning::plan::QueryPlan>) -> core::result::Result<query_planning::plan::SourceRowsetFingerprint, query_planning::plan::VectorIndexCacheBypass>
 pub fn query_planning::plan::vector_kmeans_output_schema(arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef
 pub fn query_planning::plan::vector_knn_output_schema(arrow_schema::datatype::DataType, arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef
 pub fn query_planning::plan::vector_pairwise_distance_output_schema(arrow_schema::datatype::DataType, arrow_schema::datatype::DataType, arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef

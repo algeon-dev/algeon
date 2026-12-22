@@ -51,6 +51,12 @@ pub(crate) trait GpuResidentProducer: Send + Sync {
         Ok(None)
     }
 
+    /// Scope of the retained-index search that replaces this producer's plan
+    /// on an index cache hit, or `None` when no index of it can be retained.
+    fn resident_index_search_scope(&self) -> Option<PlanFingerprint> {
+        None
+    }
+
     /// Capability evidence for this producer's output.
     ///
     /// Composed admission aggregates it with the consumer's evidence and binds

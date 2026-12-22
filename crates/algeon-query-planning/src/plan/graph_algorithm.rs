@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType as ArrowDataType;
 
-use super::{Expr, Field, NodeId, PlanNode, ProjectionNode, QueryPlan, Schema, SchemaRef};
+use super::{Field, NodeId, PlanNode, QueryPlan, Schema, SchemaRef};
 
 mod centrality;
 mod community;
@@ -39,7 +39,7 @@ pub use layout::{
     GraphLayoutRequirement,
 };
 pub use residency::{
-    GraphResidencyDescriptor, GraphResidencyOrientation, GraphResidencyPlanAnalysis, GraphSourceFingerprint,
+    GraphResidencyDescriptor, GraphResidencyOrientation, GraphResidencyPlanAnalysis,
     GraphSourceFingerprintBypassReason, ResidentGraphKey, edge_plan_has_simple_directed_edge_topology,
     graph_residency_descriptor_for_edge_plan, graph_residency_descriptor_for_local_parquet_source,
 };

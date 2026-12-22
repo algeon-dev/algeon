@@ -4104,6 +4104,7 @@ pub fn cudf::BudgetedExecutionOutcome<T>::value(&self) -> &T
 pub struct cudf::runtime::CacheAllocationDomain
 impl cudf::CacheAllocationDomain
 pub fn cudf::CacheAllocationDomain::allocation_scope(&self) -> cudf::core::error::Result<cudf::CacheAllocationScope>
+pub fn cudf::CacheAllocationDomain::allocation_scope_with_limit(&self, u64) -> cudf::core::error::Result<cudf::CacheAllocationScope>
 pub fn cudf::CacheAllocationDomain::capacity_bytes(&self) -> u64
 pub fn cudf::CacheAllocationDomain::device(&self) -> cudf::runtime::device::DeviceId
 pub fn cudf::CacheAllocationDomain::id(&self) -> cudf::CacheAllocationDomainId
@@ -5086,6 +5087,7 @@ pub fn cudf::BudgetedExecutionOutcome<T>::value(&self) -> &T
 pub struct cudf::CacheAllocationDomain
 impl cudf::CacheAllocationDomain
 pub fn cudf::CacheAllocationDomain::allocation_scope(&self) -> cudf::core::error::Result<cudf::CacheAllocationScope>
+pub fn cudf::CacheAllocationDomain::allocation_scope_with_limit(&self, u64) -> cudf::core::error::Result<cudf::CacheAllocationScope>
 pub fn cudf::CacheAllocationDomain::capacity_bytes(&self) -> u64
 pub fn cudf::CacheAllocationDomain::device(&self) -> cudf::runtime::device::DeviceId
 pub fn cudf::CacheAllocationDomain::id(&self) -> cudf::CacheAllocationDomainId

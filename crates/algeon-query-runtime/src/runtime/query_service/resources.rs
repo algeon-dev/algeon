@@ -10,7 +10,7 @@ use crate::runtime::{
     GpuExecutionPool, GpuExecutionQueryTracker,
     cache::{
         CacheSourceEventSnapshot, DeviceCacheAllocationFactory, DeviceCacheReport,
-        local_parquet::GpuLocalParquetSourceCache,
+        local_parquet::GpuLocalParquetSourceCache, resident_vector_index::GpuResidentVectorIndexCache,
     },
     context::DeviceRuntime,
 };
@@ -32,6 +32,7 @@ struct DeviceResidentCache {
     source: GpuLocalParquetSourceCache,
     #[cfg(feature = "cugraph")]
     graph: GpuResidentGraphCache,
+    vector_index: GpuResidentVectorIndexCache,
     // Declare this last: every cache lease and cached allocation must be
     // destroyed before the domain owner becomes droppable. The factory is
     // retained only to keep the one physical cuDF allocation domain for the
@@ -49,12 +50,14 @@ impl DeviceResidentCaches {
             let source = allocation_factory.source_cache()?;
             #[cfg(feature = "cugraph")]
             let graph = allocation_factory.graph_cache()?;
+            let vector_index = allocation_factory.vector_index_cache()?;
             let previous = installed.insert(
                 context.device().ordinal(),
                 DeviceResidentCache {
                     source,
                     #[cfg(feature = "cugraph")]
                     graph,
+                    vector_index,
                     allocation_factory,
                 },
             );
@@ -72,8 +75,12 @@ impl DeviceResidentCaches {
         self.devices.get(&device_ordinal).map(|cache| cache.graph.clone())
     }
 
+    pub(super) fn vector_index_for_device(&self, device_ordinal: usize) -> Option<GpuResidentVectorIndexCache> {
+        self.devices.get(&device_ordinal).map(|cache| cache.vector_index.clone())
+    }
+
     /// Samples each enabled device's one physical cache allocator alongside
-    /// activity observed from its two subdomains.  Logical resident bytes stay
+    /// activity observed from its subdomains.  Logical resident bytes stay
     /// in `DeviceLedgerReport`; this is the independent physical comparison
     /// surface used by service operators and cache qualification tools.
     pub(super) fn reports(&self) -> Result<Vec<DeviceCacheReport>> {
@@ -86,6 +93,7 @@ impl DeviceResidentCaches {
                 {
                     report.graph = cache.graph.activity()?;
                 }
+                report.vector_index = cache.vector_index.activity()?;
                 Ok(report)
             })
             .collect()
@@ -107,17 +115,23 @@ impl DeviceResidentCaches {
         Ok(events)
     }
 
-    pub(super) fn close_and_drain_until(&self, _deadline: Instant) -> Result<()> {
-        // Close every graph cache before draining any, so a drain on one
-        // device does not wait while another device still accepts new
-        // resident graphs. Each source cache closes and drains in one call.
+    pub(super) fn close_and_drain_until(&self, deadline: Instant) -> Result<()> {
+        // Close every graph and index cache before draining any, so a drain on
+        // one device does not wait while another device still accepts new
+        // entries. Each source cache closes and drains in one call.
         #[cfg(feature = "cugraph")]
         for cache in self.devices.values() {
             cache.graph.close()?;
         }
+        for cache in self.devices.values() {
+            cache.vector_index.close()?;
+        }
         #[cfg(feature = "cugraph")]
         for cache in self.devices.values() {
-            cache.graph.close_and_drain_until(_deadline)?;
+            cache.graph.close_and_drain_until(deadline)?;
+        }
+        for cache in self.devices.values() {
+            cache.vector_index.close_and_drain_until(deadline)?;
         }
         for cache in self.devices.values() {
             cache.source.close_and_drain()?;

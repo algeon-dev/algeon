@@ -14,7 +14,7 @@ use super::{
     NativeAggregateStrategyMetricRow, NativeDataFusionExecutionRow, NativeDynamicFilterRuntimeMetricRow,
     NativeGraphRuntimeMetricRow, NativeJoinDiagnosticSummary, NativeJoinStrategyMetricRow,
     NativeLakehouseCacheFillEventMetricRow, NativeSourceDiagnosticSummary, NativeSourceReadRuntimeMetricRow,
-    NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow, WorkloadDatasetMetadata,
+    NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow, NativeVectorIndexCacheMetricRow, WorkloadDatasetMetadata,
     metrics::NativePlanTaskMappingMetricRow,
 };
 use crate::planner::NativeCapabilityCompiledGraphDiagnostics;
@@ -198,6 +198,10 @@ pub(super) fn format_graph_runtime_rows(rows: &[NativeGraphRuntimeMetricRow]) ->
     format_stable_nested_metric_rows(rows, NativeGraphRuntimeMetricRow::to_stable_kv_row)
 }
 
+pub(super) fn format_vector_index_cache_rows(rows: &[NativeVectorIndexCacheMetricRow]) -> String {
+    format_stable_nested_metric_rows(rows, NativeVectorIndexCacheMetricRow::to_stable_kv_row)
+}
+
 pub(super) fn format_task_operator_rows(rows: &[NativeTaskOperatorMetricRow]) -> String {
     format_stable_nested_metric_rows(rows, NativeTaskOperatorMetricRow::to_stable_kv_row)
 }
@@ -325,6 +329,7 @@ mod tests {
     #[test]
     fn nested_metric_row_formatters_escape_delimiters_sort_rows_and_cover_empty_rows() {
         assert_eq!(format_graph_runtime_rows(&[]), "none");
+        assert_eq!(format_vector_index_cache_rows(&[]), "none");
         assert_eq!(format_task_operator_rows(&[]), "none");
         assert_eq!(format_task_runtime_rows(&[]), "none");
         assert_eq!(format_dynamic_filter_runtime_rows(&[]), "none");

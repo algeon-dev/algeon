@@ -361,6 +361,26 @@ pub(crate) fn validate_vector_algorithm_node(
             validate_element_metric(CuvsOperation::Cagra, dataset.element_type, params.metric.as_str(), node_id)?;
             vector_knn_output_schema(queries.id_type, dataset.id_type)
         },
+        VectorAlgorithmParams::ResidentIndexSearch(params) => {
+            let operation = params.operation();
+            if params.k == 0 {
+                return Err(vector_algorithm_error("resident-index search requires k greater than zero")
+                    .with_fact("node_id", node_id)
+                    .with_fact("algorithm", vector.spec.algorithm.as_str())
+                    .with_fact("reason", "zero_k"));
+            }
+            validate_registry_maximum(operation, "k", params.k as u64, node_id)?;
+            let queries = validate_vector_relation_binding(
+                operation,
+                "queries",
+                &params.queries,
+                plan,
+                available_columns_by_node,
+                node_id,
+            )?;
+            validate_element_metric(operation, queries.element_type, params.metric.as_str(), node_id)?;
+            vector_knn_output_schema(queries.id_type, params.neighbor_id_type.clone())
+        },
         VectorAlgorithmParams::PairwiseDistance(params) => {
             let x = validate_vector_relation_binding(
                 CuvsOperation::PairwiseDistance,

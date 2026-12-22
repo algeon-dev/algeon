@@ -14,7 +14,7 @@ use super::{
         TsvRow, format_aggregate_strategy_rows, format_capability_compiled_graphs, format_capability_decision_rows,
         format_dynamic_filter_runtime_rows, format_graph_runtime_rows, format_join_diagnostics,
         format_join_strategy_rows, format_lakehouse_cache_fill_event_snapshot_rows, format_plan_task_mapping_rows,
-        format_source_diagnostics, format_task_operator_rows, format_task_runtime_rows,
+        format_source_diagnostics, format_task_operator_rows, format_task_runtime_rows, format_vector_index_cache_rows,
     },
 };
 use crate::planner::{FinalPlanDisposition, NativeCapabilityCompiledGraphDiagnostics};
@@ -358,6 +358,7 @@ impl TsvRow for NativeDataFusionExecutionRow {
             self.metrics.max_task_observed_peak_bytes.map_or_else(|| "none".to_string(), |value| value.to_string()),
             self.metrics.max_task_retained_bytes.map_or_else(|| "none".to_string(), |value| value.to_string()),
             format_graph_runtime_rows(&self.metrics.graph_runtime_rows),
+            format_vector_index_cache_rows(&self.metrics.vector_index_cache_rows),
             format_task_operator_rows(&self.metrics.task_operator_rows),
             format_task_runtime_rows(&self.metrics.task_runtime_rows),
             self.metrics.dynamic_filter_produced_count.to_string(),
@@ -545,6 +546,7 @@ mod tests {
                 | "max_task_observed_peak_bytes"
                 | "max_task_retained_bytes"
                 | "graph_runtime_rows"
+                | "vector_index_cache_rows"
                 | "task_operator_rows"
                 | "task_runtime_rows"
                 | "plan_task_mapping_rows"
@@ -682,7 +684,7 @@ mod tests {
                 "none\tnone\tAlgeonNativeExec\tnative\t7\t2\tfalse\t100\t1.500\t2\t4096\t",
                 "true\tsucceeded\tnone\t3\t111\t2222\t",
                 "10\t11\t12\t13\t14\t15\t16\t17\t18\t19\t20\t21\t22\t23\t24\t30\t31\t",
-                "none\tnone\tnone\t32\t33\t34\t35\t36\t37\t38\t39\t40\t41\t42\t43\t44\t45\t",
+                "none\tnone\tnone\tnone\t32\t33\t34\t35\t36\t37\t38\t39\t40\t41\t42\t43\t44\t45\t",
                 "mixed_post_decode\tmeasured_source_pruned\tsource_read_pruned\tnone\t",
                 "46\t47\t48\t49\t50\t51\t52\t53\t59\t60\t61\t62\t63\t64\t65\t66\t67\t",
                 "68\t69\t70\t71\t72\t73.000\t2.500\t0.750\t77\t78\t79\t85\t86\t",

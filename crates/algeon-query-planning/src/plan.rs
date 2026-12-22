@@ -29,6 +29,7 @@ mod preference;
 mod refinement;
 mod remap;
 pub mod row_bounds;
+mod rowset_fingerprint;
 mod sink;
 mod uniqueness;
 mod vector_algorithm;
@@ -59,13 +60,12 @@ pub use graph_algorithm::{
     GraphMstParams, GraphOperationDefinition, GraphOutDegreesAllParams, GraphOutputSchemaKind, GraphPageRankParams,
     GraphPageRankPersonalizationInput, GraphPersonalizedPageRankParams, GraphPredicateInput, GraphResidencyDescriptor,
     GraphResidencyOrientation, GraphResidencyPlanAnalysis, GraphSccParams, GraphSimilarityParams,
-    GraphSourceFingerprint, GraphSourceFingerprintBypassReason, GraphSourceVertexRequirement,
-    GraphSpectralClusteringParams, GraphSsspParams, GraphSsspSource, GraphTriangleCountAllParams,
-    GraphVertexIdTypeSupport, GraphVertexPairInput, GraphWccParams, GraphWeightPolicy, ResidentGraphKey,
-    edge_plan_has_simple_directed_edge_topology, graph_residency_descriptor_for_edge_plan,
-    graph_residency_descriptor_for_local_parquet_source, graph_result_schema_for_params,
-    graph_result_schema_for_vertex_type, graph_unreachable_vertex_sentinel, planned_resident_graph_key,
-    stable_graph_result_schema,
+    GraphSourceFingerprintBypassReason, GraphSourceVertexRequirement, GraphSpectralClusteringParams, GraphSsspParams,
+    GraphSsspSource, GraphTriangleCountAllParams, GraphVertexIdTypeSupport, GraphVertexPairInput, GraphWccParams,
+    GraphWeightPolicy, ResidentGraphKey, edge_plan_has_simple_directed_edge_topology,
+    graph_residency_descriptor_for_edge_plan, graph_residency_descriptor_for_local_parquet_source,
+    graph_result_schema_for_params, graph_result_schema_for_vertex_type, graph_unreachable_vertex_sentinel,
+    planned_resident_graph_key, stable_graph_result_schema,
 };
 #[doc(hidden)]
 pub use identity::DeferredGraphExecutionScopeIdentity;
@@ -95,16 +95,18 @@ pub use preference::{NativePlanCostReason, native_plan_cost_decision};
 #[cfg(test)]
 pub(crate) use remap::remap_plan_node_inputs;
 pub(crate) use remap::{NodeRemap, clone_plan_node_with_inputs, compact_reachable_nodes};
+pub use rowset_fingerprint::SourceRowsetFingerprint;
 pub use sink::ResultSink;
 pub use vector_algorithm::{
     CUVS_BRUTE_FORCE_KNN_FUNCTION, CUVS_CAGRA_FUNCTION, CUVS_IVF_FLAT_FUNCTION, CUVS_IVF_PQ_FUNCTION,
     CUVS_KMEANS_FUNCTION, CUVS_OPERATION_REGISTRY, CUVS_PAIRWISE_DISTANCE_FUNCTION, CUVS_PCA_FUNCTION,
     CUVS_TOP_K_FUNCTION, CuvsOperation, CuvsOperationDescriptor, CuvsOutputContract, CuvsRelationRole,
-    CuvsVectorElementSupport, VectorAlgorithm, VectorAlgorithmNode, VectorAlgorithmParams, VectorAlgorithmSpec,
-    VectorBruteForceKnnParams, VectorCagraBuildAlgo, VectorCagraParams, VectorCagraSearchAlgo, VectorDistanceMetric,
-    VectorIvfFlatParams, VectorIvfPqCodebookKind, VectorIvfPqParams, VectorKMeansInit, VectorKMeansMetric,
-    VectorKMeansParams, VectorPairwiseDistanceParams, VectorPcaParams, VectorPcaSolver, VectorRelationBinding,
-    VectorRowIdBinding, VectorTopKParams, canonicalize_cuvs_options, vector_kmeans_output_schema,
+    CuvsVectorElementSupport, ResidentVectorIndexKey, VectorAlgorithm, VectorAlgorithmNode, VectorAlgorithmParams,
+    VectorAlgorithmSpec, VectorBruteForceKnnParams, VectorCagraBuildAlgo, VectorCagraParams, VectorCagraSearchAlgo,
+    VectorDistanceMetric, VectorIndexCacheBypass, VectorIndexSearch, VectorIvfFlatParams, VectorIvfPqCodebookKind,
+    VectorIvfPqParams, VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams,
+    VectorPcaParams, VectorPcaSolver, VectorRelationBinding, VectorResidentIndexSearchParams, VectorRowIdBinding,
+    VectorTopKParams, canonicalize_cuvs_options, vector_dataset_fingerprint, vector_kmeans_output_schema,
     vector_knn_output_schema, vector_pairwise_distance_output_schema, vector_pca_output_schema,
     vector_top_k_output_schema,
 };

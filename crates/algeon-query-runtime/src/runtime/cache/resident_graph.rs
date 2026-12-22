@@ -21,7 +21,10 @@ use query_planning::{
     plan::{GraphResidencyOrientation, ResidentGraphKey},
 };
 
-use super::{CacheGraphActivity, CacheResidency, CacheResidencyChargeTransaction, CacheResidencyPin};
+use super::{
+    CacheGraphActivity, CacheResidency, CacheResidencyChargeTransaction, CacheResidencyPin,
+    scope_teardown::{ScopeTeardownFault, prove_scope_empty},
+};
 use crate::{native_error::cudf_query_error, runtime::gpu::DeviceLedger};
 
 const OPERATION: &str = "query_engine.runtime.cache.resident_graph";
@@ -1099,48 +1102,21 @@ fn destroy_entry_after_graph_drop(
     // graph state. Only after that destructor returns may the ledger charge be
     // committed as released.
     drop(graph);
-    if entry.allocation_scope.synchronize().is_err() {
+    if let Err(fault) = prove_scope_empty(&entry.allocation_scope, &before) {
         destruction.retain_charge_after_failed_destruction()?;
-        return record_teardown_quarantine(
-            cache,
-            entry.residency.bytes(),
-            "resident graph allocation scope retirement fence failed after graph destruction",
-        )
-        .map(|_| false);
-    }
-    let after = device_health_snapshot(device);
-    if after.status() != DeviceHealthStatus::Healthy
-        || after.quarantined_teardown_count() > before.quarantined_teardown_count()
-    {
-        destruction.retain_charge_after_failed_destruction()?;
-        return record_teardown_quarantine(
-            cache,
-            entry.residency.bytes(),
-            "resident graph teardown quarantined its device",
-        )
-        .map(|_| false);
-    }
-    let scope_usage = match entry.allocation_scope.usage() {
-        Ok(usage) => usage,
-        Err(_error) => {
-            destruction.retain_charge_after_failed_destruction()?;
-            return record_teardown_quarantine(
-                cache,
-                entry.residency.bytes(),
-                "resident graph allocation scope could not be measured after graph destruction",
-            )
-            .map(|_| false);
-        },
-    };
-    if scope_usage.current_bytes != 0 || scope_usage.current_aligned_bytes != 0 || scope_usage.current_allocations != 0
-    {
-        destruction.retain_charge_after_failed_destruction()?;
-        return record_teardown_quarantine(
-            cache,
-            entry.residency.bytes(),
-            "resident graph allocation scope retained bytes after graph destruction",
-        )
-        .map(|_| false);
+        let reason = match fault {
+            ScopeTeardownFault::FenceFailed => {
+                "resident graph allocation scope retirement fence failed after graph destruction"
+            },
+            ScopeTeardownFault::DeviceQuarantined => "resident graph teardown quarantined its device",
+            ScopeTeardownFault::UsageUnavailable => {
+                "resident graph allocation scope could not be measured after graph destruction"
+            },
+            ScopeTeardownFault::BytesRetained => {
+                "resident graph allocation scope retained bytes after graph destruction"
+            },
+        };
+        return record_teardown_quarantine(cache, entry.residency.bytes(), reason).map(|_| false);
     }
     destruction.commit_after_destroy()?;
     Ok(true)

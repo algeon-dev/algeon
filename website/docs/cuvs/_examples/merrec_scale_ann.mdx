@@ -9,7 +9,7 @@ Recall compares neighbor IDs with exact search. Some shoppers have identical vec
 | IVF-Flat | 98.3% | 99.0% |
 | IVF-PQ | 86.1% | 90.2% |
 
-CAGRA and IVF-Flat retain more than 98% of exact neighbor IDs for this batch, while IVF-PQ retains 86.1%. These methods build a new index on every run, so a smaller query batch still pays that construction cost. Choosing a method depends on both recall and the expected batch size.
+CAGRA and IVF-Flat retain more than 98% of exact neighbor IDs for this batch, while IVF-PQ retains 86.1%. Each run built its own index, and a smaller query batch would have paid the same construction cost. Later queries skip that cost when the [index is reused](../../design/gpu-table-functions.mdx#vector-index-reuse). Choosing a method depends on both recall and the expected batch size.
 
 <details>
 <summary>Executed SQL: CAGRA neighbors and recall</summary>

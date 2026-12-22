@@ -165,6 +165,11 @@ Bug fixes:
   `v26.12.00` tag the patch was generated against. Before the patch, spectral
   clustering through cuGraph returned arbitrary partitions or failed to
   converge on graphs with few distinct eigenvalues.
+- IVF-Flat and IVF-PQ builds that fail release the index they started.
+  Upstream leaks it, with the device memory it had allocated.
+- Running out of device memory while an IVF list is allocated keeps its
+  out-of-memory type. Upstream reports a generic error, so the caller cannot
+  tell an exhausted device from a defect.
 
 Build:
 

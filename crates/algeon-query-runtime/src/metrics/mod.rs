@@ -20,6 +20,7 @@ mod memory;
 mod operator;
 mod source_read;
 mod task;
+mod vector_index;
 
 use correlation::inherited_query_id;
 pub(crate) use query_planning::correlation::CompiledTaskId;
@@ -46,6 +47,7 @@ pub use self::{
     operator::OperatorMetrics,
     source_read::{SourceReadParquetEvidenceMetrics, SourceReadRuntimeMetrics},
     task::BudgetedExecutionEvent,
+    vector_index::VectorIndexCacheOutcome,
 };
 use crate::observability::{LakehouseCacheFillEventSnapshot, MetricsCaptureMode, MetricsCompleteness};
 
@@ -65,6 +67,8 @@ pub struct QueryMetrics {
     /// Fixed-shape measured graph-execution peak rows in observation order.
     /// These are diagnostic projections and never form admission evidence.
     pub graph_claim_calibration_rows: Vec<GraphMeasuredPeakRow>,
+    /// Resident index cache outcomes of vector searches in observation order.
+    pub vector_index_cache_rows: Vec<VectorIndexCacheOutcome>,
     /// Join-strategy diagnostics captured during planning/execution.
     pub join_strategy_decisions: Vec<JoinStrategyDecisionMetrics>,
     /// Aggregate-strategy diagnostics captured during planning/execution.
@@ -420,6 +424,7 @@ impl QueryMetrics {
         self.operators.extend(other.operators);
         self.graph_algorithm_runtime_rows.extend(other.graph_algorithm_runtime_rows);
         self.graph_claim_calibration_rows.extend(other.graph_claim_calibration_rows);
+        self.vector_index_cache_rows.extend(other.vector_index_cache_rows);
         self.join_strategy_decisions.extend(other.join_strategy_decisions);
         self.aggregate_strategy_decisions.extend(other.aggregate_strategy_decisions);
         self.dynamic_filter_runtime_rows.extend(other.dynamic_filter_runtime_rows);

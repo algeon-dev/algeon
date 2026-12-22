@@ -136,7 +136,6 @@ impl CacheResidencyChargeTransaction {
     /// precharge.  The caller must close admission before returning.  Concrete
     /// allocations may still survive native destruction, so automatic rollback
     /// would create an unowned physical-allocation window.
-    #[cfg(feature = "cugraph")]
     pub(crate) fn retain_charge_after_unsafe_teardown(mut self) {
         self.charged = false;
     }
@@ -147,7 +146,6 @@ impl CacheResidencyChargeTransaction {
     /// retry. Callers close admission in that case, because a later release
     /// without a new teardown proof could drop the charge while allocations
     /// remain.
-    #[cfg(feature = "cugraph")]
     pub(crate) fn release_after_proven_empty(mut self) -> Result<()> {
         if !self.charged {
             return Ok(());

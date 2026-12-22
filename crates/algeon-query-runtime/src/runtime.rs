@@ -67,7 +67,8 @@ pub use backend_metrics::{
     BackendMetricSampleValue, BackendMetricsSnapshot,
 };
 pub use cache::{
-    CacheGraphActivity, CacheSourceActivity, CacheSourceEventSnapshot, DeviceCacheReport, cache_observation_fingerprint,
+    CacheGraphActivity, CacheSourceActivity, CacheSourceEventSnapshot, CacheVectorIndexActivity, DeviceCacheReport,
+    cache_observation_fingerprint,
 };
 pub(crate) use cache_fill::CacheFillByteBudget;
 pub use cache_fill::{CacheFillBytePermit, LakehouseCacheFillConfig};

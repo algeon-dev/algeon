@@ -278,7 +278,7 @@ flock /tmp/cudf-gpu.lock cargo run -p tools --all-features -- cugraph-fixture-e2
 <details>
 <summary>S3 Parquet scans and COPY</summary>
 
-Replace `<bucket>` and configure AWS credentials. The test writes and deletes objects. `ALGEON_S3_PARQUET_E2E_REGION` defaults to `AWS_REGION` or `us-east-1`. Set `ALGEON_S3_PARQUET_E2E_ENDPOINT` for a path-style service.
+Replace `<bucket>` and configure AWS credentials. The test writes and deletes objects, and checks that a rewritten object gets a new [vector index](../design/gpu-table-functions.mdx#vector-index-reuse). `ALGEON_S3_PARQUET_E2E_REGION` defaults to `AWS_REGION` or `us-east-1`. Set `ALGEON_S3_PARQUET_E2E_ENDPOINT` for a path-style service.
 
 ```bash
 ALGEON_S3_PARQUET_E2E_BUCKET='<bucket>' flock /tmp/cudf-gpu.lock cargo run -p tools --features s3-parquet-e2e -- s3-parquet-e2e
@@ -289,7 +289,9 @@ ALGEON_S3_PARQUET_E2E_BUCKET='<bucket>' flock /tmp/cudf-gpu.lock cargo run -p to
 <details>
 <summary>Iceberg REST and Glue catalogs</summary>
 
-Start `crates/tools/fixtures/iceberg-local/compose.yaml` first. It shares port 9000 with the standalone RustFS fixture below.
+Start `crates/tools/fixtures/iceberg-local/compose.yaml` first. It shares port 9000 with the standalone RustFS fixture below. `ALGEON_S3_LOCAL_PORT`, `ALGEON_ICEBERG_LOCAL_REST_PORT` and `ALGEON_ICEBERG_LOCAL_GLUE_PORT` move its ports for both compose and the test.
+
+The test covers catalog listings, aggregates, schema changes, position deletes and vector index reuse across snapshots.
 
 ```bash
 AWS_ACCESS_KEY_ID=algeon-e2e AWS_SECRET_ACCESS_KEY=algeon-e2e-secret flock /tmp/cudf-gpu.lock cargo run -p tools --features iceberg-local-e2e -- iceberg-local-e2e

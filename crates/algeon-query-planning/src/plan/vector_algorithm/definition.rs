@@ -604,7 +604,7 @@ pub enum CuvsOperation {
     IvfFlat,
     /// Approximate neighbor search with product-quantized inverted lists.
     IvfPq,
-    /// Approximate neighbor search with a query-local graph index.
+    /// Approximate neighbor search with a graph index.
     Cagra,
     /// Evaluates every pair across two dense relations.
     PairwiseDistance,
@@ -638,6 +638,8 @@ impl CuvsOperation {
     }
 }
 
+const INDEX_REUSE: &str = "Later queries reuse the index when the dataset reads whole Parquet files without a filter, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). Otherwise each execution builds and frees its own index.";
+
 /// Supported cuVS operations in their canonical catalog order.
 pub const CUVS_OPERATION_REGISTRY: &[CuvsOperationDescriptor] = &[
     CuvsOperationDescriptor {
@@ -669,8 +671,8 @@ FROM cuvs_brute_force_knn(
         operation: CuvsOperation::IvfFlat,
         sql_function_name: CUVS_IVF_FLAT_FUNCTION,
         display_name: "IVF-Flat",
-        summary: "Query-local inverted-file approximate nearest-neighbor search.",
-        use_this_when: "Use this when a query-local approximate index reduces search work over a large evaluated dataset.",
+        summary: "Inverted-file approximate nearest-neighbor search.",
+        use_this_when: "Use this when an approximate index reduces search work over a large evaluated dataset.",
         relation_roles: KNN_RELATIONS,
         vector_element_support: IVF_SUPPORT,
         output_contract: CuvsOutputContract::KnnNeighbors,
@@ -687,7 +689,7 @@ FROM cuvs_ivf_flat(
 )
 ORDER BY query_ordinal, rank;"#,
         limitations: &[
-            "Builds and frees its index during each query execution; executions never share an index.",
+            INDEX_REUSE,
             "Results are approximate unless all lists are probed. Fewer than k neighbors may be returned for a query; missing (query, rank) rows are omitted and valid ranks remain contiguous.",
             "The evaluated dataset must be non-empty, n_lists must not exceed its row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
             "Dataset and query dimensions and element types must match. Cosine requires at least two dimensions.",
@@ -698,8 +700,8 @@ ORDER BY query_ordinal, rank;"#,
         operation: CuvsOperation::IvfPq,
         sql_function_name: CUVS_IVF_PQ_FUNCTION,
         display_name: "IVF-PQ",
-        summary: "Query-local product-quantized inverted-file nearest-neighbor search.",
-        use_this_when: "Use this when a query-local compressed index can reduce vector search memory, subject to lossy recall.",
+        summary: "Product-quantized inverted-file nearest-neighbor search.",
+        use_this_when: "Use this when a compressed index can reduce vector search memory, subject to lossy recall.",
         relation_roles: KNN_RELATIONS,
         vector_element_support: IVF_PQ_SUPPORT,
         output_contract: CuvsOutputContract::KnnNeighbors,
@@ -717,7 +719,7 @@ FROM cuvs_ivf_pq(
 )
 ORDER BY query_ordinal, rank;"#,
         limitations: &[
-            "Builds and frees its index during each query execution; executions never share an index.",
+            INDEX_REUSE,
             "Product quantization is lossy even when all lists are probed. Missing neighbors are omitted and valid ranks remain contiguous.",
             "The dataset must be non-empty; n_lists must not exceed its row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
             "Dataset and query dimensions and element types must match. Cosine requires at least two dimensions. Nonzero pq_dim * pq_bits must be divisible by 8; dimensions are padded when needed.",
@@ -729,7 +731,7 @@ ORDER BY query_ordinal, rank;"#,
         operation: CuvsOperation::Cagra,
         sql_function_name: CUVS_CAGRA_FUNCTION,
         display_name: "CAGRA",
-        summary: "Query-local graph approximate nearest-neighbor search.",
+        summary: "Graph-based approximate nearest-neighbor search.",
         use_this_when: "Use this for graph-based approximate search over an evaluated dataset.",
         relation_roles: KNN_RELATIONS,
         vector_element_support: CAGRA_SUPPORT,
@@ -747,7 +749,7 @@ FROM cuvs_cagra(
 )
 ORDER BY query_ordinal, rank;"#,
         limitations: &[
-            "Builds and frees its graph and padded dataset during each query execution; executions never share an index.",
+            INDEX_REUSE,
             "Approximate search may return fewer than k neighbors; missing (query, rank) rows are omitted and valid ranks remain contiguous.",
             "The dataset must be non-empty, intermediate_graph_degree must be less than its row count, and graph_degree must be less than intermediate_graph_degree. k above the dataset row count searches for one neighbor per dataset row.",
             "k must not exceed itopk_size. single_cta requires itopk_size no greater than 1024. cosine cannot use nn_descent.",

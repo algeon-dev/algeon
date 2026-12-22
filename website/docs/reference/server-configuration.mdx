@@ -190,7 +190,7 @@ Add one `[[admission.device_profiles]]` entry per GPU in selection order.
 | `default_query_limit_bytes` | Derived from managed capacity | Positive and within managed capacity minus `cache_cap_bytes`. |
 | `max_active_attempts` | `2` | Positive. |
 | `source_work_per_attempt` | `1` | Positive. |
-| `cache_cap_bytes` | `0` (no resident GPU cache) | Below managed capacity. |
+| `cache_cap_bytes` | `0` (no resident GPU cache) | Below managed capacity. Decoded sources, graphs and [vector indexes](#vector-index-cache-size) share it. |
 | `host_spill_limit_bytes` | `0` (no batch moves to host memory) | `0`, or at least 1 MiB (`1048576`) times `max_active_attempts`. |
 | `install_telemetry` | `true` | Optional boolean. |
 | `worker_count` | `max_active_attempts + 1` | At least `max_active_attempts + 1`. |
@@ -205,6 +205,36 @@ Set all three of `worker_count`, `stream_pool_size` and `lane_count` or omit all
 - Query caps stay fixed. Each attempt gets
   `host_spill_limit_bytes / max_active_attempts` rounded down for
   [host spill](../design/memory-and-query-lifetime.mdx#host-spill).
+
+### Vector index cache size {/* #vector-index-cache-size */}
+
+[Vector index reuse](../design/gpu-table-functions.mdx#vector-index-reuse)
+needs a non-zero `cache_cap_bytes`. With the default of `0`, every search
+builds and frees its own index.
+
+The share has to hold every index you want to keep plus the reservation of the
+next build. The build evicts other entries to get its reservation and returns
+the unused part when it ends. Add the decoded sources and graphs that
+should stay cached.
+
+These sizes are for one million 128-dimension Float32 vectors with an
+Int64 ID (SIFT1M, 0.5 GiB of vectors).
+
+| Index | Cached | Build peak | Build reservation |
+|---|---|---|---|
+| `cuvs_cagra`, `graph_degree => 32, intermediate_graph_degree => 64` | 618 MiB | 1.3 GiB | 2.4 GiB |
+| `cuvs_cagra`, `graph_degree => 64, intermediate_graph_degree => 128` | 740 MiB | 1.6 GiB | 3.1 GiB |
+| `cuvs_ivf_flat`, `n_lists => 1000` | 725 MiB | 1.2 GiB | 2.0 GiB |
+| `cuvs_ivf_pq`, `n_lists => 1000, pq_dim => 8` | 42 MiB | 0.8 GiB | 2.0 GiB |
+
+Cached and peak bytes grow with rows and dimensions. With the default
+`build_algo`, a CAGRA build also reserves 384 MiB plus 4 MiB per
+`intermediate_graph_degree`, even for a small table.
+
+A share between the peak and the reservation still works, but each build can
+evict every other entry. A share below the peak never caches the index.
+`vector_index_cache_rows` then shows `bypass` with
+`entry_larger_than_cache_share`.
 
 ### Query timeout {/* #query-timeout */}
 

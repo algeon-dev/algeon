@@ -1115,7 +1115,7 @@ fn compiled_gpu_executor_retires_owned_input_after_last_source_read_and_preserve
     let identity = input.producer_execution_identity().unwrap();
     let mut inputs = GpuResidentInputMap::new();
     inputs.insert("input".to_string(), input);
-    let (_, inputs) = QueryExecutionRequest::admitted(&admitted).with_owned_gpu_inputs(inputs).into_parts();
+    let (_, inputs, _) = QueryExecutionRequest::admitted(&admitted).with_owned_gpu_inputs(inputs).into_parts();
     let executor = CompiledGpuTaskExecutor::new_owned(
         &metrics_context,
         &plan,

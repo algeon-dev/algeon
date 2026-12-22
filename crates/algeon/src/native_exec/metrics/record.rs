@@ -15,7 +15,7 @@ use datafusion::{
     physical_plan::metrics::{BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricType, MetricsSet},
 };
 use query_engine::exec::output::{PlanMetrics, QueryExecutionOutcome, QueryOutput};
-use query_planning::error::QueryError;
+use query_planning::{error::QueryError, plan::VectorIndexCacheBypass};
 use query_runtime::{
     metrics::{JoinOperatorMetrics, QueryMetrics},
     observability::{
@@ -646,6 +646,20 @@ impl AlgeonNativeMetrics {
                 .with_new_label("error_status", event.error_status.clone().unwrap_or_else(|| "none".to_string()))
                 .with_new_label("error_operation", event.error_operation.clone().unwrap_or_else(|| "none".to_string()))
                 .global_counter(metric_name::native_lakehouse_cache_fill_event_snapshot_rows())
+                .add(1);
+        }
+    }
+
+    fn record_vector_index_cache_rows(&self, metrics: &QueryMetrics) {
+        for outcome in &metrics.vector_index_cache_rows {
+            if !self.admit_metric_row(outcome) {
+                continue;
+            }
+            MetricBuilder::new(&self.metrics_set)
+                .with_type(MetricType::Summary)
+                .with_new_label("outcome", outcome.as_str())
+                .with_new_label("bypass_reason", outcome.bypass_reason().map_or("none", VectorIndexCacheBypass::as_str))
+                .global_counter(metric_name::native_vector_index_cache_rows())
                 .add(1);
         }
     }

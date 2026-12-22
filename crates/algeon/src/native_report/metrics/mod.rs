@@ -18,6 +18,7 @@ mod plan_task;
 mod source_read;
 mod strategy;
 mod task;
+mod vector_index;
 
 use dynamic_filter::dynamic_filter_runtime_rows;
 pub use dynamic_filter::{
@@ -36,6 +37,8 @@ pub use strategy::{NativeAggregateStrategyMetricRow, NativeJoinStrategyMetricRow
 use strategy::{aggregate_strategy_rows, join_strategy_rows};
 pub use task::{NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow};
 use task::{task_operator_rows, task_runtime_rows};
+pub use vector_index::NativeVectorIndexCacheMetricRow;
+use vector_index::vector_index_cache_rows;
 
 /// Native metrics projected from DataFusion `MetricsSet` into report rows.
 ///
@@ -89,6 +92,8 @@ pub struct NativeDataFusionExecutionMetrics {
     pub max_task_retained_bytes: Option<usize>,
     /// Stable nested graph runtime metric rows.
     pub graph_runtime_rows: Vec<NativeGraphRuntimeMetricRow>,
+    /// Nested resident index cache outcomes of vector searches.
+    pub vector_index_cache_rows: Vec<NativeVectorIndexCacheMetricRow>,
     /// Stable nested task metrics aggregated by operator kind.
     pub task_operator_rows: Vec<NativeTaskOperatorMetricRow>,
     /// Stable nested task runtime metric rows keyed by compiled task id.
@@ -251,6 +256,7 @@ impl NativeDataFusionExecutionMetrics {
             max_task_observed_peak_bytes: optional_observed_metric_count(metrics, "max_task_observed_peak_bytes"),
             max_task_retained_bytes: optional_observed_metric_count(metrics, "max_task_retained_bytes"),
             graph_runtime_rows: graph_runtime_rows(metrics),
+            vector_index_cache_rows: vector_index_cache_rows(metrics),
             task_operator_rows: task_operator_rows(metrics),
             task_runtime_rows: task_runtime_rows(metrics),
             plan_task_mapping_rows: plan_task_mapping_rows(metrics),
@@ -361,6 +367,7 @@ impl NativeDataFusionExecutionMetrics {
             max_task_observed_peak_bytes,
             max_task_retained_bytes,
             graph_runtime_rows,
+            vector_index_cache_rows,
             task_operator_rows,
             task_runtime_rows,
             plan_task_mapping_rows,
@@ -456,6 +463,8 @@ impl NativeDataFusionExecutionMetrics {
         self.max_task_observed_peak_bytes = self.max_task_observed_peak_bytes.max(max_task_observed_peak_bytes);
         self.max_task_retained_bytes = self.max_task_retained_bytes.max(max_task_retained_bytes);
         self.merge_graph_runtime_rows(graph_runtime_rows);
+        self.vector_index_cache_rows.extend(vector_index_cache_rows);
+        self.vector_index_cache_rows.sort();
         self.merge_task_operator_rows(task_operator_rows);
         self.merge_task_runtime_rows(task_runtime_rows);
         self.plan_task_mapping_rows.extend(plan_task_mapping_rows);

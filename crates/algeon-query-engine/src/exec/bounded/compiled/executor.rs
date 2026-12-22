@@ -39,7 +39,7 @@ use super::{
     state::CompiledPipelineState,
 };
 use crate::exec::{
-    ExecutionMetrics,
+    ExecutionMetrics, ResidentVectorIndexUse,
     bounded::{
         BoundedCompiledJoinBuildState, BoundedCompiledJoinProbeState, BoundedExecutionAttempt, ResidentGpuFrame,
         release_bounded_compiled_join_probe_state,
@@ -93,6 +93,8 @@ pub struct CompiledGpuTaskExecutor<'a> {
     /// last read so the input's device memory can be released while the rest
     /// of the run proceeds.
     pub(super) gpu_inputs: GpuResidentInputMap,
+    /// Resident index for the plan's vector node, taken by that node.
+    pub(super) vector_index: Option<ResidentVectorIndexUse>,
     /// Scheduled reads left per input name, counted from the pipeline's
     /// `GpuResidentSource` tasks at construction.
     pub(super) remaining_gpu_input_reads: BTreeMap<String, usize>,
@@ -155,6 +157,7 @@ impl<'a> CompiledGpuTaskExecutor<'a> {
             policy,
             pipeline,
             gpu_inputs,
+            vector_index: None,
             remaining_gpu_input_reads,
             dynamic_filters: DynamicFilterSet::new(),
             dynamic_filter_keysets: BTreeMap::new(),

@@ -40,7 +40,7 @@ pub struct VectorCagraParams {
     pub graph_degree: u32,
     /// Build graph edges per vertex; must exceed `graph_degree` and be below dataset rows.
     pub intermediate_graph_degree: u32,
-    /// Algorithm used to construct the query-local graph.
+    /// Algorithm used to construct the graph.
     pub build_algo: VectorCagraBuildAlgo,
     /// Intermediate result capacity; must be at least `k`.
     pub itopk_size: u32,

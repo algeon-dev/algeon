@@ -27,10 +27,10 @@ use crate::{
         MlTsvdParams, MlUmapInit, MlUmapParams, NodeId, PlanFacts, PlanNode, ProjectionNode, ProjectionOutput,
         QueryNode, ShiftDirection, SortNode, UnionNode, UnnestNode, VectorAlgorithm, VectorAlgorithmNode,
         VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams, VectorCagraBuildAlgo, VectorCagraParams,
-        VectorCagraSearchAlgo, VectorDistanceMetric, VectorIvfFlatParams, VectorIvfPqCodebookKind, VectorIvfPqParams,
-        VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams, VectorPcaParams,
-        VectorPcaSolver, VectorRelationBinding, VectorRowIdBinding, VectorTopKParams, WindowFrame, WindowFunction,
-        WindowNode, WindowSpec,
+        VectorCagraSearchAlgo, VectorDistanceMetric, VectorIndexSearch, VectorIvfFlatParams, VectorIvfPqCodebookKind,
+        VectorIvfPqParams, VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams,
+        VectorPcaParams, VectorPcaSolver, VectorRelationBinding, VectorResidentIndexSearchParams, VectorRowIdBinding,
+        VectorTopKParams, WindowFrame, WindowFunction, WindowNode, WindowSpec,
     },
     source::{
         ExcludedRows, GpuResidentSource, GraphSimpleDirectedEdgeTopology, LiteralBatchSource, LocalParquetFile,
@@ -858,6 +858,7 @@ stable_hash_via_hash!(
     DenseVectorBinding,
     VectorCagraBuildAlgo,
     VectorCagraSearchAlgo,
+    VectorIndexSearch,
     VectorIvfPqCodebookKind,
     VectorKMeansInit,
     VectorKMeansMetric,
@@ -899,6 +900,7 @@ stable_hash_fields! {
     VectorKMeansParams { input, n_clusters, max_iterations, tolerance, n_init, init, initial_centroids, metric }
     VectorPairwiseDistanceParams { x, y, metric }
     VectorPcaParams { input, n_components, whiten, solver, tolerance, max_iterations, flip_signs_based_on_u }
+    VectorResidentIndexSearchParams { queries, k, metric, search, neighbor_id_type }
     VectorTopKParams { input, k, select_min }
 }
 
@@ -919,6 +921,10 @@ impl StableHash for VectorAlgorithmParams {
             },
             Self::Cagra(params) => {
                 hasher.tag("cagra");
+                params.stable_hash(hasher);
+            },
+            Self::ResidentIndexSearch(params) => {
+                hasher.tag("resident_index_search");
                 params.stable_hash(hasher);
             },
             Self::PairwiseDistance(params) => {

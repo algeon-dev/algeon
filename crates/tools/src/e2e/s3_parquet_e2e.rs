@@ -13,6 +13,10 @@
 //! lowering reads. Each final plan must be the disposition its mode requires
 //! and each result must equal the generated data.
 //!
+//! Another check searches a vector object through `cuvs_cagra`: the second
+//! search reuses the index of the first, and an object rewritten with the same
+//! size gets a new index.
+//!
 //! The last scenario writes query results back with `COPY` through the Flight
 //! SQL server, once in a single request and once as a multipart upload, and
 //! checks that neither form replaces an object. The store that `COPY` writes
@@ -44,7 +48,7 @@ use algeon::{
 use arrow_flight::{error::FlightError, sql::client::FlightSqlServiceClient};
 use datafusion::{
     arrow::{
-        array::{Array, Int64Array, UInt64Array},
+        array::{Array, ArrayRef, Float32Array, Int64Array, UInt64Array},
         datatypes::{DataType, Field, Schema},
         record_batch::RecordBatch,
     },
@@ -98,6 +102,11 @@ const COPIES: [(&str, &str, i64); 2] = [
         LARGE_CHUNK_OBJECT_ROWS,
     ),
 ];
+/// One process installs device memory options once, so every backend of the
+/// run has the cache share that index reuse needs.
+const CACHE_SHARE_BYTES: u64 = 1024 * 1024 * 1024;
+const VECTOR_ROWS: i64 = 2_048;
+const VECTOR_DIMS: i64 = 8;
 
 struct Settings {
     endpoint: Option<String>,
@@ -154,6 +163,7 @@ pub async fn run(args: Vec<String>) -> E2eResult<()> {
     let result = async {
         upload(store.as_ref(), &cases, &mut uploaded).await?;
         run_scenarios(&settings, &cases, &run_id).await?;
+        check_index_reuse(&settings, store.as_ref(), &run_id, &mut uploaded).await?;
         uploaded.extend(COPIES.map(|(name, ..)| ObjectStorePath::from(format!("{copy_prefix}/{name}.parquet"))));
         uploaded.extend(
             [CREATE_ONLY_PUT, CREATE_ONLY_MULTIPART].map(|name| ObjectStorePath::from(format!("{copy_prefix}/{name}"))),
@@ -344,7 +354,8 @@ fn print_usage() {
         "Usage: s3-parquet-e2e\n\n\
          Uploads generated Parquet objects under a unique key prefix, checks one object, a prefix of three\n\
          objects, one object with a 24 MiB column chunk and one object split into byte ranges in library\n\
-         and server-configured sessions, writes results back with COPY, and deletes the objects. {BUCKET_ENV} names an existing bucket. {ENDPOINT_ENV} selects an\n\
+         and server-configured sessions, checks vector index reuse over an object that it rewrites, writes\n\
+         results back with COPY, and deletes the objects. {BUCKET_ENV} names an existing bucket. {ENDPOINT_ENV} selects an\n\
          S3-compatible service addressed path-style; without it the run uses real S3 with virtual-hosted\n\
          addressing. {REGION_ENV} defaults to AWS_REGION, then {DEFAULT_REGION}. Credentials come from the\n\
          default AWS chain.\n\n\
@@ -369,7 +380,8 @@ fn optional_env(name: &str) -> Option<String> {
 }
 
 fn device() -> GpuDeviceConfig {
-    GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive)
+    let profile = GpuDeviceProfile::new(0).with_cache_cap_bytes(CACHE_SHARE_BYTES);
+    GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive)
 }
 
 fn library_backend(storage: &S3SourceStorageProfile, mode: GpuExecutionMode) -> E2eResult<GpuBackend> {
@@ -398,7 +410,7 @@ fn server_config(dir: &Path, settings: &Settings, copy_targets: &[&str]) -> E2eR
         writeln!(toml, "endpoint = \"{endpoint}\"\npath_style = true")?;
     }
     writeln!(toml, "\n[copy]\nallowed_targets = {copy_targets:?}")?;
-    toml.push_str("\n[[admission.device_profiles]]\ndevice_ordinal = 0\n");
+    writeln!(toml, "\n[[admission.device_profiles]]\ndevice_ordinal = 0\ncache_cap_bytes = {CACHE_SHARE_BYTES}")?;
     fs::write(&path, toml)?;
     let config = ServerConfig::from_vars([(ALGEON_SERVER_CONFIG_FILE_ENV, path.to_string_lossy().into_owned())])?;
     Ok(config.with_gpu_memory_ownership([(0, GpuMemoryOwnership::WholeDeviceExclusive)]))
@@ -514,6 +526,100 @@ async fn check_cases(
         println!("{label}, {}: {disposition} plan, {ranged_files} ranged files, result ok", case.name);
     }
     Ok(())
+}
+
+/// Searches one vector object twice, rewrites it with the same size, and
+/// searches twice again in the same session. The rewrite gives each vector to another ID, so an
+/// index kept from the first version returns the wrong neighbor.
+async fn check_index_reuse(
+    settings: &Settings,
+    store: &dyn ObjectStore,
+    run_id: &str,
+    uploaded: &mut Vec<ObjectStorePath>,
+) -> E2eResult<()> {
+    let path = ObjectStorePath::from(format!("algeon-s3-parquet-e2e/{run_id}/vectors/data.parquet"));
+    let location = format!("s3://{}/{path}", settings.bucket);
+    let backend = library_backend(&settings.storage, GpuExecutionMode::NativePreferred)?;
+    // The rewrite must be visible to a session that already read the table.
+    let ctx = backend.session_builder().with_cuvs_sql().build()?;
+    uploaded.push(path.clone());
+    let mut sizes = Vec::new();
+    for (version, reversed, neighbor) in [("first", false, 7), ("rewritten", true, VECTOR_ROWS - 1 - 7)] {
+        let bytes = vector_object(reversed)?;
+        sizes.push(bytes.len());
+        store.put(&path, bytes.into()).await?;
+        if sizes.len() == 1 {
+            ctx.register_parquet("vectors", &location, ParquetReadOptions::default()).await?;
+        }
+        for outcome in ["built", "hit"] {
+            let observed = nearest_to_row_seven(&backend, &ctx).await?;
+            if observed != (vec![neighbor], vec![outcome.to_owned()]) {
+                return Err(
+                    format!("{version} object: search returned {observed:?}, expected {neighbor} {outcome}").into()
+                );
+            }
+            println!("vector index over the {version} object: {outcome}, neighbor {neighbor} ok");
+        }
+    }
+    if sizes[0] != sizes[1] {
+        return Err(format!("the rewrite changed the object size: {sizes:?}").into());
+    }
+    backend.close_and_wait(CLOSE_TIMEOUT)?;
+    Ok(())
+}
+
+fn vector_component(row: i64, dim: i64) -> f32 {
+    ((row * (dim + 3) * 7_919 + row * row * (dim + 1)) % 10_007) as f32 / 10_007.0
+}
+
+fn vector_object(reversed: bool) -> E2eResult<Vec<u8>> {
+    let fields = std::iter::once(Field::new("id", DataType::Int64, false))
+        .chain((0..VECTOR_DIMS).map(|dim| Field::new(format!("d{dim}"), DataType::Float32, false)))
+        .collect::<Vec<_>>();
+    let ids = (0..VECTOR_ROWS).map(|row| if reversed { VECTOR_ROWS - 1 - row } else { row });
+    let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(ids))];
+    columns.extend((0..VECTOR_DIMS).map(|dim| {
+        let values = (0..VECTOR_ROWS).map(|row| vector_component(row, dim));
+        Arc::new(Float32Array::from_iter_values(values)) as ArrayRef
+    }));
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+    // Without compression or dictionaries, the order of IDs keeps the size.
+    let properties = WriterProperties::builder().set_dictionary_enabled(false).build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties))?;
+    writer.write(&batch)?;
+    Ok(writer.into_inner()?)
+}
+
+/// Returns the nearest neighbor of the vector in row 7 and the index cache
+/// outcomes of the attempt.
+async fn nearest_to_row_seven(backend: &GpuBackend, ctx: &SessionContext) -> E2eResult<(Vec<i64>, Vec<String>)> {
+    let point = (0..VECTOR_DIMS)
+        .map(|dim| format!("CAST({:?} AS REAL) AS d{dim}", vector_component(7, dim)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let query = format!(
+        "SELECT neighbor_id FROM cuvs_cagra(dataset => (SELECT * FROM vectors), queries => (SELECT 0 AS id, {point}), \
+         k => 1, metric => 'sqeuclidean', graph_degree => 32, intermediate_graph_degree => 64, itopk_size => 128)"
+    );
+    let attempt = backend.begin_attempt(AttemptOptions::default())?;
+    let plan = attempt.plan_sql(ctx, &query).await?;
+    let batches = attempt.execute_physical_plan(plan, ctx)?.try_collect::<Vec<_>>().await?;
+    attempt.completion().await;
+    let execution = attempt.sealed_native_execution_snapshot().ok_or("the vector search has no execution snapshot")?;
+    let mut neighbors = Vec::new();
+    for batch in &batches {
+        let ids = batch.column(0).as_any().downcast_ref::<Int64Array>().ok_or("neighbor_id is not Int64")?;
+        neighbors.extend(ids.values());
+    }
+    Ok((
+        neighbors,
+        execution
+            .metrics
+            .vector_index_cache_rows
+            .iter()
+            .map(|row| row.bypass_reason.clone().unwrap_or_else(|| row.outcome.clone()))
+            .collect(),
+    ))
 }
 
 /// Lets DataFusion split the one object of the ranged case across several

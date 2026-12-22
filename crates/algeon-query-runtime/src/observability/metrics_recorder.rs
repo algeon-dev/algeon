@@ -22,7 +22,7 @@ use super::{
 use crate::{
     metrics::{
         BoundaryMetrics, DynamicFilterSourceSnapshot, GraphAlgorithmRuntimeMetrics, OperatorMetrics, QueryMetrics,
-        SourceReadRuntimeMetrics,
+        SourceReadRuntimeMetrics, VectorIndexCacheOutcome,
     },
     observability::graph_observation::GraphMeasuredPeakProvenance,
 };
@@ -464,6 +464,13 @@ impl MetricsRecorder {
     /// Records the transition into the native graph algorithm executor.
     pub fn record_graph_claim_calibration_algorithm_started(&self, node_id: NodeId, algorithm: GraphAlgorithm) {
         self.apply(|metrics| metrics.record_graph_claim_calibration_algorithm_started(node_id, algorithm));
+    }
+
+    // ---- vector ----------------------------------------------------------
+
+    /// Records how one vector search used the resident index cache.
+    pub fn record_vector_index_cache(&self, outcome: VectorIndexCacheOutcome) {
+        self.apply(|metrics| metrics.vector_index_cache_rows.push(outcome));
     }
 
     // ---- tasks and budgets -------------------------------------------------

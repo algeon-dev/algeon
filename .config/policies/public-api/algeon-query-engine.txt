@@ -23,14 +23,19 @@ pub struct query_engine::exec::output::QueryExecutionOutcome
 impl query_engine::exec::output::QueryExecutionOutcome
 pub fn query_engine::exec::output::QueryExecutionOutcome::into_parts(self) -> (core::result::Result<query_engine::exec::output::QueryOutput, query_planning::error::QueryError>, query_engine::exec::output::PlanMetrics, core::option::Option<query_runtime::observability::recorder::SealedRuntimeObservationSnapshot>)
 pub const fn query_engine::exec::output::QueryExecutionOutcome::metrics(&self) -> &query_engine::exec::output::PlanMetrics
+pub enum query_engine::exec::ResidentVectorIndexUse
+pub query_engine::exec::ResidentVectorIndexUse::Build(query_runtime::runtime::cache::resident_vector_index::ResidentVectorIndexBuildClaim)
+pub query_engine::exec::ResidentVectorIndexUse::Search(query_runtime::runtime::cache::resident_vector_index::ResidentVectorIndexLease)
 pub struct query_engine::exec::QueryExecutionRequest<'a>
 impl<'a> query_engine::exec::QueryExecutionRequest<'a>
 pub const fn query_engine::exec::QueryExecutionRequest<'a>::admitted(&'a query_planning::admission::bounded::AdmittedPlan) -> Self
 pub const fn query_engine::exec::QueryExecutionRequest<'a>::with_gpu_inputs(self, &'a query_runtime::runtime::resident::GpuResidentInputMap) -> Self
 pub fn query_engine::exec::QueryExecutionRequest<'a>::with_owned_gpu_inputs(self, query_runtime::runtime::resident::GpuResidentInputMap) -> Self
+pub fn query_engine::exec::QueryExecutionRequest<'a>::with_vector_index(self, query_engine::exec::ResidentVectorIndexUse) -> Self
 pub fn query_engine::exec::admit_query_plan(&query_planning::plan::core::QueryPlan, query_planning::mode::StatisticalAggregateExecutionMode, query_planning::policy::PlanningPolicy) -> query_planning::error::Result<alloc::sync::Arc<query_planning::admission::bounded::AdmittedPlan>>
 pub fn query_engine::exec::execute_query_plan(&query_runtime::runtime::context::ExecutionContext, query_engine::exec::QueryExecutionRequest<'_>) -> query_engine::exec::output::QueryExecutionOutcome
 pub fn query_engine::exec::preflight_query_plan(&query_planning::plan::core::QueryPlan) -> query_planning::error::Result<()>
+pub fn query_engine::exec::resident_vector_index_key(query_planning::plan::rowset_fingerprint::SourceRowsetFingerprint, &query_planning::plan::vector_algorithm::VectorAlgorithmParams) -> query_planning::error::Result<core::option::Option<query_planning::plan::vector_algorithm::resident_index::ResidentVectorIndexKey>>
 pub mod query_engine::native_error
 pub fn query_engine::native_error::cuml_query_error(&'static str, impl core::convert::Into<alloc::string::String>, cuml::error::Error) -> query_planning::error::QueryError
 pub mod query_engine::rapids_backend

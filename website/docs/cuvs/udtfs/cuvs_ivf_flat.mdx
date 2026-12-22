@@ -1,7 +1,7 @@
 ---
 title: IVF-Flat
 sidebar_label: IVF-Flat
-description: "Query-local inverted-file approximate nearest-neighbor search."
+description: "Inverted-file approximate nearest-neighbor search."
 slug: /cuvs/udtfs/cuvs_ivf_flat
 sidebar_position: 4
 ---
@@ -82,7 +82,7 @@ import Examples from '../_examples/cuvs_ivf_flat.mdx';
 
 ## Limits
 
-- Builds and frees its index during each query execution; executions never share an index.
+- Later queries reuse the index when the dataset reads whole Parquet files without a filter, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). Otherwise each execution builds and frees its own index.
 - Results are approximate unless all lists are probed. Fewer than k neighbors may be returned for a query; missing (query, rank) rows are omitted and valid ranks remain contiguous.
 - The evaluated dataset must be non-empty, n_lists must not exceed its row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.
 - Dataset and query dimensions and element types must match. Cosine requires at least two dimensions.

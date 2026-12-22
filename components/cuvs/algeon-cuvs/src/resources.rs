@@ -9,11 +9,12 @@ use std::{
 };
 
 use cudf::{
-    RawCurrentResourceRouteLease, RawStreamReservationLease, Runtime, StreamReservationLease,
+    CurrentResourceRouteLease, RawCurrentResourceRouteLease, RawStreamReservationLease, Runtime,
+    StreamReservationLease,
     runtime::{BindingExtensionInitError, BindingExtensionLease, DeviceEntryGuard, ExecutionBindingId},
 };
 
-use crate::error::{Result, check_cuvs, from_cudf, from_interop, invalid_state, unsupported};
+use crate::error::{Result, check_cuvs, from_cudf, from_interop, invalid_state};
 
 const CREATE_OPERATION: &str = "CuvsResources::for_runtime";
 static NEXT_POOL_MEMBER_ID: AtomicU64 = AtomicU64::new(1);
@@ -23,10 +24,24 @@ struct NativeResources {
     device: cudf::DeviceId,
     stream: usize,
     memory_resource: usize,
+    /// Declared last so the RAFT handle is destroyed while the route is installed.
+    _current_resource_route: Option<CurrentResourceRouteLease>,
 }
 
+// SAFETY: the RAFT handle and the route lease carry no creator-thread identity.
+// Every native use holds the binding extension's execution gate and enters the
+// recorded device, and `Drop` consumes the handle once.
+unsafe impl Send for NativeResources {}
+// SAFETY: see the `Send` impl above. Shared access cannot bypass the gate.
+unsafe impl Sync for NativeResources {}
+
 impl NativeResources {
-    fn create(device: cudf::DeviceId, stream: usize, memory_resource: usize) -> Result<Self> {
+    fn create(
+        device: cudf::DeviceId,
+        stream: usize,
+        memory_resource: usize,
+        current_resource_route: Option<CurrentResourceRouteLease>,
+    ) -> Result<Self> {
         cuvs_sys::validate_runtime_version()
             .map_err(|error| invalid_state(CREATE_OPERATION, error.to_string()).set_source(error))?;
         let _device =
@@ -46,7 +61,13 @@ impl NativeResources {
             }
             return Err(error);
         }
-        Ok(Self { raw: AtomicUsize::new(raw), device, stream, memory_resource })
+        Ok(Self {
+            raw: AtomicUsize::new(raw),
+            device,
+            stream,
+            memory_resource,
+            _current_resource_route: current_resource_route,
+        })
     }
 
     fn raw(&self, operation: &'static str) -> Result<cuvs_sys::cuvsResources_t> {
@@ -76,17 +97,25 @@ impl Drop for NativeResources {
 ///
 /// cuVS 26.12 selects a stream per resources handle but no handle-local memory
 /// resource; its `cuvsResourcesSetMemoryPool` replaces the process-wide per-device
-/// resource, and this bridge never calls it. The bridge requires runtimes
-/// configured with the process-lifetime current [`cudf::DeviceMemoryManager`]
-/// resource. Stream reservations remain supported by routing allocations by
-/// stream through that manager resource.
+/// resource, and this bridge never calls it. Native allocations go through the
+/// process-lifetime current [`cudf::DeviceMemoryManager`] resource, which
+/// dispatches them by stream. A runtime that uses that resource is charged
+/// through its stream reservation. For a runtime with another memory resource,
+/// such as a [`cudf::CacheAllocationScope`], the handle keeps a route from the
+/// runtime stream to that resource. Each routed allocation returns to the
+/// resource it came from.
+///
+/// A handle orders native work on one CUDA stream and charges its workspace to
+/// that stream's reservation or route, so it belongs to one caller at a time.
+/// Concurrent searches of one index each pass the `CuvsResources` of their own
+/// runtime.
 pub struct CuvsResources {
     runtime: Arc<Runtime>,
     native: BindingExtensionLease<NativeResources>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
-/// Retains query-domain members or backend routes until native work on the RAFT pool is finished.
+/// Retains query-domain members or memory-resource routes until native work on the RAFT pool is finished.
 /// Drop this guard before the resources handle destroys or replaces its pool.
 #[must_use = "dropping pool coverage removes its allocation routes"]
 pub struct StreamPoolCoverage {
@@ -96,7 +125,7 @@ pub struct StreamPoolCoverage {
 }
 
 impl StreamPoolCoverage {
-    /// Per-stream reservation usage, empty for standalone backend routes.
+    /// Per-stream reservation usage, empty when the pool uses routes.
     pub fn usage(&self) -> Result<Vec<cudf::ReservationUsage>> {
         self.members
             .iter()
@@ -120,19 +149,17 @@ impl CuvsResources {
             .map_err(|error| from_cudf(CREATE_OPERATION, error))?;
         let manager_binding =
             manager_runtime.execution_binding().map_err(|error| from_interop(CREATE_OPERATION, error))?;
-        let current_memory_resource = manager_binding.memory_resource().as_raw() as usize;
-        if memory_resource != current_memory_resource {
-            return Err(unsupported(
-                CREATE_OPERATION,
-                "cuVS 26.12 cannot bind an arbitrary runtime memory resource; use the device memory manager resource and stream reservations",
-            )
-            .with_context("runtime_memory_resource", format!("0x{memory_resource:x}"))
-            .with_context("current_memory_resource", format!("0x{current_memory_resource:x}")));
-        }
+        let uses_manager_resource = memory_resource == manager_binding.memory_resource().as_raw() as usize;
 
         let native = runtime
             .get_or_try_init_binding_extension(CREATE_OPERATION, || {
-                NativeResources::create(runtime.device(), stream, memory_resource)
+                let route = if uses_manager_resource {
+                    None
+                } else {
+                    let route = manager.route_current_resource(runtime.stream(), runtime.memory_resource());
+                    Some(route.map_err(|error| from_cudf(CREATE_OPERATION, error))?)
+                };
+                NativeResources::create(runtime.device(), stream, memory_resource, route)
             })
             .map_err(|error| match error {
                 BindingExtensionInitError::Lifecycle(error) => from_cudf(CREATE_OPERATION, error),
@@ -145,7 +172,7 @@ impl CuvsResources {
 
     /// Cover every RAFT pool stream with siblings of the runtime stream's reservation.
     ///
-    /// When `reservation` is `None`, allocations route to the device manager's backend resource.
+    /// When `reservation` is `None`, allocations route to the runtime's memory resource.
     pub fn stream_pool_coverage(&self, reservation: Option<&StreamReservationLease>) -> Result<StreamPoolCoverage> {
         let operation = "CuvsResources::stream_pool_coverage";
         self.validate_exact_binding(operation)?;
@@ -193,7 +220,7 @@ impl CuvsResources {
                 coverage.members.push(member);
             } else {
                 // SAFETY: coverage retains the resources handle and its pool until the route is detached.
-                let route = unsafe { manager.route_current_resource_raw(raw.cast(), manager.resource()) }
+                let route = unsafe { manager.route_current_resource_raw(raw.cast(), self.runtime.memory_resource()) }
                     .map_err(|error| from_cudf(operation, error))?;
                 coverage.routes.push(route);
             }

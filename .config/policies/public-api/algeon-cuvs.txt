@@ -63,9 +63,13 @@ pub fn cuvs::CagraIndex<'data, T>::build(&cuvs::CuvsResources, &cuvs::ValidatedD
 pub fn cuvs::CagraIndex<'data, T>::close(self) -> cuvs::Result<()>
 pub fn cuvs::CagraIndex<'data, T>::columns(&self) -> usize
 pub fn cuvs::CagraIndex<'data, T>::rows(&self) -> usize
-pub fn cuvs::CagraIndex<'data, T>::search_into(&self, &cuvs::ValidatedDeviceTensor<'_, T>, usize, cuvs::CagraSearchParams, &mut cuvs::DeviceBuffer<i64>, &mut cuvs::DeviceBuffer<f32>) -> cuvs::Result<cuvs::KnnSearchOutput>
+pub fn cuvs::CagraIndex<'data, T>::search_into(&self, &cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, usize, cuvs::CagraSearchParams, &mut cuvs::DeviceBuffer<i64>, &mut cuvs::DeviceBuffer<f32>) -> cuvs::Result<cuvs::KnnSearchOutput>
+impl<T: cuvs::CagraElement> cuvs::CagraIndex<'static, T>
+pub fn cuvs::CagraIndex<'static, T>::build_owned(&cuvs::CuvsResources, cuvs::OwnedMatrix<T>, cuvs::CagraIndexParams) -> cuvs::Result<Self>
 impl<T: cuvs::CagraElement> core::fmt::Debug for cuvs::CagraIndex<'_, T>
 pub fn cuvs::CagraIndex<'_, T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<T: cuvs::CagraElement> core::marker::Send for cuvs::CagraIndex<'_, T>
+impl<T: cuvs::CagraElement> core::marker::Sync for cuvs::CagraIndex<'_, T>
 impl<T: cuvs::CagraElement> core::ops::drop::Drop for cuvs::CagraIndex<'_, T>
 pub fn cuvs::CagraIndex<'_, T>::drop(&mut self)
 pub struct cuvs::CagraIndexParams
@@ -178,9 +182,11 @@ pub fn cuvs::IvfFlatIndex<T>::build(&cuvs::CuvsResources, &cuvs::ValidatedDevice
 pub fn cuvs::IvfFlatIndex<T>::close(self) -> cuvs::Result<()>
 pub fn cuvs::IvfFlatIndex<T>::columns(&self) -> usize
 pub fn cuvs::IvfFlatIndex<T>::rows(&self) -> usize
-pub fn cuvs::IvfFlatIndex<T>::search_into(&self, &cuvs::ValidatedDeviceTensor<'_, T>, usize, cuvs::IvfFlatSearchParams, &mut cuvs::DeviceBuffer<i64>, &mut cuvs::DeviceBuffer<f32>) -> cuvs::Result<cuvs::KnnSearchOutput>
+pub fn cuvs::IvfFlatIndex<T>::search_into(&self, &cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, usize, cuvs::IvfFlatSearchParams, &mut cuvs::DeviceBuffer<i64>, &mut cuvs::DeviceBuffer<f32>) -> cuvs::Result<cuvs::KnnSearchOutput>
 impl<T: cuvs::IvfElement> core::fmt::Debug for cuvs::IvfFlatIndex<T>
 pub fn cuvs::IvfFlatIndex<T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<T: cuvs::IvfElement> core::marker::Send for cuvs::IvfFlatIndex<T>
+impl<T: cuvs::IvfElement> core::marker::Sync for cuvs::IvfFlatIndex<T>
 impl<T: cuvs::IvfElement> core::ops::drop::Drop for cuvs::IvfFlatIndex<T>
 pub fn cuvs::IvfFlatIndex<T>::drop(&mut self)
 pub struct cuvs::IvfFlatIndexParams
@@ -200,9 +206,11 @@ pub fn cuvs::IvfPqIndex<T>::build(&cuvs::CuvsResources, &cuvs::ValidatedDeviceTe
 pub fn cuvs::IvfPqIndex<T>::close(self) -> cuvs::Result<()>
 pub fn cuvs::IvfPqIndex<T>::columns(&self) -> usize
 pub fn cuvs::IvfPqIndex<T>::rows(&self) -> usize
-pub fn cuvs::IvfPqIndex<T>::search_into(&self, &cuvs::ValidatedDeviceTensor<'_, T>, usize, cuvs::IvfPqSearchParams, &mut cuvs::DeviceBuffer<i64>, &mut cuvs::DeviceBuffer<f32>) -> cuvs::Result<cuvs::KnnSearchOutput>
+pub fn cuvs::IvfPqIndex<T>::search_into(&self, &cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, usize, cuvs::IvfPqSearchParams, &mut cuvs::DeviceBuffer<i64>, &mut cuvs::DeviceBuffer<f32>) -> cuvs::Result<cuvs::KnnSearchOutput>
 impl<T: cuvs::IvfElement> core::fmt::Debug for cuvs::IvfPqIndex<T>
 pub fn cuvs::IvfPqIndex<T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<T: cuvs::IvfElement> core::marker::Send for cuvs::IvfPqIndex<T>
+impl<T: cuvs::IvfElement> core::marker::Sync for cuvs::IvfPqIndex<T>
 impl<T: cuvs::IvfElement> core::ops::drop::Drop for cuvs::IvfPqIndex<T>
 pub fn cuvs::IvfPqIndex<T>::drop(&mut self)
 pub struct cuvs::IvfPqIndexParams

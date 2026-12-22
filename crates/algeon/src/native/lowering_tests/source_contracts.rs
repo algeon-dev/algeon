@@ -10,7 +10,10 @@ use datafusion::{
     physical_optimizer::PhysicalOptimizerRule,
 };
 use parquet::arrow::{ArrowWriter, RowNumber};
-use query_planning::source::CredentialMode;
+use query_planning::{
+    plan::{VectorIndexCacheBypass, VectorRelationBinding, VectorRowIdBinding, vector_dataset_fingerprint},
+    source::CredentialMode,
+};
 use query_runtime::runtime::{S3SourceStorageProfile, SourceStorageProfile};
 
 use super::*;
@@ -1026,6 +1029,29 @@ fn s3_parquet_object_store_scan_lowers_to_remote_native_source() {
     assert_s3_remote_native_source(source, expected_uri);
     assert_eq!(result.source_diagnostics[0].source_read_strategy, source.diagnostics.source_read_strategy);
     assert_eq!(result.source_diagnostics[0].credential_mode, source.diagnostics.credential_mode);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn s3_object_identity_decides_vector_index_reuse() {
+    let dir = unique_temp_dir("algeon-datafusion-native-lowering-s3-vector-identity");
+    let path = dir.join("input.parquet");
+    write_numeric_parquet_file(&path);
+    let dataset = VectorRelationBinding::new(0, VectorRowIdBinding::RowIndex, ["payload"]);
+    let fingerprint = |e_tag: Option<&str>, version: Option<&str>| {
+        let scan = object_scan_with_identity(&path, e_tag, version);
+        let result = lower_physical_plan_to_native(scan, &ParquetReadStrategyConfig::default()).unwrap();
+        vector_dataset_fingerprint(result.selected_plan(), &dataset, |_| None)
+    };
+
+    let first = fingerprint(Some("\"a\""), None).unwrap();
+    assert_eq!(fingerprint(Some("\"a\""), None).unwrap(), first);
+    assert_ne!(fingerprint(Some("\"b\""), None).unwrap(), first);
+    assert_ne!(fingerprint(None, Some("v1")).unwrap(), fingerprint(None, Some("v2")).unwrap());
+    for unstable in [fingerprint(Some("W/\"a\""), None), fingerprint(None, None)] {
+        assert_eq!(unstable, Err(VectorIndexCacheBypass::UnstableSourceIdentity));
+    }
 
     fs::remove_dir_all(dir).unwrap();
 }

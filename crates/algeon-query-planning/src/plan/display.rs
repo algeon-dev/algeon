@@ -332,6 +332,13 @@ fn format_vector_algorithm_params(params: &super::VectorAlgorithmParams) -> Stri
             params.max_iterations,
             params.search_algo
         ),
+        super::VectorAlgorithmParams::ResidentIndexSearch(params) => format!(
+            "resident_index queries=({}) k={} metric={} search={:?}",
+            format_vector_relation(&params.queries),
+            params.k,
+            params.metric,
+            params.search,
+        ),
         super::VectorAlgorithmParams::PairwiseDistance(params) => format!(
             "x=({}) y=({}) metric={}",
             format_vector_relation(&params.x),

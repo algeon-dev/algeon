@@ -35,7 +35,15 @@ impl Default for IvfFlatSearchParams {
     }
 }
 
-/// Query-local owned IVF-Flat index. Native build copies the indexed vectors.
+/// Owned IVF-Flat index. Native build copies the indexed vectors.
+///
+/// # Concurrent search
+///
+/// The index is `Send` and `Sync`. Native search takes `const index&` and one
+/// `raft::resources` per call (ivf_flat_search.cuh:415-423, ivf_flat.cpp:70-93).
+/// The center norms and accumulated list sizes it reads are written by build
+/// and extend only, and the process-wide kernel cache is locked
+/// (rtcx/algorithm_planner.hpp:21-24).
 pub struct IvfFlatIndex<T: IvfElement> {
     raw: Option<NonNull<cuvs_sys::cuvsIvfFlatIndex>>,
     resources: CuvsResources,
@@ -44,6 +52,14 @@ pub struct IvfFlatIndex<T: IvfElement> {
     n_lists: u32,
     _element: PhantomData<T>,
 }
+
+// SAFETY: the native index carries no creator-thread identity. The retained
+// build resources are used only to destroy the index, which takes `&mut self`,
+// holds the binding extension's execution gate and enters the recorded device.
+unsafe impl<T: IvfElement> Send for IvfFlatIndex<T> {}
+// SAFETY: shared access reaches native code only through `search_into`, which
+// reads the index and uses the caller's resources; see "Concurrent search".
+unsafe impl<T: IvfElement> Sync for IvfFlatIndex<T> {}
 
 impl<T: IvfElement> IvfFlatIndex<T> {
     pub fn build(
@@ -119,8 +135,14 @@ impl<T: IvfElement> IvfFlatIndex<T> {
     }
 
     /// Search outputs are `[queries.rows(), k]` row-major. Missing neighbors have ordinal `i64::MAX`.
+    ///
+    /// `resources` belongs to the caller and may differ from the build
+    /// resources: its runtime owns the queries, the outputs and the search
+    /// workspace. Searches with different resources may run at the same time.
+    /// Synchronize that runtime before destroying the index.
     pub fn search_into(
         &self,
+        resources: &CuvsResources,
         queries: &ValidatedDeviceTensor<'_, T>,
         k: usize,
         params: IvfFlatSearchParams,
@@ -138,7 +160,12 @@ impl<T: IvfElement> IvfFlatIndex<T> {
         if params.n_probes == 0 || params.n_probes > self.n_lists {
             return Err(invalid_input(operation, "n_probes must be between 1 and n_lists"));
         }
-        validate_matrix_binding(&self.resources, queries, operation)?;
+        if resources.device() != self.resources.device() {
+            return Err(invalid_input(operation, "search resources and index must use the same CUDA device")
+                .with_context("search_device", resources.device().ordinal())
+                .with_context("index_device", self.resources.device().ordinal()));
+        }
+        validate_matrix_binding(resources, queries, operation)?;
         if matrix_layout(queries, operation)? != MatrixLayout::RowMajor || queries.columns()? != self.columns {
             return Err(invalid_input(
                 operation,
@@ -155,10 +182,10 @@ impl<T: IvfElement> IvfFlatIndex<T> {
                 format!("neighbors and distances must each contain n_queries * k ({output_len}) elements"),
             ));
         }
-        let mut neighbors_view = neighbors.as_tensor_mut(&self.resources, &[n_queries, k], None, 0)?;
-        let mut distances_view = distances.as_tensor_mut(&self.resources, &[n_queries, k], None, 0)?;
+        let mut neighbors_view = neighbors.as_tensor_mut(resources, &[n_queries, k], None, 0)?;
+        let mut distances_view = distances.as_tensor_mut(resources, &[n_queries, k], None, 0)?;
         let raw = self.raw.ok_or_else(|| invalid_state(operation, "the IVF-Flat index has been closed"))?;
-        self.resources.with_native(operation, |native| {
+        resources.with_native(operation, |native| {
             let mut config = ParamsHandle::new(
                 cuvs_sys::cuvsIvfFlatSearchParamsCreate,
                 cuvs_sys::cuvsIvfFlatSearchParamsDestroy,

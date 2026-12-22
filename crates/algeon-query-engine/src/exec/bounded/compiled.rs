@@ -26,6 +26,7 @@ use lanes::{
     LaneDispatchSupport, is_resident_aggregate_lane_pipeline, is_resident_sort_lane_pipeline, run_resident_lane_borrow,
 };
 use query_planning::{
+    admission::AdmittedPlan,
     error::Result,
     pipeline::{CompiledPipeline, PipelineTask, PipelineTaskId, PipelineTaskKind, ResidentLifetime},
     plan::{QueryPlan, ResultSink},
@@ -43,7 +44,7 @@ use query_runtime::{
 pub(in crate::exec::bounded) use resource::CompiledGpuResource;
 use scheduler::CompiledPipelineScheduler;
 
-use crate::exec::{ExecutionMetrics, output::QueryOutput};
+use crate::exec::{ExecutionMetrics, ResidentVectorIndexUse, output::QueryOutput};
 
 /// Runs one compiled pipeline to its sink output on the calling thread.
 ///
@@ -54,13 +55,13 @@ use crate::exec::{ExecutionMetrics, output::QueryOutput};
 /// `Err` the scheduler has already released every resident payload.
 pub(in crate::exec::bounded) fn execute_compiled_pipeline(
     context: &ExecutionContext,
-    plan: &QueryPlan,
-    policy: PlanningPolicy,
-    pipeline: &CompiledPipeline,
+    admitted: &AdmittedPlan,
     mut gpu_inputs: GpuResidentInputMap,
+    vector_index: Option<ResidentVectorIndexUse>,
     metrics: &ExecutionMetrics,
     observation_scope: Option<&RuntimeExecutionObservationScope>,
 ) -> Result<QueryOutput> {
+    let (plan, policy, pipeline) = (admitted.plan(), admitted.policy(), admitted.pipeline());
     if let Some(scope) = observation_scope {
         record_compiled_pipeline_topology(scope, pipeline, context.runtime()?.device().ordinal());
     }
@@ -73,6 +74,7 @@ pub(in crate::exec::bounded) fn execute_compiled_pipeline(
         (completed, QueryOutput::GpuResident(output), false)
     } else {
         let mut executor = CompiledGpuTaskExecutor::new_owned(context, plan, policy, pipeline, gpu_inputs, metrics)?;
+        executor.vector_index = vector_index;
         let mut state = match observation_scope {
             Some(scope) => scheduler.run_observed(&mut executor, scope)?,
             None => scheduler.run(&mut executor)?,

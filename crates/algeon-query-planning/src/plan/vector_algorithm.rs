@@ -18,6 +18,7 @@ mod ivf_pq;
 mod kmeans;
 mod pairwise;
 mod pca;
+mod resident_index;
 mod top_k;
 
 pub use brute_force::VectorBruteForceKnnParams;
@@ -34,6 +35,10 @@ pub use ivf_pq::{VectorIvfPqCodebookKind, VectorIvfPqParams};
 pub use kmeans::{VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams};
 pub use pairwise::VectorPairwiseDistanceParams;
 pub use pca::{VectorPcaParams, VectorPcaSolver};
+pub use resident_index::{
+    ResidentVectorIndexKey, VectorIndexCacheBypass, VectorIndexSearch, VectorResidentIndexSearchParams,
+    vector_dataset_fingerprint,
+};
 pub use top_k::VectorTopKParams;
 
 /// Algorithm-specific vector parameter payload.
@@ -47,6 +52,8 @@ pub enum VectorAlgorithmParams {
     IvfPq(VectorIvfPqParams),
     /// Query-local graph search parameters.
     Cagra(VectorCagraParams),
+    /// Search of an index that the executor supplies.
+    ResidentIndexSearch(VectorResidentIndexSearchParams),
     /// Pairwise metric values between two relations.
     PairwiseDistance(VectorPairwiseDistanceParams),
     /// Ranked values selected within each input vector.
@@ -60,6 +67,14 @@ pub enum VectorAlgorithmParams {
 impl VectorAlgorithmParams {
     /// Whether this payload matches the declared algorithm.
     pub const fn supports_algorithm(&self, algorithm: VectorAlgorithm) -> bool {
+        if let Self::ResidentIndexSearch(params) = self {
+            return matches!(
+                (params.algorithm(), algorithm),
+                (VectorAlgorithm::IvfFlat, VectorAlgorithm::IvfFlat)
+                    | (VectorAlgorithm::IvfPq, VectorAlgorithm::IvfPq)
+                    | (VectorAlgorithm::Cagra, VectorAlgorithm::Cagra)
+            );
+        }
         matches!(
             (self, algorithm),
             (Self::BruteForceKnn(_), VectorAlgorithm::BruteForceKnn)
@@ -73,6 +88,22 @@ impl VectorAlgorithmParams {
         )
     }
 
+    /// Dataset of a call that builds an index, or `None` for a call that builds
+    /// none.
+    pub const fn index_dataset(&self) -> Option<&VectorRelationBinding> {
+        match self {
+            Self::IvfFlat(params) => Some(&params.dataset),
+            Self::IvfPq(params) => Some(&params.dataset),
+            Self::Cagra(params) => Some(&params.dataset),
+            Self::BruteForceKnn(_)
+            | Self::ResidentIndexSearch(_)
+            | Self::PairwiseDistance(_)
+            | Self::TopK(_)
+            | Self::KMeans(_)
+            | Self::Pca(_) => None,
+        }
+    }
+
     /// Visit relation bindings in stable semantic execution order.
     pub fn relation_bindings(&self) -> Box<dyn Iterator<Item = &VectorRelationBinding> + '_> {
         match self {
@@ -81,6 +112,7 @@ impl VectorAlgorithmParams {
             Self::IvfPq(params) => Box::new([&params.dataset, &params.queries].into_iter()),
             Self::Cagra(params) => Box::new([&params.dataset, &params.queries].into_iter()),
             Self::PairwiseDistance(params) => Box::new([&params.x, &params.y].into_iter()),
+            Self::ResidentIndexSearch(params) => Box::new(std::iter::once(&params.queries)),
             Self::TopK(params) => Box::new(std::iter::once(&params.input)),
             Self::KMeans(params) => Box::new(std::iter::once(&params.input).chain(params.initial_centroids.iter())),
             Self::Pca(params) => Box::new(std::iter::once(&params.input)),

@@ -2,7 +2,7 @@ use std::{marker::PhantomData, mem, ptr, ptr::NonNull};
 
 use crate::{
     brute_force::{DistanceMetric, KnnSearchOutput, matrix_layout, validate_matrix_binding},
-    device::{DeviceBuffer, MatrixLayout, ValidatedDeviceTensor},
+    device::{DeviceBuffer, MatrixLayout, OwnedMatrix, ValidatedDeviceTensor},
     dlpack::DlpackTensor,
     elements::CagraElement,
     error::{Result, check_cuvs, from_cudf, invalid_input, invalid_state, require_nonzero, unsupported},
@@ -71,16 +71,52 @@ impl Drop for DatasetHandle {
     }
 }
 
-/// Query-local CAGRA index with a device-padded dataset. Rows already aligned
-/// to 16 bytes use a borrowed padded view; other rows use an owning padded copy.
-/// Native search requires a device-padded index (components/cuvs/cuvs/c/src/neighbors/cagra.cpp:2134).
+/// CAGRA index with a device-padded dataset. Native search requires a
+/// device-padded index (components/cuvs/cuvs/c/src/neighbors/cagra.cpp:2134).
+///
+/// Rows already aligned to 16 bytes use a padded view of the dataset, which
+/// [`build`](Self::build) borrows and [`build_owned`](Self::build_owned)
+/// stores in the index. Other rows use an owning padded copy.
+///
+/// # Concurrent search
+///
+/// The index is `Send` and `Sync`. Native search takes `const index&` and one
+/// `raft::resources` per call (cagra.hpp:1406-1415, cagra.cpp:945-977); the
+/// index has no mutable or lazily computed member, and cosine dataset norms
+/// are computed at construction (cagra.hpp:684-689). Search state that outlives
+/// a call is either in the caller's resources (the dataset descriptor cache,
+/// factory.cuh:174-182) or in the process-wide kernel cache, which is locked
+/// (rtcx/algorithm_planner.hpp:21-24). The persistent runner is the exception
+/// and stays disabled because [`CagraSearchParams`] does not expose it.
 pub struct CagraIndex<'data, T: CagraElement> {
     raw: Option<NonNull<cuvs_sys::cuvsCagraIndex>>,
+    // Declared before `storage`, which its padded view can point into.
     dataset: DatasetHandle,
+    storage: Option<OwnedMatrix<T>>,
     resources: CuvsResources,
     rows: usize,
     columns: usize,
     _dataset_borrow: PhantomData<&'data T>,
+}
+
+// SAFETY: the native index and dataset carry no creator-thread identity. The
+// retained build resources are used only to destroy the index, which takes
+// `&mut self`, holds the binding extension's execution gate and enters the
+// recorded device.
+unsafe impl<T: CagraElement> Send for CagraIndex<'_, T> {}
+// SAFETY: shared access reaches native code only through `search_into`, which
+// reads the index and uses the caller's resources; see "Concurrent search".
+unsafe impl<T: CagraElement> Sync for CagraIndex<'_, T> {}
+
+struct NativeCagraIndex {
+    raw: NonNull<cuvs_sys::cuvsCagraIndex>,
+    dataset: DatasetHandle,
+    rows: usize,
+    columns: usize,
+}
+
+fn row_pitch_is_padded<T>(columns: usize) -> bool {
+    columns.is_multiple_of(16 / mem::size_of::<T>())
 }
 
 impl<'data, T: CagraElement> CagraIndex<'data, T> {
@@ -93,7 +129,28 @@ impl<'data, T: CagraElement> CagraIndex<'data, T> {
         dataset: &ValidatedDeviceTensor<'data, T>,
         params: CagraIndexParams,
     ) -> Result<Self> {
-        let operation = "CagraIndex::build";
+        let native = Self::build_native(resources, dataset, params, "CagraIndex::build")?;
+        Ok(Self::from_native(native, None, resources))
+    }
+
+    fn from_native(native: NativeCagraIndex, storage: Option<OwnedMatrix<T>>, resources: &CuvsResources) -> Self {
+        Self {
+            raw: Some(native.raw),
+            dataset: native.dataset,
+            storage,
+            resources: resources.retain(),
+            rows: native.rows,
+            columns: native.columns,
+            _dataset_borrow: PhantomData,
+        }
+    }
+
+    fn build_native(
+        resources: &CuvsResources,
+        dataset: &ValidatedDeviceTensor<'_, T>,
+        params: CagraIndexParams,
+        operation: &'static str,
+    ) -> Result<NativeCagraIndex> {
         validate_matrix_binding(resources, dataset, operation)?;
         if matrix_layout(dataset, operation)? != MatrixLayout::RowMajor {
             return Err(invalid_input(operation, "CAGRA dataset must be contiguous row-major"));
@@ -138,7 +195,7 @@ impl<'data, T: CagraElement> CagraIndex<'data, T> {
             }
         }
         let parts = dataset.as_tensor().parts();
-        let row_pitch_aligned = columns.is_multiple_of(16 / mem::size_of::<T>());
+        let row_pitch_aligned = row_pitch_is_padded::<T>(columns);
         let effective_address = parts.data.as_ptr().wrapping_byte_add(parts.byte_offset).addr();
         if row_pitch_aligned && !effective_address.is_multiple_of(16) {
             // The pinned owning-copy path rejects device input with an already padded row pitch.
@@ -198,20 +255,19 @@ impl<'data, T: CagraElement> CagraIndex<'data, T> {
                 }
                 return Err(error);
             }
-            Ok(Self {
-                raw: Some(raw),
-                dataset: padded,
-                resources: resources.retain(),
-                rows,
-                columns,
-                _dataset_borrow: PhantomData,
-            })
+            Ok(NativeCagraIndex { raw, dataset: padded, rows, columns })
         })
     }
 
     /// Search outputs are `[queries.rows(), k]`. Missing neighbors have ordinal `i64::MAX`.
+    ///
+    /// `resources` belongs to the caller and may differ from the build
+    /// resources: its runtime owns the queries, the outputs and the search
+    /// workspace. Searches with different resources may run at the same time.
+    /// Synchronize that runtime before destroying the index.
     pub fn search_into(
         &self,
+        resources: &CuvsResources,
         queries: &ValidatedDeviceTensor<'_, T>,
         k: usize,
         params: CagraSearchParams,
@@ -231,7 +287,12 @@ impl<'data, T: CagraElement> CagraIndex<'data, T> {
                 "k must not exceed dataset rows or itopk_size; search_width must be positive and single_cta itopk_size must not exceed 1024",
             ));
         }
-        validate_matrix_binding(&self.resources, queries, operation)?;
+        if resources.device() != self.resources.device() {
+            return Err(invalid_input(operation, "search resources and index must use the same CUDA device")
+                .with_context("search_device", resources.device().ordinal())
+                .with_context("index_device", self.resources.device().ordinal()));
+        }
+        validate_matrix_binding(resources, queries, operation)?;
         if matrix_layout(queries, operation)? != MatrixLayout::RowMajor || queries.columns()? != self.columns {
             return Err(invalid_input(
                 operation,
@@ -248,10 +309,10 @@ impl<'data, T: CagraElement> CagraIndex<'data, T> {
                 format!("neighbors and distances must each contain n_queries * k ({output_len}) elements"),
             ));
         }
-        let mut neighbors_view = neighbors.as_tensor_mut(&self.resources, &[n_queries, k], None, 0)?;
-        let mut distances_view = distances.as_tensor_mut(&self.resources, &[n_queries, k], None, 0)?;
+        let mut neighbors_view = neighbors.as_tensor_mut(resources, &[n_queries, k], None, 0)?;
+        let mut distances_view = distances.as_tensor_mut(resources, &[n_queries, k], None, 0)?;
         let raw = self.raw.ok_or_else(|| invalid_state(operation, "the CAGRA index has been closed"))?;
-        self.resources.with_native(operation, |native| {
+        resources.with_native(operation, |native| {
             let mut config = ParamsHandle::new(
                 cuvs_sys::cuvsCagraSearchParamsCreate,
                 cuvs_sys::cuvsCagraSearchParamsDestroy,
@@ -331,6 +392,20 @@ impl<'data, T: CagraElement> CagraIndex<'data, T> {
     }
 }
 
+impl<T: CagraElement> CagraIndex<'static, T> {
+    /// Builds an index that owns its dataset. The preconditions are those of
+    /// [`build`](CagraIndex::build). The index stores `dataset` when its row
+    /// pitch is a multiple of 16 bytes, and an owning padded copy otherwise.
+    pub fn build_owned(resources: &CuvsResources, dataset: OwnedMatrix<T>, params: CagraIndexParams) -> Result<Self> {
+        let native = {
+            let tensor = dataset.as_validated_tensor(resources)?;
+            Self::build_native(resources, &tensor, params, "CagraIndex::build_owned")?
+        };
+        let storage = row_pitch_is_padded::<T>(native.columns).then_some(dataset);
+        Ok(Self::from_native(native, storage, resources))
+    }
+}
+
 impl<T: CagraElement> Drop for CagraIndex<'_, T> {
     fn drop(&mut self) {
         let _ = self.close_inner("CagraIndex::drop");
@@ -344,6 +419,7 @@ impl<T: CagraElement> std::fmt::Debug for CagraIndex<'_, T> {
             .field("rows", &self.rows)
             .field("columns", &self.columns)
             .field("dataset", &self.dataset.0)
+            .field("owns_dataset_view", &self.storage.is_some())
             .finish_non_exhaustive()
     }
 }

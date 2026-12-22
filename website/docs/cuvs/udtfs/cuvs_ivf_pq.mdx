@@ -1,7 +1,7 @@
 ---
 title: IVF-PQ
 sidebar_label: IVF-PQ
-description: "Query-local product-quantized inverted-file nearest-neighbor search."
+description: "Product-quantized inverted-file nearest-neighbor search."
 slug: /cuvs/udtfs/cuvs_ivf_pq
 sidebar_position: 5
 ---
@@ -86,7 +86,7 @@ import Examples from '../_examples/cuvs_ivf_pq.mdx';
 
 ## Limits
 
-- Builds and frees its index during each query execution; executions never share an index.
+- Later queries reuse the index when the dataset reads whole Parquet files without a filter, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). Otherwise each execution builds and frees its own index.
 - Product quantization is lossy even when all lists are probed. Missing neighbors are omitted and valid ranks remain contiguous.
 - The dataset must be non-empty; n_lists must not exceed its row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.
 - Dataset and query dimensions and element types must match. Cosine requires at least two dimensions. Nonzero pq_dim * pq_bits must be divisible by 8; dimensions are padded when needed.

@@ -15,14 +15,18 @@ use query_planning::{
     pipeline::{PipelineTaskKind, compile_pipeline},
     plan::{
         CuvsOperation, JoinKey, JoinOutputColumn, JoinSide, JoinSpec, JoinType, NodeId, PlanNode, ProjectionOutput,
-        QueryPlan, QueryPlanBuilder, VectorAlgorithm, VectorAlgorithmParams, VectorAlgorithmSpec,
-        VectorBruteForceKnnParams, VectorDistanceMetric, VectorKMeansMetric, VectorKMeansParams, VectorPcaParams,
-        VectorRelationBinding, VectorRowIdBinding, canonicalize_cuvs_options, vector_kmeans_output_schema,
-        vector_knn_output_schema, vector_pairwise_distance_output_schema, vector_pca_output_schema,
-        vector_top_k_output_schema,
+        QueryPlan, QueryPlanBuilder, ResidentVectorIndexKey, SourceRowsetFingerprint, VectorAlgorithm,
+        VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams, VectorCagraBuildAlgo, VectorCagraParams,
+        VectorCagraSearchAlgo, VectorDistanceMetric, VectorIndexCacheBypass, VectorIvfFlatParams, VectorIvfPqParams,
+        VectorKMeansMetric, VectorKMeansParams, VectorPcaParams, VectorRelationBinding, VectorRowIdBinding,
+        canonicalize_cuvs_options, vector_dataset_fingerprint, vector_kmeans_output_schema, vector_knn_output_schema,
+        vector_pairwise_distance_output_schema, vector_pca_output_schema, vector_top_k_output_schema,
     },
     policy::PlanningPolicy,
-    source::{GpuResidentSource, LocalParquetSource, SourceNode},
+    source::{
+        CredentialMode, ExcludedRows, GpuResidentSource, LocalParquetFile, LocalParquetSource, ResolvedParquetSource,
+        SourceNode,
+    },
 };
 
 #[test]
@@ -746,6 +750,215 @@ fn vector_algorithm_composes_with_relational_tasks_and_keeps_resident_handoffs()
     let output = pipeline.resources().iter().find(|resource| resource.id() == output_resource).unwrap();
     assert_eq!(output.producer(), vector_task.id());
     assert!(output.consumers().contains(&downstream_task.id()));
+}
+
+#[test]
+fn resident_index_key_covers_the_rowset_and_build_settings_but_no_search_setting() {
+    let cuvs_version = (26, 12, 0);
+    let source = dataset_fingerprint(dataset_source(dataset_file()));
+    let key = |source: &SourceRowsetFingerprint, params: &VectorAlgorithmParams| {
+        ResidentVectorIndexKey::new(source.clone(), params, cuvs_version).expect("an index algorithm")
+    };
+
+    let cagra =
+        VectorCagraParams::new(dataset_binding("id"), dataset_binding("id"), 10, VectorDistanceMetric::SqEuclidean);
+    let cagra_key = |edit: &dyn Fn(&mut VectorCagraParams)| {
+        let mut params = cagra.clone();
+        edit(&mut params);
+        key(&source, &VectorAlgorithmParams::Cagra(params))
+    };
+    let base = cagra_key(&|_params| {});
+    let same_index: [&dyn Fn(&mut VectorCagraParams); 5] = [
+        &|params| params.k = 1,
+        &|params| params.itopk_size = 512,
+        &|params| params.search_width = 4,
+        &|params| params.max_iterations = 7,
+        &|params| params.search_algo = VectorCagraSearchAlgo::MultiCta,
+    ];
+    for edit in same_index {
+        assert_eq!(cagra_key(edit), base);
+    }
+    let other_index: [&dyn Fn(&mut VectorCagraParams); 4] = [
+        &|params| params.metric = VectorDistanceMetric::InnerProduct,
+        &|params| params.graph_degree += 1,
+        &|params| params.intermediate_graph_degree += 1,
+        &|params| params.build_algo = VectorCagraBuildAlgo::NnDescent,
+    ];
+    for edit in other_index {
+        assert_ne!(cagra_key(edit), base);
+    }
+    assert_ne!(
+        ResidentVectorIndexKey::new(source.clone(), &VectorAlgorithmParams::Cagra(cagra.clone()), (26, 12, 1)),
+        Some(base)
+    );
+
+    let ivf_flat = VectorIvfFlatParams::new(
+        dataset_binding("id"),
+        dataset_binding("id"),
+        10,
+        VectorDistanceMetric::SqEuclidean,
+        8,
+    );
+    let ivf_pq =
+        VectorIvfPqParams::new(dataset_binding("id"), dataset_binding("id"), 10, VectorDistanceMetric::SqEuclidean, 8);
+    let flat_key = key(&source, &VectorAlgorithmParams::IvfFlat(ivf_flat.clone()));
+    let pq_key = key(&source, &VectorAlgorithmParams::IvfPq(ivf_pq.clone()));
+    assert_ne!(flat_key, pq_key);
+    let probes = VectorIvfFlatParams { n_probes: ivf_flat.n_probes + 1, ..ivf_flat.clone() };
+    assert_eq!(key(&source, &VectorAlgorithmParams::IvfFlat(probes)), flat_key);
+    let lists = VectorIvfFlatParams { n_lists: 9, ..ivf_flat };
+    assert_ne!(key(&source, &VectorAlgorithmParams::IvfFlat(lists)), flat_key);
+    let codebook_bits = VectorIvfPqParams { pq_bits: ivf_pq.pq_bits - 1, ..ivf_pq };
+    assert_ne!(key(&source, &VectorAlgorithmParams::IvfPq(codebook_bits)), pq_key);
+
+    let other_rowsets = [
+        dataset_file().with_stable_id("local:/tmp/vectors.parquet:4096:mtime=2"),
+        dataset_file().with_file_size_bytes(4097),
+        dataset_file().with_row_groups(vec![0]),
+        dataset_file().with_excluded_rows(ExcludedRows::from_ranges([1..2, 3..4]).expect("deleted rows")),
+    ];
+    for file in other_rowsets {
+        assert_ne!(dataset_fingerprint(dataset_source(file)), source);
+    }
+
+    let object = |identity: &str| dataset_source(object_file(identity));
+    let first = dataset_fingerprint(object("\"etag-1\""));
+    assert_eq!(dataset_fingerprint(object("\"etag-1\"")), first);
+    assert_ne!(dataset_fingerprint(object("\"etag-2\"")), first, "a rewritten object has another key");
+}
+
+#[test]
+fn resident_index_dataset_follows_projections_and_names_the_reason_for_every_other_input() {
+    let direct = dataset_fingerprint(dataset_source(dataset_file()));
+    let projected = |vector: Expr| {
+        let mut builder = QueryPlanBuilder::new();
+        let source = builder.add_source(SourceNode::LocalParquet(dataset_source(dataset_file())));
+        let outputs = vec![
+            ProjectionOutput::new(Expr::column("id"), Field::new("item", DataType::Int64, false)),
+            ProjectionOutput::new(vector, Field::new("x", DataType::Float32, false)),
+            ProjectionOutput::new(Expr::column("y"), Field::new("y", DataType::Float32, false)),
+        ];
+        let root = builder.add_projection(source, outputs).expect("projection");
+        builder.finish_gpu_resident(root).expect("projected dataset")
+    };
+    assert_eq!(
+        vector_dataset_fingerprint(&projected(Expr::column("x")), &dataset_binding("item"), |_| None),
+        Ok(direct.clone())
+    );
+    assert_ne!(
+        vector_dataset_fingerprint(&projected(Expr::column("y")), &dataset_binding("item"), |_| None),
+        Ok(direct),
+        "the key names the source column that a projection renames"
+    );
+    assert_eq!(
+        vector_dataset_fingerprint(
+            &projected(Expr::binary(Expr::column("x"), BinaryOp::Add, Expr::column("y"))),
+            &dataset_binding("item"),
+            |_| None,
+        ),
+        Err(VectorIndexCacheBypass::ComputedColumn)
+    );
+
+    // The union binds the second input by position, not by its column names.
+    let other_file = || {
+        LocalParquetFile::new("/tmp/more-vectors.parquet")
+            .with_stable_id("local:/tmp/more-vectors.parquet:100:mtime=1")
+            .with_file_size_bytes(100)
+    };
+    let union = |first: LocalParquetFile, second: LocalParquetFile, second_x: &str| {
+        let mut builder = QueryPlanBuilder::new();
+        let first = builder.add_source(SourceNode::LocalParquet(dataset_source(first)));
+        let second = builder.add_source(SourceNode::LocalParquet(dataset_source(second)));
+        let renamed = [("b", DataType::Int64, "id"), ("c", DataType::Float32, second_x), ("a", DataType::Float32, "y")]
+            .into_iter()
+            .map(|(name, data_type, column)| {
+                ProjectionOutput::new(Expr::column(column), Field::new(name, data_type, false))
+            })
+            .collect();
+        let second = builder.add_projection(second, renamed).expect("projection");
+        let root = builder.add_union(vec![first, second], relation_schema("id")).expect("union");
+        let plan = builder.finish_gpu_resident(root).expect("union dataset");
+        vector_dataset_fingerprint(&plan, &dataset_binding("id"), |_| None).expect("a union of files has a key")
+    };
+    let both = union(dataset_file(), other_file(), "x");
+    assert_eq!(union(dataset_file(), other_file(), "x"), both);
+    assert_ne!(union(other_file(), dataset_file(), "x"), both, "the input order fixes the row order");
+    assert_ne!(union(dataset_file(), other_file(), "y"), both, "each input names its own source columns");
+
+    let filter = || Expr::binary(Expr::column("id"), BinaryOp::Gt, Expr::literal(LiteralValue::Int64(4)));
+    let bypass = |source: SourceNode, transform: &dyn Fn(&mut QueryPlanBuilder, NodeId) -> NodeId| {
+        let mut builder = QueryPlanBuilder::new();
+        let source = builder.add_source(source);
+        let root = transform(&mut builder, source);
+        let plan = builder.finish_gpu_resident(root).expect("dataset plan");
+        vector_dataset_fingerprint(&plan, &dataset_binding("id"), |_| None).expect_err("the dataset has no key")
+    };
+    let parquet = |source: LocalParquetSource| SourceNode::LocalParquet(source);
+    let unchanged = |_builder: &mut QueryPlanBuilder, source: NodeId| source;
+    assert_eq!(
+        bypass(parquet(dataset_source(dataset_file())), &|builder, source| builder
+            .add_filter(source, filter())
+            .expect("filter")),
+        VectorIndexCacheBypass::FilteredInput
+    );
+    assert_eq!(
+        bypass(parquet(dataset_source(dataset_file()).with_reader_predicate(filter())), &unchanged),
+        VectorIndexCacheBypass::FilteredInput
+    );
+    assert_eq!(
+        bypass(parquet(dataset_source(dataset_file()).with_scan_limit(Some(5))), &unchanged),
+        VectorIndexCacheBypass::TransformedInput
+    );
+    assert_eq!(
+        bypass(parquet(dataset_source(LocalParquetFile::new("/tmp/vectors.parquet"))), &unchanged),
+        VectorIndexCacheBypass::UnstableSourceIdentity
+    );
+    // A weak entity tag may stay the same when the bytes change.
+    for identity in ["", "W/\"etag-1\"", "w/\"etag-1\""] {
+        assert_eq!(
+            bypass(parquet(dataset_source(object_file(identity))), &unchanged),
+            VectorIndexCacheBypass::UnstableSourceIdentity,
+            "{identity:?}"
+        );
+    }
+    assert_eq!(
+        bypass(SourceNode::GpuResident(GpuResidentSource::new("shared", relation_schema("id"))), &unchanged),
+        VectorIndexCacheBypass::NonParquetSource
+    );
+}
+
+fn dataset_file() -> LocalParquetFile {
+    LocalParquetFile::new("/tmp/vectors.parquet")
+        .with_stable_id("local:/tmp/vectors.parquet:4096:mtime=1")
+        .with_file_size_bytes(4096)
+        .with_row_group_rows(vec![10, 10])
+}
+
+fn object_file(content_identity: &str) -> LocalParquetFile {
+    let resolved =
+        ResolvedParquetSource::remote_kvikio("s3://bucket/vectors.parquet", CredentialMode::SharedProcessEnv)
+            .with_content_identity(content_identity);
+    LocalParquetFile::from_resolved_parquet_source(resolved)
+        .expect("object source")
+        .with_file_size_bytes(4096)
+        .with_row_group_rows(vec![10, 10])
+}
+
+fn dataset_source(file: LocalParquetFile) -> LocalParquetSource {
+    let schema = relation_schema("id");
+    let columns = schema.fields().iter().map(|field| field.name().clone()).collect();
+    LocalParquetSource::from_files(vec![file], schema, columns)
+}
+
+fn dataset_binding(id: &str) -> VectorRelationBinding {
+    VectorRelationBinding::new(0, VectorRowIdBinding::column(id), ["x", "y"])
+}
+
+fn dataset_fingerprint(source: LocalParquetSource) -> SourceRowsetFingerprint {
+    let mut builder = QueryPlanBuilder::new();
+    let root = builder.add_source(SourceNode::LocalParquet(source));
+    let plan = builder.finish_gpu_resident(root).expect("dataset plan");
+    vector_dataset_fingerprint(&plan, &dataset_binding("id"), |_| None).expect("keyable dataset")
 }
 
 fn knn_plan(with_join_input: bool) -> QueryPlan {

@@ -5,11 +5,12 @@
 //! Device ledgers record admission grants, while TSV reports and DataFusion
 //! execution metrics project from runtime observation snapshots.
 
+pub use query_planning::plan::VectorIndexCacheBypass;
 pub use query_runtime::{
     metrics::{
         BACKEND_ATTEMPT_DURATION_BUCKETS_NS, BACKEND_METRIC_DESCRIPTORS, BackendDurationProjectionError, BackendMetric,
         BackendMetricDescriptor, BackendMetricKind, BackendMetricLabel, BackendMetricUnit, BackendMetricUpdatePoint,
-        backend_metric_descriptors,
+        VectorIndexCacheOutcome, backend_metric_descriptors,
     },
     observability::{
         AdmissionRequestId, GpuJobLifecycleState, RuntimeGpuJobObservation, RuntimeObservationExportError,
@@ -22,8 +23,8 @@ pub use query_runtime::{
         BackendAttemptMetricsSnapshot, BackendAttemptOutcome, BackendDeviceMetricsSnapshot, BackendDiagnostics,
         BackendHistogramProjection, BackendHistogramSnapshot, BackendMetricAttribute, BackendMetricAttributeValue,
         BackendMetricProjectionError, BackendMetricSample, BackendMetricSampleValue, BackendMetricsSnapshot,
-        CacheGraphActivity, CacheSourceActivity, CacheSourceEventSnapshot, DeviceCacheReport, DeviceFacts,
-        DeviceLedgerGrantRow, DeviceLedgerReport, DeviceMemoryFailureReport, DeviceResourceProfile,
+        CacheGraphActivity, CacheSourceActivity, CacheSourceEventSnapshot, CacheVectorIndexActivity, DeviceCacheReport,
+        DeviceFacts, DeviceLedgerGrantRow, DeviceLedgerReport, DeviceMemoryFailureReport, DeviceResourceProfile,
         DeviceTelemetrySnapshot, DeviceTelemetryStatus, GpuBackendCloseSnapshot, GpuBackendDeviceStartupRecord,
         GpuBackendFault, GpuDeviceClosure, GpuExecutionPoolSnapshot, GpuExecutionQuerySnapshot, KvikioCompatMode,
         KvikioProcessConfig, QueryServiceAdmissionSnapshot,

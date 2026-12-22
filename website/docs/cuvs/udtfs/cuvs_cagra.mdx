@@ -1,7 +1,7 @@
 ---
 title: CAGRA
 sidebar_label: CAGRA
-description: "Query-local graph approximate nearest-neighbor search."
+description: "Graph-based approximate nearest-neighbor search."
 slug: /cuvs/udtfs/cuvs_cagra
 sidebar_position: 3
 ---
@@ -85,7 +85,7 @@ import Examples from '../_examples/cuvs_cagra.mdx';
 
 ## Limits
 
-- Builds and frees its graph and padded dataset during each query execution; executions never share an index.
+- Later queries reuse the index when the dataset reads whole Parquet files without a filter, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). Otherwise each execution builds and frees its own index.
 - Approximate search may return fewer than k neighbors; missing (query, rank) rows are omitted and valid ranks remain contiguous.
 - The dataset must be non-empty, intermediate_graph_degree must be less than its row count, and graph_degree must be less than intermediate_graph_degree. k above the dataset row count searches for one neighbor per dataset row.
 - k must not exceed itopk_size. single_cta requires itopk_size no greater than 1024. cosine cannot use nn_descent.

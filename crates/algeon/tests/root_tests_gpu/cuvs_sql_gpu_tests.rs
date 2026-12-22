@@ -43,7 +43,7 @@ use datafusion::{
     physical_plan::{ExecutionPlan, collect, displayable},
     prelude::{ParquetReadOptions, SessionContext},
 };
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use parquet::arrow::ArrowWriter;
 use tokio::runtime::Builder as TestRuntimeBuilder;
 #[cfg(feature = "cugraph")]
@@ -1190,6 +1190,13 @@ fn cuvs_sql_gpu_tests_cases_1() {
                 .expect("case runtime")
                 .block_on(int8_fixed_size_list_ivf_flat_matches_self_distance_oracle())
         }),
+        ("a_disabled_cache_is_reported_and_keeps_the_query_local_index", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(a_disabled_cache_is_reported_and_keeps_the_query_local_index())
+        }),
         ("composed_cuvs_attempt_seals_metrics_of_every_native_wrapper", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
@@ -1516,6 +1523,222 @@ async fn composed_cuvs_attempt_seals_metrics_of_every_native_wrapper() {
     close_cuvs_test_backend(backend, ctx);
 }
 
+/// One kNN query's rows with the index cache outcomes and Parquet files of
+/// its attempt.
+struct KnnRun {
+    neighbors: Vec<(i64, i64, f32)>,
+    /// Rows as `<outcome>` or `bypass(<reason>)`.
+    outcomes: Vec<String>,
+    parquet_files: usize,
+}
+
+async fn run_knn(backend: &GpuBackend, ctx: &SessionContext, call: &str) -> KnnRun {
+    let attempt = backend.begin_attempt(AttemptOptions::default()).expect("begin kNN attempt");
+    let sql = format!("SELECT query_id, neighbor_id, distance FROM {call} ORDER BY query_id, rank");
+    let plan = attempt.plan_sql(ctx, &sql).await.expect("plan kNN");
+    let batches =
+        attempt.execute_physical_plan(plan, ctx).expect("execute kNN").try_collect::<Vec<_>>().await.expect("kNN rows");
+    let mut neighbors = Vec::new();
+    for batch in &batches {
+        let ids = |column: usize| batch.column(column).as_any().downcast_ref::<Int64Array>().expect("Int64 ids");
+        let distances = batch.column(2).as_any().downcast_ref::<Float32Array>().expect("Float32 distances");
+        neighbors.extend((0..batch.num_rows()).map(|row| (ids(0).value(row), ids(1).value(row), distances.value(row))));
+    }
+    attempt.completion().await;
+    let execution = attempt.sealed_native_execution_snapshot().expect("sealed kNN execution");
+    KnnRun {
+        neighbors,
+        outcomes: execution
+            .metrics
+            .vector_index_cache_rows
+            .iter()
+            .map(|row| match &row.bypass_reason {
+                Some(reason) => format!("{}({reason})", row.outcome),
+                None => row.outcome.clone(),
+            })
+            .collect(),
+        parquet_files: execution.metrics.parquet_files,
+    }
+}
+
+/// Writes `rows` distinct 8-dimensional points whose first coordinate starts at `offset`.
+fn write_index_vectors(path: &std::path::Path, rows: i64, offset: f32) {
+    let fields = std::iter::once(Field::new("id", DataType::Int64, false))
+        .chain((0..8).map(|dim| Field::new(format!("d{dim}"), DataType::Float32, false)))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(Schema::new(fields));
+    let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(1_000..1_000 + rows))];
+    columns.extend((0..8_i64).map(|dim| {
+        Arc::new(Float32Array::from_iter_values((0..rows).map(move |row| {
+            let scattered = ((row * (dim + 3) * 7_919) % 10_007) as f32 / 10_007.0;
+            if dim == 0 { offset + scattered } else { scattered }
+        }))) as ArrayRef
+    }));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("vector batch");
+    let mut writer = ArrowWriter::try_new(File::create(path).expect("create vectors"), schema, None).expect("writer");
+    writer.write(&batch).expect("write vectors");
+    writer.close().expect("finish vectors");
+}
+
+// The cache share raises the device limit, which one process installs once.
+#[tokio::test]
+async fn repeated_index_searches_reuse_one_index_until_its_key_changes() {
+    let backend = cuvs_test_backend(GpuExecutionMode::NativePreferred, 1024 * 1024 * 1024);
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    let path = dir.path().join("vectors.parquet");
+    write_index_vectors(&path, 2_048, 0.0);
+    // A new session for each file version, so that no listing cache outlives a rewrite.
+    let session = || async {
+        let ctx = cuvs_session(&backend);
+        ctx.register_parquet("vectors", path.to_str().expect("UTF-8 path"), ParquetReadOptions::default())
+            .await
+            .expect("register vectors");
+        ctx
+    };
+    let ctx = session().await;
+    let relations = "dataset => (SELECT * FROM vectors), queries => (SELECT * FROM vectors WHERE id < 1008)";
+    let exact =
+        run_knn(&backend, &ctx, &format!("cuvs_brute_force_knn({relations}, k => 5, metric => 'sqeuclidean')")).await;
+    assert!(exact.outcomes.is_empty(), "{:?}", exact.outcomes);
+
+    // The first call builds. The second changes only search settings.
+    let calls = [
+        ("cuvs_cagra", "graph_degree => 32, intermediate_graph_degree => 64", "itopk_size => 128"),
+        ("cuvs_ivf_flat", "n_lists => 8, n_probes => 8", ""),
+        ("cuvs_ivf_pq", "n_lists => 8, n_probes => 8, pq_dim => 8", ""),
+    ];
+    for (function, build, search) in calls {
+        let call = |k: usize, metric: &str, search: &str| {
+            let separator = if search.is_empty() { "" } else { ", " };
+            format!("{function}({relations}, k => {k}, metric => '{metric}', {build}{separator}{search})")
+        };
+        let built = run_knn(&backend, &ctx, &call(5, "sqeuclidean", "")).await;
+        assert_eq!(built.outcomes, ["built"], "{function}");
+        let hit = run_knn(&backend, &ctx, &call(5, "sqeuclidean", "")).await;
+        assert_eq!(hit.outcomes, ["hit"], "{function}");
+        assert_eq!(hit.neighbors, built.neighbors, "{function}");
+        assert!(hit.parquet_files < built.parquet_files, "{function}: a hit reads only the query relation");
+        if function != "cuvs_ivf_pq" {
+            let ids = |run: &KnnRun| run.neighbors.iter().map(|(query, id, _)| (*query, *id)).collect::<Vec<_>>();
+            assert_eq!(ids(&hit), ids(&exact), "{function}");
+        }
+        let other_search = run_knn(&backend, &ctx, &call(3, "sqeuclidean", search)).await;
+        assert_eq!(other_search.outcomes, ["hit"], "{function}");
+        assert_eq!(other_search.neighbors.len(), 24, "{function}");
+        let other_metric = run_knn(&backend, &ctx, &call(5, "inner_product", "")).await;
+        assert_eq!(other_metric.outcomes, ["built"], "{function}");
+    }
+
+    // DataFusion evaluates `md5`, so this result leaves the GPU at the function boundary.
+    let cagra = "graph_degree => 32, intermediate_graph_degree => 64";
+    let host_result = format!(
+        "(SELECT *, md5(CAST(neighbor_id AS VARCHAR)) AS digest \
+          FROM cuvs_cagra({relations}, k => 5, metric => 'sqeuclidean', {cagra}))"
+    );
+    let hosted = run_knn(&backend, &ctx, &host_result).await;
+    assert_eq!(hosted.outcomes, ["hit"]);
+    assert_eq!(hosted.neighbors.len(), 40);
+    let filtered = format!(
+        "cuvs_cagra(dataset => (SELECT * FROM vectors WHERE id > 1500),          queries => (SELECT * FROM vectors WHERE id < 1008), k => 5, metric => 'sqeuclidean', {cagra})"
+    );
+    let bypassed = run_knn(&backend, &ctx, &filtered).await;
+    assert_eq!(bypassed.outcomes, ["bypass(filtered_input)"]);
+    for (call, expected) in [
+        (filtered, "index_cache=bypass(filtered_input)"),
+        (format!("cuvs_cagra({relations}, k => 5, metric => 'sqeuclidean', {cagra})"), "index_cache=eligible"),
+    ] {
+        let plan = plan_sql(&ctx, &format!("SELECT * FROM {call}")).await;
+        let rendered = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(rendered.contains(expected), "{rendered}");
+    }
+
+    // Rewritten data has another key, and the old index no longer answers.
+    write_index_vectors(&path, 2_048, 100.0);
+    let ctx = session().await;
+    let call = format!(
+        "cuvs_cagra(dataset => (SELECT * FROM vectors), queries => (SELECT 1 AS id, {} ), k => 1,          metric => 'sqeuclidean', {cagra})",
+        (0..8).map(|dim| format!("CAST(0 AS REAL) AS d{dim}")).collect::<Vec<_>>().join(", ")
+    );
+    let rewritten = run_knn(&backend, &ctx, &call).await;
+    assert_eq!(rewritten.outcomes, ["built"]);
+    assert!(rewritten.neighbors[0].2 >= 10_000.0, "{:?}", rewritten.neighbors);
+    cached_searches_treat_a_large_k_and_nan_like_query_local_ones(&backend, &ctx, dir.path()).await;
+    close_cuvs_test_backend(backend, ctx);
+}
+
+/// `few` has 40 rows, below both `k` and the native default of `n_probes`.
+async fn cached_searches_treat_a_large_k_and_nan_like_query_local_ones(
+    backend: &GpuBackend,
+    ctx: &SessionContext,
+    dir: &std::path::Path,
+) {
+    for (table, offset) in [("few", 0.0), ("few_nan", f32::NAN)] {
+        let path = dir.join(format!("{table}.parquet"));
+        write_index_vectors(&path, 40, offset);
+        ctx.register_parquet(table, path.to_str().expect("UTF-8 path"), ParquetReadOptions::default())
+            .await
+            .expect("register few vectors");
+    }
+    let call = |function: &str, dataset: &str, queries: &str, options: &str| {
+        format!(
+            "{function}(dataset => (SELECT * FROM {dataset}), queries => (SELECT * FROM {queries} WHERE id < 1002), \
+                 k => 60, metric => 'sqeuclidean'{options})"
+        )
+    };
+    let exact = run_knn(backend, ctx, &call("cuvs_brute_force_knn", "few", "few", "")).await;
+    let sorted_ids = |run: &KnnRun| {
+        let mut ids = run.neighbors.iter().map(|(query, id, _)| (*query, *id)).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(exact.neighbors.len(), 80);
+    for (function, options) in [
+        ("cuvs_ivf_flat", ", n_lists => 2"),
+        ("cuvs_ivf_pq", ", n_lists => 2, pq_dim => 8, pq_bits => 4"),
+        ("cuvs_cagra", ", graph_degree => 8, intermediate_graph_degree => 16, build_algo => 'nn_descent'"),
+    ] {
+        for outcome in ["built", "hit"] {
+            let run = run_knn(backend, ctx, &call(function, "few", "few", options)).await;
+            assert_eq!(run.outcomes, [outcome], "{function}");
+            assert_eq!(sorted_ids(&run), sorted_ids(&exact), "{function} {outcome}");
+        }
+        // The first call fails in the index build, the second in the search of the index built above.
+        for (role, dataset, queries) in [("dataset", "few_nan", "few"), ("queries", "few", "few_nan")] {
+            let attempt = backend.begin_attempt(AttemptOptions::default()).expect("begin kNN attempt");
+            let sql = format!("SELECT * FROM {}", call(function, dataset, queries, options));
+            let plan = attempt.plan_sql(ctx, &sql).await.expect("plan kNN");
+            let error = attempt
+                .execute_physical_plan(plan, ctx)
+                .expect("execute kNN")
+                .try_collect::<Vec<_>>()
+                .await
+                .expect_err("NaN is not a vector value");
+            assert_rejected_input_error(&error, function, role, "d0", "non_finite_feature_value");
+        }
+    }
+}
+
+async fn a_disabled_cache_is_reported_and_keeps_the_query_local_index() {
+    let (backend, ctx) = cuvs_bounded_context();
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    let path = dir.path().join("vectors.parquet");
+    write_index_vectors(&path, 512, 0.0);
+    ctx.register_parquet("vectors", path.to_str().expect("UTF-8 path"), ParquetReadOptions::default())
+        .await
+        .expect("register vectors");
+    for _ in 0..2 {
+        let run = run_knn(
+            &backend,
+            &ctx,
+            "cuvs_ivf_flat(dataset => (SELECT * FROM vectors), queries => (SELECT * FROM vectors WHERE id = 1007),              k => 1, metric => 'sqeuclidean', n_lists => 4, n_probes => 4)",
+        )
+        .await;
+        assert_eq!(run.outcomes, ["bypass(cache_disabled)"]);
+        assert_eq!(run.neighbors, [(1_007, 1_007, 0.0)]);
+    }
+    close_cuvs_test_backend(backend, ctx);
+}
+
 /// K-means reads the CTE's columns; the join reads the same columns again.
 const KMEANS_JOIN_SQL: &str = "WITH centers AS (\
        SELECT id, CAST(SUM(d0) AS REAL) AS d0, CAST(SUM(d1) AS REAL) AS d1 FROM shared_points GROUP BY id), \
@@ -1719,8 +1942,13 @@ async fn kmeans_cte_references_read_one_evaluation_and_separate_calls_do_not() {
 }
 
 fn cuvs_test_backend_with_mode(mode: GpuExecutionMode) -> GpuBackend {
-    let profile =
-        GpuDeviceProfile::new(0).with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: 512 * 1024 * 1024 });
+    cuvs_test_backend(mode, 0)
+}
+
+fn cuvs_test_backend(mode: GpuExecutionMode, cache_cap_bytes: u64) -> GpuBackend {
+    let profile = GpuDeviceProfile::new(0)
+        .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: 512 * 1024 * 1024 + cache_cap_bytes })
+        .with_cache_cap_bytes(cache_cap_bytes);
     let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
     GpuBackend::builder()
         .with_execution_mode(mode)
@@ -1739,13 +1967,18 @@ fn cuvs_bounded_context() -> (GpuBackend, SessionContext) {
 
 fn cuvs_bounded_context_with_mode(mode: GpuExecutionMode) -> (GpuBackend, SessionContext) {
     let backend = cuvs_test_backend_with_mode(mode);
+    let ctx = cuvs_session(&backend);
+    (backend, ctx)
+}
+
+fn cuvs_session(backend: &GpuBackend) -> SessionContext {
     let state = backend
         .install_on(SessionStateBuilder::new_with_default_features())
         .expect("install backend admission on the cuVS SQL session")
         .try_with_cuvs_sql()
         .expect("install cuVS SQL")
         .build();
-    (backend, SessionContext::new_with_state(state))
+    SessionContext::new_with_state(state)
 }
 
 fn close_cuvs_test_backend(backend: GpuBackend, ctx: SessionContext) {

@@ -19,6 +19,7 @@ pub const NATIVE_DATAFUSION_EXECUTION_TSV_HEADER: &str = concat!(
     "device_to_host_materialized_bytes\tdevice_to_device_copies\tdevice_to_device_copied_bytes\t",
     "parquet_files\tparquet_bytes_known\trow_groups_selected\tread_columns\tresident_dataframe_peak_bytes\t",
     "allocator_high_water_bytes\tmax_task_observed_peak_bytes\tmax_task_retained_bytes\tgraph_runtime_rows\t",
+    "vector_index_cache_rows\t",
     "task_operator_rows\ttask_runtime_rows\tdynamic_filter_produced_count\tdynamic_filter_skipped_count\t",
     "dynamic_filter_applied_count\tdynamic_filter_row_groups_pruned\tdynamic_filter_source_bytes_pruned\t",
     "dynamic_filter_reader_predicate_rows_before\tdynamic_filter_reader_predicate_rows_after\t",

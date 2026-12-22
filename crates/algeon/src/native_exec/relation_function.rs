@@ -17,18 +17,24 @@ use datafusion::{
 };
 use futures::future::BoxFuture;
 use query_engine::exec::{
-    QueryExecutionRequest, admit_query_plan, execute_query_plan,
+    QueryExecutionRequest, ResidentVectorIndexUse, admit_query_plan, execute_query_plan,
     output::{QueryExecutionOutcome, QueryOutput},
-    preflight_query_plan,
+    preflight_query_plan, resident_vector_index_key,
 };
 use query_planning::{
     admission::AttemptCapabilityEvidence,
-    error::QueryError,
+    error::{QueryError, QueryErrorCode},
     expr::Expr as NativeExpr,
-    plan::{NodeId, PlanFingerprint, ProjectionOutput, QueryPlan, QueryPlanBuilder},
+    plan::{
+        NodeId, PlanFingerprint, ProjectionOutput, QueryPlan, QueryPlanBuilder, SourceRowsetFingerprint,
+        VectorAlgorithmParams, VectorAlgorithmSpec, VectorIndexCacheBypass,
+    },
     source::{GpuResidentSource, SourceNode},
 };
-use query_runtime::runtime::{ExecutionContext, resident::GpuResultHandle};
+use query_runtime::{
+    metrics::VectorIndexCacheOutcome,
+    runtime::{ExecutionContext, cache::resident_vector_index::ResidentVectorIndexLookup, resident::GpuResultHandle},
+};
 
 use crate::{
     error::{Error, ErrorCode, Result},
@@ -96,10 +102,39 @@ pub(crate) trait RelationFunctionSpec: Clone + std::fmt::Debug + Send + Sync + '
     /// Lowers the function into a native plan with a host Arrow sink; every
     /// other sink is derived from that plan.
     fn lower(&self, bindings: &[NativeChildBinding], schema: SchemaRef) -> Result<QueryPlan>;
+    /// The reusable index that this call builds over one of `inputs`, or
+    /// `None` for a call that builds none.
+    fn resident_index(
+        &self,
+        _inputs: &[Arc<dyn ExecutionPlan>],
+        _output_schema: &SchemaRef,
+    ) -> Option<ResidentIndexCall> {
+        None
+    }
     fn feature_available(&self) -> bool;
     fn feature_disabled(&self) -> Error;
     fn invalid_child_count(&self) -> Error;
     const TEXT: RelationFunctionText;
+}
+
+/// A call whose index can outlive the query.
+pub(crate) struct ResidentIndexCall {
+    /// Position of the relation that the index covers. A search of a retained
+    /// index does not execute it.
+    pub(crate) dataset_input: usize,
+    /// Identity of the dataset rows, or why no key can name them.
+    pub(crate) dataset: std::result::Result<SourceRowsetFingerprint, VectorIndexCacheBypass>,
+    /// The call as planned, which carries the build settings.
+    pub(crate) build: VectorAlgorithmParams,
+    /// The call without its dataset relation.
+    pub(crate) search: VectorAlgorithmSpec,
+}
+
+/// Search of a retained index, which replaces the call's own plan on a hit.
+#[derive(Clone, Debug)]
+struct ResidentIndexSearch {
+    host_plan: QueryPlan,
+    dataset_input: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +153,7 @@ pub struct RelationFunctionExec<S> {
     input_orderings: Vec<Option<LexOrdering>>,
     output_schema: SchemaRef,
     native_host_plan: QueryPlan,
+    resident_index_search: Option<ResidentIndexSearch>,
     native_execution_config: NativeExecutionConfig,
     gpu_result_input_name: String,
     prepared_staged_inputs: Option<Arc<std::sync::Mutex<Option<StagedNativeChildren>>>>,
@@ -153,6 +189,16 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         preflight_query_plan(&native_host_plan).map_err(|error| {
             Error::from_native(S::TEXT.operations.preflight, S::TEXT.messages.preflight_failed, error)
         })?;
+        let resident_index_search = spec
+            .resident_index(&inputs, &output_schema)
+            .filter(|call| call.dataset.is_ok())
+            .map(|call| {
+                let mut bindings = bindings;
+                bindings.remove(call.dataset_input);
+                resident_index_search_plan(&spec, call.search, &bindings, &output_schema)
+                    .map(|host_plan| ResidentIndexSearch { host_plan, dataset_input: call.dataset_input })
+            })
+            .transpose()?;
         let cache = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&output_schema)),
             Partitioning::UnknownPartitioning(1),
@@ -168,6 +214,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             input_orderings,
             output_schema,
             native_host_plan,
+            resident_index_search,
             native_execution_config,
             gpu_result_input_name,
             prepared_staged_inputs: None,
@@ -187,21 +234,35 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
 
     /// Host-staged children are uploaded inside this function's own scope, so
     /// only GPU-resident producer children contribute evidence and occurrences.
+    /// The cache lookup happens after admission, so the evidence admits both
+    /// the search of a retained index and the call itself. Readers take the
+    /// last scope as the scope of the output.
     fn capability_evidence_for_sink(&self, sink: RelationFunctionSink) -> Result<AttemptCapabilityEvidence> {
-        let plan = plan_for_sink(&self.native_host_plan, sink);
-        let producer_inputs = self
-            .input_names
+        let evidence = |host_plan: &QueryPlan, skipped_input: Option<usize>| {
+            let producer_inputs = self
+                .input_names
+                .iter()
+                .zip(&self.inputs)
+                .enumerate()
+                .filter(|(index, (_, input))| {
+                    Some(*index) != skipped_input && gpu_resident_producer(input.as_ref()).is_some()
+                })
+                .map(|(_, (input_name, input))| (input_name.clone(), input.as_ref()));
+            producer_bound_capability_evidence(&plan_for_sink(host_plan, sink), producer_inputs)
+        };
+        self.resident_index_search
             .iter()
-            .zip(&self.inputs)
-            .filter(|(_, input)| gpu_resident_producer(input.as_ref()).is_some())
-            .map(|(input_name, input)| (input_name.clone(), input.as_ref()));
-        producer_bound_capability_evidence(&plan, producer_inputs).map_err(|error| {
-            Error::from_native(
-                "algeon_datafusion.relation_function.admission_evidence",
-                "failed to derive capability evidence for a relation function and its GPU-resident inputs",
-                error,
-            )
-        })
+            .map(|search| evidence(&search.host_plan, Some(search.dataset_input)))
+            .chain([evidence(&self.native_host_plan, None)])
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .and_then(AttemptCapabilityEvidence::aggregate)
+            .map_err(|error| {
+                Error::from_native(
+                    "algeon_datafusion.relation_function.admission_evidence",
+                    "failed to derive capability evidence for a relation function and its GPU-resident inputs",
+                    error,
+                )
+            })
     }
 
     fn child_specs(&self) -> Vec<NativeChildInputSpec> {
@@ -258,17 +319,50 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
     /// Uploads the staged inputs and runs the relation plan. The uploads are
     /// recorded into the plan's metrics; the caller finalizes the outcome for
     /// its sink.
+    ///
+    /// The dataset of a reusable index runs last and only when the index is
+    /// missing. The other inputs can contain a call that uses the same index,
+    /// so they must finish before this call claims its build.
     async fn execute_staged(
         &self,
         native_context: &ExecutionContext,
         task_context: Arc<TaskContext>,
-        staged: StagedNativeChildren,
+        mut staged: StagedNativeChildren,
         sink: RelationFunctionSink,
     ) -> DataFusionResult<QueryExecutionOutcome> {
         self.reject_unavailable_execution()?;
-        let uploaded = staged.upload(native_context, task_context).await?;
+        let index_call = self.spec.resident_index(&self.inputs, &self.output_schema);
+        let dataset = index_call
+            .as_ref()
+            .filter(|call| call.dataset.is_ok())
+            .and_then(|call| staged.split_producer(call.dataset_input));
+        let mut uploaded = staged.upload(native_context, Arc::clone(&task_context)).await?;
+        let lookup = match &index_call {
+            Some(call) => Some(self.look_up_resident_index(native_context, call).await?),
+            None => None,
+        };
+        let (host_plan, vector_index, index_bypass) = match (index_call, lookup) {
+            (Some(call), Some(ResidentVectorIndexLookup::Hit(lease))) => {
+                let plan =
+                    resident_index_search_plan(&self.spec, call.search, &uploaded.bindings, &self.output_schema)?;
+                (plan, Some(ResidentVectorIndexUse::Search(lease)), None)
+            },
+            (call, lookup) => {
+                if let (Some(call), Some(dataset)) = (call, dataset) {
+                    uploaded.insert(call.dataset_input, dataset.upload(native_context, task_context).await?);
+                }
+                let plan = self.spec.lower(&uploaded.bindings, Arc::clone(&self.output_schema))?;
+                match lookup {
+                    Some(ResidentVectorIndexLookup::Build(claim)) => {
+                        (plan, Some(ResidentVectorIndexUse::Build(claim)), None)
+                    },
+                    Some(ResidentVectorIndexLookup::Bypass(reason)) => (plan, None, Some(reason)),
+                    Some(ResidentVectorIndexLookup::Hit(_)) | None => (plan, None, None),
+                }
+            },
+        };
         let host_to_device_uploads = uploaded.host_to_device_uploads.clone();
-        let plan = plan_for_sink(&self.spec.lower(&uploaded.bindings, Arc::clone(&self.output_schema))?, sink);
+        let plan = plan_for_sink(&host_plan, sink);
         // The relation plan exists only after its inputs are uploaded, so it is
         // admitted here, once; a refusal is a typed error, never a CPU rerun.
         let admitted = admit_query_plan(
@@ -277,15 +371,54 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             native_context.planning_policy(),
         )
         .map_err(|error| relation_execution_error(&self.spec, error))?;
-        let outcome = execute_query_plan(
-            native_context,
-            QueryExecutionRequest::admitted(&admitted).with_gpu_inputs(&uploaded.inputs),
-        );
+        let mut request = QueryExecutionRequest::admitted(&admitted).with_gpu_inputs(&uploaded.inputs);
+        if let Some(vector_index) = vector_index {
+            request = request.with_vector_index(vector_index);
+        }
+        let outcome = execute_query_plan(native_context, request);
         let recorder = outcome.metrics().recorder();
+        if let Some(reason) = index_bypass {
+            recorder.record_vector_index_cache(VectorIndexCacheOutcome::Bypass(reason));
+        }
         for upload in &host_to_device_uploads {
             recorder.record_host_to_device_upload(upload.rows, upload.bytes);
         }
         Ok(outcome)
+    }
+
+    async fn look_up_resident_index(
+        &self,
+        native_context: &ExecutionContext,
+        call: &ResidentIndexCall,
+    ) -> DataFusionResult<ResidentVectorIndexLookup> {
+        let source = match &call.dataset {
+            Ok(source) => source.clone(),
+            Err(reason) => return Ok(ResidentVectorIndexLookup::Bypass(*reason)),
+        };
+        let Some(cache) = native_context.resident_vector_index_cache() else {
+            return Ok(ResidentVectorIndexLookup::Bypass(VectorIndexCacheBypass::CacheDisabled));
+        };
+        let execution_error = |error| DataFusionError::from(relation_execution_error(&self.spec, error));
+        let key = resident_vector_index_key(source, &call.build)
+            .and_then(|key| {
+                key.ok_or_else(|| {
+                    QueryError::new(
+                        QueryErrorCode::InternalInvariantViolation,
+                        S::TEXT.operations.execute,
+                        "a reusable index call has no index key",
+                    )
+                })
+            })
+            .map_err(execution_error)?;
+        cache.checkout_or_claim(&key, native_context.cancellation()).await.map_err(execution_error)
+    }
+
+    /// Plan-time index reuse as EXPLAIN shows it.
+    fn index_cache_display(&self) -> Option<String> {
+        self.spec.resident_index(&self.inputs, &self.output_schema).map(|call| match call.dataset {
+            Ok(_) => "eligible".to_string(),
+            Err(reason) => format!("bypass({reason})"),
+        })
     }
 
     async fn execute_gpu_result_with_context_impl(
@@ -338,6 +471,12 @@ impl<S: RelationFunctionSpec> GpuResidentProducer for RelationFunctionExec<S> {
 
     fn reusable_gpu_result_scope(&self) -> Result<Option<PlanFingerprint>> {
         Ok(Some(plan_for_sink(&self.native_host_plan, RelationFunctionSink::GpuResident).execution_fingerprint()))
+    }
+
+    fn resident_index_search_scope(&self) -> Option<PlanFingerprint> {
+        self.resident_index_search
+            .as_ref()
+            .map(|search| plan_for_sink(&search.host_plan, RelationFunctionSink::GpuResident).execution_fingerprint())
     }
 
     fn native_relation_input_names(&self) -> Option<&[String]> {
@@ -400,21 +539,32 @@ impl<S: RelationFunctionSpec> GpuResidentProducer for RelationFunctionExec<S> {
 
 impl<S: RelationFunctionSpec> DisplayAs for RelationFunctionExec<S> {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let index_cache = self.index_cache_display();
         match t {
-            DisplayFormatType::Default | DisplayFormatType::Verbose => write!(
-                f,
-                "{}: operation={}, input_count={}, input_boundary=gpu_resident_or_host_staged, output_boundary=device_resident_or_device_to_host, gpu_result_input={}",
-                S::EXEC_NAME,
-                self.spec.operation_name(),
-                self.inputs.len(),
-                self.gpu_result_input_name,
-            ),
+            DisplayFormatType::Default | DisplayFormatType::Verbose => {
+                write!(
+                    f,
+                    "{}: operation={}, input_count={}, input_boundary=gpu_resident_or_host_staged, output_boundary=device_resident_or_device_to_host, gpu_result_input={}",
+                    S::EXEC_NAME,
+                    self.spec.operation_name(),
+                    self.inputs.len(),
+                    self.gpu_result_input_name,
+                )?;
+                match index_cache {
+                    Some(index_cache) => write!(f, ", index_cache={index_cache}"),
+                    None => Ok(()),
+                }
+            },
             DisplayFormatType::TreeRender => {
                 writeln!(f, "operation={}", self.spec.operation_name())?;
                 writeln!(f, "input_count={}", self.inputs.len())?;
                 writeln!(f, "input_boundary=gpu_resident_or_host_staged")?;
                 writeln!(f, "output_boundary=device_resident_or_device_to_host")?;
-                writeln!(f, "gpu_result_input={}", self.gpu_result_input_name)
+                writeln!(f, "gpu_result_input={}", self.gpu_result_input_name)?;
+                match index_cache {
+                    Some(index_cache) => writeln!(f, "index_cache={index_cache}"),
+                    None => Ok(()),
+                }
             },
         }
     }
@@ -612,6 +762,24 @@ impl<S: RelationFunctionSpec> ExecutionPlan for RelationFunctionExec<S> {
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
     }
+}
+
+/// Plans the search of a retained index over the relations in `bindings`,
+/// which exclude the dataset.
+fn resident_index_search_plan<S: RelationFunctionSpec>(
+    spec: &S,
+    search: VectorAlgorithmSpec,
+    bindings: &[NativeChildBinding],
+    output_schema: &SchemaRef,
+) -> Result<QueryPlan> {
+    let mut builder = QueryPlanBuilder::new();
+    bindings
+        .iter()
+        .map(|binding| add_projected_relation_source(&mut builder, binding))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .and_then(|inputs| builder.add_vector_algorithm(inputs, search))
+        .and_then(|root| builder.finish_with_host_sink_schema(root, Arc::clone(output_schema)))
+        .map_err(|error| relation_execution_error(spec, error))
 }
 
 fn planned_bindings<S: RelationFunctionSpec>(

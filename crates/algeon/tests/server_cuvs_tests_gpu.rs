@@ -2,8 +2,10 @@
 mod server_gpu_fixture;
 
 use std::{
+    fs::File,
     net::{SocketAddr, TcpListener},
-    sync::OnceLock,
+    path::Path,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -15,11 +17,13 @@ use algeon::{
     },
 };
 use arrow::{
-    array::{Array, StringArray},
+    array::{Array, ArrayRef, Float32Array, Int64Array, ListArray, StringArray},
+    datatypes::{DataType, Field, Float32Type, Schema},
     record_batch::RecordBatch,
 };
-use arrow_flight::{error::FlightError, sql::client::FlightSqlServiceClient};
-use futures::TryStreamExt;
+use arrow_flight::{FlightInfo, error::FlightError, sql::client::FlightSqlServiceClient};
+use futures::{TryStreamExt, future::join_all};
+use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
 use server_gpu_fixture::lock_async;
 use tokio::{task::JoinHandle, time::sleep};
 use tonic::{
@@ -27,10 +31,11 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 
-fn test_server_config() -> ServerConfig {
+fn test_server_config(profile: &str) -> ServerConfig {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("server.toml");
-    std::fs::write(&path, "[[admission.device_profiles]]\ndevice_ordinal = 0\n").expect("write server config");
+    std::fs::write(&path, format!("[[admission.device_profiles]]\ndevice_ordinal = 0\n{profile}"))
+        .expect("write server config");
     let path = path.to_string_lossy().into_owned();
     ServerConfig::from_vars([(ALGEON_SERVER_CONFIG_FILE_ENV, path)]).expect("explicit test device profile")
 }
@@ -39,7 +44,7 @@ fn test_server_config() -> ServerConfig {
 async fn bounded_flight_sql_lists_and_executes_all_cuvs_operations() {
     let _guard = lock_async().await;
     let (listener, addr) = free_local_addr();
-    let mut config = test_server_config();
+    let mut config = test_server_config("");
     config.gpu_memory_ownership = vec![(0, GpuMemoryOwnership::WholeDeviceExclusive)];
     config.bind_addr = addr;
 
@@ -210,20 +215,180 @@ async fn bounded_flight_sql_lists_and_executes_all_cuvs_operations() {
         .expect("query id metadata")
         .to_string();
     // The structured error is retained once the attempt report seals.
+    let stats = sealed_query_stats(&mut client, &query_id).await;
+    assert!(stats.contains("fact.rapids_library=cuvs\n"), "{stats}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_flight_sql_clients_build_a_missing_index_once_and_share_it() {
+    const CLIENTS: usize = 8;
+    const ROWS: i64 = 4096;
+    let _guard = lock_async().await;
+    let (listener, addr) = free_local_addr();
+    let dir = tempfile::tempdir().expect("vector directory");
+    let mut config = test_server_config(&format!(
+        "memory_limit_bytes = 4294967296\nbackend_reserve_bytes = 0\n\
+         max_active_attempts = 4\ncache_cap_bytes = 1073741824\n\n[copy]\nallowed_targets = [{:?}]\n",
+        dir.path()
+    ));
+    config.gpu_memory_ownership = vec![(0, GpuMemoryOwnership::WholeDeviceExclusive)];
+    config.bind_addr = addr;
+    let _server = ScopedServer::spawn(config, listener);
+    let mut client = connect_with_retry(addr).await;
+
+    let path = dir.path().join("vectors.parquet");
+    write_vectors(&path, ROWS);
+    execute_batches(
+        &mut client,
+        &format!("CREATE EXTERNAL TABLE vectors STORED AS PARQUET LOCATION '{}'", path.display()),
+    )
+    .await;
+    let search = |function: &str, query: usize, options: &str| {
+        format!(
+            "SELECT neighbor_id FROM {function}(\
+                 dataset => (SELECT * FROM vectors), queries => (SELECT * FROM vectors WHERE id = {query}), \
+                 k => 4, metric => 'sqeuclidean'{options}) ORDER BY rank"
+        )
+    };
+    let mut exact = Vec::new();
+    for query in 0..CLIENTS {
+        exact.push(neighbor_ids(&execute_batches(&mut client, &search("cuvs_brute_force_knn", query, "")).await));
+    }
+
+    let cagra = ", graph_degree => 32, intermediate_graph_degree => 64, itopk_size => 128";
+    for round in ["build", "reuse"] {
+        let searches = (0..CLIENTS).map(|query| {
+            let sql = search("cuvs_cagra", query, cagra);
+            async move {
+                let correlation_id = format!("{round}-{query}");
+                let mut client = connect_with_retry(addr).await;
+                client.set_header("x-algeon-correlation-id", correlation_id.clone());
+                let batches = execute_batches(&mut client, &sql).await;
+                let stats = sealed_query_stats(&mut client, &correlation_id).await;
+                (neighbor_ids(&batches), index_cache_outcome(&stats))
+            }
+        });
+        let (neighbors, outcomes): (Vec<_>, Vec<_>) = join_all(searches).await.into_iter().unzip();
+        assert_eq!(neighbors, exact, "{round}");
+        let built = outcomes.iter().filter(|outcome| *outcome == "outcome=built,bypass_reason=none").count();
+        let hit = outcomes.iter().filter(|outcome| *outcome == "outcome=hit,bypass_reason=none").count();
+        let expected = if round == "build" { (1, CLIENTS - 1) } else { (0, CLIENTS) };
+        assert_eq!((built, hit), expected, "{round}: {outcomes:?}");
+    }
+
+    // Bound values reach the index that the literal options above built. The
+    // stats show the outcome of the cache but not the bound values.
+    for (query, k, itopk_size) in [(3_usize, 4_i64, 128_i64), (5, 2, 64)] {
+        let correlation_id = format!("bound-{query}");
+        let mut client = connect_with_retry(addr).await;
+        client.set_header("x-algeon-correlation-id", correlation_id.clone());
+        let sql = "SELECT neighbor_id FROM cuvs_cagra(\
+                 dataset => (SELECT * FROM vectors), \
+                 queries => (SELECT 1 AS id, CAST($1 AS FLOAT[]) AS vector), \
+                 k => $2, metric => $3, itopk_size => $4, graph_degree => $5, intermediate_graph_degree => 64) \
+             WHERE neighbor_id < $6 ORDER BY rank";
+        let mut prepared = client.prepare(sql.to_string(), None).await.expect("prepare kNN");
+        let vector = (0..8).map(|dim| Some(vector_value(query as i64, dim)));
+        let values: [ArrayRef; 6] = [
+            Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>([Some(vector)])),
+            Arc::new(Int64Array::from(vec![k])),
+            Arc::new(StringArray::from(vec!["sqeuclidean"])),
+            Arc::new(Int64Array::from(vec![itopk_size])),
+            Arc::new(Int64Array::from(vec![32])),
+            Arc::new(Int64Array::from(vec![8_675_309])),
+        ];
+        let row = values.into_iter().enumerate().map(|(index, value)| (format!("p{index}"), value));
+        prepared.set_parameters(RecordBatch::try_from_iter(row).expect("parameter row")).expect("bind kNN");
+        let info = prepared.execute().await.expect("execute bound kNN");
+        let neighbors = neighbor_ids(&fetch_batches(&mut client, info).await);
+        assert_eq!(neighbors, exact[query][..k as usize], "{correlation_id}");
+        let stats = sealed_query_stats(&mut client, &correlation_id).await;
+        assert_eq!(index_cache_outcome(&stats), "outcome=hit,bypass_reason=none", "{correlation_id}");
+        assert!(!stats.contains("8675309"), "{stats}");
+    }
+
+    // COPY builds a missing index for later queries and reads one that exists.
+    let select = search("cuvs_cagra", 3, ", graph_degree => 16, intermediate_graph_degree => 64, itopk_size => 128");
+    for (round, copies, outcome) in [("copy-build", true, "built"), ("select", false, "hit"), ("copy-hit", true, "hit")]
+    {
+        let mut client = connect_with_retry(addr).await;
+        client.set_header("x-algeon-correlation-id", round);
+        let neighbors = if copies {
+            let target = dir.path().join(format!("{round}.parquet"));
+            let sql = format!("COPY ({select}) TO '{}' STORED AS PARQUET", target.display());
+            execute_batches(&mut client, &sql).await;
+            read_parquet(&target)
+        } else {
+            execute_batches(&mut client, &select).await
+        };
+        assert_eq!(neighbor_ids(&neighbors), exact[3], "{round}");
+        let stats = sealed_query_stats(&mut client, round).await;
+        assert_eq!(index_cache_outcome(&stats), format!("outcome={outcome},bypass_reason=none"), "{round}");
+    }
+}
+
+fn read_parquet(path: &Path) -> Vec<RecordBatch> {
+    let file = File::open(path).expect("open copied neighbors");
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file).expect("Parquet metadata").build().expect("reader");
+    reader.map(|batch| batch.expect("copied batch")).collect()
+}
+
+fn vector_value(row: i64, dim: i64) -> f32 {
+    ((row * (dim + 3) * 7_919 + row * row * (dim + 1)) % 10_007) as f32 / 10_007.0
+}
+
+/// Distinct points spread over the unit cube, so every search has one exact answer.
+fn write_vectors(path: &Path, rows: i64) {
+    let fields = std::iter::once(Field::new("id", DataType::Int64, false))
+        .chain((0..8).map(|dim| Field::new(format!("d{dim}"), DataType::Float32, false)))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(Schema::new(fields));
+    let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(0..rows))];
+    columns.extend(
+        (0..8_i64).map(|dim| {
+            Arc::new(Float32Array::from_iter_values((0..rows).map(|row| vector_value(row, dim)))) as ArrayRef
+        }),
+    );
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("vector batch");
+    let mut writer = ArrowWriter::try_new(File::create(path).expect("create vectors"), schema, None).expect("writer");
+    writer.write(&batch).expect("write vectors");
+    writer.close().expect("finish vectors");
+}
+
+fn neighbor_ids(batches: &[RecordBatch]) -> Vec<i64> {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch.column(0).as_any().downcast_ref::<Int64Array>().expect("Int64 neighbors").values().to_vec()
+        })
+        .collect()
+}
+
+/// Reads the `vector_index_cache_rows` cell of the `[execution]` report.
+fn index_cache_outcome(stats: &str) -> String {
+    let (_, execution) = stats.split_once("\n[execution]\n").expect("execution section");
+    let mut lines = execution.lines().filter(|line| !line.starts_with('#'));
+    let column = lines
+        .next()
+        .and_then(|header| header.split('\t').position(|name| name == "vector_index_cache_rows"))
+        .expect("index cache column");
+    lines.next().and_then(|row| row.split('\t').nth(column)).expect("index cache cell").to_string()
+}
+
+/// Polls `GetQueryStats` for a query or correlation ID until the attempt report seals.
+async fn sealed_query_stats(client: &mut FlightSqlServiceClient<Channel>, id: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let stats = loop {
-        let action =
-            arrow_flight::Action { r#type: "GetQueryStats".to_string(), body: query_id.clone().into_bytes().into() };
+    loop {
+        let action = arrow_flight::Action { r#type: "GetQueryStats".to_string(), body: id.as_bytes().to_vec().into() };
         let mut results = client.do_action(action).await.expect("GetQueryStats action");
         let result = results.message().await.expect("GetQueryStats result").expect("one GetQueryStats result");
         let stats = String::from_utf8(result.body.to_vec()).expect("stats are UTF-8 text");
         if stats.contains("# sealed=true\n") {
-            break stats;
+            return stats;
         }
         assert!(Instant::now() < deadline, "stats never sealed:\n{stats}");
         sleep(Duration::from_millis(20)).await;
-    };
-    assert!(stats.contains("fact.rapids_library=cuvs\n"), "{stats}");
+    }
 }
 
 async fn register_vector_views(client: &mut FlightSqlServiceClient<Channel>) {
@@ -307,6 +472,10 @@ async fn connect_with_retry(addr: SocketAddr) -> FlightSqlServiceClient<Channel>
 
 async fn execute_batches(client: &mut FlightSqlServiceClient<Channel>, sql: &str) -> Vec<RecordBatch> {
     let info = client.execute(sql.to_string(), None).await.expect("Flight SQL statement");
+    fetch_batches(client, info).await
+}
+
+async fn fetch_batches(client: &mut FlightSqlServiceClient<Channel>, info: FlightInfo) -> Vec<RecordBatch> {
     let ticket = info.endpoint.first().and_then(|endpoint| endpoint.ticket.clone()).expect("statement ticket");
     client
         .do_get(ticket)

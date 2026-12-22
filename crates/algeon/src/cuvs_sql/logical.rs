@@ -455,7 +455,9 @@ fn validate_known_cardinalities(
                 ));
             }
         },
-        VectorAlgorithmParams::PairwiseDistance(_) | VectorAlgorithmParams::TopK(_) => {},
+        VectorAlgorithmParams::ResidentIndexSearch(_)
+        | VectorAlgorithmParams::PairwiseDistance(_)
+        | VectorAlgorithmParams::TopK(_) => {},
         VectorAlgorithmParams::KMeans(params) => {
             if input_rows == 0 {
                 return Err(invalid_call(operation, "empty_input", "cuvs_kmeans requires a non-empty input relation"));

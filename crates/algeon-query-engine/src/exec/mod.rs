@@ -103,6 +103,7 @@ use query_runtime::{
     },
     runtime::{
         ExecutionContext, RetryFacts,
+        cache::resident_vector_index::{ResidentVectorIndexBuildClaim, ResidentVectorIndexLease},
         resident::{
             GpuDataFrame, GpuFilteredJoinBuildHandle, GpuHashJoinBuildHandle, GpuResidentInputMap, GpuResultHandle,
         },
@@ -111,6 +112,7 @@ use query_runtime::{
 #[doc(hidden)]
 pub use source::sanitize_cache_component;
 use source::{read_gpu_resident_source, read_literal_batch_source};
+pub use vector_algorithm::resident_vector_index_key;
 #[cfg(all(feature = "cuvs", feature = "test-hooks"))]
 #[doc(hidden)]
 pub use vector_algorithm::{set_vector_after_index_build_hook_for_tests, set_vector_pool_coverage_hook_for_tests};
@@ -209,6 +211,14 @@ pub fn admit_query_plan(
 /// query id and do not compare them across processes.
 static NEXT_PLAN_EXECUTION_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Resident vector index that a plan's vector node reads or builds.
+pub enum ResidentVectorIndexUse {
+    /// Search this index. The plan's vector node has no dataset input.
+    Search(ResidentVectorIndexLease),
+    /// Build the claimed index from the plan's dataset input, then search it.
+    Build(ResidentVectorIndexBuildClaim),
+}
+
 /// Inputs for one native plan execution.
 ///
 /// Execution uses the supplied admission artifact without repeating admission.
@@ -217,13 +227,14 @@ pub struct QueryExecutionRequest<'a> {
     admitted: &'a AdmittedPlan,
     gpu_inputs: Option<&'a GpuResidentInputMap>,
     owned_gpu_inputs: Option<GpuResidentInputMap>,
+    vector_index: Option<ResidentVectorIndexUse>,
 }
 
 impl<'a> QueryExecutionRequest<'a> {
     /// Creates a request that executes an admitted plan without external
     /// GPU-resident inputs.
     pub const fn admitted(admitted: &'a AdmittedPlan) -> Self {
-        Self { admitted, gpu_inputs: None, owned_gpu_inputs: None }
+        Self { admitted, gpu_inputs: None, owned_gpu_inputs: None, vector_index: None }
     }
 
     /// Supplies GPU-resident inputs keyed by the source names in the plan.
@@ -242,12 +253,18 @@ impl<'a> QueryExecutionRequest<'a> {
         self
     }
 
-    fn into_parts(self) -> (&'a AdmittedPlan, GpuResidentInputMap) {
+    /// Supplies the resident index for the plan's vector node.
+    pub fn with_vector_index(mut self, vector_index: ResidentVectorIndexUse) -> Self {
+        self.vector_index = Some(vector_index);
+        self
+    }
+
+    fn into_parts(self) -> (&'a AdmittedPlan, GpuResidentInputMap, Option<ResidentVectorIndexUse>) {
         let gpu_inputs = match self.gpu_inputs {
             Some(inputs) => inputs.clone(),
             None => self.owned_gpu_inputs.unwrap_or_default(),
         };
-        (self.admitted, gpu_inputs)
+        (self.admitted, gpu_inputs, self.vector_index)
     }
 }
 
@@ -258,8 +275,8 @@ impl<'a> QueryExecutionRequest<'a> {
 /// context that owns its runtime observation owns query terminalization and
 /// returns its sealed snapshot in the outcome.
 pub fn execute_query_plan(context: &ExecutionContext, request: QueryExecutionRequest<'_>) -> QueryExecutionOutcome {
-    let (admitted, gpu_inputs) = request.into_parts();
-    execute_query_plan_with_observation(context, admitted, gpu_inputs)
+    let (admitted, gpu_inputs, vector_index) = request.into_parts();
+    execute_query_plan_with_observation(context, admitted, gpu_inputs, vector_index)
 }
 
 /// Wraps execution in the plan's observation lifecycle.
@@ -272,6 +289,7 @@ fn execute_query_plan_with_observation(
     context: &ExecutionContext,
     admitted: &AdmittedPlan,
     gpu_inputs: GpuResidentInputMap,
+    vector_index: Option<ResidentVectorIndexUse>,
 ) -> QueryExecutionOutcome {
     let plan = admitted.plan();
     let (query_id, trace_id) = plan_identity(context);
@@ -304,6 +322,7 @@ fn execute_query_plan_with_observation(
                 &observed_context,
                 admitted,
                 gpu_inputs,
+                vector_index,
                 &execution_metrics,
                 Some(&execution_scope),
             )
@@ -384,6 +403,7 @@ fn execute_query_plan_output(
     context: &ExecutionContext,
     admitted: &AdmittedPlan,
     gpu_inputs: GpuResidentInputMap,
+    vector_index: Option<ResidentVectorIndexUse>,
     metrics: &ExecutionMetrics,
     observation_scope: Option<&RuntimeExecutionObservationScope>,
 ) -> Result<Output> {
@@ -431,7 +451,7 @@ fn execute_query_plan_output(
     let context = &context;
     context.validate_admitted_plan_capabilities_with_gpu_inputs(plan, &gpu_inputs)?;
     let _attempt_execution_range = attempt_execution_range(context);
-    execute_bounded_query_plan(context, admitted, gpu_inputs, metrics, observation_scope)
+    execute_bounded_query_plan(context, admitted, gpu_inputs, vector_index, metrics, observation_scope)
 }
 
 /// Materialize a GPU-resident result handle to host Arrow and record boundary metrics.

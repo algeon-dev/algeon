@@ -13,6 +13,7 @@ use super::{
         error::{feature_disabled, invalid_call},
     },
     lowering::lower_cuvs_query_plan,
+    resident_index::resident_index_call,
 };
 use crate::{
     error::{Error, Result},
@@ -21,7 +22,7 @@ use crate::{
         child_inputs::NativeChildBinding,
         relation_function::{
             RelationFunctionExec, RelationFunctionMessages, RelationFunctionOperations, RelationFunctionSpec,
-            RelationFunctionText,
+            RelationFunctionText, ResidentIndexCall,
         },
     },
 };
@@ -83,6 +84,13 @@ impl RelationFunctionSpec for CuvsRelationFunctionSpec {
     }
     fn lower(&self, bindings: &[NativeChildBinding], schema: SchemaRef) -> Result<QueryPlan> {
         lower_cuvs_query_plan(self.operation, &self.options, bindings, schema)
+    }
+    fn resident_index(
+        &self,
+        inputs: &[Arc<dyn ExecutionPlan>],
+        output_schema: &SchemaRef,
+    ) -> Option<ResidentIndexCall> {
+        resident_index_call(self.options.params(), inputs, output_schema)
     }
     fn feature_available(&self) -> bool {
         cfg!(feature = "cuvs")

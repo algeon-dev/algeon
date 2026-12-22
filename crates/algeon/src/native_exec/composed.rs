@@ -16,7 +16,7 @@ use query_engine::exec::{QueryExecutionRequest, execute_query_plan, output::Quer
 use query_planning::{
     admission::{AttemptCapabilityEvidence, AttemptExecutionScope, AttemptProducerOccurrence},
     error::{QueryError, QueryErrorCode, Result as QueryEngineResult},
-    plan::{DeferredGraphExecutionScopeIdentity, QueryPlan},
+    plan::{DeferredGraphExecutionScopeIdentity, PlanFingerprint, QueryPlan},
 };
 use query_runtime::runtime::{
     ExecutionContext,
@@ -49,6 +49,7 @@ struct CompletedComposedAdmissionEvidence {
 struct PreparedProducerCapabilityEvidence {
     aggregate: AttemptCapabilityEvidence,
     output_scope: AttemptExecutionScope,
+    resident_index_search_scope: Option<PlanFingerprint>,
     deferred_output_identity: Option<DeferredGraphExecutionScopeIdentity>,
 }
 
@@ -92,6 +93,7 @@ fn prepared_producer_capability_evidence(
     Ok(PreparedProducerCapabilityEvidence {
         aggregate: AttemptCapabilityEvidence::aggregate(evidence)?,
         output_scope,
+        resident_index_search_scope: producer.resident_index_search_scope(),
         deferred_output_identity,
     })
 }
@@ -151,6 +153,7 @@ pub(crate) fn producer_bound_capability_evidence<'a>(
                 producer_evidence.output_scope.execution_scope_fingerprint(),
                 producer_evidence.output_scope.output_schema_fingerprint(),
             )
+            .with_resident_index_search_scope(producer_evidence.resident_index_search_scope)
             .with_deferred_graph_identity(producer_evidence.deferred_output_identity),
         )?;
         evidence.push(producer_evidence.aggregate);

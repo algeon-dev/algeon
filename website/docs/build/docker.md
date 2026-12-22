@@ -121,6 +121,25 @@ To register tables at every start, mount a SQL file of DDL statements and
 point [`init_sql`](../reference/server-configuration.mdx#startup-sql) at its
 container path.
 
+### Keep compiled GPU kernels {/* #gpu-kernel-cache */}
+
+The NVIDIA driver stores compiled kernels in `~/.nv/ComputeCache`. The
+container user has no home directory, so every start of the server compiles
+them again. With `cuvs_cagra`, that adds about 3 s to the first index build and
+about 3 s to the first batch of queries. Mount a directory that UID 1001 can
+write and name it in `CUDA_CACHE_PATH`.
+
+```bash
+mkdir -p kernel-cache && sudo chown 1001 kernel-cache
+docker run --rm --gpus all -p 127.0.0.1:50051:50051 \
+  -v "$PWD/data:/data:ro" \
+  -v "$PWD/kernel-cache:/var/cache/algeon" \
+  -e CUDA_CACHE_PATH=/var/cache/algeon \
+  ghcr.io/algeon-dev/algeon-server:latest
+```
+
+### Check startup and health
+
 GPU initialization happens before the port opens. Look for these log lines.
 
 ```text

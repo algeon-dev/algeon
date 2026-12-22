@@ -193,6 +193,8 @@ impl AttemptExecutionManifest {
 pub struct AttemptProducerOccurrence {
     occurrence_id: String,
     execution_scope_fingerprint: PlanFingerprint,
+    /// Scope of the retained-index search that can compute the same output.
+    resident_index_search_scope: Option<PlanFingerprint>,
     deferred_execution_scope_identity: Option<DeferredGraphExecutionScopeIdentity>,
     output_schema_fingerprint: SchemaFingerprint,
 }
@@ -207,9 +209,25 @@ impl AttemptProducerOccurrence {
         Self {
             occurrence_id: occurrence_id.into(),
             execution_scope_fingerprint,
+            resident_index_search_scope: None,
             deferred_execution_scope_identity: None,
             output_schema_fingerprint,
         }
+    }
+
+    /// Admits a second plan for this output. A vector search runs it instead
+    /// of the producer's own plan when the device cache holds the index, which
+    /// is known only after admission.
+    #[doc(hidden)]
+    pub fn with_resident_index_search_scope(mut self, scope: Option<PlanFingerprint>) -> Self {
+        self.resident_index_search_scope = scope;
+        self
+    }
+
+    /// Whether the plan of `scope` was admitted to produce this output.
+    #[doc(hidden)]
+    pub fn admits_execution_scope(&self, scope: PlanFingerprint) -> bool {
+        self.execution_scope_fingerprint == scope || self.resident_index_search_scope == Some(scope)
     }
 
     #[doc(hidden)]
@@ -235,7 +253,7 @@ impl AttemptProducerOccurrence {
 
     #[doc(hidden)]
     pub fn matches_execution_plan(&self, plan: &QueryPlan) -> bool {
-        self.execution_scope_fingerprint == plan.execution_fingerprint()
+        self.admits_execution_scope(plan.execution_fingerprint())
             || self.deferred_execution_scope_identity.as_ref().is_some_and(|identity| identity.matches(plan))
     }
 }

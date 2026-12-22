@@ -34,7 +34,7 @@ use query_planning::{
 use super::{
     AttemptBatchStore, GpuExecutionPool, GpuExecutorLease, MemoryGrant, ServiceStreamPool, SourceSchedulerPolicy,
     attempt_domain::AttemptStreamProviderRoute,
-    cache::local_parquet::GpuLocalParquetSourceCache,
+    cache::{local_parquet::GpuLocalParquetSourceCache, resident_vector_index::GpuResidentVectorIndexCache},
     gpu::{GrantIdentity, ledger::ResidentOwnerLease},
     io_lifecycle::{IoLifecycle, IoLifecycleLease},
     resident::{GpuResidentInputMap, GpuResultHandle},
@@ -556,6 +556,13 @@ impl ExecutionContext {
     #[doc(hidden)]
     pub fn resident_graph_cache(&self) -> Option<GpuResidentGraphCache> {
         self.device.resident_graph_cache.clone()
+    }
+
+    /// Returns the backend-owned vector-index cache for this context's
+    /// ordinal, if its device profile enabled resident caching.
+    #[doc(hidden)]
+    pub fn resident_vector_index_cache(&self) -> Option<GpuResidentVectorIndexCache> {
+        self.device.resident_vector_index_cache.clone()
     }
 
     /// Installs the attempt's terminal cleanup on the root stream lease. The

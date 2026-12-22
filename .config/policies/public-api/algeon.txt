@@ -1390,6 +1390,7 @@ pub algeon::native_report::NativeDataFusionExecutionMetrics::source_read_prefetc
 pub algeon::native_report::NativeDataFusionExecutionMetrics::source_read_runtime_rows: alloc::vec::Vec<algeon::native_report::NativeSourceReadRuntimeMetricRow>
 pub algeon::native_report::NativeDataFusionExecutionMetrics::task_operator_rows: alloc::vec::Vec<algeon::native_report::NativeTaskOperatorMetricRow>
 pub algeon::native_report::NativeDataFusionExecutionMetrics::task_runtime_rows: alloc::vec::Vec<algeon::native_report::NativeTaskRuntimeMetricRow>
+pub algeon::native_report::NativeDataFusionExecutionMetrics::vector_index_cache_rows: alloc::vec::Vec<algeon::native_report::NativeVectorIndexCacheMetricRow>
 impl algeon::native_report::NativeDataFusionExecutionMetrics
 pub fn algeon::native_report::NativeDataFusionExecutionMetrics::dynamic_filter_measured_reduction_status(&self) -> algeon::native_report::NativeDynamicFilterMeasuredReductionStatus
 pub fn algeon::native_report::NativeDataFusionExecutionMetrics::dynamic_filter_post_decode_reduction_stage(&self) -> algeon::native_report::NativeDynamicFilterPostDecodeReductionStage
@@ -1726,6 +1727,11 @@ pub algeon::native_report::NativeTaskRuntimeMetricRow::max_retained_bytes: core:
 pub algeon::native_report::NativeTaskRuntimeMetricRow::operator_kind: alloc::string::String
 impl algeon::native_report::NativeTaskRuntimeMetricRow
 pub fn algeon::native_report::NativeTaskRuntimeMetricRow::to_stable_kv_row(&self) -> alloc::string::String
+pub struct algeon::native_report::NativeVectorIndexCacheMetricRow
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::bypass_reason: core::option::Option<alloc::string::String>
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::outcome: alloc::string::String
+impl algeon::native_report::NativeVectorIndexCacheMetricRow
+pub fn algeon::native_report::NativeVectorIndexCacheMetricRow::to_stable_kv_row(&self) -> alloc::string::String
 pub struct algeon::native_report::WorkloadDatasetMetadata
 pub algeon::native_report::WorkloadDatasetMetadata::content_fingerprint: core::option::Option<alloc::string::String>
 pub algeon::native_report::WorkloadDatasetMetadata::file_count: usize
@@ -1801,6 +1807,7 @@ pub use algeon::observability::BackendMetricsSnapshot
 pub use algeon::observability::CacheGraphActivity
 pub use algeon::observability::CacheSourceActivity
 pub use algeon::observability::CacheSourceEventSnapshot
+pub use algeon::observability::CacheVectorIndexActivity
 pub use algeon::observability::DeviceCacheReport
 pub use algeon::observability::DeviceFacts
 pub use algeon::observability::DeviceLedgerGrantRow
@@ -1826,6 +1833,8 @@ pub use algeon::observability::RuntimeObservationExportErrorStatus
 pub use algeon::observability::RuntimeObservationPayload
 pub use algeon::observability::RuntimeTimelineEvent
 pub use algeon::observability::SealedRuntimeObservationSnapshot
+pub use algeon::observability::VectorIndexCacheBypass
+pub use algeon::observability::VectorIndexCacheOutcome
 pub use algeon::observability::backend_metric_descriptors
 pub use algeon::observability::write_runtime_observation_jsonl
 pub mod algeon::planner

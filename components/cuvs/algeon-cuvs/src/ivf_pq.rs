@@ -54,7 +54,17 @@ impl Default for IvfPqSearchParams {
     }
 }
 
-/// Query-local owned IVF-PQ index. Native build copies the indexed vectors.
+/// Owned IVF-PQ index. Native build encodes the indexed vectors.
+///
+/// # Concurrent search
+///
+/// The index is `Send` and `Sync`. Native search takes `const index&` and one
+/// `raft::resources` per call (ivf_pq_search.cuh:880-888). The index computes
+/// its half and int8 centers and rotation matrix on first use without a lock
+/// (ivf_pq_index.cu:634-790), and only a search with a half or int8
+/// `coarse_search_dtype` reads them (ivf_pq_search.cuh:858-875).
+/// [`IvfPqSearchParams`] does not expose that parameter, whose default is
+/// float32 (ivf_pq.hpp:208). A search that sets it needs exclusive access.
 pub struct IvfPqIndex<T: IvfElement> {
     raw: Option<NonNull<cuvs_sys::cuvsIvfPqIndex>>,
     resources: CuvsResources,
@@ -109,6 +119,14 @@ fn automatic_pq_dim(columns: usize) -> usize {
     let multiple_of_32 = dim / 32 * 32;
     if multiple_of_32 > 0 { multiple_of_32 } else { 1 << dim.checked_ilog2().unwrap_or(0) }
 }
+
+// SAFETY: the native index carries no creator-thread identity. The retained
+// build resources are used only to destroy the index, which takes `&mut self`,
+// holds the binding extension's execution gate and enters the recorded device.
+unsafe impl<T: IvfElement> Send for IvfPqIndex<T> {}
+// SAFETY: shared access reaches native code only through `search_into`, which
+// reads the index and uses the caller's resources; see "Concurrent search".
+unsafe impl<T: IvfElement> Sync for IvfPqIndex<T> {}
 
 impl<T: IvfElement> IvfPqIndex<T> {
     /// Fails with [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)
@@ -219,8 +237,14 @@ impl<T: IvfElement> IvfPqIndex<T> {
     }
 
     /// Outputs are `[queries.rows(), k]` row-major. Missing neighbors have ordinal `i64::MAX`.
+    ///
+    /// `resources` belongs to the caller and may differ from the build
+    /// resources: its runtime owns the queries, the outputs and the search
+    /// workspace. Searches with different resources may run at the same time.
+    /// Synchronize that runtime before destroying the index.
     pub fn search_into(
         &self,
+        resources: &CuvsResources,
         queries: &ValidatedDeviceTensor<'_, T>,
         k: usize,
         params: IvfPqSearchParams,
@@ -238,7 +262,12 @@ impl<T: IvfElement> IvfPqIndex<T> {
         if params.n_probes == 0 || params.n_probes > self.n_lists {
             return Err(invalid_input(operation, "n_probes must be between 1 and n_lists"));
         }
-        validate_matrix_binding(&self.resources, queries, operation)?;
+        if resources.device() != self.resources.device() {
+            return Err(invalid_input(operation, "search resources and index must use the same CUDA device")
+                .with_context("search_device", resources.device().ordinal())
+                .with_context("index_device", self.resources.device().ordinal()));
+        }
+        validate_matrix_binding(resources, queries, operation)?;
         if matrix_layout(queries, operation)? != MatrixLayout::RowMajor || queries.columns()? != self.columns {
             return Err(invalid_input(
                 operation,
@@ -255,10 +284,10 @@ impl<T: IvfElement> IvfPqIndex<T> {
                 format!("neighbors and distances must each contain n_queries * k ({output_len}) elements"),
             ));
         }
-        let mut neighbors_view = neighbors.as_tensor_mut(&self.resources, &[n_queries, k], None, 0)?;
-        let mut distances_view = distances.as_tensor_mut(&self.resources, &[n_queries, k], None, 0)?;
+        let mut neighbors_view = neighbors.as_tensor_mut(resources, &[n_queries, k], None, 0)?;
+        let mut distances_view = distances.as_tensor_mut(resources, &[n_queries, k], None, 0)?;
         let raw = self.raw.ok_or_else(|| invalid_state(operation, "the IVF-PQ index has been closed"))?;
-        self.resources.with_native(operation, |native| {
+        resources.with_native(operation, |native| {
             let mut config = ParamsHandle::new(
                 cuvs_sys::cuvsIvfPqSearchParamsCreate,
                 cuvs_sys::cuvsIvfPqSearchParamsDestroy,

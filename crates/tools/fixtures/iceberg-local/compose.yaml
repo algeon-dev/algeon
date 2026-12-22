@@ -9,6 +9,10 @@
 # `algeon-e2e-secret`. Both stacks bind port 9000, so run one at a time.
 # REST catalog: http://127.0.0.1:8181, warehouse `s3://algeon-e2e/warehouse/`.
 # Glue (moto): http://127.0.0.1:5001. Catalog state lives in the containers.
+#
+# ALGEON_S3_LOCAL_PORT, ALGEON_ICEBERG_LOCAL_REST_PORT and
+# ALGEON_ICEBERG_LOCAL_GLUE_PORT move the ports for both compose and the tool.
+# With another project name (`-p`), the stack runs beside another one.
 
 name: algeon-iceberg-local
 
@@ -33,7 +37,7 @@ services:
       - AWS_SECRET_ACCESS_KEY=algeon-e2e-secret
       - AWS_REGION=us-east-1
     ports:
-      - "127.0.0.1:8181:8181"
+      - "127.0.0.1:${ALGEON_ICEBERG_LOCAL_REST_PORT:-8181}:8181"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8181/v1/config"]
       interval: 2s
@@ -43,7 +47,7 @@ services:
   glue:
     image: motoserver/moto:5.1.14
     ports:
-      - "127.0.0.1:5001:5000"
+      - "127.0.0.1:${ALGEON_ICEBERG_LOCAL_GLUE_PORT:-5001}:5000"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:5000/moto-api/"]
       interval: 2s

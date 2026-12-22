@@ -380,6 +380,7 @@ impl StandaloneScopes {
                 resident_source_cache: None,
                 #[cfg(feature = "cugraph")]
                 resident_graph_cache: None,
+                resident_vector_index_cache: None,
                 lakehouse_cache_fill_config,
                 lakehouse_cache_fill_budget,
                 lakehouse_cache_fill_concurrency,
