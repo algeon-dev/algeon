@@ -24,6 +24,8 @@ for GPU availability.
 | `CAST` of a timestamp or duration to a finer unit | The stored count times the unit ratio leaves `Int64`. | `TIMESTAMP(0)` to `TIMESTAMP(9)` fails beyond 9,223,372,036 seconds from the epoch, about 292 years. A `DATE` fails at microsecond and nanosecond resolution the same way, from 106,752 days at nanosecond resolution. |
 | `CAST` of a timestamp or duration to a coarser unit | Never. | Divides and truncates toward zero: `-1500` milliseconds is `-1` second, `-1` nanosecond is `0` seconds. A timestamp cast to `DATE` floors to the calendar date, so `-1` nanosecond is the day before the epoch. |
 | `CAST` of a timestamp or duration to `BIGINT`, or of an integer to a timestamp | Never. | The stored count in the type's own unit, with no rescaling. |
+| `CAST` of a string to a `DATE` or timestamp, `to_date`, `to_timestamp` | The text is not a date or timestamp, or the value does not fit the type. | Reads the text Arrow reads, except [zone names](./native-sql-support.mdx#casts). |
+| `CAST` of a `DATE` or timestamp to a string | The year is outside -262143 to 262142. | Nanosecond timestamps never fail. |
 | Timestamp `-` timestamp, timestamp `+`/`-` duration | The result leaves `Int64`, which takes operands more than 292 years apart at nanosecond resolution. | Does not wrap, because Arrow checks these even for the wrapping SQL operators. DataFusion casts the coarser of two units to the finer one first, with the checked cast above. A timestamp plus an `INTERVAL` is a calendar computation and is not checked this way. |
 
 ## Guarded evaluation
@@ -48,6 +50,21 @@ WHERE n >= 0 AND total / n > 1          -- fails on a row with n = 0, as on Data
 DataFusion can evaluate the right side of `AND` or `OR` on additional rows
 in some batches. That can raise an error the GPU avoids. Long chains of
 checked conditions can also keep an expression on DataFusion.
+
+## Percentiles and collected values
+
+| Aggregate | Result |
+| --- | --- |
+| `median`, `percentile_cont` and their approximate forms | `NULL` values are skipped and `NaN` sorts last. A position between two values interpolates in `Float64` with the fraction truncated to six decimal digits, as DataFusion does. The approximate forms use the same rule, so they differ from DataFusion's estimate. `-0.0` and `0.0` sort as equal, so a percentile that selects a zero can have the other sign. |
+| `approx_distinct` | The number of distinct non-null values. |
+| `array_agg` | One element per row, `NULL` elements included. |
+| `string_agg` | The non-null strings with the delimiter between them. A `NULL` delimiter is empty. |
+
+`array_agg` and `string_agg` follow the order of the input rows, which for a
+Parquet scan is the file and row order. All of these except `approx_distinct`
+return `NULL` for a group in which the `FILTER` keeps no row, and for empty
+input without `GROUP BY`. `approx_distinct` returns 0. DataFusion rewrites
+`percentile_cont` at 0 and 1 to `min` and `max`.
 
 ## Where checked operations are not evaluated
 

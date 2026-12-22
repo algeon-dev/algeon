@@ -2,14 +2,14 @@ use std::time::Instant;
 
 use arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use cudf::interop::arrow_host::arrow_type_from_cudf_dtype;
-use query_planning::prepared::avg_sum_state_type;
+use query_planning::prepared::{aggregate_spec_reads_whole_groups, avg_sum_state_type};
 
 use super::{
     AggregateExpr, AggregateFunction, AggregateSpec, ArrowDataType, AvgStateAliases, CudfScalar, DataFrame, Exec,
     ExecutionBudgetToken, ExecutionContext, ExecutionMetrics, Expr, Field, GpuDataFrame, QueryError, QueryErrorCode,
     ReduceAgg, Result, Schema, aggregate_expr_is_exact_nunique, aggregate_spec_has_avg, budgeted_value,
-    cudf_dtype_from_arrow_type, cudf_query_error, cudf_unsupported_type_error, global_count_star_expr,
-    global_valid_count_state_alias, lower_column_expr, lower_expr, validate_avg_output_fields,
+    cudf_dtype_from_arrow_type, cudf_query_error, cudf_unsupported_type_error, execute_global_whole_group_aggregates,
+    global_count_star_expr, global_valid_count_state_alias, lower_column_expr, lower_expr, validate_avg_output_fields,
     validate_global_aggregate_capability,
 };
 
@@ -63,6 +63,12 @@ fn execute_global_aggregate_impl(
     let exec_runtime = context.runtime()?;
     let overrides = exec_runtime.exec();
     let timer = Instant::now();
+    let whole_groups = if aggregate_spec_reads_whole_groups(spec) {
+        let budget = token.map(|token| (token, metrics));
+        Some(execute_global_whole_group_aggregates(context, &frame, spec, output_schema, budget)?)
+    } else {
+        None
+    };
     let mut columns = Vec::with_capacity(spec.aggr_exprs.len());
     for (index, expr) in spec.aggr_exprs.iter().enumerate() {
         match expr.function {
@@ -97,10 +103,24 @@ fn execute_global_aggregate_impl(
                 };
                 columns.push((expr.alias.clone(), count));
             },
+            AggregateFunction::Median
+            | AggregateFunction::Percentile
+            | AggregateFunction::ArrayAgg
+            | AggregateFunction::StringAgg => {
+                let outputs = whole_groups.as_ref().expect("a spec with a whole-group aggregate computed them above");
+                let output = outputs.series(expr.alias.as_str()).map_err(|error| {
+                    cudf_query_error(
+                        "query_engine.global_aggregate.output",
+                        "failed to access a native global whole-group aggregate output column",
+                        error,
+                    )
+                    .with_fact("alias", expr.alias.as_str())
+                })?;
+                columns.push((expr.alias.clone(), output));
+            },
             AggregateFunction::Sum
             | AggregateFunction::Min
             | AggregateFunction::Max
-            | AggregateFunction::Median
             | AggregateFunction::StddevSamp
             | AggregateFunction::StddevPop
             | AggregateFunction::VarSamp
@@ -180,7 +200,6 @@ fn reduce_global_aggregate_column_impl(
         AggregateFunction::Sum
             | AggregateFunction::Min
             | AggregateFunction::Max
-            | AggregateFunction::Median
             | AggregateFunction::StddevSamp
             | AggregateFunction::StddevPop
             | AggregateFunction::VarSamp
@@ -297,7 +316,6 @@ fn execute_scalar_reduction(
         AggregateFunction::Sum => series.on(overrides).sum(),
         AggregateFunction::Min => series.on(overrides).min(),
         AggregateFunction::Max => series.on(overrides).max(),
-        AggregateFunction::Median => series.on(overrides).median(),
         AggregateFunction::StddevSamp => series.on(overrides).std(1),
         AggregateFunction::StddevPop => series.on(overrides).std(0),
         AggregateFunction::VarSamp => series.on(overrides).var(1),
@@ -306,6 +324,10 @@ fn execute_scalar_reduction(
         AggregateFunction::Count | AggregateFunction::NUnique => {
             unreachable!("global count-like aggregates are not scalar reductions")
         },
+        AggregateFunction::Median
+        | AggregateFunction::Percentile
+        | AggregateFunction::ArrayAgg
+        | AggregateFunction::StringAgg => unreachable!("global whole-group aggregates are not scalar reductions"),
     }
     .map_err(|error| {
         cudf_query_error(
@@ -329,7 +351,6 @@ fn execute_scalar_reduction_with_budget(
         AggregateFunction::Sum => ReduceAgg::Sum,
         AggregateFunction::Min => ReduceAgg::Min,
         AggregateFunction::Max => ReduceAgg::Max,
-        AggregateFunction::Median => ReduceAgg::Median,
         AggregateFunction::StddevSamp => ReduceAgg::Std { ddof: 1 },
         AggregateFunction::StddevPop => ReduceAgg::Std { ddof: 0 },
         AggregateFunction::VarSamp => ReduceAgg::Variance { ddof: 1 },
@@ -338,6 +359,10 @@ fn execute_scalar_reduction_with_budget(
         AggregateFunction::Count | AggregateFunction::NUnique => {
             unreachable!("global count-like aggregates are not scalar reductions")
         },
+        AggregateFunction::Median
+        | AggregateFunction::Percentile
+        | AggregateFunction::ArrayAgg
+        | AggregateFunction::StringAgg => unreachable!("global whole-group aggregates are not scalar reductions"),
     };
     let prepared = series.prepare_scalar_reduction(reduce_agg).map_err(|error| {
         cudf_query_error(

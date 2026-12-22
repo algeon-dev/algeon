@@ -3,7 +3,7 @@
 //! A plan is constructed only through [`validated_plan_parts`]: node ids equal
 //! their positions, every input precedes its consumer, the sink reaches every
 //! node, and each node's output schema comes from one source. Filters, sorts,
-//! limits, windows and edge normalization derive it from their input;
+//! limits, windows, unnests and edge normalization derive it from their input;
 //! sources, projections and algorithm nodes take it from their payload;
 //! aggregates and joins keep the schema their frontend declared; a union keeps
 //! its declared canonical schema after checking its inputs against it by
@@ -12,7 +12,8 @@
 use std::sync::Arc;
 
 use super::{
-    EdgeNormalizeSpec, Field, NodeId, PlanNode, QueryNode, ResultSink, Schema, SchemaRef, UnionNode, WindowNode,
+    EdgeNormalizeSpec, Field, NodeId, PlanNode, QueryNode, ResultSink, Schema, SchemaRef, UnionNode, UnnestNode,
+    WindowNode,
 };
 use crate::error::{QueryError, QueryErrorCode, Result};
 
@@ -92,6 +93,7 @@ pub(super) fn derive_output(
         PlanNode::Limit(limit) => Arc::clone(input(limit.input)),
         PlanNode::Projection(projection) => Arc::clone(projection.output_schema()),
         PlanNode::Window(window) => window_output_schema(window, input(window.input)),
+        PlanNode::Unnest(unnest) => unnest_output_schema(id, unnest, input(unnest.input))?,
         PlanNode::EdgeNormalize(edge_normalize) => {
             edge_normalize_output_schema(input(edge_normalize.input), &edge_normalize.spec)?
         },
@@ -159,6 +161,19 @@ pub(super) fn window_output_schema(window: &WindowNode, input: &SchemaRef) -> Sc
         .chain(window.spec.functions.iter().map(|function| function.output().clone()))
         .collect::<Vec<_>>();
     Arc::new(Schema::new(fields))
+}
+
+/// The unnest input's fields with the list field replaced by the element field.
+fn unnest_output_schema(id: NodeId, unnest: &UnnestNode, input: &SchemaRef) -> Result<SchemaRef> {
+    let position = input.index_of(&unnest.column).map_err(|error| {
+        QueryError::new(QueryErrorCode::InvalidPlan, OPERATION, "unnest column is not present in the input schema")
+            .with_fact("node_id", id)
+            .with_fact("column", &unnest.column)
+            .with_source(error)
+    })?;
+    let mut fields = input.fields().iter().map(|field| field.as_ref().clone()).collect::<Vec<_>>();
+    fields[position] = unnest.output.clone();
+    Ok(Arc::new(Schema::new(fields)))
 }
 
 /// The edge columns an edge normalization keeps, in role order.

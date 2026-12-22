@@ -1,6 +1,12 @@
 //! Tests for sorted per-group cumulative scan workflows on DataFrames.
 
-use cudf::{DataFrame, Exec, SortOptions, ops::reduction::ScanAgg};
+use cudf::{
+    DataFrame, Exec, SortOptions,
+    ops::{
+        reduction::ScanAgg,
+        rolling::{RollingAgg, RollingWindow},
+    },
+};
 
 use crate::common::sample_runtime;
 
@@ -38,6 +44,31 @@ fn row_positions_are_aligned_to_current_frame_order() {
     assert_eq!(positions.to_vec_strict::<i32>().unwrap(), vec![0, 1, 2]);
 }
 
+fn group_rolling_sorted_windows_stay_inside_the_group() {
+    let runtime = sample_runtime();
+    let df = DataFrame::from_series([
+        ("key", runtime.nullable_series(&[1i32, 1, 1, 1, 0, 0], &[true, true, true, true, false, false]).unwrap()),
+        ("value", runtime.nullable_series(&[10i32, 0, 5, 7, 3, 4], &[true, false, true, true, true, true]).unwrap()),
+    ])
+    .unwrap();
+    let rolling = |start, end, agg| {
+        let window = RollingWindow { start, end };
+        df.on(Exec::RETAINED).group_rolling_sorted(["key"], "value", window, agg)
+    };
+
+    let sum = rolling(Some(-1), Some(0), RollingAgg::Sum).unwrap();
+    assert_eq!(sum.to_optional_vec::<i64>().unwrap(), [Some(10), Some(10), Some(5), Some(12), Some(3), Some(7)]);
+    let min = rolling(Some(-3), Some(-1), RollingAgg::Min).unwrap();
+    assert_eq!(min.to_optional_vec::<i32>().unwrap(), [None, Some(10), Some(10), Some(5), None, Some(3)]);
+    let count = rolling(Some(1), Some(i32::MAX), RollingAgg::Count).unwrap();
+    assert_eq!(count.to_optional_vec::<i32>().unwrap(), [Some(2), Some(2), Some(1), None, Some(1), None]);
+    let max = rolling(None, None, RollingAgg::Max).unwrap();
+    assert_eq!(max.to_optional_vec::<i32>().unwrap(), [Some(10), Some(10), Some(10), Some(10), Some(4), Some(4)]);
+
+    assert!(rolling(Some(1), Some(0), RollingAgg::Sum).is_err());
+    assert!(rolling(Some(i32::MIN), Some(0), RollingAgg::Sum).is_err());
+}
+
 pub(super) const CASES: &[(&str, fn())] = &[
     (
         "dataframe_group_scan_tests::group_scan_sorted_returns_row_aligned_cumulative_sum_per_group",
@@ -46,5 +77,9 @@ pub(super) const CASES: &[(&str, fn())] = &[
     (
         "dataframe_group_scan_tests::row_positions_are_aligned_to_current_frame_order",
         row_positions_are_aligned_to_current_frame_order,
+    ),
+    (
+        "dataframe_group_scan_tests::group_rolling_sorted_windows_stay_inside_the_group",
+        group_rolling_sorted_windows_stay_inside_the_group,
     ),
 ];

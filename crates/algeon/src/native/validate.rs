@@ -11,8 +11,9 @@ use std::{collections::BTreeSet, sync::Arc};
 use arrow::datatypes::{DataType, SchemaRef};
 use cudf::interop::arrow_host::is_supported_arrow_type;
 use datafusion::{
+    common::ScalarValue,
     physical_expr::{
-        LexOrdering, PhysicalExpr, ScalarFunctionExpr,
+        LexOrdering, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr,
         aggregate::AggregateFunctionExpr,
         expressions::{
             BinaryExpr, CaseExpr, CastExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr, IsNullExpr,
@@ -27,9 +28,8 @@ use datafusion::{
     },
 };
 use query_planning::{
-    capability::is_cudf_median_input_type,
-    datatypes::is_timestamp_with_timezone,
-    expr::AggregateFunction as NativeAggregateFunction,
+    capability::is_whole_group_input_type,
+    expr::{AggregateFunction as NativeAggregateFunction, LiteralValue},
     validation::{AggregateArgumentUse, is_validity_count_input_type},
 };
 
@@ -79,64 +79,40 @@ pub(super) fn validate_aggregate(aggregate: &AggregateExec, allow_partial: bool)
     {
         return Err(CapabilityReason::UnsupportedOperator.into());
     }
-    if let Some(median) = median_with_floating_statistical(aggregate) {
+    if let Some(whole_group) = whole_group_with_floating_statistical(aggregate) {
         return Err(aggregate_blocked(
             CapabilityReason::UnsupportedOperator,
-            median.fun().name(),
-            AggregateDefect::MedianWithStatistical,
+            whole_group.fun().name(),
+            AggregateDefect::WholeGroupWithStatistical,
         ));
     }
     for (index, aggregate_expr) in aggregate.aggr_expr().iter().enumerate() {
-        let kind = native_aggregate_function_kind(aggregate_expr.fun());
-        let function = aggregate_expr.fun().name();
-        if aggregate_expr.is_distinct() && !matches!(kind, Some(NativeAggregateFunction::Count)) {
-            return Err(aggregate_blocked(CapabilityReason::UnsupportedOperator, function, AggregateDefect::Distinct));
-        }
-        if !aggregate_expr.order_bys().is_empty() {
-            return Err(aggregate_blocked(CapabilityReason::UnsupportedExpression, function, AggregateDefect::OrderBy));
-        }
-        if kind.is_none() {
+        let call = resolve_aggregate_call(aggregate_expr)?;
+        if matches!(aggregate.mode(), AggregateMode::Partial) && call.function.reads_whole_group() {
             return Err(aggregate_blocked(
                 CapabilityReason::UnsupportedOperator,
-                function,
-                AggregateDefect::UnsupportedFunction,
-            ));
-        }
-        if matches!(aggregate.mode(), AggregateMode::Partial) && matches!(kind, Some(NativeAggregateFunction::Median)) {
-            return Err(aggregate_blocked(
-                CapabilityReason::UnsupportedOperator,
-                function,
+                aggregate_expr.fun().name(),
                 AggregateDefect::PartialStage,
             ));
         }
-        let expressions = aggregate_expr.expressions();
-        let [arg] = expressions.as_slice() else {
-            return Err(aggregate_blocked(
-                CapabilityReason::UnsupportedExpression,
-                function,
-                AggregateDefect::ArgumentCount(expressions.len()),
-            ));
-        };
-        let validity_only = kind.is_some_and(|function| {
-            AggregateArgumentUse {
-                function,
-                distinct: aggregate_expr.is_distinct(),
-                filtered: aggregate.filter_expr().get(index).is_some_and(Option::is_some),
-                grouped: !group_by.expr().is_empty(),
-                column_argument: arg.downcast_ref::<Column>().is_some(),
-            }
-            .reads_only_top_level_validity()
-        });
+        let arg = &call.argument;
+        let validity_only = AggregateArgumentUse {
+            function: call.function,
+            distinct: aggregate_expr.is_distinct(),
+            filtered: aggregate.filter_expr().get(index).is_some_and(Option::is_some),
+            grouped: !group_by.expr().is_empty(),
+            column_argument: arg.downcast_ref::<Column>().is_some(),
+        }
+        .reads_only_top_level_validity();
         if validity_only {
             validate_validity_count_argument_expr(arg, &aggregate.input().schema())?;
         } else {
             validate_physical_expr_contract(arg, &aggregate.input().schema())?;
             validate_operator_value_expr(arg, &aggregate.input().schema())?;
         }
-        if matches!(kind, Some(NativeAggregateFunction::Median)) {
-            validate_median_input_type(arg, &aggregate.input().schema())?;
-        }
+        validate_whole_group_input_type(call.function, arg, &aggregate.input().schema())?;
     }
+    aggregate_input_ordering(aggregate)?;
     validate_aggregate_filters(aggregate)?;
     for (group_expr, _alias) in group_by.expr() {
         validate_operator_key_expr(group_expr, &aggregate.input().schema())?;
@@ -144,14 +120,136 @@ pub(super) fn validate_aggregate(aggregate: &AggregateExec, allow_partial: bool)
     Ok(())
 }
 
-/// The `MEDIAN` aggregate of `aggregate` when it also holds a floating-point
-/// statistical aggregate.
-fn median_with_floating_statistical(aggregate: &AggregateExec) -> Option<&Arc<AggregateFunctionExpr>> {
-    let median = aggregate
+/// The parts of a DataFusion aggregate call that a native aggregate takes.
+pub(super) struct NativeAggregateCall {
+    pub(super) function: NativeAggregateFunction,
+    /// The aggregated value.
+    pub(super) argument: Arc<dyn PhysicalExpr>,
+    /// Constant second argument, as `AggregateExpr::parameter` defines it.
+    pub(super) parameter: Option<LiteralValue>,
+}
+
+/// Splits an aggregate call into its native parts, or names what has no
+/// native form. The argument's expression and type are checked separately.
+pub(super) fn resolve_aggregate_call(expr: &AggregateFunctionExpr) -> Result<NativeAggregateCall, LoweringRejection> {
+    let blocked = |reason, defect| aggregate_blocked(reason, expr.fun().name(), defect);
+    let kind = native_aggregate_function_kind(expr.fun());
+    if expr.is_distinct() && kind != Some(NativeAggregateFunction::Count) {
+        return Err(blocked(CapabilityReason::UnsupportedOperator, AggregateDefect::Distinct));
+    }
+    let expressions = expr.expressions();
+    // `WITHIN GROUP (ORDER BY x)` names the value a percentile sorts, which is
+    // also the first argument. DataFusion reads only the direction from it,
+    // and null placement has no effect because a percentile skips nulls.
+    let descending = match (kind, expr.order_bys()) {
+        (_, []) => false,
+        (Some(NativeAggregateFunction::Percentile), [sort]) => sort.options.descending,
+        // `aggregate_input_ordering` sorts the input for these.
+        (Some(function), _) if function.is_order_sensitive() => false,
+        _ => return Err(blocked(CapabilityReason::UnsupportedExpression, AggregateDefect::OrderBy)),
+    };
+    let Some(function) = kind else {
+        return Err(blocked(CapabilityReason::UnsupportedOperator, AggregateDefect::UnsupportedFunction));
+    };
+    if function == NativeAggregateFunction::ArrayAgg && expr.ignore_nulls() {
+        return Err(blocked(CapabilityReason::UnsupportedExpression, AggregateDefect::IgnoreNulls));
+    }
+    let parameter = match (function, expressions.as_slice()) {
+        (NativeAggregateFunction::Percentile, [_, percentile]) => percentile_parameter(percentile, descending),
+        // The third argument sizes DataFusion's estimate. The native value is
+        // exact, so any size DataFusion accepts gives the same result.
+        (NativeAggregateFunction::Percentile, [_, percentile, centroids]) if is_positive_integer(centroids) => {
+            percentile_parameter(percentile, descending)
+        },
+        (NativeAggregateFunction::Percentile, [_, _, _]) => None,
+        (NativeAggregateFunction::StringAgg, [_, delimiter]) => delimiter_parameter(delimiter),
+        (NativeAggregateFunction::Percentile | NativeAggregateFunction::StringAgg, _) | (_, [] | [_, _, ..]) => {
+            return Err(blocked(
+                CapabilityReason::UnsupportedExpression,
+                AggregateDefect::ArgumentCount(expressions.len()),
+            ));
+        },
+        (_, [argument]) => {
+            return Ok(NativeAggregateCall { function, argument: Arc::clone(argument), parameter: None });
+        },
+    };
+    if parameter.is_none() {
+        return Err(blocked(CapabilityReason::UnsupportedExpression, AggregateDefect::Arguments));
+    }
+    Ok(NativeAggregateCall { function, argument: Arc::clone(&expressions[0]), parameter })
+}
+
+/// The order in which the `ORDER BY` clauses of `aggregate` read its input, or
+/// `None` without such a clause.
+///
+/// One sort serves every call, so the clause of each must be a prefix of the
+/// longest one. A call without a clause accepts any order.
+pub(super) fn aggregate_input_ordering(aggregate: &AggregateExec) -> Result<Option<LexOrdering>, LoweringRejection> {
+    let orderings = aggregate
         .aggr_expr()
         .iter()
-        .find(|expr| matches!(native_aggregate_function_kind(expr.fun()), Some(NativeAggregateFunction::Median)))?;
-    aggregate_has_floating_statistical(aggregate).then_some(median)
+        .filter(|expr| {
+            native_aggregate_function_kind(expr.fun()).is_some_and(NativeAggregateFunction::is_order_sensitive)
+        })
+        .map(|expr| {
+            // DataFusion reverses a call to read an input sorted the other way.
+            let written = |sort: &PhysicalSortExpr| if expr.is_reversed() { sort.reverse() } else { sort.clone() };
+            (expr, expr.order_bys().iter().map(written).collect::<Vec<_>>())
+        })
+        .collect::<Vec<_>>();
+    let longest = orderings.iter().map(|(_, ordering)| ordering).max_by_key(|ordering| ordering.len());
+    let Some(ordering) = longest.cloned().and_then(LexOrdering::new) else {
+        return Ok(None);
+    };
+    if let Some((expr, _)) = orderings.iter().find(|(_, prefix)| !ordering.starts_with(prefix)) {
+        return Err(aggregate_blocked(
+            CapabilityReason::UnsupportedExpression,
+            expr.fun().name(),
+            AggregateDefect::OrderBy,
+        ));
+    }
+    validate_sort_ordering(&ordering, &aggregate.input().schema())?;
+    Ok(Some(ordering))
+}
+
+/// The fraction counted from the smallest value for a literal percentile in
+/// `[0, 1]`. DataFusion counts a descending percentile as `1 - p` too.
+fn percentile_parameter(percentile: &Arc<dyn PhysicalExpr>, descending: bool) -> Option<LiteralValue> {
+    let percentile = match percentile.downcast_ref::<Literal>()?.value() {
+        ScalarValue::Float64(Some(value)) => *value,
+        ScalarValue::Float32(Some(value)) => f64::from(*value),
+        _ => return None,
+    };
+    (0.0..=1.0).contains(&percentile).then_some(LiteralValue::Float64(if descending {
+        1.0 - percentile
+    } else {
+        percentile
+    }))
+}
+
+/// The delimiter of a `string_agg`. DataFusion joins with an empty delimiter
+/// when it is NULL.
+fn delimiter_parameter(delimiter: &Arc<dyn PhysicalExpr>) -> Option<LiteralValue> {
+    match delimiter.downcast_ref::<Literal>()?.value() {
+        ScalarValue::Null => Some(LiteralValue::Utf8(String::new())),
+        value => value.try_as_str().map(|text| LiteralValue::Utf8(text.unwrap_or_default().to_string())),
+    }
+}
+
+fn is_positive_integer(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.downcast_ref::<Literal>().is_some_and(|literal| {
+        literal.value().data_type().is_integer()
+            && matches!(literal.value().cast_to(&DataType::UInt64), Ok(ScalarValue::UInt64(Some(1..))))
+    })
+}
+
+/// The first whole-group aggregate of `aggregate` when it also holds a
+/// floating-point statistical aggregate.
+fn whole_group_with_floating_statistical(aggregate: &AggregateExec) -> Option<&Arc<AggregateFunctionExpr>> {
+    let whole_group = aggregate.aggr_expr().iter().find(|expr| {
+        native_aggregate_function_kind(expr.fun()).is_some_and(NativeAggregateFunction::reads_whole_group)
+    })?;
+    aggregate_has_floating_statistical(aggregate).then_some(whole_group)
 }
 
 fn first_floating_statistical(aggregate: &AggregateExec) -> Option<&Arc<AggregateFunctionExpr>> {
@@ -229,32 +327,15 @@ fn validate_grouping_set_aggregate(aggregate: &AggregateExec, allow_partial: boo
                 AggregateDefect::Distinct,
             ));
         }
-        if !aggregate_expr.order_bys().is_empty() {
-            return Err(aggregate_blocked(CapabilityReason::UnsupportedExpression, function, AggregateDefect::OrderBy));
-        }
-        let kind = native_aggregate_function_kind(aggregate_expr.fun());
-        if kind.is_none() {
-            return Err(aggregate_blocked(
-                CapabilityReason::UnsupportedOperator,
-                function,
-                AggregateDefect::UnsupportedFunction,
-            ));
-        }
-        if matches!(kind, Some(NativeAggregateFunction::Median)) {
+        let call = resolve_aggregate_call(aggregate_expr)?;
+        if call.function.reads_whole_group() {
             return Err(aggregate_blocked(
                 CapabilityReason::UnsupportedOperator,
                 function,
                 AggregateDefect::GroupingSets,
             ));
         }
-        let expressions = aggregate_expr.expressions();
-        let [arg] = expressions.as_slice() else {
-            return Err(aggregate_blocked(
-                CapabilityReason::UnsupportedExpression,
-                function,
-                AggregateDefect::ArgumentCount(expressions.len()),
-            ));
-        };
+        let arg = &call.argument;
         validate_physical_expr_contract(arg, &aggregate.input().schema())?;
         validate_operator_value_expr(arg, &aggregate.input().schema())?;
     }
@@ -318,7 +399,7 @@ fn validate_operator_value_expr(
     input_schema: &SchemaRef,
 ) -> Result<(), LoweringRejection> {
     let data_type = expr.data_type(input_schema.as_ref()).map_err(|_error| CapabilityReason::UnsupportedExpression)?;
-    if is_timestamp_with_timezone(&data_type) || is_list_carry_type(&data_type) || is_narrow_decimal_carry(&data_type) {
+    if is_list_carry_type(&data_type) || is_narrow_decimal_carry(&data_type) {
         Err(ExpressionRejection::unsupported_value_type(expr, data_type).into())
     } else {
         Ok(())
@@ -340,9 +421,13 @@ fn validate_validity_count_argument_expr(
     }
 }
 
-fn validate_median_input_type(expr: &Arc<dyn PhysicalExpr>, input_schema: &SchemaRef) -> Result<(), LoweringRejection> {
+fn validate_whole_group_input_type(
+    function: NativeAggregateFunction,
+    expr: &Arc<dyn PhysicalExpr>,
+    input_schema: &SchemaRef,
+) -> Result<(), LoweringRejection> {
     let data_type = expr.data_type(input_schema.as_ref()).map_err(|_error| CapabilityReason::UnsupportedExpression)?;
-    if is_cudf_median_input_type(&data_type) {
+    if is_whole_group_input_type(function, &data_type) {
         Ok(())
     } else {
         Err(ExpressionRejection::unsupported_value_type(expr, data_type).into())

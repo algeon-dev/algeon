@@ -4,8 +4,9 @@ use super::{PlanHasher, StableHash, stable_hash_fields, stable_hash_via_hash};
 use crate::{
     dynamic_filter::DynamicFilterRoute,
     expr::{
-        AggregateExpr, AggregateFunction, AggregateSpec, BinaryOp, CaseWhen, ColumnRef, DatePart, Expr,
-        GroupingSetsSpec, LimitSpec, LiteralValue, SortExpr, SortSpec, StringLengthUnit, UnaryMathOp,
+        AggregateExpr, AggregateFunction, AggregateSpec, BinaryOp, CaseWhen, ColumnRef, DatePart, Expr, ExtremumKind,
+        GroupingSetsSpec, LimitSpec, ListFunction, LiteralValue, SortExpr, SortSpec, StringFunction, StringLengthUnit,
+        UnaryMathOp,
     },
     plan::{
         AggregateNode, DenseVectorBinding, EdgeDedupStrategy, EdgeNormalizeNode, EdgeNormalizeSpec, EdgeWeightCombiner,
@@ -24,12 +25,12 @@ use crate::{
         MlAlgorithmParams, MlAlgorithmSpec, MlClusterSelectionMethod, MlDecompositionSolver, MlForestModelSnapshot,
         MlForestPredictParams, MlHdbscanParams, MlLogisticRegressionParams, MlRandomForestParams, MlRelationBinding,
         MlSplitCriterion, MlTsvdParams, MlUmapInit, MlUmapParams, NodeId, PlanFacts, PlanNode, ProjectionNode,
-        ProjectionOutput, QueryNode, ShiftDirection, SortNode, UnionNode, VectorAlgorithm, VectorAlgorithmNode,
-        VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams, VectorCagraBuildAlgo, VectorCagraParams,
-        VectorCagraSearchAlgo, VectorDistanceMetric, VectorIvfFlatParams, VectorIvfPqCodebookKind, VectorIvfPqParams,
-        VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams, VectorPcaParams,
-        VectorPcaSolver, VectorRelationBinding, VectorRowIdBinding, VectorTopKParams, WindowFrame, WindowFunction,
-        WindowNode, WindowSpec,
+        ProjectionOutput, QueryNode, ShiftDirection, SortNode, UnionNode, UnnestNode, VectorAlgorithm,
+        VectorAlgorithmNode, VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams,
+        VectorCagraBuildAlgo, VectorCagraParams, VectorCagraSearchAlgo, VectorDistanceMetric, VectorIvfFlatParams,
+        VectorIvfPqCodebookKind, VectorIvfPqParams, VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams,
+        VectorPairwiseDistanceParams, VectorPcaParams, VectorPcaSolver, VectorRelationBinding, VectorRowIdBinding,
+        VectorTopKParams, WindowFrame, WindowFunction, WindowNode, WindowSpec,
     },
     source::{
         ExcludedRows, GpuResidentSource, GraphSimpleDirectedEdgeTopology, LiteralBatchSource, LocalParquetFile,
@@ -84,6 +85,10 @@ impl StableHash for PlanNode {
                 hasher.tag("union");
                 node.stable_hash(hasher);
             },
+            Self::Unnest(node) => {
+                hasher.tag("unnest");
+                node.stable_hash(hasher);
+            },
             Self::EdgeNormalize(node) => {
                 hasher.tag("edge_normalize");
                 node.stable_hash(hasher);
@@ -113,6 +118,7 @@ stable_hash_fields! {
     SortNode { input, spec }
     LimitNode { input, spec }
     UnionNode { inputs }
+    UnnestNode { input, column, output, keep_empty_lists }
     EdgeNormalizeNode { input, spec }
 }
 
@@ -137,6 +143,10 @@ impl StableHash for WindowFunction {
             },
             Self::Rank { output } => {
                 hasher.tag("rank");
+                output.stable_hash(hasher);
+            },
+            Self::DenseRank { output } => {
+                hasher.tag("dense_rank");
                 output.stable_hash(hasher);
             },
             Self::RowNumber { output } => {
@@ -169,17 +179,34 @@ impl StableHash for WindowFrame {
         match self {
             Self::WholePartition => hasher.tag("whole_partition"),
             Self::RowsUnboundedPrecedingToCurrent => hasher.tag("rows_unbounded_preceding_to_current"),
+            Self::RangeUnboundedPrecedingToCurrent => hasher.tag("range_unbounded_preceding_to_current"),
+            Self::Rows { start, end } => {
+                hasher.tag("rows");
+                start.stable_hash(hasher);
+                end.stable_hash(hasher);
+            },
         }
     }
 }
 
-stable_hash_via_hash!(DatePart, UnaryMathOp, StringLengthUnit, BinaryOp, AggregateFunction, LimitSpec, ColumnRef);
+stable_hash_via_hash!(
+    DatePart,
+    UnaryMathOp,
+    StringLengthUnit,
+    StringFunction,
+    ListFunction,
+    ExtremumKind,
+    BinaryOp,
+    AggregateFunction,
+    LimitSpec,
+    ColumnRef
+);
 
 stable_hash_fields! {
     CaseWhen { when, then }
     AggregateSpec { group_exprs, aggr_exprs, grouping_sets }
     GroupingSetsSpec { groups, grouping_id_alias }
-    AggregateExpr { function, expr, alias, distinct, filter }
+    AggregateExpr { function, expr, alias, distinct, filter, parameter }
     SortSpec { expressions }
     SortExpr { expr, descending, nulls_first }
 }
@@ -281,6 +308,18 @@ impl StableHash for Expr {
                 unit.stable_hash(hasher);
                 output_type.stable_hash(hasher);
             },
+            Self::StringFunction { function, expr, output_type } => {
+                hasher.tag("string_function");
+                function.stable_hash(hasher);
+                expr.stable_hash(hasher);
+                output_type.stable_hash(hasher);
+            },
+            Self::ListFunction { function, expr, output_type } => {
+                hasher.tag("list_function");
+                function.stable_hash(hasher);
+                expr.stable_hash(hasher);
+                output_type.stable_hash(hasher);
+            },
             Self::RegexpReplace { expr, pattern, replacement, output_type } => {
                 hasher.tag("regexp_replace");
                 expr.stable_hash(hasher);
@@ -291,6 +330,12 @@ impl StableHash for Expr {
             Self::Concat(exprs) => {
                 hasher.tag("concat");
                 exprs.stable_hash(hasher);
+            },
+            Self::Extremum { kind, exprs, output_type } => {
+                hasher.tag("extremum");
+                kind.stable_hash(hasher);
+                exprs.stable_hash(hasher);
+                output_type.stable_hash(hasher);
             },
             Self::Abs(expr) => {
                 hasher.tag("abs");
@@ -428,10 +473,11 @@ impl StableHash for LiteralValue {
                 raw.stable_hash(hasher);
                 unit.stable_hash(hasher);
             },
-            Self::Timestamp { raw, unit } => {
+            Self::Timestamp { raw, unit, timezone } => {
                 hasher.tag("timestamp");
                 raw.stable_hash(hasher);
                 unit.stable_hash(hasher);
+                timezone.stable_hash(hasher);
             },
             Self::Duration { raw, unit } => {
                 hasher.tag("duration");

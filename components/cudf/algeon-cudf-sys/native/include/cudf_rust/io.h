@@ -108,6 +108,12 @@ cudf_status_t cudf_io_parquet_footer_destroy(cudf_io_parquet_footer_handle handl
 /// null-terminated strings; when `out_num_names` is zero, `*out_names` is NULL.
 /// The caller must free the names with `cudf_io_free_column_names()`.
 ///
+/// libcudf returns a struct field requested as `parent.field` inside a STRUCT
+/// column. A nonzero `flatten_struct_fields` returns one column per entry of
+/// `columns` instead, in that order and under that name; a field is null where
+/// a struct above it is null. It must be zero when `predicate` is set and a
+/// field is requested, because predicates address the columns libcudf returns.
+///
 /// Preconditions:
 /// - `filepath` must be non-NULL
 /// - `num_columns` must be >= 0
@@ -128,6 +134,7 @@ cudf_status_t cudf_io_read_parquet_with_metadata_filter_ex(
   char const* filepath,
   char const** columns,
   int32_t num_columns,
+  int32_t flatten_struct_fields,
   int64_t skip_rows,
   int64_t num_rows,
   int32_t const* row_groups,
@@ -151,6 +158,7 @@ cudf_status_t cudf_io_read_remote_parquet_with_metadata_filter_ex(
   cudf_io_remote_parquet_profile_t const* profile,
   char const** columns,
   int32_t num_columns,
+  int32_t flatten_struct_fields,
   int64_t skip_rows,
   int64_t num_rows,
   int32_t const* row_groups,
@@ -186,6 +194,7 @@ cudf_status_t cudf_io_read_parquet_multi_with_metadata_filter_ex(
   int32_t num_files,
   char const** columns,
   int32_t num_columns,
+  int32_t flatten_struct_fields,
   int32_t const* row_group_offsets,
   int32_t num_row_group_offsets,
   int32_t const* row_groups,
@@ -212,6 +221,7 @@ cudf_status_t cudf_io_read_parquet_multi_mixed_with_metadata_filter_ex(
   int32_t num_files,
   char const** columns,
   int32_t num_columns,
+  int32_t flatten_struct_fields,
   int32_t const* row_group_offsets,
   int32_t num_row_group_offsets,
   int32_t const* row_groups,
@@ -237,6 +247,7 @@ cudf_status_t cudf_io_read_parquet_from_host_buffer_with_metadata_filter_ex(
   size_t host_buffer_len,
   char const** columns,
   int32_t num_columns,
+  int32_t flatten_struct_fields,
   int64_t skip_rows,
   int64_t num_rows,
   int32_t const* row_groups,

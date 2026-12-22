@@ -11,14 +11,14 @@ use super::{
 use crate::datatypes::arrow_fixed_width_byte_size;
 
 /// True when `spec` holds an aggregate whose state the row-chunked filtered paths cannot merge:
-/// DISTINCT, NUnique, MEDIAN, variance or standard deviation.
+/// DISTINCT, NUnique, a whole-group aggregate, variance or standard deviation.
 pub(super) fn unsupported_stateful_filtered_merge(spec: &AggregateSpec) -> bool {
     spec.aggr_exprs.iter().any(|expr| {
         expr.distinct
+            || expr.function.reads_whole_group()
             || matches!(
                 expr.function,
                 AggregateFunction::NUnique
-                    | AggregateFunction::Median
                     | AggregateFunction::StddevSamp
                     | AggregateFunction::StddevPop
                     | AggregateFunction::VarSamp

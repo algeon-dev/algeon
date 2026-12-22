@@ -520,8 +520,8 @@ async fn strict_flight_sql_metadata_domain_uses_cpu_without_attempt_or_user_scan
     );
 
     for sql in [
-        "SELECT id FROM user_rows WHERE CAST(id AS VARCHAR) ILIKE '1%'",
-        "SELECT i.table_name FROM information_schema.tables i JOIN user_rows u ON true WHERE i.table_name ILIKE '%probe%'",
+        "SELECT id FROM user_rows WHERE reverse(CAST(id AS VARCHAR)) LIKE '%1'",
+        "SELECT i.table_name FROM information_schema.tables i JOIN user_rows u ON true WHERE reverse(i.table_name) LIKE '%eborp%'",
         "SELECT m.function_name FROM gpu_list_functions() m JOIN user_rows u ON true",
     ] {
         let flight_info = client.execute(sql.to_string(), None).await.unwrap();

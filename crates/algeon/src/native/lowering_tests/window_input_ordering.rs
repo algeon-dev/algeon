@@ -370,14 +370,13 @@ async fn whole_input_aggregate_windows_plan_natively() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// A cumulative aggregate other than SUM, MIN and MAX has no scan kernel. The
-/// refusal names the window function and its frame, with or without a UNION
+/// Only SUM, MIN, MAX, COUNT and AVG have a cumulative kernel. The refusal names the window function and its frame, with or without a UNION
 /// ALL around it, and never the union.
 #[tokio::test]
 async fn unsupported_cumulative_window_names_its_function_inside_a_union_branch() {
     let dir = unique_temp_dir("algeon-datafusion-native-lowering-window-union-branch");
     write_window_join_tables(&dir);
-    let cumulative = "COUNT(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)";
+    let cumulative = "STDDEV(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)";
 
     for sql in [
         format!("SELECT id, {cumulative} AS n FROM t"),
@@ -402,7 +401,7 @@ async fn unsupported_cumulative_window_names_its_function_inside_a_union_branch(
             .unwrap_or_else(|| panic!("{sql}\noutcomes={:?}", report.outcomes()));
         assert_eq!(
             (blocking.kind(), blocking.text()),
-            ("window_function", "window function count over frame ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"),
+            ("window_function", "window function stddev over frame ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"),
             "{sql}"
         );
     }

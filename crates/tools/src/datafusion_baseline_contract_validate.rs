@@ -158,11 +158,11 @@ pub async fn run(args: Vec<String>) -> ToolResult<()> {
 
     cases.push(
         run_parquet_case(
-            "parquet_native_default_unsupported_approx_distinct_retains_datafusion",
+            "parquet_native_default_unsupported_bit_xor_retains_datafusion",
             RelationalExecution::NativeDefault,
             &bench,
             &bench2,
-            "SELECT t.key, APPROX_DISTINCT(t.name) AS d \
+            "SELECT t.key, BIT_XOR(CHARACTER_LENGTH(t.name)) AS d \
              FROM (SELECT b.key, b.name FROM bench b JOIN bench2 s ON b.key = s.key WHERE s.payload >= 10) t \
              GROUP BY t.key ORDER BY t.key",
             Some(FinalPlanDisposition::DataFusion),
@@ -181,11 +181,11 @@ pub async fn run(args: Vec<String>) -> ToolResult<()> {
             &bench,
             &bench2,
             "SELECT * FROM ( \
-               SELECT 'a' AS src, t.key, APPROX_DISTINCT(t.name) AS d \
+               SELECT 'a' AS src, t.key, BIT_XOR(CHARACTER_LENGTH(t.name)) AS d \
                FROM (SELECT b.key, b.name FROM bench b JOIN bench2 s ON b.key = s.key WHERE s.payload >= 10) t \
                GROUP BY t.key \
                UNION ALL \
-               SELECT 'b' AS src, u.key, APPROX_DISTINCT(u.name) AS d \
+               SELECT 'b' AS src, u.key, BIT_XOR(CHARACTER_LENGTH(u.name)) AS d \
                FROM (SELECT b2.key, b2.name FROM bench2 b2 JOIN bench b3 ON b2.key = b3.key WHERE b3.m00 >= 2.0) u \
                GROUP BY u.key) v ORDER BY src, key",
             Some(FinalPlanDisposition::DataFusion),
@@ -223,7 +223,7 @@ pub async fn run(args: Vec<String>) -> ToolResult<()> {
             &bench2,
             // MEDIAN is often unsupported on native in distributed shapes; the
             // default native rule must retain an executable plan.
-            "SELECT key, approx_percentile_cont(m00, 0.5) AS p50 FROM bench GROUP BY key ORDER BY key",
+            "SELECT key, median(m00) AS p50 FROM bench GROUP BY key ORDER BY key",
             None,
             None,
             true,
@@ -299,11 +299,11 @@ pub async fn run(args: Vec<String>) -> ToolResult<()> {
     // Corner: null-heavy + stringy keys
     cases.push(
         run_single_table_case(
-            "parquet_native_default_nullable_approx_distinct",
+            "parquet_native_default_nullable_bit_xor",
             RelationalExecution::NativeDefault,
             "n",
             &nullable,
-            "SELECT k, APPROX_DISTINCT(s) AS d FROM n GROUP BY k ORDER BY k",
+            "SELECT k, BIT_XOR(CHARACTER_LENGTH(s)) AS d FROM n GROUP BY k ORDER BY k",
             true,
             &backend,
         )
@@ -707,10 +707,10 @@ async fn run_single_table_case(
 }
 
 async fn run_tpch_case(tpch: &Path, backend: &GpuBackend) -> CaseResult {
-    let id = "tpch_sf1_native_default_approx_distinct_join";
+    let id = "tpch_sf1_native_default_bit_xor_join";
     // Highly selective filter keeps SF1 manageable while exercising default
     // native planning's executable-plan retention.
-    let sql = "SELECT l.l_returnflag, APPROX_DISTINCT(o.o_orderkey) AS d                FROM lineitem l JOIN orders o ON l.l_orderkey = o.o_orderkey                WHERE l.l_shipdate = DATE '1998-01-01'                GROUP BY l.l_returnflag ORDER BY l.l_returnflag";
+    let sql = "SELECT l.l_returnflag, BIT_XOR(o.o_orderkey) AS d                FROM lineitem l JOIN orders o ON l.l_orderkey = o.o_orderkey                WHERE l.l_shipdate = DATE '1998-01-01'                GROUP BY l.l_returnflag ORDER BY l.l_returnflag";
     let result = async {
         let gpu_ctx = relational_ctx(RelationalExecution::NativeDefault, backend)?;
         for t in ["lineitem", "orders"] {

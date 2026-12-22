@@ -755,6 +755,8 @@ fn collect_expr_columns(expr: &Expr, out: &mut BTreeSet<String>) {
         | Expr::Like { expr, .. }
         | Expr::Substring { expr, .. }
         | Expr::StringLength { expr, .. }
+        | Expr::StringFunction { expr, .. }
+        | Expr::ListFunction { expr, .. }
         | Expr::RegexpReplace { expr, .. }
         | Expr::UnaryMath { expr, .. }
         | Expr::Round { expr, .. }
@@ -767,7 +769,7 @@ fn collect_expr_columns(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_expr_columns(left, out);
             collect_expr_columns(right, out);
         },
-        Expr::Concat(parts) => {
+        Expr::Concat(parts) | Expr::Extremum { exprs: parts, .. } => {
             for part in parts {
                 collect_expr_columns(part, out);
             }

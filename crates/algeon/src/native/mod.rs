@@ -29,6 +29,7 @@ mod normalize;
 mod operator_support;
 mod pruning;
 mod source;
+mod struct_fields;
 mod table_format_pruning_policy;
 mod validate;
 
@@ -71,6 +72,7 @@ pub(crate) use source::{
     graph_residency_descriptor_for_datafusion_local_parquet_scan,
     graph_vertex_upper_bound_for_datafusion_local_parquet_scan,
 };
+use struct_fields::read_struct_fields_as_columns;
 pub(crate) use validate::floating_statistical_aggregate_input_is_partitioned;
 use validate::{native_zero_column_count_source_is_safe, validate_sort_ordering};
 
@@ -280,6 +282,14 @@ fn lower_physical_plan_to_native_with_mode(
         )
         .with_source(error)
     })?;
+    let plan = read_struct_fields_as_columns(plan).map_err(|error| {
+        Error::new(
+            ErrorCode::Internal,
+            "algeon_datafusion.native.lower",
+            "failed to read struct fields as columns of Parquet scans",
+        )
+        .with_source(error)
+    })?;
     let normalized = normalize_native_plan(plan.as_ref()).map(|normalized| match mode {
         NativeLoweringMode::Final => make_declared_ordered_hash_join_fetch_explicit(
             normalized,
@@ -452,6 +462,7 @@ fn unsupported_column_for_input(input: &NormalizedNativeInput<'_>) -> Option<Uns
         NormalizedNativeInput::NestedLoopJoin(join) => {
             unsupported_column_for_input(&join.left).or_else(|| unsupported_column_for_input(&join.right))
         },
+        NormalizedNativeInput::Unnest(unnest) => unsupported_column_for_input(&unnest.input),
         NormalizedNativeInput::Union(union) => unsupported_column_for_schema(&union.union.schema(), "union")
             .or_else(|| union.inputs.iter().find_map(unsupported_column_for_input)),
     }
@@ -630,6 +641,7 @@ fn native_plan_output_is_sorted(plan: &NativeQueryPlan) -> bool {
             Some(NativePlanNode::Projection(projection)) => projection.input,
             Some(NativePlanNode::Limit(limit)) => limit.input,
             Some(NativePlanNode::Window(window)) => window.input,
+            Some(NativePlanNode::Unnest(unnest)) => unnest.input,
             _ => return false,
         };
     }
@@ -667,6 +679,9 @@ fn native_node_allows_declared_output_ordering_sort_append(
         NativePlanNode::Filter(filter) => {
             native_node_allows_declared_output_ordering_sort_append(plan, filter.input, stack)
         },
+        NativePlanNode::Unnest(unnest) => {
+            native_node_allows_declared_output_ordering_sort_append(plan, unnest.input, stack)
+        },
         NativePlanNode::Projection(projection) => {
             native_node_allows_declared_output_ordering_sort_append(plan, projection.input, stack)
         },
@@ -702,6 +717,7 @@ fn native_node_reproduces_declared_output_ordering(
             NativeSourceNode::GpuResident(_) => false,
         },
         NativePlanNode::Filter(filter) => native_node_reproduces_declared_output_ordering(plan, filter.input, stack),
+        NativePlanNode::Unnest(unnest) => native_node_reproduces_declared_output_ordering(plan, unnest.input, stack),
         NativePlanNode::Projection(projection) => {
             native_node_reproduces_declared_output_ordering(plan, projection.input, stack)
         },
@@ -738,6 +754,7 @@ fn native_node_reproduces_limit_output_ordering(
             NativeSourceNode::GpuResident(_) => false,
         },
         NativePlanNode::Filter(filter) => native_node_reproduces_limit_output_ordering(plan, filter.input, stack),
+        NativePlanNode::Unnest(unnest) => native_node_reproduces_limit_output_ordering(plan, unnest.input, stack),
         NativePlanNode::Projection(projection) => {
             native_node_reproduces_limit_output_ordering(plan, projection.input, stack)
         },
@@ -762,7 +779,7 @@ mod tests {
 
     use arrow::{
         compute::SortOptions as ArrowSortOptions,
-        datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
+        datatypes::{DataType, Field, Schema, SchemaRef},
         record_batch::RecordBatch,
     };
     use cudf::testing;
@@ -917,12 +934,12 @@ mod tests {
     #[test]
     fn declared_output_ordering_sort_spec_reuses_native_sort_key_type_admission() {
         let schema = Arc::new(Schema::new(vec![Field::new(
-            "event_ts",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            "tags",
+            DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
             false,
         )]));
         let ordering = LexOrdering::new([PhysicalSortExpr::new(
-            col("event_ts", &schema).unwrap(),
+            col("tags", &schema).unwrap(),
             ArrowSortOptions::new(false, false),
         )])
         .expect("test ordering should be non-empty");
@@ -932,7 +949,7 @@ mod tests {
         let plan = builder.finish_with_host_sink(source).unwrap();
 
         let rejection = declared_output_ordering_sort_spec(&ordering, plan.root_node())
-            .expect_err("timestamp-with-timezone keys must stay rejected for appended declared-output ordering sorts");
+            .expect_err("list keys must stay rejected for appended declared-output ordering sorts");
 
         assert_eq!(rejection.reason(), CapabilityReason::UnsupportedType);
     }

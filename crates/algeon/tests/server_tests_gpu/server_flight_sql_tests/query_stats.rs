@@ -137,30 +137,25 @@ async fn strict_flight_names_the_blocking_aggregate_function_in_status_metadata_
     let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
     let mut client = connect_with_retry(addr).await;
 
-    let flight_info = client
-        .execute("SELECT APPROX_PERCENTILE_CONT(x, 0.5) AS p FROM (VALUES (1.0), (2.0)) AS t(x)".to_string(), None)
-        .await
-        .unwrap();
+    let flight_info =
+        client.execute("SELECT BIT_XOR(x) AS p FROM (VALUES (1), (2)) AS t(x)".to_string(), None).await.unwrap();
     let query_id = query_id_from_statement_flight_info(&flight_info);
     let ticket = flight_info.endpoint.first().and_then(|endpoint| endpoint.ticket.clone()).unwrap();
     let status = unwrap_flight_status(client.do_get(ticket).await.unwrap_err());
     assert_eq!(status.code(), Code::InvalidArgument);
     assert_eq!(
         status.message(),
-        "native_required mode rejected a plan that needs DataFusion CPU: GPU execution does not support aggregate function approx_percentile_cont; EXPLAIN GPU lists every blocking candidate"
+        "native_required mode rejected a plan that needs DataFusion CPU: GPU execution does not support aggregate function bit_xor; EXPLAIN GPU lists every blocking candidate"
     );
     let metadata = |key| status.metadata().get(key).and_then(|value| value.to_str().ok());
     assert_eq!(metadata(BLOCKING_KIND_METADATA_KEY), Some("aggregate_function"));
-    assert_eq!(metadata(BLOCKING_SUBJECT_METADATA_KEY), Some("aggregate function approx_percentile_cont"));
+    assert_eq!(metadata(BLOCKING_SUBJECT_METADATA_KEY), Some("aggregate function bit_xor"));
     assert_eq!(metadata(REASON_METADATA_KEY), Some("unsupported_operator"));
 
     // The report lists every blocking candidate, so its rejection text names the
     // subject and leaves out the status message's pointer to the report.
     let explain = client
-        .execute(
-            "EXPLAIN GPU SELECT APPROX_PERCENTILE_CONT(x, 0.5) AS p FROM (VALUES (1.0), (2.0)) AS t(x)".to_string(),
-            None,
-        )
+        .execute("EXPLAIN GPU SELECT BIT_XOR(x) AS p FROM (VALUES (1), (2)) AS t(x)".to_string(), None)
         .await
         .unwrap();
     let (explain_schema, explain_batches) = execute_flight_info_with_stream_schema(&mut client, explain).await;
@@ -174,13 +169,10 @@ async fn strict_flight_names_the_blocking_aggregate_function_in_status_metadata_
         serde_json::from_str(coverage_string(explain, &explain_schema, "detail_json", 0)).unwrap();
     assert_eq!(
         summary_detail["detail"],
-        "native_required mode rejected a plan that needs DataFusion CPU: GPU execution does not support aggregate function approx_percentile_cont"
+        "native_required mode rejected a plan that needs DataFusion CPU: GPU execution does not support aggregate function bit_xor"
     );
     let blocked = coverage_candidate_row(explain, &explain_schema, "not_supported");
-    assert_eq!(
-        coverage_string(explain, &explain_schema, "blocking", blocked),
-        "aggregate function approx_percentile_cont"
-    );
+    assert_eq!(coverage_string(explain, &explain_schema, "blocking", blocked), "aggregate function bit_xor");
     let payload = get_query_stats_raw(&mut client, &query_id).await;
 
     server.abort();
@@ -188,7 +180,7 @@ async fn strict_flight_names_the_blocking_aggregate_function_in_status_metadata_
     assert!(payload.contains("code=final_plan_requirement_unsatisfied\n"), "{payload}");
     assert!(payload.contains("fact.reason=unsupported_operator\n"), "{payload}");
     assert!(payload.contains("fact.blocking_kind=aggregate_function\n"), "{payload}");
-    assert!(payload.contains("fact.blocking_subject=aggregate function approx_percentile_cont\n"), "{payload}");
+    assert!(payload.contains("fact.blocking_subject=aggregate function bit_xor\n"), "{payload}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

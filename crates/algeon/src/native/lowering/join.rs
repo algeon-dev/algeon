@@ -11,7 +11,7 @@ use datafusion::{
     },
 };
 use query_planning::{
-    datatypes::{is_supported_list_carry_type, is_timestamp_with_timezone},
+    datatypes::is_supported_list_carry_type,
     error::{QueryError, QueryErrorCode},
     expr::{ColumnRef as NativeColumnRef, Expr as NativeExpr},
     plan::{
@@ -237,7 +237,7 @@ fn prepare_join_key_expr(
 ) -> Result<PreparedJoinKeyExpr, LoweringFailure> {
     if let Some(column) = expr.downcast_ref::<Column>() {
         let field = input_schema.fields().get(column.index()).ok_or(CapabilityReason::UnsupportedExpression)?;
-        if is_timestamp_with_timezone(field.data_type()) || is_supported_list_carry_type(field.data_type()) {
+        if is_supported_list_carry_type(field.data_type()) {
             return Err(ExpressionRejection::unsupported_value_type(expr, field.data_type().clone()).into());
         }
         required.insert(column.index());
@@ -247,7 +247,7 @@ fn prepare_join_key_expr(
     collect_required_field_indices(expr, input_schema, required)?;
     let alias = unique_synthetic_join_key_alias(side, key_index, input_schema, materializations);
     let field = physical_expr_field(expr, input_schema, alias.as_str())?;
-    if is_timestamp_with_timezone(field.data_type()) || is_supported_list_carry_type(field.data_type()) {
+    if is_supported_list_carry_type(field.data_type()) {
         return Err(ExpressionRejection::unsupported_value_type(expr, field.data_type().clone()).into());
     }
     materializations.push(JoinKeyMaterialization { expr: Arc::clone(expr), alias: alias.clone(), field });
@@ -807,7 +807,8 @@ fn normalized_input_is_scalar_single_row(input: &NormalizedNativeInput<'_>) -> b
         | NormalizedNativeInput::HashJoin(_)
         | NormalizedNativeInput::CrossJoin(_)
         | NormalizedNativeInput::NestedLoopJoin(_)
-        | NormalizedNativeInput::Union(_) => false,
+        | NormalizedNativeInput::Union(_)
+        | NormalizedNativeInput::Unnest(_) => false,
     }
 }
 

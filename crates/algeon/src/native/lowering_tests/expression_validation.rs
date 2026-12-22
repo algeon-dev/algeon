@@ -202,19 +202,12 @@ async fn sql_nullif_lowers_to_case_with_null_aware_comparison() {
 #[test]
 fn expression_validation_tc_exprrej_cases_1() {
     testing::run_named_cases(&[
-        ("sql_ilike_ascii_pattern_remains_rejected", || {
+        ("sql_column_pattern_and_word_boundary_remain_rejected", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("case runtime")
-                .block_on(sql_ilike_ascii_pattern_remains_rejected())
-        }),
-        ("sql_ilike_non_ascii_pattern_remains_rejected", || {
-            TestRuntimeBuilder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("case runtime")
-                .block_on(sql_ilike_non_ascii_pattern_remains_rejected())
+                .block_on(sql_column_pattern_and_word_boundary_remain_rejected())
         }),
         (
             "in_list_with_null_literal_is_rejected_during_native_planning",
@@ -239,42 +232,29 @@ fn expression_validation_tc_exprrej_cases_1() {
     ]);
 }
 
-async fn sql_ilike_ascii_pattern_remains_rejected() {
-    let dir = unique_temp_dir("algeon-datafusion-native-lowering-ilike");
+async fn sql_column_pattern_and_word_boundary_remain_rejected() {
+    let dir = unique_temp_dir("algeon-datafusion-native-lowering-pattern-rejection");
     let path = dir.join("input.parquet");
     write_parquet_file_with_tpch_like_columns(&path);
-    let plan =
-        sql_plan(&path, direct_friendly_sql_session_config(), "SELECT label ILIKE 'A%' AS label_match FROM bench")
-            .await;
 
-    let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
+    for sql in
+        ["SELECT label ILIKE lower(label) AS label_match FROM bench", r"SELECT label ~ '\bA' AS label_match FROM bench"]
+    {
+        let plan = sql_plan(&path, direct_friendly_sql_session_config(), sql).await;
 
-    assert!(result.plan.is_none());
-    assert_eq!(result.not_selected_count(), 1, "outcomes={:?}", result.report.outcomes());
-    assert!(matches!(
-        result.report.outcomes()[0],
-        CandidateOutcome::NotSupported { capability_reason: CapabilityReason::UnsupportedExpression, .. }
-    ));
+        let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
 
-    fs::remove_dir_all(dir).unwrap();
-}
-
-async fn sql_ilike_non_ascii_pattern_remains_rejected() {
-    let dir = unique_temp_dir("algeon-datafusion-native-lowering-ilike-non-ascii");
-    let path = dir.join("input.parquet");
-    write_parquet_file_with_tpch_like_columns(&path);
-    let plan =
-        sql_plan(&path, direct_friendly_sql_session_config(), "SELECT label ILIKE 'Å%' AS label_match FROM bench")
-            .await;
-
-    let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
-
-    assert!(result.plan.is_none());
-    assert_eq!(result.not_selected_count(), 1, "outcomes={:?}", result.report.outcomes());
-    assert!(matches!(
-        result.report.outcomes()[0],
-        CandidateOutcome::NotSupported { capability_reason: CapabilityReason::UnsupportedExpression, .. }
-    ));
+        assert!(result.plan.is_none(), "{sql}");
+        assert_eq!(result.not_selected_count(), 1, "{sql}: {:?}", result.report.outcomes());
+        assert!(
+            matches!(
+                result.report.outcomes()[0],
+                CandidateOutcome::NotSupported { capability_reason: CapabilityReason::UnsupportedExpression, .. }
+            ),
+            "{sql}: {:?}",
+            result.report.outcomes()
+        );
+    }
 
     fs::remove_dir_all(dir).unwrap();
 }

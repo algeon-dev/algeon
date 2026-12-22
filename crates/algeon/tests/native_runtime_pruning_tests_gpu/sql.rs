@@ -146,8 +146,8 @@ ORDER BY avg_m00 DESC, key ASC
 LIMIT 3
 ";
 
-pub(super) const SQL_UNSUPPORTED_APPROX_DISTINCT_QUERY: &str = "
-SELECT APPROX_DISTINCT(payload) AS approx_payload
+pub(super) const SQL_UNSUPPORTED_AGGREGATE_QUERY: &str = "
+SELECT BIT_XOR(payload) AS xor_payload
 FROM bench
 ";
 
@@ -485,7 +485,7 @@ ORDER BY row_id ASC
 LIMIT 20
 ";
 
-pub(super) const SQL_DATE_TRUNC_MONTH_UNSUPPORTED_QUERY: &str = "
+pub(super) const SQL_DATE_TRUNC_MONTH_QUERY: &str = "
 SELECT row_id, trunc_month, COUNT(*) AS row_count
 FROM (
     SELECT row_id, DATE_TRUNC('month', event_ts) AS trunc_month
@@ -496,7 +496,7 @@ ORDER BY row_id ASC
 LIMIT 20
 ";
 
-pub(super) const SQL_DATE_TRUNC_YEAR_UNSUPPORTED_QUERY: &str = "
+pub(super) const SQL_DATE_TRUNC_YEAR_QUERY: &str = "
 SELECT row_id, trunc_year, COUNT(*) AS row_count
 FROM (
     SELECT row_id, DATE_TRUNC('year', event_ts) AS trunc_year

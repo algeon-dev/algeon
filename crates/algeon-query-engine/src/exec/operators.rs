@@ -25,12 +25,12 @@ use query_planning::{
 
 use super::{
     AggregateExpr, AggregateFunction, AggregateNode, AggregateSpec, ArrowDataType, AvgStateAliases, BinaryOp,
-    BudgetedExecutionOutcome, CaseWhen, CudfAggSpec, CudfScalar, CudfShiftSpec, CudfSortOptions, DataFrame,
-    DropDuplicatesOptions, DuplicateKeepOption, Exec, ExecutionBudgetRequest, ExecutionBudgetToken, ExecutionContext,
-    ExecutionMetrics, Expr, Field, FilterNode, GpuDataFrame, GpuResultHandle, GroupByAgg, GroupByOptions, LimitNode,
-    LimitSpec, LiteralValue, LoweredAggregate, NodeId, ProjectionNode, QueryError, QueryErrorCode, RecordBatch,
-    ReduceAgg, Result, ScanAgg, Schema, WindowFrame, WindowNode, aggregate_expr_is_exact_nunique,
-    aggregate_spec_has_avg, aggregate_spec_has_distinct, aggregate_spec_has_filters,
+    BudgetedExecutionOutcome, BudgetedOutput, CaseWhen, CudfAggSpec, CudfScalar, CudfShiftSpec, CudfSortOptions,
+    DataFrame, DropDuplicatesOptions, DuplicateKeepOption, Exec, ExecutionBudgetRequest, ExecutionBudgetToken,
+    ExecutionContext, ExecutionMetrics, Expr, Field, FilterNode, GpuDataFrame, GpuResultHandle, GroupByAgg,
+    GroupByOptions, LimitNode, LimitSpec, LiteralValue, LoweredAggregate, NodeId, ProjectionNode, QueryError,
+    QueryErrorCode, RecordBatch, ReduceAgg, Result, ScanAgg, Schema, WindowFrame, WindowNode,
+    aggregate_expr_is_exact_nunique, aggregate_spec_has_avg, aggregate_spec_has_distinct, aggregate_spec_has_filters,
     aggregate_spec_has_floating_statistical_aggregate, col, cudf_dtype_from_arrow_type, cudf_query_error,
     cudf_unsupported_type_error, datafusion_order_columns, global_count_star_expr, global_valid_count_state_alias,
     is_supported_arrow_implicit_cast, limit_slice, lit, lit_null, lower_aggregate_function, lower_aggregate_spec_keys,
@@ -44,9 +44,11 @@ mod aggregate;
 mod dynamic_filter;
 mod global_aggregate;
 mod projection;
+mod window_frame;
 pub(super) use aggregate::{
     PartialAggregateInputEvidence, execute_aggregate, execute_aggregate_with_budget_for_node,
-    execute_datafusion_exact_host_aggregate_batch, execute_gpu_native_statistical_final_merge_with_budget,
+    execute_datafusion_exact_host_aggregate_batch, execute_global_whole_group_aggregates,
+    execute_gpu_native_statistical_final_merge_with_budget,
     execute_gpu_native_statistical_partial_aggregate_with_budget, execute_groupby_aggregate_with_budget_observed,
     execute_partial_aggregate_with_budget, materialize_datafusion_exact_host_aggregate_input,
     prepare_aggregate_input_frame, prepare_datafusion_exact_host_aggregate_input_frame,
@@ -63,6 +65,7 @@ pub(super) use global_aggregate::{
 pub(super) use projection::{
     execute_projection_with_budget, execute_projection_with_budget_and_prepared, projection_regexp_replace_prepare,
 };
+use window_frame::execute_ordered_window_aggregates;
 
 /// Creates the `ExecutionBudgetToken` for one execution boundary such as a chunk operator
 /// or an aggregate stage.
@@ -263,10 +266,10 @@ pub(super) fn execute_limit(
 
 /// Appends the window function columns of `node` to `input` and selects `output_schema`.
 ///
-/// Functions run grouped by kind, in this order: whole-partition aggregates, cumulative aggregates,
-/// RANK, ROW_NUMBER, LAG/LEAD. Each step appends columns to the same frame and keeps the input row
-/// order, so the result has the input's rows in the input's order. RANK and ROW_NUMBER count rows in
-/// frame order and are correct only when `input` is already ordered by the window's partition keys
+/// Functions run grouped by kind, in this order: whole-partition aggregates, aggregates over an
+/// ordered frame, RANK and DENSE_RANK, ROW_NUMBER, LAG/LEAD. Each step appends columns to the same
+/// frame and keeps the input row order, so the result has the input's rows in the input's order.
+/// RANK, DENSE_RANK and ROW_NUMBER count rows in frame order and are correct only when `input` is already ordered by the window's partition keys
 /// and then its ORDER BY keys. Lowering is responsible for that order
 /// (`website/docs/design/native-lowering.mdx#partitions-and-result-semantics`); the other kinds sort
 /// their own work frames.
@@ -295,14 +298,15 @@ pub(super) fn execute_window(
     {
         frame = execute_partition_window_aggregate(context, node, input_schema, frame, output_schema, metrics)?;
     }
-    if node.spec.functions.iter().any(|function| {
-        matches!(function, WindowFunction::Aggregate { frame: WindowFrame::RowsUnboundedPrecedingToCurrent, .. })
-    }) {
-        frame = execute_cumulative_window_aggregate(context, node, frame, metrics)?;
+    if node.spec.functions.iter().any(
+        |function| matches!(function, WindowFunction::Aggregate { frame, .. } if *frame != WindowFrame::WholePartition),
+    ) {
+        frame = execute_ordered_window_aggregates(context, node, input_schema, frame, output_schema, metrics)?;
     }
     for function in &node.spec.functions {
-        if let WindowFunction::Rank { output } = function {
-            frame = execute_rank_window(context, node, frame, output.name(), metrics)?;
+        if let WindowFunction::Rank { output } | WindowFunction::DenseRank { output } = function {
+            let dense = matches!(function, WindowFunction::DenseRank { .. });
+            frame = execute_rank_window(context, node, frame, output.name(), dense, metrics)?;
         }
     }
     for function in &node.spec.functions {
@@ -335,7 +339,8 @@ pub(super) fn execute_window(
     GpuDataFrame::try_new_with_source_residency(output, &input)
 }
 
-/// Whole-partition window aggregates: `agg(x) OVER (PARTITION BY ...)` with no ORDER BY.
+/// Whole-partition window aggregates: `agg(x) OVER (PARTITION BY ...)`. The window's ORDER BY, if
+/// any, does not affect them.
 ///
 /// Runs a grouped aggregate over the partition keys, left-merges each partition's result back
 /// onto every input row, and restores the input row order. The merge matches NULL partition
@@ -350,14 +355,6 @@ fn execute_partition_window_aggregate(
     output_schema: &ArrowSchemaRef,
     metrics: &ExecutionMetrics,
 ) -> Result<DataFrame> {
-    if !node.spec.order_by.is_empty() {
-        return Err(QueryError::new(
-            QueryErrorCode::UnsupportedOperator,
-            "query_engine.window.aggregate",
-            "native partition aggregate windows require a constant-in-partition frame without ORDER BY",
-        ));
-    }
-
     let group_exprs = node
         .spec
         .partition_by
@@ -377,6 +374,7 @@ fn execute_partition_window_aggregate(
             },
             WindowFunction::Aggregate { .. }
             | WindowFunction::Rank { .. }
+            | WindowFunction::DenseRank { .. }
             | WindowFunction::RowNumber { .. }
             | WindowFunction::LagLead { .. } => None,
         })
@@ -418,6 +416,7 @@ fn execute_partition_window_aggregate(
             WindowFunction::Aggregate { output, frame: WindowFrame::WholePartition, .. } => Some(output.name().clone()),
             WindowFunction::Aggregate { .. }
             | WindowFunction::Rank { .. }
+            | WindowFunction::DenseRank { .. }
             | WindowFunction::RowNumber { .. }
             | WindowFunction::LagLead { .. } => None,
         })
@@ -517,273 +516,20 @@ fn window_aggregate_schema(
     Ok(Arc::new(Schema::new(fields.into_iter().cloned().collect::<Vec<_>>())))
 }
 
-/// SUM, MIN or MAX over `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
+/// `RANK()`, or `DENSE_RANK()` when `dense`.
 ///
-/// Builds a narrow work frame (partition keys, ORDER BY keys, value columns and a row index),
-/// sorts it by partition and then ORDER BY keys, runs libcudf grouped scans over it, and
-/// restores input order with a stable sort on the row index before attaching the results to
-/// `frame`. The payload columns of `frame` take part in neither sort.
-fn execute_cumulative_window_aggregate(
-    context: &ExecutionContext,
-    node: &WindowNode,
-    frame: DataFrame,
-    metrics: &ExecutionMetrics,
-) -> Result<DataFrame> {
-    let exec_runtime = context.runtime()?;
-    let overrides = exec_runtime.exec();
-    if node.spec.order_by.is_empty() {
-        return Err(QueryError::new(
-            QueryErrorCode::UnsupportedOperator,
-            "query_engine.window.cumulative",
-            "native cumulative aggregate windows require ORDER BY",
-        ));
-    }
-
-    let timer = Instant::now();
-    let cumulative = node
-        .spec
-        .functions
-        .iter()
-        .enumerate()
-        .filter_map(|(function_index, function)| match function {
-            WindowFunction::Aggregate {
-                function,
-                expr,
-                output,
-                frame: WindowFrame::RowsUnboundedPrecedingToCurrent,
-            } => Some((function_index, *function, expr, output.name())),
-            WindowFunction::Aggregate { .. }
-            | WindowFunction::Rank { .. }
-            | WindowFunction::RowNumber { .. }
-            | WindowFunction::LagLead { .. } => None,
-        })
-        .collect::<Vec<_>>();
-
-    let row_index_name = unique_temp_column_name(&frame, "__algeon_native_window_input_row_index");
-    let row_index_series = frame.on(Exec::RETAINED).row_positions().map_err(|error| {
-        cudf_query_error(
-            "query_engine.window.cumulative.row_index",
-            "failed to create cumulative window row index",
-            error,
-        )
-    })?;
-    // The work frame below is dropped after the scans, so a synthesized
-    // global key needs no cleanup.
-    let (keyed, partition_keys) =
-        rank_partition_keys(context, frame.clone(), &node.spec.partition_by, &mut Vec::new())?;
-    let order_names = node
-        .spec
-        .order_by
-        .iter()
-        .map(|sort_expr| lower_column_expr(&sort_expr.expr, "query_engine.window.cumulative.order_key"))
-        .collect::<Result<Vec<_>>>()?;
-
-    // The scans read only the keys and the value columns. Evaluating the value
-    // expressions before the sort keeps every payload column of `frame` out of
-    // the sort and the order-restoring sort below.
-    let value_names = cumulative
-        .iter()
-        .map(|(function_index, ..)| {
-            unique_temp_column_name(&keyed, &format!("__algeon_native_window_cumulative_value_{function_index}"))
-        })
-        .collect::<Vec<_>>();
-    let value_exprs = cumulative
-        .iter()
-        .zip(&value_names)
-        .map(|((_, _, expr, _), value_name)| Ok(lower_expr(expr)?.alias(value_name.as_str())))
-        .collect::<Result<Vec<_>>>()?;
-    let input_names =
-        distinct_names(partition_keys.iter().chain(&order_names).cloned().chain(
-            cumulative.iter().flat_map(|(_, _, expr, _)| expr.columns().map(|column| column.name().to_string())),
-        ));
-    let valued = keyed
-        .select(input_names)
-        .and_then(|inputs| inputs.with_column(row_index_name.as_str(), row_index_series))
-        .map_err(|error| {
-            cudf_query_error(
-                "query_engine.window.cumulative.row_index",
-                "failed to append cumulative window row index",
-                error,
-            )
-        })?
-        .on(overrides)
-        .with_columns(value_exprs)
-        .map_err(|error| {
-            cudf_query_error(
-                "query_engine.window.cumulative.value",
-                "failed to materialize cumulative window input expression",
-                error,
-            )
-        })?;
-
-    let mut sort_columns = partition_keys.clone();
-    let mut descending = vec![false; partition_keys.len()];
-    let mut nulls_first = vec![false; partition_keys.len()];
-    for (name, sort_expr) in order_names.iter().zip(&node.spec.order_by) {
-        sort_columns.push(name.clone());
-        descending.push(sort_expr.descending);
-        nulls_first.push(sort_expr.nulls_first);
-    }
-    let sort_options = CudfSortOptions::new().with_descending(descending).with_nulls_first(nulls_first);
-    let sort_names =
-        distinct_names(sort_columns.iter().cloned().chain(value_names.iter().cloned()).chain([row_index_name.clone()]));
-    let mut working = valued
-        .select(sort_names)
-        .and_then(|sort_input| sort_input.on(overrides).sort_values(sort_columns, sort_options))
-        .map_err(|error| {
-            cudf_query_error("query_engine.window.cumulative.sort", "failed to sort cumulative window input", error)
-        })?;
-
-    for ((function_index, function, _, alias), value_name) in cumulative.iter().zip(&value_names) {
-        let scan_agg = cumulative_scan_agg(*function)?;
-
-        let scan_name =
-            unique_temp_column_name(&working, &format!("__algeon_native_window_cumulative_scan_{function_index}"));
-        let scanned = working
-            .on(Exec::RETAINED)
-            .group_scan_sorted(partition_keys.iter().map(String::as_str), value_name.as_str(), scan_agg)
-            .map_err(|error| {
-                cudf_query_error(
-                    "query_engine.window.cumulative.scan",
-                    "failed to execute grouped cumulative window scan",
-                    error,
-                )
-                .with_fact("function", format!("{function:?}"))
-            })?;
-        working = working.with_column(scan_name.as_str(), scanned).map_err(|error| {
-            cudf_query_error(
-                "query_engine.window.cumulative.output",
-                "failed to append cumulative window scan output",
-                error,
-            )
-            .with_fact("scan_column", scan_name.as_str())
-        })?;
-
-        // Rows whose value is NULL come out of the grouped scan as NULL, while a SQL running
-        // aggregate carries the earlier value across them. A second scan counts the valid values
-        // seen so far in the partition (`seen`). Where `seen > 0`, the output is the forward-filled
-        // scan. That is safe across partition boundaries: `seen > 0` means a valid row of the same
-        // partition precedes this one, so the fill source lies inside the partition. Elsewhere the
-        // scan's NULL stands; SQL also yields NULL for a prefix with no valid values.
-        let valid_name =
-            unique_temp_column_name(&working, &format!("__algeon_native_window_cumulative_valid_{function_index}"));
-        let valid_expr = when(col(value_name.as_str()).is_null()).then(0i32).otherwise(1i32).alias(valid_name.as_str());
-        working = working.on(Exec::RETAINED).with_columns([valid_expr]).map_err(|error| {
-            cudf_query_error(
-                "query_engine.window.cumulative.validity",
-                "failed to append cumulative window validity indicator",
-                error,
-            )
-        })?;
-
-        let seen_name =
-            unique_temp_column_name(&working, &format!("__algeon_native_window_cumulative_seen_{function_index}"));
-        let seen = working
-            .on(Exec::RETAINED)
-            .group_scan_sorted(partition_keys.iter().map(String::as_str), valid_name.as_str(), ScanAgg::Sum)
-            .map_err(|error| {
-                cudf_query_error(
-                    "query_engine.window.cumulative.validity_scan",
-                    "failed to execute grouped cumulative window validity scan",
-                    error,
-                )
-            })?;
-        working = working.with_column(seen_name.as_str(), seen).map_err(|error| {
-            cudf_query_error(
-                "query_engine.window.cumulative.validity_scan",
-                "failed to append cumulative window validity scan output",
-                error,
-            )
-            .with_fact("seen_column", seen_name.as_str())
-        })?;
-
-        let filled_name =
-            unique_temp_column_name(&working, &format!("__algeon_native_window_cumulative_filled_{function_index}"));
-        let filled = working.series(scan_name.as_str()).and_then(|series| series.on(Exec::RETAINED).ffill()).map_err(
-            |error| {
-                cudf_query_error(
-                    "query_engine.window.cumulative.fill",
-                    "failed to forward-fill cumulative window scan output",
-                    error,
-                )
-                .with_fact("scan_column", scan_name.as_str())
-            },
-        )?;
-        working = working.with_column(filled_name.as_str(), filled).map_err(|error| {
-            cudf_query_error(
-                "query_engine.window.cumulative.fill",
-                "failed to append forward-filled cumulative window scan output",
-                error,
-            )
-            .with_fact("filled_column", filled_name.as_str())
-        })?;
-
-        let output_expr = when(col(seen_name.as_str()).gt(0i32))
-            .then(col(filled_name.as_str()))
-            .otherwise(col(scan_name.as_str()))
-            .alias(alias.as_str());
-        working = working.on(Exec::RETAINED).with_columns([output_expr]).map_err(|error| {
-            cudf_query_error(
-                "query_engine.window.cumulative.output",
-                "failed to append cumulative window output",
-                error,
-            )
-            .with_fact("alias", alias.as_str())
-        })?;
-    }
-
-    let aliases = cumulative.iter().map(|(_, _, _, alias)| alias.to_string()).collect::<Vec<_>>();
-    let restored = working
-        .select(std::iter::once(row_index_name.as_str()).chain(aliases.iter().map(String::as_str)))
-        .and_then(|outputs| {
-            outputs.on(Exec::RETAINED).sort_values([row_index_name.as_str()], CudfSortOptions::new().with_stable(true))
-        })
-        .map_err(|error| {
-            cudf_query_error(
-                "query_engine.window.cumulative.cleanup",
-                "failed to restore cumulative window input order",
-                error,
-            )
-        })?;
-    let output = attach_window_outputs(
-        frame,
-        &restored,
-        &aliases,
-        overrides,
-        "query_engine.window.cumulative.attach",
-        "failed to attach cumulative window output columns to input frame",
-    )?;
-    metrics.add_operator_time(timer.elapsed());
-    Ok(output)
-}
-
-/// Maps a window aggregate to its libcudf scan kind. Only SUM, MIN and MAX have one; any other
-/// function fails with `UnsupportedOperator`.
-fn cumulative_scan_agg(function: AggregateFunction) -> Result<ScanAgg> {
-    match function {
-        AggregateFunction::Sum => Ok(ScanAgg::Sum),
-        AggregateFunction::Min => Ok(ScanAgg::Min),
-        AggregateFunction::Max => Ok(ScanAgg::Max),
-        _ => Err(QueryError::new(
-            QueryErrorCode::UnsupportedOperator,
-            "query_engine.window.cumulative.function",
-            "native cumulative aggregate window function is unsupported",
-        )
-        .with_fact("function", format!("{function:?}"))),
-    }
-}
-
-/// `RANK()`, computed as (earlier rows in the partition) + 1 - (earlier rows among the peers).
-///
-/// Both counts come from `group_cumcount`, one grouped by the partition keys and one by the
-/// partition and ORDER BY keys. The result equals the SQL rank only when `frame` is ordered by
-/// partition keys and then ORDER BY keys; execution does not sort here. A constant key column
-/// stands in for an absent PARTITION BY, and all work columns are dropped before returning.
+/// `group_cumcount` over the partition and ORDER BY keys gives each row its position among its
+/// peers. RANK is (earlier rows in the partition) + 1 - (earlier rows among the peers). DENSE_RANK
+/// counts the peer groups started so far, a running sum over the rows at peer position 0. Both
+/// equal the SQL result only when `frame` is ordered by partition keys and then ORDER BY keys;
+/// execution does not sort here. A constant key column stands in for an absent PARTITION BY, and
+/// all work columns are dropped before returning.
 fn execute_rank_window(
     context: &ExecutionContext,
     node: &WindowNode,
     frame: DataFrame,
     alias: &str,
+    dense: bool,
     metrics: &ExecutionMetrics,
 ) -> Result<DataFrame> {
     let exec_runtime = context.runtime()?;
@@ -806,29 +552,37 @@ fn execute_rank_window(
         peer_keys.push(lower_column_expr(&sort_expr.expr, "query_engine.window.rank.order_key")?);
     }
 
-    let partition_rank_name = unique_temp_column_name(&output, "__algeon_native_window_partition_rank");
+    let columns_error =
+        |error| cudf_query_error("query_engine.window.rank.columns", "failed to append rank work columns", error);
+    let partition_count_name = unique_temp_column_name(&output, "__algeon_native_window_partition_rank");
     let peer_rank_name = unique_temp_column_name(&output, "__algeon_native_window_peer_rank");
-    let partition_rank = output.on(Exec::RETAINED).group_cumcount(&partition_keys).map_err(|error| {
-        cudf_query_error("query_engine.window.rank.partition", "failed to compute partition row numbers", error)
-    })?;
     let peer_rank = output.on(Exec::RETAINED).group_cumcount(&peer_keys).map_err(|error| {
         cudf_query_error("query_engine.window.rank.peer", "failed to compute rank peer offsets", error)
     })?;
-    output = output
-        .with_column(partition_rank_name.as_str(), partition_rank)
-        .and_then(|frame| frame.with_column(peer_rank_name.as_str(), peer_rank))
-        .map_err(|error| {
-            cudf_query_error("query_engine.window.rank.columns", "failed to append rank work columns", error)
-        })?;
+    output = output.with_column(peer_rank_name.as_str(), peer_rank).map_err(columns_error)?;
+    let partition_count = if dense {
+        let starts_peer_group = when(col(peer_rank_name.as_str()).eq(0i32)).then(1i32).otherwise(0i32);
+        output = output
+            .on(Exec::RETAINED)
+            .with_columns([starts_peer_group.alias(partition_count_name.as_str())])
+            .map_err(columns_error)?;
+        output.on(Exec::RETAINED).group_scan_sorted(&partition_keys, partition_count_name.as_str(), ScanAgg::Sum)
+    } else {
+        output.on(Exec::RETAINED).group_cumcount(&partition_keys)
+    }
+    .map_err(|error| {
+        cudf_query_error("query_engine.window.rank.partition", "failed to compute partition row numbers", error)
+    })?;
+    output = output.with_column(partition_count_name.as_str(), partition_count).map_err(columns_error)?;
 
     let uint64 = cudf::DataType::new(cudf::TypeId::UInt64);
-    let rank_expr = (col(partition_rank_name.as_str()).cast(uint64) + lit(1u64)
-        - col(peer_rank_name.as_str()).cast(uint64))
-    .alias(alias);
-    output = output.on(overrides).with_columns([rank_expr]).map_err(|error| {
+    let partition_count = col(partition_count_name.as_str()).cast(uint64);
+    let rank_expr =
+        if dense { partition_count } else { partition_count + lit(1u64) - col(peer_rank_name.as_str()).cast(uint64) };
+    output = output.on(overrides).with_columns([rank_expr.alias(alias)]).map_err(|error| {
         cudf_query_error("query_engine.window.rank.output", "failed to append rank output column", error)
     })?;
-    temp_columns.push(partition_rank_name);
+    temp_columns.push(partition_count_name);
     temp_columns.push(peer_rank_name);
     output = output.without_columns(temp_columns.iter().map(String::as_str)).map_err(|error| {
         cudf_query_error("query_engine.window.rank.cleanup", "failed to remove rank work columns", error)

@@ -36,7 +36,7 @@ pub(super) fn expression_rejection_category(rejection: &ExpressionRejection) -> 
         (_, ExpressionCapability::BinaryOperator, _) => "expression_binary_other".to_string(),
         (_, ExpressionCapability::NegativeExpression, _) => "expression_unary_negative".to_string(),
         (_, ExpressionCapability::IntervalArithmetic, _) => "expression_interval_arithmetic".to_string(),
-        (_, ExpressionCapability::LikeCaseInsensitive, _) => "expression_like_case_insensitive".to_string(),
+        (_, ExpressionCapability::RegexPattern, _) => "expression_regex_pattern".to_string(),
         (_, ExpressionCapability::LikePattern, _) => "expression_like_pattern".to_string(),
         (_, ExpressionCapability::InList, _) => "expression_in_list".to_string(),
         (_, ExpressionCapability::SubstringArguments, _) => "expression_substring_argument".to_string(),

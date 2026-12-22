@@ -37,37 +37,37 @@ const EXECUTION_CASES: &[ExecutionCase] = &[
         expected_path: FinalPlanDisposition::Native,
         expected_native_fragment_count: 1,
     },
-    // APPROX_DISTINCT has no native aggregate; its join input runs as one
+    // BIT_XOR has no native aggregate; its join input runs as one
     // native fragment.
     ExecutionCase {
         id: "unsupported_aggregate_over_join_fragment",
-        sql: "SELECT t.key, APPROX_DISTINCT(t.name) AS d \
+        sql: "SELECT t.key, BIT_XOR(CHARACTER_LENGTH(t.name)) AS d \
               FROM (SELECT b.key, b.name FROM bench b JOIN bench2 s ON b.key = s.key WHERE s.payload >= 10) t \
               GROUP BY t.key ORDER BY t.key",
         expected_path: FinalPlanDisposition::Mixed,
         expected_native_fragment_count: 1,
     },
-    // Each union branch keeps its APPROX_DISTINCT on DataFusion over its own
+    // Each union branch keeps its BIT_XOR on DataFusion over its own
     // join fragment.
     ExecutionCase {
         id: "union_of_unsupported_aggregates_over_two_fragments",
         sql: "SELECT * FROM ( \
-              SELECT 'a' AS src, t.key, APPROX_DISTINCT(t.name) AS d \
+              SELECT 'a' AS src, t.key, BIT_XOR(CHARACTER_LENGTH(t.name)) AS d \
               FROM (SELECT b.key, b.name FROM bench b JOIN bench2 s ON b.key = s.key WHERE s.payload >= 10) t \
               GROUP BY t.key \
               UNION ALL \
-              SELECT 'b' AS src, u.key, APPROX_DISTINCT(u.name) AS d \
+              SELECT 'b' AS src, u.key, BIT_XOR(CHARACTER_LENGTH(u.name)) AS d \
               FROM (SELECT b2.key, b2.name FROM bench2 b2 JOIN bench b3 ON b2.key = b3.key WHERE b3.m00 >= 2.0) u \
               GROUP BY u.key) v ORDER BY src, key",
         expected_path: FinalPlanDisposition::Mixed,
         expected_native_fragment_count: 2,
     },
-    // ILIKE has no native expression. DataFusion copies the filter's predicate
+    // `reverse` has no native expression. DataFusion copies the filter's predicate
     // into the Parquet scan for pruning; the fragment reads the scan without
     // the copy while the filter evaluates it.
     ExecutionCase {
-        id: "ilike_filter_over_scan_fragment",
-        sql: "SELECT key, name FROM bench WHERE name ILIKE 'NAME_1%' ORDER BY key, name",
+        id: "unsupported_filter_over_scan_fragment",
+        sql: "SELECT key, name FROM bench WHERE reverse(name) LIKE '%1_eman' ORDER BY key, name",
         expected_path: FinalPlanDisposition::Mixed,
         expected_native_fragment_count: 1,
     },
@@ -218,8 +218,8 @@ async fn fragment_that_breaks_a_co_partitioned_join_is_abandoned_for_fragments_b
             write_execution_input_parquet(&table.join(format!("part-{file}.parquet")), salt + 2 * file);
         }
     }
-    // The ILIKE join filter has no native expression, so the join stays on
-    // DataFusion; without a size threshold DataFusion partitions it by key.
+    // An ILIKE pattern read from a column has no native form, so the join stays
+    // on DataFusion; without a size threshold DataFusion partitions it by key.
     let sql = "SELECT a.key, a.name, b.payload FROM bench a JOIN bench2 b \
                ON a.key = b.key AND a.name ILIKE b.name ORDER BY a.key, a.name, b.payload";
     let mut session_config = SessionConfig::new().with_target_partitions(4);

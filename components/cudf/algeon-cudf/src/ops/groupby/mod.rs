@@ -15,6 +15,6 @@ pub(crate) mod testing_hooks;
 pub(crate) use agg::{
     AggregationRequest, GroupByAggregationOutput, GroupByScanRequest, groupby_aggregate_impl, groupby_scan_sorted,
 };
-pub use agg::{GroupByAgg, NullPolicy, PreparedGroupByFacts};
+pub use agg::{GroupByAgg, NullPolicy, PreparedGroupByFacts, QuantileInterpolation};
 pub use dataframe::{AggSpec, GroupBy, GroupByOps, GroupByOptions, PreparedDataFrameGroupBy, ShiftSpec};
 pub(crate) use output::value_counts_result_columns;

@@ -92,6 +92,11 @@ pub enum Expr {
         input: Box<Expr>,
         op: StringOperator,
     },
+    /// Operation on the elements of each list of a `LIST` input.
+    ListOp {
+        input: Box<Expr>,
+        op: ListOperator,
+    },
     /// Row-wise string concatenation. Null inputs contribute empty strings.
     StringConcat(Vec<Expr>),
     DateTimeComponent {
@@ -337,6 +342,11 @@ impl Expr {
         ExprStringNamespace(self)
     }
 
+    /// Access list expression methods for `LIST` columns.
+    pub fn list(self) -> ExprListNamespace {
+        ExprListNamespace(self)
+    }
+
     /// Access datetime expression methods for timestamp-specific transforms.
     pub fn dt(self) -> ExprDatetimeNamespace {
         ExprDatetimeNamespace(self)
@@ -364,6 +374,7 @@ impl Expr {
             | Expr::FillNullPolicy { input, .. }
             | Expr::Scan { input, .. }
             | Expr::StringOp { input, .. }
+            | Expr::ListOp { input, .. }
             | Expr::DateTimeComponent { input, .. }
             | Expr::DateTimeFloor { input, .. }
             | Expr::DateTimeOffset { input, .. } => input.output_name(),
@@ -662,6 +673,46 @@ impl Expr {
                         ctx.required_exec_options(),
                         ctx.operation,
                     )?,
+                    StringOperator::ContainsRe(pattern) => string_ops::contains_re_impl(
+                        &cv,
+                        pattern,
+                        &ctx.output_domain,
+                        ctx.required_exec_options(),
+                        ctx.operation,
+                    )?,
+                    StringOperator::Replace { target, replacement } => {
+                        let target = Scalar::from_str_in_domain(target, &ctx.output_domain)?;
+                        let replacement = Scalar::from_str_in_domain(replacement, &ctx.output_domain)?;
+                        string_ops::replace_impl(
+                            &cv,
+                            &target,
+                            &replacement,
+                            &ctx.output_domain,
+                            ctx.required_exec_options(),
+                            ctx.operation,
+                        )?
+                    },
+                    StringOperator::SplitPart { delimiter, index } => {
+                        let delimiter = Scalar::from_str_in_domain(delimiter, &ctx.output_domain)?;
+                        string_ops::split_part_impl(
+                            &cv,
+                            &delimiter,
+                            *index,
+                            &ctx.output_domain,
+                            ctx.required_exec_options(),
+                            ctx.operation,
+                        )?
+                    },
+                    StringOperator::Find(target) => {
+                        let target = Scalar::from_str_in_domain(target, &ctx.output_domain)?;
+                        string_ops::find_impl(
+                            &cv,
+                            &target,
+                            &ctx.output_domain,
+                            ctx.required_exec_options(),
+                            ctx.operation,
+                        )?
+                    },
                     StringOperator::ReplaceWithBackrefs { pattern, replacement } => {
                         string_ops::replace_with_backrefs_impl(
                             &cv,
@@ -679,6 +730,21 @@ impl Expr {
                         ctx.required_exec_options(),
                         ctx.operation,
                     )?,
+                };
+                ctx.wrap_column(col)
+            },
+
+            Expr::ListOp { input, op } => {
+                let series = input.eval_with_context(ctx)?;
+                let cv = series.view()?;
+                let options = ctx.required_exec_options();
+                let col = match op {
+                    ListOperator::Element(index) => {
+                        list_ops::extract_element_impl(&cv, *index, &ctx.output_domain, options, ctx.operation)?
+                    },
+                    ListOperator::Len => {
+                        list_ops::count_elements_impl(&cv, &ctx.output_domain, options, ctx.operation)?
+                    },
                 };
                 ctx.wrap_column(col)
             },

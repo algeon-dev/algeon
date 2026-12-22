@@ -2,3 +2,4 @@
 
 mod server_auth_tests;
 mod server_flight_sql_tests;
+mod server_health_tests;

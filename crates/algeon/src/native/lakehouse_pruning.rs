@@ -29,7 +29,7 @@ use query_planning::{
         LakehouseFooterPruningOptions, LakehouseFooterPruningResolver, LocalParquetRowGroupSelection,
         optimize_lakehouse_footer_pruning,
     },
-    parquet_stats::row_group_i64_range_for_root_column,
+    parquet_stats::row_group_i64_range_for_file_column,
     plan::{NodeId, QueryPlan},
     policy::PlanningPolicy,
     source::{LocalParquetSource, SourceColumnRef},
@@ -286,8 +286,11 @@ fn static_row_group_pruning_expr(source: &LocalParquetSource, expr: &Expr) -> Op
         | Expr::Lower(_)
         | Expr::Upper(_)
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }
@@ -541,7 +544,7 @@ fn row_group_key_ranges(
         .iter()
         .map(|row_group_index| {
             let row_group = metadata.row_groups().get(*row_group_index)?;
-            row_group_i64_range_for_root_column(row_group, schema, column_index)
+            row_group_i64_range_for_file_column(row_group, schema, column_index)
                 .map(|range| KeyRange { min: range.min, max: range.max })
         })
         .collect()

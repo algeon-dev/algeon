@@ -11,7 +11,11 @@ use arrow::datatypes::{
 };
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
-use crate::{backend::BackendCapabilities, expr::BinaryOp, validation::temporal_duration_binary_output_type};
+use crate::{
+    backend::BackendCapabilities,
+    expr::BinaryOp,
+    validation::{is_string_type, temporal_duration_binary_output_type},
+};
 
 /// Returns whether this Arrow type is a timestamp carrying timezone metadata.
 pub fn is_timestamp_with_timezone(data_type: &ArrowDataType) -> bool {
@@ -231,7 +235,28 @@ pub fn is_supported_arrow_cast(
             || is_supported_range_checked_integral_cast(source_type, target_type)
             || is_supported_integral_to_string_cast(source_type, target_type)
             || is_supported_temporal_count_cast(source_type, target_type)
+            || is_supported_boolean_to_numeric_cast(source_type, target_type)
+            || is_supported_string_to_temporal_cast(source_type, target_type)
+            || is_supported_temporal_to_string_cast(source_type, target_type)
             || is_supported_float64_to_float32_cast(source_type, target_type))
+}
+
+/// `false` casts to zero and `true` to one.
+fn is_supported_boolean_to_numeric_cast(source_type: &ArrowDataType, target_type: &ArrowDataType) -> bool {
+    matches!(source_type, ArrowDataType::Boolean)
+        && (target_type.is_integer() || matches!(target_type, ArrowDataType::Float32 | ArrowDataType::Float64))
+}
+
+fn is_supported_string_to_temporal_cast(source_type: &ArrowDataType, target_type: &ArrowDataType) -> bool {
+    is_string_type(source_type) && is_timezone_free_date_or_timestamp(target_type)
+}
+
+fn is_supported_temporal_to_string_cast(source_type: &ArrowDataType, target_type: &ArrowDataType) -> bool {
+    is_timezone_free_date_or_timestamp(source_type) && is_string_type(target_type)
+}
+
+fn is_timezone_free_date_or_timestamp(data_type: &ArrowDataType) -> bool {
+    matches!(data_type, ArrowDataType::Date32 | ArrowDataType::Timestamp(_, None))
 }
 
 /// Returns whether the cuDF AST has a cast to `target_type`: `Int64`,
@@ -282,9 +307,19 @@ pub fn is_supported_ast_cast(
 /// source count can do except the `Int32` day count of a `Date32` at a unit
 /// no finer than milliseconds. A cast to a coarser unit divides and cannot
 /// fail.
+///
+/// A string cast to a date or timestamp fails on text the type cannot be read
+/// from. A date or timestamp cast to a string fails outside the years Arrow
+/// formats, which a nanosecond count cannot reach.
 pub fn cast_can_fail_at_runtime(source_type: &ArrowDataType, target_type: &ArrowDataType) -> bool {
     if source_type == target_type {
         return false;
+    }
+    if is_supported_string_to_temporal_cast(source_type, target_type) {
+        return true;
+    }
+    if is_supported_temporal_to_string_cast(source_type, target_type) {
+        return !matches!(source_type, ArrowDataType::Timestamp(TimeUnit::Nanosecond, _));
     }
     if let Some(overflows) = temporal_unit_cast_overflows(source_type, target_type) {
         return overflows;
@@ -313,7 +348,7 @@ fn temporal_unit_cast_overflows(source_type: &ArrowDataType, target_type: &Arrow
     };
     let int64_counts = (i128::from(i64::MIN), i128::from(i64::MAX));
     let (source_nanoseconds, (lowest_count, highest_count), target_nanoseconds) = match (source_type, target_type) {
-        (ArrowDataType::Timestamp(source, None), ArrowDataType::Timestamp(target, None))
+        (ArrowDataType::Timestamp(source, _), ArrowDataType::Timestamp(target, _))
         | (ArrowDataType::Duration(source), ArrowDataType::Duration(target)) => {
             (unit_nanoseconds(source), int64_counts, unit_nanoseconds(target))
         },
@@ -482,9 +517,7 @@ fn is_supported_integral_to_string_cast(source_type: &ArrowDataType, target_type
 
 /// Timestamp without a time zone, or duration, to `Int64`. Arrow reinterprets
 /// the stored count in the type's own unit, so the value is not rescaled to a
-/// common unit and a null stays null. A time zone does not change the stored
-/// count, but timezone-aware timestamps are carry types and are not expression
-/// values, so they stay outside the matrix.
+/// common unit and a null stays null.
 fn is_supported_temporal_count_cast(source_type: &ArrowDataType, target_type: &ArrowDataType) -> bool {
     matches!(
         (source_type, target_type),
@@ -520,12 +553,20 @@ fn is_supported_string_cast(source_type: &ArrowDataType, target_type: &ArrowData
     )
 }
 
+/// A timestamp with a timezone stores an instant in UTC, so a cast from it only
+/// changes the unit, and Arrow keeps the UTC count when the target has no
+/// timezone. A timestamp without one is wall clock time, which equals the
+/// instant only in a UTC target.
 fn is_supported_timestamp_cast(source_type: &ArrowDataType, target_type: &ArrowDataType) -> bool {
+    if let (ArrowDataType::Timestamp(_, source_zone), ArrowDataType::Timestamp(_, target_zone)) =
+        (source_type, target_type)
+    {
+        return source_zone.is_some() || target_zone.as_deref().is_none_or(|zone| matches!(zone, "UTC" | "+00:00"));
+    }
     matches!(
         (source_type, target_type),
         (ArrowDataType::Date32, ArrowDataType::Timestamp(_, None))
             | (ArrowDataType::Timestamp(_, None), ArrowDataType::Date32)
-            | (ArrowDataType::Timestamp(_, None), ArrowDataType::Timestamp(_, None))
             | (
                 ArrowDataType::Int8
                     | ArrowDataType::Int16

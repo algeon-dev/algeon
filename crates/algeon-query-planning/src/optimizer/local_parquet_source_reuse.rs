@@ -868,11 +868,20 @@ pub(super) fn reader_predicate_as_filter_predicate(predicate: Expr) -> Expr {
         },
         Expr::StartsWith { expr, prefix } => Expr::starts_with(reader_predicate_as_filter_predicate(*expr), prefix),
         Expr::EndsWith { expr, suffix } => Expr::ends_with(reader_predicate_as_filter_predicate(*expr), suffix),
+        Expr::StringFunction { function, expr, output_type } => {
+            Expr::string_function(function, reader_predicate_as_filter_predicate(*expr), output_type)
+        },
+        Expr::ListFunction { function, expr, output_type } => {
+            Expr::list_function(function, reader_predicate_as_filter_predicate(*expr), output_type)
+        },
         Expr::StringLength { expr, unit, output_type } => {
             Expr::StringLength { expr: Box::new(reader_predicate_as_filter_predicate(*expr)), unit, output_type }
         },
         Expr::RegexpReplace { expr, pattern, replacement, output_type } => {
             Expr::regexp_replace(reader_predicate_as_filter_predicate(*expr), pattern, replacement, output_type)
+        },
+        Expr::Extremum { kind, exprs, output_type } => {
+            Expr::extremum(kind, exprs.into_iter().map(reader_predicate_as_filter_predicate).collect(), output_type)
         },
         Expr::Concat(exprs) => Expr::concat(exprs.into_iter().map(reader_predicate_as_filter_predicate).collect()),
         Expr::Abs(expr) => Expr::abs(reader_predicate_as_filter_predicate(*expr)),

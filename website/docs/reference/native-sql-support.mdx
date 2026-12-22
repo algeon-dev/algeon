@@ -18,10 +18,11 @@ typed allocation error if device memory runs out.
 
 | Area | Native forms |
 | --- | --- |
-| Sources | Local and S3 object-store Parquet. Projected columns, row-group selection, partition columns, reader predicates and scan limits when their contracts are supported. |
+| Sources | Local and S3 object-store Parquet. Projected columns, [struct fields](./data-type-support.md#struct-fields), row-group selection, partition columns, reader predicates and scan limits when their contracts are supported. |
 | Row operations | Filters, projections, stable or unstable sorts, `LIMIT`/`OFFSET`, and schema-compatible `UNION ALL`. A merge of sorted partitions lowers as one sort by its keys, and a `UNION ALL` that DataFusion plans as `InterleaveExec` lowers as a union. A distinct `UNION` and `SELECT DISTINCT` are grouped aggregates. |
+| Lists | `unnest` of one list column per `SELECT` level. See [Unnest](#unnest). |
 | Aggregation | Global and grouped aggregation, admitted grouping sets, aggregate filters, and partial/final state when the state is explicitly modeled. |
-| Windows | `rank`, `row_number`, `lag`, `lead`, whole-partition aggregate windows, and cumulative `sum`/`min`/`max` over `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`. `rank`, `lag` and `lead` require `ORDER BY`; `row_number` does not. An empty `OVER ()` aggregates the whole input as one partition. |
+| Windows | `rank`, `dense_rank`, `row_number`, `lag`, `lead`, and aggregates over the [frames below](#windows). `rank`, `dense_rank`, `lag` and `lead` require `ORDER BY`; `row_number` does not. |
 | Joins | Equi joins and admitted residual or keyless forms for inner, outer, semi, anti, mark and cross joins. Build side, output projection, key types and residual expressions can narrow an otherwise supported join kind. |
 | Graph, vector, ML | UDTFs are separate GPU execution domains. See the [cuGraph](../cugraph/overview.mdx), [cuVS](../cuvs/overview.mdx) and [cuML](../cuml/overview.mdx) SQL APIs. |
 
@@ -35,9 +36,9 @@ DataFusion, the DataFusion baseline remains in place.
 | Values | Columns and literals. |
 | Arithmetic | `+`, `-`, `*`, `/`, `%` and unary minus. Decimal `%` is not native. Integer `/`, any `%` and timestamp `+`/`-` are not evaluated in reader predicates; [join conditions](./native-evaluation-semantics.mdx#where-checked-operations-are-not-evaluated) evaluate them only in parts that cannot fail. |
 | Timestamp arithmetic | Two timezone-free timestamps of one unit subtract to a `Duration` of that unit. Such a timestamp plus or minus a duration gives a timestamp. Duration plus duration, date plus or minus duration, and date minus date are not native. |
-| Comparison and logic | Comparisons, `AND`, `OR`, `NOT`, null tests. |
+| Comparison and logic | Comparisons, `AND`, `OR`, `NOT`, null tests. Two timestamps compare when both have a time zone or neither has one. |
 | Conditionals | `CASE`. |
-| Strings and lists | Case-sensitive `LIKE` and literal `IN` lists. |
+| Strings and lists | `LIKE` and `ILIKE` with a literal pattern, `~`, `~*`, `!~` and `!~*` with a [regular expression](#regular-expressions), and literal `IN` lists. |
 | `TRY_CAST` | String to integer. |
 
 Integer division, checked casts and timestamp arithmetic can fail the query
@@ -52,12 +53,21 @@ states those rows, and how `CASE`, `AND` and `OR` limit them.
 | `Float32`, `Float64` | Any integer type or `Decimal128`. |
 | `Decimal128(p, 0)` | Any integer type. |
 | `Decimal128` | `Decimal128` of another precision or scale, `Float32`, or `Float64`. |
-| Timestamp without a time zone | Another resolution, `DATE`, or `BIGINT`. |
+| `Boolean` | Any integer type, `Float32` or `Float64`, as 0 and 1. |
+| Timestamp without a time zone | Another resolution, `DATE`, `BIGINT`, a string, or a timestamp with the time zone `UTC` or `+00:00`. |
+| Timestamp with a time zone | Another resolution or time zone, or no time zone. The result keeps the UTC instant. |
 | `Duration` | Another resolution or `BIGINT`. |
-| `DATE` | A timestamp. |
+| `DATE` | A timestamp or a string. |
+| `Utf8`, `LargeUtf8`, `Utf8View` | `DATE`, or a timestamp without a time zone. |
+
+A string is read and written in the ISO 8601 forms DataFusion uses, such as
+`2026-12-22` and `2026-12-22T09:30:00.5`. Text with an offset (`Z`, `+08:00`)
+is converted to UTC. Text with a zone name other than `UTC` or `GMT` fails the
+query on the GPU, where DataFusion looks the zone up.
 
 Not native: a float or boolean to a string, a timestamp to a numeric type
-other than `BIGINT`, and any cast from a timezone-aware timestamp. A cast to
+other than `BIGINT`, a timestamp with a time zone to anything but a timestamp,
+and a timestamp without one to a zone other than UTC. A cast to
 `BIGINT` yields the stored count in the type's own unit, so
 `CAST(next_view - event_time AS BIGINT)` over `TIMESTAMP(3)` columns is a
 millisecond difference.
@@ -77,10 +87,40 @@ CAST(CAST(TIMESTAMP '2026-11-03 00:00:00' AS TIMESTAMP(6)) - pwd_changed AS BIGI
 
 | Family | Functions and limits |
 | --- | --- |
-| Strings | `substring`/`substr`, `lower`, `upper`, `trim`/`btrim`, `ltrim`, `rtrim`, `contains`, `starts_with`, `ends_with`, `character_length`/`length`, `octet_length`, `regexp_replace`, `concat`. A substring start and optional length are literal integers with start >= 1 and length >= 0. Pattern, trim and replacement arguments are literals, and a `regexp_replace` replacement is not empty. `octet_length` counts UTF-8 bytes without normalization, so it differs from `character_length` on multi-byte and combining characters. |
-| Numeric | `abs`, `sqrt`, `ln`, `exp`, `floor`, `ceil`, `round` with an optional literal integer scale. `floor` and `ceil` take `Float32` or `Float64` and pass `NaN` and infinities through. Decimal arguments are not native. `ln` and `exp` follow IEEE results and can differ from DataFusion CPU in the last bits. |
-| Nulls | `nullif` for compatible native types. |
-| Temporal | `date_part`/`extract` for `year`, `month` and `day` over `DATE` or timezone-free timestamps, and for `hour`, `minute`, `second`, `millisecond` and `microsecond` over timezone-free timestamps of any resolution, each returning `INT` with DataFusion's values (`millisecond` and `microsecond` include the whole seconds of the minute). `date_trunc` for day through microsecond units on timezone-free timestamps, `to_timestamp_seconds` for supported integer inputs. `date_part('epoch', ...)` and `nanosecond` are not native. DataFusion drops the fractional seconds of a duration longer than about 2.1 seconds there, so cast to `BIGINT` and divide instead. |
+| Strings | `substring`/`substr`, `lower`, `upper`, `trim`/`btrim`, `ltrim`, `rtrim`, `contains`, `starts_with`, `ends_with`, `character_length`/`length`, `octet_length`, `replace`, `split_part`, `strpos`/`position`, `left`, `right`, `regexp_replace`, `concat`. A substring start and optional length are literal integers with start >= 1 and length >= 0. Every argument after the first is a literal in all of them except `concat`. `replace` needs a non-empty search text, and `split_part` a non-empty delimiter and a positive field number. `regexp_replace` has [further limits](#regexp-replace). `octet_length` counts UTF-8 bytes without normalization, so it differs from `character_length` on multi-byte and combining characters. |
+| Numeric | `abs`, `sqrt`, `ln`, `exp`, `floor`, `ceil`, `round` with an optional literal integer scale. `floor` and `ceil` take `Float32` or `Float64`, pass `NaN` and infinities through, and reject `Decimal128`. `abs` and `round` accept `Decimal128` and return a decimal. `sqrt`, `ln` and `exp` accept it and return a double. `sqrt` of a negative number gives `NaN` on the GPU and fails the query on DataFusion. `round` gives `0.0` for `-0.0`, where DataFusion keeps the sign. `ln` and `exp` follow IEEE results and can differ from DataFusion CPU in the last bits. |
+| Lists | `array_element` (`list[i]`) with a literal `INT` index, and `array_length` and `cardinality` over one dimension. The argument is a `List` or `LargeList` that a query [can carry](./data-type-support.md). |
+| Comparison | `greatest` and `least` skip nulls and place `NaN` above every other value. `nullif` for compatible native types. |
+| Temporal | `date_part`/`extract` for `year`, `quarter`, `month` and `day` over `DATE` (`Date32`, not `Date64`) or timezone-free timestamps, and for `hour`, `minute`, `second`, `millisecond` and `microsecond` over timezone-free timestamps of any resolution, each returning `INT` with DataFusion's values (`millisecond` and `microsecond` include the whole seconds of the minute). `date_trunc` for year, quarter, month and week (from Monday) through microsecond units on timezone-free timestamps, `to_timestamp_seconds` for supported integer inputs, and `to_date` and `to_timestamp` for a string without a format argument. `date_part('epoch', ...)` and `nanosecond` are not native. DataFusion drops the fractional seconds of a duration longer than about 2.1 seconds there, so cast to `BIGINT` and divide instead. |
+
+#### Regular expressions {/* #regular-expressions */}
+
+`~` and its variants give DataFusion's matches, including Unicode classes and
+case folding. These patterns stay on DataFusion:
+
+- Word boundaries (`\b`, `\B`) and line anchors under the `m` flag.
+- An unlimited repetition of a part that can match nothing, such as `(a*)*`.
+- Patterns that hold more than 1,000 characters and classes, with counted
+  repetitions written out (`x{3}` counts 3 and `x{3,}` counts 4).
+- Patterns whose classes hold more than 4,096 character ranges. A Unicode `\w`
+  holds about 750, so six of them are too many, while `\w{6}` writes the class
+  once. DataFusion rewrites some plain-text patterns to `LIKE` first, and
+  neither limit applies to those.
+- A pattern that is not a literal.
+
+#### `regexp_replace` {/* #regexp-replace */}
+
+DataFusion replaces the first match and cuDF replaces every match, so a call is
+native only when its pattern cannot match twice:
+
+- The pattern starts with `^`, and no quantifier follows it directly.
+- No `|` stands outside every group and character class. `^(a|b)` is native
+  and `^a|b` is not.
+- The replacement is not empty and holds no `$`. Refer to a group as `\1`.
+
+A character class that starts with `]` or contains an unescaped `[` is not
+native. If a pattern ends with `$` and a value ends with a newline, cuDF
+matches before that newline and DataFusion does not.
 
 Carry types from [Data Type Support](./data-type-support.md) can be selected
 and returned but are not valid expression values, keys, sort or partition
@@ -89,19 +129,60 @@ values, or aggregate and window inputs. A global `COUNT(column)` without
 `FixedSizeList` column is accepted and counts the non-null rows without
 reading the list values.
 
+## Unnest {/* #unnest */}
+
+`unnest(list)` gives one row per element, including null elements, and repeats
+the other selected columns. A null or empty list gives no row. The argument is
+a `List` or `LargeList` that a query [can carry](./data-type-support.md),
+including the result of `array_agg`, and the elements can be used like any
+other column.
+
+These forms are not native:
+
+- `unnest` of several different lists in one `SELECT`. DataFusion places their elements side
+  by side. An `unnest` in a subquery below another one is native.
+- `unnest` of a list literal, a struct, a `FixedSizeList` or a list of lists.
+- The DataFrame option `NullHandling::Preserve`, which keeps a row for a null
+  list and drops an empty one. `NullHandling::PreserveAndExpandEmpty` is
+  native.
+
+The GPU computes the output size first and expands the input rows in slices, so
+the whole output can exceed the memory grant. The rows of a single list, with
+their repeated columns, must fit.
+
 ## Aggregates
 
-Native aggregate functions are `sum`, `min`, `max`, `count`, `avg`, `median`,
-`stddev`/`stddev_samp`, `stddev_pop`, `var`/`variance`/`var_samp`/`var_sample`
-and `var_pop`/`var_population`. `COUNT(DISTINCT expression)` is supported;
-other distinct aggregates and ordered aggregate arguments are not.
+Native aggregate functions are `sum`, `min`, `max`, `count`, `avg`, `bool_and`,
+`bool_or`, `approx_distinct`, `median`, `approx_median`, `percentile_cont`,
+`approx_percentile_cont`, `array_agg`, `string_agg`, `stddev`/`stddev_samp`,
+`stddev_pop`, `var`/`var_samp`/`var_sample` and
+`var_pop`/`var_population`. `COUNT(DISTINCT expression)` is supported; other
+distinct aggregates are not. DataFusion rewrites some queries with a single
+`DISTINCT` argument, such as `SELECT array_agg(DISTINCT x)`, to a `GROUP BY`
+first, and those run natively.
 
 - `avg` keeps sum and count state for partial/final execution and divides as
   DataFusion does: a `Decimal128` average truncates toward zero at its output
   scale. `avg` over a `Decimal128` with precision above 25 is not native,
   because DataFusion sums it as `Decimal256`.
-- `median` is single-stage, and a plan that mixes it with floating statistical
-  aggregates is rejected.
+- `approx_distinct`, `approx_median` and `approx_percentile_cont` return the
+  exact value, where DataFusion returns an estimate.
+- `percentile_cont` and `approx_percentile_cont` need a literal percentile
+  between 0 and 1. `WITHIN GROUP (ORDER BY x)` accepts either direction. The
+  value is numeric. `percentile_cont` and `median` reject `Decimal128` values.
+  `approx_percentile_cont` and `approx_median` accept them and return a double,
+  as DataFusion does. `approx_percentile_cont_with_weight` is not native.
+- `array_agg` collects Booleans, integers, `Float32`, `Float64` and strings.
+  `IGNORE NULLS` is rejected.
+- `array_agg` and `string_agg` accept `ORDER BY`. The rows are sorted once per
+  query level, so each list must be a prefix of the longest one. Rows that tie
+  have no defined order.
+- `string_agg` needs a literal delimiter. A joined string longer than 2 GiB
+  fails the query.
+- The percentile functions, `array_agg` and `string_agg` run in one stage over
+  their whole input, which must fit the memory grant. They are rejected over
+  partitioned input, in grouping sets, and beside a floating statistical
+  aggregate. Only `median` and `approx_median` have a window form.
 - `SELECT DISTINCT` and a distinct `UNION` are grouped aggregates over every
   output column. The final stage may read the partial stage through a
   repartition, a coalesce, or a merge of sorted partitions without a fetch.
@@ -111,13 +192,48 @@ other distinct aggregates and ordered aggregate arguments are not.
   grouping, and that input must fit the memory grant. The optimizer splits it
   into two streaming groupings when every distinct count reads the same
   expression without `FILTER`, the other aggregates are `sum`, `min`, `max`,
-  `count` or `avg`, and there are no grouping sets. A `median` or statistical
-  aggregate beside the distinct count keeps the whole-input form.
+  `count` or `avg`, and there are no grouping sets. Any other aggregate beside
+  the distinct count keeps the whole-input form. With `GROUP BY`, a distinct
+  count beside a standard deviation or variance aggregate stays on DataFusion.
 - Floating statistical aggregates run under the GPU-tolerant policy by default
   and can differ from DataFusion. The exact-host policy matches DataFusion with
   fewer supported key and aggregate types. See
   `statistical_aggregate_execution_mode` in
   [configuration](./server-configuration.mdx).
+
+## Windows
+
+| Frame | Aggregates |
+| --- | --- |
+| The whole partition: no `ORDER BY`, or `BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | `sum`, `min`, `max`, `count`, `avg`, `bool_and`, `bool_or`, `approx_distinct`, `median`, `approx_median` and the standard deviation and variance aggregates; no `DISTINCT` |
+| `ORDER BY` without a frame, or `RANGE UNBOUNDED PRECEDING` | `sum`, `min`, `max`, `count`, `avg`, `bool_and`, `bool_or` |
+| `ROWS UNBOUNDED PRECEDING` | `sum`, `min`, `max`, `count`, `avg`, `bool_and`, `bool_or` |
+| `ROWS` between two finite bounds, such as `ROWS 6 PRECEDING` | `sum`, `min`, `max`, `count`, `avg`, `bool_and`, `bool_or`; no string `min` or `max` |
+
+An empty `OVER ()` aggregates the whole input as one partition. With `ORDER BY`
+and no frame, SQL ends the frame at the last row with equal order keys, so such
+rows share one result.
+
+Other frames, `FILTER` on a window aggregate and `IGNORE NULLS` stay on
+DataFusion.
+
+- A `ROWS` frame between finite bounds reads its rows again for each output
+  row, so its cost grows with the frame length.
+- For a floating `sum` or `avg` over such a frame, DataFusion subtracts the rows
+  that leave the frame. After a `NaN` or an infinity it keeps returning `NaN`,
+  while the GPU result depends only on the rows in the frame.
+- The GPU treats `-0.0` and `0.0` as equal order keys. DataFusion orders `-0.0`
+  first.
+- DataFusion has no `bool_and` or `bool_or` over a `ROWS` frame between finite
+  bounds, so those queries run only on the GPU.
+- A third argument of `lag` or `lead` must have the value's own type. `0` is a
+  `BIGINT`, so an `INT` column needs `lead(i, 1, CAST(0 AS INT))`. `NULL` works
+  as a default, and a `Utf8` column takes a string. Defaults for `Utf8View`
+  columns, which Parquet strings are read as by default, and for `LargeUtf8`,
+  decimal, date and timestamp columns stay on DataFusion, also with a `CAST`.
+- `rank`, `dense_rank` and `row_number` stay on DataFusion when a filter fixes
+  an `ORDER BY` key to one value, as in `ORDER BY i` under `WHERE i = 1`.
+  DataFusion leaves that key out of the sort.
 
 ## Sources
 

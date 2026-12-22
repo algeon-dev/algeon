@@ -6,6 +6,7 @@ use datafusion::{
     config::ConfigOptions,
     functions::{core, datetime, math, regex, string, unicode},
     functions_aggregate::median::Median,
+    functions_nested,
     logical_expr::{
         Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Operator, ScalarFunctionArgs, ScalarUDF,
         ScalarUDFImpl, Signature, Volatility, function::AccumulatorArgs,
@@ -59,7 +60,7 @@ fn assert_validation_lowering_parity(label: &str, expr: &Arc<dyn PhysicalExpr>, 
 
 #[test]
 fn binary_capability_rejection_is_structured_and_preserves_public_reason() {
-    let rejection = SupportedBinaryOperator::from_datafusion(&Operator::RegexMatch).unwrap_err();
+    let rejection = SupportedBinaryOperator::from_datafusion(&Operator::AtArrow).unwrap_err();
     assert_eq!(rejection.kind(), super::rejection::ExpressionRejectionKind::UnsupportedExpression);
     assert_eq!(rejection.capability(), ExpressionCapability::BinaryOperator);
     assert_eq!(rejection.capability_reason(), CapabilityReason::UnsupportedExpression);
@@ -1124,7 +1125,9 @@ fn every_supported_scalar_function_kind_validates_then_lowers() {
         Field::new("number", DataType::Float64, true),
         Field::new("epoch", DataType::Int64, true),
         Field::new("timestamp", DataType::Timestamp(TimeUnit::Second, None), true),
+        Field::new("list", DataType::new_list(DataType::Utf8, true), true),
     ]));
+    let list = || col("list", &schema).unwrap();
     let text = || col("text", &schema).unwrap();
     let number = || col("number", &schema).unwrap();
     let epoch = || col("epoch", &schema).unwrap();
@@ -1188,6 +1191,33 @@ fn every_supported_scalar_function_kind_validates_then_lowers() {
         (
             ScalarFunctionKind::OctetLength,
             scalar_function("octet_length", string::octet_length(), vec![text()], DataType::Int32),
+        ),
+        (
+            ScalarFunctionKind::ListElement,
+            scalar_function(
+                "array_element",
+                functions_nested::extract::array_element_udf(),
+                vec![list(), integer(-1)],
+                DataType::Utf8,
+            ),
+        ),
+        (
+            ScalarFunctionKind::ListLength,
+            scalar_function(
+                "array_length",
+                functions_nested::length::array_length_udf(),
+                vec![list(), integer(1)],
+                DataType::UInt64,
+            ),
+        ),
+        (
+            ScalarFunctionKind::ListLength,
+            scalar_function(
+                "cardinality",
+                functions_nested::cardinality::cardinality_udf(),
+                vec![list()],
+                DataType::UInt64,
+            ),
         ),
         (
             ScalarFunctionKind::RegexpReplace,
@@ -1355,6 +1385,41 @@ impl AggregateUDFImpl for ShadowingMedianFunc {
 
     fn accumulator(&self, _args: AccumulatorArgs) -> DataFusionResult<Box<dyn Accumulator>> {
         unreachable!("shadowing test UDAFs are never executed")
+    }
+}
+
+#[test]
+fn list_functions_reject_arguments_and_lists_without_a_native_form() {
+    let item = |data_type| Arc::new(Field::new_list_field(data_type, true));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("list", DataType::List(item(DataType::Int32)), true),
+        Field::new("nested", DataType::List(item(DataType::List(item(DataType::Int32)))), true),
+        Field::new("fixed", DataType::FixedSizeList(item(DataType::Int32), 2), true),
+        Field::new("position", DataType::Int64, true),
+    ]));
+    let column = |name| col(name, &schema).unwrap();
+    let integer = |value| lit(ScalarValue::Int64(value));
+    let element = |list, index| {
+        let udf = functions_nested::extract::array_element_udf();
+        scalar_function("array_element", udf, vec![column(list), index], DataType::Int32)
+    };
+    let length = |list, dimension| {
+        let udf = functions_nested::length::array_length_udf();
+        scalar_function("array_length", udf, vec![column(list), dimension], DataType::UInt64)
+    };
+    let beyond_i32 = i64::from(i32::MAX) + 1;
+
+    assert_validation_lowering_parity("list[2]", &element("list", integer(Some(2))), &schema);
+    for (label, expr, capability) in [
+        ("a column index", element("list", column("position")), ExpressionCapability::ScalarFunctionArguments),
+        ("a NULL index", element("list", integer(None)), ExpressionCapability::ScalarFunctionArguments),
+        ("a wide index", element("list", integer(Some(beyond_i32))), ExpressionCapability::ScalarFunctionArguments),
+        ("dimension 2", length("list", integer(Some(2))), ExpressionCapability::ScalarFunctionArguments),
+        ("a nested list", element("nested", integer(Some(1))), ExpressionCapability::PhysicalExpression),
+        ("a fixed-size list", length("fixed", integer(Some(1))), ExpressionCapability::PhysicalExpression),
+    ] {
+        let rejection = validate_physical_expr_contract(&expr, &schema).unwrap_err();
+        assert_eq!(rejection.capability(), capability, "{label}");
     }
 }
 

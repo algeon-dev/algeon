@@ -79,7 +79,6 @@ embedded-backend-fixture = [
   "tokio/signal",
 ]
 attempt-lifecycle-probe = ["dep:algeon", "dep:cudf-sys", "dep:datafusion", "dep:anyhow", "dep:tempfile"]
-otlp-metrics = ["dep:algeon", "dep:cudf-sys", "dep:anyhow", "dep:opentelemetry", "dep:opentelemetry-proto"]
 # The production-validation runner is intentionally opt-in. The base feature
 # stays CPU-only so profile parsing, arrival planning, aggregation, and artifact
 # writing are unit-testable without CUDA.
@@ -112,7 +111,7 @@ single-node-multi-gpu-validate-run-cugraph = [
 # Retain the graph-enabled OTLP validation cell independently of the examples.
 single-node-multi-gpu-validate-run-otlp = [
   "single-node-multi-gpu-validate-run-cugraph",
-  "otlp-metrics",
+  "algeon/server",
 ]
 
 [dependencies]
@@ -141,8 +140,6 @@ query-runtime = { workspace = true, optional = true }
 futures = { workspace = true }
 iceberg = { workspace = true, optional = true }
 parquet = { workspace = true, features = ["arrow"] }
-opentelemetry = { workspace = true, optional = true }
-opentelemetry-proto = { workspace = true, optional = true }
 prost = { workspace = true }
 reqwest = { version = "0.13", default-features = false, features = ["json"], optional = true }
 serde_json = { workspace = true }
@@ -171,10 +168,6 @@ name = "attempt_lifecycle"
 path = "src/bin/attempt_lifecycle.rs"
 required-features = ["attempt-lifecycle-probe"]
 test = false
-
-[[test]]
-name = "otlp_metrics_exporter_cpu"
-required-features = ["otlp-metrics"]
 
 [[bin]]
 name = "algeon_tools"

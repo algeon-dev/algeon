@@ -3644,13 +3644,15 @@ pub(super) fn assert_no_non_decimal_binary_output_types(expr: &Expr, message: &s
         | Expr::Upper(inner)
         | Expr::StringLength { expr: inner, .. }
         | Expr::RegexpReplace { expr: inner, .. }
+        | Expr::StringFunction { expr: inner, .. }
+        | Expr::ListFunction { expr: inner, .. }
         | Expr::Abs(inner)
         | Expr::UnaryMath { expr: inner, .. }
         | Expr::Round { expr: inner, .. }
         | Expr::Extract { expr: inner, .. }
         | Expr::DateTrunc { expr: inner, .. }
         | Expr::Alias { expr: inner, .. } => assert_no_non_decimal_binary_output_types(inner, message),
-        Expr::Concat(exprs) => {
+        Expr::Concat(exprs) | Expr::Extremum { exprs, .. } => {
             for expr in exprs {
                 assert_no_non_decimal_binary_output_types(expr, message);
             }

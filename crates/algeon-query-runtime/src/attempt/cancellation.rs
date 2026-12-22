@@ -16,12 +16,11 @@ use crate::runtime::ExecutionCancellation;
 #[derive(Debug, Clone)]
 pub struct AttemptCancellation {
     execution: ExecutionCancellation,
-    deadline: Option<Instant>,
 }
 
 impl AttemptCancellation {
     pub(crate) fn new(deadline: Option<Instant>) -> Self {
-        Self { execution: ExecutionCancellation::with_deadline(deadline), deadline }
+        Self { execution: ExecutionCancellation::with_deadline(deadline) }
     }
 
     /// Requests cooperative cancellation; cleanup still completes.
@@ -36,7 +35,14 @@ impl AttemptCancellation {
     /// Returns the absolute deadline in the process monotonic clock domain.
     /// `None` means that the attempt has no deadline.
     pub fn deadline(&self) -> Option<Instant> {
-        self.deadline
+        self.execution.deadline()
+    }
+
+    /// Sets the deadline of an attempt that began without one; an attempt
+    /// that already has a deadline keeps it. Arm it before the attempt
+    /// executes: a wait that is already parked does not observe it.
+    pub fn arm_deadline(&self, deadline: Instant) {
+        self.execution.arm_deadline(deadline);
     }
 
     /// Returns whether the optional absolute deadline has expired.

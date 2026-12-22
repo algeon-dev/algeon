@@ -48,12 +48,8 @@ pub fn join_output_upper_bound_bytes(
     };
     let mut inputs = Vec::with_capacity(columns.len());
     for column in columns {
-        let data_type = match &column.data_type {
-            ArrowDataType::Timestamp(_, Some(_)) => return Ok(None),
-            data_type => match cudf_dtype_from_arrow_type(data_type) {
-                Ok(data_type) => data_type,
-                Err(_) => return Ok(None),
-            },
+        let Ok(data_type) = cudf_dtype_from_arrow_type(&column.data_type) else {
+            return Ok(None);
         };
         let (Ok(input_max_string_length_bytes), Ok(input_total_string_bytes)) = (
             column.input_max_string_length_bytes.map(usize::try_from).transpose(),
@@ -222,9 +218,10 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_with_timezone_has_no_bound() {
+    fn timestamp_with_timezone_is_bounded_like_its_instant() {
         let column = fixed_column(ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())));
-        assert_eq!(join_output_upper_bound_bytes(64, &[column]).unwrap(), None);
+        let bound = join_output_upper_bound_bytes(64, &[column]).unwrap();
+        assert_eq!(bound, Some(fixed_column_expected(64, 8)));
     }
 
     #[test]

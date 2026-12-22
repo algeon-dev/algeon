@@ -213,6 +213,15 @@ impl QueryNode {
                 format_node_ids(&node.inputs),
                 node.inputs.len(),
             ),
+            PlanNode::Unnest(node) => writeln!(
+                f,
+                "{padding}{} Unnest input={} column={} output={} keep_empty_lists={}",
+                self.id,
+                node.input,
+                node.column,
+                node.output.name(),
+                node.keep_empty_lists,
+            ),
             PlanNode::EdgeNormalize(node) => writeln!(
                 f,
                 "{padding}{} EdgeNormalize input={} src_col={} dst_col={} weight_col={} edge_id_col={} add_reverse={} dedup={} weight_combiner={} distinct_edge_pairs={}",
@@ -502,6 +511,7 @@ fn format_window_functions(functions: &[super::WindowFunction]) -> String {
                     format!("{function:?}({expr}) {frame:?} AS {}", output.name())
                 },
                 super::WindowFunction::Rank { output } => format!("RANK() AS {}", output.name()),
+                super::WindowFunction::DenseRank { output } => format!("DENSE_RANK() AS {}", output.name()),
                 super::WindowFunction::RowNumber { output } => {
                     format!("ROW_NUMBER()::{:?} AS {}", output.data_type(), output.name())
                 },

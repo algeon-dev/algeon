@@ -300,7 +300,7 @@ fn native_query_rejects_global_avg_reserved_state_alias_collision_before_source_
         Ok(_) => panic!("global avg reserved state alias collision should be rejected before source read"),
         Err(error) => {
             assert_eq!(error.code(), QueryErrorCode::InvalidPlan);
-            assert_eq!(error.operation(), "query_engine.global_aggregate.validate_avg_state_alias");
+            assert_eq!(error.operation(), "query_engine.global_aggregate.validate_state_alias");
             assert_eq!(error.fact_value("alias"), Some("__algeon_native_avg_0_sum"));
             assert_eq!(
                 error.fact_value("reserved_aliases"),

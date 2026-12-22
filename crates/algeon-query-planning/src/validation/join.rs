@@ -20,11 +20,14 @@ use arrow::datatypes::{DataType as ArrowDataType, SchemaRef};
 
 use super::{
     Expr, QueryError, QueryErrorCode, Result,
-    expressions::{validate_column, validate_literal, validate_unary_math_types},
+    expressions::{
+        validate_column, validate_extremum_types, validate_list_function_types, validate_literal,
+        validate_string_function_types, validate_unary_math_types,
+    },
     types::{
         is_integral_type, require_arithmetic_type, require_boolean, require_comparable_types, require_compatible_types,
-        require_date_or_timestamp, require_integral_type, require_remainder_type, require_scalar_operator_value,
-        require_string, require_timezone_free_operator_key, temporal_duration_binary_output_type,
+        require_date_or_timestamp, require_integral_type, require_remainder_type, require_scalar_operator_key,
+        require_scalar_operator_value, require_string, temporal_duration_binary_output_type,
     },
 };
 use crate::{
@@ -140,8 +143,8 @@ pub(crate) fn validate_join_capability(
         validate_join_column_ref(&key.right, JoinSide::Right)?;
         let left_type = validate_column(key.left.name(), left_schema, left_available, ctx)?;
         let right_type = validate_column(key.right.name(), right_schema, right_available, ctx)?;
-        require_timezone_free_operator_key(&left_type, "join left key")?;
-        require_timezone_free_operator_key(&right_type, "join right key")?;
+        require_scalar_operator_key(&left_type, "join left key")?;
+        require_scalar_operator_key(&right_type, "join right key")?;
         require_comparable_types(&left_type, &right_type)?;
     }
     // The AST checker runs first. Only when it refuses and the join form runs
@@ -431,6 +434,8 @@ pub(crate) fn walk_join_residual_column_sides(
         | Expr::StartsWith { expr: inner, .. }
         | Expr::EndsWith { expr: inner, .. }
         | Expr::StringLength { expr: inner, .. }
+        | Expr::StringFunction { expr: inner, .. }
+        | Expr::ListFunction { expr: inner, .. }
         | Expr::RegexpReplace { expr: inner, .. }
         | Expr::Extract { expr: inner, .. }
         | Expr::DateTrunc { expr: inner, .. }
@@ -453,7 +458,7 @@ pub(crate) fn walk_join_residual_column_sides(
             }
             Ok(())
         },
-        Expr::Concat(exprs) => {
+        Expr::Concat(exprs) | Expr::Extremum { exprs, .. } => {
             for expr in exprs {
                 walk_join_residual_column_sides(expr, operation, bad_qualifier_message, on_input)?;
             }
@@ -628,8 +633,11 @@ fn validate_join_residual_expr(
         | Expr::StartsWith { .. }
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }
@@ -752,6 +760,44 @@ fn validate_post_join_residual_expr(
             )?;
             require_string(&data_type, "post-join residual string length input")?;
             require_integral_type(output_type, "post-join residual string length output")?;
+            Ok(output_type.clone())
+        },
+        Expr::StringFunction { function, expr, output_type } => {
+            let data_type = validate_post_join_residual_expr(
+                expr,
+                left_schema,
+                left_available,
+                right_schema,
+                right_available,
+                ctx,
+            )?;
+            validate_string_function_types(function, &data_type, output_type)?;
+            Ok(output_type.clone())
+        },
+        Expr::ListFunction { function, expr, output_type } => {
+            let data_type = validate_post_join_residual_expr(
+                expr,
+                left_schema,
+                left_available,
+                right_schema,
+                right_available,
+                ctx,
+            )?;
+            validate_list_function_types(function, &data_type, output_type)?;
+            Ok(output_type.clone())
+        },
+        Expr::Extremum { exprs, output_type, .. } => {
+            for expr in exprs {
+                let data_type = validate_post_join_residual_expr(
+                    expr,
+                    left_schema,
+                    left_available,
+                    right_schema,
+                    right_available,
+                    ctx,
+                )?;
+                validate_extremum_types(&data_type, output_type)?;
+            }
             Ok(output_type.clone())
         },
         Expr::RegexpReplace { expr, output_type, .. } => {

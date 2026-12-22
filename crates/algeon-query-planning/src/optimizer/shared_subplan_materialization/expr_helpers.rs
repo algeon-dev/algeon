@@ -39,7 +39,10 @@ fn scalar_filtered_aggregate_expr_supported(expr: &AggregateExpr) -> bool {
         | AggregateFunction::Min
         | AggregateFunction::Max
         | AggregateFunction::Avg => scalar_aggregate_value_expr_supported(&expr.expr),
-        AggregateFunction::Median => false,
+        AggregateFunction::Median
+        | AggregateFunction::Percentile
+        | AggregateFunction::ArrayAgg
+        | AggregateFunction::StringAgg => false,
         AggregateFunction::StddevSamp
         | AggregateFunction::StddevPop
         | AggregateFunction::VarSamp
@@ -168,6 +171,8 @@ fn collect_expr_columns(expr: &Expr, columns: &mut BTreeSet<String>) {
         | Expr::StartsWith { expr, .. }
         | Expr::EndsWith { expr, .. }
         | Expr::StringLength { expr, .. }
+        | Expr::StringFunction { expr, .. }
+        | Expr::ListFunction { expr, .. }
         | Expr::Abs(expr)
         | Expr::UnaryMath { expr, .. }
         | Expr::Round { expr, .. }
@@ -175,7 +180,7 @@ fn collect_expr_columns(expr: &Expr, columns: &mut BTreeSet<String>) {
         | Expr::DateTrunc { expr, .. }
         | Expr::Alias { expr, .. } => collect_expr_columns(expr, columns),
         Expr::RegexpReplace { expr, .. } => collect_expr_columns(expr, columns),
-        Expr::Concat(exprs) => {
+        Expr::Concat(exprs) | Expr::Extremum { exprs, .. } => {
             for expr in exprs {
                 collect_expr_columns(expr, columns);
             }

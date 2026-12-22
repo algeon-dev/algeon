@@ -298,11 +298,11 @@ WHERE SUBSTRING(c_phone FROM c_custkey FOR 2) = '13'
 ",
     },
     TpchScalarFallbackPressureQuery {
-        id: "q07_scalar_extract_quarter",
+        id: "q07_scalar_extract_dow",
         sql: "
 SELECT COUNT(*) AS count_rows
 FROM orders
-WHERE EXTRACT(QUARTER FROM o_orderdate) = 1
+WHERE EXTRACT(DOW FROM o_orderdate) = 1
 ",
     },
 ];

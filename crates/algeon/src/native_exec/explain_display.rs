@@ -695,6 +695,7 @@ fn operator_kind_name(kind: &PlanNode) -> &'static str {
         PlanNode::Limit(_) => "Limit",
         PlanNode::Join(_) => "Join",
         PlanNode::Union(_) => "Union",
+        PlanNode::Unnest(_) => "Unnest",
         PlanNode::EdgeNormalize(_) => "EdgeNormalize",
         PlanNode::GraphAlgorithm(_) => "GraphAlgorithm",
         PlanNode::VectorAlgorithm(_) => "VectorAlgorithm",
@@ -765,6 +766,7 @@ fn format_node_default(node: &QueryNode) -> String {
             parts.join(", ")
         },
         PlanNode::Union(union) => format!("inputs={}", union.inputs.len()),
+        PlanNode::Unnest(unnest) => format!("column={}, keep_empty_lists={}", unnest.column, unnest.keep_empty_lists),
         PlanNode::EdgeNormalize(edge) => format!(
             "src_col={}, dst_col={}, add_reverse={}, dedup={}",
             edge.spec.edge_columns.source, edge.spec.edge_columns.destination, edge.spec.add_reverse, edge.spec.dedup,
@@ -896,6 +898,13 @@ fn format_node_verbose(node: &QueryNode) -> String {
         PlanNode::Union(union) => {
             format!("inputs={}, input_count={}", format_node_ids(&union.inputs), union.inputs.len(),)
         },
+        PlanNode::Unnest(unnest) => format!(
+            "input={}, column={}, output={}, keep_empty_lists={}",
+            unnest.input,
+            unnest.column,
+            unnest.output.name(),
+            unnest.keep_empty_lists,
+        ),
         PlanNode::EdgeNormalize(edge) => format!(
             "input={}, src_col={}, dst_col={}, weight_col={}, edge_id_col={}, add_reverse={}, dedup={}, weight_combiner={}, distinct_edge_pairs={}",
             edge.input,
@@ -996,6 +1005,9 @@ fn format_node_tree_fields(node: &QueryNode) -> Vec<(&'static str, String)> {
             fields
         },
         PlanNode::Union(union) => vec![("inputs", union.inputs.len().to_string())],
+        PlanNode::Unnest(unnest) => {
+            vec![("column", unnest.column.clone()), ("keep_empty", unnest.keep_empty_lists.to_string())]
+        },
         PlanNode::EdgeNormalize(edge) => vec![
             ("src", edge.spec.edge_columns.source.clone()),
             ("dst", edge.spec.edge_columns.destination.clone()),
@@ -1056,7 +1068,12 @@ fn format_aggregate_exprs_spaced(expressions: &[AggregateExpr]) -> String {
             .map(|expr| {
                 let distinct = if expr.distinct { "DISTINCT " } else { "" };
                 let filter = expr.filter.as_ref().map(|filter| format!(" FILTER ({filter})")).unwrap_or_default();
-                format!("{:?}({distinct}{}){filter} AS {}", expr.function, expr.expr, expr.alias)
+                let parameter = expr
+                    .parameter
+                    .as_ref()
+                    .map(|parameter| format!(", {}", Expr::literal(parameter.clone())))
+                    .unwrap_or_default();
+                format!("{:?}({distinct}{}{parameter}){filter} AS {}", expr.function, expr.expr, expr.alias)
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -1089,6 +1106,7 @@ fn format_window_functions_spaced(functions: &[WindowFunction]) -> String {
                     format!("{function:?}({expr}) {frame:?} AS {}", output.name())
                 },
                 WindowFunction::Rank { output } => format!("RANK() AS {}", output.name()),
+                WindowFunction::DenseRank { output } => format!("DENSE_RANK() AS {}", output.name()),
                 WindowFunction::RowNumber { output } => {
                     format!("ROW_NUMBER()::{:?} AS {}", output.data_type(), output.name())
                 },

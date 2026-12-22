@@ -28,7 +28,7 @@ use crate::{
     error::{QueryError, QueryErrorCode, Result},
     expr::{BinaryOp, Expr, LiteralValue},
     optimizer::{DimensionKeyFilter, KeyRange, parent_counts},
-    parquet_stats::{I64StatisticsRange as I64Range, row_group_i64_range_for_root_column},
+    parquet_stats::{I64StatisticsRange as I64Range, row_group_i64_range_for_file_column},
     plan::{JoinSide, NodeId, PlanNode, QueryPlan},
     source::{LocalParquetSource, SourceColumnRef, SourceFooterFacts},
 };
@@ -738,6 +738,7 @@ fn dynamic_filter_downstream_work_boundary(node: &PlanNode) -> bool {
             | PlanNode::Window(_)
             | PlanNode::Join(_)
             | PlanNode::Union(_)
+            | PlanNode::Unnest(_)
             | PlanNode::EdgeNormalize(_)
             | PlanNode::GraphAlgorithm(_)
             | PlanNode::VectorAlgorithm(_)
@@ -906,7 +907,7 @@ fn prune_source_row_groups_by_key_filter(
         let mut retained = Vec::new();
         for row_group_index in selected {
             let row_group = metadata.row_group(row_group_index);
-            match row_group_i64_range_for_root_column(row_group, metadata.file_metadata().schema_descr(), column_index)
+            match row_group_i64_range_for_file_column(row_group, metadata.file_metadata().schema_descr(), column_index)
             {
                 Some(row_group_range) => {
                     saw_statistics = true;
@@ -1025,7 +1026,7 @@ fn selected_source_i64_range(
         for row_group_index in file.selected_or_all_row_groups(metadata.num_row_groups()) {
             let row_group = metadata.row_group(row_group_index);
             let Some(row_group_range) =
-                row_group_i64_range_for_root_column(row_group, metadata.file_metadata().schema_descr(), column_index)
+                row_group_i64_range_for_file_column(row_group, metadata.file_metadata().schema_descr(), column_index)
             else {
                 return Ok(None);
             };

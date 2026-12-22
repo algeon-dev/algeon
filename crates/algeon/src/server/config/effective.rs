@@ -12,7 +12,7 @@ use super::{
     file::{
         ServerAdmissionDeviceProfileFileConfig, ServerAdmissionFileConfig, ServerCugraphFileConfig,
         ServerDataFileConfig, ServerIcebergFileConfig, ServerModelsFileConfig, ServerNativeFileConfig,
-        ServerObservabilityFileConfig, ServerS3FileConfig,
+        ServerObservabilityFileConfig, ServerOtlpFileConfig, ServerS3FileConfig,
     },
     table_lookup,
 };
@@ -34,10 +34,12 @@ fn project(config: &ServerConfig, tls: Option<&ServerTlsFileConfig>) -> ServerFi
         http2_keepalive_interval_secs: Some(config.http2_keepalive.interval.as_secs()),
         http2_keepalive_timeout_secs: Some(config.http2_keepalive.timeout.as_secs()),
         init_sql: config.init_sql.clone(),
+        allow_client_ddl: Some(config.allow_client_ddl),
         metadata_cache_limit_bytes: Some(config.metadata_cache_limit_bytes),
         admission: ServerAdmissionFileConfig {
             max_queued_attempts: Some(config.queue_policy.max_queued_attempts()),
             max_queue_wait_ms: Some(saturating_millis(config.queue_policy.max_queue_wait())),
+            query_timeout_ms: config.query_timeout.map(saturating_millis),
             device_profiles: config.gpu_device_profiles.iter().map(project_profile).collect(),
         },
         native: ServerNativeFileConfig {
@@ -59,6 +61,13 @@ fn project(config: &ServerConfig, tls: Option<&ServerTlsFileConfig>) -> ServerFi
             global_sealed_max_bytes: Some(observability.global_sealed_max_bytes),
             sealed_ttl_secs: Some(observability.sealed_ttl.as_secs()),
             shutdown_grace_secs: Some(observability.shutdown_grace.as_secs()),
+            otlp: match &observability.otlp {
+                Some(otlp) => ServerOtlpFileConfig {
+                    endpoint: Some(otlp.endpoint.clone()),
+                    export_interval_secs: Some(otlp.export_interval.as_secs()),
+                },
+                None => ServerOtlpFileConfig { endpoint: None, export_interval_secs: None },
+            },
         },
         cugraph: match &config.cugraph {
             Some(cugraph) => ServerCugraphFileConfig {

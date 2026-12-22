@@ -108,13 +108,13 @@ fn bounded_native_query_executes_extended_partition_columns_per_source_chunk() {
             vec![
                 LiteralValue::Decimal128 { raw: 12_345, precision: 15, scale: 2 },
                 LiteralValue::Date32(first_date),
-                LiteralValue::Timestamp { raw: 1_700_000_123_456_789_000, unit: TimeUnit::Nanosecond },
+                LiteralValue::Timestamp { raw: 1_700_000_123_456_789_000, unit: TimeUnit::Nanosecond, timezone: None },
                 LiteralValue::Duration { raw: -42_000_000, unit: TimeUnit::Nanosecond },
             ],
             vec![
                 LiteralValue::Decimal128 { raw: 67_890, precision: 15, scale: 2 },
                 LiteralValue::Date32(second_date),
-                LiteralValue::Timestamp { raw: 1_700_000_223_456_789_000, unit: TimeUnit::Nanosecond },
+                LiteralValue::Timestamp { raw: 1_700_000_223_456_789_000, unit: TimeUnit::Nanosecond, timezone: None },
                 LiteralValue::Duration { raw: 17_000, unit: TimeUnit::Nanosecond },
             ],
         ],

@@ -17,7 +17,7 @@
 use arrow::datatypes::{DataType as ArrowDataType, Schema};
 use parquet::file::metadata::ParquetMetaData;
 
-use crate::{parquet_stats::root_column_leaf_indices, source::LocalParquetSource};
+use crate::{parquet_stats::file_column_leaf_indices, source::LocalParquetSource};
 
 /// The read column with the most decoded elements in one row group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,8 +54,8 @@ pub(crate) fn row_group_column_elements_from_footer(
     let read_column_leaves = source
         .read_column_file_indices
         .iter()
-        .map(|root_index| {
-            Some(root_column_leaf_indices(footer_schema, *root_index)).filter(|leaves| !leaves.is_empty())
+        .map(|file_index| {
+            Some(file_column_leaf_indices(footer_schema, *file_index)).filter(|leaves| !leaves.is_empty())
         })
         .collect::<Option<Vec<_>>>()?;
     metadata

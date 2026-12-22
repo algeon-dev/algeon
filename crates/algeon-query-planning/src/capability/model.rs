@@ -140,6 +140,11 @@ pub enum NodeOperator {
         /// Number of input edges expected by the union node.
         input_count: usize,
     },
+    /// Expansion of one list column into one row per element.
+    Unnest {
+        /// Whether a null or empty list gives one row with a null element.
+        keep_empty_lists: bool,
+    },
     /// Graph edge normalization operator before graph construction.
     EdgeNormalize {
         /// Whether reverse edges are inserted for undirected processing.

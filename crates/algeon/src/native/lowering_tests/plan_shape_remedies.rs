@@ -94,10 +94,7 @@ async fn distributed_aggregate_remedy_is_an_engine_gap_when_one_partition_cannot
             "SELECT key, MEDIAN(m00) AS v, STDDEV(m01) AS s FROM bench GROUP BY key".to_string(),
             CapabilityReason::UnsupportedOperator,
         ),
-        (
-            "SELECT key, APPROX_DISTINCT(m00) AS v FROM bench GROUP BY key".to_string(),
-            CapabilityReason::UnsupportedOperator,
-        ),
+        ("SELECT key, CORR(m00, m01) AS v FROM bench GROUP BY key".to_string(), CapabilityReason::UnsupportedOperator),
     ];
     for (sql, reason_at_one_partition) in cases {
         for (target_partitions, expected_reason) in

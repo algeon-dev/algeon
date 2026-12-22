@@ -178,6 +178,7 @@ fn push_filter_conjunct_to_reader_source(
         PlanNode::Limit(_)
         | PlanNode::Window(_)
         | PlanNode::Union(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)
@@ -291,8 +292,11 @@ pub(super) fn remap_unqualified_columns(
         | Expr::StartsWith { .. }
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }

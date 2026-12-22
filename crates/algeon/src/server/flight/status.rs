@@ -1,22 +1,16 @@
-use std::{ops::ControlFlow, time::Instant};
+use std::time::Instant;
 
 use arrow::{error::ArrowError, ipc::writer};
 use arrow_flight::error::FlightError;
-use datafusion::{
-    common::Result as DataFusionResult,
-    execution::SessionState,
-    sql::{
-        parser::Statement as DataFusionSqlStatement,
-        sqlparser::ast::{Expr as SqlExpr, Value as SqlValue, visit_expressions},
-    },
-};
+use datafusion::{common::Result as DataFusionResult, execution::SessionState};
 use prost::bytes::Bytes;
 
 use super::{
     CORRELATION_ID_METADATA_KEY, CancellationToken, CapturedError, Code, CoordinatorExecutionTerminal, DataFusionError,
-    DdlStatement, Error, ErrorCode, FailedStatement, IpcMessage, LogicalPlan, MetadataValue, QUERY_ID_METADATA_KEY,
-    Schema, SchemaAsIpc, Statement, StatementTicketKind, Status, adapter_error_to_status,
-    datafusion_error_to_captured_error, datafusion_error_to_status_for_operation,
+    DataFusionErrorExt, DdlStatement, Error, ErrorCode, FailedStatement, IpcMessage, LogicalPlan, MetadataValue,
+    QUERY_ID_METADATA_KEY, Schema, SchemaAsIpc, Statement, StatementTicketKind, Status, adapter_error_to_status,
+    datafusion_error_to_captured_error, datafusion_error_to_status_for_operation, is_expired_deadline,
+    query_timeout_error,
 };
 use crate::{
     error::Result,
@@ -41,6 +35,9 @@ pub(super) fn datafusion_error_to_status_and_capture(
     operation: &'static str,
     statement: FailedStatement,
 ) -> (Status, CapturedError) {
+    if error.find_algeon_error().is_some_and(is_expired_deadline) {
+        return adapter_error_to_status_and_capture(query_timeout_error().with_source(error));
+    }
     let captured = datafusion_error_to_captured_error(&error, operation, statement);
     let status = datafusion_error_to_status_for_operation(error, operation, statement);
     (status, captured)
@@ -228,42 +225,6 @@ pub(in crate::server) fn verify_update_ddl(ddl: &DdlStatement, operation: &'stat
         | DdlStatement::CreateFunction(_)
         | DdlStatement::DropFunction(_) => Ok(()),
     }
-}
-
-pub(super) fn reject_parameterized_plan(
-    plan: &LogicalPlan,
-    operation: &'static str,
-) -> std::result::Result<(), DataFusionError> {
-    let parameter_names = plan.get_parameter_names()?;
-    if parameter_names.is_empty() {
-        return Ok(());
-    }
-    Err(parameter_binding_unsupported_error(operation).into())
-}
-
-/// Placeholder check for a statement that prepares without a logical plan.
-/// A prepared `EXPLAIN GPU` plans its query only at execution, so its
-/// placeholders are found in the parsed query instead.
-pub(super) fn reject_parameterized_statement(
-    statement: &DataFusionSqlStatement,
-    operation: &'static str,
-) -> Result<()> {
-    let DataFusionSqlStatement::Statement(statement) = statement else {
-        return Ok(());
-    };
-    let placeholder = visit_expressions(statement.as_ref(), |expression| match expression {
-        SqlExpr::Value(value) if matches!(value.value, SqlValue::Placeholder(_)) => ControlFlow::Break(()),
-        _ => ControlFlow::Continue(()),
-    });
-    if placeholder.is_break() { Err(parameter_binding_unsupported_error(operation)) } else { Ok(()) }
-}
-
-fn parameter_binding_unsupported_error(operation: &'static str) -> Error {
-    Error::new(
-        ErrorCode::InvalidRequest,
-        operation,
-        "Flight SQL parameter binding is not supported; prepare statements without placeholders",
-    )
 }
 
 pub(super) fn arrow_error_to_status_for_operation(

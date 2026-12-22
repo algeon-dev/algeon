@@ -1,0 +1,1215 @@
+//! SQL that must run on the GPU and return what DataFusion returns on the CPU.
+//!
+//! Each case runs over `t`, which holds NULLs, NaN, ties and boundary values,
+//! and over the empty table `e` with the same schema.
+
+use std::{
+    error::Error,
+    fs::{File, create_dir},
+    ops::Range,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+
+use algeon::{
+    GpuExecutionMode,
+    backend::{
+        GpuBackend, GpuBackendBuilder, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership,
+    },
+    native_exec::{NativeExecutionConfig, SourceChunking},
+};
+use arrow::{
+    array::{
+        Array, ArrayRef, BooleanArray, BooleanBuilder, Date32Array, Decimal128Array, Float64Array, Float64Builder,
+        Int32Array, Int32Builder, Int64Array, Int64Builder, LargeListBuilder, ListArray, ListBuilder, RecordBatch,
+        StringArray, StringBuilder, StructArray, TimestampMicrosecondArray,
+    },
+    datatypes::{DataType, Field, Fields, Int32Type, Schema, TimeUnit},
+    util::display::{ArrayFormatter, FormatOptions},
+};
+use datafusion::{
+    common::{NullHandling, UnnestOptions},
+    error::DataFusionError,
+    execution::SessionStateBuilder,
+    physical_plan::displayable,
+    prelude::{ParquetReadOptions, SessionConfig, SessionContext, col},
+};
+use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+
+const ROWS: usize = 240;
+const ROW_GROUP_ROWS: usize = 8192;
+
+/// One value in seven is NULL, at rows that differ per column.
+fn nullable<T>(row: usize, column: usize, value: T) -> Option<T> {
+    (!(row * 5 + column * 3).is_multiple_of(7)).then_some(value)
+}
+
+/// `k` partitions, `o` orders with ties, and the other columns carry values.
+fn fixture() -> RecordBatch {
+    const DAY_US: i64 = 86_400_000_000;
+    let rows = 0..ROWS;
+    let strings = [
+        "banana",
+        "aaa",
+        "",
+        "a,b,c",
+        ",",
+        "naïve café",
+        "日本語, テキスト",
+        "Apple Pie",
+        "line\nbreak",
+        "  pad  ",
+        "100%",
+        "a_b\\c",
+    ];
+    let floats = [1.5, -0.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -2.25, 1e300, 3.0, 0.1];
+    let instants = [
+        0,
+        -1,
+        951_782_400_000_000,
+        1_709_210_096_123_456,
+        -DAY_US * 400,
+        1_735_689_599_999_999,
+        DAY_US * 6,
+        1_583_020_800_000_000,
+        -2_208_988_800_000_001,
+    ];
+    let timestamps = rows
+        .clone()
+        .map(|row| nullable(row, 6, instants[row % instants.len()] + (row / 40) as i64 * DAY_US))
+        .collect::<Vec<_>>();
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("id", Arc::new(Int64Array::from_iter_values(rows.clone().map(|row| (row * 77 % ROWS) as i64)))),
+        ("k", Arc::new(rows.clone().map(|row| nullable(row, 1, (row % 5) as i32)).collect::<Int32Array>())),
+        ("o", Arc::new(rows.clone().map(|row| nullable(row, 2, (row * 13 % 11) as i32 - 5)).collect::<Int32Array>())),
+        ("v", Arc::new(rows.clone().map(|row| nullable(row, 3, (row * 37 % 101) as i64 - 50)).collect::<Int64Array>())),
+        ("f", Arc::new(rows.clone().map(|row| nullable(row, 4, floats[row % floats.len()])).collect::<Float64Array>())),
+        (
+            "s",
+            Arc::new(rows.clone().map(|row| nullable(row, 5, strings[row % strings.len()])).collect::<StringArray>()),
+        ),
+        ("ts", Arc::new(TimestampMicrosecondArray::from(timestamps.clone()))),
+        ("tz", Arc::new(TimestampMicrosecondArray::from(timestamps).with_timezone("UTC"))),
+        (
+            "d",
+            Arc::new(
+                rows.clone().map(|row| nullable(row, 7, (row as i32 * 997) % 40_000 - 12_000)).collect::<Date32Array>(),
+            ),
+        ),
+        ("b", Arc::new(rows.clone().map(|row| nullable(row, 8, row % 3 == 0)).collect::<BooleanArray>())),
+        (
+            "m",
+            Arc::new(
+                rows.map(|row| nullable(row, 9, (row as i128 * 7919) % 100_000 - 50_000))
+                    .collect::<Decimal128Array>()
+                    .with_precision_and_scale(12, 2)
+                    .unwrap(),
+            ),
+        ),
+    ];
+    let schema = Schema::new(
+        columns
+            .iter()
+            .map(|(name, column)| Field::new(*name, column.data_type().clone(), *name != "id"))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(schema.field(6).data_type(), &DataType::Timestamp(TimeUnit::Microsecond, None));
+    RecordBatch::try_new(Arc::new(schema), columns.into_iter().map(|(_, column)| column).collect()).unwrap()
+}
+
+/// Rows with list columns of every length from 0 to 6. One list in seven is
+/// NULL, at rows that differ per column, and so is one element in seven.
+fn list_fixture(rows: Range<usize>) -> RecordBatch {
+    macro_rules! lists {
+        ($list:ident, $values:expr, $column:expr, $value:expr) => {{
+            let mut builder = $list::new($values);
+            for row in rows.clone() {
+                for element in 0..row * 3 % 7 {
+                    builder.values().append_option(nullable(row + element, $column, $value(row * 7 + element)));
+                }
+                builder.append(nullable(row, $column + 1, ()).is_some());
+            }
+            Arc::new(builder.finish()) as ArrayRef
+        }};
+    }
+    let strings = ["pear", "", "naïve café", "a,b", "日本語", "x"];
+    let floats = [1.5, f64::NAN, -0.0, 7.25];
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("id", Arc::new(Int64Array::from_iter_values(rows.clone().map(|row| row as i64)))),
+        ("k", Arc::new(rows.clone().map(|row| nullable(row, 1, (row % 5) as i32)).collect::<Int32Array>())),
+        (
+            "s",
+            Arc::new(rows.clone().map(|row| nullable(row, 2, strings[row % strings.len()])).collect::<StringArray>()),
+        ),
+        ("li", lists!(ListBuilder, Int32Builder::new(), 3, |value| (value % 23) as i32 - 9)),
+        ("lf", lists!(ListBuilder, Float64Builder::new(), 5, |value| floats[value % floats.len()])),
+        ("ls", lists!(ListBuilder, StringBuilder::new(), 0, |value| strings[value % strings.len()])),
+        ("lb", lists!(ListBuilder, BooleanBuilder::new(), 2, |value| value % 3 == 0)),
+        ("ll", lists!(LargeListBuilder, Int64Builder::new(), 4, |value| value as i64 * 1_000_000_007)),
+    ];
+    RecordBatch::try_from_iter(columns).unwrap()
+}
+
+/// `t` holds list columns in three files, one of them with two row groups, and
+/// `e` is empty.
+fn list_tables() -> [(&'static str, Vec<RecordBatch>); 2] {
+    let end = ROW_GROUP_ROWS + 1200;
+    [
+        ("t", vec![list_fixture(0..end), list_fixture(end..end + 90), list_fixture(end + 90..end + 700)]),
+        ("e", vec![list_fixture(0..0)]),
+    ]
+}
+
+fn write(path: &Path, batch: &RecordBatch) {
+    let properties = WriterProperties::builder().set_max_row_group_row_count(Some(ROW_GROUP_ROWS)).build();
+    let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), Some(properties)).unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+}
+
+struct Sessions {
+    _directory: tempfile::TempDir,
+    backend: GpuBackend,
+    gpu: SessionContext,
+    cpu: SessionContext,
+}
+
+impl Sessions {
+    async fn new(mode: GpuExecutionMode) -> Self {
+        let batch = fixture();
+        let tables = [("t", vec![batch.clone()]), ("e", vec![batch.slice(0, 0)])];
+        Self::over(GpuBackend::builder().with_execution_mode(mode), GpuDeviceProfile::new(0), &tables).await
+    }
+
+    /// Registers each table as a directory with one Parquet file per batch.
+    async fn over(builder: GpuBackendBuilder, profile: GpuDeviceProfile, tables: &[(&str, Vec<RecordBatch>)]) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
+        let backend = builder.with_devices([device]).build().unwrap();
+        let gpu = SessionContext::new_with_state(
+            backend.install_on(SessionStateBuilder::new_with_default_features()).unwrap().build(),
+        );
+        let cpu = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+        for (table, files) in tables {
+            let path = directory.path().join(table);
+            create_dir(&path).unwrap();
+            for (file, batch) in files.iter().enumerate() {
+                write(&path.join(format!("{file}.parquet")), batch);
+            }
+            for context in [&gpu, &cpu] {
+                context.register_parquet(*table, path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+            }
+        }
+        Self { _directory: directory, backend, gpu, cpu }
+    }
+
+    async fn on_gpu(&self, sql: &str) -> Result<Vec<String>, String> {
+        let result = self.backend.sql(&self.gpu, sql).collect().await.map_err(|failure| {
+            let rule = failure.algeon_error().and_then(|error| error.fact_value("rule")).unwrap_or_default();
+            let blocking = failure
+                .algeon_error()
+                .and_then(|error| error.client_detail())
+                .and_then(|detail| detail.value("blocking_subject"))
+                .unwrap_or_default();
+            let mut text = format!("{failure} {} {rule} {blocking}", failure.client_message());
+            let mut source = failure.source();
+            while let Some(error) = source {
+                text = format!("{text}\n    {error}");
+                source = error.source();
+            }
+            text
+        })?;
+        Ok(render(&result.batches))
+    }
+
+    async fn on_cpu(&self, sql: &str) -> Result<Vec<String>, DataFusionError> {
+        Ok(render(&self.cpu.sql(sql).await?.collect().await?))
+    }
+
+    /// Runs every case and reports all the differences at once.
+    async fn assert_parity(&self, cases: &[&str]) {
+        self.assert_equivalent(&cases.iter().map(|case| (*case, *case)).collect::<Vec<_>>()).await;
+    }
+
+    /// Runs the first query of each pair on the GPU and compares it with the
+    /// second one on the CPU, for functions DataFusion only estimates.
+    async fn assert_equivalent(&self, cases: &[(&str, &str)]) {
+        let mut failures = Vec::new();
+        for (gpu_case, cpu_case) in cases {
+            for table in ["t", "e"] {
+                let sql = gpu_case.replace("{t}", table);
+                let cpu_sql = cpu_case.replace("{t}", table);
+                let expected =
+                    self.on_cpu(&cpu_sql).await.unwrap_or_else(|error| panic!("CPU rejects `{cpu_sql}`: {error}"));
+                match self.on_gpu(&sql).await {
+                    Err(error) => failures.push(format!("{sql}\n  {error}")),
+                    Ok(actual) if actual != expected => {
+                        let row = actual.iter().zip(&expected).position(|(actual, expected)| actual != expected);
+                        failures.push(match row {
+                            Some(row) => format!("{sql}\n  row {row}: gpu {} cpu {}", actual[row], expected[row]),
+                            None => format!("{sql}\n  gpu {} rows, cpu {} rows", actual.len(), expected.len()),
+                        });
+                    },
+                    Ok(_) => {},
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{} of {} runs differ:\n{}", failures.len(), cases.len() * 2, failures.join("\n"));
+    }
+
+    async fn close(self) {
+        self.backend.close_and_wait_async(Duration::from_secs(10)).await.unwrap();
+    }
+}
+
+/// One line per row, led by the column types.
+fn render(batches: &[RecordBatch]) -> Vec<String> {
+    let types = batches.first().map(|batch| {
+        batch.schema().fields().iter().map(|field| field.data_type().to_string()).collect::<Vec<_>>().join(" ")
+    });
+    let rows = batches.iter().flat_map(|batch| {
+        (0..batch.num_rows()).map(|row| {
+            batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    if column.is_null(row) {
+                        "NULL".to_string()
+                    } else {
+                        let options = FormatOptions::default().with_null("NULL");
+                        format!("{:?}", ArrayFormatter::try_new(column, &options).unwrap().value(row).to_string())
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    });
+    let rows = rows.collect::<Vec<_>>();
+    if rows.is_empty() { rows } else { types.into_iter().chain(rows).collect() }
+}
+
+/// SQL replaces the first match and libcudf every match, so only a pattern
+/// that matches once runs natively.
+#[tokio::test]
+async fn regexp_replace_runs_natively_only_when_the_pattern_matches_once() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            r"SELECT id, regexp_replace(s, '^a(.*)$', '\1') AS r FROM {t} ORDER BY id",
+            r"SELECT id, regexp_replace(s, '^(a|b)', 'x') AS r FROM {t} ORDER BY id",
+        ])
+        .await;
+    for (call, rule) in [
+        ("regexp_replace(s, 'a', 'x')", "regexp_replace_pattern_must_start_with_anchor"),
+        ("regexp_replace(s, '^a|b', 'x')", "regexp_replace_pattern_must_not_alternate_at_top_level"),
+        ("regexp_replace(s, '^(a)', '$1')", "regexp_replace_replacement_must_not_contain_dollar"),
+    ] {
+        let error = sessions.on_gpu(&format!("SELECT {call} AS r FROM t")).await.unwrap_err();
+        assert!(error.contains(rule), "{call}: {error}");
+    }
+    sessions.close().await;
+
+    let sessions = Sessions::new(GpuExecutionMode::NativePreferred).await;
+    let sql = "SELECT DISTINCT s, regexp_replace(s, 'a', 'x') AS r FROM t WHERE s IN ('banana', 'aaa') ORDER BY s";
+    assert_eq!(sessions.on_gpu(sql).await.unwrap()[1..], [r#""aaa" "xaa""#, r#""banana" "bxnana""#]);
+    sessions.close().await;
+}
+
+/// Every aggregate over the default `RANGE` frame, the `ROWS` frames and the
+/// whole partition. `o` has ties and NULLs, so a `RANGE` frame ends past the
+/// current row.
+#[tokio::test]
+async fn window_aggregates_match_datafusion_over_every_native_frame() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    let calls = "sum(v) OVER w AS a, count(v) OVER w AS b, count(*) OVER w AS c, avg(v) OVER w AS d, \
+        min(v) OVER w AS e, max(v) OVER w AS f, sum(m) OVER w AS g, avg(m) OVER w AS h, max(m) OVER w AS i, \
+        max(d) OVER w AS j, min(ts) OVER w AS k, max(b) OVER w AS l, sum(o) OVER w AS m, avg(o) OVER w AS n";
+    let windows = [
+        "PARTITION BY k ORDER BY o",
+        "PARTITION BY k ORDER BY o DESC NULLS LAST, b",
+        "ORDER BY s",
+        "PARTITION BY k, b ORDER BY id",
+        "PARTITION BY k ORDER BY o RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+        "PARTITION BY k ORDER BY id ROWS UNBOUNDED PRECEDING",
+        "PARTITION BY k ORDER BY id ROWS 6 PRECEDING",
+        "ORDER BY id DESC ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING",
+        "PARTITION BY k ORDER BY id ROWS BETWEEN 5 PRECEDING AND 2 PRECEDING",
+        "PARTITION BY k ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 4 FOLLOWING",
+        "PARTITION BY k ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW",
+        "PARTITION BY k",
+    ];
+    let cases = windows.map(|window| format!("SELECT id, {calls} FROM {{t}} WINDOW w AS ({window}) ORDER BY id"));
+    sessions.assert_parity(&cases.each_ref().map(String::as_str)).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, min(s) OVER w AS a, max(s) OVER w AS b FROM {t} WINDOW w AS (PARTITION BY k ORDER BY o) ORDER BY id",
+            "SELECT id, min(s) OVER w AS a, max(s) OVER w AS b FROM {t} WINDOW w AS (ORDER BY id ROWS UNBOUNDED PRECEDING) ORDER BY id",
+        ])
+        .await;
+    sessions.close().await;
+}
+
+/// NaN is the largest float: `max` returns it and `min` skips it.
+#[tokio::test]
+async fn window_min_and_max_order_nan_last() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, min(f) OVER w AS a, max(f) OVER w AS b, count(f) OVER w AS c \
+             FROM {t} WINDOW w AS (PARTITION BY k ORDER BY id) ORDER BY id",
+            "SELECT id, min(f) OVER w AS a, max(f) OVER w AS b \
+             FROM {t} WINDOW w AS (PARTITION BY k ORDER BY id ROWS 2 PRECEDING) ORDER BY id",
+            "SELECT id, min(CAST(f AS REAL)) OVER w AS a, max(CAST(f AS REAL)) OVER w AS b \
+             FROM {t} WINDOW w AS (ORDER BY id ROWS UNBOUNDED PRECEDING) ORDER BY id",
+        ])
+        .await;
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn window_functions_run_natively_together_and_reject_what_they_cannot_evaluate() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, dense_rank() OVER (PARTITION BY k ORDER BY o) AS r FROM {t} ORDER BY id",
+            "SELECT id, dense_rank() OVER (ORDER BY s DESC, k) AS r FROM {t} ORDER BY id",
+            "SELECT id, rank() OVER w AS a, dense_rank() OVER w AS b, sum(v) OVER w AS c, count(*) OVER w AS d \
+             FROM {t} WINDOW w AS (PARTITION BY k ORDER BY o DESC) ORDER BY id",
+            "SELECT id, dense_rank() OVER (PARTITION BY k ORDER BY sum(v)) AS r FROM {t} GROUP BY k, id ORDER BY id",
+            "SELECT id, r FROM (SELECT id, dense_rank() OVER (PARTITION BY b ORDER BY o) AS r FROM {t}) \
+             WHERE r <= 3 ORDER BY id",
+        ])
+        .await;
+    for (call, blocked) in [
+        ("sum(v) FILTER (WHERE b) OVER (PARTITION BY k)", "window function sum with a FILTER clause"),
+        ("sum(v) FILTER (WHERE b) OVER (ORDER BY id ROWS 2 PRECEDING)", "window function sum with a FILTER clause"),
+        ("lag(v) IGNORE NULLS OVER (ORDER BY id)", "window function lag with IGNORE NULLS"),
+        ("sum(v) OVER (ORDER BY id RANGE 2 PRECEDING)", "over frame RANGE BETWEEN 2 PRECEDING AND CURRENT ROW"),
+        ("sum(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)", "over frame ROWS"),
+        ("min(s) OVER (ORDER BY id ROWS 2 PRECEDING)", "window function min over frame ROWS"),
+        ("percent_rank() OVER (ORDER BY id)", "window function percent_rank"),
+    ] {
+        let error = sessions.on_gpu(&format!("SELECT {call} AS r FROM t")).await.unwrap_err();
+        assert!(error.contains(blocked), "{call}: {error}");
+    }
+    sessions.close().await;
+}
+
+/// `CASE id % n WHEN 0 THEN 'first' ...`, a string column that holds each value.
+fn cycle(values: &[&str]) -> String {
+    let branches = values.iter().enumerate().map(|(index, value)| format!(" WHEN {index} THEN '{value}'"));
+    format!("CASE id % {}{} END", values.len(), branches.collect::<String>())
+}
+
+#[tokio::test]
+async fn string_functions_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, replace(s, 'a', 'xy') AS a, replace(s, 'aa', '') AS b, replace(s, '日本', 'é') AS c FROM {t} ORDER BY id",
+            "SELECT id, split_part(s, ',', 1) AS a, split_part(s, ',', 2) AS b, split_part(s, 'an', 3) AS c, \
+             split_part(s, ',', 9) AS d FROM {t} ORDER BY id",
+            "SELECT id, strpos(s, 'a') AS a, strpos(s, '') AS b, strpos(s, 'テ') AS c, strpos(s, 'zz') AS d FROM {t} ORDER BY id",
+            "SELECT id, left(s, 2) AS a, left(s, 0) AS b, left(s, -2) AS c, left(s, 100) AS d, left(s, -100) AS e FROM {t} ORDER BY id",
+            "SELECT id, right(s, 2) AS a, right(s, 0) AS b, right(s, -2) AS c, right(s, 100) AS d, right(s, -100) AS e FROM {t} ORDER BY id",
+            "SELECT split_part(s, ',', 1) AS a, count(*) AS n FROM {t} WHERE strpos(s, 'a') > 0 GROUP BY 1 ORDER BY 1",
+        ])
+        .await;
+    for call in ["replace(s, '', 'x')", "split_part(s, ',', -1)", "split_part(s, '', 1)", "left(s, o)"] {
+        sessions.on_gpu(&format!("SELECT {call} AS r FROM t")).await.expect_err(call);
+    }
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn pattern_predicates_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    let regexes = [
+        "a",
+        "^a",
+        "a$",
+        "^$",
+        "^a+$",
+        "a.b",
+        "e.b",
+        "(?s)e.b",
+        "e\\nb",
+        "k$",
+        "\\d",
+        "\\D",
+        "\\w+",
+        "\\W",
+        "\\s",
+        "\\S\\s\\S",
+        "[^a-z]",
+        "[^a]$",
+        "^[^,]*$",
+        "[a-c]{3,}",
+        "(an){2}",
+        "(b|ap)(a|p)",
+        "^(a|)b",
+        "na*na",
+        "é",
+        "caf.$",
+        "^.{5}$",
+        "^..., ",
+        "日|x",
+        "[ぁ-ヶ]+$",
+        "\\p{Han}{3}",
+        "100%",
+        "_b\\\\c",
+        "(?i)APPLE",
+        "a*",
+        "(?i:P)ie",
+        "[[:punct:]]",
+        "x?$",
+    ];
+    let mut cases = Vec::new();
+    for pattern in regexes {
+        cases.push(format!(
+            "SELECT id, s ~ '{pattern}' AS a, s !~ '{pattern}' AS b, s ~* '{pattern}' AS c, s !~* '{pattern}' AS d \
+             FROM {{t}} ORDER BY id"
+        ));
+    }
+    for pattern in [
+        "",
+        "%",
+        "_",
+        "%%",
+        "A%",
+        "%A",
+        "%AN%",
+        "aaa",
+        "AAA",
+        "a_a",
+        "%É",
+        "%_é%",
+        "%B%K",
+        "100\\%",
+        "a\\_b\\\\C",
+        "  PAD  ",
+        "%p%",
+        "日本%",
+        "a.%",
+        "%\\",
+        "%,%,%",
+        "_%_",
+    ] {
+        cases.push(format!("SELECT id, s ILIKE '{pattern}' AS a, s NOT ILIKE '{pattern}' AS b FROM {{t}} ORDER BY id"));
+    }
+    cases.push("SELECT count(*) AS n FROM {t} WHERE s ILIKE '%A%' AND s !~ '^b'".to_string());
+    // libcudf cannot fold these the way the two engines do unless the parsed classes carry the folding.
+    let folded = cycle(&["K", "\u{212a}", "k", "ſ", "S", "ß", "ẞ", "SS", "İ", "i", "Σ", "ς"]);
+    for pattern in ["k", "s", "ß", "i", "σ", "ss"] {
+        cases.push(format!(
+            "SELECT id, {folded} ILIKE '{pattern}' AS a, {folded} ~* '^{pattern}$' AS b FROM {{t}} ORDER BY id"
+        ));
+    }
+    sessions.assert_parity(&cases.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    for predicate in ["s ~ '\\bword'", "s ~ '(a*)*'", "s ILIKE lower(s)", "s ~ s"] {
+        sessions.on_gpu(&format!("SELECT {predicate} AS r FROM t")).await.expect_err(predicate);
+    }
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn date_functions_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, date_trunc('week', ts) AS a, date_trunc('month', ts) AS b, date_trunc('quarter', ts) AS c, \
+             date_trunc('year', ts) AS d, date_trunc('day', ts) AS e FROM {t} ORDER BY id",
+            "SELECT id, date_trunc('week', d) AS a, date_trunc('month', d) AS b, date_trunc('quarter', d) AS c, \
+             date_trunc('year', d) AS d FROM {t} ORDER BY id",
+            "SELECT id, extract(quarter FROM ts) AS a, extract(quarter FROM d) AS b, date_part('quarter', d) AS c FROM {t} ORDER BY id",
+            "SELECT date_trunc('month', ts) AS a, count(*) AS n FROM {t} GROUP BY 1 ORDER BY 1",
+            "SELECT id, CAST(d AS VARCHAR) AS a, CAST(ts AS VARCHAR) AS b, CAST(CAST(ts AS TIMESTAMP(0)) AS VARCHAR) AS c, \
+             CAST(CAST(ts AS TIMESTAMP(3)) AS VARCHAR) AS d, CAST(arrow_cast(ts, 'Timestamp(Nanosecond, None)') AS VARCHAR) AS e \
+             FROM {t} ORDER BY id",
+            "SELECT id, CAST(CAST(d AS VARCHAR) AS DATE) AS a, CAST(CAST(ts AS VARCHAR) AS TIMESTAMP) AS b FROM {t} ORDER BY id",
+        ])
+        .await;
+    let dates = cycle(&[
+        "2024-02-29",
+        "1969-12-31",
+        "2024-2-9",
+        "0001-01-01",
+        "2024-02-29T10:00:00",
+        "20240229",
+        "-0005-03-04",
+    ]);
+    let instants = cycle(&[
+        "2024-02-29",
+        "2024-02-29T01:02:03",
+        "2024-02-29 01:02:03.123456789",
+        "1969-12-31 23:59:59.999999",
+        "2024-02-29T01:02:03Z",
+        "2024-02-29 01:02:03+05:30",
+        "2024-02-29T01:02:03.5-0800",
+        "2024-02-29 01:02",
+    ]);
+    let cases = [
+        format!("SELECT id, CAST({dates} AS DATE) AS a, to_date({dates}) AS b FROM {{t}} ORDER BY id"),
+        format!(
+            "SELECT id, CAST({instants} AS TIMESTAMP) AS a, CAST({instants} AS TIMESTAMP(0)) AS b, \
+             CAST({instants} AS TIMESTAMP(3)) AS c, CAST({instants} AS TIMESTAMP(6)) AS d, to_timestamp({instants}) AS e \
+             FROM {{t}} ORDER BY id"
+        ),
+        // A guarded row that does not parse is never read.
+        "SELECT id, CASE WHEN s = 'banana' THEN NULL WHEN s ~ '^[0-9]{4}-' THEN CAST(s AS DATE) END AS a FROM {t} ORDER BY id"
+            .to_string(),
+        "SELECT id, CASE WHEN s ~ '^[0-9]{4}-' THEN to_timestamp(s) END AS a FROM {t} ORDER BY id".to_string(),
+    ];
+    sessions.assert_parity(&cases.each_ref().map(String::as_str)).await;
+    for expression in ["CAST(s AS DATE)", "CAST(s AS TIMESTAMP)", "to_date(s)", "to_timestamp(s)"] {
+        let sql = format!("SELECT {expression} AS r FROM t");
+        sessions.on_cpu(&sql).await.expect_err(expression);
+        let error = sessions.on_gpu(&sql).await.unwrap_err();
+        assert!(error.contains("not a date or timestamp"), "{expression}: {error}");
+    }
+    sessions.close().await;
+}
+
+/// NULL is skipped and NaN is the largest value.
+#[tokio::test]
+async fn greatest_least_and_boolean_casts_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, greatest(v, o) AS a, least(v, o, 3) AS b, greatest(v, NULL) AS c, least(m, 12.5) AS d, greatest(v) AS e FROM {t} ORDER BY id",
+            "SELECT id, greatest(f, 2.0) AS a, least(f, 2.0) AS b, greatest(f, CAST(o AS DOUBLE), CAST(v AS DOUBLE)) AS c, \
+             least(f, CAST(o AS DOUBLE), CAST(v AS DOUBLE)) AS d, least(f, f) AS e, greatest(CAST(f AS REAL), CAST(o AS REAL)) AS g \
+             FROM {t} WHERE f IS NULL OR f <> 0 ORDER BY id",
+            "SELECT id, greatest(s, 'b') AS a, least(s, 'b') AS b, greatest(d, DATE '1990-01-01') AS c, least(ts, TIMESTAMP '2000-01-01') AS d, \
+             greatest(b, false) AS e, least(b, true) AS g FROM {t} ORDER BY id",
+            "SELECT id, CAST(b AS INT) AS a, CAST(b AS BIGINT) AS b, CAST(b AS TINYINT) AS c, CAST(b AS DOUBLE) AS d, \
+             CAST(b AS REAL) AS e, CAST(b AS BIGINT UNSIGNED) AS f FROM {t} ORDER BY id",
+            "SELECT k, sum(CAST(b AS INT)) AS a, max(greatest(v, o)) AS b FROM {t} GROUP BY k ORDER BY k",
+            "SELECT count(*) AS n FROM {t} l JOIN {t} r ON l.id = r.id AND greatest(l.v, l.o) < r.v AND l.s ~ 'a' AND left(r.s, 1) = 'b'",
+        ])
+        .await;
+    sessions.close().await;
+}
+
+/// `tz` holds instants. Each session time zone reads the literals differently.
+#[tokio::test]
+async fn timestamps_with_a_time_zone_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    for zone in ["+00:00", "+08:00", "America/New_York"] {
+        for session in [&sessions.gpu, &sessions.cpu] {
+            session.sql(&format!("SET datafusion.execution.time_zone = '{zone}'")).await.unwrap();
+        }
+        sessions
+            .assert_parity(&[
+                "SELECT id, tz FROM {t} WHERE tz >= TIMESTAMPTZ '2024-02-29T00:00:00Z' ORDER BY id",
+                "SELECT id, tz FROM {t} WHERE tz < '1970-01-01T00:00:00+05:00' OR tz IS NULL ORDER BY id",
+                "SELECT id FROM {t} WHERE tz BETWEEN '1969-12-31' AND '2000-03-10' ORDER BY id",
+                "SELECT id FROM {t} WHERE tz IN (TIMESTAMPTZ '1970-01-01T00:00:00Z', TIMESTAMPTZ '2020-03-01T00:00:00Z') ORDER BY id",
+                "SELECT id, tz IS DISTINCT FROM TIMESTAMPTZ '1970-01-01T00:00:00Z' AS a, \
+                 CASE WHEN tz > TIMESTAMPTZ '2000-01-01T00:00:00Z' THEN tz END AS b, coalesce(tz, TIMESTAMPTZ '2001-01-01T00:00:00Z') AS c, \
+                 greatest(tz, TIMESTAMPTZ '2000-01-01T00:00:00Z') AS d FROM {t} ORDER BY id",
+                "SELECT tz, id FROM {t} ORDER BY tz DESC NULLS LAST, id",
+                "SELECT tz, count(*) AS n, min(id) AS a FROM {t} GROUP BY tz ORDER BY tz",
+                "SELECT k, min(tz) AS a, max(tz) AS b, count(tz) AS c, count(DISTINCT tz) AS d FROM {t} GROUP BY k ORDER BY k",
+                "SELECT DISTINCT tz FROM {t} ORDER BY tz",
+                "SELECT count(*) AS n FROM {t} l JOIN {t} r ON l.tz = r.tz",
+                "SELECT count(*) AS n FROM {t} l JOIN {t} r ON l.k = r.k AND l.tz < r.tz",
+                "SELECT id, lag(tz) OVER (PARTITION BY k ORDER BY tz, id) AS a, max(tz) OVER (PARTITION BY k) AS b, \
+                 row_number() OVER (PARTITION BY tz ORDER BY id) AS c FROM {t} ORDER BY id",
+                "SELECT id, arrow_cast(tz, 'Timestamp(Second, None)') AS a, arrow_cast(tz, 'Timestamp(Nanosecond, Some(\"+02:00\"))') AS b, \
+                 date_trunc('month', arrow_cast(tz, 'Timestamp(Microsecond, None)')) AS c, \
+                 arrow_cast(ts, 'Timestamp(Millisecond, Some(\"UTC\"))') AS d FROM {t} ORDER BY id",
+            ])
+            .await;
+    }
+    // Wall clock time in another zone needs that zone's offset.
+    sessions
+        .on_gpu("SELECT arrow_cast(ts, 'Timestamp(Microsecond, Some(\"America/New_York\"))') AS r FROM t")
+        .await
+        .expect_err("a zone other than UTC");
+    sessions.close().await;
+}
+
+/// `bool_and` and `bool_or` skip NULL and are NULL without a value, and
+/// `approx_distinct` is the exact distinct count.
+#[tokio::test]
+async fn boolean_and_distinct_aggregates_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT k, bool_and(b) AS a, bool_or(b) AS o FROM {t} GROUP BY k ORDER BY k",
+            "SELECT bool_and(b) AS a, bool_or(b) AS o, sum(v) AS s, count(*) AS c FROM {t}",
+            "SELECT bool_and(v > -60) AS a, bool_or(v > 60) AS o, bool_and(b) FILTER (WHERE v > 1000) AS n FROM {t}",
+            "SELECT k, bool_and(b) FILTER (WHERE v > 45) AS a, bool_or(v > 0) FILTER (WHERE b) AS o, count(b) AS c \
+             FROM {t} GROUP BY k ORDER BY k",
+            "SELECT id, bool_or(b) AS o, bool_and(b) AS a FROM {t} GROUP BY id ORDER BY id",
+            "SELECT k, count(*) AS c FROM {t} GROUP BY k HAVING bool_or(v = 50) ORDER BY k",
+            "SELECT count(*) AS c FROM (SELECT o, bool_and(b) AS a FROM {t} GROUP BY o) WHERE a IS NOT NULL AND NOT a",
+            "SELECT k, o, bool_and(b) AS a, bool_or(b) AS r FROM {t} GROUP BY ROLLUP (k, o) \
+             ORDER BY k, o, grouping(k), grouping(o)",
+            "SELECT id, k, bool_and(b) OVER (PARTITION BY k) AS a, bool_or(b) OVER (PARTITION BY k ORDER BY id ROWS UNBOUNDED PRECEDING) AS o \
+             FROM {t} ORDER BY id",
+            "SELECT k, stddev(v) AS s, bool_and(b) AS a FROM {t} GROUP BY k HAVING stddev(v) < 0 ORDER BY k",
+        ])
+        .await;
+    let exact = |column: &str| format!("arrow_cast(count(DISTINCT {column}), 'UInt64')");
+    let mut cases = Vec::new();
+    for column in ["v", "s", "d", "m", "b", "ts"] {
+        let count = exact(column);
+        cases.push((
+            format!("SELECT approx_distinct({column}) AS n FROM {{t}}"),
+            format!("SELECT {count} AS n FROM {{t}}"),
+        ));
+        cases.push((
+            format!("SELECT k, approx_distinct({column}) AS n FROM {{t}} GROUP BY k ORDER BY k"),
+            format!("SELECT k, {count} AS n FROM {{t}} GROUP BY k ORDER BY k"),
+        ));
+    }
+    cases.push((
+        "SELECT k, o, approx_distinct(s) AS n FROM {t} GROUP BY ROLLUP (k, o) ORDER BY k, o, grouping(k), grouping(o)"
+            .to_string(),
+        "SELECT k, o, arrow_cast(count(DISTINCT s), 'UInt64') AS n FROM {t} GROUP BY ROLLUP (k, o) \
+         ORDER BY k, o, grouping(k), grouping(o)"
+            .to_string(),
+    ));
+    cases.push((
+        "SELECT k, approx_distinct(s) FILTER (WHERE v > 0) AS n, sum(v) AS t, avg(v) AS a, count(DISTINCT s) AS c, \
+         bool_or(b) AS o FROM {t} GROUP BY k HAVING approx_distinct(s) > 3 ORDER BY approx_distinct(s), k"
+            .to_string(),
+        "SELECT k, arrow_cast(count(DISTINCT s) FILTER (WHERE v > 0), 'UInt64') AS n, sum(v) AS t, avg(v) AS a, \
+         count(DISTINCT s) AS c, bool_or(b) AS o FROM {t} GROUP BY k HAVING count(DISTINCT s) > 3 \
+         ORDER BY count(DISTINCT s), k"
+            .to_string(),
+    ));
+    let cases = cases.iter().map(|(gpu, cpu)| (gpu.as_str(), cpu.as_str())).collect::<Vec<_>>();
+    sessions.assert_equivalent(&cases).await;
+    sessions.close().await;
+}
+
+/// DataFusion plans partial and final stages over several files. They run as
+/// one native aggregate, so no DataFusion aggregate is left in the plan. The
+/// files also give the global aggregate several states to merge.
+#[tokio::test]
+async fn distributed_boolean_and_distinct_aggregates_run_as_one_native_aggregate() {
+    let _serial = super::root_gpu_fixture::lock();
+    let batch = fixture();
+    let files = (0..3).map(|file| batch.slice(file * ROWS / 3, ROWS / 3)).collect::<Vec<_>>();
+    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativePreferred);
+    let tables = [("t", files), ("e", vec![batch.slice(0, 0)])];
+    let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &tables).await;
+    let cases = [
+        (
+            "SELECT k, bool_and(b) AS a, bool_or(b) AS o, approx_distinct(s) AS n FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, bool_and(b) AS a, bool_or(b) AS o, arrow_cast(count(DISTINCT s), 'UInt64') AS n FROM {t} \
+             GROUP BY k ORDER BY k",
+        ),
+        (
+            "SELECT bool_and(b) AS a, bool_or(b) AS o, approx_distinct(v) AS n FROM {t}",
+            "SELECT bool_and(b) AS a, bool_or(b) AS o, arrow_cast(count(DISTINCT v), 'UInt64') AS n FROM {t}",
+        ),
+    ];
+    for (gpu_sql, _) in cases {
+        let plan = sessions.gpu.sql(&gpu_sql.replace("{t}", "t")).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(plan.contains("AlgeonNativeExec") && !plan.contains("AggregateExec"), "{plan}");
+    }
+    sessions.assert_equivalent(&cases).await;
+    sessions.close().await;
+}
+
+/// Percentiles sort NaN last and interpolate with DataFusion's weight. The
+/// approximate forms are exact natively, so they compare with the exact ones.
+#[tokio::test]
+async fn percentile_aggregates_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    // Adding 0.0 makes -0.0 and 0.0, which libcudf sorts as equal, the same value.
+    let mut cases = [
+        "SELECT median(f) + 0.0 AS a, median(v) AS b, percentile_cont(0.5) WITHIN GROUP (ORDER BY f) + 0.0 AS c FROM {t}",
+        "SELECT k, median(f) + 0.0 AS a, median(v) AS b, sum(v) AS s, count(*) AS c, avg(v) AS d \
+         FROM {t} GROUP BY k ORDER BY k",
+        "SELECT o, k, percentile_cont(0.37) WITHIN GROUP (ORDER BY f) + 0.0 AS a, \
+         percentile_cont(0.37) WITHIN GROUP (ORDER BY f DESC) + 0.0 AS b, \
+         percentile_cont(v, 0.123456789) AS c FROM {t} GROUP BY o, k ORDER BY o, k",
+        "SELECT percentile_cont(arrow_cast(v, 'Float32'), 0.777) AS a, quantile_cont(v, 0.31) FILTER (WHERE b) AS b, \
+         percentile_cont(v, 0.5) FILTER (WHERE v > 1000) AS n, bool_or(b) AS o FROM {t}",
+        "SELECT k, percentile_cont(v, 0.9) FILTER (WHERE v < 0) AS a FROM {t} GROUP BY k \
+         HAVING percentile_cont(v, 0.25) < 0 ORDER BY percentile_cont(v, 0.75), k",
+        "SELECT max(p) AS m, count(*) AS c FROM (SELECT o, percentile_cont(v * 2 + 1, 0.6) AS p FROM {t} GROUP BY o)",
+        "SELECT a.k, a.p AS p, b.p AS q FROM (SELECT k, percentile_cont(v, 0.2) AS p FROM {t} GROUP BY k) a \
+         JOIN (SELECT k, percentile_cont(v, 0.8) AS p FROM {t} GROUP BY k) b ON a.k = b.k ORDER BY a.k",
+        "SELECT id, k, median(v) OVER (PARTITION BY k) AS m FROM {t} ORDER BY id",
+        "SELECT percentile_cont(0.4) WITHIN GROUP (ORDER BY v + o DESC) AS a FROM {t}",
+    ]
+    .map(|sql| (sql.to_string(), sql.to_string()))
+    .to_vec();
+    // DataFusion answers percentiles 0 and 1 of a plain column from Parquet
+    // statistics, which leave NaN out, so `f` is an expression here.
+    for p in ["0", "0.05", "0.333333333", "0.5", "0.95", "1"] {
+        for (order, exact) in [("v", "ORDER BY v"), ("v DESC", "ORDER BY v DESC"), ("f + 0.0", "ORDER BY f + 0.0")] {
+            let query = |function: &str, order: &str, group: &str| {
+                format!("SELECT {group}{function}({p}) WITHIN GROUP ({order}) + 0.0 AS p FROM {{t}}")
+            };
+            let approximate = format!("ORDER BY {order}");
+            cases.push((query("approx_percentile_cont", &approximate, ""), query("percentile_cont", exact, "")));
+            cases.push((
+                query("approx_percentile_cont", &approximate, "k, ") + " GROUP BY k ORDER BY k",
+                query("percentile_cont", exact, "k, ") + " GROUP BY k ORDER BY k",
+            ));
+        }
+    }
+    cases.push((
+        "SELECT id, approx_median(v) OVER (PARTITION BY k) AS m FROM {t} ORDER BY id".into(),
+        "SELECT id, median(v) OVER (PARTITION BY k) AS m FROM {t} ORDER BY id".into(),
+    ));
+    cases.push((
+        "SELECT k, approx_median(v) AS m, approx_percentile_cont(v, 0.2, 50) AS p FROM {t} GROUP BY k ORDER BY k"
+            .into(),
+        "SELECT k, median(v) AS m, percentile_cont(v, 0.2) AS p FROM {t} GROUP BY k ORDER BY k".into(),
+    ));
+    let cases = cases.iter().map(|(gpu, cpu)| (gpu.as_str(), cpu.as_str())).collect::<Vec<_>>();
+    sessions.assert_equivalent(&cases).await;
+    sessions.close().await;
+}
+
+/// `array_agg` keeps NULL elements and `string_agg` skips them. Both follow the
+/// input row order and are NULL for a group without a retained row.
+#[tokio::test]
+async fn collecting_aggregates_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT k, array_agg(v) AS v, array_agg(s) AS s, array_agg(b) AS b, array_agg(f) AS f, array_agg(o) AS o \
+             FROM {t} GROUP BY k ORDER BY k",
+            "SELECT array_agg(v) AS v, array_agg(s) AS s, sum(v) AS t, count(*) AS c, avg(v) AS a FROM {t}",
+            "SELECT k, array_agg(s) FILTER (WHERE v > 48) AS a, array_agg(v) FILTER (WHERE b) AS b, \
+             string_agg(s, '-') FILTER (WHERE v > 48) AS c, sum(v) FILTER (WHERE b) AS d \
+             FROM {t} GROUP BY k ORDER BY k",
+            "SELECT array_agg(v) FILTER (WHERE v > 1000) AS a, array_agg(v) FILTER (WHERE v > 45) AS b, \
+             string_agg(s, ',') FILTER (WHERE v > 1000) AS c FROM {t}",
+            "SELECT k, string_agg(s, ', ') AS a, string_agg(s, '') AS b, string_agg(upper(s), '日') AS c, \
+             max(s) AS m, median(v) AS d FROM {t} GROUP BY k ORDER BY k",
+            "SELECT string_agg(s, '|') AS a, string_agg(s, NULL) AS b, count(DISTINCT s) AS c FROM {t}",
+            "SELECT id, array_agg(s) AS a, string_agg(s, '|') AS b FROM {t} GROUP BY id ORDER BY id",
+            "SELECT k, array_agg(v + 1) AS a, count(*) AS c FROM {t} GROUP BY k HAVING string_agg(s, ',') IS NOT NULL \
+             ORDER BY string_agg(s, ','), k",
+            "SELECT o, length(a) AS n, a FROM (SELECT o, string_agg(s, ';') AS a FROM {t} WHERE v > 0 GROUP BY o) \
+             ORDER BY o",
+            "SELECT k, array_agg(arrow_cast(s, 'LargeUtf8')) AS a, array_agg(arrow_cast(v, 'Int16')) AS b \
+             FROM {t} GROUP BY k ORDER BY k",
+            "SELECT count(a) AS n, count(*) AS c FROM (SELECT array_agg(v) AS a FROM {t})",
+        ])
+        .await;
+    sessions.close().await;
+}
+
+/// One sort by the longest `ORDER BY` list serves every call of an aggregate.
+#[tokio::test]
+async fn ordered_collecting_aggregates_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT k, array_agg(v ORDER BY id DESC) AS a, string_agg(s, ',' ORDER BY id DESC) AS b, sum(v) AS c \
+             FROM {t} GROUP BY k ORDER BY k",
+            "SELECT array_agg(id ORDER BY s NULLS FIRST, v DESC, id) AS a FROM {t}",
+            "SELECT k, array_agg(id ORDER BY o, id) AS a, array_agg(o ORDER BY o) AS b, array_agg(id) AS c \
+             FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, string_agg(s, '|' ORDER BY v % 7, id) FILTER (WHERE b) AS a FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, array_agg(id ORDER BY k, id DESC) AS a FROM {t} WHERE v > 0 GROUP BY k ORDER BY k",
+            "SELECT l.k, array_agg(r.id ORDER BY r.id, l.id) AS a FROM {t} l JOIN {t} r ON l.id = r.id + 1 \
+             GROUP BY l.k ORDER BY l.k",
+            "SELECT k, array_agg(id ORDER BY id DESC) AS a FROM (SELECT * FROM {t} ORDER BY id LIMIT 20) \
+             GROUP BY k ORDER BY k",
+        ])
+        .await;
+    sessions.close().await;
+}
+
+/// The decoded strings exceed one aggregate partition (128 MiB under this
+/// limit), so the rows cross source chunks and hash partitions on the way.
+#[tokio::test]
+async fn whole_group_aggregates_keep_row_order_across_files_and_partitions() {
+    let _serial = super::root_gpu_fixture::lock();
+    const FILES: usize = 3;
+    const FILE_ROWS: usize = 16_384;
+    let texts = (0..8).map(|text| format!("{text}").repeat(4096)).collect::<Vec<_>>();
+    let files = (0..FILES)
+        .map(|file| {
+            let rows = file * FILE_ROWS..(file + 1) * FILE_ROWS;
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int64Array::from_iter_values(rows.clone().map(|row| row as i64))) as ArrayRef),
+                (
+                    "k",
+                    Arc::new(rows.clone().map(|row| nullable(row, 1, (row * 31 % 97) as i32)).collect::<Int32Array>()),
+                ),
+                (
+                    "f",
+                    Arc::new(
+                        rows.clone().map(|row| nullable(row, 4, (row * 37 % 1009) as f64)).collect::<Float64Array>(),
+                    ),
+                ),
+                ("s", Arc::new(rows.clone().map(|row| nullable(row, 5, format!("s{row}"))).collect::<StringArray>())),
+                ("wide", Arc::new(StringArray::from_iter_values(rows.map(|row| &texts[row % texts.len()])))),
+            ])
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let empty = vec![files[0].slice(0, 0)];
+    let limit = GpuDeviceMemoryLimit::Explicit { limit_bytes: 4 << 30 };
+    let chunking = SourceChunking::try_new(256 << 20, 1, 3, 1).unwrap();
+    let builder = GpuBackend::builder()
+        .with_execution_mode(GpuExecutionMode::NativeRequired)
+        .with_native_execution_config(NativeExecutionConfig::new(chunking));
+    let profile = GpuDeviceProfile::new(0).with_memory_limit(limit);
+    let sessions = Sessions::over(builder, profile, &[("t", files), ("e", empty)]).await;
+
+    sessions
+        .assert_parity(&[
+            "SELECT k, array_agg(id) AS ids, string_agg(s, ',') AS texts, count(DISTINCT wide) AS wide,
+                    percentile_cont(0.3) WITHIN GROUP (ORDER BY f) AS p FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, array_agg(id) FILTER (WHERE id % 3 = 0) AS ids, max(wide) AS wide FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, array_agg(id ORDER BY f DESC, id) AS ids, max(wide) AS wide FROM {t} GROUP BY k ORDER BY k",
+            "SELECT array_agg(id) AS ids, string_agg(s, '') AS texts, median(f) AS m FROM {t}",
+        ])
+        .await;
+    sessions.close().await;
+}
+
+/// Aggregates DataFusion evaluates that have no native form name the reason
+/// before anything runs.
+#[tokio::test]
+async fn aggregates_without_a_native_form_are_rejected_at_planning() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    let mut accepted = Vec::new();
+    for (aggregate, reason) in [
+        ("approx_percentile_cont_with_weight(o, 0.5) WITHIN GROUP (ORDER BY v)", "approx_percentile_cont_with_weight"),
+        ("percentile_cont(m, 0.5)", "Decimal128(12, 2)"),
+        ("median(m)", "Decimal128(12, 2)"),
+        ("percentile_cont(DISTINCT v, 0.5)", "with DISTINCT"),
+        ("sum(o), count(o), array_agg(DISTINCT v)", "with DISTINCT"),
+        ("string_agg(DISTINCT s, ',')", "with DISTINCT"),
+        ("array_agg(v ORDER BY id), array_agg(v ORDER BY o, id)", "with ORDER BY"),
+        ("array_agg(v ORDER BY id), array_agg(v ORDER BY id DESC)", "with ORDER BY"),
+        ("array_agg(v) IGNORE NULLS", "with IGNORE NULLS"),
+        ("array_agg(ts)", "Timestamp(Microsecond)"),
+        ("array_agg(d)", "Date32"),
+        ("array_agg(m)", "Decimal128(12, 2)"),
+        ("bit_xor(v)", "aggregate function bit_xor"),
+    ] {
+        match sessions.on_gpu(&format!("SELECT {aggregate} AS r FROM t")).await {
+            Err(error) if error.contains(reason) => {},
+            Err(error) => accepted.push(format!("{aggregate}: expected `{reason}` in {error}")),
+            Ok(_) => accepted.push(format!("{aggregate}: ran")),
+        }
+    }
+    for sql in [
+        "SELECT k, array_agg(v) AS a, stddev(v) AS s FROM t GROUP BY k",
+        "SELECT k, o, array_agg(v) AS a FROM t GROUP BY ROLLUP (k, o)",
+        "SELECT k, string_agg(s, ',') OVER (PARTITION BY k) AS a FROM t",
+        "SELECT k, array_agg(s) OVER (PARTITION BY k) AS a FROM t",
+        "SELECT array_agg(v) AS a FROM (SELECT v FROM t UNION ALL SELECT v FROM t)",
+    ] {
+        match sessions.on_gpu(sql).await {
+            Err(error) if error.contains("array_agg") || error.contains("string_agg") => {},
+            Err(error) => accepted.push(format!("{sql}: {error}")),
+            Ok(_) => accepted.push(format!("{sql}: ran")),
+        }
+    }
+    assert!(accepted.is_empty(), "{}", accepted.join("\n"));
+    sessions.close().await;
+}
+
+/// Rows of `t` with a nested struct column whose NULLs sit at every level.
+fn struct_fixture() -> RecordBatch {
+    let rows = 0..ROWS;
+    let nulls = |column: usize| rows.clone().map(|row| nullable(row, column, ()).is_some()).collect::<Vec<bool>>();
+    let inner = StructArray::new(
+        Fields::from(vec![
+            Field::new("score", DataType::Float64, true),
+            Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, None), false),
+        ]),
+        vec![
+            Arc::new(rows.clone().map(|row| nullable(row, 2, row as f64 / 4.0)).collect::<Float64Array>()),
+            Arc::new(TimestampMicrosecondArray::from_iter_values(rows.clone().map(|row| row as i64 * 1_000_000_007))),
+        ],
+        Some(nulls(4).into()),
+    );
+    let tags =
+        ListArray::from_iter_primitive::<Int32Type, _, _>(rows.clone().map(|row| nullable(row, 6, [Some(row as i32)])));
+    let payload = StructArray::new(
+        Fields::from(vec![
+            Field::new("user", DataType::Int64, false),
+            Field::new("country", DataType::Utf8, true),
+            Field::new("inner", inner.data_type().clone(), true),
+            Field::new("tags", tags.data_type().clone(), true),
+        ]),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.clone().map(|row| (row % 17) as i64))),
+            Arc::new(
+                rows.clone().map(|row| nullable(row, 3, ["TW", "JP", "", "naïve"][row % 4])).collect::<StringArray>(),
+            ),
+            Arc::new(inner),
+            Arc::new(tags),
+        ],
+        Some(nulls(1).into()),
+    );
+    let country = StringArray::from_iter_values(rows.clone().map(|row| format!("c{row}")));
+    RecordBatch::try_from_iter_with_nullable([
+        ("id", Arc::new(Int64Array::from_iter_values(rows.clone().map(|row| row as i64))) as ArrayRef, false),
+        ("payload", Arc::new(payload), true),
+        ("country", Arc::new(country), false),
+    ])
+    .unwrap()
+}
+
+/// A field is null where any struct above it is null, and reads the same from
+/// a projection, a filter, a join key or a group key.
+#[tokio::test]
+async fn struct_fields_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let batch = struct_fixture();
+    let empty = vec![batch.slice(0, 0)];
+    let files = vec![batch.slice(0, 100), batch.slice(100, ROWS - 100)];
+    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &[("t", files), ("e", empty)]).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, payload.user, payload.country AS c, country, payload.inner.score, payload.inner.at FROM {t} \
+             ORDER BY id",
+            "SELECT id, country FROM {t} WHERE payload.country = 'TW' AND payload.inner.score > 3 ORDER BY id",
+            "SELECT payload.inner.at FROM {t} WHERE payload.inner.score IS NULL AND id > 20 ORDER BY id",
+            "SELECT payload.country AS c, count(*) AS n, sum(payload.user) AS s, max(payload.inner.score) AS m \
+             FROM {t} GROUP BY payload.country ORDER BY c",
+            "SELECT l.id, r.id AS r FROM {t} l JOIN {t} r ON l.payload.user = r.payload.user \
+             WHERE r.payload.inner.at > '1970-01-02' ORDER BY l.id, r.id",
+            "SELECT payload.user + id AS s FROM {t} WHERE id >= 200 ORDER BY id",
+            "SELECT payload.user AS u FROM {t} ORDER BY payload.inner.score DESC NULLS LAST, id LIMIT 7",
+            "SELECT count(payload.inner.score) AS n, count(payload.country) AS c FROM {t}",
+            "SELECT count(*) AS n FROM {t} WHERE payload.user < 0",
+        ])
+        .await;
+    for (sql, reason) in [
+        ("SELECT payload FROM t", "Struct"),
+        ("SELECT id FROM t WHERE payload IS NOT NULL", "Struct"),
+        ("SELECT payload.inner FROM t", "get_field"),
+        ("SELECT payload.tags FROM t", "get_field"),
+    ] {
+        let error = sessions.on_gpu(sql).await.expect_err(sql);
+        assert!(error.contains(reason), "{sql}: expected `{reason}` in {error}");
+    }
+    sessions.close().await;
+}
+
+/// A partition column keeps its value and declared position behind the fields
+/// the scan adds, and a field name that could mean two columns is not read.
+#[tokio::test]
+async fn struct_fields_of_a_partitioned_table_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let batch = struct_fixture();
+    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let clash = RecordBatch::try_from_iter_with_nullable([
+        ("payload", Arc::clone(batch.column(1)), true),
+        ("payload.user", Arc::clone(batch.column(0)), false),
+    ])
+    .unwrap();
+    let tables = [("t", vec![batch.clone()]), ("clash", vec![clash])];
+    let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &tables).await;
+    let directory = tempfile::tempdir().unwrap();
+    for (region, rows) in [(1, batch.slice(0, 90)), (2, batch.slice(90, 150))] {
+        let path = directory.path().join(format!("region={region}"));
+        create_dir(&path).unwrap();
+        write(&path.join("0.parquet"), &rows);
+    }
+    for context in [&sessions.gpu, &sessions.cpu] {
+        let options = ParquetReadOptions::default().table_partition_cols(vec![("region".into(), DataType::Int32)]);
+        context.register_parquet("p", directory.path().to_str().unwrap(), options).await.unwrap();
+    }
+    for sql in [
+        "SELECT region, payload.country AS c, sum(payload.user) AS s FROM p GROUP BY region, payload.country \
+         ORDER BY region, c",
+        "SELECT id, region, payload.inner.score FROM p WHERE region = 2 AND payload.user = 3 ORDER BY id",
+    ] {
+        assert_eq!(sessions.on_gpu(sql).await.unwrap(), sessions.on_cpu(sql).await.unwrap(), "{sql}");
+    }
+    let error = sessions.on_gpu("SELECT get_field(payload, 'user') AS u FROM clash").await.unwrap_err();
+    assert!(error.contains("get_field"), "{error}");
+    sessions.close().await;
+}
+
+/// The rows of `table` with `li` unnested, which SQL plans only with nulls
+/// dropped.
+async fn unnest_li(
+    session: &SessionContext,
+    table: &str,
+    null_handling: NullHandling,
+) -> Result<Vec<RecordBatch>, DataFusionError> {
+    let options = UnnestOptions::new().with_null_handling(null_handling);
+    session
+        .table(table)
+        .await?
+        .select_columns(&["id", "li", "s"])?
+        .unnest_columns_with_options(&["li"], options)?
+        .sort(vec![col("id").sort(true, false), col("li").sort(true, false)])?
+        .collect()
+        .await
+}
+
+/// `unnest` gives the rows DataFusion gives, under every operator that reads
+/// them, and one without a native form names what blocks it.
+#[tokio::test]
+async fn unnest_matches_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let native = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let sessions = Sessions::over(native, GpuDeviceProfile::new(0), &list_tables()).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, unnest(li) AS x FROM {t} ORDER BY id, x",
+            "SELECT id, s, k, unnest(ls) AS x FROM {t} ORDER BY id, x",
+            "SELECT id, ls, unnest(ll) AS x FROM {t} ORDER BY id, x",
+            "SELECT unnest(lf) AS x, id FROM {t} ORDER BY id, x",
+            "SELECT id, li, unnest(li) AS x FROM {t} ORDER BY id, x",
+            "SELECT id, unnest(li) AS x, unnest(li) AS y FROM {t} ORDER BY id, x",
+            "SELECT id, li[1] AS a, cardinality(ls) AS n, unnest(li) + 1 AS x FROM {t} ORDER BY id, x",
+            "SELECT unnest(li) AS x FROM {t} ORDER BY x DESC NULLS LAST LIMIT 15",
+            "SELECT id, unnest(li) AS x FROM {t} ORDER BY id DESC, x LIMIT 11 OFFSET 3",
+            "SELECT count(*) AS n FROM (SELECT unnest(li) AS x FROM {t})",
+            "SELECT count(*) AS n FROM (SELECT unnest(li) AS x, id FROM {t} LIMIT 17)",
+            "SELECT count(*) AS n, count(x) AS c, sum(x) AS a, min(id) AS b FROM (SELECT id, unnest(li) AS x FROM {t})",
+            "SELECT x, count(*) AS n, count(DISTINCT id) AS ids, max(s) AS s \
+             FROM (SELECT id, s, unnest(ls) AS x FROM {t}) GROUP BY x ORDER BY x",
+            "SELECT k, array_agg(x) AS xs FROM (SELECT k, unnest(li) AS x FROM {t}) GROUP BY k ORDER BY k",
+            "SELECT k, median(x) AS a, min(id) AS b \
+             FROM (SELECT k, id, unnest(li) AS x FROM {t}) GROUP BY k ORDER BY k",
+            "SELECT id, x FROM (SELECT id, k, unnest(li) AS x FROM {t}) WHERE k = 2 AND x > 4 ORDER BY id, x",
+            "SELECT u.id, u.x, o.s FROM (SELECT id, unnest(li) AS x FROM {t}) u JOIN {t} o ON u.x = o.id \
+             ORDER BY u.id, u.x",
+            "SELECT o.id, count(u.x) AS n FROM {t} o LEFT JOIN (SELECT id, unnest(ls) AS x FROM {t}) u \
+             ON o.id = u.id AND u.x <> 'pear' GROUP BY o.id ORDER BY o.id",
+            "SELECT id FROM {t} WHERE id IN (SELECT unnest(ll) / 1000000007 FROM {t}) ORDER BY id",
+            "SELECT id, x, row_number() OVER (PARTITION BY id ORDER BY x) AS r \
+             FROM (SELECT id, unnest(lb) AS x FROM {t}) ORDER BY id, r",
+            "SELECT unnest(li) AS x FROM {t} UNION ALL SELECT k FROM {t} ORDER BY x",
+            "SELECT k, unnest(ids) AS id FROM (SELECT k, array_agg(id) AS ids FROM {t} GROUP BY k) ORDER BY k, id",
+            "SELECT id, x, unnest(ls) AS y FROM (SELECT id, ls, unnest(li) AS x FROM {t} WHERE id < 400) \
+             ORDER BY id, x, y",
+        ])
+        .await;
+
+    for table in ["t", "e"] {
+        let on_gpu = unnest_li(&sessions.gpu, table, NullHandling::PreserveAndExpandEmpty).await.unwrap();
+        let on_cpu = unnest_li(&sessions.cpu, table, NullHandling::PreserveAndExpandEmpty).await.unwrap();
+        assert_eq!(render(&on_gpu), render(&on_cpu), "{table}");
+    }
+    let error = format!("{:?}", unnest_li(&sessions.gpu, "t", NullHandling::Preserve).await.unwrap_err());
+    assert!(error.contains(r#"("blocking_kind", "unnest")"#), "{error}");
+
+    for (sql, subject) in [
+        ("SELECT unnest(li), unnest(ls) FROM t", "unnest of 2 list columns"),
+        ("SELECT unnest(unnest(ls)) FROM (SELECT array_agg(ls) AS ls FROM t)", "unnest of a nested list"),
+        (
+            "SELECT unnest(a) FROM (SELECT array_agg(to_timestamp_seconds(id)) AS a FROM t)",
+            "unnest of a list with type",
+        ),
+        ("SELECT unnest([1, 2, 3])", "literal"),
+    ] {
+        let error = sessions.on_gpu(sql).await.unwrap_err();
+        assert!(error.contains(subject), "{sql}: {error}");
+    }
+    sessions.close().await;
+}
+
+/// An unnest whose output is several times the memory limit runs in slices of
+/// its input rows.
+#[tokio::test]
+async fn unnest_output_larger_than_the_memory_limit_matches_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    const FILE_ROWS: usize = 768;
+    let texts = (0..8).map(|text| format!("{text}").repeat(8192)).collect::<Vec<_>>();
+    let files = (0..2)
+        .map(|file| {
+            let rows = file * FILE_ROWS..(file + 1) * FILE_ROWS;
+            let mut lists = ListBuilder::new(Int32Builder::new());
+            for row in rows.clone() {
+                // One list in 97 is a hundred times longer than the others.
+                let length = if row % 97 == 5 { 60_000 } else { row * 31 % 600 };
+                (0..length).for_each(|element| lists.values().append_value((row + element) as i32));
+                lists.append(true);
+            }
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int64Array::from_iter_values(rows.clone().map(|row| row as i64))) as ArrayRef),
+                ("l", Arc::new(lists.finish()) as ArrayRef),
+                ("wide", Arc::new(StringArray::from_iter_values(rows.map(|row| &texts[row % texts.len()])))),
+            ])
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let empty = vec![files[0].slice(0, 0)];
+    let limit = GpuDeviceMemoryLimit::Explicit { limit_bytes: 4 << 30 };
+    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let profile = GpuDeviceProfile::new(0).with_memory_limit(limit);
+    let sessions = Sessions::over(builder, profile, &[("t", files), ("e", empty)]).await;
+
+    sessions
+        .assert_parity(&[
+            "SELECT x % 5 AS g, count(*) AS n, sum(id) AS ids, max(wide) AS wide \
+             FROM (SELECT id, wide, unnest(l) AS x FROM {t}) GROUP BY x % 5 ORDER BY g",
+            "SELECT id, x FROM (SELECT id, wide, unnest(l) AS x FROM {t}) \
+             WHERE x % 1000 = 7 AND wide LIKE '%3' ORDER BY id, x",
+        ])
+        .await;
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn list_elements_and_lengths_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let native = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let sessions = Sessions::over(native, GpuDeviceProfile::new(0), &list_tables()).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, li[1] AS a, li[3] AS b, li[-1] AS c, li[-6] AS d, li[0] AS e, li[7] AS f, \
+             li[-7] AS g FROM {t} ORDER BY id",
+            "SELECT id, li[2147483647] AS a, li[-2147483647] AS b, li[-2147483648] AS c FROM {t} ORDER BY id",
+            "SELECT id, lf[2] AS a, ls[1] AS b, ls[-2] AS c, lb[1] AS d, ll[-1] AS e FROM {t} ORDER BY id",
+            "SELECT id, array_length(li) AS a, cardinality(ls) AS b, array_length(ll, 1) AS c, \
+             list_length(lb) AS d FROM {t} ORDER BY id",
+            "SELECT id, upper(ls[1]) || 'x' AS a, li[1] + li[2] AS b, li[1] IS NULL AS c, \
+             CASE WHEN cardinality(li) > 2 THEN li[3] ELSE -1 END AS d FROM {t} ORDER BY id",
+            "SELECT id, li FROM {t} WHERE li[1] > 3 AND ls[2] = 'pear' ORDER BY id",
+            "SELECT id FROM {t} WHERE array_length(li) = 0 OR ls[1] IS NULL ORDER BY id",
+            "SELECT ls[1] AS a, count(*) AS n, sum(li[1]) AS b, min(ll[2]) AS c FROM {t} GROUP BY ls[1] ORDER BY a",
+            "SELECT id, row_number() OVER (PARTITION BY ls[1] ORDER BY li[2], id) AS r FROM {t} ORDER BY id",
+            "SELECT id, ls[1] AS a FROM {t} ORDER BY ls[1] DESC NULLS LAST, id LIMIT 20",
+            "SELECT count(*) AS n, sum(b.id) AS s FROM {t} a JOIN {t} b ON a.li[1] = b.k AND a.id = b.id",
+            "SELECT a.id, b.id AS o FROM {t} a JOIN {t} b ON a.id = b.id AND a.li[1] < b.li[2] ORDER BY a.id",
+            "SELECT a.id, b.li[2] AS o FROM {t} a LEFT JOIN {t} b ON a.id = b.id + 5 ORDER BY a.id",
+            "SELECT k, a[1] AS a, a[-1] AS b, cardinality(a) AS c \
+             FROM (SELECT k, array_agg(id ORDER BY id) AS a FROM {t} GROUP BY k) ORDER BY k",
+        ])
+        .await;
+
+    for (call, subject) in [
+        ("li[k]", "array_element"),
+        ("li[4294967296]", "array_element"),
+        ("array_length(li, 2)", "array_length"),
+        ("make_array(id, id)[1]", "make_array"),
+    ] {
+        let error = sessions.on_gpu(&format!("SELECT id, {call} AS r FROM t")).await.unwrap_err();
+        assert!(error.contains(subject), "{call}: {error}");
+    }
+    sessions.close().await;
+}

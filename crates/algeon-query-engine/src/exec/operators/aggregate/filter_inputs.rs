@@ -13,9 +13,11 @@ use super::{
 /// the frame, spec and schema that reference them.
 ///
 /// A `FILTER` clause masks its argument to null where the predicate is not
-/// true. A grouped aggregate also casts an AVG argument that its sum state does
-/// not accumulate as it is, such as an integer, to the state's type. A global
-/// aggregate casts it inside the reduction.
+/// true. `ARRAY_AGG` would collect those nulls, so its spec keeps a filter that
+/// names a Boolean column without nulls instead. A grouped aggregate also casts
+/// an AVG argument that its sum state does not accumulate as it is, such as an
+/// integer, to the state's type. A global aggregate casts it inside the
+/// reduction.
 pub(in crate::exec) fn prepare_aggregate_input_frame(
     context: &ExecutionContext,
     frame: DataFrame,
@@ -29,6 +31,19 @@ pub(in crate::exec) fn prepare_aggregate_input_frame(
     let mut fields = input_schema.fields().iter().map(|field| field.as_ref().clone()).collect::<Vec<_>>();
     let mut prepared_aggr_exprs = Vec::with_capacity(spec.aggr_exprs.len());
     for (index, aggregate_expr) in spec.aggr_exprs.iter().enumerate() {
+        if aggregate_expr.function == AggregateFunction::ArrayAgg
+            && let Some(predicate) = &aggregate_expr.filter
+        {
+            let retained = Expr::case(
+                vec![CaseWhen::new(predicate.clone(), Expr::literal(LiteralValue::Boolean(true)))],
+                Expr::literal(LiteralValue::Boolean(false)),
+            );
+            let alias = unique_aggregate_input_alias(index, &fields);
+            expressions.push((alias.clone(), lower_expr(&retained)?));
+            fields.push(Field::new(alias.as_str(), ArrowDataType::Boolean, false));
+            prepared_aggr_exprs.push(aggregate_expr.clone().with_filter(Some(Expr::column(alias))));
+            continue;
+        }
         let Some(argument) =
             materialized_aggregate_argument(aggregate_expr, aggregate_expr.filter.clone(), grouped, input_schema)?
         else {
@@ -40,7 +55,8 @@ pub(in crate::exec) fn prepare_aggregate_input_frame(
         fields.push(Field::new(alias.as_str(), argument.data_type, true));
         prepared_aggr_exprs.push(
             AggregateExpr::new(aggregate_expr.function, Expr::column(alias), aggregate_expr.alias.clone())
-                .with_distinct(aggregate_expr.distinct),
+                .with_distinct(aggregate_expr.distinct)
+                .with_parameter(aggregate_expr.parameter.clone()),
         );
     }
     if expressions.is_empty() {

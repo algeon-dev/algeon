@@ -123,6 +123,7 @@ fn derive_i64_expr_range_from_filtered_subtree_inner(
         | PlanNode::Limit(_)
         | PlanNode::Window(_)
         | PlanNode::Union(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)
@@ -418,8 +419,11 @@ fn eval_scalar<'a>(expr: &'a Expr, batch: &'a RecordBatch, row: usize) -> Option
         | Expr::StartsWith { .. }
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }

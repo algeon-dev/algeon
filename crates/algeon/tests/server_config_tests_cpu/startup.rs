@@ -178,3 +178,29 @@ fn init_sql_must_name_a_readable_file() {
     let config = load_toml(&format!("init_sql = {present:?}\n")).expect("a readable init_sql file");
     assert_eq!(config.init_sql.as_deref(), Some(present.as_path()));
 }
+
+#[test]
+fn client_ddl_is_allowed_by_default_and_takes_file_and_environment_values() {
+    let loaded = LoadedServerConfig::from_vars(BTreeMap::<&str, String>::new()).unwrap();
+    assert!(loaded.config.allow_client_ddl);
+    assert!(loaded.effective_toml().contains("allow_client_ddl = true  # source: default"));
+
+    let (_dir, mut env) = env_with_server_toml("allow_client_ddl = false\n");
+    assert!(!LoadedServerConfig::from_vars(env.clone()).unwrap().config.allow_client_ddl);
+
+    env.insert("ALGEON_SERVER_ALLOW_CLIENT_DDL", "true".to_string());
+    assert!(LoadedServerConfig::from_vars(env.clone()).unwrap().config.allow_client_ddl);
+
+    env.insert("ALGEON_SERVER_ALLOW_CLIENT_DDL", "maybe".to_string());
+    let error = LoadedServerConfig::from_vars(env).unwrap_err();
+    assert_eq!(error.fact_value("config_env"), Some("ALGEON_SERVER_ALLOW_CLIENT_DDL"), "{error}");
+}
+
+/// The binary reads these before the configuration loads.
+#[test]
+fn log_variables_are_known_and_have_no_toml_location() {
+    let env =
+        BTreeMap::from([("ALGEON_SERVER_LOG", "debug".to_string()), ("ALGEON_SERVER_LOG_FORMAT", "json".to_string())]);
+    LoadedServerConfig::from_vars(env).unwrap();
+    load_toml("log_format = \"json\"\n").unwrap_err();
+}

@@ -11,7 +11,7 @@ use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 
 use super::assembly::null_mask_allocation_size_bytes;
 use crate::{
-    datatypes::arrow_fixed_width_byte_size, parquet_stats::root_column_leaf_indices, source::LocalParquetSource,
+    datatypes::arrow_fixed_width_byte_size, parquet_stats::file_column_leaf_indices, source::LocalParquetSource,
 };
 
 /// Per-row payload assumed for a variable-width column whose footer has no
@@ -82,7 +82,7 @@ impl ReadColumnWidths {
 /// Decoded estimate of the source's read columns for every physical row group
 /// of `metadata`.
 ///
-/// `read_column_file_indices` are root column indexes; a nested read column
+/// `read_column_file_indices` are file column indexes; a nested read column
 /// sums the column chunks of every leaf beneath it. Each read column
 /// contributes its Arrow width per row when the source schema gives it one. A
 /// variable-width column contributes 64-bit offsets plus its payload: per
@@ -103,8 +103,8 @@ pub fn row_group_decoded_bytes_from_footer(
     let footer_schema = metadata.file_metadata().schema_descr();
     let read_column_leaves = read_column_file_indices
         .iter()
-        .map(|root_index| {
-            Some(root_column_leaf_indices(footer_schema, *root_index)).filter(|leaves| !leaves.is_empty())
+        .map(|file_index| {
+            Some(file_column_leaf_indices(footer_schema, *file_index)).filter(|leaves| !leaves.is_empty())
         })
         .collect::<Option<Vec<_>>>()?;
     metadata

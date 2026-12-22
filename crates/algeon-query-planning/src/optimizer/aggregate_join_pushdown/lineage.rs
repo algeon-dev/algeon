@@ -146,6 +146,7 @@ pub(in crate::optimizer::aggregate_join_pushdown) fn measure_lineage_column(
             alias: expr.alias.clone(),
             distinct: expr.distinct,
             filter: expr.filter.clone(),
+            parameter: expr.parameter.clone(),
         },
     })
 }
@@ -229,6 +230,8 @@ pub(in crate::optimizer::aggregate_join_pushdown) fn collect_unqualified_column_
         | Expr::Like { expr, .. }
         | Expr::Substring { expr, .. }
         | Expr::StringLength { expr, .. }
+        | Expr::StringFunction { expr, .. }
+        | Expr::ListFunction { expr, .. }
         | Expr::RegexpReplace { expr, .. }
         | Expr::UnaryMath { expr, .. }
         | Expr::Round { expr, .. }
@@ -241,7 +244,7 @@ pub(in crate::optimizer::aggregate_join_pushdown) fn collect_unqualified_column_
             collect_unqualified_column_names(left, out);
             collect_unqualified_column_names(right, out);
         },
-        Expr::Concat(parts) => {
+        Expr::Concat(parts) | Expr::Extremum { exprs: parts, .. } => {
             for part in parts {
                 collect_unqualified_column_names(part, out);
             }

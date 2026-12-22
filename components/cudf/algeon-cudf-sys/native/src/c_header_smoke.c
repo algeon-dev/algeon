@@ -154,6 +154,12 @@ static int cudf_rust_c_header_smoke(void) {
   SMOKE_CHECK_FN(cudf_status_t, cudf_strings_count_characters_ex, cudf_column_view_handle, cudf_column_handle*, cudf_exec_options_t const*);
   SMOKE_CHECK_FN(cudf_status_t, cudf_strings_count_bytes_ex, cudf_column_view_handle, cudf_column_handle*, cudf_exec_options_t const*);
 
+  // Lists and grouped list aggregation
+  SMOKE_CHECK_FN(cudf_status_t, cudf_aggregation_create_quantile, double, cudf_interpolation_t, cudf_aggregation_handle*);
+  SMOKE_CHECK_FN(cudf_status_t, cudf_aggregation_create_collect_list, cudf_null_policy_t, cudf_aggregation_handle*);
+  SMOKE_CHECK_FN(cudf_status_t, cudf_lists_join_strings_ex, cudf_column_view_handle, cudf_scalar_handle, cudf_column_handle*, cudf_exec_options_t const*);
+  SMOKE_CHECK_FN(cudf_status_t, cudf_lists_retain_ex, cudf_column_view_handle, cudf_column_view_handle, cudf_column_handle*, cudf_exec_options_t const*);
+
   // Datetime
   SMOKE_CHECK_VAL(cudf_datetime_component_t, CUDF_DATETIME_COMPONENT_YEAR);
   SMOKE_CHECK_FN(cudf_status_t, cudf_datetime_extract_component_ex, cudf_column_view_handle, cudf_datetime_component_t, cudf_column_handle*, cudf_exec_options_t const*);

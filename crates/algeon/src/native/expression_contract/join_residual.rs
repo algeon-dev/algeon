@@ -214,8 +214,8 @@ impl ResidualShape<'_> {
 
 /// Whether the residual keeps `expr` as an operator over its operands: the
 /// cuDF join AST evaluates it, or, for a decimal `/`, the checked post-join
-/// filter does. The AST has no concatenation, null-aware comparison or bit
-/// shift.
+/// filter does. The AST has no concatenation, null-aware comparison, bit shift
+/// or regular expression.
 fn is_inline_operator(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool {
     if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         return !matches!(
@@ -225,6 +225,10 @@ fn is_inline_operator(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool 
                 | Operator::IsNotDistinctFrom
                 | Operator::BitwiseShiftLeft
                 | Operator::BitwiseShiftRight
+                | Operator::RegexMatch
+                | Operator::RegexIMatch
+                | Operator::RegexNotMatch
+                | Operator::RegexNotIMatch
         ) && !is_unchecked_ast_arithmetic(expr, schema);
     }
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {

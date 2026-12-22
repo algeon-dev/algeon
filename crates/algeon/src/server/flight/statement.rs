@@ -20,10 +20,11 @@ use super::{
     CommandPreparedStatementQuery, CoordinatorReportHandoffTerminal, CoordinatorTicketPayload, DataFusionError,
     DatafusionAlgeonFlightSqlService, Error, ErrorCode, ExplainGpuOutputMode, FailedStatement, FlightDescriptor,
     FlightEndpoint, FlightInfo, Instrument, Invocation, InvocationExecution, LogicalPlan, Message, MlForestModelDigest,
-    ProstMessageExt, QueryCoordinatorError, QueryCoordinatorErrorKind, QueryPlanningLease, SessionContext,
-    SessionStateBuilder, StatementExecutionDomain, StatementTicketKind, Status, Ticket, TicketStatementQuery,
-    adapter_error_status, adapter_error_to_status_and_capture, arrow_error_to_status_and_capture, coverage_schema,
-    datafusion_error_to_status_and_capture, flight_result_schema, forest_model_digests, server_shutdown_error,
+    ParameterBinding, ProstMessageExt, QueryCoordinatorError, QueryCoordinatorErrorKind, QueryPlanningLease,
+    SessionContext, SessionStateBuilder, StatementExecutionDomain, StatementTicketKind, Status, Ticket,
+    TicketStatementQuery, adapter_error_status, adapter_error_to_status_and_capture, arrow_error_to_status_and_capture,
+    bind_parameters, coverage_schema, datafusion_error_to_status_and_capture, flight_result_schema,
+    forest_model_digests, has_placeholders, number_placeholders, placeholders_not_accepted, server_shutdown_error,
     status_with_query_id_and_correlation_id, verify_ddl_targets, verify_flight_info_plan,
 };
 use crate::{
@@ -46,6 +47,17 @@ impl DatafusionAlgeonFlightSqlService {
         let state = self.ctx.state();
         let dialect = state.config_options().sql_parser.dialect;
         state.sql_to_statement(sql, &dialect)
+    }
+
+    /// Parses prepared SQL, numbers its placeholders and returns their count.
+    pub(super) fn parse_prepared_statement(
+        &self,
+        sql: &str,
+        operation: &'static str,
+    ) -> Result<(DataFusionSqlStatement, usize), DataFusionError> {
+        let mut statement = self.parse_flight_statement(sql)?;
+        let parameter_count = number_placeholders(&mut statement, operation)?;
+        Ok((statement, parameter_count))
     }
 
     pub(super) fn classify_statement_candidate(
@@ -260,6 +272,7 @@ impl DatafusionAlgeonFlightSqlService {
         parsed_statement: ParsedFlightStatement,
         execution_domain: StatementExecutionDomain,
         expected_forest_model_digests: Option<Vec<MlForestModelDigest>>,
+        parameters: Option<Arc<ParameterBinding>>,
     ) -> Result<FlightInfo, Status> {
         self.expire_stale_tickets(Instant::now());
         // Before ticket issuance there is no per-query token, so planning
@@ -311,7 +324,12 @@ impl DatafusionAlgeonFlightSqlService {
         let logical_plan = tokio::select! {
             result = async {
                 let statement = parsed_statement?;
-                query_state.statement_to_plan(statement).await
+                let operation = ticket_kind.create_logical_plan_operation();
+                if matches!(ticket_kind, StatementTicketKind::Statement) && has_placeholders(&statement) {
+                    return Err(placeholders_not_accepted(operation).into());
+                }
+                let plan = query_state.statement_to_plan(statement).await?;
+                bind_parameters(plan, parameters.as_deref(), operation)
             }
                 .instrument(Self::query_stage_span(&tracing::Span::current(), "planning")) => {
                 match result {
@@ -353,7 +371,10 @@ impl DatafusionAlgeonFlightSqlService {
             planning_lease.finish_captured("planning", &status, captured);
             return Err(status);
         }
-        if let Err(error) = verify_flight_info_plan(&logical_plan, ticket_kind) {
+        let plan_verdict = self
+            .verify_client_ddl(&logical_plan, ticket_kind.create_logical_plan_operation())
+            .and_then(|()| verify_flight_info_plan(&logical_plan, ticket_kind));
+        if let Err(error) = plan_verdict {
             if let Some(attempt) = attempt.as_ref() {
                 attempt.planning_failed_adapter(&error);
             }
@@ -458,6 +479,7 @@ impl DatafusionAlgeonFlightSqlService {
                 started_at,
                 deadline,
                 forest_model_digests,
+                parameters,
             })
             .map_err(|error| {
                 status_with_query_id_and_correlation_id(
@@ -486,6 +508,17 @@ impl DatafusionAlgeonFlightSqlService {
         started_at: Instant,
     ) -> Result<FlightInfo, Status> {
         self.expire_stale_tickets(Instant::now());
+        // An inner statement that does not parse is reported by the DoGet that
+        // plans it.
+        if self.parse_flight_statement(&inner_sql).is_ok_and(|statement| has_placeholders(&statement)) {
+            self.coordinator.allow_missing_attempt_report(&query_id);
+            let error =
+                placeholders_not_accepted("algeon_datafusion.server.flight.get_flight_info_statement.explain_gpu");
+            let (status, captured) = adapter_error_to_status_and_capture(error);
+            let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
+            planning_lease.finish_captured("planning", &status, captured);
+            return Err(status);
+        }
         let mut attempt = match self.admission.begin_attempt(AttemptOptions {
             query_id: Some(query_id.clone()),
             trace_context: correlation_id.clone(),
@@ -545,6 +578,7 @@ impl DatafusionAlgeonFlightSqlService {
                 started_at,
                 deadline,
                 forest_model_digests: Vec::new(),
+                parameters: None,
             })
             .map_err(|error| {
                 status_with_query_id_and_correlation_id(

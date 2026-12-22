@@ -50,21 +50,41 @@ const AGGREGATE_FUNCTION_CASES: &[GpuGapCase] = &[
         id: "aggregate_approx_distinct",
 
         sql: "SELECT APPROX_DISTINCT(name) AS distinct_names FROM bench",
-        expected: ExpectedGpuCoverageOutcome::NotSupported {
-            reason: CapabilityReason::UnsupportedOperator,
-            unsupported_category: "aggregate_approx_distinct",
-            blocking: ("aggregate_function", "aggregate function approx_distinct"),
-        },
+        expected: ExpectedGpuCoverageOutcome::Selected,
+    },
+    GpuGapCase {
+        id: "aggregate_bool_and_or",
+
+        sql: "SELECT key, BOOL_AND(flag) AS every_flag, BOOL_OR(flag) AS any_flag FROM bench GROUP BY key",
+        expected: ExpectedGpuCoverageOutcome::Selected,
     },
     GpuGapCase {
         id: "aggregate_approx_percentile_cont",
 
         sql: "SELECT APPROX_PERCENTILE_CONT(score, 0.5) AS median_score FROM bench",
+        expected: ExpectedGpuCoverageOutcome::Selected,
+    },
+    GpuGapCase {
+        id: "aggregate_approx_percentile_cont_with_weight",
+
+        sql: "SELECT APPROX_PERCENTILE_CONT_WITH_WEIGHT(score, payload, 0.5) AS median_score FROM bench",
         expected: ExpectedGpuCoverageOutcome::NotSupported {
             reason: CapabilityReason::UnsupportedOperator,
-            unsupported_category: "aggregate_approx_percentile_cont",
-            blocking: ("aggregate_function", "aggregate function approx_percentile_cont"),
+            unsupported_category: "aggregate_approx_percentile_cont_with_weight",
+            blocking: ("aggregate_function", "aggregate function approx_percentile_cont_with_weight"),
         },
+    },
+    GpuGapCase {
+        id: "aggregate_array_agg",
+
+        sql: "SELECT key, ARRAY_AGG(name) AS names FROM bench GROUP BY key",
+        expected: ExpectedGpuCoverageOutcome::Selected,
+    },
+    GpuGapCase {
+        id: "aggregate_string_agg",
+
+        sql: "SELECT key, STRING_AGG(name, ',') AS names FROM bench GROUP BY key",
+        expected: ExpectedGpuCoverageOutcome::Selected,
     },
 ];
 
@@ -98,10 +118,23 @@ const WINDOW_CASES: &[GpuGapCase] = &[
         id: "window_bounded_sum",
 
         sql: "SELECT id, SUM(payload) OVER (PARTITION BY key ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM bench",
+        expected: ExpectedGpuCoverageOutcome::Selected,
+    },
+    GpuGapCase {
+        id: "window_default_frame_sum",
+        sql: "SELECT id, SUM(payload) OVER (PARTITION BY key ORDER BY id) AS s FROM bench",
+        expected: ExpectedGpuCoverageOutcome::Selected,
+    },
+    GpuGapCase {
+        id: "window_open_ended_sum",
+        sql: "SELECT id, SUM(payload) OVER (PARTITION BY key ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s FROM bench",
         expected: ExpectedGpuCoverageOutcome::NotSupported {
             reason: CapabilityReason::UnsupportedOperator,
-            unsupported_category: "window_frame_rows_1_preceding_to_current_row",
-            blocking: ("window_function", "window function sum over frame ROWS BETWEEN 1 PRECEDING AND CURRENT ROW"),
+            unsupported_category: "window_frame_rows_current_row_to_unbounded_following",
+            blocking: (
+                "window_function",
+                "window function sum over frame ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+            ),
         },
     },
     GpuGapCase {
@@ -114,14 +147,7 @@ const WINDOW_CASES: &[GpuGapCase] = &[
         id: "window_cumulative_count",
 
         sql: "SELECT id, COUNT(payload) OVER (PARTITION BY key ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS c FROM bench",
-        expected: ExpectedGpuCoverageOutcome::NotSupported {
-            reason: CapabilityReason::UnsupportedOperator,
-            unsupported_category: "window_frame_rows_unbounded_preceding_to_current_row",
-            blocking: (
-                "window_function",
-                "window function count over frame ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
-            ),
-        },
+        expected: ExpectedGpuCoverageOutcome::Selected,
     },
     GpuGapCase {
         id: "window_lag_without_order_by",
@@ -137,11 +163,7 @@ const WINDOW_CASES: &[GpuGapCase] = &[
         id: "window_dense_rank",
 
         sql: "SELECT id, DENSE_RANK() OVER (PARTITION BY key ORDER BY payload) AS r FROM bench",
-        expected: ExpectedGpuCoverageOutcome::NotSupported {
-            reason: CapabilityReason::UnsupportedOperator,
-            unsupported_category: "window_function_dense_rank",
-            blocking: ("window_function", "window function dense_rank"),
-        },
+        expected: ExpectedGpuCoverageOutcome::Selected,
     },
 ];
 
@@ -328,6 +350,15 @@ const ROOT_SOURCE_CASES: &[GpuGapCase] = &[
 
 const EXISTING_COVERAGE_CASES: &[GpuGapCase] = &[
     GpuGapCase {
+        id: "unnest_several_lists",
+        sql: "SELECT id, UNNEST(MAKE_ARRAY(id, key)) AS a, UNNEST(MAKE_ARRAY(key, id)) AS b FROM bench",
+        expected: ExpectedGpuCoverageOutcome::NotSupported {
+            reason: CapabilityReason::UnsupportedOperator,
+            unsupported_category: "unnest_several_lists",
+            blocking: ("unnest", "unnest of 2 list columns in one SELECT"),
+        },
+    },
+    GpuGapCase {
         id: "filter_projection",
 
         sql: "SELECT id, payload + 1 AS payload_plus FROM bench WHERE key = 10",
@@ -395,6 +426,13 @@ const EXISTING_COVERAGE_CASES: &[GpuGapCase] = &[
     },
     GpuGapCase {
         id: "regexp_replace",
+
+        sql: "SELECT id, regexp_replace(name, '^a', 'x') AS rewritten_name FROM bench",
+        expected: ExpectedGpuCoverageOutcome::Selected,
+    },
+    // The expression lowers, and admission rejects its pattern.
+    GpuGapCase {
+        id: "regexp_replace_unanchored",
 
         sql: "SELECT id, regexp_replace(name, 'a', 'x') AS rewritten_name FROM bench",
         expected: ExpectedGpuCoverageOutcome::Selected,
@@ -740,16 +778,19 @@ fn assert_native_ir_details(case: &GpuGapCase, lowering: &NativeLoweringResult) 
                 "the cast that can fail stays in the semi join residual instead of a pre-join column"
             );
         },
-        "regexp_replace_nested" => {
-            let plan = lowering.plan.as_ref().expect("nested REGEXP_REPLACE case should lower to a native plan");
+        "regexp_replace" | "regexp_replace_unanchored" | "regexp_replace_nested" => {
+            let plan = lowering.plan.as_ref().expect("REGEXP_REPLACE case should lower to a native plan");
             let decision = admit(
                 plan,
                 Default::default(),
                 PlanningPolicy::default(),
                 rapids_analysis_context(PlanningPolicy::default()),
             )
-            .expect("nested REGEXP_REPLACE plan admission should not fail");
-            assert!(decision.admission().is_some(), "the lowered nested REGEXP_REPLACE plan should be admitted");
+            .expect("REGEXP_REPLACE plan admission should not fail");
+            let rule = decision.rejection().and_then(|rejection| rejection.facts.get("rule")).map(String::as_str);
+            let expected =
+                (case.id == "regexp_replace_unanchored").then_some("regexp_replace_pattern_must_start_with_anchor");
+            assert_eq!(rule, expected, "{}", case.id);
         },
         "literal_only_projection" | "values_table" => {
             let plan = lowering.plan.as_ref().expect("literal source case should lower to a native plan");

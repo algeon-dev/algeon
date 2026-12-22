@@ -1,3 +1,6 @@
+use cudf::QuantileInterpolation;
+use query_planning::prepared::{WholeGroupStateAliases, percentile_fraction};
+
 use super::{
     AggregateExpr, AggregateFunction, AggregateSpec, AvgStateAliases, CudfAggSpec, GroupByAgg, QueryError,
     QueryErrorCode, Result, aggregate_expr_is_exact_nunique, lower_column_expr, lower_named_column_expr,
@@ -10,22 +13,14 @@ pub(crate) struct LoweredAggregate {
     pub(crate) output_names: Vec<String>,
 }
 
-pub(crate) fn lower_aggregate_spec(spec: &AggregateSpec) -> Result<LoweredAggregate> {
-    let mut aggregate = lower_aggregate_spec_keys(spec)?;
-    let aggregations = spec
-        .aggr_exprs
-        .iter()
-        .map(|expr| {
-            let input_column = lower_column_expr(&expr.expr, "query_engine.aggregate.lower_expr")?;
-            let function = lower_aggregate_function(expr);
-            Ok(CudfAggSpec::new(input_column, function).with_alias(expr.alias.as_str()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    aggregate.aggregations = aggregations;
-    aggregate.output_names =
-        aggregate.output_key_names.iter().chain(spec.aggr_exprs.iter().map(|expr| &expr.alias)).cloned().collect();
-    Ok(aggregate)
+/// Output names of a grouped aggregate, once every key and argument is proven to be a column.
+pub(crate) fn grouped_aggregate_output_names(spec: &AggregateSpec) -> Result<Vec<String>> {
+    let mut names = lower_aggregate_spec_keys(spec)?.output_key_names;
+    for expr in &spec.aggr_exprs {
+        lower_column_expr(&expr.expr, "query_engine.aggregate.lower_expr")?;
+        names.push(expr.alias.clone());
+    }
+    Ok(names)
 }
 
 pub(crate) fn lower_single_stage_grouped_aggregate_spec(spec: &AggregateSpec) -> Result<LoweredAggregate> {
@@ -40,6 +35,11 @@ pub(crate) fn lower_single_stage_grouped_aggregate_spec(spec: &AggregateSpec) ->
                 let state = AvgStateAliases::for_aggregate_index(index);
                 aggregations.extend(lower_avg_state_aggregations(state.partial_aggregates(&expr.expr))?);
                 output_names.extend(state.output_names());
+            },
+            function if function.reads_whole_group() => {
+                let states = lower_whole_group_state_aggregations(index, expr)?;
+                output_names.extend(states.iter().map(|state| state.resolved_output_name()));
+                aggregations.extend(states);
             },
             _ => {
                 aggregations.push(
@@ -68,12 +68,13 @@ pub(crate) fn lower_partial_aggregate_spec(spec: &AggregateSpec) -> Result<Lower
                 aggregations.extend(lower_avg_state_aggregations(state.partial_aggregates(&expr.expr))?);
                 output_names.extend(state.output_names());
             },
-            AggregateFunction::Median => {
+            function if function.reads_whole_group() => {
                 return Err(QueryError::new(
                     QueryErrorCode::UnsupportedOperator,
                     "query_engine.aggregate.lower_partial",
-                    "median aggregate does not have native partial/final state",
+                    "aggregate over whole groups does not have native partial/final state",
                 )
+                .with_fact("function", function.as_str())
                 .with_fact("alias", expr.alias.as_str()));
             },
             _ => {
@@ -101,12 +102,13 @@ pub(crate) fn lower_final_aggregate_spec(spec: &AggregateSpec) -> Result<Lowered
                 aggregations.extend(lower_avg_state_aggregations(state.merge_aggregates())?);
                 output_names.extend(state.output_names());
             },
-            AggregateFunction::Median => {
+            function if function.reads_whole_group() => {
                 return Err(QueryError::new(
                     QueryErrorCode::UnsupportedOperator,
                     "query_engine.aggregate.lower_final",
-                    "median aggregate does not have native partial/final state",
+                    "aggregate over whole groups does not have native partial/final state",
                 )
+                .with_fact("function", function.as_str())
                 .with_fact("alias", expr.alias.as_str()));
             },
             _ => {
@@ -139,6 +141,32 @@ pub(crate) fn lower_avg_state_aggregations(state: [AggregateExpr; 2]) -> Result<
         .collect()
 }
 
+/// cuDF aggregations for the states a whole-group aggregate computes its value from. An
+/// `array_agg` that keeps a filter collects the filter column beside the values.
+fn lower_whole_group_state_aggregations(index: usize, expr: &AggregateExpr) -> Result<Vec<CudfAggSpec>> {
+    const OPERATION: &str = "query_engine.aggregate.lower_whole_group_state";
+    let state = WholeGroupStateAliases::for_aggregate_index(index);
+    let input = lower_column_expr(&expr.expr, OPERATION)?;
+    if let Some(quantile) = percentile_fraction(expr) {
+        let element = |interpolation| GroupByAgg::Quantile { quantile, interpolation };
+        return Ok(vec![
+            CudfAggSpec::new(input.as_str(), element(QuantileInterpolation::Lower)).with_alias(state.lower()),
+            CudfAggSpec::new(input.as_str(), element(QuantileInterpolation::Higher)).with_alias(state.upper()),
+            CudfAggSpec::new(input.as_str(), GroupByAgg::Count { include_nulls: false }).with_alias(state.count()),
+        ]);
+    }
+    let include_nulls = expr.function == AggregateFunction::ArrayAgg;
+    let mut states =
+        vec![CudfAggSpec::new(input, GroupByAgg::CollectList { include_nulls }).with_alias(state.values())];
+    if let Some(filter) = &expr.filter {
+        states.push(
+            CudfAggSpec::new(lower_column_expr(filter, OPERATION)?, GroupByAgg::CollectList { include_nulls: true })
+                .with_alias(state.retained()),
+        );
+    }
+    Ok(states)
+}
+
 pub(crate) fn lower_aggregate_function(expr: &AggregateExpr) -> GroupByAgg {
     if aggregate_expr_is_exact_nunique(expr) {
         return GroupByAgg::NUnique;
@@ -150,7 +178,10 @@ pub(crate) fn lower_aggregate_function(expr: &AggregateExpr) -> GroupByAgg {
         AggregateFunction::Count => GroupByAgg::Count { include_nulls: false },
         AggregateFunction::NUnique => GroupByAgg::NUnique,
         AggregateFunction::Avg => GroupByAgg::Mean,
-        AggregateFunction::Median => GroupByAgg::Median,
+        AggregateFunction::Median
+        | AggregateFunction::Percentile
+        | AggregateFunction::ArrayAgg
+        | AggregateFunction::StringAgg => unreachable!("a whole-group aggregate is lowered as explicit states"),
         AggregateFunction::StddevSamp => GroupByAgg::Std { ddof: 1 },
         AggregateFunction::StddevPop => GroupByAgg::Std { ddof: 0 },
         AggregateFunction::VarSamp => GroupByAgg::Variance { ddof: 1 },
@@ -166,7 +197,10 @@ pub(crate) fn lower_final_aggregate_function(function: AggregateFunction) -> Gro
         AggregateFunction::Count => GroupByAgg::Sum,
         AggregateFunction::NUnique => GroupByAgg::Sum,
         AggregateFunction::Avg => unreachable!("avg final aggregate is lowered as explicit sum/count state"),
-        AggregateFunction::Median => unreachable!("median aggregate does not have native partial/final state"),
+        AggregateFunction::Median
+        | AggregateFunction::Percentile
+        | AggregateFunction::ArrayAgg
+        | AggregateFunction::StringAgg => unreachable!("a whole-group aggregate does not have partial/final state"),
         AggregateFunction::StddevSamp
         | AggregateFunction::StddevPop
         | AggregateFunction::VarSamp
@@ -235,8 +269,16 @@ mod tests {
     fn median_lowers_for_single_stage_grouped_aggregate() {
         let lowered =
             lower_single_stage_grouped_aggregate_spec(&median_spec()).expect("median single-stage aggregate lowers");
-        assert_eq!(lowered.output_names, vec!["key", "median_value"]);
-        assert_eq!(lowered.aggregations.len(), 1);
+        assert_eq!(
+            lowered.output_names,
+            vec![
+                "key",
+                "__algeon_native_whole_group_0_lower",
+                "__algeon_native_whole_group_0_upper",
+                "__algeon_native_whole_group_0_count",
+            ]
+        );
+        assert_eq!(lowered.aggregations.len(), 3);
     }
 
     #[test]
@@ -254,8 +296,15 @@ mod tests {
 
         assert_eq!(
             lowered.output_names,
-            vec!["key", "__algeon_native_avg_0_sum", "__algeon_native_avg_0_count", "median_value"]
+            vec![
+                "key",
+                "__algeon_native_avg_0_sum",
+                "__algeon_native_avg_0_count",
+                "__algeon_native_whole_group_1_lower",
+                "__algeon_native_whole_group_1_upper",
+                "__algeon_native_whole_group_1_count",
+            ]
         );
-        assert_eq!(lowered.aggregations.len(), 3);
+        assert_eq!(lowered.aggregations.len(), 5);
     }
 }

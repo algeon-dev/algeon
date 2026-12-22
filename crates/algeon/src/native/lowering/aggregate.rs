@@ -27,6 +27,7 @@ use super::{
     lower_native_input,
     naming::{sanitize_field_name, unique_name_with_suffix},
     projection_outputs,
+    sort::lower_sort_ordering_unprojected_with_input,
     unary::add_projection_node_with_input,
 };
 use crate::{
@@ -36,7 +37,8 @@ use crate::{
         expression_contract::{native_aggregate_function_kind, validate_physical_expr_contract},
         normalize::NormalizedNativeAggregate,
         validate::{
-            aggregate_blocked, aggregate_is_count_star_only, validate_aggregate_for_native_lowering, validate_schema,
+            aggregate_blocked, aggregate_input_ordering, aggregate_is_count_star_only, resolve_aggregate_call,
+            validate_aggregate_for_native_lowering, validate_schema,
         },
     },
     report::AggregateDefect,
@@ -66,9 +68,8 @@ pub(super) fn required_aggregate_input_fields(
         }
     } else {
         for aggregate_expr in aggregate.aggr_expr() {
-            for expr in aggregate_expr.expressions() {
-                collect_required_field_indices(&expr, &aggregate.input().schema(), &mut required)?;
-            }
+            let call = resolve_aggregate_call(aggregate_expr)?;
+            collect_required_field_indices(&call.argument, &aggregate.input().schema(), &mut required)?;
         }
         for filter in aggregate.filter_expr().iter().flatten() {
             collect_required_field_indices(filter, &aggregate.input().schema(), &mut required)?;
@@ -77,13 +78,18 @@ pub(super) fn required_aggregate_input_fields(
         for (group_expr, _alias) in aggregate.group_expr().expr() {
             collect_required_field_indices(group_expr, &aggregate.input().schema(), &mut required)?;
         }
+        for sort in aggregate_input_ordering(aggregate)?.iter().flatten() {
+            collect_required_field_indices(&sort.expr, &aggregate.input().schema(), &mut required)?;
+        }
     }
     Ok(RequiredFields::only_with_predicates(required, predicate_required))
 }
 
 /// What an aggregate reads from its input: the fields its group keys,
 /// arguments and filters use, or only the row count for a `COUNT(*)` without
-/// a projection below it. The aggregate selects those fields itself.
+/// a projection below it. The aggregate selects those fields itself. A
+/// collected list or string takes the input's order, unless the aggregate
+/// sorts the rows for an `ORDER BY` clause.
 pub(in crate::native) fn aggregate_input_demand(
     aggregate: &NormalizedNativeAggregate<'_>,
 ) -> Result<Demand, LoweringFailure> {
@@ -93,7 +99,10 @@ pub(in crate::native) fn aggregate_input_demand(
             && aggregate_is_count_star_only(aggregate.aggregate),
         row_limit: None,
         extra_fields_allowed: true,
-        ordered: false,
+        ordered: aggregate_input_ordering(aggregate.aggregate)?.is_none()
+            && aggregate.aggregate.aggr_expr().iter().any(|expr| {
+                native_aggregate_function_kind(expr.fun()).is_some_and(NativeAggregateFunction::is_order_sensitive)
+            }),
     })
 }
 
@@ -125,6 +134,13 @@ pub(super) fn lower_aggregate_input(
     let (input_node, spec) = if zero_column_count {
         (input.node, lower_zero_column_count_aggregate_spec(aggregate.aggregate)?)
     } else {
+        let input = match aggregate_input_ordering(aggregate.aggregate)? {
+            Some(ordering) => {
+                let schema = aggregate.aggregate.input().schema();
+                lower_sort_ordering_unprojected_with_input(builder, &ordering, &schema, input)?.input
+            },
+            None => input,
+        };
         let prepared = prepare_aggregate_input(builder, input, aggregate.aggregate)?;
         let spec = lower_aggregate_spec(aggregate.aggregate, &prepared)?;
         (prepared.input.node, spec)
@@ -136,9 +152,8 @@ pub(super) fn lower_aggregate_input(
 
 fn validate_aggregate_scalar_expressions(aggregate: &AggregateExec) -> Result<(), LoweringFailure> {
     for aggregate_expr in aggregate.aggr_expr() {
-        for expr in aggregate_expr.expressions() {
-            validate_physical_expr_contract(&expr, &aggregate.input().schema())?;
-        }
+        let call = resolve_aggregate_call(aggregate_expr)?;
+        validate_physical_expr_contract(&call.argument, &aggregate.input().schema())?;
     }
     for filter in aggregate.filter_expr().iter().flatten() {
         validate_physical_expr_contract(filter, &aggregate.input().schema())?;
@@ -214,14 +229,8 @@ pub(super) fn lower_aggregate_spec(
         .iter()
         .enumerate()
         .map(|(index, expr)| {
-            let expressions = expr.expressions();
-            let [arg] = expressions.as_slice() else {
-                return Err(LoweringFailure::from(aggregate_blocked(
-                    CapabilityReason::UnsupportedExpression,
-                    expr.fun().name(),
-                    AggregateDefect::ArgumentCount(expressions.len()),
-                )));
-            };
+            let call = resolve_aggregate_call(expr)?;
+            let arg = &call.argument;
             let lowered_arg = prepared.arg_aliases.get(index).and_then(Option::as_ref).map_or_else(
                 || lower_physical_expr_with_bindings(arg, &frontend_schema, Some(&prepared.input.bindings)),
                 |alias| Ok(NativeExpr::column(alias)),
@@ -244,10 +253,12 @@ pub(super) fn lower_aggregate_spec(
                         )
                         .map(Some)
                 })?;
-            let (function, distinct) = lower_native_aggregate_expr_function(expr.fun(), expr.is_distinct())?;
-            Ok(NativeAggregateExpr::new(function, lowered_arg, expr.name())
-                .with_distinct(distinct)
-                .with_filter(lowered_filter))
+            let function = if expr.is_distinct() { NativeAggregateFunction::NUnique } else { call.function };
+            Ok::<NativeAggregateExpr, LoweringFailure>(
+                NativeAggregateExpr::new(function, lowered_arg, expr.name())
+                    .with_parameter(call.parameter)
+                    .with_filter(lowered_filter),
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -310,23 +321,16 @@ pub(super) fn lower_zero_column_count_aggregate_spec(
     ))
 }
 
+/// The native function of an aggregate that a window evaluates. A window call
+/// has no parameter and no list output, so functions that need one have no
+/// native window form.
 pub(super) fn lower_native_aggregate_function(fun: &AggregateUDF) -> Result<NativeAggregateFunction, LoweringFailure> {
-    native_aggregate_function_kind(fun).ok_or_else(|| {
-        aggregate_blocked(CapabilityReason::UnsupportedOperator, fun.name(), AggregateDefect::UnsupportedFunction)
-            .into()
-    })
-}
-
-fn lower_native_aggregate_expr_function(
-    fun: &AggregateUDF,
-    distinct: bool,
-) -> Result<(NativeAggregateFunction, bool), LoweringFailure> {
-    let function = lower_native_aggregate_function(fun)?;
-    if distinct && function == NativeAggregateFunction::Count {
-        Ok((NativeAggregateFunction::NUnique, false))
-    } else {
-        Ok((function, distinct))
-    }
+    native_aggregate_function_kind(fun)
+        .filter(|function| *function == NativeAggregateFunction::Median || !function.reads_whole_group())
+        .ok_or_else(|| {
+            aggregate_blocked(CapabilityReason::UnsupportedOperator, fun.name(), AggregateDefect::UnsupportedFunction)
+                .into()
+        })
 }
 
 /// An aggregate's input with every group key, argument and filter resolved
@@ -354,10 +358,7 @@ pub(super) fn prepare_aggregate_input(
     let args = aggregate
         .aggr_expr()
         .iter()
-        .map(|aggregate_expr| match aggregate_expr.expressions().as_slice() {
-            [arg] => Ok(Arc::clone(arg)),
-            _ => Err(LoweringFailure::from(CapabilityReason::UnsupportedExpression)),
-        })
+        .map(|aggregate_expr| resolve_aggregate_call(aggregate_expr).map(|call| call.argument))
         .collect::<Result<Vec<_>, _>>()?;
     let input_columns = aggregate
         .group_expr()

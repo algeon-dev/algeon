@@ -136,6 +136,27 @@ fn test_datetime_extract_rejects_non_timestamp_with_stable_error() {
     assert_eq!(error_context_value(&err, "component").as_deref(), Some("year"));
 }
 
+fn test_datetime_floor_to_calendar_units() {
+    use cudf::{
+        DataFrame,
+        ops::{datetime::DatetimeRoundingFrequency, expr::col},
+    };
+
+    // 1969-12-31 23:59:59.999999 and 2024-05-19 12:00:00, a Sunday.
+    let ts = timestamp_us_series(&[-1, 1_716_120_000_000_000]).unwrap();
+    let df = DataFrame::from_series([("ts", ts)]).unwrap();
+    let floored = |frequency| {
+        let floored = col("ts").dt().floor(frequency).cast(TypeId::TimestampDays).cast(TypeId::String);
+        let result = df.on(Exec::RETAINED).with_columns(vec![floored.alias("v")]).unwrap();
+        result.series("v").unwrap().to_strings_strict().unwrap()
+    };
+
+    assert_eq!(floored(DatetimeRoundingFrequency::Week), ["1969-12-29", "2024-05-13"]);
+    assert_eq!(floored(DatetimeRoundingFrequency::Month), ["1969-12-01", "2024-05-01"]);
+    assert_eq!(floored(DatetimeRoundingFrequency::Quarter), ["1969-10-01", "2024-04-01"]);
+    assert_eq!(floored(DatetimeRoundingFrequency::Year), ["1969-01-01", "2024-01-01"]);
+}
+
 pub(super) const CASES: &[(&str, fn())] = &[
     (
         "datetime_tests::test_datetime_extract_year_month_day_from_timestamp_days",
@@ -170,6 +191,7 @@ pub(super) const CASES: &[(&str, fn())] = &[
         "datetime_tests::test_datetime_extract_rejects_non_timestamp_with_stable_error",
         test_datetime_extract_rejects_non_timestamp_with_stable_error,
     ),
+    ("datetime_tests::test_datetime_floor_to_calendar_units", test_datetime_floor_to_calendar_units),
 ];
 
 pub(crate) const TABLES: &[&[NamedCase]] = &[CASES];

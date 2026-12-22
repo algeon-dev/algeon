@@ -90,6 +90,14 @@ on the device. Nothing spills to disk.
 Dropping the stream requests cancellation. Algeon stops submitting new work
 at the next cancellation check and lets CUDA calls already in progress finish.
 
+An attempt can also have a deadline. An embedding application passes one in
+`AttemptOptions`. The Flight SQL server sets one from
+[`admission.query_timeout_ms`](../reference/server-configuration.mdx#query-timeout)
+when the client redeems the ticket, because the attempt begins at
+`GetFlightInfo` and the ticket can wait for the client after that. An expired
+deadline stops work at the same checks as a cancellation, and the report
+records `deadline_expired`.
+
 The [runtime releases the grant](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-runtime/src/attempt/owner.rs)
 once the attempt ends and its last fragment stops. Shared columns stay alive
 through their last reader. Cleanup synchronizes streams before reuse. A

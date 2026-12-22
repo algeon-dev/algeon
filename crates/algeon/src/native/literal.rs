@@ -62,17 +62,17 @@ pub(super) fn native_literal_value(
         ScalarValue::Time64Nanosecond(Some(raw)) => {
             NativeLiteralValue::Time64 { raw: *raw, unit: TimeUnit::Nanosecond }
         },
-        ScalarValue::TimestampSecond(Some(raw), _) => {
-            NativeLiteralValue::Timestamp { raw: *raw, unit: TimeUnit::Second }
+        ScalarValue::TimestampSecond(Some(raw), timezone) => {
+            NativeLiteralValue::Timestamp { raw: *raw, unit: TimeUnit::Second, timezone: timezone.clone() }
         },
-        ScalarValue::TimestampMillisecond(Some(raw), _) => {
-            NativeLiteralValue::Timestamp { raw: *raw, unit: TimeUnit::Millisecond }
+        ScalarValue::TimestampMillisecond(Some(raw), timezone) => {
+            NativeLiteralValue::Timestamp { raw: *raw, unit: TimeUnit::Millisecond, timezone: timezone.clone() }
         },
-        ScalarValue::TimestampMicrosecond(Some(raw), _) => {
-            NativeLiteralValue::Timestamp { raw: *raw, unit: TimeUnit::Microsecond }
+        ScalarValue::TimestampMicrosecond(Some(raw), timezone) => {
+            NativeLiteralValue::Timestamp { raw: *raw, unit: TimeUnit::Microsecond, timezone: timezone.clone() }
         },
-        ScalarValue::TimestampNanosecond(Some(raw), _) => {
-            NativeLiteralValue::Timestamp { raw: *raw, unit: TimeUnit::Nanosecond }
+        ScalarValue::TimestampNanosecond(Some(raw), timezone) => {
+            NativeLiteralValue::Timestamp { raw: *raw, unit: TimeUnit::Nanosecond, timezone: timezone.clone() }
         },
         ScalarValue::DurationSecond(Some(raw)) => NativeLiteralValue::Duration { raw: *raw, unit: TimeUnit::Second },
         ScalarValue::DurationMillisecond(Some(raw)) => {

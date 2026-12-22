@@ -26,6 +26,7 @@ use super::{
 };
 use crate::{
     backend::AnalysisContext,
+    datatypes::is_supported_list_carry_type,
     error::{QueryError, Result},
     ml_validation::validate_ml_algorithm_node,
     plan::{
@@ -119,6 +120,7 @@ pub(super) fn node_operator(kind: &PlanNode) -> NodeOperator {
             build_side: join.spec.build_side,
         },
         PlanNode::Union(union) => NodeOperator::Union { input_count: union.inputs.len() },
+        PlanNode::Unnest(unnest) => NodeOperator::Unnest { keep_empty_lists: unnest.keep_empty_lists },
         PlanNode::EdgeNormalize(node) => NodeOperator::EdgeNormalize {
             add_reverse: node.spec.add_reverse,
             dedup: node.spec.dedup,
@@ -140,7 +142,7 @@ pub(super) fn source_format_capability(source: &SourceNode) -> SourceFormatCapab
 
 /// Whether a native executor runs this node's operator form.
 ///
-/// Source, projection, window and limit nodes have no capability rule beyond
+/// Source, projection, window, limit and unnest nodes have no capability rule beyond
 /// the validator's, so their decision replays `check_node` and reports its
 /// failure under `PlanValidation`; a standalone analysis (reports, `EXPLAIN
 /// GPU`) thereby agrees with admission, which validates first. A join runs its
@@ -153,9 +155,11 @@ fn node_executable_decision(
     ctx: AnalysisContext<'_>,
 ) -> CapabilityDecision {
     match &node.kind {
-        PlanNode::Source(_) | PlanNode::Projection(_) | PlanNode::Window(_) | PlanNode::Limit(_) => {
-            checked_node_decision(node.id, check_node(plan, node, columns, ctx))
-        },
+        PlanNode::Source(_)
+        | PlanNode::Projection(_)
+        | PlanNode::Window(_)
+        | PlanNode::Limit(_)
+        | PlanNode::Unnest(_) => checked_node_decision(node.id, check_node(plan, node, columns, ctx)),
         PlanNode::Filter(filter) => expression_node_decision(
             node.id,
             Reason::UnsupportedFilterExpressionCapability,
@@ -252,17 +256,17 @@ fn aggregate_node_executable_decision(
             ],
         );
     }
-    // Median runs single-stage with no mergeable state and the floating
-    // statistical aggregates run through the statistical contract; no
+    // A whole-group aggregate runs single-stage with no mergeable state and the
+    // floating statistical aggregates run through the statistical contract; no
     // executor evaluates both families in one aggregate node.
-    if aggregate.spec.aggr_exprs.iter().any(|expr| expr.function == AggregateFunction::Median)
+    if aggregate.spec.aggr_exprs.iter().any(|expr| expr.function.reads_whole_group())
         && aggregate.spec.aggr_exprs.iter().any(|expr| expr.function.is_floating_statistical())
     {
         return CapabilityDecision::rejected(
             Reason::UnsupportedAggregateExpressionCapability,
             [
                 ("node_id", node_id.to_string()),
-                ("rule", "median_floating_statistical_mixed_unsupported".to_string()),
+                ("rule", "whole_group_floating_statistical_mixed_unsupported".to_string()),
                 ("expression_family", "aggregate".to_string()),
                 ("expression", "aggregate_spec".to_string()),
             ],
@@ -295,28 +299,25 @@ fn aggregate_node_executable_decision(
                 rejection,
             );
         }
-        if aggregate_expr.function == AggregateFunction::Median {
-            let Some(data_type) = aggregate_expr_input_data_type(&aggregate_expr.expr, input.output_schema().as_ref())
-            else {
-                return CapabilityDecision::rejected(
-                    Reason::UnsupportedAggregateExpressionCapability,
-                    [
-                        ("node_id", node_id.to_string()),
-                        ("rule", "median_requires_column_input".to_string()),
-                        ("expression_family", "aggregate".to_string()),
-                        ("expression", aggregate_expr.expr.to_string()),
-                    ],
-                );
+        if aggregate_expr.function.reads_whole_group() {
+            let input_type = aggregate_expr_input_data_type(&aggregate_expr.expr, input.output_schema().as_ref());
+            let rule = match input_type {
+                None => Some("whole_group_aggregate_requires_column_input"),
+                Some(data_type) if !is_whole_group_input_type(aggregate_expr.function, data_type) => {
+                    Some("unsupported_whole_group_aggregate_input_type")
+                },
+                Some(_) => None,
             };
-            if !is_cudf_median_input_type(data_type) {
+            if let Some(rule) = rule {
                 return CapabilityDecision::rejected(
                     Reason::UnsupportedAggregateExpressionCapability,
                     [
                         ("node_id", node_id.to_string()),
-                        ("rule", "unsupported_median_input_type".to_string()),
+                        ("rule", rule.to_string()),
+                        ("function", aggregate_expr.function.as_str().to_string()),
                         ("expression_family", "aggregate".to_string()),
                         ("expression", aggregate_expr.expr.to_string()),
-                        ("data_type", format!("{data_type:?}")),
+                        ("data_type", input_type.map_or_else(|| "unknown".to_string(), |ty| format!("{ty:?}"))),
                     ],
                 );
             }
@@ -334,23 +335,23 @@ fn aggregate_expr_input_data_type<'a>(expr: &'a Expr, input_schema: &'a ArrowSch
     }
 }
 
-/// Input types cuDF's groupby median accepts. The aggregation is a quantile
-/// over a numeric column; decimal, boolean, string, and temporal inputs fail at
-/// execution, so the type is rejected here instead.
-pub fn is_cudf_median_input_type(data_type: &ArrowDataType) -> bool {
-    matches!(
-        data_type,
-        ArrowDataType::Int8
-            | ArrowDataType::Int16
-            | ArrowDataType::Int32
-            | ArrowDataType::Int64
-            | ArrowDataType::UInt8
-            | ArrowDataType::UInt16
-            | ArrowDataType::UInt32
-            | ArrowDataType::UInt64
-            | ArrowDataType::Float32
-            | ArrowDataType::Float64
-    )
+/// Argument types the executor of a whole-group aggregate accepts.
+///
+/// A percentile is a libcudf quantile over a numeric column, which fails at
+/// execution for decimal, Boolean, string and temporal values. A collected list
+/// can hold the element types a list column carries. Other functions have no
+/// rule here.
+pub fn is_whole_group_input_type(function: AggregateFunction, data_type: &ArrowDataType) -> bool {
+    match function {
+        AggregateFunction::Median | AggregateFunction::Percentile => {
+            data_type.is_integer() || matches!(data_type, ArrowDataType::Float32 | ArrowDataType::Float64)
+        },
+        AggregateFunction::ArrayAgg => is_supported_list_carry_type(&ArrowDataType::new_list(data_type.clone(), true)),
+        AggregateFunction::StringAgg => {
+            matches!(data_type, ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View)
+        },
+        _ => true,
+    }
 }
 
 fn validate_grouping_sets_capability(
@@ -375,6 +376,11 @@ fn validate_grouping_sets_capability(
     }
     if spec.aggr_exprs.iter().any(|expr| expr.function.is_floating_statistical()) {
         return Err("grouping_sets_floating_statistical_aggregate_not_supported");
+    }
+    // The grouping-set executor aggregates each set with one libcudf function
+    // per output, and these functions need several states.
+    if spec.aggr_exprs.iter().any(|expr| expr.function.reads_whole_group()) {
+        return Err("grouping_sets_whole_group_aggregate_not_supported");
     }
     Ok(())
 }

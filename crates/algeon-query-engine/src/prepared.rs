@@ -10,11 +10,12 @@ use cudf::{
 use query_planning::{
     error::{QueryError, QueryErrorCode, Result},
     expr::{
-        AggregateExpr, AggregateFunction, AggregateSpec, BinaryOp, CaseWhen, DatePart, Expr, LiteralValue,
-        StringLengthUnit, UnaryMathOp, interval_month_day_nano,
+        AggregateExpr, AggregateFunction, AggregateSpec, BinaryOp, CaseWhen, DatePart, Expr, ExtremumKind,
+        ListFunction, LiteralValue, StringFunction, StringLengthUnit, UnaryMathOp, interval_month_day_nano,
     },
     expression_lowering_policy::ExpressionLoweringPolicy,
     plan::ProjectionOutput,
+    regex_pattern::libcudf_regex_pattern,
     validation::is_string_type,
 };
 
@@ -26,7 +27,7 @@ use crate::{
 mod aggregate;
 
 pub(crate) use aggregate::{
-    LoweredAggregate, lower_aggregate_function, lower_aggregate_spec, lower_aggregate_spec_keys,
+    LoweredAggregate, grouped_aggregate_output_names, lower_aggregate_function, lower_aggregate_spec_keys,
     lower_avg_state_aggregations, lower_final_aggregate_spec, lower_partial_aggregate_spec,
     lower_single_stage_grouped_aggregate_spec,
 };
@@ -83,10 +84,13 @@ pub(crate) fn lower_expr(expr: &Expr) -> Result<CudfExpr> {
         Expr::StartsWith { expr, prefix } => Ok(lower_expr(expr)?.str().starts_with(prefix.clone())),
         Expr::EndsWith { expr, suffix } => Ok(lower_expr(expr)?.str().ends_with(suffix.clone())),
         Expr::StringLength { expr, unit, output_type } => lower_string_length(expr, *unit, output_type),
+        Expr::StringFunction { function, expr, output_type } => lower_string_function(function, expr, output_type),
+        Expr::ListFunction { function, expr, output_type } => lower_list_function(*function, expr, output_type),
         Expr::RegexpReplace { expr, pattern, replacement, output_type } => {
             lower_regexp_replace(expr, pattern, replacement, output_type)
         },
         Expr::Concat(exprs) => lower_concat(exprs),
+        Expr::Extremum { kind, exprs, output_type } => lower_extremum(*kind, exprs, output_type),
         Expr::Abs(expr) => Ok(lower_expr(expr)?.abs()),
         Expr::UnaryMath { op, expr, output_type } => lower_unary_math(*op, expr, output_type),
         Expr::Round { expr, decimal_places, output_type } => lower_round(expr, *decimal_places, output_type),
@@ -315,6 +319,9 @@ fn expr_declared_type(expr: &Expr) -> Option<ArrowDataType> {
         Expr::Binary { output_type, .. } => output_type.clone(),
         Expr::Substring { .. } => Some(ArrowDataType::Utf8),
         Expr::StringLength { output_type, .. }
+        | Expr::StringFunction { output_type, .. }
+        | Expr::ListFunction { output_type, .. }
+        | Expr::Extremum { output_type, .. }
         | Expr::RegexpReplace { output_type, .. }
         | Expr::UnaryMath { output_type, .. }
         | Expr::Round { output_type, .. }
@@ -454,6 +461,47 @@ fn expected_decimal_dtype(expected_type: &ArrowDataType) -> Result<Option<cudf::
     Ok(Some(dtype))
 }
 
+fn lower_string_function(function: &StringFunction, expr: &Expr, output_type: &ArrowDataType) -> Result<CudfExpr> {
+    let input = lower_expr(expr)?.str();
+    Ok(match function {
+        StringFunction::RegexpMatch { pattern } => {
+            let pattern = libcudf_regex_pattern(pattern).map_err(|reason| {
+                QueryError::new(
+                    QueryErrorCode::UnsupportedExpression,
+                    "query_engine.expr.lower_string_function",
+                    "regular expression has no libcudf form with the same matches",
+                )
+                .with_fact("reason", reason)
+            })?;
+            input.contains_re(pattern)
+        },
+        StringFunction::Replace { target, replacement } => input.replace(target.clone(), replacement.clone()),
+        StringFunction::SplitPart { delimiter, position } => input.split_part(delimiter.clone(), position - 1),
+        StringFunction::Position { substring } => {
+            let dtype = declared_output_dtype(output_type, "query_engine.expr.lower_string_function")?;
+            (input.find(substring.clone()) + lit(1_i32)).cast(dtype)
+        },
+        StringFunction::Left { count } => input.slice(StringSliceOptions::new(Some(0), Some(*count))),
+        // Position `-0` is the start of the string, not its end.
+        StringFunction::Right { count: 0 } => input.slice(StringSliceOptions::new(Some(0), Some(0))),
+        StringFunction::Right { count } => input.slice(StringSliceOptions::new(Some(-count), None)),
+    })
+}
+
+fn lower_list_function(function: ListFunction, expr: &Expr, output_type: &ArrowDataType) -> Result<CudfExpr> {
+    let input = lower_expr(expr)?.list();
+    Ok(match function {
+        // libcudf counts from 0. No list has an element at `i32::MAX`, so that
+        // index reads null from every list, as SQL position 0 does.
+        ListFunction::Element { index: 0 } => input.element(i32::MAX),
+        ListFunction::Element { index } if index > 0 => input.element(index - 1),
+        ListFunction::Element { index } => input.element(index),
+        ListFunction::Length => {
+            input.len().cast(declared_output_dtype(output_type, "query_engine.expr.lower_list_function")?)
+        },
+    })
+}
+
 fn lower_substring(expr: &Expr, start: i32, length: Option<i32>) -> Result<CudfExpr> {
     if start < 1 {
         return Err(QueryError::new(
@@ -552,15 +600,16 @@ fn lower_round(expr: &Expr, decimal_places: i32, output_type: &ArrowDataType) ->
     Ok(lower_expr(expr)?.round(decimal_places).cast(dtype))
 }
 
+fn declared_output_dtype(output_type: &ArrowDataType, operation: &'static str) -> Result<cudf::DataType> {
+    cudf_dtype_from_arrow_type(output_type).map_err(|error| {
+        cudf_unsupported_type_error(operation, "native function output type is not supported", error)
+            .with_fact("output_type", format!("{output_type:?}"))
+    })
+}
+
 fn lower_unary_math(op: UnaryMathOp, expr: &Expr, output_type: &ArrowDataType) -> Result<CudfExpr> {
-    let dtype = cudf_dtype_from_arrow_type(output_type).map_err(|error| {
-        cudf_unsupported_type_error(
-            "query_engine.expr.lower_unary_math",
-            format!("native {op} output type is not supported"),
-            error,
-        )
-        .with_fact("output_type", format!("{output_type:?}"))
-    })?;
+    let dtype = declared_output_dtype(output_type, "query_engine.expr.lower_unary_math")
+        .map_err(|error| error.with_fact("function", op.to_string()))?;
     let input = lower_expr(expr)?.cast(dtype);
     let evaluated = match op {
         UnaryMathOp::Negate => -input,
@@ -588,6 +637,42 @@ fn lower_float_round(expr: &Expr, decimal_places: i32) -> Result<CudfExpr> {
         .then((scaled.clone() + lit(0.5)).floor())
         .otherwise((scaled - lit(0.5)).ceil());
     Ok(rounded / lit(factor))
+}
+
+/// libcudf skips a null operand of `NULL_MAX` and `NULL_MIN`, as SQL does, but
+/// its comparison never orders NaN. SQL places NaN above every other value, so
+/// `GREATEST` returns a NaN argument first, and `LEAST` returns one only when
+/// every other argument is null or NaN.
+fn lower_extremum(kind: ExtremumKind, exprs: &[Expr], output_type: &ArrowDataType) -> Result<CudfExpr> {
+    let operator = match kind {
+        ExtremumKind::Greatest => BinaryOperator::NullMax,
+        ExtremumKind::Least => BinaryOperator::NullMin,
+    };
+    let arguments = exprs.iter().map(lower_expr).collect::<Result<Vec<_>>>()?;
+    let is_nan = |value: &CudfExpr| value.clone().ne(value.clone());
+    let is_least_of_floats = kind == ExtremumKind::Least && output_type.is_floating();
+    let null = lit_null(declared_output_dtype(output_type, "query_engine.expr.lower_extremum")?);
+    let ordered = arguments.iter().cloned().map(|argument| {
+        if is_least_of_floats { when(is_nan(&argument)).then(null.clone()).otherwise(argument) } else { argument }
+    });
+    let Some(mut extremum) = ordered.reduce(|left, right| cudf_binary_expr(left, operator, right)) else {
+        return Err(QueryError::new(
+            QueryErrorCode::UnsupportedExpression,
+            "query_engine.expr.lower_extremum",
+            "native GREATEST and LEAST require at least one argument",
+        ));
+    };
+    if !output_type.is_floating() {
+        return Ok(extremum);
+    }
+    for argument in arguments.into_iter().rev() {
+        let returns_nan = match kind {
+            ExtremumKind::Greatest => is_nan(&argument),
+            ExtremumKind::Least => extremum.clone().is_null() & is_nan(&argument),
+        };
+        extremum = when(returns_nan).then(argument).otherwise(extremum);
+    }
+    Ok(extremum)
 }
 
 fn lower_in_list(expr: &Expr, list: &[Expr], negated: bool) -> Result<CudfExpr> {
@@ -698,7 +783,8 @@ fn lower_extract(field: DatePart, expr: &Expr) -> Result<CudfExpr> {
             let milliseconds = component(lowered.clone().dt().millisecond());
             seconds * lit(1_000_000_i32) + milliseconds * lit(1_000_i32) + component(lowered.dt().microsecond())
         },
-        DatePart::Nanosecond => {
+        DatePart::Quarter => (component(lowered.dt().month()) + lit(2_i32)) / lit(3_i32),
+        DatePart::Week | DatePart::Nanosecond => {
             return Err(QueryError::new(
                 QueryErrorCode::UnsupportedExpression,
                 "query_engine.expr.lower_extract",
@@ -718,14 +804,10 @@ fn lower_date_trunc(field: DatePart, expr: &Expr, output_type: &ArrowDataType) -
         DatePart::Millisecond => DatetimeRoundingFrequency::Millisecond,
         DatePart::Microsecond => DatetimeRoundingFrequency::Microsecond,
         DatePart::Nanosecond => DatetimeRoundingFrequency::Nanosecond,
-        DatePart::Year | DatePart::Month => {
-            return Err(QueryError::new(
-                QueryErrorCode::UnsupportedExpression,
-                "query_engine.expr.lower_date_trunc",
-                "native DATE_TRUNC currently supports only fixed-duration fields",
-            )
-            .with_fact("field", field.to_string()));
-        },
+        DatePart::Week => DatetimeRoundingFrequency::Week,
+        DatePart::Month => DatetimeRoundingFrequency::Month,
+        DatePart::Quarter => DatetimeRoundingFrequency::Quarter,
+        DatePart::Year => DatetimeRoundingFrequency::Year,
     };
     if !matches!(output_type, ArrowDataType::Timestamp(_, None)) {
         return Err(QueryError::new(
@@ -825,6 +907,7 @@ mod tests {
             CudfExpr::Scan { .. } => "scan",
             CudfExpr::Reduce { .. } => "reduce",
             CudfExpr::StringOp { .. } => "string_op",
+            CudfExpr::ListOp { .. } => "list_op",
             CudfExpr::StringConcat(_) => "string_concat",
             CudfExpr::DateTimeComponent { .. } => "datetime_component",
             CudfExpr::DateTimeFloor { .. } => "datetime_floor",

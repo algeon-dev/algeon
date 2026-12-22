@@ -9,7 +9,8 @@ use super::{
 };
 use crate::{
     error::{QueryErrorCode, Result},
-    expr::{ColumnQualifier, DatePart, UnaryMathOp},
+    expr::{ColumnQualifier, DatePart, StringFunction, UnaryMathOp},
+    regex_pattern::libcudf_regex_pattern,
 };
 
 /// Stable report facts for an expression capability miss. Both strings are
@@ -74,6 +75,12 @@ pub(crate) fn validate_aggregate_expr_capability(
             expression_family: "aggregate",
         });
     }
+    if !parameter_is_valid(aggregate_expr) {
+        return Err(ExpressionCapabilityRejection {
+            reason: "aggregate_parameter_does_not_match_function",
+            expression_family: "aggregate",
+        });
+    }
     if let Some(filter) = &aggregate_expr.filter {
         validate_general_expr_capability(filter).map_err(|rejection| ExpressionCapabilityRejection {
             reason: rejection.reason,
@@ -94,6 +101,15 @@ pub(crate) fn validate_aggregate_expr_capability(
         });
     }
     validate_column_expr_capability(&aggregate_expr.expr)
+}
+
+fn parameter_is_valid(aggregate_expr: &AggregateExpr) -> bool {
+    match (aggregate_expr.function, &aggregate_expr.parameter) {
+        (AggregateFunction::Percentile, Some(LiteralValue::Float64(fraction))) => (0.0..=1.0).contains(fraction),
+        (AggregateFunction::StringAgg, Some(LiteralValue::Utf8(_))) => true,
+        (AggregateFunction::Percentile | AggregateFunction::StringAgg, _) => false,
+        (_, parameter) => parameter.is_none(),
+    }
 }
 
 /// A non-null literal, possibly aliased: the planner's count-star argument.
@@ -166,9 +182,23 @@ pub(crate) fn validate_general_expr_capability(expr: &Expr) -> std::result::Resu
         | Expr::StartsWith { expr, .. }
         | Expr::EndsWith { expr, .. }
         | Expr::StringLength { expr, .. } => validate_general_expr_capability(expr),
-        Expr::RegexpReplace { expr, replacement, .. } => {
+        Expr::StringFunction { function, expr, .. } => {
             validate_general_expr_capability(expr)?;
-            validate_regexp_replace_replacement_capability(replacement)
+            validate_string_function_capability(function)
+        },
+        Expr::ListFunction { expr, .. } => validate_general_expr_capability(expr),
+        Expr::Extremum { exprs, .. } => {
+            if exprs.is_empty() {
+                return Err(ExpressionCapabilityRejection {
+                    reason: "extremum_requires_argument",
+                    expression_family: "extremum",
+                });
+            }
+            exprs.iter().try_for_each(validate_general_expr_capability)
+        },
+        Expr::RegexpReplace { expr, pattern, replacement, .. } => {
+            validate_general_expr_capability(expr)?;
+            validate_regexp_replace_capability(pattern, replacement)
         },
         Expr::Extract { field, expr } => {
             validate_general_expr_capability(expr)?;
@@ -310,8 +340,11 @@ pub(super) fn validate_join_residual_expr_capability(
         | Expr::StartsWith { .. }
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Case { .. }
         | Expr::Extract { .. }
         | Expr::DateTrunc { .. } => Err(ExpressionCapabilityRejection {
@@ -348,9 +381,23 @@ pub(super) fn validate_post_join_residual_expr_capability(
         | Expr::StringLength { expr, .. }
         | Expr::Abs(expr)
         | Expr::UnaryMath { expr, .. } => validate_post_join_residual_expr_capability(expr),
-        Expr::RegexpReplace { expr, replacement, .. } => {
+        Expr::StringFunction { function, expr, .. } => {
             validate_post_join_residual_expr_capability(expr)?;
-            validate_regexp_replace_replacement_capability(replacement)
+            validate_string_function_capability(function)
+        },
+        Expr::ListFunction { expr, .. } => validate_post_join_residual_expr_capability(expr),
+        Expr::Extremum { exprs, .. } => {
+            if exprs.is_empty() {
+                return Err(ExpressionCapabilityRejection {
+                    reason: "extremum_requires_argument",
+                    expression_family: "extremum",
+                });
+            }
+            exprs.iter().try_for_each(validate_post_join_residual_expr_capability)
+        },
+        Expr::RegexpReplace { expr, pattern, replacement, .. } => {
+            validate_post_join_residual_expr_capability(expr)?;
+            validate_regexp_replace_capability(pattern, replacement)
         },
         Expr::Extract { field, expr } => {
             validate_post_join_residual_expr_capability(expr)?;
@@ -409,19 +456,91 @@ pub(super) fn validate_post_join_residual_expr_capability(
     }
 }
 
-/// Native `REGEXP_REPLACE` runs libcudf's back-reference replacement, which
-/// rejects an empty replacement template.
-fn validate_regexp_replace_replacement_capability(
+/// Whether the literal arguments of a string function have a libcudf form with
+/// the SQL result. libcudf splits on whitespace for an empty delimiter and
+/// rejects an empty replacement target, SQL counts fields from one, and only
+/// some regular expressions translate.
+fn validate_string_function_capability(
+    function: &StringFunction,
+) -> std::result::Result<(), ExpressionCapabilityRejection> {
+    let reason = match function {
+        StringFunction::RegexpMatch { pattern } => match libcudf_regex_pattern(pattern) {
+            Ok(_) => return Ok(()),
+            Err(reason) => reason,
+        },
+        StringFunction::Replace { target, .. } if target.is_empty() => "replace_target_must_not_be_empty",
+        StringFunction::SplitPart { delimiter, .. } if delimiter.is_empty() => "split_part_delimiter_must_not_be_empty",
+        StringFunction::SplitPart { position, .. } if *position < 1 => "split_part_position_must_be_positive",
+        StringFunction::Left { count } | StringFunction::Right { count } if *count == i32::MIN => {
+            "left_right_count_must_be_in_range"
+        },
+        StringFunction::Replace { .. }
+        | StringFunction::SplitPart { .. }
+        | StringFunction::Position { .. }
+        | StringFunction::Left { .. }
+        | StringFunction::Right { .. } => return Ok(()),
+    };
+    Err(ExpressionCapabilityRejection { reason, expression_family: "string_function" })
+}
+
+/// Whether libcudf's back-reference replacement gives the SQL result.
+///
+/// libcudf replaces every match and SQL replaces the first one, so the pattern
+/// must be unable to match twice: it starts with an anchor that every match
+/// needs. SQL also reads `$1` and `$$` in a replacement, which libcudf reads
+/// differently, and libcudf rejects an empty replacement.
+fn validate_regexp_replace_capability(
+    pattern: &str,
     replacement: &str,
 ) -> std::result::Result<(), ExpressionCapabilityRejection> {
-    if replacement.is_empty() {
-        Err(ExpressionCapabilityRejection {
-            reason: "regexp_replace_replacement_must_not_be_empty",
-            expression_family: "regexp_replace",
-        })
+    let reason = if replacement.is_empty() {
+        "regexp_replace_replacement_must_not_be_empty"
+    } else if replacement.contains('$') {
+        "regexp_replace_replacement_must_not_contain_dollar"
+    } else if !pattern.strip_prefix('^').is_some_and(|rest| !rest.starts_with(['*', '+', '?', '{'])) {
+        "regexp_replace_pattern_must_start_with_anchor"
+    } else if may_have_top_level_alternation(pattern) {
+        "regexp_replace_pattern_must_not_alternate_at_top_level"
     } else {
-        Ok(())
+        return Ok(());
+    };
+    Err(ExpressionCapabilityRejection { reason, expression_family: "regexp_replace" })
+}
+
+/// Whether `pattern` has a `|` outside every group and character class. A class
+/// that starts with `]` or holds an unescaped `[` ends at different places in
+/// different regex dialects, so it counts as an alternation.
+fn may_have_top_level_alternation(pattern: &str) -> bool {
+    let mut group_depth = 0_usize;
+    let mut chars = pattern.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => {
+                chars.next();
+            },
+            '(' => group_depth += 1,
+            ')' => group_depth = group_depth.saturating_sub(1),
+            '|' if group_depth == 0 => return true,
+            '[' => {
+                chars.next_if_eq(&'^');
+                if chars.peek() == Some(&']') {
+                    return true;
+                }
+                while let Some(member) = chars.next() {
+                    match member {
+                        '\\' => {
+                            chars.next();
+                        },
+                        '[' => return true,
+                        ']' => break,
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
     }
+    false
 }
 
 fn validate_extract_field_capability(field: DatePart) -> std::result::Result<(), ExpressionCapabilityRejection> {
@@ -619,8 +738,11 @@ pub(super) fn expr_family(expr: &Expr) -> &'static str {
         Expr::StartsWith { .. } => "starts_with",
         Expr::EndsWith { .. } => "ends_with",
         Expr::StringLength { .. } => "string_length",
+        Expr::StringFunction { .. } => "string_function",
+        Expr::ListFunction { .. } => "list_function",
         Expr::RegexpReplace { .. } => "regexp_replace",
         Expr::Concat(_) => "concat",
+        Expr::Extremum { .. } => "extremum",
         Expr::Abs(_) => "abs",
         Expr::UnaryMath { op: UnaryMathOp::Negate, .. } => "negate",
         Expr::UnaryMath { op: UnaryMathOp::Sqrt, .. } => "sqrt",
@@ -636,5 +758,44 @@ pub(super) fn expr_family(expr: &Expr) -> &'static str {
         Expr::Extract { .. } => "extract",
         Expr::DateTrunc { .. } => "date_trunc",
         Expr::Alias { .. } => "alias",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::datatypes::DataType;
+
+    use super::*;
+
+    #[test]
+    fn regexp_replace_admits_only_patterns_that_match_once() {
+        const ANCHOR: &str = "regexp_replace_pattern_must_start_with_anchor";
+        const ALTERNATION: &str = "regexp_replace_pattern_must_not_alternate_at_top_level";
+        const DOLLAR: &str = "regexp_replace_replacement_must_not_contain_dollar";
+        for (pattern, replacement, reason) in [
+            (r"^https?://(?:www\.)?([^/]+)/.*$", r"\1", None),
+            ("^a(.*)$", r"\1", None),
+            (r"^a\|b", "x", None),
+            ("^(a|b)", "x", None),
+            ("^[a|(]b", "x", None),
+            ("a", "x", Some(ANCHOR)),
+            ("(^a)", "x", Some(ANCHOR)),
+            ("^*a", "x", Some(ANCHOR)),
+            ("^?a", "x", Some(ANCHOR)),
+            ("^{0,1}a", "x", Some(ANCHOR)),
+            ("^a|b", "x", Some(ALTERNATION)),
+            ("^(a)|b", "x", Some(ALTERNATION)),
+            ("^[(]a|b", "x", Some(ALTERNATION)),
+            ("^[](]|b", "x", Some(ALTERNATION)),
+            ("^[[a](]|b", "x", Some(ALTERNATION)),
+            (r"^\(a|b", "x", Some(ALTERNATION)),
+            ("^(a)", "$1", Some(DOLLAR)),
+            ("^a", "$$", Some(DOLLAR)),
+            ("^a", "", Some("regexp_replace_replacement_must_not_be_empty")),
+        ] {
+            let expr = Expr::regexp_replace(Expr::column("s"), pattern, replacement, DataType::Utf8);
+            let rejected = validate_general_expr_capability(&expr).err().map(|rejection| rejection.reason);
+            assert_eq!(rejected, reason, "{pattern} -> {replacement}");
+        }
     }
 }

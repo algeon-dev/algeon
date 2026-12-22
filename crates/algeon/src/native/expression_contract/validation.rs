@@ -17,13 +17,15 @@ use datafusion::{
 use query_planning::{
     datatypes::{cast_can_fail_at_runtime, is_timestamp_with_timezone, temporal_arithmetic_can_fail_at_runtime},
     expr::{BinaryOp as NativeBinaryOp, DatePart as NativeDatePart, UnaryMathOp},
+    regex_pattern::libcudf_regex_pattern,
     validation::{is_integral_type, is_string_type, substring_stop_position},
 };
 
 use super::{
-    ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject, ScalarFunctionKind, SupportedBinaryOperator,
-    cast_capability, compatible_types, is_list_carry_type, is_narrow_decimal_carry, is_numeric_or_decimal_type,
-    is_supported_to_timestamp_seconds_cast, is_supported_try_cast_pair,
+    ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject, RegexMatchOperator, ScalarFunctionKind,
+    SupportedBinaryOperator, cast_capability, compatible_types, is_list_carry_type, is_narrow_decimal_carry,
+    is_numeric_or_decimal_type, is_supported_native_cast, is_supported_to_timestamp_seconds_cast,
+    is_supported_try_cast_pair,
 };
 use crate::native::literal::{
     NativeLiteralContext, is_interval_literal_expr, literal_i32, literal_string, validate_native_literal,
@@ -226,7 +228,7 @@ fn validate_null_predicate_arg(
 ) -> Result<(), ExpressionRejection> {
     validate_physical_expr(expr, input_schema)?;
     let data_type = physical_expr_data_type(expr, input_schema)?;
-    if is_timestamp_with_timezone(&data_type) || is_list_carry_type(&data_type) || is_narrow_decimal_carry(&data_type) {
+    if is_list_carry_type(&data_type) || is_narrow_decimal_carry(&data_type) {
         Err(unsupported_type().with_subject(ExpressionRejectionSubject::UnaryOperator { operator, operand: data_type }))
     } else {
         Ok(())
@@ -237,10 +239,62 @@ fn validate_like_expr(like: &LikeExpr, input_schema: &SchemaRef) -> Result<(), E
     validate_literal_string(like.pattern())
         .map_err(|_| ExpressionRejection::unsupported_expression(ExpressionCapability::LikePattern))?;
     if like.case_insensitive() {
-        return Err(ExpressionRejection::unsupported_expression(ExpressionCapability::LikeCaseInsensitive));
+        validate_regex_pattern(&ilike_regex_pattern(&literal_string_argument(like.pattern())?))?;
     }
     validate_physical_expr(like.expr(), input_schema)?;
     validate_string_expr(like.expr(), input_schema)
+}
+
+/// The regular expression that matches the strings `ILIKE pattern` does: `%`
+/// is any text, `_` any character, and `\\` makes the next character literal.
+/// Arrow evaluates `ILIKE` through the same expression, so its case folding is
+/// the one of a case-insensitive regular expression.
+pub(in crate::native) fn ilike_regex_pattern(pattern: &str) -> String {
+    let push_literal = |regex: &mut String, character: char| {
+        if r"\.+*?()|[]{}^$#&-~".contains(character) {
+            regex.push('\\');
+        }
+        regex.push(character);
+    };
+    // Any text next to an open end of the search matches without being named.
+    let unanchored_start = pattern.trim_start_matches('%');
+    let mut regex = String::from(if unanchored_start.len() == pattern.len() { r"(?is)\A" } else { "(?is)" });
+    let mut pending_any_text = false;
+    let mut characters = unanchored_start.chars();
+    while let Some(character) = characters.next() {
+        if character == '%' {
+            pending_any_text = true;
+            continue;
+        }
+        if std::mem::take(&mut pending_any_text) {
+            regex.push_str(".*");
+        }
+        match character {
+            '_' => regex.push('.'),
+            '\\' => push_literal(&mut regex, characters.next().unwrap_or('\\')),
+            _ => push_literal(&mut regex, character),
+        }
+    }
+    if !pending_any_text && !(unanchored_start.is_empty() && !pattern.is_empty()) {
+        regex.push_str(r"\z");
+    }
+    regex
+}
+
+/// The regular expression that `string ~ pattern` searches for.
+pub(in crate::native) fn regex_match_pattern(
+    operator: RegexMatchOperator,
+    pattern: &Arc<dyn PhysicalExpr>,
+) -> Result<String, ExpressionRejection> {
+    let pattern = literal_string_argument(pattern)
+        .map_err(|_| ExpressionRejection::unsupported_expression(ExpressionCapability::RegexPattern))?;
+    Ok(if operator.case_insensitive { format!("(?i){pattern}") } else { pattern })
+}
+
+fn validate_regex_pattern(pattern: &str) -> Result<(), ExpressionRejection> {
+    libcudf_regex_pattern(pattern)
+        .map(|_| ())
+        .map_err(|_| ExpressionRejection::unsupported_expression(ExpressionCapability::RegexPattern))
 }
 
 fn validate_in_list_expr(in_list: &InListExpr, input_schema: &SchemaRef) -> Result<(), ExpressionRejection> {
@@ -304,8 +358,8 @@ fn validate_case_expr(case: &CaseExpr, input_schema: &SchemaRef) -> Result<(), E
 ///
 /// That is the divisor of an integer `/` or `%` whose divisor is not a literal
 /// other than 0 and -1, the divisor of a decimal `/`, the right operand of a
-/// timestamp `+` or `-`, and the input of a cast for which
-/// `cast_can_fail_at_runtime` holds. A decimal `/` can fail on any
+/// timestamp `+` or `-`, the text `to_date` or `to_timestamp` reads, and the
+/// input of a cast for which `cast_can_fail_at_runtime` holds. A decimal `/` can fail on any
 /// divisor, because the quotient at the result scale can overflow. The
 /// checks skip rows where the operand is NULL, so a lowering that must keep a
 /// row from failing nulls the operand on that row.
@@ -322,10 +376,28 @@ pub(in crate::native) fn fallible_operand<'a>(
             || is_checked_temporal_arithmetic(binary, input_schema))
         .then(|| binary.right());
     }
+    if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>() {
+        return string_to_temporal_input(function, input_schema);
+    }
     let cast = expr.downcast_ref::<CastExpr>()?;
     physical_expr_data_type(cast.expr(), input_schema)
         .is_ok_and(|source_type| cast_can_fail_at_runtime(&source_type, cast.cast_type()))
         .then(|| cast.expr())
+}
+
+/// The text that `to_date` or `to_timestamp` reads without a format. Both then
+/// read it as a cast to their result type does.
+pub(in crate::native) fn string_to_temporal_input<'a>(
+    function: &'a ScalarFunctionExpr,
+    input_schema: &SchemaRef,
+) -> Option<&'a Arc<dyn PhysicalExpr>> {
+    let kind = ScalarFunctionKind::from_scalar_function(function).ok()?;
+    let [input] = function.args() else {
+        return None;
+    };
+    (matches!(kind, ScalarFunctionKind::ToDate | ScalarFunctionKind::ToTimestamp)
+        && physical_expr_data_type(input, input_schema).is_ok_and(|data_type| is_string_type(&data_type)))
+    .then_some(input)
 }
 
 /// Whether `binary` is a timestamp `+` or `-` whose result native evaluation
@@ -437,6 +509,9 @@ fn validate_scalar_function_kind(
         ScalarFunctionKind::Extract => validate_extract_function(function, input_schema),
         ScalarFunctionKind::DateTrunc => validate_date_trunc_function(function, input_schema),
         ScalarFunctionKind::ToTimestampSeconds => validate_to_timestamp_seconds_function(function, input_schema),
+        ScalarFunctionKind::ToDate | ScalarFunctionKind::ToTimestamp => {
+            validate_string_to_temporal_function(function, input_schema)
+        },
         ScalarFunctionKind::Lower | ScalarFunctionKind::Upper => validate_string_case_function(function, input_schema),
         ScalarFunctionKind::Trim | ScalarFunctionKind::LeftTrim | ScalarFunctionKind::RightTrim => {
             validate_trim_function(function, input_schema)
@@ -449,6 +524,15 @@ fn validate_scalar_function_kind(
         },
         ScalarFunctionKind::RegexpReplace => validate_regexp_replace_function(function, input_schema),
         ScalarFunctionKind::Concat => validate_concat_function(function, input_schema),
+        ScalarFunctionKind::Replace
+        | ScalarFunctionKind::SplitPart
+        | ScalarFunctionKind::Position
+        | ScalarFunctionKind::Left
+        | ScalarFunctionKind::Right => validate_string_function(kind, function, input_schema),
+        ScalarFunctionKind::ListElement | ScalarFunctionKind::ListLength => {
+            validate_list_function(kind, function, input_schema)
+        },
+        ScalarFunctionKind::Extremum(_) => validate_extremum_function(function, input_schema),
         ScalarFunctionKind::Abs => validate_abs_function(function, input_schema),
         ScalarFunctionKind::UnaryMath(UnaryMathOp::Floor | UnaryMathOp::Ceil) => {
             validate_floor_ceil_function(function, input_schema)
@@ -524,6 +608,93 @@ fn validate_to_timestamp_seconds_function(
     let source_type = physical_expr_data_type(expr, input_schema)?;
     let output_type = function.data_type(input_schema.as_ref()).map_err(|_error| unsupported_expression())?;
     if is_supported_to_timestamp_seconds_cast(&source_type, &output_type) { Ok(()) } else { Err(unsupported_type()) }
+}
+
+fn validate_string_to_temporal_function(
+    function: &ScalarFunctionExpr,
+    input_schema: &SchemaRef,
+) -> Result<(), ExpressionRejection> {
+    let input = string_to_temporal_input(function, input_schema).ok_or_else(scalar_function_arguments)?;
+    validate_physical_expr(input, input_schema)?;
+    let source_type = physical_expr_data_type(input, input_schema)?;
+    let output_type = function.data_type(input_schema.as_ref()).map_err(|_error| unsupported_expression())?;
+    if is_supported_native_cast(&source_type, &output_type) { Ok(()) } else { Err(unsupported_type()) }
+}
+
+/// Validates a function of one string expression whose other arguments are
+/// literals, and that those literals have a libcudf form with the SQL result.
+fn validate_string_function(
+    kind: ScalarFunctionKind,
+    function: &ScalarFunctionExpr,
+    input_schema: &SchemaRef,
+) -> Result<(), ExpressionRejection> {
+    let arguments_are_supported = match (kind, function.args()) {
+        (ScalarFunctionKind::Replace, [_, target, replacement]) => {
+            literal_string_argument(replacement)?;
+            !literal_string_argument(target)?.is_empty()
+        },
+        (ScalarFunctionKind::SplitPart, [_, delimiter, position]) => {
+            !literal_string_argument(delimiter)?.is_empty() && literal_i32_argument(position)? > 0
+        },
+        (ScalarFunctionKind::Position, [_, substring]) => literal_string_argument(substring).is_ok(),
+        (ScalarFunctionKind::Left | ScalarFunctionKind::Right, [_, count]) => literal_i32_argument(count)? != i32::MIN,
+        _ => false,
+    };
+    if !arguments_are_supported {
+        return Err(scalar_function_arguments());
+    }
+    let input = &function.args()[0];
+    validate_physical_expr(input, input_schema)?;
+    validate_string_expr(input, input_schema)
+}
+
+/// Validates a function of one carried list whose other argument is a constant.
+///
+/// `array_length` may name a dimension, and only the first one counts the
+/// elements of a list of scalars. A fixed-size list is not a list these
+/// functions read, and the cast DataFusion plans over one has no native form.
+fn validate_list_function(
+    kind: ScalarFunctionKind,
+    function: &ScalarFunctionExpr,
+    input_schema: &SchemaRef,
+) -> Result<(), ExpressionRejection> {
+    let list = match (kind, function.args()) {
+        (ScalarFunctionKind::ListElement, [list, index]) => {
+            literal_i32_argument(index)?;
+            list
+        },
+        (ScalarFunctionKind::ListLength, [list]) => list,
+        (ScalarFunctionKind::ListLength, [list, dimension]) if literal_i32_argument(dimension)? == 1 => list,
+        _ => return Err(scalar_function_arguments()),
+    };
+    validate_physical_expr(list, input_schema)?;
+    let list_type = physical_expr_data_type(list, input_schema)?;
+    if matches!(list_type, DataType::List(_) | DataType::LargeList(_)) && is_list_carry_type(&list_type) {
+        Ok(())
+    } else {
+        Err(unsupported_type())
+    }
+}
+
+/// DataFusion coerces every argument of `greatest` and `least` to one type.
+fn validate_extremum_function(
+    function: &ScalarFunctionExpr,
+    input_schema: &SchemaRef,
+) -> Result<(), ExpressionRejection> {
+    let output_type = function.data_type(input_schema.as_ref()).map_err(|_error| unsupported_expression())?;
+    let has_native_order = is_numeric_or_decimal_type(&output_type)
+        || is_string_type(&output_type)
+        || matches!(output_type, DataType::Boolean | DataType::Date32 | DataType::Timestamp(_, _));
+    if !has_native_order || !is_supported_arrow_type(&output_type) {
+        return Err(unsupported_type());
+    }
+    for argument in function.args() {
+        validate_physical_expr(argument, input_schema)?;
+        if physical_expr_data_type(argument, input_schema)? != output_type {
+            return Err(unsupported_type());
+        }
+    }
+    Ok(())
 }
 
 fn validate_string_case_function(
@@ -746,18 +917,26 @@ fn validate_binary_operator_contract(binary: &BinaryExpr, input_schema: &SchemaR
     let operator = SupportedBinaryOperator::from_datafusion(binary.op())?;
     let left_type = physical_expr_data_type(binary.left(), input_schema)?;
     let right_type = physical_expr_data_type(binary.right(), input_schema)?;
-    if operator.rejects_timestamp_timezone()
-        && (is_timestamp_with_timezone(&left_type) || is_timestamp_with_timezone(&right_type))
+    // Two timestamps with a timezone compare as instants. Arithmetic on one, and
+    // a comparison with wall clock time, would need the zone.
+    let left_is_zoned = is_timestamp_with_timezone(&left_type);
+    let right_is_zoned = is_timestamp_with_timezone(&right_type);
+    if (operator.is_arithmetic() && (left_is_zoned || right_is_zoned))
+        || (operator.is_comparison() && left_is_zoned != right_is_zoned)
     {
         return Err(unsupported_type());
     }
-    if operator.rejects_list_carry()
+    if (operator.is_arithmetic() || operator.is_comparison())
         && (is_list_carry_type(&left_type)
             || is_list_carry_type(&right_type)
             || is_narrow_decimal_carry(&left_type)
             || is_narrow_decimal_carry(&right_type))
     {
         return Err(unsupported_type());
+    }
+    if let SupportedBinaryOperator::RegexMatch(regex) = operator {
+        validate_string_expr(binary.left(), input_schema)?;
+        validate_regex_pattern(&regex_match_pattern(regex, binary.right())?)?;
     }
     if matches!(binary.op(), Operator::StringConcat) {
         validate_string_expr(binary.left(), input_schema)?;

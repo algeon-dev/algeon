@@ -256,6 +256,13 @@ fn infer_binary_output_dtype_with_operation(
         return make_err("types are not comparable for binary operation");
     }
 
+    if matches!(op, BinaryOperator::NullMax | BinaryOperator::NullMin)
+        && lhs_id == rhs_id
+        && (lhs_id == TypeId::String || lhs_id.is_timestamp() || lhs_id.is_duration())
+    {
+        return Ok(lhs);
+    }
+
     if lhs_id.is_decimal() || rhs_id.is_decimal() {
         return infer_decimal_binary_output(lhs, rhs, op, operation, make_err);
     }

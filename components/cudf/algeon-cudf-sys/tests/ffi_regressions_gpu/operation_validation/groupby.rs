@@ -103,6 +103,29 @@ fn test_aggregation_create_count_invalid_null_policy_rejected() {
     assert!(last_error_message().contains("invalid null_policy"));
 }
 
+fn test_list_operations_reject_other_column_types() {
+    let numbers = make_i32_column(&[1, 2]);
+    let view = make_column_view(numbers);
+    let separator = make_string_scalar(",");
+    let mut out: cudf_sys::cudf_column_handle = ptr::null_mut();
+    let (_stream, _mr, exec) = strict_exec_owners();
+
+    let joined = unsafe { cudf_sys::cudf_lists_join_strings_ex(view, separator, &mut out, &exec) };
+    assert_eq!(joined, cudf_sys::CUDF_ERROR_INVALID_OPERATION);
+    assert!(out.is_null());
+    let retained = unsafe { cudf_sys::cudf_lists_retain_ex(view, view, &mut out, &exec) };
+    assert_eq!(retained, cudf_sys::CUDF_ERROR_INVALID_OPERATION);
+    assert!(out.is_null());
+    let without_options = unsafe { cudf_sys::cudf_lists_retain_ex(view, view, &mut out, ptr::null()) };
+    assert_ne!(without_options, cudf_sys::CUDF_SUCCESS);
+
+    unsafe {
+        cudf_sys::cudf_scalar_destroy(separator);
+        cudf_sys::cudf_column_view_destroy(view);
+        cudf_sys::cudf_column_destroy(numbers);
+    }
+}
+
 fn test_groupby_invalid_keys_null_policy_rejected() {
     let key_col = make_i32_column(&[1, 1, 2]);
     let val_col = make_i32_column(&[10, 20, 30]);
@@ -331,6 +354,7 @@ fn groupby_cases() {
         ),
         ("test_groupby_aggregation_count_mismatch_rejected", test_groupby_aggregation_count_mismatch_rejected),
         ("test_groupby_negative_num_requests_rejected", test_groupby_negative_num_requests_rejected),
+        ("test_list_operations_reject_other_column_types", test_list_operations_reject_other_column_types),
         ("test_groupby_invalid_keys_null_policy_rejected", test_groupby_invalid_keys_null_policy_rejected),
         (
             "test_aggregation_create_count_invalid_null_policy_rejected",

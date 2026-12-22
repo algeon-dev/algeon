@@ -672,10 +672,13 @@ fn push_contract_value(output: &mut String, key: &str, value: &str) {
 /// source expression under different aliases compare equal.
 pub(super) fn aggregate_expr_signature(plan: &QueryPlan, input: NodeId, expr: &AggregateExpr) -> String {
     format!(
-        "fn={};distinct={};arg={};filter={};alias={}",
+        "fn={};distinct={};arg={};parameter={};filter={};alias={}",
         aggregate_function_signature(expr.function),
         expr.distinct,
         aggregate_input_expr_signature(plan, input, &expr.expr),
+        expr.parameter
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |parameter| Expr::literal(parameter.clone()).to_string()),
         expr.filter
             .as_ref()
             .map_or_else(|| "none".to_string(), |filter| aggregate_input_expr_signature(plan, input, filter)),
@@ -744,6 +747,14 @@ fn canonicalize_aggregate_input_expr(plan: &QueryPlan, input: NodeId, expr: &Exp
         Expr::EndsWith { expr, suffix } => {
             Expr::ends_with(canonicalize_aggregate_input_expr(plan, input, expr), suffix.clone())
         },
+        Expr::StringFunction { function, expr, output_type } => Expr::string_function(
+            function.clone(),
+            canonicalize_aggregate_input_expr(plan, input, expr),
+            output_type.clone(),
+        ),
+        Expr::ListFunction { function, expr, output_type } => {
+            Expr::list_function(*function, canonicalize_aggregate_input_expr(plan, input, expr), output_type.clone())
+        },
         Expr::StringLength { expr, unit, output_type } => Expr::StringLength {
             expr: Box::new(canonicalize_aggregate_input_expr(plan, input, expr)),
             unit: *unit,
@@ -755,6 +766,11 @@ fn canonicalize_aggregate_input_expr(plan: &QueryPlan, input: NodeId, expr: &Exp
             replacement: replacement.clone(),
             output_type: output_type.clone(),
         },
+        Expr::Extremum { kind, exprs, output_type } => Expr::extremum(
+            *kind,
+            exprs.iter().map(|expr| canonicalize_aggregate_input_expr(plan, input, expr)).collect(),
+            output_type.clone(),
+        ),
         Expr::Concat(exprs) => {
             Expr::Concat(exprs.iter().map(|expr| canonicalize_aggregate_input_expr(plan, input, expr)).collect())
         },
@@ -827,6 +843,7 @@ fn canonicalize_aggregate_input_column(plan: &QueryPlan, input: NodeId, column: 
         | PlanNode::Aggregate(_)
         | PlanNode::Window(_)
         | PlanNode::Union(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)
@@ -850,6 +867,7 @@ fn aggregate_alias_canonicalization_input_is_rowset_preserving(plan: &QueryPlan,
         | PlanNode::Aggregate(_)
         | PlanNode::Window(_)
         | PlanNode::Union(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)

@@ -17,7 +17,12 @@ use arrow::{
 };
 use datafusion::{
     common::{DataFusionError, ScalarValue},
-    physical_expr::expressions::{LikeExpr, col, lit},
+    config::ConfigOptions,
+    functions::unicode,
+    physical_expr::{
+        PhysicalExpr, ScalarFunctionExpr,
+        expressions::{LikeExpr, col, lit},
+    },
     physical_plan::{ExecutionPlan, filter::FilterExec},
     prelude::{ParquetReadOptions, SessionConfig, SessionContext},
 };
@@ -137,7 +142,14 @@ pub(super) fn ilike_filter_over_scan_with_pattern(
     pattern: String,
 ) -> Arc<dyn ExecutionPlan> {
     let schema = scan.schema();
-    let predicate =
-        Arc::new(LikeExpr::new(false, true, col("label", &schema).unwrap(), lit(ScalarValue::Utf8View(Some(pattern)))));
+    // `reverse` has no native expression, and applying it twice leaves every label unchanged.
+    let mut label = col("label", &schema).unwrap();
+    for _ in 0..2 {
+        label = Arc::new(
+            ScalarFunctionExpr::try_new(unicode::reverse(), vec![label], &schema, Arc::new(ConfigOptions::new()))
+                .unwrap(),
+        ) as Arc<dyn PhysicalExpr>;
+    }
+    let predicate = Arc::new(LikeExpr::new(false, true, label, lit(ScalarValue::Utf8View(Some(pattern)))));
     Arc::new(FilterExec::try_new(predicate, scan).unwrap())
 }

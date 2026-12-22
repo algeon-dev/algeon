@@ -86,7 +86,7 @@ async fn native_datafusion_exec_unsupported_sql_retains_datafusion_baseline_befo
     let path = dir.join("input.parquet");
     write_row_group_pruning_parquet_file(&path);
 
-    let plan = native_datafusion_sql_plan(&path, SQL_UNSUPPORTED_APPROX_DISTINCT_QUERY).await;
+    let plan = native_datafusion_sql_plan(&path, SQL_UNSUPPORTED_AGGREGATE_QUERY).await;
 
     assert_ne!(below_native_admission(&plan).name(), "AlgeonNativeExec");
     assert!(below_native_admission(&plan).downcast_ref::<AlgeonNativeExec>().is_none());

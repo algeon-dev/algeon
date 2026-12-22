@@ -768,7 +768,7 @@ mod tests {
         planner::{FinalPlanDisposition, native::final_plan_requirement_error},
     };
 
-    /// Plan validation refuses a cumulative COUNT window, which the engine has
+    /// Plan validation refuses a cumulative MEDIAN window, which the engine has
     /// no scan kernel for. Every operator of the DataFusion candidate lowered,
     /// so the report must not blame the union at its root.
     #[test]
@@ -783,9 +783,9 @@ mod tests {
                     Vec::new(),
                     vec![SortExpr::new(Expr::column("value"), false, false)],
                     vec![WindowFunction::cumulative_aggregate(
-                        AggregateFunction::Count,
+                        AggregateFunction::Median,
                         Expr::column("value"),
-                        Field::new("running_count", DataType::Int64, false),
+                        Field::new("running_median", DataType::Float64, true),
                     )],
                 ),
             )
@@ -797,7 +797,7 @@ mod tests {
         let AdmissionDecision::Rejected(rejection) =
             native_admission_decision(&native_plan, &execution_config).expect("the candidate is decidable")
         else {
-            panic!("a cumulative COUNT window is refused by plan validation");
+            panic!("a cumulative MEDIAN window is refused by plan validation");
         };
         assert!(rejection.validation_error().is_some());
         let union = UnionExec::try_new(vec![
@@ -864,13 +864,15 @@ mod tests {
             &execution_config,
         )
         .unwrap();
-        let [CandidateOutcome::NotSupported { capability_reason, .. }] = attempt.report.outcomes() else {
+        let [CandidateOutcome::NotSupported { capability_reason, detail, .. }] = attempt.report.outcomes() else {
             panic!("the candidate is not supported: {:?}", attempt.report.outcomes());
         };
 
         let error =
             final_plan_requirement_error(plan.as_ref(), FinalPlanDisposition::DataFusion, Some(&attempt.report));
 
+        let blocking = detail.blocking().expect("the refusal names a subject");
+        assert!(blocking.text().contains("`regexp_replace_replacement_must_not_be_empty`"), "{}", blocking.text());
         assert_eq!(error.fact_value("reason"), Some(capability_reason.code()));
         assert_eq!(error.fact_value("rule"), Some("regexp_replace_replacement_must_not_be_empty"));
         assert_eq!(error.fact_value("fact_collision_keys"), None);

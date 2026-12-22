@@ -227,6 +227,9 @@ pub(in crate::exec) fn walk_join_residual_columns(
         | Expr::LTrim { .. }
         | Expr::RTrim { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
+        | Expr::Extremum { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Extract { .. } => Err(QueryError::new(
             QueryErrorCode::UnsupportedExpression,
@@ -429,8 +432,11 @@ fn lower_join_ast_expr(
         | Expr::StartsWith { .. }
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }
@@ -630,6 +636,8 @@ fn expr_contains_interval_literal(expr: &Expr) -> bool {
         | Expr::StartsWith { expr, .. }
         | Expr::EndsWith { expr, .. }
         | Expr::StringLength { expr, .. }
+        | Expr::StringFunction { expr, .. }
+        | Expr::ListFunction { expr, .. }
         | Expr::RegexpReplace { expr, .. }
         | Expr::Extract { expr, .. }
         | Expr::DateTrunc { expr, .. }
@@ -642,7 +650,7 @@ fn expr_contains_interval_literal(expr: &Expr) -> bool {
         Expr::Binary { left, right, .. } => {
             expr_contains_interval_literal(left) || expr_contains_interval_literal(right)
         },
-        Expr::Concat(exprs) => exprs.iter().any(expr_contains_interval_literal),
+        Expr::Concat(exprs) | Expr::Extremum { exprs, .. } => exprs.iter().any(expr_contains_interval_literal),
         Expr::IsDistinctFrom { left, right } | Expr::IsNotDistinctFrom { left, right } => {
             expr_contains_interval_literal(left) || expr_contains_interval_literal(right)
         },

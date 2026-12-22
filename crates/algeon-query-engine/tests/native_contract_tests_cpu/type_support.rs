@@ -43,8 +43,8 @@ fn t_type_policy_cases() {
             decimal32_and_decimal64_type_support_policy_rejects_invalid_arrow_decimals,
         ),
         (
-            "type_support::timestamp_with_timezone_type_support_policy_is_carry_only",
-            timestamp_with_timezone_type_support_policy_is_carry_only,
+            "type_support::timestamp_with_timezone_casts_keep_the_utc_instant",
+            timestamp_with_timezone_casts_keep_the_utc_instant,
         ),
         (
             "type_support::temporal_type_support_policy_accepts_date64_and_time_types",
@@ -109,22 +109,40 @@ fn decimal32_and_decimal64_type_support_policy_rejects_invalid_arrow_decimals() 
     assert!(cudf_dtype_from_arrow_type(&invalid_decimal64_scale).is_err());
 }
 
-fn timestamp_with_timezone_type_support_policy_is_carry_only() {
-    let timestamp_tz = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+fn timestamp_with_timezone_casts_keep_the_utc_instant() {
+    let zoned = |unit, zone: &str| DataType::Timestamp(unit, Some(zone.into()));
+    let timestamp_tz = zoned(TimeUnit::Microsecond, "UTC");
+    let supported = |source: &DataType, target: &DataType| is_supported_arrow_cast(source, target, rapids_backend());
 
     assert!(is_supported_arrow_type(&timestamp_tz));
     assert_eq!(cudf_dtype_from_arrow_type(&timestamp_tz).ok(), Some(CudfDataType::new(TypeId::TimestampMicroseconds)));
     assert!(is_supported_arrow_implicit_cast(&timestamp_tz, &timestamp_tz, rapids_backend()));
-    assert!(!is_supported_arrow_cast(
-        &DataType::Timestamp(TimeUnit::Microsecond, None),
-        &timestamp_tz,
-        rapids_backend()
-    ));
-    assert!(!is_supported_arrow_cast(
-        &timestamp_tz,
-        &DataType::Timestamp(TimeUnit::Microsecond, None),
-        rapids_backend()
-    ));
+
+    let units = [TimeUnit::Second, TimeUnit::Millisecond, TimeUnit::Microsecond, TimeUnit::Nanosecond];
+    for unit in units {
+        // The stored count is already a UTC instant, whatever the source zone.
+        for source in [zoned(unit, "UTC"), zoned(unit, "America/New_York")] {
+            for target_unit in units {
+                for target in [
+                    DataType::Timestamp(target_unit, None),
+                    zoned(target_unit, "UTC"),
+                    zoned(target_unit, "America/New_York"),
+                ] {
+                    assert!(supported(&source, &target), "{source:?} -> {target:?}");
+                }
+            }
+            for target in [DataType::Int64, DataType::Date32, DataType::Utf8] {
+                assert!(!supported(&source, &target), "{source:?} -> {target:?}");
+            }
+        }
+        // Wall clock time equals the instant only in a UTC target.
+        let wall_clock = DataType::Timestamp(unit, None);
+        for zone in ["UTC", "+00:00"] {
+            assert!(supported(&wall_clock, &zoned(unit, zone)), "{wall_clock:?} -> {zone}");
+        }
+        assert!(!supported(&wall_clock, &zoned(unit, "America/New_York")), "{wall_clock:?}");
+        assert!(!supported(&DataType::Date32, &zoned(unit, "UTC")), "Date32 -> {unit:?}");
+    }
 }
 
 fn temporal_type_support_policy_accepts_date64_and_time_types() {
@@ -808,6 +826,28 @@ fn range_checked_integral_cast_support_is_explicit_and_not_implicit() {
 }
 
 #[test]
+fn string_date_and_boolean_casts_are_explicit() {
+    let backend = rapids_backend();
+    let timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+    let zoned = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+    for text in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+        for temporal in [&DataType::Date32, &timestamp] {
+            assert!(is_supported_arrow_cast(&text, temporal, backend), "{text:?} -> {temporal:?}");
+            assert!(is_supported_arrow_cast(temporal, &text, backend), "{temporal:?} -> {text:?}");
+            assert!(!is_supported_arrow_implicit_cast(&text, temporal, backend), "{text:?} -> {temporal:?}");
+            assert!(!is_supported_arrow_implicit_cast(temporal, &text, backend), "{temporal:?} -> {text:?}");
+        }
+        assert!(!is_supported_arrow_cast(&text, &zoned, backend), "{text:?} -> {zoned:?}");
+        assert!(!is_supported_arrow_cast(&zoned, &text, backend), "{zoned:?} -> {text:?}");
+    }
+    for number in [DataType::Int8, DataType::UInt64, DataType::Float32, DataType::Float64] {
+        assert!(is_supported_arrow_cast(&DataType::Boolean, &number, backend), "Boolean -> {number:?}");
+        assert!(!is_supported_arrow_implicit_cast(&DataType::Boolean, &number, backend), "Boolean -> {number:?}");
+    }
+    assert!(!is_supported_arrow_cast(&DataType::Boolean, &DataType::Decimal128(10, 0), backend));
+}
+
+#[test]
 fn temporal_count_casts_to_int64_are_explicit_and_cannot_fail() {
     use query_planning::datatypes::{cast_can_fail_at_runtime, is_supported_ast_cast};
 
@@ -819,10 +859,11 @@ fn temporal_count_casts_to_int64_are_explicit_and_cannot_fail() {
             assert!(!cast_can_fail_at_runtime(&source, &DataType::Int64), "{source:?}");
             // The cuDF AST casts only numeric and decimal values.
             assert!(!is_supported_ast_cast(&source, &DataType::Int64, rapids_backend()), "{source:?}");
-            for target in [DataType::Int32, DataType::UInt64, DataType::Float64, DataType::Utf8, DataType::Boolean] {
+            for target in [DataType::Int32, DataType::UInt64, DataType::Float64, DataType::Boolean] {
                 assert!(!is_supported_arrow_cast(&source, &target, rapids_backend()), "{source:?} -> {target:?}");
             }
         }
+        assert!(!is_supported_arrow_cast(&DataType::Duration(unit), &DataType::Utf8, rapids_backend()));
         let zoned = DataType::Timestamp(unit, Some("UTC".into()));
         assert!(!is_supported_arrow_cast(&zoned, &DataType::Int64, rapids_backend()), "{zoned:?}");
     }
@@ -853,10 +894,16 @@ fn casts_that_can_fail_at_runtime_exclude_widening_and_identity() {
         // A finer unit multiplies the stored count, which can leave Int64.
         (DataType::Timestamp(TimeUnit::Second, None), DataType::Timestamp(TimeUnit::Millisecond, None)),
         (DataType::Timestamp(TimeUnit::Millisecond, None), DataType::Timestamp(TimeUnit::Nanosecond, None)),
+        (DataType::Timestamp(TimeUnit::Second, Some("UTC".into())), DataType::Timestamp(TimeUnit::Nanosecond, None)),
         (DataType::Duration(TimeUnit::Second), DataType::Duration(TimeUnit::Nanosecond)),
         (DataType::Duration(TimeUnit::Microsecond), DataType::Duration(TimeUnit::Nanosecond)),
         (DataType::Date32, DataType::Timestamp(TimeUnit::Microsecond, None)),
         (DataType::Date32, DataType::Timestamp(TimeUnit::Nanosecond, None)),
+        (DataType::Utf8View, DataType::Date32),
+        (DataType::Utf8, DataType::Timestamp(TimeUnit::Second, None)),
+        // Years beyond 262142 have no text form.
+        (DataType::Date32, DataType::Utf8),
+        (DataType::Timestamp(TimeUnit::Microsecond, None), DataType::Utf8),
     ] {
         assert!(cast_can_fail_at_runtime(&source, &target), "{source:?} -> {target:?}");
     }
@@ -879,6 +926,8 @@ fn casts_that_can_fail_at_runtime_exclude_widening_and_identity() {
         (DataType::Duration(TimeUnit::Nanosecond), DataType::Duration(TimeUnit::Second)),
         (DataType::Date32, DataType::Timestamp(TimeUnit::Second, None)),
         (DataType::Date32, DataType::Timestamp(TimeUnit::Millisecond, None)),
+        (DataType::Timestamp(TimeUnit::Nanosecond, None), DataType::Utf8),
+        (DataType::Boolean, DataType::Int8),
     ] {
         assert!(!cast_can_fail_at_runtime(&source, &target), "{source:?} -> {target:?}");
     }

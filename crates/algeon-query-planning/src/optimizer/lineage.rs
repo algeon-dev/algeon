@@ -195,6 +195,7 @@ pub(super) fn lineages_for_column(
             .map(mark_shared)
             .collect(),
         PlanNode::Window(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)
@@ -287,6 +288,7 @@ pub(super) fn producer_input_is_direct_aggregate_keyset_alias(
         | PlanNode::Limit(_)
         | PlanNode::Join(_)
         | PlanNode::Union(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)
@@ -419,6 +421,7 @@ fn local_parquet_lineages_for_column(
         PlanNode::Aggregate(_)
         | PlanNode::Limit(_)
         | PlanNode::Window(_)
+        | PlanNode::Unnest(_)
         | PlanNode::EdgeNormalize(_)
         | PlanNode::GraphAlgorithm(_)
         | PlanNode::VectorAlgorithm(_)
@@ -511,6 +514,12 @@ pub(super) fn substitute_unqualified_columns(expr: Expr, map: &dyn Fn(&str) -> O
         },
         Expr::StartsWith { expr, prefix } => Expr::starts_with(substitute_unqualified_columns(*expr, map), prefix),
         Expr::EndsWith { expr, suffix } => Expr::ends_with(substitute_unqualified_columns(*expr, map), suffix),
+        Expr::StringFunction { function, expr, output_type } => {
+            Expr::string_function(function, substitute_unqualified_columns(*expr, map), output_type)
+        },
+        Expr::ListFunction { function, expr, output_type } => {
+            Expr::list_function(function, substitute_unqualified_columns(*expr, map), output_type)
+        },
         Expr::StringLength { expr, unit, output_type } => {
             Expr::StringLength { expr: Box::new(substitute_unqualified_columns(*expr, map)), unit, output_type }
         },
@@ -520,6 +529,11 @@ pub(super) fn substitute_unqualified_columns(expr: Expr, map: &dyn Fn(&str) -> O
             replacement,
             output_type,
         },
+        Expr::Extremum { kind, exprs, output_type } => Expr::extremum(
+            kind,
+            exprs.into_iter().map(|expr| substitute_unqualified_columns(expr, map)).collect(),
+            output_type,
+        ),
         Expr::Concat(parts) => {
             Expr::Concat(parts.into_iter().map(|part| substitute_unqualified_columns(part, map)).collect())
         },

@@ -120,8 +120,8 @@ impl CompiledGpuTaskExecutor<'_> {
     /// A deferred source read the contract does not let consumers take as is
     /// is read once here into one resident frame, and a lazy stream that
     /// several consumers share immutably is collected once into its chunks.
-    /// Neither leaves a consumer to replay the producer. A unary task's frame
-    /// stream for a frame resource is pulled and concatenated in stream order;
+    /// Neither leaves a consumer to replay the producer. The frame stream
+    /// of a unary or unnest task for a frame resource is pulled and concatenated in stream order;
     /// a frame stream from any other task for a frame resource breaks the
     /// contract.
     pub(super) fn settle_task_output(
@@ -162,7 +162,8 @@ impl CompiledGpuTaskExecutor<'_> {
                 prefetch.finish(&mut self.execution).map(CompiledGpuResource::new)
             },
             CompiledGpuResourcePayload::ResidentFrameStream(stream)
-                if form == ResidentDataForm::Frame && task.kind() == PipelineTaskKind::Unary =>
+                if form == ResidentDataForm::Frame
+                    && matches!(task.kind(), PipelineTaskKind::Unary | PipelineTaskKind::Unnest) =>
             {
                 let node_id = plan_node(task)?;
                 self.settle_unary_frame_stream(node_id, stream).map(CompiledGpuResource::new)
@@ -185,7 +186,7 @@ impl CompiledGpuTaskExecutor<'_> {
         }
     }
 
-    /// Pulls every frame of a unary task's output stream and concatenates them in stream order.
+    /// Pulls every frame of a unary or unnest task's output stream and concatenates them in stream order.
     /// The pulled frames stay until the concatenation succeeds, so a rejected concatenation runs
     /// again as one step.
     fn settle_unary_frame_stream(

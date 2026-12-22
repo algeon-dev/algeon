@@ -93,6 +93,9 @@ fn collect_source_diagnostics_for_input(
             collect_source_diagnostics_for_input(&join.left, None, source_reads, diagnostics);
             collect_source_diagnostics_for_input(&join.right, None, source_reads, diagnostics);
         },
+        NormalizedNativeInput::Unnest(unnest) => {
+            collect_source_diagnostics_for_input(&unnest.input, None, source_reads, diagnostics);
+        },
         NormalizedNativeInput::Union(union) => {
             for input in &union.inputs {
                 collect_source_diagnostics_for_input(input, None, source_reads, diagnostics);
@@ -239,7 +242,7 @@ pub(in crate::native) fn local_parquet_source_diagnostics(
     };
 
     let mut rejected_features = Vec::new();
-    if physical_schema == Err(CapabilityReason::NativeSourceRemoteFooterUnavailable) {
+    if matches!(physical_schema, Err(CapabilityReason::NativeSourceRemoteFooterUnavailable)) {
         rejected_features.push(NativeRejectedSourceFeature::RemoteFooterUnavailable);
     }
     if !native_parquet_object_store_scan_is_supported(file_scan) {

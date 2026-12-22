@@ -257,6 +257,81 @@ cudf_status_t cudf_strings_from_integers_ex(cudf_column_view_handle input,
                                             cudf_column_handle* out,
                                             cudf_exec_options_t const* options);
 
+/// Element-wise regex search. Returns a BOOL8 column that is true where the
+/// pattern matches anywhere in the string.
+///
+/// `pattern` is a borrowed host byte range in libcudf's regex syntax, compiled
+/// without flags. A null pointer is accepted only when `pattern_len` is zero.
+/// On success, synchronizes the selected stream before returning so borrowed
+/// `pattern` host memory is no longer in use.
+/// `options` must name an explicit valid device and non-NULL stream/MR.
+/// `options->mr` must outlive the returned column.
+cudf_status_t cudf_strings_contains_re_ex(cudf_column_view_handle input,
+                                          char const* pattern,
+                                          int32_t pattern_len,
+                                          cudf_column_handle* out,
+                                          cudf_exec_options_t const* options);
+
+/// Replaces every occurrence of a literal substring. Returns STRING column.
+/// `target` and `replacement` are string scalars, and `target` must not be
+/// empty.
+/// `options` must name an explicit valid device and non-NULL stream/MR.
+/// `options->mr` must outlive the returned column.
+cudf_status_t cudf_strings_replace_ex(cudf_column_view_handle input,
+                                      cudf_scalar_handle target,
+                                      cudf_scalar_handle replacement,
+                                      cudf_column_handle* out,
+                                      cudf_exec_options_t const* options);
+
+/// Splits each string on a literal delimiter and returns the field at the
+/// zero-based `index`, or an empty string where the string has fewer fields.
+/// Null rows stay null. `delimiter` must not be empty and `index` must not be
+/// negative.
+/// `options` must name an explicit valid device and non-NULL stream/MR.
+/// `options->mr` must outlive the returned column.
+cudf_status_t cudf_strings_split_part_ex(cudf_column_view_handle input,
+                                         cudf_scalar_handle delimiter,
+                                         int32_t index,
+                                         cudf_column_handle* out,
+                                         cudf_exec_options_t const* options);
+
+/// Zero-based character position of the first occurrence of `target`, or -1.
+/// Returns INT32 column.
+/// `options` must name an explicit valid device and non-NULL stream/MR.
+/// `options->mr` must outlive the returned column.
+cudf_status_t cudf_strings_find_ex(cudf_column_view_handle input,
+                                   cudf_scalar_handle target,
+                                   cudf_column_handle* out,
+                                   cudf_exec_options_t const* options);
+
+/// Parses dates or timestamps with the grammar of Arrow's string casts.
+///
+/// `output_type` is a timestamp type; TIMESTAMP_DAYS reads a date. A UTC offset
+/// is applied, and a zone name other than UTC or GMT does not parse. Null rows
+/// stay null. When a valid row does not parse or its value does not fit
+/// `output_type`, returns no column and writes the first such row to
+/// `out_invalid_row`, which is -1 otherwise.
+/// `options` must name an explicit valid device and non-NULL stream/MR.
+/// `options->mr` must outlive the returned column.
+cudf_status_t cudf_strings_to_temporal_ex(cudf_column_view_handle input,
+                                          cudf_data_type_handle output_type,
+                                          cudf_column_handle* out,
+                                          int32_t* out_invalid_row,
+                                          cudf_exec_options_t const* options);
+
+/// Formats a timestamp column as Arrow's string casts do: `YYYY-MM-DD` for
+/// TIMESTAMP_DAYS, and `YYYY-MM-DDTHH:MM:SS` with three, six or nine fraction
+/// digits when the fraction is not zero for the other types. A year outside 0
+/// to 9999 carries its sign. Null rows stay null. When a valid row is outside
+/// the years -262143 to 262142, returns no column and writes the first such row
+/// to `out_invalid_row`, which is -1 otherwise.
+/// `options` must name an explicit valid device and non-NULL stream/MR.
+/// `options->mr` must outlive the returned column.
+cudf_status_t cudf_strings_from_temporal_ex(cudf_column_view_handle input,
+                                            cudf_column_handle* out,
+                                            int32_t* out_invalid_row,
+                                            cudf_exec_options_t const* options);
+
 #ifdef __cplusplus
 }
 #endif

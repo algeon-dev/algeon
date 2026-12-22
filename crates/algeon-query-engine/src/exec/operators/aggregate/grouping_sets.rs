@@ -536,6 +536,8 @@ fn empty_grand_total_grouping_set_frame(
             | GroupByAgg::Max
             | GroupByAgg::Mean
             | GroupByAgg::Median
+            | GroupByAgg::Quantile { .. }
+            | GroupByAgg::CollectList { .. }
             | GroupByAgg::Std { .. }
             | GroupByAgg::Variance { .. } => empty_grouping_set_null_series_with_type(
                 context,

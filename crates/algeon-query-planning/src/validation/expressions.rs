@@ -19,15 +19,15 @@ use super::{
     BinaryOp, Expr, LiteralValue, QueryError, QueryErrorCode, Result,
     types::{
         is_decimal_type, is_integral_type, require_arithmetic_type, require_boolean, require_comparable_types,
-        require_compatible_types, require_date_or_timestamp, require_integral_type, require_remainder_type,
-        require_scalar_operator_value, require_string, require_timestamp, require_timestamp_preserving_output,
-        temporal_duration_binary_output_type,
+        require_compatible_types, require_date_or_timestamp, require_integral_type, require_list_element_type,
+        require_remainder_type, require_scalar_operator_value, require_string, require_timestamp,
+        require_timestamp_preserving_output, temporal_duration_binary_output_type,
     },
 };
 use crate::{
     backend::AnalysisContext,
     datatypes::is_supported_arrow_cast,
-    expr::{CaseWhen, DatePart, UnaryMathOp},
+    expr::{CaseWhen, DatePart, ListFunction, StringFunction, UnaryMathOp},
     plan::ProjectionOutput,
 };
 
@@ -89,6 +89,23 @@ pub(crate) fn validate_expr(
             let data_type = validate_expr(expr, input_schema, available_columns, ctx)?;
             require_string(&data_type, "string length input")?;
             require_integral_type(output_type, "string length output")?;
+            Ok(output_type.clone())
+        },
+        Expr::StringFunction { function, expr, output_type } => {
+            let data_type = validate_expr(expr, input_schema, available_columns, ctx)?;
+            validate_string_function_types(function, &data_type, output_type)?;
+            Ok(output_type.clone())
+        },
+        Expr::ListFunction { function, expr, output_type } => {
+            let data_type = validate_expr(expr, input_schema, available_columns, ctx)?;
+            validate_list_function_types(function, &data_type, output_type)?;
+            Ok(output_type.clone())
+        },
+        Expr::Extremum { exprs, output_type, .. } => {
+            for expr in exprs {
+                let data_type = validate_expr(expr, input_schema, available_columns, ctx)?;
+                validate_extremum_types(&data_type, output_type)?;
+            }
             Ok(output_type.clone())
         },
         Expr::RegexpReplace { expr, output_type, .. } => {
@@ -177,6 +194,65 @@ pub(crate) fn validate_expr(
         },
         Expr::Alias { expr, .. } => validate_expr(expr, input_schema, available_columns, ctx),
     }
+}
+
+/// A string function reads a string and declares the type its SQL form has.
+pub(super) fn validate_string_function_types(
+    function: &StringFunction,
+    input_type: &ArrowDataType,
+    output_type: &ArrowDataType,
+) -> Result<()> {
+    require_string(input_type, "string function input")?;
+    match function {
+        StringFunction::RegexpMatch { .. } => require_boolean(output_type, "regular expression match output"),
+        StringFunction::Position { .. } => require_integral_type(output_type, "string position output"),
+        StringFunction::Replace { .. }
+        | StringFunction::SplitPart { .. }
+        | StringFunction::Left { .. }
+        | StringFunction::Right { .. } => require_string(output_type, "string function output"),
+    }
+}
+
+/// A list function reads a carried list. Element access declares the list's
+/// element type, where any two string representations count as one.
+pub(super) fn validate_list_function_types(
+    function: &ListFunction,
+    input_type: &ArrowDataType,
+    output_type: &ArrowDataType,
+) -> Result<()> {
+    let element_type = require_list_element_type(input_type, "list function input")?;
+    match function {
+        ListFunction::Length => require_integral_type(output_type, "list length output"),
+        ListFunction::Element { .. }
+            if element_type == output_type
+                || (is_string_arrow_type(element_type) && is_string_arrow_type(output_type)) =>
+        {
+            Ok(())
+        },
+        ListFunction::Element { .. } => Err(QueryError::new(
+            QueryErrorCode::UnsupportedType,
+            "query_engine.plan.validate_expr",
+            "native list element access must declare the element type of its list",
+        )
+        .with_fact("element_type", format!("{element_type:?}"))
+        .with_fact("output_type", format!("{output_type:?}"))),
+    }
+}
+
+/// `GREATEST` and `LEAST` compare values of one type, which the frontend casts
+/// every argument to. Any two string representations count as one.
+pub(super) fn validate_extremum_types(input_type: &ArrowDataType, output_type: &ArrowDataType) -> Result<()> {
+    require_comparable_types(input_type, output_type)?;
+    if input_type == output_type || (is_string_arrow_type(input_type) && is_string_arrow_type(output_type)) {
+        return Ok(());
+    }
+    Err(QueryError::new(
+        QueryErrorCode::UnsupportedType,
+        "query_engine.plan.validate_expr",
+        "native GREATEST and LEAST arguments must already have the output type",
+    )
+    .with_fact("input_type", format!("{input_type:?}"))
+    .with_fact("output_type", format!("{output_type:?}")))
 }
 
 /// `TRY_CAST` runs natively only from a string to an integer, the one pair the

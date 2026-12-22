@@ -328,6 +328,24 @@ fn test_infer_string_arithmetic_error() {
     assert_eq!(err.operation(), "binary::infer_binary_output_type");
 }
 
+fn test_null_max_and_min_order_strings_and_skip_nulls() {
+    let left = nullable_series("l", &["b", "é", "x"], &[true, true, false]).unwrap();
+    let right = nullable_series("r", &["a", "z", "y"], &[true, false, true]).unwrap();
+    let df = DataFrame::from_series([("l", left), ("r", right)]).unwrap();
+    let evaluate = |op| {
+        Expr::BinaryOp { lhs: Box::new(col("l")), op, rhs: Box::new(col("r")) }
+            .eval(&df)
+            .unwrap()
+            .to_strings_strict()
+            .unwrap()
+    };
+
+    assert_eq!(evaluate(BinaryOperator::NullMax), ["b", "é", "y"]);
+    assert_eq!(evaluate(BinaryOperator::NullMin), ["a", "é", "y"]);
+    let timestamp = DataType::new(TypeId::TimestampMicroseconds);
+    assert_eq!(infer_dtype(timestamp, timestamp, BinaryOperator::NullMax), timestamp);
+}
+
 fn test_infer_string_int_arithmetic_error() {
     // String + Int arithmetic → error
     let result = binary::infer_binary_output_type(TypeId::String, TypeId::Int32, BinaryOperator::Add);
@@ -1047,6 +1065,10 @@ pub(super) const CASES: &[(&str, fn())] = &[
     (
         "binary_tests::test_infer_mixed_string_numeric_comparison_rejected",
         test_infer_mixed_string_numeric_comparison_rejected,
+    ),
+    (
+        "binary_tests::test_null_max_and_min_order_strings_and_skip_nulls",
+        test_null_max_and_min_order_strings_and_skip_nulls,
     ),
 ];
 

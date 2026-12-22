@@ -19,19 +19,17 @@ use std::{net::SocketAddr, sync::Arc, time::Instant};
 use arrow_flight::flight_service_server::FlightServiceServer;
 use async_trait::async_trait;
 use datafusion::{catalog::SchemaProvider, prelude::SessionContext};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, select_all};
 use query_runtime::runtime::GpuBackendDeviceStartupRecord;
 use tokio::{
     net::TcpListener,
-    signal::{
-        ctrl_c,
-        unix::{SignalKind, signal},
-    },
+    signal::unix::{SignalKind, signal},
     sync::oneshot,
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Server, server::TcpIncoming};
+use tonic_health::pb::health_server::HealthServer;
 
 pub(crate) use crate::{
     attempt, backend, capability, cugraph_sql, cuml_sql, error as adapter_error, gpu_coverage, native_exec,
@@ -43,6 +41,9 @@ use crate::{
         backend::{GpuBackend, GpuDeviceInstallationBounds, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy},
         config::{ConfigSources, non_default_settings},
         cugraph_sql::CUGRAPH_OPERATION_REGISTRY,
+        forced_exit::ExitWatchdog,
+        health::ServerHealth,
+        otlp::MetricsExportTask,
     },
 };
 
@@ -54,16 +55,19 @@ mod coordinator;
 mod diagnostics;
 mod error;
 mod flight;
+mod forced_exit;
+mod health;
 mod io_lifecycle;
 mod observability;
+mod otlp;
 mod session;
 
 pub use auth::{AuthConfig, AuthMode, PasswordHashError, StaticUserConfig, hash_password, verify_password};
 pub use config::{
-    ALGEON_SERVER_CONFIG_FILE_ENV, ALGEON_SERVER_LOG_ENV, ConfigValueSource, CugraphServerConfig, Http2Keepalive,
-    LoadedServerConfig, ServerConfig, ServerIcebergCatalogConfig, ServerIcebergCatalogKind,
-    ServerIcebergGlueCatalogConfig, ServerIcebergRestAuth, ServerIcebergRestCatalogConfig, ServerIcebergSecret,
-    ServerObservabilityConfig,
+    ALGEON_SERVER_CONFIG_FILE_ENV, ALGEON_SERVER_LOG_ENV, ALGEON_SERVER_LOG_FORMAT_ENV, ConfigValueSource,
+    CugraphServerConfig, Http2Keepalive, LoadedServerConfig, ServerConfig, ServerIcebergCatalogConfig,
+    ServerIcebergCatalogKind, ServerIcebergGlueCatalogConfig, ServerIcebergRestAuth, ServerIcebergRestCatalogConfig,
+    ServerIcebergSecret, ServerObservabilityConfig, ServerOtlpConfig,
 };
 pub use error::{
     BLOCKING_KIND_METADATA_KEY, BLOCKING_SUBJECT_METADATA_KEY, ERROR_CODE_METADATA_KEY, ERROR_KIND_METADATA_KEY,
@@ -71,6 +75,7 @@ pub use error::{
     REASON_METADATA_KEY, REQUIRED_OPTION_METADATA_KEY, Result, ServerError, UNSUPPORTED_COLUMN_METADATA_KEY,
     UNSUPPORTED_COLUMN_ROLE_METADATA_KEY, UNSUPPORTED_COLUMN_TYPE_METADATA_KEY,
 };
+pub use otlp::OtlpMetricsExporter;
 pub use session::build_session_context_with_backend;
 
 /// Build the server's bounded query-service backend from a validated config.
@@ -99,7 +104,9 @@ fn backend_build_error(error: adapter_error::Error) -> ServerError {
 /// Flight SQL server shutdown source.
 #[derive(Debug, Clone, Default)]
 pub enum ServerShutdown {
-    /// Install SIGINT/SIGTERM handlers and preserve the standalone server escalation watchdog.
+    /// Drain on SIGINT or SIGTERM. For a process that only runs this server:
+    /// a drain that outlives `observability.shutdown_grace_secs`, or a second
+    /// signal, ends the process without running its `atexit` hooks.
     #[default]
     OsSignals,
     /// Drain when the caller-controlled token is cancelled.
@@ -142,7 +149,8 @@ pub struct FlightSqlServer {
     listen: Listen,
     shutdown: ServerShutdown,
     ctx: Arc<SessionContext>,
-    backend: Option<GpuBackend>,
+    backend: GpuBackend,
+    otlp: Option<ServerOtlpConfig>,
     local_addr: Option<SocketAddr>,
 }
 
@@ -159,7 +167,7 @@ impl FlightSqlServer {
 
     /// Shared backend used by the server, when bounded query-service admission is active.
     pub fn backend(&self) -> Option<&GpuBackend> {
-        self.backend.as_ref()
+        Some(&self.backend)
     }
 
     /// Address of an adopted listener, when the caller pre-bound the socket.
@@ -316,7 +324,7 @@ impl FlightSqlServerBuilder {
             auth_interceptor,
             io_lifecycle,
         )
-        .with_server_config_diagnostics(&effective_config, active_logical_capture_budget_bytes)
+        .with_server_config(&effective_config, active_logical_capture_budget_bytes)
         .with_table_list_refresher(self.table_list_refresher);
         let local_addr = matches!(&listen, Listen::Prebound(_)).then_some(addr);
         Ok(FlightSqlServer {
@@ -326,7 +334,8 @@ impl FlightSqlServerBuilder {
             listen,
             shutdown: self.shutdown,
             ctx,
-            backend: Some(backend),
+            backend,
+            otlp: effective_config.observability.otlp,
             local_addr,
         })
     }
@@ -357,6 +366,9 @@ pub fn init_cuda_device(ordinal: usize) -> Result<()> {
 ///    for `DoGet`.
 /// 3. Let tonic stop accepting new connections and drain existing RPCs; the
 ///    `serve_with_shutdown` future returns once the last RPC finishes.
+///
+/// [`ServerShutdown::OsSignals`] describes the forced exit of a drain that
+/// does not finish.
 pub async fn serve(config: ServerConfig) -> Result<()> {
     FlightSqlServer::builder().config(config).build().await?.serve().await
 }
@@ -462,7 +474,7 @@ fn transport_server(config: &ServerConfig) -> Result<Server> {
 }
 
 async fn serve_built_server(server: FlightSqlServer) -> Result<()> {
-    let FlightSqlServer { service, listen, shutdown, mut transport, tls_enabled, .. } = server;
+    let FlightSqlServer { service, listen, shutdown, mut transport, tls_enabled, backend, otlp, .. } = server;
     let admission = Arc::clone(service.admission());
     let io_lifecycle = Arc::clone(service.io_lifecycle());
     let cancellations = Arc::clone(service.cancellations());
@@ -489,25 +501,35 @@ async fn serve_built_server(server: FlightSqlServer) -> Result<()> {
     };
     tracing::info!(bind_addr = %addr, tls_enabled, "starting Algeon Flight SQL server");
 
+    let health = ServerHealth::new(backend.clone(), shutdown_supervisor.trigger.started.clone());
+    let metrics_export = otlp.as_ref().map(|otlp| MetricsExportTask::start(otlp, backend)).transpose()?;
+
     let (shutdown, watchdog_rx) =
         shutdown_future(shutdown, shutdown_supervisor.trigger(), cancellations, shutdown_token);
 
-    let server_result =
-        transport.add_service(FlightServiceServer::new(service)).serve_with_incoming_shutdown(incoming, shutdown).await;
+    let server_result = transport
+        .add_service(HealthServer::new(health))
+        .add_service(FlightServiceServer::new(service))
+        .serve_with_incoming_shutdown(incoming, shutdown)
+        .await;
 
-    // Abort the watchdog if it was armed. If the serve future returned before
-    // the shutdown future ran (e.g. a bind/listen error), the oneshot sender
-    // was dropped; `recv` returns Err and there is nothing to abort.
-    if let Some(mut watchdog_rx) = watchdog_rx
-        && let Ok(watchdog) = (&mut watchdog_rx).await
-    {
-        watchdog.abort();
-    }
     // The serve future can return before its shutdown future runs (for
     // example, on a transport error). Start the same supervised shutdown path
     // there too; begin is idempotent and preserves the first absolute deadline.
-    shutdown_supervisor.begin_shutdown(Instant::now());
+    let shutdown_plan = shutdown_supervisor.begin_shutdown(Instant::now());
     let shutdown_result = shutdown_supervisor.finish().await;
+    if shutdown_result.is_ok()
+        && let Some(metrics_export) = metrics_export
+    {
+        metrics_export.finish(shutdown_plan.deadline()).await;
+    }
+    // The sender is gone without a value unless a signal started the drain.
+    if let Ok(watchdog) = watchdog_rx.await {
+        match &shutdown_result {
+            Ok(()) => watchdog.disarm(),
+            Err(error) => watchdog.settle_incomplete_drain(error),
+        }
+    }
     server_result.map_err(|error| ServerError::transport_at_addr(addr, error))?;
     shutdown_result?;
 
@@ -673,47 +695,41 @@ fn shutdown_future(
     supervisor: ShutdownSupervisorTrigger,
     cancellations: Arc<cancel::QueryCancellation>,
     shutdown_token: CancellationToken,
-) -> (ShutdownFuture, Option<oneshot::Receiver<JoinHandle<()>>>) {
-    match shutdown {
-        ServerShutdown::OsSignals => {
-            // Hand back the escalation-watchdog handle so it can be aborted once
-            // the server has drained. Without this, a SIGINT received after a
-            // clean shutdown would still trigger the spawned `process::exit`.
-            let (watchdog_tx, watchdog_rx) = oneshot::channel();
-            let shutdown = async move {
-                wait_for_shutdown_signal().await;
-                let shutdown_plan = supervisor.begin_shutdown(Instant::now());
-                let in_flight = cancellations.len();
-                shutdown_token.cancel();
-                tracing::info!(
-                    in_flight,
-                    coordinator_live = shutdown_plan.live_count(),
-                    "received shutdown signal; draining Algeon Flight SQL server"
-                );
-                let watchdog = tokio::spawn(async {
-                    wait_for_shutdown_signal().await;
-                    tracing::warn!("received second shutdown signal during drain; forcing immediate exit");
-                    std::process::exit(130);
-                });
-                let _ = watchdog_tx.send(watchdog);
-            };
-            (Box::pin(shutdown), Some(watchdog_rx))
-        },
-        ServerShutdown::Token(token) => {
-            let shutdown = async move {
+) -> (ShutdownFuture, oneshot::Receiver<ExitWatchdog>) {
+    // Only the signal path sends a watchdog, once the first signal arrives.
+    let (watchdog_tx, watchdog_rx) = oneshot::channel();
+    let shutdown = async move {
+        let (source, force_exit) = match shutdown {
+            ServerShutdown::OsSignals => {
+                shutdown_signal().await;
+                ("signal", true)
+            },
+            ServerShutdown::Token(token) => {
                 token.cancelled().await;
-                let shutdown_plan = supervisor.begin_shutdown(Instant::now());
-                let in_flight = cancellations.len();
-                shutdown_token.cancel();
-                tracing::info!(
-                    in_flight,
-                    coordinator_live = shutdown_plan.live_count(),
-                    "received shutdown token; draining Algeon Flight SQL server"
-                );
-            };
-            (Box::pin(shutdown), None)
-        },
-    }
+                ("token", false)
+            },
+        };
+        let coordinator = Arc::clone(&supervisor.coordinator);
+        let shutdown_plan = supervisor.begin_shutdown(Instant::now());
+        if force_exit {
+            match ExitWatchdog::arm(coordinator, shutdown_plan.deadline()) {
+                Ok(watchdog) => {
+                    let _ = watchdog_tx.send(watchdog);
+                },
+                Err(error) => {
+                    tracing::error!(%error, "failed to start the exit watchdog; a stuck query can block process exit");
+                },
+            }
+        }
+        let in_flight = cancellations.len();
+        shutdown_token.cancel();
+        tracing::info!(
+            in_flight,
+            coordinator_live = shutdown_plan.live_count(),
+            "received shutdown {source}; draining Algeon Flight SQL server"
+        );
+    };
+    (Box::pin(shutdown), watchdog_rx)
 }
 
 fn after_closing_admission<T>(admission: &admission::QueryAdmission, action: impl FnOnce() -> T) -> T {
@@ -1088,26 +1104,23 @@ fn log_auth_mode_snapshot(mode: &AuthMode) {
     }
 }
 
-/// Resolve when the process receives SIGINT or SIGTERM. cudf and cugraph are
-/// Linux-only, so the whole server is Linux-only and this code does not gate on `unix`.
-/// The future also resolves if the signal stream errors out so the server
-/// does not hang holding a broken listener.
-async fn wait_for_shutdown_signal() {
-    let mut sigterm = match signal(SignalKind::terminate()) {
-        Ok(stream) => stream,
-        Err(error) => {
-            tracing::error!(%error, "failed to install SIGTERM handler; relying on SIGINT only");
-            let _ = ctrl_c().await;
-            return;
-        },
-    };
-    tokio::select! {
-        result = ctrl_c() => {
-            if let Err(error) = result {
-                tracing::error!(%error, "ctrl-c listener failed; shutting down");
-            }
+/// Listens for SIGINT and SIGTERM from the time of this call, and resolves when
+/// either arrives. Must be called inside a Tokio runtime. cudf and cugraph are
+/// Linux-only, so the whole server is Linux-only and this code does not gate on
+/// `unix`. The future resolves at once if neither handler could be installed,
+/// so the server does not hang without a way to stop it.
+fn shutdown_signal() -> impl Future<Output = ()> + Send {
+    let mut listeners = Vec::new();
+    for (name, kind) in [("SIGINT", SignalKind::interrupt()), ("SIGTERM", SignalKind::terminate())] {
+        match signal(kind) {
+            Ok(listener) => listeners.push(listener),
+            Err(error) => tracing::error!(%error, signal = name, "failed to install a shutdown signal handler"),
         }
-        _ = sigterm.recv() => {}
+    }
+    async move {
+        if !listeners.is_empty() {
+            select_all(listeners.iter_mut().map(|listener| Box::pin(listener.recv()))).await;
+        }
     }
 }
 

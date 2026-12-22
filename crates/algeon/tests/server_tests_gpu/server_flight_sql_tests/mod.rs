@@ -27,13 +27,14 @@ use algeon::{
 };
 use arrow::{
     array::{
-        Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Float64Array, Int32Array, Int64Array, ListArray,
-        StringArray, StringViewArray, UInt8Array, UInt32Array, UnionArray,
+        Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array,
+        ListArray, StringArray, StringViewArray, TimestampMicrosecondArray, UInt8Array, UInt32Array, UnionArray,
     },
     buffer::{NullBuffer, OffsetBuffer, ScalarBuffer},
-    datatypes::{DataType, Field, Schema, SchemaRef},
+    datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
     ipc::convert,
     record_batch::RecordBatch,
+    util::display::array_value_to_string,
 };
 use arrow_flight::{
     FlightInfo,
@@ -90,8 +91,11 @@ mod ddl;
 mod errors;
 mod explain_gpu;
 mod metadata;
+mod metrics_export;
+mod parameters;
 mod prepared;
 mod query_stats;
+mod shutdown;
 mod smoke;
 mod support;
 mod tickets;

@@ -40,7 +40,7 @@ use crate::{
         graph_result_schema_for_vertex_type,
     },
     prepared::{
-        AvgStateAliases, aggregate_spec_has_avg, aggregate_spec_has_distinct,
+        AvgStateAliases, WholeGroupStateAliases, aggregate_spec_has_avg, aggregate_spec_has_distinct,
         aggregate_spec_has_floating_statistical_aggregate, avg_declared_sum_state_type, avg_division_type,
         lower_column_expr, lower_named_column_expr, lower_sort_spec,
     },
@@ -74,7 +74,9 @@ pub(crate) use join::walk_join_residual_column_sides;
 #[doc(hidden)]
 pub use types::{is_integral_type, is_string_type, is_validity_count_input_type};
 pub(crate) use types::{require_boolean, temporal_duration_binary_output_type};
-use types::{require_scalar_operator_value, require_timezone_free_operator_key, require_validity_count_input};
+use types::{
+    require_list_element_type, require_scalar_operator_key, require_scalar_operator_value, require_validity_count_input,
+};
 
 #[doc(hidden)]
 pub fn projection_schema_mismatch_error(
@@ -168,6 +170,11 @@ impl PlanColumns {
                 | PlanNode::Sort(SortNode { input, .. })
                 | PlanNode::Limit(LimitNode { input, .. }) => {
                     filter_available_columns(&available[input.index()], node.output_schema())
+                },
+                PlanNode::Unnest(unnest) => {
+                    let mut columns = filter_available_columns(&available[unnest.input.index()], node.output_schema());
+                    columns.insert(unnest.output.name().clone());
+                    columns
                 },
                 _ => schema_column_names(node.output_schema()),
             };
@@ -275,7 +282,7 @@ pub(crate) fn check_node(
             let input_available = available_columns(available_columns_by_node, aggregate.input)?;
             for expr in &aggregate.spec.group_exprs {
                 let data_type = validate_expr(expr, input.output_schema(), input_available, ctx)?;
-                require_timezone_free_operator_key(&data_type, "aggregate group key")?;
+                require_scalar_operator_key(&data_type, "aggregate group key")?;
             }
             let mut avg_input_types = Vec::new();
             for expr in &aggregate.spec.aggr_exprs {
@@ -283,7 +290,7 @@ pub(crate) fn check_node(
                 if aggregate_argument_use(&aggregate.spec, expr).reads_only_top_level_validity() {
                     require_validity_count_input(&data_type, "aggregate input")?;
                 } else {
-                    require_timezone_free_operator_key(&data_type, "aggregate input")?;
+                    require_scalar_operator_key(&data_type, "aggregate input")?;
                 }
                 if let Some(filter) = &expr.filter {
                     let filter_type = validate_expr(filter, input.output_schema(), input_available, ctx)?;
@@ -309,19 +316,34 @@ pub(crate) fn check_node(
             let input_available = available_columns(available_columns_by_node, window.input)?;
             for expr in &window.spec.partition_by {
                 let data_type = validate_expr(expr, input.output_schema(), input_available, ctx)?;
-                require_timezone_free_operator_key(&data_type, "window partition key")?;
+                require_scalar_operator_key(&data_type, "window partition key")?;
             }
             for sort_expr in &window.spec.order_by {
                 let data_type = validate_expr(&sort_expr.expr, input.output_schema(), input_available, ctx)?;
-                require_timezone_free_operator_key(&data_type, "window order key")?;
+                require_scalar_operator_key(&data_type, "window order key")?;
             }
             for function in &window.spec.functions {
                 match function {
-                    WindowFunction::Aggregate { expr, .. } => {
+                    WindowFunction::Aggregate { function, expr, output, frame } => {
                         let data_type = validate_expr(expr, input.output_schema(), input_available, ctx)?;
                         require_scalar_operator_value(&data_type, "window aggregate input")?;
+                        if !frame.supports_argument(&data_type) {
+                            return Err(QueryError::new(
+                                QueryErrorCode::UnsupportedType,
+                                "query_engine.window.validate",
+                                "window aggregate input type is unsupported over a bounded frame",
+                            )
+                            .with_fact("alias", output.name())
+                            .with_fact("data_type", format!("{data_type:?}")));
+                        }
+                        if *function == AggregateFunction::Avg {
+                            avg_declared_sum_state_type(&data_type, output.data_type())
+                                .map_err(|error| error.with_fact("alias", output.name()))?;
+                        }
                     },
-                    WindowFunction::Rank { .. } | WindowFunction::RowNumber { .. } => {},
+                    WindowFunction::Rank { .. }
+                    | WindowFunction::DenseRank { .. }
+                    | WindowFunction::RowNumber { .. } => {},
                     WindowFunction::LagLead { expr, .. } => {
                         let data_type = validate_expr(expr, input.output_schema(), input_available, ctx)?;
                         require_scalar_operator_value(&data_type, "window LAG / LEAD input")?;
@@ -344,7 +366,9 @@ pub(crate) fn check_node(
                     WindowFunction::LagLead { expr, .. } => {
                         require_expression_capability(validate_column_expr_capability(expr), expr)?;
                     },
-                    WindowFunction::Rank { .. } | WindowFunction::RowNumber { .. } => {},
+                    WindowFunction::Rank { .. }
+                    | WindowFunction::DenseRank { .. }
+                    | WindowFunction::RowNumber { .. } => {},
                 }
             }
         },
@@ -353,7 +377,7 @@ pub(crate) fn check_node(
             let input_available = available_columns(available_columns_by_node, sort.input)?;
             for sort_expr in &sort.spec.expressions {
                 let data_type = validate_expr(&sort_expr.expr, input.output_schema(), input_available, ctx)?;
-                require_timezone_free_operator_key(&data_type, "sort key")?;
+                require_scalar_operator_key(&data_type, "sort key")?;
             }
             lower_sort_spec(&sort.spec)?;
         },
@@ -380,6 +404,25 @@ pub(crate) fn check_node(
         },
         PlanNode::Union(union) => {
             validate_union_node(union, node.id, plan, available_columns_by_node)?;
+        },
+        PlanNode::Unnest(unnest) => {
+            let input = input_node(plan, unnest.input, node.id)?;
+            let input_available = available_columns(available_columns_by_node, unnest.input)?;
+            let list = Expr::column(&unnest.column);
+            let list_type = validate_expr(&list, input.output_schema(), input_available, ctx)?;
+            let element_type = require_list_element_type(&list_type, "unnest input")?;
+            if unnest.output.data_type() != element_type || !unnest.output.is_nullable() {
+                return Err(QueryError::new(
+                    QueryErrorCode::InvalidPlan,
+                    "query_engine.plan.validate_unnest",
+                    "unnest output field must be nullable and have the element type of its list",
+                )
+                .with_fact("node_id", node.id)
+                .with_fact("column", &unnest.column)
+                .with_fact("element_type", format!("{element_type:?}"))
+                .with_fact("output_type", format!("{:?}", unnest.output.data_type()))
+                .with_fact("output_nullable", unnest.output.is_nullable()));
+            }
         },
         PlanNode::EdgeNormalize(edge_normalize) => {
             let input = input_node(plan, edge_normalize.input, node.id)?;
@@ -441,6 +484,7 @@ fn validate_node_references(
             }
         },
         PlanNode::Sort(sort) => sort.spec.expressions.iter().for_each(|sort_expr| read(0, &sort_expr.expr)),
+        PlanNode::Unnest(unnest) => reads.push((0, unnest.column.clone())),
         PlanNode::Join(join) => {
             for key in &join.spec.keys {
                 reads.push((0, key.left.name().to_string()));
@@ -611,6 +655,7 @@ pub fn plan_node_kind(node: &PlanNode) -> &'static str {
         PlanNode::Limit(_) => "limit",
         PlanNode::Join(_) => "join",
         PlanNode::Union(_) => "union",
+        PlanNode::Unnest(_) => "unnest",
         PlanNode::EdgeNormalize(_) => "edge_normalize",
         PlanNode::GraphAlgorithm(_) => "graph_algorithm",
         PlanNode::VectorAlgorithm(_) => "vector_algorithm",
@@ -1223,11 +1268,9 @@ fn validate_union_node(
 
 /// Frame, ordering and output-type rules of each window function.
 ///
-/// A whole-partition aggregate is accepted only without `ORDER BY`: with one,
-/// SQL's default frame is `RANGE ... UNBOUNDED PRECEDING AND CURRENT ROW`, a
-/// different result that the IR spells as `RowsUnboundedPrecedingToCurrent`.
-/// Rank, row number and LAG / LEAD read positions in window order and so need
-/// an `ORDER BY`.
+/// Every aggregate frame that depends on the current row needs an `ORDER BY`,
+/// and so do rank, dense rank and LAG / LEAD, which read positions in window
+/// order.
 fn validate_window_capability(window: &WindowNode) -> Result<()> {
     if window.spec.functions.is_empty() {
         return Err(QueryError::new(
@@ -1240,40 +1283,46 @@ fn validate_window_capability(window: &WindowNode) -> Result<()> {
         let field = function.output();
         match function {
             WindowFunction::Aggregate { function, frame, .. } => {
-                match frame {
-                    WindowFrame::WholePartition => {
-                        if !window.spec.order_by.is_empty() {
-                            return Err(QueryError::new(
-                                QueryErrorCode::UnsupportedOperator,
-                                "query_engine.window.validate",
-                                "native whole-partition aggregate windows require no ORDER BY",
-                            ));
-                        }
-                    },
-                    WindowFrame::RowsUnboundedPrecedingToCurrent => {
-                        if window.spec.order_by.is_empty() {
-                            return Err(QueryError::new(
-                                QueryErrorCode::UnsupportedOperator,
-                                "query_engine.window.validate",
-                                "native cumulative aggregate windows require ORDER BY",
-                            ));
-                        }
-                        if !matches!(function, AggregateFunction::Sum | AggregateFunction::Min | AggregateFunction::Max)
-                        {
-                            return Err(QueryError::new(
-                                QueryErrorCode::UnsupportedOperator,
-                                "query_engine.window.validate",
-                                "native cumulative aggregate window function is unsupported",
-                            )
-                            .with_fact("function", format!("{function:?}")));
-                        }
-                    },
+                if *frame != WindowFrame::WholePartition {
+                    if window.spec.order_by.is_empty() {
+                        return Err(QueryError::new(
+                            QueryErrorCode::UnsupportedOperator,
+                            "query_engine.window.validate",
+                            "native aggregate windows over an ordered frame require ORDER BY",
+                        ));
+                    }
+                    if !matches!(
+                        function,
+                        AggregateFunction::Sum
+                            | AggregateFunction::Min
+                            | AggregateFunction::Max
+                            | AggregateFunction::Count
+                            | AggregateFunction::Avg
+                    ) {
+                        return Err(QueryError::new(
+                            QueryErrorCode::UnsupportedOperator,
+                            "query_engine.window.validate",
+                            "native aggregate window function is unsupported over an ordered frame",
+                        )
+                        .with_fact("function", format!("{function:?}")));
+                    }
+                }
+                if let WindowFrame::Rows { start, end } = frame
+                    && (start > end || *start <= i32::MIN + 1)
+                {
+                    return Err(QueryError::new(
+                        QueryErrorCode::InvalidPlan,
+                        "query_engine.window.validate",
+                        "window frame start must not exceed its end or the native offset range",
+                    )
+                    .with_fact("start", start)
+                    .with_fact("end", end));
                 }
                 for expr in &window.spec.partition_by {
                     lower_column_expr(expr, "query_engine.window.validate_partition")?;
                 }
             },
-            WindowFunction::Rank { .. } => {
+            WindowFunction::Rank { .. } | WindowFunction::DenseRank { .. } => {
                 if window.spec.order_by.is_empty() {
                     return Err(QueryError::new(
                         QueryErrorCode::UnsupportedOperator,

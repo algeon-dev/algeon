@@ -27,6 +27,7 @@ pub(crate) enum PlanBlocker {
         function: String,
         defect: WindowDefect,
     },
+    Unnest(UnnestDefect),
     /// An ordering the native plan cannot reproduce: the declared output
     /// ordering of the replaced subtree, or the input ordering of a window.
     Ordering {
@@ -63,10 +64,14 @@ pub(crate) enum AggregateDefect {
     /// The filters of the final and partial stages differ.
     Filter,
     ArgumentCount(usize),
+    /// A percentile, delimiter or centroid count that is not a valid constant.
+    Arguments,
+    IgnoreNulls,
     /// The function has no partial-stage native kernel.
     PartialStage,
-    /// `MEDIAN` next to a floating-point statistical aggregate.
-    MedianWithStatistical,
+    /// An aggregate that reads whole groups, such as `MEDIAN`, next to a
+    /// floating-point statistical aggregate.
+    WholeGroupWithStatistical,
     /// The function has no native kernel for grouping sets.
     GroupingSets,
     /// DataFusion reads the aggregate input through more than one partition,
@@ -82,8 +87,10 @@ impl AggregateDefect {
             Self::OrderBy => "order_by",
             Self::Filter => "filter",
             Self::ArgumentCount(_) => "argument_count",
+            Self::Arguments => "arguments",
+            Self::IgnoreNulls => "ignore_nulls",
             Self::PartialStage => "partial_stage",
-            Self::MedianWithStatistical => "median_with_statistical",
+            Self::WholeGroupWithStatistical => "whole_group_with_statistical",
             Self::GroupingSets => "grouping_sets",
             Self::PartitionedInput => "partitioned_input",
         }
@@ -95,6 +102,10 @@ pub(crate) enum WindowDefect {
     UnsupportedFunction,
     MissingOrderBy,
     UnsupportedFrame(Box<WindowFrame>),
+    /// A `FILTER` clause.
+    Filter,
+    /// An `IGNORE NULLS` clause.
+    IgnoreNulls,
     /// An offset or default argument that is not a constant.
     Arguments,
 }
@@ -105,7 +116,35 @@ impl WindowDefect {
             Self::UnsupportedFunction => "unsupported_function",
             Self::MissingOrderBy => "missing_order_by",
             Self::UnsupportedFrame(_) => "unsupported_frame",
+            Self::Filter => "filter",
+            Self::IgnoreNulls => "ignore_nulls",
             Self::Arguments => "arguments",
+        }
+    }
+}
+
+/// Why an `unnest` has no native form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnnestDefect {
+    /// The operator expands this many list columns side by side.
+    SeveralLists(usize),
+    /// A list of lists that one operator expands more than one level.
+    NestedList,
+    StructColumn,
+    /// The type of a list that native execution does not carry.
+    ListType(String),
+    /// A null list gives a row and an empty list gives none.
+    NullListsOnly,
+}
+
+impl UnnestDefect {
+    pub(crate) const fn code(&self) -> &'static str {
+        match self {
+            Self::SeveralLists(_) => "several_lists",
+            Self::NestedList => "nested_list",
+            Self::StructColumn => "struct_column",
+            Self::ListType(_) => "list_type",
+            Self::NullListsOnly => "null_lists_only",
         }
     }
 }
@@ -129,7 +168,7 @@ impl Blocking {
     }
 
     /// Stable machine kind: `operator`, `parent_operator`, `aggregate_function`,
-    /// `distributed_aggregate`, `window_function`, `scalar_function`, `cast`,
+    /// `distributed_aggregate`, `window_function`, `unnest`, `scalar_function`, `cast`,
     /// `binary_operator`, `unary_operator`, `literal`, `expression`,
     /// `column_type`, `ordering`, `source`, or `compiled_contract`.
     pub const fn kind(&self) -> &'static str {
@@ -180,10 +219,15 @@ impl NotSupportedDetail {
         self.admission.as_ref().map(|admission| {
             let reason = admission.reason.as_str();
             let boundary = admission.boundary();
+            let mut fields = vec![("reason", reason.to_string()), ("boundary", boundary.to_string())];
+            // One reason covers many local rules, and only the rule tells the
+            // caller what to change.
+            let rule = admission.facts.get("rule").map_or(reason, String::as_str);
+            fields.extend(admission.facts.get("rule").map(|rule| ("rule", rule.clone())));
             Blocking::new(
                 "compiled_contract",
-                format!("compiled contract rule `{reason}` at the {boundary} boundary"),
-                vec![("reason", reason.to_string()), ("boundary", boundary.to_string())],
+                format!("compiled contract rule `{rule}` at the {boundary} boundary"),
+                fields,
             )
         })
     }
@@ -288,10 +332,16 @@ fn plan_blocking(blocker: &PlanBlocker) -> Blocking {
                 AggregateDefect::ArgumentCount(count) => {
                     format!("aggregate function {function} with {count} arguments")
                 },
+                AggregateDefect::Arguments => {
+                    format!(
+                        "aggregate function {function} with a second or third argument that is not a valid constant"
+                    )
+                },
+                AggregateDefect::IgnoreNulls => format!("aggregate function {function} with IGNORE NULLS"),
                 AggregateDefect::PartialStage => {
                     format!("aggregate function {function} in a partial aggregation stage")
                 },
-                AggregateDefect::MedianWithStatistical => {
+                AggregateDefect::WholeGroupWithStatistical => {
                     format!("aggregate function {function} next to a standard deviation or variance aggregate")
                 },
                 AggregateDefect::GroupingSets => {
@@ -321,11 +371,25 @@ fn plan_blocking(blocker: &PlanBlocker) -> Blocking {
                     fields.push(("frame", frame.to_string()));
                     format!("window function {function} over frame {frame}")
                 },
+                WindowDefect::Filter => format!("window function {function} with a FILTER clause"),
+                WindowDefect::IgnoreNulls => format!("window function {function} with IGNORE NULLS"),
                 WindowDefect::Arguments => {
                     format!("window function {function} with an offset or default that is not a constant")
                 },
             };
             Blocking::new("window_function", text, fields)
+        },
+        PlanBlocker::Unnest(defect) => {
+            let text = match defect {
+                UnnestDefect::SeveralLists(count) => format!("unnest of {count} list columns in one SELECT"),
+                UnnestDefect::NestedList => "unnest of a nested list".to_string(),
+                UnnestDefect::StructColumn => "unnest of a struct column".to_string(),
+                UnnestDefect::ListType(data_type) => format!("unnest of a list with type {data_type}"),
+                UnnestDefect::NullListsOnly => {
+                    "unnest that keeps a row for a null list and drops an empty list".to_string()
+                },
+            };
+            Blocking::new("unnest", text, vec![("defect", defect.code().to_string())])
         },
         PlanBlocker::Ordering { required_by, ordering } => {
             let mut fields = vec![("required_by", (*required_by).to_string())];

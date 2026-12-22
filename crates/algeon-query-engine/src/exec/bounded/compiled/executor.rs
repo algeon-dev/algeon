@@ -58,6 +58,7 @@ mod routing;
 mod source;
 mod terminal;
 mod unary;
+mod unnest;
 mod vector;
 
 /// Whether a failed build-key uniqueness probe may be ignored. The probe only
@@ -311,6 +312,7 @@ impl CompiledTaskExecutor for CompiledGpuTaskExecutor<'_> {
             PipelineTaskKind::FinalSort => self.execute_final_sort_task(task, state),
             PipelineTaskKind::Limit => self.execute_limit_task(task, state),
             PipelineTaskKind::Union => self.execute_union_task(task, state),
+            PipelineTaskKind::Unnest => self.execute_unnest_task(task, state),
             PipelineTaskKind::EdgeNormalize => self.execute_edge_normalize_task(task, state),
             PipelineTaskKind::GraphAlgorithm => self.execute_graph_algorithm_task(task, state),
             PipelineTaskKind::VectorAlgorithm => self.execute_vector_algorithm_task(task, state),

@@ -9,11 +9,11 @@ use futures::StreamExt;
 use super::{
     CapturedError, CoordinatorExecutionTerminal, CoordinatorReportHandoffTerminal, DatafusionAlgeonFlightSqlService,
     DdlStatement, Error, ErrorCode, FailedStatement, Instrument, LogicalPlan, MlForestModelDigest,
-    NO_UPDATED_RECORDS_COUNT, QueryPlanningLease, SessionContext, Status, TableReference, TableType,
-    UpdateStatementKind, adapter_error_status, adapter_error_to_status_and_capture, datafusion_error_to_captured_error,
-    datafusion_error_to_status_and_capture, datafusion_error_to_status_for_operation, forest_model_digests,
-    reject_parameterized_plan, server_shutdown_error, status_with_query_id_and_correlation_id,
-    table_type_to_flight_sql, tracing_correlation_id, verify_forest_model_identity, verify_update_plan,
+    NO_UPDATED_RECORDS_COUNT, QueryPlanningLease, SessionContext, StatementStop, Status, TableReference, TableType,
+    UpdateStatementKind, adapter_error_status, adapter_error_to_status_and_capture,
+    datafusion_error_to_status_and_capture, forest_model_digests, reject_ddl_placeholders,
+    status_with_query_id_and_correlation_id, table_type_to_flight_sql, tracing_correlation_id,
+    verify_forest_model_identity, verify_update_plan,
 };
 use crate::{attempt::AttemptOptions, server::adapter_error::Result as AdapterResult};
 
@@ -27,11 +27,13 @@ impl DatafusionAlgeonFlightSqlService {
         expected_forest_model_digests: Option<Vec<MlForestModelDigest>>,
     ) -> Result<i64, Status> {
         let query_id = planning_lease.key().query_id().to_string();
+        let deadline = self.query_deadline();
         let sql: Arc<str> = sql.into();
         let attempt = match self.admission.begin_attempt(AttemptOptions {
             query_id: Some(query_id.clone()),
             trace_context: correlation_id.clone(),
             observation: planning_lease.observation_config(),
+            deadline,
             ..AttemptOptions::default()
         }) {
             Ok(attempt) => attempt,
@@ -75,6 +77,7 @@ impl DatafusionAlgeonFlightSqlService {
                 CoordinatorReportHandoffTerminal::execution(Arc::clone(&coordinator_terminal)),
             );
         }
+        let stop = StatementStop::new(self.shutdown_token.clone(), self.shutdown_token.clone(), deadline);
         let query_span = Self::query_span(&query_id, correlation_id.as_deref(), "update_statement");
         let _query_enter = query_span.enter();
         tracing::info!(
@@ -113,47 +116,29 @@ impl DatafusionAlgeonFlightSqlService {
                         if let Some(attempt) = attempt.as_ref() {
                             attempt.planning_failed(&error);
                         }
-                        let captured = datafusion_error_to_captured_error(&error, statement_kind.sql_operation(), FailedStatement::Other);
-                        let status = status_with_query_id_and_correlation_id(
-                            datafusion_error_to_status_for_operation(error, statement_kind.sql_operation(), FailedStatement::Other),
-                            &query_id,
-                            correlation_id.as_deref(),
-                        );
+                        let (status, captured) = datafusion_error_to_status_and_capture(error, statement_kind.sql_operation(), FailedStatement::Other);
+                        let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
                         coordinator_terminal.finish_captured("planning", &status, captured);
                         coordinator_terminal.wait_finished().await;
                         return Err(status);
                     },
                 },
-                _ = self.shutdown_token.cancelled() => {
+                error = stop.clone().stopped() => {
                     if let Some(attempt) = attempt.as_ref() {
                         attempt.cancel_before_stream();
                     }
-                    let (status, captured) = adapter_error_to_status_and_capture(server_shutdown_error());
+                    let (status, captured) = adapter_error_to_status_and_capture(error);
                     let status = status_with_query_id_and_correlation_id(
                         status,
                         &query_id,
                         correlation_id.as_deref(),
                     );
                     coordinator_terminal.finish_captured("planning", &status, captured);
-                    coordinator_terminal.wait_finished().await;
+                    // Return without waiting for the attempt report: a libcudf
+                    // call that is still running delays it.
                     return Err(status);
                 },
             };
-            if let Err(error) = reject_parameterized_plan(&plan, statement_kind.sql_operation()) {
-                if let Some(attempt) = attempt.as_ref() {
-                    attempt.planning_failed(&error);
-                }
-                let captured =
-                    datafusion_error_to_captured_error(&error, statement_kind.sql_operation(), FailedStatement::Other);
-                let status = status_with_query_id_and_correlation_id(
-                    datafusion_error_to_status_for_operation(error, statement_kind.sql_operation(), FailedStatement::Other),
-                    &query_id,
-                    correlation_id.as_deref(),
-                );
-                coordinator_terminal.finish_captured("planning", &status, captured);
-                coordinator_terminal.wait_finished().await;
-                return Err(status);
-            }
             if let Some(expected) = &expected_forest_model_digests
                 && let Err(error) =
                     verify_forest_model_identity(expected, &forest_model_digests(&plan), statement_kind.sql_operation())
@@ -171,7 +156,9 @@ impl DatafusionAlgeonFlightSqlService {
                 coordinator_terminal.wait_finished().await;
                 return Err(status);
             }
-            if let Err(error) = verify_update_plan(&plan) {
+            let plan_verdict =
+                self.verify_client_ddl(&plan, statement_kind.sql_operation()).and_then(|()| verify_update_plan(&plan));
+            if let Err(error) = plan_verdict {
                 if let Some(attempt) = attempt.as_ref() {
                     attempt.planning_failed_adapter(&error);
                 }
@@ -185,7 +172,21 @@ impl DatafusionAlgeonFlightSqlService {
                 coordinator_terminal.wait_finished().await;
                 return Err(status);
             }
-            if let Err(error) = verify_ddl_targets(&query_ctx, &plan, statement_kind.sql_operation()).await {
+            if let Err(error) = reject_ddl_placeholders(&plan, statement_kind.sql_operation()) {
+                if let Some(attempt) = attempt.as_ref() {
+                    attempt.planning_failed(&error);
+                }
+                let (status, captured) = datafusion_error_to_status_and_capture(error, statement_kind.sql_operation(), FailedStatement::Other);
+                let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
+                coordinator_terminal.finish_captured("planning", &status, captured);
+                coordinator_terminal.wait_finished().await;
+                return Err(status);
+            }
+            let ddl_targets = tokio::select! {
+                result = verify_ddl_targets(&query_ctx, &plan, statement_kind.sql_operation()) => result,
+                error = stop.clone().stopped() => Err(error),
+            };
+            if let Err(error) = ddl_targets {
                 if let Some(attempt) = attempt.as_ref() {
                     attempt.planning_failed_adapter(&error);
                 }
@@ -208,29 +209,26 @@ impl DatafusionAlgeonFlightSqlService {
                         if let Some(attempt) = attempt.as_ref() {
                             attempt.planning_failed(&error);
                         }
-                        let captured = datafusion_error_to_captured_error(&error, statement_kind.sql_operation(), failed_statement);
-                        let status = status_with_query_id_and_correlation_id(
-                            datafusion_error_to_status_for_operation(error, statement_kind.sql_operation(), failed_statement),
-                            &query_id,
-                            correlation_id.as_deref(),
-                        );
+                        let (status, captured) = datafusion_error_to_status_and_capture(error, statement_kind.sql_operation(), failed_statement);
+                        let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
                         coordinator_terminal.finish_captured("planning", &status, captured);
                         coordinator_terminal.wait_finished().await;
                         return Err(status);
                     },
                 },
-                _ = self.shutdown_token.cancelled() => {
+                error = stop.clone().stopped() => {
                     if let Some(attempt) = attempt.as_ref() {
                         attempt.cancel_before_stream();
                     }
-                    let (status, captured) = adapter_error_to_status_and_capture(server_shutdown_error());
+                    let (status, captured) = adapter_error_to_status_and_capture(error);
                     let status = status_with_query_id_and_correlation_id(
                         status,
                         &query_id,
                         correlation_id.as_deref(),
                     );
                     coordinator_terminal.finish_captured("planning", &status, captured);
-                    coordinator_terminal.wait_finished().await;
+                    // Return without waiting for the attempt report: a libcudf
+                    // call that is still running delays it.
                     return Err(status);
                 },
             };

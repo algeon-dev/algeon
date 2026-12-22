@@ -204,6 +204,25 @@ pub enum Expr {
         /// Declared frontend output type.
         output_type: DataType,
     },
+    /// A string function of one string expression whose other arguments are
+    /// literals. A null input produces null.
+    StringFunction {
+        /// Function applied to each row, with its literal arguments.
+        function: StringFunction,
+        /// String expression the function reads.
+        expr: Box<Expr>,
+        /// Declared frontend output type.
+        output_type: DataType,
+    },
+    /// A function of one list column. A null list produces null.
+    ListFunction {
+        /// Function applied to each list.
+        function: ListFunction,
+        /// List expression the function reads.
+        expr: Box<Expr>,
+        /// Declared frontend output type.
+        output_type: DataType,
+    },
     /// SQL `REGEXP_REPLACE(expr, pattern, replacement)` string expression.
     RegexpReplace {
         /// String expression being transformed.
@@ -220,6 +239,18 @@ pub enum Expr {
     /// Native execution follows DataFusion semantics: null inputs contribute
     /// empty strings and do not produce a null output row.
     Concat(Vec<Expr>),
+    /// SQL `GREATEST(expr, ...)` or `LEAST(expr, ...)` over one type.
+    ///
+    /// Null inputs are skipped, so the result is null only when every input
+    /// is. As in DataFusion, NaN is larger than every other value.
+    Extremum {
+        /// Which end of the order is returned.
+        kind: ExtremumKind,
+        /// Compared expressions. Must not be empty.
+        exprs: Vec<Expr>,
+        /// Type of every input and of the result.
+        output_type: DataType,
+    },
     /// SQL `ABS` over a numeric input.
     Abs(Box<Expr>),
     /// SQL unary arithmetic or math function.
@@ -339,6 +370,8 @@ impl Expr {
             | Self::StartsWith { expr, .. }
             | Self::EndsWith { expr, .. }
             | Self::StringLength { expr, .. }
+            | Self::StringFunction { expr, .. }
+            | Self::ListFunction { expr, .. }
             | Self::RegexpReplace { expr, .. }
             | Self::Abs(expr)
             | Self::UnaryMath { expr, .. }
@@ -349,7 +382,7 @@ impl Expr {
             Self::Binary { left, right, .. }
             | Self::IsDistinctFrom { left, right }
             | Self::IsNotDistinctFrom { left, right } => vec![left.as_ref(), right.as_ref()],
-            Self::Concat(exprs) => exprs.iter().collect(),
+            Self::Concat(exprs) | Self::Extremum { exprs, .. } => exprs.iter().collect(),
             Self::InList { expr, list, .. } => std::iter::once(expr.as_ref()).chain(list).collect(),
             Self::Case { branches, else_expr } => branches
                 .iter()
@@ -380,6 +413,8 @@ impl Expr {
             | Self::StartsWith { expr, .. }
             | Self::EndsWith { expr, .. }
             | Self::StringLength { expr, .. }
+            | Self::StringFunction { expr, .. }
+            | Self::ListFunction { expr, .. }
             | Self::RegexpReplace { expr, .. }
             | Self::Abs(expr)
             | Self::UnaryMath { expr, .. }
@@ -390,7 +425,7 @@ impl Expr {
             Self::Binary { left, right, .. }
             | Self::IsDistinctFrom { left, right }
             | Self::IsNotDistinctFrom { left, right } => vec![left.as_mut(), right.as_mut()],
-            Self::Concat(exprs) => exprs.iter_mut().collect(),
+            Self::Concat(exprs) | Self::Extremum { exprs, .. } => exprs.iter_mut().collect(),
             Self::InList { expr, list, .. } => std::iter::once(expr.as_mut()).chain(list).collect(),
             Self::Case { branches, else_expr } => branches
                 .iter_mut()
@@ -588,6 +623,16 @@ impl Expr {
         Self::StringLength { expr: Box::new(expr), unit: StringLengthUnit::Bytes, output_type }
     }
 
+    /// Build an [`Expr::StringFunction`] node.
+    pub fn string_function(function: StringFunction, expr: Self, output_type: DataType) -> Self {
+        Self::StringFunction { function, expr: Box::new(expr), output_type }
+    }
+
+    /// Build an [`Expr::ListFunction`] node.
+    pub fn list_function(function: ListFunction, expr: Self, output_type: DataType) -> Self {
+        Self::ListFunction { function, expr: Box::new(expr), output_type }
+    }
+
     /// SQL `REGEXP_REPLACE`; `replacement` may contain back-references.
     pub fn regexp_replace(
         expr: Self,
@@ -606,6 +651,11 @@ impl Expr {
     /// SQL `CONCAT`; null inputs contribute empty strings, as in DataFusion.
     pub fn concat(exprs: Vec<Self>) -> Self {
         Self::Concat(exprs)
+    }
+
+    /// Build an [`Expr::Extremum`] node.
+    pub fn extremum(kind: ExtremumKind, exprs: Vec<Self>, output_type: DataType) -> Self {
+        Self::Extremum { kind, exprs, output_type }
     }
 
     /// SQL `ABS` over a numeric input.
@@ -756,19 +806,31 @@ impl fmt::Display for Expr {
             Self::StringLength { expr, unit: StringLengthUnit::Bytes, output_type } => {
                 write!(f, "OCTET_LENGTH({expr})::{output_type}")
             },
+            Self::StringFunction { function, expr, output_type } => {
+                match function {
+                    StringFunction::RegexpMatch { pattern } => write!(f, "REGEXP_LIKE({expr}, {pattern:?})"),
+                    StringFunction::Replace { target, replacement } => {
+                        write!(f, "REPLACE({expr}, {target:?}, {replacement:?})")
+                    },
+                    StringFunction::SplitPart { delimiter, position } => {
+                        write!(f, "SPLIT_PART({expr}, {delimiter:?}, {position})")
+                    },
+                    StringFunction::Position { substring } => write!(f, "STRPOS({expr}, {substring:?})"),
+                    StringFunction::Left { count } => write!(f, "LEFT({expr}, {count})"),
+                    StringFunction::Right { count } => write!(f, "RIGHT({expr}, {count})"),
+                }?;
+                write!(f, "::{output_type}")
+            },
+            Self::ListFunction { function, expr, output_type } => match function {
+                ListFunction::Element { index } => write!(f, "{expr}[{index}]::{output_type}"),
+                ListFunction::Length => write!(f, "ARRAY_LENGTH({expr})::{output_type}"),
+            },
             Self::RegexpReplace { expr, pattern, replacement, output_type } => {
                 write!(f, "REGEXP_REPLACE({expr}, {pattern:?}, {replacement:?})::{output_type}")
             },
-            Self::Concat(exprs) => {
-                f.write_str("CONCAT(")?;
-                for (index, expr) in exprs.iter().enumerate() {
-                    if index > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{expr}")?;
-                }
-                f.write_str(")")
-            },
+            Self::Concat(exprs) => write_call(f, "CONCAT", exprs),
+            Self::Extremum { kind: ExtremumKind::Greatest, exprs, .. } => write_call(f, "GREATEST", exprs),
+            Self::Extremum { kind: ExtremumKind::Least, exprs, .. } => write_call(f, "LEAST", exprs),
             Self::Abs(expr) => write!(f, "ABS({expr})"),
             Self::UnaryMath { op, expr, output_type } => write!(f, "{op}({expr})::{output_type}"),
             Self::Round { expr, decimal_places, output_type } => {
@@ -803,6 +865,26 @@ impl fmt::Display for Expr {
     }
 }
 
+fn write_call(f: &mut fmt::Formatter<'_>, name: &str, args: &[Expr]) -> fmt::Result {
+    write!(f, "{name}(")?;
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{arg}")?;
+    }
+    f.write_str(")")
+}
+
+/// Value returned by [`Expr::Extremum`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExtremumKind {
+    /// The largest input.
+    Greatest,
+    /// The smallest input.
+    Least,
+}
+
 /// One `WHEN predicate THEN value` branch of a searched SQL `CASE` expression.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaseWhen {
@@ -817,6 +899,65 @@ impl CaseWhen {
     pub fn new(when: Expr, then: Expr) -> Self {
         Self { when, then }
     }
+}
+
+/// Function applied by [`Expr::StringFunction`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StringFunction {
+    /// Whether a regular expression matches anywhere in the string. Produces
+    /// `Boolean`.
+    RegexpMatch {
+        /// Pattern in the syntax and with the semantics of the Rust `regex`
+        /// crate, which DataFusion uses.
+        pattern: String,
+    },
+    /// Replaces every occurrence of a literal substring.
+    Replace {
+        /// Substring to replace. Must not be empty.
+        target: String,
+        /// Text put in its place.
+        replacement: String,
+    },
+    /// The field at a position after splitting on a literal delimiter, or an
+    /// empty string when the string has fewer fields.
+    SplitPart {
+        /// Text between two fields. Must not be empty.
+        delimiter: String,
+        /// One-based field position. Must be positive.
+        position: i32,
+    },
+    /// The one-based character position of the first occurrence of a literal
+    /// substring, or zero. Produces an integer.
+    Position {
+        /// Substring to find.
+        substring: String,
+    },
+    /// The first `count` characters, or for a negative count all but the last
+    /// `-count`.
+    Left {
+        /// Number of characters.
+        count: i32,
+    },
+    /// The last `count` characters, or for a negative count all but the first
+    /// `-count`.
+    Right {
+        /// Number of characters.
+        count: i32,
+    },
+}
+
+/// Function applied by [`Expr::ListFunction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ListFunction {
+    /// The element at a position. Produces the list's element type, and null
+    /// when the list has no such position.
+    Element {
+        /// One-based position from the start, or from the end when negative.
+        /// No list has a position `0`.
+        index: i32,
+    },
+    /// The number of elements, null elements included. Produces an integer.
+    Length,
 }
 
 /// Unit counted by [`Expr::StringLength`].
@@ -849,12 +990,16 @@ pub enum DatePart {
     Microsecond,
     /// Nanosecond boundary for timestamp truncation.
     Nanosecond,
+    /// Calendar quarter field for extraction, 1 through 4.
+    Quarter,
+    /// Boundary of a week that starts on Monday, for truncation.
+    Week,
 }
 
 impl DatePart {
     /// Fields native `EXTRACT` reads from a `Date32` or a timezone-free
     /// timestamp.
-    pub const EXTRACT_DATE_FIELDS: [Self; 3] = [Self::Year, Self::Month, Self::Day];
+    pub const EXTRACT_DATE_FIELDS: [Self; 4] = [Self::Year, Self::Quarter, Self::Month, Self::Day];
     /// Fields native `EXTRACT` reads from a timezone-free timestamp only. As in
     /// DataFusion, `MILLISECOND` and `MICROSECOND` include the whole seconds
     /// of the minute, and sub-unit remainders are dropped.
@@ -862,8 +1007,9 @@ impl DatePart {
         [Self::Hour, Self::Minute, Self::Second, Self::Millisecond, Self::Microsecond];
     /// Fields native `EXTRACT` returns: [`Self::EXTRACT_DATE_FIELDS`] and
     /// [`Self::EXTRACT_TIME_FIELDS`]. `NANOSECOND` is not native.
-    pub const EXTRACT_FIELDS: [Self; 8] = [
+    pub const EXTRACT_FIELDS: [Self; 9] = [
         Self::Year,
+        Self::Quarter,
         Self::Month,
         Self::Day,
         Self::Hour,
@@ -874,16 +1020,28 @@ impl DatePart {
     ];
     /// Fields `EXTRACT` returns inside a post-join residual filter.
     pub(crate) const POST_JOIN_EXTRACT_FIELDS: [Self; 3] = [Self::Year, Self::Month, Self::Day];
-    /// Fields native `DATE_TRUNC` floors a timestamp to: the fixed-duration
-    /// ones. Calendar months and years are not.
-    pub const DATE_TRUNC_FIELDS: [Self; 7] =
-        [Self::Day, Self::Hour, Self::Minute, Self::Second, Self::Millisecond, Self::Microsecond, Self::Nanosecond];
+    /// Fields native `DATE_TRUNC` floors a timestamp to.
+    pub const DATE_TRUNC_FIELDS: [Self; 11] = [
+        Self::Year,
+        Self::Quarter,
+        Self::Month,
+        Self::Week,
+        Self::Day,
+        Self::Hour,
+        Self::Minute,
+        Self::Second,
+        Self::Millisecond,
+        Self::Microsecond,
+        Self::Nanosecond,
+    ];
 
     /// The field a SQL field name names, ignoring case.
     pub fn from_sql_name(name: &str) -> Option<Self> {
         [
             Self::Year,
+            Self::Quarter,
             Self::Month,
+            Self::Week,
             Self::Day,
             Self::Hour,
             Self::Minute,
@@ -901,7 +1059,9 @@ impl fmt::Display for DatePart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Year => "YEAR",
+            Self::Quarter => "QUARTER",
             Self::Month => "MONTH",
+            Self::Week => "WEEK",
             Self::Day => "DAY",
             Self::Hour => "HOUR",
             Self::Minute => "MINUTE",
@@ -1096,12 +1256,16 @@ pub struct AggregateExpr {
     pub distinct: bool,
     /// Optional per-aggregate SQL `FILTER (WHERE ...)` predicate.
     pub filter: Option<Expr>,
+    /// Constant second argument of the function; see
+    /// [`AggregateFunction::Percentile`] and [`AggregateFunction::StringAgg`].
+    /// Every other function has none.
+    pub parameter: Option<LiteralValue>,
 }
 
 impl AggregateExpr {
     /// Creates a non-DISTINCT aggregate expression.
     pub fn new(function: AggregateFunction, expr: Expr, alias: impl Into<String>) -> Self {
-        Self { function, expr, alias: alias.into(), distinct: false, filter: None }
+        Self { function, expr, alias: alias.into(), distinct: false, filter: None, parameter: None }
     }
 
     /// Sets the SQL DISTINCT flag.
@@ -1113,6 +1277,12 @@ impl AggregateExpr {
     /// Sets an optional SQL aggregate filter predicate.
     pub fn with_filter(mut self, filter: Option<Expr>) -> Self {
         self.filter = filter;
+        self
+    }
+
+    /// Sets the constant second argument of the function.
+    pub fn with_parameter(mut self, parameter: Option<LiteralValue>) -> Self {
+        self.parameter = parameter;
         self
     }
 }
@@ -1149,6 +1319,22 @@ pub enum AggregateFunction {
     /// state model and must remain single-stage unless an explicit state
     /// representation is added.
     Median,
+    /// Value at a fraction of the sorted non-null inputs, interpolated between
+    /// the two nearest values.
+    ///
+    /// The parameter is the fraction as a `Float64` in `[0, 1]`, counted from
+    /// the smallest value; a descending percentile `p` is the fraction `1 - p`.
+    /// `Median` is the fraction 0.5.
+    Percentile,
+    /// The inputs of a group as a list in input row order, nulls included.
+    ///
+    /// A group without a retained row produces null instead of an empty list.
+    ArrayAgg,
+    /// The non-null string inputs of a group joined in input row order.
+    ///
+    /// The parameter is the delimiter as a `Utf8` literal. A group without a
+    /// non-null input produces null.
+    StringAgg,
     /// SQL sample standard deviation.
     StddevSamp,
     /// SQL population standard deviation.
@@ -1164,6 +1350,21 @@ impl AggregateFunction {
     /// governed by the statistical aggregate execution contract.
     pub const fn is_floating_statistical(self) -> bool {
         matches!(self, Self::StddevSamp | Self::StddevPop | Self::VarSamp | Self::VarPop)
+    }
+
+    /// Returns true for a function without mergeable partial state: every value
+    /// of a group must reach one aggregation.
+    ///
+    /// An exact distinct count reads whole groups too. It is described by
+    /// [`AggregateExpr::distinct`] and [`Self::NUnique`], because it runs in
+    /// grouping sets and beside other functions these cannot join.
+    pub const fn reads_whole_group(self) -> bool {
+        matches!(self, Self::Median | Self::Percentile | Self::ArrayAgg | Self::StringAgg)
+    }
+
+    /// Returns true when the result depends on the order of the input rows.
+    pub const fn is_order_sensitive(self) -> bool {
+        matches!(self, Self::ArrayAgg | Self::StringAgg)
     }
 
     /// Degrees-of-freedom correction for floating statistical aggregates.
@@ -1185,6 +1386,9 @@ impl AggregateFunction {
             Self::NUnique => "nunique",
             Self::Avg => "avg",
             Self::Median => "median",
+            Self::Percentile => "percentile",
+            Self::ArrayAgg => "array_agg",
+            Self::StringAgg => "string_agg",
             Self::StddevSamp => "stddev_samp",
             Self::StddevPop => "stddev_pop",
             Self::VarSamp => "var_samp",

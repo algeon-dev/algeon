@@ -13,9 +13,12 @@ use datafusion::{
     physical_plan::filter::FilterExec,
 };
 use parquet::arrow::parquet_to_arrow_schema;
-use query_planning::source::{
-    MissingColumn as NativeMissingColumn, PartitionColumn as NativePartitionColumn,
-    SourceColumnRef as NativeSourceColumnRef,
+use query_planning::{
+    parquet_stats::struct_field_columns,
+    source::{
+        MissingColumn as NativeMissingColumn, PartitionColumn as NativePartitionColumn,
+        SourceColumnRef as NativeSourceColumnRef,
+    },
 };
 
 use crate::{
@@ -46,8 +49,11 @@ pub(in crate::native) struct NativeParquetColumnRequirements {
     /// `PartitionedFile` metadata and are absent from file pages. Columns used
     /// only by native filters are included so those filters can consume them.
     pub(in crate::native) read_columns: Vec<String>,
-    /// File-schema indices for `read_columns`.
+    /// File column indices for `read_columns`.
     pub(in crate::native) read_column_file_indices: Vec<usize>,
+    /// Root columns of the physical file schema. A file column index from here
+    /// on names a struct field.
+    pub(in crate::native) file_column_count: usize,
     /// Source columns expected to remain after source-adjacent native projection.
     ///
     /// These may include file columns and synthetic partition columns. This is
@@ -100,7 +106,8 @@ pub(in crate::native) fn required_parquet_column_requirements_for_scan_columns(
     filter: Option<&FilterExec>,
     required_scan_output_indices: &[usize],
 ) -> Result<NativeParquetColumnRequirements, CapabilityReason> {
-    let file_schema = native_physical_file_schema(file_scan)?;
+    let NativePhysicalFileSchema { columns: file_schema, root_count: file_column_count } =
+        native_physical_file_schema(file_scan)?;
     let table_schema = Arc::clone(file_scan.file_source().table_schema().table_schema());
     let scan_projection = file_scan.file_source().projection();
     let scan_output_schema = file_scan.projected_schema().map_err(|_error| CapabilityReason::UnsupportedExpression)?;
@@ -154,7 +161,7 @@ pub(in crate::native) fn required_parquet_column_requirements_for_scan_columns(
         native_required_partition_columns(file_scan, &required_source_columns)?;
     let missing_columns =
         native_required_missing_columns(file_scan, &file_schema, &required_source_columns, &partition_columns)?;
-    let read_column_file_indices = column_file_indices(&file_schema, &read_columns)?;
+    let read_column_file_indices = column_file_indices(&file_schema, file_column_count, &read_columns)?;
     let projected_output_column_source_refs =
         column_source_refs(&file_schema, &partition_columns, &missing_columns, &projected_output_columns)?;
     let pure_filter_column_source_refs =
@@ -163,6 +170,7 @@ pub(in crate::native) fn required_parquet_column_requirements_for_scan_columns(
     Ok(NativeParquetColumnRequirements {
         read_columns,
         read_column_file_indices,
+        file_column_count,
         projected_output_columns,
         projected_output_column_source_refs,
         pure_filter_columns,
@@ -210,6 +218,13 @@ fn collect_source_required_columns(
     collect_required_columns(&source_expr, table_schema, required)
 }
 
+/// The columns of a scan's Parquet objects that a file column index addresses.
+pub(in crate::native) struct NativePhysicalFileSchema {
+    /// The root columns, then the [`struct_field_columns`].
+    pub(in crate::native) columns: SchemaRef,
+    pub(in crate::native) root_count: usize,
+}
+
 /// The physical schema of the scan's Parquet objects, which column indices
 /// address.
 ///
@@ -220,10 +235,11 @@ fn collect_source_required_columns(
 /// indices and footer statistics address this schema, which can order columns
 /// differently from DataFusion's file schema. A remote scan of one object
 /// whose footer planning cannot read keeps the DataFusion file schema; nothing
-/// that needs the footer applies to it then.
+/// that needs the footer applies to it then, and it cannot read a struct field.
 pub(in crate::native) fn native_physical_file_schema(
     file_scan: &FileScanConfig,
-) -> Result<SchemaRef, CapabilityReason> {
+) -> Result<NativePhysicalFileSchema, CapabilityReason> {
+    let table_file_schema = file_scan.file_schema();
     let mut checked_locations = HashSet::new();
     // Byte-range splits of one object share its footer, so each distinct object is checked once.
     let objects = file_scan
@@ -234,22 +250,42 @@ pub(in crate::native) fn native_physical_file_schema(
         .filter(|object| checked_locations.insert(&object.location))
         .collect::<Vec<_>>();
     if objects.is_empty() {
-        return Ok(Arc::clone(file_scan.file_schema()));
+        return Ok(NativePhysicalFileSchema {
+            columns: Arc::clone(table_file_schema),
+            root_count: table_file_schema.fields().len(),
+        });
     }
     let single_object = objects.len() == 1;
-    let table_schema = file_scan.file_schema();
     let mut physical_schema: Option<SchemaRef> = None;
     for object in objects {
         let schema = match parquet_footer_schema(&file_scan.object_store_url, object) {
             Err(CapabilityReason::NativeSourceRemoteFooterUnavailable) if single_object => {
-                return Ok(Arc::clone(file_scan.file_schema()));
+                let fields = struct_field_columns(table_file_schema);
+                if fields.iter().any(|column| table_file_schema.index_of(column.field.name()).is_ok()) {
+                    return Err(CapabilityReason::NativeSourceRemoteFooterUnavailable);
+                }
+                return Ok(NativePhysicalFileSchema {
+                    columns: Arc::clone(table_file_schema),
+                    root_count: table_file_schema.fields().len(),
+                });
             },
             schema => schema?,
         };
         let nullable_in_table = |field: &Field| {
-            table_schema.field_with_name(field.name()).map_or(true, |table_field| table_field.is_nullable())
+            table_file_schema.field_with_name(field.name()).map_or(true, |table_field| table_field.is_nullable())
         };
-        if schema.fields().iter().any(|field| field.is_nullable() && !nullable_in_table(field)) {
+        let struct_fields = struct_field_columns(&schema)
+            .into_iter()
+            .map(|column| column.field)
+            .filter(|field| schema.index_of(field.name()).is_err())
+            .collect::<Vec<_>>();
+        if schema
+            .fields()
+            .iter()
+            .map(AsRef::as_ref)
+            .chain(&struct_fields)
+            .any(|field| field.is_nullable() && !nullable_in_table(field))
+        {
             return Err(CapabilityReason::NativeSourceFileSchemaMismatch);
         }
         match &physical_schema {
@@ -267,7 +303,12 @@ pub(in crate::native) fn native_physical_file_schema(
             },
         }
     }
-    Ok(physical_schema.unwrap_or_else(|| Arc::clone(file_scan.file_schema())))
+    let roots = physical_schema.unwrap_or_else(|| Arc::clone(table_file_schema));
+    let struct_fields = struct_field_columns(&roots).into_iter().map(|column| Arc::new(column.field));
+    Ok(NativePhysicalFileSchema {
+        columns: Arc::new(Schema::new(roots.fields().iter().cloned().chain(struct_fields).collect::<Vec<_>>())),
+        root_count: roots.fields().len(),
+    })
 }
 
 /// `data_type` with the metadata of every nested field removed: writers
@@ -306,10 +347,23 @@ fn parquet_footer_schema(
     Ok(Arc::new(schema))
 }
 
-fn column_file_indices(file_schema: &SchemaRef, columns: &[String]) -> Result<Vec<usize>, CapabilityReason> {
+fn column_file_indices(
+    file_schema: &SchemaRef,
+    root_count: usize,
+    columns: &[String],
+) -> Result<Vec<usize>, CapabilityReason> {
     columns
         .iter()
-        .map(|column| file_schema.index_of(column).map_err(|_error| CapabilityReason::UnsupportedExpression))
+        .map(|column| {
+            // The reader selects by name, so a struct field whose dotted path
+            // is also the name of another column cannot be told apart.
+            if file_schema.fields()[root_count..].iter().any(|field| field.name() == column)
+                && file_schema.fields().iter().filter(|field| field.name() == column).count() > 1
+            {
+                return Err(CapabilityReason::NativeSourceSchemaMapping);
+            }
+            file_schema.index_of(column).map_err(|_error| CapabilityReason::UnsupportedExpression)
+        })
         .collect()
 }
 

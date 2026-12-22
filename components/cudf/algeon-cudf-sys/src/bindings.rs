@@ -52,7 +52,7 @@ pub type cudf_table_view_handle = *mut cudf_table_view_handle_state;
 pub type cudf_out_of_bounds_policy_t = core::ffi::c_uint;
 #[doc = " Datetime components wrapped by cudf."]
 pub type cudf_datetime_component_t = core::ffi::c_uint;
-#[doc = " Datetime rounding frequencies wrapped by cudf."]
+#[doc = " Datetime floor frequencies. libcudf rounds to DAY and finer; the shim floors\n to the calendar frequencies from the date fields."]
 pub type cudf_datetime_rounding_frequency_t = core::ffi::c_uint;
 #[doc = " Device attributes exposed by the cudf CUDA inventory shim."]
 pub type cudf_device_attribute_t = core::ffi::c_uint;
@@ -82,6 +82,8 @@ pub type cudf_prepared_groupby_handle = *mut cudf_prepared_groupby_handle_state;
 pub type cudf_aggregation_kind_t = core::ffi::c_uint;
 #[doc = " Null handling policy for groupby keys and for COUNT aggregations."]
 pub type cudf_null_policy_t = core::ffi::c_uint;
+#[doc = " Which element a QUANTILE aggregation returns when the quantile falls between\n two elements."]
+pub type cudf_interpolation_t = core::ffi::c_uint;
 pub type cudf_io_kvikio_compat_mode_t = core::ffi::c_uint;
 #[doc = " The parsed footer of one local Parquet file: its schema, key-value\n metadata, row groups and, when the file has BYTE_ARRAY columns, its page\n indexes. The footer is immutable after creation, so concurrent reads may\n share one handle."]
 pub type cudf_io_parquet_footer_handle = *mut cudf_io_parquet_footer_handle_state;
@@ -107,6 +109,8 @@ pub type cudf_mixed_join_size_data_handle = *mut cudf_mixed_join_size_data_handl
 pub type cudf_mixed_left_join_state_handle = *mut cudf_mixed_left_join_state_handle_state;
 #[doc = " Owning cumulative keyed left semi/anti membership state without a residual."]
 pub type cudf_hash_left_match_state_handle = *mut cudf_hash_left_match_state_handle_state;
+#[doc = " Rows that a null or empty list gives when its table is exploded."]
+pub type cudf_explode_empty_list_t = core::ffi::c_uint;
 #[doc = " Number of fixed slots retained by every device-memory-manager allocator\n event ring. The producer path never allocates or waits for a reader."]
 pub type _bindgen_ty_4 = core::ffi::c_uint;
 pub type _bindgen_ty_5 = core::ffi::c_uint;
@@ -800,6 +804,14 @@ pub const CUDF_DATETIME_ROUNDING_SECOND: cudf_datetime_rounding_frequency_t = 3;
 pub const CUDF_DATETIME_ROUNDING_MILLISECOND: cudf_datetime_rounding_frequency_t = 4;
 pub const CUDF_DATETIME_ROUNDING_MICROSECOND: cudf_datetime_rounding_frequency_t = 5;
 pub const CUDF_DATETIME_ROUNDING_NANOSECOND: cudf_datetime_rounding_frequency_t = 6;
+#[doc = " ISO week, which starts on Monday."]
+pub const CUDF_DATETIME_ROUNDING_WEEK: cudf_datetime_rounding_frequency_t = 7;
+#[doc = " ISO week, which starts on Monday."]
+pub const CUDF_DATETIME_ROUNDING_MONTH: cudf_datetime_rounding_frequency_t = 8;
+#[doc = " ISO week, which starts on Monday."]
+pub const CUDF_DATETIME_ROUNDING_QUARTER: cudf_datetime_rounding_frequency_t = 9;
+#[doc = " ISO week, which starts on Monday."]
+pub const CUDF_DATETIME_ROUNDING_YEAR: cudf_datetime_rounding_frequency_t = 10;
 pub const CUDF_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: cudf_device_attribute_t = 1;
 pub const CUDF_DEVICE_ATTRIBUTE_MANAGED_MEMORY: cudf_device_attribute_t = 2;
 pub const CUDF_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS: cudf_device_attribute_t = 3;
@@ -854,6 +866,8 @@ pub const CUDF_AGG_STD: cudf_aggregation_kind_t = 8;
 pub const CUDF_AGG_VARIANCE: cudf_aggregation_kind_t = 9;
 pub const CUDF_NULL_POLICY_EXCLUDE: cudf_null_policy_t = 0;
 pub const CUDF_NULL_POLICY_INCLUDE: cudf_null_policy_t = 1;
+pub const CUDF_INTERPOLATION_LOWER: cudf_interpolation_t = 1;
+pub const CUDF_INTERPOLATION_HIGHER: cudf_interpolation_t = 2;
 pub const CUDF_IO_KVIKIO_COMPAT_MODE_AUTO: cudf_io_kvikio_compat_mode_t = 0;
 pub const CUDF_IO_KVIKIO_COMPAT_MODE_ON: cudf_io_kvikio_compat_mode_t = 1;
 pub const CUDF_IO_KVIKIO_COMPAT_MODE_OFF: cudf_io_kvikio_compat_mode_t = 2;
@@ -866,6 +880,8 @@ pub const CUDF_JOIN_KIND_LEFT_JOIN: cudf_join_kind_t = 1;
 pub const CUDF_JOIN_KIND_FULL_JOIN: cudf_join_kind_t = 2;
 pub const CUDF_JOIN_KIND_LEFT_SEMI_JOIN: cudf_join_kind_t = 3;
 pub const CUDF_JOIN_KIND_LEFT_ANTI_JOIN: cudf_join_kind_t = 4;
+pub const CUDF_EXPLODE_EMPTY_LIST_NO_ROW: cudf_explode_empty_list_t = 0;
+pub const CUDF_EXPLODE_EMPTY_LIST_NULL_ROW: cudf_explode_empty_list_t = 1;
 pub const CUDF_ALLOCATOR_EVENT_RING_CAPACITY: _bindgen_ty_4 = 256;
 #[doc = " A monotonic timestamp was captured while handling the allocation failure."]
 pub const CUDF_ALLOCATOR_EVENT_COMPLETENESS_HAS_TIMESTAMP: _bindgen_ty_5 = 1;
@@ -1775,6 +1791,17 @@ unsafe extern "C" {
     pub fn cudf_aggregation_create_std(ddof: i32, out: *mut cudf_aggregation_handle) -> cudf_status_t;
     #[doc = " Create a VARIANCE aggregation with ddof."]
     pub fn cudf_aggregation_create_variance(ddof: i32, out: *mut cudf_aggregation_handle) -> cudf_status_t;
+    #[doc = " Create a QUANTILE aggregation over the non-null values of each group.\n\n `quantile` lies in [0, 1] and selects position `quantile * (n - 1)` of the\n `n` sorted values. The result type is FLOAT64."]
+    pub fn cudf_aggregation_create_quantile(
+        quantile: f64,
+        interpolation: cudf_interpolation_t,
+        out: *mut cudf_aggregation_handle,
+    ) -> cudf_status_t;
+    #[doc = " Create a COLLECT_LIST aggregation. Each list holds the values of its group in\n input row order; `null_policy` says whether null values are collected."]
+    pub fn cudf_aggregation_create_collect_list(
+        null_policy: cudf_null_policy_t,
+        out: *mut cudf_aggregation_handle,
+    ) -> cudf_status_t;
     #[doc = " Destroy an aggregation handle. Ownership is consumed on call; success\n means cleanup completed and failure means the handle remains quarantined."]
     pub fn cudf_aggregation_destroy(handle: cudf_aggregation_handle) -> cudf_status_t;
     #[doc = " Create a grouped scan aggregation (SUM, MIN, MAX, PRODUCT)."]
@@ -1872,11 +1899,12 @@ unsafe extern "C" {
     ) -> cudf_status_t;
     #[doc = " Destroy a footer returned by `cudf_io_read_parquet_footer` or\n `cudf_io_read_parquet_footer_from_bytes`. NULL is a no-op."]
     pub fn cudf_io_parquet_footer_destroy(handle: cudf_io_parquet_footer_handle) -> cudf_status_t;
-    #[doc = " Read a Parquet file, returning the table and column names, with an optional\n libcudf AST reader predicate.\n\n `columns` is an optional array of `num_columns` null-terminated column names\n (pass NULL to read all columns). `row_groups` is an optional array of\n zero-based row group indices (pass NULL with `num_row_groups` = 0 to read\n all row groups). `out_names` is populated with `out_num_names`\n null-terminated strings; when `out_num_names` is zero, `*out_names` is NULL.\n The caller must free the names with `cudf_io_free_column_names()`.\n\n Preconditions:\n - `filepath` must be non-NULL\n - `num_columns` must be >= 0\n - if `num_columns > 0`, `columns` must be non-NULL\n - `skip_rows` must be >= 0\n - `num_rows` must be >= -1 (`-1` means read all remaining rows)\n - if `num_row_groups > 0`, `row_groups` must be non-NULL\n - if `num_row_groups > 0`, `skip_rows` must be 0 and `num_rows` must be -1\n\n `predicate` may be NULL. When non-NULL, it must outlive this call.\n `footer` may be NULL, in which case the reader reads and parses the file's\n footer itself. When non-NULL, it must have been read from the same\n `filepath` string and is borrowed for this call; the read neither reads nor\n parses the footer again. Pruning evidence counts are the same either way.\n `exec_options` must name an explicit valid device and non-NULL stream/MR.\n `exec_options->mr` must outlive the returned table."]
+    #[doc = " Read a Parquet file, returning the table and column names, with an optional\n libcudf AST reader predicate.\n\n `columns` is an optional array of `num_columns` null-terminated column names\n (pass NULL to read all columns). `row_groups` is an optional array of\n zero-based row group indices (pass NULL with `num_row_groups` = 0 to read\n all row groups). `out_names` is populated with `out_num_names`\n null-terminated strings; when `out_num_names` is zero, `*out_names` is NULL.\n The caller must free the names with `cudf_io_free_column_names()`.\n\n libcudf returns a struct field requested as `parent.field` inside a STRUCT\n column. A nonzero `flatten_struct_fields` returns one column per entry of\n `columns` instead, in that order and under that name; a field is null where\n a struct above it is null. It must be zero when `predicate` is set and a\n field is requested, because predicates address the columns libcudf returns.\n\n Preconditions:\n - `filepath` must be non-NULL\n - `num_columns` must be >= 0\n - if `num_columns > 0`, `columns` must be non-NULL\n - `skip_rows` must be >= 0\n - `num_rows` must be >= -1 (`-1` means read all remaining rows)\n - if `num_row_groups > 0`, `row_groups` must be non-NULL\n - if `num_row_groups > 0`, `skip_rows` must be 0 and `num_rows` must be -1\n\n `predicate` may be NULL. When non-NULL, it must outlive this call.\n `footer` may be NULL, in which case the reader reads and parses the file's\n footer itself. When non-NULL, it must have been read from the same\n `filepath` string and is borrowed for this call; the read neither reads nor\n parses the footer again. Pruning evidence counts are the same either way.\n `exec_options` must name an explicit valid device and non-NULL stream/MR.\n `exec_options->mr` must outlive the returned table."]
     pub fn cudf_io_read_parquet_with_metadata_filter_ex(
         filepath: *const core::ffi::c_char,
         columns: *mut *const core::ffi::c_char,
         num_columns: i32,
+        flatten_struct_fields: i32,
         skip_rows: i64,
         num_rows: i64,
         row_groups: *const i32,
@@ -1895,6 +1923,7 @@ unsafe extern "C" {
         profile: *const cudf_io_remote_parquet_profile_t,
         columns: *mut *const core::ffi::c_char,
         num_columns: i32,
+        flatten_struct_fields: i32,
         skip_rows: i64,
         num_rows: i64,
         row_groups: *const i32,
@@ -1914,6 +1943,7 @@ unsafe extern "C" {
         num_files: i32,
         columns: *mut *const core::ffi::c_char,
         num_columns: i32,
+        flatten_struct_fields: i32,
         row_group_offsets: *const i32,
         num_row_group_offsets: i32,
         row_groups: *const i32,
@@ -1934,6 +1964,7 @@ unsafe extern "C" {
         num_files: i32,
         columns: *mut *const core::ffi::c_char,
         num_columns: i32,
+        flatten_struct_fields: i32,
         row_group_offsets: *const i32,
         num_row_group_offsets: i32,
         row_groups: *const i32,
@@ -1953,6 +1984,7 @@ unsafe extern "C" {
         host_buffer_len: usize,
         columns: *mut *const core::ffi::c_char,
         num_columns: i32,
+        flatten_struct_fields: i32,
         skip_rows: i64,
         num_rows: i64,
         row_groups: *const i32,
@@ -2665,6 +2697,43 @@ unsafe extern "C" {
         out: *mut usize,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
+    #[doc = " Join the strings of each list into one string, with `separator` between\n neighbors.\n\n `input` is a LIST column of STRING and `separator` a valid STRING scalar.\n Null strings add neither text nor a separator. A null list, an empty list\n and a list of nulls give a null string. Fails with\n `CUDF_ERROR_SIZE_OVERFLOW` when one joined string exceeds the largest INT32.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_lists_join_strings_ex(
+        input: cudf_column_view_handle,
+        separator: cudf_scalar_handle,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Keep the elements of each list whose `mask` element is true, in order.\n\n `mask` is a LIST column of BOOL8 with the list sizes of `input`; a null mask\n element drops its element. A list that keeps no element becomes null.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_lists_retain_ex(
+        input: cudf_column_view_handle,
+        mask: cudf_column_view_handle,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Take the element at `index` of each list.\n\n `index` counts from 0, or from the end of the list when it is negative. A\n null list, and a list without an element at `index`, give null. The output\n has the element type of `input`.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_lists_extract_element_ex(
+        input: cudf_column_view_handle,
+        index: i32,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Count the elements of each list, null elements included, as INT32.\n\n An empty list gives 0 and a null list gives null.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_lists_count_elements_ex(
+        input: cudf_column_view_handle,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Give one output row per list element of the input rows\n `[row_offset, row_offset + row_count)`.\n\n `column` is the index of a LIST column. The output keeps the column\n positions of `input`: the elements replace the list, and every other column\n repeats its value for each element. Rows of one list are adjacent and in\n element order, and lists keep their input order. Fails with\n `CUDF_ERROR_SIZE_OVERFLOW` when the output exceeds the largest INT32 row\n count, and when a repeated column exceeds the size limit of its type.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned table."]
+    pub fn cudf_lists_explode_ex(
+        input: cudf_table_view_handle,
+        column: i32,
+        row_offset: i32,
+        row_count: i32,
+        empty_list: cudf_explode_empty_list_t,
+        out: *mut cudf_table_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
     pub fn cudf_memory_manager_for_device(device: i32, out: *mut cudf_memory_manager_handle) -> cudf_status_t;
     #[doc = " Explicitly install or reuse a device manager with immutable physical options.\n `identity` requires a callback. Callback state is borrowed for the process\n lifetime once the returned record reports creation, including an incomplete\n current-resource switch. A transaction that reaches the registry returns\n its locked record; identified reuse requires the original callback binding.\n A failure before registry access leaves the record zeroed (`struct_size=0`)."]
     pub fn cudf_memory_manager_install(
@@ -2854,6 +2923,16 @@ unsafe extern "C" {
     pub fn cudf_roaring_bitmap64_keep_mask_ex(
         segments: *const cudf_roaring_bitmap64_row_segment_t,
         num_segments: usize,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Aggregate `values` over a row window around each row, within its group.\n\n Rows of one group must be adjacent in `group_keys`; null keys are equal.\n The window of row `i` holds the rows `[i + *start, i + *end]` of the group\n of `i`, so a negative offset is a row before `i`. A null `start` or `end`\n extends the window to the first or last row of the group. `*start` must not\n exceed `*end`.\n\n `kind` is CUDF_AGG_SUM, CUDF_AGG_MIN, CUDF_AGG_MAX or CUDF_AGG_COUNT_VALID.\n Null values are skipped. A window with fewer than one row is null, and so is\n a SUM, MIN or MAX without a non-null value.\n\n A window bounded on at least one side aggregates its rows independently for\n each output row, so the work grows with the window length. With both bounds\n null each group is aggregated once.\n\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_grouped_rolling_window_ex(
+        group_keys: cudf_table_view_handle,
+        values: cudf_column_view_handle,
+        start: *const i32,
+        end: *const i32,
+        kind: cudf_aggregation_kind_t,
         out: *mut cudf_column_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
@@ -3115,6 +3194,52 @@ unsafe extern "C" {
     pub fn cudf_strings_from_integers_ex(
         input: cudf_column_view_handle,
         out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Element-wise regex search. Returns a BOOL8 column that is true where the\n pattern matches anywhere in the string.\n\n `pattern` is a borrowed host byte range in libcudf's regex syntax, compiled\n without flags. A null pointer is accepted only when `pattern_len` is zero.\n On success, synchronizes the selected stream before returning so borrowed\n `pattern` host memory is no longer in use.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_strings_contains_re_ex(
+        input: cudf_column_view_handle,
+        pattern: *const core::ffi::c_char,
+        pattern_len: i32,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Replaces every occurrence of a literal substring. Returns STRING column.\n `target` and `replacement` are string scalars, and `target` must not be\n empty.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_strings_replace_ex(
+        input: cudf_column_view_handle,
+        target: cudf_scalar_handle,
+        replacement: cudf_scalar_handle,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Splits each string on a literal delimiter and returns the field at the\n zero-based `index`, or an empty string where the string has fewer fields.\n Null rows stay null. `delimiter` must not be empty and `index` must not be\n negative.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_strings_split_part_ex(
+        input: cudf_column_view_handle,
+        delimiter: cudf_scalar_handle,
+        index: i32,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Zero-based character position of the first occurrence of `target`, or -1.\n Returns INT32 column.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_strings_find_ex(
+        input: cudf_column_view_handle,
+        target: cudf_scalar_handle,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Parses dates or timestamps with the grammar of Arrow's string casts.\n\n `output_type` is a timestamp type; TIMESTAMP_DAYS reads a date. A UTC offset\n is applied, and a zone name other than UTC or GMT does not parse. Null rows\n stay null. When a valid row does not parse or its value does not fit\n `output_type`, returns no column and writes the first such row to\n `out_invalid_row`, which is -1 otherwise.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_strings_to_temporal_ex(
+        input: cudf_column_view_handle,
+        output_type: cudf_data_type_handle,
+        out: *mut cudf_column_handle,
+        out_invalid_row: *mut i32,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " Formats a timestamp column as Arrow's string casts do: `YYYY-MM-DD` for\n TIMESTAMP_DAYS, and `YYYY-MM-DDTHH:MM:SS` with three, six or nine fraction\n digits when the fraction is not zero for the other types. A year outside 0\n to 9999 carries its sign. Null rows stay null. When a valid row is outside\n the years -262143 to 262142, returns no column and writes the first such row\n to `out_invalid_row`, which is -1 otherwise.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_strings_from_temporal_ex(
+        input: cudf_column_view_handle,
+        out: *mut cudf_column_handle,
+        out_invalid_row: *mut i32,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
     #[doc = " Count null, NaN, and infinite values in a FLOAT32 column on the explicit\n execution stream and return only the bounded host-visible count scalar."]

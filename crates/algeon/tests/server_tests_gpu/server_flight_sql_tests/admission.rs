@@ -5,7 +5,28 @@
 // queue depth is a coordinated state that the test controls. The outcome does
 // not depend on how long real device work takes.
 
+use datafusion::catalog::SchemaProvider;
+
 use super::*;
+
+/// A remote catalog that never answers a table lookup.
+#[derive(Debug)]
+struct StalledSchemaProvider;
+
+#[async_trait::async_trait]
+impl SchemaProvider for StalledSchemaProvider {
+    fn table_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    async fn table(&self, _name: &str) -> DataFusionResult<Option<Arc<dyn TableProvider>>> {
+        std::future::pending().await
+    }
+
+    fn table_exist(&self, _name: &str) -> bool {
+        false
+    }
+}
 
 /// Occupies the backend's one active slot until the returned holder is
 /// dropped.
@@ -27,6 +48,7 @@ async fn hold_the_only_gpu_slot(
 async fn admission_test_server(
     max_queued_attempts: usize,
     max_queue_wait: Duration,
+    query_timeout: Option<Duration>,
 ) -> (
     GpuBackend,
     Arc<SessionContext>,
@@ -42,6 +64,7 @@ async fn admission_test_server(
     config.gpu_device_profiles[0] = config.gpu_device_profiles[0].clone().with_max_active_attempts(1);
     config.queue_policy =
         config.queue_policy.clone().with_max_queued_attempts(max_queued_attempts).with_max_queue_wait(max_queue_wait);
+    config.query_timeout = query_timeout;
     let backend = build_injected_test_backend(&mut config);
 
     let dir = AdmissionTempfileBuilder::new().prefix("algeon-datafusion-admission-").tempdir().unwrap();
@@ -90,7 +113,8 @@ async fn start_queued_do_get(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn flight_do_get_rejects_a_full_admission_queue_as_resource_exhausted() {
-    let (backend, ctx, mut client, shutdown, server, _dir) = admission_test_server(1, Duration::from_secs(60)).await;
+    let (backend, ctx, mut client, shutdown, server, _dir) =
+        admission_test_server(1, Duration::from_secs(60), None).await;
     let holder = hold_the_only_gpu_slot(&backend, &ctx, ADMISSION_SQL).await;
 
     let (_first_info, first) = start_queued_do_get(&mut client).await;
@@ -115,7 +139,8 @@ async fn flight_do_get_rejects_a_full_admission_queue_as_resource_exhausted() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_flight_query_holds_no_gpu_grant_and_cancels_without_admission() {
-    let (backend, ctx, mut client, shutdown, server, _dir) = admission_test_server(4, Duration::from_secs(60)).await;
+    let (backend, ctx, mut client, shutdown, server, _dir) =
+        admission_test_server(4, Duration::from_secs(60), None).await;
     let holder = hold_the_only_gpu_slot(&backend, &ctx, ADMISSION_SQL).await;
 
     let (flight_info, queued) = start_queued_do_get(&mut client).await;
@@ -153,7 +178,8 @@ async fn queued_flight_query_holds_no_gpu_grant_and_cancels_without_admission() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disconnecting_a_queued_flight_client_releases_the_waiter_for_the_next_query() {
-    let (backend, ctx, mut client, shutdown, server, _dir) = admission_test_server(4, Duration::from_secs(60)).await;
+    let (backend, ctx, mut client, shutdown, server, _dir) =
+        admission_test_server(4, Duration::from_secs(60), None).await;
     let holder = hold_the_only_gpu_slot(&backend, &ctx, ADMISSION_SQL).await;
 
     let (_flight_info, queued) = start_queued_do_get(&mut client).await;
@@ -179,5 +205,89 @@ async fn disconnecting_a_queued_flight_client_releases_the_waiter_for_the_next_q
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
 
     wait_for_empty_gpu_ledger(&backend).await;
+    shutdown_admission_test_server(shutdown, server).await;
+}
+
+/// The timeout ends every statement path while it waits in the admission
+/// queue. The clock starts at `DoGet` or `DoPut`: a ticket that waited longer
+/// than the timeout still gets all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn query_timeout_stops_queued_statements_with_deadline_exceeded() {
+    const QUERY_TIMEOUT: Duration = Duration::from_millis(800);
+    let (backend, ctx, mut client, shutdown, server, _dir) =
+        admission_test_server(4, Duration::from_secs(60), Some(QUERY_TIMEOUT)).await;
+    let holder = hold_the_only_gpu_slot(&backend, &ctx, ADMISSION_SQL).await;
+
+    let statement = client.execute(ADMISSION_SQL.to_string(), None).await.unwrap();
+    let mut prepared = client.prepare(ADMISSION_SQL.to_string(), None).await.unwrap();
+    let prepared = prepared.execute().await.unwrap();
+    sleep(QUERY_TIMEOUT + Duration::from_millis(200)).await;
+    for flight_info in [statement, prepared] {
+        let ticket = flight_info.endpoint.first().and_then(|endpoint| endpoint.ticket.clone()).unwrap();
+        let redeemed = Instant::now();
+        let mut do_get_client = client.clone();
+        let result = async move { do_get_client.do_get(ticket).await?.try_collect::<Vec<_>>().await };
+        let status = timeout(Duration::from_secs(30), result).await.expect("the timeout ends the wait");
+        let status = unwrap_flight_status(status.expect_err("a queued query cannot outlive its timeout"));
+        assert!(redeemed.elapsed() >= QUERY_TIMEOUT, "ticket wait was charged: {:?}", redeemed.elapsed());
+        assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+        assert_error_metadata(&status, "query_timeout", "cancelled", "permanent");
+        assert!(status.message().contains("admission.query_timeout_ms"), "{status:?}");
+
+        let stats = get_query_stats_raw(&mut client, &query_id_from_statement_flight_info(&flight_info)).await;
+        assert!(stats.contains("# attempt_outcome=cancelled"), "{stats}");
+        assert!(stats.contains("code=query_timeout"), "{stats}");
+    }
+
+    ctx.catalog("datafusion").unwrap().register_schema("stalled", Arc::new(StalledSchemaProvider)).unwrap();
+    let update = client.execute_update("CREATE VIEW timed_out AS SELECT * FROM stalled.remote".to_string(), None);
+    let error = timeout(Duration::from_secs(30), update).await.expect("the timeout ends the update").unwrap_err();
+    let status = unwrap_flight_status(error);
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+    assert_error_metadata(&status, "query_timeout", "cancelled", "permanent");
+    assert!(!ctx.table_exist("timed_out").unwrap(), "a stopped update registers nothing");
+
+    drop(holder);
+    wait_for_empty_gpu_ledger(&backend).await;
+    let batches = execute_batches(&mut client, ADMISSION_SQL).await;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1, "the slot serves the next query");
+    shutdown_admission_test_server(shutdown, server).await;
+}
+
+/// A client that stops reading leaves the HTTP/2 window full, and tonic stops
+/// polling the response. The timeout still releases the GPU slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn query_timeout_releases_the_grant_of_a_client_that_stops_reading() {
+    const ROWS: i64 = 4_000_000;
+    let (backend, ctx, mut client, shutdown, server, dir) =
+        admission_test_server(4, Duration::from_secs(60), Some(Duration::from_secs(8))).await;
+    let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Int64, false)]));
+    let path = dir.path().join("wide_result.parquet");
+    let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), Arc::clone(&schema), None).unwrap();
+    writer
+        .write(&RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..ROWS))]).unwrap())
+        .unwrap();
+    writer.close().unwrap();
+    ctx.register_parquet("wide_result", path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+
+    let flight_info = client.execute("SELECT value + 1 AS value FROM wide_result".to_string(), None).await.unwrap();
+    let ticket = flight_info.endpoint.first().and_then(|endpoint| endpoint.ticket.clone()).unwrap();
+    let mut results = client.do_get(ticket).await.unwrap();
+    let mut rows = results.try_next().await.unwrap().expect("first batch").num_rows();
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(backend.diagnostics().unwrap().admission.active_queries, 1, "the unread stream keeps its grant");
+    wait_for_empty_gpu_ledger(&backend).await;
+
+    let error = loop {
+        match results.try_next().await {
+            Ok(Some(batch)) => rows += batch.num_rows(),
+            Ok(None) => panic!("the stopped stream must end in an error after {rows} rows"),
+            Err(error) => break error,
+        }
+    };
+    let status = unwrap_flight_status(error);
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+    assert_error_metadata(&status, "query_timeout", "cancelled", "permanent");
+    assert!(rows < usize::try_from(ROWS).unwrap());
     shutdown_admission_test_server(shutdown, server).await;
 }

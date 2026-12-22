@@ -99,11 +99,12 @@ pub(super) fn expression_read_lineages(
 /// the same node. Filter, sort, and limit forward their input's lineage
 /// unchanged. A projection or join output that is a bare or aliased column
 /// reference resolves to the input field it selects, and a window
-/// pass-through column resolves to the window input. A projection output that
-/// aliases any other expression is rejected as unresolved. Every other
-/// projection expression, every window-computed field, and every union,
-/// edge-normalize, graph, and vector output is `Derived` under its own node
-/// and field index.
+/// pass-through column resolves to the window input, as does a column that an
+/// unnest repeats to the unnest input. A projection output that aliases any
+/// other expression is rejected as unresolved. Every other projection
+/// expression, every window-computed field, every unnested element field, and
+/// every union, edge-normalize, graph, and vector output is `Derived` under its
+/// own node and field index.
 ///
 /// A scalar aggregate (no group expressions) retains its input's lineage so a
 /// consumer can check that a scalar measure reads one specific grouped
@@ -213,6 +214,13 @@ pub(super) fn output_lineage(
                 output_lineage(plan, window.input, field_index)
             } else {
                 Ok(OutputLineage::Derived { node_id, field_index })
+            }
+        },
+        PlanNode::Unnest(unnest) => {
+            if node.output_schema().field(field_index).name() == unnest.output.name() {
+                Ok(OutputLineage::Derived { node_id, field_index })
+            } else {
+                output_lineage(plan, unnest.input, field_index)
             }
         },
         PlanNode::Union(_)

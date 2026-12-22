@@ -1,6 +1,7 @@
 use std::{sync::Arc, time::Instant};
 
 use arrow_flight::{Result as FlightResult, sql::metadata::GetCatalogsBuilder};
+use datafusion::execution::SessionState;
 use futures::stream::{iter, once, unfold};
 use prost::bytes::Bytes;
 use tokio::task::spawn_blocking;
@@ -11,21 +12,23 @@ use super::{
     CommandGetCatalogs, CommandGetCrossReference, CommandGetDbSchemas, CommandGetExportedKeys, CommandGetImportedKeys,
     CommandGetPrimaryKeys, CommandGetSqlInfo, CommandGetTableTypes, CommandGetTables, CommandPreparedStatementQuery,
     CommandPreparedStatementUpdate, CommandStatementQuery, CommandStatementUpdate, CoordinatorReportHandoffTerminal,
-    DatafusionAlgeonFlightSqlService, Error, ErrorCode, FLIGHT_SQL_CANCEL_RESULT_CANCELLING,
-    FLIGHT_SQL_CANCEL_RESULT_NOT_CANCELLABLE, FailedStatement, FlightDescriptor, FlightEndpoint, FlightInfo,
-    FlightService, FlightSqlService, GET_ADMISSION_STATS_ACTION, GET_QUERY_RUNTIME_ARTIFACT_ACTION,
-    GET_QUERY_STATS_ACTION, GET_QUERY_STATS_SUMMARY_ACTION, GetDbSchemasBuilder, GetTablesBuilder, HandshakeRequest,
-    HandshakeResponse, Instrument, LogicalPlan, Message, Owner, PeekableFlightDataStream, PreparedStatementEntry,
-    ProstMessageExt, QueryPlanningLease, QueryStatsView, Request, Response, SqlInfo, StatementExecutionDomain,
-    StatementTicketKind, Status, Streaming, Ticket, TicketStatementQuery, TryStreamExt, UpdateStatementKind,
-    adapter_error_to_status_and_capture, arrow_error_to_status_and_capture, arrow_error_to_status_for_operation,
-    arrow_flight_error_to_status_for_operation, attach_query_response_metadata, build_table_types_batch,
-    coverage_schema, datafusion_error_to_status_and_capture, empty_foreign_keys_batch, empty_primary_keys_batch,
-    encode_flight_data_stream, flight_result_schema, flight_sql_foreign_keys_schema, flight_sql_primary_keys_schema,
-    flight_sql_table_types_schema, flight_sql_transactions_unsupported_error, forest_model_digests, handle_handshake,
+    DataFusionError, DatafusionAlgeonFlightSqlService, DoPutPreparedStatementResult, Error, ErrorCode,
+    FLIGHT_SQL_CANCEL_RESULT_CANCELLING, FLIGHT_SQL_CANCEL_RESULT_NOT_CANCELLABLE, FailedStatement, FlightDescriptor,
+    FlightEndpoint, FlightInfo, FlightService, FlightSqlService, GET_ADMISSION_STATS_ACTION,
+    GET_QUERY_RUNTIME_ARTIFACT_ACTION, GET_QUERY_STATS_ACTION, GET_QUERY_STATS_SUMMARY_ACTION, GetDbSchemasBuilder,
+    GetTablesBuilder, HandshakeRequest, HandshakeResponse, Instrument, LogicalPlan, Message, Owner,
+    PeekableFlightDataStream, PreparedStatementEntry, ProstMessageExt, QueryPlanningLease, QueryStatsView, Request,
+    Response, Schema, SqlInfo, StatementExecutionDomain, StatementParameters, StatementTicketKind, Status, Streaming,
+    Ticket, TicketStatementQuery, TryStreamExt, UpdateStatementKind, adapter_error_to_status_and_capture,
+    arrow_error_to_status_and_capture, arrow_error_to_status_for_operation, arrow_flight_error_to_status_for_operation,
+    attach_query_response_metadata, build_table_types_batch, coverage_schema, datafusion_error_to_status_and_capture,
+    empty_foreign_keys_batch, empty_primary_keys_batch, encode_flight_data_stream, flight_result_schema,
+    flight_sql_foreign_keys_schema, flight_sql_primary_keys_schema, flight_sql_table_types_schema,
+    flight_sql_transactions_unsupported_error, forest_model_digests, handle_handshake, has_placeholders,
     log_statement_status, metadata_flight_info, metadata_record_batch_stream, parse_explain_gpu,
-    reject_parameterized_plan, reject_parameterized_statement, request_correlation_id, schema_to_ipc_bytes,
-    server_shutdown_error, sql_info_data, status_with_query_id_and_correlation_id, tracing_correlation_id,
+    placeholders_not_accepted, read_parameter_rows, reject_ddl_placeholders, request_correlation_id,
+    schema_to_ipc_bytes, server_shutdown_error, sql_info_data, status_with_query_id_and_correlation_id,
+    tracing_correlation_id,
 };
 use crate::server::{attempt::AttemptOptions, error::adapter_error_to_status};
 
@@ -137,6 +140,7 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
                 parsed_statement,
                 execution_domain,
                 None,
+                None,
             )
             .instrument(query_span.clone())
             .await
@@ -173,11 +177,7 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
             },
         };
         self.ownership.authorize(&handle, &caller)?;
-        let (sql, execution_domain, planned_forest_model_digests) = match self
-            .prepared_statements
-            .get(&handle)
-            .map(|entry| (entry.sql.clone(), entry.execution_domain, entry.forest_model_digests.clone()))
-        {
+        let entry = match self.prepared_statements.get(&handle) {
             Some(entry) => entry,
             None => {
                 let error = Error::new(
@@ -188,6 +188,8 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
                 return Err(record_non_attempt_failure(self, &correlation_id, error)?);
             },
         };
+        let sql = entry.sql.clone();
+        let execution_domain = entry.execution_domain;
         // CreatePreparedStatement accepted this SQL, so a parse failure here is
         // only possible if the extension grammar changed underneath the handle.
         let explain_gpu = match parse_explain_gpu(&sql) {
@@ -240,9 +242,14 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
                 planning_started_at,
                 StatementTicketKind::PreparedStatement,
                 Some(handle.clone()),
-                self.parse_flight_statement(&sql),
+                self.parse_prepared_statement(
+                    &sql,
+                    StatementTicketKind::PreparedStatement.create_logical_plan_operation(),
+                )
+                .map(|(statement, _parameter_count)| statement),
                 execution_domain,
-                Some(planned_forest_model_digests),
+                Some(entry.forest_model_digests.clone()),
+                entry.binding(),
             )
             .instrument(query_span.clone())
             .await
@@ -632,6 +639,39 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
         self.execute_update_sql(planning_lease, sql, correlation_id, UpdateStatementKind::Statement, None).await
     }
 
+    async fn do_put_prepared_statement_query(
+        &self,
+        query: CommandPreparedStatementQuery,
+        request: Request<PeekableFlightDataStream>,
+    ) -> Result<DoPutPreparedStatementResult, Status> {
+        const OPERATION: &str = "algeon_datafusion.server.flight.do_put_prepared_statement_query";
+        let caller = self.check_auth(&request)?;
+        let correlation_id = request_correlation_id(&request)?;
+        let handle = match std::str::from_utf8(&query.prepared_statement_handle) {
+            Ok(handle) => handle.to_string(),
+            Err(error) => {
+                let message = format!("prepared statement handle is not valid UTF-8: {error}");
+                let error = Error::new(ErrorCode::InvalidRequest, OPERATION, message);
+                return Err(record_non_attempt_failure(self, &correlation_id, error)?);
+            },
+        };
+        self.ownership.authorize(&handle, &caller)?;
+        let Some(entry) = self.prepared_statements.get(&handle) else {
+            let message = format!("unknown prepared statement handle: {handle}");
+            let error = Error::new(ErrorCode::ObjectNotFound, OPERATION, message);
+            return Err(record_non_attempt_failure(self, &correlation_id, error)?);
+        };
+        let binding = read_parameter_rows(request.into_inner(), OPERATION)
+            .await
+            .and_then(|rows| entry.parameters.bind(rows.as_ref(), OPERATION));
+        match binding {
+            Ok(binding) => entry.set_binding(binding),
+            Err(error) => return Err(record_non_attempt_failure(self, &correlation_id, error)?),
+        }
+        // The row is stored under the handle, so the handle does not change.
+        Ok(DoPutPreparedStatementResult { prepared_statement_handle: Some(query.prepared_statement_handle) })
+    }
+
     async fn do_put_prepared_statement_update(
         &self,
         query: CommandPreparedStatementUpdate,
@@ -651,11 +691,7 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
             },
         };
         self.ownership.authorize(&handle, &caller)?;
-        let (sql, already_executed, planned_forest_model_digests) = match self
-            .prepared_statements
-            .get(&handle)
-            .map(|entry| (entry.sql.clone(), entry.ddl_already_executed(), entry.forest_model_digests.clone()))
-        {
+        let entry = match self.prepared_statements.get(&handle) {
             Some(entry) => entry,
             None => {
                 let error = Error::new(
@@ -666,6 +702,21 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
                 return Err(record_non_attempt_failure(self, &correlation_id, error)?);
             },
         };
+        let sql = entry.sql.clone();
+        let already_executed = entry.ddl_already_executed();
+        // An update can carry its parameter row in the same DoPut. The only
+        // supported updates are DDL, which has no placeholders, so a row with
+        // columns is an error.
+        const PARAMETERS_OPERATION: &str =
+            "algeon_datafusion.server.flight.do_put_prepared_statement_update.parameters";
+        let parameters =
+            read_parameter_rows(request.into_inner(), PARAMETERS_OPERATION).await.and_then(|rows| match &rows {
+                Some(rows) => entry.parameters.bind(Some(rows), PARAMETERS_OPERATION),
+                None => Ok(None),
+            });
+        if let Err(error) = parameters {
+            return Err(record_non_attempt_failure(self, &correlation_id, error)?);
+        }
         if let Some(error) = explain_gpu_endpoint_error(
             &sql,
             "algeon_datafusion.server.flight.do_put_prepared_statement_update.explain_gpu",
@@ -699,12 +750,10 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
                 sql,
                 correlation_id,
                 UpdateStatementKind::PreparedStatement,
-                Some(planned_forest_model_digests),
+                Some(entry.forest_model_digests.clone()),
             )
             .await?;
-        if let Some(entry) = self.prepared_statements.get(&handle) {
-            entry.mark_executed();
-        }
+        entry.mark_executed();
         Ok(record_count)
     }
 
@@ -713,6 +762,8 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
         query: ActionCreatePreparedStatementRequest,
         request: Request<arrow_flight::Action>,
     ) -> Result<ActionCreatePreparedStatementResult, Status> {
+        const PARAMETERS_OPERATION: &str =
+            "algeon_datafusion.server.flight.do_action_create_prepared_statement.parameter_binding";
         let caller = self.check_auth(&request)?;
         let correlation_id = request_correlation_id(&request)?;
         let sql = query.query;
@@ -759,16 +810,19 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
         // not consume GPU admission; the physical plan and plan-scoped native
         // ticket happen later when the client executes this prepared statement.
         let state = self.ctx.state();
-        let parsed_statement = self.parse_flight_statement(&sql);
+        let parsed_statement = self.parse_prepared_statement(&sql, PARAMETERS_OPERATION);
         let execution_domain = parsed_statement
             .as_ref()
-            .map_or(StatementExecutionDomain::Data, |statement| self.classify_statement_candidate(statement));
+            .map_or(StatementExecutionDomain::Data, |(statement, _)| self.classify_statement_candidate(statement));
         // An entered span must not stay active across an await; `.instrument` carries it.
         drop(_query_enter);
-        let logical_plan = tokio::select! {
+        let (logical_plan, parameters) = tokio::select! {
             result = async {
-                let statement = parsed_statement?;
-                state.statement_to_plan(statement).await
+                let (statement, parameter_count) = parsed_statement?;
+                let plan = state.statement_to_plan(statement).await?;
+                reject_ddl_placeholders(&plan, PARAMETERS_OPERATION)?;
+                let parameters = StatementParameters::of_plan(&plan, parameter_count, PARAMETERS_OPERATION)?;
+                Ok::<_, DataFusionError>((plan, parameters))
             }
                 .instrument(DatafusionAlgeonFlightSqlService::query_stage_span(&query_span, "planning")) => {
                 match result {
@@ -815,63 +869,34 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
             planning_lease.finish_captured("planning", &status, captured);
             return Err(status);
         }
-        if let Err(error) = reject_parameterized_plan(
-            &logical_plan,
-            "algeon_datafusion.server.flight.do_action_create_prepared_statement.parameter_binding",
-        ) {
-            let (status, captured) = datafusion_error_to_status_and_capture(
-                error,
-                "algeon_datafusion.server.flight.do_action_create_prepared_statement.parameter_binding",
-                FailedStatement::Other,
-            );
-            let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
-            planning_lease.finish_captured("planning", &status, captured);
-            return Err(status);
-        }
         if let Err(error) = self.verify_prepared_statement_plan(&logical_plan) {
             let (status, captured) = adapter_error_to_status_and_capture(error);
             let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
             planning_lease.finish_captured("planning", &status, captured);
             return Err(status);
         }
-        let dataset_schema = match flight_result_schema(&state, &logical_plan) {
-            Ok(schema) => schema,
-            Err(error) => {
-                let (status, captured) = datafusion_error_to_status_and_capture(
-                    error,
-                    "algeon_datafusion.server.flight.do_action_create_prepared_statement.dataset_schema",
-                    FailedStatement::Other,
-                );
+        let schemas = match prepared_schemas(&state, &logical_plan, &parameters) {
+            Ok(schemas) => schemas,
+            Err(failure) => {
+                let (status, captured) = *failure;
                 let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
                 planning_lease.finish_captured("planning", &status, captured);
                 return Err(status);
             },
-        };
-        let dataset_schema_ipc = if self.prepared_statement_has_result_set(&logical_plan) {
-            match schema_to_ipc_bytes(&dataset_schema) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    let (status, captured) = arrow_error_to_status_and_capture(
-                        error,
-                        "algeon_datafusion.server.flight.do_action_create_prepared_statement.dataset_schema_ipc",
-                        "failed to encode Flight SQL prepared-statement dataset schema",
-                    );
-                    let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
-                    planning_lease.finish_captured("planning", &status, captured);
-                    return Err(status);
-                },
-            }
-        } else {
-            Bytes::new()
         };
 
         // DDL prepares without a result-set schema; classify it once here so
         // neither execution channel re-plans to decide whether a re-run of the
         // held handle should be deduplicated into a no-op.
         let no_result_ddl = matches!(logical_plan, LogicalPlan::Ddl(_));
-        let entry =
-            PreparedStatementEntry::new(sql, no_result_ddl, execution_domain, forest_model_digests(&logical_plan));
-        self.store_prepared_statement(planning_lease, query_id, caller, correlation_id, entry, dataset_schema_ipc)
+        let entry = PreparedStatementEntry::new(
+            sql,
+            no_result_ddl,
+            execution_domain,
+            forest_model_digests(&logical_plan),
+            parameters,
+        );
+        self.store_prepared_statement(planning_lease, query_id, caller, correlation_id, entry, schemas)
     }
 
     async fn do_action_close_prepared_statement(
@@ -1059,11 +1084,11 @@ impl DatafusionAlgeonFlightSqlService {
         // An inner statement that does not parse is reported by the execution
         // that plans it, exactly as for the statement query endpoint.
         if let Ok(statement) = self.parse_flight_statement(inner_sql)
-            && let Err(error) = reject_parameterized_statement(
-                &statement,
-                "algeon_datafusion.server.flight.do_action_create_prepared_statement.parameter_binding",
-            )
+            && has_placeholders(&statement)
         {
+            let error = placeholders_not_accepted(
+                "algeon_datafusion.server.flight.do_action_create_prepared_statement.parameter_binding",
+            );
             return Err(fail(adapter_error_to_status_and_capture(error)));
         }
         let dataset_schema_ipc = schema_to_ipc_bytes(coverage_schema().as_ref()).map_err(|error| {
@@ -1073,8 +1098,15 @@ impl DatafusionAlgeonFlightSqlService {
                 "failed to encode Flight SQL prepared-statement dataset schema",
             ))
         })?;
-        let entry = PreparedStatementEntry::new(sql, false, StatementExecutionDomain::Data, Vec::new());
-        self.store_prepared_statement(planning_lease, query_id, caller, correlation_id, entry, dataset_schema_ipc)
+        let entry = PreparedStatementEntry::new(
+            sql,
+            false,
+            StatementExecutionDomain::Data,
+            Vec::new(),
+            StatementParameters::default(),
+        );
+        let schemas = PreparedSchemas { dataset: dataset_schema_ipc, parameters: Bytes::new() };
+        self.store_prepared_statement(planning_lease, query_id, caller, correlation_id, entry, schemas)
     }
 
     fn store_prepared_statement(
@@ -1084,7 +1116,7 @@ impl DatafusionAlgeonFlightSqlService {
         caller: Owner,
         correlation_id: Option<String>,
         entry: PreparedStatementEntry,
-        dataset_schema_ipc: Bytes,
+        schemas: PreparedSchemas,
     ) -> Result<ActionCreatePreparedStatementResult, Status> {
         // Flight SQL's CreatePreparedStatement response has no query_id field.
         // Reuse the returned opaque handle as this action's query_id so the
@@ -1109,10 +1141,49 @@ impl DatafusionAlgeonFlightSqlService {
 
         Ok(ActionCreatePreparedStatementResult {
             prepared_statement_handle: handle.into_bytes().into(),
-            dataset_schema: dataset_schema_ipc,
-            parameter_schema: Bytes::new(),
+            dataset_schema: schemas.dataset,
+            parameter_schema: schemas.parameters,
         })
     }
+}
+
+/// IPC schemas that `CreatePreparedStatement` returns. Empty bytes mean that
+/// the statement has none.
+struct PreparedSchemas {
+    dataset: Bytes,
+    parameters: Bytes,
+}
+
+fn prepared_schemas(
+    state: &SessionState,
+    plan: &LogicalPlan,
+    parameters: &StatementParameters,
+) -> Result<PreparedSchemas, Box<(Status, CapturedError)>> {
+    let encode = |schema: &Schema| {
+        schema_to_ipc_bytes(schema).map_err(|error| {
+            Box::new(arrow_error_to_status_and_capture(
+                error,
+                "algeon_datafusion.server.flight.do_action_create_prepared_statement.schema_ipc",
+                "failed to encode a Flight SQL prepared-statement schema",
+            ))
+        })
+    };
+    let dataset = match flight_result_schema(state, plan) {
+        _ if matches!(plan, LogicalPlan::Ddl(_)) => Bytes::new(),
+        Ok(schema) => encode(&schema)?,
+        // The result types depend on a parameter whose type is unknown until
+        // the client binds it. FlightInfo returns the schema then.
+        Err(_) if !parameters.all_types_are_known() => Bytes::new(),
+        Err(error) => {
+            return Err(Box::new(datafusion_error_to_status_and_capture(
+                error,
+                "algeon_datafusion.server.flight.do_action_create_prepared_statement.dataset_schema",
+                FailedStatement::Other,
+            )));
+        },
+    };
+    let parameters = if parameters.is_empty() { Bytes::new() } else { encode(&parameters.schema())? };
+    Ok(PreparedSchemas { dataset, parameters })
 }
 
 /// Record a Flight request failure that occurs before an attempt begins. The

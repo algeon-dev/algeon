@@ -62,6 +62,8 @@ With both slots occupied, a third compatible request waits in FIFO order.
 By default up to 64 attempts may queue for up to 30 seconds each. A full
 queue or expired wait returns `service_overloaded`. Read results to EOF
 or cancel them. An unread stream can keep a slot occupied until cleanup.
+Set [`admission.query_timeout_ms`](../reference/server-configuration.mdx#query-timeout)
+to bound the queue wait, execution and result delivery of one statement together.
 
 Use the [admission settings](../reference/server-configuration.mdx#admission)
 or [Rust device profiles](./rust-and-datafusion.mdx#admission-configuration).

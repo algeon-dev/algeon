@@ -802,8 +802,11 @@ fn indexed_partial_global_aggregate_spec(indexed_exprs: &[(usize, AggregateExpr)
                         global_valid_count_state_alias(expr.alias.as_str()),
                     ),
                 ],
-                AggregateFunction::Median => {
-                    unreachable!("median aggregate does not have a native filtered global partial/final state")
+                AggregateFunction::Median
+                | AggregateFunction::Percentile
+                | AggregateFunction::ArrayAgg
+                | AggregateFunction::StringAgg => {
+                    unreachable!("a whole-group aggregate does not have a native filtered global partial/final state")
                 },
                 AggregateFunction::Count | AggregateFunction::NUnique => vec![expr.clone()],
                 AggregateFunction::StddevSamp
@@ -863,11 +866,14 @@ fn indexed_partial_global_aggregate_output_schema(
                     false,
                 ));
             },
-            AggregateFunction::Median => {
+            AggregateFunction::Median
+            | AggregateFunction::Percentile
+            | AggregateFunction::ArrayAgg
+            | AggregateFunction::StringAgg => {
                 return Err(QueryError::new(
                     QueryErrorCode::UnsupportedOperator,
                     "query_engine.filtered_global_aggregate.state_schema",
-                    "median aggregate does not have a native filtered global partial/final state",
+                    "a whole-group aggregate does not have a native filtered global partial/final state",
                 )
                 .with_fact("alias", expr.alias.as_str()));
             },

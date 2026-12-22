@@ -60,7 +60,7 @@ pub(crate) fn aggregate_state_contract(spec: &AggregateSpec) -> Option<Aggregate
     for expr in &spec.aggr_exprs {
         if aggregate_expr_is_exact_distinct_count(expr) {
             has_exact_distinct_count = true;
-        } else if expr.function == AggregateFunction::Median || expr.distinct {
+        } else if expr.function.reads_whole_group() || expr.distinct {
             // Non-mergeable functions and non-count distincts have no edge
             // contract here; node capability already rejects those specs.
             return None;
@@ -208,8 +208,8 @@ fn partitioned_merge_rejected_reason(spec: &AggregateSpec, stage: AggregateExecu
     if aggregate_spec_has_floating_statistical_aggregate(spec) {
         return Some("partitioned_merge_floating_statistical_aggregate_unsupported");
     }
-    if aggregate_spec_has_median(spec) {
-        return Some("partitioned_merge_median_unsupported");
+    if aggregate_spec_reads_whole_groups(spec) {
+        return Some("partitioned_merge_whole_group_aggregate_unsupported");
     }
     if distinct_aggregate_count(spec) > 0 {
         return Some("partitioned_merge_distinct_aggregate_unsupported");
@@ -221,8 +221,8 @@ fn aggregate_spec_has_floating_statistical_aggregate(spec: &AggregateSpec) -> bo
     spec.aggr_exprs.iter().any(|expr| expr.function.is_floating_statistical())
 }
 
-fn aggregate_spec_has_median(spec: &AggregateSpec) -> bool {
-    spec.aggr_exprs.iter().any(|expr| expr.function == AggregateFunction::Median)
+fn aggregate_spec_reads_whole_groups(spec: &AggregateSpec) -> bool {
+    spec.aggr_exprs.iter().any(|expr| expr.function.reads_whole_group())
 }
 
 fn aggregate_group_key_exprs(spec: &AggregateSpec) -> String {

@@ -269,6 +269,7 @@ add_library(
   src/join_mixed.cpp
   src/join_filter.cpp
   src/join_left_match.cu
+  src/lists.cpp
   src/unary.cpp
   src/binary.cpp
   src/decimal_arithmetic.cu
@@ -276,6 +277,7 @@ add_library(
   src/concatenate.cpp
   src/reshape.cpp
   src/roaring_bitmap.cu
+  src/rolling.cpp
   src/matrix_pack.cu
   src/validation.cu
   src/dictionary.cpp
@@ -284,6 +286,7 @@ add_library(
   src/search.cpp
   src/copying.cpp
   src/strings.cpp
+  src/temporal_strings.cu
   src/stream_compaction.cpp
   src/ordered_unique.cu
   src/device.cpp

@@ -154,7 +154,7 @@ impl Series {
     /// The returned [`ConsumerCompletionFence`] must be held across the FFI
     /// call that consumes this series; additional inputs are ordered through
     /// [`ConsumerCompletionFence::order_input`] so one fence covers them all.
-    fn resolve_context_output_domain(
+    pub(super) fn resolve_context_output_domain(
         &self,
         ctx: Exec<'_>,
         operation: &'static str,

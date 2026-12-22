@@ -8,7 +8,7 @@ use crate::{
     backend::AnalysisContext,
     datatypes::{
         arrow_decimal_scale_to_cudf_scale, is_narrow_decimal_carry_type, is_supported_ast_cast,
-        is_supported_list_carry_type, is_timestamp_with_timezone, temporal_arithmetic_can_fail_at_runtime,
+        is_supported_list_carry_type, temporal_arithmetic_can_fail_at_runtime,
     },
     expr::{BinaryOp, Expr, LiteralValue},
     source::{
@@ -42,8 +42,11 @@ pub(in crate::source) fn reader_predicate_root_is_supported(expr: &Expr) -> bool
         | Expr::StartsWith { .. }
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }
@@ -113,8 +116,11 @@ pub(in crate::source) fn reader_predicate_expr_is_supported(
         | Expr::StartsWith { .. }
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }
@@ -163,7 +169,6 @@ fn reader_predicate_operator_outputs_boolean(op: BinaryOp) -> bool {
 
 fn reader_predicate_column_type_is_supported(data_type: &DataType, ctx: AnalysisContext<'_>) -> bool {
     ctx.backend().supports_type(data_type)
-        && !is_timestamp_with_timezone(data_type)
         && !is_supported_list_carry_type(data_type)
         && !is_narrow_decimal_carry_type(data_type)
 }
@@ -264,7 +269,10 @@ fn reader_predicate_expr_type(source: &LocalParquetSource, expr: &Expr) -> Optio
         | Expr::LTrim { .. }
         | Expr::RTrim { .. }
         | Expr::Concat(_) => Some(DataType::Utf8),
-        Expr::StringLength { output_type, .. } => Some(output_type.clone()),
+        Expr::StringLength { output_type, .. }
+        | Expr::StringFunction { output_type, .. }
+        | Expr::ListFunction { output_type, .. }
+        | Expr::Extremum { output_type, .. } => Some(output_type.clone()),
         Expr::RegexpReplace { output_type, .. } => Some(output_type.clone()),
         Expr::DateTrunc { output_type, .. } => Some(output_type.clone()),
         Expr::Substring { .. }
@@ -327,8 +335,12 @@ fn reader_predicate_literal_is_supported_for_type(
         DataType::Time64(unit) => {
             matches!(value, LiteralValue::Time64 { unit: literal_unit, .. } if literal_unit == unit)
         },
-        DataType::Timestamp(unit, None) => {
-            matches!(value, LiteralValue::Timestamp { unit: literal_unit, .. } if literal_unit == unit)
+        DataType::Timestamp(unit, timezone) => {
+            matches!(
+                value,
+                LiteralValue::Timestamp { unit: literal_unit, timezone: literal_timezone, .. }
+                    if literal_unit == unit && literal_timezone.is_some() == timezone.is_some()
+            )
         },
         DataType::Duration(unit) => {
             matches!(value, LiteralValue::Duration { unit: literal_unit, .. } if literal_unit == unit)
@@ -409,8 +421,11 @@ pub(in crate::source) fn reader_predicate_source_contract_shape_is_supported(
         | Expr::StartsWith { .. }
         | Expr::EndsWith { .. }
         | Expr::StringLength { .. }
+        | Expr::StringFunction { .. }
+        | Expr::ListFunction { .. }
         | Expr::RegexpReplace { .. }
         | Expr::Concat(_)
+        | Expr::Extremum { .. }
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }

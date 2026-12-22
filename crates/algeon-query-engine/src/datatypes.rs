@@ -3,9 +3,9 @@
 //! Arrow-to-cuDF dtype conversion and native type support are re-exported
 //! from the component's own Arrow interop contract
 //! (`cudf::interop::arrow_host`). A rejected conversion returns the cuDF error
-//! with its code and `reason` detail. Timezone-aware timestamps and supported
-//! list columns convert only as carry types; operator validation rejects them
-//! where their semantics are unsupported.
+//! with its code and `reason` detail. A timestamp with a timezone converts to
+//! its UTC instant, and supported list columns convert only as carry types;
+//! operator validation rejects both where their semantics are unsupported.
 
 use arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
 use cudf::{ScalarValue, TimestampResolution};
@@ -62,7 +62,7 @@ pub(crate) fn cudf_scalar_value(value: &LiteralValue) -> Result<ScalarValue, Unr
         LiteralValue::Time64 { raw, unit } | LiteralValue::Duration { raw, unit } => {
             ScalarValue::Duration { raw: *raw, resolution: timestamp_unit_to_cudf_resolution(unit) }
         },
-        LiteralValue::Timestamp { raw, unit } => {
+        LiteralValue::Timestamp { raw, unit, .. } => {
             ScalarValue::Timestamp { raw: *raw, resolution: timestamp_unit_to_cudf_resolution(unit) }
         },
         LiteralValue::IntervalMonthDayNano { .. } => return Err(UnrepresentableLiteral::Interval),

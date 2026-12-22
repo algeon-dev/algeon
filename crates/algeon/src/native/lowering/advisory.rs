@@ -118,7 +118,8 @@ pub(super) fn attach_input(
         | NormalizedNativeInput::GpuResidentSource(_)
         | NormalizedNativeInput::Sort(_)
         | NormalizedNativeInput::Window(_)
-        | NormalizedNativeInput::Union(_) => return Ok(()),
+        | NormalizedNativeInput::Union(_)
+        | NormalizedNativeInput::Unnest(_) => return Ok(()),
     };
     attach(builder, output.node, &output.schema, frontend)
 }

@@ -583,7 +583,7 @@ impl GpuExecutionPool {
             let _resource_epoch = resource_epoch;
             let _class_permit = class_permit;
             let seat = seats.occupy(kind).await;
-            run_counted_job_scoped(job_guard, seat, build_future).await
+            run_counted_job_scoped(seat, job_guard, build_future).await
         })?;
 
         match AbortOnDropJoinHandle::new(task, Arc::clone(&job)).await {
@@ -643,7 +643,7 @@ impl GpuExecutionPool {
             let _resource_epoch = resource_epoch;
             let _class_permit = class_permit;
             let seat = seats.occupy(kind).await;
-            let _ = run_counted_job(job_guard, seat, future).await;
+            let _ = run_counted_job(seat, job_guard, future).await;
         })?;
         Ok(())
     }
@@ -681,7 +681,7 @@ impl GpuExecutionPool {
             let _resource_epoch = resource_epoch;
             let _class_permit = class_permit;
             let seat = seats.occupy(kind).await;
-            let _ = run_counted_job(job_guard, seat, future).await;
+            let _ = run_counted_job(seat, job_guard, future).await;
         })?;
         Ok(())
     }
@@ -722,7 +722,7 @@ impl GpuExecutionPool {
             let _resource_epoch = resource_epoch;
             let _release_permit = release_permit;
             let seat = seats.occupy(kind).await;
-            let _ = run_counted_job(job_guard, seat, future).await;
+            let _ = run_counted_job(seat, job_guard, future).await;
         })?;
         Ok(())
     }
