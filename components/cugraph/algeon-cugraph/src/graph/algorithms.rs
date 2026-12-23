@@ -288,7 +288,7 @@ impl Graph<Forward> {
     /// Returns an [`SsspResult`] containing
     /// vertex ids, weighted distances, and optionally predecessors.
     pub fn sssp<V>(&mut self, handle: &EnteredContext<'_>, source: V, params: &SsspParams) -> Result<SsspResult>
-    where V: CugraphElement + TryInto<usize> + Copy + std::fmt::Debug {
+    where V: CugraphElement + TryInto<usize> + Copy {
         self.validate_vertex_input_dtype(V::data_type(), "Graph::sssp", "source")?;
         let weight_mode = if self.has_weights { "weighted" } else { "unit_weight" };
         sssp(handle, self, source, params).map_err(|error| error.with_context("weight_mode", weight_mode))

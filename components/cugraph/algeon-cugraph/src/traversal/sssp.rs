@@ -71,13 +71,12 @@ pub(crate) fn sssp<V>(
     params: &SsspParams,
 ) -> Result<SsspResult>
 where
-    V: CugraphElement + TryInto<usize> + Copy + Debug,
+    V: CugraphElement + TryInto<usize> + Copy,
 {
     // `cugraph_sssp` takes the source as `size_t`, so a negative vertex id cannot be addressed.
     let source = source.try_into().map_err(|_| {
         Error::new(ErrorKind::InvalidInput, "sssp")
-            .with_message(format!("SSSP source vertex {source:?} is negative; SSSP requires a non-negative vertex id"))
-            .with_context("source", format!("{source:?}"))
+            .with_message("the SSSP source vertex is negative; SSSP requires a non-negative vertex id")
     })?;
     let cutoff = params.cutoff.map(f64::from).unwrap_or(f64::MAX);
 

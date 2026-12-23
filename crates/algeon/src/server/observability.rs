@@ -555,6 +555,7 @@ pub(super) struct CapturedQuery {
     /// Native execution metrics sealed with `attempt_report`. `None` when the
     /// attempt elected no native execution root.
     native_metrics: Option<Arc<NativeDataFusionExecutionMetrics>>,
+    has_bound_values: bool,
 }
 
 impl CapturedQuery {
@@ -588,6 +589,7 @@ impl CapturedQuery {
             max_metric_records: usize::try_from(max_metric_records).unwrap_or(usize::MAX),
             attempt_report: None,
             native_metrics: None,
+            has_bound_values: false,
         }
     }
 
@@ -612,8 +614,17 @@ impl CapturedQuery {
     pub(super) fn set_attempt_report(
         &mut self,
         report: Arc<QueryAttemptReport>,
-        native_metrics: Option<NativeDataFusionExecutionMetrics>,
+        mut native_metrics: Option<NativeDataFusionExecutionMetrics>,
     ) {
+        // The options of a graph function can be bound, and its metadata repeats some of them.
+        for row in native_metrics
+            .iter_mut()
+            .filter(|_| self.has_bound_values)
+            .flat_map(|metrics| &mut metrics.graph_runtime_rows)
+        {
+            row.algorithm_parameters = "omitted".to_string();
+            row.algorithm_metadata = "omitted".to_string();
+        }
         self.attempt_report = Some(report);
         self.native_metrics = native_metrics.map(Arc::new);
         self.last_touched_at = Instant::now();
@@ -678,10 +689,17 @@ impl CapturedQuery {
                 NativeDataFusionExecutionTsvTemplate::from_report(execution_report),
             )
         });
-        CapturedPlanningRender { planning, physical_explain, native_explain, diagnostics_truncated: planning_truncated }
+        CapturedPlanningRender {
+            planning,
+            physical_explain,
+            native_explain,
+            diagnostics_truncated: planning_truncated,
+            has_bound_values,
+        }
     }
 
     pub(super) fn install_planning(&mut self, rendered: CapturedPlanningRender) {
+        self.has_bound_values = rendered.has_bound_values;
         if let Some(previous) = self.planning.take() {
             self.capture.release_capacity(previous.retained_capacity_bytes);
         }
@@ -1067,6 +1085,7 @@ pub(super) struct CapturedPlanningRender {
     physical_explain: BoundedText,
     native_explain: Option<BoundedText>,
     diagnostics_truncated: bool,
+    has_bound_values: bool,
 }
 
 #[derive(Debug)]

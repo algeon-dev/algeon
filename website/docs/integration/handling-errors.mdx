@@ -516,7 +516,14 @@ and build side. Only the client message names the column.
 PageRank, personalized PageRank, eigenvector centrality, Katz centrality, HITS
 and logistic regression fail with `algorithm_did_not_converge` when they reach
 their iteration limit. Check `iterations`, `max_iterations` and, for the graph
-functions, `tolerance`.
+functions, `tolerance`. A query with
+[bound parameters](./flight-sql-server.mdx#query-parameters) does not report
+these values.
+
+Logistic regression also fails when its solver finds no further step while the
+objective is still above its minimum by more than `change_tolerance`. This
+happens with features of very different ranges, and the coefficients can still
+be near zero. A larger `max_iterations` does not help, so scale the features.
 
 | Function | Change |
 | --- | --- |
@@ -525,8 +532,9 @@ functions, `tolerance`.
 | Logistic regression | Scale the features, or raise `max_iterations`, `tolerance` or `change_tolerance`. |
 
 To accept the last iterate, set `fail_on_nonconvergence => false`. Query stats
-then report `converged=false` for a graph function and the strategy label
-`qn_logistic:max_iterations` or `qn_softmax:max_iterations` for logistic regression.
+then report `converged=false` for a graph function. For logistic regression, the
+strategy label ends in `:max_iterations` or `:stalled`, as in
+`qn_logistic:max_iterations`.
 
 ### Strict unsupported rejection {/* #strict-unsupported-rejection */}
 

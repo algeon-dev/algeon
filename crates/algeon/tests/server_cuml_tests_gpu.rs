@@ -18,7 +18,7 @@ use algeon::{
     },
 };
 use arrow::{
-    array::{Array, BooleanArray, StringArray},
+    array::{Array, BooleanArray, Float32Array, StringArray},
     datatypes::DataType,
     record_batch::RecordBatch,
 };
@@ -186,12 +186,10 @@ async fn flight_sql_forest_predict_rejects_model_bytes_that_change_after_plannin
     let (listener, addr) = free_local_addr();
     let models = tempfile::tempdir().unwrap();
     let model = models.path().join("scorer.json");
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../components/cuml/algeon-cuml/tests/fixtures/forest/xgb_binary_logistic.json"),
-        &model,
-    )
-    .unwrap();
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../components/cuml/algeon-cuml/tests/fixtures/forest");
+    fs::copy(fixtures.join("xgb_binary_logistic.json"), &model).unwrap();
+    fs::copy(fixtures.join("xgb_named_features.json"), models.path().join("named.json")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("server.toml");
     fs::write(
@@ -222,6 +220,25 @@ async fn flight_sql_forest_predict_rejects_model_bytes_that_change_after_plannin
     let batches = execute_batches(&mut client, FOREST_SQL).await;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
     assert_eq!(batches[0].schema().field(1).data_type(), &DataType::Float32);
+
+    // By name, columns in another order than the features score the same.
+    let mut scores = Vec::new();
+    for (columns, binding) in [
+        ("d0 AS amount, d1 AS \"Country\", d2 AS age_days, d3 AS visits", "name"),
+        ("d3 AS visits, d1 AS \"Country\", d0 AS amount, d2 AS age_days", "name"),
+        ("d3 AS visits, d1 AS \"Country\", d0 AS amount, d2 AS age_days", "position"),
+    ] {
+        let sql = format!(
+            "SELECT prediction FROM cuml_forest_predict(input => (SELECT id, {columns} FROM forest_vectors), \
+             model => 'named.json', model_format => 'xgboost_json', feature_binding => '{binding}') ORDER BY row_ordinal"
+        );
+        let batches = execute_batches(&mut client, &sql).await;
+        let column =
+            |batch: &RecordBatch| batch.column(0).as_any().downcast_ref::<Float32Array>().unwrap().values().to_vec();
+        scores.push(batches.iter().flat_map(column).collect::<Vec<_>>());
+    }
+    assert_eq!(scores[0], scores[1]);
+    assert_ne!(scores[0], scores[2]);
 
     // A trailing newline keeps the model valid but changes its bytes, so only
     // the digest check can reject the replanned statement.

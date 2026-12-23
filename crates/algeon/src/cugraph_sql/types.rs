@@ -423,7 +423,7 @@ impl CugraphAlgorithmParams {
             })),
             NativeGraphAlgorithmParams::Louvain(params) => Self::Louvain(CugraphLouvainParams {
                 max_level: params.max_level,
-                threshold: params.threshold,
+                tolerance: params.tolerance,
                 resolution: params.resolution,
             }),
             NativeGraphAlgorithmParams::EigenvectorCentrality(params) => {
@@ -503,7 +503,7 @@ impl CugraphAlgorithmParams {
                 min_weight: params.min_weight,
                 ensemble_size: params.ensemble_size,
                 max_level: params.max_level,
-                threshold: params.threshold,
+                tolerance: params.tolerance,
                 resolution: params.resolution,
                 seed: params.seed,
             }),
@@ -1093,15 +1093,15 @@ impl CugraphGraphEdgePredicateTable {
 pub struct CugraphLouvainParams {
     /// Maximum hierarchy depth / iteration count. Must be >= 1.
     pub max_level: u32,
-    /// Convergence threshold for modularity gain at each level. Must be >= 0.
-    pub threshold: f64,
+    /// Convergence tolerance for modularity gain at each level. Must be >= 0.
+    pub tolerance: f64,
     /// Resolution parameter in the modularity formula. Must be > 0.
     pub resolution: f64,
 }
 
 impl Default for CugraphLouvainParams {
     fn default() -> Self {
-        Self { max_level: 100, threshold: 1.0e-7, resolution: 1.0 }
+        Self { max_level: 100, tolerance: 1.0e-7, resolution: 1.0 }
     }
 }
 
@@ -1375,8 +1375,8 @@ pub struct CugraphEcgParams {
     pub ensemble_size: u32,
     /// Maximum hierarchy depth for final Louvain. Must be >= 1.
     pub max_level: u32,
-    /// Convergence threshold for final Louvain. Must be in (0, 1].
-    pub threshold: f64,
+    /// Convergence tolerance for final Louvain. Must be in (0, 1].
+    pub tolerance: f64,
     /// Resolution parameter in the modularity formula. Must be in (0, 1].
     pub resolution: f64,
     /// RNG seed for the random initial community labels of each Louvain pass.
@@ -1387,7 +1387,7 @@ pub struct CugraphEcgParams {
 impl Default for CugraphEcgParams {
     fn default() -> Self {
         // Matches query_planning::plan::GraphEcgParams::default().
-        Self { min_weight: 0.001, ensemble_size: 10, max_level: 100, threshold: 1.0e-7, resolution: 1.0, seed: 0 }
+        Self { min_weight: 0.001, ensemble_size: 10, max_level: 100, tolerance: 1.0e-7, resolution: 1.0, seed: 0 }
     }
 }
 

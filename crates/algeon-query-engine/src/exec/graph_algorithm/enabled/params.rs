@@ -168,9 +168,9 @@ pub(super) fn louvain_params(params: &GraphLouvainParams) -> Result<LouvainParam
             "query_engine.graph_algorithm.louvain_params",
             "invalid cuGraph Louvain max_level",
         ))?,
-        threshold: NonNegativeF64::new(params.threshold).map_err(map_cugraph_error(
+        tolerance: NonNegativeF64::new(params.tolerance).map_err(map_cugraph_error(
             "query_engine.graph_algorithm.louvain_params",
-            "invalid cuGraph Louvain threshold",
+            "invalid cuGraph Louvain tolerance",
         ))?,
         resolution: PositiveF64::new(params.resolution).map_err(map_cugraph_error(
             "query_engine.graph_algorithm.louvain_params",
@@ -204,8 +204,8 @@ pub(super) fn ecg_params(params: &GraphEcgParams) -> Result<EcgParams> {
         ))?,
         max_level: IterationCount::new(params.max_level)
             .map_err(map_cugraph_error("query_engine.graph_algorithm.ecg_params", "invalid cuGraph ECG max_level"))?,
-        threshold: FractionF64::new(params.threshold)
-            .map_err(map_cugraph_error("query_engine.graph_algorithm.ecg_params", "invalid cuGraph ECG threshold"))?,
+        tolerance: FractionF64::new(params.tolerance)
+            .map_err(map_cugraph_error("query_engine.graph_algorithm.ecg_params", "invalid cuGraph ECG tolerance"))?,
         resolution: FractionF64::new(params.resolution)
             .map_err(map_cugraph_error("query_engine.graph_algorithm.ecg_params", "invalid cuGraph ECG resolution"))?,
         do_expensive_check: false,
@@ -355,16 +355,16 @@ mod tests {
         assert_eq!(limit(Some(-1)).unwrap_err().code(), QueryErrorCode::InvalidPlan);
     }
 
-    /// libcugraph's ECG accepts threshold and resolution only in (0, 1]
+    /// libcugraph's ECG accepts tolerance and resolution only in (0, 1]
     /// (`ecg_impl.cuh`); anything else is a masked native failure on the GPU.
     #[test]
-    fn ecg_params_reject_threshold_and_resolution_outside_the_native_unit_interval() {
-        let at_upper_bound = GraphEcgParams { threshold: 1.0, resolution: 1.0, ..Default::default() };
+    fn ecg_params_reject_tolerance_and_resolution_outside_the_native_unit_interval() {
+        let at_upper_bound = GraphEcgParams { tolerance: 1.0, resolution: 1.0, ..Default::default() };
         assert!(ecg_params(&at_upper_bound).is_ok());
 
-        for (threshold, resolution) in [(0.0, 1.0), (1.5, 1.0), (1.0e-7, 0.0), (1.0e-7, 3.0)] {
-            let params = GraphEcgParams { threshold, resolution, ..Default::default() };
-            assert!(ecg_params(&params).is_err(), "threshold {threshold} resolution {resolution}");
+        for (tolerance, resolution) in [(0.0, 1.0), (1.5, 1.0), (1.0e-7, 0.0), (1.0e-7, 3.0)] {
+            let params = GraphEcgParams { tolerance, resolution, ..Default::default() };
+            assert!(ecg_params(&params).is_err(), "tolerance {tolerance} resolution {resolution}");
         }
     }
 

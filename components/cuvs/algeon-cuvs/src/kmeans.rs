@@ -156,10 +156,7 @@ impl<T: KMeansElement> KMeansModel<T> {
         let n_features = data.columns()?;
         validate_feature_count(n_features, operation)?;
         if params.n_clusters > rows {
-            return Err(invalid_input(
-                operation,
-                format!("n_clusters ({}) must be <= rows ({rows})", params.n_clusters),
-            ));
+            return Err(invalid_input(operation, format!("n_clusters must be at most the number of rows ({rows})")));
         }
         if matches!(params.init, KMeansInit::Array) != initial_centroids.is_some() {
             return Err(invalid_input(

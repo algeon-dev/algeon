@@ -6,7 +6,7 @@
     "params": {
       "max_level": 100,
       "resolution": 1.0,
-      "threshold": 1e-7
+      "tolerance": 1e-7
     },
     "seed": null,
     "versions": {

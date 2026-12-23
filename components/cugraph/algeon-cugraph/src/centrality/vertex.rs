@@ -156,11 +156,8 @@ pub(crate) fn katz_centrality(
             result.num_iterations(),
             params.max_iterations,
             params.tolerance,
-            &format!(
-                "lower alpha (currently {}) below 1/lambda_max, the reciprocal of the largest eigenvalue of the \
-                 adjacency matrix, or raise max_iterations",
-                params.alpha.get()
-            ),
+            "lower alpha below 1/lambda_max, the reciprocal of the largest eigenvalue of the adjacency matrix, or raise \
+             max_iterations",
         ));
     }
     Ok(result)

@@ -34,7 +34,7 @@ use super::{
     validate_similarity_pair_table_schema, vertex_id_domain_for_call,
 };
 #[cfg(feature = "cugraph")]
-use super::{CugraphBfsSource, CugraphBfsSourceVertex};
+use super::{CugraphBfsSource, CugraphBfsSourceVertex, error::invalid_argument};
 use crate::error::{Error, ErrorCode, Result};
 
 #[cfg(not(feature = "cugraph"))]
@@ -182,8 +182,15 @@ pub(super) async fn literal_bfs_source_plan(
             let values = values
                 .into_iter()
                 .map(|value| {
-                    i32::try_from(value)
-                        .map_err(|_| plan(format!("BFS source vertex {value} does not fit Int32 edge domain")))
+                    i32::try_from(value).map_err(|_| {
+                        invalid_argument(
+                            spec.algorithm,
+                            "source_vertices",
+                            "missing_or_invalid_option",
+                            "cugraph_bfs option 'source_vertices' holds a vertex outside the Int32 range of the edge \
+                             columns",
+                        )
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?;
             (DataType::Int32, Arc::new(Int32Array::from(values)) as ArrayRef)

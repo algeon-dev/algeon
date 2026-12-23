@@ -213,7 +213,7 @@ pub cugraph::community::ecg::EcgParams::ensemble_size: cugraph::params::Iteratio
 pub cugraph::community::ecg::EcgParams::max_level: cugraph::params::IterationCount
 pub cugraph::community::ecg::EcgParams::min_weight: cugraph::params::NonNegativeF64
 pub cugraph::community::ecg::EcgParams::resolution: cugraph::params::FractionF64
-pub cugraph::community::ecg::EcgParams::threshold: cugraph::params::FractionF64
+pub cugraph::community::ecg::EcgParams::tolerance: cugraph::params::FractionF64
 impl core::default::Default for cugraph::community::ecg::EcgParams
 pub fn cugraph::community::ecg::EcgParams::default() -> Self
 pub mod cugraph::community::leiden
@@ -228,7 +228,7 @@ pub struct cugraph::community::louvain::LouvainParams
 pub cugraph::community::louvain::LouvainParams::do_expensive_check: bool
 pub cugraph::community::louvain::LouvainParams::max_level: cugraph::params::IterationCount
 pub cugraph::community::louvain::LouvainParams::resolution: cugraph::params::PositiveF64
-pub cugraph::community::louvain::LouvainParams::threshold: cugraph::params::NonNegativeF64
+pub cugraph::community::louvain::LouvainParams::tolerance: cugraph::params::NonNegativeF64
 impl core::default::Default for cugraph::community::louvain::LouvainParams
 pub fn cugraph::community::louvain::LouvainParams::default() -> Self
 pub mod cugraph::community::subgraph
@@ -282,7 +282,7 @@ pub cugraph::community::EcgParams::ensemble_size: cugraph::params::IterationCoun
 pub cugraph::community::EcgParams::max_level: cugraph::params::IterationCount
 pub cugraph::community::EcgParams::min_weight: cugraph::params::NonNegativeF64
 pub cugraph::community::EcgParams::resolution: cugraph::params::FractionF64
-pub cugraph::community::EcgParams::threshold: cugraph::params::FractionF64
+pub cugraph::community::EcgParams::tolerance: cugraph::params::FractionF64
 impl core::default::Default for cugraph::community::ecg::EcgParams
 pub fn cugraph::community::ecg::EcgParams::default() -> Self
 pub struct cugraph::community::EcgResult(_)
@@ -343,7 +343,7 @@ pub struct cugraph::community::LouvainParams
 pub cugraph::community::LouvainParams::do_expensive_check: bool
 pub cugraph::community::LouvainParams::max_level: cugraph::params::IterationCount
 pub cugraph::community::LouvainParams::resolution: cugraph::params::PositiveF64
-pub cugraph::community::LouvainParams::threshold: cugraph::params::NonNegativeF64
+pub cugraph::community::LouvainParams::tolerance: cugraph::params::NonNegativeF64
 impl core::default::Default for cugraph::community::louvain::LouvainParams
 pub fn cugraph::community::louvain::LouvainParams::default() -> Self
 pub struct cugraph::community::LouvainResult(_)
@@ -511,7 +511,7 @@ pub fn cugraph::graph::Graph<cugraph::graph::Forward>::leiden(&mut self, &cugrap
 pub fn cugraph::graph::Graph<cugraph::graph::Forward>::louvain(&mut self, &cugraph::handle::EnteredContext<'_>, &cugraph::community::louvain::LouvainParams) -> cugraph::error::Result<cugraph::community::LouvainResult>
 pub fn cugraph::graph::Graph<cugraph::graph::Forward>::node2vec_random_walks<V: cugraph::types::CugraphElement>(&mut self, &cugraph::handle::EnteredContext<'_>, &mut cugraph::random::RngState, &cugraph::array::DeviceArrayView<'_, V>, &cugraph::sampling::Node2VecRandomWalkParams) -> cugraph::error::Result<cugraph::sampling::RandomWalkResult>
 pub fn cugraph::graph::Graph<cugraph::graph::Forward>::spectral_modularity_maximization(&mut self, &cugraph::handle::EnteredContext<'_>, &mut cugraph::random::RngState, &cugraph::community::clustering::SpectralClusteringParams) -> cugraph::error::Result<cugraph::community::clustering::SpectralClusteringResult>
-pub fn cugraph::graph::Graph<cugraph::graph::Forward>::sssp<V>(&mut self, &cugraph::handle::EnteredContext<'_>, V, &cugraph::traversal::sssp::SsspParams) -> cugraph::error::Result<cugraph::traversal::sssp::SsspResult> where V: cugraph::types::CugraphElement + core::convert::TryInto<usize> + core::marker::Copy + core::fmt::Debug
+pub fn cugraph::graph::Graph<cugraph::graph::Forward>::sssp<V>(&mut self, &cugraph::handle::EnteredContext<'_>, V, &cugraph::traversal::sssp::SsspParams) -> cugraph::error::Result<cugraph::traversal::sssp::SsspResult> where V: cugraph::types::CugraphElement + core::convert::TryInto<usize> + core::marker::Copy
 pub fn cugraph::graph::Graph<cugraph::graph::Forward>::uniform_random_walks<V: cugraph::types::CugraphElement>(&mut self, &cugraph::handle::EnteredContext<'_>, &mut cugraph::random::RngState, &cugraph::array::DeviceArrayView<'_, V>, &cugraph::sampling::RandomWalkParams) -> cugraph::error::Result<cugraph::sampling::RandomWalkResult>
 impl cugraph::graph::Graph<cugraph::graph::Transposed>
 pub fn cugraph::graph::Graph<cugraph::graph::Transposed>::degrees<'a, V: cugraph::types::CugraphElement + 'a>(&mut self, &cugraph::handle::EnteredContext<'_>, impl core::convert::Into<cugraph::VertexSelection<'a, V>>) -> cugraph::error::Result<cugraph::structure::degrees::DegreesResult>
@@ -1568,7 +1568,7 @@ pub fn cugraph::graph::Graph<cugraph::graph::Forward>::leiden(&mut self, &cugrap
 pub fn cugraph::graph::Graph<cugraph::graph::Forward>::louvain(&mut self, &cugraph::handle::EnteredContext<'_>, &cugraph::community::louvain::LouvainParams) -> cugraph::error::Result<cugraph::community::LouvainResult>
 pub fn cugraph::graph::Graph<cugraph::graph::Forward>::node2vec_random_walks<V: cugraph::types::CugraphElement>(&mut self, &cugraph::handle::EnteredContext<'_>, &mut cugraph::random::RngState, &cugraph::array::DeviceArrayView<'_, V>, &cugraph::sampling::Node2VecRandomWalkParams) -> cugraph::error::Result<cugraph::sampling::RandomWalkResult>
 pub fn cugraph::graph::Graph<cugraph::graph::Forward>::spectral_modularity_maximization(&mut self, &cugraph::handle::EnteredContext<'_>, &mut cugraph::random::RngState, &cugraph::community::clustering::SpectralClusteringParams) -> cugraph::error::Result<cugraph::community::clustering::SpectralClusteringResult>
-pub fn cugraph::graph::Graph<cugraph::graph::Forward>::sssp<V>(&mut self, &cugraph::handle::EnteredContext<'_>, V, &cugraph::traversal::sssp::SsspParams) -> cugraph::error::Result<cugraph::traversal::sssp::SsspResult> where V: cugraph::types::CugraphElement + core::convert::TryInto<usize> + core::marker::Copy + core::fmt::Debug
+pub fn cugraph::graph::Graph<cugraph::graph::Forward>::sssp<V>(&mut self, &cugraph::handle::EnteredContext<'_>, V, &cugraph::traversal::sssp::SsspParams) -> cugraph::error::Result<cugraph::traversal::sssp::SsspResult> where V: cugraph::types::CugraphElement + core::convert::TryInto<usize> + core::marker::Copy
 pub fn cugraph::graph::Graph<cugraph::graph::Forward>::uniform_random_walks<V: cugraph::types::CugraphElement>(&mut self, &cugraph::handle::EnteredContext<'_>, &mut cugraph::random::RngState, &cugraph::array::DeviceArrayView<'_, V>, &cugraph::sampling::RandomWalkParams) -> cugraph::error::Result<cugraph::sampling::RandomWalkResult>
 impl cugraph::graph::Graph<cugraph::graph::Transposed>
 pub fn cugraph::graph::Graph<cugraph::graph::Transposed>::degrees<'a, V: cugraph::types::CugraphElement + 'a>(&mut self, &cugraph::handle::EnteredContext<'_>, impl core::convert::Into<cugraph::VertexSelection<'a, V>>) -> cugraph::error::Result<cugraph::structure::degrees::DegreesResult>

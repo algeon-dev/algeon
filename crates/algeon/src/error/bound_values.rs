@@ -15,6 +15,10 @@ use super::{ClientDetail, Error, MAX_SOURCE_CHAIN_DEPTH, diagnostic_error_messag
 /// Stands for the omitted text, in the source chain and in the client message.
 const OMITTED_TEXT: &str = "the underlying message is omitted because it can quote a bound parameter value; run the query with the values written in the SQL to see it";
 
+/// Facts of a solver that did not converge. `iterations` equals the
+/// `max_iterations` option when the solver reached that limit.
+const SOLVER_OPTION_FACTS: [&str; 3] = ["iterations", "max_iterations", "tolerance"];
+
 /// A source error reduced to its message.
 #[derive(Debug)]
 struct RetainedSource {
@@ -36,9 +40,13 @@ impl StdError for RetainedSource {
 
 impl Error {
     /// This error without the texts that can quote a bound parameter value.
-    /// The code, the facts and the messages of Algeon's own errors stay.
+    /// The code, the messages of Algeon's own errors and the facts other than
+    /// solver options stay.
     pub(crate) fn without_bound_values(&self) -> Self {
         let mut error = self.clone_with_message(self.message());
+        for key in SOLVER_OPTION_FACTS {
+            error.facts.remove(key);
+        }
         error.source = retained_sources(self.source_error()).map(|source| Box::new(source) as _);
         let Some(details) = error.details.as_mut() else {
             return error;

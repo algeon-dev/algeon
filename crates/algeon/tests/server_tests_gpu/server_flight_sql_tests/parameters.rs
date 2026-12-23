@@ -152,8 +152,16 @@ async fn run_bound(
             (Err(status), query_id)
         },
     };
-    let stats = get_query_stats_raw(client, &query_id).await;
-    (outcome, stats)
+    // The diagnostics and the native metrics are retained once the report seals.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let stats = get_query_stats_raw(client, &query_id).await;
+        if stats.contains("# sealed=true\n") {
+            return (outcome, stats);
+        }
+        assert!(Instant::now() < deadline, "stats never sealed:\n{stats}");
+        sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A bound value is a literal of the plan, so the texts that render or quote
@@ -169,6 +177,13 @@ async fn planned_and_failed_queries_do_not_show_bound_values() {
         ("SELECT src FROM edges LIMIT $1", int(-8675309), OMITTED, OMITTED),
         // Constant folding casts a value derived from the bound one.
         ("SELECT src FROM edges WHERE src = CAST(upper($1) AS BIGINT)", text("secret-value"), "GetQueryStats", OMITTED),
+        // DataFusion names the column of a computed join key after its expression.
+        (
+            "SELECT a.src FROM edges a JOIN edges b ON make_array(a.src, $1) = make_array(b.dst, $1)",
+            int(8675309),
+            "`left join key 1` of type List",
+            "",
+        ),
     ];
     for (sql, value, message, diagnostic) in failures {
         let (outcome, stats) = run_bound(&mut client, sql, value).await;
@@ -180,7 +195,11 @@ async fn planned_and_failed_queries_do_not_show_bound_values() {
         }
     }
 
-    for sql in ["SELECT dst FROM edges WHERE src < $1", "SELECT dst + $1 AS n FROM edges LIMIT 1"] {
+    for sql in [
+        "SELECT dst FROM edges WHERE src < $1",
+        "SELECT dst + $1 AS n FROM edges LIMIT 1",
+        "SELECT a.src FROM edges a JOIN edges b ON a.src + $1 = b.dst + $1",
+    ] {
         let (outcome, stats) = run_bound(&mut client, sql, int(8675309)).await;
         outcome.expect(sql);
         assert!(stats.contains("\n[physical_plan]\nNativeAdmissionExec\n  AlgeonNativeExec\n"), "{stats}");
@@ -298,6 +317,144 @@ async fn gpu_function_options_accept_parameters() {
     let status = unwrap_flight_status(error);
     assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
     assert!(status.message().contains("'n_components'"), "{status:?}");
+    server.abort();
+}
+
+/// Runs a statement without parameters to its end.
+#[cfg(all(feature = "cugraph", feature = "cuml", feature = "cuvs"))]
+async fn run(client: &mut FlightSqlServiceClient<Channel>, sql: &str) -> std::result::Result<Vec<i64>, tonic::Status> {
+    let info = client.execute(sql.to_string(), None).await.map_err(unwrap_flight_status)?;
+    let stream = client.do_get(info.endpoint[0].ticket.clone().unwrap()).await.map_err(unwrap_flight_status)?;
+    let batches = stream.try_collect::<Vec<_>>().await.map_err(unwrap_flight_status)?;
+    let column = |batch: &RecordBatch| batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec();
+    Ok(batches.iter().flat_map(column).collect())
+}
+
+/// The metadata keys of the solver options of a non-convergence error.
+#[cfg(all(feature = "cugraph", feature = "cuml", feature = "cuvs"))]
+const SOLVER_METADATA: [&str; 3] = ["x-algeon-iterations", "x-algeon-max-iterations", "x-algeon-tolerance"];
+
+#[cfg(all(feature = "cugraph", feature = "cuml", feature = "cuvs"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn options_that_prevent_silent_wrong_results_apply_over_flight_sql() {
+    let (_dir, server, mut client) = strict_edges_server().await;
+
+    // The edge (0, 1) occurs twice, with the weights 5 and 1.
+    let sssp = |option: &str| {
+        format!(
+            "SELECT CAST(distance AS BIGINT) AS distance FROM cugraph_sssp(\
+                 edges => (SELECT src, dst, CAST(5 AS DOUBLE) AS weight FROM edges \
+                           UNION ALL SELECT src, dst, CAST(1 AS DOUBLE) AS weight FROM edges WHERE src = 0), \
+                 source_vertex => 0{option}) ORDER BY distance"
+        )
+    };
+    assert_eq!(run(&mut client, &sssp(", duplicate_edges => 'sum'")).await.unwrap(), [0, 6, 11]);
+    let status = run(&mut client, &sssp("")).await.unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert!(status.message().contains("duplicate_edges"), "{status:?}");
+
+    let pagerank = "SELECT vertex FROM cugraph_pagerank(edges => (SELECT src, dst FROM edges), max_iterations => 1";
+    let logistic = "SELECT id FROM cuml_logistic_regression(\
+                        training => (SELECT src AS id, CAST(dst AS FLOAT) AS x, CAST(src AS INT) AS label FROM edges), \
+                        predict => (SELECT src AS id, CAST(dst AS FLOAT) AS x FROM edges), max_iterations => 1";
+    for (call, rows) in [(pagerank, vec![0, 1, 2]), (logistic, vec![0, 1])] {
+        let status = run(&mut client, &format!("{call})")).await.unwrap_err();
+        assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+        assert_error_metadata(&status, "algorithm_did_not_converge", "dependency_failure", "permanent");
+        assert_eq!(status.metadata().get(SOLVER_METADATA[1]).unwrap(), "1", "{status:?}");
+        assert!(status.message().contains("max_iterations=1"), "{status:?}");
+        let accepted = format!("{call}, fail_on_nonconvergence => false) ORDER BY 1");
+        assert_eq!(run(&mut client, &accepted).await.unwrap(), rows, "{accepted}");
+    }
+    server.abort();
+}
+
+/// The value of an option can be bound, so a message names the option and what
+/// it accepts, and the facts of a solver leave its options out.
+#[cfg(all(feature = "cugraph", feature = "cuml", feature = "cuvs"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gpu_function_errors_do_not_show_bound_values() {
+    let (_dir, server, mut client) = strict_edges_server().await;
+    let narrow = "edges => (SELECT CAST(src AS INT) AS src, CAST(dst AS INT) AS dst FROM edges)";
+    let points = "(SELECT src AS id, CAST(src AS FLOAT) AS x, CAST(dst AS FLOAT) AS y FROM edges)";
+    let float = |value: f64| -> ArrayRef { Arc::new(Float64Array::from(vec![value])) };
+    let failures = [
+        (
+            format!("SELECT vertex FROM cugraph_bfs({narrow}, source_vertices => make_array(CAST($1 AS BIGINT)))"),
+            int(8675309000),
+            "option 'source_vertices'",
+        ),
+        (
+            format!("SELECT vertex FROM cugraph_bfs({narrow}, source_vertex => 0, duplicate_edges => $1)"),
+            text("secret-value"),
+            "'duplicate_edges'",
+        ),
+        (
+            "SELECT vertex FROM cugraph_sssp(edges => (SELECT src, dst, CAST(1 AS DOUBLE) AS weight FROM edges), \
+             source_vertex => $1)"
+                .to_string(),
+            int(-8675309),
+            "source",
+        ),
+        (
+            format!(
+                "SELECT * FROM cuvs_ivf_flat(dataset => {points}, queries => {points}, k => 1, n_lists => 1, metric => $1)"
+            ),
+            text("secret-value"),
+            "'metric'",
+        ),
+        (
+            format!(
+                "SELECT * FROM cuvs_ivf_flat(dataset => {points}, queries => {points}, k => 1, \
+                 metric => 'sqeuclidean', n_lists => $1, n_probes => 1)"
+            ),
+            int(8675309),
+            "n_lists",
+        ),
+        // Only the query stats show why cuVS rejected the build.
+        (
+            format!(
+                "SELECT * FROM cuvs_ivf_pq(dataset => {points}, queries => {points}, k => 1, \
+                 metric => 'sqeuclidean', n_lists => 1, pq_bits => 4, kmeans_trainset_fraction => $1)"
+            ),
+            float(0.8675309),
+            "failed to build",
+        ),
+        (
+            format!("SELECT * FROM cuvs_kmeans(input => {points}, metric => 'sqeuclidean', n_clusters => $1)"),
+            int(8675309),
+            "n_clusters",
+        ),
+        (format!("SELECT * FROM cuml_hdbscan(input => {points}, min_samples => $1)"), int(8675309), "min_samples"),
+    ];
+    for (sql, value, message) in failures {
+        let (outcome, stats) = run_bound(&mut client, &sql, value).await;
+        let status = outcome.expect_err(&sql);
+        assert!(status.message().contains(message), "{sql}: {status:?}");
+        for output in [format!("{status:?}"), stats] {
+            assert!(!output.contains("secret-value") && !output.contains("8675309"), "{sql}: {output}");
+        }
+    }
+
+    // The limit is written in the SQL, but the statement runs with a bound
+    // value, so no solver option shows.
+    let sql = "SELECT vertex FROM cugraph_pagerank(edges => (SELECT src, dst FROM edges), max_iterations => 1, \
+               tolerance => $1)";
+    let (outcome, stats) = run_bound(&mut client, sql, float(8.675309e-9)).await;
+    let status = outcome.unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+    assert!(status.message().contains("pagerank did not converge;"), "{status:?}");
+    assert!(SOLVER_METADATA.iter().all(|key| status.metadata().get(*key).is_none()), "{status:?}");
+    for output in [format!("{status:?}"), stats] {
+        assert!(!output.contains("8.675309") && !output.contains("max_iterations="), "{output}");
+    }
+
+    // A run that succeeds records its options in no caller-visible report.
+    let sql = "SELECT vertex FROM cugraph_bfs(edges => (SELECT src, dst FROM edges), source_vertex => 0, \
+               depth_limit => $1)";
+    let (outcome, stats) = run_bound(&mut client, sql, int(8675309)).await;
+    outcome.unwrap();
+    assert!(!stats.contains("8675309"), "{stats}");
     server.abort();
 }
 

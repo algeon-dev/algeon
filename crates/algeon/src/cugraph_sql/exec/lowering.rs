@@ -549,7 +549,7 @@ pub(super) fn native_algorithm_params(
         },
         CugraphAlgorithmParams::Louvain(params) => GraphAlgorithmParams::Louvain(GraphLouvainParams {
             max_level: params.max_level,
-            threshold: params.threshold,
+            tolerance: params.tolerance,
             resolution: params.resolution,
         }),
         CugraphAlgorithmParams::EigenvectorCentrality(params) => {
@@ -630,7 +630,7 @@ pub(super) fn native_algorithm_params(
             min_weight: params.min_weight,
             ensemble_size: params.ensemble_size,
             max_level: params.max_level,
-            threshold: params.threshold,
+            tolerance: params.tolerance,
             resolution: params.resolution,
             seed: params.seed,
         }),

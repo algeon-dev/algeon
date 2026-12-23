@@ -1,12 +1,15 @@
 cmake_minimum_required(VERSION 3.26)
-project(cuml_rust LANGUAGES C CXX)
 
-include("${CMAKE_CURRENT_LIST_DIR}/../../cuml/cmake/rapids_config.cmake")
+set(CUML_RUST_CUML_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../../cuml")
+include("${CUML_RUST_CUML_SOURCE}/cmake/rapids_config.cmake")
 include(rapids-cmake)
 include(rapids-find)
 include(rapids-cuda)
 include(rapids-cpm)
 rapids_cpm_init()
+
+rapids_cuda_init_architectures(CUML_RUST)
+project(cuml_rust LANGUAGES C CXX CUDA)
 rapids_cmake_install_lib_dir(lib_dir)
 set(CUML_INSTALL_DIR "$ENV{CUML_INSTALL_DIR}" CACHE PATH "Canonical cuML install prefix")
 set(cuml_ROOT "${CUML_INSTALL_DIR}" CACHE PATH "Canonical cuML install prefix")
@@ -41,27 +44,34 @@ find_library(CUDF_RUST_RMM_INTEROP_LIB cudf_rust_rmm_interop
 option(CUML_RUST_ENABLE_TEST_HOOKS "Build native test-only hooks" OFF)
 set(CUML_RUST_SOURCES
   src/error.cpp src/handle.cpp src/abi_checks.cpp src/c_header_smoke.c
-  src/pca.cpp src/tsvd.cpp src/glm.cpp src/hdbscan.cpp src/umap.cpp
+  src/pca.cpp src/tsvd.cpp src/glm.cu src/hdbscan.cpp src/umap.cpp
   src/random_forest.cpp src/forest_inference.cpp)
 if(CUML_RUST_ENABLE_TEST_HOOKS)
   list(APPEND CUML_RUST_SOURCES src/test_support.cpp)
 endif()
 
 add_library(cuml_rust SHARED ${CUML_RUST_SOURCES})
-target_compile_features(cuml_rust PRIVATE cxx_std_20)
+target_compile_features(cuml_rust PRIVATE cxx_std_20 cuda_std_20)
+# The CUDA options of cuML's own build, which compiles the same solver headers.
+target_compile_options(cuml_rust PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda;--expt-relaxed-constexpr;-Wno-deprecated-declarations>")
+target_compile_definitions(cuml_rust PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:CUML_ENABLE_GPU;RAFT_HIDE_DEPRECATION_WARNINGS>")
 set_target_properties(cuml_rust PROPERTIES POSITION_INDEPENDENT_CODE ON
+  CUDA_RUNTIME_LIBRARY Shared
   BUILD_RPATH "$ORIGIN;${CUML_INSTALL_DIR}/lib;${CUDF_INSTALL_DIR}/lib;${CUVS_INSTALL_DIR}/lib;${CUDAToolkit_LIBRARY_DIR}"
   INSTALL_RPATH "$ORIGIN;${CUML_INSTALL_DIR}/lib;${CUDF_INSTALL_DIR}/lib;${CUVS_INSTALL_DIR}/lib;${CUDAToolkit_LIBRARY_DIR}")
 target_include_directories(cuml_rust PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
-  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CUDF_RUST_INCLUDE_DIR}")
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CUDF_RUST_INCLUDE_DIR}"
+  "$<$<COMPILE_LANGUAGE:CUDA>:${CUML_RUST_CUML_SOURCE}/cpp/src>")
 # libcuml.so resolves libcuvs.so only through an $ORIGIN RUNPATH, and a
 # RUNPATH is not inherited by a library's children. Record libcuvs.so as a
 # direct shim dependency so the shim's RUNPATH resolves the canonical copy.
 find_library(CUML_RUST_CUVS_LIB cuvs PATHS "${CUVS_INSTALL_DIR}/lib" "${CUVS_INSTALL_DIR}/lib64"
   NO_DEFAULT_PATH REQUIRED)
-target_link_libraries(cuml_rust PUBLIC cuml::cuml PRIVATE CUDA::cudart CUDA::cuda_driver "${CUDF_RUST_RMM_INTEROP_LIB}"
+target_link_libraries(cuml_rust PUBLIC cuml::cuml PRIVATE CUDA::cudart CUDA::cublas CUDA::cuda_driver "${CUDF_RUST_RMM_INTEROP_LIB}"
   nvforest::nvforest treelite::treelite
   "-Wl,--push-state,--no-as-needed" "${CUML_RUST_CUVS_LIB}" "-Wl,--pop-state")
 target_link_options(cuml_rust PRIVATE "-Wl,--no-undefined" "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/cuml-rust.map")

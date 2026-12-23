@@ -190,3 +190,8 @@ injects two CMake hooks into the CPM-fetched dependencies:
   nvForest revision.
 - `scripts/build/cmake/treelite_disable_openmp.cmake` builds Treelite without
   OpenMP.
+
+cuML's `qnFit` returns the iteration count but not why the solver stopped.
+Algeon's cuML shim therefore compiles the solver headers of the pinned source,
+`cpp/src/glm/qn`, and reads the return code of `qn_fit`. libcuml is not patched.
+Check these private headers when the pin moves.

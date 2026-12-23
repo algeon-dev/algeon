@@ -369,7 +369,7 @@ pub algeon::cugraph_sql::CugraphEcgParams::max_level: u32
 pub algeon::cugraph_sql::CugraphEcgParams::min_weight: f64
 pub algeon::cugraph_sql::CugraphEcgParams::resolution: f64
 pub algeon::cugraph_sql::CugraphEcgParams::seed: u64
-pub algeon::cugraph_sql::CugraphEcgParams::threshold: f64
+pub algeon::cugraph_sql::CugraphEcgParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphEcgParams
 pub fn algeon::cugraph_sql::CugraphEcgParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphEdgeBetweennessCentralityParams
@@ -459,7 +459,7 @@ pub fn algeon::cugraph_sql::CugraphLeidenParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphLouvainParams
 pub algeon::cugraph_sql::CugraphLouvainParams::max_level: u32
 pub algeon::cugraph_sql::CugraphLouvainParams::resolution: f64
-pub algeon::cugraph_sql::CugraphLouvainParams::threshold: f64
+pub algeon::cugraph_sql::CugraphLouvainParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphLouvainParams
 pub fn algeon::cugraph_sql::CugraphLouvainParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphMstParams

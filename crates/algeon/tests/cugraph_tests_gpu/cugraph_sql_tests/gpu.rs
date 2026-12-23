@@ -2096,6 +2096,18 @@ async fn cugraph_sql_gpu_duplicate_edges_follow_the_selected_rule() {
         }
     }
 
+    // A row without an edge id is dropped before the rule applies.
+    let missing_id = "SELECT * FROM (VALUES (0, 1, 10), (0, 1, NULL), (1, 2, 11)) AS t(src, dst, edge_id)";
+    for rule in ["last", "error"] {
+        let sql = format!(
+            "SELECT vertex, distance FROM cugraph_bfs(edges => ({missing_id}), source_vertex => 0, \
+             duplicate_edges => '{rule}') ORDER BY vertex"
+        );
+        let batches = collect(plan(&sql).await, ctx.task_ctx()).await.expect(&sql);
+        let distances = single_batch(&batches).column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(distances.values().as_ref(), [0, 1, 2], "{sql}");
+    }
+
     let unweighted = "SELECT src, dst FROM (VALUES (0, 1), (0, 1), (1, 2)) AS t(src, dst)";
     let physical = plan(&sssp(unweighted, "")).await;
     assert!(displayable(physical.as_ref()).indent(false).to_string().contains("duplicate_edges=last"));
@@ -2810,7 +2822,7 @@ async fn cugraph_sql_gpu_absent_traversal_sources_reach_the_client_as_invalid_in
         ),
         (
             "SELECT vertex FROM cugraph_sssp(edges => (SELECT src, dst FROM raw_edges), source_vertex => -5)",
-            "SSSP source vertex -5 is negative; SSSP requires a non-negative vertex id",
+            "the SSSP source vertex is negative; SSSP requires a non-negative vertex id",
         ),
         (
             "SELECT vertex FROM cugraph_bfs(edges => (SELECT src, dst FROM raw_edges), source_vertex => 99)",

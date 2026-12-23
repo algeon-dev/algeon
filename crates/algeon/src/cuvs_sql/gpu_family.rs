@@ -311,9 +311,7 @@ fn examples(operation: CuvsOperation) -> Value {
         },
         CuvsOperation::PairwiseDistance => json!({ "metric": "sqeuclidean" }),
         CuvsOperation::TopK => json!({ "k": 1, "select": "max" }),
-        CuvsOperation::KMeans => json!({
-            "n_clusters": 8
-        }),
+        CuvsOperation::KMeans => json!({ "n_clusters": 8, "metric": "sqeuclidean" }),
         CuvsOperation::Pca => json!({
             "n_components": 2
         }),

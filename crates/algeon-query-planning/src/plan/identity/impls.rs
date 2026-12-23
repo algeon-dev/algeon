@@ -658,11 +658,11 @@ stable_hash_fields! {
     GraphHitsParams { tolerance, max_iterations, fail_on_nonconvergence, normalize }
     GraphBetweennessCentralityParams { seeds, k, normalized, include_endpoints, exact_vertex_threshold }
     GraphEdgeBetweennessCentralityParams { seeds, k, normalized, exact_vertex_threshold }
-    GraphLouvainParams { max_level, threshold, resolution }
+    GraphLouvainParams { max_level, tolerance, resolution }
     GraphWccParams {}
     GraphSccParams {}
     GraphLeidenParams { max_level, resolution, seed }
-    GraphEcgParams { min_weight, ensemble_size, max_level, threshold, resolution, seed }
+    GraphEcgParams { min_weight, ensemble_size, max_level, tolerance, resolution, seed }
     GraphSpectralClusteringParams { n_clusters, n_eigenvectors, tolerance, seed }
     GraphForceAtlas2Params {
         max_iterations,

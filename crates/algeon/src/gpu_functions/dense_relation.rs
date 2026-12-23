@@ -280,8 +280,8 @@ impl DenseRelationFunction {
                     let accepted = self.option(name).map_or_else(String::new, |option| option.kind.accepted_values());
                     self.invalid_option(
                         name,
-                        "value_argument_not_literal",
-                        format!("{} option '{name}' must be a literal: {accepted}", self.errors.family),
+                        "missing_or_invalid_option",
+                        format!("{} option '{name}' has an unsupported value; expected {accepted}", self.errors.family),
                     )
                 };
                 let value = scalar_json(&invalid, scalar_literal(&invalid, expression.clone())?)?;

@@ -83,6 +83,10 @@ pub cuml::ForestPrecision::Double
 pub cuml::ForestPrecision::Single
 impl cuml::ForestPrecision
 pub fn cuml::ForestPrecision::element(self) -> cudf::core::types::TypeId
+pub enum cuml::LogisticRegressionStop
+pub cuml::LogisticRegressionStop::Converged
+pub cuml::LogisticRegressionStop::MaxIterations
+pub cuml::LogisticRegressionStop::Stalled
 pub enum cuml::MatrixLayout
 pub cuml::MatrixLayout::ColumnMajor
 pub cuml::MatrixLayout::RowMajor
@@ -212,9 +216,9 @@ pub cuml::HdbscanParams::min_samples: usize
 impl core::default::Default for cuml::HdbscanParams
 pub fn cuml::HdbscanParams::default() -> Self
 pub struct cuml::LogisticRegressionFit
-pub cuml::LogisticRegressionFit::converged: bool
 pub cuml::LogisticRegressionFit::iterations: usize
 pub cuml::LogisticRegressionFit::objective: f64
+pub cuml::LogisticRegressionFit::stop: cuml::LogisticRegressionStop
 pub struct cuml::LogisticRegressionModel
 impl cuml::LogisticRegressionModel
 pub fn cuml::LogisticRegressionModel::coefficients(&self) -> &cuml::DeviceBuffer<f32>

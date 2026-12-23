@@ -24,8 +24,8 @@ pub struct EcgParams {
     pub ensemble_size: IterationCount,
     /// Maximum hierarchy depth for final Louvain (default: `100`).
     pub max_level: IterationCount,
-    /// Convergence threshold for final Louvain, in `(0.0, 1.0]` (default: `1e-7`).
-    pub threshold: FractionF64,
+    /// Convergence tolerance for final Louvain, in `(0.0, 1.0]` (default: `1e-7`).
+    pub tolerance: FractionF64,
     /// Resolution parameter (`gamma`) in the modularity formula, in `(0.0, 1.0]`
     /// (default: `1.0`).
     pub resolution: FractionF64,
@@ -40,7 +40,7 @@ impl Default for EcgParams {
             min_weight: NonNegativeF64::new(0.001).expect("literal is non-negative"),
             ensemble_size: IterationCount::new(10).expect("literal is non-zero"),
             max_level: defaults::LOUVAIN_MAX_LEVEL,
-            threshold: defaults::ECG_THRESHOLD,
+            tolerance: defaults::ECG_TOLERANCE,
             resolution: defaults::ECG_RESOLUTION,
             do_expensive_check: false,
         }
@@ -69,7 +69,7 @@ pub(crate) fn ecg(
             params.min_weight.get(),
             usize::from(params.ensemble_size),
             usize::from(params.max_level),
-            params.threshold.get(),
+            params.tolerance.get(),
             params.resolution.get(),
             to_bool_t(params.do_expensive_check),
             &mut result,

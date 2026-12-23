@@ -66,7 +66,7 @@ training IDs. An empty `predict` returns zero rows with the same schema.
 | Classification | `Int32` classes numbered `0` through `C - 1`, with at least two classes | `Int32` class index |
 | Regression | Finite `Float32` | `Float32` value |
 
-The model lasts for one call. A logistic regression that reaches `max_iterations`
+The model lasts for one call. A logistic regression that does not converge
 fails with [`algorithm_did_not_converge`](../integration/handling-errors.mdx#algorithm-did-not-converge).
 Set `fail_on_nonconvergence => false` to score with the last iterate.
 

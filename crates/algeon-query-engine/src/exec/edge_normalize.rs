@@ -55,10 +55,10 @@ pub(super) fn execute_edge_normalize(
 ) -> Result<GpuDataFrame> {
     let retained_normalization_source = input.take_resident_owner();
     let graph_residency = input.graph_residency().cloned();
-    // A bound weight is read by the algorithm, which drops an edge without one.
-    // Dropping it before the duplicate rule keeps it from replacing an edge that
-    // has a weight. The null edge ids stay until graph construction.
-    let null_filter_scope = super::edge_null_filter::EdgeNullFilterScope { weight: true, edge_id: false };
+    // The algorithm reads a bound weight and a bound edge id, and drops an edge
+    // without one. Dropping it before the duplicate rule keeps it from replacing
+    // or repeating an edge that has both.
+    let null_filter_scope = super::edge_null_filter::EdgeNullFilterScope { weight: true, edge_id: true };
     let frame = super::edge_null_filter::filter_null_edge_rows(
         context,
         node_id,

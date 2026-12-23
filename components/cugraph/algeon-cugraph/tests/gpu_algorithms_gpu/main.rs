@@ -2256,7 +2256,7 @@ fn katz_nonconvergence_is_typed_and_names_alpha() {
     assert_eq!(error.context_value("max_iterations"), Some("50"));
     assert_eq!(error.context_value("tolerance"), Some("0.000001"));
     let remedy = error.context_value("remedy").expect("Katz non-convergence names its remedy");
-    assert!(remedy.contains("alpha (currently 0.9)"), "{remedy}");
+    assert!(remedy.contains("lower alpha below 1/lambda_max"), "{remedy}");
     assert!(remedy.contains("max_iterations"), "{remedy}");
 
     let allowed = KatzCentralityParams { fail_on_nonconvergence: false, ..params };

@@ -246,17 +246,18 @@ fn descriptor_for_operation(
         validation_request_schema(descriptor.relation_roles.iter().map(|role| role.as_str()), &options_schema);
     let options = match operation {
         CumlOperation::Tsvd => json!({"n_components": 2}),
-        CumlOperation::ForestPredict => json!({"model": "models/scorer.json", "model_format": "xgboost_json"}),
+        CumlOperation::ForestPredict => json!({"model": "scorer.json", "model_format": "xgboost_json"}),
         CumlOperation::Hdbscan
         | CumlOperation::Umap
         | CumlOperation::LogisticRegression
         | CumlOperation::RandomForestClassifier
         | CumlOperation::RandomForestRegressor => json!({}),
     };
+    // The tables of the quickstart SQL.
     let relations = if supervised {
-        json!({"training": {"table": "training_vectors"}, "predict": {"table": "predict_vectors"}})
+        json!({"training": {"table": "train"}, "predict": {"table": "test"}})
     } else {
-        json!({"input": {"table": "input_vectors"}})
+        json!({"input": {"table": "t"}})
     };
     GpuFunctionDescriptor {
         function_name: descriptor.sql_function_name.to_string(),

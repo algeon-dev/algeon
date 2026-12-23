@@ -116,7 +116,6 @@ pub enum CugraphNativeDefault {
     MaxLevel,
     DepthLimit,
     OutputMode,
-    Threshold,
     Resolution,
     Beta,
     Normalize,
@@ -717,14 +716,14 @@ const ARG_MAX_LEVEL: CugraphArgumentDefinition = value_arg(
     EMPTY_ALLOWED,
     "maximum hierarchy level, at least 1",
 );
-const ARG_THRESHOLD: CugraphArgumentDefinition = value_arg(
-    "threshold",
+const ARG_LOUVAIN_TOLERANCE: CugraphArgumentDefinition = value_arg(
+    "tolerance",
     CugraphArgumentType::Float64,
     false,
-    CugraphDefaultValue::Native(CugraphNativeDefault::Threshold),
+    CugraphDefaultValue::Native(CugraphNativeDefault::Tolerance),
     Some(CugraphValueRange::MinInclusiveF64(0.0)),
     EMPTY_ALLOWED,
-    "non-negative convergence threshold",
+    "non-negative convergence tolerance",
 );
 const ARG_RESOLUTION: CugraphArgumentDefinition = value_arg(
     "resolution",
@@ -735,17 +734,17 @@ const ARG_RESOLUTION: CugraphArgumentDefinition = value_arg(
     EMPTY_ALLOWED,
     "positive community resolution",
 );
-// libcugraph's ECG requires threshold and resolution in (0, 1]
+// libcugraph's ECG requires tolerance and resolution in (0, 1]
 // (`ecg_impl.cuh`), unlike Louvain and Leiden, so it cannot share
-// `ARG_THRESHOLD` or `ARG_RESOLUTION`.
-const ARG_ECG_THRESHOLD: CugraphArgumentDefinition = value_arg(
-    "threshold",
+// `ARG_LOUVAIN_TOLERANCE` or `ARG_RESOLUTION`.
+const ARG_ECG_TOLERANCE: CugraphArgumentDefinition = value_arg(
+    "tolerance",
     CugraphArgumentType::Float64,
     false,
-    CugraphDefaultValue::Native(CugraphNativeDefault::Threshold),
+    CugraphDefaultValue::Native(CugraphNativeDefault::Tolerance),
     Some(CugraphValueRange::OpenClosedF64 { min: 0.0, max: 1.0 }),
     EMPTY_ALLOWED,
-    "convergence threshold in (0, 1]",
+    "convergence tolerance in (0, 1]",
 );
 const ARG_ECG_RESOLUTION: CugraphArgumentDefinition = value_arg(
     "resolution",
@@ -951,7 +950,7 @@ const ARG_LAYOUT_MAX_ITERATIONS: CugraphArgumentDefinition = value_arg(
     CugraphDefaultValue::Native(CugraphNativeDefault::MaxIterations),
     Some(CugraphValueRange::ClosedU64 { min: 1, max: i32::MAX as u64 }),
     EMPTY_ALLOWED,
-    "ForceAtlas2 iteration limit",
+    "ForceAtlas2 iteration count; the layout runs every iteration",
 );
 const ARG_OUTBOUND_ATTRACTION_DISTRIBUTION: CugraphArgumentDefinition = value_arg(
     "outbound_attraction_distribution",
@@ -1159,7 +1158,7 @@ const LOUVAIN_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_CONSTRUCTION_POLICY,
     ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_MAX_LEVEL,
-    ARG_THRESHOLD,
+    ARG_LOUVAIN_TOLERANCE,
     ARG_RESOLUTION,
 ];
 const EIGENVECTOR_ARGUMENTS: &[CugraphArgumentDefinition] = &[
@@ -1274,7 +1273,7 @@ const ECG_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_MIN_WEIGHT,
     ARG_ENSEMBLE_SIZE,
     ARG_MAX_LEVEL,
-    ARG_ECG_THRESHOLD,
+    ARG_ECG_TOLERANCE,
     ARG_ECG_RESOLUTION,
     ARG_SEED,
 ];
@@ -1525,8 +1524,8 @@ fn native_default(field: CugraphNativeDefault, algorithm: CugraphAlgorithm) -> R
         (CugraphNativeDefault::MaxLevel, CugraphAlgorithmParams::Ecg(params)) => json!(params.max_level),
         (CugraphNativeDefault::DepthLimit, CugraphAlgorithmParams::Bfs(params)) => json!(params.depth_limit),
         (CugraphNativeDefault::OutputMode, CugraphAlgorithmParams::Bfs(params)) => json!(params.output.mode.as_str()),
-        (CugraphNativeDefault::Threshold, CugraphAlgorithmParams::Louvain(params)) => json!(params.threshold),
-        (CugraphNativeDefault::Threshold, CugraphAlgorithmParams::Ecg(params)) => json!(params.threshold),
+        (CugraphNativeDefault::Tolerance, CugraphAlgorithmParams::Louvain(params)) => json!(params.tolerance),
+        (CugraphNativeDefault::Tolerance, CugraphAlgorithmParams::Ecg(params)) => json!(params.tolerance),
         (CugraphNativeDefault::Resolution, CugraphAlgorithmParams::Louvain(params)) => json!(params.resolution),
         (CugraphNativeDefault::Resolution, CugraphAlgorithmParams::Leiden(params)) => json!(params.resolution),
         (CugraphNativeDefault::Resolution, CugraphAlgorithmParams::Ecg(params)) => json!(params.resolution),

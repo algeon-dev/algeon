@@ -1194,6 +1194,24 @@ fn an_error_without_bound_values_keeps_only_text_that_quotes_none() {
     assert!(chain.starts_with("the filter failed: the underlying message is omitted"), "{chain}");
     assert!(!format!("{error:?} {chain} {}", error.trusted_diagnostic()).contains("secret-value"), "{chain}");
 
+    // An option written in the SQL goes too, so a client never sees which
+    // options are bound.
+    let error =
+        Error::new(ErrorCode::AlgorithmDidNotConverge, "query_engine.graph.execute", "algorithm did not converge")
+            .with_fact("algorithm", "pagerank")
+            .with_fact("iterations", 100)
+            .with_fact("max_iterations", 100)
+            .with_fact("tolerance", 8675309);
+    assert_eq!(
+        client::client_message(&error).text,
+        "pagerank did not converge after 100 iterations (max_iterations=100, tolerance=8675309); \
+         change the convergence parameters"
+    );
+    assert_eq!(
+        client::client_message(&error.without_bound_values()).text,
+        "pagerank did not converge; change the convergence parameters"
+    );
+
     let column = ClientDetail::Column { name: "price".to_string() };
     let error = construction_error("adapter.test").with_client_detail(column.clone()).without_bound_values();
     assert_eq!(error.client_detail(), Some(&column));
