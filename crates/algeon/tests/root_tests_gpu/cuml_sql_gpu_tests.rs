@@ -759,6 +759,23 @@ async fn logistic_sql_nonconvergence_fails_unless_allowed() {
     assert!(error.fact_value("remedy").is_some_and(|remedy| remedy.contains("fail_on_nonconvergence")));
     let batches = collect(plan(&ctx, &call(", fail_on_nonconvergence => false")).await, ctx.task_ctx()).await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 8);
+
+    // On overlapping classes, features of very different ranges stop the
+    // solver before the limit.
+    let scaled = |scale: &str| {
+        format!(
+            "SELECT prediction FROM cuml_logistic_regression(\
+             training => (SELECT a.id * 8 + b.id AS id, CAST(a.id AS REAL) AS d0, CAST(b.id * {scale} AS REAL) AS d1, \
+                                 CAST(a.id * 2 + (a.id * 3 + b.id * 5) % 7 > b.id + 6 AS INT) AS label \
+                          FROM t a CROSS JOIN t b), \
+             predict => (SELECT id, d0, d1 FROM t))"
+        )
+    };
+    collect(plan(&ctx, &scaled("1.0")).await, ctx.task_ctx()).await.unwrap();
+    let error = collect(plan(&ctx, &scaled("1e6")).await, ctx.task_ctx()).await.unwrap_err();
+    let error = error.find_algeon_error().unwrap();
+    assert_eq!(error.code(), ErrorCode::AlgorithmDidNotConverge);
+    assert!(error.fact_value("remedy").is_some_and(|remedy| remedy.contains("similar ranges")));
     close(backend, ctx);
 }
 

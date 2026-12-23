@@ -1094,7 +1094,7 @@ mod tests {
         for (algorithm, remedy) in [
             (
                 "katz_centrality",
-                "lower alpha (currently 0.5) below 1/lambda_max, the reciprocal of the largest eigenvalue of the adjacency matrix, or raise max_iterations",
+                "lower alpha below 1/lambda_max, the reciprocal of the largest eigenvalue of the adjacency matrix, or raise max_iterations",
             ),
             ("hits", "raise max_iterations or tolerance"),
         ] {

@@ -27,7 +27,7 @@ use crate::{
 ///
 /// let params = LouvainParams {
 ///     max_level: IterationCount::new(50).unwrap(),
-///     threshold: NonNegativeF64::new(1e-6).unwrap(),
+///     tolerance: NonNegativeF64::new(1e-6).unwrap(),
 ///     resolution: PositiveF64::new(1.5).unwrap(),
 ///     do_expensive_check: false,
 /// };
@@ -40,8 +40,8 @@ use crate::{
 pub struct LouvainParams {
     /// Maximum hierarchy depth / iteration count (default: `100`).
     pub max_level: IterationCount,
-    /// Convergence threshold for modularity gain at each level (default: `1e-7`).
-    pub threshold: NonNegativeF64,
+    /// Convergence tolerance for modularity gain at each level (default: `1e-7`).
+    pub tolerance: NonNegativeF64,
     /// Resolution parameter (`gamma`) in the modularity formula (default: `1.0`).
     pub resolution: PositiveF64,
     /// Whether to run expensive input validation checks in the C library
@@ -53,7 +53,7 @@ impl Default for LouvainParams {
     fn default() -> Self {
         Self {
             max_level: defaults::LOUVAIN_MAX_LEVEL,
-            threshold: defaults::LOUVAIN_THRESHOLD,
+            tolerance: defaults::LOUVAIN_TOLERANCE,
             resolution: defaults::LOUVAIN_RESOLUTION,
             do_expensive_check: false,
         }
@@ -80,7 +80,7 @@ pub(crate) fn louvain(
             handle.handle_ptr(),
             graph_ptr,
             usize::from(params.max_level),
-            params.threshold.get(),
+            params.tolerance.get(),
             params.resolution.get(),
             to_bool_t(params.do_expensive_check),
             &mut result,

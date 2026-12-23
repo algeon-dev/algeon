@@ -2763,7 +2763,7 @@ pub query_planning::plan::GraphEcgParams::max_level: u32
 pub query_planning::plan::GraphEcgParams::min_weight: f64
 pub query_planning::plan::GraphEcgParams::resolution: f64
 pub query_planning::plan::GraphEcgParams::seed: u64
-pub query_planning::plan::GraphEcgParams::threshold: f64
+pub query_planning::plan::GraphEcgParams::tolerance: f64
 impl core::default::Default for query_planning::plan::GraphEcgParams
 pub fn query_planning::plan::GraphEcgParams::default() -> Self
 pub struct query_planning::plan::GraphEdgeBetweennessCentralityParams
@@ -2858,7 +2858,7 @@ pub fn query_planning::plan::GraphLeidenParams::default() -> Self
 pub struct query_planning::plan::GraphLouvainParams
 pub query_planning::plan::GraphLouvainParams::max_level: u32
 pub query_planning::plan::GraphLouvainParams::resolution: f64
-pub query_planning::plan::GraphLouvainParams::threshold: f64
+pub query_planning::plan::GraphLouvainParams::tolerance: f64
 impl core::default::Default for query_planning::plan::GraphLouvainParams
 pub fn query_planning::plan::GraphLouvainParams::default() -> Self
 pub struct query_planning::plan::GraphMstParams

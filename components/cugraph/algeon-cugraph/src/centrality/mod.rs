@@ -35,7 +35,7 @@ fn non_convergence_error(
     parameters: &str,
 ) -> Error {
     Error::new(ErrorKind::NonConvergence, algorithm)
-        .with_message(format!("{algorithm} did not converge within {iterations} iterations"))
+        .with_message(format!("{algorithm} did not converge within max_iterations"))
         .with_context("algorithm", algorithm)
         .with_context("iterations", iterations.to_string())
         .with_context("max_iterations", usize::from(max_iterations).to_string())

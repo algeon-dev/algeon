@@ -25,7 +25,7 @@ pub struct MlLogisticRegressionParams {
     pub tolerance: f64,
     /// Nonnegative convergence tolerance on objective change.
     pub change_tolerance: f64,
-    /// Whether a fit that reaches `max_iterations` fails instead of scoring with the
+    /// Whether a fit that does not converge fails instead of scoring with the
     /// last iterate.
     pub fail_on_nonconvergence: bool,
 }

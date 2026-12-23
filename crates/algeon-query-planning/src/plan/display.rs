@@ -581,7 +581,7 @@ fn format_graph_algorithm_params(params: &super::GraphAlgorithmParams) -> String
             params.path_output.map_or_else(|| "none".to_string(), |path| path.max_output_rows.to_string())
         ),
         super::GraphAlgorithmParams::Louvain(params) => {
-            format!("max_level={}:threshold={}:resolution={}", params.max_level, params.threshold, params.resolution)
+            format!("max_level={}:tolerance={}:resolution={}", params.max_level, params.tolerance, params.resolution)
         },
         super::GraphAlgorithmParams::EigenvectorCentrality(params) => {
             format!(
@@ -634,8 +634,8 @@ fn format_graph_algorithm_params(params: &super::GraphAlgorithmParams) -> String
             format!("max_level={}:resolution={}:seed={}", params.max_level, params.resolution, params.seed)
         },
         super::GraphAlgorithmParams::Ecg(params) => format!(
-            "min_weight={}:ensemble_size={}:max_level={}:threshold={}:resolution={}:seed={}",
-            params.min_weight, params.ensemble_size, params.max_level, params.threshold, params.resolution, params.seed,
+            "min_weight={}:ensemble_size={}:max_level={}:tolerance={}:resolution={}:seed={}",
+            params.min_weight, params.ensemble_size, params.max_level, params.tolerance, params.resolution, params.seed,
         ),
         super::GraphAlgorithmParams::SpectralModularityMaximization(params) => format!(
             "n_clusters={}:n_eigenvectors={}:tolerance={}:seed={}",

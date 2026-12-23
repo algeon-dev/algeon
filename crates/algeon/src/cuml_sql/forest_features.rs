@@ -4,7 +4,6 @@
 //! are read from the original bytes.
 
 use query_planning::plan::MlForestModelFormat;
-use serde::Deserialize;
 
 /// Nesting depth of a UBJSON value the scanner follows; XGBoost models nest
 /// about ten levels.
@@ -25,7 +24,7 @@ pub(super) fn read_feature_names(
     format: MlForestModelFormat,
 ) -> Result<Option<Vec<String>>, UnreadableFeatureNames> {
     let names = match format {
-        MlForestModelFormat::XgboostJson => xgboost_json(bytes)?,
+        MlForestModelFormat::XgboostJson => Json { bytes }.xgboost_feature_names().ok_or(UnreadableFeatureNames)?,
         MlForestModelFormat::XgboostUbjson => Ubjson { bytes }.xgboost_feature_names().ok_or(UnreadableFeatureNames)?,
         MlForestModelFormat::LightGbm => lightgbm(bytes)?,
         MlForestModelFormat::XgboostLegacy | MlForestModelFormat::TreeliteCheckpoint => Vec::new(),
@@ -33,17 +32,113 @@ pub(super) fn read_feature_names(
     Ok((!names.is_empty()).then_some(names))
 }
 
-fn xgboost_json(bytes: &[u8]) -> Result<Vec<String>, UnreadableFeatureNames> {
-    #[derive(Deserialize)]
-    struct Model {
-        learner: Learner,
+/// A forward scanner over a JSON model. Treelite's reader accepts `NaN` and
+/// `Infinity`, which XGBoost writes for such values and `serde_json` rejects,
+/// so every scalar outside the names is skipped without being parsed.
+struct Json<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Json<'a> {
+    fn xgboost_feature_names(mut self) -> Option<Vec<String>> {
+        if !self.find_key("learner")? {
+            return None;
+        }
+        if !self.find_key("feature_names")? {
+            return Some(Vec::new());
+        }
+        self.expect(b'[')?;
+        let mut names = Vec::new();
+        while self.peek()? != b']' {
+            if !names.is_empty() {
+                self.expect(b',')?;
+            }
+            names.push(self.text()?);
+        }
+        Some(names)
     }
-    #[derive(Deserialize)]
-    struct Learner {
-        #[serde(default)]
-        feature_names: Vec<String>,
+
+    /// Advances to the value of `key` in the object that starts here, and
+    /// returns whether the object has the key.
+    fn find_key(&mut self, key: &str) -> Option<bool> {
+        self.expect(b'{')?;
+        while self.peek()? != b'}' {
+            let found = self.text()? == key;
+            self.expect(b':')?;
+            if found {
+                return Some(true);
+            }
+            self.skip()?;
+            if self.peek()? != b'}' {
+                self.expect(b',')?;
+            }
+        }
+        Some(false)
     }
-    serde_json::from_slice::<Model>(bytes).map(|model| model.learner.feature_names).map_err(|_| UnreadableFeatureNames)
+
+    /// Skips one value. Brackets are counted instead of matched by kind,
+    /// because the importer validates the document.
+    fn skip(&mut self) -> Option<()> {
+        let mut depth = 0_usize;
+        loop {
+            match self.peek()? {
+                b'"' => self.string().map(drop)?,
+                b'{' | b'[' => {
+                    self.advance(1);
+                    depth += 1;
+                },
+                b'}' | b']' => {
+                    self.advance(1);
+                    depth = depth.checked_sub(1)?;
+                },
+                b',' | b':' if depth > 0 => self.advance(1),
+                _ => {
+                    let length = self.bytes.iter().position(|byte| b",:]}\"[{ \t\r\n".contains(byte))?;
+                    if length == 0 {
+                        return None;
+                    }
+                    self.advance(length);
+                },
+            }
+            if depth == 0 {
+                return Some(());
+            }
+        }
+    }
+
+    fn text(&mut self) -> Option<String> {
+        serde_json::from_slice(self.string()?).ok()
+    }
+
+    /// A string with its quotes and escapes.
+    fn string(&mut self) -> Option<&'a [u8]> {
+        if self.peek()? != b'"' {
+            return None;
+        }
+        let mut escaped = false;
+        let end = self.bytes[1..].iter().position(|byte| {
+            let closes = *byte == b'"' && !escaped;
+            escaped = *byte == b'\\' && !escaped;
+            closes
+        })?;
+        let (string, rest) = self.bytes.split_at(end + 2);
+        self.bytes = rest;
+        Some(string)
+    }
+
+    fn expect(&mut self, byte: u8) -> Option<()> {
+        (self.peek()? == byte).then(|| self.advance(1))
+    }
+
+    /// The next byte that is not whitespace.
+    fn peek(&mut self) -> Option<u8> {
+        self.bytes = self.bytes.trim_ascii_start();
+        self.bytes.first().copied()
+    }
+
+    fn advance(&mut self, length: usize) {
+        self.bytes = &self.bytes[length..];
+    }
 }
 
 /// Reads the `feature_names=` line of the header that precedes the first tree.
@@ -248,7 +343,18 @@ mod tests {
         let json = br#"{"version":[3,0,0],"learner":{"gradient_booster":{"x":[1.5]},"feature_names":["b","a c"]}}"#;
         assert_eq!(names(json, MlForestModelFormat::XgboostJson), some(&["b", "a c"]));
         assert_eq!(names(br#"{"learner":{"feature_names":[]}}"#, MlForestModelFormat::XgboostJson), Ok(None));
-        assert_eq!(names(b"{\"learner\":", MlForestModelFormat::XgboostJson), Err(UnreadableFeatureNames));
+        // XGBoost writes values that are not finite as bare words.
+        let special = br#"{ "a" : [NaN, -Infinity, {"b": "]\\\""}], "learner": {"c": NaN, "feature_names": ["d\u00e9", "\"e"] } }"#;
+        assert_eq!(names(special, MlForestModelFormat::XgboostJson), some(&["d\u{e9}", "\"e"]));
+        assert_eq!(names(br#"{"learner":{"x":Infinity}}"#, MlForestModelFormat::XgboostJson), Ok(None));
+        // The names end three bytes before the end of the model.
+        for length in 0..json.len() - 2 {
+            assert_eq!(
+                names(&json[..length], MlForestModelFormat::XgboostJson),
+                Err(UnreadableFeatureNames),
+                "{length}"
+            );
+        }
 
         let lightgbm = MlForestModelFormat::LightGbm;
         assert_eq!(names(b"tree\nfeature_names=b a\n\nTree=0\n", lightgbm), some(&["b", "a"]));

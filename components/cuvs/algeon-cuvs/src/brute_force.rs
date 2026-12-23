@@ -97,7 +97,10 @@ impl<'data> BruteForceIndex<'data> {
         let operation = "BruteForceIndex::search_into";
         require_nonzero(k, operation, "k")?;
         if k > self.rows {
-            return Err(invalid_input(operation, format!("k ({k}) must be <= indexed rows ({})", self.rows)));
+            return Err(invalid_input(
+                operation,
+                format!("k must be at most the number of indexed rows ({})", self.rows),
+            ));
         }
         validate_matrix_binding(&self.resources, queries, operation)?;
         matrix_layout(queries, operation)?;

@@ -384,6 +384,11 @@ impl Facts {
         self.values.iter().map(|(key, fact)| (*key, fact.value.as_str()))
     }
 
+    #[cfg(feature = "server")]
+    fn remove(&mut self, key: &str) {
+        self.values.remove(key);
+    }
+
     fn insert(&mut self, key: &'static str, value: String) -> bool {
         self.insert_with_log_safety(key, value, false)
     }

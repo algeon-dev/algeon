@@ -93,11 +93,10 @@ pub(super) fn validate_duplicate_edges(
         return Ok(());
     };
     if graph_options.construction_policy == CugraphGraphConstructionPolicy::RawLibcugraph {
-        return Err(invalid_option(format!(
-            "duplicate_edges => '{}' has no effect with construction_policy => 'raw_libcugraph', which passes \
-             duplicate edges to libcugraph; remove one of the two options",
-            rule.as_str()
-        )));
+        return Err(invalid_option(
+            "duplicate_edges has no effect with construction_policy => 'raw_libcugraph', which passes duplicate edges \
+             to libcugraph; remove one of the two options",
+        ));
     }
     if rule == CugraphDuplicateEdges::Sum && !has_weight {
         let message = if algorithm.native_algorithm().consumes_weight() {
@@ -302,11 +301,11 @@ fn apply_option(
                 _ => {},
             }
         },
-        "threshold" if matches!(algorithm, CugraphAlgorithm::Louvain | CugraphAlgorithm::Ecg) => {
-            let threshold = value.as_f64().ok_or_else(invalid)?;
+        "tolerance" if matches!(algorithm, CugraphAlgorithm::Louvain | CugraphAlgorithm::Ecg) => {
+            let tolerance = value.as_f64().ok_or_else(invalid)?;
             match params {
-                CugraphAlgorithmParams::Louvain(params) => params.threshold = threshold,
-                CugraphAlgorithmParams::Ecg(params) => params.threshold = threshold,
+                CugraphAlgorithmParams::Louvain(params) => params.tolerance = tolerance,
+                CugraphAlgorithmParams::Ecg(params) => params.tolerance = tolerance,
                 _ => {},
             }
         },

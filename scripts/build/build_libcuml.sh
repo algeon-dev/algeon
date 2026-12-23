@@ -285,6 +285,8 @@ shim_cmake_args=(
     "-DCUDF_INSTALL_DIR=${cudf_install_dir}"
     "-DCUVS_INSTALL_DIR=${cuvs_install_dir}"
     "-DCUML_RUST_ENABLE_TEST_HOOKS=OFF"
+    "-DCMAKE_BUILD_TYPE=Release"
+    "-DCMAKE_CUDA_ARCHITECTURES=${cuda_architectures}"
 )
 if [[ -f "${shim_build_dir}/CMakeCache.txt" ]]; then
     cached_shim_source="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "${shim_build_dir}/CMakeCache.txt")"
@@ -365,7 +367,7 @@ check_resolved_dependency libcuvs.so "${cuvs_library_path}" cuVS
 check_resolved_dependency libnvforest.so "${install_dir}/lib/libnvforest.so" nvForest
 check_resolved_dependency libtreelite.so "${install_dir}/lib/libtreelite.so" Treelite
 check_needed_allowlist "${shim_library}" \
-    'libcuml[.]so|libcuvs[.]so|libcudart[.]so[.][0-9]+|libcudf_rust_rmm_interop[.]so|librmm[.]so|libnvforest[.]so|libtreelite[.]so'
+    'libcuml[.]so|libcuvs[.]so|libcudart[.]so[.][0-9]+|libcublas[.]so[.][0-9]+|libcudf_rust_rmm_interop[.]so|librmm[.]so|libnvforest[.]so|libtreelite[.]so'
 # nvForest and RMM export CUDA::cudart_static in their link interfaces; the
 # shim must keep resolving the CUDA runtime from the shared libcudart.
 shim_cuda_runtime="$(nm -D --defined-only "${shim_library}" | grep -E '[[:space:]]T cuda' || true)"

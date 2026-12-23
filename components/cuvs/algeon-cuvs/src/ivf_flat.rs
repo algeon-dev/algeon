@@ -62,7 +62,7 @@ impl<T: IvfElement> IvfFlatIndex<T> {
         if params.n_lists == 0 || params.n_lists as usize > rows {
             return Err(invalid_input(
                 operation,
-                format!("n_lists ({}) must be in 1..=dataset rows ({rows})", params.n_lists),
+                format!("n_lists must be between 1 and the number of dataset rows ({rows})"),
             ));
         }
         if params.kmeans_n_iters == 0
@@ -132,14 +132,11 @@ impl<T: IvfElement> IvfFlatIndex<T> {
         if k > self.rows || k > u32::MAX as usize {
             return Err(invalid_input(
                 operation,
-                format!("k ({k}) must be <= indexed rows ({}) and fit u32", self.rows),
+                format!("k must be at most the number of indexed rows ({}) and fit u32", self.rows),
             ));
         }
         if params.n_probes == 0 || params.n_probes > self.n_lists {
-            return Err(invalid_input(
-                operation,
-                format!("n_probes ({}) must be in 1..=n_lists ({})", params.n_probes, self.n_lists),
-            ));
+            return Err(invalid_input(operation, "n_probes must be between 1 and n_lists"));
         }
         validate_matrix_binding(&self.resources, queries, operation)?;
         if matrix_layout(queries, operation)? != MatrixLayout::RowMajor || queries.columns()? != self.columns {

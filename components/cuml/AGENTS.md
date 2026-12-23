@@ -15,6 +15,10 @@ applies; rebase the patch onto the fetched revision instead of dropping the
 hook. `scripts/build/build_libcuml.sh` requires `libnvforest.so` to export
 RMM's per-device resource map, which only the patched allocation references.
 
+`algeon-cuml-sys/native/src/glm.cu` compiles cuML's private `glm/qn` headers
+from the submodule. After a pin change, compare `qn_fit`, its return codes and
+the loss classes with what that file uses.
+
 After a change to the shim headers under `algeon-cuml-sys/native`, regenerate
 the checked-in bindings with `scripts/dev/bindings.sh cuml`. Generated files
 are not edited by hand, and no crate build runs bindgen.

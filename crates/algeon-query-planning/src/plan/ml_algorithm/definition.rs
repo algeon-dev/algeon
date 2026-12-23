@@ -403,7 +403,7 @@ const LOGISTIC_OPTIONS: &[GpuOptionDefinition] = &[
         name: "fail_on_nonconvergence",
         required: false,
         kind: GpuOptionKind::Boolean { default: Some(true) },
-        description: "Fail the query when the fit reaches max_iterations; false scores with the last iterate.",
+        description: "Fail the query when the fit does not converge; false scores with the last iterate.",
     },
 ];
 const RF_CLASSIFIER_FIELDS: &[GpuOutputFieldDefinition] = &[
@@ -539,7 +539,7 @@ const RF_LIMITATIONS: &[&str] = &[
 ];
 const LOGISTIC_LIMITATIONS: &[&str] = &[
     "Training labels must be Int32 contiguous classes 0..C-1 and must not be null; predict must omit label and match the feature dimension.",
-    "Binary labels use logistic loss; three or more classes use softmax. A fit that reaches max_iterations fails unless fail_on_nonconvergence is false. The solver does not report why it stopped, so a fit that meets a tolerance in its last allowed iteration also counts as not converged.",
+    "Binary labels use logistic loss; three or more classes use softmax. A fit that does not converge fails unless fail_on_nonconvergence is false. It either reaches max_iterations or finds no further step while the estimated remaining decrease of the objective is above change_tolerance; features with very different ranges cause the second case, so scale them first. With penalty_l1, the objective of such features can also change by less than change_tolerance while it is far from its minimum, and that fit counts as converged.",
     "probability covers only the predicted class; per-class probabilities are not returned. Class weights are not exposed, so threshold probability to trade precision for recall.",
     "The model is query-local. An empty predict relation returns an empty result without a native call.",
     "Coefficients and scores can differ slightly between runs, because the loss reduction accumulates with floating-point atomics; there is no seed option.",

@@ -77,7 +77,9 @@ apply.
   no object (neither a file nor a non-empty prefix) is
   `source_object_not_found`.
 - For a prepared query with [bound parameters](../integration/flight-sql-server.mdx#query-parameters),
-  a fixed sentence replaces DataFusion's text, which can quote a value.
+  a fixed sentence replaces DataFusion's text, which can quote a value, and
+  `algorithm_did_not_converge` carries no `x-algeon-iterations`,
+  `x-algeon-max-iterations` or `x-algeon-tolerance`.
 - The static text for masked kinds refers to `GetQueryStats` for the query ID
   in the status's `x-algeon-query-id` metadata. Every failure of a registered
   statement (`GetFlightInfo` planning, `DoGet`, `DoPut` updates, prepared

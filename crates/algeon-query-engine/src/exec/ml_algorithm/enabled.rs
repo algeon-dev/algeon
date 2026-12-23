@@ -11,9 +11,9 @@ use cudf::{
 };
 use cuml::{
     ClusterSelectionMethod, CumlResources, DeviceMatrix, ForestInferenceModel, ForestOutput, ForestOutputKind,
-    ForestPrecision, HdbscanFit, HdbscanParams, LogisticRegressionModel, LogisticRegressionParams, OwnedFloat32Matrix,
-    PcaSolver, RandomForestClassifier, RandomForestParams, RandomForestRegressor, SplitCriterion, TsvdModel,
-    TsvdParams, UmapInit, UmapModel, UmapParams,
+    ForestPrecision, HdbscanFit, HdbscanParams, LogisticRegressionModel, LogisticRegressionParams,
+    LogisticRegressionStop, OwnedFloat32Matrix, PcaSolver, RandomForestClassifier, RandomForestParams,
+    RandomForestRegressor, SplitCriterion, TsvdModel, TsvdParams, UmapInit, UmapModel, UmapParams,
 };
 use query_planning::{
     error::{QueryError, QueryErrorCode, RAPIDS_LIBRARY_FACT, Result},
@@ -470,7 +470,11 @@ fn execute_logistic_regression(
     let model = match fit {
         Ok(result) => {
             let loss = if result.0.n_classes() == 2 { "qn_logistic" } else { "qn_softmax" };
-            let convergence = if result.1.converged { "converged" } else { "max_iterations" };
+            let convergence = match result.1.stop {
+                LogisticRegressionStop::Converged => "converged",
+                LogisticRegressionStop::MaxIterations => "max_iterations",
+                LogisticRegressionStop::Stalled => "stalled",
+            };
             guard.finish_with_strategy_label(format!("{loss}:{convergence}"), None, None);
             result.0
         },

@@ -240,16 +240,18 @@ fn cases(schema: &Value, numeric: &str) -> Vec<Case> {
 /// Options whose acceptance depends on another option. libcugraph requires
 /// `n_eigenvectors <= n_clusters`, so probing one raises the other with it. A tolerance
 /// of zero never converges, so probing it allows that where the function can fail for it.
-fn companion_options(function: &str, option: &str, value: &Value) -> Map<String, Value> {
+fn companion_options(
+    function: &str,
+    properties: &Map<String, Value>,
+    option: &str,
+    value: &Value,
+) -> Map<String, Value> {
     let mut companions = Map::new();
     if function == CUGRAPH_SPECTRAL_MODULARITY_MAXIMIZATION_FUNCTION && option == "n_eigenvectors" {
         let clusters = value.as_i64().unwrap_or(2).clamp(2, i64::from(i32::MAX));
         companions.insert("n_clusters".to_string(), json!(clusters));
     }
-    if option == "tolerance"
-        && value.as_f64() == Some(0.0)
-        && function != CUGRAPH_SPECTRAL_MODULARITY_MAXIMIZATION_FUNCTION
-    {
+    if option == "tolerance" && value.as_f64() == Some(0.0) && properties.contains_key("fail_on_nonconvergence") {
         companions.insert("fail_on_nonconvergence".to_string(), json!(false));
     }
     companions
@@ -271,7 +273,7 @@ async fn cugraph_numeric_options_enforce_exactly_the_advertised_bounds() {
             let Some(numeric) = numeric_type(schema) else { continue };
             probed.push(format!("{function}.{option}"));
             for case in cases(schema, numeric) {
-                let mut overrides = companion_options(&function, option, &case.value);
+                let mut overrides = companion_options(&function, &properties, option, &case.value);
                 overrides.insert(option.clone(), case.value.clone());
                 let context = format!("{function} {option} => {}", case.value);
 
@@ -300,8 +302,8 @@ async fn cugraph_numeric_options_enforce_exactly_the_advertised_bounds() {
     for expected in [
         "cugraph_pagerank.alpha",
         "cugraph_katz_centrality.beta",
-        "cugraph_louvain.threshold",
-        "cugraph_ecg.threshold",
+        "cugraph_louvain.tolerance",
+        "cugraph_ecg.tolerance",
         "cugraph_ecg.resolution",
         "cugraph_spectral_modularity_maximization.n_clusters",
         "cugraph_spectral_modularity_maximization.tolerance",
@@ -318,14 +320,14 @@ fn advertised(schema: &Value, option: &str, bound: &str) -> Option<f64> {
     schema["properties"][option][bound].as_f64()
 }
 
-/// Native cuGraph requires ECG's `threshold` and `resolution` in (0.0, 1.0]
+/// Native cuGraph requires ECG's `tolerance` and `resolution` in (0.0, 1.0]
 /// (`ecg_impl.cuh`), while Louvain and Leiden accept any positive resolution
-/// and any non-negative Louvain threshold. The descriptors must say so.
+/// and any non-negative Louvain tolerance. The descriptors must say so.
 #[tokio::test]
 async fn cugraph_community_descriptors_state_the_native_ranges() {
     let ctx = cugraph_context();
     let ecg = describe(&ctx, CUGRAPH_ECG_FUNCTION).await.options_schema;
-    for option in ["threshold", "resolution"] {
+    for option in ["tolerance", "resolution"] {
         assert_eq!(advertised(&ecg, option, "exclusiveMinimum"), Some(0.0), "ecg {option}");
         assert_eq!(advertised(&ecg, option, "maximum"), Some(1.0), "ecg {option}");
         assert_eq!(advertised(&ecg, option, "minimum"), None, "ecg {option}");
@@ -336,8 +338,8 @@ async fn cugraph_community_descriptors_state_the_native_ranges() {
         assert_eq!(advertised(&schema, "resolution", "maximum"), None, "{function}");
     }
     let louvain = describe(&ctx, CUGRAPH_LOUVAIN_FUNCTION).await.options_schema;
-    assert_eq!(advertised(&louvain, "threshold", "minimum"), Some(0.0));
-    assert_eq!(advertised(&louvain, "threshold", "maximum"), None);
+    assert_eq!(advertised(&louvain, "tolerance", "minimum"), Some(0.0));
+    assert_eq!(advertised(&louvain, "tolerance", "maximum"), None);
 }
 
 /// At `tolerance => 0` no convergence test passes. PageRank accepts it when
@@ -625,10 +627,10 @@ async fn cugraph_bfs_targets_require_path_in_sql_and_metadata() {
 }
 
 #[tokio::test]
-async fn cugraph_ecg_sql_rejects_out_of_range_threshold_and_resolution_during_planning() {
+async fn cugraph_ecg_sql_rejects_out_of_range_tolerance_and_resolution_during_planning() {
     let ctx = cugraph_context();
     let ecg = describe(&ctx, CUGRAPH_ECG_FUNCTION).await;
-    for (option, rejected, accepted) in [("resolution", json!(3), json!(1.0)), ("threshold", json!(0), json!(1.0))] {
+    for (option, rejected, accepted) in [("resolution", json!(3), json!(1.0)), ("tolerance", json!(0), json!(1.0))] {
         let overrides = Map::from_iter([(option.to_string(), rejected.clone())]);
         let rejection = plan_rejection(&ctx, &ecg, &overrides)
             .await

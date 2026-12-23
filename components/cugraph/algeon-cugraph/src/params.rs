@@ -12,7 +12,7 @@
 //! | [`UnitF64`] | `∈ (0.0, 1.0)`, finite | *(currently unused: kept for future algorithms)* |
 //! | [`NonNegativeF64`] | `>= 0.0`, finite | centrality `tolerance`, `edge_weight_influence`, `gravity`, `jitter_tolerance` |
 //! | [`ClosedUnitF64`] | `∈ [0.0, 1.0]`, finite | `alpha` (damping factor), `barnes_hut_theta` |
-//! | [`FractionF64`] | `∈ (0.0, 1.0]`, finite | ECG `threshold` and `resolution` |
+//! | [`FractionF64`] | `∈ (0.0, 1.0]`, finite | ECG `tolerance` and `resolution` |
 //! | [`HalfOpenUnitF64`] | `∈ [0.0, 1.0)`, finite | spectral clustering `tolerance` |
 //! | [`ClusterCount`] | `>= 2` (usize) | spectral `n_clusters` |
 //!
@@ -51,10 +51,10 @@ pub(crate) mod defaults {
     pub(crate) const FORCE_ATLAS2_GRAVITY: NonNegativeF64 = NonNegativeF64(1.0);
 
     pub(crate) const LOUVAIN_MAX_LEVEL: IterationCount = IterationCount(NonZeroU32::new(100).unwrap());
-    pub(crate) const LOUVAIN_THRESHOLD: NonNegativeF64 = NonNegativeF64(1e-7);
+    pub(crate) const LOUVAIN_TOLERANCE: NonNegativeF64 = NonNegativeF64(1e-7);
     pub(crate) const LOUVAIN_RESOLUTION: PositiveF64 = PositiveF64(1.0);
 
-    pub(crate) const ECG_THRESHOLD: FractionF64 = FractionF64(1e-7);
+    pub(crate) const ECG_TOLERANCE: FractionF64 = FractionF64(1e-7);
     pub(crate) const ECG_RESOLUTION: FractionF64 = FractionF64(1.0);
 }
 
@@ -499,7 +499,7 @@ impl TryFrom<f64> for ClosedUnitF64 {
 /// A finite `f64` value in the half-open interval `(0.0, 1.0]`.
 ///
 /// Used for parameters libcugraph requires to be positive and at most one,
-/// such as the ECG convergence `threshold` and `resolution`.
+/// such as the ECG convergence `tolerance` and `resolution`.
 ///
 /// # Construction
 ///

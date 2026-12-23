@@ -272,8 +272,16 @@ omit the bound values:
 - A message from DataFusion or Arrow can quote a value, so the error code
   comes with a fixed sentence instead. To see the message, run the query with
   the values written in the SQL.
+- An `algorithm_did_not_converge` error leaves out the iteration count,
+  `max_iterations` and `tolerance`, in the message and in the
+  `x-algeon-iterations`, `x-algeon-max-iterations` and `x-algeon-tolerance`
+  metadata. This applies to every query with parameters, also when the options
+  are written in the SQL.
 - `[physical_plan]` in `GetQueryStats` lists the operators without their
-  expressions, and `[native_explain]` is absent.
+  expressions, and `[native_explain]` is absent. A graph function's
+  `algorithm_parameters` and `algorithm_metadata` read `omitted`.
+- A join key that is an expression, such as `a.id + $1`, is named
+  `left join key 1` instead of after the expression.
 
 The result of `EXPLAIN` or `EXPLAIN ANALYZE` in a prepared query shows the
 bound values.

@@ -410,7 +410,7 @@ fn bfs_examples(_algorithm: CugraphAlgorithm) -> Vec<Value> {
             "multi_source_bfs_table",
             json!({}),
             &[("sources", "bfs_sources")],
-            "SELECT * FROM cugraph_bfs(edges => (SELECT src, dst FROM target_edges), sources => (SELECT vertex_id AS vertex FROM bfs_sources))",
+            "SELECT * FROM cugraph_bfs(edges => (SELECT src, dst FROM target_edges), sources => (SELECT vertex FROM bfs_sources))",
         ),
         bfs_example(
             "target_distances",
@@ -419,7 +419,7 @@ fn bfs_examples(_algorithm: CugraphAlgorithm) -> Vec<Value> {
                 "depth_limit": 4
             }),
             &[],
-            "WITH bfs AS (SELECT vertex, distance FROM cugraph_bfs(edges => (SELECT src, dst FROM target_edges), source_vertex => 123, depth_limit => 4)) SELECT t.vertex_id AS target, b.distance, b.distance IS NOT NULL AS reachable FROM targets t LEFT JOIN bfs b ON b.vertex = t.vertex_id",
+            "WITH bfs AS (SELECT vertex, distance FROM cugraph_bfs(edges => (SELECT src, dst FROM target_edges), source_vertex => 123, depth_limit => 4)) SELECT t.vertex AS target, b.distance, b.distance IS NOT NULL AS reachable FROM targets t LEFT JOIN bfs b ON b.vertex = t.vertex",
         ),
         bfs_example(
             "path_output",
@@ -428,7 +428,7 @@ fn bfs_examples(_algorithm: CugraphAlgorithm) -> Vec<Value> {
                 "output_mode": "path"
             }),
             &[("target_vertices", "targets")],
-            "SELECT * FROM cugraph_bfs(edges => (SELECT src, dst FROM target_edges), source_vertex => 123, target_vertices => (SELECT vertex_id AS vertex FROM targets), output_mode => 'path')",
+            "SELECT * FROM cugraph_bfs(edges => (SELECT src, dst FROM target_edges), source_vertex => 123, target_vertices => (SELECT vertex FROM targets), output_mode => 'path')",
         ),
     ]
 }

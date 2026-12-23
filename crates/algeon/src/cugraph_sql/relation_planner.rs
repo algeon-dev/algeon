@@ -195,7 +195,10 @@ impl CugraphCallSite {
                     self.invalid_option(
                         name,
                         "missing_or_invalid_option",
-                        format!("{} option '{name}' must be a literal: {accepted}", self.function_name()),
+                        format!(
+                            "{} option '{name}' has an unsupported value; expected {accepted}",
+                            self.function_name()
+                        ),
                     )
                 };
                 Ok((name.to_string(), literal_json(&invalid, expression.clone())?))

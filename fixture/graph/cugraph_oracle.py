@@ -249,7 +249,7 @@ def _bfs(cugraph_mod, graph, params: Dict[str, Any]) -> Dict[str, Any]:
 
 def _louvain(cugraph_mod, graph, params: Dict[str, Any]) -> Dict[str, Any]:
     max_iter = int(params.get("max_level", 100))
-    threshold = float(params.get("threshold", 1.0e-7))
+    threshold = float(params.get("tolerance", 1.0e-7))
     resolution = float(params.get("resolution", 1.0))
     df, modularity = cugraph_mod.louvain(
         graph, max_iter=max_iter, threshold=threshold, resolution=resolution
@@ -596,7 +596,7 @@ def _ecg(cugraph_mod, graph, params: Dict[str, Any]) -> Dict[str, Any]:
     min_weight = float(params.get("min_weight", 0.001))
     ensemble_size = int(params.get("ensemble_size", 10))
     max_level = int(params.get("max_level", 100))
-    threshold = float(params.get("threshold", 1.0e-7))
+    threshold = float(params.get("tolerance", 1.0e-7))
     resolution = float(params.get("resolution", 1.0))
     random_state = int(params.get("seed", 0))
     df, modularity = cugraph_mod.ecg(

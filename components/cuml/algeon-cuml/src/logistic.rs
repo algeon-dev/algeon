@@ -29,6 +29,7 @@ unsafe extern "C" {
         change_tol: f64,
         objective: *mut f64,
         iterations: *mut i32,
+        stop: *mut cuml_sys::cuml_qn_stop_t,
     ) -> cuml_sys::cuml_status_t;
 }
 
@@ -43,9 +44,9 @@ pub struct LogisticRegressionParams {
     pub penalty_normalized: bool,
     pub tolerance: f64,
     pub change_tolerance: f64,
-    /// Whether a fit that reaches `max_iterations` fails with
+    /// Whether a fit that does not converge fails with
     /// [`ErrorCode::NonConvergence`]. When false, the model holds the last
-    /// iterate and [`LogisticRegressionFit::converged`] is false.
+    /// iterate and [`LogisticRegressionFit::stop`] tells how the solver stopped.
     pub fail_on_nonconvergence: bool,
 }
 
@@ -95,10 +96,29 @@ impl LogisticRegressionParams {
 pub struct LogisticRegressionFit {
     pub objective: f64,
     pub iterations: usize,
-    /// Whether the solver stopped before `max_iterations`. libcuml returns the
-    /// iteration count but not the stop reason, so a fit that meets a
-    /// tolerance in its last allowed iteration counts as not converged.
-    pub converged: bool,
+    pub stop: LogisticRegressionStop,
+}
+
+/// Why the solver of [`LogisticRegressionModel::fit`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogisticRegressionStop {
+    /// The fit met `tolerance` or `change_tolerance`, or the solver found no
+    /// further step within `change_tolerance` of the minimum. The second case
+    /// is common with many rows, where single-precision rounding of the
+    /// objective hides the remaining decrease. The distance to the minimum is
+    /// estimated from the gradient and the curvature, so it does not depend on
+    /// the units of the features.
+    ///
+    /// The solver applies `change_tolerance` to the decrease of the objective
+    /// over ten iterations. With an L1 penalty and features whose ranges differ
+    /// by orders of magnitude, that test can pass far from the minimum.
+    Converged,
+    /// The fit used `max_iterations` without meeting a tolerance.
+    MaxIterations,
+    /// The solver found no further step although the objective is above its
+    /// minimum by more than `change_tolerance`. Features whose ranges differ by
+    /// orders of magnitude cause this; the coefficients can still be near zero.
+    Stalled,
 }
 
 pub struct LogisticRegressionModel {
@@ -110,21 +130,31 @@ pub struct LogisticRegressionModel {
     binding_id: ExecutionBindingId,
 }
 
-/// The details are the facts a caller needs to change the call.
-fn non_convergence_error(op: &'static str, params: LogisticRegressionParams, fit: LogisticRegressionFit) -> Error {
-    error(
-        ErrorCode::NonConvergence,
-        FailurePhase::OutputValidation,
-        op,
-        format!("logistic regression did not converge within {} iterations", fit.iterations),
-    )
-    .with_detail("algorithm", "logistic_regression")
-    .with_detail("iterations", fit.iterations)
-    .with_detail("max_iterations", params.max_iterations)
-    .with_detail(
-        "remedy",
-        "scale the features, raise max_iterations, or raise tolerance or change_tolerance, or set fail_on_nonconvergence to false \
-         to accept the last iterate",
+/// The error for a fit that did not converge, or `None` for one that did.
+fn non_convergence_error(
+    op: &'static str,
+    params: LogisticRegressionParams,
+    fit: LogisticRegressionFit,
+) -> Option<Error> {
+    let (message, remedy) = match fit.stop {
+        LogisticRegressionStop::Converged => return None,
+        LogisticRegressionStop::MaxIterations => (
+            "logistic regression did not converge within max_iterations",
+            "scale the features, raise max_iterations, or raise tolerance or change_tolerance, or set fail_on_nonconvergence to \
+             false to accept the last iterate",
+        ),
+        LogisticRegressionStop::Stalled => (
+            "logistic regression did not converge: the solver found no further step before the objective reached its minimum",
+            "scale the features to similar ranges, or raise change_tolerance, or set fail_on_nonconvergence to false to accept \
+             the last iterate",
+        ),
+    };
+    Some(
+        error(ErrorCode::NonConvergence, FailurePhase::OutputValidation, op, message)
+            .with_detail("algorithm", "logistic_regression")
+            .with_detail("iterations", fit.iterations)
+            .with_detail("max_iterations", params.max_iterations)
+            .with_detail("remedy", remedy),
     )
 }
 
@@ -185,6 +215,7 @@ impl LogisticRegressionModel {
         let labels_ptr = labels_f32.as_column().device_data_ptr().map_err(|e| from_cudf(OP, e))?.cast();
         let mut objective = 0.0_f64;
         let mut iterations = 0_i32;
+        let mut stop = cuml_sys::CUML_QN_STALLED;
         let params_copy = params;
         let input_ptr = input.as_ptr().cast_mut().cast();
         let coefficient_ptr = coefficients.as_mut_ptr()?.cast();
@@ -213,6 +244,7 @@ impl LogisticRegressionModel {
                         params_copy.change_tolerance,
                         &mut objective,
                         &mut iterations,
+                        &mut stop,
                     )
                 },
                 OP,
@@ -227,13 +259,16 @@ impl LogisticRegressionModel {
                 "native QN fit returned invalid objective or iteration count",
             ));
         }
-        let fit = LogisticRegressionFit {
-            objective,
-            iterations: iterations as usize,
-            converged: (iterations as usize) < params.max_iterations,
+        let stop = match stop {
+            cuml_sys::CUML_QN_CONVERGED => LogisticRegressionStop::Converged,
+            cuml_sys::CUML_QN_MAX_ITERATIONS => LogisticRegressionStop::MaxIterations,
+            _ => LogisticRegressionStop::Stalled,
         };
-        if params.fail_on_nonconvergence && !fit.converged {
-            return Err(non_convergence_error(OP, params, fit));
+        let fit = LogisticRegressionFit { objective, iterations: iterations as usize, stop };
+        if params.fail_on_nonconvergence
+            && let Some(failure) = non_convergence_error(OP, params, fit)
+        {
+            return Err(failure);
         }
         Ok((
             Self {

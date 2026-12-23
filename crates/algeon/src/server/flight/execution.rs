@@ -24,14 +24,14 @@ use tokio_util::task::AbortOnDropHandle;
 use super::{
     CapturedError, CommandPreparedStatementQuery, CoordinatorExecutionTerminal, CoordinatorReportHandoffTerminal,
     CoordinatorTicketPayload, DataFusionError, DatafusionAlgeonFlightSqlService, Error, ErrorCode, FailedStatement,
-    FlightError, FlightInfo, FlightService, Instrument, LogicalPlan, Message, Owner, QueryExecutionGuard, Response,
-    Schema, SendableRecordBatchStream, StatementExecutionDomain, StatementStop, StatementTicketKind, Status, Stream,
-    StreamExt, TicketStatementQuery, TryStreamExt, adapter_error_status, adapter_error_to_status_and_capture,
-    arrow_flight_error_to_status_and_capture, arrow_flight_error_to_status_for_operation, bind_parameters,
-    cancellation_error, coverage_batch, coverage_schema, datafusion_error_to_flight_error,
-    datafusion_error_to_status_and_capture, encode_flight_data_stream, execute_stream, flight_result_schema,
-    forest_model_digests, log_native_planning_report_for_tables, log_statement_status,
-    query_error_to_status_and_capture, query_timeout_error, referenced_table_names,
+    FlightError, FlightInfo, FlightService, Instrument, LogicalPlan, Message, NameComputedJoinKeys, Owner,
+    QueryExecutionGuard, Response, Schema, SendableRecordBatchStream, StatementExecutionDomain, StatementStop,
+    StatementTicketKind, Status, Stream, StreamExt, TicketStatementQuery, TryStreamExt, adapter_error_status,
+    adapter_error_to_status_and_capture, arrow_flight_error_to_status_and_capture,
+    arrow_flight_error_to_status_for_operation, bind_parameters, cancellation_error, coverage_batch, coverage_schema,
+    datafusion_error_to_flight_error, datafusion_error_to_status_and_capture, encode_flight_data_stream,
+    execute_stream, flight_result_schema, forest_model_digests, log_native_planning_report_for_tables,
+    log_statement_status, query_error_to_status_and_capture, query_timeout_error, referenced_table_names,
     status_with_query_id_and_correlation_id, tracing_correlation_id, validate_query, verify_ddl_targets,
     verify_forest_model_identity,
 };
@@ -527,6 +527,9 @@ impl DatafusionAlgeonFlightSqlService {
                     },
                 },
             };
+            if has_bound_values {
+                query_ctx.add_optimizer_rule(Arc::new(NameComputedJoinKeys));
+            }
             let query_state = query_ctx.state();
             let parsed_statement = match ticket_kind {
                 StatementTicketKind::PreparedStatement => self

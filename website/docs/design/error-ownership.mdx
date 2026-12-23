@@ -73,8 +73,10 @@ diagnostics intended for each audience.
 
 A bound parameter value becomes a literal of the plan. For a query with
 [bound parameters](../integration/flight-sql-server.mdx#query-parameters), the
-server masks the literals of a blocking expression and keeps only source
-messages from Algeon, RAPIDS and object storage.
+server masks the literals of a blocking expression, removes the solver options
+from a non-convergence error, and keeps only source messages from Algeon,
+RAPIDS and object storage. Those messages name an option and its accepted
+values, never the value a call supplied.
 
 ### What goes into Flight metadata? {/* #projected-facts */}
 

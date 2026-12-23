@@ -189,7 +189,7 @@ pub const CUGRAPH_PARITY_SPECS: &[ParitySpec] = &[
         label: "louvain/karate@default",
         algorithm: CugraphAlgorithm::Louvain,
         dataset: "karate",
-        params_json: r#"{"max_level":100,"threshold":1e-07,"resolution":1.0}"#,
+        params_json: r#"{"max_level":100,"tolerance":1e-07,"resolution":1.0}"#,
         seed: None,
         truth_source: ParityTruthSource::OracleJson,
         oracle_relpath: Some("karate/louvain__resolution_1_0.json"),
@@ -414,7 +414,7 @@ pub const CUGRAPH_PARITY_SPECS: &[ParitySpec] = &[
         algorithm: CugraphAlgorithm::Ecg,
         dataset: "karate",
         // seed=0 matches GraphEcgParams::default() seed.
-        params_json: r#"{"min_weight":0.001,"ensemble_size":10,"max_level":100,"threshold":1e-07,"resolution":1.0,"seed":0}"#,
+        params_json: r#"{"min_weight":0.001,"ensemble_size":10,"max_level":100,"tolerance":1e-07,"resolution":1.0,"seed":0}"#,
         seed: None,
         truth_source: ParityTruthSource::OracleJson,
         oracle_relpath: Some("karate/ecg__default.json"),

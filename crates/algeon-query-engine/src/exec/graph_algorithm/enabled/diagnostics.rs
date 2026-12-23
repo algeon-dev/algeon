@@ -57,7 +57,7 @@ pub(super) fn graph_algorithm_parameters(params: &GraphAlgorithmParams) -> Strin
             params.depth_limit.map_or_else(|| "none".to_string(), |value| value.to_string())
         ),
         GraphAlgorithmParams::Louvain(params) => {
-            format!("max_level={},threshold={},resolution={}", params.max_level, params.threshold, params.resolution)
+            format!("max_level={},tolerance={},resolution={}", params.max_level, params.tolerance, params.resolution)
         },
         GraphAlgorithmParams::EigenvectorCentrality(params) => {
             format!(
@@ -110,8 +110,8 @@ pub(super) fn graph_algorithm_parameters(params: &GraphAlgorithmParams) -> Strin
             format!("max_level={},resolution={},seed={}", params.max_level, params.resolution, params.seed)
         },
         GraphAlgorithmParams::Ecg(params) => format!(
-            "min_weight={},ensemble_size={},max_level={},threshold={},resolution={},seed={}",
-            params.min_weight, params.ensemble_size, params.max_level, params.threshold, params.resolution, params.seed,
+            "min_weight={},ensemble_size={},max_level={},tolerance={},resolution={},seed={}",
+            params.min_weight, params.ensemble_size, params.max_level, params.tolerance, params.resolution, params.seed,
         ),
         GraphAlgorithmParams::SpectralModularityMaximization(params) => format!(
             "n_clusters={},n_eigenvectors={},tolerance={},seed={}",
@@ -376,7 +376,7 @@ mod tests {
     fn cugraph_nonconvergence_mapping_preserves_actionable_facts() {
         for (algorithm, remedy) in [
             ("eigenvector_centrality", "raise max_iterations or tolerance"),
-            ("katz_centrality", "lower alpha (currently 0.5) below 1/lambda_max or raise max_iterations"),
+            ("katz_centrality", "lower alpha below 1/lambda_max or raise max_iterations"),
             ("hits", "raise max_iterations or tolerance"),
         ] {
             let source = cugraph::Error::new(cugraph::ErrorKind::NonConvergence, algorithm)

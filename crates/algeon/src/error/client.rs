@@ -234,14 +234,23 @@ pub(crate) fn datafusion_error_variant(error: &DataFusionError) -> &'static str 
 fn client_status_message(error: &Error, internal_message: &str) -> String {
     match error.code() {
         // The native layer supplies `remedy` with the parameters to change for the algorithm.
-        // Only a solver with one tolerance reports it.
-        ErrorCode::AlgorithmDidNotConverge => format!(
-            "{} did not converge after {} iterations (max_iterations={}{})",
-            error.fact_value("algorithm").unwrap_or("native algorithm"),
-            error.fact_value("iterations").unwrap_or("unknown"),
-            error.fact_value("max_iterations").unwrap_or("unknown"),
-            error.fact_value("tolerance").map(|tolerance| format!(", tolerance={tolerance}")).unwrap_or_default(),
-        ),
+        // Only a solver with one tolerance reports it. An error of a statement with bound values
+        // has none of these counts and options.
+        ErrorCode::AlgorithmDidNotConverge => {
+            let mut message =
+                format!("{} did not converge", error.fact_value("algorithm").unwrap_or("the native algorithm"));
+            if let Some(iterations) = error.fact_value("iterations") {
+                message.push_str(&format!(" after {iterations} iterations"));
+            }
+            let options = ["max_iterations", "tolerance"]
+                .into_iter()
+                .filter_map(|option| error.fact_value(option).map(|value| format!("{option}={value}")))
+                .collect::<Vec<_>>();
+            if !options.is_empty() {
+                message.push_str(&format!(" ({})", options.join(", ")));
+            }
+            message
+        },
         ErrorCode::SqlParse | ErrorCode::FieldNotFound | ErrorCode::ObjectNotFound | ErrorCode::DataFusionPlanning => {
             error.message().to_string()
         },

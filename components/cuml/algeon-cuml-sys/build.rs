@@ -52,6 +52,8 @@ fn main() {
         "CUDAToolkit_ROOT",
         "CUDA_HOME",
         "CUDA_PATH",
+        "CMAKE_CUDA_ARCHITECTURES",
+        "CUDAARCHS",
     ] {
         println!("cargo:rerun-if-env-changed={name}");
     }
@@ -171,7 +173,15 @@ fn build_from_source(manifest: &Path) {
     // The source-built shim compiles cuDF's installed headers.
     println!("cargo:rerun-if-changed={}", cudf.join("include/cudf_rust").display());
     let shim_install = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("shim-install");
+    let architectures = env::var("CMAKE_CUDA_ARCHITECTURES").or_else(|_| env::var("CUDAARCHS")).unwrap_or_default();
     let mut config = cmake::Config::new(manifest.join("native"));
+    config.define(
+        "CMAKE_CUDA_ARCHITECTURES",
+        match architectures.as_str() {
+            "" | "native" => "NATIVE",
+            selection => selection,
+        },
+    );
     config.define("CMAKE_INSTALL_PREFIX", &shim_install);
     config.define("CUML_INSTALL_DIR", &install);
     config.define("CUDF_INSTALL_DIR", &cudf);

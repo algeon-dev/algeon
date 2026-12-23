@@ -82,11 +82,22 @@ pub(crate) fn plan_gpu_function_call(
     let mut literals = Vec::with_capacity(options.len());
     let mut parameters = Vec::new();
     for (name, expression) in &mut options {
+        let shapes_result = site.shapes_result(name);
+        if !becomes_literal(expression) {
+            let accepted = if shapes_result { "a literal" } else { "a literal, a parameter, or a CAST of one" };
+            return Err(site
+                .invalid_option(
+                    name,
+                    "value_argument_not_literal",
+                    format!("{} option '{name}' must be {accepted}", site.function_name()),
+                )
+                .into());
+        }
         if !has_parameter(expression) {
             literals.push((*name, expression.clone()));
             continue;
         }
-        if site.shapes_result(name) {
+        if shapes_result {
             return Err(site
                 .invalid_option(
                     name,
@@ -94,18 +105,6 @@ pub(crate) fn plan_gpu_function_call(
                     format!(
                         "{} reads '{name}' when the statement is planned, so it cannot be a parameter; write its value \
                          in the SQL",
-                        site.function_name()
-                    ),
-                )
-                .into());
-        }
-        if !becomes_literal(expression) {
-            return Err(site
-                .invalid_option(
-                    name,
-                    "value_argument_not_literal",
-                    format!(
-                        "{} option '{name}' must be a literal, a parameter, or a CAST of one",
                         site.function_name()
                     ),
                 )
