@@ -55,6 +55,8 @@ summing their row counts can double-count rows.
 - `GetQueryStats` adds the plan selection in `[planning]` and observed work in
   `[execution]`. Compare the native fragment's row count with the rows the
   client received. A CPU operator can change the count after GPU execution.
+  For a query with [bound parameters](./flight-sql-server.mdx#query-parameters),
+  `[physical_plan]` lists only the operator names.
 
 See [Connect the plan to an execution](../design/native-lowering.mdx#connect-the-plan-to-an-execution)
 for task, memory and cleanup fields.

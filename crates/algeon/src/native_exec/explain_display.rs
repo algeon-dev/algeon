@@ -181,6 +181,17 @@ fn collect_compact_tree_lines(
     }
 }
 
+/// Writes one line per operator of a projected plan, without the details that
+/// show expressions. A native node keeps its id, which names it in metrics.
+#[cfg(feature = "server")]
+pub(crate) fn write_operator_names(output: &mut impl fmt::Write, plan: &dyn ExecutionPlan) -> fmt::Result {
+    fn write(output: &mut impl fmt::Write, plan: &dyn ExecutionPlan, depth: usize) -> fmt::Result {
+        writeln!(output, "{:1$}{2}", "", depth * 2, plan.name())?;
+        plan.children().into_iter().try_for_each(|child| write(output, child.as_ref(), depth + 1))
+    }
+    write(output, plan, 0)
+}
+
 fn display_only_execute_error() -> DataFusionError {
     DataFusionError::Internal("display-only native explain projection node cannot be executed".to_owned())
 }

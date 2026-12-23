@@ -44,6 +44,7 @@ use crate::{
     capability::CapabilityReason,
     cugraph_sql::is_feature_disabled_execution_plan,
     error::{ClientDetail, Error, ErrorCode, Result},
+    native::LiteralText,
     native_exec::{
         AlgeonNativeExec, GpuFunctionHostOccurrenceExec, NativeExecutionConfig,
         admission::{QueryAdmissionSource, wrap_plan_with_native_admission},
@@ -143,18 +144,19 @@ pub(crate) fn final_plan_requirement_error(
             // and role, like the cast, function, or expression text, quote
             // the query caller's own schema and SQL, so they travel as client
             // detail, out of `message()`, which the server logs verbatim.
-            let client_detail = match detail.blocking_column() {
-                Some(column) => ClientDetail::UnsupportedColumn {
+            error = match detail.blocking_column() {
+                Some(column) => error.with_client_detail(ClientDetail::UnsupportedColumn {
                     name: column.name.clone(),
                     data_type: column.data_type.clone(),
                     role: column.role,
+                }),
+                None => {
+                    let masked = detail.blocking_with(LiteralText::Masked).map(|masked| masked.text().to_string());
+                    error.with_blocking_subject(blocking.text().to_string(), masked)
                 },
-                None => ClientDetail::BlockingSubject { text: blocking.text().to_string() },
-            };
-            error = error
-                .with_log_safe_fact("reason", capability_reason.code())
-                .with_log_safe_fact("blocking_kind", blocking.kind())
-                .with_client_detail(client_detail);
+            }
+            .with_log_safe_fact("reason", capability_reason.code())
+            .with_log_safe_fact("blocking_kind", blocking.kind());
         }
     }
     error

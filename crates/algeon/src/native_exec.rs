@@ -82,6 +82,8 @@ pub(crate) use common::{NativeHostOutputCursor, native_host_output_stream, run_g
 #[cfg(feature = "cugraph")]
 #[cfg(feature = "cugraph")]
 pub(crate) use self::composed::composed_admission_capability_evidence;
+#[cfg(feature = "server")]
+pub(crate) use self::explain_display::write_operator_names;
 pub(crate) use self::{
     admission::{QueryAdmissionSource, plan_is_query_admission_wrapped},
     composed::producer_bound_capability_evidence,

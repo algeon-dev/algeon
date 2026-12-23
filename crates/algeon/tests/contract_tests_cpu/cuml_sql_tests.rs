@@ -9,12 +9,14 @@ use std::{
 #[cfg(feature = "cuml")]
 use std::{os::unix::fs::symlink, process::Command, sync::mpsc, thread, time::Duration};
 
+#[cfg(feature = "cuml")]
+use algeon::cuml_sql::DenseVectorBinding;
 use algeon::{
     cuml_sql::{
         CUML_FOREST_PREDICT_FUNCTION, CUML_HDBSCAN_FUNCTION, CUML_LOGISTIC_REGRESSION_FUNCTION,
         CUML_OPERATION_REGISTRY, CUML_RANDOM_FOREST_CLASSIFIER_FUNCTION, CUML_RANDOM_FOREST_REGRESSOR_FUNCTION,
         CUML_TSVD_FUNCTION, CUML_UMAP_FUNCTION, CumlAlgoExec, CumlLogicalNode, CumlModelStoreConfig, CumlOperation,
-        CumlSqlConfig, DenseVectorBinding, GpuOptionKind, MlRelationRole, cuml_options_json_schema,
+        CumlSqlConfig, GpuOptionKind, MlRelationRole, cuml_options_json_schema,
     },
     error::{DataFusionErrorExt, ErrorCode},
     gpu_coverage::validate_query,

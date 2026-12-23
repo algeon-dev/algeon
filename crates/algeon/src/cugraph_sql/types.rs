@@ -117,6 +117,7 @@ impl CugraphAlgorithmSpec {
 
     /// The rule graph construction applies to edges that share a vertex pair,
     /// or `None` when the construction policy leaves the edge list as it is.
+    #[cfg(feature = "cugraph")]
     pub(crate) fn duplicate_edges(&self) -> Option<CugraphDuplicateEdges> {
         match self.graph_options.construction_policy {
             CugraphGraphConstructionPolicy::RawLibcugraph => None,

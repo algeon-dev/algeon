@@ -24,8 +24,9 @@ use super::{
     SessionContext, SessionStateBuilder, StatementExecutionDomain, StatementTicketKind, Status, Ticket,
     TicketStatementQuery, adapter_error_status, adapter_error_to_status_and_capture, arrow_error_to_status_and_capture,
     bind_parameters, coverage_schema, datafusion_error_to_status_and_capture, flight_result_schema,
-    forest_model_digests, has_placeholders, number_placeholders, placeholders_not_accepted, server_shutdown_error,
-    status_with_query_id_and_correlation_id, verify_ddl_targets, verify_flight_info_plan,
+    forest_model_digests, has_placeholders, number_placeholders, placeholders_not_accepted,
+    query_error_to_status_and_capture, server_shutdown_error, status_with_query_id_and_correlation_id,
+    verify_ddl_targets, verify_flight_info_plan,
 };
 use crate::{
     build_info::{ALGEON_VERSION_FUNCTION, is_algeon_version_table_source},
@@ -274,6 +275,7 @@ impl DatafusionAlgeonFlightSqlService {
         expected_forest_model_digests: Option<Vec<MlForestModelDigest>>,
         parameters: Option<Arc<ParameterBinding>>,
     ) -> Result<FlightInfo, Status> {
+        let has_bound_values = parameters.is_some();
         self.expire_stale_tickets(Instant::now());
         // Before ticket issuance there is no per-query token, so planning
         // observes the server shutdown token directly; `do_action_cancel_query`
@@ -338,10 +340,11 @@ impl DatafusionAlgeonFlightSqlService {
                         if let Some(attempt) = attempt.as_ref() {
                             attempt.planning_failed(&error);
                         }
-                        let (status, captured) = datafusion_error_to_status_and_capture(
+                        let (status, captured) = query_error_to_status_and_capture(
                             error,
                             ticket_kind.create_logical_plan_operation(),
                             FailedStatement::Other,
+                            has_bound_values,
                         );
                         planning_lease.finish_captured("planning", &status, captured);
                         return Err(status);
@@ -416,10 +419,11 @@ impl DatafusionAlgeonFlightSqlService {
                 if let Some(attempt) = attempt.as_ref() {
                     attempt.planning_failed(&error);
                 }
-                let (status, captured) = datafusion_error_to_status_and_capture(
+                let (status, captured) = query_error_to_status_and_capture(
                     error,
                     ticket_kind.create_logical_plan_operation(),
                     FailedStatement::Other,
+                    has_bound_values,
                 );
                 let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
                 planning_lease.finish_captured("planning", &status, captured);

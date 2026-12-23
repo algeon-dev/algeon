@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use datafusion::{logical_expr::Operator, physical_expr::PhysicalExpr, physical_expr_common::physical_expr::fmt_sql};
+use datafusion::{logical_expr::Operator, physical_expr::PhysicalExpr};
+
+use super::rendered_sql::RenderedSql;
 
 /// Longest SQL rendering a rejection keeps. Reports and client messages carry
 /// the text, so a very large expression is cut at a character boundary.
@@ -85,7 +87,7 @@ pub(crate) struct ExpressionRejection {
     capability: ExpressionCapability,
     subject: ExpressionRejectionSubject,
     /// The innermost rejected expression in SQL form, without column indexes.
-    sql: Option<String>,
+    sql: Option<RenderedSql>,
 }
 
 impl ExpressionRejection {
@@ -135,7 +137,7 @@ impl ExpressionRejection {
     /// innermost rejected expression is the one kept.
     pub(super) fn at_expression(mut self, expr: &Arc<dyn PhysicalExpr>) -> Self {
         if self.sql.is_none() {
-            self.sql = Some(render_sql(expr.as_ref()));
+            self.sql = Some(RenderedSql::of(expr).map(truncate_sql));
         }
         self
     }
@@ -164,13 +166,12 @@ impl ExpressionRejection {
         &self.subject
     }
 
-    pub(crate) fn sql(&self) -> Option<&str> {
-        self.sql.as_deref()
+    pub(crate) const fn sql(&self) -> Option<&RenderedSql> {
+        self.sql.as_ref()
     }
 }
 
-fn render_sql(expr: &dyn PhysicalExpr) -> String {
-    let sql = fmt_sql(expr).to_string();
+fn truncate_sql(sql: String) -> String {
     match sql.char_indices().nth(MAX_RENDERED_SQL_CHARS) {
         Some((end, _)) => format!("{}...", &sql[..end]),
         None => sql,

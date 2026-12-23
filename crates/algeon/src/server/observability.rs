@@ -20,7 +20,7 @@ use crate::server::{
         ERROR_CODE_METADATA_KEY, ERROR_KIND_METADATA_KEY, ERROR_OPERATION_METADATA_KEY, ERROR_STATUS_METADATA_KEY,
         status_source_diagnostics,
     },
-    native_exec::{contains_native_execution_wrapper, project_plan_for_display},
+    native_exec::{contains_native_execution_wrapper, project_plan_for_display, write_operator_names},
     native_report::{
         NativeDataFusionExecutionMetrics, NativeDataFusionExecutionReport, NativeDataFusionExecutionTsvTemplate,
         NativeDataFusionExecutionWorkloadItem, NativeDataFusionPlanningReport, NativeDataFusionPlanningWorkloadItem,
@@ -625,6 +625,7 @@ impl CapturedQuery {
         planned_plan: Arc<dyn ExecutionPlan>,
         max_bytes: usize,
         max_metric_records: usize,
+        has_bound_values: bool,
     ) -> CapturedPlanningRender {
         let display_plan = project_plan_for_display(&planned_plan);
         // The plan sections are retained before the query runs, so together
@@ -633,10 +634,16 @@ impl CapturedQuery {
         // render every projected native expression, so with a native wrapper
         // the default form takes at most a quarter.
         let plan_limit = max_bytes / 2;
-        let has_native_explain = contains_native_execution_wrapper(planned_plan.as_ref());
+        // A bound parameter value is a literal of the plan by now, so the
+        // operators of such a query are listed without their expressions.
+        let has_native_explain = !has_bound_values && contains_native_execution_wrapper(planned_plan.as_ref());
         let physical_limit = if has_native_explain { plan_limit / 2 } else { plan_limit };
         let mut physical_explain = BoundedText::new(physical_limit);
-        let _ = write!(physical_explain, "{}", displayable(display_plan.as_ref()).indent(false));
+        let _ = if has_bound_values {
+            write_operator_names(&mut physical_explain, display_plan.as_ref())
+        } else {
+            write!(physical_explain, "{}", displayable(display_plan.as_ref()).indent(false))
+        };
         let native_limit = plan_limit.saturating_sub(physical_explain.text.len());
         let mut native_explain = has_native_explain.then(|| BoundedText::new(native_limit));
         if let Some(native_explain) = &mut native_explain {
@@ -1513,7 +1520,7 @@ mod tests {
             .unwrap(),
         );
 
-        let rendered = CapturedQuery::render_planning("native-explain-test", None, exec, 16_384, 64);
+        let rendered = CapturedQuery::render_planning("native-explain-test", None, exec, 16_384, 64, false);
         let mut captured = CapturedQuery::new(
             "native-explain-test".to_owned(),
             "SELECT id FROM orders".to_owned(),

@@ -440,6 +440,7 @@ mod correlation_tests {
             None,
             &terminal,
             "algeon_datafusion.server.flight.test_stream",
+            false,
         );
 
         assert!(terminal.is_finished());

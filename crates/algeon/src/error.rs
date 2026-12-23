@@ -47,6 +47,8 @@ use query_runtime::{
     object_store_error::query_error_code_for_object_store_error,
 };
 
+#[cfg(feature = "server")]
+mod bound_values;
 pub(crate) mod client;
 mod code;
 mod failure;
@@ -685,6 +687,9 @@ impl MemoryDiagnostics {
 #[derive(Clone, Default)]
 struct ErrorDetails {
     client_detail: Option<ClientDetail>,
+    /// The text of [`ClientDetail::BlockingSubject`] with its literals masked,
+    /// for a statement whose parameter values became literals.
+    masked_blocking_subject: Option<String>,
     memory_diagnostics: Option<MemoryDiagnostics>,
 }
 
@@ -699,7 +704,7 @@ fn set_memory_diagnostics(slot: &mut Option<Box<ErrorDetails>>, memory: Option<M
     match (slot.as_mut(), memory) {
         (Some(details), Some(memory)) => details.memory_diagnostics = Some(memory),
         (None, Some(memory)) => {
-            *slot = Some(Box::new(ErrorDetails { client_detail: None, memory_diagnostics: Some(memory) }));
+            *slot = Some(Box::new(ErrorDetails { memory_diagnostics: Some(memory), ..ErrorDetails::default() }));
         },
         (Some(details), None) => {
             details.memory_diagnostics = None;
@@ -967,6 +972,14 @@ impl Error {
     pub fn with_client_detail(mut self, detail: ClientDetail) -> Self {
         self.details.get_or_insert_with(Box::default).client_detail.get_or_insert(detail);
         self
+    }
+
+    /// Attaches the plan element that blocks GPU execution, as text with its
+    /// literals and as text with them masked.
+    #[must_use]
+    pub(crate) fn with_blocking_subject(mut self, text: String, masked: Option<String>) -> Self {
+        self.details.get_or_insert_with(Box::default).masked_blocking_subject = masked;
+        self.with_client_detail(ClientDetail::BlockingSubject { text })
     }
 
     /// Replaces this error's fact set with an existing set, preserving its disclosure flags and collision evidence.

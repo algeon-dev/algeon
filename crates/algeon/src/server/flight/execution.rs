@@ -30,9 +30,10 @@ use super::{
     arrow_flight_error_to_status_and_capture, arrow_flight_error_to_status_for_operation, bind_parameters,
     cancellation_error, coverage_batch, coverage_schema, datafusion_error_to_flight_error,
     datafusion_error_to_status_and_capture, encode_flight_data_stream, execute_stream, flight_result_schema,
-    forest_model_digests, log_native_planning_report_for_tables, log_statement_status, query_timeout_error,
-    referenced_table_names, status_with_query_id_and_correlation_id, tracing_correlation_id, validate_query,
-    verify_ddl_targets, verify_forest_model_identity,
+    forest_model_digests, log_native_planning_report_for_tables, log_statement_status,
+    query_error_to_status_and_capture, query_timeout_error, referenced_table_names,
+    status_with_query_id_and_correlation_id, tracing_correlation_id, validate_query, verify_ddl_targets,
+    verify_forest_model_identity,
 };
 use crate::server::attempt::QueryAttempt;
 
@@ -318,6 +319,7 @@ impl DatafusionAlgeonFlightSqlService {
             ..
         } = ticket;
         let sql: Arc<str> = sql.into();
+        let has_bound_values = parameters.is_some();
         let ticket_kind = match StatementTicketKind::from_code(kind) {
             Ok(ticket_kind) => ticket_kind,
             Err(status) => {
@@ -404,7 +406,8 @@ impl DatafusionAlgeonFlightSqlService {
                             ticket_kind.sql_operation(),
                             FailedStatement::Other,
                         );
-                        let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
+                        let status =
+                            status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
                         coordinator_terminal.finish_captured("planning", &status, captured);
                         return Err(status);
                     },
@@ -452,7 +455,8 @@ impl DatafusionAlgeonFlightSqlService {
                             "algeon_datafusion.server.flight.do_get_statement.explain_gpu.project",
                             FailedStatement::Other,
                         );
-                        let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
+                        let status =
+                            status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
                         coordinator_terminal.finish_captured("planning", &status, captured);
                         return Err(status);
                     },
@@ -471,6 +475,7 @@ impl DatafusionAlgeonFlightSqlService {
                         error,
                         "algeon_datafusion.server.flight.do_get_statement.explain_gpu.encode",
                         "failed to encode EXPLAIN GPU result stream",
+                        false,
                     );
                     let status = status_with_query_id_and_correlation_id(
                         status,
@@ -515,7 +520,8 @@ impl DatafusionAlgeonFlightSqlService {
                             ticket_kind.sql_operation(),
                             FailedStatement::Other,
                         );
-                        let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
+                        let status =
+                            status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
                         coordinator_terminal.finish_captured("planning", &status, captured);
                         return Err(status);
                     },
@@ -540,8 +546,12 @@ impl DatafusionAlgeonFlightSqlService {
                         if let Some(attempt) = attempt.as_ref() {
                             attempt.planning_failed(&error);
                         }
-                        let (status, captured) =
-                            datafusion_error_to_status_and_capture(error, ticket_kind.sql_operation(), FailedStatement::Other);
+                        let (status, captured) = query_error_to_status_and_capture(
+                            error,
+                            ticket_kind.sql_operation(),
+                            FailedStatement::Other,
+                            has_bound_values,
+                        );
                         let status =
                             status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
                         coordinator_terminal.finish_captured("planning", &status, captured);
@@ -563,8 +573,8 @@ impl DatafusionAlgeonFlightSqlService {
                 },
             };
             if execution_domain == StatementExecutionDomain::Metadata
-                && let Err(error) =
-                    self.verify_metadata_logical_plan(&logical_plan, ticket_kind.execute_metadata_logical_proof_operation())
+                && let Err(error) = self
+                    .verify_metadata_logical_plan(&logical_plan, ticket_kind.execute_metadata_logical_proof_operation())
             {
                 let (status, captured) = adapter_error_to_status_and_capture(error);
                 let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
@@ -607,8 +617,12 @@ impl DatafusionAlgeonFlightSqlService {
                         if let Some(attempt) = attempt.as_ref() {
                             attempt.planning_failed(&error);
                         }
-                        let (status, captured) =
-                            datafusion_error_to_status_and_capture(error, ticket_kind.sql_operation(), failed_statement);
+                        let (status, captured) = query_error_to_status_and_capture(
+                            error,
+                            ticket_kind.sql_operation(),
+                            failed_statement,
+                            has_bound_values,
+                        );
                         let status =
                             status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
                         coordinator_terminal.finish_captured("planning", &status, captured);
@@ -676,14 +690,19 @@ impl DatafusionAlgeonFlightSqlService {
                                 &logical_plan_tables,
                             );
                         }
+                        let message = (!has_bound_values).then(|| error.to_string());
+                        let (status, captured) = query_error_to_status_and_capture(
+                            error,
+                            ticket_kind.execute_stream_operation(),
+                            FailedStatement::Other,
+                            has_bound_values,
+                        );
                         self.coordinator.capture_planning_failure(
                             &query_id,
                             "physical_planning",
                             "physical_planning_failed",
-                            error.to_string(),
+                            message.unwrap_or_else(|| captured.diagnostic.clone()),
                         );
-                        let (status, captured) =
-                            datafusion_error_to_status_and_capture(error, ticket_kind.execute_stream_operation(), FailedStatement::Other);
                         let status =
                             status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
                         coordinator_terminal.finish_captured("execute_stream", &status, captured);
@@ -715,7 +734,7 @@ impl DatafusionAlgeonFlightSqlService {
                     &logical_plan_tables,
                 );
             }
-            self.coordinator.capture_planning(&query_id, diagnostics, Arc::clone(&plan));
+            self.coordinator.capture_planning(&query_id, diagnostics, Arc::clone(&plan), has_bound_values);
             let execution_stage = match execution_domain {
                 StatementExecutionDomain::Metadata => "metadata_execution",
                 StatementExecutionDomain::Data => "native_execution",
@@ -730,10 +749,11 @@ impl DatafusionAlgeonFlightSqlService {
             let stream = match stream_result {
                 Ok(stream) => stream,
                 Err(error) => {
-                    let (status, captured) = datafusion_error_to_status_and_capture(
+                    let (status, captured) = query_error_to_status_and_capture(
                         error,
                         ticket_kind.execute_stream_operation(),
                         FailedStatement::Other,
+                        has_bound_values,
                     );
                     let status = status_with_query_id_and_correlation_id(status, &query_id, correlation_id.as_deref());
                     coordinator_terminal.finish_captured("execute_stream", &status, captured);
@@ -752,8 +772,7 @@ impl DatafusionAlgeonFlightSqlService {
             let query_id_for_body = query_id.clone();
             let correlation_id_for_body = correlation_id.clone();
             let output_counters_for_output = Arc::clone(&output_counters);
-            let streaming_span =
-                Self::query_stage_span(&query_span, "result_streaming");
+            let streaming_span = Self::query_stage_span(&query_span, "result_streaming");
             let streaming_span_for_output = streaming_span.clone();
             let streaming_span_for_error = streaming_span.clone();
             let stream_operation = ticket_kind.stream_operation();
@@ -772,6 +791,7 @@ impl DatafusionAlgeonFlightSqlService {
                             correlation_id_for_body.as_deref(),
                             &terminal_for_body,
                             stream_operation,
+                            has_bound_values,
                         )
                     }),
             );
@@ -799,6 +819,7 @@ impl DatafusionAlgeonFlightSqlService {
                     error,
                     "algeon_datafusion.server.flight.execute_ticket.result_encode",
                     "failed to encode Flight SQL result stream",
+                    has_bound_values,
                 );
                 let status = status_with_query_id_and_correlation_id(
                     status,
