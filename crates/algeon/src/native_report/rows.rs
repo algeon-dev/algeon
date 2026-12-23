@@ -12,9 +12,10 @@ use super::{
     metrics::NativeDataFusionExecutionMetrics,
     tsv::{
         TsvRow, format_aggregate_strategy_rows, format_capability_compiled_graphs, format_capability_decision_rows,
-        format_dynamic_filter_runtime_rows, format_graph_runtime_rows, format_join_diagnostics,
-        format_join_strategy_rows, format_lakehouse_cache_fill_event_snapshot_rows, format_plan_task_mapping_rows,
-        format_source_diagnostics, format_task_operator_rows, format_task_runtime_rows, format_vector_index_cache_rows,
+        format_dynamic_filter_runtime_rows, format_gpu_function_rows, format_graph_runtime_rows,
+        format_join_diagnostics, format_join_strategy_rows, format_lakehouse_cache_fill_event_snapshot_rows,
+        format_plan_task_mapping_rows, format_source_diagnostics, format_task_operator_rows, format_task_runtime_rows,
+        format_vector_index_cache_rows,
     },
 };
 use crate::planner::{FinalPlanDisposition, NativeCapabilityCompiledGraphDiagnostics};
@@ -359,6 +360,7 @@ impl TsvRow for NativeDataFusionExecutionRow {
             self.metrics.max_task_retained_bytes.map_or_else(|| "none".to_string(), |value| value.to_string()),
             format_graph_runtime_rows(&self.metrics.graph_runtime_rows),
             format_vector_index_cache_rows(&self.metrics.vector_index_cache_rows),
+            format_gpu_function_rows(&self.metrics.gpu_function_rows),
             format_task_operator_rows(&self.metrics.task_operator_rows),
             format_task_runtime_rows(&self.metrics.task_runtime_rows),
             self.metrics.dynamic_filter_produced_count.to_string(),
@@ -436,7 +438,7 @@ fn duration_ms_text(nanos: usize) -> String {
 mod tests {
     use super::*;
     use crate::native_report::{
-        metrics::NativeLakehouseCacheFillEventMetricRow,
+        metrics::{NativeGpuFunctionMetricRow, NativeLakehouseCacheFillEventMetricRow},
         schema::{
             NATIVE_DATAFUSION_EXECUTION_TSV_HEADER, NATIVE_DATAFUSION_PLANNING_TSV_HEADER,
             NATIVE_FALLBACK_PRESSURE_TSV_HEADER,
@@ -547,6 +549,7 @@ mod tests {
                 | "max_task_retained_bytes"
                 | "graph_runtime_rows"
                 | "vector_index_cache_rows"
+                | "gpu_function_rows"
                 | "task_operator_rows"
                 | "task_runtime_rows"
                 | "plan_task_mapping_rows"
@@ -609,6 +612,14 @@ mod tests {
                 allocator_high_water_bytes: Some(24),
                 max_task_observed_peak_bytes: Some(30),
                 max_task_retained_bytes: Some(31),
+                gpu_function_rows: vec![NativeGpuFunctionMetricRow {
+                    function: "cuvs_cagra".to_string(),
+                    outcome: "ok".to_string(),
+                    error_code: "none".to_string(),
+                    elapsed_ns: 5_000_000,
+                    input_rows: 513,
+                    output_rows: 2,
+                }],
                 dynamic_filter_produced_count: 32,
                 dynamic_filter_skipped_count: 33,
                 dynamic_filter_applied_count: 34,
@@ -684,7 +695,8 @@ mod tests {
                 "none\tnone\tAlgeonNativeExec\tnative\t7\t2\tfalse\t100\t1.500\t2\t4096\t",
                 "true\tsucceeded\tnone\t3\t111\t2222\t",
                 "10\t11\t12\t13\t14\t15\t16\t17\t18\t19\t20\t21\t22\t23\t24\t30\t31\t",
-                "none\tnone\tnone\tnone\t32\t33\t34\t35\t36\t37\t38\t39\t40\t41\t42\t43\t44\t45\t",
+                "none\tnone\tfunction=cuvs_cagra,outcome=ok,error_code=none,elapsed_ns=5000000,input_rows=513,",
+                "output_rows=2\tnone\tnone\t32\t33\t34\t35\t36\t37\t38\t39\t40\t41\t42\t43\t44\t45\t",
                 "mixed_post_decode\tmeasured_source_pruned\tsource_read_pruned\tnone\t",
                 "46\t47\t48\t49\t50\t51\t52\t53\t59\t60\t61\t62\t63\t64\t65\t66\t67\t",
                 "68\t69\t70\t71\t72\t73.000\t2.500\t0.750\t77\t78\t79\t85\t86\t",

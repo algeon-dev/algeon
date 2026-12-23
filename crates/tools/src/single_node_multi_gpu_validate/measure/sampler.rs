@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use query_runtime::runtime::{BACKEND_ATTEMPT_DURATION_BUCKET_COUNT, DeviceLedgerReport};
+use query_runtime::runtime::{BACKEND_DURATION_BUCKET_COUNT, DeviceLedgerReport};
 
 use super::{
     BackendAttemptDisposition, BackendAttemptDuration, BackendAttemptOutcome, BackendHistogramSnapshot, BackendMetric,
@@ -392,7 +392,7 @@ pub(super) fn metric_snapshot_observation(
             BackendAttemptOutcome::ALL.into_iter().map(move |outcome| snapshot.attempts.completed(disposition, outcome))
         })
         .sum();
-    let mut total_duration_bucket_counts = vec![0_u64; BACKEND_ATTEMPT_DURATION_BUCKET_COUNT];
+    let mut total_duration_bucket_counts = vec![0_u64; BACKEND_DURATION_BUCKET_COUNT];
     let mut total_duration_count = 0_u64;
     for disposition in BackendAttemptDisposition::ALL {
         for outcome in BackendAttemptOutcome::ALL {

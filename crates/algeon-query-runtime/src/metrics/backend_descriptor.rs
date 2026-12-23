@@ -2,7 +2,7 @@
 //!
 //! This catalog is deliberately separate from [`super::QueryMetrics`].  The
 //! latter contains query-local rows and is therefore not a valid input to a
-//! fixed-cardinality backend store.
+//! bounded-cardinality backend store.
 
 /// The storage semantics of a backend metric.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,11 @@ pub enum BackendMetricUpdatePoint {
     LedgerTransition,
     /// Publication of a sealed attempt report updates the metric.
     ReportReady,
+    /// The end of a GPU table function call updates the metric.
+    FunctionCallEnd,
+    /// A lookup in a resident index, resident graph or parsed model cache
+    /// updates the metric.
+    CacheLookup,
 }
 
 /// A closed label domain. `cardinality` is a contract bound on the number of
@@ -135,14 +140,29 @@ const OUTCOME: BackendMetricLabel = BackendMetricLabel { name: "attempt.outcome"
 const DISPOSITION: BackendMetricLabel = BackendMetricLabel { name: "attempt.disposition", cardinality: 4 };
 const DURATION: BackendMetricLabel = BackendMetricLabel { name: "attempt.duration", cardinality: 4 };
 
+const FUNCTION: BackendMetricLabel = BackendMetricLabel { name: "function.name", cardinality: 64 };
+const CALL_OUTCOME: BackendMetricLabel = BackendMetricLabel { name: "call.outcome", cardinality: 3 };
+const ERROR_CODE: BackendMetricLabel = BackendMetricLabel { name: "error.code", cardinality: 64 };
+const ROWS_DIRECTION: BackendMetricLabel = BackendMetricLabel { name: "rows.direction", cardinality: 2 };
+const CACHE_KIND: BackendMetricLabel = BackendMetricLabel { name: "cache.kind", cardinality: 3 };
+const CACHE_OUTCOME: BackendMetricLabel = BackendMetricLabel { name: "cache.outcome", cardinality: 5 };
+
 const EMPTY_BUCKETS: &[u64] = &[];
 const DEVICE_LABELS: &[BackendMetricLabel] = &[DEVICE];
 const ATTEMPT_LABELS: &[BackendMetricLabel] = &[DISPOSITION, OUTCOME];
 const ATTEMPT_DURATION_LABELS: &[BackendMetricLabel] = &[DISPOSITION, OUTCOME, DURATION];
+const FUNCTION_CALL_LABELS: &[BackendMetricLabel] = &[FUNCTION, CALL_OUTCOME, ERROR_CODE];
+const FUNCTION_DURATION_LABELS: &[BackendMetricLabel] = &[FUNCTION, CALL_OUTCOME];
+const FUNCTION_ROWS_LABELS: &[BackendMetricLabel] = &[FUNCTION, ROWS_DIRECTION];
+const CACHE_LOOKUP_LABELS: &[BackendMetricLabel] = &[FUNCTION, CACHE_KIND, CACHE_OUTCOME];
 /// Fixed histogram boundaries shared by the descriptor and backend store.
 pub const BACKEND_ATTEMPT_DURATION_BUCKETS_NS: [u64; 7] =
     [1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000];
 const DURATION_BUCKETS_NS: &[u64] = &BACKEND_ATTEMPT_DURATION_BUCKETS_NS;
+/// Histogram boundaries of GPU table function calls, from 1 ms to 10 minutes.
+pub const BACKEND_FUNCTION_DURATION_BUCKETS_NS: [u64; 7] =
+    [1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 60_000_000_000, 600_000_000_000];
+const FUNCTION_BUCKETS_NS: &[u64] = &BACKEND_FUNCTION_DURATION_BUCKETS_NS;
 
 /// Single ordered source for the backend descriptor registry.
 macro_rules! for_each_backend_metric {
@@ -156,6 +176,10 @@ macro_rules! for_each_backend_metric {
             "Sealed attempt durations grouped by coverage, outcome and duration kind."; attempts_duration => "algeon.gpu.attempts.duration": BackendMetricUnit::Seconds, BackendMetricKind::Histogram, ATTEMPT_DURATION_LABELS, DURATION_BUCKETS_NS, BackendMetricUpdatePoint::ReportReady, 128;
             "Current cached resident bytes eligible for eviction."; cache_evictable_resident_bytes => "algeon.gpu.cache.evictable.resident": BackendMetricUnit::Bytes, BackendMetricKind::Gauge, DEVICE_LABELS, EMPTY_BUCKETS, BackendMetricUpdatePoint::LedgerTransition, 64;
             "Current cached resident bytes pinned by active use."; cache_pinned_in_use_bytes => "algeon.gpu.cache.pinned.in_use": BackendMetricUnit::Bytes, BackendMetricKind::Gauge, DEVICE_LABELS, EMPTY_BUCKETS, BackendMetricUpdatePoint::LedgerTransition, 64;
+            "GPU table function calls by outcome and error code."; function_calls => "algeon.gpu.function.calls": BackendMetricUnit::One, BackendMetricKind::Counter, FUNCTION_CALL_LABELS, EMPTY_BUCKETS, BackendMetricUpdatePoint::FunctionCallEnd, 12288;
+            "Time from a GPU table function's inputs being ready to its result."; function_duration => "algeon.gpu.function.duration": BackendMetricUnit::Seconds, BackendMetricKind::Histogram, FUNCTION_DURATION_LABELS, FUNCTION_BUCKETS_NS, BackendMetricUpdatePoint::FunctionCallEnd, 192;
+            "Rows GPU table function calls read and returned."; function_rows => "algeon.gpu.function.rows": BackendMetricUnit::One, BackendMetricKind::Counter, FUNCTION_ROWS_LABELS, EMPTY_BUCKETS, BackendMetricUpdatePoint::FunctionCallEnd, 128;
+            "Index, graph and model cache lookups of GPU table functions by outcome."; cache_lookups => "algeon.gpu.cache.lookups": BackendMetricUnit::One, BackendMetricKind::Counter, CACHE_LOOKUP_LABELS, EMPTY_BUCKETS, BackendMetricUpdatePoint::CacheLookup, 960;
         }
     };
 }
@@ -198,13 +222,18 @@ impl BackendMetric {
 mod tests {
     use super::*;
 
-    const GOLDEN: &[(&str, BackendMetricUnit, BackendMetricKind, BackendMetricUpdatePoint, usize)] = &[
+    /// Name, unit, kind, update point, series bound and label names.
+    type GoldenRow =
+        (&'static str, BackendMetricUnit, BackendMetricKind, BackendMetricUpdatePoint, usize, &'static [&'static str]);
+
+    const GOLDEN: &[GoldenRow] = &[
         (
             "algeon.gpu.admission.active_attempts",
             BackendMetricUnit::One,
             BackendMetricKind::Gauge,
             BackendMetricUpdatePoint::LedgerTransition,
             64,
+            &["device.ordinal"],
         ),
         (
             "algeon.gpu.admission.live_grant",
@@ -212,6 +241,7 @@ mod tests {
             BackendMetricKind::Gauge,
             BackendMetricUpdatePoint::LedgerTransition,
             64,
+            &["device.ordinal"],
         ),
         (
             "algeon.gpu.admission.resident_owner",
@@ -219,6 +249,7 @@ mod tests {
             BackendMetricKind::Gauge,
             BackendMetricUpdatePoint::LedgerTransition,
             64,
+            &["device.ordinal"],
         ),
         (
             "algeon.gpu.admission.max_resident_owner",
@@ -226,6 +257,7 @@ mod tests {
             BackendMetricKind::Max,
             BackendMetricUpdatePoint::LedgerTransition,
             64,
+            &["device.ordinal"],
         ),
         (
             "algeon.gpu.attempts.completed",
@@ -233,6 +265,7 @@ mod tests {
             BackendMetricKind::Counter,
             BackendMetricUpdatePoint::ReportReady,
             32,
+            &["attempt.disposition", "attempt.outcome"],
         ),
         (
             "algeon.gpu.attempts.duration",
@@ -240,6 +273,7 @@ mod tests {
             BackendMetricKind::Histogram,
             BackendMetricUpdatePoint::ReportReady,
             128,
+            &["attempt.disposition", "attempt.outcome", "attempt.duration"],
         ),
         (
             "algeon.gpu.cache.evictable.resident",
@@ -247,6 +281,7 @@ mod tests {
             BackendMetricKind::Gauge,
             BackendMetricUpdatePoint::LedgerTransition,
             64,
+            &["device.ordinal"],
         ),
         (
             "algeon.gpu.cache.pinned.in_use",
@@ -254,6 +289,39 @@ mod tests {
             BackendMetricKind::Gauge,
             BackendMetricUpdatePoint::LedgerTransition,
             64,
+            &["device.ordinal"],
+        ),
+        (
+            "algeon.gpu.function.calls",
+            BackendMetricUnit::One,
+            BackendMetricKind::Counter,
+            BackendMetricUpdatePoint::FunctionCallEnd,
+            12288,
+            &["function.name", "call.outcome", "error.code"],
+        ),
+        (
+            "algeon.gpu.function.duration",
+            BackendMetricUnit::Seconds,
+            BackendMetricKind::Histogram,
+            BackendMetricUpdatePoint::FunctionCallEnd,
+            192,
+            &["function.name", "call.outcome"],
+        ),
+        (
+            "algeon.gpu.function.rows",
+            BackendMetricUnit::One,
+            BackendMetricKind::Counter,
+            BackendMetricUpdatePoint::FunctionCallEnd,
+            128,
+            &["function.name", "rows.direction"],
+        ),
+        (
+            "algeon.gpu.cache.lookups",
+            BackendMetricUnit::One,
+            BackendMetricKind::Counter,
+            BackendMetricUpdatePoint::CacheLookup,
+            960,
+            &["function.name", "cache.kind", "cache.outcome"],
         ),
     ];
 
@@ -261,7 +329,11 @@ mod tests {
     fn descriptor_table_golden_is_stable() {
         assert_eq!(BACKEND_METRIC_DESCRIPTORS.len(), GOLDEN.len());
         for (actual, expected) in BACKEND_METRIC_DESCRIPTORS.iter().zip(GOLDEN) {
-            assert_eq!((actual.name, actual.unit, actual.kind, actual.update_point, actual.max_series), *expected);
+            let labels = actual.labels.iter().map(|label| label.name).collect::<Vec<_>>();
+            assert_eq!(
+                (actual.name, actual.unit, actual.kind, actual.update_point, actual.max_series, labels.as_slice()),
+                *expected
+            );
             assert_eq!(actual.metric.descriptor(), actual, "{} must retain its descriptor identity", actual.name);
         }
     }

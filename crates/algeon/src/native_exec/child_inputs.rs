@@ -7,7 +7,7 @@
 
 use std::{
     collections::BTreeMap,
-    mem,
+    fmt, mem,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -65,11 +65,15 @@ impl std::fmt::Debug for NativeChildInputSpec {
     }
 }
 
-#[derive(Debug)]
 enum StagedNativeChild {
     Producer {
         spec: NativeChildInputSpec,
         prepared_plan: Arc<dyn ExecutionPlan>,
+    },
+    /// A producer that ran and whose result is not bound to the call yet.
+    Resident {
+        spec: NativeChildInputSpec,
+        handle: GpuResultHandle,
     },
     Host {
         spec: NativeChildInputSpec,
@@ -78,6 +82,18 @@ enum StagedNativeChild {
     },
     /// The child was handed to the device.
     Uploaded,
+}
+
+impl fmt::Debug for StagedNativeChild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (variant, spec) = match self {
+            Self::Producer { spec, .. } => ("Producer", spec),
+            Self::Resident { spec, .. } => ("Resident", spec),
+            Self::Host { spec, .. } => ("Host", spec),
+            Self::Uploaded => return f.write_str("Uploaded"),
+        };
+        f.debug_struct(variant).field("spec", spec).finish_non_exhaustive()
+    }
 }
 
 /// Children ready for upload. `reservation` charges every retained Arrow batch
@@ -105,6 +121,8 @@ pub(crate) struct UploadedNativeChildren {
     pub(crate) inputs: GpuResidentInputMap,
     /// Bindings by child position.
     bindings: BTreeMap<usize, NativeChildBinding>,
+    /// Rows of every relation that was bound, released ones included.
+    pub(crate) relation_rows: u64,
     /// One Arrow-to-cuDF upload boundary for every ordinary child that was
     /// staged on the host before entering the shared native context.
     pub(crate) host_to_device_uploads: Vec<HostToDeviceUpload>,
@@ -127,6 +145,18 @@ impl UploadedNativeChildren {
     /// The device relation of the child at `position`.
     pub(crate) fn handle(&self, position: usize) -> Option<&GpuResultHandle> {
         self.bindings.get(&position).and_then(|binding| self.inputs.get(&binding.input_name))
+    }
+
+    fn bind_producer(&mut self, spec: NativeChildInputSpec, handle: GpuResultHandle) -> NativeChildBinding {
+        let binding = NativeChildBinding {
+            input_name: spec.input_name,
+            role: spec.role,
+            schema: Arc::clone(handle.schema()),
+            projection: spec.projection,
+        };
+        self.relation_rows = self.relation_rows.saturating_add(u64::try_from(handle.num_rows()).unwrap_or(u64::MAX));
+        self.inputs.insert(binding.input_name.clone(), handle);
+        binding
     }
 }
 
@@ -200,6 +230,24 @@ pub(crate) async fn stage_native_children(
 }
 
 impl StagedNativeChildren {
+    /// Runs the producer children at `positions`. [`Self::upload`] binds their
+    /// results without running them again.
+    pub(crate) async fn execute_producers(
+        &mut self,
+        positions: &[usize],
+        context: &ExecutionContext,
+        task_context: &Arc<TaskContext>,
+    ) -> Result<()> {
+        for position in positions {
+            let Some(child) = self.children.get_mut(*position) else { continue };
+            if let StagedNativeChild::Producer { spec, prepared_plan } = child {
+                let handle = execute_producer_child(spec, prepared_plan, context, Arc::clone(task_context)).await?;
+                *child = StagedNativeChild::Resident { spec: spec.clone(), handle };
+            }
+        }
+        Ok(())
+    }
+
     /// Puts the children at `positions` on the device and records them in
     /// `uploaded`. A child that is already there stays as it is, so a caller
     /// can run the other producers later or not at all.
@@ -215,23 +263,11 @@ impl StagedNativeChildren {
             let binding = match mem::replace(child, StagedNativeChild::Uploaded) {
                 StagedNativeChild::Uploaded => continue,
                 StagedNativeChild::Producer { spec, prepared_plan } => {
-                    let (_producer_name, handle) = execute_gpu_resident_producer_with_context(
-                        prepared_plan.as_ref(),
-                        context,
-                        0,
-                        Arc::clone(task_context),
-                    )
-                    .await?;
-                    let schema = Arc::clone(handle.schema());
-                    validate_projection_for_schema(&spec, &schema)?;
-                    uploaded.inputs.insert(spec.input_name.clone(), handle);
-                    NativeChildBinding {
-                        input_name: spec.input_name,
-                        role: spec.role,
-                        schema,
-                        projection: spec.projection,
-                    }
+                    let handle =
+                        execute_producer_child(&spec, &prepared_plan, context, Arc::clone(task_context)).await?;
+                    uploaded.bind_producer(spec, handle)
                 },
+                StagedNativeChild::Resident { spec, handle } => uploaded.bind_producer(spec, handle),
                 StagedNativeChild::Host { spec, schema, batches } => {
                     let rows = batches.iter().fold(0u64, |rows, batch| {
                         rows.saturating_add(u64::try_from(batch.num_rows()).unwrap_or(u64::MAX))
@@ -248,6 +284,7 @@ impl StagedNativeChildren {
                         ))
                     })?;
                     uploaded.inputs.insert(spec.input_name.clone(), handle);
+                    uploaded.relation_rows = uploaded.relation_rows.saturating_add(rows);
                     uploaded.host_to_device_uploads.push(HostToDeviceUpload { rows, bytes });
                     NativeChildBinding {
                         input_name: spec.input_name,
@@ -266,6 +303,18 @@ impl StagedNativeChildren {
         }
         Ok(())
     }
+}
+
+async fn execute_producer_child(
+    spec: &NativeChildInputSpec,
+    prepared_plan: &Arc<dyn ExecutionPlan>,
+    context: &ExecutionContext,
+    task_context: Arc<TaskContext>,
+) -> Result<GpuResultHandle> {
+    let (_producer_name, handle) =
+        execute_gpu_resident_producer_with_context(prepared_plan.as_ref(), context, 0, task_context).await?;
+    validate_projection_for_schema(spec, handle.schema())?;
+    Ok(handle)
 }
 
 fn validate_projection(spec: &NativeChildInputSpec) -> Result<()> {

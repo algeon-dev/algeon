@@ -13,11 +13,17 @@ use std::{
     thread,
 };
 
+#[cfg(feature = "cuvs")]
+use algeon::server::ServerOtlpConfig;
 use cudf::{
     DeviceId,
     runtime::{DeviceFaultKind, report_device_fault},
 };
 use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+#[cfg(feature = "cuvs")]
+use query_engine::exec::set_vector_after_index_build_hook_for_tests;
+#[cfg(feature = "cuvs")]
+use query_runtime::runtime::ExecutionContext;
 use tokio::runtime::Builder;
 use tonic::Streaming;
 use tonic_health::pb::{
@@ -25,9 +31,20 @@ use tonic_health::pb::{
 };
 
 use super::*;
+#[cfg(feature = "cuvs")]
+use super::{
+    metrics_export::{Collector, sums},
+    support::write_points_parquet,
+};
 
 const CHILD_GRACE_ENV: &str = "TEST_FORCED_EXIT_CHILD_GRACE_SECS";
 const STUCK_MARKER: &str = "forced-exit-child: query is stuck";
+/// OTLP endpoint that the child exports its metrics to.
+#[cfg(feature = "cuvs")]
+const CHILD_OTLP_ENV: &str = "TEST_FORCED_EXIT_CHILD_OTLP";
+/// Parquet file of the points that the child's vector search reads.
+#[cfg(feature = "cuvs")]
+const CHILD_POINTS_ENV: &str = "TEST_FORCED_EXIT_CHILD_POINTS";
 const ADDR_MARKER: &str = "forced-exit-child: listening on ";
 /// Covers server startup, the stuck query and the forced exit.
 const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -42,6 +59,18 @@ enum RunningQuery {
     Streaming,
     /// Blocks a thread of the child for good.
     Stuck,
+    /// Holds a GPU function call in its index build until it is cancelled.
+    #[cfg(feature = "cuvs")]
+    IndexBuild,
+}
+
+/// Keeps the index build running until the statement is cancelled.
+#[cfg(feature = "cuvs")]
+fn hold_index_build(context: &ExecutionContext) {
+    println!("{STUCK_MARKER}");
+    while context.check_cancellation("test.hold_index_build").is_ok() {
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Serves until the process is forced to exit. A stuck query blocks its CPU
@@ -65,6 +94,12 @@ fn run_child_server(grace: Duration, shutdown: ServerShutdown, query: RunningQue
         config.observability.shutdown_grace = grace;
         config.native_optimizer_config =
             config.native_optimizer_config.clone().with_execution_mode(GpuExecutionMode::NativePreferred);
+        #[cfg(feature = "cuvs")]
+        if let Ok(endpoint) = env::var(CHILD_OTLP_ENV) {
+            // Only the first tick and the final export fall inside the test.
+            let export_interval = Duration::from_secs(3600);
+            config.observability.otlp = Some(ServerOtlpConfig { endpoint, export_interval });
+        }
         let server =
             FlightSqlServer::builder().config(config).listener(listener).shutdown(shutdown).build().await.unwrap();
         server.session_context().register_udf(create_udf(
@@ -90,6 +125,23 @@ fn run_child_server(grace: Duration, shutdown: ServerShutdown, query: RunningQue
                 );
             }
         });
+        #[cfg(feature = "cuvs")]
+        if query == RunningQuery::IndexBuild {
+            let points = env::var(CHILD_POINTS_ENV).unwrap();
+            server.session_context().register_parquet("points", &points, ParquetReadOptions::default()).await.unwrap();
+            set_vector_after_index_build_hook_for_tests(Some(hold_index_build));
+            tokio::spawn(async move {
+                let mut client = connect_with_retry(addr).await;
+                let sql = "SELECT neighbor_id FROM cuvs_cagra(dataset => (SELECT * FROM points), \
+                           queries => (SELECT * FROM points WHERE id = 7), k => 2, metric => 'sqeuclidean')";
+                let info = client.execute(sql.to_string(), None).await.unwrap();
+                // The result is read so that the client does not cancel; the
+                // server can exit before the error arrives.
+                if let Ok(stream) = client.do_get(info.endpoint[0].ticket.clone().unwrap()).await {
+                    let _ = stream.try_collect::<Vec<_>>().await;
+                }
+            });
+        }
         if query == RunningQuery::Stuck {
             tokio::spawn(async move {
                 let mut client = connect_with_retry(addr).await;
@@ -119,9 +171,14 @@ struct ChildServer {
 
 impl ChildServer {
     fn spawn(test_name: &str, grace: Duration) -> Self {
+        Self::spawn_with_env(test_name, grace, &[])
+    }
+
+    fn spawn_with_env(test_name: &str, grace: Duration, vars: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env::current_exe().unwrap())
             .args([&format!("{}::{test_name}", module_path!().split_once("::").unwrap().1), "--exact", "--nocapture"])
             .env(CHILD_GRACE_ENV, grace.as_secs().to_string())
+            .envs(vars.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -210,8 +267,8 @@ fn stuck_server_exit(test_name: &str, grace: Duration, signals: usize) -> (Optio
 
 /// Runs the named test as a child, reports a device fault to it while `query`
 /// runs, and returns the child once its clients have seen the fault.
-fn faulted_child_server(test_name: &str, grace: Duration, query: RunningQuery) -> ChildServer {
-    let mut server = ChildServer::spawn(test_name, grace);
+fn faulted_child_server(test_name: &str, grace: Duration, query: RunningQuery, vars: &[(&str, &str)]) -> ChildServer {
+    let mut server = ChildServer::spawn_with_env(test_name, grace, vars);
     let addr = server.read_until(ADDR_MARKER).parse().unwrap();
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
@@ -227,6 +284,10 @@ fn faulted_child_server(test_name: &str, grace: Duration, query: RunningQuery) -
                 results = Some(stream);
             },
             RunningQuery::Stuck => {
+                server.read_until(STUCK_MARKER);
+            },
+            #[cfg(feature = "cuvs")]
+            RunningQuery::IndexBuild => {
                 server.read_until(STUCK_MARKER);
             },
         }
@@ -287,6 +348,7 @@ fn a_gpu_fault_turns_health_off_fails_the_running_query_and_exits_with_69() {
         "a_gpu_fault_turns_health_off_fails_the_running_query_and_exits_with_69",
         Duration::from_secs(600),
         RunningQuery::Streaming,
+        &[],
     );
     let (code, output) = server.wait();
     assert_eq!(code, Some(69), "{output}");
@@ -303,12 +365,41 @@ fn a_gpu_fault_with_a_stuck_query_exits_with_69_when_the_grace_runs_out() {
         "a_gpu_fault_with_a_stuck_query_exits_with_69_when_the_grace_runs_out",
         Duration::from_secs(1),
         RunningQuery::Stuck,
+        &[],
     );
     let (code, output) = server.wait();
     assert_eq!(code, Some(69), "{output}");
     let stuck = output.lines().find(|line| line.contains("query still running at forced exit")).expect(&output);
     assert!(stuck.contains("stopped_at=\"gpu_fault\""), "{stuck}");
     assert!(output.contains("reason=\"gpu_fault\""), "{output}");
+}
+
+/// The drain cancels the running statement. The function call that it cuts
+/// off counts as a failure with the code that its client sees, and the final
+/// export carries it.
+#[cfg(feature = "cuvs")]
+#[test]
+fn a_gpu_function_call_cut_off_by_a_gpu_fault_counts_as_device_fault() {
+    const TEST: &str = "a_gpu_function_call_cut_off_by_a_gpu_fault_counts_as_device_fault";
+    if let Some(grace) = child_grace() {
+        run_child_server(grace, ServerShutdown::OsSignalsOrGpuFault, RunningQuery::IndexBuild);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let points = dir.path().join("points.parquet");
+    write_points_parquet(&points);
+    // Multi-threaded, so that the collector answers while this thread waits.
+    let collector_runtime = Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let collector = Collector::default();
+    let endpoint = collector_runtime.block_on(collector.serve());
+    let vars = [(CHILD_OTLP_ENV, endpoint.as_str()), (CHILD_POINTS_ENV, points.to_str().unwrap())];
+
+    let server = faulted_child_server(TEST, Duration::from_secs(600), RunningQuery::IndexBuild, &vars);
+    let (code, output) = server.wait();
+
+    assert_eq!(code, Some(69), "{output}");
+    let calls = [("cancelled none", 0), ("error device_fault", 1), ("ok none", 0)]
+        .map(|(series, count)| (format!("cuvs_cagra {series}"), count));
+    assert_eq!(sums(&collector.last_metrics(), "algeon.gpu.function.calls"), calls.into_iter().collect(), "{output}");
 }
 
 /// `exit_on_gpu_fault = false` keeps the process up. Its next SIGTERM still

@@ -165,7 +165,8 @@ available device memory.
 ## Export metrics {/* #export-metrics */}
 
 Set [`observability.otlp.endpoint`](../reference/server-configuration.mdx#metrics-export)
-to send the backend metrics to an OpenTelemetry collector over OTLP/gRPC.
+to send the backend metrics to an OpenTelemetry collector over OTLP/gRPC. The
+server has no scrape endpoint of its own.
 
 | Metric | Kind | Unit | Attributes |
 | --- | --- | --- | --- |
@@ -177,6 +178,10 @@ to send the backend metrics to an OpenTelemetry collector over OTLP/gRPC.
 | `algeon.gpu.cache.pinned.in_use` | Gauge | `By` | `device.ordinal` |
 | `algeon.gpu.attempts.completed` | Cumulative sum | `1` | `attempt.outcome`, `attempt.disposition` |
 | `algeon.gpu.attempts.duration` | Cumulative histogram | `s` | The same two and `attempt.duration` |
+| `algeon.gpu.function.calls` | Cumulative sum | `1` | `function.name`, `call.outcome`, `error.code` |
+| `algeon.gpu.function.duration` | Cumulative histogram | `s` | `function.name`, `call.outcome` |
+| `algeon.gpu.function.rows` | Cumulative sum | `1` | `function.name`, `rows.direction` |
+| `algeon.gpu.cache.lookups` | Cumulative sum | `1` | `function.name`, `cache.kind`, `cache.outcome` |
 
 Each export carries the resource attributes `service.name=algeon-server` and
 `service.version`. The metrics contain no SQL, user names or query IDs. To
@@ -192,3 +197,100 @@ because sums and histograms are cumulative.
 
 An embedded application creates an `algeon::server::OtlpMetricsExporter` with
 its own service name and calls `export()` on its own schedule.
+
+### GPU function calls {/* #function-metrics */}
+
+`function.name` is the catalog name of a GPU table function, such as
+`cuvs_cagra`, `cugraph_pagerank` or `cuml_forest_predict`. A function appears
+after its first call or cache lookup.
+
+A call starts when the function's input relations are ready and ends when the
+function has its result. The duration leaves out the queries that produce the
+inputs, the wait for a GPU memory grant and the transfer to the client. It
+includes reading the dataset on an index miss or for an exact search, and the
+copy off the GPU when a cuGraph function feeds a CPU operator or the client
+directly. A query that calls a function twice counts two calls, and identical
+calls that share one result count one. `COPY` of a function's result counts like
+a `SELECT`.
+
+- `call.outcome` is `ok`, `error` or `cancelled`. A deadline counts as
+  `cancelled`. A call that a [GPU fault](./server-deployment.mdx#gpu-faults)
+  cuts off is an `error` with `device_fault`.
+- `error.code` is the [error code](../reference/error-codes.mdx) of a failed
+  call and `none` otherwise.
+- `rows.direction` is `input` or `output`. `input` counts the rows of each
+  relation the call reads, so a search of a retained index leaves out its
+  dataset. A
+  [filtered search](../design/gpu-table-functions.mdx#filtered-vector-search)
+  also reads one predicate value per table row. `output` counts the rows the
+  call returned, which is fewer than the function's result when the plan runs a
+  `LIMIT` inside a cuGraph call.
+
+A query that fails before the call starts, for example on an invalid argument,
+a refused GPU memory grant or a failing input query, adds no function call.
+
+The `gpu_function_rows` column of `[execution]` in
+[query statistics](#query-stats) lists each call of one query with the same
+name, outcome, error code, duration and row counts.
+
+### Cache hit ratios {/* #cache-hit-ratio */}
+
+| `cache.kind` | Functions | `cache.outcome` | Counted |
+| --- | --- | --- | --- |
+| `vector_index` | `cuvs_cagra`, `cuvs_ivf_flat`, `cuvs_ivf_pq`, one index type each | `hit`, `loaded`, `built`, `bypass` | Once per `vector_index_cache_rows` entry |
+| `resident_graph` | cuGraph functions that use the resident graph cache | `hit`, `built`, `bypass` | Once per call that returns a result |
+| `forest_model` | `cuml_forest_predict` | `hit`, `miss` | At each planning pass of a call |
+
+`built` stored a new entry. `loaded` read the index from the
+[index directory](../reference/server-configuration.mdx#vector-index-directory).
+`bypass` ran without the cache, which is every lookup of the first two caches
+while the GPU profile leaves
+[`cache_cap_bytes`](../reference/server-configuration.mdx#admission) at `0`,
+the default. A `miss` reads and parses the model file. A query can be planned
+more than once, so compare model misses with the number of calls, not with the
+number of hits.
+
+A vector search usually counts one lookup. A filtered search that comes back
+short runs again exactly and counts two, its index outcome and then `bypass`.
+A call that fails or is cancelled before it finds or builds its index counts
+none.
+
+For one query, [query statistics](#query-stats) show the index outcome in
+`vector_index_cache_rows` and the graph outcome in the `resident_cache` field of
+`graph_runtime_rows`.
+
+A `loaded` lookup is not a hit: the search skipped the build but read the index
+from disk. To count the lookups that skipped a build, select
+`cache_outcome=~"hit|loaded"` in the numerator.
+
+With the default OpenTelemetry to Prometheus name translation, the hit ratio
+by function is:
+
+```promql
+sum by (function_name, cache_kind) (rate(algeon_gpu_cache_lookups_total{cache_outcome="hit"}[15m]))
+/
+sum by (function_name, cache_kind) (rate(algeon_gpu_cache_lookups_total[15m]))
+```
+
+Parsed models per call of `cuml_forest_predict`:
+
+```promql
+sum(rate(algeon_gpu_cache_lookups_total{cache_kind="forest_model", cache_outcome="miss"}[15m]))
+/
+sum(rate(algeon_gpu_function_calls_total{function_name="cuml_forest_predict"}[15m]))
+```
+
+### What to alert on {/* #alerts */}
+
+| Signal | Expression | What to check |
+| --- | --- | --- |
+| Failing calls | `sum by (function_name, error_code) (rate(algeon_gpu_function_calls_total{call_outcome="error"}[5m])) > 0` | The `error_code`. See [Handling Errors](./handling-errors.mdx). |
+| Lost GPU | `algeon_gpu_function_calls_total{error_code="device_fault"} > 0` | The process must restart. See [GPU faults](./server-deployment.mdx#gpu-faults). |
+| Slow calls | `histogram_quantile(0.95, sum by (le, function_name) (rate(algeon_gpu_function_duration_seconds_bucket[15m])))` | Input rows per call, then the hit ratio. |
+| Falling hit ratio | The hit ratio above | `vector_index_cache_rows` in query statistics gives the bypass reason. A lasting share of `built` means entries are evicted or files keep changing, and one of `loaded` means the cache share is too small for the indexes in use. |
+
+A counter series starts at its first event and `rate` needs two samples, so
+"Failing calls" misses the first failure of each new `function_name` and
+`error_code` pair. A device fault in a query without a GPU function does not
+appear in these series. The server's
+[fault exit](./server-deployment.mdx#gpu-faults) covers every query.

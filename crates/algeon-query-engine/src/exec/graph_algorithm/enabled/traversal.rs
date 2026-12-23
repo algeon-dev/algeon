@@ -292,6 +292,7 @@ pub(super) fn execute_bfs(
                 target_metadata,
             ),
             cache_scope_peak_bytes: None,
+            resident_cache: None,
         })
     };
     run_with_accounted_resident_cugraph_graph::<cugraph::Forward, _>(
@@ -1190,6 +1191,7 @@ fn empty_bfs_result(
             membership.valid_target_rows,
         ),
         cache_scope_peak_bytes: None,
+        resident_cache: None,
     })
 }
 
@@ -1444,6 +1446,7 @@ pub(super) fn execute_sssp(
                     params.cutoff.map_or_else(|| "none".to_string(), |v| v.to_string()),
                 ),
                 cache_scope_peak_bytes: None,
+                resident_cache: None,
             })
         },
     )

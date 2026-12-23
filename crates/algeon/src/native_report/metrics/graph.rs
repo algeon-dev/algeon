@@ -58,13 +58,16 @@ pub struct NativeGraphRuntimeMetricRow {
     pub host_to_device_uploads: usize,
     /// Device-to-host materializations for this algorithm.
     pub device_to_host_materializations: usize,
+    /// `hit`, `built` or `bypass` for an algorithm that uses the resident
+    /// graph cache.
+    pub resident_cache: Option<String>,
 }
 
 impl NativeGraphRuntimeMetricRow {
     /// Serializes this nested row as stable comma-separated key/value pairs.
     pub fn to_stable_kv_row(&self) -> String {
         format!(
-            "node_id={},algorithm={},runtime_outcome={},input_boundary={},output_boundary={},construction_policy={},source_column={},destination_column={},weight_column={},directed={},renumber={},algorithm_parameters={},algorithm_metadata={},input_rows={},input_columns={},output_rows={},output_columns={},output_device_bytes={},graph_peak_bytes={},elapsed_ns={},gpu_resident_input_handoffs={},host_to_device_uploads={},device_to_host_materializations={}",
+            "node_id={},algorithm={},runtime_outcome={},input_boundary={},output_boundary={},construction_policy={},source_column={},destination_column={},weight_column={},directed={},renumber={},algorithm_parameters={},algorithm_metadata={},input_rows={},input_columns={},output_rows={},output_columns={},output_device_bytes={},graph_peak_bytes={},elapsed_ns={},gpu_resident_input_handoffs={},host_to_device_uploads={},device_to_host_materializations={},resident_cache={}",
             self.node_id,
             self.algorithm,
             self.runtime_outcome,
@@ -88,6 +91,7 @@ impl NativeGraphRuntimeMetricRow {
             self.gpu_resident_input_handoffs,
             self.host_to_device_uploads,
             self.device_to_host_materializations,
+            optional_str(self.resident_cache.as_deref()),
         )
     }
 }
@@ -133,5 +137,6 @@ fn labels_to_graph_runtime_row(labels: BTreeMap<&str, &str>) -> NativeGraphRunti
         gpu_resident_input_handoffs: usize_label(&labels, "gpu_resident_input_handoffs"),
         host_to_device_uploads: usize_label(&labels, "host_to_device_uploads"),
         device_to_host_materializations: usize_label(&labels, "device_to_host_materializations"),
+        resident_cache: optional_string_label(&labels, "resident_cache"),
     }
 }

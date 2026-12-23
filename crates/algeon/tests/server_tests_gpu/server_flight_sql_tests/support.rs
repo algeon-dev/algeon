@@ -1,3 +1,6 @@
+#[cfg(feature = "cuvs")]
+use arrow::array::Float32Array;
+
 use super::*;
 
 pub(super) fn unwrap_flight_status(error: FlightError) -> tonic::Status {
@@ -347,6 +350,28 @@ pub(super) async fn close_prepared_raw(client: &mut FlightSqlServiceClient<Chann
     };
     let mut stream = client.do_action(action).await.unwrap();
     while stream.message().await.unwrap().is_some() {}
+}
+
+/// 512 two-dimensional points with ids, for vector searches.
+#[cfg(feature = "cuvs")]
+pub(super) fn write_points_parquet(path: &Path) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("d0", DataType::Float32, false),
+        Field::new("d1", DataType::Float32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..512)),
+            Arc::new(Float32Array::from_iter_values((0..512).map(|row| (row % 23) as f32))),
+            Arc::new(Float32Array::from_iter_values((0..512).map(|row| (row / 23) as f32))),
+        ],
+    )
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
 }
 
 pub(super) fn write_update_edges_parquet(path: &Path) {

@@ -28,7 +28,8 @@ use super::{
     CandidateOutcomeKind, FinalPlanDisposition, NATIVE_DATAFUSION_EXECUTION_TSV_HEADER,
     NativeDataFusionExecutionMetrics, NativeDataFusionExecutionReport, NativeDataFusionExecutionWorkloadItem,
     NativeDataFusionPlanningReport, NativeDataFusionPlanningWorkloadItem, NativeDataFusionRuntime,
-    NativeDataFusionRuntimeOutcome, NativeDynamicFilterRuntimeMetricRow, NativeVectorIndexCacheMetricRow,
+    NativeDataFusionRuntimeOutcome, NativeDynamicFilterRuntimeMetricRow, NativeGpuFunctionMetricRow,
+    NativeVectorIndexCacheMetricRow,
 };
 use crate::{
     capability::CapabilityReason,
@@ -98,6 +99,18 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     assert_eq!(row.metrics.graph_runtime_rows[0].algorithm_metadata, "converged=true,iterations=12");
     assert_eq!(row.metrics.graph_runtime_rows[0].output_device_bytes, Some(320));
     assert_eq!(row.metrics.graph_runtime_rows[0].graph_peak_bytes, Some(2048));
+    assert_eq!(row.metrics.graph_runtime_rows[0].resident_cache.as_deref(), Some("built"));
+    assert_eq!(
+        row.metrics.gpu_function_rows,
+        [NativeGpuFunctionMetricRow {
+            function: "cugraph_pagerank".to_string(),
+            outcome: "error".to_string(),
+            error_code: "algorithm_did_not_converge".to_string(),
+            elapsed_ns: 654321,
+            input_rows: 6,
+            output_rows: 0,
+        }]
+    );
     assert_eq!(
         row.metrics.vector_index_cache_rows,
         [NativeVectorIndexCacheMetricRow {
@@ -206,7 +219,7 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     assert_eq!(row.metrics.join_strategy_rows[0].build_key_uniqueness_probe_status.as_deref(), Some("measured"));
     assert_eq!(row.metrics.join_strategy_rows[0].build_key_uniqueness_probe_error_code, None);
     let text = report.to_tsv();
-    assert_eq!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.split('\t').count(), 105);
+    assert_eq!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.split('\t').count(), 106);
     assert!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.starts_with("query_id\t"));
     assert!(text.contains("\nq01\t"));
     assert!(NATIVE_DATAFUSION_EXECUTION_TSV_HEADER.contains(
@@ -221,7 +234,7 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     assert!(text.contains(&format!("{NATIVE_DATAFUSION_EXECUTION_TSV_HEADER}\n")));
     assert!(
         NATIVE_DATAFUSION_EXECUTION_TSV_HEADER
-            .contains("\tgraph_runtime_rows\tvector_index_cache_rows\ttask_operator_rows\t")
+            .contains("\tgraph_runtime_rows\tvector_index_cache_rows\tgpu_function_rows\ttask_operator_rows\t")
     );
     assert!(
         NATIVE_DATAFUSION_EXECUTION_TSV_HEADER
@@ -1279,7 +1292,18 @@ fn native_execution_metrics_set() -> MetricsSet {
         .with_new_label("gpu_resident_input_handoffs", "0")
         .with_new_label("host_to_device_uploads", "0")
         .with_new_label("device_to_host_materializations", "0")
+        .with_new_label("resident_cache", "built")
         .global_counter("native_graph_runtime_rows")
+        .add(1);
+    MetricBuilder::new(&metrics)
+        .with_type(MetricType::Summary)
+        .with_new_label("function", "cugraph_pagerank")
+        .with_new_label("outcome", "error")
+        .with_new_label("error_code", "algorithm_did_not_converge")
+        .with_new_label("elapsed_ns", "654321")
+        .with_new_label("input_rows", "6")
+        .with_new_label("output_rows", "0")
+        .global_counter("native_gpu_function_rows")
         .add(1);
     MetricBuilder::new(&metrics)
         .with_type(MetricType::Summary)

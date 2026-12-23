@@ -12,7 +12,7 @@ use opentelemetry_proto::tonic::{
         ExportMetricsServiceRequest, ExportMetricsServiceResponse,
         metrics_service_server::{MetricsService, MetricsServiceServer},
     },
-    common::v1::any_value,
+    common::v1::{KeyValue, any_value},
     metrics::v1::{AggregationTemporality, Metric, metric, number_data_point},
 };
 use tonic::{
@@ -22,9 +22,35 @@ use tonic::{
 
 use super::*;
 
+/// The attribute values of one data point, in export order.
+pub(super) fn series(attributes: &[KeyValue]) -> String {
+    attributes
+        .iter()
+        .map(|attribute| match attribute.value.as_ref().and_then(|value| value.value.as_ref()) {
+            Some(any_value::Value::StringValue(value)) => value.as_str(),
+            other => panic!("{other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The data points of the sum metric `name` by their attribute values.
+pub(super) fn sums(metrics: &BTreeMap<String, Metric>, name: &str) -> BTreeMap<String, i64> {
+    let Some(metric::Data::Sum(sum)) = &metrics[name].data else {
+        panic!("{name}");
+    };
+    sum.data_points
+        .iter()
+        .map(|point| match point.value {
+            Some(number_data_point::Value::AsInt(value)) => (series(&point.attributes), value),
+            ref other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
 /// Records every request, and refuses each one while `refuse` is set.
 #[derive(Clone, Default)]
-struct Collector {
+pub(super) struct Collector {
     requests: Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
     refuse: Arc<AtomicBool>,
 }
@@ -44,7 +70,7 @@ impl MetricsService for Collector {
 }
 
 impl Collector {
-    async fn serve(&self) -> String {
+    pub(super) async fn serve(&self) -> String {
         let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let endpoint = format!("http://{}", incoming.local_addr().unwrap());
         tokio::spawn(
@@ -54,7 +80,7 @@ impl Collector {
     }
 
     /// The metrics of the last request, by name.
-    fn last_metrics(&self) -> BTreeMap<String, Metric> {
+    pub(super) fn last_metrics(&self) -> BTreeMap<String, Metric> {
         let requests = self.requests.lock().unwrap();
         let [resource_metrics] = &requests.last().expect("an export").resource_metrics[..] else {
             panic!("one resource per request");
@@ -142,7 +168,12 @@ async fn clean_shutdown_exports_every_metric_kind_of_the_last_query() {
             },
             (BackendMetricKind::Histogram, metric::Data::Histogram(histogram)) => {
                 assert_eq!(histogram.aggregation_temporality, cumulative);
-                assert!(histogram.data_points.iter().any(|point| point.count > 0), "{histogram:?}");
+                // The query calls no GPU table function, so only that histogram is empty.
+                assert_eq!(
+                    histogram.data_points.iter().any(|point| point.count > 0),
+                    descriptor.name != "algeon.gpu.function.duration",
+                    "{histogram:?}"
+                );
                 for point in &histogram.data_points {
                     assert!(point.start_time_unix_nano <= point.time_unix_nano);
                     assert_eq!(point.explicit_bounds.len() + 1, point.bucket_counts.len());

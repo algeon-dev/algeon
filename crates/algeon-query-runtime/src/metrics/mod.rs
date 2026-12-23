@@ -34,9 +34,9 @@ pub(crate) use self::{
 };
 pub use self::{
     backend_descriptor::{
-        BACKEND_ATTEMPT_DURATION_BUCKETS_NS, BACKEND_METRIC_DESCRIPTORS, BackendDurationProjectionError, BackendMetric,
-        BackendMetricDescriptor, BackendMetricKind, BackendMetricLabel, BackendMetricUnit, BackendMetricUpdatePoint,
-        backend_metric_descriptors, project_backend_duration_histogram,
+        BACKEND_ATTEMPT_DURATION_BUCKETS_NS, BACKEND_FUNCTION_DURATION_BUCKETS_NS, BACKEND_METRIC_DESCRIPTORS,
+        BackendDurationProjectionError, BackendMetric, BackendMetricDescriptor, BackendMetricKind, BackendMetricLabel,
+        BackendMetricUnit, BackendMetricUpdatePoint, backend_metric_descriptors, project_backend_duration_histogram,
     },
     boundary::BoundaryMetrics,
     descriptor::{MetricAggregation, MetricDescriptor, MetricDirection, MetricUnit},

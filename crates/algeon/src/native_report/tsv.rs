@@ -12,7 +12,7 @@ use query_planning::{contract_report::CapabilityDecisionRow, optimizer::NativeOp
 
 use super::{
     NativeAggregateStrategyMetricRow, NativeDataFusionExecutionRow, NativeDynamicFilterRuntimeMetricRow,
-    NativeGraphRuntimeMetricRow, NativeJoinDiagnosticSummary, NativeJoinStrategyMetricRow,
+    NativeGpuFunctionMetricRow, NativeGraphRuntimeMetricRow, NativeJoinDiagnosticSummary, NativeJoinStrategyMetricRow,
     NativeLakehouseCacheFillEventMetricRow, NativeSourceDiagnosticSummary, NativeSourceReadRuntimeMetricRow,
     NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow, NativeVectorIndexCacheMetricRow, WorkloadDatasetMetadata,
     metrics::NativePlanTaskMappingMetricRow,
@@ -202,6 +202,10 @@ pub(super) fn format_vector_index_cache_rows(rows: &[NativeVectorIndexCacheMetri
     format_stable_nested_metric_rows(rows, NativeVectorIndexCacheMetricRow::to_stable_kv_row)
 }
 
+pub(super) fn format_gpu_function_rows(rows: &[NativeGpuFunctionMetricRow]) -> String {
+    format_stable_nested_metric_rows(rows, NativeGpuFunctionMetricRow::to_stable_kv_row)
+}
+
 pub(super) fn format_task_operator_rows(rows: &[NativeTaskOperatorMetricRow]) -> String {
     format_stable_nested_metric_rows(rows, NativeTaskOperatorMetricRow::to_stable_kv_row)
 }
@@ -330,6 +334,7 @@ mod tests {
     fn nested_metric_row_formatters_escape_delimiters_sort_rows_and_cover_empty_rows() {
         assert_eq!(format_graph_runtime_rows(&[]), "none");
         assert_eq!(format_vector_index_cache_rows(&[]), "none");
+        assert_eq!(format_gpu_function_rows(&[]), "none");
         assert_eq!(format_task_operator_rows(&[]), "none");
         assert_eq!(format_task_runtime_rows(&[]), "none");
         assert_eq!(format_dynamic_filter_runtime_rows(&[]), "none");

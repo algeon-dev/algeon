@@ -68,6 +68,7 @@ mod config;
 mod excluded_rows;
 mod explain_display;
 mod fragment;
+mod function_call;
 pub(crate) mod graph;
 pub(crate) mod lakehouse;
 mod metrics;
@@ -89,6 +90,7 @@ pub(crate) use self::{
     composed::producer_bound_capability_evidence,
     explain_display::project_plan_for_display,
     fragment::NativeOutput,
+    function_call::GpuTableFunctionCall,
     metrics::{
         AlgeonNativeMetrics, GraphClaimCalibrationCapture, NativeExecutionMetricsCapture, SealedAttemptMetricsTarget,
     },

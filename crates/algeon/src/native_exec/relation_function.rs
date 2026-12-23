@@ -46,8 +46,8 @@ use query_runtime::{
 use crate::{
     error::{Error, ErrorCode, Result},
     native_exec::{
-        AlgeonNativeMetrics, GpuResidentProducer, NativeExecutionConfig, NativeExecutionMetricsCapture,
-        NativeHostOutputCursor,
+        AlgeonNativeMetrics, GpuResidentProducer, GpuTableFunctionCall, NativeExecutionConfig,
+        NativeExecutionMetricsCapture, NativeHostOutputCursor,
         admission::QueryAdmissionTicket,
         child_inputs::{
             DEFAULT_MULTI_CHILD_HOST_STAGING_BYTES, NativeChildBinding, NativeChildInputSpec, StagedNativeChildren,
@@ -362,6 +362,62 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             })
     }
 
+    /// Children that every plan of this execution reads. Their producers run
+    /// before the call starts; a producer that only some plans read runs
+    /// inside it.
+    fn inputs_of_every_plan(
+        &self,
+        native_context: &ExecutionContext,
+        index_call: Option<&ResidentIndexCall>,
+    ) -> Vec<usize> {
+        match index_call {
+            Some(call) if call.dataset.is_ok() && native_context.resident_vector_index_cache().is_some() => {
+                call.search.inputs.clone()
+            },
+            _ => self.planned_inputs(),
+        }
+    }
+
+    /// Runs the producer inputs that every plan reads, then this function's
+    /// call. Its failures finish the call; on success the caller finishes it
+    /// once it has finalized the outcome for its sink.
+    async fn execute_staged(
+        &self,
+        native_context: &ExecutionContext,
+        task_context: Arc<TaskContext>,
+        mut staged: StagedNativeChildren,
+        sink: RelationFunctionSink,
+        metrics: &AlgeonNativeMetrics,
+    ) -> DataFusionResult<(QueryExecutionOutcome, GpuTableFunctionCall)> {
+        self.reject_unavailable_execution()?;
+        let index_call = self.spec.resident_index(&self.inputs, &self.output_schema);
+        let shared_inputs = self.inputs_of_every_plan(native_context, index_call.as_ref());
+        staged.execute_producers(&shared_inputs, native_context, &task_context).await?;
+        let mut call =
+            GpuTableFunctionCall::start(&self.native_execution_config, self.spec.operation_name(), metrics.clone());
+        let mut uploaded = UploadedNativeChildren::default();
+        let outcome = self
+            .run_call(
+                native_context,
+                &task_context,
+                index_call.as_ref(),
+                &mut staged,
+                &mut uploaded,
+                sink,
+                metrics,
+                &call,
+            )
+            .await;
+        call.add_input_rows(uploaded.relation_rows);
+        match outcome {
+            Ok(outcome) => Ok((outcome, call)),
+            Err(error) => {
+                call.finish(Err(&error));
+                Err(error)
+            },
+        }
+    }
+
     /// Uploads the staged inputs and runs the relation plan. The uploads are
     /// recorded into the plan's metrics; the caller finalizes the outcome for
     /// its sink.
@@ -370,30 +426,35 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
     /// filter. An index search can miss them when those rows lie far from the
     /// query, and then the exact plan runs too. `metrics` receives what the
     /// first plan recorded.
-    async fn execute_staged(
+    #[expect(clippy::too_many_arguments, reason = "one call threads its staged and uploaded inputs through")]
+    async fn run_call(
         &self,
         native_context: &ExecutionContext,
-        task_context: Arc<TaskContext>,
-        mut staged: StagedNativeChildren,
+        task_context: &Arc<TaskContext>,
+        index_call: Option<&ResidentIndexCall>,
+        staged: &mut StagedNativeChildren,
+        uploaded: &mut UploadedNativeChildren,
         sink: RelationFunctionSink,
         metrics: &AlgeonNativeMetrics,
+        call: &GpuTableFunctionCall,
     ) -> DataFusionResult<QueryExecutionOutcome> {
-        self.reject_unavailable_execution()?;
-        let mut uploaded = UploadedNativeChildren::default();
-        let index_call = self.spec.resident_index(&self.inputs, &self.output_schema);
-        let choice = match &index_call {
-            Some(call) => {
-                self.choose_index_plan(native_context, &task_context, call, &mut staged, &mut uploaded).await?
+        let choice = match index_call {
+            Some(index_call) => {
+                self.choose_index_plan(native_context, task_context, index_call, staged, uploaded).await?
             },
             None => IndexPlanChoice::default(),
         };
-        let complete = index_call.as_ref().and_then(|call| CompleteFilteredSearch::expected(call, &choice, &uploaded));
-        let outcome = self.run_plan(native_context, &task_context, choice, &mut staged, &mut uploaded, sink).await?;
+        let complete =
+            index_call.and_then(|index_call| CompleteFilteredSearch::expected(index_call, &choice, uploaded));
+        let outcome = self.run_plan(native_context, task_context, choice, staged, uploaded, sink).await?;
+        call.record_vector_index_lookups(&outcome.metrics().snapshot().vector_index_cache_rows);
         let Some(complete) = complete.filter(|complete| !complete.is_met_by(&outcome)) else {
             return Ok(outcome);
         };
         metrics.finalize_query_outcome(outcome).map_err(|error| relation_execution_error(&self.spec, error))?;
-        self.run_plan(native_context, &task_context, complete.exact, &mut staged, &mut uploaded, sink).await
+        let outcome = self.run_plan(native_context, task_context, complete.exact, staged, uploaded, sink).await?;
+        call.record_vector_index_lookups(&outcome.metrics().snapshot().vector_index_cache_rows);
+        Ok(outcome)
     }
 
     async fn run_plan(
@@ -599,22 +660,29 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         let staged = self.take_prepared_staged_inputs()?;
         let metrics = AlgeonNativeMetrics::new_with_capture(&self.metrics, partition, self.metrics_capture.clone());
         let _elapsed_compute = metrics.baseline.elapsed_compute().timer();
-        let outcome = self
+        let (outcome, call) = self
             .execute_staged(native_context, task_context, staged, RelationFunctionSink::GpuResident, &metrics)
             .await?;
-        let output =
-            metrics.finalize_query_outcome(outcome).map_err(|error| relation_execution_error(&self.spec, error))?;
-        let QueryOutput::GpuResident(handle) = output else {
-            return Err(Error::new(
-                ErrorCode::InvalidExecutionPlan,
-                S::TEXT.operations.execute_gpu,
-                S::TEXT.messages.unexpected_host_result,
-            )
-            .with_log_safe_fact("result_sink", "host_arrow")
-            .into());
-        };
-        Ok((self.gpu_result_input_name.clone(), handle))
+        let handle = metrics
+            .finalize_query_outcome(outcome)
+            .map_err(|error| DataFusionError::from(relation_execution_error(&self.spec, error)))
+            .and_then(|output| match output {
+                QueryOutput::GpuResident(handle) => Ok(handle),
+                _ => Err(Error::new(
+                    ErrorCode::InvalidExecutionPlan,
+                    S::TEXT.operations.execute_gpu,
+                    S::TEXT.messages.unexpected_host_result,
+                )
+                .with_log_safe_fact("result_sink", "host_arrow")
+                .into()),
+            });
+        call.finish(handle.as_ref().map(|handle| row_count(handle.num_rows())));
+        Ok((self.gpu_result_input_name.clone(), handle?))
     }
+}
+
+fn row_count(rows: usize) -> u64 {
+    u64::try_from(rows).unwrap_or(u64::MAX)
 }
 
 impl<S: RelationFunctionSpec> GpuResidentProducer for RelationFunctionExec<S> {
@@ -895,7 +963,7 @@ impl<S: RelationFunctionSpec> ExecutionPlan for RelationFunctionExec<S> {
                         let execution_task_context =
                             context_lease.task_context().map(Arc::clone).unwrap_or_else(|| Arc::clone(&task_context));
                         let _elapsed_compute = metrics.baseline.elapsed_compute().timer();
-                        let outcome = exec
+                        let (outcome, call) = exec
                             .execute_staged(
                                 &context,
                                 execution_task_context,
@@ -904,18 +972,21 @@ impl<S: RelationFunctionSpec> ExecutionPlan for RelationFunctionExec<S> {
                                 &metrics,
                             )
                             .await?;
-                        let (output, deferred_metrics) = metrics
+                        let result = metrics
                             .finalize_query_outcome_for_deferred_host(outcome, context_lease)
-                            .map_err(|error| relation_execution_error(exec.spec(), error))?;
-                        let QueryOutput::GpuResident(handle) = output else {
-                            return Err(Error::new(
-                                ErrorCode::InvalidExecutionPlan,
-                                S::TEXT.operations.execute,
-                                S::TEXT.messages.deferred_result,
-                            )
-                            .with_log_safe_fact("result_sink", "host_arrow")
-                            .into());
-                        };
+                            .map_err(|error| DataFusionError::from(relation_execution_error(exec.spec(), error)))
+                            .and_then(|(output, deferred_metrics)| match output {
+                                QueryOutput::GpuResident(handle) => Ok((handle, deferred_metrics)),
+                                _ => Err(Error::new(
+                                    ErrorCode::InvalidExecutionPlan,
+                                    S::TEXT.operations.execute,
+                                    S::TEXT.messages.deferred_result,
+                                )
+                                .with_log_safe_fact("result_sink", "host_arrow")
+                                .into()),
+                            });
+                        call.finish(result.as_ref().map(|(handle, _)| row_count(handle.num_rows())));
+                        let (handle, deferred_metrics) = result?;
                         let cursor = handle
                             .into_host_batch_cursor_with_host_schema(
                                 output_schema,

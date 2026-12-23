@@ -22,6 +22,7 @@ use query_runtime::{
         AttemptId, QueryAttemptReport, RuntimeObservationConfig,
         graph_observation::{GraphClaimExecutionState, GraphMeasuredPeakRow},
     },
+    runtime::{GpuCacheOutcome, GpuFunctionCallOutcome},
 };
 
 use super::{
@@ -484,6 +485,7 @@ macro_rules! record_query_metric {
     ($target:ident, $metrics:ident, $field:ident: rows(observed)) => {};
     ($target:ident, $metrics:ident, $field:ident: $kind:ident(admission)) => {};
     ($target:ident, $metrics:ident, $field:ident: rows(attempt)) => {};
+    ($target:ident, $metrics:ident, $field:ident: rows(call)) => {};
 }
 
 macro_rules! define_query_recorder {
@@ -580,6 +582,31 @@ impl AlgeonNativeMetrics {
     }
 
     for_each_native_algeon_metric!(define_query_recorder);
+
+    /// Records the row of one GPU table function call, which no query metric
+    /// carries.
+    pub(crate) fn record_gpu_function_row(
+        &self,
+        function: &'static str,
+        outcome: GpuFunctionCallOutcome,
+        elapsed_ns: u64,
+        input_rows: u64,
+        output_rows: u64,
+    ) {
+        if !self.admit_metric_row(&(function, outcome, elapsed_ns, input_rows, output_rows)) {
+            return;
+        }
+        MetricBuilder::new(&self.metrics_set)
+            .with_type(MetricType::Summary)
+            .with_new_label("function", function)
+            .with_new_label("outcome", outcome.as_str())
+            .with_new_label("error_code", outcome.error_code())
+            .with_new_label("elapsed_ns", elapsed_ns.to_string())
+            .with_new_label("input_rows", input_rows.to_string())
+            .with_new_label("output_rows", output_rows.to_string())
+            .global_counter(metric_name::native_gpu_function_rows())
+            .add(1);
+    }
 
     pub(crate) fn record_query_metrics(&self, metrics: &QueryMetrics) {
         if metrics.projection.as_ref().is_some_and(|projection| projection.completeness.truncated) {
@@ -714,6 +741,7 @@ impl AlgeonNativeMetrics {
                 .with_new_label("gpu_resident_input_handoffs", row.gpu_resident_input_handoffs.to_string())
                 .with_new_label("host_to_device_uploads", row.host_to_device_uploads.to_string())
                 .with_new_label("device_to_host_materializations", row.device_to_host_materializations.to_string())
+                .with_new_label("resident_cache", row.resident_cache.map_or("none", GpuCacheOutcome::as_str))
                 .global_counter(metric_name::native_graph_runtime_rows())
                 .add(1);
         }

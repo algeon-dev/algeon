@@ -9,12 +9,12 @@ use query_planning::{
     admission::AttemptCapabilityEvidence,
     plan::{PlanFingerprint, QueryPlan, row_bounds::query_plan_hard_row_upper_bound},
 };
-use query_runtime::runtime::cache_observation_fingerprint;
+use query_runtime::runtime::{GpuFunctionCache, cache_observation_fingerprint};
 
 use super::{
     AlgeonNativeMetrics, Boundedness, BoxFuture, CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_ID_COLUMN,
     CUGRAPH_EDGE_SOURCE_COLUMN, CUGRAPH_EDGE_WEIGHT_COLUMN, Column, CugraphAlgorithmParams, CugraphAlgorithmSpec,
-    CugraphBfsOutputMode, CugraphDuplicateEdges, CugraphEdgeCanonicalFacts, CugraphInputRowBounds,
+    CugraphBfsOutputMode, CugraphDuplicateEdges, CugraphEdgeCanonicalFacts, CugraphGpuFrame, CugraphInputRowBounds,
     CugraphPlanDefinition, CugraphResultPlanOptions, DataFusionError, DataFusionResult, DisplayAs, DisplayFormatType,
     EagerCugraphHostOutput, EmissionType, EquivalenceProperties, Error, ErrorCode, ExecutionContext, ExecutionPlan,
     ExecutionPlanMetricsSet, GpuDataFrame, GpuIslandHostBoundaryConfig, GpuResidentProducer, GpuResultHandle,
@@ -38,8 +38,8 @@ use crate::gpu_functions::GpuFunctionInvocation;
 use crate::{
     attempt::InvocationAttempt,
     native_exec::{
-        GraphClaimCalibrationCapture, SealedAttemptMetricsTarget, admission::QueryAdmissionTicket,
-        gpu_function_occurrence_from_task_context,
+        GpuTableFunctionCall, GraphClaimCalibrationCapture, SealedAttemptMetricsTarget,
+        admission::QueryAdmissionTicket, gpu_function_occurrence_from_task_context,
     },
     planner::native::Invocation,
     report::PlanningReport,
@@ -516,19 +516,25 @@ impl CugraphAlgoExec {
                     }
                 },
                 GraphBfsSingleflightJoin::Follower(mut follower) => {
-                    match follower.wait(native_context.cancellation()).await? {
+                    let metrics =
+                        AlgeonNativeMetrics::new_with_capture(&self.metrics, partition, self.metrics_capture.clone())
+                            .with_graph_claim_calibration_capture(self.graph_claim_calibration_capture.clone());
+                    let call = self.start_call(&metrics);
+                    let outcome = match follower.wait(native_context.cancellation()).await {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            let error = DataFusionError::from(error);
+                            call.finish(Err(&error));
+                            return Err(error);
+                        },
+                    };
+                    match outcome {
                         GraphBfsFollowerOutcome::Ready(result) => {
                             // Release unused host staging before importing or returning the published result.
                             drop(staged_inputs.take());
                             let started = Instant::now();
                             self.graph_claim_calibration_capture
                                 .record_bfs_singleflight_follower(follower.leader_attempt_id());
-                            let metrics = AlgeonNativeMetrics::new_with_capture(
-                                &self.metrics,
-                                partition,
-                                self.metrics_capture.clone(),
-                            )
-                            .with_graph_claim_calibration_capture(self.graph_claim_calibration_capture.clone());
                             let mut graph_metrics = GraphExecutionMetrics::new(&metrics, native_context);
                             let routed: DataFusionResult<GpuResultHandle> = async {
                                 match GraphBfsFollowerRoute::for_gpu_follower(result.kind()) {
@@ -567,10 +573,13 @@ impl CugraphAlgoExec {
                                 }
                             }
                             .await;
-                            let handle = graph_metrics.finish(routed)?;
-                            return Ok((self.gpu_result_input_name.clone(), handle));
+                            let handle = graph_metrics.finish(routed);
+                            call.finish(
+                                handle.as_ref().map(|handle| u64::try_from(handle.num_rows()).unwrap_or(u64::MAX)),
+                            );
+                            return Ok((self.gpu_result_input_name.clone(), handle?));
                         },
-                        GraphBfsFollowerOutcome::Retry => continue,
+                        GraphBfsFollowerOutcome::Retry => call.discard(),
                     }
                 },
             }
@@ -771,7 +780,16 @@ impl CugraphAlgoExec {
                 },
                 GraphBfsSingleflightJoin::Follower(mut follower) => {
                     let started = Instant::now();
-                    match follower.wait(native_context.cancellation()).await? {
+                    let call = self.start_call(metrics);
+                    let outcome = match follower.wait(native_context.cancellation()).await {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            let error = DataFusionError::from(error);
+                            call.finish(Err(&error));
+                            return Err(error);
+                        },
+                    };
+                    match outcome {
                         GraphBfsFollowerOutcome::Ready(result) => {
                             // Release unused host staging before reusing or materializing the published result.
                             drop(staged_inputs.take());
@@ -822,9 +840,11 @@ impl CugraphAlgoExec {
                                 }
                             }
                             .await;
-                            return Ok(graph_metrics.finish(routed)?.record_datafusion_output(metrics));
+                            let output = graph_metrics.finish(routed);
+                            call.finish(output.as_ref().map(EagerCugraphHostOutput::row_count));
+                            return Ok(output?.record_datafusion_output(metrics));
                         },
-                        GraphBfsFollowerOutcome::Retry => continue,
+                        GraphBfsFollowerOutcome::Retry => call.discard(),
                     }
                 },
             }
@@ -836,11 +856,15 @@ impl CugraphAlgoExec {
         native_context: &ExecutionContext,
         task_context: Arc<TaskContext>,
         metrics: &AlgeonNativeMetrics,
-        staged_inputs: StagedCugraphInputs,
+        mut staged_inputs: StagedCugraphInputs,
         singleflight_leader: Option<&mut GraphBfsLeader>,
     ) -> DataFusionResult<EagerCugraphHostOutput> {
         let _elapsed_compute = metrics.baseline.elapsed_compute().timer();
         let mut graph_metrics = GraphExecutionMetrics::new(metrics, native_context);
+        if let Err(error) = staged_inputs.execute_producers(native_context, &task_context).await {
+            return graph_metrics.finish(Err(error));
+        }
+        let mut call = self.start_call(metrics);
         let result = async {
             let UploadedCugraphInputs {
                 edge_schema,
@@ -849,6 +873,7 @@ impl CugraphAlgoExec {
                 host_evidence,
                 reservation: _input_reservation,
             } = staged_inputs.upload(native_context, Arc::clone(&task_context)).await?;
+            add_input_rows(&mut call, &edge_frame, &predicate_frames);
             let edge_frame =
                 attach_graph_residency(edge_frame, self.graph_residency.as_ref(), edge_schema.as_ref(), &self.spec);
             let handle = execute_cugraph_query_to_gpu_with_options(
@@ -870,7 +895,9 @@ impl CugraphAlgoExec {
             Ok(output)
         };
         let result = result.await;
-        graph_metrics.finish(result)
+        let result = graph_metrics.finish(result);
+        finish_call(call, &graph_metrics, result.as_ref().map(EagerCugraphHostOutput::row_count));
+        result
     }
 
     pub(super) fn record_bfs_singleflight_host_follower_metrics(
@@ -927,7 +954,7 @@ impl CugraphAlgoExec {
         native_context: &ExecutionContext,
         partition: usize,
         task_context: Arc<TaskContext>,
-        staged_inputs: StagedCugraphInputs,
+        mut staged_inputs: StagedCugraphInputs,
         singleflight_leader: Option<&mut GraphBfsLeader>,
     ) -> DataFusionResult<(String, GpuResultHandle)> {
         if partition != 0 {
@@ -944,6 +971,10 @@ impl CugraphAlgoExec {
             .with_graph_claim_calibration_capture(self.graph_claim_calibration_capture.clone());
         let _elapsed_compute = metrics.baseline.elapsed_compute().timer();
         let mut graph_metrics = GraphExecutionMetrics::new(&metrics, native_context);
+        if let Err(error) = staged_inputs.execute_producers(native_context, &task_context).await {
+            return graph_metrics.finish(Err(error));
+        }
+        let mut call = self.start_call(&metrics);
         let result = async {
             let UploadedCugraphInputs {
                 edge_schema,
@@ -952,6 +983,7 @@ impl CugraphAlgoExec {
                 host_evidence: _,
                 reservation: _input_reservation,
             } = staged_inputs.upload(native_context, Arc::clone(&task_context)).await?;
+            add_input_rows(&mut call, &edge_frame, &predicate_frames);
             let edge_frame =
                 attach_graph_residency(edge_frame, self.graph_residency.as_ref(), edge_schema.as_ref(), &self.spec);
             let handle = execute_cugraph_query_to_gpu_with_options(
@@ -965,7 +997,14 @@ impl CugraphAlgoExec {
             Ok((self.gpu_result_input_name.clone(), handle))
         };
         let result = result.await;
-        graph_metrics.finish(result)
+        let result = graph_metrics.finish(result);
+        let output_rows = result.as_ref().map(|(_, handle)| u64::try_from(handle.num_rows()).unwrap_or(u64::MAX));
+        finish_call(call, &graph_metrics, output_rows);
+        result
+    }
+
+    fn start_call(&self, metrics: &AlgeonNativeMetrics) -> GpuTableFunctionCall {
+        GpuTableFunctionCall::start(&self.native_execution_config, self.spec.algorithm.function_name(), metrics.clone())
     }
 }
 
@@ -1054,6 +1093,23 @@ impl GpuResidentProducer for CugraphAlgoExec {
             async move { self.execute_gpu_result_with_context_impl(native_context, partition, task_context).await },
         )
     }
+}
+
+fn add_input_rows(call: &mut GpuTableFunctionCall, edge_frame: &GpuDataFrame, predicate_frames: &[CugraphGpuFrame]) {
+    let rows =
+        predicate_frames.iter().fold(edge_frame.num_rows(), |rows, input| rows.saturating_add(input.frame.num_rows()));
+    call.add_input_rows(u64::try_from(rows).unwrap_or(u64::MAX));
+}
+
+fn finish_call(
+    call: GpuTableFunctionCall,
+    graph_metrics: &GraphExecutionMetrics<'_>,
+    result: std::result::Result<u64, &DataFusionError>,
+) {
+    for outcome in graph_metrics.resident_cache_outcomes() {
+        call.record_cache_lookup(GpuFunctionCache::ResidentGraph, outcome);
+    }
+    call.finish(result);
 }
 
 pub(super) fn pushed_logical_consumer_options(

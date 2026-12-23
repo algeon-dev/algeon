@@ -7,7 +7,7 @@ use super::{
     QueryMetrics, SourceReadParquetEvidenceMetrics, SourceReadRuntimeMetrics, TaskOperatorMetrics, TaskRuntimeMetrics,
     VectorIndexCacheRow,
 };
-use crate::observability::graph_observation::GraphMeasuredPeakRow;
+use crate::{observability::graph_observation::GraphMeasuredPeakRow, runtime::GpuCacheOutcome};
 
 /// Identifies the layout of the JSON document [`QueryMetrics::to_json`] emits.
 pub const QUERY_METRICS_JSON_SCHEMA: &str = "query_engine.query_metrics";
@@ -292,6 +292,7 @@ impl GraphAlgorithmRuntimeMetrics {
             "gpu_resident_input_handoffs": self.gpu_resident_input_handoffs,
             "host_to_device_uploads": self.host_to_device_uploads,
             "device_to_host_materializations": self.device_to_host_materializations,
+            "resident_cache": self.resident_cache.map(GpuCacheOutcome::as_str),
         })
     }
 }

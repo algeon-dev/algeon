@@ -1343,6 +1343,7 @@ pub algeon::native_report::NativeDataFusionExecutionMetrics::filtered_join_probe
 pub algeon::native_report::NativeDataFusionExecutionMetrics::final_merge_attempts: usize
 pub algeon::native_report::NativeDataFusionExecutionMetrics::final_merge_levels: usize
 pub algeon::native_report::NativeDataFusionExecutionMetrics::final_merge_max_fan_in: usize
+pub algeon::native_report::NativeDataFusionExecutionMetrics::gpu_function_rows: alloc::vec::Vec<algeon::native_report::NativeGpuFunctionMetricRow>
 pub algeon::native_report::NativeDataFusionExecutionMetrics::gpu_resident_input_handoffs: usize
 pub algeon::native_report::NativeDataFusionExecutionMetrics::graph_runtime_rows: alloc::vec::Vec<algeon::native_report::NativeGraphRuntimeMetricRow>
 pub algeon::native_report::NativeDataFusionExecutionMetrics::hash_join_build_count: usize
@@ -1541,6 +1542,15 @@ pub algeon::native_report::NativeFallbackPressureWorkloadItem::query_id: alloc::
 impl algeon::native_report::NativeFallbackPressureWorkloadItem
 pub fn algeon::native_report::NativeFallbackPressureWorkloadItem::new(impl core::convert::Into<alloc::string::String>, alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>) -> Self
 pub fn algeon::native_report::NativeFallbackPressureWorkloadItem::planning_failure(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
+pub struct algeon::native_report::NativeGpuFunctionMetricRow
+pub algeon::native_report::NativeGpuFunctionMetricRow::elapsed_ns: usize
+pub algeon::native_report::NativeGpuFunctionMetricRow::error_code: alloc::string::String
+pub algeon::native_report::NativeGpuFunctionMetricRow::function: alloc::string::String
+pub algeon::native_report::NativeGpuFunctionMetricRow::input_rows: usize
+pub algeon::native_report::NativeGpuFunctionMetricRow::outcome: alloc::string::String
+pub algeon::native_report::NativeGpuFunctionMetricRow::output_rows: usize
+impl algeon::native_report::NativeGpuFunctionMetricRow
+pub fn algeon::native_report::NativeGpuFunctionMetricRow::to_stable_kv_row(&self) -> alloc::string::String
 pub struct algeon::native_report::NativeGraphRuntimeMetricRow
 pub algeon::native_report::NativeGraphRuntimeMetricRow::algorithm: alloc::string::String
 pub algeon::native_report::NativeGraphRuntimeMetricRow::algorithm_metadata: alloc::string::String
@@ -1562,6 +1572,7 @@ pub algeon::native_report::NativeGraphRuntimeMetricRow::output_columns: usize
 pub algeon::native_report::NativeGraphRuntimeMetricRow::output_device_bytes: core::option::Option<usize>
 pub algeon::native_report::NativeGraphRuntimeMetricRow::output_rows: usize
 pub algeon::native_report::NativeGraphRuntimeMetricRow::renumber: bool
+pub algeon::native_report::NativeGraphRuntimeMetricRow::resident_cache: core::option::Option<alloc::string::String>
 pub algeon::native_report::NativeGraphRuntimeMetricRow::runtime_outcome: alloc::string::String
 pub algeon::native_report::NativeGraphRuntimeMetricRow::source_column: alloc::string::String
 pub algeon::native_report::NativeGraphRuntimeMetricRow::weight_column: core::option::Option<alloc::string::String>
@@ -1782,7 +1793,8 @@ pub fn algeon::native_report::native_report_metric_names() -> alloc::vec::Vec<&'
 pub mod algeon::observability
 pub use algeon::observability::AdmissionRequestId
 pub use algeon::observability::BACKEND_ATTEMPT_DURATION_BUCKETS_NS
-pub use algeon::observability::BACKEND_ATTEMPT_DURATION_BUCKET_COUNT
+pub use algeon::observability::BACKEND_DURATION_BUCKET_COUNT
+pub use algeon::observability::BACKEND_FUNCTION_DURATION_BUCKETS_NS
 pub use algeon::observability::BACKEND_METRIC_DESCRIPTORS
 pub use algeon::observability::BACKEND_METRIC_DEVICE_CAPACITY
 pub use algeon::observability::BackendAdmissionHealth
@@ -1823,9 +1835,13 @@ pub use algeon::observability::DeviceTelemetryStatus
 pub use algeon::observability::GpuBackendCloseSnapshot
 pub use algeon::observability::GpuBackendDeviceStartupRecord
 pub use algeon::observability::GpuBackendFault
+pub use algeon::observability::GpuCacheOutcome
 pub use algeon::observability::GpuDeviceClosure
 pub use algeon::observability::GpuExecutionPoolSnapshot
 pub use algeon::observability::GpuExecutionQuerySnapshot
+pub use algeon::observability::GpuFunctionCache
+pub use algeon::observability::GpuFunctionCallOutcome
+pub use algeon::observability::GpuFunctionMetricsSnapshot
 pub use algeon::observability::GpuJobLifecycleState
 pub use algeon::observability::KvikioCompatMode
 pub use algeon::observability::KvikioProcessConfig

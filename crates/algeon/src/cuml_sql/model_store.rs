@@ -17,6 +17,9 @@ use query_planning::plan::{
     MlForestModelCacheOutcome, MlForestModelDigest, MlForestModelFacts, MlForestOutputContract, MlForestPrecision,
 };
 use query_planning::plan::{MlForestModelFormat, MlForestModelSnapshot};
+use query_runtime::runtime::GpuFunctionMetrics;
+#[cfg(feature = "cuml")]
+use query_runtime::runtime::{GpuCacheOutcome, GpuFunctionCache};
 
 use super::{
     CumlModelStoreConfig, CumlOperation, CumlValidatedOptions,
@@ -90,6 +93,10 @@ pub(crate) struct CumlModelStore {
     /// symlink among its ancestors after install cannot move the anchor.
     #[cfg(feature = "cuml")]
     root_fd: OwnedFd,
+    /// Counts the model cache lookups of the backend the session was installed
+    /// on. Absent without a backend.
+    #[cfg(feature = "cuml")]
+    metrics: Option<GpuFunctionMetrics>,
 }
 
 /// Installations compare by configuration; the descriptor identity and the
@@ -104,7 +111,11 @@ impl PartialEq for CumlModelStore {
 impl Eq for CumlModelStore {}
 
 impl CumlModelStore {
-    pub(crate) fn try_new(config: CumlModelStoreConfig) -> Result<Self> {
+    pub(crate) fn try_new(
+        config: CumlModelStoreConfig,
+        #[cfg_attr(not(feature = "cuml"), expect(unused_variables, reason = "no model is loaded without cuML"))]
+        metrics: Option<GpuFunctionMetrics>,
+    ) -> Result<Self> {
         let invalid = |message: &str| {
             Error::new(ErrorCode::InvalidRequest, "algeon_datafusion.cuml_sql.install", message)
                 .with_log_safe_fact("reason", "invalid_model_store")
@@ -128,6 +139,8 @@ impl CumlModelStore {
             cache_limit_bytes: config.cache_limit_bytes,
             #[cfg(feature = "cuml")]
             cache: ForestModelCache::new(config.cache_limit_bytes),
+            #[cfg(feature = "cuml")]
+            metrics,
         })
     }
 }
@@ -186,6 +199,15 @@ fn load_snapshot(
     reference: &ForestModelReference,
 ) -> Result<MlForestModelSnapshot> {
     let (model, cache_outcome) = resolve_model(operation, store, reference)?;
+    // Counted per lookup: planning parses a model once, and the query's later
+    // planning passes find it.
+    if let Some(metrics) = &store.metrics {
+        let outcome = match cache_outcome {
+            MlForestModelCacheOutcome::Hit => GpuCacheOutcome::Hit,
+            MlForestModelCacheOutcome::Miss => GpuCacheOutcome::Miss,
+        };
+        metrics.record_cache_lookup(operation.descriptor().sql_function_name, GpuFunctionCache::ForestModel, outcome);
+    }
     let info = &model.info;
     let request = match reference.output {
         ForestOutputRequest::Scores => ForestOutput::Scores,

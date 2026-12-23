@@ -133,7 +133,9 @@ cancelled, one of the waiting queries builds instead.
 `EXPLAIN` shows `index_cache=eligible` or `index_cache=bypass(<reason>)` on
 `CuvsAlgoExec`. `eligible` describes the plan only. What happened is known
 after execution, in `vector_index_cache_rows` of the
-[query statistics](../integration/observability.mdx#query-stats).
+[query statistics](../integration/observability.mdx#query-stats). The server's
+[cache metrics](../integration/observability.mdx#cache-hit-ratio) count the
+same outcomes.
 
 | Outcome | Meaning |
 | --- | --- |

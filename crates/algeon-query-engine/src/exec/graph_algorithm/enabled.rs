@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, time::Instant};
 use query_planning::plan::{GraphAlgorithm, GraphAlgorithmNode, GraphAlgorithmSpec};
 use query_runtime::{
     metrics::GraphAlgorithmRuntimeMetrics, observability::graph_observation::GraphMeasuredPeakProvenance,
+    runtime::GpuCacheOutcome,
 };
 
 use crate::exec::{
@@ -166,6 +167,7 @@ pub(in crate::exec) fn execute_graph_algorithm_sanitized(
         gpu_resident_input_handoffs: boundary_delta.gpu_resident_input_handoffs,
         host_to_device_uploads: boundary_delta.host_to_device_uploads,
         device_to_host_materializations: boundary_delta.device_to_host_materializations,
+        resident_cache: result.resident_cache,
     });
     Ok(gpu)
 }
@@ -200,6 +202,9 @@ pub(super) struct GraphAlgorithmExecutionResult {
     /// scope, when this physical execution used a resident graph runtime.
     /// It is intentionally absent for ordinary attempt-runtime executions.
     pub(super) cache_scope_peak_bytes: Option<u64>,
+    /// How the resident graph cache served the execution. `None` for an
+    /// executor that does not use the cache.
+    pub(super) resident_cache: Option<GpuCacheOutcome>,
 }
 
 // Shared graph inputs after edge-list preparation and side-input materialization.

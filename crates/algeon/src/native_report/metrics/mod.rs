@@ -11,6 +11,7 @@ use super::tsv::{
 use crate::native_exec::SERVER_CAPTURE_LOSS_METRIC_NAME;
 
 mod dynamic_filter;
+mod gpu_function;
 mod graph;
 mod labels;
 mod lakehouse_cache;
@@ -25,6 +26,8 @@ pub use dynamic_filter::{
     NativeDynamicFilterMeasuredReductionStatus, NativeDynamicFilterPostDecodeReductionStage,
     NativeDynamicFilterRuntimeMetricRow, NativeDynamicFilterWorkAvoidanceStatus,
 };
+pub use gpu_function::NativeGpuFunctionMetricRow;
+use gpu_function::gpu_function_rows;
 pub use graph::NativeGraphRuntimeMetricRow;
 use graph::graph_runtime_rows;
 pub use lakehouse_cache::NativeLakehouseCacheFillEventMetricRow;
@@ -94,6 +97,8 @@ pub struct NativeDataFusionExecutionMetrics {
     pub graph_runtime_rows: Vec<NativeGraphRuntimeMetricRow>,
     /// Nested resident index cache outcomes of vector searches.
     pub vector_index_cache_rows: Vec<NativeVectorIndexCacheMetricRow>,
+    /// Nested GPU table function calls.
+    pub gpu_function_rows: Vec<NativeGpuFunctionMetricRow>,
     /// Stable nested task metrics aggregated by operator kind.
     pub task_operator_rows: Vec<NativeTaskOperatorMetricRow>,
     /// Stable nested task runtime metric rows keyed by compiled task id.
@@ -257,6 +262,7 @@ impl NativeDataFusionExecutionMetrics {
             max_task_retained_bytes: optional_observed_metric_count(metrics, "max_task_retained_bytes"),
             graph_runtime_rows: graph_runtime_rows(metrics),
             vector_index_cache_rows: vector_index_cache_rows(metrics),
+            gpu_function_rows: gpu_function_rows(metrics),
             task_operator_rows: task_operator_rows(metrics),
             task_runtime_rows: task_runtime_rows(metrics),
             plan_task_mapping_rows: plan_task_mapping_rows(metrics),
@@ -368,6 +374,7 @@ impl NativeDataFusionExecutionMetrics {
             max_task_retained_bytes,
             graph_runtime_rows,
             vector_index_cache_rows,
+            gpu_function_rows,
             task_operator_rows,
             task_runtime_rows,
             plan_task_mapping_rows,
@@ -465,6 +472,8 @@ impl NativeDataFusionExecutionMetrics {
         self.merge_graph_runtime_rows(graph_runtime_rows);
         self.vector_index_cache_rows.extend(vector_index_cache_rows);
         self.vector_index_cache_rows.sort();
+        self.gpu_function_rows.extend(gpu_function_rows);
+        self.gpu_function_rows.sort();
         self.merge_task_operator_rows(task_operator_rows);
         self.merge_task_runtime_rows(task_runtime_rows);
         self.plan_task_mapping_rows.extend(plan_task_mapping_rows);

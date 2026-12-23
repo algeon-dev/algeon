@@ -19,6 +19,7 @@ mod cache_fill;
 mod context;
 mod deadline;
 mod execution_policy;
+mod function_metrics;
 pub(crate) mod gpu;
 mod gpu_execution_pool;
 mod io_lifecycle;
@@ -60,7 +61,7 @@ pub use backend_fault::{GpuBackendFault, GpuDeviceClosure};
 pub(crate) use backend_lifecycle::BackendLifecycle;
 pub(crate) use backend_lifecycle::ObservationPermit;
 pub use backend_metrics::{
-    BACKEND_ATTEMPT_DURATION_BUCKET_COUNT, BACKEND_METRIC_DEVICE_CAPACITY, BackendAdmissionHealth,
+    BACKEND_DURATION_BUCKET_COUNT, BACKEND_METRIC_DEVICE_CAPACITY, BackendAdmissionHealth,
     BackendAdmissionMetricsSnapshot, BackendAttemptDisposition, BackendAttemptDuration, BackendAttemptMetricsSnapshot,
     BackendAttemptOutcome, BackendDeviceMetricsSnapshot, BackendHistogramProjection, BackendHistogramSnapshot,
     BackendMetricAttribute, BackendMetricAttributeValue, BackendMetricProjectionError, BackendMetricSample,
@@ -80,6 +81,9 @@ pub use context::{ExecutionCancellation, ExecutionContext};
 pub use context::{RuntimeObservationBuildError, RuntimeObservedExecutionContext, StandaloneConfig};
 pub use cudf::io::{KvikioCompatMode, KvikioProcessConfig};
 pub use execution_policy::{MemoryResourcePolicy, SourceSchedulerPolicy};
+pub use function_metrics::{GpuCacheOutcome, GpuFunctionCache, GpuFunctionCallOutcome, GpuFunctionMetricsSnapshot};
+#[doc(hidden)]
+pub use function_metrics::{GpuFunctionCall, GpuFunctionMetrics};
 pub(crate) use gpu::{AlgeonGpuInventory, DeviceContext, DeviceLedger, DeviceRegistry, MemoryGrant};
 pub use gpu::{
     DeviceCapabilities, DeviceCapability, DeviceFacts, DeviceLedgerGrantRow, DeviceLedgerReport,

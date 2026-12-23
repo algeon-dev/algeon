@@ -52,6 +52,7 @@ use super::{
     backend_metrics::{
         BACKEND_METRIC_DEVICE_CAPACITY, BackendAttemptDurations, BackendMetricsSnapshot, BackendMetricsStore,
     },
+    function_metrics::GpuFunctionMetrics,
     gpu::{AlgeonGpuInventory, GpuInventory, LiveBackendLease, claim_live_backend, normalize_device_ordinals},
     gpu_execution_pool::RESERVED_LIFECYCLE_WORKERS,
     observation_completion::ObservationCompletionExecutor,
@@ -1563,6 +1564,13 @@ impl GpuBackendSession {
     /// backend core without requiring access to live GPU resources.
     pub fn backend_metrics_snapshot(&self) -> BackendMetricsSnapshot {
         self.observation_core.backend_metrics.snapshot()
+    }
+
+    /// The recorder of GPU table function calls and cache lookups that
+    /// [`Self::backend_metrics_snapshot`] reports.
+    #[doc(hidden)]
+    pub fn function_metrics(&self) -> GpuFunctionMetrics {
+        GpuFunctionMetrics::new(self.observation_core.backend_metrics.clone(), self.observation_core.fault.clone())
     }
 
     /// Drains up to `max` reports of attempts whose completion receiver was

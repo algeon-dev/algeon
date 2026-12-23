@@ -31,6 +31,7 @@ use datafusion::{
     physical_planner::ExtensionPlanner,
     prelude::SessionContext,
 };
+use query_runtime::runtime::GpuFunctionMetrics;
 
 pub use crate::gpu_query_planner::AlgeonQueryPlanner;
 #[cfg(feature = "cugraph")]
@@ -125,7 +126,10 @@ pub trait AlgeonSessionStateBuilderExt {
     /// you need a model store for `cuml_forest_predict`.
     /// A configured root must be an existing directory. Registration fails
     /// for an opaque query planner or a change to a registered model-store
-    /// setting. Repeating the same settings has no effect.
+    /// setting. Repeating the same settings has no effect. Model cache lookups
+    /// are counted in the metrics of the backend bound to the builder at this
+    /// call, so call [`GpuBackend::install_on`](crate::GpuBackend::install_on)
+    /// first.
     fn try_with_cuml_sql(self, config: CumlSqlConfig) -> DataFusionResult<Self>
     where Self: Sized;
 
@@ -168,9 +172,12 @@ impl AlgeonSessionStateBuilderExt for SessionStateBuilder {
 
     fn try_with_cuml_sql(self, config: CumlSqlConfig) -> DataFusionResult<Self> {
         let availability = GpuFunctionAvailability::of_build_feature(cfg!(feature = "cuml"));
-        let model_store = config.model_store.map(CumlModelStore::try_new).transpose()?.map(Arc::new);
+        let mut builder = self;
+        let metrics = builder_function_metrics(&mut builder);
+        let model_store =
+            config.model_store.map(|store| CumlModelStore::try_new(store, metrics)).transpose()?.map(Arc::new);
         install_gpu_sql_family(
-            self,
+            builder,
             GpuSqlFamilyInstall {
                 family_id: "cuml",
                 display_name: "cuML",
@@ -364,6 +371,19 @@ fn algeon_native_optimizer_config_from_rule(
 ) -> Option<NativeOptimizerConfig> {
     let rule = rule as &dyn std::any::Any;
     rule.downcast_ref::<AlgeonNativePhysicalOptimizerRule>().map(|native| native.config().clone())
+}
+
+/// The function counters of the backend bound to `builder`.
+fn builder_function_metrics(builder: &mut SessionStateBuilder) -> Option<GpuFunctionMetrics> {
+    let installed = builder
+        .physical_optimizers()
+        .as_ref()
+        .and_then(|optimizer| installed_algeon_native_optimizer_config_from_rules(&optimizer.rules));
+    installed
+        .or_else(|| {
+            builder.physical_optimizer_rules().as_deref().and_then(installed_algeon_native_optimizer_config_from_rules)
+        })
+        .and_then(|config| config.native_execution_config().function_metrics())
 }
 
 fn install_gpu_coverage_table_function(builder: &mut SessionStateBuilder) {
