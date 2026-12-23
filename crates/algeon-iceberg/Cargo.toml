@@ -37,6 +37,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 
 [dev-dependencies]
 algeon = { workspace = true, features = ["cuvs"] }
+query-engine = { workspace = true, features = ["test-hooks"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 

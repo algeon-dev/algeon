@@ -509,11 +509,15 @@ pub fn query_runtime::metrics::SourceReadRuntimeMetrics::to_stable_kv_row(&self)
 pub struct query_runtime::metrics::VectorIndexCacheRow
 pub query_runtime::metrics::VectorIndexCacheRow::outcome: query_runtime::metrics::VectorIndexCacheOutcome
 pub query_runtime::metrics::VectorIndexCacheRow::row_filter: core::option::Option<query_runtime::metrics::VectorRowFilterCounts>
+pub query_runtime::metrics::VectorIndexCacheRow::shard: core::option::Option<query_runtime::metrics::VectorShardPosition>
 impl query_runtime::metrics::VectorIndexCacheRow
 pub fn query_runtime::metrics::VectorIndexCacheRow::to_json(&self) -> serde_json::value::Value
 pub struct query_runtime::metrics::VectorRowFilterCounts
 pub query_runtime::metrics::VectorRowFilterCounts::dataset_rows: u64
 pub query_runtime::metrics::VectorRowFilterCounts::matching_rows: u64
+pub struct query_runtime::metrics::VectorShardPosition
+pub query_runtime::metrics::VectorShardPosition::count: u64
+pub query_runtime::metrics::VectorShardPosition::index: u64
 pub const query_runtime::metrics::BACKEND_ATTEMPT_DURATION_BUCKETS_NS: [u64; 7]
 pub const query_runtime::metrics::BACKEND_FUNCTION_DURATION_BUCKETS_NS: [u64; 7]
 pub const query_runtime::metrics::BACKEND_METRIC_DESCRIPTORS: &[query_runtime::metrics::BackendMetricDescriptor]

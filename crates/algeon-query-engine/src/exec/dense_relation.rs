@@ -10,6 +10,7 @@ use cudf::{
     frame::dataframe::GpuRecordBatch,
 };
 use query_planning::{
+    backend::BackendCapabilities,
     error::{QueryError, QueryErrorCode, RAPIDS_LIBRARY_FACT, Result},
     plan::{DenseVectorBinding, NodeId, QueryPlan, VectorRowIdBinding},
 };
@@ -20,7 +21,10 @@ use query_runtime::{
     runtime::{ExecutionContext, resident::GpuDataFrame},
 };
 
-use crate::exec::{cudf_query_error, invalid_node_reference};
+use crate::{
+    exec::{cudf_query_error, invalid_node_reference},
+    rapids_backend::rapids_backend,
+};
 
 /// Evaluated relation frames of one dense-relation node. Bindings name a
 /// relation by its position in the node's `inputs`; the frames are keyed by
@@ -1006,10 +1010,33 @@ fn packed_bytes(
         TypeId::Int8 | TypeId::UInt8 => 1,
         _ => return Err(size_overflow_for(ops, node_id, role)),
     };
-    rows.checked_mul(dimension)
-        .and_then(|values| values.checked_mul(width))
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or_else(|| size_overflow_for(ops, node_id, role))
+    Ok(matrix_elements(ops, rows, dimension, node_id, role)? * width)
+}
+
+/// Elements of a dense matrix, which is one cuDF column on the device.
+fn matrix_elements(
+    ops: &DenseRelationOperations,
+    rows: usize,
+    dimension: usize,
+    node_id: NodeId,
+    role: &'static str,
+) -> Result<u64> {
+    let elements = (rows as u64).checked_mul(dimension as u64).ok_or_else(|| size_overflow_for(ops, node_id, role))?;
+    let limit = rapids_backend().max_column_elements();
+    if elements <= limit {
+        return Ok(elements);
+    }
+    Err(QueryError::new(
+        QueryErrorCode::SizeOverflow,
+        ops.pack,
+        "a dense matrix has more elements than one backend column holds",
+    )
+    .with_fact("node_id", node_id)
+    .with_fact("relation_role", role)
+    .with_fact("reason", "matrix_elements_exceed_backend_limit")
+    .with_fact("element_count", elements)
+    .with_fact("element_limit", limit)
+    .with_fact("row_cap", limit / dimension.max(1) as u64))
 }
 
 pub(super) fn relation_input_for<'a>(
@@ -1068,10 +1095,7 @@ pub(super) fn matrix_bytes_for<T>(
     node_id: NodeId,
     role: &'static str,
 ) -> Result<u64> {
-    rows.checked_mul(dimension)
-        .and_then(|values| values.checked_mul(std::mem::size_of::<T>()))
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or_else(|| size_overflow_for(ops, node_id, role))
+    Ok(matrix_elements(ops, rows, dimension, node_id, role)? * std::mem::size_of::<T>() as u64)
 }
 
 pub(super) fn size_overflow_for(ops: &DenseRelationOperations, node_id: NodeId, resource: &'static str) -> QueryError {
@@ -1081,4 +1105,32 @@ pub(super) fn size_overflow_for(ops: &DenseRelationOperations, node_id: NodeId, 
             .with_fact("resource", resource)
             .with_fact("reason", "size_calculation_overflow");
     if ops.execute == VECTOR_OPERATIONS.execute { error.with_fact("algorithm", "brute_force_knn") } else { error }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{Field, Schema};
+    use query_planning::{
+        plan::QueryPlanBuilder,
+        source::{GpuResidentSource, SourceNode},
+    };
+
+    use super::*;
+
+    /// The client text names the limit and the row cap from these facts.
+    #[test]
+    fn a_matrix_above_the_column_limit_names_the_limit_and_the_rows_that_fit() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float32, false)]));
+        let node_id =
+            QueryPlanBuilder::new().add_source(SourceNode::GpuResident(GpuResidentSource::new("input", schema)));
+        let bytes = |rows| packed_bytes(rows, 768, TypeId::Float32, node_id, "input", &VECTOR_OPERATIONS);
+        assert_eq!(bytes(2_796_202).expect("fits"), 2_796_202 * 768 * 4);
+        let error = bytes(2_796_203).expect_err("one row too many");
+        assert_eq!(error.code(), QueryErrorCode::SizeOverflow);
+        assert_eq!(error.fact_value("element_count"), Some("2147483904"));
+        assert_eq!(error.fact_value("element_limit"), Some("2147483647"));
+        assert_eq!(error.fact_value("row_cap"), Some("2796202"));
+    }
 }

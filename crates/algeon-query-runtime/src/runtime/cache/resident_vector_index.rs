@@ -291,6 +291,23 @@ impl GpuResidentVectorIndexCache {
         Ok(self.inner.lock("resident_bytes")?.entries.get(key).map(|cached| cached.entry.residency.bytes()))
     }
 
+    /// Pins the entry for `key` without counting a lookup, or returns `None`
+    /// when no entry is retained. A search over several indexes keeps those it
+    /// has read, so that the build of one does not evict another.
+    #[doc(hidden)]
+    pub fn retain(&self, key: &ResidentVectorIndexKey) -> Result<Option<ResidentVectorIndexLease>> {
+        let state = self.inner.lock("retain")?;
+        let Some(cached) = state.entries.get(key) else {
+            return Ok(None);
+        };
+        cached
+            .entry
+            .residency
+            .try_pin()?
+            .map(|pin| ResidentVectorIndexLease::new(&self.inner, &cached.entry, pin))
+            .transpose()
+    }
+
     /// Writes the files of the entry for `key`. Returns `None` when the entry
     /// was evicted, and `QueryBudgetUnavailable` when pinned entries leave no cache
     /// memory for the device reads.
@@ -302,15 +319,8 @@ impl GpuResidentVectorIndexCache {
         key: &ResidentVectorIndexKey,
         files: &IndexFiles<'_>,
     ) -> Result<Option<StoredIndexContents>> {
-        let lease = {
-            let state = self.inner.lock("write_entry")?;
-            let Some(cached) = state.entries.get(key) else {
-                return Ok(None);
-            };
-            let Some(pin) = cached.entry.residency.try_pin()? else {
-                return Ok(None);
-            };
-            ResidentVectorIndexLease::new(&self.inner, &cached.entry, pin)?
+        let Some(lease) = self.retain(key)? else {
+            return Ok(None);
         };
         let Some(mut reservation) = CacheReservation::begin(&self.inner, INDEX_WRITE_DEVICE_BYTES)? else {
             return Err(QueryError::new(

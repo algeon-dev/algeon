@@ -32,8 +32,8 @@ use query_runtime::runtime::cache::resident_vector_index::{
 use super::{
     StoredIndexLoad,
     enabled::{
-        EXECUTE_OPERATION, NATIVE_OPERATION, after_index_build, cagra_index_params, cagra_search_algo, distance_metric,
-        ivf_flat_index_params, ivf_pq_index_params, observe_native, with_owned_relation_matrix,
+        EXECUTE_OPERATION, NATIVE_OPERATION, after_index_build, cagra_index_params, cagra_search_algo,
+        ivf_flat_index_params, ivf_pq_index_params, lists_within, observe_native, with_owned_relation_matrix,
     },
 };
 use crate::exec::{
@@ -104,12 +104,14 @@ impl<T: CagraElement + IvfElement> ResidentIndex<T> {
         distances: &mut DeviceBuffer<f32>,
     ) -> Result<()> {
         match (&self.index, search) {
-            (AnnIndex::IvfFlat(index), VectorIndexSearch::IvfFlat { n_probes }) => index
-                .search_into(resources, queries, k, IvfFlatSearchParams { n_probes }, filter, neighbors, distances)
-                .map(|_| ()),
-            (AnnIndex::IvfPq(index), VectorIndexSearch::IvfPq { n_probes }) => index
-                .search_into(resources, queries, k, IvfPqSearchParams { n_probes }, filter, neighbors, distances)
-                .map(|_| ()),
+            (AnnIndex::IvfFlat(index), VectorIndexSearch::IvfFlat { n_probes }) => {
+                let params = IvfFlatSearchParams { n_probes: lists_within(n_probes, self.rows) };
+                index.search_into(resources, queries, k, params, filter, neighbors, distances).map(|_| ())
+            },
+            (AnnIndex::IvfPq(index), VectorIndexSearch::IvfPq { n_probes }) => {
+                let params = IvfPqSearchParams { n_probes: lists_within(n_probes, self.rows) };
+                index.search_into(resources, queries, k, params, filter, neighbors, distances).map(|_| ())
+            },
             (
                 AnnIndex::Cagra(index),
                 VectorIndexSearch::Cagra { itopk_size, search_width, max_iterations, search_algo },
@@ -259,9 +261,7 @@ fn load_in_scope<T: CagraElement + IvfElement>(
             VectorAlgorithmParams::IvfFlat(_) => {
                 IvfFlatIndex::deserialize(&resources, &path, shape).map(AnnIndex::IvfFlat)
             },
-            VectorAlgorithmParams::IvfPq(params) => {
-                IvfPqIndex::deserialize(&resources, &path, shape, distance_metric(params.metric)).map(AnnIndex::IvfPq)
-            },
+            VectorAlgorithmParams::IvfPq(_) => IvfPqIndex::deserialize(&resources, &path, shape).map(AnnIndex::IvfPq),
             VectorAlgorithmParams::Cagra(_) => CagraIndex::deserialize(&resources, &path, shape).map(AnnIndex::Cagra),
             _ => return Err(mismatched_index()),
         }
@@ -407,14 +407,15 @@ impl ResidentIndexBuild<'_> {
         resources: &CuvsResources,
         vectors: OwnedMatrix<T>,
     ) -> Result<AnnIndex<T>> {
+        let rows = vectors.rows();
         match self.params {
             VectorAlgorithmParams::IvfFlat(params) => vectors
                 .as_validated_tensor(resources)
-                .and_then(|vectors| IvfFlatIndex::build(resources, &vectors, ivf_flat_index_params(params)))
+                .and_then(|vectors| IvfFlatIndex::build(resources, &vectors, ivf_flat_index_params(params, rows)))
                 .map(AnnIndex::IvfFlat),
             VectorAlgorithmParams::IvfPq(params) => vectors
                 .as_validated_tensor(resources)
-                .and_then(|vectors| IvfPqIndex::build(resources, &vectors, ivf_pq_index_params(params)))
+                .and_then(|vectors| IvfPqIndex::build(resources, &vectors, ivf_pq_index_params(params, rows)))
                 .map(AnnIndex::IvfPq),
             VectorAlgorithmParams::Cagra(params) => {
                 CagraIndex::build_owned(resources, vectors, cagra_index_params(params)).map(AnnIndex::Cagra)

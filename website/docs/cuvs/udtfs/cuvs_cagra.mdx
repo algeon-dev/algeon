@@ -86,6 +86,7 @@ import Examples from '../_examples/cuvs_cagra.mdx';
 ## Limits
 
 - Later queries reuse the index when the dataset reads whole Parquet files, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). A dataset with a WHERE clause then searches the index of the whole table. Otherwise each execution builds and frees its own index.
+- A dataset of more than 2147483647 elements (rows times dimensions) is searched in shards of whole Parquet row groups, and the neighbors of all shards are merged. It must be read from Parquet or Iceberg tables with column selections, filters and UNION ALL only.
 - Approximate search may return fewer than k neighbors; missing (query, rank) rows are omitted and valid ranks remain contiguous.
 - An empty dataset returns no rows. Otherwise intermediate_graph_degree must be less than the dataset row count, and graph_degree must be less than intermediate_graph_degree. k above the dataset row count searches for one neighbor per dataset row.
 - k must not exceed itopk_size. single_cta requires itopk_size no greater than 1024. cosine cannot use nn_descent.

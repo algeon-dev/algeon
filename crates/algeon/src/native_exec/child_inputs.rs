@@ -75,6 +75,11 @@ enum StagedNativeChild {
         spec: NativeChildInputSpec,
         handle: GpuResultHandle,
     },
+    /// A producer whose output is read in parts, one prepared plan for each.
+    Shards {
+        spec: NativeChildInputSpec,
+        prepared_plans: Vec<Arc<dyn ExecutionPlan>>,
+    },
     Host {
         spec: NativeChildInputSpec,
         schema: SchemaRef,
@@ -89,6 +94,7 @@ impl fmt::Debug for StagedNativeChild {
         let (variant, spec) = match self {
             Self::Producer { spec, .. } => ("Producer", spec),
             Self::Resident { spec, .. } => ("Resident", spec),
+            Self::Shards { spec, .. } => ("Shards", spec),
             Self::Host { spec, .. } => ("Host", spec),
             Self::Uploaded => return f.write_str("Uploaded"),
         };
@@ -140,6 +146,13 @@ impl UploadedNativeChildren {
         self.bindings.retain(|position, _binding| positions.contains(position));
         let bindings = &self.bindings;
         self.inputs.retain(|name, _handle| bindings.values().any(|binding| binding.input_name == *name));
+    }
+
+    /// Releases the device relation of the child at `position`.
+    pub(crate) fn release(&mut self, position: usize) {
+        if let Some(binding) = self.bindings.remove(&position) {
+            self.inputs.remove(&binding.input_name);
+        }
     }
 
     /// The device relation of the child at `position`.
@@ -231,7 +244,8 @@ pub(crate) async fn stage_native_children(
 
 impl StagedNativeChildren {
     /// Runs the producer children at `positions`. [`Self::upload`] binds their
-    /// results without running them again.
+    /// results without running them again. A split child is left to run part
+    /// by part.
     pub(crate) async fn execute_producers(
         &mut self,
         positions: &[usize],
@@ -241,31 +255,72 @@ impl StagedNativeChildren {
         for position in positions {
             let Some(child) = self.children.get_mut(*position) else { continue };
             if let StagedNativeChild::Producer { spec, prepared_plan } = child {
-                let handle = execute_producer_child(spec, prepared_plan, context, Arc::clone(task_context)).await?;
+                let handle =
+                    execute_producer_child(spec, prepared_plan.as_ref(), context, Arc::clone(task_context)).await?;
                 *child = StagedNativeChild::Resident { spec: spec.clone(), handle };
             }
         }
         Ok(())
     }
 
+    /// Replaces the producer at `position` by `shards`, whose outputs follow
+    /// each other in the output of that producer.
+    pub(crate) async fn split(
+        &mut self,
+        position: usize,
+        shards: Vec<Arc<dyn ExecutionPlan>>,
+        task_context: &Arc<TaskContext>,
+    ) -> Result<()> {
+        let Some(child) = self.children.get_mut(position) else {
+            return Ok(());
+        };
+        let StagedNativeChild::Producer { spec, .. } = child else {
+            return Ok(());
+        };
+        let mut prepared_plans = Vec::with_capacity(shards.len());
+        for shard in shards {
+            prepared_plans.push(prepare_gpu_resident_producer_for_execution(shard, Arc::clone(task_context)).await?);
+        }
+        *child = StagedNativeChild::Shards { spec: spec.clone(), prepared_plans };
+        Ok(())
+    }
+
     /// Puts the children at `positions` on the device and records them in
     /// `uploaded`. A child that is already there stays as it is, so a caller
     /// can run the other producers later or not at all.
+    ///
+    /// Of a split child, only the part at `shard` is put on the device, in
+    /// place of the part that `uploaded` holds. It can be read again.
     pub(crate) async fn upload(
         &mut self,
         positions: &[usize],
+        shard: Option<usize>,
         context: &ExecutionContext,
         task_context: &Arc<TaskContext>,
         uploaded: &mut UploadedNativeChildren,
     ) -> Result<()> {
         for position in positions {
             let Some(child) = self.children.get_mut(*position) else { continue };
+            if let StagedNativeChild::Shards { spec, prepared_plans } = child {
+                let prepared_plan = shard.and_then(|shard| prepared_plans.get(shard)).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::InvalidExecutionPlan,
+                        "algeon_datafusion.native_multi_child.upload",
+                        "a split native child was read without one of its parts",
+                    )
+                    .with_fact("input_role", spec.role)
+                    .with_fact("part_count", prepared_plans.len())
+                })?;
+                uploaded.release(*position);
+                let binding =
+                    upload_producer(spec.clone(), prepared_plan.as_ref(), context, task_context, uploaded).await?;
+                uploaded.bindings.insert(*position, binding);
+                continue;
+            }
             let binding = match mem::replace(child, StagedNativeChild::Uploaded) {
-                StagedNativeChild::Uploaded => continue,
+                StagedNativeChild::Uploaded | StagedNativeChild::Shards { .. } => continue,
                 StagedNativeChild::Producer { spec, prepared_plan } => {
-                    let handle =
-                        execute_producer_child(&spec, &prepared_plan, context, Arc::clone(task_context)).await?;
-                    uploaded.bind_producer(spec, handle)
+                    upload_producer(spec, prepared_plan.as_ref(), context, task_context, uploaded).await?
                 },
                 StagedNativeChild::Resident { spec, handle } => uploaded.bind_producer(spec, handle),
                 StagedNativeChild::Host { spec, schema, batches } => {
@@ -305,14 +360,26 @@ impl StagedNativeChildren {
     }
 }
 
+/// Runs a prepared producer and binds its output for `spec`.
+async fn upload_producer(
+    spec: NativeChildInputSpec,
+    prepared_plan: &dyn ExecutionPlan,
+    context: &ExecutionContext,
+    task_context: &Arc<TaskContext>,
+    uploaded: &mut UploadedNativeChildren,
+) -> Result<NativeChildBinding> {
+    let handle = execute_producer_child(&spec, prepared_plan, context, Arc::clone(task_context)).await?;
+    Ok(uploaded.bind_producer(spec, handle))
+}
+
 async fn execute_producer_child(
     spec: &NativeChildInputSpec,
-    prepared_plan: &Arc<dyn ExecutionPlan>,
+    prepared_plan: &dyn ExecutionPlan,
     context: &ExecutionContext,
     task_context: Arc<TaskContext>,
 ) -> Result<GpuResultHandle> {
     let (_producer_name, handle) =
-        execute_gpu_resident_producer_with_context(prepared_plan.as_ref(), context, 0, task_context).await?;
+        execute_gpu_resident_producer_with_context(prepared_plan, context, 0, task_context).await?;
     validate_projection_for_schema(spec, handle.schema())?;
     Ok(handle)
 }

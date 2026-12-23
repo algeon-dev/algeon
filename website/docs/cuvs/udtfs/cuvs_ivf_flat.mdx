@@ -83,6 +83,7 @@ import Examples from '../_examples/cuvs_ivf_flat.mdx';
 ## Limits
 
 - Later queries reuse the index when the dataset reads whole Parquet files, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). A dataset with a WHERE clause then searches the index of the whole table. Otherwise each execution builds and frees its own index.
+- A dataset of more than 2147483647 elements (rows times dimensions) is searched in shards of whole Parquet row groups, and the neighbors of all shards are merged. It must be read from Parquet or Iceberg tables with column selections, filters and UNION ALL only.
 - Results are approximate unless all lists are probed. Fewer than k neighbors may be returned for a query; missing (query, rank) rows are omitted and valid ranks remain contiguous.
 - An empty dataset returns no rows. Otherwise n_lists must not exceed the dataset row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.
 - Dataset and query dimensions and element types must match. Cosine requires at least two dimensions.

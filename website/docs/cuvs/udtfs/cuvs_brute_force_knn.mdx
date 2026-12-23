@@ -73,6 +73,7 @@ import Examples from '../_examples/cuvs_brute_force_knn.mdx';
 
 ## Limits
 
+- A dataset of more than 2147483647 elements (rows times dimensions) is searched in shards of whole Parquet row groups, and the neighbors of all shards are merged. It must be read from Parquet or Iceberg tables with column selections, filters and UNION ALL only.
 - Builds an exact query-local index over the evaluated dataset relation; it does not persist an ANN index or replace a vector database.
 - A dataset with fewer than k rows returns one row per dataset row for each query, and an empty dataset returns no rows. An empty query relation may return an empty result with the stable schema.
 - Dataset and query vector dimensions must match after both relation children are evaluated.

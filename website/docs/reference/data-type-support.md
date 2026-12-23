@@ -81,6 +81,7 @@ A GPU column can hold at most **2,147,483,647 rows**. For lists, the same
 limit applies to the total number of child elements in each result, including
 intermediate results. At 2,048 elements per row, that gives 1,048,575 rows.
 Offsets and child lengths must fit in a nonnegative `Int32`, even for `LargeList`.
+The dataset of a cuVS kNN search [can be larger](../design/gpu-table-functions.mdx#dataset-shards).
 
 - **`size_overflow`**. Filter the input to the row count in the error,
   or process ranges separately if the operation allows it.

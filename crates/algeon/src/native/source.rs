@@ -30,7 +30,8 @@ use query_planning::{
     chunk::{decoded::row_group_decoded_bytes_from_footer, row_group::parquet_schema_digest},
     expr::LiteralValue as NativeLiteralValue,
     parquet_stats::{
-        ColumnByteKind, file_column_bloom_filter_bytes, row_group_column_bytes, row_group_null_counts_for_file_column,
+        ColumnByteKind, file_column_bloom_filter_bytes, file_column_list_elements, row_group_column_bytes,
+        row_group_null_counts_for_file_column,
     },
     source::{
         ExcludedRows, GRAPH_SIMPLE_DIRECTED_EDGE_TOPOLOGY_PARQUET_METADATA_KEY,
@@ -577,6 +578,9 @@ pub(super) fn attach_row_group_byte_metadata(
         };
         if let Some(bytes) = file_column_bloom_filter_bytes(metadata, *file_index, field.data_type()) {
             native_file = native_file.with_bloom_filter_bytes(*file_index, bytes);
+        }
+        if let Some(elements) = file_column_list_elements(metadata, *file_index, field.data_type()) {
+            native_file = native_file.with_list_elements(*file_index, elements);
         }
     }
     for column_index in read_column_indexes {

@@ -21,6 +21,8 @@ const NO_ERROR_CODE: &str = "none";
 const UNWOUND_ERROR_CODE: &str = QueryErrorCode::Internal.as_str();
 /// `error.code` of a call that was cut off because no GPU can recover.
 const DEVICE_FAULT_ERROR_CODE: &str = QueryErrorCode::DeviceFault.as_str();
+/// `error.code` of a call that could not release what it held on the device.
+const CLEANUP_FAILED_ERROR_CODE: &str = QueryErrorCode::CleanupFailed.as_str();
 
 /// How one GPU table function call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,9 +266,9 @@ impl GpuFunctionCall {
     /// Counts the call with its outcome and row counts, and returns the
     /// outcome it was counted with and its duration in nanoseconds.
     ///
-    /// The two outcomes differ for a cancelled call on a backend that can no
-    /// longer run GPU work: that fault cut the call off, so it counts as a
-    /// failure with `device_fault`.
+    /// The two outcomes differ on a backend that can no longer run GPU work,
+    /// for a call that was cancelled or could not clean up: that fault cut
+    /// the call off, so it counts as a failure with `device_fault`.
     pub fn finish(
         mut self,
         outcome: GpuFunctionCallOutcome,
@@ -289,7 +291,9 @@ impl GpuFunctionCall {
         output_rows: u64,
     ) -> (GpuFunctionCallOutcome, u64) {
         let outcome = match outcome {
-            GpuFunctionCallOutcome::Cancelled if self.metrics.fault.fault().is_some() => {
+            GpuFunctionCallOutcome::Cancelled | GpuFunctionCallOutcome::Error(CLEANUP_FAILED_ERROR_CODE)
+                if self.metrics.fault.fault().is_some() =>
+            {
                 GpuFunctionCallOutcome::Error(DEVICE_FAULT_ERROR_CODE)
             },
             outcome => outcome,

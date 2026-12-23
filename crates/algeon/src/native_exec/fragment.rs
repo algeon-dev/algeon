@@ -21,7 +21,10 @@ use datafusion::{
 use futures::future::BoxFuture;
 #[cfg(test)]
 use query_engine::exec::admit_query_plan;
-use query_engine::exec::{QueryExecutionRequest, execute_query_plan, output::QueryOutput};
+use query_engine::{
+    exec::{QueryExecutionRequest, execute_query_plan, output::QueryOutput},
+    rapids_backend::rapids_analysis_context,
+};
 use query_planning::{
     admission::{AdmittedPlan, AttemptCapabilityEvidence},
     plan::{QueryPlan, ResultSink, row_bounds::query_plan_hard_row_upper_bound},
@@ -270,6 +273,22 @@ impl AlgeonNativeExec {
         )?;
         unit.shared_consumer_count = self.shared_consumer_count;
         Ok(unit)
+    }
+
+    /// This producer running `plan`, which reads fewer row groups than its own
+    /// plan and is otherwise equal. Both record into the same metrics.
+    pub(crate) fn with_narrowed_sources(&self, plan: QueryPlan) -> Result<Self> {
+        let admitted = self
+            .admitted
+            .with_pruned_sources(plan, rapids_analysis_context(self.admitted.policy()))
+            .map_err(|error| {
+                Error::from_native(
+                    "algeon_datafusion.native_gpu_producer.narrow_sources",
+                    "a part of a native plan does not refine the admitted plan",
+                    error,
+                )
+            })?;
+        Ok(Self { admitted, ..self.clone() })
     }
 
     /// A host unit for `plan` admitted as planning would.

@@ -40,6 +40,8 @@ pub enum VectorIndexCacheBypass {
     IncompleteSearch,
     /// The dataset has no rows.
     EmptyDataset,
+    /// A shard of the dataset has too few rows for an index, so the search compared the queries with all of them.
+    SmallShard,
     /// A source row that the predicate rejects holds a value that no index can store.
     UnindexableRows,
     /// An operator other than a column projection or an ordered union changes the source rowset.
@@ -70,6 +72,7 @@ impl VectorIndexCacheBypass {
             Self::SelectiveFilter => "selective_filter",
             Self::IncompleteSearch => "incomplete_search",
             Self::EmptyDataset => "empty_dataset",
+            Self::SmallShard => "small_shard",
             Self::UnindexableRows => "unindexable_rows",
             Self::TransformedInput => "transformed_input",
             Self::ComputedColumn => "computed_column",
@@ -195,6 +198,14 @@ const MAX_GRAPH_SEARCH_LIST: u64 = 10_000;
 /// Matching rows per neighbor that the probed lists must hold for the recall
 /// of an index search to stay near that of the unfiltered search.
 const LIST_CANDIDATES_PER_NEIGHBOR: u64 = 32;
+
+/// Whether a shard of a split dataset is searched exactly instead of by index.
+///
+/// A dataset that grows past a shard starts the next one with few rows. An
+/// index build can reject so few, and appended rows would replace the index.
+pub const fn vector_shard_prefers_exact_search(shard_rows: u64) -> bool {
+    shard_rows <= EXACT_SEARCH_ROWS
+}
 
 /// When a search among part of the indexed rows compares the queries with all
 /// of them instead of searching the index.

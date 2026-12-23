@@ -1745,6 +1745,8 @@ pub algeon::native_report::NativeVectorIndexCacheMetricRow::bypass_reason: core:
 pub algeon::native_report::NativeVectorIndexCacheMetricRow::dataset_rows: core::option::Option<usize>
 pub algeon::native_report::NativeVectorIndexCacheMetricRow::matching_rows: core::option::Option<usize>
 pub algeon::native_report::NativeVectorIndexCacheMetricRow::outcome: alloc::string::String
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::shard: core::option::Option<usize>
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::shard_count: core::option::Option<usize>
 impl algeon::native_report::NativeVectorIndexCacheMetricRow
 pub fn algeon::native_report::NativeVectorIndexCacheMetricRow::to_stable_kv_row(&self) -> alloc::string::String
 pub struct algeon::native_report::WorkloadDatasetMetadata

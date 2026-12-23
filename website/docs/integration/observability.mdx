@@ -189,8 +189,8 @@ tell several servers apart, add an attribute such as `host.name` in the
 collector.
 
 The server exports once at startup, then at the configured interval, and once
-more after a clean shutdown has drained. Exports run beside the queries and do
-not wait for them. When the collector is down, the server logs the first
+more after the shutdown drain, also when the drain ends with an error. Exports
+run beside the queries and do not wait for them. When the collector is down, the server logs the first
 failure as a warning and the recovery with the number of failed exports.
 Repeated failures appear at the `debug` level. A failed export loses no counts,
 because sums and histograms are cumulative.
@@ -207,24 +207,25 @@ after its first call or cache lookup.
 A call starts when the function's input relations are ready and ends when the
 function has its result. The duration leaves out the queries that produce the
 inputs, the wait for a GPU memory grant and the transfer to the client. It
-includes reading the dataset on an index miss or for an exact search, and the
-copy off the GPU when a cuGraph function feeds a CPU operator or the client
-directly. A query that calls a function twice counts two calls, and identical
-calls that share one result count one. `COPY` of a function's result counts like
-a `SELECT`.
+includes reading the dataset on an index miss or for an exact search, every
+shard of a [dataset searched in shards](../design/gpu-table-functions.mdx#dataset-shards),
+and the copy off the GPU when a cuGraph function feeds a CPU operator or the
+client directly. A query that calls a function twice counts two calls, and
+identical calls that share one result count one. `COPY` of a function's result
+counts like a `SELECT`.
 
 - `call.outcome` is `ok`, `error` or `cancelled`. A deadline counts as
   `cancelled`. A call that a [GPU fault](./server-deployment.mdx#gpu-faults)
   cuts off is an `error` with `device_fault`.
 - `error.code` is the [error code](../reference/error-codes.mdx) of a failed
   call and `none` otherwise.
-- `rows.direction` is `input` or `output`. `input` counts the rows of each
-  relation the call reads, so a search of a retained index leaves out its
-  dataset. A
+- `rows.direction` is `input` or `output`. `input` counts the rows of every
+  relation the call reads, including the Boolean relation with one row per table
+  row that a
   [filtered search](../design/gpu-table-functions.mdx#filtered-vector-search)
-  also reads one predicate value per table row. `output` counts the rows the
-  call returned, which is fewer than the function's result when the plan runs a
-  `LIMIT` inside a cuGraph call.
+  reads, but not a dataset that a retained index replaces. `output` counts the
+  rows the call returned, which is fewer than the function's result when the
+  plan runs a `LIMIT` inside a cuGraph call.
 
 A query that fails before the call starts, for example on an invalid argument,
 a refused GPU memory grant or a failing input query, adds no function call.
@@ -250,10 +251,12 @@ the default. A `miss` reads and parses the model file. A query can be planned
 more than once, so compare model misses with the number of calls, not with the
 number of hits.
 
-A vector search usually counts one lookup. A filtered search that comes back
-short runs again exactly and counts two, its index outcome and then `bypass`.
-A call that fails or is cancelled before it finds or builds its index counts
-none.
+A vector search counts one lookup for each `vector_index_cache_rows` entry: one
+for a dataset searched as a whole, and one per shard for a dataset searched in
+shards. A small shard, which is searched exactly, is a `bypass` like every other
+reason. A filtered search that comes back short runs again exactly and counts
+one more `bypass`. A call that fails or is cancelled keeps the lookups that it
+completed.
 
 For one query, [query statistics](#query-stats) show the index outcome in
 `vector_index_cache_rows` and the graph outcome in the `resident_cache` field of
@@ -271,6 +274,9 @@ sum by (function_name, cache_kind) (rate(algeon_gpu_cache_lookups_total{cache_ou
 /
 sum by (function_name, cache_kind) (rate(algeon_gpu_cache_lookups_total[15m]))
 ```
+
+This is a ratio per lookup. A dataset searched in shards has one lookup per
+shard, so for it the ratio is per shard and not per search.
 
 Parsed models per call of `cuml_forest_predict`:
 

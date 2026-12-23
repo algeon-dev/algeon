@@ -7,6 +7,7 @@ use datafusion::physical_plan::metrics::MetricsSet;
 
 use super::tsv::{
     metric_count, metric_duration_nanos, optional_observed_metric_count, optional_observed_metric_duration_nanos,
+    optional_observed_metric_peak,
 };
 use crate::native_exec::SERVER_CAPTURE_LOSS_METRIC_NAME;
 
@@ -256,10 +257,10 @@ impl NativeDataFusionExecutionMetrics {
             admission_wait_time_ns: optional_observed_metric_duration_nanos(metrics, "admission_wait_time"),
             device_ordinal: optional_observed_metric_count(metrics, "device_ordinal"),
             query_grant_bytes: optional_observed_metric_count(metrics, "query_grant_bytes"),
-            resident_dataframe_peak_bytes: optional_observed_metric_count(metrics, "resident_dataframe_peak_bytes"),
-            allocator_high_water_bytes: optional_observed_metric_count(metrics, "allocator_high_water_bytes"),
-            max_task_observed_peak_bytes: optional_observed_metric_count(metrics, "max_task_observed_peak_bytes"),
-            max_task_retained_bytes: optional_observed_metric_count(metrics, "max_task_retained_bytes"),
+            resident_dataframe_peak_bytes: optional_observed_metric_peak(metrics, "resident_dataframe_peak_bytes"),
+            allocator_high_water_bytes: optional_observed_metric_peak(metrics, "allocator_high_water_bytes"),
+            max_task_observed_peak_bytes: optional_observed_metric_peak(metrics, "max_task_observed_peak_bytes"),
+            max_task_retained_bytes: optional_observed_metric_peak(metrics, "max_task_retained_bytes"),
             graph_runtime_rows: graph_runtime_rows(metrics),
             vector_index_cache_rows: vector_index_cache_rows(metrics),
             gpu_function_rows: gpu_function_rows(metrics),

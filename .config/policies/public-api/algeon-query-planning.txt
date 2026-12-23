@@ -1837,6 +1837,7 @@ pub query_planning::parquet_stats::StructFieldColumn::field: arrow_schema::field
 pub query_planning::parquet_stats::StructFieldColumn::path: alloc::vec::Vec<alloc::string::String>
 pub fn query_planning::parquet_stats::ascii_prefix_upper_bound(&str) -> core::option::Option<alloc::string::String>
 pub fn query_planning::parquet_stats::file_column_bloom_filter_bytes(&parquet::file::metadata::ParquetMetaData, usize, &arrow_schema::datatype::DataType) -> core::option::Option<alloc::vec::Vec<u64>>
+pub fn query_planning::parquet_stats::file_column_list_elements(&parquet::file::metadata::ParquetMetaData, usize, &arrow_schema::datatype::DataType) -> core::option::Option<alloc::vec::Vec<u64>>
 pub fn query_planning::parquet_stats::integer_statistics_range(&parquet::file::metadata::ColumnChunkMetaData) -> core::option::Option<query_planning::parquet_stats::IntegerStatisticsRange>
 pub fn query_planning::parquet_stats::leaf_column_chunk<'a>(&'a parquet::file::metadata::RowGroupMetaData, &parquet::schema::types::SchemaDescriptor, usize) -> core::option::Option<&'a parquet::file::metadata::ColumnChunkMetaData>
 pub fn query_planning::parquet_stats::leaf_column_statistics<'a>(&'a parquet::file::metadata::RowGroupMetaData, &parquet::schema::types::SchemaDescriptor, usize) -> core::option::Option<&'a parquet::file::statistics::Statistics>
@@ -2538,6 +2539,7 @@ pub query_planning::plan::VectorAlgorithmParams::TopK(query_planning::plan::Vect
 impl query_planning::plan::VectorAlgorithmParams
 pub fn query_planning::plan::VectorAlgorithmParams::exact_search_rule(&self) -> core::option::Option<query_planning::plan::VectorExactSearchRule>
 pub const fn query_planning::plan::VectorAlgorithmParams::index_dataset(&self) -> core::option::Option<&query_planning::plan::VectorRelationBinding>
+pub const fn query_planning::plan::VectorAlgorithmParams::neighbor_search(&self) -> core::option::Option<(&query_planning::plan::VectorRelationBinding, usize, query_planning::plan::VectorDistanceMetric)>
 pub fn query_planning::plan::VectorAlgorithmParams::relation_bindings(&self) -> alloc::boxed::Box<(dyn core::iter::traits::iterator::Iterator<Item = &query_planning::plan::VectorRelationBinding> + '_)>
 pub const fn query_planning::plan::VectorAlgorithmParams::supports_algorithm(&self, query_planning::plan::VectorAlgorithm) -> bool
 pub enum query_planning::plan::VectorCagraBuildAlgo
@@ -2593,6 +2595,7 @@ pub query_planning::plan::VectorIndexCacheBypass::HostStagedInput
 pub query_planning::plan::VectorIndexCacheBypass::IncompleteSearch
 pub query_planning::plan::VectorIndexCacheBypass::NonParquetSource
 pub query_planning::plan::VectorIndexCacheBypass::SelectiveFilter
+pub query_planning::plan::VectorIndexCacheBypass::SmallShard
 pub query_planning::plan::VectorIndexCacheBypass::TransformedInput
 pub query_planning::plan::VectorIndexCacheBypass::UnindexableRows
 pub query_planning::plan::VectorIndexCacheBypass::UnstableSourceIdentity
@@ -3318,6 +3321,9 @@ pub query_planning::plan::VectorCagraParams::search_algo: query_planning::plan::
 pub query_planning::plan::VectorCagraParams::search_width: u32
 impl query_planning::plan::VectorCagraParams
 pub fn query_planning::plan::VectorCagraParams::new(query_planning::plan::VectorRelationBinding, query_planning::plan::VectorRelationBinding, usize, query_planning::plan::VectorDistanceMetric) -> Self
+pub struct query_planning::plan::VectorDatasetShard
+pub query_planning::plan::VectorDatasetShard::plan: query_planning::plan::QueryPlan
+pub query_planning::plan::VectorDatasetShard::source_rows: u64
 pub struct query_planning::plan::VectorExactSearchParams
 pub query_planning::plan::VectorExactSearchParams::dataset: query_planning::plan::VectorRelationBinding
 pub query_planning::plan::VectorExactSearchParams::k: usize
@@ -3447,11 +3453,14 @@ pub fn query_planning::plan::planned_resident_graph_key(&query_planning::plan::G
 pub fn query_planning::plan::quoted_alternatives(&[&str]) -> alloc::string::String
 pub fn query_planning::plan::stable_graph_result_schema(query_planning::plan::GraphAlgorithm) -> arrow_schema::schema::SchemaRef
 pub fn query_planning::plan::vector_dataset_fingerprint<'a>(&'a query_planning::plan::QueryPlan, &query_planning::plan::VectorRelationBinding, impl core::ops::function::Fn(&str) -> core::option::Option<&'a query_planning::plan::QueryPlan>) -> core::result::Result<query_planning::plan::SourceRowsetFingerprint, query_planning::plan::VectorIndexCacheBypass>
+pub fn query_planning::plan::vector_dataset_shards(&query_planning::plan::QueryPlan, &query_planning::plan::VectorRelationBinding, u64) -> query_planning::error::Result<core::option::Option<alloc::vec::Vec<query_planning::plan::VectorDatasetShard>>>
 pub fn query_planning::plan::vector_kmeans_output_schema(arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef
 pub fn query_planning::plan::vector_knn_output_schema(arrow_schema::datatype::DataType, arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef
 pub fn query_planning::plan::vector_pairwise_distance_output_schema(arrow_schema::datatype::DataType, arrow_schema::datatype::DataType, arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef
 pub fn query_planning::plan::vector_pca_output_schema(arrow_schema::datatype::DataType, usize) -> arrow_schema::schema::SchemaRef
 pub fn query_planning::plan::vector_rowset_fingerprint<'a>(&'a query_planning::plan::QueryPlan, impl core::ops::function::Fn(&str) -> core::option::Option<&'a query_planning::plan::QueryPlan>) -> core::result::Result<query_planning::plan::SourceRowsetFingerprint, query_planning::plan::VectorIndexCacheBypass>
+pub fn query_planning::plan::vector_shard_merge_plan(impl core::iter::traits::collect::IntoIterator<Item = alloc::string::String>, usize, query_planning::plan::VectorDistanceMetric, &arrow_schema::schema::SchemaRef) -> query_planning::error::Result<query_planning::plan::QueryPlan>
+pub const fn query_planning::plan::vector_shard_prefers_exact_search(u64) -> bool
 pub fn query_planning::plan::vector_top_k_output_schema(arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef
 pub mod query_planning::policy
 pub struct query_planning::policy::PlanningPolicy
@@ -3646,6 +3655,7 @@ pub query_planning::source::LocalParquetFile::bloom_filter_bytes: alloc::collect
 pub query_planning::source::LocalParquetFile::excluded_rows: core::option::Option<query_planning::source::ExcludedRows>
 pub query_planning::source::LocalParquetFile::file_size_bytes: core::option::Option<u64>
 pub query_planning::source::LocalParquetFile::graph_vertex_upper_bound: core::option::Option<u64>
+pub query_planning::source::LocalParquetFile::list_elements: alloc::collections::btree::map::BTreeMap<usize, alloc::vec::Vec<u64>>
 pub query_planning::source::LocalParquetFile::location: query_planning::source::ParquetSourceLocation
 pub query_planning::source::LocalParquetFile::parquet_schema_digest: core::option::Option<[u8; 32]>
 pub query_planning::source::LocalParquetFile::partition_values: alloc::vec::Vec<query_planning::expr::LiteralValue>
@@ -3673,6 +3683,7 @@ pub fn query_planning::source::LocalParquetFile::with_excluded_rows(self, query_
 pub fn query_planning::source::LocalParquetFile::with_file_size_bytes(self, u64) -> Self
 pub fn query_planning::source::LocalParquetFile::with_graph_simple_directed_edge_topology(self, query_planning::source::GraphSimpleDirectedEdgeTopology) -> Self
 pub fn query_planning::source::LocalParquetFile::with_graph_vertex_upper_bound(self, u64) -> Self
+pub fn query_planning::source::LocalParquetFile::with_list_elements(self, usize, alloc::vec::Vec<u64>) -> Self
 pub fn query_planning::source::LocalParquetFile::with_parquet_schema_digest(self, [u8; 32]) -> Self
 pub fn query_planning::source::LocalParquetFile::with_partition_values(self, alloc::vec::Vec<query_planning::expr::LiteralValue>) -> Self
 pub fn query_planning::source::LocalParquetFile::with_projected_row_group_bytes(self, alloc::vec::Vec<u64>, alloc::vec::Vec<u64>) -> Self

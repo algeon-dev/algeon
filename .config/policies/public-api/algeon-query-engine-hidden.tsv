@@ -25,3 +25,4 @@ query_engine::exec::set_forest_after_import_hook_for_tests	test-hooks	query-engi
 query_engine::exec::set_forest_batch_element_limit_for_tests	test-hooks	query-engine exec	tests: algeon-query-engine	delete once no test or tool names it
 query_engine::exec::set_vector_after_index_build_hook_for_tests	test-hooks	query-engine exec	tests: algeon, algeon-query-engine	delete once no test or tool names it
 query_engine::exec::set_vector_pool_coverage_hook_for_tests	test-hooks	query-engine exec	tests: algeon-query-engine	remove when the standalone pool-accounting regression needs no execution-boundary observation
+query_engine::exec::set_vector_shard_element_limit_for_tests	test-hooks	query-engine exec	tests: algeon, algeon-iceberg	delete once no test or tool names it

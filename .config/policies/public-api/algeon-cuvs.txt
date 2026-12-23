@@ -214,7 +214,7 @@ impl<T: cuvs::IvfElement> cuvs::IvfPqIndex<T>
 pub fn cuvs::IvfPqIndex<T>::build(&cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, cuvs::IvfPqIndexParams) -> cuvs::Result<Self>
 pub fn cuvs::IvfPqIndex<T>::close(self) -> cuvs::Result<()>
 pub fn cuvs::IvfPqIndex<T>::columns(&self) -> usize
-pub unsafe fn cuvs::IvfPqIndex<T>::deserialize(&cuvs::CuvsResources, &std::path::Path, cuvs::IndexShape, cuvs::DistanceMetric) -> cuvs::Result<Self>
+pub unsafe fn cuvs::IvfPqIndex<T>::deserialize(&cuvs::CuvsResources, &std::path::Path, cuvs::IndexShape) -> cuvs::Result<Self>
 pub fn cuvs::IvfPqIndex<T>::rows(&self) -> usize
 pub fn cuvs::IvfPqIndex<T>::search_into(&self, &cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, usize, cuvs::IvfPqSearchParams, core::option::Option<&cuvs::RowFilter<'_>>, &mut cuvs::DeviceBuffer<i64>, &mut cuvs::DeviceBuffer<f32>) -> cuvs::Result<cuvs::KnnSearchOutput>
 pub fn cuvs::IvfPqIndex<T>::serialize(&self, &cuvs::CuvsResources, &std::path::Path) -> cuvs::Result<()>

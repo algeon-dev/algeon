@@ -289,6 +289,13 @@ pub(super) fn optional_observed_metric_count(metrics: &MetricsSet, name: &str) -
     (observed > 0).then(|| metric_count(metrics, name))
 }
 
+/// The largest value of a peak metric. Each plan execution of an operator can
+/// register the metric again.
+pub(super) fn optional_observed_metric_peak(metrics: &MetricsSet, name: &str) -> Option<usize> {
+    optional_observed_metric_count(metrics, name)?;
+    metrics.iter().filter(|metric| metric.value().name() == name).map(|metric| metric.value().as_usize()).max()
+}
+
 pub(super) fn metric_duration_nanos(metrics: &MetricsSet, name: &str) -> usize {
     metrics.sum_by_name(name).map(|value| value.as_usize()).unwrap_or(0)
 }

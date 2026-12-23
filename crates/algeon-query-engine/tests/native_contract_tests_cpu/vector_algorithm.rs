@@ -10,7 +10,7 @@ use query_planning::{
     capability::{
         CapabilityDecision, EdgeConsumer, EdgeContractKind, InputRole, Reason, UnsupportedPart, VectorInputRole,
     },
-    expr::{BinaryOp, ColumnRef, Expr, LiteralValue},
+    expr::{BinaryOp, ColumnRef, Expr, LiteralValue, SortExpr, SortSpec},
     optimizer::{NativeOptimizerOptions, optimize_query_plan},
     pipeline::{PipelineTaskKind, compile_pipeline},
     plan::{
@@ -20,8 +20,9 @@ use query_planning::{
         VectorCagraSearchAlgo, VectorDistanceMetric, VectorExactSearchRule, VectorIndexCacheBypass,
         VectorIvfFlatParams, VectorIvfPqParams, VectorKMeansMetric, VectorKMeansParams, VectorPcaParams,
         VectorRelationBinding, VectorRowIdBinding, canonicalize_cuvs_options, vector_dataset_fingerprint,
-        vector_kmeans_output_schema, vector_knn_output_schema, vector_pairwise_distance_output_schema,
-        vector_pca_output_schema, vector_rowset_fingerprint, vector_top_k_output_schema,
+        vector_dataset_shards, vector_kmeans_output_schema, vector_knn_output_schema,
+        vector_pairwise_distance_output_schema, vector_pca_output_schema, vector_rowset_fingerprint,
+        vector_top_k_output_schema,
     },
     policy::PlanningPolicy,
     source::{
@@ -993,6 +994,153 @@ fn a_rowset_is_named_by_its_rows_and_their_order_and_not_by_its_columns() {
         Err(VectorIndexCacheBypass::FilteredInput),
         "a filter removes the rows that the bits stand for"
     );
+}
+
+/// Rows of each shard of a dataset, with the row groups that its sources read
+/// as `<file>:<row groups>`. `None` when the dataset is not split.
+fn shard_row_groups(plan: &QueryPlan, vector: VectorRelationBinding, elements: u64) -> Option<Vec<(u64, String)>> {
+    let shards = vector_dataset_shards(plan, &vector, elements).expect("valid shard plans")?;
+    let describe = |plan: &QueryPlan| {
+        let files = plan.nodes().iter().filter_map(|node| match &node.kind {
+            PlanNode::Source(source) => match source.as_ref() {
+                SourceNode::LocalParquet(source) => Some(source.files.iter()),
+                _ => None,
+            },
+            _ => None,
+        });
+        files
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, file)| {
+                let groups = file.row_groups.as_ref().expect("a shard names its row groups");
+                (!groups.is_empty()).then(|| format!("{index}:{groups:?}"))
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    Some(shards.iter().map(|shard| (shard.source_rows, describe(&shard.plan))).collect())
+}
+
+/// Shard ordinals are sums of the rows before a shard, so the shards have to
+/// hold every row once and in dataset order.
+#[test]
+fn dataset_shards_are_contiguous_runs_of_row_groups_within_the_element_limit() {
+    let file = |name: &str, rows: &[u64]| {
+        LocalParquetFile::new(format!("/tmp/{name}.parquet"))
+            .with_stable_id(format!("local:/tmp/{name}.parquet:100:mtime=1"))
+            .with_file_size_bytes(100)
+            .with_row_group_rows(rows.to_vec())
+    };
+    let source = |files: Vec<LocalParquetFile>| {
+        let schema = relation_schema("id");
+        let columns = schema.fields().iter().map(|field| field.name().clone()).collect();
+        LocalParquetSource::from_files(files, schema, columns)
+    };
+    let scan = |source: LocalParquetSource| {
+        let mut builder = QueryPlanBuilder::new();
+        let root = builder.add_source(SourceNode::LocalParquet(source));
+        builder.finish_gpu_resident(root).expect("dataset plan")
+    };
+    let shards = |files: Vec<LocalParquetFile>, elements: u64| {
+        shard_row_groups(&scan(source(files)), dataset_binding("id"), elements)
+    };
+    let expected = |shards: &[(u64, &str)]| {
+        Some(shards.iter().map(|(rows, groups)| (*rows, (*groups).to_string())).collect::<Vec<_>>())
+    };
+
+    // The vectors have two columns, so 30 rows hold 60 elements.
+    let files = || vec![file("a", &[10, 10, 10]), file("b", &[10, 25])];
+    assert_eq!(shards(files(), 130), None, "65 rows fit");
+    assert_eq!(shards(files(), 129), expected(&[(40, "0:[0, 1, 2] 1:[0]"), (25, "1:[1]")]));
+    assert_eq!(shards(files(), 59), expected(&[(20, "0:[0, 1]"), (20, "0:[2] 1:[0]"), (25, "1:[1]")]));
+    // The scan rejects a row group that no matrix can hold.
+    assert_eq!(shards(vec![file("a", &[10, 90, 10])], 100), expected(&[(10, "0:[0]"), (90, "0:[1]"), (10, "0:[2]")]));
+
+    let selected = file("a", &[10, 10, 10]).with_row_groups(vec![0, 2]);
+    let deleted = ExcludedRows::from_ranges([5..8, 20..22]).expect("deleted rows");
+    assert_eq!(shards(vec![selected.with_excluded_rows(deleted)], 20), expected(&[(7, "0:[0]"), (8, "0:[2]")]));
+
+    // A list has no width in its type, so the footer counts its elements.
+    let list_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("item", DataType::new_list(DataType::Float32, false), false),
+    ]));
+    let lists = |file: LocalParquetFile| {
+        let source =
+            LocalParquetSource::from_files(vec![file], Arc::clone(&list_schema), vec!["id".into(), "item".into()]);
+        let mut builder = QueryPlanBuilder::new();
+        let source = builder.add_source(SourceNode::LocalParquet(source));
+        let outputs = vec![
+            ProjectionOutput::new(Expr::column("id"), Field::new("id", DataType::Int64, false)),
+            ProjectionOutput::new(Expr::column("item"), list_schema.field(1).clone().with_name("vector")),
+        ];
+        let root = builder.add_projection(source, outputs).expect("projection");
+        let vector = VectorRelationBinding::new_vector_column(0, VectorRowIdBinding::column("id"), "vector");
+        shard_row_groups(&builder.finish_gpu_resident(root).expect("list dataset"), vector, 1_000)
+    };
+    let counted = file("a", &[10, 10]).with_list_elements(1, vec![640, 640]);
+    assert_eq!(lists(counted), expected(&[(10, "0:[0]"), (10, "0:[1]")]));
+    assert_eq!(lists(file("a", &[10, 10])), None, "the width of the lists is unknown");
+
+    // A filter keeps the row groups; any operator that places rows itself has no shards.
+    let filter = || Expr::binary(Expr::column("id"), BinaryOp::Gt, Expr::literal(LiteralValue::Int64(4)));
+    let above = |transform: &dyn Fn(&mut QueryPlanBuilder, NodeId) -> NodeId| {
+        let mut builder = QueryPlanBuilder::new();
+        let scan = builder.add_source(SourceNode::LocalParquet(source(files())));
+        let root = transform(&mut builder, scan);
+        shard_row_groups(&builder.finish_gpu_resident(root).expect("dataset plan"), dataset_binding("id"), 129)
+    };
+    let two_shards = expected(&[(40, "0:[0, 1, 2] 1:[0]"), (25, "1:[1]")]);
+    assert_eq!(above(&|builder, scan| builder.add_filter(scan, filter()).expect("filter")), two_shards);
+    let sort = || SortSpec::new(vec![SortExpr::new(Expr::column("id"), false, false)]);
+    assert_eq!(above(&|builder, scan| builder.add_sort(scan, sort()).expect("sort")), None);
+    let limited = scan(source(files()).with_scan_limit(Some(60)));
+    assert_eq!(shard_row_groups(&limited, dataset_binding("id"), 60), None);
+    let union = |first: Vec<LocalParquetFile>, second: Vec<LocalParquetFile>| {
+        let mut builder = QueryPlanBuilder::new();
+        let inputs = [first, second].map(|files| builder.add_source(SourceNode::LocalParquet(source(files))));
+        let root = builder.add_union(inputs.to_vec(), relation_schema("id")).expect("union");
+        shard_row_groups(&builder.finish_gpu_resident(root).expect("union"), dataset_binding("id"), 60)
+    };
+    assert_eq!(
+        union(vec![file("a", &[10, 10])], vec![file("b", &[10, 10])]),
+        expected(&[(30, "0:[0, 1] 1:[0]"), (10, "1:[1]")])
+    );
+    assert_eq!(union(vec![file("a", &[20, 20])], vec![file("a", &[20, 20])]), None, "one source read twice");
+}
+
+/// The key of a full shard survives a change elsewhere in the table, so only
+/// the changed shards build again.
+#[test]
+fn a_dataset_shard_is_named_by_its_own_files() {
+    let file = |name: &str, version: u64| {
+        LocalParquetFile::new(format!("/tmp/{name}.parquet"))
+            .with_stable_id(format!("local:/tmp/{name}.parquet:100:mtime={version}"))
+            .with_file_size_bytes(100)
+            .with_row_group_rows(vec![10, 10])
+    };
+    let keys = |files: Vec<LocalParquetFile>| {
+        let schema = relation_schema("id");
+        let columns = schema.fields().iter().map(|field| field.name().clone()).collect();
+        let mut builder = QueryPlanBuilder::new();
+        let root = builder.add_source(SourceNode::LocalParquet(LocalParquetSource::from_files(files, schema, columns)));
+        let plan = builder.finish_gpu_resident(root).expect("dataset plan");
+        let binding = dataset_binding("id");
+        vector_dataset_shards(&plan, &binding, 60)
+            .expect("valid shard plans")
+            .expect("more than one shard")
+            .iter()
+            .map(|shard| vector_dataset_fingerprint(&shard.plan, &binding, |_| None).expect("keyable shard"))
+            .collect::<Vec<_>>()
+    };
+    let before = keys(vec![file("a", 1), file("b", 1), file("c", 1)]);
+    assert_eq!(before.len(), 2);
+    assert_ne!(before[0], before[1]);
+    let changed = keys(vec![file("a", 1), file("b", 1), file("c", 2)]);
+    assert_eq!(changed[0], before[0]);
+    assert_ne!(changed[1], before[1]);
+    let appended = keys(vec![file("a", 1), file("b", 1), file("c", 1), file("d", 1)]);
+    assert_eq!(appended[..2], before[..], "appended rows start another shard");
 }
 
 fn dataset_file() -> LocalParquetFile {

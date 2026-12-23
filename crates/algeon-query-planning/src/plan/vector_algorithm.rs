@@ -12,6 +12,7 @@ use super::{NodeId, SchemaRef};
 mod brute_force;
 mod cagra;
 mod common;
+mod dataset_shards;
 mod definition;
 mod ivf_flat;
 mod ivf_pq;
@@ -24,6 +25,7 @@ mod top_k;
 pub use brute_force::VectorBruteForceKnnParams;
 pub use cagra::{VectorCagraBuildAlgo, VectorCagraParams, VectorCagraSearchAlgo};
 pub use common::{VectorDistanceMetric, VectorRelationBinding, VectorRowIdBinding};
+pub use dataset_shards::{VectorDatasetShard, vector_dataset_shards, vector_shard_merge_plan};
 pub use definition::{
     CUVS_BRUTE_FORCE_KNN_FUNCTION, CUVS_CAGRA_FUNCTION, CUVS_IVF_FLAT_FUNCTION, CUVS_IVF_PQ_FUNCTION,
     CUVS_KMEANS_FUNCTION, CUVS_OPERATION_REGISTRY, CUVS_PAIRWISE_DISTANCE_FUNCTION, CUVS_PCA_FUNCTION,
@@ -38,6 +40,7 @@ pub use pca::{VectorPcaParams, VectorPcaSolver};
 pub use resident_index::{
     ResidentVectorIndexKey, VectorExactSearchParams, VectorExactSearchRule, VectorIndexCacheBypass, VectorIndexSearch,
     VectorResidentIndexSearchParams, VectorRowFilter, vector_dataset_fingerprint, vector_rowset_fingerprint,
+    vector_shard_prefers_exact_search,
 };
 pub use top_k::VectorTopKParams;
 
@@ -129,6 +132,23 @@ impl VectorAlgorithmParams {
             Self::Cagra(params) => Some(&params.dataset),
             Self::BruteForceKnn(_)
             | Self::ResidentIndexSearch(_)
+            | Self::ExactSearch(_)
+            | Self::PairwiseDistance(_)
+            | Self::TopK(_)
+            | Self::KMeans(_)
+            | Self::Pca(_) => None,
+        }
+    }
+
+    /// Dataset, neighbor count and metric of a nearest-neighbor call as SQL
+    /// states it, or `None` for any other call.
+    pub const fn neighbor_search(&self) -> Option<(&VectorRelationBinding, usize, VectorDistanceMetric)> {
+        match self {
+            Self::BruteForceKnn(params) => Some((&params.dataset, params.k, params.metric)),
+            Self::IvfFlat(params) => Some((&params.dataset, params.k, params.metric)),
+            Self::IvfPq(params) => Some((&params.dataset, params.k, params.metric)),
+            Self::Cagra(params) => Some((&params.dataset, params.k, params.metric)),
+            Self::ResidentIndexSearch(_)
             | Self::ExactSearch(_)
             | Self::PairwiseDistance(_)
             | Self::TopK(_)

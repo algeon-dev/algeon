@@ -1,5 +1,12 @@
 #[cfg(feature = "cuvs")]
+use std::sync::atomic::AtomicUsize;
+
+#[cfg(feature = "cuvs")]
 use arrow::array::Float32Array;
+#[cfg(feature = "cuvs")]
+use query_engine::exec::set_vector_shard_element_limit_for_tests;
+#[cfg(feature = "cuvs")]
+use query_runtime::runtime::ExecutionContext;
 
 use super::*;
 
@@ -352,9 +359,13 @@ pub(super) async fn close_prepared_raw(client: &mut FlightSqlServiceClient<Chann
     while stream.message().await.unwrap().is_some() {}
 }
 
-/// 512 two-dimensional points with ids, for vector searches.
+/// Rows of one row group of the points.
 #[cfg(feature = "cuvs")]
-pub(super) fn write_points_parquet(path: &Path) {
+const POINT_GROUP_ROWS: i64 = 30_000;
+
+/// Two-dimensional points with ids, for vector searches.
+#[cfg(feature = "cuvs")]
+pub(super) fn write_points_parquet(path: &Path, rows: i64) {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("d0", DataType::Float32, false),
@@ -363,15 +374,47 @@ pub(super) fn write_points_parquet(path: &Path) {
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
-            Arc::new(Int64Array::from_iter_values(0..512)),
-            Arc::new(Float32Array::from_iter_values((0..512).map(|row| (row % 23) as f32))),
-            Arc::new(Float32Array::from_iter_values((0..512).map(|row| (row / 23) as f32))),
+            Arc::new(Int64Array::from_iter_values(0..rows)),
+            Arc::new(Float32Array::from_iter_values((0..rows).map(|row| (row % 317) as f32))),
+            Arc::new(Float32Array::from_iter_values((0..rows).map(|row| (row / 317) as f32))),
         ],
     )
     .unwrap();
-    let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+    let group = usize::try_from(POINT_GROUP_ROWS).unwrap();
+    let properties = WriterProperties::builder().set_max_row_group_row_count(Some(group)).build();
+    let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), schema, Some(properties)).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
+}
+
+/// Lowers the shard limit so that every row group of the points is a shard.
+#[cfg(feature = "cuvs")]
+pub(super) fn split_points_by_row_group() {
+    let elements = 2 * u64::try_from(POINT_GROUP_ROWS).unwrap();
+    set_vector_shard_element_limit_for_tests(Some(elements + 1));
+}
+
+/// Printed once [`hold_second_index_build`] holds a build.
+#[cfg(feature = "cuvs")]
+pub(super) const INDEX_BUILD_HELD_MARKER: &str = "index build is held";
+/// Set once [`hold_second_index_build`] holds a build.
+#[cfg(feature = "cuvs")]
+pub(super) static INDEX_BUILD_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Lets the first index build pass and keeps the second running until its
+/// statement is cancelled, so that a search over shards is cut off with one
+/// shard searched.
+#[cfg(feature = "cuvs")]
+pub(super) fn hold_second_index_build(context: &ExecutionContext) {
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+    if BUILDS.fetch_add(1, Ordering::SeqCst) == 0 {
+        return;
+    }
+    INDEX_BUILD_HELD.store(true, Ordering::SeqCst);
+    println!("{INDEX_BUILD_HELD_MARKER}");
+    while context.check_cancellation("test.hold_index_build").is_ok() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 pub(super) fn write_update_edges_parquet(path: &Path) {

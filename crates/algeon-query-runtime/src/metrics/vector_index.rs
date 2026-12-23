@@ -44,11 +44,22 @@ pub struct VectorRowFilterCounts {
     pub dataset_rows: u64,
 }
 
-/// Index use of one vector search.
+/// Position of one shard of a dataset that is searched in several.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorShardPosition {
+    /// Zero-based position in dataset order.
+    pub index: u64,
+    /// Number of shards of the dataset.
+    pub count: u64,
+}
+
+/// Index use of one vector search, or of its search in one dataset shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VectorIndexCacheRow {
     /// How the search used the resident index cache.
     pub outcome: VectorIndexCacheOutcome,
+    /// Shard that the outcome covers; `None` when it covers the whole dataset.
+    pub shard: Option<VectorShardPosition>,
     /// Rows counted before the search, when it selects part of an indexed table.
     pub row_filter: Option<VectorRowFilterCounts>,
 }
@@ -59,6 +70,8 @@ impl VectorIndexCacheRow {
         json!({
             "outcome": self.outcome.as_str(),
             "bypass_reason": self.outcome.bypass_reason().map(VectorIndexCacheBypass::as_str),
+            "shard": self.shard.map(|shard| shard.index),
+            "shard_count": self.shard.map(|shard| shard.count),
             "matching_rows": self.row_filter.map(|rows| rows.matching_rows),
             "dataset_rows": self.row_filter.map(|rows| rows.dataset_rows),
         })

@@ -1174,7 +1174,7 @@ impl StoredIndex for IvfPqIndex<f32> {
         self.serialize(resources, path)
     }
     unsafe fn load(resources: &CuvsResources, path: &Path, shape: IndexShape) -> cuvs::Result<Self> {
-        unsafe { Self::deserialize(resources, path, shape, DistanceMetric::L2Expanded) }
+        unsafe { Self::deserialize(resources, path, shape) }
     }
     fn search(
         &self,

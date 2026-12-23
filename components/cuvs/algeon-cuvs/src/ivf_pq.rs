@@ -61,10 +61,10 @@ impl Default for IvfPqSearchParams {
 /// # Concurrent search
 ///
 /// The index is `Send` and `Sync`. Native search takes `const index&` and one
-/// `raft::resources` per call (ivf_pq_search.cuh:880-888). The index computes
+/// `raft::resources` per call (ivf_pq_search.cuh:887-895). The index computes
 /// its half and int8 centers and rotation matrix on first use without a lock
 /// (ivf_pq_index.cu:634-790), and only a search with a half or int8
-/// `coarse_search_dtype` reads them (ivf_pq_search.cuh:858-875).
+/// `coarse_search_dtype` reads them (ivf_pq_search.cuh:865-882).
 /// [`IvfPqSearchParams`] does not expose that parameter, whose default is
 /// float32 (ivf_pq.hpp:208). A search that sets it needs exclusive access.
 pub struct IvfPqIndex<T: IvfElement> {
@@ -73,7 +73,6 @@ pub struct IvfPqIndex<T: IvfElement> {
     rows: usize,
     columns: usize,
     n_lists: u32,
-    metric: DistanceMetric,
     _element: PhantomData<T>,
 }
 
@@ -179,7 +178,7 @@ impl<T: IvfElement> IvfPqIndex<T> {
         if params.metric == DistanceMetric::CosineExpanded && columns < 2 {
             return Err(invalid_input(operation, "cosine IVF-PQ requires at least two dimensions"));
         }
-        // ivf_pq_search.cuh:657-664 skips integer cosine score rescaling.
+        // ivf_pq_search.cuh:664-671 skips integer cosine score rescaling.
         if params.metric == DistanceMetric::CosineExpanded && T::TYPE_ID != TypeId::Float32 {
             return Err(unsupported(
                 operation,
@@ -232,7 +231,6 @@ impl<T: IvfElement> IvfPqIndex<T> {
                 rows,
                 columns,
                 n_lists: params.n_lists,
-                metric: params.metric,
                 _element: PhantomData,
             })
         })
@@ -326,10 +324,6 @@ impl<T: IvfElement> IvfPqIndex<T> {
         })?;
         let indexed_rows =
             i64::try_from(self.rows).map_err(|_| invalid_input(operation, "indexed row count exceeds Int64"))?;
-        if self.metric == DistanceMetric::CosineExpanded {
-            // ivf_pq_search.cuh:657-664 leaves negative cosine scores unconverted; 1 + score is cosine distance.
-            distances.inner_mut().add_scalar_to_float32(1.0).map_err(|error| from_cudf(operation, error))?;
-        }
         // cuVS may return an in-range placeholder ID with an infinite distance for a missing slot.
         neighbors
             .inner_mut()
@@ -365,16 +359,10 @@ impl<T: IvfElement> IvfPqIndex<T> {
     /// # Safety
     ///
     /// The file must hold the unmodified bytes that `serialize` wrote with the
-    /// same cuVS build for an index of element `T` and of `shape`, built with
-    /// `metric`.
-    /// cuVS checks headers but not contents, and a search follows the stored
-    /// list and graph entries without bounds checks.
-    pub unsafe fn deserialize(
-        resources: &CuvsResources,
-        path: &Path,
-        shape: IndexShape,
-        metric: DistanceMetric,
-    ) -> Result<Self> {
+    /// same cuVS build for an index of element `T` and of `shape`. cuVS checks
+    /// headers but not contents, and a search follows the stored list and graph
+    /// entries without bounds checks.
+    pub unsafe fn deserialize(resources: &CuvsResources, path: &Path, shape: IndexShape) -> Result<Self> {
         let operation = "IvfPqIndex::deserialize";
         let path = native_path(path, operation)?;
         resources.with_native(operation, |native| {
@@ -403,7 +391,6 @@ impl<T: IvfElement> IvfPqIndex<T> {
                     rows: shape.rows,
                     columns: shape.columns,
                     n_lists,
-                    metric,
                     _element: PhantomData,
                 }),
                 Err(error) => {

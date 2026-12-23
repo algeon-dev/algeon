@@ -235,6 +235,20 @@ Cached and peak bytes grow with rows and dimensions. With the default
 `build_algo`, a CAGRA build also reserves 384 MiB plus 4 MiB per
 `intermediate_graph_degree`, even for a small table.
 
+A dataset of more than 2,147,483,647 elements has one index per
+[shard](../design/gpu-table-functions.mdx#dataset-shards). The share has to
+hold the indexes of all shards, because a query keeps them in the cache until
+it ends. One build runs at a time and reserves memory for its shard only. A
+full shard of Float32 vectors takes 8 GiB. Its build reserves about 26 GiB for
+CAGRA with `graph_degree => 32, intermediate_graph_degree => 64` and 32 GiB for
+the IVF indexes. Shards that don't fit show `cache_share_in_use`, and every
+query builds their indexes in its own memory.
+
+The query itself holds the vectors of one shard while it builds an index or
+searches exactly. Reading them takes up to twice their size, so allow 16 GiB in
+`default_query_limit_bytes` for full shards of Float32 vectors. A search that
+finds all indexes in the cache needs none of this.
+
 A share between the peak and the reservation still works, but each build can
 evict every other entry. A share below the peak never caches the index.
 `vector_index_cache_rows` then shows `bypass` with

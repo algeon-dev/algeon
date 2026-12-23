@@ -39,13 +39,19 @@ pub const fn query_engine::exec::QueryExecutionRequest<'a>::admitted(&'a query_p
 pub const fn query_engine::exec::QueryExecutionRequest<'a>::with_gpu_inputs(self, &'a query_runtime::runtime::resident::GpuResidentInputMap) -> Self
 pub fn query_engine::exec::QueryExecutionRequest<'a>::with_owned_gpu_inputs(self, query_runtime::runtime::resident::GpuResidentInputMap) -> Self
 pub fn query_engine::exec::QueryExecutionRequest<'a>::with_vector_index(self, query_engine::exec::ResidentVectorIndexUse) -> Self
+pub fn query_engine::exec::QueryExecutionRequest<'a>::with_vector_shard(self, query_engine::exec::VectorSearchShard) -> Self
+pub struct query_engine::exec::VectorSearchShard
+pub query_engine::exec::VectorSearchShard::first_row: u64
+pub query_engine::exec::VectorSearchShard::position: query_runtime::metrics::vector_index::VectorShardPosition
 pub fn query_engine::exec::admit_query_plan(&query_planning::plan::core::QueryPlan, query_planning::mode::StatisticalAggregateExecutionMode, query_planning::policy::PlanningPolicy) -> query_planning::error::Result<alloc::sync::Arc<query_planning::admission::bounded::AdmittedPlan>>
 pub fn query_engine::exec::execute_query_plan(&query_runtime::runtime::context::ExecutionContext, query_engine::exec::QueryExecutionRequest<'_>) -> query_engine::exec::output::QueryExecutionOutcome
 pub fn query_engine::exec::load_resident_vector_index(&query_runtime::runtime::context::ExecutionContext, query_runtime::runtime::cache::resident_vector_index::ResidentVectorIndexBuildClaim, &query_planning::plan::vector_algorithm::VectorAlgorithmParams) -> query_planning::error::Result<query_engine::exec::StoredIndexLoad>
 pub fn query_engine::exec::preflight_query_plan(&query_planning::plan::core::QueryPlan) -> query_planning::error::Result<()>
 pub fn query_engine::exec::resident_vector_index_key(query_planning::plan::rowset_fingerprint::SourceRowsetFingerprint, &query_planning::plan::vector_algorithm::VectorAlgorithmParams) -> query_planning::error::Result<core::option::Option<query_planning::plan::vector_algorithm::resident_index::ResidentVectorIndexKey>>
+pub fn query_engine::exec::validate_vector_index_lists(&query_planning::plan::vector_algorithm::VectorAlgorithmParams, u64) -> query_planning::error::Result<()>
 pub fn query_engine::exec::vector_dataset_bytes(&query_runtime::runtime::context::ExecutionContext, &query_runtime::runtime::resident::GpuResultHandle, &query_planning::plan::vector_algorithm::common::VectorRelationBinding, u64) -> query_planning::error::Result<u64>
 pub fn query_engine::exec::vector_row_filter_counts(&query_runtime::runtime::context::ExecutionContext, &query_runtime::runtime::resident::GpuResultHandle, &str) -> query_planning::error::Result<query_runtime::metrics::vector_index::VectorRowFilterCounts>
+pub fn query_engine::exec::vector_shard_element_limit() -> u64
 pub mod query_engine::native_error
 pub fn query_engine::native_error::cuml_query_error(&'static str, impl core::convert::Into<alloc::string::String>, cuml::error::Error) -> query_planning::error::QueryError
 pub mod query_engine::rapids_backend

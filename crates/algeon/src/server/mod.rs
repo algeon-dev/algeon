@@ -543,9 +543,9 @@ async fn serve_built_server(server: FlightSqlServer) -> Result<()> {
     // there too; begin is idempotent and preserves the first absolute deadline.
     let shutdown_plan = shutdown_supervisor.begin_shutdown(Instant::now());
     let shutdown_result = shutdown_supervisor.finish().await;
-    if shutdown_result.is_ok()
-        && let Some(metrics_export) = metrics_export
-    {
+    // Also after a drain that failed. A GPU fault leaves cached entries that
+    // the backend cannot release, and these counters are what reports it.
+    if let Some(metrics_export) = metrics_export {
         metrics_export.finish(shutdown_plan.deadline()).await;
     }
     // The sender is gone without a value unless a signal or a GPU fault

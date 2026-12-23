@@ -473,7 +473,7 @@ macro_rules! record_query_metric {
     ($target:ident, $metrics:ident, $field:ident: bytes(optional $($observed:ident)?)) => {
         if let Some(value) = $metrics.$field {
             $($target.registry.$observed.add(1);)?
-            $target.registry.$field.add(count(value));
+            raise_to(&$target.registry.$field, count(value));
         }
     };
     ($target:ident, $metrics:ident, $field:ident: rows(len $source:ident)) => {
@@ -486,6 +486,11 @@ macro_rules! record_query_metric {
     ($target:ident, $metrics:ident, $field:ident: $kind:ident(admission)) => {};
     ($target:ident, $metrics:ident, $field:ident: rows(attempt)) => {};
     ($target:ident, $metrics:ident, $field:ident: rows(call)) => {};
+}
+
+/// Records a peak. One operator can run several plans, whose peaks don't add up.
+fn raise_to(peak: &Count, value: usize) {
+    peak.add(value.saturating_sub(peak.value()));
 }
 
 macro_rules! define_query_recorder {
@@ -688,6 +693,11 @@ impl AlgeonNativeMetrics {
                 .with_new_label(
                     "bypass_reason",
                     row.outcome.bypass_reason().map_or("none", VectorIndexCacheBypass::as_str),
+                )
+                .with_new_label("shard", row.shard.map_or_else(|| "none".to_string(), |shard| shard.index.to_string()))
+                .with_new_label(
+                    "shard_count",
+                    row.shard.map_or_else(|| "none".to_string(), |shard| shard.count.to_string()),
                 )
                 .with_new_label(
                     "matching_rows",

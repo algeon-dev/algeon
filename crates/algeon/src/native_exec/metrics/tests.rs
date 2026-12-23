@@ -47,6 +47,28 @@ fn ordered_descriptors_drive_names_registration_and_legacy_categories() {
     }
 }
 
+/// A search in shards runs several plans in one operator and reads its dataset
+/// with several executions of one producer.
+#[test]
+fn peaks_of_the_plans_of_one_operator_do_not_add_up() {
+    let metrics_set = ExecutionPlanMetricsSet::new();
+    let plan = |peak: u64| QueryMetrics {
+        allocator_high_water_bytes: Some(peak),
+        max_task_observed_peak_bytes: Some(peak / 2),
+        parquet_files: 10,
+        ..Default::default()
+    };
+    let operator = AlgeonNativeMetrics::new(&metrics_set, 0);
+    operator.record_query_metrics(&plan(4_096));
+    operator.record_query_metrics(&plan(1_024));
+    AlgeonNativeMetrics::new(&metrics_set, 0).record_query_metrics(&plan(2_048));
+
+    let report = NativeDataFusionExecutionMetrics::from_metrics(&metrics_set.clone_inner());
+    assert_eq!(report.allocator_high_water_bytes, Some(4_096));
+    assert_eq!(report.max_task_observed_peak_bytes, Some(2_048));
+    assert_eq!(report.parquet_files, 30);
+}
+
 #[test]
 fn native_metrics_record_query_service_admission_facts() {
     let metrics_set = ExecutionPlanMetricsSet::new();

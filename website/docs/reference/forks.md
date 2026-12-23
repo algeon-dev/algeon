@@ -176,6 +176,10 @@ Bug fixes:
 - Filtered CAGRA searches with `single_cta` and `multi_kernel` return sorted
   neighbors without gaps or duplicates. Upstream leaves removed rows as
   missing results in the top `k` and can return a row twice.
+- An IVF-PQ cosine search returns the same distances whatever ran before it.
+  Upstream caches search kernels without the metric, so a cosine search after
+  an inner product search of the same shape returns distances that are one too
+  low.
 - A process that ran a filtered CAGRA search exits cleanly. Upstream frees a
   cached filter payload on a destroyed stream when the process ends.
 

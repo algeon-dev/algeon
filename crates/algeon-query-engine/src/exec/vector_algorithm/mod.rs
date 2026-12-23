@@ -4,6 +4,9 @@
 //! Top-K, K-means and PCA) through the runtime-bound safe cuVS crate. The disabled
 //! implementation is intentionally GPU-free.
 
+#[cfg(feature = "test-hooks")]
+use std::sync::{Mutex, PoisonError};
+
 #[cfg(feature = "cuvs")]
 mod assembly;
 #[cfg(not(feature = "cuvs"))]
@@ -23,7 +26,10 @@ pub(in crate::exec) use enabled::{execute_vector_algorithm, validate_vector_algo
 pub use enabled::{set_vector_after_index_build_hook_for_tests, set_vector_pool_coverage_hook_for_tests};
 #[cfg(not(feature = "cuvs"))]
 use query_planning::error::{QueryError, QueryErrorCode};
+#[cfg(feature = "cuvs")]
+use query_planning::plan::VectorAlgorithm;
 use query_planning::{
+    backend::BackendCapabilities,
     error::Result,
     plan::{
         DenseVectorBinding, ResidentVectorIndexKey, SourceRowsetFingerprint, VectorAlgorithmParams,
@@ -38,7 +44,10 @@ use query_runtime::{
     },
 };
 
-use crate::exec::{ExecutionContext, cudf_query_error};
+use crate::{
+    exec::{ExecutionContext, cudf_query_error},
+    rapids_backend::rapids_backend,
+};
 
 const SIZE_OPERATION: &str = "query_engine.vector_algorithm.dataset_size";
 
@@ -66,6 +75,48 @@ pub fn vector_row_filter_counts(
         "a vector search row filter requires the cuvs Cargo feature",
     )
     .with_fact("reason", "required_feature_disabled"))
+}
+
+/// Vector elements that one searched matrix can hold, which is the limit of one
+/// cuDF column.
+pub fn vector_shard_element_limit() -> u64 {
+    #[cfg(feature = "test-hooks")]
+    if let Some(limit) = *SHARD_ELEMENT_LIMIT.lock().unwrap_or_else(PoisonError::into_inner) {
+        return limit;
+    }
+    rapids_backend().max_column_elements()
+}
+
+#[cfg(feature = "test-hooks")]
+static SHARD_ELEMENT_LIMIT: Mutex<Option<u64>> = Mutex::new(None);
+
+/// Lowers the element limit of a kNN dataset shard for the plans made from now
+/// on, so that a small dataset is searched in several shards.
+#[cfg(feature = "test-hooks")]
+pub fn set_vector_shard_element_limit_for_tests(limit: Option<u64>) {
+    *SHARD_ELEMENT_LIMIT.lock().unwrap_or_else(PoisonError::into_inner) = limit;
+}
+
+/// Rejects an index call with more lists than the dataset has rows. A single
+/// search checks this itself; only the caller of a search in shards knows the
+/// rows of all shards.
+#[cfg(feature = "cuvs")]
+pub fn validate_vector_index_lists(params: &VectorAlgorithmParams, dataset_rows: u64) -> Result<()> {
+    let (algorithm, n_lists) = match params {
+        VectorAlgorithmParams::IvfFlat(params) => (VectorAlgorithm::IvfFlat, params.n_lists),
+        VectorAlgorithmParams::IvfPq(params) => (VectorAlgorithm::IvfPq, params.n_lists),
+        _ => return Ok(()),
+    };
+    if dataset_rows == 0 {
+        return Ok(());
+    }
+    enabled::require_lists_within_dataset(algorithm, usize::try_from(dataset_rows).unwrap_or(usize::MAX), Some(n_lists))
+}
+
+/// Without the `cuvs` feature no search runs.
+#[cfg(not(feature = "cuvs"))]
+pub fn validate_vector_index_lists(_params: &VectorAlgorithmParams, _dataset_rows: u64) -> Result<()> {
+    Ok(())
 }
 
 /// Device bytes that `dataset_rows` vectors like those of `queries` take.

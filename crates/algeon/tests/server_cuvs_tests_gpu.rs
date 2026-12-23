@@ -23,7 +23,11 @@ use arrow::{
 };
 use arrow_flight::{FlightInfo, error::FlightError, sql::client::FlightSqlServiceClient};
 use futures::{TryStreamExt, future::join_all};
-use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
+use parquet::{
+    arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
+    file::properties::WriterProperties,
+};
+use query_engine::exec::set_vector_shard_element_limit_for_tests;
 use server_gpu_fixture::lock_async;
 use tokio::{task::JoinHandle, time::sleep};
 use tonic::{
@@ -334,9 +338,50 @@ async fn concurrent_flight_sql_clients_build_a_missing_index_once_and_share_it()
         assert!(neighbors[0].iter().all(|id| id % 2 == 1), "{neighbors:?}");
         assert_eq!(neighbors[1], neighbors[0], "{query}");
         let stats = sealed_query_stats(&mut client, &format!("cuvs_ivf_flat-{query}")).await;
-        let expected = format!("outcome={outcome},bypass_reason=none,matching_rows=32768,dataset_rows=65536");
+        let expected = format!(
+            "outcome={outcome},bypass_reason=none,shard=none,shard_count=none,matching_rows=32768,dataset_rows=65536"
+        );
         assert_eq!(index_cache_outcome(&stats), expected, "{query}");
         assert!(!stats.contains("8675309"), "{stats}");
+    }
+
+    // Two row groups fit in one shard, so these list vectors have two shards.
+    // The clients that need the same shard share one build of it.
+    let lists = dir.path().join("lists.parquet");
+    write_list_vectors(&lists, 65_536);
+    let create = format!("CREATE EXTERNAL TABLE lists STORED AS PARQUET LOCATION '{}'", lists.display());
+    execute_batches(&mut client, &create).await;
+    let search_lists = |function: &str, query: usize, options: &str| {
+        search(function, query, options).replace("FROM vectors", "FROM lists")
+    };
+    let mut exact_lists = Vec::new();
+    for query in 0..CLIENTS {
+        let batches = execute_batches(&mut client, &search_lists("cuvs_brute_force_knn", query, "")).await;
+        exact_lists.push(neighbor_ids(&batches));
+    }
+    set_vector_shard_element_limit_for_tests(Some(2 * 16_384 * 8));
+    let searches = (0..CLIENTS).map(|query| {
+        let sql = search_lists("cuvs_cagra", query, cagra);
+        async move {
+            let correlation_id = format!("shards-{query}");
+            let mut client = connect_with_retry(addr).await;
+            client.set_header("x-algeon-correlation-id", correlation_id.clone());
+            let batches = execute_batches(&mut client, &sql).await;
+            let stats = sealed_query_stats(&mut client, &correlation_id).await;
+            (neighbor_ids(&batches), index_cache_outcome(&stats))
+        }
+    });
+    let (neighbors, outcomes): (Vec<_>, Vec<_>) = join_all(searches).await.into_iter().unzip();
+    set_vector_shard_element_limit_for_tests(None);
+    assert_eq!(neighbors, exact_lists);
+    for shard in 0..2 {
+        let count = |outcome: &str| {
+            let row = format!(
+                "outcome={outcome},bypass_reason=none,shard={shard},shard_count=2,matching_rows=none,dataset_rows=none"
+            );
+            outcomes.iter().filter(|cell| cell.contains(&row)).count()
+        };
+        assert_eq!((count("built"), count("hit")), (1, CLIENTS - 1), "shard {shard}: {outcomes:?}");
     }
 
     // COPY builds a missing index for later queries and reads one that exists.
@@ -387,6 +432,21 @@ fn write_vectors(path: &Path, rows: i64) {
     writer.close().expect("finish vectors");
 }
 
+/// The points of [`write_vectors`] as one list column in row groups of 16,384.
+fn write_list_vectors(path: &Path, rows: i64) {
+    let vectors = ListArray::from_iter_primitive::<Float32Type, _, _>(
+        (0..rows).map(|row| Some((0..8).map(move |dim| Some(vector_value(row, dim))))),
+    );
+    let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows));
+    let batch =
+        RecordBatch::try_from_iter([("id", ids), ("vector", Arc::new(vectors) as ArrayRef)]).expect("vector batch");
+    let properties = WriterProperties::builder().set_max_row_group_row_count(Some(16_384)).build();
+    let file = File::create(path).expect("create vectors");
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties)).expect("writer");
+    writer.write(&batch).expect("write vectors");
+    writer.close().expect("finish vectors");
+}
+
 fn neighbor_ids(batches: &[RecordBatch]) -> Vec<i64> {
     batches
         .iter()
@@ -398,7 +458,7 @@ fn neighbor_ids(batches: &[RecordBatch]) -> Vec<i64> {
 
 /// The `vector_index_cache_rows` cell of one search over a whole table.
 fn unfiltered_outcome(outcome: &str) -> String {
-    format!("outcome={outcome},bypass_reason=none,matching_rows=none,dataset_rows=none")
+    format!("outcome={outcome},bypass_reason=none,shard=none,shard_count=none,matching_rows=none,dataset_rows=none")
 }
 
 /// Reads the `vector_index_cache_rows` cell of the `[execution]` report.

@@ -963,6 +963,11 @@ pub struct LocalParquetFile {
     /// [`file_column_bloom_filter_bytes`](crate::parquet_stats::file_column_bloom_filter_bytes);
     /// empty when the frontend did not read the footer.
     pub bloom_filter_bytes: BTreeMap<usize, Vec<u64>>,
+    /// Elements of each variable-width list column by physical row group, keyed
+    /// by physical root column index. A null or empty list counts as one. From
+    /// [`file_column_list_elements`](crate::parquet_stats::file_column_list_elements);
+    /// empty when the frontend did not read the footer.
+    pub list_elements: BTreeMap<usize, Vec<u64>>,
     /// Per-read-column decimal storage types proven from Parquet metadata.
     pub reader_decimal_types: Vec<ParquetReaderDecimalType>,
     /// Values for `LocalParquetSource::partition_columns` in source order.
@@ -999,6 +1004,7 @@ impl fmt::Debug for LocalParquetFile {
             .field("graph_simple_directed_edge_topology", &self.graph_simple_directed_edge_topology)
             .field("row_group_null_counts", &self.row_group_null_counts)
             .field("bloom_filter_bytes", &self.bloom_filter_bytes)
+            .field("list_elements", &self.list_elements)
             .field("reader_decimal_types", &self.reader_decimal_types)
             .field("partition_values", &self.partition_values)
             .field("excluded_rows", &self.excluded_rows)
@@ -1047,6 +1053,7 @@ impl LocalParquetFile {
             graph_simple_directed_edge_topology: None,
             row_group_null_counts: BTreeMap::new(),
             bloom_filter_bytes: BTreeMap::new(),
+            list_elements: BTreeMap::new(),
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
             excluded_rows: None,
@@ -1077,6 +1084,7 @@ impl LocalParquetFile {
             graph_simple_directed_edge_topology: None,
             row_group_null_counts: BTreeMap::new(),
             bloom_filter_bytes: BTreeMap::new(),
+            list_elements: BTreeMap::new(),
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
             excluded_rows: None,
@@ -1106,6 +1114,7 @@ impl LocalParquetFile {
             graph_simple_directed_edge_topology: None,
             row_group_null_counts: BTreeMap::new(),
             bloom_filter_bytes: BTreeMap::new(),
+            list_elements: BTreeMap::new(),
             reader_decimal_types: Vec::new(),
             partition_values: Vec::new(),
             excluded_rows: None,
@@ -1212,6 +1221,17 @@ impl LocalParquetFile {
     pub fn with_bloom_filter_bytes(mut self, file_column_index: usize, bloom_filter_bytes: Vec<u64>) -> Self {
         self.bloom_filter_bytes.insert(file_column_index, bloom_filter_bytes);
         self
+    }
+
+    /// Sets the element count per physical row group of one list column.
+    pub fn with_list_elements(mut self, file_column_index: usize, list_elements: Vec<u64>) -> Self {
+        self.list_elements.insert(file_column_index, list_elements);
+        self
+    }
+
+    /// Whether the scan reads no row of this file.
+    pub(crate) fn selects_no_rows(&self) -> bool {
+        self.row_groups.as_ref().is_some_and(Vec::is_empty)
     }
 
     /// Returns true when footer stats prove this file column has no nulls in

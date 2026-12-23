@@ -126,6 +126,9 @@ A table over a directory or object prefix keeps the file list of its first
 query. After you add or rewrite files there, run `CREATE OR REPLACE EXTERNAL
 TABLE` again. Tables over one file and Iceberg tables need no such step.
 
+A dataset of more than 2,147,483,647 elements has
+[one index per shard](#dataset-shards), and each of them is reused on its own.
+
 Queries search one index at the same time. When several queries need the same
 missing index, one builds it and the others wait. If that query fails or is
 cancelled, one of the waiting queries builds instead.
@@ -144,6 +147,10 @@ same outcomes.
 | `built` | The search built the index and the cache kept it. |
 | `bypass` | The search ran without the cache, for the reason in `bypass_reason`. |
 
+A dataset in [shards](#dataset-shards) has one row per shard, with `shard`
+counting from 0 and `shard_count`. A row without a shard is about the whole
+search.
+
 For a filtered dataset, `matching_rows` and `dataset_rows` give the rows that
 pass the filter and the rows of the table.
 
@@ -159,16 +166,17 @@ pass the filter and the rows of the table.
 | `selective_filter` | Few rows pass the filter, so the search compared the queries with all of them. |
 | `incomplete_search` | The index search found fewer neighbors than rows pass the filter, so an exact search followed. |
 | `empty_dataset` | The dataset has no rows. |
+| `small_shard` | The [shard](#dataset-shards) has at most 20,000 rows, so the search compared the queries with all of them. |
 | `unindexable_rows` | A row outside the filter holds a null, NaN or infinite vector value, or a null ID. |
 | `entry_larger_than_cache_share` | The index, or the memory its build needs, exceeds `cache_cap_bytes`. |
-| `cache_share_in_use` | Entries in use and other builds leave too little of the cache. |
+| `cache_share_in_use` | Entries in use and other builds leave too little of the cache. The other shards of the same dataset count as in use. |
 | `dataset_larger_than_query_memory` | The filter keeps part of a table that exceeds the query's memory limit, so the query can't read the table to build its index. |
 | `build_exceeded_reservation` | The build needed more cache memory than its estimate. The next build of the same index reserves twice as much. |
 
 `EXPLAIN` can show the reasons above `cache_disabled`. When several apply, it
 shows the one nearest to the function. A bypassed query builds its own index
 over the rows that it selects and frees it at the end, except after
-`selective_filter` and `incomplete_search`, which need no index.
+`selective_filter`, `incomplete_search` and `small_shard`, which need no index.
 
 The first CAGRA build and the first batched search on a machine also compile
 GPU kernels, about 3 s each. In a container,
@@ -233,6 +241,61 @@ hold few rows that pass.
 
 With `search_algo => 'auto'`, a filtered CAGRA search always uses `multi_cta`,
 the only algorithm that extends its list.
+
+</details>
+
+## How large can a kNN dataset be? {/* #dataset-shards */}
+
+One GPU matrix holds at most **2,147,483,647 elements** (rows × dimensions).
+At 768 dimensions that is 2,796,202 rows. `cuvs_brute_force_knn`, `cuvs_cagra`,
+`cuvs_ivf_flat` and `cuvs_ivf_pq` search a larger dataset in shards and merge
+the nearest neighbors of all shards.
+
+A shard is a run of consecutive Parquet row groups. Algeon fills each shard up
+to the limit before it starts the next. The dataset has to be a Parquet or
+Iceberg table, or a `UNION ALL` of several, with column selections and filters
+only. After a join, a sort or a limit, a larger dataset fails with
+`size_overflow`. The other cuVS functions don't split their input.
+
+`EXPLAIN` shows `dataset_shards=<count>` on `CuvsAlgoExec`.
+
+- **Neighbors.** `neighbor_ordinal`, `rank`, `k` and ties work as in a single
+  search. Brute-force results are the same.
+- **Search options.** Every shard is searched with the options of the call, one
+  after the other. `n_lists` counts the lists of one shard.
+- **Recall.** With the same options, CAGRA and IVF-Flat recall is at least that
+  of one index. IVF-PQ recall can be a few points lower, because each shard has
+  its own codebooks and rounds distances differently.
+- **Index reuse.** Each shard is built, evicted and
+  [stored](../reference/server-configuration.mdx#vector-index-directory) on
+  its own. After a data file changes, only shards that contain it or follow it
+  can need a new index. A shard with at most 20,000 rows is searched exactly,
+  so a table that has just outgrown a shard needs no index for the rest.
+- **Filters.** The rule in `exact_search_if` counts the rows of the whole table.
+
+The GPU holds the rows of one shard at a time. See
+[memory for large datasets](../reference/server-configuration.mdx#vector-index-cache-size).
+
+<details>
+<summary>How long does a search over two shards take?</summary>
+
+Three million 768-dimensional Float32 vectors fill one shard with 2.7 million
+rows and leave 300,000 rows for the second. The table shows a batch of 100
+queries with `k => 10` on an RTX PRO 6000. The first query reads the table from
+the page cache and builds both indexes. The last column has one index over the
+2.7 million rows of the first shard. The vectors are synthetic, with 32
+independent dimensions and noise.
+
+| Function | First query | Later queries | Recall@10 | One index |
+| --- | ---: | ---: | ---: | ---: |
+| `cuvs_brute_force_knn` | 1,130 ms | 108 ms | 1.000 | |
+| `cuvs_cagra` | 5,010 ms | 18 ms | 0.65 | 0.62, 13 ms |
+| `cuvs_ivf_flat` | 980 ms | 35 ms | 0.79 | 0.78, 29 ms |
+| `cuvs_ivf_pq` | 2,980 ms | 20 ms | 0.73 | 0.75, 14 ms |
+
+CAGRA used `graph_degree => 32, intermediate_graph_degree => 64, itopk_size =>
+128`. With `itopk_size => 1024`, recall is 0.98 at 26 ms. The IVF indexes used
+`n_lists => 2048, n_probes => 64`, and IVF-PQ `pq_dim => 192`.
 
 </details>
 

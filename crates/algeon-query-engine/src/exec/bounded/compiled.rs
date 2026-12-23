@@ -44,7 +44,7 @@ use query_runtime::{
 pub(in crate::exec::bounded) use resource::CompiledGpuResource;
 use scheduler::CompiledPipelineScheduler;
 
-use crate::exec::{ExecutionMetrics, ResidentVectorIndexUse, output::QueryOutput};
+use crate::exec::{ExecutionMetrics, VectorSearchInputs, output::QueryOutput};
 
 /// Runs one compiled pipeline to its sink output on the calling thread.
 ///
@@ -57,7 +57,7 @@ pub(in crate::exec::bounded) fn execute_compiled_pipeline(
     context: &ExecutionContext,
     admitted: &AdmittedPlan,
     mut gpu_inputs: GpuResidentInputMap,
-    vector_index: Option<ResidentVectorIndexUse>,
+    vector_search: VectorSearchInputs,
     metrics: &ExecutionMetrics,
     observation_scope: Option<&RuntimeExecutionObservationScope>,
 ) -> Result<QueryOutput> {
@@ -74,7 +74,7 @@ pub(in crate::exec::bounded) fn execute_compiled_pipeline(
         (completed, QueryOutput::GpuResident(output), false)
     } else {
         let mut executor = CompiledGpuTaskExecutor::new_owned(context, plan, policy, pipeline, gpu_inputs, metrics)?;
-        executor.vector_index = vector_index;
+        executor.vector_search = vector_search;
         let mut state = match observation_scope {
             Some(scope) => scheduler.run_observed(&mut executor, scope)?,
             None => scheduler.run(&mut executor)?,

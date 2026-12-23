@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
+    ops::Range,
     sync::Arc,
     time::Duration,
 };
@@ -29,7 +30,7 @@ use algeon::{
 use arrow::{
     array::{
         ArrayRef, FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int64Array, ListArray, StringArray,
-        UInt8Array, UInt32Array,
+        UInt8Array, UInt32Array, UInt64Array,
     },
     buffer::{NullBuffer, OffsetBuffer},
     datatypes::{DataType, Field, Schema},
@@ -54,6 +55,7 @@ use datafusion::{
 };
 use futures::{StreamExt, TryStreamExt};
 use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+use query_engine::exec::set_vector_shard_element_limit_for_tests;
 use tokio::runtime::Builder as TestRuntimeBuilder;
 #[cfg(feature = "cugraph")]
 use tokio::{
@@ -1536,20 +1538,25 @@ async fn composed_cuvs_attempt_seals_metrics_of_every_native_wrapper() {
 /// its attempt.
 struct KnnRun {
     neighbors: Vec<(i64, i64, f32)>,
-    /// Rows as `<outcome>` or `bypass(<reason>)`, with the rows that a filter
-    /// keeps as ` <matching>/<dataset>`.
+    /// `neighbor_ordinal` of each row in `neighbors`.
+    ordinals: Vec<u64>,
+    /// Rows as `<outcome>` or `bypass(<reason>)`, with the dataset shard as
+    /// ` #<index>/<count>` and the rows that a filter keeps as
+    /// ` <matching>/<dataset>`.
     outcomes: Vec<String>,
     parquet_files: usize,
 }
 
 async fn run_knn(backend: &GpuBackend, ctx: &SessionContext, call: &str) -> KnnRun {
     let attempt = backend.begin_attempt(AttemptOptions::default()).expect("begin kNN attempt");
-    let sql = format!("SELECT query_id, neighbor_id, distance FROM {call} ORDER BY query_id, rank");
+    let sql = format!("SELECT query_id, neighbor_id, distance, neighbor_ordinal FROM {call} ORDER BY query_id, rank");
     let plan = attempt.plan_sql(ctx, &sql).await.expect("plan kNN");
     let batches =
         attempt.execute_physical_plan(plan, ctx).expect("execute kNN").try_collect::<Vec<_>>().await.expect("kNN rows");
     let mut neighbors = Vec::new();
+    let mut ordinals = Vec::new();
     for batch in &batches {
+        ordinals.extend(batch.column(3).as_any().downcast_ref::<UInt64Array>().expect("UInt64 ordinals").values());
         let ids = |column: usize| batch.column(column).as_any().downcast_ref::<Int64Array>().expect("Int64 ids");
         let distances = batch.column(2).as_any().downcast_ref::<Float32Array>().expect("Float32 distances");
         neighbors.extend((0..batch.num_rows()).map(|row| (ids(0).value(row), ids(1).value(row), distances.value(row))));
@@ -1558,15 +1565,19 @@ async fn run_knn(backend: &GpuBackend, ctx: &SessionContext, call: &str) -> KnnR
     let execution = attempt.sealed_native_execution_snapshot().expect("sealed kNN execution");
     KnnRun {
         neighbors,
+        ordinals,
         outcomes: execution
             .metrics
             .vector_index_cache_rows
             .iter()
             .map(|row| {
-                let outcome = match &row.bypass_reason {
+                let mut outcome = match &row.bypass_reason {
                     Some(reason) => format!("{}({reason})", row.outcome),
                     None => row.outcome.clone(),
                 };
+                if let (Some(shard), Some(count)) = (row.shard, row.shard_count) {
+                    outcome = format!("{outcome} #{shard}/{count}");
+                }
                 match (row.matching_rows, row.dataset_rows) {
                     (Some(matching), Some(dataset)) => format!("{outcome} {matching}/{dataset}"),
                     _ => outcome,
@@ -1578,7 +1589,7 @@ async fn run_knn(backend: &GpuBackend, ctx: &SessionContext, call: &str) -> KnnR
 }
 
 /// Writes `rows` distinct 8-dimensional points whose first coordinate starts at `offset`.
-fn write_index_vectors(path: &std::path::Path, rows: i64, offset: f32) {
+fn write_index_vectors(path: &std::path::Path, rows: i64, offset: f32, row_group_rows: usize) {
     let fields = std::iter::once(Field::new("id", DataType::Int64, false))
         .chain((0..8).map(|dim| Field::new(format!("d{dim}"), DataType::Float32, false)))
         .collect::<Vec<_>>();
@@ -1590,8 +1601,10 @@ fn write_index_vectors(path: &std::path::Path, rows: i64, offset: f32) {
             if dim == 0 { offset + scattered } else { scattered }
         }))) as ArrayRef
     }));
+    let properties = WriterProperties::builder().set_max_row_group_row_count(Some(row_group_rows)).build();
     let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("vector batch");
-    let mut writer = ArrowWriter::try_new(File::create(path).expect("create vectors"), schema, None).expect("writer");
+    let mut writer =
+        ArrowWriter::try_new(File::create(path).expect("create vectors"), schema, Some(properties)).expect("writer");
     writer.write(&batch).expect("write vectors");
     writer.close().expect("finish vectors");
 }
@@ -1602,7 +1615,7 @@ async fn repeated_index_searches_reuse_one_index_until_its_key_changes() {
     let backend = cuvs_test_backend(GpuExecutionMode::NativePreferred, 1024 * 1024 * 1024);
     let dir = tempfile::tempdir().expect("temporary Parquet directory");
     let path = dir.path().join("vectors.parquet");
-    write_index_vectors(&path, 2_048, 0.0);
+    write_index_vectors(&path, 2_048, 0.0, 4_096);
     // A new session for each file version, so that no listing cache outlives a rewrite.
     let session = || async {
         let ctx = cuvs_session(&backend);
@@ -1670,7 +1683,7 @@ async fn repeated_index_searches_reuse_one_index_until_its_key_changes() {
     }
 
     // Rewritten data has another key, and the old index no longer answers.
-    write_index_vectors(&path, 2_048, 100.0);
+    write_index_vectors(&path, 2_048, 100.0, 4_096);
     let ctx = session().await;
     let call = format!(
         "cuvs_cagra(dataset => (SELECT * FROM vectors), queries => (SELECT 1 AS id, {} ), k => 1,          metric => 'sqeuclidean', {cagra})",
@@ -1711,7 +1724,7 @@ async fn cached_searches_treat_a_large_k_and_nan_like_query_local_ones(
 ) {
     for (table, offset) in [("few", 0.0), ("few_nan", f32::NAN)] {
         let path = dir.join(format!("{table}.parquet"));
-        write_index_vectors(&path, 40, offset);
+        write_index_vectors(&path, 40, offset, 4_096);
         ctx.register_parquet(table, path.to_str().expect("UTF-8 path"), ParquetReadOptions::default())
             .await
             .expect("register few vectors");
@@ -1787,6 +1800,11 @@ fn item_coordinate(row: i64, dim: i64) -> f32 {
 /// Writes the items to two files of 16,384-row groups. `socks_offset` moves the
 /// vectors of the socks away from the others.
 fn write_items(dir: &std::path::Path, socks_offset: f32) {
+    write_items_file(dir, "a.parquet", 0..49_152, socks_offset);
+    write_items_file(dir, "b.parquet", 49_152..ITEM_ROWS, socks_offset);
+}
+
+fn write_items_file(dir: &std::path::Path, file: &str, rows: Range<i64>, socks_offset: f32) {
     let schema = Arc::new(Schema::new(
         [
             Field::new("id", DataType::Int64, false),
@@ -1798,24 +1816,22 @@ fn write_items(dir: &std::path::Path, socks_offset: f32) {
         .collect::<Vec<_>>(),
     ));
     let properties = WriterProperties::builder().set_max_row_group_row_count(Some(16_384)).build();
-    for (file, rows) in [("a.parquet", 0..49_152_i64), ("b.parquet", 49_152..ITEM_ROWS)] {
-        let mut columns: Vec<ArrayRef> = vec![
-            Arc::new(Int64Array::from_iter_values(rows.clone().map(item_id))),
-            Arc::new(rows.clone().map(item_category).collect::<StringArray>()),
-            Arc::new(rows.clone().map(|row| (row % 5 != 0).then_some(row * 37 % 1_000)).collect::<Int64Array>()),
-        ];
-        columns.extend((0..8_i64).map(|dim| {
-            Arc::new(Float32Array::from_iter_values(rows.clone().map(|row| {
-                let offset = if item_category(row) == Some("socks") { socks_offset } else { 0.0 };
-                offset + item_coordinate(row, dim)
-            }))) as ArrayRef
-        }));
-        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("item batch");
-        let file = File::create(dir.join(file)).expect("create items");
-        let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(properties.clone())).expect("writer");
-        writer.write(&batch).expect("write items");
-        writer.close().expect("finish items");
-    }
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from_iter_values(rows.clone().map(item_id))),
+        Arc::new(rows.clone().map(item_category).collect::<StringArray>()),
+        Arc::new(rows.clone().map(|row| (row % 5 != 0).then_some(row * 37 % 1_000)).collect::<Int64Array>()),
+    ];
+    columns.extend((0..8_i64).map(|dim| {
+        Arc::new(Float32Array::from_iter_values(rows.clone().map(|row| {
+            let offset = if item_category(row) == Some("socks") { socks_offset } else { 0.0 };
+            offset + item_coordinate(row, dim)
+        }))) as ArrayRef
+    }));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("item batch");
+    let file = File::create(dir.join(file)).expect("create items");
+    let mut writer = ArrowWriter::try_new(file, schema, Some(properties)).expect("writer");
+    writer.write(&batch).expect("write items");
+    writer.close().expect("finish items");
 }
 
 async fn register_items(ctx: &SessionContext, table: &str, dir: &std::path::Path) {
@@ -1974,7 +1990,7 @@ async fn a_new_backend_loads_the_stored_indexes_and_rebuilds_the_damaged_ones() 
     let store = tempfile::tempdir().expect("index directory");
     let dir = tempfile::tempdir().expect("temporary Parquet directory");
     let path = dir.path().join("vectors.parquet");
-    write_index_vectors(&path, 2_048, 0.0);
+    write_index_vectors(&path, 2_048, 0.0, 4_096);
     let calls = WIDE_SEARCHES.map(|(function, options)| {
         format!(
             "{function}(dataset => (SELECT * FROM vectors), queries => (SELECT * FROM vectors WHERE id < 1008), \
@@ -2032,11 +2048,332 @@ async fn a_new_backend_loads_the_stored_indexes_and_rebuilds_the_damaged_ones() 
     }
 }
 
+/// Elements of the item vectors in one row group.
+const ITEM_GROUP_ELEMENTS: u64 = 16_384 * 8;
+
+#[test]
+fn sharded_search_cases() {
+    // A failed case must not leave its limit to the next one.
+    fn run(case: impl Future<Output = ()>) {
+        set_vector_shard_element_limit_for_tests(None);
+        TestRuntimeBuilder::new_current_thread().enable_all().build().expect("case runtime").block_on(case);
+    }
+    testing::run_named_cases(&[
+        ("shards_return_the_neighbors_and_ordinals_of_one_search", || {
+            run(shards_return_the_neighbors_and_ordinals_of_one_search())
+        }),
+        ("a_filter_applies_to_each_shard_and_its_rule_to_the_whole_dataset", || {
+            run(a_filter_applies_to_each_shard_and_its_rule_to_the_whole_dataset())
+        }),
+        ("each_shard_is_stored_and_rebuilt_on_its_own", || run(each_shard_is_stored_and_rebuilt_on_its_own())),
+    ]);
+}
+
+/// `outcome` for every one of `count` shards.
+fn shard_outcomes(outcome: &str, count: usize, rows: &str) -> Vec<String> {
+    (0..count).map(|shard| format!("{outcome} #{shard}/{count}{rows}")).collect()
+}
+
+/// The part of `expected` that `run` found.
+fn recall(run: &KnnRun, expected: &KnnRun) -> f64 {
+    let found = |run: &KnnRun| run.neighbors.iter().map(|row| (row.0, row.1)).collect::<BTreeSet<_>>();
+    found(run).intersection(&found(expected)).count() as f64 / expected.neighbors.len() as f64
+}
+
+async fn shards_return_the_neighbors_and_ordinals_of_one_search() {
+    let backend = cuvs_test_backend(GpuExecutionMode::NativePreferred, 1024 * 1024 * 1024);
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    write_items(dir.path(), 0.0);
+    let ctx = cuvs_session(&backend);
+    register_items(&ctx, "items", dir.path()).await;
+    let relations = item_relations("items", "true");
+    let position_of = |run: &KnnRun| run.neighbors.iter().map(|(_, id, _)| (200_000 - id) as u64).collect::<Vec<_>>();
+
+    // Two of the eight row groups fit, so the second shard spans both files.
+    // Seven fit in the second round, which leaves a last shard without an index.
+    // Its exact distances then merge with those of the index.
+    for (groups, shards, indexed, metrics) in
+        [(2, 4, 4, ["sqeuclidean"].as_slice()), (7, 2, 1, ["cosine", "inner_product"].as_slice())]
+    {
+        for metric in metrics {
+            let call = |function: &str, k: usize, options: &str| {
+                format!("{function}({relations}, k => {k}, metric => '{metric}'{options})")
+            };
+            for k in [10, 40_000] {
+                let brute_force = call("cuvs_brute_force_knn", k, "");
+                set_vector_shard_element_limit_for_tests(None);
+                let whole = run_knn(&backend, &ctx, &brute_force).await;
+                set_vector_shard_element_limit_for_tests(Some(groups * ITEM_GROUP_ELEMENTS + 1));
+                let sharded = run_knn(&backend, &ctx, &brute_force).await;
+                assert_eq!(whole.neighbors.len(), 10 * k);
+                assert_same_distances(&sharded.neighbors, &whole.neighbors, &brute_force);
+                assert_eq!(sharded.ordinals, position_of(&sharded), "{brute_force}");
+                assert!(sharded.outcomes.is_empty(), "{:?}", sharded.outcomes);
+            }
+            // 500 queries, so that the recall of one index varies little.
+            let call = |function: &str, k: usize, options: &str| {
+                call(function, k, options).replace("id > 199990", "id > 199500")
+            };
+            let exact = run_knn(&backend, &ctx, &call("cuvs_brute_force_knn", 10, "")).await;
+            for (function, options) in WIDE_SEARCHES {
+                let call = call(function, 10, &format!(", {options}"));
+                set_vector_shard_element_limit_for_tests(None);
+                let whole = run_knn(&backend, &ctx, &call).await;
+                set_vector_shard_element_limit_for_tests(Some(groups * ITEM_GROUP_ELEMENTS + 1));
+                for outcome in ["built", "hit"] {
+                    let run = run_knn(&backend, &ctx, &call).await;
+                    let mut expected = shard_outcomes(outcome, shards, "");
+                    for (shard, row) in expected.iter_mut().enumerate().skip(indexed) {
+                        *row = format!("bypass(small_shard) #{shard}/{shards}");
+                    }
+                    expected.sort();
+                    assert_eq!(run.outcomes, expected, "{call}");
+                    assert_eq!(run.neighbors.len(), 5_000, "{call}");
+                    assert_eq!(run.ordinals, position_of(&run), "{call}");
+                    let (sharded, whole) = (recall(&run, &exact), recall(&whole, &exact));
+                    // The codebooks of two IVF-PQ shards round distances differently.
+                    let margin = if function == "cuvs_ivf_pq" { 0.04 } else { 0.0 };
+                    assert!(sharded + margin >= whole, "{call}: recall {sharded} below {whole}");
+                }
+            }
+        }
+    }
+
+    // The same call with a result that leaves the GPU, and its plan.
+    let call = format!("cuvs_ivf_flat({relations}, k => 10, metric => 'sqeuclidean', n_lists => 8, n_probes => 8)");
+    let hosted = format!("(SELECT *, md5(CAST(neighbor_id AS VARCHAR)) AS digest FROM {call})");
+    set_vector_shard_element_limit_for_tests(Some(2 * ITEM_GROUP_ELEMENTS));
+    let native = run_knn(&backend, &ctx, &call).await;
+    assert_eq!(run_knn(&backend, &ctx, &hosted).await.neighbors, native.neighbors);
+    let plan = plan_sql(&ctx, &format!("SELECT * FROM {call}")).await;
+    let rendered = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(rendered.contains("index_cache=eligible, dataset_shards=4"), "{rendered}");
+    let no_queries = call.replace("id > 199990", "id > 200000");
+    assert!(run_knn(&backend, &ctx, &no_queries).await.neighbors.is_empty());
+
+    // Shards of a union can read one of its tables only.
+    let far = tempfile::tempdir().expect("temporary Parquet directory");
+    write_items(far.path(), 4.0);
+    register_items(&ctx, "far_items", far.path()).await;
+    let union =
+        call.replace("cuvs_ivf_flat", "cuvs_brute_force_knn").replace(", n_lists => 8, n_probes => 8", "").replace(
+            "FROM items WHERE true",
+            "FROM items UNION ALL SELECT id, d0, d1, d2, d3, d4, d5, d6, d7 FROM far_items",
+        );
+    let sharded = run_knn(&backend, &ctx, &union).await;
+    set_vector_shard_element_limit_for_tests(None);
+    let whole = run_knn(&backend, &ctx, &union).await;
+    // Both tables hold most items, so an id does not name a neighbor.
+    let distances = |run: &KnnRun| run.neighbors.iter().map(|row| (row.0, row.2)).collect::<Vec<_>>();
+    assert_eq!(sharded.neighbors.len(), 100);
+    assert!(
+        distances(&sharded)
+            .iter()
+            .zip(distances(&whole))
+            .all(|(left, right)| { left.0 == right.0 && (left.1 - right.1).abs() < 1e-5 }),
+        "{:?} {:?}",
+        sharded.neighbors,
+        whole.neighbors
+    );
+    assert!(sharded.ordinals.iter().any(|ordinal| *ordinal >= ITEM_ROWS as u64));
+    for ((_, id, _), ordinal) in sharded.neighbors.iter().zip(&sharded.ordinals) {
+        assert_eq!(item_id(*ordinal as i64 % ITEM_ROWS), *id, "{ordinal}");
+    }
+
+    // A shard and the whole dataset have fewer rows than `k`.
+    let few = dir.path().join("few.parquet");
+    write_index_vectors(&few, 40, 0.0, 16);
+    ctx.register_parquet("few", few.to_str().expect("UTF-8 path"), ParquetReadOptions::default())
+        .await
+        .expect("register few vectors");
+    let few = |function: &str, options: &str| {
+        format!(
+            "{function}(dataset => (SELECT * FROM few), queries => (SELECT * FROM few WHERE id < 1002), k => 60, \
+                 metric => 'sqeuclidean'{options})"
+        )
+    };
+    let whole = run_knn(&backend, &ctx, &few("cuvs_brute_force_knn", "")).await;
+    assert_eq!(whole.neighbors.len(), 80);
+    set_vector_shard_element_limit_for_tests(Some(16 * 8));
+    for (function, options) in [("cuvs_brute_force_knn", ""), ("cuvs_cagra", ""), ("cuvs_ivf_pq", ", n_lists => 30")] {
+        let run = run_knn(&backend, &ctx, &few(function, options)).await;
+        assert_same_distances(&run.neighbors, &whole.neighbors, function);
+        assert_eq!(run.ordinals, whole.ordinals, "{function}");
+    }
+    // The lists of a call are checked against all rows, as in a single search.
+    let attempt = backend.begin_attempt(AttemptOptions::default()).expect("begin kNN attempt");
+    let too_many_lists = format!("SELECT * FROM {}", few("cuvs_ivf_flat", ", n_lists => 41"));
+    let plan = attempt.plan_sql(&ctx, &too_many_lists).await.expect("plan kNN");
+    let error = attempt
+        .execute_physical_plan(plan, &ctx)
+        .expect("execute kNN")
+        .try_collect::<Vec<_>>()
+        .await
+        .expect_err("41 lists for 40 rows");
+    assert!(error.to_string().contains("n_lists must not exceed the evaluated dataset row count"), "{error}");
+    drop(attempt);
+    close_cuvs_test_backend(backend, ctx);
+}
+
+async fn a_filter_applies_to_each_shard_and_its_rule_to_the_whole_dataset() {
+    let backend = cuvs_test_backend(GpuExecutionMode::NativePreferred, 1024 * 1024 * 1024);
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    write_items(dir.path(), 0.0);
+    let ctx = cuvs_session(&backend);
+    register_items(&ctx, "items", dir.path()).await;
+    let shoes = |row: i64| item_category(row) == Some("shoes");
+    // The rows of the second case are all in the first of the four shards.
+    let cases: [(&str, RowPredicate<'_>, &str); 3] = [
+        ("category = 'shoes'", &shoes, "built"),
+        ("id > 170000", &|row| item_id(row) > 170_000, "hit"),
+        ("category = 'rare'", &|row| item_category(row) == Some("rare"), "exact"),
+    ];
+    for (function, options) in WIDE_SEARCHES {
+        for (predicate, matches, outcome) in &cases {
+            let kept = (0..ITEM_ROWS).filter(|row| matches(*row)).map(item_id).collect::<Vec<_>>();
+            let relations = item_relations("items", predicate);
+            let call = |function: &str, options: &str| {
+                format!("{function}({relations}, k => 5, metric => 'sqeuclidean'{options})")
+            };
+            set_vector_shard_element_limit_for_tests(None);
+            let exact = run_knn(&backend, &ctx, &call("cuvs_brute_force_knn", "")).await;
+            set_vector_shard_element_limit_for_tests(Some(2 * ITEM_GROUP_ELEMENTS));
+            let run = run_knn(&backend, &ctx, &call(function, &format!(", {options}"))).await;
+            let context = format!("{function} {predicate}: {:?}", run.outcomes);
+            let rows = format!(" {}/{ITEM_ROWS}", kept.len());
+            let expected = match *outcome {
+                "exact" => vec![format!("bypass(selective_filter){rows}")],
+                outcome => shard_outcomes(outcome, 4, &rows),
+            };
+            assert_eq!(run.outcomes, expected, "{context}");
+            assert_eq!(run.neighbors.len(), 10 * kept.len().min(5), "{context}");
+            // A filtered search numbers the rows that pass the filter.
+            for ((_, id, _), ordinal) in run.neighbors.iter().zip(&run.ordinals) {
+                assert_eq!(kept.get(*ordinal as usize), Some(id), "{context}");
+            }
+            assert!(recall(&run, &exact) >= if function == "cuvs_ivf_pq" { 0.8 } else { 0.98 }, "{context}");
+        }
+    }
+
+    // The search of the four indexes misses kept rows, so an exact one follows.
+    let far = tempfile::tempdir().expect("temporary Parquet directory");
+    write_items(far.path(), 4.0);
+    register_items(&ctx, "far_items", far.path()).await;
+    let relations = item_relations("far_items", "category = 'socks'");
+    let call = format!("cuvs_ivf_flat({relations}, k => 5, metric => 'sqeuclidean', n_lists => 4, n_probes => 1)");
+    let run = run_knn(&backend, &ctx, &call).await;
+    let mut expected = shard_outcomes("built", 4, " 32768/131072");
+    expected.push("bypass(incomplete_search) 32768/131072".to_string());
+    assert_eq!(run.outcomes, expected);
+    let brute_force = format!("cuvs_brute_force_knn({relations}, k => 5, metric => 'sqeuclidean')");
+    assert_same_distances(&run.neighbors, &run_knn(&backend, &ctx, &brute_force).await.neighbors, &call);
+    close_cuvs_test_backend(backend, ctx);
+}
+
+/// Without a cache, the shards split the rows of the filtered relation.
+// This backend has another device limit, which one process installs once.
+#[tokio::test]
+async fn shards_of_a_filtered_relation_number_the_kept_rows() {
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    write_items(dir.path(), 0.0);
+    set_vector_shard_element_limit_for_tests(Some(2 * ITEM_GROUP_ELEMENTS));
+    let (backend, ctx) = cuvs_bounded_context();
+    register_items(&ctx, "items", dir.path()).await;
+    let relations = item_relations("items", "category = 'rare'");
+    for function in ["cuvs_brute_force_knn", "cuvs_cagra"] {
+        let run = run_knn(&backend, &ctx, &format!("{function}({relations}, k => 5, metric => 'sqeuclidean')")).await;
+        let expected: &[&str] = if function == "cuvs_cagra" { &["bypass(cache_disabled)"] } else { &[] };
+        assert_eq!(run.outcomes, expected);
+        for query in run.neighbors.chunks(3).zip(run.ordinals.chunks(3)) {
+            let mut rows = query.0.iter().map(|(_, id, _)| *id).zip(query.1.iter().copied()).collect::<Vec<_>>();
+            rows.sort_by_key(|(_, ordinal)| *ordinal);
+            assert_eq!(rows, [(item_id(17), 0), (item_id(1_900), 1), (item_id(4_000), 2)], "{function}");
+        }
+        assert_eq!(run.neighbors.len(), 30, "{function}");
+    }
+    close_cuvs_test_backend(backend, ctx);
+}
+
+async fn each_shard_is_stored_and_rebuilt_on_its_own() {
+    let store = tempfile::tempdir().expect("index directory");
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    write_items(dir.path(), 0.0);
+    let (function, options) = WIDE_SEARCHES[0];
+    let call = format!("{function}({}, k => 5, metric => 'sqeuclidean', {options})", item_relations("items", "true"));
+    set_vector_shard_element_limit_for_tests(Some(2 * ITEM_GROUP_ELEMENTS));
+    let run = async || {
+        let backend = cuvs_backend_builder(GpuExecutionMode::NativePreferred, 1024 * 1024 * 1024)
+            .with_vector_index_store(VectorIndexStoreConfig::new(store.path()))
+            .build()
+            .expect("cuVS SQL tests require a backend-owned GPU");
+        let ctx = cuvs_session(&backend);
+        register_items(&ctx, "items", dir.path()).await;
+        let run = run_knn(&backend, &ctx, &call).await;
+        // Closing the backend finishes the writes, which wait for the disk.
+        close_cuvs_test_backend_within(backend, ctx, Duration::from_secs(120));
+        run
+    };
+    let built = run().await;
+    assert_eq!(built.outcomes, shard_outcomes("built", 4, ""));
+    let entries = std::fs::read_dir(store.path())
+        .expect("index directory")
+        .map(|entry| entry.expect("index entry").path())
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 4);
+    let loaded = run().await;
+    assert_eq!(loaded.outcomes, shard_outcomes("loaded", 4, ""));
+    assert_eq!(loaded.neighbors, built.neighbors);
+
+    std::fs::remove_dir_all(&entries[0]).expect("remove one stored index");
+    let partly = run().await;
+    let count = |outcome: &str| partly.outcomes.iter().filter(|row| row.starts_with(outcome)).count();
+    assert_eq!((count("built"), count("loaded")), (1, 3), "{:?}", partly.outcomes);
+    assert_same_distances(&partly.neighbors, &built.neighbors, &call);
+
+    // Only the first shard has no row of the second file.
+    write_items_file(dir.path(), "b.parquet", 49_152..ITEM_ROWS, 0.0);
+    let rewritten = run().await;
+    assert_eq!(rewritten.outcomes, ["built #1/4", "built #2/4", "built #3/4", "loaded #0/4"]);
+}
+
+/// The cache keeps the shards that fit, and every query finds them there.
+// The cache share sets the device limit, which one process installs once. The
+// Parquet column cache shares it, so the share leaves room for the columns that
+// a query reads beside the shards that fit.
+#[tokio::test]
+async fn shards_above_the_cache_share_leave_the_others_in_the_cache() {
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    write_items(dir.path(), 0.0);
+    let (function, options) = WIDE_SEARCHES[0];
+    let relations = item_relations("items", "true");
+    let call = format!("{function}({relations}, k => 5, metric => 'sqeuclidean', {options})");
+    set_vector_shard_element_limit_for_tests(Some(2 * ITEM_GROUP_ELEMENTS));
+    let backend = cuvs_test_backend(GpuExecutionMode::NativePreferred, 7 * 1024 * 1024);
+    let ctx = cuvs_session(&backend);
+    register_items(&ctx, "items", dir.path()).await;
+    let exact =
+        run_knn(&backend, &ctx, &format!("cuvs_brute_force_knn({relations}, k => 5, metric => 'sqeuclidean')")).await;
+    let first = run_knn(&backend, &ctx, &call).await;
+    assert_same_distances(&first.neighbors, &exact.neighbors, &call);
+    let mut previous = Vec::new();
+    for _ in 0..3 {
+        let run = run_knn(&backend, &ctx, &call).await;
+        assert_same_distances(&run.neighbors, &exact.neighbors, &call);
+        previous.push(run.outcomes);
+    }
+    eprintln!("{:?} {previous:?}", first.outcomes);
+    let count = |outcome: &str| previous[2].iter().filter(|row| row.starts_with(outcome)).count();
+    assert!(count("hit") > 0 && count("bypass(cache_share_in_use)") > 0, "{previous:?}");
+    assert_eq!(count("hit") + count("bypass(cache_share_in_use)"), 4, "{previous:?}");
+    assert_eq!(previous[1], previous[2]);
+    close_cuvs_test_backend(backend, ctx);
+}
+
 async fn a_disabled_cache_is_reported_and_keeps_the_query_local_index() {
     let (backend, ctx) = cuvs_bounded_context();
     let dir = tempfile::tempdir().expect("temporary Parquet directory");
     let path = dir.path().join("vectors.parquet");
-    write_index_vectors(&path, 512, 0.0);
+    write_index_vectors(&path, 512, 0.0, 4_096);
     ctx.register_parquet("vectors", path.to_str().expect("UTF-8 path"), ParquetReadOptions::default())
         .await
         .expect("register vectors");

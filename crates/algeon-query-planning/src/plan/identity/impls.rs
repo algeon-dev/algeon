@@ -564,6 +564,7 @@ stable_hash_fields! {
         graph_simple_directed_edge_topology,
         row_group_null_counts,
         bloom_filter_bytes,
+        list_elements,
         reader_decimal_types,
         partition_values,
         excluded_rows,

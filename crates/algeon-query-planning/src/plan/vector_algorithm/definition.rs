@@ -638,6 +638,8 @@ impl CuvsOperation {
     }
 }
 
+const LARGE_DATASET: &str = "A dataset of more than 2147483647 elements (rows times dimensions) is searched in shards of whole Parquet row groups, and the neighbors of all shards are merged. It must be read from Parquet or Iceberg tables with column selections, filters and UNION ALL only.";
+
 const INDEX_REUSE: &str = "Later queries reuse the index when the dataset reads whole Parquet files, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). A dataset with a WHERE clause then searches the index of the whole table. Otherwise each execution builds and frees its own index.";
 
 /// Supported cuVS operations in their canonical catalog order.
@@ -661,6 +663,7 @@ FROM cuvs_brute_force_knn(
   metric => 'sqeuclidean'
 );"#,
         limitations: &[
+            LARGE_DATASET,
             "Builds an exact query-local index over the evaluated dataset relation; it does not persist an ANN index or replace a vector database.",
             "A dataset with fewer than k rows returns one row per dataset row for each query, and an empty dataset returns no rows. An empty query relation may return an empty result with the stable schema.",
             "Dataset and query vector dimensions must match after both relation children are evaluated.",
@@ -690,6 +693,7 @@ FROM cuvs_ivf_flat(
 ORDER BY query_ordinal, rank;"#,
         limitations: &[
             INDEX_REUSE,
+            LARGE_DATASET,
             "Results are approximate unless all lists are probed. Fewer than k neighbors may be returned for a query; missing (query, rank) rows are omitted and valid ranks remain contiguous.",
             "An empty dataset returns no rows. Otherwise n_lists must not exceed the dataset row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
             "Dataset and query dimensions and element types must match. Cosine requires at least two dimensions.",
@@ -720,6 +724,7 @@ FROM cuvs_ivf_pq(
 ORDER BY query_ordinal, rank;"#,
         limitations: &[
             INDEX_REUSE,
+            LARGE_DATASET,
             "Product quantization is lossy even when all lists are probed. Missing neighbors are omitted and valid ranks remain contiguous.",
             "An empty dataset returns no rows. Otherwise n_lists must not exceed the dataset row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
             "Dataset and query dimensions and element types must match. Cosine requires at least two dimensions. Nonzero pq_dim * pq_bits must be divisible by 8; dimensions are padded when needed.",
@@ -750,6 +755,7 @@ FROM cuvs_cagra(
 ORDER BY query_ordinal, rank;"#,
         limitations: &[
             INDEX_REUSE,
+            LARGE_DATASET,
             "Approximate search may return fewer than k neighbors; missing (query, rank) rows are omitted and valid ranks remain contiguous.",
             "An empty dataset returns no rows. Otherwise intermediate_graph_degree must be less than the dataset row count, and graph_degree must be less than intermediate_graph_degree. k above the dataset row count searches for one neighbor per dataset row.",
             "k must not exceed itopk_size. single_cta requires itopk_size no greater than 1024. cosine cannot use nn_descent.",

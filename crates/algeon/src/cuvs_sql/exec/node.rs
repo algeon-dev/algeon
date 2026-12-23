@@ -23,7 +23,7 @@ use crate::{
         child_inputs::NativeChildBinding,
         relation_function::{
             RelationFunctionExec, RelationFunctionMessages, RelationFunctionOperations, RelationFunctionSpec,
-            RelationFunctionText, ResidentIndexCall,
+            RelationFunctionText, ResidentIndexCall, SplittableSearch,
         },
     },
 };
@@ -125,6 +125,16 @@ impl RelationFunctionSpec for CuvsRelationFunctionSpec {
         output_schema: &SchemaRef,
     ) -> Option<ResidentIndexCall> {
         resident_index_call(self.options.params(), inputs, output_schema)
+    }
+    fn splittable_search(&self) -> Option<SplittableSearch> {
+        let params = self.options.params();
+        let (dataset, _k, _metric) = params.neighbor_search()?;
+        // The dataset without its predicates is the first derived relation.
+        let derived = self.row_filter.then(|| self.binding_count());
+        Some(SplittableSearch {
+            params: params.clone(),
+            dataset_inputs: [dataset.input].into_iter().chain(derived).collect(),
+        })
     }
     fn feature_available(&self) -> bool {
         cfg!(feature = "cuvs")

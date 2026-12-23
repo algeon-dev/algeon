@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use algeon::{cuml_sql::CumlModelStoreConfig, server::ServerOtlpConfig};
 use arrow::array::{Float32Array, UInt64Array};
 use opentelemetry_proto::tonic::metrics::v1::{Metric, metric};
+use query_engine::exec::set_vector_after_index_build_hook_for_tests;
 
 use super::{
     metrics_export::{Collector, series, sums},
-    support::write_points_parquet,
+    support::{INDEX_BUILD_HELD, hold_second_index_build, split_points_by_row_group, write_points_parquet},
     *,
 };
 
@@ -105,7 +106,7 @@ async fn failed_status(client: &mut FlightSqlServiceClient<Channel>, sql: &str) 
 async fn exported_function_metrics_count_calls_outcomes_and_cache_lookups() {
     let collector = Collector::default();
     let dir = FlightSqlTempfileBuilder::new().prefix("algeon-function-metrics-").tempdir().unwrap();
-    write_points_parquet(&dir.path().join("points.parquet"));
+    write_points_parquet(&dir.path().join("points.parquet"), 512);
     write_update_edges_parquet(&dir.path().join("edges.parquet"));
     let model = "xgb_binary_logistic.json";
     std::fs::copy(
@@ -264,7 +265,10 @@ async fn exported_lookups_follow_the_rows_of_filtered_and_stored_index_searches(
     let toml = format!("{CACHED_DEVICE}\n[vector_indexes]\ndirectory = {:?}\n", dir.path().join("indexes"));
     let rerun = sock_search("category = 'socks'");
     let entry = |outcome: &str, reason: &str, matching: u64| {
-        format!("outcome={outcome},bypass_reason={reason},matching_rows={matching},dataset_rows=100000")
+        format!(
+            "outcome={outcome},bypass_reason={reason},shard=none,shard_count=none,\
+             matching_rows={matching},dataset_rows=100000"
+        )
     };
 
     let collector = Collector::default();
@@ -313,4 +317,98 @@ async fn exported_lookups_follow_the_rows_of_filtered_and_stored_index_searches(
     let metrics = collector.last_metrics();
     assert_eq!(sums(&metrics, "algeon.gpu.cache.lookups"), lookups(0, 1, 0, 1));
     assert_eq!(sums(&metrics, "algeon.gpu.function.rows")["cuvs_ivf_flat input"], 3 + 100_000 + 25_000);
+}
+
+/// A search for the two nearest points of three points of `table`.
+fn point_search(table: &str) -> String {
+    format!(
+        "SELECT neighbor_id FROM cuvs_cagra(dataset => (SELECT * FROM {table}), \
+         queries => (SELECT * FROM {table} WHERE id < 3), k => 2, metric => 'sqeuclidean')"
+    )
+}
+
+/// One `vector_index_cache_rows` entry of a two-shard search.
+fn shard_entry(outcome: &str, reason: &str, shard: u64) -> String {
+    format!("outcome={outcome},bypass_reason={reason},shard={shard},shard_count=2,matching_rows=none,dataset_rows=none")
+}
+
+/// Each row group is one shard. A shard of 20,000 rows or fewer is searched
+/// without an index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_search_over_shards_counts_one_call_and_a_lookup_per_shard() {
+    let dir = FlightSqlTempfileBuilder::new().prefix("algeon-shard-metrics-").tempdir().unwrap();
+    write_points_parquet(&dir.path().join("big.parquet"), 60_000);
+    write_points_parquet(&dir.path().join("tail.parquet"), 40_000);
+    split_points_by_row_group();
+    let collector = Collector::default();
+    let mut server = ExportingServer::start(dir.path(), CACHED_DEVICE, &["big", "tail"], &collector).await;
+    for (correlation_id, table) in [("build", "big"), ("hit", "big"), ("tail", "tail")] {
+        server.client.set_header("x-algeon-correlation-id", correlation_id);
+        execute_batches(&mut server.client, &point_search(table)).await;
+    }
+    server.client.set_header("x-algeon-correlation-id", "failing-input");
+    failed_status(
+        &mut server.client,
+        "SELECT neighbor_id FROM cuvs_cagra(dataset => (SELECT * FROM big), \
+         queries => (SELECT id / (id - id) AS id, d0, d1 FROM big), k => 2, metric => 'sqeuclidean')",
+    )
+    .await;
+
+    let call = server.execution_stat("build", "gpu_function_rows").await;
+    assert!(call.ends_with(",input_rows=60003,output_rows=6") && !call.contains('|'), "{call}");
+    assert_eq!(
+        server.execution_stat("build", "vector_index_cache_rows").await,
+        format!("{}|{}", shard_entry("built", "none", 0), shard_entry("built", "none", 1))
+    );
+    assert_eq!(
+        server.execution_stat("tail", "vector_index_cache_rows").await,
+        format!("{}|{}", shard_entry("built", "none", 0), shard_entry("bypass", "small_shard", 1))
+    );
+    server.stop().await;
+    let metrics = collector.last_metrics();
+
+    let calls = BTreeMap::from([("cuvs_cagra cancelled none".to_string(), 0), ("cuvs_cagra ok none".to_string(), 3)]);
+    assert_eq!(sums(&metrics, "algeon.gpu.function.calls"), calls);
+    assert_eq!(duration_counts(&metrics)["cuvs_cagra ok"], 3);
+    let rows = sums(&metrics, "algeon.gpu.function.rows");
+    // The queries and every shard of a build; the queries alone on a hit.
+    assert_eq!(rows["cuvs_cagra input"], (3 + 60_000) + 3 + (3 + 40_000));
+    assert_eq!(rows["cuvs_cagra output"], 3 * 6);
+    let lookups = [("hit", 2), ("loaded", 0), ("built", 3), ("bypass", 1)]
+        .map(|(outcome, count)| (format!("cuvs_cagra vector_index {outcome}"), count));
+    assert_eq!(sums(&metrics, "algeon.gpu.cache.lookups"), lookups.into_iter().collect());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_search_keeps_the_lookups_of_the_shards_that_it_searched() {
+    let dir = FlightSqlTempfileBuilder::new().prefix("algeon-cancelled-shard-").tempdir().unwrap();
+    write_points_parquet(&dir.path().join("big.parquet"), 60_000);
+    split_points_by_row_group();
+    let collector = Collector::default();
+    let mut server = ExportingServer::start(dir.path(), CACHED_DEVICE, &["big"], &collector).await;
+    set_vector_after_index_build_hook_for_tests(Some(hold_second_index_build));
+
+    let info = server.client.execute(point_search("big"), None).await.unwrap();
+    let ticket = info.endpoint.first().and_then(|endpoint| endpoint.ticket.clone()).unwrap();
+    let mut reader = server.client.clone();
+    let result = tokio::spawn(async move { reader.do_get(ticket).await?.try_collect::<Vec<_>>().await });
+    timeout(Duration::from_secs(60), async {
+        while !INDEX_BUILD_HELD.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the second shard starts its index build");
+    cancel_query_raw(&mut server.client, &info).await;
+    assert!(result.await.unwrap().is_err(), "the cancelled search returns no result");
+
+    server.stop().await;
+    let metrics = collector.last_metrics();
+    let calls = BTreeMap::from([("cuvs_cagra cancelled none".to_string(), 1), ("cuvs_cagra ok none".to_string(), 0)]);
+    assert_eq!(sums(&metrics, "algeon.gpu.function.calls"), calls);
+    assert_eq!(duration_counts(&metrics)["cuvs_cagra cancelled"], 1);
+    let lookups = [("hit", 0), ("loaded", 0), ("built", 1), ("bypass", 0)]
+        .map(|(outcome, count)| (format!("cuvs_cagra vector_index {outcome}"), count));
+    assert_eq!(sums(&metrics, "algeon.gpu.cache.lookups"), lookups.into_iter().collect());
+    assert_eq!(sums(&metrics, "algeon.gpu.function.rows")["cuvs_cagra input"], 3 + 60_000);
 }

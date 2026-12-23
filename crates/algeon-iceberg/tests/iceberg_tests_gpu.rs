@@ -32,6 +32,7 @@ use datafusion::{
 };
 use futures::TryStreamExt;
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+use query_engine::exec::set_vector_shard_element_limit_for_tests;
 use query_runtime::observability::{
     AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptDisposition, AttemptOutcome,
 };
@@ -623,6 +624,7 @@ async fn vector_index_reuse_follows_the_snapshot_files_and_deletes() {
     };
     let table = warehouse.create_table("vectors", schema, None, HashMap::new()).await;
     let grid = write("grid.parquet", (0..32_768).collect(), (0..32_768_u16).map(f32::from).collect());
+    let grid_path = grid.file_path().to_string();
     let table = warehouse.append(&table, vec![grid]).await;
 
     let profile = GpuDeviceProfile::new(0).with_cache_cap_bytes(512 * 1024 * 1024);
@@ -666,6 +668,14 @@ async fn vector_index_reuse_follows_the_snapshot_files_and_deletes() {
     assert_eq!(nearest("vectors_deleted").await, (10, "built".to_string()), "a delete keeps the data files");
     assert_eq!(nearest("vectors_deleted").await, (10, "hit".to_string()));
     assert_eq!(nearest("vectors").await, (1_000_000, "hit".to_string()));
+    // Each data file is one shard. A search fails when a shard does not have
+    // the rows that its footer and deletes leave.
+    let deletes = warehouse.write_position_deletes("grid-deletes.parquet", &[(&grid_path, 10), (&grid_path, 4_000)]);
+    warehouse.commit_deletes(&table, "vectors_split", vec![deletes]).await;
+    set_vector_shard_element_limit_for_tests(Some(32_768 * 2));
+    assert_eq!(nearest("vectors_split").await, (1_000_000, "built,small_shard".to_string()));
+    assert_eq!(nearest("vectors_split WHERE id < 1000000").await, (11, "small_shard,hit".to_string()));
+    set_vector_shard_element_limit_for_tests(None);
     // The predicate is evaluated over the undeleted rows of the same snapshot.
     assert_eq!(nearest("vectors WHERE id < 1000000").await, (10, "hit".to_string()));
     assert_eq!(nearest("vectors_deleted WHERE id <> 10").await, (11, "hit".to_string()));

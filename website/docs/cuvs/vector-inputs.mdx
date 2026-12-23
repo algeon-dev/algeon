@@ -98,4 +98,9 @@ Scalar checks do not require evaluated rows: IVF search requires
 `nn_descent`, and `single_cta` requires `itopk_size <= 1024`. A nonzero IVF-PQ
 `pq_dim * pq_bits` must be divisible by 8.
 
+A kNN dataset can have more elements than
+[one GPU matrix holds](../design/gpu-table-functions.mdx#dataset-shards). The
+queries, and the inputs of the other functions, are limited to 2,147,483,647
+elements (rows × dimensions).
+
 Keep the result within the [query memory limit](../integration/memory-and-concurrency.mdx).

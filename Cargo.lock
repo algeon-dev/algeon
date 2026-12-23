@@ -215,6 +215,7 @@ dependencies = [
  "algeon",
  "algeon-build-support",
  "algeon-cudf-sys",
+ "algeon-query-engine",
  "algeon-query-runtime",
  "arrow",
  "async-trait",

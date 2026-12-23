@@ -1,10 +1,10 @@
-#[cfg(not(feature = "cuvs"))]
-use query_planning::plan::PlanNode;
 #[cfg(feature = "cuvs")]
-use query_planning::plan::PlanNode;
+use std::mem::take;
+
 use query_planning::{
     error::Result,
     pipeline::{PipelineTask, ResidentResourceId},
+    plan::PlanNode,
 };
 
 use super::{CompiledGpuResource, CompiledGpuTaskExecutor, CompiledPipelineState};
@@ -54,7 +54,7 @@ impl CompiledGpuTaskExecutor<'_> {
                 node_id,
                 vector,
                 &inputs,
-                self.vector_index.take(),
+                take(&mut self.vector_search),
                 self.execution.metrics(),
             )
             .map_err(|error| attach_task_facts(error, task, node_id))?;

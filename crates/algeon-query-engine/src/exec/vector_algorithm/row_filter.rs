@@ -15,17 +15,19 @@ use query_runtime::metrics::VectorRowFilterCounts;
 
 use super::enabled::{EXECUTE_OPERATION, NATIVE_OPERATION};
 use crate::exec::{
-    ExecutionContext, GpuDataFrame, NodeId, QueryError, QueryErrorCode, Result, cudf_interop_query_error,
-    cudf_query_error, cuvs_query_error,
+    ExecutionContext, GpuDataFrame, NodeId, QueryError, QueryErrorCode, Result, VectorSearchShard,
+    cudf_interop_query_error, cudf_query_error, cuvs_query_error,
     dense_relation::{DenseRelationInputs, VECTOR_OPERATIONS, relation_input_for},
 };
 
 const ROW_FILTER_OPERATION: &str = "query_engine.vector_algorithm.row_filter";
 
-/// The dataset rows that a search may return.
+/// The rows of the dataset, or of one shard of it, that a search may return.
 pub(super) struct KeptRows {
     /// One for a kept row, null for any other row.
     kept: Series,
+    /// Kept rows of the dataset before the shard.
+    preceding: u64,
 }
 
 impl KeptRows {
@@ -49,7 +51,7 @@ impl KeptRows {
             .map_err(|error| {
                 cudf_query_error(ROW_FILTER_OPERATION, "failed to evaluate the kept dataset rows", error)
             })?;
-        Ok(Self { kept })
+        Ok(Self { kept, preceding: 0 })
     }
 
     pub(super) fn rows(&self) -> usize {
@@ -60,23 +62,58 @@ impl KeptRows {
         self.kept.len() - self.kept.null_count()
     }
 
+    /// Kept rows of the dataset before the shard, which is the ordinal of the
+    /// first kept row in it.
+    pub(super) fn preceding(&self) -> u64 {
+        self.preceding
+    }
+
     pub(super) fn counts(&self) -> VectorRowFilterCounts {
         VectorRowFilterCounts { matching_rows: self.count() as u64, dataset_rows: self.rows() as u64 }
     }
 
-    /// The filter must decide every row of the dataset that `rows` counts.
-    pub(super) fn require_rows(&self, rows: usize) -> Result<()> {
-        if self.rows() != rows {
+    /// The filter must decide every row of the searched dataset, whose shard
+    /// has `rows` rows.
+    pub(super) fn require_rows(&self, shard: Option<VectorSearchShard>, rows: usize) -> Result<()> {
+        let end = shard.map_or(0, |shard| shard.first_row) + rows as u64;
+        let is_last = shard.is_none_or(|shard| shard.position.index + 1 == shard.position.count);
+        let filter_rows = self.rows() as u64;
+        if end > filter_rows || (is_last && end != filter_rows) {
             return Err(QueryError::new(
                 QueryErrorCode::InternalInvariantViolation,
                 EXECUTE_OPERATION,
                 "a row filter does not have one row per dataset row",
             )
-            .with_fact("filter_rows", self.rows())
-            .with_fact("dataset_rows", rows)
+            .with_fact("filter_rows", filter_rows)
+            .with_fact("dataset_rows", end)
             .with_fact("reason", "row_filter_row_count_mismatch"));
         }
         Ok(())
+    }
+
+    /// The rows of the filter that decide the `rows` rows of `shard`. Without a
+    /// shard, those are all rows.
+    pub(super) fn of_shard(
+        &self,
+        context: &ExecutionContext,
+        shard: Option<VectorSearchShard>,
+        rows: usize,
+    ) -> Result<Self> {
+        self.require_rows(shard, rows)?;
+        let Some(shard) = shard else {
+            return Ok(Self { kept: self.kept.clone(), preceding: 0 });
+        };
+        let runtime = context.runtime()?;
+        let slice = |first: usize, rows: usize| {
+            self.kept
+                .on(runtime.exec())
+                .slice(first, rows)
+                .map_err(|error| cudf_query_error(ROW_FILTER_OPERATION, "failed to slice the kept dataset rows", error))
+        };
+        // The check above bounds the first row by the length of a cuDF column.
+        let first_row = shard.first_row as usize;
+        let before = slice(0, first_row)?;
+        Ok(Self { kept: slice(first_row, rows)?, preceding: (before.len() - before.null_count()) as u64 })
     }
 
     /// Runs `search` with the filter, or without one when every row is kept.
@@ -123,7 +160,6 @@ impl KeptRows {
 
     /// The rows of `dataset` that this filter keeps, in dataset order.
     pub(super) fn select(&self, context: &ExecutionContext, dataset: &GpuDataFrame) -> Result<GpuDataFrame> {
-        self.require_rows(dataset.num_rows())?;
         let runtime = context.runtime()?;
         self.kept
             .on(runtime.exec())

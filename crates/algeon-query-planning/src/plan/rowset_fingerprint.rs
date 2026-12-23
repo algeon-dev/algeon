@@ -69,6 +69,10 @@ fn content_identity_is_strong(identity: &str) -> bool {
 }
 
 /// Appends every scan contract that selects the rows of `source`, in file order.
+///
+/// A file without a selected row group adds no row, so it is not part of the
+/// identity. The parts of a scan that is split by row groups therefore do not
+/// name the files of each other.
 pub(super) fn push_rowset(output: &mut String, source: &LocalParquetSource) {
     push_token(
         output,
@@ -79,8 +83,9 @@ pub(super) fn push_rowset(output: &mut String, source: &LocalParquetSource) {
             .map_or_else(|| "none".to_string(), |predicate| format!("display={predicate};debug={predicate:?}")),
     );
     push_token(output, "scan_limit", source.scan_limit.map_or_else(|| "none".to_string(), |limit| limit.to_string()));
-    push_token(output, "file_count", source.files.len().to_string());
-    for (index, file) in source.files.iter().enumerate() {
+    let files = source.files.iter().filter(|file| !file.selects_no_rows()).collect::<Vec<_>>();
+    push_token(output, "file_count", files.len().to_string());
+    for (index, file) in files.into_iter().enumerate() {
         push_token(output, format!("file.{index}.stable_id"), &file.stable_id);
         push_token(
             output,

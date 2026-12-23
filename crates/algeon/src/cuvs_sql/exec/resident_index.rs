@@ -52,6 +52,7 @@ pub(super) fn resident_index_call(
     let Some(indexed) = row_filter_dataset(params, inputs) else {
         return Some(ResidentIndexCall {
             dataset: dataset_fingerprint(input.as_ref(), dataset),
+            dataset_input: dataset.input,
             build_params: params.clone(),
             search: plan(search_inputs, search, None),
             row_filter: None,
@@ -65,6 +66,7 @@ pub(super) fn resident_index_call(
     filtered_search_inputs.push(filter_input);
     Some(ResidentIndexCall {
         dataset: Ok(indexed),
+        dataset_input,
         build_params: params.clone(),
         search: plan(filtered_search_inputs.clone(), search, Some(filtered_search_inputs.len() - 1)),
         row_filter: Some(FilteredIndexCall {

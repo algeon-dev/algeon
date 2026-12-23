@@ -116,6 +116,8 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
         [NativeVectorIndexCacheMetricRow {
             outcome: "bypass".to_string(),
             bypass_reason: Some("selective_filter".to_string()),
+            shard: Some(1),
+            shard_count: Some(3),
             matching_rows: Some(5),
             dataset_rows: Some(1000),
         }]
@@ -230,7 +232,9 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
             .contains("\tcapability_decision_rows\tcapability_compiled_graphs\tpost_native_plan_root\t")
     );
     assert!(text.starts_with(&format!("{NATIVE_DATAFUSION_EXECUTION_TSV_HEADER}\n")));
-    assert!(text.contains("\toutcome=bypass,bypass_reason=selective_filter,matching_rows=5,dataset_rows=1000\t"));
+    assert!(text.contains(
+        "\toutcome=bypass,bypass_reason=selective_filter,shard=1,shard_count=3,matching_rows=5,dataset_rows=1000\t"
+    ));
     assert!(text.contains(&format!("{NATIVE_DATAFUSION_EXECUTION_TSV_HEADER}\n")));
     assert!(
         NATIVE_DATAFUSION_EXECUTION_TSV_HEADER
@@ -1309,6 +1313,8 @@ fn native_execution_metrics_set() -> MetricsSet {
         .with_type(MetricType::Summary)
         .with_new_label("outcome", "bypass")
         .with_new_label("bypass_reason", "selective_filter")
+        .with_new_label("shard", "1")
+        .with_new_label("shard_count", "3")
         .with_new_label("matching_rows", "5")
         .with_new_label("dataset_rows", "1000")
         .global_counter("native_vector_index_cache_rows")

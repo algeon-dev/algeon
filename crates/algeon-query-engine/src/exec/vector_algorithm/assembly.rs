@@ -20,6 +20,8 @@ pub(in crate::exec) struct KnnAssemblyParams<'a> {
     pub(in crate::exec) dataset_ids: &'a Series,
     /// Output ordinal of each dataset row; `None` keeps the dataset position.
     pub(in crate::exec) dataset_ordinals: Option<&'a Series>,
+    /// Added to every output ordinal: the dataset rows before the searched ones.
+    pub(in crate::exec) first_ordinal: u64,
     pub(in crate::exec) queries: &'a VectorRelationBinding,
     pub(in crate::exec) k: usize,
     pub(in crate::exec) metric: VectorDistanceMetric,
@@ -41,6 +43,7 @@ pub(in crate::exec) fn assemble_brute_force_knn_output(
         KnnAssemblyParams {
             dataset_ids: &dataset_ids,
             dataset_ordinals: None,
+            first_ordinal: 0,
             queries: &params.queries,
             k: params.k,
             metric: params.metric,
@@ -187,9 +190,14 @@ pub(in crate::exec) fn assemble_knn_output(
         })?,
         None => neighbor_ordinals_i64,
     };
-    let neighbor_ordinal = neighbor_ordinals.on(execution).astype(TypeId::UInt64).map_err(|error| {
+    let mut neighbor_ordinal = neighbor_ordinals.on(execution).astype(TypeId::UInt64).map_err(|error| {
         cudf_query_error(ASSEMBLY_OPERATION, "failed to cast kNN neighbor ordinals on device", error)
     })?;
+    if params.first_ordinal != 0 {
+        neighbor_ordinal = neighbor_ordinal.on(execution).add_scalar(params.first_ordinal).map_err(|error| {
+            cudf_query_error(ASSEMBLY_OPERATION, "failed to number kNN neighbors in the whole dataset", error)
+        })?;
+    }
     let output = filtered
         .with_column("neighbor_ordinal", neighbor_ordinal)
         .and_then(|output| output.with_column("neighbor_id", neighbor_id))
@@ -480,6 +488,7 @@ mod tests {
             KnnAssemblyParams {
                 dataset_ids: &dataset_ids,
                 dataset_ordinals: None,
+                first_ordinal: 0,
                 queries: &queries_binding,
                 k: 2,
                 metric: VectorDistanceMetric::SqEuclidean,
