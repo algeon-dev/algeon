@@ -183,6 +183,10 @@ server has no scrape endpoint of its own.
 | `algeon.gpu.function.rows` | Cumulative sum | `1` | `function.name`, `rows.direction` |
 | `algeon.gpu.cache.lookups` | Cumulative sum | `1` | `function.name`, `cache.kind`, `cache.outcome` |
 
+`algeon.gpu.cache.pinned.in_use` counts the cache memory that
+[can't be evicted](../design/memory-and-query-lifetime.mdx#shared-cache): entries
+that queries use, and what running builds reserve.
+
 Each export carries the resource attributes `service.name=algeon-server` and
 `service.version`. The metrics contain no SQL, user names or query IDs. To
 tell several servers apart, add an attribute such as `host.name` in the
@@ -231,7 +235,10 @@ counts like a `SELECT`.
   plan runs a `LIMIT` inside a cuGraph call.
 
 A query that fails before the call starts, for example on an invalid argument,
-a refused GPU memory grant or a failing input query, adds no function call.
+a refused GPU memory grant or a failing input query, adds no function call. A
+vector search that finds a
+[changed source file](../design/gpu-table-functions.mdx#changed-files) counts as a
+failed call with `source_changed`, also when it finds it while it reads its inputs.
 
 The `gpu_function_rows` column of `[execution]` in
 [query statistics](#query-stats) lists each call of one query with the same

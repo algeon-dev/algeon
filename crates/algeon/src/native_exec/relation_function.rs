@@ -30,14 +30,14 @@ use query_planning::{
 use query_runtime::runtime::{ExecutionCancellation, ExecutionContext, resident::GpuResultHandle};
 
 use crate::{
-    error::{Error, ErrorCode, Result},
+    error::{DataFusionErrorExt, Error, ErrorCode, Result},
     native_exec::{
         AlgeonNativeMetrics, GpuResidentProducer, GpuTableFunctionCall, NativeExecutionConfig,
         NativeExecutionMetricsCapture, NativeHostOutputCursor,
         admission::QueryAdmissionTicket,
         child_inputs::{
             DEFAULT_MULTI_CHILD_HOST_STAGING_BYTES, NativeChildBinding, NativeChildInputSpec, StagedNativeChildren,
-            UploadedNativeChildren, stage_native_children,
+            stage_native_children,
         },
         gpu_function_occurrence_from_task_context, gpu_resident_producer, native_host_output_stream,
         prepared_gpu_resident_producer_admission_tickets, producer_bound_capability_evidence, run_gpu_execution_task,
@@ -411,9 +411,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         index_call: Option<&ResidentIndexCall>,
     ) -> Vec<usize> {
         match index_call {
-            Some(call) if call.dataset.is_ok() && native_context.resident_vector_index_cache().is_some() => {
-                call.inputs_before_lookup()
-            },
+            Some(call) if call.uses_cache(native_context) => call.inputs_before_lookup(),
             _ => self.planned_inputs(),
         }
     }
@@ -432,20 +430,38 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         self.reject_unavailable_execution()?;
         let index_call = self.spec.resident_index(&self.inputs, &self.output_schema);
         let shared_inputs = self.inputs_of_every_plan(native_context, index_call.as_ref());
-        staged.execute_producers(&shared_inputs, native_context, &task_context).await?;
+        let mut prepared = staged.execute_producers(&shared_inputs, native_context, &task_context).await;
+        if let Err(error) = prepared {
+            if is_source_change(&error) {
+                return Err(error);
+            }
+            let inputs = shared_inputs.iter().map(|input| (*input, None)).collect::<Vec<_>>();
+            let error = self.read_error(&task_context, &inputs, error).await;
+            if !is_source_change(&error) {
+                return Err(error);
+            }
+            // The call ends like one that finds the change after its reads.
+            prepared = Err(error);
+        }
         let mut function_call =
             GpuTableFunctionCall::start(&self.native_execution_config, self.spec.operation_name(), metrics.clone());
-        let mut execution = CallExecution {
-            context: native_context,
-            task_context,
-            staged,
-            uploaded: UploadedNativeChildren::default(),
-            metrics,
-            function_call: &mut function_call,
+        let result = match prepared {
+            Ok(()) => {
+                let index_call = index_call.as_ref();
+                let mut execution =
+                    CallExecution::new(native_context, task_context, staged, index_call, metrics, &mut function_call);
+                self.search(&mut execution, index_call, sink).await
+            },
+            Err(error) => Err(error),
         };
-        match self.search(&mut execution, index_call.as_ref(), sink).await {
+        match result {
             Ok(outcome) => Ok((outcome, function_call)),
             Err(error) => {
+                if is_source_change(&error) && index_call.is_some_and(|call| call.uses_cache(native_context)) {
+                    let row = ResidentIndexCall::source_changed_row();
+                    metrics.record_vector_index_cache_row(&row);
+                    function_call.record_vector_index_lookups(&[row]);
+                }
                 function_call.finish(Err(&error));
                 Err(error)
             },
@@ -520,6 +536,10 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         call.finish(handle.as_ref().map(|handle| row_count(handle.num_rows())));
         Ok((self.gpu_result_input_name.clone(), handle?))
     }
+}
+
+fn is_source_change(error: &DataFusionError) -> bool {
+    error.find_algeon_error().is_some_and(|error| error.code() == ErrorCode::SourceChanged)
 }
 
 fn row_count(rows: usize) -> u64 {

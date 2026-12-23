@@ -26,8 +26,8 @@ use query_planning::{
     },
     policy::PlanningPolicy,
     source::{
-        CredentialMode, ExcludedRows, GpuResidentSource, LocalParquetFile, LocalParquetSource, ResolvedParquetSource,
-        SourceNode,
+        CredentialMode, ExcludedRows, GpuResidentSource, LocalParquetFile, LocalParquetSource, PartitionColumn,
+        ResolvedParquetSource, SourceNode,
     },
 };
 
@@ -987,6 +987,32 @@ fn a_rowset_is_named_by_its_rows_and_their_order_and_not_by_its_columns() {
     let both = rowset(files(dataset_file(), other_file()), &unchanged).expect("rows of a union");
     assert_eq!(rowset(files(dataset_file(), other_file()), &predicate_value), Ok(both.clone()));
     assert_ne!(rowset(files(other_file(), dataset_file()), &predicate_value), Ok(both));
+
+    // The value of a partition column is not in the file, so it does not name other rows.
+    let partitioned = |region: &str, id: &str| {
+        let file = dataset_file().with_partition_values(vec![LiteralValue::Utf8(region.into())]);
+        let mut source =
+            dataset_source(file).with_partition_columns(vec![PartitionColumn::new("region", DataType::Utf8, false)]);
+        source.schema = Arc::new(Schema::new(
+            source
+                .schema
+                .fields()
+                .iter()
+                .cloned()
+                .chain([Arc::new(Field::new("region", DataType::Utf8, false))])
+                .collect::<Vec<_>>(),
+        ));
+        let mut builder = QueryPlanBuilder::new();
+        let root = builder.add_source(SourceNode::LocalParquet(source));
+        let plan = builder.finish_gpu_resident(root).expect("partitioned dataset");
+        let rows = vector_rowset_fingerprint(&plan, |_| None).expect("rows of one file");
+        (rows, vector_dataset_fingerprint(&plan, &dataset_binding(id), |_| None).expect("keyable dataset"))
+    };
+    let (rows, by_id) = partitioned("east", "id");
+    assert_eq!(rowset(vec![dataset_source(dataset_file())], &unchanged), Ok(rows.clone()));
+    assert_eq!(dataset_fingerprint(dataset_source(dataset_file())), by_id, "a column beside the vectors");
+    assert_eq!(partitioned("west", "id"), (rows, by_id));
+    assert_ne!(partitioned("west", "region").1, partitioned("east", "region").1, "identifiers of other values");
 
     let filtered = |builder: &mut QueryPlanBuilder, root: NodeId| builder.add_filter(root, filter()).expect("filter");
     assert_eq!(

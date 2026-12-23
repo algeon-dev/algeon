@@ -109,7 +109,8 @@ calls share an index when all of these match:
   modification time, change time and inode number, so a file replaced by
   `cp -p` or `rsync -t` counts as new. For an object it is the ETag or version,
   also for Iceberg data files;
-- the ID column, the vector columns and their types;
+- the ID column, the vector columns and their types, with the values of a
+  partition column that is one of them;
 - the metric and every option that shapes the index, such as `graph_degree`
   or `n_lists`;
 - the cuVS version.
@@ -129,18 +130,29 @@ query. After you add or remove files there, or overwrite objects, run `CREATE
 OR REPLACE EXTERNAL TABLE` again. Tables over one file and Iceberg tables need
 no such step.
 
-A search never combines rows from two versions of a file. After it reads rows
-that it combines with an index, it checks the identity of their files again.
-If one changed, the search starts over without the cache and shows
-`source_changed`. For objects, the check is one metadata request per file.
-Iceberg data files never change and aren't checked.
-
 A dataset of more than 2,147,483,647 elements has
 [one index per shard](#dataset-shards), and each of them is reused on its own.
 
 Queries search one index at the same time. When several queries need the same
 missing index, one builds it and the others wait. If that query fails or is
 cancelled, one of the waiting queries builds instead.
+
+### What if a file changes during a search? {/* #changed-files */}
+
+Planning chooses the index, the row groups and the [shards](#dataset-shards) for
+the files as they are at that time. A plan can't answer from a file that changed
+later. The four kNN functions therefore check the identity of the files after
+each read, before they use the rows. If a file of the dataset or the queries
+changed, the query fails with
+[`source_changed`](../integration/handling-errors.mdx#changed-source). Run it
+again to plan the new files. After objects under a prefix were overwritten, create
+the table again first, because it keeps the old file list.
+
+For objects, the check is one metadata request per file. Iceberg data files never
+change and aren't checked. A search that finds its index in the cache doesn't
+read the dataset, so it answers from the planned version of the files.
+
+### Which outcomes does a search report? {/* #index-outcomes */}
 
 `EXPLAIN` shows `index_cache=eligible` or `index_cache=bypass(<reason>)` on
 `CuvsAlgoExec`. `eligible` describes the plan only. What happened is known
@@ -183,7 +195,7 @@ in the [cache](../reference/server-configuration.mdx#cache-eviction) together.
 | `computed_column` | An ID or vector column is an expression. |
 | `unstable_source_identity` | A file has no identity that changes with its content. An object with a weak ETag (`W/"..."`) is an example. |
 | `cache_disabled` | The device has no GPU cache. |
-| `source_changed` | A Parquet file changed between planning and the end of a read. |
+| `source_changed` | A Parquet file [changed](#changed-files) between planning and the end of a read, and the query failed. |
 | `selective_filter` | Few rows pass the filter, so the search compared the queries with all of them. |
 | `incomplete_search` | The index search found too few neighbors for some queries, so an exact search for them followed. |
 | `empty_dataset` | The dataset has no rows. |
@@ -191,14 +203,15 @@ in the [cache](../reference/server-configuration.mdx#cache-eviction) together.
 | `unindexable_rows` | A row outside the filter holds a null, NaN or infinite vector value, or a null ID. |
 | `entry_larger_than_cache_share` | The index, or the memory its build needs, exceeds `cache_cap_bytes`. |
 | `cache_share_in_use` | Entries in use and running builds leave too little of the cache. The other shards of the same dataset count as in use. |
-| `dataset_larger_than_query_memory` | The filter keeps part of a table that the query's memory limit can't hold, so the query can't read the table to build its index, or can't read the [columns for the result](#passthrough-index). After a read ran out of memory, later queries with the same limit or less don't try again. |
+| `dataset_larger_than_query_memory` | The filter keeps part of a table that the query's memory limit can't hold, so the query can't read the table to build its index, or can't read the [columns for the result](#passthrough-index). After a read ran out of memory, later queries read the same columns again only with more free memory, or after an index of the table was built. |
 | `build_exceeded_reservation` | The build needed more cache memory than its estimate. The next build of the same index reserves twice as much. |
 
 `EXPLAIN` can show the reasons above `cache_disabled`, and `cache_disabled` for
 a filtered dataset or a call with `dataset_columns`. When several apply, it shows the one nearest to the
 function. A bypassed query builds its own index over the rows that it selects
 and frees it at the end, except after `selective_filter`, `incomplete_search`
-and `small_shard`, which need no index.
+and `small_shard`, which need no index, and `source_changed`, which ends the
+query.
 
 The first CAGRA build and the first batched search on a machine also compile
 GPU kernels, about 3 s each. In a container,
@@ -220,8 +233,15 @@ FROM cuvs_cagra(
 With a GPU cache, the query evaluates the `WHERE` for every row of `items` and
 passes the result to the index search as one bit per row. Different filters
 therefore use the same index, and the filter can read columns that aren't in
-the index, such as `category`. Rows for which the filter is false or null are
-never neighbors.
+the index, such as `category` or the partition column of a table. Rows for which
+the filter is false or null are never neighbors.
+
+When the GPU can't evaluate a filter on partition columns, the index covers only
+the partitions that pass, under the same rules. This is the case for a function
+such as `md5`, and for a table created without a column list, whose partition
+columns get a dictionary type. A further condition on other columns then shows
+`filtered_input`. Declare the columns, for example `region VARCHAR`, so that all
+filters use one index.
 
 A search with a filter returns `k` neighbors per query, or all rows that pass
 if there are fewer. An exact search over the rows that pass replaces the index
@@ -304,6 +324,14 @@ only. After a join, a sort or a limit, a larger dataset fails with
   its own. After a data file changes, only shards that contain it or follow it
   can need a new index. A shard with at most 20,000 rows is searched exactly,
   so a table that has just outgrown a shard needs no index for the rest.
+- **IVF-PQ beside a small shard.** Rows of a small shard have exact distances,
+  and those of the other shards rounded ones, so more rows of the small shard
+  can be in the result. In a test with 16,000 such rows beside 280,000 of 768
+  dimensions and `pq_dim => 192`, their recall was 1.00 instead of 0.67 to 0.82
+  with one index. The recall of the other rows fell by 2 points with
+  `sqeuclidean` and `cosine` and by up to 6 points with `inner_product`. With
+  `pq_dim => 384` it fell by less than one point. A full shard of this width has
+  2.8 million rows, so the small one is a lower share of a real table.
 - **Filters.** The rule in `exact_search_if` counts the rows of the whole table.
 
 The GPU holds the rows of one shard at a time. See
@@ -388,11 +416,11 @@ columns. A search of a [cached index](#vector-index-reuse) reads the named
 columns of the table, but not its vectors. With [shards](#dataset-shards) it reads
 them shard by shard.
 
-If a file changed since planning, the search starts over without the cache and
-shows `source_changed`, so an index never answers with the columns of another
-version of the file. If a filtered search can't hold the columns of the whole
-table, it reads the rows that pass instead and shows
-`dataset_larger_than_query_memory`. Any other search fails with
+If a file [changed](#changed-files) since planning, the query fails, so an index
+never answers with the columns of another version of the file. If a filtered
+search can't hold the columns of the whole table, it reads the rows that pass
+instead and shows `dataset_larger_than_query_memory`. It estimates the size of
+strings and lists from the Parquet footers. Any other search fails with
 [`query_memory_limit_exceeded`](../integration/handling-errors.mdx#memory-failures).
 
 `EXPLAIN` shows `passthrough_columns=[dataset.title, dataset.price]`. For a search

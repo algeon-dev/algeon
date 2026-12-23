@@ -37,7 +37,7 @@ use query_planning::{
         ExcludedRows, GRAPH_SIMPLE_DIRECTED_EDGE_TOPOLOGY_PARQUET_METADATA_KEY,
         GRAPH_VERTEX_UPPER_BOUND_PARQUET_METADATA_KEY, GraphSimpleDirectedEdgeTopology,
         LocalParquetFile as NativeLocalParquetFile, PartitionColumnDisposition as NativePartitionColumnDisposition,
-        SourceColumnRef as NativeSourceColumnRef, local_content_identity,
+        SourceColumnRef as NativeSourceColumnRef,
     },
 };
 #[cfg(feature = "cugraph")]
@@ -50,7 +50,7 @@ use serde_json::Value;
 #[cfg(feature = "cugraph")]
 use super::footers::FooterScope;
 use super::{
-    footers::object_parquet_footer,
+    footers::{object_parquet_footer, planned_local_identity},
     literal::{NativeLiteralContext, native_literal_value},
     pruning::{
         coalesced_local_parquet_scan_files, local_object_path_to_filesystem, metadata_row_group_selections,
@@ -454,7 +454,7 @@ pub(super) fn native_parquet_file_for_scan(
         let path = local_object_path_to_filesystem(file.object_meta.location.as_ref());
         // Execution reads the file as it is now, not as the scan listed it. A
         // file that is gone keeps the path as its identity, and its read fails.
-        let identity = local_content_identity(&path);
+        let identity = planned_local_identity(&path);
         let native_file = NativeLocalParquetFile::new(path).with_file_size_bytes(file.object_meta.size);
         return Ok(match identity {
             Ok(identity) => native_file.with_stable_id(identity),

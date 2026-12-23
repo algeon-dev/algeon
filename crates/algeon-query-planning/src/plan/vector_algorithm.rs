@@ -26,7 +26,8 @@ pub use brute_force::VectorBruteForceKnnParams;
 pub use cagra::{VectorCagraBuildAlgo, VectorCagraParams, VectorCagraSearchAlgo};
 pub use common::{VectorDistanceMetric, VectorRelationBinding, VectorRowIdBinding};
 pub use dataset_shards::{
-    VectorDatasetShard, vector_dataset_column_shards, vector_dataset_shards, vector_shard_merge_plan,
+    VectorDatasetShard, vector_dataset_column_bytes, vector_dataset_column_shards, vector_dataset_rows,
+    vector_dataset_shards, vector_shard_merge_plan,
 };
 pub use definition::{
     CUVS_BRUTE_FORCE_KNN_FUNCTION, CUVS_CAGRA_FUNCTION, CUVS_IVF_FLAT_FUNCTION, CUVS_IVF_PQ_FUNCTION,

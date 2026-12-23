@@ -256,19 +256,11 @@ evict every other unused entry. A share below the peak never caches the index.
 
 ### What leaves the GPU cache? {/* #cache-eviction */}
 
-Decoded Parquet columns, graphs and vector indexes share `cache_cap_bytes`. When
-a new entry needs room, others leave by these rules:
-
-- Entries that a query is using and the reservations of running builds stay. A
-  search over [shards](../design/gpu-table-functions.mdx#dataset-shards) uses
-  all its cached indexes from its start to its end.
-- Nothing leaves unless that frees enough for the new entry.
-- Decoded columns leave first, then graphs and indexes. Within each group, the
-  least recently used entry leaves first.
-- Decoded columns replace a graph or an index only after five minutes without a
-  use of it.
-
-A graph is cached only if it fits in the free part of the share.
+Decoded Parquet columns, graphs and vector indexes share `cache_cap_bytes`.
+Entries in use and running builds keep their memory. Of the rest, decoded columns
+leave first, then the graphs and indexes that were unused the longest. See
+[the shared cache](../design/memory-and-query-lifetime.mdx#shared-cache) for all
+rules.
 
 ### Vector index directory {/* #vector-index-directory */}
 

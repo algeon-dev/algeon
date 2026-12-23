@@ -251,9 +251,11 @@ fn client_status_message(error: &Error, internal_message: &str) -> String {
             }
             message
         },
-        ErrorCode::SqlParse | ErrorCode::FieldNotFound | ErrorCode::ObjectNotFound | ErrorCode::DataFusionPlanning => {
-            error.message().to_string()
-        },
+        ErrorCode::SqlParse
+        | ErrorCode::FieldNotFound
+        | ErrorCode::ObjectNotFound
+        | ErrorCode::DataFusionPlanning
+        | ErrorCode::SourceChanged => error.message().to_string(),
         ErrorCode::SourceAccessDenied => "object storage access denied while processing the request".to_string(),
         ErrorCode::SourceUnauthenticated => {
             "object storage credentials are missing or invalid while processing the request".to_string()

@@ -602,21 +602,30 @@ fn prepare_directory(configured: &Path) -> Result<PathBuf> {
         result => result.map_err(unusable)?,
     }
     let marker = root.join(MARKER_FILE);
-    if !marker.is_file() {
-        // An empty directory is what a store leaves that ended before the next step.
-        if fs::read_dir(&root).map_err(unusable)?.any(|entry| entry.is_ok_and(|entry| entry.path() != marker)) {
-            return Err(refused(
-                "the vector index directory has a subdirectory algeon-vector-indexes that Algeon did not create",
-            ));
-        }
-        let mut file = OpenOptions::new().create(true).append(true).open(&marker).map_err(unusable)?;
-        file.write_all(MARKER_TEXT.as_bytes()).map_err(unusable)?;
+    // A store writes the marker before anything else. Another process can open
+    // the same new directory, so the marker is read after the entries: one that
+    // is missing then belongs to none of them.
+    let has_entries =
+        fs::read_dir(&root).map_err(unusable)?.any(|entry| entry.is_ok_and(|entry| entry.path() != marker));
+    if has_entries && !marker.is_file() {
+        return Err(refused(
+            "the vector index directory has a subdirectory algeon-vector-indexes that Algeon did not create",
+        ));
     }
-    // Creating a directory is the write that a later entry needs, and its
-    // owner is the user of this process.
+    match OpenOptions::new().create_new(true).write(true).open(&marker) {
+        Ok(mut file) => file.write_all(MARKER_TEXT.as_bytes()).map_err(unusable)?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
+        Err(error) => return Err(unusable(error)),
+    }
+    // A later entry needs the permission to create files here, and the owner of
+    // a new file is the user of this process. The open file tells it even after
+    // another process, which cleans up, removed the name. This process may not
+    // wait for the directory lock, because a write can hold it for minutes.
     let user = {
-        let probe = TemporaryDirectory::create(&root).map_err(unusable)?;
-        fs::metadata(&probe.0).map_err(unusable)?.uid()
+        let path = temporary_path(&root).map_err(unusable)?;
+        let probe = OpenOptions::new().create_new(true).write(true).open(&path).map_err(unusable)?;
+        let _ = fs::remove_file(&path);
+        probe.metadata().map_err(unusable)?.uid()
     };
     for directory in [configured, &root] {
         let owner = fs::metadata(directory).map_err(unusable)?.uid();
@@ -643,8 +652,9 @@ fn try_lock(root: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// Removes every temporary directory. The caller holds the directory lock, so
-/// no write is in progress.
+/// Removes every temporary directory, and the file of a process that ended
+/// while it opened the store. The caller holds the directory lock, so no write
+/// is in progress.
 fn remove_abandoned(root: &Path) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -653,7 +663,7 @@ fn remove_abandoned(root: &Path) -> io::Result<()> {
             .to_str()
             .and_then(|name| name.strip_prefix(TEMPORARY_PREFIX))
             .is_some_and(|random| is_lower_hex(random, 16));
-        if is_temporary && entry.file_type()?.is_dir() {
+        if is_temporary && fs::remove_file(entry.path()).is_err() {
             remove_files(&entry.path());
         }
     }
@@ -797,7 +807,7 @@ fn warn(message: &str) {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Barrier, thread};
 
     use tempfile::TempDir;
 
@@ -989,6 +999,25 @@ pub(super) mod tests {
         fs::write(taken.join("data"), b"data").expect("foreign file");
         assert!(refusal(directory.path()).contains("Algeon did not create"));
         assert_eq!(tree(directory.path()), [taken.clone(), taken.join("data")]);
+    }
+
+    /// Servers that start together prepare the same new directory.
+    #[test]
+    fn a_new_directory_can_be_prepared_by_several_processes_at_once() {
+        const PROCESSES: usize = 8;
+        for _ in 0..500 {
+            let directory = private_directory();
+            let start = Barrier::new(PROCESSES);
+            thread::scope(|scope| {
+                for _ in 0..PROCESSES {
+                    scope.spawn(|| {
+                        start.wait();
+                        prepare_directory(directory.path()).expect("every process accepts the directory");
+                    });
+                }
+            });
+            assert_eq!(tree(directory.path()).len(), 2, "the subdirectory and its marker are left");
+        }
     }
 
     #[test]

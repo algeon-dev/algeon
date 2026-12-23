@@ -121,6 +121,9 @@ error_codes! {
     SourceObjectNotFound => "source_object_not_found", NotFound, Permanent;
     /// Object storage failed with a retryable transport or service error.
     SourceTemporaryFailure => "source_temporary_failure", DependencyFailure, Temporary;
+    /// A source file or object changed between the planning of the query and
+    /// the end of its reads. A new run plans the new content.
+    SourceChanged => "source_changed", DependencyFailure, Temporary;
     /// A source reader, source dependency or `COPY` target failed permanently while serving the request.
     SourceDependencyFailure => "source_dependency_failure", DependencyFailure, Permanent;
     /// A named field was not present in a resolved schema.

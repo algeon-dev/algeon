@@ -24,14 +24,14 @@ use std::{
     any::Any,
     collections::{HashMap, VecDeque},
     fmt, mem,
-    sync::{Arc, Condvar, Mutex, MutexGuard, Weak},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     time::Instant,
 };
 
 use cudf::runtime::{DeviceHealthStatus, device_health_snapshot, quarantine_device_resource};
 use query_planning::{
     error::{QueryError, QueryErrorCode, Result},
-    plan::{ResidentVectorIndexKey, VectorIndexCacheBypass},
+    plan::{PlanFingerprint, ResidentVectorIndexKey, VectorIndexCacheBypass},
 };
 use tokio::sync::watch;
 
@@ -96,24 +96,40 @@ struct Entry {
     index: Mutex<Option<Arc<dyn RetainedVectorIndex>>>,
     allocation_scope: cudf::CacheAllocationScope,
     residency: CacheResidency,
+    /// Last lookup or release of a pin, so that a long use does not count as
+    /// idle time.
+    last_access: Mutex<CacheAccess>,
 }
 
-struct CachedEntry {
-    entry: Arc<Entry>,
-    last_access: CacheAccess,
+impl Entry {
+    fn last_access(&self) -> CacheAccess {
+        *self.last_access.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn record_access(&self, reclaimer: &CacheReclaimer) {
+        let mut last_access = self.last_access.lock().unwrap_or_else(PoisonError::into_inner);
+        *last_access = reclaimer.record_access();
+    }
+}
+
+/// A relation of the indexed rows that a query could not read.
+struct UnfitRead {
+    key: ResidentVectorIndexKey,
+    relation: PlanFingerprint,
+    /// Unused query memory with which the read failed.
+    free_bytes: u64,
 }
 
 #[derive(Default)]
 struct State {
-    entries: HashMap<ResidentVectorIndexKey, CachedEntry>,
+    entries: HashMap<ResidentVectorIndexKey, Arc<Entry>>,
     builds: HashMap<ResidentVectorIndexKey, watch::Receiver<BuildOutcome>>,
     /// Reservations that a build exhausted, most recent last.
     shortfalls: VecDeque<(ResidentVectorIndexKey, u64)>,
     /// Datasets with a row that no index can store, most recent last.
     unindexable: VecDeque<ResidentVectorIndexKey>,
-    /// Memory limits of queries that could not read a whole dataset, most
-    /// recent last.
-    oversized: VecDeque<(ResidentVectorIndexKey, u64)>,
+    /// Reads that ran out of query memory, most recent last.
+    unfit_reads: VecDeque<UnfitRead>,
     destructions_in_progress: usize,
     lookup_hits: u64,
     lookup_misses: u64,
@@ -127,11 +143,12 @@ struct State {
 impl State {
     fn oldest_evictable_key(&self) -> Result<Option<ResidentVectorIndexKey>> {
         let mut oldest: Option<(&ResidentVectorIndexKey, CacheAccess)> = None;
-        for (key, cached) in &self.entries {
-            if cached.entry.residency.state()? == CacheResidencyState::Evictable
-                && oldest.is_none_or(|(_key, access)| cached.last_access.is_before(access))
+        for (key, entry) in &self.entries {
+            let last_access = entry.last_access();
+            if entry.residency.state()? == CacheResidencyState::Evictable
+                && oldest.is_none_or(|(_key, access)| last_access.is_before(access))
             {
-                oldest = Some((key, cached.last_access));
+                oldest = Some((key, last_access));
             }
         }
         Ok(oldest.map(|(key, _access)| key.clone()))
@@ -236,12 +253,12 @@ impl GpuResidentVectorIndexCache {
                     return Err(cache_closed());
                 }
                 let state = &mut *state;
-                if let Some(cached) = state.entries.get_mut(key) {
-                    let pin = cached.entry.residency.try_pin()?.ok_or_else(|| {
+                if let Some(entry) = state.entries.get(key) {
+                    let pin = entry.residency.try_pin()?.ok_or_else(|| {
                         invariant("a retained vector-index entry refused a pin", "vector_index_pin_refused")
                     })?;
-                    cached.last_access = self.inner.reclaimer.record_access();
-                    let lease = ResidentVectorIndexLease::new(&self.inner, &cached.entry, pin, 0)?;
+                    entry.record_access(&self.inner.reclaimer);
+                    let lease = ResidentVectorIndexLease::new(&self.inner, entry, pin, 0)?;
                     if !waited {
                         state.lookup_hits = state.lookup_hits.saturating_add(1);
                     }
@@ -294,7 +311,7 @@ impl GpuResidentVectorIndexCache {
 
     /// Device bytes of the entry for `key`, or `None` when it was evicted.
     pub(super) fn resident_bytes(&self, key: &ResidentVectorIndexKey) -> Result<Option<u64>> {
-        Ok(self.inner.lock("resident_bytes")?.entries.get(key).map(|cached| cached.entry.residency.bytes()))
+        Ok(self.inner.lock("resident_bytes")?.entries.get(key).map(|entry| entry.residency.bytes()))
     }
 
     /// Pins the entry for `key` without counting a lookup, or returns `None`
@@ -304,15 +321,10 @@ impl GpuResidentVectorIndexCache {
     #[doc(hidden)]
     pub fn retain(&self, key: &ResidentVectorIndexKey) -> Result<Option<ResidentVectorIndexLease>> {
         let state = self.inner.lock("retain")?;
-        let Some(cached) = state.entries.get(key) else {
+        let Some(entry) = state.entries.get(key) else {
             return Ok(None);
         };
-        cached
-            .entry
-            .residency
-            .try_pin()?
-            .map(|pin| ResidentVectorIndexLease::new(&self.inner, &cached.entry, pin, 0))
-            .transpose()
+        entry.residency.try_pin()?.map(|pin| ResidentVectorIndexLease::new(&self.inner, entry, pin, 0)).transpose()
     }
 
     /// Writes the files of the entry for `key`. Returns `None` when the entry
@@ -349,27 +361,49 @@ impl GpuResidentVectorIndexCache {
         written.map(Some)
     }
 
-    /// Whether a query with a memory limit of at least `query_budget_bytes`
-    /// could not read the dataset of `key`.
+    /// Whether an earlier query with at least `free_bytes` of unused memory
+    /// could not read `relation`, which has the rows that the index of `key`
+    /// covers.
     #[doc(hidden)]
-    pub fn is_remembered_as_oversized(&self, key: &ResidentVectorIndexKey, query_budget_bytes: u64) -> Result<bool> {
-        let state = self.inner.lock("is_remembered_as_oversized")?;
-        Ok(query_budget_bytes <= remembered_bytes(&state.oversized, key))
+    pub fn is_known_not_to_fit(
+        &self,
+        key: &ResidentVectorIndexKey,
+        relation: PlanFingerprint,
+        free_bytes: u64,
+    ) -> Result<bool> {
+        let state = self.inner.lock("is_known_not_to_fit")?;
+        Ok(state
+            .unfit_reads
+            .iter()
+            .any(|read| read.relation == relation && read.free_bytes >= free_bytes && read.key == *key))
     }
 
-    /// Remembers that a query with a memory limit of `query_budget_bytes`
-    /// could not read the dataset of `key` to build its index.
+    /// Remembers that a read of `relation` exhausted the `free_bytes` that the
+    /// query had left before it. The next index of `key` makes the cache forget
+    /// it.
     #[doc(hidden)]
-    pub fn remember_oversized_dataset(&self, key: &ResidentVectorIndexKey, query_budget_bytes: u64) -> Result<()> {
-        remember_bytes(&mut self.inner.lock("remember_oversized")?.oversized, key, query_budget_bytes);
+    pub fn remember_unfit_read(
+        &self,
+        key: &ResidentVectorIndexKey,
+        relation: PlanFingerprint,
+        free_bytes: u64,
+    ) -> Result<()> {
+        let mut state = self.inner.lock("remember_unfit_read")?;
+        let reads = &mut state.unfit_reads;
+        let earlier = reads.iter().position(|read| read.relation == relation && read.key == *key);
+        let earlier_bytes = earlier.and_then(|index| reads.remove(index)).map_or(0, |read| read.free_bytes);
+        if reads.len() == MAX_REMEMBERED_FAILURES {
+            reads.pop_front();
+        }
+        reads.push_back(UnfitRead { key: key.clone(), relation, free_bytes: free_bytes.max(earlier_bytes) });
         Ok(())
     }
 
     pub(crate) fn activity(&self) -> Result<CacheVectorIndexActivity> {
         let state = self.inner.lock("activity")?;
         let mut pinned_entries = 0;
-        for cached in state.entries.values() {
-            if cached.entry.residency.state()? == CacheResidencyState::Pinned {
+        for entry in state.entries.values() {
+            if entry.residency.state()? == CacheResidencyState::Pinned {
                 pinned_entries += 1;
             }
         }
@@ -438,17 +472,17 @@ impl Inner {
             let Some(key) = state.oldest_evictable_key()? else {
                 return Ok(None);
             };
-            let cached = state
+            let entry = state
                 .entries
                 .remove(&key)
                 .ok_or_else(|| invariant("the selected vector-index entry disappeared", "vector_index_lru_missing"))?;
-            let Some(destruction) = cached.entry.residency.begin_eviction()? else {
-                state.entries.insert(key, cached);
+            let Some(destruction) = entry.residency.begin_eviction()? else {
+                state.entries.insert(key, entry);
                 return Ok(None);
             };
             state.destructions_in_progress += 1;
             state.evictions = state.evictions.saturating_add(1);
-            (cached.entry, destruction)
+            (entry, destruction)
         };
         let bytes = entry.residency.bytes();
         let outcome = self.destroy_entry(&entry, destruction);
@@ -507,9 +541,9 @@ impl ReclaimableCache for Inner {
     fn unpinned_entries(self: Arc<Self>) -> Result<Vec<(CacheAccess, u64)>> {
         let state = self.lock("unpinned_entries")?;
         let mut unpinned = Vec::new();
-        for cached in state.entries.values() {
-            if cached.entry.residency.state()? == CacheResidencyState::Evictable {
-                unpinned.push((cached.last_access, cached.entry.residency.bytes()));
+        for entry in state.entries.values() {
+            if entry.residency.state()? == CacheResidencyState::Evictable {
+                unpinned.push((entry.last_access(), entry.residency.bytes()));
             }
         }
         Ok(unpinned)
@@ -775,15 +809,16 @@ impl ResidentVectorIndexInsertTransaction {
         }
         let (allocation_scope, charge) = self.reservation.held.take().ok_or_else(consumed_reservation)?;
         let residency = charge.commit_evictable()?;
-        let entry = Arc::new(Entry { index: Mutex::new(Some(index)), allocation_scope, residency });
+        let last_access = Mutex::new(cache.reclaimer.record_access());
+        let entry = Arc::new(Entry { index: Mutex::new(Some(index)), allocation_scope, residency, last_access });
         let pin = entry
             .residency
             .try_pin()?
             .ok_or_else(|| invariant("a new vector-index entry refused a pin", "vector_index_pin_refused"))?;
         let lease = ResidentVectorIndexLease::new(&cache, &entry, pin, self.reservation.evicted_bytes)?;
-        let last_access = cache.reclaimer.record_access();
-        state.entries.insert(self.claim.key.clone(), CachedEntry { entry, last_access });
+        state.entries.insert(self.claim.key.clone(), entry);
         state.shortfalls.retain(|(key, _bytes)| *key != self.claim.key);
+        state.unfit_reads.retain(|read| read.key != self.claim.key);
         state.insertions = state.insertions.saturating_add(1);
         state.loads = state.loads.saturating_add(u64::from(loaded));
         self.claim.resolve_locked(&mut state, BuildOutcome::Published);
@@ -838,6 +873,8 @@ impl ResidentVectorIndexInsertTransaction {
 #[doc(hidden)]
 pub struct ResidentVectorIndexLease {
     cache: Arc<Inner>,
+    /// Weak, because the entry must be able to end when the pin is released.
+    entry: Weak<Entry>,
     index: Option<Arc<dyn RetainedVectorIndex>>,
     reader: Mutex<Option<Arc<cudf::Runtime>>>,
     pin: Option<CacheResidencyPin>,
@@ -855,6 +892,7 @@ impl ResidentVectorIndexLease {
             .ok_or_else(|| invariant("a pinned vector-index entry has no index", "vector_index_missing"))?;
         Ok(Self {
             cache: Arc::clone(cache),
+            entry: Arc::downgrade(entry),
             index: Some(index),
             reader: Mutex::new(None),
             pin: Some(pin),
@@ -914,6 +952,9 @@ impl Drop for ResidentVectorIndexLease {
             eprintln!("[query-engine] warning: failed to synchronize a vector-index reader: {error}");
             return;
         }
+        if let Some(entry) = self.entry.upgrade() {
+            entry.record_access(&self.cache.reclaimer);
+        }
         // An unpinned entry can be destroyed at once, so this reference must go first.
         drop(self.index.take());
         // The drain waiter checks for unpinned entries after the notification below.
@@ -952,8 +993,8 @@ pub(super) mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use query_planning::{
         plan::{
-            QueryPlanBuilder, VectorAlgorithmParams, VectorDistanceMetric, VectorIvfFlatParams, VectorRelationBinding,
-            VectorRowIdBinding, vector_dataset_fingerprint,
+            QueryPlan, QueryPlanBuilder, VectorAlgorithmParams, VectorDistanceMetric, VectorIvfFlatParams,
+            VectorRelationBinding, VectorRowIdBinding, vector_dataset_fingerprint,
         },
         source::{LocalParquetSource, SourceNode},
     };
@@ -992,23 +1033,28 @@ pub(super) mod tests {
 
     /// Keys that differ only in their list count.
     pub(in crate::runtime::cache) fn key(n_lists: u32) -> ResidentVectorIndexKey {
+        let binding =
+            |input| VectorRelationBinding::new_vector_column(input, VectorRowIdBinding::Column("id".into()), "vector");
+        let fingerprint =
+            vector_dataset_fingerprint(&scan(&["id", "vector"]), &binding(0), |_| None).expect("keyable dataset");
+        let params = VectorIvfFlatParams::new(binding(0), binding(1), 1, VectorDistanceMetric::SqEuclidean, n_lists);
+        ResidentVectorIndexKey::new(fingerprint, &VectorAlgorithmParams::IvfFlat(params), (26, 12, 0))
+            .expect("IVF-Flat builds an index")
+    }
+
+    /// A scan of `columns` of the indexed file.
+    fn scan(columns: &[&str]) -> QueryPlan {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("vector", DataType::new_list(DataType::Float32, false), false),
         ]));
-        let mut source =
-            LocalParquetSource::new("/tmp/algeon-vector-index.parquet", schema, vec!["id".into(), "vector".into()]);
+        let columns = columns.iter().map(|column| (*column).to_string()).collect();
+        let mut source = LocalParquetSource::new("/tmp/algeon-vector-index.parquet", schema, columns);
         source.files[0].stable_id = "local:/tmp/algeon-vector-index.parquet:mtime=1:ctime=1:inode=1".into();
         source.files[0].file_size_bytes = Some(1);
         let mut builder = QueryPlanBuilder::new();
         let root = builder.add_source(SourceNode::LocalParquet(source));
-        let plan = builder.finish_gpu_resident(root).expect("dataset plan");
-        let binding =
-            |input| VectorRelationBinding::new_vector_column(input, VectorRowIdBinding::Column("id".into()), "vector");
-        let fingerprint = vector_dataset_fingerprint(&plan, &binding(0), |_| None).expect("keyable dataset");
-        let params = VectorIvfFlatParams::new(binding(0), binding(1), 1, VectorDistanceMetric::SqEuclidean, n_lists);
-        ResidentVectorIndexKey::new(fingerprint, &VectorAlgorithmParams::IvfFlat(params), (26, 12, 0))
-            .expect("IVF-Flat builds an index")
+        builder.finish_gpu_resident(root).expect("dataset plan")
     }
 
     fn factory() -> (DeviceCacheAllocationFactory, DeviceLedger) {
@@ -1223,6 +1269,27 @@ pub(super) mod tests {
         assert_eq!(ledger.snapshot().expect("ledger").cache_pinned_in_use_bytes, 0);
     }
 
+    /// A query can hold more memory beside the dataset, or read more of its
+    /// columns, than the next one.
+    #[test]
+    fn a_failed_read_is_repeated_with_more_free_memory_and_after_the_next_index() {
+        let (factory, _ledger) = factory();
+        let cache = factory.vector_index_cache(None).expect("index cache");
+        let [vectors, titles] = [&["id", "vector"][..], &["id"]].map(|columns| scan(columns).execution_fingerprint());
+        let does_not_fit = |n_lists, relation, free_bytes| {
+            cache.is_known_not_to_fit(&key(n_lists), relation, free_bytes).expect("remembered reads")
+        };
+        for free_bytes in [100, 60] {
+            cache.remember_unfit_read(&key(1), vectors, free_bytes).expect("remember");
+        }
+        assert!(does_not_fit(1, vectors, 60) && does_not_fit(1, vectors, 100));
+        assert!(!does_not_fit(1, vectors, 101), "more memory is free");
+        assert!(!does_not_fit(1, titles, 60), "another relation of the same rows");
+        assert!(!does_not_fit(2, vectors, 60), "another index");
+        run(async { drop(publish(claim(&cache, &key(1)).await, MIB)) });
+        assert!(!does_not_fit(1, vectors, 60), "the dataset was read");
+    }
+
     #[test]
     fn a_column_copy_evicts_an_index_only_after_it_was_idle() {
         let (factory, ledger) = factory();
@@ -1231,7 +1298,10 @@ pub(super) mod tests {
         let (context, source, _schema, source_key, _bytes) = source_fixture();
         let promote = || source_cache.promote(source_key.clone(), context.as_ref(), &source).expect("promote").outcome;
         run(async {
-            drop(publish(claim(&cache, &key(1)).await, CACHE_CAP_BYTES / 2 - MIB));
+            let lease = publish(claim(&cache, &key(1)).await, CACHE_CAP_BYTES / 2 - MIB);
+            // The query that uses the index takes longer than the idle time.
+            cache.inner.reclaimer.skip_idle_time();
+            drop(lease);
             let held = ledger.snapshot().expect("ledger").cache_evictable_resident_bytes;
             let filler = reserve(claim(&cache, &key(2)).await, CACHE_CAP_BYTES - held);
             assert_eq!(promote(), GpuLocalParquetSourceCachePromotion::CapacitySkipped);

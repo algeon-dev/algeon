@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use datafusion::{
+    common::{Result as DataFusionResult, internal_err},
     execution::{object_store::ObjectStoreUrl, runtime_env::RuntimeEnv},
-    object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectStorePath},
+    object_store::{Error as ObjectStoreError, ObjectStore, ObjectStoreExt, path::Path as ObjectStorePath},
 };
-use futures::{StreamExt, stream::iter};
+use futures::{StreamExt, TryStreamExt, stream::iter};
 use query_planning::{
     plan::{PlanNode, QueryPlan},
     source::{ParquetSourceLocation, SourceNode, local_content_identity},
@@ -20,9 +21,10 @@ const CONCURRENT_REQUESTS: usize = 64;
 /// A caller that combines the rows of a finished read with other data of the
 /// planned files asks this after the read. An unchanged identity then proves
 /// that the read saw the planned content. A table format can state that its
-/// files never change, and then they are not checked. Any other file whose identity cannot be
-/// determined counts as changed.
-pub(crate) async fn source_files_are_unchanged(plan: &QueryPlan, runtime_env: &RuntimeEnv) -> bool {
+/// files never change, and then they are not checked. An object whose store
+/// gave it no identity cannot be checked. A store that does not answer is an
+/// error, and an object that is gone has changed.
+pub(crate) async fn source_files_are_unchanged(plan: &QueryPlan, runtime_env: &RuntimeEnv) -> DataFusionResult<bool> {
     let files = plan
         .nodes()
         .iter()
@@ -44,22 +46,20 @@ pub(crate) async fn source_files_are_unchanged(plan: &QueryPlan, runtime_env: &R
         match &file.location {
             ParquetSourceLocation::LocalPath(path) => {
                 if !local_content_identity(path).is_ok_and(|identity| identity == file.stable_id) {
-                    return false;
+                    return Ok(false);
                 }
             },
             ParquetSourceLocation::ObjectStoreUri { uri, .. } => {
-                let Some(object) = PlannedObject::new(uri, file.resolved_source.content_identity.clone(), runtime_env)
-                else {
-                    return false;
-                };
-                objects.push(object);
+                if let Some(identity) = &file.resolved_source.content_identity {
+                    objects.push(PlannedObject::new(uri, identity.clone(), runtime_env)?);
+                }
             },
         }
     }
     iter(objects)
         .map(PlannedObject::check_identity)
         .buffer_unordered(CONCURRENT_REQUESTS)
-        .all(|unchanged| async move { unchanged })
+        .try_all(|unchanged| async move { unchanged })
         .await
 }
 
@@ -70,23 +70,26 @@ struct PlannedObject {
 }
 
 impl PlannedObject {
-    fn new(uri: &str, identity: Option<String>, runtime_env: &RuntimeEnv) -> Option<Self> {
-        let (scheme, location) = uri.split_once("://")?;
-        let (bucket, key) = location.split_once('/')?;
-        let store = ObjectStoreUrl::parse(format!("{scheme}://{bucket}/")).ok()?;
-        Some(Self {
-            store: runtime_env.object_store(&store).ok()?,
-            path: ObjectStorePath::parse(key).ok()?,
-            identity: identity?,
+    fn new(uri: &str, identity: String, runtime_env: &RuntimeEnv) -> DataFusionResult<Self> {
+        let location = uri.split_once("://").and_then(|(scheme, location)| Some((scheme, location.split_once('/')?)));
+        let Some((scheme, (bucket, key))) = location else {
+            return internal_err!("a planned object has no bucket or key");
+        };
+        let store = ObjectStoreUrl::parse(format!("{scheme}://{bucket}/"))?;
+        Ok(Self {
+            store: runtime_env.object_store(&store)?,
+            path: ObjectStorePath::parse(key).map_err(ObjectStoreError::from)?,
+            identity,
         })
     }
 
-    async fn check_identity(self) -> bool {
-        // Planning takes the ETag, or the version of an object without one.
-        self.store
-            .head(&self.path)
-            .await
-            .is_ok_and(|object| object.e_tag.or(object.version).is_some_and(|identity| identity == self.identity))
+    async fn check_identity(self) -> DataFusionResult<bool> {
+        match self.store.head(&self.path).await {
+            // Planning takes the ETag, or the version of an object without one.
+            Ok(object) => Ok(object.e_tag.or(object.version).is_some_and(|identity| identity == self.identity)),
+            Err(ObjectStoreError::NotFound { .. }) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -123,14 +126,14 @@ mod tests {
         let file = LocalParquetFile::from_resolved_parquet_source(resolved).expect("remote file");
         let immutable = scan(file.clone().with_immutable_content());
         let plan = scan(file.clone());
-        assert!(source_files_are_unchanged(&plan, &runtime_env).await);
+        assert!(source_files_are_unchanged(&plan, &runtime_env).await.expect("check"));
 
         store.put(&path, PutPayload::from_static(b"other")).await.expect("overwrite");
-        assert!(!source_files_are_unchanged(&plan, &runtime_env).await);
-        assert!(source_files_are_unchanged(&immutable, &runtime_env).await);
+        assert!(!source_files_are_unchanged(&plan, &runtime_env).await.expect("check"));
+        assert!(source_files_are_unchanged(&immutable, &runtime_env).await.expect("check"));
         // A pruned file is not read.
-        assert!(source_files_are_unchanged(&scan(file.with_row_groups(vec![])), &runtime_env).await);
+        assert!(source_files_are_unchanged(&scan(file.with_row_groups(vec![])), &runtime_env).await.expect("check"));
         store.delete(&path).await.expect("delete");
-        assert!(!source_files_are_unchanged(&plan, &runtime_env).await);
+        assert!(!source_files_are_unchanged(&plan, &runtime_env).await.expect("check"));
     }
 }

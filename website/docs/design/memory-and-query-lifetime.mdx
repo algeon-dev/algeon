@@ -84,6 +84,38 @@ the GPU when needed.
 Spill is off by default. Join tables, cached data and resident results stay
 on the device. Nothing spills to disk.
 
+## Who shares the GPU cache? {/* #shared-cache */}
+
+Decoded Parquet columns, graphs and vector indexes share the
+[`cache_cap_bytes`](../reference/server-configuration.mdx#admission) of their
+GPU. The device ledger charges the share for three kinds of memory:
+
+| Charge | Released |
+| --- | --- |
+| **Evictable** entry that no query uses | When another entry needs its room. |
+| **Pinned** entry in use | When its last user ends. It is then evictable. |
+| **Reserved** memory of a running build or copy | When the build ends. The entry keeps the bytes that it holds, and the rest is free. |
+
+A build allocates in a scope that is limited to its reservation. It can't take
+memory from a query grant, and a query can't take memory from it.
+
+One [policy](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-runtime/src/runtime/cache/reclaim.rs)
+decides for all three caches:
+
+- Pinned entries and reservations are never evicted.
+- Nothing is evicted unless that frees enough for the smallest reservation that
+  the build accepts.
+- Decoded columns leave before graphs and indexes, which take longer to make
+  again. Within each group, the least recently used entry leaves first.
+- A decoded column evicts a graph or an index only after five minutes without a
+  use. The time starts when the last user ends.
+- A graph build reserves free memory only and evicts nothing.
+
+A search over [shards](./gpu-table-functions.mdx#dataset-shards) pins every
+cached index of the dataset before it builds a missing one, and each new index
+until the search ends. The build of one shard therefore can't evict the index of
+another.
+
 ## When can the next query start? {/* #resident-handoff-and-release */}
 
 **Read the stream to the end or drop it.** An unread result can hold a slot.

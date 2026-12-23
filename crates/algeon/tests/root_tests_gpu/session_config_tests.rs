@@ -8,7 +8,7 @@ use algeon::{
     cuml_sql::{CumlModelStoreConfig, CumlSqlConfig},
 };
 use arrow::{
-    array::Int64Array,
+    array::{ArrayRef, Int64Array},
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
 };
@@ -17,7 +17,7 @@ use datafusion::{
     prelude::{ParquetReadOptions, SessionContext},
 };
 use futures::TryStreamExt;
-use parquet::arrow::ArrowWriter;
+use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
 
 #[tokio::test]
 async fn session_builder_registers_requested_families_and_preserves_setup_failures() -> QueryResult<()> {
@@ -101,5 +101,48 @@ async fn default_backend_session_runs_multi_file_limits_and_medians_natively() {
             .unwrap();
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), expected_rows, "{sql}");
     }
+    backend.close_and_wait_async(Duration::from_secs(10)).await.unwrap();
+}
+
+/// `cp -p` can replace a file without a change of its size and modification
+/// time. The row groups of the next scan must follow the statistics of the new
+/// file, not those that the session kept for the old one.
+#[tokio::test]
+async fn a_scan_of_a_replaced_file_prunes_by_its_own_footer() {
+    let _serial = super::root_gpu_fixture::lock();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("values.parquet");
+    let schema =
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false), Field::new("a", DataType::Int64, false)]));
+    let write = |keys: Vec<i64>, factor: i64| {
+        let values = keys.iter().map(|key| key * factor).collect::<Vec<_>>();
+        let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(keys)), Arc::new(Int64Array::from(values))];
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+        let properties =
+            WriterProperties::builder().set_dictionary_enabled(false).set_max_row_group_row_count(Some(100)).build();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), Arc::clone(&schema), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let metadata = path.metadata().unwrap();
+        (metadata.len(), metadata.modified().unwrap())
+    };
+    let old = write((0..1_000).collect(), 1);
+    let device = GpuDeviceConfig::new(GpuDeviceProfile::new(0), GpuMemoryOwnership::WholeDeviceExclusive);
+    let backend = GpuBackend::builder().with_devices([device]).build().unwrap();
+    let ctx = SessionContext::new_with_state(
+        backend.install_on(SessionStateBuilder::new_with_default_features()).unwrap().build(),
+    );
+    ctx.register_parquet("t", path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+    let sum = async || {
+        let batches = backend.sql(&ctx, "SELECT SUM(a) AS s FROM t WHERE k >= 900").collect().await.unwrap().batches;
+        batches[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().iter().next().unwrap()
+    };
+    assert_eq!(sum().await, Some((900..1_000).sum()));
+
+    let (size, _) = write((0..1_000).rev().collect(), 2);
+    File::options().write(true).open(&path).unwrap().set_modified(old.1).unwrap();
+    assert_eq!((size, path.metadata().unwrap().modified().unwrap()), old);
+    assert_eq!(sum().await, Some((900..1_000).sum::<i64>() * 2));
     backend.close_and_wait_async(Duration::from_secs(10)).await.unwrap();
 }

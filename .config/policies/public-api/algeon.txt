@@ -784,6 +784,7 @@ pub algeon::error::ErrorCode::ServerTransportFailure
 pub algeon::error::ErrorCode::ServiceOverloaded
 pub algeon::error::ErrorCode::SizeOverflow
 pub algeon::error::ErrorCode::SourceAccessDenied
+pub algeon::error::ErrorCode::SourceChanged
 pub algeon::error::ErrorCode::SourceDependencyFailure
 pub algeon::error::ErrorCode::SourceObjectNotFound
 pub algeon::error::ErrorCode::SourceTemporaryFailure
@@ -2327,6 +2328,7 @@ pub algeon::ErrorCode::ServerTransportFailure
 pub algeon::ErrorCode::ServiceOverloaded
 pub algeon::ErrorCode::SizeOverflow
 pub algeon::ErrorCode::SourceAccessDenied
+pub algeon::ErrorCode::SourceChanged
 pub algeon::ErrorCode::SourceDependencyFailure
 pub algeon::ErrorCode::SourceObjectNotFound
 pub algeon::ErrorCode::SourceTemporaryFailure

@@ -76,7 +76,8 @@ pub struct DeviceCacheReport {
     pub ledger_sequence: u64,
     /// Cache-resident bytes eligible for eviction at the paired ledger sequence.
     pub ledger_evictable_resident_bytes: u64,
-    /// Cache-resident bytes pinned by active use at the paired ledger sequence.
+    /// Cache bytes at the paired ledger sequence that eviction cannot free:
+    /// entries in use and the reservations of running builds and copies.
     pub ledger_pinned_in_use_bytes: u64,
     pub(crate) allocation_limit_bytes: u64,
     /// Logical live allocation bytes sampled from the shared cache domain.

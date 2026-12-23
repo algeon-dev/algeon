@@ -1239,10 +1239,11 @@ mod tests {
         assert_eq!(footer_parses_planning_sum(runtime_env, 1).await, 1);
     }
 
-    /// DataFusion caches a registered table's footers while it infers the
-    /// schema, so planning that table on the same session parses none.
+    /// The footer that DataFusion caches while it infers the schema does not
+    /// tell which version of the file it is from. The first planning parses the
+    /// footer, and later ones on the same session reuse it.
     #[tokio::test]
     async fn planning_reads_local_footers_from_the_session_cache() {
-        assert_eq!(footer_parses_planning_sum(Arc::new(RuntimeEnv::default()), 2).await, 0);
+        assert_eq!(footer_parses_planning_sum(Arc::new(RuntimeEnv::default()), 3).await, 1);
     }
 }

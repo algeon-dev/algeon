@@ -142,8 +142,7 @@ pub fn validate_vector_index_lists(_params: &VectorAlgorithmParams, _dataset_row
 /// Device memory that some rows of a kNN dataset take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VectorRowsMemory {
-    /// The vectors, their identifiers and the columns that the result repeats.
-    /// Of the last two, columns without a fixed width do not count.
+    /// The columns of the rows. Identifiers without a fixed width do not count.
     pub row_bytes: u64,
     /// The Float32 matrix of the vectors that an exact search compares.
     pub matrix_bytes: u64,
@@ -154,15 +153,14 @@ fn fixed_width(data_type: &DataType) -> u64 {
 }
 
 impl VectorRowsMemory {
-    /// Memory of `rows` values of each of `columns`.
-    pub fn of_columns(columns: &[DataType], rows: u64) -> Self {
-        Self { row_bytes: rows.saturating_mul(columns.iter().map(fixed_width).sum()), matrix_bytes: 0 }
+    /// Memory of rows whose columns take `row_bytes` and hold no vector.
+    pub const fn without_vectors(row_bytes: u64) -> Self {
+        Self { row_bytes, matrix_bytes: 0 }
     }
 
-    /// This memory with `rows` values of each of `columns`, which are read with
-    /// the vectors.
-    pub fn with_columns(self, columns: &[DataType], rows: u64) -> Self {
-        Self { row_bytes: self.row_bytes.saturating_add(Self::of_columns(columns, rows).row_bytes), ..self }
+    /// This memory with other columns of the same rows, which take `bytes`.
+    pub const fn with_column_bytes(self, bytes: u64) -> Self {
+        Self { row_bytes: self.row_bytes.saturating_add(bytes), ..self }
     }
 
     /// Memory that a read of the rows takes. The scan concatenates its chunks,

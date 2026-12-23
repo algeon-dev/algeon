@@ -20,8 +20,8 @@ use crate::{
     error::{QueryError, QueryErrorCode, Result},
     expr::{BinaryOp, Expr, LiteralValue, SortExpr, SortSpec},
     plan::{
-        DenseVectorBinding, NodeId, PlanNode, ProjectionOutput, QueryPlan, QueryPlanBuilder, RewrittenNodes, SchemaRef,
-        WindowFunction, WindowSpec, rowset_fingerprint::projection_source_column,
+        DenseVectorBinding, NodeId, PlanNode, ProjectionOutput, QueryNode, QueryPlan, QueryPlanBuilder, RewrittenNodes,
+        SchemaRef, WindowFunction, WindowSpec, rowset_fingerprint::projection_source_column,
     },
     source::{GpuResidentSource, LocalParquetSource, SourceColumnRef, SourceNode},
 };
@@ -99,6 +99,42 @@ pub fn vector_dataset_column_shards(
         return Ok(None);
     }
     split_plan(columns, &column_groups, ranges).map(Some)
+}
+
+/// Rows that `plan` produces, or `None` when a predicate selects among them or
+/// the Parquet footers do not state them.
+pub fn vector_dataset_rows(plan: &QueryPlan) -> Option<u64> {
+    let selects_rows = |node: &QueryNode| match &node.kind {
+        PlanNode::Filter(_) => true,
+        PlanNode::Source(source) => {
+            matches!(source.as_ref(), SourceNode::LocalParquet(source) if source.reader_predicate.is_some())
+        },
+        _ => false,
+    };
+    if plan.nodes().iter().any(selects_rows) {
+        return None;
+    }
+    let mut row_groups = Vec::new();
+    collect_row_groups(plan, plan.root_id(), &VectorWidth::PerRow(0), &mut row_groups)?;
+    row_groups.iter().try_fold(0_u64, |rows, group| rows.checked_add(group.rows))
+}
+
+/// Estimates the device bytes of `rows` of the rows that `plan` reads from the
+/// Parquet footers. Returns `None` when the footers do not describe the columns.
+pub fn vector_dataset_column_bytes(plan: &QueryPlan, rows: u64) -> Option<u64> {
+    let (mut read_rows, mut bytes) = (0_u64, 0_u64);
+    for node in plan.nodes() {
+        let PlanNode::Source(source) = &node.kind else { continue };
+        let SourceNode::LocalParquet(source) = source.as_ref() else { return None };
+        for file in &source.files {
+            let (file_rows, decoded) = (file.row_group_rows.as_ref()?, file.row_group_decoded_bytes.as_ref()?);
+            for row_group in file.selected_or_all_row_groups(file_rows.len()) {
+                read_rows = read_rows.checked_add(*file_rows.get(row_group)?)?;
+                bytes = bytes.checked_add(*decoded.get(row_group)?)?;
+            }
+        }
+    }
+    u64::try_from((u128::from(bytes) * u128::from(rows)).checked_div(u128::from(read_rows))?).ok()
 }
 
 /// One plan for each range of `row_groups`, which are those of `plan`.

@@ -259,7 +259,8 @@ pub struct BackendAdmissionMetricsSnapshot {
     pub max_resident_owner_bytes: u64,
     /// Evictable cache residency from the device ledger's current snapshot.
     pub cache_evictable_resident_bytes: u64,
-    /// Pinned cache residency from the device ledger's current snapshot.
+    /// Cache bytes that eviction cannot free, from the device ledger's current
+    /// snapshot: entries in use and the reservations of running builds and copies.
     pub cache_pinned_in_use_bytes: u64,
     /// Ledger admission health at the recorded transition.
     pub health: BackendAdmissionHealth,

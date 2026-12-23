@@ -700,6 +700,7 @@ const ADAPTER_STATUS_CASES: &[(ErrorCode, ErrorStatus)] = &[
     (ErrorCode::SourceUnauthenticated, ErrorStatus::Permanent),
     (ErrorCode::SourceObjectNotFound, ErrorStatus::Permanent),
     (ErrorCode::SourceTemporaryFailure, ErrorStatus::Temporary),
+    (ErrorCode::SourceChanged, ErrorStatus::Temporary),
     (ErrorCode::SourceDependencyFailure, ErrorStatus::Permanent),
     (ErrorCode::FieldNotFound, ErrorStatus::Permanent),
     (ErrorCode::GraphInputInvalid, ErrorStatus::Permanent),

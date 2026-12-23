@@ -8,24 +8,25 @@
 //! ordinals that tie the shards together are defined in
 //! [`vector_dataset_shards`].
 //!
-//! **One version of the files.** An index is keyed by the identity that
-//! planning recorded for each source file. Rows that a call reads and combines
-//! with an index, the filter bits included, must come from the same version.
-//! The call therefore checks the identities after each such read, and a changed
-//! file makes it start again without the cache, over one read of its dataset.
+//! **One version of the files.** Planning records the identity of each source
+//! file. It also chooses the row groups to read, places the shards and names the
+//! index for the files with these identities. No plan of a call can therefore
+//! answer from a file that changed since: a search checks the identities after
+//! each read and before it uses the rows, and a changed file ends the call with
+//! [`ErrorCode::SourceChanged`]. A read that fails is checked too, because a
+//! changed file can lack the planned row groups.
 //!
 //! **Dataset columns.** The result can repeat columns of the dataset. A plan
 //! that reads the dataset takes them from there. An index does not hold them, so
 //! a search of a retained index reads them for the indexed rows, after it found
 //! the index. That relation has the rowset of the index: row `i` of it is row `i`
-//! of the index, and its shards are those of the dataset. The version check above
-//! covers this read as well.
+//! of the index, and its shards are those of the dataset.
 //!
 //! **Neighbors.** A search over a filtered dataset returns `min(k, rows that
 //! pass)` neighbors per query or an error. Queries for which an index search
 //! finds fewer are searched again exactly.
 
-use std::sync::Arc;
+use std::{mem, sync::Arc};
 
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::{
@@ -45,8 +46,9 @@ use query_planning::{
     error::{QueryError, QueryErrorCode, Result as QueryEngineResult},
     plan::{
         QueryPlan, QueryPlanBuilder, ResidentVectorIndexKey, SourceRowsetFingerprint, VectorAlgorithmParams,
-        VectorAlgorithmSpec, VectorIndexCacheBypass, VectorRelationBinding, vector_dataset_column_shards,
-        vector_dataset_fingerprint, vector_dataset_shards, vector_shard_merge_plan, vector_shard_prefers_exact_search,
+        VectorAlgorithmSpec, VectorIndexCacheBypass, VectorRelationBinding, vector_dataset_column_bytes,
+        vector_dataset_column_shards, vector_dataset_fingerprint, vector_dataset_rows, vector_dataset_shards,
+        vector_shard_merge_plan, vector_shard_prefers_exact_search,
     },
 };
 use query_runtime::{
@@ -67,7 +69,7 @@ use super::{
     relation_execution_error,
 };
 use crate::{
-    error::{DataFusionErrorExt, Error, ErrorCode, FailedStatement, Result, classify},
+    error::{DataFusionErrorExt, Error, ErrorCode, ErrorKind, FailedStatement, Result, classify},
     native::source_files_are_unchanged,
     native_exec::{
         AlgeonNativeExec, AlgeonNativeMetrics, GpuTableFunctionCall,
@@ -260,6 +262,16 @@ impl ResidentIndexCall {
         self.search.inputs.iter().copied().filter(|input| Some(*input) != self.dataset_columns).collect()
     }
 
+    /// Whether the call looks for its index in the cache of `context`.
+    pub(super) fn uses_cache(&self, context: &ExecutionContext) -> bool {
+        self.dataset.is_ok() && context.resident_vector_index_cache().is_some()
+    }
+
+    /// The index cache row of a call that a changed source file ended.
+    pub(super) const fn source_changed_row() -> VectorIndexCacheRow {
+        CacheBypass { reason: VectorIndexCacheBypass::SourceChanged, row_filter: None }.row(None)
+    }
+
     /// The plans that can replace the call as planned.
     pub(super) fn alternatives(&self) -> impl Iterator<Item = &IndexCallPlan> {
         let build = self.row_filter.iter().map(|filtered| &filtered.build);
@@ -301,14 +313,41 @@ impl RepeatedSearchMerge {
 
 /// What the plans of one call read and write while they run.
 pub(super) struct CallExecution<'a> {
-    pub(super) context: &'a ExecutionContext,
-    pub(super) task_context: Arc<TaskContext>,
-    pub(super) staged: StagedNativeChildren,
-    pub(super) uploaded: UploadedNativeChildren,
+    context: &'a ExecutionContext,
+    task_context: Arc<TaskContext>,
+    staged: StagedNativeChildren,
+    uploaded: UploadedNativeChildren,
+    /// Children that were read, with the shard, since the last check of their
+    /// source files.
+    unchecked_reads: Vec<(usize, Option<VectorSearchShard>)>,
+    /// Child that only holds columns which the result repeats.
+    dataset_columns: Option<usize>,
     /// Receives what every plan before the last one recorded.
-    pub(super) metrics: &'a AlgeonNativeMetrics,
+    metrics: &'a AlgeonNativeMetrics,
     /// Counts the rows that the plans read and their index cache lookups.
-    pub(super) function_call: &'a mut GpuTableFunctionCall,
+    function_call: &'a mut GpuTableFunctionCall,
+}
+
+impl<'a> CallExecution<'a> {
+    pub(super) fn new(
+        context: &'a ExecutionContext,
+        task_context: Arc<TaskContext>,
+        staged: StagedNativeChildren,
+        index_call: Option<&ResidentIndexCall>,
+        metrics: &'a AlgeonNativeMetrics,
+        function_call: &'a mut GpuTableFunctionCall,
+    ) -> Self {
+        Self {
+            context,
+            task_context,
+            staged,
+            uploaded: UploadedNativeChildren::default(),
+            unchecked_reads: Vec::new(),
+            dataset_columns: index_call.and_then(|call| call.dataset_columns),
+            metrics,
+            function_call,
+        }
+    }
 }
 
 /// How a call reads its dataset, decided before it reads any of it.
@@ -355,7 +394,11 @@ struct IndexedSearch<'a> {
     call: &'a ResidentIndexCall,
     dataset: &'a SourceRowsetFingerprint,
     cache: GpuResidentVectorIndexCache,
+    /// The rows that a filter over the index keeps.
     row_filter: Option<VectorRowFilterCounts>,
+    /// Rows that the queries can match when the call has a filter. Without
+    /// `row_filter`, the index covers exactly these rows.
+    matching_rows: Option<u64>,
     /// Why the search of a filtered dataset uses its index.
     exact_search: Option<VectorExactSearch>,
 }
@@ -402,10 +445,10 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             CallPlan::Direct(direct) => direct,
             CallPlan::Indexed(search) => match self.search_indexes(call, &search, sink).await? {
                 Ok(outcome) => {
-                    let Some((exact, rows)) = index_call.exact.as_ref().zip(search.row_filter) else {
+                    let Some((exact, rows)) = index_call.exact.as_ref().zip(search.matching_rows) else {
                         return Ok(outcome);
                     };
-                    return self.complete_search(call, exact, outcome, rows.matching_rows, Some(rows), sink).await;
+                    return self.complete_search(call, exact, outcome, rows, search.row_filter, sink).await;
                 },
                 Err(reason) => DirectSearch {
                     exact: None,
@@ -443,32 +486,57 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         let Some(cache) = call.context.resident_vector_index_cache() else {
             return bypass(VectorIndexCacheBypass::CacheDisabled, None);
         };
-        call.upload(&index_call.inputs_before_lookup(), None).await?;
-        let mut search = IndexedSearch { call: index_call, dataset, cache, row_filter: None, exact_search: None };
-        if let Some((filtered, exact)) = index_call.row_filter.as_ref().zip(index_call.exact.as_ref()) {
-            if !self.source_is_unchanged(call, filtered.filter_input, None).await {
-                return bypass(VectorIndexCacheBypass::SourceChanged, None);
-            }
-            let rows = self.row_filter_counts(call, filtered)?;
-            let rule = index_call.build_params.exact_search_rule();
-            let exact_bytes = self.rows_memory(call, exact, rows.matching_rows)?.exact_search_bytes();
-            search.row_filter = Some(rows);
-            search.exact_search =
-                Some(if !rule.is_some_and(|rule| rule.prefers_exact_search(rows.matching_rows, rows.dataset_rows)) {
-                    VectorExactSearch::ManyRows
-                } else if self.fits_query_memory(call, exact_bytes)? {
-                    let bypass =
-                        CacheBypass { reason: VectorIndexCacheBypass::SelectiveFilter, row_filter: Some(rows) };
-                    return Ok(CallPlan::Direct(DirectSearch {
-                        exact: Some(exact),
-                        filtered: None,
-                        bypass: Some(bypass),
-                    }));
-                } else {
-                    VectorExactSearch::ExceedsQueryMemory
-                });
-        }
+        self.read(call, &index_call.inputs_before_lookup(), None).await?;
+        let mut search = IndexedSearch {
+            call: index_call,
+            dataset,
+            cache,
+            row_filter: None,
+            matching_rows: None,
+            exact_search: None,
+        };
+        let Some(exact) = &index_call.exact else {
+            return Ok(CallPlan::Indexed(search));
+        };
+        let rule = index_call.build_params.exact_search_rule();
+        let (matching_rows, few_rows) = match &index_call.row_filter {
+            Some(filtered) => {
+                let rows = self.row_filter_counts(call, filtered)?;
+                search.row_filter = Some(rows);
+                let few = rule.is_some_and(|rule| rule.prefers_exact_search(rows.matching_rows, rows.dataset_rows));
+                (rows.matching_rows, few)
+            },
+            // The predicate selected whole files, and the index covers their rows.
+            None => {
+                let rows = self.argument_rows(call, exact).await?;
+                (rows, rule.is_some_and(|rule| rule.prefers_exact_search_over_new_index(rows)))
+            },
+        };
+        search.matching_rows = Some(matching_rows);
+        let is_read = call.uploaded.handle(exact.dataset_input).is_some();
+        let exact_bytes = self
+            .vectors_memory(call, exact, matching_rows)?
+            .with_column_bytes(self.dataset_column_bytes(index_call, exact, matching_rows))
+            .exact_search_bytes();
+        search.exact_search = Some(if !few_rows {
+            VectorExactSearch::ManyRows
+        } else if is_read || exact_bytes <= self.free_query_memory(call)? {
+            let bypass = CacheBypass { reason: VectorIndexCacheBypass::SelectiveFilter, row_filter: search.row_filter };
+            return Ok(CallPlan::Direct(DirectSearch { exact: Some(exact), filtered: None, bypass: Some(bypass) }));
+        } else {
+            VectorExactSearch::ExceedsQueryMemory
+        });
         Ok(CallPlan::Indexed(search))
+    }
+
+    /// Rows of the filtered dataset argument, which are read when the Parquet
+    /// footers do not state their number.
+    async fn argument_rows(&self, call: &mut CallExecution<'_>, exact: &ExactSearchCall) -> DataFusionResult<u64> {
+        if let Some(rows) = self.native_plan_of(exact.dataset_input, None).and_then(vector_dataset_rows) {
+            return Ok(rows);
+        }
+        self.read(call, &[exact.dataset_input], None).await?;
+        Ok(call.uploaded.handle(exact.dataset_input).map_or(0, |dataset| dataset.num_rows() as u64))
     }
 
     /// Runs one plan over the whole dataset, or over each shard and then the
@@ -484,7 +552,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         call.uploaded.retain(&inputs);
         let split = inputs.iter().find_map(|input| Some((*input, self.dataset_shards.get(input)?)));
         let Some((dataset_input, dataset)) = split else {
-            call.upload(&inputs, None).await?;
+            self.read(call, &inputs, None).await?;
             let exact = direct.exact.or_else(|| direct.exact_for_few_rows(call));
             let run = PlanRun {
                 plan: exact.map(|exact| &exact.plan),
@@ -492,7 +560,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
                 ..PlanRun::default()
             };
             let rows = direct.dataset_rows(call).unwrap_or(0);
-            let outcome = self.run_plan(call, run, sink)?;
+            let outcome = self.run_plan(call, run, sink).await?;
             return Ok((outcome, SearchedRows { rows, exact: exact.is_some() }));
         };
         // Each shard decides on its own whether few of its rows are left.
@@ -502,7 +570,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         let mut first_row = 0;
         for index in 0..dataset.shards.len() {
             let shard = VectorSearchShard { position: dataset.position(index), first_row };
-            call.upload(&inputs, Some(shard)).await?;
+            self.read(call, &inputs, Some(shard)).await?;
             let exact = direct.exact.or_else(|| direct.exact_for_few_rows(call));
             let run = PlanRun {
                 plan: exact.map(|exact| &exact.plan),
@@ -510,7 +578,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
                 bypass: bypass.take(),
                 ..PlanRun::default()
             };
-            let outcome = self.run_plan(call, run, RelationFunctionSink::GpuResident)?;
+            let outcome = self.run_plan(call, run, RelationFunctionSink::GpuResident).await?;
             neighbors.push(self.finalize(call, outcome)?);
             first_row += call.uploaded.handle(dataset_input).map_or(0, GpuResultHandle::num_rows) as u64;
             call.uploaded.release(dataset_input);
@@ -538,7 +606,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             return match lookup {
                 Ok(IndexLookup::Use(vector_index)) => {
                     let run = PlanRun { vector_index: Some(vector_index), ..PlanRun::default() };
-                    self.run_index_plan(call, search, search.dataset, run, sink)
+                    self.run_index_plan(call, search, run, sink).await
                 },
                 Ok(IndexLookup::Bypass(reason)) | Err(reason) => Ok(Err(reason)),
             };
@@ -580,7 +648,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
                 },
                 Err(reason) => return Ok(Err(reason)),
             }
-            let outcome = match self.run_index_plan(call, search, rowset, run, RelationFunctionSink::GpuResident)? {
+            let outcome = match self.run_index_plan(call, search, run, RelationFunctionSink::GpuResident).await? {
                 Ok(outcome) => outcome,
                 Err(reason) => return Ok(Err(reason)),
             };
@@ -602,11 +670,10 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
     /// Runs the plan that searches the index of `run`, or builds it. The
     /// relations of the plan are on the device. Returns the reason when the
     /// build of a filtered call runs out of query memory.
-    fn run_index_plan<'a>(
+    async fn run_index_plan<'a>(
         &self,
         call: &mut CallExecution<'_>,
         search: &IndexedSearch<'a>,
-        rowset: &SourceRowsetFingerprint,
         mut run: PlanRun<'a>,
         sink: RelationFunctionSink,
     ) -> DataFusionResult<std::result::Result<QueryExecutionOutcome, VectorIndexCacheBypass>> {
@@ -614,23 +681,21 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         let reads_dataset = !matches!(run.vector_index, Some(ResidentVectorIndexUse::Search { .. }));
         run.plan = if reads_dataset { build } else { Some(&search.call.search) };
         run.exact_search = search.exact_search;
-        let outcome = self.run_plan(call, run, sink)?;
-        let exhausted = outcome.result().err().map(QueryError::code).filter(|code| {
+        let outcome = self.run_plan(call, run, sink).await?;
+        let exhausted = outcome.result().err().is_some_and(|error| {
             matches!(
-                code,
+                error.code(),
                 QueryErrorCode::QueryMemoryLimitExceeded
                     | QueryErrorCode::DeviceOutOfMemory
                     | QueryErrorCode::DeviceAllocationFailed
             )
         });
-        let Some(code) = exhausted.filter(|_| reads_dataset && search.row_filter.is_some()) else {
+        if !exhausted || !reads_dataset || search.row_filter.is_none() {
             return Ok(Ok(outcome));
-        };
-        // Records the metrics of the failed plan, whose error the caller answers.
-        let _exhausted = self.finalize(call, outcome);
-        if code == QueryErrorCode::QueryMemoryLimitExceeded {
-            self.remember_oversized(call, search, &self.index_key(search, rowset)?)?;
         }
+        // Records the metrics of the failed plan, whose error the caller answers.
+        // The dataset was read, so its size is not what the next query must avoid.
+        let _exhausted = self.finalize(call, outcome);
         call.uploaded.release(search.call.dataset_input);
         Ok(Err(VectorIndexCacheBypass::DatasetLargerThanQueryMemory))
     }
@@ -663,34 +728,19 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             return Ok(outcome);
         }
         let execution_error = |error| DataFusionError::from(relation_execution_error(&self.spec, error));
-        // Rows that are still on the device were searched the first time.
-        let reads_again = call.uploaded.handle(exact.dataset_input).is_none();
         let neighbors = self.finalize(call, outcome)?;
         let short =
             ShortVectorQueries::select(call.context, &neighbors, &queries, promised).map_err(execution_error)?;
         // The selection holds the neighbors that stay, and the exact search needs the memory.
         drop(neighbors);
         call.uploaded.replace(exact.queries_input, short.queries.clone());
-        let bypass = |reason| Some(CacheBypass { reason, row_filter });
-        let repeated = DirectSearch {
-            exact: Some(exact),
-            filtered: None,
-            bypass: bypass(VectorIndexCacheBypass::IncompleteSearch),
-        };
+        let bypass = CacheBypass { reason: VectorIndexCacheBypass::IncompleteSearch, row_filter };
+        let repeated = DirectSearch { exact: Some(exact), filtered: None, bypass: Some(bypass) };
         let repeated = self
             .search_directly(call, repeated, RelationFunctionSink::GpuResident)
             .await
             .and_then(|(outcome, _searched)| Ok(self.finalize(call, outcome)?))
             .map_err(|error| self.repeated_search_error(error, short.queries.num_rows()))?;
-        if reads_again && !self.source_is_unchanged(call, exact.dataset_input, None).await {
-            call.uploaded.replace(exact.queries_input, queries);
-            let all = DirectSearch {
-                exact: Some(exact),
-                filtered: None,
-                bypass: bypass(VectorIndexCacheBypass::SourceChanged),
-            };
-            return Ok(self.search_directly(call, all, sink).await?.0);
-        }
         let repeated = short.renumber(call.context, &repeated).map_err(execution_error)?;
         let inputs = merge.inputs.iter().cloned().zip([short.complete_neighbors, repeated]).collect();
         self.run_merge(call, &merge.plan, inputs, sink)
@@ -748,12 +798,13 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
 
     /// Runs one plan over its relations, which are on the device, and releases
     /// the other ones.
-    fn run_plan(
+    async fn run_plan(
         &self,
         call: &mut CallExecution<'_>,
         run: PlanRun<'_>,
         sink: RelationFunctionSink,
     ) -> DataFusionResult<QueryExecutionOutcome> {
+        self.require_planned_sources(call).await?;
         let planned_inputs = self.planned_inputs();
         let inputs = run.plan.map_or(planned_inputs.as_slice(), |plan| plan.inputs.as_slice());
         call.uploaded.retain(inputs);
@@ -829,14 +880,13 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         shard: Option<VectorSearchShard>,
     ) -> DataFusionResult<std::result::Result<IndexLookup, VectorIndexCacheBypass>> {
         let execution_error = |error| DataFusionError::from(relation_execution_error(&self.spec, error));
-        let index_call = search.call;
         let key = self.index_key(search, rowset)?;
         let lookup =
             search.cache.checkout_or_claim(&key, call.context.cancellation()).await.map_err(execution_error)?;
         let claim = match lookup {
             ResidentVectorIndexLookup::Hit(index) => {
-                let search = ResidentVectorIndexUse::Search { index, loaded: false };
-                return self.with_dataset_columns(call, index_call, filtered_rows, shard, search).await;
+                let found = ResidentVectorIndexUse::Search { index, loaded: false };
+                return self.with_dataset_columns(call, search, &key, filtered_rows, shard, found).await;
             },
             ResidentVectorIndexLookup::Bypass(reason) => {
                 let Some(shard) = shard else {
@@ -851,13 +901,13 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             .map_err(execution_error)?
         {
             StoredIndexLoad::Loaded(index) => {
-                let search = ResidentVectorIndexUse::Search { index, loaded: true };
-                return self.with_dataset_columns(call, index_call, filtered_rows, shard, search).await;
+                let found = ResidentVectorIndexUse::Search { index, loaded: true };
+                return self.with_dataset_columns(call, search, &key, filtered_rows, shard, found).await;
             },
             StoredIndexLoad::Missing(claim) => claim,
         };
         let reason = match filtered_rows.zip(search.call.exact.as_ref()) {
-            Some((rows, exact)) if self.rows_memory(call, exact, rows)?.row_bytes > claim.cache_share_bytes() => {
+            Some((rows, exact)) if self.vectors_memory(call, exact, rows)?.row_bytes > claim.cache_share_bytes() => {
                 VectorIndexCacheBypass::EntryLargerThanCacheShare
             },
             _ => match self.read_index_dataset(call, search, &key, filtered_rows, shard).await? {
@@ -868,44 +918,33 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         claim.bypass(reason).map(Err).map_err(execution_error)
     }
 
-    /// Reads the dataset columns that the result repeats for the search of a
-    /// retained index. Returns the reason when the call must run as planned: a
-    /// source file changed, or a filtered call cannot hold the columns of the
+    /// Reads the dataset columns that the result repeats for the search of
+    /// `found`, the index `key`. Returns the reason when the call must run as
+    /// planned, because a filtered call cannot hold the columns of the
     /// `filtered_rows` rows before its filter.
     async fn with_dataset_columns(
         &self,
         call: &mut CallExecution<'_>,
-        index_call: &ResidentIndexCall,
+        search: &IndexedSearch<'_>,
+        key: &ResidentVectorIndexKey,
         filtered_rows: Option<u64>,
         shard: Option<VectorSearchShard>,
-        search: ResidentVectorIndexUse,
+        found: ResidentVectorIndexUse,
     ) -> DataFusionResult<std::result::Result<IndexLookup, VectorIndexCacheBypass>> {
-        let Some(columns) = index_call.dataset_columns else {
-            return Ok(Ok(IndexLookup::Use(search)));
+        let Some(columns) = search.call.dataset_columns else {
+            return Ok(Ok(IndexLookup::Use(found)));
         };
-        if let Some((rows, exact)) = filtered_rows.zip(index_call.exact.as_ref()) {
-            let read_bytes = VectorRowsMemory::of_columns(&exact.passthrough_types, rows).read_bytes();
-            if !self.fits_query_memory(call, read_bytes)? {
-                return Ok(Err(VectorIndexCacheBypass::DatasetLargerThanQueryMemory));
-            }
-        }
-        match call.upload_passthrough_columns(columns, shard).await {
-            Err(error) if filtered_rows.is_some() && exceeds_query_memory(&error) => {
-                return Ok(Err(VectorIndexCacheBypass::DatasetLargerThanQueryMemory));
-            },
-            result => result?,
-        }
-        if !self.source_is_unchanged(call, columns, shard).await {
-            call.uploaded.release(columns);
-            return Ok(Err(VectorIndexCacheBypass::SourceChanged));
-        }
-        Ok(Ok(IndexLookup::Use(search)))
+        let read_bytes = filtered_rows.zip(search.call.exact.as_ref()).map(|(rows, exact)| {
+            VectorRowsMemory::without_vectors(self.dataset_column_bytes(search.call, exact, rows)).read_bytes()
+        });
+        let read = self.read_indexed_rows(call, search, key, columns, &[columns], shard, read_bytes).await?;
+        Ok(read.map(|()| IndexLookup::Use(found)))
     }
 
     /// Puts the relations on the device that the build of the index `key` reads.
-    /// Returns the reason when the call must run as planned: a source file
-    /// changed, or a filtered call cannot hold the rows before its filter, of
-    /// which there are `filtered_rows`. The rows that pass may still fit.
+    /// Returns the reason when the call must run as planned, because a filtered
+    /// call cannot hold the rows before its filter, of which there are
+    /// `filtered_rows`. The rows that pass may still fit.
     async fn read_index_dataset(
         &self,
         call: &mut CallExecution<'_>,
@@ -915,61 +954,163 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         shard: Option<VectorSearchShard>,
     ) -> DataFusionResult<std::result::Result<(), VectorIndexCacheBypass>> {
         let index_call = search.call;
-        let budget_bytes = call.context.device_budget_bytes();
-        if let Some((rows, exact)) = filtered_rows.zip(index_call.exact.as_ref()) {
-            let failed_before = search
-                .cache
-                .is_remembered_as_oversized(key, budget_bytes)
-                .map_err(|error| relation_execution_error(&self.spec, error))?;
-            let read_bytes = self.rows_memory(call, exact, rows)?.read_bytes();
-            if failed_before || !self.fits_query_memory(call, read_bytes)? {
-                return Ok(Err(VectorIndexCacheBypass::DatasetLargerThanQueryMemory));
-            }
-        }
+        let read_bytes = match filtered_rows.zip(index_call.exact.as_ref()) {
+            Some((rows, exact)) => Some(
+                self.vectors_memory(call, exact, rows)?
+                    .with_column_bytes(self.dataset_column_bytes(index_call, exact, rows))
+                    .read_bytes(),
+            ),
+            None => None,
+        };
         let planned_inputs = self.planned_inputs();
         let inputs =
             index_call.row_filter.as_ref().map_or(planned_inputs.as_slice(), |filtered| &filtered.build.inputs);
-        match call.upload(inputs, shard).await {
-            Err(error) if filtered_rows.is_some() && exceeds_query_memory(&error) => {
+        self.read_indexed_rows(call, search, key, index_call.dataset_input, inputs, shard, read_bytes).await
+    }
+
+    /// Reads `inputs`, of which only `relation` is not on the device yet. It has
+    /// one row for each row that the index `key` covers.
+    ///
+    /// A filtered call has another plan and states the memory that it expects
+    /// the read to take. When the read does not fit, the call gets the reason
+    /// to use that plan, and later queries do not repeat the read with as
+    /// little free memory.
+    #[expect(clippy::too_many_arguments, reason = "the read names its place in the search and its fallback")]
+    async fn read_indexed_rows(
+        &self,
+        call: &mut CallExecution<'_>,
+        search: &IndexedSearch<'_>,
+        key: &ResidentVectorIndexKey,
+        relation: usize,
+        inputs: &[usize],
+        shard: Option<VectorSearchShard>,
+        filtered_read_bytes: Option<u64>,
+    ) -> DataFusionResult<std::result::Result<(), VectorIndexCacheBypass>> {
+        let Some(read_bytes) = filtered_read_bytes else {
+            return self.read(call, inputs, shard).await.map(Ok);
+        };
+        let execution_error = |error| DataFusionError::from(relation_execution_error(&self.spec, error));
+        let relation = self.native_plan_of(relation, shard).map(QueryPlan::execution_fingerprint);
+        let free_bytes = self.free_query_memory(call)?;
+        let failed_before = match relation {
+            Some(relation) => search.cache.is_known_not_to_fit(key, relation, free_bytes).map_err(execution_error)?,
+            None => false,
+        };
+        if failed_before || read_bytes > free_bytes {
+            return Ok(Err(VectorIndexCacheBypass::DatasetLargerThanQueryMemory));
+        }
+        match self.read(call, inputs, shard).await {
+            Err(error) if exceeds_query_memory(&error) => {
                 // Other failures depend on what else runs on the device.
-                if classify(&error, FailedStatement::Other) == ErrorCode::QueryMemoryLimitExceeded {
-                    self.remember_oversized(call, search, key)?;
+                if let Some(relation) = relation
+                    && classify(&error, FailedStatement::Other) == ErrorCode::QueryMemoryLimitExceeded
+                {
+                    search.cache.remember_unfit_read(key, relation, free_bytes).map_err(execution_error)?;
                 }
-                return Ok(Err(VectorIndexCacheBypass::DatasetLargerThanQueryMemory));
+                Ok(Err(VectorIndexCacheBypass::DatasetLargerThanQueryMemory))
             },
-            result => result?,
+            result => result.map(Ok),
         }
-        if self.source_is_unchanged(call, index_call.dataset_input, shard).await {
-            return Ok(Ok(()));
+    }
+
+    /// Puts the children at `inputs` on the device, and of a split child the
+    /// part at `shard`. The next plan checks their source files.
+    async fn read(
+        &self,
+        call: &mut CallExecution<'_>,
+        inputs: &[usize],
+        shard: Option<VectorSearchShard>,
+    ) -> DataFusionResult<()> {
+        let is_read = |input: &usize| self.dataset_shards.contains_key(input) || call.uploaded.handle(*input).is_none();
+        let read = inputs.iter().copied().filter(is_read).map(|input| (input, shard)).collect::<Vec<_>>();
+        call.unchecked_reads.extend(&read);
+        match call.upload(inputs, shard).await {
+            Err(error) => Err(self.read_error(&call.task_context, &read, error).await),
+            Ok(()) => Ok(()),
         }
-        // A single read of an unfiltered dataset can still answer the call.
-        if search.row_filter.is_some() || shard.is_some() {
-            call.uploaded.release(index_call.dataset_input);
+    }
+
+    /// The error of a failed read of `inputs`, which names a changed source file
+    /// as the cause.
+    pub(super) async fn read_error(
+        &self,
+        task_context: &TaskContext,
+        inputs: &[(usize, Option<VectorSearchShard>)],
+        error: DataFusionError,
+    ) -> DataFusionError {
+        let code = classify(&error, FailedStatement::Other);
+        let has_other_cause = matches!(code.kind(), ErrorKind::Cancelled | ErrorKind::ResourceExhausted)
+            || matches!(code, ErrorCode::SourceChanged | ErrorCode::DeviceFault | ErrorCode::CleanupFailed);
+        if has_other_cause || !self.searches_neighbors() {
+            return error;
         }
-        Ok(Err(VectorIndexCacheBypass::SourceChanged))
+        for (input, shard) in inputs {
+            if matches!(self.source_is_unchanged(task_context, *input, *shard).await, Ok(false)) {
+                return self.source_changed().with_source(error).into();
+            }
+        }
+        error
+    }
+
+    /// Fails when a source file of the relations that were read since the last
+    /// check is not the one that was planned.
+    async fn require_planned_sources(&self, call: &mut CallExecution<'_>) -> DataFusionResult<()> {
+        let reads = mem::take(&mut call.unchecked_reads);
+        if !self.searches_neighbors() {
+            return Ok(());
+        }
+        for (input, shard) in reads {
+            if !self.source_is_unchanged(&call.task_context, input, shard).await? {
+                return Err(self.source_changed().into());
+            }
+        }
+        Ok(())
+    }
+
+    fn searches_neighbors(&self) -> bool {
+        self.spec.splittable_search().is_some()
+    }
+
+    fn source_changed(&self) -> Error {
+        Error::new(
+            ErrorCode::SourceChanged,
+            S::TEXT.operations.execute,
+            format!(
+                "{}: a source file changed after the query was planned; run the query again, and first create the \
+                 table again if objects under its prefix were overwritten",
+                self.spec.operation_name()
+            ),
+        )
     }
 
     /// Whether the files of a child still have the identities of its plan. A
     /// child without such files has nothing that can change.
     async fn source_is_unchanged(
         &self,
-        call: &CallExecution<'_>,
+        task_context: &TaskContext,
         input: usize,
         shard: Option<VectorSearchShard>,
-    ) -> bool {
-        let part = shard.and_then(|shard| {
-            self.dataset_shards.get(&input).and_then(|dataset| dataset.shards.get(shard.position.index as usize))
-        });
-        let producer = part.map_or(&self.inputs[input], |part| &part.producer);
-        let mut pending = vec![producer.as_ref()];
+    ) -> DataFusionResult<bool> {
+        let mut pending = vec![self.producer_of(input, shard).as_ref()];
         while let Some(plan) = pending.pop() {
             let Some(native) = plan.downcast_ref::<AlgeonNativeExec>() else { continue };
-            if !source_files_are_unchanged(native.native_plan(), &call.task_context.runtime_env()).await {
-                return false;
+            if !source_files_are_unchanged(native.native_plan(), &task_context.runtime_env()).await? {
+                return Ok(false);
             }
             pending.extend(native.gpu_inputs().iter().map(AsRef::as_ref));
         }
-        true
+        Ok(true)
+    }
+
+    /// The child at `input`, or its part at `shard` when it is split.
+    fn producer_of(&self, input: usize, shard: Option<VectorSearchShard>) -> &Arc<dyn ExecutionPlan> {
+        shard
+            .and_then(|shard| self.dataset_shards.get(&input)?.shards.get(shard.position.index as usize))
+            .map_or(&self.inputs[input], |part| &part.producer)
+    }
+
+    fn native_plan_of(&self, input: usize, shard: Option<VectorSearchShard>) -> Option<&QueryPlan> {
+        self.producer_of(input, shard).downcast_ref::<AlgeonNativeExec>().map(AlgeonNativeExec::native_plan)
     }
 
     fn retained_index(
@@ -984,36 +1125,35 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         search.cache.retain(&key).map_err(|error| relation_execution_error(&self.spec, error))
     }
 
-    fn remember_oversized(
-        &self,
-        call: &CallExecution<'_>,
-        search: &IndexedSearch<'_>,
-        key: &ResidentVectorIndexKey,
-    ) -> Result<()> {
-        search
-            .cache
-            .remember_oversized_dataset(key, call.context.device_budget_bytes())
-            .map_err(|error| relation_execution_error(&self.spec, error))
-    }
-
-    /// Memory of `rows` dataset rows.
-    fn rows_memory(&self, call: &CallExecution<'_>, exact: &ExactSearchCall, rows: u64) -> Result<VectorRowsMemory> {
+    /// Memory of the vectors and identifiers of `rows` dataset rows.
+    fn vectors_memory(&self, call: &CallExecution<'_>, exact: &ExactSearchCall, rows: u64) -> Result<VectorRowsMemory> {
         let Some(queries) = call.uploaded.handle(exact.queries_input) else {
-            return Ok(VectorRowsMemory { row_bytes: 0, matrix_bytes: 0 });
+            return Ok(VectorRowsMemory::without_vectors(0));
         };
         vector_rows_memory(call.context, queries, &exact.queries, &exact.neighbor_id_type, rows)
-            .map(|memory| memory.with_columns(&exact.passthrough_types, rows))
             .map_err(|error| relation_execution_error(&self.spec, error))
     }
 
-    /// Whether the query can allocate `bytes` beside the relations that it holds.
-    fn fits_query_memory(&self, call: &CallExecution<'_>, bytes: u64) -> Result<bool> {
+    /// Memory of the dataset columns that the result repeats, for `rows` rows.
+    /// The Parquet footers give the size of strings and lists.
+    fn dataset_column_bytes(&self, index_call: &ResidentIndexCall, exact: &ExactSearchCall, rows: u64) -> u64 {
+        index_call
+            .dataset_columns
+            .and_then(|columns| vector_dataset_column_bytes(self.native_plan_of(columns, None)?, rows))
+            .unwrap_or_else(|| {
+                let row_bytes = exact.passthrough_types.iter().filter_map(DataType::primitive_width).sum::<usize>();
+                rows.saturating_mul(row_bytes as u64)
+            })
+    }
+
+    /// Memory that the query can allocate beside the relations that it holds.
+    fn free_query_memory(&self, call: &CallExecution<'_>) -> Result<u64> {
         let held_bytes = call
             .context
             .attempt_allocation_domain_usage()
             .map_err(|error| relation_execution_error(&self.spec, error))?
             .map_or(0, |usage| usage.current_bytes);
-        Ok(bytes.saturating_add(held_bytes) <= call.context.device_budget_bytes())
+        Ok(call.context.device_budget_bytes().saturating_sub(held_bytes))
     }
 
     fn row_filter_counts(
@@ -1085,21 +1225,12 @@ impl CallExecution<'_> {
         let rows_before = self.uploaded.relation_rows;
         let result = self.staged.upload(inputs, part, self.context, &self.task_context, &mut self.uploaded).await;
         // Counted here, and also after a failure, because a call can end
-        // between two shards.
-        self.function_call.add_input_rows(self.uploaded.relation_rows - rows_before);
+        // between two shards. The function does not compute with columns that
+        // the result only repeats, so they add no input row.
+        if inputs.iter().any(|input| Some(*input) != self.dataset_columns) {
+            self.function_call.add_input_rows(self.uploaded.relation_rows - rows_before);
+        }
         result
-    }
-
-    /// Reads the child at `input`, which only holds columns that the result
-    /// repeats. The function does not compute with its rows, so they are no
-    /// input rows of the call.
-    async fn upload_passthrough_columns(
-        &mut self,
-        input: usize,
-        shard: Option<VectorSearchShard>,
-    ) -> DataFusionResult<()> {
-        let part = shard.map(|shard| shard.position.index as usize);
-        self.staged.upload(&[input], part, self.context, &self.task_context, &mut self.uploaded).await
     }
 }
 

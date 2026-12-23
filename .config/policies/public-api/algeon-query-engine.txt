@@ -51,9 +51,9 @@ pub query_engine::exec::VectorRowsMemory::matrix_bytes: u64
 pub query_engine::exec::VectorRowsMemory::row_bytes: u64
 impl query_engine::exec::VectorRowsMemory
 pub const fn query_engine::exec::VectorRowsMemory::exact_search_bytes(self) -> u64
-pub fn query_engine::exec::VectorRowsMemory::of_columns(&[arrow_schema::datatype::DataType], u64) -> Self
 pub const fn query_engine::exec::VectorRowsMemory::read_bytes(self) -> u64
-pub fn query_engine::exec::VectorRowsMemory::with_columns(self, &[arrow_schema::datatype::DataType], u64) -> Self
+pub const fn query_engine::exec::VectorRowsMemory::with_column_bytes(self, u64) -> Self
+pub const fn query_engine::exec::VectorRowsMemory::without_vectors(u64) -> Self
 pub struct query_engine::exec::VectorSearchShard
 pub query_engine::exec::VectorSearchShard::first_row: u64
 pub query_engine::exec::VectorSearchShard::position: query_runtime::metrics::vector_index::VectorShardPosition

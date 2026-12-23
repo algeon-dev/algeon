@@ -36,9 +36,9 @@ pub enum VectorIndexCacheBypass {
     FilteredInput,
     /// Few source rows pass the predicate, so an exact search over them replaces the index search.
     SelectiveFilter,
-    /// The index search found fewer neighbors than rows pass the predicate, so an exact search replaced it.
+    /// The index search found too few neighbors for some queries, so an exact search ran for these queries.
     IncompleteSearch,
-    /// A source file changed after the query was planned, so its rows are not those of the index key.
+    /// A source file changed after the query was planned, which ended the query.
     SourceChanged,
     /// The dataset has no rows.
     EmptyDataset,

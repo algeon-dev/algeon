@@ -110,8 +110,8 @@ pub use vector_algorithm::{
     VectorIndexSearch, VectorIvfFlatParams, VectorIvfPqCodebookKind, VectorIvfPqParams, VectorKMeansInit,
     VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams, VectorPcaParams, VectorPcaSolver,
     VectorRelationBinding, VectorResidentIndexSearchParams, VectorRowFilter, VectorRowIdBinding, VectorTopKParams,
-    canonicalize_cuvs_options, vector_dataset_column_shards, vector_dataset_fingerprint, vector_dataset_shards,
-    vector_kmeans_output_schema, vector_knn_output_schema, vector_pairwise_distance_output_schema,
-    vector_pca_output_schema, vector_rowset_fingerprint, vector_shard_merge_plan, vector_shard_prefers_exact_search,
-    vector_top_k_output_schema,
+    canonicalize_cuvs_options, vector_dataset_column_bytes, vector_dataset_column_shards, vector_dataset_fingerprint,
+    vector_dataset_rows, vector_dataset_shards, vector_kmeans_output_schema, vector_knn_output_schema,
+    vector_pairwise_distance_output_schema, vector_pca_output_schema, vector_rowset_fingerprint,
+    vector_shard_merge_plan, vector_shard_prefers_exact_search, vector_top_k_output_schema,
 };

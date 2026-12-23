@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     ops::Range,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -57,7 +57,11 @@ use datafusion::{
 };
 use futures::{StreamExt, TryStreamExt};
 use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
-use query_engine::exec::{set_vector_after_row_filter_hook_for_tests, set_vector_shard_element_limit_for_tests};
+use query_engine::exec::{
+    set_vector_after_index_build_hook_for_tests, set_vector_after_row_filter_hook_for_tests,
+    set_vector_shard_element_limit_for_tests,
+};
+use query_runtime::runtime::ExecutionContext;
 use tokio::runtime::Builder as TestRuntimeBuilder;
 #[cfg(feature = "cugraph")]
 use tokio::{
@@ -1574,25 +1578,60 @@ async fn try_knn(
     options: AttemptOptions,
     after_planning: impl FnOnce(),
 ) -> Result<KnnRun, DataFusionError> {
+    let (batches, mut run) = attempt_knn(backend, ctx, call, options, after_planning).await;
+    for batch in &batches? {
+        run.ordinals.extend(batch.column(3).as_any().downcast_ref::<UInt64Array>().expect("UInt64 ordinals").values());
+        let queries = batch.column(0).as_any().downcast_ref::<Int64Array>().expect("Int64 query ids");
+        let ids = batch.column(1).as_any().downcast_ref::<Int64Array>().expect("Int64 neighbor ids");
+        let distances = batch.column(2).as_any().downcast_ref::<Float32Array>().expect("Float32 distances");
+        run.neighbors
+            .extend((0..batch.num_rows()).map(|row| (queries.value(row), ids.value(row), distances.value(row))));
+    }
+    Ok(run)
+}
+
+/// The index cache outcomes of `call`, which `after_planning` ends by changing
+/// a source file after its planning.
+async fn run_changed_knn(
+    backend: &GpuBackend,
+    ctx: &SessionContext,
+    call: &str,
+    after_planning: impl FnOnce(),
+) -> Vec<String> {
+    let (batches, run) = attempt_knn(backend, ctx, call, AttemptOptions::default(), after_planning).await;
+    let error = batches.expect_err("a source file changed");
+    assert_source_changed(&error, call);
+    run.outcomes
+}
+
+fn assert_source_changed(error: &DataFusionError, context: &str) {
+    let adapter = error.find_algeon_error().expect("adapter error");
+    assert_eq!(adapter.code(), ErrorCode::SourceChanged, "{context}: {error}");
+    assert!(error.to_string().contains("a source file changed after the query was planned"), "{context}: {error}");
+}
+
+/// The rows of `call`, and its cache outcomes without neighbors.
+async fn attempt_knn(
+    backend: &GpuBackend,
+    ctx: &SessionContext,
+    call: &str,
+    options: AttemptOptions,
+    after_planning: impl FnOnce(),
+) -> (Result<Vec<RecordBatch>, DataFusionError>, KnnRun) {
     let attempt = backend.begin_attempt(options).expect("begin kNN attempt");
     let sql = format!("SELECT query_id, neighbor_id, distance, neighbor_ordinal FROM {call} ORDER BY query_id, rank");
     let plan = attempt.plan_sql(ctx, &sql).await.expect("plan kNN");
     after_planning();
-    let batches = attempt.execute_physical_plan(plan, ctx)?.try_collect::<Vec<_>>().await?;
-    let mut neighbors = Vec::new();
-    let mut ordinals = Vec::new();
-    for batch in &batches {
-        ordinals.extend(batch.column(3).as_any().downcast_ref::<UInt64Array>().expect("UInt64 ordinals").values());
-        let ids = |column: usize| batch.column(column).as_any().downcast_ref::<Int64Array>().expect("Int64 ids");
-        let distances = batch.column(2).as_any().downcast_ref::<Float32Array>().expect("Float32 distances");
-        neighbors.extend((0..batch.num_rows()).map(|row| (ids(0).value(row), ids(1).value(row), distances.value(row))));
-    }
+    let batches = match attempt.execute_physical_plan(plan, ctx) {
+        Ok(stream) => stream.try_collect::<Vec<_>>().await,
+        Err(error) => Err(error),
+    };
     attempt.completion().await;
     let execution = attempt.sealed_native_execution_snapshot().expect("sealed kNN execution");
     let cache_rows = &execution.metrics.vector_index_cache_rows;
-    Ok(KnnRun {
-        neighbors,
-        ordinals,
+    let run = KnnRun {
+        neighbors: Vec::new(),
+        ordinals: Vec::new(),
         exact_searches: cache_rows.iter().map(|row| row.exact_search.clone()).collect(),
         outcomes: cache_rows
             .iter()
@@ -1611,7 +1650,8 @@ async fn try_knn(
             })
             .collect(),
         parquet_files: execution.metrics.parquet_files,
-    })
+    };
+    (batches, run)
 }
 
 /// Writes `rows` distinct 8-dimensional points whose first coordinate starts at `offset`.
@@ -1964,6 +2004,7 @@ async fn filtered_searches_read_the_index_of_the_whole_table_and_match_brute_for
         assert_eq!(run_knn(&backend, &ctx, &whole).await.outcomes, ["hit"], "{function}");
     }
     a_bound_filter_value_selects_other_rows_of_the_same_index(&backend, &ctx).await;
+    a_partition_predicate_follows_the_rules_of_every_filter(&backend, &ctx).await;
     a_search_that_misses_kept_rows_runs_again_without_the_index(&backend, &ctx).await;
     predicates_that_need_more_than_one_row_keep_their_meaning(&backend, &ctx).await;
     close_cuvs_test_backend(backend, ctx);
@@ -2013,86 +2054,121 @@ async fn predicates_that_need_more_than_one_row_keep_their_meaning(backend: &Gpu
     }
 }
 
-/// Rewriting a file between its listing, the reads of one search and the next
-/// search never combines two versions of it.
+/// Rows of the file `b.parquet` that a rewrite leaves. The file has five row
+/// groups with the last rows of the items.
+const REWRITES: [(&str, Range<i64>); 4] = [
+    ("the same rows", 49_152..ITEM_ROWS),
+    ("fewer row groups", 49_152..98_304),
+    ("more row groups", 49_152..ITEM_ROWS + 32_768),
+    // The rows of a predicate over the ids move to other row groups.
+    ("shifted rows", 65_536..ITEM_ROWS + 16_384),
+];
+
+/// A file that changes after planning ends a search that reads it. Without the
+/// error, the search would read the planned row groups of the new file.
 // The cache share sets the device limit, which one process installs once.
 #[tokio::test]
-async fn searches_answer_from_one_version_of_rewritten_files() {
+async fn a_search_that_reads_a_changed_file_fails_and_the_next_one_answers() {
     let backend = cuvs_test_backend(GpuExecutionMode::NativePreferred, 1024 * 1024 * 1024);
     let dir = tempfile::tempdir().expect("temporary Parquet directory");
     let (function, options) = WIDE_SEARCHES[0];
-    // Both versions have the same rows and categories, so only the vectors tell them apart.
-    let rewrite = |path: &std::path::Path, socks_offset: f32| {
-        write_items_file(path, "b.parquet", 49_152..ITEM_ROWS, socks_offset);
-    };
-    for (table, predicate, shard_elements) in [
-        ("filtered", "category = 'socks'", None),
-        ("whole", "true", None),
-        ("sharded", "category = 'socks'", Some(2 * ITEM_GROUP_ELEMENTS)),
-        ("sharded_whole", "true", Some(2 * ITEM_GROUP_ELEMENTS)),
+    let shards = Some(2 * ITEM_GROUP_ELEMENTS);
+    for (table, predicate, shard_elements, rewrites) in [
+        ("filtered", "category = 'socks'", None, &REWRITES[..]),
+        ("pruned", "id > 110000 AND id <= 130000", None, &REWRITES[3..]),
+        ("whole", "true", None, &REWRITES[..1]),
+        ("sharded", "category = 'socks'", shards, &REWRITES[1..3]),
+        ("sharded_whole", "true", shards, &REWRITES[..1]),
     ] {
         set_vector_shard_element_limit_for_tests(shard_elements);
         let path = dir.path().join(table);
         std::fs::create_dir(&path).expect("table directory");
         write_items(&path, 0.0);
-        let ctx = cuvs_session(&backend);
-        register_items(&ctx, table, &path).await;
         let relations = item_relations(table, predicate);
         let call = |function: &str, options: &str| {
             format!("{function}({relations}, k => 5, metric => 'sqeuclidean'{options})")
         };
         let indexed = call(function, &format!(", {options}"));
         let exact = call("cuvs_brute_force_knn", "");
-        let first = run_knn(&backend, &ctx, &indexed).await;
-        assert!(first.outcomes.iter().any(|outcome| outcome.starts_with("built")), "{table}: {:?}", first.outcomes);
+        for (rewrite, rows) in rewrites {
+            let context = format!("{table}: {rewrite}");
+            // A new session lists the files again.
+            let ctx = cuvs_session(&backend);
+            register_items(&ctx, table, &path).await;
+            let before = run_knn(&backend, &ctx, &exact).await;
+            let change = |rows: Range<i64>, socks_offset| write_items_file(&path, "b.parquet", rows, socks_offset);
+            assert!(
+                run_changed_knn(&backend, &ctx, &exact, || change(rows.clone(), 2.0)).await.is_empty(),
+                "{context}"
+            );
 
-        // The file changes after planning. An unfiltered search still finds the planned version.
-        let run = try_knn(&backend, &ctx, &indexed, AttemptOptions::default(), || rewrite(&path, 2.0))
-            .await
-            .expect("kNN rows");
-        if predicate == "true" {
-            assert!(run.outcomes.iter().all(|outcome| outcome.starts_with("hit")), "{table}: {:?}", run.outcomes);
-            assert_eq!(run.neighbors, first.neighbors, "{table}");
-        } else {
-            assert_eq!(run.outcomes, ["bypass(source_changed)"], "{table}");
-            assert_same_distances(&run.neighbors, &run_knn(&backend, &ctx, &exact).await.neighbors, table);
+            // The index is missing, so the search reads the changed file.
+            let ctx = cuvs_session(&backend);
+            register_items(&ctx, table, &path).await;
+            let outcomes = run_changed_knn(&backend, &ctx, &indexed, || change(rows.clone(), 3.0)).await;
+            // Only the first shard has no row of the changed file.
+            let (changed, others) =
+                outcomes.iter().partition::<Vec<_>, _>(|outcome| *outcome == "bypass(source_changed)");
+            assert_eq!(changed.len(), 1, "{context}: {outcomes:?}");
+            assert!(others.iter().all(|outcome| outcome.contains("#0/")), "{context}: {outcomes:?}");
+
+            // The next query plans the new version, and no index of the failed one answers it.
+            let ctx = cuvs_session(&backend);
+            register_items(&ctx, table, &path).await;
+            let after = run_knn(&backend, &ctx, &exact).await;
+            assert_ne!(after.neighbors, before.neighbors, "{context}");
+            for _ in 0..2 {
+                assert_same_distances(&run_knn(&backend, &ctx, &indexed).await.neighbors, &after.neighbors, &context);
+            }
+
+            // Without a filter, the retained index of the planned version answers. The queries read the first file.
+            if predicate == "true" {
+                let retained =
+                    try_knn(&backend, &ctx, &indexed, AttemptOptions::default(), || change(rows.clone(), 4.0)).await;
+                assert_same_distances(&retained.expect("the index answers").neighbors, &after.neighbors, &context);
+            }
+            change(49_152..ITEM_ROWS, 0.0);
         }
 
-        // The next query sees the new version, although the table keeps its file list.
-        let rebuilt = run_knn(&backend, &ctx, &indexed).await;
-        let built = rebuilt.outcomes.iter().filter(|outcome| outcome.starts_with("built")).count();
-        assert_eq!(built, if shard_elements.is_some() { 3 } else { 1 }, "{table}: {:?}", rebuilt.outcomes);
-        assert_same_distances(&rebuilt.neighbors, &run_knn(&backend, &ctx, &exact).await.neighbors, table);
+        // The read of a file that is gone fails for the same reason.
+        let ctx = cuvs_session(&backend);
+        register_items(&ctx, table, &path).await;
+        let changed = path.join("b.parquet");
+        for call in [&exact, &indexed] {
+            run_changed_knn(&backend, &ctx, call, || std::fs::remove_file(&changed).expect("remove the file")).await;
+            write_items_file(&path, "b.parquet", 49_152..ITEM_ROWS, 5.0);
+        }
 
-        // The file changes after planning, and the index of the planned version is missing.
-        rewrite(&path, 3.0);
-        let run = try_knn(&backend, &ctx, &indexed, AttemptOptions::default(), || rewrite(&path, 4.0))
-            .await
-            .expect("kNN rows");
-        assert_eq!(run.outcomes.iter().filter(|outcome| outcome.contains("source_changed")).count(), 1, "{table}");
-        assert!(run.outcomes.iter().all(|outcome| !outcome.starts_with("built #1")), "{table}: {:?}", run.outcomes);
-        assert_same_distances(&run.neighbors, &run_knn(&backend, &ctx, &exact).await.neighbors, table);
-
-        // The file changes between the read of the filter and that of the dataset.
+        // The file changes between two reads of one search.
         if predicate != "true" {
-            rewrite(&path, 5.0);
             let changed = path.clone();
             set_vector_after_row_filter_hook_for_tests(move || {
                 write_items_file(&changed, "b.parquet", 49_152..ITEM_ROWS, 6.0);
             });
-            let run = run_knn(&backend, &ctx, &indexed).await;
-            assert!(
-                run.outcomes.iter().any(|row| row == &format!("bypass(source_changed) {}/{ITEM_ROWS}", ITEM_ROWS / 4)),
-                "{:?}",
-                run.outcomes
-            );
-            assert_same_distances(&run.neighbors, &run_knn(&backend, &ctx, &exact).await.neighbors, table);
+            let outcomes = run_changed_knn(&backend, &ctx, &indexed, || {}).await;
+            assert!(outcomes.iter().any(|outcome| outcome == "bypass(source_changed)"), "{table}: {outcomes:?}");
         }
-        drop(ctx);
+        if shard_elements.is_some() {
+            *REPLACED_FILE.lock().expect("replaced file") = Some(changed);
+            set_vector_after_index_build_hook_for_tests(Some(replace_file_once));
+            // The replaced file spans the shards after the first one.
+            assert!(run_changed_knn(&backend, &ctx, &exact, || {}).await.is_empty(), "{table}");
+            set_vector_after_index_build_hook_for_tests(None);
+            assert!(REPLACED_FILE.lock().expect("replaced file").is_none(), "{table}: the hook ran");
+        }
     }
     set_vector_shard_element_limit_for_tests(None);
     let ctx = cuvs_session(&backend);
     close_cuvs_test_backend(backend, ctx);
+}
+
+/// The file `b.parquet` that the search of the next shard replaces.
+static REPLACED_FILE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+fn replace_file_once(_context: &ExecutionContext) {
+    if let Some(path) = REPLACED_FILE.lock().expect("replaced file").take() {
+        write_items_file(path.parent().expect("table directory"), "b.parquet", 49_152..ITEM_ROWS, 7.0);
+    }
 }
 
 const WIDE_ITEM_ROWS: i64 = 250_000;
@@ -2196,6 +2272,25 @@ async fn a_filtered_search_stays_within_the_query_memory() {
     let error = run_capped_knn(&backend, &ctx, &repeat("true"), 90 * MIB).await.expect_err("the copies do not fit");
     assert_eq!(error.find_algeon_error().map(|error| error.code()), Some(ErrorCode::QueryMemoryLimitExceeded));
 
+    // The names have 100 bytes, so the table fits without them only. A call that repeats them
+    // reads the kept rows, and it does not keep the next one from building the index.
+    let named = |columns: &str, options: &str| {
+        let options = format!("k => 5, n_lists => 16, n_probes => 16{options}");
+        call("cuvs_ivf_flat", "named", kept, "position < 10", &options)
+            .replace("SELECT id, vector FROM", &format!("SELECT position AS id, vector{columns} FROM"))
+    };
+    let mut files = Vec::new();
+    for _ in 0..2 {
+        let run = run_capped_knn(&backend, &ctx, &named(", id AS name", ", dataset_columns => ['name']"), 150 * MIB)
+            .await
+            .expect("the kept rows fit");
+        assert_eq!(run.outcomes, ["bypass(dataset_larger_than_query_memory) 30000/250000"]);
+        files.push(run.parquet_files);
+    }
+    assert_eq!(files[0], files[1], "the size of the names is known before the read");
+    let run = run_capped_knn(&backend, &ctx, &named("", ""), 150 * MIB).await.expect("the vectors fit");
+    assert_eq!(run.outcomes, ["built 30000/250000"]);
+
     // Few rows pass by the rule, but an exact search over them does not fit.
     let options = "k => 100, n_lists => 1024, n_probes => 16";
     let most = "position < 150000";
@@ -2245,6 +2340,93 @@ async fn a_filtered_search_stays_within_the_query_memory() {
     assert_eq!(adapter.code(), ErrorCode::QueryMemoryLimitExceeded, "{error}");
     assert!(error.to_string().contains("found too few neighbors for 6 queries"), "{error}");
     close_cuvs_test_backend(backend, ctx);
+}
+
+/// The files of a region hold its rows, so a predicate over the region selects
+/// whole files. DataFusion alone evaluates `md5`, and then the call has only the
+/// relation of the selected files.
+async fn a_partition_predicate_follows_the_rules_of_every_filter(backend: &GpuBackend, ctx: &SessionContext) {
+    const SMALL_ROWS: i64 = 500;
+    const ROWS: i64 = 65_536;
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    for (region, rows) in [("large", 0..ROWS - SMALL_ROWS), ("small", ROWS - SMALL_ROWS..ROWS)] {
+        let path = dir.path().join(format!("region={region}"));
+        std::fs::create_dir(&path).expect("region directory");
+        write_items_file(&path, "part.parquet", rows, 0.0);
+    }
+    let partitioned = ParquetReadOptions::default().table_partition_cols(vec![("region".into(), DataType::Utf8)]);
+    ctx.register_parquet("regional", dir.path().to_str().expect("UTF-8 path"), partitioned).await.expect("regional");
+    let host_only = |region: &str| format!("md5(region) = md5('{region}')");
+    let cheap = (0..ROWS - SMALL_ROWS).filter(|row| row % 5 != 0 && row * 37 % 1_000 < 700).count();
+    let call = |function: &str, predicate: &str, options: &str| {
+        let relations =
+            item_relations("regional", predicate).replace("id > 199990", "id > 199990 AND region = 'large'");
+        format!("{function}({relations}, k => 5, metric => 'sqeuclidean'{options})")
+    };
+    for (function, options, few_rows_options) in [
+        (WIDE_SEARCHES[0].0, WIDE_SEARCHES[0].1, "n_lists => 1024, n_probes => 1024"),
+        (WIDE_SEARCHES[1].0, WIDE_SEARCHES[1].1, "n_lists => 1024, n_probes => 1024, pq_dim => 8"),
+        (WIDE_SEARCHES[2].0, WIDE_SEARCHES[2].1, "graph_degree => 512, intermediate_graph_degree => 1024"),
+    ] {
+        // No index can be built over the small region with these options.
+        for (predicate, rows) in [("region = 'small'".to_string(), " 500/65536"), (host_only("small"), "")] {
+            let search = call(function, &predicate, &format!(", {few_rows_options}"));
+            let plan = plan_sql(ctx, &format!("SELECT * FROM {search}")).await;
+            let rendered = displayable(plan.as_ref()).indent(false).to_string();
+            assert!(rendered.contains("index_cache=eligible, exact_search_if=matching_rows<="), "{rendered}");
+            let run = run_knn(backend, ctx, &search).await;
+            assert_eq!(run.outcomes, [format!("bypass(selective_filter){rows}")], "{search}");
+            assert_eq!(run.exact_searches, [Some("used".to_string())], "{search}");
+            let brute_force = run_knn(backend, ctx, &call("cuvs_brute_force_knn", &predicate, "")).await;
+            assert_same_distances(&run.neighbors, &brute_force.neighbors, &search);
+        }
+
+        // A region and a condition on its rows select part of one index of the whole table.
+        let mixed = "region = 'large' AND price < 700";
+        let large = ROWS - SMALL_ROWS;
+        for (predicate, outcome) in [
+            (mixed, format!("built {cheap}/{ROWS}")),
+            ("region = 'large'", format!("hit {large}/{ROWS}")),
+            ("true", "hit".to_string()),
+        ] {
+            let search = call(function, predicate, &format!(", {options}"));
+            assert_eq!(run_knn(backend, ctx, &search).await.outcomes, [outcome], "{search}");
+        }
+        let search = call(function, &host_only("large"), &format!(", {options}"));
+        for outcome in ["built", "hit"] {
+            let run = run_knn(backend, ctx, &search).await;
+            assert_eq!(run.outcomes, [outcome], "{search}");
+            assert_eq!(run.exact_searches, [Some("many_rows".to_string())], "{search}");
+        }
+    }
+
+    // The query lies among the 300 rows of the second file. They fill one list, and `k` is larger.
+    let far = dir.path().join("region=far");
+    std::fs::create_dir(&far).expect("region directory");
+    write_index_vectors(&far.join("near.parquet"), 60_000, 0.0, 16_384);
+    write_index_vectors(&far.join("far.parquet"), 300, 100.0, 16_384);
+    let partitioned = ParquetReadOptions::default().table_partition_cols(vec![("region".into(), DataType::Utf8)]);
+    ctx.register_parquet("clustered", dir.path().to_str().expect("UTF-8 path"), partitioned).await.expect("clustered");
+    let vector = "d0, d1, d2, d3, d4, d5, d6, d7";
+    let search = |function: &str, options: &str| {
+        format!(
+            "{function}(dataset => (SELECT id, {vector} FROM clustered WHERE {}), \
+             queries => (SELECT id, {vector} FROM clustered WHERE region = 'far' AND d0 >= 100 AND id < 1010), \
+             k => 400, metric => 'sqeuclidean'{options})",
+            host_only("far")
+        )
+    };
+    let exact = run_knn(backend, ctx, &search("cuvs_brute_force_knn", "")).await;
+    for outcome in ["built", "hit"] {
+        let run = run_knn(backend, ctx, &search("cuvs_ivf_flat", ", n_lists => 4, n_probes => 1")).await;
+        let outcomes = run.outcomes.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        assert_eq!(outcomes, BTreeSet::from([outcome, "bypass(incomplete_search)"]));
+        assert_eq!(run.neighbors.len(), 4_000);
+        // Both files count their identifiers from the same value.
+        let distances = |run: &KnnRun| run.neighbors.iter().map(|row| row.2).collect::<Vec<_>>();
+        let close = distances(&run).iter().zip(distances(&exact)).all(|(left, right)| (left - right).abs() < 1e-1);
+        assert!(close, "{:?} {:?}", run.neighbors, exact.neighbors);
+    }
 }
 
 /// The filter follows the bound value, which the index key does not contain.
@@ -2402,7 +2584,7 @@ async fn shards_return_the_neighbors_and_ordinals_of_one_search() {
     // Seven fit in the second round, which leaves a last shard without an index.
     // Its exact distances then merge with those of the index.
     for (groups, shards, indexed, metrics) in
-        [(2, 4, 4, ["sqeuclidean"].as_slice()), (7, 2, 1, ["cosine", "inner_product"].as_slice())]
+        [(2, 4, 4, ["sqeuclidean"].as_slice()), (7, 2, 1, ["sqeuclidean", "cosine", "inner_product"].as_slice())]
     {
         for metric in metrics {
             let call = |function: &str, k: usize, options: &str| {
@@ -2678,7 +2860,6 @@ async fn shards_above_the_cache_share_leave_the_others_in_the_cache() {
         assert_same_distances(&run.neighbors, &exact.neighbors, &call);
         previous.push(run.outcomes);
     }
-    eprintln!("{:?} {previous:?}", first.outcomes);
     let count = |outcome: &str| previous[2].iter().filter(|row| row.starts_with(outcome)).count();
     assert!(count("hit") > 0 && count("bypass(cache_share_in_use)") > 0, "{previous:?}");
     assert_eq!(count("hit") + count("bypass(cache_share_in_use)"), 4, "{previous:?}");
@@ -2952,14 +3133,21 @@ async fn neighbors_carry_the_columns_of_their_dataset_and_query_rows() {
     }
     let partitioned = ParquetReadOptions::default().table_partition_cols(vec![("region".into(), DataType::Utf8)]);
     ctx.register_parquet("regions", regions.path().to_str().expect("UTF-8 path"), partitioned).await.expect("regions");
-    for (dataset, column) in [
-        (format!("SELECT id, region AS place, {vector} FROM regions"), "place"),
+    let without_columns = format!(
+        "{function}(dataset => (SELECT id, {vector} FROM regions), \
+         queries => (SELECT id, {vector} FROM products WHERE id > 199980), k => 8, metric => 'sqeuclidean', {options})"
+    );
+    assert_eq!(run_knn(&backend, &ctx, &without_columns).await.outcomes, ["built"]);
+    for (dataset, column, outcomes_of_calls) in [
+        // The index does not depend on a column that the result repeats.
+        (format!("SELECT id, region AS place, {vector} FROM regions"), "place", ["hit", "hit"]),
         (
             format!(
                 "SELECT id, 'east' AS place, title, {vector} FROM regions WHERE region = 'east' \
                  UNION ALL SELECT id, 'west', title, {vector} FROM regions WHERE region = 'west'"
             ),
             "title",
+            ["built", "hit"],
         ),
     ] {
         let call = format!(
@@ -2968,7 +3156,7 @@ async fn neighbors_carry_the_columns_of_their_dataset_and_query_rows() {
              dataset_columns => ['{column}'], {options})"
         );
         let sql = format!("SELECT neighbor_id, {column} FROM {call}");
-        for outcome in ["built", "hit"] {
+        for outcome in outcomes_of_calls {
             let (rows, outcomes, _) =
                 run_text(&backend, &ctx, &sql, AttemptOptions::default(), || {}).await.expect(&call);
             assert_eq!(outcomes, [outcome], "{call}");
@@ -3026,9 +3214,9 @@ async fn repeated_columns_and_index_come_from_one_version_of_a_file() {
              queries => (SELECT id, {vector} FROM {table} ORDER BY id DESC LIMIT 20), \
              k => 5, metric => 'sqeuclidean', n_lists => 8, n_probes => 8, dataset_columns => ['title'])"
         );
-        let run = async |after_planning: Box<dyn FnOnce()>| {
+        let run = async || {
             let (rows, outcomes, _) =
-                run_text(&backend, &ctx, &sql, AttemptOptions::default(), after_planning).await.expect(table);
+                run_text(&backend, &ctx, &sql, AttemptOptions::default(), || {}).await.expect(table);
             assert_eq!(rows.len(), 100, "{table}: {outcomes:?}");
             for row in rows.iter().filter(|row| row[1] != "NULL") {
                 assert_eq!(row[1].starts_with("second"), row[0].len() == 7, "{table}: {row:?} {outcomes:?}");
@@ -3036,14 +3224,15 @@ async fn repeated_columns_and_index_come_from_one_version_of_a_file() {
             outcomes
         };
         let has = |outcomes: &[String], outcome: &str| outcomes.iter().any(|other| other == outcome);
-        let built = run(Box::new(|| {})).await;
+        let built = run().await;
         assert!(has(&built, "built"), "{table}: {built:?}");
         // The index of the planned version is found, but its columns are gone.
-        let changed = path.clone();
-        let run_changed = run(Box::new(move || write_products(&changed, "second", 1_000_000))).await;
-        assert!(has(&run_changed, "bypass(source_changed)"), "{table}: {run_changed:?}");
+        let changed = run_text(&backend, &ctx, &sql, AttemptOptions::default(), || {
+            write_products(&path, "second", 1_000_000);
+        });
+        assert_source_changed(&changed.await.expect_err("the columns changed"), table);
         for outcome in ["built", "hit"] {
-            let outcomes = run(Box::new(|| {})).await;
+            let outcomes = run().await;
             assert!(has(&outcomes, outcome), "{table}: {outcomes:?}");
         }
         drop(ctx);
