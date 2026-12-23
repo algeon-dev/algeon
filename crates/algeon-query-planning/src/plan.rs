@@ -25,6 +25,7 @@ mod join;
 mod ml_algorithm;
 mod ml_forest;
 mod nodes;
+mod passthrough;
 mod preference;
 mod refinement;
 mod remap;
@@ -91,6 +92,8 @@ pub use nodes::{
     AggregateNode, EdgeNormalizeNode, FilterNode, LimitNode, ProjectionNode, ProjectionOutput, ShiftDirection,
     SortNode, UnionNode, UnnestNode, WindowFrame, WindowFunction, WindowNode, WindowSpec,
 };
+pub(crate) use passthrough::is_schema_with_passthrough;
+pub use passthrough::{NEIGHBOR_ORDINAL_COLUMN, PassthroughColumns};
 pub use preference::{NativePlanCostReason, native_plan_cost_decision};
 #[cfg(test)]
 pub(crate) use remap::remap_plan_node_inputs;
@@ -107,7 +110,8 @@ pub use vector_algorithm::{
     VectorIndexSearch, VectorIvfFlatParams, VectorIvfPqCodebookKind, VectorIvfPqParams, VectorKMeansInit,
     VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams, VectorPcaParams, VectorPcaSolver,
     VectorRelationBinding, VectorResidentIndexSearchParams, VectorRowFilter, VectorRowIdBinding, VectorTopKParams,
-    canonicalize_cuvs_options, vector_dataset_fingerprint, vector_dataset_shards, vector_kmeans_output_schema,
-    vector_knn_output_schema, vector_pairwise_distance_output_schema, vector_pca_output_schema,
-    vector_rowset_fingerprint, vector_shard_merge_plan, vector_shard_prefers_exact_search, vector_top_k_output_schema,
+    canonicalize_cuvs_options, vector_dataset_column_shards, vector_dataset_fingerprint, vector_dataset_shards,
+    vector_kmeans_output_schema, vector_knn_output_schema, vector_pairwise_distance_output_schema,
+    vector_pca_output_schema, vector_rowset_fingerprint, vector_shard_merge_plan, vector_shard_prefers_exact_search,
+    vector_top_k_output_schema,
 };

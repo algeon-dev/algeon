@@ -41,6 +41,7 @@ use crate::{
             DenseRelationInputs, FeatureRule, ML_OPERATIONS, RelationColumns, locate_rejected_input, matrix_bytes_for,
             pack_dense_relation_for, pack_relation_nulls_as_nan_for, relation_input_for, require_null_free_relation,
         },
+        passthrough::append_passthrough_columns,
     },
     native_error::{cudf_unsupported_type_error, cuml_query_error},
 };
@@ -107,7 +108,8 @@ pub(in crate::exec) fn validate_ml_algorithm_execution(
         MlAlgorithmParams::Umap(_) => ml_embedding_output_schema(id_type, components.expect("UMAP dimension")),
         MlAlgorithmParams::Tsvd(_) => vector_pca_output_schema(id_type, components.expect("decomposition dimension")),
     };
-    if ml.output_schema().as_ref() != expected.as_ref() {
+    // Planning checked the passthrough columns after the algorithm's own ones.
+    if ml.output_schema().fields().get(..expected.fields().len()) != Some(&expected.fields()[..]) {
         return Err(QueryError::new(
             QueryErrorCode::InvalidPlan,
             EXECUTE,
@@ -136,8 +138,11 @@ pub(in crate::exec) fn execute_ml_algorithm(
         },
         _ => ml.spec.params.relation_bindings().next().expect("ML input"),
     };
+    let repeat_columns = |output| {
+        append_passthrough_columns(context, &ML_OPERATIONS, inputs, node_id, ml.spec.passthrough.iter(), output)
+    };
     if relation_input_for(&ML_OPERATIONS, inputs, binding.input, node_id, "input")?.num_rows() == 0 {
-        return empty_ml_output(context, ml);
+        return empty_ml_output(context, ml).and_then(repeat_columns);
     }
     // A forest stores a branch for missing values, so its null features are
     // valid input and packing turns them into NaN.
@@ -213,7 +218,7 @@ pub(in crate::exec) fn execute_ml_algorithm(
             execute_forest_predict(context, plan, node_id, inputs, &resources, params)
         },
     };
-    result.map_err(|error| {
+    result.and_then(repeat_columns).map_err(|error| {
         locate_rejected_input(
             &ML_OPERATIONS,
             resources.runtime(),
@@ -372,9 +377,9 @@ fn execute_tsvd_ml(
 
 fn empty_ml_output(context: &ExecutionContext, ml: &MlAlgorithmNode) -> Result<GpuDataFrame> {
     let runtime = context.runtime()?;
-    let columns = ml
-        .output_schema()
-        .fields()
+    let repeated = ml.spec.passthrough.iter().map(|part| part.columns.len()).sum::<usize>();
+    let fields = ml.output_schema().fields();
+    let columns = fields[..fields.len() - repeated]
         .iter()
         .map(|field| {
             let dtype = cudf_dtype_from_arrow_type(field.data_type())

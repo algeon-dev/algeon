@@ -59,6 +59,7 @@ Feature values must be `Float32` or `Float64`.
 | `min_samples_leaf` | `integer` | no | `1` | minimum 1; maximum 2147483647 | Minimum samples per leaf. |
 | `min_samples_split` | `integer` | no | `2` | minimum 2; maximum 2147483647 | Minimum samples to split a node. |
 | `n_trees` | `integer` | no | `100` | minimum 1; maximum 2147483647 | Number of trees. |
+| `predict_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of predict to add to the result, with the values of the predicted row. They are not features, and one of them can be the true label. The option decides the result columns, so it must be a literal. |
 | `seed` | `integer` | no | `0` | minimum 0; maximum 18446744073709551615 | Training random seed. |
 
 ## Output
@@ -68,6 +69,10 @@ Feature values must be `Float32` or `Float64`.
 | `row_ordinal` | `UInt64` | no | Evaluated input row position, including when IDs repeat. Follows the input's top-level ORDER BY on output columns; unspecified without one. |
 | `id` | `same_as_predict.id` | no | Logical ID from the predict relation. |
 | `prediction` | `Float32` | no | Predicted regression target. |
+
+Options add input columns after these. They keep their name, type and nullability. See [passthrough columns](../../design/gpu-table-functions.mdx#passthrough-columns).
+
+- `predict_columns` adds columns of `predict`, from the row that `row_ordinal` numbers.
 
 ## Examples
 

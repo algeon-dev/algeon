@@ -21,7 +21,8 @@ Duplicate IDs are allowed. Use `row_ordinal` to tell rows apart.
 
 Only `training` takes a separate `label`. In unsupervised `input`, a column
 called `label` is a feature. Mixing list and wide features fails with
-`list_vector_with_additional_features`.
+`list_vector_with_additional_features`. Columns that you
+[add to the result](#passthrough-columns) are not features.
 
 ### Precision
 
@@ -40,6 +41,25 @@ FROM cuml_tsvd(
   n_components => 1
 );
 ```
+
+## Add input columns to the result {/* #passthrough-columns */}
+
+Name them in `input_columns`, or in `predict_columns` for a classifier or
+regressor. This query counts the predictions that miss the known label:
+
+```sql
+SELECT count(*) AS misses
+FROM cuml_logistic_regression(
+  training => (SELECT id, d0, d1, label FROM train),
+  predict => (SELECT id, d0, d1, label FROM test),
+  predict_columns => ['label']
+)
+WHERE prediction <> label;
+```
+
+Each result row has the values of
+[its own input row](../design/gpu-table-functions.mdx#passthrough-columns).
+`training` has no such option, because no result row belongs to one of its rows.
 
 ## Input order
 
@@ -60,7 +80,7 @@ requires an [execution mode](../integration/execution-modes.mdx) that allows CPU
 ## Supervised classification and regression
 
 Match the feature count and order in `training` and `predict`. Omit `label`
-from `predict`. Output IDs come from `predict` and can differ in type from
+from `predict`, or name it in [`predict_columns`](#passthrough-columns). Output IDs come from `predict` and can differ in type from
 training IDs. An empty `predict` returns zero rows with the same schema.
 
 | Task | `training.label` | `prediction` |

@@ -50,6 +50,8 @@ mod operators;
 mod order;
 /// Native execution output types.
 pub mod output;
+#[cfg(any(feature = "cuvs", feature = "cuml"))]
+mod passthrough;
 mod retry;
 mod source;
 mod util;

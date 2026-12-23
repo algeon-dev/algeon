@@ -281,6 +281,7 @@ impl query_planning::capability::UnsupportedPart
 pub const fn query_planning::capability::UnsupportedPart::from_code(query_planning::error::QueryErrorCode) -> Self
 pub enum query_planning::capability::VectorInputRole
 pub query_planning::capability::VectorInputRole::Dataset
+pub query_planning::capability::VectorInputRole::DatasetColumns
 pub query_planning::capability::VectorInputRole::InitialCentroids
 pub query_planning::capability::VectorInputRole::Input
 pub query_planning::capability::VectorInputRole::Queries
@@ -2187,6 +2188,9 @@ pub query_planning::plan::GpuOptionKind::Integer::maximum: u64
 pub query_planning::plan::GpuOptionKind::Integer::minimum: u64
 pub query_planning::plan::GpuOptionKind::NonnegativeNumber
 pub query_planning::plan::GpuOptionKind::NonnegativeNumber::default: f64
+pub query_planning::plan::GpuOptionKind::PassthroughColumns
+pub query_planning::plan::GpuOptionKind::PassthroughColumns::ordinal: &'static str
+pub query_planning::plan::GpuOptionKind::PassthroughColumns::relation: &'static str
 pub query_planning::plan::GpuOptionKind::PositiveNumber
 pub query_planning::plan::GpuOptionKind::PositiveNumber::default: f64
 pub query_planning::plan::GpuOptionKind::RelationBinding
@@ -3058,8 +3062,10 @@ pub fn query_planning::plan::MlAlgorithmNode::output_schema(&self) -> &arrow_sch
 pub struct query_planning::plan::MlAlgorithmSpec
 pub query_planning::plan::MlAlgorithmSpec::algorithm: query_planning::plan::MlAlgorithm
 pub query_planning::plan::MlAlgorithmSpec::params: query_planning::plan::MlAlgorithmParams
+pub query_planning::plan::MlAlgorithmSpec::passthrough: alloc::vec::Vec<query_planning::plan::PassthroughColumns>
 impl query_planning::plan::MlAlgorithmSpec
 pub fn query_planning::plan::MlAlgorithmSpec::new(query_planning::plan::MlAlgorithm, query_planning::plan::MlAlgorithmParams, arrow_schema::schema::SchemaRef) -> Self
+pub fn query_planning::plan::MlAlgorithmSpec::with_passthrough(self, alloc::vec::Vec<query_planning::plan::PassthroughColumns>) -> Self
 pub struct query_planning::plan::MlForestModelDigest(_)
 impl query_planning::plan::MlForestModelDigest
 pub fn query_planning::plan::MlForestModelDigest::of(&[u8]) -> Self
@@ -3184,6 +3190,10 @@ impl core::convert::From<query_planning::plan::NodeId> for query_planning::corre
 pub fn query_planning::correlation::PlanNodeId::from(query_planning::plan::NodeId) -> Self
 impl core::fmt::Display for query_planning::plan::NodeId
 pub fn query_planning::plan::NodeId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct query_planning::plan::PassthroughColumns
+pub query_planning::plan::PassthroughColumns::columns: alloc::vec::Vec<alloc::string::String>
+pub query_planning::plan::PassthroughColumns::input: usize
+pub query_planning::plan::PassthroughColumns::ordinal: &'static str
 pub struct query_planning::plan::PlanFacts
 pub query_planning::plan::PlanFacts::output_ordering: alloc::vec::Vec<query_planning::expr::SortExpr>
 pub query_planning::plan::PlanFacts::output_schema: arrow_schema::schema::SchemaRef
@@ -3298,9 +3308,11 @@ pub struct query_planning::plan::VectorAlgorithmSpec
 pub query_planning::plan::VectorAlgorithmSpec::algorithm: query_planning::plan::VectorAlgorithm
 pub query_planning::plan::VectorAlgorithmSpec::output_schema: arrow_schema::schema::SchemaRef
 pub query_planning::plan::VectorAlgorithmSpec::params: query_planning::plan::VectorAlgorithmParams
+pub query_planning::plan::VectorAlgorithmSpec::passthrough: alloc::vec::Vec<query_planning::plan::PassthroughColumns>
 pub query_planning::plan::VectorAlgorithmSpec::row_filter: core::option::Option<query_planning::plan::VectorRowFilter>
 impl query_planning::plan::VectorAlgorithmSpec
 pub fn query_planning::plan::VectorAlgorithmSpec::new(query_planning::plan::VectorAlgorithm, query_planning::plan::VectorAlgorithmParams, arrow_schema::schema::SchemaRef) -> Self
+pub fn query_planning::plan::VectorAlgorithmSpec::with_passthrough(self, alloc::vec::Vec<query_planning::plan::PassthroughColumns>) -> Self
 pub fn query_planning::plan::VectorAlgorithmSpec::with_row_filter(self, query_planning::plan::VectorRowFilter) -> Self
 pub struct query_planning::plan::VectorBruteForceKnnParams
 pub query_planning::plan::VectorBruteForceKnnParams::dataset: query_planning::plan::VectorRelationBinding
@@ -3436,6 +3448,7 @@ pub const query_planning::plan::CUVS_PCA_FUNCTION: &str
 pub const query_planning::plan::CUVS_TOP_K_FUNCTION: &str
 pub const query_planning::plan::DEFAULT_BETWEENNESS_EXACT_VERTEX_THRESHOLD: u64
 pub const query_planning::plan::GRAPH_OPERATION_REGISTRY: &[query_planning::plan::GraphOperationDefinition]
+pub const query_planning::plan::NEIGHBOR_ORDINAL_COLUMN: &str
 pub const query_planning::plan::RELATION_ID_TYPES: &[query_planning::plan::RelationIdType]
 pub fn query_planning::plan::canonicalize_cuml_options(query_planning::plan::CumlOperation, &str) -> core::result::Result<serde_json::map::Map<alloc::string::String, serde_json::value::Value>, query_planning::plan::GpuOptionValidationError>
 pub fn query_planning::plan::canonicalize_cuvs_options(query_planning::plan::CuvsOperation, &str) -> core::result::Result<serde_json::map::Map<alloc::string::String, serde_json::value::Value>, query_planning::plan::GpuOptionValidationError>
@@ -3454,6 +3467,7 @@ pub fn query_planning::plan::native_plan_cost_decision(&query_planning::plan::Qu
 pub fn query_planning::plan::planned_resident_graph_key(&query_planning::plan::GraphResidencyDescriptor, &query_planning::plan::GraphAlgorithmSpec) -> core::option::Option<query_planning::plan::ResidentGraphKey>
 pub fn query_planning::plan::quoted_alternatives(&[&str]) -> alloc::string::String
 pub fn query_planning::plan::stable_graph_result_schema(query_planning::plan::GraphAlgorithm) -> arrow_schema::schema::SchemaRef
+pub fn query_planning::plan::vector_dataset_column_shards(&query_planning::plan::QueryPlan, &query_planning::plan::QueryPlan, &query_planning::plan::VectorRelationBinding, u64) -> query_planning::error::Result<core::option::Option<alloc::vec::Vec<query_planning::plan::VectorDatasetShard>>>
 pub fn query_planning::plan::vector_dataset_fingerprint<'a>(&'a query_planning::plan::QueryPlan, &query_planning::plan::VectorRelationBinding, impl core::ops::function::Fn(&str) -> core::option::Option<&'a query_planning::plan::QueryPlan>) -> core::result::Result<query_planning::plan::SourceRowsetFingerprint, query_planning::plan::VectorIndexCacheBypass>
 pub fn query_planning::plan::vector_dataset_shards(&query_planning::plan::QueryPlan, &query_planning::plan::VectorRelationBinding, u64) -> query_planning::error::Result<core::option::Option<alloc::vec::Vec<query_planning::plan::VectorDatasetShard>>>
 pub fn query_planning::plan::vector_kmeans_output_schema(arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef

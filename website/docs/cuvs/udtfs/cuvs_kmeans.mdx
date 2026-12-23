@@ -52,6 +52,7 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
 | `init` | `string` | no | `"kmeans++"` | one of `"kmeans++"`, `"random"` | Centroid initialization strategy for this fitted model. |
+| `input_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of input to add to the result, with the values of the input row. They are not vector elements. The option decides the result columns, so it must be a literal. |
 | `max_iterations` | `integer` | no | `100` | minimum 1; maximum 2147483647 | Maximum fitting iterations for this invocation. |
 | `metric` | `string` | yes | No default | one of `"sqeuclidean"`, `"euclidean"` | Distance form used while fitting and assigning the current input relation. |
 | `n_clusters` | `integer` | yes | No default | minimum 1; maximum 2147483647 | Number of clusters to fit. |
@@ -65,6 +66,10 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 | `row_ordinal` | `UInt64` | no | Zero-based ordinal of the evaluated input row; it disambiguates duplicate IDs. Follows the input's top-level ORDER BY on output columns; unspecified without one. |
 | `id` | `same_as_input.id` | no | Logical ID copied from the input relation. |
 | `cluster_id` | `Int32` | no | Query-local numeric assignment label, not a stable business or topic identifier. |
+
+Options add input columns after these. They keep their name, type and nullability. See [passthrough columns](../../design/gpu-table-functions.mdx#passthrough-columns).
+
+- `input_columns` adds columns of `input`, from the row that `row_ordinal` numbers.
 
 ## Examples
 

@@ -247,12 +247,14 @@ fn write_items_parquet(path: &Path) {
 }
 
 /// A search for the five socks nearest to three shoes. The index list that the
-/// shoes probe holds no sock, so an index search returns too few neighbors.
+/// shoes probe holds no sock, so an index search returns too few neighbors. The
+/// result repeats the category of both.
 fn sock_search(filter: &str) -> String {
     format!(
-        "SELECT neighbor_id FROM cuvs_ivf_flat(dataset => (SELECT id, d0, d1 FROM items WHERE {filter}), \
-         queries => (SELECT id, d0, d1 FROM items WHERE id < 3), k => 5, metric => 'sqeuclidean', \
-         n_lists => 4, n_probes => 1)"
+        "SELECT neighbor_id, category, query_category FROM cuvs_ivf_flat(\
+         dataset => (SELECT id, d0, d1, category FROM items WHERE {filter}), dataset_columns => ['category'], \
+         queries => (SELECT id, d0, d1, category AS query_category FROM items WHERE id < 3), \
+         queries_columns => ['query_category'], k => 5, metric => 'sqeuclidean', n_lists => 4, n_probes => 1)"
     )
 }
 
@@ -287,6 +289,15 @@ async fn exported_lookups_follow_the_rows_of_filtered_and_stored_index_searches(
         server.execution_stat("selective", "vector_index_cache_rows").await,
         entry("bypass", "selective_filter", 25)
     );
+    for batch in neighbors.iter().flatten() {
+        for (column, category) in [("category", "socks"), ("query_category", "shoes")] {
+            let column = batch.column_by_name(column).unwrap();
+            assert!(
+                (0..batch.num_rows()).all(|row| array_value_to_string(column, row).unwrap() == category),
+                "{batch:?}"
+            );
+        }
+    }
     // Three queries, a predicate value for every row, the table that the index
     // covers and the rows that the exact rerun compares.
     let call = server.execution_stat("rerun", "gpu_function_rows").await;
@@ -318,6 +329,7 @@ async fn exported_lookups_follow_the_rows_of_filtered_and_stored_index_searches(
     server.stop().await;
     let metrics = collector.last_metrics();
     assert_eq!(sums(&metrics, "algeon.gpu.cache.lookups"), lookups(0, 1, 0, 1));
+    // The categories of the indexed rows are read for the result only, so they are no input rows.
     assert_eq!(sums(&metrics, "algeon.gpu.function.rows")["cuvs_ivf_flat input"], 3 + 100_000 + 25_000);
 }
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema};
 
-use super::{NodeId, SchemaRef};
+use super::{NEIGHBOR_ORDINAL_COLUMN, NodeId, PassthroughColumns, SchemaRef};
 
 mod brute_force;
 mod cagra;
@@ -25,7 +25,9 @@ mod top_k;
 pub use brute_force::VectorBruteForceKnnParams;
 pub use cagra::{VectorCagraBuildAlgo, VectorCagraParams, VectorCagraSearchAlgo};
 pub use common::{VectorDistanceMetric, VectorRelationBinding, VectorRowIdBinding};
-pub use dataset_shards::{VectorDatasetShard, vector_dataset_shards, vector_shard_merge_plan};
+pub use dataset_shards::{
+    VectorDatasetShard, vector_dataset_column_shards, vector_dataset_shards, vector_shard_merge_plan,
+};
 pub use definition::{
     CUVS_BRUTE_FORCE_KNN_FUNCTION, CUVS_CAGRA_FUNCTION, CUVS_IVF_FLAT_FUNCTION, CUVS_IVF_PQ_FUNCTION,
     CUVS_KMEANS_FUNCTION, CUVS_OPERATION_REGISTRY, CUVS_PAIRWISE_DISTANCE_FUNCTION, CUVS_PCA_FUNCTION,
@@ -185,13 +187,15 @@ pub struct VectorAlgorithmSpec {
     pub output_schema: SchemaRef,
     /// Dataset rows that an index search may return; `None` returns any row.
     pub row_filter: Option<VectorRowFilter>,
+    /// Input columns that the result repeats after the algorithm's own columns.
+    pub passthrough: Vec<PassthroughColumns>,
 }
 
 impl VectorAlgorithmSpec {
     /// Construct a vector algorithm specification.
     pub fn new(algorithm: VectorAlgorithm, params: VectorAlgorithmParams, output_schema: SchemaRef) -> Self {
         assert!(params.supports_algorithm(algorithm), "vector algorithm and parameter variant must match");
-        Self { algorithm, params, output_schema, row_filter: None }
+        Self { algorithm, params, output_schema, row_filter: None, passthrough: Vec::new() }
     }
 
     /// Restricts an index search to the dataset rows that `row_filter` keeps.
@@ -200,12 +204,34 @@ impl VectorAlgorithmSpec {
         self
     }
 
-    /// Input positions of the relations and of the row filter.
+    /// Repeats `passthrough` in the result, whose schema already has the columns.
+    pub fn with_passthrough(mut self, passthrough: Vec<PassthroughColumns>) -> Self {
+        self.passthrough = passthrough;
+        self
+    }
+
+    /// Input positions of the relations, of the row filter and of a relation
+    /// that only holds passthrough columns.
     pub(crate) fn input_ordinals(&self) -> impl Iterator<Item = usize> + '_ {
+        self.algorithm_input_ordinals().chain(
+            self.passthrough
+                .iter()
+                .map(|part| part.input)
+                .filter(|input| self.algorithm_input_ordinals().all(|other| other != *input)),
+        )
+    }
+
+    fn algorithm_input_ordinals(&self) -> impl Iterator<Item = usize> + '_ {
         self.params
             .relation_bindings()
             .map(|binding| binding.input)
             .chain(self.row_filter.iter().map(|row_filter| row_filter.input))
+    }
+
+    /// Whether the relation at `input` only holds passthrough columns.
+    pub(crate) fn only_passes_through(&self, input: usize) -> bool {
+        self.algorithm_input_ordinals().all(|other| other != input)
+            && self.passthrough.iter().any(|part| part.input == input)
     }
 }
 
@@ -231,7 +257,7 @@ pub fn vector_knn_output_schema(query_id_type: DataType, neighbor_id_type: DataT
     Arc::new(Schema::new(vec![
         Field::new("query_ordinal", DataType::UInt64, false),
         Field::new("query_id", query_id_type, false),
-        Field::new("neighbor_ordinal", DataType::UInt64, false),
+        Field::new(NEIGHBOR_ORDINAL_COLUMN, DataType::UInt64, false),
         Field::new("neighbor_id", neighbor_id_type, false),
         Field::new("rank", DataType::UInt32, false),
         Field::new("distance", DataType::Float32, false),

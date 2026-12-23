@@ -435,6 +435,9 @@ fn client_schema_detail_message(detail: &ClientDetail, client_message: &str) -> 
             let extra = (!extra.is_empty()).then(|| format!("not in the model: {extra}"));
             format!("{client_message} ({})", [missing, extra].into_iter().flatten().collect::<Vec<_>>().join("; "))
         },
+        ClientDetail::ResultColumns { first, second } => {
+            format!("{client_message} (first column: {first}; second column: {second})")
+        },
         ClientDetail::OrderingKey { name } => format!("{client_message} (ORDER BY key '{name}')"),
         ClientDetail::BlockingSubject { text } => format!("GPU execution does not support {text}"),
         ClientDetail::DataFusionText { text } => text.clone(),

@@ -1,9 +1,31 @@
-//! SQL scalar argument conversion shared by dense-relation function families.
+//! SQL literal argument conversion shared by GPU function families.
 
+use arrow::array::Array;
 use datafusion::{common::ScalarValue, logical_expr::Expr};
 use serde_json::{Number, Value};
 
 use crate::error::{Error, Result};
+
+/// The JSON value of a literal, a `make_array` of literals or an array
+/// constant.
+pub(crate) fn literal_json(invalid: &impl Fn() -> Error, expression: Expr) -> Result<Value> {
+    let array = match expression {
+        Expr::ScalarFunction(function) if function.name().eq_ignore_ascii_case("make_array") => {
+            return function.args.into_iter().map(|argument| literal_json(invalid, argument)).collect();
+        },
+        expression => match scalar_literal(invalid, expression)? {
+            ScalarValue::List(array) if array.is_valid(0) => array.value(0),
+            ScalarValue::LargeList(array) if array.is_valid(0) => array.value(0),
+            value => return scalar_json(invalid, value),
+        },
+    };
+    (0..array.len())
+        .map(|row| {
+            let value = ScalarValue::try_from_array(array.as_ref(), row).map_err(|_| invalid())?;
+            scalar_json(invalid, value)
+        })
+        .collect()
+}
 
 pub(crate) fn scalar_literal(invalid: &impl Fn() -> Error, expression: Expr) -> Result<ScalarValue> {
     match expression {

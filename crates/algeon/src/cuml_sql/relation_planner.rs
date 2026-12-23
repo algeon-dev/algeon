@@ -91,6 +91,7 @@ impl GpuFunctionCallSite for CumlCallSite {
     /// the model or says how to read it.
     fn shapes_result(&self, option: &str) -> bool {
         self.operation == CumlOperation::ForestPredict
+            || dense_relation_function(self.operation).names_passthrough_columns(option)
             || self.operation.descriptor().output_fields.iter().any(|field| field.repeats == Some(option))
     }
 
@@ -128,11 +129,14 @@ impl GpuFunctionCallSite for CumlCallSite {
         _parameters: &[&'static str],
     ) -> DataFusionResult<DFSchemaRef> {
         let function = dense_relation_function(self.operation);
-        let bindings = function.relation_bindings(&relations.inputs).map_err(|mut errors| errors.swap_remove(0))?;
-        let bindings = relation_bindings(self.operation, &function.canonical_options(&bindings))?;
-        let facts = relation_facts(self.operation, &relations.inputs, &bindings)?;
         let values = function.validated_literal_values(literals)?;
+        let passthrough = function.passthrough(&values)?;
+        let bindings =
+            function.relation_bindings(&relations.inputs, &values).map_err(|mut errors| errors.swap_remove(0))?;
+        let bindings = relation_bindings(self.operation, &function.canonical_options(&bindings))?;
+        let facts = relation_facts(self.operation, &relations.inputs, &bindings, &passthrough)?;
         let schema = output_schema(self.operation, &facts, &values, None)?;
+        let schema = function.schema_with_passthrough(schema, &relations.inputs, &passthrough)?;
         Ok(Arc::new(DFSchema::try_from(schema.as_ref().clone())?))
     }
 }

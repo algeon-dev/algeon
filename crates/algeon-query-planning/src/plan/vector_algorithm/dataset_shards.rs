@@ -68,17 +68,51 @@ pub fn vector_dataset_shards(
     if ranges.len() < 2 {
         return Ok(None);
     }
+    split_plan(plan, &row_groups, ranges).map(Some)
+}
+
+/// Splits `columns`, which reads other columns of the rows of `plan`, at the
+/// rows where [`vector_dataset_shards`] splits `plan`.
+///
+/// Row `i` of a part is then row `i` of the shard with the same number. Returns
+/// `None` when `plan` is not split, or when the two plans do not read the same
+/// row groups in the same order.
+pub fn vector_dataset_column_shards(
+    columns: &QueryPlan,
+    plan: &QueryPlan,
+    dataset: &VectorRelationBinding,
+    max_elements: u64,
+) -> Result<Option<Vec<VectorDatasetShard>>> {
+    let Some(width) = VectorWidth::of(plan.output_schema(), &dataset.vector) else {
+        return Ok(None);
+    };
+    let (mut dataset_groups, mut column_groups) = (Vec::new(), Vec::new());
+    let collected = collect_row_groups(plan, plan.root_id(), &width, &mut dataset_groups)
+        .and_then(|()| collect_row_groups(columns, columns.root_id(), &VectorWidth::PerRow(0), &mut column_groups));
+    let same_row_groups = dataset_groups.len() == column_groups.len()
+        && dataset_groups
+            .iter()
+            .zip(&column_groups)
+            .all(|(dataset, column)| (dataset.row_group, dataset.rows) == (column.row_group, column.rows));
+    let ranges = shard_ranges(&dataset_groups, max_elements);
+    if collected.is_none() || !same_row_groups || ranges.len() < 2 {
+        return Ok(None);
+    }
+    split_plan(columns, &column_groups, ranges).map(Some)
+}
+
+/// One plan for each range of `row_groups`, which are those of `plan`.
+fn split_plan(plan: &QueryPlan, row_groups: &[RowGroup], ranges: Vec<Range<usize>>) -> Result<Vec<VectorDatasetShard>> {
     ranges
         .into_iter()
         .map(|range| {
             let shard = &row_groups[range];
             Ok(VectorDatasetShard {
-                plan: plan_over_row_groups(plan, &row_groups, shard)?,
+                plan: plan_over_row_groups(plan, row_groups, shard)?,
                 source_rows: shard.iter().map(|group| group.rows).sum(),
             })
         })
-        .collect::<Result<Vec<_>>>()
-        .map(Some)
+        .collect()
 }
 
 /// How many elements the vectors of a relation hold.

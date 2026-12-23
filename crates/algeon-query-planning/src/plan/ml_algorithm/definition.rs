@@ -174,6 +174,18 @@ const FOREST_ELEMENTS: &[VectorElementType] = &[
 const ROLES: &[MlRelationRole] = &[MlRelationRole::Input];
 const SUPERVISED_ROLES: &[MlRelationRole] = &[MlRelationRole::Training, MlRelationRole::Predict];
 const SOLVERS: &[&str] = &["cov_eig_dq", "cov_eig_jacobi"];
+const INPUT_COLUMNS_OPTION: GpuOptionDefinition = GpuOptionDefinition {
+    name: "input_columns",
+    required: false,
+    kind: GpuOptionKind::PassthroughColumns { relation: "input", ordinal: "row_ordinal" },
+    description: "Columns of input to add to the result, with the values of the input row. They are not features. The option decides the result columns, so it must be a literal.",
+};
+const PREDICT_COLUMNS_OPTION: GpuOptionDefinition = GpuOptionDefinition {
+    name: "predict_columns",
+    required: false,
+    kind: GpuOptionKind::PassthroughColumns { relation: "predict", ordinal: "row_ordinal" },
+    description: "Columns of predict to add to the result, with the values of the predicted row. They are not features, and one of them can be the true label. The option decides the result columns, so it must be a literal.",
+};
 const COMMON_OPTIONS: &[GpuOptionDefinition] = &[
     GpuOptionDefinition {
         name: "input",
@@ -205,6 +217,7 @@ const COMMON_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Integer { minimum: 1, maximum: u32::MAX as u64, default: Some(15) },
         description: "Maximum number of eigensolver iterations.",
     },
+    INPUT_COLUMNS_OPTION,
 ];
 const HDBSCAN_METHODS: &[&str] = &["eom", "leaf"];
 const UMAP_INITIALIZATIONS: &[&str] = &["spectral", "random"];
@@ -252,6 +265,7 @@ const HDBSCAN_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Enum { values: HDBSCAN_METHODS, default: Some("eom") },
         description: "Select clusters by excess of mass or leaf nodes.",
     },
+    INPUT_COLUMNS_OPTION,
 ];
 const UMAP_OPTIONS: &[GpuOptionDefinition] = &[
     COMMON_OPTIONS[0],
@@ -327,6 +341,7 @@ const UMAP_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Integer { minimum: 0, maximum: u64::MAX, default: Some(0) },
         description: "Seed for reproducible initialization.",
     },
+    INPUT_COLUMNS_OPTION,
 ];
 const PREDICTION_FIELDS: &[GpuOutputFieldDefinition] = &[
     OUTPUT_FIELDS[0],
@@ -430,6 +445,7 @@ const LOGISTIC_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Boolean { default: Some(true) },
         description: "Fail the query when the fit does not converge; false scores with the last iterate.",
     },
+    PREDICT_COLUMNS_OPTION,
 ];
 const RF_CLASSIFIER_FIELDS: &[GpuOutputFieldDefinition] = &[
     PREDICTION_FIELDS[0],
@@ -530,6 +546,7 @@ const RF_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Integer { minimum: 0, maximum: u64::MAX, default: Some(0) },
         description: "Training random seed.",
     },
+    PREDICT_COLUMNS_OPTION,
 ];
 const RF_CLASSIFIER_OPTIONS: &[GpuOptionDefinition] = &[
     RF_OPTIONS[0],
@@ -552,6 +569,7 @@ const RF_CLASSIFIER_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Enum { values: RF_CRITERIA, default: Some("gini") },
         description: "Classification split criterion.",
     },
+    PREDICT_COLUMNS_OPTION,
 ];
 /// Precision contract of every operation whose element types include Float64.
 const FLOAT64_NARROWING: &str = "Float64 features, as wide columns or list elements, are narrowed to Float32 on the device before training or inference. Each value rounds to the nearest Float32, which keeps about seven significant digits; a value beyond the Float32 range becomes infinite and fails the query.";
@@ -672,6 +690,7 @@ const FOREST_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Enum { values: FOREST_FEATURE_BINDINGS, default: Some("name") },
         description: "How feature columns map to model features. 'name' matches the feature names stored in the model file and ignores column order; 'position' uses column order. A list column and a model without stored names always use position.",
     },
+    INPUT_COLUMNS_OPTION,
 ];
 const FOREST_FIELDS: &[GpuOutputFieldDefinition] = &[
     OUTPUT_FIELDS[0],

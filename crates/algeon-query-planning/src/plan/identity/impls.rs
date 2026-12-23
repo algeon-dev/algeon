@@ -24,14 +24,14 @@ use crate::{
         JoinOutputColumn, JoinSide, JoinSpec, JoinType, LimitNode, MlAlgorithm, MlAlgorithmNode, MlAlgorithmParams,
         MlAlgorithmSpec, MlClusterSelectionMethod, MlDecompositionSolver, MlForestModelSnapshot, MlForestPredictParams,
         MlHdbscanParams, MlLogisticRegressionParams, MlRandomForestParams, MlRelationBinding, MlSplitCriterion,
-        MlTsvdParams, MlUmapInit, MlUmapParams, NodeId, PlanFacts, PlanNode, ProjectionNode, ProjectionOutput,
-        QueryNode, ShiftDirection, SortNode, UnionNode, UnnestNode, VectorAlgorithm, VectorAlgorithmNode,
-        VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams, VectorCagraBuildAlgo, VectorCagraParams,
-        VectorCagraSearchAlgo, VectorDistanceMetric, VectorExactSearchParams, VectorIndexSearch, VectorIvfFlatParams,
-        VectorIvfPqCodebookKind, VectorIvfPqParams, VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams,
-        VectorPairwiseDistanceParams, VectorPcaParams, VectorPcaSolver, VectorRelationBinding,
-        VectorResidentIndexSearchParams, VectorRowFilter, VectorRowIdBinding, VectorTopKParams, WindowFrame,
-        WindowFunction, WindowNode, WindowSpec,
+        MlTsvdParams, MlUmapInit, MlUmapParams, NodeId, PassthroughColumns, PlanFacts, PlanNode, ProjectionNode,
+        ProjectionOutput, QueryNode, ShiftDirection, SortNode, UnionNode, UnnestNode, VectorAlgorithm,
+        VectorAlgorithmNode, VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams,
+        VectorCagraBuildAlgo, VectorCagraParams, VectorCagraSearchAlgo, VectorDistanceMetric, VectorExactSearchParams,
+        VectorIndexSearch, VectorIvfFlatParams, VectorIvfPqCodebookKind, VectorIvfPqParams, VectorKMeansInit,
+        VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams, VectorPcaParams, VectorPcaSolver,
+        VectorRelationBinding, VectorResidentIndexSearchParams, VectorRowFilter, VectorRowIdBinding, VectorTopKParams,
+        WindowFrame, WindowFunction, WindowNode, WindowSpec,
     },
     source::{
         ExcludedRows, GpuResidentSource, GraphSimpleDirectedEdgeTopology, LiteralBatchSource, LocalParquetFile,
@@ -870,7 +870,8 @@ stable_hash_via_hash!(
 
 stable_hash_fields! {
     VectorAlgorithmNode { inputs, spec }
-    VectorAlgorithmSpec { algorithm, params, output_schema, row_filter }
+    VectorAlgorithmSpec { algorithm, params, output_schema, row_filter, passthrough }
+    PassthroughColumns { input, ordinal, columns }
     VectorRelationBinding { input, row_id, vector }
     VectorBruteForceKnnParams { dataset, queries, k, metric }
     VectorCagraParams {
@@ -967,7 +968,7 @@ stable_hash_via_hash!(
 
 stable_hash_fields! {
     MlAlgorithmNode { inputs, spec }
-    MlAlgorithmSpec { algorithm, params, output_schema }
+    MlAlgorithmSpec { algorithm, params, output_schema, passthrough }
     MlRelationBinding { input, row_id, features, label }
     MlHdbscanParams {
         input,

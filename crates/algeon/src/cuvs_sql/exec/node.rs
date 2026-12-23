@@ -11,13 +11,14 @@ use super::{
     super::{
         CuvsLogicalNode, CuvsOperation, CuvsValidatedOptions, CuvsVectorRelationBinding, DenseVectorBinding,
         error::{feature_disabled, invalid_call},
-        row_filter::RowFilterRelations,
+        row_filter::{DatasetColumnRelations, RowFilterRelations},
     },
     lowering::lower_cuvs_query_plan,
-    resident_index::{resident_index_call, row_filter_dataset},
+    resident_index::{DerivedInputs, resident_index_call},
 };
 use crate::{
     error::{Error, Result},
+    gpu_functions::dense_relation::{RelationPassthrough, passthrough_display, passthrough_names},
     native_exec::{
         NativeExecutionConfig,
         child_inputs::NativeChildBinding,
@@ -37,8 +38,8 @@ pub struct CuvsRelationFunctionSpec {
     filtered: bool,
     /// Whether the call can use an index in a GPU cache.
     can_use_indexes: bool,
-    /// Whether the relations of [`RowFilterRelations`] follow the arguments.
-    row_filter: bool,
+    /// Relations that the planner derived from the dataset.
+    derived: DerivedInputs,
 }
 
 /// How the dataset of a call that builds an index is selected.
@@ -50,6 +51,8 @@ pub(crate) struct DatasetSelection {
     /// The relations that let a call over a filtered dataset search the index
     /// of the whole dataset, if they exist.
     pub(crate) row_filter: Option<RowFilterRelations>,
+    /// The dataset columns that the result repeats.
+    pub(crate) columns: DatasetColumnRelations,
 }
 
 /// Physical execution wrapper for one cuVS call with validated input relations.
@@ -68,13 +71,18 @@ impl RelationFunctionExec<CuvsRelationFunctionSpec> {
         native_execution_config: NativeExecutionConfig,
     ) -> DataFusionResult<Self> {
         let invocation = node.invocation();
-        let DatasetSelection { filtered, can_use_indexes, row_filter } = dataset;
-        let has_row_filter = row_filter.is_some();
+        let DatasetSelection { filtered, can_use_indexes, row_filter, columns } = dataset;
+        let derived = DerivedInputs {
+            row_filter: row_filter.is_some(),
+            whole_columns: columns.whole.is_some(),
+            argument_columns: columns.argument.is_some(),
+        };
         if let Some(RowFilterRelations { dataset, kept_rows }) = row_filter {
             inputs.extend([dataset, kept_rows]);
-            // Both relations are read in file order, which no ordering can express.
-            input_orderings.extend([None, None]);
         }
+        inputs.extend(columns.whole.into_iter().chain(columns.argument));
+        // Derived relations are read in file order, which no ordering can express.
+        input_orderings.resize(inputs.len(), None);
         let input_names = (0..inputs.len()).map(|index| invocation.relation_input_name(index)).collect();
         Self::try_new_with_names(
             CuvsRelationFunctionSpec {
@@ -82,7 +90,7 @@ impl RelationFunctionExec<CuvsRelationFunctionSpec> {
                 options: node.validated_options().clone(),
                 filtered,
                 can_use_indexes,
-                row_filter: has_row_filter,
+                derived,
             },
             inputs,
             node.output_schema(),
@@ -99,6 +107,12 @@ impl RelationFunctionExec<CuvsRelationFunctionSpec> {
     }
 }
 
+impl CuvsRelationFunctionSpec {
+    fn passes_dataset_through(&self) -> bool {
+        self.options.dataset_passthrough().next().is_some()
+    }
+}
+
 impl RelationFunctionSpec for CuvsRelationFunctionSpec {
     const EXEC_NAME: &'static str = "CuvsAlgoExec";
     const HOST_OUTPUT_MEMORY_CONSUMER: &'static str = "CuvsAlgoExec[host-output-staging]";
@@ -109,27 +123,30 @@ impl RelationFunctionSpec for CuvsRelationFunctionSpec {
         self.options.bindings().len()
     }
     fn derived_input_count(&self) -> usize {
-        if self.row_filter { RowFilterRelations::ROLES.len() } else { 0 }
+        self.derived.roles().count()
     }
-    fn without_unusable_inputs(&self, inputs: &[Arc<dyn ExecutionPlan>]) -> Option<Self> {
-        let unusable = self.row_filter && row_filter_dataset(self.options.params(), inputs).is_none();
-        unusable.then(|| Self { row_filter: false, ..self.clone() })
+    fn without_unusable_inputs(&self, inputs: &[Arc<dyn ExecutionPlan>]) -> Option<(Self, Vec<usize>)> {
+        let usable = self.derived.usable(self.options.params(), self.passes_dataset_through(), inputs);
+        (usable != self.derived).then(|| {
+            let arguments = self.binding_count();
+            let kept = (0..arguments).chain(self.derived.positions_of(usable, arguments)).collect();
+            (Self { derived: usable, ..self.clone() }, kept)
+        })
     }
     fn roles(&self) -> Vec<&'static str> {
-        let mut roles = self.operation.descriptor().relation_roles.iter().map(|role| role.as_str()).collect::<Vec<_>>();
-        if self.row_filter {
-            roles.extend(RowFilterRelations::ROLES);
-        }
-        roles
+        let arguments = self.operation.descriptor().relation_roles.iter().map(|role| role.as_str());
+        arguments.chain(self.derived.roles()).collect()
     }
     fn required_projection(&self, index: usize, schema: SchemaRef) -> Result<Vec<usize>> {
         let bindings = self.options.bindings();
-        match (bindings.get(index), self.options.params().index_dataset()) {
-            (Some(binding), _) => required_projection(self.operation, schema, binding),
-            (None, Some(dataset)) if index == bindings.len() => {
-                required_projection(self.operation, schema, &bindings[dataset.input])
-            },
-            (None, _) => Ok((0..schema.fields().len()).collect()),
+        let indexed = self.options.params().index_dataset().map(|dataset| dataset.input);
+        let binding = match self.derived.indexed_dataset(bindings.len()) {
+            Some(input) if input == index => indexed,
+            _ => Some(index),
+        };
+        match binding.and_then(|binding| bindings.get(binding)) {
+            Some(binding) => required_projection(self.operation, schema, binding, self.options.passthrough()),
+            None => Ok((0..schema.fields().len()).collect()),
         }
     }
     fn lower(&self, bindings: &[NativeChildBinding], schema: SchemaRef) -> Result<QueryPlan> {
@@ -140,22 +157,47 @@ impl RelationFunctionSpec for CuvsRelationFunctionSpec {
         inputs: &[Arc<dyn ExecutionPlan>],
         output_schema: &SchemaRef,
     ) -> Option<ResidentIndexCall> {
-        let mut call = resident_index_call(self.options.params(), inputs, output_schema, self.filtered)?;
+        let mut call = resident_index_call(
+            self.options.params(),
+            self.options.passthrough(),
+            self.derived,
+            inputs,
+            output_schema,
+            self.filtered,
+        )?;
         // The predicate was not evaluated apart because no index could be used.
         if !self.can_use_indexes && call.dataset == Err(VectorIndexCacheBypass::FilteredInput) {
             call.dataset = Err(VectorIndexCacheBypass::CacheDisabled);
+        }
+        // An index holds no dataset columns, and the call cannot read them apart.
+        if self.passes_dataset_through() && call.dataset.is_ok() && call.dataset_columns.is_none() {
+            call.dataset = Err(if self.can_use_indexes {
+                VectorIndexCacheBypass::TransformedInput
+            } else {
+                VectorIndexCacheBypass::CacheDisabled
+            });
         }
         Some(call)
     }
     fn splittable_search(&self) -> Option<SplittableSearch> {
         let params = self.options.params();
         let (dataset, _k, _metric) = params.neighbor_search()?;
-        // The dataset without its predicates is the first derived relation.
-        let derived = self.row_filter.then(|| self.binding_count());
+        let arguments = self.binding_count();
+        let indexed = self.derived.indexed_dataset(arguments);
         Some(SplittableSearch {
             params: params.clone(),
-            dataset_inputs: [dataset.input].into_iter().chain(derived).collect(),
+            dataset_inputs: [dataset.input].into_iter().chain(indexed).collect(),
+            dataset_columns: [
+                self.derived.whole_columns(arguments).zip(indexed),
+                self.derived.argument_columns(arguments).map(|columns| (columns, dataset.input)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
         })
+    }
+    fn passthrough_display(&self) -> Option<String> {
+        passthrough_display(self.options.passthrough())
     }
     fn feature_available(&self) -> bool {
         cfg!(feature = "cuvs")
@@ -200,6 +242,7 @@ fn required_projection(
     operation: CuvsOperation,
     schema: SchemaRef,
     binding: &CuvsVectorRelationBinding,
+    passthrough: &[RelationPassthrough],
 ) -> Result<Vec<usize>> {
     let mut names = Vec::new();
     names.push(binding.id());
@@ -207,6 +250,7 @@ fn required_projection(
         DenseVectorBinding::Columns(columns) => names.extend(columns.iter().map(String::as_str)),
         DenseVectorBinding::VectorColumn(column) => names.push(column),
     }
+    names.extend(passthrough_names(passthrough, binding.relation_role().as_str()).map(String::as_str));
     let mut field_indexes = HashMap::with_capacity(schema.fields().len());
     for (index, field) in schema.fields().iter().enumerate() {
         field_indexes.entry(field.name().as_str()).or_insert(index);

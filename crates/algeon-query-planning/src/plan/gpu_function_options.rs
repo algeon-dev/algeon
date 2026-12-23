@@ -159,6 +159,14 @@ pub enum GpuOptionKind {
         /// Maximum Unicode scalar values in the string.
         max_chars: usize,
     },
+    /// Non-empty array of distinct column names of one relation argument. The
+    /// result repeats these columns, so a call states them as a literal.
+    PassthroughColumns {
+        /// Role of the relation argument that has the columns.
+        relation: &'static str,
+        /// Result column that numbers the relation row of each result row.
+        ordinal: &'static str,
+    },
 }
 
 impl GpuOptionKind {
@@ -205,6 +213,9 @@ impl GpuOptionKind {
             Self::Boolean { .. } => "true or false".to_string(),
             Self::Enum { values, .. } => quoted_alternatives(values),
             Self::Text { max_chars } => format!("a non-empty string of at most {max_chars} characters"),
+            Self::PassthroughColumns { relation, .. } => {
+                format!("a non-empty array of distinct column names of '{relation}', such as ['a', 'b']")
+            },
         }
     }
 }
@@ -259,6 +270,13 @@ impl GpuOptionDefinition {
             GpuOptionKind::Text { max_chars } => {
                 value.as_str().is_some_and(|value| !value.is_empty() && value.chars().count() <= max_chars)
             },
+            GpuOptionKind::PassthroughColumns { .. } => value.as_array().is_some_and(|columns| {
+                let mut names = BTreeSet::new();
+                !columns.is_empty()
+                    && columns
+                        .iter()
+                        .all(|column| column.as_str().is_some_and(|name| !name.is_empty() && names.insert(name)))
+            }),
         };
         if accepted {
             return Ok(());
@@ -479,6 +497,9 @@ pub(crate) fn option_schema(kind: GpuOptionKind, relation_schema: &Value) -> Val
             value
         },
         GpuOptionKind::Text { max_chars } => json!({"type": "string", "minLength": 1, "maxLength": max_chars}),
+        GpuOptionKind::PassthroughColumns { .. } => {
+            json!({"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}})
+        },
     }
 }
 

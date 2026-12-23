@@ -14,6 +14,13 @@
 //! The call therefore checks the identities after each such read, and a changed
 //! file makes it start again without the cache, over one read of its dataset.
 //!
+//! **Dataset columns.** The result can repeat columns of the dataset. A plan
+//! that reads the dataset takes them from there. An index does not hold them, so
+//! a search of a retained index reads them for the indexed rows, after it found
+//! the index. That relation has the rowset of the index: row `i` of it is row `i`
+//! of the index, and its shards are those of the dataset. The version check above
+//! covers this read as well.
+//!
 //! **Neighbors.** A search over a filtered dataset returns `min(k, rows that
 //! pass)` neighbors per query or an error. Queries for which an index search
 //! finds fewer are searched again exactly.
@@ -38,8 +45,8 @@ use query_planning::{
     error::{QueryError, QueryErrorCode, Result as QueryEngineResult},
     plan::{
         QueryPlan, QueryPlanBuilder, ResidentVectorIndexKey, SourceRowsetFingerprint, VectorAlgorithmParams,
-        VectorAlgorithmSpec, VectorIndexCacheBypass, VectorRelationBinding, vector_dataset_fingerprint,
-        vector_dataset_shards, vector_shard_merge_plan, vector_shard_prefers_exact_search,
+        VectorAlgorithmSpec, VectorIndexCacheBypass, VectorRelationBinding, vector_dataset_column_shards,
+        vector_dataset_fingerprint, vector_dataset_shards, vector_shard_merge_plan, vector_shard_prefers_exact_search,
     },
 };
 use query_runtime::{
@@ -74,6 +81,9 @@ pub(crate) struct SplittableSearch {
     /// Children that hold the dataset: the argument, and the dataset without
     /// its predicates when the planner derived one.
     pub(crate) dataset_inputs: Vec<usize>,
+    /// Children that hold the dataset columns of a search of a retained index,
+    /// each with the child whose rows it can have.
+    pub(crate) dataset_columns: Vec<(usize, usize)>,
 }
 
 /// The shards of one dataset child, in dataset order.
@@ -134,6 +144,43 @@ impl DatasetShards {
         Ok(Some(Self { shards, merge_plan, merge_inputs }))
     }
 
+    /// Splits `columns`, which has the rows of the dataset child that these
+    /// shards split, at the same rows.
+    pub(super) fn of_columns(
+        &self,
+        columns: &dyn ExecutionPlan,
+        dataset: &dyn ExecutionPlan,
+        params: &VectorAlgorithmParams,
+    ) -> Result<Option<Self>> {
+        const OPERATION: &str = "algeon_datafusion.relation_function.dataset_column_shards";
+        let (Some(native), Some(dataset), Some((binding, _k, _metric))) = (
+            columns.downcast_ref::<AlgeonNativeExec>().filter(|native| !native.materializes_host()),
+            dataset.downcast_ref::<AlgeonNativeExec>(),
+            params.neighbor_search(),
+        ) else {
+            return Ok(None);
+        };
+        let shards = vector_dataset_column_shards(
+            native.native_plan(),
+            dataset.native_plan(),
+            binding,
+            vector_shard_element_limit(),
+        )
+        .map_err(|error| Error::from_native(OPERATION, "failed to split the columns of a vector dataset", error))?;
+        let Some(shards) = shards else {
+            return Ok(None);
+        };
+        let shards = shards
+            .into_iter()
+            .zip(&self.shards)
+            .map(|(columns, shard)| {
+                let producer: Arc<dyn ExecutionPlan> = Arc::new(native.with_narrowed_sources(columns.plan)?);
+                Ok(DatasetShard { producer, ..shard.clone() })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(Self { shards, ..self.clone() }))
+    }
+
     pub(super) fn producers(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         self.shards.iter().map(|shard| Arc::clone(&shard.producer)).collect()
     }
@@ -149,6 +196,9 @@ pub(crate) struct ResidentIndexCall {
     pub(crate) dataset: std::result::Result<SourceRowsetFingerprint, VectorIndexCacheBypass>,
     /// Child that produces the indexed rows.
     pub(crate) dataset_input: usize,
+    /// Child that holds the dataset columns which the result repeats, for the
+    /// search of a retained index.
+    pub(crate) dataset_columns: Option<usize>,
     /// Build settings of the index.
     pub(crate) build_params: VectorAlgorithmParams,
     /// The search of a retained index, without the relation that it covers.
@@ -192,6 +242,8 @@ pub(crate) struct ExactSearchCall {
     pub(crate) k: usize,
     /// Type of the dataset row identifiers.
     pub(crate) neighbor_id_type: DataType,
+    /// Types of the dataset columns that the result repeats.
+    pub(crate) passthrough_types: Vec<DataType>,
 }
 
 impl ExactSearchCall {
@@ -203,6 +255,11 @@ impl ExactSearchCall {
 }
 
 impl ResidentIndexCall {
+    /// Children of the search that it reads whether or not the index exists.
+    pub(super) fn inputs_before_lookup(&self) -> Vec<usize> {
+        self.search.inputs.iter().copied().filter(|input| Some(*input) != self.dataset_columns).collect()
+    }
+
     /// The plans that can replace the call as planned.
     pub(super) fn alternatives(&self) -> impl Iterator<Item = &IndexCallPlan> {
         let build = self.row_filter.iter().map(|filtered| &filtered.build);
@@ -386,7 +443,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         let Some(cache) = call.context.resident_vector_index_cache() else {
             return bypass(VectorIndexCacheBypass::CacheDisabled, None);
         };
-        call.upload(&index_call.search.inputs, None).await?;
+        call.upload(&index_call.inputs_before_lookup(), None).await?;
         let mut search = IndexedSearch { call: index_call, dataset, cache, row_filter: None, exact_search: None };
         if let Some((filtered, exact)) = index_call.row_filter.as_ref().zip(index_call.exact.as_ref()) {
             if !self.source_is_unchanged(call, filtered.filter_input, None).await {
@@ -533,6 +590,9 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
                 self.require_shard_rows(part, rows.num_rows() as u64)?;
             }
             call.uploaded.release(index_call.dataset_input);
+            if let Some(columns) = index_call.dataset_columns {
+                call.uploaded.release(columns);
+            }
             first_row += part.source_rows;
         }
         self.validate_index_lists(first_row)?;
@@ -769,12 +829,14 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         shard: Option<VectorSearchShard>,
     ) -> DataFusionResult<std::result::Result<IndexLookup, VectorIndexCacheBypass>> {
         let execution_error = |error| DataFusionError::from(relation_execution_error(&self.spec, error));
+        let index_call = search.call;
         let key = self.index_key(search, rowset)?;
         let lookup =
             search.cache.checkout_or_claim(&key, call.context.cancellation()).await.map_err(execution_error)?;
         let claim = match lookup {
             ResidentVectorIndexLookup::Hit(index) => {
-                return Ok(Ok(IndexLookup::Use(ResidentVectorIndexUse::Search { index, loaded: false })));
+                let search = ResidentVectorIndexUse::Search { index, loaded: false };
+                return self.with_dataset_columns(call, index_call, filtered_rows, shard, search).await;
             },
             ResidentVectorIndexLookup::Bypass(reason) => {
                 let Some(shard) = shard else {
@@ -789,7 +851,8 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             .map_err(execution_error)?
         {
             StoredIndexLoad::Loaded(index) => {
-                return Ok(Ok(IndexLookup::Use(ResidentVectorIndexUse::Search { index, loaded: true })));
+                let search = ResidentVectorIndexUse::Search { index, loaded: true };
+                return self.with_dataset_columns(call, index_call, filtered_rows, shard, search).await;
             },
             StoredIndexLoad::Missing(claim) => claim,
         };
@@ -803,6 +866,40 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             },
         };
         claim.bypass(reason).map(Err).map_err(execution_error)
+    }
+
+    /// Reads the dataset columns that the result repeats for the search of a
+    /// retained index. Returns the reason when the call must run as planned: a
+    /// source file changed, or a filtered call cannot hold the columns of the
+    /// `filtered_rows` rows before its filter.
+    async fn with_dataset_columns(
+        &self,
+        call: &mut CallExecution<'_>,
+        index_call: &ResidentIndexCall,
+        filtered_rows: Option<u64>,
+        shard: Option<VectorSearchShard>,
+        search: ResidentVectorIndexUse,
+    ) -> DataFusionResult<std::result::Result<IndexLookup, VectorIndexCacheBypass>> {
+        let Some(columns) = index_call.dataset_columns else {
+            return Ok(Ok(IndexLookup::Use(search)));
+        };
+        if let Some((rows, exact)) = filtered_rows.zip(index_call.exact.as_ref()) {
+            let read_bytes = VectorRowsMemory::of_columns(&exact.passthrough_types, rows).read_bytes();
+            if !self.fits_query_memory(call, read_bytes)? {
+                return Ok(Err(VectorIndexCacheBypass::DatasetLargerThanQueryMemory));
+            }
+        }
+        match call.upload_passthrough_columns(columns, shard).await {
+            Err(error) if filtered_rows.is_some() && exceeds_query_memory(&error) => {
+                return Ok(Err(VectorIndexCacheBypass::DatasetLargerThanQueryMemory));
+            },
+            result => result?,
+        }
+        if !self.source_is_unchanged(call, columns, shard).await {
+            call.uploaded.release(columns);
+            return Ok(Err(VectorIndexCacheBypass::SourceChanged));
+        }
+        Ok(Ok(IndexLookup::Use(search)))
     }
 
     /// Puts the relations on the device that the build of the index `key` reads.
@@ -905,6 +1002,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             return Ok(VectorRowsMemory { row_bytes: 0, matrix_bytes: 0 });
         };
         vector_rows_memory(call.context, queries, &exact.queries, &exact.neighbor_id_type, rows)
+            .map(|memory| memory.with_columns(&exact.passthrough_types, rows))
             .map_err(|error| relation_execution_error(&self.spec, error))
     }
 
@@ -990,6 +1088,18 @@ impl CallExecution<'_> {
         // between two shards.
         self.function_call.add_input_rows(self.uploaded.relation_rows - rows_before);
         result
+    }
+
+    /// Reads the child at `input`, which only holds columns that the result
+    /// repeats. The function does not compute with its rows, so they are no
+    /// input rows of the call.
+    async fn upload_passthrough_columns(
+        &mut self,
+        input: usize,
+        shard: Option<VectorSearchShard>,
+    ) -> DataFusionResult<()> {
+        let part = shard.map(|shard| shard.position.index as usize);
+        self.staged.upload(&[input], part, self.context, &self.task_context, &mut self.uploaded).await
     }
 }
 

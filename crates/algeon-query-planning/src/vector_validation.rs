@@ -15,7 +15,7 @@ use crate::{
         CuvsOperation, DenseVectorBinding, GpuOptionKind, NodeId, PlanNode, ProjectionOutput, QueryNode, QueryPlan,
         RelationIdType, VectorAlgorithmNode, VectorAlgorithmParams, VectorCagraBuildAlgo, VectorCagraSearchAlgo,
         VectorDistanceMetric, VectorElementType, VectorKMeansInit, VectorRelationBinding, VectorRowFilter,
-        VectorRowIdBinding, vector_kmeans_output_schema, vector_knn_output_schema,
+        VectorRowIdBinding, is_schema_with_passthrough, vector_kmeans_output_schema, vector_knn_output_schema,
         vector_pairwise_distance_output_schema, vector_pca_output_schema, vector_top_k_output_schema,
     },
     validation::algorithm_input,
@@ -583,13 +583,24 @@ pub(crate) fn validate_vector_algorithm_node(
             vector_pca_output_schema(input.id_type, params.n_components)
         },
     };
-    if vector.output_schema().as_ref() != expected_output_schema.as_ref() {
+    let input_schema =
+        |input: usize| vector.inputs.get(input).and_then(|input| plan.node(*input)).map(|input| input.output_schema());
+    if !is_schema_with_passthrough(
+        vector.output_schema(),
+        &expected_output_schema,
+        &vector.spec.passthrough,
+        input_schema,
+    ) {
         return Err(vector_algorithm_error("vector algorithm output schema must match its relational result contract")
             .with_fact("node_id", node_id)
             .with_fact("algorithm", vector.spec.algorithm.as_str())
             .with_fact("reason", "unexpected_output_schema")
             .with_fact("output_fields", vector.output_schema().fields().len())
-            .with_fact("expected_output_fields", expected_output_schema.fields().len()));
+            .with_fact(
+                "expected_output_fields",
+                expected_output_schema.fields().len()
+                    + vector.spec.passthrough.iter().map(|part| part.columns.len()).sum::<usize>(),
+            ));
     }
     Ok(())
 }

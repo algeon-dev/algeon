@@ -8,8 +8,8 @@ use crate::{
     error::{QueryError, QueryErrorCode, Result},
     plan::{
         CumlFeatureConversion, CumlOperation, GpuOptionKind, MlAlgorithmNode, MlAlgorithmParams, NodeId, QueryPlan,
-        VectorElementType, ml_classification_output_schema, ml_embedding_output_schema, ml_forest_output_schema,
-        ml_hdbscan_output_schema, ml_regression_output_schema, vector_pca_output_schema,
+        VectorElementType, is_schema_with_passthrough, ml_classification_output_schema, ml_embedding_output_schema,
+        ml_forest_output_schema, ml_hdbscan_output_schema, ml_regression_output_schema, vector_pca_output_schema,
     },
     vector_validation::{RelationElements, validate_dense_relation_binding},
 };
@@ -243,13 +243,17 @@ pub(crate) fn validate_ml_algorithm_node(
                 .with_fact("field", label)
                 .with_fact("actual_type", format!("{:?}", field.data_type())));
         }
+        // A label that only passes through is no model input.
+        let passes_label_through =
+            ml.spec.passthrough.iter().any(|part| part.columns.iter().any(|column| column == "label"));
         if predict_binding.label.is_some()
-            || plan
-                .node(ml.inputs[predict_binding.input])
-                .expect("validated input")
-                .output_schema()
-                .field_with_name("label")
-                .is_ok()
+            || (!passes_label_through
+                && plan
+                    .node(ml.inputs[predict_binding.input])
+                    .expect("validated input")
+                    .output_schema()
+                    .field_with_name("label")
+                    .is_ok())
         {
             return Err(invalid("predict relation must not contain label", "predict_relation_has_label", node_id));
         }
@@ -284,7 +288,9 @@ pub(crate) fn validate_ml_algorithm_node(
             None => ml_hdbscan_output_schema(relation.id_type),
         }
     };
-    if ml.output_schema().as_ref() != expected_schema.as_ref() {
+    let input_schema =
+        |input: usize| ml.inputs.get(input).and_then(|input| plan.node(*input)).map(|input| input.output_schema());
+    if !is_schema_with_passthrough(ml.output_schema(), &expected_schema, &ml.spec.passthrough, input_schema) {
         return Err(invalid(
             "ML output schema must match the components contract",
             "unexpected_output_schema",

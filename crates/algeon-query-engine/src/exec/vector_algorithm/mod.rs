@@ -142,14 +142,29 @@ pub fn validate_vector_index_lists(_params: &VectorAlgorithmParams, _dataset_row
 /// Device memory that some rows of a kNN dataset take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VectorRowsMemory {
-    /// The vectors and their identifiers. Identifiers without a fixed width do
-    /// not count.
+    /// The vectors, their identifiers and the columns that the result repeats.
+    /// Of the last two, columns without a fixed width do not count.
     pub row_bytes: u64,
     /// The Float32 matrix of the vectors that an exact search compares.
     pub matrix_bytes: u64,
 }
 
+fn fixed_width(data_type: &DataType) -> u64 {
+    data_type.primitive_width().unwrap_or(0) as u64
+}
+
 impl VectorRowsMemory {
+    /// Memory of `rows` values of each of `columns`.
+    pub fn of_columns(columns: &[DataType], rows: u64) -> Self {
+        Self { row_bytes: rows.saturating_mul(columns.iter().map(fixed_width).sum()), matrix_bytes: 0 }
+    }
+
+    /// This memory with `rows` values of each of `columns`, which are read with
+    /// the vectors.
+    pub fn with_columns(self, columns: &[DataType], rows: u64) -> Self {
+        Self { row_bytes: self.row_bytes.saturating_add(Self::of_columns(columns, rows).row_bytes), ..self }
+    }
+
     /// Memory that a read of the rows takes. The scan concatenates its chunks,
     /// so it holds the rows twice at the end.
     pub const fn read_bytes(self) -> u64 {
@@ -173,7 +188,7 @@ pub fn vector_rows_memory(
     row_id: &DataType,
     rows: u64,
 ) -> Result<VectorRowsMemory> {
-    let width = |data_type: &DataType| data_type.primitive_width().unwrap_or(0) as u64;
+    let width = fixed_width;
     let column_type = |column: &str| {
         queries.schema().field_with_name(column).map(|field| field.data_type().clone()).map_err(|error| {
             QueryError::new(QueryErrorCode::InvalidPlan, SIZE_OPERATION, "a query vector column is missing")

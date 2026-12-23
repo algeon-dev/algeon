@@ -738,6 +738,10 @@ async fn supervised_sql_bindings_check_labels_dimensions_and_predict_id_type() {
         node.schema().as_ref(),
         &DFSchema::try_from(ml_classification_output_schema(DataType::Utf8View).as_ref().clone()).unwrap()
     );
+    // The label of a predicted row can pass through, and is then no model input.
+    let labelled = "SELECT * FROM cuml_logistic_regression(training => (SELECT id, d0, d1, label FROM training_vectors), predict => (SELECT id, d0, d1, label FROM training_nullable_labels), predict_columns => ['label'])";
+    let plan = ctx.state().create_logical_plan(labelled).await.unwrap();
+    assert_eq!(plan.schema().field(4), &Arc::new(Field::new("label", DataType::Int32, true)));
     for (statement, reason) in [
         (
             "SELECT * FROM cuml_logistic_regression(training => (SELECT id, d0, d1, label FROM training_vectors))",

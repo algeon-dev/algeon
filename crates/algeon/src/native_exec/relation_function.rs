@@ -98,9 +98,9 @@ pub(crate) trait RelationFunctionSpec: Clone + std::fmt::Debug + Send + Sync + '
     fn derived_input_count(&self) -> usize {
         0
     }
-    /// Returns this specification without derived children when `inputs`, as
-    /// lowered, do not support them.
-    fn without_unusable_inputs(&self, _inputs: &[Arc<dyn ExecutionPlan>]) -> Option<Self> {
+    /// Returns this specification without the derived children that `inputs`, as
+    /// lowered, do not support, and the positions of the remaining children.
+    fn without_unusable_inputs(&self, _inputs: &[Arc<dyn ExecutionPlan>]) -> Option<(Self, Vec<usize>)> {
         None
     }
     /// Roles follow child order and contain one entry per child.
@@ -125,6 +125,10 @@ pub(crate) trait RelationFunctionSpec: Clone + std::fmt::Debug + Send + Sync + '
     /// The nearest-neighbor call that this specification describes, or `None`
     /// for a function whose inputs are never split.
     fn splittable_search(&self) -> Option<SplittableSearch> {
+        None
+    }
+    /// The input columns that the result repeats, as EXPLAIN shows them.
+    fn passthrough_display(&self) -> Option<String> {
         None
     }
     fn feature_available(&self) -> bool;
@@ -223,6 +227,11 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
                     &output_schema,
                 )?;
                 dataset_shards.extend(shards.map(|shards| (input, shards)));
+            }
+            for (columns, dataset) in search.dataset_columns {
+                let Some(shards) = dataset_shards.get(&dataset) else { continue };
+                let shards = shards.of_columns(inputs[columns].as_ref(), inputs[dataset].as_ref(), &search.params)?;
+                dataset_shards.extend(shards.map(|shards| (columns, shards)));
             }
         }
         let cache = Arc::new(PlanProperties::new(
@@ -403,7 +412,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
     ) -> Vec<usize> {
         match index_call {
             Some(call) if call.dataset.is_ok() && native_context.resident_vector_index_cache().is_some() => {
-                call.search.inputs.clone()
+                call.inputs_before_lookup()
             },
             _ => self.planned_inputs(),
         }
@@ -457,17 +466,19 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         }
     }
 
-    /// Fields that EXPLAIN shows for some calls: index reuse, and the number of
-    /// shards of a split dataset.
-    fn search_display(&self) -> Vec<(&'static str, String)> {
+    /// Fields that EXPLAIN shows for some calls: repeated input columns, index
+    /// reuse, and the number of shards of a split dataset.
+    fn call_display(&self) -> Vec<(&'static str, String)> {
         let index_call = self.spec.resident_index(&self.inputs, &self.output_schema);
         let dataset = match &index_call {
             Some(call) if call.dataset.is_ok() => self.dataset_shards.get(&call.dataset_input),
             _ => self.planned_inputs().iter().find_map(|input| self.dataset_shards.get(input)),
         };
-        index_call
-            .iter()
-            .map(|call| ("index_cache", self.index_cache_display(call)))
+        self.spec
+            .passthrough_display()
+            .into_iter()
+            .map(|columns| ("passthrough_columns", columns))
+            .chain(index_call.iter().map(|call| ("index_cache", self.index_cache_display(call))))
             .chain(dataset.map(|dataset| ("dataset_shards", dataset.shards.len().to_string())))
             .collect()
     }
@@ -543,17 +554,16 @@ impl<S: RelationFunctionSpec> GpuResidentProducer for RelationFunctionExec<S> {
     }
 
     fn without_unusable_inputs(&self) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        let Some(spec) = self.spec.without_unusable_inputs(&self.inputs) else {
+        let Some((spec, inputs)) = self.spec.without_unusable_inputs(&self.inputs) else {
             return Ok(None);
         };
-        let inputs = spec.binding_count() + spec.derived_input_count();
         let reduced = Self::try_new_with_names(
             spec,
-            self.inputs[..inputs].to_vec(),
+            inputs.iter().map(|input| Arc::clone(&self.inputs[*input])).collect(),
             Arc::clone(&self.output_schema),
             self.native_execution_config.clone(),
-            self.input_names[..inputs].to_vec(),
-            self.input_orderings[..inputs].to_vec(),
+            inputs.iter().map(|input| self.input_names[*input].clone()).collect(),
+            inputs.iter().map(|input| self.input_orderings[*input].clone()).collect(),
             self.gpu_result_input_name.clone(),
         )
         .map_err(|error| {
@@ -621,7 +631,7 @@ impl<S: RelationFunctionSpec> GpuResidentProducer for RelationFunctionExec<S> {
 
 impl<S: RelationFunctionSpec> DisplayAs for RelationFunctionExec<S> {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let search = self.search_display();
+        let fields = self.call_display();
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
                 write!(
@@ -632,7 +642,7 @@ impl<S: RelationFunctionSpec> DisplayAs for RelationFunctionExec<S> {
                     self.inputs.len(),
                     self.gpu_result_input_name,
                 )?;
-                search.iter().try_for_each(|(name, value)| write!(f, ", {name}={value}"))
+                fields.iter().try_for_each(|(name, value)| write!(f, ", {name}={value}"))
             },
             DisplayFormatType::TreeRender => {
                 writeln!(f, "operation={}", self.spec.operation_name())?;
@@ -640,7 +650,7 @@ impl<S: RelationFunctionSpec> DisplayAs for RelationFunctionExec<S> {
                 writeln!(f, "input_boundary=gpu_resident_or_host_staged")?;
                 writeln!(f, "output_boundary=device_resident_or_device_to_host")?;
                 writeln!(f, "gpu_result_input={}", self.gpu_result_input_name)?;
-                search.iter().try_for_each(|(name, value)| writeln!(f, "{name}={value}"))
+                fields.iter().try_for_each(|(name, value)| writeln!(f, "{name}={value}"))
             },
         }
     }

@@ -1,11 +1,16 @@
-//! Separation of a filtered dataset into its rows and its predicate.
+//! Relations that an index search reads in place of its dataset.
 //!
 //! An index covers a whole table, so a call over `SELECT id, v FROM t WHERE p`
 //! can use the index of `t` when `p` is evaluated apart from the scan. This
 //! module derives two relations from the dataset argument: the same relation
 //! without its predicates, and one Boolean column with the value of `p` for
-//! every row of `t`. Whether both read the same rows in the same order is
-//! decided later, on the lowered native plans.
+//! every row of `t`.
+//!
+//! An index holds no other columns of `t`. When the result repeats some, a
+//! third relation has them for every row of `t`.
+//!
+//! Whether the relations read the same rows in the same order is decided later,
+//! on the lowered native plans.
 
 use std::sync::Arc;
 
@@ -52,17 +57,69 @@ impl RowFilterRelations {
         let (Some(whole), Some(kept)) = (without_predicates(dataset)?, KeptRows::derive(dataset)?) else {
             return Ok(None);
         };
-        // The physical optimizer runs on the finished plan of the query, which
-        // contains both relations.
-        let session =
-            SessionStateBuilder::new_from_existing(session.clone()).with_physical_optimizer_rules(Vec::new()).build();
         let kept = LogicalPlanBuilder::from(kept.plan)
             .project([Expr::Column(kept.column).alias(Self::KEPT_COLUMN)])?
             .build()?;
-        let dataset = planner.create_physical_plan(&session.optimize(&whole)?, &session).await?;
-        let kept_rows = planner.create_physical_plan(&session.optimize(&kept)?, &session).await?;
+        let dataset = derived_relation(planner, whole, session).await?;
+        let kept_rows = derived_relation(planner, kept, session).await?;
         Ok(Some(Self { dataset, kept_rows }))
     }
+}
+
+/// Role of the relations in [`DatasetColumnRelations`].
+pub(super) const DATASET_COLUMNS_ROLE: &str = "dataset_columns";
+
+/// The dataset columns that the result repeats, for the rows that an index can
+/// cover.
+#[derive(Default)]
+pub(crate) struct DatasetColumnRelations {
+    /// The columns of a filtered dataset without its predicates.
+    pub(crate) whole: Option<Arc<dyn ExecutionPlan>>,
+    /// The columns of the dataset argument.
+    pub(crate) argument: Option<Arc<dyn ExecutionPlan>>,
+}
+
+impl DatasetColumnRelations {
+    /// Plans the relations with `columns` of `dataset`, an optimized relation
+    /// argument. There are none for a dataset that is not built from scans,
+    /// filters, column projections and unions.
+    pub(super) async fn plan(
+        planner: &dyn PhysicalPlanner,
+        dataset: &LogicalPlan,
+        columns: impl Iterator<Item = &String> + Clone,
+        session: &dyn Session,
+    ) -> Result<Self> {
+        let Some(session) = session.as_any().downcast_ref::<SessionState>() else {
+            return Ok(Self::default());
+        };
+        let Some(whole) = without_predicates(dataset)? else {
+            return Ok(Self::default());
+        };
+        let select = |relation: LogicalPlan| {
+            let schema = Arc::clone(relation.schema());
+            let columns = columns
+                .clone()
+                .map(|column| schema.qualified_field_with_unqualified_name(column).map(Column::from).map(Expr::Column))
+                .collect::<Result<Vec<_>>>()?;
+            LogicalPlanBuilder::from(relation).project(columns)?.build()
+        };
+        let whole =
+            if has_predicate(dataset) { Some(derived_relation(planner, select(whole)?, session).await?) } else { None };
+        let argument = Some(derived_relation(planner, select(dataset.clone())?, session).await?);
+        Ok(Self { whole, argument })
+    }
+}
+
+/// The physical optimizer runs on the finished plan of the query, which
+/// contains the derived relations.
+async fn derived_relation(
+    planner: &dyn PhysicalPlanner,
+    relation: LogicalPlan,
+    session: &SessionState,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let session =
+        SessionStateBuilder::new_from_existing(session.clone()).with_physical_optimizer_rules(Vec::new()).build();
+    planner.create_physical_plan(&session.optimize(&relation)?, &session).await
 }
 
 /// Whether a predicate below `plan` selects its rows.

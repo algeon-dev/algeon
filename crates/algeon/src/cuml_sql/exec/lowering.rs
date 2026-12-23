@@ -8,6 +8,7 @@ use query_planning::plan::{
 use crate::{
     cuml_sql::{CumlOperation, CumlValidatedOptions, error::invalid_call, options::CumlParams, registry::ml_algorithm},
     error::{Error, Result},
+    gpu_functions::dense_relation::argument_passthrough,
     native_exec::{child_inputs::NativeChildBinding, relation_function::add_projected_relation_source},
 };
 
@@ -53,7 +54,11 @@ pub(super) fn lower_cuml_query_plan(
         },
     };
     let root = builder
-        .add_ml_algorithm(inputs, MlAlgorithmSpec::new(ml_algorithm(operation), params, Arc::clone(&output_schema)))
+        .add_ml_algorithm(
+            inputs,
+            MlAlgorithmSpec::new(ml_algorithm(operation), params, Arc::clone(&output_schema))
+                .with_passthrough(argument_passthrough(options.passthrough())),
+        )
         .map_err(|error| {
             Error::from_native("algeon_datafusion.cuml_sql.lower", "failed to lower cuML SQL into native ML IR", error)
         })?;

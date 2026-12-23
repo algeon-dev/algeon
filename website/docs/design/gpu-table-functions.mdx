@@ -191,11 +191,11 @@ in the [cache](../reference/server-configuration.mdx#cache-eviction) together.
 | `unindexable_rows` | A row outside the filter holds a null, NaN or infinite vector value, or a null ID. |
 | `entry_larger_than_cache_share` | The index, or the memory its build needs, exceeds `cache_cap_bytes`. |
 | `cache_share_in_use` | Entries in use and running builds leave too little of the cache. The other shards of the same dataset count as in use. |
-| `dataset_larger_than_query_memory` | The filter keeps part of a table that the query's memory limit can't hold, so the query can't read the table to build its index. After a read ran out of memory, later queries with the same limit or less don't try again. |
+| `dataset_larger_than_query_memory` | The filter keeps part of a table that the query's memory limit can't hold, so the query can't read the table to build its index, or can't read the [columns for the result](#passthrough-index). After a read ran out of memory, later queries with the same limit or less don't try again. |
 | `build_exceeded_reservation` | The build needed more cache memory than its estimate. The next build of the same index reserves twice as much. |
 
 `EXPLAIN` can show the reasons above `cache_disabled`, and `cache_disabled` for
-a filtered dataset. When several apply, it shows the one nearest to the
+a filtered dataset or a call with `dataset_columns`. When several apply, it shows the one nearest to the
 function. A bypassed query builds its own index over the rows that it selects
 and frees it at the end, except after `selective_filter`, `incomplete_search`
 and `small_shard`, which need no index.
@@ -329,6 +329,98 @@ independent dimensions and noise.
 CAGRA used `graph_degree => 32, intermediate_graph_degree => 64, itopk_size =>
 128`. With `itopk_size => 1024`, recall is 0.98 at 26 ms. The IVF indexes used
 `n_lists => 2048, n_probes => 64`, and IVF-PQ `pq_dim => 192`.
+
+</details>
+
+## How do titles or prices get into the result? {/* #passthrough-columns */}
+
+A function returns IDs, and the titles or prices are in the table that it read.
+Name those columns in the call instead of joining the result back:
+
+```sql
+SELECT query_id, rank, title, price, distance
+FROM cuvs_cagra(
+  dataset => (SELECT id, embedding, title, price FROM items),
+  queries => (SELECT id, embedding FROM new_items),
+  k => 10,
+  metric => 'cosine',
+  dataset_columns => ['title', 'price']
+)
+ORDER BY query_id, rank;
+```
+
+One rule holds for every cuVS and cuML function. **`<relation>_columns` names columns of that
+relation argument, and each result row has their values from the row that it
+belongs to.** An ordinal column of the result numbers that row.
+
+| Functions | Option | Row |
+| --- | --- | --- |
+| kNN | `dataset_columns` | `neighbor_ordinal` |
+| kNN | `queries_columns` | `query_ordinal` |
+| `cuvs_pairwise_distance` | `x_columns`, `y_columns` | `x_ordinal`, `y_ordinal` |
+| Functions with one `input` | `input_columns` | `row_ordinal` |
+| Classification and regression with `training` | `predict_columns` | `row_ordinal` |
+
+- **Features.** A named column isn't a feature. An extra column that you don't
+  name still is one, or fails the call.
+- **Schema.** The columns follow the function's own columns and keep their name,
+  type and nullability. The option decides the result columns, so it must be a
+  literal.
+- **Names.** Two result columns with one name fail with
+  `passthrough_column_name_collision`, which names both. Rename one with `AS` in
+  the subquery. The `id` is always in the result and can't be named.
+- **Types.** All types that a GPU query can
+  [carry](../reference/data-type-support.md#relational-columns), with strings and
+  lists. Structs, maps, binary values and `Decimal256` fail with
+  `unsupported_type`, because Algeon has no GPU column for them.
+
+The GPU gathers the columns by row number, without a join. IDs can therefore
+repeat in the table.
+
+cuGraph functions have no such option. A vertex isn't a row of `edges`, and most
+vertices are in many rows. An attribute of a vertex is found by its ID, which is
+a join.
+
+### When does an index search read the columns? {/* #passthrough-index */}
+
+An index holds only IDs and vectors, and its key doesn't contain the named
+columns. A search of a [cached index](#vector-index-reuse) reads the named
+columns of the table, but not its vectors. With [shards](#dataset-shards) it reads
+them shard by shard.
+
+If a file changed since planning, the search starts over without the cache and
+shows `source_changed`, so an index never answers with the columns of another
+version of the file. If a filtered search can't hold the columns of the whole
+table, it reads the rows that pass instead and shows
+`dataset_larger_than_query_memory`. Any other search fails with
+[`query_memory_limit_exceeded`](../integration/handling-errors.mdx#memory-failures).
+
+`EXPLAIN` shows `passthrough_columns=[dataset.title, dataset.price]`. For a search
+that can use an index, it also shows the scan that reads them after a hit.
+
+<details>
+<summary>What does this save over a join?</summary>
+
+The table shows `cuvs_cagra` over one million 128-dimensional vectors (SIFT1M) on
+an RTX PRO 6000, with the index in the GPU cache. The result has four more
+columns: a string of about 40 characters, a decimal, a date and a `Float32`. The
+join reads the same columns and matches `neighbor_id` with the table's `id`. Times
+are medians at the client, with the columns in the GPU cache.
+
+| Queries × `k` | Without the columns | Join | `dataset_columns` |
+| ---: | ---: | ---: | ---: |
+| 1 × 10 | 12.5 ms, 5 MiB | 17.3 ms, 104 MiB | 15.7 ms, 69 MiB |
+| 1,000 × 10 | 14.4 ms, 64 MiB | 20.8 ms, 104 MiB | 19.0 ms, 133 MiB |
+| 10,000 × 10 | 27.3 ms, 636 MiB | 50.6 ms, 636 MiB | 48.4 ms, 705 MiB |
+| 10,000 × 100 | 49.5 ms, 646 MiB | 243.6 ms, 646 MiB | 237.8 ms, 715 MiB |
+
+The first query that needs the columns reads them from the page cache. It took
+48 ms, and 78 ms with the join (1 × 10).
+
+For a large result, most of the time goes to sending the columns to the client,
+with or without the join. The second value is the peak of the query's GPU memory.
+The columns stay there during the search, so a search that needs much memory
+itself has a higher peak than with a join, which reads them afterward.
 
 </details>
 

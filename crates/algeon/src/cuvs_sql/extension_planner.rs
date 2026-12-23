@@ -13,7 +13,7 @@ use datafusion::{
 use super::{
     CuvsAlgoExec, CuvsLogicalNode,
     exec::DatasetSelection,
-    row_filter::{RowFilterRelations, has_predicate},
+    row_filter::{DatasetColumnRelations, RowFilterRelations, has_predicate},
 };
 use crate::{
     gpu_functions::require_bound_call,
@@ -63,10 +63,19 @@ impl ExtensionPlanner for CuvsExtensionPlanner {
             },
             _ => None,
         };
+        let passthrough = node.validated_options().dataset_passthrough();
+        let columns = match dataset {
+            Some(input)
+                if passthrough.clone().next().is_some() && input_orderings[input].is_none() && can_use_indexes =>
+            {
+                DatasetColumnRelations::plan(planner, logical_inputs[input], passthrough, session).await?
+            },
+            _ => DatasetColumnRelations::default(),
+        };
         CuvsAlgoExec::try_new(
             node,
             physical_inputs.to_vec(),
-            DatasetSelection { filtered, can_use_indexes, row_filter },
+            DatasetSelection { filtered, can_use_indexes, row_filter, columns },
             input_orderings,
             native_execution_config,
         )

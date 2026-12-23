@@ -136,6 +136,13 @@ pub enum ClientDetail {
         /// Relation columns the model has no feature for; empty when none.
         extra: String,
     },
+    /// Two columns that would have the same name in a function result.
+    ResultColumns {
+        /// The column that comes first in the result.
+        first: String,
+        /// The later column with the same name.
+        second: String,
+    },
     /// An input ORDER BY key that is not an output column of its input.
     OrderingKey {
         /// ORDER BY expression that could not bind to the input's output columns.
@@ -191,6 +198,9 @@ impl ClientDetail {
                     .filter(|(_, names)| !names.is_empty())
                     .collect()
             },
+            Self::ResultColumns { first, second } => {
+                vec![("first_column", first.as_str()), ("second_column", second.as_str())]
+            },
             Self::OrderingKey { name } => vec![("key", name.as_str())],
             Self::BlockingSubject { text } => vec![("blocking_subject", text.as_str())],
             // The status message is the only wire surface of this text.
@@ -214,6 +224,7 @@ impl fmt::Debug for ClientDetail {
             Self::Field { .. } => f.debug_struct("Field").finish_non_exhaustive(),
             Self::Column { .. } => f.debug_struct("Column").finish_non_exhaustive(),
             Self::FeatureNames { .. } => f.debug_struct("FeatureNames").finish_non_exhaustive(),
+            Self::ResultColumns { .. } => f.debug_struct("ResultColumns").finish_non_exhaustive(),
             Self::OrderingKey { .. } => f.debug_struct("OrderingKey").finish_non_exhaustive(),
             Self::BlockingSubject { .. } => f.debug_struct("BlockingSubject").finish_non_exhaustive(),
             Self::DataFusionText { .. } => f.debug_struct("DataFusionText").finish_non_exhaustive(),

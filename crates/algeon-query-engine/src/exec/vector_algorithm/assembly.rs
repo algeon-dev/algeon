@@ -18,6 +18,8 @@ const ASSEMBLY_OPERATION: &str = "query_engine.vector_algorithm.assemble";
 pub(in crate::exec) struct KnnAssemblyParams<'a> {
     /// Dataset row identifiers, selected by neighbor ordinal.
     pub(in crate::exec) dataset_ids: &'a Series,
+    /// Dataset columns that the output repeats, selected like the identifiers.
+    pub(in crate::exec) dataset_columns: &'a [(String, Series)],
     /// Output ordinal of each dataset row; `None` keeps the dataset position.
     pub(in crate::exec) dataset_ordinals: Option<&'a Series>,
     /// Added to every output ordinal: the dataset rows before the searched ones.
@@ -42,6 +44,7 @@ pub(in crate::exec) fn assemble_brute_force_knn_output(
         context,
         KnnAssemblyParams {
             dataset_ids: &dataset_ids,
+            dataset_columns: &[],
             dataset_ordinals: None,
             first_ordinal: 0,
             queries: &params.queries,
@@ -198,7 +201,7 @@ pub(in crate::exec) fn assemble_knn_output(
             cudf_query_error(ASSEMBLY_OPERATION, "failed to number kNN neighbors in the whole dataset", error)
         })?;
     }
-    let output = filtered
+    let mut output = filtered
         .with_column("neighbor_ordinal", neighbor_ordinal)
         .and_then(|output| output.with_column("neighbor_id", neighbor_id))
         .and_then(|output| {
@@ -207,6 +210,15 @@ pub(in crate::exec) fn assemble_knn_output(
         .map_err(|error| {
             cudf_query_error(ASSEMBLY_OPERATION, "failed to finalize kNN relational output schema", error)
         })?;
+    for (name, column) in params.dataset_columns {
+        output = column
+            .on(execution)
+            .gather(&neighbor_gather_map)
+            .and_then(|gathered| output.with_column(name, gathered))
+            .map_err(|error| {
+                cudf_query_error(ASSEMBLY_OPERATION, "failed to gather dataset columns by kNN neighbor", error)
+            })?;
+    }
     Ok(GpuDataFrame::new(output))
 }
 
@@ -487,6 +499,7 @@ mod tests {
             &context,
             KnnAssemblyParams {
                 dataset_ids: &dataset_ids,
+                dataset_columns: &[],
                 dataset_ordinals: None,
                 first_ordinal: 0,
                 queries: &queries_binding,

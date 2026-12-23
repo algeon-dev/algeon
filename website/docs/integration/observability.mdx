@@ -223,7 +223,10 @@ counts like a `SELECT`.
   relation the call reads, including the Boolean relation with one row per table
   row that a
   [filtered search](../design/gpu-table-functions.mdx#filtered-vector-search)
-  reads, but not a dataset that a retained index replaces. `output` counts the
+  reads, but not a dataset that a retained index replaces, nor the rows from
+  which a call takes only
+  [columns for its result](../design/gpu-table-functions.mdx#passthrough-index).
+  `output` counts the
   rows the call returned, which is fewer than the function's result when the
   plan runs a `LIMIT` inside a cuGraph call.
 

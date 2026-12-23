@@ -365,6 +365,8 @@ pub enum VectorInputRole {
     InitialCentroids,
     /// Predicate values that restrict which dataset rows an index search returns.
     RowFilter,
+    /// Dataset columns that a search of a retained index repeats in its result.
+    DatasetColumns,
 }
 
 impl VectorInputRole {
@@ -378,6 +380,7 @@ impl VectorInputRole {
             Self::Y => "y",
             Self::InitialCentroids => "initial_centroids",
             Self::RowFilter => "row_filter",
+            Self::DatasetColumns => "dataset_columns",
         }
     }
 
@@ -385,6 +388,9 @@ impl VectorInputRole {
     pub fn for_vector_input(vector: &VectorAlgorithmNode, input_index: usize) -> Self {
         if vector.spec.row_filter.as_ref().is_some_and(|row_filter| row_filter.input == input_index) {
             return Self::RowFilter;
+        }
+        if vector.spec.only_passes_through(input_index) {
+            return Self::DatasetColumns;
         }
         match (&vector.spec.params, input_index) {
             (

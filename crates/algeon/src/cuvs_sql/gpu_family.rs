@@ -16,7 +16,8 @@ use crate::gpu_functions::{
     GpuCallProblem, GpuCallProblems, GpuCallRequest, GpuCallValidation, GpuFunctionAvailability, GpuFunctionDescriptor,
     GpuFunctionFamily, REQUIRED_FEATURE_DISABLED,
     dense_relation::{
-        NULL_VALUES_CONTRACT, resolve_schema_only_input, schema_json, validation_problem, validation_request_schema,
+        NULL_VALUES_CONTRACT, passthrough_schema, resolve_schema_only_input, schema_json, validation_problem,
+        validation_request_schema,
     },
 };
 
@@ -97,16 +98,17 @@ impl GpuFunctionFamily for CuvsGpuFunctionFamily {
         }
         let relations_resolved = problems.is_empty();
         let base = base_details(operation, relation_details);
+        let mut values = request.options.as_object().cloned().unwrap_or_default();
         let bindings = if relations_resolved {
-            function.relation_bindings(&inputs).map_err(|errors| {
-                for error in errors {
+            function.relation_bindings(&inputs, &values).map_err(|errors| {
+                // The check of the options below reports an invalid option.
+                for error in errors.into_iter().filter(|error| error.fact_value("argument").is_none()) {
                     problems.push(validation_problem(&error.into(), &base, "cuvs_validation_failed"));
                 }
             })
         } else {
             Err(())
         };
-        let mut values = request.options.as_object().cloned().unwrap_or_default();
         let failing_option =
             |error: &DataFusionError, values: &Map<String, Value>| function.failing_option(error, values);
         let project = |error: &DataFusionError| validation_problem(error, &base, "cuvs_validation_failed");
@@ -186,11 +188,11 @@ fn descriptor_for_operation(operation: CuvsOperation, availability: GpuFunctionA
                         "one_of": [
                             {
                                 "shape": "wide",
-                                "rule": "Every non-id field is a feature of the same supported element type; projection order defines vector dimension order. A nullable field type is accepted and a null value fails the query."
+                                "rule": "Every non-id field that no *_columns option names is a feature of the same supported element type; projection order defines vector dimension order. A nullable field type is accepted and a null value fails the query."
                             },
                             {
                                 "shape": "list",
-                                "rule": "The only non-id field is a FixedSizeList, List, or LargeList of a supported element type, under any name. Nullable field and element types are accepted and a null row or element fails the query."
+                                "rule": "The only non-id field that no *_columns option names is a FixedSizeList, List, or LargeList of a supported element type, under any name. Nullable field and element types are accepted and a null row or element fails the query."
                             }
                         ]
                     }
@@ -294,6 +296,7 @@ fn result_schemas(operation: CuvsOperation) -> Value {
     json!({
         "output_contract": output_contract_name(descriptor.output_contract),
         "fields": fields,
+        "passthrough_columns": passthrough_schema(descriptor.options),
     })
 }
 

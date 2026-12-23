@@ -734,6 +734,9 @@ pub algeon::error::ClientDetail::OrderingKey::name: alloc::string::String
 pub algeon::error::ClientDetail::RelationField
 pub algeon::error::ClientDetail::RelationField::data_type: alloc::string::String
 pub algeon::error::ClientDetail::RelationField::field: alloc::string::String
+pub algeon::error::ClientDetail::ResultColumns
+pub algeon::error::ClientDetail::ResultColumns::first: alloc::string::String
+pub algeon::error::ClientDetail::ResultColumns::second: alloc::string::String
 pub algeon::error::ClientDetail::UnsupportedColumn
 pub algeon::error::ClientDetail::UnsupportedColumn::data_type: alloc::string::String
 pub algeon::error::ClientDetail::UnsupportedColumn::name: alloc::string::String

@@ -15,7 +15,8 @@ pub struct NativeGpuFunctionMetricRow {
     pub error_code: String,
     /// Nanoseconds from the function's inputs being ready to its result.
     pub elapsed_ns: usize,
-    /// Rows read from the input relations.
+    /// Rows read from the input relations, without reads that only supply
+    /// passthrough columns.
     pub input_rows: usize,
     /// Rows returned.
     pub output_rows: usize,

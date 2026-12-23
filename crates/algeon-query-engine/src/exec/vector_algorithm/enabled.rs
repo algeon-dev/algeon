@@ -17,11 +17,12 @@ use query_planning::{
     capability::VectorInputRole,
     error::RAPIDS_LIBRARY_FACT,
     plan::{
-        DenseVectorBinding, QueryPlan, VectorAlgorithm, VectorAlgorithmNode, VectorAlgorithmParams,
-        VectorCagraBuildAlgo, VectorCagraParams, VectorCagraSearchAlgo, VectorDistanceMetric, VectorExactSearchParams,
-        VectorIndexCacheBypass, VectorIndexSearch, VectorIvfFlatParams, VectorIvfPqCodebookKind, VectorIvfPqParams,
-        VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams, VectorPcaParams,
-        VectorPcaSolver, VectorRelationBinding, VectorTopKParams, vector_shard_prefers_exact_search,
+        DenseVectorBinding, NEIGHBOR_ORDINAL_COLUMN, PassthroughColumns, QueryPlan, VectorAlgorithm,
+        VectorAlgorithmNode, VectorAlgorithmParams, VectorCagraBuildAlgo, VectorCagraParams, VectorCagraSearchAlgo,
+        VectorDistanceMetric, VectorExactSearchParams, VectorIndexCacheBypass, VectorIndexSearch, VectorIvfFlatParams,
+        VectorIvfPqCodebookKind, VectorIvfPqParams, VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams,
+        VectorPairwiseDistanceParams, VectorPcaParams, VectorPcaSolver, VectorRelationBinding, VectorTopKParams,
+        vector_shard_prefers_exact_search,
     },
 };
 use query_runtime::{
@@ -50,6 +51,7 @@ use crate::exec::{
         size_overflow_for,
     },
     invalid_node_reference,
+    passthrough::{append_passthrough_columns, passthrough_series},
 };
 
 pub(super) const EXECUTE_OPERATION: &str = "query_engine.vector_algorithm.execute";
@@ -230,6 +232,13 @@ pub(in crate::exec) fn execute_vector_algorithm(
         .map_err(|error| locate_input_error(inputs, error))?,
         None => None,
     };
+    // The search gathers the columns of a dataset itself, because only it knows
+    // the searched rows. Every other ordinal numbers the rows of its relation.
+    let repeat_columns = |inputs, output| {
+        let parts = node.spec.passthrough.iter().filter(|part| part.ordinal != NEIGHBOR_ORDINAL_COLUMN);
+        append_passthrough_columns(context, &VECTOR_OPERATIONS, inputs, node_id, parts, output)
+    };
+    let dataset_columns = node.spec.passthrough.iter().find(|part| part.ordinal == NEIGHBOR_ORDINAL_COLUMN);
     if let Some(lease) = resident_index {
         return search_resident_index(
             context,
@@ -242,7 +251,9 @@ pub(in crate::exec) fn execute_vector_algorithm(
             &resources,
             native_version,
             lease,
+            dataset_columns,
         )
+        .and_then(|output| repeat_columns(inputs, output))
         .map_err(|error| locate_input_error(inputs, error));
     }
     // A query-local index covers only the rows that the call selects.
@@ -292,6 +303,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
                 node_id,
                 KnnExecutionOptions {
                     dataset: &params.dataset,
+                    dataset_columns,
                     queries: &params.queries,
                     k: params.k,
                     metric: params.metric,
@@ -331,6 +343,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
             node_id,
             KnnExecutionOptions {
                 dataset: &params.dataset,
+                dataset_columns,
                 queries: &params.queries,
                 k: params.k,
                 metric: params.metric,
@@ -371,6 +384,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
             node_id,
             KnnExecutionOptions {
                 dataset: &params.dataset,
+                dataset_columns,
                 queries: &params.queries,
                 k: params.k,
                 metric: params.metric,
@@ -428,6 +442,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
             node_id,
             KnnExecutionOptions {
                 dataset: &params.dataset,
+                dataset_columns,
                 queries: &params.queries,
                 k: params.k,
                 metric: params.metric,
@@ -485,6 +500,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
             node_id,
             KnnExecutionOptions {
                 dataset: &params.dataset,
+                dataset_columns,
                 queries: &params.queries,
                 k: params.k,
                 metric: params.metric,
@@ -563,7 +579,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
             hook(context, &usage);
         }
     }
-    result.map_err(|error| locate_input_error(inputs, error))
+    result.and_then(|output| repeat_columns(inputs, output)).map_err(|error| locate_input_error(inputs, error))
 }
 
 fn relation_columns<'a>(node: &VectorAlgorithmNode, binding: &'a VectorRelationBinding) -> RelationColumns<'a> {
@@ -684,6 +700,7 @@ fn search_resident_index(
     resources: &CuvsResources,
     native_version: (u16, u16, u16),
     lease: ResidentVectorIndexLease,
+    dataset_columns: Option<&PassthroughColumns>,
 ) -> Result<GpuDataFrame> {
     let algorithm = node.spec.algorithm;
     let (queries, k, metric, search) = match &node.spec.params {
@@ -712,6 +729,10 @@ fn search_resident_index(
         node_id, algorithm,
         [TypeId::Float32 => f32, TypeId::Int8 => i8, TypeId::UInt8 => u8], |Element| {
         let index = resident_index::<Element>(context, &lease)?;
+        let dataset_columns = dataset_columns
+            .map(|part| indexed_columns(inputs, node_id, part, index.rows))
+            .transpose()?
+            .unwrap_or_default();
         let kept_rows = kept_rows.map(|kept_rows| kept_rows.of_shard(context, shard, index.rows)).transpose()?;
         let kept_rows = kept_rows.as_ref();
         let k = neighbors_per_query(k, kept_rows.map_or(index.rows, KeptRows::count));
@@ -731,6 +752,7 @@ fn search_resident_index(
                 algorithm,
                 missing_neighbor: Some(i64::MAX),
                 dataset_ids: &index.row_ids,
+                dataset_columns: &dataset_columns,
                 dataset_ordinals: dataset_ordinals.as_ref(),
                 first_ordinal,
             },
@@ -759,6 +781,28 @@ fn search_resident_index(
     })
 }
 
+/// The dataset columns that a search of an index with `rows` rows repeats.
+fn indexed_columns(
+    inputs: DenseRelationInputs<'_>,
+    node_id: NodeId,
+    part: &PassthroughColumns,
+    rows: usize,
+) -> Result<Vec<(String, Series)>> {
+    let relation = relation_input_for(&VECTOR_OPERATIONS, inputs, part.input, node_id, "dataset_columns")?;
+    if relation.num_rows() != rows {
+        return Err(QueryError::new(
+            QueryErrorCode::InternalInvariantViolation,
+            EXECUTE_OPERATION,
+            "the relation of the dataset columns does not have one row per indexed row",
+        )
+        .with_fact("node_id", node_id)
+        .with_fact("relation_rows", relation.num_rows())
+        .with_fact("indexed_rows", rows)
+        .with_fact("reason", "dataset_columns_row_count_mismatch"));
+    }
+    passthrough_series(&VECTOR_OPERATIONS, inputs, node_id, part)
+}
+
 pub(in crate::exec) fn validate_vector_algorithm_execution(node_id: NodeId, node: &VectorAlgorithmNode) -> Result<()> {
     if node.spec.params.supports_algorithm(node.spec.algorithm) {
         return Ok(());
@@ -776,6 +820,8 @@ pub(in crate::exec) fn validate_vector_algorithm_execution(node_id: NodeId, node
 
 struct KnnExecutionOptions<'a, F> {
     dataset: &'a VectorRelationBinding,
+    /// Dataset columns that the result repeats.
+    dataset_columns: Option<&'a PassthroughColumns>,
     queries: &'a VectorRelationBinding,
     k: usize,
     metric: VectorDistanceMetric,
@@ -944,6 +990,7 @@ where
 {
     let KnnExecutionOptions {
         dataset,
+        dataset_columns,
         queries,
         k,
         metric,
@@ -962,6 +1009,10 @@ where
     let dataset_frame = relation_input_for(&VECTOR_OPERATIONS, inputs, dataset.input, node_id, "dataset")?;
     let dataset_rows = dataset_frame.num_rows();
     let dataset_ids = relation_id_series_for(&VECTOR_OPERATIONS, &dataset.row_id, dataset_frame, "dataset")?;
+    let dataset_columns = dataset_columns
+        .map(|part| passthrough_series(&VECTOR_OPERATIONS, inputs, node_id, part))
+        .transpose()?
+        .unwrap_or_default();
     let k = neighbors_per_query(k, dataset_rows);
     let search = KnnSearch {
         queries,
@@ -970,6 +1021,7 @@ where
         algorithm,
         missing_neighbor,
         dataset_ids: &dataset_ids,
+        dataset_columns: &dataset_columns,
         dataset_ordinals: None,
         first_ordinal,
     };
@@ -1032,6 +1084,8 @@ struct KnnSearch<'a> {
     missing_neighbor: Option<i64>,
     /// Dataset row identifiers, selected by neighbor ordinal.
     dataset_ids: &'a Series,
+    /// Dataset columns that the output repeats, in the row order of the identifiers.
+    dataset_columns: &'a [(String, Series)],
     /// Output ordinal of each dataset row; `None` keeps the dataset position.
     dataset_ordinals: Option<&'a Series>,
     /// Added to every output ordinal: the dataset rows before the searched ones.
@@ -1042,6 +1096,7 @@ impl KnnSearch<'_> {
     fn assembly_params(&self) -> KnnAssemblyParams<'_> {
         KnnAssemblyParams {
             dataset_ids: self.dataset_ids,
+            dataset_columns: self.dataset_columns,
             dataset_ordinals: self.dataset_ordinals,
             first_ordinal: self.first_ordinal,
             queries: self.queries,

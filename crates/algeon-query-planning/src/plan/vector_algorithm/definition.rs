@@ -5,7 +5,8 @@ use std::fmt;
 use serde_json::{Map, Value, json};
 
 use crate::plan::{
-    GpuOptionDefinition, GpuOptionKind, GpuOptionValidationError, GpuOutputFieldDefinition, VectorElementType,
+    GpuOptionDefinition, GpuOptionKind, GpuOptionValidationError, GpuOutputFieldDefinition, NEIGHBOR_ORDINAL_COLUMN,
+    VectorElementType,
     gpu_function_options::{
         canonicalize_options, dense_relation_binding_schema, option_schema as gpu_option_schema,
         validate_dense_relation_binding_value,
@@ -162,6 +163,36 @@ const KMEANS_SUPPORT: &[CuvsVectorElementSupport] = &[
 const KMEANS_INIT: &[&str] = &["kmeans++", "random"];
 const PCA_SOLVERS: &[&str] = &["cov_eig_dq", "cov_eig_jacobi"];
 
+const DATASET_COLUMNS_OPTION: GpuOptionDefinition = GpuOptionDefinition {
+    name: "dataset_columns",
+    required: false,
+    kind: GpuOptionKind::PassthroughColumns { relation: "dataset", ordinal: NEIGHBOR_ORDINAL_COLUMN },
+    description: "Columns of dataset to add to the result, with the values of the neighbor's row. They are not vector elements. The option decides the result columns, so it must be a literal.",
+};
+const QUERIES_COLUMNS_OPTION: GpuOptionDefinition = GpuOptionDefinition {
+    name: "queries_columns",
+    required: false,
+    kind: GpuOptionKind::PassthroughColumns { relation: "queries", ordinal: "query_ordinal" },
+    description: "Columns of queries to add to the result, with the values of the query's row. They are not vector elements. The option decides the result columns, so it must be a literal.",
+};
+const X_COLUMNS_OPTION: GpuOptionDefinition = GpuOptionDefinition {
+    name: "x_columns",
+    required: false,
+    kind: GpuOptionKind::PassthroughColumns { relation: "x", ordinal: "x_ordinal" },
+    description: "Columns of x to add to the result, with the values of the x row of the pair. They are not vector elements. The option decides the result columns, so it must be a literal.",
+};
+const Y_COLUMNS_OPTION: GpuOptionDefinition = GpuOptionDefinition {
+    name: "y_columns",
+    required: false,
+    kind: GpuOptionKind::PassthroughColumns { relation: "y", ordinal: "y_ordinal" },
+    description: "Columns of y to add to the result, with the values of the y row of the pair. They are not vector elements. The option decides the result columns, so it must be a literal.",
+};
+const INPUT_COLUMNS_OPTION: GpuOptionDefinition = GpuOptionDefinition {
+    name: "input_columns",
+    required: false,
+    kind: GpuOptionKind::PassthroughColumns { relation: "input", ordinal: "row_ordinal" },
+    description: "Columns of input to add to the result, with the values of the input row. They are not vector elements. The option decides the result columns, so it must be a literal.",
+};
 const KNN_OPTIONS: &[GpuOptionDefinition] = &[
     GpuOptionDefinition {
         name: "dataset",
@@ -187,6 +218,8 @@ const KNN_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Enum { values: KNN_METRICS, default: None },
         description: "Distance or score metric. Distance metrics rank lower values first; inner_product ranks higher values first.",
     },
+    DATASET_COLUMNS_OPTION,
+    QUERIES_COLUMNS_OPTION,
 ];
 const CAGRA_METRICS: &[&str] = &["sqeuclidean", "inner_product", "cosine"];
 const CAGRA_BUILD_ALGOS: &[&str] = &["ivf_pq", "nn_descent"];
@@ -243,6 +276,8 @@ const CAGRA_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Enum { values: CAGRA_SEARCH_ALGOS, default: Some("auto") },
         description: "Search kernel; auto is set explicitly (the native zero-initialized default is single_cta).",
     },
+    DATASET_COLUMNS_OPTION,
+    QUERIES_COLUMNS_OPTION,
 ];
 const IVF_FLAT_OPTIONS: &[GpuOptionDefinition] = &[
     KNN_OPTIONS[0],
@@ -273,6 +308,8 @@ const IVF_FLAT_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Fraction { default: 0.5 },
         description: "Fraction of the dataset used for training centers; native default 0.5.",
     },
+    DATASET_COLUMNS_OPTION,
+    QUERIES_COLUMNS_OPTION,
 ];
 const IVF_PQ_CODEBOOK_KINDS: &[&str] = &["per_subspace", "per_cluster"];
 const IVF_PQ_OPTIONS: &[GpuOptionDefinition] = &[
@@ -302,6 +339,8 @@ const IVF_PQ_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Enum { values: IVF_PQ_CODEBOOK_KINDS, default: Some("per_subspace") },
         description: "PQ codebook training scope; native default per_subspace.",
     },
+    DATASET_COLUMNS_OPTION,
+    QUERIES_COLUMNS_OPTION,
 ];
 const PAIRWISE_OPTIONS: &[GpuOptionDefinition] = &[
     GpuOptionDefinition {
@@ -322,6 +361,8 @@ const PAIRWISE_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Enum { values: KNN_METRICS, default: None },
         description: "Distance metric; inner_product is a similarity where larger is closer.",
     },
+    X_COLUMNS_OPTION,
+    Y_COLUMNS_OPTION,
 ];
 const TOP_K_OPTIONS: &[GpuOptionDefinition] = &[
     GpuOptionDefinition {
@@ -342,6 +383,7 @@ const TOP_K_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Enum { values: TOP_K_SELECTIONS, default: None },
         description: "Select the minimum or maximum values.",
     },
+    INPUT_COLUMNS_OPTION,
 ];
 const DENSE_INPUT_OPTION: GpuOptionDefinition = GpuOptionDefinition {
     name: "input",
@@ -387,6 +429,7 @@ const KMEANS_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Enum { values: KMEANS_INIT, default: Some("kmeans++") },
         description: "Centroid initialization strategy for this fitted model.",
     },
+    INPUT_COLUMNS_OPTION,
 ];
 const PCA_OPTIONS: &[GpuOptionDefinition] = &[
     DENSE_INPUT_OPTION,
@@ -426,6 +469,7 @@ const PCA_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Boolean { default: Some(false) },
         description: "Whether cuVS applies its U-based component-sign convention.",
     },
+    INPUT_COLUMNS_OPTION,
 ];
 
 const KNN_OUTPUT_FIELDS: &[GpuOutputFieldDefinition] = &[
@@ -444,7 +488,7 @@ const KNN_OUTPUT_FIELDS: &[GpuOutputFieldDefinition] = &[
         description: "Logical ID copied from the queries relation.",
     },
     GpuOutputFieldDefinition {
-        name: "neighbor_ordinal",
+        name: NEIGHBOR_ORDINAL_COLUMN,
         data_type: "UInt64",
         nullable: false,
         repeats: None,

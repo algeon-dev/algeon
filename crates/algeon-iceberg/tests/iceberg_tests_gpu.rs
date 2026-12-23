@@ -601,6 +601,7 @@ async fn vector_index_reuse_follows_the_snapshot_files_and_deletes() {
             NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
             NestedField::required(2, "d0", float.clone()).into(),
             NestedField::required(3, "d1", float).into(),
+            NestedField::required(4, "label", Type::Primitive(PrimitiveType::Long)).into(),
         ])
         .build()
         .unwrap();
@@ -610,12 +611,15 @@ async fn vector_index_reuse_follows_the_snapshot_files_and_deletes() {
             field_with_id("id", DataType::Int64, false, 1),
             field_with_id("d0", DataType::Float32, false, 2),
             field_with_id("d1", DataType::Float32, false, 3),
+            field_with_id("label", DataType::Int64, false, 4),
         ];
         let rows = ids.len();
+        let labels = Int64Array::from_iter_values(ids.iter().map(|id| 5_000_000 + id));
         let columns: Vec<ArrayRef> = vec![
             Arc::new(Int64Array::from(ids)),
             Arc::new(Float32Array::from(d0)),
             Arc::new(Float32Array::from(vec![0.0; rows])),
+            Arc::new(labels),
         ];
         let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
         let path = warehouse.local_path(name);
@@ -639,15 +643,18 @@ async fn vector_index_reuse_follows_the_snapshot_files_and_deletes() {
     // One list searched whole makes the nearest neighbor exact.
     let nearest = async |table: &str| {
         let sql = format!(
-            "SELECT neighbor_id FROM cuvs_ivf_flat(dataset => (SELECT id, d0, d1 FROM iceberg.ns.{table}), \
+            "SELECT neighbor_id, label FROM cuvs_ivf_flat(dataset => (SELECT id, d0, d1, label FROM iceberg.ns.{table}), \
                  queries => (SELECT 0 AS id, CAST(10.25 AS REAL) AS d0, CAST(0 AS REAL) AS d1), \
-                 k => 1, metric => 'sqeuclidean', n_lists => 1, n_probes => 1)"
+                 dataset_columns => ['label'], k => 1, metric => 'sqeuclidean', n_lists => 1, n_probes => 1)"
         );
         let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
         let plan = attempt.plan_sql(&ctx, &sql).await.unwrap();
         let batches = attempt.execute_physical_plan(plan, &ctx).unwrap().try_collect::<Vec<_>>().await.unwrap();
         assert_eq!(attempt.completion().await.cleanup_disposition, AttemptCleanupDisposition::Completed);
-        let neighbor = batches[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+        let value = |column: usize| batches[0].column(column).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+        let neighbor = value(0);
+        // Deleted rows shift the row numbers of the index and of the label column alike.
+        assert_eq!(value(1), 5_000_000 + neighbor, "{table}");
         let metrics = attempt.sealed_native_execution_snapshot().unwrap().metrics;
         let outcomes = metrics
             .vector_index_cache_rows

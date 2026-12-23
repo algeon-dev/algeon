@@ -48,6 +48,7 @@ Feature values must be `Float32`.
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
+| `input_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of input to add to the result, with the values of the input row. They are not vector elements. The option decides the result columns, so it must be a literal. |
 | `k` | `integer` | yes | No default | minimum 1; maximum 4294967295 | Number of values selected from each row. |
 | `select` | `string` | yes | No default | one of `"min"`, `"max"` | Select the minimum or maximum values. |
 
@@ -60,6 +61,10 @@ Feature values must be `Float32`.
 | `rank` | `UInt32` | no | One-based value rank within an input row. Order consumers explicitly by row_ordinal, rank. |
 | `position` | `Int64` | no | Zero-based dimension index of the selected value within the input vector. |
 | `value` | `Float32` | no | Selected Float32 input vector value; rank follows ascending values for min and descending values for max. |
+
+Options add input columns after these. They keep their name, type and nullability. See [passthrough columns](../../design/gpu-table-functions.mdx#passthrough-columns).
+
+- `input_columns` adds columns of `input`, from the row that `row_ordinal` numbers.
 
 ## Examples
 

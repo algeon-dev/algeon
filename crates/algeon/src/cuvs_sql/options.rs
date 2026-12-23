@@ -17,7 +17,10 @@ use super::{
 };
 use crate::{
     error::Result,
-    gpu_functions::dense_relation::{CanonicalOptions, DenseRelationArgument, DenseRelationFunction, LabelColumn},
+    gpu_functions::dense_relation::{
+        CanonicalOptions, DenseRelationArgument, DenseRelationFunction, LabelColumn, RelationPassthrough,
+        passthrough_names,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -54,6 +57,7 @@ pub struct CuvsValidatedOptions {
     value_options: Map<String, Value>,
     bindings: Vec<CuvsVectorRelationBinding>,
     params: VectorAlgorithmParams,
+    passthrough: Vec<RelationPassthrough>,
 }
 
 impl CuvsValidatedOptions {
@@ -71,6 +75,16 @@ impl CuvsValidatedOptions {
     /// `n`th binding.
     pub fn params(&self) -> &VectorAlgorithmParams {
         &self.params
+    }
+
+    /// Input columns that the result repeats, in result order.
+    pub(crate) fn passthrough(&self) -> &[RelationPassthrough] {
+        &self.passthrough
+    }
+
+    /// Dataset columns that the result of a nearest-neighbor call repeats.
+    pub(super) fn dataset_passthrough(&self) -> impl Iterator<Item = &String> + Clone {
+        passthrough_names(&self.passthrough, CuvsRelationRole::Dataset.as_str())
     }
 
     /// The value options by name, without relation bindings.
@@ -109,11 +123,19 @@ impl Ord for CuvsValidatedOptions {
 pub(super) fn validate_options(operation: CuvsOperation, raw: &str) -> Result<CuvsValidatedOptions> {
     let canonical = canonicalize_cuvs_options(operation, raw)
         .map_err(|error| invalid_option(operation, error.code(), error.argument(), error.message()))?;
-    let options = dense_relation_function(operation).canonical_options(&canonical);
+    let function = dense_relation_function(operation);
+    let options = function.canonical_options(&canonical);
+    let passthrough = function.passthrough(&canonical)?;
     let bindings = relation_bindings(operation, &options)?;
     let params = algorithm_params(operation, &options, &bindings)?;
     let value_options = options.value_options(operation.descriptor().options);
-    Ok(CuvsValidatedOptions { canonical_json: Value::Object(canonical).to_string(), value_options, bindings, params })
+    Ok(CuvsValidatedOptions {
+        canonical_json: Value::Object(canonical).to_string(),
+        value_options,
+        bindings,
+        params,
+        passthrough,
+    })
 }
 
 /// The relation bindings in `options`, in relation-role order.

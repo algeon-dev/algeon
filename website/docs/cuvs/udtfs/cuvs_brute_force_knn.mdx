@@ -51,8 +51,10 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
+| `dataset_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of dataset to add to the result, with the values of the neighbor's row. They are not vector elements. The option decides the result columns, so it must be a literal. |
 | `k` | `integer` | yes | No default | minimum 1; maximum 4294967295 | Neighbors returned for each evaluated query row. When the evaluated dataset has fewer rows, every dataset row can be returned and the result holds at most that many rows for each query. |
 | `metric` | `string` | yes | No default | one of `"sqeuclidean"`, `"euclidean"`, `"cosine"`, `"inner_product"` | Distance or score metric. Distance metrics rank lower values first; inner_product ranks higher values first. |
+| `queries_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of queries to add to the result, with the values of the query's row. They are not vector elements. The option decides the result columns, so it must be a literal. |
 
 ## Output
 
@@ -64,6 +66,11 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 | `neighbor_id` | `same_as_dataset.id` | no | Logical ID copied from the matched dataset row. |
 | `rank` | `UInt32` | no | One-based neighbor rank within a query. Order consumers explicitly by query_ordinal, rank. |
 | `distance` | `Float32` | no | Metric value; smaller is better for distance metrics, while inner_product prefers larger values. |
+
+Options add input columns after these. They keep their name, type and nullability. See [passthrough columns](../../design/gpu-table-functions.mdx#passthrough-columns).
+
+- `dataset_columns` adds columns of `dataset`, from the row that `neighbor_ordinal` numbers.
+- `queries_columns` adds columns of `queries`, from the row that `query_ordinal` numbers.
 
 ## Examples
 

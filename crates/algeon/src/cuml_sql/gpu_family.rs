@@ -18,7 +18,8 @@ use crate::gpu_functions::{
     GpuCallProblem, GpuCallProblems, GpuCallRequest, GpuCallValidation, GpuFunctionAvailability, GpuFunctionDescriptor,
     GpuFunctionFamily,
     dense_relation::{
-        NULL_VALUES_CONTRACT, resolve_schema_only_input, schema_json, validation_problem, validation_request_schema,
+        NULL_VALUES_CONTRACT, passthrough_schema, resolve_schema_only_input, schema_json, validation_problem,
+        validation_request_schema,
     },
 };
 
@@ -125,16 +126,17 @@ impl GpuFunctionFamily for CumlGpuFunctionFamily {
         }
         let relations_resolved = problems.is_empty();
         let base = json!({"provider": "cuml", "operation": operation_name, "relations": relation_details});
+        let mut values = request.options.as_object().cloned().unwrap_or_default();
         let bindings = if relations_resolved {
-            function.relation_bindings(&inputs).map_err(|errors| {
-                for error in errors {
+            function.relation_bindings(&inputs, &values).map_err(|errors| {
+                // The check of the options below reports an invalid option.
+                for error in errors.into_iter().filter(|error| error.fact_value("argument").is_none()) {
                     problems.push(validation_problem(&error.into(), &base, "cuml_validation_failed"));
                 }
             })
         } else {
             Err(())
         };
-        let mut values = request.options.as_object().cloned().unwrap_or_default();
         let failing_option =
             |error: &DataFusionError, values: &Map<String, Value>| function.failing_option(error, values);
         let project = |error: &DataFusionError| validation_problem(error, &base, "cuml_validation_failed");
@@ -213,8 +215,16 @@ fn descriptor_for_operation(
             "A null or NaN element is missing and takes the branch the model stores for missing values. A null row fails the query.",
         ),
     };
-    let features = if supervised { "Every non-id, non-label field" } else { "Every non-id field" };
-    let list_field = if supervised { "The only non-id, non-label field" } else { "The only non-id field" };
+    let features = if supervised {
+        "Every non-id, non-label field that no *_columns option names"
+    } else {
+        "Every non-id field that no *_columns option names"
+    };
+    let list_field = if supervised {
+        "The only non-id, non-label field that no *_columns option names"
+    } else {
+        "The only non-id field that no *_columns option names"
+    };
     let dimension_order = if operation == CumlOperation::ForestPredict {
         "columns bind to the feature names stored in the model, or in projection order when the model stores none or feature_binding is 'position'"
     } else {
@@ -233,7 +243,7 @@ fn descriptor_for_operation(
             fields["label"] = if *role == MlRelationRole::Training {
                 json!({"required": true, "null_values": NULL_VALUES_CONTRACT, "data_types": [if operation == CumlOperation::RandomForestRegressor { "Float32" } else { "Int32" }]})
             } else {
-                json!({"allowed": false})
+                json!({"allowed": false, "unless": "predict_columns names it"})
             };
         }
         json!({"name": role.as_str(), "required": true, "reference": {"type": "table"},
@@ -294,7 +304,7 @@ fn descriptor_for_operation(
         relation_roles: Value::Array(relation_roles),
         argument_descriptions: Value::Array(argument_descriptions),
         options_schema,
-        result_schemas: json!({"output_contract": output_contract(descriptor.output_contract), "fields": fields}),
+        result_schemas: json!({"output_contract": output_contract(descriptor.output_contract), "fields": fields, "passthrough_columns": passthrough_schema(descriptor.options)}),
         validation_request_schema,
         examples: json!([{"quickstart": {"display_name": descriptor.display_name, "use_this_when": descriptor.use_this_when, "sql": descriptor.quickstart_sql},
             "validation": {"function_name": descriptor.sql_function_name, "call": {"relations": relations, "options": options}}}]),

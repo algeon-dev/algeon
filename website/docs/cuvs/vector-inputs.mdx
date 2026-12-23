@@ -20,7 +20,8 @@ With `LIMIT`, `OFFSET` or `FETCH`, sorting can use other keys to select rows.
 ## Dense-vector binding shapes
 
 Choose one layout per input. Mixing list and scalar features fails with
-`list_vector_with_additional_features`.
+`list_vector_with_additional_features`. Columns that you
+[add to the result](#passthrough-columns) are not features.
 
 ### Wide columns
 
@@ -41,6 +42,24 @@ SELECT paper_id AS id, embedding FROM papers;
 Use a single `FixedSizeList`, `List` or `LargeList` with the same positive
 length in every row. The corresponding validation binding is
 `{"id":"paper_id","vector":{"column":"embedding"}}`.
+
+## Add input columns to the result {/* #passthrough-columns */}
+
+Name them in `dataset_columns`, `queries_columns`, `input_columns`, `x_columns`
+or `y_columns`, after the relation that has them:
+
+```sql
+SELECT id, title, cluster_id
+FROM cuvs_kmeans(
+  input => (SELECT id, embedding, title FROM papers),
+  n_clusters => 8,
+  metric => 'sqeuclidean',
+  input_columns => ['title']
+);
+```
+
+Each result row has the values of
+[its own input row](../design/gpu-table-functions.mdx#passthrough-columns).
 
 ## Relation size
 

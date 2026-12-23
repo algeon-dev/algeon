@@ -57,12 +57,14 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
 | `build_algo` | `string` | no | `"ivf_pq"` | one of `"ivf_pq"`, `"nn_descent"` | Graph construction algorithm; native default ivf_pq. nn_descent does not support cosine. |
+| `dataset_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of dataset to add to the result, with the values of the neighbor's row. They are not vector elements. The option decides the result columns, so it must be a literal. |
 | `graph_degree` | `integer` | no | `64` | minimum 1; maximum 4294967295 | Output graph degree; native default 64. Must be less than dataset rows. |
 | `intermediate_graph_degree` | `integer` | no | `128` | minimum 1; maximum 4294967295 | Build graph degree; native default 128. Must exceed graph_degree and be less than dataset rows. |
 | `itopk_size` | `integer` | no | `64` | minimum 1; maximum 4294967295 | Intermediate search results; native default 64. Must be at least k. |
 | `k` | `integer` | yes | No default | minimum 1; maximum 4294967295 | Neighbors returned for each evaluated query row. When the evaluated dataset has fewer rows, every dataset row can be returned and the result holds at most that many rows for each query. |
 | `max_iterations` | `integer` | no | `0` | minimum 0; maximum 4294967295 | Maximum search iterations; native default 0 selects automatically. |
 | `metric` | `string` | yes | No default | one of `"sqeuclidean"`, `"inner_product"`, `"cosine"` | Distance or score metric. Distance metrics rank lower values first; inner_product ranks higher values first. |
+| `queries_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of queries to add to the result, with the values of the query's row. They are not vector elements. The option decides the result columns, so it must be a literal. |
 | `search_algo` | `string` | no | `"auto"` | one of `"auto"`, `"single_cta"`, `"multi_cta"`, `"multi_kernel"` | Search kernel; auto is set explicitly (the native zero-initialized default is single_cta). |
 | `search_width` | `integer` | no | `1` | minimum 1; maximum 4294967295 | Starting graph nodes per iteration; native default 1. |
 
@@ -76,6 +78,11 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 | `neighbor_id` | `same_as_dataset.id` | no | Logical ID copied from the matched dataset row. |
 | `rank` | `UInt32` | no | One-based neighbor rank within a query. Order consumers explicitly by query_ordinal, rank. |
 | `distance` | `Float32` | no | Metric value; smaller is better for distance metrics, while inner_product prefers larger values. |
+
+Options add input columns after these. They keep their name, type and nullability. See [passthrough columns](../../design/gpu-table-functions.mdx#passthrough-columns).
+
+- `dataset_columns` adds columns of `dataset`, from the row that `neighbor_ordinal` numbers.
+- `queries_columns` adds columns of `queries`, from the row that `query_ordinal` numbers.
 
 ## Examples
 

@@ -49,6 +49,7 @@ Feature values must be `Float32`, `Float64`, `Int8`, `Int16`, `Int32`, `Int64`, 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
 | `feature_binding` | `string` | no | `"name"` | one of `"name"`, `"position"` | How feature columns map to model features. 'name' matches the feature names stored in the model file and ignores column order; 'position' uses column order. A list column and a model without stored names always use position. |
+| `input_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of input to add to the result, with the values of the input row. They are not features. The option decides the result columns, so it must be a literal. |
 | `model` | `string` | yes | No default | minimum string length 1; maximum string length 1024 | Model file path relative to the server-configured models root. |
 | `model_format` | `string` | yes | No default | one of `"xgboost_json"`, `"xgboost_ubjson"`, `"xgboost_legacy"`, `"lightgbm"`, `"treelite"` | Serialized format of the model file. |
 | `output` | `string` | no | `"scores"` | one of `"scores"`, `"class_index"` | Return the model's postprocessed scores, or the index of the largest class score. |
@@ -61,6 +62,10 @@ Feature values must be `Float32`, `Float64`, `Int8`, `Int16`, `Int32`, `Int64`, 
 | `id` | `same_as_input.id` | no | Logical input ID. |
 | `prediction` | `Float32 or Int32` | no | Float32 score of a single-output model with output =&gt; 'scores'; Int32 class index with output =&gt; 'class_index'. |
 | `output_<index>` | `Float32` | no | Score of one model output, returned instead of prediction for a multi-output model with output =&gt; 'scores'. The output contains `model output count` such columns, `output_0` through `output_&lt;model output count - 1&gt;`. |
+
+Options add input columns after these. They keep their name, type and nullability. See [passthrough columns](../../design/gpu-table-functions.mdx#passthrough-columns).
+
+- `input_columns` adds columns of `input`, from the row that `row_ordinal` numbers.
 
 import Notes from '../_notes/cuml_forest_predict.mdx';
 

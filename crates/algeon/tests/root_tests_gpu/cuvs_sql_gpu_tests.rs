@@ -29,12 +29,14 @@ use algeon::{
 };
 use arrow::{
     array::{
-        ArrayRef, FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int64Array, ListArray, StringArray,
+        ArrayRef, BooleanArray, Date32Array, Decimal128Array, FixedSizeListArray, Float32Array, Float64Array,
+        Int8Array, Int64Array, ListArray, ListBuilder, StringArray, StringBuilder, TimestampMicrosecondArray,
         UInt8Array, UInt32Array, UInt64Array,
     },
     buffer::{NullBuffer, OffsetBuffer},
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
+    util::display::{ArrayFormatter, FormatOptions},
 };
 use cudf::{
     testing,
@@ -2176,6 +2178,24 @@ async fn a_filtered_search_stays_within_the_query_memory() {
         assert_eq!(run.outcomes, ["built 30000/250000"], "{table}");
     }
 
+    // The index has no copy of the vectors, and the copies of all rows do not fit. Those
+    // of the kept rows do, so only a search of the whole table fails.
+    let repeat = |predicate: &str| {
+        let search = call("cuvs_ivf_flat", "wide", predicate, "position < 10", "k => 5, n_lists => 8, n_probes => 8");
+        search
+            .replace("SELECT id, vector FROM", "SELECT id, vector, vector AS copy FROM")
+            .replace("k => 5", "k => 5, dataset_columns => ['copy']")
+            .replace("neighbor_ordinal, rank FROM", "neighbor_ordinal, rank, copy FROM")
+    };
+    let run = run_capped_knn(&backend, &ctx, &repeat(kept), 90 * MIB).await.expect("the kept rows fit");
+    assert_eq!(run.outcomes, ["bypass(dataset_larger_than_query_memory) 30000/250000"]);
+    assert_eq!(run.neighbors.len(), 50);
+    let plain = repeat("true").replace(", dataset_columns => ['copy']", "").replace(", vector AS copy", "");
+    let plain = plain.replace("rank, copy", "rank");
+    assert_eq!(run_capped_knn(&backend, &ctx, &plain, 90 * MIB).await.expect("the index answers").outcomes, ["hit"]);
+    let error = run_capped_knn(&backend, &ctx, &repeat("true"), 90 * MIB).await.expect_err("the copies do not fit");
+    assert_eq!(error.find_algeon_error().map(|error| error.code()), Some(ErrorCode::QueryMemoryLimitExceeded));
+
     // Few rows pass by the rule, but an exact search over them does not fit.
     let options = "k => 100, n_lists => 1024, n_probes => 16";
     let most = "position < 150000";
@@ -2671,6 +2691,415 @@ async fn shards_above_the_cache_share_leave_the_others_in_the_cache() {
     let rewritten = run_knn(&backend, &ctx, &call).await;
     assert_same_distances(&rewritten.neighbors, &exact.neighbors, &call);
     assert!(rewritten.outcomes.contains(&"hit #1/4".to_string()), "{:?}", rewritten.outcomes);
+    close_cuvs_test_backend(backend, ctx);
+}
+
+/// Columns of `products` that no vector search reads, with one type each.
+const PRODUCT_COLUMNS: &str = "title, price, released, in_stock, tags, stars, updated";
+const PRODUCT_ROWS: i64 = 40_000;
+
+/// Writes the vectors of the items with attributes to two files of
+/// 10,000-row groups. The titles start with `edition`, and `id_offset` is added
+/// to the identifiers.
+fn write_products(dir: &std::path::Path, edition: &str, id_offset: i64) {
+    for (file, rows) in [("a.parquet", 0..30_000), ("b.parquet", 30_000..PRODUCT_ROWS)] {
+        let tags = {
+            let mut tags = ListBuilder::new(StringBuilder::new());
+            for row in rows.clone() {
+                (0..row % 3).for_each(|tag| tags.values().append_value(format!("tag {tag} of {row}")));
+                tags.append(row % 11 != 0);
+            }
+            tags.finish()
+        };
+        let decimals = rows.clone().map(|row| (row % 7 != 0).then_some(i128::from(row) * 101));
+        let columns = [
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(rows.clone().map(|row| id_offset + item_id(row)))) as ArrayRef,
+            ),
+            (
+                "title",
+                Arc::new(
+                    rows.clone()
+                        .map(|row| (row % 13 != 0).then(|| format!("{edition} {row}")))
+                        .collect::<StringArray>(),
+                ),
+            ),
+            (
+                "price",
+                Arc::new(decimals.collect::<Decimal128Array>().with_precision_and_scale(12, 2).expect("price type")),
+            ),
+            ("released", Arc::new(Date32Array::from_iter_values(rows.clone().map(|row| (row % 9_000) as i32)))),
+            (
+                "in_stock",
+                Arc::new(rows.clone().map(|row| (row % 5 != 0).then_some(row % 2 == 0)).collect::<BooleanArray>()),
+            ),
+            ("tags", Arc::new(tags)),
+            ("stars", Arc::new(Float32Array::from_iter_values(rows.clone().map(|row| (row % 50) as f32 / 10.0)))),
+            (
+                "updated",
+                Arc::new(
+                    TimestampMicrosecondArray::from_iter_values(rows.clone().map(|row| row * 1_000_003))
+                        .with_timezone("UTC"),
+                ),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, column)| (name.to_string(), column))
+        .chain((0..8_i64).map(|dim| {
+            let values = rows.clone().map(|row| item_coordinate(row, dim));
+            (format!("d{dim}"), Arc::new(Float32Array::from_iter_values(values)) as ArrayRef)
+        }));
+        let batch = RecordBatch::try_from_iter_with_nullable(columns.map(|(name, column)| {
+            let nullable = !matches!(name.as_str(), "id" | "released" | "stars" | "updated") && !name.starts_with('d');
+            (name, column, nullable)
+        }))
+        .expect("product batch");
+        let properties = WriterProperties::builder().set_max_row_group_row_count(Some(10_000)).build();
+        let file = File::create(dir.join(file)).expect("create products");
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties)).expect("writer");
+        writer.write(&batch).expect("write products");
+        writer.close().expect("finish products");
+    }
+}
+
+/// The rows of `batches` as text, all columns in order.
+fn text_rows(batches: &[RecordBatch]) -> Vec<Vec<String>> {
+    let options = FormatOptions::new().with_null("NULL");
+    let mut rows = Vec::new();
+    for batch in batches {
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|column| ArrayFormatter::try_new(column.as_ref(), &options).expect("text format"))
+            .collect::<Vec<_>>();
+        rows.extend(
+            (0..batch.num_rows()).map(|row| columns.iter().map(|column| column.value(row).to_string()).collect()),
+        );
+    }
+    rows
+}
+
+/// Rows of `sql` as text, with the index cache outcomes and the number of
+/// Parquet columns that its attempt read.
+async fn run_text(
+    backend: &GpuBackend,
+    ctx: &SessionContext,
+    sql: &str,
+    options: AttemptOptions,
+    after_planning: impl FnOnce(),
+) -> Result<(Vec<Vec<String>>, Vec<String>, usize), DataFusionError> {
+    let attempt = backend.begin_attempt(options).expect("begin attempt");
+    let plan = attempt.plan_sql(ctx, sql).await?;
+    after_planning();
+    let batches = attempt.execute_physical_plan(plan, ctx)?.try_collect::<Vec<_>>().await?;
+    attempt.completion().await;
+    let execution = attempt.sealed_native_execution_snapshot().expect("sealed execution");
+    let outcomes = execution
+        .metrics
+        .vector_index_cache_rows
+        .iter()
+        .map(|row| match &row.bypass_reason {
+            Some(reason) => format!("{}({reason})", row.outcome),
+            None => row.outcome.clone(),
+        })
+        .collect();
+    Ok((text_rows(&batches), outcomes, execution.metrics.read_columns))
+}
+
+/// The attributes of every product by its id, read without a GPU function.
+async fn product_attributes(dir: &std::path::Path) -> BTreeMap<String, Vec<String>> {
+    let ctx = SessionContext::new();
+    register_items(&ctx, "products", dir).await;
+    let sql = format!("SELECT id, {PRODUCT_COLUMNS} FROM products");
+    let batches = ctx.sql(&sql).await.expect("plan products").collect().await.expect("products");
+    text_rows(&batches).into_iter().map(|mut row| (row.remove(0), row)).collect()
+}
+
+fn quoted_list(columns: &str) -> String {
+    let names = columns.split(", ").map(|column| format!("'{column}'")).collect::<Vec<_>>();
+    format!("[{}]", names.join(", "))
+}
+
+#[test]
+fn passthrough_column_cases() {
+    fn run(case: impl Future<Output = ()>) {
+        set_vector_shard_element_limit_for_tests(None);
+        TestRuntimeBuilder::new_current_thread().enable_all().build().expect("case runtime").block_on(case);
+    }
+    testing::run_named_cases(&[
+        ("neighbors_carry_the_columns_of_their_dataset_and_query_rows", || {
+            run(neighbors_carry_the_columns_of_their_dataset_and_query_rows())
+        }),
+        ("repeated_columns_and_index_come_from_one_version_of_a_file", || {
+            run(repeated_columns_and_index_come_from_one_version_of_a_file())
+        }),
+        ("results_with_one_or_more_rows_per_input_row_carry_its_columns", || {
+            run(results_with_one_or_more_rows_per_input_row_carry_its_columns())
+        }),
+    ]);
+}
+
+async fn neighbors_carry_the_columns_of_their_dataset_and_query_rows() {
+    let backend = cuvs_test_backend(GpuExecutionMode::NativePreferred, 1024 * 1024 * 1024);
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    write_products(dir.path(), "product", 0);
+    let ctx = cuvs_session(&backend);
+    register_items(&ctx, "products", dir.path()).await;
+    let attributes = product_attributes(dir.path()).await;
+    let vector = "d0, d1, d2, d3, d4, d5, d6, d7";
+    let query_columns = "title AS query_title, tags AS query_tags";
+    let functions = [("cuvs_brute_force_knn", "")]
+        .into_iter()
+        .chain(WIDE_SEARCHES.map(|(function, options)| (function, options)))
+        .collect::<Vec<_>>();
+    // Three of the four row groups fit in the second round, so the last shard is searched exactly.
+    for (shard_elements, shards) in [(None, 1), (Some(3 * 10_000 * 8), 2)] {
+        set_vector_shard_element_limit_for_tests(shard_elements);
+        for (function, options) in &functions {
+            let cached = *function != "cuvs_brute_force_knn";
+            // The first search builds the index, the others find it.
+            let mut first = true;
+            let mut columns_of_build = 0;
+            for predicate in
+                ["true", "true", "in_stock IS NOT NULL", "released < 8000 AND title IS NOT NULL", "id > 199950"]
+            {
+                let separator = if options.is_empty() { "" } else { ", " };
+                let call = |attributes: &str, passthrough: &str| {
+                    format!(
+                        "{function}(dataset => (SELECT id, {attributes}{vector} FROM products WHERE {predicate}), \
+                         queries => (SELECT id, {query_columns}, {vector} FROM products WHERE id > 199980), \
+                         k => 7, metric => 'sqeuclidean', queries_columns => ['query_title', 'query_tags']\
+                         {passthrough}{separator}{options})"
+                    )
+                };
+                let with_columns = call(
+                    &format!("{PRODUCT_COLUMNS}, "),
+                    &format!(", dataset_columns => {}", quoted_list(PRODUCT_COLUMNS)),
+                );
+                let sql = format!(
+                    "SELECT neighbor_id, {PRODUCT_COLUMNS}, query_id, query_title, query_tags, query_ordinal, rank \
+                     FROM {with_columns} ORDER BY query_ordinal, rank"
+                );
+                let (rows, outcomes, read_columns) =
+                    run_text(&backend, &ctx, &sql, AttemptOptions::default(), || {}).await.expect(&with_columns);
+                let context = format!("{with_columns}: {outcomes:?}");
+                assert_eq!(rows.len(), 20 * 7, "{context}");
+                for row in &rows {
+                    assert_eq!(row[1..8], attributes[&row[0]], "{context}");
+                    let query = &attributes[&row[8]];
+                    assert_eq!(row[9..11], [query[0].clone(), query[4].clone()], "{context}");
+                }
+                if cached {
+                    let indexed = if std::mem::take(&mut first) { "built" } else { "hit" };
+                    let expected = match (predicate, shards) {
+                        ("id > 199950", _) => vec!["bypass(selective_filter)"],
+                        (_, 2) if indexed == "built" => vec!["built", "bypass(small_shard)"],
+                        (_, 2) => vec!["bypass(small_shard)", "hit"],
+                        _ => vec![indexed],
+                    };
+                    if indexed == "built" {
+                        columns_of_build = read_columns;
+                    } else if predicate == "true" {
+                        // A hit reads neither the id nor the eight coordinates from the two files.
+                        let saved = columns_of_build - read_columns;
+                        assert_eq!(saved, 2 * 9, "{context}");
+                    }
+                    let distinct = outcomes.iter().map(String::as_str).collect::<BTreeSet<_>>();
+                    assert_eq!(distinct.into_iter().collect::<Vec<_>>(), expected, "{context}");
+                }
+
+                // Joining the plain result back to the table gives the same rows.
+                let selected =
+                    PRODUCT_COLUMNS.split(", ").map(|column| format!("p.{column}")).collect::<Vec<_>>().join(", ");
+                let join_back = format!(
+                    "SELECT neighbor_id, {selected}, query_id, query_title, query_tags, query_ordinal, rank \
+                     FROM {} n JOIN products p ON p.id = n.neighbor_id ORDER BY query_ordinal, rank",
+                    call("", "")
+                );
+                if cached && predicate == "id > 199950" || !cached || shards == 1 {
+                    let (joined, ..) =
+                        run_text(&backend, &ctx, &join_back, AttemptOptions::default(), || {}).await.expect(&join_back);
+                    assert_eq!(rows, joined, "{context}");
+                }
+            }
+        }
+    }
+    set_vector_shard_element_limit_for_tests(None);
+
+    let (function, options) = WIDE_SEARCHES[0];
+    let call = format!(
+        "{function}(dataset => (SELECT id, title, price, {vector} FROM products), \
+         queries => (SELECT id, {vector} FROM products WHERE id > 199980), k => 7, metric => 'sqeuclidean', \
+         dataset_columns => ['title', 'price'], {options})"
+    );
+    let plan = plan_sql(&ctx, &format!("SELECT * FROM {call}")).await;
+    let rendered = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(
+        rendered.contains("passthrough_columns=[dataset.title, dataset.price], index_cache=eligible"),
+        "{rendered}"
+    );
+    let names = plan.schema().fields().iter().map(|field| field.name().clone()).collect::<Vec<_>>();
+    assert_eq!(names[6..], ["title", "price"]);
+    assert_eq!(plan.schema().field(7), &Field::new("price", DataType::Decimal128(12, 2), true));
+
+    // The branches of a union, and a column that only the directory names state.
+    let regions = tempfile::tempdir().expect("temporary Parquet directory");
+    for region in ["east", "west"] {
+        let path = regions.path().join(format!("region={region}"));
+        std::fs::create_dir(&path).expect("region directory");
+        write_products(&path, region, if region == "west" { 1_000_000 } else { 0 });
+    }
+    let partitioned = ParquetReadOptions::default().table_partition_cols(vec![("region".into(), DataType::Utf8)]);
+    ctx.register_parquet("regions", regions.path().to_str().expect("UTF-8 path"), partitioned).await.expect("regions");
+    for (dataset, column) in [
+        (format!("SELECT id, region AS place, {vector} FROM regions"), "place"),
+        (
+            format!(
+                "SELECT id, 'east' AS place, title, {vector} FROM regions WHERE region = 'east' \
+                 UNION ALL SELECT id, 'west', title, {vector} FROM regions WHERE region = 'west'"
+            ),
+            "title",
+        ),
+    ] {
+        let call = format!(
+            "{function}(dataset => (SELECT id, {column}, {vector} FROM ({dataset})), \
+             queries => (SELECT id, {vector} FROM products WHERE id > 199980), k => 8, metric => 'sqeuclidean', \
+             dataset_columns => ['{column}'], {options})"
+        );
+        let sql = format!("SELECT neighbor_id, {column} FROM {call}");
+        for outcome in ["built", "hit"] {
+            let (rows, outcomes, _) =
+                run_text(&backend, &ctx, &sql, AttemptOptions::default(), || {}).await.expect(&call);
+            assert_eq!(outcomes, [outcome], "{call}");
+            assert_eq!(rows.len(), 160, "{call}");
+            for row in rows.iter().filter(|row| row[1] != "NULL") {
+                let region = if row[0].len() == 7 { "west" } else { "east" };
+                assert!(row[1].starts_with(region), "{row:?}");
+            }
+        }
+    }
+
+    // A dataset without files has its columns on the device, or is staged on the host.
+    for dataset in [
+        "SELECT * FROM products ORDER BY id LIMIT 30000".to_string(),
+        format!(
+            "SELECT p.id, upper(q.title) AS title, p.price, p.{} FROM products p JOIN products q ON p.id = q.id",
+            vector.replace(", ", ", p.")
+        ),
+    ] {
+        let call = format!(
+            "{function}(dataset => (SELECT id, title, price, {vector} FROM ({dataset})), \
+             queries => (SELECT id, {vector} FROM products WHERE id > 199980), k => 7, metric => 'sqeuclidean', \
+             dataset_columns => ['title', 'price'], {options})"
+        );
+        let sql = format!("SELECT neighbor_id, title, price FROM {call}");
+        let (rows, outcomes, _) = run_text(&backend, &ctx, &sql, AttemptOptions::default(), || {}).await.expect(&call);
+        assert_eq!(rows.len(), 140, "{outcomes:?}");
+        assert!(outcomes.iter().all(|outcome| outcome.starts_with("bypass")), "{outcomes:?}");
+        for row in rows {
+            let expected = &attributes[&row[0]];
+            assert!(row[1].eq_ignore_ascii_case(&expected[0]) && row[2] == expected[1], "{row:?} {expected:?}");
+        }
+    }
+    close_cuvs_test_backend(backend, ctx);
+}
+
+/// Both versions of the table have the same vectors. A title belongs to the
+/// identifiers of its own version.
+async fn repeated_columns_and_index_come_from_one_version_of_a_file() {
+    let backend = cuvs_test_backend(GpuExecutionMode::NativePreferred, 1024 * 1024 * 1024);
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    let vector = "d0, d1, d2, d3, d4, d5, d6, d7";
+    for (table, predicate, shard_elements) in
+        [("whole", "true", None), ("filtered", "in_stock IS NOT NULL", None), ("sharded", "true", Some(3 * 10_000 * 8))]
+    {
+        let path = dir.path().join(table);
+        std::fs::create_dir(&path).expect("table directory");
+        write_products(&path, "first", 0);
+        set_vector_shard_element_limit_for_tests(shard_elements);
+        let ctx = cuvs_session(&backend);
+        register_items(&ctx, table, &path).await;
+        let sql = format!(
+            "SELECT neighbor_id, title FROM cuvs_ivf_flat(\
+             dataset => (SELECT id, title, {vector} FROM {table} WHERE {predicate}), \
+             queries => (SELECT id, {vector} FROM {table} ORDER BY id DESC LIMIT 20), \
+             k => 5, metric => 'sqeuclidean', n_lists => 8, n_probes => 8, dataset_columns => ['title'])"
+        );
+        let run = async |after_planning: Box<dyn FnOnce()>| {
+            let (rows, outcomes, _) =
+                run_text(&backend, &ctx, &sql, AttemptOptions::default(), after_planning).await.expect(table);
+            assert_eq!(rows.len(), 100, "{table}: {outcomes:?}");
+            for row in rows.iter().filter(|row| row[1] != "NULL") {
+                assert_eq!(row[1].starts_with("second"), row[0].len() == 7, "{table}: {row:?} {outcomes:?}");
+            }
+            outcomes
+        };
+        let has = |outcomes: &[String], outcome: &str| outcomes.iter().any(|other| other == outcome);
+        let built = run(Box::new(|| {})).await;
+        assert!(has(&built, "built"), "{table}: {built:?}");
+        // The index of the planned version is found, but its columns are gone.
+        let changed = path.clone();
+        let run_changed = run(Box::new(move || write_products(&changed, "second", 1_000_000))).await;
+        assert!(has(&run_changed, "bypass(source_changed)"), "{table}: {run_changed:?}");
+        for outcome in ["built", "hit"] {
+            let outcomes = run(Box::new(|| {})).await;
+            assert!(has(&outcomes, outcome), "{table}: {outcomes:?}");
+        }
+        drop(ctx);
+    }
+    set_vector_shard_element_limit_for_tests(None);
+    let ctx = cuvs_session(&backend);
+    close_cuvs_test_backend(backend, ctx);
+}
+
+async fn results_with_one_or_more_rows_per_input_row_carry_its_columns() {
+    let backend = cuvs_test_backend(GpuExecutionMode::NativePreferred, 1024 * 1024 * 1024);
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    write_products(dir.path(), "product", 0);
+    let ctx = cuvs_session(&backend);
+    register_items(&ctx, "products", dir.path()).await;
+    let attributes = product_attributes(dir.path()).await;
+    let input = format!("(SELECT id, d0, d1, d2, {PRODUCT_COLUMNS} FROM products WHERE id > 199000)");
+    let columns = quoted_list(PRODUCT_COLUMNS);
+    for (call, rows_per_input) in [
+        (
+            format!(
+                "cuvs_kmeans(input => {input}, n_clusters => 4, metric => 'sqeuclidean', input_columns => {columns})"
+            ),
+            1,
+        ),
+        (format!("cuvs_pca(input => {input}, n_components => 2, input_columns => {columns})"), 1),
+        (format!("cuvs_top_k(input => {input}, k => 2, select => 'max', input_columns => {columns})"), 2),
+    ] {
+        let sql = format!("SELECT id, {PRODUCT_COLUMNS} FROM {call}");
+        let (rows, ..) = run_text(&backend, &ctx, &sql, AttemptOptions::default(), || {}).await.expect(&call);
+        assert_eq!(rows.len(), 1_000 * rows_per_input, "{call}");
+        assert!(rows.iter().all(|row| row[1..] == attributes[&row[0]]), "{call}");
+    }
+    let axis = |name: &str, ids: &str| {
+        format!("(SELECT id, d0, d1, title AS {name}_title, tags AS {name}_tags FROM products WHERE {ids})")
+    };
+    let call = format!(
+        "cuvs_pairwise_distance(x => {}, y => {}, metric => 'sqeuclidean', x_columns => ['x_title', 'x_tags'], y_columns => ['y_tags', 'y_title'])",
+        axis("x", "id > 199990"),
+        axis("y", "id < 160020")
+    );
+    let sql = format!("SELECT x_id, x_title, x_tags, y_id, y_title, y_tags FROM {call}");
+    let (rows, ..) = run_text(&backend, &ctx, &sql, AttemptOptions::default(), || {}).await.expect(&call);
+    assert_eq!(rows.len(), 10 * 19);
+    for row in rows {
+        let (x, y) = (&attributes[&row[0]], &attributes[&row[3]]);
+        assert_eq!((&row[1], &row[2], &row[4], &row[5]), (&x[0], &x[4], &y[0], &y[4]));
+    }
+    // No row, but the columns of the call.
+    let empty = "SELECT * FROM cuvs_top_k(input => (SELECT id, d0, d1, tags, title FROM products WHERE id < 0), \
+                 k => 1, select => 'min', input_columns => ['tags', 'title'])";
+    let plan = plan_sql(&ctx, empty).await;
+    let names = plan.schema().fields().iter().map(|field| field.name().clone()).collect::<Vec<_>>();
+    assert_eq!(names[5..], ["tags", "title"]);
+    let batches = collect(plan, ctx.task_ctx()).await.expect("empty result");
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
     close_cuvs_test_backend(backend, ctx);
 }
 

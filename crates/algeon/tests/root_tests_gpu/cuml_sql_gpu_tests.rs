@@ -219,6 +219,13 @@ fn cuml_sql_gpu_tests_cases_1() {
                 .expect("case runtime")
                 .block_on(forest_predict_sql_scores_named_columns_in_any_order())
         }),
+        ("results_carry_the_columns_of_their_input_rows", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(results_carry_the_columns_of_their_input_rows())
+        }),
         ("logistic_sql_nonconvergence_fails_unless_allowed", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
@@ -840,6 +847,71 @@ async fn forest_predict_sql_scores_named_columns_in_any_order() {
             let close =
                 scores.values().iter().zip(&expected).all(|(score, row)| (f64::from(*score) - row[0]).abs() <= 1e-5);
             assert_eq!(close, matches, "{model} feature_binding={binding}: {scores:?}");
+        }
+    }
+    close(backend, ctx);
+}
+
+/// The carried columns equal those of the plain result joined back to its input.
+async fn results_carry_the_columns_of_their_input_rows() {
+    let models = tempfile::tempdir().unwrap();
+    fs::copy(forest_fixture("xgb_named_features.json"), models.path().join("scorer.json")).unwrap();
+    let (backend, ctx) = context_with(CumlSqlConfig { model_store: Some(CumlModelStoreConfig::new(models.path())) });
+    ctx.sql(
+        "CREATE TABLE points AS SELECT 5000 - value AS id, CAST(value % 7 AS REAL) AS d0, \
+         CAST(value % 11 AS REAL) AS d1, CAST(value % 7 > 3 AS INT) AS label, \
+         CASE WHEN value % 3 > 0 THEN 'point ' || value END AS name, \
+         CAST(value AS DECIMAL(10, 2)) AS price, make_array(value, value + 1) AS pair \
+         FROM generate_series(1, 200) AS t(value)",
+    )
+    .await
+    .unwrap()
+    .collect()
+    .await
+    .unwrap();
+    let columns = "name, price, pair, label";
+    let names = "['name', 'price', 'pair', 'label']";
+    let training = "training => (SELECT id, d0, d1, label FROM points)";
+    let regression = "training => (SELECT id, d0, d1, CAST(label AS REAL) AS label FROM points)";
+    let single = "SELECT id, d0, d1";
+    let named = "SELECT id, d1 AS \"Country\", d0 AS visits, d0 AS amount, d1 AS age_days";
+    for (function, role, before, select, options) in [
+        ("cuml_tsvd", "input", "", single, ", n_components => 2"),
+        ("cuml_hdbscan", "input", "", single, ""),
+        ("cuml_umap", "input", "", single, ", n_neighbors => 5"),
+        ("cuml_logistic_regression", "predict", training, single, ", fail_on_nonconvergence => false"),
+        ("cuml_random_forest_classifier", "predict", training, single, ", n_trees => 4"),
+        ("cuml_random_forest_regressor", "predict", regression, single, ", n_trees => 4"),
+        ("cuml_forest_predict", "input", "", named, ", model => 'scorer.json', model_format => 'xgboost_json'"),
+    ] {
+        let separator = if before.is_empty() { "" } else { ", " };
+        for (filter, rows) in [("true", 200), ("id < 0", 0)] {
+            let carried = format!(
+                "SELECT id, {columns} FROM {function}({before}{separator}{role} => ({select}, {columns} FROM points \
+                 WHERE {filter}), {role}_columns => {names}{options}) ORDER BY row_ordinal"
+            );
+            let joined = format!(
+                "SELECT f.id, p.name, p.price, p.pair, p.label FROM {function}({before}{separator}{role} => \
+                 ({select} FROM points WHERE {filter}){options}) f JOIN points p ON p.id = f.id ORDER BY f.row_ordinal"
+            );
+            let run = |sql: String| {
+                let ctx = &ctx;
+                async move {
+                    let batches = collect(plan(ctx, &sql).await, ctx.task_ctx()).await.expect(&sql);
+                    let columns = batches.first().map_or(0, |batch| batch.num_columns());
+                    assert!(columns == 0 || columns == 5, "{sql}");
+                    concat_batches(
+                        &batches.first().map_or_else(|| Arc::new(Schema::empty()), RecordBatch::schema),
+                        &batches,
+                    )
+                    .unwrap()
+                }
+            };
+            let (carried, joined) = (run(carried).await, run(joined).await);
+            assert_eq!(carried.num_rows(), rows, "{function}");
+            if rows > 0 {
+                assert_eq!(carried.columns(), joined.columns(), "{function}");
+            }
         }
     }
     close(backend, ctx);

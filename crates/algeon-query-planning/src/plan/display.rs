@@ -263,20 +263,30 @@ impl QueryNode {
                 node.spec.row_filter.as_ref().map_or_else(String::new, |row_filter| format!(
                     " row_filter=({}; column:{})",
                     row_filter.input, row_filter.column
-                )),
+                )) + &format_passthrough(&node.spec.passthrough),
                 node.output_schema().fields().len(),
             ),
             PlanNode::MlAlgorithm(node) => writeln!(
                 f,
-                "{padding}{} MlAlgorithm inputs={} algorithm={} params={} output_schema_fields={}",
+                "{padding}{} MlAlgorithm inputs={} algorithm={} params={}{} output_schema_fields={}",
                 self.id,
                 format_node_ids(&node.inputs),
                 node.spec.algorithm,
                 format_ml_algorithm_params(&node.spec.params),
+                format_passthrough(&node.spec.passthrough),
                 node.output_schema().fields().len(),
             ),
         }
     }
+}
+
+fn format_passthrough(passthrough: &[super::PassthroughColumns]) -> String {
+    passthrough
+        .iter()
+        .map(|part| {
+            format!(" passthrough=({}; ordinal:{}; columns:{})", part.input, part.ordinal, part.columns.join("|"))
+        })
+        .collect()
 }
 
 fn format_vector_relation(binding: &super::VectorRelationBinding) -> String {
