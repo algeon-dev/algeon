@@ -6,7 +6,7 @@ use query_planning::datatypes::diagnostic_arrow_type;
 use serde_json::{Map, Value};
 
 use super::{NotSupportedDetail, UnsupportedColumnDetail};
-use crate::native::{ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject};
+use crate::native::{ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject, LiteralText, RenderedSql};
 
 /// Plan element, outside the expression contract, that blocked a candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub(crate) enum PlanBlocker {
     /// ordering of the replaced subtree, or the input ordering of a window.
     Ordering {
         required_by: &'static str,
-        ordering: Option<String>,
+        ordering: Option<RenderedSql>,
     },
     /// A Parquet scan that the native source contract cannot read; the
     /// candidate's `NativeSource*` reason names the feature.
@@ -202,19 +202,24 @@ impl NotSupportedDetail {
     /// the plan element, then an unsegmented expression rejection, then
     /// admission rejection.
     pub fn blocking(&self) -> Option<Blocking> {
+        self.blocking_with(LiteralText::Shown)
+    }
+
+    /// [`Self::blocking`] with the literals of its expressions shown or masked.
+    pub(crate) fn blocking_with(&self, literals: LiteralText) -> Option<Blocking> {
         if let Some(rejection) = self.named_expression() {
-            return Some(expression_blocking(rejection));
+            return Some(expression_blocking(rejection, literals));
         }
         if let Some(column) = &self.column {
             return Some(column_blocking(column));
         }
         if let Some(blocker) = &self.blocker {
-            return Some(plan_blocking(blocker));
+            return Some(plan_blocking(blocker, literals));
         }
         if let Some(rejection) = &self.expression
             && rejection.sql().is_some()
         {
-            return Some(expression_blocking(rejection));
+            return Some(expression_blocking(rejection, literals));
         }
         self.admission.as_ref().map(|admission| {
             let reason = admission.reason.as_str();
@@ -258,8 +263,8 @@ fn column_blocking(column: &UnsupportedColumnDetail) -> Blocking {
     )
 }
 
-fn expression_blocking(rejection: &ExpressionRejection) -> Blocking {
-    let sql = rejection.sql();
+fn expression_blocking(rejection: &ExpressionRejection, literals: LiteralText) -> Blocking {
+    let sql = rejection.sql().map(|sql| sql.text(literals));
     let location = sql.map(|sql| format!(" in `{sql}`")).unwrap_or_default();
     let mut fields = Vec::new();
     let (kind, text) = match rejection.subject() {
@@ -311,7 +316,7 @@ fn expression_blocking(rejection: &ExpressionRejection) -> Blocking {
     Blocking::new(kind, text, fields)
 }
 
-fn plan_blocking(blocker: &PlanBlocker) -> Blocking {
+fn plan_blocking(blocker: &PlanBlocker, literals: LiteralText) -> Blocking {
     match blocker {
         PlanBlocker::Operator(name) => {
             Blocking::new("operator", format!("operator {name}"), vec![("operator", name.clone())])
@@ -395,7 +400,8 @@ fn plan_blocking(blocker: &PlanBlocker) -> Blocking {
             let mut fields = vec![("required_by", (*required_by).to_string())];
             let text = match ordering {
                 Some(ordering) => {
-                    fields.push(("ordering", ordering.clone()));
+                    let ordering = ordering.text(literals);
+                    fields.push(("ordering", ordering.to_string()));
                     format!("{required_by} `{ordering}`")
                 },
                 None => (*required_by).to_string(),

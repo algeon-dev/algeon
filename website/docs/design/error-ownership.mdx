@@ -71,6 +71,11 @@ diagnostics intended for each audience.
 | Retry logic | A limited set of facts in the sealed report. |
 | Trusted local tools | Raw facts and the original error chain. Keep these out of logs and client responses. |
 
+A bound parameter value becomes a literal of the plan. For a query with
+[bound parameters](../integration/flight-sql-server.mdx#query-parameters), the
+server masks the literals of a blocking expression and keeps only source
+messages from Algeon, RAPIDS and object storage.
+
 ### What goes into Flight metadata? {/* #projected-facts */}
 
 The [Flight server](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/server/error.rs)

@@ -263,8 +263,20 @@ with dbapi.connect(uri=uri, autocommit=True) as conn, conn.cursor() as cur:
 - DDL, `EXPLAIN GPU` and statements that are not prepared reject placeholders
   with `invalid_request`.
 
-Error messages and the server log name the parameter and its type, and omit
-its value.
+Error messages, the server log and the [query statistics](./observability.mdx#query-stats)
+omit the bound values:
+
+- A binding error names the parameter and its type.
+- A rejected expression shows `?` for each literal, as in
+  ``scalar function make_array in `make_array(id, ?)` ``.
+- A message from DataFusion or Arrow can quote a value, so the error code
+  comes with a fixed sentence instead. To see the message, run the query with
+  the values written in the SQL.
+- `[physical_plan]` in `GetQueryStats` lists the operators without their
+  expressions, and `[native_explain]` is absent.
+
+The result of `EXPLAIN` or `EXPLAIN ANALYZE` in a prepared query shows the
+bound values.
 
 ### Statement limits {/* #statement-limits */}
 

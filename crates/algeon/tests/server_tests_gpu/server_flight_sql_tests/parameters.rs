@@ -128,6 +128,73 @@ async fn unusable_bindings_fail_without_repeating_the_value() {
     server.abort();
 }
 
+/// The outcome of one bound execution and the query stats it leaves.
+async fn run_bound(
+    client: &mut FlightSqlServiceClient<Channel>,
+    sql: &str,
+    value: ArrayRef,
+) -> (std::result::Result<(), tonic::Status>, String) {
+    let mut prepared = client.prepare(sql.to_string(), None).await.unwrap();
+    prepared.set_parameters(row(vec![value])).unwrap();
+    let (outcome, query_id) = match prepared.execute().await {
+        Ok(info) => {
+            let query_id = query_id_from_statement_flight_info(&info);
+            let ticket = info.endpoint[0].ticket.clone().unwrap();
+            let outcome = match client.do_get(ticket).await {
+                Ok(stream) => stream.try_collect::<Vec<_>>().await.map(drop),
+                Err(error) => Err(error),
+            };
+            (outcome.map_err(unwrap_flight_status), query_id)
+        },
+        Err(error) => {
+            let status = unwrap_flight_status(error);
+            let query_id = query_id_from_status(&status);
+            (Err(status), query_id)
+        },
+    };
+    let stats = get_query_stats_raw(client, &query_id).await;
+    (outcome, stats)
+}
+
+/// A bound value is a literal of the plan, so the texts that render or quote
+/// a literal must leave it out: rejected expressions, DataFusion and Arrow
+/// messages, and the plan in the query stats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planned_and_failed_queries_do_not_show_bound_values() {
+    const OMITTED: &str = "the underlying message is omitted because it can quote a bound parameter value";
+    let (_dir, server, mut client) = strict_edges_server().await;
+    let failures = [
+        ("SELECT make_array(src, $1) AS a FROM edges", int(8675309), "make_array in `make_array(src, ?)`", ""),
+        ("SELECT src FROM edges WHERE CAST(dst AS VARCHAR) ~ $1", text("secret-value("), OMITTED, OMITTED),
+        ("SELECT src FROM edges LIMIT $1", int(-8675309), OMITTED, OMITTED),
+        // Constant folding casts a value derived from the bound one.
+        ("SELECT src FROM edges WHERE src = CAST(upper($1) AS BIGINT)", text("secret-value"), "GetQueryStats", OMITTED),
+    ];
+    for (sql, value, message, diagnostic) in failures {
+        let (outcome, stats) = run_bound(&mut client, sql, value).await;
+        let status = outcome.expect_err(sql);
+        assert!(status.message().contains(message), "{sql}: {status:?}");
+        assert!(stats.contains(diagnostic), "{sql}: {stats}");
+        for output in [status.message(), &stats].map(str::to_lowercase) {
+            assert!(!output.contains("secret-value") && !output.contains("8675309"), "{sql}: {output}");
+        }
+    }
+
+    for sql in ["SELECT dst FROM edges WHERE src < $1", "SELECT dst + $1 AS n FROM edges LIMIT 1"] {
+        let (outcome, stats) = run_bound(&mut client, sql, int(8675309)).await;
+        outcome.expect(sql);
+        assert!(stats.contains("\n[physical_plan]\nNativeAdmissionExec\n  AlgeonNativeExec\n"), "{stats}");
+        assert!(!stats.contains("8675309"), "{sql}: {stats}");
+    }
+
+    // The literals of a statement without parameters stay.
+    let sql = "SELECT make_array(src, 8675309) AS a FROM edges";
+    let info = client.execute(sql.to_string(), None).await.unwrap();
+    let status = unwrap_flight_status(client.do_get(info.endpoint[0].ticket.clone().unwrap()).await.unwrap_err());
+    assert!(status.message().contains("`make_array(src, 8675309)`"), "{status:?}");
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn placeholders_outside_prepared_queries_are_rejected() {
     let (_dir, server, mut client) = strict_edges_server().await;
