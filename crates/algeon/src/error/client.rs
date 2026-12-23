@@ -234,13 +234,13 @@ pub(crate) fn datafusion_error_variant(error: &DataFusionError) -> &'static str 
 fn client_status_message(error: &Error, internal_message: &str) -> String {
     match error.code() {
         // The native layer supplies `remedy` with the parameters to change for the algorithm.
-        // Only a solver with one tolerance has an `epsilon`.
+        // Only a solver with one tolerance reports it.
         ErrorCode::AlgorithmDidNotConverge => format!(
             "{} did not converge after {} iterations (max_iterations={}{})",
             error.fact_value("algorithm").unwrap_or("native algorithm"),
             error.fact_value("iterations").unwrap_or("unknown"),
             error.fact_value("max_iterations").unwrap_or("unknown"),
-            error.fact_value("epsilon").map(|epsilon| format!(", epsilon={epsilon}")).unwrap_or_default(),
+            error.fact_value("tolerance").map(|tolerance| format!(", tolerance={tolerance}")).unwrap_or_default(),
         ),
         ErrorCode::SqlParse | ErrorCode::FieldNotFound | ErrorCode::ObjectNotFound | ErrorCode::DataFusionPlanning => {
             error.message().to_string()

@@ -612,8 +612,6 @@ fn conditional_mixed_and_filter_join_helpers_require_explicit_execution_options(
             [
                 "cudf_sys::cudf_filter_join_indices_ex",
                 "cudf_sys::cudf_filtered_join_create_ex",
-                "cudf_sys::cudf_filtered_join_left_semi_join_size_ex",
-                "cudf_sys::cudf_filtered_join_left_anti_join_size_ex",
                 "cudf_sys::cudf_filtered_join_left_semi_join_with_output_size_ex",
                 "cudf_sys::cudf_filtered_join_left_anti_join_with_output_size_ex",
                 "cudf_sys::cudf_filtered_join_begin_left_semi_probe_ex",
@@ -779,11 +777,7 @@ fn stream_compaction_helpers_require_explicit_execution_options() {
         body.contains("exec_options: &cudf_sys::cudf_exec_options_t"),
         "drop_nulls_impl must require an explicit options reference"
     );
-    for required in [
-        "cudf_sys::cudf_unique_ex(",
-        "cudf_sys::cudf_ordered_unique_indices_ex(",
-        "cudf_sys::cudf_ordered_unique_indices_by_value_ex(",
-    ] {
+    for required in ["cudf_sys::cudf_unique_ex(", "cudf_sys::cudf_ordered_unique_indices_ex("] {
         assert!(STREAM_COMPACTION_RS.contains(required), "stream compaction helpers must retain `{required}`");
     }
 

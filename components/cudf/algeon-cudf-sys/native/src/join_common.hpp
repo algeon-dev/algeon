@@ -1023,35 +1023,6 @@ inline cudf_status_t filtered_join_create_impl(cudf_table_view_handle build,
   CUDF_RUST_CATCH
 }
 
-inline cudf_status_t filtered_join_size_impl(cudf_filtered_join_handle join,
-                                             cudf_table_view_handle probe,
-                                             size_t* out,
-                                             cudf_exec_options_t const* options,
-                                             filtered_join_probe_kind kind)
-{
-  CUDF_RUST_NULL_CHECK(out, "out is null");
-  *out = 0;
-  CUDF_RUST_NULL_CHECK(join, "join is null");
-  CUDF_RUST_NULL_CHECK(probe, "probe is null");
-  CUDF_RUST_TRY
-  {
-    auto exec                       = std::unique_ptr<cudf_exec_context>{};
-    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
-    if (exec_status != CUDF_SUCCESS) { return exec_status; }
-
-    auto* owner      = reinterpret_cast<filtered_join_owner*>(join);
-    auto* probe_view = reinterpret_cast<cudf::table_view*>(probe);
-    {
-      auto indices = kind == filtered_join_probe_kind::semi
-                       ? owner->join->semi_join(*probe_view, exec->stream, exec_mrs(*exec))
-                       : owner->join->anti_join(*probe_view, exec->stream, exec_mrs(*exec));
-      *out         = indices->size();
-    }
-    return CUDF_SUCCESS;
-  }
-  CUDF_RUST_CATCH
-}
-
 inline cudf_status_t filtered_join_indices_with_output_size_impl(cudf_filtered_join_handle join,
                                                                  cudf_table_view_handle probe,
                                                                  size_t output_size,

@@ -44,7 +44,7 @@ pub(crate) use estimates::{advisory_output_bytes, advisory_output_rows, estimate
 pub use facts::PlanFacts;
 pub use gpu_function_options::{
     DenseVectorBinding, GpuOptionDefinition, GpuOptionKind, GpuOptionValidationError, GpuOutputFieldDefinition,
-    RELATION_ID_TYPES, RelationIdType, VectorElementType,
+    RELATION_ID_TYPES, RelationIdType, VectorElementType, quoted_alternatives,
 };
 pub use graph_algorithm::{
     DEFAULT_BETWEENNESS_EXACT_VERTEX_THRESHOLD, EdgeNormalizeSpec, EmptyGraphEdgeInputAction, EmptyGraphInputPolicy,

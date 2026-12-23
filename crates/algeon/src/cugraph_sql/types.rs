@@ -399,7 +399,7 @@ impl CugraphAlgorithmParams {
         Ok(match algorithm.native_algorithm().definition().default_params() {
             NativeGraphAlgorithmParams::PageRank(params) => Self::PageRank(CugraphPageRankParams {
                 alpha: params.alpha,
-                epsilon: params.epsilon,
+                tolerance: params.tolerance,
                 max_iterations: params.max_iterations,
                 fail_on_nonconvergence: params.fail_on_nonconvergence,
             }),
@@ -407,7 +407,7 @@ impl CugraphAlgorithmParams {
                 Self::PersonalizedPageRank(CugraphPersonalizedPageRankParams {
                     pagerank: CugraphPageRankParams {
                         alpha: params.pagerank.alpha,
-                        epsilon: params.pagerank.epsilon,
+                        tolerance: params.pagerank.tolerance,
                         max_iterations: params.pagerank.max_iterations,
                         fail_on_nonconvergence: params.pagerank.fail_on_nonconvergence,
                     },
@@ -427,7 +427,7 @@ impl CugraphAlgorithmParams {
             }),
             NativeGraphAlgorithmParams::EigenvectorCentrality(params) => {
                 Self::EigenvectorCentrality(CugraphEigenvectorCentralityParams {
-                    epsilon: params.epsilon,
+                    tolerance: params.tolerance,
                     max_iterations: params.max_iterations,
                     fail_on_nonconvergence: params.fail_on_nonconvergence,
                 })
@@ -435,12 +435,12 @@ impl CugraphAlgorithmParams {
             NativeGraphAlgorithmParams::KatzCentrality(params) => Self::KatzCentrality(CugraphKatzCentralityParams {
                 alpha: params.alpha,
                 beta: params.beta,
-                epsilon: params.epsilon,
+                tolerance: params.tolerance,
                 max_iterations: params.max_iterations,
                 fail_on_nonconvergence: params.fail_on_nonconvergence,
             }),
             NativeGraphAlgorithmParams::Hits(params) => Self::Hits(CugraphHitsParams {
-                epsilon: params.epsilon,
+                tolerance: params.tolerance,
                 max_iterations: params.max_iterations,
                 fail_on_nonconvergence: params.fail_on_nonconvergence,
                 normalize: params.normalize,
@@ -510,12 +510,12 @@ impl CugraphAlgorithmParams {
                 Self::SpectralModularityMaximization(CugraphSpectralClusteringParams {
                     n_clusters: params.n_clusters,
                     n_eigenvectors: params.n_eigenvectors,
-                    evs_tolerance: params.evs_tolerance,
+                    tolerance: params.tolerance,
                     seed: params.seed,
                 })
             },
             NativeGraphAlgorithmParams::ForceAtlas2(params) => Self::ForceAtlas2(CugraphForceAtlas2Params {
-                max_iter: params.max_iter,
+                max_iterations: params.max_iterations,
                 outbound_attraction_distribution: params.outbound_attraction_distribution,
                 lin_log_mode: params.lin_log_mode,
                 prevent_overlapping: params.prevent_overlapping,
@@ -569,7 +569,7 @@ pub struct CugraphPageRankParams {
     pub alpha: f64,
     /// Non-negative convergence tolerance; defaults to `1e-5`. Zero never
     /// converges, so it requires `fail_on_nonconvergence` to be `false`.
-    pub epsilon: f64,
+    pub tolerance: f64,
     /// Positive iteration limit; defaults to `100`.
     pub max_iterations: u32,
     /// Whether a run that does not converge fails the query; defaults to `true`.
@@ -578,7 +578,7 @@ pub struct CugraphPageRankParams {
 
 impl Default for CugraphPageRankParams {
     fn default() -> Self {
-        Self { alpha: 0.85, epsilon: 1e-5, max_iterations: 100, fail_on_nonconvergence: true }
+        Self { alpha: 0.85, tolerance: 1e-5, max_iterations: 100, fail_on_nonconvergence: true }
     }
 }
 
@@ -1108,7 +1108,7 @@ impl Default for CugraphLouvainParams {
 /// Convergence settings for eigenvector centrality.
 pub struct CugraphEigenvectorCentralityParams {
     /// Positive convergence tolerance; defaults to `1e-6`.
-    pub epsilon: f64,
+    pub tolerance: f64,
     /// Positive iteration limit; defaults to `200`.
     pub max_iterations: u32,
     /// Whether a run that does not converge fails the query; defaults to `true`.
@@ -1118,7 +1118,7 @@ pub struct CugraphEigenvectorCentralityParams {
 impl Default for CugraphEigenvectorCentralityParams {
     fn default() -> Self {
         // Mirrors `query_planning::plan::GraphEigenvectorCentralityParams::default`.
-        Self { epsilon: 1.0e-6, max_iterations: 200, fail_on_nonconvergence: true }
+        Self { tolerance: 1.0e-6, max_iterations: 200, fail_on_nonconvergence: true }
     }
 }
 
@@ -1130,7 +1130,7 @@ pub struct CugraphKatzCentralityParams {
     /// Positive bias added to each vertex score; defaults to `1.0`.
     pub beta: f64,
     /// Positive convergence tolerance; defaults to `1e-6`.
-    pub epsilon: f64,
+    pub tolerance: f64,
     /// Positive iteration limit; defaults to `1000`.
     pub max_iterations: u32,
     /// Whether a run that does not converge fails the query; defaults to `true`.
@@ -1140,7 +1140,7 @@ pub struct CugraphKatzCentralityParams {
 impl Default for CugraphKatzCentralityParams {
     fn default() -> Self {
         // Mirrors `query_planning::plan::GraphKatzCentralityParams::default`.
-        Self { alpha: 0.01, beta: 1.0, epsilon: 1.0e-6, max_iterations: 1000, fail_on_nonconvergence: true }
+        Self { alpha: 0.01, beta: 1.0, tolerance: 1.0e-6, max_iterations: 1000, fail_on_nonconvergence: true }
     }
 }
 
@@ -1148,7 +1148,7 @@ impl Default for CugraphKatzCentralityParams {
 /// Convergence and output normalization for hub and authority scores.
 pub struct CugraphHitsParams {
     /// Positive convergence tolerance; defaults to `1e-5`.
-    pub epsilon: f64,
+    pub tolerance: f64,
     /// Positive iteration limit; defaults to `100`.
     pub max_iterations: u32,
     /// Whether a run that does not converge fails the query; defaults to `true`.
@@ -1160,7 +1160,7 @@ pub struct CugraphHitsParams {
 impl Default for CugraphHitsParams {
     fn default() -> Self {
         // Mirrors `query_planning::plan::GraphHitsParams::default`.
-        Self { epsilon: 1.0e-5, max_iterations: 100, fail_on_nonconvergence: true, normalize: false }
+        Self { tolerance: 1.0e-5, max_iterations: 100, fail_on_nonconvergence: true, normalize: false }
     }
 }
 
@@ -1400,7 +1400,7 @@ pub struct CugraphSpectralClusteringParams {
     /// eigenvector would give k-means a constant embedding.
     pub n_eigenvectors: u32,
     /// Eigenvalue-solver tolerance. Must be in `[0, 1)`.
-    pub evs_tolerance: f64,
+    pub tolerance: f64,
     /// RNG seed. Default 0.
     ///
     /// The seed only fixes the random initialization (Lanczos start vector
@@ -1414,7 +1414,7 @@ pub struct CugraphSpectralClusteringParams {
 impl Default for CugraphSpectralClusteringParams {
     fn default() -> Self {
         // Matches query_planning::plan::GraphSpectralClusteringParams::default().
-        Self { n_clusters: 2, n_eigenvectors: 2, evs_tolerance: 0.01, seed: 0 }
+        Self { n_clusters: 2, n_eigenvectors: 2, tolerance: 0.01, seed: 0 }
     }
 }
 
@@ -1422,7 +1422,7 @@ impl Default for CugraphSpectralClusteringParams {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CugraphForceAtlas2Params {
     /// Maximum number of iterations. Must be in `[1, i32::MAX]`.
-    pub max_iter: u32,
+    pub max_iterations: u32,
     /// Distribute attraction along outbound edges.
     pub outbound_attraction_distribution: bool,
     /// Use the lin-log attraction model.
@@ -1505,7 +1505,7 @@ impl Default for CugraphForceAtlas2Params {
     fn default() -> Self {
         // Matches query_planning::plan::GraphForceAtlas2Params::default().
         Self {
-            max_iter: 500,
+            max_iterations: 500,
             outbound_attraction_distribution: false,
             lin_log_mode: false,
             prevent_overlapping: false,

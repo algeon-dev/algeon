@@ -36,8 +36,8 @@ use crate::exec::{
     cudf_query_error, cuvs_query_error,
     dense_relation::{
         DenseRelationInputs, RelationColumns, VECTOR_OPERATIONS, checked_output_rows, list_export_error,
-        matrix_bytes_for, pack_dense_relation_for, relation_dimension, relation_element_type_for, relation_input_for,
-        require_null_free_relation, size_overflow_for,
+        locate_non_finite_input, matrix_bytes_for, pack_dense_relation_for, relation_dimension,
+        relation_element_type_for, relation_input_for, require_null_free_relation, size_overflow_for,
     },
     invalid_node_reference,
 };
@@ -119,20 +119,17 @@ pub(in crate::exec) fn execute_vector_algorithm(
 ) -> Result<GpuDataFrame> {
     context.check_cancellation(EXECUTE_OPERATION)?;
     let inputs = DenseRelationInputs::new(&node.inputs, inputs);
-    for binding in node.spec.params.relation_bindings() {
-        require_null_free_relation(
-            &VECTOR_OPERATIONS,
-            inputs,
-            node_id,
-            node.spec.algorithm.as_str(),
-            RelationColumns {
-                role: VectorInputRole::for_vector_input(node, binding.input).as_str(),
-                input: binding.input,
-                row_id: &binding.row_id,
-                vector: &binding.vector,
-                label: None,
-            },
-        )?;
+    let relations = || {
+        node.spec.params.relation_bindings().map(|binding| RelationColumns {
+            role: VectorInputRole::for_vector_input(node, binding.input).as_str(),
+            input: binding.input,
+            row_id: &binding.row_id,
+            vector: &binding.vector,
+            label: None,
+        })
+    };
+    for relation in relations() {
+        require_null_free_relation(&VECTOR_OPERATIONS, inputs, node_id, node.spec.algorithm.as_str(), relation)?;
     }
     // Vector operators do not have an independent workspace estimate. Use
     // the context's allocation member for the boundary: the live member makes
@@ -195,6 +192,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
                     missing_neighbor: None,
                     build_and_search: |dataset: &ValidatedDeviceTensor<'_, f32>,
                                        queries: &ValidatedDeviceTensor<'_, f32>,
+                                       k,
                                        output_rows| {
                         run_knn_native(
                             context,
@@ -207,7 +205,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
                             output_rows,
                             || BruteForceIndex::build(&resources, dataset, distance_metric(params.metric)),
                             |index, neighbors, distances| {
-                                index.search_into(queries, params.k, neighbors, distances).map(|_| ())
+                                index.search_into(queries, k, neighbors, distances).map(|_| ())
                             },
                             "failed to execute exact kNN search",
                         )
@@ -236,6 +234,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
                 missing_neighbor: Some(i64::MAX),
                 build_and_search: |dataset: &ValidatedDeviceTensor<'_, Element>,
                                    queries: &ValidatedDeviceTensor<'_, Element>,
+                                   k,
                                    output_rows| {
                     let mut build = IvfFlatIndexParams::new(distance_metric(params.metric), params.n_lists);
                     build.kmeans_n_iters = params.kmeans_n_iters;
@@ -254,7 +253,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
                             index
                                 .search_into(
                                     queries,
-                                    params.k,
+                                    k,
                                     IvfFlatSearchParams { n_probes: params.n_probes },
                                     neighbors,
                                     distances,
@@ -288,6 +287,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
                 missing_neighbor: Some(i64::MAX),
                 build_and_search: |dataset: &ValidatedDeviceTensor<'_, Element>,
                                    queries: &ValidatedDeviceTensor<'_, Element>,
+                                   k,
                                    output_rows| {
                     let mut build = IvfPqIndexParams::new(distance_metric(params.metric), params.n_lists);
                     build.kmeans_n_iters = params.kmeans_n_iters;
@@ -312,7 +312,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
                             index
                                 .search_into(
                                     queries,
-                                    params.k,
+                                    k,
                                     IvfPqSearchParams { n_probes: params.n_probes },
                                     neighbors,
                                     distances,
@@ -346,6 +346,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
                 missing_neighbor: Some(i64::MAX),
                 build_and_search: |dataset: &ValidatedDeviceTensor<'_, Element>,
                                    queries: &ValidatedDeviceTensor<'_, Element>,
+                                   k,
                                    output_rows| {
                     let mut build = CagraIndexParams::new(distance_metric(params.metric));
                     build.graph_degree = params.graph_degree as usize;
@@ -376,7 +377,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
                         output_rows,
                         || CagraIndex::build(&resources, dataset, build),
                         |index, neighbors, distances| {
-                            index.search_into(queries, params.k, search, neighbors, distances).map(|_| ())
+                            index.search_into(queries, k, search, neighbors, distances).map(|_| ())
                         },
                         "failed to execute CAGRA kNN search",
                     )
@@ -426,7 +427,17 @@ pub(in crate::exec) fn execute_vector_algorithm(
             hook(context, &usage);
         }
     }
-    result
+    result.map_err(|error| {
+        locate_non_finite_input(
+            &VECTOR_OPERATIONS,
+            resources.runtime(),
+            inputs,
+            node_id,
+            node.spec.algorithm.as_str(),
+            relations(),
+            error,
+        )
+    })
 }
 
 pub(in crate::exec) fn validate_vector_algorithm_execution(node_id: NodeId, node: &VectorAlgorithmNode) -> Result<()> {
@@ -572,6 +583,7 @@ where
         &ValidatedDeviceTensor<'_, T>,
         &ValidatedDeviceTensor<'_, T>,
         usize,
+        usize,
     ) -> Result<(DeviceBuffer<i64>, DeviceBuffer<f32>)>,
 {
     let KnnExecutionOptions { dataset, queries, k, metric, algorithm, n_lists, missing_neighbor, build_and_search } =
@@ -595,16 +607,9 @@ where
         )
         .with_fact("k", params.k));
     }
-    if params.k > dataset_rows {
-        return Err(vector_input_error(
-            node_id,
-            algorithm,
-            "k_exceeds_dataset_rows",
-            "kNN k must not exceed the evaluated dataset row count",
-        )
-        .with_fact("k", params.k)
-        .with_fact("dataset_rows", dataset_rows));
-    }
+    // A query cannot have more neighbors than the dataset has rows, so a larger
+    // k requests one neighbor per dataset row. cuVS rejects k above the row count.
+    let params = KnnAssemblyParams { k: params.k.min(dataset_rows), ..params };
     if let Some(n_lists) = n_lists
         && n_lists as usize > dataset_rows
     {
@@ -735,7 +740,7 @@ where
                         .with_fact("dataset_dimension", dimension)
                         .with_fact("query_dimension", query_dimension));
                     }
-                    let (neighbors, distances) = build_and_search(dataset_tensor, query_tensor, output_rows)?;
+                    let (neighbors, distances) = build_and_search(dataset_tensor, query_tensor, params.k, output_rows)?;
 
                     let neighbors = Series::from_column(neighbors.into_column().map_err(|error| {
                         cuvs_query_error(EXECUTE_OPERATION, "failed to adopt kNN neighbor output", error)
@@ -1750,12 +1755,12 @@ fn native_kmeans_params(params: &VectorKMeansParams, node_id: NodeId) -> Result<
         .with_fact("n_clusters", params.n_clusters)
         .with_fact("maximum_clusters", i32::MAX)
     })?;
-    let max_iter = i32::try_from(params.max_iterations).map_err(|_| {
+    let max_iterations = i32::try_from(params.max_iterations).map_err(|_| {
         vector_input_error(
             node_id,
             VectorAlgorithm::KMeans,
             "max_iterations_exceeds_cuvs_i32",
-            "K-means max_iter exceeds the cuVS i32 range",
+            "K-means max_iterations exceeds the cuVS i32 range",
         )
         .with_fact("max_iterations", params.max_iterations)
         .with_fact("maximum_iterations", i32::MAX)
@@ -1776,13 +1781,13 @@ fn native_kmeans_params(params: &VectorKMeansParams, node_id: NodeId) -> Result<
         VectorKMeansInit::Relation => KMeansInit::Array,
     };
     let metric = match params.metric {
-        VectorKMeansMetric::L2Expanded => KMeansMetric::L2Expanded,
-        VectorKMeansMetric::L2SqrtExpanded => KMeansMetric::L2SqrtExpanded,
+        VectorKMeansMetric::SqEuclidean => KMeansMetric::L2Expanded,
+        VectorKMeansMetric::Euclidean => KMeansMetric::L2SqrtExpanded,
     };
     Ok(KMeansParams {
         n_clusters: usize::try_from(n_clusters).expect("checked nonnegative K-means clusters"),
-        max_iter,
-        tol: params.tolerance,
+        max_iterations,
+        tolerance: params.tolerance,
         n_init,
         init,
         metric,
@@ -1800,14 +1805,14 @@ fn native_pca_params(params: &VectorPcaParams, node_id: NodeId) -> Result<PcaPar
         .with_fact("n_components", params.n_components)
         .with_fact("maximum_components", i32::MAX)
     })?;
-    let iterations = i32::try_from(params.n_iterations).map_err(|_| {
+    let iterations = i32::try_from(params.max_iterations).map_err(|_| {
         vector_input_error(
             node_id,
             VectorAlgorithm::Pca,
             "iterations_exceed_cuvs_i32",
-            "PCA n_iterations exceeds the cuVS i32 range",
+            "PCA max_iterations exceeds the cuVS i32 range",
         )
-        .with_fact("n_iterations", params.n_iterations)
+        .with_fact("max_iterations", params.max_iterations)
         .with_fact("maximum_iterations", i32::MAX)
     })?;
     let tolerance = params.tolerance as f32;
@@ -1931,9 +1936,9 @@ fn vector_identity(
 
 fn distance_metric(metric: VectorDistanceMetric) -> DistanceMetric {
     match metric {
-        VectorDistanceMetric::L2Expanded => DistanceMetric::L2Expanded,
-        VectorDistanceMetric::L2SqrtExpanded => DistanceMetric::L2SqrtExpanded,
-        VectorDistanceMetric::CosineExpanded => DistanceMetric::CosineExpanded,
+        VectorDistanceMetric::SqEuclidean => DistanceMetric::L2Expanded,
+        VectorDistanceMetric::Euclidean => DistanceMetric::L2SqrtExpanded,
+        VectorDistanceMetric::Cosine => DistanceMetric::CosineExpanded,
         VectorDistanceMetric::InnerProduct => DistanceMetric::InnerProduct,
     }
 }

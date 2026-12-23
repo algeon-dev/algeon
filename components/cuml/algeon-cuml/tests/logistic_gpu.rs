@@ -28,7 +28,7 @@ fn logistic_regression_adopts_labels_from_another_runtime() {
     let local = runtime.series(&values).expect("local labels");
     let foreign = other_runtime.series(&values).expect("foreign labels");
     assert_ne!(local.placement().stream_debug, foreign.placement().stream_debug);
-    let params = LogisticRegressionParams { max_iter: 200, ..Default::default() };
+    let params = LogisticRegressionParams { max_iterations: 200, ..Default::default() };
     let copies_before = device_copy::device_to_device_copy_count_for_test();
     let (baseline, _) = LogisticRegressionModel::fit(&resources, &input, &local, params).expect("baseline fit");
     assert_eq!(device_copy::device_to_device_copy_count_for_test() - copies_before, 0);
@@ -64,7 +64,7 @@ fn logistic_regression_fit_and_predict_binary_and_multiclass() {
         &resources,
         &input,
         &binary,
-        LogisticRegressionParams { max_iter: 200, ..Default::default() },
+        LogisticRegressionParams { max_iterations: 200, ..Default::default() },
     )
     .expect("binary logistic fit");
     assert_eq!(model.n_classes(), 2);
@@ -83,7 +83,7 @@ fn logistic_regression_fit_and_predict_binary_and_multiclass() {
         &resources,
         &input,
         &multi,
-        LogisticRegressionParams { max_iter: 200, ..Default::default() },
+        LogisticRegressionParams { max_iterations: 200, ..Default::default() },
     )
     .expect("multiclass logistic fit");
     assert_eq!(multi_model.n_classes(), 3);
@@ -132,7 +132,7 @@ fn logistic_regression_fails_at_the_iteration_limit_unless_allowed() {
     let packed = packed.validate().expect("finite features");
     let input = DeviceMatrix::from_validated(&packed).expect("matrix view");
     let labels = runtime.series(&[0_i32, 0, 0, 0, 1, 1, 1, 1]).expect("labels");
-    let params = LogisticRegressionParams { max_iter: 1, ..Default::default() };
+    let params = LogisticRegressionParams { max_iterations: 1, ..Default::default() };
     let error = LogisticRegressionModel::fit(&resources, &input, &labels, params).err().expect("one iteration");
     assert_eq!(error.code(), ErrorCode::NonConvergence);
     let params = LogisticRegressionParams { fail_on_nonconvergence: false, ..params };
@@ -156,7 +156,7 @@ fn logistic_regression_probabilities_follow_the_decision_function() {
     let packed = packed.validate().expect("finite features");
     let input = DeviceMatrix::from_validated(&packed).expect("matrix view");
     assert_eq!(input.layout(), MatrixLayout::ColumnMajor);
-    let params = LogisticRegressionParams { max_iter: 500, ..Default::default() };
+    let params = LogisticRegressionParams { max_iterations: 500, ..Default::default() };
     let binary = [0_i32, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 1, 1, 1];
     let three = [0_i32, 0, 1, 0, 0, 1, 0, 1, 1, 2, 1, 2, 2, 1, 2];
 
@@ -222,7 +222,7 @@ fn logistic_regression_predicts_a_single_row() {
         &resources,
         &DeviceMatrix::from_validated(&training).unwrap(),
         &labels,
-        LogisticRegressionParams { max_iter: 200, ..Default::default() },
+        LogisticRegressionParams { max_iterations: 200, ..Default::default() },
     )
     .expect("fit");
     let single = pack(&[3.5]);
@@ -283,7 +283,7 @@ fn run_logistic_fit_for_debug_log_test() {
         &resources,
         &input,
         &labels,
-        LogisticRegressionParams { max_iter: 20, fail_on_nonconvergence: false, ..Default::default() },
+        LogisticRegressionParams { max_iterations: 20, fail_on_nonconvergence: false, ..Default::default() },
     )
     .expect("logistic fit");
 }

@@ -137,9 +137,9 @@ async fn cagra_sql_executes_with_admitted_pool_coverage() {
     let relations = "dataset => (SELECT * FROM cagra_vectors), \
                      queries => (SELECT * FROM cagra_vectors WHERE id = 7)";
     let exact =
-        format!("SELECT neighbor_id, distance FROM cuvs_brute_force_knn({relations}, k => 1, metric => 'l2_expanded')");
+        format!("SELECT neighbor_id, distance FROM cuvs_brute_force_knn({relations}, k => 1, metric => 'sqeuclidean')");
     let cagra = format!(
-        "SELECT neighbor_id, distance FROM cuvs_cagra({relations}, k => 1, metric => 'l2_expanded', \
+        "SELECT neighbor_id, distance FROM cuvs_cagra({relations}, k => 1, metric => 'sqeuclidean', \
          graph_degree => 16, intermediate_graph_degree => 32)"
     );
     let exact = collect(plan_sql(&ctx, &exact).await, ctx.task_ctx()).await.expect("exact oracle");
@@ -177,7 +177,7 @@ async fn int8_fixed_size_list_ivf_flat_matches_self_distance_oracle() {
     let sql = "SELECT neighbor_id, distance FROM cuvs_ivf_flat(\
         dataset => (SELECT id, vector FROM int8_vectors), \
         queries => (SELECT id, vector FROM int8_vectors WHERE id = 1), \
-        k => 1, metric => 'l2_expanded', n_lists => 1, n_probes => 1)";
+        k => 1, metric => 'sqeuclidean', n_lists => 1, n_probes => 1)";
     let batches = collect(plan_sql(&ctx, sql).await, ctx.task_ctx()).await.expect("Int8 list IVF-Flat");
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     assert_eq!(batches[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 1);
@@ -206,20 +206,20 @@ async fn uint8_wide_ivf_flat_and_float64_pairwise_kmeans_execute() {
     let unsigned = "SELECT neighbor_id, distance FROM cuvs_ivf_flat(\
         dataset => (SELECT id, d0, d1 FROM uint8_vectors), \
         queries => (SELECT id, d0, d1 FROM uint8_vectors WHERE id = 1), \
-        k => 1, metric => 'l2_expanded', n_lists => 1, n_probes => 1)";
+        k => 1, metric => 'sqeuclidean', n_lists => 1, n_probes => 1)";
     let batches = collect(plan_sql(&ctx, unsigned).await, ctx.task_ctx()).await.expect("UInt8 wide IVF-Flat");
     assert_eq!(batches[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 1);
     assert!(batches[0].column(1).as_any().downcast_ref::<Float32Array>().unwrap().value(0).abs() < 1e-4);
     let pairwise = "SELECT distance FROM cuvs_pairwise_distance(\
         x => (SELECT item_id AS id, CAST(d0 AS DOUBLE) AS d0, CAST(d1 AS DOUBLE) AS d1 FROM dataset_vectors WHERE item_id = 1), \
         y => (SELECT item_id AS id, CAST(d0 AS DOUBLE) AS d0, CAST(d1 AS DOUBLE) AS d1 FROM dataset_vectors WHERE item_id = 2), \
-        metric => 'l2_expanded')";
+        metric => 'sqeuclidean')";
     let batches = collect(plan_sql(&ctx, pairwise).await, ctx.task_ctx()).await.expect("Float64 pairwise");
     assert_eq!(batches[0].schema().field(0).data_type(), &DataType::Float64);
     assert!((batches[0].column(0).as_any().downcast_ref::<Float64Array>().unwrap().value(0) - 8.0).abs() < 1e-8);
     let kmeans = "SELECT id, cluster_id FROM cuvs_kmeans(\
         input => (SELECT item_id AS id, CAST(d0 AS DOUBLE) AS d0, CAST(d1 AS DOUBLE) AS d1 FROM dataset_vectors), \
-        n_clusters => 2)";
+        n_clusters => 2, metric => 'sqeuclidean')";
     let batches = collect(plan_sql(&ctx, kmeans).await, ctx.task_ctx()).await.expect("Float64 KMeans");
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
     assert_eq!(batches[0].schema().field(1).data_type(), &DataType::Int32);
@@ -232,11 +232,11 @@ async fn ivf_flat_sql_matches_exact_search_and_omits_missing_neighbors() {
     let exact = "SELECT query_id, neighbor_id, rank FROM cuvs_brute_force_knn(\
         dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
         queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-        k => 2, metric => 'l2_expanded') ORDER BY query_ordinal, rank";
+        k => 2, metric => 'sqeuclidean') ORDER BY query_ordinal, rank";
     let approximate = "SELECT query_id, neighbor_id, rank FROM cuvs_ivf_flat(\
         dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
         queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-        k => 2, metric => 'l2_expanded', n_lists => 2, n_probes => 2) ORDER BY query_ordinal, rank";
+        k => 2, metric => 'sqeuclidean', n_lists => 2, n_probes => 2) ORDER BY query_ordinal, rank";
     let exact = collect(plan_sql(&ctx, exact).await, ctx.task_ctx()).await.expect("exact oracle");
     let actual = collect(plan_sql(&ctx, approximate).await, ctx.task_ctx()).await.expect("IVF-Flat SQL");
     let exact = &exact[0];
@@ -248,7 +248,7 @@ async fn ivf_flat_sql_matches_exact_search_and_omits_missing_neighbors() {
     let partial = "SELECT query_ordinal, rank, neighbor_id FROM cuvs_ivf_flat(\
         dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
         queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-        k => 4, metric => 'l2_expanded', n_lists => 2, n_probes => 1) ORDER BY query_ordinal, rank";
+        k => 4, metric => 'sqeuclidean', n_lists => 2, n_probes => 1) ORDER BY query_ordinal, rank";
     let partial = collect(plan_sql(&ctx, partial).await, ctx.task_ctx()).await.expect("IVF-Flat sentinel omission");
     let rows: usize = partial.iter().map(RecordBatch::num_rows).sum();
     assert!((1..4).contains(&rows), "a single list has fewer than four of four dataset rows");
@@ -285,13 +285,13 @@ async fn ivf_pq_sql_executes_and_omits_missing_neighbors() {
     let sql = "SELECT query_id, neighbor_id, rank FROM cuvs_ivf_pq(\
         dataset => (SELECT item_id AS id, d0, d1 FROM ivf_pq_vectors), \
         queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-        k => 1, metric => 'l2_expanded', n_lists => 2, n_probes => 2, pq_dim => 2, pq_bits => 4)";
+        k => 1, metric => 'sqeuclidean', n_lists => 2, n_probes => 2, pq_dim => 2, pq_bits => 4)";
     let batches = collect(plan_sql(&ctx, sql).await, ctx.task_ctx()).await.expect("IVF-PQ SQL");
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let partial = "SELECT query_ordinal, rank, neighbor_id FROM cuvs_ivf_pq(\
         dataset => (SELECT item_id AS id, d0, d1 FROM ivf_pq_vectors), \
         queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-        k => 32, metric => 'l2_expanded', n_lists => 2, n_probes => 1, pq_dim => 2, pq_bits => 4)";
+        k => 32, metric => 'sqeuclidean', n_lists => 2, n_probes => 1, pq_dim => 2, pq_bits => 4)";
     let batches = collect(plan_sql(&ctx, partial).await, ctx.task_ctx()).await.expect("IVF-PQ sentinel omission");
     let returned = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
     assert!((1..32).contains(&returned), "one probed list has fewer than 32 dataset rows, got {returned}");
@@ -308,7 +308,7 @@ async fn ivf_pq_sql_executes_and_omits_missing_neighbors() {
     let undertrained = "SELECT neighbor_id FROM cuvs_ivf_pq(\
         dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
         queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-        k => 1, metric => 'l2_expanded', n_lists => 2, n_probes => 2, pq_dim => 2, pq_bits => 4)";
+        k => 1, metric => 'sqeuclidean', n_lists => 2, n_probes => 2, pq_dim => 2, pq_bits => 4)";
     let error = collect(plan_sql(&ctx, undertrained).await, ctx.task_ctx())
         .await
         .expect_err("IVF-PQ codebook training needs as many training rows as codebook entries");
@@ -325,7 +325,7 @@ async fn pairwise_and_top_k_sql_produce_ranked_device_results() {
         "SELECT x_id, y_id, distance FROM cuvs_pairwise_distance(\
              x => (SELECT item_id AS id, d0, d1 FROM dataset_vectors WHERE item_id = 1), \
              y => (SELECT item_id AS id, d0, d1 FROM dataset_vectors WHERE item_id = 2), \
-             metric => 'l2_expanded')",
+             metric => 'sqeuclidean')",
     )
     .await;
     let batches = collect(pairwise, ctx.task_ctx()).await.expect("pairwise SQL");
@@ -359,8 +359,8 @@ async fn pairwise_and_top_k_preserve_empty_schemas_and_order_ties_by_position() 
     let empty = wide_vector_batch(Arc::clone(&schema), "item_id", &[], &[], &[]);
     ctx.register_table("empty_vectors", Arc::new(MemTable::try_new(schema, vec![vec![empty]]).unwrap())).unwrap();
     for sql in [
-        "SELECT * FROM cuvs_pairwise_distance(x => (SELECT item_id AS id, d0, d1 FROM empty_vectors), y => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), metric => 'l2_expanded')",
-        "SELECT * FROM cuvs_pairwise_distance(x => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), y => (SELECT item_id AS id, d0, d1 FROM empty_vectors), metric => 'l2_expanded')",
+        "SELECT * FROM cuvs_pairwise_distance(x => (SELECT item_id AS id, d0, d1 FROM empty_vectors), y => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), metric => 'sqeuclidean')",
+        "SELECT * FROM cuvs_pairwise_distance(x => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), y => (SELECT item_id AS id, d0, d1 FROM empty_vectors), metric => 'sqeuclidean')",
         "SELECT * FROM cuvs_top_k(input => (SELECT item_id AS id, d0, d1 FROM empty_vectors), k => 1, select => 'min')",
     ] {
         let plan = plan_sql(&ctx, sql).await;
@@ -456,7 +456,7 @@ async fn nullable_typed_null_free_relations_match_the_non_null_results() {
             "SELECT query_id, neighbor_id, rank, distance FROM cuvs_brute_force_knn(\
                  dataset => ({dataset}), \
                  queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-                 k => {k}, metric => 'l2_expanded') ORDER BY query_ordinal, rank"
+                 k => {k}, metric => 'sqeuclidean') ORDER BY query_ordinal, rank"
         )
     };
     let non_null = "SELECT item_id AS id, d0, d1 FROM dataset_vectors";
@@ -526,10 +526,10 @@ async fn null_ids_features_and_list_values_fail_naming_the_function_role_and_col
             "SELECT * FROM {function}(\
                  dataset => ({relation}), \
                  queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-                 k => 1, metric => 'l2_expanded')"
+                 k => 1, metric => 'sqeuclidean')"
         );
         let error = collect(plan_sql(&ctx, &sql).await, ctx.task_ctx()).await.expect_err(&sql);
-        assert_null_input_error(&error, function, role, column, reason);
+        assert_rejected_input_error(&error, function, role, column, reason);
     }
     // PCA packs through the shared dense-relation path rather than the zero-copy tensor path.
     for (column, reason, relation) in [
@@ -547,7 +547,85 @@ async fn null_ids_features_and_list_values_fail_naming_the_function_role_and_col
     ] {
         let sql = format!("SELECT * FROM cuvs_pca(input => ({relation}), n_components => 1)");
         let error = collect(plan_sql(&ctx, &sql).await, ctx.task_ctx()).await.expect_err(&sql);
-        assert_null_input_error(&error, "cuvs_pca", "input", column, reason);
+        assert_rejected_input_error(&error, "cuvs_pca", "input", column, reason);
+    }
+    close_cuvs_test_backend(backend, ctx);
+}
+
+/// The filter leaves 36 rows, which only execution can count. Without `n_probes`
+/// the IVF functions probe both of their two lists.
+async fn knn_functions_return_every_row_of_a_dataset_smaller_than_k() {
+    let (backend, ctx) = cuvs_bounded_context();
+    register_tables(&ctx);
+    let rows = 40;
+    let schema = wide_vector_schema("id");
+    let ids = (0..rows).collect::<Vec<i64>>();
+    let d0 = ids.iter().map(|id| *id as f32 * 0.5).collect::<Vec<_>>();
+    let d1 = ids.iter().map(|id| (id % 7) as f32).collect::<Vec<_>>();
+    let batch = wide_vector_batch(Arc::clone(&schema), "id", &ids, &d0, &d1);
+    ctx.register_table("points", Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap())).unwrap();
+    for (function, options) in [
+        ("cuvs_brute_force_knn", ""),
+        ("cuvs_ivf_flat", ", n_lists => 2"),
+        ("cuvs_ivf_pq", ", n_lists => 2, pq_dim => 2, pq_bits => 4"),
+        ("cuvs_cagra", ", graph_degree => 8, intermediate_graph_degree => 16, build_algo => 'nn_descent'"),
+    ] {
+        let sql = format!(
+            "SELECT neighbor_id, rank FROM {function}(\
+                 dataset => (SELECT id, d0, d1 FROM points WHERE id < 36), \
+                 queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
+                 k => 60, metric => 'sqeuclidean'{options}) ORDER BY neighbor_id"
+        );
+        let batches = collect(plan_sql(&ctx, &sql).await, ctx.task_ctx())
+            .await
+            .unwrap_or_else(|error| panic!("{function}: {error}"));
+        let neighbors = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(neighbors, (0..36).collect::<Vec<_>>(), "{function}");
+    }
+    close_cuvs_test_backend(backend, ctx);
+}
+
+async fn non_finite_values_fail_naming_the_function_role_and_column() {
+    let (backend, ctx) = cuvs_bounded_context();
+    register_tables(&ctx);
+    let dataset = "SELECT item_id AS id, d0, d1 FROM dataset_vectors";
+    let queries = "SELECT query_id AS id, d0, d1 FROM query_vectors";
+    for (role, column, reason, dataset, queries) in [
+        (
+            "dataset",
+            "d1",
+            "non_finite_feature_value",
+            "SELECT item_id AS id, d0, CASE WHEN item_id = 2 THEN CAST('NaN' AS REAL) ELSE d1 END AS d1 \
+             FROM dataset_vectors",
+            queries,
+        ),
+        (
+            "queries",
+            "d0",
+            "non_finite_feature_value",
+            dataset,
+            "SELECT query_id AS id, CASE WHEN query_id = 99 THEN CAST('Infinity' AS REAL) ELSE d0 END AS d0, d1 \
+             FROM query_vectors",
+        ),
+        (
+            "queries",
+            "vector",
+            "non_finite_vector_value",
+            dataset,
+            "SELECT query_id AS id, \
+                 make_array(d0, CASE WHEN query_id = 99 THEN CAST('NaN' AS REAL) ELSE d1 END) AS vector \
+             FROM query_vectors",
+        ),
+    ] {
+        let sql = format!(
+            "SELECT * FROM cuvs_brute_force_knn(\
+                 dataset => ({dataset}), queries => ({queries}), k => 1, metric => 'sqeuclidean')"
+        );
+        let error = collect(plan_sql(&ctx, &sql).await, ctx.task_ctx()).await.expect_err(&sql);
+        assert_rejected_input_error(&error, "cuvs_brute_force_knn", role, column, reason);
     }
     close_cuvs_test_backend(backend, ctx);
 }
@@ -586,13 +664,13 @@ fn register_masked_tables(ctx: &SessionContext) {
     ctx.register_table("masked_list_vectors", Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap())).unwrap();
 }
 
-fn assert_null_input_error(error: &DataFusionError, function: &str, role: &str, column: &str, reason: &str) {
+fn assert_rejected_input_error(error: &DataFusionError, function: &str, role: &str, column: &str, reason: &str) {
     let typed = error.find_algeon_error().unwrap_or_else(|| panic!("typed error expected: {error:?}"));
     assert_eq!(typed.code(), ErrorCode::RapidsInvalidInput, "{error}");
     assert!(typed.message().contains(function), "{}", typed.message());
     assert_eq!(typed.fact_value("relation_role"), Some(role), "{error}");
     assert_eq!(typed.fact_value("reason"), Some(reason), "{error}");
-    let detail = typed.client_detail().expect("the null column travels as client detail");
+    let detail = typed.client_detail().expect("the rejected column travels as client detail");
     assert_eq!(detail.value("column"), Some(column), "{error}");
 }
 
@@ -651,7 +729,7 @@ async fn functions_only_executes_cugraph_through_cpu_join_into_cuvs_under_one_ad
              SELECT e.item_id, e.d0, e.d1 \
              FROM cugraph_force_atlas2(\
                  edges => (SELECT src, dst, weight FROM edges),\
-                 max_iter => 5, seed => 42\
+                 max_iterations => 5, seed => 42\
              ) AS g \
              JOIN dataset_vectors AS e ON e.item_id = g.vertex \
              WHERE g.x IS NOT NULL\
@@ -659,7 +737,7 @@ async fn functions_only_executes_cugraph_through_cpu_join_into_cuvs_under_one_ad
          SELECT * FROM cuvs_brute_force_knn(\
              dataset => (SELECT item_id AS id, d0, d1 FROM candidates), \
              queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-             k => 1, metric => 'l2_sqrt_expanded')",
+             k => 1, metric => 'euclidean')",
     );
 
     let plan = ctx
@@ -720,7 +798,7 @@ async fn assert_shared_cugraph_cte_lineage_to_two_cuvs_consumers(mode: GpuExecut
         "WITH graph_result AS (\
              SELECT vertex, x, y FROM cugraph_force_atlas2(\
                  edges => (SELECT src, dst, weight FROM edges),\
-                 max_iter => 5, seed => 42\
+                 max_iterations => 5, seed => 42\
              )\
          ), left_queries AS (\
              SELECT d.item_id AS query_id, d.d0, d.d1 \
@@ -734,12 +812,12 @@ async fn assert_shared_cugraph_cte_lineage_to_two_cuvs_consumers(mode: GpuExecut
              SELECT query_id, neighbor_id FROM cuvs_brute_force_knn(\
                  dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
                  queries => (SELECT query_id AS id, d0, d1 FROM left_queries), \
-                 k => 1, metric => 'l2_sqrt_expanded')\
+                 k => 1, metric => 'euclidean')\
          ), right_knn AS (\
              SELECT query_id, neighbor_id FROM cuvs_brute_force_knn(\
                  dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
                  queries => (SELECT query_id AS id, d0, d1 FROM right_queries), \
-                 k => 1, metric => 'l2_sqrt_expanded')\
+                 k => 1, metric => 'euclidean')\
          ) \
          SELECT query_id, neighbor_id FROM left_knn \
          UNION ALL \
@@ -778,7 +856,7 @@ async fn functions_only_executes_cuvs_through_cpu_limit_into_cuvs() {
              FROM cuvs_brute_force_knn(\
                  dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
                  queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-                 k => 1, metric => 'l2_sqrt_expanded') \
+                 k => 1, metric => 'euclidean') \
              LIMIT 1\
          ), second_queries AS (\
              SELECT d.item_id AS query_id, d.d0, d.d1 \
@@ -788,7 +866,7 @@ async fn functions_only_executes_cuvs_through_cpu_limit_into_cuvs() {
          SELECT * FROM cuvs_brute_force_knn(\
              dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
              queries => (SELECT query_id AS id, d0, d1 FROM second_queries), \
-             k => 1, metric => 'l2_sqrt_expanded')",
+             k => 1, metric => 'euclidean')",
     );
     let plan = ctx.sql(&sql).await.unwrap().create_physical_plan().await.unwrap();
     let rendered = displayable(plan.as_ref()).indent(false).to_string();
@@ -823,10 +901,10 @@ async fn functions_only_executes_two_gpu_branches_through_a_cpu_join_under_one_a
 
     let sql = "WITH left_layout AS (\
                    SELECT vertex, x FROM cugraph_force_atlas2(\
-                       edges => (SELECT src, dst, weight FROM edges), max_iter => 5, seed => 42)\
+                       edges => (SELECT src, dst, weight FROM edges), max_iterations => 5, seed => 42)\
                ), right_layout AS (\
                    SELECT vertex, y FROM cugraph_force_atlas2(\
-                       edges => (SELECT src, dst, weight FROM edges), max_iter => 5, seed => 43)\
+                       edges => (SELECT src, dst, weight FROM edges), max_iterations => 5, seed => 43)\
                ) \
                SELECT l.vertex, l.x, r.y \
                FROM left_layout l JOIN right_layout r ON l.vertex = r.vertex \
@@ -859,7 +937,7 @@ async fn functions_only_stream_drop_releases_admission_and_the_plan_can_run_agai
         "SELECT * FROM cuvs_brute_force_knn(\
              dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
              queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-             k => 1, metric => 'l2_sqrt_expanded')",
+             k => 1, metric => 'euclidean')",
     );
     let plan = ctx.sql(&sql).await.unwrap().create_physical_plan().await.unwrap();
 
@@ -934,7 +1012,7 @@ async fn cuvs_sql_executes_uniform_list_float32_vectors_with_bounded_memory() {
          FROM cuvs_brute_force_knn(\
              dataset => (SELECT item_id AS id, embedding AS vector FROM list_dataset_vectors), \
              queries => (SELECT query_id AS id, embedding AS vector FROM list_query_vectors), \
-             k => 1, metric => 'l2_expanded')",
+             k => 1, metric => 'sqeuclidean')",
     );
     let plan = ctx
         .sql(&sql)
@@ -995,7 +1073,7 @@ async fn cuvs_sql_executes_multi_partition_input_and_relational_operators_with_b
                  SELECT * FROM cuvs_brute_force_knn(\
                      dataset => (SELECT item_id AS id, d0, d1 FROM partitioned_dataset_vectors), \
                      queries => (SELECT query_id AS id, d0, d1 FROM partitioned_query_vectors), \
-                     k => 1, metric => 'l2_sqrt_expanded')\
+                     k => 1, metric => 'euclidean')\
                  WHERE rank = 1\
              ) AS knn \
              JOIN labels ON knn.neighbor_id = labels.item_id \
@@ -1078,7 +1156,7 @@ async fn cuvs_sql_executes_parquet_relations_with_bounded_memory() {
              FROM cuvs_brute_force_knn(\
                  dataset => (SELECT item_id AS id, d0, d1 FROM parquet_dataset_vectors), \
                  queries => (SELECT query_id AS id, d0, d1 FROM parquet_query_vectors), \
-                 k => 1, metric => 'l2_sqrt_expanded')",
+                 k => 1, metric => 'euclidean')",
     )
     .await;
     find_cuvs_exec(plan.as_ref()).expect("Parquet relation must plan a CuvsAlgoExec");
@@ -1173,6 +1251,20 @@ fn cuvs_sql_gpu_tests_cases_2() {
                 .build()
                 .expect("case runtime")
                 .block_on(nullable_typed_null_free_relations_match_the_non_null_results())
+        }),
+        ("knn_functions_return_every_row_of_a_dataset_smaller_than_k", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(knn_functions_return_every_row_of_a_dataset_smaller_than_k())
+        }),
+        ("non_finite_values_fail_naming_the_function_role_and_column", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(non_finite_values_fail_naming_the_function_role_and_column())
         }),
         ("null_ids_features_and_list_values_fail_naming_the_function_role_and_column", || {
             TestRuntimeBuilder::new_current_thread()
@@ -1295,7 +1387,7 @@ async fn cuvs_sql_executes_fixed_size_list_float32_parquet_relations_with_bounde
              FROM cuvs_brute_force_knn(\
                  dataset => (SELECT item_id AS id, embedding AS vector FROM fixed_parquet_dataset_vectors), \
                  queries => (SELECT query_id AS id, embedding AS vector FROM fixed_parquet_query_vectors), \
-                 k => 1, metric => 'l2_expanded')",
+                 k => 1, metric => 'sqeuclidean')",
     )
     .await;
     find_cuvs_exec(plan.as_ref()).expect("FixedSizeList<Float32> Parquet inputs must plan a CuvsAlgoExec");
@@ -1335,7 +1427,7 @@ async fn cuvs_kmeans_and_pca_execute_over_parquet_with_bounded_memory() {
         "SELECT id, cluster_id \
              FROM cuvs_kmeans(\
                  input => (SELECT item_id AS id, d0, d1 FROM parquet_vector_input), \
-                 n_clusters => 2, init => 'kmeans++') \
+                 n_clusters => 2, metric => 'sqeuclidean', init => 'kmeans++') \
              ORDER BY row_ordinal",
     )
     .await;
@@ -1392,7 +1484,7 @@ async fn composed_cuvs_attempt_seals_metrics_of_every_native_wrapper() {
             "SELECT id, cluster_id \
              FROM cuvs_kmeans(\
                  input => (SELECT item_id AS id, d0, d1 FROM sealed_vector_input WHERE item_id > 0), \
-                 n_clusters => 2, init => 'kmeans++')",
+                 n_clusters => 2, metric => 'sqeuclidean', init => 'kmeans++')",
         )
         .await
         .expect("plan composed cuVS K-means");
@@ -1429,7 +1521,7 @@ const KMEANS_JOIN_SQL: &str = "WITH centers AS (\
        SELECT id, CAST(SUM(d0) AS REAL) AS d0, CAST(SUM(d1) AS REAL) AS d1 FROM shared_points GROUP BY id), \
      assignments AS (\
        SELECT id, cluster_id FROM cuvs_kmeans(\
-         input => (SELECT id, d0, d1 FROM centers ORDER BY id), n_clusters => 2, init => 'kmeans++')) \
+         input => (SELECT id, d0, d1 FROM centers ORDER BY id), n_clusters => 2, metric => 'sqeuclidean', init => 'kmeans++')) \
      SELECT COUNT(*) AS members, SUM(c.d0) AS d0_total, SUM(c.d1) AS d1_total \
      FROM assignments a JOIN centers c ON c.id = a.id \
      GROUP BY a.cluster_id ORDER BY d0_total";
@@ -1442,7 +1534,7 @@ const NESTED_PERSONAS_SQL: &str = "WITH centers AS (\
        FROM shared_points GROUP BY id), \
      assignments AS (\
        SELECT id, cluster_id FROM cuvs_kmeans(\
-         input => (SELECT id, d0, d1 FROM centers ORDER BY id), n_clusters => 2, init => 'kmeans++')), \
+         input => (SELECT id, d0, d1 FROM centers ORDER BY id), n_clusters => 2, metric => 'sqeuclidean', init => 'kmeans++')), \
      personas AS (\
        SELECT a.cluster_id AS id, COUNT(*) AS members, SUM(c.n) AS rows, \
          CAST(AVG(c.d0) AS REAL) AS d0, CAST(AVG(c.d1) AS REAL) AS d1 \
@@ -1546,7 +1638,7 @@ async fn cte_aggregate_read_by_gpu_function_inputs_and_joins_is_computed_once() 
 /// Both references of the `km` CTE read one K-means call site.
 const KMEANS_SELF_JOIN_SQL: &str = "WITH km AS (\
        SELECT id, cluster_id FROM cuvs_kmeans(\
-         input => (SELECT id, d0, d1 FROM cluster_points), n_clusters => 2, max_iter => 5, init => 'random')) \
+         input => (SELECT id, d0, d1 FROM cluster_points), n_clusters => 2, metric => 'sqeuclidean', max_iterations => 5, init => 'random')) \
      SELECT COUNT(*) AS rows_joined, SUM(CASE WHEN a.cluster_id <> b.cluster_id THEN 1 ELSE 0 END) AS disagreeing \
      FROM km a JOIN km b ON a.id = b.id";
 
@@ -1554,9 +1646,9 @@ const KMEANS_SELF_JOIN_SQL: &str = "WITH km AS (\
 const KMEANS_TWO_CALLS_SQL: &str = "SELECT COUNT(*) AS rows_joined, \
        SUM(CASE WHEN a.cluster_id <> b.cluster_id THEN 1 ELSE 0 END) AS disagreeing \
      FROM cuvs_kmeans(\
-         input => (SELECT id, d0, d1 FROM cluster_points), n_clusters => 2, max_iter => 5, init => 'random') a \
+         input => (SELECT id, d0, d1 FROM cluster_points), n_clusters => 2, metric => 'sqeuclidean', max_iterations => 5, init => 'random') a \
      JOIN cuvs_kmeans(\
-         input => (SELECT id, d0, d1 FROM cluster_points), n_clusters => 2, max_iter => 5, init => 'random') b \
+         input => (SELECT id, d0, d1 FROM cluster_points), n_clusters => 2, metric => 'sqeuclidean', max_iterations => 5, init => 'random') b \
        ON a.id = b.id";
 
 /// Registers 64 points with unique ids, half at (0, 1) and half at (10, 11).

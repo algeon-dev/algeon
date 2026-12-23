@@ -268,7 +268,7 @@ views. It scans the 1,268,092,738 events, groups the item views by
 over the resulting {itemPageRank.vertices.toLocaleString('en-US')} vertices and
 {itemPageRank.normalizedDirectedEdges.toLocaleString('en-US')} directed edges.
 PageRank converges in {itemPageRank.iterations} iterations at the default
-`alpha => 0.85` and `epsilon => 1e-5`.
+`alpha => 0.85` and `tolerance => 1e-5`.
 
 ```sql
 SELECT vertex, value

@@ -37,14 +37,14 @@ pub(super) fn graph_algorithm_parameters(params: &GraphAlgorithmParams) -> Strin
     match params {
         GraphAlgorithmParams::PageRank(params) => {
             format!(
-                "alpha={},epsilon={},max_iterations={},fail_on_nonconvergence={}",
-                params.alpha, params.epsilon, params.max_iterations, params.fail_on_nonconvergence
+                "alpha={},tolerance={},max_iterations={},fail_on_nonconvergence={}",
+                params.alpha, params.tolerance, params.max_iterations, params.fail_on_nonconvergence
             )
         },
         GraphAlgorithmParams::PersonalizedPageRank(params) => format!(
-            "alpha={},epsilon={},max_iterations={},fail_on_nonconvergence={},personalization_input={},personalization_vertex_col={},personalization_value_col={}",
+            "alpha={},tolerance={},max_iterations={},fail_on_nonconvergence={},personalization_input={},personalization_vertex_col={},personalization_value_col={}",
             params.pagerank.alpha,
-            params.pagerank.epsilon,
+            params.pagerank.tolerance,
             params.pagerank.max_iterations,
             params.pagerank.fail_on_nonconvergence,
             params.personalization.input,
@@ -61,17 +61,17 @@ pub(super) fn graph_algorithm_parameters(params: &GraphAlgorithmParams) -> Strin
         },
         GraphAlgorithmParams::EigenvectorCentrality(params) => {
             format!(
-                "epsilon={},max_iterations={},fail_on_nonconvergence={}",
-                params.epsilon, params.max_iterations, params.fail_on_nonconvergence
+                "tolerance={},max_iterations={},fail_on_nonconvergence={}",
+                params.tolerance, params.max_iterations, params.fail_on_nonconvergence
             )
         },
         GraphAlgorithmParams::KatzCentrality(params) => format!(
-            "alpha={},beta={},epsilon={},max_iterations={},fail_on_nonconvergence={}",
-            params.alpha, params.beta, params.epsilon, params.max_iterations, params.fail_on_nonconvergence,
+            "alpha={},beta={},tolerance={},max_iterations={},fail_on_nonconvergence={}",
+            params.alpha, params.beta, params.tolerance, params.max_iterations, params.fail_on_nonconvergence,
         ),
         GraphAlgorithmParams::Hits(params) => format!(
-            "epsilon={},max_iterations={},fail_on_nonconvergence={},normalize={}",
-            params.epsilon, params.max_iterations, params.fail_on_nonconvergence, params.normalize,
+            "tolerance={},max_iterations={},fail_on_nonconvergence={},normalize={}",
+            params.tolerance, params.max_iterations, params.fail_on_nonconvergence, params.normalize,
         ),
         GraphAlgorithmParams::BetweennessCentrality(params) => format!(
             "seeds={},k={},normalized={},include_endpoints={},exact_vertex_threshold={}",
@@ -114,14 +114,14 @@ pub(super) fn graph_algorithm_parameters(params: &GraphAlgorithmParams) -> Strin
             params.min_weight, params.ensemble_size, params.max_level, params.threshold, params.resolution, params.seed,
         ),
         GraphAlgorithmParams::SpectralModularityMaximization(params) => format!(
-            "n_clusters={},n_eigenvectors={},evs_tolerance={},seed={}",
-            params.n_clusters, params.n_eigenvectors, params.evs_tolerance, params.seed,
+            "n_clusters={},n_eigenvectors={},tolerance={},seed={}",
+            params.n_clusters, params.n_eigenvectors, params.tolerance, params.seed,
         ),
         GraphAlgorithmParams::ForceAtlas2(params) => format!(
-            "max_iter={},outbound_attraction_distribution={},lin_log_mode={},prevent_overlapping={},\
+            "max_iterations={},outbound_attraction_distribution={},lin_log_mode={},prevent_overlapping={},\
              overlap_scaling_ratio={},edge_weight_influence={},jitter_tolerance={},barnes_hut_optimize={},\
              barnes_hut_theta={},scaling_ratio={},strong_gravity_mode={},gravity={},verbose={},seed={}",
-            params.max_iter,
+            params.max_iterations,
             params.outbound_attraction_distribution,
             params.lin_log_mode,
             params.prevent_overlapping,
@@ -268,7 +268,7 @@ pub(super) fn map_cugraph_error(
             Some(cugraph_message) => query_error.with_fact("cugraph_message", cugraph_message),
             None => query_error,
         };
-        let query_error = ["algorithm", "iterations", "max_iterations", "epsilon", "remedy"].into_iter().fold(
+        let query_error = ["algorithm", "iterations", "max_iterations", "tolerance", "remedy"].into_iter().fold(
             query_error,
             |query_error, key| match error.context_value(key) {
                 Some(value) => query_error.with_fact(key, value),
@@ -375,15 +375,15 @@ mod tests {
     #[test]
     fn cugraph_nonconvergence_mapping_preserves_actionable_facts() {
         for (algorithm, remedy) in [
-            ("eigenvector_centrality", "raise max_iterations or epsilon"),
+            ("eigenvector_centrality", "raise max_iterations or tolerance"),
             ("katz_centrality", "lower alpha (currently 0.5) below 1/lambda_max or raise max_iterations"),
-            ("hits", "raise max_iterations or epsilon"),
+            ("hits", "raise max_iterations or tolerance"),
         ] {
             let source = cugraph::Error::new(cugraph::ErrorKind::NonConvergence, algorithm)
                 .with_context("algorithm", algorithm)
                 .with_context("iterations", "200")
                 .with_context("max_iterations", "200")
-                .with_context("epsilon", "0.00000001")
+                .with_context("tolerance", "0.00000001")
                 .with_context("remedy", remedy);
 
             let error =
@@ -393,7 +393,7 @@ mod tests {
             assert_eq!(error.fact_value("algorithm"), Some(algorithm));
             assert_eq!(error.fact_value("iterations"), Some("200"));
             assert_eq!(error.fact_value("max_iterations"), Some("200"));
-            assert_eq!(error.fact_value("epsilon"), Some("0.00000001"));
+            assert_eq!(error.fact_value("tolerance"), Some("0.00000001"));
             assert_eq!(error.fact_value("remedy"), Some(remedy));
             assert_eq!(error.fact_value("cugraph_status"), Some("permanent"));
         }

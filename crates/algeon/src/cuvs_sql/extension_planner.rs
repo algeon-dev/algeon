@@ -11,7 +11,7 @@ use datafusion::{
 };
 
 use super::{CuvsAlgoExec, CuvsLogicalNode};
-use crate::session::planning_native_execution_config;
+use crate::{gpu_functions::require_bound_call, session::planning_native_execution_config};
 
 #[derive(Debug)]
 /// DataFusion physical extension planner for validated cuVS logical nodes.
@@ -30,6 +30,7 @@ impl ExtensionPlanner for CuvsExtensionPlanner {
         session: &dyn Session,
         planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        require_bound_call(node)?;
         let Some(node) = node.as_any().downcast_ref::<CuvsLogicalNode>() else {
             return Ok(None);
         };

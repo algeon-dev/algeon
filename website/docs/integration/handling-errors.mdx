@@ -516,17 +516,17 @@ and build side. Only the client message names the column.
 PageRank, personalized PageRank, eigenvector centrality, Katz centrality, HITS
 and logistic regression fail with `algorithm_did_not_converge` when they reach
 their iteration limit. Check `iterations`, `max_iterations` and, for the graph
-functions, `epsilon`.
+functions, `tolerance`.
 
 | Function | Change |
 | --- | --- |
-| PageRank, eigenvector centrality, HITS | Raise `max_iterations` or `epsilon`. |
+| PageRank, eigenvector centrality, HITS | Raise `max_iterations` or `tolerance`. |
 | Katz centrality | Lower `alpha` below the reciprocal of the largest adjacency eigenvalue. |
-| Logistic regression | Scale the features, or raise `max_iter`, `grad_tol` or `change_tol`. |
+| Logistic regression | Scale the features, or raise `max_iterations`, `tolerance` or `change_tolerance`. |
 
 To accept the last iterate, set `fail_on_nonconvergence => false`. Query stats
 then report `converged=false` for a graph function and the strategy label
-`qn_logistic:max_iter` or `qn_softmax:max_iter` for logistic regression.
+`qn_logistic:max_iterations` or `qn_softmax:max_iterations` for logistic regression.
 
 ### Strict unsupported rejection {/* #strict-unsupported-rejection */}
 

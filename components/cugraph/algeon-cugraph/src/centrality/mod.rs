@@ -23,7 +23,7 @@ use crate::{
 
 /// Typed failure of an iterative centrality that stopped at `max_iterations`.
 ///
-/// The `algorithm`, `iterations`, `max_iterations`, `epsilon`, and `remedy`
+/// The `algorithm`, `iterations`, `max_iterations`, `tolerance`, and `remedy`
 /// contexts are the facts a caller needs to change the call: `remedy` names
 /// the parameters that make this algorithm converge, then the option that
 /// accepts the last iterate.
@@ -31,7 +31,7 @@ fn non_convergence_error(
     algorithm: &'static str,
     iterations: usize,
     max_iterations: IterationCount,
-    epsilon: NonNegativeF64,
+    tolerance: NonNegativeF64,
     parameters: &str,
 ) -> Error {
     Error::new(ErrorKind::NonConvergence, algorithm)
@@ -39,7 +39,7 @@ fn non_convergence_error(
         .with_context("algorithm", algorithm)
         .with_context("iterations", iterations.to_string())
         .with_context("max_iterations", usize::from(max_iterations).to_string())
-        .with_context("epsilon", epsilon.get().to_string())
+        .with_context("tolerance", tolerance.get().to_string())
         .with_context(
             "remedy",
             format!("{parameters}, or set fail_on_nonconvergence to false to accept the last iterate"),

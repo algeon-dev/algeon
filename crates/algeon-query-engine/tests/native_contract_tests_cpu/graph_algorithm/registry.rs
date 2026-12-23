@@ -6,7 +6,7 @@ fn graph_algorithm_builder_records_ir_contracts_and_display_summary() {
         GraphAlgorithm::PageRank,
         GraphAlgorithmParams::PageRank(GraphPageRankParams {
             alpha: 0.7,
-            epsilon: 0.001,
+            tolerance: 0.001,
             max_iterations: 25,
             fail_on_nonconvergence: true,
         }),

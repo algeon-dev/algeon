@@ -25,7 +25,7 @@ WITH shoppers AS (
 ), assignments AS (
   SELECT id, cluster_id FROM cuvs_kmeans(
     input => (SELECT id, women, toys, kids, men, home, electronics, beauty, vintage, books, sports, other, handmade, garden, arts, pets, office, tools FROM shoppers ORDER BY id),
-    n_clusters => 10, n_init => 3, max_iter => 300)
+    n_clusters => 10, metric => 'sqeuclidean', n_init => 3, max_iterations => 300)
 ), personas AS (
   SELECT a.cluster_id AS id, COUNT(*) AS shoppers,
     AVG(CASE WHEN s.purchases > 0 THEN 1.0 ELSE 0.0 END) AS buyer_share,

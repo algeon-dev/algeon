@@ -33,8 +33,8 @@ pub(crate) fn validate_ml_algorithm_node(
     let (operation, integers, numbers, n_components) = match &ml.spec.params {
         MlAlgorithmParams::Tsvd(p) => (
             CumlOperation::Tsvd,
-            vec![("n_components", p.n_components as u64), ("n_iterations", p.n_iterations as u64)],
-            vec![("tol", p.tolerance)],
+            vec![("n_components", p.n_components as u64), ("max_iterations", p.max_iterations as u64)],
+            vec![("tolerance", p.tolerance)],
             Some(p.n_components),
         ),
         MlAlgorithmParams::Hdbscan(p) => (
@@ -75,15 +75,15 @@ pub(crate) fn validate_ml_algorithm_node(
         MlAlgorithmParams::LogisticRegression(p) => (
             CumlOperation::LogisticRegression,
             vec![
-                ("max_iter", p.max_iter as u64),
-                ("linesearch_max_iter", p.linesearch_max_iter as u64),
+                ("max_iterations", p.max_iterations as u64),
+                ("linesearch_max_iterations", p.linesearch_max_iterations as u64),
                 ("lbfgs_memory", p.lbfgs_memory as u64),
             ],
             vec![
                 ("penalty_l1", p.penalty_l1),
                 ("penalty_l2", p.penalty_l2),
-                ("grad_tol", p.grad_tol),
-                ("change_tol", p.change_tol),
+                ("tolerance", p.tolerance),
+                ("change_tolerance", p.change_tolerance),
             ],
             None,
         ),
@@ -95,7 +95,7 @@ pub(crate) fn validate_ml_algorithm_node(
                 ("n_neighbors", p.n_neighbors as u64),
                 ("n_epochs", p.n_epochs as u64),
                 ("negative_sample_rate", p.negative_sample_rate as u64),
-                ("random_state", p.random_state),
+                ("seed", p.seed),
             ],
             vec![
                 ("learning_rate", p.learning_rate),

@@ -6,7 +6,7 @@ WITH assignments AS (
       JOIN semantic_reviews_text r ON r.id = v.id
       WHERE r.category_l3 = 'Headphones & Earbuds'
       ORDER BY v.id),
-    n_clusters => 24, n_init => 5, max_iter => 100, tol => 0.0001)
+    n_clusters => 24, metric => 'sqeuclidean', n_init => 5, max_iterations => 100, tolerance => 0.0001)
 ), issues AS (
   SELECT r.product_id, a.cluster_id,
          SUM(CASE WHEN EXTRACT(YEAR FROM r.review_time) = 2021 THEN 1 ELSE 0 END) AS n2021,

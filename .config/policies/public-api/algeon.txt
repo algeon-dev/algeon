@@ -380,9 +380,9 @@ pub algeon::cugraph_sql::CugraphEdgeBetweennessCentralityParams::seeds: core::op
 impl core::default::Default for algeon::cugraph_sql::CugraphEdgeBetweennessCentralityParams
 pub fn algeon::cugraph_sql::CugraphEdgeBetweennessCentralityParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphEigenvectorCentralityParams
-pub algeon::cugraph_sql::CugraphEigenvectorCentralityParams::epsilon: f64
 pub algeon::cugraph_sql::CugraphEigenvectorCentralityParams::fail_on_nonconvergence: bool
 pub algeon::cugraph_sql::CugraphEigenvectorCentralityParams::max_iterations: u32
+pub algeon::cugraph_sql::CugraphEigenvectorCentralityParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphEigenvectorCentralityParams
 pub fn algeon::cugraph_sql::CugraphEigenvectorCentralityParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphForceAtlas2InitialPositionsTable
@@ -398,7 +398,7 @@ pub algeon::cugraph_sql::CugraphForceAtlas2Params::gravity: f64
 pub algeon::cugraph_sql::CugraphForceAtlas2Params::initial_positions: core::option::Option<algeon::cugraph_sql::CugraphForceAtlas2InitialPositionsTable>
 pub algeon::cugraph_sql::CugraphForceAtlas2Params::jitter_tolerance: f64
 pub algeon::cugraph_sql::CugraphForceAtlas2Params::lin_log_mode: bool
-pub algeon::cugraph_sql::CugraphForceAtlas2Params::max_iter: u32
+pub algeon::cugraph_sql::CugraphForceAtlas2Params::max_iterations: u32
 pub algeon::cugraph_sql::CugraphForceAtlas2Params::outbound_attraction_distribution: bool
 pub algeon::cugraph_sql::CugraphForceAtlas2Params::overlap_scaling_ratio: f64
 pub algeon::cugraph_sql::CugraphForceAtlas2Params::prevent_overlapping: bool
@@ -430,10 +430,10 @@ pub struct algeon::cugraph_sql::CugraphGraphPredicateTable
 impl algeon::cugraph_sql::CugraphGraphPredicateTable
 pub const fn algeon::cugraph_sql::CugraphGraphPredicateTable::new() -> Self
 pub struct algeon::cugraph_sql::CugraphHitsParams
-pub algeon::cugraph_sql::CugraphHitsParams::epsilon: f64
 pub algeon::cugraph_sql::CugraphHitsParams::fail_on_nonconvergence: bool
 pub algeon::cugraph_sql::CugraphHitsParams::max_iterations: u32
 pub algeon::cugraph_sql::CugraphHitsParams::normalize: bool
+pub algeon::cugraph_sql::CugraphHitsParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphHitsParams
 pub fn algeon::cugraph_sql::CugraphHitsParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphInDegreesAllParams
@@ -445,9 +445,9 @@ pub fn algeon::cugraph_sql::CugraphKCoreParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphKatzCentralityParams
 pub algeon::cugraph_sql::CugraphKatzCentralityParams::alpha: f64
 pub algeon::cugraph_sql::CugraphKatzCentralityParams::beta: f64
-pub algeon::cugraph_sql::CugraphKatzCentralityParams::epsilon: f64
 pub algeon::cugraph_sql::CugraphKatzCentralityParams::fail_on_nonconvergence: bool
 pub algeon::cugraph_sql::CugraphKatzCentralityParams::max_iterations: u32
+pub algeon::cugraph_sql::CugraphKatzCentralityParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphKatzCentralityParams
 pub fn algeon::cugraph_sql::CugraphKatzCentralityParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphLeidenParams
@@ -469,9 +469,9 @@ pub algeon::cugraph_sql::CugraphOperationDefinition::sql_function_name: &'static
 pub struct algeon::cugraph_sql::CugraphOutDegreesAllParams
 pub struct algeon::cugraph_sql::CugraphPageRankParams
 pub algeon::cugraph_sql::CugraphPageRankParams::alpha: f64
-pub algeon::cugraph_sql::CugraphPageRankParams::epsilon: f64
 pub algeon::cugraph_sql::CugraphPageRankParams::fail_on_nonconvergence: bool
 pub algeon::cugraph_sql::CugraphPageRankParams::max_iterations: u32
+pub algeon::cugraph_sql::CugraphPageRankParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphPageRankParams
 pub fn algeon::cugraph_sql::CugraphPageRankParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphPageRankPersonalizationTable
@@ -484,10 +484,10 @@ pub struct algeon::cugraph_sql::CugraphSccParams
 pub struct algeon::cugraph_sql::CugraphSimilarityParams
 pub algeon::cugraph_sql::CugraphSimilarityParams::vertex_pairs: algeon::cugraph_sql::CugraphVertexPairTable
 pub struct algeon::cugraph_sql::CugraphSpectralClusteringParams
-pub algeon::cugraph_sql::CugraphSpectralClusteringParams::evs_tolerance: f64
 pub algeon::cugraph_sql::CugraphSpectralClusteringParams::n_clusters: u32
 pub algeon::cugraph_sql::CugraphSpectralClusteringParams::n_eigenvectors: u32
 pub algeon::cugraph_sql::CugraphSpectralClusteringParams::seed: u64
+pub algeon::cugraph_sql::CugraphSpectralClusteringParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphSpectralClusteringParams
 pub fn algeon::cugraph_sql::CugraphSpectralClusteringParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphSqlConfig

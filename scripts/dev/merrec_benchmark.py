@@ -41,7 +41,7 @@ def generate(output, tastes, batches, ends, results):
         if batch < 1:
             raise ValueError("query batches must be positive")
         for algorithm, function, parameters in (
-            ("exact", "cuvs_brute_force_knn", "metric => 'l2_expanded'"),
+            ("exact", "cuvs_brute_force_knn", "metric => 'sqeuclidean'"),
             ("cagra", "cuvs_cagra", "graph_degree => 32, intermediate_graph_degree => 64, "
              "build_algo => 'nn_descent'"),
         ):
@@ -74,7 +74,7 @@ GROUP BY item_id, user_id"""
             write(f"pagerank_{name}_{phase}", f"""SELECT vertex, value
 FROM cugraph_pagerank(
   edges => ({relation}), directed => false,
-  alpha => 0.85, epsilon => 0.00001, max_iterations => 100
+  alpha => 0.85, tolerance => 0.00001, max_iterations => 100
 )
 WHERE vertex >= 0
 ORDER BY value DESC, vertex

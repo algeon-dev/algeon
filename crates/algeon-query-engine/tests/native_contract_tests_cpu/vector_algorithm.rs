@@ -16,9 +16,10 @@ use query_planning::{
     plan::{
         CuvsOperation, JoinKey, JoinOutputColumn, JoinSide, JoinSpec, JoinType, NodeId, PlanNode, ProjectionOutput,
         QueryPlan, QueryPlanBuilder, VectorAlgorithm, VectorAlgorithmParams, VectorAlgorithmSpec,
-        VectorBruteForceKnnParams, VectorDistanceMetric, VectorKMeansParams, VectorPcaParams, VectorRelationBinding,
-        VectorRowIdBinding, canonicalize_cuvs_options, vector_kmeans_output_schema, vector_knn_output_schema,
-        vector_pairwise_distance_output_schema, vector_pca_output_schema, vector_top_k_output_schema,
+        VectorBruteForceKnnParams, VectorDistanceMetric, VectorKMeansMetric, VectorKMeansParams, VectorPcaParams,
+        VectorRelationBinding, VectorRowIdBinding, canonicalize_cuvs_options, vector_kmeans_output_schema,
+        vector_knn_output_schema, vector_pairwise_distance_output_schema, vector_pca_output_schema,
+        vector_top_k_output_schema,
     },
     policy::PlanningPolicy,
     source::{GpuResidentSource, LocalParquetSource, SourceNode},
@@ -58,24 +59,40 @@ fn canonical_cuvs_registry_exposes_all_operations_and_exact_output_contracts() {
 
 #[test]
 fn canonical_cuvs_registry_validates_relation_binding_shape() {
-    let valid_columns = r#"{"input":{"id":"id","vector":{"columns":["x"]}},"n_clusters":1}"#;
+    let valid_columns = r#"{"input":{"id":"id","vector":{"columns":["x"]}},"n_clusters":1,"metric":"sqeuclidean"}"#;
     assert!(canonicalize_cuvs_options(CuvsOperation::KMeans, valid_columns).is_ok());
 
-    let valid_vector_column = r#"{"input":{"id":"id","vector":{"column":"embedding"}},"n_clusters":1}"#;
+    let valid_vector_column =
+        r#"{"input":{"id":"id","vector":{"column":"embedding"}},"n_clusters":1,"metric":"sqeuclidean"}"#;
     assert!(canonicalize_cuvs_options(CuvsOperation::KMeans, valid_vector_column).is_ok());
 
     let invalid_bindings = [
-        (r#"{"input":{},"n_clusters":1}"#, "missing_or_invalid_option"),
-        (r#"{"input":{"id":7,"vector":{"columns":["x"]}},"n_clusters":1}"#, "missing_or_invalid_option"),
-        (r#"{"input":{"id":"id","vector":{}},"n_clusters":1}"#, "invalid_vector_binding"),
-        (r#"{"input":{"id":"id","vector":{"columns":"x"}},"n_clusters":1}"#, "invalid_vector_binding"),
-        (r#"{"input":{"id":"id","vector":{"columns":[]}},"n_clusters":1}"#, "invalid_vector_binding"),
-        (r#"{"input":{"id":"id","vector":{"columns":["x","x"]}},"n_clusters":1}"#, "duplicate_vector_column"),
+        (r#"{"input":{},"n_clusters":1,"metric":"sqeuclidean"}"#, "missing_or_invalid_option"),
         (
-            r#"{"input":{"id":"id","vector":{"columns":["x"],"column":"embedding"}},"n_clusters":1}"#,
+            r#"{"input":{"id":7,"vector":{"columns":["x"]}},"n_clusters":1,"metric":"sqeuclidean"}"#,
+            "missing_or_invalid_option",
+        ),
+        (r#"{"input":{"id":"id","vector":{}},"n_clusters":1,"metric":"sqeuclidean"}"#, "invalid_vector_binding"),
+        (
+            r#"{"input":{"id":"id","vector":{"columns":"x"}},"n_clusters":1,"metric":"sqeuclidean"}"#,
             "invalid_vector_binding",
         ),
-        (r#"{"input":{"id":"id","vector":{"column":"embedding","extra":true}},"n_clusters":1}"#, "unknown_option"),
+        (
+            r#"{"input":{"id":"id","vector":{"columns":[]}},"n_clusters":1,"metric":"sqeuclidean"}"#,
+            "invalid_vector_binding",
+        ),
+        (
+            r#"{"input":{"id":"id","vector":{"columns":["x","x"]}},"n_clusters":1,"metric":"sqeuclidean"}"#,
+            "duplicate_vector_column",
+        ),
+        (
+            r#"{"input":{"id":"id","vector":{"columns":["x"],"column":"embedding"}},"n_clusters":1,"metric":"sqeuclidean"}"#,
+            "invalid_vector_binding",
+        ),
+        (
+            r#"{"input":{"id":"id","vector":{"column":"embedding","extra":true}},"n_clusters":1,"metric":"sqeuclidean"}"#,
+            "unknown_option",
+        ),
     ];
     for (raw, expected_code) in invalid_bindings {
         let error = canonicalize_cuvs_options(CuvsOperation::KMeans, raw)
@@ -360,8 +377,11 @@ fn direct_ir_enforces_registry_parameter_maxima_and_logical_id_roles() {
 
     let mut builder = QueryPlanBuilder::new();
     let input = builder.add_source(SourceNode::GpuResident(GpuResidentSource::new("input", relation_schema("id"))));
-    let mut kmeans =
-        VectorKMeansParams::new(VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x", "y"]), 1);
+    let mut kmeans = VectorKMeansParams::new(
+        VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x", "y"]),
+        1,
+        VectorKMeansMetric::SqEuclidean,
+    );
     kmeans.n_clusters = i32::MAX as usize + 1;
     let root = builder
         .add_vector_algorithm(
@@ -377,8 +397,11 @@ fn direct_ir_enforces_registry_parameter_maxima_and_logical_id_roles() {
 
     let mut builder = QueryPlanBuilder::new();
     let input = builder.add_source(SourceNode::GpuResident(GpuResidentSource::new("input", relation_schema("id"))));
-    let mut kmeans =
-        VectorKMeansParams::new(VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x", "y"]), 1);
+    let mut kmeans = VectorKMeansParams::new(
+        VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x", "y"]),
+        1,
+        VectorKMeansMetric::SqEuclidean,
+    );
     kmeans.max_iterations = i32::MAX as u32 + 1;
     let root = builder
         .add_vector_algorithm(
@@ -394,8 +417,11 @@ fn direct_ir_enforces_registry_parameter_maxima_and_logical_id_roles() {
 
     let mut builder = QueryPlanBuilder::new();
     let input = builder.add_source(SourceNode::GpuResident(GpuResidentSource::new("input", relation_schema("id"))));
-    let mut kmeans =
-        VectorKMeansParams::new(VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x", "y"]), 1);
+    let mut kmeans = VectorKMeansParams::new(
+        VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x", "y"]),
+        1,
+        VectorKMeansMetric::SqEuclidean,
+    );
     kmeans.n_init = i32::MAX as u32 + 1;
     let root = builder
         .add_vector_algorithm(
@@ -430,7 +456,7 @@ fn direct_ir_enforces_registry_parameter_maxima_and_logical_id_roles() {
     let mut builder = QueryPlanBuilder::new();
     let input = builder.add_source(SourceNode::GpuResident(GpuResidentSource::new("input", relation_schema("id"))));
     let mut pca = VectorPcaParams::new(VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x", "y"]), 1);
-    pca.n_iterations = i32::MAX as u32 + 1;
+    pca.max_iterations = i32::MAX as u32 + 1;
     let root = builder
         .add_vector_algorithm(
             vec![input],
@@ -467,9 +493,12 @@ fn relation_initialized_kmeans_accepts_row_index_only_for_initial_centroids() {
         "initial_centroids",
         relation_schema("unused_centroid_id"),
     )));
-    let params =
-        VectorKMeansParams::new(VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x", "y"]), 4)
-            .with_initial_centroids(VectorRelationBinding::new(1, VectorRowIdBinding::RowIndex, ["x", "y"]));
+    let params = VectorKMeansParams::new(
+        VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x", "y"]),
+        4,
+        VectorKMeansMetric::SqEuclidean,
+    )
+    .with_initial_centroids(VectorRelationBinding::new(1, VectorRowIdBinding::RowIndex, ["x", "y"]));
     let root = builder
         .add_vector_algorithm(
             vec![input, centroids],
@@ -758,7 +787,7 @@ fn knn_spec() -> VectorAlgorithmSpec {
             VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x", "y"]),
             VectorRelationBinding::new(1, VectorRowIdBinding::column("query_id"), ["x", "y"]),
             3,
-            VectorDistanceMetric::L2Expanded,
+            VectorDistanceMetric::SqEuclidean,
         )),
         vector_knn_output_schema(DataType::Int64, DataType::Int64),
     )
@@ -771,9 +800,12 @@ fn kmeans_plan_with_initial_centroids() -> QueryPlan {
         "initial_centroids",
         relation_schema("centroid_id"),
     )));
-    let params =
-        VectorKMeansParams::new(VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x", "y"]), 2)
-            .with_initial_centroids(VectorRelationBinding::new(1, VectorRowIdBinding::RowIndex, ["x", "y"]));
+    let params = VectorKMeansParams::new(
+        VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x", "y"]),
+        2,
+        VectorKMeansMetric::SqEuclidean,
+    )
+    .with_initial_centroids(VectorRelationBinding::new(1, VectorRowIdBinding::RowIndex, ["x", "y"]));
     let root = builder
         .add_vector_algorithm(
             vec![input, centroids],

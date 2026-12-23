@@ -650,12 +650,12 @@ stable_hash_fields! {
     GraphAlgorithmSpec { algorithm, edge_columns, graph_options, edge_normalize_inserted, params, output_schema }
     GraphEdgeColumnBindings { source, destination, weight, edge_id }
     GraphConstructionOptions { directed, renumber, policy, duplicate_edges, distinct_edge_pairs }
-    GraphPageRankParams { alpha, epsilon, max_iterations, fail_on_nonconvergence }
+    GraphPageRankParams { alpha, tolerance, max_iterations, fail_on_nonconvergence }
     GraphPersonalizedPageRankParams { pagerank, personalization }
     GraphPageRankPersonalizationInput { input, vertex, value }
-    GraphEigenvectorCentralityParams { epsilon, max_iterations, fail_on_nonconvergence }
-    GraphKatzCentralityParams { alpha, beta, epsilon, max_iterations, fail_on_nonconvergence }
-    GraphHitsParams { epsilon, max_iterations, fail_on_nonconvergence, normalize }
+    GraphEigenvectorCentralityParams { tolerance, max_iterations, fail_on_nonconvergence }
+    GraphKatzCentralityParams { alpha, beta, tolerance, max_iterations, fail_on_nonconvergence }
+    GraphHitsParams { tolerance, max_iterations, fail_on_nonconvergence, normalize }
     GraphBetweennessCentralityParams { seeds, k, normalized, include_endpoints, exact_vertex_threshold }
     GraphEdgeBetweennessCentralityParams { seeds, k, normalized, exact_vertex_threshold }
     GraphLouvainParams { max_level, threshold, resolution }
@@ -663,9 +663,9 @@ stable_hash_fields! {
     GraphSccParams {}
     GraphLeidenParams { max_level, resolution, seed }
     GraphEcgParams { min_weight, ensemble_size, max_level, threshold, resolution, seed }
-    GraphSpectralClusteringParams { n_clusters, n_eigenvectors, evs_tolerance, seed }
+    GraphSpectralClusteringParams { n_clusters, n_eigenvectors, tolerance, seed }
     GraphForceAtlas2Params {
-        max_iter,
+        max_iterations,
         outbound_attraction_distribution,
         lin_log_mode,
         prevent_overlapping,
@@ -898,7 +898,7 @@ stable_hash_fields! {
     }
     VectorKMeansParams { input, n_clusters, max_iterations, tolerance, n_init, init, initial_centroids, metric }
     VectorPairwiseDistanceParams { x, y, metric }
-    VectorPcaParams { input, n_components, whiten, solver, tolerance, n_iterations, flip_signs_based_on_u }
+    VectorPcaParams { input, n_components, whiten, solver, tolerance, max_iterations, flip_signs_based_on_u }
     VectorTopKParams { input, k, select_min }
 }
 
@@ -977,22 +977,22 @@ stable_hash_fields! {
         repulsion_strength,
         negative_sample_rate,
         init,
-        random_state,
+        seed,
     }
-    MlTsvdParams { input, n_components, solver, tolerance, n_iterations }
+    MlTsvdParams { input, n_components, solver, tolerance, max_iterations }
     MlForestPredictParams { input, model }
     MlLogisticRegressionParams {
         training,
         predict,
         penalty_l1,
         penalty_l2,
-        max_iter,
-        linesearch_max_iter,
+        max_iterations,
+        linesearch_max_iterations,
         lbfgs_memory,
         fit_intercept,
         penalty_normalized,
-        grad_tol,
-        change_tol,
+        tolerance,
+        change_tolerance,
         fail_on_nonconvergence,
     }
     MlRandomForestParams {

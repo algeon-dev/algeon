@@ -153,7 +153,7 @@ claim, using its own result file.
 Each generated graph uses `item_view` events from May 1 up to an exclusive
 calendar endpoint. It sums repeat `(item_id, user_id)` interactions into
 Float64 weights and maps users to `-(user_id + 1)`. PageRank uses an undirected
-graph, damping `0.85`, epsilon `1e-5` and at most 100 iterations.
+graph, damping `0.85`, tolerance `1e-5` and at most 100 iterations.
 
 Run each `prepare_item_user_*.sql` once without a suffix or repeat argument.
 Use the generator's `--results-dir` for that invocation; registration names

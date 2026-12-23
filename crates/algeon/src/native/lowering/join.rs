@@ -798,7 +798,10 @@ fn normalized_input_is_scalar_single_row(input: &NormalizedNativeInput<'_>) -> b
         NormalizedNativeInput::Aggregate(aggregate) => aggregate.aggregate.group_expr().expr().is_empty(),
         NormalizedNativeInput::GpuResidentSource(_) => false,
         NormalizedNativeInput::LiteralSource(source) => {
-            matches!(source, NormalizedNativeLiteralSource::PlaceholderRow(_))
+            matches!(
+                source,
+                NormalizedNativeLiteralSource::PlaceholderRow(_) | NormalizedNativeLiteralSource::ListLiteralRow(_)
+            )
         },
         NormalizedNativeInput::Source(_)
         | NormalizedNativeInput::Filter(_)

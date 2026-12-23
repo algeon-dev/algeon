@@ -1,12 +1,12 @@
 {
  "license": "CC-BY-NC-4.0; derived from the MerRec dataset, Copyright Mercari, Inc.; see LICENSE-MERREC.md in this directory",
  "name": "merrec-agent-session",
- "recorded_at_utc": "2026-11-05T03:38:02Z",
- "method": "Statements written in order by an AI agent (Claude, in Claude Code) on 2026-10-12 against a freshly started MerRec scale server over Arrow Flight SQL, each written after reading the previous response, following the GPU UDTF discovery guide. On 2026-11-05 the same statements were replayed in the same order against a freshly started server built from commit 6932478ae, with both source Parquet files in the operating-system page cache; elapsed times, query ids, execution details and rows are from that replay. Result rows of steps 1, 3 and 5 and the step 4 candidate rows are identical to the 2026-10-12 session; the step 4 summary row counts one more GPU fragment than that session, and step 2 returns the descriptor in its current shape. The probes were sent after the session to record the planning-time errors for two wrong column names.",
+ "recorded_at_utc": "2026-12-22T22:31:36Z",
+ "method": "Statements written in order by an AI agent (Claude, in Claude Code) on 2026-10-12 against a freshly started MerRec scale server over Arrow Flight SQL, each written after reading the previous response, following the GPU UDTF discovery guide. On 2026-12-22 the same statements were replayed in the same order against a freshly started server built from commit acae774e5 plus the change that records this capture, with both source Parquet files in the operating-system page cache; elapsed times, query ids, execution details and rows are from that replay. Result rows of steps 1, 3 and 5 and the step 4 candidate rows are identical to the 2026-10-12 session; the step 4 summary row counts one more GPU fragment than that session, and step 2 returns the descriptor in its current shape. The probes were sent after the session to record the planning-time errors for two wrong column names.",
  "server": {
   "config": "fixture/demo/merrec/scripts/scale/server.toml",
   "execution_mode": "native_required",
-  "binary_sha256": "1000e59ac31bfc690f4dfb5b62359effd3d43bf476b923807b313c547cd7db5b"
+  "binary_sha256": "954b291ad0dbd1a0e46acc2950eb03ac77bb43f54c879b74162e1384f5c59442"
  },
  "dataset": "MerRec, 1,268,092,738 events, May through October 2023",
  "steps": [
@@ -15,12 +15,12 @@
    "intent": "Which graph functions can rank brands around a seed?",
    "sql": "SELECT function_name, summary\nFROM gpu_list_functions()\nWHERE provider = 'cugraph' AND (function_name LIKE '%pagerank%' OR function_name LIKE '%jaccard%')\nORDER BY function_name",
    "status": "ok",
-   "elapsed_s": 0.0038002990040695295,
+   "elapsed_s": 0.005152427009306848,
    "source_cache_resident_before": {
     "items.parquet": 1.0,
     "events.parquet": 1.0
    },
-   "query_id": "2c43ce39-d28e-40ab-9823-a893206bcb3a",
+   "query_id": "c2f365c0-6e2b-40ac-aa51-ac60bf946269",
    "rows": [
     {
      "function_name": "cugraph_jaccard",
@@ -41,15 +41,15 @@
    "intent": "What does personalized PageRank take, and what does it return?",
    "sql": "SELECT signature, relation_roles_json, result_schemas_json\nFROM gpu_describe_function('cugraph_personalized_pagerank')",
    "status": "ok",
-   "elapsed_s": 0.003210681999917142,
+   "elapsed_s": 0.0031640570377931,
    "source_cache_resident_before": {
     "items.parquet": 1.0,
     "events.parquet": 1.0
    },
-   "query_id": "b5d29fcc-47db-4485-a880-4523407e77f1",
+   "query_id": "859eba24-0f62-4e6a-9510-24bced5501b2",
    "rows": [
     {
-     "signature": "cugraph_personalized_pagerank(edges => (relation subquery), directed => value, renumber => value, construction_policy => value, personalization => (relation subquery), alpha => value, epsilon => value, max_iterations => value)",
+     "signature": "cugraph_personalized_pagerank(edges => (relation subquery), directed => value, renumber => value, construction_policy => value, duplicate_edges => value, personalization => (relation subquery), alpha => value, tolerance => value, max_iterations => value, fail_on_nonconvergence => value)",
      "relation_roles_json": "[{\"name\":\"edges\",\"required\":true,\"description\":\"edge relation with canonical src and dst columns, plus optional weight and edge_id columns\",\"fields\":[{\"name\":\"src\",\"required\":true,\"type\":\"vertex_id\",\"data_types\":[\"Int32\",\"Int64\",\"Utf8\",\"LargeUtf8\",\"Utf8View\"],\"description\":\"source vertex identifier\"},{\"name\":\"dst\",\"required\":true,\"type\":\"vertex_id\",\"data_types\":[\"Int32\",\"Int64\",\"Utf8\",\"LargeUtf8\",\"Utf8View\"],\"description\":\"destination vertex identifier\"},{\"name\":\"weight\",\"required\":false,\"type\":\"numeric\",\"data_types\":[\"Float32\",\"Float64\"],\"description\":\"optional edge weight\"},{\"name\":\"edge_id\",\"required\":false,\"type\":\"integer_edge_id\",\"data_types\":[\"Int32\",\"Int64\"],\"description\":\"optional edge identifier\"}],\"vertex_id_contract\":{\"numeric_endpoint_types\":[\"Int32\",\"Int64\"],\"mapped_numeric_endpoint_types\":[],\"logical_string_endpoint_types\":[\"Utf8\",\"LargeUtf8\",\"Utf8View\"],\"logical_string_output_type\":\"Utf8\",\"native_logical_mapping_type\":\"Int64\",\"edge_id_supported_for_logical_string\":false,\"call_specific_authority\":\"gpu_validate_call\"}},{\"name\":\"personalization\",\"required\":true,\"description\":\"personalization relation with vertex and numeric value columns\",\"fields\":[{\"name\":\"vertex\",\"required\":true,\"type\":\"vertex_id\",\"data_types\":[\"Int32\",\"Int64\",\"Utf8\",\"LargeUtf8\",\"Utf8View\"],\"description\":\"personalization vertex identifier\"},{\"name\":\"value\",\"required\":true,\"type\":\"numeric\",\"data_types\":[\"Float32\",\"Float64\"],\"description\":\"personalization value\"}]}]",
      "result_schemas_json": "{\"default_schema\":\"default\",\"schemas\":{\"default\":{\"fields\":[{\"name\":\"vertex\",\"data_type\":\"Int64|Utf8\",\"nullable\":false},{\"name\":\"value\",\"data_type\":\"Float64\",\"nullable\":false}]}},\"call_specific_authority\":\"gpu_validate_call\",\"note\":\"Generic registry schemas; run gpu_validate_call for the concrete table-specific output schema.\",\"field_descriptions\":[{\"name\":\"vertex\",\"description\":\"Vertex receiving the PageRank score.\"},{\"name\":\"value\",\"description\":\"PageRank score for the vertex.\"}]}"
     }
@@ -60,12 +60,12 @@
    "intent": "Which vertex is Barbie? Look up the brand id to seed from",
    "sql": "SELECT brand_id, COUNT(*) AS items\nFROM merrec_items\nWHERE brand_name = 'Barbie'\nGROUP BY brand_id\nORDER BY items DESC",
    "status": "ok",
-   "elapsed_s": 0.4958393009947031,
+   "elapsed_s": 0.9198882570490241,
    "source_cache_resident_before": {
     "items.parquet": 1.0,
     "events.parquet": 1.0
    },
-   "query_id": "0f6eff37-026b-4633-a5c4-c3c0c8f16915",
+   "query_id": "493d0a3d-0e50-4335-9a69-cee7d3cf25f5",
    "rows": [
     {
      "brand_id": 2595,
@@ -78,12 +78,12 @@
    "intent": "Before spending GPU time: will the whole query run on the GPU?",
    "sql": "EXPLAIN GPU\nWITH likes AS (\n  SELECT DISTINCT -(e.user_id + 1) AS src, CAST(i.brand_id AS BIGINT) AS dst,\n         e.event_time >= TIMESTAMP '2023-07-01 00:00:00' AS after_release\n  FROM merrec_events e JOIN merrec_items i ON i.item_id = e.item_id\n  WHERE e.event_type = 'item_like' AND i.brand_id <> 0\n    AND e.event_time >= TIMESTAMP '2023-05-01 00:00:00'\n    AND e.event_time < TIMESTAMP '2023-09-01 00:00:00'\n), lift_before AS (\n  SELECT p.vertex, p.value / r.value AS lift\n  FROM cugraph_personalized_pagerank(\n    edges => (SELECT src, dst FROM likes WHERE NOT after_release),\n    personalization => (SELECT 2595 AS vertex, 1.0 AS value),\n    directed => false) p\n  JOIN cugraph_pagerank(\n    edges => (SELECT src, dst FROM likes WHERE NOT after_release), directed => false) r\n    ON r.vertex = p.vertex\n), lift_after AS (\n  SELECT p.vertex, p.value / r.value AS lift\n  FROM cugraph_personalized_pagerank(\n    edges => (SELECT src, dst FROM likes WHERE after_release),\n    personalization => (SELECT 2595 AS vertex, 1.0 AS value),\n    directed => false) p\n  JOIN cugraph_pagerank(\n    edges => (SELECT src, dst FROM likes WHERE after_release), directed => false) r\n    ON r.vertex = p.vertex\n), fans AS (\n  SELECT dst AS brand_id,\n         SUM(CASE WHEN after_release THEN 0 ELSE 1 END) AS fans_before,\n         SUM(CASE WHEN after_release THEN 1 ELSE 0 END) AS fans_after\n  FROM likes GROUP BY dst\n), brands AS (\n  SELECT CAST(brand_id AS BIGINT) AS brand_id, MIN(brand_name) AS brand_name\n  FROM merrec_items WHERE brand_id <> 0 GROUP BY brand_id\n)\nSELECT b.brand_name, f.fans_before, f.fans_after,\n       lb.lift AS lift_before, la.lift AS lift_after, la.lift / lb.lift AS lift_change\nFROM lift_after la\nJOIN lift_before lb ON lb.vertex = la.vertex\nJOIN fans f ON f.brand_id = la.vertex\nJOIN brands b ON b.brand_id = la.vertex\nWHERE la.vertex > 0 AND la.vertex <> 2595\n  AND f.fans_before >= 1000 AND f.fans_after >= 1000\nORDER BY lift_change DESC, b.brand_name\nLIMIT 25",
    "status": "ok",
-   "elapsed_s": 0.10176385600061622,
+   "elapsed_s": 0.1459759429562837,
    "source_cache_resident_before": {
     "items.parquet": 1.0,
     "events.parquet": 1.0
    },
-   "query_id": "919299ce-29fd-4f1e-acae-a26e7c38cfc3",
+   "query_id": "ec1b355a-c1a8-4fd9-bace-9e5993962979",
    "summary": {
     "gpu_path": "native",
     "gpu_fragments": 16,
@@ -126,17 +126,17 @@
    "intent": "Run it: which brands moved toward Barbie's audience after the July release?",
    "sql": "WITH likes AS (\n  SELECT DISTINCT -(e.user_id + 1) AS src, CAST(i.brand_id AS BIGINT) AS dst,\n         e.event_time >= TIMESTAMP '2023-07-01 00:00:00' AS after_release\n  FROM merrec_events e JOIN merrec_items i ON i.item_id = e.item_id\n  WHERE e.event_type = 'item_like' AND i.brand_id <> 0\n    AND e.event_time >= TIMESTAMP '2023-05-01 00:00:00'\n    AND e.event_time < TIMESTAMP '2023-09-01 00:00:00'\n), lift_before AS (\n  SELECT p.vertex, p.value / r.value AS lift\n  FROM cugraph_personalized_pagerank(\n    edges => (SELECT src, dst FROM likes WHERE NOT after_release),\n    personalization => (SELECT 2595 AS vertex, 1.0 AS value),\n    directed => false) p\n  JOIN cugraph_pagerank(\n    edges => (SELECT src, dst FROM likes WHERE NOT after_release), directed => false) r\n    ON r.vertex = p.vertex\n), lift_after AS (\n  SELECT p.vertex, p.value / r.value AS lift\n  FROM cugraph_personalized_pagerank(\n    edges => (SELECT src, dst FROM likes WHERE after_release),\n    personalization => (SELECT 2595 AS vertex, 1.0 AS value),\n    directed => false) p\n  JOIN cugraph_pagerank(\n    edges => (SELECT src, dst FROM likes WHERE after_release), directed => false) r\n    ON r.vertex = p.vertex\n), fans AS (\n  SELECT dst AS brand_id,\n         SUM(CASE WHEN after_release THEN 0 ELSE 1 END) AS fans_before,\n         SUM(CASE WHEN after_release THEN 1 ELSE 0 END) AS fans_after\n  FROM likes GROUP BY dst\n), brands AS (\n  SELECT CAST(brand_id AS BIGINT) AS brand_id, MIN(brand_name) AS brand_name\n  FROM merrec_items WHERE brand_id <> 0 GROUP BY brand_id\n)\nSELECT b.brand_name, f.fans_before, f.fans_after,\n       lb.lift AS lift_before, la.lift AS lift_after, la.lift / lb.lift AS lift_change\nFROM lift_after la\nJOIN lift_before lb ON lb.vertex = la.vertex\nJOIN fans f ON f.brand_id = la.vertex\nJOIN brands b ON b.brand_id = la.vertex\nWHERE la.vertex > 0 AND la.vertex <> 2595\n  AND f.fans_before >= 1000 AND f.fans_after >= 1000\nORDER BY lift_change DESC, b.brand_name\nLIMIT 25;",
    "status": "ok",
-   "elapsed_s": 2.080654632001824,
+   "elapsed_s": 1.4537072980310768,
    "source_cache_resident_before": {
     "items.parquet": 1.0,
     "events.parquet": 1.0
    },
-   "query_id": "4776f684-af20-4421-8a7e-4cb3102e5b08",
+   "query_id": "2ca41e87-9627-4f51-aaaf-09d3a5419af6",
    "execution": {
     "post_native_execution_path": "native",
     "native_plan_fragment_count": "12",
     "host_datafusion_boundary_count": "0",
-    "peak_gib": 29.6
+    "peak_gib": 33.8
    },
    "rows": [
     {
@@ -347,14 +347,14 @@
    "label": "personalization columns named after the source table",
    "sql": "SELECT vertex, value\nFROM cugraph_personalized_pagerank(\n  edges => (SELECT DISTINCT -(e.user_id + 1) AS src, CAST(i.brand_id AS BIGINT) AS dst\n            FROM merrec_events e JOIN merrec_items i ON i.item_id = e.item_id\n            WHERE e.event_type = 'item_like' AND i.brand_id <> 0\n              AND e.event_time >= TIMESTAMP '2023-07-01 00:00:00' AND e.event_time < TIMESTAMP '2023-09-01 00:00:00'),\n  personalization => (SELECT 2595 AS brand_id, 1.0 AS weight),\n  directed => false)\nORDER BY value DESC LIMIT 5",
    "status": "error",
-   "elapsed_s": 0.0016468589965370484,
+   "elapsed_s": 0.0019752170192077756,
    "error": "Flight returned invalid argument error, with message: cuGraph side-input child is missing canonical column 'vertex'"
   },
   {
    "label": "output column named by guess",
    "sql": "SELECT vertex, score\nFROM cugraph_personalized_pagerank(\n  edges => (SELECT DISTINCT -(e.user_id + 1) AS src, CAST(i.brand_id AS BIGINT) AS dst\n            FROM merrec_events e JOIN merrec_items i ON i.item_id = e.item_id\n            WHERE e.event_type = 'item_like' AND i.brand_id <> 0\n              AND e.event_time >= TIMESTAMP '2023-07-01 00:00:00' AND e.event_time < TIMESTAMP '2023-09-01 00:00:00'),\n  personalization => (SELECT 2595 AS vertex, 1.0 AS value),\n  directed => false)\nORDER BY score DESC LIMIT 5",
    "status": "error",
-   "elapsed_s": 0.0017268919982598163,
+   "elapsed_s": 0.0019077940378338099,
    "error": "Flight returned invalid argument error, with message: No field named score. Valid fields are vertex, value."
   }
  ]

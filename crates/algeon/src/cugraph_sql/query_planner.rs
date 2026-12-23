@@ -19,6 +19,7 @@ use super::{
     planning::{literal_bfs_source_plan, validate_edge_source_schema},
 };
 use super::{CugraphLogicalNode, GpuIslandHostBoundaryConfig};
+use crate::gpu_functions::require_bound_call;
 #[cfg(feature = "cugraph")]
 use crate::{
     planner::native::InputPlanningSink,
@@ -48,6 +49,7 @@ impl ExtensionPlanner for CugraphExtensionPlanner {
         session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        require_bound_call(node)?;
         let Some(node) = node.as_any().downcast_ref::<CugraphLogicalNode>() else {
             return Ok(None);
         };

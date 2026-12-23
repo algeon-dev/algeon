@@ -45,8 +45,8 @@ impl KMeansMetric {
 #[derive(Debug, Clone)]
 pub struct KMeansParams {
     pub n_clusters: usize,
-    pub max_iter: i32,
-    pub tol: f64,
+    pub max_iterations: i32,
+    pub tolerance: f64,
     pub n_init: i32,
     pub init: KMeansInit,
     pub metric: KMeansMetric,
@@ -56,8 +56,8 @@ impl KMeansParams {
     pub fn new(n_clusters: usize) -> Self {
         Self {
             n_clusters,
-            max_iter: 100,
-            tol: 1e-4,
+            max_iterations: 100,
+            tolerance: 1e-4,
             n_init: 1,
             init: KMeansInit::KMeansPlusPlus,
             metric: KMeansMetric::L2Expanded,
@@ -99,8 +99,8 @@ fn create_params(params: &KMeansParams, operation: &'static str) -> Result<Param
         (*native).metric = params.metric.raw();
         (*native).n_clusters = params.n_clusters as i32;
         (*native).init = params.init.raw();
-        (*native).max_iter = params.max_iter;
-        (*native).tol = params.tol;
+        (*native).max_iter = params.max_iterations;
+        (*native).tol = params.tolerance;
         (*native).n_init = params.n_init;
         (*native).hierarchical = false;
         (*native).device_buffer_samples = 0;
@@ -221,7 +221,7 @@ impl<T: KMeansElement> KMeansModel<T> {
         if !inertia.is_finite() || inertia < 0.0 {
             return Err(invalid_state(operation, "native KMeans fit returned non-finite or negative inertia"));
         }
-        if n_iter < 0 || n_iter > params.max_iter {
+        if n_iter < 0 || n_iter > params.max_iterations {
             return Err(invalid_state(
                 operation,
                 format!("native KMeans fit returned invalid iteration count {n_iter}"),
@@ -308,14 +308,14 @@ fn validate_params(params: &KMeansParams, operation: &'static str) -> Result<()>
     if params.n_clusters > i32::MAX as usize {
         return Err(invalid_input(operation, "n_clusters exceeds the cuVS i32 parameter range"));
     }
-    if params.max_iter <= 0 {
-        return Err(invalid_input(operation, "max_iter must be greater than zero"));
+    if params.max_iterations <= 0 {
+        return Err(invalid_input(operation, "max_iterations must be greater than zero"));
     }
     if params.n_init <= 0 {
         return Err(invalid_input(operation, "n_init must be greater than zero"));
     }
-    if !params.tol.is_finite() || params.tol < 0.0 {
-        return Err(invalid_input(operation, "tol must be finite and non-negative"));
+    if !params.tolerance.is_finite() || params.tolerance < 0.0 {
+        return Err(invalid_input(operation, "tolerance must be finite and non-negative"));
     }
     Ok(())
 }

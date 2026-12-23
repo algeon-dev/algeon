@@ -129,7 +129,7 @@ pub struct MlUmapParams {
     /// Initial coordinate construction method.
     pub init: MlUmapInit,
     /// Seed passed to embedding initialization.
-    pub random_state: u64,
+    pub seed: u64,
 }
 
 impl MlUmapParams {
@@ -156,10 +156,7 @@ impl MlUmapParams {
             repulsion_strength: number("repulsion_strength"),
             negative_sample_rate: integer("negative_sample_rate"),
             init: MlUmapInit::Spectral,
-            random_state: descriptor
-                .option("random_state")
-                .and_then(|entry| entry.kind.default_u64())
-                .expect("UMAP seed default"),
+            seed: descriptor.option("seed").and_then(|entry| entry.kind.default_u64()).expect("UMAP seed default"),
         }
     }
 }

@@ -77,7 +77,7 @@ async fn bounded_flight_sql_lists_and_executes_all_cuvs_operations() {
          FROM cuvs_brute_force_knn(\
              dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
              queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-             k => 1, metric => 'l2_expanded') \
+             k => 1, metric => 'sqeuclidean') \
          ORDER BY query_ordinal, rank",
     )
     .await;
@@ -88,7 +88,7 @@ async fn bounded_flight_sql_lists_and_executes_all_cuvs_operations() {
         "SELECT query_id, neighbor_id, rank FROM cuvs_ivf_flat(\
              dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
              queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-             k => 1, metric => 'l2_expanded', n_lists => 2, n_probes => 2) \
+             k => 1, metric => 'sqeuclidean', n_lists => 2, n_probes => 2) \
          ORDER BY query_ordinal, rank",
     )
     .await;
@@ -99,7 +99,7 @@ async fn bounded_flight_sql_lists_and_executes_all_cuvs_operations() {
         "SELECT query_id, neighbor_id, rank FROM cuvs_ivf_pq(\
              dataset => (SELECT item_id AS id, d0, d1 FROM ivf_pq_vectors), \
              queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-             k => 1, metric => 'l2_expanded', n_lists => 2, n_probes => 2, pq_dim => 2, pq_bits => 4) \
+             k => 1, metric => 'sqeuclidean', n_lists => 2, n_probes => 2, pq_dim => 2, pq_bits => 4) \
          ORDER BY query_ordinal, rank",
     )
     .await;
@@ -110,7 +110,7 @@ async fn bounded_flight_sql_lists_and_executes_all_cuvs_operations() {
         "SELECT x_id, y_id, distance FROM cuvs_pairwise_distance(\
              x => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
              y => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-             metric => 'l2_expanded') ORDER BY x_ordinal, y_ordinal",
+             metric => 'sqeuclidean') ORDER BY x_ordinal, y_ordinal",
     )
     .await;
     assert_nonempty(&pairwise);
@@ -129,7 +129,7 @@ async fn bounded_flight_sql_lists_and_executes_all_cuvs_operations() {
         "SELECT id, cluster_id \
          FROM cuvs_kmeans(\
              input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
-             n_clusters => 2, init => 'kmeans++') \
+             n_clusters => 2, metric => 'sqeuclidean', init => 'kmeans++') \
          ORDER BY row_ordinal",
     )
     .await;
@@ -152,11 +152,18 @@ async fn bounded_flight_sql_lists_and_executes_all_cuvs_operations() {
          FROM cuvs_kmeans(\
              input => (SELECT item_id AS id, \
                  CASE WHEN item_id = 2 THEN CAST('NaN' AS REAL) ELSE d0 END AS d0, d1 FROM dataset_vectors), \
-             n_clusters => 2)",
+             n_clusters => 2, metric => 'sqeuclidean')",
     )
     .await;
-    for reason in ["validation_reason=non_finite_vector_value", "non_finite_count=1", "; replace or reject"] {
-        assert!(status.message().contains(reason), "{status:?}");
+    for expected in [
+        "cuvs_kmeans",
+        "relation_role=input",
+        "(column 'd0')",
+        "reason=non_finite_feature_value",
+        "non_finite_count=1",
+        "replace the values",
+    ] {
+        assert!(status.message().contains(expected), "{expected}: {status:?}");
     }
 
     // Schema nullability is not part of the input contract: nullable-typed
@@ -168,7 +175,7 @@ async fn bounded_flight_sql_lists_and_executes_all_cuvs_operations() {
          FROM cuvs_kmeans(\
              input => (SELECT CASE WHEN item_id < 0 THEN NULL ELSE item_id END AS id, \
                  CASE WHEN item_id < 0 THEN NULL ELSE d0 END AS d0, d1 FROM dataset_vectors), \
-             n_clusters => 2, init => 'kmeans++')",
+             n_clusters => 2, metric => 'sqeuclidean', init => 'kmeans++')",
     )
     .await;
     assert_nonempty(&nullable);
@@ -178,7 +185,7 @@ async fn bounded_flight_sql_lists_and_executes_all_cuvs_operations() {
          FROM cuvs_kmeans(\
              input => (SELECT item_id AS id, \
                  CASE WHEN item_id = 2 THEN NULL ELSE d0 END AS d0, d1 FROM dataset_vectors), \
-             n_clusters => 2)",
+             n_clusters => 2, metric => 'sqeuclidean')",
     )
     .await;
     assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");

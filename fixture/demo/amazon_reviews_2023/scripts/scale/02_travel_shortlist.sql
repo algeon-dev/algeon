@@ -21,7 +21,7 @@ SELECT n.rank, p.product_id, p.title, p.price,
 FROM cuvs_brute_force_knn(
   dataset => (SELECT id, vector FROM eligible),
   queries => (SELECT id, vector FROM intent_queries WHERE id = 0),
-  k => 10, metric => 'l2_expanded') n
+  k => 10, metric => 'sqeuclidean') n
 JOIN products p ON p.product_id = n.neighbor_id
 JOIN review_history h ON h.product_id = p.product_id
 ORDER BY n.rank;

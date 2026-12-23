@@ -131,9 +131,9 @@ const KNN_RELATIONS: &[CuvsRelationRole] = &[CuvsRelationRole::Dataset, CuvsRela
 const INPUT_RELATION: &[CuvsRelationRole] = &[CuvsRelationRole::Input];
 const PAIRWISE_RELATIONS: &[CuvsRelationRole] = &[CuvsRelationRole::X, CuvsRelationRole::Y];
 const TOP_K_SELECTIONS: &[&str] = &["min", "max"];
-const KNN_METRICS: &[&str] = &["l2_expanded", "l2_sqrt_expanded", "cosine", "inner_product"];
-const KMEANS_METRICS: &[&str] = &["l2_expanded", "l2_sqrt_expanded"];
-const IVF_PQ_INTEGER_METRICS: &[&str] = &["l2_expanded", "l2_sqrt_expanded", "inner_product"];
+const KNN_METRICS: &[&str] = &["sqeuclidean", "euclidean", "cosine", "inner_product"];
+const KMEANS_METRICS: &[&str] = &["sqeuclidean", "euclidean"];
+const IVF_PQ_INTEGER_METRICS: &[&str] = &["sqeuclidean", "euclidean", "inner_product"];
 const BRUTE_FORCE_SUPPORT: &[CuvsVectorElementSupport] =
     &[CuvsVectorElementSupport { element: VectorElementType::Float32, metrics: KNN_METRICS }];
 const IVF_SUPPORT: &[CuvsVectorElementSupport] = &[
@@ -179,16 +179,16 @@ const KNN_OPTIONS: &[GpuOptionDefinition] = &[
         name: "k",
         required: true,
         kind: GpuOptionKind::Integer { minimum: 1, maximum: u32::MAX as u64, default: None },
-        description: "Number of neighbors returned for each evaluated query row.",
+        description: "Neighbors returned for each evaluated query row. When the evaluated dataset has fewer rows, every dataset row can be returned and the result holds at most that many rows for each query.",
     },
     GpuOptionDefinition {
         name: "metric",
         required: true,
         kind: GpuOptionKind::Enum { values: KNN_METRICS, default: None },
-        description: "Distance or score metric. Distance metrics rank lower values first; inner product ranks higher values first.",
+        description: "Distance or score metric. Distance metrics rank lower values first; inner_product ranks higher values first.",
     },
 ];
-const CAGRA_METRICS: &[&str] = &["l2_expanded", "inner_product", "cosine"];
+const CAGRA_METRICS: &[&str] = &["sqeuclidean", "inner_product", "cosine"];
 const CAGRA_BUILD_ALGOS: &[&str] = &["ivf_pq", "nn_descent"];
 const CAGRA_SEARCH_ALGOS: &[&str] = &["auto", "single_cta", "multi_cta", "multi_kernel"];
 const CAGRA_OPTIONS: &[GpuOptionDefinition] = &[
@@ -197,9 +197,9 @@ const CAGRA_OPTIONS: &[GpuOptionDefinition] = &[
     KNN_OPTIONS[2],
     GpuOptionDefinition {
         name: "metric",
-        required: false,
-        kind: GpuOptionKind::Enum { values: CAGRA_METRICS, default: Some("l2_expanded") },
-        description: "Distance or score metric; native default l2_expanded. inner_product ranks higher scores first.",
+        required: true,
+        kind: GpuOptionKind::Enum { values: CAGRA_METRICS, default: None },
+        description: "Distance or score metric. Distance metrics rank lower values first; inner_product ranks higher values first.",
     },
     GpuOptionDefinition {
         name: "graph_degree",
@@ -248,12 +248,7 @@ const IVF_FLAT_OPTIONS: &[GpuOptionDefinition] = &[
     KNN_OPTIONS[0],
     KNN_OPTIONS[1],
     KNN_OPTIONS[2],
-    GpuOptionDefinition {
-        name: "metric",
-        required: false,
-        kind: GpuOptionKind::Enum { values: KNN_METRICS, default: Some("l2_expanded") },
-        description: "Distance or score metric; native default l2_expanded. Distance metrics rank lower values first; inner product ranks higher values first.",
-    },
+    KNN_OPTIONS[3],
     GpuOptionDefinition {
         name: "n_lists",
         required: true,
@@ -263,8 +258,8 @@ const IVF_FLAT_OPTIONS: &[GpuOptionDefinition] = &[
     GpuOptionDefinition {
         name: "n_probes",
         required: false,
-        kind: GpuOptionKind::Integer { minimum: 1, maximum: u32::MAX as u64, default: Some(20) },
-        description: "Lists probed per query; native default 20, and must not exceed n_lists.",
+        kind: GpuOptionKind::Integer { minimum: 1, maximum: u32::MAX as u64, default: None },
+        description: "Lists probed per query; must not exceed n_lists. Without it, the smaller of 20 and n_lists.",
     },
     GpuOptionDefinition {
         name: "kmeans_n_iters",
@@ -364,18 +359,18 @@ const KMEANS_OPTIONS: &[GpuOptionDefinition] = &[
     },
     GpuOptionDefinition {
         name: "metric",
-        required: false,
-        kind: GpuOptionKind::Enum { values: KMEANS_METRICS, default: Some("l2_expanded") },
-        description: "L2 distance form used while fitting and assigning the current input relation.",
+        required: true,
+        kind: GpuOptionKind::Enum { values: KMEANS_METRICS, default: None },
+        description: "Distance form used while fitting and assigning the current input relation.",
     },
     GpuOptionDefinition {
-        name: "max_iter",
+        name: "max_iterations",
         required: false,
         kind: GpuOptionKind::Integer { minimum: 1, maximum: i32::MAX as u64, default: Some(100) },
         description: "Maximum fitting iterations for this invocation.",
     },
     GpuOptionDefinition {
-        name: "tol",
+        name: "tolerance",
         required: false,
         kind: GpuOptionKind::NonnegativeNumber { default: 0.0001 },
         description: "Non-negative convergence tolerance used by the fitted model.",
@@ -399,7 +394,7 @@ const PCA_OPTIONS: &[GpuOptionDefinition] = &[
         name: "n_components",
         required: true,
         kind: GpuOptionKind::Integer { minimum: 1, maximum: i32::MAX as u64, default: None },
-        description: "Number of principal-component columns emitted as pc_0 through pc_<n_components - 1>.",
+        description: "Number of principal-component columns emitted as pc_0 through pc_<n_components - 1>. It decides the result columns, so it must be a literal.",
     },
     GpuOptionDefinition {
         name: "whiten",
@@ -414,13 +409,13 @@ const PCA_OPTIONS: &[GpuOptionDefinition] = &[
         description: "Covariance eigensolver used for this fit-transform call.",
     },
     GpuOptionDefinition {
-        name: "tol",
+        name: "tolerance",
         required: false,
         kind: GpuOptionKind::NonnegativeNumber { default: 0.0 },
         description: "Non-negative eigensolver tolerance.",
     },
     GpuOptionDefinition {
-        name: "n_iterations",
+        name: "max_iterations",
         required: false,
         kind: GpuOptionKind::Integer { minimum: 1, maximum: i32::MAX as u64, default: Some(15) },
         description: "Maximum eigensolver iterations for this invocation.",
@@ -661,11 +656,11 @@ FROM cuvs_brute_force_knn(
   dataset => (SELECT id, d0, d1 FROM dataset_vectors),
   queries => (SELECT id, d0, d1 FROM query_vectors),
   k => 8,
-  metric => 'l2_expanded'
+  metric => 'sqeuclidean'
 );"#,
         limitations: &[
             "Builds an exact query-local index over the evaluated dataset relation; it does not persist an ANN index or replace a vector database.",
-            "The evaluated dataset must be non-empty and k must not exceed its row count. An empty query relation may return an empty result with the stable schema.",
+            "The evaluated dataset must be non-empty. A dataset with fewer than k rows returns one row per dataset row for each query. An empty query relation may return an empty result with the stable schema.",
             "Dataset and query vector dimensions must match after both relation children are evaluated.",
             "Distances repeat between runs; neighbors that tie at the k-th distance can differ, because candidate merge order is not fixed.",
         ],
@@ -686,7 +681,7 @@ FROM cuvs_ivf_flat(
   dataset => (SELECT id, d0, d1 FROM dataset_vectors),
   queries => (SELECT id, d0, d1 FROM query_vectors),
   k => 8,
-  metric => 'l2_expanded',
+  metric => 'sqeuclidean',
   n_lists => 16,
   n_probes => 16
 )
@@ -694,7 +689,7 @@ ORDER BY query_ordinal, rank;"#,
         limitations: &[
             "Builds and frees its index during each query execution; executions never share an index.",
             "Results are approximate unless all lists are probed. Fewer than k neighbors may be returned for a query; missing (query, rank) rows are omitted and valid ranks remain contiguous.",
-            "The evaluated dataset must be non-empty, k and n_lists must not exceed its row count, and n_probes must not exceed n_lists.",
+            "The evaluated dataset must be non-empty, n_lists must not exceed its row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
             "Dataset and query dimensions and element types must match. Cosine requires at least two dimensions.",
             "Neighbors and distances can differ slightly between runs, because index construction accumulates k-means centroid sums with floating-point atomics; there is no seed option.",
         ],
@@ -715,7 +710,7 @@ FROM cuvs_ivf_pq(
   dataset => (SELECT id, d0, d1 FROM dataset_vectors),
   queries => (SELECT id, d0, d1 FROM query_vectors),
   k => 8,
-  metric => 'l2_expanded',
+  metric => 'sqeuclidean',
   n_lists => 16,
   n_probes => 16,
   pq_dim => 2
@@ -724,7 +719,7 @@ ORDER BY query_ordinal, rank;"#,
         limitations: &[
             "Builds and frees its index during each query execution; executions never share an index.",
             "Product quantization is lossy even when all lists are probed. Missing neighbors are omitted and valid ranks remain contiguous.",
-            "The dataset must be non-empty; k and n_lists must not exceed its row count, and n_probes must not exceed n_lists.",
+            "The dataset must be non-empty; n_lists must not exceed its row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
             "Dataset and query dimensions and element types must match. Cosine requires at least two dimensions. Nonzero pq_dim * pq_bits must be divisible by 8; dimensions are padded when needed.",
             "Each codebook has 2^pq_bits entries and needs at least as many training vectors. per_subspace needs 2^pq_bits k-means training rows (about dataset rows times kmeans_trainset_fraction, and at least n_lists); the default pq_bits 8 needs 256. per_cluster needs 2^pq_bits / pq_dim training rows, rounded up, in every non-empty list.",
             "Neighbors and distances can differ slightly between runs, because index training accumulates k-means centroid sums with floating-point atomics; there is no seed option.",
@@ -746,7 +741,7 @@ FROM cuvs_cagra(
   dataset => (SELECT id, d0, d1 FROM dataset_vectors),
   queries => (SELECT id, d0, d1 FROM query_vectors),
   k => 8,
-  metric => 'l2_expanded',
+  metric => 'sqeuclidean',
   graph_degree => 32,
   intermediate_graph_degree => 64
 )
@@ -754,7 +749,7 @@ ORDER BY query_ordinal, rank;"#,
         limitations: &[
             "Builds and frees its graph and padded dataset during each query execution; executions never share an index.",
             "Approximate search may return fewer than k neighbors; missing (query, rank) rows are omitted and valid ranks remain contiguous.",
-            "The dataset must be non-empty, k and intermediate_graph_degree must be less than or equal to its row count, and graph_degree must be less than intermediate_graph_degree.",
+            "The dataset must be non-empty, intermediate_graph_degree must be less than its row count, and graph_degree must be less than intermediate_graph_degree. k above the dataset row count searches for one neighbor per dataset row.",
             "k must not exceed itopk_size. single_cta requires itopk_size no greater than 1024. cosine cannot use nn_descent.",
             "build_algo ivf_pq needs at least 256 dataset rows up to 32 dimensions and 16 rows above 32 dimensions; nn_descent has no such minimum.",
             "Dataset and query dimensions and element types must match.",
@@ -776,7 +771,7 @@ ORDER BY query_ordinal, rank;"#,
 FROM cuvs_pairwise_distance(
   x => (SELECT id, d0, d1 FROM x_vectors),
   y => (SELECT id, d0, d1 FROM y_vectors),
-  metric => 'l2_expanded'
+  metric => 'sqeuclidean'
 )
 ORDER BY x_ordinal, y_ordinal;"#,
         limitations: &[
@@ -822,7 +817,8 @@ ORDER BY row_ordinal, rank;"#,
         quickstart_sql: r#"SELECT id, cluster_id
 FROM cuvs_kmeans(
   input => (SELECT id, d0, d1 FROM input_vectors),
-  n_clusters => 8
+  n_clusters => 8,
+  metric => 'sqeuclidean'
 )
 ORDER BY row_ordinal;"#,
         limitations: &[
@@ -928,13 +924,13 @@ pub fn canonicalize_cuvs_options(
     raw: &str,
 ) -> Result<Map<String, Value>, GpuOptionValidationError> {
     let descriptor = operation.descriptor();
-    let object = canonicalize_options(descriptor.options, raw, "cuVS", |option, value| {
+    let mut object = canonicalize_options(descriptor.options, raw, "cuVS", |option, value| {
         validate_dense_relation_binding_value("cuVS", option, value, false)
     })?;
     if matches!(operation, CuvsOperation::IvfFlat | CuvsOperation::IvfPq) {
-        let n_probes = object.get("n_probes").and_then(Value::as_u64).expect("validated n_probes");
         let n_lists = object.get("n_lists").and_then(Value::as_u64).expect("validated n_lists");
-        if n_probes > n_lists {
+        let n_probes = object.entry("n_probes").or_insert_with(|| json!(default_ivf_probes(n_lists)));
+        if n_probes.as_u64().expect("validated n_probes") > n_lists {
             return Err(
                 option_error("missing_or_invalid_option", "n_probes must not exceed n_lists").for_argument("n_probes")
             );
@@ -972,6 +968,12 @@ pub fn canonicalize_cuvs_options(
         }
     }
     Ok(object)
+}
+
+/// Lists probed per query when a call omits `n_probes`: the native default of
+/// 20, or every list when the index has fewer.
+pub(crate) fn default_ivf_probes(n_lists: u64) -> u64 {
+    n_lists.min(20)
 }
 
 fn option_error(code: &'static str, message: impl Into<String>) -> GpuOptionValidationError {
@@ -1035,33 +1037,26 @@ impl fmt::Display for VectorAlgorithm {
 mod tests {
     use serde_json::json;
 
-    use super::{
-        CuvsOperation, GpuOptionDefinition, GpuOptionKind, canonicalize_cuvs_options, option_schema,
-        validate_dense_relation_binding_value,
-    };
-    use crate::plan::{
-        GpuOptionValidationError, gpu_function_options::validate_option_value as gpu_validate_option_value,
-    };
-
-    fn validate_option_value(
-        option: &GpuOptionDefinition,
-        value: &serde_json::Value,
-    ) -> Result<(), GpuOptionValidationError> {
-        gpu_validate_option_value(option, value, "cuVS", &|option, value| {
-            validate_dense_relation_binding_value("cuVS", option, value, false)
-        })
-    }
+    use super::{CuvsOperation, GpuOptionDefinition, GpuOptionKind, canonicalize_cuvs_options, option_schema};
 
     #[test]
-    fn ivf_flat_rejects_probes_above_lists_with_argument_attribution() {
+    fn ivf_probes_default_to_at_most_the_lists_and_reject_more() {
         let raw = json!({
             "dataset": {"id": "id", "vector": {"columns": ["d0", "d1"]}},
             "queries": {"id": "id", "vector": {"columns": ["d0", "d1"]}},
-            "k": 1, "metric": "l2_expanded", "n_lists": 2, "n_probes": 3
+            "k": 1, "metric": "sqeuclidean", "n_lists": 2, "n_probes": 3
         });
         let error = canonicalize_cuvs_options(CuvsOperation::IvfFlat, &raw.to_string()).unwrap_err();
         assert_eq!(error.argument(), Some("n_probes"));
         assert!(error.message().contains("n_probes must not exceed n_lists"));
+        for (n_lists, expected) in [(2, 2), (20, 20), (64, 20)] {
+            let mut absent = raw.clone();
+            absent["n_lists"] = json!(n_lists);
+            absent.as_object_mut().unwrap().remove("n_probes");
+            for operation in [CuvsOperation::IvfFlat, CuvsOperation::IvfPq] {
+                assert_eq!(canonicalize_cuvs_options(operation, &absent.to_string()).unwrap()["n_probes"], expected);
+            }
+        }
         for fraction in [0.0, 1.01] {
             let mut invalid = raw.clone();
             invalid["n_probes"] = json!(2);
@@ -1076,7 +1071,7 @@ mod tests {
         let mut raw = json!({
             "dataset": {"id": "id", "vector": {"columns": ["d0", "d1"]}},
             "queries": {"id": "id", "vector": {"columns": ["d0", "d1"]}},
-            "k": 1, "metric": "l2_expanded", "n_lists": 2,
+            "k": 1, "metric": "sqeuclidean", "n_lists": 2,
             "n_probes": 2, "pq_dim": 1, "pq_bits": 5
         });
         let error = canonicalize_cuvs_options(CuvsOperation::IvfPq, &raw.to_string()).unwrap_err();
@@ -1101,7 +1096,7 @@ mod tests {
         let mut raw = json!({
             "dataset": {"id": "id", "vector": {"columns": ["d0", "d1"]}},
             "queries": {"id": "id", "vector": {"columns": ["d0", "d1"]}},
-            "k": 8, "metric": "l2_expanded", "graph_degree": 32,
+            "k": 8, "metric": "sqeuclidean", "graph_degree": 32,
             "intermediate_graph_degree": 16
         });
         assert_eq!(
@@ -1137,10 +1132,10 @@ mod tests {
             };
             assert_eq!(option_schema(option.kind, &[])["minimum"], json!(minimum));
             for value in accepted {
-                validate_option_value(&option, &json!(value)).expect("value inside range");
+                option.validate_value("cuVS", &json!(value)).expect("value inside range");
             }
             for value in rejected {
-                assert!(validate_option_value(&option, &json!(value)).is_err());
+                assert!(option.validate_value("cuVS", &json!(value)).is_err());
             }
         }
     }
@@ -1155,10 +1150,10 @@ mod tests {
         };
         assert_eq!(option_schema(option.kind, &[])["exclusiveMinimum"], json!(0));
         for value in [0.5, 1.0] {
-            validate_option_value(&option, &json!(value)).expect("fraction inside range");
+            option.validate_value("cuVS", &json!(value)).expect("fraction inside range");
         }
         for value in [0.0, -0.1, 1.1] {
-            assert!(validate_option_value(&option, &json!(value)).is_err());
+            assert!(option.validate_value("cuVS", &json!(value)).is_err());
         }
     }
 }

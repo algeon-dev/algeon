@@ -176,7 +176,7 @@ vertices and 1.68 billion directed edges after normalization.
 | [Item ranking](https://algeon.dev/reference/benchmarks#item-user-pagerank) | Aggregate views, build the graph and run `cugraph_pagerank` | 20.77 s |
 | [Exact vector search](https://algeon.dev/reference/benchmarks#exact-knn-over-21-million-vectors) | Run `cuvs_brute_force_knn` for 100,000 query vectors against 2.08 million candidates (k = 10) | 1.99 s |
 | [Purchase prediction](https://algeon.dev/guides/datasets/merrec#model) | Aggregate shopper features and score shoppers with `cuml_forest_predict` | 6.60 s |
-| [Campaign targeting](https://algeon.dev/guides/datasets/merrec#audience-funnel) | Combine personalized PageRank, exact kNN and forest inference in one SQL query | 8.32 s |
+| [Campaign targeting](https://algeon.dev/guides/datasets/merrec#audience-funnel) | Combine personalized PageRank, exact kNN and forest inference in one SQL query | 4.87 s |
 
 Times cover the full Flight SQL query, including the Parquet scan and
 result delivery. Each is the median of three runs after one warm-up on a

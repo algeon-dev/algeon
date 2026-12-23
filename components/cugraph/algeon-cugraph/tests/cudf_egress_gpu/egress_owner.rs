@@ -52,7 +52,7 @@ pub(super) fn layout_result_to_dataframe() {
         .expect("graph");
 
     let params = ForceAtlas2Params {
-        max_iter: IterationCount::new(TEST_LAYOUT_SETTLE_ITERATIONS).unwrap(),
+        max_iterations: IterationCount::new(TEST_LAYOUT_SETTLE_ITERATIONS).unwrap(),
         ..Default::default()
     };
 
@@ -845,7 +845,7 @@ pub(super) fn layout_result_preserves_external_vertex_ids_for_renumbered_graphs(
         .expect("graph");
 
     let params = ForceAtlas2Params {
-        max_iter: IterationCount::new(TEST_LAYOUT_SETTLE_ITERATIONS).unwrap(),
+        max_iterations: IterationCount::new(TEST_LAYOUT_SETTLE_ITERATIONS).unwrap(),
         ..Default::default()
     };
     let result = graph.force_atlas2(&handle, &mut rng, &params).expect("fa2");

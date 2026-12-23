@@ -24,7 +24,7 @@ FROM cuvs_brute_force_knn(
   dataset => (SELECT id, d0, d1 FROM dataset_vectors),
   queries => (SELECT id, d0, d1 FROM query_vectors),
   k => 8,
-  metric => 'l2_expanded'
+  metric => 'sqeuclidean'
 );
 ```
 
@@ -43,7 +43,7 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 
 | Element type | Valid metrics |
 | --- | --- |
-| `Float32` | `l2_expanded`, `l2_sqrt_expanded`, `cosine`, `inner_product` |
+| `Float32` | `sqeuclidean`, `euclidean`, `cosine`, `inner_product` |
 
 ## Arguments and options
 
@@ -51,8 +51,8 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
-| `k` | `integer` | yes | No default | minimum 1; maximum 4294967295 | Number of neighbors returned for each evaluated query row. |
-| `metric` | `string` | yes | No default | one of `"l2_expanded"`, `"l2_sqrt_expanded"`, `"cosine"`, `"inner_product"` | Distance or score metric. Distance metrics rank lower values first; inner product ranks higher values first. |
+| `k` | `integer` | yes | No default | minimum 1; maximum 4294967295 | Neighbors returned for each evaluated query row. When the evaluated dataset has fewer rows, every dataset row can be returned and the result holds at most that many rows for each query. |
+| `metric` | `string` | yes | No default | one of `"sqeuclidean"`, `"euclidean"`, `"cosine"`, `"inner_product"` | Distance or score metric. Distance metrics rank lower values first; inner_product ranks higher values first. |
 
 ## Output
 
@@ -74,6 +74,6 @@ import Examples from '../_examples/cuvs_brute_force_knn.mdx';
 ## Limits
 
 - Builds an exact query-local index over the evaluated dataset relation; it does not persist an ANN index or replace a vector database.
-- The evaluated dataset must be non-empty and k must not exceed its row count. An empty query relation may return an empty result with the stable schema.
+- The evaluated dataset must be non-empty. A dataset with fewer than k rows returns one row per dataset row for each query. An empty query relation may return an empty result with the stable schema.
 - Dataset and query vector dimensions must match after both relation children are evaluated.
 - Distances repeat between runs; neighbors that tie at the k-th distance can differ, because candidate merge order is not fixed.

@@ -6,14 +6,14 @@
 //!
 //! | Type | Constraint | Use Cases |
 //! |------|-----------|-----------|
-//! | [`IterationCount`] | `> 0` (u32) | `max_iter`, `max_iterations` |
+//! | [`IterationCount`] | `> 0` (u32) | `max_iterations` |
 //! | [`BfsDepthLimit`] | `>= 0` (usize) | BFS `depth_limit` |
 //! | [`PositiveF64`] | `> 0.0`, finite | `scaling_ratio` |
 //! | [`UnitF64`] | `∈ (0.0, 1.0)`, finite | *(currently unused: kept for future algorithms)* |
-//! | [`NonNegativeF64`] | `>= 0.0`, finite | `epsilon`, `edge_weight_influence`, `gravity`, `jitter_tolerance` |
+//! | [`NonNegativeF64`] | `>= 0.0`, finite | centrality `tolerance`, `edge_weight_influence`, `gravity`, `jitter_tolerance` |
 //! | [`ClosedUnitF64`] | `∈ [0.0, 1.0]`, finite | `alpha` (damping factor), `barnes_hut_theta` |
 //! | [`FractionF64`] | `∈ (0.0, 1.0]`, finite | ECG `threshold` and `resolution` |
-//! | [`HalfOpenUnitF64`] | `∈ [0.0, 1.0)`, finite | spectral `evs_tolerance` |
+//! | [`HalfOpenUnitF64`] | `∈ [0.0, 1.0)`, finite | spectral clustering `tolerance` |
 //! | [`ClusterCount`] | `>= 2` (usize) | spectral `n_clusters` |
 //!
 //! # Examples
@@ -39,10 +39,10 @@ pub(crate) mod defaults {
     use super::{ClosedUnitF64, FractionF64, IterationCount, NonNegativeF64, NonZeroU32, PositiveF64};
 
     pub(crate) const PAGERANK_ALPHA: ClosedUnitF64 = ClosedUnitF64(0.85);
-    pub(crate) const PAGERANK_EPSILON: NonNegativeF64 = NonNegativeF64(1e-5);
+    pub(crate) const PAGERANK_TOLERANCE: NonNegativeF64 = NonNegativeF64(1e-5);
     pub(crate) const PAGERANK_MAX_ITERATIONS: IterationCount = IterationCount(NonZeroU32::new(100).unwrap());
 
-    pub(crate) const FORCE_ATLAS2_MAX_ITER: IterationCount = IterationCount(NonZeroU32::new(500).unwrap());
+    pub(crate) const FORCE_ATLAS2_MAX_ITERATIONS: IterationCount = IterationCount(NonZeroU32::new(500).unwrap());
     pub(crate) const FORCE_ATLAS2_OVERLAP_SCALING_RATIO: PositiveF64 = PositiveF64(2.0);
     pub(crate) const FORCE_ATLAS2_EDGE_WEIGHT_INFLUENCE: NonNegativeF64 = NonNegativeF64(1.0);
     pub(crate) const FORCE_ATLAS2_JITTER_TOLERANCE: NonNegativeF64 = NonNegativeF64(1.0);
@@ -61,7 +61,7 @@ pub(crate) mod defaults {
 /// A strictly positive iteration count.
 ///
 /// Wraps a [`NonZeroU32`] to guarantee that iteration-count parameters (like
-/// `max_iter`) are always at least 1. This prevents no-ops that finish without an
+/// `max_iterations`) are always at least 1. This prevents no-ops that finish without an
 /// error from passing zero iterations to algorithm functions.
 ///
 /// # Construction

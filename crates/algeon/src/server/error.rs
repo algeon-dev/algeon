@@ -74,7 +74,7 @@ pub const NATIVE_MESSAGE_METADATA_KEY: &str = "x-algeon-native-message";
 pub const ALGORITHM_METADATA_KEY: &str = "x-algeon-algorithm";
 pub const ITERATIONS_METADATA_KEY: &str = "x-algeon-iterations";
 pub const MAX_ITERATIONS_METADATA_KEY: &str = "x-algeon-max-iterations";
-pub const EPSILON_METADATA_KEY: &str = "x-algeon-epsilon";
+pub const TOLERANCE_METADATA_KEY: &str = "x-algeon-tolerance";
 pub const NATIVE_OPERATION_METADATA_KEY: &str = "x-algeon-native-operation";
 pub const BUDGET_OPERATION_METADATA_KEY: &str = "x-algeon-budget-operation";
 pub const REQUESTED_ALLOCATION_BYTES_METADATA_KEY: &str = "x-algeon-requested-allocation-bytes";
@@ -611,7 +611,7 @@ fn status_with_error_metadata(mut status: Status, error: &Error) -> Status {
     insert_fact_metadata(status.metadata_mut(), ALGORITHM_METADATA_KEY, error, "algorithm", &mut omitted);
     insert_fact_metadata(status.metadata_mut(), ITERATIONS_METADATA_KEY, error, "iterations", &mut omitted);
     insert_fact_metadata(status.metadata_mut(), MAX_ITERATIONS_METADATA_KEY, error, "max_iterations", &mut omitted);
-    insert_fact_metadata(status.metadata_mut(), EPSILON_METADATA_KEY, error, "epsilon", &mut omitted);
+    insert_fact_metadata(status.metadata_mut(), TOLERANCE_METADATA_KEY, error, "tolerance", &mut omitted);
     if error.kind() == ErrorKind::ResourceExhausted {
         insert_fact_metadata(
             status.metadata_mut(),
@@ -1072,7 +1072,7 @@ mod tests {
         .with_fact("algorithm", "eigenvector_centrality")
         .with_fact("iterations", "200")
         .with_fact("max_iterations", "200")
-        .with_fact("epsilon", "0.00000001")
+        .with_fact("tolerance", "0.00000001")
         .with_fact("native_secret", "must-not-cross-flight-boundary");
 
         let status = adapter_error_to_status(&error);
@@ -1080,12 +1080,12 @@ mod tests {
         assert_eq!(status.code(), Code::FailedPrecondition);
         assert_eq!(
             status.message(),
-            "eigenvector_centrality did not converge after 200 iterations (max_iterations=200, epsilon=0.00000001); change the convergence parameters"
+            "eigenvector_centrality did not converge after 200 iterations (max_iterations=200, tolerance=0.00000001); change the convergence parameters"
         );
         assert_metadata_value(&status, ALGORITHM_METADATA_KEY, "eigenvector_centrality");
         assert_metadata_value(&status, ITERATIONS_METADATA_KEY, "200");
         assert_metadata_value(&status, MAX_ITERATIONS_METADATA_KEY, "200");
-        assert_metadata_value(&status, EPSILON_METADATA_KEY, "0.00000001");
+        assert_metadata_value(&status, TOLERANCE_METADATA_KEY, "0.00000001");
         assert!(status.metadata().get("x-algeon-native-secret").is_none());
     }
 
@@ -1096,7 +1096,7 @@ mod tests {
                 "katz_centrality",
                 "lower alpha (currently 0.5) below 1/lambda_max, the reciprocal of the largest eigenvalue of the adjacency matrix, or raise max_iterations",
             ),
-            ("hits", "raise max_iterations or epsilon"),
+            ("hits", "raise max_iterations or tolerance"),
         ] {
             let error = Error::new(
                 ErrorCode::AlgorithmDidNotConverge,
@@ -1106,7 +1106,7 @@ mod tests {
             .with_fact("algorithm", algorithm)
             .with_fact("iterations", "100")
             .with_fact("max_iterations", "100")
-            .with_fact("epsilon", "0.00001")
+            .with_fact("tolerance", "0.00001")
             .with_fact("remedy", remedy);
 
             let status = adapter_error_to_status(&error);
@@ -1115,7 +1115,7 @@ mod tests {
             assert_eq!(
                 status.message(),
                 format!(
-                    "{algorithm} did not converge after 100 iterations (max_iterations=100, epsilon=0.00001); {remedy}"
+                    "{algorithm} did not converge after 100 iterations (max_iterations=100, tolerance=0.00001); {remedy}"
                 )
             );
             assert_metadata_value(&status, ALGORITHM_METADATA_KEY, algorithm);

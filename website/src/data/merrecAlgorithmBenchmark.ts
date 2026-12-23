@@ -1297,7 +1297,7 @@ export const merrecAlgorithmBenchmark = {
     "vertices": 87055073,
     "iterations": 75,
     "alpha": 0.85,
-    "epsilon": 1e-05,
+    "tolerance": 1e-05,
     "weighted": true,
     "directed": false
   }

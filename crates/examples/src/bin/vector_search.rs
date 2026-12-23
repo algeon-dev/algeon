@@ -12,7 +12,7 @@ const SQL: &str = "
     FROM cuvs_brute_force_knn(
         dataset => (SELECT id, x, y FROM items),
         queries => (SELECT 100::BIGINT AS id, 0::REAL AS x, 0::REAL AS y),
-        k => 2, metric => 'l2_expanded'
+        k => 2, metric => 'sqeuclidean'
     ) n
     JOIN items i ON i.id = n.neighbor_id
     ORDER BY n.rank

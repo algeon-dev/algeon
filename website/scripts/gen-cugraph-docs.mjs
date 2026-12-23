@@ -4,7 +4,7 @@
 //
 //   node website/scripts/gen-cugraph-docs.mjs
 //
-// Refresh descriptors with capture-cugraph-specs.sh before running this file.
+// Refresh descriptors with capture-gpu-function-specs.sh before running this file.
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 

@@ -1419,12 +1419,12 @@ fn gpu_cases_1() {
                 .expect("case runtime")
                 .block_on(cugraph_sql_gpu_bfs_include_edges_predicate_executes_end_to_end())
         }),
-        ("cugraph_sql_gpu_pagerank_epsilon_zero_runs_every_iteration", || {
+        ("cugraph_sql_gpu_pagerank_tolerance_zero_runs_every_iteration", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("case runtime")
-                .block_on(cugraph_sql_gpu_pagerank_epsilon_zero_runs_every_iteration())
+                .block_on(cugraph_sql_gpu_pagerank_tolerance_zero_runs_every_iteration())
         }),
         ("cugraph_sql_gpu_pagerank_nonconvergence_fails_unless_allowed", || {
             TestRuntimeBuilder::new_current_thread()
@@ -1755,7 +1755,7 @@ async fn cugraph_sql_gpu_force_atlas2_executes_with_vertex_side_inputs() {
         .sql(
             "SELECT vertex, x, y \
              FROM cugraph_force_atlas2(\
-                  edges => (SELECT src, dst FROM layout_edges), max_iter => 5, seed => 42, \
+                  edges => (SELECT src, dst FROM layout_edges), max_iterations => 5, seed => 42, \
                   prevent_overlapping => true, \
                   vertex_attributes => (SELECT vertex, radius, mass FROM layout_attributes), \
                   initial_positions => (SELECT vertex, x, y FROM layout_positions)) \
@@ -2010,19 +2010,19 @@ async fn cugraph_sql_gpu_similarity_short_circuits_empty_pairs_and_rejects_absen
     assert_eq!(algeon.fact_value("input_role"), Some("vertex_pairs"));
 }
 
-async fn cugraph_sql_gpu_pagerank_epsilon_zero_runs_every_iteration() {
+async fn cugraph_sql_gpu_pagerank_tolerance_zero_runs_every_iteration() {
     let (_backend, ctx) = default_backend_cugraph_sql_context();
     // Undirected, these edges form a 4-cycle. The uniform start vector is its
     // PageRank fixed point, so the default tolerance stops below the cap and
     // only a zero tolerance reaches it.
     register_directed_bfs_edges(&ctx, "cycle_edges");
 
-    for (epsilon, expected) in
-        [("", "converged=true"), (", epsilon => 0, fail_on_nonconvergence => false", "converged=false,iterations=7")]
+    for (tolerance, expected) in
+        [("", "converged=true"), (", tolerance => 0, fail_on_nonconvergence => false", "converged=false,iterations=7")]
     {
         let sql = format!(
             "SELECT vertex, value FROM cugraph_pagerank(\
-               edges => (SELECT src, dst FROM cycle_edges), directed => false, max_iterations => 7{epsilon})"
+               edges => (SELECT src, dst FROM cycle_edges), directed => false, max_iterations => 7{tolerance})"
         );
         let plan = ctx.sql(&sql).await.unwrap().create_physical_plan().await.unwrap();
         let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
@@ -2042,10 +2042,12 @@ async fn cugraph_sql_gpu_pagerank_nonconvergence_fails_unless_allowed() {
     let edges = "edges => (SELECT * FROM (VALUES (0, 1), (1, 2), (2, 0), (2, 3), (3, 0)) AS t(src, dst))";
     let personalization = "personalization => (SELECT * FROM (VALUES (0, 1.0)) AS p(vertex, value))";
     for (algorithm, call) in [
-        ("pagerank", format!("cugraph_pagerank({edges}, epsilon => 1e-12, max_iterations => 2")),
+        ("pagerank", format!("cugraph_pagerank({edges}, tolerance => 1e-12, max_iterations => 2")),
         (
             "personalized_pagerank",
-            format!("cugraph_personalized_pagerank({edges}, {personalization}, epsilon => 1e-12, max_iterations => 2"),
+            format!(
+                "cugraph_personalized_pagerank({edges}, {personalization}, tolerance => 1e-12, max_iterations => 2"
+            ),
         ),
     ] {
         let error = ctx.sql(&format!("SELECT * FROM {call})")).await.unwrap().collect().await.expect_err(algorithm);
@@ -2945,7 +2947,7 @@ async fn cugraph_sql_gpu_m1_string_algorithms_preserve_numeric_vertex_identity_c
         ("ecg", "SELECT vertex FROM cugraph_ecg(edges => (SELECT src, dst FROM {table}))"),
         (
             "force atlas 2",
-            "SELECT vertex FROM cugraph_force_atlas2(edges => (SELECT src, dst FROM {table}), max_iter => 5, seed => 42)",
+            "SELECT vertex FROM cugraph_force_atlas2(edges => (SELECT src, dst FROM {table}), max_iterations => 5, seed => 42)",
         ),
     ];
 

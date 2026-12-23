@@ -148,7 +148,7 @@ async fn check_cuvs(backend: &GpuBackend, ctx: &SessionContext) -> Result<()> {
         "SELECT query_id, neighbor_id, distance FROM cuvs_brute_force_knn(\
          dataset => (SELECT id, d0, d1, d2 FROM vectors), \
          queries => (SELECT id, d0, d1, d2 FROM vectors WHERE id = 7), \
-         k => 1, metric => 'l2_expanded')",
+         k => 1, metric => 'sqeuclidean')",
     )
     .await?;
     require(

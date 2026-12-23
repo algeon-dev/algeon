@@ -1046,7 +1046,7 @@ fn kmeans_model_retains_fitted_params_and_device_centroids() {
         DeviceBuffer::from_slice(&resources, &[0.0_f32, 0.0, 10.0, 10.0, -10.0, 10.0]).expect("initial centroids");
     let mut params = KMeansParams::new(3);
     params.init = KMeansInit::Array;
-    params.tol = 1e-6;
+    params.tolerance = 1e-6;
     let model = KMeansModel::fit(&resources, &matrix, params, Some(initial)).expect("fit");
     let mut labels = DeviceBuffer::<i32>::new(&resources, 9).expect("labels");
     let prediction = model.predict_into(&matrix, &mut labels).expect("predict");

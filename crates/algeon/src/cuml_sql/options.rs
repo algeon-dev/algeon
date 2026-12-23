@@ -152,7 +152,18 @@ pub(super) fn validate_options(operation: CumlOperation, raw: &str) -> Result<Cu
     let canonical = canonicalize_cuml_options(operation, raw)
         .map_err(|error| invalid_option(operation, error.code(), error.argument(), error.message()))?;
     let options = dense_relation_function(operation).canonical_options(&canonical);
-    let bindings = operation
+    let bindings = relation_bindings(operation, &options)?;
+    let params = algorithm_params(operation, &options, &bindings)?;
+    let value_options = options.value_options(operation.descriptor().options);
+    Ok(CumlValidatedOptions { canonical_json: Value::Object(canonical).to_string(), value_options, bindings, params })
+}
+
+/// The relation bindings in `options`, in relation-role order.
+pub(super) fn relation_bindings(
+    operation: CumlOperation,
+    options: &CanonicalOptions<'_>,
+) -> Result<Vec<CumlRelationBinding>> {
+    operation
         .descriptor()
         .relation_roles
         .iter()
@@ -160,10 +171,7 @@ pub(super) fn validate_options(operation: CumlOperation, raw: &str) -> Result<Cu
             let binding = options.relation_binding(relation_role.as_str())?;
             Ok(CumlRelationBinding { relation_role, id: binding.id, features: binding.vector, label: binding.label })
         })
-        .collect::<Result<Vec<_>>>()?;
-    let params = algorithm_params(operation, &options, &bindings)?;
-    let value_options = options.value_options(operation.descriptor().options);
-    Ok(CumlValidatedOptions { canonical_json: Value::Object(canonical).to_string(), value_options, bindings, params })
+        .collect()
 }
 
 fn algorithm_params(
@@ -193,8 +201,8 @@ fn algorithm_params(
                     ("cov_eig_jacobi", MlDecompositionSolver::CovEigJacobi),
                 ],
             )?;
-            params.tolerance = options.f64("tol")?;
-            params.n_iterations = options.u32("n_iterations")?;
+            params.tolerance = options.f64("tolerance")?;
+            params.max_iterations = options.u32("max_iterations")?;
             MlAlgorithmParams::Tsvd(params)
         },
         CumlOperation::Hdbscan => {
@@ -215,13 +223,13 @@ fn algorithm_params(
             let mut params = MlLogisticRegressionParams::new(relation(0), relation(1));
             params.penalty_l1 = options.f64("penalty_l1")?;
             params.penalty_l2 = options.f64("penalty_l2")?;
-            params.max_iter = options.usize("max_iter")?;
-            params.linesearch_max_iter = options.usize("linesearch_max_iter")?;
+            params.max_iterations = options.usize("max_iterations")?;
+            params.linesearch_max_iterations = options.usize("linesearch_max_iterations")?;
             params.lbfgs_memory = options.usize("lbfgs_memory")?;
             params.fit_intercept = options.bool("fit_intercept")?;
             params.penalty_normalized = options.bool("penalty_normalized")?;
-            params.grad_tol = options.f64("grad_tol")?;
-            params.change_tol = options.f64("change_tol")?;
+            params.tolerance = options.f64("tolerance")?;
+            params.change_tolerance = options.f64("change_tolerance")?;
             params.fail_on_nonconvergence = options.bool("fail_on_nonconvergence")?;
             MlAlgorithmParams::LogisticRegression(params)
         },
@@ -279,7 +287,7 @@ fn algorithm_params(
             params.negative_sample_rate = options.usize("negative_sample_rate")?;
             params.init =
                 options.choice("init", &[("spectral", MlUmapInit::Spectral), ("random", MlUmapInit::Random)])?;
-            params.random_state = options.u64("random_state")?;
+            params.seed = options.u64("seed")?;
             MlAlgorithmParams::Umap(params)
         },
     };

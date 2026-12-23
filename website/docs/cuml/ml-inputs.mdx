@@ -43,7 +43,7 @@ FROM cuml_tsvd(
 ## Input order
 
 Use a unique `ORDER BY` key in the subquery for repeatable training order and
-`row_ordinal`, even with a fixed `random_state`. Ties can change order.
+`row_ordinal`, even with a fixed `seed`. Ties can change order.
 Name a projected column or its 1-based position to avoid
 `input_ordering_key_not_projected`. With `LIMIT`, `OFFSET` or `FETCH`, the
 sort only selects rows.
@@ -52,7 +52,7 @@ sort only selects rows.
 
 Nullable columns are fine. Null IDs, features, lists, list elements or labels
 fail with `rapids_invalid_input`. Filter missing rows or use `COALESCE` if a
-replacement value makes sense. Building lists with `ARRAY_AGG` or `MAKE_ARRAY`
+replacement value makes sense. Building lists from columns with `MAKE_ARRAY`
 requires an [execution mode](../integration/execution-modes.mdx) that allows CPU operators.
 
 ## Supervised classification and regression
@@ -66,7 +66,7 @@ training IDs. An empty `predict` returns zero rows with the same schema.
 | Classification | `Int32` classes numbered `0` through `C - 1`, with at least two classes | `Int32` class index |
 | Regression | Finite `Float32` | `Float32` value |
 
-The model lasts for one call. A logistic regression that reaches `max_iter`
+The model lasts for one call. A logistic regression that reaches `max_iterations`
 fails with [`algorithm_did_not_converge`](../integration/handling-errors.mdx#algorithm-did-not-converge).
 Set `fail_on_nonconvergence => false` to score with the last iterate.
 

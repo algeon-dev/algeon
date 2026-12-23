@@ -160,7 +160,7 @@ const COMMON_OPTIONS: &[GpuOptionDefinition] = &[
         name: "n_components",
         required: true,
         kind: GpuOptionKind::Integer { minimum: 1, maximum: i32::MAX as u64, default: None },
-        description: "Number of transformed pc_<index> columns.",
+        description: "Number of transformed pc_<index> columns. It decides the result columns, so it must be a literal.",
     },
     GpuOptionDefinition {
         name: "solver",
@@ -169,13 +169,13 @@ const COMMON_OPTIONS: &[GpuOptionDefinition] = &[
         description: "Covariance eigensolver used by the query-local fit.",
     },
     GpuOptionDefinition {
-        name: "tol",
+        name: "tolerance",
         required: false,
         kind: GpuOptionKind::NonnegativeNumber { default: 0.0 },
         description: "Finite nonnegative eigensolver tolerance.",
     },
     GpuOptionDefinition {
-        name: "n_iterations",
+        name: "max_iterations",
         required: false,
         kind: GpuOptionKind::Integer { minimum: 1, maximum: u32::MAX as u64, default: Some(15) },
         description: "Maximum number of eigensolver iterations.",
@@ -234,7 +234,7 @@ const UMAP_OPTIONS: &[GpuOptionDefinition] = &[
         name: "n_components",
         required: false,
         kind: GpuOptionKind::Integer { minimum: 1, maximum: i32::MAX as u64, default: Some(2) },
-        description: "Number of embedding dimensions.",
+        description: "Number of embedding dimensions. It decides the result columns, so it must be a literal.",
     },
     GpuOptionDefinition {
         name: "n_neighbors",
@@ -297,7 +297,7 @@ const UMAP_OPTIONS: &[GpuOptionDefinition] = &[
         description: "Embedding initialization method.",
     },
     GpuOptionDefinition {
-        name: "random_state",
+        name: "seed",
         required: false,
         kind: GpuOptionKind::Integer { minimum: 0, maximum: u64::MAX, default: Some(0) },
         description: "Seed for reproducible initialization.",
@@ -358,13 +358,13 @@ const LOGISTIC_OPTIONS: &[GpuOptionDefinition] = &[
         description: "L2 penalty.",
     },
     GpuOptionDefinition {
-        name: "max_iter",
+        name: "max_iterations",
         required: false,
         kind: GpuOptionKind::Integer { minimum: 1, maximum: i32::MAX as u64, default: Some(1000) },
         description: "Maximum QN iterations.",
     },
     GpuOptionDefinition {
-        name: "linesearch_max_iter",
+        name: "linesearch_max_iterations",
         required: false,
         kind: GpuOptionKind::Integer { minimum: 1, maximum: i32::MAX as u64, default: Some(50) },
         description: "Maximum line-search iterations.",
@@ -388,13 +388,13 @@ const LOGISTIC_OPTIONS: &[GpuOptionDefinition] = &[
         description: "Normalize the penalty by row count.",
     },
     GpuOptionDefinition {
-        name: "grad_tol",
+        name: "tolerance",
         required: false,
         kind: GpuOptionKind::NonnegativeNumber { default: 1e-4 },
         description: "QN gradient tolerance.",
     },
     GpuOptionDefinition {
-        name: "change_tol",
+        name: "change_tolerance",
         required: false,
         kind: GpuOptionKind::NonnegativeNumber { default: 1e-5 },
         description: "QN objective change tolerance.",
@@ -403,7 +403,7 @@ const LOGISTIC_OPTIONS: &[GpuOptionDefinition] = &[
         name: "fail_on_nonconvergence",
         required: false,
         kind: GpuOptionKind::Boolean { default: Some(true) },
-        description: "Fail the query when the fit reaches max_iter; false scores with the last iterate.",
+        description: "Fail the query when the fit reaches max_iterations; false scores with the last iterate.",
     },
 ];
 const RF_CLASSIFIER_FIELDS: &[GpuOutputFieldDefinition] = &[
@@ -539,7 +539,7 @@ const RF_LIMITATIONS: &[&str] = &[
 ];
 const LOGISTIC_LIMITATIONS: &[&str] = &[
     "Training labels must be Int32 contiguous classes 0..C-1 and must not be null; predict must omit label and match the feature dimension.",
-    "Binary labels use logistic loss; three or more classes use softmax. A fit that reaches max_iter fails unless fail_on_nonconvergence is false. The solver does not report why it stopped, so a fit that meets a tolerance in its last allowed iteration also counts as not converged.",
+    "Binary labels use logistic loss; three or more classes use softmax. A fit that reaches max_iterations fails unless fail_on_nonconvergence is false. The solver does not report why it stopped, so a fit that meets a tolerance in its last allowed iteration also counts as not converged.",
     "probability covers only the predicted class; per-class probabilities are not returned. Class weights are not exposed, so threshold probability to trade precision for recall.",
     "The model is query-local. An empty predict relation returns an empty result without a native call.",
     "Coefficients and scores can differ slightly between runs, because the loss reduction accumulates with floating-point atomics; there is no seed option.",
@@ -583,17 +583,17 @@ const EMBEDDING_FIELDS: &[GpuOutputFieldDefinition] = &[
     },
 ];
 const HDBSCAN_LIMITATIONS: &[&str] = &[
-    "L2SqrtExpanded distance and brute-force kNN are fixed.",
+    "Euclidean distance and brute-force kNN are fixed.",
     FLOAT64_NARROWING,
     "Empty input returns an empty result. Other inputs require min_samples < rows, min_cluster_size <= rows, and max_cluster_size <= rows; row-dependent conditions are checked at execution.",
     "Cluster ID -1 denotes noise. The fit and output are query-local.",
 ];
 const UMAP_LIMITATIONS: &[&str] = &[
-    "L2SqrtExpanded distance, brute-force kNN, and deterministic mode are fixed.",
+    "Euclidean distance, brute-force kNN, and deterministic mode are fixed.",
     FLOAT64_NARROWING,
     "Empty input returns an empty result. Other inputs require n_neighbors < rows, checked at execution.",
     "min_dist must not exceed spread. The fit and embedding are query-local.",
-    "random_state seeds the spectral initialization, the edge shuffle, and negative sampling.",
+    "seed seeds the spectral initialization, the edge shuffle, and negative sampling.",
 ];
 const OUTPUT_FIELDS: &[GpuOutputFieldDefinition] = &[
     GpuOutputFieldDefinition {
@@ -671,6 +671,7 @@ const FOREST_LIMITATIONS: &[&str] = &[
     "Features must be Float32 without null values and match the model feature count. Forests with double-precision thresholds widen the features to Float64 on the device.",
     "XGBoost JSON, XGBoost UBJSON, and LightGBM files store feature names; the input must then have exactly those columns, matched case-sensitively, and a missing or extra column is rejected at planning. XGBoost legacy binary and Treelite files store none, and LightGBM's generated Column_0, Column_1, ... count as none.",
     "output => 'class_index' requires a model with at least two outputs and resolves ties to the lowest class index.",
+    "Every option must be a literal, because the model file is read when the query is planned and decides the result columns.",
     "model resolves under the server-configured models root, and files above max_model_bytes are rejected. The model is read and imported each time a query is planned; there is no model cache.",
 ];
 const TSVD_LIMITATIONS: &[&str] = &[

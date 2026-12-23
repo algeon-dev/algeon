@@ -48,16 +48,16 @@ Feature values must be `Float32` or `Float64`.
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
-| `change_tol` | `number` | no | `0.00001` | minimum 0 | QN objective change tolerance. |
-| `fail_on_nonconvergence` | `boolean` | no | `true` |  | Fail the query when the fit reaches max_iter; false scores with the last iterate. |
+| `change_tolerance` | `number` | no | `0.00001` | minimum 0 | QN objective change tolerance. |
+| `fail_on_nonconvergence` | `boolean` | no | `true` |  | Fail the query when the fit reaches max_iterations; false scores with the last iterate. |
 | `fit_intercept` | `boolean` | no | `true` |  | Fit an intercept. |
-| `grad_tol` | `number` | no | `0.0001` | minimum 0 | QN gradient tolerance. |
 | `lbfgs_memory` | `integer` | no | `5` | minimum 1; maximum 2147483647 | L-BFGS history length. |
-| `linesearch_max_iter` | `integer` | no | `50` | minimum 1; maximum 2147483647 | Maximum line-search iterations. |
-| `max_iter` | `integer` | no | `1000` | minimum 1; maximum 2147483647 | Maximum QN iterations. |
+| `linesearch_max_iterations` | `integer` | no | `50` | minimum 1; maximum 2147483647 | Maximum line-search iterations. |
+| `max_iterations` | `integer` | no | `1000` | minimum 1; maximum 2147483647 | Maximum QN iterations. |
 | `penalty_l1` | `number` | no | `0` | minimum 0 | L1 penalty. |
 | `penalty_l2` | `number` | no | `0` | minimum 0 | L2 penalty. |
 | `penalty_normalized` | `boolean` | no | `true` |  | Normalize the penalty by row count. |
+| `tolerance` | `number` | no | `0.0001` | minimum 0 | QN gradient tolerance. |
 
 ## Output
 
@@ -77,7 +77,7 @@ import Examples from '../_examples/cuml_logistic_regression.mdx';
 ## Limits
 
 - Training labels must be Int32 contiguous classes 0..C-1 and must not be null; predict must omit label and match the feature dimension.
-- Binary labels use logistic loss; three or more classes use softmax. A fit that reaches max_iter fails unless fail_on_nonconvergence is false. The solver does not report why it stopped, so a fit that meets a tolerance in its last allowed iteration also counts as not converged.
+- Binary labels use logistic loss; three or more classes use softmax. A fit that reaches max_iterations fails unless fail_on_nonconvergence is false. The solver does not report why it stopped, so a fit that meets a tolerance in its last allowed iteration also counts as not converged.
 - probability covers only the predicted class; per-class probabilities are not returned. Class weights are not exposed, so threshold probability to trade precision for recall.
 - The model is query-local. An empty predict relation returns an empty result without a native call.
 - Coefficients and scores can differ slightly between runs, because the loss reduction accumulates with floating-point atomics; there is no seed option.

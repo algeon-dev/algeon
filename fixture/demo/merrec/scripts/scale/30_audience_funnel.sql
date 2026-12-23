@@ -33,7 +33,7 @@ WITH pokemon AS (
   FROM cuvs_brute_force_knn(
     dataset => (SELECT * FROM candidates ORDER BY id),
     queries => (SELECT t.* FROM mr_taste64 t JOIN seed s ON s.id = t.id ORDER BY t.id),
-    k => 20, metric => 'l2_expanded')
+    k => 20, metric => 'sqeuclidean')
 ), features AS (
   SELECT e.user_id AS id,
     CAST(SUM(CASE WHEN e.event_type = 'item_view' THEN 1 ELSE 0 END) AS REAL) AS views,

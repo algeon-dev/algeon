@@ -15,11 +15,16 @@ pub(crate) enum NamedArgumentKind {
     Value,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Accepted form of a relation argument, worded to follow "must be".
+pub(crate) const RELATION_ARGUMENT: &str = "a parenthesized query";
+
+#[derive(Debug)]
 pub(crate) struct NamedArgumentDefinition {
     pub(crate) name: &'static str,
     pub(crate) kind: NamedArgumentKind,
     pub(crate) required: bool,
+    /// The values the argument accepts, worded to follow "must be".
+    pub(crate) accepted_values: String,
 }
 
 #[derive(Debug)]
@@ -70,7 +75,7 @@ pub(crate) fn bind_named_arguments(
     }
 
     let definitions_by_name =
-        definitions.iter().map(|definition| (definition.name, *definition)).collect::<BTreeMap<_, _>>();
+        definitions.iter().map(|definition| (definition.name, definition)).collect::<BTreeMap<_, _>>();
     let mut seen = BTreeSet::new();
     let mut values = BTreeMap::new();
     for argument in arguments.args {
@@ -89,7 +94,7 @@ pub(crate) fn bind_named_arguments(
             ));
         }
         let normalized = normalize_ident(name);
-        let Some(definition) = definitions_by_name.get(normalized.as_str()).copied() else {
+        let Some(definition) = definitions_by_name.get(normalized.as_str()) else {
             return Err(binding_error(
                 function_name,
                 "unknown_argument",
@@ -116,7 +121,7 @@ pub(crate) fn bind_named_arguments(
                 return Err(binding_error(
                     function_name,
                     "relation_argument_not_subquery",
-                    format!("relation argument '{}' must be a parenthesized query", definition.name),
+                    format!("relation argument '{}' must be {RELATION_ARGUMENT}", definition.name),
                 ));
             },
             (NamedArgumentKind::Value, expression) => NamedArgumentValue::Value(Box::new(expression)),
@@ -129,7 +134,10 @@ pub(crate) fn bind_named_arguments(
         return Err(binding_error(
             function_name,
             "missing_argument",
-            format!("required argument '{}' is missing for {function_name}", missing.name),
+            format!(
+                "required argument '{}' is missing for {function_name}; it must be {}",
+                missing.name, missing.accepted_values
+            ),
         ));
     }
     Ok(BoundNamedArguments { values })

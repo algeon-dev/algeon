@@ -37,10 +37,10 @@ pub cugraph::centrality::hits::HitsInitialHubs::values: &'a cugraph::array::Devi
 pub cugraph::centrality::hits::HitsInitialHubs::vertices: &'a cugraph::array::DeviceArrayView<'a, V>
 pub struct cugraph::centrality::hits::HitsParams
 pub cugraph::centrality::hits::HitsParams::do_expensive_check: bool
-pub cugraph::centrality::hits::HitsParams::epsilon: cugraph::params::NonNegativeF64
 pub cugraph::centrality::hits::HitsParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::hits::HitsParams::max_iterations: cugraph::params::IterationCount
 pub cugraph::centrality::hits::HitsParams::normalize: bool
+pub cugraph::centrality::hits::HitsParams::tolerance: cugraph::params::NonNegativeF64
 impl core::default::Default for cugraph::centrality::hits::HitsParams
 pub fn cugraph::centrality::hits::HitsParams::default() -> Self
 pub mod cugraph::centrality::pagerank
@@ -50,9 +50,9 @@ pub cugraph::centrality::pagerank::InitialGuess::vertices: &'a cugraph::array::D
 pub struct cugraph::centrality::pagerank::PageRankParams
 pub cugraph::centrality::pagerank::PageRankParams::alpha: cugraph::params::ClosedUnitF64
 pub cugraph::centrality::pagerank::PageRankParams::do_expensive_check: bool
-pub cugraph::centrality::pagerank::PageRankParams::epsilon: cugraph::params::NonNegativeF64
 pub cugraph::centrality::pagerank::PageRankParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::pagerank::PageRankParams::max_iterations: cugraph::params::IterationCount
+pub cugraph::centrality::pagerank::PageRankParams::tolerance: cugraph::params::NonNegativeF64
 impl core::default::Default for cugraph::centrality::pagerank::PageRankParams
 pub fn cugraph::centrality::pagerank::PageRankParams::default() -> Self
 pub struct cugraph::centrality::pagerank::PersonalizationVector<'a, V: cugraph::types::CugraphElement, W: cugraph::types::CugraphElement>
@@ -61,9 +61,9 @@ pub cugraph::centrality::pagerank::PersonalizationVector::vertices: &'a cugraph:
 pub struct cugraph::centrality::pagerank::PersonalizedPageRankParams
 pub cugraph::centrality::pagerank::PersonalizedPageRankParams::alpha: cugraph::params::ClosedUnitF64
 pub cugraph::centrality::pagerank::PersonalizedPageRankParams::do_expensive_check: bool
-pub cugraph::centrality::pagerank::PersonalizedPageRankParams::epsilon: cugraph::params::NonNegativeF64
 pub cugraph::centrality::pagerank::PersonalizedPageRankParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::pagerank::PersonalizedPageRankParams::max_iterations: cugraph::params::IterationCount
+pub cugraph::centrality::pagerank::PersonalizedPageRankParams::tolerance: cugraph::params::NonNegativeF64
 impl core::default::Default for cugraph::centrality::pagerank::PersonalizedPageRankParams
 pub fn cugraph::centrality::pagerank::PersonalizedPageRankParams::default() -> Self
 pub struct cugraph::centrality::pagerank::PrecomputedWeights<'a, V: cugraph::types::CugraphElement, W: cugraph::types::CugraphElement>
@@ -72,18 +72,18 @@ pub cugraph::centrality::pagerank::PrecomputedWeights::vertices: &'a cugraph::ar
 pub mod cugraph::centrality::vertex
 pub struct cugraph::centrality::vertex::EigenvectorCentralityParams
 pub cugraph::centrality::vertex::EigenvectorCentralityParams::do_expensive_check: bool
-pub cugraph::centrality::vertex::EigenvectorCentralityParams::epsilon: cugraph::params::NonNegativeF64
 pub cugraph::centrality::vertex::EigenvectorCentralityParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::vertex::EigenvectorCentralityParams::max_iterations: cugraph::params::IterationCount
+pub cugraph::centrality::vertex::EigenvectorCentralityParams::tolerance: cugraph::params::NonNegativeF64
 impl core::default::Default for cugraph::centrality::vertex::EigenvectorCentralityParams
 pub fn cugraph::centrality::vertex::EigenvectorCentralityParams::default() -> Self
 pub struct cugraph::centrality::vertex::KatzCentralityParams
 pub cugraph::centrality::vertex::KatzCentralityParams::alpha: cugraph::params::NonNegativeF64
 pub cugraph::centrality::vertex::KatzCentralityParams::beta: cugraph::params::NonNegativeF64
 pub cugraph::centrality::vertex::KatzCentralityParams::do_expensive_check: bool
-pub cugraph::centrality::vertex::KatzCentralityParams::epsilon: cugraph::params::NonNegativeF64
 pub cugraph::centrality::vertex::KatzCentralityParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::vertex::KatzCentralityParams::max_iterations: cugraph::params::IterationCount
+pub cugraph::centrality::vertex::KatzCentralityParams::tolerance: cugraph::params::NonNegativeF64
 impl core::default::Default for cugraph::centrality::vertex::KatzCentralityParams
 pub fn cugraph::centrality::vertex::KatzCentralityParams::default() -> Self
 pub struct cugraph::centrality::BetweennessCentralityParams
@@ -127,9 +127,9 @@ impl core::fmt::Debug for cugraph::centrality::EdgeBetweennessCentralityResult
 pub fn cugraph::centrality::EdgeBetweennessCentralityResult::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct cugraph::centrality::EigenvectorCentralityParams
 pub cugraph::centrality::EigenvectorCentralityParams::do_expensive_check: bool
-pub cugraph::centrality::EigenvectorCentralityParams::epsilon: cugraph::params::NonNegativeF64
 pub cugraph::centrality::EigenvectorCentralityParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::EigenvectorCentralityParams::max_iterations: cugraph::params::IterationCount
+pub cugraph::centrality::EigenvectorCentralityParams::tolerance: cugraph::params::NonNegativeF64
 impl core::default::Default for cugraph::centrality::vertex::EigenvectorCentralityParams
 pub fn cugraph::centrality::vertex::EigenvectorCentralityParams::default() -> Self
 pub struct cugraph::centrality::HitsInitialHubs<'a, V: cugraph::types::CugraphElement, W: cugraph::types::CugraphElement>
@@ -137,10 +137,10 @@ pub cugraph::centrality::HitsInitialHubs::values: &'a cugraph::array::DeviceArra
 pub cugraph::centrality::HitsInitialHubs::vertices: &'a cugraph::array::DeviceArrayView<'a, V>
 pub struct cugraph::centrality::HitsParams
 pub cugraph::centrality::HitsParams::do_expensive_check: bool
-pub cugraph::centrality::HitsParams::epsilon: cugraph::params::NonNegativeF64
 pub cugraph::centrality::HitsParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::HitsParams::max_iterations: cugraph::params::IterationCount
 pub cugraph::centrality::HitsParams::normalize: bool
+pub cugraph::centrality::HitsParams::tolerance: cugraph::params::NonNegativeF64
 impl core::default::Default for cugraph::centrality::hits::HitsParams
 pub fn cugraph::centrality::hits::HitsParams::default() -> Self
 pub struct cugraph::centrality::HitsResult
@@ -163,17 +163,17 @@ pub struct cugraph::centrality::KatzCentralityParams
 pub cugraph::centrality::KatzCentralityParams::alpha: cugraph::params::NonNegativeF64
 pub cugraph::centrality::KatzCentralityParams::beta: cugraph::params::NonNegativeF64
 pub cugraph::centrality::KatzCentralityParams::do_expensive_check: bool
-pub cugraph::centrality::KatzCentralityParams::epsilon: cugraph::params::NonNegativeF64
 pub cugraph::centrality::KatzCentralityParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::KatzCentralityParams::max_iterations: cugraph::params::IterationCount
+pub cugraph::centrality::KatzCentralityParams::tolerance: cugraph::params::NonNegativeF64
 impl core::default::Default for cugraph::centrality::vertex::KatzCentralityParams
 pub fn cugraph::centrality::vertex::KatzCentralityParams::default() -> Self
 pub struct cugraph::centrality::PageRankParams
 pub cugraph::centrality::PageRankParams::alpha: cugraph::params::ClosedUnitF64
 pub cugraph::centrality::PageRankParams::do_expensive_check: bool
-pub cugraph::centrality::PageRankParams::epsilon: cugraph::params::NonNegativeF64
 pub cugraph::centrality::PageRankParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::PageRankParams::max_iterations: cugraph::params::IterationCount
+pub cugraph::centrality::PageRankParams::tolerance: cugraph::params::NonNegativeF64
 impl core::default::Default for cugraph::centrality::pagerank::PageRankParams
 pub fn cugraph::centrality::pagerank::PageRankParams::default() -> Self
 pub struct cugraph::centrality::PersonalizationVector<'a, V: cugraph::types::CugraphElement, W: cugraph::types::CugraphElement>
@@ -182,9 +182,9 @@ pub cugraph::centrality::PersonalizationVector::vertices: &'a cugraph::array::De
 pub struct cugraph::centrality::PersonalizedPageRankParams
 pub cugraph::centrality::PersonalizedPageRankParams::alpha: cugraph::params::ClosedUnitF64
 pub cugraph::centrality::PersonalizedPageRankParams::do_expensive_check: bool
-pub cugraph::centrality::PersonalizedPageRankParams::epsilon: cugraph::params::NonNegativeF64
 pub cugraph::centrality::PersonalizedPageRankParams::fail_on_nonconvergence: bool
 pub cugraph::centrality::PersonalizedPageRankParams::max_iterations: cugraph::params::IterationCount
+pub cugraph::centrality::PersonalizedPageRankParams::tolerance: cugraph::params::NonNegativeF64
 impl core::default::Default for cugraph::centrality::pagerank::PersonalizedPageRankParams
 pub fn cugraph::centrality::pagerank::PersonalizedPageRankParams::default() -> Self
 pub struct cugraph::centrality::PrecomputedWeights<'a, V: cugraph::types::CugraphElement, W: cugraph::types::CugraphElement>
@@ -194,9 +194,9 @@ pub mod cugraph::community
 pub mod cugraph::community::clustering
 pub struct cugraph::community::clustering::SpectralClusteringParams
 pub cugraph::community::clustering::SpectralClusteringParams::do_expensive_check: bool
-pub cugraph::community::clustering::SpectralClusteringParams::evs_tolerance: cugraph::params::HalfOpenUnitF64
 pub cugraph::community::clustering::SpectralClusteringParams::n_clusters: cugraph::params::ClusterCount
 pub cugraph::community::clustering::SpectralClusteringParams::n_eigenvectors: core::num::nonzero::NonZeroUsize
+pub cugraph::community::clustering::SpectralClusteringParams::tolerance: cugraph::params::HalfOpenUnitF64
 impl core::default::Default for cugraph::community::clustering::SpectralClusteringParams
 pub fn cugraph::community::clustering::SpectralClusteringParams::default() -> Self
 pub struct cugraph::community::clustering::SpectralClusteringResult(_)
@@ -356,9 +356,9 @@ impl core::fmt::Debug for cugraph::community::LouvainResult
 pub fn cugraph::community::LouvainResult::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct cugraph::community::SpectralClusteringParams
 pub cugraph::community::SpectralClusteringParams::do_expensive_check: bool
-pub cugraph::community::SpectralClusteringParams::evs_tolerance: cugraph::params::HalfOpenUnitF64
 pub cugraph::community::SpectralClusteringParams::n_clusters: cugraph::params::ClusterCount
 pub cugraph::community::SpectralClusteringParams::n_eigenvectors: core::num::nonzero::NonZeroUsize
+pub cugraph::community::SpectralClusteringParams::tolerance: cugraph::params::HalfOpenUnitF64
 impl core::default::Default for cugraph::community::clustering::SpectralClusteringParams
 pub fn cugraph::community::clustering::SpectralClusteringParams::default() -> Self
 pub struct cugraph::community::SpectralClusteringResult(_)
@@ -656,7 +656,7 @@ pub cugraph::layout::force_atlas2::ForceAtlas2Params::edge_weight_influence: cug
 pub cugraph::layout::force_atlas2::ForceAtlas2Params::gravity: cugraph::params::NonNegativeF64
 pub cugraph::layout::force_atlas2::ForceAtlas2Params::jitter_tolerance: cugraph::params::NonNegativeF64
 pub cugraph::layout::force_atlas2::ForceAtlas2Params::lin_log_mode: bool
-pub cugraph::layout::force_atlas2::ForceAtlas2Params::max_iter: cugraph::params::IterationCount
+pub cugraph::layout::force_atlas2::ForceAtlas2Params::max_iterations: cugraph::params::IterationCount
 pub cugraph::layout::force_atlas2::ForceAtlas2Params::outbound_attraction_distribution: bool
 pub cugraph::layout::force_atlas2::ForceAtlas2Params::overlap_scaling_ratio: cugraph::params::PositiveF64
 pub cugraph::layout::force_atlas2::ForceAtlas2Params::prevent_overlapping: bool
@@ -697,7 +697,7 @@ pub cugraph::layout::ForceAtlas2Params::edge_weight_influence: cugraph::params::
 pub cugraph::layout::ForceAtlas2Params::gravity: cugraph::params::NonNegativeF64
 pub cugraph::layout::ForceAtlas2Params::jitter_tolerance: cugraph::params::NonNegativeF64
 pub cugraph::layout::ForceAtlas2Params::lin_log_mode: bool
-pub cugraph::layout::ForceAtlas2Params::max_iter: cugraph::params::IterationCount
+pub cugraph::layout::ForceAtlas2Params::max_iterations: cugraph::params::IterationCount
 pub cugraph::layout::ForceAtlas2Params::outbound_attraction_distribution: bool
 pub cugraph::layout::ForceAtlas2Params::overlap_scaling_ratio: cugraph::params::PositiveF64
 pub cugraph::layout::ForceAtlas2Params::prevent_overlapping: bool

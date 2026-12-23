@@ -133,7 +133,7 @@ explicit cuGraph function runs on the GPU. The session opts into graph SQL with
 
 `vector_search` searches three two-dimensional catalog vectors for the two
 nearest to `(0, 0)`. The UDTF receives an `Int64` id followed by `Float32`
-dimensions; names are joined back after the search. `l2_expanded` returns
+dimensions; names are joined back after the search. `sqeuclidean` returns
 squared Euclidean distance.
 
 The result contains `Notebook` at distance `0` and `Pencil` at distance `1`, in

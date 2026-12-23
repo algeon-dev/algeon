@@ -543,7 +543,7 @@ def validate_graph_probes(
             "mean_absolute_score_error": sum(errors) / len(errors) if errors else None,
             "tolerance": score_tolerance,
             "tolerance_basis": (
-                "SQL default epsilon 1e-5" if name == "personalized_pagerank"
+                "SQL default tolerance 1e-5" if name == "personalized_pagerank"
                 else "configured graph probe tolerance"
             ),
             "matches": (
@@ -605,7 +605,7 @@ def validate_graph_probes(
             )
             probes["hits"]["semantics"] = (
                 "NetworkX HITS on an unweighted directed graph, matching SQL input "
-                "projection SELECT src, dst; epsilon 1e-5, 100 iterations, normalized."
+                "projection SELECT src, dst; tolerance 1e-5, 100 iterations, normalized."
             )
         except Exception as error:
             probes["hits"] = {"matches": None, "cpu_error": str(error)}
