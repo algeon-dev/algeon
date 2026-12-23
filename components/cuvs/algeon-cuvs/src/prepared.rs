@@ -341,14 +341,18 @@ fn require_element<T: DeviceElement>(element: TypeId, operation: &'static str) -
     Ok(())
 }
 
-fn require_device_export(export: &PreparedColumnExport<'_>, operation: &'static str) -> Result<()> {
+pub(crate) fn require_device_export(export: &PreparedColumnExport<'_>, operation: &'static str) -> Result<()> {
     if export.profile() != PreparedExportProfile::Device {
         return Err(invalid_input(operation, "cuVS requires a prepared device export"));
     }
     Ok(())
 }
 
-fn require_binding_device(binding: &BufferBinding<'_>, expected_device: i32, operation: &'static str) -> Result<i32> {
+pub(crate) fn require_binding_device(
+    binding: &BufferBinding<'_>,
+    expected_device: i32,
+    operation: &'static str,
+) -> Result<i32> {
     let device = match binding.placement() {
         Placement::CudaDevice { device } => *device,
         Placement::Host => {

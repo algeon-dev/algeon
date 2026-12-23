@@ -22,7 +22,7 @@ use super::{
 use crate::{
     metrics::{
         BoundaryMetrics, DynamicFilterSourceSnapshot, GraphAlgorithmRuntimeMetrics, OperatorMetrics, QueryMetrics,
-        SourceReadRuntimeMetrics, VectorIndexCacheOutcome,
+        SourceReadRuntimeMetrics, VectorIndexCacheRow,
     },
     observability::graph_observation::GraphMeasuredPeakProvenance,
 };
@@ -469,8 +469,8 @@ impl MetricsRecorder {
     // ---- vector ----------------------------------------------------------
 
     /// Records how one vector search used the resident index cache.
-    pub fn record_vector_index_cache(&self, outcome: VectorIndexCacheOutcome) {
-        self.apply(|metrics| metrics.vector_index_cache_rows.push(outcome));
+    pub fn record_vector_index_cache(&self, row: VectorIndexCacheRow) {
+        self.apply(|metrics| metrics.vector_index_cache_rows.push(row));
     }
 
     // ---- tasks and budgets -------------------------------------------------

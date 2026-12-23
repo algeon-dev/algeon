@@ -1,0 +1,208 @@
+//! Separation of a filtered dataset into its rows and its predicate.
+//!
+//! An index covers a whole table, so a call over `SELECT id, v FROM t WHERE p`
+//! can use the index of `t` when `p` is evaluated apart from the scan. This
+//! module derives two relations from the dataset argument: the same relation
+//! without its predicates, and one Boolean column with the value of `p` for
+//! every row of `t`. Whether both read the same rows in the same order is
+//! decided later, on the lowered native plans.
+
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType, Field};
+use datafusion::{
+    catalog::Session,
+    common::{Column, DFSchema, Result, tree_node::TreeNode},
+    execution::{SessionState, SessionStateBuilder},
+    logical_expr::{
+        Expr, LogicalPlan, LogicalPlanBuilder, Projection, SubqueryAlias, TableScan, Union, lit, utils::conjunction,
+    },
+    physical_plan::ExecutionPlan,
+    physical_planner::PhysicalPlanner,
+};
+
+/// The two relations that replace a filtered dataset in an index search.
+pub(crate) struct RowFilterRelations {
+    /// The dataset argument without its predicates.
+    pub(crate) dataset: Arc<dyn ExecutionPlan>,
+    /// The value of the predicates for each row of `dataset`.
+    pub(crate) kept_rows: Arc<dyn ExecutionPlan>,
+}
+
+impl RowFilterRelations {
+    /// Roles of the two relations, in child order.
+    pub(crate) const ROLES: [&'static str; 2] = ["indexed_dataset", "row_filter"];
+    /// The Boolean column of `kept_rows`.
+    pub(crate) const KEPT_COLUMN: &'static str = "__algeon_kept_row";
+
+    /// Plans both relations for `dataset`, an optimized relation argument.
+    /// Returns `None` for a dataset without a predicate and for one that is
+    /// not built from scans, filters, column projections and unions.
+    pub(super) async fn plan(
+        planner: &dyn PhysicalPlanner,
+        dataset: &LogicalPlan,
+        session: &dyn Session,
+    ) -> Result<Option<Self>> {
+        let Some(session) = session.as_any().downcast_ref::<SessionState>() else {
+            return Ok(None);
+        };
+        if !has_predicate(dataset) {
+            return Ok(None);
+        }
+        let (Some(whole), Some(kept)) = (without_predicates(dataset)?, KeptRows::derive(dataset)?) else {
+            return Ok(None);
+        };
+        // The physical optimizer runs on the finished plan of the query, which
+        // contains both relations.
+        let session =
+            SessionStateBuilder::new_from_existing(session.clone()).with_physical_optimizer_rules(Vec::new()).build();
+        let kept = LogicalPlanBuilder::from(kept.plan)
+            .project([Expr::Column(kept.column).alias(Self::KEPT_COLUMN)])?
+            .build()?;
+        let dataset = planner.create_physical_plan(&session.optimize(&whole)?, &session).await?;
+        let kept_rows = planner.create_physical_plan(&session.optimize(&kept)?, &session).await?;
+        Ok(Some(Self { dataset, kept_rows }))
+    }
+}
+
+fn has_predicate(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Filter(_) => true,
+        LogicalPlan::TableScan(scan) => !scan.filters.is_empty(),
+        _ => plan.inputs().into_iter().any(has_predicate),
+    }
+}
+
+/// `plan` with every predicate removed, or `None` when an operator of `plan`
+/// does more than select rows and columns.
+fn without_predicates(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
+    Ok(match plan {
+        LogicalPlan::TableScan(scan) => unlimited_scan(scan, scan.projection.clone())?,
+        LogicalPlan::Filter(filter) => without_predicates(&filter.input)?,
+        LogicalPlan::Projection(projection) => match without_predicates(&projection.input)? {
+            Some(input) => {
+                Some(LogicalPlan::Projection(Projection::try_new(projection.expr.clone(), Arc::new(input))?))
+            },
+            None => None,
+        },
+        LogicalPlan::SubqueryAlias(alias) => match without_predicates(&alias.input)? {
+            Some(input) => {
+                Some(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(Arc::new(input), alias.alias.clone())?))
+            },
+            None => None,
+        },
+        LogicalPlan::Union(union) => {
+            let mut inputs = Vec::with_capacity(union.inputs.len());
+            for input in &union.inputs {
+                let Some(input) = without_predicates(input)? else {
+                    return Ok(None);
+                };
+                inputs.push(Arc::new(input));
+            }
+            Some(LogicalPlan::Union(Union { inputs, schema: Arc::clone(&union.schema) }))
+        },
+        _ => None,
+    })
+}
+
+/// The rows of a scan without its filters. A scan with a row limit returns
+/// `None`: which rows it reads depends on the filters.
+fn unlimited_scan(scan: &TableScan, projection: Option<Vec<usize>>) -> Result<Option<LogicalPlan>> {
+    if scan.fetch.is_some() {
+        return Ok(None);
+    }
+    LogicalPlanBuilder::scan(scan.table_name.clone(), Arc::clone(&scan.source), projection)?.build().map(Some)
+}
+
+/// A relation without predicates that carries their value in a column after
+/// the columns of the original relation.
+struct KeptRows {
+    plan: LogicalPlan,
+    column: Column,
+}
+
+impl KeptRows {
+    fn derive(plan: &LogicalPlan) -> Result<Option<Self>> {
+        match plan {
+            // Filters can read columns outside the projection of the scan.
+            LogicalPlan::TableScan(scan) => {
+                let predicate = conjunction(scan.filters.clone()).unwrap_or_else(|| lit(true));
+                match unlimited_scan(scan, None)? {
+                    Some(rows) if is_row_predicate(&predicate) => {
+                        let columns = scan.projected_schema.columns().into_iter().map(Expr::Column).collect();
+                        Self::project(rows, columns, predicate).map(Some)
+                    },
+                    _ => Ok(None),
+                }
+            },
+            LogicalPlan::Filter(filter) => match Self::derive(&filter.input)? {
+                Some(input) if is_row_predicate(&filter.predicate) => {
+                    let predicate = Expr::Column(input.column.clone()).and(filter.predicate.clone());
+                    let columns = input.plan.schema().columns().into_iter().filter(|column| *column != input.column);
+                    let expressions = columns.map(Expr::Column).collect();
+                    Self::project(input.plan, expressions, predicate).map(Some)
+                },
+                _ => Ok(None),
+            },
+            LogicalPlan::Projection(projection) => match Self::derive(&projection.input)? {
+                Some(input) if !projection.expr.iter().any(Expr::is_volatile) => {
+                    let kept = Expr::Column(input.column);
+                    Self::project(input.plan, projection.expr.clone(), kept).map(Some)
+                },
+                _ => Ok(None),
+            },
+            LogicalPlan::SubqueryAlias(alias) => match Self::derive(&alias.input)? {
+                Some(input) => {
+                    let column = Column::new(Some(alias.alias.clone()), RowFilterRelations::KEPT_COLUMN);
+                    let plan = SubqueryAlias::try_new(Arc::new(input.plan), alias.alias.clone())?;
+                    Ok(Some(Self { plan: LogicalPlan::SubqueryAlias(plan), column }))
+                },
+                None => Ok(None),
+            },
+            LogicalPlan::Union(union) => {
+                let mut inputs = Vec::with_capacity(union.inputs.len());
+                for input in &union.inputs {
+                    let Some(input) = Self::derive(input)? else {
+                        return Ok(None);
+                    };
+                    inputs.push(Arc::new(input.plan));
+                }
+                // A union binds its inputs by position, and every input ends with its kept column.
+                let kept = Field::new(RowFilterRelations::KEPT_COLUMN, DataType::Boolean, true);
+                let fields = union
+                    .schema
+                    .iter()
+                    .map(|(qualifier, field)| (qualifier.cloned(), Arc::clone(field)))
+                    .chain([(None, Arc::new(kept))])
+                    .collect();
+                let schema = Arc::new(DFSchema::new_with_metadata(fields, union.schema.metadata().clone())?);
+                Ok(Some(Self {
+                    plan: LogicalPlan::Union(Union { inputs, schema }),
+                    column: Self::unqualified_column(),
+                }))
+            },
+            _ => Ok(None),
+        }
+    }
+
+    fn unqualified_column() -> Column {
+        Column::from_name(RowFilterRelations::KEPT_COLUMN)
+    }
+
+    fn project(plan: LogicalPlan, mut expressions: Vec<Expr>, predicate: Expr) -> Result<Self> {
+        expressions.push(predicate.alias(RowFilterRelations::KEPT_COLUMN));
+        let plan = LogicalPlanBuilder::from(plan).project(expressions)?.build()?;
+        Ok(Self { plan, column: Self::unqualified_column() })
+    }
+}
+
+/// Whether the value of `predicate` depends only on the row it is evaluated for.
+fn is_row_predicate(predicate: &Expr) -> bool {
+    !predicate.is_volatile()
+        && !predicate.contains_outer()
+        && !predicate
+            .exists(|expression| {
+                Ok(matches!(expression, Expr::Exists(_) | Expr::InSubquery(_) | Expr::ScalarSubquery(_)))
+            })
+            .unwrap_or(true)
+}

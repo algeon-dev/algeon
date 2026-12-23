@@ -74,6 +74,6 @@ import Examples from '../_examples/cuvs_brute_force_knn.mdx';
 ## Limits
 
 - Builds an exact query-local index over the evaluated dataset relation; it does not persist an ANN index or replace a vector database.
-- The evaluated dataset must be non-empty. A dataset with fewer than k rows returns one row per dataset row for each query. An empty query relation may return an empty result with the stable schema.
+- A dataset with fewer than k rows returns one row per dataset row for each query, and an empty dataset returns no rows. An empty query relation may return an empty result with the stable schema.
 - Dataset and query vector dimensions must match after both relation children are evaluated.
 - Distances repeat between runs; neighbors that tie at the k-th distance can differ, because candidate merge order is not fixed.

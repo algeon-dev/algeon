@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     ops::Deref,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -28,11 +29,11 @@ use cudf::{
     },
 };
 use cuvs::{
-    BruteForceIndex, CagraBuildAlgo, CagraElement, CagraIndex, CagraIndexParams, CagraSearchParams, CuvsResources,
-    DeviceBuffer, DistanceMetric, ErrorKind, IvfElement, IvfFlatIndex, IvfFlatIndexParams, IvfFlatSearchParams,
-    IvfPqIndex, IvfPqIndexParams, IvfPqSearchParams, KMeansInit, KMeansMetric, KMeansModel, KMeansParams, MatrixLayout,
-    OwnedMatrix, PcaOutputBuffers, PcaParams, StreamPoolCoverage, ValidatedDeviceTensor, fit_transform_owned,
-    pairwise_distance_into, select_k_into,
+    BruteForceIndex, CagraBuildAlgo, CagraElement, CagraIndex, CagraIndexParams, CagraSearchAlgo, CagraSearchParams,
+    CuvsResources, DeviceBuffer, DistanceMetric, ErrorKind, IndexShape, IvfElement, IvfFlatIndex, IvfFlatIndexParams,
+    IvfFlatSearchParams, IvfPqIndex, IvfPqIndexParams, IvfPqSearchParams, KMeansInit, KMeansMetric, KMeansModel,
+    KMeansParams, MatrixLayout, OwnedMatrix, PcaOutputBuffers, PcaParams, RowFilter, StreamPoolCoverage,
+    ValidatedDeviceTensor, fit_transform_owned, pairwise_distance_into, select_k_into,
 };
 
 #[derive(Debug)]
@@ -605,7 +606,15 @@ fn ivf_flat_all_metrics_match_brute_force_when_every_list_is_probed() {
         let mut ids = DeviceBuffer::<i64>::new(&resources, 9).unwrap();
         let mut distances = DeviceBuffer::<f32>::new(&resources, 9).unwrap();
         index
-            .search_into(&resources, &query_matrix, 3, IvfFlatSearchParams { n_probes: 3 }, &mut ids, &mut distances)
+            .search_into(
+                &resources,
+                &query_matrix,
+                3,
+                IvfFlatSearchParams { n_probes: 3 },
+                None,
+                &mut ids,
+                &mut distances,
+            )
             .unwrap();
         assert_eq!(i64_to_host(&runtime, ids), oracle_ids, "metric {metric:?} recall@3");
         let max_error = f32_to_host(&runtime, distances)
@@ -634,7 +643,7 @@ fn ivf_flat_marks_unprobed_slots_and_rejects_foreign_bindings() {
     let mut ids = DeviceBuffer::<i64>::new(&resources, 8).unwrap();
     let mut distances = DeviceBuffer::<f32>::new(&resources, 8).unwrap();
     index
-        .search_into(&resources, &query_matrix, 8, IvfFlatSearchParams { n_probes: 1 }, &mut ids, &mut distances)
+        .search_into(&resources, &query_matrix, 8, IvfFlatSearchParams { n_probes: 1 }, None, &mut ids, &mut distances)
         .unwrap();
     let ids = i64_to_host(&runtime, ids);
     let distances = f32_to_host(&runtime, distances);
@@ -685,7 +694,7 @@ fn ivf_single_probe_search_finds_each_wide_row_in_its_blob_list() {
         let flat = IvfFlatIndex::build(&resources, &matrix, IvfFlatIndexParams::new(metric, blobs as u32)).unwrap();
         let mut ids = DeviceBuffer::<i64>::new(&resources, rows * k).unwrap();
         let mut distances = DeviceBuffer::<f32>::new(&resources, rows * k).unwrap();
-        flat.search_into(&resources, &matrix, k, IvfFlatSearchParams { n_probes: 1 }, &mut ids, &mut distances)
+        flat.search_into(&resources, &matrix, k, IvfFlatSearchParams { n_probes: 1 }, None, &mut ids, &mut distances)
             .unwrap();
         assert_rows_found("IVF-Flat", metric, i64_to_host(&runtime, ids), true);
         flat.close().unwrap();
@@ -696,7 +705,8 @@ fn ivf_single_probe_search_finds_each_wide_row_in_its_blob_list() {
         let pq = IvfPqIndex::build(&resources, &matrix, params).unwrap();
         let mut ids = DeviceBuffer::<i64>::new(&resources, rows * k).unwrap();
         let mut distances = DeviceBuffer::<f32>::new(&resources, rows * k).unwrap();
-        pq.search_into(&resources, &matrix, k, IvfPqSearchParams { n_probes: 1 }, &mut ids, &mut distances).unwrap();
+        pq.search_into(&resources, &matrix, k, IvfPqSearchParams { n_probes: 1 }, None, &mut ids, &mut distances)
+            .unwrap();
         assert_rows_found("IVF-PQ", metric, i64_to_host(&runtime, ids), false);
         pq.close().unwrap();
     }
@@ -755,7 +765,15 @@ fn ivf_pq_metrics_recall_against_brute_force_and_mark_missing_slots() {
         let mut ids = DeviceBuffer::<i64>::new(&resources, 8 * k).unwrap();
         let mut distances = DeviceBuffer::<f32>::new(&resources, 8 * k).unwrap();
         index
-            .search_into(&resources, &query_matrix, k, IvfPqSearchParams { n_probes: 8 }, &mut ids, &mut distances)
+            .search_into(
+                &resources,
+                &query_matrix,
+                k,
+                IvfPqSearchParams { n_probes: 8 },
+                None,
+                &mut ids,
+                &mut distances,
+            )
             .unwrap();
         let ids = i64_to_host(&runtime, ids);
         let distances = f32_to_host(&runtime, distances);
@@ -816,7 +834,7 @@ fn ivf_pq_metrics_recall_against_brute_force_and_mark_missing_slots() {
     let mut ids = DeviceBuffer::<i64>::new(&resources, 640).unwrap();
     let mut distances = DeviceBuffer::<f32>::new(&resources, 640).unwrap();
     index
-        .search_into(&resources, &query_matrix, 80, IvfPqSearchParams { n_probes: 1 }, &mut ids, &mut distances)
+        .search_into(&resources, &query_matrix, 80, IvfPqSearchParams { n_probes: 1 }, None, &mut ids, &mut distances)
         .unwrap();
     let ids = i64_to_host(&runtime, ids);
     let distances = f32_to_host(&runtime, distances);
@@ -871,7 +889,7 @@ fn cagra_metrics_and_nn_descent_search_a_padded_dataset() {
         let mut ids = DeviceBuffer::<i64>::new(&resources, samples.len()).unwrap();
         let mut distances = DeviceBuffer::<f32>::new(&resources, samples.len()).unwrap();
         index
-            .search_into(&resources, &query_matrix, 1, CagraSearchParams::default(), &mut ids, &mut distances)
+            .search_into(&resources, &query_matrix, 1, CagraSearchParams::default(), None, &mut ids, &mut distances)
             .unwrap();
         let ids = i64_to_host(&runtime, ids);
         let distances = f32_to_host(&runtime, distances);
@@ -893,7 +911,9 @@ fn cagra_metrics_and_nn_descent_search_a_padded_dataset() {
     let index = CagraIndex::build(&resources, &matrix, build).unwrap();
     let mut ids = DeviceBuffer::<i64>::new(&resources, samples.len()).unwrap();
     let mut distances = DeviceBuffer::<f32>::new(&resources, samples.len()).unwrap();
-    index.search_into(&resources, &query_matrix, 1, CagraSearchParams::default(), &mut ids, &mut distances).unwrap();
+    index
+        .search_into(&resources, &query_matrix, 1, CagraSearchParams::default(), None, &mut ids, &mut distances)
+        .unwrap();
     assert!(i64_to_host(&runtime, ids).iter().all(|id| (0..rows as i64).contains(id)));
     let k = 256;
     let mut wide_ids = DeviceBuffer::<i64>::new(&resources, samples.len() * k).unwrap();
@@ -904,6 +924,7 @@ fn cagra_metrics_and_nn_descent_search_a_padded_dataset() {
             &query_matrix,
             k,
             CagraSearchParams { itopk_size: k, max_iterations: 1, ..CagraSearchParams::default() },
+            None,
             &mut wide_ids,
             &mut wide_distances,
         )
@@ -944,7 +965,9 @@ fn cagra_owns_a_padded_copy_for_unaligned_device_rows() {
     let queries = query.as_validated_matrix(&resources, 1, dimensions).unwrap();
     let mut neighbors = DeviceBuffer::<i64>::new(&resources, 1).unwrap();
     let mut distances = DeviceBuffer::<f32>::new(&resources, 1).unwrap();
-    index.search_into(&resources, &queries, 1, CagraSearchParams::default(), &mut neighbors, &mut distances).unwrap();
+    index
+        .search_into(&resources, &queries, 1, CagraSearchParams::default(), None, &mut neighbors, &mut distances)
+        .unwrap();
     assert_eq!(i64_to_host(&runtime, neighbors), [0]);
     assert!(f32_to_host(&runtime, distances)[0] < 1e-4);
     index.close().unwrap();
@@ -1059,7 +1082,7 @@ fn cache_scope_indexes_serve_concurrent_callers() {
             },
             |index, resources, queries, ids, distances| {
                 let params = CagraSearchParams { itopk_size: 128, search_width: 4, ..CagraSearchParams::default() };
-                index.search_into(resources, queries, 4, params, ids, distances).unwrap();
+                index.search_into(resources, queries, 4, params, None, ids, distances).unwrap();
             },
             |index| index.close().unwrap(),
         );
@@ -1071,7 +1094,9 @@ fn cache_scope_indexes_serve_concurrent_callers() {
             IvfFlatIndex::build(resources, &tensor, IvfFlatIndexParams::new(DistanceMetric::L2Expanded, 8)).unwrap()
         },
         |index, resources, queries, ids, distances| {
-            index.search_into(resources, queries, 4, IvfFlatSearchParams { n_probes: 8 }, ids, distances).unwrap();
+            index
+                .search_into(resources, queries, 4, IvfFlatSearchParams { n_probes: 8 }, None, ids, distances)
+                .unwrap();
         },
         |index| index.close().unwrap(),
     );
@@ -1082,10 +1107,311 @@ fn cache_scope_indexes_serve_concurrent_callers() {
             IvfPqIndex::build(resources, &tensor, IvfPqIndexParams::new(DistanceMetric::L2Expanded, 8)).unwrap()
         },
         |index, resources, queries, ids, distances| {
-            index.search_into(resources, queries, 4, IvfPqSearchParams { n_probes: 8 }, ids, distances).unwrap();
+            index.search_into(resources, queries, 4, IvfPqSearchParams { n_probes: 8 }, None, ids, distances).unwrap();
         },
         |index| index.close().unwrap(),
     );
+}
+
+/// Neighbors that an exact scan of the kept rows returns, nearest first.
+fn exact_neighbors(points: &[f32], dimensions: usize, query: &[f32], k: usize, keep: &[bool]) -> Vec<i64> {
+    let mut rows = points
+        .chunks(dimensions)
+        .enumerate()
+        .filter(|(row, _)| keep[*row])
+        .map(|(row, point)| (squared_l2_oracle(query, point), row as i64))
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
+    rows.into_iter().take(k).map(|(_, row)| row).collect()
+}
+
+/// An index with the search and file calls that every ANN type has.
+trait StoredIndex: Sized {
+    fn build(resources: &CuvsResources, dataset: OwnedMatrix<f32>) -> Self;
+    fn save(&self, resources: &CuvsResources, path: &Path) -> cuvs::Result<()>;
+    unsafe fn load(resources: &CuvsResources, path: &Path, shape: IndexShape) -> cuvs::Result<Self>;
+    fn search(
+        &self,
+        resources: &CuvsResources,
+        queries: &ValidatedDeviceTensor<'_, f32>,
+        k: usize,
+        filter: Option<&RowFilter<'_>>,
+        ids: &mut DeviceBuffer<i64>,
+        distances: &mut DeviceBuffer<f32>,
+    ) -> cuvs::Result<()>;
+}
+
+impl StoredIndex for IvfFlatIndex<f32> {
+    fn build(resources: &CuvsResources, dataset: OwnedMatrix<f32>) -> Self {
+        let tensor = dataset.as_validated_tensor(resources).unwrap();
+        Self::build(resources, &tensor, IvfFlatIndexParams::new(DistanceMetric::L2Expanded, 8)).unwrap()
+    }
+    fn save(&self, resources: &CuvsResources, path: &Path) -> cuvs::Result<()> {
+        self.serialize(resources, path)
+    }
+    unsafe fn load(resources: &CuvsResources, path: &Path, shape: IndexShape) -> cuvs::Result<Self> {
+        unsafe { Self::deserialize(resources, path, shape) }
+    }
+    fn search(
+        &self,
+        resources: &CuvsResources,
+        queries: &ValidatedDeviceTensor<'_, f32>,
+        k: usize,
+        filter: Option<&RowFilter<'_>>,
+        ids: &mut DeviceBuffer<i64>,
+        distances: &mut DeviceBuffer<f32>,
+    ) -> cuvs::Result<()> {
+        self.search_into(resources, queries, k, IvfFlatSearchParams { n_probes: 8 }, filter, ids, distances).map(|_| ())
+    }
+}
+
+impl StoredIndex for IvfPqIndex<f32> {
+    fn build(resources: &CuvsResources, dataset: OwnedMatrix<f32>) -> Self {
+        let tensor = dataset.as_validated_tensor(resources).unwrap();
+        Self::build(resources, &tensor, IvfPqIndexParams::new(DistanceMetric::L2Expanded, 8)).unwrap()
+    }
+    fn save(&self, resources: &CuvsResources, path: &Path) -> cuvs::Result<()> {
+        self.serialize(resources, path)
+    }
+    unsafe fn load(resources: &CuvsResources, path: &Path, shape: IndexShape) -> cuvs::Result<Self> {
+        unsafe { Self::deserialize(resources, path, shape, DistanceMetric::L2Expanded) }
+    }
+    fn search(
+        &self,
+        resources: &CuvsResources,
+        queries: &ValidatedDeviceTensor<'_, f32>,
+        k: usize,
+        filter: Option<&RowFilter<'_>>,
+        ids: &mut DeviceBuffer<i64>,
+        distances: &mut DeviceBuffer<f32>,
+    ) -> cuvs::Result<()> {
+        self.search_into(resources, queries, k, IvfPqSearchParams { n_probes: 8 }, filter, ids, distances).map(|_| ())
+    }
+}
+
+impl StoredIndex for CagraIndex<'static, f32> {
+    fn build(resources: &CuvsResources, dataset: OwnedMatrix<f32>) -> Self {
+        let mut params = CagraIndexParams::new(DistanceMetric::L2Expanded);
+        params.graph_degree = 16;
+        params.intermediate_graph_degree = 32;
+        Self::build_owned(resources, dataset, params).unwrap()
+    }
+    fn save(&self, resources: &CuvsResources, path: &Path) -> cuvs::Result<()> {
+        self.serialize(resources, path)
+    }
+    unsafe fn load(resources: &CuvsResources, path: &Path, shape: IndexShape) -> cuvs::Result<Self> {
+        unsafe { Self::deserialize(resources, path, shape) }
+    }
+    fn search(
+        &self,
+        resources: &CuvsResources,
+        queries: &ValidatedDeviceTensor<'_, f32>,
+        k: usize,
+        filter: Option<&RowFilter<'_>>,
+        ids: &mut DeviceBuffer<i64>,
+        distances: &mut DeviceBuffer<f32>,
+    ) -> cuvs::Result<()> {
+        let params = CagraSearchParams { itopk_size: 128, search_width: 4, ..CagraSearchParams::default() };
+        self.search_into(resources, queries, k, params, filter, ids, distances).map(|_| ())
+    }
+}
+
+/// Searches an index and the index loaded from its file, each in its own
+/// cache scope, under filters that keep all, some and fewer than `k` rows.
+/// `minimum_recall` is in tenths; 10 requires the exact neighbors.
+fn assert_filters_and_files_keep_the_neighbors<I: StoredIndex>(dimensions: usize, minimum_recall: usize) {
+    const ROWS: usize = 1024;
+    const K: usize = 10;
+    let points = scattered_points(ROWS, dimensions);
+    let (runtime, resources, _reservation) = resources();
+    let domain = CacheAllocationDomain::new(runtime.device(), TEST_RESERVATION_LIMIT_BYTES as u64).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("index");
+    let shape = IndexShape { rows: ROWS, columns: dimensions };
+    let in_scope = |make: &dyn Fn(&Runtime, &CuvsResources) -> cuvs::Result<I>| {
+        let scope = domain.allocation_scope().unwrap();
+        let index = {
+            let runtime = Arc::new(scope.runtime().clone());
+            let resources = CuvsResources::for_runtime(Arc::clone(&runtime)).unwrap();
+            let _coverage = resources.stream_pool_coverage(None).unwrap();
+            make(&runtime, &resources)
+        };
+        scope.synchronize().unwrap();
+        (index, scope)
+    };
+    let (built, built_scope) =
+        in_scope(&|runtime, resources| Ok(I::build(resources, pack_points(runtime, resources, &points, dimensions))));
+    let built = built.unwrap();
+    built.save(&resources, &path).unwrap();
+    let (loaded, loaded_scope) = in_scope(&|_, resources| unsafe { I::load(resources, &path, shape) });
+    let loaded = loaded.unwrap();
+    assert!(loaded_scope.usage().unwrap().current_bytes > 0, "the loaded index must allocate in its scope");
+
+    let queries = (0..16).map(|query| query * 61).collect::<Vec<_>>();
+    let query_points = queries
+        .iter()
+        .flat_map(|row| points[row * dimensions..(row + 1) * dimensions].iter().copied())
+        .collect::<Vec<_>>();
+    let query_data = DeviceBuffer::from_slice(&resources, &query_points).unwrap();
+    let query_matrix = query_data.as_validated_matrix(&resources, queries.len(), dimensions).unwrap();
+    for (label, keep) in [
+        ("every third row", (0..ROWS).map(|row| row % 3 == 1).collect::<Vec<_>>()),
+        ("four rows", (0..ROWS).map(|row| [0, 31, 32, 1023].contains(&row)).collect()),
+        ("no filter", vec![true; ROWS]),
+    ] {
+        let mask = keep.iter().map(|keep| keep.then_some(true)).collect::<Vec<_>>();
+        let mask = runtime.series_opt(&mask).unwrap();
+        let export = mask.try_prepare_device_column_export().unwrap();
+        let filter = (label != "no filter").then(|| resources.activate_row_filter(&export).unwrap());
+        for (origin, index) in [("built", &built), ("loaded", &loaded)] {
+            let mut ids = DeviceBuffer::<i64>::new(&resources, queries.len() * K).unwrap();
+            let mut distances = DeviceBuffer::<f32>::new(&resources, queries.len() * K).unwrap();
+            index
+                .search(&resources, &query_matrix, K, filter.as_ref().map(|f| f.filter()), &mut ids, &mut distances)
+                .unwrap();
+            let mut hits = 0;
+            let mut expected = 0;
+            for (query, ids) in query_points.chunks(dimensions).zip(i64_to_host(&runtime, ids).chunks(K)) {
+                let found = ids.iter().copied().filter(|id| *id != i64::MAX).collect::<Vec<_>>();
+                assert!(found.iter().all(|id| keep[*id as usize]), "{origin}, {label}: {found:?}");
+                let exact = exact_neighbors(&points, dimensions, query, K, &keep);
+                hits += exact.iter().filter(|id| found.contains(id)).count();
+                expected += exact.len();
+            }
+            assert!(hits * 10 >= expected * minimum_recall, "{origin}, {label}: recall {hits}/{expected}");
+        }
+        if let Some(filter) = filter {
+            let _ = filter.complete().unwrap();
+        }
+    }
+
+    let wrong_shape = IndexShape { rows: ROWS, columns: dimensions + 1 };
+    let (rejected, rejected_scope) = in_scope(&|_, resources| unsafe { I::load(resources, &path, wrong_shape) });
+    assert_eq!(rejected.err().expect("another shape").kind(), ErrorKind::InvalidInput);
+    assert_eq!(rejected_scope.usage().unwrap().current_bytes, 0, "a rejected file must release its memory");
+
+    runtime.synchronize().unwrap();
+    drop((built, loaded));
+    for scope in [built_scope, loaded_scope] {
+        scope.synchronize().unwrap();
+        assert_eq!(scope.usage().unwrap().current_bytes, 0);
+    }
+}
+
+fn filters_and_index_files_keep_the_neighbors() {
+    assert_filters_and_files_keep_the_neighbors::<IvfFlatIndex<f32>>(8, 10);
+    assert_filters_and_files_keep_the_neighbors::<IvfPqIndex<f32>>(8, 8);
+    // Eight dimensions store the dataset behind a padded view, seven an owning padded copy.
+    for dimensions in [8, 7] {
+        assert_filters_and_files_keep_the_neighbors::<CagraIndex<'static, f32>>(dimensions, 9);
+    }
+}
+
+/// Every query must receive `k` distinct kept rows, nearest first. The single
+/// CTA search has one list layout up to 256 candidates per iteration and
+/// another above, and two sorts by list length.
+fn filtered_cagra_searches_return_full_sorted_results_with_every_algorithm() {
+    const ROWS: usize = 4096;
+    const QUERIES: usize = 1024;
+    const DIMENSIONS: usize = 8;
+    const K: usize = 10;
+    let (runtime, resources, _reservation) = resources();
+    let points = scattered_points(ROWS, DIMENSIONS);
+    let dataset = pack_points(&runtime, &resources, &points, DIMENSIONS);
+    let mut params = CagraIndexParams::new(DistanceMetric::L2Expanded);
+    params.graph_degree = 16;
+    params.intermediate_graph_degree = 32;
+    let index = CagraIndex::build_owned(&resources, dataset, params).unwrap();
+    let query_data = DeviceBuffer::from_slice(&resources, &points[..QUERIES * DIMENSIONS]).unwrap();
+    let queries = query_data.as_validated_matrix(&resources, QUERIES, DIMENSIONS).unwrap();
+    for (kept_of, required_recall) in [(2, 98), (8, 95), (1024, 0)] {
+        let keep = (0..ROWS).map(|row| row % kept_of == 1).collect::<Vec<_>>();
+        let mask = keep.iter().map(|keep| keep.then_some(true)).collect::<Vec<_>>();
+        let mask = runtime.series_opt(&mask).unwrap();
+        let export = mask.try_prepare_device_column_export().unwrap();
+        let filter = resources.activate_row_filter(&export).unwrap();
+        let exact = (0..QUERIES)
+            .map(|query| {
+                let query = &points[query * DIMENSIONS..(query + 1) * DIMENSIONS];
+                exact_neighbors(&points, DIMENSIONS, query, K, &keep)
+            })
+            .collect::<Vec<_>>();
+        for (search_algo, itopk_size, search_width) in [
+            (CagraSearchAlgo::SingleCta, 128, 1),
+            (CagraSearchAlgo::SingleCta, 256, 4),
+            (CagraSearchAlgo::SingleCta, 512, 4),
+            (CagraSearchAlgo::SingleCta, 256, 32),
+            // A list of 32 is too short for one of eight rows unless the search widens it.
+            (CagraSearchAlgo::Auto, 32, 1),
+            (CagraSearchAlgo::MultiCta, 128, 1),
+            (CagraSearchAlgo::MultiKernel, 256, 4),
+        ] {
+            let context = format!("one of {kept_of} rows, {search_algo:?}, itopk {itopk_size}, width {search_width}");
+            let params = CagraSearchParams { itopk_size, search_width, search_algo, max_iterations: 0 };
+            let mut ids = DeviceBuffer::<i64>::new(&resources, QUERIES * K).unwrap();
+            let mut distances = DeviceBuffer::<f32>::new(&resources, QUERIES * K).unwrap();
+            index
+                .search_into(&resources, &queries, K, params, Some(filter.filter()), &mut ids, &mut distances)
+                .unwrap_or_else(|error| panic!("{context}: {error}"));
+            let (ids, distances) = (i64_to_host(&runtime, ids), f32_to_host(&runtime, distances));
+            let mut hits = 0;
+            for ((ids, distances), exact) in ids.chunks(K).zip(distances.chunks(K)).zip(&exact) {
+                let found = ids.iter().copied().filter(|id| *id != i64::MAX).collect::<Vec<_>>();
+                assert!(found.iter().all(|id| keep[*id as usize]), "{context}: {found:?}");
+                assert_eq!(found.iter().collect::<BTreeSet<_>>().len(), found.len(), "{context}: {found:?}");
+                assert!(distances.is_sorted(), "{context}: {ids:?} {distances:?}");
+                hits += exact.iter().filter(|id| found.contains(id)).count();
+            }
+            let expected = exact.iter().map(Vec::len).sum::<usize>();
+            assert!(hits * 100 >= expected * required_recall, "{context}: recall {hits}/{expected}");
+        }
+        let _ = filter.complete().unwrap();
+    }
+    index.close().unwrap();
+}
+
+fn row_filters_reject_other_shapes_and_bindings() {
+    let (runtime, resources, _reservation) = resources();
+    let points = scattered_points(64, 8);
+    let dataset = pack_points(&runtime, &resources, &points, 8);
+    let tensor = dataset.as_validated_tensor(&resources).unwrap();
+    let index =
+        IvfFlatIndex::build(&resources, &tensor, IvfFlatIndexParams::new(DistanceMetric::L2Expanded, 2)).unwrap();
+    let search = |filter: &RowFilter<'_>| {
+        let mut ids = DeviceBuffer::<i64>::new(&resources, 64).unwrap();
+        let mut distances = DeviceBuffer::<f32>::new(&resources, 64).unwrap();
+        index
+            .search_into(
+                &resources,
+                &tensor,
+                1,
+                IvfFlatSearchParams { n_probes: 2 },
+                Some(filter),
+                &mut ids,
+                &mut distances,
+            )
+            .expect_err("the filter must be rejected")
+    };
+
+    let short = runtime.series_opt(&[Some(true), None]).unwrap();
+    let export = short.try_prepare_device_column_export().unwrap();
+    let filter = resources.activate_row_filter(&export).unwrap();
+    let error = search(filter.filter());
+    assert_eq!(error.context_value("filter_rows"), Some("2"));
+    assert_eq!(error.context_value("indexed_rows"), Some("64"));
+    let _ = filter.complete().unwrap();
+
+    let (foreign_runtime, foreign_resources, _foreign_reservation) = self::resources();
+    let foreign = foreign_runtime.series_opt::<bool>(&[None; 64]).unwrap();
+    let export = foreign.try_prepare_device_column_export().unwrap();
+    let filter = foreign_resources.activate_row_filter(&export).unwrap();
+    assert!(search(filter.filter()).context_value("filter_binding_id").is_some());
+    let _ = filter.complete().unwrap();
+
+    let dense = runtime.series(&[true; 64]).unwrap();
+    let export = dense.try_prepare_device_column_export().unwrap();
+    let error = resources.activate_row_filter(&export).expect_err("a column without a mask names no rows");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
 }
 
 /// Builds under allocation limits that grow until the build succeeds. Each
@@ -1606,6 +1932,7 @@ fn integer_ann_evidence<T>(
                             &query_matrix,
                             k,
                             IvfFlatSearchParams { n_probes: 8 },
+                            None,
                             &mut ids,
                             &mut distances,
                         );
@@ -1622,6 +1949,7 @@ fn integer_ann_evidence<T>(
                             &query_matrix,
                             k,
                             IvfPqSearchParams { n_probes: 8 },
+                            None,
                             &mut ids,
                             &mut distances,
                         );
@@ -1639,6 +1967,7 @@ fn integer_ann_evidence<T>(
                             &query_matrix,
                             k,
                             CagraSearchParams { itopk_size: 128, search_width: 4, ..CagraSearchParams::default() },
+                            None,
                             &mut ids,
                             &mut distances,
                         );
@@ -1733,7 +2062,7 @@ fn integer_cagra_unaligned<T: CagraElement>(convert: impl Fn(i16) -> T + Copy) {
     let query = DeviceBuffer::from_slice(&resources, &points[..dimensions]).unwrap();
     let query_matrix = query.as_validated_matrix(&resources, 1, dimensions).unwrap();
     index
-        .search_into(&resources, &query_matrix, 1, CagraSearchParams::default(), &mut neighbors, &mut distances)
+        .search_into(&resources, &query_matrix, 1, CagraSearchParams::default(), None, &mut neighbors, &mut distances)
         .unwrap();
     let id = i64_to_host(&runtime, neighbors)[0];
     assert!(id >= 0 && (id as usize) < rows);
@@ -1805,6 +2134,12 @@ fn prepared_and_binding_cases() {
 fn ann_search_cases() {
     let cases: &[(&str, fn())] = &[
         ("cache_scope_indexes_serve_concurrent_callers", cache_scope_indexes_serve_concurrent_callers),
+        ("filters_and_index_files_keep_the_neighbors", filters_and_index_files_keep_the_neighbors),
+        (
+            "filtered_cagra_searches_return_full_sorted_results_with_every_algorithm",
+            filtered_cagra_searches_return_full_sorted_results_with_every_algorithm,
+        ),
+        ("row_filters_reject_other_shapes_and_bindings", row_filters_reject_other_shapes_and_bindings),
         (
             "brute_force_search_writes_caller_owned_device_buffers",
             brute_force_search_writes_caller_owned_device_buffers,

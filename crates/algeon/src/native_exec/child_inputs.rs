@@ -5,9 +5,13 @@
 //! executed once in deterministic partition/batch order and staged in the
 //! DataFusion memory pool until one shared native context is available.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    collections::BTreeMap,
+    mem,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use arrow::{array::new_empty_array, datatypes::SchemaRef, record_batch::RecordBatch};
@@ -63,8 +67,17 @@ impl std::fmt::Debug for NativeChildInputSpec {
 
 #[derive(Debug)]
 enum StagedNativeChild {
-    Producer { spec: NativeChildInputSpec, prepared_plan: Arc<dyn ExecutionPlan> },
-    Host { spec: NativeChildInputSpec, schema: SchemaRef, batches: Vec<RecordBatch> },
+    Producer {
+        spec: NativeChildInputSpec,
+        prepared_plan: Arc<dyn ExecutionPlan>,
+    },
+    Host {
+        spec: NativeChildInputSpec,
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+    },
+    /// The child was handed to the device.
+    Uploaded,
 }
 
 /// Children ready for upload. `reservation` charges every retained Arrow batch
@@ -87,20 +100,33 @@ pub(crate) struct NativeChildBinding {
     pub(crate) projection: Vec<usize>,
 }
 
+#[derive(Default)]
 pub(crate) struct UploadedNativeChildren {
     pub(crate) inputs: GpuResidentInputMap,
-    pub(crate) bindings: Vec<NativeChildBinding>,
+    /// Bindings by child position.
+    bindings: BTreeMap<usize, NativeChildBinding>,
     /// One Arrow-to-cuDF upload boundary for every ordinary child that was
     /// staged on the host before entering the shared native context.
     pub(crate) host_to_device_uploads: Vec<HostToDeviceUpload>,
 }
 
 impl UploadedNativeChildren {
-    /// Puts a child that ran separately back at its position `index`.
-    pub(crate) fn insert(&mut self, index: usize, child: Self) {
-        self.inputs.extend(child.inputs);
-        self.bindings.splice(index..index, child.bindings);
-        self.host_to_device_uploads.extend(child.host_to_device_uploads);
+    /// Bindings of the children at `positions`, in that order. Children that
+    /// are not on the device are absent.
+    pub(crate) fn bindings(&self, positions: &[usize]) -> Vec<NativeChildBinding> {
+        positions.iter().filter_map(|position| self.bindings.get(position)).cloned().collect()
+    }
+
+    /// Releases the device relations of all children except those at `positions`.
+    pub(crate) fn retain(&mut self, positions: &[usize]) {
+        self.bindings.retain(|position, _binding| positions.contains(position));
+        let bindings = &self.bindings;
+        self.inputs.retain(|name, _handle| bindings.values().any(|binding| binding.input_name == *name));
+    }
+
+    /// The device relation of the child at `position`.
+    pub(crate) fn handle(&self, position: usize) -> Option<&GpuResultHandle> {
+        self.bindings.get(&position).and_then(|binding| self.inputs.get(&binding.input_name))
     }
 }
 
@@ -174,45 +200,37 @@ pub(crate) async fn stage_native_children(
 }
 
 impl StagedNativeChildren {
-    /// Takes the unexecuted producer child at `index` out of the staged set,
-    /// so that its caller can run it after the other children or not at all.
-    /// Returns `None` for a child that was staged on the host.
-    pub(crate) fn split_producer(&mut self, index: usize) -> Option<Self> {
-        if !matches!(self.children.get(index), Some(StagedNativeChild::Producer { .. })) {
-            return None;
-        }
-        Some(Self { children: vec![self.children.remove(index)], reservation: self.reservation.new_empty() })
-    }
-
+    /// Puts the children at `positions` on the device and records them in
+    /// `uploaded`. A child that is already there stays as it is, so a caller
+    /// can run the other producers later or not at all.
     pub(crate) async fn upload(
-        self,
+        &mut self,
+        positions: &[usize],
         context: &ExecutionContext,
-        task_context: Arc<TaskContext>,
-    ) -> Result<UploadedNativeChildren> {
-        let Self { children, reservation } = self;
-        let mut inputs = GpuResidentInputMap::new();
-        let mut bindings = Vec::with_capacity(children.len());
-        let mut host_to_device_uploads = Vec::new();
-
-        for child in children {
-            match child {
+        task_context: &Arc<TaskContext>,
+        uploaded: &mut UploadedNativeChildren,
+    ) -> Result<()> {
+        for position in positions {
+            let Some(child) = self.children.get_mut(*position) else { continue };
+            let binding = match mem::replace(child, StagedNativeChild::Uploaded) {
+                StagedNativeChild::Uploaded => continue,
                 StagedNativeChild::Producer { spec, prepared_plan } => {
                     let (_producer_name, handle) = execute_gpu_resident_producer_with_context(
                         prepared_plan.as_ref(),
                         context,
                         0,
-                        Arc::clone(&task_context),
+                        Arc::clone(task_context),
                     )
                     .await?;
                     let schema = Arc::clone(handle.schema());
                     validate_projection_for_schema(&spec, &schema)?;
-                    inputs.insert(spec.input_name.clone(), handle);
-                    bindings.push(NativeChildBinding {
+                    uploaded.inputs.insert(spec.input_name.clone(), handle);
+                    NativeChildBinding {
                         input_name: spec.input_name,
                         role: spec.role,
                         schema,
                         projection: spec.projection,
-                    });
+                    }
                 },
                 StagedNativeChild::Host { spec, schema, batches } => {
                     let rows = batches.iter().fold(0u64, |rows, batch| {
@@ -229,21 +247,24 @@ impl StagedNativeChildren {
                             error,
                         ))
                     })?;
-                    inputs.insert(spec.input_name.clone(), handle);
-                    bindings.push(NativeChildBinding {
+                    uploaded.inputs.insert(spec.input_name.clone(), handle);
+                    uploaded.host_to_device_uploads.push(HostToDeviceUpload { rows, bytes });
+                    NativeChildBinding {
                         input_name: spec.input_name,
                         role: spec.role,
                         projection: (0..schema.fields().len()).collect(),
                         schema,
-                    });
-                    host_to_device_uploads.push(HostToDeviceUpload { rows, bytes });
+                    }
                 },
-            }
+            };
+            uploaded.bindings.insert(*position, binding);
         }
-        // Uploads own their device buffers, so the completed host staging quota
-        // can be released before native compute.
-        drop(reservation);
-        Ok(UploadedNativeChildren { inputs, bindings, host_to_device_uploads })
+        // Uploads own their device buffers, so the host staging quota can be
+        // released before native compute.
+        if !self.children.iter().any(|child| matches!(child, StagedNativeChild::Host { .. })) {
+            self.reservation.free();
+        }
+        Ok(())
     }
 }
 

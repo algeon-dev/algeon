@@ -92,6 +92,7 @@ pub use algeon::backend::GpuDeviceInstallationBounds
 pub use algeon::backend::GpuDeviceMemoryLimit
 pub use algeon::backend::GpuDeviceProfile
 pub use algeon::backend::GpuMemoryOwnership
+pub use algeon::backend::VectorIndexStoreConfig
 pub struct algeon::backend::GpuBackend
 impl algeon::backend::GpuBackend
 pub fn algeon::backend::GpuBackend::attempt_counters_snapshot(&self) -> query_runtime::attempt::queue::AttemptBackendCountersSnapshot
@@ -136,6 +137,7 @@ pub fn algeon::backend::GpuBackendBuilder::with_execution_mode(self, algeon::pla
 pub fn algeon::backend::GpuBackendBuilder::with_native_execution_config(self, algeon::native_exec::NativeExecutionConfig) -> Self
 pub fn algeon::backend::GpuBackendBuilder::with_native_optimizer_options(self, query_planning::optimizer::NativeOptimizerOptions) -> Self
 pub fn algeon::backend::GpuBackendBuilder::with_queue_policy(self, algeon::backend::GpuQueuePolicy) -> Self
+pub fn algeon::backend::GpuBackendBuilder::with_vector_index_store(self, query_runtime::runtime::cache::vector_index_store::VectorIndexStoreConfig) -> Self
 #[non_exhaustive] pub struct algeon::backend::GpuQueuePolicy
 impl algeon::backend::GpuQueuePolicy
 pub fn algeon::backend::GpuQueuePolicy::max_queue_wait(&self) -> core::time::Duration
@@ -1729,6 +1731,8 @@ impl algeon::native_report::NativeTaskRuntimeMetricRow
 pub fn algeon::native_report::NativeTaskRuntimeMetricRow::to_stable_kv_row(&self) -> alloc::string::String
 pub struct algeon::native_report::NativeVectorIndexCacheMetricRow
 pub algeon::native_report::NativeVectorIndexCacheMetricRow::bypass_reason: core::option::Option<alloc::string::String>
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::dataset_rows: core::option::Option<usize>
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::matching_rows: core::option::Option<usize>
 pub algeon::native_report::NativeVectorIndexCacheMetricRow::outcome: alloc::string::String
 impl algeon::native_report::NativeVectorIndexCacheMetricRow
 pub fn algeon::native_report::NativeVectorIndexCacheMetricRow::to_stable_kv_row(&self) -> alloc::string::String
@@ -1835,6 +1839,8 @@ pub use algeon::observability::RuntimeTimelineEvent
 pub use algeon::observability::SealedRuntimeObservationSnapshot
 pub use algeon::observability::VectorIndexCacheBypass
 pub use algeon::observability::VectorIndexCacheOutcome
+pub use algeon::observability::VectorIndexCacheRow
+pub use algeon::observability::VectorRowFilterCounts
 pub use algeon::observability::backend_metric_descriptors
 pub use algeon::observability::write_runtime_observation_jsonl
 pub mod algeon::planner
@@ -2134,6 +2140,7 @@ pub algeon::server::ServerConfig::query_timeout: core::option::Option<core::time
 pub algeon::server::ServerConfig::queue_policy: algeon::backend::GpuQueuePolicy
 pub algeon::server::ServerConfig::statement_ticket_ttl: core::time::Duration
 pub algeon::server::ServerConfig::tls: core::option::Option<tonic::transport::server::tls::ServerTlsConfig>
+pub algeon::server::ServerConfig::vector_indexes: core::option::Option<query_runtime::runtime::cache::vector_index_store::VectorIndexStoreConfig>
 impl algeon::server::ServerConfig
 pub fn algeon::server::ServerConfig::check_tls_material(&self) -> algeon::server::Result<()>
 impl algeon::server::ServerConfig

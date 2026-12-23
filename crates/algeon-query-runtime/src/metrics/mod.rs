@@ -47,7 +47,7 @@ pub use self::{
     operator::OperatorMetrics,
     source_read::{SourceReadParquetEvidenceMetrics, SourceReadRuntimeMetrics},
     task::BudgetedExecutionEvent,
-    vector_index::VectorIndexCacheOutcome,
+    vector_index::{VectorIndexCacheOutcome, VectorIndexCacheRow, VectorRowFilterCounts},
 };
 use crate::observability::{LakehouseCacheFillEventSnapshot, MetricsCaptureMode, MetricsCompleteness};
 
@@ -68,7 +68,7 @@ pub struct QueryMetrics {
     /// These are diagnostic projections and never form admission evidence.
     pub graph_claim_calibration_rows: Vec<GraphMeasuredPeakRow>,
     /// Resident index cache outcomes of vector searches in observation order.
-    pub vector_index_cache_rows: Vec<VectorIndexCacheOutcome>,
+    pub vector_index_cache_rows: Vec<VectorIndexCacheRow>,
     /// Join-strategy diagnostics captured during planning/execution.
     pub join_strategy_decisions: Vec<JoinStrategyDecisionMetrics>,
     /// Aggregate-strategy diagnostics captured during planning/execution.

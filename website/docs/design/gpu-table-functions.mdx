@@ -99,8 +99,10 @@ scan, pack or upload the dataset.
 [device profile](../reference/server-configuration.mdx#vector-index-cache-size)
 to turn it on.
 
-The dataset can be one Parquet or Iceberg table, or a `UNION ALL` of several,
-without a `WHERE`. Two calls share an index when all of these match:
+The dataset can be one Parquet or Iceberg table, or a `UNION ALL` of several.
+The index covers whole tables, so
+[a `WHERE` on the dataset](#filtered-vector-search) doesn't change it. Two
+calls share an index when all of these match:
 
 - the Parquet files of the dataset, by identity and size, with their selected
   row groups and deleted rows. The identity is the modification time of a
@@ -115,6 +117,11 @@ key. A bound statement parameter counts like the same literal value, so a
 prepared search finds the index too. Changing a data file changes the key. The old index leaves the cache when
 another entry needs its space.
 
+A server can also keep built indexes in a
+[directory](../reference/server-configuration.mdx#vector-index-directory). An
+index that left the cache, or that an earlier server process built, is then
+loaded instead of built.
+
 A table over a directory or object prefix keeps the file list of its first
 query. After you add or rewrite files there, run `CREATE OR REPLACE EXTERNAL
 TABLE` again. Tables over one file and Iceberg tables need no such step.
@@ -124,32 +131,108 @@ missing index, one builds it and the others wait. If that query fails or is
 cancelled, one of the waiting queries builds instead.
 
 `EXPLAIN` shows `index_cache=eligible` or `index_cache=bypass(<reason>)` on
-`CuvsAlgoExec`. `eligible` describes the plan only. The state of the device
-cache is known after admission, so its four reasons, last in the table, appear
-only after execution. `vector_index_cache_rows` in the
-[query statistics](../integration/observability.mdx#query-stats) then shows
-`hit`, `built` or `bypass` with its reason.
+`CuvsAlgoExec`. `eligible` describes the plan only. What happened is known
+after execution, in `vector_index_cache_rows` of the
+[query statistics](../integration/observability.mdx#query-stats).
+
+| Outcome | Meaning |
+| --- | --- |
+| `hit` | The search used an index in the GPU cache. |
+| `loaded` | The search loaded the index from the index directory. |
+| `built` | The search built the index and the cache kept it. |
+| `bypass` | The search ran without the cache, for the reason in `bypass_reason`. |
+
+For a filtered dataset, `matching_rows` and `dataset_rows` give the rows that
+pass the filter and the rows of the table.
 
 | Bypass reason | Cause |
 | --- | --- |
 | `host_staged_input` | DataFusion reads or computes the dataset, as in `functions_only` mode. |
 | `non_parquet_source` | The dataset isn't read directly from Parquet. Tables in memory and results of other GPU functions are examples. |
-| `filtered_input` | A `WHERE` selects part of the dataset. |
+| `filtered_input` | A `WHERE` selects part of the dataset and can't be evaluated on its own on the GPU. |
 | `transformed_input` | A join, aggregate, sort or limit changes the dataset rows. Iceberg equality deletes are applied with a join. |
 | `computed_column` | An ID or vector column is an expression. |
 | `unstable_source_identity` | A file has no identity that changes with its content. An object with a weak ETag (`W/"..."`) is an example. |
 | `cache_disabled` | The device has no GPU cache. |
+| `selective_filter` | Few rows pass the filter, so the search compared the queries with all of them. |
+| `incomplete_search` | The index search found fewer neighbors than rows pass the filter, so an exact search followed. |
+| `empty_dataset` | The dataset has no rows. |
+| `unindexable_rows` | A row outside the filter holds a null, NaN or infinite vector value, or a null ID. |
 | `entry_larger_than_cache_share` | The index, or the memory its build needs, exceeds `cache_cap_bytes`. |
 | `cache_share_in_use` | Entries in use and other builds leave too little of the cache. |
+| `dataset_larger_than_query_memory` | The filter keeps part of a table that exceeds the query's memory limit, so the query can't read the table to build its index. |
 | `build_exceeded_reservation` | The build needed more cache memory than its estimate. The next build of the same index reserves twice as much. |
 
-When several reasons apply, `EXPLAIN` shows the one nearest to the function.
-A bypassed query builds its own index and frees it at the end.
+`EXPLAIN` can show the reasons above `cache_disabled`. When several apply, it
+shows the one nearest to the function. A bypassed query builds its own index
+over the rows that it selects and frees it at the end, except after
+`selective_filter` and `incomplete_search`, which need no index.
 
 The first CAGRA build and the first batched search on a machine also compile
 GPU kernels, about 3 s each. In a container,
 [keep the compiled kernels](../build/docker.md#gpu-kernel-cache) so that a
 restart doesn't repeat it.
+
+## How does a filtered vector search run? {/* #filtered-vector-search */}
+
+```sql
+SELECT neighbor_id, distance
+FROM cuvs_cagra(
+  dataset => (SELECT id, embedding FROM items WHERE category = 'shoes'),
+  queries => (SELECT id, embedding FROM new_items),
+  k => 10,
+  metric => 'cosine'
+);
+```
+
+With a GPU cache, the query evaluates the `WHERE` for every row of `items` and
+passes the result to the index search as one bit per row. Different filters
+therefore use the same index, and the filter can read columns that aren't in
+the index, such as `category`. Rows for which the filter is false or null are
+never neighbors.
+
+An index search with a filter returns `k` neighbors per query, or all rows
+that pass if there are fewer. An exact search over the rows that pass replaces
+it in two cases:
+
+- **Few rows pass.** `EXPLAIN` shows the rule as `exact_search_if`. For
+  `cuvs_cagra` it is `matching_rows<=max(20000, k*dataset_rows/10000)`, and for
+  `cuvs_ivf_flat` and `cuvs_ivf_pq` it is
+  `matching_rows<=max(20000, 32*k*n_lists/n_probes)`.
+- **The index search comes back short.** This happens when the rows that pass
+  lie far from the query, in lists or parts of the graph that the search
+  doesn't reach.
+
+An exact search reads the vectors of the rows that pass from the table.
+
+<details>
+<summary>How was the rule chosen?</summary>
+
+The table shows recall@10 and the latency of a batch of 1,000 queries over one
+million 128-dimensional vectors (SIFT1M), by the fraction of rows that pass a
+random filter. The index was in the GPU cache.
+
+| Rows that pass | Exact | CAGRA | IVF-Flat | IVF-PQ |
+| ---: | ---: | ---: | ---: | ---: |
+| 100% | 1.000, 44 ms | 0.990, 17 ms | 0.996, 30 ms | 0.876, 21 ms |
+| 50% | 1.000, 30 ms | 0.982, 17 ms | 0.994, 27 ms | 0.874, 20 ms |
+| 10% | 1.000, 20 ms | 0.990, 18 ms | 0.989, 20 ms | 0.892, 21 ms |
+| 1% | 1.000, 18 ms | 0.995, 23 ms | 0.970, 17 ms | 0.896, 21 ms |
+| 0.1% | 1.000, 17 ms | 0.980, 50 ms | 0.868, 17 ms | 0.842, 21 ms |
+| 0.01% | 1.000, 17 ms | 0.222, 50 ms | 0.482, 18 ms | 0.476, 21 ms |
+
+CAGRA used `graph_degree => 32, itopk_size => 128`, and the IVF indexes
+`n_lists => 1024, n_probes => 64`.
+
+Below 20,000 rows, the exact search is as fast as every index search. CAGRA
+extends its candidate list as fewer rows pass, which costs time, and cuVS stops
+extending it at one row in a thousand. IVF recall falls when the probed lists
+hold few rows that pass.
+
+With `search_algo => 'auto'`, a filtered CAGRA search always uses `multi_cta`,
+the only algorithm that extends its list.
+
+</details>
 
 ## Does a repeated call run twice? {/* #one-evaluation-per-invocation */}
 

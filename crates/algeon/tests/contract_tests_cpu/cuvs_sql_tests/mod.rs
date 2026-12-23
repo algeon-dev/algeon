@@ -904,10 +904,7 @@ async fn knn_plans_with_k_above_a_known_dataset_row_count() {
         (CUVS_CAGRA_FUNCTION, ", graph_degree => 1, intermediate_graph_degree => 2"),
     ] {
         logical_plan(&ctx, &call(three_rows, function, options)).await;
-        let empty = format!("{three_rows} LIMIT 0");
-        let error = ctx.state().create_logical_plan(&call(&empty, function, options)).await.expect_err(function);
-        let typed = error.find_algeon_error().expect("structured empty dataset error");
-        assert_eq!(typed.facts().get("reason"), Some("empty_dataset"), "{function}");
+        logical_plan(&ctx, &call(&format!("{three_rows} LIMIT 0"), function, options)).await;
     }
 }
 

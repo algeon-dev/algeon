@@ -1,22 +1,34 @@
 use datafusion::physical_plan::metrics::MetricsSet;
 
-use super::labels::{labels_by_name, optional_str, optional_string_label, string_label};
+use super::labels::{
+    labels_by_name, optional_str, optional_string_label, optional_usize, optional_usize_label, string_label,
+};
 
 const NATIVE_VECTOR_INDEX_CACHE_ROWS_METRIC_NAME: &str = "native_vector_index_cache_rows";
 
 /// Stable nested metric row for one vector search that can use a resident index.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NativeVectorIndexCacheMetricRow {
-    /// `hit`, `built` or `bypass`.
+    /// `hit`, `loaded`, `built` or `bypass`.
     pub outcome: String,
     /// Why the search bypassed the cache.
     pub bypass_reason: Option<String>,
+    /// Dataset rows that pass the predicate, when the search counted them.
+    pub matching_rows: Option<usize>,
+    /// Dataset rows before the predicate, when the search counted them.
+    pub dataset_rows: Option<usize>,
 }
 
 impl NativeVectorIndexCacheMetricRow {
     /// Serializes this nested row as stable comma-separated key/value pairs.
     pub fn to_stable_kv_row(&self) -> String {
-        format!("outcome={},bypass_reason={}", self.outcome, optional_str(self.bypass_reason.as_deref()))
+        format!(
+            "outcome={},bypass_reason={},matching_rows={},dataset_rows={}",
+            self.outcome,
+            optional_str(self.bypass_reason.as_deref()),
+            optional_usize(self.matching_rows),
+            optional_usize(self.dataset_rows),
+        )
     }
 }
 
@@ -29,6 +41,8 @@ pub(super) fn vector_index_cache_rows(metrics: &MetricsSet) -> Vec<NativeVectorI
         .map(|labels| NativeVectorIndexCacheMetricRow {
             outcome: string_label(&labels, "outcome"),
             bypass_reason: optional_string_label(&labels, "bypass_reason"),
+            matching_rows: optional_usize_label(&labels, "matching_rows"),
+            dataset_rows: optional_usize_label(&labels, "dataset_rows"),
         })
         .collect::<Vec<_>>();
     rows.sort();

@@ -86,7 +86,11 @@ pub use session::build_session_context_with_backend;
 /// Build the server's bounded query-service backend from a validated config.
 pub fn backend_from_server_config(config: &ServerConfig) -> Result<GpuBackend> {
     let devices = config.resolve_gpu_devices()?;
-    GpuBackend::builder()
+    let mut builder = GpuBackend::builder();
+    if let Some(store) = &config.vector_indexes {
+        builder = builder.with_vector_index_store(store.clone());
+    }
+    builder
         .with_execution_mode(config.native_optimizer_config.execution_mode())
         .with_native_execution_config(config.native_optimizer_config.native_execution_config().clone())
         .with_native_optimizer_options(config.native_optimizer_config.native_optimizer_options().clone())

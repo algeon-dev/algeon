@@ -37,6 +37,7 @@ algeon::observability::BackendMetricsSnapshot	query_runtime::runtime::backend_me
 algeon::observability::CacheSourceEventSnapshot	query_runtime::runtime::cache::CacheSourceEventSnapshot	backend observability	RE-EXPORT	algeon::observability::CacheSourceEventSnapshot	immutable cache source observation
 algeon::observability::DeviceCacheReport	query_runtime::runtime::cache::DeviceCacheReport	backend observability	RE-EXPORT	algeon::observability::DeviceCacheReport	immutable cache report
 algeon::native_exec::LakehouseCacheFillConfig	query_runtime::runtime::cache_fill::LakehouseCacheFillConfig	execution config	RE-EXPORT	algeon::native_exec::LakehouseCacheFillConfig	closed cache fill vocabulary
+algeon::backend::VectorIndexStoreConfig	query_runtime::runtime::cache::vector_index_store::VectorIndexStoreConfig	backend config	RE-EXPORT	algeon::backend::VectorIndexStoreConfig	closed vector index directory vocabulary
 algeon::native_exec::SourceSchedulerPolicy	query_runtime::runtime::execution_policy::SourceSchedulerPolicy	execution config	RE-EXPORT	algeon::native_exec::SourceSchedulerPolicy	closed scheduler vocabulary
 algeon::observability::DeviceTelemetrySnapshot	query_runtime::runtime::gpu::inventory::DeviceTelemetrySnapshot	backend observability	RE-EXPORT	algeon::observability::DeviceTelemetrySnapshot	immutable diagnostic telemetry
 algeon::observability::DeviceLedgerReport	query_runtime::runtime::gpu::ledger::DeviceLedgerReport	backend observability	RE-EXPORT	algeon::observability::DeviceLedgerReport	immutable admission source-of-truth report

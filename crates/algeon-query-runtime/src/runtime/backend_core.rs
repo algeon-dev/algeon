@@ -43,7 +43,7 @@ pub use super::backend_close::GpuBackendCloseSnapshot;
 pub(crate) use super::observation_completion::ObservationCompletionDispatcher;
 use super::{
     BackendDiagnostics, DeviceCapabilities, DeviceFacts, DeviceResourceProfile, DeviceTelemetrySnapshot,
-    QueryAdmissionRequest, QueryExecutionConfig, QueryHandle, QueueBounds,
+    QueryAdmissionRequest, QueryExecutionConfig, QueryHandle, QueueBounds, VectorIndexStoreConfig,
     backend_close::{CloseCoordinator, ConstructionRollback, reject_reentrant_observation_close},
     backend_fault::{BackendFaultSignal, GpuBackendFault},
     backend_lifecycle::{
@@ -634,6 +634,7 @@ pub struct GpuBackendConfig {
     execution_config: QueryExecutionConfig,
     queue_bounds: QueueBounds,
     attempt_completion_queue_capacity: Option<usize>,
+    vector_index_store: Option<VectorIndexStoreConfig>,
 }
 
 impl GpuBackendConfig {
@@ -642,7 +643,13 @@ impl GpuBackendConfig {
         execution_config: QueryExecutionConfig,
         queue_bounds: QueueBounds,
     ) -> Self {
-        Self { devices, execution_config, queue_bounds, attempt_completion_queue_capacity: None }
+        Self {
+            devices,
+            execution_config,
+            queue_bounds,
+            attempt_completion_queue_capacity: None,
+            vector_index_store: None,
+        }
     }
 
     pub fn with_attempt_completion_queue_capacity(mut self, capacity: usize) -> Self {
@@ -650,10 +657,17 @@ impl GpuBackendConfig {
         self
     }
 
+    /// Keeps built vector indexes in a directory between processes.
+    pub fn with_vector_index_store(mut self, store: VectorIndexStoreConfig) -> Self {
+        self.vector_index_store = Some(store);
+        self
+    }
+
     /// Resolves each device's installation bounds and checks every device,
     /// execution, and queue rule. Devices are ordered by ordinal.
     pub fn validate(self) -> Result<ValidatedGpuBackendConfig> {
-        let Self { mut devices, execution_config, queue_bounds, attempt_completion_queue_capacity } = self;
+        let Self { mut devices, execution_config, queue_bounds, attempt_completion_queue_capacity, vector_index_store } =
+            self;
         let ordinals = devices.iter().map(GpuBackendDeviceConfig::device_ordinal).collect::<Vec<_>>();
         normalize_device_ordinals(&ordinals)?;
         devices.sort_by_key(GpuBackendDeviceConfig::device_ordinal);
@@ -679,7 +693,23 @@ impl GpuBackendConfig {
         }
         execution_config.validate()?;
         queue_bounds.validate()?;
-        Ok(ValidatedGpuBackendConfig { devices, execution_config, queue_bounds, attempt_completion_queue_capacity })
+        if let Some(store) = &vector_index_store {
+            store.validate()?;
+            if devices.iter().all(|device| device.config.profile.cache_cap_bytes == 0) {
+                return Err(invalid_config(
+                    "vector_index_store",
+                    "a vector index directory requires a device profile with a nonzero cache_cap_bytes",
+                )
+                .with_fact("reason", "vector_index_store_without_cache_share"));
+            }
+        }
+        Ok(ValidatedGpuBackendConfig {
+            devices,
+            execution_config,
+            queue_bounds,
+            attempt_completion_queue_capacity,
+            vector_index_store,
+        })
     }
 }
 
@@ -691,9 +721,14 @@ pub struct ValidatedGpuBackendConfig {
     execution_config: QueryExecutionConfig,
     queue_bounds: QueueBounds,
     attempt_completion_queue_capacity: Option<usize>,
+    vector_index_store: Option<VectorIndexStoreConfig>,
 }
 
 impl ValidatedGpuBackendConfig {
+    pub(crate) fn vector_index_store(&self) -> Option<&VectorIndexStoreConfig> {
+        self.vector_index_store.as_ref()
+    }
+
     /// The validated device configs, ordered by ordinal.
     pub fn devices(&self) -> impl ExactSizeIterator<Item = &GpuBackendDeviceConfig> + '_ {
         self.devices.iter().map(|device| &device.config)

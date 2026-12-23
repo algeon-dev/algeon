@@ -345,8 +345,8 @@ fn vector_algorithm_execution_cases() {
             compiled_knn_non_finite_input_names_the_relation_and_column,
         ),
         (
-            "vector_algorithm_execution::compiled_knn_input_failure_records_the_vector_task_and_releases_attempt_allocations",
-            compiled_knn_input_failure_records_the_vector_task_and_releases_attempt_allocations,
+            "vector_algorithm_execution::knn_over_an_empty_dataset_finds_no_neighbors",
+            knn_over_an_empty_dataset_finds_no_neighbors,
         ),
     ]);
 }
@@ -470,16 +470,12 @@ fn ivf_flat_cancellation_after_index_build_releases_query_allocations() {
     admitted.finish();
 }
 
-fn compiled_knn_input_failure_records_the_vector_task_and_releases_attempt_allocations() {
-    let error = execute_failing_columns_knn(Vec::new(), 2);
-    assert_eq!(error.code(), QueryErrorCode::RapidsInvalidInput);
-    assert_eq!(error.operation(), "query_engine.vector_algorithm.execute");
-    assert_eq!(error.fact_value("algorithm"), Some("brute_force_knn"));
-    assert_eq!(error.fact_value("reason"), Some("empty_dataset"));
+fn knn_over_an_empty_dataset_finds_no_neighbors() {
+    assert_eq!(execute_columns_knn(Vec::new(), 2).expect("a search over no rows succeeds"), 0);
 }
 
 fn compiled_knn_non_finite_input_names_the_relation_and_column() {
-    let error = execute_failing_columns_knn(vec![1.0, f32::NAN, f32::INFINITY], 1);
+    let error = execute_columns_knn(vec![1.0, f32::NAN, f32::INFINITY], 1).expect_err("non-finite values");
     assert_eq!(error.code(), QueryErrorCode::RapidsInvalidInput);
     assert_eq!(error.operation(), "query_engine.vector_algorithm.pack");
     assert_eq!(error.fact_value("relation_role"), Some("dataset"));
@@ -489,9 +485,10 @@ fn compiled_knn_non_finite_input_names_the_relation_and_column() {
     assert!(error.fact_value("remedy").is_some_and(|remedy| remedy.contains("replace the values")));
 }
 
-/// Runs a single-column kNN whose failure must surface at the vector operator
-/// and checks that the attempt records the vector task and releases its domain.
-fn execute_failing_columns_knn(dataset_x: Vec<f32>, k: usize) -> QueryError {
+/// Runs a single-column kNN for one query and returns the number of neighbors.
+/// Checks that the attempt records the vector task and releases its domain,
+/// also when the search fails.
+fn execute_columns_knn(dataset_x: Vec<f32>, k: usize) -> Result<usize, QueryError> {
     let dataset_schema = vector_schema("id", VectorFixtureShape::Columns);
     let query_schema = vector_schema("query_id", VectorFixtureShape::Columns);
     let plan = knn_plan(Arc::clone(&dataset_schema), Arc::clone(&query_schema), VectorFixtureShape::Columns, k);
@@ -537,10 +534,10 @@ fn execute_failing_columns_knn(dataset_x: Vec<f32>, k: usize) -> QueryError {
     )
     .into_parts();
     let metrics = metrics.snapshot();
-    let error = match result {
-        Err(error) => error,
-        Ok(_) => panic!("invalid kNN input must fail at the vector operator"),
-    };
+    let neighbors = result.map(|output| match output {
+        QueryOutput::GpuResident(neighbors) => neighbors.num_rows(),
+        _ => panic!("the plan has a GPU sink"),
+    });
     assert_eq!(metrics.compiled_pipeline_attempts, 1);
     assert!(
         metrics
@@ -552,7 +549,7 @@ fn execute_failing_columns_knn(dataset_x: Vec<f32>, k: usize) -> QueryError {
     drop(runtime);
     assert_attempt_domain_released(&admitted);
     admitted.finish();
-    error
+    neighbors
 }
 
 #[test]

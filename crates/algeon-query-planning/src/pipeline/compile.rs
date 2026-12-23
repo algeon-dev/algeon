@@ -896,6 +896,7 @@ fn input_role_label(role: InputRole) -> &'static str {
             VectorInputRole::X => "vector_x_input",
             VectorInputRole::Y => "vector_y_input",
             VectorInputRole::InitialCentroids => "vector_initial_centroids_input",
+            VectorInputRole::RowFilter => "vector_row_filter_input",
         },
         InputRole::JoinBuildInput { .. } => "join_build_input",
         InputRole::JoinProbeInput { .. } => "join_probe_input",

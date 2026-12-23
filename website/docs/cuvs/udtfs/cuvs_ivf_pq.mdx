@@ -86,9 +86,9 @@ import Examples from '../_examples/cuvs_ivf_pq.mdx';
 
 ## Limits
 
-- Later queries reuse the index when the dataset reads whole Parquet files without a filter, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). Otherwise each execution builds and frees its own index.
+- Later queries reuse the index when the dataset reads whole Parquet files, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). A dataset with a WHERE clause then searches the index of the whole table. Otherwise each execution builds and frees its own index.
 - Product quantization is lossy even when all lists are probed. Missing neighbors are omitted and valid ranks remain contiguous.
-- The dataset must be non-empty; n_lists must not exceed its row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.
+- An empty dataset returns no rows. Otherwise n_lists must not exceed the dataset row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.
 - Dataset and query dimensions and element types must match. Cosine requires at least two dimensions. Nonzero pq_dim * pq_bits must be divisible by 8; dimensions are padded when needed.
 - Each codebook has 2^pq_bits entries and needs at least as many training vectors. per_subspace needs 2^pq_bits k-means training rows (about dataset rows times kmeans_trainset_fraction, and at least n_lists); the default pq_bits 8 needs 256. per_cluster needs 2^pq_bits / pq_dim training rows, rounded up, in every non-empty list.
 - Neighbors and distances can differ slightly between runs, because index training accumulates k-means centroid sums with floating-point atomics; there is no seed option.

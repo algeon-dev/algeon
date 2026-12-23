@@ -63,9 +63,11 @@ pub fn cuvs::CagraIndex<'data, T>::build(&cuvs::CuvsResources, &cuvs::ValidatedD
 pub fn cuvs::CagraIndex<'data, T>::close(self) -> cuvs::Result<()>
 pub fn cuvs::CagraIndex<'data, T>::columns(&self) -> usize
 pub fn cuvs::CagraIndex<'data, T>::rows(&self) -> usize
-pub fn cuvs::CagraIndex<'data, T>::search_into(&self, &cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, usize, cuvs::CagraSearchParams, &mut cuvs::DeviceBuffer<i64>, &mut cuvs::DeviceBuffer<f32>) -> cuvs::Result<cuvs::KnnSearchOutput>
+pub fn cuvs::CagraIndex<'data, T>::search_into(&self, &cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, usize, cuvs::CagraSearchParams, core::option::Option<&cuvs::RowFilter<'_>>, &mut cuvs::DeviceBuffer<i64>, &mut cuvs::DeviceBuffer<f32>) -> cuvs::Result<cuvs::KnnSearchOutput>
+pub fn cuvs::CagraIndex<'data, T>::serialize(&self, &cuvs::CuvsResources, &std::path::Path) -> cuvs::Result<()>
 impl<T: cuvs::CagraElement> cuvs::CagraIndex<'static, T>
 pub fn cuvs::CagraIndex<'static, T>::build_owned(&cuvs::CuvsResources, cuvs::OwnedMatrix<T>, cuvs::CagraIndexParams) -> cuvs::Result<Self>
+pub unsafe fn cuvs::CagraIndex<'static, T>::deserialize(&cuvs::CuvsResources, &std::path::Path, cuvs::IndexShape) -> cuvs::Result<Self>
 impl<T: cuvs::CagraElement> core::fmt::Debug for cuvs::CagraIndex<'_, T>
 pub fn cuvs::CagraIndex<'_, T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<T: cuvs::CagraElement> core::marker::Send for cuvs::CagraIndex<'_, T>
@@ -94,6 +96,8 @@ pub fn cuvs::CuvsResources::activate_validated_uniform_list_tensor<'witness, 'pr
 pub fn cuvs::CuvsResources::pack_prepared_table<T: cuvs::DeviceElement>(&self, &rapids_interop::prepared::PreparedTableExport<'_>, cuvs::MatrixLayout) -> cuvs::Result<cuvs::OwnedMatrix<T>>
 pub fn cuvs::CuvsResources::pack_validated_fixed_size_list<T: cuvs::DeviceElement>(&self, &cudf::frame::dataframe::gpu_record_batch::list_export::ValidatedFixedSizeListExport<'_>, cuvs::MatrixLayout) -> cuvs::Result<cuvs::OwnedMatrix<T>>
 pub fn cuvs::CuvsResources::pack_validated_uniform_list<T: cuvs::DeviceElement>(&self, &cudf::frame::dataframe::gpu_record_batch::list_export::ValidatedUniformListExport<'_>, cuvs::MatrixLayout) -> cuvs::Result<cuvs::OwnedMatrix<T>>
+impl cuvs::CuvsResources
+pub fn cuvs::CuvsResources::activate_row_filter<'export, 'producer, 'consumer>(&'consumer self, &'export rapids_interop::prepared::PreparedColumnExport<'producer>) -> cuvs::Result<cuvs::PreparedRowFilterLease<'export, 'producer, 'consumer>>
 impl cuvs::CuvsResources
 pub fn cuvs::CuvsResources::binding_id(&self) -> cudf::runtime::binding_id::ExecutionBindingId
 pub fn cuvs::CuvsResources::device(&self) -> cudf::runtime::device::DeviceId
@@ -176,13 +180,18 @@ impl core::fmt::Debug for cuvs::Error
 pub fn cuvs::Error::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for cuvs::Error
 pub fn cuvs::Error::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct cuvs::IndexShape
+pub cuvs::IndexShape::columns: usize
+pub cuvs::IndexShape::rows: usize
 pub struct cuvs::IvfFlatIndex<T: cuvs::IvfElement>
 impl<T: cuvs::IvfElement> cuvs::IvfFlatIndex<T>
 pub fn cuvs::IvfFlatIndex<T>::build(&cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, cuvs::IvfFlatIndexParams) -> cuvs::Result<Self>
 pub fn cuvs::IvfFlatIndex<T>::close(self) -> cuvs::Result<()>
 pub fn cuvs::IvfFlatIndex<T>::columns(&self) -> usize
+pub unsafe fn cuvs::IvfFlatIndex<T>::deserialize(&cuvs::CuvsResources, &std::path::Path, cuvs::IndexShape) -> cuvs::Result<Self>
 pub fn cuvs::IvfFlatIndex<T>::rows(&self) -> usize
-pub fn cuvs::IvfFlatIndex<T>::search_into(&self, &cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, usize, cuvs::IvfFlatSearchParams, &mut cuvs::DeviceBuffer<i64>, &mut cuvs::DeviceBuffer<f32>) -> cuvs::Result<cuvs::KnnSearchOutput>
+pub fn cuvs::IvfFlatIndex<T>::search_into(&self, &cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, usize, cuvs::IvfFlatSearchParams, core::option::Option<&cuvs::RowFilter<'_>>, &mut cuvs::DeviceBuffer<i64>, &mut cuvs::DeviceBuffer<f32>) -> cuvs::Result<cuvs::KnnSearchOutput>
+pub fn cuvs::IvfFlatIndex<T>::serialize(&self, &cuvs::CuvsResources, &std::path::Path) -> cuvs::Result<()>
 impl<T: cuvs::IvfElement> core::fmt::Debug for cuvs::IvfFlatIndex<T>
 pub fn cuvs::IvfFlatIndex<T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<T: cuvs::IvfElement> core::marker::Send for cuvs::IvfFlatIndex<T>
@@ -205,8 +214,10 @@ impl<T: cuvs::IvfElement> cuvs::IvfPqIndex<T>
 pub fn cuvs::IvfPqIndex<T>::build(&cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, cuvs::IvfPqIndexParams) -> cuvs::Result<Self>
 pub fn cuvs::IvfPqIndex<T>::close(self) -> cuvs::Result<()>
 pub fn cuvs::IvfPqIndex<T>::columns(&self) -> usize
+pub unsafe fn cuvs::IvfPqIndex<T>::deserialize(&cuvs::CuvsResources, &std::path::Path, cuvs::IndexShape, cuvs::DistanceMetric) -> cuvs::Result<Self>
 pub fn cuvs::IvfPqIndex<T>::rows(&self) -> usize
-pub fn cuvs::IvfPqIndex<T>::search_into(&self, &cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, usize, cuvs::IvfPqSearchParams, &mut cuvs::DeviceBuffer<i64>, &mut cuvs::DeviceBuffer<f32>) -> cuvs::Result<cuvs::KnnSearchOutput>
+pub fn cuvs::IvfPqIndex<T>::search_into(&self, &cuvs::CuvsResources, &cuvs::ValidatedDeviceTensor<'_, T>, usize, cuvs::IvfPqSearchParams, core::option::Option<&cuvs::RowFilter<'_>>, &mut cuvs::DeviceBuffer<i64>, &mut cuvs::DeviceBuffer<f32>) -> cuvs::Result<cuvs::KnnSearchOutput>
+pub fn cuvs::IvfPqIndex<T>::serialize(&self, &cuvs::CuvsResources, &std::path::Path) -> cuvs::Result<()>
 impl<T: cuvs::IvfElement> core::fmt::Debug for cuvs::IvfPqIndex<T>
 pub fn cuvs::IvfPqIndex<T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<T: cuvs::IvfElement> core::marker::Send for cuvs::IvfPqIndex<T>
@@ -293,6 +304,12 @@ pub cuvs::PcaParams::tolerance: f32
 pub cuvs::PcaParams::whiten: bool
 impl cuvs::PcaParams
 pub fn cuvs::PcaParams::new(usize) -> Self
+pub struct cuvs::PreparedRowFilterLease<'export, 'producer, 'consumer>
+impl<'export> cuvs::PreparedRowFilterLease<'export, '_, '_>
+pub fn cuvs::PreparedRowFilterLease<'export, '_, '_>::complete(self) -> cuvs::Result<rapids_interop::lease::LeaseCompletion>
+pub fn cuvs::PreparedRowFilterLease<'export, '_, '_>::filter(&self) -> &cuvs::RowFilter<'export>
+impl core::fmt::Debug for cuvs::PreparedRowFilterLease<'_, '_, '_>
+pub fn cuvs::PreparedRowFilterLease<'_, '_, '_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct cuvs::PreparedTensorLease<'export, 'producer, 'consumer, T: cuvs::DeviceElement>
 impl<'export, T: cuvs::DeviceElement> cuvs::PreparedTensorLease<'export, '_, '_, T>
 pub fn cuvs::PreparedTensorLease<'export, '_, '_, T>::complete(self) -> cuvs::Result<rapids_interop::lease::LeaseCompletion>
@@ -305,6 +322,11 @@ pub fn cuvs::PreparedValidatedTensorLease<'export, '_, '_, T>::complete(self) ->
 pub fn cuvs::PreparedValidatedTensorLease<'export, '_, '_, T>::tensor(&self) -> &cuvs::ValidatedDeviceTensor<'export, T>
 impl<T: cuvs::DeviceElement> core::fmt::Debug for cuvs::PreparedValidatedTensorLease<'_, '_, '_, T>
 pub fn cuvs::PreparedValidatedTensorLease<'_, '_, '_, T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct cuvs::RowFilter<'a>
+impl cuvs::RowFilter<'_>
+pub fn cuvs::RowFilter<'_>::rows(&self) -> usize
+impl core::fmt::Debug for cuvs::RowFilter<'_>
+pub fn cuvs::RowFilter<'_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct cuvs::StreamPoolCoverage
 impl cuvs::StreamPoolCoverage
 pub fn cuvs::StreamPoolCoverage::usage(&self) -> cuvs::Result<alloc::vec::Vec<cudf::core::memory::usage::ReservationUsage>>
@@ -357,6 +379,12 @@ pub const i8::DLPACK_CODE: u8
 pub const i8::INTEROP_TYPE: rapids_interop::types::TypeId
 pub fn i8::valid_native_input(&[Self]) -> bool
 pub fn i8::validate_native_buffer(&cudf::core::column::device_buffer::DeviceBuffer, &'static str) -> cuvs::Result<()>
+impl cuvs::DeviceElement for u32
+pub const u32::DLPACK_BITS: u8
+pub const u32::DLPACK_CODE: u8
+pub const u32::INTEROP_TYPE: rapids_interop::types::TypeId
+pub fn u32::valid_native_input(&[Self]) -> bool
+pub fn u32::validate_native_buffer(&cudf::core::column::device_buffer::DeviceBuffer, &'static str) -> cuvs::Result<()>
 impl cuvs::DeviceElement for u8
 pub const u8::DLPACK_BITS: u8
 pub const u8::DLPACK_CODE: u8

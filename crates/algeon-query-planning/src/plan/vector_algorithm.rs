@@ -36,8 +36,8 @@ pub use kmeans::{VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams};
 pub use pairwise::VectorPairwiseDistanceParams;
 pub use pca::{VectorPcaParams, VectorPcaSolver};
 pub use resident_index::{
-    ResidentVectorIndexKey, VectorIndexCacheBypass, VectorIndexSearch, VectorResidentIndexSearchParams,
-    vector_dataset_fingerprint,
+    ResidentVectorIndexKey, VectorExactSearchParams, VectorExactSearchRule, VectorIndexCacheBypass, VectorIndexSearch,
+    VectorResidentIndexSearchParams, VectorRowFilter, vector_dataset_fingerprint, vector_rowset_fingerprint,
 };
 pub use top_k::VectorTopKParams;
 
@@ -54,6 +54,8 @@ pub enum VectorAlgorithmParams {
     Cagra(VectorCagraParams),
     /// Search of an index that the executor supplies.
     ResidentIndexSearch(VectorResidentIndexSearchParams),
+    /// Exact search that replaces an index search over few rows.
+    ExactSearch(VectorExactSearchParams),
     /// Pairwise metric values between two relations.
     PairwiseDistance(VectorPairwiseDistanceParams),
     /// Ranked values selected within each input vector.
@@ -65,11 +67,41 @@ pub enum VectorAlgorithmParams {
 }
 
 impl VectorAlgorithmParams {
+    /// When this call searches exactly although an index of the unfiltered
+    /// dataset exists. Returns `None` for a call that builds no index.
+    pub fn exact_search_rule(&self) -> Option<VectorExactSearchRule> {
+        match self {
+            Self::IvfFlat(params) => Some(VectorExactSearchRule::Lists {
+                k: params.k as u64,
+                n_lists: params.n_lists.into(),
+                n_probes: params.n_probes.into(),
+            }),
+            Self::IvfPq(params) => Some(VectorExactSearchRule::Lists {
+                k: params.k as u64,
+                n_lists: params.n_lists.into(),
+                n_probes: params.n_probes.into(),
+            }),
+            Self::Cagra(params) => Some(VectorExactSearchRule::Graph { k: params.k as u64 }),
+            Self::BruteForceKnn(_)
+            | Self::ResidentIndexSearch(_)
+            | Self::ExactSearch(_)
+            | Self::PairwiseDistance(_)
+            | Self::TopK(_)
+            | Self::KMeans(_)
+            | Self::Pca(_) => None,
+        }
+    }
+
     /// Whether this payload matches the declared algorithm.
     pub const fn supports_algorithm(&self, algorithm: VectorAlgorithm) -> bool {
-        if let Self::ResidentIndexSearch(params) = self {
+        let replaced = match self {
+            Self::ResidentIndexSearch(params) => Some(params.algorithm()),
+            Self::ExactSearch(params) => Some(params.replaces),
+            _ => None,
+        };
+        if let Some(replaced) = replaced {
             return matches!(
-                (params.algorithm(), algorithm),
+                (replaced, algorithm),
                 (VectorAlgorithm::IvfFlat, VectorAlgorithm::IvfFlat)
                     | (VectorAlgorithm::IvfPq, VectorAlgorithm::IvfPq)
                     | (VectorAlgorithm::Cagra, VectorAlgorithm::Cagra)
@@ -97,6 +129,7 @@ impl VectorAlgorithmParams {
             Self::Cagra(params) => Some(&params.dataset),
             Self::BruteForceKnn(_)
             | Self::ResidentIndexSearch(_)
+            | Self::ExactSearch(_)
             | Self::PairwiseDistance(_)
             | Self::TopK(_)
             | Self::KMeans(_)
@@ -113,6 +146,7 @@ impl VectorAlgorithmParams {
             Self::Cagra(params) => Box::new([&params.dataset, &params.queries].into_iter()),
             Self::PairwiseDistance(params) => Box::new([&params.x, &params.y].into_iter()),
             Self::ResidentIndexSearch(params) => Box::new(std::iter::once(&params.queries)),
+            Self::ExactSearch(params) => Box::new([&params.dataset, &params.queries].into_iter()),
             Self::TopK(params) => Box::new(std::iter::once(&params.input)),
             Self::KMeans(params) => Box::new(std::iter::once(&params.input).chain(params.initial_centroids.iter())),
             Self::Pca(params) => Box::new(std::iter::once(&params.input)),
@@ -129,13 +163,29 @@ pub struct VectorAlgorithmSpec {
     pub params: VectorAlgorithmParams,
     /// Explicit relational output schema.
     pub output_schema: SchemaRef,
+    /// Dataset rows that an index search may return; `None` returns any row.
+    pub row_filter: Option<VectorRowFilter>,
 }
 
 impl VectorAlgorithmSpec {
     /// Construct a vector algorithm specification.
     pub fn new(algorithm: VectorAlgorithm, params: VectorAlgorithmParams, output_schema: SchemaRef) -> Self {
         assert!(params.supports_algorithm(algorithm), "vector algorithm and parameter variant must match");
-        Self { algorithm, params, output_schema }
+        Self { algorithm, params, output_schema, row_filter: None }
+    }
+
+    /// Restricts an index search to the dataset rows that `row_filter` keeps.
+    pub fn with_row_filter(mut self, row_filter: VectorRowFilter) -> Self {
+        self.row_filter = Some(row_filter);
+        self
+    }
+
+    /// Input positions of the relations and of the row filter.
+    pub(crate) fn input_ordinals(&self) -> impl Iterator<Item = usize> + '_ {
+        self.params
+            .relation_bindings()
+            .map(|binding| binding.input)
+            .chain(self.row_filter.iter().map(|row_filter| row_filter.input))
     }
 }
 

@@ -16,7 +16,7 @@ use crate::{
     runtime::{
         cache::{
             DeviceCacheReport, local_parquet::GpuLocalParquetSourceCache, reclaim::CacheReclaimer,
-            resident_vector_index::GpuResidentVectorIndexCache,
+            resident_vector_index::GpuResidentVectorIndexCache, vector_index_store::VectorIndexStore,
         },
         gpu::DeviceLedger,
     },
@@ -91,8 +91,11 @@ impl DeviceCacheAllocationFactory {
     }
 
     /// Lease the shared domain for the vector-index cache subdomain.
-    pub(crate) fn vector_index_cache(&self) -> Result<GpuResidentVectorIndexCache> {
-        GpuResidentVectorIndexCache::new(self.ledger.clone(), (*self.domain).clone(), self.reclaimer.clone())
+    pub(crate) fn vector_index_cache(
+        &self,
+        store: Option<Arc<VectorIndexStore>>,
+    ) -> Result<GpuResidentVectorIndexCache> {
+        GpuResidentVectorIndexCache::new(self.ledger.clone(), (*self.domain).clone(), self.reclaimer.clone(), store)
     }
 
     /// Samples the one physical allocation domain shared by the cache

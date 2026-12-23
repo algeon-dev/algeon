@@ -18,6 +18,8 @@ const ASSEMBLY_OPERATION: &str = "query_engine.vector_algorithm.assemble";
 pub(in crate::exec) struct KnnAssemblyParams<'a> {
     /// Dataset row identifiers, selected by neighbor ordinal.
     pub(in crate::exec) dataset_ids: &'a Series,
+    /// Output ordinal of each dataset row; `None` keeps the dataset position.
+    pub(in crate::exec) dataset_ordinals: Option<&'a Series>,
     pub(in crate::exec) queries: &'a VectorRelationBinding,
     pub(in crate::exec) k: usize,
     pub(in crate::exec) metric: VectorDistanceMetric,
@@ -38,6 +40,7 @@ pub(in crate::exec) fn assemble_brute_force_knn_output(
         context,
         KnnAssemblyParams {
             dataset_ids: &dataset_ids,
+            dataset_ordinals: None,
             queries: &params.queries,
             k: params.k,
             metric: params.metric,
@@ -78,7 +81,8 @@ pub(in crate::exec) fn assemble_knn_output(
 
     let runtime = context.runtime()?;
     let execution = runtime.exec();
-    let k_u64 = u64::try_from(params.k).map_err(|_| {
+    // A search without neighbors has no rows to number, but cuDF rejects a zero divisor.
+    let k_u64 = u64::try_from(params.k.max(1)).map_err(|_| {
         QueryError::new(
             QueryErrorCode::SizeOverflow,
             ASSEMBLY_OPERATION,
@@ -177,7 +181,13 @@ pub(in crate::exec) fn assemble_knn_output(
         params.dataset_ids.on(execution).gather(&neighbor_gather_map).map_err(|error| {
             cudf_query_error(ASSEMBLY_OPERATION, "failed to gather kNN neighbor ids on device", error)
         })?;
-    let neighbor_ordinal = neighbor_ordinals_i64.on(execution).astype(TypeId::UInt64).map_err(|error| {
+    let neighbor_ordinals = match params.dataset_ordinals {
+        Some(ordinals) => ordinals.on(execution).gather(&neighbor_gather_map).map_err(|error| {
+            cudf_query_error(ASSEMBLY_OPERATION, "failed to number kNN neighbors among the kept rows", error)
+        })?,
+        None => neighbor_ordinals_i64,
+    };
+    let neighbor_ordinal = neighbor_ordinals.on(execution).astype(TypeId::UInt64).map_err(|error| {
         cudf_query_error(ASSEMBLY_OPERATION, "failed to cast kNN neighbor ordinals on device", error)
     })?;
     let output = filtered
@@ -469,6 +479,7 @@ mod tests {
             &context,
             KnnAssemblyParams {
                 dataset_ids: &dataset_ids,
+                dataset_ordinals: None,
                 queries: &queries_binding,
                 k: 2,
                 metric: VectorDistanceMetric::SqEuclidean,

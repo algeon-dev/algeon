@@ -9,8 +9,9 @@ use crate::runtime::cache::resident_graph::GpuResidentGraphCache;
 use crate::runtime::{
     GpuExecutionPool, GpuExecutionQueryTracker,
     cache::{
-        CacheSourceEventSnapshot, DeviceCacheAllocationFactory, DeviceCacheReport,
+        CacheSourceEventSnapshot, DeviceCacheAllocationFactory, DeviceCacheReport, VectorIndexStoreConfig,
         local_parquet::GpuLocalParquetSourceCache, resident_vector_index::GpuResidentVectorIndexCache,
+        vector_index_store::VectorIndexStore,
     },
     context::DeviceRuntime,
 };
@@ -25,6 +26,8 @@ use crate::runtime::{
 #[derive(Debug, Clone)]
 pub(super) struct DeviceResidentCaches {
     devices: HashMap<usize, DeviceResidentCache>,
+    /// Index directory that the devices' index caches share.
+    vector_index_store: Option<Arc<VectorIndexStore>>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,7 +44,12 @@ struct DeviceResidentCache {
 }
 
 impl DeviceResidentCaches {
-    pub(super) fn install(devices: &super::DeviceRegistry) -> Result<Self> {
+    pub(super) fn install(
+        devices: &super::DeviceRegistry,
+        vector_index_store: Option<&VectorIndexStoreConfig>,
+    ) -> Result<Self> {
+        let vector_index_store =
+            vector_index_store.map(|config| VectorIndexStore::open(config.clone()).map(Arc::new)).transpose()?;
         let mut installed = HashMap::new();
         for context in devices.contexts() {
             let Some(allocation_factory) = DeviceCacheAllocationFactory::new(context.ledger().as_ref().clone())? else {
@@ -50,7 +58,7 @@ impl DeviceResidentCaches {
             let source = allocation_factory.source_cache()?;
             #[cfg(feature = "cugraph")]
             let graph = allocation_factory.graph_cache()?;
-            let vector_index = allocation_factory.vector_index_cache()?;
+            let vector_index = allocation_factory.vector_index_cache(vector_index_store.clone())?;
             let previous = installed.insert(
                 context.device().ordinal(),
                 DeviceResidentCache {
@@ -63,7 +71,7 @@ impl DeviceResidentCaches {
             );
             debug_assert!(previous.is_none(), "a registry installs each CUDA ordinal only once");
         }
-        Ok(Self { devices: installed })
+        Ok(Self { devices: installed, vector_index_store })
     }
 
     pub(super) fn source_for_device(&self, device_ordinal: usize) -> Option<GpuLocalParquetSourceCache> {
@@ -126,6 +134,11 @@ impl DeviceResidentCaches {
         for cache in self.devices.values() {
             cache.vector_index.close()?;
         }
+        // The writer pins the entry that it writes, and the drain below evicts
+        // every unpinned entry, including those that wait to be written.
+        if let Some(store) = &self.vector_index_store {
+            store.finish_until(deadline)?;
+        }
         #[cfg(feature = "cugraph")]
         for cache in self.devices.values() {
             cache.graph.close_and_drain_until(deadline)?;
@@ -163,8 +176,11 @@ pub(super) struct QueryServiceResources {
 }
 
 impl QueryServiceResources {
-    pub(super) fn install_resident_caches(devices: &super::DeviceRegistry) -> Result<DeviceResidentCaches> {
-        DeviceResidentCaches::install(devices)
+    pub(super) fn install_resident_caches(
+        devices: &super::DeviceRegistry,
+        vector_index_store: Option<&VectorIndexStoreConfig>,
+    ) -> Result<DeviceResidentCaches> {
+        DeviceResidentCaches::install(devices, vector_index_store)
     }
 
     /// Stops new stream leases on every device without waiting. Visits every

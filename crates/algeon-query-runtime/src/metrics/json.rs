@@ -5,7 +5,7 @@ use super::{
     AggregateStrategyDecisionMetrics, BudgetedExecutionEvent, CompiledTaskId, DynamicFilterRuntimeMetrics,
     GraphAlgorithmRuntimeMetrics, JoinOperatorMetrics, JoinStrategyDecisionMetrics, OperatorMetrics, PlanTaskMapping,
     QueryMetrics, SourceReadParquetEvidenceMetrics, SourceReadRuntimeMetrics, TaskOperatorMetrics, TaskRuntimeMetrics,
-    VectorIndexCacheOutcome,
+    VectorIndexCacheRow,
 };
 use crate::observability::graph_observation::GraphMeasuredPeakRow;
 
@@ -35,7 +35,7 @@ impl QueryMetrics {
                     .map(GraphMeasuredPeakRow::to_json)
                     .collect::<Vec<_>>(),
                 "graph_runtime": self.graph_algorithm_runtime_rows.iter().map(GraphAlgorithmRuntimeMetrics::to_json).collect::<Vec<_>>(),
-                "vector_index_cache": self.vector_index_cache_rows.iter().map(VectorIndexCacheOutcome::to_json).collect::<Vec<_>>(),
+                "vector_index_cache": self.vector_index_cache_rows.iter().map(VectorIndexCacheRow::to_json).collect::<Vec<_>>(),
                 "task_operators": self.task_operator_metrics.values().map(TaskOperatorMetrics::to_json).collect::<Vec<_>>(),
                 "task_runtime": self.task_runtime_metrics.values().map(TaskRuntimeMetrics::to_json).collect::<Vec<_>>(),
                 "plan_task_mappings": self.plan_task_mappings().iter().map(PlanTaskMapping::to_json).collect::<Vec<_>>(),

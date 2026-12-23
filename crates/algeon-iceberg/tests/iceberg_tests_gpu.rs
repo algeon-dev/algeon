@@ -622,7 +622,7 @@ async fn vector_index_reuse_follows_the_snapshot_files_and_deletes() {
         data_file(&format!("file://{path}"), size, rows as u64).build().unwrap()
     };
     let table = warehouse.create_table("vectors", schema, None, HashMap::new()).await;
-    let grid = write("grid.parquet", (0..64).collect(), (0..64_u8).map(f32::from).collect());
+    let grid = write("grid.parquet", (0..32_768).collect(), (0..32_768_u16).map(f32::from).collect());
     let table = warehouse.append(&table, vec![grid]).await;
 
     let profile = GpuDeviceProfile::new(0).with_cache_cap_bytes(512 * 1024 * 1024);
@@ -657,14 +657,17 @@ async fn vector_index_reuse_follows_the_snapshot_files_and_deletes() {
 
     assert_eq!(nearest("vectors").await, (10, "built".to_string()));
     assert_eq!(nearest("vectors").await, (10, "hit".to_string()));
-    let closer = write("closer.parquet", vec![1_000], vec![10.25]);
+    let closer = write("closer.parquet", vec![1_000_000], vec![10.25]);
     let closer_path = closer.file_path().to_string();
     let table = warehouse.append(&table, vec![closer]).await;
-    assert_eq!(nearest("vectors").await, (1_000, "built".to_string()), "an append adds a data file");
+    assert_eq!(nearest("vectors").await, (1_000_000, "built".to_string()), "an append adds a data file");
     let deletes = warehouse.write_position_deletes("closer-deletes.parquet", &[(&closer_path, 0)]);
     warehouse.commit_deletes(&table, "vectors_deleted", vec![deletes]).await;
     assert_eq!(nearest("vectors_deleted").await, (10, "built".to_string()), "a delete keeps the data files");
     assert_eq!(nearest("vectors_deleted").await, (10, "hit".to_string()));
-    assert_eq!(nearest("vectors").await, (1_000, "hit".to_string()));
+    assert_eq!(nearest("vectors").await, (1_000_000, "hit".to_string()));
+    // The predicate is evaluated over the undeleted rows of the same snapshot.
+    assert_eq!(nearest("vectors WHERE id < 1000000").await, (10, "hit".to_string()));
+    assert_eq!(nearest("vectors_deleted WHERE id <> 10").await, (11, "hit".to_string()));
     backend.close_and_wait(Duration::from_secs(10)).unwrap();
 }

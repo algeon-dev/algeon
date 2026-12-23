@@ -1,10 +1,18 @@
 #![cfg(feature = "cuvs")]
 
-use std::{fs::File, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    sync::Arc,
+    time::Duration,
+};
 
 use algeon::{
     attempt::AttemptOptions,
-    backend::{GpuBackend, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership},
+    backend::{
+        GpuBackend, GpuBackendBuilder, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership,
+        VectorIndexStoreConfig,
+    },
     cuvs_sql::CuvsAlgoExec,
     error::{DataFusionErrorExt, ErrorCode},
     native_exec::{NativeExecutionConfig, SourceChunking},
@@ -37,6 +45,7 @@ use cudf::{
 #[cfg(feature = "cugraph")]
 use datafusion::physical_plan::{execute_stream, metrics::MetricsSet};
 use datafusion::{
+    common::ScalarValue,
     datasource::MemTable,
     error::DataFusionError,
     execution::SessionStateBuilder,
@@ -44,7 +53,7 @@ use datafusion::{
     prelude::{ParquetReadOptions, SessionContext},
 };
 use futures::{StreamExt, TryStreamExt};
-use parquet::arrow::ArrowWriter;
+use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
 use tokio::runtime::Builder as TestRuntimeBuilder;
 #[cfg(feature = "cugraph")]
 use tokio::{
@@ -1527,7 +1536,8 @@ async fn composed_cuvs_attempt_seals_metrics_of_every_native_wrapper() {
 /// its attempt.
 struct KnnRun {
     neighbors: Vec<(i64, i64, f32)>,
-    /// Rows as `<outcome>` or `bypass(<reason>)`.
+    /// Rows as `<outcome>` or `bypass(<reason>)`, with the rows that a filter
+    /// keeps as ` <matching>/<dataset>`.
     outcomes: Vec<String>,
     parquet_files: usize,
 }
@@ -1552,9 +1562,15 @@ async fn run_knn(backend: &GpuBackend, ctx: &SessionContext, call: &str) -> KnnR
             .metrics
             .vector_index_cache_rows
             .iter()
-            .map(|row| match &row.bypass_reason {
-                Some(reason) => format!("{}({reason})", row.outcome),
-                None => row.outcome.clone(),
+            .map(|row| {
+                let outcome = match &row.bypass_reason {
+                    Some(reason) => format!("{}({reason})", row.outcome),
+                    None => row.outcome.clone(),
+                };
+                match (row.matching_rows, row.dataset_rows) {
+                    (Some(matching), Some(dataset)) => format!("{outcome} {matching}/{dataset}"),
+                    _ => outcome,
+                }
             })
             .collect(),
         parquet_files: execution.metrics.parquet_files,
@@ -1638,13 +1654,14 @@ async fn repeated_index_searches_reuse_one_index_until_its_key_changes() {
     let hosted = run_knn(&backend, &ctx, &host_result).await;
     assert_eq!(hosted.outcomes, ["hit"]);
     assert_eq!(hosted.neighbors.len(), 40);
-    let filtered = format!(
-        "cuvs_cagra(dataset => (SELECT * FROM vectors WHERE id > 1500),          queries => (SELECT * FROM vectors WHERE id < 1008), k => 5, metric => 'sqeuclidean', {cagra})"
+    let limited = format!(
+        "cuvs_cagra(dataset => (SELECT * FROM vectors ORDER BY id LIMIT 1024), \
+         queries => (SELECT * FROM vectors WHERE id < 1008), k => 5, metric => 'sqeuclidean', {cagra})"
     );
-    let bypassed = run_knn(&backend, &ctx, &filtered).await;
-    assert_eq!(bypassed.outcomes, ["bypass(filtered_input)"]);
+    let bypassed = run_knn(&backend, &ctx, &limited).await;
+    assert_eq!(bypassed.outcomes, ["bypass(transformed_input)"]);
     for (call, expected) in [
-        (filtered, "index_cache=bypass(filtered_input)"),
+        (limited, "index_cache=bypass(transformed_input)"),
         (format!("cuvs_cagra({relations}, k => 5, metric => 'sqeuclidean', {cagra})"), "index_cache=eligible"),
     ] {
         let plan = plan_sql(&ctx, &format!("SELECT * FROM {call}")).await;
@@ -1664,6 +1681,26 @@ async fn repeated_index_searches_reuse_one_index_until_its_key_changes() {
     assert!(rewritten.neighbors[0].2 >= 10_000.0, "{:?}", rewritten.neighbors);
     cached_searches_treat_a_large_k_and_nan_like_query_local_ones(&backend, &ctx, dir.path()).await;
     close_cuvs_test_backend(backend, ctx);
+}
+
+#[test]
+fn filtered_index_search_cases() {
+    testing::run_named_cases(&[
+        ("filtered_searches_read_the_index_of_the_whole_table_and_match_brute_force", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(filtered_searches_read_the_index_of_the_whole_table_and_match_brute_force())
+        }),
+        ("a_new_backend_loads_the_stored_indexes_and_rebuilds_the_damaged_ones", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(a_new_backend_loads_the_stored_indexes_and_rebuilds_the_damaged_ones())
+        }),
+    ]);
 }
 
 /// `few` has 40 rows, below both `k` and the native default of `n_probes`.
@@ -1715,6 +1752,283 @@ async fn cached_searches_treat_a_large_k_and_nan_like_query_local_ones(
                 .expect_err("NaN is not a vector value");
             assert_rejected_input_error(&error, function, role, "d0", "non_finite_feature_value");
         }
+    }
+}
+
+const ITEM_ROWS: i64 = 131_072;
+
+/// Whether a predicate is true for a row of `items`.
+type RowPredicate<'a> = &'a dyn Fn(i64) -> bool;
+/// Changes the bytes of an index file.
+type Damage<'a> = &'a dyn Fn(&mut Vec<u8>);
+
+/// Category of one row of `items`; every fourth row has none.
+fn item_category(row: i64) -> Option<&'static str> {
+    match row {
+        17 | 1_900 | 4_000 => Some("rare"),
+        _ => [Some("shoes"), Some("hats"), None, Some("socks")][usize::try_from(row % 4).unwrap()],
+    }
+}
+
+/// No id equals the position of its row, so an exchanged row shows in the result.
+fn item_id(row: i64) -> i64 {
+    200_000 - row
+}
+
+/// A coordinate in the unit interval that no other row or dimension repeats.
+fn item_coordinate(row: i64, dim: i64) -> f32 {
+    let mut bits = (row * 8 + dim) as u64;
+    for factor in [0xBF58_476D_1CE4_E5B9, 0x94D0_49BB_1331_11EB] {
+        bits = (bits ^ (bits >> 30)).wrapping_mul(factor);
+    }
+    (bits >> 40) as f32 / (1_u32 << 24) as f32
+}
+
+/// Writes the items to two files of 16,384-row groups. `socks_offset` moves the
+/// vectors of the socks away from the others.
+fn write_items(dir: &std::path::Path, socks_offset: f32) {
+    let schema = Arc::new(Schema::new(
+        [
+            Field::new("id", DataType::Int64, false),
+            Field::new("category", DataType::Utf8, true),
+            Field::new("price", DataType::Int64, true),
+        ]
+        .into_iter()
+        .chain((0..8).map(|dim| Field::new(format!("d{dim}"), DataType::Float32, false)))
+        .collect::<Vec<_>>(),
+    ));
+    let properties = WriterProperties::builder().set_max_row_group_row_count(Some(16_384)).build();
+    for (file, rows) in [("a.parquet", 0..49_152_i64), ("b.parquet", 49_152..ITEM_ROWS)] {
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values(rows.clone().map(item_id))),
+            Arc::new(rows.clone().map(item_category).collect::<StringArray>()),
+            Arc::new(rows.clone().map(|row| (row % 5 != 0).then_some(row * 37 % 1_000)).collect::<Int64Array>()),
+        ];
+        columns.extend((0..8_i64).map(|dim| {
+            Arc::new(Float32Array::from_iter_values(rows.clone().map(|row| {
+                let offset = if item_category(row) == Some("socks") { socks_offset } else { 0.0 };
+                offset + item_coordinate(row, dim)
+            }))) as ArrayRef
+        }));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("item batch");
+        let file = File::create(dir.join(file)).expect("create items");
+        let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(properties.clone())).expect("writer");
+        writer.write(&batch).expect("write items");
+        writer.close().expect("finish items");
+    }
+}
+
+async fn register_items(ctx: &SessionContext, table: &str, dir: &std::path::Path) {
+    ctx.register_parquet(table, dir.to_str().expect("UTF-8 path"), ParquetReadOptions::default())
+        .await
+        .expect("register items");
+}
+
+/// Relations of a search among the items of `table` that pass `predicate`. The
+/// vector relation leaves out the columns that the predicate reads.
+fn item_relations(table: &str, predicate: &str) -> String {
+    let vector = "d0, d1, d2, d3, d4, d5, d6, d7";
+    format!(
+        "dataset => (SELECT id, {vector} FROM {table} WHERE {predicate}), \
+         queries => (SELECT id, {vector} FROM {table} WHERE id > 199990)"
+    )
+}
+
+/// Compares the distances of the neighbors of each query. Two formulas compute
+/// them, so equal distances differ in their last bits, and neighbors that are
+/// that close can replace each other.
+fn assert_same_distances(actual: &[(i64, i64, f32)], expected: &[(i64, i64, f32)], context: &str) {
+    let by_query = |neighbors: &[(i64, i64, f32)]| {
+        let mut queries = BTreeMap::<i64, Vec<f32>>::new();
+        for (query, _, distance) in neighbors {
+            queries.entry(*query).or_default().push(*distance);
+        }
+        queries.values_mut().for_each(|distances| distances.sort_by(f32::total_cmp));
+        queries
+    };
+    let distinct = actual.iter().map(|(query, id, _)| (query, id)).collect::<BTreeSet<_>>();
+    assert_eq!(distinct.len(), actual.len(), "{context}: a neighbor is repeated");
+    let (actual, expected) = (by_query(actual), by_query(expected));
+    assert!(actual.keys().eq(expected.keys()), "{context}: {actual:?} {expected:?}");
+    for (query, distances) in &actual {
+        assert_eq!(distances.len(), expected[query].len(), "{context}: query {query}");
+        let close = distances.iter().zip(&expected[query]).all(|(left, right)| (left - right).abs() < 1e-3);
+        assert!(close, "{context}: query {query}: {distances:?} {:?}", expected[query]);
+    }
+}
+
+/// The functions with settings that search every list or a wide part of the graph.
+const WIDE_SEARCHES: [(&str, &str); 3] = [
+    ("cuvs_ivf_flat", "n_lists => 8, n_probes => 8"),
+    ("cuvs_ivf_pq", "n_lists => 8, n_probes => 8, pq_dim => 8"),
+    ("cuvs_cagra", "graph_degree => 32, intermediate_graph_degree => 64, itopk_size => 512"),
+];
+
+async fn filtered_searches_read_the_index_of_the_whole_table_and_match_brute_force() {
+    let backend = cuvs_test_backend(GpuExecutionMode::NativePreferred, 1024 * 1024 * 1024);
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    write_items(dir.path(), 0.0);
+    let ctx = cuvs_session(&backend);
+    register_items(&ctx, "items", dir.path()).await;
+
+    // Each case names the rows for which the predicate is true. A null
+    // predicate value rejects its row, also below a negation.
+    let price = |row: i64| (row % 5 != 0).then_some(row * 37 % 1_000);
+    let shoes = |row: i64| item_category(row) == Some("shoes");
+    let cases: [(&str, RowPredicate<'_>); 7] = [
+        ("category = 'shoes'", &shoes),
+        ("NOT (category = 'shoes')", &|row| item_category(row).is_some_and(|category| category != "shoes")),
+        ("category IS NULL", &|row| item_category(row).is_none()),
+        ("price < 700 OR category = 'hats'", &|row| {
+            price(row).is_some_and(|price| price < 700) || item_category(row) == Some("hats")
+        }),
+        ("id <= 160000 AND category = 'shoes'", &|row| item_id(row) <= 160_000 && shoes(row)),
+        ("category = 'rare'", &|row| item_category(row) == Some("rare")),
+        ("category = 'none'", &|_row| false),
+    ];
+    for (function, options) in WIDE_SEARCHES {
+        // The first search builds the index although it selects part of the table.
+        let mut indexed = "built";
+        for (predicate, matches) in &cases {
+            let kept = (0..ITEM_ROWS).filter(|row| matches(*row)).map(item_id).collect::<BTreeSet<_>>();
+            let relations = item_relations("items", predicate);
+            for k in [5, 300] {
+                let call = |function: &str, options: &str| {
+                    format!("{function}({relations}, k => {k}, metric => 'sqeuclidean'{options})")
+                };
+                let run = run_knn(&backend, &ctx, &call(function, &format!(", {options}"))).await;
+                let context = format!("{function} k={k} {predicate}: {:?}", run.outcomes);
+                let exact_search = kept.len() < 10;
+                let expected = if exact_search { "bypass(selective_filter)" } else { indexed };
+                assert_eq!(run.outcomes, [format!("{expected} {}/{ITEM_ROWS}", kept.len())], "{context}");
+                if !exact_search {
+                    indexed = "hit";
+                }
+                assert!(run.neighbors.iter().all(|(_, id, _)| kept.contains(id)), "{context}");
+                assert_eq!(run.neighbors.len(), 10 * k.min(kept.len()), "{context}");
+                let brute_force = run_knn(&backend, &ctx, &call("cuvs_brute_force_knn", "")).await;
+                if exact_search || function == "cuvs_ivf_flat" {
+                    assert_same_distances(&run.neighbors, &brute_force.neighbors, &context);
+                } else {
+                    let found = |run: &KnnRun| run.neighbors.iter().map(|row| (row.0, row.1)).collect::<BTreeSet<_>>();
+                    let hits = found(&run).intersection(&found(&brute_force)).count();
+                    let required = if function == "cuvs_cagra" { 98 } else { 80 };
+                    assert!(hits * 100 >= brute_force.neighbors.len() * required, "{context}: {hits} hits");
+                }
+            }
+        }
+        let whole =
+            format!("{function}({}, k => 5, metric => 'sqeuclidean', {options})", item_relations("items", "true"));
+        assert_eq!(run_knn(&backend, &ctx, &whole).await.outcomes, ["hit"], "{function}");
+    }
+    a_bound_filter_value_selects_other_rows_of_the_same_index(&backend, &ctx).await;
+    a_search_that_misses_kept_rows_runs_again_without_the_index(&backend, &ctx).await;
+    close_cuvs_test_backend(backend, ctx);
+}
+
+/// The filter follows the bound value, which the index key does not contain.
+async fn a_bound_filter_value_selects_other_rows_of_the_same_index(backend: &GpuBackend, ctx: &SessionContext) {
+    let (function, options) = WIDE_SEARCHES[0];
+    let sql = format!(
+        "SELECT neighbor_id FROM {function}({}, k => 5, metric => 'sqeuclidean', {options})",
+        item_relations("items", "category = $1")
+    );
+    for category in ["shoes", "hats"] {
+        let attempt = backend.begin_attempt(AttemptOptions::default()).expect("begin kNN attempt");
+        let logical = ctx.state().create_logical_plan(&sql).await.expect("logical plan");
+        let bound = logical.with_param_values(vec![ScalarValue::from(category)]).expect("bind the category");
+        let plan = ctx.state().create_physical_plan(&bound).await.expect("physical plan");
+        let batches = attempt
+            .execute_physical_plan(plan, ctx)
+            .expect("execute kNN")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("kNN rows");
+        let ids = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_any().downcast_ref::<Int64Array>().expect("Int64 ids").values())
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 50, "{category}");
+        assert!(ids.iter().all(|id| item_category(200_000 - id) == Some(category)), "{category}: {ids:?}");
+        attempt.completion().await;
+        let execution = attempt.sealed_native_execution_snapshot().expect("sealed kNN execution");
+        assert_eq!(execution.metrics.vector_index_cache_rows[0].outcome, "hit", "{category}");
+    }
+}
+
+/// The socks lie in another list than the one that most queries probe.
+async fn a_search_that_misses_kept_rows_runs_again_without_the_index(backend: &GpuBackend, ctx: &SessionContext) {
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    write_items(dir.path(), 4.0);
+    register_items(ctx, "far_items", dir.path()).await;
+    let relations = item_relations("far_items", "category = 'socks'");
+    let call = format!("cuvs_ivf_flat({relations}, k => 5, metric => 'sqeuclidean', n_lists => 4, n_probes => 1)");
+    let run = run_knn(backend, ctx, &call).await;
+    assert_eq!(run.outcomes, ["built 32768/131072", "bypass(incomplete_search) 32768/131072"]);
+    let brute_force = format!("cuvs_brute_force_knn({relations}, k => 5, metric => 'sqeuclidean')");
+    assert_same_distances(&run.neighbors, &run_knn(backend, ctx, &brute_force).await.neighbors, &call);
+}
+
+async fn a_new_backend_loads_the_stored_indexes_and_rebuilds_the_damaged_ones() {
+    let store = tempfile::tempdir().expect("index directory");
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    let path = dir.path().join("vectors.parquet");
+    write_index_vectors(&path, 2_048, 0.0);
+    let calls = WIDE_SEARCHES.map(|(function, options)| {
+        format!(
+            "{function}(dataset => (SELECT * FROM vectors), queries => (SELECT * FROM vectors WHERE id < 1008), \
+             k => 5, metric => 'sqeuclidean', {options})"
+        )
+    });
+    let run_all = async |expected: &str| {
+        let backend = cuvs_backend_builder(GpuExecutionMode::NativePreferred, 1024 * 1024 * 1024)
+            .with_vector_index_store(VectorIndexStoreConfig::new(store.path()))
+            .build()
+            .expect("cuVS SQL tests require a backend-owned GPU");
+        let ctx = cuvs_session(&backend);
+        ctx.register_parquet("vectors", path.to_str().expect("UTF-8 path"), ParquetReadOptions::default())
+            .await
+            .expect("register vectors");
+        let mut neighbors = Vec::new();
+        for call in &calls {
+            let first = run_knn(&backend, &ctx, call).await;
+            assert_eq!(first.outcomes, [expected], "{call}");
+            let second = run_knn(&backend, &ctx, call).await;
+            assert_eq!(second.outcomes, ["hit"], "{call}");
+            assert_eq!(second.neighbors, first.neighbors, "{call}");
+            neighbors.push(first.neighbors);
+        }
+        // Closing the backend finishes the writes, which wait for the disk.
+        close_cuvs_test_backend_within(backend, ctx, Duration::from_secs(120));
+        neighbors
+    };
+    let index_files = || {
+        std::fs::read_dir(store.path())
+            .expect("index directory")
+            .map(|entry| entry.expect("index entry").path().join("index"))
+            .collect::<Vec<_>>()
+    };
+    let built = run_all("built").await;
+    assert_eq!(index_files().len(), 3);
+    assert_eq!(run_all("loaded").await, built, "a loaded index returns the neighbors of the built one");
+
+    let damage: [(&str, Damage<'_>); 2] = [
+        ("truncated", &|bytes| bytes.truncate(bytes.len() / 2)),
+        ("changed", &|bytes| {
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0xff;
+        }),
+    ];
+    for (kind, apply) in damage {
+        for path in index_files() {
+            let mut bytes = std::fs::read(&path).expect("index file");
+            apply(&mut bytes);
+            std::fs::write(&path, bytes).expect("damaged index file");
+        }
+        let rebuilt = run_all("built").await;
+        assert_eq!(rebuilt[0], built[0], "{kind}");
+        assert_eq!(run_all("loaded").await, rebuilt, "{kind}");
     }
 }
 
@@ -1946,6 +2260,10 @@ fn cuvs_test_backend_with_mode(mode: GpuExecutionMode) -> GpuBackend {
 }
 
 fn cuvs_test_backend(mode: GpuExecutionMode, cache_cap_bytes: u64) -> GpuBackend {
+    cuvs_backend_builder(mode, cache_cap_bytes).build().expect("cuVS SQL tests require a backend-owned GPU")
+}
+
+fn cuvs_backend_builder(mode: GpuExecutionMode, cache_cap_bytes: u64) -> GpuBackendBuilder {
     let profile = GpuDeviceProfile::new(0)
         .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: 512 * 1024 * 1024 + cache_cap_bytes })
         .with_cache_cap_bytes(cache_cap_bytes);
@@ -1957,8 +2275,6 @@ fn cuvs_test_backend(mode: GpuExecutionMode, cache_cap_bytes: u64) -> GpuBackend
         ))
         .with_devices([device])
         .with_attempt_completion_queue_capacity(8)
-        .build()
-        .expect("cuVS SQL tests require a backend-owned GPU")
 }
 
 fn cuvs_bounded_context() -> (GpuBackend, SessionContext) {
@@ -1982,8 +2298,12 @@ fn cuvs_session(backend: &GpuBackend) -> SessionContext {
 }
 
 fn close_cuvs_test_backend(backend: GpuBackend, ctx: SessionContext) {
+    close_cuvs_test_backend_within(backend, ctx, Duration::from_secs(10));
+}
+
+fn close_cuvs_test_backend_within(backend: GpuBackend, ctx: SessionContext, timeout: Duration) {
     drop(ctx);
-    let close = backend.close_and_wait(Duration::from_secs(10)).expect("drain cuVS SQL test backend");
+    let close = backend.close_and_wait(timeout).expect("drain cuVS SQL test backend");
     assert!(close.gpu_resource_quiescent);
     assert!(close.observation_quiescent);
 }

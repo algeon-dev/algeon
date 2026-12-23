@@ -1,4 +1,8 @@
 //! Identity and search contract of vector indexes that outlive one query.
+//!
+//! An index covers a whole source rowset. A call over a filtered rowset
+//! searches that index with a [`VectorRowFilter`], or runs a
+//! [`VectorExactSearchParams`] when few rows pass the filter.
 
 use std::fmt;
 
@@ -28,8 +32,16 @@ pub enum VectorIndexCacheBypass {
     HostStagedInput,
     /// The dataset is not read directly from Parquet files.
     NonParquetSource,
-    /// A predicate selects part of the source rows.
+    /// A predicate selects part of the source rows and cannot be evaluated apart from them.
     FilteredInput,
+    /// Few source rows pass the predicate, so an exact search over them replaces the index search.
+    SelectiveFilter,
+    /// The index search found fewer neighbors than rows pass the predicate, so an exact search replaced it.
+    IncompleteSearch,
+    /// The dataset has no rows.
+    EmptyDataset,
+    /// A source row that the predicate rejects holds a value that no index can store.
+    UnindexableRows,
     /// An operator other than a column projection or an ordered union changes the source rowset.
     TransformedInput,
     /// An identifier or vector column is computed rather than read.
@@ -40,6 +52,9 @@ pub enum VectorIndexCacheBypass {
     EntryLargerThanCacheShare,
     /// Pinned entries and other builds leave too little of the cache share.
     CacheShareInUse,
+    /// The call selects part of a dataset that exceeds the query's memory
+    /// grant, so the query cannot read it to build the index.
+    DatasetLargerThanQueryMemory,
     /// The build ran out of the cache memory reserved for it. The next build of the index reserves more.
     BuildExceededReservation,
 }
@@ -52,11 +67,16 @@ impl VectorIndexCacheBypass {
             Self::HostStagedInput => "host_staged_input",
             Self::NonParquetSource => "non_parquet_source",
             Self::FilteredInput => "filtered_input",
+            Self::SelectiveFilter => "selective_filter",
+            Self::IncompleteSearch => "incomplete_search",
+            Self::EmptyDataset => "empty_dataset",
+            Self::UnindexableRows => "unindexable_rows",
             Self::TransformedInput => "transformed_input",
             Self::ComputedColumn => "computed_column",
             Self::UnstableSourceIdentity => "unstable_source_identity",
             Self::EntryLargerThanCacheShare => "entry_larger_than_cache_share",
             Self::CacheShareInUse => "cache_share_in_use",
+            Self::DatasetLargerThanQueryMemory => "dataset_larger_than_query_memory",
             Self::BuildExceededReservation => "build_exceeded_reservation",
         }
     }
@@ -143,12 +163,83 @@ impl ResidentVectorIndexKey {
             ),
             VectorAlgorithmParams::BruteForceKnn(_)
             | VectorAlgorithmParams::ResidentIndexSearch(_)
+            | VectorAlgorithmParams::ExactSearch(_)
             | VectorAlgorithmParams::PairwiseDistance(_)
             | VectorAlgorithmParams::TopK(_)
             | VectorAlgorithmParams::KMeans(_)
             | VectorAlgorithmParams::Pca(_) => return None,
         };
         Some(Self { source, metric, build, cuvs_version })
+    }
+
+    /// Text that two processes of one build produce exactly for equal keys.
+    ///
+    /// It contains source paths, so it must not reach reports or logs.
+    #[doc(hidden)]
+    pub fn persistent_identity(&self) -> String {
+        let Self { source, metric, build, cuvs_version } = self;
+        let mut identity = String::new();
+        push_token(&mut identity, "source", source.text());
+        push_token(&mut identity, "metric", metric.as_str());
+        push_token(&mut identity, "build", format_args!("{build:?}"));
+        push_token(&mut identity, "cuvs", format_args!("{cuvs_version:?}"));
+        identity
+    }
+}
+
+/// Matching rows up to which an exact search takes no longer than an index search.
+const EXACT_SEARCH_ROWS: u64 = 20_000;
+/// Entries of the graph search list above which an exact search is faster. A
+/// filtered graph search keeps about `k * dataset_rows / matching_rows` entries.
+const MAX_GRAPH_SEARCH_LIST: u64 = 10_000;
+/// Matching rows per neighbor that the probed lists must hold for the recall
+/// of an index search to stay near that of the unfiltered search.
+const LIST_CANDIDATES_PER_NEIGHBOR: u64 = 32;
+
+/// When a search among part of the indexed rows compares the queries with all
+/// of them instead of searching the index.
+///
+/// The constants come from searches of one million 128-dimensional vectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorExactSearchRule {
+    /// Rule of a graph index.
+    Graph {
+        /// Number of neighbors per query.
+        k: u64,
+    },
+    /// Rule of an index that searches some of its lists.
+    Lists {
+        /// Number of neighbors per query.
+        k: u64,
+        /// Number of lists of the index.
+        n_lists: u64,
+        /// Number of lists that each query searches.
+        n_probes: u64,
+    },
+}
+
+impl VectorExactSearchRule {
+    /// Whether an exact search over `matching_rows` of `dataset_rows` rows
+    /// replaces the search of the index.
+    pub fn prefers_exact_search(self, matching_rows: u64, dataset_rows: u64) -> bool {
+        let limit = match self {
+            Self::Graph { k } => k.saturating_mul(dataset_rows) / MAX_GRAPH_SEARCH_LIST,
+            Self::Lists { k, n_lists, n_probes } => {
+                LIST_CANDIDATES_PER_NEIGHBOR.saturating_mul(k).saturating_mul(n_lists) / n_probes.max(1)
+            },
+        };
+        matching_rows <= limit.max(EXACT_SEARCH_ROWS)
+    }
+}
+
+/// The condition on the row counts, with the names of the call's options.
+impl fmt::Display for VectorExactSearchRule {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "matching_rows<=max({EXACT_SEARCH_ROWS}, ")?;
+        match self {
+            Self::Graph { .. } => write!(formatter, "k*dataset_rows/{MAX_GRAPH_SEARCH_LIST})"),
+            Self::Lists { .. } => write!(formatter, "{LIST_CANDIDATES_PER_NEIGHBOR}*k*n_lists/n_probes)"),
+        }
     }
 }
 
@@ -232,6 +323,7 @@ impl VectorResidentIndexSearchParams {
             },
             VectorAlgorithmParams::BruteForceKnn(_)
             | VectorAlgorithmParams::ResidentIndexSearch(_)
+            | VectorAlgorithmParams::ExactSearch(_)
             | VectorAlgorithmParams::PairwiseDistance(_)
             | VectorAlgorithmParams::TopK(_)
             | VectorAlgorithmParams::KMeans(_)
@@ -259,6 +351,74 @@ impl VectorResidentIndexSearchParams {
     }
 }
 
+/// Restriction of an index search to part of the indexed rows.
+///
+/// The relation has one row per dataset row, in dataset order: row `i` decides
+/// whether the search may return dataset row `i`. `neighbor_ordinal` counts
+/// only the kept rows, so a filtered search numbers its neighbors like a
+/// search over the filtered relation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorRowFilter {
+    /// Position of the filter relation among the node's inputs.
+    pub input: usize,
+    /// Boolean column of the relation. Only rows where it is true are kept.
+    pub column: String,
+}
+
+/// Brute-force search in place of the index search of `replaces`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorExactSearchParams {
+    /// Dense dataset rows; every row can be a neighbor.
+    pub dataset: VectorRelationBinding,
+    /// Dense query rows matched against the dataset.
+    pub queries: VectorRelationBinding,
+    /// Number of neighbors returned per query row.
+    pub k: usize,
+    /// Distance or similarity used to rank neighbors.
+    pub metric: VectorDistanceMetric,
+    /// Index algorithm of the call, which defines the accepted vector elements.
+    pub replaces: VectorAlgorithm,
+}
+
+impl VectorExactSearchParams {
+    /// Exact counterpart of `params` over the same relations. Returns `None`
+    /// for an algorithm that builds no reusable index.
+    pub fn from_params(params: &VectorAlgorithmParams) -> Option<Self> {
+        let (dataset, queries, k, metric, replaces) = match params {
+            VectorAlgorithmParams::IvfFlat(params) => {
+                (&params.dataset, &params.queries, params.k, params.metric, VectorAlgorithm::IvfFlat)
+            },
+            VectorAlgorithmParams::IvfPq(params) => {
+                (&params.dataset, &params.queries, params.k, params.metric, VectorAlgorithm::IvfPq)
+            },
+            VectorAlgorithmParams::Cagra(params) => {
+                (&params.dataset, &params.queries, params.k, params.metric, VectorAlgorithm::Cagra)
+            },
+            VectorAlgorithmParams::BruteForceKnn(_)
+            | VectorAlgorithmParams::ResidentIndexSearch(_)
+            | VectorAlgorithmParams::ExactSearch(_)
+            | VectorAlgorithmParams::PairwiseDistance(_)
+            | VectorAlgorithmParams::TopK(_)
+            | VectorAlgorithmParams::KMeans(_)
+            | VectorAlgorithmParams::Pca(_) => return None,
+        };
+        Some(Self { dataset: dataset.clone(), queries: queries.clone(), k, metric, replaces })
+    }
+
+    pub(crate) const fn operation(&self) -> CuvsOperation {
+        match self.replaces {
+            VectorAlgorithm::BruteForceKnn => CuvsOperation::BruteForceKnn,
+            VectorAlgorithm::IvfFlat => CuvsOperation::IvfFlat,
+            VectorAlgorithm::IvfPq => CuvsOperation::IvfPq,
+            VectorAlgorithm::Cagra => CuvsOperation::Cagra,
+            VectorAlgorithm::PairwiseDistance => CuvsOperation::PairwiseDistance,
+            VectorAlgorithm::TopK => CuvsOperation::TopK,
+            VectorAlgorithm::KMeans => CuvsOperation::KMeans,
+            VectorAlgorithm::Pca => CuvsOperation::Pca,
+        }
+    }
+}
+
 /// Fingerprints the dataset rowset that `plan` produces for an index build.
 ///
 /// `dataset` binds the output columns of `plan`. Only column projections and
@@ -277,8 +437,27 @@ pub fn vector_dataset_fingerprint<'a>(
 ) -> std::result::Result<SourceRowsetFingerprint, VectorIndexCacheBypass> {
     let mut fingerprint = String::new();
     push_token(&mut fingerprint, "mode", "parquet_vector_dataset");
-    push_node(&mut fingerprint, plan, plan.root_id(), &DatasetColumns::for_binding(dataset), &resident_input)?;
+    push_node(&mut fingerprint, plan, plan.root_id(), Some(&DatasetColumns::for_binding(dataset)), &resident_input)?;
     Ok(SourceRowsetFingerprint::new("vector-dataset", fingerprint))
+}
+
+/// Fingerprints the rows that `plan` produces and their order, whatever its
+/// output columns are.
+///
+/// Two plans with equal fingerprints read the same files, row groups and
+/// undeleted rows in the same order and keep every row. A native source emits
+/// its rows in file order, a projection keeps them and a union concatenates
+/// its inputs in order. Row `i` of one output therefore comes from the same
+/// table row as row `i` of the other, which is what a [`VectorRowFilter`]
+/// requires of the relation that evaluates the predicate.
+pub fn vector_rowset_fingerprint<'a>(
+    plan: &'a QueryPlan,
+    resident_input: impl Fn(&str) -> Option<&'a QueryPlan>,
+) -> std::result::Result<SourceRowsetFingerprint, VectorIndexCacheBypass> {
+    let mut fingerprint = String::new();
+    push_token(&mut fingerprint, "mode", "parquet_vector_rowset");
+    push_node(&mut fingerprint, plan, plan.root_id(), None, &resident_input)?;
+    Ok(SourceRowsetFingerprint::new("vector-rowset", fingerprint))
 }
 
 /// Source columns an index reads, in semantic order.
@@ -311,11 +490,13 @@ impl DatasetColumns {
     }
 }
 
+/// Appends the rowset below `node_id`, and the source columns behind `columns`
+/// when the identity covers column values.
 fn push_node<'a>(
     output: &mut String,
     plan: &'a QueryPlan,
     node_id: NodeId,
-    columns: &DatasetColumns,
+    columns: Option<&DatasetColumns>,
     resident_input: &impl Fn(&str) -> Option<&'a QueryPlan>,
 ) -> std::result::Result<(), VectorIndexCacheBypass> {
     let node = plan.node(node_id).ok_or(VectorIndexCacheBypass::TransformedInput)?;
@@ -329,19 +510,25 @@ fn push_node<'a>(
             SourceNode::LiteralBatch(_) => Err(VectorIndexCacheBypass::NonParquetSource),
         },
         PlanNode::Projection(projection) => {
-            let mapped = columns.try_map(|column| projection_source_column(projection, column))?;
-            push_node(output, plan, projection.input, &mapped, resident_input)
+            let mapped = columns
+                .map(|columns| columns.try_map(|column| projection_source_column(projection, column)))
+                .transpose()?;
+            push_node(output, plan, projection.input, mapped.as_ref(), resident_input)
         },
         PlanNode::Union(union) => {
             push_token(output, "union.inputs", union.inputs.len());
             for input in &union.inputs {
                 let input_schema = plan.node(*input).ok_or(VectorIndexCacheBypass::TransformedInput)?.output_schema();
                 // A union binds its inputs by position.
-                let mapped = columns.try_map(|column| {
-                    let index = node.output_schema().index_of(column).ok()?;
-                    Some(input_schema.fields().get(index)?.name().clone())
-                })?;
-                push_node(output, plan, *input, &mapped, resident_input)?;
+                let mapped = columns
+                    .map(|columns| {
+                        columns.try_map(|column| {
+                            let index = node.output_schema().index_of(column).ok()?;
+                            Some(input_schema.fields().get(index)?.name().clone())
+                        })
+                    })
+                    .transpose()?;
+                push_node(output, plan, *input, mapped.as_ref(), resident_input)?;
             }
             Ok(())
         },
@@ -362,7 +549,7 @@ fn push_node<'a>(
 fn push_source(
     output: &mut String,
     source: &LocalParquetSource,
-    columns: &DatasetColumns,
+    columns: Option<&DatasetColumns>,
 ) -> std::result::Result<(), VectorIndexCacheBypass> {
     if source.reader_predicate.is_some() {
         return Err(VectorIndexCacheBypass::FilteredInput);
@@ -374,6 +561,9 @@ fn push_source(
         return Err(VectorIndexCacheBypass::UnstableSourceIdentity);
     }
     push_rowset(output, source);
+    let Some(columns) = columns else {
+        return Ok(());
+    };
     match &columns.row_id {
         Some(column) => {
             push_source_column(output, "row_id", source, column).ok_or(VectorIndexCacheBypass::ComputedColumn)?

@@ -10,7 +10,7 @@ pub use query_runtime::{
     metrics::{
         BACKEND_ATTEMPT_DURATION_BUCKETS_NS, BACKEND_METRIC_DESCRIPTORS, BackendDurationProjectionError, BackendMetric,
         BackendMetricDescriptor, BackendMetricKind, BackendMetricLabel, BackendMetricUnit, BackendMetricUpdatePoint,
-        VectorIndexCacheOutcome, backend_metric_descriptors,
+        VectorIndexCacheOutcome, VectorIndexCacheRow, VectorRowFilterCounts, backend_metric_descriptors,
     },
     observability::{
         AdmissionRequestId, GpuJobLifecycleState, RuntimeGpuJobObservation, RuntimeObservationExportError,

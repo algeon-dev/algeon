@@ -13,6 +13,7 @@ use super::{
         ServerAdmissionDeviceProfileFileConfig, ServerAdmissionFileConfig, ServerCopyFileConfig,
         ServerCugraphFileConfig, ServerDataFileConfig, ServerIcebergFileConfig, ServerModelsFileConfig,
         ServerNativeFileConfig, ServerObservabilityFileConfig, ServerOtlpFileConfig, ServerS3FileConfig,
+        ServerVectorIndexesFileConfig,
     },
     table_lookup,
 };
@@ -91,6 +92,13 @@ fn project(config: &ServerConfig, tls: Option<&ServerTlsFileConfig>) -> ServerFi
                 cache_limit_bytes: Some(models.cache_limit_bytes),
             },
             None => ServerModelsFileConfig::default(),
+        },
+        vector_indexes: match &config.vector_indexes {
+            Some(store) => ServerVectorIndexesFileConfig {
+                directory: Some(store.directory.clone()),
+                limit_bytes: Some(store.limit_bytes),
+            },
+            None => ServerVectorIndexesFileConfig::default(),
         },
         data: ServerDataFileConfig { root: config.data_root.clone() },
         copy: ServerCopyFileConfig { allowed_targets: config.copy_targets.iter().map(ToString::to_string).collect() },

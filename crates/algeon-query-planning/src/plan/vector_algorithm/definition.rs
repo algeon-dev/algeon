@@ -638,7 +638,7 @@ impl CuvsOperation {
     }
 }
 
-const INDEX_REUSE: &str = "Later queries reuse the index when the dataset reads whole Parquet files without a filter, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). Otherwise each execution builds and frees its own index.";
+const INDEX_REUSE: &str = "Later queries reuse the index when the dataset reads whole Parquet files, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). A dataset with a WHERE clause then searches the index of the whole table. Otherwise each execution builds and frees its own index.";
 
 /// Supported cuVS operations in their canonical catalog order.
 pub const CUVS_OPERATION_REGISTRY: &[CuvsOperationDescriptor] = &[
@@ -662,7 +662,7 @@ FROM cuvs_brute_force_knn(
 );"#,
         limitations: &[
             "Builds an exact query-local index over the evaluated dataset relation; it does not persist an ANN index or replace a vector database.",
-            "The evaluated dataset must be non-empty. A dataset with fewer than k rows returns one row per dataset row for each query. An empty query relation may return an empty result with the stable schema.",
+            "A dataset with fewer than k rows returns one row per dataset row for each query, and an empty dataset returns no rows. An empty query relation may return an empty result with the stable schema.",
             "Dataset and query vector dimensions must match after both relation children are evaluated.",
             "Distances repeat between runs; neighbors that tie at the k-th distance can differ, because candidate merge order is not fixed.",
         ],
@@ -691,7 +691,7 @@ ORDER BY query_ordinal, rank;"#,
         limitations: &[
             INDEX_REUSE,
             "Results are approximate unless all lists are probed. Fewer than k neighbors may be returned for a query; missing (query, rank) rows are omitted and valid ranks remain contiguous.",
-            "The evaluated dataset must be non-empty, n_lists must not exceed its row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
+            "An empty dataset returns no rows. Otherwise n_lists must not exceed the dataset row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
             "Dataset and query dimensions and element types must match. Cosine requires at least two dimensions.",
             "Neighbors and distances can differ slightly between runs, because index construction accumulates k-means centroid sums with floating-point atomics; there is no seed option.",
         ],
@@ -721,7 +721,7 @@ ORDER BY query_ordinal, rank;"#,
         limitations: &[
             INDEX_REUSE,
             "Product quantization is lossy even when all lists are probed. Missing neighbors are omitted and valid ranks remain contiguous.",
-            "The dataset must be non-empty; n_lists must not exceed its row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
+            "An empty dataset returns no rows. Otherwise n_lists must not exceed the dataset row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
             "Dataset and query dimensions and element types must match. Cosine requires at least two dimensions. Nonzero pq_dim * pq_bits must be divisible by 8; dimensions are padded when needed.",
             "Each codebook has 2^pq_bits entries and needs at least as many training vectors. per_subspace needs 2^pq_bits k-means training rows (about dataset rows times kmeans_trainset_fraction, and at least n_lists); the default pq_bits 8 needs 256. per_cluster needs 2^pq_bits / pq_dim training rows, rounded up, in every non-empty list.",
             "Neighbors and distances can differ slightly between runs, because index training accumulates k-means centroid sums with floating-point atomics; there is no seed option.",
@@ -751,11 +751,11 @@ ORDER BY query_ordinal, rank;"#,
         limitations: &[
             INDEX_REUSE,
             "Approximate search may return fewer than k neighbors; missing (query, rank) rows are omitted and valid ranks remain contiguous.",
-            "The dataset must be non-empty, intermediate_graph_degree must be less than its row count, and graph_degree must be less than intermediate_graph_degree. k above the dataset row count searches for one neighbor per dataset row.",
+            "An empty dataset returns no rows. Otherwise intermediate_graph_degree must be less than the dataset row count, and graph_degree must be less than intermediate_graph_degree. k above the dataset row count searches for one neighbor per dataset row.",
             "k must not exceed itopk_size. single_cta requires itopk_size no greater than 1024. cosine cannot use nn_descent.",
             "build_algo ivf_pq needs at least 256 dataset rows up to 32 dimensions and 16 rows above 32 dimensions; nn_descent has no such minimum.",
             "Dataset and query dimensions and element types must match.",
-            "Neighbors and distances can differ slightly between runs, because graph construction orders edges by atomic arrival; there is no seed option.",
+            "Neighbors and distances can differ slightly between runs, because graph construction and multi_cta searches depend on the order of parallel updates; there is no seed option.",
         ],
     },
     CuvsOperationDescriptor {

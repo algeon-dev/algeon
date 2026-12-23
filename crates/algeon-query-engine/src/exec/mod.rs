@@ -112,7 +112,10 @@ use query_runtime::{
 #[doc(hidden)]
 pub use source::sanitize_cache_component;
 use source::{read_gpu_resident_source, read_literal_batch_source};
-pub use vector_algorithm::resident_vector_index_key;
+pub use vector_algorithm::{
+    StoredIndexLoad, load_resident_vector_index, resident_vector_index_key, vector_dataset_bytes,
+    vector_row_filter_counts,
+};
 #[cfg(all(feature = "cuvs", feature = "test-hooks"))]
 #[doc(hidden)]
 pub use vector_algorithm::{set_vector_after_index_build_hook_for_tests, set_vector_pool_coverage_hook_for_tests};
@@ -214,7 +217,11 @@ static NEXT_PLAN_EXECUTION_ID: AtomicU64 = AtomicU64::new(1);
 /// Resident vector index that a plan's vector node reads or builds.
 pub enum ResidentVectorIndexUse {
     /// Search this index. The plan's vector node has no dataset input.
-    Search(ResidentVectorIndexLease),
+    Search {
+        index: ResidentVectorIndexLease,
+        /// Whether this query loaded the index from the index directory.
+        loaded: bool,
+    },
     /// Build the claimed index from the plan's dataset input, then search it.
     Build(ResidentVectorIndexBuildClaim),
 }

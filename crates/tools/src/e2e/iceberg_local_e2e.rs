@@ -608,7 +608,7 @@ async fn expect_neighbor(
         neighbors.extend(ids.values());
     }
     let observed = index_cache_outcome(&sealed_query_stats(client, &correlation_id).await?)?;
-    let expected = format!("outcome={outcome},bypass_reason=none");
+    let expected = format!("outcome={outcome},bypass_reason=none,matching_rows=none,dataset_rows=none");
     if neighbors != [neighbor] || observed != expected {
         return Err(format!(
             "{table}: search returned {neighbors:?} with {observed}, expected {neighbor} with {expected}"

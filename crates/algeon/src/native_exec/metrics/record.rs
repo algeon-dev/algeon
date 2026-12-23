@@ -651,14 +651,25 @@ impl AlgeonNativeMetrics {
     }
 
     fn record_vector_index_cache_rows(&self, metrics: &QueryMetrics) {
-        for outcome in &metrics.vector_index_cache_rows {
-            if !self.admit_metric_row(outcome) {
+        for row in &metrics.vector_index_cache_rows {
+            if !self.admit_metric_row(row) {
                 continue;
             }
             MetricBuilder::new(&self.metrics_set)
                 .with_type(MetricType::Summary)
-                .with_new_label("outcome", outcome.as_str())
-                .with_new_label("bypass_reason", outcome.bypass_reason().map_or("none", VectorIndexCacheBypass::as_str))
+                .with_new_label("outcome", row.outcome.as_str())
+                .with_new_label(
+                    "bypass_reason",
+                    row.outcome.bypass_reason().map_or("none", VectorIndexCacheBypass::as_str),
+                )
+                .with_new_label(
+                    "matching_rows",
+                    row.row_filter.map_or_else(|| "none".to_string(), |rows| rows.matching_rows.to_string()),
+                )
+                .with_new_label(
+                    "dataset_rows",
+                    row.row_filter.map_or_else(|| "none".to_string(), |rows| rows.dataset_rows.to_string()),
+                )
                 .global_counter(metric_name::native_vector_index_cache_rows())
                 .add(1);
         }

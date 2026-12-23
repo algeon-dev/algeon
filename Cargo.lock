@@ -194,6 +194,7 @@ dependencies = [
  "algeon-cuvs-sys",
  "arrow",
  "static_assertions",
+ "tempfile",
 ]
 
 [[package]]
@@ -298,6 +299,7 @@ dependencies = [
  "object_store",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
 ]

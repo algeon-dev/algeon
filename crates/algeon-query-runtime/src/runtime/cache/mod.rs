@@ -17,11 +17,13 @@ pub mod resident_graph;
 #[doc(hidden)]
 pub mod resident_vector_index;
 mod scope_teardown;
+pub(crate) mod vector_index_store;
 
 pub(crate) use factory::DeviceCacheAllocationFactory;
 pub(crate) use residency::{
     CacheResidency, CacheResidencyChargeTransaction, CacheResidencyDestruction, CacheResidencyPin, CacheResidencyState,
 };
+pub use vector_index_store::VectorIndexStoreConfig;
 
 /// Bounded, cache-owner event observation for one source-cache operation.
 ///
@@ -137,6 +139,8 @@ pub struct CacheVectorIndexActivity {
     pub lookup_hits: u64,
     /// Cumulative lookups that found no retained index.
     pub lookup_misses: u64,
+    /// Cumulative indexes loaded from the index directory instead of built.
+    pub loads: u64,
     /// Cumulative lookups that waited for another query's build.
     pub coalesced_builds: u64,
     /// Cumulative indexes inserted into the cache.

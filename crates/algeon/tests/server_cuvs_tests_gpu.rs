@@ -270,8 +270,8 @@ async fn concurrent_flight_sql_clients_build_a_missing_index_once_and_share_it()
         });
         let (neighbors, outcomes): (Vec<_>, Vec<_>) = join_all(searches).await.into_iter().unzip();
         assert_eq!(neighbors, exact, "{round}");
-        let built = outcomes.iter().filter(|outcome| *outcome == "outcome=built,bypass_reason=none").count();
-        let hit = outcomes.iter().filter(|outcome| *outcome == "outcome=hit,bypass_reason=none").count();
+        let count = |expected| outcomes.iter().filter(|outcome| **outcome == unfiltered_outcome(expected)).count();
+        let (built, hit) = (count("built"), count("hit"));
         let expected = if round == "build" { (1, CLIENTS - 1) } else { (0, CLIENTS) };
         assert_eq!((built, hit), expected, "{round}: {outcomes:?}");
     }
@@ -303,7 +303,39 @@ async fn concurrent_flight_sql_clients_build_a_missing_index_once_and_share_it()
         let neighbors = neighbor_ids(&fetch_batches(&mut client, info).await);
         assert_eq!(neighbors, exact[query][..k as usize], "{correlation_id}");
         let stats = sealed_query_stats(&mut client, &correlation_id).await;
-        assert_eq!(index_cache_outcome(&stats), "outcome=hit,bypass_reason=none", "{correlation_id}");
+        assert_eq!(index_cache_outcome(&stats), unfiltered_outcome("hit"), "{correlation_id}");
+        assert!(!stats.contains("8675309"), "{stats}");
+    }
+
+    // A filtered dataset searches the index of the whole table. A bound filter
+    // value reaches the search, but neither the index key nor the stats.
+    let items = dir.path().join("items.parquet");
+    write_vectors(&items, 65_536);
+    let create = format!("CREATE EXTERNAL TABLE items STORED AS PARQUET LOCATION '{}'", items.display());
+    execute_batches(&mut client, &create).await;
+    for (query, outcome) in ["built", "hit"].into_iter().enumerate() {
+        let mut neighbors = Vec::new();
+        for (function, options) in [("cuvs_brute_force_knn", ""), ("cuvs_ivf_flat", ", n_lists => 8, n_probes => 8")] {
+            let mut client = connect_with_retry(addr).await;
+            client.set_header("x-algeon-correlation-id", format!("{function}-{query}"));
+            let sql = format!(
+                "SELECT neighbor_id FROM {function}(\
+                     dataset => (SELECT * FROM items WHERE id % 2 = 1 AND id <> $1), \
+                     queries => (SELECT * FROM items WHERE id = {query}), \
+                     k => 4, metric => 'sqeuclidean'{options}) ORDER BY rank"
+            );
+            let mut prepared = client.prepare(sql, None).await.expect("prepare kNN");
+            let value: ArrayRef = Arc::new(Int64Array::from(vec![8_675_309]));
+            prepared.set_parameters(RecordBatch::try_from_iter([("p0", value)]).expect("row")).expect("bind filter");
+            let info = prepared.execute().await.expect("execute filtered kNN");
+            neighbors.push(neighbor_ids(&fetch_batches(&mut client, info).await));
+        }
+        assert_eq!(neighbors[0].len(), 4, "{neighbors:?}");
+        assert!(neighbors[0].iter().all(|id| id % 2 == 1), "{neighbors:?}");
+        assert_eq!(neighbors[1], neighbors[0], "{query}");
+        let stats = sealed_query_stats(&mut client, &format!("cuvs_ivf_flat-{query}")).await;
+        let expected = format!("outcome={outcome},bypass_reason=none,matching_rows=32768,dataset_rows=65536");
+        assert_eq!(index_cache_outcome(&stats), expected, "{query}");
         assert!(!stats.contains("8675309"), "{stats}");
     }
 
@@ -323,7 +355,7 @@ async fn concurrent_flight_sql_clients_build_a_missing_index_once_and_share_it()
         };
         assert_eq!(neighbor_ids(&neighbors), exact[3], "{round}");
         let stats = sealed_query_stats(&mut client, round).await;
-        assert_eq!(index_cache_outcome(&stats), format!("outcome={outcome},bypass_reason=none"), "{round}");
+        assert_eq!(index_cache_outcome(&stats), unfiltered_outcome(outcome), "{round}");
     }
 }
 
@@ -334,7 +366,7 @@ fn read_parquet(path: &Path) -> Vec<RecordBatch> {
 }
 
 fn vector_value(row: i64, dim: i64) -> f32 {
-    ((row * (dim + 3) * 7_919 + row * row * (dim + 1)) % 10_007) as f32 / 10_007.0
+    ((row * (dim + 3) * 7_919 + row * row * (dim + 1)) % 1_000_003) as f32 / 1_000_003.0
 }
 
 /// Distinct points spread over the unit cube, so every search has one exact answer.
@@ -362,6 +394,11 @@ fn neighbor_ids(batches: &[RecordBatch]) -> Vec<i64> {
             batch.column(0).as_any().downcast_ref::<Int64Array>().expect("Int64 neighbors").values().to_vec()
         })
         .collect()
+}
+
+/// The `vector_index_cache_rows` cell of one search over a whole table.
+fn unfiltered_outcome(outcome: &str) -> String {
+    format!("outcome={outcome},bypass_reason=none,matching_rows=none,dataset_rows=none")
 }
 
 /// Reads the `vector_index_cache_rows` cell of the `[execution]` report.

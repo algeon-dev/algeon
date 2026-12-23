@@ -27,10 +27,11 @@ use crate::{
         MlTsvdParams, MlUmapInit, MlUmapParams, NodeId, PlanFacts, PlanNode, ProjectionNode, ProjectionOutput,
         QueryNode, ShiftDirection, SortNode, UnionNode, UnnestNode, VectorAlgorithm, VectorAlgorithmNode,
         VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams, VectorCagraBuildAlgo, VectorCagraParams,
-        VectorCagraSearchAlgo, VectorDistanceMetric, VectorIndexSearch, VectorIvfFlatParams, VectorIvfPqCodebookKind,
-        VectorIvfPqParams, VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams,
-        VectorPcaParams, VectorPcaSolver, VectorRelationBinding, VectorResidentIndexSearchParams, VectorRowIdBinding,
-        VectorTopKParams, WindowFrame, WindowFunction, WindowNode, WindowSpec,
+        VectorCagraSearchAlgo, VectorDistanceMetric, VectorExactSearchParams, VectorIndexSearch, VectorIvfFlatParams,
+        VectorIvfPqCodebookKind, VectorIvfPqParams, VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams,
+        VectorPairwiseDistanceParams, VectorPcaParams, VectorPcaSolver, VectorRelationBinding,
+        VectorResidentIndexSearchParams, VectorRowFilter, VectorRowIdBinding, VectorTopKParams, WindowFrame,
+        WindowFunction, WindowNode, WindowSpec,
     },
     source::{
         ExcludedRows, GpuResidentSource, GraphSimpleDirectedEdgeTopology, LiteralBatchSource, LocalParquetFile,
@@ -867,7 +868,7 @@ stable_hash_via_hash!(
 
 stable_hash_fields! {
     VectorAlgorithmNode { inputs, spec }
-    VectorAlgorithmSpec { algorithm, params, output_schema }
+    VectorAlgorithmSpec { algorithm, params, output_schema, row_filter }
     VectorRelationBinding { input, row_id, vector }
     VectorBruteForceKnnParams { dataset, queries, k, metric }
     VectorCagraParams {
@@ -883,6 +884,7 @@ stable_hash_fields! {
         max_iterations,
         search_algo,
     }
+    VectorExactSearchParams { dataset, queries, k, metric, replaces }
     VectorIvfFlatParams { dataset, queries, k, metric, n_lists, n_probes, kmeans_n_iters, kmeans_trainset_fraction }
     VectorIvfPqParams {
         dataset,
@@ -901,6 +903,7 @@ stable_hash_fields! {
     VectorPairwiseDistanceParams { x, y, metric }
     VectorPcaParams { input, n_components, whiten, solver, tolerance, max_iterations, flip_signs_based_on_u }
     VectorResidentIndexSearchParams { queries, k, metric, search, neighbor_id_type }
+    VectorRowFilter { input, column }
     VectorTopKParams { input, k, select_min }
 }
 
@@ -925,6 +928,10 @@ impl StableHash for VectorAlgorithmParams {
             },
             Self::ResidentIndexSearch(params) => {
                 hasher.tag("resident_index_search");
+                params.stable_hash(hasher);
+            },
+            Self::ExactSearch(params) => {
+                hasher.tag("exact_search");
                 params.stable_hash(hasher);
             },
             Self::PairwiseDistance(params) => {

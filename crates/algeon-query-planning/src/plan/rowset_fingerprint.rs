@@ -33,6 +33,11 @@ impl SourceRowsetFingerprint {
         Self { fingerprint, diagnostic_fingerprint }
     }
 
+    /// The private identity text, for an identity that contains this one.
+    pub(super) fn text(&self) -> &str {
+        &self.fingerprint
+    }
+
     /// Redacted textual fingerprint for diagnostics and tests.
     pub fn as_str(&self) -> &str {
         &self.diagnostic_fingerprint

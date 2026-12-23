@@ -284,6 +284,7 @@ pub query_planning::capability::VectorInputRole::Dataset
 pub query_planning::capability::VectorInputRole::InitialCentroids
 pub query_planning::capability::VectorInputRole::Input
 pub query_planning::capability::VectorInputRole::Queries
+pub query_planning::capability::VectorInputRole::RowFilter
 pub query_planning::capability::VectorInputRole::X
 pub query_planning::capability::VectorInputRole::Y
 impl query_planning::capability::VectorInputRole
@@ -2526,6 +2527,7 @@ pub fn query_planning::plan::VectorAlgorithm::fmt(&self, &mut core::fmt::Formatt
 pub enum query_planning::plan::VectorAlgorithmParams
 pub query_planning::plan::VectorAlgorithmParams::BruteForceKnn(query_planning::plan::VectorBruteForceKnnParams)
 pub query_planning::plan::VectorAlgorithmParams::Cagra(query_planning::plan::VectorCagraParams)
+pub query_planning::plan::VectorAlgorithmParams::ExactSearch(query_planning::plan::VectorExactSearchParams)
 pub query_planning::plan::VectorAlgorithmParams::IvfFlat(query_planning::plan::VectorIvfFlatParams)
 pub query_planning::plan::VectorAlgorithmParams::IvfPq(query_planning::plan::VectorIvfPqParams)
 pub query_planning::plan::VectorAlgorithmParams::KMeans(query_planning::plan::VectorKMeansParams)
@@ -2534,6 +2536,7 @@ pub query_planning::plan::VectorAlgorithmParams::Pca(query_planning::plan::Vecto
 pub query_planning::plan::VectorAlgorithmParams::ResidentIndexSearch(query_planning::plan::VectorResidentIndexSearchParams)
 pub query_planning::plan::VectorAlgorithmParams::TopK(query_planning::plan::VectorTopKParams)
 impl query_planning::plan::VectorAlgorithmParams
+pub fn query_planning::plan::VectorAlgorithmParams::exact_search_rule(&self) -> core::option::Option<query_planning::plan::VectorExactSearchRule>
 pub const fn query_planning::plan::VectorAlgorithmParams::index_dataset(&self) -> core::option::Option<&query_planning::plan::VectorRelationBinding>
 pub fn query_planning::plan::VectorAlgorithmParams::relation_bindings(&self) -> alloc::boxed::Box<(dyn core::iter::traits::iterator::Iterator<Item = &query_planning::plan::VectorRelationBinding> + '_)>
 pub const fn query_planning::plan::VectorAlgorithmParams::supports_algorithm(&self, query_planning::plan::VectorAlgorithm) -> bool
@@ -2566,16 +2569,32 @@ pub query_planning::plan::VectorElementType::UInt8
 impl query_planning::plan::VectorElementType
 pub const fn query_planning::plan::VectorElementType::as_str(self) -> &'static str
 pub fn query_planning::plan::VectorElementType::from_data_type(&arrow_schema::datatype::DataType) -> core::option::Option<Self>
+pub enum query_planning::plan::VectorExactSearchRule
+pub query_planning::plan::VectorExactSearchRule::Graph
+pub query_planning::plan::VectorExactSearchRule::Graph::k: u64
+pub query_planning::plan::VectorExactSearchRule::Lists
+pub query_planning::plan::VectorExactSearchRule::Lists::k: u64
+pub query_planning::plan::VectorExactSearchRule::Lists::n_lists: u64
+pub query_planning::plan::VectorExactSearchRule::Lists::n_probes: u64
+impl query_planning::plan::VectorExactSearchRule
+pub fn query_planning::plan::VectorExactSearchRule::prefers_exact_search(self, u64, u64) -> bool
+impl core::fmt::Display for query_planning::plan::VectorExactSearchRule
+pub fn query_planning::plan::VectorExactSearchRule::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum query_planning::plan::VectorIndexCacheBypass
 pub query_planning::plan::VectorIndexCacheBypass::BuildExceededReservation
 pub query_planning::plan::VectorIndexCacheBypass::CacheDisabled
 pub query_planning::plan::VectorIndexCacheBypass::CacheShareInUse
 pub query_planning::plan::VectorIndexCacheBypass::ComputedColumn
+pub query_planning::plan::VectorIndexCacheBypass::DatasetLargerThanQueryMemory
+pub query_planning::plan::VectorIndexCacheBypass::EmptyDataset
 pub query_planning::plan::VectorIndexCacheBypass::EntryLargerThanCacheShare
 pub query_planning::plan::VectorIndexCacheBypass::FilteredInput
 pub query_planning::plan::VectorIndexCacheBypass::HostStagedInput
+pub query_planning::plan::VectorIndexCacheBypass::IncompleteSearch
 pub query_planning::plan::VectorIndexCacheBypass::NonParquetSource
+pub query_planning::plan::VectorIndexCacheBypass::SelectiveFilter
 pub query_planning::plan::VectorIndexCacheBypass::TransformedInput
+pub query_planning::plan::VectorIndexCacheBypass::UnindexableRows
 pub query_planning::plan::VectorIndexCacheBypass::UnstableSourceIdentity
 impl query_planning::plan::VectorIndexCacheBypass
 pub const fn query_planning::plan::VectorIndexCacheBypass::as_str(self) -> &'static str
@@ -3274,8 +3293,10 @@ pub struct query_planning::plan::VectorAlgorithmSpec
 pub query_planning::plan::VectorAlgorithmSpec::algorithm: query_planning::plan::VectorAlgorithm
 pub query_planning::plan::VectorAlgorithmSpec::output_schema: arrow_schema::schema::SchemaRef
 pub query_planning::plan::VectorAlgorithmSpec::params: query_planning::plan::VectorAlgorithmParams
+pub query_planning::plan::VectorAlgorithmSpec::row_filter: core::option::Option<query_planning::plan::VectorRowFilter>
 impl query_planning::plan::VectorAlgorithmSpec
 pub fn query_planning::plan::VectorAlgorithmSpec::new(query_planning::plan::VectorAlgorithm, query_planning::plan::VectorAlgorithmParams, arrow_schema::schema::SchemaRef) -> Self
+pub fn query_planning::plan::VectorAlgorithmSpec::with_row_filter(self, query_planning::plan::VectorRowFilter) -> Self
 pub struct query_planning::plan::VectorBruteForceKnnParams
 pub query_planning::plan::VectorBruteForceKnnParams::dataset: query_planning::plan::VectorRelationBinding
 pub query_planning::plan::VectorBruteForceKnnParams::k: usize
@@ -3297,6 +3318,14 @@ pub query_planning::plan::VectorCagraParams::search_algo: query_planning::plan::
 pub query_planning::plan::VectorCagraParams::search_width: u32
 impl query_planning::plan::VectorCagraParams
 pub fn query_planning::plan::VectorCagraParams::new(query_planning::plan::VectorRelationBinding, query_planning::plan::VectorRelationBinding, usize, query_planning::plan::VectorDistanceMetric) -> Self
+pub struct query_planning::plan::VectorExactSearchParams
+pub query_planning::plan::VectorExactSearchParams::dataset: query_planning::plan::VectorRelationBinding
+pub query_planning::plan::VectorExactSearchParams::k: usize
+pub query_planning::plan::VectorExactSearchParams::metric: query_planning::plan::VectorDistanceMetric
+pub query_planning::plan::VectorExactSearchParams::queries: query_planning::plan::VectorRelationBinding
+pub query_planning::plan::VectorExactSearchParams::replaces: query_planning::plan::VectorAlgorithm
+impl query_planning::plan::VectorExactSearchParams
+pub fn query_planning::plan::VectorExactSearchParams::from_params(&query_planning::plan::VectorAlgorithmParams) -> core::option::Option<Self>
 pub struct query_planning::plan::VectorIvfFlatParams
 pub query_planning::plan::VectorIvfFlatParams::dataset: query_planning::plan::VectorRelationBinding
 pub query_planning::plan::VectorIvfFlatParams::k: usize
@@ -3364,6 +3393,9 @@ pub query_planning::plan::VectorResidentIndexSearchParams::search: query_plannin
 impl query_planning::plan::VectorResidentIndexSearchParams
 pub const fn query_planning::plan::VectorResidentIndexSearchParams::algorithm(&self) -> query_planning::plan::VectorAlgorithm
 pub fn query_planning::plan::VectorResidentIndexSearchParams::from_params(&query_planning::plan::VectorAlgorithmParams, arrow_schema::datatype::DataType) -> core::option::Option<Self>
+pub struct query_planning::plan::VectorRowFilter
+pub query_planning::plan::VectorRowFilter::column: alloc::string::String
+pub query_planning::plan::VectorRowFilter::input: usize
 pub struct query_planning::plan::VectorTopKParams
 pub query_planning::plan::VectorTopKParams::input: query_planning::plan::VectorRelationBinding
 pub query_planning::plan::VectorTopKParams::k: usize
@@ -3419,6 +3451,7 @@ pub fn query_planning::plan::vector_kmeans_output_schema(arrow_schema::datatype:
 pub fn query_planning::plan::vector_knn_output_schema(arrow_schema::datatype::DataType, arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef
 pub fn query_planning::plan::vector_pairwise_distance_output_schema(arrow_schema::datatype::DataType, arrow_schema::datatype::DataType, arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef
 pub fn query_planning::plan::vector_pca_output_schema(arrow_schema::datatype::DataType, usize) -> arrow_schema::schema::SchemaRef
+pub fn query_planning::plan::vector_rowset_fingerprint<'a>(&'a query_planning::plan::QueryPlan, impl core::ops::function::Fn(&str) -> core::option::Option<&'a query_planning::plan::QueryPlan>) -> core::result::Result<query_planning::plan::SourceRowsetFingerprint, query_planning::plan::VectorIndexCacheBypass>
 pub fn query_planning::plan::vector_top_k_output_schema(arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef
 pub mod query_planning::policy
 pub struct query_planning::policy::PlanningPolicy

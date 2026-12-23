@@ -29,11 +29,26 @@ use crate::exec::{cudf_query_error, invalid_node_reference};
 pub(super) struct DenseRelationInputs<'a> {
     node_ids: &'a [NodeId],
     frames: &'a BTreeMap<NodeId, GpuDataFrame>,
+    /// Position and rows of the one relation that replaces its evaluated frame.
+    #[cfg(feature = "cuvs")]
+    replaced: Option<(usize, &'a GpuDataFrame)>,
 }
 
 impl<'a> DenseRelationInputs<'a> {
     pub(super) fn new(node_ids: &'a [NodeId], frames: &'a BTreeMap<NodeId, GpuDataFrame>) -> Self {
-        Self { node_ids, frames }
+        Self {
+            node_ids,
+            frames,
+            #[cfg(feature = "cuvs")]
+            replaced: None,
+        }
+    }
+
+    /// Reads the relation at `ordinal` from `frame`, which has the schema of
+    /// the evaluated relation.
+    #[cfg(feature = "cuvs")]
+    pub(super) fn with_relation(self, ordinal: usize, frame: &'a GpuDataFrame) -> Self {
+        Self { replaced: Some((ordinal, frame)), ..self }
     }
 
     /// Plan construction proves that every binding ordinal indexes `inputs`.
@@ -384,6 +399,18 @@ fn null_values_error(
         Some(null_count) => error.with_fact("null_count", null_count),
         None => error,
     }
+}
+
+/// Whether `error` rejects a null, NaN or infinite value of a relation.
+#[cfg(feature = "cuvs")]
+pub(super) fn rejects_input_value(error: &QueryError) -> bool {
+    let null_values =
+        [NullValues::Id, NullValues::Feature, NullValues::VectorRow, NullValues::VectorValue].map(NullValues::reason);
+    let non_finite_values = [NonFiniteValues::Feature, NonFiniteValues::VectorValue].map(NonFiniteValues::reason);
+    error
+        .fact_value("reason")
+        .is_some_and(|reason| null_values.contains(&reason) || non_finite_values.contains(&reason))
+        || error.fact_value("validation_reason") == Some(CUDF_NON_FINITE_REASON)
 }
 
 /// Rejects null ids, labels and, under [`FeatureRule::Finite`], wide feature
@@ -838,7 +865,7 @@ fn narrow_packed(
     if !narrow {
         return Ok(packed);
     }
-    runtime.narrow_packed_matrix_to_float32(&packed).map_err(|error| {
+    runtime.convert_packed_matrix_to_float32(&packed).map_err(|error| {
         cudf_query_error(pack_operation, "failed to narrow the packed Float64 features to Float32", error)
             .with_fact("node_id", node_id)
             .with_fact("relation_role", role)
@@ -992,6 +1019,12 @@ pub(super) fn relation_input_for<'a>(
     node_id: NodeId,
     role: &'static str,
 ) -> Result<&'a GpuDataFrame> {
+    #[cfg(feature = "cuvs")]
+    if let Some((replaced, frame)) = inputs.replaced
+        && replaced == ordinal
+    {
+        return Ok(frame);
+    }
     let input_id = inputs.node_id(ordinal);
     inputs.frames.get(&input_id).ok_or_else(|| {
         QueryError::new(QueryErrorCode::InvalidPlan, ops.execute, "evaluated vector relation input is missing")

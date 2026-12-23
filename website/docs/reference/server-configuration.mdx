@@ -105,6 +105,10 @@ max_output_staging_bytes = 1073741824           # ALGEON_SERVER_CUGRAPH_MAX_OUTP
 # max_model_bytes = 268435456                   # ALGEON_SERVER_MODELS_MAX_MODEL_BYTES
 # cache_limit_bytes = 1073741824                # ALGEON_SERVER_MODELS_CACHE_LIMIT_BYTES
 
+[vector_indexes]
+# directory = "/srv/vector-indexes"             # ALGEON_SERVER_VECTOR_INDEXES_DIRECTORY
+# limit_bytes = 68719476736                     # ALGEON_SERVER_VECTOR_INDEXES_LIMIT_BYTES
+
 [data]
 # root = "/data"                                # ALGEON_SERVER_DATA_ROOT
 
@@ -235,6 +239,62 @@ A share between the peak and the reservation still works, but each build can
 evict every other entry. A share below the peak never caches the index.
 `vector_index_cache_rows` then shows `bypass` with
 `entry_larger_than_cache_share`.
+
+### Vector index directory {/* #vector-index-directory */}
+
+```toml
+[vector_indexes]
+directory = "/srv/vector-indexes"
+limit_bytes = 68719476736
+```
+
+| `[vector_indexes]` field | Default | Constraint |
+|---|---|---|
+| `directory` | unset | Keeps built indexes on disk. Created at startup if missing. Needs a device profile with a non-zero `cache_cap_bytes`. |
+| `limit_bytes` | 64 GiB | Positive, and only valid with `directory`. |
+
+The GPU cache and the directory have separate limits. A query looks in the GPU
+cache first, then in the directory, and builds the index only when both miss.
+An index that left the GPU cache, or that a previous server process built,
+comes back from disk without a build. Searches always read the index from GPU
+memory, so an index that doesn't fit in `cache_cap_bytes` isn't kept on disk
+either.
+
+After a build, a background thread writes the index while queries go on using
+it. A normal shutdown waits for unfinished writes within
+`observability.shutdown_grace_secs`. A write that doesn't finish leaves no
+index behind.
+
+Before it loads an index, the server checks that the file was written for the
+same data files, columns and build options, by the same Algeon build and cuVS
+version, and that its checksums match. Otherwise it builds the index again.
+Upgrading Algeon therefore rebuilds every index once.
+
+Loading isn't always faster than a build. For one million 128-dimensional
+vectors in local files, the first query took:
+
+| Index | Built | Loaded |
+|---|---:|---:|
+| CAGRA with default options | 1.2 s | 0.3 s |
+| IVF-PQ | 0.6 s | 0.3 s |
+| IVF-Flat | 0.2 s | 0.6 s |
+
+An IVF-Flat file holds all vectors, and its build is short.
+
+When the directory reaches `limit_bytes`, the least recently used indexes are
+deleted first, including those of older versions. An index larger than the
+limit isn't written.
+
+An embedded backend takes the same settings through
+`GpuBackendBuilder::with_vector_index_store`.
+
+:::warning
+
+The files contain your vectors and row IDs. The checksums detect damage, not
+tampering, so only the server's user should be able to write to the directory.
+It is created with mode `0700`.
+
+:::
 
 ### Query timeout {/* #query-timeout */}
 

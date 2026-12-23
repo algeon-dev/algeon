@@ -193,8 +193,8 @@ impl AttemptExecutionManifest {
 pub struct AttemptProducerOccurrence {
     occurrence_id: String,
     execution_scope_fingerprint: PlanFingerprint,
-    /// Scope of the retained-index search that can compute the same output.
-    resident_index_search_scope: Option<PlanFingerprint>,
+    /// Scopes of the other plans that can compute the same output.
+    alternative_execution_scopes: Vec<PlanFingerprint>,
     deferred_execution_scope_identity: Option<DeferredGraphExecutionScopeIdentity>,
     output_schema_fingerprint: SchemaFingerprint,
 }
@@ -209,25 +209,25 @@ impl AttemptProducerOccurrence {
         Self {
             occurrence_id: occurrence_id.into(),
             execution_scope_fingerprint,
-            resident_index_search_scope: None,
+            alternative_execution_scopes: Vec::new(),
             deferred_execution_scope_identity: None,
             output_schema_fingerprint,
         }
     }
 
-    /// Admits a second plan for this output. A vector search runs it instead
-    /// of the producer's own plan when the device cache holds the index, which
-    /// is known only after admission.
+    /// Admits other plans for this output. A vector search selects one after
+    /// admission, when it knows whether the device cache holds the index and
+    /// how many rows pass the dataset's filter.
     #[doc(hidden)]
-    pub fn with_resident_index_search_scope(mut self, scope: Option<PlanFingerprint>) -> Self {
-        self.resident_index_search_scope = scope;
+    pub fn with_alternative_execution_scopes(mut self, scopes: Vec<PlanFingerprint>) -> Self {
+        self.alternative_execution_scopes = scopes;
         self
     }
 
     /// Whether the plan of `scope` was admitted to produce this output.
     #[doc(hidden)]
     pub fn admits_execution_scope(&self, scope: PlanFingerprint) -> bool {
-        self.execution_scope_fingerprint == scope || self.resident_index_search_scope == Some(scope)
+        self.execution_scope_fingerprint == scope || self.alternative_execution_scopes.contains(&scope)
     }
 
     #[doc(hidden)]

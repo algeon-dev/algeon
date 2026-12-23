@@ -4336,16 +4336,16 @@ pub fn cudf::Runtime::synchronize(&self) -> cudf::core::error::Result<()>
 pub fn cudf::Runtime::with_memory_resource_override(&self, &cudf::DeviceMemoryResource, &'static str) -> cudf::core::error::Result<Self>
 pub fn cudf::Runtime::with_retained_lifetime(&self, alloc::sync::Arc<(dyn core::marker::Send + core::marker::Sync)>) -> cudf::core::error::Result<Self>
 impl cudf::Runtime
-pub fn cudf::Runtime::dataframe_from_record_batch(&self, &arrow_array::record_batch::RecordBatch) -> cudf::core::error::Result<cudf::DataFrame>
-pub fn cudf::Runtime::dataframe_from_record_batches(&self, &[arrow_array::record_batch::RecordBatch]) -> cudf::core::error::Result<cudf::DataFrame>
-impl cudf::Runtime
-pub fn cudf::Runtime::empty_dataframe_from_arrow_schema(&self, &arrow_schema::schema::Schema) -> cudf::core::error::Result<cudf::DataFrame>
-impl cudf::Runtime
-pub fn cudf::Runtime::narrow_packed_matrix_to_float32(&self, &cudf::PackedMatrix) -> cudf::core::error::Result<cudf::PackedMatrix>
+pub fn cudf::Runtime::convert_packed_matrix_to_float32(&self, &cudf::PackedMatrix) -> cudf::core::error::Result<cudf::PackedMatrix>
 pub fn cudf::Runtime::pack_columns(&self, &[&cudf::core::Column], cudf::DenseMatrixLayout) -> cudf::core::error::Result<cudf::PackedMatrix>
 pub fn cudf::Runtime::pack_columns_nulls_as_nan(&self, &[&cudf::core::Column], cudf::core::types::TypeId) -> cudf::core::error::Result<cudf::PackedMatrix>
 pub fn cudf::Runtime::pack_flat_column(&self, &cudf::core::Column, usize, usize, cudf::DenseMatrixLayout) -> cudf::core::error::Result<cudf::PackedMatrix>
 pub fn cudf::Runtime::unpack_dense_matrix(&self, cudf::core::Column, usize, usize, cudf::DenseMatrixLayout) -> cudf::core::error::Result<alloc::vec::Vec<cudf::Series>>
+impl cudf::Runtime
+pub fn cudf::Runtime::dataframe_from_record_batch(&self, &arrow_array::record_batch::RecordBatch) -> cudf::core::error::Result<cudf::DataFrame>
+pub fn cudf::Runtime::dataframe_from_record_batches(&self, &[arrow_array::record_batch::RecordBatch]) -> cudf::core::error::Result<cudf::DataFrame>
+impl cudf::Runtime
+pub fn cudf::Runtime::empty_dataframe_from_arrow_schema(&self, &arrow_schema::schema::Schema) -> cudf::core::error::Result<cudf::DataFrame>
 impl cudf::Runtime
 pub fn cudf::Runtime::roaring_bitmap64(&self, &roaring::treemap::RoaringTreemap) -> cudf::core::error::Result<cudf::ops::roaring_bitmap::RoaringBitmap64>
 pub fn cudf::Runtime::roaring_keep_mask(&self, &[cudf::ops::roaring_bitmap::RowMaskSegment<'_>]) -> cudf::core::error::Result<cudf::Series>
@@ -5971,16 +5971,16 @@ pub fn cudf::Runtime::synchronize(&self) -> cudf::core::error::Result<()>
 pub fn cudf::Runtime::with_memory_resource_override(&self, &cudf::DeviceMemoryResource, &'static str) -> cudf::core::error::Result<Self>
 pub fn cudf::Runtime::with_retained_lifetime(&self, alloc::sync::Arc<(dyn core::marker::Send + core::marker::Sync)>) -> cudf::core::error::Result<Self>
 impl cudf::Runtime
-pub fn cudf::Runtime::dataframe_from_record_batch(&self, &arrow_array::record_batch::RecordBatch) -> cudf::core::error::Result<cudf::DataFrame>
-pub fn cudf::Runtime::dataframe_from_record_batches(&self, &[arrow_array::record_batch::RecordBatch]) -> cudf::core::error::Result<cudf::DataFrame>
-impl cudf::Runtime
-pub fn cudf::Runtime::empty_dataframe_from_arrow_schema(&self, &arrow_schema::schema::Schema) -> cudf::core::error::Result<cudf::DataFrame>
-impl cudf::Runtime
-pub fn cudf::Runtime::narrow_packed_matrix_to_float32(&self, &cudf::PackedMatrix) -> cudf::core::error::Result<cudf::PackedMatrix>
+pub fn cudf::Runtime::convert_packed_matrix_to_float32(&self, &cudf::PackedMatrix) -> cudf::core::error::Result<cudf::PackedMatrix>
 pub fn cudf::Runtime::pack_columns(&self, &[&cudf::core::Column], cudf::DenseMatrixLayout) -> cudf::core::error::Result<cudf::PackedMatrix>
 pub fn cudf::Runtime::pack_columns_nulls_as_nan(&self, &[&cudf::core::Column], cudf::core::types::TypeId) -> cudf::core::error::Result<cudf::PackedMatrix>
 pub fn cudf::Runtime::pack_flat_column(&self, &cudf::core::Column, usize, usize, cudf::DenseMatrixLayout) -> cudf::core::error::Result<cudf::PackedMatrix>
 pub fn cudf::Runtime::unpack_dense_matrix(&self, cudf::core::Column, usize, usize, cudf::DenseMatrixLayout) -> cudf::core::error::Result<alloc::vec::Vec<cudf::Series>>
+impl cudf::Runtime
+pub fn cudf::Runtime::dataframe_from_record_batch(&self, &arrow_array::record_batch::RecordBatch) -> cudf::core::error::Result<cudf::DataFrame>
+pub fn cudf::Runtime::dataframe_from_record_batches(&self, &[arrow_array::record_batch::RecordBatch]) -> cudf::core::error::Result<cudf::DataFrame>
+impl cudf::Runtime
+pub fn cudf::Runtime::empty_dataframe_from_arrow_schema(&self, &arrow_schema::schema::Schema) -> cudf::core::error::Result<cudf::DataFrame>
 impl cudf::Runtime
 pub fn cudf::Runtime::roaring_bitmap64(&self, &roaring::treemap::RoaringTreemap) -> cudf::core::error::Result<cudf::ops::roaring_bitmap::RoaringBitmap64>
 pub fn cudf::Runtime::roaring_keep_mask(&self, &[cudf::ops::roaring_bitmap::RowMaskSegment<'_>]) -> cudf::core::error::Result<cudf::Series>

@@ -85,10 +85,10 @@ import Examples from '../_examples/cuvs_cagra.mdx';
 
 ## Limits
 
-- Later queries reuse the index when the dataset reads whole Parquet files without a filter, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). Otherwise each execution builds and frees its own index.
+- Later queries reuse the index when the dataset reads whole Parquet files, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). A dataset with a WHERE clause then searches the index of the whole table. Otherwise each execution builds and frees its own index.
 - Approximate search may return fewer than k neighbors; missing (query, rank) rows are omitted and valid ranks remain contiguous.
-- The dataset must be non-empty, intermediate_graph_degree must be less than its row count, and graph_degree must be less than intermediate_graph_degree. k above the dataset row count searches for one neighbor per dataset row.
+- An empty dataset returns no rows. Otherwise intermediate_graph_degree must be less than the dataset row count, and graph_degree must be less than intermediate_graph_degree. k above the dataset row count searches for one neighbor per dataset row.
 - k must not exceed itopk_size. single_cta requires itopk_size no greater than 1024. cosine cannot use nn_descent.
 - build_algo ivf_pq needs at least 256 dataset rows up to 32 dimensions and 16 rows above 32 dimensions; nn_descent has no such minimum.
 - Dataset and query dimensions and element types must match.
-- Neighbors and distances can differ slightly between runs, because graph construction orders edges by atomic arrival; there is no seed option.
+- Neighbors and distances can differ slightly between runs, because graph construction and multi_cta searches depend on the order of parallel updates; there is no seed option.

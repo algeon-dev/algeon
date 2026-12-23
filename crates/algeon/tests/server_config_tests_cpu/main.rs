@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use algeon::{
-    backend::GpuDeviceMemoryLimit,
+    backend::{GpuDeviceMemoryLimit, VectorIndexStoreConfig},
     cuml_sql::CumlModelStoreConfig,
     error::ErrorCode,
     native_exec::SourceChunking,
@@ -28,6 +28,7 @@ mod s3;
 mod startup;
 mod support;
 mod tls;
+mod vector_indexes;
 
 #[test]
 fn auth_toml_overlay_loads_static_basic_bearer_user() {

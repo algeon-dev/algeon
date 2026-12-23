@@ -17,10 +17,11 @@ use query_planning::{
         CuvsOperation, JoinKey, JoinOutputColumn, JoinSide, JoinSpec, JoinType, NodeId, PlanNode, ProjectionOutput,
         QueryPlan, QueryPlanBuilder, ResidentVectorIndexKey, SourceRowsetFingerprint, VectorAlgorithm,
         VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams, VectorCagraBuildAlgo, VectorCagraParams,
-        VectorCagraSearchAlgo, VectorDistanceMetric, VectorIndexCacheBypass, VectorIvfFlatParams, VectorIvfPqParams,
-        VectorKMeansMetric, VectorKMeansParams, VectorPcaParams, VectorRelationBinding, VectorRowIdBinding,
-        canonicalize_cuvs_options, vector_dataset_fingerprint, vector_kmeans_output_schema, vector_knn_output_schema,
-        vector_pairwise_distance_output_schema, vector_pca_output_schema, vector_top_k_output_schema,
+        VectorCagraSearchAlgo, VectorDistanceMetric, VectorExactSearchRule, VectorIndexCacheBypass,
+        VectorIvfFlatParams, VectorIvfPqParams, VectorKMeansMetric, VectorKMeansParams, VectorPcaParams,
+        VectorRelationBinding, VectorRowIdBinding, canonicalize_cuvs_options, vector_dataset_fingerprint,
+        vector_kmeans_output_schema, vector_knn_output_schema, vector_pairwise_distance_output_schema,
+        vector_pca_output_schema, vector_rowset_fingerprint, vector_top_k_output_schema,
     },
     policy::PlanningPolicy,
     source::{
@@ -924,6 +925,73 @@ fn resident_index_dataset_follows_projections_and_names_the_reason_for_every_oth
     assert_eq!(
         bypass(SourceNode::GpuResident(GpuResidentSource::new("shared", relation_schema("id"))), &unchanged),
         VectorIndexCacheBypass::NonParquetSource
+    );
+}
+
+/// A short graph list or few probed lists would miss neighbors that a larger
+/// table still finds by index, so the limit follows the table and the options.
+#[test]
+fn exact_search_limit_grows_with_the_graph_list_and_with_the_lists_not_probed() {
+    let largest_exact = |rule: VectorExactSearchRule, dataset_rows: u64| {
+        (0..=dataset_rows).step_by(10_000).take_while(|rows| rule.prefers_exact_search(*rows, dataset_rows)).last()
+    };
+    let graph = |k| VectorExactSearchRule::Graph { k };
+    assert_eq!(largest_exact(graph(10), 1_000_000), Some(20_000));
+    assert_eq!(largest_exact(graph(10), 100_000_000), Some(100_000));
+    assert_eq!(largest_exact(graph(100), 100_000_000), Some(1_000_000));
+    let lists = |n_probes| VectorExactSearchRule::Lists { k: 100, n_lists: 1_000, n_probes };
+    assert_eq!(largest_exact(lists(1_000), 1_000_000), Some(20_000));
+    assert_eq!(largest_exact(lists(10), 1_000_000), Some(320_000));
+}
+
+/// A row filter numbers rows as the index does only if both relations read the
+/// same rows in the same order.
+#[test]
+fn a_rowset_is_named_by_its_rows_and_their_order_and_not_by_its_columns() {
+    let rowset = |sources: Vec<LocalParquetSource>, transform: &dyn Fn(&mut QueryPlanBuilder, NodeId) -> NodeId| {
+        let mut builder = QueryPlanBuilder::new();
+        let inputs = sources
+            .into_iter()
+            .map(|source| {
+                let schema = Arc::clone(&source.schema);
+                (builder.add_source(SourceNode::LocalParquet(source)), schema)
+            })
+            .collect::<Vec<_>>();
+        let schema = Arc::clone(&inputs[0].1);
+        let root = match inputs.as_slice() {
+            [(only, _)] => *only,
+            _ => builder.add_union(inputs.iter().map(|(input, _)| *input).collect(), schema).expect("union"),
+        };
+        let root = transform(&mut builder, root);
+        vector_rowset_fingerprint(&builder.finish_gpu_resident(root).expect("plan"), |_| None)
+    };
+    let unchanged = |_builder: &mut QueryPlanBuilder, root: NodeId| root;
+    let filter = || Expr::binary(Expr::column("id"), BinaryOp::Gt, Expr::literal(LiteralValue::Int64(4)));
+    let predicate_value = |builder: &mut QueryPlanBuilder, root: NodeId| {
+        let kept = ProjectionOutput::new(filter(), Field::new("kept", DataType::Boolean, true));
+        builder.add_projection(root, vec![kept]).expect("projection")
+    };
+    let other_file = || {
+        LocalParquetFile::new("/tmp/more-vectors.parquet")
+            .with_stable_id("local:/tmp/more-vectors.parquet:100:mtime=1")
+            .with_file_size_bytes(100)
+    };
+
+    let whole = rowset(vec![dataset_source(dataset_file())], &unchanged).expect("rows of one file");
+    assert_eq!(rowset(vec![dataset_source(dataset_file())], &predicate_value), Ok(whole.clone()));
+    let one_row_group = dataset_file().with_row_groups(vec![1]);
+    assert_ne!(rowset(vec![dataset_source(one_row_group)], &predicate_value), Ok(whole));
+
+    let files = |first: LocalParquetFile, second: LocalParquetFile| vec![dataset_source(first), dataset_source(second)];
+    let both = rowset(files(dataset_file(), other_file()), &unchanged).expect("rows of a union");
+    assert_eq!(rowset(files(dataset_file(), other_file()), &predicate_value), Ok(both.clone()));
+    assert_ne!(rowset(files(other_file(), dataset_file()), &predicate_value), Ok(both));
+
+    let filtered = |builder: &mut QueryPlanBuilder, root: NodeId| builder.add_filter(root, filter()).expect("filter");
+    assert_eq!(
+        rowset(vec![dataset_source(dataset_file())], &filtered),
+        Err(VectorIndexCacheBypass::FilteredInput),
+        "a filter removes the rows that the bits stand for"
     );
 }
 

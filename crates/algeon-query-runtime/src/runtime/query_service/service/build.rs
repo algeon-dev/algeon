@@ -168,7 +168,8 @@ impl QueryService {
         // created its authoritative per-device ledgers.  It intentionally
         // lives in `QueryServiceResources`, which the backend resource
         // generation owns through close and destruction.
-        let resident_caches = QueryServiceResources::install_resident_caches(&devices)?;
+        let resident_caches =
+            QueryServiceResources::install_resident_caches(&devices, backend_config.vector_index_store())?;
         let lakehouse_cache_fill_budget = CacheFillByteBudget::new(
             config.lakehouse_cache_fill.budget_bytes.unwrap_or_else(default_lakehouse_cache_fill_budget_bytes),
         )?;

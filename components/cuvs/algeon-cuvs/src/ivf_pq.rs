@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, ptr, ptr::NonNull};
+use std::{marker::PhantomData, path::Path, ptr, ptr::NonNull};
 
 use cudf::TypeId;
 
@@ -8,8 +8,10 @@ use crate::{
     dlpack::DlpackTensor,
     elements::IvfElement,
     error::{Result, check_cuvs, from_cudf, invalid_input, invalid_state, require_nonzero, unsupported},
+    index_file::{IndexShape, native_count, native_path},
     params_handle::ParamsHandle,
     resources::CuvsResources,
+    row_filter::{NativeRowFilter, RowFilter},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,12 +244,20 @@ impl<T: IvfElement> IvfPqIndex<T> {
     /// resources: its runtime owns the queries, the outputs and the search
     /// workspace. Searches with different resources may run at the same time.
     /// Synchronize that runtime before destroying the index.
+    ///
+    /// Only rows that `filter` keeps are returned. A query with fewer than `k`
+    /// reachable kept rows has missing neighbors.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "native cuVS call parameters are fixed by the FFI signature and stay explicit"
+    )]
     pub fn search_into(
         &self,
         resources: &CuvsResources,
         queries: &ValidatedDeviceTensor<'_, T>,
         k: usize,
         params: IvfPqSearchParams,
+        filter: Option<&RowFilter<'_>>,
         neighbors: &mut DeviceBuffer<i64>,
         distances: &mut DeviceBuffer<f32>,
     ) -> Result<KnnSearchOutput> {
@@ -286,6 +296,7 @@ impl<T: IvfElement> IvfPqIndex<T> {
         }
         let mut neighbors_view = neighbors.as_tensor_mut(resources, &[n_queries, k], None, 0)?;
         let mut distances_view = distances.as_tensor_mut(resources, &[n_queries, k], None, 0)?;
+        let mut filter = NativeRowFilter::new(filter, resources, self.rows, operation)?;
         let raw = self.raw.ok_or_else(|| invalid_state(operation, "the IVF-PQ index has been closed"))?;
         resources.with_native(operation, |native| {
             let mut config = ParamsHandle::new(
@@ -301,13 +312,14 @@ impl<T: IvfElement> IvfPqIndex<T> {
             let mut neighbor = DlpackTensor::from_mut(&mut neighbors_view);
             let mut distance = DlpackTensor::from_mut(&mut distances_view);
             let result = check_cuvs(operation, || unsafe {
-                cuvs_sys::cuvsIvfPqSearch(
+                cuvs_sys::cuvsIvfPqSearchWithFilter(
                     native,
                     config.as_ptr(),
                     raw.as_ptr(),
                     query.as_mut_ptr(),
                     neighbor.as_mut_ptr(),
                     distance.as_mut_ptr(),
+                    filter.as_raw(),
                 )
             });
             result.and(config.close(operation))
@@ -326,6 +338,82 @@ impl<T: IvfElement> IvfPqIndex<T> {
         neighbors.validate_native_index_range_or_sentinel(0, indexed_rows, i64::MAX, operation)?;
         distances.validate_native_distances_for_valid_neighbors(neighbors, i64::MAX, operation)?;
         Ok(KnnSearchOutput { n_queries, k })
+    }
+
+    /// Writes the index to a new file at `path`, which holds codes and no
+    /// vectors.
+    ///
+    /// `resources` belongs to the caller and may differ from the build
+    /// resources. The call waits for the device reads that it issues. The
+    /// file format belongs to the loaded cuVS build and carries no checksum;
+    /// `deserialize` states what a reader must verify.
+    pub fn serialize(&self, resources: &CuvsResources, path: &Path) -> Result<()> {
+        let operation = "IvfPqIndex::serialize";
+        if resources.device() != self.resources.device() {
+            return Err(invalid_input(operation, "serialization resources and index must use the same CUDA device"));
+        }
+        let path = native_path(path, operation)?;
+        let raw = self.raw.ok_or_else(|| invalid_state(operation, "the IVF-PQ index has been closed"))?;
+        resources.with_native(operation, |native| {
+            check_cuvs(operation, || unsafe { cuvs_sys::cuvsIvfPqSerialize(native, path.as_ptr(), raw.as_ptr()) })
+        })
+    }
+
+    /// Loads an index that [`serialize`](Self::serialize) wrote. The index
+    /// allocates on the runtime of `resources`, like one that was built there.
+    ///
+    /// # Safety
+    ///
+    /// The file must hold the unmodified bytes that `serialize` wrote with the
+    /// same cuVS build for an index of element `T` and of `shape`, built with
+    /// `metric`.
+    /// cuVS checks headers but not contents, and a search follows the stored
+    /// list and graph entries without bounds checks.
+    pub unsafe fn deserialize(
+        resources: &CuvsResources,
+        path: &Path,
+        shape: IndexShape,
+        metric: DistanceMetric,
+    ) -> Result<Self> {
+        let operation = "IvfPqIndex::deserialize";
+        let path = native_path(path, operation)?;
+        resources.with_native(operation, |native| {
+            let mut raw = ptr::null_mut();
+            check_cuvs(operation, || unsafe { cuvs_sys::cuvsIvfPqIndexCreate(&mut raw) })?;
+            let raw = NonNull::new(raw).ok_or_else(|| invalid_state(operation, "cuVS returned a null IVF-PQ index"))?;
+            let mut n_lists = 0;
+            let mut columns = 0;
+            let mut rows = 0;
+            let loaded = check_cuvs(operation, || unsafe {
+                cuvs_sys::cuvsIvfPqDeserialize(native, path.as_ptr(), raw.as_ptr())
+            })
+            .and_then(|()| {
+                check_cuvs(operation, || unsafe { cuvs_sys::cuvsIvfPqIndexGetNLists(raw.as_ptr(), &mut n_lists) })?;
+                check_cuvs(operation, || unsafe { cuvs_sys::cuvsIvfPqIndexGetDim(raw.as_ptr(), &mut columns) })?;
+                check_cuvs(operation, || unsafe { cuvs_sys::cuvsIvfPqIndexGetSize(raw.as_ptr(), &mut rows) })?;
+                let actual =
+                    IndexShape { rows: native_count(rows, operation)?, columns: native_count(columns, operation)? };
+                shape.require(actual, operation)?;
+                u32::try_from(n_lists).map_err(|_| invalid_input(operation, "the index file has an invalid list count"))
+            });
+            match loaded {
+                Ok(n_lists) => Ok(Self {
+                    raw: Some(raw),
+                    resources: resources.retain(),
+                    rows: shape.rows,
+                    columns: shape.columns,
+                    n_lists,
+                    metric,
+                    _element: PhantomData,
+                }),
+                Err(error) => {
+                    unsafe {
+                        let _ = cuvs_sys::cuvsIvfPqIndexDestroy(raw.as_ptr());
+                    }
+                    Err(error)
+                },
+            }
+        })
     }
 
     pub fn rows(&self) -> usize {

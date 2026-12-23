@@ -63,6 +63,7 @@ fn base_config() -> ServerConfig {
         auth: AuthConfig::default(),
         cugraph: None,
         models: None,
+        vector_indexes: None,
         data_root: None,
         copy_targets: Vec::new(),
         tls: None,

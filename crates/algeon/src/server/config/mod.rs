@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     server::{
-        backend::{GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy},
+        backend::{GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy, VectorIndexStoreConfig},
         coordinator::QueryCoordinatorConfig,
         cugraph_sql::{CugraphGraphConstructionPolicy, CugraphGraphOptions},
         cuml_sql::CumlModelStoreConfig,
@@ -40,6 +40,7 @@ mod native;
 mod observability;
 mod s3;
 mod tls;
+mod vector_indexes;
 
 use admission::{server_device_profiles, server_query_timeout, server_queue_policy};
 pub use cugraph::CugraphServerConfig;
@@ -61,6 +62,7 @@ pub use observability::{ServerObservabilityConfig, ServerOtlpConfig};
 use s3::s3_storage;
 pub(super) use tls::install_rustls_crypto_provider;
 use tls::tls_config;
+use vector_indexes::vector_indexes_config;
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:50051";
 const DEFAULT_STATEMENT_TICKET_TTL_SECS: u64 = 300;
@@ -128,6 +130,9 @@ pub struct ServerConfig {
     /// Models root for `cuml_forest_predict`, from the `[models]` table.
     /// `None` leaves the function unavailable with `model_root_unconfigured`.
     pub models: Option<CumlModelStoreConfig>,
+    /// Directory that keeps built vector indexes between server processes,
+    /// from the `[vector_indexes]` table. `None` keeps them in GPU memory only.
+    pub vector_indexes: Option<VectorIndexStoreConfig>,
     /// Directory of Parquet data, from `[data] root`. Loading resolves it to
     /// an absolute path and requires a directory.
     /// [`FlightSqlServerBuilder::build`] registers its first-level entries as
@@ -277,6 +282,7 @@ impl ServerConfig {
         let native_optimizer_config = native_optimizer_config(&file.native, s3_storage, sources)?;
         let cugraph = cugraph_config(&file.cugraph, sources)?;
         let models = models_config(&file.models, sources)?;
+        let vector_indexes = vector_indexes_config(&file.vector_indexes, &gpu_device_profiles, sources)?;
         let data_root = data_root(&file.data, sources)?;
         let tls = tls_config(file.tls.as_ref(), sources)?;
         let init_sql = file.init_sql.map(|path| readable_init_sql(path, sources)).transpose()?;
@@ -295,6 +301,7 @@ impl ServerConfig {
             auth: file.auth,
             cugraph,
             models,
+            vector_indexes,
             data_root,
             copy_targets,
             tls,

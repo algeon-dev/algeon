@@ -154,6 +154,9 @@ Features (C API):
   `CuvsResources` attaches each pool stream to the query's stream
   reservation; RAFT allocations on pool streams are then charged to the query
   cap.
+- Filtered IVF-PQ search, `cuvsIvfPqSearchWithFilter`. The upstream C API
+  takes a row filter for CAGRA and IVF-Flat only, while the C++ search
+  supports one for IVF-PQ too.
 - Typed out-of-memory errors, `cuvsGetLastErrorKind` and `cuvsErrorKind_t`.
   Device OOM maps to `ErrorKind::OutOfMemory` without parsing message text.
 
@@ -170,6 +173,11 @@ Bug fixes:
 - Running out of device memory while an IVF list is allocated keeps its
   out-of-memory type. Upstream reports a generic error, so the caller cannot
   tell an exhausted device from a defect.
+- Filtered CAGRA searches with `single_cta` and `multi_kernel` return sorted
+  neighbors without gaps or duplicates. Upstream leaves removed rows as
+  missing results in the top `k` and can return a row twice.
+- A process that ran a filtered CAGRA search exits cleanly. Upstream frees a
+  cached filter payload on a destroyed stream when the process ends.
 
 Build:
 

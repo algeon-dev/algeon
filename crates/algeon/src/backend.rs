@@ -21,7 +21,7 @@ pub use query_runtime::runtime::DeviceQuarantineInjection;
 #[cfg(all(test, feature = "cugraph"))]
 use query_runtime::runtime::QueryHandle;
 pub use query_runtime::runtime::{
-    DeviceCapabilities, GpuDeviceCapacityProbe, GpuDeviceMemoryLimit, GpuMemoryOwnership,
+    DeviceCapabilities, GpuDeviceCapacityProbe, GpuDeviceMemoryLimit, GpuMemoryOwnership, VectorIndexStoreConfig,
 };
 use query_runtime::runtime::{
     GpuBackendConfig, GpuBackendCore, GpuBackendSession, QueryExecutionConfig, QueueBounds, ValidatedGpuBackendConfig,
@@ -37,7 +37,7 @@ pub use query_runtime::{
 #[cfg(feature = "cugraph")]
 use crate::cugraph_sql::GraphBfsSingleflightSnapshot;
 use crate::{
-    build_info::algeon_version_table_function,
+    build_info::{algeon_version_table_function, build_info},
     error::{Error, QueryResult, Result},
     native_exec::{NativeExecutionConfig, QueryAdmissionSource, SourceChunking},
     observability::{
@@ -128,6 +128,7 @@ pub struct GpuBackendBuilder {
     devices: Vec<GpuDeviceConfig>,
     queue_policy: GpuQueuePolicy,
     attempt_completion_queue_capacity: Option<usize>,
+    vector_index_store: Option<VectorIndexStoreConfig>,
 }
 
 impl GpuBackend {
@@ -359,12 +360,14 @@ impl GpuBackend {
         configured_devices: Vec<GpuDeviceConfig>,
         queue_policy: GpuQueuePolicy,
         attempt_completion_queue_capacity: Option<usize>,
+        vector_index_store: Option<VectorIndexStoreConfig>,
     ) -> Result<Self> {
         let validated = validated_backend_construction(
             optimizer_config,
             configured_devices,
             queue_policy,
             attempt_completion_queue_capacity,
+            vector_index_store,
         )?;
         let devices = validated.core_config.devices().cloned().collect();
         let core = GpuBackendCore::new(validated.core_config).map_err(|error| {
@@ -443,6 +446,7 @@ fn validated_backend_construction(
     configured_devices: Vec<GpuDeviceConfig>,
     queue_policy: GpuQueuePolicy,
     attempt_completion_queue_capacity: Option<usize>,
+    vector_index_store: Option<VectorIndexStoreConfig>,
 ) -> Result<ValidatedBackendConstruction> {
     let service_config = backend_query_execution_config(optimizer_config.native_execution_config());
     let mut core_config =
@@ -450,10 +454,20 @@ fn validated_backend_construction(
     if let Some(capacity) = attempt_completion_queue_capacity {
         core_config = core_config.with_attempt_completion_queue_capacity(capacity);
     }
+    if let Some(store) = vector_index_store {
+        core_config = core_config.with_vector_index_store(store.with_writer_build(index_writer_build()));
+    }
     let core_config = core_config.validate().map_err(|error| {
         backend_core_build_error("invalid ownership-enforcing GPU backend core configuration", error)
     })?;
     Ok(ValidatedBackendConstruction { optimizer_config, queue_policy, core_config })
+}
+
+/// Names this build in the identity of stored vector indexes. The commit
+/// separates builds of one version that link different RAPIDS forks.
+fn index_writer_build() -> String {
+    let build = build_info();
+    format!("algeon {} {}", build.version, build.git_commit.unwrap_or("unknown"))
 }
 
 /// Test fixture for paths that execute an installed GPU backend. The
@@ -613,6 +627,18 @@ impl GpuBackendBuilder {
         self
     }
 
+    /// Keeps built vector indexes in a directory, so that a later process
+    /// loads them instead of building them again. The default keeps indexes
+    /// only in GPU memory.
+    ///
+    /// Indexes are loaded into the cache share of a device, so at least one
+    /// device profile needs a nonzero
+    /// [`cache_cap_bytes`](GpuDeviceProfile::with_cache_cap_bytes).
+    pub fn with_vector_index_store(mut self, store: VectorIndexStoreConfig) -> Self {
+        self.vector_index_store = Some(store);
+        self
+    }
+
     /// Validates the declaration, claims process GPU ownership, and initializes the backend.
     ///
     /// Returns a typed configuration, discovery, ownership, or resource-initialization
@@ -624,6 +650,7 @@ impl GpuBackendBuilder {
             self.devices,
             self.queue_policy,
             self.attempt_completion_queue_capacity,
+            self.vector_index_store,
         )
     }
 
@@ -639,6 +666,7 @@ impl GpuBackendBuilder {
             self.devices.clone(),
             self.queue_policy.clone(),
             self.attempt_completion_queue_capacity,
+            self.vector_index_store.clone(),
         )?;
         Ok(())
     }
@@ -719,6 +747,7 @@ mod tests {
             devices,
             queue_policy,
             attempt_completion_queue_capacity,
+            None,
         )
     }
 

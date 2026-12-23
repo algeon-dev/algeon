@@ -418,18 +418,12 @@ fn validate_known_cardinalities(
         return Ok(());
     };
     match options.params() {
+        // A search over no rows finds no neighbors, whatever the index settings are.
         VectorAlgorithmParams::BruteForceKnn(_)
         | VectorAlgorithmParams::IvfFlat(_)
         | VectorAlgorithmParams::IvfPq(_)
         | VectorAlgorithmParams::Cagra(_)
-            if input_rows == 0 =>
-        {
-            return Err(invalid_call(
-                operation,
-                "empty_dataset",
-                format!("{} requires a non-empty dataset relation", operation.descriptor().sql_function_name),
-            ));
-        },
+            if input_rows == 0 => {},
         VectorAlgorithmParams::BruteForceKnn(_) => {},
         VectorAlgorithmParams::IvfFlat(VectorIvfFlatParams { n_lists, .. })
         | VectorAlgorithmParams::IvfPq(VectorIvfPqParams { n_lists, .. }) => {
@@ -456,6 +450,7 @@ fn validate_known_cardinalities(
             }
         },
         VectorAlgorithmParams::ResidentIndexSearch(_)
+        | VectorAlgorithmParams::ExactSearch(_)
         | VectorAlgorithmParams::PairwiseDistance(_)
         | VectorAlgorithmParams::TopK(_) => {},
         VectorAlgorithmParams::KMeans(params) => {

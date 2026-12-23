@@ -11,9 +11,10 @@ use super::{
     super::{
         CuvsLogicalNode, CuvsOperation, CuvsValidatedOptions, CuvsVectorRelationBinding, DenseVectorBinding,
         error::{feature_disabled, invalid_call},
+        row_filter::RowFilterRelations,
     },
     lowering::lower_cuvs_query_plan,
-    resident_index::resident_index_call,
+    resident_index::{resident_index_call, row_filter_dataset},
 };
 use crate::{
     error::{Error, Result},
@@ -32,6 +33,8 @@ use crate::{
 pub struct CuvsRelationFunctionSpec {
     operation: CuvsOperation,
     options: CuvsValidatedOptions,
+    /// Whether the relations of [`RowFilterRelations`] follow the arguments.
+    row_filter: bool,
 }
 
 /// Physical execution wrapper for one cuVS call with validated input relations.
@@ -41,17 +44,30 @@ pub type CuvsAlgoExec = RelationFunctionExec<CuvsRelationFunctionSpec>;
 
 impl RelationFunctionExec<CuvsRelationFunctionSpec> {
     /// Plans `node`'s call over its physical `inputs`; the input and result
-    /// names derive from the node's invocation.
+    /// names derive from the node's invocation. `row_filter` holds the
+    /// relations that let an index call over a filtered dataset search the
+    /// index of the whole dataset.
     pub(crate) fn try_new(
         node: &CuvsLogicalNode,
-        inputs: Vec<Arc<dyn ExecutionPlan>>,
-        input_orderings: Vec<Option<LexOrdering>>,
+        mut inputs: Vec<Arc<dyn ExecutionPlan>>,
+        row_filter: Option<RowFilterRelations>,
+        mut input_orderings: Vec<Option<LexOrdering>>,
         native_execution_config: NativeExecutionConfig,
     ) -> DataFusionResult<Self> {
         let invocation = node.invocation();
+        let has_row_filter = row_filter.is_some();
+        if let Some(RowFilterRelations { dataset, kept_rows }) = row_filter {
+            inputs.extend([dataset, kept_rows]);
+            // Both relations are read in file order, which no ordering can express.
+            input_orderings.extend([None, None]);
+        }
         let input_names = (0..inputs.len()).map(|index| invocation.relation_input_name(index)).collect();
         Self::try_new_with_names(
-            CuvsRelationFunctionSpec { operation: node.operation(), options: node.validated_options().clone() },
+            CuvsRelationFunctionSpec {
+                operation: node.operation(),
+                options: node.validated_options().clone(),
+                row_filter: has_row_filter,
+            },
             inputs,
             node.output_schema(),
             native_execution_config,
@@ -76,11 +92,29 @@ impl RelationFunctionSpec for CuvsRelationFunctionSpec {
     fn binding_count(&self) -> usize {
         self.options.bindings().len()
     }
+    fn derived_input_count(&self) -> usize {
+        if self.row_filter { RowFilterRelations::ROLES.len() } else { 0 }
+    }
+    fn without_unusable_inputs(&self, inputs: &[Arc<dyn ExecutionPlan>]) -> Option<Self> {
+        let unusable = self.row_filter && row_filter_dataset(self.options.params(), inputs).is_none();
+        unusable.then(|| Self { row_filter: false, ..self.clone() })
+    }
     fn roles(&self) -> Vec<&'static str> {
-        self.operation.descriptor().relation_roles.iter().map(|role| role.as_str()).collect()
+        let mut roles = self.operation.descriptor().relation_roles.iter().map(|role| role.as_str()).collect::<Vec<_>>();
+        if self.row_filter {
+            roles.extend(RowFilterRelations::ROLES);
+        }
+        roles
     }
     fn required_projection(&self, index: usize, schema: SchemaRef) -> Result<Vec<usize>> {
-        required_projection(self.operation, schema, &self.options.bindings()[index])
+        let bindings = self.options.bindings();
+        match (bindings.get(index), self.options.params().index_dataset()) {
+            (Some(binding), _) => required_projection(self.operation, schema, binding),
+            (None, Some(dataset)) if index == bindings.len() => {
+                required_projection(self.operation, schema, &bindings[dataset.input])
+            },
+            (None, _) => Ok((0..schema.fields().len()).collect()),
+        }
     }
     fn lower(&self, bindings: &[NativeChildBinding], schema: SchemaRef) -> Result<QueryPlan> {
         lower_cuvs_query_plan(self.operation, &self.options, bindings, schema)

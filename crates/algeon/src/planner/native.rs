@@ -445,8 +445,8 @@ impl AlgeonNativePhysicalOptimizerRule {
         let datafusion_cpu_allowed = !self.config.execution_mode().rejects_datafusion_cpu();
 
         let optimized = match (already_selected, self.config.execution_mode().rewrites_relational_plans(), self.stage) {
-            (Some(plan), _, _) => NativeOptimizationAttempt::retained(plan),
-            (None, false, _) => NativeOptimizationAttempt::retained(Arc::clone(&plan)),
+            (Some(plan), _, _) => NativeOptimizationAttempt::retained(plan)?,
+            (None, false, _) => NativeOptimizationAttempt::retained(Arc::clone(&plan))?,
             (None, true, NativeOptimizerStage::CountOnlyProbe) => optimize_count_only_native_plan(
                 Arc::clone(&plan),
                 native_execution_config,

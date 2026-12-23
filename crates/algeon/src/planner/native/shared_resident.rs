@@ -405,6 +405,11 @@ mod tests {
         for (dataset, shared, index_cache) in [
             ("SELECT id, MAX(d0) AS d0, MAX(d1) AS d1 FROM points GROUP BY id", true, "bypass(transformed_input)"),
             ("SELECT id, d0, d1 FROM points", false, "eligible"),
+            (
+                "SELECT id, d0, d1 FROM points WHERE id > 1",
+                false,
+                "eligible, exact_search_if=matching_rows<=max(20000, 32*k*n_lists/n_probes)",
+            ),
         ] {
             let (_dir, plan, _diagnostics) = plan_over_points(&format!(
                 "WITH data AS ({dataset}) SELECT n.neighbor_id, d.d0, d.d1 FROM cuvs_ivf_flat(\

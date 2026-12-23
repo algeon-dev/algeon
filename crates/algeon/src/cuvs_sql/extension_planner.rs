@@ -9,8 +9,9 @@ use datafusion::{
     physical_plan::ExecutionPlan,
     physical_planner::{ExtensionPlanner, PhysicalPlanner},
 };
+use query_planning::plan::VectorRelationBinding;
 
-use super::{CuvsAlgoExec, CuvsLogicalNode};
+use super::{CuvsAlgoExec, CuvsLogicalNode, row_filter::RowFilterRelations};
 use crate::{gpu_functions::require_bound_call, session::planning_native_execution_config};
 
 #[derive(Debug)]
@@ -23,7 +24,7 @@ pub struct CuvsExtensionPlanner;
 impl ExtensionPlanner for CuvsExtensionPlanner {
     async fn plan_extension(
         &self,
-        _planner: &dyn PhysicalPlanner,
+        planner: &dyn PhysicalPlanner,
         node: &dyn UserDefinedLogicalNode,
         logical_inputs: &[&LogicalPlan],
         physical_inputs: &[Arc<dyn ExecutionPlan>],
@@ -44,7 +45,15 @@ impl ExtensionPlanner for CuvsExtensionPlanner {
                     .map(LexOrdering::new)
             })
             .collect::<Result<Vec<_>>>()?;
-        CuvsAlgoExec::try_new(node, physical_inputs.to_vec(), input_orderings, native_execution_config)
+        let row_filter = match node.validated_options().params().index_dataset() {
+            // An ordered dataset numbers its rows in that order instead of file order.
+            Some(VectorRelationBinding { input, .. }) if input_orderings[*input].is_some() => None,
+            Some(VectorRelationBinding { input, .. }) => {
+                RowFilterRelations::plan(planner, logical_inputs[*input], session).await?
+            },
+            None => None,
+        };
+        CuvsAlgoExec::try_new(node, physical_inputs.to_vec(), row_filter, input_orderings, native_execution_config)
             .map(|exec| Some(Arc::new(exec) as Arc<dyn ExecutionPlan>))
     }
 }

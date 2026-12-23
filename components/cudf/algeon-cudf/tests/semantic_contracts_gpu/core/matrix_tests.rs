@@ -409,7 +409,7 @@ fn missing_as_nan_validation_rejects_infinite_and_out_of_range_values() {
     assert_eq!(error.code(), ErrorCode::EmptyInput);
 }
 
-fn narrow_packed_matrix_to_float32_rounds_on_target_runtime() {
+fn convert_packed_matrix_to_float32_runs_on_target_runtime() {
     let input_runtime = Runtime::new().unwrap();
     let output_runtime = Runtime::new().unwrap();
     let values = [0.1f64, -3.5, 16_777_217.0, 1.0e300, 7.25, -0.0];
@@ -417,7 +417,7 @@ fn narrow_packed_matrix_to_float32_rounds_on_target_runtime() {
     let second = input_runtime.column_from_slice(&values[3..]).unwrap();
     for layout in [DenseMatrixLayout::RowMajor, DenseMatrixLayout::ColumnMajor] {
         let wide = input_runtime.pack_columns(&[&first, &second], layout).unwrap();
-        let narrow = output_runtime.narrow_packed_matrix_to_float32(&wide).unwrap();
+        let narrow = output_runtime.convert_packed_matrix_to_float32(&wide).unwrap();
 
         assert_eq!(narrow.shape(), [3, 2]);
         assert_eq!(narrow.layout(), layout);
@@ -433,9 +433,17 @@ fn narrow_packed_matrix_to_float32_rounds_on_target_runtime() {
         assert_eq!(wide.element(), TypeId::Float64);
         assert_eq!(wide.as_column().to_vec::<f64>().unwrap().len(), 6);
     }
+    let signed = input_runtime.column_from_slice(&[i8::MIN, -1, i8::MAX]).unwrap();
+    let signed = input_runtime.pack_columns(&[&signed], DenseMatrixLayout::RowMajor).unwrap();
+    let signed = output_runtime.convert_packed_matrix_to_float32(&signed).unwrap();
+    assert_eq!(signed.as_column().to_vec::<f32>().unwrap(), [-128.0, -1.0, 127.0]);
+    let unsigned = input_runtime.column_from_slice(&[0u8, 128, u8::MAX]).unwrap();
+    let unsigned = input_runtime.pack_columns(&[&unsigned], DenseMatrixLayout::RowMajor).unwrap();
+    let unsigned = output_runtime.convert_packed_matrix_to_float32(&unsigned).unwrap();
+    assert_eq!(unsigned.as_column().to_vec::<f32>().unwrap(), [0.0, 128.0, 255.0]);
     let single = input_runtime.column_from_slice(&[1.5f32, -2.0]).unwrap();
     let single = input_runtime.pack_columns(&[&single], DenseMatrixLayout::RowMajor).unwrap();
-    let error = output_runtime.narrow_packed_matrix_to_float32(&single).unwrap_err();
+    let error = output_runtime.convert_packed_matrix_to_float32(&single).unwrap_err();
     assert_eq!(error.code(), ErrorCode::TypeMismatch);
 }
 
@@ -455,8 +463,8 @@ pub(super) const CASES: &[(&str, fn())] = &[
         missing_as_nan_validation_rejects_infinite_and_out_of_range_values,
     ),
     (
-        "matrix_tests::narrow_packed_matrix_to_float32_rounds_on_target_runtime",
-        narrow_packed_matrix_to_float32_rounds_on_target_runtime,
+        "matrix_tests::convert_packed_matrix_to_float32_runs_on_target_runtime",
+        convert_packed_matrix_to_float32_runs_on_target_runtime,
     ),
     ("matrix_tests::unpack_dense_matrix_recovers_columns_on_device", unpack_dense_matrix_recovers_columns_on_device),
     (

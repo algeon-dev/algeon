@@ -14,9 +14,9 @@ use crate::{
     plan::{
         CuvsOperation, DenseVectorBinding, GpuOptionKind, NodeId, PlanNode, ProjectionOutput, QueryNode, QueryPlan,
         RelationIdType, VectorAlgorithmNode, VectorAlgorithmParams, VectorCagraBuildAlgo, VectorCagraSearchAlgo,
-        VectorDistanceMetric, VectorElementType, VectorKMeansInit, VectorRelationBinding, VectorRowIdBinding,
-        vector_kmeans_output_schema, vector_knn_output_schema, vector_pairwise_distance_output_schema,
-        vector_pca_output_schema, vector_top_k_output_schema,
+        VectorDistanceMetric, VectorElementType, VectorKMeansInit, VectorRelationBinding, VectorRowFilter,
+        VectorRowIdBinding, vector_kmeans_output_schema, vector_knn_output_schema,
+        vector_pairwise_distance_output_schema, vector_pca_output_schema, vector_top_k_output_schema,
     },
     validation::algorithm_input,
 };
@@ -175,6 +175,10 @@ pub(crate) fn validate_vector_algorithm_node(
             .with_fact("node_id", node_id)
             .with_fact("algorithm", vector.spec.algorithm.as_str())
             .with_fact("reason", "algorithm_parameter_mismatch"));
+    }
+
+    if let Some(row_filter) = &vector.spec.row_filter {
+        validate_row_filter(vector, row_filter, plan, node_id)?;
     }
 
     let expected_output_schema = match &vector.spec.params {
@@ -381,6 +385,31 @@ pub(crate) fn validate_vector_algorithm_node(
             validate_element_metric(operation, queries.element_type, params.metric.as_str(), node_id)?;
             vector_knn_output_schema(queries.id_type, params.neighbor_id_type.clone())
         },
+        VectorAlgorithmParams::ExactSearch(params) => {
+            let operation = params.operation();
+            if params.k == 0 {
+                return Err(vector_algorithm_error("exact search requires k greater than zero")
+                    .with_fact("node_id", node_id)
+                    .with_fact("algorithm", vector.spec.algorithm.as_str())
+                    .with_fact("reason", "zero_k"));
+            }
+            validate_registry_maximum(operation, "k", params.k as u64, node_id)?;
+            let [dataset, queries] =
+                [("dataset", &params.dataset), ("queries", &params.queries)].map(|(role, binding)| {
+                    validate_vector_relation_binding(operation, role, binding, plan, available_columns_by_node, node_id)
+                });
+            let (dataset, queries) = (dataset?, queries?);
+            validate_matching_element_types("dataset", &dataset, "queries", &queries, node_id)?;
+            if let (Some(dataset_dimension), Some(query_dimension)) = (dataset.dimension, queries.dimension)
+                && dataset_dimension != query_dimension
+            {
+                return Err(vector_algorithm_error("exact search dataset and query dimensions must match")
+                    .with_fact("node_id", node_id)
+                    .with_fact("reason", "feature_dimension_mismatch"));
+            }
+            validate_element_metric(operation, dataset.element_type, params.metric.as_str(), node_id)?;
+            vector_knn_output_schema(queries.id_type, dataset.id_type)
+        },
         VectorAlgorithmParams::PairwiseDistance(params) => {
             let x = validate_vector_relation_binding(
                 CuvsOperation::PairwiseDistance,
@@ -561,6 +590,34 @@ pub(crate) fn validate_vector_algorithm_node(
             .with_fact("reason", "unexpected_output_schema")
             .with_fact("output_fields", vector.output_schema().fields().len())
             .with_fact("expected_output_fields", expected_output_schema.fields().len()));
+    }
+    Ok(())
+}
+
+/// Only an index search takes a row filter: the other searches receive the
+/// rows that they may return as their dataset.
+fn validate_row_filter(
+    vector: &VectorAlgorithmNode,
+    row_filter: &VectorRowFilter,
+    plan: &QueryPlan,
+    node_id: NodeId,
+) -> Result<()> {
+    let invalid = |message, reason| {
+        Err(vector_algorithm_error(message)
+            .with_fact("node_id", node_id)
+            .with_fact("algorithm", vector.spec.algorithm.as_str())
+            .with_fact("reason", reason))
+    };
+    if vector.spec.params.index_dataset().is_none()
+        && !matches!(vector.spec.params, VectorAlgorithmParams::ResidentIndexSearch(_))
+    {
+        return invalid("only an index search accepts a row filter", "unsupported_row_filter");
+    }
+    let field = plan
+        .node(algorithm_input(plan, node_id, row_filter.input))
+        .and_then(|input| input.output_schema().field_with_name(&row_filter.column).ok());
+    if field.is_none_or(|field| field.data_type() != &DataType::Boolean) {
+        return invalid("a row filter must name a Boolean column of its relation", "invalid_row_filter_column");
     }
     Ok(())
 }

@@ -102,8 +102,7 @@ pub(super) fn derive_output(
             Arc::clone(graph.output_schema())
         },
         PlanNode::VectorAlgorithm(vector) => {
-            let ordinals = vector.spec.params.relation_bindings().map(|binding| binding.input);
-            check_input_ordinals(id, ordinals, 0, vector.inputs.len())?;
+            check_input_ordinals(id, vector.spec.input_ordinals(), 0, vector.inputs.len())?;
             Arc::clone(vector.output_schema())
         },
         PlanNode::MlAlgorithm(ml) => {

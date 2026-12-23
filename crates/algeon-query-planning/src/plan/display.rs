@@ -255,11 +255,15 @@ impl QueryNode {
             ),
             PlanNode::VectorAlgorithm(node) => writeln!(
                 f,
-                "{padding}{} VectorAlgorithm inputs={} algorithm={} params={} output_schema_fields={}",
+                "{padding}{} VectorAlgorithm inputs={} algorithm={} params={}{} output_schema_fields={}",
                 self.id,
                 format_node_ids(&node.inputs),
                 node.spec.algorithm,
                 format_vector_algorithm_params(&node.spec.params),
+                node.spec.row_filter.as_ref().map_or_else(String::new, |row_filter| format!(
+                    " row_filter=({}; column:{})",
+                    row_filter.input, row_filter.column
+                )),
                 node.output_schema().fields().len(),
             ),
             PlanNode::MlAlgorithm(node) => writeln!(
@@ -338,6 +342,13 @@ fn format_vector_algorithm_params(params: &super::VectorAlgorithmParams) -> Stri
             params.k,
             params.metric,
             params.search,
+        ),
+        super::VectorAlgorithmParams::ExactSearch(params) => format!(
+            "exact dataset=({}) queries=({}) k={} metric={}",
+            format_vector_relation(&params.dataset),
+            format_vector_relation(&params.queries),
+            params.k,
+            params.metric,
         ),
         super::VectorAlgorithmParams::PairwiseDistance(params) => format!(
             "x=({}) y=({}) metric={}",

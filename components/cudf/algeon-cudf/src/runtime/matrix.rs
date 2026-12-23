@@ -29,7 +29,7 @@ use crate::{
 const PACK_OPERATION: &str = "runtime::pack_columns";
 const PACK_NULLS_AS_NAN_OPERATION: &str = "runtime::pack_columns_nulls_as_nan";
 const PACK_FLAT_OPERATION: &str = "runtime::pack_flat_column";
-const NARROW_OPERATION: &str = "runtime::narrow_packed_matrix_to_float32";
+const CONVERT_OPERATION: &str = "runtime::convert_packed_matrix_to_float32";
 const UNPACK_OPERATION: &str = "runtime::unpack_dense_matrix";
 
 pub(crate) fn matrix_element_bytes(element: TypeId, operation: &'static str) -> Result<usize> {
@@ -690,33 +690,34 @@ impl Runtime {
         Ok(PackedMatrix { values, element, rows, columns, layout: DenseMatrixLayout::RowMajor })
     }
 
-    /// Narrow a Float64 packed matrix to Float32 on this runtime's exact
-    /// execution domain, preserving shape and layout. Each value rounds to the
-    /// nearest Float32; a finite value beyond the Float32 range becomes
+    /// Convert a Float64, Int8 or UInt8 packed matrix to Float32 on this
+    /// runtime's exact execution domain, preserving shape and layout. Float32
+    /// represents every Int8 and UInt8 value. A Float64 value rounds to the
+    /// nearest Float32; a finite one beyond the Float32 range becomes
     /// infinite, which [`PackedMatrix::validate`] then rejects. Any other
     /// source element type is a `TypeMismatch`. The source matrix stays valid.
-    pub fn narrow_packed_matrix_to_float32(&self, matrix: &PackedMatrix) -> Result<PackedMatrix> {
-        if matrix.element != TypeId::Float64 {
+    pub fn convert_packed_matrix_to_float32(&self, matrix: &PackedMatrix) -> Result<PackedMatrix> {
+        if !matches!(matrix.element, TypeId::Float64 | TypeId::Int8 | TypeId::UInt8) {
             return Err(Error::new_with(
                 ErrorCode::TypeMismatch,
-                NARROW_OPERATION,
-                "only a Float64 matrix can be narrowed to Float32",
+                CONVERT_OPERATION,
+                "only a Float64, Int8 or UInt8 matrix converts to Float32",
             )
             .with_fact(FACT_LEFT_TYPE_ID, matrix.element)
             .with_fact(FACT_RIGHT_TYPE_ID, TypeId::Float32));
         }
-        let view = matrix.values.view().map_err(|error| error.reanchor(NARROW_OPERATION))?;
+        let view = matrix.values.view().map_err(|error| error.reanchor(CONVERT_OPERATION))?;
         let execution = ResolvedExecution::with_output_domain(
             Arc::clone(self.execution_domain()),
             [matrix.values.execution_domain()],
-            NARROW_OPERATION,
+            CONVERT_OPERATION,
         )?;
         let values = cast_impl(
             &view,
             &DataType::new(TypeId::Float32),
             execution.output_domain(),
             execution.exec_options(),
-            NARROW_OPERATION,
+            CONVERT_OPERATION,
         )?;
         Ok(PackedMatrix {
             values,

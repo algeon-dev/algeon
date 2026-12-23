@@ -5,12 +5,17 @@
 //! through the attempt's own cuVS resources, which charges its temporaries to
 //! the query.
 
-use std::sync::Arc;
+use std::{fs::File, path::Path, sync::Arc};
 
-use cudf::Series;
+use arrow::{
+    error::ArrowError,
+    ipc::{reader::FileReader, writer::FileWriter},
+};
+use cudf::{DataFrame, Runtime, Series, TypeId};
 use cuvs::{
-    CagraElement, CagraIndex, CagraSearchParams, CuvsResources, DeviceBuffer, IvfElement, IvfFlatIndex,
-    IvfFlatSearchParams, IvfPqIndex, IvfPqSearchParams, MatrixLayout, OwnedMatrix, ValidatedDeviceTensor,
+    CagraElement, CagraIndex, CagraSearchParams, CuvsResources, DeviceBuffer, IndexShape, IvfElement, IvfFlatIndex,
+    IvfFlatSearchParams, IvfPqIndex, IvfPqSearchParams, MatrixLayout, OwnedMatrix, RowFilter, StreamPoolCoverage,
+    ValidatedDeviceTensor,
 };
 use query_planning::{
     error::QueryErrorKind,
@@ -20,18 +25,22 @@ use query_planning::{
     },
 };
 use query_runtime::runtime::cache::resident_vector_index::{
-    ResidentVectorIndexBuildClaim, ResidentVectorIndexInsertTransaction, ResidentVectorIndexLease,
-    ResidentVectorIndexReservation,
+    IndexFiles, ResidentVectorIndexBuildClaim, ResidentVectorIndexInsertTransaction, ResidentVectorIndexLease,
+    ResidentVectorIndexReservation, RetainedVectorIndex, StoredIndexContents, StoredVectorIndex,
 };
 
-use super::enabled::{
-    EXECUTE_OPERATION, NATIVE_OPERATION, after_index_build, cagra_index_params, cagra_search_algo,
-    ivf_flat_index_params, ivf_pq_index_params, observe_native, with_owned_relation_matrix,
+use super::{
+    StoredIndexLoad,
+    enabled::{
+        EXECUTE_OPERATION, NATIVE_OPERATION, after_index_build, cagra_index_params, cagra_search_algo, distance_metric,
+        ivf_flat_index_params, ivf_pq_index_params, observe_native, with_owned_relation_matrix,
+    },
 };
 use crate::exec::{
     ExecutionContext, NodeId, QueryError, QueryErrorCode, Result, cudf_query_error, cuvs_query_error,
     dense_relation::{
-        DenseRelationInputs, VECTOR_OPERATIONS, matrix_bytes_for, relation_id_series_for, relation_input_for,
+        DenseRelationInputs, VECTOR_OPERATIONS, matrix_bytes_for, rejects_input_value, relation_id_series_for,
+        relation_input_for,
     },
 };
 
@@ -59,6 +68,12 @@ const CAGRA_IVF_PQ_WORKSPACE_BYTES_PER_DEGREE: u64 = 4 << 20;
 /// cuVS frees them before it stores the graph.
 const CAGRA_NN_DESCENT_BYTES_PER_ROW: u64 = 280;
 
+const STORE_OPERATION: &str = "query_engine.vector_algorithm.index_store";
+const ROW_ID_COLUMN: &str = "row_id";
+/// Memory above the size of the stored index that loading it may take.
+const LOAD_MARGIN_DIVISOR: u64 = 8;
+const LOAD_BASE_BYTES: u64 = 32 << 20;
+
 /// One cached index with the row identifiers its neighbor ordinals select.
 pub(super) struct ResidentIndex<T: CagraElement + IvfElement> {
     index: AnnIndex<T>,
@@ -74,21 +89,26 @@ enum AnnIndex<T: CagraElement + IvfElement> {
 }
 
 impl<T: CagraElement + IvfElement> ResidentIndex<T> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "native cuVS call parameters are fixed by the FFI signature and stay explicit"
+    )]
     pub(super) fn search_into(
         &self,
         resources: &CuvsResources,
         queries: &ValidatedDeviceTensor<'_, T>,
         k: usize,
         search: VectorIndexSearch,
+        filter: Option<&RowFilter<'_>>,
         neighbors: &mut DeviceBuffer<i64>,
         distances: &mut DeviceBuffer<f32>,
     ) -> Result<()> {
         match (&self.index, search) {
             (AnnIndex::IvfFlat(index), VectorIndexSearch::IvfFlat { n_probes }) => index
-                .search_into(resources, queries, k, IvfFlatSearchParams { n_probes }, neighbors, distances)
+                .search_into(resources, queries, k, IvfFlatSearchParams { n_probes }, filter, neighbors, distances)
                 .map(|_| ()),
             (AnnIndex::IvfPq(index), VectorIndexSearch::IvfPq { n_probes }) => index
-                .search_into(resources, queries, k, IvfPqSearchParams { n_probes }, neighbors, distances)
+                .search_into(resources, queries, k, IvfPqSearchParams { n_probes }, filter, neighbors, distances)
                 .map(|_| ()),
             (
                 AnnIndex::Cagra(index),
@@ -100,7 +120,7 @@ impl<T: CagraElement + IvfElement> ResidentIndex<T> {
                     max_iterations: max_iterations as usize,
                     search_algo: cagra_search_algo(search_algo),
                 };
-                index.search_into(resources, queries, k, params, neighbors, distances).map(|_| ())
+                index.search_into(resources, queries, k, params, filter, neighbors, distances).map(|_| ())
             },
             _ => return Err(mismatched_index()),
         }
@@ -114,6 +134,140 @@ pub(super) fn resident_index<'a, T: CagraElement + IvfElement>(
     lease: &'a ResidentVectorIndexLease,
 ) -> Result<&'a ResidentIndex<T>> {
     lease.read(&context.shared_runtime()?)?.downcast_ref::<ResidentIndex<T>>().ok_or_else(mismatched_index)
+}
+
+impl<T: CagraElement + IvfElement> RetainedVectorIndex for ResidentIndex<T> {
+    fn write(&self, reader: &Arc<Runtime>, files: &IndexFiles<'_>) -> Result<StoredIndexContents> {
+        let resources = cache_resources(reader)?;
+        let _pool_coverage = cache_pool_coverage(&resources)?;
+        write_row_ids(&self.row_ids, &files.row_ids_path())?;
+        let path = files.index_path();
+        match &self.index {
+            AnnIndex::IvfFlat(index) => index.serialize(&resources, &path),
+            AnnIndex::IvfPq(index) => index.serialize(&resources, &path),
+            AnnIndex::Cagra(index) => index.serialize(&resources, &path),
+        }
+        .map_err(|error| cuvs_query_error(STORE_OPERATION, "failed to write the resident kNN index", error))?;
+        Ok(StoredIndexContents { element: T::TYPE_ID.name().to_string(), rows: self.rows, columns: self.dimension })
+    }
+}
+
+fn cache_resources(runtime: &Arc<Runtime>) -> Result<CuvsResources> {
+    CuvsResources::for_runtime(Arc::clone(runtime)).map_err(|error| {
+        cuvs_query_error(EXECUTE_OPERATION, "failed to create cuVS resources in the index-cache scope", error)
+    })
+}
+
+fn cache_pool_coverage(resources: &CuvsResources) -> Result<StreamPoolCoverage> {
+    resources
+        .stream_pool_coverage(None)
+        .map_err(|error| cuvs_query_error(EXECUTE_OPERATION, "failed to cover cuVS stream pool allocations", error))
+}
+
+fn write_row_ids(row_ids: &Series, path: &Path) -> Result<()> {
+    let batch = DataFrame::from_series([(ROW_ID_COLUMN, row_ids.clone())])
+        .and_then(|frame| frame.to_record_batch())
+        .map_err(|error| cudf_query_error(STORE_OPERATION, "failed to read the row ids of a kNN index", error))?;
+    File::create_new(path)
+        .map_err(ArrowError::from)
+        .and_then(|file| {
+            let mut writer = FileWriter::try_new_buffered(file, batch.schema_ref())?;
+            writer.write(&batch)?;
+            writer.finish()
+        })
+        .map_err(|error| row_id_file_error("failed to write the row ids of a kNN index", error))
+}
+
+fn read_row_ids(runtime: &Runtime, path: &Path) -> Result<Series> {
+    let batches = File::open(path)
+        .map_err(ArrowError::from)
+        .and_then(|file| FileReader::try_new_buffered(file, None)?.collect::<std::result::Result<Vec<_>, _>>())
+        .map_err(|error| row_id_file_error("failed to read the row ids of a stored kNN index", error))?;
+    DataFrame::from_record_batches(runtime, &batches)
+        .and_then(|frame| frame.series(ROW_ID_COLUMN))
+        .map_err(|error| cudf_query_error(STORE_OPERATION, "failed to load the row ids of a kNN index", error))
+}
+
+fn row_id_file_error(message: &'static str, error: ArrowError) -> QueryError {
+    QueryError::new(QueryErrorCode::Internal, STORE_OPERATION, message).with_source(error)
+}
+
+/// Loads the claimed index from the index directory. A stored index that does
+/// not load is removed, and the caller builds it as if it were missing.
+pub(super) fn load_stored_index(
+    context: &ExecutionContext,
+    claim: ResidentVectorIndexBuildClaim,
+    build: &VectorAlgorithmParams,
+) -> Result<StoredIndexLoad> {
+    let Some(stored) = claim.stored_index(context.cancellation())? else {
+        return Ok(StoredIndexLoad::Missing(claim));
+    };
+    let bytes = stored.resident_bytes();
+    let transaction =
+        match claim.reserve_load(bytes.saturating_add(bytes / LOAD_MARGIN_DIVISOR).saturating_add(LOAD_BASE_BYTES))? {
+            ResidentVectorIndexReservation::Reserved(transaction) => transaction,
+            ResidentVectorIndexReservation::Bypass(reason) => return Ok(StoredIndexLoad::Bypass(reason)),
+        };
+    let element = stored.contents().element.as_str();
+    let loaded = if element == TypeId::Float32.name() {
+        load_in_scope::<f32>(&transaction, &stored, build)
+    } else if element == TypeId::Int8.name() {
+        load_in_scope::<i8>(&transaction, &stored, build)
+    } else if element == TypeId::UInt8.name() {
+        load_in_scope::<u8>(&transaction, &stored, build)
+    } else {
+        Err(mismatched_index())
+    };
+    match loaded {
+        Ok(index) => {
+            let lease = transaction.commit_loaded(index)?;
+            context.check_cancellation("query_engine.vector_algorithm.after_index_load")?;
+            Ok(StoredIndexLoad::Loaded(lease))
+        },
+        Err(error) => {
+            let claim = transaction.release_claim()?;
+            // The file is intact when only the memory for it was missing.
+            if error.kind() != QueryErrorKind::ResourceExhausted {
+                stored.discard(&error);
+            }
+            Ok(StoredIndexLoad::Missing(claim))
+        },
+    }
+}
+
+fn load_in_scope<T: CagraElement + IvfElement>(
+    transaction: &ResidentVectorIndexInsertTransaction,
+    stored: &StoredVectorIndex,
+    build: &VectorAlgorithmParams,
+) -> Result<Arc<dyn RetainedVectorIndex>> {
+    let runtime = transaction.runtime()?;
+    let resources = cache_resources(&runtime)?;
+    let _pool_coverage = cache_pool_coverage(&resources)?;
+    let StoredIndexContents { rows, columns, .. } = *stored.contents();
+    let row_ids = read_row_ids(&runtime, &stored.row_ids_path())?;
+    if row_ids.len() != rows {
+        return Err(mismatched_index());
+    }
+    let path = stored.index_path();
+    let shape = IndexShape { rows, columns };
+    // SAFETY: the index directory verified that the file holds the bytes that
+    // `write` produced for this key. The key and the writer's build determine
+    // the cuVS build, the algorithm and the metric, and `write` recorded the
+    // element type and the shape.
+    let index = unsafe {
+        match build {
+            VectorAlgorithmParams::IvfFlat(_) => {
+                IvfFlatIndex::deserialize(&resources, &path, shape).map(AnnIndex::IvfFlat)
+            },
+            VectorAlgorithmParams::IvfPq(params) => {
+                IvfPqIndex::deserialize(&resources, &path, shape, distance_metric(params.metric)).map(AnnIndex::IvfPq)
+            },
+            VectorAlgorithmParams::Cagra(_) => CagraIndex::deserialize(&resources, &path, shape).map(AnnIndex::Cagra),
+            _ => return Err(mismatched_index()),
+        }
+    }
+    .map_err(|error| cuvs_query_error(STORE_OPERATION, "failed to load the stored kNN index", error))?;
+    Ok(Arc::new(ResidentIndex::<T> { index, row_ids, rows, dimension: columns }))
 }
 
 fn mismatched_index() -> QueryError {
@@ -133,6 +287,9 @@ pub(super) struct ResidentIndexBuild<'a> {
     pub(super) params: &'a VectorAlgorithmParams,
     pub(super) dataset: &'a VectorRelationBinding,
     pub(super) inputs: DenseRelationInputs<'a>,
+    /// Whether the call selects part of the dataset, so that a value which
+    /// the index cannot store is not an error of the query.
+    pub(super) filtered: bool,
     pub(super) native_version: (u16, u16, u16),
 }
 
@@ -153,6 +310,7 @@ impl ResidentIndexBuild<'_> {
         match self.build_in_scope::<T>(&transaction) {
             Ok(index) => transaction.commit(Arc::new(index)).map(Ok),
             Err(error) if error.kind() == QueryErrorKind::ResourceExhausted => transaction.abort_exhausted().map(Err),
+            Err(error) if self.filtered && rejects_input_value(&error) => transaction.abort_unindexable().map(Err),
             Err(error) => {
                 transaction.abort()?;
                 Err(error)
@@ -199,12 +357,8 @@ impl ResidentIndexBuild<'_> {
         transaction: &ResidentVectorIndexInsertTransaction,
     ) -> Result<ResidentIndex<T>> {
         let runtime = transaction.runtime()?;
-        let resources = CuvsResources::for_runtime(Arc::clone(&runtime)).map_err(|error| {
-            cuvs_query_error(EXECUTE_OPERATION, "failed to create cuVS resources in the index-cache scope", error)
-        })?;
-        let _pool_coverage = resources.stream_pool_coverage(None).map_err(|error| {
-            cuvs_query_error(EXECUTE_OPERATION, "failed to cover cuVS stream pool allocations", error)
-        })?;
+        let resources = cache_resources(&runtime)?;
+        let _pool_coverage = cache_pool_coverage(&resources)?;
         let dataset = relation_input_for(&VECTOR_OPERATIONS, self.inputs, self.dataset.input, self.node_id, "dataset")?;
         let row_ids = relation_id_series_for(&VECTOR_OPERATIONS, &self.dataset.row_id, dataset, "dataset")?
             .copy_into_runtime(&runtime)

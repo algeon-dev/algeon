@@ -6,9 +6,12 @@ use serde_json::{Value, json};
 pub enum VectorIndexCacheOutcome {
     /// The search read a retained index. The dataset input was not executed.
     Hit,
+    /// The search read an index that was loaded from the index directory. The
+    /// dataset input was not executed.
+    Loaded,
     /// The search built an index and the cache retained it.
     Built,
-    /// The search used a query-local index.
+    /// The search used a query-local index or no index.
     Bypass(VectorIndexCacheBypass),
 }
 
@@ -17,6 +20,7 @@ impl VectorIndexCacheOutcome {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Hit => "hit",
+            Self::Loaded => "loaded",
             Self::Built => "built",
             Self::Bypass(_) => "bypass",
         }
@@ -25,16 +29,38 @@ impl VectorIndexCacheOutcome {
     /// Why the search bypassed the cache.
     pub const fn bypass_reason(self) -> Option<VectorIndexCacheBypass> {
         match self {
-            Self::Hit | Self::Built => None,
+            Self::Hit | Self::Loaded | Self::Built => None,
             Self::Bypass(reason) => Some(reason),
         }
     }
+}
 
-    /// Serializes this outcome as named JSON.
+/// Number of dataset rows and of those that pass the predicate of a search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorRowFilterCounts {
+    /// Rows for which the predicate is true.
+    pub matching_rows: u64,
+    /// Rows of the unfiltered dataset.
+    pub dataset_rows: u64,
+}
+
+/// Index use of one vector search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorIndexCacheRow {
+    /// How the search used the resident index cache.
+    pub outcome: VectorIndexCacheOutcome,
+    /// Rows counted before the search, when it selects part of an indexed table.
+    pub row_filter: Option<VectorRowFilterCounts>,
+}
+
+impl VectorIndexCacheRow {
+    /// Serializes this row as named JSON.
     pub fn to_json(&self) -> Value {
         json!({
-            "outcome": self.as_str(),
-            "bypass_reason": self.bypass_reason().map(VectorIndexCacheBypass::as_str),
+            "outcome": self.outcome.as_str(),
+            "bypass_reason": self.outcome.bypass_reason().map(VectorIndexCacheBypass::as_str),
+            "matching_rows": self.row_filter.map(|rows| rows.matching_rows),
+            "dataset_rows": self.row_filter.map(|rows| rows.dataset_rows),
         })
     }
 }
