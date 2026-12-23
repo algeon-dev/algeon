@@ -57,11 +57,11 @@ impl VectorRelationBinding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VectorDistanceMetric {
     /// Expanded squared L2 distance.
-    L2Expanded,
+    SqEuclidean,
     /// Square root of expanded L2 distance.
-    L2SqrtExpanded,
+    Euclidean,
     /// Expanded cosine distance.
-    CosineExpanded,
+    Cosine,
     /// Inner-product distance.
     InnerProduct,
 }
@@ -70,9 +70,9 @@ impl VectorDistanceMetric {
     /// Stable diagnostic label.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
-            Self::L2Expanded => "l2_expanded",
-            Self::L2SqrtExpanded => "l2_sqrt_expanded",
-            Self::CosineExpanded => "cosine_expanded",
+            Self::SqEuclidean => "sqeuclidean",
+            Self::Euclidean => "euclidean",
+            Self::Cosine => "cosine",
             Self::InnerProduct => "inner_product",
         }
     }

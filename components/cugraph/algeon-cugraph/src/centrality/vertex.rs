@@ -21,7 +21,7 @@ use crate::{
 #[must_use]
 pub struct EigenvectorCentralityParams {
     /// Convergence tolerance. Must be non-negative.
-    pub epsilon: NonNegativeF64,
+    pub tolerance: NonNegativeF64,
     /// Maximum number of power iterations. Must be at least 1.
     pub max_iterations: IterationCount,
     /// Whether a run that does not converge is an error (default: `true`).
@@ -35,7 +35,7 @@ pub struct EigenvectorCentralityParams {
 impl Default for EigenvectorCentralityParams {
     fn default() -> Self {
         Self {
-            epsilon: NonNegativeF64::new(1e-6).expect("literal is non-negative"),
+            tolerance: NonNegativeF64::new(1e-6).expect("literal is non-negative"),
             max_iterations: IterationCount::new(200).expect("literal is non-zero"),
             fail_on_nonconvergence: true,
             do_expensive_check: false,
@@ -53,7 +53,7 @@ pub struct KatzCentralityParams {
     /// Constant added to each vertex score in every iteration.
     pub beta: NonNegativeF64,
     /// Convergence tolerance. Must be non-negative.
-    pub epsilon: NonNegativeF64,
+    pub tolerance: NonNegativeF64,
     /// Maximum number of iterations. Must be at least 1.
     pub max_iterations: IterationCount,
     /// Whether a run that does not converge is an error (default: `true`).
@@ -69,7 +69,7 @@ impl Default for KatzCentralityParams {
         Self {
             alpha: NonNegativeF64::new(0.01).expect("literal is non-negative"),
             beta: NonNegativeF64::new(1.0).expect("literal is non-negative"),
-            epsilon: NonNegativeF64::new(1e-6).expect("literal is non-negative"),
+            tolerance: NonNegativeF64::new(1e-6).expect("literal is non-negative"),
             max_iterations: IterationCount::new(1000).expect("literal is non-zero"),
             fail_on_nonconvergence: true,
             do_expensive_check: false,
@@ -92,7 +92,7 @@ pub(crate) fn eigenvector_centrality(
         let code = cugraph_eigenvector_centrality_allow_nonconvergence(
             handle.handle_ptr(),
             graph_ptr,
-            params.epsilon.get(),
+            params.tolerance.get(),
             usize::from(params.max_iterations),
             to_bool_t(params.do_expensive_check),
             &mut result,
@@ -109,8 +109,8 @@ pub(crate) fn eigenvector_centrality(
             "eigenvector_centrality",
             result.num_iterations(),
             params.max_iterations,
-            params.epsilon,
-            "raise max_iterations or epsilon",
+            params.tolerance,
+            "raise max_iterations or tolerance",
         ));
     }
     Ok(result)
@@ -135,7 +135,7 @@ pub(crate) fn katz_centrality(
             ptr::null(),
             params.alpha.get(),
             params.beta.get(),
-            params.epsilon.get(),
+            params.tolerance.get(),
             usize::from(params.max_iterations),
             to_bool_t(params.do_expensive_check),
             &mut result,
@@ -155,7 +155,7 @@ pub(crate) fn katz_centrality(
             "katz_centrality",
             result.num_iterations(),
             params.max_iterations,
-            params.epsilon,
+            params.tolerance,
             &format!(
                 "lower alpha (currently {}) below 1/lambda_max, the reciprocal of the largest eigenvalue of the \
                  adjacency matrix, or raise max_iterations",

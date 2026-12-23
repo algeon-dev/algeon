@@ -52,9 +52,9 @@ Use one integer type for all vertex and edge IDs. For string vertices, mix the l
 | --- | --- | --- | --- | --- |
 | `alpha` | `number` | `0.85` | min 0; max 1 | PageRank damping factor in [0, 1] |
 | `duplicate_edges` | `string` | No default | one of `"error"`, `"sum"`, `"last"` | rule for edges that share a vertex pair: 'error' fails the query, 'sum' adds their weights, 'last' keeps the last input row; when absent, 'error' if edges has a weight column, otherwise 'last' |
-| `epsilon` | `number` | `0.00001` | min 0 | convergence tolerance; 0 runs all max_iterations iterations and requires fail_on_nonconvergence =&gt; false |
 | `fail_on_nonconvergence` | `boolean` | `true` |  | whether a run that reaches max_iterations without converging is an error; false returns the last iterate |
 | `max_iterations` | `integer` | `100` | min 1; max 4294967295 | maximum iteration count, at least 1 |
+| `tolerance` | `number` | `0.00001` | min 0 | convergence tolerance; 0 runs all max_iterations iterations and requires fail_on_nonconvergence =&gt; false |
 
 <span id="graph-construction-options" />
 

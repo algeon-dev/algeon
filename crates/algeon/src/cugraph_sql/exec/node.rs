@@ -33,9 +33,10 @@ use super::{
     task_context_with_cugraph_execution_ticket, validate_cugraph_graph_owner_preflight,
     validate_standalone_bounded_cugraph_sources,
 };
+#[cfg(test)]
+use crate::gpu_functions::GpuFunctionInvocation;
 use crate::{
     attempt::InvocationAttempt,
-    gpu_functions::GpuFunctionInvocation,
     native_exec::{
         GraphClaimCalibrationCapture, SealedAttemptMetricsTarget, admission::QueryAdmissionTicket,
         gpu_function_occurrence_from_task_context,
@@ -93,6 +94,7 @@ impl CugraphAlgoExec {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn next_gpu_result_input_name() -> String {
         GpuFunctionInvocation::mint("cugraph").result_input_name()
     }

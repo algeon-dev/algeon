@@ -227,7 +227,7 @@ async fn attempt_cancellation_stops_host_staging_while_an_input_waits() {
         "SELECT * FROM {CUVS_BRUTE_FORCE_KNN_FUNCTION}(\
              dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
              queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-             k => 1, metric => 'l2_sqrt_expanded')"
+             k => 1, metric => 'euclidean')"
     );
     let physical = ctx.sql(&sql).await.unwrap().create_physical_plan().await.expect("cuVS physical planning");
     let exec = find_cuvs_exec(below_native_admission(&physical).as_ref()).expect("CuvsAlgoExec").clone();
@@ -281,7 +281,7 @@ async fn kmeans_runs_over_a_float64_list_field_under_any_name() {
     let sql = "SELECT * FROM cuvs_kmeans(input => (\
                    SELECT column1 AS id, make_array(column2, column3) AS embedding \
                    FROM (VALUES (1, 0.0, 0.0), (2, 0.1, 0.0), (3, 5.0, 5.0), (4, 5.1, 5.0))), \
-               n_clusters => 2)";
+               n_clusters => 2, metric => 'sqeuclidean')";
     let batches = ctx.sql(sql).await.unwrap().collect().await.expect("cuVS k-means over List<Float64>");
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
 }

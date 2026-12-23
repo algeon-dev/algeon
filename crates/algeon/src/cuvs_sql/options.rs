@@ -110,7 +110,18 @@ pub(super) fn validate_options(operation: CuvsOperation, raw: &str) -> Result<Cu
     let canonical = canonicalize_cuvs_options(operation, raw)
         .map_err(|error| invalid_option(operation, error.code(), error.argument(), error.message()))?;
     let options = dense_relation_function(operation).canonical_options(&canonical);
-    let bindings = operation
+    let bindings = relation_bindings(operation, &options)?;
+    let params = algorithm_params(operation, &options, &bindings)?;
+    let value_options = options.value_options(operation.descriptor().options);
+    Ok(CuvsValidatedOptions { canonical_json: Value::Object(canonical).to_string(), value_options, bindings, params })
+}
+
+/// The relation bindings in `options`, in relation-role order.
+pub(super) fn relation_bindings(
+    operation: CuvsOperation,
+    options: &CanonicalOptions<'_>,
+) -> Result<Vec<CuvsVectorRelationBinding>> {
+    operation
         .descriptor()
         .relation_roles
         .iter()
@@ -118,16 +129,13 @@ pub(super) fn validate_options(operation: CuvsOperation, raw: &str) -> Result<Cu
             let binding = options.relation_binding(relation_role.as_str())?;
             Ok(CuvsVectorRelationBinding { relation_role, id: binding.id, vector: binding.vector })
         })
-        .collect::<Result<Vec<_>>>()?;
-    let params = algorithm_params(operation, &options, &bindings)?;
-    let value_options = options.value_options(operation.descriptor().options);
-    Ok(CuvsValidatedOptions { canonical_json: Value::Object(canonical).to_string(), value_options, bindings, params })
+        .collect()
 }
 
 const DISTANCE_METRICS: [(&str, VectorDistanceMetric); 4] = [
-    ("l2_expanded", VectorDistanceMetric::L2Expanded),
-    ("l2_sqrt_expanded", VectorDistanceMetric::L2SqrtExpanded),
-    ("cosine", VectorDistanceMetric::CosineExpanded),
+    ("sqeuclidean", VectorDistanceMetric::SqEuclidean),
+    ("euclidean", VectorDistanceMetric::Euclidean),
+    ("cosine", VectorDistanceMetric::Cosine),
     ("inner_product", VectorDistanceMetric::InnerProduct),
 ];
 
@@ -228,16 +236,13 @@ fn algorithm_params(
             select_min: options.choice("select", &[("min", true), ("max", false)])?,
         }),
         CuvsOperation::KMeans => {
-            let mut params = VectorKMeansParams::new(relation(0), options.usize("n_clusters")?);
-            params.metric = options.choice(
+            let metric = options.choice(
                 "metric",
-                &[
-                    ("l2_expanded", VectorKMeansMetric::L2Expanded),
-                    ("l2_sqrt_expanded", VectorKMeansMetric::L2SqrtExpanded),
-                ],
+                &[("sqeuclidean", VectorKMeansMetric::SqEuclidean), ("euclidean", VectorKMeansMetric::Euclidean)],
             )?;
-            params.max_iterations = options.u32("max_iter")?;
-            params.tolerance = options.f64("tol")?;
+            let mut params = VectorKMeansParams::new(relation(0), options.usize("n_clusters")?, metric);
+            params.max_iterations = options.u32("max_iterations")?;
+            params.tolerance = options.f64("tolerance")?;
             params.n_init = options.u32("n_init")?;
             params.init = options.choice(
                 "init",
@@ -252,8 +257,8 @@ fn algorithm_params(
                 "solver",
                 &[("cov_eig_dq", VectorPcaSolver::CovEigDq), ("cov_eig_jacobi", VectorPcaSolver::CovEigJacobi)],
             )?;
-            params.tolerance = options.f64("tol")?;
-            params.n_iterations = options.u32("n_iterations")?;
+            params.tolerance = options.f64("tolerance")?;
+            params.max_iterations = options.u32("max_iterations")?;
             params.flip_signs_based_on_u = options.bool("flip_signs_based_on_u")?;
             VectorAlgorithmParams::Pca(params)
         },

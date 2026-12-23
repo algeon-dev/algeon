@@ -256,8 +256,7 @@ configuration above. After `--register` and a `CREATE EXTERNAL TABLE` for
 `mr_taste64` over the existing `14_taste64` output, one server ran `08`,
 `09`, `10`, `12`, `13`, `27`, `30` and `31` with `--repeats 4`, in that
 order. The table reports the median of runs 2 to 4. The guide capture for
-`10` comes from the fresh server described next. `13` has no guide capture;
-its table row comes from this run.
+`10` comes from the fresh server described next.
 
 Statements `10`, `32` and `33` were recaptured the same day with the same
 binary on a freshly started server. After `--register`, it ran each statement
@@ -274,30 +273,41 @@ Each run record of the nine 2026-10-15 captures carries
 with `mincore` before the run; for each statement it did not change across
 runs 2 to 4.
 
+Statements `11`, `13`, `15` to `21`, `23`, `24`, `28`, `29` and `30` were
+recaptured on 2026-12-22 with a release server built from commit `acae774e5`
+plus the change that renamed the function options, the configuration above and
+cached source files. `30` ran four times and the others three times, except
+`19` to `21`, which ran once. `mr_taste64` was created from `14_taste64.sql`
+on the same server.
+
+`22` was not recaptured. On that server it stops with
+`query_memory_limit_exceeded` under the 90 GiB query limit, as does
+`03_user_features.sql`. Its row is the 2026-10-07 run.
+
 | File | Runs | Median after first (s) | Native fragments | Host boundaries | Allocator peak (GiB) |
 |---|---:|---:|---:|---:|---:|
 | `07_brand_overlap.sql` | 3 | 6.12 | 3 | 0 | 17.20 |
 | `08_brand_twins.sql` | 4 | 3.34 | 6 | 0 | 75.07 |
 | `09_shopping_worlds.sql` | 4 | 5.85 | 7 | 0 | 54.79 |
 | `10_barbie_tie_ins.sql` | 4 | 3.05 | 11 | 0 | 29.70 |
-| `11_brand_map.sql` | 3 | 17.74 | 7 | 0 | 54.46 |
+| `11_brand_map.sql` | 3 | 5.27 | 12 | 0 | 44.53 |
 | `12_session_audit.sql` | 4 | 1.58 | 2 | 0 | 33.83 |
-| `13_pokemon_lookalikes.sql` | 4 | 13.68 | 7 | 0 | 44.08 |
-| `15_ann_exact.sql` | 3 | 43.18 | 4 | 0 | 3.87 |
-| `16_ann_cagra.sql` | 3 | 8.79 | 4 | 0 | 4.56 |
-| `17_ann_ivf_flat.sql` | 3 | 8.50 | 4 | 0 | 4.55 |
-| `18_ann_ivf_pq.sql` | 3 | 4.79 | 4 | 0 | 4.55 |
-| `19_ann_recall_cagra.sql` | 1 | 95.50 | 10 | 0 | 6.12 |
-| `20_ann_recall_ivf_flat.sql` | 1 | 96.14 | 10 | 0 | 6.11 |
-| `21_ann_recall_ivf_pq.sql` | 1 | 91.67 | 10 | 0 | 6.11 |
+| `13_pokemon_lookalikes.sql` | 3 | 9.07 | 9 | 0 | 50.80 |
+| `15_ann_exact.sql` | 3 | 37.87 | 4 | 0 | 3.87 |
+| `16_ann_cagra.sql` | 3 | 9.11 | 4 | 0 | 4.56 |
+| `17_ann_ivf_flat.sql` | 3 | 8.34 | 4 | 0 | 3.91 |
+| `18_ann_ivf_pq.sql` | 3 | 4.69 | 4 | 0 | 3.91 |
+| `19_ann_recall_cagra.sql` | 1 | 46.13 | 7 | 0 | 5.34 |
+| `20_ann_recall_ivf_flat.sql` | 1 | 46.45 | 7 | 0 | 4.69 |
+| `21_ann_recall_ivf_pq.sql` | 1 | 42.19 | 7 | 0 | 4.69 |
 | `22_shopper_personas.sql` | 3 | 49.39 | 7 | 0 | 29.14 |
-| `23_propensity_logreg.sql` | 3 | 24.78 | 4 | 0 | 21.79 |
-| `24_propensity_forest.sql` | 3 | 27.36 | 4 | 0 | 21.79 |
+| `23_propensity_logreg.sql` | 3 | 8.52 | 4 | 0 | 75.18 |
+| `24_propensity_forest.sql` | 3 | 11.11 | 4 | 0 | 75.18 |
 | `25_gmv_forecast.sql` | 3 | 30.06 | 4 | 0 | 21.79 |
 | `27_propensity_xgboost.sql` | 4 | 6.54 | 3 | 0 | 44.94 |
-| `28_ann_exact_10k.sql` | 3 | 0.34 | 4 | 0 | 2.12 |
-| `29_ann_cagra_10k.sql` | 3 | 8.03 | 4 | 0 | 2.12 |
-| `30_audience_funnel.sql` | 4 | 8.15 | 12 | 0 | 44.92 |
+| `28_ann_exact_10k.sql` | 3 | 0.30 | 4 | 0 | 1.56 |
+| `29_ann_cagra_10k.sql` | 3 | 8.32 | 4 | 0 | 2.04 |
+| `30_audience_funnel.sql` | 4 | 4.87 | 12 | 0 | 55.03 |
 | `31_world_bridges.sql` | 4 | 8.15 | 15 | 0 | 54.46 |
 | `32_barbie_control_hot_wheels.sql` | 4 | 3.03 | 11 | 0 | 29.70 |
 | `33_barbie_control_nike.sql` | 4 | 3.02 | 11 | 0 | 29.68 |
@@ -308,5 +318,5 @@ produced it.
 Results that vary between runs: ForceAtlas2 coordinates, Leiden community
 numbers (the grouping itself repeated, in `31` as well), KMeans persona sizes, the lookalike
 count (19,124 to 19,126 across the four `30` runs, from distance ties that also move the `13`
-count by a few shoppers), logistic regression buyer counts (by up to 12), and ANN mean
+count by a few shoppers), logistic regression buyer counts (by up to 28), and ANN mean
 distances. The other statements returned identical rows in every run.

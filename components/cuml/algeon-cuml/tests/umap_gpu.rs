@@ -63,7 +63,7 @@ fn fit_and_transform_preserve_the_two_dimensional_embedding_shape() {
             repulsion_strength: 1.25,
             negative_sample_rate: 4,
             transform_queue_size: 3.0,
-            random_state: 7,
+            seed: 7,
             ..UmapParams::default()
         },
     )

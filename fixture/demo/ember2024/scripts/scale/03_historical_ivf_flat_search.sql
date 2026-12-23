@@ -31,7 +31,7 @@ FROM cuvs_ivf_flat(
     dataset => (SELECT id, vector FROM train_index ORDER BY id),
     queries => (SELECT id, vector FROM test_queries ORDER BY id),
     k => 10,
-    metric => 'l2_expanded',
+    metric => 'sqeuclidean',
     n_lists => 1024,
     n_probes => 32
 ) n

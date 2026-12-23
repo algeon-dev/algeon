@@ -47,10 +47,10 @@ Feature values must be `Float32` or `Float64`.
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
-| `n_components` | `integer` | yes | No default | minimum 1; maximum 2147483647 | Number of transformed pc_&lt;index&gt; columns. |
-| `n_iterations` | `integer` | no | `15` | minimum 1; maximum 4294967295 | Maximum number of eigensolver iterations. |
+| `max_iterations` | `integer` | no | `15` | minimum 1; maximum 4294967295 | Maximum number of eigensolver iterations. |
+| `n_components` | `integer` | yes | No default | minimum 1; maximum 2147483647 | Number of transformed pc_&lt;index&gt; columns. It decides the result columns, so it must be a literal. |
 | `solver` | `string` | no | `"cov_eig_dq"` | one of `"cov_eig_dq"`, `"cov_eig_jacobi"` | Covariance eigensolver used by the query-local fit. |
-| `tol` | `number` | no | `0` | minimum 0 | Finite nonnegative eigensolver tolerance. |
+| `tolerance` | `number` | no | `0` | minimum 0 | Finite nonnegative eigensolver tolerance. |
 
 ## Output
 

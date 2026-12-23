@@ -613,18 +613,6 @@ cudf_status_t cudf_filtered_join_probe_materialize_indices_ex(
   cudf_column_handle* out_indices,
   cudf_exec_options_t const* options);
 
-/// Return the exact row count for a left semi probe.
-cudf_status_t cudf_filtered_join_left_semi_join_size_ex(cudf_filtered_join_handle join,
-                                                        cudf_table_view_handle probe,
-                                                        size_t* out,
-                                                        cudf_exec_options_t const* options);
-
-/// Return the exact row count for a left anti probe.
-cudf_status_t cudf_filtered_join_left_anti_join_size_ex(cudf_filtered_join_handle join,
-                                                        cudf_table_view_handle probe,
-                                                        size_t* out,
-                                                        cudf_exec_options_t const* options);
-
 /// Probe a reusable filtered join for left semi gather indices.
 cudf_status_t cudf_filtered_join_left_semi_join_with_output_size_ex(
   cudf_filtered_join_handle join,

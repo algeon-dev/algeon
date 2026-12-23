@@ -8,7 +8,7 @@ WITH assignments AS (
       JOIN semantic_reviews_text r ON r.id = v.id
       WHERE r.category_l3 = 'Headphones & Earbuds'
       ORDER BY v.id),
-    n_clusters => 24, n_init => 5, max_iter => 100, tol => 0.0001)
+    n_clusters => 24, metric => 'sqeuclidean', n_init => 5, max_iterations => 100, tolerance => 0.0001)
 ), neighbors AS (
   SELECT query_id, neighbor_id / 32 AS neighbor_review, neighbor_id % 32 AS neighbor_cluster, distance
   FROM cuvs_brute_force_knn(
@@ -20,7 +20,7 @@ WITH assignments AS (
       JOIN semantic_reviews_text r ON r.id = v.id
       WHERE r.category_l3 = 'Headphones & Earbuds'
       ORDER BY v.id),
-    k => 64, metric => 'l2_expanded')
+    k => 64, metric => 'sqeuclidean')
 ), labeled AS (
   SELECT query_id, neighbor_review, neighbor_cluster, distance,
          MAX(CASE WHEN neighbor_review = query_id THEN neighbor_cluster END)

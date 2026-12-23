@@ -1106,6 +1106,7 @@ async fn unnest_matches_datafusion() {
             "SELECT k, unnest(ids) AS id FROM (SELECT k, array_agg(id) AS ids FROM {t} GROUP BY k) ORDER BY k, id",
             "SELECT id, x, unnest(ls) AS y FROM (SELECT id, ls, unnest(li) AS x FROM {t} WHERE id < 400) \
              ORDER BY id, x, y",
+            "SELECT unnest([3, NULL, 1]) AS x ORDER BY x",
         ])
         .await;
 
@@ -1124,7 +1125,7 @@ async fn unnest_matches_datafusion() {
             "SELECT unnest(a) FROM (SELECT array_agg(to_timestamp_seconds(id)) AS a FROM t)",
             "unnest of a list with type",
         ),
-        ("SELECT unnest([1, 2, 3])", "literal"),
+        ("SELECT unnest([1, 2, 3]) FROM t", "literal"),
     ] {
         let error = sessions.on_gpu(sql).await.unwrap_err();
         assert!(error.contains(subject), "{sql}: {error}");
@@ -1199,6 +1200,10 @@ async fn list_elements_and_lengths_match_datafusion() {
             "SELECT a.id, b.li[2] AS o FROM {t} a LEFT JOIN {t} b ON a.id = b.id + 5 ORDER BY a.id",
             "SELECT k, a[1] AS a, a[-1] AS b, cardinality(a) AS c \
              FROM (SELECT k, array_agg(id ORDER BY id) AS a FROM {t} GROUP BY k) ORDER BY k",
+            // List values in a row of literals, with no table to scan.
+            "SELECT 7 AS id, make_array(1.5, NULL, 2.5) AS a, ['x', 'yz'] AS b, CAST([1, 2] AS FLOAT[]) AS c",
+            "SELECT 1 AS id, [1, 2] AS a UNION ALL SELECT 2, [NULL] UNION ALL SELECT 3, NULL ORDER BY id",
+            "SELECT count(*) AS n FROM (SELECT [1, 2] AS a, 3 AS b)",
         ])
         .await;
 

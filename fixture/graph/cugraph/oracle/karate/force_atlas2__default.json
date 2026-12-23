@@ -10,7 +10,7 @@
       "gravity": 1.0,
       "jitter_tolerance": 1.0,
       "lin_log_mode": false,
-      "max_iter": 500,
+      "max_iterations": 500,
       "outbound_attraction_distribution": false,
       "overlap_scaling_ratio": 2.0,
       "prevent_overlapping": false,

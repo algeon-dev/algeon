@@ -39,8 +39,8 @@ use crate::{
     exec::{
         GpuDataFrame,
         dense_relation::{
-            DenseRelationInputs, ML_OPERATIONS, RelationColumns, matrix_bytes_for, pack_dense_relation_for,
-            relation_element_type_for, relation_input_for, require_null_free_relation,
+            DenseRelationInputs, ML_OPERATIONS, RelationColumns, locate_non_finite_input, matrix_bytes_for,
+            pack_dense_relation_for, relation_element_type_for, relation_input_for, require_null_free_relation,
         },
     },
     native_error::{cudf_unsupported_type_error, cuml_query_error},
@@ -141,20 +141,17 @@ pub(in crate::exec) fn execute_ml_algorithm(
     if relation_input_for(&ML_OPERATIONS, inputs, binding.input, node_id, "input")?.num_rows() == 0 {
         return empty_ml_output(context, ml);
     }
-    for binding in ml.spec.params.relation_bindings() {
-        require_null_free_relation(
-            &ML_OPERATIONS,
-            inputs,
-            node_id,
-            ml.spec.algorithm.as_str(),
-            RelationColumns {
-                role: ml.spec.params.relation_role(binding.input).as_str(),
-                input: binding.input,
-                row_id: &binding.row_id,
-                vector: &binding.features,
-                label: binding.label.as_deref(),
-            },
-        )?;
+    let relations = || {
+        ml.spec.params.relation_bindings().map(|binding| RelationColumns {
+            role: ml.spec.params.relation_role(binding.input).as_str(),
+            input: binding.input,
+            row_id: &binding.row_id,
+            vector: &binding.features,
+            label: binding.label.as_deref(),
+        })
+    };
+    for relation in relations() {
+        require_null_free_relation(&ML_OPERATIONS, inputs, node_id, ml.spec.algorithm.as_str(), relation)?;
     }
     let bytes = context.device_budget_bytes();
     let bytes = usize::try_from(bytes).map_err(|_| {
@@ -173,7 +170,7 @@ pub(in crate::exec) fn execute_ml_algorithm(
             .with_fact("node_id", node_id)
             .with_source(error)
     })?;
-    match &ml.spec.params {
+    let result = match &ml.spec.params {
         MlAlgorithmParams::Hdbscan(params) => execute_row_major_ml(
             context,
             plan,
@@ -210,7 +207,18 @@ pub(in crate::exec) fn execute_ml_algorithm(
         MlAlgorithmParams::ForestPredict(params) => {
             execute_forest_predict(context, plan, node_id, inputs, &resources, params)
         },
-    }
+    };
+    result.map_err(|error| {
+        locate_non_finite_input(
+            &ML_OPERATIONS,
+            resources.runtime(),
+            inputs,
+            node_id,
+            ml.spec.algorithm.as_str(),
+            relations(),
+            error,
+        )
+    })
 }
 
 fn execute_tsvd_ml(
@@ -227,7 +235,7 @@ fn execute_tsvd_ml(
     let n_components = params.n_components;
     let solver = params.solver;
     let tolerance = params.tolerance;
-    let n_iterations = params.n_iterations;
+    let max_iterations = params.max_iterations;
     let input = relation_input_for(&ML_OPERATIONS, inputs, binding.input, node_id, "input")?;
     let rows = input.num_rows();
     if rows < 2 {
@@ -300,7 +308,7 @@ fn execute_tsvd_ml(
         let mut params = TsvdParams::new(n_components);
         params.solver = solver;
         params.tolerance = tolerance;
-        params.iterations = n_iterations;
+        params.iterations = max_iterations;
         let (_model, output) = TsvdModel::fit_transform(resources, &mut matrix, params)
             .map_err(|error| cuml_query_error(NATIVE, "failed to fit and transform cuML TSVD", error))?;
         context.check_cancellation(NATIVE)?;
@@ -430,13 +438,13 @@ fn execute_logistic_regression(
     let fit_params = LogisticRegressionParams {
         penalty_l1: params.penalty_l1,
         penalty_l2: params.penalty_l2,
-        max_iter: params.max_iter,
-        linesearch_max_iter: params.linesearch_max_iter,
+        max_iterations: params.max_iterations,
+        linesearch_max_iterations: params.linesearch_max_iterations,
         lbfgs_memory: params.lbfgs_memory,
         fit_intercept: params.fit_intercept,
         penalty_normalized: params.penalty_normalized,
-        grad_tol: params.grad_tol,
-        change_tol: params.change_tol,
+        tolerance: params.tolerance,
+        change_tolerance: params.change_tolerance,
         fail_on_nonconvergence: params.fail_on_nonconvergence,
     };
     let (observation, execution_id, parent) = stage_context_from_execution(context);
@@ -462,7 +470,7 @@ fn execute_logistic_regression(
     let model = match fit {
         Ok(result) => {
             let loss = if result.0.n_classes() == 2 { "qn_logistic" } else { "qn_softmax" };
-            let convergence = if result.1.converged { "converged" } else { "max_iter" };
+            let convergence = if result.1.converged { "converged" } else { "max_iterations" };
             guard.finish_with_strategy_label(format!("{loss}:{convergence}"), None, None);
             result.0
         },
@@ -1007,7 +1015,7 @@ fn execute_row_major_ml(
                         MlUmapInit::Spectral => UmapInit::Spectral,
                         MlUmapInit::Random => UmapInit::Random,
                     },
-                    random_state: p.random_state,
+                    seed: p.seed,
                     ..UmapParams::default()
                 };
                 let matrix = OwnedFloat32Matrix::from_packed(resources, packed)

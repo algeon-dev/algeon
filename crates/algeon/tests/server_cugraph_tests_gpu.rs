@@ -137,8 +137,7 @@ async fn cugraph_dsl_metadata_and_dry_run_work_over_flight_sql_view() {
         client.execute(sql, None).await.unwrap().try_decode_schema().unwrap();
     }
 
-    // A parameter can filter the relation of a graph function, but the
-    // function reads its options before parameters are bound.
+    // A parameter filters the relation of a graph function.
     let sql = "SELECT * FROM cugraph_bfs(edges => (SELECT src, dst, weight FROM target_edges WHERE src >= $1), source_vertex => 0)";
     let mut prepared = client.prepare(sql.to_string(), None).await.unwrap();
     let parameters = RecordBatch::try_from_iter([("src", Arc::new(Int64Array::from(vec![0])) as ArrayRef)]).unwrap();
@@ -150,11 +149,6 @@ async fn cugraph_dsl_metadata_and_dry_run_work_over_flight_sql_view() {
     let rows = |batches: &[RecordBatch]| batches.iter().map(RecordBatch::num_rows).sum::<usize>();
     assert_eq!(rows(&bound), rows(&literal));
     assert!(rows(&bound) > 0);
-    let option = "SELECT * FROM cugraph_bfs(edges => (SELECT src, dst, weight FROM target_edges), source_vertex => $1)";
-    let FlightError::Tonic(status) = client.prepare(option.to_string(), None).await.map(drop).unwrap_err() else {
-        panic!("a planning failure is a gRPC status");
-    };
-    assert!(status.message().contains("source_vertex or source_vertices must be a literal"), "{status:?}");
 
     execute_batches(
         &mut client,

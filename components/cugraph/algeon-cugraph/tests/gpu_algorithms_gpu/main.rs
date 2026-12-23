@@ -1362,7 +1362,7 @@ fn force_atlas2_accepts_i64_vertices_and_f32_helpers() {
     let mass_values_view = mass_values.view().expect("mass_values_view");
 
     let params = ForceAtlas2Params {
-        max_iter: IterationCount::new(TEST_LAYOUT_SMOKE_ITERATIONS).expect("iter"),
+        max_iterations: IterationCount::new(TEST_LAYOUT_SMOKE_ITERATIONS).expect("iter"),
         ..Default::default()
     };
     let init_pos = InitialPositions { vertices: &pos_vertices_view, x: &x_view, y: &y_view };
@@ -1419,7 +1419,7 @@ fn force_atlas2_rejects_sparse_mass_helpers() {
     let sparse_mass_vertices_view = sparse_mass_vertices.view().expect("mass vertices view");
     let sparse_mass_values_view = sparse_mass_values.view().expect("mass values view");
 
-    let params = ForceAtlas2Params { max_iter: IterationCount::new(1).expect("iter"), ..Default::default() };
+    let params = ForceAtlas2Params { max_iterations: IterationCount::new(1).expect("iter"), ..Default::default() };
     let attrs = ForceAtlas2VertexAttrs {
         mass: Some((&sparse_mass_vertices_view, &sparse_mass_values_view)),
         ..Default::default()
@@ -2029,7 +2029,7 @@ fn pagerank_nonconvergence_is_typed_unless_allowed() {
     let dst_view = dst.view().expect("dst_view");
     let mut graph = GraphBuilder::new(&src_view, &dst_view).build::<Transposed>(&entered).expect("graph");
     let params = PageRankParams {
-        epsilon: NonNegativeF64::new(0.0).expect("zero epsilon"),
+        tolerance: NonNegativeF64::new(0.0).expect("zero tolerance"),
         max_iterations: IterationCount::new(1).expect("one iteration"),
         ..Default::default()
     };
@@ -2206,7 +2206,7 @@ fn eigenvector_nonconvergence_is_typed_and_permanent() {
     let dst_view = dst.view().expect("dst_view");
     let mut graph = GraphBuilder::new(&src_view, &dst_view).renumber().build::<Transposed>(&entered).expect("graph");
     let params = EigenvectorCentralityParams {
-        epsilon: NonNegativeF64::new(1e-20).unwrap(),
+        tolerance: NonNegativeF64::new(1e-20).unwrap(),
         max_iterations: IterationCount::new(1).unwrap(),
         ..EigenvectorCentralityParams::default()
     };
@@ -2220,7 +2220,7 @@ fn eigenvector_nonconvergence_is_typed_and_permanent() {
     assert_eq!(error.context_value("algorithm"), Some("eigenvector_centrality"));
     assert_eq!(error.context_value("iterations"), Some("1"));
     assert_eq!(error.context_value("max_iterations"), Some("1"));
-    assert_eq!(error.context_value("epsilon"), Some("0.00000000000000000001"));
+    assert_eq!(error.context_value("tolerance"), Some("0.00000000000000000001"));
 
     let allowed = EigenvectorCentralityParams { fail_on_nonconvergence: false, ..params };
     let result = graph.eigenvector_centrality(&entered, &allowed).expect("the last iterate is returned");
@@ -2254,7 +2254,7 @@ fn katz_nonconvergence_is_typed_and_names_alpha() {
     assert_eq!(error.context_value("algorithm"), Some("katz_centrality"));
     assert_eq!(error.context_value("iterations"), Some("50"));
     assert_eq!(error.context_value("max_iterations"), Some("50"));
-    assert_eq!(error.context_value("epsilon"), Some("0.000001"));
+    assert_eq!(error.context_value("tolerance"), Some("0.000001"));
     let remedy = error.context_value("remedy").expect("Katz non-convergence names its remedy");
     assert!(remedy.contains("alpha (currently 0.9)"), "{remedy}");
     assert!(remedy.contains("max_iterations"), "{remedy}");
@@ -2274,7 +2274,7 @@ fn hits_nonconvergence_is_typed_and_names_its_remedy() {
     let dst_view = dst.view().expect("dst_view");
     let mut graph = GraphBuilder::new(&src_view, &dst_view).renumber().build::<Transposed>(&entered).expect("graph");
     let params = HitsParams {
-        epsilon: NonNegativeF64::new(1e-20).unwrap(),
+        tolerance: NonNegativeF64::new(1e-20).unwrap(),
         max_iterations: IterationCount::new(1).unwrap(),
         ..HitsParams::default()
     };
@@ -2287,10 +2287,10 @@ fn hits_nonconvergence_is_typed_and_names_its_remedy() {
     assert_eq!(error.context_value("algorithm"), Some("hits"));
     assert_eq!(error.context_value("iterations"), Some("1"));
     assert_eq!(error.context_value("max_iterations"), Some("1"));
-    assert_eq!(error.context_value("epsilon"), Some("0.00000000000000000001"));
+    assert_eq!(error.context_value("tolerance"), Some("0.00000000000000000001"));
     assert_eq!(
         error.context_value("remedy"),
-        Some("raise max_iterations or epsilon, or set fail_on_nonconvergence to false to accept the last iterate")
+        Some("raise max_iterations or tolerance, or set fail_on_nonconvergence to false to accept the last iterate")
     );
 
     let allowed = HitsParams { fail_on_nonconvergence: false, ..params };

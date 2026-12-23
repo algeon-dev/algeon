@@ -19,7 +19,7 @@ use crate::{
 #[must_use]
 pub struct HitsParams {
     /// Convergence tolerance. Must be non-negative.
-    pub epsilon: NonNegativeF64,
+    pub tolerance: NonNegativeF64,
     /// Maximum number of iterations. Must be at least 1.
     pub max_iterations: IterationCount,
     /// Whether to normalize the resulting hub and authority scores.
@@ -35,7 +35,7 @@ pub struct HitsParams {
 impl Default for HitsParams {
     fn default() -> Self {
         Self {
-            epsilon: NonNegativeF64::new(1e-5).expect("literal is non-negative"),
+            tolerance: NonNegativeF64::new(1e-5).expect("literal is non-negative"),
             max_iterations: IterationCount::new(100).expect("literal is non-zero"),
             normalize: false,
             fail_on_nonconvergence: true,
@@ -92,7 +92,7 @@ pub(crate) fn hits<V: CugraphElement, W: CugraphElement>(
         let code = cugraph_hits_allow_nonconvergence(
             handle.handle_ptr(),
             graph_ptr,
-            params.epsilon.get(),
+            params.tolerance.get(),
             usize::from(params.max_iterations),
             initial_vertices_ptr,
             initial_values_ptr,
@@ -108,13 +108,13 @@ pub(crate) fn hits<V: CugraphElement, W: CugraphElement>(
     // SAFETY: on success, cuGraph returns ownership of `result` to the caller.
     let result = unsafe { HitsResult::from_raw(result, handle.device(), handle.runtime_bound_lease())? };
     if params.fail_on_nonconvergence && !result.converged()? {
-        // HITS stops once the hub-score change falls below the vertex count times epsilon.
+        // HITS stops once the hub-score change falls below the vertex count times tolerance.
         return Err(non_convergence_error(
             "hits",
             result.number_of_iterations(),
             params.max_iterations,
-            params.epsilon,
-            "raise max_iterations or epsilon",
+            params.tolerance,
+            "raise max_iterations or tolerance",
         ));
     }
     Ok(result)

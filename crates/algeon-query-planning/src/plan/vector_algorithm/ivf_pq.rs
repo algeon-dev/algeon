@@ -1,6 +1,6 @@
 use super::{
     common::{VectorDistanceMetric, VectorRelationBinding},
-    definition::CuvsOperation,
+    definition::{CuvsOperation, default_ivf_probes},
 };
 
 /// PQ codebook training scope.
@@ -19,7 +19,7 @@ pub struct VectorIvfPqParams {
     pub dataset: VectorRelationBinding,
     /// Dense query rows matched against the dataset.
     pub queries: VectorRelationBinding,
-    /// Number of neighbors returned per query row.
+    /// Neighbors requested per query row; a smaller dataset caps the search at its row count.
     pub k: usize,
     /// Distance or similarity used to rank neighbors.
     pub metric: VectorDistanceMetric,
@@ -64,7 +64,7 @@ impl VectorIvfPqParams {
             k,
             metric,
             n_lists,
-            n_probes: int("n_probes"),
+            n_probes: default_ivf_probes(u64::from(n_lists)) as u32,
             kmeans_n_iters: int("kmeans_n_iters"),
             kmeans_trainset_fraction: descriptor
                 .option("kmeans_trainset_fraction")

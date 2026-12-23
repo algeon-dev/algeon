@@ -573,7 +573,7 @@ fn wide_window_batch() -> RecordBatch {
                 None,
                 Some("gamma"),
                 Some(""),
-                Some("epsilon"),
+                Some("tolerance"),
                 None,
                 Some("eta"),
                 Some("theta"),

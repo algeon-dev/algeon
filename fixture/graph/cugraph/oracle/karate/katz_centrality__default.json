@@ -6,8 +6,8 @@
     "params": {
       "alpha": 0.01,
       "beta": 1.0,
-      "epsilon": 1e-6,
-      "max_iterations": 1000
+      "max_iterations": 1000,
+      "tolerance": 1e-6
     },
     "seed": null,
     "versions": {

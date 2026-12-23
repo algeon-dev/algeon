@@ -82,6 +82,10 @@ impl NormalizedNativeInput<'_> {
 pub(in crate::native) enum NormalizedNativeLiteralSource<'a> {
     /// DataFusion placeholder one-row, zero-column input.
     PlaceholderRow(&'a PlaceholderRowExec),
+    /// Literals over the placeholder row, at least one of them a list. A list
+    /// has no native scalar form, so the row is one batch rather than a
+    /// projection.
+    ListLiteralRow(&'a ProjectionExec),
     /// DataFusion typed empty input.
     Empty(&'a EmptyExec),
     /// DataFusion memory source, including SQL `VALUES`.
@@ -92,6 +96,7 @@ impl NormalizedNativeLiteralSource<'_> {
     fn shape(&self) -> CandidateShape {
         match self {
             Self::PlaceholderRow(_) => CandidateShape::leaf("PlaceholderRowExec"),
+            Self::ListLiteralRow(_) => unary_shape("ProjectionExec", CandidateShape::leaf("PlaceholderRowExec")),
             Self::Empty(_) => CandidateShape::leaf("EmptyExec"),
             Self::Memory(_) => CandidateShape::leaf("MemorySource"),
         }

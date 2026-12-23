@@ -230,7 +230,7 @@ fn dblp_queries() -> Vec<(&'static str, String, bool)> {
                 "SELECT COUNT(*) AS vertices, SUM(x) AS sum_x, SUM(y) AS sum_y \
                  FROM {CUGRAPH_FORCE_ATLAS2_FUNCTION}(\
                  edges => (SELECT src, dst, weight FROM {DBLP_EDGE_TABLE}), duplicate_edges => 'last', \
-                 max_iter => 200, seed => 20260804, barnes_hut_optimize => true)"
+                 max_iterations => 200, seed => 20260804, barnes_hut_optimize => true)"
             ),
             true,
         ),
@@ -244,7 +244,7 @@ fn dblp_queries() -> Vec<(&'static str, String, bool)> {
                  SELECT vertex, x, y \
                  FROM {CUGRAPH_FORCE_ATLAS2_FUNCTION}(\
                  edges => (SELECT src, dst, weight FROM {DBLP_EDGE_TABLE}), duplicate_edges => 'last', \
-                 max_iter => 200, seed => 20260804, barnes_hut_optimize => true) \
+                 max_iterations => 200, seed => 20260804, barnes_hut_optimize => true) \
                  ) \
                  SELECT p.vertex, p.pagerank_value, l.x, l.y \
                  FROM layout l JOIN pagerank p ON p.vertex = l.vertex \

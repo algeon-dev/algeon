@@ -22,7 +22,8 @@ Register `input_vectors` before running this query.
 SELECT id, cluster_id
 FROM cuvs_kmeans(
   input => (SELECT id, d0, d1 FROM input_vectors),
-  n_clusters => 8
+  n_clusters => 8,
+  metric => 'sqeuclidean'
 )
 ORDER BY row_ordinal;
 ```
@@ -41,8 +42,8 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 
 | Element type | Valid metrics |
 | --- | --- |
-| `Float32` | `l2_expanded`, `l2_sqrt_expanded` |
-| `Float64` | `l2_expanded`, `l2_sqrt_expanded` |
+| `Float32` | `sqeuclidean`, `euclidean` |
+| `Float64` | `sqeuclidean`, `euclidean` |
 
 ## Arguments and options
 
@@ -51,11 +52,11 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
 | `init` | `string` | no | `"kmeans++"` | one of `"kmeans++"`, `"random"` | Centroid initialization strategy for this fitted model. |
-| `max_iter` | `integer` | no | `100` | minimum 1; maximum 2147483647 | Maximum fitting iterations for this invocation. |
-| `metric` | `string` | no | `"l2_expanded"` | one of `"l2_expanded"`, `"l2_sqrt_expanded"` | L2 distance form used while fitting and assigning the current input relation. |
+| `max_iterations` | `integer` | no | `100` | minimum 1; maximum 2147483647 | Maximum fitting iterations for this invocation. |
+| `metric` | `string` | yes | No default | one of `"sqeuclidean"`, `"euclidean"` | Distance form used while fitting and assigning the current input relation. |
 | `n_clusters` | `integer` | yes | No default | minimum 1; maximum 2147483647 | Number of clusters to fit. |
 | `n_init` | `integer` | no | `1` | minimum 1; maximum 2147483647 | Number of initialization attempts performed within this call. |
-| `tol` | `number` | no | `0.0001` | minimum 0 | Non-negative convergence tolerance used by the fitted model. |
+| `tolerance` | `number` | no | `0.0001` | minimum 0 | Non-negative convergence tolerance used by the fitted model. |
 
 ## Output
 

@@ -41,8 +41,8 @@ pub(super) fn similarity_params(spec: &GraphAlgorithmSpec) -> SimilarityParams {
 
 pub(super) fn hits_params(params: &GraphHitsParams) -> Result<HitsParams> {
     Ok(HitsParams {
-        epsilon: NonNegativeF64::new(params.epsilon)
-            .map_err(map_cugraph_error("query_engine.graph_algorithm.hits_params", "invalid cuGraph HITS epsilon"))?,
+        tolerance: NonNegativeF64::new(params.tolerance)
+            .map_err(map_cugraph_error("query_engine.graph_algorithm.hits_params", "invalid cuGraph HITS tolerance"))?,
         max_iterations: IterationCount::new(params.max_iterations).map_err(map_cugraph_error(
             "query_engine.graph_algorithm.hits_params",
             "invalid cuGraph HITS max_iterations",
@@ -77,9 +77,9 @@ pub(super) fn katz_centrality_params(params: &GraphKatzCentralityParams) -> Resu
             "query_engine.graph_algorithm.katz_centrality_params",
             "invalid cuGraph Katz centrality beta",
         ))?,
-        epsilon: NonNegativeF64::new(params.epsilon).map_err(map_cugraph_error(
+        tolerance: NonNegativeF64::new(params.tolerance).map_err(map_cugraph_error(
             "query_engine.graph_algorithm.katz_centrality_params",
-            "invalid cuGraph Katz centrality epsilon",
+            "invalid cuGraph Katz centrality tolerance",
         ))?,
         max_iterations: IterationCount::new(params.max_iterations).map_err(map_cugraph_error(
             "query_engine.graph_algorithm.katz_centrality_params",
@@ -94,9 +94,9 @@ pub(super) fn eigenvector_centrality_params(
     params: &GraphEigenvectorCentralityParams,
 ) -> Result<EigenvectorCentralityParams> {
     Ok(EigenvectorCentralityParams {
-        epsilon: NonNegativeF64::new(params.epsilon).map_err(map_cugraph_error(
+        tolerance: NonNegativeF64::new(params.tolerance).map_err(map_cugraph_error(
             "query_engine.graph_algorithm.eigenvector_centrality_params",
-            "invalid cuGraph eigenvector centrality epsilon",
+            "invalid cuGraph eigenvector centrality tolerance",
         ))?,
         max_iterations: IterationCount::new(params.max_iterations).map_err(map_cugraph_error(
             "query_engine.graph_algorithm.eigenvector_centrality_params",
@@ -113,9 +113,9 @@ pub(super) fn pagerank_params(params: &GraphPageRankParams) -> Result<PageRankPa
             "query_engine.graph_algorithm.pagerank_params",
             "invalid cuGraph PageRank alpha",
         ))?,
-        epsilon: NonNegativeF64::new(params.epsilon).map_err(map_cugraph_error(
+        tolerance: NonNegativeF64::new(params.tolerance).map_err(map_cugraph_error(
             "query_engine.graph_algorithm.pagerank_params",
-            "invalid cuGraph PageRank epsilon",
+            "invalid cuGraph PageRank tolerance",
         ))?,
         max_iterations: IterationCount::new(params.max_iterations).map_err(map_cugraph_error(
             "query_engine.graph_algorithm.pagerank_params",
@@ -132,9 +132,9 @@ pub(super) fn personalized_pagerank_params(params: &GraphPageRankParams) -> Resu
             "query_engine.graph_algorithm.personalized_pagerank_params",
             "invalid cuGraph personalized PageRank alpha",
         ))?,
-        epsilon: NonNegativeF64::new(params.epsilon).map_err(map_cugraph_error(
+        tolerance: NonNegativeF64::new(params.tolerance).map_err(map_cugraph_error(
             "query_engine.graph_algorithm.personalized_pagerank_params",
-            "invalid cuGraph personalized PageRank epsilon",
+            "invalid cuGraph personalized PageRank tolerance",
         ))?,
         max_iterations: IterationCount::new(params.max_iterations).map_err(map_cugraph_error(
             "query_engine.graph_algorithm.personalized_pagerank_params",
@@ -232,26 +232,26 @@ pub(super) fn spectral_clustering_params(params: &GraphSpectralClusteringParams)
         n_clusters: ClusterCount::new(params.n_clusters as usize)
             .map_err(map_cugraph_error(OPERATION, "invalid cuGraph spectral clustering n_clusters"))?,
         n_eigenvectors,
-        evs_tolerance: HalfOpenUnitF64::new(params.evs_tolerance)
-            .map_err(map_cugraph_error(OPERATION, "invalid cuGraph spectral clustering evs_tolerance"))?,
+        tolerance: HalfOpenUnitF64::new(params.tolerance)
+            .map_err(map_cugraph_error(OPERATION, "invalid cuGraph spectral clustering tolerance"))?,
         do_expensive_check: false,
     })
 }
 
 pub(super) fn force_atlas2_params(params: &GraphForceAtlas2Params) -> Result<ForceAtlas2Params> {
-    if params.max_iter > i32::MAX as u32 {
+    if params.max_iterations > i32::MAX as u32 {
         return Err(QueryError::new(
             QueryErrorCode::InvalidPlan,
             "query_engine.graph_algorithm.force_atlas2_params",
-            "cuGraph ForceAtlas2 max_iter must fit the libcugraph int32 iteration count",
+            "cuGraph ForceAtlas2 max_iterations must fit the libcugraph int32 iteration count",
         )
-        .with_fact("max_iter", params.max_iter)
+        .with_fact("max_iterations", params.max_iterations)
         .with_fact("max_supported", i32::MAX));
     }
     Ok(ForceAtlas2Params {
-        max_iter: IterationCount::new(params.max_iter).map_err(map_cugraph_error(
+        max_iterations: IterationCount::new(params.max_iterations).map_err(map_cugraph_error(
             "query_engine.graph_algorithm.force_atlas2_params",
-            "invalid cuGraph ForceAtlas2 max_iter",
+            "invalid cuGraph ForceAtlas2 max_iterations",
         ))?,
         outbound_attraction_distribution: params.outbound_attraction_distribution,
         lin_log_mode: params.lin_log_mode,
@@ -377,7 +377,7 @@ mod tests {
         let at_bounds = GraphSpectralClusteringParams {
             n_clusters: 2,
             n_eigenvectors: i32::MAX as u32,
-            evs_tolerance: 0.0,
+            tolerance: 0.0,
             ..Default::default()
         };
         assert!(spectral_clustering_params(&at_bounds).is_ok());
@@ -386,7 +386,7 @@ mod tests {
             GraphSpectralClusteringParams { n_clusters: 1, ..Default::default() },
             GraphSpectralClusteringParams { n_clusters: i32::MAX as u32 + 1, ..Default::default() },
             GraphSpectralClusteringParams { n_eigenvectors: 0, ..Default::default() },
-            GraphSpectralClusteringParams { evs_tolerance: 1.0, ..Default::default() },
+            GraphSpectralClusteringParams { tolerance: 1.0, ..Default::default() },
         ];
         for params in rejected {
             assert!(spectral_clustering_params(&params).is_err(), "{params:?}");

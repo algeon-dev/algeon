@@ -71,7 +71,7 @@ fn test_force_atlas2_refinement_with_initial_positions() {
 
     // First pass: 50 iterations, random initial positions
     let params1 = ForceAtlas2Params {
-        max_iter: IterationCount::new(TEST_LAYOUT_SETTLE_ITERATIONS).unwrap(),
+        max_iterations: IterationCount::new(TEST_LAYOUT_SETTLE_ITERATIONS).unwrap(),
         ..Default::default()
     };
     let result1 = graph.force_atlas2(&entered, &mut rng, &params1).expect("fa2 pass 1");
@@ -87,7 +87,7 @@ fn test_force_atlas2_refinement_with_initial_positions() {
     let y1_view = y1_scores.as_f32().expect("f32 y");
     let init_pos = InitialPositions { vertices: vids1_view, x: x1_view, y: y1_view };
     let params2 = ForceAtlas2Params {
-        max_iter: IterationCount::new(TEST_LAYOUT_SMOKE_ITERATIONS).unwrap(),
+        max_iterations: IterationCount::new(TEST_LAYOUT_SMOKE_ITERATIONS).unwrap(),
         ..Default::default()
     };
     let result2 = graph.force_atlas2_with(&entered, &mut rng, &params2, None, Some(&init_pos)).expect("fa2 pass 2");
@@ -131,7 +131,7 @@ fn test_force_atlas2_with_weights() {
         .expect("graph");
 
     let params = ForceAtlas2Params {
-        max_iter: IterationCount::new(TEST_LAYOUT_SETTLE_ITERATIONS).unwrap(),
+        max_iterations: IterationCount::new(TEST_LAYOUT_SETTLE_ITERATIONS).unwrap(),
         edge_weight_influence: NonNegativeF64::new(1.0).unwrap(),
         ..Default::default()
     };
@@ -164,7 +164,7 @@ fn test_force_atlas2_barnes_hut_mode() {
         .expect("graph");
 
     let params = ForceAtlas2Params {
-        max_iter: IterationCount::new(TEST_LAYOUT_SETTLE_ITERATIONS).unwrap(),
+        max_iterations: IterationCount::new(TEST_LAYOUT_SETTLE_ITERATIONS).unwrap(),
         barnes_hut_optimize: true,
         barnes_hut_theta: ClosedUnitF64::new(0.5).unwrap(),
         ..Default::default()
@@ -343,7 +343,7 @@ fn test_force_atlas2_lin_log_and_strong_gravity() {
         .expect("graph");
 
     let params = ForceAtlas2Params {
-        max_iter: IterationCount::new(30).unwrap(),
+        max_iterations: IterationCount::new(30).unwrap(),
         lin_log_mode: true,
         strong_gravity_mode: true,
         gravity: NonNegativeF64::new(2.0).unwrap(),

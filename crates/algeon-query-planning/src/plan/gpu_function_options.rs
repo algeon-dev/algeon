@@ -168,6 +168,32 @@ impl GpuOptionKind {
             _ => None,
         }
     }
+
+    /// States the accepted values in a form that completes "option 'x' must be ...".
+    pub fn accepted_values(self) -> String {
+        match self {
+            Self::RelationBinding => "a relation binding object".to_string(),
+            Self::Integer { minimum, maximum, .. } => format!("an integer from {minimum} to {maximum}"),
+            Self::NonnegativeNumber { .. } => "a finite number of at least 0".to_string(),
+            Self::PositiveNumber { .. } => "a finite number above 0".to_string(),
+            Self::UnitInterval { .. } => "a number from 0 to 1".to_string(),
+            Self::Fraction { .. } => "a number above 0 and at most 1".to_string(),
+            Self::Boolean { .. } => "true or false".to_string(),
+            Self::Enum { values, .. } => quoted_alternatives(values),
+            Self::Text { max_chars } => format!("a non-empty string of at most {max_chars} characters"),
+        }
+    }
+}
+
+/// Lists the accepted words of an enumerated option as `'a'`, `'a' or 'b'`, or
+/// `one of 'a', 'b', 'c'`.
+pub fn quoted_alternatives(values: &[&str]) -> String {
+    let quoted = values.iter().map(|value| format!("'{value}'")).collect::<Vec<_>>();
+    match quoted.as_slice() {
+        [first, second] => format!("{first} or {second}"),
+        [only] => only.clone(),
+        _ => format!("one of {}", quoted.join(", ")),
+    }
 }
 
 /// One declared option of a GPU table function: its JSON key, whether a call
@@ -184,6 +210,41 @@ pub struct GpuOptionDefinition {
     pub kind: GpuOptionKind,
     /// User-facing semantics projected through the unified GPU descriptor.
     pub description: &'static str,
+}
+
+impl GpuOptionDefinition {
+    /// Checks a supplied value against the declared kind and bounds. The error
+    /// states the accepted values and leaves out the supplied one.
+    ///
+    /// A relation binding only has to be an object here, because its shape
+    /// depends on the function family.
+    pub fn validate_value(&self, family: &str, value: &Value) -> Result<(), GpuOptionValidationError> {
+        let number_where =
+            |accepts: fn(f64) -> bool| value.as_f64().is_some_and(|value| value.is_finite() && accepts(value));
+        let accepted = match self.kind {
+            GpuOptionKind::RelationBinding => value.is_object(),
+            GpuOptionKind::Integer { minimum, maximum, .. } => {
+                value.as_u64().is_some_and(|value| (minimum..=maximum).contains(&value))
+            },
+            GpuOptionKind::NonnegativeNumber { .. } => number_where(|value| value >= 0.0),
+            GpuOptionKind::PositiveNumber { .. } => number_where(|value| value > 0.0),
+            GpuOptionKind::UnitInterval { .. } => number_where(|value| (0.0..=1.0).contains(&value)),
+            GpuOptionKind::Fraction { .. } => number_where(|value| value > 0.0 && value <= 1.0),
+            GpuOptionKind::Boolean { .. } => value.is_boolean(),
+            GpuOptionKind::Enum { values, .. } => value.as_str().is_some_and(|value| values.contains(&value)),
+            GpuOptionKind::Text { max_chars } => {
+                value.as_str().is_some_and(|value| !value.is_empty() && value.chars().count() <= max_chars)
+            },
+        };
+        if accepted {
+            return Ok(());
+        }
+        Err(GpuOptionValidationError::new(
+            "missing_or_invalid_option",
+            format!("{family} option '{}' must be {}", self.name, self.kind.accepted_values()),
+        )
+        .for_argument(self.name))
+    }
 }
 
 /// One documented output field in a GPU relational result.
@@ -416,7 +477,11 @@ pub(crate) fn canonicalize_options(
             if option.required {
                 return Err(GpuOptionValidationError::new(
                     "missing_or_invalid_option",
-                    format!("{family} option '{}' is required", option.name),
+                    format!(
+                        "{family} option '{}' is required and must be {}",
+                        option.name,
+                        option.kind.accepted_values()
+                    ),
                 )
                 .for_argument(option.name));
             }
@@ -433,65 +498,13 @@ pub(crate) fn canonicalize_options(
             object.insert(option.name.to_string(), default);
             continue;
         };
-        validate_option_value(option, value, family, &validate_relation)
-            .map_err(|error| error.for_argument(option.name))?;
+        if matches!(option.kind, GpuOptionKind::RelationBinding) {
+            validate_relation(option, value).map_err(|error| error.for_argument(option.name))?;
+        } else {
+            option.validate_value(family, value)?;
+        }
     }
     Ok(object)
-}
-
-pub(crate) fn validate_option_value(
-    option: &GpuOptionDefinition,
-    value: &Value,
-    family: &str,
-    validate_relation: &impl Fn(&GpuOptionDefinition, &Value) -> Result<(), GpuOptionValidationError>,
-) -> Result<(), GpuOptionValidationError> {
-    let invalid = || {
-        GpuOptionValidationError::new("missing_or_invalid_option", format!("invalid {family} option '{}'", option.name))
-    };
-    match option.kind {
-        GpuOptionKind::RelationBinding => validate_relation(option, value)?,
-        GpuOptionKind::Integer { minimum, maximum, .. } => {
-            if value.as_u64().filter(|value| *value >= minimum && *value <= maximum).is_none() {
-                return Err(invalid());
-            }
-        },
-        GpuOptionKind::NonnegativeNumber { .. } => {
-            if value.as_f64().filter(|value| value.is_finite() && *value >= 0.0).is_none() {
-                return Err(invalid());
-            }
-        },
-        GpuOptionKind::PositiveNumber { .. } => {
-            if value.as_f64().filter(|value| value.is_finite() && *value > 0.0).is_none() {
-                return Err(invalid());
-            }
-        },
-        GpuOptionKind::UnitInterval { .. } => {
-            if value.as_f64().filter(|value| value.is_finite() && (0.0..=1.0).contains(value)).is_none() {
-                return Err(invalid());
-            }
-        },
-        GpuOptionKind::Fraction { .. } => {
-            if value.as_f64().filter(|value| value.is_finite() && *value > 0.0 && *value <= 1.0).is_none() {
-                return Err(invalid());
-            }
-        },
-        GpuOptionKind::Boolean { .. } => {
-            if !value.is_boolean() {
-                return Err(invalid());
-            }
-        },
-        GpuOptionKind::Enum { values, .. } => {
-            if value.as_str().is_none_or(|value| !values.contains(&value)) {
-                return Err(invalid());
-            }
-        },
-        GpuOptionKind::Text { max_chars } => {
-            if value.as_str().is_none_or(|value| value.is_empty() || value.chars().count() > max_chars) {
-                return Err(invalid());
-            }
-        },
-    }
-    Ok(())
 }
 
 /// Binding from one native relation to a dense vector matrix.

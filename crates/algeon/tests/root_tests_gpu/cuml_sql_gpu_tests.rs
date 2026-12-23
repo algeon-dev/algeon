@@ -628,7 +628,7 @@ async fn relational_composition_and_cuvs_share_one_admission() {
         SELECT neighbor_id FROM cuvs_brute_force_knn(
             dataset => (SELECT id, d0, d1, d2 FROM t),
             queries => (SELECT id, d0, d1, d2 FROM t WHERE id = 0),
-            k => 1, metric => 'l2_expanded'))
+            k => 1, metric => 'sqeuclidean'))
         SELECT c.id, c.pc_0 FROM components c JOIN neighbors n ON c.id = n.neighbor_id
         WHERE c.id >= 0 ORDER BY c.id";
     let physical = plan(&ctx, sql).await;
@@ -740,7 +740,7 @@ async fn forest_predict_sql_scores_named_columns_in_any_order() {
     close(backend, ctx);
 }
 
-/// A fit that stops at `max_iter` fails with the option that accepts it.
+/// A fit that stops at `max_iterations` fails with the option that accepts it.
 async fn logistic_sql_nonconvergence_fails_unless_allowed() {
     let (backend, ctx) = context();
     let relation = "SELECT id, d0, d1, d2 FROM t";
@@ -748,7 +748,7 @@ async fn logistic_sql_nonconvergence_fails_unless_allowed() {
         format!(
             "SELECT prediction FROM cuml_logistic_regression(\
              training => (SELECT id, d0, d1, d2, CAST(id >= 4 AS INT) AS label FROM t), \
-             predict => ({relation}), max_iter => 1{option})"
+             predict => ({relation}), max_iterations => 1{option})"
         )
     };
     let error = collect(plan(&ctx, &call("")).await, ctx.task_ctx()).await.unwrap_err();

@@ -2664,7 +2664,7 @@ async fn force_atlas2_count_and_coordinate_sums_execute_natively() {
             &ctx,
             "SELECT COUNT(*) AS vertices, SUM(x) AS sum_x, SUM(y) AS sum_y \
              FROM cugraph_force_atlas2(\
-               edges => (SELECT src, dst, weight FROM citation_edges), max_iter => 20, seed => 7,\
+               edges => (SELECT src, dst, weight FROM citation_edges), max_iterations => 20, seed => 7,\
                barnes_hut_optimize => true)",
         )
         .await;

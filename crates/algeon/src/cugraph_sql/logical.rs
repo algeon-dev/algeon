@@ -7,19 +7,19 @@ use datafusion::{
 };
 use serde_json::{Map, Value};
 
-#[cfg(feature = "cugraph")]
-use super::CugraphAlgoExec;
 use super::{
     CugraphAlgorithm, CugraphAlgorithmParams, CugraphAlgorithmSpec, CugraphBfsOutputMode, CugraphBfsSource,
-    CugraphForceAtlas2InitialPositionsTable, CugraphForceAtlas2VertexAttributesTable, CugraphGraphEdgePredicateTable,
-    CugraphGraphPredicateTable, CugraphSqlConfig,
+    CugraphBfsSourceVertex, CugraphForceAtlas2InitialPositionsTable, CugraphForceAtlas2VertexAttributesTable,
+    CugraphGraphEdgePredicateTable, CugraphGraphPredicateTable, CugraphSqlConfig,
     definitions::{CugraphArgumentKind, CugraphRelationColumnDefinition, arguments_for_algorithm},
-    error::invalid_option,
     options, plan,
     planning::{validate_edge_source_schema, validate_predicate_source_schema},
     result_schema_for_params, result_schema_for_vertex_domain,
 };
-use crate::error::{ClientDetail, Error, ErrorCode, Result};
+use crate::{
+    error::{ClientDetail, Error, ErrorCode, Result},
+    gpu_functions::GpuFunctionInvocation,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CugraphRelationRole {
@@ -69,18 +69,15 @@ impl CugraphLogicalNode {
         algorithm: CugraphAlgorithm,
         inputs: Vec<LogicalPlan>,
         roles: Vec<CugraphRelationRole>,
-        values: Map<String, Value>,
-        source: Option<CugraphBfsSource>,
+        mut values: Map<String, Value>,
         config: &CugraphSqlConfig,
+        invocation: GpuFunctionInvocation,
     ) -> DataFusionResult<Self> {
-        let spec = validated_spec(algorithm, &inputs, &roles, &values, source, config)?;
+        let source = options::take_source(algorithm, &mut values)?;
+        let spec = call_spec(algorithm, &inputs, &roles, &values, source, &[], config)?;
         let schema = Arc::new(DFSchema::try_from(spec.output_schema.as_ref().clone())?);
         let binding_key = serde_json::to_string(&values).expect("cuGraph named values are JSON serializable");
-        #[cfg(feature = "cugraph")]
-        let gpu_result_input_name = CugraphAlgoExec::next_gpu_result_input_name();
-        #[cfg(not(feature = "cugraph"))]
-        let gpu_result_input_name = String::new();
-        Ok(Self { spec, inputs, roles, binding_key, gpu_result_input_name, schema })
+        Ok(Self { spec, inputs, roles, binding_key, gpu_result_input_name: invocation.result_input_name(), schema })
     }
 
     pub fn spec(&self) -> &CugraphAlgorithmSpec {
@@ -103,24 +100,50 @@ impl CugraphLogicalNode {
     }
 }
 
-fn validated_spec(
+/// The result schema of a call whose options in `unbound` are parameters;
+/// `values` has the literal ones.
+pub(super) fn unbound_call_schema(
+    algorithm: CugraphAlgorithm,
+    inputs: &[LogicalPlan],
+    roles: &[CugraphRelationRole],
+    mut values: Map<String, Value>,
+    unbound: &[&'static str],
+    config: &CugraphSqlConfig,
+) -> DataFusionResult<DFSchemaRef> {
+    let mut source = options::take_source(algorithm, &mut values)?;
+    if source.is_none() && options::SOURCE_OPTIONS.iter().any(|option| unbound.contains(option)) {
+        // The bound source must have the vertex type of the edges, so a source
+        // of that type gives the result schema of the bound call.
+        let string_vertices = inputs.first().is_some_and(|edges| {
+            edges.schema().field_with_unqualified_name("src").is_ok_and(|field| field.data_type().is_string())
+        });
+        source = Some(CugraphBfsSource::Scalar(if string_vertices {
+            CugraphBfsSourceVertex::Utf8(String::new())
+        } else {
+            CugraphBfsSourceVertex::Int64(0)
+        }));
+    }
+    let spec = call_spec(algorithm, inputs, roles, &values, source, unbound, config)?;
+    Ok(Arc::new(DFSchema::try_from(spec.output_schema.as_ref().clone())?))
+}
+
+/// The specification of a call. Rules that relate two options are left out
+/// while `unbound` names options without a value; binding them checks the call
+/// again.
+fn call_spec(
     algorithm: CugraphAlgorithm,
     inputs: &[LogicalPlan],
     roles: &[CugraphRelationRole],
     values: &Map<String, Value>,
     source: Option<CugraphBfsSource>,
+    unbound: &[&'static str],
     config: &CugraphSqlConfig,
 ) -> Result<CugraphAlgorithmSpec> {
     if roles.first() != Some(&CugraphRelationRole::Edges) || roles.len() != inputs.len() {
         return Err(plan("cuGraph logical relation roles must begin with edges and match the child count"));
     }
-    if algorithm == CugraphAlgorithm::Bfs {
-        let selector_count = usize::from(source.is_some()) + usize::from(roles.contains(&CugraphRelationRole::Sources));
-        if selector_count != 1 {
-            return Err(invalid_option(
-                "cugraph_bfs requires exactly one of source_vertex, source_vertices, or sources",
-            ));
-        }
+    if algorithm == CugraphAlgorithm::Bfs && source.is_some() == roles.contains(&CugraphRelationRole::Sources) {
+        return Err(options::exactly_one_source());
     }
     validate_contract_column_uniqueness(algorithm, inputs, roles)?;
     let (mut graph_options, mut params) = options::default_options(algorithm, config, source)?;
@@ -129,6 +152,9 @@ fn validated_spec(
     let has_weight = weight_policy.consumes_weight() && edge_schema.field_with_unqualified_name("weight").is_ok();
     let has_edge_id = edge_schema.field_with_unqualified_name("edge_id").is_ok();
     options::apply_options(algorithm, values, &mut graph_options, &mut params)?;
+    if unbound.is_empty() {
+        options::validate_option_combinations(algorithm, &params)?;
+    }
     apply_relation_roles(roles, inputs, &mut params, has_edge_id)?;
     options::validate_graph_directedness(algorithm, &graph_options)
         .map_err(|error| error.with_fact("argument", "directed"))?;
@@ -139,8 +165,10 @@ fn validated_spec(
         ))
         .with_fact("relation_role", CugraphRelationRole::Edges.as_str()));
     }
-    options::validate_duplicate_edges(algorithm, &graph_options, has_weight, has_edge_id)
-        .map_err(|error| error.with_fact("argument", "duplicate_edges"))?;
+    if unbound.is_empty() {
+        options::validate_duplicate_edges(algorithm, &graph_options, has_weight, has_edge_id)
+            .map_err(|error| error.with_fact("argument", "duplicate_edges"))?;
+    }
     let mut spec = CugraphAlgorithmSpec {
         algorithm,
         has_weight,

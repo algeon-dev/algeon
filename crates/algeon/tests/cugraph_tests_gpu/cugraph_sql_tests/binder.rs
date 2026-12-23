@@ -44,7 +44,7 @@ async fn cugraph_named_binder_applies_scalar_values() {
         .sql(
             "SELECT * FROM cugraph_pagerank(\
              edges => (SELECT src, dst, weight FROM edges),\
-             alpha => 0.9, epsilon => 0.0001, max_iterations => 7)",
+             alpha => 0.9, tolerance => 0.0001, max_iterations => 7)",
         )
         .await
         .unwrap();
@@ -63,7 +63,7 @@ async fn cugraph_named_binder_is_order_independent() {
         .create_logical_plan(
             "SELECT * FROM cugraph_pagerank(\
              edges => (SELECT src, dst, weight FROM edges),\
-             alpha => 0.9, epsilon => 0.0001, max_iterations => 7)",
+             alpha => 0.9, tolerance => 0.0001, max_iterations => 7)",
         )
         .await
         .unwrap();
@@ -71,7 +71,7 @@ async fn cugraph_named_binder_is_order_independent() {
         .state()
         .create_logical_plan(
             "SELECT * FROM cugraph_pagerank(\
-             max_iterations => 7, epsilon => 0.0001,\
+             max_iterations => 7, tolerance => 0.0001,\
              edges => (SELECT src, dst, weight FROM edges), alpha => 0.9)",
         )
         .await

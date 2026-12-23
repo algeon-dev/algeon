@@ -36,14 +36,14 @@ unsafe extern "C" {
 pub struct LogisticRegressionParams {
     pub penalty_l1: f64,
     pub penalty_l2: f64,
-    pub max_iter: usize,
-    pub linesearch_max_iter: usize,
+    pub max_iterations: usize,
+    pub linesearch_max_iterations: usize,
     pub lbfgs_memory: usize,
     pub fit_intercept: bool,
     pub penalty_normalized: bool,
-    pub grad_tol: f64,
-    pub change_tol: f64,
-    /// Whether a fit that reaches `max_iter` fails with
+    pub tolerance: f64,
+    pub change_tolerance: f64,
+    /// Whether a fit that reaches `max_iterations` fails with
     /// [`ErrorCode::NonConvergence`]. When false, the model holds the last
     /// iterate and [`LogisticRegressionFit::converged`] is false.
     pub fail_on_nonconvergence: bool,
@@ -54,13 +54,13 @@ impl Default for LogisticRegressionParams {
         Self {
             penalty_l1: 0.0,
             penalty_l2: 0.0,
-            max_iter: 1000,
-            linesearch_max_iter: 50,
+            max_iterations: 1000,
+            linesearch_max_iterations: 50,
             lbfgs_memory: 5,
             fit_intercept: true,
             penalty_normalized: true,
-            grad_tol: 1e-4,
-            change_tol: 1e-5,
+            tolerance: 1e-4,
+            change_tolerance: 1e-5,
             fail_on_nonconvergence: true,
         }
     }
@@ -72,17 +72,17 @@ impl LogisticRegressionParams {
             || self.penalty_l1 < 0.0
             || !self.penalty_l2.is_finite()
             || self.penalty_l2 < 0.0
-            || self.max_iter == 0
-            || self.linesearch_max_iter == 0
+            || self.max_iterations == 0
+            || self.linesearch_max_iterations == 0
             || self.lbfgs_memory == 0
-            || !self.grad_tol.is_finite()
-            || self.grad_tol < 0.0
-            || !self.change_tol.is_finite()
-            || self.change_tol < 0.0
+            || !self.tolerance.is_finite()
+            || self.tolerance < 0.0
+            || !self.change_tolerance.is_finite()
+            || self.change_tolerance < 0.0
         {
             return Err(invalid_input(op, "QN logistic regression parameters are invalid"));
         }
-        for value in [self.max_iter, self.linesearch_max_iter, self.lbfgs_memory] {
+        for value in [self.max_iterations, self.linesearch_max_iterations, self.lbfgs_memory] {
             i32::try_from(value).map_err(|_| {
                 error(ErrorCode::SizeOverflow, FailurePhase::Preflight, op, "QN integer parameter exceeds i32")
             })?;
@@ -95,7 +95,7 @@ impl LogisticRegressionParams {
 pub struct LogisticRegressionFit {
     pub objective: f64,
     pub iterations: usize,
-    /// Whether the solver stopped before `max_iter`. libcuml returns the
+    /// Whether the solver stopped before `max_iterations`. libcuml returns the
     /// iteration count but not the stop reason, so a fit that meets a
     /// tolerance in its last allowed iteration counts as not converged.
     pub converged: bool,
@@ -120,10 +120,10 @@ fn non_convergence_error(op: &'static str, params: LogisticRegressionParams, fit
     )
     .with_detail("algorithm", "logistic_regression")
     .with_detail("iterations", fit.iterations)
-    .with_detail("max_iterations", params.max_iter)
+    .with_detail("max_iterations", params.max_iterations)
     .with_detail(
         "remedy",
-        "scale the features, raise max_iter, or raise grad_tol or change_tol, or set fail_on_nonconvergence to false \
+        "scale the features, raise max_iterations, or raise tolerance or change_tolerance, or set fail_on_nonconvergence to false \
          to accept the last iterate",
     )
 }
@@ -204,13 +204,13 @@ impl LogisticRegressionModel {
                         loss,
                         params_copy.penalty_l1,
                         params_copy.penalty_l2,
-                        params_copy.max_iter as i32,
-                        params_copy.linesearch_max_iter as i32,
+                        params_copy.max_iterations as i32,
+                        params_copy.linesearch_max_iterations as i32,
                         params_copy.lbfgs_memory as i32,
                         i32::from(params_copy.fit_intercept),
                         i32::from(params_copy.penalty_normalized),
-                        params_copy.grad_tol,
-                        params_copy.change_tol,
+                        params_copy.tolerance,
+                        params_copy.change_tolerance,
                         &mut objective,
                         &mut iterations,
                     )
@@ -219,7 +219,7 @@ impl LogisticRegressionModel {
             )
         })?;
         coefficients.validate_finite(OP)?;
-        if !objective.is_finite() || iterations < 0 || iterations as usize > params.max_iter {
+        if !objective.is_finite() || iterations < 0 || iterations as usize > params.max_iterations {
             return Err(error(
                 ErrorCode::InvariantViolation,
                 FailurePhase::OutputValidation,
@@ -230,7 +230,7 @@ impl LogisticRegressionModel {
         let fit = LogisticRegressionFit {
             objective,
             iterations: iterations as usize,
-            converged: (iterations as usize) < params.max_iter,
+            converged: (iterations as usize) < params.max_iterations,
         };
         if params.fail_on_nonconvergence && !fit.converged {
             return Err(non_convergence_error(OP, params, fit));

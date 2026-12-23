@@ -145,22 +145,6 @@ cudf_status_t cudf_filtered_join_probe_materialize_indices_ex(
   return filtered_join_probe_materialize_indices_impl(handle, out_indices, options);
 }
 
-cudf_status_t cudf_filtered_join_left_semi_join_size_ex(cudf_filtered_join_handle join,
-                                                        cudf_table_view_handle probe,
-                                                        size_t* out,
-                                                        cudf_exec_options_t const* options)
-{
-  return filtered_join_size_impl(join, probe, out, options, filtered_join_probe_kind::semi);
-}
-
-cudf_status_t cudf_filtered_join_left_anti_join_size_ex(cudf_filtered_join_handle join,
-                                                        cudf_table_view_handle probe,
-                                                        size_t* out,
-                                                        cudf_exec_options_t const* options)
-{
-  return filtered_join_size_impl(join, probe, out, options, filtered_join_probe_kind::anti);
-}
-
 cudf_status_t cudf_filtered_join_left_semi_join_with_output_size_ex(
   cudf_filtered_join_handle join,
   cudf_table_view_handle probe,

@@ -30,7 +30,7 @@ FROM cuvs_cagra(
     dataset => (SELECT id, vector FROM train_index ORDER BY id),
     queries => (SELECT id, vector FROM test_queries ORDER BY id),
     k => 10,
-    metric => 'l2_expanded',
+    metric => 'sqeuclidean',
     graph_degree => 32,
     intermediate_graph_degree => 64
 ) n

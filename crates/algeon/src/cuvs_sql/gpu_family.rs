@@ -302,14 +302,14 @@ fn examples(operation: CuvsOperation) -> Value {
     let options = match operation {
         CuvsOperation::BruteForceKnn => json!({
             "k": 8,
-            "metric":"l2_expanded"
+            "metric":"sqeuclidean"
         }),
-        CuvsOperation::IvfFlat => json!({ "k": 8, "metric": "l2_expanded", "n_lists": 16, "n_probes": 16 }),
-        CuvsOperation::IvfPq => json!({ "k": 8, "metric": "l2_expanded", "n_lists": 16, "n_probes": 16, "pq_dim": 2 }),
+        CuvsOperation::IvfFlat => json!({ "k": 8, "metric": "sqeuclidean", "n_lists": 16, "n_probes": 16 }),
+        CuvsOperation::IvfPq => json!({ "k": 8, "metric": "sqeuclidean", "n_lists": 16, "n_probes": 16, "pq_dim": 2 }),
         CuvsOperation::Cagra => {
-            json!({ "k": 8, "metric": "l2_expanded", "graph_degree": 32, "intermediate_graph_degree": 64 })
+            json!({ "k": 8, "metric": "sqeuclidean", "graph_degree": 32, "intermediate_graph_degree": 64 })
         },
-        CuvsOperation::PairwiseDistance => json!({ "metric": "l2_expanded" }),
+        CuvsOperation::PairwiseDistance => json!({ "metric": "sqeuclidean" }),
         CuvsOperation::TopK => json!({ "k": 1, "select": "max" }),
         CuvsOperation::KMeans => json!({
             "n_clusters": 8

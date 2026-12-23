@@ -18,7 +18,7 @@ This example uses the [EMBER2024 demo dataset](../../guides/datasets/ember2024.m
 ### Where do the challenge histograms sit in a two-dimensional UMAP view?
 
 This query fits UMAP to all 3,225 Win32 challenge files using their 512-element
-normalized histograms, with `n_neighbors = 30` and `random_state = 42`. The SQL
+normalized histograms, with `n_neighbors = 30` and `seed = 42`. The SQL
 joins labels, weeks, SHA-256 values, and family names after the projection.
 These fields support later inspection. They are not UMAP input columns.
 
@@ -40,7 +40,7 @@ FROM cuml_umap(
     ),
     n_components => 2,
     n_neighbors => 30,
-    random_state => 42
+    seed => 42
 ) u
 JOIN ember_research_vectors_challenge v ON v.id = u.id AND v.split = 'challenge'
 JOIN ember_metadata_challenge m ON m.id = v.id

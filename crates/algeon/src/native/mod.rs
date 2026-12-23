@@ -427,6 +427,7 @@ fn unsupported_column_for_input(input: &NormalizedNativeInput<'_>) -> Option<Uns
         NormalizedNativeInput::LiteralSource(source) => {
             let schema = match source {
                 normalize::NormalizedNativeLiteralSource::PlaceholderRow(source) => source.schema(),
+                normalize::NormalizedNativeLiteralSource::ListLiteralRow(source) => source.schema(),
                 normalize::NormalizedNativeLiteralSource::Empty(source) => source.schema(),
                 normalize::NormalizedNativeLiteralSource::Memory(source) => source.schema(),
             };

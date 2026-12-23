@@ -1,0 +1,271 @@
+//! Logical node of one GPU table-function call, before and after its statement
+//! parameters are bound.
+//!
+//! A call with only literal options becomes its family's validated node at
+//! planning. A call with `$1` in an option becomes a [`ParameterizedCall`],
+//! which exposes the option expressions to DataFusion. Binding the parameters
+//! rebuilds the node from the literal values, and that build runs the same
+//! validation as a call written with literals.
+
+use std::{
+    any::Any,
+    cmp::Ordering,
+    fmt,
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
+
+use arrow::datatypes::{DataType, Field};
+use datafusion::{
+    common::{DFSchemaRef, DataFusionError, Result as DataFusionResult, tree_node::TreeNode},
+    logical_expr::{Expr, InvariantLevel, LogicalPlan, SortExpr, UserDefinedLogicalNode, expr::Placeholder},
+};
+
+use super::{GpuFunctionInvocation, input_ordering_expressions, input_orderings_with_expressions};
+use crate::error::Error;
+
+/// The planned relation arguments of one call.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
+pub(crate) struct CallRelations {
+    pub(crate) inputs: Vec<LogicalPlan>,
+    /// Top-level `ORDER BY` of each input; empty for a family that does not
+    /// read its inputs in order.
+    pub(crate) input_orderings: Vec<Vec<SortExpr>>,
+}
+
+/// One supplied value option: its declared name and its expression.
+pub(crate) type CallOption = (&'static str, Expr);
+
+/// One SQL call site of a function family. Every plan copy of the call shares
+/// it, so all of them keep its invocation identity.
+pub(crate) trait GpuFunctionCallSite: fmt::Debug + Send + Sync {
+    fn function_name(&self) -> &'static str;
+
+    fn invocation(&self) -> GpuFunctionInvocation;
+
+    /// The family's rejection of the value supplied for `option`.
+    fn invalid_option(&self, option: &'static str, reason: &'static str, message: String) -> Error;
+
+    /// Whether planning needs the value of `option` to derive the result
+    /// columns, so a value bound later comes too late.
+    fn shapes_result(&self, option: &str) -> bool;
+
+    /// The type a client should bind for `option`; `None` when several types
+    /// are accepted and the relations do not decide between them.
+    fn parameter_type(&self, option: &str, inputs: &[LogicalPlan]) -> Option<DataType>;
+
+    /// The validated node of a call whose options are all literals.
+    fn bind(
+        &self,
+        relations: CallRelations,
+        options: &[CallOption],
+    ) -> DataFusionResult<Arc<dyn UserDefinedLogicalNode>>;
+
+    /// Checks the relations and the literal options of a call that also takes
+    /// `parameters`, and derives its result schema from them. Rules that relate
+    /// two options wait for the bound values.
+    fn unbound_schema(
+        &self,
+        relations: &CallRelations,
+        literals: &[CallOption],
+        parameters: &[&'static str],
+    ) -> DataFusionResult<DFSchemaRef>;
+}
+
+/// Plans the call: the family's node, or a [`ParameterizedCall`] when an
+/// option contains a statement parameter.
+pub(crate) fn plan_gpu_function_call(
+    site: Arc<dyn GpuFunctionCallSite>,
+    relations: CallRelations,
+    mut options: Vec<CallOption>,
+) -> DataFusionResult<Arc<dyn UserDefinedLogicalNode>> {
+    let mut literals = Vec::with_capacity(options.len());
+    let mut parameters = Vec::new();
+    for (name, expression) in &mut options {
+        if !has_parameter(expression) {
+            literals.push((*name, expression.clone()));
+            continue;
+        }
+        if site.shapes_result(name) {
+            return Err(site
+                .invalid_option(
+                    name,
+                    "option_requires_literal",
+                    format!(
+                        "{} reads '{name}' when the statement is planned, so it cannot be a parameter; write its value \
+                         in the SQL",
+                        site.function_name()
+                    ),
+                )
+                .into());
+        }
+        if !becomes_literal(expression) {
+            return Err(site
+                .invalid_option(
+                    name,
+                    "value_argument_not_literal",
+                    format!(
+                        "{} option '{name}' must be a literal, a parameter, or a CAST of one",
+                        site.function_name()
+                    ),
+                )
+                .into());
+        }
+        parameters.push(*name);
+        *expression = with_parameter_type(expression.clone(), site.parameter_type(name, &relations.inputs))?;
+    }
+    if parameters.is_empty() {
+        return site.bind(relations, &options);
+    }
+    let schema = site.unbound_schema(&relations, &literals, &parameters)?;
+    Ok(Arc::new(ParameterizedCall { site, relations, options, parameters, schema }))
+}
+
+fn has_parameter(expression: &Expr) -> bool {
+    expression
+        .exists(|expression| Ok(matches!(expression, Expr::Placeholder(_))))
+        .expect("the search returns no error of its own")
+}
+
+/// Whether `expression` is a literal once its parameters are bound.
+fn becomes_literal(expression: &Expr) -> bool {
+    match expression {
+        Expr::Literal(..) | Expr::Placeholder(_) => true,
+        Expr::Negative(inner) => becomes_literal(inner),
+        Expr::Cast(cast) => becomes_literal(&cast.expr),
+        Expr::ScalarFunction(function) if function.name().eq_ignore_ascii_case("make_array") => {
+            function.args.iter().all(becomes_literal)
+        },
+        _ => false,
+    }
+}
+
+/// Declares `data_type` for the parameters that `expression` passes to the
+/// option unchanged. A parameter under a CAST accepts whatever the CAST does,
+/// and a type from `PREPARE` stays.
+fn with_parameter_type(expression: Expr, data_type: Option<DataType>) -> DataFusionResult<Expr> {
+    let Some(data_type) = data_type else {
+        return Ok(expression);
+    };
+    Ok(match expression {
+        Expr::Placeholder(Placeholder { id, field: None }) => {
+            let field = Arc::new(Field::new(&id, data_type, true));
+            Expr::Placeholder(Placeholder::new_with_field(id, Some(field)))
+        },
+        Expr::Negative(inner) => Expr::Negative(Box::new(with_parameter_type(*inner, Some(data_type))?)),
+        Expr::ScalarFunction(mut function) => {
+            let element = match data_type {
+                DataType::List(element) => Some(element.data_type().clone()),
+                _ => None,
+            };
+            function.args = function
+                .args
+                .into_iter()
+                .map(|argument| with_parameter_type(argument, element.clone()))
+                .collect::<DataFusionResult<_>>()?;
+            Expr::ScalarFunction(function)
+        },
+        other => other,
+    })
+}
+
+/// Rejects a call that reaches physical planning with unbound parameters.
+pub(crate) fn require_bound_call(node: &dyn UserDefinedLogicalNode) -> DataFusionResult<()> {
+    let Some(call) = node.as_any().downcast_ref::<ParameterizedCall>() else {
+        return Ok(());
+    };
+    let name = call.parameters[0];
+    Err(call
+        .site
+        .invalid_option(
+            name,
+            "parameter_not_bound",
+            format!("{} option '{name}' is a parameter without a value; bind it first", call.site.function_name()),
+        )
+        .into())
+}
+
+/// A call with at least one statement parameter among its options.
+#[derive(Debug)]
+struct ParameterizedCall {
+    site: Arc<dyn GpuFunctionCallSite>,
+    relations: CallRelations,
+    options: Vec<CallOption>,
+    /// The names in `options` whose expressions contain a parameter.
+    parameters: Vec<&'static str>,
+    schema: DFSchemaRef,
+}
+
+impl ParameterizedCall {
+    fn identity(&self) -> (GpuFunctionInvocation, &CallRelations, &[CallOption]) {
+        (self.site.invocation(), &self.relations, &self.options)
+    }
+}
+
+impl UserDefinedLogicalNode for ParameterizedCall {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        "ParameterizedGpuFunctionCall"
+    }
+
+    fn inputs(&self) -> Vec<&LogicalPlan> {
+        self.relations.inputs.iter().collect()
+    }
+
+    fn schema(&self) -> &DFSchemaRef {
+        &self.schema
+    }
+
+    fn check_invariants(&self, _check: InvariantLevel) -> DataFusionResult<()> {
+        Ok(())
+    }
+
+    /// The input sort keys, then the option expressions.
+    fn expressions(&self) -> Vec<Expr> {
+        let mut expressions = input_ordering_expressions(&self.relations.input_orderings);
+        expressions.extend(self.options.iter().map(|(_, expression)| expression.clone()));
+        expressions
+    }
+
+    fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "{}: function={}, parameters=[{}]",
+            self.name(),
+            self.site.function_name(),
+            self.parameters.join(", ")
+        )
+    }
+
+    fn with_exprs_and_inputs(
+        &self,
+        mut exprs: Vec<Expr>,
+        inputs: Vec<LogicalPlan>,
+    ) -> DataFusionResult<Arc<dyn UserDefinedLogicalNode>> {
+        let values = exprs.split_off(exprs.len().saturating_sub(self.options.len()));
+        let input_orderings = input_orderings_with_expressions(&self.relations.input_orderings, exprs)
+            .filter(|_| values.len() == self.options.len())
+            .ok_or_else(|| {
+                DataFusionError::Internal(format!("{} received another number of expressions", self.name()))
+            })?;
+        // DataFusion wraps a replaced expression in an alias that keeps its
+        // former name.
+        let options = self.options.iter().zip(values).map(|((name, _), value)| (*name, value.unalias())).collect();
+        plan_gpu_function_call(Arc::clone(&self.site), CallRelations { inputs, input_orderings }, options)
+    }
+
+    fn dyn_hash(&self, mut state: &mut dyn Hasher) {
+        self.identity().hash(&mut state);
+    }
+
+    fn dyn_eq(&self, other: &dyn UserDefinedLogicalNode) -> bool {
+        other.as_any().downcast_ref::<Self>().is_some_and(|other| self.identity() == other.identity())
+    }
+
+    fn dyn_ord(&self, other: &dyn UserDefinedLogicalNode) -> Option<Ordering> {
+        self.identity().partial_cmp(&other.as_any().downcast_ref::<Self>()?.identity())
+    }
+}

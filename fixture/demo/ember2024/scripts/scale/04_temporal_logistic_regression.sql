@@ -18,7 +18,7 @@ FROM cuml_logistic_regression(
     WHERE m.file_type = 'Win32'
     ORDER BY v.id
   ),
-  max_iter => 1000,
+  max_iterations => 1000,
   penalty_l2 => 1.0
 ) p
 JOIN ember_metadata_test m ON m.id = p.id

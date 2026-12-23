@@ -8,14 +8,15 @@ use datafusion::{
     common::{DFSchema, DataFusionError, Result as DataFusionResult, TableReference},
     datasource::provider_as_source,
     execution::SessionState,
-    logical_expr::{FetchType, LogicalPlan, LogicalPlanBuilder, SkipType, SortExpr, planner::RelationPlannerContext},
-    sql::sqlparser::ast::{Expr as SqlExpr, TableAlias, TableFactor},
+    logical_expr::{FetchType, LogicalPlan, LogicalPlanBuilder, SkipType, planner::RelationPlannerContext},
+    sql::sqlparser::ast::{TableAlias, TableFactor},
 };
 use query_planning::plan::{DenseVectorBinding, GpuOptionDefinition, GpuOptionKind};
 use serde_json::{Map, Value, json};
 
 use super::{
-    GpuCallProblem, NamedArgumentDefinition, NamedArgumentKind, argument_of, bind_named_arguments,
+    CallOption, CallRelations, GpuCallProblem, NamedArgumentDefinition, NamedArgumentKind, RELATION_ARGUMENT,
+    argument_of, bind_named_arguments,
     dense_relation_errors::DenseRelationErrorContext,
     resolve_input_ordering,
     scalar_arguments::{scalar_json, scalar_literal},
@@ -169,10 +170,8 @@ pub(crate) struct DenseRelationFunction {
 
 /// A call's relation inputs and options, planned before its logical node.
 pub(crate) struct DenseRelationCall {
-    pub(crate) inputs: Vec<LogicalPlan>,
-    /// Top-level `ORDER BY` of each relation argument, in role order.
-    pub(crate) input_orderings: Vec<Vec<SortExpr>>,
-    pub(crate) options_json: String,
+    pub(crate) relations: CallRelations,
+    pub(crate) options: Vec<CallOption>,
     pub(crate) alias: Option<TableAlias>,
 }
 
@@ -262,15 +261,94 @@ impl DenseRelationFunction {
             })?);
             inputs.push(input);
         }
-        let mut values = Map::new();
+        let mut options = Vec::new();
         for option in self.options.iter().filter(|option| !matches!(option.kind, GpuOptionKind::RelationBinding)) {
             if let Some(expression) = arguments.take_value(option.name) {
-                values.insert(option.name.to_string(), self.literal_value(option.name, expression, context)?);
+                options.push((option.name, context.sql_expr_to_logical_expr(expression, &DFSchema::empty())?));
             }
         }
         debug_assert!(arguments.is_empty());
-        let options_json = self.options_json(&inputs, values)?;
-        Ok(DenseRelationCall { inputs, input_orderings, options_json, alias })
+        Ok(DenseRelationCall { relations: CallRelations { inputs, input_orderings }, options, alias })
+    }
+
+    /// The JSON values of literal option expressions.
+    pub(crate) fn literal_values(&self, options: &[CallOption]) -> Result<Map<String, Value>> {
+        options
+            .iter()
+            .map(|(name, expression)| {
+                let invalid = || {
+                    let accepted = self.option(name).map_or_else(String::new, |option| option.kind.accepted_values());
+                    self.invalid_option(
+                        name,
+                        "value_argument_not_literal",
+                        format!("{} option '{name}' must be a literal: {accepted}", self.errors.family),
+                    )
+                };
+                let value = scalar_json(&invalid, scalar_literal(&invalid, expression.clone())?)?;
+                Ok((name.to_string(), value))
+            })
+            .collect()
+    }
+
+    /// Checks each literal option of a call whose other options are
+    /// parameters. Rules that relate two options wait for the bound values.
+    pub(crate) fn validated_literal_values(&self, literals: &[CallOption]) -> Result<Map<String, Value>> {
+        let values = self.literal_values(literals)?;
+        for option in self.options {
+            if let Some(value) = values.get(option.name) {
+                option.validate_value(self.errors.family, value).map_err(|error| {
+                    self.errors.invalid_option(self.sql_function_name, error.code(), error.argument(), error.message())
+                })?;
+            }
+        }
+        Ok(values)
+    }
+
+    pub(crate) fn invalid_option(
+        &self,
+        option: &'static str,
+        reason: &'static str,
+        message: impl Into<String>,
+    ) -> Error {
+        self.errors.invalid_option(self.sql_function_name, reason, Some(option), message)
+    }
+
+    /// The type of a parameter that supplies `option`.
+    pub(crate) fn parameter_type(&self, option: &str) -> Option<DataType> {
+        Some(match self.option(option)?.kind {
+            GpuOptionKind::RelationBinding => return None,
+            GpuOptionKind::Integer { maximum, .. } => {
+                if i64::try_from(maximum).is_ok() {
+                    DataType::Int64
+                } else {
+                    DataType::UInt64
+                }
+            },
+            GpuOptionKind::NonnegativeNumber { .. }
+            | GpuOptionKind::PositiveNumber { .. }
+            | GpuOptionKind::UnitInterval { .. }
+            | GpuOptionKind::Fraction { .. } => DataType::Float64,
+            GpuOptionKind::Boolean { .. } => DataType::Boolean,
+            GpuOptionKind::Enum { .. } | GpuOptionKind::Text { .. } => DataType::Utf8,
+        })
+    }
+
+    /// The columns an integer option adds to the result: the supplied value or
+    /// the declared default.
+    pub(crate) fn column_count(&self, values: &Map<String, Value>, option: &'static str) -> Result<usize> {
+        let default = match self.option(option).map(|option| option.kind) {
+            Some(GpuOptionKind::Integer { default, .. }) => default,
+            _ => None,
+        };
+        values
+            .get(option)
+            .map_or(default, Value::as_u64)
+            .and_then(|count| usize::try_from(count).ok())
+            .ok_or_else(|| self.canonical_options(values).mismatch(option))
+    }
+
+    fn option(&self, name: &str) -> Option<&'static GpuOptionDefinition> {
+        self.options.iter().find(|option| option.name == name)
     }
 
     /// The options JSON of a call with `inputs` and the value options
@@ -422,24 +500,6 @@ impl DenseRelationFunction {
             json!({"id": "id", "vector": vector})
         })
     }
-
-    fn literal_value(
-        &self,
-        name: &'static str,
-        expression: SqlExpr,
-        context: &mut dyn RelationPlannerContext,
-    ) -> DataFusionResult<Value> {
-        let expression = context.sql_expr_to_logical_expr(expression, &DFSchema::empty())?;
-        let invalid = || {
-            self.invalid_call(
-                "value_argument_not_literal",
-                format!("{} argument '{name}' must be a scalar literal", self.errors.family),
-            )
-        };
-        scalar_literal(&invalid, expression)
-            .and_then(|value| scalar_json(&invalid, value))
-            .map_err(DataFusionError::from)
-    }
 }
 
 pub(crate) struct ResolvedSchemaOnlyInput {
@@ -478,12 +538,18 @@ pub(crate) fn dense_relation_argument_definitions(
     options: &[GpuOptionDefinition],
 ) -> Vec<NamedArgumentDefinition> {
     roles
-        .map(|name| NamedArgumentDefinition { name, kind: NamedArgumentKind::Relation, required: true })
+        .map(|name| NamedArgumentDefinition {
+            name,
+            kind: NamedArgumentKind::Relation,
+            required: true,
+            accepted_values: RELATION_ARGUMENT.to_string(),
+        })
         .chain(options.iter().filter_map(|option| {
             (!matches!(option.kind, GpuOptionKind::RelationBinding)).then_some(NamedArgumentDefinition {
                 name: option.name,
                 kind: NamedArgumentKind::Value,
                 required: option.required,
+                accepted_values: option.kind.accepted_values(),
             })
         }))
         .collect()

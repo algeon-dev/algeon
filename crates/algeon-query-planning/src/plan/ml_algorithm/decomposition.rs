@@ -42,7 +42,7 @@ pub struct MlTsvdParams {
     /// Finite nonnegative eigensolver convergence tolerance.
     pub tolerance: f64,
     /// Maximum eigensolver iteration count.
-    pub n_iterations: u32,
+    pub max_iterations: u32,
 }
 
 impl MlTsvdParams {
@@ -50,8 +50,8 @@ impl MlTsvdParams {
     ///
     /// The supplied binding and component count are retained without validation.
     pub fn new(input: MlRelationBinding, n_components: usize) -> Self {
-        let (solver, tolerance, n_iterations) = decomposition_defaults(CumlOperation::Tsvd.descriptor());
-        Self { input, n_components, solver, tolerance, n_iterations }
+        let (solver, tolerance, max_iterations) = decomposition_defaults(CumlOperation::Tsvd.descriptor());
+        Self { input, n_components, solver, tolerance, max_iterations }
     }
 }
 
@@ -62,9 +62,10 @@ fn decomposition_defaults(descriptor: &CumlOperationDescriptor) -> (MlDecomposit
         _ => panic!("canonical cuML solver default"),
     };
     let tolerance =
-        descriptor.option("tol").and_then(|option| option.kind.default_f64()).expect("cuML tolerance default");
-    let iterations =
-        descriptor.option("n_iterations").and_then(|option| option.kind.default_u64()).expect("cuML iteration default")
-            as u32;
+        descriptor.option("tolerance").and_then(|option| option.kind.default_f64()).expect("cuML tolerance default");
+    let iterations = descriptor
+        .option("max_iterations")
+        .and_then(|option| option.kind.default_u64())
+        .expect("cuML iteration default") as u32;
     (solver, tolerance, iterations)
 }

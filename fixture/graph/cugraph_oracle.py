@@ -164,13 +164,13 @@ def _allow_nonconvergence_dataframe(result):
 
 def _pagerank(cugraph_mod, graph, params: Dict[str, Any]) -> Dict[str, Any]:
     alpha = float(params.get("alpha", 0.85))
-    epsilon = float(params.get("epsilon", 1.0e-5))
+    tolerance = float(params.get("tolerance", 1.0e-5))
     max_iterations = int(params.get("max_iterations", 100))
     df = _allow_nonconvergence_dataframe(cugraph_mod.pagerank(
         graph,
         alpha=alpha,
         max_iter=max_iterations,
-        tol=epsilon,
+        tol=tolerance,
         fail_on_nonconvergence=False,
     )).sort_values("vertex").reset_index(drop=True)
     return {
@@ -183,7 +183,7 @@ def _personalized_pagerank(cugraph_mod, graph, params: Dict[str, Any]) -> Dict[s
     import cudf as cudf_mod
 
     alpha = float(params.get("alpha", 0.85))
-    epsilon = float(params.get("epsilon", 1.0e-5))
+    tolerance = float(params.get("tolerance", 1.0e-5))
     max_iterations = int(params.get("max_iterations", 100))
     personalization_vertices = params.get("personalization_vertices", [0])
     personalization_values = params.get("personalization_values", [1.0])
@@ -207,7 +207,7 @@ def _personalized_pagerank(cugraph_mod, graph, params: Dict[str, Any]) -> Dict[s
         graph,
         alpha=alpha,
         max_iter=max_iterations,
-        tol=epsilon,
+        tol=tolerance,
         personalization=personalization,
         fail_on_nonconvergence=False,
     )).sort_values("vertex").reset_index(drop=True)
@@ -266,10 +266,10 @@ def _eigenvector_centrality(cugraph_mod, graph, params: Dict[str, Any]) -> Dict[
     """Run cuGraph eigenvector centrality with deterministic key ordering.
 
     Mirrors ``query_engine::GraphEigenvectorCentralityParams`` defaults
-    (epsilon=1e-6, max_iterations=200) so the harness header round-trip
+    (tolerance=1e-6, max_iterations=200) so the harness header round-trip
     matches the parity spec exactly.
     """
-    tol = float(params.get("epsilon", 1.0e-6))
+    tol = float(params.get("tolerance", 1.0e-6))
     max_iter = int(params.get("max_iterations", 200))
     df = cugraph_mod.eigenvector_centrality(graph, max_iter=max_iter, tol=tol)
     # cuGraph's eigenvector centrality returns a "eigenvector_centrality"
@@ -296,12 +296,12 @@ def _katz_centrality(cugraph_mod, graph, params: Dict[str, Any]) -> Dict[str, An
     """Run cuGraph Katz centrality with deterministic key ordering.
 
     Mirrors ``query_engine::GraphKatzCentralityParams`` defaults
-    (alpha=0.01, beta=1.0, epsilon=1e-6, max_iterations=1000) so the
+    (alpha=0.01, beta=1.0, tolerance=1e-6, max_iterations=1000) so the
     header round-trip matches the parity spec exactly.
     """
     alpha = float(params.get("alpha", 0.01))
     beta = float(params.get("beta", 1.0))
-    tol = float(params.get("epsilon", 1.0e-6))
+    tol = float(params.get("tolerance", 1.0e-6))
     max_iter = int(params.get("max_iterations", 1000))
     df = cugraph_mod.katz_centrality(graph, alpha=alpha, beta=beta, tol=tol, max_iter=max_iter)
     value_col_candidates = [c for c in df.columns if c != "vertex"]
@@ -322,12 +322,12 @@ def _hits(cugraph_mod, graph, params: Dict[str, Any]) -> Dict[str, Any]:
     """Run cuGraph HITS with deterministic key ordering.
 
     Mirrors ``query_engine::GraphHitsParams`` defaults
-    (epsilon=1e-5, max_iterations=100, normalize=False) and normalizes
+    (tolerance=1e-5, max_iterations=100, normalize=False) and normalizes
     the result column names (``hubs`` / ``authorities`` ->
     ``hub_score`` / ``authority_score``) so the JSON shape matches the
     stable adapter schema.
     """
-    tol = float(params.get("epsilon", 1.0e-5))
+    tol = float(params.get("tolerance", 1.0e-5))
     max_iter = int(params.get("max_iterations", 100))
     normalize = bool(params.get("normalize", False))
     df = cugraph_mod.hits(graph, tol=tol, max_iter=max_iter, normalized=normalize)
@@ -622,7 +622,7 @@ def _spectral_modularity_maximization(cugraph_mod, graph, params: Dict[str, Any]
     # defaults.
     n_clusters = int(params.get("n_clusters", 2))
     n_eigenvectors = int(params.get("n_eigenvectors", 2))
-    evs_tolerance = float(params.get("evs_tolerance", 0.01))
+    evs_tolerance = float(params.get("tolerance", 0.01))
     random_state = int(params.get("seed", 0))
     df = cugraph_mod.spectralModularityMaximizationClustering(
         graph,
@@ -647,7 +647,7 @@ def _force_atlas2(cugraph_mod, graph, params: Dict[str, Any]) -> Dict[str, Any]:
     # libcugraph C API defaults.
     df = cugraph_mod.force_atlas2(
         graph,
-        max_iter=int(params.get("max_iter", 500)),
+        max_iter=int(params.get("max_iterations", 500)),
         outbound_attraction_distribution=bool(
             params.get("outbound_attraction_distribution", False)
         ),

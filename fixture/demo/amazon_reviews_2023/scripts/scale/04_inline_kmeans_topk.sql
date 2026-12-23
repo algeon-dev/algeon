@@ -41,7 +41,7 @@ clusters AS (
             FROM complaint_features
             ORDER BY id
         ),
-        n_clusters => 6,
+        n_clusters => 6, metric => 'sqeuclidean',
         n_init => 5
     )
 ),

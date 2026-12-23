@@ -524,7 +524,7 @@ pub(super) fn native_algorithm_params(
     match params {
         CugraphAlgorithmParams::PageRank(params) => GraphAlgorithmParams::PageRank(GraphPageRankParams {
             alpha: params.alpha,
-            epsilon: params.epsilon,
+            tolerance: params.tolerance,
             max_iterations: params.max_iterations,
             fail_on_nonconvergence: params.fail_on_nonconvergence,
         }),
@@ -533,7 +533,7 @@ pub(super) fn native_algorithm_params(
             GraphAlgorithmParams::PersonalizedPageRank(GraphPersonalizedPageRankParams {
                 pagerank: GraphPageRankParams {
                     alpha: params.pagerank.alpha,
-                    epsilon: params.pagerank.epsilon,
+                    tolerance: params.pagerank.tolerance,
                     max_iterations: params.pagerank.max_iterations,
                     fail_on_nonconvergence: params.pagerank.fail_on_nonconvergence,
                 },
@@ -554,7 +554,7 @@ pub(super) fn native_algorithm_params(
         }),
         CugraphAlgorithmParams::EigenvectorCentrality(params) => {
             GraphAlgorithmParams::EigenvectorCentrality(GraphEigenvectorCentralityParams {
-                epsilon: params.epsilon,
+                tolerance: params.tolerance,
                 max_iterations: params.max_iterations,
                 fail_on_nonconvergence: params.fail_on_nonconvergence,
             })
@@ -563,13 +563,13 @@ pub(super) fn native_algorithm_params(
             GraphAlgorithmParams::KatzCentrality(GraphKatzCentralityParams {
                 alpha: params.alpha,
                 beta: params.beta,
-                epsilon: params.epsilon,
+                tolerance: params.tolerance,
                 max_iterations: params.max_iterations,
                 fail_on_nonconvergence: params.fail_on_nonconvergence,
             })
         },
         CugraphAlgorithmParams::Hits(params) => GraphAlgorithmParams::Hits(GraphHitsParams {
-            epsilon: params.epsilon,
+            tolerance: params.tolerance,
             max_iterations: params.max_iterations,
             fail_on_nonconvergence: params.fail_on_nonconvergence,
             normalize: params.normalize,
@@ -638,7 +638,7 @@ pub(super) fn native_algorithm_params(
             GraphAlgorithmParams::SpectralModularityMaximization(GraphSpectralClusteringParams {
                 n_clusters: params.n_clusters,
                 n_eigenvectors: params.n_eigenvectors,
-                evs_tolerance: params.evs_tolerance,
+                tolerance: params.tolerance,
                 seed: params.seed,
             })
         },
@@ -662,7 +662,7 @@ pub(super) fn native_algorithm_params(
                 )
             });
             GraphAlgorithmParams::ForceAtlas2(GraphForceAtlas2Params {
-                max_iter: params.max_iter,
+                max_iterations: params.max_iterations,
                 outbound_attraction_distribution: params.outbound_attraction_distribution,
                 lin_log_mode: params.lin_log_mode,
                 prevent_overlapping: params.prevent_overlapping,

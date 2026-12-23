@@ -48,10 +48,10 @@ Feature values must be `Float32`.
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
 | `flip_signs_based_on_u` | `boolean` | no | `false` |  | Whether cuVS applies its U-based component-sign convention. |
-| `n_components` | `integer` | yes | No default | minimum 1; maximum 2147483647 | Number of principal-component columns emitted as pc_0 through pc_&lt;n_components - 1&gt;. |
-| `n_iterations` | `integer` | no | `15` | minimum 1; maximum 2147483647 | Maximum eigensolver iterations for this invocation. |
+| `max_iterations` | `integer` | no | `15` | minimum 1; maximum 2147483647 | Maximum eigensolver iterations for this invocation. |
+| `n_components` | `integer` | yes | No default | minimum 1; maximum 2147483647 | Number of principal-component columns emitted as pc_0 through pc_&lt;n_components - 1&gt;. It decides the result columns, so it must be a literal. |
 | `solver` | `string` | no | `"cov_eig_dq"` | one of `"cov_eig_dq"`, `"cov_eig_jacobi"` | Covariance eigensolver used for this fit-transform call. |
-| `tol` | `number` | no | `0` | minimum 0 | Non-negative eigensolver tolerance. |
+| `tolerance` | `number` | no | `0` | minimum 0 | Non-negative eigensolver tolerance. |
 | `whiten` | `boolean` | no | `false` |  | Whether the query-local transformed components are whitened. |
 
 ## Output

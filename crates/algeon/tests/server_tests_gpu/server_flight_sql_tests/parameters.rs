@@ -1,3 +1,6 @@
+#[cfg(feature = "cuvs")]
+use arrow::{array::ListArray, datatypes::Float32Type};
+
 use super::*;
 
 fn row(values: Vec<ArrayRef>) -> RecordBatch {
@@ -170,5 +173,102 @@ async fn metadata_queries_and_unknown_types_accept_parameters() {
     let info = untyped.execute().await.unwrap();
     assert_eq!(info.clone().try_decode_schema().unwrap().field(0).data_type(), &DataType::Int64);
     assert_eq!(fetch_ints(&mut client, info).await, [7]);
+    server.abort();
+}
+
+/// Each case prepares once and executes with two bindings, so a value that was
+/// read at `prepare` or kept from the first execution gives a wrong result.
+#[cfg(all(feature = "cugraph", feature = "cuml", feature = "cuvs"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gpu_function_options_accept_parameters() {
+    let (_dir, server, mut client) = strict_edges_server().await;
+
+    let mut bfs = client
+        .prepare(
+            "SELECT vertex FROM cugraph_bfs(edges => (SELECT src, dst FROM edges), source_vertex => $1) \
+             WHERE distance >= 0 ORDER BY vertex"
+                .to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bfs.parameter_schema().unwrap().field(0).data_type(), &DataType::Int64);
+    for (source, reached) in [(0, vec![0, 1, 2]), (1, vec![1, 2])] {
+        bfs.set_parameters(row(vec![int(source)])).unwrap();
+        let info = bfs.execute().await.unwrap();
+        assert_eq!(fetch_ints(&mut client, info).await, reached);
+    }
+
+    let mut tsvd = client
+        .prepare(
+            "SELECT COUNT(*) FROM cuml_tsvd(\
+                 input => (SELECT src AS id, CAST(src AS FLOAT) AS x, CAST(dst AS FLOAT) AS y FROM edges), \
+                 n_components => 1, tolerance => $1)"
+                .to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tsvd.parameter_schema().unwrap().field(0).data_type(), &DataType::Float64);
+    tsvd.set_parameters(row(vec![Arc::new(Float64Array::from(vec![1e-5]))])).unwrap();
+    let info = tsvd.execute().await.unwrap();
+    assert_eq!(fetch_ints(&mut client, info).await, [2]);
+    tsvd.set_parameters(row(vec![Arc::new(Float64Array::from(vec![-1.0]))])).unwrap();
+    let status = unwrap_flight_status(tsvd.execute().await.unwrap_err());
+    assert!(status.message().contains("'tolerance'"), "{status:?}");
+
+    let error = client
+        .prepare(
+            "SELECT * FROM cuvs_pca(\
+                 input => (SELECT src AS id, CAST(src AS FLOAT) AS x, CAST(dst AS FLOAT) AS y FROM edges), \
+                 n_components => $1)"
+                .to_string(),
+            None,
+        )
+        .await
+        .map(drop)
+        .unwrap_err();
+    let status = unwrap_flight_status(error);
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert!(status.message().contains("'n_components'"), "{status:?}");
+    server.abort();
+}
+
+#[cfg(feature = "cuvs")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_vector_is_a_parameter() {
+    let (_dir, server, mut client) = strict_edges_server().await;
+    let vector = |values: [f32; 2]| -> ArrayRef {
+        Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>([Some(values.map(Some))]))
+    };
+
+    // The edges are the points (0, 1) and (1, 2).
+    let mut knn = client
+        .prepare(
+            "SELECT neighbor_id FROM cuvs_brute_force_knn(\
+                 dataset => (SELECT src AS id, CAST(src AS FLOAT) AS x, CAST(dst AS FLOAT) AS y FROM edges), \
+                 queries => (SELECT 1 AS id, CAST($1 AS FLOAT[]) AS vector), \
+                 k => $2, metric => $3) ORDER BY rank"
+                .to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    let parameters = knn.parameter_schema().unwrap();
+    assert_eq!(parameters.field(1).data_type(), &DataType::Int64);
+    assert_eq!(parameters.field(2).data_type(), &DataType::Utf8);
+    for (query, k, metric, neighbors) in
+        [([0.0, 1.0], 1, "sqeuclidean", vec![0]), ([1.0, 2.0], 5, "euclidean", vec![1, 0])]
+    {
+        knn.set_parameters(row(vec![vector(query), int(k), text(metric)])).unwrap();
+        let info = knn.execute().await.unwrap();
+        assert_eq!(fetch_ints(&mut client, info).await, neighbors);
+    }
+    // The option check runs on the bound value and does not repeat it.
+    knn.set_parameters(row(vec![vector([0.0, 1.0]), int(1), text("secret-metric")])).unwrap();
+    let status = unwrap_flight_status(knn.execute().await.unwrap_err());
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert!(status.message().contains("'sqeuclidean'"), "{status:?}");
+    assert!(!status.message().contains("secret-metric"), "{status:?}");
     server.abort();
 }

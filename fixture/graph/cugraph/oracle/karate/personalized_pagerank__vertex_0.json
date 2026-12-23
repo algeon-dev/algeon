@@ -5,7 +5,6 @@
     "dataset_sha256": "4f0f2f55a69c5171ad36920a077f3e0c9cd1e8a5a3973e4fe39d6e929e3582ce",
     "params": {
       "alpha": 0.85,
-      "epsilon": 0.00001,
       "max_iterations": 100,
       "personalization_table": "ppr_seeds",
       "personalization_value_col": "value",
@@ -15,7 +14,8 @@
       "personalization_vertex_col": "vertex",
       "personalization_vertices": [
         0
-      ]
+      ],
+      "tolerance": 0.00001
     },
     "seed": null,
     "versions": {

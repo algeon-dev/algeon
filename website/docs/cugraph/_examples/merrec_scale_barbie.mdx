@@ -26,7 +26,7 @@ maps shoppers to `-(user_id + 1)` and keeps `brand_id` for brands, so
 `la.vertex > 0` selects only brands and excludes brand 0.
 
 All four PageRank calls use the default
-options (`alpha` 0.85, `epsilon` 1e-5, `max_iterations` 100), and each
+options (`alpha` 0.85, `tolerance` 1e-5, `max_iterations` 100), and each
 converged before the iteration limit.
 
 </details>

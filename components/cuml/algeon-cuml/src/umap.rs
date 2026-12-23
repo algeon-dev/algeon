@@ -27,7 +27,7 @@ pub struct UmapParams {
     pub negative_sample_rate: usize,
     pub transform_queue_size: f32,
     pub init: UmapInit,
-    pub random_state: u64,
+    pub seed: u64,
 }
 
 impl Default for UmapParams {
@@ -45,7 +45,7 @@ impl Default for UmapParams {
             negative_sample_rate: 5,
             transform_queue_size: 4.0,
             init: UmapInit::Spectral,
-            random_state: 0,
+            seed: 0,
         }
     }
 }
@@ -117,7 +117,7 @@ fn native_parameters(parameters: UmapParams) -> Result<NativeUmapParams> {
             UmapInit::Spectral => 1,
             UmapInit::Random => 0,
         },
-        random_state: parameters.random_state,
+        random_state: parameters.seed,
     })
 }
 

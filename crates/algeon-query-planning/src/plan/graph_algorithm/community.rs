@@ -95,7 +95,7 @@ pub struct GraphSpectralClusteringParams {
     /// Number of eigenvectors to use. Must be >= 1.
     pub n_eigenvectors: u32,
     /// Eigenvalue-solver tolerance. Must be in `[0, 1)`.
-    pub evs_tolerance: f64,
+    pub tolerance: f64,
     /// RNG seed. Default 0.
     ///
     /// The seed only fixes the random initialization (Lanczos start vector
@@ -109,6 +109,6 @@ pub struct GraphSpectralClusteringParams {
 impl Default for GraphSpectralClusteringParams {
     fn default() -> Self {
         // Matches cugraph::community::SpectralClusteringParams::default().
-        Self { n_clusters: 2, n_eigenvectors: 2, evs_tolerance: 0.01, seed: 0 }
+        Self { n_clusters: 2, n_eigenvectors: 2, tolerance: 0.01, seed: 0 }
     }
 }

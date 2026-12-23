@@ -262,7 +262,7 @@ def generate_sql():
                 "SELECT * FROM cuvs_brute_force_knn(\n"
                 f"  dataset => (SELECT * FROM product_corpus_{size}),\n"
                 f"  queries => (SELECT * FROM product_queries_{count}),\n"
-                "  k => 10, metric => 'l2_expanded') ORDER BY query_id, rank")
+                "  k => 10, metric => 'sqeuclidean') ORDER BY query_id, rank")
     for name, options in {
         "ivf_flat_p32": "cuvs_ivf_flat|n_lists => 1024, n_probes => 32",
         "ivf_flat_p128": "cuvs_ivf_flat|n_lists => 1024, n_probes => 128",
@@ -273,14 +273,14 @@ def generate_sql():
         queries[name] = (f"SELECT * FROM {function}(\n"
                          "  dataset => (SELECT * FROM product_corpus_1000000),\n"
                          "  queries => (SELECT * FROM product_queries_1000),\n"
-                         f"  k => 10, metric => 'l2_expanded', {options}) ORDER BY query_id, rank")
+                         f"  k => 10, metric => 'sqeuclidean', {options}) ORDER BY query_id, rank")
         queries[name + "_q10000"] = queries[name].replace("product_queries_1000)", "product_queries_10000)")
     queries["intent_search"] = """SELECT n.query_id, q.embedding_text AS request, n.rank,
        n.neighbor_id, p.title, p.category_l2, p.category_l3, p.brand, p.price,
        CAST(1 AS REAL) - n.distance / CAST(2 AS REAL) AS cosine_similarity
 FROM cuvs_brute_force_knn(
   dataset => (SELECT * FROM product_corpus_1000000),
-  queries => (SELECT * FROM intent_queries), k => 20, metric => 'l2_expanded') n
+  queries => (SELECT * FROM intent_queries), k => 20, metric => 'sqeuclidean') n
 JOIN semantic_products_text p ON p.id=n.neighbor_id
 JOIN semantic_intents_text q ON q.id=n.query_id
 ORDER BY n.query_id, n.rank"""
@@ -290,7 +290,7 @@ ORDER BY n.query_id, n.rank"""
 FROM cuvs_brute_force_knn(
   dataset => (SELECT * FROM budget_headphones),
   queries => (SELECT * FROM intent_queries WHERE id=0),
-  k => 10, metric => 'l2_expanded') n
+  k => 10, metric => 'sqeuclidean') n
 JOIN semantic_products_text p ON p.id=n.neighbor_id
 ORDER BY n.rank"""
     queries["catalog_candidates"] = """SELECT n.query_id, q.title AS source_title, q.brand AS source_brand,
@@ -299,7 +299,7 @@ ORDER BY n.rank"""
        CAST(1 AS REAL)-n.distance/CAST(2 AS REAL) AS cosine_similarity
 FROM cuvs_brute_force_knn(
   dataset => (SELECT * FROM product_corpus_1000000),
-  queries => (SELECT * FROM product_queries_1000), k => 20, metric => 'l2_expanded') n
+  queries => (SELECT * FROM product_queries_1000), k => 20, metric => 'sqeuclidean') n
 JOIN semantic_products_text p ON p.id=n.neighbor_id
 JOIN semantic_products_text q ON q.id=n.query_id
 WHERE p.category_l2=q.category_l2 AND p.brand<>q.brand
@@ -308,13 +308,13 @@ ORDER BY n.query_id, n.rank"""
         queries[f"kmeans_n{size}"] = (
             "SELECT * FROM cuvs_kmeans(\n"
             f"  input => (SELECT * FROM review_corpus_{size}),\n"
-            "  n_clusters => 64, n_init => 1, max_iter => 30, tol => 0.0001)")
+            "  n_clusters => 64, metric => 'sqeuclidean', n_init => 1, max_iterations => 30, tolerance => 0.0001)")
         queries[f"pca_kmeans_n{size}"] = (
             "SELECT * FROM cuvs_kmeans(\n"
             "  input => (SELECT id, " + ", ".join(f"pc_{i}" for i in range(32)) + "\n"
             "    FROM cuvs_pca(\n"
             f"      input => (SELECT * FROM review_corpus_{size}), n_components => 32)),\n"
-            "  n_clusters => 64, n_init => 1, max_iter => 30, tol => 0.0001)")
+            "  n_clusters => 64, metric => 'sqeuclidean', n_init => 1, max_iterations => 30, tolerance => 0.0001)")
     queries["pca_n1000000"] = ("SELECT * FROM cuvs_pca("
                                  "input => (SELECT * FROM review_corpus_1000000), n_components => 32)")
     queries["tsvd_n100000"] = ("SELECT * FROM cuml_tsvd("
@@ -325,12 +325,12 @@ ORDER BY n.query_id, n.rank"""
        COUNT(*) AS negative_reviews, COUNT(DISTINCT r.product_id) AS products,
        AVG(CAST(r.rating AS DOUBLE)) AS mean_rating
 FROM cuvs_kmeans(input => (SELECT * FROM headphone_reviews),
-                 n_clusters => 24, n_init => 1, max_iter => 30, tol => 0.0001) m
+                 n_clusters => 24, metric => 'sqeuclidean', n_init => 1, max_iterations => 30, tolerance => 0.0001) m
 JOIN semantic_reviews_text r ON r.id=m.id
 GROUP BY m.cluster_id, EXTRACT(YEAR FROM r.review_time), EXTRACT(MONTH FROM r.review_time)
 ORDER BY m.cluster_id, review_year, review_month"""
     queries["headphone_assignments"] = ("SELECT * FROM cuvs_kmeans("
-        "input => (SELECT * FROM headphone_reviews), n_clusters => 24, n_init => 1, max_iter => 30, tol => 0.0001)")
+        "input => (SELECT * FROM headphone_reviews), n_clusters => 24, metric => 'sqeuclidean', n_init => 1, max_iterations => 30, tolerance => 0.0001)")
     queries["headphone_monthly_saved"] = """SELECT a.cluster_id,
        EXTRACT(YEAR FROM r.review_time) AS review_year,
        EXTRACT(MONTH FROM r.review_time) AS review_month, COUNT(*) AS negative_reviews
@@ -362,7 +362,7 @@ ORDER BY share_change DESC, issue_2022 DESC LIMIT 30"""
         queries[f"umap_hdbscan_{size}"] = f"""SELECT * FROM cuml_hdbscan(
   input => (SELECT id, dim_0, dim_1, dim_2, dim_3, dim_4 FROM cuml_umap(
     input => (SELECT * FROM headphone_reviews_{size}),
-    n_components => 5, n_neighbors => 30, min_dist => 0.0, random_state => 42)),
+    n_components => 5, n_neighbors => 30, min_dist => 0.0, seed => 42)),
   min_cluster_size => 50, min_samples => 10)"""
     if PROFILE == "bge-m3":
         definitions += [
@@ -374,9 +374,9 @@ ORDER BY share_change DESC, issue_2022 DESC LIMIT 30"""
             if any(function in sql for function in ("cuvs_kmeans(", "cuvs_pca(", "cuml_umap(", "cuml_tsvd(")):
                 sql = re.sub(r"(SELECT \* FROM (?:review_corpus_\d+|headphone_reviews(?:_\d+)?))\)",
                              r"\1 ORDER BY id)", sql)
-                sql = sql.replace("n_init => 1, max_iter => 30", "n_init => 5, max_iter => 100")
+                sql = sql.replace("n_init => 1, max_iterations => 30", "n_init => 5, max_iterations => 100")
                 sql = sql.replace("n_components => 32)),", "n_components => 32) ORDER BY id),")
-                sql = sql.replace("random_state => 42)),", "random_state => 42) ORDER BY id),")
+                sql = sql.replace("seed => 42)),", "seed => 42) ORDER BY id),")
             queries[name] = sql
         queries.update(demo_queries())
     (directory / "00_register.sql").write_text("\n\n".join(definitions) + "\n")
@@ -398,7 +398,7 @@ def demo_queries():
 FROM cuvs_brute_force_knn(
   dataset => (SELECT * FROM product_corpus_1000000),
   queries => (SELECT * FROM product_queries_10000),
-  k => 10, metric => 'l2_expanded') n
+  k => 10, metric => 'sqeuclidean') n
 JOIN semantic_products_text q ON q.id = n.query_id
 JOIN semantic_products_text p ON p.id = n.neighbor_id
 ORDER BY n.query_id, n.rank""",
@@ -410,7 +410,7 @@ ORDER BY n.query_id, n.rank""",
       JOIN semantic_reviews_text r ON r.id = v.id
       WHERE r.category_l3 = 'Headphones & Earbuds'
       ORDER BY v.id),
-    n_clusters => 24, n_init => 5, max_iter => 100, tol => 0.0001)
+    n_clusters => 24, metric => 'sqeuclidean', n_init => 5, max_iterations => 100, tolerance => 0.0001)
 ), issues AS (
   SELECT r.product_id, a.cluster_id,
          SUM(CASE WHEN EXTRACT(YEAR FROM r.review_time) = 2021 THEN 1 ELSE 0 END) AS n2021,
@@ -459,7 +459,7 @@ SELECT n.rank, p.product_id, p.title, p.price,
 FROM cuvs_brute_force_knn(
   dataset => (SELECT id, vector FROM eligible),
   queries => (SELECT id, vector FROM intent_queries WHERE id = 0),
-  k => 10, metric => 'l2_expanded') n
+  k => 10, metric => 'sqeuclidean') n
 JOIN products p ON p.product_id = n.neighbor_id
 JOIN review_history h ON h.product_id = p.product_id
 ORDER BY n.rank""",
@@ -476,7 +476,7 @@ FROM cuvs_kmeans(
         WHERE r.category_l3 = 'Headphones & Earbuds'
         ORDER BY v.id), n_components => 32)
     ORDER BY id),
-  n_clusters => 24, n_init => 5, max_iter => 100, tol => 0.0001) m
+  n_clusters => 24, metric => 'sqeuclidean', n_init => 5, max_iterations => 100, tolerance => 0.0001) m
 JOIN semantic_reviews_text r ON r.id = m.id
 GROUP BY m.cluster_id, EXTRACT(YEAR FROM r.review_time), EXTRACT(MONTH FROM r.review_time)
 ORDER BY m.cluster_id, review_year, review_month""",
@@ -489,7 +489,7 @@ FROM cuml_umap(
     JOIN semantic_reviews_text r ON r.id = v.id
     WHERE r.category_l3 = 'Headphones & Earbuds' AND v.sample_rank < 100000
     ORDER BY v.id),
-  n_components => 2, n_neighbors => 30, min_dist => 0.1, random_state => 42) u
+  n_components => 2, n_neighbors => 30, min_dist => 0.1, seed => 42) u
 JOIN semantic_reviews_text r ON r.id = u.id
 JOIN products p ON p.product_id = r.product_id
 ORDER BY u.id""",

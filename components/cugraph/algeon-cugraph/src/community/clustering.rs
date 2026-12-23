@@ -37,7 +37,7 @@ pub struct SpectralClusteringParams {
     /// Number of eigenvectors to use.
     pub n_eigenvectors: NonZeroUsize,
     /// Eigenvalue-solver tolerance.
-    pub evs_tolerance: HalfOpenUnitF64,
+    pub tolerance: HalfOpenUnitF64,
     /// Whether to run expensive input validation checks in the C library.
     pub do_expensive_check: bool,
 }
@@ -47,7 +47,7 @@ impl Default for SpectralClusteringParams {
         Self {
             n_clusters: ClusterCount::new(2).expect("literal is at least 2"),
             n_eigenvectors: NonZeroUsize::new(2).expect("literal is non-zero"),
-            evs_tolerance: HalfOpenUnitF64::new(0.01).expect("literal is in [0, 1)"),
+            tolerance: HalfOpenUnitF64::new(0.01).expect("literal is in [0, 1)"),
             do_expensive_check: false,
         }
     }
@@ -223,7 +223,7 @@ fn run_clustering(
             graph_ptr,
             params.n_clusters.get(),
             params.n_eigenvectors.get(),
-            params.evs_tolerance.get(),
+            params.tolerance.get(),
             IGNORED_ITERATION_LIMIT,
             IGNORED_K_MEANS_TOLERANCE,
             IGNORED_ITERATION_LIMIT,
