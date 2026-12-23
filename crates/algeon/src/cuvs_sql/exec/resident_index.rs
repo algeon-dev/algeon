@@ -14,19 +14,21 @@ use crate::{
     cuvs_sql::row_filter::RowFilterRelations,
     native_exec::{
         AlgeonNativeExec, gpu_resident_producer,
-        relation_function::{FilteredIndexCall, IndexCallPlan, ResidentIndexCall},
+        relation_function::{ExactSearchCall, FilteredIndexCall, IndexCallPlan, ResidentIndexCall},
     },
 };
 
 /// Describes the index that a call builds, or returns `None` when the call
 /// builds none.
 ///
-/// Children after the arguments hold the relations of [`RowFilterRelations`].
-/// The index then covers the unfiltered dataset.
+/// `filtered` tells whether a predicate selects the dataset rows. Children
+/// after the arguments hold the relations of [`RowFilterRelations`]. The index
+/// then covers the unfiltered dataset.
 pub(super) fn resident_index_call(
     params: &VectorAlgorithmParams,
     inputs: &[Arc<dyn ExecutionPlan>],
     output_schema: &SchemaRef,
+    filtered: bool,
 ) -> Option<ResidentIndexCall> {
     let dataset = params.index_dataset()?;
     let input = inputs.get(dataset.input)?;
@@ -34,7 +36,7 @@ pub(super) fn resident_index_call(
         VectorRowIdBinding::RowIndex => DataType::Int64,
         VectorRowIdBinding::Column(column) => input.schema().field_with_name(column).ok()?.data_type().clone(),
     };
-    let search = VectorResidentIndexSearchParams::from_params(params, neighbor_id_type)?;
+    let search = VectorResidentIndexSearchParams::from_params(params, neighbor_id_type.clone())?;
     let algorithm = search.algorithm();
     let plan = |inputs: Vec<usize>, params, filter_input: Option<usize>| {
         let spec = VectorAlgorithmSpec::new(algorithm, params, Arc::clone(output_schema));
@@ -49,6 +51,14 @@ pub(super) fn resident_index_call(
     let arguments = (0..inputs.len()).take(params.relation_bindings().count()).collect::<Vec<_>>();
     let search_inputs = arguments.iter().copied().filter(|input| *input != dataset.input).collect::<Vec<_>>();
     let search = VectorAlgorithmParams::ResidentIndexSearch(search);
+    let exact = VectorExactSearchParams::from_params(params).filter(|_| filtered).map(|exact| ExactSearchCall {
+        dataset_input: exact.dataset.input,
+        queries_input: exact.queries.input,
+        queries: exact.queries.clone(),
+        k: exact.k,
+        neighbor_id_type,
+        plan: plan(arguments.clone(), VectorAlgorithmParams::ExactSearch(exact), None),
+    });
     let Some(indexed) = row_filter_dataset(params, inputs) else {
         return Some(ResidentIndexCall {
             dataset: dataset_fingerprint(input.as_ref(), dataset),
@@ -56,10 +66,11 @@ pub(super) fn resident_index_call(
             build_params: params.clone(),
             search: plan(search_inputs, search, None),
             row_filter: None,
+            exact,
         });
     };
     let (dataset_input, filter_input) = (arguments.len(), arguments.len() + 1);
-    let mut build_inputs = arguments.clone();
+    let mut build_inputs = arguments;
     build_inputs[dataset.input] = dataset_input;
     build_inputs.push(filter_input);
     let mut filtered_search_inputs = search_inputs;
@@ -73,12 +84,8 @@ pub(super) fn resident_index_call(
             filter_input,
             column: RowFilterRelations::KEPT_COLUMN.to_string(),
             build: plan(build_inputs.clone(), params.clone(), Some(build_inputs.len() - 1)),
-            exact: plan(
-                arguments,
-                VectorAlgorithmParams::ExactSearch(VectorExactSearchParams::from_params(params)?),
-                None,
-            ),
         }),
+        exact,
     })
 }
 

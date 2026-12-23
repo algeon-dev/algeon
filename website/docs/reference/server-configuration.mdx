@@ -217,9 +217,9 @@ needs a non-zero `cache_cap_bytes`. With the default of `0`, every search
 builds and frees its own index.
 
 The share has to hold every index you want to keep plus the reservation of the
-next build. The build evicts other entries to get its reservation and returns
-the unused part when it ends. Add the decoded sources and graphs that
-should stay cached.
+next build. The build can [evict other entries](#cache-eviction) to get its
+reservation and returns the unused part when it ends. Add the decoded sources
+and graphs that should stay cached.
 
 These sizes are for one million 128-dimension Float32 vectors with an
 Int64 ID (SIFT1M, 0.5 GiB of vectors).
@@ -250,9 +250,25 @@ searches exactly. Reading them takes up to twice their size, so allow 16 GiB in
 finds all indexes in the cache needs none of this.
 
 A share between the peak and the reservation still works, but each build can
-evict every other entry. A share below the peak never caches the index.
+evict every other unused entry. A share below the peak never caches the index.
 `vector_index_cache_rows` then shows `bypass` with
 `entry_larger_than_cache_share`.
+
+### What leaves the GPU cache? {/* #cache-eviction */}
+
+Decoded Parquet columns, graphs and vector indexes share `cache_cap_bytes`. When
+a new entry needs room, others leave by these rules:
+
+- Entries that a query is using and the reservations of running builds stay. A
+  search over [shards](../design/gpu-table-functions.mdx#dataset-shards) uses
+  all its cached indexes from its start to its end.
+- Nothing leaves unless that frees enough for the new entry.
+- Decoded columns leave first, then graphs and indexes. Within each group, the
+  least recently used entry leaves first.
+- Decoded columns replace a graph or an index only after five minutes without a
+  use of it.
+
+A graph is cached only if it fits in the free part of the share.
 
 ### Vector index directory {/* #vector-index-directory */}
 
@@ -264,8 +280,14 @@ limit_bytes = 68719476736
 
 | `[vector_indexes]` field | Default | Constraint |
 |---|---|---|
-| `directory` | unset | Keeps built indexes on disk. Created at startup if missing. Needs a device profile with a non-zero `cache_cap_bytes`. |
+| `directory` | unset | Keeps built indexes on disk, in a subdirectory `algeon-vector-indexes`. Created at startup if missing. Needs a device profile with a non-zero `cache_cap_bytes`. |
 | `limit_bytes` | 64 GiB | Positive, and only valid with `directory`. |
+
+The server creates the subdirectory and changes nothing outside it. The server's
+user or root must own `directory`, and group and others must not have write
+permission, otherwise the server doesn't start. If you name a directory that
+doesn't exist, the server creates it with mode `0700`. Several servers can share
+a directory. They write one index at a time.
 
 The GPU cache and the directory have separate limits. A query looks in the GPU
 cache first, then in the directory, and builds the index only when both miss.
@@ -281,8 +303,11 @@ index behind.
 
 Before it loads an index, the server checks that the file was written for the
 same data files, columns and build options, by the same Algeon build and cuVS
-version, and that its checksums match. Otherwise it builds the index again.
-Upgrading Algeon therefore rebuilds every index once.
+library, and that its checksums match. Otherwise it builds the index again.
+Upgrading Algeon or replacing `libcuvs` therefore rebuilds every index once. The
+library is identified by its GNU build ID, which linkers add by default on
+common distributions. A server whose cuVS libraries have none doesn't start
+with a `directory`.
 
 Loading isn't always faster than a build. For one million 128-dimensional
 vectors in local files, the first query took:
@@ -297,7 +322,8 @@ An IVF-Flat file holds all vectors, and its build is short.
 
 When the directory reaches `limit_bytes`, the least recently used indexes are
 deleted first, including those of older versions. An index larger than the
-limit isn't written.
+limit isn't written. What a server leaves behind when it is killed during a
+write is deleted at the next start or write.
 
 An embedded backend takes the same settings through
 `GpuBackendBuilder::with_vector_index_store`.
@@ -305,8 +331,8 @@ An embedded backend takes the same settings through
 :::warning
 
 The files contain your vectors and row IDs. The checksums detect damage, not
-tampering, so only the server's user should be able to write to the directory.
-It is created with mode `0700`.
+tampering, and cuVS doesn't validate what it reads. Whoever can write to the
+directory can therefore crash the server or change its results.
 
 :::
 

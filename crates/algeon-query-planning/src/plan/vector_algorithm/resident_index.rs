@@ -38,6 +38,8 @@ pub enum VectorIndexCacheBypass {
     SelectiveFilter,
     /// The index search found fewer neighbors than rows pass the predicate, so an exact search replaced it.
     IncompleteSearch,
+    /// A source file changed after the query was planned, so its rows are not those of the index key.
+    SourceChanged,
     /// The dataset has no rows.
     EmptyDataset,
     /// A shard of the dataset has too few rows for an index, so the search compared the queries with all of them.
@@ -54,8 +56,8 @@ pub enum VectorIndexCacheBypass {
     EntryLargerThanCacheShare,
     /// Pinned entries and other builds leave too little of the cache share.
     CacheShareInUse,
-    /// The call selects part of a dataset that exceeds the query's memory
-    /// grant, so the query cannot read it to build the index.
+    /// The call selects part of a dataset that the query's memory grant cannot
+    /// hold, so the query cannot read it to build the index.
     DatasetLargerThanQueryMemory,
     /// The build ran out of the cache memory reserved for it. The next build of the index reserves more.
     BuildExceededReservation,
@@ -71,6 +73,7 @@ impl VectorIndexCacheBypass {
             Self::FilteredInput => "filtered_input",
             Self::SelectiveFilter => "selective_filter",
             Self::IncompleteSearch => "incomplete_search",
+            Self::SourceChanged => "source_changed",
             Self::EmptyDataset => "empty_dataset",
             Self::SmallShard => "small_shard",
             Self::UnindexableRows => "unindexable_rows",
@@ -240,6 +243,14 @@ impl VectorExactSearchRule {
             },
         };
         matching_rows <= limit.max(EXACT_SEARCH_ROWS)
+    }
+
+    /// Whether an exact search replaces an index that would be built over the
+    /// `matching_rows` rows themselves. Such an index cannot have more lists
+    /// than rows.
+    pub fn prefers_exact_search_over_new_index(self, matching_rows: u64) -> bool {
+        let too_few_rows = matches!(self, Self::Lists { n_lists, .. } if matching_rows < n_lists);
+        too_few_rows || self.prefers_exact_search(matching_rows, matching_rows)
     }
 }
 

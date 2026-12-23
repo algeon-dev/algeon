@@ -44,6 +44,31 @@ pub struct VectorRowFilterCounts {
     pub dataset_rows: u64,
 }
 
+/// Whether a search over the filtered rows of a dataset compared the queries
+/// with all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorExactSearch {
+    /// Few rows pass the filter or the index search came back short, so the
+    /// queries were compared with all of them.
+    Used,
+    /// Enough rows pass the filter for an index search.
+    ManyRows,
+    /// Few rows pass the filter, but reading their vectors would exceed the
+    /// memory of the query.
+    ExceedsQueryMemory,
+}
+
+impl VectorExactSearch {
+    /// Stable lowercase code.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Used => "used",
+            Self::ManyRows => "many_rows",
+            Self::ExceedsQueryMemory => "exceeds_query_memory",
+        }
+    }
+}
+
 /// Position of one shard of a dataset that is searched in several.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VectorShardPosition {
@@ -62,6 +87,11 @@ pub struct VectorIndexCacheRow {
     pub shard: Option<VectorShardPosition>,
     /// Rows counted before the search, when it selects part of an indexed table.
     pub row_filter: Option<VectorRowFilterCounts>,
+    /// Whether an exact search answered; `None` for a dataset without a filter
+    /// and when each shard decided on its own.
+    pub exact_search: Option<VectorExactSearch>,
+    /// Bytes of other cache entries that were evicted to build or load the index.
+    pub evicted_bytes: u64,
 }
 
 impl VectorIndexCacheRow {
@@ -74,6 +104,8 @@ impl VectorIndexCacheRow {
             "shard_count": self.shard.map(|shard| shard.count),
             "matching_rows": self.row_filter.map(|rows| rows.matching_rows),
             "dataset_rows": self.row_filter.map(|rows| rows.dataset_rows),
+            "exact_search": self.exact_search.map(VectorExactSearch::as_str),
+            "evicted_bytes": self.evicted_bytes,
         })
     }
 }

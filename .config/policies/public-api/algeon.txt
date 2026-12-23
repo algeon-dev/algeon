@@ -1743,6 +1743,8 @@ pub fn algeon::native_report::NativeTaskRuntimeMetricRow::to_stable_kv_row(&self
 pub struct algeon::native_report::NativeVectorIndexCacheMetricRow
 pub algeon::native_report::NativeVectorIndexCacheMetricRow::bypass_reason: core::option::Option<alloc::string::String>
 pub algeon::native_report::NativeVectorIndexCacheMetricRow::dataset_rows: core::option::Option<usize>
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::evicted_bytes: usize
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::exact_search: core::option::Option<alloc::string::String>
 pub algeon::native_report::NativeVectorIndexCacheMetricRow::matching_rows: core::option::Option<usize>
 pub algeon::native_report::NativeVectorIndexCacheMetricRow::outcome: alloc::string::String
 pub algeon::native_report::NativeVectorIndexCacheMetricRow::shard: core::option::Option<usize>

@@ -48,6 +48,8 @@ use crate::{
     s3_storage::install_s3_storage,
     session::{AlgeonSessionStateBuilderExt, SessionBuilder, installed_algeon_native_optimizer_config},
 };
+#[cfg(feature = "cuvs")]
+use crate::{error::ErrorCode, loaded_library::loaded_library_build_id};
 
 /// The GPU backend shared by all DataFusion sessions in a process.
 ///
@@ -455,7 +457,7 @@ fn validated_backend_construction(
         core_config = core_config.with_attempt_completion_queue_capacity(capacity);
     }
     if let Some(store) = vector_index_store {
-        core_config = core_config.with_vector_index_store(store.with_writer_build(index_writer_build()));
+        core_config = core_config.with_vector_index_store(store.with_writer_build(index_writer_build()?));
     }
     let core_config = core_config.validate().map_err(|error| {
         backend_core_build_error("invalid ownership-enforcing GPU backend core configuration", error)
@@ -463,11 +465,32 @@ fn validated_backend_construction(
     Ok(ValidatedBackendConstruction { optimizer_config, queue_policy, core_config })
 }
 
-/// Names this build in the identity of stored vector indexes. The commit
-/// separates builds of one version that link different RAPIDS forks.
-fn index_writer_build() -> String {
+/// Names this build in the identity of stored vector indexes. The build IDs
+/// tell apart cuVS libraries of one version, whose file formats can differ. A
+/// library that cannot be identified must not read files of another one.
+#[cfg(feature = "cuvs")]
+fn index_writer_build() -> Result<String> {
     let build = build_info();
-    format!("algeon {} {}", build.version, build.git_commit.unwrap_or("unknown"))
+    let mut identity = format!("algeon {} {}", build.version, build.git_commit.unwrap_or("unknown"));
+    for library in ["libcuvs.so", "libcuvs_c.so"] {
+        let build_id = loaded_library_build_id(library).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidConfiguration,
+                "algeon_datafusion.backend.vector_index_store",
+                "a vector index directory needs a cuVS library with a GNU build ID; link it with --build-id",
+            )
+            .with_log_safe_fact("library", library)
+        })?;
+        identity.push_str(&format!(" {library}={build_id}"));
+    }
+    Ok(identity)
+}
+
+/// Without the `cuvs` feature no index is written or read.
+#[cfg(not(feature = "cuvs"))]
+fn index_writer_build() -> Result<String> {
+    let build = build_info();
+    Ok(format!("algeon {} {}", build.version, build.git_commit.unwrap_or("unknown")))
 }
 
 /// Test fixture for paths that execute an installed GPU backend. The
@@ -1074,5 +1097,16 @@ mod tests {
             "{}",
             error.message()
         );
+    }
+
+    /// A rebuilt cuVS fork keeps its version, and its files can differ.
+    #[cfg(feature = "cuvs")]
+    #[test]
+    fn stored_indexes_name_the_loaded_cuvs_libraries() {
+        let writer = index_writer_build().expect("writer build");
+        for library in ["libcuvs.so", "libcuvs_c.so"] {
+            let build_id = loaded_library_build_id(library).expect("build ID");
+            assert!(writer.contains(&format!("{library}={build_id}")), "{writer}");
+        }
     }
 }

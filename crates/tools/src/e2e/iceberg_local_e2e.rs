@@ -609,7 +609,8 @@ async fn expect_neighbor(
     }
     let observed = index_cache_outcome(&sealed_query_stats(client, &correlation_id).await?)?;
     let expected = format!(
-        "outcome={outcome},bypass_reason=none,shard=none,shard_count=none,matching_rows=none,dataset_rows=none"
+        "outcome={outcome},bypass_reason=none,shard=none,shard_count=none,matching_rows=none,dataset_rows=none,\
+         exact_search=none,evicted_bytes=0"
     );
     if neighbors != [neighbor] || observed != expected {
         return Err(format!(

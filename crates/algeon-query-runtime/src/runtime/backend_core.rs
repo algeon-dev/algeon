@@ -1090,6 +1090,7 @@ impl GpuBackendCore {
             backend_metrics: backend_metrics.clone(),
             fault: BackendFaultSignal::new(ordinals.len()),
             completion_executor: spawn_completion_executor()?,
+            has_resident_cache: config.devices().any(|device| device.profile.cache_cap_bytes > 0),
         });
 
         probe.checkpoint(GpuBackendConstructionCheckpoint::BeforeCleanupWorker)?;
@@ -1573,6 +1574,12 @@ impl GpuBackendSession {
         GpuFunctionMetrics::new(self.observation_core.backend_metrics.clone(), self.observation_core.fault.clone())
     }
 
+    /// Whether a device of this backend has a nonzero `cache_cap_bytes`.
+    #[doc(hidden)]
+    pub fn has_resident_cache(&self) -> bool {
+        self.observation_core.has_resident_cache
+    }
+
     /// Drains up to `max` reports of attempts whose completion receiver was
     /// dropped before the report was ready. Empty when the backend was built
     /// without an attempt completion queue.
@@ -1754,6 +1761,8 @@ pub(crate) struct ObservationCore {
     backend_metrics: BackendMetricsStore,
     fault: BackendFaultSignal,
     completion_executor: ObservationCompletionExecutor,
+    /// Whether a configured device has a share for resident caches.
+    has_resident_cache: bool,
 }
 
 /// Everything one backend generation owns on the devices, plus the lease
@@ -2020,6 +2029,7 @@ mod tests {
                 .expect("test backend metrics store accepts the inert generation"),
             fault: BackendFaultSignal::new(1),
             completion_executor: ObservationCompletionExecutor::spawn().expect("test creates observation executor"),
+            has_resident_cache: false,
         });
         let coordinator = CloseCoordinator::spawn(Arc::clone(&resource_core), Arc::clone(&observation_core))
             .expect("test creates close coordinator");
@@ -2683,6 +2693,7 @@ mod tests {
                 .expect("test backend metrics store accepts an empty device set"),
             fault: BackendFaultSignal::new(1),
             completion_executor: ObservationCompletionExecutor::spawn().unwrap(),
+            has_resident_cache: false,
         });
         let coordinator = CloseCoordinator::spawn(Arc::clone(&resource_core), Arc::clone(&observation_core)).unwrap();
 
@@ -2735,6 +2746,7 @@ mod tests {
                 .expect("test backend metrics store accepts an empty device set"),
             fault: BackendFaultSignal::new(1),
             completion_executor: ObservationCompletionExecutor::spawn().expect("test observation executor"),
+            has_resident_cache: false,
         });
         let coordinator = CloseCoordinator::spawn(Arc::clone(&resource_core), Arc::clone(&observation_core))
             .expect("cleanup coordinator");

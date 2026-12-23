@@ -37,7 +37,7 @@ use query_planning::{
         ExcludedRows, GRAPH_SIMPLE_DIRECTED_EDGE_TOPOLOGY_PARQUET_METADATA_KEY,
         GRAPH_VERTEX_UPPER_BOUND_PARQUET_METADATA_KEY, GraphSimpleDirectedEdgeTopology,
         LocalParquetFile as NativeLocalParquetFile, PartitionColumnDisposition as NativePartitionColumnDisposition,
-        SourceColumnRef as NativeSourceColumnRef,
+        SourceColumnRef as NativeSourceColumnRef, local_content_identity,
     },
 };
 #[cfg(feature = "cugraph")]
@@ -57,10 +57,11 @@ use super::{
         scan_predicate_is_dynamic_filter_hint, validate_pruning_only_parquet_predicate,
     },
 };
-use crate::capability::CapabilityReason;
+use crate::{capability::CapabilityReason, native_exec::ImmutableFile};
 
 mod columns;
 mod diagnostics;
+mod freshness;
 mod s3_parquet;
 
 pub(super) use columns::{
@@ -68,6 +69,7 @@ pub(super) use columns::{
     parquet_source_has_row_level_predicate, required_parquet_column_requirements_for_scan_columns,
 };
 pub(super) use diagnostics::{SourceRead, local_parquet_source_diagnostics, source_diagnostics_for_normalized_plan};
+pub(crate) use freshness::source_files_are_unchanged;
 pub(crate) use s3_parquet::{ParquetReadStrategyConfig, S3_STORAGE_PROFILE_ID, ambient_s3_endpoint};
 use s3_parquet::{ParquetSourceMetadata, resolve_parquet_source_with_metadata};
 
@@ -331,6 +333,9 @@ pub(super) fn local_parquet_files(
     for (file_index, scan_file) in scan_files.iter().enumerate() {
         let file = scan_file.file;
         let mut native_file = native_parquet_file_for_scan(file_scan, file, source_reads)?;
+        if file.extensions.get::<ImmutableFile>().is_some() {
+            native_file = native_file.with_immutable_content();
+        }
         if !column_requirements.partition_column_indices.is_empty() {
             native_file = native_file
                 .with_partition_values(native_partition_values(file, &column_requirements.partition_column_indices)?);
@@ -447,15 +452,14 @@ pub(super) fn native_parquet_file_for_scan(
 ) -> Result<NativeLocalParquetFile, CapabilityReason> {
     if file_scan.object_store_url.as_str().starts_with("file://") {
         let path = local_object_path_to_filesystem(file.object_meta.location.as_ref());
-        let stable_id = format!(
-            "local:{}:{}:mtime={}",
-            path.display(),
-            file.object_meta.size,
-            file.object_meta.last_modified.to_rfc3339()
-        );
-        return Ok(NativeLocalParquetFile::new(path)
-            .with_stable_id(stable_id)
-            .with_file_size_bytes(file.object_meta.size));
+        // Execution reads the file as it is now, not as the scan listed it. A
+        // file that is gone keeps the path as its identity, and its read fails.
+        let identity = local_content_identity(&path);
+        let native_file = NativeLocalParquetFile::new(path).with_file_size_bytes(file.object_meta.size);
+        return Ok(match identity {
+            Ok(identity) => native_file.with_stable_id(identity),
+            Err(_missing) => native_file,
+        });
     }
 
     if !file_scan.object_store_url.as_str().starts_with("s3://") {

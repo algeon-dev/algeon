@@ -155,6 +155,14 @@ impl UploadedNativeChildren {
         }
     }
 
+    /// Replaces the device relation of the child at `position` by `handle`,
+    /// which has the same columns.
+    pub(crate) fn replace(&mut self, position: usize, handle: GpuResultHandle) {
+        if let Some(binding) = self.bindings.get(&position) {
+            self.inputs.insert(binding.input_name.clone(), handle);
+        }
+    }
+
     /// The device relation of the child at `position`.
     pub(crate) fn handle(&self, position: usize) -> Option<&GpuResultHandle> {
         self.bindings.get(&position).and_then(|binding| self.inputs.get(&binding.input_name))

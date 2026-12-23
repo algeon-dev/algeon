@@ -47,7 +47,9 @@ pub use self::{
     operator::OperatorMetrics,
     source_read::{SourceReadParquetEvidenceMetrics, SourceReadRuntimeMetrics},
     task::BudgetedExecutionEvent,
-    vector_index::{VectorIndexCacheOutcome, VectorIndexCacheRow, VectorRowFilterCounts, VectorShardPosition},
+    vector_index::{
+        VectorExactSearch, VectorIndexCacheOutcome, VectorIndexCacheRow, VectorRowFilterCounts, VectorShardPosition,
+    },
 };
 use crate::observability::{LakehouseCacheFillEventSnapshot, MetricsCaptureMode, MetricsCompleteness};
 

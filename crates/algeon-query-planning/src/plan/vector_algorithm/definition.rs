@@ -253,7 +253,7 @@ const IVF_FLAT_OPTIONS: &[GpuOptionDefinition] = &[
         name: "n_lists",
         required: true,
         kind: GpuOptionKind::Integer { minimum: 1, maximum: u32::MAX as u64, default: None },
-        description: "Number of inverted lists; must not exceed the evaluated dataset row count.",
+        description: "Number of inverted lists; must not exceed the row count of a dataset without a WHERE clause.",
     },
     GpuOptionDefinition {
         name: "n_probes",
@@ -641,6 +641,7 @@ impl CuvsOperation {
 const LARGE_DATASET: &str = "A dataset of more than 2147483647 elements (rows times dimensions) is searched in shards of whole Parquet row groups, and the neighbors of all shards are merged. It must be read from Parquet or Iceberg tables with column selections, filters and UNION ALL only.";
 
 const INDEX_REUSE: &str = "Later queries reuse the index when the dataset reads whole Parquet files, the build options and metric match, and the server has a GPU cache (cache_cap_bytes). A dataset with a WHERE clause then searches the index of the whole table. Otherwise each execution builds and frees its own index.";
+const FILTERED_DATASET: &str = "With a WHERE clause on the dataset, each query gets k neighbors, or all rows that pass if there are fewer. An exact search replaces the index search when few rows pass or when it finds too few neighbors.";
 
 /// Supported cuVS operations in their canonical catalog order.
 pub const CUVS_OPERATION_REGISTRY: &[CuvsOperationDescriptor] = &[
@@ -693,9 +694,10 @@ FROM cuvs_ivf_flat(
 ORDER BY query_ordinal, rank;"#,
         limitations: &[
             INDEX_REUSE,
+            FILTERED_DATASET,
             LARGE_DATASET,
             "Results are approximate unless all lists are probed. Fewer than k neighbors may be returned for a query; missing (query, rank) rows are omitted and valid ranks remain contiguous.",
-            "An empty dataset returns no rows. Otherwise n_lists must not exceed the dataset row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
+            "An empty dataset returns no rows. Otherwise a dataset without a WHERE clause must have at least n_lists rows, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
             "Dataset and query dimensions and element types must match. Cosine requires at least two dimensions.",
             "Neighbors and distances can differ slightly between runs, because index construction accumulates k-means centroid sums with floating-point atomics; there is no seed option.",
         ],
@@ -724,9 +726,10 @@ FROM cuvs_ivf_pq(
 ORDER BY query_ordinal, rank;"#,
         limitations: &[
             INDEX_REUSE,
+            FILTERED_DATASET,
             LARGE_DATASET,
             "Product quantization is lossy even when all lists are probed. Missing neighbors are omitted and valid ranks remain contiguous.",
-            "An empty dataset returns no rows. Otherwise n_lists must not exceed the dataset row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
+            "An empty dataset returns no rows. Otherwise a dataset without a WHERE clause must have at least n_lists rows, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.",
             "Dataset and query dimensions and element types must match. Cosine requires at least two dimensions. Nonzero pq_dim * pq_bits must be divisible by 8; dimensions are padded when needed.",
             "Each codebook has 2^pq_bits entries and needs at least as many training vectors. per_subspace needs 2^pq_bits k-means training rows (about dataset rows times kmeans_trainset_fraction, and at least n_lists); the default pq_bits 8 needs 256. per_cluster needs 2^pq_bits / pq_dim training rows, rounded up, in every non-empty list.",
             "Neighbors and distances can differ slightly between runs, because index training accumulates k-means centroid sums with floating-point atomics; there is no seed option.",
@@ -755,6 +758,7 @@ FROM cuvs_cagra(
 ORDER BY query_ordinal, rank;"#,
         limitations: &[
             INDEX_REUSE,
+            FILTERED_DATASET,
             LARGE_DATASET,
             "Approximate search may return fewer than k neighbors; missing (query, rank) rows are omitted and valid ranks remain contiguous.",
             "An empty dataset returns no rows. Otherwise intermediate_graph_degree must be less than the dataset row count, and graph_degree must be less than intermediate_graph_degree. k above the dataset row count searches for one neighbor per dataset row.",

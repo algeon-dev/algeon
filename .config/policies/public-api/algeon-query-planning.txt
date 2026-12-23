@@ -2580,6 +2580,7 @@ pub query_planning::plan::VectorExactSearchRule::Lists::n_lists: u64
 pub query_planning::plan::VectorExactSearchRule::Lists::n_probes: u64
 impl query_planning::plan::VectorExactSearchRule
 pub fn query_planning::plan::VectorExactSearchRule::prefers_exact_search(self, u64, u64) -> bool
+pub fn query_planning::plan::VectorExactSearchRule::prefers_exact_search_over_new_index(self, u64) -> bool
 impl core::fmt::Display for query_planning::plan::VectorExactSearchRule
 pub fn query_planning::plan::VectorExactSearchRule::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum query_planning::plan::VectorIndexCacheBypass
@@ -2596,6 +2597,7 @@ pub query_planning::plan::VectorIndexCacheBypass::IncompleteSearch
 pub query_planning::plan::VectorIndexCacheBypass::NonParquetSource
 pub query_planning::plan::VectorIndexCacheBypass::SelectiveFilter
 pub query_planning::plan::VectorIndexCacheBypass::SmallShard
+pub query_planning::plan::VectorIndexCacheBypass::SourceChanged
 pub query_planning::plan::VectorIndexCacheBypass::TransformedInput
 pub query_planning::plan::VectorIndexCacheBypass::UnindexableRows
 pub query_planning::plan::VectorIndexCacheBypass::UnstableSourceIdentity
@@ -3655,6 +3657,7 @@ pub query_planning::source::LocalParquetFile::bloom_filter_bytes: alloc::collect
 pub query_planning::source::LocalParquetFile::excluded_rows: core::option::Option<query_planning::source::ExcludedRows>
 pub query_planning::source::LocalParquetFile::file_size_bytes: core::option::Option<u64>
 pub query_planning::source::LocalParquetFile::graph_vertex_upper_bound: core::option::Option<u64>
+pub query_planning::source::LocalParquetFile::is_immutable: bool
 pub query_planning::source::LocalParquetFile::list_elements: alloc::collections::btree::map::BTreeMap<usize, alloc::vec::Vec<u64>>
 pub query_planning::source::LocalParquetFile::location: query_planning::source::ParquetSourceLocation
 pub query_planning::source::LocalParquetFile::parquet_schema_digest: core::option::Option<[u8; 32]>
@@ -3683,6 +3686,7 @@ pub fn query_planning::source::LocalParquetFile::with_excluded_rows(self, query_
 pub fn query_planning::source::LocalParquetFile::with_file_size_bytes(self, u64) -> Self
 pub fn query_planning::source::LocalParquetFile::with_graph_simple_directed_edge_topology(self, query_planning::source::GraphSimpleDirectedEdgeTopology) -> Self
 pub fn query_planning::source::LocalParquetFile::with_graph_vertex_upper_bound(self, u64) -> Self
+pub const fn query_planning::source::LocalParquetFile::with_immutable_content(self) -> Self
 pub fn query_planning::source::LocalParquetFile::with_list_elements(self, usize, alloc::vec::Vec<u64>) -> Self
 pub fn query_planning::source::LocalParquetFile::with_parquet_schema_digest(self, [u8; 32]) -> Self
 pub fn query_planning::source::LocalParquetFile::with_partition_values(self, alloc::vec::Vec<query_planning::expr::LiteralValue>) -> Self

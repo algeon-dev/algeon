@@ -17,23 +17,24 @@ mod enabled;
 mod resident_index;
 #[cfg(feature = "cuvs")]
 mod row_filter;
+mod short_queries;
 
+use arrow::datatypes::DataType;
+use cudf::{TypeId, ops::col};
 #[cfg(not(feature = "cuvs"))]
 pub(in crate::exec) use disabled::vector_algorithm_execution_unavailable;
 #[cfg(feature = "cuvs")]
 pub(in crate::exec) use enabled::{execute_vector_algorithm, validate_vector_algorithm_execution};
 #[cfg(all(feature = "cuvs", feature = "test-hooks"))]
 pub use enabled::{set_vector_after_index_build_hook_for_tests, set_vector_pool_coverage_hook_for_tests};
-#[cfg(not(feature = "cuvs"))]
-use query_planning::error::{QueryError, QueryErrorCode};
 #[cfg(feature = "cuvs")]
 use query_planning::plan::VectorAlgorithm;
 use query_planning::{
     backend::BackendCapabilities,
-    error::Result,
+    error::{QueryError, QueryErrorCode, Result},
     plan::{
         DenseVectorBinding, ResidentVectorIndexKey, SourceRowsetFingerprint, VectorAlgorithmParams,
-        VectorIndexCacheBypass, VectorRelationBinding,
+        VectorRelationBinding,
     },
 };
 use query_runtime::{
@@ -43,6 +44,7 @@ use query_runtime::{
         resident::GpuResultHandle,
     },
 };
+pub use short_queries::ShortVectorQueries;
 
 use crate::{
     exec::{ExecutionContext, cudf_query_error},
@@ -59,7 +61,25 @@ pub fn vector_row_filter_counts(
     column: &str,
 ) -> Result<VectorRowFilterCounts> {
     let relation = handle.read_on(context)?;
-    row_filter::KeptRows::evaluate(context, relation.frame(), column).map(|kept_rows| kept_rows.counts())
+    let counts = row_filter::KeptRows::evaluate(context, relation.frame(), column)?.counts();
+    #[cfg(feature = "test-hooks")]
+    if let Some(hook) = AFTER_ROW_FILTER_HOOK.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        hook();
+    }
+    Ok(counts)
+}
+
+#[cfg(all(feature = "cuvs", feature = "test-hooks"))]
+type AfterRowFilterHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(all(feature = "cuvs", feature = "test-hooks"))]
+static AFTER_ROW_FILTER_HOOK: Mutex<Option<AfterRowFilterHook>> = Mutex::new(None);
+
+/// Runs `hook` once, after the next search has read its row filter relation
+/// and before it reads its dataset.
+#[cfg(all(feature = "cuvs", feature = "test-hooks"))]
+pub fn set_vector_after_row_filter_hook_for_tests(hook: impl FnOnce() + Send + 'static) {
+    *AFTER_ROW_FILTER_HOOK.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
 }
 
 /// Without the `cuvs` feature no search can take a row filter.
@@ -119,28 +139,84 @@ pub fn validate_vector_index_lists(_params: &VectorAlgorithmParams, _dataset_row
     Ok(())
 }
 
-/// Device bytes that `dataset_rows` vectors like those of `queries` take.
-pub fn vector_dataset_bytes(
+/// Device memory that some rows of a kNN dataset take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorRowsMemory {
+    /// The vectors and their identifiers. Identifiers without a fixed width do
+    /// not count.
+    pub row_bytes: u64,
+    /// The Float32 matrix of the vectors that an exact search compares.
+    pub matrix_bytes: u64,
+}
+
+impl VectorRowsMemory {
+    /// Memory that a read of the rows takes. The scan concatenates its chunks,
+    /// so it holds the rows twice at the end.
+    pub const fn read_bytes(self) -> u64 {
+        self.row_bytes.saturating_mul(2)
+    }
+
+    /// Memory that an exact search over the rows takes. It converts integer
+    /// vectors to Float32 after the read.
+    pub const fn exact_search_bytes(self) -> u64 {
+        let converted = self.row_bytes.saturating_add(self.matrix_bytes);
+        if converted > self.read_bytes() { converted } else { self.read_bytes() }
+    }
+}
+
+/// Measures `rows` dataset rows whose vectors have the dimension and element
+/// type of `queries` and whose identifiers have the type `row_id`.
+pub fn vector_rows_memory(
     context: &ExecutionContext,
     queries: &GpuResultHandle,
     queries_binding: &VectorRelationBinding,
-    dataset_rows: u64,
-) -> Result<u64> {
-    let relation = queries.read_on(context)?;
-    let frame = relation.frame();
-    let columns = match &queries_binding.vector {
-        DenseVectorBinding::VectorColumn(column) => std::slice::from_ref(column),
-        DenseVectorBinding::Columns(columns) => columns.as_slice(),
+    row_id: &DataType,
+    rows: u64,
+) -> Result<VectorRowsMemory> {
+    let width = |data_type: &DataType| data_type.primitive_width().unwrap_or(0) as u64;
+    let column_type = |column: &str| {
+        queries.schema().field_with_name(column).map(|field| field.data_type().clone()).map_err(|error| {
+            QueryError::new(QueryErrorCode::InvalidPlan, SIZE_OPERATION, "a query vector column is missing")
+                .with_source(error)
+        })
     };
-    let mut query_bytes = 0;
-    for column in columns {
-        query_bytes += frame
-            .series(column)
-            .and_then(|series| series.device_allocated_size_bytes())
-            .map_err(|error| cudf_query_error(SIZE_OPERATION, "failed to measure the query vectors", error))?
-            as u64;
+    let (dimension, vector_bytes) = match &queries_binding.vector {
+        DenseVectorBinding::Columns(columns) => {
+            let bytes = columns.iter().map(|column| Ok(width(&column_type(column)?))).sum::<Result<u64>>()?;
+            (columns.len() as u64, bytes)
+        },
+        DenseVectorBinding::VectorColumn(column) => match column_type(column)? {
+            DataType::FixedSizeList(element, dimension) => {
+                let dimension = dimension.max(0) as u64;
+                (dimension, width(element.data_type()) * dimension)
+            },
+            DataType::List(element) | DataType::LargeList(element) => {
+                let dimension = longest_list(context, queries, column)?;
+                (dimension, width(element.data_type()) * dimension)
+            },
+            _ => (0, 0),
+        },
+    };
+    Ok(VectorRowsMemory {
+        row_bytes: rows.saturating_mul(vector_bytes + width(row_id)),
+        matrix_bytes: rows.saturating_mul(dimension * size_of::<f32>() as u64),
+    })
+}
+
+fn longest_list(context: &ExecutionContext, queries: &GpuResultHandle, column: &str) -> Result<u64> {
+    let relation = queries.read_on(context)?;
+    if relation.num_rows() == 0 {
+        return Ok(0);
     }
-    Ok(query_bytes.div_ceil((frame.num_rows() as u64).max(1)).saturating_mul(dataset_rows))
+    let runtime = context.runtime()?;
+    col(column)
+        .list()
+        .len()
+        .eval_in(relation.frame(), runtime.exec())
+        .and_then(|lengths| lengths.on(runtime.exec()).astype(TypeId::Int64))
+        .and_then(|lengths| lengths.on(runtime.exec()).max_value::<i64>())
+        .map(|length| length.unwrap_or(0).max(0) as u64)
+        .map_err(|error| cudf_query_error(SIZE_OPERATION, "failed to measure the query vectors", error))
 }
 
 /// Key of the index that `params` builds over `source` with the linked cuVS.
@@ -167,10 +243,9 @@ pub fn resident_vector_index_key(
 pub enum StoredIndexLoad {
     /// The index was loaded and published.
     Loaded(ResidentVectorIndexLease),
-    /// The directory has no usable index, so the caller builds one.
+    /// The directory has no index that can be loaded now, so the caller builds
+    /// one.
     Missing(ResidentVectorIndexBuildClaim),
-    /// The cache cannot hold the stored index now.
-    Bypass(VectorIndexCacheBypass),
 }
 
 /// Loads the claimed index of `build` from the index directory.

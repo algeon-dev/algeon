@@ -408,7 +408,8 @@ mod tests {
             (
                 "SELECT id, d0, d1 FROM points WHERE id > 1",
                 false,
-                "eligible, exact_search_if=matching_rows<=max(20000, 32*k*n_lists/n_probes)",
+                // No backend supplies a cache here.
+                "bypass(cache_disabled), exact_search_if=matching_rows<=max(20000, 32*k*n_lists/n_probes)",
             ),
         ] {
             let (_dir, plan, _diagnostics) = plan_over_points(&format!(

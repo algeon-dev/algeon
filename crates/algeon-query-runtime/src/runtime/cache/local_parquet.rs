@@ -22,7 +22,10 @@ use crate::runtime::{
     cache::{
         CacheResidency, CacheResidencyChargeTransaction, CacheResidencyDestruction, CacheResidencyPin,
         CacheResidencyState, CacheSourceActivity, CacheSourceEventSnapshot, cache_observation_fingerprint,
-        reclaim::{CacheReclaimer, ReclaimableCache},
+        reclaim::{
+            CacheAccess, CacheEntryClass, CacheReclaimer, CacheReservationRequest, ReclaimableCache,
+            ReservedCacheMemory,
+        },
     },
     gpu::DeviceLedger,
     resident::{GpuLocalParquetCachedResult, GpuResultHandle},
@@ -85,11 +88,11 @@ impl GpuLocalParquetSourceCachePromotionResult {
         }
     }
 
-    fn capacity_skipped(evicted_device_bytes: u64) -> Self {
+    fn capacity_skipped() -> Self {
         Self {
             outcome: GpuLocalParquetSourceCachePromotion::CapacitySkipped,
             retained_device_bytes: 0,
-            evicted_device_bytes,
+            evicted_device_bytes: 0,
             allocation_failure_code: None,
         }
     }
@@ -107,7 +110,7 @@ impl GpuLocalParquetSourceCachePromotionResult {
 struct GpuLocalParquetSourceCacheEntry {
     value: Arc<GpuLocalParquetCachedResult>,
     residency: CacheResidency,
-    last_access_epoch: u64,
+    last_access: CacheAccess,
 }
 
 #[derive(Default)]
@@ -135,16 +138,16 @@ struct GpuLocalParquetSourceCacheState {
 }
 
 impl GpuLocalParquetSourceCacheState {
-    fn oldest_evictable_entry(&self) -> Result<Option<(GpuLocalParquetSourceCacheKey, u64)>> {
-        let mut oldest: Option<(&GpuLocalParquetSourceCacheKey, u64)> = None;
+    fn oldest_evictable_key(&self) -> Result<Option<GpuLocalParquetSourceCacheKey>> {
+        let mut oldest: Option<(&GpuLocalParquetSourceCacheKey, CacheAccess)> = None;
         for (key, entry) in &self.entries {
             if entry.residency.state()? == CacheResidencyState::Evictable
-                && oldest.is_none_or(|(_key, oldest_epoch)| entry.last_access_epoch < oldest_epoch)
+                && oldest.is_none_or(|(_key, access)| entry.last_access.is_before(access))
             {
-                oldest = Some((key, entry.last_access_epoch));
+                oldest = Some((key, entry.last_access));
             }
         }
-        Ok(oldest.map(|(key, epoch)| (key.clone(), epoch)))
+        Ok(oldest.map(|(key, _access)| key.clone()))
     }
 
     fn record_event(
@@ -182,10 +185,20 @@ struct GpuLocalParquetSourceCacheInner {
 }
 
 impl ReclaimableCache for GpuLocalParquetSourceCacheInner {
-    fn oldest_evictable_epoch(self: Arc<Self>) -> Result<Option<u64>> {
+    fn entry_class(&self) -> CacheEntryClass {
+        CacheEntryClass::ColumnCopy
+    }
+
+    fn unpinned_entries(self: Arc<Self>) -> Result<Vec<(CacheAccess, u64)>> {
         let cache = GpuLocalParquetSourceCache { inner: self };
-        let state = cache.lock("oldest_evictable_epoch")?;
-        Ok(state.oldest_evictable_entry()?.map(|(_key, epoch)| epoch))
+        let state = cache.lock("unpinned_entries")?;
+        let mut unpinned = Vec::new();
+        for entry in state.entries.values() {
+            if entry.residency.state()? == CacheResidencyState::Evictable {
+                unpinned.push((entry.last_access, entry.residency.bytes()));
+            }
+        }
+        Ok(unpinned)
     }
 
     fn evict_one_lru(self: Arc<Self>) -> Result<Option<u64>> {
@@ -417,7 +430,7 @@ impl GpuLocalParquetSourceCache {
             if state.closed {
                 return Err(source_cache_closed(OPERATION));
             }
-            let access_epoch = self.inner.reclaimer.next_epoch();
+            let last_access = self.inner.reclaimer.record_access();
             if state.entries.contains_key(&key) {
                 let hit = {
                     let entry = state.entries.get_mut(&key).expect("entry existence was checked above");
@@ -433,7 +446,7 @@ impl GpuLocalParquetSourceCache {
                     }
                     match entry.residency.try_pin()? {
                         Some(pin) => {
-                            entry.last_access_epoch = access_epoch;
+                            entry.last_access = last_access;
                             Some((GpuLocalParquetSourceCachePin::new(pin), Arc::clone(&entry.value)))
                         },
                         None => None,
@@ -556,7 +569,7 @@ impl GpuLocalParquetSourceCache {
             if state.closed {
                 return Err(source_cache_closed("query_engine.gpu_local_parquet_source_cache.get"));
             }
-            let access_epoch = self.inner.reclaimer.next_epoch();
+            let last_access = self.inner.reclaimer.record_access();
             let lookup = {
                 let Some(entry) = state.entries.get_mut(key) else {
                     state.lookup_misses = state.lookup_misses.saturating_add(1);
@@ -576,7 +589,7 @@ impl GpuLocalParquetSourceCache {
                     state.lookup_misses = state.lookup_misses.saturating_add(1);
                     return Ok(None);
                 };
-                entry.last_access_epoch = access_epoch;
+                entry.last_access = last_access;
                 (pin, Arc::clone(&entry.value), entry.residency.bytes())
             };
             state.lookup_hits = state.lookup_hits.saturating_add(1);
@@ -756,26 +769,16 @@ impl GpuLocalParquetSourceCache {
         copy: impl FnOnce() -> Result<GpuLocalParquetCachedResult>,
     ) -> Result<GpuLocalParquetSourceCachePromotionResult> {
         const PROMOTION_OPERATION: &str = "query_engine.gpu_local_parquet_source_cache.promote";
-        let mut evicted_device_bytes = 0u64;
-        let mut transaction = loop {
-            if let Some(transaction) =
-                CacheResidency::begin_attempt_owned(self.inner.ledger.clone(), reservation_bytes)?
-            {
-                break transaction;
-            }
-            let Some(evicted) = self.inner.reclaimer.evict_one_lru()? else {
-                self.clear_promotion(&key)?;
-                return Ok(GpuLocalParquetSourceCachePromotionResult::capacity_skipped(evicted_device_bytes));
-            };
-            evicted_device_bytes = evicted_device_bytes.checked_add(evicted).ok_or_else(|| {
-                QueryError::new(
-                    QueryErrorCode::Internal,
-                    PROMOTION_OPERATION,
-                    "source-cache eviction byte total overflowed",
-                )
-                .with_fact("reason", "source_cache_evicted_bytes_overflow")
-            })?;
+        let request = CacheReservationRequest {
+            class: CacheEntryClass::ColumnCopy,
+            minimum_bytes: reservation_bytes,
+            wanted_bytes: reservation_bytes,
         };
+        let Some(reserved) = self.inner.reclaimer.reserve(&self.inner.ledger, request)? else {
+            self.clear_promotion(&key)?;
+            return Ok(GpuLocalParquetSourceCachePromotionResult::capacity_skipped());
+        };
+        let ReservedCacheMemory { charge: mut transaction, evicted_bytes: evicted_device_bytes, .. } = reserved;
 
         if let Err(error) = context.check_cancellation(PROMOTION_OPERATION) {
             self.clear_promotion(&key)?;
@@ -826,7 +829,7 @@ impl GpuLocalParquetSourceCache {
             return Ok(GpuLocalParquetSourceCachePromotionResult::allocation_failed(evicted_device_bytes, None));
         }
 
-        let residency = transaction.commit_evictable();
+        let residency = transaction.commit_evictable()?;
         let mut state = match self.lock("promote.commit") {
             Ok(state) => state,
             Err(error) => {
@@ -854,11 +857,8 @@ impl GpuLocalParquetSourceCache {
             )
             .with_fact("reason", "source_cache_promotion_lost"));
         }
-        let access_epoch = self.inner.reclaimer.next_epoch();
-        state.entries.insert(
-            key,
-            GpuLocalParquetSourceCacheEntry { value: Arc::new(value), residency, last_access_epoch: access_epoch },
-        );
+        let last_access = self.inner.reclaimer.record_access();
+        state.entries.insert(key, GpuLocalParquetSourceCacheEntry { value: Arc::new(value), residency, last_access });
         Ok(GpuLocalParquetSourceCachePromotionResult::inserted(copied_device_bytes, evicted_device_bytes))
     }
 
@@ -906,7 +906,7 @@ impl GpuLocalParquetSourceCache {
     fn evict_one_lru(&self) -> Result<Option<u64>> {
         let (entry, destruction) = {
             let mut state = self.lock("evict_one_lru")?;
-            let Some((key, _epoch)) = state.oldest_evictable_entry()? else {
+            let Some(key) = state.oldest_evictable_key()? else {
                 return Ok(None);
             };
             let entry = state.entries.remove(&key).ok_or_else(|| {
@@ -973,12 +973,7 @@ impl GpuLocalParquetSourceCache {
         transaction: CacheResidencyChargeTransaction,
         error: QueryError,
     ) -> Result<()> {
-        let residency = transaction.commit_evictable();
-        let destruction = residency.begin_eviction()?.ok_or_else(|| {
-            QueryError::new(QueryErrorCode::Internal, OPERATION, "uncommitted source cache value could not be sealed")
-                .with_fact("reason", "source_cache_uncommitted_destruction_lost")
-        })?;
-        destruction.retain_charge_after_failed_destruction()?;
+        transaction.retain_charge_after_unsafe_teardown();
         self.inner.ledger.close_admission_if_open("source_cache_destruction_sync_failed")?;
         Err(error)
     }

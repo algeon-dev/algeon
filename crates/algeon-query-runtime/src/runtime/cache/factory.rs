@@ -87,7 +87,7 @@ impl DeviceCacheAllocationFactory {
     /// Lease the shared domain for the graph-cache subdomain.
     #[cfg(feature = "cugraph")]
     pub(crate) fn graph_cache(&self) -> Result<GpuResidentGraphCache> {
-        GpuResidentGraphCache::new(self.ledger.clone(), (*self.domain).clone())
+        GpuResidentGraphCache::new(self.ledger.clone(), (*self.domain).clone(), self.reclaimer.clone())
     }
 
     /// Lease the shared domain for the vector-index cache subdomain.

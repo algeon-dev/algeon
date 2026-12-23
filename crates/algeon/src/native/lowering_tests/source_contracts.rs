@@ -12,7 +12,7 @@ use datafusion::{
 use parquet::arrow::{ArrowWriter, RowNumber};
 use query_planning::{
     plan::{VectorIndexCacheBypass, VectorRelationBinding, VectorRowIdBinding, vector_dataset_fingerprint},
-    source::CredentialMode,
+    source::{CredentialMode, local_content_identity},
 };
 use query_runtime::runtime::{S3SourceStorageProfile, SourceStorageProfile};
 
@@ -669,12 +669,18 @@ fn full_file_byte_range_coalesces_to_native_source() {
     let source = native_local_parquet_source(result.selected_plan());
     assert_eq!(source.file_count(), 1);
     assert_eq!(source.files[0].file_size_bytes, Some(fs::metadata(&path).unwrap().len()));
-    let expected_stable_id_prefix = format!("local:{}:{}:mtime=", path.display(), fs::metadata(&path).unwrap().len());
-    assert!(
-        source.files[0].stable_id.starts_with(&expected_stable_id_prefix),
-        "stable id should include local path, size, and mtime: {}",
-        source.files[0].stable_id
-    );
+    assert_eq!(source.files[0].stable_id, local_content_identity(&path).unwrap());
+    // A replacement that keeps the size and the modification time, as `cp -p` does.
+    let replacement = dir.join("replacement");
+    fs::copy(&path, &replacement).unwrap();
+    let times = fs::FileTimes::new().set_modified(fs::metadata(&path).unwrap().modified().unwrap());
+    fs::File::open(&replacement).unwrap().set_times(times).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    let plan = aggregate_sort_limit_plan(parquet_scan_with_byte_range(&path), Operator::Plus);
+    let replaced = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
+    let replaced = native_local_parquet_source(replaced.selected_plan());
+    assert_eq!(replaced.files[0].file_size_bytes, source.files[0].file_size_bytes);
+    assert_ne!(replaced.files[0].stable_id, source.files[0].stable_id);
     assert!(source.diagnostics.direct_device_read);
     assert_eq!(source.diagnostics.ranged_file_count, 1);
     assert_eq!(source.diagnostics.byte_range_disposition.as_str(), "coalesced_full_files");

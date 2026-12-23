@@ -180,8 +180,10 @@ Bug fixes:
   Upstream caches search kernels without the metric, so a cosine search after
   an inner product search of the same shape returns distances that are one too
   low.
-- A process that ran a filtered CAGRA search exits cleanly. Upstream frees a
-  cached filter payload on a destroyed stream when the process ends.
+- A filtered CAGRA search frees the device copy of its filter payload after the
+  launch. Upstream keeps 512 bytes of device memory for almost every search
+  until the process ends, and then frees them on a destroyed stream, which can
+  crash the process.
 
 Build:
 

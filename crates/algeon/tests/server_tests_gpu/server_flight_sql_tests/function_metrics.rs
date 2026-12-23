@@ -265,17 +265,19 @@ async fn exported_lookups_follow_the_rows_of_filtered_and_stored_index_searches(
     let toml = format!("{CACHED_DEVICE}\n[vector_indexes]\ndirectory = {:?}\n", dir.path().join("indexes"));
     let rerun = sock_search("category = 'socks'");
     let entry = |outcome: &str, reason: &str, matching: u64| {
+        let exact_search = if outcome == "bypass" { "used" } else { "many_rows" };
         format!(
             "outcome={outcome},bypass_reason={reason},shard=none,shard_count=none,\
-             matching_rows={matching},dataset_rows=100000"
+             matching_rows={matching},dataset_rows=100000,exact_search={exact_search},evicted_bytes=0"
         )
     };
 
     let collector = Collector::default();
     let mut server = ExportingServer::start(dir.path(), &toml, &["items"], &collector).await;
+    let mut neighbors = Vec::new();
     for (correlation_id, sql) in [("rerun", &rerun), ("selective", &sock_search("category = 'socks' AND id < 100"))] {
         server.client.set_header("x-algeon-correlation-id", correlation_id);
-        execute_batches(&mut server.client, sql).await;
+        neighbors.push(execute_batches(&mut server.client, sql).await);
     }
     assert_eq!(
         server.execution_stat("rerun", "vector_index_cache_rows").await,
@@ -308,7 +310,7 @@ async fn exported_lookups_follow_the_rows_of_filtered_and_stored_index_searches(
     let collector = Collector::default();
     let mut server = ExportingServer::start(dir.path(), &toml, &["items"], &collector).await;
     server.client.set_header("x-algeon-correlation-id", "loaded");
-    execute_batches(&mut server.client, &rerun).await;
+    assert_eq!(execute_batches(&mut server.client, &rerun).await, neighbors[0]);
     assert_eq!(
         server.execution_stat("loaded", "vector_index_cache_rows").await,
         format!("{}|{}", entry("bypass", "incomplete_search", 25_000), entry("loaded", "none", 25_000))
@@ -329,7 +331,9 @@ fn point_search(table: &str) -> String {
 
 /// One `vector_index_cache_rows` entry of a two-shard search.
 fn shard_entry(outcome: &str, reason: &str, shard: u64) -> String {
-    format!("outcome={outcome},bypass_reason={reason},shard={shard},shard_count=2,matching_rows=none,dataset_rows=none")
+    format!(
+        "outcome={outcome},bypass_reason={reason},shard={shard},shard_count=2,matching_rows=none,dataset_rows=none,exact_search=none,evicted_bytes=0"
+    )
 }
 
 /// Each row group is one shard. A shard of 20,000 rows or fewer is searched

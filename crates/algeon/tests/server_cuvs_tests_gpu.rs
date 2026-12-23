@@ -339,7 +339,7 @@ async fn concurrent_flight_sql_clients_build_a_missing_index_once_and_share_it()
         assert_eq!(neighbors[1], neighbors[0], "{query}");
         let stats = sealed_query_stats(&mut client, &format!("cuvs_ivf_flat-{query}")).await;
         let expected = format!(
-            "outcome={outcome},bypass_reason=none,shard=none,shard_count=none,matching_rows=32768,dataset_rows=65536"
+            "outcome={outcome},bypass_reason=none,shard=none,shard_count=none,matching_rows=32768,dataset_rows=65536,exact_search=many_rows"
         );
         assert_eq!(index_cache_outcome(&stats), expected, "{query}");
         assert!(!stats.contains("8675309"), "{stats}");
@@ -377,7 +377,7 @@ async fn concurrent_flight_sql_clients_build_a_missing_index_once_and_share_it()
     for shard in 0..2 {
         let count = |outcome: &str| {
             let row = format!(
-                "outcome={outcome},bypass_reason=none,shard={shard},shard_count=2,matching_rows=none,dataset_rows=none"
+                "outcome={outcome},bypass_reason=none,shard={shard},shard_count=2,matching_rows=none,dataset_rows=none,exact_search=none"
             );
             outcomes.iter().filter(|cell| cell.contains(&row)).count()
         };
@@ -458,10 +458,13 @@ fn neighbor_ids(batches: &[RecordBatch]) -> Vec<i64> {
 
 /// The `vector_index_cache_rows` cell of one search over a whole table.
 fn unfiltered_outcome(outcome: &str) -> String {
-    format!("outcome={outcome},bypass_reason=none,shard=none,shard_count=none,matching_rows=none,dataset_rows=none")
+    format!(
+        "outcome={outcome},bypass_reason=none,shard=none,shard_count=none,matching_rows=none,dataset_rows=none,exact_search=none"
+    )
 }
 
-/// Reads the `vector_index_cache_rows` cell of the `[execution]` report.
+/// Reads the `vector_index_cache_rows` cell of the `[execution]` report without
+/// the evicted bytes, which depend on the column copies in the cache.
 fn index_cache_outcome(stats: &str) -> String {
     let (_, execution) = stats.split_once("\n[execution]\n").expect("execution section");
     let mut lines = execution.lines().filter(|line| !line.starts_with('#'));
@@ -469,7 +472,9 @@ fn index_cache_outcome(stats: &str) -> String {
         .next()
         .and_then(|header| header.split('\t').position(|name| name == "vector_index_cache_rows"))
         .expect("index cache column");
-    lines.next().and_then(|row| row.split('\t').nth(column)).expect("index cache cell").to_string()
+    let cell = lines.next().and_then(|row| row.split('\t').nth(column)).expect("index cache cell");
+    let rows = cell.split('|').map(|row| row.split_once(",evicted_bytes=").expect("evicted bytes").0);
+    rows.collect::<Vec<_>>().join("|")
 }
 
 /// Polls `GetQueryStats` for a query or correlation ID until the attempt report seals.

@@ -17,7 +17,7 @@ use datafusion::{
 use query_engine::exec::output::{PlanMetrics, QueryExecutionOutcome, QueryOutput};
 use query_planning::{error::QueryError, plan::VectorIndexCacheBypass};
 use query_runtime::{
-    metrics::{JoinOperatorMetrics, QueryMetrics},
+    metrics::{JoinOperatorMetrics, QueryMetrics, VectorExactSearch},
     observability::{
         AttemptId, QueryAttemptReport, RuntimeObservationConfig,
         graph_observation::{GraphClaimExecutionState, GraphMeasuredPeakRow},
@@ -707,6 +707,8 @@ impl AlgeonNativeMetrics {
                     "dataset_rows",
                     row.row_filter.map_or_else(|| "none".to_string(), |rows| rows.dataset_rows.to_string()),
                 )
+                .with_new_label("exact_search", row.exact_search.map_or("none", VectorExactSearch::as_str))
+                .with_new_label("evicted_bytes", row.evicted_bytes.to_string())
                 .global_counter(metric_name::native_vector_index_cache_rows())
                 .add(1);
         }

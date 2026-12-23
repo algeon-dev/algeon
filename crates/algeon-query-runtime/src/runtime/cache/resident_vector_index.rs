@@ -40,7 +40,9 @@ pub use super::vector_index_store::{IndexFiles, StoredIndexContents, StoredVecto
 use super::{
     CacheResidency, CacheResidencyChargeTransaction, CacheResidencyDestruction, CacheResidencyPin, CacheResidencyState,
     CacheVectorIndexActivity,
-    reclaim::{CacheReclaimer, ReclaimableCache},
+    reclaim::{
+        CacheAccess, CacheEntryClass, CacheReclaimer, CacheReservationRequest, ReclaimableCache, ReservedCacheMemory,
+    },
     scope_teardown::prove_scope_empty,
     vector_index_store::VectorIndexStore,
 };
@@ -50,8 +52,8 @@ use crate::{
 };
 
 const OPERATION: &str = "query_engine.runtime.cache.resident_vector_index";
-/// Failed builds remembered, by reservation and by dataset, so that a key which
-/// cannot be cached is not rebuilt per query.
+/// Failed builds remembered per reason, so that a key which cannot be cached is
+/// not rebuilt per query.
 const MAX_REMEMBERED_FAILURES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +100,7 @@ struct Entry {
 
 struct CachedEntry {
     entry: Arc<Entry>,
-    last_access_epoch: u64,
+    last_access: CacheAccess,
 }
 
 #[derive(Default)]
@@ -109,6 +111,9 @@ struct State {
     shortfalls: VecDeque<(ResidentVectorIndexKey, u64)>,
     /// Datasets with a row that no index can store, most recent last.
     unindexable: VecDeque<ResidentVectorIndexKey>,
+    /// Memory limits of queries that could not read a whole dataset, most
+    /// recent last.
+    oversized: VecDeque<(ResidentVectorIndexKey, u64)>,
     destructions_in_progress: usize,
     lookup_hits: u64,
     lookup_misses: u64,
@@ -120,24 +125,16 @@ struct State {
 }
 
 impl State {
-    fn oldest_evictable_entry(&self) -> Result<Option<(ResidentVectorIndexKey, u64)>> {
-        let mut oldest: Option<(&ResidentVectorIndexKey, u64)> = None;
+    fn oldest_evictable_key(&self) -> Result<Option<ResidentVectorIndexKey>> {
+        let mut oldest: Option<(&ResidentVectorIndexKey, CacheAccess)> = None;
         for (key, cached) in &self.entries {
             if cached.entry.residency.state()? == CacheResidencyState::Evictable
-                && oldest.is_none_or(|(_key, oldest_epoch)| cached.last_access_epoch < oldest_epoch)
+                && oldest.is_none_or(|(_key, access)| cached.last_access.is_before(access))
             {
-                oldest = Some((key, cached.last_access_epoch));
+                oldest = Some((key, cached.last_access));
             }
         }
-        Ok(oldest.map(|(key, epoch)| (key.clone(), epoch)))
-    }
-
-    fn remember_shortfall(&mut self, key: &ResidentVectorIndexKey, bytes: u64) {
-        self.shortfalls.retain(|(existing, _bytes)| existing != key);
-        if self.shortfalls.len() == MAX_REMEMBERED_FAILURES {
-            self.shortfalls.pop_front();
-        }
-        self.shortfalls.push_back((key.clone(), bytes));
+        Ok(oldest.map(|(key, _access)| key.clone()))
     }
 
     fn remember_unindexable(&mut self, key: &ResidentVectorIndexKey) {
@@ -146,10 +143,19 @@ impl State {
         }
         self.unindexable.push_back(key.clone());
     }
+}
 
-    fn shortfall(&self, key: &ResidentVectorIndexKey) -> u64 {
-        self.shortfalls.iter().find(|(existing, _bytes)| existing == key).map_or(0, |(_key, bytes)| *bytes)
+/// Replaces the value of `key`. The oldest key leaves a full list.
+fn remember_bytes(list: &mut VecDeque<(ResidentVectorIndexKey, u64)>, key: &ResidentVectorIndexKey, bytes: u64) {
+    list.retain(|(existing, _bytes)| existing != key);
+    if list.len() == MAX_REMEMBERED_FAILURES {
+        list.pop_front();
     }
+    list.push_back((key.clone(), bytes));
+}
+
+fn remembered_bytes(list: &VecDeque<(ResidentVectorIndexKey, u64)>, key: &ResidentVectorIndexKey) -> u64 {
+    list.iter().find(|(existing, _bytes)| existing == key).map_or(0, |(_key, bytes)| *bytes)
 }
 
 struct Inner {
@@ -234,8 +240,8 @@ impl GpuResidentVectorIndexCache {
                     let pin = cached.entry.residency.try_pin()?.ok_or_else(|| {
                         invariant("a retained vector-index entry refused a pin", "vector_index_pin_refused")
                     })?;
-                    cached.last_access_epoch = self.inner.reclaimer.next_epoch();
-                    let lease = ResidentVectorIndexLease::new(&self.inner, &cached.entry, pin)?;
+                    cached.last_access = self.inner.reclaimer.record_access();
+                    let lease = ResidentVectorIndexLease::new(&self.inner, &cached.entry, pin, 0)?;
                     if !waited {
                         state.lookup_hits = state.lookup_hits.saturating_add(1);
                     }
@@ -292,8 +298,9 @@ impl GpuResidentVectorIndexCache {
     }
 
     /// Pins the entry for `key` without counting a lookup, or returns `None`
-    /// when no entry is retained. A search over several indexes keeps those it
-    /// has read, so that the build of one does not evict another.
+    /// when no entry is retained. A search over several indexes pins those that
+    /// it will read and those that it has read, so that the build of one does
+    /// not evict another.
     #[doc(hidden)]
     pub fn retain(&self, key: &ResidentVectorIndexKey) -> Result<Option<ResidentVectorIndexLease>> {
         let state = self.inner.lock("retain")?;
@@ -304,7 +311,7 @@ impl GpuResidentVectorIndexCache {
             .entry
             .residency
             .try_pin()?
-            .map(|pin| ResidentVectorIndexLease::new(&self.inner, &cached.entry, pin))
+            .map(|pin| ResidentVectorIndexLease::new(&self.inner, &cached.entry, pin, 0))
             .transpose()
     }
 
@@ -322,7 +329,8 @@ impl GpuResidentVectorIndexCache {
         let Some(lease) = self.retain(key)? else {
             return Ok(None);
         };
-        let Some(mut reservation) = CacheReservation::begin(&self.inner, INDEX_WRITE_DEVICE_BYTES)? else {
+        let reserved = CacheReservation::begin(&self.inner, INDEX_WRITE_DEVICE_BYTES, INDEX_WRITE_DEVICE_BYTES)?;
+        let Some(mut reservation) = reserved else {
             return Err(QueryError::new(
                 QueryErrorCode::QueryBudgetUnavailable,
                 OPERATION,
@@ -339,6 +347,22 @@ impl GpuResidentVectorIndexCache {
         drop(lease);
         reservation.release_after_teardown()?;
         written.map(Some)
+    }
+
+    /// Whether a query with a memory limit of at least `query_budget_bytes`
+    /// could not read the dataset of `key`.
+    #[doc(hidden)]
+    pub fn is_remembered_as_oversized(&self, key: &ResidentVectorIndexKey, query_budget_bytes: u64) -> Result<bool> {
+        let state = self.inner.lock("is_remembered_as_oversized")?;
+        Ok(query_budget_bytes <= remembered_bytes(&state.oversized, key))
+    }
+
+    /// Remembers that a query with a memory limit of `query_budget_bytes`
+    /// could not read the dataset of `key` to build its index.
+    #[doc(hidden)]
+    pub fn remember_oversized_dataset(&self, key: &ResidentVectorIndexKey, query_budget_bytes: u64) -> Result<()> {
+        remember_bytes(&mut self.inner.lock("remember_oversized")?.oversized, key, query_budget_bytes);
+        Ok(())
     }
 
     pub(crate) fn activity(&self) -> Result<CacheVectorIndexActivity> {
@@ -384,7 +408,7 @@ impl GpuResidentVectorIndexCache {
             if state.entries.is_empty() && state.builds.is_empty() && state.destructions_in_progress == 0 {
                 return primary_error.map_or(Ok(()), Err);
             }
-            if state.oldest_evictable_entry()?.is_some() {
+            if state.oldest_evictable_key()?.is_some() {
                 continue;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -411,7 +435,7 @@ impl Inner {
     fn evict_oldest(&self) -> Result<Option<u64>> {
         let (entry, destruction) = {
             let mut state = self.lock("evict_oldest")?;
-            let Some((key, _epoch)) = state.oldest_evictable_entry()? else {
+            let Some(key) = state.oldest_evictable_key()? else {
                 return Ok(None);
             };
             let cached = state
@@ -476,8 +500,19 @@ impl Inner {
 }
 
 impl ReclaimableCache for Inner {
-    fn oldest_evictable_epoch(self: Arc<Self>) -> Result<Option<u64>> {
-        Ok(self.lock("oldest_evictable_epoch")?.oldest_evictable_entry()?.map(|(_key, epoch)| epoch))
+    fn entry_class(&self) -> CacheEntryClass {
+        CacheEntryClass::BuiltObject
+    }
+
+    fn unpinned_entries(self: Arc<Self>) -> Result<Vec<(CacheAccess, u64)>> {
+        let state = self.lock("unpinned_entries")?;
+        let mut unpinned = Vec::new();
+        for cached in state.entries.values() {
+            if cached.entry.residency.state()? == CacheResidencyState::Evictable {
+                unpinned.push((cached.last_access, cached.entry.residency.bytes()));
+            }
+        }
+        Ok(unpinned)
     }
 
     fn evict_one_lru(self: Arc<Self>) -> Result<Option<u64>> {
@@ -512,66 +547,45 @@ impl ResidentVectorIndexBuildClaim {
         }
     }
 
-    /// Reserves `bytes` of cache memory for an index that is loaded instead of
-    /// built. Bytes that an earlier build exhausted do not count, because the
-    /// size of a stored index is known.
-    pub fn reserve_load(self, bytes: u64) -> Result<ResidentVectorIndexReservation> {
-        if bytes > self.cache_share_bytes() {
-            return self
-                .bypass(VectorIndexCacheBypass::EntryLargerThanCacheShare)
-                .map(ResidentVectorIndexReservation::Bypass);
-        }
-        self.reserve_between(bytes, bytes, 0)
+    /// Reserves cache memory for an index that is loaded instead of built:
+    /// `load_bytes`, or what the share has left of them if that is not less
+    /// than `resident_bytes`, the size of the loaded index. Returns the claim
+    /// when it is less. Bytes that an earlier build exhausted do not count,
+    /// because the size of a stored index is known.
+    pub fn reserve_load(
+        self,
+        resident_bytes: u64,
+        load_bytes: u64,
+    ) -> Result<std::result::Result<ResidentVectorIndexInsertTransaction, Self>> {
+        Ok(match CacheReservation::begin(&self.cache, resident_bytes, load_bytes)? {
+            Some(reservation) => Ok(ResidentVectorIndexInsertTransaction { reservation, claim: self }),
+            None => Err(self),
+        })
     }
 
     /// Reserves cache memory for the build, evicting unpinned entries of the
-    /// device's caches in least-recently-used order.
+    /// device's caches as the reclaimer allows.
     ///
     /// `minimum_bytes` is a lower bound on what the build holds at once and
     /// `build_bytes` its expected peak. The returned scope cannot
     /// allocate more than the reservation. A key whose earlier build exhausted
     /// its reservation gets twice that amount, up to the cache share. When
-    /// pinned entries hold part of the share, the reservation shrinks to the
-    /// rest, unless an earlier build already exhausted that much.
+    /// pinned entries and other builds hold part of the share, the reservation
+    /// shrinks to the rest, unless an earlier build already exhausted that much.
+    /// A bypassed reservation evicted nothing.
     pub fn reserve(self, minimum_bytes: u64, build_bytes: u64) -> Result<ResidentVectorIndexReservation> {
         let cache_share = self.cache.ledger.profile().cache_cap_bytes;
-        let shortfall = self.cache.lock("reserve")?.shortfall(&self.key);
+        let shortfall = remembered_bytes(&self.cache.lock("reserve")?.shortfalls, &self.key);
         if minimum_bytes > cache_share || shortfall >= cache_share {
             return self
                 .bypass(VectorIndexCacheBypass::EntryLargerThanCacheShare)
                 .map(ResidentVectorIndexReservation::Bypass);
         }
         let wanted = build_bytes.max(minimum_bytes).max(shortfall.saturating_mul(2)).min(cache_share);
-        self.reserve_between(minimum_bytes, wanted, shortfall)
-    }
-
-    /// Reserves `wanted` bytes, or what pinned entries leave of them. Less
-    /// than `minimum_bytes`, or no more than `exhausted`, bypasses the cache.
-    fn reserve_between(
-        self,
-        minimum_bytes: u64,
-        wanted: u64,
-        exhausted: u64,
-    ) -> Result<ResidentVectorIndexReservation> {
-        let cache_share = self.cache.ledger.profile().cache_cap_bytes;
-        // Evicting cannot help while pinned entries hold the bytes.
-        let available = || Ok(cache_share.saturating_sub(self.cache.ledger.snapshot()?.cache_pinned_in_use_bytes));
-        let reservation = loop {
-            let bytes = wanted.min(available()?);
-            if bytes < minimum_bytes || bytes <= exhausted {
-                break None;
-            }
-            if let Some(reservation) = CacheReservation::try_begin(&self.cache, bytes)? {
-                break Some(reservation);
-            }
-            if self.cache.reclaimer.evict_one_lru()?.is_none() {
-                break None;
-            }
-        };
-        match reservation {
+        match CacheReservation::begin(&self.cache, minimum_bytes.max(shortfall + 1), wanted)? {
             Some(reservation) => Ok(ResidentVectorIndexReservation::Reserved(ResidentVectorIndexInsertTransaction {
-                claim: self,
                 reservation,
+                claim: self,
             })),
             None => self.bypass(VectorIndexCacheBypass::CacheShareInUse).map(ResidentVectorIndexReservation::Bypass),
         }
@@ -616,24 +630,18 @@ struct CacheReservation {
     /// `None` after the reservation was released or became an entry.
     held: Option<(cudf::CacheAllocationScope, CacheResidencyChargeTransaction)>,
     bytes: u64,
+    /// Bytes of other entries that were evicted for the reservation.
+    evicted_bytes: u64,
 }
 
 impl CacheReservation {
-    /// Reserves `bytes`, evicting unpinned entries of the device's caches in
-    /// least-recently-used order. Returns `None` when they do not free enough.
-    fn begin(cache: &Arc<Inner>, bytes: u64) -> Result<Option<Self>> {
-        loop {
-            if let Some(reservation) = Self::try_begin(cache, bytes)? {
-                return Ok(Some(reservation));
-            }
-            if cache.reclaimer.evict_one_lru()?.is_none() {
-                return Ok(None);
-            }
-        }
-    }
-
-    fn try_begin(cache: &Arc<Inner>, bytes: u64) -> Result<Option<Self>> {
-        let Some(charge) = CacheResidency::begin_attempt_owned(cache.ledger.clone(), bytes)? else {
+    /// Reserves `wanted_bytes`, or as much of them as the share can free but
+    /// not less than `minimum_bytes`. Otherwise returns `None` and evicts nothing.
+    fn begin(cache: &Arc<Inner>, minimum_bytes: u64, wanted_bytes: u64) -> Result<Option<Self>> {
+        let request = CacheReservationRequest { class: CacheEntryClass::BuiltObject, minimum_bytes, wanted_bytes };
+        let Some(ReservedCacheMemory { charge, bytes, evicted_bytes }) =
+            cache.reclaimer.reserve(&cache.ledger, request)?
+        else {
             return Ok(None);
         };
         let scope = cache.allocation_domain.allocation_scope_with_limit(bytes).map_err(|error| {
@@ -641,7 +649,7 @@ impl CacheReservation {
                 .with_fact("device_ordinal", cache.ledger.device_ordinal())
                 .with_fact("cache_allocation_domain_id", cache.allocation_domain.id())
         })?;
-        Ok(Some(Self { cache: Arc::clone(cache), held: Some((scope, charge)), bytes }))
+        Ok(Some(Self { cache: Arc::clone(cache), held: Some((scope, charge)), bytes, evicted_bytes }))
     }
 
     fn runtime(&self) -> Result<Arc<cudf::Runtime>> {
@@ -694,14 +702,21 @@ fn consumed_reservation() -> QueryError {
 #[must_use = "commit the built index or abort the reservation"]
 #[doc(hidden)]
 pub struct ResidentVectorIndexInsertTransaction {
-    claim: ResidentVectorIndexBuildClaim,
+    // Dropped before the claim, so that a waiting caller which becomes the
+    // next builder finds the bytes of this one released.
     reservation: CacheReservation,
+    claim: ResidentVectorIndexBuildClaim,
 }
 
 impl ResidentVectorIndexInsertTransaction {
     /// Runtime whose allocations belong to the prospective entry.
     pub fn runtime(&self) -> Result<Arc<cudf::Runtime>> {
         self.reservation.runtime()
+    }
+
+    /// Bytes of other cache entries that were evicted for this reservation.
+    pub fn evicted_bytes(&self) -> u64 {
+        self.reservation.evicted_bytes
     }
 
     /// Publishes the built `index` and returns a pin on it. `index` must own
@@ -759,15 +774,15 @@ impl ResidentVectorIndexInsertTransaction {
             return Err(cache_closed());
         }
         let (allocation_scope, charge) = self.reservation.held.take().ok_or_else(consumed_reservation)?;
-        let entry =
-            Arc::new(Entry { index: Mutex::new(Some(index)), allocation_scope, residency: charge.commit_evictable() });
+        let residency = charge.commit_evictable()?;
+        let entry = Arc::new(Entry { index: Mutex::new(Some(index)), allocation_scope, residency });
         let pin = entry
             .residency
             .try_pin()?
             .ok_or_else(|| invariant("a new vector-index entry refused a pin", "vector_index_pin_refused"))?;
-        let lease = ResidentVectorIndexLease::new(&cache, &entry, pin)?;
-        let last_access_epoch = cache.reclaimer.next_epoch();
-        state.entries.insert(self.claim.key.clone(), CachedEntry { entry, last_access_epoch });
+        let lease = ResidentVectorIndexLease::new(&cache, &entry, pin, self.reservation.evicted_bytes)?;
+        let last_access = cache.reclaimer.record_access();
+        state.entries.insert(self.claim.key.clone(), CachedEntry { entry, last_access });
         state.shortfalls.retain(|(key, _bytes)| *key != self.claim.key);
         state.insertions = state.insertions.saturating_add(1);
         state.loads = state.loads.saturating_add(u64::from(loaded));
@@ -793,7 +808,7 @@ impl ResidentVectorIndexInsertTransaction {
         };
         let cache = Arc::clone(&self.claim.cache);
         let mut state = cache.lock("abort_exhausted")?;
-        state.remember_shortfall(&self.claim.key, self.reservation.bytes);
+        remember_bytes(&mut state.shortfalls, &self.claim.key, self.reservation.bytes);
         self.claim.resolve_locked(&mut state, BuildOutcome::Bypassed(reason));
         Ok(reason)
     }
@@ -826,17 +841,31 @@ pub struct ResidentVectorIndexLease {
     index: Option<Arc<dyn RetainedVectorIndex>>,
     reader: Mutex<Option<Arc<cudf::Runtime>>>,
     pin: Option<CacheResidencyPin>,
+    /// Bytes of other entries that were evicted to insert this one.
+    evicted_bytes: u64,
 }
 
 impl ResidentVectorIndexLease {
-    fn new(cache: &Arc<Inner>, entry: &Arc<Entry>, pin: CacheResidencyPin) -> Result<Self> {
+    fn new(cache: &Arc<Inner>, entry: &Arc<Entry>, pin: CacheResidencyPin, evicted_bytes: u64) -> Result<Self> {
         let index = entry
             .index
             .lock()
             .map_err(|_error| poisoned("pin"))?
             .clone()
             .ok_or_else(|| invariant("a pinned vector-index entry has no index", "vector_index_missing"))?;
-        Ok(Self { cache: Arc::clone(cache), index: Some(index), reader: Mutex::new(None), pin: Some(pin) })
+        Ok(Self {
+            cache: Arc::clone(cache),
+            index: Some(index),
+            reader: Mutex::new(None),
+            pin: Some(pin),
+            evicted_bytes,
+        })
+    }
+
+    /// Bytes of other cache entries that were evicted to insert this index.
+    /// Zero for an index that was already retained.
+    pub fn evicted_bytes(&self) -> u64 {
+        self.evicted_bytes
     }
 
     /// Returns the index for native work submitted on `reader`.
@@ -912,7 +941,13 @@ fn poisoned(action: &'static str) -> QueryError {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::{fs, sync::mpsc, thread, time::Duration};
+    use std::{
+        fs,
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
 
     use arrow::datatypes::{DataType, Field, Schema};
     use query_planning::{
@@ -934,7 +969,9 @@ pub(super) mod tests {
                 GpuLocalParquetSourceCachePromotion,
                 tests::{ledger, source_fixture},
             },
+            vector_index_store::tests::private_directory,
         },
+        gpu::LedgerTransitionKind,
     };
 
     const MIB: u64 = 1024 * 1024;
@@ -961,7 +998,7 @@ pub(super) mod tests {
         ]));
         let mut source =
             LocalParquetSource::new("/tmp/algeon-vector-index.parquet", schema, vec!["id".into(), "vector".into()]);
-        source.files[0].stable_id = "local:/tmp/algeon-vector-index.parquet:mtime=1".into();
+        source.files[0].stable_id = "local:/tmp/algeon-vector-index.parquet:mtime=1:ctime=1:inode=1".into();
         source.files[0].file_size_bytes = Some(1);
         let mut builder = QueryPlanBuilder::new();
         let root = builder.add_source(SourceNode::LocalParquet(source));
@@ -1141,10 +1178,7 @@ pub(super) mod tests {
             else {
                 panic!("the unpinned share admits the build");
             };
-            assert_eq!(
-                rest.reservation.bytes,
-                CACHE_CAP_BYTES - ledger.snapshot().expect("ledger").cache_pinned_in_use_bytes
-            );
+            assert_eq!(ledger.snapshot().expect("ledger").cache_pinned_in_use_bytes, CACHE_CAP_BYTES);
             rest.abort_exhausted().expect("abort");
             // The same amount is not tried again.
             assert_eq!(
@@ -1156,6 +1190,82 @@ pub(super) mod tests {
         });
         cache.close_and_drain_until(Instant::now() + Duration::from_secs(10)).expect("drain");
         assert_eq!(ledger.snapshot().expect("ledger").cache_evictable_resident_bytes, 0);
+    }
+
+    #[test]
+    fn a_reservation_evicts_nothing_unless_eviction_can_satisfy_it() {
+        let (factory, ledger) = factory();
+        let cache = factory.vector_index_cache(None).expect("index cache");
+        run(async {
+            for n_lists in [1, 2] {
+                drop(publish(claim(&cache, &key(n_lists)).await, MIB));
+            }
+            let idle = ledger.snapshot().expect("ledger").cache_evictable_resident_bytes;
+            let running = reserve(claim(&cache, &key(3)).await, CACHE_CAP_BYTES - idle - MIB);
+            // One MiB is free, and both idle indexes hold more than two.
+            assert_eq!(
+                reservation_bypass(claim(&cache, &key(4)).await, idle + MIB + 1, CACHE_CAP_BYTES),
+                VectorIndexCacheBypass::CacheShareInUse
+            );
+            assert_eq!(cache.activity().expect("activity").evictions, 0);
+
+            // Less than the expected peak is left, but it covers the minimum.
+            let ResidentVectorIndexReservation::Reserved(rest) =
+                claim(&cache, &key(4)).await.reserve(2 * MIB, CACHE_CAP_BYTES).expect("reserve")
+            else {
+                panic!("the idle indexes make room for the minimum");
+            };
+            assert_eq!((rest.reservation.bytes, rest.evicted_bytes()), (idle + MIB, idle));
+            assert_eq!(cache.activity().expect("activity").evictions, 2);
+            running.abort().expect("abort");
+            rest.abort().expect("abort");
+        });
+        assert_eq!(ledger.snapshot().expect("ledger").cache_pinned_in_use_bytes, 0);
+    }
+
+    #[test]
+    fn a_column_copy_evicts_an_index_only_after_it_was_idle() {
+        let (factory, ledger) = factory();
+        let source_cache = factory.source_cache().expect("source cache");
+        let cache = factory.vector_index_cache(None).expect("index cache");
+        let (context, source, _schema, source_key, _bytes) = source_fixture();
+        let promote = || source_cache.promote(source_key.clone(), context.as_ref(), &source).expect("promote").outcome;
+        run(async {
+            drop(publish(claim(&cache, &key(1)).await, CACHE_CAP_BYTES / 2 - MIB));
+            let held = ledger.snapshot().expect("ledger").cache_evictable_resident_bytes;
+            let filler = reserve(claim(&cache, &key(2)).await, CACHE_CAP_BYTES - held);
+            assert_eq!(promote(), GpuLocalParquetSourceCachePromotion::CapacitySkipped);
+            assert_eq!(cache.activity().expect("activity").evictions, 0);
+            cache.inner.reclaimer.skip_idle_time();
+            assert_eq!(promote(), GpuLocalParquetSourceCachePromotion::Inserted);
+            assert_eq!(cache.activity().expect("activity").evictions, 1);
+            filler.abort().expect("abort");
+        });
+    }
+
+    /// A waiter reserves as soon as it learns that the builder is gone.
+    #[test]
+    fn a_builder_that_unwinds_releases_its_memory_before_it_gives_up_the_claim() {
+        let (factory, ledger) = factory();
+        let cache = factory.vector_index_cache(None).expect("index cache");
+        let transaction = reserve(run(claim(&cache, &key(16))), MIB);
+        let claimed_at_release = Arc::new(Mutex::new(Vec::new()));
+        let (observed, claimed) = (cache.clone(), Arc::clone(&claimed_at_release));
+        ledger
+            .register_transition_observer(Arc::new(move |transition| {
+                if transition.kind == LedgerTransitionKind::CacheReservationReleased {
+                    let builds = observed.activity().expect("activity").builds_in_progress;
+                    claimed.lock().expect("observations").push(builds);
+                }
+            }))
+            .expect("observe the ledger");
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _transaction = transaction;
+            panic!("the builder unwinds");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(*claimed_at_release.lock().expect("observations"), [1]);
+        assert_eq!(cache.activity().expect("activity").builds_in_progress, 0);
     }
 
     #[test]
@@ -1233,12 +1343,17 @@ pub(super) mod tests {
 
     #[test]
     fn a_built_index_is_written_once_and_a_loaded_one_is_retained_without_a_build() {
-        let directory = tempfile::tempdir().expect("index directory");
+        let directory = private_directory();
         let open = || Arc::new(VectorIndexStore::open(VectorIndexStoreConfig::new(directory.path())).expect("store"));
         let deadline = || Instant::now() + Duration::from_secs(10);
         let key = key(16);
         let (factory, ledger) = factory_with_share(WRITING_CACHE_CAP_BYTES);
         let store = open();
+        let root = directory.path().join("algeon-vector-indexes");
+        // What a process leaves that ended during a write.
+        let abandoned = root.join("tmp-0123456789abcdef");
+        fs::create_dir(&abandoned).expect("abandoned directory");
+        fs::write(abandoned.join("index"), b"partial").expect("partial index");
         let cache = factory.vector_index_cache(Some(Arc::clone(&store))).expect("index cache");
         run(async {
             let claim = claim(&cache, &key).await;
@@ -1246,6 +1361,7 @@ pub(super) mod tests {
             drop(publish(claim, MIB));
         });
         store.finish_until(deadline()).expect("finish writes");
+        assert!(!abandoned.exists(), "a write removes the remains of ended processes");
         cache.close_and_drain_until(deadline()).expect("drain");
 
         let store = open();
@@ -1258,27 +1374,21 @@ pub(super) mod tests {
                 &StoredIndexContents { element: "UInt8".into(), rows: MIB as usize, columns: 1 }
             );
             assert_eq!(fs::read(stored.index_path()).expect("index file"), vec![1_u8; MIB as usize]);
-            let ResidentVectorIndexReservation::Reserved(transaction) =
-                claim.reserve_load(stored.resident_bytes()).expect("reserve")
-            else {
+            let bytes = stored.resident_bytes();
+            let Ok(transaction) = claim.reserve_load(bytes, bytes).expect("reserve") else {
                 panic!("the empty share admits the index");
             };
             // The recorded size is what the index held on the device.
             let runtime = transaction.runtime().expect("cache runtime");
             let index = runtime.series(&vec![1_u8; MIB as usize]).expect("the recorded size covers the index");
             drop(runtime);
-            fs::remove_dir_all(directory.path()).expect("remove");
-            fs::create_dir(directory.path()).expect("recreate");
+            stored.discard(&cache_closed());
             drop(transaction.commit_loaded(Arc::new(StandInIndex(index))).expect("publish"));
         });
         let activity = cache.activity().expect("activity");
         assert_eq!((activity.entries, activity.insertions, activity.loads), (1, 1, 1));
         store.finish_until(deadline()).expect("finish writes");
-        assert_eq!(
-            fs::read_dir(directory.path()).expect("directory").count(),
-            0,
-            "a loaded index is not written again"
-        );
+        assert_eq!(fs::read_dir(&root).expect("directory").count(), 1, "a loaded index is not written again");
         cache.close_and_drain_until(deadline()).expect("drain");
         assert_eq!(ledger.snapshot().expect("ledger").cache_evictable_resident_bytes, 0);
     }
@@ -1302,7 +1412,7 @@ pub(super) mod tests {
     /// Runs `check` while the first of two submitted writes is in progress, and
     /// returns which of the two entries were written.
     fn write_two(check: impl FnOnce(&VectorIndexStore, mpsc::Sender<()>)) -> [bool; 2] {
-        let directory = tempfile::tempdir().expect("index directory");
+        let directory = private_directory();
         let store = Arc::new(VectorIndexStore::open(VectorIndexStoreConfig::new(directory.path())).expect("store"));
         let (factory, _ledger) = factory_with_share(WRITING_CACHE_CAP_BYTES);
         let cache = factory.vector_index_cache(Some(Arc::clone(&store))).expect("index cache");

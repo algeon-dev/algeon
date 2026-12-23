@@ -124,6 +124,8 @@ pub struct CacheGraphActivity {
     /// Cumulative graph entries inserted into the cache.
     pub insertions: u64,
     pub(crate) duplicate_inserts: u64,
+    /// Cumulative graphs evicted to make room for other cache entries.
+    pub evictions: u64,
 }
 
 /// Cumulative vector-index cache activity and point-in-time entry counts.

@@ -83,9 +83,9 @@ can check known sizes. Execution checks the rest.
 | Operation | Evaluated-relation requirements |
 | --- | --- |
 | Brute-force kNN | Dataset must be non-empty. A `k` above the dataset rows returns every row as a neighbor. Dataset and query dimensions must match. Empty queries may produce an empty result with the declared schema. |
-| IVF-Flat | Dataset must be non-empty. `n_lists` cannot exceed dataset rows. Cosine requires at least two dimensions. A query returns fewer than `k` neighbors when the dataset or the probed lists hold fewer. |
-| IVF-PQ | Dataset must be non-empty. `n_lists` cannot exceed dataset rows. Cosine requires at least two dimensions. Compression can omit neighbors even when all lists are probed. |
-| CAGRA | Dataset must be non-empty. `intermediate_graph_degree` must be less than dataset rows. A query returns fewer than `k` neighbors when the dataset holds fewer or the search misses some. |
+| IVF-Flat | Dataset must be non-empty. `n_lists` cannot exceed the rows of a dataset without a `WHERE`. Cosine requires at least two dimensions. A query returns fewer than `k` neighbors when the dataset or the probed lists hold fewer. |
+| IVF-PQ | Dataset must be non-empty. `n_lists` cannot exceed the rows of a dataset without a `WHERE`. Cosine requires at least two dimensions. Compression can omit neighbors even when all lists are probed. |
+| CAGRA | Dataset must be non-empty. `intermediate_graph_degree` must be less than the rows of a dataset without a `WHERE`. A query returns fewer than `k` neighbors when the dataset holds fewer or the search misses some. |
 | Pairwise distance | Empty `x` or `y` returns an empty result with the declared schema. Output rows equal `x` rows multiplied by `y` rows and are bounded by the query allocation cap. |
 | Vector Top-K | `k` cannot exceed vector dimension. For variable-width lists, that dimension is checked after evaluation. Empty input returns an empty result. |
 | KMeans | Input must be non-empty. `n_clusters` cannot exceed evaluated input rows. |

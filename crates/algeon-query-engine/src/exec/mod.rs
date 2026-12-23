@@ -95,7 +95,7 @@ use query_planning::{
 #[cfg(any(test, feature = "test-hooks"))]
 use query_runtime::metrics::QueryMetrics;
 use query_runtime::{
-    metrics::{SourceReadRuntimeMetrics, VectorShardPosition},
+    metrics::{SourceReadRuntimeMetrics, VectorExactSearch, VectorShardPosition},
     native_error::cudf_query_error,
     observability::{
         AttemptOutcome, PlanEdgeRow, PlanExecutionId, PlanNodeRow, RuntimeExecutionObservationScope,
@@ -116,12 +116,15 @@ use source::{read_gpu_resident_source, read_literal_batch_source};
 #[doc(hidden)]
 pub use vector_algorithm::set_vector_shard_element_limit_for_tests;
 pub use vector_algorithm::{
-    StoredIndexLoad, load_resident_vector_index, resident_vector_index_key, validate_vector_index_lists,
-    vector_dataset_bytes, vector_row_filter_counts, vector_shard_element_limit,
+    ShortVectorQueries, StoredIndexLoad, VectorRowsMemory, load_resident_vector_index, resident_vector_index_key,
+    validate_vector_index_lists, vector_row_filter_counts, vector_rows_memory, vector_shard_element_limit,
 };
 #[cfg(all(feature = "cuvs", feature = "test-hooks"))]
 #[doc(hidden)]
-pub use vector_algorithm::{set_vector_after_index_build_hook_for_tests, set_vector_pool_coverage_hook_for_tests};
+pub use vector_algorithm::{
+    set_vector_after_index_build_hook_for_tests, set_vector_after_row_filter_hook_for_tests,
+    set_vector_pool_coverage_hook_for_tests,
+};
 
 #[cfg(feature = "cugraph")]
 use self::graph_algorithm::execute_graph_algorithm_sanitized;
@@ -243,6 +246,8 @@ struct VectorSearchInputs {
     index: Option<ResidentVectorIndexUse>,
     /// `None` when the plan searches the whole dataset.
     shard: Option<VectorSearchShard>,
+    /// Why the search of a filtered dataset uses its index.
+    exact_search: Option<VectorExactSearch>,
 }
 
 /// Inputs for one native plan execution.
@@ -264,7 +269,7 @@ impl<'a> QueryExecutionRequest<'a> {
             admitted,
             gpu_inputs: None,
             owned_gpu_inputs: None,
-            vector_search: VectorSearchInputs { index: None, shard: None },
+            vector_search: VectorSearchInputs { index: None, shard: None, exact_search: None },
         }
     }
 
@@ -295,6 +300,13 @@ impl<'a> QueryExecutionRequest<'a> {
     /// filter relation holds those of the whole dataset.
     pub fn with_vector_shard(mut self, shard: VectorSearchShard) -> Self {
         self.vector_search.shard = Some(shard);
+        self
+    }
+
+    /// States why the search of a filtered dataset uses its index, for the
+    /// index cache row of the plan's metrics.
+    pub const fn with_vector_exact_search(mut self, exact_search: VectorExactSearch) -> Self {
+        self.vector_search.exact_search = Some(exact_search);
         self
     }
 

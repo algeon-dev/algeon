@@ -356,6 +356,19 @@ pub(crate) fn planning_native_execution_config(session: &dyn Session) -> NativeE
     }
 }
 
+/// Whether a vector search that is planned for `session` can use an index in a
+/// GPU cache. Without a cache share there is none, and outside the native modes
+/// DataFusion computes the inputs, which then have no identity to look up.
+pub(crate) fn can_use_resident_indexes(session: &dyn Session) -> bool {
+    installed_algeon_native_optimizer_config(session).is_some_and(|config| {
+        config.execution_mode().rewrites_relational_plans()
+            && config
+                .native_execution_config()
+                .query_admission_source()
+                .is_some_and(|source| source.session().has_resident_cache())
+    })
+}
+
 pub(crate) fn installed_algeon_native_optimizer_config(session: &dyn Session) -> Option<NativeOptimizerConfig> {
     installed_algeon_native_optimizer_config_from_rules(session.physical_optimizers())
 }

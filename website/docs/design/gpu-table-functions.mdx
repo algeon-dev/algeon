@@ -105,8 +105,10 @@ The index covers whole tables, so
 calls share an index when all of these match:
 
 - the Parquet files of the dataset, by identity and size, with their selected
-  row groups and deleted rows. The identity is the modification time of a
-  local file and the ETag or version of an object, also for Iceberg data files;
+  row groups and deleted rows. The identity of a local file is its
+  modification time, change time and inode number, so a file replaced by
+  `cp -p` or `rsync -t` counts as new. For an object it is the ETag or version,
+  also for Iceberg data files;
 - the ID column, the vector columns and their types;
 - the metric and every option that shapes the index, such as `graph_degree`
   or `n_lists`;
@@ -123,8 +125,15 @@ index that left the cache, or that an earlier server process built, is then
 loaded instead of built.
 
 A table over a directory or object prefix keeps the file list of its first
-query. After you add or rewrite files there, run `CREATE OR REPLACE EXTERNAL
-TABLE` again. Tables over one file and Iceberg tables need no such step.
+query. After you add or remove files there, or overwrite objects, run `CREATE
+OR REPLACE EXTERNAL TABLE` again. Tables over one file and Iceberg tables need
+no such step.
+
+A search never combines rows from two versions of a file. After it reads rows
+that it combines with an index, it checks the identity of their files again.
+If one changed, the search starts over without the cache and shows
+`source_changed`. For objects, the check is one metadata request per file.
+Iceberg data files never change and aren't checked.
 
 A dataset of more than 2,147,483,647 elements has
 [one index per shard](#dataset-shards), and each of them is reused on its own.
@@ -152,7 +161,18 @@ counting from 0 and `shard_count`. A row without a shard is about the whole
 search.
 
 For a filtered dataset, `matching_rows` and `dataset_rows` give the rows that
-pass the filter and the rows of the table.
+pass the filter and the rows of the table, and `exact_search` tells how the
+search was chosen:
+
+| `exact_search` | Meaning |
+| --- | --- |
+| `used` | The queries were compared with every row that passes. |
+| `many_rows` | Enough rows pass for an index search. |
+| `exceeds_query_memory` | Few rows pass by the rule, but reading their vectors would exceed the query's memory limit. The search used the index. |
+
+`evicted_bytes` counts the cache entries that made room for the index. When
+queries keep showing `built` with evicted bytes, the indexes in use don't fit
+in the [cache](../reference/server-configuration.mdx#cache-eviction) together.
 
 | Bypass reason | Cause |
 | --- | --- |
@@ -163,20 +183,22 @@ pass the filter and the rows of the table.
 | `computed_column` | An ID or vector column is an expression. |
 | `unstable_source_identity` | A file has no identity that changes with its content. An object with a weak ETag (`W/"..."`) is an example. |
 | `cache_disabled` | The device has no GPU cache. |
+| `source_changed` | A Parquet file changed between planning and the end of a read. |
 | `selective_filter` | Few rows pass the filter, so the search compared the queries with all of them. |
-| `incomplete_search` | The index search found fewer neighbors than rows pass the filter, so an exact search followed. |
+| `incomplete_search` | The index search found too few neighbors for some queries, so an exact search for them followed. |
 | `empty_dataset` | The dataset has no rows. |
 | `small_shard` | The [shard](#dataset-shards) has at most 20,000 rows, so the search compared the queries with all of them. |
 | `unindexable_rows` | A row outside the filter holds a null, NaN or infinite vector value, or a null ID. |
 | `entry_larger_than_cache_share` | The index, or the memory its build needs, exceeds `cache_cap_bytes`. |
-| `cache_share_in_use` | Entries in use and other builds leave too little of the cache. The other shards of the same dataset count as in use. |
-| `dataset_larger_than_query_memory` | The filter keeps part of a table that exceeds the query's memory limit, so the query can't read the table to build its index. |
+| `cache_share_in_use` | Entries in use and running builds leave too little of the cache. The other shards of the same dataset count as in use. |
+| `dataset_larger_than_query_memory` | The filter keeps part of a table that the query's memory limit can't hold, so the query can't read the table to build its index. After a read ran out of memory, later queries with the same limit or less don't try again. |
 | `build_exceeded_reservation` | The build needed more cache memory than its estimate. The next build of the same index reserves twice as much. |
 
-`EXPLAIN` can show the reasons above `cache_disabled`. When several apply, it
-shows the one nearest to the function. A bypassed query builds its own index
-over the rows that it selects and frees it at the end, except after
-`selective_filter`, `incomplete_search` and `small_shard`, which need no index.
+`EXPLAIN` can show the reasons above `cache_disabled`, and `cache_disabled` for
+a filtered dataset. When several apply, it shows the one nearest to the
+function. A bypassed query builds its own index over the rows that it selects
+and frees it at the end, except after `selective_filter`, `incomplete_search`
+and `small_shard`, which need no index.
 
 The first CAGRA build and the first batched search on a machine also compile
 GPU kernels, about 3 s each. In a container,
@@ -201,19 +223,30 @@ therefore use the same index, and the filter can read columns that aren't in
 the index, such as `category`. Rows for which the filter is false or null are
 never neighbors.
 
-An index search with a filter returns `k` neighbors per query, or all rows
-that pass if there are fewer. An exact search over the rows that pass replaces
-it in two cases:
+A search with a filter returns `k` neighbors per query, or all rows that pass
+if there are fewer. An exact search over the rows that pass replaces the index
+search in two cases:
 
 - **Few rows pass.** `EXPLAIN` shows the rule as `exact_search_if`. For
   `cuvs_cagra` it is `matching_rows<=max(20000, k*dataset_rows/10000)`, and for
   `cuvs_ivf_flat` and `cuvs_ivf_pq` it is
-  `matching_rows<=max(20000, 32*k*n_lists/n_probes)`.
-- **The index search comes back short.** This happens when the rows that pass
-  lie far from the query, in lists or parts of the graph that the search
-  doesn't reach.
+  `matching_rows<=max(20000, 32*k*n_lists/n_probes)`. With a reusable index, the
+  rows must also fit in the query's memory (`rows_fit_query_memory`), otherwise
+  the index answers.
+- **The index search comes back short for a query.** This happens when the rows
+  that pass lie far from the query, in lists or parts of the graph that the
+  search doesn't reach. Only these queries are searched again.
 
-An exact search reads the vectors of the rows that pass from the table.
+An exact search reads the vectors of the rows that pass from the table, which
+takes up to twice their size in the query's memory. If the second search runs
+out of memory, the query fails with
+[`query_memory_limit_exceeded`](../integration/handling-errors.mdx#memory-failures)
+and doesn't return a short result. Raise `n_probes` or `itopk_size` so that the
+index search finds enough neighbors, filter out more rows, or raise the limit.
+
+When the query can't reuse an index, it reads only the rows that pass and builds
+an index over them. The same rules apply to that index. A filter can therefore
+leave fewer rows than `n_lists`.
 
 <details>
 <summary>How was the rule chosen?</summary>

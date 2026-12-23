@@ -48,7 +48,7 @@ bench-support = []
 # Closes admission on one live device ledger.
 qualification = ["query-engine/qualification"]
 cugraph = ["dep:cugraph", "dep:cugraph-sys", "query-engine/cugraph"]
-cuvs = ["dep:cuvs", "dep:cuvs-sys", "query-engine/cuvs"]
+cuvs = ["dep:cuvs", "dep:cuvs-sys", "dep:libc", "query-engine/cuvs"]
 cuml = ["dep:cuml", "dep:cuml-sys", "dep:libc", "query-engine/cuml"]
 # Optional live NVML diagnostics; admission capacity and SM count remain on cudf CUDA/RMM inventory.
 nvml = ["query-engine/nvml"]

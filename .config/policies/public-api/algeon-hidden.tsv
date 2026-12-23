@@ -28,6 +28,7 @@ algeon::cugraph_sql::parity::RefCsvError	bench-support	root adapter cuGraph SQL	
 algeon::native_exec::cache_remote_parquet_footer	cross-crate	root adapter native footers	prod: algeon-iceberg	narrow to pub(crate) once no other workspace crate names it
 algeon::native_exec::cached_remote_parquet_footer	cross-crate	root adapter native footers	prod: algeon-iceberg	narrow to pub(crate) once no other workspace crate names it
 algeon::native_exec::fragment::AlgeonNativeExec::admitted_plan_for_internal_consumer	bench-support	root adapter native execution	tools: bench, tools	bench and tools stop reading the admitted artifact of host native units
+algeon::native_exec::ImmutableFile	cross-crate	root adapter native source freshness	prod: algeon-iceberg	narrow to pub(crate) once no other workspace crate names it
 algeon::native_report::bench_support	bench-support	root adapter native reports	tools: bench, tools; tests: algeon, bench	benchmark report package stops consuming parity comparison rows
 algeon::session::apply_algeon_option_overrides	cross-crate	root adapter session	tools: bench; tests: algeon	narrow to pub(crate) once no other workspace crate names it
 algeon::cugraph_sql::bench_support	bench-support	adapter cuGraph acceptance fixtures	tools: tools; tests: algeon	Python-cuGraph acceptance commands and shared SQL fixture consumers are deleted

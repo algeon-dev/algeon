@@ -120,6 +120,8 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
             shard_count: Some(3),
             matching_rows: Some(5),
             dataset_rows: Some(1000),
+            exact_search: Some("used".to_string()),
+            evicted_bytes: 4096,
         }]
     );
     assert_eq!(row.metrics.task_operator_rows.len(), 1);
@@ -233,7 +235,7 @@ fn native_datafusion_execution_report_records_runtime_boundaries() {
     );
     assert!(text.starts_with(&format!("{NATIVE_DATAFUSION_EXECUTION_TSV_HEADER}\n")));
     assert!(text.contains(
-        "\toutcome=bypass,bypass_reason=selective_filter,shard=1,shard_count=3,matching_rows=5,dataset_rows=1000\t"
+        "\toutcome=bypass,bypass_reason=selective_filter,shard=1,shard_count=3,matching_rows=5,dataset_rows=1000,exact_search=used,evicted_bytes=4096\t"
     ));
     assert!(text.contains(&format!("{NATIVE_DATAFUSION_EXECUTION_TSV_HEADER}\n")));
     assert!(
@@ -1317,6 +1319,8 @@ fn native_execution_metrics_set() -> MetricsSet {
         .with_new_label("shard_count", "3")
         .with_new_label("matching_rows", "5")
         .with_new_label("dataset_rows", "1000")
+        .with_new_label("exact_search", "used")
+        .with_new_label("evicted_bytes", "4096")
         .global_counter("native_vector_index_cache_rows")
         .add(1);
     MetricBuilder::new(&metrics)

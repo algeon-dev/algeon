@@ -70,6 +70,7 @@ mod explain_display;
 mod fragment;
 mod function_call;
 pub(crate) mod graph;
+mod immutable_file;
 pub(crate) mod lakehouse;
 mod metrics;
 mod native_node;
@@ -85,6 +86,8 @@ pub(crate) use common::{NativeHostOutputCursor, native_host_output_stream, run_g
 pub(crate) use self::composed::composed_admission_capability_evidence;
 #[cfg(feature = "server")]
 pub(crate) use self::explain_display::write_operator_names;
+#[doc(hidden)]
+pub use self::immutable_file::ImmutableFile;
 pub(crate) use self::{
     admission::{QueryAdmissionSource, plan_is_query_admission_wrapped},
     composed::producer_bound_capability_evidence,

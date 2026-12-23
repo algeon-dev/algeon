@@ -70,9 +70,10 @@ const CAGRA_NN_DESCENT_BYTES_PER_ROW: u64 = 280;
 
 const STORE_OPERATION: &str = "query_engine.vector_algorithm.index_store";
 const ROW_ID_COLUMN: &str = "row_id";
-/// Memory above the size of the stored index that loading it may take.
-const LOAD_MARGIN_DIVISOR: u64 = 8;
-const LOAD_BASE_BYTES: u64 = 32 << 20;
+/// Memory above the size of the stored index that loading it may take. For one
+/// million 128-dimensional vectors, a load held at most 4 KiB more than the
+/// index, in proportion to the number of lists.
+const LOAD_EXTRA_BYTES: u64 = 1 << 20;
 
 /// One cached index with the row identifiers its neighbor ordinals select.
 pub(super) struct ResidentIndex<T: CagraElement + IvfElement> {
@@ -205,11 +206,10 @@ pub(super) fn load_stored_index(
         return Ok(StoredIndexLoad::Missing(claim));
     };
     let bytes = stored.resident_bytes();
-    let transaction =
-        match claim.reserve_load(bytes.saturating_add(bytes / LOAD_MARGIN_DIVISOR).saturating_add(LOAD_BASE_BYTES))? {
-            ResidentVectorIndexReservation::Reserved(transaction) => transaction,
-            ResidentVectorIndexReservation::Bypass(reason) => return Ok(StoredIndexLoad::Bypass(reason)),
-        };
+    let transaction = match claim.reserve_load(bytes, bytes.saturating_add(LOAD_EXTRA_BYTES))? {
+        Ok(transaction) => transaction,
+        Err(claim) => return Ok(StoredIndexLoad::Missing(claim)),
+    };
     let element = stored.contents().element.as_str();
     let loaded = if element == TypeId::Float32.name() {
         load_in_scope::<f32>(&transaction, &stored, build)
@@ -295,22 +295,27 @@ pub(super) struct ResidentIndexBuild<'a> {
 
 impl ResidentIndexBuild<'_> {
     /// Builds and publishes the claimed index, or reports why the cache cannot
-    /// hold it. On any error the claim is abandoned.
+    /// hold it, with the bytes that were evicted for the attempt. On any error
+    /// the claim is abandoned.
     pub(super) fn run<T: CagraElement + IvfElement>(
         &self,
         claim: ResidentVectorIndexBuildClaim,
-    ) -> Result<std::result::Result<ResidentVectorIndexLease, VectorIndexCacheBypass>> {
+    ) -> Result<std::result::Result<ResidentVectorIndexLease, (VectorIndexCacheBypass, u64)>> {
         let dataset = relation_input_for(&VECTOR_OPERATIONS, self.inputs, self.dataset.input, self.node_id, "dataset")?;
         let dataset_bytes = dataset.device_allocated_size_bytes()?;
         let transaction =
             match claim.reserve(dataset_bytes, self.build_bytes::<T>(dataset_bytes, dataset.num_rows()))? {
                 ResidentVectorIndexReservation::Reserved(transaction) => transaction,
-                ResidentVectorIndexReservation::Bypass(reason) => return Ok(Err(reason)),
+                ResidentVectorIndexReservation::Bypass(reason) => return Ok(Err((reason, 0))),
             };
+        let evicted_bytes = transaction.evicted_bytes();
+        let bypass = |reason| Err((reason, evicted_bytes));
         match self.build_in_scope::<T>(&transaction) {
             Ok(index) => transaction.commit(Arc::new(index)).map(Ok),
-            Err(error) if error.kind() == QueryErrorKind::ResourceExhausted => transaction.abort_exhausted().map(Err),
-            Err(error) if self.filtered && rejects_input_value(&error) => transaction.abort_unindexable().map(Err),
+            Err(error) if error.kind() == QueryErrorKind::ResourceExhausted => {
+                transaction.abort_exhausted().map(bypass)
+            },
+            Err(error) if self.filtered && rejects_input_value(&error) => transaction.abort_unindexable().map(bypass),
             Err(error) => {
                 transaction.abort()?;
                 Err(error)

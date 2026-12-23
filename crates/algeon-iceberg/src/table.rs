@@ -12,7 +12,9 @@ use std::{
 
 use algeon::{
     error::{Error, ErrorCode, Result},
-    native_exec::{ExcludedRows, S3SourceStorageProfile, cache_remote_parquet_footer, cached_remote_parquet_footer},
+    native_exec::{
+        ExcludedRows, ImmutableFile, S3SourceStorageProfile, cache_remote_parquet_footer, cached_remote_parquet_footer,
+    },
 };
 use async_trait::async_trait;
 use datafusion::{
@@ -577,6 +579,7 @@ impl ScanContext<'_> {
             })?;
         let mut file =
             PartitionedFile::new_from_meta(object).with_partition_values(std::mem::take(&mut bound.constants));
+        file = file.with_extension(ImmutableFile);
         let mut excluded = None;
         let statistics = if let Some(positions) = positions {
             let (plan, visible) = deletes::access_plan(&positions, &footer)?;

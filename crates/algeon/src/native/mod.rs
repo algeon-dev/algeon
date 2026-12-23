@@ -65,7 +65,9 @@ use query_planning::{
     source::{SourceDiagnostics as NativeSourceDiagnostics, SourceNode as NativeSourceNode},
 };
 use source::source_diagnostics_for_normalized_plan;
-pub(crate) use source::{ParquetReadStrategyConfig, S3_STORAGE_PROFILE_ID, ambient_s3_endpoint};
+pub(crate) use source::{
+    ParquetReadStrategyConfig, S3_STORAGE_PROFILE_ID, ambient_s3_endpoint, source_files_are_unchanged,
+};
 #[cfg(feature = "cugraph")]
 pub(crate) use source::{
     datafusion_local_parquet_scan_has_simple_directed_edge_topology, exact_row_count_for_datafusion_local_parquet_scan,

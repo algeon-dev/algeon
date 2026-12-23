@@ -200,7 +200,8 @@ pub struct DeviceLedgerReport {
     pub evictable_bytes: u64,
     /// Resident-cache bytes available for eviction at this ledger sequence.
     pub cache_evictable_resident_bytes: u64,
-    /// Resident-cache bytes temporarily pinned by an active cache lease.
+    /// Resident-cache bytes that eviction cannot free now: entries pinned by an
+    /// active cache lease and the reservations of running builds and copies.
     pub cache_pinned_in_use_bytes: u64,
     /// Admission state label, `open` or `closed`.
     pub health: String,
@@ -241,7 +242,11 @@ pub(crate) enum LedgerTransitionKind {
     GrantAdmitted,
     GrantFrozenResident,
     GrantReleased,
-    /// An evictable resident-cache charge was added.
+    /// Cache memory was reserved for an entry that is not complete.
+    CacheReserved,
+    /// A reservation of cache memory was released, whole or in part.
+    CacheReservationReleased,
+    /// An entry was completed, and its reservation became an evictable charge.
     EvictableCharged,
     /// An evictable resident-cache charge was released.
     EvictableReleased,
@@ -382,9 +387,13 @@ struct DeviceLedgerState {
     /// `R` in the admission equation: the sum of published frozen charges.
     frozen_resident_bytes: u64,
     health: DeviceAdmissionHealth,
-    /// Cache share in use: `evictable_bytes + pinned_bytes <= cache_cap_bytes`.
+    /// Cache share in use:
+    /// `evictable_bytes + pinned_bytes + cache_reserved_bytes <= cache_cap_bytes`.
     evictable_bytes: u64,
     pinned_bytes: u64,
+    /// Charges of entries that are being built or copied. They become
+    /// evictable once the entry is complete.
+    cache_reserved_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -431,6 +440,7 @@ impl DeviceLedger {
                     health: DeviceAdmissionHealth::Open,
                     evictable_bytes: 0,
                     pinned_bytes: 0,
+                    cache_reserved_bytes: 0,
                 }),
                 transition_observers: Mutex::new(Arc::from([])),
                 admission_observers: Mutex::new(Arc::from([])),
@@ -667,7 +677,7 @@ impl DeviceLedger {
             worker_depth: active_attempts.saturating_add(committed_auxiliary_slots),
             // Resident-cache charges share the same atomic ledger snapshot.
             cache_evictable_resident_bytes: state.evictable_bytes,
-            cache_pinned_in_use_bytes: state.pinned_bytes,
+            cache_pinned_in_use_bytes: state.pinned_bytes.saturating_add(state.cache_reserved_bytes),
             health: state.health.clone(),
         }
     }
@@ -890,26 +900,50 @@ impl DeviceLedger {
         self.notify_admission_observers(&transition);
     }
 
-    /// Attempts to charge bytes retained by an evictable cache.
+    /// Attempts to reserve cache memory for an entry before it is built.
     ///
     /// Cache eviction owns only the cache share (`C <= K`): the check never
     /// consults live query grants or frozen residents, so cache-first and
     /// query-first admission orders promise identical capacity. The query
     /// share bound (`R + Σ Gᵢ <= Q`) independently keeps the combined
     /// commitment within `M`.
-    pub(crate) fn try_reserve_evictable_bytes(&self, bytes: u64) -> Result<bool> {
+    pub(crate) fn try_reserve_cache_bytes(&self, bytes: u64) -> Result<bool> {
         if bytes == 0 {
             return Ok(true);
         }
-        let mut state = self.lock_state("try_reserve_evictable_bytes")?;
-        if state.evictable_bytes.saturating_add(state.pinned_bytes).saturating_add(bytes)
-            > self.inner.profile.cache_cap_bytes
-        {
+        let mut state = self.lock_state("try_reserve_cache_bytes")?;
+        let charged =
+            state.evictable_bytes.saturating_add(state.pinned_bytes).saturating_add(state.cache_reserved_bytes);
+        if charged.saturating_add(bytes) > self.inner.profile.cache_cap_bytes {
             return Ok(false);
         }
-        state.evictable_bytes = state.evictable_bytes.saturating_add(bytes);
-        self.bump_sequence_and_notify_locked(&mut state, LedgerTransitionKind::EvictableCharged);
+        state.cache_reserved_bytes += bytes;
+        self.bump_sequence_and_notify_locked(&mut state, LedgerTransitionKind::CacheReserved);
         Ok(true)
+    }
+
+    /// Turns the exact reservation of a completed entry into its evictable charge.
+    pub(crate) fn commit_cache_reservation(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut state = self.lock_state("commit_cache_reservation")?;
+        take_exact_cache_charge(&mut state.cache_reserved_bytes, bytes, "commit_cache_reservation")?;
+        state.evictable_bytes += bytes;
+        self.bump_sequence_and_notify_locked(&mut state, LedgerTransitionKind::EvictableCharged);
+        Ok(())
+    }
+
+    /// Returns reserved bytes that no allocation holds: the unused part of a
+    /// reservation, or all of it after its objects were destroyed.
+    pub(crate) fn release_cache_reservation(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut state = self.lock_state("release_cache_reservation")?;
+        take_exact_cache_charge(&mut state.cache_reserved_bytes, bytes, "release_cache_reservation")?;
+        self.bump_sequence_and_notify_locked(&mut state, LedgerTransitionKind::CacheReservationReleased);
+        Ok(())
     }
 
     /// Moves one exact resident-cache charge from evictable to pinned.
@@ -978,35 +1012,29 @@ impl DeviceLedger {
     /// only after GPU-safe destruction has completed, so a mismatched byte count
     /// fails closed and does not release another entry's charge.
     pub(crate) fn release_cache_residency_charge_after_destroy(&self, bytes: u64) -> Result<()> {
-        self.release_exact_evictable_cache_charge(bytes, "release_cache_residency_charge_after_destroy")
-    }
-
-    /// Returns unused conservative pre-reservation bytes before a cache entry
-    /// has been committed. No physical allocation owns this excess yet.
-    pub(crate) fn release_cache_residency_precharge_excess(&self, bytes: u64) -> Result<()> {
-        self.release_exact_evictable_cache_charge(bytes, "release_cache_residency_precharge_excess")
-    }
-
-    fn release_exact_evictable_cache_charge(&self, bytes: u64, action: &'static str) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
-        let mut state = self.lock_state(action)?;
-        if state.evictable_bytes < bytes {
-            return Err(QueryError::new(
-                QueryErrorCode::Internal,
-                OPERATION,
-                "resident-cache exact release is missing its evictable ledger charge",
-            )
-            .with_fact("reason", "cache_exact_charge_missing")
-            .with_fact("action", action)
-            .with_fact("requested_bytes", bytes)
-            .with_fact("evictable_bytes", state.evictable_bytes));
-        }
-        state.evictable_bytes -= bytes;
+        let mut state = self.lock_state("release_cache_residency_charge_after_destroy")?;
+        take_exact_cache_charge(&mut state.evictable_bytes, bytes, "release_cache_residency_charge_after_destroy")?;
         self.bump_sequence_and_notify_locked(&mut state, LedgerTransitionKind::EvictableReleased);
         Ok(())
     }
+}
+
+fn take_exact_cache_charge(charged_bytes: &mut u64, bytes: u64, action: &'static str) -> Result<()> {
+    *charged_bytes = charged_bytes.checked_sub(bytes).ok_or_else(|| {
+        QueryError::new(
+            QueryErrorCode::Internal,
+            OPERATION,
+            "resident-cache exact release is missing its ledger charge",
+        )
+        .with_fact("reason", "cache_exact_charge_missing")
+        .with_fact("action", action)
+        .with_fact("requested_bytes", bytes)
+        .with_fact("charged_bytes", *charged_bytes)
+    })?;
+    Ok(())
 }
 
 /// RAII immutable attempt grant. Dropping the final clone returns its budget
@@ -2207,7 +2235,9 @@ mod tests {
     #[test]
     fn cache_residency_remains_separate_from_fixed_query_grants() {
         let ledger = DeviceLedger::new(cache_profile(1_000, 600, 1, 300));
-        assert!(ledger.try_reserve_evictable_bytes(300).unwrap());
+        assert!(ledger.try_reserve_cache_bytes(300).unwrap());
+        assert_eq!(ledger.snapshot().unwrap().cache_pinned_in_use_bytes, 300);
+        ledger.commit_cache_reservation(300).unwrap();
         assert_eq!(ledger.snapshot().unwrap().cache_evictable_resident_bytes, 300);
 
         let grant = ledger.try_admit(request(1), Some(100)).unwrap().expect("query cap fits with cache charge");
@@ -2240,9 +2270,9 @@ mod tests {
         assert!(ledger.try_admit(request(3), None).unwrap().is_none(), "third default grant queues");
         assert!(ledger.try_admit(request(4), Some(1)).unwrap().is_none(), "no byte fits once Q is committed");
 
-        assert!(ledger.try_reserve_evictable_bytes(8 * CONTRACT_GIB).unwrap(), "cache fills its own share");
+        assert!(ledger.try_reserve_cache_bytes(8 * CONTRACT_GIB).unwrap(), "cache fills its own share");
         let snapshot = ledger.snapshot().unwrap();
-        assert_eq!(snapshot.cache_evictable_resident_bytes, 8 * CONTRACT_GIB);
+        assert_eq!(snapshot.cache_pinned_in_use_bytes, 8 * CONTRACT_GIB);
         assert!(
             snapshot.frozen_resident_bytes
                 + snapshot.live_grants_bytes
@@ -2259,7 +2289,7 @@ mod tests {
     #[test]
     fn explicit_large_grants_serialize_without_spending_cache_bytes() {
         let ledger = DeviceLedger::new(contract_profile());
-        assert!(ledger.try_reserve_evictable_bytes(8 * CONTRACT_GIB).unwrap(), "cache fills first");
+        assert!(ledger.try_reserve_cache_bytes(8 * CONTRACT_GIB).unwrap(), "cache fills first");
 
         let first = ledger.try_admit(request(1), Some(12 * CONTRACT_GIB)).unwrap().expect("first 12 GiB admits into Q");
         assert_eq!(first.budget_bytes(), 12 * CONTRACT_GIB);
@@ -2281,7 +2311,7 @@ mod tests {
         // `K` and queries own only `Q`, so neither order promises the same bytes
         // twice. `M = 10_000, K = 4_000, Q = 6_000`, default `5_000`, `N = 2`.
         let cache_first = DeviceLedger::new(cache_profile(10_000, 5_000, 2, 4_000));
-        assert!(cache_first.try_reserve_evictable_bytes(4_000).unwrap());
+        assert!(cache_first.try_reserve_cache_bytes(4_000).unwrap());
         let first = cache_first.try_admit(request(1), None).unwrap().expect("first default admits");
         assert_eq!(first.budget_bytes(), 5_000);
         assert!(
@@ -2293,7 +2323,7 @@ mod tests {
         let only = query_first.try_admit(request(1), None).unwrap().expect("first default admits");
         assert_eq!(only.budget_bytes(), 5_000);
         assert!(
-            query_first.try_reserve_evictable_bytes(4_000).unwrap(),
+            query_first.try_reserve_cache_bytes(4_000).unwrap(),
             "cache still fills its own share beside a live grant"
         );
         assert!(
@@ -2348,7 +2378,7 @@ mod tests {
         // M = 1_000, K = 400, Q = 600, N = 3, default 300: two defaults equal the
         // query share, beside a full cache.
         let ledger = Arc::new(DeviceLedger::new(cache_profile(1_000, 300, 3, 400)));
-        assert!(ledger.try_reserve_evictable_bytes(400).unwrap(), "cache fills first");
+        assert!(ledger.try_reserve_cache_bytes(400).unwrap(), "cache fills first");
         let survivor = ledger.try_admit(request(1), None).unwrap().expect("survivor admits");
         let failing = ledger.try_admit(request(2), None).unwrap().expect("failing attempt admits");
         assert!(
@@ -2383,7 +2413,7 @@ mod tests {
         assert_eq!(survivor.budget_bytes(), 300, "the surviving attempt is never disturbed");
         let snapshot = ledger.snapshot().unwrap();
         assert_eq!(snapshot.live_grants_bytes, 600);
-        assert_eq!(snapshot.cache_evictable_resident_bytes, 400, "the full cache survives beside both grants");
+        assert_eq!(snapshot.cache_pinned_in_use_bytes, 400, "the full cache survives beside both grants");
     }
 
     #[test]

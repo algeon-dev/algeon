@@ -254,8 +254,8 @@ number of hits.
 A vector search counts one lookup for each `vector_index_cache_rows` entry: one
 for a dataset searched as a whole, and one per shard for a dataset searched in
 shards. A small shard, which is searched exactly, is a `bypass` like every other
-reason. A filtered search that comes back short runs again exactly and counts
-one more `bypass`. A call that fails or is cancelled keeps the lookups that it
+reason. A filtered search that comes back short for some queries searches them
+again exactly and counts one more `bypass`. A call that fails or is cancelled keeps the lookups that it
 completed.
 
 For one query, [query statistics](#query-stats) show the index outcome in
@@ -293,7 +293,7 @@ sum(rate(algeon_gpu_function_calls_total{function_name="cuml_forest_predict"}[15
 | Failing calls | `sum by (function_name, error_code) (rate(algeon_gpu_function_calls_total{call_outcome="error"}[5m])) > 0` | The `error_code`. See [Handling Errors](./handling-errors.mdx). |
 | Lost GPU | `algeon_gpu_function_calls_total{error_code="device_fault"} > 0` | The process must restart. See [GPU faults](./server-deployment.mdx#gpu-faults). |
 | Slow calls | `histogram_quantile(0.95, sum by (le, function_name) (rate(algeon_gpu_function_duration_seconds_bucket[15m])))` | Input rows per call, then the hit ratio. |
-| Falling hit ratio | The hit ratio above | `vector_index_cache_rows` in query statistics gives the bypass reason. A lasting share of `built` means entries are evicted or files keep changing, and one of `loaded` means the cache share is too small for the indexes in use. |
+| Falling hit ratio | The hit ratio above | `vector_index_cache_rows` in query statistics gives the bypass reason. A lasting share of `built` means entries are evicted or files keep changing: `evicted_bytes` in the same column tells whether each build displaces other entries. A lasting share of `loaded` means the cache share is too small for the indexes in use. |
 
 A counter series starts at its first event and `rate` needs two samples, so
 "Failing calls" misses the first failure of each new `function_name` and

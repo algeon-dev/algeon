@@ -46,8 +46,10 @@ use crate::{
 
 mod neighbor_search;
 
-use neighbor_search::{CallExecution, DatasetShards, index_call_host_plan};
-pub(crate) use neighbor_search::{FilteredIndexCall, IndexCallPlan, ResidentIndexCall, SplittableSearch};
+use neighbor_search::{CallExecution, DatasetShards, RepeatedSearchMerge, index_call_host_plan};
+pub(crate) use neighbor_search::{
+    ExactSearchCall, FilteredIndexCall, IndexCallPlan, ResidentIndexCall, SplittableSearch,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RelationFunctionSink {
@@ -158,6 +160,8 @@ pub struct RelationFunctionExec<S> {
     /// Shards of the dataset children that exceed one device matrix, by child
     /// position.
     dataset_shards: BTreeMap<usize, DatasetShards>,
+    /// Merge of a search over a filtered dataset that ran again for some queries.
+    repeated_search_merge: Option<RepeatedSearchMerge>,
     native_execution_config: NativeExecutionConfig,
     gpu_result_input_name: String,
     prepared_staged_inputs: Option<Arc<std::sync::Mutex<Option<StagedNativeChildren>>>>,
@@ -203,6 +207,12 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
                     .map(|host_plan| AlternativePlan { host_plan, inputs: plan.inputs.clone() })
             })
             .collect::<Result<Vec<_>>>()?;
+        let repeated_search_merge = match &index_call {
+            Some(call) if call.exact.is_some() => {
+                RepeatedSearchMerge::plan(&call.build_params, &gpu_result_input_name, &output_schema)?
+            },
+            _ => None,
+        };
         let mut dataset_shards = BTreeMap::new();
         if let Some(search) = spec.splittable_search() {
             for input in search.dataset_inputs {
@@ -232,6 +242,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             native_host_plan,
             alternatives,
             dataset_shards,
+            repeated_search_merge,
             native_execution_config,
             gpu_result_input_name,
             prepared_staged_inputs: None,
@@ -286,13 +297,18 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
                 .chain([Ok(AttemptCapabilityEvidence::for_query_plan(&plan_for_sink(&dataset.merge_plan, sink)))])
                 .collect()
         };
-        // The search of a retained index reads no dataset, so its sink depends
-        // on whether another shard follows.
-        let shard_searches =
-            self.alternatives.iter().filter(|_| !self.dataset_shards.is_empty()).map(|plan| {
-                bound(&plan_for_sink(&plan.host_plan, RelationFunctionSink::GpuResident), &plan.inputs, None)
-            });
-        shard_searches
+        // Another plan can follow: the next shard, or the merge of a repeated search.
+        let intermediate_searches = self
+            .alternatives
+            .iter()
+            .filter(|_| !self.dataset_shards.is_empty() || self.repeated_search_merge.is_some())
+            .map(|plan| bound(&plan_for_sink(&plan.host_plan, RelationFunctionSink::GpuResident), &plan.inputs, None));
+        let repeated_search_merge = self
+            .repeated_search_merge
+            .iter()
+            .map(|merge| Ok(AttemptCapabilityEvidence::for_query_plan(&plan_for_sink(&merge.plan, sink))));
+        intermediate_searches
+            .chain(repeated_search_merge)
             .chain(self.alternatives.iter().flat_map(|plan| evidence(&plan.host_plan, &plan.inputs)))
             .chain(evidence(&self.native_host_plan, &self.planned_inputs()))
             .collect::<std::result::Result<Vec<_>, _>>()
@@ -427,14 +443,17 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         }
     }
 
-    /// Plan-time index reuse as EXPLAIN shows it.
+    /// Plan-time index reuse as EXPLAIN shows it, with the condition under
+    /// which a search over a filtered dataset compares all rows that pass.
     fn index_cache_display(&self, index_call: &ResidentIndexCall) -> String {
-        match index_call.dataset {
-            Ok(_) => match index_call.build_params.exact_search_rule().filter(|_| index_call.row_filter.is_some()) {
-                Some(rule) => format!("eligible, exact_search_if={rule}"),
-                None => "eligible".to_string(),
-            },
-            Err(reason) => format!("bypass({reason})"),
+        let (index_cache, memory) = match index_call.dataset {
+            Ok(_) => ("eligible".to_string(), " AND rows_fit_query_memory"),
+            // The rows are on the device before the choice.
+            Err(reason) => (format!("bypass({reason})"), ""),
+        };
+        match index_call.build_params.exact_search_rule().filter(|_| index_call.exact.is_some()) {
+            Some(rule) => format!("{index_cache}, exact_search_if={rule}{memory}"),
+            None => index_cache,
         }
     }
 
@@ -518,6 +537,7 @@ impl<S: RelationFunctionSpec> GpuResidentProducer for RelationFunctionExec<S> {
             .iter()
             .map(|plan| &plan.host_plan)
             .chain(self.dataset_shards.values().map(|dataset| &dataset.merge_plan))
+            .chain(self.repeated_search_merge.iter().map(|merge| &merge.plan))
             .map(|plan| plan_for_sink(plan, RelationFunctionSink::GpuResident).execution_fingerprint())
             .collect()
     }

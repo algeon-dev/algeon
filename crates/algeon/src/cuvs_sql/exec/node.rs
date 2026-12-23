@@ -5,7 +5,7 @@ use std::{
 
 use arrow::datatypes::SchemaRef;
 use datafusion::{common::Result as DataFusionResult, physical_expr::LexOrdering, physical_plan::ExecutionPlan};
-use query_planning::plan::QueryPlan;
+use query_planning::plan::{QueryPlan, VectorIndexCacheBypass};
 
 use super::{
     super::{
@@ -33,8 +33,23 @@ use crate::{
 pub struct CuvsRelationFunctionSpec {
     operation: CuvsOperation,
     options: CuvsValidatedOptions,
+    /// Whether a predicate selects the rows of the dataset that an index covers.
+    filtered: bool,
+    /// Whether the call can use an index in a GPU cache.
+    can_use_indexes: bool,
     /// Whether the relations of [`RowFilterRelations`] follow the arguments.
     row_filter: bool,
+}
+
+/// How the dataset of a call that builds an index is selected.
+pub(crate) struct DatasetSelection {
+    /// Whether a predicate selects the rows of the dataset.
+    pub(crate) filtered: bool,
+    /// Whether the call can use an index in a GPU cache.
+    pub(crate) can_use_indexes: bool,
+    /// The relations that let a call over a filtered dataset search the index
+    /// of the whole dataset, if they exist.
+    pub(crate) row_filter: Option<RowFilterRelations>,
 }
 
 /// Physical execution wrapper for one cuVS call with validated input relations.
@@ -44,17 +59,16 @@ pub type CuvsAlgoExec = RelationFunctionExec<CuvsRelationFunctionSpec>;
 
 impl RelationFunctionExec<CuvsRelationFunctionSpec> {
     /// Plans `node`'s call over its physical `inputs`; the input and result
-    /// names derive from the node's invocation. `row_filter` holds the
-    /// relations that let an index call over a filtered dataset search the
-    /// index of the whole dataset.
+    /// names derive from the node's invocation.
     pub(crate) fn try_new(
         node: &CuvsLogicalNode,
         mut inputs: Vec<Arc<dyn ExecutionPlan>>,
-        row_filter: Option<RowFilterRelations>,
+        dataset: DatasetSelection,
         mut input_orderings: Vec<Option<LexOrdering>>,
         native_execution_config: NativeExecutionConfig,
     ) -> DataFusionResult<Self> {
         let invocation = node.invocation();
+        let DatasetSelection { filtered, can_use_indexes, row_filter } = dataset;
         let has_row_filter = row_filter.is_some();
         if let Some(RowFilterRelations { dataset, kept_rows }) = row_filter {
             inputs.extend([dataset, kept_rows]);
@@ -66,6 +80,8 @@ impl RelationFunctionExec<CuvsRelationFunctionSpec> {
             CuvsRelationFunctionSpec {
                 operation: node.operation(),
                 options: node.validated_options().clone(),
+                filtered,
+                can_use_indexes,
                 row_filter: has_row_filter,
             },
             inputs,
@@ -124,7 +140,12 @@ impl RelationFunctionSpec for CuvsRelationFunctionSpec {
         inputs: &[Arc<dyn ExecutionPlan>],
         output_schema: &SchemaRef,
     ) -> Option<ResidentIndexCall> {
-        resident_index_call(self.options.params(), inputs, output_schema)
+        let mut call = resident_index_call(self.options.params(), inputs, output_schema, self.filtered)?;
+        // The predicate was not evaluated apart because no index could be used.
+        if !self.can_use_indexes && call.dataset == Err(VectorIndexCacheBypass::FilteredInput) {
+            call.dataset = Err(VectorIndexCacheBypass::CacheDisabled);
+        }
+        Some(call)
     }
     fn splittable_search(&self) -> Option<SplittableSearch> {
         let params = self.options.params();

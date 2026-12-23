@@ -565,6 +565,7 @@ stable_hash_fields! {
         row_group_null_counts,
         bloom_filter_bytes,
         list_elements,
+        is_immutable,
         reader_decimal_types,
         partition_values,
         excluded_rows,

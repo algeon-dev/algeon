@@ -25,7 +25,7 @@ use query_planning::{
     },
 };
 use query_runtime::{
-    metrics::{VectorIndexCacheOutcome, VectorIndexCacheRow},
+    metrics::{VectorExactSearch, VectorIndexCacheOutcome, VectorIndexCacheRow},
     observability::{
         RuntimeOperatorStageGuard, RuntimeOperatorStageIdentity, RuntimeOperatorStageKind, stage_context_from_execution,
     },
@@ -143,7 +143,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
     metrics: &ExecutionMetrics,
 ) -> Result<GpuDataFrame> {
     context.check_cancellation(EXECUTE_OPERATION)?;
-    let VectorSearchInputs { index: vector_index, shard } = vector_search;
+    let VectorSearchInputs { index: vector_index, shard, exact_search } = vector_search;
     let mut inputs = DenseRelationInputs::new(&node.inputs, inputs);
     let relations = || node.spec.params.relation_bindings().map(|binding| relation_columns(node, binding));
     // A rejected value outside the filter does not concern the query, so the
@@ -209,6 +209,8 @@ pub(in crate::exec) fn execute_vector_algorithm(
                 outcome: if loaded { VectorIndexCacheOutcome::Loaded } else { VectorIndexCacheOutcome::Hit },
                 shard: shard.map(|shard| shard.position),
                 row_filter: kept_rows.as_ref().map(KeptRows::counts),
+                exact_search,
+                evicted_bytes: index.evicted_bytes(),
             });
             Some(index)
         },
@@ -220,6 +222,7 @@ pub(in crate::exec) fn execute_vector_algorithm(
             inputs,
             kept_rows.as_ref(),
             shard,
+            exact_search,
             native_version,
             claim,
             metrics,
@@ -588,6 +591,7 @@ fn build_resident_index(
     inputs: DenseRelationInputs<'_>,
     kept_rows: Option<&KeptRows>,
     shard: Option<VectorSearchShard>,
+    exact_search: Option<VectorExactSearch>,
     native_version: (u16, u16, u16),
     claim: ResidentVectorIndexBuildClaim,
     metrics: &ExecutionMetrics,
@@ -607,15 +611,17 @@ fn build_resident_index(
         algorithm,
     )?;
     let dataset_rows = relation_input_for(&VECTOR_OPERATIONS, inputs, dataset.input, node_id, "dataset")?.num_rows();
-    let record = |outcome| {
+    let record = |outcome, evicted_bytes| {
         metrics.recorder().record_vector_index_cache(VectorIndexCacheRow {
             outcome,
             shard: shard.map(|shard| shard.position),
             row_filter: kept_rows.map(KeptRows::counts),
+            exact_search,
+            evicted_bytes,
         });
     };
     let bypass = |reason| {
-        record(VectorIndexCacheOutcome::Bypass(reason));
+        record(VectorIndexCacheOutcome::Bypass(reason), 0);
         Ok(None)
     };
     if dataset_rows == 0 {
@@ -653,10 +659,13 @@ fn build_resident_index(
     )?;
     match built {
         Ok(lease) => {
-            record(VectorIndexCacheOutcome::Built);
+            record(VectorIndexCacheOutcome::Built, lease.evicted_bytes());
             Ok(Some(lease))
         },
-        Err(reason) => bypass(reason),
+        Err((reason, evicted_bytes)) => {
+            record(VectorIndexCacheOutcome::Bypass(reason), evicted_bytes);
+            Ok(None)
+        },
     }
 }
 

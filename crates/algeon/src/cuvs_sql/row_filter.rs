@@ -65,7 +65,8 @@ impl RowFilterRelations {
     }
 }
 
-fn has_predicate(plan: &LogicalPlan) -> bool {
+/// Whether a predicate below `plan` selects its rows.
+pub(super) fn has_predicate(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Filter(_) => true,
         LogicalPlan::TableScan(scan) => !scan.filters.is_empty(),
@@ -205,4 +206,37 @@ fn is_row_predicate(predicate: &Expr) -> bool {
                 Ok(matches!(expression, Expr::Exists(_) | Expr::InSubquery(_) | Expr::ScalarSubquery(_)))
             })
             .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::prelude::SessionContext;
+
+    use super::KeptRows;
+
+    /// The value of a predicate that is evaluated apart from the scan must not
+    /// depend on that evaluation, on other rows or on another relation.
+    #[tokio::test]
+    async fn only_a_predicate_over_one_row_is_evaluated_apart_from_the_scan() {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE t (id BIGINT, price BIGINT)").await.expect("create t").collect().await.expect("t");
+        for (predicate, splits) in [
+            ("price > 3", true),
+            ("price > 3 AND id IS NOT NULL OR price IN (1, 2)", true),
+            ("now() > '2020-01-01T00:00:00Z'", true),
+            ("random() < 0.5", false),
+            ("price > 3 AND random() < 0.5", false),
+            ("price > (SELECT avg(price) FROM t)", false),
+            ("id IN (SELECT price FROM t)", false),
+            ("EXISTS (SELECT 1 FROM t AS other WHERE other.id = t.price)", false),
+        ] {
+            for sql in [
+                format!("SELECT id FROM t WHERE {predicate}"),
+                format!("SELECT id FROM t WHERE id > 0 UNION ALL SELECT id FROM t WHERE {predicate}"),
+            ] {
+                let plan = ctx.state().create_logical_plan(&sql).await.expect("logical plan");
+                assert_eq!(KeptRows::derive(&plan).expect("derive").is_some(), splits, "{sql}");
+            }
+        }
+    }
 }

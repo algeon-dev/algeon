@@ -485,7 +485,10 @@ fn native_graph_residency_edge_source_with_stable_id(
 }
 
 fn native_graph_residency_edge_source(config: &NativeExecutionConfig) -> Arc<dyn ExecutionPlan> {
-    native_graph_residency_edge_source_with_stable_id(config, "local:edges.parquet:1024:mtime=2026-07-12T00:00:00Z")
+    native_graph_residency_edge_source_with_stable_id(
+        config,
+        "local:edges.parquet:1024:mtime=2026-07-12T00:00:00Z:ctime=1:inode=1",
+    )
 }
 
 fn triangle_spec() -> CugraphAlgorithmSpec {
@@ -2080,7 +2083,7 @@ fn singleflight_test_exec(source_vertex: i64, depth_limit: Option<i64>) -> Cugra
         source_vertex,
         depth_limit,
         CugraphGraphConstructionPolicy::RawLibcugraph,
-        "local:edges.parquet:1024:mtime=2026-07-12T00:00:00Z",
+        "local:edges.parquet:1024:mtime=2026-07-12T00:00:00Z:ctime=1:inode=1",
         CugraphBfsOutputMode::Vertices,
         None,
         None,
@@ -2101,7 +2104,7 @@ fn bfs_singleflight_eligibility_is_exact_and_rejects_bounded_depth() {
         1,
         None,
         CugraphGraphConstructionPolicy::PythonCugraph,
-        "local:edges.parquet:1024:mtime=2026-07-12T00:00:00Z",
+        "local:edges.parquet:1024:mtime=2026-07-12T00:00:00Z:ctime=1:inode=1",
         CugraphBfsOutputMode::Vertices,
         None,
         None,
@@ -2112,7 +2115,7 @@ fn bfs_singleflight_eligibility_is_exact_and_rejects_bounded_depth() {
         1,
         None,
         CugraphGraphConstructionPolicy::RawLibcugraph,
-        "local:other-edges.parquet:1024:mtime=2026-07-13T00:00:00Z",
+        "local:other-edges.parquet:1024:mtime=2026-07-13T00:00:00Z:ctime=1:inode=1",
         CugraphBfsOutputMode::Vertices,
         None,
         None,
@@ -2123,7 +2126,7 @@ fn bfs_singleflight_eligibility_is_exact_and_rejects_bounded_depth() {
         1,
         None,
         CugraphGraphConstructionPolicy::RawLibcugraph,
-        "local:edges.parquet:1024:mtime=2026-07-12T00:00:00Z",
+        "local:edges.parquet:1024:mtime=2026-07-12T00:00:00Z:ctime=1:inode=1",
         CugraphBfsOutputMode::Vertices,
         Some(vec![0, 3]),
         None,
@@ -2134,7 +2137,7 @@ fn bfs_singleflight_eligibility_is_exact_and_rejects_bounded_depth() {
         1,
         None,
         CugraphGraphConstructionPolicy::RawLibcugraph,
-        "local:edges.parquet:1024:mtime=2026-07-12T00:00:00Z",
+        "local:edges.parquet:1024:mtime=2026-07-12T00:00:00Z:ctime=1:inode=1",
         CugraphBfsOutputMode::Vertices,
         None,
         Some(17),

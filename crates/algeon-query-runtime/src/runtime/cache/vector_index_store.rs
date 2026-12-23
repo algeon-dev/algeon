@@ -1,15 +1,26 @@
 //! Vector indexes kept on disk between processes.
 //!
-//! One directory holds one entry per index key. An entry is a directory named
-//! by the identity of its key; it contains the files that the index wrote and
-//! a manifest with their lengths and checksums. An entry is written to a
-//! temporary directory and renamed when it is complete, so a reader never sees
-//! a partial one.
+//! The configured directory can hold other files. The store therefore creates a
+//! subdirectory of its own in it, which a marker file identifies, and changes
+//! nothing outside. There it counts and removes only its entries and its
+//! temporary directories, which it recognizes by name and content.
+//!
+//! An entry is a directory named by the identity of its key; it contains the
+//! files that the index wrote and a manifest with their lengths and checksums.
+//! An entry is written to a temporary directory and renamed when it is
+//! complete, so a reader never sees a partial one. It is renamed to a temporary
+//! directory again before it is removed.
+//!
+//! A process locks the marker file while it writes an entry. The kernel
+//! releases the lock when a process ends, so the holder knows that every
+//! temporary directory it finds was abandoned.
 //!
 //! A reader verifies the identity, the lengths and the checksums before the
 //! native library reads a file, because native index files are trusted input:
 //! a search follows the stored entries without bounds checks. An entry that
-//! fails a check is removed and the index is built again.
+//! fails a check is removed and the index is built again. The checksums have no
+//! key and detect damage only, so a store does not open a directory that other
+//! users can write to.
 //!
 //! The identity covers the index key, which includes the cuVS version, and the
 //! build of the writer. A new Algeon build therefore reads none of the entries
@@ -18,12 +29,11 @@
 use std::{
     collections::VecDeque,
     fmt,
-    fs::{self, DirBuilder, File, FileTimes, OpenOptions},
+    fs::{self, DirBuilder, File, FileTimes, OpenOptions, TryLockError},
     io::{self, Read, Write},
     mem,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    process,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
@@ -49,16 +59,24 @@ const INDEX_FILE: &str = "index";
 /// File of an entry that holds the row identifiers.
 const ROW_IDS_FILE: &str = "row_ids";
 const MANIFEST_FILE: &str = "manifest";
+/// Subdirectory of the configured directory that holds everything a store writes.
+const STORE_DIRECTORY: &str = "algeon-vector-indexes";
+/// File of the subdirectory that identifies it as one that a store created. A
+/// writer locks it.
+const MARKER_FILE: &str = "algeon-vector-index-store";
+const MARKER_TEXT: &str = "Algeon creates and removes the vector indexes in this directory.\n";
 const TEMPORARY_PREFIX: &str = "tmp-";
-/// Age after which a temporary directory belongs to a process that ended.
-const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// Interval at which a writer looks again for the lock of another process.
+const LOCK_RETRY: Duration = Duration::from_millis(50);
 const READ_BUFFER_BYTES: usize = 1 << 20;
 
 /// Directory in which built vector indexes outlive the process.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VectorIndexStoreConfig {
-    /// Directory of the index files. It is created when it is missing. Only
-    /// the user of this process should be able to write to it.
+    /// Directory in which the store creates its subdirectory
+    /// `algeon-vector-indexes`. It is created when it is missing. The user of
+    /// this process or root must own it, and no other user may have write
+    /// permission.
     pub directory: PathBuf,
     /// Bytes that the files may use. The least recently used indexes are
     /// removed first, and a larger index is not written.
@@ -132,6 +150,12 @@ struct Manifest {
     row_ids: StoredFile,
 }
 
+/// The part of a manifest that identifies an entry, whatever build wrote it.
+#[derive(Deserialize)]
+struct EntryIdentity {
+    identity: String,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredFile {
@@ -168,7 +192,9 @@ impl StoredVectorIndex {
     /// Removes the entry after its files could not be loaded.
     pub fn discard(self, reason: &QueryError) {
         warn(&format!("removing an index that could not be loaded: {reason}"));
-        let _ = fs::remove_dir_all(&self.entry);
+        if let Err(error) = remove_entry(&self.entry) {
+            warn(&format!("the index cannot be removed: {error}"));
+        }
     }
 }
 
@@ -197,11 +223,15 @@ struct WriterState {
     writing: bool,
     /// No job is accepted. The thread ends when the queue is empty.
     closing: bool,
+    /// The thread ends without waiting for the lock of another process.
+    abandoned: bool,
     thread: Option<JoinHandle<()>>,
 }
 
 struct Shared {
     config: VectorIndexStoreConfig,
+    /// The subdirectory that the store owns.
+    root: PathBuf,
     writer: Mutex<WriterState>,
     changed: Condvar,
     process_exit: Mutex<Option<ProcessExitRegistration>>,
@@ -225,17 +255,10 @@ impl VectorIndexStore {
     /// Prepares the directory and starts the writer thread.
     pub(crate) fn open(config: VectorIndexStoreConfig) -> Result<Self> {
         config.validate()?;
-        prepare_directory(&config.directory).map_err(|error| {
-            QueryError::new(
-                QueryErrorCode::InvalidConfiguration,
-                OPERATION,
-                "the vector index directory cannot be created or written",
-            )
-            .with_fact("directory", config.directory.display())
-            .with_source(error)
-        })?;
+        let root = prepare_directory(&config.directory)?;
         let shared = Arc::new(Shared {
             config,
+            root,
             writer: Mutex::default(),
             changed: Condvar::new(),
             process_exit: Mutex::default(),
@@ -282,7 +305,7 @@ impl VectorIndexStore {
         cancellation: &ExecutionCancellation,
     ) -> Result<Option<StoredVectorIndex>> {
         let identity = self.shared.identity(key);
-        let entry = self.shared.config.directory.join(&identity);
+        let entry = self.shared.root.join(&identity);
         match read_entry(&entry, &identity, cancellation) {
             Ok(stored) => {
                 // The age of the manifest orders removal. A failure only makes the entry look older.
@@ -300,7 +323,7 @@ impl VectorIndexStore {
             },
             Err(EntryError::Damaged(reason)) => {
                 warn(&format!("index {identity} is damaged and will be built again: {reason}"));
-                if let Err(error) = fs::remove_dir_all(&entry) {
+                if let Err(error) = remove_entry(&entry) {
                     warn(&format!("index {identity} cannot be removed: {error}"));
                 }
                 Ok(None)
@@ -374,6 +397,7 @@ impl Shared {
         let mut writer = self.lock();
         let discarded = mem::take(&mut writer.queue);
         writer.closing = true;
+        writer.abandoned = true;
         self.changed.notify_all();
         let thread = writer.thread.take();
         // The last owner of a cache destroys its entries, which must not hold up the writer.
@@ -423,12 +447,17 @@ impl Shared {
 
     fn write(&self, job: WriteJob) -> Result<()> {
         let identity = self.identity(&job.key);
-        let directory = &self.config.directory;
-        let entry = directory.join(&identity);
-        if entry.join(MANIFEST_FILE).exists() {
+        let entry = self.root.join(&identity);
+        // Held until the entry is complete, so that the size limit covers the
+        // writes of every process that shares the directory.
+        let Some(_lock) = self.lock_directory().map_err(io_error)? else {
+            return Ok(());
+        };
+        remove_abandoned(&self.root).map_err(io_error)?;
+        if is_entry(&entry, &identity) {
             return Ok(());
         }
-        // A removal that was interrupted leaves an entry without a manifest.
+        // The rename of the new entry needs a free name.
         remove_entry(&entry).map_err(io_error)?;
         let Some(resident_bytes) = job.cache.resident_bytes(&job.key)? else {
             return Ok(());
@@ -438,11 +467,27 @@ impl Shared {
         if !self.make_room(resident_bytes).map_err(io_error)? {
             return Ok(());
         }
-        let temporary = TemporaryDirectory::create(directory).map_err(io_error)?;
+        let temporary = TemporaryDirectory::create(&self.root).map_err(io_error)?;
         let Some(contents) = job.cache.write_entry(&job.key, &IndexFiles(&temporary.0))? else {
             return Ok(());
         };
         self.publish(&temporary, &entry, identity, contents, resident_bytes).map_err(io_error)
+    }
+
+    /// Locks the directory for a write. Returns `None` when the store is closed
+    /// while another process holds the lock.
+    fn lock_directory(&self) -> io::Result<Option<File>> {
+        loop {
+            if let Some(lock) = try_lock(&self.root)? {
+                return Ok(Some(lock));
+            }
+            let writer = self.lock();
+            if writer.abandoned {
+                return Ok(None);
+            }
+            // Discard the re-acquired guard; the next iteration takes the state lock again.
+            drop(self.changed.wait_timeout(writer, LOCK_RETRY).unwrap_or_else(PoisonError::into_inner));
+        }
     }
 
     fn publish(
@@ -471,12 +516,8 @@ impl Shared {
         file.write_all(manifest.as_bytes())?;
         file.sync_all()?;
         File::open(&temporary.0)?.sync_all()?;
-        match fs::rename(&temporary.0, entry) {
-            // Another process that shares the directory wrote the same index.
-            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => return Ok(()),
-            result => result?,
-        }
-        File::open(&self.config.directory)?.sync_all()
+        fs::rename(&temporary.0, entry)?;
+        File::open(&self.root)?.sync_all()
     }
 
     /// Removes the least recently used entries until `bytes` more fit. Returns
@@ -487,14 +528,13 @@ impl Shared {
             return Ok(false);
         };
         let mut entries = Vec::new();
-        for entry in fs::read_dir(&self.config.directory)? {
+        for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            if entry.file_name().to_string_lossy().starts_with(TEMPORARY_PREFIX) {
+            let path = entry.path();
+            if !entry.file_type()?.is_dir() || !entry.file_name().to_str().is_some_and(|name| is_entry(&path, name)) {
                 continue;
             }
-            let path = entry.path();
             let measured = fs::metadata(path.join(MANIFEST_FILE))
-                .or_else(|_error| entry.metadata())
                 .and_then(|metadata| Ok((metadata.modified()?, directory_bytes(&path)?)));
             // An entry that another process removes at the same time takes no space.
             if let Ok((used, bytes)) = measured {
@@ -518,10 +558,8 @@ impl Shared {
 struct TemporaryDirectory(PathBuf);
 
 impl TemporaryDirectory {
-    fn create(parent: &Path) -> io::Result<Self> {
-        let mut random = [0; 8];
-        getrandom::fill(&mut random).map_err(io::Error::other)?;
-        let path = parent.join(format!("{TEMPORARY_PREFIX}{}-{:016x}", process::id(), u64::from_le_bytes(random)));
+    fn create(root: &Path) -> io::Result<Self> {
+        let path = temporary_path(root)?;
         DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
     }
@@ -529,35 +567,137 @@ impl TemporaryDirectory {
 
 impl Drop for TemporaryDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        remove_files(&self.0);
     }
 }
 
-/// Creates `directory`, proves that this process can write to it and removes
-/// what ended processes left behind.
-fn prepare_directory(directory: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
-    // Creating and removing a directory is the write that a later entry needs.
-    drop(TemporaryDirectory::create(directory)?);
-    for entry in fs::read_dir(directory)? {
+fn temporary_path(root: &Path) -> io::Result<PathBuf> {
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).map_err(io::Error::other)?;
+    Ok(root.join(format!("{TEMPORARY_PREFIX}{:016x}", u64::from_le_bytes(random))))
+}
+
+/// Creates the subdirectory of the store in `configured` and removes what ended
+/// processes left behind. Returns the subdirectory.
+fn prepare_directory(configured: &Path) -> Result<PathBuf> {
+    let refused = |message: &'static str| {
+        QueryError::new(QueryErrorCode::InvalidConfiguration, OPERATION, message)
+            .with_fact("directory", configured.display())
+    };
+    let unusable =
+        |error: io::Error| refused("the vector index directory cannot be created or written").with_source(error);
+    let writable_by_others = |directory: &Path| {
+        let mode = fs::metadata(directory).map_err(unusable)?.mode();
+        if mode & 0o022 == 0 {
+            return Ok(());
+        }
+        Err(refused("group or others can write to the vector index directory, so its files cannot be trusted")
+            .with_fact("mode", format!("{:o}", mode & 0o7777)))
+    };
+    let root = configured.join(STORE_DIRECTORY);
+    DirBuilder::new().recursive(true).mode(0o700).create(configured).map_err(unusable)?;
+    writable_by_others(configured)?;
+    match DirBuilder::new().mode(0o700).create(&root) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => writable_by_others(&root)?,
+        result => result.map_err(unusable)?,
+    }
+    let marker = root.join(MARKER_FILE);
+    if !marker.is_file() {
+        // An empty directory is what a store leaves that ended before the next step.
+        if fs::read_dir(&root).map_err(unusable)?.any(|entry| entry.is_ok_and(|entry| entry.path() != marker)) {
+            return Err(refused(
+                "the vector index directory has a subdirectory algeon-vector-indexes that Algeon did not create",
+            ));
+        }
+        let mut file = OpenOptions::new().create(true).append(true).open(&marker).map_err(unusable)?;
+        file.write_all(MARKER_TEXT.as_bytes()).map_err(unusable)?;
+    }
+    // Creating a directory is the write that a later entry needs, and its
+    // owner is the user of this process.
+    let user = {
+        let probe = TemporaryDirectory::create(&root).map_err(unusable)?;
+        fs::metadata(&probe.0).map_err(unusable)?.uid()
+    };
+    for directory in [configured, &root] {
+        let owner = fs::metadata(directory).map_err(unusable)?.uid();
+        if owner != user && owner != 0 {
+            return Err(refused("another user owns the vector index directory, so its files cannot be trusted")
+                .with_fact("owner_uid", owner)
+                .with_fact("process_uid", user));
+        }
+    }
+    if let Some(_lock) = try_lock(&root).map_err(unusable)? {
+        remove_abandoned(&root).map_err(unusable)?;
+    }
+    Ok(root)
+}
+
+/// Locks the directory for the only process that may write to it, until the
+/// returned file is closed. Returns `None` while another one holds the lock.
+fn try_lock(root: &Path) -> io::Result<Option<File>> {
+    let marker = File::open(root.join(MARKER_FILE))?;
+    match marker.try_lock() {
+        Ok(()) => Ok(Some(marker)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Removes every temporary directory. The caller holds the directory lock, so
+/// no write is in progress.
+fn remove_abandoned(root: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
         let entry = entry?;
-        let abandoned = entry.file_name().to_string_lossy().starts_with(TEMPORARY_PREFIX)
-            && entry
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > ABANDONED_AFTER));
-        if abandoned {
-            let _ = fs::remove_dir_all(entry.path());
+        let is_temporary = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(TEMPORARY_PREFIX))
+            .is_some_and(|random| is_lower_hex(random, 16));
+        if is_temporary && entry.file_type()?.is_dir() {
+            remove_files(&entry.path());
         }
     }
     Ok(())
 }
 
+/// Whether the directory at `path` is an entry with the identity `name`, of
+/// this or of another build.
+fn is_entry(path: &Path, name: &str) -> bool {
+    is_lower_hex(name, blake3::OUT_LEN * 2)
+        && fs::read(path.join(MANIFEST_FILE)).is_ok_and(|text| {
+            manifest_body(&text)
+                .and_then(|manifest| {
+                    serde_json::from_str::<EntryIdentity>(manifest)
+                        .map_err(|_error| EntryError::Damaged("the manifest names no identity"))
+                })
+                .is_ok_and(|manifest| manifest.identity == name)
+        })
+}
+
+fn is_lower_hex(text: &str, digits: usize) -> bool {
+    text.len() == digits && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Removes the entry at `entry`. The rename makes an interrupted removal leave
+/// a temporary directory instead of a part of an entry.
 fn remove_entry(entry: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(entry) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+    let root = entry.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let removed = temporary_path(root)?;
+    match fs::rename(entry, &removed) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
     }
+    remove_files(&removed);
+    Ok(())
+}
+
+/// Removes the files of an entry and their directory, which stays when it holds
+/// anything else.
+fn remove_files(directory: &Path) {
+    for name in [INDEX_FILE, ROW_IDS_FILE, MANIFEST_FILE] {
+        let _ = fs::remove_file(directory.join(name));
+    }
+    let _ = fs::remove_dir(directory);
 }
 
 fn directory_bytes(directory: &Path) -> io::Result<u64> {
@@ -585,13 +725,7 @@ fn read_entry(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(EntryError::Missing),
         Err(error) => return Err(EntryError::Unreadable(error)),
     };
-    let text = str::from_utf8(&text).map_err(|_error| EntryError::Damaged("the manifest is not text"))?;
-    let (checksum, manifest) = text.split_once('\n').ok_or(EntryError::Damaged("the manifest is truncated"))?;
-    let manifest = manifest.trim_end();
-    if blake3::hash(manifest.as_bytes()).to_hex().as_str() != checksum {
-        return Err(EntryError::Damaged("the manifest checksum does not match"));
-    }
-    let manifest = serde_json::from_str::<Manifest>(manifest)
+    let manifest = serde_json::from_str::<Manifest>(manifest_body(&text)?)
         .map_err(|_error| EntryError::Damaged("the manifest has an unknown form"))?;
     if manifest.identity != identity {
         return Err(EntryError::Damaged("the entry belongs to another index"));
@@ -626,6 +760,17 @@ fn read_entry(
     })
 }
 
+/// The manifest in `text`, whose first line is the checksum of the rest.
+fn manifest_body(text: &[u8]) -> std::result::Result<&str, EntryError> {
+    let text = str::from_utf8(text).map_err(|_error| EntryError::Damaged("the manifest is not text"))?;
+    let (checksum, manifest) = text.split_once('\n').ok_or(EntryError::Damaged("the manifest is truncated"))?;
+    let manifest = manifest.trim_end();
+    if blake3::hash(manifest.as_bytes()).to_hex().as_str() != checksum {
+        return Err(EntryError::Damaged("the manifest checksum does not match"));
+    }
+    Ok(manifest)
+}
+
 /// Length and checksum of `file`, with `check` called between blocks.
 fn digest(file: &mut File, check: impl Fn() -> io::Result<()>) -> io::Result<StoredFile> {
     let mut hasher = blake3::Hasher::new();
@@ -651,8 +796,10 @@ fn warn(message: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
+pub(super) mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use tempfile::TempDir;
 
     use super::*;
     use crate::runtime::cache::resident_vector_index::tests::key;
@@ -661,6 +808,11 @@ mod tests {
 
     /// Damages the entry in a directory.
     type Damage<'a> = &'a dyn Fn(&Path);
+
+    /// A directory that no other user can write to, whatever the umask is.
+    pub(in crate::runtime::cache) fn private_directory() -> TempDir {
+        tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().expect("directory")
+    }
 
     fn store(directory: &Path, limit_bytes: u64, writer_build: &str) -> VectorIndexStore {
         let config = VectorIndexStoreConfig::new(directory)
@@ -672,11 +824,11 @@ mod tests {
     /// Publishes an entry as the writer thread does after the index wrote its files.
     fn publish(store: &VectorIndexStore, key: &ResidentVectorIndexKey) -> PathBuf {
         let shared = &store.shared;
-        let temporary = TemporaryDirectory::create(&shared.config.directory).expect("temporary directory");
+        let temporary = TemporaryDirectory::create(&shared.root).expect("temporary directory");
         fs::write(temporary.0.join(INDEX_FILE), INDEX).expect("index file");
         fs::write(temporary.0.join(ROW_IDS_FILE), b"row ids").expect("row id file");
         let identity = shared.identity(key);
-        let entry = shared.config.directory.join(&identity);
+        let entry = shared.root.join(&identity);
         let contents = StoredIndexContents { element: "Float32".into(), rows: 4, columns: 2 };
         shared.publish(&temporary, &entry, identity, contents, 64).expect("publish");
         entry
@@ -688,7 +840,7 @@ mod tests {
 
     #[test]
     fn an_entry_is_found_only_by_its_key_and_the_build_that_wrote_it() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = private_directory();
         let writer = store(directory.path(), 1 << 20, "build 1");
         publish(&writer, &key(16));
 
@@ -720,7 +872,7 @@ mod tests {
             ("changed manifest", &|entry| flip(entry.join(MANIFEST_FILE))),
             ("truncated manifest", &|entry| fs::write(entry.join(MANIFEST_FILE), b"").expect("truncate")),
             ("entry of another key", &|entry| {
-                let parent = tempfile::tempdir().expect("directory");
+                let parent = private_directory();
                 let other = publish(&store(parent.path(), 1 << 20, "build"), &key(17));
                 fs::remove_dir_all(entry).expect("remove");
                 fs::create_dir(entry).expect("create");
@@ -730,7 +882,7 @@ mod tests {
             }),
         ];
         for (damage, apply) in damages {
-            let directory = tempfile::tempdir().expect("directory");
+            let directory = private_directory();
             let store = store(directory.path(), 1 << 20, "build");
             let entry = publish(&store, &key(16));
             apply(&entry);
@@ -743,12 +895,12 @@ mod tests {
 
     #[test]
     fn the_size_limit_removes_the_least_recently_used_entry() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = private_directory();
         let probe = store(directory.path(), 1 << 20, "build");
         let entry_bytes = directory_bytes(&publish(&probe, &key(1))).expect("size");
         publish(&probe, &key(2));
         for (n_lists, age_secs) in [(1, 20), (2, 10)] {
-            let manifest = directory.path().join(probe.shared.identity(&key(n_lists))).join(MANIFEST_FILE);
+            let manifest = probe.shared.root.join(probe.shared.identity(&key(n_lists))).join(MANIFEST_FILE);
             let used = SystemTime::now() - Duration::from_secs(age_secs);
             let file = OpenOptions::new().append(true).open(manifest).expect("manifest");
             file.set_times(FileTimes::new().set_modified(used)).expect("age");
@@ -762,5 +914,96 @@ mod tests {
         assert_eq!(found, [true, false, true]);
         assert!(!limited.shared.make_room(3 * entry_bytes).expect("room"), "an entry above the limit is not written");
         assert!(find(&limited, &key(1)).is_some(), "and removes nothing");
+    }
+
+    /// Every path below `directory`, sorted.
+    fn tree(directory: &Path) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(directory).expect("directory") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                paths.extend(tree(&path));
+            }
+            paths.push(path);
+        }
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn the_size_limit_removes_nothing_that_the_store_did_not_write() {
+        let directory = private_directory();
+        let probe = store(directory.path(), 1 << 20, "build");
+        let first = publish(&probe, &key(1));
+        let entry_bytes = directory_bytes(&first).expect("size");
+        let root = &probe.shared.root;
+        // Beside the store, and in its directory with a name of an entry or another one.
+        let foreign = [
+            directory.path().join("events"),
+            directory.path().join("0".repeat(64)),
+            root.join("notes"),
+            root.join("1".repeat(64)),
+        ];
+        let long_ago = FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(1_000));
+        for path in &foreign {
+            fs::create_dir(path).expect("foreign directory");
+            fs::write(path.join("part.parquet"), vec![0; 4_096]).expect("foreign file in a directory");
+            File::open(path).expect("foreign directory").set_times(long_ago).expect("age");
+        }
+        for path in [directory.path().join("table.parquet"), root.join("2".repeat(64))] {
+            fs::write(&path, vec![0; 4_096]).expect("foreign file");
+        }
+        let foreign = tree(directory.path()).into_iter().filter(|path| !path.starts_with(&first)).collect::<Vec<_>>();
+
+        // Another build shares the directory, and its limit holds one entry.
+        let limited = store(directory.path(), entry_bytes + entry_bytes / 2, "build 2");
+        let second = publish(&limited, &key(2));
+        let mut expected = foreign;
+        expected.extend(tree(&second));
+        expected.push(second);
+        expected.sort();
+        assert_eq!(tree(directory.path()), expected, "only the older entry leaves");
+    }
+
+    #[test]
+    fn a_directory_that_the_store_cannot_trust_is_refused() {
+        let refusal = |directory: &Path| {
+            let error = VectorIndexStore::open(VectorIndexStoreConfig::new(directory)).expect_err("refused");
+            assert_eq!(error.code(), QueryErrorCode::InvalidConfiguration);
+            error.to_string()
+        };
+        for writable in ["", STORE_DIRECTORY] {
+            for mode in [0o770, 0o702] {
+                let directory = private_directory();
+                drop(store(directory.path(), 1 << 20, "build"));
+                let path = directory.path().join(writable);
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("mode");
+                assert!(refusal(directory.path()).contains("group or others can write"), "{mode:o} {writable}");
+            }
+        }
+        let directory = private_directory();
+        let taken = directory.path().join(STORE_DIRECTORY);
+        DirBuilder::new().mode(0o700).create(&taken).expect("directory");
+        drop(store(directory.path(), 1 << 20, "build"));
+        fs::remove_file(taken.join(MARKER_FILE)).expect("marker");
+        fs::write(taken.join("data"), b"data").expect("foreign file");
+        assert!(refusal(directory.path()).contains("Algeon did not create"));
+        assert_eq!(tree(directory.path()), [taken.clone(), taken.join("data")]);
+    }
+
+    #[test]
+    fn a_temporary_directory_is_removed_once_no_writer_holds_the_lock() {
+        let directory = private_directory();
+        let root = store(directory.path(), 1 << 20, "build").shared.root.clone();
+        let temporary = temporary_path(&root).expect("name");
+        fs::create_dir(&temporary).expect("temporary directory");
+        fs::write(temporary.join(INDEX_FILE), INDEX).expect("partial index");
+        let writer = try_lock(&root).expect("lock").expect("no other writer");
+        drop(store(directory.path(), 1 << 20, "build"));
+        assert!(temporary.exists(), "its writer runs");
+        // The kernel releases the lock of a process that ends in the same way.
+        drop(writer);
+        drop(store(directory.path(), 1 << 20, "build"));
+        assert!(!temporary.exists());
     }
 }

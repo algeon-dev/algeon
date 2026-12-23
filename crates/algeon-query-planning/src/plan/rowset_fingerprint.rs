@@ -4,7 +4,10 @@ use std::fmt;
 
 use super::{Expr, ProjectionNode};
 use crate::{
-    source::{ExcludedRows, LocalParquetFile, LocalParquetSource, ParquetSourceLocation, SourceColumnRef},
+    source::{
+        ExcludedRows, LocalParquetFile, LocalParquetSource, ParquetSourceLocation, SourceColumnRef,
+        is_local_content_identity,
+    },
     util::{StableFnv1a64, escape_kv_delimited},
 };
 
@@ -53,7 +56,7 @@ pub(super) fn has_stable_file_identities(source: &LocalParquetSource) -> bool {
 fn file_identity_is_stable(file: &LocalParquetFile) -> bool {
     match &file.location {
         ParquetSourceLocation::LocalPath(_) => {
-            file.file_size_bytes.is_some() && file.stable_id.starts_with("local:") && file.stable_id.contains(":mtime=")
+            file.file_size_bytes.is_some() && is_local_content_identity(&file.stable_id)
         },
         ParquetSourceLocation::ObjectStoreUri { .. } => {
             file.resolved_source.content_identity.as_deref().is_some_and(content_identity_is_strong)

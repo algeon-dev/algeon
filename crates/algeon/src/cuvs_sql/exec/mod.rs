@@ -5,3 +5,4 @@ mod resident_index;
 mod tests;
 
 pub use node::CuvsAlgoExec;
+pub(super) use node::DatasetSelection;

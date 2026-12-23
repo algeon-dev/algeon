@@ -38,7 +38,7 @@ use super::{
     expression_contract::validate_physical_expr_contract,
     footers::{FooterUnavailable, object_parquet_footer},
 };
-use crate::capability::CapabilityReason;
+use crate::{capability::CapabilityReason, native_exec::ImmutableFile};
 
 mod predicate;
 mod row_groups;
@@ -147,7 +147,7 @@ pub(super) fn coalesced_local_parquet_scan_files<'a>(
         coverage.entry_count += 1;
         if let Some(range) = &file.range {
             coverage.ranges.push(RangeCoverage { start: range.start, end: range.end, file });
-            if !file.extensions.is_empty() {
+            if file.extensions.len() > usize::from(file.extensions.get::<ImmutableFile>().is_some()) {
                 coverage.saw_ranged_extension = true;
             }
         } else {
@@ -324,10 +324,12 @@ fn range_extensions_are_supported(file: &PartitionedFile) -> Result<bool, Capabi
 }
 
 /// Whether every extension of `file` is one native lowering reads: a
-/// DataFusion access plan, or the excluded rows a table format attached.
+/// DataFusion access plan, or the excluded rows or the mark of an immutable
+/// file that a table format attached.
 pub(super) fn has_only_native_file_extensions(file: &PartitionedFile) -> bool {
     let known = usize::from(file.extensions.get::<ParquetAccessPlan>().is_some())
-        + usize::from(file.extensions.get::<ExcludedRows>().is_some());
+        + usize::from(file.extensions.get::<ExcludedRows>().is_some())
+        + usize::from(file.extensions.get::<ImmutableFile>().is_some());
     file.extensions.len() == known
 }
 

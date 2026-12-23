@@ -152,6 +152,12 @@ pub query_runtime::metrics::MetricUnit::ParquetBytes
 pub query_runtime::metrics::MetricUnit::Rows
 impl query_runtime::metrics::MetricUnit
 pub const fn query_runtime::metrics::MetricUnit::as_str(self) -> &'static str
+pub enum query_runtime::metrics::VectorExactSearch
+pub query_runtime::metrics::VectorExactSearch::ExceedsQueryMemory
+pub query_runtime::metrics::VectorExactSearch::ManyRows
+pub query_runtime::metrics::VectorExactSearch::Used
+impl query_runtime::metrics::VectorExactSearch
+pub const fn query_runtime::metrics::VectorExactSearch::as_str(self) -> &'static str
 pub enum query_runtime::metrics::VectorIndexCacheOutcome
 pub query_runtime::metrics::VectorIndexCacheOutcome::Built
 pub query_runtime::metrics::VectorIndexCacheOutcome::Bypass(query_planning::plan::vector_algorithm::resident_index::VectorIndexCacheBypass)
@@ -507,6 +513,8 @@ pub fn query_runtime::metrics::SourceReadRuntimeMetrics::to_json(&self) -> serde
 impl query_runtime::metrics::SourceReadRuntimeMetrics
 pub fn query_runtime::metrics::SourceReadRuntimeMetrics::to_stable_kv_row(&self) -> alloc::string::String
 pub struct query_runtime::metrics::VectorIndexCacheRow
+pub query_runtime::metrics::VectorIndexCacheRow::evicted_bytes: u64
+pub query_runtime::metrics::VectorIndexCacheRow::exact_search: core::option::Option<query_runtime::metrics::VectorExactSearch>
 pub query_runtime::metrics::VectorIndexCacheRow::outcome: query_runtime::metrics::VectorIndexCacheOutcome
 pub query_runtime::metrics::VectorIndexCacheRow::row_filter: core::option::Option<query_runtime::metrics::VectorRowFilterCounts>
 pub query_runtime::metrics::VectorIndexCacheRow::shard: core::option::Option<query_runtime::metrics::VectorShardPosition>
@@ -1547,6 +1555,7 @@ pub mod query_runtime::runtime::cache
 pub struct query_runtime::runtime::cache::CacheGraphActivity
 pub query_runtime::runtime::cache::CacheGraphActivity::available_entries: usize
 pub query_runtime::runtime::cache::CacheGraphActivity::checked_out_entries: usize
+pub query_runtime::runtime::cache::CacheGraphActivity::evictions: u64
 pub query_runtime::runtime::cache::CacheGraphActivity::insertions: u64
 pub query_runtime::runtime::cache::CacheGraphActivity::lookup_hits: u64
 pub query_runtime::runtime::cache::CacheGraphActivity::preparation_pins: usize
@@ -1811,6 +1820,7 @@ pub fn query_runtime::runtime::CacheFillBytePermit::drop(&mut self)
 pub struct query_runtime::runtime::CacheGraphActivity
 pub query_runtime::runtime::CacheGraphActivity::available_entries: usize
 pub query_runtime::runtime::CacheGraphActivity::checked_out_entries: usize
+pub query_runtime::runtime::CacheGraphActivity::evictions: u64
 pub query_runtime::runtime::CacheGraphActivity::insertions: u64
 pub query_runtime::runtime::CacheGraphActivity::lookup_hits: u64
 pub query_runtime::runtime::CacheGraphActivity::preparation_pins: usize

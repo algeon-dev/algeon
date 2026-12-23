@@ -9,10 +9,16 @@ use datafusion::{
     physical_plan::ExecutionPlan,
     physical_planner::{ExtensionPlanner, PhysicalPlanner},
 };
-use query_planning::plan::VectorRelationBinding;
 
-use super::{CuvsAlgoExec, CuvsLogicalNode, row_filter::RowFilterRelations};
-use crate::{gpu_functions::require_bound_call, session::planning_native_execution_config};
+use super::{
+    CuvsAlgoExec, CuvsLogicalNode,
+    exec::DatasetSelection,
+    row_filter::{RowFilterRelations, has_predicate},
+};
+use crate::{
+    gpu_functions::require_bound_call,
+    session::{can_use_resident_indexes, planning_native_execution_config},
+};
 
 #[derive(Debug)]
 /// DataFusion physical extension planner for validated cuVS logical nodes.
@@ -45,15 +51,25 @@ impl ExtensionPlanner for CuvsExtensionPlanner {
                     .map(LexOrdering::new)
             })
             .collect::<Result<Vec<_>>>()?;
-        let row_filter = match node.validated_options().params().index_dataset() {
-            // An ordered dataset numbers its rows in that order instead of file order.
-            Some(VectorRelationBinding { input, .. }) if input_orderings[*input].is_some() => None,
-            Some(VectorRelationBinding { input, .. }) => {
-                RowFilterRelations::plan(planner, logical_inputs[*input], session).await?
+        let dataset = node.validated_options().params().index_dataset().map(|dataset| dataset.input);
+        let filtered = dataset.is_some_and(|input| has_predicate(logical_inputs[input]));
+        let can_use_indexes = can_use_resident_indexes(session);
+        // An index of the whole table needs a cache, and its derived relations
+        // read every file of the table. An ordered dataset numbers its rows in
+        // that order instead of file order.
+        let row_filter = match dataset {
+            Some(input) if filtered && input_orderings[input].is_none() && can_use_indexes => {
+                RowFilterRelations::plan(planner, logical_inputs[input], session).await?
             },
-            None => None,
+            _ => None,
         };
-        CuvsAlgoExec::try_new(node, physical_inputs.to_vec(), row_filter, input_orderings, native_execution_config)
-            .map(|exec| Some(Arc::new(exec) as Arc<dyn ExecutionPlan>))
+        CuvsAlgoExec::try_new(
+            node,
+            physical_inputs.to_vec(),
+            DatasetSelection { filtered, can_use_indexes, row_filter },
+            input_orderings,
+            native_execution_config,
+        )
+        .map(|exec| Some(Arc::new(exec) as Arc<dyn ExecutionPlan>))
     }
 }

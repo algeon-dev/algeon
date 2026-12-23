@@ -814,7 +814,7 @@ fn resident_index_key_covers_the_rowset_and_build_settings_but_no_search_setting
     assert_ne!(key(&source, &VectorAlgorithmParams::IvfPq(codebook_bits)), pq_key);
 
     let other_rowsets = [
-        dataset_file().with_stable_id("local:/tmp/vectors.parquet:4096:mtime=2"),
+        dataset_file().with_stable_id("local:/tmp/vectors.parquet:4096:mtime=2:ctime=1:inode=1"),
         dataset_file().with_file_size_bytes(4097),
         dataset_file().with_row_groups(vec![0]),
         dataset_file().with_excluded_rows(ExcludedRows::from_ranges([1..2, 3..4]).expect("deleted rows")),
@@ -864,7 +864,7 @@ fn resident_index_dataset_follows_projections_and_names_the_reason_for_every_oth
     // The union binds the second input by position, not by its column names.
     let other_file = || {
         LocalParquetFile::new("/tmp/more-vectors.parquet")
-            .with_stable_id("local:/tmp/more-vectors.parquet:100:mtime=1")
+            .with_stable_id("local:/tmp/more-vectors.parquet:100:mtime=1:ctime=1:inode=1")
             .with_file_size_bytes(100)
     };
     let union = |first: LocalParquetFile, second: LocalParquetFile, second_x: &str| {
@@ -974,7 +974,7 @@ fn a_rowset_is_named_by_its_rows_and_their_order_and_not_by_its_columns() {
     };
     let other_file = || {
         LocalParquetFile::new("/tmp/more-vectors.parquet")
-            .with_stable_id("local:/tmp/more-vectors.parquet:100:mtime=1")
+            .with_stable_id("local:/tmp/more-vectors.parquet:100:mtime=1:ctime=1:inode=1")
             .with_file_size_bytes(100)
     };
 
@@ -1027,7 +1027,7 @@ fn shard_row_groups(plan: &QueryPlan, vector: VectorRelationBinding, elements: u
 fn dataset_shards_are_contiguous_runs_of_row_groups_within_the_element_limit() {
     let file = |name: &str, rows: &[u64]| {
         LocalParquetFile::new(format!("/tmp/{name}.parquet"))
-            .with_stable_id(format!("local:/tmp/{name}.parquet:100:mtime=1"))
+            .with_stable_id(format!("local:/tmp/{name}.parquet:100:mtime=1:ctime=1:inode=1"))
             .with_file_size_bytes(100)
             .with_row_group_rows(rows.to_vec())
     };
@@ -1115,7 +1115,7 @@ fn dataset_shards_are_contiguous_runs_of_row_groups_within_the_element_limit() {
 fn a_dataset_shard_is_named_by_its_own_files() {
     let file = |name: &str, version: u64| {
         LocalParquetFile::new(format!("/tmp/{name}.parquet"))
-            .with_stable_id(format!("local:/tmp/{name}.parquet:100:mtime={version}"))
+            .with_stable_id(format!("local:/tmp/{name}.parquet:100:mtime={version}:ctime=1:inode=1"))
             .with_file_size_bytes(100)
             .with_row_group_rows(vec![10, 10])
     };
@@ -1145,7 +1145,7 @@ fn a_dataset_shard_is_named_by_its_own_files() {
 
 fn dataset_file() -> LocalParquetFile {
     LocalParquetFile::new("/tmp/vectors.parquet")
-        .with_stable_id("local:/tmp/vectors.parquet:4096:mtime=1")
+        .with_stable_id("local:/tmp/vectors.parquet:4096:mtime=1:ctime=1:inode=1")
         .with_file_size_bytes(4096)
         .with_row_group_rows(vec![10, 10])
 }
