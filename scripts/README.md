@@ -14,6 +14,9 @@ it links to [harness maintenance](test-harness.md) and the build contracts.
 | `ci/tests/` | Isolated fault-injection and orchestration tests for CI tooling |
 | `dev/` | Explicit, manually invoked developer and workload helpers |
 
+`bash scripts/dev/fmt.sh` formats the workspace with the pinned nightly.
+Add `--check` for the same read-only check the gate runs.
+
 Developer maintenance helpers under `dev/` include
 `bindings.sh` (the single checked-in cuDF/cuGraph/cuVS bindings entry) and
 `clean_target_artifacts.sh` (report / mold-temp / `cargo clean`). Cleanup is
@@ -21,6 +24,18 @@ never an implicit side effect of a test command. `merrec_verify_common.py`
 provides the shared saved-query metadata reader used by the community and
 supervised verification scripts. Local policy checks keep native source
 registry and workspace publication-policy failures separate in the full gate.
+
+`dev/new_worktree.sh` creates a sibling worktree with its pinned submodules.
+Source the generated `.envrc.sh` to select its root and Cargo target and
+apply `dev/reset_native_environment.sh` as in the [repository build shell](../website/docs/build/from-source.md#2-configure-the-build-shell).
+`ci/tests/check_new_worktree_tests.sh` exercises that setup in a temporary Git
+repository.
+
+`python3 scripts/dev/doctor.py` inspects the local validation environment.
+It reports Cargo toolchains and overrides, nextest recording settings,
+checkout-native prefix directories, loader paths, test selectors, GPU inventory,
+and the latest recorded gate status. Run it before choosing a focused check.
+Its focused suite is `python3 -B scripts/dev/tests/test_doctor.py`.
 
 `dev/merrec_benchmark.py` generates nested graph windows and vector query
 batches for `dev/merrec_run.py`, runs the exact FAISS baseline on frozen taste

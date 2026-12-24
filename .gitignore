@@ -6,6 +6,7 @@ target
 rustc-ice-*.txt
 
 # Local build settings
+/.envrc.sh
 env.sh
 mise.toml
 

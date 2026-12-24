@@ -16,7 +16,11 @@ TOOLCHAIN_KEYS = (
 )
 
 
-def effective_environment(config_text: str, environ: dict[str, str]) -> dict[str, str | None]:
+def effective_environment(
+    config_text: str,
+    environ: dict[str, str],
+    keys: tuple[str, ...] = TOOLCHAIN_KEYS,
+) -> dict[str, str | None]:
     configured = tomllib.loads(config_text).get("env", {})
     origins = {}
     for line in config_text.splitlines():
@@ -24,7 +28,7 @@ def effective_environment(config_text: str, environ: dict[str, str]) -> dict[str
         if match:
             origins[match[1]] = match[2]
     values = {}
-    for key in TOOLCHAIN_KEYS:
+    for key in keys:
         setting = configured.get(key)
         if isinstance(setting, str):
             setting = {"value": setting}

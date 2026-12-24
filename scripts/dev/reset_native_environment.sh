@@ -1,0 +1,10 @@
+# shellcheck shell=bash
+# Source this in a repository build shell to select the checkout's default
+# native prefixes.
+unset ALGEON_NATIVE_DIR CUDF_CPP_BUILD_DIR CUDF_INSTALL_DIR INSTALL_PREFIX \
+    CUVS_CPP_BUILD_DIR CUVS_INSTALL_DIR CUVS_ROOT CUML_CPP_BUILD_DIR CUML_INSTALL_DIR \
+    CUGRAPH_CMAKE_BUILD_DIR CUGRAPH_INSTALL_DIR CUGRAPH_NATIVE_INCLUDE_DIRS \
+    CUGRAPH_NATIVE_LINK_DIRS CUGRAPH_RUNTIME_LIB_DIRS CUDF_CMAKE_CUDA_ARCHITECTURES
+
+# An inherited loader path takes precedence over repository binaries' RUNPATH.
+unset LD_LIBRARY_PATH

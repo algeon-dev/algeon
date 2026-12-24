@@ -18,6 +18,9 @@ Documentation-only changes need no Cargo or GPU checks.
 | [Pre-merge validation](#the-full-gate) | `bash scripts/check_all.sh` | Native libraries and GPU |
 
 Install the [test tools](./prerequisites.md#rust-toolchain-and-test-runner).
+Run `python3 scripts/dev/doctor.py` to inspect the current checkout's tools,
+Cargo settings, native paths, test selectors and latest gate summary.
+The report is read-only. A previous summary can describe a different revision.
 For native tests, [configure the build shell](./from-source.md#2-configure-the-build-shell)
 and build the native libraries first. GPU tests wait on `/tmp/cudf-gpu.lock`.
 Stop competing benchmarks or servers before running them.
@@ -36,29 +39,39 @@ For new tests, see the [test layout](https://github.com/algeon-dev/algeon/blob/m
 
 ### Targeted edit loops
 
-`cargo nt` runs nextest across the workspace with all features. Select tests
-with `-E` to reuse that build. Repeat the same filter with `-R latest`.
+`cargo ntl` lists tests and `cargo nt` runs them. Both build the workspace
+with all features and require an up-to-date `Cargo.lock`. Use the same
+`-E` filter for both commands. A run with no matching tests fails.
 
 ```bash
+cargo ntl -E 'package(<package>)'                             # preview the selection
 cargo nt -E 'package(<package>)'                              # what you changed
 cargo nt -E 'rdeps(<package>)'                                # everything downstream
-cargo nt -E 'binary_id(<package>::<target>) & test(<name>)'   # one test
+cargo nt -E 'binary_id(<package>::<target>) & test(=<full-name>)' # exact test path
 cargo nt -E 'not group(gpu) & not group(gpu-exclusive)'       # CPU only
 cargo nt -E 'package(bench)'                                  # the non-default bench package
-cargo nt -E '<same filterset>' -R latest                      # rerun only failures
+cargo nt -E '<same filterset>' -R <run-id>                   # recorded run
 ```
 
 Nextest isolates process-wide allocator and backend state. Reserve
 `cargo test` for [doctests](#doctests).
 
-For formatting, lint and documentation checks, scope `DOCS_RS` to the
+Run `bash scripts/dev/fmt.sh` to format with the pinned nightly or add
+`--check` to report differences. For lint and documentation checks, scope `DOCS_RS` to the
 commands shown. Native test builds need linking enabled.
 
 ```bash
-cargo +"$(cat .config/policies/nightly-toolchain.txt)" fmt --all --check
+bash scripts/dev/fmt.sh --check
 DOCS_RS=1 CARGO_TARGET_DIR=target/native-free cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-DOCS_RS=1 CARGO_TARGET_DIR=target/native-free RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --keep-going
+DOCS_RS=1 CARGO_TARGET_DIR=target/native-free RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --locked --no-deps --keep-going
 DOCS_RS=1 CARGO_TARGET_DIR=target/check-all/public-api bash scripts/ci/check_public_api_surface.sh check --all-features
+```
+
+When a change affects code compiled only with features off, also run the
+gate's second Clippy command.
+
+```bash
+DOCS_RS=1 CARGO_TARGET_DIR=target/native-free cargo clippy -p algeon-query-engine -p algeon --all-targets --no-default-features --locked -- -D warnings
 ```
 
 Run the [public API](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#api-documentation-boundary)
@@ -71,7 +84,9 @@ bash scripts/ci/tests/check_public_api_surface_tests.sh
 ### Broader CPU checks
 
 This runs formatting, native source checks, policy tests and CPU nextest
-cases. CPU tests still link native libraries.
+cases. CPU tests still link native libraries. Both `--fast` and the full gate
+reject a nonempty `ALGEON_TEST_CASES`. Set it only on the focused `cargo nt`
+command that selects the table.
 
 ```bash
 bash scripts/check_all.sh --fast
@@ -99,7 +114,8 @@ servers and tools, take the lock separately.
 bash scripts/check_all.sh
 ```
 
-Follow `target/check-all/latest/summary.tsv` for progress. A failed phase
+Follow `summary.tsv` in the directory printed as `logs=...` at startup.
+Concurrent runs can change `target/check-all/latest`. A failed phase
 fails the gate. See [the harness](https://github.com/algeon-dev/algeon/blob/main/scripts/test-harness.md#harness-internals)
 for scheduling and build reuse.
 
@@ -120,7 +136,7 @@ before changing the test suite.
 | Slow phase | Evidence |
 | --- | --- |
 | `test-build` or `doctests` | Inspect the phase log for build locks and native compilation. Check the printed toolchain and [architecture selection](./from-source.md#choosing-cuda-architectures). |
-| `tests` | Use the matching `target/nextest/gate/junit.xml` for case times. Look for GPU lock waits in failure output. A later gate overwrites this XML. |
+| `tests` | Use `gate/junit.xml` in that run directory for case times. Look for GPU lock waits in failure output. |
 | `feature-isolation` | Compare `feature-isolation/shard-*.log` for the longest Cargo invocations. `union.txt` records the selected commands. |
 | `policy-scripts` | Read the elapsed seconds after each script in `policy-scripts.log`. |
 
@@ -141,12 +157,16 @@ Read the failed phase's log. Exit status 2 before any phase indicates
 an argument, tool or environment error. For native library errors, check
 prefixes and GPU architecture settings.
 
-| Failed phase | Rerun unfinished or failed tests |
-| --- | --- |
-| `tests` | `cargo nt -P gate -R latest` |
-| `cpu-tests` | `cargo nt -E 'not group(gpu) & not group(gpu-exclusive)' -R latest` |
+For a [recorded run](./prerequisites.md#rust-toolchain-and-test-runner),
+use the ID printed at the start of nextest's output in the failed phase
+log. Without a recording, repeat the original selection without `-R`.
 
-Use `cargo nextest replay` to view stored results without rerunning tests.
+| Failed phase | Rerun from that recording |
+| --- | --- |
+| `tests` | `cargo nt -P gate -R <run-id>` |
+| `cpu-tests` | `cargo nt -E 'not group(gpu) & not group(gpu-exclusive)' -R <run-id>` |
+
+Use `cargo nextest replay -R <run-id>` to view stored results without rerunning tests.
 Repeat the full gate for final pre-merge validation.
 
 ## Doctests
@@ -158,7 +178,7 @@ Doctests need the absolute loader paths above and the GPU lock wrapper.
 
 ```bash
 NEXTEST_TEST_GROUP=gpu scripts/ci/nextest_gpu_lock.sh /tmp/cudf-gpu.lock \
-  cargo test --workspace --all-features --doc --no-fail-fast
+  cargo test --workspace --all-features --locked --doc --no-fail-fast
 ```
 
 </details>
@@ -171,6 +191,7 @@ devices. On a host with that inventory, select them explicitly:
 ```bash
 cargo nt --run-ignored only -E '
 binary(/multi_gpu|multi_device/)
+  | binary_id(algeon-query-engine::gpu_backend_shared_tests_gpu)
   | (binary_id(algeon-cudf::interop_contracts_gpu) & test(/::(device_event_export_rejects_readiness_from_another_device|helper_built_exports_reject_cross_device_inputs)$/))
   | (binary_id(algeon-cudf) & test(cross_device_secondary_is_rejected_with_public_classification))
   | (binary_id(algeon-query-runtime) & test(/^runtime::cache::local_parquet::tests::source_copy_rejects_a_cache_domain_on_another_device$/))
@@ -179,7 +200,12 @@ binary(/multi_gpu|multi_device/)
 ```
 
 These cases assert the device precondition when explicitly run. A single-GPU
-invocation reports a precondition failure.
+invocation reports a precondition failure. The device identity test needs
+four visible GPUs and has a separate command.
+
+```bash
+cargo nt --run-ignored only -E 'binary_id(algeon::p6_device_identity_tests_gpu_exclusive)'
+```
 
 ## Feature flags
 
