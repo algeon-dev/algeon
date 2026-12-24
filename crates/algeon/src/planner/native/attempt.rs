@@ -856,7 +856,7 @@ mod tests {
             .add_projection(
                 source,
                 vec![ProjectionOutput::new(
-                    Expr::regexp_replace(Expr::column("s"), "b", "", DataType::Utf8),
+                    Expr::regexp_replace(Expr::column("s"), "", "x", DataType::Utf8),
                     Field::new("s", DataType::Utf8, true),
                 )],
             )
@@ -868,7 +868,7 @@ mod tests {
         let AdmissionDecision::Rejected(rejection) =
             native_admission_decision(&native_plan, &execution_config).expect("the candidate is decidable")
         else {
-            panic!("an empty REGEXP_REPLACE replacement has no native form");
+            panic!("an empty REGEXP_REPLACE pattern has no native form");
         };
         let plan: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
         let lowering =
@@ -890,14 +890,14 @@ mod tests {
             final_plan_requirement_error(plan.as_ref(), FinalPlanDisposition::DataFusion, Some(&attempt.report));
 
         let blocking = detail.blocking().expect("the refusal names a subject");
-        assert!(blocking.text().contains("`regexp_replace_replacement_must_not_be_empty`"), "{}", blocking.text());
+        assert!(blocking.text().contains("`regexp_replace_pattern_must_not_be_empty`"), "{}", blocking.text());
         assert_eq!(error.fact_value("reason"), Some(capability_reason.code()));
-        assert_eq!(error.fact_value("rule"), Some("regexp_replace_replacement_must_not_be_empty"));
+        assert_eq!(error.fact_value("rule"), Some("regexp_replace_pattern_must_not_be_empty"));
         assert_eq!(error.fact_value("fact_collision_keys"), None);
         let logs = error.facts().log_safe_projection();
         let logged = logs.rendered().unwrap_or_default();
         assert!(logged.contains(&format!("reason={}", capability_reason.code())), "{logged}");
-        assert!(logged.contains("rule=regexp_replace_replacement_must_not_be_empty"), "{logged}");
+        assert!(logged.contains("rule=regexp_replace_pattern_must_not_be_empty"), "{logged}");
     }
 
     #[test]

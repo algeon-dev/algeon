@@ -1056,12 +1056,15 @@ fn remap_unqualified_columns(expr: &Expr, map_column: &mut impl FnMut(&ColumnRef
             unit: *unit,
             output_type: output_type.clone(),
         }),
-        Expr::RegexpReplace { expr, pattern, replacement, output_type } => Some(Expr::regexp_replace(
-            remap_unqualified_columns(expr, map_column)?,
-            pattern.clone(),
-            replacement.clone(),
-            output_type.clone(),
-        )),
+        Expr::RegexpReplace { expr, pattern, replacement, replace_all, output_type } => {
+            Some(Expr::regexp_replace_with_mode(
+                remap_unqualified_columns(expr, map_column)?,
+                pattern.clone(),
+                replacement.clone(),
+                *replace_all,
+                output_type.clone(),
+            ))
+        },
         Expr::Extremum { kind, exprs, output_type } => Some(Expr::extremum(
             *kind,
             exprs.iter().map(|expr| remap_unqualified_columns(expr, map_column)).collect::<Option<Vec<_>>>()?,
@@ -1259,10 +1262,11 @@ fn strip_input_qualifiers(expr: &Expr) -> Expr {
             unit: *unit,
             output_type: output_type.clone(),
         },
-        Expr::RegexpReplace { expr, pattern, replacement, output_type } => Expr::regexp_replace(
+        Expr::RegexpReplace { expr, pattern, replacement, replace_all, output_type } => Expr::regexp_replace_with_mode(
             strip_input_qualifiers(expr),
             pattern.clone(),
             replacement.clone(),
+            *replace_all,
             output_type.clone(),
         ),
         Expr::Concat(exprs) => Expr::concat(exprs.iter().map(strip_input_qualifiers).collect()),

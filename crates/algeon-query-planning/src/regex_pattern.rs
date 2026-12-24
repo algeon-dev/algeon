@@ -53,33 +53,42 @@ pub fn libcudf_regex_pattern(pattern: &str) -> Result<String, &'static str> {
 #[doc(hidden)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct LibcudfRegexReplacement {
-    /// Regular expression that matches a string at most once.
+    /// Regular expression that finds the matches to replace.
     pub pattern: String,
-    /// Replacement for that match, with groups written as `${1}`.
+    /// Replacement for each match, with groups written as `${1}`.
     pub template: String,
 }
 
-/// Writes a `REGEXP_REPLACE` of the first match as a replacement of every
-/// match, or returns the reason libcudf has no form with the same result.
+/// Writes the pattern and template for `REGEXP_REPLACE`, or returns the
+/// reason libcudf has no form with the same result.
 ///
-/// A pattern that can match only at the start of a string matches once.
-/// Another pattern is extended to match from the start of the string through
-/// its first match, and the template puts the text before that match back.
-/// The added part is lazy, so it ends where the leftmost match begins.
+/// For a first-match replacement, an unanchored pattern is extended to match
+/// from the start of the string through its first match. The added part is
+/// lazy, so it ends where the leftmost match begins. The template puts the text
+/// before the match back.
 #[doc(hidden)]
-pub fn libcudf_regex_replacement(pattern: &str, replacement: &str) -> Result<LibcudfRegexReplacement, &'static str> {
-    if replacement.is_empty() {
-        return Err(EMPTY_REPLACEMENT);
+pub fn libcudf_regex_replacement(
+    pattern: &str,
+    replacement: &str,
+    replace_all: bool,
+) -> Result<LibcudfRegexReplacement, &'static str> {
+    if pattern.is_empty() {
+        return Err("regexp_replace_pattern_must_not_be_empty");
     }
-    let mut parts = parse_replacement(replacement)?;
     let hir = parse(pattern)?;
-    if datafusion_shortens(pattern, &hir, &parts) {
+    if replace_all && hir.properties().minimum_len() == Some(0) {
+        // The engines advance differently after a match that consumes nothing.
+        return Err("regexp_replace_global_pattern_must_consume_text");
+    }
+    let replacement = normalize_posix_groups(replacement)?;
+    if !replace_all && datafusion_shortens(pattern, &hir, &replacement) {
         return Err("regexp_replace_pattern_must_not_alternate_at_top_level");
     }
+    let mut parts = parse_replacement(&replacement, &hir);
 
     let matches_only_at_start = hir.properties().look_set_prefix().contains(Look::Start);
     let mut hir = capture(WHOLE_MATCH, hir);
-    if !matches_only_at_start {
+    if !replace_all && !matches_only_at_start {
         parts.insert(0, ReplacementPart::Group(TEXT_BEFORE_MATCH));
         let any_text =
             Hir::repetition(Repetition { min: 0, max: None, greedy: false, sub: Box::new(Hir::dot(Dot::AnyChar)) });
@@ -91,17 +100,9 @@ pub fn libcudf_regex_replacement(pattern: &str, replacement: &str) -> Result<Lib
         ..Translation::default()
     };
     translation.write_pattern(&hir)?;
-    if translation.written_groups.len() > MAX_TEMPLATE_GROUPS {
-        return Err("regexp_replace_replacement_must_use_fewer_groups");
-    }
-    let template = translation.template(&parts);
-    if template.is_empty() {
-        return Err(EMPTY_REPLACEMENT);
-    }
+    let template = translation.template(&parts)?;
     Ok(LibcudfRegexReplacement { pattern: translation.output, template })
 }
-
-const EMPTY_REPLACEMENT: &str = "regexp_replace_replacement_must_not_be_empty";
 
 fn parse(pattern: &str) -> Result<Hir, &'static str> {
     regex_syntax::parse(pattern).map_err(|_| "regexp_pattern_must_parse")
@@ -111,7 +112,6 @@ fn capture(index: u32, sub: Hir) -> Hir {
     Hir::capture(Capture { index, name: None, sub: Box::new(sub) })
 }
 
-#[derive(Debug, PartialEq, Eq)]
 enum ReplacementPart<'a> {
     Text(&'a str),
     Group(u32),
@@ -126,26 +126,21 @@ impl ReplacementPart<'_> {
     }
 }
 
-/// Splits a replacement into text and group references as DataFusion reads
-/// them: one or two backslashes before a number refer to a group, and any other
-/// backslash is text.
-fn parse_replacement(replacement: &str) -> Result<Vec<ReplacementPart<'_>>, &'static str> {
-    // `$` starts a reference in the syntax DataFusion hands the replacement to.
-    if replacement.contains('$') {
-        return Err("regexp_replace_replacement_must_not_contain_dollar");
-    }
-    let mut parts = Vec::new();
+/// DataFusion converts one or two backslashes before a number to `${number}`
+/// before it interprets dollar references and escapes.
+fn normalize_posix_groups(replacement: &str) -> Result<String, &'static str> {
+    let mut normalized = String::with_capacity(replacement.len());
     let mut rest = replacement;
     while let Some(start) = rest.find('\\') {
         let (text, reference) = rest.split_at(start);
-        parts.push(ReplacementPart::Text(text));
+        normalized.push_str(text);
         let number_and_rest = [r"\\", r"\"]
             .into_iter()
             .filter_map(|prefix| reference.strip_prefix(prefix))
             .find(|after| after.starts_with(char::is_numeric));
         let Some(number_and_rest) = number_and_rest else {
             let (backslash, after) = reference.split_at(1);
-            parts.push(ReplacementPart::Text(backslash));
+            normalized.push_str(backslash);
             rest = after;
             continue;
         };
@@ -154,29 +149,84 @@ fn parse_replacement(replacement: &str) -> Result<Vec<ReplacementPart<'_>>, &'st
         if !number.is_ascii() {
             return Err("regexp_replace_replacement_must_use_ascii_digits");
         }
-        // A number too large for a group refers to none and adds no text.
-        if let Ok(group) = number.parse() {
-            parts.push(ReplacementPart::Group(group));
-        }
+        write!(normalized, "${{{number}}}").expect("writing to a String does not fail");
         rest = after;
     }
+    normalized.push_str(rest);
+    Ok(normalized)
+}
+
+/// Interprets dollar references using the Rust `regex` replacement syntax.
+fn parse_replacement<'a>(mut rest: &'a str, hir: &Hir) -> Vec<ReplacementPart<'a>> {
+    let mut parts = Vec::new();
+    while let Some(start) = rest.find('$') {
+        let (text, reference) = rest.split_at(start);
+        parts.push(ReplacementPart::Text(text));
+        let after_dollar = &reference[1..];
+        if let Some(after) = after_dollar.strip_prefix('$') {
+            parts.push(ReplacementPart::Text("$"));
+            rest = after;
+        } else if let Some((group, after)) = replacement_reference(after_dollar) {
+            if let Some(index) = group.parse().ok().or_else(|| capture_index(hir, group)) {
+                parts.push(ReplacementPart::Group(index));
+            }
+            rest = after;
+        } else {
+            parts.push(ReplacementPart::Text("$"));
+            rest = after_dollar;
+        }
+    }
     parts.push(ReplacementPart::Text(rest));
-    Ok(parts)
+    parts
+}
+
+fn replacement_reference(text: &str) -> Option<(&str, &str)> {
+    if let Some(braced) = text.strip_prefix('{') {
+        return braced.split_once('}');
+    }
+    let end =
+        text.find(|character: char| !(character.is_ascii_alphanumeric() || character == '_')).unwrap_or(text.len());
+    (end > 0).then(|| text.split_at(end))
+}
+
+fn capture_index(hir: &Hir, name: &str) -> Option<u32> {
+    if let HirKind::Capture(capture) = hir.kind()
+        && capture.name.as_deref() == Some(name)
+    {
+        return Some(capture.index);
+    }
+    hir.kind().subs().iter().find_map(|child| capture_index(child, name))
 }
 
 /// Whether DataFusion's shortcut for a replacement of `\1` changes the result.
 /// It drops `.*$` from the end of a pattern that starts with `^` and returns
 /// group 1 as the whole result, which is wrong when the `^` and the `.*$`
 /// belong to different branches of an alternation.
-fn datafusion_shortens(pattern: &str, hir: &Hir, replacement: &[ReplacementPart<'_>]) -> bool {
-    let is_text = |part: &&ReplacementPart<'_>| !matches!(part, ReplacementPart::Text(""));
-    replacement.iter().filter(is_text).eq([&ReplacementPart::Group(1)])
+fn datafusion_shortens(pattern: &str, hir: &Hir, replacement: &str) -> bool {
+    replacement == "${1}"
         && pattern.starts_with('^')
         && pattern.ends_with(".*$")
         && !matches!(hir.kind(), HirKind::Concat(parts) if matches!(
             (parts.first().map(Hir::kind), parts.last().map(Hir::kind)),
             (Some(HirKind::Look(Look::Start)), Some(HirKind::Look(Look::End)))
         ))
+}
+
+/// Splits literal text that cuDF would parse as a back-reference by inserting
+/// a reference to the empty group. cuDF parses the template once, so the text
+/// on either side joins back together in the output.
+fn write_template_literal(literal: &str, empty_group: &str, template: &mut String) -> bool {
+    let mut start = 0;
+    for (index, marker) in literal.match_indices(['$', '\\']) {
+        let after = literal.as_bytes().get(index + 1);
+        if (marker == "$" && after == Some(&b'{')) || (marker == "\\" && after.is_some_and(u8::is_ascii_digit)) {
+            template.push_str(&literal[start..=index]);
+            template.push_str(empty_group);
+            start = index + 1;
+        }
+    }
+    template.push_str(&literal[start..]);
+    start != 0
 }
 
 #[derive(Default)]
@@ -197,19 +247,37 @@ impl Translation {
     /// Writes a replacement with the group numbers of the output pattern. A
     /// group the pattern lacks, or one that matches only the empty string, adds
     /// no text. The braces separate a number from a digit after it.
-    fn template(&self, parts: &[ReplacementPart<'_>]) -> String {
+    fn template(&mut self, parts: &[ReplacementPart<'_>]) -> Result<String, &'static str> {
         let mut template = String::new();
+        let mut literal = String::new();
+        let empty_group = format!("${{{}}}", self.written_groups.len() + 1);
+        let mut used_empty_group = false;
         for part in parts {
             match part {
-                ReplacementPart::Text(text) => template.push_str(text),
+                ReplacementPart::Text(text) => literal.push_str(text),
                 ReplacementPart::Group(group) => {
                     if let Some(index) = self.written_groups.iter().position(|written| written == group) {
+                        used_empty_group |= write_template_literal(&literal, &empty_group, &mut template);
+                        literal.clear();
                         write!(template, "${{{}}}", index + 1).expect("writing to a String does not fail");
                     }
                 },
             }
         }
-        template
+        used_empty_group |= write_template_literal(&literal, &empty_group, &mut template);
+        if template.is_empty() {
+            template.push_str(&empty_group);
+            used_empty_group = true;
+        }
+        if self.written_groups.len() + usize::from(used_empty_group) > MAX_TEMPLATE_GROUPS {
+            return Err("regexp_replace_replacement_must_use_fewer_groups");
+        }
+        if used_empty_group {
+            // libcudf requires a nonempty template. This optional group cannot
+            // capture because nothing follows the end-of-input anchor.
+            self.output.push_str(r"(\Zx)?");
+        }
+        Ok(template)
     }
 
     /// Appends `hir` and returns how many characters and classes it holds.
@@ -506,7 +574,6 @@ mod tests {
             // Any other pattern does.
             ("a", "x", &format!("{SEARCH}a"), "${1}x"),
             ("^a|b", "x", &format!("{SEARCH}(?:\\Aa|b)"), "${1}x"),
-            ("", "x", SEARCH, "${1}x"),
             // Only referenced groups capture, and they are numbered again.
             ("(a)(b)", r"\2-\0", &format!("{SEARCH}(a(b))"), "${1}${3}-${2}"),
             // The braces keep a reference apart from the digit after it.
@@ -516,7 +583,7 @@ mod tests {
             // A group that does not exist or holds no text adds nothing.
             ("a()", r"[\1\7\99999999999]", &format!("{SEARCH}a"), "${1}[]"),
         ] {
-            let actual = libcudf_regex_replacement(pattern, replacement);
+            let actual = libcudf_regex_replacement(pattern, replacement, false);
             let expected = LibcudfRegexReplacement {
                 pattern: expected_pattern.to_string(),
                 template: expected_template.to_string(),
@@ -526,23 +593,52 @@ mod tests {
     }
 
     #[test]
+    fn replacement_translates_dollars_and_deletion() {
+        for (pattern, replacement, replace_all, expected_pattern, expected_template) in [
+            ("a", "", false, r"\A((?:(?s:.))*?)a", "${1}"),
+            ("^a", "", false, r"\Aa(\Zx)?", "${1}"),
+            ("^a", r"\1", false, r"\Aa(\Zx)?", "${1}"),
+            ("a", "", true, r"a(\Zx)?", "${1}"),
+            ("(a)(b)", "$2${1}0$$", true, "(a)(b)", "${2}${1}0$"),
+            ("(?<letter>a)", "$letter", true, "(a)", "${1}"),
+            ("(a)", "$1a", true, r"a(\Zx)?", "${1}"),
+            ("(a)", "$${1}|$1", true, r"(a)(\Zx)?", "$${2}{1}|${1}"),
+            ("a", r"\${missing}1", true, r"a(\Zx)?", r"\${1}1"),
+            ("a", r"$\1", true, r"a(\Zx)?", "$${1}{1}"),
+        ] {
+            let actual = libcudf_regex_replacement(pattern, replacement, replace_all);
+            let expected = LibcudfRegexReplacement {
+                pattern: expected_pattern.to_string(),
+                template: expected_template.to_string(),
+            };
+            assert_eq!(actual, Ok(expected), "{pattern} -> {replacement}, replace_all={replace_all}");
+        }
+    }
+
+    #[test]
     fn replacements_libcudf_cannot_make_the_same_way_are_rejected() {
         let hundred_groups = "(a)".repeat(100);
         let hundred_references = (1..=100).map(|group| format!(r"\{group} ")).collect::<String>();
-        for (pattern, replacement, reason) in [
-            ("a", "", "regexp_replace_replacement_must_not_be_empty"),
-            ("^a", r"\1", "regexp_replace_replacement_must_not_be_empty"),
-            ("(a)", "$1", "regexp_replace_replacement_must_not_contain_dollar"),
-            ("(a)", "\\\u{0661}", "regexp_replace_replacement_must_use_ascii_digits"),
-            (&hundred_groups, &hundred_references, "regexp_replace_replacement_must_use_fewer_groups"),
-            ("(a){2,3}b", r"\1", "regexp_replace_pattern_must_not_capture_in_a_counted_repetition"),
-            ("^(a)|b.*$", r"\1", "regexp_replace_pattern_must_not_alternate_at_top_level"),
-            (r"\ba", "x", "regexp_pattern_must_not_use_line_or_word_boundaries"),
-            ("(a*)*", "x", "regexp_pattern_must_not_repeat_an_optional_part_without_a_limit"),
+        for (pattern, replacement, replace_all, reason) in [
+            ("", "x", false, "regexp_replace_pattern_must_not_be_empty"),
+            ("a*", "x", true, "regexp_replace_global_pattern_must_consume_text"),
+            ("(a)", "\\\u{0661}", false, "regexp_replace_replacement_must_use_ascii_digits"),
+            (&hundred_groups, &hundred_references, false, "regexp_replace_replacement_must_use_fewer_groups"),
+            ("(a){2,3}b", r"\1", false, "regexp_replace_pattern_must_not_capture_in_a_counted_repetition"),
+            ("^(a)|b.*$", r"\1", false, "regexp_replace_pattern_must_not_alternate_at_top_level"),
+            (r"\ba", "x", false, "regexp_pattern_must_not_use_line_or_word_boundaries"),
+            ("(a*)*", "x", false, "regexp_pattern_must_not_repeat_an_optional_part_without_a_limit"),
         ] {
-            assert_eq!(libcudf_regex_replacement(pattern, replacement), Err(reason), "{pattern} -> {replacement}");
+            assert_eq!(
+                libcudf_regex_replacement(pattern, replacement, replace_all),
+                Err(reason),
+                "{pattern} -> {replacement}"
+            );
         }
-        assert!(libcudf_regex_replacement("(a){2,3}b", "x").is_ok(), "a group no reference names may repeat");
-        assert!(libcudf_regex_replacement("^(a)|b.*$", r"\1x").is_ok(), "DataFusion shortens only for a bare group 1");
+        assert!(libcudf_regex_replacement("(a){2,3}b", "x", false).is_ok(), "a group no reference names may repeat");
+        assert!(
+            libcudf_regex_replacement("^(a)|b.*$", r"\1x", false).is_ok(),
+            "DataFusion shortens only for a bare group 1"
+        );
     }
 }

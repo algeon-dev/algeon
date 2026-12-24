@@ -474,12 +474,15 @@ pub(super) fn rewrite_join_residual_for_candidate(
             unit: *unit,
             output_type: output_type.clone(),
         }),
-        Expr::RegexpReplace { expr, pattern, replacement, output_type } => Ok(Expr::regexp_replace(
-            rewrite_join_residual_for_candidate(expr, residual_output_names)?,
-            pattern.clone(),
-            replacement.clone(),
-            output_type.clone(),
-        )),
+        Expr::RegexpReplace { expr, pattern, replacement, replace_all, output_type } => {
+            Ok(Expr::regexp_replace_with_mode(
+                rewrite_join_residual_for_candidate(expr, residual_output_names)?,
+                pattern.clone(),
+                replacement.clone(),
+                *replace_all,
+                output_type.clone(),
+            ))
+        },
         Expr::Abs(expr) => Ok(Expr::abs(rewrite_join_residual_for_candidate(expr, residual_output_names)?)),
         Expr::UnaryMath { op, expr, output_type } => Ok(Expr::unary_math(
             *op,

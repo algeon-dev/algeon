@@ -733,14 +733,15 @@ fn lower_regexp_replace_function(
     validated: &ValidatedPhysicalExpr,
     scope: LoweringScope<'_>,
 ) -> Result<NativeExpr, LoweringRejection> {
-    let [expr, pattern, replacement] = function.args() else {
-        unreachable!("validated REGEXP_REPLACE must have three arguments")
+    let [expr, pattern, replacement, flags @ ..] = function.args() else {
+        unreachable!("validated REGEXP_REPLACE must have at least three arguments")
     };
     let output_type = validated_scalar_output_type(function, validated);
-    Ok(NativeExpr::regexp_replace(
+    Ok(NativeExpr::regexp_replace_with_mode(
         lower_validated_child_expr(expr, validated, scope)?,
         literal_string(pattern).expect("validated REGEXP_REPLACE pattern must be a string literal"),
         literal_string(replacement).expect("validated REGEXP_REPLACE replacement must be a string literal"),
+        !flags.is_empty(),
         output_type,
     ))
 }

@@ -321,8 +321,8 @@ impl StableHash for Expr {
                 expr.stable_hash(hasher);
                 output_type.stable_hash(hasher);
             },
-            Self::RegexpReplace { expr, pattern, replacement, output_type } => {
-                hasher.tag("regexp_replace");
+            Self::RegexpReplace { expr, pattern, replacement, replace_all, output_type } => {
+                hasher.tag(if *replace_all { "regexp_replace_all" } else { "regexp_replace" });
                 expr.stable_hash(hasher);
                 pattern.stable_hash(hasher);
                 replacement.stable_hash(hasher);

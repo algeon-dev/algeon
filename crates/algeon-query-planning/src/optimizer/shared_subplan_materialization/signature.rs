@@ -760,10 +760,11 @@ fn canonicalize_aggregate_input_expr(plan: &QueryPlan, input: NodeId, expr: &Exp
             unit: *unit,
             output_type: output_type.clone(),
         },
-        Expr::RegexpReplace { expr, pattern, replacement, output_type } => Expr::RegexpReplace {
+        Expr::RegexpReplace { expr, pattern, replacement, replace_all, output_type } => Expr::RegexpReplace {
             expr: Box::new(canonicalize_aggregate_input_expr(plan, input, expr)),
             pattern: pattern.clone(),
             replacement: replacement.clone(),
+            replace_all: *replace_all,
             output_type: output_type.clone(),
         },
         Expr::Extremum { kind, exprs, output_type } => Expr::extremum(

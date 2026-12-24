@@ -110,17 +110,20 @@ case folding. These patterns stay on DataFusion:
 
 #### `regexp_replace` {/* #regexp-replace */}
 
-A call with three arguments replaces the first match, as DataFusion does. The
-pattern follows the rules for [regular expressions](#regular-expressions).
+A call with three arguments replaces the first match. A fourth argument of
+`'g'` replaces every match. The pattern follows the rules for
+[regular expressions](#regular-expressions). An empty replacement deletes the
+matched text. Refer to a capture with `\1`, `$1`, `${1}` or its group name and
+to the whole match with `\0` or `$0`. Use `$$` to insert a literal dollar sign.
+
 These calls stay on DataFusion:
 
-- A replacement that is empty or holds `$`. Refer to a group as `\1` and to the
-  whole match as `\0`.
+- An empty pattern, or a pattern that can match without consuming text with `'g'`.
 - A replacement that refers to a group inside a counted repetition, such as
   `\1` with `(a){2,3}`. Groups under `*`, `+` and `?` are native.
-- A replacement of `\1` alone where the pattern starts with `^`, ends with
-  `.*$` and has a `|` outside every group.
-- A fourth argument, including `'g'`.
+- A first-match replacement of `\1` or `${1}` alone where the pattern starts
+  with `^`, ends with `.*$` and has a `|` outside every group.
+- A fourth argument other than the literal `'g'`.
 
 Carry types from [Data Type Support](./data-type-support.md) can be selected
 and returned but are not valid expression values, keys, sort or partition

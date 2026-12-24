@@ -178,11 +178,12 @@ fn prepare_projection_regexp_replace(
                     .with_fact("output_field", output.field.name().as_str())
                     .with_fact("required_contract", cudf::REPLACE_WITH_BACKREFS_OUTPUT_SIZE_PREFLIGHT_CONTRACT));
                 },
-                RegexpReplacePreflightClass::DirectColumn { column_name, pattern, replacement } => {
+                RegexpReplacePreflightClass::DirectColumn { column_name, pattern, replacement, replace_all } => {
                     saw_supported_regexp = true;
                     let LibcudfRegexReplacement { pattern, template } = lower_regex_replacement(
                         pattern,
                         replacement,
+                        replace_all,
                         "query_engine.projection.regexp_replace_preflight",
                     )?;
                     let series = frame.series(column_name).map_err(|error| {
@@ -362,13 +363,13 @@ fn materialize_prepared_regexp_replace_projection(
 
 enum RegexpReplacePreflightClass<'a> {
     Absent,
-    DirectColumn { column_name: &'a str, pattern: &'a str, replacement: &'a str },
+    DirectColumn { column_name: &'a str, pattern: &'a str, replacement: &'a str, replace_all: bool },
     Unsupported,
 }
 
 fn classify_regexp_replace_preflight_expr(expr: &Expr) -> RegexpReplacePreflightClass<'_> {
-    if let Some((column, pattern, replacement)) = expr.regexp_replace_over_column() {
-        RegexpReplacePreflightClass::DirectColumn { column_name: column.name(), pattern, replacement }
+    if let Some((column, pattern, replacement, replace_all)) = expr.regexp_replace_over_column() {
+        RegexpReplacePreflightClass::DirectColumn { column_name: column.name(), pattern, replacement, replace_all }
     } else if expr.contains_regexp_replace() {
         RegexpReplacePreflightClass::Unsupported
     } else {
