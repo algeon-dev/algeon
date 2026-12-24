@@ -1004,6 +1004,7 @@ pub query_planning::expr::Expr::RegexpReplace
 pub query_planning::expr::Expr::RegexpReplace::expr: alloc::boxed::Box<query_planning::expr::Expr>
 pub query_planning::expr::Expr::RegexpReplace::output_type: arrow_schema::datatype::DataType
 pub query_planning::expr::Expr::RegexpReplace::pattern: alloc::string::String
+pub query_planning::expr::Expr::RegexpReplace::replace_all: bool
 pub query_planning::expr::Expr::RegexpReplace::replacement: alloc::string::String
 pub query_planning::expr::Expr::Round
 pub query_planning::expr::Expr::Round::decimal_places: i32

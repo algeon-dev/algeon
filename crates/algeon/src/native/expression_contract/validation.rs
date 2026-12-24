@@ -757,8 +757,12 @@ fn validate_regexp_replace_function(
     function: &ScalarFunctionExpr,
     input_schema: &SchemaRef,
 ) -> Result<(), ExpressionRejection> {
-    let [expr, pattern, replacement] = function.args() else {
-        return Err(scalar_function_arguments());
+    let (expr, pattern, replacement) = match function.args() {
+        [expr, pattern, replacement] => (expr, pattern, replacement),
+        [expr, pattern, replacement, flags] if literal_string_argument(flags).as_deref() == Ok("g") => {
+            (expr, pattern, replacement)
+        },
+        _ => return Err(scalar_function_arguments()),
     };
     validate_physical_expr(expr, input_schema)?;
     validate_string_expr(expr, input_schema)?;

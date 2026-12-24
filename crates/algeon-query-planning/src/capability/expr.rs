@@ -196,9 +196,9 @@ pub(crate) fn validate_general_expr_capability(expr: &Expr) -> std::result::Resu
             }
             exprs.iter().try_for_each(validate_general_expr_capability)
         },
-        Expr::RegexpReplace { expr, pattern, replacement, .. } => {
+        Expr::RegexpReplace { expr, pattern, replacement, replace_all, .. } => {
             validate_general_expr_capability(expr)?;
-            validate_regexp_replace_capability(pattern, replacement)
+            validate_regexp_replace_capability(pattern, replacement, *replace_all)
         },
         Expr::Extract { field, expr } => {
             validate_general_expr_capability(expr)?;
@@ -395,9 +395,9 @@ pub(super) fn validate_post_join_residual_expr_capability(
             }
             exprs.iter().try_for_each(validate_post_join_residual_expr_capability)
         },
-        Expr::RegexpReplace { expr, pattern, replacement, .. } => {
+        Expr::RegexpReplace { expr, pattern, replacement, replace_all, .. } => {
             validate_post_join_residual_expr_capability(expr)?;
-            validate_regexp_replace_capability(pattern, replacement)
+            validate_regexp_replace_capability(pattern, replacement, *replace_all)
         },
         Expr::Extract { field, expr } => {
             validate_post_join_residual_expr_capability(expr)?;
@@ -487,8 +487,9 @@ fn validate_string_function_capability(
 fn validate_regexp_replace_capability(
     pattern: &str,
     replacement: &str,
+    replace_all: bool,
 ) -> std::result::Result<(), ExpressionCapabilityRejection> {
-    libcudf_regex_replacement(pattern, replacement)
+    libcudf_regex_replacement(pattern, replacement, replace_all)
         .map(|_| ())
         .map_err(|reason| ExpressionCapabilityRejection { reason, expression_family: "regexp_replace" })
 }

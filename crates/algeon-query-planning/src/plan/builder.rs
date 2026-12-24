@@ -406,7 +406,8 @@ impl Staging<'_> {
     }
 
     fn replacement_column(&mut self, replacement: &Expr) -> String {
-        let Expr::RegexpReplace { expr: input, pattern, replacement: template, output_type } = replacement else {
+        let Expr::RegexpReplace { expr: input, pattern, replacement: template, replace_all, output_type } = replacement
+        else {
             unreachable!("only REGEXP_REPLACE expressions are staged");
         };
         let latest_read = input.columns().filter_map(|column| self.stage_of(column.name())).max();
@@ -430,7 +431,7 @@ impl Staging<'_> {
             REPLACEMENT_COLUMN_BASE,
             output_type,
             replacement,
-            Expr::regexp_replace(input, pattern.clone(), template.clone(), output_type.clone()),
+            Expr::regexp_replace_with_mode(input, pattern.clone(), template.clone(), *replace_all, output_type.clone()),
         )
     }
 

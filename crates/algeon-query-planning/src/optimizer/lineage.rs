@@ -523,10 +523,11 @@ pub(super) fn substitute_unqualified_columns(expr: Expr, map: &dyn Fn(&str) -> O
         Expr::StringLength { expr, unit, output_type } => {
             Expr::StringLength { expr: Box::new(substitute_unqualified_columns(*expr, map)), unit, output_type }
         },
-        Expr::RegexpReplace { expr, pattern, replacement, output_type } => Expr::RegexpReplace {
+        Expr::RegexpReplace { expr, pattern, replacement, replace_all, output_type } => Expr::RegexpReplace {
             expr: Box::new(substitute_unqualified_columns(*expr, map)),
             pattern,
             replacement,
+            replace_all,
             output_type,
         },
         Expr::Extremum { kind, exprs, output_type } => Expr::extremum(

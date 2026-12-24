@@ -767,10 +767,7 @@ fn capability_admission_rejects_a_type_the_backend_does_not_support_with_its_val
 }
 
 #[test]
-fn capability_admission_rejects_regexp_replace_with_an_empty_replacement() {
-    // libcudf's back-reference replacement refuses an empty template.
-    // Deleting a match therefore has no native form in a projection or a
-    // filter.
+fn capability_admission_accepts_regexp_replace_with_an_empty_replacement() {
     let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
     let delete_b = || Expr::regexp_replace(Expr::column("s"), "b", "", DataType::Utf8);
     let mut builder = QueryPlanBuilder::new();
@@ -784,13 +781,8 @@ fn capability_admission_rejects_regexp_replace_with_an_empty_replacement() {
     let filtered = builder.finish_with_host_sink(filter).unwrap();
 
     for plan in [projected, filtered] {
-        let decision = admit_default(&plan).expect("an unsupported replacement is a decision");
-        let rejection = decision.rejection().expect("an empty REGEXP_REPLACE replacement is rejected");
-        assert_eq!(
-            rejection.facts.get("rule").map(String::as_str),
-            Some("regexp_replace_replacement_must_not_be_empty")
-        );
-        assert_eq!(rejection.facts.get("expression_family").map(String::as_str), Some("regexp_replace"));
+        let decision = admit_default(&plan).expect("deleting a match is supported");
+        assert!(decision.rejection().is_none(), "{:?}", decision.rejection());
     }
 }
 
@@ -833,10 +825,10 @@ fn capability_admission_rejects_an_unsupported_regexp_replace_in_a_post_join_res
         builder.finish_with_host_sink(join).unwrap()
     };
 
-    let admitted = admit_default(&plan_with_replacement("b", "c")).expect("a translatable pattern is a decision");
+    let admitted = admit_default(&plan_with_replacement("b", "")).expect("a translatable pattern is a decision");
     assert!(admitted.rejection().is_none(), "the residual form admits REGEXP_REPLACE");
     for (pattern, replacement, rule) in [
-        ("b", "", "regexp_replace_replacement_must_not_be_empty"),
+        ("", "c", "regexp_replace_pattern_must_not_be_empty"),
         (r"\bb", "c", "regexp_pattern_must_not_use_line_or_word_boundaries"),
     ] {
         let decision = admit_default(&plan_with_replacement(pattern, replacement)).expect("the call is a decision");

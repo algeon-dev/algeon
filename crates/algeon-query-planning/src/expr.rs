@@ -223,7 +223,7 @@ pub enum Expr {
         /// Declared frontend output type.
         output_type: DataType,
     },
-    /// SQL `REGEXP_REPLACE(expr, pattern, replacement)` string expression.
+    /// SQL `REGEXP_REPLACE(expr, pattern, replacement[, 'g'])` string expression.
     RegexpReplace {
         /// String expression being transformed.
         expr: Box<Expr>,
@@ -231,6 +231,8 @@ pub enum Expr {
         pattern: String,
         /// Replacement template, including optional back-references.
         replacement: String,
+        /// Whether the replacement applies to all matches (`'g'`).
+        replace_all: bool,
         /// Declared frontend output type.
         output_type: DataType,
     },
@@ -633,17 +635,30 @@ impl Expr {
         Self::ListFunction { function, expr: Box::new(expr), output_type }
     }
 
-    /// SQL `REGEXP_REPLACE`; `replacement` may contain back-references.
+    /// SQL `REGEXP_REPLACE` of the first match. `replacement` may contain back-references.
     pub fn regexp_replace(
         expr: Self,
         pattern: impl Into<String>,
         replacement: impl Into<String>,
         output_type: DataType,
     ) -> Self {
+        Self::regexp_replace_with_mode(expr, pattern, replacement, false, output_type)
+    }
+
+    /// SQL `REGEXP_REPLACE`, with `replace_all` for the optional `'g'` flag.
+    #[doc(hidden)]
+    pub fn regexp_replace_with_mode(
+        expr: Self,
+        pattern: impl Into<String>,
+        replacement: impl Into<String>,
+        replace_all: bool,
+        output_type: DataType,
+    ) -> Self {
         Self::RegexpReplace {
             expr: Box::new(expr),
             pattern: pattern.into(),
             replacement: replacement.into(),
+            replace_all,
             output_type,
         }
     }
@@ -733,16 +748,16 @@ impl Expr {
         self.any(|expr| matches!(expr, Self::RegexpReplace { .. }))
     }
 
-    /// The input column, pattern and replacement when this expression is,
+    /// The input column, pattern, replacement and mode when this expression is,
     /// below any aliases, a `REGEXP_REPLACE` whose input is a bare or aliased
     /// column. A native projection sizes a replacement from its input column
     /// before running it, so it evaluates a replacement only in this shape.
     #[doc(hidden)]
-    pub fn regexp_replace_over_column(&self) -> Option<(&ColumnRef, &str, &str)> {
+    pub fn regexp_replace_over_column(&self) -> Option<(&ColumnRef, &str, &str, bool)> {
         match self {
             Self::Alias { expr, .. } => expr.regexp_replace_over_column(),
-            Self::RegexpReplace { expr, pattern, replacement, .. } => {
-                alias_wrapped_column(expr).map(|column| (column, pattern.as_str(), replacement.as_str()))
+            Self::RegexpReplace { expr, pattern, replacement, replace_all, .. } => {
+                alias_wrapped_column(expr).map(|column| (column, pattern.as_str(), replacement.as_str(), *replace_all))
             },
             _ => None,
         }
@@ -825,8 +840,9 @@ impl fmt::Display for Expr {
                 ListFunction::Element { index } => write!(f, "{expr}[{index}]::{output_type}"),
                 ListFunction::Length => write!(f, "ARRAY_LENGTH({expr})::{output_type}"),
             },
-            Self::RegexpReplace { expr, pattern, replacement, output_type } => {
-                write!(f, "REGEXP_REPLACE({expr}, {pattern:?}, {replacement:?})::{output_type}")
+            Self::RegexpReplace { expr, pattern, replacement, replace_all, output_type } => {
+                let flag = if *replace_all { ", 'g'" } else { "" };
+                write!(f, "REGEXP_REPLACE({expr}, {pattern:?}, {replacement:?}{flag})::{output_type}")
             },
             Self::Concat(exprs) => write_call(f, "CONCAT", exprs),
             Self::Extremum { kind: ExtremumKind::Greatest, exprs, .. } => write_call(f, "GREATEST", exprs),

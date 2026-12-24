@@ -289,11 +289,10 @@ fn render(batches: &[RecordBatch]) -> Vec<String> {
     if rows.is_empty() { rows } else { types.into_iter().chain(rows).collect() }
 }
 
-/// SQL replaces the first match and libcudf every match. The patterns search,
-/// match nothing or everything, prefer a longer or a shorter match, and refer to
-/// groups that are nested, repeated or absent from the match.
+/// The patterns cover first and global matching, longer and shorter matches,
+/// and groups that are nested, repeated or absent from the match.
 #[tokio::test]
-async fn regexp_replace_replaces_the_first_match_in_every_native_position() {
+async fn regexp_replace_matches_datafusion_in_every_native_position() {
     let _serial = super::root_gpu_fixture::lock();
     let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
     let calls = [
@@ -302,7 +301,7 @@ async fn regexp_replace_replaces_the_first_match_in_every_native_position() {
         ("^(a|b)", "x"),
         ("^a|n", "x"),
         ("a*", r"<\0>"),
-        ("", "x"),
+        ("(?:)", "x"),
         ("$", "x"),
         ("n?$", "x"),
         ("a.*?n", "x"),
@@ -320,12 +319,30 @@ async fn regexp_replace_replaces_the_first_match_in_every_native_position() {
         ("([日é])", r"\1\1"),
     ]
     .map(|(pattern, replacement)| format!("regexp_replace(s, '{pattern}', '{replacement}')"));
-    let columns = calls.iter().enumerate().map(|(index, call)| format!("{call} AS r{index}")).collect::<Vec<_>>();
+    let new_calls = [
+        "regexp_replace(s, '^a', '')",
+        "regexp_replace(s, 'a', '')",
+        "regexp_replace(s, '(a)', '<$1>$$')",
+        "regexp_replace(s, '(?<letter>a)', '$letter-${0}-$${1}')",
+        r"regexp_replace(s, '(a)', '$\1')",
+        r"regexp_replace(s, '(a)', '\${missing}1')",
+        "regexp_replace(s, 'a', 'x', 'g')",
+        "regexp_replace(s, 'a', '', 'g')",
+        "regexp_replace(s, '([日é])', '${1}${1}$$', 'g')",
+        "regexp_replace(s, 'b|a$', '', 'g')",
+    ];
+    let columns = calls
+        .iter()
+        .map(String::as_str)
+        .chain(new_calls)
+        .enumerate()
+        .map(|(index, call)| format!("{call} AS r{index}"))
+        .collect::<Vec<_>>();
     let mut cases = columns
         .chunks(7)
         .map(|columns| format!("SELECT id, {} FROM {{t}} ORDER BY id", columns.join(", ")))
         .collect::<Vec<_>>();
-    cases.extend(calls.iter().step_by(4).flat_map(|call| {
+    cases.extend(calls.iter().step_by(4).map(String::as_str).chain(new_calls).flat_map(|call| {
         [
             format!("SELECT id FROM {{t}} WHERE {call} > 'b' ORDER BY id"),
             format!(
@@ -336,19 +353,24 @@ async fn regexp_replace_replaces_the_first_match_in_every_native_position() {
         ]
     }));
     sessions.assert_parity(&cases.iter().map(String::as_str).collect::<Vec<_>>()).await;
-    let sql = "SELECT DISTINCT s, regexp_replace(s, 'a', 'x') AS r FROM t WHERE s IN ('banana', 'aaa') ORDER BY s";
-    assert_eq!(sessions.on_gpu(sql).await.unwrap()[1..], [r#""aaa" "xaa""#, r#""banana" "bxnana""#]);
+    let sql = "SELECT DISTINCT s, regexp_replace(s, 'a', 'x') AS first_match, regexp_replace(s, 'a', 'x', 'g') AS all_matches, \
+               lower(regexp_replace(upper(s), 'A', 'X', 'g')) AS nested \
+               FROM t WHERE s IN ('banana', 'aaa') ORDER BY s";
+    assert_eq!(
+        sessions.on_gpu(sql).await.unwrap()[1..],
+        [r#""aaa" "xaa" "xxx" "xxx""#, r#""banana" "bxnana" "bxnxnx" "bxnxnx""#,]
+    );
 
     for (call, rule) in [
-        ("regexp_replace(s, '(a)', '$1')", "regexp_replace_replacement_must_not_contain_dollar"),
-        ("regexp_replace(s, 'a', '')", "regexp_replace_replacement_must_not_be_empty"),
+        ("regexp_replace(s, '', 'x')", "regexp_replace_pattern_must_not_be_empty"),
+        ("regexp_replace(s, 'a*', 'x', 'g')", "regexp_replace_global_pattern_must_consume_text"),
         (r"regexp_replace(s, '\ba', 'x')", "regexp_pattern_must_not_use_line_or_word_boundaries"),
         (r"regexp_replace(s, '(a){2}', '\1')", "regexp_replace_pattern_must_not_capture_in_a_counted_repetition"),
     ] {
         let error = sessions.on_gpu(&format!("SELECT {call} AS r FROM t")).await.unwrap_err();
         assert!(error.contains(rule), "{call}: {error}");
     }
-    assert!(sessions.on_gpu("SELECT regexp_replace(s, 'a', 'x', 'g') AS r FROM t").await.is_err());
+    assert!(sessions.on_gpu("SELECT regexp_replace(s, 'a', 'x', 'gi') AS r FROM t").await.is_err());
     sessions.close().await;
 }
 

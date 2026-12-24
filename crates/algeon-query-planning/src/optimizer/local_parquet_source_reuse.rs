@@ -877,9 +877,13 @@ pub(super) fn reader_predicate_as_filter_predicate(predicate: Expr) -> Expr {
         Expr::StringLength { expr, unit, output_type } => {
             Expr::StringLength { expr: Box::new(reader_predicate_as_filter_predicate(*expr)), unit, output_type }
         },
-        Expr::RegexpReplace { expr, pattern, replacement, output_type } => {
-            Expr::regexp_replace(reader_predicate_as_filter_predicate(*expr), pattern, replacement, output_type)
-        },
+        Expr::RegexpReplace { expr, pattern, replacement, replace_all, output_type } => Expr::regexp_replace_with_mode(
+            reader_predicate_as_filter_predicate(*expr),
+            pattern,
+            replacement,
+            replace_all,
+            output_type,
+        ),
         Expr::Extremum { kind, exprs, output_type } => {
             Expr::extremum(kind, exprs.into_iter().map(reader_predicate_as_filter_predicate).collect(), output_type)
         },

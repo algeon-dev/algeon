@@ -86,8 +86,8 @@ pub(crate) fn lower_expr(expr: &Expr) -> Result<CudfExpr> {
         Expr::StringLength { expr, unit, output_type } => lower_string_length(expr, *unit, output_type),
         Expr::StringFunction { function, expr, output_type } => lower_string_function(function, expr, output_type),
         Expr::ListFunction { function, expr, output_type } => lower_list_function(*function, expr, output_type),
-        Expr::RegexpReplace { expr, pattern, replacement, output_type } => {
-            lower_regexp_replace(expr, pattern, replacement, output_type)
+        Expr::RegexpReplace { expr, pattern, replacement, replace_all, output_type } => {
+            lower_regexp_replace(expr, pattern, replacement, *replace_all, output_type)
         },
         Expr::Concat(exprs) => lower_concat(exprs),
         Expr::Extremum { kind, exprs, output_type } => lower_extremum(*kind, exprs, output_type),
@@ -556,10 +556,11 @@ fn lower_regexp_replace(
     expr: &Expr,
     pattern: &str,
     replacement: &str,
+    replace_all: bool,
     output_type: &ArrowDataType,
 ) -> Result<CudfExpr> {
     let LibcudfRegexReplacement { pattern, template } =
-        lower_regex_replacement(pattern, replacement, "query_engine.expr.lower_regexp_replace")?;
+        lower_regex_replacement(pattern, replacement, replace_all, "query_engine.expr.lower_regexp_replace")?;
     let replaced = lower_expr(expr)?.str().replace_with_backrefs(pattern, template);
     if is_string_type(output_type) {
         return Ok(replaced);
@@ -580,9 +581,10 @@ fn lower_regexp_replace(
 pub(crate) fn lower_regex_replacement(
     pattern: &str,
     replacement: &str,
+    replace_all: bool,
     operation: &'static str,
 ) -> Result<LibcudfRegexReplacement> {
-    libcudf_regex_replacement(pattern, replacement)
+    libcudf_regex_replacement(pattern, replacement, replace_all)
         .map_err(|reason| untranslatable_regex_error(operation, "regexp_replace", reason))
 }
 
