@@ -17,8 +17,8 @@ use super::{
     super::observability::{QUERY_STATS_HEADER_LINE, QueryStatsPayload, QueryStatsView, StableValue},
     QueryCoordinator,
     types::{
-        QueryCoordinatorError, QueryCoordinatorErrorKind, QueryHotCounterSnapshot, QueryPhase, RetainedQueryBundle,
-        RetainedUnavailableReason,
+        LiveQueryState, QueryCoordinatorError, QueryCoordinatorErrorKind, QueryHotCounterSnapshot, QueryPhase,
+        QueryTerminalOutcome, RetainedQueryBundle, RetainedUnavailableReason,
     },
 };
 
@@ -199,17 +199,22 @@ pub(crate) fn unavailable_stats_payload(
 }
 
 /// Live stats of a query registered beyond the active capture budget. It
-/// keeps no capture to render, so its stats carry the running outcome and
-/// the reason.
-pub(crate) fn uncaptured_live_stats_payload(query_id: &str, max_bytes: usize) -> Arc<[u8]> {
-    let lines = [
+/// keeps no capture to render, so its stats carry the live state and the
+/// reason.
+pub(crate) fn uncaptured_live_stats_payload(query_id: &str, live: LiveQueryState, max_bytes: usize) -> Arc<[u8]> {
+    let mut lines = vec![
         QUERY_STATS_HEADER_LINE.to_string(),
         format!("# query_id={}\n", StableValue(query_id)),
-        "# outcome=running\n".to_string(),
+        format!("# outcome={}\n", live.terminal.map_or("running", QueryTerminalOutcome::stats_outcome)),
         "# sealed=false\n".to_string(),
+    ];
+    if let Some(attempt) = live.attempt {
+        lines.push(format!("# attempt_state={}\n", attempt.as_str()));
+    }
+    lines.extend([
         "# incomplete=true\n".to_string(),
         format!("# unavailable_reason={}\n", RetainedUnavailableReason::ActiveCaptureBudget.as_str()),
-    ];
+    ]);
     bounded_stats_lines(lines, max_bytes)
 }
 
@@ -735,7 +740,7 @@ impl QueryCoordinator {
     pub(crate) fn query_stats_result(&self, query_id: &str) -> Result<Option<Arc<[u8]>>, QueryCoordinatorError> {
         self.finalize_ready();
         loop {
-            let (mut captured, hot, artifact_max_bytes, read) = {
+            let (mut captured, live, hot, artifact_max_bytes, read) = {
                 let state = self.lock_state();
                 let Some(key) = state.current.get(query_id) else { return Ok(None) };
                 let Some(record) = state.records.get(key) else { return Ok(None) };
@@ -762,17 +767,18 @@ impl QueryCoordinator {
                         }
                     },
                     LiveStatsRead::Render(read) => {
+                        let live = LiveQueryState::of(record);
                         // Only a query registered beyond the active capture
                         // budget is live without a capture; finalization
                         // closes the cache before it takes one.
                         let Some(captured) = record.captured.as_ref().cloned() else {
                             let max_bytes = usize::try_from(record.artifact_max_bytes).unwrap_or(usize::MAX);
-                            let stats = uncaptured_live_stats_payload(query_id, max_bytes);
+                            let stats = uncaptured_live_stats_payload(query_id, live, max_bytes);
                             // `complete` can wait on the finalizer, which needs the state lock.
                             drop(state);
                             return Ok(read.complete(stats));
                         };
-                        (captured, hot, record.artifact_max_bytes, read)
+                        (captured, live, hot, record.artifact_max_bytes, read)
                     },
                 }
             };
@@ -780,7 +786,7 @@ impl QueryCoordinator {
             run_coordinator_render_probe("query-stats projection");
             captured.set_output_metrics(hot.output_batches, hot.output_rows, hot.output_bytes, hot.overflow);
             let max_bytes = usize::try_from(artifact_max_bytes).unwrap_or(usize::MAX);
-            let stats = captured.to_query_stats_payload(max_bytes).bytes;
+            let stats = captured.to_query_stats_payload(Some(live), max_bytes).bytes;
             // `complete` can wait on the finalizer; free the capture clone first.
             drop(captured);
             return Ok(read.complete(stats));

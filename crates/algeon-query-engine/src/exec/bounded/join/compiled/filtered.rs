@@ -278,6 +278,7 @@ pub(in crate::exec::bounded) fn execute_compiled_filtered_join_probe_chunk_from_
     build: &BoundedCompiledFilteredJoinBuildState,
     input: ResidentGpuFrame,
 ) -> Result<ResidentGpuFrame> {
+    execution.check_cancellation("query_engine.bounded.join.filtered_probe_chunk")?;
     let probe =
         prepare_bounded_join_side_input_from_resident_frame(execution, input, &build.left_columns, JoinSide::Left)?;
     let exec_runtime = execution.context().runtime()?;

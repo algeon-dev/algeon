@@ -169,6 +169,8 @@ impl CompiledGpuTaskExecutor<'_> {
         )?;
         match outcome {
             BoundedJoinBuildStreamOutcome::Materialized(frame) => {
+                // The task's start check ran before the whole build input was read.
+                self.execution.check_cancellation("query_engine.bounded.join.build")?;
                 self.execute_join_build_from_resident_frame(task, node_id, node, frame)
             },
             BoundedJoinBuildStreamOutcome::Partitioned(build) => {

@@ -252,6 +252,7 @@ pub(in crate::exec::bounded) fn execute_bounded_root_hash_join_probe_from_reside
 /// The caller keeps `build` across chunks and releases it after the last one; this call
 /// never releases it, including on error. `input` is consumed. The probe frame and gather
 /// maps drop before the call returns. Join operator metrics are recorded for each call.
+/// Cancellation is checked before the chunk starts, so every caller stops between chunks.
 /// Lane jobs call this with a lane-local clone of the build and only read the table.
 pub(in crate::exec::bounded) fn execute_bounded_root_hash_join_probe_chunk_stream_from_resident_frame(
     execution: &mut BoundedExecutionAttempt<'_>,
@@ -260,6 +261,7 @@ pub(in crate::exec::bounded) fn execute_bounded_root_hash_join_probe_chunk_strea
     build: &BoundedRootHashJoinBuildState,
     input: ResidentGpuFrame,
 ) -> Result<Vec<ResidentGpuFrame>> {
+    execution.check_cancellation("query_engine.bounded.join.hash_probe_chunk")?;
     validate_root_hash_join(node)?;
     let probe_columns = match build.probe_side {
         JoinSide::Left => &build.left_columns,

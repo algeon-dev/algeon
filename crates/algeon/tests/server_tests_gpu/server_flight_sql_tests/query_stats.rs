@@ -1,3 +1,5 @@
+use cudf::testing::stream::StreamSynchronizeBlock;
+
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -401,4 +403,68 @@ async fn get_query_stats_returns_cancelled_for_unconsumed_ticket() {
     assert!(payload.contains("code=cancelled"), "{payload}");
     assert!(payload.contains("operation=algeon_datafusion.server.flight.cancel_query"), "{payload}");
     assert_single_sealed_attempt_report(&payload);
+}
+
+/// Cancels a join whose GPU work cannot finish. `CancelQuery` and the result stream answer at
+/// once, while the attempt keeps its slot and grant until the blocked call returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_query_stats_shows_a_cancelled_join_as_stopping_until_its_gpu_work_ends() {
+    let (listener, addr) = free_local_addr();
+    let mut config = test_server_config();
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let backend = build_injected_test_backend(&mut config);
+    let shutdown = CancellationToken::new();
+    let server = FlightSqlServer::builder()
+        .config(config)
+        .backend(backend.clone())
+        .listener(listener)
+        .shutdown(ServerShutdown::Token(shutdown.clone()))
+        .build()
+        .await
+        .unwrap();
+    let dir = tempfile::Builder::new().prefix("algeon-datafusion-flight-sql-cancelled-join-").tempdir().unwrap();
+    for (table, names) in [("probe", ["k", "v"]), ("build", ["k", "w"])] {
+        let path = dir.path().join(format!("{table}.parquet"));
+        write_int64_pairs_parquet(&path, names, [1, 2], [10, 20]);
+        server
+            .session_context()
+            .register_parquet(table, path.to_str().unwrap(), ParquetReadOptions::default())
+            .await
+            .unwrap();
+    }
+    let server = tokio::spawn(async move { server.serve().await });
+    let mut client = connect_with_retry(addr).await;
+
+    let sql = "SELECT p.v, b.w FROM probe p JOIN build b ON p.k = b.k";
+    let flight_info = client.execute(sql.to_string(), None).await.unwrap();
+    let query_id = query_id_from_statement_flight_info(&flight_info);
+    let ticket = flight_info.endpoint.first().and_then(|endpoint| endpoint.ticket.clone()).unwrap();
+    let blocked_gpu_work = StreamSynchronizeBlock::engage();
+    let mut reader = client.clone();
+    let read = tokio::spawn(async move { reader.do_get(ticket).await?.try_collect::<Vec<_>>().await });
+    wait_for_shared_ledger_queue(&backend, 0).await;
+    let running = get_query_stats_raw(&mut client, &query_id).await;
+    assert!(running.contains("# outcome=running\n# sealed=false\n# attempt_state=running\n"), "{running}");
+
+    let result = cancel_query_raw(&mut client, &flight_info).await;
+    assert_eq!(result.result, CANCEL_RESULT_CANCELLING);
+    let status = unwrap_flight_status(timeout(Duration::from_secs(30), read).await.unwrap().unwrap().unwrap_err());
+    assert_eq!(status.code(), Code::Cancelled);
+    let stopping = get_query_stats_raw(&mut client, &query_id).await;
+    assert!(stopping.contains("# outcome=cancelled\n"), "{stopping}");
+    assert!(stopping.contains("# sealed=false\n# attempt_state=stopping\n"), "{stopping}");
+    assert!(stopping.contains("code=cancelled\n"), "{stopping}");
+    assert_eq!(backend.diagnostics().unwrap().admission.active_queries, 1, "the attempt still holds its slot");
+
+    drop(blocked_gpu_work);
+    wait_for_empty_gpu_ledger(&backend).await;
+    let sealed = get_query_stats_raw(&mut client, &query_id).await;
+    assert!(!sealed.contains("# attempt_state="), "{sealed}");
+    assert!(sealed.contains("# outcome=cancelled\n"), "{sealed}");
+    assert!(sealed.contains("# attempt_disposition=native\n"), "{sealed}");
+    assert_single_sealed_attempt_report(&sealed);
+
+    shutdown.cancel();
+    timeout(Duration::from_secs(10), server).await.unwrap().unwrap().expect("the server drains");
 }

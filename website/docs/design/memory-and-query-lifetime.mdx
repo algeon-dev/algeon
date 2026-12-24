@@ -90,6 +90,21 @@ on the device. Nothing spills to disk.
 Dropping the stream requests cancellation. Algeon stops submitting new work
 at the next cancellation check and lets CUDA calls already in progress finish.
 
+Each GPU task checks before it starts. A join task also checks before each of
+its segments:
+
+- a probe chunk
+- hash-partitioning one input chunk, and copying or concatenating one partition
+- a hash table over one build partition
+- joining one partition, or one output slice
+- concatenating the build input or the chunk outputs
+
+A segment that has started runs to its end. It can contain several libcudf
+calls, and a single libcudf call cannot be interrupted. A join that spends its
+time in one call therefore stops only when that call returns, and the query
+keeps its slot and grant until then. [Query statistics](../integration/observability.mdx#attempt-state)
+show this state as `attempt_state=stopping`.
+
 An attempt can also have a deadline. An embedding application passes one in
 `AttemptOptions`. The Flight SQL server sets one from
 [`admission.query_timeout_ms`](../reference/server-configuration.mdx#query-timeout)
