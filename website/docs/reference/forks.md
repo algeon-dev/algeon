@@ -7,7 +7,7 @@ description: What Algeon's pinned cuDF, cuGraph and cuVS forks add to upstream 2
 # Forks
 
 Algeon pins cuDF, cuGraph and cuVS as Git submodules of its own forks, each
-on an `algeon-26.12` branch over upstream `v26.12.00`. The generic bug fixes
+based on upstream `v26.12.00`. The generic bug fixes
 are proposed upstream so each fork can shrink. cuML has no fork. Its
 submodule pins upstream `v26.12.00`, and the native build patches the nvForest
 sources that cuML's CPM build fetches.
@@ -139,11 +139,13 @@ Build:
 
 ## cuVS
 
-The pinned fork is upstream `v26.12.00` plus the changes below on branch
-[`algeon-26.12`](https://github.com/algeon-dev/cuvs/compare/v26.12.00...algeon-dev:cuvs:algeon-26.12).
+The [pinned cuVS commit](https://github.com/algeon-dev/cuvs/commit/c0e91fa5ee91a0cc000883f906ebf4cfd83869c0)
+includes the changes below on top of upstream `v26.12.00`.
 Upstream 26.12 adds `cuvsResourcesSetStreamPool` (NVIDIA/cuvs#2642) and the
 expanded L2 self-pair clamp fix (NVIDIA/cuvs#2841), which the 26.08 fork
 carried; the fork no longer carries either.
+Upstream 26.12 also orders the square-root step for fused brute-force kNN
+after the distance kernel on the same CUDA stream (NVIDIA/cuvs#2509).
 
 Features (C API):
 
@@ -162,6 +164,10 @@ Features (C API):
 
 Bug fixes:
 
+- [Fused brute-force kNN](https://github.com/algeon-dev/cuvs/pull/3) takes
+  the square root of each partition's L2 distances before merging neighbors.
+  With multiple partitions, upstream merges squared distances for
+  `L2SqrtExpanded` and `L2SqrtUnexpanded`. Algeon uses one partition.
 - RAFT Lanczos restart at an invariant-subspace breakdown, carried as
   `cpp/cmake/patches/raft-lanczos-invariant-subspace.diff` and applied by
   `get_raft.cmake` at configure time. `get_raft.cmake` pins RAFT to the
