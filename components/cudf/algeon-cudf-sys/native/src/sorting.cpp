@@ -21,6 +21,7 @@
 
 #include <cuda/stream>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
@@ -452,10 +453,20 @@ cudf_status_t cudf_sorted_order_ex(cudf_table_view_handle input,
     }
 
     {
-      auto result =
-        stable != 0
+      auto const ascending = [](auto order) { return order == cudf::order::ASCENDING; };
+      auto const int64_key = [](auto const &key) {
+        return key.type().id() == cudf::type_id::INT64 && !key.has_nulls();
+      };
+      std::unique_ptr<cudf::column> result;
+      if (stable && num_keys == 2 && view->num_columns() == 2 && view->num_rows() > 0 &&
+          std::all_of(orders.begin(), orders.end(), ascending) &&
+          int64_key(view->column(0)) && int64_key(view->column(1))) {
+        result = cudf_rust::sorting::int64_pair_order(view->column(0), view->column(1), *exec);
+      } else {
+        result = stable
           ? cudf::stable_sorted_order(*view, orders, null_orders, exec->stream, exec_mrs(*exec))
           : cudf::sorted_order(*view, orders, null_orders, exec->stream, exec_mrs(*exec));
+      }
       *out = cudf_release_column_handle(std::move(result),
                                         cudf_capture_exec_provenance(*exec));
     }
