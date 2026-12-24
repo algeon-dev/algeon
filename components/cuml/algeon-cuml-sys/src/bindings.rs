@@ -8,6 +8,7 @@ pub type _bindgen_ty_1 = core::ffi::c_uint;
 pub type cuml_error_failure_source_t = core::ffi::c_uint;
 pub type cuml_matrix_layout_t = core::ffi::c_uint;
 pub type cuml_handle_t = *mut cuml_handle;
+pub type cuml_qn_stop_t = core::ffi::c_uint;
 pub type cuml_forest_format_t = core::ffi::c_uint;
 pub type cuml_forest_precision_t = core::ffi::c_uint;
 pub type cuml_forest_output_t = core::ffi::c_uint;
@@ -89,6 +90,9 @@ pub const CUML_ERROR_FAILURE_SOURCE_RESERVATION_LIMIT: cuml_error_failure_source
 pub const CUML_ERROR_FAILURE_SOURCE_UNKNOWN: cuml_error_failure_source_t = 2;
 pub const CUML_MATRIX_ROW_MAJOR: cuml_matrix_layout_t = 0;
 pub const CUML_MATRIX_COLUMN_MAJOR: cuml_matrix_layout_t = 1;
+pub const CUML_QN_CONVERGED: cuml_qn_stop_t = 0;
+pub const CUML_QN_MAX_ITERATIONS: cuml_qn_stop_t = 1;
+pub const CUML_QN_STALLED: cuml_qn_stop_t = 2;
 pub const CUML_FOREST_FORMAT_XGBOOST_JSON: cuml_forest_format_t = 0;
 pub const CUML_FOREST_FORMAT_XGBOOST_UBJSON: cuml_forest_format_t = 1;
 pub const CUML_FOREST_FORMAT_XGBOOST_LEGACY: cuml_forest_format_t = 2;
@@ -238,6 +242,7 @@ unsafe extern "C" {
         change_tol: f64,
         objective: *mut f64,
         iterations: *mut i32,
+        stop: *mut cuml_qn_stop_t,
     ) -> cuml_status_t;
     pub fn cuml_glm_qn_decision_function(
         handle: cuml_handle_t,

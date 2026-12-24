@@ -4,8 +4,8 @@ use std::fmt;
 use arrow::datatypes::DataType as ArrowDataType;
 
 use super::{
-    EdgeDedupStrategy, EdgeNormalizeSpec, EdgeWeightCombiner, Expr, Field, GraphAlgorithmSpec, NodeId, PlanNode,
-    ProjectionNode, QueryPlan,
+    EdgeNormalizeSpec, Expr, Field, GraphAlgorithmSpec, GraphDuplicateEdges, NodeId, PlanNode, ProjectionNode,
+    QueryPlan,
 };
 use crate::{
     error::{QueryError, QueryErrorCode, Result},
@@ -267,10 +267,9 @@ pub(crate) enum GraphEdgePreparationKey {
     None,
     /// The builder inserted Python-compatible edge normalization.
     PythonCompatible {
-        /// Whether reverse edges are inserted before deduplication.
+        /// Whether reverse edges are inserted.
         add_reverse: bool,
-        dedup: EdgeDedupStrategy,
-        weight_combiner: EdgeWeightCombiner,
+        duplicate_edges: GraphDuplicateEdges,
         source_column: String,
         destination_column: String,
         /// Weight column consumed by normalization, when present.
@@ -286,12 +285,11 @@ impl GraphEdgePreparationKey {
             return Self::None;
         }
         let normalize = EdgeNormalizeSpec::python_cugraph(spec.edge_columns.clone(), &spec.graph_options);
-        // `distinct_edge_pairs` only lets normalization skip a deduplication
-        // that removes no row; the normalized edge set is the same.
+        // `distinct_edge_pairs` only lets normalization skip a duplicate rule
+        // that no row meets; the normalized edge set is the same.
         Self::PythonCompatible {
             add_reverse: normalize.add_reverse,
-            dedup: normalize.dedup,
-            weight_combiner: normalize.weight_combiner,
+            duplicate_edges: normalize.duplicate_edges,
             source_column: normalize.edge_columns.source,
             destination_column: normalize.edge_columns.destination,
             weight_column: normalize.edge_columns.weight,
@@ -310,11 +308,10 @@ struct EffectiveGraphEdgeBindings {
 
 impl EffectiveGraphEdgeBindings {
     fn for_spec(spec: &GraphAlgorithmSpec) -> Self {
-        let weight_is_semantic = spec.algorithm.consumes_weight() || spec.edge_normalize_inserted;
         Self {
             source: spec.edge_columns.source.clone(),
             destination: spec.edge_columns.destination.clone(),
-            weight: weight_is_semantic.then(|| spec.edge_columns.weight.clone()).flatten(),
+            weight: spec.algorithm.consumes_weight().then(|| spec.edge_columns.weight.clone()).flatten(),
             edge_id: spec.edge_columns.edge_id.clone(),
         }
     }

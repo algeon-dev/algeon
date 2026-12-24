@@ -393,6 +393,11 @@ fn parity_sql(spec: &ParitySpec) -> String {
         "src, dst"
     };
     let mut arguments = vec![format!("edges => (SELECT {edge_projection} FROM {table})")];
+    // The datasets list both directions of an edge, each with the same weight.
+    // These two functions read them as one undirected edge.
+    if matches!(spec.algorithm, CugraphAlgorithm::MinimumSpanningTree | CugraphAlgorithm::ForceAtlas2) {
+        arguments.push("duplicate_edges => 'last'".to_string());
+    }
     if spec.algorithm == CugraphAlgorithm::PersonalizedPageRank {
         options.remove("personalization_table");
         options.remove("personalization_vertex_col");

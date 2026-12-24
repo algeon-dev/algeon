@@ -1,29 +1,31 @@
 use std::sync::Arc;
 
-use arrow::{
-    array::{Array, AsArray},
-    datatypes::DataType,
-};
+use arrow::{array::Array, datatypes::DataType};
 use datafusion::{
-    common::{DFSchema, Result as DataFusionResult, ScalarValue},
+    common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue},
     logical_expr::{
-        Expr, Extension, LogicalPlan,
+        Expr, Extension, LogicalPlan, UserDefinedLogicalNode,
         planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning},
     },
     sql::sqlparser::ast::{Query as SqlQuery, TableFactor},
 };
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 use super::{
-    CugraphAlgorithm, CugraphBfsSource, CugraphBfsSourceVertex, CugraphLogicalNode, CugraphRelationRole,
-    CugraphSqlConfig,
-    definitions::{CugraphArgumentKind, arguments_for_algorithm},
-    error::invalid_option,
+    CugraphAlgorithm, CugraphDuplicateEdges, CugraphLogicalNode, CugraphRelationRole, CugraphSqlConfig,
+    definitions::{CugraphArgumentKind, CugraphArgumentType, arguments_for_algorithm},
+    error::invalid_argument,
+    logical::unbound_call_schema,
+    options::{SOURCE_OPTIONS, declared_value_definition, exactly_one_source},
     plan,
 };
 use crate::{
-    error::{Error, Result},
-    gpu_functions::{NamedArgumentDefinition, NamedArgumentKind, bind_named_arguments},
+    error::{ClientDetail, Error, Result},
+    gpu_functions::{
+        CallOption, CallRelations, GpuFunctionCallSite, GpuFunctionInvocation, NamedArgumentDefinition,
+        NamedArgumentKind, RELATION_ARGUMENT, bind_named_arguments, plan_gpu_function_call, resolve_input_ordering,
+        scalar_arguments::{scalar_json, scalar_literal},
+    },
 };
 
 #[derive(Debug, Clone)]
@@ -83,7 +85,15 @@ impl RelationPlanner for CugraphRelationPlanner {
         let mut roles = vec![CugraphRelationRole::Edges];
         let edges =
             arguments.take_relation("edges").expect("required cuGraph edges argument was checked by the named binder");
-        let mut inputs = vec![plan_relation_query(edges, context)?];
+        let edge_input = plan_relation_query(edges.clone(), context)?;
+        // The bound policy decides whether the edge order matters. Delay an
+        // unsupported sort key until binding, when the policy is known.
+        let (edge_ordering, unsupported_edge_ordering) =
+            match resolve_input_ordering(&edges, &edge_input, context, |key| key) {
+                Ok(ordering) => (ordering, None),
+                Err(key) => (Vec::new(), Some(key)),
+            };
+        let mut inputs = vec![edge_input];
         for definition in arguments_for_algorithm(algorithm) {
             let CugraphArgumentKind::Relation { .. } = definition.kind else {
                 continue;
@@ -98,75 +108,28 @@ impl RelationPlanner for CugraphRelationPlanner {
             }
         }
 
-        let mut source = None;
-        if matches!(algorithm, CugraphAlgorithm::Bfs | CugraphAlgorithm::Sssp)
-            && let Some(expression) = arguments.take_value("source_vertex")
-        {
-            let expression =
-                fold_literal(context.sql_expr_to_logical_expr(expression, &DFSchema::empty())?, "source_vertex")?;
-            source = parse_named_source(expression, algorithm)
-                .map_err(|error| error.with_log_safe_fact("argument", "source_vertex"))?;
-            if source.is_none() {
-                return Err(invalid_argument(
-                    "source_vertex",
-                    format!("{} source_vertex must be a non-null scalar vertex", algorithm.function_name()),
-                )
-                .into());
-            }
-            if algorithm == CugraphAlgorithm::Bfs && !matches!(source, Some(CugraphBfsSource::Scalar(_))) {
-                return Err(invalid_argument(
-                    "source_vertex",
-                    "cugraph_bfs source_vertex must be a non-null scalar vertex",
-                )
-                .into());
-            }
-        }
-        if algorithm == CugraphAlgorithm::Bfs
-            && let Some(expression) = arguments.take_value("source_vertices")
-        {
-            if source.is_some() {
-                return Err(invalid_argument(
-                    "source_vertices",
-                    "cugraph_bfs source_vertex, source_vertices, and sources are mutually exclusive",
-                )
-                .into());
-            }
-            let expression =
-                fold_literal(context.sql_expr_to_logical_expr(expression, &DFSchema::empty())?, "source_vertices")?;
-            let parsed = parse_named_source(expression, algorithm)
-                .map_err(|error| error.with_log_safe_fact("argument", "source_vertices"))?;
-            if !matches!(parsed, Some(CugraphBfsSource::LiteralList(_))) {
-                return Err(invalid_argument(
-                    "source_vertices",
-                    "cugraph_bfs source_vertices must be a non-empty typed array",
-                )
-                .into());
-            }
-            source = parsed;
-        }
-        if algorithm == CugraphAlgorithm::Bfs {
-            let relation_source = roles.contains(&CugraphRelationRole::Sources);
-            if usize::from(source.is_some()) + usize::from(relation_source) != 1 {
-                return Err(invalid_option(
-                    "cugraph_bfs requires exactly one of source_vertex, source_vertices, or sources",
-                )
-                .into());
-            }
-        }
-
-        let mut values = Map::new();
+        let mut options = Vec::new();
         for definition in definitions.iter().filter(|definition| definition.kind == NamedArgumentKind::Value) {
-            if matches!(definition.name, "source_vertex" | "source_vertices") {
-                continue;
-            }
             if let Some(expression) = arguments.take_value(definition.name) {
-                let expression = context.sql_expr_to_logical_expr(expression, &DFSchema::empty())?;
-                values.insert(definition.name.to_string(), literal_json(expression, definition.name)?);
+                options.push((definition.name, context.sql_expr_to_logical_expr(expression, &DFSchema::empty())?));
             }
         }
         debug_assert!(arguments.is_empty());
-        let node = CugraphLogicalNode::try_new(algorithm, inputs, roles, values, source, &self.config)?;
-        let plan = LogicalPlan::Extension(Extension { node: Arc::new(node) });
+        let supplied = |option: &str| options.iter().any(|(name, _)| *name == option);
+        if SOURCE_OPTIONS.iter().all(|option| supplied(option)) {
+            return Err(exactly_one_source().into());
+        }
+        let mut input_orderings = vec![Vec::new(); inputs.len()];
+        input_orderings[0] = edge_ordering;
+        let site = Arc::new(CugraphCallSite {
+            algorithm,
+            roles,
+            config: self.config.clone(),
+            invocation: GpuFunctionInvocation::mint("cugraph"),
+            unsupported_edge_ordering,
+        });
+        let node = plan_gpu_function_call(site, CallRelations { inputs, input_orderings }, options)?;
+        let plan = LogicalPlan::Extension(Extension { node });
         Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, alias))))
     }
 }
@@ -216,270 +179,143 @@ fn argument_definitions(algorithm: CugraphAlgorithm) -> Vec<NamedArgumentDefinit
                 CugraphArgumentKind::Value(_) => NamedArgumentKind::Value,
             },
             required: definition.required,
+            accepted_values: match definition.kind {
+                CugraphArgumentKind::Relation { .. } => RELATION_ARGUMENT.to_string(),
+                CugraphArgumentKind::Value(value) => value.accepted_values(),
+            },
         })
         .collect()
 }
 
-/// Reduces `CAST(<literal> AS type)`, negated numeric literals, and
-/// `make_array(...)` of those to plain literals so typed literal arguments bind
-/// like untyped ones.
-fn fold_literal(expression: Expr, name: &str) -> DataFusionResult<Expr> {
-    Ok(match expression {
-        Expr::Cast(cast) => match fold_literal(*cast.expr, name)? {
-            Expr::Literal(value, _) => Expr::Literal(value.cast_to(cast.field.data_type())?, None),
-            _ => {
-                return Err(
-                    invalid_argument(name, format!("cuGraph argument '{name}' cast must contain a literal")).into()
-                );
-            },
-        },
-        Expr::Negative(inner) => match fold_literal(*inner, name)? {
-            Expr::Literal(value, _) => Expr::Literal(value.arithmetic_negate()?, None),
-            _ => {
-                return Err(invalid_argument(
-                    name,
-                    format!("cuGraph argument '{name}' negation must contain a numeric literal"),
-                )
-                .into());
-            },
-        },
-        Expr::ScalarFunction(mut function) if function.name().eq_ignore_ascii_case("make_array") => {
-            function.args = function
-                .args
-                .into_iter()
-                .map(|argument| fold_literal(argument, name))
-                .collect::<DataFusionResult<Vec<_>>>()?;
-            Expr::ScalarFunction(function)
-        },
-        other => other,
-    })
-}
-
-/// A literal-shape or value rejection for the declared argument `name`.
-fn invalid_argument(name: &str, message: impl Into<String>) -> Error {
-    invalid_option(message).with_log_safe_fact("argument", name)
-}
-
-fn literal_json(expression: Expr, name: &str) -> DataFusionResult<Value> {
-    match expression {
-        Expr::Literal(value, _) => scalar_json(value, name),
-        Expr::Negative(inner) => match literal_json(*inner, name)? {
-            Value::Number(value) => {
-                value.as_f64().and_then(|value| Number::from_f64(-value)).map(Value::Number).ok_or_else(|| {
-                    invalid_argument(name, format!("cuGraph argument '{name}' is not a finite numeric literal")).into()
-                })
-            },
-            _ => Err(invalid_argument(name, format!("cuGraph argument '{name}' must be a numeric literal")).into()),
-        },
-        Expr::Cast(cast) => {
-            let Expr::Literal(value, _) = *cast.expr else {
-                return Err(
-                    invalid_argument(name, format!("cuGraph argument '{name}' cast must contain a literal")).into()
-                );
-            };
-            scalar_json(value.cast_to(cast.field.data_type())?, name)
-        },
-        Expr::ScalarFunction(function) if function.name().eq_ignore_ascii_case("make_array") => function
-            .args
-            .into_iter()
-            .map(|argument| literal_json(argument, name))
-            .collect::<DataFusionResult<Vec<_>>>()
-            .map(Value::Array),
-        _ => {
-            Err(invalid_argument(name, format!("cuGraph argument '{name}' must be a scalar or typed-array literal"))
-                .into())
-        },
-    }
-}
-
-fn scalar_json(value: ScalarValue, name: &str) -> DataFusionResult<Value> {
-    let value = match value {
-        ScalarValue::Null
-        | ScalarValue::Boolean(None)
-        | ScalarValue::Int8(None)
-        | ScalarValue::Int16(None)
-        | ScalarValue::Int32(None)
-        | ScalarValue::Int64(None)
-        | ScalarValue::UInt8(None)
-        | ScalarValue::UInt16(None)
-        | ScalarValue::UInt32(None)
-        | ScalarValue::UInt64(None)
-        | ScalarValue::Float32(None)
-        | ScalarValue::Float64(None)
-        | ScalarValue::Utf8(None)
-        | ScalarValue::LargeUtf8(None)
-        | ScalarValue::Utf8View(None) => Value::Null,
-        ScalarValue::Boolean(Some(value)) => Value::Bool(value),
-        ScalarValue::Int8(Some(value)) => Value::Number(value.into()),
-        ScalarValue::Int16(Some(value)) => Value::Number(value.into()),
-        ScalarValue::Int32(Some(value)) => Value::Number(value.into()),
-        ScalarValue::Int64(Some(value)) => Value::Number(value.into()),
-        ScalarValue::UInt8(Some(value)) => Value::Number(value.into()),
-        ScalarValue::UInt16(Some(value)) => Value::Number(value.into()),
-        ScalarValue::UInt32(Some(value)) => Value::Number(value.into()),
-        ScalarValue::UInt64(Some(value)) => Value::Number(value.into()),
-        ScalarValue::Float32(Some(value)) => Number::from_f64(f64::from(value))
-            .map(Value::Number)
-            .ok_or_else(|| invalid_argument(name, format!("cuGraph argument '{name}' must be finite")))?,
-        ScalarValue::Float64(Some(value)) => Number::from_f64(value)
-            .map(Value::Number)
-            .ok_or_else(|| invalid_argument(name, format!("cuGraph argument '{name}' must be finite")))?,
-        ScalarValue::Utf8(Some(value)) | ScalarValue::LargeUtf8(Some(value)) | ScalarValue::Utf8View(Some(value)) => {
-            Value::String(value)
-        },
-        ScalarValue::List(values) => {
-            if values.len() != 1 || values.is_null(0) {
-                return Err(invalid_argument(
-                    name,
-                    format!("cuGraph argument '{name}' must contain one non-null array literal"),
-                )
-                .into());
-            }
-            let array = values.value(0);
-            let mut result = Vec::with_capacity(array.len());
-            for index in 0..array.len() {
-                result.push(scalar_json(ScalarValue::try_from_array(array.as_ref(), index)?, name)?);
-            }
-            Value::Array(result)
-        },
-        ScalarValue::LargeList(values) => {
-            if values.len() != 1 || values.is_null(0) {
-                return Err(invalid_argument(
-                    name,
-                    format!("cuGraph argument '{name}' must contain one non-null array literal"),
-                )
-                .into());
-            }
-            let array = values.value(0);
-            let mut result = Vec::with_capacity(array.len());
-            for index in 0..array.len() {
-                result.push(scalar_json(ScalarValue::try_from_array(array.as_ref(), index)?, name)?);
-            }
-            Value::Array(result)
-        },
-        _ => {
-            return Err(
-                invalid_argument(name, format!("cuGraph argument '{name}' has an unsupported literal type")).into()
-            );
-        },
-    };
-    Ok(value)
-}
-
-fn parse_named_source(expression: Expr, algorithm: CugraphAlgorithm) -> Result<Option<CugraphBfsSource>> {
-    match expression {
-        Expr::Literal(ScalarValue::Null, _) => Ok(None),
-        Expr::Literal(value, _) => match value {
-            ScalarValue::List(values) if algorithm == CugraphAlgorithm::Bfs => {
-                Ok(Some(CugraphBfsSource::LiteralList(source_list_values(values.as_ref())?)))
-            },
-            ScalarValue::LargeList(values) if algorithm == CugraphAlgorithm::Bfs => {
-                Ok(Some(CugraphBfsSource::LiteralList(source_list_values(values.as_ref())?)))
-            },
-            ScalarValue::List(_) | ScalarValue::LargeList(_) => {
-                Err(invalid_option("cugraph_sssp source_vertex must be a scalar vertex, not an array"))
-            },
-            _ => literal_source_vertex_value(&value, algorithm).map(|value| value.map(CugraphBfsSource::Scalar)),
-        },
-        Expr::ScalarFunction(function)
-            if algorithm == CugraphAlgorithm::Bfs && function.name().eq_ignore_ascii_case("make_array") =>
-        {
-            Ok(Some(CugraphBfsSource::LiteralList(source_make_array_values(&function.args, algorithm)?)))
-        },
-        _ if algorithm == CugraphAlgorithm::Bfs => {
-            Err(invalid_option("source_vertex or source_vertices must be a literal"))
-        },
-        _ => Err(invalid_option("source_vertex must be a literal")),
-    }
-}
-
-fn source_make_array_values(args: &[Expr], algorithm: CugraphAlgorithm) -> Result<Vec<CugraphBfsSourceVertex>> {
-    if args.is_empty() {
-        return Err(invalid_option("source_vertices must not be empty"));
-    }
-    let mut values = Vec::with_capacity(args.len());
-    for arg in args {
-        let Expr::Literal(value, _) = arg else {
-            return Err(invalid_option("source_vertices elements must be literals"));
-        };
-        let Some(value) = literal_source_vertex_value(value, algorithm)? else {
-            return Err(invalid_option("source_vertices must not contain null elements"));
-        };
-        values.push(value);
-    }
-    validate_source_list_values(values)
-}
-
-fn source_list_values(array: &dyn Array) -> Result<Vec<CugraphBfsSourceVertex>> {
-    if array.len() != 1 || array.is_null(0) {
-        return Err(invalid_option("source_vertices must be one non-null array literal"));
-    }
-    let values = match array.data_type() {
-        DataType::List(_) => array.as_list::<i32>().value(0),
-        DataType::LargeList(_) => array.as_list::<i64>().value(0),
-        other => return Err(invalid_option(format!("source_vertices has unsupported array type {other:?}"))),
-    };
-    if values.is_empty() {
-        return Err(invalid_option("source_vertices must not be empty"));
-    }
-    let mut parsed = Vec::with_capacity(values.len());
-    for row in 0..values.len() {
-        if values.is_null(row) {
-            return Err(invalid_option("source_vertices must not contain null elements"));
-        }
-        let value = ScalarValue::try_from_array(values.as_ref(), row)
-            .map_err(|error| invalid_option(format!("failed to read source_vertices element {row}: {error}")))?;
-        let Some(value) = literal_source_vertex_value(&value, CugraphAlgorithm::Bfs)? else {
-            return Err(invalid_option("source_vertices must not contain null elements"));
-        };
-        parsed.push(value);
-    }
-    validate_source_list_values(parsed)
-}
-
-fn validate_source_list_values(values: Vec<CugraphBfsSourceVertex>) -> Result<Vec<CugraphBfsSourceVertex>> {
-    if values.is_empty() {
-        return Err(invalid_option("source_vertices must not be empty"));
-    }
-    let first_is_utf8 = values.first().is_some_and(CugraphBfsSourceVertex::is_utf8);
-    if values.iter().any(|value| value.is_utf8() != first_is_utf8) {
-        return Err(invalid_option("source_vertices must not mix integer and string elements"));
-    }
-    Ok(values)
-}
-
-fn literal_source_vertex_value(
-    value: &ScalarValue,
+#[derive(Debug)]
+struct CugraphCallSite {
     algorithm: CugraphAlgorithm,
-) -> Result<Option<CugraphBfsSourceVertex>> {
-    match value {
-        ScalarValue::Null => Ok(None),
-        ScalarValue::Int8(Some(value)) => Ok(Some(CugraphBfsSourceVertex::Int64(i64::from(*value)))),
-        ScalarValue::Int16(Some(value)) => Ok(Some(CugraphBfsSourceVertex::Int64(i64::from(*value)))),
-        ScalarValue::Int32(Some(value)) => Ok(Some(CugraphBfsSourceVertex::Int64(i64::from(*value)))),
-        ScalarValue::Int64(Some(value)) => Ok(Some(CugraphBfsSourceVertex::Int64(*value))),
-        ScalarValue::UInt8(Some(value)) => Ok(Some(CugraphBfsSourceVertex::Int64(i64::from(*value)))),
-        ScalarValue::UInt16(Some(value)) => Ok(Some(CugraphBfsSourceVertex::Int64(i64::from(*value)))),
-        ScalarValue::UInt32(Some(value)) => Ok(Some(CugraphBfsSourceVertex::Int64(i64::from(*value)))),
-        ScalarValue::UInt64(Some(value)) => i64::try_from(*value)
-            .map(|value| Some(CugraphBfsSourceVertex::Int64(value)))
-            .map_err(|_| invalid_option("source_vertex exceeds i64::MAX")),
-        ScalarValue::Utf8(Some(value)) | ScalarValue::LargeUtf8(Some(value)) | ScalarValue::Utf8View(Some(value))
-            if matches!(algorithm, CugraphAlgorithm::Bfs | CugraphAlgorithm::Sssp) =>
-        {
-            Ok(Some(CugraphBfsSourceVertex::Utf8(value.clone())))
-        },
-        ScalarValue::Int8(None)
-        | ScalarValue::Int16(None)
-        | ScalarValue::Int32(None)
-        | ScalarValue::Int64(None)
-        | ScalarValue::UInt8(None)
-        | ScalarValue::UInt16(None)
-        | ScalarValue::UInt32(None)
-        | ScalarValue::UInt64(None)
-        | ScalarValue::Utf8(None)
-        | ScalarValue::LargeUtf8(None)
-        | ScalarValue::Utf8View(None) => Ok(None),
-        _ => Err(invalid_option("source_vertex must be a non-null integer or string literal")),
+    roles: Vec<CugraphRelationRole>,
+    config: CugraphSqlConfig,
+    invocation: GpuFunctionInvocation,
+    unsupported_edge_ordering: Option<String>,
+}
+
+impl CugraphCallSite {
+    /// The JSON values of literal option expressions.
+    fn literal_values(&self, options: &[CallOption]) -> Result<Map<String, Value>> {
+        options
+            .iter()
+            .map(|(name, expression)| {
+                let accepted = declared_value_definition(self.algorithm, name)?.accepted_values();
+                let invalid = || {
+                    self.invalid_option(
+                        name,
+                        "missing_or_invalid_option",
+                        format!(
+                            "{} option '{name}' has an unsupported value; expected {accepted}",
+                            self.function_name()
+                        ),
+                    )
+                };
+                Ok((name.to_string(), literal_json(&invalid, expression.clone())?))
+            })
+            .collect()
     }
+}
+
+impl GpuFunctionCallSite for CugraphCallSite {
+    fn function_name(&self) -> &'static str {
+        self.algorithm.function_name()
+    }
+
+    fn invocation(&self) -> GpuFunctionInvocation {
+        self.invocation
+    }
+
+    fn invalid_option(&self, option: &'static str, reason: &'static str, message: String) -> Error {
+        invalid_argument(self.algorithm, option, reason, message)
+    }
+
+    fn shapes_result(&self, option: &str) -> bool {
+        self.algorithm == CugraphAlgorithm::Bfs && option == "output_mode"
+    }
+
+    fn parameter_type(&self, option: &str, inputs: &[LogicalPlan]) -> Option<DataType> {
+        let vertex_type = || {
+            let edges = inputs.first()?.schema();
+            match edges.field_with_unqualified_name("src").ok()?.data_type() {
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Some(DataType::Utf8),
+                integer @ (DataType::Int32 | DataType::Int64) => Some(integer.clone()),
+                _ => None,
+            }
+        };
+        match declared_value_definition(self.algorithm, option).ok()?.value_type {
+            CugraphArgumentType::Boolean => Some(DataType::Boolean),
+            CugraphArgumentType::Int64 | CugraphArgumentType::UInt32 => Some(DataType::Int64),
+            CugraphArgumentType::UInt64 => Some(DataType::UInt64),
+            CugraphArgumentType::Float64 => Some(DataType::Float64),
+            CugraphArgumentType::Utf8 => Some(DataType::Utf8),
+            CugraphArgumentType::VertexId => vertex_type(),
+            CugraphArgumentType::VertexIdArray => vertex_type().map(|vertex| DataType::new_list(vertex, true)),
+        }
+    }
+
+    fn bind(
+        &self,
+        relations: CallRelations,
+        options: &[CallOption],
+    ) -> DataFusionResult<Arc<dyn UserDefinedLogicalNode>> {
+        let mut node = CugraphLogicalNode::try_new(
+            self.algorithm,
+            relations.inputs,
+            self.roles.clone(),
+            self.literal_values(options)?,
+            &self.config,
+            self.invocation,
+        )?;
+        let spec = node.spec();
+        if spec.duplicate_edges() == Some(CugraphDuplicateEdges::Last) && (spec.has_weight || spec.has_edge_id) {
+            if let Some(key) = &self.unsupported_edge_ordering {
+                return Err(self
+                    .invalid_option(
+                        "edges",
+                        "input_ordering_key_not_projected",
+                        "cuGraph edges ORDER BY key must name an output column or its position".to_string(),
+                    )
+                    .with_log_safe_fact("relation_role", CugraphRelationRole::Edges.as_str())
+                    .with_client_detail(ClientDetail::OrderingKey { name: key.clone() })
+                    .into());
+            }
+            let edge_ordering = relations.input_orderings.into_iter().next().expect("planned cuGraph edges input");
+            node = node.with_edge_ordering(edge_ordering);
+        }
+        Ok(Arc::new(node))
+    }
+
+    fn unbound_schema(
+        &self,
+        relations: &CallRelations,
+        literals: &[CallOption],
+        parameters: &[&'static str],
+    ) -> DataFusionResult<DFSchemaRef> {
+        let values = self.literal_values(literals)?;
+        unbound_call_schema(self.algorithm, &relations.inputs, &self.roles, values, parameters, &self.config)
+    }
+}
+
+/// The JSON value of a literal, a `make_array` of literals or an array
+/// constant.
+fn literal_json(invalid: &impl Fn() -> Error, expression: Expr) -> Result<Value> {
+    let array = match expression {
+        Expr::ScalarFunction(function) if function.name().eq_ignore_ascii_case("make_array") => {
+            return function.args.into_iter().map(|argument| literal_json(invalid, argument)).collect();
+        },
+        expression => match scalar_literal(invalid, expression)? {
+            ScalarValue::List(array) if array.is_valid(0) => array.value(0),
+            ScalarValue::LargeList(array) if array.is_valid(0) => array.value(0),
+            value => return scalar_json(invalid, value),
+        },
+    };
+    (0..array.len())
+        .map(|row| {
+            let value = ScalarValue::try_from_array(array.as_ref(), row).map_err(|_| invalid())?;
+            scalar_json(invalid, value)
+        })
+        .collect()
 }

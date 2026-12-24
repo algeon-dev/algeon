@@ -4,6 +4,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use datafusion::{
+    physical_expr::{Distribution, OrderingRequirements},
+    physical_plan::InputDistributionRequirements,
+};
 use futures::stream::once;
 use query_planning::{
     admission::AttemptCapabilityEvidence,
@@ -14,27 +18,29 @@ use query_runtime::runtime::cache_observation_fingerprint;
 use super::{
     AlgeonNativeMetrics, Boundedness, BoxFuture, CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_ID_COLUMN,
     CUGRAPH_EDGE_SOURCE_COLUMN, CUGRAPH_EDGE_WEIGHT_COLUMN, Column, CugraphAlgorithmParams, CugraphAlgorithmSpec,
-    CugraphBfsOutputMode, CugraphEdgeCanonicalFacts, CugraphInputRowBounds, CugraphPlanDefinition,
-    CugraphResultPlanOptions, DataFusionError, DataFusionResult, DisplayAs, DisplayFormatType, EagerCugraphHostOutput,
-    EmissionType, EquivalenceProperties, Error, ErrorCode, ExecutionContext, ExecutionPlan, ExecutionPlanMetricsSet,
-    GpuDataFrame, GpuIslandHostBoundaryConfig, GpuResidentProducer, GpuResultHandle, GraphAlgorithmRuntimeMetrics,
-    GraphBfsFollowerOutcome, GraphBfsFollowerRoute, GraphBfsLeader, GraphBfsPublishedResult, GraphBfsSingleflightJoin,
-    GraphBfsSingleflightKey, GraphExecutionMetrics, GraphExecutionPlan, GraphResidencyDescriptor, MetricsSet,
-    NativeExecutionConfig, NativeExecutionMetricsCapture, NativeExpr, Partitioning, PhysicalExpr, PhysicalSortExpr,
-    PlanNode, PlanProperties, RecordBatch, RecordBatchStreamAdapter, Result, Schema, SchemaRef,
-    SendableRecordBatchStream, SortOptions, SourceNode, StagedCugraphInputs, TaskContext, TreeNodeRecursion,
-    TryStreamExt, UploadedCugraphInputs, attach_graph_residency, check_host_staging_cancellation,
-    collect_cugraph_inputs, counted_cudf_runtime, cugraph_edge_canonical_facts, cugraph_edge_normalize_inserted,
-    cugraph_execution_capability_evidence, cugraph_execution_config_after_staging, cugraph_graph_residency_descriptor,
-    cugraph_schema_query_plan, edge_source_graph_vertex_estimate, execute_cugraph_query_to_gpu_with_options,
-    graph_uses_logical_mapping, materialize_gpu_output_eagerly, native_graph_spec_for_placement_hint, plan,
-    planned_resident_graph_key, preflight_cugraph_query_plan, prepare_cugraph_source_metadata, record_batches_to_gpu,
-    run_gpu_execution_task, task_context_with_cugraph_execution_ticket, validate_cugraph_graph_owner_preflight,
+    CugraphBfsOutputMode, CugraphDuplicateEdges, CugraphEdgeCanonicalFacts, CugraphEdgeOrdering, CugraphInputRowBounds,
+    CugraphPlanDefinition, CugraphPlanOptions, DataFusionError, DataFusionResult, DisplayAs, DisplayFormatType,
+    EagerCugraphHostOutput, EmissionType, EquivalenceProperties, Error, ErrorCode, ExecutionContext, ExecutionPlan,
+    ExecutionPlanMetricsSet, GpuDataFrame, GpuIslandHostBoundaryConfig, GpuResidentProducer, GpuResultHandle,
+    GraphAlgorithmRuntimeMetrics, GraphBfsFollowerOutcome, GraphBfsFollowerRoute, GraphBfsLeader,
+    GraphBfsPublishedResult, GraphBfsSingleflightJoin, GraphBfsSingleflightKey, GraphExecutionMetrics,
+    GraphExecutionPlan, GraphResidencyDescriptor, MetricsSet, NativeExecutionConfig, NativeExecutionMetricsCapture,
+    NativeExpr, Partitioning, PhysicalExpr, PhysicalSortExpr, PlanNode, PlanProperties, RecordBatch,
+    RecordBatchStreamAdapter, Result, Schema, SchemaRef, SendableRecordBatchStream, SortOptions, SourceNode,
+    StagedCugraphInputs, TaskContext, TreeNodeRecursion, TryStreamExt, UploadedCugraphInputs, attach_graph_residency,
+    check_host_staging_cancellation, collect_cugraph_inputs, counted_cudf_runtime, cugraph_edge_canonical_facts,
+    cugraph_edge_normalize_inserted, cugraph_execution_capability_evidence, cugraph_execution_config_after_staging,
+    cugraph_graph_residency_descriptor, cugraph_schema_query_plan, edge_source_graph_vertex_estimate,
+    execute_cugraph_query_to_gpu_with_options, graph_uses_logical_mapping, materialize_gpu_output_eagerly,
+    native_graph_spec_for_placement_hint, plan, planned_resident_graph_key, preflight_cugraph_query_plan,
+    prepare_cugraph_source_metadata, record_batches_to_gpu, run_gpu_execution_task,
+    task_context_with_cugraph_execution_ticket, validate_cugraph_graph_owner_preflight,
     validate_standalone_bounded_cugraph_sources,
 };
+#[cfg(test)]
+use crate::gpu_functions::GpuFunctionInvocation;
 use crate::{
     attempt::InvocationAttempt,
-    gpu_functions::GpuFunctionInvocation,
     native_exec::{
         GraphClaimCalibrationCapture, SealedAttemptMetricsTarget, admission::QueryAdmissionTicket,
         gpu_function_occurrence_from_task_context,
@@ -54,7 +60,7 @@ pub struct CugraphAlgoExec {
     pub(super) edge_source: Arc<dyn ExecutionPlan>,
     pub(super) predicate_sources: Vec<Arc<dyn ExecutionPlan>>,
     pub(super) input_row_bounds: CugraphInputRowBounds,
-    pub(super) result_options: CugraphResultPlanOptions,
+    pub(super) plan_options: CugraphPlanOptions,
     pub(super) native_execution_config: NativeExecutionConfig,
     pub(super) host_boundary_config: GpuIslandHostBoundaryConfig,
     pub(super) prepared_staged_inputs: Option<Arc<Mutex<Option<StagedCugraphInputs>>>>,
@@ -92,6 +98,7 @@ impl CugraphAlgoExec {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn next_gpu_result_input_name() -> String {
         GpuFunctionInvocation::mint("cugraph").result_input_name()
     }
@@ -118,6 +125,7 @@ impl CugraphAlgoExec {
         )
     }
 
+    #[cfg(test)]
     #[expect(clippy::too_many_arguments, reason = "execution inputs are distinct domain values that share no owner")]
     pub(crate) fn try_new_with_gpu_result_input_name(
         spec: CugraphAlgorithmSpec,
@@ -129,23 +137,22 @@ impl CugraphAlgoExec {
         host_boundary_config: GpuIslandHostBoundaryConfig,
         gpu_result_input_name: String,
     ) -> DataFusionResult<Self> {
-        let result_options = CugraphResultPlanOptions::new(projection, limit);
-        Self::try_new_with_result_options(
+        Self::try_new_with_plan_options(
             spec,
             edge_source,
             predicate_sources,
-            result_options,
+            CugraphPlanOptions::new(projection, limit),
             native_execution_config,
             host_boundary_config,
             gpu_result_input_name,
         )
     }
 
-    fn try_new_with_result_options(
+    pub(in crate::cugraph_sql) fn try_new_with_plan_options(
         spec: CugraphAlgorithmSpec,
         edge_source: Arc<dyn ExecutionPlan>,
         predicate_sources: Vec<Arc<dyn ExecutionPlan>>,
-        result_options: CugraphResultPlanOptions,
+        plan_options: CugraphPlanOptions,
         native_execution_config: NativeExecutionConfig,
         host_boundary_config: GpuIslandHostBoundaryConfig,
         gpu_result_input_name: String,
@@ -160,7 +167,7 @@ impl CugraphAlgoExec {
             edge_source,
             predicate_sources,
             input_row_bounds,
-            result_options,
+            plan_options,
             native_execution_config,
             host_boundary_config,
             gpu_result_input_name,
@@ -177,12 +184,12 @@ impl CugraphAlgoExec {
         edge_source: Arc<dyn ExecutionPlan>,
         predicate_sources: Vec<Arc<dyn ExecutionPlan>>,
         input_row_bounds: CugraphInputRowBounds,
-        result_options: CugraphResultPlanOptions,
+        plan_options: CugraphPlanOptions,
         native_execution_config: NativeExecutionConfig,
         host_boundary_config: GpuIslandHostBoundaryConfig,
         gpu_result_input_name: String,
     ) -> Result<Self> {
-        let schema = projected_schema(&spec.output_schema, result_options.projection.as_ref())?;
+        let schema = projected_schema(&spec.output_schema, plan_options.projection.as_ref())?;
         let source_reads = native_execution_config.source_read_strategy();
         let edge_source_canonical_facts = cugraph_edge_canonical_facts(edge_source.as_ref(), &spec, &source_reads);
         let edge_normalize_inserted = cugraph_edge_normalize_inserted(&spec, &edge_source_canonical_facts);
@@ -192,7 +199,7 @@ impl CugraphAlgoExec {
             edge_schema: edge_source.schema(),
             predicate_schemas: predicate_sources.iter().map(|source| source.schema()).collect(),
             predicate_row_upper_bounds: vec![None; predicate_sources.len()],
-            result_options: result_options.clone(),
+            plan_options: plan_options.clone(),
             edge_normalize_inserted,
             distinct_edge_pairs: edge_source_canonical_facts.distinct_edge_pairs(),
             edge_row_upper_bound: input_row_bounds.edge_row_upper_bound(),
@@ -225,7 +232,7 @@ impl CugraphAlgoExec {
             edge_source,
             predicate_sources,
             input_row_bounds,
-            result_options,
+            plan_options,
             native_execution_config,
             host_boundary_config,
             prepared_staged_inputs: None,
@@ -321,7 +328,7 @@ impl CugraphAlgoExec {
             self.edge_source.as_ref(),
             &self.predicate_sources,
             &input_row_bounds,
-            &self.result_options,
+            &self.plan_options,
             self.edge_normalize_inserted(),
             self.distinct_edge_pairs(),
             &self.native_execution_config,
@@ -361,7 +368,7 @@ impl CugraphAlgoExec {
             prepared.edge_source.as_ref(),
             &prepared.predicate_sources,
             &prelogical_row_bounds,
-            &prepared.result_options,
+            &prepared.plan_options,
             prepared.edge_normalize_inserted(),
             prepared.distinct_edge_pairs(),
             &prepared.native_execution_config,
@@ -433,8 +440,8 @@ impl CugraphAlgoExec {
             device_ordinal,
             resident_graph_key: Some(resident_graph_key),
             source_vertex,
-            projection: self.result_options.projection.clone(),
-            limit: self.result_options.limit,
+            projection: self.plan_options.projection.clone(),
+            limit: self.plan_options.limit,
             max_output_staging_bytes: self.host_boundary_config.max_output_staging_bytes(),
         })
     }
@@ -1007,7 +1014,7 @@ impl GpuResidentProducer for CugraphAlgoExec {
     }
 
     fn rewrite_subsumed_composed_consumer(&self, consumer_plan: &QueryPlan) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        let Some(result_options) = pushed_logical_consumer_options(self, consumer_plan)? else {
+        let Some(plan_options) = pushed_logical_consumer_options(self, consumer_plan)? else {
             return Ok(None);
         };
         Self::with_input_row_bounds(
@@ -1015,7 +1022,7 @@ impl GpuResidentProducer for CugraphAlgoExec {
             Arc::clone(&self.edge_source),
             self.predicate_sources.clone(),
             self.input_row_bounds.clone(),
-            result_options,
+            plan_options,
             self.native_execution_config.clone(),
             self.host_boundary_config,
             self.gpu_result_input_name.clone(),
@@ -1056,7 +1063,7 @@ impl GpuResidentProducer for CugraphAlgoExec {
 pub(super) fn pushed_logical_consumer_options(
     producer: &CugraphAlgoExec,
     consumer_plan: &QueryPlan,
-) -> Result<Option<CugraphResultPlanOptions>> {
+) -> Result<Option<CugraphPlanOptions>> {
     if producer.spec.is_bfs_path_output()
         || !graph_uses_logical_mapping(&producer.spec, &producer.edge_source.schema())?
         || consumer_plan.output_schema() != &producer.schema()
@@ -1076,13 +1083,13 @@ pub(super) fn pushed_logical_consumer_options(
         return Ok(None);
     }
 
-    let mut result_options = producer.result_options.clone();
+    let mut plan_options = producer.plan_options.clone();
     let mut input = source_node.id;
     for node in remaining {
         match &node.kind {
             PlanNode::Sort(sort)
                 if sort.input == input
-                    && result_options.subsumed_top_k_sort.is_none()
+                    && plan_options.subsumed_top_k_sort.is_none()
                     && sort.spec.expressions.iter().all(|expression| {
                         let NativeExpr::Column(column) = &expression.expr else {
                             return false;
@@ -1090,15 +1097,15 @@ pub(super) fn pushed_logical_consumer_options(
                         producer.schema().field_with_name(column.name()).is_ok()
                     }) =>
             {
-                result_options.subsumed_top_k_sort = Some(sort.spec.clone());
+                plan_options.subsumed_top_k_sort = Some(sort.spec.clone());
             },
             PlanNode::Limit(limit)
                 if limit.input == input
                     && limit.spec.skip == 0
                     && limit.spec.fetch.is_some()
-                    && result_options.limit.is_none_or(|fetch| Some(fetch) == limit.spec.fetch) =>
+                    && plan_options.limit.is_none_or(|fetch| Some(fetch) == limit.spec.fetch) =>
             {
-                result_options.limit = limit.spec.fetch;
+                plan_options.limit = limit.spec.fetch;
             },
             _ => return Ok(None),
         }
@@ -1107,10 +1114,10 @@ pub(super) fn pushed_logical_consumer_options(
     if remaining.is_empty() || consumer_plan.root_id() != input {
         return Ok(None);
     }
-    if result_options.subsumed_top_k_sort.is_some() && result_options.limit.is_none() {
+    if plan_options.subsumed_top_k_sort.is_some() && plan_options.limit.is_none() {
         return Ok(None);
     }
-    Ok(Some(result_options))
+    Ok(Some(plan_options))
 }
 
 impl CugraphAlgoExec {
@@ -1134,7 +1141,7 @@ impl CugraphAlgoExec {
             edge_schema: self.edge_source.schema(),
             predicate_schemas: self.predicate_sources.iter().map(|source| source.schema()).collect(),
             predicate_row_upper_bounds: self.input_row_bounds.predicate_row_upper_bounds().to_vec(),
-            result_options: self.result_options.clone(),
+            plan_options: self.plan_options.clone(),
             edge_normalize_inserted: self.edge_normalize_inserted(),
             distinct_edge_pairs: self.distinct_edge_pairs(),
             edge_row_upper_bound: self.input_row_bounds.edge_row_upper_bound(),
@@ -1179,10 +1186,11 @@ impl DisplayAs for CugraphAlgoExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let weight_column = if self.spec.has_weight { CUGRAPH_EDGE_WEIGHT_COLUMN } else { "<none>" };
         let edge_id_column = if self.spec.has_edge_id { CUGRAPH_EDGE_ID_COLUMN } else { "<none>" };
+        let duplicate_edges = self.spec.duplicate_edges().map_or("unchecked", CugraphDuplicateEdges::as_str);
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => write!(
                 f,
-                "CugraphAlgoExec: algorithm={:?}, src_col={}, dst_col={}, weight_col={}, edge_id_col={}, predicate_source_count={}, construction_policy={}, edge_normalize_inserted={}, distinct_edge_pairs={}, output_boundary=device_resident_or_device_to_host, gpu_result_input={}",
+                "CugraphAlgoExec: algorithm={:?}, src_col={}, dst_col={}, weight_col={}, edge_id_col={}, predicate_source_count={}, construction_policy={}, duplicate_edges={}, edge_normalize_inserted={}, distinct_edge_pairs={}, output_boundary=device_resident_or_device_to_host, gpu_result_input={}",
                 self.spec.algorithm,
                 CUGRAPH_EDGE_SOURCE_COLUMN,
                 CUGRAPH_EDGE_DESTINATION_COLUMN,
@@ -1190,6 +1198,7 @@ impl DisplayAs for CugraphAlgoExec {
                 edge_id_column,
                 self.predicate_sources.len(),
                 self.spec.graph_options.construction_policy.as_str(),
+                duplicate_edges,
                 self.edge_normalize_inserted(),
                 self.distinct_edge_pairs(),
                 self.gpu_result_input_name,
@@ -1202,6 +1211,7 @@ impl DisplayAs for CugraphAlgoExec {
                 writeln!(f, "edge_id_col={}", edge_id_column)?;
                 writeln!(f, "predicate_source_count={}", self.predicate_sources.len())?;
                 writeln!(f, "construction_policy={}", self.spec.graph_options.construction_policy.as_str())?;
+                writeln!(f, "duplicate_edges={duplicate_edges}")?;
                 writeln!(f, "edge_normalize_inserted={}", self.edge_normalize_inserted())?;
                 writeln!(f, "distinct_edge_pairs={}", self.distinct_edge_pairs())?;
                 writeln!(f, "output_boundary=device_resident_or_device_to_host")?;
@@ -1238,6 +1248,24 @@ impl ExecutionPlan for CugraphAlgoExec {
         vec![false; 1 + self.predicate_sources.len()]
     }
 
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        let mut orderings = vec![None; 1 + self.predicate_sources.len()];
+        if let Some(CugraphEdgeOrdering::Input(ordering)) = &self.plan_options.edge_ordering {
+            orderings[0] = Some(OrderingRequirements::from(ordering.clone()));
+        }
+        orderings
+    }
+
+    fn input_distribution_requirements(&self) -> InputDistributionRequirements {
+        let mut distributions = vec![Distribution::UnspecifiedDistribution; 1 + self.predicate_sources.len()];
+        // Sorting each partition cannot establish which duplicate is last
+        // across the whole edge relation.
+        if matches!(self.plan_options.edge_ordering, Some(CugraphEdgeOrdering::Input(_))) {
+            distributions[0] = Distribution::SinglePartition;
+        }
+        InputDistributionRequirements::new(distributions)
+    }
+
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
@@ -1257,11 +1285,11 @@ impl ExecutionPlan for CugraphAlgoExec {
         let edge_source = children.next().expect("child count checked above");
         let predicate_sources = children.collect();
         Ok(Arc::new(
-            Self::try_new_with_result_options(
+            Self::try_new_with_plan_options(
                 self.spec.clone(),
                 edge_source,
                 predicate_sources,
-                self.result_options.clone(),
+                self.plan_options.clone(),
                 self.native_execution_config.clone(),
                 self.host_boundary_config,
                 self.gpu_result_input_name.clone(),

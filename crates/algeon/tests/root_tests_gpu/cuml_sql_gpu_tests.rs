@@ -200,6 +200,20 @@ fn cuml_sql_gpu_tests_cases_1() {
                 .expect("case runtime")
                 .block_on(forest_predict_sql_matches_reference_scores_and_class_indices())
         }),
+        ("forest_predict_sql_scores_named_columns_in_any_order", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(forest_predict_sql_scores_named_columns_in_any_order())
+        }),
+        ("logistic_sql_nonconvergence_fails_unless_allowed", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(logistic_sql_nonconvergence_fails_unless_allowed())
+        }),
     ]);
 }
 
@@ -614,7 +628,7 @@ async fn relational_composition_and_cuvs_share_one_admission() {
         SELECT neighbor_id FROM cuvs_brute_force_knn(
             dataset => (SELECT id, d0, d1, d2 FROM t),
             queries => (SELECT id, d0, d1, d2 FROM t WHERE id = 0),
-            k => 1, metric => 'l2_expanded'))
+            k => 1, metric => 'sqeuclidean'))
         SELECT c.id, c.pc_0 FROM components c JOIN neighbors n ON c.id = n.neighbor_id
         WHERE c.id >= 0 ORDER BY c.id";
     let physical = plan(&ctx, sql).await;
@@ -689,6 +703,80 @@ fn register_forest_input(ctx: &SessionContext, fixture: &str) {
         .collect();
     let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
     ctx.register_table(fixture, Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap())).unwrap();
+}
+
+/// Columns in another order than the model's features score like the reference
+/// when they carry the feature names. Bound by position, the same columns give
+/// other scores.
+async fn forest_predict_sql_scores_named_columns_in_any_order() {
+    let models = tempfile::tempdir().unwrap();
+    for name in ["xgb_named_features.json", "xgb_named_features_ubj.ubj", "lgb_named_features.txt"] {
+        fs::copy(forest_fixture(name), models.path().join(name)).unwrap();
+    }
+    let (backend, ctx) = context_with(CumlSqlConfig { model_store: Some(CumlModelStoreConfig::new(models.path())) });
+    for (model, format, input) in [
+        ("xgb_named_features.json", "xgboost_json", "xgb_binary_logistic"),
+        ("xgb_named_features_ubj.ubj", "xgboost_ubjson", "xgb_binary_logistic"),
+        ("lgb_named_features.txt", "lightgbm", "lgb_regression_double"),
+    ] {
+        ctx.deregister_table(input).unwrap();
+        register_forest_input(&ctx, input);
+        let expected = forest_csv(&format!("{input}.gtil.csv"));
+        for (binding, matches) in [("name", true), ("position", false)] {
+            let sql = format!(
+                "SELECT prediction FROM cuml_forest_predict(\
+                 input => (SELECT id, d3 AS visits, d1 AS \"Country\", d0 AS amount, d2 AS age_days FROM {input}), \
+                 model => '{model}', model_format => '{format}', feature_binding => '{binding}') ORDER BY row_ordinal"
+            );
+            let batches = collect(plan(&ctx, &sql).await, ctx.task_ctx()).await.unwrap();
+            let result = concat_batches(&batches[0].schema(), &batches).unwrap();
+            let scores = result.column(0).as_any().downcast_ref::<Float32Array>().unwrap();
+            assert_eq!(scores.len(), expected.len(), "{model}");
+            let close =
+                scores.values().iter().zip(&expected).all(|(score, row)| (f64::from(*score) - row[0]).abs() <= 1e-5);
+            assert_eq!(close, matches, "{model} feature_binding={binding}: {scores:?}");
+        }
+    }
+    close(backend, ctx);
+}
+
+/// A fit that stops at `max_iterations` fails with the option that accepts it.
+async fn logistic_sql_nonconvergence_fails_unless_allowed() {
+    let (backend, ctx) = context();
+    let relation = "SELECT id, d0, d1, d2 FROM t";
+    let call = |option: &str| {
+        format!(
+            "SELECT prediction FROM cuml_logistic_regression(\
+             training => (SELECT id, d0, d1, d2, CAST(id >= 4 AS INT) AS label FROM t), \
+             predict => ({relation}), max_iterations => 1{option})"
+        )
+    };
+    let error = collect(plan(&ctx, &call("")).await, ctx.task_ctx()).await.unwrap_err();
+    let error = error.find_algeon_error().unwrap();
+    assert_eq!(error.code(), ErrorCode::AlgorithmDidNotConverge);
+    assert_eq!(error.fact_value("algorithm"), Some("logistic_regression"));
+    assert_eq!(error.fact_value("max_iterations"), Some("1"));
+    assert!(error.fact_value("remedy").is_some_and(|remedy| remedy.contains("fail_on_nonconvergence")));
+    let batches = collect(plan(&ctx, &call(", fail_on_nonconvergence => false")).await, ctx.task_ctx()).await.unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 8);
+
+    // On overlapping classes, features of very different ranges stop the
+    // solver before the limit.
+    let scaled = |scale: &str| {
+        format!(
+            "SELECT prediction FROM cuml_logistic_regression(\
+             training => (SELECT a.id * 8 + b.id AS id, CAST(a.id AS REAL) AS d0, CAST(b.id * {scale} AS REAL) AS d1, \
+                                 CAST(a.id * 2 + (a.id * 3 + b.id * 5) % 7 > b.id + 6 AS INT) AS label \
+                          FROM t a CROSS JOIN t b), \
+             predict => (SELECT id, d0, d1 FROM t))"
+        )
+    };
+    collect(plan(&ctx, &scaled("1.0")).await, ctx.task_ctx()).await.unwrap();
+    let error = collect(plan(&ctx, &scaled("1e6")).await, ctx.task_ctx()).await.unwrap_err();
+    let error = error.find_algeon_error().unwrap();
+    assert_eq!(error.code(), ErrorCode::AlgorithmDidNotConverge);
+    assert!(error.fact_value("remedy").is_some_and(|remedy| remedy.contains("similar ranges")));
+    close(backend, ctx);
 }
 
 async fn forest_predict_sql_matches_reference_scores_and_class_indices() {

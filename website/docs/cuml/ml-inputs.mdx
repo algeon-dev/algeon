@@ -16,7 +16,7 @@ Duplicate IDs are allowed. Use `row_ordinal` to tell rows apart.
 
 | Layout | Example | Rule |
 | --- | --- | --- |
-| Wide | `SELECT id, d0, d1 FROM t` | Select at least one feature in dimension order. |
+| Wide | `SELECT id, d0, d1 FROM t` | Select at least one feature in dimension order. A pretrained forest can [bind columns by name](#forest-feature-names). |
 | List | `SELECT id, embedding FROM t` | Use one `FixedSizeList`, `List` or `LargeList` column. All rows need the same positive length. |
 
 Only `training` takes a separate `label`. In unsupervised `input`, a column
@@ -43,7 +43,7 @@ FROM cuml_tsvd(
 ## Input order
 
 Use a unique `ORDER BY` key in the subquery for repeatable training order and
-`row_ordinal`, even with a fixed `random_state`. Ties can change order.
+`row_ordinal`, even with a fixed `seed`. Ties can change order.
 Name a projected column or its 1-based position to avoid
 `input_ordering_key_not_projected`. With `LIMIT`, `OFFSET` or `FETCH`, the
 sort only selects rows.
@@ -52,7 +52,7 @@ sort only selects rows.
 
 Nullable columns are fine. Null IDs, features, lists, list elements or labels
 fail with `rapids_invalid_input`. Filter missing rows or use `COALESCE` if a
-replacement value makes sense. Building lists with `ARRAY_AGG` or `MAKE_ARRAY`
+replacement value makes sense. Building lists from columns with `MAKE_ARRAY`
 requires an [execution mode](../integration/execution-modes.mdx) that allows CPU operators.
 
 ## Supervised classification and regression
@@ -66,8 +66,9 @@ training IDs. An empty `predict` returns zero rows with the same schema.
 | Classification | `Int32` classes numbered `0` through `C - 1`, with at least two classes | `Int32` class index |
 | Regression | Finite `Float32` | `Float32` value |
 
-The model lasts for one call. Logistic regression still returns a result if
-it reaches `max_iter`.
+The model lasts for one call. A logistic regression that does not converge
+fails with [`algorithm_did_not_converge`](../integration/handling-errors.mdx#algorithm-did-not-converge).
+Set `fail_on_nonconvergence => false` to score with the last iterate.
 
 ### Classifier probabilities
 
@@ -94,6 +95,27 @@ ORDER BY score DESC;
 
 Class weights are not exposed. To trade precision for recall, threshold this
 score instead of `prediction`, which cuts at 0.5.
+
+## Forest feature names {/* #forest-feature-names */}
+
+`cuml_forest_predict` matches wide columns to the feature names stored in the
+model file. Column order does not matter. A missing, extra or misspelled column
+fails with `forest_feature_names_mismatch`, which lists the names. Matching is
+case-sensitive, so quote names that contain uppercase letters.
+
+| Input | Binding |
+| --- | --- |
+| Wide columns, model with names | By name |
+| Wide columns, `feature_binding => 'position'` | By column order |
+| Wide columns, model without names | By column order |
+| List column | By element order |
+
+XGBoost JSON and UBJSON files store names if you trained with them, for example
+from a pandas DataFrame. LightGBM text files do too, but `Column_0`,
+`Column_1` and so on count as no names, because LightGBM generates them. XGBoost
+legacy binary and Treelite files store none.
+
+`EXPLAIN` shows `features_bound_by=name` or `features_bound_by=position`.
 
 ## Relation size
 

@@ -9,6 +9,8 @@ use std::{
 #[cfg(feature = "cuml")]
 use std::{os::unix::fs::symlink, process::Command, sync::mpsc, thread, time::Duration};
 
+#[cfg(feature = "cuml")]
+use algeon::cuml_sql::DenseVectorBinding;
 use algeon::{
     cuml_sql::{
         CUML_FOREST_PREDICT_FUNCTION, CUML_HDBSCAN_FUNCTION, CUML_LOGISTIC_REGRESSION_FUNCTION,
@@ -1101,6 +1103,9 @@ impl ForestModels {
             "xgb_multiclass_softmax.json",
             "xgb_multiclass_softprob.json",
             "xgb_multi_target.json",
+            "xgb_named_features.json",
+            "xgb_named_features_ubj.ubj",
+            "lgb_named_features.txt",
             "corrupt.json",
         ] {
             fs::copy(forest_fixture(name), root.join(name)).unwrap();
@@ -1164,6 +1169,73 @@ async fn forest_predict_binds_the_model_file_digest_and_output_contract() {
             logical.display_indent()
         );
     }
+}
+
+/// Every format that stores feature names binds the wide columns to them in
+/// model order, whatever the column order, and rejects other names.
+#[cfg(feature = "cuml")]
+#[tokio::test]
+async fn forest_predict_binds_wide_columns_by_the_stored_feature_names() {
+    let models = ForestModels::new();
+    let ctx = models.context();
+    let call = |model: &str, format: &str, columns: &str, extra: &str| {
+        format!(
+            "SELECT * FROM cuml_forest_predict(input => (SELECT id, {columns} FROM forest_vectors), \
+             model => '{model}', model_format => '{format}'{extra})"
+        )
+    };
+    let named = [
+        ("xgb_named_features.json", "xgboost_json"),
+        ("xgb_named_features_ubj.ubj", "xgboost_ubjson"),
+        ("lgb_named_features.txt", "lightgbm"),
+    ];
+    let shuffled = "d3 AS visits, d1 AS \"Country\", d0 AS amount, d2 AS age_days";
+    let bound = async |statement: String| {
+        let logical = ctx.state().create_logical_plan(&statement).await.unwrap();
+        let node = find_logical(&logical).unwrap();
+        let inputs = node.inputs().into_iter().cloned().collect();
+        assert_eq!(&node.with_exprs_and_inputs(Vec::new(), inputs).unwrap(), node, "{statement}");
+        let columns = match node.validated_options().bindings()[0].features() {
+            DenseVectorBinding::Columns(columns) => columns.clone(),
+            DenseVectorBinding::VectorColumn(column) => panic!("{column} is not wide"),
+        };
+        (columns, logical.display_indent().to_string())
+    };
+    for (model, format) in named {
+        let (columns, display) = bound(call(model, format, shuffled, "")).await;
+        assert_eq!(columns, ["amount", "Country", "age_days", "visits"], "{model}");
+        assert!(display.contains("features_bound_by=name"), "{display}");
+
+        let (columns, display) = bound(call(model, format, shuffled, ", feature_binding => 'position'")).await;
+        assert_eq!(columns, ["visits", "Country", "amount", "age_days"], "{model}");
+        assert!(display.contains("features_bound_by=position"), "{display}");
+
+        for (columns, missing, extra) in [
+            ("d0, d1, d2, d3", Some("'amount', 'Country', 'age_days', 'visits'"), Some("'d0', 'd1', 'd2', 'd3'")),
+            ("d0 AS amount, d1 AS \"Country\", d2 AS age_days", Some("'visits'"), None),
+            ("d0 AS amount, d1 AS \"Country\", d2 AS age_days, d3 AS visits, d0", None, Some("'d0'")),
+            ("d0 AS amount, d1 AS country, d2 AS age_days, d3 AS visits", Some("'Country'"), Some("'country'")),
+        ] {
+            let error = ctx.state().create_logical_plan(&call(model, format, columns, "")).await.unwrap_err();
+            let error = error.find_algeon_error().unwrap();
+            assert_eq!(error.fact_value("reason"), Some("forest_feature_names_mismatch"), "{model}: {columns}");
+            let detail = error.client_detail().unwrap();
+            assert_eq!(detail.value("missing_features"), missing, "{model}: {columns}");
+            assert_eq!(detail.value("extra_features"), extra, "{model}: {columns}");
+            assert_eq!(error.message().contains("case-sensitive"), missing == Some("'Country'"), "{}", error.message());
+        }
+    }
+
+    let (columns, display) = bound(call("xgb_binary_logistic.json", "xgboost_json", "d1, d0, d2, d3", "")).await;
+    assert_eq!(columns, ["d1", "d0", "d2", "d3"]);
+    assert!(display.contains("features_bound_by=position"), "{display}");
+
+    let list = "SELECT id, arrow_cast(make_array(d0, d1, d2, d3), 'FixedSizeList(4, Float32)') AS features FROM forest_vectors";
+    let statement = format!(
+        "SELECT * FROM cuml_forest_predict(input => ({list}), model => 'xgb_named_features.json', model_format => 'xgboost_json')"
+    );
+    let logical = ctx.state().create_logical_plan(&statement).await.unwrap();
+    assert!(logical.display_indent().to_string().contains("features_bound_by=position"));
 }
 
 #[cfg(feature = "cuml")]

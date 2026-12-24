@@ -21,7 +21,7 @@ use crate::server::{
         ERROR_CODE_METADATA_KEY, ERROR_KIND_METADATA_KEY, ERROR_OPERATION_METADATA_KEY, ERROR_STATUS_METADATA_KEY,
         status_source_diagnostics,
     },
-    native_exec::{contains_native_execution_wrapper, project_plan_for_display},
+    native_exec::{contains_native_execution_wrapper, project_plan_for_display, write_operator_names},
     native_report::{
         NativeDataFusionExecutionMetrics, NativeDataFusionExecutionReport, NativeDataFusionExecutionTsvTemplate,
         NativeDataFusionExecutionWorkloadItem, NativeDataFusionPlanningReport, NativeDataFusionPlanningWorkloadItem,
@@ -556,6 +556,7 @@ pub(super) struct CapturedQuery {
     /// Native execution metrics sealed with `attempt_report`. `None` when the
     /// attempt elected no native execution root.
     native_metrics: Option<Arc<NativeDataFusionExecutionMetrics>>,
+    has_bound_values: bool,
 }
 
 impl CapturedQuery {
@@ -589,6 +590,7 @@ impl CapturedQuery {
             max_metric_records: usize::try_from(max_metric_records).unwrap_or(usize::MAX),
             attempt_report: None,
             native_metrics: None,
+            has_bound_values: false,
         }
     }
 
@@ -613,8 +615,17 @@ impl CapturedQuery {
     pub(super) fn set_attempt_report(
         &mut self,
         report: Arc<QueryAttemptReport>,
-        native_metrics: Option<NativeDataFusionExecutionMetrics>,
+        mut native_metrics: Option<NativeDataFusionExecutionMetrics>,
     ) {
+        // The options of a graph function can be bound, and its metadata repeats some of them.
+        for row in native_metrics
+            .iter_mut()
+            .filter(|_| self.has_bound_values)
+            .flat_map(|metrics| &mut metrics.graph_runtime_rows)
+        {
+            row.algorithm_parameters = "omitted".to_string();
+            row.algorithm_metadata = "omitted".to_string();
+        }
         self.attempt_report = Some(report);
         self.native_metrics = native_metrics.map(Arc::new);
         self.last_touched_at = Instant::now();
@@ -626,6 +637,7 @@ impl CapturedQuery {
         planned_plan: Arc<dyn ExecutionPlan>,
         max_bytes: usize,
         max_metric_records: usize,
+        has_bound_values: bool,
     ) -> CapturedPlanningRender {
         let display_plan = project_plan_for_display(&planned_plan);
         // The plan sections are retained before the query runs, so together
@@ -634,10 +646,16 @@ impl CapturedQuery {
         // render every projected native expression, so with a native wrapper
         // the default form takes at most a quarter.
         let plan_limit = max_bytes / 2;
-        let has_native_explain = contains_native_execution_wrapper(planned_plan.as_ref());
+        // A bound parameter value is a literal of the plan by now, so the
+        // operators of such a query are listed without their expressions.
+        let has_native_explain = !has_bound_values && contains_native_execution_wrapper(planned_plan.as_ref());
         let physical_limit = if has_native_explain { plan_limit / 2 } else { plan_limit };
         let mut physical_explain = BoundedText::new(physical_limit);
-        let _ = write!(physical_explain, "{}", displayable(display_plan.as_ref()).indent(false));
+        let _ = if has_bound_values {
+            write_operator_names(&mut physical_explain, display_plan.as_ref())
+        } else {
+            write!(physical_explain, "{}", displayable(display_plan.as_ref()).indent(false))
+        };
         let native_limit = plan_limit.saturating_sub(physical_explain.text.len());
         let mut native_explain = has_native_explain.then(|| BoundedText::new(native_limit));
         if let Some(native_explain) = &mut native_explain {
@@ -672,10 +690,17 @@ impl CapturedQuery {
                 NativeDataFusionExecutionTsvTemplate::from_report(execution_report),
             )
         });
-        CapturedPlanningRender { planning, physical_explain, native_explain, diagnostics_truncated: planning_truncated }
+        CapturedPlanningRender {
+            planning,
+            physical_explain,
+            native_explain,
+            diagnostics_truncated: planning_truncated,
+            has_bound_values,
+        }
     }
 
     pub(super) fn install_planning(&mut self, rendered: CapturedPlanningRender) {
+        self.has_bound_values = rendered.has_bound_values;
         if let Some(previous) = self.planning.take() {
             self.capture.release_capacity(previous.retained_capacity_bytes);
         }
@@ -1067,6 +1092,7 @@ pub(super) struct CapturedPlanningRender {
     physical_explain: BoundedText,
     native_explain: Option<BoundedText>,
     diagnostics_truncated: bool,
+    has_bound_values: bool,
 }
 
 #[derive(Debug)]
@@ -1520,7 +1546,7 @@ mod tests {
             .unwrap(),
         );
 
-        let rendered = CapturedQuery::render_planning("native-explain-test", None, exec, 16_384, 64);
+        let rendered = CapturedQuery::render_planning("native-explain-test", None, exec, 16_384, 64, false);
         let mut captured = CapturedQuery::new(
             "native-explain-test".to_owned(),
             "SELECT id FROM orders".to_owned(),

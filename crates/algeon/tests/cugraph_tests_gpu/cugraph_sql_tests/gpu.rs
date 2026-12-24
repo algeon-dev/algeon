@@ -23,7 +23,7 @@ use cudf::{
     },
 };
 use datafusion::{
-    common::{Constraint, Constraints, config::ConfigOptions},
+    common::{Constraint, Constraints, ScalarValue, config::ConfigOptions},
     datasource::{
         file_format::parquet::ParquetFormat,
         listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl},
@@ -35,6 +35,7 @@ use datafusion::{
 use futures::StreamExt;
 use query_planning::optimizer::SharedResidentExtractionDecision;
 use query_runtime::observability::{AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptOutcome};
+use tempfile::tempdir;
 use tokio::{
     runtime::Builder as TestRuntimeBuilder,
     sync::Barrier,
@@ -69,10 +70,10 @@ const PAGERANK_FLOAT32_TOP_K_SQL: &str = "SELECT vertex, value \
 
 const PAGERANK_FORCEATLAS2_JOIN_SQL: &str = "WITH pagerank AS (\n\
         SELECT vertex, value AS pagerank_value\n\
-        FROM cugraph_pagerank(edges => (SELECT src, dst, weight FROM graph_edges))\n\
+        FROM cugraph_pagerank(edges => (SELECT src, dst, weight FROM graph_edges), duplicate_edges => 'last')\n\
     ), layout AS (\n\
         SELECT vertex, x, y\n\
-        FROM cugraph_force_atlas2(edges => (SELECT src, dst, weight FROM graph_edges))\n\
+        FROM cugraph_force_atlas2(edges => (SELECT src, dst, weight FROM graph_edges), duplicate_edges => 'last')\n\
     )\n\
     SELECT p.vertex, p.pagerank_value, l.x, l.y\n\
     FROM layout l JOIN pagerank p ON p.vertex = l.vertex\n\
@@ -1419,12 +1420,26 @@ fn gpu_cases_1() {
                 .expect("case runtime")
                 .block_on(cugraph_sql_gpu_bfs_include_edges_predicate_executes_end_to_end())
         }),
-        ("cugraph_sql_gpu_pagerank_epsilon_zero_runs_every_iteration", || {
+        ("cugraph_sql_gpu_pagerank_tolerance_zero_runs_every_iteration", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("case runtime")
-                .block_on(cugraph_sql_gpu_pagerank_epsilon_zero_runs_every_iteration())
+                .block_on(cugraph_sql_gpu_pagerank_tolerance_zero_runs_every_iteration())
+        }),
+        ("cugraph_sql_gpu_pagerank_nonconvergence_fails_unless_allowed", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_pagerank_nonconvergence_fails_unless_allowed())
+        }),
+        ("cugraph_sql_gpu_duplicate_edges_follow_the_selected_rule", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_duplicate_edges_follow_the_selected_rule())
         }),
     ]);
 }
@@ -1741,7 +1756,7 @@ async fn cugraph_sql_gpu_force_atlas2_executes_with_vertex_side_inputs() {
         .sql(
             "SELECT vertex, x, y \
              FROM cugraph_force_atlas2(\
-                  edges => (SELECT src, dst FROM layout_edges), max_iter => 5, seed => 42, \
+                  edges => (SELECT src, dst FROM layout_edges), max_iterations => 5, seed => 42, \
                   prevent_overlapping => true, \
                   vertex_attributes => (SELECT vertex, radius, mass FROM layout_attributes), \
                   initial_positions => (SELECT vertex, x, y FROM layout_positions)) \
@@ -1996,17 +2011,19 @@ async fn cugraph_sql_gpu_similarity_short_circuits_empty_pairs_and_rejects_absen
     assert_eq!(algeon.fact_value("input_role"), Some("vertex_pairs"));
 }
 
-async fn cugraph_sql_gpu_pagerank_epsilon_zero_runs_every_iteration() {
+async fn cugraph_sql_gpu_pagerank_tolerance_zero_runs_every_iteration() {
     let (_backend, ctx) = default_backend_cugraph_sql_context();
     // Undirected, these edges form a 4-cycle. The uniform start vector is its
     // PageRank fixed point, so the default tolerance stops below the cap and
     // only a zero tolerance reaches it.
     register_directed_bfs_edges(&ctx, "cycle_edges");
 
-    for (epsilon, expected) in [("", "converged=true"), (", epsilon => 0", "converged=false,iterations=7")] {
+    for (tolerance, expected) in
+        [("", "converged=true"), (", tolerance => 0, fail_on_nonconvergence => false", "converged=false,iterations=7")]
+    {
         let sql = format!(
             "SELECT vertex, value FROM cugraph_pagerank(\
-               edges => (SELECT src, dst FROM cycle_edges), directed => false, max_iterations => 7{epsilon})"
+               edges => (SELECT src, dst FROM cycle_edges), directed => false, max_iterations => 7{tolerance})"
         );
         let plan = ctx.sql(&sql).await.unwrap().create_physical_plan().await.unwrap();
         let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
@@ -2017,6 +2034,149 @@ async fn cugraph_sql_gpu_pagerank_epsilon_zero_runs_every_iteration() {
         let metadata = &metrics.graph_runtime_rows[0].algorithm_metadata;
         assert!(metadata.contains(expected), "{sql}: {metadata}");
     }
+}
+
+/// PageRank and personalized PageRank fail a call that stops at its iteration
+/// limit, as the other iterative functions do, unless the call allows it.
+async fn cugraph_sql_gpu_pagerank_nonconvergence_fails_unless_allowed() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let edges = "edges => (SELECT * FROM (VALUES (0, 1), (1, 2), (2, 0), (2, 3), (3, 0)) AS t(src, dst))";
+    let personalization = "personalization => (SELECT * FROM (VALUES (0, 1.0)) AS p(vertex, value))";
+    for (algorithm, call) in [
+        ("pagerank", format!("cugraph_pagerank({edges}, tolerance => 1e-12, max_iterations => 2")),
+        (
+            "personalized_pagerank",
+            format!(
+                "cugraph_personalized_pagerank({edges}, {personalization}, tolerance => 1e-12, max_iterations => 2"
+            ),
+        ),
+    ] {
+        let error = ctx.sql(&format!("SELECT * FROM {call})")).await.unwrap().collect().await.expect_err(algorithm);
+        let error = typed_algeon_error(&error);
+        assert_eq!(error.code(), ErrorCode::AlgorithmDidNotConverge, "{algorithm}");
+        assert_eq!(error.fact_value("max_iterations"), Some("2"), "{algorithm}");
+        assert!(error.fact_value("remedy").is_some_and(|remedy| remedy.contains("fail_on_nonconvergence")));
+        let allowed = format!("SELECT * FROM {call}, fail_on_nonconvergence => false)");
+        let batches = ctx.sql(&allowed).await.unwrap().collect().await.expect(algorithm);
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4, "{algorithm}");
+    }
+}
+
+/// Parallel edges of a weighted graph fail by default, and each rule gives the
+/// shortest path its own weight. The last rule follows edge input ordering
+/// for both staged values and a resident Parquet scan.
+async fn cugraph_sql_gpu_duplicate_edges_follow_the_selected_rule() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let parallel = "SELECT * FROM (VALUES (0, 1, 5.0), (0, 1, 1.0), (1, 2, 2.0)) AS t(src, dst, weight)";
+    let both_directions = "SELECT * FROM (VALUES (0, 1, 5.0), (1, 0, 1.0), (1, 2, 2.0)) AS t(src, dst, weight)";
+    let sssp = |edges: &str, options: &str| {
+        format!(
+            "SELECT vertex, distance FROM cugraph_sssp(edges => ({edges}), source_vertex => 0{options}) ORDER BY vertex"
+        )
+    };
+    let plan = async |sql: &str| ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+    for (edges, directed) in [(parallel, "true"), (both_directions, "false")] {
+        for (rule, expected) in [("", None), ("error", None), ("sum", Some(6.0)), ("last", Some(1.0))] {
+            let option = if rule.is_empty() { String::new() } else { format!(", duplicate_edges => '{rule}'") };
+            let sql = sssp(edges, &format!(", directed => {directed}{option}"));
+            let physical = plan(&sql).await;
+            let display = displayable(physical.as_ref()).indent(false).to_string();
+            let shown = if rule.is_empty() { "error" } else { rule };
+            assert!(display.contains(&format!("duplicate_edges={shown}")), "{sql}: {display}");
+            let result = collect(physical, ctx.task_ctx()).await;
+            let Some(expected) = expected else {
+                let error = result.expect_err(&sql);
+                let error = typed_algeon_error(&error);
+                assert_eq!(error.code(), ErrorCode::GraphInputInvalid, "{sql}");
+                assert_eq!(error.fact_value("duplicate_edge_rows"), Some("1"), "{sql}");
+                continue;
+            };
+            let batches = result.unwrap();
+            let batch = single_batch(&batches);
+            let distances = batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+            assert_eq!(distances.values().as_ref(), [0.0, expected, expected + 2.0], "{sql}");
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("parallel.parquet");
+    let batch = RecordBatch::try_from_iter([
+        ("src", Arc::new(Int64Array::from(vec![0, 0, 1])) as ArrayRef),
+        ("dst", Arc::new(Int64Array::from(vec![1, 1, 2])) as ArrayRef),
+        ("weight", Arc::new(Float64Array::from(vec![5.0, 1.0, 2.0])) as ArrayRef),
+    ])
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    ctx.register_parquet("parallel_edges", path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+    let parquet = "SELECT src, dst, weight FROM parallel_edges";
+    for (edges, native) in [(parallel, false), (parquet, true)] {
+        for (ordering, expected) in [("weight ASC", 5.0), ("3 DESC", 1.0)] {
+            let edges = format!("{edges} ORDER BY {ordering}");
+            let rule = if native { "$1" } else { "'last'" };
+            let sql = sssp(&edges, &format!(", duplicate_edges => {rule}"));
+            let call = ctx.sql(&sql).await.unwrap();
+            let physical = if native {
+                call.with_param_values(vec![ScalarValue::from("last")]).unwrap().create_physical_plan().await.unwrap()
+            } else {
+                call.create_physical_plan().await.unwrap()
+            };
+            if native {
+                let graph = find_cugraph_algo_exec(physical.as_ref()).expect("expected a cuGraph operator");
+                assert!(
+                    cugraph_input_is_native_gpu_producer(graph.children()[0].as_ref()),
+                    "{sql}: {}",
+                    displayable(physical.as_ref()).indent(false)
+                );
+            }
+            let batches = collect(physical, ctx.task_ctx()).await.expect(&sql);
+            let distances = single_batch(&batches).column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+            assert_eq!(distances.values().as_ref(), [0.0, expected, expected + 2.0], "{sql}");
+        }
+    }
+
+    let string_edges = "SELECT * FROM (VALUES ('a', 'b', 5.0), ('b', 'a', 1.0), ('b', 'c', 2.0)) \
+                        AS t(src, dst, weight)";
+    for (direction, expected) in [("ASC", 5.0), ("DESC", 1.0)] {
+        let sql = format!(
+            "SELECT vertex, distance FROM cugraph_sssp(edges => ({string_edges} ORDER BY weight {direction}), \
+             source_vertex => 'a', directed => false, duplicate_edges => 'last') ORDER BY vertex"
+        );
+        let batches = collect(plan(&sql).await, ctx.task_ctx()).await.expect(&sql);
+        let distances = single_batch(&batches).column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+        assert_eq!(distances.values().as_ref(), [0.0, expected, expected + 2.0], "{sql}");
+    }
+
+    let expression_sort = format!("{parallel} ORDER BY weight + 0");
+    let sql = sssp(&expression_sort, ", duplicate_edges => $1");
+    let call = ctx.sql(&sql).await.unwrap();
+    let error = call.clone().with_param_values(vec![ScalarValue::from("last")]).unwrap_err();
+    assert_eq!(typed_algeon_error(&error).fact_value("reason"), Some("input_ordering_key_not_projected"));
+    let batches = call.with_param_values(vec![ScalarValue::from("sum")]).unwrap().collect().await.expect(&sql);
+    let distances = single_batch(&batches).column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+    assert_eq!(distances.values().as_ref(), [0.0, 6.0, 8.0], "{sql}");
+
+    // A row without an edge id is dropped before the rule applies.
+    let missing_id = "SELECT * FROM (VALUES (0, 1, 10), (0, 1, NULL), (1, 2, 11)) AS t(src, dst, edge_id) \
+                      ORDER BY edge_id";
+    for rule in ["last", "error"] {
+        let sql = format!(
+            "SELECT vertex, distance FROM cugraph_bfs(edges => ({missing_id}), source_vertices => [0], \
+             duplicate_edges => '{rule}') ORDER BY vertex"
+        );
+        let batches = collect(plan(&sql).await, ctx.task_ctx()).await.expect(&sql);
+        let distances = single_batch(&batches).column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(distances.values().as_ref(), [0, 1, 2], "{sql}");
+    }
+
+    let unweighted = "SELECT src, dst FROM (VALUES (0, 1), (0, 1), (1, 2)) AS t(src, dst)";
+    let physical = plan(&sssp(unweighted, "")).await;
+    assert!(displayable(physical.as_ref()).indent(false).to_string().contains("duplicate_edges=last"));
+    let batches = collect(physical, ctx.task_ctx()).await.expect("an unweighted graph deduplicates");
+    assert_eq!(single_batch(&batches).num_rows(), 3);
+    let raw = plan(&sssp(unweighted, ", construction_policy => 'raw_libcugraph'")).await;
+    assert!(displayable(raw.as_ref()).indent(false).to_string().contains("duplicate_edges=unchecked"));
 }
 
 async fn cugraph_sql_gpu_bfs_include_edges_predicate_executes_end_to_end() {
@@ -2155,7 +2315,7 @@ async fn cugraph_sql_gpu_camel_case_side_inputs_execute_every_shared_relation_sh
             "vertex_pairs",
             "SELECT * FROM cugraph_jaccard(\
              edges => (SELECT \"edgeSrc\" AS src, \"edgeDst\" AS dst, \"edgeWeight\" AS weight FROM camelEdges), \
-             vertex_pairs => (SELECT \"pairLeft\" AS first, \"pairRight\" AS second FROM camelPairs))",
+             duplicate_edges => 'last', vertex_pairs => (SELECT \"pairLeft\" AS first, \"pairRight\" AS second FROM camelPairs))",
         ),
     ];
     for (role, sql) in cases {
@@ -2724,7 +2884,7 @@ async fn cugraph_sql_gpu_absent_traversal_sources_reach_the_client_as_invalid_in
         ),
         (
             "SELECT vertex FROM cugraph_sssp(edges => (SELECT src, dst FROM raw_edges), source_vertex => -5)",
-            "SSSP source vertex -5 is negative; SSSP requires a non-negative vertex id",
+            "the SSSP source vertex is negative; SSSP requires a non-negative vertex id",
         ),
         (
             "SELECT vertex FROM cugraph_bfs(edges => (SELECT src, dst FROM raw_edges), source_vertex => 99)",
@@ -2861,7 +3021,7 @@ async fn cugraph_sql_gpu_m1_string_algorithms_preserve_numeric_vertex_identity_c
         ("ecg", "SELECT vertex FROM cugraph_ecg(edges => (SELECT src, dst FROM {table}))"),
         (
             "force atlas 2",
-            "SELECT vertex FROM cugraph_force_atlas2(edges => (SELECT src, dst FROM {table}), max_iter => 5, seed => 42)",
+            "SELECT vertex FROM cugraph_force_atlas2(edges => (SELECT src, dst FROM {table}), max_iterations => 5, seed => 42)",
         ),
     ];
 

@@ -189,7 +189,7 @@ fn variants(execution_mode: GpuExecutionMode) -> [Variant; 5] {
                   ), layout AS ( \
                       SELECT vertex, x, y \
                       FROM cugraph_force_atlas2( \
-                          edges => (SELECT src, dst FROM graph_edges), max_iter => 5, seed => 42, \
+                          edges => (SELECT src, dst FROM graph_edges), max_iterations => 5, seed => 42, \
                           construction_policy => 'python_cugraph') \
                   ) \
                   SELECT p.vertex, p.pagerank_value, l.x, l.y \

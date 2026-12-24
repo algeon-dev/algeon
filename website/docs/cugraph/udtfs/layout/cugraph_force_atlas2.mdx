@@ -52,11 +52,12 @@ Use one integer type for all vertex and edge IDs. For string vertices, mix the l
 | --- | --- | --- | --- | --- |
 | `barnes_hut_optimize` | `boolean` | `false` |  | use the Barnes-Hut ForceAtlas2 approximation |
 | `barnes_hut_theta` | `number` | `0.5` | min 0; max 1 | Barnes-Hut speed and accuracy trade-off |
+| `duplicate_edges` | `string` | No default | one of `"error"`, `"sum"`, `"last"` | rule for edges that share a vertex pair: 'error' fails the query, 'sum' adds their weights, 'last' keeps the last input row; when absent, 'error' if edges has a weight column, otherwise 'last' |
 | `edge_weight_influence` | `number` | `1` | min 0 | non-negative edge weight influence |
 | `gravity` | `number` | `1` | min 0 | non-negative ForceAtlas2 gravity strength |
 | `jitter_tolerance` | `number` | `1` | min 0 | non-negative ForceAtlas2 jitter tolerance |
 | `lin_log_mode` | `boolean` | `false` |  | use the ForceAtlas2 lin-log attraction model |
-| `max_iter` | `integer` | `500` | min 1; max 2147483647 | ForceAtlas2 iteration limit |
+| `max_iterations` | `integer` | `500` | min 1; max 2147483647 | ForceAtlas2 iteration count; the layout runs every iteration |
 | `outbound_attraction_distribution` | `boolean` | `false` |  | distribute ForceAtlas2 attraction along outbound edges |
 | `overlap_scaling_ratio` | `number` | `2` | &gt; 0 | positive overlap repulsion scaling ratio |
 | `prevent_overlapping` | `boolean` | `false` |  | prevent node overlap; requires a radius attribute |

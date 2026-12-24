@@ -4,8 +4,7 @@
 //! deliberately keeps native parameter defaults behind typed resolvers so the
 //! metadata and binder surfaces do not copy numbers from the native defaults.
 
-use std::fmt;
-
+use query_planning::plan::{GraphWeightPolicy, quoted_alternatives};
 use serde_json::{Number, Value, json};
 
 use super::{
@@ -19,7 +18,7 @@ use super::{
     CUGRAPH_SPECTRAL_MODULARITY_MAXIMIZATION_FUNCTION, CUGRAPH_SSSP_FUNCTION,
     CUGRAPH_STRONGLY_CONNECTED_COMPONENTS_FUNCTION, CUGRAPH_TRIANGLE_COUNT_ALL_FUNCTION,
     CUGRAPH_WEAKLY_CONNECTED_COMPONENTS_FUNCTION, CugraphAlgorithm,
-    types::{CugraphAlgorithmParams, CugraphGraphOptions},
+    types::{CugraphAlgorithmParams, CugraphDuplicateEdges, CugraphGraphOptions},
 };
 use crate::error::Result;
 
@@ -50,38 +49,26 @@ pub enum CugraphValueRange {
 impl CugraphValueRange {
     /// Whether `value` satisfies the declared bounds, compared in the kind the
     /// range bounds: `f64` for float ranges, exact integers for integer ranges.
-    /// `None` when `value` is not of that kind (a fractional number for an
-    /// integer range), which the typed parser rejects with its own error.
-    pub(super) fn contains(self, value: &Number) -> Option<bool> {
+    /// A value of another kind (a fractional number for an integer range) is
+    /// outside the range.
+    fn contains(self, value: &Number) -> bool {
         let integer = || value.as_i64().map(i128::from).or_else(|| value.as_u64().map(i128::from));
-        Some(match self {
-            Self::MinInclusiveF64(min) => value.as_f64()? >= min,
-            Self::MinExclusiveF64(min) => value.as_f64()? > min,
-            Self::ClosedF64 { min, max } => (min..=max).contains(&value.as_f64()?),
-            Self::OpenClosedF64 { min, max } => {
-                let value = value.as_f64()?;
-                value > min && value <= max
-            },
-            Self::ClosedOpenF64 { min, max } => (min..max).contains(&value.as_f64()?),
-            Self::MinInclusiveI64(min) => integer()? >= i128::from(min),
-            Self::MinInclusiveU64(min) => integer()? >= i128::from(min),
-            Self::ClosedU64 { min, max } => (i128::from(min)..=i128::from(max)).contains(&integer()?),
-        })
-    }
-}
-
-impl fmt::Display for CugraphValueRange {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MinInclusiveF64(min) => write!(formatter, ">= {min}"),
-            Self::MinExclusiveF64(min) => write!(formatter, "> {min}"),
-            Self::ClosedF64 { min, max } => write!(formatter, "in [{min}, {max}]"),
-            Self::OpenClosedF64 { min, max } => write!(formatter, "in ({min}, {max}]"),
-            Self::ClosedOpenF64 { min, max } => write!(formatter, "in [{min}, {max})"),
-            Self::MinInclusiveI64(min) => write!(formatter, ">= {min}"),
-            Self::MinInclusiveU64(min) => write!(formatter, ">= {min}"),
-            Self::ClosedU64 { min, max } => write!(formatter, "in [{min}, {max}]"),
-        }
+        let within = || {
+            Some(match self {
+                Self::MinInclusiveF64(min) => value.as_f64()? >= min,
+                Self::MinExclusiveF64(min) => value.as_f64()? > min,
+                Self::ClosedF64 { min, max } => (min..=max).contains(&value.as_f64()?),
+                Self::OpenClosedF64 { min, max } => {
+                    let value = value.as_f64()?;
+                    value > min && value <= max
+                },
+                Self::ClosedOpenF64 { min, max } => (min..max).contains(&value.as_f64()?),
+                Self::MinInclusiveI64(min) => integer()? >= i128::from(min),
+                Self::MinInclusiveU64(min) => integer()? >= i128::from(min),
+                Self::ClosedU64 { min, max } => (i128::from(min)..=i128::from(max)).contains(&integer()?),
+            })
+        };
+        within() == Some(true)
     }
 }
 
@@ -123,12 +110,12 @@ pub enum CugraphArgumentApplicability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CugraphNativeDefault {
     Alpha,
-    Epsilon,
+    Tolerance,
     MaxIterations,
+    FailOnNonconvergence,
     MaxLevel,
     DepthLimit,
     OutputMode,
-    Threshold,
     Resolution,
     Beta,
     Normalize,
@@ -144,8 +131,6 @@ pub enum CugraphNativeDefault {
     EnsembleSize,
     NClusters,
     NEigenvectors,
-    EvsTolerance,
-    MaxIter,
     OutboundAttractionDistribution,
     LinLogMode,
     PreventOverlapping,
@@ -166,24 +151,18 @@ pub enum CugraphDefaultValue {
     GraphDirected,
     GraphRenumber,
     GraphConstructionPolicy,
+    GraphDuplicateEdges,
     Native(CugraphNativeDefault),
 }
 
 impl CugraphDefaultValue {
-    pub fn resolve(self, algorithm: CugraphAlgorithm) -> Option<Value> {
-        self.resolve_with_graph_options(algorithm, &CugraphGraphOptions::default())
-    }
-
-    pub fn resolve_with_graph_options(
-        self,
-        algorithm: CugraphAlgorithm,
-        defaults: &CugraphGraphOptions,
-    ) -> Option<Value> {
+    pub fn resolve(self, algorithm: CugraphAlgorithm, defaults: &CugraphGraphOptions) -> Option<Value> {
         match self {
             Self::None => None,
             Self::GraphDirected => Some(json!(algorithm.effective_default_graph_options(defaults).directed)),
             Self::GraphRenumber => Some(json!(defaults.renumber)),
             Self::GraphConstructionPolicy => Some(json!(defaults.construction_policy.as_str())),
+            Self::GraphDuplicateEdges => default_duplicate_edges(algorithm, defaults).map(|rule| json!(rule.as_str())),
             Self::Native(field) => native_default(field, algorithm).ok(),
         }
     }
@@ -196,6 +175,82 @@ pub struct CugraphValueDefinition {
     pub default: CugraphDefaultValue,
     pub range: Option<CugraphValueRange>,
     pub allowed_values: &'static [CugraphAllowedValue],
+}
+
+impl CugraphValueDefinition {
+    /// Whether `value` has the declared kind and lies in the declared range, so
+    /// the bounds advertised through `gpu_describe_function` are enforced before
+    /// any graph is staged. The option parser checks `allowed_values`, because
+    /// some allowed values depend on the algorithm and have their own message.
+    pub(super) fn contains(&self, value: &Value) -> bool {
+        let kind = match self.value_type {
+            _ if value.is_null() => return self.nullable,
+            CugraphArgumentType::Boolean => value.is_boolean(),
+            CugraphArgumentType::Int64 => value.as_i64().is_some(),
+            CugraphArgumentType::UInt32 => value.as_u64().is_some_and(|value| u32::try_from(value).is_ok()),
+            CugraphArgumentType::UInt64 => value.as_u64().is_some(),
+            CugraphArgumentType::Float64 => value.is_number(),
+            CugraphArgumentType::Utf8 => value.is_string(),
+            CugraphArgumentType::VertexId => value.as_i64().is_some() || value.is_string(),
+            CugraphArgumentType::VertexIdArray => value.is_array(),
+        };
+        kind && match (self.range, value) {
+            (Some(range), Value::Number(number)) => range.contains(number),
+            _ => true,
+        }
+    }
+
+    /// The values this option accepts, worded to follow "must be".
+    pub(super) fn accepted_values(&self) -> String {
+        let mut accepted = match (self.value_type, self.range) {
+            (CugraphArgumentType::Boolean, _) => match self.allowed_values {
+                [CugraphAllowedValue::Boolean(only)] => only.to_string(),
+                _ => "true or false".to_string(),
+            },
+            (CugraphArgumentType::Utf8, _) => quoted_alternatives(
+                &self
+                    .allowed_values
+                    .iter()
+                    .filter_map(|value| match value {
+                        CugraphAllowedValue::Text(text) => Some(*text),
+                        CugraphAllowedValue::Boolean(_) => None,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            (CugraphArgumentType::VertexId, _) => "an integer or string vertex id".to_string(),
+            (CugraphArgumentType::VertexIdArray, _) => {
+                "a non-empty array of either integer or string vertex ids".to_string()
+            },
+            (_, Some(CugraphValueRange::MinInclusiveF64(min))) => format!("a finite number of at least {min}"),
+            (_, Some(CugraphValueRange::MinExclusiveF64(min))) => format!("a finite number above {min}"),
+            (_, Some(CugraphValueRange::ClosedF64 { min, max })) => format!("a number from {min} to {max}"),
+            (_, Some(CugraphValueRange::OpenClosedF64 { min, max })) => {
+                format!("a number above {min} and at most {max}")
+            },
+            (_, Some(CugraphValueRange::ClosedOpenF64 { min, max })) => {
+                format!("a number of at least {min} and below {max}")
+            },
+            (CugraphArgumentType::Float64, _) => "a finite number".to_string(),
+            (CugraphArgumentType::Int64, range) => {
+                let min = if let Some(CugraphValueRange::MinInclusiveI64(min)) = range { min } else { i64::MIN };
+                format!("an integer from {min} to {}", i64::MAX)
+            },
+            (CugraphArgumentType::UInt32 | CugraphArgumentType::UInt64, range) => {
+                let widest =
+                    if self.value_type == CugraphArgumentType::UInt32 { u64::from(u32::MAX) } else { u64::MAX };
+                let (min, max) = match range {
+                    Some(CugraphValueRange::MinInclusiveU64(min)) => (min, widest),
+                    Some(CugraphValueRange::ClosedU64 { min, max }) => (min, max),
+                    _ => (0, widest),
+                };
+                format!("an integer from {min} to {max}")
+            },
+        };
+        if self.nullable {
+            accepted.push_str(", or NULL");
+        }
+        accepted
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -226,6 +281,10 @@ const ALLOWED_FALSE: &[CugraphAllowedValue] = &[CugraphAllowedValue::Boolean(fal
 const ALLOWED_TRUE: &[CugraphAllowedValue] = &[CugraphAllowedValue::Boolean(true)];
 const CONSTRUCTION_POLICIES: &[CugraphAllowedValue] =
     &[CugraphAllowedValue::Text("python_cugraph"), CugraphAllowedValue::Text("raw_libcugraph")];
+const WEIGHTED_DUPLICATE_EDGE_RULES: &[CugraphAllowedValue] =
+    &[CugraphAllowedValue::Text("error"), CugraphAllowedValue::Text("sum"), CugraphAllowedValue::Text("last")];
+const UNWEIGHTED_DUPLICATE_EDGE_RULES: &[CugraphAllowedValue] =
+    &[CugraphAllowedValue::Text("error"), CugraphAllowedValue::Text("last")];
 const OUTPUT_MODES: &[CugraphAllowedValue] =
     &[CugraphAllowedValue::Text("vertices"), CugraphAllowedValue::Text("path")];
 const DEGREE_TYPES: &[CugraphAllowedValue] =
@@ -460,6 +519,24 @@ const ARG_CONSTRUCTION_POLICY: CugraphArgumentDefinition = value_arg(
     CONSTRUCTION_POLICIES,
     "graph construction policy",
 );
+const ARG_DUPLICATE_EDGES: CugraphArgumentDefinition = value_arg(
+    "duplicate_edges",
+    CugraphArgumentType::Utf8,
+    false,
+    CugraphDefaultValue::GraphDuplicateEdges,
+    None,
+    WEIGHTED_DUPLICATE_EDGE_RULES,
+    "rule for edges that share a vertex pair: 'error' fails the query, 'sum' adds their weights, 'last' keeps the last input row; when absent, 'error' if edges has a weight column, otherwise 'last'",
+);
+/// For algorithms that ignore weights, which leaves nothing to sum.
+const ARG_DUPLICATE_EDGES_UNWEIGHTED: CugraphArgumentDefinition = CugraphArgumentDefinition {
+    kind: CugraphArgumentKind::Value(CugraphValueDefinition {
+        allowed_values: UNWEIGHTED_DUPLICATE_EDGE_RULES,
+        ..match_value(ARG_DUPLICATE_EDGES)
+    }),
+    description: "rule for edges that share a vertex pair: 'error' fails the query, 'last' keeps the last input row",
+    ..ARG_DUPLICATE_EDGES
+};
 
 const ARG_PERSONALIZATION: CugraphArgumentDefinition = relation_arg(
     "personalization",
@@ -568,30 +645,31 @@ const ARG_KATZ_ALPHA: CugraphArgumentDefinition = value_arg(
     EMPTY_ALLOWED,
     "Katz alpha in (0, 1]",
 );
-// libcugraph accepts epsilon = 0, but eigenvector, Katz and HITS test a sum of
-// absolute differences against a bound proportional to epsilon. At zero that
+// libcugraph accepts tolerance = 0, but eigenvector, Katz and HITS test a sum of
+// absolute differences against a bound proportional to tolerance. At zero that
 // test never passes, so the call burns `max_iterations` of GPU work and then
 // fails.
-const ARG_EPSILON: CugraphArgumentDefinition = value_arg(
-    "epsilon",
+const ARG_TOLERANCE: CugraphArgumentDefinition = value_arg(
+    "tolerance",
     CugraphArgumentType::Float64,
     false,
-    CugraphDefaultValue::Native(CugraphNativeDefault::Epsilon),
+    CugraphDefaultValue::Native(CugraphNativeDefault::Tolerance),
     Some(CugraphValueRange::MinExclusiveF64(0.0)),
     EMPTY_ALLOWED,
     "positive convergence tolerance",
 );
-// PageRank stops when the summed absolute score change is below epsilon and
-// returns its scores when it does not converge. No change is below zero, so
-// zero runs exactly `max_iterations` iterations.
-const ARG_PAGERANK_EPSILON: CugraphArgumentDefinition = value_arg(
-    "epsilon",
+// PageRank stops when the summed absolute score change is below tolerance. No
+// change is below zero, so zero runs exactly `max_iterations` iterations and
+// never converges. It is a fixed iteration count, which `validate_pagerank_options`
+// accepts only together with `fail_on_nonconvergence => false`.
+const ARG_PAGERANK_TOLERANCE: CugraphArgumentDefinition = value_arg(
+    "tolerance",
     CugraphArgumentType::Float64,
     false,
-    CugraphDefaultValue::Native(CugraphNativeDefault::Epsilon),
+    CugraphDefaultValue::Native(CugraphNativeDefault::Tolerance),
     Some(CugraphValueRange::MinInclusiveF64(0.0)),
     EMPTY_ALLOWED,
-    "convergence tolerance; 0 runs all max_iterations iterations",
+    "convergence tolerance; 0 runs all max_iterations iterations and requires fail_on_nonconvergence => false",
 );
 const ARG_MAX_ITERATIONS: CugraphArgumentDefinition = value_arg(
     "max_iterations",
@@ -601,6 +679,15 @@ const ARG_MAX_ITERATIONS: CugraphArgumentDefinition = value_arg(
     Some(CugraphValueRange::MinInclusiveU64(1)),
     EMPTY_ALLOWED,
     "maximum iteration count, at least 1",
+);
+const ARG_FAIL_ON_NONCONVERGENCE: CugraphArgumentDefinition = value_arg(
+    "fail_on_nonconvergence",
+    CugraphArgumentType::Boolean,
+    false,
+    CugraphDefaultValue::Native(CugraphNativeDefault::FailOnNonconvergence),
+    None,
+    EMPTY_ALLOWED,
+    "whether a run that reaches max_iterations without converging is an error; false returns the last iterate",
 );
 const ARG_DEPTH_LIMIT: CugraphArgumentDefinition = value_arg(
     "depth_limit",
@@ -618,7 +705,7 @@ const ARG_OUTPUT_MODE: CugraphArgumentDefinition = value_arg(
     CugraphDefaultValue::Native(CugraphNativeDefault::OutputMode),
     None,
     OUTPUT_MODES,
-    "BFS output shape",
+    "BFS output shape; it decides the result columns, so it must be a literal",
 );
 const ARG_MAX_LEVEL: CugraphArgumentDefinition = value_arg(
     "max_level",
@@ -629,14 +716,14 @@ const ARG_MAX_LEVEL: CugraphArgumentDefinition = value_arg(
     EMPTY_ALLOWED,
     "maximum hierarchy level, at least 1",
 );
-const ARG_THRESHOLD: CugraphArgumentDefinition = value_arg(
-    "threshold",
+const ARG_LOUVAIN_TOLERANCE: CugraphArgumentDefinition = value_arg(
+    "tolerance",
     CugraphArgumentType::Float64,
     false,
-    CugraphDefaultValue::Native(CugraphNativeDefault::Threshold),
+    CugraphDefaultValue::Native(CugraphNativeDefault::Tolerance),
     Some(CugraphValueRange::MinInclusiveF64(0.0)),
     EMPTY_ALLOWED,
-    "non-negative convergence threshold",
+    "non-negative convergence tolerance",
 );
 const ARG_RESOLUTION: CugraphArgumentDefinition = value_arg(
     "resolution",
@@ -647,17 +734,17 @@ const ARG_RESOLUTION: CugraphArgumentDefinition = value_arg(
     EMPTY_ALLOWED,
     "positive community resolution",
 );
-// libcugraph's ECG requires threshold and resolution in (0, 1]
+// libcugraph's ECG requires tolerance and resolution in (0, 1]
 // (`ecg_impl.cuh`), unlike Louvain and Leiden, so it cannot share
-// `ARG_THRESHOLD` or `ARG_RESOLUTION`.
-const ARG_ECG_THRESHOLD: CugraphArgumentDefinition = value_arg(
-    "threshold",
+// `ARG_LOUVAIN_TOLERANCE` or `ARG_RESOLUTION`.
+const ARG_ECG_TOLERANCE: CugraphArgumentDefinition = value_arg(
+    "tolerance",
     CugraphArgumentType::Float64,
     false,
-    CugraphDefaultValue::Native(CugraphNativeDefault::Threshold),
+    CugraphDefaultValue::Native(CugraphNativeDefault::Tolerance),
     Some(CugraphValueRange::OpenClosedF64 { min: 0.0, max: 1.0 }),
     EMPTY_ALLOWED,
-    "convergence threshold in (0, 1]",
+    "convergence tolerance in (0, 1]",
 );
 const ARG_ECG_RESOLUTION: CugraphArgumentDefinition = value_arg(
     "resolution",
@@ -847,23 +934,23 @@ const ARG_N_EIGENVECTORS: CugraphArgumentDefinition = value_arg(
     EMPTY_ALLOWED,
     "number of smallest-eigenvalue Laplacian eigenvectors in the embedding, from 2 to n_clusters; the first is constant on a connected graph",
 );
-const ARG_EVS_TOLERANCE: CugraphArgumentDefinition = value_arg(
-    "evs_tolerance",
+const ARG_EIGENSOLVER_TOLERANCE: CugraphArgumentDefinition = value_arg(
+    "tolerance",
     CugraphArgumentType::Float64,
     false,
-    CugraphDefaultValue::Native(CugraphNativeDefault::EvsTolerance),
+    CugraphDefaultValue::Native(CugraphNativeDefault::Tolerance),
     Some(CugraphValueRange::ClosedOpenF64 { min: 0.0, max: 1.0 }),
     EMPTY_ALLOWED,
     "eigenvalue solver tolerance in [0, 1)",
 );
-const ARG_MAX_ITER: CugraphArgumentDefinition = value_arg(
-    "max_iter",
+const ARG_LAYOUT_MAX_ITERATIONS: CugraphArgumentDefinition = value_arg(
+    "max_iterations",
     CugraphArgumentType::UInt32,
     false,
-    CugraphDefaultValue::Native(CugraphNativeDefault::MaxIter),
+    CugraphDefaultValue::Native(CugraphNativeDefault::MaxIterations),
     Some(CugraphValueRange::ClosedU64 { min: 1, max: i32::MAX as u64 }),
     EMPTY_ALLOWED,
-    "ForceAtlas2 iteration limit",
+    "ForceAtlas2 iteration count; the layout runs every iteration",
 );
 const ARG_OUTBOUND_ATTRACTION_DISTRIBUTION: CugraphArgumentDefinition = value_arg(
     "outbound_attraction_distribution",
@@ -1029,25 +1116,30 @@ const PAGERANK_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_DIRECTED,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES,
     ARG_ALPHA,
-    ARG_PAGERANK_EPSILON,
+    ARG_PAGERANK_TOLERANCE,
     ARG_MAX_ITERATIONS,
+    ARG_FAIL_ON_NONCONVERGENCE,
 ];
 const PERSONALIZED_PAGERANK_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_EDGES,
     ARG_DIRECTED,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES,
     ARG_PERSONALIZATION,
     ARG_ALPHA,
-    ARG_PAGERANK_EPSILON,
+    ARG_PAGERANK_TOLERANCE,
     ARG_MAX_ITERATIONS,
+    ARG_FAIL_ON_NONCONVERGENCE,
 ];
 const BFS_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_EDGES,
     ARG_DIRECTED,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_SOURCES,
     ARG_INCLUDE_VERTICES,
     ARG_EXCLUDE_VERTICES,
@@ -1064,29 +1156,50 @@ const LOUVAIN_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_DIRECTED_FALSE,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_MAX_LEVEL,
-    ARG_THRESHOLD,
+    ARG_LOUVAIN_TOLERANCE,
     ARG_RESOLUTION,
 ];
-const EIGENVECTOR_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_EPSILON, ARG_MAX_ITERATIONS];
+const EIGENVECTOR_ARGUMENTS: &[CugraphArgumentDefinition] = &[
+    ARG_EDGES,
+    ARG_DIRECTED,
+    ARG_RENUMBER,
+    ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
+    ARG_TOLERANCE,
+    ARG_MAX_ITERATIONS,
+    ARG_FAIL_ON_NONCONVERGENCE,
+];
 const KATZ_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_EDGES,
     ARG_DIRECTED,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_KATZ_ALPHA,
     ARG_BETA,
-    ARG_EPSILON,
+    ARG_TOLERANCE,
     ARG_MAX_ITERATIONS,
+    ARG_FAIL_ON_NONCONVERGENCE,
 ];
-const HITS_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_EPSILON, ARG_MAX_ITERATIONS, ARG_NORMALIZE];
+const HITS_ARGUMENTS: &[CugraphArgumentDefinition] = &[
+    ARG_EDGES,
+    ARG_DIRECTED,
+    ARG_RENUMBER,
+    ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
+    ARG_TOLERANCE,
+    ARG_MAX_ITERATIONS,
+    ARG_FAIL_ON_NONCONVERGENCE,
+    ARG_NORMALIZE,
+];
 const BETWEENNESS_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_EDGES,
     ARG_DIRECTED,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_SEEDS,
     ARG_K,
     ARG_NORMALIZED,
@@ -1098,39 +1211,69 @@ const EDGE_BETWEENNESS_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_DIRECTED,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_SEEDS,
     ARG_K,
     ARG_NORMALIZED,
     ARG_EXACT_VERTEX_THRESHOLD,
 ];
-const SSSP_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_SSSP_SOURCE_VERTEX, ARG_CUTOFF];
+const SSSP_ARGUMENTS: &[CugraphArgumentDefinition] = &[
+    ARG_EDGES,
+    ARG_DIRECTED,
+    ARG_RENUMBER,
+    ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES,
+    ARG_SSSP_SOURCE_VERTEX,
+    ARG_CUTOFF,
+];
 const DEGREES_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY];
+    &[ARG_EDGES, ARG_DIRECTED, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_DUPLICATE_EDGES_UNWEIGHTED];
 const IN_DEGREES_ARGUMENTS: &[CugraphArgumentDefinition] = DEGREES_ARGUMENTS;
 const OUT_DEGREES_ARGUMENTS: &[CugraphArgumentDefinition] = DEGREES_ARGUMENTS;
 const WCC_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY];
+    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_DUPLICATE_EDGES_UNWEIGHTED];
 const SCC_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED_TRUE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY];
+    &[ARG_EDGES, ARG_DIRECTED_TRUE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_DUPLICATE_EDGES_UNWEIGHTED];
 const TRIANGLE_ARGUMENTS: &[CugraphArgumentDefinition] = WCC_ARGUMENTS;
-const CORE_NUMBER_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_DEGREE_TYPE];
-const K_CORE_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_K_CORE, ARG_DEGREE_TYPE];
+const CORE_NUMBER_ARGUMENTS: &[CugraphArgumentDefinition] = &[
+    ARG_EDGES,
+    ARG_DIRECTED_FALSE,
+    ARG_RENUMBER,
+    ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
+    ARG_DEGREE_TYPE,
+];
+const K_CORE_ARGUMENTS: &[CugraphArgumentDefinition] = &[
+    ARG_EDGES,
+    ARG_DIRECTED_FALSE,
+    ARG_RENUMBER,
+    ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
+    ARG_K_CORE,
+    ARG_DEGREE_TYPE,
+];
 const MST_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES_WEIGHTED, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY];
-const LEIDEN_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_MAX_LEVEL, ARG_RESOLUTION, ARG_SEED];
+    &[ARG_EDGES_WEIGHTED, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_DUPLICATE_EDGES];
+const LEIDEN_ARGUMENTS: &[CugraphArgumentDefinition] = &[
+    ARG_EDGES,
+    ARG_DIRECTED_FALSE,
+    ARG_RENUMBER,
+    ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
+    ARG_MAX_LEVEL,
+    ARG_RESOLUTION,
+    ARG_SEED,
+];
 const ECG_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_EDGES,
     ARG_DIRECTED_FALSE,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_MIN_WEIGHT,
     ARG_ENSEMBLE_SIZE,
     ARG_MAX_LEVEL,
-    ARG_ECG_THRESHOLD,
+    ARG_ECG_TOLERANCE,
     ARG_ECG_RESOLUTION,
     ARG_SEED,
 ];
@@ -1139,9 +1282,10 @@ const SPECTRAL_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_DIRECTED_FALSE,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES_UNWEIGHTED,
     ARG_N_CLUSTERS,
     ARG_N_EIGENVECTORS,
-    ARG_EVS_TOLERANCE,
+    ARG_EIGENSOLVER_TOLERANCE,
     ARG_SEED,
 ];
 const FORCE_ATLAS2_ARGUMENTS: &[CugraphArgumentDefinition] = &[
@@ -1149,9 +1293,10 @@ const FORCE_ATLAS2_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_DIRECTED_FALSE,
     ARG_RENUMBER,
     ARG_CONSTRUCTION_POLICY,
+    ARG_DUPLICATE_EDGES,
     ARG_VERTEX_ATTRIBUTES,
     ARG_INITIAL_POSITIONS,
-    ARG_MAX_ITER,
+    ARG_LAYOUT_MAX_ITERATIONS,
     ARG_OUTBOUND_ATTRACTION_DISTRIBUTION,
     ARG_LIN_LOG_MODE,
     ARG_PREVENT_OVERLAPPING,
@@ -1167,7 +1312,7 @@ const FORCE_ATLAS2_ARGUMENTS: &[CugraphArgumentDefinition] = &[
     ARG_SEED,
 ];
 const SIMILARITY_ARGUMENTS: &[CugraphArgumentDefinition] =
-    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_VERTEX_PAIRS];
+    &[ARG_EDGES, ARG_DIRECTED_FALSE, ARG_RENUMBER, ARG_CONSTRUCTION_POLICY, ARG_DUPLICATE_EDGES, ARG_VERTEX_PAIRS];
 
 pub const CUGRAPH_ARGUMENT_DEFINITIONS: &[CugraphFunctionDefinition] = &[
     CugraphFunctionDefinition {
@@ -1318,6 +1463,19 @@ pub fn arguments_for_algorithm(algorithm: CugraphAlgorithm) -> &'static [Cugraph
     definition_for_algorithm(algorithm).arguments
 }
 
+/// The rule a call without `duplicate_edges` gets, or `None` when it depends on
+/// whether the call supplies the optional weight column.
+fn default_duplicate_edges(
+    algorithm: CugraphAlgorithm,
+    defaults: &CugraphGraphOptions,
+) -> Option<CugraphDuplicateEdges> {
+    defaults.duplicate_edges.or(match algorithm.native_algorithm().weight_policy() {
+        GraphWeightPolicy::Ignored => Some(CugraphDuplicateEdges::Last),
+        GraphWeightPolicy::Optional => None,
+        GraphWeightPolicy::Required => Some(CugraphDuplicateEdges::Error),
+    })
+}
+
 fn native_default(field: CugraphNativeDefault, algorithm: CugraphAlgorithm) -> Result<Value> {
     let params = CugraphAlgorithmParams::from_native_defaults(algorithm, None)?;
     Ok(match (field, params) {
@@ -1326,13 +1484,15 @@ fn native_default(field: CugraphNativeDefault, algorithm: CugraphAlgorithm) -> R
             json!(params.pagerank.alpha)
         },
         (CugraphNativeDefault::Alpha, CugraphAlgorithmParams::KatzCentrality(params)) => json!(params.alpha),
-        (CugraphNativeDefault::Epsilon, CugraphAlgorithmParams::PageRank(params)) => json!(params.epsilon),
-        (CugraphNativeDefault::Epsilon, CugraphAlgorithmParams::PersonalizedPageRank(params)) => {
-            json!(params.pagerank.epsilon)
+        (CugraphNativeDefault::Tolerance, CugraphAlgorithmParams::PageRank(params)) => json!(params.tolerance),
+        (CugraphNativeDefault::Tolerance, CugraphAlgorithmParams::PersonalizedPageRank(params)) => {
+            json!(params.pagerank.tolerance)
         },
-        (CugraphNativeDefault::Epsilon, CugraphAlgorithmParams::EigenvectorCentrality(params)) => json!(params.epsilon),
-        (CugraphNativeDefault::Epsilon, CugraphAlgorithmParams::KatzCentrality(params)) => json!(params.epsilon),
-        (CugraphNativeDefault::Epsilon, CugraphAlgorithmParams::Hits(params)) => json!(params.epsilon),
+        (CugraphNativeDefault::Tolerance, CugraphAlgorithmParams::EigenvectorCentrality(params)) => {
+            json!(params.tolerance)
+        },
+        (CugraphNativeDefault::Tolerance, CugraphAlgorithmParams::KatzCentrality(params)) => json!(params.tolerance),
+        (CugraphNativeDefault::Tolerance, CugraphAlgorithmParams::Hits(params)) => json!(params.tolerance),
         (CugraphNativeDefault::MaxIterations, CugraphAlgorithmParams::PageRank(params)) => json!(params.max_iterations),
         (CugraphNativeDefault::MaxIterations, CugraphAlgorithmParams::PersonalizedPageRank(params)) => {
             json!(params.pagerank.max_iterations)
@@ -1344,13 +1504,28 @@ fn native_default(field: CugraphNativeDefault, algorithm: CugraphAlgorithm) -> R
             json!(params.max_iterations)
         },
         (CugraphNativeDefault::MaxIterations, CugraphAlgorithmParams::Hits(params)) => json!(params.max_iterations),
+        (CugraphNativeDefault::FailOnNonconvergence, CugraphAlgorithmParams::PageRank(params)) => {
+            json!(params.fail_on_nonconvergence)
+        },
+        (CugraphNativeDefault::FailOnNonconvergence, CugraphAlgorithmParams::PersonalizedPageRank(params)) => {
+            json!(params.pagerank.fail_on_nonconvergence)
+        },
+        (CugraphNativeDefault::FailOnNonconvergence, CugraphAlgorithmParams::EigenvectorCentrality(params)) => {
+            json!(params.fail_on_nonconvergence)
+        },
+        (CugraphNativeDefault::FailOnNonconvergence, CugraphAlgorithmParams::KatzCentrality(params)) => {
+            json!(params.fail_on_nonconvergence)
+        },
+        (CugraphNativeDefault::FailOnNonconvergence, CugraphAlgorithmParams::Hits(params)) => {
+            json!(params.fail_on_nonconvergence)
+        },
         (CugraphNativeDefault::MaxLevel, CugraphAlgorithmParams::Louvain(params)) => json!(params.max_level),
         (CugraphNativeDefault::MaxLevel, CugraphAlgorithmParams::Leiden(params)) => json!(params.max_level),
         (CugraphNativeDefault::MaxLevel, CugraphAlgorithmParams::Ecg(params)) => json!(params.max_level),
         (CugraphNativeDefault::DepthLimit, CugraphAlgorithmParams::Bfs(params)) => json!(params.depth_limit),
         (CugraphNativeDefault::OutputMode, CugraphAlgorithmParams::Bfs(params)) => json!(params.output.mode.as_str()),
-        (CugraphNativeDefault::Threshold, CugraphAlgorithmParams::Louvain(params)) => json!(params.threshold),
-        (CugraphNativeDefault::Threshold, CugraphAlgorithmParams::Ecg(params)) => json!(params.threshold),
+        (CugraphNativeDefault::Tolerance, CugraphAlgorithmParams::Louvain(params)) => json!(params.tolerance),
+        (CugraphNativeDefault::Tolerance, CugraphAlgorithmParams::Ecg(params)) => json!(params.tolerance),
         (CugraphNativeDefault::Resolution, CugraphAlgorithmParams::Louvain(params)) => json!(params.resolution),
         (CugraphNativeDefault::Resolution, CugraphAlgorithmParams::Leiden(params)) => json!(params.resolution),
         (CugraphNativeDefault::Resolution, CugraphAlgorithmParams::Ecg(params)) => json!(params.resolution),
@@ -1395,10 +1570,12 @@ fn native_default(field: CugraphNativeDefault, algorithm: CugraphAlgorithm) -> R
         (CugraphNativeDefault::NEigenvectors, CugraphAlgorithmParams::SpectralModularityMaximization(params)) => {
             json!(params.n_eigenvectors)
         },
-        (CugraphNativeDefault::EvsTolerance, CugraphAlgorithmParams::SpectralModularityMaximization(params)) => {
-            json!(params.evs_tolerance)
+        (CugraphNativeDefault::Tolerance, CugraphAlgorithmParams::SpectralModularityMaximization(params)) => {
+            json!(params.tolerance)
         },
-        (CugraphNativeDefault::MaxIter, CugraphAlgorithmParams::ForceAtlas2(params)) => json!(params.max_iter),
+        (CugraphNativeDefault::MaxIterations, CugraphAlgorithmParams::ForceAtlas2(params)) => {
+            json!(params.max_iterations)
+        },
         (CugraphNativeDefault::OutboundAttractionDistribution, CugraphAlgorithmParams::ForceAtlas2(params)) => {
             json!(params.outbound_attraction_distribution)
         },

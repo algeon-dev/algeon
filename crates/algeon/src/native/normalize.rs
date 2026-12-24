@@ -12,9 +12,12 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::{
-    common::NullHandling,
+    common::{NullHandling, ScalarValue},
     datasource::{memory::MemorySourceConfig, source::DataSourceExec},
-    physical_expr::LexOrdering,
+    physical_expr::{
+        LexOrdering, PhysicalExpr,
+        expressions::{CastExpr, Literal},
+    },
     physical_plan::{
         ExecutionPlan, ExecutionPlanProperties, Partitioning,
         aggregates::AggregateExec,
@@ -275,6 +278,24 @@ fn peel_root_projection(plan: &dyn ExecutionPlan) -> (Option<&ProjectionExec>, &
     }
 }
 
+fn projection_is_list_literal_row(projection: &ProjectionExec) -> bool {
+    let values = projection.expr().iter().map(|output| literal_row_value(output.expr.as_ref()));
+    projection.input().downcast_ref::<PlaceholderRowExec>().is_some()
+        && values.clone().all(|value| value.is_some())
+        && values.flatten().any(|value| is_supported_list_carry_type(&value.data_type()))
+}
+
+/// The value of one output of a literal row. A `UNION` whose other branch is
+/// nullable casts the literal to its own type to widen the nullability, which
+/// leaves the value as it is.
+pub(in crate::native) fn literal_row_value(expression: &dyn PhysicalExpr) -> Option<&ScalarValue> {
+    if let Some(literal) = expression.downcast_ref::<Literal>() {
+        return Some(literal.value());
+    }
+    let cast = expression.downcast_ref::<CastExpr>()?;
+    literal_row_value(cast.expr().as_ref()).filter(|value| value.data_type() == *cast.cast_type())
+}
+
 fn partition_preserving_sort_is_supported(sort: &SortExec, allow_multi_partition: bool) -> bool {
     !sort.preserve_partitioning()
         || allow_multi_partition
@@ -375,6 +396,9 @@ fn normalize_native_input(
         }));
     }
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        if projection_is_list_literal_row(projection) {
+            return Ok(NormalizedNativeInput::LiteralSource(NormalizedNativeLiteralSource::ListLiteralRow(projection)));
+        }
         let input = normalize_native_input(
             projection.input().as_ref(),
             candidate,

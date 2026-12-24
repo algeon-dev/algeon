@@ -105,6 +105,7 @@ impl QueryCoordinator {
         query_id: &str,
         diagnostics: Option<NativePlanningDiagnostics>,
         planned_plan: Arc<dyn ExecutionPlan>,
+        has_bound_values: bool,
     ) {
         let snapshot = {
             let state = self.lock_state();
@@ -127,8 +128,14 @@ impl QueryCoordinator {
         #[cfg(test)]
         run_coordinator_render_probe("planning render");
         let max_bytes = usize::try_from(self.config.per_query_capture_max_bytes).unwrap_or(usize::MAX);
-        let rendered =
-            CapturedQuery::render_planning(query_id, diagnostics, planned_plan, max_bytes, max_metric_records);
+        let rendered = CapturedQuery::render_planning(
+            query_id,
+            diagnostics,
+            planned_plan,
+            max_bytes,
+            max_metric_records,
+            has_bound_values,
+        );
 
         let mut state = self.lock_state();
         if state.current.get(query_id) != Some(&key) {

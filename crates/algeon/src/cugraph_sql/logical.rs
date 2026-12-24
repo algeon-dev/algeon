@@ -1,25 +1,25 @@
-use std::{cmp::Ordering, fmt, hash::Hash, sync::Arc};
+use std::{cmp::Ordering, fmt, hash::Hash, slice, sync::Arc};
 
 use arrow::datatypes::SchemaRef;
 use datafusion::{
     common::{DFSchema, DFSchemaRef, Result as DataFusionResult},
-    logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore},
+    logical_expr::{Expr, LogicalPlan, SortExpr, UserDefinedLogicalNodeCore},
 };
 use serde_json::{Map, Value};
 
-#[cfg(feature = "cugraph")]
-use super::CugraphAlgoExec;
 use super::{
     CugraphAlgorithm, CugraphAlgorithmParams, CugraphAlgorithmSpec, CugraphBfsOutputMode, CugraphBfsSource,
-    CugraphForceAtlas2InitialPositionsTable, CugraphForceAtlas2VertexAttributesTable, CugraphGraphEdgePredicateTable,
-    CugraphGraphPredicateTable, CugraphSqlConfig,
-    definitions::{CugraphArgumentKind, arguments_for_algorithm},
-    error::invalid_option,
+    CugraphBfsSourceVertex, CugraphForceAtlas2InitialPositionsTable, CugraphForceAtlas2VertexAttributesTable,
+    CugraphGraphEdgePredicateTable, CugraphGraphPredicateTable, CugraphSqlConfig,
+    definitions::{CugraphArgumentKind, CugraphRelationColumnDefinition, arguments_for_algorithm},
     options, plan,
     planning::{validate_edge_source_schema, validate_predicate_source_schema},
     result_schema_for_params, result_schema_for_vertex_domain,
 };
-use crate::error::Result;
+use crate::{
+    error::{ClientDetail, Error, ErrorCode, Result},
+    gpu_functions::{GpuFunctionInvocation, fmt_input_orderings},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CugraphRelationRole {
@@ -59,6 +59,7 @@ pub struct CugraphLogicalNode {
     spec: CugraphAlgorithmSpec,
     inputs: Vec<LogicalPlan>,
     roles: Vec<CugraphRelationRole>,
+    edge_ordering: Vec<SortExpr>,
     binding_key: String,
     gpu_result_input_name: String,
     schema: DFSchemaRef,
@@ -69,18 +70,33 @@ impl CugraphLogicalNode {
         algorithm: CugraphAlgorithm,
         inputs: Vec<LogicalPlan>,
         roles: Vec<CugraphRelationRole>,
-        values: Map<String, Value>,
-        source: Option<CugraphBfsSource>,
+        mut values: Map<String, Value>,
         config: &CugraphSqlConfig,
+        invocation: GpuFunctionInvocation,
     ) -> DataFusionResult<Self> {
-        let spec = validated_spec(algorithm, &inputs, &roles, &values, source, config)?;
+        let source = options::take_source(algorithm, &mut values)?;
+        let spec = call_spec(algorithm, &inputs, &roles, &values, source, &[], config)?;
         let schema = Arc::new(DFSchema::try_from(spec.output_schema.as_ref().clone())?);
         let binding_key = serde_json::to_string(&values).expect("cuGraph named values are JSON serializable");
-        #[cfg(feature = "cugraph")]
-        let gpu_result_input_name = CugraphAlgoExec::next_gpu_result_input_name();
-        #[cfg(not(feature = "cugraph"))]
-        let gpu_result_input_name = String::new();
-        Ok(Self { spec, inputs, roles, binding_key, gpu_result_input_name, schema })
+        Ok(Self {
+            spec,
+            inputs,
+            roles,
+            edge_ordering: Vec::new(),
+            binding_key,
+            gpu_result_input_name: invocation.result_input_name(),
+            schema,
+        })
+    }
+
+    pub(super) fn with_edge_ordering(mut self, edge_ordering: Vec<SortExpr>) -> Self {
+        self.edge_ordering = edge_ordering;
+        self
+    }
+
+    #[cfg(feature = "cugraph")]
+    pub(super) fn edge_ordering(&self) -> &[SortExpr] {
+        &self.edge_ordering
     }
 
     pub fn spec(&self) -> &CugraphAlgorithmSpec {
@@ -103,40 +119,74 @@ impl CugraphLogicalNode {
     }
 }
 
-fn validated_spec(
+/// The result schema of a call whose options in `unbound` are parameters;
+/// `values` has the literal ones.
+pub(super) fn unbound_call_schema(
+    algorithm: CugraphAlgorithm,
+    inputs: &[LogicalPlan],
+    roles: &[CugraphRelationRole],
+    mut values: Map<String, Value>,
+    unbound: &[&'static str],
+    config: &CugraphSqlConfig,
+) -> DataFusionResult<DFSchemaRef> {
+    let mut source = options::take_source(algorithm, &mut values)?;
+    if source.is_none() && options::SOURCE_OPTIONS.iter().any(|option| unbound.contains(option)) {
+        // The bound source must have the vertex type of the edges, so a source
+        // of that type gives the result schema of the bound call.
+        let string_vertices = inputs.first().is_some_and(|edges| {
+            edges.schema().field_with_unqualified_name("src").is_ok_and(|field| field.data_type().is_string())
+        });
+        source = Some(CugraphBfsSource::Scalar(if string_vertices {
+            CugraphBfsSourceVertex::Utf8(String::new())
+        } else {
+            CugraphBfsSourceVertex::Int64(0)
+        }));
+    }
+    let spec = call_spec(algorithm, inputs, roles, &values, source, unbound, config)?;
+    Ok(Arc::new(DFSchema::try_from(spec.output_schema.as_ref().clone())?))
+}
+
+/// The specification of a call. Rules that relate two options are left out
+/// while `unbound` names options without a value; binding them checks the call
+/// again.
+fn call_spec(
     algorithm: CugraphAlgorithm,
     inputs: &[LogicalPlan],
     roles: &[CugraphRelationRole],
     values: &Map<String, Value>,
     source: Option<CugraphBfsSource>,
+    unbound: &[&'static str],
     config: &CugraphSqlConfig,
 ) -> Result<CugraphAlgorithmSpec> {
     if roles.first() != Some(&CugraphRelationRole::Edges) || roles.len() != inputs.len() {
         return Err(plan("cuGraph logical relation roles must begin with edges and match the child count"));
     }
-    if algorithm == CugraphAlgorithm::Bfs {
-        let selector_count = usize::from(source.is_some()) + usize::from(roles.contains(&CugraphRelationRole::Sources));
-        if selector_count != 1 {
-            return Err(invalid_option(
-                "cugraph_bfs requires exactly one of source_vertex, source_vertices, or sources",
-            ));
-        }
+    if algorithm == CugraphAlgorithm::Bfs && source.is_some() == roles.contains(&CugraphRelationRole::Sources) {
+        return Err(options::exactly_one_source());
     }
     validate_contract_column_uniqueness(algorithm, inputs, roles)?;
     let (mut graph_options, mut params) = options::default_options(algorithm, config, source)?;
     let edge_schema = inputs[0].schema();
-    let has_weight = edge_schema.field_with_unqualified_name("weight").is_ok();
+    let weight_policy = algorithm.native_algorithm().weight_policy();
+    let has_weight = weight_policy.consumes_weight() && edge_schema.field_with_unqualified_name("weight").is_ok();
     let has_edge_id = edge_schema.field_with_unqualified_name("edge_id").is_ok();
     options::apply_options(algorithm, values, &mut graph_options, &mut params)?;
+    if unbound.is_empty() {
+        options::validate_option_combinations(algorithm, &params)?;
+    }
     apply_relation_roles(roles, inputs, &mut params, has_edge_id)?;
     options::validate_graph_directedness(algorithm, &graph_options)
         .map_err(|error| error.with_fact("argument", "directed"))?;
-    if algorithm.native_algorithm().weight_policy().requires_weight() && !has_weight {
+    if weight_policy.requires_weight() && !has_weight {
         return Err(plan(format!(
             "{} requires the edges relation to contain a weight field",
             algorithm.function_name()
         ))
         .with_fact("relation_role", CugraphRelationRole::Edges.as_str()));
+    }
+    if unbound.is_empty() {
+        options::validate_duplicate_edges(algorithm, &graph_options, has_weight, has_edge_id)
+            .map_err(|error| error.with_fact("argument", "duplicate_edges"))?;
     }
     let mut spec = CugraphAlgorithmSpec {
         algorithm,
@@ -174,7 +224,18 @@ fn validate_inputs(
         validate_predicate_source_schema(spec, source, &schema, &vertex_domain)
             .map_err(|error| error.with_fact("relation_role", role.as_str()))?;
     }
+    reject_unrecognized_columns(spec.algorithm, inputs, roles)?;
     Ok(vertex_domain)
+}
+
+fn relation_columns(
+    algorithm: CugraphAlgorithm,
+    role: CugraphRelationRole,
+) -> Option<&'static [CugraphRelationColumnDefinition]> {
+    arguments_for_algorithm(algorithm).iter().find_map(|argument| match argument.kind {
+        CugraphArgumentKind::Relation { columns } if argument.name == role.as_str() => Some(columns),
+        _ => None,
+    })
 }
 
 /// Contract columns are matched by unqualified name, so a relation child that
@@ -187,12 +248,7 @@ fn validate_contract_column_uniqueness(
     roles: &[CugraphRelationRole],
 ) -> Result<()> {
     for (role, input) in roles.iter().zip(inputs) {
-        let Some(columns) = arguments_for_algorithm(algorithm).iter().find_map(|argument| match argument.kind {
-            CugraphArgumentKind::Relation { columns } if argument.name == role.as_str() => Some(columns),
-            _ => None,
-        }) else {
-            continue;
-        };
+        let Some(columns) = relation_columns(algorithm, *role) else { continue };
         for column in columns {
             let matches = input.schema().qualified_fields_with_unqualified_name(column.name);
             if matches.len() > 1 {
@@ -211,6 +267,53 @@ fn validate_contract_column_uniqueness(
         }
     }
     Ok(())
+}
+
+/// Rejects a column that a relation with optional columns does not declare. A
+/// weight supplied under another name would otherwise leave the graph
+/// unweighted without a diagnostic. A relation whose columns are all required
+/// already reports a misnamed one as missing.
+fn reject_unrecognized_columns(
+    algorithm: CugraphAlgorithm,
+    inputs: &[LogicalPlan],
+    roles: &[CugraphRelationRole],
+) -> Result<()> {
+    for (role, input) in roles.iter().zip(inputs) {
+        let Some(columns) = relation_columns(algorithm, *role) else { continue };
+        if columns.iter().any(|column| !column.required)
+            && let Some(field) =
+                input.schema().fields().iter().find(|field| columns.iter().all(|column| column.name != field.name()))
+        {
+            return Err(unrecognized_column(algorithm, *role, columns, field.name()));
+        }
+    }
+    Ok(())
+}
+
+fn unrecognized_column(
+    algorithm: CugraphAlgorithm,
+    role: CugraphRelationRole,
+    columns: &[CugraphRelationColumnDefinition],
+    name: &str,
+) -> Error {
+    let accepted = columns
+        .iter()
+        .map(|column| if column.required { column.name.to_string() } else { format!("{} (optional)", column.name) })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Error::new(
+        ErrorCode::InvalidRequest,
+        "algeon_datafusion.cugraph_sql.relation",
+        format!(
+            "{} does not recognize a column of its {} relation; it accepts {accepted}. Rename the column with AS or \
+             remove it from the relation",
+            algorithm.function_name(),
+            role.as_str(),
+        ),
+    )
+    .with_log_safe_fact("reason", "unrecognized_relation_column")
+    .with_fact("relation_role", role.as_str())
+    .with_client_detail(ClientDetail::Column { name: name.to_string() })
 }
 
 fn apply_relation_roles(
@@ -338,6 +441,7 @@ impl PartialEq for CugraphLogicalNode {
         self.spec.algorithm == other.spec.algorithm
             && self.inputs == other.inputs
             && self.roles == other.roles
+            && self.edge_ordering == other.edge_ordering
             && self.binding_key == other.binding_key
             && self.gpu_result_input_name == other.gpu_result_input_name
     }
@@ -350,6 +454,7 @@ impl Hash for CugraphLogicalNode {
         self.spec.algorithm.hash(state);
         self.inputs.hash(state);
         self.roles.hash(state);
+        self.edge_ordering.hash(state);
         self.binding_key.hash(state);
         self.gpu_result_input_name.hash(state);
     }
@@ -357,9 +462,22 @@ impl Hash for CugraphLogicalNode {
 
 impl PartialOrd for CugraphLogicalNode {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (&self.spec.algorithm, &self.inputs, &self.roles, &self.binding_key, &self.gpu_result_input_name).partial_cmp(
-            &(&other.spec.algorithm, &other.inputs, &other.roles, &other.binding_key, &other.gpu_result_input_name),
+        (
+            &self.spec.algorithm,
+            &self.inputs,
+            &self.roles,
+            &self.edge_ordering,
+            &self.binding_key,
+            &self.gpu_result_input_name,
         )
+            .partial_cmp(&(
+                &other.spec.algorithm,
+                &other.inputs,
+                &other.roles,
+                &other.edge_ordering,
+                &other.binding_key,
+                &other.gpu_result_input_name,
+            ))
     }
 }
 
@@ -384,7 +502,14 @@ impl UserDefinedLogicalNodeCore for CugraphLogicalNode {
     }
 
     fn expressions(&self) -> Vec<Expr> {
-        Vec::new()
+        #[cfg(feature = "cugraph")]
+        {
+            self.edge_ordering.iter().map(|sort| sort.expr.clone()).collect()
+        }
+        #[cfg(not(feature = "cugraph"))]
+        {
+            Vec::new()
+        }
     }
 
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -394,23 +519,29 @@ impl UserDefinedLogicalNodeCore for CugraphLogicalNode {
             self.spec.algorithm.function_name(),
             self.roles.iter().map(|role| role.as_str()).collect::<Vec<_>>().join(","),
             self.binding_key
-        )
+        )?;
+        fmt_input_orderings(f, self.roles.iter().map(|role| role.as_str()), slice::from_ref(&self.edge_ordering))
     }
 
     fn with_exprs_and_inputs(&self, exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> DataFusionResult<Self> {
-        if !exprs.is_empty() {
-            return Err(plan("cuGraph logical nodes do not expose optimizer expressions").into());
-        }
         #[cfg(not(feature = "cugraph"))]
         {
-            if !inputs.is_empty() {
-                return Err(plan("feature-disabled cuGraph logical nodes must not receive input children").into());
+            if !inputs.is_empty() || !exprs.is_empty() {
+                return Err(
+                    plan("feature-disabled cuGraph logical nodes must not receive children or expressions").into()
+                );
             }
             Ok(self.clone())
         }
         #[cfg(feature = "cugraph")]
         {
+            if exprs.len() != self.edge_ordering.len() {
+                return Err(plan("cuGraph logical node expressions must match its edge sort keys").into());
+            }
             let mut node = self.clone();
+            for (sort, expr) in node.edge_ordering.iter_mut().zip(exprs) {
+                sort.expr = expr;
+            }
             let vertex_domain = validate_inputs(&node.spec, &inputs, &node.roles)?;
             node.spec.output_schema =
                 result_schema_for_vertex_domain(node.spec.algorithm, &node.spec.params, Some(&vertex_domain));

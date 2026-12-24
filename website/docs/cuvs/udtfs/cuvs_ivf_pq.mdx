@@ -24,7 +24,7 @@ FROM cuvs_ivf_pq(
   dataset => (SELECT id, d0, d1 FROM dataset_vectors),
   queries => (SELECT id, d0, d1 FROM query_vectors),
   k => 8,
-  metric => 'l2_expanded',
+  metric => 'sqeuclidean',
   n_lists => 16,
   n_probes => 16,
   pq_dim => 2
@@ -47,9 +47,9 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 
 | Element type | Valid metrics |
 | --- | --- |
-| `Float32` | `l2_expanded`, `l2_sqrt_expanded`, `cosine`, `inner_product` |
-| `Int8` | `l2_expanded`, `l2_sqrt_expanded`, `inner_product` |
-| `UInt8` | `l2_expanded`, `l2_sqrt_expanded`, `inner_product` |
+| `Float32` | `sqeuclidean`, `euclidean`, `cosine`, `inner_product` |
+| `Int8` | `sqeuclidean`, `euclidean`, `inner_product` |
+| `UInt8` | `sqeuclidean`, `euclidean`, `inner_product` |
 
 ## Arguments and options
 
@@ -58,12 +58,12 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
 | `codebook_kind` | `string` | no | `"per_subspace"` | one of `"per_subspace"`, `"per_cluster"` | PQ codebook training scope; native default per_subspace. |
-| `k` | `integer` | yes | No default | minimum 1; maximum 4294967295 | Number of neighbors returned for each evaluated query row. |
+| `k` | `integer` | yes | No default | minimum 1; maximum 4294967295 | Neighbors returned for each evaluated query row. When the evaluated dataset has fewer rows, every dataset row can be returned and the result holds at most that many rows for each query. |
 | `kmeans_n_iters` | `integer` | no | `20` | minimum 1; maximum 4294967295 | Iterations for training list centers; native default 20. |
 | `kmeans_trainset_fraction` | `number` | no | `0.5` | greater than 0; maximum 1 | Fraction of the dataset used for training centers; native default 0.5. |
-| `metric` | `string` | no | `"l2_expanded"` | one of `"l2_expanded"`, `"l2_sqrt_expanded"`, `"cosine"`, `"inner_product"` | Distance or score metric; native default l2_expanded. Distance metrics rank lower values first; inner product ranks higher values first. |
+| `metric` | `string` | yes | No default | one of `"sqeuclidean"`, `"euclidean"`, `"cosine"`, `"inner_product"` | Distance or score metric. Distance metrics rank lower values first; inner_product ranks higher values first. |
 | `n_lists` | `integer` | yes | No default | minimum 1; maximum 4294967295 | Number of inverted lists; must not exceed the evaluated dataset row count. |
-| `n_probes` | `integer` | no | `20` | minimum 1; maximum 4294967295 | Lists probed per query; native default 20, and must not exceed n_lists. |
+| `n_probes` | `integer` | no | No default | minimum 1; maximum 4294967295 | Lists probed per query; must not exceed n_lists. Without it, the smaller of 20 and n_lists. |
 | `pq_bits` | `integer` | no | `8` | minimum 4; maximum 8 | Bits per PQ code; native default 8. |
 | `pq_dim` | `integer` | no | `0` | minimum 0; maximum 4294967295 | Compressed dimensions; native default 0 selects the dimension automatically. pq_dim * pq_bits must be divisible by 8. |
 
@@ -88,7 +88,7 @@ import Examples from '../_examples/cuvs_ivf_pq.mdx';
 
 - Builds and frees its index during each query execution; executions never share an index.
 - Product quantization is lossy even when all lists are probed. Missing neighbors are omitted and valid ranks remain contiguous.
-- The dataset must be non-empty; k and n_lists must not exceed its row count, and n_probes must not exceed n_lists.
+- The dataset must be non-empty; n_lists must not exceed its row count, and n_probes must not exceed n_lists. k above the dataset row count searches for one neighbor per dataset row.
 - Dataset and query dimensions and element types must match. Cosine requires at least two dimensions. Nonzero pq_dim * pq_bits must be divisible by 8; dimensions are padded when needed.
 - Each codebook has 2^pq_bits entries and needs at least as many training vectors. per_subspace needs 2^pq_bits k-means training rows (about dataset rows times kmeans_trainset_fraction, and at least n_lists); the default pq_bits 8 needs 256. per_cluster needs 2^pq_bits / pq_dim training rows, rounded up, in every non-empty list.
 - Neighbors and distances can differ slightly between runs, because index training accumulates k-means centroid sums with floating-point atomics; there is no seed option.

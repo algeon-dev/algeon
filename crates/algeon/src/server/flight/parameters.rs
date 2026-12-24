@@ -13,7 +13,10 @@ use arrow::{
 };
 use arrow_flight::{FlightData, decode::FlightRecordBatchStream};
 use datafusion::{
-    common::{ParamValues, ScalarValue},
+    common::{ParamValues, ScalarValue, tree_node::Transformed},
+    error::Result as DataFusionResult,
+    logical_expr::Expr,
+    optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule},
     sql::{
         parser::Statement as DataFusionSqlStatement,
         sqlparser::ast::{Expr as SqlExpr, Value as SqlValue, visit_expressions, visit_expressions_mut},
@@ -263,6 +266,39 @@ pub(super) fn bind_parameters(
             "the prepared statement has placeholders without values; bind its parameters with DoPut before executing it",
         )
         .into()),
+    }
+}
+
+/// Names the computed join keys of a statement with bound values.
+///
+/// DataFusion evaluates such a key in a projection and names its column after
+/// the expression, which shows a bound value. Errors and reports name columns.
+#[derive(Debug)]
+pub(super) struct NameComputedJoinKeys;
+
+impl OptimizerRule for NameComputedJoinKeys {
+    fn name(&self) -> &'static str {
+        "algeon_name_computed_join_keys"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn rewrite(&self, plan: LogicalPlan, _config: &dyn OptimizerConfig) -> DataFusionResult<Transformed<LogicalPlan>> {
+        let LogicalPlan::Join(mut join) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        let mut renamed = false;
+        for (index, (left, right)) in join.on.iter_mut().enumerate() {
+            for (side, key) in [("left", left), ("right", right)] {
+                if !matches!(key, Expr::Column(_) | Expr::Alias(_)) {
+                    *key = key.clone().alias(format!("{side} join key {}", index + 1));
+                    renamed = true;
+                }
+            }
+        }
+        Ok(Transformed::new_transformed(LogicalPlan::Join(join), renamed))
     }
 }
 

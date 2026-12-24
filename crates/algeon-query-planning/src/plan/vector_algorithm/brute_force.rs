@@ -7,7 +7,7 @@ pub struct VectorBruteForceKnnParams {
     pub dataset: VectorRelationBinding,
     /// Query-vector relation.
     pub queries: VectorRelationBinding,
-    /// Number of neighbors emitted per query row.
+    /// Neighbors requested per query row; a smaller dataset caps the search at its row count.
     pub k: usize,
     /// Distance metric.
     pub metric: VectorDistanceMetric,

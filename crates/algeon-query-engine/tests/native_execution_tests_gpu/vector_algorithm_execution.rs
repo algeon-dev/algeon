@@ -23,10 +23,10 @@ use query_planning::{
     mode::StatisticalAggregateExecutionMode,
     plan::{
         ProjectionOutput, QueryPlan, QueryPlanBuilder, VectorAlgorithm, VectorAlgorithmParams, VectorAlgorithmSpec,
-        VectorBruteForceKnnParams, VectorCagraParams, VectorDistanceMetric, VectorIvfFlatParams, VectorKMeansParams,
-        VectorPairwiseDistanceParams, VectorPcaParams, VectorRelationBinding, VectorRowIdBinding, WindowFunction,
-        WindowSpec, vector_kmeans_output_schema, vector_knn_output_schema, vector_pairwise_distance_output_schema,
-        vector_pca_output_schema,
+        VectorBruteForceKnnParams, VectorCagraParams, VectorDistanceMetric, VectorIvfFlatParams, VectorKMeansMetric,
+        VectorKMeansParams, VectorPairwiseDistanceParams, VectorPcaParams, VectorRelationBinding, VectorRowIdBinding,
+        WindowFunction, WindowSpec, vector_kmeans_output_schema, vector_knn_output_schema,
+        vector_pairwise_distance_output_schema, vector_pca_output_schema,
     },
     policy::PlanningPolicy,
     source::{GpuResidentSource, LocalParquetSource, SourceNode},
@@ -75,7 +75,7 @@ fn exact_knn_executes_gpu_resident_with_deterministic_ids_and_observed_stages() 
         VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x"]),
         VectorRelationBinding::new(1, VectorRowIdBinding::column("query_id"), ["x"]),
         1,
-        VectorDistanceMetric::L2Expanded,
+        VectorDistanceMetric::SqEuclidean,
     );
     let vector = builder
         .add_vector_algorithm(
@@ -239,8 +239,8 @@ fn ivf_flat_executes_with_contiguous_ranks_and_structured_cardinality_errors() {
         vec![Arc::new(Int64Array::from(vec![99])), Arc::new(Float32Array::from(vec![0.0]))],
     )
     .unwrap();
-    for (k, n_lists, n_probes, reason) in
-        [(5, 2, 1, None), (1, 7, 1, Some("n_lists_exceeds_dataset_rows")), (7, 2, 1, Some("k_exceeds_dataset_rows"))]
+    for (k, n_lists, n_probes, expected) in
+        [(5, 2, 1, Ok(1..5)), (7, 2, 2, Ok(6..7)), (1, 7, 1, Err("n_lists_exceeds_dataset_rows"))]
     {
         let mut builder = QueryPlanBuilder::new();
         let dataset =
@@ -251,7 +251,7 @@ fn ivf_flat_executes_with_contiguous_ranks_and_structured_cardinality_errors() {
             VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x"]),
             VectorRelationBinding::new(1, VectorRowIdBinding::column("query_id"), ["x"]),
             k,
-            VectorDistanceMetric::L2Expanded,
+            VectorDistanceMetric::SqEuclidean,
             n_lists,
         );
         params.n_probes = n_probes;
@@ -291,17 +291,17 @@ fn ivf_flat_executes_with_contiguous_ranks_and_structured_cardinality_errors() {
             QueryExecutionRequest::admitted(&admitted_plan).with_gpu_inputs(&gpu_inputs),
         )
         .into_parts();
-        match reason {
-            Some(reason) => {
+        match expected {
+            Err(reason) => {
                 let error = match result {
                     Ok(_) => panic!("invalid evaluated dataset cardinality"),
                     Err(error) => error,
                 };
                 assert_eq!(error.fact_value("reason"), Some(reason));
             },
-            None => {
+            Ok(rows) => {
                 let QueryOutput::HostArrow(batch) = result.expect("IVF-Flat execution") else { panic!("host result") };
-                assert!((1..5).contains(&batch.num_rows()));
+                assert!(rows.contains(&batch.num_rows()), "k={k}: {} rows", batch.num_rows());
                 let ranks = batch.column(4).as_any().downcast_ref::<UInt32Array>().unwrap();
                 assert_eq!(ranks.values().as_ref(), &(1..=batch.num_rows() as u32).collect::<Vec<_>>());
             },
@@ -341,8 +341,8 @@ fn vector_algorithm_execution_cases() {
             kmeans_executes_fixed_size_list_input_and_centroid_relations_with_permutation_invariant_labels,
         ),
         (
-            "vector_algorithm_execution::compiled_knn_non_finite_input_projects_cudf_validation_details",
-            compiled_knn_non_finite_input_projects_cudf_validation_details,
+            "vector_algorithm_execution::compiled_knn_non_finite_input_names_the_relation_and_column",
+            compiled_knn_non_finite_input_names_the_relation_and_column,
         ),
         (
             "vector_algorithm_execution::compiled_knn_input_failure_records_the_vector_task_and_releases_attempt_allocations",
@@ -405,7 +405,7 @@ fn ivf_flat_cancellation_after_index_build_releases_query_allocations() {
         VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x"]),
         VectorRelationBinding::new(1, VectorRowIdBinding::column("query_id"), ["x"]),
         1,
-        VectorDistanceMetric::L2Expanded,
+        VectorDistanceMetric::SqEuclidean,
         2,
     );
     params.n_probes = 1;
@@ -471,21 +471,22 @@ fn ivf_flat_cancellation_after_index_build_releases_query_allocations() {
 }
 
 fn compiled_knn_input_failure_records_the_vector_task_and_releases_attempt_allocations() {
-    let error = execute_failing_columns_knn(vec![1.0], 2);
+    let error = execute_failing_columns_knn(Vec::new(), 2);
     assert_eq!(error.code(), QueryErrorCode::RapidsInvalidInput);
     assert_eq!(error.operation(), "query_engine.vector_algorithm.execute");
     assert_eq!(error.fact_value("algorithm"), Some("brute_force_knn"));
-    assert_eq!(error.fact_value("reason"), Some("k_exceeds_dataset_rows"));
+    assert_eq!(error.fact_value("reason"), Some("empty_dataset"));
 }
 
-fn compiled_knn_non_finite_input_projects_cudf_validation_details() {
+fn compiled_knn_non_finite_input_names_the_relation_and_column() {
     let error = execute_failing_columns_knn(vec![1.0, f32::NAN, f32::INFINITY], 1);
     assert_eq!(error.code(), QueryErrorCode::RapidsInvalidInput);
     assert_eq!(error.operation(), "query_engine.vector_algorithm.pack");
     assert_eq!(error.fact_value("relation_role"), Some("dataset"));
-    assert_eq!(error.fact_value("validation_reason"), Some("non_finite_vector_value"));
+    assert_eq!(error.fact_value("column"), Some("x"));
+    assert_eq!(error.fact_value("reason"), Some("non_finite_feature_value"));
     assert_eq!(error.fact_value("non_finite_count"), Some("2"));
-    assert!(error.fact_value("remedy").is_some_and(|remedy| remedy.contains("NaN")));
+    assert!(error.fact_value("remedy").is_some_and(|remedy| remedy.contains("replace the values")));
 }
 
 /// Runs a single-column kNN whose failure must surface at the vector operator
@@ -568,7 +569,7 @@ fn compiled_pairwise_output_allocation_failure_records_task_and_releases_attempt
                 VectorAlgorithmParams::PairwiseDistance(VectorPairwiseDistanceParams {
                     x: VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x"]),
                     y: VectorRelationBinding::new(1, VectorRowIdBinding::column("id"), ["x"]),
-                    metric: VectorDistanceMetric::L2Expanded,
+                    metric: VectorDistanceMetric::SqEuclidean,
                 }),
                 vector_pairwise_distance_output_schema(DataType::Int64, DataType::Int64, DataType::Float32),
             ),
@@ -632,7 +633,7 @@ fn compiled_cagra_build_allocation_failure_records_task_and_releases_attempt() {
         VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x"]),
         VectorRelationBinding::new(1, VectorRowIdBinding::column("id"), ["x"]),
         1,
-        VectorDistanceMetric::L2Expanded,
+        VectorDistanceMetric::SqEuclidean,
     );
     params.graph_degree = 16;
     params.intermediate_graph_degree = 32;
@@ -832,6 +833,7 @@ fn kmeans_executes_fixed_size_list_input_and_centroid_relations_with_permutation
     let params = VectorKMeansParams::new(
         VectorRelationBinding::new_vector_column(0, VectorRowIdBinding::column("id"), "embedding"),
         2,
+        VectorKMeansMetric::SqEuclidean,
     )
     .with_initial_centroids(VectorRelationBinding::new_vector_column(
         1,
@@ -891,7 +893,7 @@ fn knn_plan(dataset_schema: SchemaRef, query_schema: SchemaRef, shape: VectorFix
             VectorRelationBinding::new_vector_column(1, VectorRowIdBinding::column("query_id"), "embedding"),
         ),
     };
-    let params = VectorBruteForceKnnParams::new(dataset_binding, query_binding, k, VectorDistanceMetric::L2Expanded);
+    let params = VectorBruteForceKnnParams::new(dataset_binding, query_binding, k, VectorDistanceMetric::SqEuclidean);
     let root = builder
         .add_vector_algorithm(
             vec![dataset, queries],

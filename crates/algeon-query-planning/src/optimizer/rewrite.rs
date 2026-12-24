@@ -46,7 +46,7 @@ mod tests {
             JoinNode, JoinOutputColumn, JoinSide, JoinSpec, JoinType, LimitNode, NodeId, PlanNode, ProjectionNode,
             ProjectionOutput, QueryNode, QueryPlanBuilder, ResultSink, RewrittenNodes, SortNode, UnionNode, UnnestNode,
             VectorAlgorithm, VectorAlgorithmNode, VectorAlgorithmParams, VectorAlgorithmSpec,
-            VectorBruteForceKnnParams, VectorDistanceMetric, VectorKMeansParams, VectorPcaParams,
+            VectorBruteForceKnnParams, VectorDistanceMetric, VectorKMeansMetric, VectorKMeansParams, VectorPcaParams,
             VectorRelationBinding, VectorRowIdBinding, WindowNode, WindowSpec, remap_plan_node_inputs,
             vector_kmeans_output_schema, vector_knn_output_schema, vector_pca_output_schema,
         },
@@ -350,7 +350,7 @@ mod tests {
             vector_relation_binding(0),
             vector_relation_binding(1),
             3,
-            VectorDistanceMetric::L2Expanded,
+            VectorDistanceMetric::SqEuclidean,
         );
         vector_algorithm_node(
             vec![node_id(12), node_id(13)],
@@ -361,8 +361,8 @@ mod tests {
     }
 
     fn vector_kmeans_with_initial_centroids() -> PlanNode {
-        let params =
-            VectorKMeansParams::new(vector_relation_binding(0), 4).with_initial_centroids(vector_relation_binding(1));
+        let params = VectorKMeansParams::new(vector_relation_binding(0), 4, VectorKMeansMetric::SqEuclidean)
+            .with_initial_centroids(vector_relation_binding(1));
         vector_algorithm_node(
             vec![node_id(13), node_id(14)],
             VectorAlgorithm::KMeans,

@@ -201,12 +201,17 @@ fn descriptor_for_operation(
     let element_types = elements.join(" or ");
     let features = if supervised { "Every non-id, non-label field" } else { "Every non-id field" };
     let list_field = if supervised { "The only non-id, non-label field" } else { "The only non-id field" };
+    let dimension_order = if operation == CumlOperation::ForestPredict {
+        "columns bind to the feature names stored in the model, or in projection order when the model stores none or feature_binding is 'position'"
+    } else {
+        "projection order defines vector dimension order"
+    };
     let relation_roles = descriptor.relation_roles.iter().map(|role| {
         let mut fields = json!({
             "id": {"required": true, "null_values": NULL_VALUES_CONTRACT, "data_types": ["Int32", "Int64", "Utf8", "LargeUtf8", "Utf8View"]},
             "features": {"null_values": NULL_VALUES_CONTRACT, "element_types": elements,
                 "one_of": [
-                    {"shape": "wide", "rule": format!("{features} is a {element_types} feature; projection order defines vector dimension order. A nullable field type is accepted and a null value fails the query.")},
+                    {"shape": "wide", "rule": format!("{features} is a {element_types} feature; {dimension_order}. A nullable field type is accepted and a null value fails the query.")},
                     {"shape": "list", "rule": format!("{list_field} is a FixedSizeList, List, or LargeList of {element_types} elements, under any name. Nullable field and element types are accepted and a null row or element fails the query.")}
                 ]},
         });
@@ -241,17 +246,18 @@ fn descriptor_for_operation(
         validation_request_schema(descriptor.relation_roles.iter().map(|role| role.as_str()), &options_schema);
     let options = match operation {
         CumlOperation::Tsvd => json!({"n_components": 2}),
-        CumlOperation::ForestPredict => json!({"model": "models/scorer.json", "model_format": "xgboost_json"}),
+        CumlOperation::ForestPredict => json!({"model": "scorer.json", "model_format": "xgboost_json"}),
         CumlOperation::Hdbscan
         | CumlOperation::Umap
         | CumlOperation::LogisticRegression
         | CumlOperation::RandomForestClassifier
         | CumlOperation::RandomForestRegressor => json!({}),
     };
+    // The tables of the quickstart SQL.
     let relations = if supervised {
-        json!({"training": {"table": "training_vectors"}, "predict": {"table": "predict_vectors"}})
+        json!({"training": {"table": "train"}, "predict": {"table": "test"}})
     } else {
-        json!({"input": {"table": "input_vectors"}})
+        json!({"input": {"table": "t"}})
     };
     GpuFunctionDescriptor {
         function_name: descriptor.sql_function_name.to_string(),

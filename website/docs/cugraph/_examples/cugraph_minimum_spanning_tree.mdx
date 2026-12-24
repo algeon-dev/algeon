@@ -7,7 +7,9 @@ This example runs on the [citation network demo dataset](../../guides/datasets/c
 Each citation receives a weight equal to the absolute publication-year gap.
 The query finds a minimum spanning forest that minimizes the total gap within
 each connected component, then shows its five largest selected gaps. The graph
-covers 1900 to 2020 and the ten field-of-study labels below.
+covers 1900 to 2020 and the ten field-of-study labels below. Some papers cite
+each other. Both citations have the same gap, so `duplicate_edges => 'last'`
+keeps either one.
 The query passes the Int64 paper IDs directly. The
 [vertex codebook](../graph-inputs.mdx#vertex-codebook) maps them to Int32 ids
 internally and decodes the result:
@@ -31,7 +33,8 @@ SELECT pa.year AS year_a, substr(pa.title, 1, 38) AS paper_a,
        pb.year AS year_b, substr(pb.title, 1, 38) AS paper_b,
        ABS(pa.year - pb.year) AS gap
 FROM cugraph_minimum_spanning_tree(
-  edges => (SELECT src, dst, year_gap AS weight FROM ai_era_edges)) m
+  edges => (SELECT src, dst, year_gap AS weight FROM ai_era_edges),
+  duplicate_edges => 'last') m
 JOIN papers pa ON pa.paper_id = m.src
 JOIN papers pb ON pb.paper_id = m.dst
 WHERE m.src < m.dst

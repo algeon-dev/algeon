@@ -1,4 +1,3 @@
-#[cfg(not(feature = "cugraph"))]
 use super::CugraphAlgorithm;
 use crate::error::{Error, ErrorCode};
 #[cfg(not(feature = "cugraph"))]
@@ -36,6 +35,18 @@ pub(super) fn plan(message: impl Into<String>) -> Error {
 /// `GpuOptionValidationError`, so `gpu_validate_call` reports one vocabulary.
 pub(super) fn invalid_option(message: impl Into<String>) -> Error {
     option_error("missing_or_invalid_option", message)
+}
+
+/// Rejection of one supplied option of `algorithm`.
+pub(super) fn invalid_argument(
+    algorithm: CugraphAlgorithm,
+    argument: &'static str,
+    reason: &'static str,
+    message: impl Into<String>,
+) -> Error {
+    option_error(reason, message)
+        .with_log_safe_fact("argument", argument)
+        .with_log_safe_fact("cugraph_operation", algorithm.function_name())
 }
 
 /// Rejection of an option name the function does not declare.

@@ -4,9 +4,8 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DataFusionResult;
 use query_planning::plan::{
     DEFAULT_BETWEENNESS_EXACT_VERTEX_THRESHOLD, GraphAlgorithmParams as NativeGraphAlgorithmParams,
-    GraphBetweennessSeeds as NativeGraphBetweennessSeeds, GraphConstructionOptions as NativeGraphConstructionOptions,
-    GraphConstructionPolicy as NativeGraphConstructionPolicy, GraphKCoreDegreeType as NativeGraphKCoreDegreeType,
-    GraphSsspSource as NativeGraphSsspSource,
+    GraphBetweennessSeeds as NativeGraphBetweennessSeeds, GraphDuplicateEdges,
+    GraphKCoreDegreeType as NativeGraphKCoreDegreeType, GraphSsspSource as NativeGraphSsspSource,
 };
 
 use super::{plan, registry::CugraphAlgorithm};
@@ -94,7 +93,8 @@ pub struct CugraphSqlConfig {
 pub struct CugraphAlgorithmSpec {
     /// Algorithm whose input and output contracts this specification applies.
     pub algorithm: CugraphAlgorithm,
-    /// Whether the edge child supplies the canonical `weight` column.
+    /// Whether the graph is weighted: the edge child supplies the canonical
+    /// `weight` column and `algorithm` reads it.
     pub has_weight: bool,
     /// Whether the edge child supplies the canonical `edge_id` column.
     pub has_edge_id: bool,
@@ -113,6 +113,21 @@ impl CugraphAlgorithmSpec {
             &self.params,
             CugraphAlgorithmParams::Bfs(params) if params.output.mode == CugraphBfsOutputMode::Path
         )
+    }
+
+    /// The rule graph construction applies to edges that share a vertex pair,
+    /// or `None` when the construction policy leaves the edge list as it is.
+    pub(crate) fn duplicate_edges(&self) -> Option<CugraphDuplicateEdges> {
+        match self.graph_options.construction_policy {
+            CugraphGraphConstructionPolicy::RawLibcugraph => None,
+            CugraphGraphConstructionPolicy::PythonCugraph => {
+                Some(self.graph_options.duplicate_edges.unwrap_or(if self.has_weight {
+                    CugraphDuplicateEdges::Error
+                } else {
+                    CugraphDuplicateEdges::Last
+                }))
+            },
+        }
     }
 
     pub(crate) fn validate_logical_edge_id_capability(&self, logical_mapping: bool) -> Result<()> {
@@ -248,29 +263,20 @@ pub struct CugraphGraphOptions {
     pub renumber: bool,
     /// Duplicate and reverse-edge normalization policy; defaults to Python cuGraph semantics.
     pub construction_policy: CugraphGraphConstructionPolicy,
+    /// Rule for edges that share a vertex pair. `None` selects
+    /// [`CugraphDuplicateEdges::Error`] for a weighted graph and
+    /// [`CugraphDuplicateEdges::Last`] for an unweighted one, where the
+    /// duplicates carry no weight to lose.
+    pub duplicate_edges: Option<CugraphDuplicateEdges>,
 }
 
 impl Default for CugraphGraphOptions {
     fn default() -> Self {
-        Self { directed: true, renumber: true, construction_policy: CugraphGraphConstructionPolicy::PythonCugraph }
-    }
-}
-
-impl CugraphGraphOptions {
-    pub(crate) fn to_native(&self) -> NativeGraphConstructionOptions {
-        NativeGraphConstructionOptions {
-            directed: self.directed,
-            renumber: self.renumber,
-            policy: self.construction_policy.to_native(),
-            distinct_edge_pairs: false,
-        }
-    }
-
-    pub(crate) fn from_native(options: &NativeGraphConstructionOptions) -> Self {
         Self {
-            directed: options.directed,
-            renumber: options.renumber,
-            construction_policy: CugraphGraphConstructionPolicy::from_native(options.policy),
+            directed: true,
+            renumber: true,
+            construction_policy: CugraphGraphConstructionPolicy::PythonCugraph,
+            duplicate_edges: None,
         }
     }
 }
@@ -301,18 +307,36 @@ impl CugraphGraphConstructionPolicy {
             Self::RawLibcugraph => "raw_libcugraph",
         }
     }
+}
 
-    pub(crate) const fn to_native(self) -> NativeGraphConstructionPolicy {
-        match self {
-            Self::PythonCugraph => NativeGraphConstructionPolicy::PythonCugraph,
-            Self::RawLibcugraph => NativeGraphConstructionPolicy::RawLibcugraph,
-        }
+/// Rule for edges that share a vertex pair, selected by the `duplicate_edges`
+/// option.
+///
+/// In an undirected graph `(a, b)` and `(b, a)` share a pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CugraphDuplicateEdges {
+    /// Fail the query when two edges share a vertex pair.
+    Error,
+    /// Replace the edges with one edge whose weight is their sum. Requires a
+    /// weight column and no `edge_id` column.
+    Sum,
+    /// Keep the edge that comes last in the input.
+    Last,
+}
+
+impl CugraphDuplicateEdges {
+    pub(crate) const ALL: [Self; 3] = [Self::Error, Self::Sum, Self::Last];
+
+    /// Returns the stable SQL option value for this rule.
+    pub const fn as_str(self) -> &'static str {
+        self.to_native().as_str()
     }
 
-    pub(crate) const fn from_native(policy: NativeGraphConstructionPolicy) -> Self {
-        match policy {
-            NativeGraphConstructionPolicy::PythonCugraph => Self::PythonCugraph,
-            NativeGraphConstructionPolicy::RawLibcugraph => Self::RawLibcugraph,
+    pub(crate) const fn to_native(self) -> GraphDuplicateEdges {
+        match self {
+            Self::Error => GraphDuplicateEdges::Error,
+            Self::Sum => GraphDuplicateEdges::Sum,
+            Self::Last => GraphDuplicateEdges::Last,
         }
     }
 }
@@ -375,15 +399,17 @@ impl CugraphAlgorithmParams {
         Ok(match algorithm.native_algorithm().definition().default_params() {
             NativeGraphAlgorithmParams::PageRank(params) => Self::PageRank(CugraphPageRankParams {
                 alpha: params.alpha,
-                epsilon: params.epsilon,
+                tolerance: params.tolerance,
                 max_iterations: params.max_iterations,
+                fail_on_nonconvergence: params.fail_on_nonconvergence,
             }),
             NativeGraphAlgorithmParams::PersonalizedPageRank(params) => {
                 Self::PersonalizedPageRank(CugraphPersonalizedPageRankParams {
                     pagerank: CugraphPageRankParams {
                         alpha: params.pagerank.alpha,
-                        epsilon: params.pagerank.epsilon,
+                        tolerance: params.pagerank.tolerance,
                         max_iterations: params.pagerank.max_iterations,
+                        fail_on_nonconvergence: params.pagerank.fail_on_nonconvergence,
                     },
                     personalization: CugraphPageRankPersonalizationTable,
                 })
@@ -396,24 +422,27 @@ impl CugraphAlgorithmParams {
             })),
             NativeGraphAlgorithmParams::Louvain(params) => Self::Louvain(CugraphLouvainParams {
                 max_level: params.max_level,
-                threshold: params.threshold,
+                tolerance: params.tolerance,
                 resolution: params.resolution,
             }),
             NativeGraphAlgorithmParams::EigenvectorCentrality(params) => {
                 Self::EigenvectorCentrality(CugraphEigenvectorCentralityParams {
-                    epsilon: params.epsilon,
+                    tolerance: params.tolerance,
                     max_iterations: params.max_iterations,
+                    fail_on_nonconvergence: params.fail_on_nonconvergence,
                 })
             },
             NativeGraphAlgorithmParams::KatzCentrality(params) => Self::KatzCentrality(CugraphKatzCentralityParams {
                 alpha: params.alpha,
                 beta: params.beta,
-                epsilon: params.epsilon,
+                tolerance: params.tolerance,
                 max_iterations: params.max_iterations,
+                fail_on_nonconvergence: params.fail_on_nonconvergence,
             }),
             NativeGraphAlgorithmParams::Hits(params) => Self::Hits(CugraphHitsParams {
-                epsilon: params.epsilon,
+                tolerance: params.tolerance,
                 max_iterations: params.max_iterations,
+                fail_on_nonconvergence: params.fail_on_nonconvergence,
                 normalize: params.normalize,
             }),
             NativeGraphAlgorithmParams::BetweennessCentrality(params) => {
@@ -473,7 +502,7 @@ impl CugraphAlgorithmParams {
                 min_weight: params.min_weight,
                 ensemble_size: params.ensemble_size,
                 max_level: params.max_level,
-                threshold: params.threshold,
+                tolerance: params.tolerance,
                 resolution: params.resolution,
                 seed: params.seed,
             }),
@@ -481,12 +510,12 @@ impl CugraphAlgorithmParams {
                 Self::SpectralModularityMaximization(CugraphSpectralClusteringParams {
                     n_clusters: params.n_clusters,
                     n_eigenvectors: params.n_eigenvectors,
-                    evs_tolerance: params.evs_tolerance,
+                    tolerance: params.tolerance,
                     seed: params.seed,
                 })
             },
             NativeGraphAlgorithmParams::ForceAtlas2(params) => Self::ForceAtlas2(CugraphForceAtlas2Params {
-                max_iter: params.max_iter,
+                max_iterations: params.max_iterations,
                 outbound_attraction_distribution: params.outbound_attraction_distribution,
                 lin_log_mode: params.lin_log_mode,
                 prevent_overlapping: params.prevent_overlapping,
@@ -538,15 +567,18 @@ pub struct CugraphSimilarityParams {
 pub struct CugraphPageRankParams {
     /// Damping factor in `[0, 1]`; defaults to `0.85`.
     pub alpha: f64,
-    /// Positive convergence tolerance; defaults to `1e-5`.
-    pub epsilon: f64,
+    /// Non-negative convergence tolerance; defaults to `1e-5`. Zero never
+    /// converges, so it requires `fail_on_nonconvergence` to be `false`.
+    pub tolerance: f64,
     /// Positive iteration limit; defaults to `100`.
     pub max_iterations: u32,
+    /// Whether a run that does not converge fails the query; defaults to `true`.
+    pub fail_on_nonconvergence: bool,
 }
 
 impl Default for CugraphPageRankParams {
     fn default() -> Self {
-        Self { alpha: 0.85, epsilon: 1e-5, max_iterations: 100 }
+        Self { alpha: 0.85, tolerance: 1e-5, max_iterations: 100, fail_on_nonconvergence: true }
     }
 }
 
@@ -1060,15 +1092,15 @@ impl CugraphGraphEdgePredicateTable {
 pub struct CugraphLouvainParams {
     /// Maximum hierarchy depth / iteration count. Must be >= 1.
     pub max_level: u32,
-    /// Convergence threshold for modularity gain at each level. Must be >= 0.
-    pub threshold: f64,
+    /// Convergence tolerance for modularity gain at each level. Must be >= 0.
+    pub tolerance: f64,
     /// Resolution parameter in the modularity formula. Must be > 0.
     pub resolution: f64,
 }
 
 impl Default for CugraphLouvainParams {
     fn default() -> Self {
-        Self { max_level: 100, threshold: 1.0e-7, resolution: 1.0 }
+        Self { max_level: 100, tolerance: 1.0e-7, resolution: 1.0 }
     }
 }
 
@@ -1076,15 +1108,17 @@ impl Default for CugraphLouvainParams {
 /// Convergence settings for eigenvector centrality.
 pub struct CugraphEigenvectorCentralityParams {
     /// Positive convergence tolerance; defaults to `1e-6`.
-    pub epsilon: f64,
+    pub tolerance: f64,
     /// Positive iteration limit; defaults to `200`.
     pub max_iterations: u32,
+    /// Whether a run that does not converge fails the query; defaults to `true`.
+    pub fail_on_nonconvergence: bool,
 }
 
 impl Default for CugraphEigenvectorCentralityParams {
     fn default() -> Self {
         // Mirrors `query_planning::plan::GraphEigenvectorCentralityParams::default`.
-        Self { epsilon: 1.0e-6, max_iterations: 200 }
+        Self { tolerance: 1.0e-6, max_iterations: 200, fail_on_nonconvergence: true }
     }
 }
 
@@ -1096,15 +1130,17 @@ pub struct CugraphKatzCentralityParams {
     /// Positive bias added to each vertex score; defaults to `1.0`.
     pub beta: f64,
     /// Positive convergence tolerance; defaults to `1e-6`.
-    pub epsilon: f64,
+    pub tolerance: f64,
     /// Positive iteration limit; defaults to `1000`.
     pub max_iterations: u32,
+    /// Whether a run that does not converge fails the query; defaults to `true`.
+    pub fail_on_nonconvergence: bool,
 }
 
 impl Default for CugraphKatzCentralityParams {
     fn default() -> Self {
         // Mirrors `query_planning::plan::GraphKatzCentralityParams::default`.
-        Self { alpha: 0.01, beta: 1.0, epsilon: 1.0e-6, max_iterations: 1000 }
+        Self { alpha: 0.01, beta: 1.0, tolerance: 1.0e-6, max_iterations: 1000, fail_on_nonconvergence: true }
     }
 }
 
@@ -1112,9 +1148,11 @@ impl Default for CugraphKatzCentralityParams {
 /// Convergence and output normalization for hub and authority scores.
 pub struct CugraphHitsParams {
     /// Positive convergence tolerance; defaults to `1e-5`.
-    pub epsilon: f64,
+    pub tolerance: f64,
     /// Positive iteration limit; defaults to `100`.
     pub max_iterations: u32,
+    /// Whether a run that does not converge fails the query; defaults to `true`.
+    pub fail_on_nonconvergence: bool,
     /// Whether hub and authority scores are normalized; defaults to `false`.
     pub normalize: bool,
 }
@@ -1122,7 +1160,7 @@ pub struct CugraphHitsParams {
 impl Default for CugraphHitsParams {
     fn default() -> Self {
         // Mirrors `query_planning::plan::GraphHitsParams::default`.
-        Self { epsilon: 1.0e-5, max_iterations: 100, normalize: false }
+        Self { tolerance: 1.0e-5, max_iterations: 100, fail_on_nonconvergence: true, normalize: false }
     }
 }
 
@@ -1336,8 +1374,8 @@ pub struct CugraphEcgParams {
     pub ensemble_size: u32,
     /// Maximum hierarchy depth for final Louvain. Must be >= 1.
     pub max_level: u32,
-    /// Convergence threshold for final Louvain. Must be in (0, 1].
-    pub threshold: f64,
+    /// Convergence tolerance for final Louvain. Must be in (0, 1].
+    pub tolerance: f64,
     /// Resolution parameter in the modularity formula. Must be in (0, 1].
     pub resolution: f64,
     /// RNG seed for the random initial community labels of each Louvain pass.
@@ -1348,7 +1386,7 @@ pub struct CugraphEcgParams {
 impl Default for CugraphEcgParams {
     fn default() -> Self {
         // Matches query_planning::plan::GraphEcgParams::default().
-        Self { min_weight: 0.001, ensemble_size: 10, max_level: 100, threshold: 1.0e-7, resolution: 1.0, seed: 0 }
+        Self { min_weight: 0.001, ensemble_size: 10, max_level: 100, tolerance: 1.0e-7, resolution: 1.0, seed: 0 }
     }
 }
 
@@ -1362,7 +1400,7 @@ pub struct CugraphSpectralClusteringParams {
     /// eigenvector would give k-means a constant embedding.
     pub n_eigenvectors: u32,
     /// Eigenvalue-solver tolerance. Must be in `[0, 1)`.
-    pub evs_tolerance: f64,
+    pub tolerance: f64,
     /// RNG seed. Default 0.
     ///
     /// The seed only fixes the random initialization (Lanczos start vector
@@ -1376,7 +1414,7 @@ pub struct CugraphSpectralClusteringParams {
 impl Default for CugraphSpectralClusteringParams {
     fn default() -> Self {
         // Matches query_planning::plan::GraphSpectralClusteringParams::default().
-        Self { n_clusters: 2, n_eigenvectors: 2, evs_tolerance: 0.01, seed: 0 }
+        Self { n_clusters: 2, n_eigenvectors: 2, tolerance: 0.01, seed: 0 }
     }
 }
 
@@ -1384,7 +1422,7 @@ impl Default for CugraphSpectralClusteringParams {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CugraphForceAtlas2Params {
     /// Maximum number of iterations. Must be in `[1, i32::MAX]`.
-    pub max_iter: u32,
+    pub max_iterations: u32,
     /// Distribute attraction along outbound edges.
     pub outbound_attraction_distribution: bool,
     /// Use the lin-log attraction model.
@@ -1467,7 +1505,7 @@ impl Default for CugraphForceAtlas2Params {
     fn default() -> Self {
         // Matches query_planning::plan::GraphForceAtlas2Params::default().
         Self {
-            max_iter: 500,
+            max_iterations: 500,
             outbound_attraction_distribution: false,
             lin_log_mode: false,
             prevent_overlapping: false,

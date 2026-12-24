@@ -859,11 +859,9 @@ fn ecg_resolution(spec: &ParitySpec) -> Result<f64, String> {
     Ok(resolution)
 }
 
-/// Mirror the undirected Python-compatible edge normalization used by the
-/// partition-quality comparators: add reverse arcs, then retain the minimum
-/// finite weight for every directed `(src, dst)` pair. The committed karate
-/// fixture is already symmetric, but doing this explicitly keeps the metric
-/// coupled to execution semantics.
+/// The undirected edge set the partition-quality comparators measure: both
+/// directions of every edge, each with the weight of the last input row of its
+/// pair.
 fn python_undirected_edges(context: &str, edges: &[ParityEdge]) -> Result<Vec<ParityEdge>, String> {
     let mut normalized = BTreeMap::<(i64, i64), f64>::new();
     for edge in edges {
@@ -874,10 +872,7 @@ fn python_undirected_edges(context: &str, edges: &[ParityEdge]) -> Result<Vec<Pa
             ));
         }
         for (source, destination) in [(edge.source, edge.destination), (edge.destination, edge.source)] {
-            normalized
-                .entry((source, destination))
-                .and_modify(|weight| *weight = weight.min(edge.weight))
-                .or_insert(edge.weight);
+            normalized.insert((source, destination), edge.weight);
         }
     }
     Ok(normalized

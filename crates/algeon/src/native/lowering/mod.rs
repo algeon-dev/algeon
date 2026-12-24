@@ -190,6 +190,21 @@ fn lower_literal_source_input(
             let row = NativeLiteralBatchSource::placeholder_row();
             (row.schema, row.batches, None)
         },
+        super::normalize::NormalizedNativeLiteralSource::ListLiteralRow(projection) => {
+            let schema = projection.schema();
+            let columns = projection
+                .expr()
+                .iter()
+                .map(|output| {
+                    let value = super::normalize::literal_row_value(output.expr.as_ref())
+                        .ok_or(CapabilityReason::UnsupportedExpression)?;
+                    value.to_array().map_err(|_error| CapabilityReason::UnsupportedType)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let row = RecordBatch::try_new(Arc::clone(&schema), columns)
+                .map_err(|_error| CapabilityReason::UnsupportedType)?;
+            (schema, vec![row], None)
+        },
         super::normalize::NormalizedNativeLiteralSource::Empty(empty) => {
             let schema = empty.schema();
             let literal = NativeLiteralBatchSource::empty(Arc::clone(&schema));

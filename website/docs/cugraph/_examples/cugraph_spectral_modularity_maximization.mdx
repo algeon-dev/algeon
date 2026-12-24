@@ -21,7 +21,7 @@ WITH labeled AS (
   SELECT s.community AS cluster, p.primary_fos
   FROM cugraph_spectral_modularity_maximization(
     edges => (SELECT src, dst FROM kcore30_edges), n_clusters => 6,
-    n_eigenvectors => 6, evs_tolerance => 0.00001) s
+    n_eigenvectors => 6, tolerance => 0.00001) s
   JOIN papers p ON p.paper_id = s.vertex),
 counts AS (
   SELECT cluster, primary_fos, COUNT(*) AS n FROM labeled GROUP BY 1, 2),

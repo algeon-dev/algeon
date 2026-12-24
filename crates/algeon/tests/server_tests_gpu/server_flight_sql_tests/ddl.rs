@@ -612,7 +612,13 @@ async fn refused_client_ddl_leaves_the_catalog_as_the_operator_registered_it() {
     let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
     let mut client = connect_with_retry(addr).await;
 
-    for ddl in ["DROP VIEW edge_view", "CREATE VIEW added AS SELECT 1 AS x", "CREATE SCHEMA added"] {
+    for ddl in [
+        "DROP VIEW edge_view",
+        "CREATE VIEW added AS SELECT 1 AS x",
+        "CREATE SCHEMA added",
+        "EXPLAIN DROP VIEW edge_view",
+        "EXPLAIN ANALYZE CREATE VIEW added AS SELECT 1 AS x",
+    ] {
         let failures = [
             client.execute(ddl.to_string(), None).await.map(drop),
             client.execute_update(ddl.to_string(), None).await.map(drop),

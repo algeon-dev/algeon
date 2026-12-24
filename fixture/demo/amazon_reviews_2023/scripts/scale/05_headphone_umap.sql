@@ -7,7 +7,7 @@ FROM cuml_umap(
     JOIN semantic_reviews_text r ON r.id = v.id
     WHERE r.category_l3 = 'Headphones & Earbuds' AND v.sample_rank < 100000
     ORDER BY v.id),
-  n_components => 2, n_neighbors => 30, min_dist => 0.1, random_state => 42) u
+  n_components => 2, n_neighbors => 30, min_dist => 0.1, seed => 42) u
 JOIN semantic_reviews_text r ON r.id = u.id
 JOIN products p ON p.product_id = r.product_id
 ORDER BY u.id;

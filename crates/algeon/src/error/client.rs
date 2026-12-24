@@ -234,13 +234,23 @@ pub(crate) fn datafusion_error_variant(error: &DataFusionError) -> &'static str 
 fn client_status_message(error: &Error, internal_message: &str) -> String {
     match error.code() {
         // The native layer supplies `remedy` with the parameters to change for the algorithm.
-        ErrorCode::AlgorithmDidNotConverge => format!(
-            "{} did not converge after {} iterations (max_iterations={}, epsilon={})",
-            error.fact_value("algorithm").unwrap_or("native algorithm"),
-            error.fact_value("iterations").unwrap_or("unknown"),
-            error.fact_value("max_iterations").unwrap_or("unknown"),
-            error.fact_value("epsilon").unwrap_or("unknown"),
-        ),
+        // Only a solver with one tolerance reports it. An error of a statement with bound values
+        // has none of these counts and options.
+        ErrorCode::AlgorithmDidNotConverge => {
+            let mut message =
+                format!("{} did not converge", error.fact_value("algorithm").unwrap_or("the native algorithm"));
+            if let Some(iterations) = error.fact_value("iterations") {
+                message.push_str(&format!(" after {iterations} iterations"));
+            }
+            let options = ["max_iterations", "tolerance"]
+                .into_iter()
+                .filter_map(|option| error.fact_value(option).map(|value| format!("{option}={value}")))
+                .collect::<Vec<_>>();
+            if !options.is_empty() {
+                message.push_str(&format!(" ({})", options.join(", ")));
+            }
+            message
+        },
         ErrorCode::SqlParse | ErrorCode::FieldNotFound | ErrorCode::ObjectNotFound | ErrorCode::DataFusionPlanning => {
             error.message().to_string()
         },
@@ -420,6 +430,11 @@ fn client_schema_detail_message(detail: &ClientDetail, client_message: &str) -> 
         },
         ClientDetail::Field { name } => format!("{client_message} (field '{name}')"),
         ClientDetail::Column { name } => format!("{client_message} (column '{name}')"),
+        ClientDetail::FeatureNames { missing, extra } => {
+            let missing = (!missing.is_empty()).then(|| format!("missing from the input: {missing}"));
+            let extra = (!extra.is_empty()).then(|| format!("not in the model: {extra}"));
+            format!("{client_message} ({})", [missing, extra].into_iter().flatten().collect::<Vec<_>>().join("; "))
+        },
         ClientDetail::OrderingKey { name } => format!("{client_message} (ORDER BY key '{name}')"),
         ClientDetail::BlockingSubject { text } => format!("GPU execution does not support {text}"),
         ClientDetail::DataFusionText { text } => text.clone(),

@@ -120,7 +120,7 @@ fn canonical_registry_drives_names_relations_and_json_schemas() {
     }
     assert_eq!(
         CuvsOperation::IvfPq.descriptor().element_support(VectorElementType::Int8).unwrap().metrics,
-        ["l2_expanded", "l2_sqrt_expanded", "inner_product"]
+        ["sqeuclidean", "euclidean", "inner_product"]
     );
 
     let knn = cuvs_options_json_schema(CuvsOperation::BruteForceKnn);
@@ -129,7 +129,7 @@ fn canonical_registry_drives_names_relations_and_json_schemas() {
     assert_eq!(knn["properties"]["k"]["minimum"], 1);
     assert_eq!(
         knn["properties"]["metric"]["enum"],
-        serde_json::json!(["l2_expanded", "l2_sqrt_expanded", "cosine", "inner_product"])
+        serde_json::json!(["sqeuclidean", "euclidean", "cosine", "inner_product"])
     );
     assert_eq!(
         RELATION_ID_TYPES,
@@ -143,10 +143,10 @@ fn canonical_registry_drives_names_relations_and_json_schemas() {
     );
 
     let ivf = cuvs_options_json_schema(CuvsOperation::IvfFlat);
-    assert_eq!(ivf["required"], serde_json::json!(["dataset", "queries", "k", "n_lists"]));
-    assert_eq!(ivf["properties"]["metric"]["default"], "l2_expanded");
+    assert_eq!(ivf["required"], serde_json::json!(["dataset", "queries", "k", "metric", "n_lists"]));
+    assert!(ivf["properties"]["metric"].get("default").is_none());
     assert_eq!(ivf["properties"]["n_lists"]["minimum"], 1);
-    assert_eq!(ivf["properties"]["n_probes"]["default"], 20);
+    assert!(ivf["properties"]["n_probes"].get("default").is_none(), "the default depends on n_lists");
     assert_eq!(ivf["properties"]["kmeans_n_iters"]["default"], 20);
     assert_eq!(ivf["properties"]["kmeans_trainset_fraction"]["exclusiveMinimum"], 0);
     assert_eq!(ivf["properties"]["kmeans_trainset_fraction"]["maximum"], 1);
@@ -157,7 +157,7 @@ fn canonical_registry_drives_names_relations_and_json_schemas() {
     assert_eq!(pq["required"], ivf["required"]);
     assert_eq!(
         pq["properties"]["metric"]["enum"],
-        serde_json::json!(["l2_expanded", "l2_sqrt_expanded", "cosine", "inner_product"])
+        serde_json::json!(["sqeuclidean", "euclidean", "cosine", "inner_product"])
     );
     assert_eq!(pq["properties"]["pq_dim"]["minimum"], 0);
     assert_eq!(pq["properties"]["pq_dim"]["default"], 0);
@@ -168,15 +168,14 @@ fn canonical_registry_drives_names_relations_and_json_schemas() {
     assert_eq!(pq["properties"]["codebook_kind"]["default"], "per_subspace");
 
     let cagra = cuvs_options_json_schema(CuvsOperation::Cagra);
-    assert_eq!(cagra["required"], serde_json::json!(["dataset", "queries", "k"]));
-    assert_eq!(cagra["properties"]["metric"]["default"], "l2_expanded");
+    assert_eq!(cagra["required"], serde_json::json!(["dataset", "queries", "k", "metric"]));
     assert_eq!(cagra["properties"]["build_algo"]["enum"], serde_json::json!(["ivf_pq", "nn_descent"]));
     assert_eq!(cagra["properties"]["itopk_size"]["default"], 64);
-    assert_eq!(cagra["properties"]["metric"]["enum"], serde_json::json!(["l2_expanded", "inner_product", "cosine"]));
+    assert_eq!(cagra["properties"]["metric"]["enum"], serde_json::json!(["sqeuclidean", "inner_product", "cosine"]));
 
     let pca = cuvs_options_json_schema(CuvsOperation::Pca);
     assert_eq!(pca["properties"]["solver"]["default"], "cov_eig_dq");
-    assert_eq!(pca["properties"]["n_iterations"]["default"], 15);
+    assert_eq!(pca["properties"]["max_iterations"]["default"], 15);
     assert_eq!(pca["properties"]["flip_signs_based_on_u"]["default"], false);
     for operation in CuvsOperation::all() {
         assert_eq!(
@@ -439,7 +438,7 @@ async fn nullable_typed_relations_plan_with_the_canonical_non_null_output_schema
             &ctx,
             &format!(
                 "SELECT * FROM {CUVS_KMEANS_FUNCTION}(\
-                     input => (SELECT {projection} FROM {table}), n_clusters => 1)"
+                     input => (SELECT {projection} FROM {table}), n_clusters => 1, metric => 'sqeuclidean')"
             ),
         )
         .await;
@@ -452,7 +451,7 @@ async fn nullable_typed_relations_plan_with_the_canonical_non_null_output_schema
                 "SELECT * FROM {CUVS_BRUTE_FORCE_KNN_FUNCTION}(\
                      dataset => (SELECT {projection} FROM {table}), \
                      queries => (SELECT {projection} FROM {table}), \
-                     k => 1, metric => 'l2_expanded')"
+                     k => 1, metric => 'sqeuclidean')"
             ),
         )
         .await;
@@ -496,7 +495,7 @@ async fn sql_output_schemas_equal_canonical_native_output_schemas() {
     let pairwise_f64 = logical_plan(&ctx, &format!(
         "SELECT * FROM {CUVS_PAIRWISE_DISTANCE_FUNCTION}(\
          x => (SELECT item_id AS id, CAST(d0 AS DOUBLE) AS d0, CAST(d1 AS DOUBLE) AS d1 FROM dataset_vectors), \
-         y => (SELECT query_id AS id, CAST(d0 AS DOUBLE) AS d0, CAST(d1 AS DOUBLE) AS d1 FROM query_vectors), metric => 'l2_expanded')"
+         y => (SELECT query_id AS id, CAST(d0 AS DOUBLE) AS d0, CAST(d1 AS DOUBLE) AS d1 FROM query_vectors), metric => 'sqeuclidean')"
     )).await;
     let pairwise_f64 = find_cuvs_node(&pairwise_f64).unwrap();
     let expected_f64 = vector_pairwise_distance_output_schema(DataType::Int64, DataType::Utf8, DataType::Float64);
@@ -520,7 +519,7 @@ async fn sql_output_schemas_equal_canonical_native_output_schemas() {
         &format!(
             "SELECT * FROM {CUVS_KMEANS_FUNCTION}(\
                  input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
-                 n_clusters => 1)"
+                 n_clusters => 1, metric => 'sqeuclidean')"
         ),
     )
     .await;
@@ -623,7 +622,7 @@ async fn root_relation_binding_validation_delegates_to_canonical_registry() {
     let sql = format!(
         "SELECT * FROM {CUVS_KMEANS_FUNCTION}(\
              input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
-             n_clusters => 1)"
+             n_clusters => 1, metric => 'sqeuclidean')"
     );
     let plan = logical_plan(&ctx, &sql).await;
     let node = find_cuvs_node(&plan).expect("cuVS logical extension");
@@ -639,7 +638,7 @@ async fn cagra_sql_binds_relations_and_canonical_search_options() {
         "SELECT * FROM {CUVS_CAGRA_FUNCTION}(\
              dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
              queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-             k => 1, metric => 'l2_expanded', \
+             k => 1, metric => 'sqeuclidean', \
              graph_degree => 2, intermediate_graph_degree => 3, itopk_size => 16)"
     );
     let plan = logical_plan(&ctx, &sql).await;
@@ -748,7 +747,7 @@ async fn cte_relations_are_preserved_as_two_logical_children() {
 async fn cte_references_share_one_invocation_and_separate_call_sites_do_not() {
     let ctx = cuvs_context();
     let kmeans = format!(
-        "{CUVS_KMEANS_FUNCTION}(input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), n_clusters => 1)"
+        "{CUVS_KMEANS_FUNCTION}(input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), n_clusters => 1, metric => 'sqeuclidean')"
     );
     let shared = gpu_result_inputs(
         &ctx,
@@ -813,7 +812,9 @@ async fn direct_join_filter_projection_subqueries_remain_real_children() {
 #[tokio::test]
 async fn bare_identifier_is_omitted_from_async_table_reference_preload() {
     let ctx = cuvs_context();
-    let sql = format!("SELECT * FROM {CUVS_KMEANS_FUNCTION}(input => dataset_vectors, n_clusters => 1)");
+    let sql = format!(
+        "SELECT * FROM {CUVS_KMEANS_FUNCTION}(input => dataset_vectors, n_clusters => 1, metric => 'sqeuclidean')"
+    );
     let statement = ctx.state().sql_to_statement(&sql, &Dialect::Generic).unwrap();
     let preloaded = ctx
         .state()
@@ -836,16 +837,16 @@ async fn operation_output_schemas_and_defaulted_options_are_stable() {
         &format!(
             "SELECT * FROM {CUVS_KMEANS_FUNCTION}(\
                  input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
-                 n_clusters => 1)"
+                 n_clusters => 1, metric => 'sqeuclidean')"
         ),
     )
     .await;
     let kmeans = find_cuvs_node(&kmeans).unwrap();
     assert_schema(kmeans.schema(), &["row_ordinal", "id", "cluster_id"]);
     let normalized: serde_json::Value = serde_json::from_str(kmeans.validated_options().canonical_json()).unwrap();
-    assert_eq!(normalized["metric"], "l2_expanded");
-    assert_eq!(normalized["max_iter"], 100);
-    assert_eq!(normalized["tol"], 0.0001);
+    assert_eq!(normalized["metric"], "sqeuclidean");
+    assert_eq!(normalized["max_iterations"], 100);
+    assert_eq!(normalized["tolerance"], 0.0001);
     assert_eq!(normalized["n_init"], 1);
     assert_eq!(normalized["init"], "kmeans++");
 
@@ -863,26 +864,50 @@ async fn operation_output_schemas_and_defaulted_options_are_stable() {
     let normalized: serde_json::Value = serde_json::from_str(pca.validated_options().canonical_json()).unwrap();
     assert_eq!(normalized["whiten"], false);
     assert_eq!(normalized["solver"], "cov_eig_dq");
-    assert_eq!(normalized["n_iterations"], 15);
+    assert_eq!(normalized["max_iterations"], 15);
 
-    for (function, index_options) in [
-        (CUVS_IVF_FLAT_FUNCTION, ", n_lists => 1, n_probes => 1"),
-        (CUVS_IVF_PQ_FUNCTION, ", n_lists => 1, n_probes => 1"),
-        (CUVS_CAGRA_FUNCTION, ""),
-    ] {
+    for (function, n_lists, n_probes) in [(CUVS_IVF_FLAT_FUNCTION, 8, 8), (CUVS_IVF_PQ_FUNCTION, 64, 20)] {
         let ann = logical_plan(
             &ctx,
             &format!(
                 "SELECT * FROM {function}(\
                      dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
                      queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
-                     k => 1{index_options})"
+                     k => 1, metric => 'sqeuclidean', n_lists => {n_lists})"
             ),
         )
         .await;
         let ann = find_cuvs_node(&ann).unwrap();
         let normalized: serde_json::Value = serde_json::from_str(ann.validated_options().canonical_json()).unwrap();
-        assert_eq!(normalized["metric"], "l2_expanded", "{function} uses the native default metric");
+        assert_eq!(normalized["n_probes"], n_probes, "{function} with {n_lists} lists");
+    }
+}
+
+/// The planner knows the row count of a `VALUES` dataset, so this covers the
+/// planning check that execution repeats for a computed dataset.
+#[tokio::test]
+async fn knn_plans_with_k_above_a_known_dataset_row_count() {
+    let ctx = cuvs_context();
+    let call = |dataset: &str, function: &str, options: &str| {
+        format!(
+            "SELECT * FROM {function}(\
+                 dataset => ({dataset}), queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), \
+                 k => 10, metric => 'sqeuclidean'{options})"
+        )
+    };
+    let three_rows = "SELECT id, CAST(a AS FLOAT) AS a, CAST(b AS FLOAT) AS b \
+                      FROM (VALUES (1, 0.0, 0.0), (2, 1.0, 0.0), (3, 0.0, 1.0)) AS v(id, a, b)";
+    for (function, options) in [
+        (CUVS_BRUTE_FORCE_KNN_FUNCTION, ""),
+        (CUVS_IVF_FLAT_FUNCTION, ", n_lists => 1"),
+        (CUVS_IVF_PQ_FUNCTION, ", n_lists => 1"),
+        (CUVS_CAGRA_FUNCTION, ", graph_degree => 1, intermediate_graph_degree => 2"),
+    ] {
+        logical_plan(&ctx, &call(three_rows, function, options)).await;
+        let empty = format!("{three_rows} LIMIT 0");
+        let error = ctx.state().create_logical_plan(&call(&empty, function, options)).await.expect_err(function);
+        let typed = error.find_algeon_error().expect("structured empty dataset error");
+        assert_eq!(typed.facts().get("reason"), Some("empty_dataset"), "{function}");
     }
 }
 
@@ -1031,7 +1056,9 @@ async fn unified_gpu_metadata_reports_cuvs_unavailability_before_relation_valida
 async fn relation_arguments_require_parenthesized_subqueries() {
     let ctx = cuvs_context();
     for relation_argument in ["dataset_vectors", "'dataset_vectors'"] {
-        let sql = format!("SELECT * FROM {CUVS_KMEANS_FUNCTION}(input => {relation_argument}, n_clusters => 1)");
+        let sql = format!(
+            "SELECT * FROM {CUVS_KMEANS_FUNCTION}(input => {relation_argument}, n_clusters => 1, metric => 'sqeuclidean')"
+        );
         let error = ctx.state().create_logical_plan(&sql).await.expect_err(&sql);
         let typed = error.find_algeon_error().unwrap_or_else(|| panic!("missing typed error for {sql}: {error:?}"));
         assert_eq!(typed.code(), ErrorCode::InvalidRequest, "{sql}");
@@ -1044,11 +1071,11 @@ async fn named_binder_is_order_independent_and_rejects_duplicate_missing_and_pos
     let ctx = cuvs_context();
     let canonical = format!(
         "SELECT * FROM {CUVS_KMEANS_FUNCTION}(\
-             input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), n_clusters => 1, max_iter => 5)"
+             input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), n_clusters => 1, metric => 'sqeuclidean', max_iterations => 5)"
     );
     let reordered = format!(
         "SELECT * FROM {CUVS_KMEANS_FUNCTION}(\
-             max_iter => 5, n_clusters => 1, input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors))"
+             max_iterations => 5, n_clusters => 1, metric => 'sqeuclidean', input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors))"
     );
     let canonical = ctx.state().create_logical_plan(&canonical).await.unwrap();
     let reordered = ctx.state().create_logical_plan(&reordered).await.unwrap();
@@ -1058,7 +1085,7 @@ async fn named_binder_is_order_independent_and_rejects_duplicate_missing_and_pos
         (
             format!(
                 "SELECT * FROM {CUVS_KMEANS_FUNCTION}(\
-                     input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), n_clusters => 1, n_clusters => 2)"
+                     input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), n_clusters => 1, metric => 'sqeuclidean', n_clusters => 2)"
             ),
             "duplicate_argument",
         ),
@@ -1086,7 +1113,7 @@ async fn unified_gpu_validation_details_locate_the_failing_argument_or_field() {
     let ctx = cuvs_context();
     let cases = [
         (
-            r#"{"relations":{"input":{"table":"canonical_vectors"}},"options":{"n_clusters":0}}"#,
+            r#"{"relations":{"input":{"table":"canonical_vectors"}},"options":{"n_clusters":0,"metric":"sqeuclidean"}}"#,
             "missing_or_invalid_option",
             serde_json::json!({"path": "options.n_clusters", "argument": "n_clusters"}),
         ),
@@ -1096,12 +1123,12 @@ async fn unified_gpu_validation_details_locate_the_failing_argument_or_field() {
             serde_json::json!({"path": "options.n_clusters", "argument": "n_clusters"}),
         ),
         (
-            r#"{"relations":{"input":{"table":"dataset_vectors"}},"options":{"n_clusters":1}}"#,
+            r#"{"relations":{"input":{"table":"dataset_vectors"}},"options":{"n_clusters":1,"metric":"sqeuclidean"}}"#,
             "column_not_found",
             serde_json::json!({"path": "relations.input.fields.id", "relation_role": "input", "field": "id"}),
         ),
         (
-            r#"{"relations":{"input":{"table":"missing_vectors"}},"options":{"n_clusters":1}}"#,
+            r#"{"relations":{"input":{"table":"missing_vectors"}},"options":{"n_clusters":1,"metric":"sqeuclidean"}}"#,
             "table_not_found",
             serde_json::json!({"path": "relations.input", "relation_role": "input"}),
         ),
@@ -1155,7 +1182,7 @@ async fn local_validation_rejects_schema_dimension_option_and_empty_input_contra
             format!(
                 "SELECT * FROM {CUVS_PAIRWISE_DISTANCE_FUNCTION}(\
                      x => (SELECT item_id AS id, CAST(d0 AS DOUBLE) AS d0, d1 FROM dataset_vectors), \
-                     y => (SELECT query_id AS id, d0, d1 FROM query_vectors), metric => 'l2_expanded')"
+                     y => (SELECT query_id AS id, d0, d1 FROM query_vectors), metric => 'sqeuclidean')"
             ),
             ErrorCode::InvalidRequest,
             Some("vector_element_type_mismatch"),
@@ -1164,7 +1191,7 @@ async fn local_validation_rejects_schema_dimension_option_and_empty_input_contra
             format!(
                 "SELECT * FROM {CUVS_PAIRWISE_DISTANCE_FUNCTION}(\
                      x => (SELECT item_id AS id, CAST(d0 AS DOUBLE) AS d0, CAST(d1 AS DOUBLE) AS d1 FROM dataset_vectors), \
-                     y => (SELECT query_id AS id, d0, d1 FROM query_vectors), metric => 'l2_expanded')"
+                     y => (SELECT query_id AS id, d0, d1 FROM query_vectors), metric => 'sqeuclidean')"
             ),
             ErrorCode::InvalidRequest,
             Some("vector_element_type_mismatch"),
@@ -1183,7 +1210,7 @@ async fn local_validation_rejects_schema_dimension_option_and_empty_input_contra
             format!(
                 "SELECT * FROM {CUVS_KMEANS_FUNCTION}(\
                      input => (SELECT item_id AS item, d0, d1 FROM dataset_vectors), \
-                     n_clusters => 1)"
+                     n_clusters => 1, metric => 'sqeuclidean')"
             ),
             ErrorCode::FieldNotFound,
             None,
@@ -1192,7 +1219,7 @@ async fn local_validation_rejects_schema_dimension_option_and_empty_input_contra
             format!(
                 "SELECT * FROM {CUVS_KMEANS_FUNCTION}(\
                      input => (SELECT item_id AS id, d0, d1 FROM bad_id_vectors), \
-                     n_clusters => 1)"
+                     n_clusters => 1, metric => 'sqeuclidean')"
             ),
             ErrorCode::UnsupportedType,
             None,
@@ -1230,7 +1257,7 @@ async fn local_validation_rejects_schema_dimension_option_and_empty_input_contra
             format!(
                 "SELECT * FROM {CUVS_KMEANS_FUNCTION}(\
                      input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
-                     n_clusters => 1, unknown => true)"
+                     n_clusters => 1, metric => 'sqeuclidean', unknown => true)"
             ),
             ErrorCode::InvalidRequest,
             Some("unknown_argument"),
@@ -1240,7 +1267,7 @@ async fn local_validation_rejects_schema_dimension_option_and_empty_input_contra
                 "WITH empty_input AS (SELECT CAST(1 AS BIGINT) AS item_id, CAST(1 AS FLOAT) AS d0, CAST(2 AS FLOAT) AS d1 LIMIT 0) \
                  SELECT * FROM {CUVS_KMEANS_FUNCTION}(\
                      input => (SELECT item_id AS id, d0, d1 FROM empty_input), \
-                     n_clusters => 1)"
+                     n_clusters => 1, metric => 'sqeuclidean')"
             ),
             ErrorCode::InvalidRequest,
             Some("empty_input"),
@@ -1271,6 +1298,29 @@ async fn local_validation_rejects_schema_dimension_option_and_empty_input_contra
         if let Some(reason) = expected_reason {
             assert_eq!(typed.facts().get("reason"), Some(reason), "{sql}");
         }
+    }
+}
+
+#[tokio::test]
+async fn option_errors_list_the_accepted_values_and_omit_the_given_one() {
+    let ctx = cuvs_context();
+    for (options, expected) in [
+        (
+            "k => 1, metric => 'manhattan'",
+            "option 'metric' must be one of 'sqeuclidean', 'euclidean', 'cosine', 'inner_product'",
+        ),
+        ("k => 1", "required argument 'metric' is missing"),
+        ("k => -7, metric => 'cosine'", "option 'k' must be an integer"),
+    ] {
+        let sql = format!(
+            "SELECT * FROM {CUVS_BRUTE_FORCE_KNN_FUNCTION}(\
+                 dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), \
+                 queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), {options})"
+        );
+        let error = ctx.state().create_logical_plan(&sql).await.expect_err(&sql);
+        let message = error.find_algeon_error().expect("structured option error").message();
+        assert!(message.contains(expected), "{sql}: {message}");
+        assert!(!message.contains("manhattan") && !message.contains("-7"), "{sql}: {message}");
     }
 }
 
@@ -1449,22 +1499,25 @@ async fn execution_rejects_a_disabled_cuvs_feature_before_any_child_executes() {
         ),
         (
             CUVS_IVF_FLAT_FUNCTION,
-            "dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), k => 1, metric => 'l2_expanded', n_lists => 1, n_probes => 1",
+            "dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), k => 1, metric => 'sqeuclidean', n_lists => 1, n_probes => 1",
         ),
         (
             CUVS_IVF_PQ_FUNCTION,
-            "dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), k => 1, metric => 'l2_expanded', n_lists => 1, n_probes => 1, pq_dim => 2",
+            "dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), k => 1, metric => 'sqeuclidean', n_lists => 1, n_probes => 1, pq_dim => 2",
         ),
         (
             CUVS_CAGRA_FUNCTION,
-            "dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), k => 1, metric => 'l2_expanded', graph_degree => 2, intermediate_graph_degree => 3",
+            "dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), k => 1, metric => 'sqeuclidean', graph_degree => 2, intermediate_graph_degree => 3",
         ),
         (
             CUVS_PAIRWISE_DISTANCE_FUNCTION,
-            "x => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), y => (SELECT query_id AS id, d0, d1 FROM query_vectors), metric => 'l2_expanded'",
+            "x => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), y => (SELECT query_id AS id, d0, d1 FROM query_vectors), metric => 'sqeuclidean'",
         ),
         (CUVS_TOP_K_FUNCTION, "input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), k => 1, select => 'max'"),
-        (CUVS_KMEANS_FUNCTION, "input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), n_clusters => 1"),
+        (
+            CUVS_KMEANS_FUNCTION,
+            "input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), n_clusters => 1, metric => 'sqeuclidean'",
+        ),
         (CUVS_PCA_FUNCTION, "input => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), n_components => 1"),
     ] {
         let sql = format!("SELECT * FROM {function}({args})");
@@ -1747,7 +1800,10 @@ async fn unknown_gpu_function_names_report_the_closest_registered_name() {
     );
     for (sql, closest) in [
         ("SELECT * FROM cugraph_page_rank(edges => (SELECT src, dst FROM edges))", Some("cugraph_pagerank")),
-        ("SELECT * FROM cuvs_k_means(input => (SELECT id, d0, d1 FROM vectors), n_clusters => 1)", Some("cuvs_kmeans")),
+        (
+            "SELECT * FROM cuvs_k_means(input => (SELECT id, d0, d1 FROM vectors), n_clusters => 1, metric => 'sqeuclidean')",
+            Some("cuvs_kmeans"),
+        ),
         ("SELECT * FROM gpu_frobnicate(level => 1)", None),
     ] {
         let error = ctx.state().create_logical_plan(sql).await.expect_err(sql);
@@ -1778,7 +1834,9 @@ async fn list_vector_fields_bind_by_type_under_any_name() {
             Field::new("weight", DataType::Float64, false),
         ])),
     );
-    let call = |input: &str| format!("SELECT * FROM {CUVS_KMEANS_FUNCTION}(input => ({input}), n_clusters => 1)");
+    let call = |input: &str| {
+        format!("SELECT * FROM {CUVS_KMEANS_FUNCTION}(input => ({input}), n_clusters => 1, metric => 'sqeuclidean')")
+    };
     ctx.state()
         .create_logical_plan(&call("SELECT id, embedding FROM embeddings"))
         .await

@@ -136,24 +136,6 @@ impl DataFrameFilteredJoin {
         )
     }
 
-    /// Return the exact output row count for a left semi probe.
-    pub fn left_semi_probe_size<I, S>(&self, probe: &DataFrame, probe_on: I, ctx: Exec<'_>) -> Result<usize>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        self.probe_size_with_context(probe, probe_on, true, ctx, "dataframe::filtered_join::left_semi_probe_size")
-    }
-
-    /// Return the exact output row count for a left anti probe.
-    pub fn left_anti_probe_size<I, S>(&self, probe: &DataFrame, probe_on: I, ctx: Exec<'_>) -> Result<usize>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        self.probe_size_with_context(probe, probe_on, false, ctx, "dataframe::filtered_join::left_anti_probe_size")
-    }
-
     /// Probe this reusable build artifact with left semi semantics using an
     /// exact caller-supplied output row count.
     pub fn left_semi_probe_with_output_size<I, S>(
@@ -270,25 +252,5 @@ impl DataFrameFilteredJoin {
             self.join.begin_left_anti_probe_in(&probe_key_table, ctx)?
         };
         Ok(DataFrameFilteredJoinProbeState { state })
-    }
-
-    fn probe_size_with_context<I, S>(
-        &self,
-        probe: &DataFrame,
-        probe_on: I,
-        semi_join: bool,
-        ctx: Exec<'_>,
-        operation: &'static str,
-    ) -> Result<usize>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let probe_key_table = resolve_probe_key_table(probe, probe_on, self.build_keys.len(), operation)?;
-        if semi_join {
-            self.join.left_semi_join_size_in(&probe_key_table, ctx)
-        } else {
-            self.join.left_anti_join_size_in(&probe_key_table, ctx)
-        }
     }
 }

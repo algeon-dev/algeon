@@ -42,7 +42,7 @@ impl fmt::Display for GraphLayoutRequirement {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphForceAtlas2Params {
     /// Maximum number of iterations. Must be in `[1, i32::MAX]`.
-    pub max_iter: u32,
+    pub max_iterations: u32,
     /// Distribute attraction along outbound edges.
     pub outbound_attraction_distribution: bool,
     /// Use the lin-log attraction model.
@@ -153,7 +153,7 @@ impl Default for GraphForceAtlas2Params {
         // Matches cugraph::layout::ForceAtlas2Params::default(), plus a
         // fixed seed for the required cuGraph RNG state.
         Self {
-            max_iter: 500,
+            max_iterations: 500,
             outbound_attraction_distribution: false,
             lin_log_mode: false,
             prevent_overlapping: false,

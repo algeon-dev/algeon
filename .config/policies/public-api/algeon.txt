@@ -286,6 +286,12 @@ impl core::convert::From<algeon::cugraph_sql::CugraphBfsSourceVertex> for algeon
 pub fn algeon::cugraph_sql::CugraphVertexSelector::from(algeon::cugraph_sql::CugraphBfsSourceVertex) -> Self
 impl core::default::Default for algeon::cugraph_sql::CugraphBfsSourceVertex
 pub fn algeon::cugraph_sql::CugraphBfsSourceVertex::default() -> Self
+pub enum algeon::cugraph_sql::CugraphDuplicateEdges
+pub algeon::cugraph_sql::CugraphDuplicateEdges::Error
+pub algeon::cugraph_sql::CugraphDuplicateEdges::Last
+pub algeon::cugraph_sql::CugraphDuplicateEdges::Sum
+impl algeon::cugraph_sql::CugraphDuplicateEdges
+pub const fn algeon::cugraph_sql::CugraphDuplicateEdges::as_str(self) -> &'static str
 pub enum algeon::cugraph_sql::CugraphGraphConstructionPolicy
 pub algeon::cugraph_sql::CugraphGraphConstructionPolicy::PythonCugraph
 pub algeon::cugraph_sql::CugraphGraphConstructionPolicy::RawLibcugraph
@@ -363,7 +369,7 @@ pub algeon::cugraph_sql::CugraphEcgParams::max_level: u32
 pub algeon::cugraph_sql::CugraphEcgParams::min_weight: f64
 pub algeon::cugraph_sql::CugraphEcgParams::resolution: f64
 pub algeon::cugraph_sql::CugraphEcgParams::seed: u64
-pub algeon::cugraph_sql::CugraphEcgParams::threshold: f64
+pub algeon::cugraph_sql::CugraphEcgParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphEcgParams
 pub fn algeon::cugraph_sql::CugraphEcgParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphEdgeBetweennessCentralityParams
@@ -374,8 +380,9 @@ pub algeon::cugraph_sql::CugraphEdgeBetweennessCentralityParams::seeds: core::op
 impl core::default::Default for algeon::cugraph_sql::CugraphEdgeBetweennessCentralityParams
 pub fn algeon::cugraph_sql::CugraphEdgeBetweennessCentralityParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphEigenvectorCentralityParams
-pub algeon::cugraph_sql::CugraphEigenvectorCentralityParams::epsilon: f64
+pub algeon::cugraph_sql::CugraphEigenvectorCentralityParams::fail_on_nonconvergence: bool
 pub algeon::cugraph_sql::CugraphEigenvectorCentralityParams::max_iterations: u32
+pub algeon::cugraph_sql::CugraphEigenvectorCentralityParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphEigenvectorCentralityParams
 pub fn algeon::cugraph_sql::CugraphEigenvectorCentralityParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphForceAtlas2InitialPositionsTable
@@ -391,7 +398,7 @@ pub algeon::cugraph_sql::CugraphForceAtlas2Params::gravity: f64
 pub algeon::cugraph_sql::CugraphForceAtlas2Params::initial_positions: core::option::Option<algeon::cugraph_sql::CugraphForceAtlas2InitialPositionsTable>
 pub algeon::cugraph_sql::CugraphForceAtlas2Params::jitter_tolerance: f64
 pub algeon::cugraph_sql::CugraphForceAtlas2Params::lin_log_mode: bool
-pub algeon::cugraph_sql::CugraphForceAtlas2Params::max_iter: u32
+pub algeon::cugraph_sql::CugraphForceAtlas2Params::max_iterations: u32
 pub algeon::cugraph_sql::CugraphForceAtlas2Params::outbound_attraction_distribution: bool
 pub algeon::cugraph_sql::CugraphForceAtlas2Params::overlap_scaling_ratio: f64
 pub algeon::cugraph_sql::CugraphForceAtlas2Params::prevent_overlapping: bool
@@ -415,6 +422,7 @@ pub const fn algeon::cugraph_sql::CugraphGraphEdgePredicateTable::new(bool) -> S
 pub struct algeon::cugraph_sql::CugraphGraphOptions
 pub algeon::cugraph_sql::CugraphGraphOptions::construction_policy: algeon::cugraph_sql::CugraphGraphConstructionPolicy
 pub algeon::cugraph_sql::CugraphGraphOptions::directed: bool
+pub algeon::cugraph_sql::CugraphGraphOptions::duplicate_edges: core::option::Option<algeon::cugraph_sql::CugraphDuplicateEdges>
 pub algeon::cugraph_sql::CugraphGraphOptions::renumber: bool
 impl core::default::Default for algeon::cugraph_sql::CugraphGraphOptions
 pub fn algeon::cugraph_sql::CugraphGraphOptions::default() -> Self
@@ -422,9 +430,10 @@ pub struct algeon::cugraph_sql::CugraphGraphPredicateTable
 impl algeon::cugraph_sql::CugraphGraphPredicateTable
 pub const fn algeon::cugraph_sql::CugraphGraphPredicateTable::new() -> Self
 pub struct algeon::cugraph_sql::CugraphHitsParams
-pub algeon::cugraph_sql::CugraphHitsParams::epsilon: f64
+pub algeon::cugraph_sql::CugraphHitsParams::fail_on_nonconvergence: bool
 pub algeon::cugraph_sql::CugraphHitsParams::max_iterations: u32
 pub algeon::cugraph_sql::CugraphHitsParams::normalize: bool
+pub algeon::cugraph_sql::CugraphHitsParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphHitsParams
 pub fn algeon::cugraph_sql::CugraphHitsParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphInDegreesAllParams
@@ -436,8 +445,9 @@ pub fn algeon::cugraph_sql::CugraphKCoreParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphKatzCentralityParams
 pub algeon::cugraph_sql::CugraphKatzCentralityParams::alpha: f64
 pub algeon::cugraph_sql::CugraphKatzCentralityParams::beta: f64
-pub algeon::cugraph_sql::CugraphKatzCentralityParams::epsilon: f64
+pub algeon::cugraph_sql::CugraphKatzCentralityParams::fail_on_nonconvergence: bool
 pub algeon::cugraph_sql::CugraphKatzCentralityParams::max_iterations: u32
+pub algeon::cugraph_sql::CugraphKatzCentralityParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphKatzCentralityParams
 pub fn algeon::cugraph_sql::CugraphKatzCentralityParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphLeidenParams
@@ -449,7 +459,7 @@ pub fn algeon::cugraph_sql::CugraphLeidenParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphLouvainParams
 pub algeon::cugraph_sql::CugraphLouvainParams::max_level: u32
 pub algeon::cugraph_sql::CugraphLouvainParams::resolution: f64
-pub algeon::cugraph_sql::CugraphLouvainParams::threshold: f64
+pub algeon::cugraph_sql::CugraphLouvainParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphLouvainParams
 pub fn algeon::cugraph_sql::CugraphLouvainParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphMstParams
@@ -459,8 +469,9 @@ pub algeon::cugraph_sql::CugraphOperationDefinition::sql_function_name: &'static
 pub struct algeon::cugraph_sql::CugraphOutDegreesAllParams
 pub struct algeon::cugraph_sql::CugraphPageRankParams
 pub algeon::cugraph_sql::CugraphPageRankParams::alpha: f64
-pub algeon::cugraph_sql::CugraphPageRankParams::epsilon: f64
+pub algeon::cugraph_sql::CugraphPageRankParams::fail_on_nonconvergence: bool
 pub algeon::cugraph_sql::CugraphPageRankParams::max_iterations: u32
+pub algeon::cugraph_sql::CugraphPageRankParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphPageRankParams
 pub fn algeon::cugraph_sql::CugraphPageRankParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphPageRankPersonalizationTable
@@ -473,10 +484,10 @@ pub struct algeon::cugraph_sql::CugraphSccParams
 pub struct algeon::cugraph_sql::CugraphSimilarityParams
 pub algeon::cugraph_sql::CugraphSimilarityParams::vertex_pairs: algeon::cugraph_sql::CugraphVertexPairTable
 pub struct algeon::cugraph_sql::CugraphSpectralClusteringParams
-pub algeon::cugraph_sql::CugraphSpectralClusteringParams::evs_tolerance: f64
 pub algeon::cugraph_sql::CugraphSpectralClusteringParams::n_clusters: u32
 pub algeon::cugraph_sql::CugraphSpectralClusteringParams::n_eigenvectors: u32
 pub algeon::cugraph_sql::CugraphSpectralClusteringParams::seed: u64
+pub algeon::cugraph_sql::CugraphSpectralClusteringParams::tolerance: f64
 impl core::default::Default for algeon::cugraph_sql::CugraphSpectralClusteringParams
 pub fn algeon::cugraph_sql::CugraphSpectralClusteringParams::default() -> Self
 pub struct algeon::cugraph_sql::CugraphSqlConfig
@@ -707,6 +718,9 @@ pub algeon::error::ClientDetail::Column
 pub algeon::error::ClientDetail::Column::name: alloc::string::String
 pub algeon::error::ClientDetail::DataFusionText
 pub algeon::error::ClientDetail::DataFusionText::text: alloc::string::String
+pub algeon::error::ClientDetail::FeatureNames
+pub algeon::error::ClientDetail::FeatureNames::extra: alloc::string::String
+pub algeon::error::ClientDetail::FeatureNames::missing: alloc::string::String
 pub algeon::error::ClientDetail::Field
 pub algeon::error::ClientDetail::Field::name: alloc::string::String
 pub algeon::error::ClientDetail::OrderingKey

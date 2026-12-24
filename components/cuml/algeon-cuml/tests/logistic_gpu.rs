@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use cudf::{DenseMatrixLayout, Runtime, RuntimeBuilder, Series, TypeId, testing::device_copy};
-use cuml::{CumlResources, DeviceMatrix, ErrorCode, LogisticRegressionModel, LogisticRegressionParams, MatrixLayout};
+use cuml::{
+    CumlResources, DeviceMatrix, ErrorCode, LogisticRegressionFit, LogisticRegressionModel, LogisticRegressionParams,
+    LogisticRegressionStop, MatrixLayout,
+};
 
 fn coefficients(runtime: &Runtime, model: &LogisticRegressionModel) -> Vec<f32> {
     let buffer = model.coefficients();
@@ -28,7 +31,7 @@ fn logistic_regression_adopts_labels_from_another_runtime() {
     let local = runtime.series(&values).expect("local labels");
     let foreign = other_runtime.series(&values).expect("foreign labels");
     assert_ne!(local.placement().stream_debug, foreign.placement().stream_debug);
-    let params = LogisticRegressionParams { max_iter: 200, ..Default::default() };
+    let params = LogisticRegressionParams { max_iterations: 200, ..Default::default() };
     let copies_before = device_copy::device_to_device_copy_count_for_test();
     let (baseline, _) = LogisticRegressionModel::fit(&resources, &input, &local, params).expect("baseline fit");
     assert_eq!(device_copy::device_to_device_copy_count_for_test() - copies_before, 0);
@@ -64,7 +67,7 @@ fn logistic_regression_fit_and_predict_binary_and_multiclass() {
         &resources,
         &input,
         &binary,
-        LogisticRegressionParams { max_iter: 200, ..Default::default() },
+        LogisticRegressionParams { max_iterations: 200, ..Default::default() },
     )
     .expect("binary logistic fit");
     assert_eq!(model.n_classes(), 2);
@@ -83,7 +86,7 @@ fn logistic_regression_fit_and_predict_binary_and_multiclass() {
         &resources,
         &input,
         &multi,
-        LogisticRegressionParams { max_iter: 200, ..Default::default() },
+        LogisticRegressionParams { max_iterations: 200, ..Default::default() },
     )
     .expect("multiclass logistic fit");
     assert_eq!(multi_model.n_classes(), 3);
@@ -121,6 +124,81 @@ fn logistic_regression_fit_and_predict_binary_and_multiclass() {
     );
 }
 
+#[test]
+fn logistic_regression_fails_at_the_iteration_limit_unless_allowed() {
+    let runtime = Arc::new(Runtime::new().expect("runtime"));
+    let resources = CumlResources::for_runtime(Arc::clone(&runtime)).expect("cuML resources");
+    let column = runtime.column_from_slice(&[-4.0_f32, -3.0, -2.0, -1.0, 1.0, 2.0, 3.0, 4.0]).expect("features");
+    let packed = runtime.pack_columns(&[&column], DenseMatrixLayout::ColumnMajor).expect("matrix");
+    let packed = packed.validate().expect("finite features");
+    let input = DeviceMatrix::from_validated(&packed).expect("matrix view");
+    let labels = runtime.series(&[0_i32, 0, 0, 0, 1, 1, 1, 1]).expect("labels");
+    let params = LogisticRegressionParams { max_iterations: 1, ..Default::default() };
+    let error = LogisticRegressionModel::fit(&resources, &input, &labels, params).err().expect("one iteration");
+    assert_eq!(error.code(), ErrorCode::NonConvergence);
+    let params = LogisticRegressionParams { fail_on_nonconvergence: false, ..params };
+    let (_, fit) = LogisticRegressionModel::fit(&resources, &input, &labels, params).expect("allowed fit");
+    assert_eq!((fit.iterations, fit.stop), (1, LogisticRegressionStop::MaxIterations));
+}
+
+/// Fits overlapping classes of `rows` points whose second feature is
+/// multiplied by `scale`.
+fn fit_overlapping(rows: usize, scale: f32, params: LogisticRegressionParams) -> cuml::Result<LogisticRegressionFit> {
+    let runtime = Arc::new(Runtime::new().expect("runtime"));
+    let resources = CumlResources::for_runtime(Arc::clone(&runtime)).expect("cuML resources");
+    // A golden-ratio sequence spreads the points evenly without a generator.
+    let spread = |row: usize, step: f64| ((row as f64 * step).fract() * 4.0 - 2.0) as f32;
+    let x0 = (0..rows).map(|row| spread(row, 0.618_033_988_749_895)).collect::<Vec<_>>();
+    let x1 = (0..rows).map(|row| spread(row, 0.754_877_666_246_693)).collect::<Vec<_>>();
+    let labels = (0..rows)
+        .map(|row| i32::from(x0[row] - 0.5 * x1[row] + spread(row, 0.569_840_290_998_053) > 0.0))
+        .collect::<Vec<_>>();
+    let x1 = x1.into_iter().map(|value| value * scale).collect::<Vec<_>>();
+    let packed = runtime
+        .pack_columns(
+            &[&runtime.column_from_slice(&x0).unwrap(), &runtime.column_from_slice(&x1).unwrap()],
+            DenseMatrixLayout::ColumnMajor,
+        )
+        .unwrap();
+    let packed = packed.validate().unwrap();
+    let input = DeviceMatrix::from_validated(&packed).unwrap();
+    LogisticRegressionModel::fit(&resources, &input, &runtime.series(&labels).unwrap(), params).map(|(_, fit)| fit)
+}
+
+#[test]
+fn logistic_regression_that_converges_in_its_last_allowed_iteration_is_converged() {
+    let free = fit_overlapping(2_000, 1.0, LogisticRegressionParams::default()).unwrap();
+    assert!(free.iterations > 1, "{free:?}");
+    let limited = LogisticRegressionParams { max_iterations: free.iterations, ..Default::default() };
+    let fit = fit_overlapping(2_000, 1.0, limited).unwrap();
+    assert_eq!((fit.iterations, fit.stop), (free.iterations, LogisticRegressionStop::Converged));
+}
+
+/// The line search finds no step along a gradient that one feature dominates,
+/// so the solver stops at once near the chance objective ln 2.
+#[test]
+fn logistic_regression_that_stalls_far_from_the_minimum_does_not_converge() {
+    let optimum = fit_overlapping(2_000, 1.0, LogisticRegressionParams::default()).unwrap().objective;
+    let error = fit_overlapping(2_000, 1e6, LogisticRegressionParams::default()).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::NonConvergence);
+    assert!(error.detail_value("remedy").is_some_and(|remedy| remedy.starts_with("scale the features")));
+    let allowed = LogisticRegressionParams { fail_on_nonconvergence: false, ..Default::default() };
+    let fit = fit_overlapping(2_000, 1e6, allowed).unwrap();
+    assert_eq!(fit.stop, LogisticRegressionStop::Stalled);
+    assert!(fit.iterations < allowed.max_iterations && fit.objective > optimum + 0.05, "{fit:?} {optimum}");
+}
+
+/// With these tolerances neither solver test passes before single-precision
+/// rounding hides the remaining decrease, so the line search fails.
+#[test]
+fn logistic_regression_that_stalls_at_the_minimum_converges() {
+    let optimum = fit_overlapping(200_000, 1.0, LogisticRegressionParams::default()).unwrap().objective;
+    let params = LogisticRegressionParams { tolerance: 0.0, change_tolerance: 1e-7, ..Default::default() };
+    let fit = fit_overlapping(200_000, 1.0, params).unwrap();
+    assert_eq!(fit.stop, LogisticRegressionStop::Converged);
+    assert!((fit.objective - optimum).abs() < 1e-4, "{fit:?} {optimum}");
+}
+
 /// Overlapping classes keep fitted probabilities away from 0 and 1, so the
 /// comparison with the host decision function exercises the transformation.
 #[test]
@@ -139,7 +217,7 @@ fn logistic_regression_probabilities_follow_the_decision_function() {
     let packed = packed.validate().expect("finite features");
     let input = DeviceMatrix::from_validated(&packed).expect("matrix view");
     assert_eq!(input.layout(), MatrixLayout::ColumnMajor);
-    let params = LogisticRegressionParams { max_iter: 500, ..Default::default() };
+    let params = LogisticRegressionParams { max_iterations: 500, ..Default::default() };
     let binary = [0_i32, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 1, 1, 1];
     let three = [0_i32, 0, 1, 0, 0, 1, 0, 1, 1, 2, 1, 2, 2, 1, 2];
 
@@ -205,7 +283,7 @@ fn logistic_regression_predicts_a_single_row() {
         &resources,
         &DeviceMatrix::from_validated(&training).unwrap(),
         &labels,
-        LogisticRegressionParams { max_iter: 200, ..Default::default() },
+        LogisticRegressionParams { max_iterations: 200, ..Default::default() },
     )
     .expect("fit");
     let single = pack(&[3.5]);
@@ -266,7 +344,7 @@ fn run_logistic_fit_for_debug_log_test() {
         &resources,
         &input,
         &labels,
-        LogisticRegressionParams { max_iter: 20, ..Default::default() },
+        LogisticRegressionParams { max_iterations: 20, fail_on_nonconvergence: false, ..Default::default() },
     )
     .expect("logistic fit");
 }

@@ -413,7 +413,7 @@ mod tests {
             VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x"]),
             VectorRelationBinding::new(1, VectorRowIdBinding::column("query_id"), ["x"]),
             2,
-            VectorDistanceMetric::L2Expanded,
+            VectorDistanceMetric::SqEuclidean,
         );
         let neighbors = runtime.series(&[1_i64, 0, 2, 0]).expect("neighbor ordinals");
         let distances = runtime.series(&[1.0_f32, 1.0, 0.6, 0.4]).expect("distances");
@@ -474,7 +474,7 @@ mod tests {
                 dataset: &dataset_binding,
                 queries: &queries_binding,
                 k: 2,
-                metric: VectorDistanceMetric::L2Expanded,
+                metric: VectorDistanceMetric::SqEuclidean,
                 missing_neighbor: Some(i64::MAX),
             },
             &dataset,
@@ -509,7 +509,7 @@ mod tests {
             VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x"]),
             VectorRelationBinding::new(1, VectorRowIdBinding::column("query_id"), ["x"]),
             1,
-            VectorDistanceMetric::L2Expanded,
+            VectorDistanceMetric::SqEuclidean,
         );
 
         let output = assemble_brute_force_knn_output(

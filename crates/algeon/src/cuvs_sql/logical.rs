@@ -1,24 +1,24 @@
 use std::{cmp::Ordering, fmt, hash::Hash, sync::Arc};
 
-use arrow::datatypes::{DataType, Field, FieldRef, SchemaRef};
+use arrow::datatypes::{DataType, FieldRef, SchemaRef};
 use datafusion::{
     common::{DFSchema, DFSchemaRef, DataFusionError, Result as DataFusionResult},
     logical_expr::{Expr, LogicalPlan, SortExpr, UserDefinedLogicalNodeCore},
 };
 use query_planning::plan::{
     RelationIdType, VectorAlgorithmParams, VectorDistanceMetric, VectorElementType, VectorIvfFlatParams,
-    VectorIvfPqParams, vector_kmeans_output_schema, vector_knn_output_schema, vector_pairwise_distance_output_schema,
-    vector_pca_output_schema, vector_top_k_output_schema,
+    VectorIvfPqParams, quoted_alternatives, vector_kmeans_output_schema, vector_knn_output_schema,
+    vector_pairwise_distance_output_schema, vector_pca_output_schema, vector_top_k_output_schema,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::{
     CuvsOperation, CuvsValidatedOptions, CuvsVectorRelationBinding, DenseVectorBinding,
-    error::{field_not_found, invalid_call, unsupported_type},
+    error::{field_not_found, invalid_call, invalid_option, unsupported_type},
     options::{dense_relation_function, validate_options},
 };
 use crate::{
-    error::{Error, Result},
+    error::Result,
     gpu_functions::{
         GpuFunctionInvocation, dense_relation::known_row_count, fmt_input_orderings, input_ordering_expressions,
         input_orderings_with_expressions,
@@ -50,7 +50,7 @@ impl CuvsLogicalNode {
         Self::try_new_for_invocation(operation, inputs, options_json, GpuFunctionInvocation::mint("cuvs"))
     }
 
-    fn try_new_for_invocation(
+    pub(super) fn try_new_for_invocation(
         operation: CuvsOperation,
         inputs: Vec<LogicalPlan>,
         options_json: &str,
@@ -71,9 +71,10 @@ impl CuvsLogicalNode {
             .into());
         }
         let options = validate_options(operation, options_json)?;
-        let (dimensions, element) = validate_input_schemas(operation, &inputs, &options)?;
+        let facts = relation_facts(operation, &inputs, options.bindings())?;
+        validate_options_for_relations(operation, &facts, &options)?;
         validate_known_cardinalities(operation, &inputs, &options)?;
-        let schema = derive_output_schema(operation, &inputs, &options, &dimensions, element)?;
+        let schema = output_schema(operation, &facts, options.value_options())?;
         let input_orderings = vec![Vec::new(); inputs.len()];
         Ok(Self { operation, inputs, input_orderings, options, invocation, schema })
     }
@@ -204,16 +205,25 @@ impl UserDefinedLogicalNodeCore for CuvsLogicalNode {
     }
 }
 
-fn validate_input_schemas(
+/// What the relations of a call determine before any option value is known.
+pub(super) struct RelationFacts {
+    /// Type of each relation's `id`, in relation-role order.
+    id_types: Vec<DataType>,
+    /// Vector dimension of each relation; `None` for a variable-size list.
+    dimensions: Vec<Option<usize>>,
+    element: VectorElementType,
+}
+
+pub(super) fn relation_facts(
     operation: CuvsOperation,
     inputs: &[LogicalPlan],
-    options: &CuvsValidatedOptions,
-) -> Result<(Vec<Option<usize>>, VectorElementType)> {
+    bindings: &[CuvsVectorRelationBinding],
+) -> Result<RelationFacts> {
+    let mut id_types = Vec::with_capacity(inputs.len());
     let mut dimensions = Vec::with_capacity(inputs.len());
     let mut elements = Vec::with_capacity(inputs.len());
-    for ((input, role), binding) in
-        inputs.iter().zip(operation.descriptor().relation_roles.iter().copied()).zip(options.bindings())
-    {
+    let roles = operation.descriptor().relation_roles;
+    for ((input, role), binding) in inputs.iter().zip(roles.iter().copied()).zip(bindings) {
         if binding.relation_role() != role {
             return Err(invalid_call(
                 operation,
@@ -221,7 +231,8 @@ fn validate_input_schemas(
                 "cuVS options binding order does not match the relation arguments",
             ));
         }
-        let (dimension, element) = validate_relation_binding(operation, input.schema(), binding)?;
+        let (id_type, dimension, element) = validate_relation_binding(operation, input.schema(), binding)?;
+        id_types.push(id_type);
         dimensions.push(dimension);
         elements.push(element);
     }
@@ -231,73 +242,24 @@ fn validate_input_schemas(
             "vector_element_type_mismatch",
             format!(
                 "{} element {} does not match {} element {}",
-                operation.descriptor().relation_roles[0].as_str(),
+                roles[0].as_str(),
                 elements[0].as_str(),
-                operation.descriptor().relation_roles[1].as_str(),
+                roles[1].as_str(),
                 elements[1].as_str()
             ),
         ));
     }
-    let element = elements[0];
-    if let Some(metric) = options.value_options().get("metric").and_then(Value::as_str)
-        && let Some(supported) = operation.descriptor().element_support(element)
-        && !supported.metrics.contains(&metric)
-    {
-        return Err(invalid_call(
-            operation,
-            "unsupported_vector_element_metric",
-            format!(
-                "{} {} does not support metric '{metric}'; valid metrics: {}",
-                operation.descriptor().sql_function_name,
-                element.as_str(),
-                supported.metrics.join(", ")
-            ),
-        ));
-    }
-    if matches!(
-        operation,
-        CuvsOperation::BruteForceKnn
-            | CuvsOperation::IvfFlat
-            | CuvsOperation::IvfPq
-            | CuvsOperation::Cagra
-            | CuvsOperation::PairwiseDistance
-    ) && let [Some(first), Some(second)] = dimensions.as_slice()
+    if let [Some(first), Some(second)] = dimensions.as_slice()
         && first != second
     {
         return Err(invalid_call(
             operation,
             "vector_dimension_mismatch",
-            format!(
-                "{} dimension {first} does not match {} dimension {second}",
-                operation.descriptor().relation_roles[0].as_str(),
-                operation.descriptor().relation_roles[1].as_str()
-            ),
+            format!("{} dimension {first} does not match {} dimension {second}", roles[0].as_str(), roles[1].as_str()),
         ));
-    }
-    let ivf_metric = match options.params() {
-        VectorAlgorithmParams::IvfFlat(params) => Some(params.metric),
-        VectorAlgorithmParams::IvfPq(params) => Some(params.metric),
-        _ => None,
-    };
-    if ivf_metric == Some(VectorDistanceMetric::CosineExpanded)
-        && let Some(Some(dimension)) = dimensions.first()
-        && *dimension < 2
-    {
-        return Err(invalid_call(
-            operation,
-            "insufficient_feature_dimension",
-            "cosine IVF search requires at least two dimensions",
-        ));
-    }
-    if let VectorAlgorithmParams::TopK(params) = options.params()
-        && let Some(Some(dimension)) = dimensions.first()
-        && params.k > *dimension
-    {
-        return Err(invalid_call(operation, "k_exceeds_dimension", "Top-K k exceeds the vector dimension"));
     }
     if operation == CuvsOperation::Pca
-        && let Some(Some(dimension)) = dimensions.first()
-        && *dimension < 2
+        && let [Some(0 | 1)] = dimensions.as_slice()
     {
         return Err(invalid_call(
             operation,
@@ -305,14 +267,60 @@ fn validate_input_schemas(
             "cuVS PCA requires at least two input feature columns",
         ));
     }
-    Ok((dimensions, element))
+    Ok(RelationFacts { id_types, dimensions, element: elements[0] })
+}
+
+fn validate_options_for_relations(
+    operation: CuvsOperation,
+    facts: &RelationFacts,
+    options: &CuvsValidatedOptions,
+) -> Result<()> {
+    let descriptor = operation.descriptor();
+    if let Some(metric) = options.value_options().get("metric").and_then(Value::as_str)
+        && let Some(supported) = descriptor.element_support(facts.element)
+        && !supported.metrics.contains(&metric)
+    {
+        return Err(invalid_option(
+            operation,
+            "unsupported_vector_element_metric",
+            Some("metric"),
+            format!(
+                "{} option 'metric' must be {} for {} vectors",
+                descriptor.sql_function_name,
+                quoted_alternatives(supported.metrics),
+                facts.element.as_str()
+            ),
+        ));
+    }
+    let Some(dimension) = facts.dimensions[0] else {
+        return Ok(());
+    };
+    match options.params() {
+        VectorAlgorithmParams::IvfFlat(VectorIvfFlatParams { metric: VectorDistanceMetric::Cosine, .. })
+        | VectorAlgorithmParams::IvfPq(VectorIvfPqParams { metric: VectorDistanceMetric::Cosine, .. })
+            if dimension < 2 =>
+        {
+            Err(invalid_call(
+                operation,
+                "insufficient_feature_dimension",
+                "cosine IVF search requires at least two dimensions",
+            ))
+        },
+        VectorAlgorithmParams::TopK(params) if params.k > dimension => Err(invalid_option(
+            operation,
+            "k_exceeds_dimension",
+            Some("k"),
+            format!("k must not exceed the vector dimension ({dimension})"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn validate_relation_binding(
     operation: CuvsOperation,
     schema: &DFSchema,
     binding: &CuvsVectorRelationBinding,
-) -> Result<(Option<usize>, VectorElementType)> {
+) -> Result<(DataType, Option<usize>, VectorElementType)> {
     let role = binding.relation_role().as_str();
     let id = resolve_field(operation, schema, role, binding.id())?;
     if RelationIdType::from_data_type(id.data_type()).is_none() {
@@ -324,6 +332,7 @@ fn validate_relation_binding(
             "Int32, Int64, Utf8, LargeUtf8, or Utf8View",
         ));
     }
+    let id_type = id.data_type().clone();
 
     match binding.vector() {
         DenseVectorBinding::Columns(columns) => {
@@ -342,18 +351,18 @@ fn validate_relation_binding(
                 }
                 element = Some(current);
             }
-            Ok((Some(columns.len()), element.expect("validated non-empty columns")))
+            Ok((id_type, Some(columns.len()), element.expect("validated non-empty columns")))
         },
         DenseVectorBinding::VectorColumn(column) => {
             let field = resolve_field(operation, schema, role, column)?;
             match field.data_type() {
                 DataType::FixedSizeList(element, dimension) if *dimension > 0 => {
                     let element = require_supported_vector_element(operation, role, column, element)?;
-                    Ok((Some(*dimension as usize), element))
+                    Ok((id_type, Some(*dimension as usize), element))
                 },
                 DataType::List(element) | DataType::LargeList(element) => {
                     let element = require_supported_vector_element(operation, role, column, element)?;
-                    Ok((None, element))
+                    Ok((id_type, None, element))
                 },
                 actual => Err(unsupported_type(
                     operation,
@@ -409,31 +418,41 @@ fn validate_known_cardinalities(
         return Ok(());
     };
     match options.params() {
-        VectorAlgorithmParams::BruteForceKnn(params) => {
-            if input_rows == 0 {
-                return Err(invalid_call(
-                    operation,
-                    "empty_dataset",
-                    "cuvs_brute_force_knn requires a non-empty dataset relation",
-                ));
-            }
-            if params.k > input_rows {
-                return Err(invalid_call(
-                    operation,
-                    "k_exceeds_dataset_rows",
-                    format!("k ({}) exceeds the statically known dataset row count ({input_rows})", params.k),
-                ));
-            }
+        VectorAlgorithmParams::BruteForceKnn(_)
+        | VectorAlgorithmParams::IvfFlat(_)
+        | VectorAlgorithmParams::IvfPq(_)
+        | VectorAlgorithmParams::Cagra(_)
+            if input_rows == 0 =>
+        {
+            return Err(invalid_call(
+                operation,
+                "empty_dataset",
+                format!("{} requires a non-empty dataset relation", operation.descriptor().sql_function_name),
+            ));
         },
-        VectorAlgorithmParams::IvfFlat(VectorIvfFlatParams { k, n_lists, .. })
-        | VectorAlgorithmParams::IvfPq(VectorIvfPqParams { k, n_lists, .. }) => {
-            if input_rows == 0 || *k > input_rows || *n_lists as usize > input_rows {
-                return Err(invalid_ann_dataset_cardinality(operation));
+        VectorAlgorithmParams::BruteForceKnn(_) => {},
+        VectorAlgorithmParams::IvfFlat(VectorIvfFlatParams { n_lists, .. })
+        | VectorAlgorithmParams::IvfPq(VectorIvfPqParams { n_lists, .. }) => {
+            if *n_lists as usize > input_rows {
+                return Err(invalid_option(
+                    operation,
+                    "invalid_dataset_cardinality",
+                    Some("n_lists"),
+                    format!("n_lists must not exceed the {input_rows} dataset rows"),
+                ));
             }
         },
         VectorAlgorithmParams::Cagra(params) => {
-            if input_rows == 0 || params.k > input_rows || params.intermediate_graph_degree as usize >= input_rows {
-                return Err(invalid_ann_dataset_cardinality(operation));
+            if params.intermediate_graph_degree as usize >= input_rows {
+                return Err(invalid_option(
+                    operation,
+                    "invalid_dataset_cardinality",
+                    Some("intermediate_graph_degree"),
+                    format!(
+                        "intermediate_graph_degree must be less than the {input_rows} dataset rows; lower it together \
+                         with graph_degree, or use cuvs_brute_force_knn"
+                    ),
+                ));
             }
         },
         VectorAlgorithmParams::PairwiseDistance(_) | VectorAlgorithmParams::TopK(_) => {},
@@ -442,13 +461,11 @@ fn validate_known_cardinalities(
                 return Err(invalid_call(operation, "empty_input", "cuvs_kmeans requires a non-empty input relation"));
             }
             if params.n_clusters > input_rows {
-                return Err(invalid_call(
+                return Err(invalid_option(
                     operation,
                     "cluster_count_exceeds_input_rows",
-                    format!(
-                        "n_clusters ({}) exceeds the statically known input row count ({input_rows})",
-                        params.n_clusters
-                    ),
+                    Some("n_clusters"),
+                    format!("n_clusters must not exceed the {input_rows} input rows"),
                 ));
             }
         },
@@ -465,63 +482,41 @@ fn validate_known_cardinalities(
     Ok(())
 }
 
-fn invalid_ann_dataset_cardinality(operation: CuvsOperation) -> Error {
-    invalid_call(
-        operation,
-        "invalid_dataset_cardinality",
-        "ANN dataset must be non-empty; k must not exceed rows and graph degrees must be less than rows",
-    )
-}
-
-fn derive_output_schema(
+/// The result schema of a call with `values`, which holds at least every
+/// option that decides result columns or has a default for them.
+pub(super) fn output_schema(
     operation: CuvsOperation,
-    inputs: &[LogicalPlan],
-    options: &CuvsValidatedOptions,
-    dimensions: &[Option<usize>],
-    element: VectorElementType,
+    facts: &RelationFacts,
+    values: &Map<String, Value>,
 ) -> DataFusionResult<DFSchemaRef> {
-    let id_field = |ordinal: usize, output_name| {
-        output_id_field(inputs[ordinal].schema(), options.bindings()[ordinal].id(), output_name)
-            .map(|field| field.data_type().clone())
-    };
-    let schema = match options.params() {
-        VectorAlgorithmParams::BruteForceKnn(_)
-        | VectorAlgorithmParams::IvfFlat(_)
-        | VectorAlgorithmParams::IvfPq(_)
-        | VectorAlgorithmParams::Cagra(_) => {
-            vector_knn_output_schema(id_field(1, "query_id")?, id_field(0, "neighbor_id")?)
+    let id_type = |ordinal: usize| facts.id_types[ordinal].clone();
+    let schema = match operation {
+        CuvsOperation::BruteForceKnn | CuvsOperation::IvfFlat | CuvsOperation::IvfPq | CuvsOperation::Cagra => {
+            vector_knn_output_schema(id_type(1), id_type(0))
         },
-        VectorAlgorithmParams::PairwiseDistance(_) => vector_pairwise_distance_output_schema(
-            id_field(0, "x_id")?,
-            id_field(1, "y_id")?,
-            match element {
+        CuvsOperation::PairwiseDistance => vector_pairwise_distance_output_schema(
+            id_type(0),
+            id_type(1),
+            match facts.element {
                 VectorElementType::Float64 => DataType::Float64,
                 _ => DataType::Float32,
             },
         ),
-        VectorAlgorithmParams::TopK(_) => vector_top_k_output_schema(id_field(0, "id")?),
-        VectorAlgorithmParams::KMeans(_) => vector_kmeans_output_schema(id_field(0, "id")?),
-        VectorAlgorithmParams::Pca(params) => {
-            if let Some(dimension) = dimensions[0]
-                && params.n_components > dimension
-            {
-                return Err(invalid_call(
+        CuvsOperation::TopK => vector_top_k_output_schema(id_type(0)),
+        CuvsOperation::KMeans => vector_kmeans_output_schema(id_type(0)),
+        CuvsOperation::Pca => {
+            let n_components = dense_relation_function(operation).column_count(values, "n_components")?;
+            if let Some(dimension) = facts.dimensions[0].filter(|dimension| n_components > *dimension) {
+                return Err(invalid_option(
                     operation,
                     "component_count_exceeds_dimension",
-                    format!(
-                        "n_components ({}) exceeds the statically known feature dimension ({dimension})",
-                        params.n_components
-                    ),
+                    Some("n_components"),
+                    format!("n_components must not exceed the feature dimension ({dimension})"),
                 )
                 .into());
             }
-            vector_pca_output_schema(id_field(0, "id")?, params.n_components)
+            vector_pca_output_schema(id_type(0), n_components)
         },
     };
     Ok(Arc::new(DFSchema::try_from(schema.as_ref().clone())?))
-}
-
-fn output_id_field(schema: &DFSchema, input_name: &str, output_name: &str) -> DataFusionResult<Field> {
-    let input = schema.field_with_unqualified_name(input_name)?;
-    Ok(Field::new(output_name, input.data_type().clone(), false))
 }

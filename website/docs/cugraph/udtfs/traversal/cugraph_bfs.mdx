@@ -57,7 +57,8 @@ Use one integer type for all vertex and edge IDs. For string vertices, mix the l
 | Option | Type | Default | Constraints | Description |
 | --- | --- | --- | --- | --- |
 | `depth_limit` | `integer\|null` | `null` | min 0; max 9223372036854776000 | number of hops to expand; 0 reaches only the sources, and null or absent is unlimited; limits above the vertex type's maximum are unlimited |
-| `output_mode` | `string` | `"vertices"` | one of `"vertices"`, `"path"` | BFS output shape |
+| `duplicate_edges` | `string` | `"last"` | one of `"error"`, `"last"` | rule for edges that share a vertex pair: 'error' fails the query, 'last' keeps the last input row |
+| `output_mode` | `string` | `"vertices"` | one of `"vertices"`, `"path"` | BFS output shape; it decides the result columns, so it must be a literal |
 | `source_vertex` | `integer\|string` | No default |  | scalar source vertex; BFS source selectors are mutually exclusive |
 | `source_vertices` | `array` | No default |  | non-empty homogeneous BFS source vertex array; mutually exclusive with source_vertex and sources |
 

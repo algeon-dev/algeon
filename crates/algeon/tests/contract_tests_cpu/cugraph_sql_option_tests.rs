@@ -3,9 +3,9 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 use algeon::{
     cugraph_sql::{
         CUGRAPH_BFS_FUNCTION, CUGRAPH_ECG_FUNCTION, CUGRAPH_EIGENVECTOR_CENTRALITY_FUNCTION, CUGRAPH_HITS_FUNCTION,
-        CUGRAPH_KATZ_CENTRALITY_FUNCTION, CUGRAPH_LEIDEN_FUNCTION, CUGRAPH_LOUVAIN_FUNCTION, CUGRAPH_PAGERANK_FUNCTION,
-        CUGRAPH_PERSONALIZED_PAGERANK_FUNCTION, CUGRAPH_SPECTRAL_MODULARITY_MAXIMIZATION_FUNCTION,
-        CUGRAPH_SSSP_FUNCTION, CugraphSqlConfig,
+        CUGRAPH_KATZ_CENTRALITY_FUNCTION, CUGRAPH_LEIDEN_FUNCTION, CUGRAPH_LOUVAIN_FUNCTION,
+        CUGRAPH_MINIMUM_SPANNING_TREE_FUNCTION, CUGRAPH_PAGERANK_FUNCTION, CUGRAPH_PERSONALIZED_PAGERANK_FUNCTION,
+        CUGRAPH_SPECTRAL_MODULARITY_MAXIMIZATION_FUNCTION, CUGRAPH_SSSP_FUNCTION, CugraphSqlConfig,
     },
     error::{DataFusionErrorExt, ErrorCode},
     gpu_functions::{GPU_DESCRIBE_FUNCTION_FUNCTION, GPU_LIST_FUNCTIONS_FUNCTION, GPU_VALIDATE_CALL_FUNCTION},
@@ -238,12 +238,21 @@ fn cases(schema: &Value, numeric: &str) -> Vec<Case> {
 }
 
 /// Options whose acceptance depends on another option. libcugraph requires
-/// `n_eigenvectors <= n_clusters`, so probing one raises the other with it.
-fn companion_options(function: &str, option: &str, value: &Value) -> Map<String, Value> {
+/// `n_eigenvectors <= n_clusters`, so probing one raises the other with it. A tolerance
+/// of zero never converges, so probing it allows that where the function can fail for it.
+fn companion_options(
+    function: &str,
+    properties: &Map<String, Value>,
+    option: &str,
+    value: &Value,
+) -> Map<String, Value> {
     let mut companions = Map::new();
     if function == CUGRAPH_SPECTRAL_MODULARITY_MAXIMIZATION_FUNCTION && option == "n_eigenvectors" {
         let clusters = value.as_i64().unwrap_or(2).clamp(2, i64::from(i32::MAX));
         companions.insert("n_clusters".to_string(), json!(clusters));
+    }
+    if option == "tolerance" && value.as_f64() == Some(0.0) && properties.contains_key("fail_on_nonconvergence") {
+        companions.insert("fail_on_nonconvergence".to_string(), json!(false));
     }
     companions
 }
@@ -264,7 +273,7 @@ async fn cugraph_numeric_options_enforce_exactly_the_advertised_bounds() {
             let Some(numeric) = numeric_type(schema) else { continue };
             probed.push(format!("{function}.{option}"));
             for case in cases(schema, numeric) {
-                let mut overrides = companion_options(&function, option, &case.value);
+                let mut overrides = companion_options(&function, &properties, option, &case.value);
                 overrides.insert(option.clone(), case.value.clone());
                 let context = format!("{function} {option} => {}", case.value);
 
@@ -293,11 +302,11 @@ async fn cugraph_numeric_options_enforce_exactly_the_advertised_bounds() {
     for expected in [
         "cugraph_pagerank.alpha",
         "cugraph_katz_centrality.beta",
-        "cugraph_louvain.threshold",
-        "cugraph_ecg.threshold",
+        "cugraph_louvain.tolerance",
+        "cugraph_ecg.tolerance",
         "cugraph_ecg.resolution",
         "cugraph_spectral_modularity_maximization.n_clusters",
-        "cugraph_spectral_modularity_maximization.evs_tolerance",
+        "cugraph_spectral_modularity_maximization.tolerance",
         "cugraph_force_atlas2.barnes_hut_theta",
         "cugraph_bfs.depth_limit",
         "cugraph_betweenness_centrality.k",
@@ -311,14 +320,14 @@ fn advertised(schema: &Value, option: &str, bound: &str) -> Option<f64> {
     schema["properties"][option][bound].as_f64()
 }
 
-/// Native cuGraph requires ECG's `threshold` and `resolution` in (0.0, 1.0]
+/// Native cuGraph requires ECG's `tolerance` and `resolution` in (0.0, 1.0]
 /// (`ecg_impl.cuh`), while Louvain and Leiden accept any positive resolution
-/// and any non-negative Louvain threshold. The descriptors must say so.
+/// and any non-negative Louvain tolerance. The descriptors must say so.
 #[tokio::test]
 async fn cugraph_community_descriptors_state_the_native_ranges() {
     let ctx = cugraph_context();
     let ecg = describe(&ctx, CUGRAPH_ECG_FUNCTION).await.options_schema;
-    for option in ["threshold", "resolution"] {
+    for option in ["tolerance", "resolution"] {
         assert_eq!(advertised(&ecg, option, "exclusiveMinimum"), Some(0.0), "ecg {option}");
         assert_eq!(advertised(&ecg, option, "maximum"), Some(1.0), "ecg {option}");
         assert_eq!(advertised(&ecg, option, "minimum"), None, "ecg {option}");
@@ -329,26 +338,111 @@ async fn cugraph_community_descriptors_state_the_native_ranges() {
         assert_eq!(advertised(&schema, "resolution", "maximum"), None, "{function}");
     }
     let louvain = describe(&ctx, CUGRAPH_LOUVAIN_FUNCTION).await.options_schema;
-    assert_eq!(advertised(&louvain, "threshold", "minimum"), Some(0.0));
-    assert_eq!(advertised(&louvain, "threshold", "maximum"), None);
+    assert_eq!(advertised(&louvain, "tolerance", "minimum"), Some(0.0));
+    assert_eq!(advertised(&louvain, "tolerance", "maximum"), None);
 }
 
-/// PageRank returns its scores when it does not converge, so `epsilon => 0`
-/// requests exactly `max_iterations` iterations. Eigenvector centrality, Katz
-/// centrality and HITS fail a call that does not converge, and at zero their
-/// convergence test never passes. The descriptors must say so.
+/// At `tolerance => 0` no convergence test passes. PageRank accepts it when
+/// `fail_on_nonconvergence => false` lets the call return, which requests
+/// exactly `max_iterations` iterations. Eigenvector centrality, Katz
+/// centrality and HITS take a positive tolerance only. The descriptors must say
+/// so.
 #[tokio::test]
 async fn cugraph_epsilon_admits_zero_only_for_pagerank() {
     let ctx = cugraph_context();
     for function in [CUGRAPH_PAGERANK_FUNCTION, CUGRAPH_PERSONALIZED_PAGERANK_FUNCTION] {
         let schema = describe(&ctx, function).await.options_schema;
-        assert_eq!(advertised(&schema, "epsilon", "minimum"), Some(0.0), "{function}");
-        assert_eq!(advertised(&schema, "epsilon", "exclusiveMinimum"), None, "{function}");
+        assert_eq!(advertised(&schema, "tolerance", "minimum"), Some(0.0), "{function}");
+        assert_eq!(advertised(&schema, "tolerance", "exclusiveMinimum"), None, "{function}");
+        let described = describe(&ctx, function).await;
+        let mut overrides = Map::from_iter([("tolerance".to_string(), json!(0))]);
+        let rejection = plan_rejection(&ctx, &described, &overrides).await.expect("a call that cannot converge");
+        assert!(rejection.message.contains("fail_on_nonconvergence"), "{function}: {}", rejection.message);
+        overrides.insert("fail_on_nonconvergence".to_string(), json!(false));
+        assert!(plan_rejection(&ctx, &described, &overrides).await.is_none(), "{function}");
     }
     for function in [CUGRAPH_EIGENVECTOR_CENTRALITY_FUNCTION, CUGRAPH_KATZ_CENTRALITY_FUNCTION, CUGRAPH_HITS_FUNCTION] {
         let schema = describe(&ctx, function).await.options_schema;
-        assert_eq!(advertised(&schema, "epsilon", "exclusiveMinimum"), Some(0.0), "{function}");
-        assert_eq!(advertised(&schema, "epsilon", "minimum"), None, "{function}");
+        assert_eq!(advertised(&schema, "tolerance", "exclusiveMinimum"), Some(0.0), "{function}");
+        assert_eq!(advertised(&schema, "tolerance", "minimum"), None, "{function}");
+    }
+}
+
+/// A weight under another name must not leave the graph unweighted without a
+/// diagnostic, in SQL or in catalog validation.
+#[tokio::test]
+async fn cugraph_rejects_edge_columns_it_does_not_recognize() {
+    let ctx = cugraph_context();
+    register_table(
+        &ctx,
+        "usd_edges",
+        &[("src", DataType::Int64), ("dst", DataType::Int64), ("usd", DataType::Float64)],
+    );
+    for call in [
+        "cugraph_pagerank(edges => (SELECT src, dst, usd FROM usd_edges))",
+        "cugraph_minimum_spanning_tree(edges => (SELECT src, dst, usd AS weight, usd FROM usd_edges))",
+        "cugraph_weakly_connected_components(edges => (SELECT src, dst, usd FROM usd_edges))",
+    ] {
+        let error = ctx.state().create_logical_plan(&format!("SELECT * FROM {call}")).await.expect_err(call);
+        let error = error.find_algeon_error().unwrap();
+        assert_eq!(error.code(), ErrorCode::InvalidRequest, "{call}");
+        assert_eq!(error.fact_value("reason"), Some("unrecognized_relation_column"), "{call}");
+        assert_eq!(error.client_detail().and_then(|detail| detail.value("column")), Some("usd"), "{call}");
+        assert!(error.message().contains("src, dst, weight"), "{call}: {}", error.message());
+    }
+    let renamed = "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, usd AS weight FROM usd_edges))";
+    ctx.state().create_logical_plan(renamed).await.expect("the renamed column is the weight");
+
+    let call = json!({"relations": {"edges": {"table": "usd_edges"}}, "options": {}});
+    let batch =
+        collect(&ctx, &format!("SELECT valid, message FROM gpu_validate_call('cugraph_pagerank', '{call}')")).await;
+    assert!(!batch.column(0).as_any().downcast_ref::<BooleanArray>().unwrap().value(0));
+    assert!(text(&batch, "message", 0).unwrap().contains("weight"));
+}
+
+/// `duplicate_edges` rejects a rule that graph construction would not apply,
+/// and the descriptor default follows whether the function reads weights.
+#[tokio::test]
+async fn cugraph_duplicate_edges_rejects_rules_without_an_effect() {
+    let ctx = cugraph_context();
+    let plan = async |call: &str| ctx.state().create_logical_plan(&format!("SELECT * FROM {call}")).await;
+    for (call, expected) in [
+        ("cugraph_pagerank(edges => (SELECT src, dst FROM edges), duplicate_edges => 'sum')", "no weight column"),
+        (
+            "cugraph_louvain(edges => (SELECT src, dst, weight FROM target_edges), duplicate_edges => 'sum')",
+            "duplicate_edges",
+        ),
+        (
+            "cugraph_pagerank(edges => (SELECT src, dst FROM edges), duplicate_edges => 'last', \
+             construction_policy => 'raw_libcugraph')",
+            "raw_libcugraph",
+        ),
+        (
+            "cugraph_pagerank(edges => (SELECT src, dst, weight, src AS edge_id FROM target_edges), \
+             duplicate_edges => 'sum')",
+            "edge_id",
+        ),
+        ("cugraph_pagerank(edges => (SELECT src, dst FROM edges), duplicate_edges => 'first')", "duplicate_edges"),
+    ] {
+        let error = plan(call).await.expect_err(call);
+        let error = error.find_algeon_error().unwrap();
+        assert_eq!(error.code(), ErrorCode::InvalidRequest, "{call}");
+        assert!(error.message().contains(expected), "{call}: {}", error.message());
+    }
+    for call in [
+        "cugraph_pagerank(edges => (SELECT src, dst, weight FROM target_edges), duplicate_edges => 'sum')",
+        "cugraph_pagerank(edges => (SELECT src, dst FROM edges), duplicate_edges => 'error')",
+        "cugraph_louvain(edges => (SELECT src, dst, weight FROM target_edges), duplicate_edges => 'last')",
+    ] {
+        plan(call).await.expect(call);
+    }
+    for (function, default) in [
+        (CUGRAPH_LOUVAIN_FUNCTION, Some("last")),
+        (CUGRAPH_MINIMUM_SPANNING_TREE_FUNCTION, Some("error")),
+        (CUGRAPH_PAGERANK_FUNCTION, None),
+    ] {
+        let schema = describe(&ctx, function).await.options_schema;
+        assert_eq!(schema["properties"]["duplicate_edges"]["default"].as_str(), default, "{function}");
     }
 }
 
@@ -444,7 +538,7 @@ async fn cugraph_unknown_arguments_suggest_the_nearest_declared_name() {
     let overrides = Map::from_iter([("zzzzzzzz".to_string(), json!(1))]);
     let rejection = plan_rejection(&ctx, &pagerank, &overrides).await.expect("an undeclared argument must not plan");
     assert!(!rejection.message.contains("Did you mean"), "{}", rejection.message);
-    assert!(rejection.message.contains("alpha, epsilon, max_iterations"), "{}", rejection.message);
+    assert!(rejection.message.contains("alpha, tolerance, max_iterations"), "{}", rejection.message);
 }
 
 /// An option another function declares is unknown here, including the BFS-only
@@ -533,10 +627,10 @@ async fn cugraph_bfs_targets_require_path_in_sql_and_metadata() {
 }
 
 #[tokio::test]
-async fn cugraph_ecg_sql_rejects_out_of_range_threshold_and_resolution_during_planning() {
+async fn cugraph_ecg_sql_rejects_out_of_range_tolerance_and_resolution_during_planning() {
     let ctx = cugraph_context();
     let ecg = describe(&ctx, CUGRAPH_ECG_FUNCTION).await;
-    for (option, rejected, accepted) in [("resolution", json!(3), json!(1.0)), ("threshold", json!(0), json!(1.0))] {
+    for (option, rejected, accepted) in [("resolution", json!(3), json!(1.0)), ("tolerance", json!(0), json!(1.0))] {
         let overrides = Map::from_iter([(option.to_string(), rejected.clone())]);
         let rejection = plan_rejection(&ctx, &ecg, &overrides)
             .await
@@ -555,7 +649,7 @@ async fn cugraph_ecg_sql_rejects_out_of_range_threshold_and_resolution_during_pl
 
 /// The committed specs the website renders must equal what
 /// `gpu_describe_function` returns, so a descriptor change cannot ship with a
-/// stale spec. Refresh them with `website/scripts/capture-cugraph-specs.sh`.
+/// stale spec. Refresh them with `website/scripts/capture-gpu-function-specs.sh`.
 #[tokio::test]
 async fn captured_cugraph_specs_match_the_descriptors() {
     let ctx = cugraph_context();
@@ -598,7 +692,7 @@ async fn captured_cugraph_specs_match_the_descriptors() {
             assert_eq!(
                 captured[field.name()],
                 described,
-                "{function}.{} drifted from its captured spec; run website/scripts/capture-cugraph-specs.sh",
+                "{function}.{} drifted from its captured spec; run website/scripts/capture-gpu-function-specs.sh",
                 field.name()
             );
         }
@@ -612,7 +706,7 @@ async fn captured_cugraph_specs_match_the_descriptors() {
 async fn cugraph_validation_reports_option_and_schema_problems_in_one_row() {
     let ctx = cugraph_context();
     let call =
-        json!({"relations": {"edges": {"table": "candidate_pairs"}}, "options": {"alpha": 2.0, "epsilon": -1.0}})
+        json!({"relations": {"edges": {"table": "candidate_pairs"}}, "options": {"alpha": 2.0, "tolerance": -1.0}})
             .to_string();
     let batch = collect(
         &ctx,
@@ -623,7 +717,7 @@ async fn cugraph_validation_reports_option_and_schema_problems_in_one_row() {
     assert_eq!(text(&batch, "error_code", 0).as_deref(), Some(INVALID_VALUE));
     let message = text(&batch, "message", 0).unwrap();
     assert!(!message.contains("External error"), "{message}");
-    for problem in ["'alpha'", "'epsilon'", "missing canonical source column 'src'"] {
+    for problem in ["'alpha'", "'tolerance'", "missing canonical source column 'src'"] {
         assert!(message.contains(problem), "{problem}: {message}");
     }
     assert_eq!(message.matches("; ").count(), 2, "{message}");

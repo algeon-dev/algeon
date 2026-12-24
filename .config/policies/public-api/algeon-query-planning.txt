@@ -127,8 +127,7 @@ pub query_planning::capability::NodeOperator::Aggregate::functions: alloc::vec::
 pub query_planning::capability::NodeOperator::Aggregate::grouping: query_planning::capability::AggregateGrouping
 pub query_planning::capability::NodeOperator::EdgeNormalize
 pub query_planning::capability::NodeOperator::EdgeNormalize::add_reverse: bool
-pub query_planning::capability::NodeOperator::EdgeNormalize::dedup: query_planning::plan::EdgeDedupStrategy
-pub query_planning::capability::NodeOperator::EdgeNormalize::weight_combiner: query_planning::plan::EdgeWeightCombiner
+pub query_planning::capability::NodeOperator::EdgeNormalize::duplicate_edges: query_planning::plan::GraphDuplicateEdges
 pub query_planning::capability::NodeOperator::Filter
 pub query_planning::capability::NodeOperator::GraphAlgorithm
 pub query_planning::capability::NodeOperator::GraphAlgorithm::algorithm: query_planning::plan::GraphAlgorithm
@@ -2154,22 +2153,6 @@ pub const fn query_planning::plan::CuvsRelationRole::description(self) -> &'stat
 pub enum query_planning::plan::DenseVectorBinding
 pub query_planning::plan::DenseVectorBinding::Columns(alloc::vec::Vec<alloc::string::String>)
 pub query_planning::plan::DenseVectorBinding::VectorColumn(alloc::string::String)
-pub enum query_planning::plan::EdgeDedupStrategy
-pub query_planning::plan::EdgeDedupStrategy::KeepFirst
-pub query_planning::plan::EdgeDedupStrategy::KeepLast
-pub query_planning::plan::EdgeDedupStrategy::None
-impl query_planning::plan::EdgeDedupStrategy
-pub const fn query_planning::plan::EdgeDedupStrategy::as_str(self) -> &'static str
-impl core::fmt::Display for query_planning::plan::EdgeDedupStrategy
-pub fn query_planning::plan::EdgeDedupStrategy::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub enum query_planning::plan::EdgeWeightCombiner
-pub query_planning::plan::EdgeWeightCombiner::KeepLastInputOrder
-pub query_planning::plan::EdgeWeightCombiner::MinWeight
-pub query_planning::plan::EdgeWeightCombiner::None
-impl query_planning::plan::EdgeWeightCombiner
-pub const fn query_planning::plan::EdgeWeightCombiner::as_str(self) -> &'static str
-impl core::fmt::Display for query_planning::plan::EdgeWeightCombiner
-pub fn query_planning::plan::EdgeWeightCombiner::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum query_planning::plan::EmptyGraphEdgeInputAction
 pub query_planning::plan::EmptyGraphEdgeInputAction::BfsEndpointPolicy
 pub query_planning::plan::EmptyGraphEdgeInputAction::Reject
@@ -2206,6 +2189,8 @@ pub query_planning::plan::GpuOptionKind::Text
 pub query_planning::plan::GpuOptionKind::Text::max_chars: usize
 pub query_planning::plan::GpuOptionKind::UnitInterval
 pub query_planning::plan::GpuOptionKind::UnitInterval::default: f64
+impl query_planning::plan::GpuOptionKind
+pub fn query_planning::plan::GpuOptionKind::accepted_values(self) -> alloc::string::String
 pub enum query_planning::plan::GraphAlgorithm
 pub query_planning::plan::GraphAlgorithm::BetweennessCentrality
 pub query_planning::plan::GraphAlgorithm::Bfs
@@ -2296,6 +2281,15 @@ impl query_planning::plan::GraphConstructionPolicy
 pub const fn query_planning::plan::GraphConstructionPolicy::as_str(self) -> &'static str
 impl core::fmt::Display for query_planning::plan::GraphConstructionPolicy
 pub fn query_planning::plan::GraphConstructionPolicy::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum query_planning::plan::GraphDuplicateEdges
+pub query_planning::plan::GraphDuplicateEdges::Error
+pub query_planning::plan::GraphDuplicateEdges::Last
+pub query_planning::plan::GraphDuplicateEdges::Sum
+impl query_planning::plan::GraphDuplicateEdges
+pub const query_planning::plan::GraphDuplicateEdges::ALL: [Self; 3]
+pub const fn query_planning::plan::GraphDuplicateEdges::as_str(self) -> &'static str
+impl core::fmt::Display for query_planning::plan::GraphDuplicateEdges
+pub fn query_planning::plan::GraphDuplicateEdges::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum query_planning::plan::GraphKCoreDegreeType
 pub query_planning::plan::GraphKCoreDegreeType::In
 pub query_planning::plan::GraphKCoreDegreeType::InOut
@@ -2542,10 +2536,10 @@ pub query_planning::plan::VectorCagraSearchAlgo::MultiCta
 pub query_planning::plan::VectorCagraSearchAlgo::MultiKernel
 pub query_planning::plan::VectorCagraSearchAlgo::SingleCta
 pub enum query_planning::plan::VectorDistanceMetric
-pub query_planning::plan::VectorDistanceMetric::CosineExpanded
+pub query_planning::plan::VectorDistanceMetric::Cosine
+pub query_planning::plan::VectorDistanceMetric::Euclidean
 pub query_planning::plan::VectorDistanceMetric::InnerProduct
-pub query_planning::plan::VectorDistanceMetric::L2Expanded
-pub query_planning::plan::VectorDistanceMetric::L2SqrtExpanded
+pub query_planning::plan::VectorDistanceMetric::SqEuclidean
 impl core::fmt::Display for query_planning::plan::VectorDistanceMetric
 pub fn query_planning::plan::VectorDistanceMetric::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum query_planning::plan::VectorElementType
@@ -2566,8 +2560,8 @@ pub query_planning::plan::VectorKMeansInit::Relation
 impl core::fmt::Display for query_planning::plan::VectorKMeansInit
 pub fn query_planning::plan::VectorKMeansInit::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum query_planning::plan::VectorKMeansMetric
-pub query_planning::plan::VectorKMeansMetric::L2Expanded
-pub query_planning::plan::VectorKMeansMetric::L2SqrtExpanded
+pub query_planning::plan::VectorKMeansMetric::Euclidean
+pub query_planning::plan::VectorKMeansMetric::SqEuclidean
 impl core::fmt::Display for query_planning::plan::VectorKMeansMetric
 pub fn query_planning::plan::VectorKMeansMetric::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum query_planning::plan::VectorPcaSolver
@@ -2675,10 +2669,9 @@ pub query_planning::plan::EdgeNormalizeNode::input: query_planning::plan::NodeId
 pub query_planning::plan::EdgeNormalizeNode::spec: query_planning::plan::EdgeNormalizeSpec
 pub struct query_planning::plan::EdgeNormalizeSpec
 pub query_planning::plan::EdgeNormalizeSpec::add_reverse: bool
-pub query_planning::plan::EdgeNormalizeSpec::dedup: query_planning::plan::EdgeDedupStrategy
 pub query_planning::plan::EdgeNormalizeSpec::distinct_edge_pairs: bool
+pub query_planning::plan::EdgeNormalizeSpec::duplicate_edges: query_planning::plan::GraphDuplicateEdges
 pub query_planning::plan::EdgeNormalizeSpec::edge_columns: query_planning::plan::GraphEdgeColumnBindings
-pub query_planning::plan::EdgeNormalizeSpec::weight_combiner: query_planning::plan::EdgeWeightCombiner
 impl query_planning::plan::EdgeNormalizeSpec
 pub fn query_planning::plan::EdgeNormalizeSpec::python_cugraph(query_planning::plan::GraphEdgeColumnBindings, &query_planning::plan::GraphConstructionOptions) -> Self
 pub struct query_planning::plan::EmptyGraphInputPolicy
@@ -2692,6 +2685,8 @@ pub query_planning::plan::GpuOptionDefinition::description: &'static str
 pub query_planning::plan::GpuOptionDefinition::kind: query_planning::plan::GpuOptionKind
 pub query_planning::plan::GpuOptionDefinition::name: &'static str
 pub query_planning::plan::GpuOptionDefinition::required: bool
+impl query_planning::plan::GpuOptionDefinition
+pub fn query_planning::plan::GpuOptionDefinition::validate_value(&self, &str, &serde_json::value::Value) -> core::result::Result<(), query_planning::plan::GpuOptionValidationError>
 pub struct query_planning::plan::GpuOptionValidationError
 impl query_planning::plan::GpuOptionValidationError
 pub fn query_planning::plan::GpuOptionValidationError::argument(&self) -> core::option::Option<&'static str>
@@ -2752,6 +2747,7 @@ pub query_planning::plan::GraphBfsPredicateInputs::target_vertices: core::option
 pub struct query_planning::plan::GraphConstructionOptions
 pub query_planning::plan::GraphConstructionOptions::directed: bool
 pub query_planning::plan::GraphConstructionOptions::distinct_edge_pairs: bool
+pub query_planning::plan::GraphConstructionOptions::duplicate_edges: query_planning::plan::GraphDuplicateEdges
 pub query_planning::plan::GraphConstructionOptions::policy: query_planning::plan::GraphConstructionPolicy
 pub query_planning::plan::GraphConstructionOptions::renumber: bool
 impl core::default::Default for query_planning::plan::GraphConstructionOptions
@@ -2767,7 +2763,7 @@ pub query_planning::plan::GraphEcgParams::max_level: u32
 pub query_planning::plan::GraphEcgParams::min_weight: f64
 pub query_planning::plan::GraphEcgParams::resolution: f64
 pub query_planning::plan::GraphEcgParams::seed: u64
-pub query_planning::plan::GraphEcgParams::threshold: f64
+pub query_planning::plan::GraphEcgParams::tolerance: f64
 impl core::default::Default for query_planning::plan::GraphEcgParams
 pub fn query_planning::plan::GraphEcgParams::default() -> Self
 pub struct query_planning::plan::GraphEdgeBetweennessCentralityParams
@@ -2793,8 +2789,9 @@ pub query_planning::plan::GraphEdgePredicateInput::source: alloc::string::String
 impl query_planning::plan::GraphEdgePredicateInput
 pub fn query_planning::plan::GraphEdgePredicateInput::new(usize, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>, core::option::Option<impl core::convert::Into<alloc::string::String>>) -> Self
 pub struct query_planning::plan::GraphEigenvectorCentralityParams
-pub query_planning::plan::GraphEigenvectorCentralityParams::epsilon: f64
+pub query_planning::plan::GraphEigenvectorCentralityParams::fail_on_nonconvergence: bool
 pub query_planning::plan::GraphEigenvectorCentralityParams::max_iterations: u32
+pub query_planning::plan::GraphEigenvectorCentralityParams::tolerance: f64
 impl core::default::Default for query_planning::plan::GraphEigenvectorCentralityParams
 pub fn query_planning::plan::GraphEigenvectorCentralityParams::default() -> Self
 pub struct query_planning::plan::GraphForceAtlas2InitialPositionsInput
@@ -2812,7 +2809,7 @@ pub query_planning::plan::GraphForceAtlas2Params::gravity: f64
 pub query_planning::plan::GraphForceAtlas2Params::initial_positions: core::option::Option<query_planning::plan::GraphForceAtlas2InitialPositionsInput>
 pub query_planning::plan::GraphForceAtlas2Params::jitter_tolerance: f64
 pub query_planning::plan::GraphForceAtlas2Params::lin_log_mode: bool
-pub query_planning::plan::GraphForceAtlas2Params::max_iter: u32
+pub query_planning::plan::GraphForceAtlas2Params::max_iterations: u32
 pub query_planning::plan::GraphForceAtlas2Params::outbound_attraction_distribution: bool
 pub query_planning::plan::GraphForceAtlas2Params::overlap_scaling_ratio: f64
 pub query_planning::plan::GraphForceAtlas2Params::prevent_overlapping: bool
@@ -2832,9 +2829,10 @@ pub query_planning::plan::GraphForceAtlas2VertexAttributesInput::vertex: alloc::
 impl query_planning::plan::GraphForceAtlas2VertexAttributesInput
 pub fn query_planning::plan::GraphForceAtlas2VertexAttributesInput::new(usize, impl core::convert::Into<alloc::string::String>, core::option::Option<impl core::convert::Into<alloc::string::String>>, core::option::Option<impl core::convert::Into<alloc::string::String>>, core::option::Option<impl core::convert::Into<alloc::string::String>>) -> Self
 pub struct query_planning::plan::GraphHitsParams
-pub query_planning::plan::GraphHitsParams::epsilon: f64
+pub query_planning::plan::GraphHitsParams::fail_on_nonconvergence: bool
 pub query_planning::plan::GraphHitsParams::max_iterations: u32
 pub query_planning::plan::GraphHitsParams::normalize: bool
+pub query_planning::plan::GraphHitsParams::tolerance: f64
 impl core::default::Default for query_planning::plan::GraphHitsParams
 pub fn query_planning::plan::GraphHitsParams::default() -> Self
 pub struct query_planning::plan::GraphInDegreesAllParams
@@ -2846,8 +2844,9 @@ pub fn query_planning::plan::GraphKCoreParams::default() -> Self
 pub struct query_planning::plan::GraphKatzCentralityParams
 pub query_planning::plan::GraphKatzCentralityParams::alpha: f64
 pub query_planning::plan::GraphKatzCentralityParams::beta: f64
-pub query_planning::plan::GraphKatzCentralityParams::epsilon: f64
+pub query_planning::plan::GraphKatzCentralityParams::fail_on_nonconvergence: bool
 pub query_planning::plan::GraphKatzCentralityParams::max_iterations: u32
+pub query_planning::plan::GraphKatzCentralityParams::tolerance: f64
 impl core::default::Default for query_planning::plan::GraphKatzCentralityParams
 pub fn query_planning::plan::GraphKatzCentralityParams::default() -> Self
 pub struct query_planning::plan::GraphLeidenParams
@@ -2859,7 +2858,7 @@ pub fn query_planning::plan::GraphLeidenParams::default() -> Self
 pub struct query_planning::plan::GraphLouvainParams
 pub query_planning::plan::GraphLouvainParams::max_level: u32
 pub query_planning::plan::GraphLouvainParams::resolution: f64
-pub query_planning::plan::GraphLouvainParams::threshold: f64
+pub query_planning::plan::GraphLouvainParams::tolerance: f64
 impl core::default::Default for query_planning::plan::GraphLouvainParams
 pub fn query_planning::plan::GraphLouvainParams::default() -> Self
 pub struct query_planning::plan::GraphMstParams
@@ -2883,8 +2882,9 @@ pub const fn query_planning::plan::GraphOperationDefinition::weight_policy(&self
 pub struct query_planning::plan::GraphOutDegreesAllParams
 pub struct query_planning::plan::GraphPageRankParams
 pub query_planning::plan::GraphPageRankParams::alpha: f64
-pub query_planning::plan::GraphPageRankParams::epsilon: f64
+pub query_planning::plan::GraphPageRankParams::fail_on_nonconvergence: bool
 pub query_planning::plan::GraphPageRankParams::max_iterations: u32
+pub query_planning::plan::GraphPageRankParams::tolerance: f64
 impl core::default::Default for query_planning::plan::GraphPageRankParams
 pub fn query_planning::plan::GraphPageRankParams::default() -> Self
 pub struct query_planning::plan::GraphPageRankPersonalizationInput
@@ -2926,10 +2926,10 @@ pub fn query_planning::plan::GraphSourceFingerprint::as_str(&self) -> &str
 impl core::fmt::Debug for query_planning::plan::GraphSourceFingerprint
 pub fn query_planning::plan::GraphSourceFingerprint::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct query_planning::plan::GraphSpectralClusteringParams
-pub query_planning::plan::GraphSpectralClusteringParams::evs_tolerance: f64
 pub query_planning::plan::GraphSpectralClusteringParams::n_clusters: u32
 pub query_planning::plan::GraphSpectralClusteringParams::n_eigenvectors: u32
 pub query_planning::plan::GraphSpectralClusteringParams::seed: u64
+pub query_planning::plan::GraphSpectralClusteringParams::tolerance: f64
 impl core::default::Default for query_planning::plan::GraphSpectralClusteringParams
 pub fn query_planning::plan::GraphSpectralClusteringParams::default() -> Self
 pub struct query_planning::plan::GraphSsspParams
@@ -3014,11 +3014,13 @@ impl query_planning::plan::MlForestModelSnapshot
 pub fn query_planning::plan::MlForestModelSnapshot::checkpoint(&self) -> &[u8]
 pub fn query_planning::plan::MlForestModelSnapshot::digest(&self) -> query_planning::plan::MlForestModelDigest
 pub fn query_planning::plan::MlForestModelSnapshot::facts(&self) -> query_planning::plan::MlForestModelFacts
+pub fn query_planning::plan::MlForestModelSnapshot::feature_names(&self) -> core::option::Option<&[alloc::string::String]>
 pub fn query_planning::plan::MlForestModelSnapshot::format(&self) -> query_planning::plan::MlForestModelFormat
 pub fn query_planning::plan::MlForestModelSnapshot::new(&[u8], impl core::convert::Into<alloc::sync::Arc<[u8]>>, query_planning::plan::MlForestModelFormat, query_planning::plan::MlForestModelFacts, query_planning::plan::MlForestOutputContract) -> query_planning::error::Result<Self>
 pub fn query_planning::plan::MlForestModelSnapshot::num_features(&self) -> usize
 pub fn query_planning::plan::MlForestModelSnapshot::output(&self) -> query_planning::plan::MlForestOutputContract
 pub fn query_planning::plan::MlForestModelSnapshot::precision(&self) -> query_planning::plan::MlForestPrecision
+pub fn query_planning::plan::MlForestModelSnapshot::with_feature_names(self, alloc::vec::Vec<alloc::string::String>) -> query_planning::error::Result<Self>
 impl core::cmp::Eq for query_planning::plan::MlForestModelSnapshot
 impl core::cmp::Ord for query_planning::plan::MlForestModelSnapshot
 pub fn query_planning::plan::MlForestModelSnapshot::cmp(&self, &Self) -> core::cmp::Ordering
@@ -3045,16 +3047,17 @@ pub query_planning::plan::MlHdbscanParams::min_samples: usize
 impl query_planning::plan::MlHdbscanParams
 pub fn query_planning::plan::MlHdbscanParams::new(query_planning::plan::MlRelationBinding) -> Self
 pub struct query_planning::plan::MlLogisticRegressionParams
-pub query_planning::plan::MlLogisticRegressionParams::change_tol: f64
+pub query_planning::plan::MlLogisticRegressionParams::change_tolerance: f64
+pub query_planning::plan::MlLogisticRegressionParams::fail_on_nonconvergence: bool
 pub query_planning::plan::MlLogisticRegressionParams::fit_intercept: bool
-pub query_planning::plan::MlLogisticRegressionParams::grad_tol: f64
 pub query_planning::plan::MlLogisticRegressionParams::lbfgs_memory: usize
-pub query_planning::plan::MlLogisticRegressionParams::linesearch_max_iter: usize
-pub query_planning::plan::MlLogisticRegressionParams::max_iter: usize
+pub query_planning::plan::MlLogisticRegressionParams::linesearch_max_iterations: usize
+pub query_planning::plan::MlLogisticRegressionParams::max_iterations: usize
 pub query_planning::plan::MlLogisticRegressionParams::penalty_l1: f64
 pub query_planning::plan::MlLogisticRegressionParams::penalty_l2: f64
 pub query_planning::plan::MlLogisticRegressionParams::penalty_normalized: bool
 pub query_planning::plan::MlLogisticRegressionParams::predict: query_planning::plan::MlRelationBinding
+pub query_planning::plan::MlLogisticRegressionParams::tolerance: f64
 pub query_planning::plan::MlLogisticRegressionParams::training: query_planning::plan::MlRelationBinding
 impl query_planning::plan::MlLogisticRegressionParams
 pub fn query_planning::plan::MlLogisticRegressionParams::new(query_planning::plan::MlRelationBinding, query_planning::plan::MlRelationBinding) -> Self
@@ -3086,8 +3089,8 @@ pub fn query_planning::plan::MlRelationBinding::new(usize, query_planning::plan:
 pub fn query_planning::plan::MlRelationBinding::new_vector_column(usize, query_planning::plan::VectorRowIdBinding, impl core::convert::Into<alloc::string::String>) -> Self
 pub struct query_planning::plan::MlTsvdParams
 pub query_planning::plan::MlTsvdParams::input: query_planning::plan::MlRelationBinding
+pub query_planning::plan::MlTsvdParams::max_iterations: u32
 pub query_planning::plan::MlTsvdParams::n_components: usize
-pub query_planning::plan::MlTsvdParams::n_iterations: u32
 pub query_planning::plan::MlTsvdParams::solver: query_planning::plan::MlDecompositionSolver
 pub query_planning::plan::MlTsvdParams::tolerance: f64
 impl query_planning::plan::MlTsvdParams
@@ -3102,8 +3105,8 @@ pub query_planning::plan::MlUmapParams::n_components: usize
 pub query_planning::plan::MlUmapParams::n_epochs: usize
 pub query_planning::plan::MlUmapParams::n_neighbors: usize
 pub query_planning::plan::MlUmapParams::negative_sample_rate: usize
-pub query_planning::plan::MlUmapParams::random_state: u64
 pub query_planning::plan::MlUmapParams::repulsion_strength: f64
+pub query_planning::plan::MlUmapParams::seed: u64
 pub query_planning::plan::MlUmapParams::set_op_mix_ratio: f64
 pub query_planning::plan::MlUmapParams::spread: f64
 impl query_planning::plan::MlUmapParams
@@ -3279,7 +3282,7 @@ pub query_planning::plan::VectorKMeansParams::n_clusters: usize
 pub query_planning::plan::VectorKMeansParams::n_init: u32
 pub query_planning::plan::VectorKMeansParams::tolerance: f64
 impl query_planning::plan::VectorKMeansParams
-pub fn query_planning::plan::VectorKMeansParams::new(query_planning::plan::VectorRelationBinding, usize) -> Self
+pub fn query_planning::plan::VectorKMeansParams::new(query_planning::plan::VectorRelationBinding, usize, query_planning::plan::VectorKMeansMetric) -> Self
 pub fn query_planning::plan::VectorKMeansParams::with_initial_centroids(self, query_planning::plan::VectorRelationBinding) -> Self
 pub struct query_planning::plan::VectorPairwiseDistanceParams
 pub query_planning::plan::VectorPairwiseDistanceParams::metric: query_planning::plan::VectorDistanceMetric
@@ -3288,8 +3291,8 @@ pub query_planning::plan::VectorPairwiseDistanceParams::y: query_planning::plan:
 pub struct query_planning::plan::VectorPcaParams
 pub query_planning::plan::VectorPcaParams::flip_signs_based_on_u: bool
 pub query_planning::plan::VectorPcaParams::input: query_planning::plan::VectorRelationBinding
+pub query_planning::plan::VectorPcaParams::max_iterations: u32
 pub query_planning::plan::VectorPcaParams::n_components: usize
-pub query_planning::plan::VectorPcaParams::n_iterations: u32
 pub query_planning::plan::VectorPcaParams::solver: query_planning::plan::VectorPcaSolver
 pub query_planning::plan::VectorPcaParams::tolerance: f64
 pub query_planning::plan::VectorPcaParams::whiten: bool
@@ -3350,6 +3353,7 @@ pub fn query_planning::plan::ml_hdbscan_output_schema(arrow_schema::datatype::Da
 pub fn query_planning::plan::ml_regression_output_schema(arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef
 pub fn query_planning::plan::native_plan_cost_decision(&query_planning::plan::QueryPlan, bool) -> core::option::Option<query_planning::plan::NativePlanCostReason>
 pub fn query_planning::plan::planned_resident_graph_key(&query_planning::plan::GraphResidencyDescriptor, &query_planning::plan::GraphAlgorithmSpec) -> core::option::Option<query_planning::plan::ResidentGraphKey>
+pub fn query_planning::plan::quoted_alternatives(&[&str]) -> alloc::string::String
 pub fn query_planning::plan::stable_graph_result_schema(query_planning::plan::GraphAlgorithm) -> arrow_schema::schema::SchemaRef
 pub fn query_planning::plan::vector_kmeans_output_schema(arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef
 pub fn query_planning::plan::vector_knn_output_schema(arrow_schema::datatype::DataType, arrow_schema::datatype::DataType) -> arrow_schema::schema::SchemaRef

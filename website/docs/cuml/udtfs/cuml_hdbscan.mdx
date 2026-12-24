@@ -72,7 +72,7 @@ import Examples from '../_examples/cuml_hdbscan.mdx';
 
 ## Limits
 
-- L2SqrtExpanded distance and brute-force kNN are fixed.
+- Euclidean distance and brute-force kNN are fixed.
 - Float64 features, as wide columns or list elements, are narrowed to Float32 on the device before training or inference. Each value rounds to the nearest Float32, which keeps about seven significant digits; a value beyond the Float32 range becomes infinite and fails the query.
 - Empty input returns an empty result. Other inputs require min_samples &lt; rows, min_cluster_size &lt;= rows, and max_cluster_size &lt;= rows; row-dependent conditions are checked at execution.
 - Cluster ID -1 denotes noise. The fit and output are query-local.

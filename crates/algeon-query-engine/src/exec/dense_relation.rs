@@ -3,7 +3,10 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use arrow::datatypes::{DataType, SchemaRef};
-use cudf::{DenseMatrixLayout, PackedMatrix, Runtime, Series, TypeId, frame::dataframe::GpuRecordBatch};
+use cudf::{
+    DenseMatrixLayout, PackedMatrix, Runtime, Series, TypeId, core::error::FactKeyName,
+    frame::dataframe::GpuRecordBatch,
+};
 use query_planning::{
     error::{QueryError, QueryErrorCode, RAPIDS_LIBRARY_FACT, Result},
     plan::{DenseVectorBinding, NodeId, QueryPlan, VectorRowIdBinding},
@@ -96,8 +99,10 @@ pub(super) fn relation_id_series_for(
     })
 }
 
-/// Columns of one dense relation whose values the executor validates before
-/// any GPU resource is created.
+/// Columns of one dense relation whose values the executor accepts only when
+/// they are neither null nor, for floating-point features and labels, NaN or
+/// infinite.
+#[derive(Clone, Copy)]
 pub(super) struct RelationColumns<'a> {
     pub(super) role: &'static str,
     /// Position of the relation among the node's inputs.
@@ -105,6 +110,122 @@ pub(super) struct RelationColumns<'a> {
     pub(super) row_id: &'a VectorRowIdBinding,
     pub(super) vector: &'a DenseVectorBinding,
     pub(super) label: Option<&'a str>,
+}
+
+/// The NaN or infinite value a relation rejects, with the reason it reports.
+#[derive(Clone, Copy)]
+enum NonFiniteValues {
+    Feature,
+    #[cfg(feature = "cuml")]
+    Label,
+    VectorValue,
+}
+
+impl NonFiniteValues {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Feature => "non_finite_feature_value",
+            #[cfg(feature = "cuml")]
+            Self::Label => "non_finite_label_value",
+            Self::VectorValue => "non_finite_vector_value",
+        }
+    }
+
+    const fn message(self) -> &'static str {
+        match self {
+            Self::Feature => "relation feature column contains NaN or infinite values",
+            #[cfg(feature = "cuml")]
+            Self::Label => "relation label column contains NaN or infinite values",
+            Self::VectorValue => "relation vector column contains NaN or infinite elements",
+        }
+    }
+}
+
+/// `validation_reason` of every cuDF rejection of NaN and infinite values.
+const CUDF_NON_FINITE_REASON: &str = "non_finite_vector_value";
+
+fn non_finite_values_error(
+    ops: &DenseRelationOperations,
+    node_id: NodeId,
+    algorithm: &str,
+    role: &'static str,
+    column: &str,
+    values: NonFiniteValues,
+    non_finite_count: Option<&str>,
+) -> QueryError {
+    let error = QueryError::new(QueryErrorCode::RapidsInvalidInput, ops.pack, values.message())
+        .with_fact(RAPIDS_LIBRARY_FACT, ops.library)
+        .with_fact("node_id", node_id)
+        .with_fact("algorithm", algorithm)
+        .with_fact("relation_role", role)
+        .with_fact("column", column)
+        .with_fact("reason", values.reason())
+        .with_fact("remedy", "remove these rows or replace the values in the relation subquery");
+    match non_finite_count {
+        Some(count) => error.with_fact("non_finite_count", count),
+        None => error,
+    }
+}
+
+/// Names the relation and column behind a rejection of NaN or infinite values.
+///
+/// Packing validates one matrix over all wide feature columns, so its error
+/// knows only the relation and the value count. This function runs after such
+/// a failure and validates the columns one at a time in relation order. Any
+/// other error, and a rejection no input column explains, such as a Float64
+/// value outside the Float32 range, is returned unchanged.
+pub(super) fn locate_non_finite_input<'a>(
+    ops: &DenseRelationOperations,
+    runtime: &Runtime,
+    inputs: DenseRelationInputs<'_>,
+    node_id: NodeId,
+    algorithm: &str,
+    relations: impl Iterator<Item = RelationColumns<'a>>,
+    error: QueryError,
+) -> QueryError {
+    if error.fact_value("validation_reason") != Some(CUDF_NON_FINITE_REASON) {
+        return error;
+    }
+    for relation in relations {
+        let Ok(input) = relation_input_for(ops, inputs, relation.input, node_id, relation.role) else {
+            continue;
+        };
+        let features = match relation.vector {
+            DenseVectorBinding::Columns(columns) => columns.as_slice(),
+            DenseVectorBinding::VectorColumn(_) => &[],
+        }
+        .iter()
+        .map(|column| (column.as_str(), NonFiniteValues::Feature));
+        #[cfg(feature = "cuml")]
+        let features = features.chain(relation.label.map(|column| (column, NonFiniteValues::Label)));
+        for (column, values) in features {
+            if let Some(count) = non_finite_count(runtime, input, column) {
+                return non_finite_values_error(
+                    ops,
+                    node_id,
+                    algorithm,
+                    relation.role,
+                    column,
+                    values,
+                    Some(count.as_str()),
+                )
+                .with_source(error);
+            }
+        }
+    }
+    error
+}
+
+/// The number of NaN and infinite values in a floating-point column, or `None`
+/// when it has none, holds another type, or cannot be read.
+fn non_finite_count(runtime: &Runtime, input: &GpuDataFrame, column: &str) -> Option<String> {
+    let series = input.frame().series(column).ok()?;
+    if !matches!(series.dtype().ok()?.id(), TypeId::Float32 | TypeId::Float64) {
+        return None;
+    }
+    let packed = runtime.pack_columns(&[series.as_column()], DenseMatrixLayout::ColumnMajor).ok()?;
+    let rejection = packed.validate().err()?;
+    rejection.detail_value("non_finite_count").map(str::to_owned)
 }
 
 /// The null-bearing value a relation rejects, with the reason it reports.
@@ -206,8 +327,8 @@ pub(super) fn require_null_free_relation(
 }
 
 /// Projects a failure to prove a list vector column for export. cuDF rejects
-/// null rows and null elements by reason; the relation role and column name
-/// are known only here.
+/// null rows, null elements, and NaN or infinite elements by reason; the
+/// relation role and column name are known only here.
 pub(super) fn list_export_error(
     ops: &DenseRelationOperations,
     message: &'static str,
@@ -217,6 +338,14 @@ pub(super) fn list_export_error(
     relation: (&'static str, &str),
 ) -> QueryError {
     let (role, column) = relation;
+    if error
+        .fact_value(FactKeyName::ValidationReason)
+        .is_some_and(|reason| reason.to_string() == CUDF_NON_FINITE_REASON)
+    {
+        let count = error.detail_value("non_finite_count");
+        return non_finite_values_error(ops, node_id, algorithm, role, column, NonFiniteValues::VectorValue, count)
+            .with_source(error);
+    }
     let values = match error.detail_value("reason") {
         Some("null_vector_row") => Some(NullValues::VectorRow),
         Some("null_vector_value") => Some(NullValues::VectorValue),

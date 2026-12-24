@@ -9,7 +9,7 @@
       "min_weight": 0.001,
       "resolution": 1.0,
       "seed": 0,
-      "threshold": 1e-7
+      "tolerance": 1e-7
     },
     "seed": null,
     "versions": {

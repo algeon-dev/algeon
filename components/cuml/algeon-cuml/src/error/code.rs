@@ -28,6 +28,8 @@ pub enum ErrorCode {
     ForeignUnknown,
     OutputNotFinite,
     OutputOutOfRange,
+    /// An iterative fit stopped at its iteration limit.
+    NonConvergence,
     NativeReleaseFailed,
     InvariantViolation,
 }
@@ -45,6 +47,7 @@ pub enum ErrorKind {
     ExecutionContext,
     ResourceExhausted,
     DependencyFailure,
+    NonConvergence,
     InvariantViolation,
 }
 impl fmt::Display for ErrorKind {
@@ -92,6 +95,7 @@ pub const fn kind_for_code(code: ErrorCode) -> ErrorKind {
         ErrorCode::CudaRuntime | ErrorCode::FatalCuda | ErrorCode::ForeignUnknown | ErrorCode::NativeReleaseFailed => {
             ErrorKind::DependencyFailure
         },
+        ErrorCode::NonConvergence => ErrorKind::NonConvergence,
         ErrorCode::OutputNotFinite | ErrorCode::OutputOutOfRange | ErrorCode::InvariantViolation => {
             ErrorKind::InvariantViolation
         },

@@ -39,12 +39,12 @@ use arrow::datatypes::{FieldRef as ArrowFieldRef, SchemaRef as ArrowSchemaRef};
 use cudf::interop::arrow_host::is_supported_arrow_type;
 use datafusion::{
     physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, expressions::Column},
-    physical_expr_common::physical_expr::fmt_sql,
     physical_plan::ExecutionPlan,
 };
 use excluded_rows::attach_excluded_rows;
 pub(crate) use expression_contract::{
-    ExpressionCapability, ExpressionRejection, ExpressionRejectionKind, ExpressionRejectionSubject,
+    ExpressionCapability, ExpressionRejection, ExpressionRejectionKind, ExpressionRejectionSubject, LiteralText,
+    RenderedSql,
 };
 #[cfg(test)]
 pub(crate) use footers::footer_parses_on_this_thread;
@@ -427,6 +427,7 @@ fn unsupported_column_for_input(input: &NormalizedNativeInput<'_>) -> Option<Uns
         NormalizedNativeInput::LiteralSource(source) => {
             let schema = match source {
                 normalize::NormalizedNativeLiteralSource::PlaceholderRow(source) => source.schema(),
+                normalize::NormalizedNativeLiteralSource::ListLiteralRow(source) => source.schema(),
                 normalize::NormalizedNativeLiteralSource::Empty(source) => source.schema(),
                 normalize::NormalizedNativeLiteralSource::Memory(source) => source.schema(),
             };
@@ -593,19 +594,16 @@ fn unreproducible_ordering(required_by: &'static str, ordering: Option<&LexOrder
 }
 
 /// The ordering as SQL, such as `a ASC NULLS LAST, b DESC NULLS FIRST`.
-fn render_ordering(ordering: &LexOrdering) -> String {
-    ordering
+fn render_ordering(ordering: &LexOrdering) -> RenderedSql {
+    let keys = ordering
         .iter()
         .map(|sort_expr| {
-            format!(
-                "{} {} NULLS {}",
-                fmt_sql(sort_expr.expr.as_ref()),
-                if sort_expr.options.descending { "DESC" } else { "ASC" },
-                if sort_expr.options.nulls_first { "FIRST" } else { "LAST" },
-            )
+            let direction = if sort_expr.options.descending { "DESC" } else { "ASC" };
+            let nulls = if sort_expr.options.nulls_first { "FIRST" } else { "LAST" };
+            RenderedSql::of(&sort_expr.expr).map(|key| format!("{key} {direction} NULLS {nulls}"))
         })
-        .collect::<Vec<_>>()
-        .join(", ")
+        .collect::<Vec<_>>();
+    RenderedSql::join(&keys, ", ")
 }
 
 /// Diagnostics of the lowered local Parquet sources as native execution reads
@@ -783,7 +781,10 @@ mod tests {
         record_batch::RecordBatch,
     };
     use cudf::testing;
-    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, expressions::col};
+    use datafusion::physical_expr::{
+        LexOrdering, PhysicalSortExpr,
+        expressions::{col, lit},
+    };
     use query_planning::{
         expr::{AggregateExpr, AggregateFunction, AggregateSpec, Expr, LimitSpec, LiteralValue, SortExpr, SortSpec},
         plan::{
@@ -795,7 +796,7 @@ mod tests {
     };
 
     use super::{
-        CapabilityReason, NativeOutputOrdering, NativePlanNode, declared_output_ordering_sort_spec,
+        CapabilityReason, LiteralText, NativeOutputOrdering, NativePlanNode, declared_output_ordering_sort_spec,
         native_plan_reproduces_declared_output_ordering, reestablish_declared_output_ordering_if_needed,
     };
 
@@ -868,9 +869,11 @@ mod tests {
     fn declared_output_ordering_that_a_union_breaks_names_the_ordering() {
         let plan = union_plan();
         let schema = plan.output_schema();
-        let ordering =
-            LexOrdering::new([PhysicalSortExpr::new(col("key", schema).unwrap(), ArrowSortOptions::new(false, false))])
-                .expect("test ordering should be non-empty");
+        let ordering = LexOrdering::new([
+            PhysicalSortExpr::new(col("key", schema).unwrap(), ArrowSortOptions::new(false, false)),
+            PhysicalSortExpr::new(lit(71_i64), ArrowSortOptions::new(true, true)),
+        ])
+        .expect("test ordering should be non-empty");
 
         let rejection = reestablish_declared_output_ordering_if_needed(plan, NativeOutputOrdering::Declared(&ordering))
             .expect_err("a union cannot take an appended sort");
@@ -879,7 +882,11 @@ mod tests {
 
         assert_eq!(reason, CapabilityReason::NativeOrderedOutputUnsupported);
         assert_eq!(blocking.kind(), "ordering");
-        assert_eq!(blocking.text(), "declared output ordering `key ASC NULLS LAST`");
+        assert_eq!(blocking.text(), "declared output ordering `key ASC NULLS LAST, 71 DESC NULLS FIRST`");
+        assert_eq!(
+            detail.blocking_with(LiteralText::Masked).unwrap().text(),
+            "declared output ordering `key ASC NULLS LAST, ? DESC NULLS FIRST`"
+        );
     }
 
     /// A scan reproduces the order of its file, not the order a sort by a

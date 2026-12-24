@@ -40,7 +40,7 @@ pub struct VectorPcaParams {
     /// Nonnegative eigensolver tolerance.
     pub tolerance: f64,
     /// Maximum eigensolver iterations.
-    pub n_iterations: u32,
+    pub max_iterations: u32,
     /// Native sign-fixing option.
     pub flip_signs_based_on_u: bool,
 }
@@ -58,11 +58,14 @@ impl VectorPcaParams {
                 Some("cov_eig_dq") => VectorPcaSolver::CovEigDq,
                 _ => panic!("canonical PCA solver default"),
             },
-            tolerance: descriptor.option("tol").and_then(|option| option.kind.default_f64()).expect("PCA tolerance"),
-            n_iterations: descriptor
-                .option("n_iterations")
+            tolerance: descriptor
+                .option("tolerance")
+                .and_then(|option| option.kind.default_f64())
+                .expect("PCA tolerance"),
+            max_iterations: descriptor
+                .option("max_iterations")
                 .and_then(|option| option.kind.default_u64())
-                .expect("canonical PCA n_iterations default") as u32,
+                .expect("canonical PCA max_iterations default") as u32,
             flip_signs_based_on_u: descriptor
                 .option("flip_signs_based_on_u")
                 .and_then(|option| option.kind.default_bool())

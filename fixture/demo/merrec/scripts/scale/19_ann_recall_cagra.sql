@@ -2,12 +2,12 @@ WITH exact AS (
   SELECT query_id, neighbor_id, distance FROM cuvs_brute_force_knn(
     dataset => (SELECT * FROM mr_taste64 ORDER BY id),
     queries => (SELECT * FROM mr_taste64 ORDER BY id),
-    k => 10, metric => 'l2_expanded')
+    k => 10, metric => 'sqeuclidean')
 ), approx AS (
   SELECT query_id, neighbor_id, distance FROM cuvs_cagra(
     dataset => (SELECT * FROM mr_taste64 ORDER BY id),
     queries => (SELECT * FROM mr_taste64 ORDER BY id),
-    k => 10, graph_degree => 32, intermediate_graph_degree => 64, build_algo => 'nn_descent')
+    k => 10, metric => 'sqeuclidean', graph_degree => 32, intermediate_graph_degree => 64, build_algo => 'nn_descent')
 ), kth AS (
   SELECT query_id, MAX(distance) AS kth_distance FROM exact GROUP BY query_id
 )

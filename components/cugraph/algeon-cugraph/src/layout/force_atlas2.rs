@@ -34,7 +34,7 @@ use crate::{
 #[must_use]
 pub struct ForceAtlas2Params {
     /// Maximum number of iterations (default: 500). Must be at least 1.
-    pub max_iter: IterationCount,
+    pub max_iterations: IterationCount,
     /// Distributes attraction along outbound edges. Hubs attract less and are
     /// pushed to borders (default: `false`).
     pub outbound_attraction_distribution: bool,
@@ -75,7 +75,7 @@ pub struct ForceAtlas2Params {
 impl Default for ForceAtlas2Params {
     fn default() -> Self {
         Self {
-            max_iter: defaults::FORCE_ATLAS2_MAX_ITER,
+            max_iterations: defaults::FORCE_ATLAS2_MAX_ITERATIONS,
             outbound_attraction_distribution: false,
             lin_log_mode: false,
             prevent_overlapping: false,
@@ -412,7 +412,7 @@ pub(crate) fn force_atlas2<T: Transposition, V: CugraphElement, W: CugraphElemen
             handle.handle_ptr(),
             rng_state.as_ptr(),
             graph_ptr,
-            i32::try_from(params.max_iter)?,
+            i32::try_from(params.max_iterations)?,
             start_verts_ptr,
             x_start_ptr,
             y_start_ptr,

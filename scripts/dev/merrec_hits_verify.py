@@ -18,7 +18,7 @@ RESULTS = ROOT / "target/merrec-exploration/results"
 REPORT = ROOT / "docs/research/merrec"
 NODES = RESULTS / "prepare_nodes.parquet"
 EDGES = RESULTS / "prepare_edges.parquet"
-FLOAT64_EPSILON = 1e-14
+FLOAT64_STOPPING_BOUND = 1e-14
 FLOAT64_MAX_ITERATIONS = 100_000
 FLOAT32 = struct.Struct("=f")
 
@@ -31,7 +31,7 @@ def query_settings(path: Path) -> dict[str, Any]:
     sql = path.read_text()
     settings: dict[str, Any] = {}
     for name, conversion in (
-        ("epsilon", float),
+        ("tolerance", float),
         ("max_iterations", int),
     ):
         match = re.search(rf"\b{name}\s*=>\s*([0-9.eE+-]+)", sql)
@@ -80,13 +80,13 @@ def iterate_hits(
     vertex_count: int,
     *,
     arithmetic: str,
-    epsilon: float,
+    tolerance: float,
     max_iterations: int,
     normalize_output: bool = True,
 ) -> dict[str, Any]:
     scalar_type = float32 if arithmetic == "float32" else float
-    typed_epsilon = scalar_type(epsilon)
-    tolerance = scalar_type(scalar_type(vertex_count) * typed_epsilon)
+    typed_tolerance = scalar_type(tolerance)
+    stopping_bound = scalar_type(scalar_type(vertex_count) * typed_tolerance)
     initial_value = scalar_type(scalar_type(1.0) / scalar_type(vertex_count))
     hubs = [initial_value for _ in range(vertex_count)]
     authorities = [scalar_type(0.0) for _ in range(vertex_count)]
@@ -109,7 +109,7 @@ def iterate_hits(
         ]
         stopping_difference = sequential_sum(differences, scalar_type)
         hubs = current_hubs
-        if stopping_difference < tolerance:
+        if stopping_difference < stopping_bound:
             break
     else:
         raise RuntimeError(
@@ -130,8 +130,8 @@ def iterate_hits(
         "authorities": authorities,
         "iterations": iteration,
         "stopping_difference": float(stopping_difference),
-        "tolerance": float(tolerance),
-        "epsilon": float(typed_epsilon),
+        "stopping_bound": float(stopping_bound),
+        "tolerance": float(typed_tolerance),
         "max_iterations": max_iterations,
         "normalized_output": normalize_output,
         "arithmetic": arithmetic,
@@ -382,7 +382,7 @@ def main() -> int:
         destination,
         vertex_count,
         arithmetic="float64",
-        epsilon=FLOAT64_EPSILON / vertex_count,
+        tolerance=FLOAT64_STOPPING_BOUND / vertex_count,
         max_iterations=FLOAT64_MAX_ITERATIONS,
     )
     float64_ordered_ids, float64_ranks = rank_vertices(
@@ -401,7 +401,7 @@ def main() -> int:
             destination,
             vertex_count,
             arithmetic="float32",
-            epsilon=settings["epsilon"],
+            tolerance=settings["tolerance"],
             max_iterations=settings["max_iterations"],
             normalize_output=settings["normalize"],
         )
@@ -488,7 +488,7 @@ def main() -> int:
         "native_source": {
             "path": "components/cugraph/cugraph/cpp/src/link_analysis/hits_impl.cuh",
             "lines": {
-                "tolerance_is_vertex_count_times_epsilon": [65, 72],
+                "stopping_bound_is_vertex_count_times_tolerance": [65, 72],
                 "uniform_initial_hubs": [99, 104],
                 "authority_and_hub_edge_sums": [108, 135],
                 "max_normalization": [137, 149],
@@ -499,7 +499,7 @@ def main() -> int:
                 "Initialize hubs to 1/N.",
                 "Compute authorities as incoming unweighted hub sums and hubs as outgoing authority sums.",
                 "Max-normalize hubs and authorities each iteration.",
-                "Stop when the L1 change in max-normalized hubs is below N * epsilon.",
+                "Stop when the L1 change in max-normalized hubs is below N * tolerance.",
                 "Sum-normalize hubs and authorities at output when normalize is true.",
             ],
             "cpu_arithmetic_note": "CPU edge and stopping reductions use deterministic sequential accumulation in Float32 or Float64; native GPU reduction order can differ.",

@@ -54,12 +54,13 @@ distances for distance metrics.
 
 Nullable fields are fine. A null ID, feature, list or list element fails with
 `rapids_invalid_input`. Filter missing rows or use `COALESCE` when a default
-makes sense. Building lists with `ARRAY_AGG` or `MAKE_ARRAY` requires an
+makes sense. Building lists from columns with `MAKE_ARRAY` requires an
 [execution mode](../integration/execution-modes.mdx) that allows CPU operators.
 
 ## Element types
 
-Use `CAST` to match types. cuVS rejects `Float16`, NaN and infinity.
+Use `CAST` to match types. cuVS rejects `Float16`, NaN and infinity. The error
+for NaN or infinity names the relation and the column.
 
 import VectorElementSupport from './_vector-element-support.mdx';
 
@@ -81,17 +82,18 @@ can check known sizes. Execution checks the rest.
 
 | Operation | Evaluated-relation requirements |
 | --- | --- |
-| Brute-force kNN | Dataset must be non-empty. `k` cannot exceed dataset rows. Dataset and query dimensions must match. Empty queries may produce an empty result with the declared schema. |
-| IVF-Flat | Dataset must be non-empty. `k` and `n_lists` cannot exceed dataset rows. Cosine requires at least two dimensions. With incomplete probes, fewer than `k` neighbors may be returned. |
-| IVF-PQ | Dataset must be non-empty. `k` and `n_lists` cannot exceed dataset rows. Cosine requires at least two dimensions. Compression can omit neighbors even when all lists are probed. |
-| CAGRA | Dataset must be non-empty. `k` and graph degrees are constrained by dataset rows. Search may omit missing neighbors. |
+| Brute-force kNN | Dataset must be non-empty. A `k` above the dataset rows returns every row as a neighbor. Dataset and query dimensions must match. Empty queries may produce an empty result with the declared schema. |
+| IVF-Flat | Dataset must be non-empty. `n_lists` cannot exceed dataset rows. Cosine requires at least two dimensions. A query returns fewer than `k` neighbors when the dataset or the probed lists hold fewer. |
+| IVF-PQ | Dataset must be non-empty. `n_lists` cannot exceed dataset rows. Cosine requires at least two dimensions. Compression can omit neighbors even when all lists are probed. |
+| CAGRA | Dataset must be non-empty. `intermediate_graph_degree` must be less than dataset rows. A query returns fewer than `k` neighbors when the dataset holds fewer or the search misses some. |
 | Pairwise distance | Empty `x` or `y` returns an empty result with the declared schema. Output rows equal `x` rows multiplied by `y` rows and are bounded by the query allocation cap. |
 | Vector Top-K | `k` cannot exceed vector dimension. For variable-width lists, that dimension is checked after evaluation. Empty input returns an empty result. |
 | KMeans | Input must be non-empty. `n_clusters` cannot exceed evaluated input rows. |
 | PCA | Input needs at least two rows and two dimensions. `n_components` cannot exceed evaluated dimension. |
 
 Scalar checks do not require evaluated rows: IVF search requires
-`n_probes <= n_lists`; CAGRA requires `k <= itopk_size` and
+`n_probes <= n_lists`, and probes the smaller of 20 and `n_lists` without
+`n_probes`; CAGRA requires `k <= itopk_size` and
 `intermediate_graph_degree > graph_degree`. CAGRA also rejects cosine with
 `nn_descent`, and `single_cta` requires `itopk_size <= 1024`. A nonzero IVF-PQ
 `pq_dim * pq_bits` must be divisible by 8.

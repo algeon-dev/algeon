@@ -4,7 +4,7 @@ SELECT n.query_id, q.title AS source_title, n.rank,
 FROM cuvs_brute_force_knn(
   dataset => (SELECT * FROM product_corpus_1000000),
   queries => (SELECT * FROM product_queries_10000),
-  k => 10, metric => 'l2_expanded') n
+  k => 10, metric => 'sqeuclidean') n
 JOIN semantic_products_text q ON q.id = n.query_id
 JOIN semantic_products_text p ON p.id = n.neighbor_id
 ORDER BY n.query_id, n.rank;

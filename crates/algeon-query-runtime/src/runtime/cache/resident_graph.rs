@@ -1279,7 +1279,7 @@ mod tests {
                 directed: true,
                 renumber: true,
                 policy: GraphConstructionPolicy::RawLibcugraph,
-                distinct_edge_pairs: false,
+                ..Default::default()
             },
             GraphAlgorithmParams::Bfs(Box::new(GraphBfsParams::new(0, None))),
         );

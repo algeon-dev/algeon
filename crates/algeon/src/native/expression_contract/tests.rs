@@ -29,8 +29,9 @@ use query_planning::{
 };
 
 use super::{
-    ExpressionCapability, ExpressionRejectionSubject, ScalarFunctionKind, SupportedBinaryOperator, fallible_operand,
-    native_aggregate_function_kind, validate_join_residual, validate_physical_expr_contract,
+    ExpressionCapability, ExpressionRejectionSubject, LiteralText, RenderedSql, ScalarFunctionKind,
+    SupportedBinaryOperator, fallible_operand, native_aggregate_function_kind, validate_join_residual,
+    validate_physical_expr_contract,
 };
 use crate::{capability::CapabilityReason, native::lowering::lower_physical_expr_for_test};
 
@@ -269,7 +270,7 @@ fn join_residual_keeps_operations_that_can_fail_out_of_pre_join_columns() {
         rejection.subject(),
         &ExpressionRejectionSubject::Cast { source: DataType::Int32, target: DataType::UInt64 }
     );
-    assert_eq!(rejection.sql(), Some("CAST(n AS UInt64)"));
+    assert_eq!(rejection.sql().map(|sql| sql.text(LiteralText::Shown)), Some("CAST(n AS UInt64)"));
 
     let beside_narrowing = binary(
         unsigned,
@@ -282,6 +283,34 @@ fn join_residual_keeps_operations_that_can_fail_out_of_pre_join_columns() {
         validate(beside_narrowing).unwrap().0,
         "the checked filter of the narrowing cast also checks the unsigned cast"
     );
+}
+
+/// A bound parameter value is a literal wherever an operator keeps one.
+#[test]
+fn masked_sql_shows_no_literal() {
+    let schema = Schema::new(vec![Field::new("n", DataType::Int64, true), Field::new("s", DataType::Utf8, true)]);
+    let (n, s) = (|| col("n", &schema).unwrap(), || col("s", &schema).unwrap());
+    let text = |value: &str| lit(ScalarValue::Utf8(Some(value.to_string())));
+    let list = in_list(n(), vec![lit(71_i64), lit(72_i64), lit(73_i64), lit(74_i64)], &true, &schema).unwrap();
+    let case = CaseExpr::try_new(None, vec![(Arc::clone(&list), text("71"))], Some(text("72"))).unwrap();
+    for (expr, shown, masked) in [
+        (list, "n NOT IN (71, 72, 73, 74)", "n NOT IN (?, ?, ?, ?)"),
+        (Arc::new(LikeExpr::new(false, false, s(), text("71%"))), "s LIKE 71%", "s LIKE ?"),
+        (
+            Arc::new(CastExpr::new(binary(n(), Operator::Plus, lit(71_i64), &schema).unwrap(), DataType::Int8, None)),
+            "CAST(n + 71 AS Int8)",
+            "CAST(n + ? AS Int8)",
+        ),
+        (
+            Arc::new(case),
+            "CASE WHEN n NOT IN (71, 72, 73, 74) THEN 71 ELSE 72 END",
+            "CASE WHEN n NOT IN (?, ?, ?, ?) THEN ? ELSE ? END",
+        ),
+    ] as [(Arc<dyn PhysicalExpr>, _, _); 4]
+    {
+        let sql = RenderedSql::of(&expr);
+        assert_eq!((sql.text(LiteralText::Shown), sql.text(LiteralText::Masked)), (shown, masked));
+    }
 }
 
 #[test]

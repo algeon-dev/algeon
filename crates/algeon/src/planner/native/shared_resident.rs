@@ -333,7 +333,7 @@ mod tests {
                SELECT id, CAST(SUM(d0) AS REAL) AS d0, CAST(SUM(d1) AS REAL) AS d1 FROM points GROUP BY id), \
              assignments AS (\
                SELECT id, cluster_id FROM cuvs_kmeans(\
-                 input => (SELECT id, d0, d1 FROM centers ORDER BY id), n_clusters => 2)) \
+                 input => (SELECT id, d0, d1 FROM centers ORDER BY id), n_clusters => 2, metric => 'sqeuclidean')) \
              SELECT a.cluster_id, COUNT(*) AS members, SUM(c.d0) AS d0_total, SUM(c.d1) AS d1_total \
              FROM assignments a JOIN centers c ON c.id = a.id GROUP BY a.cluster_id",
         )
@@ -373,7 +373,7 @@ mod tests {
             "WITH kept AS (SELECT id, d0, d1 FROM points WHERE d0 >= 0), \
              assignments AS (\
                SELECT id, cluster_id FROM cuvs_kmeans(\
-                 input => (SELECT id, d0, d1 FROM kept ORDER BY id), n_clusters => 2)) \
+                 input => (SELECT id, d0, d1 FROM kept ORDER BY id), n_clusters => 2, metric => 'sqeuclidean')) \
              SELECT a.cluster_id, COUNT(*) AS members, SUM(k.d0) AS d0_total, SUM(k.d1) AS d1_total \
              FROM assignments a JOIN kept k ON k.id = a.id GROUP BY a.cluster_id",
         )

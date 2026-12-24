@@ -92,8 +92,8 @@ use metadata::{
 use ownership::{Owner, QueryOwnership};
 pub(in crate::server) use parameters::ParameterBinding;
 use parameters::{
-    StatementParameters, bind_parameters, has_placeholders, number_placeholders, placeholders_not_accepted,
-    read_parameter_rows, reject_ddl_placeholders,
+    NameComputedJoinKeys, StatementParameters, bind_parameters, has_placeholders, number_placeholders,
+    placeholders_not_accepted, read_parameter_rows, reject_ddl_placeholders,
 };
 use prepared::{PreparedStatementEntry, PreparedStatementStore};
 pub use service::DatafusionAlgeonFlightSqlService;
@@ -103,10 +103,10 @@ use status::{
     adapter_error_status, adapter_error_to_status_and_capture, arrow_error_to_status_and_capture,
     arrow_error_to_status_for_operation, arrow_flight_error_to_status_and_capture,
     arrow_flight_error_to_status_for_operation, cancellation_error, datafusion_error_to_flight_error,
-    datafusion_error_to_status_and_capture, flight_result_schema, flight_sql_transactions_unsupported_error,
-    log_statement_status, schema_to_ipc_bytes, server_shutdown_error, status_with_query_id,
-    status_with_query_id_and_correlation_id, verify_flight_info_plan, verify_sql_statement_namespace,
-    verify_update_plan,
+    datafusion_error_to_status_and_capture, explained_statement, flight_result_schema,
+    flight_sql_transactions_unsupported_error, log_statement_status, query_error_to_status_and_capture,
+    schema_to_ipc_bytes, server_shutdown_error, status_with_query_id, status_with_query_id_and_correlation_id,
+    verify_flight_info_plan, verify_sql_statement_namespace, verify_update_plan,
 };
 use stop::{StatementStop, is_expired_deadline, query_timeout_error};
 use tickets::{

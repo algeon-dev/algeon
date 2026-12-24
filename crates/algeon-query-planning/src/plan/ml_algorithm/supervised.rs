@@ -12,9 +12,9 @@ pub struct MlLogisticRegressionParams {
     /// Nonnegative L2 regularization penalty.
     pub penalty_l2: f64,
     /// Maximum quasi-Newton optimization iterations.
-    pub max_iter: usize,
+    pub max_iterations: usize,
     /// Maximum iterations for each line search.
-    pub linesearch_max_iter: usize,
+    pub linesearch_max_iterations: usize,
     /// Number of updates retained in the L-BFGS history.
     pub lbfgs_memory: usize,
     /// Whether fitting includes an intercept term.
@@ -22,9 +22,12 @@ pub struct MlLogisticRegressionParams {
     /// Whether penalties are normalized by training row count.
     pub penalty_normalized: bool,
     /// Nonnegative convergence tolerance on the optimization gradient.
-    pub grad_tol: f64,
+    pub tolerance: f64,
     /// Nonnegative convergence tolerance on objective change.
-    pub change_tol: f64,
+    pub change_tolerance: f64,
+    /// Whether a fit that does not converge fails instead of scoring with the
+    /// last iterate.
+    pub fail_on_nonconvergence: bool,
 }
 
 impl MlLogisticRegressionParams {
@@ -37,13 +40,14 @@ impl MlLogisticRegressionParams {
             predict,
             penalty_l1: 0.0,
             penalty_l2: 0.0,
-            max_iter: 1000,
-            linesearch_max_iter: 50,
+            max_iterations: 1000,
+            linesearch_max_iterations: 50,
             lbfgs_memory: 5,
             fit_intercept: true,
             penalty_normalized: true,
-            grad_tol: 1e-4,
-            change_tol: 1e-5,
+            tolerance: 1e-4,
+            change_tolerance: 1e-5,
+            fail_on_nonconvergence: true,
         }
     }
 }

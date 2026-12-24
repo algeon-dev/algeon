@@ -1,6 +1,6 @@
 //! Backend-neutral facts for a pretrained tree-ensemble model bound at planning.
 
-use std::{cmp::Ordering, fmt, hash, sync::Arc};
+use std::{cmp::Ordering, collections::HashSet, fmt, hash, sync::Arc};
 
 use arrow::datatypes::{DataType, Field, Schema};
 use sha2::{Digest as _, Sha256};
@@ -198,6 +198,7 @@ pub struct MlForestModelSnapshot {
     format: MlForestModelFormat,
     facts: MlForestModelFacts,
     output: MlForestOutputContract,
+    feature_names: Option<Arc<[String]>>,
 }
 
 impl MlForestModelSnapshot {
@@ -243,7 +244,36 @@ impl MlForestModelSnapshot {
             .with_fact("output", output)
             .with_fact("native_output_stride", stride));
         }
-        Ok(Self { checkpoint, digest: MlForestModelDigest::of(source), format, facts, output })
+        Ok(Self { checkpoint, digest: MlForestModelDigest::of(source), format, facts, output, feature_names: None })
+    }
+
+    /// Attaches the feature names the source file stores, in feature order.
+    /// The source digest covers them, so they are not part of the identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidPlan` unless there is one distinct name per feature.
+    pub fn with_feature_names(mut self, names: Vec<String>) -> Result<Self> {
+        let distinct = names.iter().collect::<HashSet<_>>().len();
+        if names.len() != self.facts.num_features || distinct != names.len() {
+            return Err(QueryError::new(
+                QueryErrorCode::InvalidPlan,
+                SNAPSHOT,
+                "forest model does not store one distinct name per feature",
+            )
+            .with_fact("reason", "invalid_forest_feature_names")
+            .with_fact("num_features", self.facts.num_features)
+            .with_fact("names", names.len())
+            .with_fact("distinct_names", distinct));
+        }
+        self.feature_names = Some(names.into());
+        Ok(self)
+    }
+
+    /// Feature names in feature order; `None` when the source stores none or
+    /// the call binds features by position.
+    pub fn feature_names(&self) -> Option<&[String]> {
+        self.feature_names.as_deref()
     }
 
     /// Backend checkpoint uploaded at execution.

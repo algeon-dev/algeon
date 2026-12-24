@@ -20,7 +20,9 @@ use datafusion::{
         context::TaskContext,
         memory_pool::{MemoryConsumer, MemoryReservation},
     },
-    physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr, expressions::Column},
+    physical_expr::{
+        EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr, expressions::Column,
+    },
     physical_plan::{
         ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
         ReplaceChildrenOptions, SendableRecordBatchStream, StatisticsArgs, StatisticsContext,
@@ -47,8 +49,8 @@ use logical_mapping::{
 };
 use lowering::{
     CugraphPlanDefinition, cugraph_execution_capability_evidence, cugraph_schema_query_plan,
-    execute_cugraph_query_to_gpu_with_options, native_algorithm, native_graph_spec_for_placement_hint,
-    preflight_cugraph_query_plan,
+    execute_cugraph_query_to_gpu_with_options, native_algorithm, native_duplicate_edges,
+    native_graph_spec_for_placement_hint, preflight_cugraph_query_plan,
 };
 use query_engine::exec::{
     QueryExecutionRequest, execute_query_plan,
@@ -63,12 +65,12 @@ use query_planning::{
         GraphAlgorithm, GraphAlgorithmParams, GraphAlgorithmSpec, GraphBetweennessCentralityParams,
         GraphBetweennessSeeds as NativeGraphBetweennessSeeds, GraphBfsEndpointPolicy, GraphBfsParams,
         GraphBfsPredicateInputs as NativeGraphBfsPredicateInputs, GraphConstructionOptions, GraphConstructionPolicy,
-        GraphCoreNumberParams, GraphDegreesAllParams, GraphEcgParams, GraphEdgeBetweennessCentralityParams,
-        GraphEdgeColumnBindings, GraphEdgePredicateInput as NativeGraphEdgePredicateInput,
-        GraphEigenvectorCentralityParams, GraphForceAtlas2InitialPositionsInput, GraphForceAtlas2Params,
-        GraphForceAtlas2VertexAttributesInput, GraphHitsParams, GraphInDegreesAllParams, GraphKCoreDegreeType,
-        GraphKCoreParams, GraphKatzCentralityParams, GraphLeidenParams, GraphLouvainParams, GraphMstParams,
-        GraphOutDegreesAllParams, GraphPageRankParams,
+        GraphCoreNumberParams, GraphDegreesAllParams, GraphDuplicateEdges, GraphEcgParams,
+        GraphEdgeBetweennessCentralityParams, GraphEdgeColumnBindings,
+        GraphEdgePredicateInput as NativeGraphEdgePredicateInput, GraphEigenvectorCentralityParams,
+        GraphForceAtlas2InitialPositionsInput, GraphForceAtlas2Params, GraphForceAtlas2VertexAttributesInput,
+        GraphHitsParams, GraphInDegreesAllParams, GraphKCoreDegreeType, GraphKCoreParams, GraphKatzCentralityParams,
+        GraphLeidenParams, GraphLouvainParams, GraphMstParams, GraphOutDegreesAllParams, GraphPageRankParams,
         GraphPageRankPersonalizationInput as NativeGraphPageRankPersonalizationInput, GraphPersonalizedPageRankParams,
         GraphPredicateInput as NativeGraphPredicateInput, GraphResidencyDescriptor, GraphResidencyPlanAnalysis,
         GraphSccParams, GraphSourceFingerprintBypassReason, GraphSpectralClusteringParams, GraphSsspParams,
@@ -95,7 +97,7 @@ use super::{
     CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_ID_COLUMN, CUGRAPH_EDGE_SOURCE_COLUMN, CUGRAPH_EDGE_WEIGHT_COLUMN,
     CUGRAPH_MASS_COLUMN, CUGRAPH_MOBILITY_COLUMN, CUGRAPH_RADIUS_COLUMN, CUGRAPH_VALUE_COLUMN, CUGRAPH_VERTEX_COLUMN,
     CUGRAPH_X_COLUMN, CUGRAPH_Y_COLUMN, CugraphAlgorithm, CugraphAlgorithmParams, CugraphAlgorithmSpec,
-    CugraphBetweennessSeeds, CugraphBfsOutputMode, CugraphBfsParams, CugraphBfsSourceVertex,
+    CugraphBetweennessSeeds, CugraphBfsOutputMode, CugraphBfsParams, CugraphBfsSourceVertex, CugraphDuplicateEdges,
     CugraphGraphConstructionPolicy, CugraphKCoreDegreeType, CugraphLogicalOutputMultiplicity, CugraphVertexSelector,
     GpuIslandHostBoundaryConfig, PredicateSourceColumnRole, plan, result_schema_for_params, vertex_id_domain_for_call,
 };
@@ -110,16 +112,28 @@ use crate::{
     },
 };
 
+#[derive(Clone, Debug)]
+pub(super) enum CugraphEdgeOrdering {
+    Input(LexOrdering),
+    Mapped(SortSpec),
+}
+
 #[derive(Clone, Debug, Default)]
-struct CugraphResultPlanOptions {
+pub(super) struct CugraphPlanOptions {
     projection: Option<Vec<usize>>,
     limit: Option<usize>,
     subsumed_top_k_sort: Option<SortSpec>,
+    edge_ordering: Option<CugraphEdgeOrdering>,
 }
 
-impl CugraphResultPlanOptions {
+impl CugraphPlanOptions {
+    #[cfg(test)]
     fn new(projection: Option<Vec<usize>>, limit: Option<usize>) -> Self {
-        Self { projection, limit, subsumed_top_k_sort: None }
+        Self { projection, limit, ..Self::default() }
+    }
+
+    pub(super) fn for_sql_call(edge_ordering: Option<CugraphEdgeOrdering>) -> Self {
+        Self { edge_ordering, ..Self::default() }
     }
 }
 

@@ -1,7 +1,7 @@
 WITH layout AS (
   SELECT vertex, x, y
   FROM cugraph_force_atlas2(
-    edges => (SELECT src, dst FROM attention_ego_edges), max_iter => 500, seed => 42)),
+    edges => (SELECT src, dst FROM attention_ego_edges), max_iterations => 500, seed => 42)),
 community AS (
   SELECT vertex, community
   FROM cugraph_louvain(edges => (SELECT src, dst FROM attention_ego_edges)))

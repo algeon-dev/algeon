@@ -45,9 +45,11 @@ Use one integer type for all vertex and edge IDs. For string vertices, mix the l
 
 | Option | Type | Default | Constraints | Description |
 | --- | --- | --- | --- | --- |
-| `epsilon` | `number` | `0.00001` | &gt; 0 | positive convergence tolerance |
+| `duplicate_edges` | `string` | `"last"` | one of `"error"`, `"last"` | rule for edges that share a vertex pair: 'error' fails the query, 'last' keeps the last input row |
+| `fail_on_nonconvergence` | `boolean` | `true` |  | whether a run that reaches max_iterations without converging is an error; false returns the last iterate |
 | `max_iterations` | `integer` | `100` | min 1; max 4294967295 | maximum iteration count, at least 1 |
 | `normalize` | `boolean` | `false` |  | whether HITS scores are normalized |
+| `tolerance` | `number` | `0.00001` | &gt; 0 | positive convergence tolerance |
 
 <span id="graph-construction-options" />
 

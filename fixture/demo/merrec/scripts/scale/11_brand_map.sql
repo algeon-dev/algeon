@@ -27,7 +27,7 @@ WITH fans AS (
   SELECT vertex AS brand_id, x, y
   FROM cugraph_force_atlas2(
     edges => (SELECT a AS src, b AS dst, CAST(similarity AS DOUBLE) AS weight FROM nearest WHERE rk <= 5),
-    directed => false, max_iter => 2000, barnes_hut_optimize => true,
+    directed => false, duplicate_edges => 'last', max_iterations => 2000, barnes_hut_optimize => true,
     outbound_attraction_distribution => true, lin_log_mode => true,
     scaling_ratio => 5, gravity => 5, seed => 42)
 ), brands AS (

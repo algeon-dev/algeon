@@ -7,7 +7,7 @@ use cugraph_sys::{
     cugraph_personalized_pagerank_allow_nonconvergence,
 };
 
-use super::CentralityResult;
+use super::{CentralityResult, non_convergence_error};
 use crate::{
     array::DeviceArrayView,
     cuda::{DeviceResourceKind, drop_device_resource},
@@ -35,9 +35,9 @@ use crate::{
 /// use cugraph::params::{ClosedUnitF64, IterationCount, NonNegativeF64};
 /// let params = PageRankParams {
 ///     alpha: ClosedUnitF64::new(0.9).unwrap(),
-///     epsilon: NonNegativeF64::new(1e-6).unwrap(),
+///     tolerance: NonNegativeF64::new(1e-6).unwrap(),
 ///     max_iterations: IterationCount::new(200).unwrap(),
-///     do_expensive_check: false,
+///     ..PageRankParams::default()
 /// };
 /// ```
 #[derive(Debug, Clone, Copy)]
@@ -45,11 +45,16 @@ use crate::{
 pub struct PageRankParams {
     /// Damping factor (default 0.85). Must be in the closed interval `[0.0, 1.0]`.
     pub alpha: ClosedUnitF64,
-    /// Convergence tolerance (default 1e-5). Must be non-negative. Zero
-    /// disables early convergence (always runs for `max_iterations`).
-    pub epsilon: NonNegativeF64,
+    /// Convergence tolerance (default 1e-5). Must be non-negative. A run with
+    /// zero never converges: it takes `max_iterations` iterations, and only
+    /// returns scores when `fail_on_nonconvergence` is `false`.
+    pub tolerance: NonNegativeF64,
     /// Maximum number of iterations (default 100). Must be at least 1.
     pub max_iterations: IterationCount,
+    /// Whether a run that does not converge is an error (default: `true`).
+    /// When `false`, the last iterate is returned and `converged()` on the
+    /// result reports the outcome.
+    pub fail_on_nonconvergence: bool,
     /// Whether to run expensive input validation checks in the C library
     /// (default: `false`).
     pub do_expensive_check: bool,
@@ -59,8 +64,9 @@ impl Default for PageRankParams {
     fn default() -> Self {
         Self {
             alpha: defaults::PAGERANK_ALPHA,
-            epsilon: defaults::PAGERANK_EPSILON,
+            tolerance: defaults::PAGERANK_TOLERANCE,
             max_iterations: defaults::PAGERANK_MAX_ITERATIONS,
+            fail_on_nonconvergence: true,
             do_expensive_check: false,
         }
     }
@@ -77,9 +83,13 @@ pub struct PersonalizedPageRankParams {
     /// Damping factor (default 0.85). Must be in the closed interval `[0.0, 1.0]`.
     pub alpha: ClosedUnitF64,
     /// Convergence tolerance (default 1e-5). Must be non-negative.
-    pub epsilon: NonNegativeF64,
+    pub tolerance: NonNegativeF64,
     /// Maximum number of iterations (default 100). Must be at least 1.
     pub max_iterations: IterationCount,
+    /// Whether a run that does not converge is an error (default: `true`).
+    /// When `false`, the last iterate is returned and `converged()` on the
+    /// result reports the outcome.
+    pub fail_on_nonconvergence: bool,
     /// Whether to run expensive input validation checks in the C library
     /// (default: `false`).
     pub do_expensive_check: bool,
@@ -89,8 +99,9 @@ impl Default for PersonalizedPageRankParams {
     fn default() -> Self {
         Self {
             alpha: defaults::PAGERANK_ALPHA,
-            epsilon: defaults::PAGERANK_EPSILON,
+            tolerance: defaults::PAGERANK_TOLERANCE,
             max_iterations: defaults::PAGERANK_MAX_ITERATIONS,
+            fail_on_nonconvergence: true,
             do_expensive_check: false,
         }
     }
@@ -152,8 +163,9 @@ pub(crate) fn pagerank<V: CugraphElement, W: CugraphElement>(
         handle,
         graph,
         params.alpha,
-        params.epsilon,
+        params.tolerance,
         params.max_iterations,
+        params.fail_on_nonconvergence,
         params.do_expensive_check,
         precomputed_weights,
         initial_guess,
@@ -175,8 +187,9 @@ pub(crate) fn personalized_pagerank<V: CugraphElement, W: CugraphElement>(
         handle,
         graph,
         params.alpha,
-        params.epsilon,
+        params.tolerance,
         params.max_iterations,
+        params.fail_on_nonconvergence,
         params.do_expensive_check,
         precomputed_weights,
         initial_guess,
@@ -191,8 +204,9 @@ fn pagerank_impl<V: CugraphElement, W: CugraphElement>(
     handle: &EnteredContext<'_>,
     graph: &mut Graph<Transposed>,
     alpha: ClosedUnitF64,
-    epsilon: NonNegativeF64,
+    tolerance: NonNegativeF64,
     max_iterations: IterationCount,
+    fail_on_nonconvergence: bool,
     do_expensive_check: bool,
     precomputed_weights: Option<&PrecomputedWeights<'_, V, W>>,
     initial_guess: Option<&InitialGuess<'_, V, W>>,
@@ -268,7 +282,7 @@ fn pagerank_impl<V: CugraphElement, W: CugraphElement>(
                 ig_verts_ptr,
                 ig_vals_ptr,
                 alpha.get(),
-                epsilon.get(),
+                tolerance.get(),
                 usize::from(max_iterations),
                 to_bool_t(do_expensive_check),
                 &mut result,
@@ -284,7 +298,7 @@ fn pagerank_impl<V: CugraphElement, W: CugraphElement>(
                 personalization_verts_ptr,
                 personalization_vals_ptr,
                 alpha.get(),
-                epsilon.get(),
+                tolerance.get(),
                 usize::from(max_iterations),
                 to_bool_t(do_expensive_check),
                 &mut result,
@@ -302,7 +316,18 @@ fn pagerank_impl<V: CugraphElement, W: CugraphElement>(
     let result = require_non_null(result, operation, "centrality_result")?;
 
     // SAFETY: on success, cuGraph returns ownership of `result` to the caller.
-    unsafe { CentralityResult::from_raw(result, handle.device(), handle.runtime_bound_lease()) }
+    let result = unsafe { CentralityResult::from_raw(result, handle.device(), handle.runtime_bound_lease())? };
+    if fail_on_nonconvergence && !result.converged()? {
+        // PageRank stops once the summed absolute score change falls below tolerance.
+        return Err(non_convergence_error(
+            operation,
+            result.num_iterations(),
+            max_iterations,
+            tolerance,
+            "raise max_iterations or tolerance",
+        ));
+    }
+    Ok(result)
 }
 
 fn validate_vertex_dtype<V: CugraphElement>(

@@ -44,7 +44,7 @@ fn pagerank_plan(edge_schema: Arc<ArrowSchema>) -> plan::QueryPlan {
             directed: true,
             renumber: true,
             policy: plan::GraphConstructionPolicy::RawLibcugraph,
-            distinct_edge_pairs: false,
+            ..Default::default()
         },
         params,
         Arc::clone(&output_schema),
@@ -71,7 +71,7 @@ fn bfs_plan(edge_schema: Arc<ArrowSchema>) -> plan::QueryPlan {
                     directed: true,
                     renumber: true,
                     policy: plan::GraphConstructionPolicy::RawLibcugraph,
-                    distinct_edge_pairs: false,
+                    ..Default::default()
                 },
                 params,
                 Arc::clone(&output_schema),

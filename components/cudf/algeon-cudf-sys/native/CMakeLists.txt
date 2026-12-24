@@ -395,17 +395,6 @@ set(CUDF_RUST_CARGO_LINK_MANIFEST "${CMAKE_CURRENT_BINARY_DIR}/cargo-link.txt")
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/cargo-link.txt.in" "${CUDF_RUST_CARGO_LINK_MANIFEST}" @ONLY)
 
 install(TARGETS cudf_rust cudf_rust_rmm_interop LIBRARY DESTINATION lib)
-# Headers install under include/cudf_rust/. CMake installs update files but
-# does not remove outputs that disappeared from the install manifest, so any
-# top-level include/*.h left in the prefix is removed here.
-install(
-  CODE [[
-    file(GLOB cudf_rust_legacy_public_headers "${CMAKE_INSTALL_PREFIX}/include/*.h")
-    if(cudf_rust_legacy_public_headers)
-      file(REMOVE ${cudf_rust_legacy_public_headers})
-    endif()
-  ]]
-)
 # Prebuilt discovery compares the installed headers with the crate's, so a
 # header that left the source tree (or test_support.h from an earlier
 # test-hooks install) must not survive in the prefix.

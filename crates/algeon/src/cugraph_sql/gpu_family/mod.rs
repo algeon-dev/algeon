@@ -19,13 +19,12 @@ use datafusion::{
 use serde_json::{Value, json};
 
 use super::{
-    CUGRAPH_EDGE_WEIGHT_COLUMN, CUGRAPH_OPERATION_REGISTRY, CugraphAlgorithm, CugraphBfsSource, CugraphBfsSourceVertex,
-    CugraphLogicalNode, CugraphRelationRole, CugraphSqlConfig, CugraphVertexIdDomain,
+    CUGRAPH_EDGE_WEIGHT_COLUMN, CUGRAPH_OPERATION_REGISTRY, CugraphAlgorithm, CugraphLogicalNode, CugraphRelationRole,
+    CugraphSqlConfig, CugraphVertexIdDomain,
     definitions::{
-        CugraphAllowedValue, CugraphArgumentDefinition, CugraphArgumentKind, CugraphArgumentType, CugraphDefaultValue,
+        CugraphAllowedValue, CugraphArgumentDefinition, CugraphArgumentKind, CugraphArgumentType,
         CugraphRelationColumnType, CugraphValueDefinition, CugraphValueRange, arguments_for_algorithm,
     },
-    error::invalid_option,
     options,
     relation_planner::relation_role,
 };
@@ -33,7 +32,7 @@ use crate::{
     error::{DataFusionErrorExt, Error, datafusion_error_human_message},
     gpu_functions::{
         GpuCallProblem, GpuCallProblems, GpuCallRequest, GpuCallValidation, GpuFunctionAvailability,
-        GpuFunctionDescriptor, GpuFunctionFamily, REQUIRED_FEATURE_DISABLED, argument_of,
+        GpuFunctionDescriptor, GpuFunctionFamily, GpuFunctionInvocation, REQUIRED_FEATURE_DISABLED, argument_of,
     },
 };
 
@@ -170,10 +169,15 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
             problems.check_options(
                 &mut values,
                 |values| {
-                    let mut values = values.clone();
-                    options::require_declared_options(algorithm, &values)?;
-                    let source = take_source(algorithm, &mut values)?;
-                    CugraphLogicalNode::try_new(algorithm, inputs.clone(), roles.clone(), values, source, &self.config)
+                    options::require_declared_options(algorithm, values)?;
+                    CugraphLogicalNode::try_new(
+                        algorithm,
+                        inputs.clone(),
+                        roles.clone(),
+                        values.clone(),
+                        &self.config,
+                        GpuFunctionInvocation::mint("cugraph"),
+                    )
                 },
                 failing_option,
                 project,
@@ -222,9 +226,10 @@ fn check_value_options(
 ) -> Result<(), Error> {
     let mut values = values.clone();
     options::require_declared_options(algorithm, &values)?;
-    let source = take_source(algorithm, &mut values)?;
+    let source = options::take_source(algorithm, &mut values)?;
     let (mut graph_options, mut params) = options::default_options(algorithm, config, source)?;
-    options::apply_options(algorithm, &values, &mut graph_options, &mut params)
+    options::apply_options(algorithm, &values, &mut graph_options, &mut params)?;
+    options::validate_option_combinations(algorithm, &params)
 }
 
 fn descriptor(
@@ -318,59 +323,6 @@ async fn resolve_schema_input(session: &dyn Session, reference: TableReference) 
     LogicalPlanBuilder::scan(reference, provider_as_source(provider), None)
         .and_then(LogicalPlanBuilder::build)
         .map_err(|error| error.to_string())
-}
-
-/// Extracts the source selector options. `values` has already been checked
-/// against the declared option names, so a present selector is declared.
-fn take_source(
-    algorithm: CugraphAlgorithm,
-    values: &mut serde_json::Map<String, Value>,
-) -> Result<Option<CugraphBfsSource>, Error> {
-    let scalar = values.remove("source_vertex");
-    let array = values.remove("source_vertices");
-    if scalar.is_some() && array.is_some() {
-        return Err(invalid_argument("source_vertices", "source_vertex and source_vertices are mutually exclusive"));
-    }
-    let source = match scalar {
-        Some(value) => Some(CugraphBfsSource::Scalar(vertex_value(&value, "source_vertex")?)),
-        None => match array {
-            Some(Value::Array(values)) if !values.is_empty() => {
-                let vertices =
-                    values.iter().map(|value| vertex_value(value, "source_vertices")).collect::<Result<Vec<_>, _>>()?;
-                let string_domain = vertices[0].is_utf8();
-                if vertices.iter().any(|vertex| vertex.is_utf8() != string_domain) {
-                    return Err(invalid_argument(
-                        "source_vertices",
-                        "source_vertices must not mix integer and string values",
-                    ));
-                }
-                Some(CugraphBfsSource::LiteralList(vertices))
-            },
-            Some(_) => {
-                return Err(invalid_argument("source_vertices", "source_vertices must be a non-empty array"));
-            },
-            None => None,
-        },
-    };
-    if algorithm == CugraphAlgorithm::Sssp && source.is_none() {
-        return Err(invalid_argument("source_vertex", "cugraph_sssp requires source_vertex"));
-    }
-    Ok(source)
-}
-
-fn vertex_value(value: &Value, argument: &'static str) -> Result<CugraphBfsSourceVertex, Error> {
-    match value {
-        Value::Number(value) => value
-            .as_i64()
-            .map(CugraphBfsSourceVertex::Int64)
-            .ok_or_else(|| invalid_argument(argument, "vertex value must fit Int64")),
-        Value::String(value) => Ok(CugraphBfsSourceVertex::Utf8(value.clone())),
-        _ => Err(invalid_argument(argument, "vertex value must be an integer or string")),
-    }
-}
-
-fn invalid_argument(argument: &'static str, message: &str) -> Error {
-    invalid_option(message).with_log_safe_fact("argument", argument)
 }
 
 fn normalized_value_options(
@@ -672,13 +624,7 @@ fn configured_default(
     definition: CugraphValueDefinition,
     config: &CugraphSqlConfig,
 ) -> Option<Value> {
-    let graph = algorithm.effective_default_graph_options(&config.default_graph_options);
-    match definition.default {
-        CugraphDefaultValue::GraphDirected => Some(json!(graph.directed)),
-        CugraphDefaultValue::GraphRenumber => Some(json!(graph.renumber)),
-        CugraphDefaultValue::GraphConstructionPolicy => Some(json!(graph.construction_policy.as_str())),
-        default => default.resolve(algorithm),
-    }
+    definition.default.resolve(algorithm, &config.default_graph_options)
 }
 
 fn relation_column_type(column_type: CugraphRelationColumnType) -> &'static str {

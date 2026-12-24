@@ -12,8 +12,7 @@ use super::{
 };
 use crate::{
     plan::{
-        EdgeDedupStrategy, EdgeWeightCombiner, MlAlgorithm, MlRelationRole, VectorAlgorithm, VectorAlgorithmNode,
-        VectorAlgorithmParams,
+        GraphDuplicateEdges, MlAlgorithm, MlRelationRole, VectorAlgorithm, VectorAlgorithmNode, VectorAlgorithmParams,
     },
     policy::PlanningPolicy,
 };
@@ -149,10 +148,8 @@ pub enum NodeOperator {
     EdgeNormalize {
         /// Whether reverse edges are inserted for undirected processing.
         add_reverse: bool,
-        /// Duplicate-edge handling requested by the graph operation.
-        dedup: EdgeDedupStrategy,
-        /// Weight-combining rule applied when duplicate edges are collapsed.
-        weight_combiner: EdgeWeightCombiner,
+        /// Rule for edges that share a vertex pair.
+        duplicate_edges: GraphDuplicateEdges,
     },
     /// cuGraph algorithm execution over a constructed graph.
     GraphAlgorithm {

@@ -32,7 +32,7 @@ pub struct VectorCagraParams {
     pub dataset: VectorRelationBinding,
     /// Dense query rows matched against the dataset.
     pub queries: VectorRelationBinding,
-    /// Number of neighbors returned per query row.
+    /// Neighbors requested per query row; a smaller dataset caps the search at its row count.
     pub k: usize,
     /// Distance or similarity used to rank neighbors.
     pub metric: VectorDistanceMetric,

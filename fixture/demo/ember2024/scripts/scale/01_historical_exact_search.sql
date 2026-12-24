@@ -31,7 +31,7 @@ FROM cuvs_brute_force_knn(
     dataset => (SELECT id, vector FROM train_index ORDER BY id),
     queries => (SELECT id, vector FROM test_queries ORDER BY id),
     k => 10,
-    metric => 'l2_expanded'
+    metric => 'sqeuclidean'
 ) n
 JOIN ember_metadata_test qm ON qm.id = n.query_id
 JOIN ember_metadata_train tm ON tm.id = n.neighbor_id

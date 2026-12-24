@@ -45,10 +45,11 @@ Use one integer type for all vertex and edge IDs. For string vertices, mix the l
 
 | Option | Type | Default | Constraints | Description |
 | --- | --- | --- | --- | --- |
-| `evs_tolerance` | `number` | `0.01` | min 0; &lt; 1 | eigenvalue solver tolerance in [0, 1) |
+| `duplicate_edges` | `string` | `"last"` | one of `"error"`, `"last"` | rule for edges that share a vertex pair: 'error' fails the query, 'last' keeps the last input row |
 | `n_clusters` | `integer` | `2` | min 2; max 2147483647 | number of spectral clusters, at least 2 |
 | `n_eigenvectors` | `integer` | `2` | min 2; max 2147483647 | number of smallest-eigenvalue Laplacian eigenvectors in the embedding, from 2 to n_clusters; the first is constant on a connected graph |
 | `seed` | `integer` | `0` | min 0; max 18446744073709552000 | random initialization seed |
+| `tolerance` | `number` | `0.01` | min 0; &lt; 1 | eigenvalue solver tolerance in [0, 1) |
 
 <span id="graph-construction-options" />
 

@@ -23,8 +23,10 @@ pub(super) fn datafusion_error_to_flight_error(
     correlation_id: Option<&str>,
     terminal: &CoordinatorExecutionTerminal,
     operation: &'static str,
+    has_bound_values: bool,
 ) -> FlightError {
-    let (status, captured) = datafusion_error_to_status_and_capture(error, operation, FailedStatement::Other);
+    let (status, captured) =
+        query_error_to_status_and_capture(error, operation, FailedStatement::Other, has_bound_values);
     let status = status_with_query_id_and_correlation_id(status, query_id, correlation_id);
     terminal.finish_captured("stream", &status, captured);
     FlightError::from(status)
@@ -41,6 +43,28 @@ pub(super) fn datafusion_error_to_status_and_capture(
     let captured = datafusion_error_to_captured_error(&error, operation, statement);
     let status = datafusion_error_to_status_for_operation(error, operation, statement);
     (status, captured)
+}
+
+/// [`datafusion_error_to_status_and_capture`] for a query that can run with
+/// bound parameter values. The status, the query stats and the log line then
+/// carry no text that can quote one.
+pub(super) fn query_error_to_status_and_capture(
+    error: DataFusionError,
+    operation: &'static str,
+    statement: FailedStatement,
+    has_bound_values: bool,
+) -> (Status, CapturedError) {
+    if !has_bound_values {
+        return datafusion_error_to_status_and_capture(error, operation, statement);
+    }
+    let error = match error.find_algeon_error() {
+        Some(adapter) if is_expired_deadline(adapter) => {
+            query_timeout_error().with_source(error).without_bound_values()
+        },
+        Some(adapter) => adapter.without_bound_values(),
+        None => Error::from_datafusion_error(error, operation, statement).without_bound_values(),
+    };
+    adapter_error_to_status_and_capture(error)
 }
 
 pub(super) fn adapter_error_to_status_and_capture(error: Error) -> (Status, CapturedError) {
@@ -61,6 +85,7 @@ pub(super) fn arrow_flight_error_to_status_and_capture(
     error: FlightError,
     operation: &'static str,
     message: &'static str,
+    has_bound_values: bool,
 ) -> (Status, CapturedError) {
     match error {
         FlightError::Tonic(status) => {
@@ -69,8 +94,22 @@ pub(super) fn arrow_flight_error_to_status_and_capture(
             (status, captured)
         },
         error => {
-            adapter_error_to_status_and_capture(Error::new(ErrorCode::Internal, operation, message).with_source(error))
+            let error = Error::new(ErrorCode::Internal, operation, message).with_source(error);
+            adapter_error_to_status_and_capture(if has_bound_values { error.without_bound_values() } else { error })
         },
+    }
+}
+
+/// The statement that the gates below judge: `plan` without the `EXPLAIN` and
+/// `EXPLAIN ANALYZE` around it. `EXPLAIN ANALYZE` runs its statement, and
+/// DataFusion accepts one inside another `EXPLAIN`.
+pub(super) fn explained_statement(mut plan: &LogicalPlan) -> &LogicalPlan {
+    loop {
+        plan = match plan {
+            LogicalPlan::Explain(explain) => &explain.plan,
+            LogicalPlan::Analyze(analyze) => &analyze.input,
+            _ => return plan,
+        };
     }
 }
 
@@ -102,7 +141,7 @@ pub(super) fn flight_result_schema(state: &SessionState, plan: &LogicalPlan) -> 
 }
 
 pub(super) fn verify_statement_query_plan(plan: &LogicalPlan) -> Result<()> {
-    match plan {
+    match explained_statement(plan) {
         LogicalPlan::Ddl(DdlStatement::CreateExternalCatalog(_) | DdlStatement::DropCatalog(_)) => {
             Err(catalog_ddl_unsupported_error("algeon_datafusion.server.flight.get_flight_info_statement.verify_plan"))
         },
@@ -120,7 +159,7 @@ pub(super) fn verify_statement_query_plan(plan: &LogicalPlan) -> Result<()> {
 }
 
 pub(super) fn verify_prepared_query_plan(plan: &LogicalPlan) -> Result<()> {
-    match plan {
+    match explained_statement(plan) {
         // DDL carries no result set, but DataFusion executes it eagerly in
         // `execute_logical_plan` and yields an empty stream. The shared do_get
         // path (`execute_ticket`) runs that identically for statement and

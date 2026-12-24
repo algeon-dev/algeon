@@ -248,7 +248,7 @@ fn registry_and_options_are_operation_specific() {
         let canonical = canonicalize_cuml_options(operation, raw).unwrap();
         if operation == CumlOperation::Tsvd {
             assert_eq!(canonical["solver"], "cov_eig_dq");
-            assert_eq!(canonical["n_iterations"], 15);
+            assert_eq!(canonical["max_iterations"], 15);
         }
         for invalid in [
             r#"{"input":{"id":"id","vector":{"columns":["x0","x1"]}},"extra":0}"#,

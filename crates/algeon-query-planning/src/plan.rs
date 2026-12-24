@@ -44,14 +44,14 @@ pub(crate) use estimates::{advisory_output_bytes, advisory_output_rows, estimate
 pub use facts::PlanFacts;
 pub use gpu_function_options::{
     DenseVectorBinding, GpuOptionDefinition, GpuOptionKind, GpuOptionValidationError, GpuOutputFieldDefinition,
-    RELATION_ID_TYPES, RelationIdType, VectorElementType,
+    RELATION_ID_TYPES, RelationIdType, VectorElementType, quoted_alternatives,
 };
 pub use graph_algorithm::{
-    DEFAULT_BETWEENNESS_EXACT_VERTEX_THRESHOLD, EdgeDedupStrategy, EdgeNormalizeSpec, EdgeWeightCombiner,
-    EmptyGraphEdgeInputAction, EmptyGraphInputPolicy, EmptyGraphSideInputPolicy, GRAPH_OPERATION_REGISTRY,
-    GraphAlgorithm, GraphAlgorithmNode, GraphAlgorithmParams, GraphAlgorithmSpec, GraphBetweennessCentralityParams,
-    GraphBetweennessSeeds, GraphBfsEndpointPolicy, GraphBfsParams, GraphBfsPathOutput, GraphBfsPredicateInputs,
-    GraphConstructionOptions, GraphConstructionPolicy, GraphCoreNumberParams, GraphDegreesAllParams, GraphEcgParams,
+    DEFAULT_BETWEENNESS_EXACT_VERTEX_THRESHOLD, EdgeNormalizeSpec, EmptyGraphEdgeInputAction, EmptyGraphInputPolicy,
+    EmptyGraphSideInputPolicy, GRAPH_OPERATION_REGISTRY, GraphAlgorithm, GraphAlgorithmNode, GraphAlgorithmParams,
+    GraphAlgorithmSpec, GraphBetweennessCentralityParams, GraphBetweennessSeeds, GraphBfsEndpointPolicy,
+    GraphBfsParams, GraphBfsPathOutput, GraphBfsPredicateInputs, GraphConstructionOptions, GraphConstructionPolicy,
+    GraphCoreNumberParams, GraphDegreesAllParams, GraphDuplicateEdges, GraphEcgParams,
     GraphEdgeBetweennessCentralityParams, GraphEdgeColumnBindings, GraphEdgePredicateInput,
     GraphEigenvectorCentralityParams, GraphForceAtlas2InitialPositionsInput, GraphForceAtlas2Params,
     GraphForceAtlas2VertexAttributesInput, GraphHitsParams, GraphInDegreesAllParams, GraphKCoreDegreeType,

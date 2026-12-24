@@ -8,12 +8,12 @@ use query_planning::plan::{
     MlLogisticRegressionParams, MlRandomForestParams, MlRelationBinding, MlSplitCriterion, MlTsvdParams, MlUmapInit,
     MlUmapParams, VectorRowIdBinding,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::{
     CumlOperation, DenseVectorBinding, MlRelationRole, canonicalize_cuml_options,
     error::{ERRORS, invalid_option},
-    model_store::{ForestModelReference, ForestOutputRequest},
+    model_store::{ForestFeatureBinding, ForestModelReference, ForestOutputRequest},
 };
 use crate::{
     error::Result,
@@ -80,6 +80,29 @@ impl CumlValidatedOptions {
         &self.bindings
     }
 
+    /// These options with the feature columns of `role` in the order `columns`.
+    pub(super) fn with_feature_columns(
+        &self,
+        operation: CumlOperation,
+        role: MlRelationRole,
+        columns: &[String],
+    ) -> Result<Self> {
+        let mut options = self.value_options.clone();
+        for binding in &self.bindings {
+            let vector = match binding.features() {
+                _ if binding.relation_role == role => json!({"columns": columns}),
+                DenseVectorBinding::Columns(columns) => json!({"columns": columns}),
+                DenseVectorBinding::VectorColumn(column) => json!({"column": column}),
+            };
+            let mut relation = json!({"id": binding.id(), "vector": vector});
+            if let Some(label) = binding.label() {
+                relation["label"] = json!(label);
+            }
+            options.insert(binding.relation_role.as_str().to_owned(), relation);
+        }
+        validate_options(operation, &Value::Object(options).to_string())
+    }
+
     pub(crate) fn params(&self) -> &CumlParams {
         &self.params
     }
@@ -129,7 +152,18 @@ pub(super) fn validate_options(operation: CumlOperation, raw: &str) -> Result<Cu
     let canonical = canonicalize_cuml_options(operation, raw)
         .map_err(|error| invalid_option(operation, error.code(), error.argument(), error.message()))?;
     let options = dense_relation_function(operation).canonical_options(&canonical);
-    let bindings = operation
+    let bindings = relation_bindings(operation, &options)?;
+    let params = algorithm_params(operation, &options, &bindings)?;
+    let value_options = options.value_options(operation.descriptor().options);
+    Ok(CumlValidatedOptions { canonical_json: Value::Object(canonical).to_string(), value_options, bindings, params })
+}
+
+/// The relation bindings in `options`, in relation-role order.
+pub(super) fn relation_bindings(
+    operation: CumlOperation,
+    options: &CanonicalOptions<'_>,
+) -> Result<Vec<CumlRelationBinding>> {
+    operation
         .descriptor()
         .relation_roles
         .iter()
@@ -137,10 +171,7 @@ pub(super) fn validate_options(operation: CumlOperation, raw: &str) -> Result<Cu
             let binding = options.relation_binding(relation_role.as_str())?;
             Ok(CumlRelationBinding { relation_role, id: binding.id, features: binding.vector, label: binding.label })
         })
-        .collect::<Result<Vec<_>>>()?;
-    let params = algorithm_params(operation, &options, &bindings)?;
-    let value_options = options.value_options(operation.descriptor().options);
-    Ok(CumlValidatedOptions { canonical_json: Value::Object(canonical).to_string(), value_options, bindings, params })
+        .collect()
 }
 
 fn algorithm_params(
@@ -170,8 +201,8 @@ fn algorithm_params(
                     ("cov_eig_jacobi", MlDecompositionSolver::CovEigJacobi),
                 ],
             )?;
-            params.tolerance = options.f64("tol")?;
-            params.n_iterations = options.u32("n_iterations")?;
+            params.tolerance = options.f64("tolerance")?;
+            params.max_iterations = options.u32("max_iterations")?;
             MlAlgorithmParams::Tsvd(params)
         },
         CumlOperation::Hdbscan => {
@@ -192,13 +223,14 @@ fn algorithm_params(
             let mut params = MlLogisticRegressionParams::new(relation(0), relation(1));
             params.penalty_l1 = options.f64("penalty_l1")?;
             params.penalty_l2 = options.f64("penalty_l2")?;
-            params.max_iter = options.usize("max_iter")?;
-            params.linesearch_max_iter = options.usize("linesearch_max_iter")?;
+            params.max_iterations = options.usize("max_iterations")?;
+            params.linesearch_max_iterations = options.usize("linesearch_max_iterations")?;
             params.lbfgs_memory = options.usize("lbfgs_memory")?;
             params.fit_intercept = options.bool("fit_intercept")?;
             params.penalty_normalized = options.bool("penalty_normalized")?;
-            params.grad_tol = options.f64("grad_tol")?;
-            params.change_tol = options.f64("change_tol")?;
+            params.tolerance = options.f64("tolerance")?;
+            params.change_tolerance = options.f64("change_tolerance")?;
+            params.fail_on_nonconvergence = options.bool("fail_on_nonconvergence")?;
             MlAlgorithmParams::LogisticRegression(params)
         },
         CumlOperation::RandomForestClassifier | CumlOperation::RandomForestRegressor => {
@@ -234,6 +266,10 @@ fn algorithm_params(
                     "output",
                     &[("scores", ForestOutputRequest::Scores), ("class_index", ForestOutputRequest::ClassIndex)],
                 )?,
+                feature_binding: options.choice(
+                    "feature_binding",
+                    &[("name", ForestFeatureBinding::Name), ("position", ForestFeatureBinding::Position)],
+                )?,
             };
             return Ok(CumlParams::ForestPredict { input: relation(0), model });
         },
@@ -251,7 +287,7 @@ fn algorithm_params(
             params.negative_sample_rate = options.usize("negative_sample_rate")?;
             params.init =
                 options.choice("init", &[("spectral", MlUmapInit::Spectral), ("random", MlUmapInit::Random)])?;
-            params.random_state = options.u64("random_state")?;
+            params.seed = options.u64("seed")?;
             MlAlgorithmParams::Umap(params)
         },
     };

@@ -51,12 +51,12 @@ Feature values must be `Float32` or `Float64`.
 | `learning_rate` | `number` | no | `1` | greater than 0 | Positive embedding optimization rate. |
 | `local_connectivity` | `number` | no | `1` | minimum 0 | Local connectivity adjustment. |
 | `min_dist` | `number` | no | `0.1` | minimum 0 | Minimum distance between embedded points; at most spread. |
-| `n_components` | `integer` | no | `2` | minimum 1; maximum 2147483647 | Number of embedding dimensions. |
+| `n_components` | `integer` | no | `2` | minimum 1; maximum 2147483647 | Number of embedding dimensions. It decides the result columns, so it must be a literal. |
 | `n_epochs` | `integer` | no | `0` | minimum 0; maximum 2147483647 | Optimization epochs; zero selects the native default. |
 | `n_neighbors` | `integer` | no | `15` | minimum 1; maximum 2147483647 | Number of neighbors used to construct the manifold. |
 | `negative_sample_rate` | `integer` | no | `5` | minimum 1; maximum 2147483647 | Negative samples per positive edge. |
-| `random_state` | `integer` | no | `0` | minimum 0; maximum 18446744073709551615 | Seed for reproducible initialization. |
 | `repulsion_strength` | `number` | no | `1` | minimum 0 | Repulsive force applied during optimization. |
+| `seed` | `integer` | no | `0` | minimum 0; maximum 18446744073709551615 | Seed for reproducible initialization. |
 | `set_op_mix_ratio` | `number` | no | `1` | minimum 0; maximum 1 | Fuzzy-set intersection/union mix in [0, 1]. |
 | `spread` | `number` | no | `1` | greater than 0 | Positive scale for embedded point distances. |
 
@@ -76,8 +76,8 @@ import Examples from '../_examples/cuml_umap.mdx';
 
 ## Limits
 
-- L2SqrtExpanded distance, brute-force kNN, and deterministic mode are fixed.
+- Euclidean distance, brute-force kNN, and deterministic mode are fixed.
 - Float64 features, as wide columns or list elements, are narrowed to Float32 on the device before training or inference. Each value rounds to the nearest Float32, which keeps about seven significant digits; a value beyond the Float32 range becomes infinite and fails the query.
 - Empty input returns an empty result. Other inputs require n_neighbors &lt; rows, checked at execution.
 - min_dist must not exceed spread. The fit and embedding are query-local.
-- random_state seeds the spectral initialization, the edge shuffle, and negative sampling.
+- seed seeds the spectral initialization, the edge shuffle, and negative sampling.

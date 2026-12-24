@@ -45,9 +45,10 @@ Use one integer type for all vertex and edge IDs. For string vertices, mix the l
 
 | Option | Type | Default | Constraints | Description |
 | --- | --- | --- | --- | --- |
+| `duplicate_edges` | `string` | `"last"` | one of `"error"`, `"last"` | rule for edges that share a vertex pair: 'error' fails the query, 'last' keeps the last input row |
 | `max_level` | `integer` | `100` | min 1; max 4294967295 | maximum hierarchy level, at least 1 |
 | `resolution` | `number` | `1` | &gt; 0 | positive community resolution |
-| `threshold` | `number` | `1e-7` | min 0 | non-negative convergence threshold |
+| `tolerance` | `number` | `1e-7` | min 0 | non-negative convergence tolerance |
 
 <span id="graph-construction-options" />
 

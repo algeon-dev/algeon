@@ -1254,7 +1254,7 @@ fn native_execution_metrics_set() -> MetricsSet {
         .with_new_label("weight_column", "weight")
         .with_new_label("directed", "true")
         .with_new_label("renumber", "true")
-        .with_new_label("algorithm_parameters", "alpha=0.85,epsilon=0.000001,max_iterations=100")
+        .with_new_label("algorithm_parameters", "alpha=0.85,tolerance=0.000001,max_iterations=100")
         .with_new_label("algorithm_metadata", "converged=true,iterations=12")
         .with_new_label("input_rows", "6")
         .with_new_label("input_columns", "3")

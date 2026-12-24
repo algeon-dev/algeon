@@ -9,16 +9,25 @@ use datafusion::{
     physical_planner::{ExtensionPlanner, PhysicalPlanner},
 };
 #[cfg(feature = "cugraph")]
-use datafusion::{common::DataFusionError, execution::SessionState};
+use datafusion::{
+    common::DataFusionError,
+    execution::SessionState,
+    logical_expr::{Expr as DataFusionExpr, LogicalPlanBuilder, SortExpr as DataFusionSortExpr},
+    physical_expr::{LexOrdering, create_physical_sort_exprs},
+};
+#[cfg(feature = "cugraph")]
+use query_planning::expr::{Expr as NativeExpr, SortExpr as NativeSortExpr, SortSpec};
 
 #[cfg(not(feature = "cugraph"))]
 use super::planning::CugraphFeatureDisabledExec;
 #[cfg(feature = "cugraph")]
 use super::{
     CugraphAlgoExec,
+    exec::{CugraphEdgeOrdering, CugraphPlanOptions},
     planning::{literal_bfs_source_plan, validate_edge_source_schema},
 };
 use super::{CugraphLogicalNode, GpuIslandHostBoundaryConfig};
+use crate::gpu_functions::require_bound_call;
 #[cfg(feature = "cugraph")]
 use crate::{
     planner::native::InputPlanningSink,
@@ -46,15 +55,16 @@ impl ExtensionPlanner for CugraphExtensionPlanner {
         logical_inputs: &[&LogicalPlan],
         _physical_inputs: &[Arc<dyn ExecutionPlan>],
         session: &dyn Session,
-        _planning_ctx: &PhysicalPlanningContext,
+        planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        require_bound_call(node)?;
         let Some(node) = node.as_any().downcast_ref::<CugraphLogicalNode>() else {
             return Ok(None);
         };
 
         #[cfg(not(feature = "cugraph"))]
         {
-            let _ = (planner, logical_inputs, session, self.host_boundary_config);
+            let _ = (planner, logical_inputs, session, self.host_boundary_config, planning_ctx);
             let exec = CugraphFeatureDisabledExec::new(node.spec().algorithm, node.output_schema(), None, None)?;
             return Ok(Some(Arc::new(exec) as Arc<dyn ExecutionPlan>));
         }
@@ -65,6 +75,7 @@ impl ExtensionPlanner for CugraphExtensionPlanner {
                 DataFusionError::Plan("cuGraph extension planning requires a DataFusion SessionState".to_string())
             })?;
             let native_execution_config = planning_native_execution_config(session);
+            let edge_ordering = plan_edge_ordering(node, logical_inputs[0], session, planning_ctx)?;
             // Each input is planned on its own state because a native input
             // root becomes a GPU-resident producer named for its role. The
             // outcomes of that planning are labelled with the function and the
@@ -87,6 +98,18 @@ impl ExtensionPlanner for CugraphExtensionPlanner {
             for (index, (input, relation)) in logical_inputs.iter().zip(node.roles()).enumerate() {
                 let role = if index == 0 { "edge".to_string() } else { format!("predicate_{index}") };
                 let (state, sink) = planning_state(&role);
+                // Give the nested planner the sort so it can lower it together
+                // with a resident edge scan. The graph exec requires the same
+                // order when the outer physical optimizer handles its inputs.
+                let ordered_edges;
+                let input = if index == 0 && matches!(edge_ordering, Some(CugraphEdgeOrdering::Input(_))) {
+                    ordered_edges = LogicalPlanBuilder::from((*input).clone())
+                        .sort(node.edge_ordering().iter().cloned())?
+                        .build()?;
+                    &ordered_edges
+                } else {
+                    *input
+                };
                 children.push(planner.create_physical_plan(input, &state).await?);
                 let mut report = sink.take();
                 report.label_relation_input(&format!("{function}.{}", relation.as_str()));
@@ -101,12 +124,11 @@ impl ExtensionPlanner for CugraphExtensionPlanner {
                 predicate_sources.push(source);
             }
             predicate_sources.extend(children);
-            let exec = CugraphAlgoExec::try_new_with_gpu_result_input_name(
+            let exec = CugraphAlgoExec::try_new_with_plan_options(
                 node.spec().clone(),
                 edge_source,
                 predicate_sources,
-                None,
-                None,
+                CugraphPlanOptions::for_sql_call(edge_ordering),
                 native_execution_config,
                 self.host_boundary_config,
                 node.gpu_result_input_name().to_string(),
@@ -115,4 +137,32 @@ impl ExtensionPlanner for CugraphExtensionPlanner {
             Ok(Some(Arc::new(exec) as Arc<dyn ExecutionPlan>))
         }
     }
+}
+
+#[cfg(feature = "cugraph")]
+fn plan_edge_ordering(
+    node: &CugraphLogicalNode,
+    edges: &LogicalPlan,
+    session: &dyn Session,
+    planning_ctx: &PhysicalPlanningContext,
+) -> Result<Option<CugraphEdgeOrdering>> {
+    if node.edge_ordering().is_empty() {
+        return Ok(None);
+    }
+    let domain = validate_edge_source_schema(node.spec(), edges.schema().inner())?;
+    if domain.requires_mapping(node.spec().algorithm) {
+        let keys = node.edge_ordering().iter().map(mapped_edge_sort_key).collect::<Result<Vec<_>>>()?;
+        return Ok(Some(CugraphEdgeOrdering::Mapped(SortSpec::new(keys))));
+    }
+    let ordering =
+        create_physical_sort_exprs(node.edge_ordering(), edges.schema(), session.execution_props(), planning_ctx)?;
+    Ok(LexOrdering::new(ordering).map(CugraphEdgeOrdering::Input))
+}
+
+#[cfg(feature = "cugraph")]
+fn mapped_edge_sort_key(sort: &DataFusionSortExpr) -> Result<NativeSortExpr> {
+    let DataFusionExpr::Column(column) = &sort.expr else {
+        return Err(DataFusionError::Internal("cuGraph edge sort key must refer to an input column".to_string()));
+    };
+    Ok(NativeSortExpr::new(NativeExpr::column(&column.name), !sort.asc, sort.nulls_first))
 }

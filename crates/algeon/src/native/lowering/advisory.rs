@@ -111,6 +111,7 @@ pub(super) fn attach_input(
         },
         NormalizedNativeInput::LiteralSource(source) => match source {
             NormalizedNativeLiteralSource::PlaceholderRow(plan) => *plan,
+            NormalizedNativeLiteralSource::ListLiteralRow(plan) => *plan,
             NormalizedNativeLiteralSource::Empty(plan) => *plan,
             NormalizedNativeLiteralSource::Memory(plan) => *plan,
         },

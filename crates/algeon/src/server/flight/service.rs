@@ -13,7 +13,7 @@ use super::{
     PreparedStatementStore, QueryAdmission, QueryCancellation, QueryCoordinator, QueryCoordinatorConfig,
     QueryOwnership, QueryPlanningLease, Request, RuntimeObservationConfig, Schema, SessionContext, Status,
     adapter_error_status, arrow_flight_error_to_status_for_operation, datafusion_error_to_status_for_operation,
-    table_type_to_flight_sql,
+    explained_statement, table_type_to_flight_sql,
 };
 use crate::server::{
     TableListRefresher,
@@ -202,7 +202,7 @@ impl DatafusionAlgeonFlightSqlService {
     /// Refuses DDL when the server does not allow it from clients. `init_sql`
     /// runs its DDL before the service exists and does not pass here.
     pub(super) fn verify_client_ddl(&self, plan: &LogicalPlan, operation: &'static str) -> AdapterResult<()> {
-        if self.allow_client_ddl || !matches!(plan, LogicalPlan::Ddl(_)) {
+        if self.allow_client_ddl || !matches!(explained_statement(plan), LogicalPlan::Ddl(_)) {
             return Ok(());
         }
         Err(Error::new(

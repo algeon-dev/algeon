@@ -242,24 +242,6 @@ impl FilteredJoin {
         self.begin_probe_with_context(probe_keys, false, ctx, "filtered_join::begin_left_anti_probe_in")
     }
 
-    /// Return the exact output row count for a left semi probe using a borrowed execution override.
-    ///
-    /// This legacy sizing API does not retain probe membership. Bounded
-    /// callers that need to reserve state and then materialize indices from
-    /// the same probe must use [`Self::begin_left_semi_probe_in`] instead.
-    pub fn left_semi_join_size_in(&self, probe_keys: &TableView<'_>, ctx: Exec<'_>) -> Result<usize> {
-        self.probe_size_with_context(probe_keys, true, ctx, "filtered_join::left_semi_join_size_in")
-    }
-
-    /// Return the exact output row count for a left anti probe using a borrowed execution override.
-    ///
-    /// This legacy sizing API does not retain probe membership. Bounded
-    /// callers that need to reserve state and then materialize indices from
-    /// the same probe must use [`Self::begin_left_anti_probe_in`] instead.
-    pub fn left_anti_join_size_in(&self, probe_keys: &TableView<'_>, ctx: Exec<'_>) -> Result<usize> {
-        self.probe_size_with_context(probe_keys, false, ctx, "filtered_join::left_anti_join_size_in")
-    }
-
     /// Probe with left semi semantics using a borrowed execution override and
     /// an exact caller-supplied output row count.
     ///
@@ -300,49 +282,6 @@ impl FilteredJoin {
             ctx,
             "filtered_join::left_anti_join_indices_with_output_size_in",
         )
-    }
-
-    fn probe_size_with_context(
-        &self,
-        probe_keys: &TableView<'_>,
-        semi_join: bool,
-        ctx: Exec<'_>,
-        operation: &'static str,
-    ) -> Result<usize> {
-        let execution =
-            ResolvedExecution::many(probe_keys.execution_domain(), [self.build.execution_domain()], ctx, operation)?;
-        let mut out = 0usize;
-        let status = if semi_join {
-            unsafe {
-                cudf_sys::cudf_filtered_join_left_semi_join_size_ex(
-                    self.handle.handle.as_ptr(),
-                    probe_keys.raw_handle(),
-                    &mut out,
-                    execution.exec_options(),
-                )
-            }
-        } else {
-            unsafe {
-                cudf_sys::cudf_filtered_join_left_anti_join_size_ex(
-                    self.handle.handle.as_ptr(),
-                    probe_keys.raw_handle(),
-                    &mut out,
-                    execution.exec_options(),
-                )
-            }
-        };
-
-        error::check_status_in_with_details(
-            status,
-            operation,
-            [
-                ("join_type", if semi_join { "left_semi" } else { "left_anti" }.to_string()),
-                ("null_equality", format!("{:?}", self.options.null_eq()).to_lowercase()),
-                ("execution_authority", "resolved_domain".to_string()),
-                ("reservation_contract", "filtered_join_exact_output_size".to_string()),
-            ],
-        )?;
-        Ok(out)
     }
 
     fn probe_indices_with_output_size_in(

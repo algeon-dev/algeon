@@ -30,7 +30,7 @@ enables overlap prevention:
 CREATE OR REPLACE TABLE initial_layout AS
 SELECT vertex, x, y
 FROM cugraph_force_atlas2(
-  edges => (SELECT src, dst FROM attention_ego_edges), max_iter => 250, seed => 42);
+  edges => (SELECT src, dst FROM attention_ego_edges), max_iterations => 250, seed => 42);
 
 CREATE OR REPLACE VIEW layout_attributes AS
 SELECT vertex,
@@ -40,7 +40,7 @@ FROM initial_layout;
 
 SELECT vertex, x, y
 FROM cugraph_force_atlas2(
-  edges => (SELECT src, dst FROM attention_ego_edges), max_iter => 250, seed => 42,
+  edges => (SELECT src, dst FROM attention_ego_edges), max_iterations => 250, seed => 42,
   prevent_overlapping => true,
   vertex_attributes => (SELECT vertex, radius, mass FROM layout_attributes),
   initial_positions => (SELECT vertex, x, y FROM initial_layout));

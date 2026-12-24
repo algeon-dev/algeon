@@ -91,7 +91,7 @@ WITH views AS (
   FROM cuvs_brute_force_knn(
     dataset => (SELECT * FROM candidates ORDER BY id),
     queries => (SELECT t.* FROM taste t JOIN seed s ON s.id = t.id ORDER BY t.id),
-    k => 20, metric => 'l2_expanded')
+    k => 20, metric => 'sqeuclidean')
 ), pokemon_viewers AS (
   SELECT DISTINCT user_id AS id FROM views WHERE brand_id = 17470
 ), later_buyers AS (

@@ -599,9 +599,10 @@ CREATE VIEW recent_lineitem AS SELECT * FROM lineitem WHERE l_shipdate >= DATE '
 ## Client DDL {/* #client-ddl */}
 
 With `allow_client_ddl = false`, the server refuses every DDL statement that a
-Flight SQL client sends as a query, an update or a prepared statement. The
-statement fails with `statement_not_permitted` and gRPC `PERMISSION_DENIED`
-before it changes the catalog. The setting applies to every user.
+Flight SQL client sends as a query, an update or a prepared statement, also
+inside `EXPLAIN`. The statement fails with `statement_not_permitted` and gRPC
+`PERMISSION_DENIED` before it changes the catalog. The setting applies to every
+user.
 
 Tables from [`init_sql`](#startup-sql), [`[data] root`](#data-root) and
 [`[[iceberg.catalogs]]`](#iceberg-catalogs) are registered as before.

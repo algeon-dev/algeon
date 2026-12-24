@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, fmt, hash::Hash, sync::Arc};
+use std::{cmp::Ordering, collections::HashSet, fmt, hash::Hash, sync::Arc};
 
 use arrow::datatypes::{DataType, FieldRef, SchemaRef};
 #[cfg(feature = "server")]
@@ -14,14 +14,16 @@ use query_planning::plan::{
     ml_embedding_output_schema, ml_forest_output_schema, ml_hdbscan_output_schema, ml_regression_output_schema,
     vector_pca_output_schema,
 };
+use serde_json::{Map, Value};
 
 use super::{
-    CumlOperation, CumlValidatedOptions, DenseVectorBinding,
-    error::{field_not_found, invalid_call, unsupported_type},
+    CumlOperation, CumlRelationBinding, CumlValidatedOptions, DenseVectorBinding,
+    error::{field_not_found, invalid_call, invalid_option, unsupported_type},
+    model_store::ForestFeatureBinding,
     options::{CumlParams, dense_relation_function, validate_options},
 };
 use crate::{
-    error::Result,
+    error::{ClientDetail, Result},
     gpu_functions::{
         GpuFunctionInvocation, dense_relation::known_row_count, fmt_input_orderings, input_ordering_expressions,
         input_orderings_with_expressions,
@@ -64,7 +66,7 @@ impl CumlLogicalNode {
         Self::try_new_for_invocation(operation, inputs, options_json, model, GpuFunctionInvocation::mint("cuml"))
     }
 
-    fn try_new_for_invocation(
+    pub(super) fn try_new_for_invocation(
         operation: CumlOperation,
         inputs: Vec<LogicalPlan>,
         options_json: &str,
@@ -95,7 +97,7 @@ impl CumlLogicalNode {
                 ),
             ));
         }
-        let options = validate_options(operation, options_json)?;
+        let options = bind_forest_features(operation, validate_options(operation, options_json)?, model)?;
         if model.is_some() && !matches!(options.params(), CumlParams::ForestPredict { .. }) {
             return Err(invalid_call(
                 operation,
@@ -103,153 +105,9 @@ impl CumlLogicalNode {
                 format!("{} does not accept a bound model", operation.descriptor().sql_function_name),
             ));
         }
-        let mut ids = Vec::new();
-        let mut dimensions = Vec::new();
-        for (input, binding) in inputs.iter().zip(options.bindings()) {
-            let role = binding.relation_role().as_str();
-            let id = input
-                .schema()
-                .field_with_unqualified_name(binding.id())
-                .map_err(|_| field_not_found(operation, role, binding.id()))?;
-            if RelationIdType::from_data_type(id.data_type()).is_none() {
-                return Err(unsupported_type(
-                    operation,
-                    role,
-                    binding.id(),
-                    id.data_type(),
-                    "Int32, Int64, Utf8, LargeUtf8, or Utf8View",
-                ));
-            }
-            if role == "training" {
-                let label = binding
-                    .label()
-                    .ok_or_else(|| invalid_call(operation, "missing_label", "cuML training requires label"))?;
-                let field = input
-                    .schema()
-                    .field_with_unqualified_name(label)
-                    .map_err(|_| field_not_found(operation, role, label))?;
-                let target_type =
-                    if operation == CumlOperation::RandomForestRegressor { DataType::Float32 } else { DataType::Int32 };
-                if field.data_type() != &target_type {
-                    return Err(unsupported_type(
-                        operation,
-                        role,
-                        label,
-                        field.data_type(),
-                        if target_type == DataType::Float32 { "Float32" } else { "Int32" },
-                    ));
-                }
-            }
-            if role == "predict"
-                && (binding.label().is_some() || input.schema().field_with_unqualified_name("label").is_ok())
-            {
-                return Err(invalid_call(
-                    operation,
-                    "predict_relation_has_label",
-                    "cuML predict relation must omit label",
-                ));
-            }
-            let dimension = match binding.features() {
-                DenseVectorBinding::Columns(columns) => {
-                    for column in columns {
-                        let field = resolve_feature(operation, input, role, column)?;
-                        require_feature_element(operation, role, column, field)?;
-                    }
-                    Some(columns.len())
-                },
-                DenseVectorBinding::VectorColumn(column) => {
-                    let field = resolve_feature(operation, input, role, column)?;
-                    match field.data_type() {
-                        DataType::FixedSizeList(element, dimension) if *dimension > 0 => {
-                            require_feature_element(operation, role, column, element)?;
-                            Some(*dimension as usize)
-                        },
-                        DataType::List(element) | DataType::LargeList(element) => {
-                            require_feature_element(operation, role, column, element)?;
-                            None
-                        },
-                        actual => {
-                            return Err(unsupported_type(
-                                operation,
-                                role,
-                                column,
-                                actual,
-                                format!(
-                                    "FixedSizeList, List, or LargeList with {} elements",
-                                    supported_elements(operation)
-                                ),
-                            ));
-                        },
-                    }
-                },
-            };
-            if let Some(dimension) = dimension {
-                if dimension < 2 && operation == CumlOperation::Tsvd {
-                    return Err(invalid_call(
-                        operation,
-                        "insufficient_feature_dimension",
-                        "cuML dimensionality reduction requires at least two input feature columns",
-                    ));
-                }
-                if let CumlParams::Algorithm(MlAlgorithmParams::Tsvd(params)) = options.params()
-                    && params.n_components > dimension
-                {
-                    return Err(invalid_call(
-                        operation,
-                        "component_count_exceeds_dimension",
-                        format!(
-                            "n_components ({}) exceeds the statically known feature dimension ({dimension})",
-                            params.n_components
-                        ),
-                    ));
-                }
-            }
-            if let Some(rows) = known_row_count(input)
-                && rows == 1
-                && role != "predict"
-                && operation != CumlOperation::ForestPredict
-            {
-                return Err(invalid_call(
-                    operation,
-                    "insufficient_input_rows",
-                    format!("{} requires at least two input rows", operation.descriptor().sql_function_name),
-                ));
-            }
-            if let Some(rows) = known_row_count(input) {
-                let violated = match options.params() {
-                    CumlParams::Algorithm(MlAlgorithmParams::Hdbscan(params)) => [
-                        ("min_samples_exceeds_input_rows", params.min_samples >= rows),
-                        ("min_cluster_size_exceeds_input_rows", params.min_cluster_size > rows),
-                        ("max_cluster_size_exceeds_input_rows", params.max_cluster_size > rows),
-                    ]
-                    .into_iter()
-                    .find(|(_, violated)| *violated && rows > 0)
-                    .map(|(reason, _)| reason),
-                    CumlParams::Algorithm(MlAlgorithmParams::Umap(params))
-                        if rows > 0 && params.n_neighbors >= rows =>
-                    {
-                        Some("n_neighbors_exceeds_input_rows")
-                    },
-                    _ => None,
-                };
-                if let Some(reason) = violated {
-                    return Err(invalid_call(operation, reason, format!("cuML {reason}: input has {rows} rows")));
-                }
-            }
-            ids.push(id.data_type().clone());
-            dimensions.push(dimension);
-        }
-        if dimensions.len() == 2
-            && let (Some(training), Some(predict)) = (dimensions[0], dimensions[1])
-            && training != predict
-        {
-            return Err(invalid_call(
-                operation,
-                "feature_dimension_mismatch",
-                format!("cuML training dimension {training} differs from predict dimension {predict}"),
-            ));
-        }
-        if let (Some(model), Some(Some(dimension))) = (model, dimensions.first())
+        let facts = relation_facts(operation, inputs, options.bindings())?;
+        validate_known_cardinalities(operation, inputs, &options)?;
+        if let (Some(model), Some(Some(dimension))) = (model, facts.dimensions.first())
             && *dimension != model.num_features()
         {
             return Err(invalid_call(
@@ -260,36 +118,7 @@ impl CumlLogicalNode {
             .with_log_safe_fact("expected", model.num_features())
             .with_log_safe_fact("actual", dimension));
         }
-        let id_type = ids.last().expect("cuML requires a relation").clone();
-        let output = match (options.params(), model) {
-            (CumlParams::Algorithm(MlAlgorithmParams::Tsvd(params)), _) => {
-                vector_pca_output_schema(id_type, params.n_components)
-            },
-            (CumlParams::Algorithm(MlAlgorithmParams::Hdbscan(_)), _) => ml_hdbscan_output_schema(id_type),
-            (CumlParams::Algorithm(MlAlgorithmParams::Umap(params)), _) => {
-                ml_embedding_output_schema(id_type, params.n_components)
-            },
-            (
-                CumlParams::Algorithm(
-                    MlAlgorithmParams::LogisticRegression(_) | MlAlgorithmParams::RandomForestClassifier(_),
-                ),
-                _,
-            ) => ml_classification_output_schema(id_type),
-            (CumlParams::Algorithm(MlAlgorithmParams::RandomForestRegressor(_)), _) => {
-                ml_regression_output_schema(id_type)
-            },
-            (CumlParams::Algorithm(MlAlgorithmParams::ForestPredict(params)), _) => {
-                ml_forest_output_schema(id_type, params.model.output())
-            },
-            (CumlParams::ForestPredict { .. }, Some(model)) => ml_forest_output_schema(id_type, model.output()),
-            (CumlParams::ForestPredict { .. }, None) => {
-                return Err(invalid_call(
-                    operation,
-                    "model_unbound",
-                    "cuml_forest_predict requires a model bound during planning",
-                ));
-            },
-        };
+        let output = output_schema(operation, &facts, options.value_options(), model)?;
         Ok((options, output))
     }
 
@@ -335,6 +164,194 @@ impl CumlLogicalNode {
     }
 }
 
+/// What the relations of a call determine before any option value is known.
+pub(super) struct RelationFacts {
+    /// Type of the `id` that identifies the result rows.
+    result_id_type: DataType,
+    /// Feature count of each relation; `None` for a variable-size list.
+    dimensions: Vec<Option<usize>>,
+}
+
+pub(super) fn relation_facts(
+    operation: CumlOperation,
+    inputs: &[LogicalPlan],
+    bindings: &[CumlRelationBinding],
+) -> Result<RelationFacts> {
+    let mut id_types = Vec::with_capacity(inputs.len());
+    let mut dimensions = Vec::with_capacity(inputs.len());
+    for (input, binding) in inputs.iter().zip(bindings) {
+        let role = binding.relation_role().as_str();
+        let id = input
+            .schema()
+            .field_with_unqualified_name(binding.id())
+            .map_err(|_| field_not_found(operation, role, binding.id()))?;
+        if RelationIdType::from_data_type(id.data_type()).is_none() {
+            return Err(unsupported_type(
+                operation,
+                role,
+                binding.id(),
+                id.data_type(),
+                "Int32, Int64, Utf8, LargeUtf8, or Utf8View",
+            ));
+        }
+        if role == "training" {
+            let label = binding
+                .label()
+                .ok_or_else(|| invalid_call(operation, "missing_label", "cuML training requires label"))?;
+            let field = input
+                .schema()
+                .field_with_unqualified_name(label)
+                .map_err(|_| field_not_found(operation, role, label))?;
+            let target_type =
+                if operation == CumlOperation::RandomForestRegressor { DataType::Float32 } else { DataType::Int32 };
+            if field.data_type() != &target_type {
+                return Err(unsupported_type(
+                    operation,
+                    role,
+                    label,
+                    field.data_type(),
+                    if target_type == DataType::Float32 { "Float32" } else { "Int32" },
+                ));
+            }
+        }
+        if role == "predict"
+            && (binding.label().is_some() || input.schema().field_with_unqualified_name("label").is_ok())
+        {
+            return Err(invalid_call(operation, "predict_relation_has_label", "cuML predict relation must omit label"));
+        }
+        let dimension = feature_dimension(operation, input, role, binding.features())?;
+        if operation == CumlOperation::Tsvd && matches!(dimension, Some(0 | 1)) {
+            return Err(invalid_call(
+                operation,
+                "insufficient_feature_dimension",
+                "cuML dimensionality reduction requires at least two input feature columns",
+            ));
+        }
+        if known_row_count(input) == Some(1) && role != "predict" && operation != CumlOperation::ForestPredict {
+            return Err(invalid_call(
+                operation,
+                "insufficient_input_rows",
+                format!("{} requires at least two input rows", operation.descriptor().sql_function_name),
+            ));
+        }
+        id_types.push(id.data_type().clone());
+        dimensions.push(dimension);
+    }
+    if let [Some(training), Some(predict)] = dimensions.as_slice()
+        && training != predict
+    {
+        return Err(invalid_call(
+            operation,
+            "feature_dimension_mismatch",
+            format!("cuML training dimension {training} differs from predict dimension {predict}"),
+        ));
+    }
+    let result_id_type = id_types.pop().expect("cuML requires a relation");
+    Ok(RelationFacts { result_id_type, dimensions })
+}
+
+fn feature_dimension(
+    operation: CumlOperation,
+    input: &LogicalPlan,
+    role: &'static str,
+    features: &DenseVectorBinding,
+) -> Result<Option<usize>> {
+    match features {
+        DenseVectorBinding::Columns(columns) => {
+            for column in columns {
+                let field = resolve_feature(operation, input, role, column)?;
+                require_feature_element(operation, role, column, field)?;
+            }
+            Ok(Some(columns.len()))
+        },
+        DenseVectorBinding::VectorColumn(column) => {
+            let field = resolve_feature(operation, input, role, column)?;
+            match field.data_type() {
+                DataType::FixedSizeList(element, dimension) if *dimension > 0 => {
+                    require_feature_element(operation, role, column, element)?;
+                    Ok(Some(*dimension as usize))
+                },
+                DataType::List(element) | DataType::LargeList(element) => {
+                    require_feature_element(operation, role, column, element)?;
+                    Ok(None)
+                },
+                actual => Err(unsupported_type(
+                    operation,
+                    role,
+                    column,
+                    actual,
+                    format!("FixedSizeList, List, or LargeList with {} elements", supported_elements(operation)),
+                )),
+            }
+        },
+    }
+}
+
+fn validate_known_cardinalities(
+    operation: CumlOperation,
+    inputs: &[LogicalPlan],
+    options: &CumlValidatedOptions,
+) -> Result<()> {
+    let Some(rows) = known_row_count(&inputs[0]).filter(|rows| *rows > 0) else {
+        return Ok(());
+    };
+    let violations = match options.params() {
+        CumlParams::Algorithm(MlAlgorithmParams::Hdbscan(params)) => vec![
+            ("min_samples", "min_samples_exceeds_input_rows", "be less than", params.min_samples >= rows),
+            ("min_cluster_size", "min_cluster_size_exceeds_input_rows", "not exceed", params.min_cluster_size > rows),
+            ("max_cluster_size", "max_cluster_size_exceeds_input_rows", "not exceed", params.max_cluster_size > rows),
+        ],
+        CumlParams::Algorithm(MlAlgorithmParams::Umap(params)) => {
+            vec![("n_neighbors", "n_neighbors_exceeds_input_rows", "be less than", params.n_neighbors >= rows)]
+        },
+        _ => Vec::new(),
+    };
+    match violations.into_iter().find(|(.., violated)| *violated) {
+        Some((option, reason, limit, _)) => {
+            Err(invalid_option(operation, reason, Some(option), format!("{option} must {limit} the {rows} input rows")))
+        },
+        None => Ok(()),
+    }
+}
+
+/// The result schema of a call with `values`, which holds at least every
+/// option that decides result columns or has a default for them.
+pub(super) fn output_schema(
+    operation: CumlOperation,
+    facts: &RelationFacts,
+    values: &Map<String, Value>,
+    model: Option<&MlForestModelSnapshot>,
+) -> Result<SchemaRef> {
+    let id_type = facts.result_id_type.clone();
+    let n_components = || dense_relation_function(operation).column_count(values, "n_components");
+    Ok(match operation {
+        CumlOperation::Tsvd => {
+            let n_components = n_components()?;
+            if let Some(dimension) = facts.dimensions[0].filter(|dimension| n_components > *dimension) {
+                return Err(invalid_option(
+                    operation,
+                    "component_count_exceeds_dimension",
+                    Some("n_components"),
+                    format!("n_components must not exceed the feature dimension ({dimension})"),
+                ));
+            }
+            vector_pca_output_schema(id_type, n_components)
+        },
+        CumlOperation::Hdbscan => ml_hdbscan_output_schema(id_type),
+        CumlOperation::Umap => ml_embedding_output_schema(id_type, n_components()?),
+        CumlOperation::LogisticRegression | CumlOperation::RandomForestClassifier => {
+            ml_classification_output_schema(id_type)
+        },
+        CumlOperation::RandomForestRegressor => ml_regression_output_schema(id_type),
+        CumlOperation::ForestPredict => {
+            let model = model.ok_or_else(|| {
+                invalid_call(operation, "model_unbound", "cuml_forest_predict requires a model bound during planning")
+            })?;
+            ml_forest_output_schema(id_type, model.output())
+        },
+    })
+}
+
 #[cfg(feature = "server")]
 /// Digests of every forest model bound in `plan`, including subqueries, in
 /// pre-order. Two plans of one statement bind the same model bytes exactly
@@ -352,6 +369,63 @@ pub(crate) fn forest_model_digests(plan: &LogicalPlan) -> Vec<MlForestModelDiges
     })
     .expect("forest model digest collection is infallible");
     digests
+}
+
+/// The model's feature names when they decide the order of the input columns:
+/// the model stores names, the call does not ask for positional binding, and
+/// the input has a column per feature.
+fn model_feature_order<'a>(options: &CumlValidatedOptions, model: &'a MlForestModelSnapshot) -> Option<&'a [String]> {
+    let by_name = options
+        .forest_model_reference()
+        .is_some_and(|reference| reference.feature_binding == ForestFeatureBinding::Name);
+    let wide = options.bindings().iter().all(|binding| matches!(binding.features(), DenseVectorBinding::Columns(_)));
+    model.feature_names().filter(|_| by_name && wide)
+}
+
+/// Puts the feature columns of a wide forest input into the model's feature
+/// order, which is the order execution packs them in.
+fn bind_forest_features(
+    operation: CumlOperation,
+    options: CumlValidatedOptions,
+    model: Option<&MlForestModelSnapshot>,
+) -> Result<CumlValidatedOptions> {
+    let Some(names) = model.and_then(|model| model_feature_order(&options, model)) else {
+        return Ok(options);
+    };
+    let [binding] = options.bindings() else {
+        return Ok(options);
+    };
+    let DenseVectorBinding::Columns(columns) = binding.features() else {
+        return Ok(options);
+    };
+    let absent_from = |names: &[String], others: &[String]| {
+        let others = others.iter().collect::<HashSet<_>>();
+        names.iter().filter(|name| !others.contains(name)).cloned().collect::<Vec<_>>()
+    };
+    let missing = absent_from(names, columns);
+    let extra = absent_from(columns, names);
+    if !missing.is_empty() || !extra.is_empty() {
+        let case = if missing.iter().any(|name| extra.iter().any(|column| column.eq_ignore_ascii_case(name))) {
+            " Names are case-sensitive; quote an alias to keep its case."
+        } else {
+            ""
+        };
+        return Err(invalid_call(
+            operation,
+            "forest_feature_names_mismatch",
+            format!(
+                "input columns do not match the feature names stored in the model.{case} Rename or project the columns, \
+                 or set feature_binding => 'position' to bind them in input order"
+            ),
+        )
+        .with_log_safe_fact("missing_feature_count", missing.len())
+        .with_log_safe_fact("extra_feature_count", extra.len())
+        .with_client_detail(ClientDetail::feature_names(&missing, &extra)));
+    }
+    if names == columns.as_slice() {
+        return Ok(options);
+    }
+    options.with_feature_columns(operation, binding.relation_role(), names)
 }
 
 fn resolve_feature<'a>(
@@ -443,7 +517,8 @@ impl UserDefinedLogicalNodeCore for CumlLogicalNode {
             self.options.canonical_json()
         )?;
         if let Some(model) = &self.model {
-            write!(f, ", model=sha256:{}", model.digest().short_hex())?;
+            let bound_by = if model_feature_order(&self.options, model).is_some() { "name" } else { "position" };
+            write!(f, ", model=sha256:{}, features_bound_by={bound_by}", model.digest().short_hex())?;
         }
         fmt_input_orderings(
             f,

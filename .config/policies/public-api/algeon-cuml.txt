@@ -22,6 +22,7 @@ pub cuml::ErrorCode::LabelOutOfRange
 pub cuml::ErrorCode::MemoryResourceUnsupported
 pub cuml::ErrorCode::ModelClosed
 pub cuml::ErrorCode::NativeReleaseFailed
+pub cuml::ErrorCode::NonConvergence
 pub cuml::ErrorCode::NonFiniteInput
 pub cuml::ErrorCode::NullUnexpected
 pub cuml::ErrorCode::OutOfMemory
@@ -43,6 +44,7 @@ pub cuml::ErrorKind::DependencyFailure
 pub cuml::ErrorKind::ExecutionContext
 pub cuml::ErrorKind::InvalidInput
 pub cuml::ErrorKind::InvariantViolation
+pub cuml::ErrorKind::NonConvergence
 pub cuml::ErrorKind::ResourceExhausted
 pub cuml::ErrorKind::Unsupported
 impl core::fmt::Display for cuml::ErrorKind
@@ -81,6 +83,10 @@ pub cuml::ForestPrecision::Double
 pub cuml::ForestPrecision::Single
 impl cuml::ForestPrecision
 pub fn cuml::ForestPrecision::element(self) -> cudf::core::types::TypeId
+pub enum cuml::LogisticRegressionStop
+pub cuml::LogisticRegressionStop::Converged
+pub cuml::LogisticRegressionStop::MaxIterations
+pub cuml::LogisticRegressionStop::Stalled
 pub enum cuml::MatrixLayout
 pub cuml::MatrixLayout::ColumnMajor
 pub cuml::MatrixLayout::RowMajor
@@ -210,9 +216,9 @@ pub cuml::HdbscanParams::min_samples: usize
 impl core::default::Default for cuml::HdbscanParams
 pub fn cuml::HdbscanParams::default() -> Self
 pub struct cuml::LogisticRegressionFit
-pub cuml::LogisticRegressionFit::converged: bool
 pub cuml::LogisticRegressionFit::iterations: usize
 pub cuml::LogisticRegressionFit::objective: f64
+pub cuml::LogisticRegressionFit::stop: cuml::LogisticRegressionStop
 pub struct cuml::LogisticRegressionModel
 impl cuml::LogisticRegressionModel
 pub fn cuml::LogisticRegressionModel::coefficients(&self) -> &cuml::DeviceBuffer<f32>
@@ -221,15 +227,16 @@ pub fn cuml::LogisticRegressionModel::n_classes(&self) -> usize
 pub fn cuml::LogisticRegressionModel::n_features(&self) -> usize
 pub fn cuml::LogisticRegressionModel::predict(&self, &cuml::CumlResources, &cuml::DeviceMatrix<'_>) -> cuml::Result<cuml::ClassPrediction>
 pub struct cuml::LogisticRegressionParams
-pub cuml::LogisticRegressionParams::change_tol: f64
+pub cuml::LogisticRegressionParams::change_tolerance: f64
+pub cuml::LogisticRegressionParams::fail_on_nonconvergence: bool
 pub cuml::LogisticRegressionParams::fit_intercept: bool
-pub cuml::LogisticRegressionParams::grad_tol: f64
 pub cuml::LogisticRegressionParams::lbfgs_memory: usize
-pub cuml::LogisticRegressionParams::linesearch_max_iter: usize
-pub cuml::LogisticRegressionParams::max_iter: usize
+pub cuml::LogisticRegressionParams::linesearch_max_iterations: usize
+pub cuml::LogisticRegressionParams::max_iterations: usize
 pub cuml::LogisticRegressionParams::penalty_l1: f64
 pub cuml::LogisticRegressionParams::penalty_l2: f64
 pub cuml::LogisticRegressionParams::penalty_normalized: bool
+pub cuml::LogisticRegressionParams::tolerance: f64
 impl core::default::Default for cuml::LogisticRegressionParams
 pub fn cuml::LogisticRegressionParams::default() -> Self
 pub struct cuml::OwnedFloat32Matrix
@@ -338,8 +345,8 @@ pub cuml::UmapParams::n_components: usize
 pub cuml::UmapParams::n_epochs: usize
 pub cuml::UmapParams::n_neighbors: usize
 pub cuml::UmapParams::negative_sample_rate: usize
-pub cuml::UmapParams::random_state: u64
 pub cuml::UmapParams::repulsion_strength: f32
+pub cuml::UmapParams::seed: u64
 pub cuml::UmapParams::set_op_mix_ratio: f32
 pub cuml::UmapParams::spread: f32
 pub cuml::UmapParams::transform_queue_size: f32

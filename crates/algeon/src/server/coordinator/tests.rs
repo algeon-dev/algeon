@@ -344,7 +344,12 @@ fn execution_tsv_projects_the_sealed_attempt_fact_matrix() {
                 .expect("attempt-owned query registers"),
         };
         let schema = Arc::new(Schema::new(vec![Field::new("one", DataType::Int64, false)]));
-        coordinator.capture_planning(&query_id, Some(accepted_native_diagnostics()), Arc::new(EmptyExec::new(schema)));
+        coordinator.capture_planning(
+            &query_id,
+            Some(accepted_native_diagnostics()),
+            Arc::new(EmptyExec::new(schema)),
+            false,
+        );
 
         let mut expected_failure_summary = None;
         if !matches!(case.attempt, AttemptCase::Missing) {
@@ -1094,6 +1099,7 @@ fn planning_render_runs_unlocked_and_stale_generation_install_is_rejected() {
         "planning-stale",
         Some(accepted_native_diagnostics()),
         Arc::new(EmptyExec::new(schema)),
+        false,
     );
     drop(probe);
     drop(planning);
@@ -1809,7 +1815,7 @@ fn adversarial_capture_inputs_and_transient_artifacts_stay_bounded_with_structur
     .unwrap();
     let mut diagnostics = accepted_native_diagnostics();
     diagnostics.input_plan_shape = "diagnostic".repeat(256 * 1024);
-    coordinator.capture_planning("adversarial-bounded", Some(diagnostics), plan);
+    coordinator.capture_planning("adversarial-bounded", Some(diagnostics), plan, false);
 
     let huge = "error".repeat(256 * 1024);
     planning.into_execution().unwrap().fail(
@@ -2214,7 +2220,7 @@ fn planning_capture_projects_and_drops_the_full_execution_plan() {
     let _planning = register(&coordinator, "plan-release");
     let schema = Arc::new(Schema::new(vec![Field::new("one", DataType::Int64, false)]));
     let plan: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
-    coordinator.capture_planning("plan-release", Some(accepted_native_diagnostics()), Arc::clone(&plan));
+    coordinator.capture_planning("plan-release", Some(accepted_native_diagnostics()), Arc::clone(&plan), false);
     assert_eq!(Arc::strong_count(&plan), 1, "capture must retain bounded projections, not the full plan DAG");
 }
 
@@ -2250,6 +2256,7 @@ fn full_stats_projection_keeps_cpu_baseline_failures_not_started() {
             query_id,
             Some(accepted_native_diagnostics()),
             Arc::new(EmptyExec::new(schema)) as Arc<dyn ExecutionPlan>,
+            false,
         );
         planning.into_execution().unwrap().fail("stream", captured_error_with_stage(stage));
 

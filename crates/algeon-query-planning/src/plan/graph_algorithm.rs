@@ -45,9 +45,8 @@ pub use residency::{
 };
 pub use similarity::{GraphSimilarityParams, GraphVertexPairInput};
 pub use structure::{
-    EdgeDedupStrategy, EdgeNormalizeSpec, EdgeWeightCombiner, GraphCoreNumberParams, GraphDegreesAllParams,
-    GraphInDegreesAllParams, GraphKCoreDegreeType, GraphKCoreParams, GraphMstParams, GraphOutDegreesAllParams,
-    GraphTriangleCountAllParams,
+    EdgeNormalizeSpec, GraphCoreNumberParams, GraphDegreesAllParams, GraphDuplicateEdges, GraphInDegreesAllParams,
+    GraphKCoreDegreeType, GraphKCoreParams, GraphMstParams, GraphOutDegreesAllParams, GraphTriangleCountAllParams,
 };
 pub use traversal::{
     GraphBfsEndpointPolicy, GraphBfsParams, GraphBfsPathOutput, GraphBfsPredicateInputs, GraphEdgePredicateInput,

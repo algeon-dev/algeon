@@ -44,7 +44,7 @@ async fn cugraph_named_binder_applies_scalar_values() {
         .sql(
             "SELECT * FROM cugraph_pagerank(\
              edges => (SELECT src, dst, weight FROM edges),\
-             alpha => 0.9, epsilon => 0.0001, max_iterations => 7)",
+             alpha => 0.9, tolerance => 0.0001, max_iterations => 7)",
         )
         .await
         .unwrap();
@@ -63,7 +63,7 @@ async fn cugraph_named_binder_is_order_independent() {
         .create_logical_plan(
             "SELECT * FROM cugraph_pagerank(\
              edges => (SELECT src, dst, weight FROM edges),\
-             alpha => 0.9, epsilon => 0.0001, max_iterations => 7)",
+             alpha => 0.9, tolerance => 0.0001, max_iterations => 7)",
         )
         .await
         .unwrap();
@@ -71,7 +71,7 @@ async fn cugraph_named_binder_is_order_independent() {
         .state()
         .create_logical_plan(
             "SELECT * FROM cugraph_pagerank(\
-             max_iterations => 7, epsilon => 0.0001,\
+             max_iterations => 7, tolerance => 0.0001,\
              edges => (SELECT src, dst, weight FROM edges), alpha => 0.9)",
         )
         .await
@@ -112,6 +112,20 @@ async fn cugraph_named_binder_rejects_unknown_duplicate_missing_null_and_range_a
         assert_eq!(typed.code(), ErrorCode::InvalidRequest, "{sql}");
         assert_eq!(typed.fact_value("reason"), Some("missing_or_invalid_option"), "{sql}");
         assert_eq!(typed.fact_value("argument"), Some("alpha"), "{sql}");
+    }
+
+    for (call, message) in [
+        (
+            "cugraph_pagerank(edges => (SELECT src, dst FROM edges), alpha => abs(0.5))",
+            "cugraph_pagerank option 'alpha' must be a literal, a parameter, or a CAST of one",
+        ),
+        (
+            "cugraph_bfs(edges => (SELECT src, dst FROM edges), source_vertex => 0, output_mode => lower('PATH'))",
+            "cugraph_bfs option 'output_mode' must be a literal",
+        ),
+    ] {
+        let error = ctx.sql(&format!("SELECT * FROM {call}")).await.unwrap_err();
+        assert_eq!(typed_algeon_error(&error).message(), message);
     }
 }
 

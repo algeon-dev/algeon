@@ -48,6 +48,7 @@ Feature values must be `Float32`.
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
+| `feature_binding` | `string` | no | `"name"` | one of `"name"`, `"position"` | How feature columns map to model features. 'name' matches the feature names stored in the model file and ignores column order; 'position' uses column order. A list column and a model without stored names always use position. |
 | `model` | `string` | yes | No default | minimum string length 1; maximum string length 1024 | Model file path relative to the server-configured models root. |
 | `model_format` | `string` | yes | No default | one of `"xgboost_json"`, `"xgboost_ubjson"`, `"xgboost_legacy"`, `"lightgbm"`, `"treelite"` | Serialized format of the model file. |
 | `output` | `string` | no | `"scores"` | one of `"scores"`, `"class_index"` | Return the model's postprocessed scores, or the index of the largest class score. |
@@ -75,5 +76,7 @@ import Examples from '../_examples/cuml_forest_predict.mdx';
 
 - Scores pretrained XGBoost (JSON, UBJSON, legacy binary), LightGBM text, and Treelite checkpoint forests with nvForest. Multi-target models are rejected at planning.
 - Features must be Float32 without null values and match the model feature count. Forests with double-precision thresholds widen the features to Float64 on the device.
+- XGBoost JSON, XGBoost UBJSON, and LightGBM files store feature names; the input must then have exactly those columns, matched case-sensitively, and a missing or extra column is rejected at planning. XGBoost legacy binary and Treelite files store none, and LightGBM's generated Column_0, Column_1, ... count as none.
 - output =&gt; 'class_index' requires a model with at least two outputs and resolves ties to the lowest class index.
+- Every option must be a literal, because the model file is read when the query is planned and decides the result columns.
 - model resolves under the server-configured models root, and files above max_model_bytes are rejected. The model is read and imported each time a query is planned; there is no model cache.

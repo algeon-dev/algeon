@@ -5,12 +5,12 @@ use arrow::datatypes::DataType;
 
 use super::{
     Field, GraphAlgorithmParams, GraphBetweennessCentralityParams, GraphBfsParams, GraphCoreNumberParams,
-    GraphDegreesAllParams, GraphEcgParams, GraphEdgeBetweennessCentralityParams, GraphEigenvectorCentralityParams,
-    GraphForceAtlas2Params, GraphHitsParams, GraphInDegreesAllParams, GraphKCoreParams, GraphKatzCentralityParams,
-    GraphLayoutRequirement, GraphLeidenParams, GraphLouvainParams, GraphMstParams, GraphOutDegreesAllParams,
-    GraphPageRankParams, GraphPersonalizedPageRankParams, GraphSccParams, GraphSimilarityParams,
-    GraphSpectralClusteringParams, GraphSsspParams, GraphSsspSource, GraphTriangleCountAllParams, GraphWccParams,
-    Schema, SchemaRef, stable_graph_result_schema,
+    GraphDegreesAllParams, GraphDuplicateEdges, GraphEcgParams, GraphEdgeBetweennessCentralityParams,
+    GraphEigenvectorCentralityParams, GraphForceAtlas2Params, GraphHitsParams, GraphInDegreesAllParams,
+    GraphKCoreParams, GraphKatzCentralityParams, GraphLayoutRequirement, GraphLeidenParams, GraphLouvainParams,
+    GraphMstParams, GraphOutDegreesAllParams, GraphPageRankParams, GraphPersonalizedPageRankParams, GraphSccParams,
+    GraphSimilarityParams, GraphSpectralClusteringParams, GraphSsspParams, GraphSsspSource,
+    GraphTriangleCountAllParams, GraphWccParams, Schema, SchemaRef, stable_graph_result_schema,
 };
 
 /// Native graph algorithm supported by the cuGraph operator boundary.
@@ -816,10 +816,7 @@ pub const GRAPH_OPERATION_REGISTRY: &[GraphOperationDefinition] = &[
 
 /// Edge-list column bindings consumed by a graph algorithm.
 ///
-/// `weight` and `edge_id` are optional. When `weight` is present,
-/// duplicate-edge normalization follows the selected
-/// [`GraphConstructionPolicy`] and [`crate::plan::EdgeWeightCombiner`] so conflicting
-/// weights are deterministic. When `edge_id` is present, the column is carried
+/// `weight` and `edge_id` are optional. When `edge_id` is present, the column is carried
 /// through graph construction as the stable user-visible edge id used by
 /// edge-id predicates.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -861,9 +858,12 @@ pub struct GraphConstructionOptions {
     pub renumber: bool,
     /// Edge-list normalization policy used before graph construction.
     pub policy: GraphConstructionPolicy,
+    /// Rule for edges that share a vertex pair. It applies only when `policy`
+    /// normalizes the edge list.
+    pub duplicate_edges: GraphDuplicateEdges,
     /// Whether the planner proved that the edge input holds each
     /// `(source, destination)` pair at most once. Normalization uses it to
-    /// skip deduplication that cannot remove a row.
+    /// skip a duplicate rule that no row can meet.
     pub distinct_edge_pairs: bool,
 }
 
@@ -873,6 +873,7 @@ impl Default for GraphConstructionOptions {
             directed: true,
             renumber: true,
             policy: GraphConstructionPolicy::PythonCugraph,
+            duplicate_edges: GraphDuplicateEdges::Last,
             distinct_edge_pairs: false,
         }
     }

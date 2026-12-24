@@ -2,9 +2,10 @@ use serde_json::{Map, Value};
 
 use super::{
     CugraphAlgorithm, CugraphAlgorithmParams, CugraphBetweennessSeeds, CugraphBfsOutputMode, CugraphBfsSource,
-    CugraphGraphConstructionPolicy, CugraphGraphOptions, CugraphKCoreDegreeType, CugraphPageRankParams,
-    CugraphSpectralClusteringParams, CugraphSqlConfig, CugraphVertexSelector,
-    definitions::{CugraphArgumentKind, CugraphValueDefinition, arguments_for_algorithm},
+    CugraphBfsSourceVertex, CugraphDuplicateEdges, CugraphGraphConstructionPolicy, CugraphGraphOptions,
+    CugraphKCoreDegreeType, CugraphPageRankParams, CugraphSpectralClusteringParams, CugraphSqlConfig,
+    CugraphVertexSelector,
+    definitions::{CugraphArgumentKind, CugraphArgumentType, CugraphValueDefinition, arguments_for_algorithm},
     error::{invalid_option, plan, unknown_option, unsupported_option},
 };
 use crate::{
@@ -17,6 +18,17 @@ pub(super) fn default_options(
     config: &CugraphSqlConfig,
     source: Option<CugraphBfsSource>,
 ) -> Result<(CugraphGraphOptions, CugraphAlgorithmParams)> {
+    if algorithm == CugraphAlgorithm::Sssp && source.is_none() {
+        let definition = declared_value_definition(algorithm, "source_vertex")?;
+        return Err(annotate_option_error(
+            invalid_option(format!(
+                "cugraph_sssp option 'source_vertex' is required and must be {}",
+                definition.accepted_values()
+            )),
+            algorithm,
+            "source_vertex",
+        ));
+    }
     let mut graph_options = config.default_graph_options.clone();
     // Several algorithms require (or are only semantically meaningful on)
     // undirected graphs. Set directed=false before parsing user-supplied
@@ -70,6 +82,39 @@ pub(super) fn validate_graph_directedness(
     Err(unsupported_option(message))
 }
 
+/// Rejects a `duplicate_edges` rule that graph construction would not apply.
+pub(super) fn validate_duplicate_edges(
+    algorithm: CugraphAlgorithm,
+    graph_options: &CugraphGraphOptions,
+    has_weight: bool,
+    has_edge_id: bool,
+) -> Result<()> {
+    let Some(rule) = graph_options.duplicate_edges else {
+        return Ok(());
+    };
+    if graph_options.construction_policy == CugraphGraphConstructionPolicy::RawLibcugraph {
+        return Err(invalid_option(
+            "duplicate_edges has no effect with construction_policy => 'raw_libcugraph', which passes duplicate edges \
+             to libcugraph; remove one of the two options",
+        ));
+    }
+    if rule == CugraphDuplicateEdges::Sum && !has_weight {
+        let message = if algorithm.native_algorithm().consumes_weight() {
+            "duplicate_edges => 'sum' adds edge weights, but the edges relation has no weight column".to_string()
+        } else {
+            format!("{} ignores edge weights, so duplicate_edges must be 'error' or 'last'", algorithm.function_name())
+        };
+        return Err(invalid_option(message));
+    }
+    if rule == CugraphDuplicateEdges::Sum && has_edge_id {
+        return Err(invalid_option(
+            "duplicate_edges => 'sum' merges edges, which leaves no single edge_id; remove edge_id from the edges \
+             relation",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn apply_options(
     algorithm: CugraphAlgorithm,
     object: &Map<String, Value>,
@@ -80,8 +125,17 @@ pub(super) fn apply_options(
         apply_option(algorithm, key, value, graph_options, params)
             .map_err(|error| annotate_option_error(error, algorithm, key))?;
     }
+    Ok(())
+}
 
+/// Checks the rules that relate two options of one call.
+pub(super) fn validate_option_combinations(algorithm: CugraphAlgorithm, params: &CugraphAlgorithmParams) -> Result<()> {
     let cross_option = match params {
+        CugraphAlgorithmParams::PageRank(params) => {
+            validate_pagerank_options(params).map_err(|error| error.with_log_safe_fact("argument", "tolerance"))
+        },
+        CugraphAlgorithmParams::PersonalizedPageRank(params) => validate_pagerank_options(&params.pagerank)
+            .map_err(|error| error.with_log_safe_fact("argument", "tolerance")),
         CugraphAlgorithmParams::BetweennessCentrality(_) | CugraphAlgorithmParams::EdgeBetweennessCentrality(_) => {
             validate_betweenness_options(params).map_err(|error| error.with_log_safe_fact("argument", "seeds"))
         },
@@ -106,6 +160,53 @@ fn annotate_option_error(error: Error, algorithm: CugraphAlgorithm, key: &str) -
     error.with_fact("argument", key).with_log_safe_fact("cugraph_operation", algorithm.function_name())
 }
 
+fn invalid_value(algorithm: CugraphAlgorithm, key: &str, definition: &CugraphValueDefinition) -> Error {
+    invalid_option(format!("{} option '{key}' must be {}", algorithm.function_name(), definition.accepted_values()))
+}
+
+/// The options that name the start vertices of a traversal.
+pub(super) const SOURCE_OPTIONS: [&str; 2] = ["source_vertex", "source_vertices"];
+
+/// Removes the source options from `values` and returns the source they name.
+pub(super) fn take_source(
+    algorithm: CugraphAlgorithm,
+    values: &mut Map<String, Value>,
+) -> Result<Option<CugraphBfsSource>> {
+    let [vertex, vertices] = SOURCE_OPTIONS.map(|option| values.remove(option).map(|value| (option, value)));
+    if vertex.is_some() && vertices.is_some() {
+        return Err(exactly_one_source());
+    }
+    let Some((option, value)) = vertex.or(vertices) else {
+        return Ok(None);
+    };
+    let definition = declared_value_definition(algorithm, option)?;
+    let source = match definition.value_type {
+        CugraphArgumentType::VertexIdArray => source_vertices(&value).map(CugraphBfsSource::LiteralList),
+        _ => source_vertex(&value).map(CugraphBfsSource::Scalar),
+    };
+    source
+        .map(Some)
+        .ok_or_else(|| annotate_option_error(invalid_value(algorithm, option, &definition), algorithm, option))
+}
+
+pub(super) fn exactly_one_source() -> Error {
+    invalid_option("cugraph_bfs requires exactly one of source_vertex, source_vertices, or sources")
+}
+
+fn source_vertex(value: &Value) -> Option<CugraphBfsSourceVertex> {
+    value
+        .as_i64()
+        .map(CugraphBfsSourceVertex::Int64)
+        .or_else(|| value.as_str().map(|value| CugraphBfsSourceVertex::Utf8(value.to_string())))
+}
+
+/// `None` for anything but a non-empty array of only integers or only strings.
+fn source_vertices(value: &Value) -> Option<Vec<CugraphBfsSourceVertex>> {
+    let vertices = value.as_array()?.iter().map(source_vertex).collect::<Option<Vec<_>>>()?;
+    let string_domain = vertices.first()?.is_utf8();
+    vertices.iter().all(|vertex| vertex.is_utf8() == string_domain).then_some(vertices)
+}
+
 fn apply_option(
     algorithm: CugraphAlgorithm,
     key: &str,
@@ -114,57 +215,76 @@ fn apply_option(
     params: &mut CugraphAlgorithmParams,
 ) -> Result<()> {
     let definition = declared_value_definition(algorithm, key)?;
-    require_declared_range(algorithm, key, &definition, value)?;
+    let invalid = || invalid_value(algorithm, key, &definition);
+    if !definition.contains(value) {
+        return Err(invalid());
+    }
     match key {
-        "directed" => graph_options.directed = json_bool(value, key)?,
-        "renumber" => graph_options.renumber = json_bool(value, key)?,
+        "directed" => graph_options.directed = value.as_bool().ok_or_else(invalid)?,
+        "renumber" => graph_options.renumber = value.as_bool().ok_or_else(invalid)?,
         "construction_policy" => {
-            let policy = json_string(value, key)?;
-            graph_options.construction_policy = match policy.as_str() {
-                "python_cugraph" => CugraphGraphConstructionPolicy::PythonCugraph,
-                "raw_libcugraph" => CugraphGraphConstructionPolicy::RawLibcugraph,
-                other => {
-                    return Err(invalid_option(format!(
-                        "unsupported cuGraph construction_policy '{other}', expected 'python_cugraph' or 'raw_libcugraph'"
-                    )));
-                },
+            graph_options.construction_policy = match value.as_str() {
+                Some("python_cugraph") => CugraphGraphConstructionPolicy::PythonCugraph,
+                Some("raw_libcugraph") => CugraphGraphConstructionPolicy::RawLibcugraph,
+                _ => return Err(invalid()),
             };
         },
+        "duplicate_edges" => {
+            graph_options.duplicate_edges = Some(
+                CugraphDuplicateEdges::ALL
+                    .into_iter()
+                    .find(|rule| value.as_str() == Some(rule.as_str()))
+                    .ok_or_else(invalid)?,
+            );
+        },
         "alpha" if is_pagerank_algorithm(algorithm) => {
-            let alpha = json_f64(value, key)?;
+            let alpha = value.as_f64().ok_or_else(invalid)?;
             if let Some(params) = pagerank_params_mut(params) {
                 params.alpha = alpha;
             }
         },
-        "epsilon" if is_pagerank_algorithm(algorithm) => {
-            let epsilon = json_f64(value, key)?;
+        "tolerance" if is_pagerank_algorithm(algorithm) => {
+            let tolerance = value.as_f64().ok_or_else(invalid)?;
             if let Some(params) = pagerank_params_mut(params) {
-                params.epsilon = epsilon;
+                params.tolerance = tolerance;
             }
         },
         "max_iterations" if is_pagerank_algorithm(algorithm) => {
-            let max_iterations = json_u32(value, key)?;
+            let max_iterations = value.as_u64().and_then(|value| u32::try_from(value).ok()).ok_or_else(invalid)?;
             if let Some(params) = pagerank_params_mut(params) {
                 params.max_iterations = max_iterations;
+            }
+        },
+        "fail_on_nonconvergence" => {
+            let fail_on_nonconvergence = value.as_bool().ok_or_else(invalid)?;
+            match params {
+                CugraphAlgorithmParams::PageRank(params) => params.fail_on_nonconvergence = fail_on_nonconvergence,
+                CugraphAlgorithmParams::PersonalizedPageRank(params) => {
+                    params.pagerank.fail_on_nonconvergence = fail_on_nonconvergence
+                },
+                CugraphAlgorithmParams::EigenvectorCentrality(params) => {
+                    params.fail_on_nonconvergence = fail_on_nonconvergence
+                },
+                CugraphAlgorithmParams::KatzCentrality(params) => {
+                    params.fail_on_nonconvergence = fail_on_nonconvergence
+                },
+                CugraphAlgorithmParams::Hits(params) => params.fail_on_nonconvergence = fail_on_nonconvergence,
+                _ => {},
             }
         },
         "depth_limit" if algorithm == CugraphAlgorithm::Bfs => {
             if let CugraphAlgorithmParams::Bfs(params) = params {
                 params.depth_limit = match value {
                     Value::Null => None,
-                    _ => Some(json_i64(value, key)?),
+                    _ => Some(value.as_i64().ok_or_else(invalid)?),
                 };
             }
         },
         "output_mode" if algorithm == CugraphAlgorithm::Bfs => {
-            let mode = match json_string(value, key)?.as_str() {
-                "vertices" => CugraphBfsOutputMode::Vertices,
-                "path" => CugraphBfsOutputMode::Path,
-                other => {
-                    return Err(invalid_option(format!(
-                        "unsupported BFS output_mode '{other}', expected 'vertices' or 'path'"
-                    )));
-                },
+            let mode = match value.as_str() {
+                Some("vertices") => CugraphBfsOutputMode::Vertices,
+                Some("path") => CugraphBfsOutputMode::Path,
+                _ => return Err(invalid()),
             };
             if let CugraphAlgorithmParams::Bfs(params) = params {
                 params.output.mode = mode;
@@ -173,7 +293,7 @@ fn apply_option(
         "max_level"
             if matches!(algorithm, CugraphAlgorithm::Louvain | CugraphAlgorithm::Leiden | CugraphAlgorithm::Ecg) =>
         {
-            let max_level = json_u32(value, key)?;
+            let max_level = value.as_u64().and_then(|value| u32::try_from(value).ok()).ok_or_else(invalid)?;
             match params {
                 CugraphAlgorithmParams::Louvain(params) => params.max_level = max_level,
                 CugraphAlgorithmParams::Leiden(params) => params.max_level = max_level,
@@ -181,18 +301,18 @@ fn apply_option(
                 _ => {},
             }
         },
-        "threshold" if matches!(algorithm, CugraphAlgorithm::Louvain | CugraphAlgorithm::Ecg) => {
-            let threshold = json_f64(value, key)?;
+        "tolerance" if matches!(algorithm, CugraphAlgorithm::Louvain | CugraphAlgorithm::Ecg) => {
+            let tolerance = value.as_f64().ok_or_else(invalid)?;
             match params {
-                CugraphAlgorithmParams::Louvain(params) => params.threshold = threshold,
-                CugraphAlgorithmParams::Ecg(params) => params.threshold = threshold,
+                CugraphAlgorithmParams::Louvain(params) => params.tolerance = tolerance,
+                CugraphAlgorithmParams::Ecg(params) => params.tolerance = tolerance,
                 _ => {},
             }
         },
         "resolution"
             if matches!(algorithm, CugraphAlgorithm::Louvain | CugraphAlgorithm::Leiden | CugraphAlgorithm::Ecg) =>
         {
-            let resolution = json_f64(value, key)?;
+            let resolution = value.as_f64().ok_or_else(invalid)?;
             match params {
                 CugraphAlgorithmParams::Louvain(params) => params.resolution = resolution,
                 CugraphAlgorithmParams::Leiden(params) => params.resolution = resolution,
@@ -200,62 +320,62 @@ fn apply_option(
                 _ => {},
             }
         },
-        "epsilon" if algorithm == CugraphAlgorithm::EigenvectorCentrality => {
-            let epsilon = json_f64(value, key)?;
+        "tolerance" if algorithm == CugraphAlgorithm::EigenvectorCentrality => {
+            let tolerance = value.as_f64().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::EigenvectorCentrality(params) = params {
-                params.epsilon = epsilon;
+                params.tolerance = tolerance;
             }
         },
         "max_iterations" if algorithm == CugraphAlgorithm::EigenvectorCentrality => {
-            let max_iterations = json_u32(value, key)?;
+            let max_iterations = value.as_u64().and_then(|value| u32::try_from(value).ok()).ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::EigenvectorCentrality(params) = params {
                 params.max_iterations = max_iterations;
             }
         },
         "alpha" if algorithm == CugraphAlgorithm::KatzCentrality => {
-            let alpha = json_f64(value, key)?;
+            let alpha = value.as_f64().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::KatzCentrality(params) = params {
                 params.alpha = alpha;
             }
         },
         "beta" if algorithm == CugraphAlgorithm::KatzCentrality => {
-            let beta = json_f64(value, key)?;
+            let beta = value.as_f64().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::KatzCentrality(params) = params {
                 params.beta = beta;
             }
         },
-        "epsilon" if algorithm == CugraphAlgorithm::KatzCentrality => {
-            let epsilon = json_f64(value, key)?;
+        "tolerance" if algorithm == CugraphAlgorithm::KatzCentrality => {
+            let tolerance = value.as_f64().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::KatzCentrality(params) = params {
-                params.epsilon = epsilon;
+                params.tolerance = tolerance;
             }
         },
         "max_iterations" if algorithm == CugraphAlgorithm::KatzCentrality => {
-            let max_iterations = json_u32(value, key)?;
+            let max_iterations = value.as_u64().and_then(|value| u32::try_from(value).ok()).ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::KatzCentrality(params) = params {
                 params.max_iterations = max_iterations;
             }
         },
-        "epsilon" if algorithm == CugraphAlgorithm::Hits => {
-            let epsilon = json_f64(value, key)?;
+        "tolerance" if algorithm == CugraphAlgorithm::Hits => {
+            let tolerance = value.as_f64().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::Hits(params) = params {
-                params.epsilon = epsilon;
+                params.tolerance = tolerance;
             }
         },
         "max_iterations" if algorithm == CugraphAlgorithm::Hits => {
-            let max_iterations = json_u32(value, key)?;
+            let max_iterations = value.as_u64().and_then(|value| u32::try_from(value).ok()).ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::Hits(params) = params {
                 params.max_iterations = max_iterations;
             }
         },
         "normalize" if algorithm == CugraphAlgorithm::Hits => {
-            let normalize = json_bool(value, key)?;
+            let normalize = value.as_bool().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::Hits(params) = params {
                 params.normalize = normalize;
             }
         },
         "seeds" if is_betweenness_algorithm(algorithm) => {
-            let seeds = parse_betweenness_seeds(value, key)?;
+            let seeds = if value.is_null() { None } else { Some(parse_betweenness_seeds(value).ok_or_else(invalid)?) };
             match params {
                 CugraphAlgorithmParams::BetweennessCentrality(params) => params.seeds = seeds,
                 CugraphAlgorithmParams::EdgeBetweennessCentrality(params) => params.seeds = seeds,
@@ -265,7 +385,7 @@ fn apply_option(
         "k" if is_betweenness_algorithm(algorithm) => {
             let k = match value {
                 Value::Null => None,
-                _ => Some(json_u64(value, key)?),
+                _ => Some(value.as_u64().ok_or_else(invalid)?),
             };
             match params {
                 CugraphAlgorithmParams::BetweennessCentrality(params) => params.k = k,
@@ -274,7 +394,7 @@ fn apply_option(
             }
         },
         "normalized" if is_betweenness_algorithm(algorithm) => {
-            let normalized = json_bool(value, key)?;
+            let normalized = value.as_bool().ok_or_else(invalid)?;
             match params {
                 CugraphAlgorithmParams::BetweennessCentrality(params) => params.normalized = normalized,
                 CugraphAlgorithmParams::EdgeBetweennessCentrality(params) => params.normalized = normalized,
@@ -282,13 +402,13 @@ fn apply_option(
             }
         },
         "include_endpoints" if algorithm == CugraphAlgorithm::BetweennessCentrality => {
-            let include_endpoints = json_bool(value, key)?;
+            let include_endpoints = value.as_bool().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::BetweennessCentrality(params) = params {
                 params.include_endpoints = include_endpoints;
             }
         },
         "exact_vertex_threshold" if is_betweenness_algorithm(algorithm) => {
-            let exact_vertex_threshold = json_u64(value, key)?;
+            let exact_vertex_threshold = value.as_u64().ok_or_else(invalid)?;
             match params {
                 CugraphAlgorithmParams::BetweennessCentrality(params) => {
                     params.exact_vertex_threshold = exact_vertex_threshold
@@ -303,12 +423,17 @@ fn apply_option(
             if let CugraphAlgorithmParams::Sssp(params) = params {
                 params.cutoff = match value {
                     Value::Null => None,
-                    _ => Some(json_f64(value, key)?),
+                    _ => Some(value.as_f64().ok_or_else(invalid)?),
                 };
             }
         },
         "degree_type" if matches!(algorithm, CugraphAlgorithm::CoreNumber | CugraphAlgorithm::KCore) => {
-            let degree_type = parse_degree_type(json_string(value, key)?.as_str(), key)?;
+            let degree_type = match value.as_str() {
+                Some("in") => CugraphKCoreDegreeType::In,
+                Some("out") => CugraphKCoreDegreeType::Out,
+                Some("in_out") => CugraphKCoreDegreeType::InOut,
+                _ => return Err(invalid()),
+            };
             match params {
                 CugraphAlgorithmParams::CoreNumber(params) => params.degree_type = degree_type,
                 CugraphAlgorithmParams::KCore(params) => params.degree_type = degree_type,
@@ -316,7 +441,7 @@ fn apply_option(
             }
         },
         "k" if algorithm == CugraphAlgorithm::KCore => {
-            let k = json_u32(value, key)?;
+            let k = value.as_u64().and_then(|value| u32::try_from(value).ok()).ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::KCore(params) = params {
                 params.k = k;
             }
@@ -327,7 +452,7 @@ fn apply_option(
                 || algorithm == CugraphAlgorithm::SpectralModularityMaximization
                 || algorithm == CugraphAlgorithm::ForceAtlas2 =>
         {
-            let seed = json_u64(value, key)?;
+            let seed = value.as_u64().ok_or_else(invalid)?;
             match params {
                 CugraphAlgorithmParams::Leiden(params) => params.seed = seed,
                 CugraphAlgorithmParams::Ecg(params) => params.seed = seed,
@@ -337,109 +462,109 @@ fn apply_option(
             }
         },
         "min_weight" if algorithm == CugraphAlgorithm::Ecg => {
-            let min_weight = json_f64(value, key)?;
+            let min_weight = value.as_f64().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::Ecg(params) = params {
                 params.min_weight = min_weight;
             }
         },
         "ensemble_size" if algorithm == CugraphAlgorithm::Ecg => {
-            let ensemble_size = json_u32(value, key)?;
+            let ensemble_size = value.as_u64().and_then(|value| u32::try_from(value).ok()).ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::Ecg(params) = params {
                 params.ensemble_size = ensemble_size;
             }
         },
         "n_clusters" if algorithm == CugraphAlgorithm::SpectralModularityMaximization => {
-            let n_clusters = json_u32(value, key)?;
+            let n_clusters = value.as_u64().and_then(|value| u32::try_from(value).ok()).ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::SpectralModularityMaximization(params) = params {
                 params.n_clusters = n_clusters;
             }
         },
         "n_eigenvectors" if algorithm == CugraphAlgorithm::SpectralModularityMaximization => {
-            let n_eigenvectors = json_u32(value, key)?;
+            let n_eigenvectors = value.as_u64().and_then(|value| u32::try_from(value).ok()).ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::SpectralModularityMaximization(params) = params {
                 params.n_eigenvectors = n_eigenvectors;
             }
         },
-        "evs_tolerance" if algorithm == CugraphAlgorithm::SpectralModularityMaximization => {
-            let evs_tolerance = json_f64(value, key)?;
+        "tolerance" if algorithm == CugraphAlgorithm::SpectralModularityMaximization => {
+            let tolerance = value.as_f64().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::SpectralModularityMaximization(params) = params {
-                params.evs_tolerance = evs_tolerance;
+                params.tolerance = tolerance;
             }
         },
-        "max_iter" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
-            let max_iter = json_u32(value, key)?;
+        "max_iterations" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
+            let max_iterations = value.as_u64().and_then(|value| u32::try_from(value).ok()).ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::ForceAtlas2(params) = params {
-                params.max_iter = max_iter;
+                params.max_iterations = max_iterations;
             }
         },
         "outbound_attraction_distribution" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
-            let value = json_bool(value, key)?;
+            let value = value.as_bool().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::ForceAtlas2(params) = params {
                 params.outbound_attraction_distribution = value;
             }
         },
         "lin_log_mode" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
-            let value = json_bool(value, key)?;
+            let value = value.as_bool().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::ForceAtlas2(params) = params {
                 params.lin_log_mode = value;
             }
         },
         "prevent_overlapping" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
-            let value = json_bool(value, key)?;
+            let value = value.as_bool().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::ForceAtlas2(params) = params {
                 params.prevent_overlapping = value;
             }
         },
         "overlap_scaling_ratio" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
-            let overlap_scaling_ratio = json_f64(value, key)?;
+            let overlap_scaling_ratio = value.as_f64().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::ForceAtlas2(params) = params {
                 params.overlap_scaling_ratio = overlap_scaling_ratio;
             }
         },
         "edge_weight_influence" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
-            let edge_weight_influence = json_f64(value, key)?;
+            let edge_weight_influence = value.as_f64().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::ForceAtlas2(params) = params {
                 params.edge_weight_influence = edge_weight_influence;
             }
         },
         "jitter_tolerance" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
-            let jitter_tolerance = json_f64(value, key)?;
+            let jitter_tolerance = value.as_f64().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::ForceAtlas2(params) = params {
                 params.jitter_tolerance = jitter_tolerance;
             }
         },
         "barnes_hut_optimize" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
-            let value = json_bool(value, key)?;
+            let value = value.as_bool().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::ForceAtlas2(params) = params {
                 params.barnes_hut_optimize = value;
             }
         },
         "barnes_hut_theta" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
-            let barnes_hut_theta = json_f64(value, key)?;
+            let barnes_hut_theta = value.as_f64().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::ForceAtlas2(params) = params {
                 params.barnes_hut_theta = barnes_hut_theta;
             }
         },
         "scaling_ratio" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
-            let scaling_ratio = json_f64(value, key)?;
+            let scaling_ratio = value.as_f64().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::ForceAtlas2(params) = params {
                 params.scaling_ratio = scaling_ratio;
             }
         },
         "strong_gravity_mode" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
-            let value = json_bool(value, key)?;
+            let value = value.as_bool().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::ForceAtlas2(params) = params {
                 params.strong_gravity_mode = value;
             }
         },
         "gravity" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
-            let gravity = json_f64(value, key)?;
+            let gravity = value.as_f64().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::ForceAtlas2(params) = params {
                 params.gravity = gravity;
             }
         },
         "verbose" if algorithm == CugraphAlgorithm::ForceAtlas2 => {
-            let value = json_bool(value, key)?;
+            let value = value.as_bool().ok_or_else(invalid)?;
             if let CugraphAlgorithmParams::ForceAtlas2(params) = params {
                 params.verbose = value;
             }
@@ -462,33 +587,20 @@ fn is_betweenness_algorithm(algorithm: CugraphAlgorithm) -> bool {
     matches!(algorithm, CugraphAlgorithm::BetweennessCentrality | CugraphAlgorithm::EdgeBetweennessCentrality)
 }
 
-fn parse_betweenness_seeds(value: &Value, key: &str) -> Result<Option<CugraphBetweennessSeeds>> {
-    if value.is_null() {
-        return Ok(None);
-    }
-    let values = value
-        .as_array()
-        .ok_or_else(|| invalid_option(format!("cuGraph option '{key}' must be an integer or string array")))?;
-    if values.is_empty() {
-        return Err(invalid_option("betweenness seeds must not be empty"));
-    }
-    let vertices = values
+/// `None` for anything but a non-empty array of only integers or only strings.
+fn parse_betweenness_seeds(value: &Value) -> Option<CugraphBetweennessSeeds> {
+    let vertices = value
+        .as_array()?
         .iter()
         .map(|value| {
-            if let Some(value) = value.as_i64() {
-                Ok(CugraphVertexSelector::Int64(value))
-            } else if let Some(value) = value.as_str() {
-                Ok(CugraphVertexSelector::Utf8(value.to_string()))
-            } else {
-                Err(invalid_option(format!("cuGraph option '{key}' entries must be integers or strings")))
-            }
+            value
+                .as_i64()
+                .map(CugraphVertexSelector::Int64)
+                .or_else(|| value.as_str().map(|value| CugraphVertexSelector::Utf8(value.to_string())))
         })
-        .collect::<Result<Vec<_>>>()?;
-    let string_domain = vertices.first().is_some_and(CugraphVertexSelector::is_utf8);
-    if vertices.iter().any(|vertex| vertex.is_utf8() != string_domain) {
-        return Err(invalid_option("betweenness seeds must not mix integer and string vertices"));
-    }
-    Ok(Some(CugraphBetweennessSeeds { vertices }))
+        .collect::<Option<Vec<_>>>()?;
+    let string_domain = vertices.first()?.is_utf8();
+    vertices.iter().all(|vertex| vertex.is_utf8() == string_domain).then_some(CugraphBetweennessSeeds { vertices })
 }
 
 fn validate_betweenness_options(params: &CugraphAlgorithmParams) -> Result<()> {
@@ -504,14 +616,23 @@ fn validate_betweenness_options(params: &CugraphAlgorithmParams) -> Result<()> {
     Ok(())
 }
 
+/// PageRank with `tolerance => 0` runs a fixed iteration count and never
+/// converges, so it succeeds only when the call accepts that outcome.
+fn validate_pagerank_options(params: &CugraphPageRankParams) -> Result<()> {
+    if params.tolerance == 0.0 && params.fail_on_nonconvergence {
+        return Err(invalid_option(
+            "tolerance => 0 runs all max_iterations iterations and never converges; add \
+             fail_on_nonconvergence => false to accept the last iterate, or use a positive tolerance",
+        ));
+    }
+    Ok(())
+}
+
 /// libcugraph rejects more eigenvectors than clusters
 /// (`legacy/spectral_clustering.cu`); no per-option range can express that.
 fn validate_spectral_options(params: &CugraphSpectralClusteringParams) -> Result<()> {
     if params.n_eigenvectors > params.n_clusters {
-        return Err(invalid_option(format!(
-            "spectral n_eigenvectors ({}) must not exceed n_clusters ({})",
-            params.n_eigenvectors, params.n_clusters
-        )));
+        return Err(invalid_option("n_eigenvectors must not exceed n_clusters"));
     }
     Ok(())
 }
@@ -524,34 +645,9 @@ fn pagerank_params_mut(params: &mut CugraphAlgorithmParams) -> Option<&mut Cugra
     }
 }
 
-fn parse_degree_type(value: &str, key: &str) -> Result<CugraphKCoreDegreeType> {
-    match value {
-        "in" => Ok(CugraphKCoreDegreeType::In),
-        "out" => Ok(CugraphKCoreDegreeType::Out),
-        "in_out" => Ok(CugraphKCoreDegreeType::InOut),
-        other => Err(invalid_option(format!("unsupported '{key}' value '{other}', expected 'in', 'out', or 'in_out'"))),
-    }
-}
-
-fn json_bool(value: &Value, key: &str) -> Result<bool> {
-    value.as_bool().ok_or_else(|| invalid_option(format!("cuGraph option '{key}' must be a boolean")))
-}
-
-fn json_string(value: &Value, key: &str) -> Result<String> {
-    value
-        .as_str()
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| invalid_option(format!("cuGraph option '{key}' must be a string")))
-}
-
-fn json_f64(value: &Value, key: &str) -> Result<f64> {
-    let parsed = value.as_f64().ok_or_else(|| invalid_option(format!("cuGraph option '{key}' must be a number")))?;
-    if parsed.is_finite() { Ok(parsed) } else { Err(invalid_option(format!("cuGraph option '{key}' must be finite"))) }
-}
-
 /// The descriptor of the value argument `key`, the single source of the option
 /// names, value kinds and ranges this function accepts.
-fn declared_value_definition(algorithm: CugraphAlgorithm, key: &str) -> Result<CugraphValueDefinition> {
+pub(super) fn declared_value_definition(algorithm: CugraphAlgorithm, key: &str) -> Result<CugraphValueDefinition> {
     let arguments = arguments_for_algorithm(algorithm);
     arguments
         .iter()
@@ -566,40 +662,4 @@ fn declared_value_definition(algorithm: CugraphAlgorithm, key: &str) -> Result<C
                 .map(|argument| argument.name);
             unknown_option(unknown_name_message("option", key, algorithm.function_name(), declared_values))
         })
-}
-
-/// Rejects a number outside the range the descriptor declares, so the bounds
-/// advertised through `gpu_describe_function` are the bounds enforced before
-/// any graph is staged. Null and non-numeric values pass here; the typed
-/// extraction in [`apply_option`] reports them.
-fn require_declared_range(
-    algorithm: CugraphAlgorithm,
-    key: &str,
-    definition: &CugraphValueDefinition,
-    value: &Value,
-) -> Result<()> {
-    let (Some(range), Value::Number(number)) = (definition.range, value) else {
-        return Ok(());
-    };
-    if range.contains(number) == Some(false) {
-        return Err(invalid_option(format!(
-            "{} option '{key}' must be {range}, got {number}",
-            algorithm.function_name()
-        )));
-    }
-    Ok(())
-}
-
-fn json_i64(value: &Value, key: &str) -> Result<i64> {
-    value.as_i64().ok_or_else(|| invalid_option(format!("cuGraph option '{key}' must be an integer")))
-}
-
-fn json_u32(value: &Value, key: &str) -> Result<u32> {
-    let parsed =
-        value.as_u64().ok_or_else(|| invalid_option(format!("cuGraph option '{key}' must be an unsigned integer")))?;
-    u32::try_from(parsed).map_err(|_| invalid_option(format!("cuGraph option '{key}' exceeds u32::MAX")))
-}
-
-fn json_u64(value: &Value, key: &str) -> Result<u64> {
-    value.as_u64().ok_or_else(|| invalid_option(format!("cuGraph option '{key}' must be an unsigned 64-bit integer")))
 }

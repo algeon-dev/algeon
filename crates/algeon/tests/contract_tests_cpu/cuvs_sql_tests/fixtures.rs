@@ -13,7 +13,7 @@ use datafusion::{
     prelude::SessionContext,
 };
 
-pub const KMEANS_OPTIONS: &str = r#"{"n_clusters":1}"#;
+pub const KMEANS_OPTIONS: &str = r#"{"n_clusters":1,"metric":"sqeuclidean"}"#;
 
 pub fn cuvs_context() -> SessionContext {
     let state = SessionStateBuilder::new_with_default_features()

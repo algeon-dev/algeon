@@ -64,7 +64,7 @@ const LIGHT_SQL: &str = "SELECT COUNT(*) AS n, SUM(v) AS s FROM a WHERE k > 0";
 #[cfg(feature = "cugraph")]
 const GRAPH_SQL: &str =
     "SELECT COUNT(*) AS n, SUM(value) AS total FROM cugraph_pagerank(edges => (SELECT src, dst, weight FROM edges))";
-const VECTOR_SQL: &str = r#"SELECT COUNT(*) AS n, SUM(neighbor_id) AS total FROM cuvs_brute_force_knn(dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), k => 5, metric => 'l2_sqrt_expanded')"#;
+const VECTOR_SQL: &str = r#"SELECT COUNT(*) AS n, SUM(neighbor_id) AS total FROM cuvs_brute_force_knn(dataset => (SELECT item_id AS id, d0, d1 FROM dataset_vectors), queries => (SELECT query_id AS id, d0, d1 FROM query_vectors), k => 5, metric => 'euclidean')"#;
 
 const MIXED_ROUNDS: usize = 5;
 

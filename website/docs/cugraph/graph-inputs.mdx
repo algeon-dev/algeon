@@ -15,6 +15,10 @@ SELECT *
 FROM cugraph_pagerank(edges => (SELECT user_id AS src, item_id AS dst FROM likes));
 ```
 
+`edges` accepts `src`, `dst`, and the optional `weight` and `edge_id`. Any other
+column fails the query, so a weight under another name is not ignored. Rename
+it with `AS weight`.
+
 Use distinct IDs for users and items if they represent different vertices.
 Check the [construction options](#construction-options) before passing duplicate
 or undirected edges.
@@ -44,27 +48,52 @@ results that can vary between runs.
 | `directed` | `Boolean` | `true` base default; some algorithms default to `false` | `true`, `false` | Whether graph construction treats edges as directed. |
 | `renumber` | `Boolean` | `true` | `true`, `false` | Whether construction may renumber external vertex ids internally. |
 | `construction_policy` | `Utf8` | `python_cugraph` | `python_cugraph`, `raw_libcugraph` | Edge-list construction semantics used before calling libcugraph. |
+| `duplicate_edges` | `Utf8` | `error` if the function reads a supplied `weight`, otherwise `last` | `error`, `sum`, `last` | Rule for edges that share a vertex pair. |
 
 Check the function page for its `directed` default. Some functions require
 an undirected graph. Neither policy supports multigraphs.
 
 ## Construction policy
 
-Keep `python_cugraph` for the same duplicate and reverse-edge rules as Python
-cuGraph. Choose `raw_libcugraph` only if you already prepared the edges for
-libcugraph. It skips the normalization below.
+Keep `python_cugraph` to add reverse edges to an undirected graph and resolve
+duplicate edges. Choose `raw_libcugraph` only if you already prepared the edges
+for libcugraph. It skips both steps and rejects `duplicate_edges`.
 
-## What `python_cugraph` normalizes
+## Duplicate edges {/* #duplicate-edges */}
 
-| Graph | Duplicate edges | Conflicting weights |
-| --- | --- | --- |
-| Directed | Keep one row per `(src, dst)`. | Last row in stable input order wins. |
-| Undirected | Add the reverse edges, then keep one row per directed pair. | Keep the minimum weight across both directions. |
+In a directed graph, edges are duplicates if they have the same `src` and
+`dst`. In an undirected graph, `(a, b)` and `(b, a)` are also duplicates.
+
+| `duplicate_edges` | Result |
+| --- | --- |
+| `error` | The query fails with `graph_input_invalid` and reports how many edges repeat a pair. |
+| `sum` | One edge whose weight is the sum. Needs a `weight` the function reads and no `edge_id`. |
+| `last` | The last row in input order. Use `ORDER BY` at the top level of `edges` to choose which duplicate survives. |
+
+When the function reads a `weight` or `edge_id`, order by an output column of
+`edges` or its position. `ORDER BY weight ASC` keeps the largest weight for each
+pair. Add a tie-breaker when tied rows differ in a value the algorithm reads.
+Without an `ORDER BY`, which row is last can change between runs.
+
+A weighted graph uses `error` by default, because each rule gives different
+weights. For example, sum repeated purchases into one edge:
+
+```sql
+SELECT *
+FROM cugraph_pagerank(
+  edges => (SELECT buyer AS src, seller AS dst, amount AS weight FROM purchases),
+  duplicate_edges => 'sum'
+);
+```
+
+If an undirected edge list stores both directions with the same weight, use
+`last` or select one direction. `sum` would double the weights.
 
 ## Edge normalization and null handling
 
 Both policies drop rows with a null endpoint. A null weight or edge ID only
-drops the row when the algorithm uses that column.
+drops the row when the algorithm uses that column. These rows are dropped before
+duplicate edges are resolved.
 
 ## How to set it
 
@@ -106,7 +135,8 @@ FROM cugraph_louvain(
 );
 ```
 
-Check `construction_policy` first. With `python_cugraph`,
+Check `construction_policy` and `duplicate_edges` first. With `raw_libcugraph`,
+`duplicate_edges=unchecked`. With `python_cugraph`,
 `edge_normalize_inserted=false` means the input already meets the rules.
 `distinct_edge_pairs=true` means each `(src, dst)` occurs only once.
 

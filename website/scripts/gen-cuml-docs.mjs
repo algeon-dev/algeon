@@ -90,13 +90,11 @@ function loadSpecs() {
         throw new Error(`${file}: unclassified cuML descriptor`);
       }
       spec.family = family[0];
-      const wideSeed = spec.function_name === 'cuml_umap' ? 'random_state' :
-        spec.function_name.startsWith('cuml_random_forest_') ? 'seed' : null;
-      if (wideSeed) {
+      if (spec.options_schema.properties.seed) {
         // JSON.parse rounds u64::MAX; retain the captured schema's exact integer for documentation.
-        const match = spec.options_schema_json.match(new RegExp(`"${wideSeed}":\\{[^}]*"maximum":([0-9]+)`));
-        if (!match) throw new Error(`${file}: missing ${wideSeed} maximum`);
-        spec.options_schema.properties[wideSeed].maximum = match[1];
+        const match = spec.options_schema_json.match(/"seed":\{[^}]*"maximum":([0-9]+)/);
+        if (!match) throw new Error(`${file}: missing seed maximum`);
+        spec.options_schema.properties.seed.maximum = match[1];
       }
       if (!Array.isArray(spec.relation_roles) || spec.relation_roles.length === 0 ||
           spec.relation_roles.some(role => !role?.name || !role?.description ||

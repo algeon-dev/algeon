@@ -23,7 +23,7 @@ SELECT *
 FROM cuvs_pairwise_distance(
   x => (SELECT id, d0, d1 FROM x_vectors),
   y => (SELECT id, d0, d1 FROM y_vectors),
-  metric => 'l2_expanded'
+  metric => 'sqeuclidean'
 )
 ORDER BY x_ordinal, y_ordinal;
 ```
@@ -43,8 +43,8 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 
 | Element type | Valid metrics |
 | --- | --- |
-| `Float32` | `l2_expanded`, `l2_sqrt_expanded`, `cosine`, `inner_product` |
-| `Float64` | `l2_expanded`, `l2_sqrt_expanded`, `cosine`, `inner_product` |
+| `Float32` | `sqeuclidean`, `euclidean`, `cosine`, `inner_product` |
+| `Float64` | `sqeuclidean`, `euclidean`, `cosine`, `inner_product` |
 
 ## Arguments and options
 
@@ -52,7 +52,7 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
-| `metric` | `string` | yes | No default | one of `"l2_expanded"`, `"l2_sqrt_expanded"`, `"cosine"`, `"inner_product"` | Distance metric; inner_product is a similarity where larger is closer. |
+| `metric` | `string` | yes | No default | one of `"sqeuclidean"`, `"euclidean"`, `"cosine"`, `"inner_product"` | Distance metric; inner_product is a similarity where larger is closer. |
 
 ## Output
 

@@ -224,7 +224,7 @@ impl QueryNode {
             ),
             PlanNode::EdgeNormalize(node) => writeln!(
                 f,
-                "{padding}{} EdgeNormalize input={} src_col={} dst_col={} weight_col={} edge_id_col={} add_reverse={} dedup={} weight_combiner={} distinct_edge_pairs={}",
+                "{padding}{} EdgeNormalize input={} src_col={} dst_col={} weight_col={} edge_id_col={} add_reverse={} duplicate_edges={} distinct_edge_pairs={}",
                 self.id,
                 node.input,
                 node.spec.edge_columns.source,
@@ -232,8 +232,7 @@ impl QueryNode {
                 node.spec.edge_columns.weight.as_deref().unwrap_or("none"),
                 node.spec.edge_columns.edge_id.as_deref().unwrap_or("none"),
                 node.spec.add_reverse,
-                node.spec.dedup,
-                node.spec.weight_combiner,
+                node.spec.duplicate_edges,
                 node.spec.distinct_edge_pairs,
             ),
             PlanNode::GraphAlgorithm(node) => writeln!(
@@ -360,13 +359,13 @@ fn format_vector_algorithm_params(params: &super::VectorAlgorithmParams) -> Stri
             params.metric
         ),
         super::VectorAlgorithmParams::Pca(params) => format!(
-            "input=({}) n_components={} whiten={} solver={} tolerance={} n_iterations={} flip_signs_based_on_u={}",
+            "input=({}) n_components={} whiten={} solver={} tolerance={} max_iterations={} flip_signs_based_on_u={}",
             format_vector_relation(&params.input),
             params.n_components,
             params.whiten,
             params.solver,
             params.tolerance,
-            params.n_iterations,
+            params.max_iterations,
             params.flip_signs_based_on_u
         ),
     }
@@ -374,7 +373,7 @@ fn format_vector_algorithm_params(params: &super::VectorAlgorithmParams) -> Stri
 
 fn format_ml_algorithm_params(params: &super::MlAlgorithmParams) -> String {
     let (input, components, solver, tolerance, iterations) = match params {
-        super::MlAlgorithmParams::Tsvd(p) => (&p.input, p.n_components, p.solver, p.tolerance, p.n_iterations),
+        super::MlAlgorithmParams::Tsvd(p) => (&p.input, p.n_components, p.solver, p.tolerance, p.max_iterations),
         super::MlAlgorithmParams::Hdbscan(p) => {
             return format!(
                 "input=({};row_id:{};features:{}) min_samples={} min_cluster_size={} max_cluster_size={} cluster_selection_method={}",
@@ -403,14 +402,16 @@ fn format_ml_algorithm_params(params: &super::MlAlgorithmParams) -> String {
         },
         super::MlAlgorithmParams::LogisticRegression(p) => {
             return format!(
-                "training=({};row_id:{};features:{};label:{}) predict=({};row_id:{};features:{})",
+                "training=({};row_id:{};features:{};label:{}) predict=({};row_id:{};features:{}) max_iterations={} fail_on_nonconvergence={}",
                 p.training.input,
                 p.training.row_id.diagnostic_label(),
                 p.training.features.display_label(),
                 p.training.label.as_deref().unwrap_or("none"),
                 p.predict.input,
                 p.predict.row_id.diagnostic_label(),
-                p.predict.features.display_label()
+                p.predict.features.display_label(),
+                p.max_iterations,
+                p.fail_on_nonconvergence
             );
         },
         super::MlAlgorithmParams::ForestPredict(p) => {
@@ -442,7 +443,7 @@ fn format_ml_algorithm_params(params: &super::MlAlgorithmParams) -> String {
         },
     };
     format!(
-        "input=({};row_id:{};features:{}) n_components={} solver={} tolerance={} n_iterations={}",
+        "input=({};row_id:{};features:{}) n_components={} solver={} tolerance={} max_iterations={}",
         input.input,
         input.row_id.diagnostic_label(),
         input.features.display_label(),
@@ -554,13 +555,17 @@ fn format_sort_exprs(expressions: &[SortExpr]) -> String {
 fn format_graph_algorithm_params(params: &super::GraphAlgorithmParams) -> String {
     match params {
         super::GraphAlgorithmParams::PageRank(params) => {
-            format!("alpha={}:epsilon={}:max_iterations={}", params.alpha, params.epsilon, params.max_iterations)
+            format!(
+                "alpha={}:tolerance={}:max_iterations={}:fail_on_nonconvergence={}",
+                params.alpha, params.tolerance, params.max_iterations, params.fail_on_nonconvergence
+            )
         },
         super::GraphAlgorithmParams::PersonalizedPageRank(params) => format!(
-            "alpha={}:epsilon={}:max_iterations={}:personalization_input={}:personalization_vertex_col={}:personalization_value_col={}",
+            "alpha={}:tolerance={}:max_iterations={}:fail_on_nonconvergence={}:personalization_input={}:personalization_vertex_col={}:personalization_value_col={}",
             params.pagerank.alpha,
-            params.pagerank.epsilon,
+            params.pagerank.tolerance,
             params.pagerank.max_iterations,
+            params.pagerank.fail_on_nonconvergence,
             params.personalization.input,
             params.personalization.vertex,
             params.personalization.value,
@@ -576,18 +581,21 @@ fn format_graph_algorithm_params(params: &super::GraphAlgorithmParams) -> String
             params.path_output.map_or_else(|| "none".to_string(), |path| path.max_output_rows.to_string())
         ),
         super::GraphAlgorithmParams::Louvain(params) => {
-            format!("max_level={}:threshold={}:resolution={}", params.max_level, params.threshold, params.resolution)
+            format!("max_level={}:tolerance={}:resolution={}", params.max_level, params.tolerance, params.resolution)
         },
         super::GraphAlgorithmParams::EigenvectorCentrality(params) => {
-            format!("epsilon={}:max_iterations={}", params.epsilon, params.max_iterations)
+            format!(
+                "tolerance={}:max_iterations={}:fail_on_nonconvergence={}",
+                params.tolerance, params.max_iterations, params.fail_on_nonconvergence
+            )
         },
         super::GraphAlgorithmParams::KatzCentrality(params) => format!(
-            "alpha={}:beta={}:epsilon={}:max_iterations={}",
-            params.alpha, params.beta, params.epsilon, params.max_iterations,
+            "alpha={}:beta={}:tolerance={}:max_iterations={}:fail_on_nonconvergence={}",
+            params.alpha, params.beta, params.tolerance, params.max_iterations, params.fail_on_nonconvergence,
         ),
         super::GraphAlgorithmParams::Hits(params) => format!(
-            "epsilon={}:max_iterations={}:normalize={}",
-            params.epsilon, params.max_iterations, params.normalize,
+            "tolerance={}:max_iterations={}:fail_on_nonconvergence={}:normalize={}",
+            params.tolerance, params.max_iterations, params.fail_on_nonconvergence, params.normalize,
         ),
         super::GraphAlgorithmParams::BetweennessCentrality(params) => format!(
             "seeds={}:k={}:normalized={}:include_endpoints={}:exact_vertex_threshold={}",
@@ -626,18 +634,18 @@ fn format_graph_algorithm_params(params: &super::GraphAlgorithmParams) -> String
             format!("max_level={}:resolution={}:seed={}", params.max_level, params.resolution, params.seed)
         },
         super::GraphAlgorithmParams::Ecg(params) => format!(
-            "min_weight={}:ensemble_size={}:max_level={}:threshold={}:resolution={}:seed={}",
-            params.min_weight, params.ensemble_size, params.max_level, params.threshold, params.resolution, params.seed,
+            "min_weight={}:ensemble_size={}:max_level={}:tolerance={}:resolution={}:seed={}",
+            params.min_weight, params.ensemble_size, params.max_level, params.tolerance, params.resolution, params.seed,
         ),
         super::GraphAlgorithmParams::SpectralModularityMaximization(params) => format!(
-            "n_clusters={}:n_eigenvectors={}:evs_tolerance={}:seed={}",
-            params.n_clusters, params.n_eigenvectors, params.evs_tolerance, params.seed,
+            "n_clusters={}:n_eigenvectors={}:tolerance={}:seed={}",
+            params.n_clusters, params.n_eigenvectors, params.tolerance, params.seed,
         ),
         super::GraphAlgorithmParams::ForceAtlas2(params) => format!(
-            "max_iter={}:outbound_attraction_distribution={}:lin_log_mode={}:prevent_overlapping={}:\
+            "max_iterations={}:outbound_attraction_distribution={}:lin_log_mode={}:prevent_overlapping={}:\
              overlap_scaling_ratio={}:edge_weight_influence={}:jitter_tolerance={}:barnes_hut_optimize={}:\
              barnes_hut_theta={}:scaling_ratio={}:strong_gravity_mode={}:gravity={}:verbose={}:seed={}",
-            params.max_iter,
+            params.max_iterations,
             params.outbound_attraction_distribution,
             params.lin_log_mode,
             params.prevent_overlapping,

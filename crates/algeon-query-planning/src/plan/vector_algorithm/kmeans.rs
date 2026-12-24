@@ -52,20 +52,20 @@ pub struct VectorKMeansParams {
 }
 
 impl VectorKMeansParams {
-    /// Construct K-means parameters with stable defaults.
-    pub fn new(input: VectorRelationBinding, n_clusters: usize) -> Self {
+    /// Construct K-means parameters with registry defaults for the other options.
+    pub fn new(input: VectorRelationBinding, n_clusters: usize, metric: VectorKMeansMetric) -> Self {
         let descriptor = CuvsOperation::KMeans.descriptor();
         Self {
             input,
             n_clusters,
             max_iterations: descriptor
-                .option("max_iter")
+                .option("max_iterations")
                 .and_then(|option| option.kind.default_u64())
-                .expect("canonical KMeans max_iter default") as u32,
+                .expect("canonical KMeans max_iterations default") as u32,
             tolerance: descriptor
-                .option("tol")
+                .option("tolerance")
                 .and_then(|option| option.kind.default_f64())
-                .expect("canonical KMeans tol default"),
+                .expect("canonical KMeans tolerance default"),
             n_init: descriptor
                 .option("n_init")
                 .and_then(|option| option.kind.default_u64())
@@ -76,11 +76,7 @@ impl VectorKMeansParams {
                 _ => panic!("canonical KMeans init default"),
             },
             initial_centroids: None,
-            metric: match descriptor.option("metric").and_then(|option| option.kind.default_str()) {
-                Some("l2_sqrt_expanded") => VectorKMeansMetric::L2SqrtExpanded,
-                Some("l2_expanded") => VectorKMeansMetric::L2Expanded,
-                _ => panic!("canonical KMeans metric default"),
-            },
+            metric,
         }
     }
 
@@ -92,21 +88,21 @@ impl VectorKMeansParams {
     }
 }
 
-/// Cluster-assignment metrics accepted by K-means: expanded squared L2 (`L2Expanded`) and
-/// the square root of expanded L2 (`L2SqrtExpanded`).
+/// Cluster-assignment metrics accepted by K-means: expanded squared L2 (`SqEuclidean`) and
+/// the square root of expanded L2 (`Euclidean`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VectorKMeansMetric {
     /// Squared Euclidean distance using the expanded form.
-    L2Expanded,
+    SqEuclidean,
     /// Euclidean distance using the square root of the expanded form.
-    L2SqrtExpanded,
+    Euclidean,
 }
 
 impl VectorKMeansMetric {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
-            Self::L2Expanded => "l2_expanded",
-            Self::L2SqrtExpanded => "l2_sqrt_expanded",
+            Self::SqEuclidean => "sqeuclidean",
+            Self::Euclidean => "euclidean",
         }
     }
 }

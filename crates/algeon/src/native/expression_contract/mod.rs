@@ -7,6 +7,7 @@
 mod capability;
 mod join_residual;
 mod rejection;
+mod rendered_sql;
 mod validation;
 
 pub(in crate::native) use capability::{
@@ -18,6 +19,7 @@ pub(in crate::native) use join_residual::{ValidatedJoinResidual, validate_join_r
 pub(crate) use rejection::{
     ExpressionCapability, ExpressionRejection, ExpressionRejectionKind, ExpressionRejectionSubject,
 };
+pub(crate) use rendered_sql::{LiteralText, RenderedSql};
 pub(in crate::native) use validation::{
     MAX_ACTIVATION_NODES, ResolvedColumn, ValidatedPhysicalExpr, binary_operator_subject, case_expr_data_type,
     contains_fallible_operation, declared_decimal_divide_output_type, fallible_operand, ilike_regex_pattern,

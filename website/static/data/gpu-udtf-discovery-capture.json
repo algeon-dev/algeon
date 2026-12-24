@@ -1,11 +1,11 @@
 {
   "name": "gpu_udtf_discovery",
-  "captured_at_utc": "2026-10-11T06:53:32.865150+00:00",
+  "captured_at_utc": "2026-12-22T22:18:00.505965+00:00",
   "method": "Flight SQL queries against a release Algeon server with default settings; rows are reproduced as returned, with JSON columns kept as text.",
   "server": {
-    "commit": "86d80af5ee1d",
+    "commit": "acae774e5 plus the change that records this capture",
     "features": "cugraph,cuml,cuvs,nvml",
-    "binary_sha256": "1282e6dfd64d8b8a80518797cb7704be71e1a4d55f9ff187105a06a0da300d36",
+    "binary_sha256": "954b291ad0dbd1a0e46acc2950eb03ac77bb43f54c879b74162e1384f5c59442",
     "init_sql": "CREATE SCHEMA analytics;\nCREATE EXTERNAL TABLE analytics.edges STORED AS CSV LOCATION 'edges.csv' OPTIONS ('format.has_header' 'true');\nCREATE EXTERNAL TABLE analytics.follows STORED AS CSV LOCATION 'follows.csv' OPTIONS ('format.has_header' 'true');\n"
   },
   "list": {
@@ -21,7 +21,7 @@
         "function_name": "cugraph_bfs",
         "provider": "cugraph",
         "available": true,
-        "summary": "Visit reachable vertices in increasing unweighted hop distance from one or more sources, returning distances and optional predecessors."
+        "summary": "Run unweighted BFS from one or more sources, returning nullable vertex distances and predecessors with reachable, or one source-to-target path."
       },
       {
         "function_name": "cugraph_core_number",
@@ -274,7 +274,7 @@
         "message": "valid",
         "function_name": "cugraph_pagerank",
         "relations_resolved": true,
-        "normalized_call_json": "{\"relations\":{\"edges\":{\"table\":\"analytics.edges\"}},\"options\":{\"directed\":true,\"renumber\":true,\"construction_policy\":\"python_cugraph\",\"alpha\":0.9,\"epsilon\":0.00001,\"max_iterations\":100}}",
+        "normalized_call_json": "{\"relations\":{\"edges\":{\"table\":\"analytics.edges\"}},\"options\":{\"directed\":true,\"renumber\":true,\"construction_policy\":\"python_cugraph\",\"alpha\":0.9,\"tolerance\":0.00001,\"max_iterations\":100,\"fail_on_nonconvergence\":true}}",
         "output_schema_json": "{\"fields\":[{\"name\":\"vertex\",\"data_type\":\"Int64\",\"nullable\":false},{\"name\":\"value\",\"data_type\":\"Float64\",\"nullable\":false}]}",
         "would_execute_gpu": true,
         "details_json": "{\"edges\":{\"table\":\"analytics.edges\",\"resolved\":true,\"schema\":{\"fields\":[{\"name\":\"src\",\"data_type\":\"Int64\",\"nullable\":true},{\"name\":\"dst\",\"data_type\":\"Int64\",\"nullable\":true}]},\"src_dtype\":\"Int64\",\"dst_dtype\":\"Int64\"}}"
@@ -287,7 +287,7 @@
       {
         "valid": false,
         "error_code": "unknown_option",
-        "message": "unknown option 'max_iter' for cugraph_pagerank. Did you mean 'max_iterations'? Valid options: directed, renumber, construction_policy, alpha, epsilon, max_iterations.; unknown option 'tol' for cugraph_pagerank. Valid options: directed, renumber, construction_policy, alpha, epsilon, max_iterations.; cuGraph edge child is missing canonical source column 'src'",
+        "message": "unknown option 'max_iter' for cugraph_pagerank. Did you mean 'max_iterations'? Valid options: directed, renumber, construction_policy, duplicate_edges, alpha, tolerance, max_iterations, fail_on_nonconvergence.; unknown option 'tol' for cugraph_pagerank. Valid options: directed, renumber, construction_policy, duplicate_edges, alpha, tolerance, max_iterations, fail_on_nonconvergence.; cuGraph edge child is missing canonical source column 'src'",
         "function_name": "cugraph_pagerank",
         "relations_resolved": true,
         "normalized_call_json": "{\"relations\":{\"edges\":{\"table\":\"analytics.follows\"}},\"options\":{\"alpha\":0.9,\"max_iter\":50,\"tol\":0.0001}}",

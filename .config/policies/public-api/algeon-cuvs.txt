@@ -233,11 +233,11 @@ pub fn cuvs::KMeansModel<T>::params(&self) -> &cuvs::KMeansParams
 pub fn cuvs::KMeansModel<T>::predict_into(&self, &cuvs::ValidatedDeviceTensor<'_, T>, &mut cuvs::DeviceBuffer<i32>) -> cuvs::Result<cuvs::KMeansPrediction>
 pub struct cuvs::KMeansParams
 pub cuvs::KMeansParams::init: cuvs::KMeansInit
-pub cuvs::KMeansParams::max_iter: i32
+pub cuvs::KMeansParams::max_iterations: i32
 pub cuvs::KMeansParams::metric: cuvs::KMeansMetric
 pub cuvs::KMeansParams::n_clusters: usize
 pub cuvs::KMeansParams::n_init: i32
-pub cuvs::KMeansParams::tol: f64
+pub cuvs::KMeansParams::tolerance: f64
 impl cuvs::KMeansParams
 pub fn cuvs::KMeansParams::new(usize) -> Self
 pub struct cuvs::KMeansPrediction

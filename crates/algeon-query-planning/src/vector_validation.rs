@@ -215,7 +215,7 @@ pub(crate) fn validate_vector_algorithm_node(
             validate_element_metric(
                 CuvsOperation::BruteForceKnn,
                 dataset.element_type,
-                metric_name(params.metric),
+                params.metric.as_str(),
                 node_id,
             )?;
             vector_knn_output_schema(queries.id_type, dataset.id_type)
@@ -259,14 +259,13 @@ pub(crate) fn validate_vector_algorithm_node(
                     .with_fact("node_id", node_id)
                     .with_fact("reason", "feature_dimension_mismatch"));
             }
-            if params.metric == VectorDistanceMetric::CosineExpanded
-                && dataset.dimension.is_some_and(|dimension| dimension < 2)
+            if params.metric == VectorDistanceMetric::Cosine && dataset.dimension.is_some_and(|dimension| dimension < 2)
             {
                 return Err(vector_algorithm_error("cosine IVF-Flat requires at least two dimensions")
                     .with_fact("node_id", node_id)
                     .with_fact("reason", "insufficient_feature_dimension"));
             }
-            validate_element_metric(CuvsOperation::IvfFlat, dataset.element_type, metric_name(params.metric), node_id)?;
+            validate_element_metric(CuvsOperation::IvfFlat, dataset.element_type, params.metric.as_str(), node_id)?;
             vector_knn_output_schema(queries.id_type, dataset.id_type)
         },
         VectorAlgorithmParams::IvfPq(params) => {
@@ -310,14 +309,13 @@ pub(crate) fn validate_vector_algorithm_node(
                     .with_fact("node_id", node_id)
                     .with_fact("reason", "feature_dimension_mismatch"));
             }
-            if params.metric == VectorDistanceMetric::CosineExpanded
-                && dataset.dimension.is_some_and(|dimension| dimension < 2)
+            if params.metric == VectorDistanceMetric::Cosine && dataset.dimension.is_some_and(|dimension| dimension < 2)
             {
                 return Err(vector_algorithm_error("cosine IVF-PQ requires at least two dimensions")
                     .with_fact("node_id", node_id)
                     .with_fact("reason", "insufficient_feature_dimension"));
             }
-            validate_element_metric(CuvsOperation::IvfPq, dataset.element_type, metric_name(params.metric), node_id)?;
+            validate_element_metric(CuvsOperation::IvfPq, dataset.element_type, params.metric.as_str(), node_id)?;
             vector_knn_output_schema(queries.id_type, dataset.id_type)
         },
         VectorAlgorithmParams::Cagra(params) => {
@@ -326,8 +324,8 @@ pub(crate) fn validate_vector_algorithm_node(
                 || params.intermediate_graph_degree <= params.graph_degree
                 || u64::from(params.itopk_size) < params.k as u64
                 || params.search_width == 0
-                || params.metric == VectorDistanceMetric::L2SqrtExpanded
-                || (params.metric == VectorDistanceMetric::CosineExpanded
+                || params.metric == VectorDistanceMetric::Euclidean
+                || (params.metric == VectorDistanceMetric::Cosine
                     && params.build_algo == VectorCagraBuildAlgo::NnDescent)
                 || (params.search_algo == VectorCagraSearchAlgo::SingleCta && params.itopk_size > 1024)
             {
@@ -360,7 +358,7 @@ pub(crate) fn validate_vector_algorithm_node(
                     .with_fact("node_id", node_id)
                     .with_fact("reason", "feature_dimension_mismatch"));
             }
-            validate_element_metric(CuvsOperation::Cagra, dataset.element_type, metric_name(params.metric), node_id)?;
+            validate_element_metric(CuvsOperation::Cagra, dataset.element_type, params.metric.as_str(), node_id)?;
             vector_knn_output_schema(queries.id_type, dataset.id_type)
         },
         VectorAlgorithmParams::PairwiseDistance(params) => {
@@ -390,12 +388,7 @@ pub(crate) fn validate_vector_algorithm_node(
                     .with_fact("x_dimension", x_dimension)
                     .with_fact("y_dimension", y_dimension));
             }
-            validate_element_metric(
-                CuvsOperation::PairwiseDistance,
-                x.element_type,
-                metric_name(params.metric),
-                node_id,
-            )?;
+            validate_element_metric(CuvsOperation::PairwiseDistance, x.element_type, params.metric.as_str(), node_id)?;
             vector_pairwise_distance_output_schema(
                 x.id_type,
                 y.id_type,
@@ -439,7 +432,12 @@ pub(crate) fn validate_vector_algorithm_node(
                     .with_fact("n_init", params.n_init));
             }
             validate_registry_maximum(CuvsOperation::KMeans, "n_clusters", params.n_clusters as u64, node_id)?;
-            validate_registry_maximum(CuvsOperation::KMeans, "max_iter", u64::from(params.max_iterations), node_id)?;
+            validate_registry_maximum(
+                CuvsOperation::KMeans,
+                "max_iterations",
+                u64::from(params.max_iterations),
+                node_id,
+            )?;
             validate_registry_maximum(CuvsOperation::KMeans, "n_init", u64::from(params.n_init), node_id)?;
             if !params.tolerance.is_finite() || params.tolerance < 0.0 {
                 return Err(vector_algorithm_error("K-means tolerance must be finite and nonnegative")
@@ -506,13 +504,13 @@ pub(crate) fn validate_vector_algorithm_node(
                 available_columns_by_node,
                 node_id,
             )?;
-            if params.n_iterations == 0 {
+            if params.max_iterations == 0 {
                 return Err(vector_algorithm_error("PCA iteration count must be greater than zero")
                     .with_fact("node_id", node_id)
-                    .with_fact("reason", "zero_n_iterations"));
+                    .with_fact("reason", "zero_max_iterations"));
             }
             validate_registry_maximum(CuvsOperation::Pca, "n_components", params.n_components as u64, node_id)?;
-            validate_registry_maximum(CuvsOperation::Pca, "n_iterations", u64::from(params.n_iterations), node_id)?;
+            validate_registry_maximum(CuvsOperation::Pca, "max_iterations", u64::from(params.max_iterations), node_id)?;
             if !params.tolerance.is_finite() || params.tolerance < 0.0 {
                 return Err(vector_algorithm_error("PCA tolerance must be finite and nonnegative")
                     .with_fact("node_id", node_id)
@@ -601,13 +599,6 @@ fn validate_matching_element_types(
             .with_fact("right_type", right.element_type.as_str()));
     }
     Ok(())
-}
-
-fn metric_name(metric: VectorDistanceMetric) -> &'static str {
-    match metric {
-        VectorDistanceMetric::CosineExpanded => "cosine",
-        _ => metric.as_str(),
-    }
 }
 
 fn validate_element_metric(
@@ -915,7 +906,7 @@ mod tests {
             VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x"]),
             VectorRelationBinding::new_vector_column(1, VectorRowIdBinding::column("id"), "embedding"),
             1,
-            VectorDistanceMetric::L2Expanded,
+            VectorDistanceMetric::SqEuclidean,
         );
         let root = builder
             .add_vector_algorithm(
@@ -954,7 +945,7 @@ mod tests {
         let params = VectorPairwiseDistanceParams {
             x: VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x"]),
             y: VectorRelationBinding::new(1, VectorRowIdBinding::column("id"), ["x"]),
-            metric: VectorDistanceMetric::L2Expanded,
+            metric: VectorDistanceMetric::SqEuclidean,
         };
         let root = builder
             .add_vector_algorithm(
@@ -991,7 +982,7 @@ mod tests {
             VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x", "y"]),
             VectorRelationBinding::new(1, VectorRowIdBinding::column("id"), ["x", "y"]),
             1,
-            VectorDistanceMetric::CosineExpanded,
+            VectorDistanceMetric::Cosine,
             20,
         );
         let root = builder
@@ -1012,7 +1003,7 @@ mod tests {
             validate_vector_algorithm_node(vector, &plan, PlanColumns::for_plan(&plan).available_by_node(), root)
                 .expect_err("integer cosine");
         assert_eq!(error.fact_value("reason"), Some("unsupported_vector_element_metric"));
-        assert_eq!(error.fact_value("supported_metrics"), Some("l2_expanded, l2_sqrt_expanded, inner_product"));
+        assert_eq!(error.fact_value("supported_metrics"), Some("sqeuclidean, euclidean, inner_product"));
     }
 
     #[test]

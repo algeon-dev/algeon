@@ -156,7 +156,7 @@ pub const CUGRAPH_PARITY_SPECS: &[ParitySpec] = &[
         label: "pagerank/karate@alpha=0.85",
         algorithm: CugraphAlgorithm::PageRank,
         dataset: "karate",
-        params_json: r#"{"alpha":0.85,"epsilon":1e-05,"max_iterations":100}"#,
+        params_json: r#"{"alpha":0.85,"tolerance":1e-05,"max_iterations":100}"#,
         seed: None,
         truth_source: ParityTruthSource::OracleJson,
         oracle_relpath: Some("karate/pagerank__alpha_0_85.json"),
@@ -167,7 +167,7 @@ pub const CUGRAPH_PARITY_SPECS: &[ParitySpec] = &[
         label: "personalized_pagerank/karate@vertex=0",
         algorithm: CugraphAlgorithm::PersonalizedPageRank,
         dataset: "karate",
-        params_json: r#"{"alpha":0.85,"epsilon":1e-05,"max_iterations":100,"personalization_table":"ppr_seeds","personalization_vertex_col":"vertex","personalization_value_col":"value","personalization_vertices":[0],"personalization_values":[1.0]}"#,
+        params_json: r#"{"alpha":0.85,"tolerance":1e-05,"max_iterations":100,"personalization_table":"ppr_seeds","personalization_vertex_col":"vertex","personalization_value_col":"value","personalization_vertices":[0],"personalization_values":[1.0]}"#,
         seed: None,
         truth_source: ParityTruthSource::OracleJson,
         oracle_relpath: Some("karate/personalized_pagerank__vertex_0.json"),
@@ -189,7 +189,7 @@ pub const CUGRAPH_PARITY_SPECS: &[ParitySpec] = &[
         label: "louvain/karate@default",
         algorithm: CugraphAlgorithm::Louvain,
         dataset: "karate",
-        params_json: r#"{"max_level":100,"threshold":1e-07,"resolution":1.0}"#,
+        params_json: r#"{"max_level":100,"tolerance":1e-07,"resolution":1.0}"#,
         seed: None,
         truth_source: ParityTruthSource::OracleJson,
         oracle_relpath: Some("karate/louvain__resolution_1_0.json"),
@@ -203,7 +203,7 @@ pub const CUGRAPH_PARITY_SPECS: &[ParitySpec] = &[
         // Mirrors `CugraphEigenvectorCentralityParams::default()`. The
         // Python oracle accepts the same keys, so the header round-trip
         // assertion in the parity harness compares matching key sets.
-        params_json: r#"{"epsilon":1e-06,"max_iterations":200}"#,
+        params_json: r#"{"tolerance":1e-06,"max_iterations":200}"#,
         seed: None,
         truth_source: ParityTruthSource::OracleJson,
         oracle_relpath: Some("karate/eigenvector_centrality__default.json"),
@@ -216,11 +216,11 @@ pub const CUGRAPH_PARITY_SPECS: &[ParitySpec] = &[
         label: "hits/karate@default",
         algorithm: CugraphAlgorithm::Hits,
         dataset: "karate",
-        // Mirrors `CugraphHitsParams::default()`; epsilon and
+        // Mirrors `CugraphHitsParams::default()`; tolerance and
         // max_iterations track the local `cugraph` crate defaults; `normalize`
         // stays off so the score range matches the upstream cuGraph
         // sample tests.
-        params_json: r#"{"epsilon":1e-05,"max_iterations":100,"normalize":false}"#,
+        params_json: r#"{"tolerance":1e-05,"max_iterations":100,"normalize":false}"#,
         seed: None,
         truth_source: ParityTruthSource::OracleJson,
         oracle_relpath: Some("karate/hits__default.json"),
@@ -260,7 +260,7 @@ pub const CUGRAPH_PARITY_SPECS: &[ParitySpec] = &[
         // generated with the algorithm's documented default options;
         // mirror those defaults so the oracle header round-trip and the
         // RefCsv top-K comparison are consistent.
-        params_json: r#"{"alpha":0.01,"beta":1.0,"epsilon":1e-06,"max_iterations":1000}"#,
+        params_json: r#"{"alpha":0.01,"beta":1.0,"tolerance":1e-06,"max_iterations":1000}"#,
         seed: None,
         truth_source: ParityTruthSource::RefCsv { path: "ref/katz/karate.csv" },
         // Even with a RefCsv primary truth, keep an oracle JSON slot
@@ -414,7 +414,7 @@ pub const CUGRAPH_PARITY_SPECS: &[ParitySpec] = &[
         algorithm: CugraphAlgorithm::Ecg,
         dataset: "karate",
         // seed=0 matches GraphEcgParams::default() seed.
-        params_json: r#"{"min_weight":0.001,"ensemble_size":10,"max_level":100,"threshold":1e-07,"resolution":1.0,"seed":0}"#,
+        params_json: r#"{"min_weight":0.001,"ensemble_size":10,"max_level":100,"tolerance":1e-07,"resolution":1.0,"seed":0}"#,
         seed: None,
         truth_source: ParityTruthSource::OracleJson,
         oracle_relpath: Some("karate/ecg__default.json"),
@@ -433,7 +433,7 @@ pub const CUGRAPH_PARITY_SPECS: &[ParitySpec] = &[
         algorithm: CugraphAlgorithm::SpectralModularityMaximization,
         dataset: "karate",
         // seed=0 matches GraphSpectralClusteringParams::default() seed.
-        params_json: r#"{"n_clusters":2,"n_eigenvectors":2,"evs_tolerance":0.01,"seed":0}"#,
+        params_json: r#"{"n_clusters":2,"n_eigenvectors":2,"tolerance":0.01,"seed":0}"#,
         seed: None,
         truth_source: ParityTruthSource::OracleJson,
         oracle_relpath: Some("karate/spectral_modularity_maximization__default.json"),
@@ -453,7 +453,7 @@ pub const CUGRAPH_PARITY_SPECS: &[ParitySpec] = &[
         // Mirrors the unweighted default SQL call and GraphForceAtlas2Params::default();
         // pass every option explicitly because Python cuGraph defaults differ
         // for some layout settings while the `cugraph` crate follows libcugraph C API defaults.
-        params_json: r#"{"max_iter":500,"outbound_attraction_distribution":false,"lin_log_mode":false,"prevent_overlapping":false,"overlap_scaling_ratio":2.0,"edge_weight_influence":1.0,"jitter_tolerance":1.0,"barnes_hut_optimize":false,"barnes_hut_theta":0.5,"scaling_ratio":2.0,"strong_gravity_mode":false,"gravity":1.0,"verbose":false,"seed":0}"#,
+        params_json: r#"{"max_iterations":500,"outbound_attraction_distribution":false,"lin_log_mode":false,"prevent_overlapping":false,"overlap_scaling_ratio":2.0,"edge_weight_influence":1.0,"jitter_tolerance":1.0,"barnes_hut_optimize":false,"barnes_hut_theta":0.5,"scaling_ratio":2.0,"strong_gravity_mode":false,"gravity":1.0,"verbose":false,"seed":0}"#,
         seed: None,
         truth_source: ParityTruthSource::OracleJson,
         oracle_relpath: Some("karate/force_atlas2__default.json"),

@@ -16,7 +16,7 @@ fn series_astype_accepts_datatype() {
 }
 
 fn series_astype_accepts_typeid() {
-    // Backward-compat: TypeId still works via Into<DataType>.
+    // A TypeId without a scale converts through Into<DataType>.
     let s = series::<i32>("x", &[1, 2, 3]).unwrap();
     let result = s.on(Exec::RETAINED).astype(TypeId::Float64).unwrap();
     assert_eq!(result.dtype().unwrap().id(), TypeId::Float64);
@@ -32,7 +32,7 @@ fn expr_cast_accepts_datatype() {
 }
 
 fn expr_cast_accepts_typeid() {
-    // Backward-compat: TypeId still works via Into<DataType>.
+    // A TypeId without a scale converts through Into<DataType>.
     let expr = col("x").cast(TypeId::Float64).alias("xf");
     let s = series::<i32>("x", &[10, 20, 30]).unwrap();
     let df = DataFrame::from_series([("x", s)]).unwrap();
