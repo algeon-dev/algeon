@@ -12,7 +12,7 @@ use datafusion::{
 use serde_json::{Map, Value};
 
 use super::{
-    CugraphAlgorithm, CugraphLogicalNode, CugraphRelationRole, CugraphSqlConfig,
+    CugraphAlgorithm, CugraphDuplicateEdges, CugraphLogicalNode, CugraphRelationRole, CugraphSqlConfig,
     definitions::{CugraphArgumentKind, CugraphArgumentType, arguments_for_algorithm},
     error::invalid_argument,
     logical::unbound_call_schema,
@@ -20,10 +20,10 @@ use super::{
     plan,
 };
 use crate::{
-    error::{Error, Result},
+    error::{ClientDetail, Error, Result},
     gpu_functions::{
         CallOption, CallRelations, GpuFunctionCallSite, GpuFunctionInvocation, NamedArgumentDefinition,
-        NamedArgumentKind, RELATION_ARGUMENT, bind_named_arguments, plan_gpu_function_call,
+        NamedArgumentKind, RELATION_ARGUMENT, bind_named_arguments, plan_gpu_function_call, resolve_input_ordering,
         scalar_arguments::{scalar_json, scalar_literal},
     },
 };
@@ -85,7 +85,15 @@ impl RelationPlanner for CugraphRelationPlanner {
         let mut roles = vec![CugraphRelationRole::Edges];
         let edges =
             arguments.take_relation("edges").expect("required cuGraph edges argument was checked by the named binder");
-        let mut inputs = vec![plan_relation_query(edges, context)?];
+        let edge_input = plan_relation_query(edges.clone(), context)?;
+        // The bound policy decides whether the edge order matters. Delay an
+        // unsupported sort key until binding, when the policy is known.
+        let (edge_ordering, unsupported_edge_ordering) =
+            match resolve_input_ordering(&edges, &edge_input, context, |key| key) {
+                Ok(ordering) => (ordering, None),
+                Err(key) => (Vec::new(), Some(key)),
+            };
+        let mut inputs = vec![edge_input];
         for definition in arguments_for_algorithm(algorithm) {
             let CugraphArgumentKind::Relation { .. } = definition.kind else {
                 continue;
@@ -111,13 +119,16 @@ impl RelationPlanner for CugraphRelationPlanner {
         if SOURCE_OPTIONS.iter().all(|option| supplied(option)) {
             return Err(exactly_one_source().into());
         }
+        let mut input_orderings = vec![Vec::new(); inputs.len()];
+        input_orderings[0] = edge_ordering;
         let site = Arc::new(CugraphCallSite {
             algorithm,
             roles,
             config: self.config.clone(),
             invocation: GpuFunctionInvocation::mint("cugraph"),
+            unsupported_edge_ordering,
         });
-        let node = plan_gpu_function_call(site, CallRelations { inputs, input_orderings: Vec::new() }, options)?;
+        let node = plan_gpu_function_call(site, CallRelations { inputs, input_orderings }, options)?;
         let plan = LogicalPlan::Extension(Extension { node });
         Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, alias))))
     }
@@ -182,6 +193,7 @@ struct CugraphCallSite {
     roles: Vec<CugraphRelationRole>,
     config: CugraphSqlConfig,
     invocation: GpuFunctionInvocation,
+    unsupported_edge_ordering: Option<String>,
 }
 
 impl CugraphCallSite {
@@ -249,7 +261,7 @@ impl GpuFunctionCallSite for CugraphCallSite {
         relations: CallRelations,
         options: &[CallOption],
     ) -> DataFusionResult<Arc<dyn UserDefinedLogicalNode>> {
-        let node = CugraphLogicalNode::try_new(
+        let mut node = CugraphLogicalNode::try_new(
             self.algorithm,
             relations.inputs,
             self.roles.clone(),
@@ -257,6 +269,22 @@ impl GpuFunctionCallSite for CugraphCallSite {
             &self.config,
             self.invocation,
         )?;
+        let spec = node.spec();
+        if spec.duplicate_edges() == Some(CugraphDuplicateEdges::Last) && (spec.has_weight || spec.has_edge_id) {
+            if let Some(key) = &self.unsupported_edge_ordering {
+                return Err(self
+                    .invalid_option(
+                        "edges",
+                        "input_ordering_key_not_projected",
+                        "cuGraph edges ORDER BY key must name an output column or its position".to_string(),
+                    )
+                    .with_log_safe_fact("relation_role", CugraphRelationRole::Edges.as_str())
+                    .with_client_detail(ClientDetail::OrderingKey { name: key.clone() })
+                    .into());
+            }
+            let edge_ordering = relations.input_orderings.into_iter().next().expect("planned cuGraph edges input");
+            node = node.with_edge_ordering(edge_ordering);
+        }
         Ok(Arc::new(node))
     }
 

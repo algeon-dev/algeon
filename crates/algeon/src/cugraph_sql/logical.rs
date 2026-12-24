@@ -1,9 +1,9 @@
-use std::{cmp::Ordering, fmt, hash::Hash, sync::Arc};
+use std::{cmp::Ordering, fmt, hash::Hash, slice, sync::Arc};
 
 use arrow::datatypes::SchemaRef;
 use datafusion::{
     common::{DFSchema, DFSchemaRef, Result as DataFusionResult},
-    logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore},
+    logical_expr::{Expr, LogicalPlan, SortExpr, UserDefinedLogicalNodeCore},
 };
 use serde_json::{Map, Value};
 
@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     error::{ClientDetail, Error, ErrorCode, Result},
-    gpu_functions::GpuFunctionInvocation,
+    gpu_functions::{GpuFunctionInvocation, fmt_input_orderings},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -59,6 +59,7 @@ pub struct CugraphLogicalNode {
     spec: CugraphAlgorithmSpec,
     inputs: Vec<LogicalPlan>,
     roles: Vec<CugraphRelationRole>,
+    edge_ordering: Vec<SortExpr>,
     binding_key: String,
     gpu_result_input_name: String,
     schema: DFSchemaRef,
@@ -77,7 +78,25 @@ impl CugraphLogicalNode {
         let spec = call_spec(algorithm, &inputs, &roles, &values, source, &[], config)?;
         let schema = Arc::new(DFSchema::try_from(spec.output_schema.as_ref().clone())?);
         let binding_key = serde_json::to_string(&values).expect("cuGraph named values are JSON serializable");
-        Ok(Self { spec, inputs, roles, binding_key, gpu_result_input_name: invocation.result_input_name(), schema })
+        Ok(Self {
+            spec,
+            inputs,
+            roles,
+            edge_ordering: Vec::new(),
+            binding_key,
+            gpu_result_input_name: invocation.result_input_name(),
+            schema,
+        })
+    }
+
+    pub(super) fn with_edge_ordering(mut self, edge_ordering: Vec<SortExpr>) -> Self {
+        self.edge_ordering = edge_ordering;
+        self
+    }
+
+    #[cfg(feature = "cugraph")]
+    pub(super) fn edge_ordering(&self) -> &[SortExpr] {
+        &self.edge_ordering
     }
 
     pub fn spec(&self) -> &CugraphAlgorithmSpec {
@@ -422,6 +441,7 @@ impl PartialEq for CugraphLogicalNode {
         self.spec.algorithm == other.spec.algorithm
             && self.inputs == other.inputs
             && self.roles == other.roles
+            && self.edge_ordering == other.edge_ordering
             && self.binding_key == other.binding_key
             && self.gpu_result_input_name == other.gpu_result_input_name
     }
@@ -434,6 +454,7 @@ impl Hash for CugraphLogicalNode {
         self.spec.algorithm.hash(state);
         self.inputs.hash(state);
         self.roles.hash(state);
+        self.edge_ordering.hash(state);
         self.binding_key.hash(state);
         self.gpu_result_input_name.hash(state);
     }
@@ -441,9 +462,22 @@ impl Hash for CugraphLogicalNode {
 
 impl PartialOrd for CugraphLogicalNode {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (&self.spec.algorithm, &self.inputs, &self.roles, &self.binding_key, &self.gpu_result_input_name).partial_cmp(
-            &(&other.spec.algorithm, &other.inputs, &other.roles, &other.binding_key, &other.gpu_result_input_name),
+        (
+            &self.spec.algorithm,
+            &self.inputs,
+            &self.roles,
+            &self.edge_ordering,
+            &self.binding_key,
+            &self.gpu_result_input_name,
         )
+            .partial_cmp(&(
+                &other.spec.algorithm,
+                &other.inputs,
+                &other.roles,
+                &other.edge_ordering,
+                &other.binding_key,
+                &other.gpu_result_input_name,
+            ))
     }
 }
 
@@ -468,7 +502,14 @@ impl UserDefinedLogicalNodeCore for CugraphLogicalNode {
     }
 
     fn expressions(&self) -> Vec<Expr> {
-        Vec::new()
+        #[cfg(feature = "cugraph")]
+        {
+            self.edge_ordering.iter().map(|sort| sort.expr.clone()).collect()
+        }
+        #[cfg(not(feature = "cugraph"))]
+        {
+            Vec::new()
+        }
     }
 
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -478,23 +519,29 @@ impl UserDefinedLogicalNodeCore for CugraphLogicalNode {
             self.spec.algorithm.function_name(),
             self.roles.iter().map(|role| role.as_str()).collect::<Vec<_>>().join(","),
             self.binding_key
-        )
+        )?;
+        fmt_input_orderings(f, self.roles.iter().map(|role| role.as_str()), slice::from_ref(&self.edge_ordering))
     }
 
     fn with_exprs_and_inputs(&self, exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> DataFusionResult<Self> {
-        if !exprs.is_empty() {
-            return Err(plan("cuGraph logical nodes do not expose optimizer expressions").into());
-        }
         #[cfg(not(feature = "cugraph"))]
         {
-            if !inputs.is_empty() {
-                return Err(plan("feature-disabled cuGraph logical nodes must not receive input children").into());
+            if !inputs.is_empty() || !exprs.is_empty() {
+                return Err(
+                    plan("feature-disabled cuGraph logical nodes must not receive children or expressions").into()
+                );
             }
             Ok(self.clone())
         }
         #[cfg(feature = "cugraph")]
         {
+            if exprs.len() != self.edge_ordering.len() {
+                return Err(plan("cuGraph logical node expressions must match its edge sort keys").into());
+            }
             let mut node = self.clone();
+            for (sort, expr) in node.edge_ordering.iter_mut().zip(exprs) {
+                sort.expr = expr;
+            }
             let vertex_domain = validate_inputs(&node.spec, &inputs, &node.roles)?;
             node.spec.output_schema =
                 result_schema_for_vertex_domain(node.spec.algorithm, &node.spec.params, Some(&vertex_domain));

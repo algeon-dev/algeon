@@ -20,7 +20,9 @@ use datafusion::{
         context::TaskContext,
         memory_pool::{MemoryConsumer, MemoryReservation},
     },
-    physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr, expressions::Column},
+    physical_expr::{
+        EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr, expressions::Column,
+    },
     physical_plan::{
         ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
         ReplaceChildrenOptions, SendableRecordBatchStream, StatisticsArgs, StatisticsContext,
@@ -110,16 +112,28 @@ use crate::{
     },
 };
 
+#[derive(Clone, Debug)]
+pub(super) enum CugraphEdgeOrdering {
+    Input(LexOrdering),
+    Mapped(SortSpec),
+}
+
 #[derive(Clone, Debug, Default)]
-struct CugraphResultPlanOptions {
+pub(super) struct CugraphPlanOptions {
     projection: Option<Vec<usize>>,
     limit: Option<usize>,
     subsumed_top_k_sort: Option<SortSpec>,
+    edge_ordering: Option<CugraphEdgeOrdering>,
 }
 
-impl CugraphResultPlanOptions {
+impl CugraphPlanOptions {
+    #[cfg(test)]
     fn new(projection: Option<Vec<usize>>, limit: Option<usize>) -> Self {
-        Self { projection, limit, subsumed_top_k_sort: None }
+        Self { projection, limit, ..Self::default() }
+    }
+
+    pub(super) fn for_sql_call(edge_ordering: Option<CugraphEdgeOrdering>) -> Self {
+        Self { edge_ordering, ..Self::default() }
     }
 }
 

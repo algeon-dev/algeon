@@ -68,7 +68,12 @@ In a directed graph, edges are duplicates if they have the same `src` and
 | --- | --- |
 | `error` | The query fails with `graph_input_invalid` and reports how many edges repeat a pair. |
 | `sum` | One edge whose weight is the sum. Needs a `weight` the function reads and no `edge_id`. |
-| `last` | The last row in input order. Without an `ORDER BY` in the `edges` subquery, which row is last can change between runs. |
+| `last` | The last row in input order. Use `ORDER BY` at the top level of `edges` to choose which duplicate survives. |
+
+When the function reads a `weight` or `edge_id`, order by an output column of
+`edges` or its position. `ORDER BY weight ASC` keeps the largest weight for each
+pair. Add a tie-breaker when tied rows differ in a value the algorithm reads.
+Without an `ORDER BY`, which row is last can change between runs.
 
 A weighted graph uses `error` by default, because each rule gives different
 weights. For example, sum repeated purchases into one edge:

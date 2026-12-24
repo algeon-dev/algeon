@@ -16,7 +16,7 @@ use super::{
     CUGRAPH_EDGE_WEIGHT_COLUMN, CUGRAPH_MASS_COLUMN, CUGRAPH_MOBILITY_COLUMN, CUGRAPH_RADIUS_COLUMN,
     CUGRAPH_VALUE_COLUMN, CUGRAPH_VERTEX_COLUMN, CUGRAPH_X_COLUMN, CUGRAPH_Y_COLUMN, CaseWhen, CugraphAlgorithm,
     CugraphAlgorithmParams, CugraphAlgorithmSpec, CugraphBetweennessSeeds, CugraphBfsOutputMode, CugraphDuplicateEdges,
-    CugraphGpuFrame, CugraphGraphConstructionPolicy, CugraphKCoreDegreeType, CugraphResultPlanOptions,
+    CugraphEdgeOrdering, CugraphGpuFrame, CugraphGraphConstructionPolicy, CugraphKCoreDegreeType, CugraphPlanOptions,
     CugraphVertexSelector, DataType, Error, ErrorCode, ExecutionContext, ExecutionPlan, GpuDataFrame,
     GpuResidentInputMap, GpuResidentSource, GpuResultHandle, GraphAlgorithm, GraphAlgorithmParams, GraphAlgorithmSpec,
     GraphBetweennessCentralityParams, GraphBfsEndpointPolicy, GraphBfsLeader, GraphBfsParams, GraphConstructionOptions,
@@ -45,7 +45,7 @@ pub(super) struct CugraphPlanDefinition {
     pub(super) edge_schema: SchemaRef,
     pub(super) predicate_schemas: Vec<SchemaRef>,
     pub(super) predicate_row_upper_bounds: Vec<Option<u64>>,
-    pub(super) result_options: CugraphResultPlanOptions,
+    pub(super) plan_options: CugraphPlanOptions,
     pub(super) edge_normalize_inserted: bool,
     pub(super) distinct_edge_pairs: bool,
     pub(super) edge_row_upper_bound: Option<u64>,
@@ -182,7 +182,7 @@ pub(super) fn cugraph_query_plan_with_vertex_mapping(
         edge_schema,
         predicate_schemas,
         predicate_row_upper_bounds,
-        result_options,
+        plan_options,
         edge_normalize_inserted,
         distinct_edge_pairs,
         edge_row_upper_bound,
@@ -239,6 +239,13 @@ pub(super) fn cugraph_query_plan_with_vertex_mapping(
     } else {
         (spec.clone(), input, Arc::clone(&edge_schema), predicate_nodes, None)
     };
+    let graph_input = if let Some(CugraphEdgeOrdering::Mapped(sort)) = &plan_options.edge_ordering {
+        // The codebook assigns IDs in vertex order. Sort the encoded rows because
+        // the joins that attach those IDs do not preserve input row order.
+        builder.add_sort(graph_input, sort.clone()).map_err(native_plan_error)?
+    } else {
+        graph_input
+    };
     let bfs_path_output_rows =
         bfs_path_output_row_bound(&execution_spec, edge_vertex_upper_bound, edge_row_upper_bound)?;
     let native_vertex_type = graph_edge_schema
@@ -263,10 +270,10 @@ pub(super) fn cugraph_query_plan_with_vertex_mapping(
         root = builder.add_projection(root, outputs).map_err(native_plan_error)?;
         root_schema = Arc::clone(&execution_spec.output_schema);
     }
-    if logical_mapping && let Some(sort) = &result_options.subsumed_top_k_sort {
+    if logical_mapping && let Some(sort) = &plan_options.subsumed_top_k_sort {
         root = builder.add_sort(root, sort.clone()).map_err(native_plan_error)?;
     }
-    if logical_mapping && let Some(limit) = result_options.limit {
+    if logical_mapping && let Some(limit) = plan_options.limit {
         root = builder.add_limit(root, LimitSpec::fetch(limit)).map_err(native_plan_error)?;
     }
     let mut decode = None;
@@ -280,10 +287,10 @@ pub(super) fn cugraph_query_plan_with_vertex_mapping(
                 .map_err(native_plan_error)?;
         }
     }
-    if logical_mapping && let Some(sort) = &result_options.subsumed_top_k_sort {
+    if logical_mapping && let Some(sort) = &plan_options.subsumed_top_k_sort {
         root = builder.add_sort(root, sort.clone()).map_err(native_plan_error)?;
     }
-    if let Some(projection) = &result_options.projection {
+    if let Some(projection) = &plan_options.projection {
         let outputs = projection
             .iter()
             .map(|index| {
@@ -298,10 +305,10 @@ pub(super) fn cugraph_query_plan_with_vertex_mapping(
             .collect::<Result<Vec<_>>>()?;
         root = builder.add_projection(root, outputs).map_err(native_plan_error)?;
     }
-    if !logical_mapping && let Some(sort) = &result_options.subsumed_top_k_sort {
+    if !logical_mapping && let Some(sort) = &plan_options.subsumed_top_k_sort {
         root = builder.add_sort(root, sort.clone()).map_err(native_plan_error)?;
     }
-    if !logical_mapping && let Some(limit) = result_options.limit {
+    if !logical_mapping && let Some(limit) = plan_options.limit {
         root = builder.add_limit(root, LimitSpec::fetch(limit)).map_err(native_plan_error)?;
     }
     let plan = builder.finish_gpu_resident(root).map_err(native_plan_error)?;
@@ -817,13 +824,13 @@ mod tests {
         limit: Option<usize>,
     ) {
         let predicate_row_upper_bounds = Vec::new();
-        let result_options = CugraphResultPlanOptions::new(projection.cloned(), limit);
+        let plan_options = CugraphPlanOptions::new(projection.cloned(), limit);
         let definition = CugraphPlanDefinition {
             spec: spec.clone(),
             edge_schema: Arc::clone(&edge_schema),
             predicate_schemas: Vec::new(),
             predicate_row_upper_bounds,
-            result_options,
+            plan_options,
             edge_normalize_inserted: false,
             distinct_edge_pairs: false,
             edge_row_upper_bound: None,
@@ -883,7 +890,7 @@ mod tests {
             edge_schema,
             predicate_schemas: Vec::new(),
             predicate_row_upper_bounds: Vec::new(),
-            result_options: CugraphResultPlanOptions::default(),
+            plan_options: CugraphPlanOptions::default(),
             edge_normalize_inserted: false,
             distinct_edge_pairs: false,
             edge_row_upper_bound: Some(5),
